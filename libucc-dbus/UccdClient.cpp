@@ -31,6 +31,7 @@
 #include <QDateTime>
 #include <QThread>
 #include <QFile>
+#include <QPointer>
 #include <QVariantMap>
 #include "AsyncRead.hpp"
 
@@ -58,7 +59,6 @@ static int methodTimeoutMs( const QString &method )
        method == QLatin1String( "SetFanProfile" ) ||
        method == QLatin1String( "SetFanProfileCPU" ) ||
        method == QLatin1String( "SetFanProfileDGPU" ) ||
-       method == QLatin1String( "SetKeyboardBacklight" ) ||
        method == QLatin1String( "SetKeyboardBacklightStatesJSON" ) ||
        method == QLatin1String( "SetLightbarSettingsJSON" ) ||
        method == QLatin1String( "TriggerLightbarAnimation" ) ||
@@ -83,6 +83,7 @@ static int methodTimeoutMs( const QString &method )
        method == QLatin1String( "SetDisplayRefreshRate" ) ||
        method == QLatin1String( "SetWebcam" ) ||
        method == QLatin1String( "SetFnLockStatus" ) ||
+       method == QLatin1String( "SetModeButtonAction" ) ||
        method == QLatin1String( "SetMonitorHistoryHorizon" ) )
     return 35000;
   if ( method.startsWith( QLatin1String( "Set" ) ) ||
@@ -99,7 +100,10 @@ static int methodTimeoutMs( const QString &method )
 
 void UccdClient::requestMonitoringSnapshot(bool includeControls, std::function<void(QVariantMap)> ready, QObject *context)
 {
-  if (!m_connected) { ready({}); return; }
+  if (!m_connected) {
+    if (ready) ready({});
+    return;
+  }
   QStringList methods = {"GetFanDataCPU", "GetFanDataGPU1", "GetFanDataGPU2",
     "GetCpuFrequencyMHz", "GetCpuPowerValuesJSON", "GetDGpuInfoValuesJSON",
     "GetIGpuInfoValuesJSON", "GetWaterCoolerFanSpeed", "GetWaterCoolerPumpLevel", "GetDisplayBrightness"};
@@ -110,16 +114,22 @@ void UccdClient::requestMonitoringSnapshot(bool includeControls, std::function<v
 
 void UccdClient::setDisplayBrightnessAsync(int brightness, std::function<void(bool)> ready, QObject *context)
 {
-  if (!mayDispatchUccdMethod("SetDisplayBrightness") || !isConnected()) { ready(false); return; }
+  if (!mayDispatchUccdMethod("SetDisplayBrightness") || !isConnected()) {
+    if (ready) ready(false);
+    return;
+  }
   QObject *owner = context ? context : this;
   QDBusMessage msg = QDBusMessage::createMethodCall(DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE, QStringLiteral("SetDisplayBrightness"));
   msg.setArguments({ brightness });
+  msg.setAutoStartService(false);
   auto *watcher = new QDBusPendingCallWatcher(
     QDBusConnection::systemBus().asyncCall(msg, methodTimeoutMs(QStringLiteral("SetDisplayBrightness"))), owner);
-  connect(watcher, &QDBusPendingCallWatcher::finished, owner, [watcher, ready = std::move(ready)] {
+  QPointer<QObject> guard(owner);
+  connect(watcher, &QDBusPendingCallWatcher::finished, owner, [watcher, guard, ready = std::move(ready)] {
     const QDBusPendingReply<bool> reply = *watcher;
-    ready(!reply.isError() && reply.value());
     watcher->deleteLater();
+    if (!guard || !ready) return;
+    ready(!reply.isError() && reply.value());
   });
 }
 
@@ -573,21 +583,26 @@ static QDBusPendingCallWatcher *dispatchAsyncBoolProfileCall(
     return nullptr;
   }
 
-  const int prevTimeout = iface->timeout();
-  iface->setTimeout( methodTimeoutMs( method ) );
-  QDBusPendingCall pending = iface->asyncCall( method, payload );
-  iface->setTimeout( prevTimeout );
+  auto message = QDBusMessage::createMethodCall(
+    iface->service(),
+    QLatin1String( "/com/uniwill/uccd" ),
+    QLatin1String( "com.uniwill.uccd" ),
+    method );
+  message.setArguments( { payload } );
+  message.setAutoStartService( false );
+  QDBusPendingCall pending = QDBusConnection::systemBus().asyncCall( message, methodTimeoutMs( method ) );
   QObject *owner = context ? context : defaultOwner;
   auto *watcher = new QDBusPendingCallWatcher( pending, owner );
+  QPointer< QObject > guard( owner );
   QObject::connect(
     watcher,
     &QDBusPendingCallWatcher::finished,
     owner,
-    [watcher, cb = std::move( callback ), rejectMessage]( QDBusPendingCallWatcher *finished ) {
+    [watcher, guard, cb = std::move( callback ), rejectMessage]( QDBusPendingCallWatcher *finished ) {
       QDBusPendingReply< bool > reply = *finished;
       if ( finished == watcher )
         watcher->deleteLater();
-      if ( !cb )
+      if ( !guard || !cb )
         return;
       if ( reply.isValid() )
       {
@@ -693,15 +708,16 @@ QDBusPendingCallWatcher *UccdClient::callBoolAsync(
   QDBusPendingCall pending = QDBusConnection::systemBus().asyncCall( message, methodTimeoutMs( method ) );
   QObject *owner = context ? context : this;
   auto *watcher = new QDBusPendingCallWatcher( pending, owner );
+  QPointer< QObject > guard( owner );
   QObject::connect(
     watcher,
     &QDBusPendingCallWatcher::finished,
     owner,
-    [watcher, cb = std::move( callback ), method]( QDBusPendingCallWatcher *finished ) {
+    [watcher, guard, cb = std::move( callback ), method]( QDBusPendingCallWatcher *finished ) {
       const QDBusMessage reply = finished->reply();
       if ( finished == watcher )
         watcher->deleteLater();
-      if ( !cb )
+      if ( !guard || !cb )
         return;
       if ( reply.type() == QDBusMessage::ErrorMessage )
       {
@@ -842,6 +858,199 @@ QDBusPendingCallWatcher *UccdClient::setManualPowerModeAsync(
     std::move( callback ) );
 }
 
+QDBusPendingCallWatcher *UccdClient::getModeButtonActionAsync(
+  QObject *context,
+  std::function< void( const std::optional< std::string > &, const QString & ) > callback )
+{
+  const QString method = QStringLiteral( "GetModeButtonAction" );
+  if ( !mayDispatchUccdMethod( method ) )
+  {
+    if ( callback )
+      callback( std::nullopt, QStringLiteral( "Blocked in read-only preview mode" ) );
+    return nullptr;
+  }
+  if ( !isConnected() )
+  {
+    connectToDaemon();
+  }
+  if ( !isConnected() || !m_interface )
+  {
+    if ( callback )
+      callback( std::nullopt, QStringLiteral( "UCC daemon is unavailable" ) );
+    return nullptr;
+  }
+
+  auto message = QDBusMessage::createMethodCall(
+    m_interface->service(),
+    QLatin1String( DBUS_PATH ),
+    QLatin1String( DBUS_INTERFACE ),
+    method );
+  message.setAutoStartService( false );
+
+  QDBusPendingCall pending = QDBusConnection::systemBus().asyncCall( message, methodTimeoutMs( method ) );
+  QObject *owner = context ? context : this;
+  auto *watcher = new QDBusPendingCallWatcher( pending, owner );
+  QPointer< QObject > guard( context );
+  const bool hasContext = ( context != nullptr );
+  QObject::connect(
+    watcher,
+    &QDBusPendingCallWatcher::finished,
+    owner,
+    [watcher, guard, hasContext, cb = std::move( callback )]( QDBusPendingCallWatcher *finished ) {
+      const QDBusMessage reply = finished->reply();
+      if ( finished == watcher )
+        watcher->deleteLater();
+      if ( hasContext && !guard )
+        return;
+      if ( !cb )
+        return;
+      if ( reply.type() == QDBusMessage::ErrorMessage )
+      {
+        cb( std::nullopt, reply.errorMessage() );
+        return;
+      }
+      if ( reply.arguments().isEmpty() )
+      {
+        cb( std::nullopt, QStringLiteral( "Empty reply for GetModeButtonAction" ) );
+        return;
+      }
+      cb( reply.arguments().front().toString().toStdString(), QString() );
+    } );
+  return watcher;
+}
+
+QDBusPendingCallWatcher *UccdClient::setModeButtonActionAsync(
+  const std::string &action,
+  QObject *context,
+  std::function< void( bool, const QString & ) > callback )
+{
+  return callBoolAsync(
+    QStringLiteral( "SetModeButtonAction" ),
+    { QString::fromStdString( action ) },
+    context,
+    std::move( callback ) );
+}
+
+QDBusPendingCallWatcher *UccdClient::setWebcamEnabledAsync(
+  bool enabled,
+  QObject *context,
+  std::function< void( bool, const QString & ) > callback )
+{
+  return callBoolAsync(
+    QStringLiteral( "SetWebcam" ),
+    { enabled },
+    context,
+    std::move( callback ) );
+}
+
+QDBusPendingCallWatcher *UccdClient::setFnLockAsync(
+  bool enabled,
+  QObject *context,
+  std::function< void( bool, const QString & ) > callback )
+{
+  return callBoolAsync(
+    QStringLiteral( "SetFnLockStatus" ),
+    { enabled },
+    context,
+    std::move( callback ) );
+}
+
+QDBusPendingCallWatcher *UccdClient::setChargingProfileAsync(
+  const std::string &profileDescriptor,
+  QObject *context,
+  std::function< void( bool, const QString & ) > callback )
+{
+  return callBoolAsync(
+    QStringLiteral( "SetChargingProfile" ),
+    { QString::fromStdString( profileDescriptor ) },
+    context,
+    std::move( callback ) );
+}
+
+QDBusPendingCallWatcher *UccdClient::setChargingPriorityAsync(
+  const std::string &priorityDescriptor,
+  QObject *context,
+  std::function< void( bool, const QString & ) > callback )
+{
+  return callBoolAsync(
+    QStringLiteral( "SetChargingPriority" ),
+    { QString::fromStdString( priorityDescriptor ) },
+    context,
+    std::move( callback ) );
+}
+
+QDBusPendingCallWatcher *UccdClient::setChargeStartThresholdAsync(
+  int value,
+  QObject *context,
+  std::function< void( bool, const QString & ) > callback )
+{
+  return callBoolAsync(
+    QStringLiteral( "SetChargeStartThreshold" ),
+    { value },
+    context,
+    std::move( callback ) );
+}
+
+QDBusPendingCallWatcher *UccdClient::setChargeEndThresholdAsync(
+  int value,
+  QObject *context,
+  std::function< void( bool, const QString & ) > callback )
+{
+  return callBoolAsync(
+    QStringLiteral( "SetChargeEndThreshold" ),
+    { value },
+    context,
+    std::move( callback ) );
+}
+
+QDBusPendingCallWatcher *UccdClient::setChargeTypeAsync(
+  const std::string &type,
+  QObject *context,
+  std::function< void( bool, const QString & ) > callback )
+{
+  return callBoolAsync(
+    QStringLiteral( "SetChargeType" ),
+    { QString::fromStdString( type ) },
+    context,
+    std::move( callback ) );
+}
+
+QDBusPendingCallWatcher *UccdClient::setWaterCoolerAutoControlAsync(
+  bool enabled,
+  QObject *context,
+  std::function< void( bool, const QString & ) > callback )
+{
+  return callBoolAsync(
+    QStringLiteral( "SetWaterCoolerAutoControl" ),
+    { enabled },
+    context,
+    std::move( callback ) );
+}
+
+QDBusPendingCallWatcher *UccdClient::setWaterCoolerFanSpeedAsync(
+  int dutyCyclePercent,
+  QObject *context,
+  std::function< void( bool, const QString & ) > callback )
+{
+  return callBoolAsync(
+    QStringLiteral( "SetWaterCoolerFanSpeed" ),
+    { dutyCyclePercent },
+    context,
+    std::move( callback ) );
+}
+
+QDBusPendingCallWatcher *UccdClient::setWaterCoolerPumpVoltageAsync(
+  int voltageCode,
+  QObject *context,
+  std::function< void( bool, const QString & ) > callback )
+{
+  return callBoolAsync(
+    QStringLiteral( "SetWaterCoolerPumpVoltage" ),
+    { voltageCode },
+    context,
+    std::move( callback ) );
+}
+
 bool UccdClient::saveCustomProfile( [[maybe_unused]] [[maybe_unused]] const std::string &profileJSON )
 {
   return callMethod< bool >( "SaveCustomProfile", QString::fromStdString( profileJSON ) ).value_or( false );
@@ -891,16 +1100,6 @@ std::optional< bool > UccdClient::getWebcamEnabled()
   return callMethod< bool >( "GetWebcamSWStatus" );
 }
 
-// GPU Info
-std::optional< std::string > UccdClient::getGpuInfo()
-{
-  if ( auto result = callMethod< QString >( "GetGpuInfo" ) )
-  {
-    return result->toStdString();
-  }
-  return std::nullopt;
-}
-
 // Device Capability Queries
 std::optional< bool > UccdClient::getWaterCoolerSupported()
 {
@@ -933,34 +1132,10 @@ std::optional< bool > UccdClient::getFnLock()
   return callMethod< bool >( "GetFnLockStatus" );
 }
 
-// Stub implementations for remaining methods
-// TODO: Implement these based on actual uccd DBus interface
-
-bool UccdClient::setYCbCr420Workaround( [[maybe_unused]] bool enabled )
-{
-  // TODO: Implement when DBus method is available
-  return false;
-}
-
-std::optional< bool > UccdClient::getYCbCr420Workaround()
-{
-  return std::nullopt;
-}
-
 bool UccdClient::setDisplayRefreshRate( const std::string &display, int refreshRate )
 {
   const QString qDisplay = QString::fromStdString( display );
   return callMethod< bool >( "SetDisplayRefreshRate", qDisplay, refreshRate ).value_or( false );
-}
-
-bool UccdClient::setCpuScalingGovernor( [[maybe_unused]] const std::string &governor )
-{
-  return false;
-}
-
-std::optional< std::string > UccdClient::getCpuScalingGovernor()
-{
-  return std::nullopt;
 }
 
 std::optional< std::vector< std::string > > UccdClient::getAvailableCpuGovernors()
@@ -983,16 +1158,6 @@ std::optional< std::vector< std::string > > UccdClient::getAvailableCpuGovernors
     }
   }
   return governors;
-}
-
-bool UccdClient::setCpuFrequency( [[maybe_unused]] int minFreq, [[maybe_unused]] int maxFreq )
-{
-  return false;
-}
-
-bool UccdClient::setEnergyPerformancePreference( [[maybe_unused]] const std::string &preference )
-{
-  return false;
 }
 
 std::optional< std::vector< std::string > > UccdClient::getAvailableEPPs()
@@ -1020,11 +1185,6 @@ std::optional< std::vector< std::string > > UccdClient::getAvailableEPPs()
 std::optional< int > UccdClient::getCpuCoreCount()
 {
   return callMethod< int >( "GetCpuCoreCount" );
-}
-
-bool UccdClient::setFanProfile( [[maybe_unused]] [[maybe_unused]] const std::string &profileJSON )
-{
-  return false;
 }
 
 bool UccdClient::setFanProfileCPU( const std::string &pointsJSON )
@@ -1058,21 +1218,6 @@ bool UccdClient::applyFanProfiles( const std::string &fanProfilesJSON )
 bool UccdClient::revertFanProfiles()
 {
   return callMethod< bool >( "RevertFanProfiles" ).value_or( false );
-}
-
-std::optional< std::string > UccdClient::getCurrentFanSpeed()
-{
-  return std::nullopt;
-}
-
-std::optional< std::string > UccdClient::getFanTemperatures()
-{
-  return std::nullopt;
-}
-
-bool UccdClient::setODMPowerLimits( [[maybe_unused]] const std::vector< int > &limits )
-{
-  return false;
 }
 
 std::optional< std::vector< int > > UccdClient::getODMPowerLimits()
@@ -1227,13 +1372,6 @@ std::optional< bool > UccdClient::getNVIDIAPowerCTRLAvailable()
   return callMethod< bool >( "GetNVIDIAPowerCTRLAvailable" );
 }
 
-bool UccdClient::setPrimeProfile( [[maybe_unused]] const std::string &profile )
-{
-  // Prime profile switching is not supported as a standalone D-Bus call.
-  // Prime state is detected automatically by the daemon's HardwareMonitorWorker.
-  return false;
-}
-
 std::optional< std::string > UccdClient::getPrimeProfile()
 {
   if ( auto result = callMethod< QString >( "GetPrimeState" ) )
@@ -1304,21 +1442,6 @@ bool UccdClient::saveCustomFanProfile( const std::string &id, const std::string 
 bool UccdClient::deleteCustomFanProfile( const std::string &id )
 {
   return callMethod< bool, QString >( "DeleteCustomFanProfile", QString::fromStdString( id ) ).value_or( false );
-}
-
-bool UccdClient::setODMPerformanceProfile( [[maybe_unused]] const std::string &profile )
-{
-  return false;
-}
-
-std::optional< std::string > UccdClient::getODMPerformanceProfile()
-{
-  return std::nullopt;
-}
-
-std::optional< std::vector< std::string > > UccdClient::getAvailableODMProfiles()
-{
-  return std::nullopt;
 }
 
 namespace
@@ -1718,16 +1841,6 @@ bool UccdClient::setMonitorHistoryHorizon( int seconds )
 std::optional< int > UccdClient::getMonitorHistoryHorizon()
 {
   return callMethod< int >( "GetMonitorHistoryHorizon" );
-}
-
-void UccdClient::subscribeProfileChanged( [[maybe_unused]] ProfileChangedCallback callback )
-{
-  // Already handled via Qt signal connection
-}
-
-void UccdClient::subscribePowerStateChanged( [[maybe_unused]] PowerStateChangedCallback callback )
-{
-  // Already handled via Qt signal connection
 }
 
 } // namespace ucc

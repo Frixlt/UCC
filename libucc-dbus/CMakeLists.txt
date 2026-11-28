@@ -45,3 +45,25 @@ target_compile_options( ucc-dbus PRIVATE
 )
 
 # Internal helper library linked statically into clients (ADR-01).
+
+if( BUILD_TESTS )
+  enable_testing()
+  find_package( Qt6 REQUIRED COMPONENTS Test )
+  set( CMAKE_AUTOMOC ON )
+  add_executable( test_libucc_dbus_async
+    tests/test_async_dbus.cpp
+  )
+  target_link_libraries( test_libucc_dbus_async PRIVATE
+    ucc-dbus
+    Qt6::Core
+    Qt6::DBus
+    Qt6::Test
+  )
+  target_compile_options( test_libucc_dbus_async PRIVATE
+    -Wall
+    -Wextra
+    -Wpedantic
+    -Werror
+  )
+  add_test( NAME libucc_dbus_async COMMAND test_libucc_dbus_async )
+endif()

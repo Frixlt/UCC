@@ -14,6 +14,7 @@
  */
 
 #include "SystemMonitor.hpp"
+#include "AsyncRead.hpp"
 #include <QPointer>
 #include "CommonTypes.hpp"
 #include <QDebug>
@@ -187,20 +188,26 @@ void SystemMonitor::setDisplayBrightness( int brightness )
 
 void SystemMonitor::setWebcamEnabled( bool enabled )
 {
-  if ( m_client->setWebcamEnabled( enabled ) )
-  {
-    m_webcamEnabled = enabled;
+  QPointer< SystemMonitor > self( this );
+  m_client->setWebcamEnabledAsync( enabled, this, [this, self, enabled]( bool ok, const QString & ) {
+    if ( !self )
+      return;
+    if ( ok )
+      m_webcamEnabled = enabled;
     emit webcamEnabledChanged();
-  }
+  } );
 }
 
 void SystemMonitor::setFnLock( bool enabled )
 {
-  if ( m_client->setFnLock( enabled ) )
-  {
-    m_fnLock = enabled;
+  QPointer< SystemMonitor > self( this );
+  m_client->setFnLockAsync( enabled, this, [this, self, enabled]( bool ok, const QString & ) {
+    if ( !self )
+      return;
+    if ( ok )
+      m_fnLock = enabled;
     emit fnLockChanged();
-  }
+  } );
 }
 
 void SystemMonitor::refreshAll()
@@ -214,99 +221,117 @@ void SystemMonitor::refreshAll()
 
 void SystemMonitor::initializeChargingState()
 {
-  // Charging profiles (firmware-level modes)
-  if ( auto json = m_client->getChargingProfilesAvailable() )
-  {
-    if ( QJsonDocument doc = QJsonDocument::fromJson( QByteArray::fromStdString( *json ) ); doc.isArray() )
-    {
-      QStringList profiles;
-      for ( const auto &v : doc.array() )
-        profiles << v.toString();
-      if ( m_chargingProfilesAvailable != profiles )
+  QPointer< SystemMonitor > self( this );
+  readUccdBatch( this,
+    { QStringLiteral( "GetChargingProfilesAvailable" ),
+      QStringLiteral( "GetCurrentChargingProfile" ),
+      QStringLiteral( "GetChargingPrioritiesAvailable" ),
+      QStringLiteral( "GetCurrentChargingPriority" ),
+      QStringLiteral( "GetChargeEndAvailableThresholds" ),
+      QStringLiteral( "GetChargeStartThreshold" ),
+      QStringLiteral( "GetChargeEndThreshold" ),
+      QStringLiteral( "GetChargeType" ) },
+    [this, self]( const QVariantMap &data ) {
+      if ( !self )
+        return;
+
+      if ( data.contains( QStringLiteral( "GetChargingProfilesAvailable" ) ) )
       {
-        m_chargingProfilesAvailable = profiles;
-        emit chargingProfilesAvailableChanged();
+        if ( QJsonDocument doc = QJsonDocument::fromJson( data.value( QStringLiteral( "GetChargingProfilesAvailable" ) ).toString().toUtf8() );
+             doc.isArray() )
+        {
+          QStringList profiles;
+          for ( const auto &v : doc.array() )
+            profiles << v.toString();
+          if ( m_chargingProfilesAvailable != profiles )
+          {
+            m_chargingProfilesAvailable = profiles;
+            emit chargingProfilesAvailableChanged();
+          }
+        }
       }
-    }
-  }
 
-  if ( auto profile = m_client->getCurrentChargingProfile() )
-  {
-    if ( QString p = QString::fromStdString( *profile ); m_currentChargingProfile != p )
-    {
-      m_currentChargingProfile = p;
-      emit currentChargingProfileChanged();
-    }
-  }
-
-  // Charging priority (USB-C PD)
-  if ( auto json = m_client->getChargingPrioritiesAvailable() )
-  {
-    if ( QJsonDocument doc = QJsonDocument::fromJson( QByteArray::fromStdString( *json ) ); doc.isArray() )
-    {
-      QStringList priorities;
-      for ( const auto &v : doc.array() )
-        priorities << v.toString();
-      if ( m_chargingPrioritiesAvailable != priorities )
+      if ( data.contains( QStringLiteral( "GetCurrentChargingProfile" ) ) )
       {
-        m_chargingPrioritiesAvailable = priorities;
-        emit chargingPrioritiesAvailableChanged();
+        if ( QString p = data.value( QStringLiteral( "GetCurrentChargingProfile" ) ).toString();
+             m_currentChargingProfile != p )
+        {
+          m_currentChargingProfile = p;
+          emit currentChargingProfileChanged();
+        }
       }
-    }
-  }
 
-  if ( auto priority = m_client->getCurrentChargingPriority() )
-  {
-    if ( QString p = QString::fromStdString( *priority ); m_currentChargingPriority != p )
-    {
-      m_currentChargingPriority = p;
-      emit currentChargingPriorityChanged();
-    }
-  }
-
-  // Battery charge thresholds
-  bool thresholdsAvail = false;
-  if ( auto json = m_client->getChargeEndAvailableThresholds() )
-  {
-    if ( QJsonDocument doc = QJsonDocument::fromJson( QByteArray::fromStdString( *json ) );
-         doc.isArray() and not doc.array().isEmpty() )
-      thresholdsAvail = true;
-  }
-  if ( m_chargeThresholdsAvailable != thresholdsAvail )
-  {
-    m_chargeThresholdsAvailable = thresholdsAvail;
-    emit chargeThresholdsAvailableChanged();
-  }
-
-  if ( m_chargeThresholdsAvailable )
-  {
-    if ( auto val = m_client->getChargeStartThreshold() )
-    {
-      if ( m_chargeStartThreshold != *val )
+      if ( data.contains( QStringLiteral( "GetChargingPrioritiesAvailable" ) ) )
       {
-        m_chargeStartThreshold = *val;
-        emit chargeStartThresholdChanged();
+        if ( QJsonDocument doc = QJsonDocument::fromJson( data.value( QStringLiteral( "GetChargingPrioritiesAvailable" ) ).toString().toUtf8() );
+             doc.isArray() )
+        {
+          QStringList priorities;
+          for ( const auto &v : doc.array() )
+            priorities << v.toString();
+          if ( m_chargingPrioritiesAvailable != priorities )
+          {
+            m_chargingPrioritiesAvailable = priorities;
+            emit chargingPrioritiesAvailableChanged();
+          }
+        }
       }
-    }
 
-    if ( auto val = m_client->getChargeEndThreshold() )
-    {
-      if ( m_chargeEndThreshold != *val )
+      if ( data.contains( QStringLiteral( "GetCurrentChargingPriority" ) ) )
       {
-        m_chargeEndThreshold = *val;
-        emit chargeEndThresholdChanged();
+        if ( QString p = data.value( QStringLiteral( "GetCurrentChargingPriority" ) ).toString();
+             m_currentChargingPriority != p )
+        {
+          m_currentChargingPriority = p;
+          emit currentChargingPriorityChanged();
+        }
       }
-    }
 
-    if ( auto type = m_client->getChargeType() )
-    {
-      if ( QString t = QString::fromStdString( *type ); m_chargeType != t )
+      bool thresholdsAvail = false;
+      if ( data.contains( QStringLiteral( "GetChargeEndAvailableThresholds" ) ) )
       {
-        m_chargeType = t;
-        emit chargeTypeChanged();
+        if ( QJsonDocument doc = QJsonDocument::fromJson( data.value( QStringLiteral( "GetChargeEndAvailableThresholds" ) ).toString().toUtf8() );
+             doc.isArray() and not doc.array().isEmpty() )
+          thresholdsAvail = true;
       }
-    }
-  }
+      if ( m_chargeThresholdsAvailable != thresholdsAvail )
+      {
+        m_chargeThresholdsAvailable = thresholdsAvail;
+        emit chargeThresholdsAvailableChanged();
+      }
+
+      if ( m_chargeThresholdsAvailable )
+      {
+        if ( data.contains( QStringLiteral( "GetChargeStartThreshold" ) ) )
+        {
+          const int val = data.value( QStringLiteral( "GetChargeStartThreshold" ) ).toInt();
+          if ( m_chargeStartThreshold != val )
+          {
+            m_chargeStartThreshold = val;
+            emit chargeStartThresholdChanged();
+          }
+        }
+
+        if ( data.contains( QStringLiteral( "GetChargeEndThreshold" ) ) )
+        {
+          const int val = data.value( QStringLiteral( "GetChargeEndThreshold" ) ).toInt();
+          if ( m_chargeEndThreshold != val )
+          {
+            m_chargeEndThreshold = val;
+            emit chargeEndThresholdChanged();
+          }
+        }
+
+        if ( data.contains( QStringLiteral( "GetChargeType" ) ) )
+        {
+          if ( QString t = data.value( QStringLiteral( "GetChargeType" ) ).toString(); m_chargeType != t )
+          {
+            m_chargeType = t;
+            emit chargeTypeChanged();
+          }
+        }
+      }
+    } );
 }
 
 // =====================================================================
@@ -315,47 +340,62 @@ void SystemMonitor::initializeChargingState()
 
 void SystemMonitor::setCurrentChargingProfile( const QString &profile )
 {
-  if ( m_client->setChargingProfile( profile.toStdString() ) )
-  {
-    m_currentChargingProfile = profile;
+  QPointer< SystemMonitor > self( this );
+  m_client->setChargingProfileAsync( profile.toStdString(), this, [this, self, profile]( bool ok, const QString & ) {
+    if ( !self )
+      return;
+    if ( ok )
+      m_currentChargingProfile = profile;
     emit currentChargingProfileChanged();
-  }
+  } );
 }
 
 void SystemMonitor::setCurrentChargingPriority( const QString &priority )
 {
-  if ( m_client->setChargingPriority( priority.toStdString() ) )
-  {
-    m_currentChargingPriority = priority;
+  QPointer< SystemMonitor > self( this );
+  m_client->setChargingPriorityAsync( priority.toStdString(), this, [this, self, priority]( bool ok, const QString & ) {
+    if ( !self )
+      return;
+    if ( ok )
+      m_currentChargingPriority = priority;
     emit currentChargingPriorityChanged();
-  }
+  } );
 }
 
 void SystemMonitor::setChargeStartThreshold( int value )
 {
-  if ( m_client->setChargeStartThreshold( value ) )
-  {
-    m_chargeStartThreshold = value;
+  QPointer< SystemMonitor > self( this );
+  m_client->setChargeStartThresholdAsync( value, this, [this, self, value]( bool ok, const QString & ) {
+    if ( !self )
+      return;
+    if ( ok )
+      m_chargeStartThreshold = value;
     emit chargeStartThresholdChanged();
-  }
+  } );
 }
 
 void SystemMonitor::setChargeEndThreshold( int value )
 {
-  if ( m_client->setChargeEndThreshold( value ) )
-  {
-    m_chargeEndThreshold = value;
+  QPointer< SystemMonitor > self( this );
+  m_client->setChargeEndThresholdAsync( value, this, [this, self, value]( bool ok, const QString & ) {
+    if ( !self )
+      return;
+    if ( ok )
+      m_chargeEndThreshold = value;
     emit chargeEndThresholdChanged();
-  }
+  } );
 }
 
 void SystemMonitor::setChargeType( const QString &type )
 {
-  if ( m_client->setChargeType( type.toStdString() ) )
-  {
-    m_chargeType = type;
+  QPointer< SystemMonitor > self( this );
+  m_client->setChargeTypeAsync( type.toStdString(), this, [this, self, type]( bool ok, const QString & ) {
+    if ( !self )
+      return;
+    if ( ok )
+      m_chargeType = type;
     emit chargeTypeChanged();
-  }
+  } );
 }
 
 void SystemMonitor::setMonitoringActive( bool active )

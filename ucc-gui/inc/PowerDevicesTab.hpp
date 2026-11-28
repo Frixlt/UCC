@@ -21,6 +21,8 @@ public:
 signals:
   void message(const QString &text);
 private:
+  void reloadAsync();
+  void applySettingsDocument(const QJsonDocument &document);
   void save();
   void scan();
   void showStatus(const QString &json);

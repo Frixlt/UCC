@@ -402,6 +402,7 @@ void FanControlTab::setWaterCoolerMode( bool wcMode )
 
 void FanControlTab::reloadFanProfiles()
 {
+  const QSignalBlocker comboBlocker( m_fanProfileCombo );
   QString prevId = m_fanProfileCombo ? m_fanProfileCombo->currentData().toString() : QString();
   if ( m_fanProfileCombo ) m_fanProfileCombo->clear();
   m_builtinFanProfiles.clear();

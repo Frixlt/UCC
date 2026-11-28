@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "PowerDevicesTab.hpp"
+#include "AsyncRead.hpp"
 #include "FluentTheme.hpp"
 #include "PreviewMode.hpp"
 #include <QVBoxLayout>
@@ -172,13 +173,13 @@ PowerDevicesTab::PowerDevicesTab(UccdClient *client,QWidget *parent) : QWidget(p
 
   connect(m_search,&QLineEdit::textChanged,this,[this]{filter();});
   connect(m_showAdvancedPcie,&QCheckBox::toggled,this,[this]{filter();});
-  connect(reloadButton,&QPushButton::clicked,this,&PowerDevicesTab::reload);
+  connect(reloadButton,&QPushButton::clicked,this,&PowerDevicesTab::reloadAsync);
   connect(m_save,&QPushButton::clicked,this,&PowerDevicesTab::save);
   connect(m_scan,&QPushButton::clicked,this,&PowerDevicesTab::scan);
   if(m_client) {
     connect(m_client,&UccdClient::powerDeviceStatusChanged,this,&PowerDevicesTab::showStatus);
     connect(m_client,&UccdClient::connectionStatusChanged,this,[this](bool connected){
-      if(connected) reload();
+      if(connected) reloadAsync();
       else {m_save->setEnabled(false);m_scan->setEnabled(false);m_wakeOnlyLidKbd->setEnabled(false);m_status->setText("Service unavailable");}
     });
   }
@@ -193,6 +194,27 @@ void PowerDevicesTab::reload() {
   }
   const auto json=m_client->getPowerDeviceSettingsJSON();
   const auto document=json ? QJsonDocument::fromJson(QByteArray::fromStdString(*json)) : QJsonDocument();
+  applySettingsDocument(document);
+  if(document.isObject()) {
+    readUccdAsync(this,QStringLiteral("GetPowerDeviceStatusJSON"),{},[this](std::optional<QVariant> val){
+      if(val) showStatus(val->toString());
+    });
+  }
+}
+
+void PowerDevicesTab::reloadAsync() {
+  readUccdBatch(this,{QStringLiteral("GetPowerDeviceSettingsJSON"),QStringLiteral("GetPowerDeviceStatusJSON")},
+    [this](const QVariantMap &values){
+      const auto document=values.contains(QStringLiteral("GetPowerDeviceSettingsJSON"))
+        ? QJsonDocument::fromJson(values.value(QStringLiteral("GetPowerDeviceSettingsJSON")).toString().toUtf8())
+        : QJsonDocument();
+      applySettingsDocument(document);
+      if(document.isObject() && values.contains(QStringLiteral("GetPowerDeviceStatusJSON")))
+        showStatus(values.value(QStringLiteral("GetPowerDeviceStatusJSON")).toString());
+    });
+}
+
+void PowerDevicesTab::applySettingsDocument(const QJsonDocument &document) {
   const bool available=document.isObject();
   m_save->setEnabled(available && !readOnlyPreview);m_scan->setEnabled(available && !readOnlyPreview);
   m_wakeOnlyLidKbd->setEnabled(available && !readOnlyPreview);
@@ -260,7 +282,6 @@ void PowerDevicesTab::reload() {
     m_devices->setItem(row,4,new QTableWidgetItem("—"));
   }
   filter();
-  if(auto status=m_client->getPowerDeviceStatusJSON()) showStatus(QString::fromStdString(*status));
 }
 
 QJsonObject PowerDevicesTab::collect() const {
@@ -303,7 +324,7 @@ void PowerDevicesTab::save() {
   m_client->setPowerDeviceSettingsJSONAsync(json,this,[this](bool ok,const QString &) {
     m_save->setEnabled(!readOnlyPreview);
     m_scan->setEnabled(!readOnlyPreview);
-    if(ok) {emit message("Power policies saved; applying to the current mode");reload();}
+    if(ok) {emit message("Power policies saved; applying to the current mode");reloadAsync();}
     else {emit message("Power policies could not be saved; check values and daemon logs");m_status->setText("Failed to save power policies");}
   });
 }
@@ -316,7 +337,7 @@ void PowerDevicesTab::scan() {
   m_client->scanPowerDevicesAsync(this,[this](bool ok,const QString &) {
     m_scan->setEnabled(!readOnlyPreview);
     m_save->setEnabled(!readOnlyPreview);
-    if(ok) {emit message("Hardware scan complete; existing per-mode settings preserved");reload();}
+    if(ok) {emit message("Hardware scan complete; existing per-mode settings preserved");reloadAsync();}
     else {emit message("Hardware scan failed");m_status->setText("Hardware scan failed");}
   });
 }
