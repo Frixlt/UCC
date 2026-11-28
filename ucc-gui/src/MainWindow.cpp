@@ -432,7 +432,11 @@ void MainWindow::setupUI()
     }
     if(m_fanControlTab && (row==2 || row==3)) {
       m_fanControlTab->setWaterCoolerMode(row==3);
-      m_fanControlTab->findChild<QTabWidget *>("coolingPages")->setCurrentIndex(row-2);
+      if ( auto *coolingPages = m_fanControlTab->findChild<QTabWidget *>( QStringLiteral( "coolingPages" ) ) ) {
+        if ( row == 3 && coolingPages->count() > 1 )
+          coolingPages->setTabVisible( 1, true );
+        coolingPages->setCurrentIndex( row - 2 );
+      }
     }
     const bool samePage=m_tabs->currentIndex()==pages[row];
     m_tabs->setCurrentIndex(pages[row]);showNavigationHeading(row);
@@ -470,7 +474,10 @@ void MainWindow::setupUI()
       m_aboutNavButton->setChecked(false);
     }
     int row=index<3 ? index : index+1;
-    if(index==2 && m_fanControlTab) row=2+m_fanControlTab->findChild<QTabWidget *>("coolingPages")->currentIndex();
+    if(index==2 && m_fanControlTab) {
+      if ( auto *coolingPages = m_fanControlTab->findChild<QTabWidget *>( QStringLiteral( "coolingPages" ) ) )
+        row = 2 + coolingPages->currentIndex();
+    }
     const QSignalBlocker blocked(navigation);navigation->setCurrentRow(row);showNavigationHeading(row);
     m_entrance->play();
   });
@@ -3049,6 +3056,8 @@ void MainWindow::applyWaterCoolerSupported( bool supported )
     if ( auto *row = m_waterCoolerStatusBarLabel->parentWidget() )
       row->setVisible( supported );
   }
+  if ( m_waterCoolerButton )
+    m_waterCoolerButton->setVisible( supported );
   if ( m_dashboardTab )
     m_dashboardTab->setWaterCoolerSupported( supported );
   if ( m_fanControlTab )
@@ -3136,6 +3145,7 @@ void MainWindow::fetchStartupCapabilities()
   // so startup never fires an unthrottled D-Bus burst against uccd's per-sender Polkit cap.
   const QStringList capabilityMethods = {
     QStringLiteral( "GetWaterCoolerSupported" ),
+    QStringLiteral( "GetWaterCoolerAvailable" ),
     QStringLiteral( "GetHwpDynamicBoostSupported" ),
     QStringLiteral( "GetCTGPAdjustmentSupported" ),
     QStringLiteral( "GetNVIDIAPowerCTRLAvailable" ),
@@ -3153,8 +3163,13 @@ void MainWindow::fetchStartupCapabilities()
     if ( m_closing )
       return;
 
-    if ( values.contains( QStringLiteral( "GetWaterCoolerSupported" ) ) )
-      applyWaterCoolerSupported( values.value( QStringLiteral( "GetWaterCoolerSupported" ) ).toBool() );
+    if ( values.contains( QStringLiteral( "GetWaterCoolerSupported" ) )
+         || values.contains( QStringLiteral( "GetWaterCoolerAvailable" ) ) )
+    {
+      const bool wcSupported = values.value( QStringLiteral( "GetWaterCoolerSupported" ) ).toBool()
+                            || values.value( QStringLiteral( "GetWaterCoolerAvailable" ) ).toBool();
+      applyWaterCoolerSupported( wcSupported );
+    }
 
     if ( values.contains( QStringLiteral( "GetHwpDynamicBoostSupported" ) ) )
       applyHwpDynamicBoostSupported( values.value( QStringLiteral( "GetHwpDynamicBoostSupported" ) ).toBool() );

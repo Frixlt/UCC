@@ -220,26 +220,30 @@ void DashboardTab::setupUI()
     }
     l->addWidget(statsWidget);
   };
-  auto *cpu=FluentTheme::createCard();auto *cpuLayout=new QVBoxLayout(cpu);cpuLayout->setContentsMargins(16,16,16,16);cpuLayout->setSpacing(0);cpuLayout->setAlignment(Qt::AlignTop);
+  auto *cpu=FluentTheme::createCard();auto *cpuLayout=new QVBoxLayout(cpu);cpuLayout->setContentsMargins(16,16,16,16);cpuLayout->setSpacing(0);
   auto *cpuHead=title("CPU");cpuHead->setFixedHeight(24);cpuLayout->addWidget(cpuHead);cpuLayout->addSpacing(4);
   auto *cpuModel=muted(m_cpuModel.isEmpty() ? "Processor" : m_cpuModel);cpuModel->setFixedHeight(28);cpuModel->setAlignment(Qt::AlignLeft|Qt::AlignTop);cpuLayout->addWidget(cpuModel);
   addMetrics(cpuLayout,m_cpuTempLabel,m_fanSpeedLabel,m_cpuFrequencyLabel,m_cpuPowerLabel,&m_fanRpmLabel,"cpuFanRpmLabel");
   m_cpuLimitsRow=new QWidget;m_cpuLimitsRow->setObjectName("cpuLimitsRow");m_cpuLimitsRow->setAttribute(Qt::WA_StyledBackground);
-  auto *cpuLimitsLayout=new QHBoxLayout(m_cpuLimitsRow);cpuLimitsLayout->setContentsMargins(12,6,12,6);cpuLimitsLayout->setSpacing(6);
-  m_cpuLimitsLabel=muted("");m_cpuLimitsLabel->setObjectName("cpuLimitsLabel");m_cpuLimitsLabel->setWordWrap(true);
-  cpuLimitsLayout->addWidget(m_cpuLimitsLabel,1);
-  m_cpuLimitsRow->hide();cpuLayout->addSpacing(12);cpuLayout->addWidget(m_cpuLimitsRow);
+  auto *cpuLimitsLayout=new QVBoxLayout(m_cpuLimitsRow);cpuLimitsLayout->setContentsMargins(12,10,12,10);cpuLimitsLayout->setSpacing(3);
+  auto *cpuLimitsCaption=new QLabel("Power & thermal limits");cpuLimitsCaption->setObjectName("limitsCaption");cpuLimitsCaption->setWordWrap(false);
+  m_cpuLimitsLabel=new QLabel("");m_cpuLimitsLabel->setObjectName("cpuLimitsLabel");m_cpuLimitsLabel->setWordWrap(true);
+  cpuLimitsLayout->addWidget(cpuLimitsCaption);
+  cpuLimitsLayout->addWidget(m_cpuLimitsLabel);
+  m_cpuLimitsRow->hide();cpuLayout->addSpacing(12);cpuLayout->addStretch(1);cpuLayout->addWidget(m_cpuLimitsRow);
   metrics->addWidget(cpu,1);
-  auto *gpu=FluentTheme::createCard();auto *gpuLayout=new QVBoxLayout(gpu);gpuLayout->setContentsMargins(16,16,16,16);gpuLayout->setSpacing(0);gpuLayout->setAlignment(Qt::AlignTop);
+  auto *gpu=FluentTheme::createCard();auto *gpuLayout=new QVBoxLayout(gpu);gpuLayout->setContentsMargins(16,16,16,16);gpuLayout->setSpacing(0);
   auto *gpuHeader=new QWidget;gpuHeader->setFixedHeight(24);auto *gpuHead=new QHBoxLayout(gpuHeader);gpuHead->setContentsMargins(0,0,0,0);gpuHead->addWidget(title("GPU"),1);
   m_gpuToggleButton=new QPushButton("Show iGPU");m_gpuToggleButton->setStyleSheet("padding: 3px 8px; min-height: 14px;");m_gpuToggleButton->hide();gpuHead->addWidget(m_gpuToggleButton);gpuLayout->addWidget(gpuHeader);gpuLayout->addSpacing(4);
   m_gpuHeaderLabel=muted(!m_dGpuModel.isEmpty() ? m_dGpuModel : m_iGpuModel.isEmpty() ? "Graphics processor" : m_iGpuModel);
   m_gpuHeaderLabel->setFixedHeight(28);m_gpuHeaderLabel->setAlignment(Qt::AlignLeft|Qt::AlignTop);gpuLayout->addWidget(m_gpuHeaderLabel);
-  m_dGpuGaugeContainer=new QWidget;auto *dLayout=new QVBoxLayout(m_dGpuGaugeContainer);dLayout->setContentsMargins(0,0,0,0);dLayout->setSpacing(0);dLayout->setAlignment(Qt::AlignTop);
+  m_dGpuGaugeContainer=new QWidget;auto *dLayout=new QVBoxLayout(m_dGpuGaugeContainer);dLayout->setContentsMargins(0,0,0,0);dLayout->setSpacing(0);
   addMetrics(dLayout,m_gpuTempLabel,m_gpuFanSpeedLabel,m_gpuFrequencyLabel,m_gpuPowerLabel,&m_gpuFanRpmLabel,"gpuFanRpmLabel");
   m_dGpuExtraHSep=new QFrame;m_dGpuExtraHSep->hide();dLayout->addWidget(m_dGpuExtraHSep);
   m_dGpuExtraRow=new QWidget;m_dGpuExtraRow->setObjectName("gpuDetails");m_dGpuExtraRow->setAttribute(Qt::WA_StyledBackground);
-  auto *extra=new QGridLayout(m_dGpuExtraRow);extra->setContentsMargins(12,8,12,8);extra->setHorizontalSpacing(8);extra->setVerticalSpacing(4);
+  auto *gpuDetailsVBox=new QVBoxLayout(m_dGpuExtraRow);gpuDetailsVBox->setContentsMargins(12,10,12,10);gpuDetailsVBox->setSpacing(8);
+  m_gpuNvmlMetricsWidget=new QWidget;
+  auto *extra=new QGridLayout(m_gpuNvmlMetricsWidget);extra->setContentsMargins(0,0,0,0);extra->setHorizontalSpacing(8);extra->setVerticalSpacing(4);
   int col=0;
   for(auto field: {std::tuple<QString,QString,QLabel**>{"GPU load","%",&m_gpuComputeUtilLabel},{"VRAM load","%",&m_gpuMemoryUtilLabel},{"P-State","",&m_gpuPstateLabel},{"Clock offset","MHz",&m_gpuClockOffsetLabel}}){
     const int row=col/2,column=(col%2)*3;
@@ -250,9 +254,18 @@ void DashboardTab::setupUI()
     extra->addWidget(reading,row,column+1);extra->setColumnStretch(column+1,1);++col;
   }
   auto *detailDivider=new QFrame;detailDivider->setObjectName("metricDivider");detailDivider->setFixedWidth(1);extra->addWidget(detailDivider,0,2,2,1);
-  m_gpuPowerLimitsLabel=muted("");m_gpuPowerLimitsLabel->setObjectName("gpuPowerLimitsLabel");m_gpuPowerLimitsLabel->setWordWrap(true);m_gpuPowerLimitsLabel->hide();
-  extra->addWidget(m_gpuPowerLimitsLabel,2,0,1,5);
-  m_dGpuExtraRow->hide();dLayout->addSpacing(12);dLayout->addWidget(m_dGpuExtraRow);gpuLayout->addWidget(m_dGpuGaugeContainer);
+  gpuDetailsVBox->addWidget(m_gpuNvmlMetricsWidget);
+  m_gpuPowerLimitsDivider=new QFrame;m_gpuPowerLimitsDivider->setObjectName("limitsDivider");m_gpuPowerLimitsDivider->setFixedHeight(1);m_gpuPowerLimitsDivider->hide();
+  gpuDetailsVBox->addWidget(m_gpuPowerLimitsDivider);
+  m_gpuPowerLimitsContainer=new QWidget;
+  auto *gpuLimitsLayout=new QHBoxLayout(m_gpuPowerLimitsContainer);gpuLimitsLayout->setContentsMargins(0,0,0,0);gpuLimitsLayout->setSpacing(8);
+  auto *gpuLimitsCaption=new QLabel("Power limits");gpuLimitsCaption->setObjectName("limitsCaption");gpuLimitsCaption->setWordWrap(false);
+  m_gpuPowerLimitsLabel=new QLabel("");m_gpuPowerLimitsLabel->setObjectName("gpuPowerLimitsLabel");m_gpuPowerLimitsLabel->setWordWrap(true);m_gpuPowerLimitsLabel->setAlignment(Qt::AlignRight|Qt::AlignVCenter);m_gpuPowerLimitsLabel->hide();
+  gpuLimitsLayout->addWidget(gpuLimitsCaption);
+  gpuLimitsLayout->addWidget(m_gpuPowerLimitsLabel,1);
+  m_gpuPowerLimitsContainer->hide();
+  gpuDetailsVBox->addWidget(m_gpuPowerLimitsContainer);
+  m_dGpuExtraRow->hide();dLayout->addSpacing(12);dLayout->addStretch(1);dLayout->addWidget(m_dGpuExtraRow);gpuLayout->addWidget(m_dGpuGaugeContainer,1);
   m_iGpuGaugeContainer=new QWidget;auto *iLayout=new QVBoxLayout(m_iGpuGaugeContainer);iLayout->setContentsMargins(0,0,0,0);iLayout->setSpacing(0);iLayout->setAlignment(Qt::AlignTop);
   addMetrics(iLayout,m_iGpuTempLabel,m_iGpuFanSpeedLabel,m_iGpuFrequencyLabel,m_iGpuPowerLabel);m_iGpuGaugeContainer->hide();gpuLayout->addWidget(m_iGpuGaugeContainer);metrics->addWidget(gpu,1);
   layout->addLayout(metrics);
@@ -807,6 +820,12 @@ void DashboardTab::updateDGpuExtraRowVisibility()
     m_systemMonitor->dGpuCtgpW() > 0 ||
     m_systemMonitor->dGpuDynamicBoostW() >= 0;
   const bool show = hasNvml || hasPowerLimits;
+  if ( m_gpuNvmlMetricsWidget )
+    m_gpuNvmlMetricsWidget->setVisible( hasNvml );
+  if ( m_gpuPowerLimitsDivider )
+    m_gpuPowerLimitsDivider->setVisible( hasNvml && hasPowerLimits );
+  if ( m_gpuPowerLimitsContainer )
+    m_gpuPowerLimitsContainer->setVisible( hasPowerLimits );
   m_dGpuExtraRow->setVisible( show );
   if ( m_dGpuExtraHSep )
     m_dGpuExtraHSep->setVisible( show );

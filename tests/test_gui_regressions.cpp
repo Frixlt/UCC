@@ -78,6 +78,8 @@ class ReproAuditDaemon : public QDBusVirtualObject {
   bool m_failControl = false;
   QString m_dGpuInfoJson;
   int m_capabilityDelayMs = 0;
+  bool m_waterCoolerSupported = false;
+  bool m_waterCoolerAvailable = false;
   bool m_visualFixture = false;
 
   QString currentSettingsJson() const {
@@ -121,6 +123,8 @@ public:
       m_failControl = false;
       m_dGpuInfoJson.clear();
       m_capabilityDelayMs = 0;
+      m_waterCoolerSupported = false;
+      m_waterCoolerAvailable = false;
       m_visualFixture = false;
       bus.send(msg.createReply(true));
       return true;
@@ -182,6 +186,12 @@ public:
     }
     if (method == QStringLiteral("TestDGpuInfo")) {
       m_dGpuInfoJson = msg.arguments().value(0).toString();
+      bus.send(msg.createReply(true));
+      return true;
+    }
+    if (method == QStringLiteral("TestWaterCoolerFlags")) {
+      m_waterCoolerSupported = msg.arguments().value(0).toBool();
+      m_waterCoolerAvailable = msg.arguments().value(1).toBool();
       bus.send(msg.createReply(true));
       return true;
     }
@@ -307,12 +317,19 @@ public:
       bus.send(msg.createReply(true));
       return true;
     }
+    if (method == QStringLiteral("GetWaterCoolerSupported")) {
+      bus.send(msg.createReply(m_waterCoolerSupported));
+      return true;
+    }
+    if (method == QStringLiteral("GetWaterCoolerAvailable")) {
+      bus.send(msg.createReply(m_waterCoolerAvailable));
+      return true;
+    }
     if (method.endsWith(QStringLiteral("Supported")) ||
         method == QStringLiteral("GetWebcamSWStatus") ||
         method == QStringLiteral("GetFnLockStatus") ||
         method == QStringLiteral("IsWaterCoolerEnabled") ||
-        method == QStringLiteral("GetWaterCoolerConnected") ||
-        method == QStringLiteral("GetWaterCoolerAvailable")) {
+        method == QStringLiteral("GetWaterCoolerConnected")) {
       bus.send(msg.createReply(false));
       return true;
     }
@@ -753,6 +770,32 @@ private slots:
              qPrintable(QString("N12: MainWindow ctor blocked UI thread for %1 ms on sync "
                                 "GetWaterCoolerSupported/GetHwpDynamicBoostSupported")
                             .arg(elapsedMs)));
+  }
+
+  void watercool_nav_opens_when_available_even_if_supported_false() {
+    control(QStringLiteral("TestWaterCoolerFlags"), {false, true});
+    const auto resetFlags = qScopeGuard([&] {
+      control(QStringLiteral("TestWaterCoolerFlags"), {false, false});
+    });
+
+    ucc::MainWindow window;
+    auto *navigation = window.findChild<QListWidget *>(QStringLiteral("navigation"));
+    auto *pages = window.findChild<QTabWidget *>(QStringLiteral("pages"));
+    auto *coolingPages = window.findChild<QTabWidget *>(QStringLiteral("coolingPages"));
+    QVERIFY(navigation != nullptr);
+    QVERIFY(pages != nullptr);
+    QVERIFY(coolingPages != nullptr);
+
+    QTRY_VERIFY_WITH_TIMEOUT(
+        (navigation->item(3)->flags() & Qt::ItemIsEnabled) && coolingPages->isTabVisible(1),
+        3000);
+
+    navigation->setCurrentRow(3);
+    QCoreApplication::processEvents();
+
+    QCOMPARE(pages->currentIndex(), 2);
+    QCOMPARE(coolingPages->currentIndex(), 1);
+    QVERIFY(coolingPages->isTabVisible(1));
   }
 
   // N13: KeyboardVisualizerWidget ctor / DetectLayout must not block the UI
