@@ -24,7 +24,9 @@ pub async fn run_charging(
                 crate::client::with_rpc_timeout(client.proxy().get_charging_priorities_available())
                     .await
                     .unwrap_or_else(|_| "[]".to_string());
-            let ch = client.get_charging_metrics().await;
+            let ch = client
+                .get_charging_metrics_with_profiles(Some(&profiles_avail_raw))
+                .await;
 
             let profiles_list = parse_json_array_to_list(&profiles_avail_raw);
             let priorities_list = parse_json_array_to_list(&priorities_avail_raw);

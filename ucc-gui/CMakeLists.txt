@@ -127,41 +127,9 @@ target_link_libraries(ucc-gui PRIVATE ucc-window-activation)
 
 if( BUILD_TESTS )
   find_package( Qt6 REQUIRED COMPONENTS Test )
-  set( UCC_GUI_TEST_SOURCES
-    tests/test_gui_memory_lifetime.cpp
-    resources/fluent.qrc
-    src/FluentTheme.cpp
-    inc/FluentTheme.hpp
-    src/NotificationCenter.cpp
-    inc/NotificationCenter.hpp
-    src/ProfileManager.cpp
-    inc/ProfileManager.hpp
-    src/SystemMonitor.cpp
-    inc/SystemMonitor.hpp
-        src/PowerDevicesTab.cpp
-    inc/PowerDevicesTab.hpp
-    src/MonitorTab.cpp
-    inc/MonitorTab.hpp
-    src/DashboardTab.cpp
-    inc/DashboardTab.hpp
-    src/HardwareTab.cpp
-    inc/HardwareTab.hpp
-    src/FanControlTab.cpp
-    inc/FanControlTab.hpp
-    src/FanCurveEditorWidget.cpp
-    inc/FanCurveEditorWidget.hpp
-    src/PumpCurveEditorWidget.cpp
-    inc/PumpCurveEditorWidget.hpp
-    src/KeyboardVisualizerWidget.cpp
-    inc/KeyboardVisualizerWidget.hpp
-    src/DetectLayout.cpp
-    inc/DetectLayout.hpp
-    src/AssignKeyZones.cpp
-    inc/AssignKeyZones.hpp
-    inc/BatterySettingsWidget.hpp
-    inc/CpuCoreSelectionWidget.hpp
-    inc/FluentToggle.hpp
-  )
+  set( UCC_GUI_TEST_SOURCES ${UCC_GUI_SOURCES} ${UCC_GUI_HEADERS} ${UCC_GUI_RESOURCES} )
+  list( REMOVE_ITEM UCC_GUI_TEST_SOURCES src/main.cpp )
+  list( APPEND UCC_GUI_TEST_SOURCES tests/test_gui_memory_lifetime.cpp )
   add_executable( test_gui_memory_lifetime ${UCC_GUI_TEST_SOURCES} )
   target_include_directories( test_gui_memory_lifetime PRIVATE
     inc/

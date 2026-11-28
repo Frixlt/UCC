@@ -38,6 +38,11 @@ public:
   }
   void reload(const QString& statusOverride={}) {
     const auto generation=++m_generation;
+    if(!m_client) {
+      m_apply->setEnabled(false);
+      m_status->setText(statusOverride.isEmpty() ? QStringLiteral("Service unavailable") : statusOverride);
+      return;
+    }
     readUccdBatch(this,{"GetChargingProfilesAvailable","GetCurrentChargingProfile","GetChargingPrioritiesAvailable","GetCurrentChargingPriority",
       "GetChargeStartAvailableThresholds","GetChargeEndAvailableThresholds","GetChargeType","GetChargeStartThreshold","GetChargeEndThreshold"},
       [this,generation,statusOverride](const QVariantMap& data) {
@@ -67,7 +72,7 @@ public:
         m_limit->setCurrentIndex(m_limit->findData(preset));
         const bool available=m_mode->count()>0 || m_priority->count()>0 || m_thresholds;
         m_mode->setEnabled(!readOnlyPreview);m_priority->setEnabled(!readOnlyPreview);m_limit->setEnabled(!readOnlyPreview);
-        m_apply->setEnabled(available && !readOnlyPreview);
+        m_apply->setEnabled(available && !readOnlyPreview && m_client!=nullptr);
         if(!statusOverride.isEmpty()) m_status->setText(statusOverride);
         else m_status->setText(available ? "Global charging settings" : "Charging controls are not supported by this device.");
       });
@@ -116,29 +121,36 @@ private:
       m_status->setText("Charging settings saved.");
       return;
     }
-    struct ApplyState {
-      qsizetype remaining=0;
+    struct ApplyChain {
+      QVector<PendingOp> ops;
+      qsizetype index=0;
       bool allOk=true;
     };
-    auto state=std::make_shared<ApplyState>();
-    state->remaining=ops.size();
+    auto chain=std::make_shared<ApplyChain>();
+    chain->ops=std::move(ops);
     m_apply->setEnabled(false);
     m_status->setText("Saving charging settings…");
     QPointer<BatterySettingsWidget> self(this);
-    for(auto &op : ops) {
-      op.dispatch([self,state](bool ok,const QString&) {
-        if(!self) return;
-        state->allOk = state->allOk && ok;
-        if(--state->remaining == 0) {
-          if(state->allOk) {
-            self->reload(QStringLiteral("Charging settings saved."));
-          } else {
-            self->m_apply->setEnabled(!readOnlyPreview);
-            self->m_status->setText("Some charging settings could not be saved. Reload the page to check the current state.");
-          }
+    auto runNext=std::make_shared<std::function<void()>>();
+    *runNext=[self,chain,runNext]() {
+      if(!self) return;
+      if(chain->index>=chain->ops.size()) {
+        if(chain->allOk) {
+          self->reload(QStringLiteral("Charging settings saved."));
+        } else {
+          self->m_apply->setEnabled(!readOnlyPreview && self->m_client!=nullptr);
+          self->m_status->setText("Some charging settings could not be saved. Reload the page to check the current state.");
         }
+        return;
+      }
+      const auto current=chain->index++;
+      chain->ops[current].dispatch([self,chain,runNext](bool ok,const QString&) {
+        if(!self) return;
+        chain->allOk = chain->allOk && ok;
+        (*runNext)();
       });
-    }
+    };
+    (*runNext)();
   }
   UccdClient* m_client;
   QFormLayout* m_form;

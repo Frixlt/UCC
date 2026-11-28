@@ -18,6 +18,7 @@ class PowerDevicesTab : public QWidget {
 public:
   explicit PowerDevicesTab(UccdClient *client,QWidget *parent=nullptr);
   void reload();
+  QJsonObject collect() const;
 signals:
   void message(const QString &text);
 private:
@@ -27,7 +28,6 @@ private:
   void scan();
   void showStatus(const QString &json);
   void filter();
-  QJsonObject collect() const;
   UccdClient *m_client;
   QJsonObject m_settings;
   QJsonArray m_entries;

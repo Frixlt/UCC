@@ -96,6 +96,8 @@ impl NotificationMonitorParser {
                         } else if Self::is_notify_header(line) && !self.header_from_self(line) {
                             self.awaiting_app_name = true;
                         }
+                    } else {
+                        self.awaiting_app_name = false;
                     }
                 } else {
                     self.awaiting_app_name = false;
@@ -189,6 +191,24 @@ mod tests {
         assert_eq!(
             parser.feed_bytes(external, t0 + Duration::from_millis(500)),
             1
+        );
+    }
+
+    #[test]
+    fn invalid_utf8_line_clears_awaiting_app_name() {
+        let mut parser = NotificationMonitorParser::new(None);
+        let t0 = Instant::now();
+        let header = b"method call time=1.0 sender=:1.88 -> destination=:1.5 serial=1 path=/org/freedesktop/Notifications; interface=org.freedesktop.Notifications; member=Notify\n";
+        assert_eq!(parser.feed_bytes(header, t0), 0);
+        // Invalid UTF-8 where app_name line would be must clear awaiting_app_name
+        assert_eq!(parser.feed_bytes(&[0xff, 0xfe, b'\n'], t0), 0);
+        // Subsequent unrelated string line must NOT trigger a spurious emit
+        assert_eq!(
+            parser.feed_bytes(
+                b"   string \"unrelated\"\n",
+                t0 + Duration::from_millis(200)
+            ),
+            0
         );
     }
 }

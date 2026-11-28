@@ -471,8 +471,8 @@ pub enum ChargingAction {
         /// Start charging threshold % (0-100)
         #[arg(value_parser = clap::value_parser!(i32).range(0..=100))]
         start: i32,
-        /// End / stop charging threshold % (0-100)
-        #[arg(value_parser = clap::value_parser!(i32).range(0..=100))]
+        /// End / stop charging threshold % (1-100)
+        #[arg(value_parser = clap::value_parser!(i32).range(1..=100))]
         end: i32,
     },
 }

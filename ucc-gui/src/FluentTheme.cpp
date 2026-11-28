@@ -276,7 +276,7 @@ QLabel#heroUnit { font-size: 18px; color: @secondary; }
 QLabel#metricValue { font-size: 18px; font-weight: 600; color: @text; }
 QLabel#metricUnit { font-size: 12px; color: @secondary; }
 QLabel#metadataValue { font-size: 13px; color: @secondary; }
-QWidget#gpuDetails { background: @inset; border: none; border-radius: 6px; }
+QWidget#gpuDetails, QWidget#cpuLimitsRow { background: @inset; border: none; border-radius: 6px; }
 QLabel#detailValue { font-size: 13px; font-weight: 600; color: @text; }
 QLabel#settingValue { font-size: 14px; font-weight: 600; color: @accent; }
 QFrame#metricDivider { border: none; background: @border; }

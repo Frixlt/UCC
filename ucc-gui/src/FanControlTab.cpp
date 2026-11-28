@@ -509,19 +509,26 @@ void FanControlTab::onFanProfileComboRenamed()
     return;
   }
 
-  if ( m_profileManager->renameFanProfile( fanProfileId, newName ) ) {
-    m_fanProfileCombo->setItemText( idx, newName );
-    emit fanProfileRenamed( oldName, newName );
+  m_profileManager->renameFanProfileAsync( fanProfileId, newName, this,
+    [this, fanProfileId, oldName, newName]( bool ok, const QString & ) {
+      if ( !m_fanProfileCombo ) return;
+      if ( ok ) {
+        int curIdx = m_fanProfileCombo->findData( fanProfileId );
+        if ( curIdx >= 0 )
+          m_fanProfileCombo->setItemText( curIdx, newName );
+        emit fanProfileRenamed( oldName, newName );
 
-    // Find the parent MainWindow to update the status bar
-    if ( auto *mw = qobject_cast< QMainWindow * >( window() ) )
-    {
-      if ( auto *sb = mw->statusBar() )
-        sb->showMessage( QString("Fan profile renamed from '%1' to '%2'").arg( oldName, newName ) );
-    }
-  } else {
-    m_fanProfileCombo->setEditText( oldName );
-  }
+        // Find the parent MainWindow to update the status bar
+        if ( auto *mw = qobject_cast< QMainWindow * >( window() ) )
+        {
+          if ( auto *sb = mw->statusBar() )
+            sb->showMessage( QString("Fan profile renamed from '%1' to '%2'").arg( oldName, newName ) );
+        }
+      } else {
+        if ( m_fanProfileCombo->currentData().toString() == fanProfileId )
+          m_fanProfileCombo->setEditText( oldName );
+      }
+    } );
 }
 
 void FanControlTab::setWaterCoolerEnabled( bool enabled )

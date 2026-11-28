@@ -15,6 +15,20 @@ pub async fn run_gpu(client: &CliClient, json_mode: bool) -> Result<(), i32> {
         client.get_active_profile_json(),
     );
 
+    if let (Err(err), Err(_), Err(_)) = (&ctgp_avail_res, &ctgp_max_res, &ctgp_def_res) {
+        if active_prof.is_none()
+            && gpu.temperature.is_none()
+            && gpu.frequency.is_none()
+            && gpu.power.is_none()
+            && gpu.fan_percent.is_none()
+            && igpu.temperature.is_none()
+            && igpu.frequency.is_none()
+            && igpu.power.is_none()
+        {
+            eprintln!("Error: Could not retrieve GPU status: {err}");
+            return Err(1);
+        }
+    }
     let ctgp_avail = ctgp_avail_res.ok();
     let ctgp_max = ctgp_max_res.ok().filter(|&v| v > 0);
     let ctgp_def = ctgp_def_res.ok().filter(|&v| v > 0);

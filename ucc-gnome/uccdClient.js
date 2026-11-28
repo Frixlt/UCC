@@ -89,6 +89,7 @@ export class UccdClient {
         this._watchId = Gio.bus_watch_name_on_connection(
             this._bus, BUS_NAME, Gio.BusNameWatcherFlags.NONE,
             () => {
+                if (this._destroyed) return;
                 this._cancellable.cancel();
                 this._cancellable = new Gio.Cancellable();
                 this._generation++;
@@ -96,6 +97,7 @@ export class UccdClient {
                 cb?.(true);
             },
             () => {
+                if (this._destroyed) return;
                 this._connected = false;
                 this._generation++;
                 this._cancellable.cancel();
@@ -356,5 +358,6 @@ export class UccdClient {
         }
         this._bus = null;
         this._connected = false;
+        this._onConnectionChanged = null;
     }
 }

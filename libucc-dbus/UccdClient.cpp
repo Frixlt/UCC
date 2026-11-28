@@ -112,6 +112,26 @@ void UccdClient::requestMonitoringSnapshot(bool includeControls, std::function<v
   readUccdBatch(context ? context : this, methods, std::move(ready));
 }
 
+namespace {
+template <typename Fn>
+void connectWatcherOnce(QDBusPendingCallWatcher *watcher, QObject *owner, Fn &&fn)
+{
+  auto handled = std::make_shared<bool>(false);
+  auto invoke = [watcher, handled, fn = std::forward<Fn>(fn)](QDBusPendingCallWatcher *w) mutable {
+    if (*handled) return;
+    *handled = true;
+    fn(w);
+  };
+  QObject::connect(watcher, &QDBusPendingCallWatcher::finished, owner, invoke);
+  if (watcher->isFinished()) {
+    QPointer<QDBusPendingCallWatcher> wGuard(watcher);
+    QMetaObject::invokeMethod(owner, [wGuard, invoke]() mutable {
+      if (wGuard) invoke(wGuard.data());
+    }, Qt::QueuedConnection);
+  }
+}
+} // namespace
+
 void UccdClient::setDisplayBrightnessAsync(int brightness, std::function<void(bool)> ready, QObject *context)
 {
   if (!mayDispatchUccdMethod("SetDisplayBrightness") || !isConnected()) {
@@ -125,9 +145,9 @@ void UccdClient::setDisplayBrightnessAsync(int brightness, std::function<void(bo
   auto *watcher = new QDBusPendingCallWatcher(
     QDBusConnection::systemBus().asyncCall(msg, methodTimeoutMs(QStringLiteral("SetDisplayBrightness"))), owner);
   QPointer<QObject> guard(owner);
-  connect(watcher, &QDBusPendingCallWatcher::finished, owner, [watcher, guard, ready = std::move(ready)] {
-    const QDBusPendingReply<bool> reply = *watcher;
-    watcher->deleteLater();
+  connectWatcherOnce(watcher, owner, [watcher, guard, ready = std::move(ready)](QDBusPendingCallWatcher *finished) {
+    const QDBusPendingReply<bool> reply = *finished;
+    if (finished == watcher) watcher->deleteLater();
     if (!guard || !ready) return;
     ready(!reply.isError() && reply.value());
   });
@@ -594,9 +614,8 @@ static QDBusPendingCallWatcher *dispatchAsyncBoolProfileCall(
   QObject *owner = context ? context : defaultOwner;
   auto *watcher = new QDBusPendingCallWatcher( pending, owner );
   QPointer< QObject > guard( owner );
-  QObject::connect(
+  connectWatcherOnce(
     watcher,
-    &QDBusPendingCallWatcher::finished,
     owner,
     [watcher, guard, cb = std::move( callback ), rejectMessage]( QDBusPendingCallWatcher *finished ) {
       QDBusPendingReply< bool > reply = *finished;
@@ -709,9 +728,8 @@ QDBusPendingCallWatcher *UccdClient::callBoolAsync(
   QObject *owner = context ? context : this;
   auto *watcher = new QDBusPendingCallWatcher( pending, owner );
   QPointer< QObject > guard( owner );
-  QObject::connect(
+  connectWatcherOnce(
     watcher,
-    &QDBusPendingCallWatcher::finished,
     owner,
     [watcher, guard, cb = std::move( callback ), method]( QDBusPendingCallWatcher *finished ) {
       const QDBusMessage reply = finished->reply();
@@ -892,9 +910,8 @@ QDBusPendingCallWatcher *UccdClient::getModeButtonActionAsync(
   auto *watcher = new QDBusPendingCallWatcher( pending, owner );
   QPointer< QObject > guard( context );
   const bool hasContext = ( context != nullptr );
-  QObject::connect(
+  connectWatcherOnce(
     watcher,
-    &QDBusPendingCallWatcher::finished,
     owner,
     [watcher, guard, hasContext, cb = std::move( callback )]( QDBusPendingCallWatcher *finished ) {
       const QDBusMessage reply = finished->reply();

@@ -17,7 +17,7 @@ pub fn write_line_to<W: Write>(out: &mut W, line: &str) -> io::Result<bool> {
 /// Returns `Err(0)` on `BrokenPipe` so callers can exit cleanly with status 0.
 pub fn write_stdout_bytes(bytes: &[u8]) -> Result<(), i32> {
     let mut out = io::stdout().lock();
-    match out.write_all(bytes) {
+    match out.write_all(bytes).and_then(|()| out.flush()) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Err(0),
         Err(e) => {

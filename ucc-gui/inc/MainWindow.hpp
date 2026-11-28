@@ -193,6 +193,7 @@ namespace ucc
     QLabel *m_modeButtonStatusLabel = nullptr;
     QString m_lastModeButtonAction = QStringLiteral( "firmware" );
     bool m_modeButtonBusy = false;
+    bool m_modeButtonSynced = false;
     bool m_experimentalRisksAccepted = false;
     QPointer< QDialog > m_experimentalRiskDialog;
     bool m_experimentalPromptOpen = false;

@@ -183,26 +183,19 @@ PowerDevicesTab::PowerDevicesTab(UccdClient *client,QWidget *parent) : QWidget(p
       else {m_save->setEnabled(false);m_scan->setEnabled(false);m_wakeOnlyLidKbd->setEnabled(false);m_status->setText("Service unavailable");}
     });
   }
-  reload();
+  reloadAsync();
 }
 
 void PowerDevicesTab::reload() {
+  reloadAsync();
+}
+
+void PowerDevicesTab::reloadAsync() {
   if(!m_client) {
     m_save->setEnabled(false);m_scan->setEnabled(false);m_wakeOnlyLidKbd->setEnabled(false);
     m_status->setText("Service unavailable");
     return;
   }
-  const auto json=m_client->getPowerDeviceSettingsJSON();
-  const auto document=json ? QJsonDocument::fromJson(QByteArray::fromStdString(*json)) : QJsonDocument();
-  applySettingsDocument(document);
-  if(document.isObject()) {
-    readUccdAsync(this,QStringLiteral("GetPowerDeviceStatusJSON"),{},[this](std::optional<QVariant> val){
-      if(val) showStatus(val->toString());
-    });
-  }
-}
-
-void PowerDevicesTab::reloadAsync() {
   readUccdBatch(this,{QStringLiteral("GetPowerDeviceSettingsJSON"),QStringLiteral("GetPowerDeviceStatusJSON")},
     [this](const QVariantMap &values){
       const auto document=values.contains(QStringLiteral("GetPowerDeviceSettingsJSON"))
@@ -215,7 +208,7 @@ void PowerDevicesTab::reloadAsync() {
 }
 
 void PowerDevicesTab::applySettingsDocument(const QJsonDocument &document) {
-  const bool available=document.isObject();
+  const bool available=document.isObject() && m_client!=nullptr;
   m_save->setEnabled(available && !readOnlyPreview);m_scan->setEnabled(available && !readOnlyPreview);
   m_wakeOnlyLidKbd->setEnabled(available && !readOnlyPreview);
   if(!available) {m_status->setText("Per-device controls require the updated UCC daemon.");return;}

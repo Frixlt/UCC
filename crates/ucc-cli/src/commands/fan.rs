@@ -99,6 +99,7 @@ pub async fn run_fan(client: &CliClient, action: &FanAction, json_mode: bool) ->
         FanAction::Get { id } => {
             let builtin_res = with_rpc_timeout(client.proxy().get_fan_profile(id)).await;
             let builtin_err = builtin_res.as_ref().err().map(ToString::to_string);
+            let mut custom_err: Option<String> = None;
             let mut prof_json = builtin_res.ok();
             let mut display_name = id.clone();
 
@@ -122,18 +123,24 @@ pub async fn run_fan(client: &CliClient, action: &FanAction, json_mode: bool) ->
                         }
                     }
                     Err(err) => {
-                        if let Some(first_err) = builtin_err {
-                            eprintln!(
-                                "Error: Could not retrieve fan profile '{id}': {first_err} (custom fallback: {err})"
-                            );
-                            return Err(1);
-                        }
+                        custom_err = Some(err.to_string());
                     }
                 }
             }
 
             if is_empty_fan_profile_payload(prof_json.as_deref()) {
-                eprintln!("Error: Fan profile '{id}' not found");
+                match (builtin_err, custom_err) {
+                    (Some(b), Some(c)) => eprintln!(
+                        "Error: Could not retrieve fan profile '{id}': {b} (custom fallback: {c})"
+                    ),
+                    (Some(b), None) => {
+                        eprintln!("Error: Could not retrieve fan profile '{id}': {b}")
+                    }
+                    (None, Some(c)) => {
+                        eprintln!("Error: Could not retrieve custom fan profiles for '{id}': {c}")
+                    }
+                    (None, None) => eprintln!("Error: Fan profile '{id}' not found"),
+                }
                 return Err(1);
             }
 
@@ -177,6 +184,7 @@ pub async fn run_fan(client: &CliClient, action: &FanAction, json_mode: bool) ->
             // Find fan profile JSON and apply
             let builtin_res = with_rpc_timeout(client.proxy().get_fan_profile(id)).await;
             let builtin_err = builtin_res.as_ref().err().map(ToString::to_string);
+            let mut custom_err: Option<String> = None;
             let mut found_json = builtin_res.ok();
             if is_empty_fan_profile_payload(found_json.as_deref()) {
                 match with_rpc_timeout(client.proxy().get_custom_fan_profiles_json()).await {
@@ -194,18 +202,24 @@ pub async fn run_fan(client: &CliClient, action: &FanAction, json_mode: bool) ->
                         }
                     }
                     Err(err) => {
-                        if let Some(first_err) = builtin_err {
-                            eprintln!(
-                                "Error: Could not retrieve fan profile '{id}': {first_err} (custom fallback: {err})"
-                            );
-                            return Err(1);
-                        }
+                        custom_err = Some(err.to_string());
                     }
                 }
             }
 
             if is_empty_fan_profile_payload(found_json.as_deref()) {
-                eprintln!("Error: Fan profile not found");
+                match (builtin_err, custom_err) {
+                    (Some(b), Some(c)) => eprintln!(
+                        "Error: Could not retrieve fan profile '{id}': {b} (custom fallback: {c})"
+                    ),
+                    (Some(b), None) => {
+                        eprintln!("Error: Could not retrieve fan profile '{id}': {b}")
+                    }
+                    (None, Some(c)) => {
+                        eprintln!("Error: Could not retrieve custom fan profiles for '{id}': {c}")
+                    }
+                    (None, None) => eprintln!("Error: Fan profile not found"),
+                }
                 return Err(1);
             }
             let profile_content = found_json.unwrap_or_default();
@@ -213,8 +227,12 @@ pub async fn run_fan(client: &CliClient, action: &FanAction, json_mode: bool) ->
             // Remap keys: tableCPU->cpu, tableGPU->gpu, etc. per C++ baseline cmdFanSet
             let val = match serde_json::from_str::<Value>(&profile_content) {
                 Ok(v) if v.is_object() => v,
-                _ => {
-                    eprintln!("Error: Invalid fan profile JSON");
+                Ok(_) => {
+                    eprintln!("Error: Invalid fan profile JSON: expected object");
+                    return Err(1);
+                }
+                Err(err) => {
+                    eprintln!("Error: Invalid fan profile JSON: {err}");
                     return Err(1);
                 }
             };

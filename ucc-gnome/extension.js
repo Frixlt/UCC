@@ -400,8 +400,10 @@ class UccIndicator extends PanelMenu.Button {
         this._fnLockSwitch.connect('clicked', async () => {
             const val = this._fnLockSwitch.checked;
             const prev = this._state.fnLock;
+            const generation = this._connectionGeneration;
+            const seq = (this._fnLockReqSeq = (this._fnLockReqSeq ?? 0) + 1);
             const ok = await this._client.setFnLock(val);
-            if (this._destroyed) return;
+            if (this._destroyed || generation !== this._connectionGeneration || seq !== this._fnLockReqSeq) return;
             const resolved = ok ? val : prev;
             this._state.fnLock = resolved;
             this._fnLockSwitch.checked = resolved;
@@ -425,8 +427,10 @@ class UccIndicator extends PanelMenu.Button {
         this._webcamSwitch.connect('clicked', async () => {
             const val = this._webcamSwitch.checked;
             const prev = this._state.webcamEnabled;
+            const generation = this._connectionGeneration;
+            const seq = (this._webcamReqSeq = (this._webcamReqSeq ?? 0) + 1);
             const ok = await this._client.setWebcamEnabled(val);
-            if (this._destroyed) return;
+            if (this._destroyed || generation !== this._connectionGeneration || seq !== this._webcamReqSeq) return;
             const resolved = ok ? val : prev;
             this._state.webcamEnabled = resolved;
             this._webcamSwitch.checked = resolved;
@@ -440,12 +444,26 @@ class UccIndicator extends PanelMenu.Button {
         const brightnessRow = new St.BoxLayout({ style_class: 'ucc-hw-row', x_expand: true });
         this._brightnessSlider = new Slider.Slider(0.5);
         this._brightnessSlider.x_expand = true;
-        this._brightnessSlider.connect('notify::value', () => {
+        this._brightnessSlider.connect('notify::value', async () => {
             if (this._updatingControls) return;
             const val = Math.round(this._brightnessSlider.value * 100);
-            this._client.setDisplayBrightness(val);
-            this._state.displayBrightness = val;
+            const generation = this._connectionGeneration;
+            const seq = (this._brightnessReqSeq = (this._brightnessReqSeq ?? 0) + 1);
             this._brightnessValueLabel.text = `${val}%`;
+            const ok = await this._client.setDisplayBrightness(val);
+            if (this._destroyed || generation !== this._connectionGeneration || seq !== this._brightnessReqSeq) return;
+            if (ok) {
+                this._state.displayBrightness = val;
+            } else {
+                const prev = this._state.displayBrightness;
+                this._updatingControls = true;
+                try {
+                    this._brightnessSlider.value = prev / 100;
+                    this._brightnessValueLabel.text = `${prev}%`;
+                } finally {
+                    this._updatingControls = false;
+                }
+            }
         });
         this._brightnessValueLabel = new St.Label({
             text: '50%',
@@ -502,8 +520,9 @@ class UccIndicator extends PanelMenu.Button {
             const val = this._wcEnableSwitch.checked;
             const prev = this._state.wcEnabled;
             const generation = this._connectionGeneration;
+            const seq = (this._wcEnableReqSeq = (this._wcEnableReqSeq ?? 0) + 1);
             const ok = await this._client.enableWaterCooler(val);
-            if (this._destroyed || generation !== this._connectionGeneration) return;
+            if (this._destroyed || generation !== this._connectionGeneration || seq !== this._wcEnableReqSeq) return;
             const resolved = ok ? val : prev;
             this._state.wcEnabled = resolved;
             this._wcEnableSwitch.checked = resolved;
@@ -571,8 +590,9 @@ class UccIndicator extends PanelMenu.Button {
             btn.connect('clicked', async () => {
                 const prev = this._state.wcPumpVoltageCode;
                 const generation = this._connectionGeneration;
+                const seq = (this._wcPumpReqSeq = (this._wcPumpReqSeq ?? 0) + 1);
                 const ok = await this._client.setWaterCoolerPumpVoltage(code);
-                if (this._destroyed || generation !== this._connectionGeneration) return;
+                if (this._destroyed || generation !== this._connectionGeneration || seq !== this._wcPumpReqSeq) return;
                 this._state.wcPumpVoltageCode = ok ? code : prev;
                 this._updatePumpVoltageUI();
             });
@@ -597,13 +617,14 @@ class UccIndicator extends PanelMenu.Button {
             const val = this._wcLedSwitch.checked;
             const prev = this._state.wcLedEnabled;
             const generation = this._connectionGeneration;
+            const seq = (this._wcLedReqSeq = (this._wcLedReqSeq ?? 0) + 1);
             const ok = val
                 ? await this._client.setWaterCoolerLEDColor(
                     this._state.wcLedR, this._state.wcLedG,
                     this._state.wcLedB, this._state.wcLedMode,
                 )
                 : await this._client.turnOffWaterCoolerLED();
-            if (this._destroyed || generation !== this._connectionGeneration) return;
+            if (this._destroyed || generation !== this._connectionGeneration || seq !== this._wcLedReqSeq) return;
             const resolved = ok ? val : prev;
             this._state.wcLedEnabled = resolved;
             this._wcLedSwitch.checked = resolved;
@@ -684,8 +705,9 @@ class UccIndicator extends PanelMenu.Button {
             const row = this._makeChooserRow(name, isActive, async () => {
                 const prev = s.activeProfileFanId;
                 const generation = this._connectionGeneration;
+                const seq = (this._fanProfileReqSeq = (this._fanProfileReqSeq ?? 0) + 1);
                 const ok = await this._applyFanProfile(id);
-                if (this._destroyed || generation !== this._connectionGeneration) return;
+                if (this._destroyed || generation !== this._connectionGeneration || seq !== this._fanProfileReqSeq) return;
                 s.activeProfileFanId = ok ? id : prev;
                 this._rebuildFanProfileButtons();
             });
@@ -1219,7 +1241,8 @@ class UccIndicator extends PanelMenu.Button {
             this._uccrcMonitor = parent.monitor_directory(
                 Gio.FileMonitorFlags.NONE, null);
 
-            this._uccrcMonitor.connect('changed', (_monitor, changedFile, _otherFile, eventType) => {
+            this._uccrcMonitorChangedId = this._uccrcMonitor.connect('changed', (_monitor, changedFile, _otherFile, eventType) => {
+                if (this._destroyed) return;
                 // React to CREATED / CHANGED / CHANGES_DONE_HINT for uccrc
                 if (changedFile.get_basename() !== 'uccrc') return;
                 if (eventType !== Gio.FileMonitorEvent.CHANGES_DONE_HINT &&
@@ -1232,6 +1255,7 @@ class UccIndicator extends PanelMenu.Button {
                 }
                 this._uccrcReloadId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, () => {
                     this._uccrcReloadId = 0;
+                    if (this._destroyed) return GLib.SOURCE_REMOVE;
                     log('[UCC] uccrc changed, reloading profiles…');
                     this._loadProfiles();
                     return GLib.SOURCE_REMOVE;
@@ -1248,6 +1272,10 @@ class UccIndicator extends PanelMenu.Button {
             this._uccrcReloadId = 0;
         }
         if (this._uccrcMonitor) {
+            if (this._uccrcMonitorChangedId) {
+                this._uccrcMonitor.disconnect(this._uccrcMonitorChangedId);
+                this._uccrcMonitorChangedId = 0;
+            }
             this._uccrcMonitor.cancel();
             this._uccrcMonitor = null;
         }

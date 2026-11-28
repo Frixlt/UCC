@@ -481,28 +481,41 @@ where
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct HydrateResult {
+    any_ok: bool,
+    power_changed: bool,
+    refresh_invalidated: bool,
+}
+
 async fn hydrate_uccd_state(
     proxy: &UccdProxy<'_>,
     shutdown_rx: &watch::Receiver<bool>,
     power_alert: &mut PowerSourceAlertState,
     lid_handler: &mut LidDisplayHandler,
     state: &mut SessionState,
-) -> Option<bool> {
-    let mut any_ok = false;
+) -> Option<HydrateResult> {
+    let mut result = HydrateResult::default();
     match run_rpc_or_shutdown(shutdown_rx, proxy.get_power_policy_json()).await {
         None => return None,
         Some(Ok(policy_raw)) => {
-            any_ok = true;
-            power_alert.on_policy_json(&policy_raw);
+            result.any_ok = true;
+            if power_alert.on_policy_json(&policy_raw) {
+                result.power_changed = true;
+            }
             lid_handler.policy_changed(&policy_raw);
-            state.policy_source = parse_policy_source(&policy_raw);
+            let new_source = parse_policy_source(&policy_raw);
+            if new_source != state.policy_source {
+                state.policy_source = new_source;
+                result.refresh_invalidated = true;
+            }
         }
         Some(Err(())) => {}
     }
     match run_rpc_or_shutdown(shutdown_rx, proxy.get_power_device_settings_json()).await {
         None => return None,
         Some(Ok(dev_settings_raw)) => {
-            any_ok = true;
+            result.any_ok = true;
             lid_handler.device_settings_changed(&dev_settings_raw);
         }
         Some(Err(())) => {}
@@ -510,12 +523,16 @@ async fn hydrate_uccd_state(
     match run_rpc_or_shutdown(shutdown_rx, proxy.get_active_profile_json()).await {
         None => return None,
         Some(Ok(prof_raw)) => {
-            any_ok = true;
-            state.requested_hz = parse_requested_hz(&prof_raw);
+            result.any_ok = true;
+            let new_hz = parse_requested_hz(&prof_raw);
+            if new_hz != state.requested_hz {
+                state.requested_hz = new_hz;
+                result.refresh_invalidated = true;
+            }
         }
         Some(Err(())) => {}
     }
-    Some(any_ok)
+    Some(result)
 }
 
 #[tokio::main]
@@ -655,7 +672,7 @@ async fn main() {
                     shutdown_task.abort();
                     return;
                 }
-                Some(true) => {
+                Some(hr) if hr.any_ok => {
                     profile_stream = proxy.receive_profile_changed().await.ok();
                     policy_stream = proxy.receive_power_policy_changed().await.ok();
                     dev_status_stream = proxy.receive_power_device_status_changed().await.ok();
@@ -669,7 +686,7 @@ async fn main() {
                     uccd_conn = Some((conn, proxy));
                     uccd_backoff.reset();
                 }
-                Some(false) => {
+                Some(_) => {
                     let delay = uccd_backoff.next_delay();
                     warn!(
                         "uccd D-Bus service unavailable at startup; retrying in {:?}",
@@ -751,6 +768,7 @@ async fn main() {
     let mut monitor_backoff =
         ExponentialBackoff::new(Duration::from_secs(1), Duration::from_secs(60));
     let mut monitor_state = spawn_monitor();
+    let mut monitor_started_at: Option<Instant> = monitor_state.as_ref().map(|_| Instant::now());
     let mut restart_at: Option<tokio::time::Instant> = if monitor_state.is_none() {
         let delay = monitor_backoff.next_delay();
         warn!("Failed to spawn dbus-monitor; retrying in {:?}", delay);
@@ -778,6 +796,9 @@ async fn main() {
                 uccd_backoff.next_delay()
             };
             uccd_reconnect_at = Some(tokio::time::Instant::now() + delay);
+            state
+                .invalidate_pending_refresh(notif_proxy.as_ref(), true)
+                .await;
         }};
     }
 
@@ -811,7 +832,17 @@ async fn main() {
                         .await
                         {
                             None => break,
-                            Some(true) => {
+                            Some(hr) if hr.any_ok => {
+                                if hr.power_changed {
+                                    power_notice_deadline = Some(
+                                        tokio::time::Instant::now() + Duration::from_millis(800),
+                                    );
+                                }
+                                if hr.refresh_invalidated {
+                                    state
+                                        .invalidate_pending_refresh(notif_proxy.as_ref(), true)
+                                        .await;
+                                }
                                 profile_stream = proxy.receive_profile_changed().await.ok();
                                 policy_stream = proxy.receive_power_policy_changed().await.ok();
                                 dev_status_stream =
@@ -830,7 +861,7 @@ async fn main() {
                                 info!("Connected to uccd D-Bus service and subscribed to signal streams");
                                 state.schedule_refresh_check(&comp_tx);
                             }
-                            Some(false) => {
+                            Some(_) => {
                                 let delay = uccd_backoff.next_delay();
                                 uccd_reconnect_at = Some(tokio::time::Instant::now() + delay);
                             }
@@ -852,7 +883,9 @@ async fn main() {
                     }
                     Some(Some(new_owner)) => {
                         let new_name = new_owner.as_str();
-                        if uccd_owner.as_deref() != Some(new_name) {
+                        if uccd_owner.is_none() {
+                            uccd_owner = Some(new_name.to_string());
+                        } else if uccd_owner.as_deref() != Some(new_name) {
                             info!("uccd D-Bus owner changed to {new_name}; reconnecting and resubscribing");
                             disconnect_uccd!("uccd D-Bus owner changed", true);
                         }
@@ -1092,6 +1125,7 @@ async fn main() {
                 restart_at = None;
                 parser.reset();
                 monitor_state = spawn_monitor();
+                monitor_started_at = monitor_state.as_ref().map(|_| Instant::now());
                 if monitor_state.is_none() {
                     let delay = monitor_backoff.next_delay();
                     warn!("Failed to respawn dbus-monitor; retrying in {:?}", delay);
@@ -1106,6 +1140,7 @@ async fn main() {
             } => {
                 match read_res {
                     Ok(0) | Err(_) => {
+                        monitor_started_at = None;
                         if let Some((mut child, _)) = monitor_state.take() {
                             if let Err(err) = child.kill().await {
                                 tracing::debug!("dbus-monitor kill during restart: {err}");
@@ -1119,7 +1154,11 @@ async fn main() {
                         restart_at = Some(tokio::time::Instant::now() + delay);
                     }
                     Ok(n) => {
-                        monitor_backoff.reset();
+                        if monitor_started_at
+                            .is_some_and(|started| started.elapsed() >= Duration::from_secs(10))
+                        {
+                            monitor_backoff.reset();
+                        }
                         if parser.feed_bytes(&buf[..n], Instant::now()) > 0 {
                             let Some((_, ref proxy)) = uccd_conn else {
                                 continue;

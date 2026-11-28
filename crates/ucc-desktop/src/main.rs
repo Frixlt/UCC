@@ -28,8 +28,9 @@ fn rpc_timeout_duration() -> Duration {
     Duration::from_secs(3)
 }
 
-fn install_shutdown_watch() -> watch::Receiver<bool> {
+fn install_shutdown_watch() -> (watch::Sender<bool>, watch::Receiver<bool>) {
     let (tx, rx) = watch::channel(false);
+    let signal_tx = tx.clone();
     let mut sigterm = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
     {
         Ok(s) => Some(s),
@@ -58,9 +59,9 @@ fn install_shutdown_watch() -> watch::Receiver<bool> {
                 info!("Received SIGTERM, closing tray");
             }
         }
-        tx.send_replace(true);
+        signal_tx.send_replace(true);
     });
-    rx
+    (tx, rx)
 }
 
 async fn run_rpc_or_shutdown<F, T>(
@@ -344,7 +345,7 @@ async fn main() {
 
     tracing_subscriber::fmt::init();
 
-    let shutdown_rx = install_shutdown_watch();
+    let (shutdown_tx, shutdown_rx) = install_shutdown_watch();
 
     let preview = args.iter().any(|a| a == "--preview")
         || std::env::var("UCC_PREVIEW").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
@@ -413,7 +414,6 @@ async fn main() {
     };
 
     let (tx, mut rx) = mpsc::channel(ACTION_CHANNEL_CAPACITY);
-    let (quit_tx, mut quit_rx) = watch::channel(false);
     let handle = match spawn_tray_bounded_with_quit(
         initial_names,
         state.active_idx,
@@ -421,7 +421,7 @@ async fn main() {
         state.wc_enabled.unwrap_or(false),
         state.wc_connected.unwrap_or(false),
         tx,
-        quit_tx,
+        shutdown_tx,
     )
     .await
     {
@@ -440,7 +440,7 @@ async fn main() {
     let mut fan_auto = true;
 
     loop {
-        if *shutdown_rx.borrow() || *quit_rx.borrow() {
+        if *shutdown_rx.borrow() {
             break;
         }
         let mut loop_stop_rx = shutdown_rx.clone();
@@ -448,10 +448,6 @@ async fn main() {
         tokio::select! {
             biased;
             _ = loop_stop_rx.wait_for(|&stop| stop) => {
-                break;
-            }
-            _ = quit_rx.wait_for(|&quit| quit) => {
-                info!("Quit requested from tray menu");
                 break;
             }
             _ = refresh.tick() => {

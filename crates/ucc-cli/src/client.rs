@@ -279,8 +279,17 @@ impl CliClient {
             )
             .await
         {
-            Ok(msg) => msg.body().deserialize::<bool>().unwrap_or(false),
-            Err(_) => false,
+            Ok(msg) => match msg.body().deserialize::<bool>() {
+                Ok(v) => v,
+                Err(err) => {
+                    eprintln!("{DAEMON_CONNECT_ERR}\nDetails: {err}");
+                    return Err(2);
+                }
+            },
+            Err(err) => {
+                eprintln!("{DAEMON_CONNECT_ERR}\nDetails: {err}");
+                return Err(2);
+            }
         };
 
         if !has_owner {
@@ -318,9 +327,16 @@ impl CliClient {
         let api_check =
             tokio::time::timeout(std::time::Duration::from_secs(2), proxy.get_device_name()).await;
 
-        if !matches!(api_check, Ok(Ok(_))) {
-            eprintln!("{}", DAEMON_CONNECT_ERR);
-            return Err(2);
+        match api_check {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => {
+                eprintln!("{DAEMON_CONNECT_ERR}\nDetails: {err}");
+                return Err(2);
+            }
+            Err(_) => {
+                eprintln!("{DAEMON_CONNECT_ERR}\nDetails: GetDeviceName timed out");
+                return Err(2);
+            }
         }
 
         Ok(Self { _conn: conn, proxy })
@@ -586,7 +602,15 @@ impl CliClient {
         let profiles_avail = with_rpc_timeout(self.proxy.get_charging_profiles_available())
             .await
             .ok();
-        let has_hw = if let Some(ref raw) = profiles_avail {
+        self.get_charging_metrics_with_profiles(profiles_avail.as_deref())
+            .await
+    }
+
+    pub async fn get_charging_metrics_with_profiles(
+        &self,
+        profiles_avail: Option<&str>,
+    ) -> ChargingMetrics {
+        let has_hw = if let Some(raw) = profiles_avail {
             if let Ok(val) = serde_json::from_str::<Value>(raw) {
                 val.as_array().is_some_and(|a| !a.is_empty())
             } else {

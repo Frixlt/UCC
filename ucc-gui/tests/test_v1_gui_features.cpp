@@ -10,10 +10,13 @@
 #include <QtTest/QtTest>
 #include <QLabel>
 #include <QSignalSpy>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QVariantMap>
 #include <QWidget>
 
 #include "DashboardTab.hpp"
+#include "FluentTheme.hpp"
 #include "ProfileManager.hpp"
 #include "SystemMonitor.hpp"
 #include "UccdClient.hpp"
@@ -222,6 +225,47 @@ private slots:
     monitor.applyMonitoringSnapshot( makeDGpuSnapshot( QStringLiteral( R"({"temp": 40})" ) ) );
     QVERIFY( gpuPowerLimitsLabel->isHidden() );
     QVERIFY( gpuExtraRow->isHidden() );
+  }
+
+  void testFluentThemeStylesCpuLimitsRow()
+  {
+    ucc::FluentTheme::apply( *qApp );
+    const QString sheet = qApp->styleSheet();
+    QVERIFY( sheet.contains( QStringLiteral( "QWidget#cpuLimitsRow" ) ) );
+    QVERIFY( sheet.contains( QStringLiteral( "QWidget#gpuDetails" ) ) );
+  }
+
+  void testModeButtonAsyncDisconnectedFailsCleanly()
+  {
+    ucc::UccdClient client;
+    bool getCalled = false;
+    std::optional< std::string > gotAction;
+    QString gotErr;
+    client.getModeButtonActionAsync( this, [&]( const std::optional< std::string > &act, const QString &err ) {
+      getCalled = true;
+      gotAction = act;
+      gotErr = err;
+    } );
+    QCoreApplication::processEvents();
+    if ( !client.isConnected() )
+    {
+      QVERIFY( getCalled );
+      QVERIFY( !gotAction.has_value() );
+      QVERIFY( !gotErr.isEmpty() );
+    }
+
+    bool setCalled = false;
+    bool setOk = true;
+    client.setModeButtonActionAsync( "cycle_profiles", this, [&]( bool ok, const QString & ) {
+      setCalled = true;
+      setOk = ok;
+    } );
+    QCoreApplication::processEvents();
+    if ( !client.isConnected() )
+    {
+      QVERIFY( setCalled );
+      QVERIFY( !setOk );
+    }
   }
 };
 

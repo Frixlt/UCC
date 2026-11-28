@@ -20,6 +20,14 @@ pub async fn run_cpu(
                 with_rpc_timeout(client.proxy().get_available_epps()),
                 with_rpc_timeout(client.proxy().get_cpu_frequency_limits_json()),
             );
+            if let (Err(err), Err(_), Err(_), Err(_)) =
+                (&cores_res, &govs_res, &epps_res, &limits_res)
+            {
+                if cpu.temperature.is_none() && cpu.frequency.is_none() && cpu.power.is_none() {
+                    eprintln!("Error: Could not retrieve CPU status: {err}");
+                    return Err(1);
+                }
+            }
             let cores = cores_res.ok().filter(|&c| c > 0);
             let govs_raw = govs_res.unwrap_or_else(|_| "[]".to_string());
             let epps_raw = epps_res.unwrap_or_else(|_| "[]".to_string());

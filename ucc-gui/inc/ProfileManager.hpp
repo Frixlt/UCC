@@ -74,9 +74,17 @@ public:
   const QJsonArray& customFanProfilesData() const { return m_customFanProfilesData; }
   const QJsonArray& customKeyboardProfilesData() const { return m_customKeyboardProfilesData; }
 
+  const QJsonObject &stateMap() const { return m_stateMap; }
+
   void saveProfileAsync( const QString &profileJSON, QObject *context, std::function< void( bool, const QString & ) > callback );
+  void createProfileFromDefaultAsync( const QString &name, QObject *context, std::function< void( const QString &, const QString & ) > callback );
+  void deleteProfileAsync( const QString &profileId, QObject *context, std::function< void( bool, const QString & ) > callback );
   void setKeyboardProfileAsync( const QString &keyboardProfileId, const QString &name, const QString &json, QObject *context, std::function< void( bool, const QString & ) > callback );
   void deleteKeyboardProfileAsync( const QString &keyboardProfileId, QObject *context, std::function< void( bool, const QString & ) > callback );
+  void renameKeyboardProfileAsync( const QString &keyboardProfileId, const QString &newName, QObject *context, std::function< void( bool, const QString & ) > callback );
+  void setFanProfileAsync( const QString &fanProfileId, const QString &name, const QString &json, QObject *context, std::function< void( bool, const QString & ) > callback );
+  void deleteFanProfileAsync( const QString &fanProfileId, QObject *context, std::function< void( bool, const QString & ) > callback );
+  void renameFanProfileAsync( const QString &fanProfileId, const QString &newName, QObject *context, std::function< void( bool, const QString & ) > callback );
   void setBatchStateMapAsync( const std::map< QString, QString > &entries, QObject *context, std::function< void( bool, const QString & ) > callback );
 
 public slots:
@@ -142,6 +150,9 @@ private:
   void saveCustomFanProfilesToSettings();
   void loadCustomKeyboardProfilesFromSettings();
   void saveCustomKeyboardProfilesToSettings();
+  void reloadCustomProfilesAsync( std::function< void() > done = {} );
+  void reloadCustomFanProfilesAsync( std::function< void() > done = {} );
+  void reloadCustomKeyboardProfilesAsync( std::function< void() > done = {} );
 
   std::unique_ptr< UccdClient > m_ownedClient;
   UccdClient *m_client = nullptr;

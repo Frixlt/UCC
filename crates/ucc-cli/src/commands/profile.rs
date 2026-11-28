@@ -123,13 +123,23 @@ pub async fn run_profile(
         }
         ProfileAction::Get { id } => {
             let prof = if let Some(ref prof_id) = id {
-                let find_in = |raw: Result<String, zbus::Error>| -> Option<Value> {
-                    let s = raw.ok()?;
-                    let val: Value = serde_json::from_str(&s).ok()?;
-                    val.as_array()?
-                        .iter()
-                        .find(|item| item.get("id").and_then(|s| s.as_str()) == Some(prof_id))
-                        .cloned()
+                let mut last_rpc_err: Option<String> = None;
+                let mut find_in = |raw: Result<String, zbus::Error>| -> Option<Value> {
+                    match raw {
+                        Ok(s) => {
+                            let val: Value = serde_json::from_str(&s).ok()?;
+                            val.as_array()?
+                                .iter()
+                                .find(|item| {
+                                    item.get("id").and_then(|s| s.as_str()) == Some(prof_id)
+                                })
+                                .cloned()
+                        }
+                        Err(err) => {
+                            last_rpc_err = Some(err.to_string());
+                            None
+                        }
+                    }
                 };
                 let def_res = with_rpc_timeout(client.proxy().get_default_profiles_json()).await;
                 let mut found = find_in(def_res);
@@ -142,17 +152,28 @@ pub async fn run_profile(
                     let all_res = with_rpc_timeout(client.proxy().get_profiles_json()).await;
                     found = find_in(all_res);
                 }
-                found
-            } else {
-                client.get_active_profile_json().await
-            };
-
-            let prof = match prof {
-                Some(p) => p,
-                None => {
-                    eprintln!("Error: Could not retrieve profile");
-                    return Err(1);
+                match found {
+                    Some(p) => p,
+                    None => {
+                        if let Some(err) = last_rpc_err {
+                            eprintln!("Error: Could not retrieve profile '{prof_id}': {err}");
+                        } else {
+                            eprintln!("Error: Profile '{prof_id}' not found");
+                        }
+                        return Err(1);
+                    }
                 }
+            } else {
+                let raw = with_rpc_timeout(client.proxy().get_active_profile_json())
+                    .await
+                    .map_err(|err| {
+                        eprintln!("Error: Could not retrieve active profile: {err}");
+                        1
+                    })?;
+                serde_json::from_str::<Value>(&raw).map_err(|err| {
+                    eprintln!("Error: Invalid active profile JSON: {err}");
+                    1
+                })?
             };
 
             if json_mode {

@@ -273,8 +273,12 @@ async fn dbus_rpc_errors_exit_nonzero_with_stderr_and_distinguish_from_unsupport
         &["keyboard", "get"][..],
         &["profile", "defaults"][..],
         &["profile", "customs"][..],
+        &["cpu", "status"][..],
         &["cpu", "governor"][..],
         &["cpu", "epp"][..],
+        &["gpu"][..],
+        &["profile", "get"][..],
+        &["fan", "get", "default"][..],
     ] {
         let out = run_cli_bin(&bus_name, args);
         assert!(

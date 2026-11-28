@@ -24,6 +24,7 @@
 #include "FanControlTab.hpp"
 #include "FluentTheme.hpp"
 #include "KeyboardVisualizerWidget.hpp"
+#include "MainWindow.hpp"
 #include "MonitorTab.hpp"
 #include "NotificationCenter.hpp"
 #include "PowerDevicesTab.hpp"
@@ -59,6 +60,11 @@ private slots:
       // sharedClient must still be alive and valid after pm & monitor destruction.
       QVERIFY( sharedClient.parent() == nullptr );
     }
+    {
+      // MainWindow must destroy centralWidget (child tabs) before its unique_ptr services.
+      MainWindow win;
+      QCoreApplication::processEvents();
+    }
   }
 
   void testNullClientGuards()
@@ -83,7 +89,10 @@ private slots:
       auto *spin = new QSpinBox();
       spin->setValue( 42 );
       table->setCellWidget( 0, 3, spin );
-      // Trigger save() (early returns on !m_client) and ensure no crash.
+      // Invoke collect() directly with null and non-combo/spin cell widgets.
+      const QJsonObject collected = tab.collect();
+      QVERIFY( collected.contains( QStringLiteral( "devices" ) ) );
+      QVERIFY( collected.contains( QStringLiteral( "cpu" ) ) );
       QCoreApplication::processEvents();
     }
     {
@@ -117,6 +126,16 @@ private slots:
       bell.click();
       QVERIFY( center.isVisible() );
       center.hide();
+    }
+    {
+      // Destroying bell before NotificationCenter must not leave a dangling pointer.
+      auto bell = std::make_unique< QPushButton >();
+      NotificationCenter center( bell.get(), nullptr );
+      bell.reset();
+      center.addEvent( QStringLiteral( "Power" ), QStringLiteral( "After bell destroyed" ) );
+      QCOMPARE( center.unreadCount(), 1 );
+      center.markAllRead();
+      QCOMPARE( center.unreadCount(), 0 );
     }
   }
 
