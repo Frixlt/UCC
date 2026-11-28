@@ -64,6 +64,7 @@ pub mod wmi_code {
 pub mod linux_key {
     pub const KEY_PROG1: u16 = 148;
     pub const KEY_PROG2: u16 = 149;
+    pub const KEY_F14: u16 = 184;
     pub const KEY_PROG3: u16 = 202;
     pub const KEY_CAMERA: u16 = 212;
     pub const KEY_KBDILLUMDOWN: u16 = 229;
@@ -298,6 +299,7 @@ impl LinuxUinputEmitter {
         let supported_keys = [
             linux_key::KEY_PROG1,
             linux_key::KEY_PROG2,
+            linux_key::KEY_F14,
             linux_key::KEY_PROG3,
             linux_key::KEY_CAMERA,
             linux_key::KEY_KBDILLUMDOWN,
