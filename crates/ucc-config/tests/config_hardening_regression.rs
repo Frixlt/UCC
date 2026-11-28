@@ -14,10 +14,12 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use tempfile::TempDir;
+#[cfg(unix)]
+use ucc_config::{cleanup_temp_files, ConfigError};
 use ucc_config::{
-    cleanup_temp_files, convert_mechrevo_tcc, create_default_settings, merge_tcc, write_atomic,
-    ConfigError, ConfigManager, ExperimentalSettings, OfflineUserData, SettingsManager,
-    TccFanPoint, TccFanPreset, UccSettings, MAX_CONFIG_FILE_BYTES,
+    convert_mechrevo_tcc, create_default_settings, merge_tcc, write_atomic, ConfigManager,
+    ExperimentalSettings, OfflineUserData, SettingsManager, TccFanPoint, TccFanPreset, UccSettings,
+    MAX_CONFIG_FILE_BYTES,
 };
 
 #[cfg(unix)]

@@ -3,8 +3,11 @@
 //! Mandatory v1.0.0 P0/P1 security and contract regression tests for `ucc-dbus`.
 
 use serde_json::json;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(unix)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+#[cfg(unix)]
 use std::time::Duration;
 use ucc_dbus::{
     dispatch_json_rpc_authorized, encode_frame, is_valid_mode_button_action, required_access_level,

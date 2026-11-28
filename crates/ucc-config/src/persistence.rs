@@ -40,6 +40,7 @@ pub(crate) fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
 }
 
 /// Appends `suffix` to an `OsStr` file name losslessly via `OsString`.
+#[cfg(unix)]
 pub(crate) fn append_os_suffix(name: &OsStr, suffix: &str) -> OsString {
     let mut os = name.to_os_string();
     os.push(suffix);
@@ -49,11 +50,6 @@ pub(crate) fn append_os_suffix(name: &OsStr, suffix: &str) -> OsString {
 #[cfg(unix)]
 pub(crate) fn is_root_euid() -> bool {
     nix::unistd::geteuid().is_root()
-}
-
-#[cfg(not(unix))]
-pub(crate) fn is_root_euid() -> bool {
-    false
 }
 
 /// Clamps file mode from above:
