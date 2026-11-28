@@ -1,15 +1,20 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 [Unit]
-Description=Uniwill Control Center Session Agent
-Documentation=man:uccd(8)
+Description=UCC User Session Agent (notifications, display refresh, lid DPMS)
 PartOf=graphical-session.target
 After=graphical-session.target
+StartLimitIntervalSec=60s
+StartLimitBurst=5
 
 [Service]
 Type=simple
 ExecStart=/usr/bin/ucc-session-agent
 Restart=on-failure
 RestartSec=3s
+NoNewPrivileges=yes
+PrivateTmp=yes
+LockPersonality=yes
+RestrictNamespaces=yes
 
 [Install]
 WantedBy=graphical-session.target

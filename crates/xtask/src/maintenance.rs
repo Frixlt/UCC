@@ -1715,15 +1715,10 @@ pub fn install_user_systemd_units(
     let mut installed = Vec::with_capacity(USER_SYSTEMD_UNITS.len());
     for (unit_name, rel_src) in USER_SYSTEMD_UNITS {
         let src = repo_root.join(rel_src);
+        let content = fs::read_to_string(&src)
+            .map_err(|e| format!("Failed reading user unit {}: {e}", src.display()))?;
         let dst = unit_dir.join(unit_name);
-        fs::copy(&src, &dst).map_err(|e| {
-            format!(
-                "Failed installing user unit {} -> {}: {e}",
-                src.display(),
-                dst.display()
-            )
-        })?;
-        set_dir_mode(&dst, 0o644)?;
+        write_private_file(&dst, &content, 0o644)?;
         installed.push(dst);
     }
     Ok(installed)
@@ -1756,12 +1751,17 @@ impl<'a> DesktopTransition<'a> {
             runner,
             poll_attempts: 10,
             poll_interval: Duration::from_secs(1),
-            user_unit_dir: None,
+            user_unit_dir: Some(PathBuf::from(USER_SYSTEMD_UNIT_DIR)),
         }
     }
 
     pub fn with_user_unit_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.user_unit_dir = Some(dir.into());
+        self
+    }
+
+    pub fn without_user_unit_dir(mut self) -> Self {
+        self.user_unit_dir = None;
         self
     }
 
@@ -1869,14 +1869,16 @@ impl<'a> DesktopTransition<'a> {
         )?;
         run_checked(self.runner, "systemctl", &["--user", "daemon-reload"], &[])?;
 
+        let mut started_units: Vec<(&str, bool)> = Vec::with_capacity(DESKTOP_ACTIVATE_UNITS.len());
         for unit in DESKTOP_ACTIVATE_UNITS {
             let has_packaged_unit = self
                 .user_unit_dir
                 .as_ref()
                 .is_some_and(|dir| dir.join(unit).is_file());
-            if has_packaged_unit {
-                run_checked(self.runner, "systemctl", &["--user", "enable", unit], &[])?;
-                run_checked(self.runner, "systemctl", &["--user", "restart", unit], &[])?;
+            let step_result = if has_packaged_unit {
+                run_checked(self.runner, "systemctl", &["--user", "enable", unit], &[]).and_then(
+                    |_| run_checked(self.runner, "systemctl", &["--user", "restart", unit], &[]),
+                )
             } else {
                 let unit_flag = format!("--unit={unit}");
                 let bin_name = unit.strip_suffix(".service").unwrap_or(unit);
@@ -1886,8 +1888,29 @@ impl<'a> DesktopTransition<'a> {
                     "systemd-run",
                     &["--user", "--collect", &unit_flag, &bin_path],
                     &[],
-                )?;
+                )
+            };
+            if let Err(err) = step_result {
+                // Roll back any units started earlier in this activation attempt.
+                for (prev_unit, was_packaged) in started_units.iter().rev() {
+                    if let Err(stop_err) =
+                        run_unchecked(self.runner, "systemctl", &["--user", "stop", prev_unit])
+                    {
+                        eprintln!("warning: rollback stop {prev_unit} failed: {stop_err}");
+                    }
+                    if *was_packaged {
+                        if let Err(dis_err) = run_unchecked(
+                            self.runner,
+                            "systemctl",
+                            &["--user", "disable", prev_unit],
+                        ) {
+                            eprintln!("warning: rollback disable {prev_unit} failed: {dis_err}");
+                        }
+                    }
+                }
+                return Err(err);
             }
+            started_units.push((unit, has_packaged_unit));
         }
 
         for attempt in 0..self.poll_attempts {
@@ -1917,7 +1940,14 @@ impl<'a> DesktopTransition<'a> {
         let mut state = self.load()?;
         let mut stop_args: Vec<&str> = vec!["--user", "stop"];
         stop_args.extend(DESKTOP_STOP_UNITS);
-        let _ = run_unchecked(self.runner, "systemctl", &stop_args);
+        let stop_out = run_unchecked(self.runner, "systemctl", &stop_args)?;
+        if stop_out.status != 0 && !stop_out.stderr.trim().is_empty() {
+            eprintln!(
+                "warning: systemctl --user stop exited with {}: {}",
+                stop_out.status,
+                stop_out.stderr.trim()
+            );
+        }
         if let Some(dir) = &self.user_unit_dir {
             let installed: Vec<&str> = DESKTOP_ACTIVATE_UNITS
                 .iter()
@@ -1927,7 +1957,23 @@ impl<'a> DesktopTransition<'a> {
             if !installed.is_empty() {
                 let mut disable_args: Vec<&str> = vec!["--user", "disable"];
                 disable_args.extend(installed);
-                let _ = run_unchecked(self.runner, "systemctl", &disable_args);
+                let disable_out = run_unchecked(self.runner, "systemctl", &disable_args)?;
+                if disable_out.status != 0 && !disable_out.stderr.trim().is_empty() {
+                    eprintln!(
+                        "warning: systemctl --user disable exited with {}: {}",
+                        disable_out.status,
+                        disable_out.stderr.trim()
+                    );
+                }
+                let reload_out =
+                    run_unchecked(self.runner, "systemctl", &["--user", "daemon-reload"])?;
+                if reload_out.status != 0 && !reload_out.stderr.trim().is_empty() {
+                    eprintln!(
+                        "warning: systemctl --user daemon-reload exited with {}: {}",
+                        reload_out.status,
+                        reload_out.stderr.trim()
+                    );
+                }
             }
         }
 

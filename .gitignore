@@ -25,7 +25,6 @@ verify-build.sh
 __pycache__/
 
 /build-preview/
-/build-a4/
 
 # Local release packages and implementation session notes
 /artifacts/

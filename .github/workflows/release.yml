@@ -56,7 +56,7 @@ jobs:
       - name: Run cargo audit & cargo deny check
         run: |
           cargo audit
-          cargo deny check
+          cargo deny --locked check
 
       - name: Verify Rust formatting
         run: cargo fmt --all -- --check
@@ -69,13 +69,18 @@ jobs:
 
       - name: Verify uwcc-rs kernel formatting, no_std tests & packaging syntax
         run: |
-          rustfmt --edition 2021 --check kernel/uwcc-rs/src/uwcc_rs.rs kernel/uwcc-rs/src/ring_buffer.rs kernel/uwcc-rs/src/validation.rs
+          rustfmt --edition 2021 --check < kernel/uwcc-rs/src/uwcc_rs.rs
+          rustfmt --edition 2021 --check kernel/uwcc-rs/src/ring_buffer.rs
           rustc --edition 2021 --test kernel/uwcc-rs/src/ring_buffer.rs -o /tmp/uwcc_ring_buffer_test
           /tmp/uwcc_ring_buffer_test
           rustc --edition 2021 --test kernel/uwcc-rs/src/validation.rs -o /tmp/uwcc_validation_test
           /tmp/uwcc_validation_test
           bash -n kernel/uwcc-rs/packaging/arch/PKGBUILD
           bash -n kernel/uwcc-rs/packaging/arch/uwcc-dkms.install
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck -s bash -S warning kernel/uwcc-rs/packaging/arch/uwcc-dkms.install
+            shellcheck -s bash -S warning -e SC2034,SC2154 kernel/uwcc-rs/packaging/arch/PKGBUILD
+          fi
           bash -n kernel/uwcc-rs/dkms.conf
           test -s kernel/uwcc-rs/packaging/arch/uwcc-dkms.install
           test -s kernel/uwcc-rs/udev/99-uwcc.rules

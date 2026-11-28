@@ -18,8 +18,7 @@ BuildRequires:  gcc-c++
 BuildRequires:  qt6-qtbase-devel >= 6.0
 BuildRequires:  qt6-qtcharts-devel
 BuildRequires:  systemd-devel
-BuildRequires:  libXrandr-devel
-BuildRequires:  libgudev-devel
+BuildRequires:  systemd-rpm-macros
 
 Requires:       systemd
 Requires:       qt6-qtbase >= 6.0

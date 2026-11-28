@@ -11,8 +11,6 @@ Build-Depends: debhelper (>= 13),
                qt6-charts-dev,
                qt6-tools-dev,
                libsystemd-dev,
-               libxrandr-dev,
-               libudev-dev,
                pkgconf
 Standards-Version: 4.6.1
 Homepage: https://github.com/Frixlt/UCC

@@ -178,6 +178,17 @@ in
         TimeoutStopSec = "30s";
         User = "root";
         UMask = "0077";
+        ProtectSystem = "strict";
+        ProtectHome = true;
+        PrivateTmp = true;
+        NoNewPrivileges = true;
+        ProtectKernelModules = true;
+        RestrictNamespaces = true;
+        LockPersonality = true;
+        ReadWritePaths = [
+          "/etc/ucc"
+          "/run"
+        ];
       };
     };
   };

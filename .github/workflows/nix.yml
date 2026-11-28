@@ -12,7 +12,10 @@ on:
       - 'default.nix'
       - 'treefmt.nix'
       - 'nix/**'
+      - 'Cargo.toml'
+      - 'crates/**/Cargo.toml'
       - 'Cargo.lock'
+      - 'tests/CMakeLists.txt'
       - 'CMakeLists.txt'
   workflow_dispatch:
 

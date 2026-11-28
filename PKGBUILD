@@ -11,7 +11,7 @@ url='https://github.com/Frixlt/UCC'
 license=('GPL-3.0-or-later')
 depends=('qt6-base' 'qt6-charts' 'systemd-libs' 'dbus' 'polkit' 'hicolor-icon-theme' 'libxcb')
 makedepends=('cmake' 'ninja' 'git' 'pkgconf' 'rust')
-checkdepends=('python' 'gjs' 'nodejs')
+checkdepends=('python')
 optdepends=('uwcc-dkms: native Rust-for-Linux Uniwill EC/WMI/hwmon driver (/dev/uwcc)'
             'tuxedo-drivers: legacy TUXEDO hardware interface'
             'bluez: Bluetooth water cooler'
@@ -30,17 +30,17 @@ if [[ -n ${UCC_SOURCE_DIR:-} ]]; then
   source=()
   sha256sums=()
 else
-  source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+  source=("ucc-$pkgver.tar.gz::$url/releases/download/v$pkgver/ucc-$pkgver.tar.gz")
   sha256sums=("${UCC_TARBALL_SHA256:-$_release_sha256}")
 fi
 
 prepare() {
-  local source_root=${UCC_SOURCE_DIR:-$srcdir/UCC-$pkgver}
+  local source_root=${UCC_SOURCE_DIR:-$srcdir/ucc-$pkgver}
   (cd "$source_root" || exit 1; cargo fetch --locked)
 }
 
 build() {
-  local source_root=${UCC_SOURCE_DIR:-$srcdir/UCC-$pkgver}
+  local source_root=${UCC_SOURCE_DIR:-$srcdir/ucc-$pkgver}
   (cd "$source_root" || exit 1; cargo build --workspace --bins --release --locked --offline --target-dir "$srcdir/rust")
   cmake -S "$source_root" -B "$srcdir/build" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_INSTALL_LIBDIR=lib \
@@ -50,14 +50,14 @@ build() {
 }
 
 check() {
-  local source_root=${UCC_SOURCE_DIR:-$srcdir/UCC-$pkgver}
+  local source_root=${UCC_SOURCE_DIR:-$srcdir/ucc-$pkgver}
   (cd "$source_root" || exit 1; dbus-run-session -- cargo test --workspace --locked --offline --target-dir "$srcdir/rust")
   bash "$source_root/scripts/check_gui_ldd.sh" "$srcdir/build/bin/ucc-gui"
   python3 "$source_root/contrib/mechrevo/tests/test_migration.py"
 }
 
 package() {
-  local source_root=${UCC_SOURCE_DIR:-$srcdir/UCC-$pkgver}
+  local source_root=${UCC_SOURCE_DIR:-$srcdir/ucc-$pkgver}
   DESTDIR="$pkgdir" cmake --install "$srcdir/build"
   "$srcdir/rust/release/xtask" install-runtime "$pkgdir/usr" "$srcdir/rust/release"
   install -Dm644 "$source_root/packaging/systemd/ucc-desktop-tray.service" \

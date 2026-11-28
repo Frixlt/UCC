@@ -47,21 +47,8 @@ add_test(NAME test_prepare_deployment COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURR
 add_test(NAME test_desktop_transition COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_desktop_transition.py)
 add_test(
   NAME test_import_check
-  COMMAND bash -c
-    "set -euo pipefail; \
-     TARGET_DIR=\"\${CARGO_TARGET_DIR:-${CMAKE_SOURCE_DIR}/target}\"; \
-     BIN=\"\${UCC_IMPORT_CHECK_BIN:-}\"; \
-     if [[ -z \"\$BIN\" ]]; then \
-       if [[ -x \"\$TARGET_DIR/release/ucc-import-check\" ]]; then \
-         BIN=\"\$TARGET_DIR/release/ucc-import-check\"; \
-       elif [[ -x \"\$TARGET_DIR/debug/ucc-import-check\" ]]; then \
-         BIN=\"\$TARGET_DIR/debug/ucc-import-check\"; \
-       else \
-         cargo build --manifest-path \"${CMAKE_SOURCE_DIR}/Cargo.toml\" -p uccd --bin ucc-import-check --locked --offline; \
-         BIN=\"\$TARGET_DIR/debug/ucc-import-check\"; \
-       fi; \
-     fi; \
-     exec \"${Python3_EXECUTABLE}\" \"${CMAKE_CURRENT_SOURCE_DIR}/test_import_check.py\" \"\$BIN\""
+  COMMAND bash "${CMAKE_SOURCE_DIR}/tests/run_import_check_test.sh"
+    "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}"
 )
 add_test(NAME test_sleep_install COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_sleep_install.py)
 add_test(NAME test_tcc_import COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_tcc_import.py)

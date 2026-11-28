@@ -125,11 +125,11 @@ ucc_migrate_sleep_hook() {
   case "$state" in
     enabled)
       systemctl disable uccd-pre-sleep.service uccd-sleep.service 2>/dev/null || true
-      systemctl enable uccd-sleep.service
+      systemctl enable uccd-sleep.service 2>/dev/null || true
       ;;
     enabled-runtime)
       systemctl disable --runtime uccd-pre-sleep.service uccd-sleep.service 2>/dev/null || true
-      systemctl enable --runtime uccd-sleep.service
+      systemctl enable --runtime uccd-sleep.service 2>/dev/null || true
       ;;
   esac
 }

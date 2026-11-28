@@ -162,7 +162,6 @@ if( EXISTS "${CMAKE_SOURCE_DIR}/uccd/uccd.service" AND EXISTS "${CMAKE_SOURCE_DI
     )
     if(NOT _ucc_symlink_res EQUAL 0)
       message(FATAL_ERROR "Failed to create uccd-pre-sleep.service symlink (exit ${_ucc_symlink_res})")
-
     endif()
   ]==] )
 endif()
@@ -206,7 +205,7 @@ if( EXISTS "${CMAKE_SOURCE_DIR}/uccd/uccd.8" )
 endif()
 
 # XDG autostart desktop entries for Rust desktop/session helpers
-if( NOT BUILD_DESKTOP_TRAY AND EXISTS "${CMAKE_SOURCE_DIR}/ucc-desktop/ucc-desktop-tray.desktop" )
+if( EXISTS "${CMAKE_SOURCE_DIR}/ucc-desktop/ucc-desktop-tray.desktop" )
   install( FILES ucc-desktop/ucc-desktop-tray.desktop
     DESTINATION ${UCC_AUTOSTART_DIR}
   )

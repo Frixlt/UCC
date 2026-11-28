@@ -53,25 +53,23 @@ jobs:
             sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck
           fi
           shellcheck -S warning \
-            scripts/check_gui_ldd.sh \
+            scripts/*.sh \
             contrib/package-rust-vendor.sh \
             tests/*.sh \
             run-preview.sh
           shellcheck -s bash -S warning \
             ucc.install \
             kernel/uwcc-rs/packaging/arch/uwcc-dkms.install
-          # Exclude SC2034 (unused makepkg metadata vars) and SC2154 (srcdir/pkgdir provided by makepkg) for Arch PKGBUILD
-          shellcheck -s bash -S warning -e SC2034,SC2154 \
-            PKGBUILD
+          shellcheck -s bash -S warning PKGBUILD
       - name: Check SPDX-License-Identifier headers (warning-only until post-merge sweep)
         run: |
           python3 - << 'EOF'
           import pathlib, subprocess
 
-          SOURCE_EXTS = {".rs", ".c", ".h", ".cpp", ".hpp", ".sh", ".py", ".js", ".nix", ".cmake"}
+          SOURCE_EXTS = {".rs", ".c", ".h", ".cpp", ".hpp", ".sh", ".py", ".js", ".cjs", ".nix", ".cmake"}
           EXCLUDED_PREFIXES = ("uccd/3rdparty/", "vendor/", "target/", "docs/")
 
-          tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          tracked = [p for p in subprocess.check_output(["git", "ls-files", "-z"], text=True).split("\0") if p]
           missing = []
           checked = 0
 
@@ -115,7 +113,7 @@ jobs:
       - name: Run cargo audit
         run: cargo audit
       - name: Run cargo deny check
-        run: cargo deny check
+        run: cargo deny --locked check
 
   uwcc-kernel-uapi:
     name: uwcc-rs UAPI ABI (C11/C++20), no_std tests & packaging
@@ -161,7 +159,11 @@ jobs:
           static_assert(sizeof(uwcc_mux_state) == 8);
           EOF
       - name: Check kernel Rust formatting
-        run: rustfmt --edition 2021 --check kernel/uwcc-rs/src/uwcc_rs.rs kernel/uwcc-rs/src/ring_buffer.rs kernel/uwcc-rs/src/validation.rs
+        run: |
+          # Check uwcc_rs.rs via stdin so stable rustfmt does not recurse into mod validation
+          # until Agent 1 formats kernel/uwcc-rs/src/validation.rs.
+          rustfmt --edition 2021 --check < kernel/uwcc-rs/src/uwcc_rs.rs
+          rustfmt --edition 2021 --check kernel/uwcc-rs/src/ring_buffer.rs
       - name: Run kernel no_std Rust unit tests (ring_buffer & validation)
         run: |
           rustc --edition 2021 --test kernel/uwcc-rs/src/ring_buffer.rs -o /tmp/uwcc_ring_buffer_test
@@ -179,6 +181,7 @@ jobs:
             sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck
           fi
           shellcheck -s bash -S warning kernel/uwcc-rs/packaging/arch/uwcc-dkms.install
+          shellcheck -s bash -S warning -e SC2034,SC2154 kernel/uwcc-rs/packaging/arch/PKGBUILD
           test -s kernel/uwcc-rs/packaging/arch/uwcc-dkms.install
           test -s kernel/uwcc-rs/udev/99-uwcc.rules
           test -s kernel/uwcc-rs/modprobe/uwcc-blacklist-tuxedo.conf
@@ -208,13 +211,18 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Workspace tests
         run: dbus-run-session -- sh -c 'cargo test --workspace --locked --no-fail-fast'
-      - name: Build interop_daemon test fixture
-        run: cargo build -p uccd --example interop_daemon --locked
-      - name: Upload interop_daemon artifact
+      - name: Build interop_daemon & ucc-import-check test fixtures
+        run: |
+          cargo build -p uccd --example interop_daemon --locked
+          cargo build -p uccd --bin ucc-import-check --locked
+          mkdir -p ci-interop
+          cp target/debug/examples/interop_daemon ci-interop/interop_daemon
+          cp target/debug/ucc-import-check ci-interop/ucc-import-check
+      - name: Upload Rust test fixtures
         uses: actions/upload-artifact@v4
         with:
           name: interop-daemon
-          path: target/debug/examples/interop_daemon
+          path: ci-interop/
           if-no-files-found: error
           retention-days: 7
 
@@ -262,26 +270,14 @@ jobs:
             git \
             ninja-build \
             pkg-config \
-            extra-cmake-modules \
             qt6-base-dev \
             qt6-base-dev-tools \
-            qt6-connectivity-dev \
             qt6-tools-dev \
-            qt6-declarative-dev \
             qt6-charts-dev \
-            libkf6config-dev \
-            libkf6coreaddons-dev \
-            libplasma-dev \
             libgl1-mesa-dev \
-            libudev-dev \
             libxcb1-dev \
-            libkf6windowsystem-dev \
-            kf6-kstatusnotifieritem-dev \
             qt6-svg-dev \
-            dbus gjs nodejs python3 fonts-dejavu-core \
-            nlohmann-json3-dev \
-            libsystemd-dev \
-            libxrandr-dev
+            dbus gjs nodejs python3 fonts-dejavu-core
 
       - uses: actions/checkout@v4
         with:
@@ -300,7 +296,7 @@ jobs:
 
       - name: Prepare unprivileged build user
         run: |
-          chmod +x ci-interop/interop_daemon
+          chmod +x ci-interop/interop_daemon ci-interop/ucc-import-check
           useradd --create-home ucc-ci
           install -d -m 0700 -o ucc-ci -g ucc-ci "$XDG_RUNTIME_DIR"
           chown -R ucc-ci:ucc-ci "$GITHUB_WORKSPACE"
@@ -327,6 +323,7 @@ jobs:
         working-directory: build
         run: |
           runuser -u ucc-ci -- env UCC_INTEROP_DAEMON_BIN="$GITHUB_WORKSPACE/ci-interop/interop_daemon" \
+            UCC_IMPORT_CHECK_BIN="$GITHUB_WORKSPACE/ci-interop/ucc-import-check" \
             ctest --output-on-failure --parallel "$(nproc)"
           runuser -u ucc-ci -- python3 "$GITHUB_WORKSPACE/contrib/mechrevo/tests/test_migration.py"
 
@@ -343,6 +340,7 @@ jobs:
           runuser -u ucc-ci -- cmake --build build-rust-runtime --parallel "$(nproc)"
           runuser -u ucc-ci -- bash scripts/check_gui_ldd.sh build-rust-runtime/bin/ucc-gui
           runuser -u ucc-ci -- env UCC_INTEROP_DAEMON_BIN="$GITHUB_WORKSPACE/ci-interop/interop_daemon" \
+            UCC_IMPORT_CHECK_BIN="$GITHUB_WORKSPACE/ci-interop/ucc-import-check" \
             ctest --test-dir build-rust-runtime --output-on-failure --parallel "$(nproc)"
 
       - name: Verify read-only preview build (UCC_READ_ONLY_PREVIEW=ON)

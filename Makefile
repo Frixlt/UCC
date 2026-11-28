@@ -29,7 +29,7 @@ DISTNAME := ucc-$(VERSION)-$(GITHASH)
 ARCHIVE := $(DISTNAME).tar.gz
 
 # Temporary directory used when creating the dist tarball
-TMPDIR := dist/$(DISTNAME)-tmp
+DIST_TMPDIR := dist/$(DISTNAME)-tmp
 
 help:
 	@echo "Uniwill Control Center - Build and Package Targets"
@@ -79,14 +79,14 @@ distclean: clean
 dist:
 	@echo "Creating source archive: $(ARCHIVE)"
 	@mkdir -p dist
-	@rm -rf $(TMPDIR); mkdir -p $(TMPDIR)
-	@echo "Preparing source tree in $(TMPDIR)/ucc-$(VERSION)..."
-	@git archive --format=tar --prefix=ucc-$(VERSION)/ --output=$(TMPDIR)/source.tar HEAD
-	@tar xf $(TMPDIR)/source.tar -C $(TMPDIR)
-	@printf '%s\n' "$(GITHASH)" > $(TMPDIR)/ucc-$(VERSION)/.release-commit
-	@bash contrib/package-rust-vendor.sh $(TMPDIR)/ucc-$(VERSION)
-	@tar czf dist/$(ARCHIVE) -C $(TMPDIR) ucc-$(VERSION)
-	@rm -rf $(TMPDIR)
+	@rm -rf $(DIST_TMPDIR); mkdir -p $(DIST_TMPDIR)
+	@echo "Preparing source tree in $(DIST_TMPDIR)/ucc-$(VERSION)..."
+	@git archive --format=tar --prefix=ucc-$(VERSION)/ --output=$(DIST_TMPDIR)/source.tar HEAD
+	@tar xf $(DIST_TMPDIR)/source.tar -C $(DIST_TMPDIR)
+	@printf '%s\n' "$(GITHASH)" > $(DIST_TMPDIR)/ucc-$(VERSION)/.release-commit
+	@bash contrib/package-rust-vendor.sh $(DIST_TMPDIR)/ucc-$(VERSION)
+	@tar czf dist/$(ARCHIVE) -C $(DIST_TMPDIR) ucc-$(VERSION)
+	@rm -rf $(DIST_TMPDIR)
 	@echo "Created dist/$(ARCHIVE)"
 	@cd dist && sha256sum $(ARCHIVE) > $(ARCHIVE).sha256
 	@echo "SHA256: $$(cat dist/$(ARCHIVE).sha256)"
