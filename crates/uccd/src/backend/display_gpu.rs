@@ -417,7 +417,7 @@ impl LiveUccdBackend {
             let tcc_offset_res = self.platform.read_tcc_offset();
             obj.insert("tccSupported".to_string(), json!(tcc_offset_res.is_ok()));
             obj.insert("tccMinC".to_string(), json!(80));
-            obj.insert("tccMaxC".to_string(), json!(95));
+            obj.insert("tccMaxC".to_string(), json!(105));
             if let Ok(tcc_offset) = tcc_offset_res {
                 obj.insert("tccOffset".to_string(), json!(i32::from(tcc_offset)));
             }

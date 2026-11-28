@@ -381,7 +381,7 @@ fn dbus_json_telemetry_exposes_contract_v1_live_ec_fields() {
     let sys_info: Value = serde_json::from_str(&backend.get_system_info_json()).unwrap();
     assert_eq!(sys_info["tccSupported"].as_bool(), Some(true));
     assert_eq!(sys_info["tccMinC"].as_i64(), Some(80));
-    assert_eq!(sys_info["tccMaxC"].as_i64(), Some(95));
+    assert_eq!(sys_info["tccMaxC"].as_i64(), Some(105));
     assert_eq!(sys_info["tccOffset"].as_i64(), Some(15));
 }
 

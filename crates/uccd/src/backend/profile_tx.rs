@@ -861,7 +861,7 @@ impl LiveUccdBackend {
         // Reconcile TCC offset
         if self.platform.is_available() {
             if let Some(max_temp_c) = latest.profile.cpu.max_temp_c {
-                if (80..=95).contains(&max_temp_c) {
+                if (80..=105).contains(&max_temp_c) {
                     let offset = 105u8.saturating_sub(max_temp_c);
                     match self.platform.set_tcc_offset(offset) {
                         Ok(()) | Err(PlatformError::Unsupported(_)) => {}
@@ -1080,11 +1080,11 @@ impl LiveUccdBackend {
             return ApplyOutcome::Failed;
         }
         if let Some(max_temp_c) = profile.cpu.max_temp_c {
-            if !(80..=95).contains(&max_temp_c) {
+            if !(80..=105).contains(&max_temp_c) {
                 warn!(
                     profile_id = %profile.id,
                     max_temp_c,
-                    "Profile apply failed: cpu.max_temp_c outside 80..=95 C"
+                    "Profile apply failed: cpu.max_temp_c outside 80..=105 C"
                 );
                 return ApplyOutcome::Failed;
             }
@@ -1591,7 +1591,7 @@ impl LiveUccdBackend {
             return self.reconcile_to_latest_committed(undo);
         }
 
-        // Phase 2b: CPU TCC offset (`profile.cpu.max_temp_c`, 80..=95 C -> offset 25..=10)
+        // Phase 2b: CPU TCC offset (`profile.cpu.max_temp_c`, 80..=105 C -> offset 25..=0)
         if let Some(max_temp_c) = committed_profile.cpu.max_temp_c {
             if self.platform.is_available() {
                 let offset = 105u8.saturating_sub(max_temp_c);
