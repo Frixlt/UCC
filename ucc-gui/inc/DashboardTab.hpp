@@ -59,6 +59,9 @@ namespace ucc
     void setWaterCoolerSupported( bool supported );
     void setDriverHealth(const QJsonObject &status);
 
+    static QString formatCpuLimitsSummary( int pl1W, int pl2W, int pl4W, int tccLimitC, const QString &pmscMode );
+    static QString formatDGpuLimitsSummary( int ctgpW, int dynamicBoostW );
+
   signals:
     void waterCoolerManualChanged(bool automatic, const QString &message);
     void waterCoolerEnableChanged( bool enabled );
@@ -86,6 +89,8 @@ private slots:
     void onDGpuMemoryUtilChanged();
     void onDGpuPstateChanged();
     void onDGpuClockOffsetsChanged();
+    void onCpuLimitsChanged();
+    void onDGpuLimitsChanged();
     void onWaterCoolerConnected();
     void onWaterCoolerDisconnected();
     void onWaterCoolerDiscoveryStarted();
@@ -98,6 +103,7 @@ private slots:
     void updateWaterCoolerStatus();
     void switchGpuView( bool showIGpu );
     void updateGpuSwitchVisibility();
+    void updateDGpuExtraRowVisibility();
 
     SystemMonitor *m_systemMonitor;
     ProfileManager *m_profileManager;
@@ -132,6 +138,9 @@ private slots:
     QLabel *m_gpuClockOffsetLabel = nullptr;
     QWidget *m_dGpuExtraRow  = nullptr;
     QFrame  *m_dGpuExtraHSep = nullptr;
+    QWidget *m_cpuLimitsRow = nullptr;
+    QLabel  *m_cpuLimitsLabel = nullptr;
+    QLabel  *m_gpuPowerLimitsLabel = nullptr;
     QComboBox *m_waterCoolerFanSelector = nullptr;
     QComboBox *m_waterCoolerPumpSelector = nullptr;
     bool m_previewFanEdited = false;

@@ -187,4 +187,43 @@ if( BUILD_TESTS )
   set_tests_properties( test_gui_memory_lifetime PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
   )
+
+  add_executable( test_v1_gui_features
+    tests/test_v1_gui_features.cpp
+    src/SystemMonitor.cpp
+    inc/SystemMonitor.hpp
+    src/DashboardTab.cpp
+    inc/DashboardTab.hpp
+    src/HardwareTab.cpp
+    inc/HardwareTab.hpp
+    src/ProfileManager.cpp
+    inc/ProfileManager.hpp
+    src/FluentTheme.cpp
+    inc/FluentTheme.hpp
+    inc/FluentToggle.hpp
+    resources/fluent.qrc
+  )
+  target_include_directories( test_v1_gui_features PRIVATE
+    inc/
+    ${CMAKE_SOURCE_DIR}/libucc-dbus
+  )
+  target_link_libraries( test_v1_gui_features PRIVATE
+    ucc-desktop-support
+    ucc-dbus
+    Qt6::Core
+    Qt6::Gui
+    Qt6::Widgets
+    Qt6::DBus
+    Qt6::Test
+  )
+  target_compile_options( test_v1_gui_features PRIVATE
+    -Wall
+    -Wextra
+    -Wpedantic
+    -Werror
+  )
+  add_test( NAME test_v1_gui_features COMMAND test_v1_gui_features )
+  set_tests_properties( test_v1_gui_features PROPERTIES
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+  )
 endif()
