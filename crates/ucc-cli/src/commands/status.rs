@@ -2,6 +2,7 @@
 
 use crate::client::CliClient;
 use crate::format::*;
+use crate::outln;
 use serde_json::json;
 
 pub async fn run_status(client: &CliClient, json_mode: bool) -> Result<(), i32> {
@@ -130,12 +131,12 @@ pub async fn run_status(client: &CliClient, json_mode: bool) -> Result<(), i32> 
             root["charging"] = ch_obj;
         }
 
-        print_json(&root);
+        print_json(&root)?;
         return Ok(());
     }
 
-    println!("=== UCC System Status ===");
-    println!();
+    outln!("=== UCC System Status ===")?;
+    outln!()?;
 
     if let Some(ref doc) = sys_info {
         let laptop = doc
@@ -147,95 +148,95 @@ pub async fn run_status(client: &CliClient, json_mode: bool) -> Result<(), i32> 
         let igpu_m = doc.get("iGpuModel").and_then(|v| v.as_str()).unwrap_or("");
 
         if !laptop.is_empty() || !cpu_m.is_empty() || !dgpu_m.is_empty() || !igpu_m.is_empty() {
-            println!("--- System ---");
+            outln!("--- System ---")?;
             if !laptop.is_empty() {
-                println!("  {:<24} {}", "Laptop model:", laptop);
+                outln!("  {:<24} {}", "Laptop model:", laptop)?;
             }
             if !cpu_m.is_empty() {
-                println!("  {:<24} {}", "CPU:", cpu_m);
+                outln!("  {:<24} {}", "CPU:", cpu_m)?;
             }
             if !dgpu_m.is_empty() {
-                println!("  {:<24} {}", "GPU (discrete):", dgpu_m);
+                outln!("  {:<24} {}", "GPU (discrete):", dgpu_m)?;
             }
             if !igpu_m.is_empty() {
-                println!("  {:<24} {}", "GPU (integrated):", igpu_m);
+                outln!("  {:<24} {}", "GPU (integrated):", igpu_m)?;
             }
-            println!();
+            outln!()?;
         }
     }
 
-    println!("  {:<24} yes", "Daemon connected:");
+    outln!("  {:<24} yes", "Daemon connected:")?;
     if let Some(ref ps) = power_state {
-        println!(
+        outln!(
             "  {:<24} {} ({})",
             "Power state:",
             power_state_label(ps),
             ps
-        );
+        )?;
     }
     if let Some(ref prof) = active_profile {
-        println!("  {:<24} {}", "Active profile:", profile_name(prof));
-        println!("  {:<24} {}", "Profile ID:", profile_id(prof));
+        outln!("  {:<24} {}", "Active profile:", profile_name(prof))?;
+        outln!("  {:<24} {}", "Profile ID:", profile_id(prof))?;
     }
 
-    println!();
-    println!("--- CPU ---");
-    print_val_opt("Temperature:", cpu.temperature, "°C");
-    print_val_opt("Frequency:", cpu.frequency, "MHz");
-    print_val_f64("Power:", cpu.power, "W");
-    print_val_opt("Fan speed:", cpu.fan_percent, "%");
-    print_val_opt("Fan RPM:", cpu.fan_rpm, "RPM");
+    outln!()?;
+    outln!("--- CPU ---")?;
+    print_val_opt("Temperature:", cpu.temperature, "°C")?;
+    print_val_opt("Frequency:", cpu.frequency, "MHz")?;
+    print_val_f64("Power:", cpu.power, "W")?;
+    print_val_opt("Fan speed:", cpu.fan_percent, "%")?;
+    print_val_opt("Fan RPM:", cpu.fan_rpm, "RPM")?;
 
-    println!();
-    println!("--- GPU ---");
-    print_val_opt("Temperature:", gpu.temperature, "°C");
-    print_val_opt("Frequency:", gpu.frequency, "MHz");
-    print_val_f64("Power:", gpu.power, "W");
-    print_val_opt("Fan speed:", gpu.fan_percent, "%");
-    print_val_opt("Fan RPM:", gpu.fan_rpm, "RPM");
+    outln!()?;
+    outln!("--- GPU ---")?;
+    print_val_opt("Temperature:", gpu.temperature, "°C")?;
+    print_val_opt("Frequency:", gpu.frequency, "MHz")?;
+    print_val_f64("Power:", gpu.power, "W")?;
+    print_val_opt("Fan speed:", gpu.fan_percent, "%")?;
+    print_val_opt("Fan RPM:", gpu.fan_rpm, "RPM")?;
 
-    println!();
-    println!("--- iGPU ---");
-    print_val_opt("Temperature:", igpu.temperature, "°C");
-    print_val_opt("Frequency:", igpu.frequency, "MHz");
-    print_val_f64("Power:", igpu.power, "W");
+    outln!()?;
+    outln!("--- iGPU ---")?;
+    print_val_opt("Temperature:", igpu.temperature, "°C")?;
+    print_val_opt("Frequency:", igpu.frequency, "MHz")?;
+    print_val_f64("Power:", igpu.power, "W")?;
 
-    println!();
-    println!("--- Hardware ---");
-    print_val_opt("Display brightness:", hw.display_brightness, "%");
-    print_val_bool("Webcam enabled:", hw.webcam_enabled);
-    print_val_bool("Fn Lock:", hw.fn_lock);
+    outln!()?;
+    outln!("--- Hardware ---")?;
+    print_val_opt("Display brightness:", hw.display_brightness, "%")?;
+    print_val_bool("Webcam enabled:", hw.webcam_enabled)?;
+    print_val_bool("Fn Lock:", hw.fn_lock)?;
 
     if wc.supported {
-        println!();
-        println!("--- Water Cooler ---");
-        print_val_bool("Enabled:", wc.enabled);
+        outln!()?;
+        outln!("--- Water Cooler ---")?;
+        print_val_bool("Enabled:", wc.enabled)?;
         if wc.enabled.unwrap_or(false) {
-            print_val_opt("Fan speed:", wc.fan_speed, "%");
-            print_val_opt("Pump level:", wc.pump_level, "");
+            print_val_opt("Fan speed:", wc.fan_speed, "%")?;
+            print_val_opt("Pump level:", wc.pump_level, "")?;
         }
     }
 
     if ch.available {
-        println!();
-        println!("--- Charging ---");
+        outln!()?;
+        outln!("--- Charging ---")?;
         if let Some(ref p) = ch.profile {
-            println!("  {:<24} {}", "Charging profile:", p);
+            outln!("  {:<24} {}", "Charging profile:", p)?;
         }
         if let Some(ref pr) = ch.priority {
-            println!("  {:<24} {}", "Charging priority:", pr);
+            outln!("  {:<24} {}", "Charging priority:", pr)?;
         }
         if let Some(ref t) = ch.charge_type {
-            println!("  {:<24} {}", "Charge type:", t);
+            outln!("  {:<24} {}", "Charge type:", t)?;
         }
         if let Some(s) = ch.start_threshold {
-            println!("  {:<24} {} %", "Charge start thr.:", s);
+            outln!("  {:<24} {} %", "Charge start thr.:", s)?;
         }
         if let Some(e) = ch.end_threshold {
-            println!("  {:<24} {} %", "Charge end thr.:", e);
+            outln!("  {:<24} {} %", "Charge end thr.:", e)?;
         }
     }
 
-    println!();
+    outln!()?;
     Ok(())
 }

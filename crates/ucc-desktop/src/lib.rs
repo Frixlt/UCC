@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 pub mod launcher;
 pub mod pidfd;
 pub mod telemetry;
@@ -14,7 +16,7 @@ pub use telemetry::{
     TelemetrySnapshot,
 };
 pub use tray::{
-    spawn_tray, spawn_tray_bounded, update_active_profile, update_daemon_connected,
-    update_fan_auto, update_profiles, update_water_cooler_connected, update_water_cooler_state,
-    TrayAction, UccTray,
+    spawn_tray, spawn_tray_bounded, spawn_tray_bounded_with_quit, update_active_profile,
+    update_daemon_connected, update_fan_auto, update_profiles, update_water_cooler_connected,
+    update_water_cooler_state, TrayAction, UccTray,
 };

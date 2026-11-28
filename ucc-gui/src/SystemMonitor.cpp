@@ -14,6 +14,7 @@
  */
 
 #include "SystemMonitor.hpp"
+#include "AsyncRead.hpp"
 #include <QPointer>
 #include "CommonTypes.hpp"
 #include <QDebug>
@@ -27,7 +28,7 @@ namespace ucc
 
 SystemMonitor::SystemMonitor( UccdClient *client, QObject *parent )
   : QObject( parent )
-  , m_ownedClient( client ? nullptr : std::make_unique< UccdClient >( this ) )
+  , m_ownedClient( client ? nullptr : std::make_unique< UccdClient >( nullptr ) )
   , m_client( client ? client : m_ownedClient.get() )
   , m_updateTimer( new QTimer( this ) )
 {
@@ -52,7 +53,11 @@ SystemMonitor::SystemMonitor( UccdClient *client, QObject *parent )
   // Timer will be started when monitoring becomes active
 }
 
-SystemMonitor::~SystemMonitor() = default;
+SystemMonitor::~SystemMonitor()
+{
+  if ( m_updateTimer )
+    m_updateTimer->stop();
+}
 
 namespace {
 QVariantMap decodeMap(const QVariant &value) {
@@ -78,85 +83,144 @@ void SystemMonitor::updateMetrics()
     if (!self) return;
     m_metricsPending = false;
     if (!m_monitoringActive || generation != m_monitorGeneration || snapshot.isEmpty()) return;
-    const auto json = [&snapshot](const QString &method) {
-      return QJsonDocument::fromJson(snapshot.value(method).toString().toUtf8()).object();
-    };
-    const auto gpu = json("GetDGpuInfoValuesJSON");
-    const auto igpu = json("GetIGpuInfoValuesJSON");
-    const auto cpu = json("GetCpuPowerValuesJSON");
-    const auto numeric = [](const QJsonObject &object, const char *key) {
-      const auto value = object.value(QLatin1String(key));
-      return value.isDouble() ? value.toDouble() : -1.0;
-    };
-    const auto fallback = [](double first, double second) { return first >= 0 ? first : second; };
-    const auto formatted = [](double value, const QString &unit, int precision = 0) {
-      return value < 0 ? QString("--") : QString::number(value, 'f', precision) + unit;
-    };
-    const auto setText = [this](QString &field, const QString &value, auto changed) {
-      if (field != value) { field = value; (this->*changed)(); }
-    };
-    const auto setInt = [this](int &field, int value, auto changed) {
-      if (field != value) { field = value; (this->*changed)(); }
-    };
-    const auto cpuFan = snapshot.value("GetFanDataCPU");
-    const auto gpuFan1Data = snapshot.value("GetFanDataGPU1");
-    const auto gpuFan2Data = snapshot.value("GetFanDataGPU2");
-    const int gpu1 = fanValue(gpuFan1Data, "speed");
-    const int gpu2 = fanValue(gpuFan2Data, "speed");
-    const int gpuFan = gpu1 < 0 ? gpu2 : gpu2 < 0 ? gpu1 : (gpu1 + gpu2) / 2;
-    const int cpuRpmVal = fanValue(cpuFan, "realRpm");
-    const int gpu1Rpm = fanValue(gpuFan1Data, "realRpm");
-    const int gpu2Rpm = fanValue(gpuFan2Data, "realRpm");
-    const int gpuRpmVal = gpu1Rpm < 0 ? gpu2Rpm : gpu2Rpm < 0 ? gpu1Rpm : (gpu1Rpm + gpu2Rpm) / 2;
-    const int cpuTempVal = fanValue(cpuFan, "temp");
-    if (snapshot.contains("GetFanDataCPU") && (cpuTempVal >= 0 || m_cpuTemp == "--"))
-      setText(m_cpuTemp, formatted(cpuTempVal, "°C"), &SystemMonitor::cpuTempChanged);
-    setText(m_cpuFrequency, formatted(snapshot.value("GetCpuFrequencyMHz",-1).toInt()," MHz"), &SystemMonitor::cpuFrequencyChanged);
-    setText(m_cpuPower, formatted(numeric(cpu,"powerDraw")," W",1), &SystemMonitor::cpuPowerChanged);
-    setText(m_gpuTemp, formatted(numeric(gpu,"temp"),"°C"), &SystemMonitor::gpuTempChanged);
-    setText(m_gpuFrequency, formatted(fallback(numeric(gpu,"coreFrequency"),numeric(gpu,"coreFreq"))," MHz"), &SystemMonitor::gpuFrequencyChanged);
-    setText(m_gpuPower, formatted(numeric(gpu,"powerDraw")," W",1), &SystemMonitor::gpuPowerChanged);
-    setText(m_iGpuFrequency, formatted(numeric(igpu,"coreFrequency")," MHz"), &SystemMonitor::iGpuFrequencyChanged);
-    setText(m_iGpuPower, formatted(numeric(igpu,"powerDraw")," W",1), &SystemMonitor::iGpuPowerChanged);
-    setText(m_iGpuTemp, formatted(numeric(igpu,"temp"),"°C"), &SystemMonitor::iGpuTempChanged);
-    const int cpuSpeedVal = fanValue(cpuFan, "speed");
-    if (snapshot.contains("GetFanDataCPU") && (cpuSpeedVal >= 0 || m_fanSpeed == "--"))
-      setText(m_fanSpeed, formatted(cpuSpeedVal, " %"), &SystemMonitor::fanSpeedChanged);
-    if ((snapshot.contains("GetFanDataGPU1") || snapshot.contains("GetFanDataGPU2")) && (gpuFan >= 0 || m_gpuFanSpeed == "--"))
-      setText(m_gpuFanSpeed, formatted(gpuFan, " %"), &SystemMonitor::gpuFanSpeedChanged);
-    if (snapshot.contains("GetFanDataCPU"))
-      setInt(m_cpuFanRpm, cpuRpmVal, &SystemMonitor::cpuFanRpmChanged);
-    if (snapshot.contains("GetFanDataGPU1") || snapshot.contains("GetFanDataGPU2"))
-      setInt(m_gpuFanRpm, gpuRpmVal, &SystemMonitor::gpuFanRpmChanged);
-    setInt(m_dGpuComputeUtil, gpu.value("computeUtilPct").toInt(-1), &SystemMonitor::dGpuComputeUtilChanged);
-    setInt(m_dGpuMemoryUtil, gpu.value("memoryUtilPct").toInt(-1), &SystemMonitor::dGpuMemoryUtilChanged);
-    setInt(m_dGpuPstate, gpu.value("currentPstate").toInt(-1), &SystemMonitor::dGpuPstateChanged);
-    setInt(m_dGpuGrClockOffset, gpu.value("grClockOffsetMHz").toInt(-999), &SystemMonitor::dGpuGrClockOffsetChanged);
-    setInt(m_dGpuMemClockOffset, gpu.value("memClockOffsetMHz").toInt(-999), &SystemMonitor::dGpuMemClockOffsetChanged);
-    if (snapshot.contains("GetWaterCoolerFanSpeed")) {
-      const int wcSpeed = snapshot.value("GetWaterCoolerFanSpeed", -1).toInt();
-      if (wcSpeed >= 0 || m_waterCoolerFanSpeed == "--")
-        setText(m_waterCoolerFanSpeed, formatted(wcSpeed, " %"), &SystemMonitor::waterCoolerFanSpeedChanged);
-    }
-    if (snapshot.contains("GetWaterCoolerPumpLevel")) {
-      const int pump = snapshot.value("GetWaterCoolerPumpLevel", -1).toInt();
-      const QStringList levels = {"High", "Max", "Low", "Med", "Off"};
-      const QString lvl = levels.value(pump, "--");
-      if (lvl != "--" || m_waterCoolerPumpLevel == "--")
-        setText(m_waterCoolerPumpLevel, lvl, &SystemMonitor::waterCoolerPumpLevelChanged);
-    }
-    if (!m_brightnessPending && brightnessRevision == m_brightnessRevision && snapshot.contains("GetDisplayBrightness"))
-      setInt(m_displayBrightness, snapshot.value("GetDisplayBrightness").toInt(), &SystemMonitor::displayBrightnessChanged);
-    if (snapshot.contains("GetWebcamSWStatus")) {
-      const bool value = snapshot.value("GetWebcamSWStatus").toBool();
-      if (value != m_webcamEnabled) { m_webcamEnabled = value; emit webcamEnabledChanged(); }
-    }
-    if (snapshot.contains("GetFnLockStatus")) {
-      const bool value = snapshot.value("GetFnLockStatus").toBool();
-      if (value != m_fnLock) { m_fnLock = value; emit fnLockChanged(); }
-    }
-    emit metricsUpdated();
+    applyMonitoringSnapshot(snapshot, !m_brightnessPending && brightnessRevision == m_brightnessRevision);
   }, this);
+}
+
+void SystemMonitor::applyMonitoringSnapshot( const QVariantMap &snapshot, bool allowBrightnessUpdate )
+{
+  if ( snapshot.isEmpty() )
+    return;
+
+  const auto json = [&snapshot](const QString &method) {
+    return QJsonDocument::fromJson(snapshot.value(method).toString().toUtf8()).object();
+  };
+  const auto gpu = json("GetDGpuInfoValuesJSON");
+  const auto igpu = json("GetIGpuInfoValuesJSON");
+  const auto cpu = json("GetCpuPowerValuesJSON");
+  const auto numeric = [](const QJsonObject &object, const char *key) {
+    const auto value = object.value(QLatin1String(key));
+    return value.isDouble() ? value.toDouble() : -1.0;
+  };
+  const auto optionalPositiveInt = [](const QJsonObject &object, const char *key) -> int {
+    const auto value = object.value(QLatin1String(key));
+    if (!value.isDouble()) return -1;
+    const int iv = qRound(value.toDouble());
+    return iv > 0 ? iv : -1;
+  };
+  const auto optionalNonNegInt = [](const QJsonObject &object, const char *key) -> int {
+    const auto value = object.value(QLatin1String(key));
+    if (!value.isDouble()) return -1;
+    const int iv = qRound(value.toDouble());
+    return iv >= 0 ? iv : -1;
+  };
+  const auto parsePmscMode = [](const QJsonObject &object) -> QString {
+    const auto value = object.value(QStringLiteral("pmscMode"));
+    if (!value.isString()) return QString();
+    const QString mode = value.toString().trimmed().toLower();
+    if (mode == QLatin1String("office") || mode == QLatin1String("gaming") ||
+        mode == QLatin1String("turbo") || mode == QLatin1String("custom"))
+      return mode;
+    return QString();
+  };
+  const auto fallback = [](double first, double second) { return first >= 0 ? first : second; };
+  const auto formatted = [](double value, const QString &unit, int precision = 0) {
+    return value < 0 ? QString("--") : QString::number(value, 'f', precision) + unit;
+  };
+  const auto setText = [this](QString &field, const QString &value, auto changed) {
+    if (field != value) { field = value; (this->*changed)(); }
+  };
+  const auto setInt = [this](int &field, int value, auto changed) {
+    if (field != value) { field = value; (this->*changed)(); }
+  };
+  const auto cpuFan = snapshot.value("GetFanDataCPU");
+  const auto gpuFan1Data = snapshot.value("GetFanDataGPU1");
+  const auto gpuFan2Data = snapshot.value("GetFanDataGPU2");
+  const int gpu1 = fanValue(gpuFan1Data, "speed");
+  const int gpu2 = fanValue(gpuFan2Data, "speed");
+  const int gpuFan = gpu1 < 0 ? gpu2 : gpu2 < 0 ? gpu1 : (gpu1 + gpu2) / 2;
+  const int cpuRpmVal = fanValue(cpuFan, "realRpm");
+  const int gpu1Rpm = fanValue(gpuFan1Data, "realRpm");
+  const int gpu2Rpm = fanValue(gpuFan2Data, "realRpm");
+  const int gpuRpmVal = gpu1Rpm < 0 ? gpu2Rpm : gpu2Rpm < 0 ? gpu1Rpm : (gpu1Rpm + gpu2Rpm) / 2;
+  const int cpuTempVal = fanValue(cpuFan, "temp");
+  if (snapshot.contains("GetFanDataCPU") && (cpuTempVal >= 0 || m_cpuTemp == "--"))
+    setText(m_cpuTemp, formatted(cpuTempVal, "°C"), &SystemMonitor::cpuTempChanged);
+  setText(m_cpuFrequency, formatted(snapshot.value("GetCpuFrequencyMHz",-1).toInt()," MHz"), &SystemMonitor::cpuFrequencyChanged);
+  setText(m_cpuPower, formatted(numeric(cpu,"powerDraw")," W",1), &SystemMonitor::cpuPowerChanged);
+  setText(m_gpuTemp, formatted(numeric(gpu,"temp"),"°C"), &SystemMonitor::gpuTempChanged);
+  setText(m_gpuFrequency, formatted(fallback(numeric(gpu,"coreFrequency"),numeric(gpu,"coreFreq"))," MHz"), &SystemMonitor::gpuFrequencyChanged);
+  setText(m_gpuPower, formatted(numeric(gpu,"powerDraw")," W",1), &SystemMonitor::gpuPowerChanged);
+  setText(m_iGpuFrequency, formatted(numeric(igpu,"coreFrequency")," MHz"), &SystemMonitor::iGpuFrequencyChanged);
+  setText(m_iGpuPower, formatted(numeric(igpu,"powerDraw")," W",1), &SystemMonitor::iGpuPowerChanged);
+  setText(m_iGpuTemp, formatted(numeric(igpu,"temp"),"°C"), &SystemMonitor::iGpuTempChanged);
+  const int cpuSpeedVal = fanValue(cpuFan, "speed");
+  if (snapshot.contains("GetFanDataCPU") && (cpuSpeedVal >= 0 || m_fanSpeed == "--"))
+    setText(m_fanSpeed, formatted(cpuSpeedVal, " %"), &SystemMonitor::fanSpeedChanged);
+  if ((snapshot.contains("GetFanDataGPU1") || snapshot.contains("GetFanDataGPU2")) && (gpuFan >= 0 || m_gpuFanSpeed == "--"))
+    setText(m_gpuFanSpeed, formatted(gpuFan, " %"), &SystemMonitor::gpuFanSpeedChanged);
+  if (snapshot.contains("GetFanDataCPU"))
+    setInt(m_cpuFanRpm, cpuRpmVal, &SystemMonitor::cpuFanRpmChanged);
+  if (snapshot.contains("GetFanDataGPU1") || snapshot.contains("GetFanDataGPU2"))
+    setInt(m_gpuFanRpm, gpuRpmVal, &SystemMonitor::gpuFanRpmChanged);
+  setInt(m_dGpuComputeUtil, gpu.value("computeUtilPct").toInt(-1), &SystemMonitor::dGpuComputeUtilChanged);
+  setInt(m_dGpuMemoryUtil, gpu.value("memoryUtilPct").toInt(-1), &SystemMonitor::dGpuMemoryUtilChanged);
+  setInt(m_dGpuPstate, gpu.value("currentPstate").toInt(-1), &SystemMonitor::dGpuPstateChanged);
+  setInt(m_dGpuGrClockOffset, gpu.value("grClockOffsetMHz").toInt(-999), &SystemMonitor::dGpuGrClockOffsetChanged);
+  setInt(m_dGpuMemClockOffset, gpu.value("memClockOffsetMHz").toInt(-999), &SystemMonitor::dGpuMemClockOffsetChanged);
+
+  // Live EC CPU power limits / TCC / PMSC mode (optional fields in GetCpuPowerValuesJSON)
+  if (snapshot.contains("GetCpuPowerValuesJSON")) {
+    const int newPl1W = optionalPositiveInt(cpu, "pl1W");
+    const int newPl2W = optionalPositiveInt(cpu, "pl2W");
+    const int newPl4W = optionalPositiveInt(cpu, "pl4W");
+    const int newTccLimitC = optionalPositiveInt(cpu, "tccLimitC");
+    const QString newPmscMode = parsePmscMode(cpu);
+    if (newPl1W != m_cpuPl1W || newPl2W != m_cpuPl2W || newPl4W != m_cpuPl4W ||
+        newTccLimitC != m_cpuTccLimitC || newPmscMode != m_cpuPmscMode) {
+      m_cpuPl1W = newPl1W;
+      m_cpuPl2W = newPl2W;
+      m_cpuPl4W = newPl4W;
+      m_cpuTccLimitC = newTccLimitC;
+      m_cpuPmscMode = newPmscMode;
+      emit cpuLimitsChanged();
+    }
+  }
+
+  // Live EC dGPU cTGP / Dynamic Boost (optional fields in GetDGpuInfoValuesJSON)
+  if (snapshot.contains("GetDGpuInfoValuesJSON")) {
+    const int newCtgpW = optionalPositiveInt(gpu, "ctgpW");
+    const int newDynamicBoostW = optionalNonNegInt(gpu, "dynamicBoostW");
+    if (newCtgpW != m_dGpuCtgpW || newDynamicBoostW != m_dGpuDynamicBoostW) {
+      m_dGpuCtgpW = newCtgpW;
+      m_dGpuDynamicBoostW = newDynamicBoostW;
+      emit dGpuLimitsChanged();
+    }
+  }
+
+  if (snapshot.contains("GetWaterCoolerFanSpeed")) {
+    const int wcSpeed = snapshot.value("GetWaterCoolerFanSpeed", -1).toInt();
+    if (wcSpeed >= 0 || m_waterCoolerFanSpeed == "--")
+      setText(m_waterCoolerFanSpeed, formatted(wcSpeed, " %"), &SystemMonitor::waterCoolerFanSpeedChanged);
+  }
+  if (snapshot.contains("GetWaterCoolerPumpLevel")) {
+    const int pump = snapshot.value("GetWaterCoolerPumpLevel", -1).toInt();
+    const QStringList levels = {"High", "Max", "Low", "Med", "Off"};
+    const QString lvl = levels.value(pump, "--");
+    if (lvl != "--" || m_waterCoolerPumpLevel == "--")
+      setText(m_waterCoolerPumpLevel, lvl, &SystemMonitor::waterCoolerPumpLevelChanged);
+  }
+  if (allowBrightnessUpdate && snapshot.contains("GetDisplayBrightness"))
+    setInt(m_displayBrightness, snapshot.value("GetDisplayBrightness").toInt(), &SystemMonitor::displayBrightnessChanged);
+  if (snapshot.contains("GetWebcamSWStatus")) {
+    const bool value = snapshot.value("GetWebcamSWStatus").toBool();
+    if (value != m_webcamEnabled) { m_webcamEnabled = value; emit webcamEnabledChanged(); }
+  }
+  if (snapshot.contains("GetFnLockStatus")) {
+    const bool value = snapshot.value("GetFnLockStatus").toBool();
+    if (value != m_fnLock) { m_fnLock = value; emit fnLockChanged(); }
+  }
+  emit metricsUpdated();
 }
 
 void SystemMonitor::setDisplayBrightness( int brightness )
@@ -183,20 +247,26 @@ void SystemMonitor::setDisplayBrightness( int brightness )
 
 void SystemMonitor::setWebcamEnabled( bool enabled )
 {
-  if ( m_client->setWebcamEnabled( enabled ) )
-  {
-    m_webcamEnabled = enabled;
+  QPointer< SystemMonitor > self( this );
+  m_client->setWebcamEnabledAsync( enabled, this, [this, self, enabled]( bool ok, const QString & ) {
+    if ( !self )
+      return;
+    if ( ok )
+      m_webcamEnabled = enabled;
     emit webcamEnabledChanged();
-  }
+  } );
 }
 
 void SystemMonitor::setFnLock( bool enabled )
 {
-  if ( m_client->setFnLock( enabled ) )
-  {
-    m_fnLock = enabled;
+  QPointer< SystemMonitor > self( this );
+  m_client->setFnLockAsync( enabled, this, [this, self, enabled]( bool ok, const QString & ) {
+    if ( !self )
+      return;
+    if ( ok )
+      m_fnLock = enabled;
     emit fnLockChanged();
-  }
+  } );
 }
 
 void SystemMonitor::refreshAll()
@@ -210,99 +280,117 @@ void SystemMonitor::refreshAll()
 
 void SystemMonitor::initializeChargingState()
 {
-  // Charging profiles (firmware-level modes)
-  if ( auto json = m_client->getChargingProfilesAvailable() )
-  {
-    if ( QJsonDocument doc = QJsonDocument::fromJson( QByteArray::fromStdString( *json ) ); doc.isArray() )
-    {
-      QStringList profiles;
-      for ( const auto &v : doc.array() )
-        profiles << v.toString();
-      if ( m_chargingProfilesAvailable != profiles )
+  QPointer< SystemMonitor > self( this );
+  readUccdBatch( this,
+    { QStringLiteral( "GetChargingProfilesAvailable" ),
+      QStringLiteral( "GetCurrentChargingProfile" ),
+      QStringLiteral( "GetChargingPrioritiesAvailable" ),
+      QStringLiteral( "GetCurrentChargingPriority" ),
+      QStringLiteral( "GetChargeEndAvailableThresholds" ),
+      QStringLiteral( "GetChargeStartThreshold" ),
+      QStringLiteral( "GetChargeEndThreshold" ),
+      QStringLiteral( "GetChargeType" ) },
+    [this, self]( const QVariantMap &data ) {
+      if ( !self )
+        return;
+
+      if ( data.contains( QStringLiteral( "GetChargingProfilesAvailable" ) ) )
       {
-        m_chargingProfilesAvailable = profiles;
-        emit chargingProfilesAvailableChanged();
+        if ( QJsonDocument doc = QJsonDocument::fromJson( data.value( QStringLiteral( "GetChargingProfilesAvailable" ) ).toString().toUtf8() );
+             doc.isArray() )
+        {
+          QStringList profiles;
+          for ( const auto &v : doc.array() )
+            profiles << v.toString();
+          if ( m_chargingProfilesAvailable != profiles )
+          {
+            m_chargingProfilesAvailable = profiles;
+            emit chargingProfilesAvailableChanged();
+          }
+        }
       }
-    }
-  }
 
-  if ( auto profile = m_client->getCurrentChargingProfile() )
-  {
-    if ( QString p = QString::fromStdString( *profile ); m_currentChargingProfile != p )
-    {
-      m_currentChargingProfile = p;
-      emit currentChargingProfileChanged();
-    }
-  }
-
-  // Charging priority (USB-C PD)
-  if ( auto json = m_client->getChargingPrioritiesAvailable() )
-  {
-    if ( QJsonDocument doc = QJsonDocument::fromJson( QByteArray::fromStdString( *json ) ); doc.isArray() )
-    {
-      QStringList priorities;
-      for ( const auto &v : doc.array() )
-        priorities << v.toString();
-      if ( m_chargingPrioritiesAvailable != priorities )
+      if ( data.contains( QStringLiteral( "GetCurrentChargingProfile" ) ) )
       {
-        m_chargingPrioritiesAvailable = priorities;
-        emit chargingPrioritiesAvailableChanged();
+        if ( QString p = data.value( QStringLiteral( "GetCurrentChargingProfile" ) ).toString();
+             m_currentChargingProfile != p )
+        {
+          m_currentChargingProfile = p;
+          emit currentChargingProfileChanged();
+        }
       }
-    }
-  }
 
-  if ( auto priority = m_client->getCurrentChargingPriority() )
-  {
-    if ( QString p = QString::fromStdString( *priority ); m_currentChargingPriority != p )
-    {
-      m_currentChargingPriority = p;
-      emit currentChargingPriorityChanged();
-    }
-  }
-
-  // Battery charge thresholds
-  bool thresholdsAvail = false;
-  if ( auto json = m_client->getChargeEndAvailableThresholds() )
-  {
-    if ( QJsonDocument doc = QJsonDocument::fromJson( QByteArray::fromStdString( *json ) );
-         doc.isArray() and not doc.array().isEmpty() )
-      thresholdsAvail = true;
-  }
-  if ( m_chargeThresholdsAvailable != thresholdsAvail )
-  {
-    m_chargeThresholdsAvailable = thresholdsAvail;
-    emit chargeThresholdsAvailableChanged();
-  }
-
-  if ( m_chargeThresholdsAvailable )
-  {
-    if ( auto val = m_client->getChargeStartThreshold() )
-    {
-      if ( m_chargeStartThreshold != *val )
+      if ( data.contains( QStringLiteral( "GetChargingPrioritiesAvailable" ) ) )
       {
-        m_chargeStartThreshold = *val;
-        emit chargeStartThresholdChanged();
+        if ( QJsonDocument doc = QJsonDocument::fromJson( data.value( QStringLiteral( "GetChargingPrioritiesAvailable" ) ).toString().toUtf8() );
+             doc.isArray() )
+        {
+          QStringList priorities;
+          for ( const auto &v : doc.array() )
+            priorities << v.toString();
+          if ( m_chargingPrioritiesAvailable != priorities )
+          {
+            m_chargingPrioritiesAvailable = priorities;
+            emit chargingPrioritiesAvailableChanged();
+          }
+        }
       }
-    }
 
-    if ( auto val = m_client->getChargeEndThreshold() )
-    {
-      if ( m_chargeEndThreshold != *val )
+      if ( data.contains( QStringLiteral( "GetCurrentChargingPriority" ) ) )
       {
-        m_chargeEndThreshold = *val;
-        emit chargeEndThresholdChanged();
+        if ( QString p = data.value( QStringLiteral( "GetCurrentChargingPriority" ) ).toString();
+             m_currentChargingPriority != p )
+        {
+          m_currentChargingPriority = p;
+          emit currentChargingPriorityChanged();
+        }
       }
-    }
 
-    if ( auto type = m_client->getChargeType() )
-    {
-      if ( QString t = QString::fromStdString( *type ); m_chargeType != t )
+      bool thresholdsAvail = false;
+      if ( data.contains( QStringLiteral( "GetChargeEndAvailableThresholds" ) ) )
       {
-        m_chargeType = t;
-        emit chargeTypeChanged();
+        if ( QJsonDocument doc = QJsonDocument::fromJson( data.value( QStringLiteral( "GetChargeEndAvailableThresholds" ) ).toString().toUtf8() );
+             doc.isArray() and not doc.array().isEmpty() )
+          thresholdsAvail = true;
       }
-    }
-  }
+      if ( m_chargeThresholdsAvailable != thresholdsAvail )
+      {
+        m_chargeThresholdsAvailable = thresholdsAvail;
+        emit chargeThresholdsAvailableChanged();
+      }
+
+      if ( m_chargeThresholdsAvailable )
+      {
+        if ( data.contains( QStringLiteral( "GetChargeStartThreshold" ) ) )
+        {
+          const int val = data.value( QStringLiteral( "GetChargeStartThreshold" ) ).toInt();
+          if ( m_chargeStartThreshold != val )
+          {
+            m_chargeStartThreshold = val;
+            emit chargeStartThresholdChanged();
+          }
+        }
+
+        if ( data.contains( QStringLiteral( "GetChargeEndThreshold" ) ) )
+        {
+          const int val = data.value( QStringLiteral( "GetChargeEndThreshold" ) ).toInt();
+          if ( m_chargeEndThreshold != val )
+          {
+            m_chargeEndThreshold = val;
+            emit chargeEndThresholdChanged();
+          }
+        }
+
+        if ( data.contains( QStringLiteral( "GetChargeType" ) ) )
+        {
+          if ( QString t = data.value( QStringLiteral( "GetChargeType" ) ).toString(); m_chargeType != t )
+          {
+            m_chargeType = t;
+            emit chargeTypeChanged();
+          }
+        }
+      }
+    } );
 }
 
 // =====================================================================
@@ -311,47 +399,62 @@ void SystemMonitor::initializeChargingState()
 
 void SystemMonitor::setCurrentChargingProfile( const QString &profile )
 {
-  if ( m_client->setChargingProfile( profile.toStdString() ) )
-  {
-    m_currentChargingProfile = profile;
+  QPointer< SystemMonitor > self( this );
+  m_client->setChargingProfileAsync( profile.toStdString(), this, [this, self, profile]( bool ok, const QString & ) {
+    if ( !self )
+      return;
+    if ( ok )
+      m_currentChargingProfile = profile;
     emit currentChargingProfileChanged();
-  }
+  } );
 }
 
 void SystemMonitor::setCurrentChargingPriority( const QString &priority )
 {
-  if ( m_client->setChargingPriority( priority.toStdString() ) )
-  {
-    m_currentChargingPriority = priority;
+  QPointer< SystemMonitor > self( this );
+  m_client->setChargingPriorityAsync( priority.toStdString(), this, [this, self, priority]( bool ok, const QString & ) {
+    if ( !self )
+      return;
+    if ( ok )
+      m_currentChargingPriority = priority;
     emit currentChargingPriorityChanged();
-  }
+  } );
 }
 
 void SystemMonitor::setChargeStartThreshold( int value )
 {
-  if ( m_client->setChargeStartThreshold( value ) )
-  {
-    m_chargeStartThreshold = value;
+  QPointer< SystemMonitor > self( this );
+  m_client->setChargeStartThresholdAsync( value, this, [this, self, value]( bool ok, const QString & ) {
+    if ( !self )
+      return;
+    if ( ok )
+      m_chargeStartThreshold = value;
     emit chargeStartThresholdChanged();
-  }
+  } );
 }
 
 void SystemMonitor::setChargeEndThreshold( int value )
 {
-  if ( m_client->setChargeEndThreshold( value ) )
-  {
-    m_chargeEndThreshold = value;
+  QPointer< SystemMonitor > self( this );
+  m_client->setChargeEndThresholdAsync( value, this, [this, self, value]( bool ok, const QString & ) {
+    if ( !self )
+      return;
+    if ( ok )
+      m_chargeEndThreshold = value;
     emit chargeEndThresholdChanged();
-  }
+  } );
 }
 
 void SystemMonitor::setChargeType( const QString &type )
 {
-  if ( m_client->setChargeType( type.toStdString() ) )
-  {
-    m_chargeType = type;
+  QPointer< SystemMonitor > self( this );
+  m_client->setChargeTypeAsync( type.toStdString(), this, [this, self, type]( bool ok, const QString & ) {
+    if ( !self )
+      return;
+    if ( ok )
+      m_chargeType = type;
     emit chargeTypeChanged();
-  }
+  } );
 }
 
 void SystemMonitor::setMonitoringActive( bool active )

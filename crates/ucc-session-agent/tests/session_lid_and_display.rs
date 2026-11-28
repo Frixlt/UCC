@@ -150,8 +150,8 @@ fn notification_parser_drops_lines_over_4096_bytes_and_recovers() {
         "oversized header (>4096 bytes) must be dropped"
     );
 
-    // 2. Valid header followed by oversized (> 4096 bytes) argument line drops only the huge line
-    //    and recovers cleanly on the next normal line.
+    // 2. Valid header followed by oversized (> 4096 bytes) argument line drops the huge line
+    //    and clears awaiting_app_name so subsequent arguments are not misinterpreted as app_name.
     let valid_header = b"method call time=2.0 sender=:1.42 -> destination=:1.5 serial=20 path=/org/freedesktop/Notifications; interface=org.freedesktop.Notifications; member=Notify\n";
     assert_eq!(
         parser.feed_bytes(valid_header, t0 + Duration::from_millis(200)),
@@ -165,8 +165,8 @@ fn notification_parser_drops_lines_over_4096_bytes_and_recovers() {
     );
     assert_eq!(
         parser.feed_bytes(b"   string \"Signal\"\n", t0 + Duration::from_millis(220)),
-        1,
-        "parser must recover after oversized line newline"
+        0,
+        "awaiting_app_name must be reset when an oversized line is truncated"
     );
 
     // 3. Oversized unrelated noise line followed by a normal Notify event parses normally.

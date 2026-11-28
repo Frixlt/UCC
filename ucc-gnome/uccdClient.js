@@ -34,10 +34,13 @@ const IFACE_NAME  = 'com.uniwill.uccd';
  */
 export class UccdClient {
     constructor() {
-        this._bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, null);
+        this._bus = null;
         this._connected = false;
+        this._destroyed = false;
         this._watchId = 0;
+        this._watchGeneration = 0;
         this._onConnectionChanged = null;
+        this._busCancellable = new Gio.Cancellable();
         this._cancellable = new Gio.Cancellable();
         this._generation = 0;
         this._pendingReads = new Map();
@@ -52,9 +55,41 @@ export class UccdClient {
      */
     watch(cb) {
         this._onConnectionChanged = cb;
+        if (this._watchId) {
+            Gio.bus_unwatch_name(this._watchId);
+            this._watchId = 0;
+        }
+        const watchGen = ++this._watchGeneration;
+        if (this._bus) {
+            this._startWatch(cb);
+            return;
+        }
+        const cancellable = this._busCancellable;
+        Gio.bus_get(Gio.BusType.SYSTEM, cancellable, (_source, asyncResult) => {
+            let bus = null;
+            try {
+                bus = Gio.bus_get_finish(asyncResult);
+            } catch (_e) {
+                if (!this._destroyed && watchGen === this._watchGeneration) {
+                    this._connected = false;
+                    cb?.(false);
+                }
+                return;
+            }
+            if (this._destroyed || watchGen !== this._watchGeneration ||
+                cancellable.is_cancelled()) {
+                return;
+            }
+            this._bus = bus;
+            this._startWatch(cb);
+        });
+    }
+
+    _startWatch(cb) {
         this._watchId = Gio.bus_watch_name_on_connection(
             this._bus, BUS_NAME, Gio.BusNameWatcherFlags.NONE,
             () => {
+                if (this._destroyed) return;
                 this._cancellable.cancel();
                 this._cancellable = new Gio.Cancellable();
                 this._generation++;
@@ -62,6 +97,7 @@ export class UccdClient {
                 cb?.(true);
             },
             () => {
+                if (this._destroyed) return;
                 this._connected = false;
                 this._generation++;
                 this._cancellable.cancel();
@@ -74,7 +110,7 @@ export class UccdClient {
 
     /** Return a promise; cancellation and daemon disappearance discard stale replies. */
     _request(method, args, signature, voidResult = false) {
-        if (!this._connected) return Promise.resolve(voidResult ? false : null);
+        if (!this._connected || !this._bus) return Promise.resolve(voidResult ? false : null);
         const cancellable = this._cancellable;
         const generation = this._generation;
         return new Promise(resolve => {
@@ -311,12 +347,17 @@ export class UccdClient {
     // Cleanup
 
     destroy() {
+        this._destroyed = true;
+        this._watchGeneration++;
         this._generation++;
+        this._busCancellable.cancel();
         this._cancellable.cancel();
         if (this._watchId) {
             Gio.bus_unwatch_name(this._watchId);
             this._watchId = 0;
         }
+        this._bus = null;
         this._connected = false;
+        this._onConnectionChanged = null;
     }
 }

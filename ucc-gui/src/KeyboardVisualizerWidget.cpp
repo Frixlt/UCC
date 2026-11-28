@@ -61,7 +61,8 @@ KeyboardVisualizerWidget::KeyboardVisualizerWidget( int zones, int maxBrightness
   }
 
   setupKeyboardLayout();
-  connect(FluentTheme::events(),&FluentTheme::ThemeEvents::changed,this,[this]{
+  if (auto *themeEvents = FluentTheme::events())
+    connect(themeEvents,&FluentTheme::ThemeEvents::changed,this,[this]{
     for(auto *button:m_keyButtons) { if (!button) continue;
       const int zone=button->property("zoneId").toInt();
       if(zone>=0 && zone<static_cast<int>(m_keys.size())) updateKeyAppearance(button,m_keys[zone].color,m_keys[zone].brightness);
@@ -79,6 +80,8 @@ KeyboardVisualizerWidget::KeyboardVisualizerWidget( int zones, int maxBrightness
   {
     auto detectedLayout = std::make_shared< QString >();
     m_layoutThread = QThread::create( [detectedLayout]() {
+      if ( QThread::currentThread() && QThread::currentThread()->isInterruptionRequested() )
+        return;
       *detectedLayout = detectKeyboardLayout();
     } );
     connect( m_layoutThread, &QThread::finished, this, [this, detectedLayout]() {
@@ -106,10 +109,11 @@ KeyboardVisualizerWidget::~KeyboardVisualizerWidget()
 {
   if ( m_layoutThread )
   {
-    m_layoutThread->disconnect( this );
-    m_layoutThread->requestInterruption();
-    if ( QCoreApplication::closingDown() )
-      m_layoutThread->wait( 600 );
+    QThread *thread = m_layoutThread.data();
+    thread->disconnect( this );
+    thread->requestInterruption();
+    thread->wait();
+    delete thread;
     m_layoutThread = nullptr;
   }
 }

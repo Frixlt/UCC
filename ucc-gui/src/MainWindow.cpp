@@ -140,9 +140,9 @@ namespace ucc
 
 MainWindow::MainWindow( QWidget *parent )
   : QMainWindow( parent )
-  , m_UccdClient( std::make_unique< UccdClient >( this ) )
-  , m_profileManager( std::make_unique< ProfileManager >( m_UccdClient.get(), this ) )
-  , m_systemMonitor( std::make_unique< SystemMonitor >( m_UccdClient.get(), this ) )
+  , m_UccdClient( std::make_unique< UccdClient >( nullptr ) )
+  , m_profileManager( std::make_unique< ProfileManager >( m_UccdClient.get(), nullptr ) )
+  , m_systemMonitor( std::make_unique< SystemMonitor >( m_UccdClient.get(), nullptr ) )
 {
 
   // Defer D-Bus capability queries asynchronously so MainWindow construction never blocks the UI thread (`N12`).
@@ -212,7 +212,23 @@ MainWindow::MainWindow( QWidget *parent )
 
 MainWindow::~MainWindow()
 {
+  m_closing = true;
   for(auto *child:findChildren<QObject*>()) QObject::disconnect(child,nullptr,this,nullptr);
+  if ( m_systemMonitor )
+  {
+    m_systemMonitor->setMonitoringActive( false );
+    QObject::disconnect( m_systemMonitor.get(), nullptr, this, nullptr );
+  }
+  if ( m_profileManager )
+    QObject::disconnect( m_profileManager.get(), nullptr, this, nullptr );
+  if ( m_UccdClient )
+    QObject::disconnect( m_UccdClient.get(), nullptr, this, nullptr );
+  // Destroy central widget (and all tabs holding raw pointers to services)
+  // BEFORE destroying the unique_ptr service objects.
+  delete takeCentralWidget();
+  m_systemMonitor.reset();
+  m_profileManager.reset();
+  m_UccdClient.reset();
 }
 
 void MainWindow::showEvent(QShowEvent *event)
@@ -332,7 +348,10 @@ void MainWindow::setupUI()
       .arg(policy["real_power_source"].toString(),policy["current_mode"].toString(),policy["profile_state"].toString()));
   };
   auto refreshPowerPolicy = [this,showPowerPolicy] {
-    if (auto policy = m_UccdClient->getPowerPolicyJSON()) showPowerPolicy(QString::fromStdString(*policy));
+    readUccdAsync(this, QStringLiteral("GetPowerPolicyJSON"), {}, [this,showPowerPolicy](std::optional<QVariant> val) {
+      if (m_closing || !val) return;
+      showPowerPolicy(val->toString());
+    });
   };
   connect(m_UccdClient.get(), &UccdClient::powerPolicyChanged, this, showPowerPolicy);
   connect(m_UccdClient.get(), &UccdClient::connectionStatusChanged, this,
@@ -467,6 +486,14 @@ void MainWindow::setupUI()
       cpuModel    = obj.value( "cpuModel" ).toString();
       dGpuModel   = obj.value( "dGpuModel" ).toString();
       iGpuModel   = obj.value( "iGpuModel" ).toString();
+      m_tccSupported = obj.value( "tccSupported" ).toBool( false );
+      const int minC = obj.value( "tccMinC" ).toInt( 80 );
+      const int maxC = obj.value( "tccMaxC" ).toInt( 95 );
+      if ( minC > 0 && maxC >= minC )
+      {
+        m_tccMinC = minC;
+        m_tccMaxC = maxC;
+      }
     }
   }
 
@@ -572,6 +599,39 @@ void MainWindow::setupUI()
   connect(m_muxReloadButton, &QPushButton::clicked, this, &MainWindow::refreshMuxState);
   connect(m_muxApplyButton, &QPushButton::clicked, this, &MainWindow::applyMuxBootMode);
   experimentalLayout->addWidget(m_experimentalOptionsCard);
+
+  m_modeButtonCard = FluentTheme::createCard();
+  m_modeButtonCard->setProperty("role", "experimentalOptionsCard");
+  m_modeButtonCard->setObjectName("modeButtonCard");
+  auto *modeButtonLayout = new QVBoxLayout(m_modeButtonCard);
+  modeButtonLayout->setContentsMargins(20, 18, 20, 18);
+  modeButtonLayout->setSpacing(12);
+  auto *modeBtnTitle = new QLabel("Mode Button (0x00B0)");
+  modeBtnTitle->setObjectName("cardTitle");
+  modeButtonLayout->addWidget(modeBtnTitle);
+  auto *modeBtnDesc = new QLabel(
+      "Remap the hardware Mode / Performance button (WMI event 0x00B0) to a custom action.");
+  modeBtnDesc->setObjectName("muted");
+  modeBtnDesc->setWordWrap(true);
+  modeButtonLayout->addWidget(modeBtnDesc);
+  auto *modeBtnForm = new QFormLayout();
+  modeBtnForm->setContentsMargins(0, 4, 0, 4);
+  modeBtnForm->setSpacing(10);
+  m_modeButtonActionCombo = new QComboBox();
+  m_modeButtonActionCombo->setObjectName("modeButtonActionCombo");
+  m_modeButtonActionCombo->addItem("Firmware default", QStringLiteral("firmware"));
+  m_modeButtonActionCombo->addItem("Cycle UCC profiles", QStringLiteral("cycle_profiles"));
+  m_modeButtonActionCombo->addItem("Toggle Custom Max", QStringLiteral("toggle_custom_max"));
+  m_modeButtonActionCombo->addItem("Emit F14", QStringLiteral("emit_key_f14"));
+  modeBtnForm->addRow("Button action", m_modeButtonActionCombo);
+  modeButtonLayout->addLayout(modeBtnForm);
+  m_modeButtonStatusLabel = new QLabel("Waiting for daemon…");
+  m_modeButtonStatusLabel->setObjectName("modeButtonStatusLabel");
+  m_modeButtonStatusLabel->setWordWrap(true);
+  modeButtonLayout->addWidget(m_modeButtonStatusLabel);
+  connect(m_modeButtonActionCombo, QOverload<int>::of(&QComboBox::activated),
+          this, &MainWindow::applyModeButtonAction);
+  experimentalLayout->addWidget(m_modeButtonCard);
   experimentalLayout->addStretch(1);
   updateExperimentalLockState();
   m_tabs->addTab(m_experimentalPage, "Experimental");
@@ -1117,21 +1177,9 @@ void MainWindow::setupProfilesPage()
   m_minFrequencySlider = new QSlider( Qt::Horizontal );
   m_minFrequencySlider->setSingleStep( 100000 ); // 100 MHz steps (in kHz)
 
-  // Get hardware frequency limits and initialize slider with actual values
-  int minFreqKHz = 400000;  // fallback
-  int maxFreqKHz = 6000000; // fallback
-  if ( auto limitsJson = m_UccdClient->getCpuFrequencyLimitsJSON() )
-  {
-    QJsonDocument doc = QJsonDocument::fromJson( limitsJson->c_str() );
-    if ( doc.isObject() )
-    {
-      QJsonObject limitsObj = doc.object();
-      minFreqKHz = limitsObj["min"].toInt( 400000 );
-      maxFreqKHz = limitsObj["max"].toInt( 6000000 );
-      m_cpuMinFreqKHz = minFreqKHz;
-      m_cpuMaxFreqKHz = maxFreqKHz;
-    }
-  }
+  // Use cached/default frequency limits immediately; fetchStartupCapabilities() updates them via readUccdBatch.
+  const int minFreqKHz = m_cpuMinFreqKHz;
+  const int maxFreqKHz = m_cpuMaxFreqKHz;
   m_minFrequencySlider->setMinimum( minFreqKHz );
   m_minFrequencySlider->setMaximum( maxFreqKHz );
   m_minFrequencySlider->setValue( minFreqKHz );
@@ -1171,6 +1219,34 @@ void MainWindow::setupProfilesPage()
   m_hwpDynamicBoostCheckBox->setVisible( m_hwpDynamicBoostSupported );
   detailsLayout->addWidget( m_hwpDynamicBoostLabel, row, 0 );
   detailsLayout->addWidget( m_hwpDynamicBoostCheckBox, row, 1, Qt::AlignLeft );
+  row++;
+
+  m_cpuMaxTempLabel = new QLabel( "Max CPU temperature (TCC)" );
+  m_cpuMaxTempRow = new QWidget();
+  m_cpuMaxTempRow->setObjectName( "cpuMaxTempRow" );
+  auto *tccLayout = new QHBoxLayout( m_cpuMaxTempRow );
+  tccLayout->setContentsMargins( 0, 0, 0, 0 );
+  m_cpuMaxTempCheckBox = new QCheckBox( "Limit" );
+  m_cpuMaxTempCheckBox->setObjectName( "cpuMaxTempCheckBox" );
+  m_cpuMaxTempCheckBox->setToolTip(
+    "Set a custom CPU thermal throttle target (TCC). Leave unchecked to keep the firmware default." );
+  m_cpuMaxTempSlider = new QSlider( Qt::Horizontal );
+  m_cpuMaxTempSlider->setObjectName( "cpuMaxTempSlider" );
+  m_cpuMaxTempSlider->setMinimum( m_tccMinC );
+  m_cpuMaxTempSlider->setMaximum( m_tccMaxC );
+  m_cpuMaxTempSlider->setValue( m_tccMaxC );
+  m_cpuMaxTempSlider->setEnabled( false );
+  m_cpuMaxTempValue = new QLabel( "Default" );
+  m_cpuMaxTempValue->setObjectName( "cpuMaxTempValue" );
+  m_cpuMaxTempValue->setMinimumWidth( 60 );
+  tccLayout->addWidget( m_cpuMaxTempCheckBox );
+  tccLayout->addWidget( m_cpuMaxTempSlider, 1 );
+  tccLayout->addWidget( m_cpuMaxTempValue );
+  FluentTheme::styleSliderRow( tccLayout, m_cpuMaxTempValue );
+  m_cpuMaxTempLabel->setVisible( m_tccSupported );
+  m_cpuMaxTempRow->setVisible( m_tccSupported );
+  detailsLayout->addWidget( m_cpuMaxTempLabel, row, 0 );
+  detailsLayout->addWidget( m_cpuMaxTempRow, row, 1 );
   row++;
 
   // Add spacer
@@ -1239,7 +1315,9 @@ void MainWindow::connectSignals()
   connect(m_cpuCoreSelection,&CpuCoreSelectionWidget::selectionChanged,this,[this]{
     if(m_cpuCoreSelection->individual()) {
       QJsonObject cpu;m_cpuCoreSelection->writeProfile(cpu);
+      const QSignalBlocker coresBlocker(m_cpuCoresSlider);
       m_cpuCoresSlider->setValue(cpu["onlineCores"].toInt());
+      onCpuCoresChanged(m_cpuCoresSlider->value());
     }
     markChanged();m_cpuCoresSlider->setEnabled(m_profileManager->isCustomProfile(m_profileCombo->currentData().toString()) && !m_cpuCoreSelection->individual());
   });
@@ -1319,38 +1397,75 @@ void MainWindow::connectSignals()
     m_minFrequencyValue->setText( QString::number( freqGHz, 'f', 2 ) + " GHz" );
   } );
 
-  // Enforce min <= max for frequency sliders
+  // Enforce min <= max for frequency sliders without re-entrant signal cascades
   connect( m_minFrequencySlider, &QSlider::valueChanged,
            this, [this]( int value ) {
     if ( value > m_maxFrequencySlider->value() )
+    {
+      const QSignalBlocker maxBlocker( m_maxFrequencySlider );
       m_maxFrequencySlider->setValue( value );
+      onMaxFrequencyChanged( m_maxFrequencySlider->value() );
+    }
   } );
 
   connect( m_maxFrequencySlider, &QSlider::valueChanged,
            this, [this]( int value ) {
     if ( value < m_minFrequencySlider->value() )
+    {
+      const QSignalBlocker minBlocker( m_minFrequencySlider );
       m_minFrequencySlider->setValue( value );
+      if ( m_minFrequencyValue )
+        m_minFrequencyValue->setText( QString::number( m_minFrequencySlider->value() / 1000000.0, 'f', 2 ) + " GHz" );
+    }
   } );
 
-  // Enforce TDP ordering: sustained <= boost <= peak
+  // Enforce TDP ordering: sustained <= boost <= peak without re-entrant signal cascades
   connect( m_odmPowerLimit1Slider, &QSlider::valueChanged,
            this, [this]( int value ) {
     if ( value > m_odmPowerLimit2Slider->value() )
+    {
+      const QSignalBlocker tdp2Blocker( m_odmPowerLimit2Slider );
       m_odmPowerLimit2Slider->setValue( value );
+      onODMPowerLimit2Changed( m_odmPowerLimit2Slider->value() );
+    }
+    if ( value > m_odmPowerLimit3Slider->value() )
+    {
+      const QSignalBlocker tdp3Blocker( m_odmPowerLimit3Slider );
+      m_odmPowerLimit3Slider->setValue( value );
+      onODMPowerLimit3Changed( m_odmPowerLimit3Slider->value() );
+    }
   } );
 
   connect( m_odmPowerLimit2Slider, &QSlider::valueChanged,
            this, [this]( int value ) {
     if ( value < m_odmPowerLimit1Slider->value() )
+    {
+      const QSignalBlocker tdp1Blocker( m_odmPowerLimit1Slider );
       m_odmPowerLimit1Slider->setValue( value );
+      onODMPowerLimit1Changed( m_odmPowerLimit1Slider->value() );
+    }
     if ( value > m_odmPowerLimit3Slider->value() )
+    {
+      const QSignalBlocker tdp3Blocker( m_odmPowerLimit3Slider );
       m_odmPowerLimit3Slider->setValue( value );
+      onODMPowerLimit3Changed( m_odmPowerLimit3Slider->value() );
+    }
   } );
 
   connect( m_odmPowerLimit3Slider, &QSlider::valueChanged,
            this, [this]( int value ) {
     if ( value < m_odmPowerLimit2Slider->value() )
+    {
+      const QSignalBlocker tdp2Blocker( m_odmPowerLimit2Slider );
       m_odmPowerLimit2Slider->setValue( value );
+      onODMPowerLimit2Changed( m_odmPowerLimit2Slider->value() );
+    }
+    if ( value < m_odmPowerLimit1Slider->value() )
+    {
+      const QSignalBlocker tdp1Blocker( m_odmPowerLimit1Slider );
+      m_odmPowerLimit1Slider->setValue( value );
+      onODMPowerLimit1Changed( m_odmPowerLimit1Slider->value() );
+    }
   } );
 
   // Apply and Save buttons
@@ -1403,6 +1518,10 @@ void MainWindow::connectSignals()
              onFanProfileChanged(fpId);
            } );
 
+  if ( m_sameFanSpeedCheckBox )
+    connect( m_sameFanSpeedCheckBox, &QCheckBox::toggled,
+             this, &MainWindow::markChanged );
+
   connect( m_autoWaterControlCheckBox, &QCheckBox::toggled,
            this, &MainWindow::markChanged );
   connect( m_autoWaterControlCheckBox, &QCheckBox::toggled,
@@ -1423,6 +1542,22 @@ void MainWindow::connectSignals()
   if ( m_hwpDynamicBoostCheckBox )
     connect( m_hwpDynamicBoostCheckBox, &QCheckBox::toggled,
              this, [this]() { markChanged(); } );
+
+  if ( m_cpuMaxTempCheckBox && m_cpuMaxTempSlider )
+  {
+    connect( m_cpuMaxTempCheckBox, &QCheckBox::toggled,
+             this, [this]( bool checked ) {
+               const bool isCustom = m_profileManager && !m_currentLoadedProfile.isEmpty()
+                                     && m_profileManager->isCustomProfile( m_currentLoadedProfile );
+               m_cpuMaxTempSlider->setEnabled( isCustom && !readOnlyPreview && m_tccSupported && checked );
+               onCpuMaxTempChanged( m_cpuMaxTempSlider->value() );
+               markChanged();
+             } );
+    connect( m_cpuMaxTempSlider, &QSlider::valueChanged,
+             this, &MainWindow::onCpuMaxTempChanged );
+    connect( m_cpuMaxTempSlider, &QSlider::valueChanged,
+             this, [this]() { markChanged(); } );
+  }
 
   connect( m_minFrequencySlider, &QSlider::valueChanged,
            this, [this]() { markChanged(); } );
@@ -1645,6 +1780,7 @@ void MainWindow::onTabChanged( int index )
   if ( m_experimentalPage && m_tabs && m_tabs->widget( index ) == m_experimentalPage )
   {
     refreshMuxState();
+    refreshModeButtonAction();
     updateExperimentalLockState();
     if ( !m_experimentalRisksAccepted && !m_experimentalPromptOpen )
     {
@@ -1674,6 +1810,11 @@ void MainWindow::updateExperimentalLockState()
     m_muxApplyButton->setEnabled( m_experimentalRisksAccepted && m_muxAvailable && !readOnlyPreview );
   if ( m_muxReloadButton )
     m_muxReloadButton->setEnabled( m_experimentalRisksAccepted );
+  if ( m_modeButtonCard )
+    m_modeButtonCard->setEnabled( m_experimentalRisksAccepted );
+  if ( m_modeButtonActionCombo )
+    m_modeButtonActionCombo->setEnabled( m_experimentalRisksAccepted && !readOnlyPreview && !m_modeButtonBusy
+                                         && m_UccdClient && m_UccdClient->isConnected() );
 }
 
 void MainWindow::promptExperimentalRisks()
@@ -1743,29 +1884,33 @@ void MainWindow::refreshMuxState()
 {
   if ( !m_UccdClient || !m_muxActiveGpuLabel || !m_muxBootModeCombo || !m_muxStatusLabel )
     return;
-  const auto json = m_UccdClient->getMuxStateJSON();
-  const auto doc = json ? QJsonDocument::fromJson( QByteArray::fromStdString( *json ) ) : QJsonDocument();
-  const QJsonObject obj = doc.isObject() ? doc.object() : QJsonObject();
-  m_muxAvailable = obj["available"].toBool( false );
-  if ( !m_muxAvailable )
-  {
-    m_muxActiveGpuLabel->setText( "Unavailable" );
-    m_muxStatusLabel->setText( "Hardware Display MUX (uwcc ACPI MXDM/MXDS) is not supported or daemon is disconnected." );
-    updateExperimentalLockState();
-    return;
-  }
-  const QString activeGpu = obj["activeGpu"].toString( "unknown" );
-  const QString bootMode = obj["bootMode"].toString( "unknown" );
-  m_muxActiveGpuLabel->setText( activeGpu == "dgpu" ? "Discrete GPU (dGPU)"
-                               : activeGpu == "igpu" ? "Integrated GPU (iGPU)"
-                                                     : "Unknown" );
-  const QSignalBlocker blocked( m_muxBootModeCombo );
-  const int idx = m_muxBootModeCombo->findData( bootMode );
-  if ( idx >= 0 )
-    m_muxBootModeCombo->setCurrentIndex( idx );
-  m_muxStatusLabel->setText( QString( "Current BIOS boot mode: %1" ).arg(
-      idx >= 0 ? m_muxBootModeCombo->itemText( idx ) : bootMode ) );
-  updateExperimentalLockState();
+  readUccdAsync( this, QStringLiteral( "GetMuxStateJSON" ), {},
+    [this]( std::optional< QVariant > val ) {
+      if ( m_closing || !m_muxActiveGpuLabel || !m_muxBootModeCombo || !m_muxStatusLabel )
+        return;
+      const auto doc = val ? QJsonDocument::fromJson( val->toString().toUtf8() ) : QJsonDocument();
+      const QJsonObject obj = doc.isObject() ? doc.object() : QJsonObject();
+      m_muxAvailable = obj["available"].toBool( false );
+      if ( !m_muxAvailable )
+      {
+        m_muxActiveGpuLabel->setText( "Unavailable" );
+        m_muxStatusLabel->setText( "Hardware Display MUX (uwcc ACPI MXDM/MXDS) is not supported or daemon is disconnected." );
+        updateExperimentalLockState();
+        return;
+      }
+      const QString activeGpu = obj["activeGpu"].toString( "unknown" );
+      const QString bootMode = obj["bootMode"].toString( "unknown" );
+      m_muxActiveGpuLabel->setText( activeGpu == "dgpu" ? "Discrete GPU (dGPU)"
+                                   : activeGpu == "igpu" ? "Integrated GPU (iGPU)"
+                                                         : "Unknown" );
+      const QSignalBlocker blocked( m_muxBootModeCombo );
+      const int idx = m_muxBootModeCombo->findData( bootMode );
+      if ( idx >= 0 )
+        m_muxBootModeCombo->setCurrentIndex( idx );
+      m_muxStatusLabel->setText( QString( "Current BIOS boot mode: %1" ).arg(
+          idx >= 0 ? m_muxBootModeCombo->itemText( idx ) : bootMode ) );
+      updateExperimentalLockState();
+    } );
 }
 
 void MainWindow::applyMuxBootMode()
@@ -1801,31 +1946,122 @@ void MainWindow::applyMuxBootMode()
     } );
 }
 
+void MainWindow::refreshModeButtonAction()
+{
+  if ( !m_UccdClient || !m_modeButtonActionCombo || !m_modeButtonStatusLabel || m_modeButtonBusy )
+    return;
+  if ( !m_UccdClient->isConnected() )
+  {
+    m_modeButtonSynced = false;
+    m_modeButtonStatusLabel->setText( "Daemon is disconnected." );
+    updateExperimentalLockState();
+    return;
+  }
+  m_UccdClient->getModeButtonActionAsync( this,
+    [this]( const std::optional< std::string > &action, const QString &error ) {
+      if ( m_closing || m_modeButtonBusy || !m_modeButtonActionCombo || !m_modeButtonStatusLabel )
+        return;
+      if ( !action )
+      {
+        m_modeButtonSynced = false;
+        m_modeButtonStatusLabel->setText(
+          error.isEmpty()
+            ? QStringLiteral( "Mode button action unavailable from daemon." )
+            : QStringLiteral( "Failed to read mode button action: %1" ).arg( error ) );
+        return;
+      }
+      const QString actStr = QString::fromStdString( *action ).trimmed();
+      const int idx = m_modeButtonActionCombo->findData( actStr );
+      if ( idx >= 0 )
+      {
+        m_lastModeButtonAction = actStr;
+        m_modeButtonSynced = true;
+        const QSignalBlocker blocked( m_modeButtonActionCombo );
+        m_modeButtonActionCombo->setCurrentIndex( idx );
+        m_modeButtonStatusLabel->setText(
+          QStringLiteral( "Current action: %1" ).arg( m_modeButtonActionCombo->itemText( idx ) ) );
+      }
+      else
+      {
+        m_modeButtonSynced = false;
+        m_modeButtonStatusLabel->setText(
+          QStringLiteral( "Unknown mode button action reported by daemon: %1" ).arg( actStr ) );
+      }
+    } );
+}
+
+void MainWindow::applyModeButtonAction()
+{
+  if ( !m_experimentalRisksAccepted || readOnlyPreview || !m_UccdClient || !m_modeButtonActionCombo || m_modeButtonBusy )
+    return;
+  const QString newAction = m_modeButtonActionCombo->currentData().toString();
+  if ( newAction.isEmpty() || ( m_modeButtonSynced && newAction == m_lastModeButtonAction ) )
+    return;
+  const QString previousAction = m_lastModeButtonAction;
+  const QString labelText = m_modeButtonActionCombo->currentText();
+  m_modeButtonBusy = true;
+  updateExperimentalLockState();
+  if ( m_modeButtonStatusLabel )
+    m_modeButtonStatusLabel->setText( "Applying mode button action…" );
+
+  m_UccdClient->setModeButtonActionAsync( newAction.toStdString(), this,
+    [this, newAction, previousAction, labelText]( bool ok, const QString &error ) {
+      if ( m_closing )
+        return;
+      m_modeButtonBusy = false;
+      if ( ok )
+      {
+        m_lastModeButtonAction = newAction;
+        m_modeButtonSynced = true;
+        if ( m_modeButtonStatusLabel )
+          m_modeButtonStatusLabel->setText( QStringLiteral( "Current action: %1" ).arg( labelText ) );
+        statusBar()->showMessage( QStringLiteral( "Mode button action updated: %1" ).arg( labelText ), 4000 );
+      }
+      else
+      {
+        if ( m_modeButtonActionCombo )
+        {
+          const QSignalBlocker blocked( m_modeButtonActionCombo );
+          const int prevIdx = m_modeButtonActionCombo->findData( previousAction );
+          if ( prevIdx >= 0 )
+            m_modeButtonActionCombo->setCurrentIndex( prevIdx );
+        }
+        const QString msg = error.isEmpty()
+          ? QStringLiteral( "Failed to update mode button action (Polkit/D-Bus rejected)." )
+          : QStringLiteral( "Failed to update mode button action: %1" ).arg( error );
+        if ( m_modeButtonStatusLabel )
+          m_modeButtonStatusLabel->setText( msg );
+        statusBar()->showMessage( msg, 5000 );
+      }
+      updateExperimentalLockState();
+    } );
+}
+
 void MainWindow::refreshKeyboardLightingState()
 {
   if ( m_keyboardVisualizer )
   {
-    if ( auto states = m_UccdClient->getKeyboardBacklightStates() )
-    {
-      // Block visualizer signals to prevent hardware write during state refresh
-      m_keyboardVisualizer->blockSignals( true );
-      m_keyboardVisualizer->loadCurrentStates( *states );
+    readUccdAsync( this, QStringLiteral( "GetKeyboardBacklightStatesJSON" ), {},
+      [this]( std::optional< QVariant > val ) {
+        if ( m_closing || !val || !m_keyboardVisualizer )
+          return;
+        const QString statesStr = val->toString();
+        const QSignalBlocker visBlocker( m_keyboardVisualizer );
+        m_keyboardVisualizer->loadCurrentStates( statesStr.toStdString() );
 
-      // Read brightness from live hardware states and sync slider without overwriting hardware
-      if ( QJsonDocument statesDoc = QJsonDocument::fromJson( QString::fromStdString( *states ).toUtf8() );
-           statesDoc.isArray() && !statesDoc.array().isEmpty() )
-      {
-        const int hwBrightness = statesDoc.array()[0].toObject()["brightness"].toInt( -1 );
-        if ( hwBrightness >= 0 && m_keyboardBrightnessSlider )
+        // Read brightness from live hardware states and sync slider without overwriting hardware
+        if ( QJsonDocument statesDoc = QJsonDocument::fromJson( statesStr.toUtf8() );
+             statesDoc.isArray() && !statesDoc.array().isEmpty() )
         {
-          m_keyboardBrightnessSlider->blockSignals( true );
-          m_keyboardBrightnessSlider->setValue( hwBrightness );
-          m_keyboardBrightnessSlider->blockSignals( false );
-          updateKeyboardAppearanceLabels();
+          const int hwBrightness = statesDoc.array()[0].toObject()["brightness"].toInt( -1 );
+          if ( hwBrightness >= 0 && m_keyboardBrightnessSlider )
+          {
+            const QSignalBlocker sliderBlocker( m_keyboardBrightnessSlider );
+            m_keyboardBrightnessSlider->setValue( hwBrightness );
+            updateKeyboardAppearanceLabels();
+          }
         }
-      }
-      m_keyboardVisualizer->blockSignals( false );
-    }
+      } );
   }
 
   // Reload keyboard profiles and reflect the active profile selection without pushing stale
@@ -1898,9 +2134,8 @@ void MainWindow::onProfileIndexChanged( int index )
     qDebug() << "Profile selected:" << profileName << "at index" << index;
     m_selectedProfileIndex = index;
     loadProfileDetails( profileId );
-    m_removeProfileButton->setEnabled( m_profileManager->isCustomProfile( profileId ) );
     m_copyProfileButton->setEnabled( true );
-    m_saveButton->setEnabled( true );
+    updateButtonStates();
     statusBar()->showMessage( "Profile selected: " + profileName + " (click Apply to activate)" );
     if(m_entrance && m_tabs->currentIndex()==1) m_entrance->play();
   }
@@ -1959,9 +2194,8 @@ void MainWindow::onAllProfilesChanged()
     updateButtonStates();
   }
 
-  // Ensure buttons reflect current profile set (remove button availability etc.)
+  // Ensure buttons reflect current profile set (remove/save button availability etc.)
   updateButtonStates();
-  m_saveButton->setEnabled( true );
 }
 
 void MainWindow::updateSidebarConnectionStatus( bool connected )
@@ -2180,6 +2414,16 @@ void MainWindow::onCtgpSliderChanged( int value )
   m_ctgpValueLabel->setText( QString::number( value ) + " W" );
 }
 
+void MainWindow::onCpuMaxTempChanged( int value )
+{
+  if ( !m_cpuMaxTempValue )
+    return;
+  if ( m_cpuMaxTempCheckBox && !m_cpuMaxTempCheckBox->isChecked() )
+    m_cpuMaxTempValue->setText( QStringLiteral( "Default" ) );
+  else
+    m_cpuMaxTempValue->setText( QString::number( value ) + QStringLiteral( " °C" ) );
+}
+
 void MainWindow::loadProfileDetails( const QString &profileId )
 {
   // Increment generation counter so stale async replies from earlier clicks are discarded
@@ -2233,30 +2477,41 @@ void MainWindow::loadProfileDetails( const QString &profileId )
         }
       } );
   }
-  // Block signals while updating to avoid triggering slot updates
-  m_brightnessSlider->blockSignals( true );
-  m_setBrightnessCheckBox->blockSignals( true );
-  m_profileRefreshRate->blockSignals(true);
-  m_profileFanProfileCombo->blockSignals( true );
-  m_fanControlTab->fanProfileCombo()->blockSignals( true );
-  if ( m_autoWaterControlCheckBox ) m_autoWaterControlCheckBox->blockSignals( true );
-  m_cpuCoresSlider->blockSignals( true );
-  m_governorCombo->blockSignals( true );
-  m_minFrequencySlider->blockSignals( true );
-  m_maxFrequencySlider->blockSignals( true );
-  m_odmPowerLimit1Slider->blockSignals( true );
-  m_odmPowerLimit2Slider->blockSignals( true );
-  m_odmPowerLimit3Slider->blockSignals( true );
-  m_profileKeyboardProfileCombo->blockSignals( true );
-  m_keyboardProfileCombo->blockSignals( true );
-  if ( m_profileLidOffKbd ) m_profileLidOffKbd->blockSignals( true );
-  if ( m_profileLidOffWcLed ) m_profileLidOffWcLed->blockSignals( true );
-  if ( m_profileLidCloseAction ) m_profileLidCloseAction->blockSignals( true );
-  m_mainsButton->blockSignals( true );
-  m_typeCButton->blockSignals(true);
-  m_batteryButton->blockSignals( true );
-  m_waterCoolerButton->blockSignals( true );
-  if ( m_descriptionEdit ) m_descriptionEdit->blockSignals( true );
+  QString loadedFanProfile;
+  bool fanProfileNotFound = false;
+  QString missingFanProfile;
+  QString loadedKeyboardProfile;
+  bool keyboardProfileNotFound = false;
+  QString missingKeyboardProfile;
+
+  // Block signals while updating to avoid triggering slot updates or spurious dirty state
+  {
+  const QSignalBlocker bBrightness( m_brightnessSlider );
+  const QSignalBlocker bSetBrightness( m_setBrightnessCheckBox );
+  const QSignalBlocker bRefreshRate( m_profileRefreshRate );
+  const QSignalBlocker bProfileFan( m_profileFanProfileCombo );
+  const QSignalBlocker bTabFan( m_fanControlTab ? m_fanControlTab->fanProfileCombo() : nullptr );
+  const QSignalBlocker bSameFan( m_sameFanSpeedCheckBox );
+  const QSignalBlocker bAutoWc( m_autoWaterControlCheckBox );
+  const QSignalBlocker bCpuCores( m_cpuCoresSlider );
+  const QSignalBlocker bGovernor( m_governorCombo );
+  const QSignalBlocker bEpp( m_eppCombo );
+  const QSignalBlocker bHwpBoost( m_hwpDynamicBoostCheckBox );
+  const QSignalBlocker bMinFreq( m_minFrequencySlider );
+  const QSignalBlocker bMaxFreq( m_maxFrequencySlider );
+  const QSignalBlocker bTdp1( m_odmPowerLimit1Slider );
+  const QSignalBlocker bTdp2( m_odmPowerLimit2Slider );
+  const QSignalBlocker bTdp3( m_odmPowerLimit3Slider );
+  const QSignalBlocker bProfKb( m_profileKeyboardProfileCombo );
+  const QSignalBlocker bKb( m_keyboardProfileCombo );
+  const QSignalBlocker bLidKbd( m_profileLidOffKbd );
+  const QSignalBlocker bLidWc( m_profileLidOffWcLed );
+  const QSignalBlocker bLidAction( m_profileLidCloseAction );
+  const QSignalBlocker bMains( m_mainsButton );
+  const QSignalBlocker bTypeC( m_typeCButton );
+  const QSignalBlocker bBattery( m_batteryButton );
+  const QSignalBlocker bWcBtn( m_waterCoolerButton );
+  const QSignalBlocker bDesc( m_descriptionEdit );
 
   // Load Display settings (nested in display object)
   const auto display = obj["display"].toObject();
@@ -2294,9 +2549,6 @@ void MainWindow::loadProfileDetails( const QString &profileId )
   if ( m_descriptionEdit )
     m_descriptionEdit->setPlainText( obj["description"].toString() );
 
-  QString loadedFanProfile;
-  bool fanProfileNotFound = false;
-  QString missingFanProfile;
   if ( obj.contains( "fan" ) && obj["fan"].isObject() )
   {
     QJsonObject fanObj = obj["fan"].toObject();
@@ -2452,6 +2704,26 @@ void MainWindow::loadProfileDetails( const QString &profileId )
 
     if ( m_hwpDynamicBoostCheckBox && m_hwpDynamicBoostSupported )
       m_hwpDynamicBoostCheckBox->setChecked( cpuObj["hwpDynamicBoost"].toBool( false ) );
+
+    if ( m_cpuMaxTempCheckBox && m_cpuMaxTempSlider )
+    {
+      const QSignalBlocker bCheck( m_cpuMaxTempCheckBox );
+      const QSignalBlocker bSlider( m_cpuMaxTempSlider );
+      m_cpuMaxTempSlider->setMinimum( m_tccMinC );
+      m_cpuMaxTempSlider->setMaximum( m_tccMaxC );
+      if ( cpuObj.contains( "maxTempC" ) && cpuObj.value( "maxTempC" ).isDouble() )
+      {
+        const int clamped = std::clamp( qRound( cpuObj.value( "maxTempC" ).toDouble() ), m_tccMinC, m_tccMaxC );
+        m_cpuMaxTempCheckBox->setChecked( true );
+        m_cpuMaxTempSlider->setValue( clamped );
+      }
+      else
+      {
+        m_cpuMaxTempCheckBox->setChecked( false );
+        m_cpuMaxTempSlider->setValue( m_tccMaxC );
+      }
+      onCpuMaxTempChanged( m_cpuMaxTempSlider->value() );
+    }
   }
   else
   {
@@ -2460,6 +2732,17 @@ void MainWindow::loadProfileDetails( const QString &profileId )
     m_minFrequencySlider->setMaximum( m_cpuMaxFreqKHz );
     m_maxFrequencySlider->setMinimum( m_cpuMinFreqKHz );
     m_maxFrequencySlider->setMaximum( m_cpuMaxFreqKHz );
+
+    if ( m_cpuMaxTempCheckBox && m_cpuMaxTempSlider )
+    {
+      const QSignalBlocker bCheck( m_cpuMaxTempCheckBox );
+      const QSignalBlocker bSlider( m_cpuMaxTempSlider );
+      m_cpuMaxTempSlider->setMinimum( m_tccMinC );
+      m_cpuMaxTempSlider->setMaximum( m_tccMaxC );
+      m_cpuMaxTempCheckBox->setChecked( false );
+      m_cpuMaxTempSlider->setValue( m_tccMaxC );
+      onCpuMaxTempChanged( m_cpuMaxTempSlider->value() );
+    }
   }
 
   // Load ODM Power Limits (TDP) settings (nested in odmPowerLimits object)
@@ -2531,9 +2814,6 @@ void MainWindow::loadProfileDetails( const QString &profileId )
   }
 
   // Load Keyboard settings - check for embedded keyboard profile name
-  QString loadedKeyboardProfile;
-  bool keyboardProfileNotFound = false;
-  QString missingKeyboardProfile;
   if ( obj.contains( "selectedKeyboardProfile" ) )
   {
     QString keyboardProfileId = obj["selectedKeyboardProfile"].toString();
@@ -2547,7 +2827,12 @@ void MainWindow::loadProfileDetails( const QString &profileId )
     if ( idx >= 0 )
     {
       m_profileKeyboardProfileCombo->setCurrentIndex( idx );
-      m_keyboardProfileCombo->setCurrentIndex( idx );
+      if ( m_keyboardProfileCombo )
+      {
+        const int kbIdx = m_keyboardProfileCombo->findData( keyboardProfileId );
+        if ( kbIdx >= 0 )
+          m_keyboardProfileCombo->setCurrentIndex( kbIdx );
+      }
       loadedKeyboardProfile = m_profileKeyboardProfileCombo->itemData( idx ).toString();
     }
     else
@@ -2602,65 +2887,35 @@ void MainWindow::loadProfileDetails( const QString &profileId )
       } );
   }
 
-  // Load power state activation settings
-  if ( QString settingsJson = m_profileManager->getSettingsJSON(); !settingsJson.isEmpty() )
+  // Load power state activation settings from cached stateMap (no blocking D-Bus read)
+  if ( const QJsonObject &stateMap = m_profileManager->stateMap(); !stateMap.isEmpty() )
   {
-    if ( QJsonDocument settingsDoc = QJsonDocument::fromJson( settingsJson.toUtf8() );
-         settingsDoc.isObject() )
-    {
-      QJsonObject settingsObj = settingsDoc.object();
-      if ( settingsObj.contains( "stateMap" ) && settingsObj["stateMap"].isObject() )
-      {
-        QJsonObject stateMap = settingsObj["stateMap"].toObject();
-        QString mainsProfile = stateMap["power_ac"].toString();
-        QString batteryProfile = stateMap["power_bat"].toString();
-        m_typeCButton->setChecked(stateMap["power_type_c"].toString() == profileId);
-        QString wcProfile = stateMap["power_wc"].toString();
+    QString mainsProfile = stateMap["power_ac"].toString();
+    QString batteryProfile = stateMap["power_bat"].toString();
+    m_typeCButton->setChecked(stateMap["power_type_c"].toString() == profileId);
+    QString wcProfile = stateMap["power_wc"].toString();
 
-        m_mainsButton->setChecked( mainsProfile == profileId );
-        m_batteryButton->setChecked( batteryProfile == profileId );
-        m_waterCoolerButton->setChecked( wcProfile == profileId );
+    m_mainsButton->setChecked( mainsProfile == profileId );
+    m_batteryButton->setChecked( batteryProfile == profileId );
+    m_waterCoolerButton->setChecked( wcProfile == profileId );
 
-        // Store the loaded power state assignments
-        m_loadedMainsAssignment = (mainsProfile == profileId);
-        m_loadedBatteryAssignment = (batteryProfile == profileId);
-        m_loadedWaterCoolerAssignment = (wcProfile == profileId);
-      }
-    }
+    // Store the loaded power state assignments
+    m_loadedMainsAssignment = (mainsProfile == profileId);
+    m_loadedBatteryAssignment = (batteryProfile == profileId);
+    m_loadedWaterCoolerAssignment = (wcProfile == profileId);
   }
 
-  // Unblock signals
-  m_brightnessSlider->blockSignals( false );
-  m_setBrightnessCheckBox->blockSignals( false );
-  m_profileRefreshRate->blockSignals(false);
-  m_profileFanProfileCombo->blockSignals( false );
-  m_fanControlTab->fanProfileCombo()->blockSignals( false );
-  if ( m_autoWaterControlCheckBox ) m_autoWaterControlCheckBox->blockSignals( false );
+  } // QSignalBlockers release here
 
   // Set initial auto control state for water cooler
   if ( m_fanControlTab && m_autoWaterControlCheckBox )
     m_fanControlTab->setWaterCoolerAutoControl( m_autoWaterControlCheckBox->isChecked() );
-  m_cpuCoresSlider->blockSignals( false );
-  m_governorCombo->blockSignals( false );
-  m_minFrequencySlider->blockSignals( false );
-  m_maxFrequencySlider->blockSignals( false );
-  m_odmPowerLimit1Slider->blockSignals( false );
-  m_odmPowerLimit2Slider->blockSignals( false );
-  m_odmPowerLimit3Slider->blockSignals( false );
-  m_profileKeyboardProfileCombo->blockSignals( false );
-  m_keyboardProfileCombo->blockSignals( false );
-  if ( m_profileLidOffKbd ) m_profileLidOffKbd->blockSignals( false );
-  if ( m_profileLidOffWcLed ) m_profileLidOffWcLed->blockSignals( false );
-  if ( m_profileLidCloseAction ) m_profileLidCloseAction->blockSignals( false );
-  m_mainsButton->blockSignals( false );
-  m_typeCButton->blockSignals(false);
-  m_batteryButton->blockSignals( false );
-  m_waterCoolerButton->blockSignals( false );
-  if ( m_descriptionEdit ) m_descriptionEdit->blockSignals( false );
 
   // Trigger label updates by calling the slots directly
   onBrightnessSliderChanged( m_brightnessSlider->value() );
   onCpuCoresChanged( m_cpuCoresSlider->value() );
+  if ( m_minFrequencyValue && m_minFrequencySlider )
+    m_minFrequencyValue->setText( QString::number( m_minFrequencySlider->value() / 1000000.0, 'f', 2 ) + " GHz" );
   onMaxFrequencyChanged( m_maxFrequencySlider->value() );
   onODMPowerLimit1Changed( m_odmPowerLimit1Slider->value() );
   onODMPowerLimit2Changed( m_odmPowerLimit2Slider->value() );
@@ -2685,6 +2940,8 @@ void MainWindow::loadProfileDetails( const QString &profileId )
   // Enable/disable editing widgets based on whether profile is custom
   const bool isCustom = m_profileManager ? m_profileManager->isCustomProfile( profileId ) : false;
   updateProfileEditingWidgets( isCustom );
+  m_profileChanged = false;
+  updateButtonStates();
 
   // Warn user non-blockingly if any referenced subprofiles were missing
   if ( fanProfileNotFound || keyboardProfileNotFound )
@@ -2739,6 +2996,9 @@ void MainWindow::updateProfileEditingWidgets( bool isCustom )
   if ( m_minFrequencySlider ) m_minFrequencySlider->setEnabled( isCustom );
   if ( m_maxFrequencySlider ) m_maxFrequencySlider->setEnabled( isCustom );
   if ( m_hwpDynamicBoostCheckBox ) m_hwpDynamicBoostCheckBox->setEnabled( isCustom );
+  if ( m_cpuMaxTempCheckBox ) m_cpuMaxTempCheckBox->setEnabled( isCustom && !readOnlyPreview && m_tccSupported );
+  if ( m_cpuMaxTempSlider )
+    m_cpuMaxTempSlider->setEnabled( isCustom && !readOnlyPreview && m_tccSupported && m_cpuMaxTempCheckBox && m_cpuMaxTempCheckBox->isChecked() );
 
   // Keyboard profile and per-profile lid lighting
   if ( m_profileKeyboardProfileCombo ) m_profileKeyboardProfileCombo->setEnabled( isCustom );
@@ -2796,6 +3056,58 @@ void MainWindow::applyHwpDynamicBoostSupported( bool supported )
     m_hwpDynamicBoostCheckBox->setVisible( supported );
 }
 
+void MainWindow::applyTccCapabilities( bool supported, int minC, int maxC )
+{
+  m_tccSupported = supported;
+  if ( minC > 0 && maxC >= minC )
+  {
+    m_tccMinC = minC;
+    m_tccMaxC = maxC;
+  }
+  else
+  {
+    m_tccMinC = 80;
+    m_tccMaxC = 95;
+  }
+  if ( m_cpuMaxTempLabel )
+    m_cpuMaxTempLabel->setVisible( m_tccSupported );
+  if ( m_cpuMaxTempRow )
+    m_cpuMaxTempRow->setVisible( m_tccSupported );
+  if ( m_cpuMaxTempCheckBox && m_cpuMaxTempSlider )
+  {
+    const QSignalBlocker bCheck( m_cpuMaxTempCheckBox );
+    const QSignalBlocker bSlider( m_cpuMaxTempSlider );
+    m_cpuMaxTempSlider->setMinimum( m_tccMinC );
+    m_cpuMaxTempSlider->setMaximum( m_tccMaxC );
+    if ( !m_profileChanged && !m_currentLoadedProfile.isEmpty() && m_profileManager )
+    {
+      const QJsonObject cpuObj =
+        QJsonDocument::fromJson( m_profileManager->getProfileDetails( m_currentLoadedProfile ).toUtf8() )
+          .object().value( "cpu" ).toObject();
+      if ( cpuObj.contains( "maxTempC" ) && cpuObj.value( "maxTempC" ).isDouble() )
+      {
+        const int clamped = std::clamp( qRound( cpuObj.value( "maxTempC" ).toDouble() ), m_tccMinC, m_tccMaxC );
+        m_cpuMaxTempCheckBox->setChecked( true );
+        m_cpuMaxTempSlider->setValue( clamped );
+      }
+      else
+      {
+        m_cpuMaxTempCheckBox->setChecked( false );
+        m_cpuMaxTempSlider->setValue( m_tccMaxC );
+      }
+    }
+    else
+    {
+      m_cpuMaxTempSlider->setValue( std::clamp( m_cpuMaxTempSlider->value(), m_tccMinC, m_tccMaxC ) );
+    }
+    const bool isCustom = m_profileManager && !m_currentLoadedProfile.isEmpty()
+                          && m_profileManager->isCustomProfile( m_currentLoadedProfile );
+    m_cpuMaxTempCheckBox->setEnabled( isCustom && !readOnlyPreview && m_tccSupported );
+    m_cpuMaxTempSlider->setEnabled( isCustom && !readOnlyPreview && m_tccSupported && m_cpuMaxTempCheckBox->isChecked() );
+    onCpuMaxTempChanged( m_cpuMaxTempSlider->value() );
+  }
+}
+
 void MainWindow::fetchStartupCapabilities()
 {
   m_cTGPAdjustmentSupported = false;
@@ -2806,6 +3118,7 @@ void MainWindow::fetchStartupCapabilities()
   {
     applyWaterCoolerSupported( false );
     applyHwpDynamicBoostSupported( false );
+    applyTccCapabilities( false, 80, 95 );
     updateCtgpVisibility();
     return;
   }
@@ -2821,8 +3134,11 @@ void MainWindow::fetchStartupCapabilities()
     QStringLiteral( "GetNVIDIAPowerCTRLMaxPowerLimit" ),
     QStringLiteral( "GetDisplayModesJSON" ),
     QStringLiteral( "GetCpuFrequencyLimitsJSON" ),
-    QStringLiteral( "GetPowerDeviceSettingsJSON" )
+    QStringLiteral( "GetPowerDeviceSettingsJSON" ),
+    QStringLiteral( "GetSystemInfoJSON" )
   };
+
+  refreshModeButtonAction();
 
   readUccdBatch( this, capabilityMethods, [this]( const QVariantMap &values ) {
     if ( m_closing )
@@ -2833,6 +3149,20 @@ void MainWindow::fetchStartupCapabilities()
 
     if ( values.contains( QStringLiteral( "GetHwpDynamicBoostSupported" ) ) )
       applyHwpDynamicBoostSupported( values.value( QStringLiteral( "GetHwpDynamicBoostSupported" ) ).toBool() );
+
+    if ( values.contains( QStringLiteral( "GetSystemInfoJSON" ) ) )
+    {
+      const QJsonDocument sysDoc = QJsonDocument::fromJson(
+        values.value( QStringLiteral( "GetSystemInfoJSON" ) ).toString().toUtf8() );
+      if ( sysDoc.isObject() )
+      {
+        const QJsonObject sysObj = sysDoc.object();
+        applyTccCapabilities(
+          sysObj.value( "tccSupported" ).toBool( false ),
+          sysObj.value( "tccMinC" ).toInt( 80 ),
+          sysObj.value( "tccMaxC" ).toInt( 95 ) );
+      }
+    }
 
     if ( values.contains( QStringLiteral( "GetCTGPAdjustmentSupported" ) ) )
       m_cTGPAdjustmentSupported = values.value( QStringLiteral( "GetCTGPAdjustmentSupported" ) ).toBool();
@@ -3041,6 +3371,13 @@ void MainWindow::updateButtonStates( void)
   {
     m_removeProfileButton->setEnabled( m_profileManager->isCustomProfile( m_profileCombo->currentData().toString() ) );
   }
+  if ( m_saveButton )
+  {
+    const bool canSave = !readOnlyPreview && !m_saveInProgress
+                         && m_UccdClient && m_UccdClient->isConnected()
+                         && m_profileCombo && m_profileCombo->currentIndex() >= 0;
+    m_saveButton->setEnabled( canSave );
+  }
 
   // Delegate fan profile button states to FanControlTab
   if ( m_fanControlTab )
@@ -3120,6 +3457,19 @@ QString MainWindow::buildProfileJSON() const
   cpuObj["scalingMaxFrequency"]         = std::clamp( m_maxFrequencySlider->value(), cpuMinFreqKHz, cpuMaxFreqKHz );
   if ( m_hwpDynamicBoostCheckBox && m_hwpDynamicBoostSupported )
     cpuObj["hwpDynamicBoost"]           = m_hwpDynamicBoostCheckBox->isChecked();
+  if ( m_tccSupported && m_cpuMaxTempCheckBox && m_cpuMaxTempSlider )
+  {
+    if ( m_cpuMaxTempCheckBox->isChecked() )
+      cpuObj["maxTempC"] = std::clamp( m_cpuMaxTempSlider->value(), m_tccMinC, m_tccMaxC );
+  }
+  else if ( m_profileManager )
+  {
+    const QJsonObject existingCpu =
+      QJsonDocument::fromJson( m_profileManager->getProfileDetails( profileId ).toUtf8() )
+        .object().value( "cpu" ).toObject();
+    if ( existingCpu.contains( "maxTempC" ) && existingCpu.value( "maxTempC" ).isDouble() )
+      cpuObj["maxTempC"] = existingCpu.value( "maxTempC" );
+  }
   profileObj["cpu"] = cpuObj;
 
   // ODM Power Limits (TDP)
@@ -3221,20 +3571,11 @@ void MainWindow::onApplyClicked()
 
 void MainWindow::onSaveClicked()
 {
-  QString profileName = m_profileCombo->currentText();
-  QString profileId = m_profileCombo->currentData().toString();
-  const bool isCustom = m_profileManager->isCustomProfile( profileId );
+  if ( m_saveInProgress || !m_profileManager || !m_profileCombo )
+    return;
 
-  m_saveInProgress = true;
-  if ( isCustom )
-  {
-    if ( !m_profileManager->saveProfile( buildProfileJSON() ) )
-    {
-      m_saveInProgress = false;
-      updateButtonStates();
-      return;
-    }
-  }
+  const QString profileId = m_profileCombo->currentData().toString();
+  const bool isCustom = m_profileManager->isCustomProfile( profileId );
 
   // Update stateMap for both checked power-state buttons and unchecked buttons previously mapped to this profile.
   std::map< QString, QString > stateMapUpdates;
@@ -3251,21 +3592,61 @@ void MainWindow::onSaveClicked()
   syncStateButton( QStringLiteral( "power_bat" ), m_batteryButton );
   syncStateButton( QStringLiteral( "power_wc" ), m_waterCoolerButton );
 
-  if ( !stateMapUpdates.empty() && !m_profileManager->setBatchStateMap( stateMapUpdates ) )
+  const int pendingOps = ( isCustom ? 1 : 0 ) + ( !stateMapUpdates.empty() ? 1 : 0 );
+  if ( pendingOps == 0 )
   {
-    m_saveInProgress = false;
+    m_profileChanged = false;
+    statusBar()->showMessage( QStringLiteral( "Built-in profile updated" ) );
     updateButtonStates();
     return;
   }
 
-  m_saveInProgress = false;
-  m_profileChanged = false;
-  statusBar()->showMessage( ( isCustom || !stateMapUpdates.empty() )
-                              ? QStringLiteral( "Profile saved successfully" )
-                              : QStringLiteral( "Built-in profile updated" ) );
+  struct SaveState {
+    int remaining = 0;
+    bool allOk = true;
+    QString firstError;
+  };
+  auto state = std::make_shared< SaveState >();
+  state->remaining = pendingOps;
+
+  m_saveInProgress = true;
   updateButtonStates();
-  if ( m_saveButton )
-    m_saveButton->setEnabled( true );
+
+  auto onStepDone = [this, state, isCustom, hasStateMap = !stateMapUpdates.empty()]( bool ok, const QString &err ) {
+    if ( m_closing )
+      return;
+    if ( !ok )
+    {
+      state->allOk = false;
+      if ( state->firstError.isEmpty() )
+        state->firstError = err;
+    }
+    if ( --state->remaining == 0 )
+    {
+      m_saveInProgress = false;
+      if ( state->allOk )
+      {
+        m_profileChanged = false;
+        statusBar()->showMessage( ( isCustom || hasStateMap )
+                                    ? QStringLiteral( "Profile saved successfully" )
+                                    : QStringLiteral( "Built-in profile updated" ) );
+      }
+      else
+      {
+        const QString msg = state->firstError.isEmpty()
+          ? QStringLiteral( "Failed to save profile" )
+          : QStringLiteral( "Error: %1" ).arg( state->firstError );
+        statusBar()->showMessage( msg, 5000 );
+      }
+      updateButtonStates();
+    }
+  };
+
+  // Dispatch in FIFO order over the same D-Bus connection (SaveCustomProfile before SetBatchStateMap).
+  if ( isCustom )
+    m_profileManager->saveProfileAsync( buildProfileJSON(), this, onStepDone );
+  if ( !stateMapUpdates.empty() )
+    m_profileManager->setBatchStateMapAsync( stateMapUpdates, this, onStepDone );
 }
 
 void MainWindow::onSaveFanProfilesClicked()
@@ -3287,18 +3668,21 @@ void MainWindow::onAddProfileClicked()
     counter++;
   } while (m_profileManager->allProfiles().contains(profileName));
 
-  // Create profile from default
-  QString profileJson = m_profileManager->createProfileFromDefault(profileName);
-  if (!profileJson.isEmpty()) {
-    statusBar()->showMessage( QString("Profile '%1' created successfully").arg(profileName) );
-
-    // Switch to the newly created profile
-    if (int newIndex = m_profileCombo->findText(profileName); newIndex != -1) {
-      m_profileCombo->setCurrentIndex(newIndex);
-    }
-  }
-  else
-    QMessageBox::warning(this, "Error", "Failed to create new profile.");
+  // Create profile from default asynchronously
+  statusBar()->showMessage( QString("Creating profile '%1'...").arg(profileName) );
+  m_profileManager->createProfileFromDefaultAsync(profileName, this,
+    [this, profileName](const QString &profileJson, const QString &err) {
+      if (m_closing) return;
+      if (!profileJson.isEmpty()) {
+        statusBar()->showMessage( QString("Profile '%1' created successfully").arg(profileName) );
+        if (int newIndex = m_profileCombo->findText(profileName); newIndex != -1) {
+          m_profileCombo->setCurrentIndex(newIndex);
+        }
+      } else {
+        statusBar()->showMessage( err.isEmpty() ? QStringLiteral("Failed to create new profile.") : err, 5000 );
+        QMessageBox::warning(this, "Error", err.isEmpty() ? QStringLiteral("Failed to create new profile.") : err);
+      }
+    });
 }
 void MainWindow::onCopyProfileClicked()
 {
@@ -3339,16 +3723,21 @@ void MainWindow::onCopyProfileClicked()
   // Set new name
   obj["name"] = newName;
 
-  // Save
+  // Save asynchronously
   QString newJson = QJsonDocument(obj).toJson(QJsonDocument::Compact);
-  m_profileManager->saveProfile(newJson);
-
-  // Switch
-  if (int newIndex = m_profileCombo->findText(newName); newIndex != -1) {
-    m_profileCombo->setCurrentIndex(newIndex);
-  }
-
-  statusBar()->showMessage( QString("Profile '%1' copied to '%2'").arg(current).arg(newName) );
+  m_profileManager->saveProfileAsync(newJson, this, [this, current, newName](bool ok, const QString &err) {
+    if (m_closing) return;
+    if (!ok) {
+      const QString msg = err.isEmpty() ? QStringLiteral("Failed to copy profile.") : err;
+      statusBar()->showMessage( msg, 5000 );
+      QMessageBox::warning(this, "Error", msg);
+      return;
+    }
+    if (int newIndex = m_profileCombo->findText(newName); newIndex != -1) {
+      m_profileCombo->setCurrentIndex(newIndex);
+    }
+    statusBar()->showMessage( QString("Profile '%1' copied to '%2'").arg(current).arg(newName) );
+  });
 }
 
 void MainWindow::onRemoveProfileClicked()
@@ -3371,8 +3760,17 @@ void MainWindow::onRemoveProfileClicked()
   );
 
   if (reply == QMessageBox::Yes) {
-    m_profileManager->deleteProfile(currentProfileId);
-    statusBar()->showMessage( QString("Profile '%1' removed").arg(currentProfile) );
+    m_profileManager->deleteProfileAsync(currentProfileId, this,
+      [this, currentProfile](bool ok, const QString &err) {
+        if (m_closing) return;
+        if (ok) {
+          statusBar()->showMessage( QString("Profile '%1' removed").arg(currentProfile) );
+        } else {
+          const QString msg = err.isEmpty() ? QStringLiteral("Failed to remove profile.") : err;
+          statusBar()->showMessage( msg, 5000 );
+          QMessageBox::warning(this, "Error", msg);
+        }
+      });
   }
 }
 
@@ -3415,16 +3813,22 @@ void MainWindow::onProfileComboRenamed()
   QJsonObject obj = doc.object();
   obj["name"] = newName;
 
-  // Save with new name (ProfileManager matches by ID and updates the name)
+  // Save with new name asynchronously (ProfileManager matches by ID and updates the name)
   QJsonDocument out( obj );
-  m_profileManager->saveProfile( QString::fromUtf8( out.toJson( QJsonDocument::Compact ) ) );
-
-  // Select the renamed profile after the combo gets repopulated
-  int newIdx = m_profileCombo->findText( newName );
-  if ( newIdx != -1 )
-    m_profileCombo->setCurrentIndex( newIdx );
-
-  statusBar()->showMessage( QString("Profile renamed from '%1' to '%2'").arg( oldName, newName ) );
+  m_profileManager->saveProfileAsync( QString::fromUtf8( out.toJson( QJsonDocument::Compact ) ), this,
+    [this, profileId, oldName, newName]( bool ok, const QString &err ) {
+      if ( m_closing ) return;
+      if ( !ok ) {
+        if ( m_profileCombo->currentData().toString() == profileId )
+          m_profileCombo->setEditText( oldName );
+        statusBar()->showMessage( err.isEmpty() ? QStringLiteral( "Failed to rename profile" ) : err, 4000 );
+        return;
+      }
+      int newIdx = m_profileCombo->findData( profileId );
+      if ( newIdx != -1 )
+        m_profileCombo->setCurrentIndex( newIdx );
+      statusBar()->showMessage( QString("Profile renamed from '%1' to '%2'").arg( oldName, newName ) );
+    } );
 }
 
 void MainWindow::onKeyboardProfileComboRenamed()
@@ -3449,14 +3853,21 @@ void MainWindow::onKeyboardProfileComboRenamed()
     return;
   }
 
-  if ( m_profileManager->renameKeyboardProfile( keyboardProfileId, newName ) ) {
-    m_keyboardProfileCombo->setItemText( idx, newName );
-    statusBar()->showMessage( QString("Keyboard profile renamed from '%1' to '%2'").arg( oldName, newName ) );
-    updateKeyboardProfileButtonStates();
-  } else {
-    m_keyboardProfileCombo->setEditText( oldName );
-    statusBar()->showMessage( "Failed to rename keyboard profile", 3000 );
-  }
+  m_profileManager->renameKeyboardProfileAsync( keyboardProfileId, newName, this,
+    [this, keyboardProfileId, oldName, newName]( bool ok, const QString & ) {
+      if ( m_closing || !m_keyboardProfileCombo ) return;
+      if ( ok ) {
+        int curIdx = m_keyboardProfileCombo->findData( keyboardProfileId );
+        if ( curIdx >= 0 )
+          m_keyboardProfileCombo->setItemText( curIdx, newName );
+        statusBar()->showMessage( QString("Keyboard profile renamed from '%1' to '%2'").arg( oldName, newName ) );
+        updateKeyboardProfileButtonStates();
+      } else {
+        if ( m_keyboardProfileCombo->currentData().toString() == keyboardProfileId )
+          m_keyboardProfileCombo->setEditText( oldName );
+        statusBar()->showMessage( "Failed to rename keyboard profile", 3000 );
+      }
+    } );
 }
 
 void MainWindow::onRemoveFanProfileClicked()
@@ -3465,7 +3876,7 @@ void MainWindow::onRemoveFanProfileClicked()
   QString fanProfileId = m_fanControlTab->fanProfileCombo()->currentData().toString();
 
   // Check if it's a built-in profile
-  if ( m_fanControlTab->builtinFanProfiles().contains( currentProfile ) ) {
+  if ( m_fanControlTab->builtinFanProfiles().contains( fanProfileId ) ) {
     QMessageBox::information(this, "Cannot Remove",
                             "Built-in fan profiles cannot be removed.");
     return;
@@ -3512,19 +3923,24 @@ void MainWindow::onRemoveFanProfileClicked()
   );
 
   if (reply == QMessageBox::Yes) {
-    // Remove from persistent storage and UI
-    if ( m_profileManager->deleteFanProfile( fanProfileId ) ) {
-      // Remove from both fan profile lists
-      int idx = m_fanControlTab->fanProfileCombo()->currentIndex();
-      if ( idx >= 0 ) m_fanControlTab->fanProfileCombo()->removeItem( idx );
-      if ( m_profileFanProfileCombo ) {
-        int idx2 = m_profileFanProfileCombo->findText( currentProfile );
-        if ( idx2 != -1 ) m_profileFanProfileCombo->removeItem( idx2 );
-      }
-      statusBar()->showMessage( QString("Fan profile '%1' removed").arg(currentProfile) );
-    } else {
-      QMessageBox::warning(this, "Remove Failed", "Failed to remove custom fan profile.");
-    }
+    m_profileManager->deleteFanProfileAsync( fanProfileId, this,
+      [this, fanProfileId, currentProfile]( bool ok, const QString & ) {
+        if ( m_closing ) return;
+        if ( ok ) {
+          if ( m_fanControlTab && m_fanControlTab->fanProfileCombo() ) {
+            int idx = m_fanControlTab->fanProfileCombo()->findData( fanProfileId );
+            if ( idx >= 0 ) m_fanControlTab->fanProfileCombo()->removeItem( idx );
+          }
+          if ( m_profileFanProfileCombo ) {
+            int idx2 = m_profileFanProfileCombo->findData( fanProfileId );
+            if ( idx2 == -1 ) idx2 = m_profileFanProfileCombo->findText( currentProfile );
+            if ( idx2 != -1 ) m_profileFanProfileCombo->removeItem( idx2 );
+          }
+          statusBar()->showMessage( QString("Fan profile '%1' removed").arg(currentProfile) );
+        } else {
+          QMessageBox::warning(this, "Remove Failed", "Failed to remove custom fan profile.");
+        }
+      } );
   }
 }
 
@@ -3769,19 +4185,24 @@ void MainWindow::onCopyFanProfileClicked()
 
   // Save it under the new name with a new ID
   QString newId = QUuid::createUuid().toString( QUuid::WithoutBraces );
-  if ( m_profileManager->setFanProfile( newId, profileName, json ) ) {
-    m_fanControlTab->fanProfileCombo()->addItem( profileName, newId );
-    if ( m_profileFanProfileCombo && m_profileFanProfileCombo->findText( profileName ) == -1 )
-      m_profileFanProfileCombo->addItem( profileName, newId );
-    // Select by index so currentIndexChanged fires and editability is updated
-    int newIdx = m_fanControlTab->fanProfileCombo()->findData( newId );
-    if ( newIdx >= 0 )
-      m_fanControlTab->fanProfileCombo()->setCurrentIndex( newIdx );
-    statusBar()->showMessage( QString("Copied fan profile to '%1'").arg(profileName) );
-  }
-  else {
-    QMessageBox::warning(this, "Error", "Failed to copy profile to new custom profile.");
-  }
+  m_profileManager->setFanProfileAsync( newId, profileName, json, this,
+    [this, newId, profileName]( bool ok, const QString & ) {
+      if ( m_closing ) return;
+      if ( ok ) {
+        if ( m_fanControlTab && m_fanControlTab->fanProfileCombo() ) {
+          if ( m_fanControlTab->fanProfileCombo()->findData( newId ) == -1 )
+            m_fanControlTab->fanProfileCombo()->addItem( profileName, newId );
+          int newIdx = m_fanControlTab->fanProfileCombo()->findData( newId );
+          if ( newIdx >= 0 )
+            m_fanControlTab->fanProfileCombo()->setCurrentIndex( newIdx );
+        }
+        if ( m_profileFanProfileCombo && m_profileFanProfileCombo->findData( newId ) == -1 )
+          m_profileFanProfileCombo->addItem( profileName, newId );
+        statusBar()->showMessage( QString("Copied fan profile to '%1'").arg(profileName) );
+      } else {
+        QMessageBox::warning(this, "Error", "Failed to copy profile to new custom profile.");
+      }
+    } );
 }
 
 void MainWindow::onApplyFanProfilesClicked()
@@ -4049,8 +4470,15 @@ void MainWindow::saveFanPoints()
     return;
   }
 
-  // Save into selected custom profile (by ID)
-  m_profileManager->setFanProfile( currentId, currentName, json );
+  // Save into selected custom profile (by ID) asynchronously
+  m_profileManager->setFanProfileAsync( currentId, currentName, json, this,
+    [this]( bool ok, const QString &err ) {
+      if ( m_closing ) return;
+      if ( ok )
+        statusBar()->showMessage( "Fan profiles saved" );
+      else
+        statusBar()->showMessage( err.isEmpty() ? QStringLiteral( "Failed to save fan profiles" ) : err, 5000 );
+    } );
 }
 
 } // namespace ucc

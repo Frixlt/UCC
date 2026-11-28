@@ -14,7 +14,9 @@
  */
 
 #include "ProfileManager.hpp"
+#include "AsyncRead.hpp"
 #include <QDebug>
+#include <QPointer>
 #include <QJsonDocument>
 #include <QJsonArray>
 #include <QJsonObject>
@@ -28,7 +30,7 @@ namespace ucc
 
 ProfileManager::ProfileManager( UccdClient *client, QObject *parent )
   : QObject( parent )
-  , m_ownedClient( client ? nullptr : std::make_unique< UccdClient >( this ) )
+  , m_ownedClient( client ? nullptr : std::make_unique< UccdClient >( nullptr ) )
   , m_client( client ? client : m_ownedClient.get() )
 {
   m_connected = m_client->isConnected();
@@ -351,6 +353,81 @@ bool ProfileManager::saveProfile( const QString &profileJSON )
   return true;
 }
 
+void ProfileManager::saveProfileAsync( const QString &profileJSON,
+                                       QObject *context,
+                                       std::function< void( bool, const QString & ) > callback )
+{
+  QJsonDocument doc = QJsonDocument::fromJson( profileJSON.toUtf8() );
+  if ( !doc.isObject() )
+  {
+    emit error( "Invalid profile JSON" );
+    if ( callback ) callback( false, QStringLiteral( "Invalid profile JSON" ) );
+    return;
+  }
+
+  QJsonObject profileObj = doc.object();
+  QString profileId = profileObj.value( "id" ).toString();
+  QString profileName = profileObj.value( "name" ).toString();
+
+  if ( profileId.isEmpty() || profileName.isEmpty() )
+  {
+    emit error( "Profile missing id or name" );
+    if ( callback ) callback( false, QStringLiteral( "Profile missing id or name" ) );
+    return;
+  }
+
+  if ( !m_connected || !m_client )
+  {
+    emit error( "Failed to save profile via uccd" );
+    if ( callback ) callback( false, QStringLiteral( "UCC daemon is unavailable" ) );
+    return;
+  }
+
+  QPointer< ProfileManager > self( this );
+  QPointer< QObject > ctxGuard( context );
+  const bool hasCtx = ( context != nullptr );
+  m_client->saveCustomProfileAsync( profileJSON.toStdString(), this,
+    [this, self, ctxGuard, hasCtx, profileId, profileName, profileObj, cb = std::move( callback )]( bool ok, const QString &err ) {
+      if ( !self )
+        return;
+      if ( !ok )
+      {
+        emit error( err.isEmpty() ? QStringLiteral( "Failed to save profile via uccd" ) : err );
+        if ( ( !hasCtx || ctxGuard ) && cb )
+          cb( false, err );
+        return;
+      }
+      // Update in-memory custom profiles cache immediately (no blocking D-Bus round-trip)
+      bool replaced = false;
+      for ( int i = 0; i < m_customProfilesData.size(); ++i )
+      {
+        if ( m_customProfilesData.at( i ).toObject().value( "id" ).toString() == profileId )
+        {
+          m_customProfilesData.replace( i, profileObj );
+          replaced = true;
+          break;
+        }
+      }
+      if ( !replaced )
+        m_customProfilesData.append( profileObj );
+      m_customProfiles.clear();
+      for ( const auto &v : m_customProfilesData )
+      {
+        if ( v.isObject() )
+        {
+          const QString n = v.toObject().value( "name" ).toString();
+          if ( !n.isEmpty() )
+            m_customProfiles.append( n );
+        }
+      }
+      emit customProfilesChanged();
+      updateAllProfiles();
+      qDebug() << "Profile saved:" << profileName;
+      if ( ( !hasCtx || ctxGuard ) && cb )
+        cb( true, QString() );
+    } );
+}
+
 void ProfileManager::deleteProfile( const QString &profileId )
 {
   if ( !m_connected || !m_client->deleteCustomProfile( profileId.toStdString() ) )
@@ -591,6 +668,47 @@ bool ProfileManager::setBatchStateMap( const std::map< QString, QString > &entri
       m_stateMap[state] = profileId;
   }
   return true;
+}
+
+void ProfileManager::setBatchStateMapAsync( const std::map< QString, QString > &entries,
+                                            QObject *context,
+                                            std::function< void( bool, const QString & ) > callback )
+{
+  if ( !m_client || !m_client->isConnected() )
+  {
+    emit error( "Failed to update power state assignments via uccd" );
+    if ( callback ) callback( false, QStringLiteral( "UCC daemon is unavailable" ) );
+    return;
+  }
+
+  std::map< std::string, std::string > stdEntries;
+  for ( const auto &[state, profileId] : entries )
+    stdEntries[state.toStdString()] = profileId.toStdString();
+
+  QPointer< ProfileManager > self( this );
+  QPointer< QObject > ctxGuard( context );
+  const bool hasCtx = ( context != nullptr );
+  m_client->setBatchStateMapAsync( stdEntries, this,
+    [this, self, ctxGuard, hasCtx, entries, cb = std::move( callback )]( bool ok, const QString &err ) {
+      if ( !self )
+        return;
+      if ( !ok )
+      {
+        emit error( err.isEmpty() ? QStringLiteral( "Failed to update power state assignments via uccd" ) : err );
+        if ( ( !hasCtx || ctxGuard ) && cb )
+          cb( false, err );
+        return;
+      }
+      for ( const auto &[state, profileId] : entries )
+      {
+        if ( profileId.isEmpty() )
+          m_stateMap.remove( state );
+        else
+          m_stateMap[state] = profileId;
+      }
+      if ( ( !hasCtx || ctxGuard ) && cb )
+        cb( true, QString() );
+    } );
 }
 
 // Custom profiles + stateMap (daemon-managed via D-Bus)
@@ -866,6 +984,76 @@ bool ProfileManager::deleteKeyboardProfile( const QString &keyboardProfileId )
   return success;
 }
 
+void ProfileManager::setKeyboardProfileAsync( const QString &keyboardProfileId,
+                                              const QString &name,
+                                              const QString &json,
+                                              QObject *context,
+                                              std::function< void( bool, const QString & ) > callback )
+{
+  if ( !m_client || !m_client->isConnected() )
+  {
+    if ( callback ) callback( false, QStringLiteral( "UCC daemon is unavailable" ) );
+    return;
+  }
+  QPointer< ProfileManager > self( this );
+  QPointer< QObject > ctxGuard( context );
+  const bool hasCtx = ( context != nullptr );
+  m_client->callBoolAsync(
+    QStringLiteral( "SaveCustomKeyboardProfile" ),
+    { keyboardProfileId, name, json },
+    this,
+    [this, self, ctxGuard, hasCtx, cb = std::move( callback )]( bool ok, const QString &err ) {
+      if ( !self )
+        return;
+      if ( ok )
+      {
+        reloadCustomKeyboardProfilesAsync( [self, ctxGuard, hasCtx, cb, err]() {
+          if ( !self )
+            return;
+          if ( ( !hasCtx || ctxGuard ) && cb )
+            cb( true, err );
+        } );
+        return;
+      }
+      if ( ( !hasCtx || ctxGuard ) && cb )
+        cb( ok, err );
+    } );
+}
+
+void ProfileManager::deleteKeyboardProfileAsync( const QString &keyboardProfileId,
+                                                 QObject *context,
+                                                 std::function< void( bool, const QString & ) > callback )
+{
+  if ( !m_client || !m_client->isConnected() )
+  {
+    if ( callback ) callback( false, QStringLiteral( "UCC daemon is unavailable" ) );
+    return;
+  }
+  QPointer< ProfileManager > self( this );
+  QPointer< QObject > ctxGuard( context );
+  const bool hasCtx = ( context != nullptr );
+  m_client->callBoolAsync(
+    QStringLiteral( "DeleteCustomKeyboardProfile" ),
+    { keyboardProfileId },
+    this,
+    [this, self, ctxGuard, hasCtx, cb = std::move( callback )]( bool ok, const QString &err ) {
+      if ( !self )
+        return;
+      if ( ok )
+      {
+        reloadCustomKeyboardProfilesAsync( [self, ctxGuard, hasCtx, cb, err]() {
+          if ( !self )
+            return;
+          if ( ( !hasCtx || ctxGuard ) && cb )
+            cb( true, err );
+        } );
+        return;
+      }
+      if ( ( !hasCtx || ctxGuard ) && cb )
+        cb( ok, err );
+    } );
+}
+
 bool ProfileManager::renameKeyboardProfile( const QString &keyboardProfileId, const QString &newName )
 {
   if ( newName.isEmpty() || !m_client || !m_client->isConnected() ) return false;
@@ -894,6 +1082,317 @@ QString ProfileManager::getSettingsJSON()
     qWarning() << "Failed to get settings JSON:" << e.what();
   }
   return "{}";
+}
+
+
+void ProfileManager::reloadCustomProfilesAsync( std::function< void() > done )
+{
+  if ( !m_client || !m_client->isConnected() )
+  {
+    if ( done ) done();
+    return;
+  }
+  QPointer< ProfileManager > self( this );
+  readUccdAsync( this, QStringLiteral( "GetCustomProfilesJSON" ), {},
+    [this, self, done = std::move( done )]( std::optional< QVariant > val ) {
+      if ( !self )
+        return;
+      if ( val )
+      {
+        QJsonDocument doc = QJsonDocument::fromJson( val->toString().toUtf8() );
+        if ( doc.isArray() )
+        {
+          m_customProfilesData = doc.array();
+          m_customProfiles.clear();
+          for ( const auto &v : m_customProfilesData )
+          {
+            if ( v.isObject() )
+              m_customProfiles.append( v.toObject()["name"].toString() );
+          }
+          emit customProfilesChanged();
+        }
+      }
+      updateAllProfiles();
+      if ( done ) done();
+    } );
+}
+
+void ProfileManager::reloadCustomFanProfilesAsync( std::function< void() > done )
+{
+  if ( !m_client || !m_client->isConnected() )
+  {
+    if ( done ) done();
+    return;
+  }
+  QPointer< ProfileManager > self( this );
+  readUccdAsync( this, QStringLiteral( "GetCustomFanProfilesJSON" ), {},
+    [this, self, done = std::move( done )]( std::optional< QVariant > val ) {
+      if ( !self )
+        return;
+      if ( val )
+      {
+        QJsonDocument doc = QJsonDocument::fromJson( val->toString().toUtf8() );
+        if ( doc.isArray() )
+        {
+          m_customFanProfilesData = doc.array();
+          m_customFanProfiles.clear();
+          for ( const auto &v : m_customFanProfilesData )
+          {
+            if ( v.isObject() )
+            {
+              QString name = v.toObject().value( "name" ).toString();
+              if ( !name.isEmpty() )
+                m_customFanProfiles.append( name );
+            }
+          }
+        }
+      }
+      emit customFanProfilesChanged();
+      if ( done ) done();
+    } );
+}
+
+void ProfileManager::reloadCustomKeyboardProfilesAsync( std::function< void() > done )
+{
+  if ( !m_client || !m_client->isConnected() )
+  {
+    if ( done ) done();
+    return;
+  }
+  QPointer< ProfileManager > self( this );
+  readUccdAsync( this, QStringLiteral( "GetCustomKeyboardProfilesJSON" ), {},
+    [this, self, done = std::move( done )]( std::optional< QVariant > val ) {
+      if ( !self )
+        return;
+      if ( val )
+      {
+        QJsonDocument doc = QJsonDocument::fromJson( val->toString().toUtf8() );
+        if ( doc.isArray() )
+        {
+          m_customKeyboardProfilesData = doc.array();
+          m_customKeyboardProfiles.clear();
+          for ( const auto &v : m_customKeyboardProfilesData )
+          {
+            if ( v.isObject() )
+            {
+              QString name = v.toObject().value( "name" ).toString();
+              if ( !name.isEmpty() )
+                m_customKeyboardProfiles.append( name );
+            }
+          }
+        }
+      }
+      emit customKeyboardProfilesChanged();
+      if ( done ) done();
+    } );
+}
+
+void ProfileManager::createProfileFromDefaultAsync(
+  const QString &name,
+  QObject *context,
+  std::function< void( const QString &, const QString & ) > callback )
+{
+  if ( !m_connected || !m_client )
+  {
+    emit error( "Not connected to uccd" );
+    if ( callback ) callback( QString(), QStringLiteral( "Not connected to uccd" ) );
+    return;
+  }
+  QPointer< ProfileManager > self( this );
+  QPointer< QObject > ctxGuard( context );
+  const bool hasCtx = ( context != nullptr );
+  readUccdAsync( this, QStringLiteral( "GetDefaultValuesProfileJSON" ), {},
+    [this, self, ctxGuard, hasCtx, name, cb = std::move( callback )]( std::optional< QVariant > val ) mutable {
+      if ( !self )
+        return;
+      if ( !val )
+      {
+        emit error( "Failed to get default profile template" );
+        if ( ( !hasCtx || ctxGuard ) && cb )
+          cb( QString(), QStringLiteral( "Failed to get default profile template" ) );
+        return;
+      }
+      QJsonDocument doc = QJsonDocument::fromJson( val->toString().toUtf8() );
+      if ( !doc.isObject() )
+      {
+        emit error( "Invalid default profile template" );
+        if ( ( !hasCtx || ctxGuard ) && cb )
+          cb( QString(), QStringLiteral( "Invalid default profile template" ) );
+        return;
+      }
+      QJsonObject profileObj = doc.object();
+      const QString id = QUuid::createUuid().toString( QUuid::WithoutBraces );
+      profileObj["name"] = name;
+      profileObj["id"] = id;
+      const QString profileJSON = QJsonDocument( profileObj ).toJson( QJsonDocument::Compact );
+      saveProfileAsync( profileJSON, ctxGuard.data(),
+        [ctxGuard, hasCtx, profileJSON, cb = std::move( cb )]( bool ok, const QString &err ) {
+          if ( ( !hasCtx || ctxGuard ) && cb )
+            cb( ok ? profileJSON : QString(), err );
+        } );
+    } );
+}
+
+void ProfileManager::deleteProfileAsync(
+  const QString &profileId,
+  QObject *context,
+  std::function< void( bool, const QString & ) > callback )
+{
+  if ( !m_connected || !m_client )
+  {
+    emit error( "Failed to delete profile via uccd: " + profileId );
+    if ( callback ) callback( false, QStringLiteral( "UCC daemon is unavailable" ) );
+    return;
+  }
+  QPointer< ProfileManager > self( this );
+  QPointer< QObject > ctxGuard( context );
+  const bool hasCtx = ( context != nullptr );
+  m_client->callBoolAsync(
+    QStringLiteral( "DeleteCustomProfile" ),
+    { profileId },
+    this,
+    [this, self, ctxGuard, hasCtx, profileId, cb = std::move( callback )]( bool ok, const QString &err ) {
+      if ( !self )
+        return;
+      if ( !ok )
+      {
+        emit error( "Failed to delete profile via uccd: " + profileId );
+        if ( ( !hasCtx || ctxGuard ) && cb )
+          cb( false, err );
+        return;
+      }
+      qDebug() << "Profile deleted:" << profileId;
+      reloadCustomProfilesAsync( [self, ctxGuard, hasCtx, cb]() {
+        if ( !self )
+          return;
+        if ( ( !hasCtx || ctxGuard ) && cb )
+          cb( true, QString() );
+      } );
+    } );
+}
+
+void ProfileManager::renameKeyboardProfileAsync(
+  const QString &keyboardProfileId,
+  const QString &newName,
+  QObject *context,
+  std::function< void( bool, const QString & ) > callback )
+{
+  if ( newName.isEmpty() || !m_client || !m_client->isConnected() )
+  {
+    if ( callback ) callback( false, QStringLiteral( "Invalid keyboard profile rename request" ) );
+    return;
+  }
+  QString existingJson = getKeyboardProfile( keyboardProfileId );
+  if ( existingJson.isEmpty() || existingJson == "{}" )
+  {
+    if ( callback ) callback( false, QStringLiteral( "Keyboard profile not found" ) );
+    return;
+  }
+  setKeyboardProfileAsync( keyboardProfileId, newName, existingJson, context, std::move( callback ) );
+}
+
+void ProfileManager::setFanProfileAsync(
+  const QString &fanProfileId,
+  const QString &name,
+  const QString &json,
+  QObject *context,
+  std::function< void( bool, const QString & ) > callback )
+{
+  if ( !m_client || !m_client->isConnected() )
+  {
+    if ( callback ) callback( false, QStringLiteral( "UCC daemon is unavailable" ) );
+    return;
+  }
+  QPointer< ProfileManager > self( this );
+  QPointer< QObject > ctxGuard( context );
+  const bool hasCtx = ( context != nullptr );
+  m_client->callBoolAsync(
+    QStringLiteral( "SaveCustomFanProfile" ),
+    { fanProfileId, name, json },
+    this,
+    [this, self, ctxGuard, hasCtx, cb = std::move( callback )]( bool ok, const QString &err ) {
+      if ( !self )
+        return;
+      if ( ok )
+      {
+        reloadCustomFanProfilesAsync( [self, ctxGuard, hasCtx, cb, err]() {
+          if ( !self )
+            return;
+          if ( ( !hasCtx || ctxGuard ) && cb )
+            cb( true, err );
+        } );
+        return;
+      }
+      if ( ( !hasCtx || ctxGuard ) && cb )
+        cb( false, err );
+    } );
+}
+
+void ProfileManager::deleteFanProfileAsync(
+  const QString &fanProfileId,
+  QObject *context,
+  std::function< void( bool, const QString & ) > callback )
+{
+  if ( !m_client || !m_client->isConnected() )
+  {
+    if ( callback ) callback( false, QStringLiteral( "UCC daemon is unavailable" ) );
+    return;
+  }
+  QPointer< ProfileManager > self( this );
+  QPointer< QObject > ctxGuard( context );
+  const bool hasCtx = ( context != nullptr );
+  m_client->callBoolAsync(
+    QStringLiteral( "DeleteCustomFanProfile" ),
+    { fanProfileId },
+    this,
+    [this, self, ctxGuard, hasCtx, cb = std::move( callback )]( bool ok, const QString &err ) {
+      if ( !self )
+        return;
+      if ( ok )
+      {
+        reloadCustomFanProfilesAsync( [self, ctxGuard, hasCtx, cb, err]() {
+          if ( !self )
+            return;
+          if ( ( !hasCtx || ctxGuard ) && cb )
+            cb( true, err );
+        } );
+        return;
+      }
+      if ( ( !hasCtx || ctxGuard ) && cb )
+        cb( false, err );
+    } );
+}
+
+void ProfileManager::renameFanProfileAsync(
+  const QString &fanProfileId,
+  const QString &newName,
+  QObject *context,
+  std::function< void( bool, const QString & ) > callback )
+{
+  if ( newName.isEmpty() || !m_client || !m_client->isConnected() )
+  {
+    if ( callback ) callback( false, QStringLiteral( "Invalid fan profile rename request" ) );
+    return;
+  }
+  QString existingJson;
+  for ( const auto &v : m_customFanProfilesData )
+  {
+    if ( !v.isObject() ) continue;
+    QJsonObject o = v.toObject();
+    if ( o.value( "id" ).toString() != fanProfileId ) continue;
+    QJsonValue jv = o.value( "json" );
+    if ( jv.isObject() )
+      existingJson = QJsonDocument( jv.toObject() ).toJson( QJsonDocument::Compact );
+    else if ( jv.isString() )
+      existingJson = jv.toString();
+    break;
+  }
+  if ( existingJson.isEmpty() )
+  {
+    if ( callback ) callback( false, QStringLiteral( "Fan profile not found" ) );
+    return;
+  }
+  setFanProfileAsync( fanProfileId, newName, existingJson, context, std::move( callback ) );
 }
 
 } // namespace ucc

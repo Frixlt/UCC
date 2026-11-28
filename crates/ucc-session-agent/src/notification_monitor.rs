@@ -96,7 +96,11 @@ impl NotificationMonitorParser {
                         } else if Self::is_notify_header(line) && !self.header_from_self(line) {
                             self.awaiting_app_name = true;
                         }
+                    } else {
+                        self.awaiting_app_name = false;
                     }
+                } else {
+                    self.awaiting_app_name = false;
                 }
                 self.pending.clear();
                 self.dropping = false;
@@ -106,6 +110,7 @@ impl NotificationMonitorParser {
                 } else {
                     self.pending.clear();
                     self.dropping = true;
+                    self.awaiting_app_name = false;
                 }
             }
         }
@@ -158,6 +163,52 @@ mod tests {
         assert_eq!(
             parser.feed_bytes(external, t0 + Duration::from_millis(550)),
             1
+        );
+    }
+
+    #[test]
+    fn truncating_oversized_line_resets_awaiting_app_name() {
+        let mut parser = NotificationMonitorParser::new(None);
+        let t0 = Instant::now();
+
+        let header = b"method call time=1.0 sender=:1.88 -> destination=:1.5 serial=1 path=/org/freedesktop/Notifications; interface=org.freedesktop.Notifications; member=Notify\n";
+        assert_eq!(parser.feed_bytes(header, t0), 0);
+
+        // Oversized line exceeding MAX_LINE_BYTES (4096) followed by a non-app_name line
+        let mut oversized = Vec::with_capacity(MAX_LINE_BYTES + 128);
+        oversized.extend_from_slice(b"   string \"");
+        oversized.extend(std::iter::repeat_n(b'a', MAX_LINE_BYTES + 32));
+        oversized.extend_from_slice(b"\"\n   uint32 0\n");
+
+        // Must NOT emit a bogus notification on `uint32 0` because awaiting_app_name was cleared.
+        assert_eq!(
+            parser.feed_bytes(&oversized, t0 + Duration::from_millis(200)),
+            0
+        );
+
+        // Subsequent well-formed external notification still works normally.
+        let external = b"method call time=2.0 sender=:1.88 -> destination=:1.5 serial=2 path=/org/freedesktop/Notifications; interface=org.freedesktop.Notifications; member=Notify\n   string \"Signal\"\n";
+        assert_eq!(
+            parser.feed_bytes(external, t0 + Duration::from_millis(500)),
+            1
+        );
+    }
+
+    #[test]
+    fn invalid_utf8_line_clears_awaiting_app_name() {
+        let mut parser = NotificationMonitorParser::new(None);
+        let t0 = Instant::now();
+        let header = b"method call time=1.0 sender=:1.88 -> destination=:1.5 serial=1 path=/org/freedesktop/Notifications; interface=org.freedesktop.Notifications; member=Notify\n";
+        assert_eq!(parser.feed_bytes(header, t0), 0);
+        // Invalid UTF-8 where app_name line would be must clear awaiting_app_name
+        assert_eq!(parser.feed_bytes(&[0xff, 0xfe, b'\n'], t0), 0);
+        // Subsequent unrelated string line must NOT trigger a spurious emit
+        assert_eq!(
+            parser.feed_bytes(
+                b"   string \"unrelated\"\n",
+                t0 + Duration::from_millis(200)
+            ),
+            0
         );
     }
 }

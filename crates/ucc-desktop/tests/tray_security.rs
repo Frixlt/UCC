@@ -43,18 +43,19 @@ fn t_desk_02_rust_session_telemetry_terminator_and_session_agent_exist() {
 }
 
 #[test]
-fn t_desk_03_cpp_desktop_tray_waits_for_tray_and_uses_gui_launcher() {
+fn t_desk_03_rust_desktop_tray_handles_missing_watcher_and_uses_gui_launcher() {
     let root = repo_root();
-    let main_cpp = std::fs::read_to_string(root.join("ucc-desktop/main.cpp")).unwrap();
+    let main_rs = std::fs::read_to_string(root.join("crates/ucc-desktop/src/main.rs")).unwrap();
     assert!(
-        !main_cpp.contains("if(!QSystemTrayIcon::isSystemTrayAvailable()) {qCritical(\"No system tray is available in this desktop session\");return 1;}"),
-        "ucc-desktop/main.cpp must not exit(1) on early Wayland login before StatusNotifierWatcher is up (ISSUE-30)"
+        main_rs.contains("launch_gui") || main_rs.contains("activate_gui"),
+        "crates/ucc-desktop/src/main.rs must delegate GUI opening to launcher module (ISSUE-30)"
     );
 
-    let tray_cpp = std::fs::read_to_string(root.join("ucc-desktop/DesktopTray.cpp")).unwrap();
+    let launcher_rs =
+        std::fs::read_to_string(root.join("crates/ucc-desktop/src/launcher.rs")).unwrap();
     assert!(
-        tray_cpp.contains("GuiLauncher") || tray_cpp.contains("QStandardPaths::findExecutable"),
-        "DesktopTray::openControlCenter must locate ucc-gui reliably across PATH / preview modes (ISSUE-30)"
+        launcher_rs.contains("find_gui_binary") && launcher_rs.contains("tokio::process::Command"),
+        "crates/ucc-desktop/src/launcher.rs must locate ucc-gui reliably and launch asynchronously (ISSUE-30)"
     );
 }
 
@@ -71,12 +72,11 @@ fn t_client_06_pump_curve_editor_consistent_left_margin_and_4pt_support() {
 #[test]
 fn t_client_08_gui_controller_init_and_hardware_tab_caps() {
     let root = repo_root();
-    let wc_hpp =
-        std::fs::read_to_string(root.join("ucc-gui/inc/LCTWaterCoolerController.hpp")).unwrap();
     assert!(
-        wc_hpp.contains("LCTDeviceModel m_connectedModel =")
-            || wc_hpp.contains("LCTDeviceModel m_connectedModel{"),
-        "LCTWaterCoolerController::m_connectedModel must be explicitly initialized (ISSUE-29)"
+        !root
+            .join("ucc-gui/inc/LCTWaterCoolerController.hpp")
+            .exists(),
+        "Unused legacy LCTWaterCoolerController.hpp must remain removed"
     );
 
     let hw_cpp = std::fs::read_to_string(root.join("ucc-gui/src/HardwareTab.cpp")).unwrap();
@@ -89,17 +89,18 @@ fn t_client_08_gui_controller_init_and_hardware_tab_caps() {
 #[test]
 fn t_client_10_session_notification_monitor_self_filter_and_hyprctl_fallback() {
     let root = repo_root();
-    let notify_hpp =
-        std::fs::read_to_string(root.join("ucc-session/NotificationMonitor.hpp")).unwrap();
+    let notify_rs =
+        std::fs::read_to_string(root.join("crates/ucc-session-agent/src/notification_monitor.rs"))
+            .unwrap();
     assert!(
-        notify_hpp.contains("app") || notify_hpp.contains("sender") || notify_hpp.contains("self"),
-        "NotificationMonitor must filter out self-emitted UCC alerts to prevent lightbar loops (ISSUE-38)"
+        notify_rs.contains("self_names") || notify_rs.contains("is_ignored_app") || notify_rs.contains("should_ignore") || notify_rs.contains("ignored_app") || notify_rs.contains("app_name"),
+        "notification_monitor.rs must filter out self-emitted UCC alerts to prevent lightbar loops (ISSUE-38)"
     );
 
-    let lid_hpp = std::fs::read_to_string(root.join("ucc-session/LidDisplayHandler.hpp")).unwrap();
+    let lid_rs =
+        std::fs::read_to_string(root.join("crates/ucc-session-agent/src/lid_handler.rs")).unwrap();
     assert!(
-        !lid_hpp.contains("{QStringLiteral(\"eval\"), script}")
-            || lid_hpp.contains("dispatch"),
-        "LidDisplayHandler must not depend solely on hyprctl eval Lua plugin; use standard dispatch dpms (ISSUE-38)"
+        lid_rs.contains("dispatch") && lid_rs.contains("dpms"),
+        "lid_handler.rs must use standard hyprctl dispatch dpms (ISSUE-38)"
     );
 }

@@ -56,20 +56,25 @@ public:
     setCursor( Qt::PointingHandCursor );
   }
 
-  void setClickCallback( std::function< void() > cb ) { m_onClick = std::move( cb ); }
+  void setClickCallback( QObject *context, std::function< void() > cb )
+  {
+    m_context = context;
+    m_onClick = std::move( cb );
+  }
 
 protected:
   void mousePressEvent( QGraphicsSceneMouseEvent *event ) override
   {
     event->accept();
-    if ( m_onClick )
+    if ( m_onClick && m_context )
     {
       auto cb = m_onClick;
-      QTimer::singleShot( 0, [cb = std::move( cb )]() { cb(); } );
+      QTimer::singleShot( 0, m_context.data(), [cb = std::move( cb )]() { cb(); } );
     }
   }
 
 private:
+  QPointer< QObject > m_context;
   std::function< void() > m_onClick;
 };
 
@@ -151,6 +156,12 @@ static const char *metricGroupUnit( MetricGroup g )
 
 void MonitorTab::initializeMaxPowerFromHardware()
 {
+  if ( !m_client )
+  {
+    m_maxPowerW = 200;
+    return;
+  }
+
   // Get GPU TGP (cTGP) maximum
   int maxGpuTgp = 0;
   int maxBoostTdp = 0;
@@ -378,7 +389,7 @@ void MonitorTab::updateMonitorStatus()
   if (!m_pauseLabel) return;
   QString color = FluentTheme::colors().secondary.name();
   QString text = "Idle";
-  if (!m_client->isConnected()) text = "Waiting for service";
+  if (!m_client || !m_client->isConnected()) text = "Waiting for service";
   else if (m_paused) { text = "Ⅱ Paused"; color = FluentTheme::colors().warning.name(); }
   else if (m_monitoringActive) { text = "● Live · 2 s delay"; color = FluentTheme::colors().success.name(); }
   m_pauseLabel->setText(text);
@@ -460,11 +471,13 @@ void MonitorTab::setupUI()
   m_pauseLabel->setObjectName("monitorStatus");
   m_pauseLabel->setWordWrap(true);
   updateMonitorStatus();
-  connect(m_client, &UccdClient::connectionStatusChanged, this, [this](bool connected) {
-    updateMonitorStatus();
-    if (connected && m_coreTypes.isEmpty())
-      fetchCpuTopology();
-  });
+  if (m_client) {
+    connect(m_client, &UccdClient::connectionStatusChanged, this, [this](bool connected) {
+      updateMonitorStatus();
+      if (connected && m_coreTypes.isEmpty())
+        fetchCpuTopology();
+    });
+  }
   legendLayout->addWidget( m_pauseLabel, row, col,1,2 );
 
   legendLayout->setRowStretch(row+1,1);
@@ -929,7 +942,7 @@ MonitorTab::MarkGfx MonitorTab::createMarkGfx( QChart *chart, const QColor &bord
   bg->setPen( QPen( borderColor, 2 ) );
   bg->setZValue( 90 );
   if ( onClick )
-    bg->setClickCallback( std::move( onClick ) );
+    bg->setClickCallback( this, std::move( onClick ) );
 
   // Let mouse clicks pass through the text to the bg rect behind it
   text->setAcceptedMouseButtons( Qt::NoButton );
@@ -1075,7 +1088,7 @@ void MonitorTab::addStickyMarkGroup( qint64 ts, double clickDataY,
     bg->setBrush( QBrush( FluentTheme::colors().inset ) );
     bg->setPen( QPen( FluentTheme::colors().border, 1 ) );
     bg->setZValue( 90 );
-    bg->setClickCallback( removeCb );
+    bg->setClickCallback( this, removeCb );
     mark.uniBg = bg;
 
     // One text item per entry + timestamp header
@@ -1317,7 +1330,7 @@ void MonitorTab::createUnifiedMarkGfx()
     bg->setBrush( QBrush( FluentTheme::colors().inset ) );
     bg->setPen( QPen( FluentTheme::colors().border, 1 ) );
     bg->setZValue( 90 );
-    bg->setClickCallback( removeCb );
+    bg->setClickCallback( this, removeCb );
     mark.uniBg = bg;
 
     // Timestamp text

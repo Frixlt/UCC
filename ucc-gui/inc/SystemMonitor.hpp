@@ -53,6 +53,13 @@ class SystemMonitor : public QObject
   Q_PROPERTY( int dGpuPstate        READ dGpuPstate        NOTIFY dGpuPstateChanged )
   Q_PROPERTY( int dGpuGrClockOffset  READ dGpuGrClockOffset  NOTIFY dGpuGrClockOffsetChanged )
   Q_PROPERTY( int dGpuMemClockOffset READ dGpuMemClockOffset NOTIFY dGpuMemClockOffsetChanged )
+  Q_PROPERTY( int cpuPl1W READ cpuPl1W NOTIFY cpuLimitsChanged )
+  Q_PROPERTY( int cpuPl2W READ cpuPl2W NOTIFY cpuLimitsChanged )
+  Q_PROPERTY( int cpuPl4W READ cpuPl4W NOTIFY cpuLimitsChanged )
+  Q_PROPERTY( int cpuTccLimitC READ cpuTccLimitC NOTIFY cpuLimitsChanged )
+  Q_PROPERTY( QString cpuPmscMode READ cpuPmscMode NOTIFY cpuLimitsChanged )
+  Q_PROPERTY( int dGpuCtgpW READ dGpuCtgpW NOTIFY dGpuLimitsChanged )
+  Q_PROPERTY( int dGpuDynamicBoostW READ dGpuDynamicBoostW NOTIFY dGpuLimitsChanged )
   Q_PROPERTY( QString waterCoolerFanSpeed READ waterCoolerFanSpeed NOTIFY waterCoolerFanSpeedChanged )
   Q_PROPERTY( QString waterCoolerPumpLevel READ waterCoolerPumpLevel NOTIFY waterCoolerPumpLevelChanged )
   Q_PROPERTY( int displayBrightness READ displayBrightness WRITE setDisplayBrightness NOTIFY displayBrightnessChanged )
@@ -94,6 +101,15 @@ public:
   int dGpuPstate()         const { return m_dGpuPstate; }
   int dGpuGrClockOffset()  const { return m_dGpuGrClockOffset; }
   int dGpuMemClockOffset() const { return m_dGpuMemClockOffset; }
+  int cpuPl1W() const { return m_cpuPl1W; }
+  int cpuPl2W() const { return m_cpuPl2W; }
+  int cpuPl4W() const { return m_cpuPl4W; }
+  int cpuTccLimitC() const { return m_cpuTccLimitC; }
+  QString cpuPmscMode() const { return m_cpuPmscMode; }
+  int dGpuCtgpW() const { return m_dGpuCtgpW; }
+  int dGpuDynamicBoostW() const { return m_dGpuDynamicBoostW; }
+
+  void applyMonitoringSnapshot( const QVariantMap &snapshot, bool allowBrightnessUpdate = true );
   QString waterCoolerFanSpeed() const { return m_waterCoolerFanSpeed; }
   QString waterCoolerPumpLevel() const { return m_waterCoolerPumpLevel; }
   int displayBrightness() const { return m_displayBrightness; }
@@ -147,6 +163,8 @@ signals:
   void dGpuPstateChanged();
   void dGpuGrClockOffsetChanged();
   void dGpuMemClockOffsetChanged();
+  void cpuLimitsChanged();
+  void dGpuLimitsChanged();
   void waterCoolerFanSpeedChanged();
   void waterCoolerPumpLevelChanged();
   void displayBrightnessChanged();
@@ -197,6 +215,13 @@ private:
   int m_dGpuPstate         = -1;
   int m_dGpuGrClockOffset  = -999;
   int m_dGpuMemClockOffset = -999;
+  int m_cpuPl1W = -1;
+  int m_cpuPl2W = -1;
+  int m_cpuPl4W = -1;
+  int m_cpuTccLimitC = -1;
+  QString m_cpuPmscMode;
+  int m_dGpuCtgpW = -1;
+  int m_dGpuDynamicBoostW = -1;
   QString m_waterCoolerFanSpeed = "--";
   QString m_waterCoolerPumpLevel = "--";
   int m_displayBrightness = -1;

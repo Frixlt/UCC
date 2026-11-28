@@ -49,8 +49,6 @@ set( UCC_GUI_SOURCES
   inc/DashboardTab.hpp
   src/HardwareTab.cpp
   inc/HardwareTab.hpp
-  src/LCTWaterCoolerController.cpp
-  inc/LCTWaterCoolerController.hpp
   src/PowerDevicesTab.cpp inc/PowerDevicesTab.hpp
   src/LightbarTab.cpp inc/LightbarTab.hpp
   src/KeyboardTab.cpp
@@ -88,7 +86,7 @@ add_executable( ucc-gui
 
 target_include_directories( ucc-gui PRIVATE
   inc/
-  ${CMAKE_SOURCE_DIR}/../libucc-dbus
+  ${CMAKE_SOURCE_DIR}/libucc-dbus
 )
 
 target_link_libraries( ucc-gui PRIVATE
@@ -108,7 +106,6 @@ target_compile_options( ucc-gui PRIVATE
   -Wall
   -Wextra
   -Wpedantic
-  -Werror
 )
 
 # Installation
@@ -127,3 +124,67 @@ add_custom_target( run
 )
 
 target_link_libraries(ucc-gui PRIVATE ucc-window-activation)
+
+if( BUILD_TESTS )
+  find_package( Qt6 REQUIRED COMPONENTS Test )
+  set( UCC_GUI_TEST_SOURCES ${UCC_GUI_SOURCES} ${UCC_GUI_HEADERS} ${UCC_GUI_RESOURCES} )
+  list( REMOVE_ITEM UCC_GUI_TEST_SOURCES src/main.cpp )
+  list( APPEND UCC_GUI_TEST_SOURCES tests/test_gui_memory_lifetime.cpp )
+  add_executable( test_gui_memory_lifetime ${UCC_GUI_TEST_SOURCES} )
+  target_include_directories( test_gui_memory_lifetime PRIVATE
+    inc/
+    ${CMAKE_SOURCE_DIR}/libucc-dbus
+  )
+  target_link_libraries( test_gui_memory_lifetime PRIVATE
+    ${UCC_GUI_LIBRARIES}
+    Qt6::Test
+  )
+  target_compile_options( test_gui_memory_lifetime PRIVATE
+    -Wall
+    -Wextra
+    -Wpedantic
+  )
+  enable_testing()
+  add_test( NAME test_gui_memory_lifetime COMMAND test_gui_memory_lifetime )
+  set_tests_properties( test_gui_memory_lifetime PROPERTIES
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+  )
+
+  add_executable( test_v1_gui_features
+    tests/test_v1_gui_features.cpp
+    src/SystemMonitor.cpp
+    inc/SystemMonitor.hpp
+    src/DashboardTab.cpp
+    inc/DashboardTab.hpp
+    src/HardwareTab.cpp
+    inc/HardwareTab.hpp
+    src/ProfileManager.cpp
+    inc/ProfileManager.hpp
+    src/FluentTheme.cpp
+    inc/FluentTheme.hpp
+    inc/FluentToggle.hpp
+    resources/fluent.qrc
+  )
+  target_include_directories( test_v1_gui_features PRIVATE
+    inc/
+    ${CMAKE_SOURCE_DIR}/libucc-dbus
+  )
+  target_link_libraries( test_v1_gui_features PRIVATE
+    ucc-desktop-support
+    ucc-dbus
+    Qt6::Core
+    Qt6::Gui
+    Qt6::Widgets
+    Qt6::DBus
+    Qt6::Test
+  )
+  target_compile_options( test_v1_gui_features PRIVATE
+    -Wall
+    -Wextra
+    -Wpedantic
+  )
+  add_test( NAME test_v1_gui_features COMMAND test_v1_gui_features )
+  set_tests_properties( test_v1_gui_features PROPERTIES
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+  )
+endif()

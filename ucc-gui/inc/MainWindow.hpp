@@ -85,6 +85,7 @@ namespace ucc
     void onCpuCoresChanged( int value );
     void onMaxFrequencyChanged( int value );
     void onCtgpSliderChanged( int value );
+    void onCpuMaxTempChanged( int value );
     void onODMPowerLimit1Changed( int value );
     void onODMPowerLimit2Changed( int value );
     void onODMPowerLimit3Changed( int value );
@@ -157,6 +158,7 @@ namespace ucc
     void rebuildRefreshRateCombo( int selectedHz = 0 );
     void applyWaterCoolerSupported( bool supported );
     void applyHwpDynamicBoostSupported( bool supported );
+    void applyTccCapabilities( bool supported, int minC, int maxC );
     bool hasValidCtgpRange( int &defaultPower, int &maxPower ) const;
     void updateCtgpVisibility();
     void updateFanCrosshairs();
@@ -164,6 +166,8 @@ namespace ucc
     void promptExperimentalRisks();
     void refreshMuxState();
     void applyMuxBootMode();
+    void refreshModeButtonAction();
+    void applyModeButtonAction();
     Q_INVOKABLE void updateSidebarConnectionStatus( bool connected );
 
     /** Parse a numeric value from a SystemMonitor formatted string (e.g. "65 degC" -> 65). */
@@ -184,6 +188,12 @@ namespace ucc
     QPushButton *m_muxReloadButton = nullptr;
     QPushButton *m_muxApplyButton = nullptr;
     QLabel *m_muxStatusLabel = nullptr;
+    QWidget *m_modeButtonCard = nullptr;
+    QComboBox *m_modeButtonActionCombo = nullptr;
+    QLabel *m_modeButtonStatusLabel = nullptr;
+    QString m_lastModeButtonAction = QStringLiteral( "firmware" );
+    bool m_modeButtonBusy = false;
+    bool m_modeButtonSynced = false;
     bool m_experimentalRisksAccepted = false;
     QPointer< QDialog > m_experimentalRiskDialog;
     bool m_experimentalPromptOpen = false;
@@ -256,6 +266,11 @@ namespace ucc
     QLabel *m_maxFrequencyValue = nullptr;
     QCheckBox *m_hwpDynamicBoostCheckBox = nullptr;
     QLabel *m_hwpDynamicBoostLabel = nullptr;
+    QLabel *m_cpuMaxTempLabel = nullptr;
+    QWidget *m_cpuMaxTempRow = nullptr;
+    QCheckBox *m_cpuMaxTempCheckBox = nullptr;
+    QSlider *m_cpuMaxTempSlider = nullptr;
+    QLabel *m_cpuMaxTempValue = nullptr;
     int m_cpuMinFreqKHz = 400000;   // hardware min frequency in kHz
     int m_cpuMaxFreqKHz = 6000000;  // hardware max frequency in kHz
     // ODM Power Limit (TDP) widgets
@@ -300,6 +315,9 @@ namespace ucc
     bool m_cTGPAdjustmentSupported = false;
     bool m_nvidiaPowerCtrlAvailable = false;
     bool m_hwpDynamicBoostSupported = false;
+    bool m_tccSupported = false;
+    int m_tccMinC = 80;
+    int m_tccMaxC = 95;
     int m_gpuDefaultPowerLimit = 0;  // Default GPU power limit in watts, queried from daemon
     int m_gpuMaxPowerLimit = 0;      // Max GPU power limit in watts, queried from daemon
     bool m_cpuFreqLimitsLoaded = false;

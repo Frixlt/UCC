@@ -3,6 +3,7 @@
 use crate::cli::FanAction;
 use crate::client::{with_rpc_timeout, with_write_rpc_timeout, CliClient};
 use crate::format::*;
+use crate::outln;
 use serde_json::Value;
 
 fn extract_json_field_string(v: &Value) -> Option<String> {
@@ -34,8 +35,8 @@ pub async fn run_fan(client: &CliClient, action: &FanAction, json_mode: bool) ->
                 with_rpc_timeout(client.proxy().get_custom_fan_profiles_json()),
             );
 
-            let names_raw = names_res.map_err(|_| {
-                eprintln!("Error: Could not retrieve fan profiles");
+            let names_raw = names_res.map_err(|err| {
+                eprintln!("Error: Could not retrieve fan profiles: {err}");
                 1
             })?;
             let customs_raw = customs_res.unwrap_or_else(|_| "[]".to_string());
@@ -49,12 +50,12 @@ pub async fn run_fan(client: &CliClient, action: &FanAction, json_mode: bool) ->
                     "builtin": names_val,
                     "custom": customs_val,
                 });
-                print_json(&out);
+                print_json(&out)?;
                 return Ok(());
             }
 
             if let Some(arr) = names_val.as_array() {
-                println!("Fan profiles:");
+                outln!("Fan profiles:")?;
                 for v in arr {
                     let (id, name) = if let Some(s) = v.as_str() {
                         (s, s)
@@ -71,13 +72,13 @@ pub async fn run_fan(client: &CliClient, action: &FanAction, json_mode: bool) ->
                             .map(|v| v.as_slice())
                             .unwrap_or(&[]),
                     );
-                    println!("  {:<36}  {}{}", id, name, tag);
+                    outln!("  {:<36}  {}{}", id, name, tag)?;
                 }
             }
 
             if let Some(arr) = customs_val.as_array() {
                 if !arr.is_empty() {
-                    println!("\nCustom fan profiles:");
+                    outln!("\nCustom fan profiles:")?;
                     for v in arr {
                         let id = v.get("id").and_then(|s| s.as_str()).unwrap_or("");
                         let name = v.get("name").and_then(|s| s.as_str()).unwrap_or("");
@@ -88,7 +89,7 @@ pub async fn run_fan(client: &CliClient, action: &FanAction, json_mode: bool) ->
                                 .map(|v| v.as_slice())
                                 .unwrap_or(&[]),
                         );
-                        println!("  {:<36}  {}{}", id, name, tag);
+                        outln!("  {:<36}  {}{}", id, name, tag)?;
                     }
                 }
             }
@@ -96,43 +97,58 @@ pub async fn run_fan(client: &CliClient, action: &FanAction, json_mode: bool) ->
             Ok(())
         }
         FanAction::Get { id } => {
-            let mut prof_json = with_rpc_timeout(client.proxy().get_fan_profile(id))
-                .await
-                .ok();
+            let builtin_res = with_rpc_timeout(client.proxy().get_fan_profile(id)).await;
+            let builtin_err = builtin_res.as_ref().err().map(ToString::to_string);
+            let mut custom_err: Option<String> = None;
+            let mut prof_json = builtin_res.ok();
             let mut display_name = id.clone();
 
             if is_empty_fan_profile_payload(prof_json.as_deref()) {
                 // Check custom profiles
-                if let Ok(cust_raw) =
-                    with_rpc_timeout(client.proxy().get_custom_fan_profiles_json()).await
-                {
-                    if let Ok(val) = serde_json::from_str::<Value>(&cust_raw) {
-                        if let Some(arr) = val.as_array() {
-                            for item in arr {
-                                if item.get("id").and_then(|s| s.as_str()) == Some(id) {
-                                    if let Some(n) = item.get("name").and_then(|s| s.as_str()) {
-                                        display_name = n.to_string();
+                match with_rpc_timeout(client.proxy().get_custom_fan_profiles_json()).await {
+                    Ok(cust_raw) => {
+                        if let Ok(val) = serde_json::from_str::<Value>(&cust_raw) {
+                            if let Some(arr) = val.as_array() {
+                                for item in arr {
+                                    if item.get("id").and_then(|s| s.as_str()) == Some(id) {
+                                        if let Some(n) = item.get("name").and_then(|s| s.as_str()) {
+                                            display_name = n.to_string();
+                                        }
+                                        prof_json =
+                                            item.get("json").and_then(extract_json_field_string);
+                                        break;
                                     }
-                                    prof_json =
-                                        item.get("json").and_then(extract_json_field_string);
-                                    break;
                                 }
                             }
                         }
+                    }
+                    Err(err) => {
+                        custom_err = Some(err.to_string());
                     }
                 }
             }
 
             if is_empty_fan_profile_payload(prof_json.as_deref()) {
-                eprintln!("Error: Fan profile '{id}' not found");
+                match (builtin_err, custom_err) {
+                    (Some(b), Some(c)) => eprintln!(
+                        "Error: Could not retrieve fan profile '{id}': {b} (custom fallback: {c})"
+                    ),
+                    (Some(b), None) => {
+                        eprintln!("Error: Could not retrieve fan profile '{id}': {b}")
+                    }
+                    (None, Some(c)) => {
+                        eprintln!("Error: Could not retrieve custom fan profiles for '{id}': {c}")
+                    }
+                    (None, None) => eprintln!("Error: Fan profile '{id}' not found"),
+                }
                 return Err(1);
             }
 
             let json_str = prof_json.unwrap_or_default();
             let val: Value = match serde_json::from_str(&json_str) {
                 Ok(v) => v,
-                Err(_) => {
-                    eprintln!("Error: Invalid fan profile JSON");
+                Err(err) => {
+                    eprintln!("Error: Invalid fan profile JSON: {err}");
                     return Err(1);
                 }
             };
@@ -142,53 +158,68 @@ pub async fn run_fan(client: &CliClient, action: &FanAction, json_mode: bool) ->
             }
 
             if json_mode {
-                print_json(&val);
+                print_json(&val)?;
                 return Ok(());
             }
 
-            println!("=== Fan Profile: {} ===", display_name);
-            println!("  {:<24} {}", "ID:", id);
+            outln!("=== Fan Profile: {} ===", display_name)?;
+            outln!("  {:<24} {}", "ID:", id)?;
 
             if let Some(arr) = val.get("tableCPU").and_then(|v| v.as_array()) {
-                print_curve_table("CPU fan curve", arr);
+                print_curve_table("CPU fan curve", arr)?;
             }
             if let Some(arr) = val.get("tableGPU").and_then(|v| v.as_array()) {
-                print_curve_table("GPU fan curve", arr);
+                print_curve_table("GPU fan curve", arr)?;
             }
             if let Some(arr) = val.get("tablePump").and_then(|v| v.as_array()) {
-                print_curve_table("Pump curve", arr);
+                print_curve_table("Pump curve", arr)?;
             }
             if let Some(arr) = val.get("tableWaterCoolerFan").and_then(|v| v.as_array()) {
-                print_curve_table("Water cooler fan curve", arr);
+                print_curve_table("Water cooler fan curve", arr)?;
             }
 
             Ok(())
         }
         FanAction::Set { id } => {
             // Find fan profile JSON and apply
-            let mut found_json = with_rpc_timeout(client.proxy().get_fan_profile(id))
-                .await
-                .ok();
+            let builtin_res = with_rpc_timeout(client.proxy().get_fan_profile(id)).await;
+            let builtin_err = builtin_res.as_ref().err().map(ToString::to_string);
+            let mut custom_err: Option<String> = None;
+            let mut found_json = builtin_res.ok();
             if is_empty_fan_profile_payload(found_json.as_deref()) {
-                if let Ok(cust_raw) =
-                    with_rpc_timeout(client.proxy().get_custom_fan_profiles_json()).await
-                {
-                    if let Ok(val) = serde_json::from_str::<Value>(&cust_raw) {
-                        if let Some(arr) = val.as_array() {
-                            for item in arr {
-                                if item.get("id").and_then(|s| s.as_str()) == Some(id) {
-                                    found_json =
-                                        item.get("json").and_then(extract_json_field_string);
-                                    break;
+                match with_rpc_timeout(client.proxy().get_custom_fan_profiles_json()).await {
+                    Ok(cust_raw) => {
+                        if let Ok(val) = serde_json::from_str::<Value>(&cust_raw) {
+                            if let Some(arr) = val.as_array() {
+                                for item in arr {
+                                    if item.get("id").and_then(|s| s.as_str()) == Some(id) {
+                                        found_json =
+                                            item.get("json").and_then(extract_json_field_string);
+                                        break;
+                                    }
                                 }
                             }
                         }
+                    }
+                    Err(err) => {
+                        custom_err = Some(err.to_string());
                     }
                 }
             }
 
             if is_empty_fan_profile_payload(found_json.as_deref()) {
-                eprintln!("Error: Fan profile not found");
+                match (builtin_err, custom_err) {
+                    (Some(b), Some(c)) => eprintln!(
+                        "Error: Could not retrieve fan profile '{id}': {b} (custom fallback: {c})"
+                    ),
+                    (Some(b), None) => {
+                        eprintln!("Error: Could not retrieve fan profile '{id}': {b}")
+                    }
+                    (None, Some(c)) => {
+                        eprintln!("Error: Could not retrieve custom fan profiles for '{id}': {c}")
+                    }
+                    (None, None) => eprintln!("Error: Fan profile not found"),
+                }
                 return Err(1);
             }
             let profile_content = found_json.unwrap_or_default();
@@ -196,8 +227,12 @@ pub async fn run_fan(client: &CliClient, action: &FanAction, json_mode: bool) ->
             // Remap keys: tableCPU->cpu, tableGPU->gpu, etc. per C++ baseline cmdFanSet
             let val = match serde_json::from_str::<Value>(&profile_content) {
                 Ok(v) if v.is_object() => v,
-                _ => {
-                    eprintln!("Error: Invalid fan profile JSON");
+                Ok(_) => {
+                    eprintln!("Error: Invalid fan profile JSON: expected object");
+                    return Err(1);
+                }
+                Err(err) => {
+                    eprintln!("Error: Invalid fan profile JSON: {err}");
                     return Err(1);
                 }
             };
@@ -239,6 +274,7 @@ pub async fn run_fan(client: &CliClient, action: &FanAction, json_mode: bool) ->
             ok(res)
         }
         FanAction::Apply { json } => {
+            validate_json_payload(json)?;
             let res = crate::client::unwrap_write_rpc(
                 with_write_rpc_timeout(client.proxy().apply_fan_profiles(json)).await,
             );
@@ -253,16 +289,17 @@ pub async fn run_fan(client: &CliClient, action: &FanAction, json_mode: bool) ->
     }
 }
 
-fn print_curve_table(label: &str, arr: &[Value]) {
+fn print_curve_table(label: &str, arr: &[Value]) -> Result<(), i32> {
     if arr.is_empty() {
-        return;
+        return Ok(());
     }
-    println!("\n  {}:", label);
-    println!("    {:<10} Speed (%)", "Temp (°C)");
-    println!("    {:<10} ---------", "--------");
+    outln!("\n  {}:", label)?;
+    outln!("    {:<10} Speed (%)", "Temp (°C)")?;
+    outln!("    {:<10} ---------", "--------")?;
     for item in arr {
         let temp = item.get("temp").and_then(|v| v.as_i64()).unwrap_or(0);
         let speed = item.get("speed").and_then(|v| v.as_i64()).unwrap_or(0);
-        println!("    {:<10} {}", temp, speed);
+        outln!("    {:<10} {}", temp, speed)?;
     }
+    Ok(())
 }

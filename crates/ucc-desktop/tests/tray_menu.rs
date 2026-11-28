@@ -1,5 +1,7 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 use ksni::MenuItem;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use ucc_desktop::tray::{TrayAction, UccTray};
 
 #[test]
@@ -26,7 +28,7 @@ fn test_tray_menu_structure_and_actions() {
 
     // Verify clean menu labels without verbose "(click ...)" suffixes
     let menu = ksni::Tray::menu(&tray);
-    assert!(menu.len() >= 5); // OpenGui, Separator, RadioGroup, Separator, Fan, WaterCooler, Separator, Quit
+    assert!(menu.len() >= 5); // OpenGui, ServiceUnavailable(hidden), Separator, RadioGroup, Separator, Fan, WaterCooler, Separator, Quit
     for item in &menu {
         if let MenuItem::Standard(std_item) = item {
             assert!(
@@ -63,4 +65,71 @@ fn test_tray_menu_structure_and_actions() {
     assert!(ksni::Tray::menu(&tray).iter().any(
         |item| matches!(item, MenuItem::Standard(s) if s.label == "Water Cooler: Searching...")
     ));
+}
+
+#[test]
+fn service_unavailable_item_has_constant_index_and_toggles_visibility_without_layout_churn() {
+    let (tx, _rx) = mpsc::channel(4);
+    let (quit_tx, _quit_rx) = watch::channel(false);
+    let tray = UccTray::new_bounded_with_quit(
+        vec!["Office".to_string(), "Gaming".to_string()],
+        0,
+        false,
+        tx,
+        quit_tx,
+    );
+
+    assert!(!tray.is_daemon_connected());
+    let menu_disconnected = ksni::Tray::menu(&tray);
+    match &menu_disconnected[1] {
+        MenuItem::Standard(item) => {
+            assert_eq!(item.label, "Service unavailable (reconnecting...)");
+            assert!(!item.enabled);
+            assert!(item.visible);
+        }
+        other => panic!("expected Service unavailable item at index 1, got {other:?}"),
+    }
+
+    tray.set_daemon_connected(true);
+    let menu_connected = ksni::Tray::menu(&tray);
+    assert_eq!(
+        menu_disconnected.len(),
+        menu_connected.len(),
+        "menu item count must remain constant across daemon connect/disconnect to prevent DBusMenu layout churn"
+    );
+    match &menu_connected[1] {
+        MenuItem::Standard(item) => {
+            assert_eq!(item.label, "Service unavailable (reconnecting...)");
+            assert!(!item.enabled);
+            assert!(!item.visible);
+        }
+        other => panic!("expected Service unavailable item at index 1, got {other:?}"),
+    }
+}
+
+#[test]
+fn quit_action_uses_dedicated_channel_and_is_not_dropped_under_backpressure() {
+    let (tx, _rx) = mpsc::channel(1);
+    let (quit_tx, quit_rx) = watch::channel(false);
+    let mut tray = UccTray::new_bounded_with_quit(vec!["Office".to_string()], 0, true, tx, quit_tx);
+
+    // Fill the bounded action channel to capacity so any further try_send() would be dropped.
+    ksni::Tray::activate(&mut tray, 0, 0);
+    ksni::Tray::activate(&mut tray, 0, 0);
+
+    let menu = ksni::Tray::menu(&tray);
+    let quit_item = menu
+        .into_iter()
+        .find_map(|item| match item {
+            MenuItem::Standard(s) if s.label == "Quit" => Some(s),
+            _ => None,
+        })
+        .expect("Quit item must exist in tray menu");
+
+    assert!(!*quit_rx.borrow());
+    (quit_item.activate)(&mut tray);
+    assert!(
+        *quit_rx.borrow(),
+        "Quit must be delivered via dedicated watch channel even when bounded action queue is full"
+    );
 }

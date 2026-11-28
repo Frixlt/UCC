@@ -1,6 +1,7 @@
 #pragma once
 #include <QDateTime>
 #include <QFrame>
+#include <QPointer>
 #include <QVector>
 class QPushButton;
 class QListWidget;
@@ -19,7 +20,8 @@ public:
 private:
   struct Event { QString section, message; QDateTime time; bool unread=true; };
   QVector<Event> m_events;
-  QPushButton *m_bell, *m_read, *m_clear;
+  QPointer<QPushButton> m_bell;
+  QPushButton *m_read, *m_clear;
   QListWidget *m_list;
   QLabel *m_empty;
   void refresh();

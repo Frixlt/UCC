@@ -16,6 +16,7 @@
  */
 
 #include "MainWindow.hpp"
+#include "AsyncRead.hpp"
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -503,8 +504,35 @@ void MainWindow::onCopyKeyboardProfileClicked()
     counter++;
   }
 
+  const QString newId = QUuid::createUuid().toString( QUuid::WithoutBraces );
+  auto finishCopy = [this, newId, currentName, name]( const QString &json ) {
+    if ( m_closing )
+      return;
+    if ( json.isEmpty() )
+    {
+      QMessageBox::warning( this, "Copy Failed", "Failed to copy keyboard profile." );
+      return;
+    }
+    m_profileManager->setKeyboardProfileAsync( newId, name, json, this,
+      [this, newId, currentName, name]( bool ok, const QString & ) {
+        if ( m_closing )
+          return;
+        if ( ok )
+        {
+          int newIdx = m_keyboardProfileCombo->findData( newId );
+          if ( newIdx >= 0 )
+            m_keyboardProfileCombo->setCurrentIndex( newIdx );
+          statusBar()->showMessage( QString("Keyboard profile '%1' copied to '%2'").arg(currentName, name) );
+          updateKeyboardProfileButtonStates();
+        }
+        else
+        {
+          QMessageBox::warning( this, "Copy Failed", "Failed to copy keyboard profile." );
+        }
+      } );
+  };
+
   // Get the profile data: for "Current" (empty ID), read the live keyboard state
-  QString json;
   if ( currentId.isEmpty() )
   {
     if ( m_keyboardVisualizer )
@@ -513,37 +541,32 @@ void MainWindow::onCopyKeyboardProfileClicked()
       if ( m_keyboardBrightnessSlider )
         wrapper["brightness"] = m_keyboardBrightnessSlider->value();
       wrapper["states"] = m_keyboardVisualizer->getJSONState();
-      json = QJsonDocument( wrapper ).toJson( QJsonDocument::Compact );
+      finishCopy( QJsonDocument( wrapper ).toJson( QJsonDocument::Compact ) );
     }
-    else if ( auto states = m_UccdClient->getKeyboardBacklightStates() )
+    else
     {
-      // Wrap with brightness if available
-      QJsonObject wrapper;
-      if ( m_keyboardBrightnessSlider )
-        wrapper["brightness"] = m_keyboardBrightnessSlider->value();
-      QJsonDocument statesDoc = QJsonDocument::fromJson( QString::fromStdString( *states ).toUtf8() );
-      if ( statesDoc.isArray() )
-        wrapper["states"] = statesDoc.array();
-      json = QJsonDocument( wrapper ).toJson( QJsonDocument::Compact );
+      readUccdAsync( this, QStringLiteral( "GetKeyboardBacklightStatesJSON" ), {},
+        [this, finishCopy]( std::optional< QVariant > states ) {
+          if ( m_closing )
+            return;
+          QString json;
+          if ( states )
+          {
+            QJsonObject wrapper;
+            if ( m_keyboardBrightnessSlider )
+              wrapper["brightness"] = m_keyboardBrightnessSlider->value();
+            QJsonDocument statesDoc = QJsonDocument::fromJson( states->toString().toUtf8() );
+            if ( statesDoc.isArray() )
+              wrapper["states"] = statesDoc.array();
+            json = QJsonDocument( wrapper ).toJson( QJsonDocument::Compact );
+          }
+          finishCopy( json );
+        } );
     }
   }
   else
-    json = m_profileManager->getKeyboardProfile( currentId );
-
-  QString newId = QUuid::createUuid().toString( QUuid::WithoutBraces );
-  if ( not json.isEmpty() and m_profileManager->setKeyboardProfile( newId, name, json ) )
   {
-    // setKeyboardProfile emits customKeyboardProfilesChanged which triggers
-    // reloadKeyboardProfiles(), so the combo is already rebuilt. Just select the new item.
-    int newIdx = m_keyboardProfileCombo->findData( newId );
-    if ( newIdx >= 0 )
-      m_keyboardProfileCombo->setCurrentIndex( newIdx );
-    statusBar()->showMessage( QString("Keyboard profile '%1' copied to '%2'").arg(currentName, name) );
-    updateKeyboardProfileButtonStates();
-  }
-  else
-  {
-    QMessageBox::warning( this, "Copy Failed", "Failed to copy keyboard profile." );
+    finishCopy( m_profileManager->getKeyboardProfile( currentId ) );
   }
 }
 
@@ -551,7 +574,6 @@ void MainWindow::onSaveKeyboardProfileClicked()
 {
   QString currentId = m_keyboardProfileCombo->currentData().toString();
   QString currentName = m_keyboardProfileCombo->currentText().trimmed();
-  QString json;
 
   if ( currentName.isEmpty() )
     return;
@@ -560,6 +582,25 @@ void MainWindow::onSaveKeyboardProfileClicked()
   if ( currentId.isEmpty() )
     currentId = QUuid::createUuid().toString( QUuid::WithoutBraces );
 
+  auto finishSave = [this, currentId, currentName]( const QString &json ) {
+    if ( m_closing )
+      return;
+    if ( json.isEmpty() )
+    {
+      QMessageBox::warning( this, "Save Failed", "Unable to get current keyboard state." );
+      return;
+    }
+    m_profileManager->setKeyboardProfileAsync( currentId, currentName, json, this,
+      [this, currentName]( bool ok, const QString & ) {
+        if ( m_closing )
+          return;
+        if ( ok )
+          statusBar()->showMessage( QString("Keyboard profile '%1' saved").arg(currentName) );
+        else
+          QMessageBox::warning( this, "Save Failed", "Failed to save keyboard profile." );
+      } );
+  };
+
   // Get current keyboard state (wrapped with brightness)
   if ( m_keyboardVisualizer )
   {
@@ -567,29 +608,28 @@ void MainWindow::onSaveKeyboardProfileClicked()
     if ( m_keyboardBrightnessSlider )
       wrapper["brightness"] = m_keyboardBrightnessSlider->value();
     wrapper["states"] = m_keyboardVisualizer->getJSONState();
-    json = QJsonDocument( wrapper ).toJson( QJsonDocument::Compact );
+    finishSave( QJsonDocument( wrapper ).toJson( QJsonDocument::Compact ) );
   }
-  else if ( auto states = m_UccdClient->getKeyboardBacklightStates() )
-  {
-    QJsonObject wrapper;
-    if ( m_keyboardBrightnessSlider )
-      wrapper["brightness"] = m_keyboardBrightnessSlider->value();
-    QJsonDocument statesDoc = QJsonDocument::fromJson( QString::fromStdString( *states ).toUtf8() );
-    if ( statesDoc.isArray() )
-      wrapper["states"] = statesDoc.array();
-    json = QJsonDocument( wrapper ).toJson( QJsonDocument::Compact );
-  }
-
-  if ( json.isEmpty() )
-  {
-    QMessageBox::warning( this, "Save Failed", "Unable to get current keyboard state." );
-    return;
-  }
-
-  if ( m_profileManager->setKeyboardProfile( currentId, currentName, json ) )
-    statusBar()->showMessage( QString("Keyboard profile '%1' saved").arg(currentName) );
   else
-    QMessageBox::warning( this, "Save Failed", "Failed to save keyboard profile." );
+  {
+    readUccdAsync( this, QStringLiteral( "GetKeyboardBacklightStatesJSON" ), {},
+      [this, finishSave]( std::optional< QVariant > states ) {
+        if ( m_closing )
+          return;
+        QString json;
+        if ( states )
+        {
+          QJsonObject wrapper;
+          if ( m_keyboardBrightnessSlider )
+            wrapper["brightness"] = m_keyboardBrightnessSlider->value();
+          QJsonDocument statesDoc = QJsonDocument::fromJson( states->toString().toUtf8() );
+          if ( statesDoc.isArray() )
+            wrapper["states"] = statesDoc.array();
+          json = QJsonDocument( wrapper ).toJson( QJsonDocument::Compact );
+        }
+        finishSave( json );
+      } );
+  }
 }
 
 void MainWindow::onRemoveKeyboardProfileClicked()
@@ -636,22 +676,22 @@ void MainWindow::onRemoveKeyboardProfileClicked()
 
   if ( reply == QMessageBox::Yes )
   {
-    // Remove from persistent storage - this emits customKeyboardProfilesChanged
-    // which rebuilds the combo automatically via reloadKeyboardProfiles()
-    if ( not m_profileManager->deleteKeyboardProfile( currentId ) )
-      QMessageBox::warning(this, "Remove Failed", "Failed to remove custom keyboard profile.");
-    else
-    {
-      // Load the newly selected profile (combo was rebuilt with signals blocked,
-      // so the new selection's data hasn't been loaded into the editor yet)
-      QString newId = m_keyboardProfileCombo->currentData().toString();
-      if ( !newId.isEmpty() )
-        onKeyboardProfileChanged( newId );
+    m_profileManager->deleteKeyboardProfileAsync( currentId, this,
+      [this, currentName]( bool ok, const QString & ) {
+        if ( m_closing )
+          return;
+        if ( !ok )
+        {
+          QMessageBox::warning(this, "Remove Failed", "Failed to remove custom keyboard profile.");
+          return;
+        }
+        QString newId = m_keyboardProfileCombo->currentData().toString();
+        if ( !newId.isEmpty() )
+          onKeyboardProfileChanged( newId );
 
-      statusBar()->showMessage( QString("Keyboard profile '%1' removed").arg(currentName) );
-      updateKeyboardProfileButtonStates();
-    }
+        statusBar()->showMessage( QString("Keyboard profile '%1' removed").arg(currentName) );
+        updateKeyboardProfileButtonStates();
+      } );
   }
 }
-
 } // namespace ucc

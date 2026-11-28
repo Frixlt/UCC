@@ -1,60 +1,143 @@
 //! Output formatting helpers for UCC CLI matching C++ baseline.
 
 use serde_json::Value;
+use std::fmt;
+use std::io::{self, Write};
+
+/// Write a single line to an arbitrary writer, treating `BrokenPipe` as a clean stop (`Ok(false)`).
+pub fn write_line_to<W: Write>(out: &mut W, line: &str) -> io::Result<bool> {
+    match writeln!(out, "{line}") {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Write raw bytes to stdout without panicking on `BrokenPipe` (SIGPIPE).
+/// Returns `Err(0)` on `BrokenPipe` so callers can exit cleanly with status 0.
+pub fn write_stdout_bytes(bytes: &[u8]) -> Result<(), i32> {
+    let mut out = io::stdout().lock();
+    match out.write_all(bytes).and_then(|()| out.flush()) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Err(0),
+        Err(e) => {
+            eprintln!("Error writing to stdout: {e}");
+            Err(1)
+        }
+    }
+}
+
+/// Write a string (without trailing newline) to stdout without panicking on `BrokenPipe`.
+pub fn write_stdout_str(s: &str) -> Result<(), i32> {
+    write_stdout_bytes(s.as_bytes())
+}
+
+/// Write a single line to stdout without panicking on `BrokenPipe`.
+pub fn write_stdout_line(line: &str) -> Result<(), i32> {
+    let mut out = io::stdout().lock();
+    match write_line_to(&mut out, line) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(0),
+        Err(e) => {
+            eprintln!("Error writing to stdout: {e}");
+            Err(1)
+        }
+    }
+}
+
+/// Write formatted arguments followed by a newline to stdout without panicking on `BrokenPipe`.
+pub fn write_stdout_fmt(args: fmt::Arguments<'_>) -> Result<(), i32> {
+    let mut out = io::stdout().lock();
+    match writeln!(out, "{args}") {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Err(0),
+        Err(e) => {
+            eprintln!("Error writing to stdout: {e}");
+            Err(1)
+        }
+    }
+}
+
+/// SIGPIPE-safe replacement for `println!` that propagates `Err(0)` on `BrokenPipe`.
+#[macro_export]
+macro_rules! outln {
+    () => {
+        $crate::format::write_stdout_line("")
+    };
+    ($($arg:tt)*) => {
+        $crate::format::write_stdout_fmt(format_args!($($arg)*))
+    };
+}
 
 /// Pretty-print or dump a JSON value or string.
-pub fn print_json(val: &Value) {
+pub fn print_json(val: &Value) -> Result<(), i32> {
     if let Ok(pretty) = serde_json::to_string_pretty(val) {
-        println!("{}", pretty);
+        write_stdout_line(&pretty)
     } else {
-        println!("{}", val);
+        write_stdout_fmt(format_args!("{val}"))
     }
 }
 
 /// Print formatted key-value pair with unit.
-pub fn print_val_opt<T: std::fmt::Display>(label: &str, v: Option<T>, unit: &str) {
+pub fn print_val_opt<T: std::fmt::Display>(
+    label: &str,
+    v: Option<T>,
+    unit: &str,
+) -> Result<(), i32> {
     if let Some(val) = v {
         if unit.is_empty() {
-            println!("  {:<24} {}", label, val);
+            write_stdout_fmt(format_args!("  {:<24} {}", label, val))
         } else {
-            println!("  {:<24} {} {}", label, val, unit);
+            write_stdout_fmt(format_args!("  {:<24} {} {}", label, val, unit))
         }
     } else {
-        println!("  {:<24} n/a", label);
+        write_stdout_fmt(format_args!("  {:<24} n/a", label))
     }
 }
 
 /// Print formatted key-value pair with float and precision.
-pub fn print_val_f64(label: &str, v: Option<f64>, unit: &str) {
+pub fn print_val_f64(label: &str, v: Option<f64>, unit: &str) -> Result<(), i32> {
     if let Some(val) = v {
         if unit.is_empty() {
-            println!("  {:<24} {:.1}", label, val);
+            write_stdout_fmt(format_args!("  {:<24} {:.1}", label, val))
         } else {
-            println!("  {:<24} {:.1} {}", label, val, unit);
+            write_stdout_fmt(format_args!("  {:<24} {:.1} {}", label, val, unit))
         }
     } else {
-        println!("  {:<24} n/a", label);
+        write_stdout_fmt(format_args!("  {:<24} n/a", label))
     }
 }
 
 /// Print formatted boolean yes/no.
-pub fn print_val_bool(label: &str, v: Option<bool>) {
+pub fn print_val_bool(label: &str, v: Option<bool>) -> Result<(), i32> {
     if let Some(val) = v {
-        println!("  {:<24} {}", label, if val { "yes" } else { "no" });
+        write_stdout_fmt(format_args!(
+            "  {:<24} {}",
+            label,
+            if val { "yes" } else { "no" }
+        ))
     } else {
-        println!("  {:<24} n/a", label);
+        write_stdout_fmt(format_args!("  {:<24} n/a", label))
     }
 }
 
 /// Print OK on success, or FAILED to stderr on failure.
 pub fn ok(success: bool) -> Result<(), i32> {
     if success {
-        println!("OK");
-        Ok(())
+        write_stdout_line("OK")
     } else {
         eprintln!("FAILED");
         Err(1)
     }
+}
+
+/// Validate a JSON payload string locally before invoking D-Bus.
+pub fn validate_json_payload(raw: &str) -> Result<(), i32> {
+    if let Err(err) = serde_json::from_str::<Value>(raw) {
+        eprintln!("Error: Invalid JSON payload: {err}");
+        return Err(1);
+    }
+    Ok(())
 }
 
 /// Human-readable TDP label for index.

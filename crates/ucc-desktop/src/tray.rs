@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! StatusNotifierItem (SNI) system tray service for `ucc-rusted`.
 //!
 //! Provides desktop panel integration for KDE Plasma, Hyprland (waybar), GNOME (via AppIndicator),
@@ -7,7 +9,7 @@ use ksni::menu::{RadioGroup, RadioItem, StandardItem};
 use ksni::{MenuItem, ToolTip, Tray, TrayMethods};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayAction {
@@ -28,7 +30,9 @@ impl ActionSender {
     fn send_action(&self, action: TrayAction) {
         match self {
             Self::Unbounded(tx) => {
-                let _ = tx.send(action);
+                if let Err(err) = tx.send(action) {
+                    tracing::warn!("Dropping tray action {:?}: channel closed", err.0);
+                }
             }
             Self::Bounded(tx) => match tx.try_send(action) {
                 Ok(()) => {}
@@ -52,6 +56,7 @@ pub struct UccTray {
     water_cooler_connected: Arc<AtomicBool>,
     daemon_connected: Arc<AtomicBool>,
     action_tx: ActionSender,
+    quit_tx: Option<watch::Sender<bool>>,
 }
 
 impl UccTray {
@@ -65,7 +70,9 @@ impl UccTray {
         Self::with_sender(
             profiles,
             active_profile_idx,
+            true,
             ActionSender::Unbounded(action_tx),
+            None,
         )
     }
 
@@ -77,14 +84,34 @@ impl UccTray {
         Self::with_sender(
             profiles,
             active_profile_idx,
+            true,
             ActionSender::Bounded(action_tx),
+            None,
+        )
+    }
+
+    pub fn new_bounded_with_quit(
+        profiles: Vec<String>,
+        active_profile_idx: usize,
+        daemon_connected: bool,
+        action_tx: mpsc::Sender<TrayAction>,
+        quit_tx: watch::Sender<bool>,
+    ) -> Self {
+        Self::with_sender(
+            profiles,
+            active_profile_idx,
+            daemon_connected,
+            ActionSender::Bounded(action_tx),
+            Some(quit_tx),
         )
     }
 
     fn with_sender(
         profiles: Vec<String>,
         active_profile_idx: usize,
+        daemon_connected: bool,
         action_tx: ActionSender,
+        quit_tx: Option<watch::Sender<bool>>,
     ) -> Self {
         let valid_idx = if !profiles.is_empty() && active_profile_idx < profiles.len() {
             active_profile_idx
@@ -97,9 +124,26 @@ impl UccTray {
             fan_auto: Arc::new(AtomicBool::new(true)),
             water_cooler_enabled: Arc::new(AtomicBool::new(false)),
             water_cooler_connected: Arc::new(AtomicBool::new(false)),
-            daemon_connected: Arc::new(AtomicBool::new(true)),
+            daemon_connected: Arc::new(AtomicBool::new(daemon_connected)),
             action_tx,
+            quit_tx,
         }
+    }
+
+    pub fn with_daemon_connected(self, connected: bool) -> Self {
+        self.set_daemon_connected(connected);
+        self
+    }
+
+    pub fn with_water_cooler_state(self, enabled: bool, connected: bool) -> Self {
+        self.set_water_cooler_enabled(enabled);
+        self.set_water_cooler_connected(connected);
+        self
+    }
+
+    pub fn with_quit_watch(mut self, quit_tx: watch::Sender<bool>) -> Self {
+        self.quit_tx = Some(quit_tx);
+        self
     }
 
     pub fn set_daemon_connected(&self, connected: bool) {
@@ -132,6 +176,10 @@ impl UccTray {
 
     pub fn set_fan_auto(&self, fan_auto: bool) {
         self.fan_auto.store(fan_auto, Ordering::SeqCst);
+    }
+
+    pub fn is_fan_auto(&self) -> bool {
+        self.fan_auto.load(Ordering::SeqCst)
     }
 
     pub fn set_water_cooler_enabled(&self, enabled: bool) {
@@ -216,29 +264,27 @@ impl Tray for UccTray {
         let open_tx = self.action_tx.clone();
         let fan_tx = self.action_tx.clone();
         let wc_tx = self.action_tx.clone();
-        let quit_tx = self.action_tx.clone();
+        let quit_action_tx = self.action_tx.clone();
+        let quit_watch_tx = self.quit_tx.clone();
 
         let wc_label = format!("Water Cooler: {}", self.water_cooler_status_text());
         let fan_auto = self.fan_auto.load(Ordering::SeqCst);
         let daemon_connected = self.daemon_connected.load(Ordering::SeqCst);
 
-        let mut items = vec![MenuItem::Standard(StandardItem {
-            label: "Open Control Center".into(),
-            activate: Box::new(move |_| {
-                open_tx.send_action(TrayAction::OpenGui(ksni::current_xdg_activation_token()));
+        vec![
+            MenuItem::Standard(StandardItem {
+                label: "Open Control Center".into(),
+                activate: Box::new(move |_| {
+                    open_tx.send_action(TrayAction::OpenGui(ksni::current_xdg_activation_token()));
+                }),
+                ..Default::default()
             }),
-            ..Default::default()
-        })];
-
-        if !daemon_connected {
-            items.push(MenuItem::Standard(StandardItem {
+            MenuItem::Standard(StandardItem {
                 label: "Service unavailable (reconnecting...)".into(),
                 enabled: false,
+                visible: !daemon_connected,
                 ..Default::default()
-            }));
-        }
-
-        items.extend([
+            }),
             MenuItem::Separator,
             MenuItem::RadioGroup(RadioGroup {
                 selected: current_profile,
@@ -285,13 +331,15 @@ impl Tray for UccTray {
             MenuItem::Standard(StandardItem {
                 label: "Quit".into(),
                 activate: Box::new(move |_| {
-                    quit_tx.send_action(TrayAction::Quit);
+                    if let Some(ref quit_tx) = quit_watch_tx {
+                        quit_tx.send_replace(true);
+                    } else {
+                        quit_action_tx.send_action(TrayAction::Quit);
+                    }
                 }),
                 ..Default::default()
             }),
-        ]);
-
-        items
+        ]
     }
 }
 
@@ -315,20 +363,50 @@ pub async fn spawn_tray_bounded(
     tray.assume_sni_available(true).spawn().await
 }
 
+/// Spawns the StatusNotifierItem tray with explicit initial state and a dedicated
+/// backpressure-immune quit channel.
+pub async fn spawn_tray_bounded_with_quit(
+    profiles: Vec<String>,
+    active_profile_idx: usize,
+    daemon_connected: bool,
+    wc_enabled: bool,
+    wc_connected: bool,
+    action_tx: mpsc::Sender<TrayAction>,
+    quit_tx: watch::Sender<bool>,
+) -> Result<ksni::Handle<UccTray>, ksni::Error> {
+    let tray = UccTray::new_bounded_with_quit(
+        profiles,
+        active_profile_idx,
+        daemon_connected,
+        action_tx,
+        quit_tx,
+    )
+    .with_water_cooler_state(wc_enabled, wc_connected);
+    tray.assume_sni_available(true).spawn().await
+}
+
 pub async fn update_daemon_connected(handle: &ksni::Handle<UccTray>, connected: bool) {
-    let _ = handle
+    if handle
         .update(move |tray| {
             tray.set_daemon_connected(connected);
         })
-        .await;
+        .await
+        .is_none()
+    {
+        tracing::debug!("Tray handle closed while updating daemon_connected");
+    }
 }
 
 pub async fn update_active_profile(handle: &ksni::Handle<UccTray>, index: usize) {
-    let _ = handle
+    if handle
         .update(move |tray| {
             tray.set_active_profile(index);
         })
-        .await;
+        .await
+        .is_none()
+    {
+        tracing::debug!("Tray handle closed while updating active_profile");
+    }
 }
 
 pub async fn update_profiles(
@@ -336,27 +414,39 @@ pub async fn update_profiles(
     profiles: Vec<String>,
     active_idx: usize,
 ) {
-    let _ = handle
+    if handle
         .update(move |tray| {
             tray.set_profiles(profiles, active_idx);
         })
-        .await;
+        .await
+        .is_none()
+    {
+        tracing::debug!("Tray handle closed while updating profiles");
+    }
 }
 
 pub async fn update_fan_auto(handle: &ksni::Handle<UccTray>, fan_auto: bool) {
-    let _ = handle
+    if handle
         .update(move |tray| {
             tray.set_fan_auto(fan_auto);
         })
-        .await;
+        .await
+        .is_none()
+    {
+        tracing::debug!("Tray handle closed while updating fan_auto");
+    }
 }
 
 pub async fn update_water_cooler_connected(handle: &ksni::Handle<UccTray>, connected: bool) {
-    let _ = handle
+    if handle
         .update(move |tray| {
             tray.set_water_cooler_connected(connected);
         })
-        .await;
+        .await
+        .is_none()
+    {
+        tracing::debug!("Tray handle closed while updating water_cooler_connected");
+    }
 }
 
 pub async fn update_water_cooler_state(
@@ -364,10 +454,14 @@ pub async fn update_water_cooler_state(
     enabled: bool,
     connected: bool,
 ) {
-    let _ = handle
+    if handle
         .update(move |tray| {
             tray.set_water_cooler_enabled(enabled);
             tray.set_water_cooler_connected(connected);
         })
-        .await;
+        .await
+        .is_none()
+    {
+        tracing::debug!("Tray handle closed while updating water_cooler_state");
+    }
 }
