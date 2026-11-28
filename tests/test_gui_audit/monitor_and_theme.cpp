@@ -229,8 +229,8 @@ void GuiAudit::pageEntranceUsesCurrentThemeCanvas() {
           animation->setCurrentTime(time);
           if(!output.isEmpty()) QVERIFY(window.grab().save(output+QString("/%1-page-%2-%3.png").arg(theme).arg(page).arg(time)));
         }
-        animation->resume();QTest::qWait(40);
-        QVERIFY(!overlay->isVisible());
+        animation->resume();
+        QTRY_VERIFY(!overlay->isVisible());
       }
     }
     QVERIFY(stats().value("writes").toArray().isEmpty());

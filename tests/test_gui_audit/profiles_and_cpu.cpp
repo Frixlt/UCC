@@ -43,6 +43,7 @@ void GuiAudit::profileRefreshRateSavesAndChargingLivesOutsideProfiles() {
     QVERIFY(!saved["lid"].toObject()["turnOffKeyboardBacklightOnLidClose"].toBool());
     QVERIFY(saved["lid"].toObject()["turnOffWaterCoolerLedOnLidClose"].toBool());
     QVERIFY(!saved.contains("chargingProfile"));QVERIFY(!saved.contains("chargeType"));
+    QTRY_VERIFY(window.findChild<QPushButton*>("saveProfile")->isEnabled());
     rate->setCurrentIndex(0);window.findChild<QPushButton*>("saveProfile")->click();
     QTRY_VERIFY(!QJsonDocument::fromJson(control("TestLastSavedProfile").toString().toUtf8()).object()["display"].toObject()["useRefRate"].toBool());
 #else
