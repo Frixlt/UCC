@@ -230,13 +230,16 @@ fn hidraw_numeric_index(name: &str) -> u32 {
         .unwrap_or(u32::MAX)
 }
 
+#[cfg(target_os = "linux")]
+type HidrawFileSlot = Arc<Mutex<Option<fs::File>>>;
+
 /// Real Linux `/dev/hidraw*` implementation of [`HidDeviceTransport`].
 #[derive(Debug, Clone)]
 pub struct HidrawDeviceTransport {
     sysfs_hidraw_root: PathBuf,
     dev_root: PathBuf,
     #[cfg(target_os = "linux")]
-    open_files: Arc<Mutex<BTreeMap<String, Arc<Mutex<Option<fs::File>>>>>>,
+    open_files: Arc<Mutex<BTreeMap<String, HidrawFileSlot>>>,
 }
 
 impl Default for HidrawDeviceTransport {

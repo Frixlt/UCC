@@ -1320,13 +1320,12 @@ impl LiveUccdBackend {
             if !self.shutting_down.load(Ordering::SeqCst)
                 && !self.shutdown_wait_expired.load(Ordering::SeqCst)
                 && self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch
-            {
-                if matches!(
+                && matches!(
                     self.reconcile_to_latest_committed(undo),
                     ApplyOutcome::Failed
-                ) {
-                    warn!(profile_id = %profile.id, "reconcile_to_latest_committed failed after CPU error");
-                }
+                )
+            {
+                warn!(profile_id = %profile.id, "reconcile_to_latest_committed failed after CPU error");
             }
             return ApplyOutcome::Failed;
         };

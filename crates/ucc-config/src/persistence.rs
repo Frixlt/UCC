@@ -59,6 +59,7 @@ pub(crate) fn is_root_euid() -> bool {
 /// Clamps file mode from above:
 /// - root (`/etc/ucc`): at most `0o644`
 /// - non-root (user config): at most `0o600`
+///
 /// Never preserves `0o666`, `0o777`, or any execute/special bits.
 #[cfg(unix)]
 pub(crate) fn clamp_file_mode(existing_mode: Option<u32>, is_root: bool) -> u32 {

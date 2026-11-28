@@ -91,8 +91,10 @@ fn regression_profile_cpu_max_temp_c_contract_and_validation() {
 
     // Out-of-range values fail validate().
     for bad_temp in [0u8, 50, 79, 96, 105, 255] {
-        let mut cpu = ProfileCpu::default();
-        cpu.max_temp_c = Some(bad_temp);
+        let cpu = ProfileCpu {
+            max_temp_c: Some(bad_temp),
+            ..ProfileCpu::default()
+        };
         assert!(
             cpu.validate(&[]).is_err(),
             "max_temp_c={bad_temp} outside 80..=95 must be rejected"
@@ -250,9 +252,11 @@ fn regression_cpu_online_cores_limit_and_governor_epp_charset() {
     ));
 
     // Valid governor / epp tokens pass.
-    let mut cpu = ProfileCpu::default();
-    cpu.governor = "powersave".to_string();
-    cpu.energy_performance_preference = "balance_performance".to_string();
+    let mut cpu = ProfileCpu {
+        governor: "powersave".to_string(),
+        energy_performance_preference: "balance_performance".to_string(),
+        ..ProfileCpu::default()
+    };
     assert!(cpu.validate(&[]).is_ok());
     cpu.governor = "sched-util_1".to_string();
     assert!(cpu.validate(&[]).is_ok());
@@ -267,12 +271,16 @@ fn regression_cpu_online_cores_limit_and_governor_epp_charset() {
         "perf;rm -rf",
         too_long.as_str(),
     ] {
-        let mut c1 = ProfileCpu::default();
-        c1.governor = bad.to_string();
+        let c1 = ProfileCpu {
+            governor: bad.to_string(),
+            ..ProfileCpu::default()
+        };
         assert!(c1.validate(&[]).is_err(), "governor '{bad}' must fail");
 
-        let mut c2 = ProfileCpu::default();
-        c2.energy_performance_preference = bad.to_string();
+        let c2 = ProfileCpu {
+            energy_performance_preference: bad.to_string(),
+            ..ProfileCpu::default()
+        };
         assert!(c2.validate(&[]).is_err(), "epp '{bad}' must fail");
     }
 }

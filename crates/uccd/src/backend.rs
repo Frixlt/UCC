@@ -906,12 +906,13 @@ impl LiveUccdBackend {
                 let prev_id = self.lock_mutex(&self.mode_button_custom_max_prev).take();
                 if let Some(prev) = prev_id {
                     let _ = self.set_temp_profile("");
-                    if !prev.is_empty() && self.read_rw(&self.active_profile).id != prev {
-                        if !self.set_active_profile(&prev) {
-                            tracing::warn!(
-                                "0x00B0 toggle_custom_max failed to restore previous profile '{prev}'"
-                            );
-                        }
+                    if !prev.is_empty()
+                        && self.read_rw(&self.active_profile).id != prev
+                        && !self.set_active_profile(&prev)
+                    {
+                        tracing::warn!(
+                            "0x00B0 toggle_custom_max failed to restore previous profile '{prev}'"
+                        );
                     }
                 } else {
                     let current_id = self.read_rw(&self.active_profile).id.clone();

@@ -314,7 +314,7 @@ fn stage_dist_assets(dest: &Path) -> Result<(), Box<dyn std::error::Error>> {
         Err(err) => return Err(err.into()),
     }
     std::os::unix::fs::symlink("uccd-sleep.service", sleep_alias)?;
-    maintenance::install_user_systemd_units(&root, dest).map_err(|e| io::Error::other(e))?;
+    maintenance::install_user_systemd_units(&root, dest).map_err(io::Error::other)?;
     stage_release_metadata(&root, dest)?;
     Ok(())
 }
