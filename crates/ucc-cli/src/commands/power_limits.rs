@@ -2,19 +2,20 @@
 
 use crate::client::{with_rpc_timeout, CliClient};
 use crate::format::*;
+use crate::outln;
 use serde_json::Value;
 
 pub async fn run_power_limits(client: &CliClient, json_mode: bool) -> Result<(), i32> {
     let raw = with_rpc_timeout(client.proxy().odm_power_limits_json())
         .await
-        .map_err(|_| {
-            eprintln!("Error: Could not retrieve ODM power limits");
+        .map_err(|err| {
+            eprintln!("Error: Could not retrieve ODM power limits: {err}");
             1
         })?;
     let val: Value = serde_json::from_str(&raw).unwrap_or(Value::Array(vec![]));
 
     if json_mode {
-        print_json(&val);
+        print_json(&val)?;
         return Ok(());
     }
 
@@ -31,7 +32,7 @@ pub async fn run_power_limits(client: &CliClient, json_mode: bool) -> Result<(),
                         let idx = obj
                             .get("index")
                             .and_then(|i| i.as_u64())
-                            .map(|i| i as usize)
+                            .and_then(|i| usize::try_from(i).ok())
                             .unwrap_or(pos);
                         let min = obj.get("min").and_then(|m| m.as_i64());
                         let max = obj.get("max").and_then(|m| m.as_i64());
@@ -45,17 +46,19 @@ pub async fn run_power_limits(client: &CliClient, json_mode: bool) -> Result<(),
         .unwrap_or_default();
 
     if entries.is_empty() {
-        println!("No ODM power limits available");
+        outln!("No ODM power limits available")?;
         return Ok(());
     }
 
-    println!("ODM Power Limits:");
+    outln!("ODM Power Limits:")?;
     for (idx, current, min, max) in entries {
         match (min, max) {
             (Some(mn), Some(mx)) => {
-                println!("  {:<24} {} W ({}-{} W)", tdp_label(idx), current, mn, mx)
+                outln!("  {:<24} {} W ({}-{} W)", tdp_label(idx), current, mn, mx)?;
             }
-            _ => println!("  {:<24} {} W", tdp_label(idx), current),
+            _ => {
+                outln!("  {:<24} {} W", tdp_label(idx), current)?;
+            }
         }
     }
 

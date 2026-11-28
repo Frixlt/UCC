@@ -2,6 +2,7 @@
 
 use crate::client::{with_rpc_timeout, CliClient};
 use crate::format::*;
+use crate::outln;
 use serde_json::json;
 
 pub async fn run_gpu(client: &CliClient, json_mode: bool) -> Result<(), i32> {
@@ -21,7 +22,7 @@ pub async fn run_gpu(client: &CliClient, json_mode: bool) -> Result<(), i32> {
         .as_ref()
         .and_then(|p| p.get("nvidiaCTGPOffset"))
         .and_then(|v| v.as_i64())
-        .map(|n| n as i32);
+        .and_then(|n| i32::try_from(n).ok());
 
     if json_mode {
         let out = json!({
@@ -44,29 +45,29 @@ pub async fn run_gpu(client: &CliClient, json_mode: bool) -> Result<(), i32> {
                 "power": igpu.power,
             }
         });
-        print_json(&out);
+        print_json(&out)?;
         return Ok(());
     }
 
-    println!("=== GPU (dGPU) ===");
-    println!();
-    print_val_opt("Temperature:", gpu.temperature, "°C");
-    print_val_opt("Frequency:", gpu.frequency, "MHz");
-    print_val_f64("Power:", gpu.power, "W");
-    print_val_opt("Fan speed:", gpu.fan_percent, "%");
-    print_val_opt("Fan RPM:", gpu.fan_rpm, "RPM");
+    outln!("=== GPU (dGPU) ===")?;
+    outln!()?;
+    print_val_opt("Temperature:", gpu.temperature, "°C")?;
+    print_val_opt("Frequency:", gpu.frequency, "MHz")?;
+    print_val_f64("Power:", gpu.power, "W")?;
+    print_val_opt("Fan speed:", gpu.fan_percent, "%")?;
+    print_val_opt("Fan RPM:", gpu.fan_rpm, "RPM")?;
 
-    println!("\n--- NVIDIA Power Control ---");
-    print_val_bool("cTGP available:", ctgp_avail);
-    print_val_opt("Max power limit:", ctgp_max, "W");
-    print_val_opt("Default power limit:", ctgp_def, "W");
-    print_val_opt("cTGP offset:", ctgp_off, "W");
+    outln!("\n--- NVIDIA Power Control ---")?;
+    print_val_bool("cTGP available:", ctgp_avail)?;
+    print_val_opt("Max power limit:", ctgp_max, "W")?;
+    print_val_opt("Default power limit:", ctgp_def, "W")?;
+    print_val_opt("cTGP offset:", ctgp_off, "W")?;
 
-    println!("\n=== iGPU ===");
-    println!();
-    print_val_opt("Temperature:", igpu.temperature, "°C");
-    print_val_opt("Frequency:", igpu.frequency, "MHz");
-    print_val_f64("Power:", igpu.power, "W");
+    outln!("\n=== iGPU ===")?;
+    outln!()?;
+    print_val_opt("Temperature:", igpu.temperature, "°C")?;
+    print_val_opt("Frequency:", igpu.frequency, "MHz")?;
+    print_val_f64("Power:", igpu.power, "W")?;
 
     Ok(())
 }

@@ -3,6 +3,7 @@
 use crate::cli::ChargingAction;
 use crate::client::CliClient;
 use crate::format::*;
+use crate::outln;
 use serde_json::{json, Value};
 
 pub async fn run_charging(
@@ -12,15 +13,18 @@ pub async fn run_charging(
 ) -> Result<(), i32> {
     match action {
         ChargingAction::Status => {
-            let ch = client.get_charging_metrics().await;
             let profiles_avail_raw =
                 crate::client::with_rpc_timeout(client.proxy().get_charging_profiles_available())
                     .await
-                    .unwrap_or_else(|_| "[]".to_string());
+                    .map_err(|err| {
+                        eprintln!("Error: Could not retrieve charging profiles: {err}");
+                        1
+                    })?;
             let priorities_avail_raw =
                 crate::client::with_rpc_timeout(client.proxy().get_charging_priorities_available())
                     .await
                     .unwrap_or_else(|_| "[]".to_string());
+            let ch = client.get_charging_metrics().await;
 
             let profiles_list = parse_json_array_to_list(&profiles_avail_raw);
             let priorities_list = parse_json_array_to_list(&priorities_avail_raw);
@@ -36,37 +40,37 @@ pub async fn run_charging(
                     "availableProfiles": serde_json::from_str::<Value>(&profiles_avail_raw).unwrap_or(Value::Array(vec![])),
                     "availablePriorities": serde_json::from_str::<Value>(&priorities_avail_raw).unwrap_or(Value::Array(vec![])),
                 });
-                print_json(&out);
+                print_json(&out)?;
                 return Ok(());
             }
 
             if profiles_list.is_empty() {
-                println!("Charging control: not available on this hardware");
+                outln!("Charging control: not available on this hardware")?;
                 return Ok(());
             }
 
-            println!("=== Charging ===");
+            outln!("=== Charging ===")?;
             if let Some(ref p) = ch.profile {
-                println!("  {:<24} {}", "Charging profile:", p);
+                outln!("  {:<24} {}", "Charging profile:", p)?;
             }
-            println!("  {:<24} {}", "Available profiles:", profiles_list);
+            outln!("  {:<24} {}", "Available profiles:", profiles_list)?;
 
             if let Some(ref pr) = ch.priority {
-                println!("  {:<24} {}", "Charging priority:", pr);
+                outln!("  {:<24} {}", "Charging priority:", pr)?;
             }
             if !priorities_list.is_empty() {
-                println!("  {:<24} {}", "Available priorities:", priorities_list);
+                outln!("  {:<24} {}", "Available priorities:", priorities_list)?;
             }
 
             if let Some(ref t) = ch.charge_type {
-                println!("  {:<24} {}", "Charge type:", t);
+                outln!("  {:<24} {}", "Charge type:", t)?;
             }
 
             if let Some(s) = ch.start_threshold {
-                println!("  {:<24} {} %", "Charge start thr.:", s);
+                outln!("  {:<24} {} %", "Charge start thr.:", s)?;
             }
             if let Some(e) = ch.end_threshold {
-                println!("  {:<24} {} %", "Charge end thr.:", e);
+                outln!("  {:<24} {} %", "Charge end thr.:", e)?;
             }
 
             Ok(())
@@ -182,7 +186,7 @@ pub async fn run_charging(
                     return Err(1);
                 }
             }
-            println!("OK");
+            outln!("OK")?;
             Ok(())
         }
     }

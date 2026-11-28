@@ -1,8 +1,102 @@
 //! CLI definition with clap, subcommands, aliases, completions, and manpages.
 
-use clap::{Args, CommandFactory, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
+use std::fmt;
 use std::io::Write;
+
+/// Validate a JSON argument locally before attempting a D-Bus call.
+pub fn parse_valid_json(raw: &str) -> Result<String, String> {
+    serde_json::from_str::<serde_json::Value>(raw)
+        .map(|_| raw.to_string())
+        .map_err(|e| format!("invalid JSON: {e}"))
+}
+
+/// Validate water cooler pump voltage code (0=11V High, 2=7V Low, 3=8V Med, 4=Off; 1=12V rejected).
+pub fn parse_pump_code(raw: &str) -> Result<i32, String> {
+    let code: i32 = raw
+        .parse()
+        .map_err(|e| format!("invalid pump voltage code '{raw}': {e}"))?;
+    if matches!(code, 0 | 2 | 3 | 4) {
+        Ok(code)
+    } else {
+        Err(format!(
+            "invalid pump voltage code {code} (allowed: 0=11V High, 2=7V Low, 3=8V Med, 4=Off; 1=12V rejected)"
+        ))
+    }
+}
+
+/// Power state keys accepted by `statemap set`.
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerStateArg {
+    #[value(name = "power_ac")]
+    PowerAc,
+    #[value(name = "power_bat")]
+    PowerBat,
+    #[value(name = "power_wc")]
+    PowerWc,
+    #[value(name = "power_type_c")]
+    PowerTypeC,
+}
+
+impl PowerStateArg {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PowerAc => "power_ac",
+            Self::PowerBat => "power_bat",
+            Self::PowerWc => "power_wc",
+            Self::PowerTypeC => "power_type_c",
+        }
+    }
+}
+
+impl fmt::Display for PowerStateArg {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl PartialEq<&str> for PowerStateArg {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+/// Manual power modes accepted by `power mode`.
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerModeArg {
+    #[value(name = "auto")]
+    Auto,
+    #[value(name = "ac")]
+    Ac,
+    #[value(name = "type_c", alias = "type-c")]
+    TypeC,
+    #[value(name = "bat")]
+    Bat,
+}
+
+impl PowerModeArg {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Ac => "ac",
+            Self::TypeC => "type_c",
+            Self::Bat => "bat",
+        }
+    }
+}
+
+impl fmt::Display for PowerModeArg {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl PartialEq<&str> for PowerModeArg {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -143,11 +237,21 @@ pub enum Commands {
 #[derive(Args, Debug, Clone)]
 pub struct MonitorArgs {
     /// Number of iterations to sample (0 = infinite)
-    #[arg(short = 'n', long = "count", default_value_t = 0)]
+    #[arg(
+        short = 'n',
+        long = "count",
+        default_value_t = 0,
+        value_parser = clap::value_parser!(i32).range(0..)
+    )]
     pub count: i32,
 
-    /// Polling interval in seconds
-    #[arg(short = 'i', long = "interval", default_value_t = 2)]
+    /// Polling interval in seconds (>= 1)
+    #[arg(
+        short = 'i',
+        long = "interval",
+        default_value_t = 2,
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
     pub interval: u64,
 }
 
@@ -182,6 +286,7 @@ pub enum ProfileAction {
     /// Apply profile from JSON string
     Apply {
         /// Profile JSON string
+        #[arg(value_parser = parse_valid_json)]
         json: String,
     },
 
@@ -189,6 +294,7 @@ pub enum ProfileAction {
     #[command(visible_alias = "create")]
     Save {
         /// Profile JSON string
+        #[arg(value_parser = parse_valid_json)]
         json: String,
     },
 
@@ -206,10 +312,11 @@ pub enum StatemapAction {
     #[command(visible_alias = "show")]
     Get,
 
-    /// Bind profile to power state (e.g. power_ac, power_bat, power_wc, power_type_c)
+    /// Bind profile to power state (power_ac, power_bat, power_wc, power_type_c)
     Set {
         /// Power state name
-        state: String,
+        #[arg(value_enum)]
+        state: PowerStateArg,
         /// Profile ID
         profile_id: String,
     },
@@ -238,6 +345,7 @@ pub enum FanAction {
     /// Apply fan curve tables from JSON
     Apply {
         /// Fan profiles JSON
+        #[arg(value_parser = parse_valid_json)]
         json: String,
     },
 
@@ -258,18 +366,23 @@ pub enum KeyboardAction {
     /// Apply keyboard backlight configuration JSON
     Set {
         /// Backlight JSON string
+        #[arg(value_parser = parse_valid_json)]
         json: String,
     },
 
     /// Set solid RGB color and optional brightness across all zones
     Color {
         /// Red channel (0-255)
+        #[arg(value_parser = clap::value_parser!(i32).range(0..=255))]
         r: i32,
         /// Green channel (0-255)
+        #[arg(value_parser = clap::value_parser!(i32).range(0..=255))]
         g: i32,
         /// Blue channel (0-255)
+        #[arg(value_parser = clap::value_parser!(i32).range(0..=255))]
         b: i32,
         /// Optional zone brightness (0-255, default 128)
+        #[arg(value_parser = clap::value_parser!(i32).range(0..=255))]
         brightness: Option<i32>,
     },
 
@@ -301,24 +414,30 @@ pub enum CoolerAction {
     /// Set water cooler fan speed percentage (0-100)
     Fan {
         /// Duty cycle percent (0-100)
+        #[arg(value_parser = clap::value_parser!(i32).range(0..=100))]
         percent: i32,
     },
 
     /// Set water cooler pump voltage/level code (0=11V High, 2=7V Low, 3=8V Med, 4=Off; 1=12V rejected)
     Pump {
         /// Voltage/speed code (0=11V High, 2=7V Low, 3=8V Med, 4=Off)
+        #[arg(value_parser = parse_pump_code)]
         code: i32,
     },
 
     /// Set water cooler LED RGB and mode
     Led {
         /// Red (0-255)
+        #[arg(value_parser = clap::value_parser!(i32).range(0..=255))]
         r: i32,
         /// Green (0-255)
+        #[arg(value_parser = clap::value_parser!(i32).range(0..=255))]
         g: i32,
         /// Blue (0-255)
+        #[arg(value_parser = clap::value_parser!(i32).range(0..=255))]
         b: i32,
         /// Mode (0=static, 1=breathing, etc.)
+        #[arg(value_parser = clap::value_parser!(i32).range(0..=255))]
         mode: i32,
     },
 
@@ -349,9 +468,11 @@ pub enum ChargingAction {
     /// Set battery charge start and end thresholds (percent)
     #[command(visible_alias = "set_thresholds")]
     SetThresholds {
-        /// Start charging threshold %
+        /// Start charging threshold % (0-100)
+        #[arg(value_parser = clap::value_parser!(i32).range(0..=100))]
         start: i32,
-        /// End / stop charging threshold %
+        /// End / stop charging threshold % (0-100)
+        #[arg(value_parser = clap::value_parser!(i32).range(0..=100))]
         end: i32,
     },
 }
@@ -376,8 +497,10 @@ pub enum CpuAction {
     /// Set CPU minimum and maximum frequency limits (MHz)
     Frequency {
         /// Min frequency in MHz
+        #[arg(value_parser = clap::value_parser!(i32).range(0..))]
         min: i32,
         /// Max frequency in MHz
+        #[arg(value_parser = clap::value_parser!(i32).range(0..))]
         max: i32,
     },
 }
@@ -390,6 +513,7 @@ pub enum BrightnessAction {
     /// Set display brightness percentage (0-100)
     Set {
         /// Brightness value (0-100)
+        #[arg(value_parser = clap::value_parser!(i32).range(0..=100))]
         value: i32,
     },
 }
@@ -417,6 +541,7 @@ pub enum LightbarAction {
     /// Set lightbar settings from JSON string
     Set {
         /// Settings JSON string
+        #[arg(value_parser = parse_valid_json)]
         json: String,
     },
 
@@ -441,6 +566,7 @@ pub enum DevicesAction {
     /// Set power device settings from JSON
     Set {
         /// Device settings JSON
+        #[arg(value_parser = parse_valid_json)]
         json: String,
     },
 }
@@ -453,7 +579,8 @@ pub enum PowerAction {
     /// Set manual power mode (auto, ac, type_c, bat)
     Mode {
         /// Mode name
-        mode: String,
+        #[arg(value_enum)]
+        mode: PowerModeArg,
     },
 }
 

@@ -3,6 +3,7 @@
 use crate::cli::CpuAction;
 use crate::client::{with_rpc_timeout, CliClient};
 use crate::format::*;
+use crate::outln;
 use serde_json::{json, Value};
 
 pub async fn run_cpu(
@@ -32,11 +33,11 @@ pub async fn run_cpu(
             let min_mhz = limits_val
                 .get("min")
                 .and_then(|v| v.as_i64())
-                .map(|k| (k / 1000) as i32);
+                .and_then(|k| i32::try_from(k / 1000).ok());
             let max_mhz = limits_val
                 .get("max")
                 .and_then(|v| v.as_i64())
-                .map(|k| (k / 1000) as i32);
+                .and_then(|k| i32::try_from(k / 1000).ok());
 
             if json_mode {
                 let out = json!({
@@ -49,35 +50,35 @@ pub async fn run_cpu(
                     "minFrequencyMHz": min_mhz,
                     "maxFrequencyMHz": max_mhz,
                 });
-                print_json(&out);
+                print_json(&out)?;
                 return Ok(());
             }
 
-            println!("=== CPU Info ===");
-            print_val_opt("Core count:", cores, "");
-            print_val_opt("Temperature:", cpu.temperature, "°C");
-            print_val_opt("Frequency:", cpu.frequency, "MHz");
-            print_val_f64("Power:", cpu.power, "W");
+            outln!("=== CPU Info ===")?;
+            print_val_opt("Core count:", cores, "")?;
+            print_val_opt("Temperature:", cpu.temperature, "°C")?;
+            print_val_opt("Frequency:", cpu.frequency, "MHz")?;
+            print_val_f64("Power:", cpu.power, "W")?;
 
             if let Some(arr) = govs_val.as_array() {
                 let items: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
                 if !items.is_empty() {
-                    println!("  {:<24} {}", "Available governors:", items.join(", "));
+                    outln!("  {:<24} {}", "Available governors:", items.join(", "))?;
                 }
             }
 
             if let Some(arr) = epps_val.as_array() {
                 let items: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
                 if !items.is_empty() {
-                    println!("  {:<24} {}", "Available EPPs:", items.join(", "));
+                    outln!("  {:<24} {}", "Available EPPs:", items.join(", "))?;
                 }
             }
 
             if let Some(min) = min_mhz {
-                println!("  {:<24} {} MHz", "Min frequency:", min);
+                outln!("  {:<24} {} MHz", "Min frequency:", min)?;
             }
             if let Some(max) = max_mhz {
-                println!("  {:<24} {} MHz", "Max frequency:", max);
+                outln!("  {:<24} {} MHz", "Max frequency:", max)?;
             }
 
             Ok(())
@@ -89,13 +90,16 @@ pub async fn run_cpu(
             } else {
                 let govs_raw = with_rpc_timeout(client.proxy().get_available_governors())
                     .await
-                    .map_err(|_| 1)?;
+                    .map_err(|err| {
+                        eprintln!("Error: Could not retrieve available CPU governors: {err}");
+                        1
+                    })?;
                 let val: Value = serde_json::from_str(&govs_raw).unwrap_or(Value::Array(vec![]));
                 if json_mode {
-                    print_json(&val);
+                    print_json(&val)?;
                 } else if let Some(arr) = val.as_array() {
                     let items: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
-                    println!("{}", items.join(", "));
+                    outln!("{}", items.join(", "))?;
                 }
                 Ok(())
             }
@@ -107,13 +111,16 @@ pub async fn run_cpu(
             } else {
                 let epps_raw = with_rpc_timeout(client.proxy().get_available_epps())
                     .await
-                    .map_err(|_| 1)?;
+                    .map_err(|err| {
+                        eprintln!("Error: Could not retrieve available CPU EPPs: {err}");
+                        1
+                    })?;
                 let val: Value = serde_json::from_str(&epps_raw).unwrap_or(Value::Array(vec![]));
                 if json_mode {
-                    print_json(&val);
+                    print_json(&val)?;
                 } else if let Some(arr) = val.as_array() {
                     let items: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
-                    println!("{}", items.join(", "));
+                    outln!("{}", items.join(", "))?;
                 }
                 Ok(())
             }

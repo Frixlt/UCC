@@ -101,14 +101,28 @@ pub struct ChargingMetrics {
     pub end_threshold: Option<i32>,
 }
 
-fn json_number_as_i32(val: &Value) -> Option<i32> {
+/// Convert a finite `f64` to `i32` without overflow or silent saturation.
+pub fn f64_to_i32(f: f64) -> Option<i32> {
+    if !f.is_finite() {
+        return None;
+    }
+    let rounded = f.round();
+    if rounded < f64::from(i32::MIN) || rounded > f64::from(i32::MAX) {
+        return None;
+    }
+    i32::try_from(rounded as i64).ok()
+}
+
+/// Compute `(a + b) / 2` without `i32` addition overflow.
+pub fn checked_avg_i32(a: i32, b: i32) -> Option<i32> {
+    let sum = i64::from(a) + i64::from(b);
+    i32::try_from(sum / 2).ok()
+}
+
+pub fn json_number_as_i32(val: &Value) -> Option<i32> {
     val.as_i64()
         .and_then(|n| i32::try_from(n).ok())
-        .or_else(|| {
-            val.as_f64()
-                .filter(|f| f.is_finite())
-                .map(|f| f.round() as i32)
-        })
+        .or_else(|| val.as_f64().and_then(f64_to_i32))
 }
 
 fn value_to_i64(v: &zbus::zvariant::Value<'_>) -> Option<i64> {
@@ -159,14 +173,12 @@ fn fan_map_entry_is_stale(map: &HashMap<String, zbus::zvariant::OwnedValue>, fie
     false
 }
 
-fn extract_variant_i32(v: &zbus::zvariant::OwnedValue) -> Option<i32> {
+pub fn extract_variant_i32(v: &zbus::zvariant::OwnedValue) -> Option<i32> {
     if let Ok(val) = v.downcast_ref::<i32>() {
         return Some(val);
     }
     if let Ok(val) = v.downcast_ref::<f64>() {
-        if val.is_finite() {
-            return Some(val.round() as i32);
-        }
+        return f64_to_i32(val);
     }
     if let Ok(val) = v.downcast_ref::<u32>() {
         return i32::try_from(val).ok();
@@ -178,13 +190,13 @@ fn extract_variant_i32(v: &zbus::zvariant::OwnedValue) -> Option<i32> {
         return i32::try_from(val).ok();
     }
     if let Ok(val) = v.downcast_ref::<u8>() {
-        return Some(val as i32);
+        return Some(i32::from(val));
     }
     if let Ok(val) = v.downcast_ref::<i16>() {
-        return Some(val as i32);
+        return Some(i32::from(val));
     }
     if let Ok(val) = v.downcast_ref::<u16>() {
-        return Some(val as i32);
+        return Some(i32::from(val));
     }
     if let Ok(map) =
         <std::collections::HashMap<String, zbus::zvariant::OwnedValue>>::try_from(v.clone())
@@ -206,7 +218,7 @@ fn extract_variant_i32(v: &zbus::zvariant::OwnedValue) -> Option<i32> {
                         return Some(i);
                     }
                     if let Ok(u) = u32::try_from(val) {
-                        return Some(u as i32);
+                        return i32::try_from(u).ok();
                     }
                     if let Ok(ov) = zbus::zvariant::OwnedValue::try_from(val) {
                         return extract_variant_i32(&ov);
@@ -241,16 +253,16 @@ impl CliClient {
         let conn = if use_session {
             match Connection::session().await {
                 Ok(c) => c,
-                Err(_) => {
-                    eprintln!("{}", DAEMON_CONNECT_ERR);
+                Err(err) => {
+                    eprintln!("{DAEMON_CONNECT_ERR}\nDetails: {err}");
                     return Err(2);
                 }
             }
         } else {
             match Connection::system().await {
                 Ok(c) => c,
-                Err(_) => {
-                    eprintln!("{}", DAEMON_CONNECT_ERR);
+                Err(err) => {
+                    eprintln!("{DAEMON_CONNECT_ERR}\nDetails: {err}");
                     return Err(2);
                 }
             }
@@ -278,17 +290,26 @@ impl CliClient {
 
         let proxy = match UccdProxy::builder(&conn)
             .destination(service_name)
-            .map_err(|_| 2)?
+            .map_err(|err| {
+                eprintln!("Error: Invalid D-Bus service name: {err}");
+                2
+            })?
             .path(DBUS_PATH)
-            .map_err(|_| 2)?
+            .map_err(|err| {
+                eprintln!("Error: Invalid D-Bus object path: {err}");
+                2
+            })?
             .interface(DBUS_INTERFACE)
-            .map_err(|_| 2)?
+            .map_err(|err| {
+                eprintln!("Error: Invalid D-Bus interface name: {err}");
+                2
+            })?
             .build()
             .await
         {
             Ok(p) => p,
-            Err(_) => {
-                eprintln!("{}", DAEMON_CONNECT_ERR);
+            Err(err) => {
+                eprintln!("{DAEMON_CONNECT_ERR}\nDetails: {err}");
                 return Err(2);
             }
         };
@@ -362,7 +383,7 @@ impl CliClient {
                 if let Some(spd) = raw_fan.get("speed").and_then(extract_variant_i32) {
                     if spd >= 0 {
                         m.fan_percent = Some(spd);
-                        m.fan_rpm = Some(spd * 60);
+                        m.fan_rpm = spd.checked_mul(60);
                     }
                 }
             }
@@ -446,24 +467,25 @@ impl CliClient {
 
         match (gpu1_spd, gpu2_spd) {
             (Some(s1), Some(s2)) if s1 >= 0 && s2 >= 0 => {
-                let avg = (s1 + s2) / 2;
-                m.fan_percent = Some(avg);
-                m.fan_rpm = Some(avg * 60);
+                if let Some(avg) = checked_avg_i32(s1, s2) {
+                    m.fan_percent = Some(avg);
+                    m.fan_rpm = avg.checked_mul(60);
+                }
             }
             (Some(s1), _) if s1 >= 0 => {
                 m.fan_percent = Some(s1);
-                m.fan_rpm = Some(s1 * 60);
+                m.fan_rpm = s1.checked_mul(60);
             }
             (_, Some(s2)) if s2 >= 0 => {
                 m.fan_percent = Some(s2);
-                m.fan_rpm = Some(s2 * 60);
+                m.fan_rpm = s2.checked_mul(60);
             }
             _ => {}
         }
 
         match (gpu1_rpm, gpu2_rpm) {
             (Some(r1), Some(r2)) if r1 >= 0 && r2 >= 0 => {
-                m.fan_rpm = Some((r1 + r2) / 2);
+                m.fan_rpm = checked_avg_i32(r1, r2);
             }
             (Some(r1), _) if r1 >= 0 => {
                 m.fan_rpm = Some(r1);
@@ -517,13 +539,16 @@ impl CliClient {
         }
     }
 
-    pub async fn get_water_cooler_metrics(&self) -> WaterCoolerMetrics {
-        let supported = with_rpc_timeout(self.proxy.get_water_cooler_supported())
-            .await
-            .unwrap_or(false);
-        let connected = with_rpc_timeout(self.proxy.get_water_cooler_connected())
-            .await
-            .unwrap_or(false);
+    /// Query water cooler metrics, propagating D-Bus RPC errors instead of treating them as unsupported.
+    pub async fn try_get_water_cooler_metrics(&self) -> zbus::Result<WaterCoolerMetrics> {
+        let supported = with_rpc_timeout(self.proxy.get_water_cooler_supported()).await?;
+        if !supported {
+            return Ok(WaterCoolerMetrics {
+                supported: false,
+                ..Default::default()
+            });
+        }
+        let connected = with_rpc_timeout(self.proxy.get_water_cooler_connected()).await?;
         let enabled = with_rpc_timeout(self.proxy.is_water_cooler_enabled())
             .await
             .ok();
@@ -534,7 +559,7 @@ impl CliClient {
             .await
             .ok();
 
-        WaterCoolerMetrics {
+        Ok(WaterCoolerMetrics {
             supported,
             connected,
             enabled,
@@ -548,7 +573,13 @@ impl CliClient {
             } else {
                 None
             },
-        }
+        })
+    }
+
+    pub async fn get_water_cooler_metrics(&self) -> WaterCoolerMetrics {
+        self.try_get_water_cooler_metrics()
+            .await
+            .unwrap_or_default()
     }
 
     pub async fn get_charging_metrics(&self) -> ChargingMetrics {
@@ -766,6 +797,13 @@ mod tests {
         assert_eq!(json_number_as_i32(&serde_json::json!(950.4)), Some(950));
         assert_eq!(json_number_as_i32(&serde_json::json!(-1.0)), Some(-1));
         assert_eq!(json_number_as_i32(&serde_json::json!("bad")), None);
+        // Overflowing float / i64 must return None instead of saturating/truncating
+        assert_eq!(json_number_as_i32(&serde_json::json!(1e20)), None);
+        assert_eq!(json_number_as_i32(&serde_json::json!(-1e20)), None);
+        assert_eq!(
+            json_number_as_i32(&serde_json::json!(i64::from(i32::MAX) + 1)),
+            None
+        );
     }
 
     #[test]
@@ -778,5 +816,22 @@ mod tests {
         inner.insert("data".to_string(), OwnedValue::from(42i32));
         let nested = OwnedValue::try_from(Value::from(inner)).unwrap();
         assert_eq!(extract_variant_i32(&nested), Some(42));
+
+        // Out-of-range u32 inside dict must return None rather than wrapping negative
+        let mut overflow_dict = std::collections::HashMap::<String, OwnedValue>::new();
+        overflow_dict.insert("data".to_string(), OwnedValue::from(u32::MAX));
+        let overflow_val = OwnedValue::try_from(Value::from(overflow_dict)).unwrap();
+        assert_eq!(extract_variant_i32(&overflow_val), None);
+
+        // Out-of-range f64 must return None
+        let big_f64 = OwnedValue::from(1e20_f64);
+        assert_eq!(extract_variant_i32(&big_f64), None);
+    }
+
+    #[test]
+    fn test_checked_avg_i32_no_overflow() {
+        assert_eq!(checked_avg_i32(i32::MAX, i32::MAX), Some(i32::MAX));
+        assert_eq!(checked_avg_i32(i32::MIN, i32::MIN), Some(i32::MIN));
+        assert_eq!(checked_avg_i32(40, 80), Some(60));
     }
 }

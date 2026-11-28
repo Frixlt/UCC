@@ -3,6 +3,7 @@
 use crate::cli::ProfileAction;
 use crate::client::{with_rpc_timeout, with_write_rpc_timeout, CliClient};
 use crate::format::*;
+use crate::outln;
 use serde_json::Value;
 
 pub async fn run_profile(
@@ -20,8 +21,10 @@ pub async fn run_profile(
                 client.get_active_profile_json(),
             );
 
-            if defaults_res.is_err() && customs_res.is_err() && all_res.is_err() {
-                eprintln!("Error: Could not retrieve profiles");
+            if let (Err(e_def), Err(e_cust), Err(e_all)) = (&defaults_res, &customs_res, &all_res) {
+                eprintln!(
+                    "Error: Could not retrieve profiles (defaults: {e_def}; custom: {e_cust}; all: {e_all})"
+                );
                 return Err(1);
             }
 
@@ -78,11 +81,11 @@ pub async fn run_profile(
                     "custom": customs_val,
                     "active": active,
                 });
-                print_json(&out);
+                print_json(&out)?;
                 return Ok(());
             }
 
-            println!("Built-in profiles:");
+            outln!("Built-in profiles:")?;
             for v in &defaults_arr {
                 let id = v.get("id").and_then(|s| s.as_str()).unwrap_or("");
                 let name = v.get("name").and_then(|s| s.as_str()).unwrap_or("");
@@ -93,11 +96,11 @@ pub async fn run_profile(
                     .map(|s| s.as_slice())
                     .unwrap_or(&[]);
                 let tag = assignment_tag(states);
-                println!("  {:<36}  {}{}", id, name, tag);
+                outln!("  {:<36}  {}{}", id, name, tag)?;
             }
 
             if !customs_arr.is_empty() {
-                println!("\nCustom profiles:");
+                outln!("\nCustom profiles:")?;
                 for v in &customs_arr {
                     let id = v.get("id").and_then(|s| s.as_str()).unwrap_or("");
                     let name = v.get("name").and_then(|s| s.as_str()).unwrap_or("");
@@ -108,12 +111,12 @@ pub async fn run_profile(
                         .map(|s| s.as_slice())
                         .unwrap_or(&[]);
                     let tag = assignment_tag(states);
-                    println!("  {:<36}  {}{}", id, name, tag);
+                    outln!("  {:<36}  {}{}", id, name, tag)?;
                 }
             }
 
             if let Some(ref act) = active {
-                println!("\nActive: {} ({})", profile_name(act), profile_id(act));
+                outln!("\nActive: {} ({})", profile_name(act), profile_id(act))?;
             }
 
             Ok(())
@@ -153,9 +156,9 @@ pub async fn run_profile(
             };
 
             if json_mode {
-                print_json(&prof);
+                print_json(&prof)?;
             } else {
-                print_profile_summary(&prof, true);
+                print_profile_summary(&prof, true)?;
             }
             Ok(())
         }
@@ -168,60 +171,68 @@ pub async fn run_profile(
         ProfileAction::Defaults => {
             let def_raw = with_rpc_timeout(client.proxy().get_default_profiles_json())
                 .await
-                .map_err(|_| 1)?;
+                .map_err(|err| {
+                    eprintln!("Error: Could not retrieve default profiles: {err}");
+                    1
+                })?;
             let val: Value = serde_json::from_str(&def_raw).unwrap_or(Value::Array(vec![]));
             if json_mode {
-                print_json(&val);
+                print_json(&val)?;
             } else if let Some(arr) = val.as_array() {
-                println!("Built-in profiles ({}):", arr.len());
+                outln!("Built-in profiles ({}):", arr.len())?;
                 for (i, p) in arr.iter().enumerate() {
                     if i > 0 {
-                        println!();
+                        outln!()?;
                     }
-                    print_profile_summary(p, false);
+                    print_profile_summary(p, false)?;
                     if i + 1 < arr.len() {
-                        println!("  ────────────────────────────");
+                        outln!("  ────────────────────────────")?;
                     }
                 }
             } else {
-                println!("{}", def_raw);
+                outln!("{}", def_raw)?;
             }
             Ok(())
         }
         ProfileAction::Customs => {
             let cust_raw = with_rpc_timeout(client.proxy().get_custom_profiles_json())
                 .await
-                .map_err(|_| 1)?;
+                .map_err(|err| {
+                    eprintln!("Error: Could not retrieve custom profiles: {err}");
+                    1
+                })?;
             let val: Value = serde_json::from_str(&cust_raw).unwrap_or(Value::Array(vec![]));
             if json_mode {
-                print_json(&val);
+                print_json(&val)?;
             } else if let Some(arr) = val.as_array() {
                 if arr.is_empty() {
-                    println!("No custom profiles.");
+                    outln!("No custom profiles.")?;
                 } else {
-                    println!("Custom profiles ({}):", arr.len());
+                    outln!("Custom profiles ({}):", arr.len())?;
                     for (i, p) in arr.iter().enumerate() {
                         if i > 0 {
-                            println!();
+                            outln!()?;
                         }
-                        print_profile_summary(p, false);
+                        print_profile_summary(p, false)?;
                         if i + 1 < arr.len() {
-                            println!("  ────────────────────────────");
+                            outln!("  ────────────────────────────")?;
                         }
                     }
                 }
             } else {
-                println!("{}", cust_raw);
+                outln!("{}", cust_raw)?;
             }
             Ok(())
         }
         ProfileAction::Apply { json } => {
+            validate_json_payload(json)?;
             let res = crate::client::unwrap_write_rpc(
                 with_write_rpc_timeout(client.proxy().apply_profile(json)).await,
             );
             ok(res)
         }
         ProfileAction::Save { json } => {
+            validate_json_payload(json)?;
             let res = crate::client::unwrap_write_rpc(
                 with_write_rpc_timeout(client.proxy().save_custom_profile(json)).await,
             );
@@ -236,40 +247,40 @@ pub async fn run_profile(
     }
 }
 
-pub fn print_profile_summary(obj: &Value, show_header: bool) {
+pub fn print_profile_summary(obj: &Value, show_header: bool) -> Result<(), i32> {
     let name = profile_name(obj);
     let id = profile_id(obj);
 
     if show_header {
-        println!("=== Profile: {} ===", name);
+        outln!("=== Profile: {} ===", name)?;
     } else {
-        println!("  {:<24} {}", "Name:", name);
+        outln!("  {:<24} {}", "Name:", name)?;
     }
-    println!("  {:<24} {}", "ID:", id);
+    outln!("  {:<24} {}", "ID:", id)?;
 
     if let Some(desc) = obj.get("description").and_then(|v| v.as_str()) {
         if !desc.is_empty() {
-            println!("  {:<24} {}", "Description:", desc);
+            outln!("  {:<24} {}", "Description:", desc)?;
         }
     }
 
     if let Some(cpu) = obj.get("cpu").and_then(|v| v.as_object()) {
         if let Some(gov) = cpu.get("governor").and_then(|v| v.as_str()) {
-            println!("  {:<24} {}", "Governor:", gov);
+            outln!("  {:<24} {}", "Governor:", gov)?;
         }
         if let Some(epp) = cpu
             .get("energyPerformancePreference")
             .or_else(|| cpu.get("epp"))
             .and_then(|v| v.as_str())
         {
-            println!("  {:<24} {}", "EPP:", epp);
+            outln!("  {:<24} {}", "EPP:", epp)?;
         }
     }
 
     if let Some(fan) = obj.get("fan").and_then(|v| v.as_object()) {
         if let Some(fp) = fan.get("fanProfile").and_then(|v| v.as_str()) {
             if !fp.is_empty() {
-                println!("  {:<24} {}", "Fan profile:", fp);
+                outln!("  {:<24} {}", "Fan profile:", fp)?;
             }
         }
     }
@@ -281,7 +292,7 @@ pub fn print_profile_summary(obj: &Value, show_header: bool) {
             .unwrap_or(false);
         if use_brightness {
             if let Some(b) = disp.get("brightness").and_then(|v| v.as_i64()) {
-                println!("  {:<24} {} %", "Display brightness:", b);
+                outln!("  {:<24} {} %", "Display brightness:", b)?;
             }
         }
     }
@@ -295,13 +306,15 @@ pub fn print_profile_summary(obj: &Value, show_header: bool) {
                 .iter()
                 .filter_map(|v| v.as_i64().map(|n| format!("{}W", n)))
                 .collect();
-            println!("  {:<24} {}", "Power limits (PL1/2/4):", vals.join(" / "));
+            outln!("  {:<24} {}", "Power limits (PL1/2/4):", vals.join(" / "))?;
         }
     }
 
     if let Some(kp) = obj.get("selectedKeyboardProfile").and_then(|v| v.as_str()) {
         if !kp.is_empty() {
-            println!("  {:<24} {}", "Keyboard profile:", kp);
+            outln!("  {:<24} {}", "Keyboard profile:", kp)?;
         }
     }
+
+    Ok(())
 }

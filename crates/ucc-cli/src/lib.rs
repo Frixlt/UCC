@@ -1,5 +1,7 @@
 //! UCC command-line client library and runner.
 
+#![forbid(unsafe_code)]
+
 pub mod cli;
 pub mod client;
 pub mod commands;
@@ -24,8 +26,10 @@ where
         Ok(c) => c,
         Err(err) => {
             if err.kind() == ErrorKind::DisplayHelp || err.kind() == ErrorKind::DisplayVersion {
-                print!("{}", err);
-                return 0;
+                return match format::write_stdout_str(&err.to_string()) {
+                    Ok(()) => 0,
+                    Err(code) => code,
+                };
             } else {
                 eprint!("{}", err);
                 return 1;
@@ -37,8 +41,13 @@ where
         Some(cmd) => cmd,
         None => {
             let mut cmd = Cli::command();
-            let _ = cmd.print_help();
-            println!();
+            let mut buf = Vec::new();
+            if let Err(e) = cmd.write_help(&mut buf) {
+                eprintln!("Error rendering help: {e}");
+                return 1;
+            }
+            buf.push(b'\n');
+            let _ = format::write_stdout_bytes(&buf);
             return 1;
         }
     };
@@ -46,19 +55,32 @@ where
     // Commands that don't need D-Bus connection
     match &command {
         Commands::Completions { shell } => {
-            cli::generate_completions(*shell, &mut std::io::stdout());
-            return 0;
+            let mut buf = Vec::new();
+            cli::generate_completions(*shell, &mut buf);
+            return match format::write_stdout_bytes(&buf) {
+                Ok(()) => 0,
+                Err(code) => code,
+            };
         }
         Commands::Man => {
-            if let Err(e) = cli::generate_manpage(&mut std::io::stdout()) {
+            let mut buf = Vec::new();
+            if let Err(e) = cli::generate_manpage(&mut buf) {
                 eprintln!("Error generating manpage: {}", e);
                 return 1;
             }
-            return 0;
+            return match format::write_stdout_bytes(&buf) {
+                Ok(()) => 0,
+                Err(code) => code,
+            };
         }
         Commands::Version => {
-            println!("ucc-cli {}", env!("CARGO_PKG_VERSION"));
-            return 0;
+            return match format::write_stdout_line(&format!(
+                "ucc-cli {}",
+                env!("CARGO_PKG_VERSION")
+            )) {
+                Ok(()) => 0,
+                Err(code) => code,
+            };
         }
         _ => {}
     }
