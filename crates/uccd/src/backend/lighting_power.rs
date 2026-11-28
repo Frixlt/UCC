@@ -6,6 +6,8 @@ use super::{DbusSignalEvent, LiveUccdBackend};
 use crate::lid::{parse_lid_policy_from_json, LidSourcePolicy, WakeupPolicy};
 use serde_json::Value;
 
+pub(super) const MAX_CUSTOM_KEYBOARD_PROFILES: usize = 64;
+
 pub(super) type KeyboardRollbackSnapshot = (
     ucc_lighting::KeyboardHardwareSnapshot,
     Option<Vec<ucc_core::KeyboardBacklightState>>,
@@ -696,23 +698,61 @@ impl LiveUccdBackend {
         {
             return false;
         }
-        if id.trim().is_empty() {
+        let trimmed_id = id.trim();
+        if trimmed_id.is_empty() {
             return false;
         }
         let Ok(parsed) = serde_json::from_str::<Value>(json_str) else {
             return false;
         };
+        if let Some(obj) = parsed.as_object() {
+            const ALLOWED_OBJ_KEYS: &[&str] = &["states", "keyboardProfileId", "brightness"];
+            if !obj.keys().all(|k| ALLOWED_OBJ_KEYS.contains(&k.as_str())) {
+                return false;
+            }
+        }
+        let Some((states, kb_profile_id)) = Self::parse_keyboard_states_value(&parsed) else {
+            return false;
+        };
+        let canonical_json = if let Some(pid) = kb_profile_id {
+            serde_json::json!({
+                "keyboardProfileId": pid,
+                "states": states,
+            })
+        } else {
+            let Ok(v) = serde_json::to_value(&states) else {
+                return false;
+            };
+            v
+        };
+        let resolved_name = {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                trimmed_id.to_string()
+            } else {
+                trimmed.to_string()
+            }
+        };
         self.update_settings(|s| {
-            s.custom_keyboard_profiles
-                .get_or_insert_with(std::collections::HashMap::new)
-                .insert(
-                    id.to_string(),
-                    ucc_config::CustomKeyboardProfile {
-                        id: id.to_string(),
-                        name: name.to_string(),
-                        json: parsed,
-                    },
+            let map = s
+                .custom_keyboard_profiles
+                .get_or_insert_with(std::collections::HashMap::new);
+            if !map.contains_key(trimmed_id) && map.len() >= MAX_CUSTOM_KEYBOARD_PROFILES {
+                tracing::warn!(
+                    id = trimmed_id,
+                    limit = MAX_CUSTOM_KEYBOARD_PROFILES,
+                    "save_custom_keyboard_profile rejected: custom keyboard profile limit reached"
                 );
+                return None;
+            }
+            map.insert(
+                trimmed_id.to_string(),
+                ucc_config::CustomKeyboardProfile {
+                    id: trimmed_id.to_string(),
+                    name: resolved_name,
+                    json: canonical_json,
+                },
+            );
             Some(())
         })
         .is_some()

@@ -598,7 +598,13 @@ async fn m8_tx_legacy_dbus_contracts_and_fan_catalog() {
             && sys_info["iGpuModel"].is_string()
     );
 
-    let kb_data = serde_json::json!({"color": "#123456"});
+    let kb_data = serde_json::to_value(vec![ucc_core::KeyboardBacklightState {
+        brightness: 128,
+        red: 0x12,
+        green: 0x34,
+        blue: 0x56,
+    }])
+    .unwrap();
     assert!(proxy
         .save_custom_keyboard_profile("rgb-mine", "Mine", &kb_data.to_string())
         .await

@@ -3,7 +3,7 @@
 //! `UccdBackend` D-Bus trait implementation delegating cleanly to modular services inside `LiveUccdBackend`.
 
 use super::cooling::builtin_fan_profiles;
-use super::profile_tx::is_builtin_profile_id;
+use super::profile_tx::{is_builtin_profile_id, TempProfileOp};
 use super::{unix_ms, ApplyOutcome, DbusSignalEvent, LiveUccdBackend};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -16,6 +16,102 @@ use ucc_core::{ProfileState, UccProfile};
 use ucc_dbus::UccdBackend;
 use ucc_hardware::{CoolerMode, CoolerState, DeviceVendor};
 use zbus::zvariant::OwnedValue;
+
+const VALID_MODE_BUTTON_ACTIONS: &[&str] = &[
+    "firmware",
+    "cycle_profiles",
+    "toggle_custom_max",
+    "emit_key_f14",
+];
+
+impl LiveUccdBackend {
+    /// Maps platform performance profile code to CONTRACT.md §2.3 `pmscMode` label.
+    /// CONTRACT.md §2.1: prefer `self.platform.read_pmsc_mode()` once PlatformBackend v1.0 merges.
+    pub(super) fn read_pmsc_mode_label(&self) -> Option<&'static str> {
+        let code = self.platform.read_perf_profile().ok()?;
+        match self.capabilities.device.vendor {
+            DeviceVendor::Uniwill => match code {
+                1 => Some("office"),
+                2 => Some("gaming"),
+                3 => Some("turbo"),
+                4 => Some("custom"),
+                _ => None,
+            },
+            DeviceVendor::Clevo => match code {
+                0 | 1 => Some("office"),
+                2 => Some("gaming"),
+                3 => Some("turbo"),
+                _ => None,
+            },
+            DeviceVendor::Unsupported => None,
+        }
+    }
+
+    pub(super) fn get_mode_button_action_impl(&self) -> String {
+        let action = self
+            .read_rw(&self.settings)
+            .experimental
+            .mode_button_0x00b0_action
+            .clone();
+        if VALID_MODE_BUTTON_ACTIONS.contains(&action.as_str()) {
+            action
+        } else {
+            "firmware".to_string()
+        }
+    }
+
+    pub(super) fn set_mode_button_action_impl(&self, action: &str) -> bool {
+        let trimmed = action.trim();
+        if !VALID_MODE_BUTTON_ACTIONS.contains(&trimmed) {
+            return false;
+        }
+        let Some(_op_guard) = self.enter_hardware_op() else {
+            return false;
+        };
+        if ucc_config::is_read_only_preview() || self.write_aborted_by_shutdown() {
+            return false;
+        }
+        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        let prev_action = self.get_mode_button_action_impl();
+        let enable_override = trimmed != "firmware";
+        if !self.is_vendor_unsupported() && self.platform.is_available() {
+            match self.platform.set_mode_enable(enable_override) {
+                Ok(()) | Err(ucc_hardware::PlatformError::Unsupported(_)) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        action = trimmed,
+                        enable_override,
+                        error = %err,
+                        "set_mode_button_action: set_mode_enable failed"
+                    );
+                    return false;
+                }
+            }
+        }
+        let persisted = self
+            .update_settings(|s| {
+                s.experimental.mode_button_0x00b0_action = trimmed.to_string();
+                Some(())
+            })
+            .is_some();
+        if !persisted {
+            if !self.is_vendor_unsupported() && self.platform.is_available() {
+                let prev_enable = prev_action != "firmware";
+                if let Err(err) = self.platform.set_mode_enable(prev_enable) {
+                    if !matches!(err, ucc_hardware::PlatformError::Unsupported(_)) {
+                        tracing::warn!(
+                            prev_action,
+                            error = %err,
+                            "set_mode_button_action: failed rolling back set_mode_enable"
+                        );
+                    }
+                }
+            }
+            return false;
+        }
+        true
+    }
+}
 
 impl UccdBackend for LiveUccdBackend {
     fn get_device_name(&self) -> String {
@@ -197,16 +293,39 @@ impl UccdBackend for LiveUccdBackend {
         if !self.sensor_data_collection.load(Ordering::SeqCst) {
             return json!({ "powerDraw": -1.0 }).to_string();
         }
+        let mut obj = serde_json::Map::new();
         if let Some(ref snap) = *self.read_rw(&self.latest_telemetry) {
-            let mut obj = json!({
-                "powerDraw": snap.cpu.power_w.unwrap_or(-1.0),
-            });
+            obj.insert(
+                "powerDraw".to_string(),
+                json!(snap.cpu.power_w.unwrap_or(-1.0)),
+            );
             if let Some(lim) = snap.cpu.max_power_limit_w {
-                obj["maxPowerLimit"] = json!(lim);
+                obj.insert("maxPowerLimit".to_string(), json!(lim));
             }
-            return obj.to_string();
+        } else {
+            obj.insert("powerDraw".to_string(), json!(-1.0));
         }
-        json!({ "powerDraw": -1.0 }).to_string()
+        if self.platform.is_available() {
+            if let Ok(pl1) = self.platform.read_tdp(0) {
+                obj.insert("pl1W".to_string(), json!(pl1));
+            }
+            if let Ok(pl2) = self.platform.read_tdp(1) {
+                obj.insert("pl2W".to_string(), json!(pl2));
+            }
+            if let Ok(pl4) = self.platform.read_tdp(2) {
+                obj.insert("pl4W".to_string(), json!(pl4));
+            }
+            if let Ok(tcc_offset) = self.platform.read_tcc_offset() {
+                obj.insert(
+                    "tccLimitC".to_string(),
+                    json!(i32::from(105u8.saturating_sub(tcc_offset))),
+                );
+            }
+            if let Some(pmsc_mode) = self.read_pmsc_mode_label() {
+                obj.insert("pmscMode".to_string(), json!(pmsc_mode));
+            }
+        }
+        Value::Object(obj).to_string()
     }
 
     fn consume_mode_reapply_pending(&self) -> bool {
@@ -337,9 +456,16 @@ impl UccdBackend for LiveUccdBackend {
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
-        if profile_name.is_empty() {
-            *self.write_rw(&self.temp_profile_name) = None;
-            return true;
+        if profile_name.trim().is_empty() {
+            if ucc_config::is_read_only_preview() || self.write_aborted_by_shutdown() {
+                return false;
+            }
+            {
+                let _guard = self.lock_mutex(&self.hw_reconcile_lock);
+                *self.write_rw(&self.temp_profile_name) = None;
+                *self.lock_mutex(&self.last_applied_profile_state) = None;
+            }
+            return self.reconcile_power_state_checked(true);
         }
         for _ in 0..3 {
             let found = {
@@ -349,14 +475,18 @@ impl UccdBackend for LiveUccdBackend {
             let Some(prof) = found else {
                 return false;
             };
-            match self.apply_profile_internal(&prof, true, None, None, None, Some(&prof)) {
-                ApplyOutcome::Committed => {
-                    *self.write_rw(&self.temp_profile_name) = Some(prof.id);
-                    return true;
-                }
-                ApplyOutcome::SupersededReconciled => return true,
+            match self.apply_profile_internal(
+                &prof,
+                true,
+                None,
+                None,
+                None,
+                Some(&prof),
+                TempProfileOp::Set(prof.id.clone()),
+            ) {
+                ApplyOutcome::Committed => return true,
+                ApplyOutcome::SupersededReconciled | ApplyOutcome::Failed => return false,
                 ApplyOutcome::StaleRevision => continue,
-                ApplyOutcome::Failed => return false,
             }
         }
         false
@@ -383,6 +513,7 @@ impl UccdBackend for LiveUccdBackend {
                 Some(&state_key),
                 None,
                 Some(&prof),
+                TempProfileOp::Clear,
             ) {
                 ApplyOutcome::Committed | ApplyOutcome::SupersededReconciled => return true,
                 ApplyOutcome::StaleRevision => continue,
@@ -403,7 +534,15 @@ impl UccdBackend for LiveUccdBackend {
             return false;
         };
         let initial_state = self.get_power_state();
-        match self.apply_profile_internal(&profile, true, None, Some(&initial_state), None, None) {
+        match self.apply_profile_internal(
+            &profile,
+            true,
+            None,
+            Some(&initial_state),
+            None,
+            None,
+            TempProfileOp::Clear,
+        ) {
             ApplyOutcome::Committed => {
                 if self.get_power_state() == initial_state {
                     *self.lock_mutex(&self.last_applied_profile_state) = Some(initial_state);
@@ -607,6 +746,7 @@ impl UccdBackend for LiveUccdBackend {
                     Some(&key),
                     None,
                     Some(&prof),
+                    TempProfileOp::Clear,
                 ) {
                     ApplyOutcome::Committed => return true,
                     ApplyOutcome::StaleRevision => continue,
@@ -669,6 +809,7 @@ impl UccdBackend for LiveUccdBackend {
                     Some(&cur_state),
                     None,
                     Some(&active_prof),
+                    TempProfileOp::Clear,
                 ) {
                     ApplyOutcome::Committed => return true,
                     ApplyOutcome::StaleRevision => continue,
@@ -1278,5 +1419,17 @@ impl UccdBackend for LiveUccdBackend {
             .and_then(|s| s.cpu.freq_mhz)
             .map(|f| f as i32)
             .unwrap_or(-1)
+    }
+
+    fn get_mode_button_action(&self) -> String {
+        self.get_mode_button_action_impl()
+    }
+
+    fn set_mode_button_action(&self, action: String) -> bool {
+        self.set_mode_button_action_impl(&action)
+    }
+
+    fn on_client_disconnected(&self, sender: &str) {
+        self.on_dbus_client_disconnected(sender);
     }
 }

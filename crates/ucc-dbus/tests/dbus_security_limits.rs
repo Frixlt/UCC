@@ -323,13 +323,13 @@ async fn t_sec_07_auth_action_matrix_for_privileged_and_wc_methods() {
     );
     assert_eq!(
         recorded[1].1,
-        AuthAction::Control,
-        "TurnOffWaterCoolerFan should use AuthAction::Control"
+        AuthAction::ManageHardware,
+        "TurnOffWaterCoolerFan should use AuthAction::ManageHardware"
     );
     assert_eq!(
         recorded[2].1,
-        AuthAction::Control,
-        "TurnOffWaterCoolerPump should use AuthAction::Control"
+        AuthAction::ManageHardware,
+        "TurnOffWaterCoolerPump should use AuthAction::ManageHardware"
     );
     assert_eq!(
         recorded[3].1,

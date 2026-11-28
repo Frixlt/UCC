@@ -4,6 +4,7 @@
 //! temperature/speed filtering, hardware fan-off/min-speed limits, and critical
 //! temperature safety overrides.
 
+use crate::error::ValidationError;
 use crate::fan::{FanPoint, FanProfile, PumpPoint};
 use serde::{Deserialize, Serialize};
 
@@ -20,37 +21,93 @@ pub struct TemperatureFilter {
 
 impl Default for TemperatureFilter {
     fn default() -> Self {
-        Self::new(0.5, 0.15)
+        Self::new(Self::DEFAULT_ALPHA_RISING, Self::DEFAULT_ALPHA_FALLING)
     }
 }
 
 impl TemperatureFilter {
-    pub const fn new(alpha_rising: f64, alpha_falling: f64) -> Self {
-        Self {
-            value: None,
-            alpha_rising,
-            alpha_falling,
+    pub const DEFAULT_ALPHA_RISING: f64 = 0.5;
+    pub const DEFAULT_ALPHA_FALLING: f64 = 0.15;
+    pub const MIN_ALPHA: f64 = 1e-4;
+
+    const fn sanitize_alpha(alpha: f64, fallback: f64) -> f64 {
+        if alpha >= Self::MIN_ALPHA && alpha <= 1.0 {
+            alpha
+        } else if alpha > 1.0 && alpha != f64::INFINITY {
+            1.0
+        } else {
+            fallback
         }
     }
 
+    /// Creates a new filter, sanitizing `alpha_rising` and `alpha_falling` so they are always
+    /// finite and strictly within `(0.0..=1.0]` (preventing `NaN`/`Inf` poisoning or frozen
+    /// filters from disabling overheat protection).
+    pub const fn new(alpha_rising: f64, alpha_falling: f64) -> Self {
+        Self {
+            value: None,
+            alpha_rising: Self::sanitize_alpha(alpha_rising, Self::DEFAULT_ALPHA_RISING),
+            alpha_falling: Self::sanitize_alpha(alpha_falling, Self::DEFAULT_ALPHA_FALLING),
+        }
+    }
+
+    /// Checked constructor that rejects non-finite or out-of-range `(0.0..=1.0]` alphas.
+    pub fn try_new(alpha_rising: f64, alpha_falling: f64) -> Result<Self, ValidationError> {
+        if !alpha_rising.is_finite() || alpha_rising < Self::MIN_ALPHA || alpha_rising > 1.0 {
+            return Err(ValidationError::Custom(format!(
+                "alpha_rising {alpha_rising} must be finite and within (0.0..=1.0]"
+            )));
+        }
+        if !alpha_falling.is_finite() || alpha_falling < Self::MIN_ALPHA || alpha_falling > 1.0 {
+            return Err(ValidationError::Custom(format!(
+                "alpha_falling {alpha_falling} must be finite and within (0.0..=1.0]"
+            )));
+        }
+        Ok(Self {
+            value: None,
+            alpha_rising,
+            alpha_falling,
+        })
+    }
+
+    pub const fn alpha_rising(&self) -> f64 {
+        self.alpha_rising
+    }
+
+    pub const fn alpha_falling(&self) -> f64 {
+        self.alpha_falling
+    }
+
     pub fn add_value(&mut self, raw_temp_c: i32) {
-        let raw = raw_temp_c as f64;
+        let raw = f64::from(raw_temp_c);
         match self.value {
             None => self.value = Some(raw),
+            Some(prev) if !prev.is_finite() => {
+                // Recover immediately if internal state is ever non-finite.
+                self.value = Some(raw);
+            }
             Some(prev) => {
                 let alpha = if raw > prev {
                     self.alpha_rising
                 } else {
                     self.alpha_falling
                 };
-                self.value = Some(prev + alpha * (raw - prev));
+                let next = prev + alpha * (raw - prev);
+                self.value = Some(if next.is_finite() { next } else { raw });
             }
         }
     }
 
+    /// Alias for [`Self::add_value`].
+    pub fn push(&mut self, raw_temp_c: i32) {
+        self.add_value(raw_temp_c);
+    }
+
     pub fn filtered_value(&self) -> i32 {
         match self.value {
-            Some(v) => v.round() as i32,
+            Some(v) if v.is_finite() => v.round() as i32,
+            // Fail-safe: never cast NaN to 0 (which would disable overheat protection).
+            Some(_) => FanControlLogic::OVERHEAT_TEMPERATURE_C,
             None => 0,
         }
     }
@@ -192,9 +249,13 @@ impl FanControlLogic {
     }
 
     fn smooth_speed(&mut self, target_speed: i32) -> i32 {
-        let target = target_speed as f64;
+        let target = f64::from(target_speed);
         match self.smoothed_speed {
             None => {
+                self.smoothed_speed = Some(target);
+                target_speed
+            }
+            Some(prev) if !prev.is_finite() => {
                 self.smoothed_speed = Some(target);
                 target_speed
             }
@@ -205,8 +266,13 @@ impl FanControlLogic {
                     Self::SPEED_ALPHA_DOWN
                 };
                 let next = prev + alpha * (target - prev);
-                self.smoothed_speed = Some(next);
-                next.round() as i32
+                if next.is_finite() {
+                    self.smoothed_speed = Some(next);
+                    next.round() as i32
+                } else {
+                    self.smoothed_speed = Some(target);
+                    target_speed
+                }
             }
         }
     }
@@ -238,7 +304,7 @@ impl FanControlLogic {
         if critical_speed > speed {
             // Keep EWMA state aligned with thermal override so exiting the hysteresis band
             // ramps down smoothly instead of whipsawing back to the un-overridden curve speed.
-            self.smoothed_speed = Some(critical_speed as f64);
+            self.smoothed_speed = Some(f64::from(critical_speed));
             speed = critical_speed;
         }
         Some(speed.clamp(0, 100) as u8)

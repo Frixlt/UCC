@@ -574,9 +574,18 @@ async fn m8_outcomes_stale_revision_rollback_does_not_overwrite_winner() {
     *ctl.stale_rollback_gate.lock().unwrap() = Some((rollback_started, rollback_wait));
     release.send(()).unwrap();
     handoff_wait_gate(rollback_entered).await;
-    assert!(proxy.set_active_profile(&winner.id).await.unwrap());
-    assert_eq!(platform.read_tdp(0).unwrap(), 62);
+    let winner_id = winner.id.clone();
+    let winner_task = tokio::spawn(async move {
+        let c = session_conn().await;
+        uccd_proxy(&c, name)
+            .await
+            .set_active_profile(&winner_id)
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
     release_rollback.send(()).unwrap();
+    assert!(winner_task.await.unwrap().unwrap());
+    assert_eq!(platform.read_tdp(0).unwrap(), 62);
     let losing_ok = setting.await.unwrap().unwrap();
     let active: ucc_core::UccProfile =
         serde_json::from_str(&proxy.get_active_profile_json().await.unwrap()).unwrap();

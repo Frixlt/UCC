@@ -2,6 +2,34 @@ use crate::error::ValidationError;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
+const MAX_SUPPORTED_CORES: u32 = 4096;
+const MAX_CPU_POLICY_TOKEN_LEN: usize = 64;
+const TCC_MAX_TEMP_MIN_C: u8 = 80;
+const TCC_MAX_TEMP_MAX_C: u8 = 95;
+
+/// Validates an optional CPU sysfs policy token (`governor` or `energy_performance_preference`).
+/// Empty string means unset (no override). Non-empty values must be ASCII alphanumeric plus
+/// `_` or `-`, within `MAX_CPU_POLICY_TOKEN_LEN` bytes.
+fn validate_cpu_policy_token(field: &str, value: &str) -> Result<(), ValidationError> {
+    if value.is_empty() {
+        return Ok(());
+    }
+    if value.len() > MAX_CPU_POLICY_TOKEN_LEN {
+        return Err(ValidationError::Custom(format!(
+            "{field} exceeds maximum length of {MAX_CPU_POLICY_TOKEN_LEN} characters"
+        )));
+    }
+    if !value
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(ValidationError::Custom(format!(
+            "invalid {field} '{value}': must contain only ASCII alphanumeric, '_' or '-'"
+        )));
+    }
+    Ok(())
+}
+
 /// CPU frequency and power limit boundaries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct CpuLimits {
@@ -25,7 +53,7 @@ impl CpuLimits {
     /// Validates all CPU limits:
     /// - Frequency bounds: min <= max, within [100_000, 10_000_000] kHz.
     /// - TDP bounds: 1..=500 W, monotonic non-decreasing order (PL1 <= PL2 <= PL3).
-    /// - Online cores: online_cores > 0.
+    /// - Online cores: 1..=4096.
     /// - Enabled cores: non-empty, <= 4096 cores, must contain mandatory core 0, no duplicate IDs.
     pub fn validate(&self) -> Result<(), ValidationError> {
         // Frequency limits validation
@@ -68,6 +96,11 @@ impl CpuLimits {
                     "online_cores must be > 0".to_string(),
                 ));
             }
+            if online > MAX_SUPPORTED_CORES {
+                return Err(ValidationError::InvalidCoreSelection(format!(
+                    "online_cores exceeds maximum supported {MAX_SUPPORTED_CORES} cores"
+                )));
+            }
         }
 
         // Enabled cores validation (matches test_cpu_selection.cpp baseline requirements)
@@ -77,10 +110,10 @@ impl CpuLimits {
                     "enabled_cores must not be empty".to_string(),
                 ));
             }
-            if cores.len() > 4096 {
-                return Err(ValidationError::InvalidCoreSelection(
-                    "enabled_cores exceeds maximum supported 4096 cores".to_string(),
-                ));
+            if cores.len() > MAX_SUPPORTED_CORES as usize {
+                return Err(ValidationError::InvalidCoreSelection(format!(
+                    "enabled_cores exceeds maximum supported {MAX_SUPPORTED_CORES} cores"
+                )));
             }
             let mut seen = BTreeSet::new();
             for &core in cores {
@@ -117,12 +150,14 @@ pub mod cpu_sentinel_serde {
     {
         let opt = Option::<i128>::deserialize(deserializer)?;
         match opt {
-            Some(v) if v <= 0 => Ok(None),
+            None | Some(0) | Some(-1) => Ok(None),
+            Some(v) if v < -1 => Err(serde::de::Error::custom(format!(
+                "invalid CPU sentinel value {v} (expected 0, -1, or positive integer)"
+            ))),
             Some(v) if v <= u32::MAX as i128 => Ok(Some(v as u32)),
             Some(_) => Err(serde::de::Error::custom(
                 "CPU numeric value exceeds u32::MAX",
             )),
-            None => Ok(None),
         }
     }
 
@@ -150,6 +185,8 @@ pub struct ProfileCpu {
     pub energy_performance_preference: String,
     pub no_turbo: bool,
     pub hwp_dynamic_boost: bool,
+    /// Optional CPU maximum temperature target (TCC) in °C (`80..=95`, `None` = do not change).
+    pub max_temp_c: Option<u8>,
 }
 
 #[derive(Deserialize)]
@@ -171,6 +208,8 @@ struct ProfileCpuWire {
     no_turbo: bool,
     #[serde(rename = "hwpDynamicBoost", default)]
     hwp_dynamic_boost: bool,
+    #[serde(rename = "maxTempC", default)]
+    max_temp_c: Option<u8>,
 }
 
 #[derive(Serialize)]
@@ -199,15 +238,16 @@ struct ProfileCpuWireRef<'a> {
     no_turbo: bool,
     #[serde(rename = "hwpDynamicBoost")]
     hwp_dynamic_boost: bool,
+    #[serde(rename = "maxTempC", skip_serializing_if = "Option::is_none")]
+    max_temp_c: Option<u8>,
 }
 
 fn split_freq_value(raw: Option<i64>) -> Result<(Option<u32>, Option<i32>), &'static str> {
     match raw {
         None | Some(0) => Ok((None, None)),
-        Some(v) if v < 0 => {
-            let sentinel = i32::try_from(v).map_err(|_| "CPU frequency sentinel out of range")?;
-            Ok((None, Some(sentinel)))
-        }
+        Some(-1) => Ok((None, Some(-1))),
+        Some(-2) => Ok((None, Some(-2))),
+        Some(v) if v < 0 => Err("CPU frequency sentinel must be -1 or -2"),
         Some(v) => {
             let khz = u32::try_from(v).map_err(|_| "CPU frequency exceeds u32::MAX")?;
             Ok((Some(khz), None))
@@ -236,6 +276,7 @@ impl<'de> Deserialize<'de> for ProfileCpu {
             energy_performance_preference: wire.energy_performance_preference,
             no_turbo: wire.no_turbo,
             hwp_dynamic_boost: wire.hwp_dynamic_boost,
+            max_temp_c: wire.max_temp_c,
         })
     }
 }
@@ -260,6 +301,7 @@ impl Serialize for ProfileCpu {
             energy_performance_preference: &self.energy_performance_preference,
             no_turbo: self.no_turbo,
             hwp_dynamic_boost: self.hwp_dynamic_boost,
+            max_temp_c: self.max_temp_c,
         };
         wire.serialize(serializer)
     }
@@ -277,6 +319,31 @@ impl ProfileCpu {
     }
 
     pub fn validate(&self, tdp_values: &[u32]) -> Result<(), ValidationError> {
-        self.to_limits(tdp_values).validate()
+        self.to_limits(tdp_values).validate()?;
+        for (field, sentinel) in [
+            ("scalingMinFrequency", self.min_freq_sentinel),
+            ("scalingMaxFrequency", self.max_freq_sentinel),
+        ] {
+            if let Some(s) = sentinel {
+                if !matches!(s, -1 | -2) {
+                    return Err(ValidationError::Custom(format!(
+                        "{field} sentinel {s} is invalid (must be -1 or -2)"
+                    )));
+                }
+            }
+        }
+        validate_cpu_policy_token("governor", &self.governor)?;
+        validate_cpu_policy_token(
+            "energy_performance_preference",
+            &self.energy_performance_preference,
+        )?;
+        if let Some(max_temp) = self.max_temp_c {
+            if !(TCC_MAX_TEMP_MIN_C..=TCC_MAX_TEMP_MAX_C).contains(&max_temp) {
+                return Err(ValidationError::Custom(format!(
+                    "maxTempC {max_temp} out of range (must be {TCC_MAX_TEMP_MIN_C}..={TCC_MAX_TEMP_MAX_C})"
+                )));
+            }
+        }
+        Ok(())
     }
 }

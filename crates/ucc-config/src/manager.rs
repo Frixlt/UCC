@@ -4,7 +4,9 @@
 //! (`~/.config/ucc/settings.json`) configuration paths.
 
 use crate::error::ConfigError;
-use crate::persistence::{is_read_only_preview, write_atomic};
+use crate::persistence::{
+    append_suffix, is_read_only_preview, write_atomic, write_atomic_restore, MAX_CONFIG_FILE_BYTES,
+};
 use crate::settings::{create_default_settings, UccSettings};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -99,10 +101,7 @@ impl ConfigManager {
 
     /// Returns candidate backup paths for a given config path in order of preference (.bak, .backup).
     pub fn backup_paths(path: &Path) -> [PathBuf; 2] {
-        [
-            PathBuf::from(format!("{}.bak", path.display())),
-            PathBuf::from(format!("{}.backup", path.display())),
-        ]
+        [append_suffix(path, ".bak"), append_suffix(path, ".backup")]
     }
 
     /// Resolves the active system-wide write path given the canonical extensionless path
@@ -139,12 +138,7 @@ impl ConfigManager {
         }
 
         #[cfg(unix)]
-        let is_root = {
-            extern "C" {
-                fn geteuid() -> u32;
-            }
-            unsafe { geteuid() == 0 }
-        };
+        let is_root = nix::unistd::geteuid().is_root();
         #[cfg(not(unix))]
         let is_root = false;
 
@@ -189,13 +183,8 @@ impl ConfigManager {
         let sys_json = Path::new(SYSTEM_CONFIG_JSON_PATH);
 
         #[cfg(unix)]
-        {
-            extern "C" {
-                fn geteuid() -> u32;
-            }
-            if unsafe { geteuid() == 0 } {
-                return Self::resolve_system_write_path(&sys_path, sys_json);
-            }
+        if nix::unistd::geteuid().is_root() {
+            return Self::resolve_system_write_path(&sys_path, sys_json);
         }
 
         user_config_path().unwrap_or_else(|| Self::resolve_system_write_path(&sys_path, sys_json))
@@ -244,10 +233,13 @@ impl ConfigManager {
         // Only quarantine unreferenced quirky profiles when at least one healthy profile
         // remains in the catalog; otherwise fail so backup recovery / schema checks trigger.
         if !invalid_unreferenced.is_empty() && invalid_unreferenced.len() == total_profiles {
-            return Err(invalid_unreferenced.into_iter().next().unwrap().1.into());
-        }
-        for (key, _err) in invalid_unreferenced {
-            settings.profiles.remove(&key);
+            if let Some((_, first_err)) = invalid_unreferenced.into_iter().next() {
+                return Err(first_err.into());
+            }
+        } else {
+            for (key, _err) in invalid_unreferenced {
+                settings.profiles.remove(&key);
+            }
         }
         Ok(())
     }
@@ -277,6 +269,46 @@ impl ConfigManager {
                 )));
             }
         }
+        if let Some(ref ct) = settings.charge_type {
+            if !ct.is_empty() && ucc_core::ChargeType::parse(ct).is_none() {
+                return Err(ConfigError::Validation(format!(
+                    "Invalid global chargeType: {ct:?}"
+                )));
+            }
+        }
+        if let Some(ref backend) = settings.platform_backend {
+            if !matches!(
+                backend.trim().to_ascii_lowercase().as_str(),
+                "auto" | "uwcc" | "tuxedo_io" | "tuxedo-io" | "tuxedoio"
+            ) {
+                return Err(ConfigError::Validation(format!(
+                    "Invalid platformBackend: {backend:?} (expected one of: auto, uwcc, tuxedo_io)"
+                )));
+            }
+        }
+        if let Err(err) = settings.experimental.validate() {
+            return Err(ConfigError::Validation(format!(
+                "Invalid experimental settings: {err}"
+            )));
+        }
+        for (state_key, profile_id) in &settings.state_map {
+            if !matches!(
+                state_key.as_str(),
+                "power_ac" | "power_type_c" | "power_bat" | "power_wc"
+            ) {
+                return Err(ConfigError::Validation(format!(
+                    "Invalid stateMap key: {state_key:?}"
+                )));
+            }
+            if profile_id.trim().is_empty()
+                || profile_id.len() > 256
+                || profile_id.chars().any(char::is_control)
+            {
+                return Err(ConfigError::Validation(format!(
+                    "Invalid stateMap profile ID for {state_key:?}"
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -286,28 +318,28 @@ impl ConfigManager {
     /// settings file when a single unreferenced user profile has legacy field quirks (`ISSUE-26`).
     pub fn load_from_path(path: &Path) -> Result<UccSettings, ConfigError> {
         use std::io::Read as _;
-        const MAX_CONFIG_FILE_BYTES: u64 = 8 * 1024 * 1024;
+        let limit = MAX_CONFIG_FILE_BYTES as u64;
         let meta = fs::metadata(path)?;
-        if meta.len() > MAX_CONFIG_FILE_BYTES {
+        if meta.len() > limit {
             return Err(ConfigError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!(
                     "Configuration file {} exceeds maximum allowed size of {} bytes",
                     path.display(),
-                    MAX_CONFIG_FILE_BYTES
+                    limit
                 ),
             )));
         }
         let file = fs::File::open(path)?;
         let mut buf = Vec::new();
-        file.take(MAX_CONFIG_FILE_BYTES + 1).read_to_end(&mut buf)?;
-        if buf.len() as u64 > MAX_CONFIG_FILE_BYTES {
+        file.take(limit + 1).read_to_end(&mut buf)?;
+        if buf.len() as u64 > limit {
             return Err(ConfigError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!(
                     "Configuration file {} exceeds maximum allowed size of {} bytes",
                     path.display(),
-                    MAX_CONFIG_FILE_BYTES
+                    limit
                 ),
             )));
         }
@@ -339,15 +371,14 @@ impl ConfigManager {
         }
     }
 
-    /// Recovers settings from `<path>.bak` or `<path>.backup` and writes them back to `path` atomically,
-    /// strictly preserving the valid backup file.
+    /// Recovers settings from `<path>.bak` or `<path>.backup` and writes them back to `path` atomically
+    /// via directory-anchored `openat`/`renameat`, strictly preserving the valid backup file.
     pub fn restore_from_backup(path: &Path) -> Result<UccSettings, ConfigError> {
         if is_read_only_preview() {
             return Err(ConfigError::ReadOnlyPreview);
         }
 
-        let existing_meta = fs::symlink_metadata(path).ok();
-        if let Some(ref meta) = existing_meta {
+        if let Ok(meta) = fs::symlink_metadata(path) {
             if meta.file_type().is_symlink() {
                 return Err(ConfigError::PermissionDenied(format!(
                     "Refusing to restore backup over symlink target {}",
@@ -356,73 +387,21 @@ impl ConfigManager {
             }
         }
 
-        #[cfg(unix)]
-        let primary_mode = {
-            use std::os::unix::fs::PermissionsExt;
-            existing_meta
-                .as_ref()
-                .map(|m| m.permissions().mode() & 0o777)
-        };
-
         for bak_path in Self::backup_paths(path) {
             if bak_path.exists() {
                 if let Ok(settings) = Self::load_from_path(&bak_path) {
                     let json = settings.to_json_pretty()?;
-                    let parent = path
-                        .parent()
-                        .filter(|p| !p.as_os_str().is_empty())
-                        .unwrap_or_else(|| Path::new("."));
-                    let file_name = path
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("settings.json");
-                    let temp_path = parent.join(format!(
-                        ".{file_name}.tmp_restore.{}.{}",
-                        std::process::id(),
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_nanos()
-                    ));
-                    let write_res = (|| -> std::io::Result<()> {
-                        use std::io::Write;
-                        let mut opts = fs::OpenOptions::new();
-                        opts.write(true).create_new(true);
-                        #[cfg(unix)]
-                        let mode = {
-                            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-                            let m = primary_mode.unwrap_or_else(|| {
-                                fs::metadata(&bak_path)
-                                    .map(|m| m.permissions().mode() & 0o777)
-                                    .unwrap_or(0o600)
-                            });
-                            opts.mode(m);
-                            opts.custom_flags(libc::O_NOFOLLOW);
-                            m
-                        };
-                        let mut temp_file = opts.open(&temp_path)?;
-                        #[cfg(unix)]
-                        {
-                            use std::os::unix::fs::PermissionsExt;
-                            temp_file.set_permissions(fs::Permissions::from_mode(mode))?;
-                        }
-                        temp_file.write_all(json.as_bytes())?;
-                        temp_file.flush()?;
-                        temp_file.sync_all()?;
-                        Ok(())
-                    })();
-                    if let Err(e) = write_res {
-                        let _ = fs::remove_file(&temp_path);
-                        return Err(ConfigError::Io(e));
-                    }
-                    if let Err(e) = fs::rename(&temp_path, path) {
-                        let _ = fs::remove_file(&temp_path);
-                        return Err(ConfigError::Io(e));
-                    }
                     #[cfg(unix)]
-                    if let Ok(dir_f) = fs::File::open(parent) {
-                        let _ = dir_f.sync_all();
-                    }
+                    let fallback_mode = {
+                        use std::os::unix::fs::PermissionsExt;
+                        fs::metadata(&bak_path)
+                            .ok()
+                            .map(|m| m.permissions().mode() & 0o777)
+                    };
+                    #[cfg(not(unix))]
+                    let fallback_mode = None;
+
+                    write_atomic_restore(path, json.as_bytes(), fallback_mode)?;
                     return Ok(settings);
                 }
             }

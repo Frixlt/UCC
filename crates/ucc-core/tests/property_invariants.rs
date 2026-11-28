@@ -666,8 +666,8 @@ fn test_discrete_pump_voltage_codes_parity() {
 
 #[test]
 fn test_pump_point_speed_level_invariants() {
-    // Valid speed levels: 0=Off, 1=V7, 2=V8, 3=V11, 4=V12
-    for speed in 0..=4 {
+    // Valid speed levels: 0=Off, 1=V7, 2=V8, 3=V11 (level 4/V12 is forbidden)
+    for speed in 0..=3 {
         assert!(
             PumpPoint::new(45, speed).validate().is_ok(),
             "Speed level {} must be accepted",
@@ -675,8 +675,8 @@ fn test_pump_point_speed_level_invariants() {
         );
     }
 
-    // Invalid speed levels > 4
-    for speed in 5..=10 {
+    // Invalid speed levels > 3 (including forbidden level 4 / V12)
+    for speed in 4..=10 {
         assert_eq!(
             PumpPoint::new(45, speed).validate(),
             Err(ValidationError::InvalidPumpSpeedLevel(speed)),

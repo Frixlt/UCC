@@ -5,7 +5,8 @@
 //! and bounded shutdown (`M8.1`, `M8.2`, `M8.3`).
 
 use crate::backend::{
-    run_water_cooler_ble_loop, CpuDefaultsSnapshot, DbusSignalEvent, LiveUccdBackend,
+    join_thread_with_deadline, run_water_cooler_ble_loop, CpuDefaultsSnapshot, DbusSignalEvent,
+    LiveUccdBackend,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -202,8 +203,8 @@ fn spawn_periodic_worker(
     worker_stop: Arc<(Mutex<bool>, Condvar)>,
     backend: Arc<LiveUccdBackend>,
     mut step: impl FnMut(&LiveUccdBackend) + Send + 'static,
-) {
-    if let Err(err) = std::thread::Builder::new()
+) -> Option<(&'static str, std::thread::JoinHandle<()>)> {
+    match std::thread::Builder::new()
         .name(thread_name.to_string())
         .spawn(move || loop {
             {
@@ -231,9 +232,12 @@ fn spawn_periodic_worker(
                     format_panic_payload(payload)
                 );
             }
-        })
-    {
-        warn!("Failed to spawn periodic worker '{thread_name}': {err}");
+        }) {
+        Ok(handle) => Some((thread_name, handle)),
+        Err(err) => {
+            warn!("Failed to spawn periodic worker '{thread_name}': {err}");
+            None
+        }
     }
 }
 
@@ -245,6 +249,7 @@ pub struct DaemonRuntime {
     stop_tx: watch::Sender<bool>,
     worker_stop: Arc<(Mutex<bool>, Condvar)>,
     tasks: Vec<JoinHandle<()>>,
+    os_workers: Vec<(&'static str, std::thread::JoinHandle<()>)>,
 }
 
 async fn unregister_uccd_paths(connection: &zbus::Connection) {
@@ -662,6 +667,7 @@ impl DaemonRuntime {
         let (stop_tx, stop_rx) = watch::channel(false);
         let worker_stop = Arc::new((Mutex::new(false), Condvar::new()));
         let mut tasks = Vec::new();
+        let mut os_workers: Vec<(&'static str, std::thread::JoinHandle<()>)> = Vec::new();
 
         // Always dispatch D-Bus signals emitted by backend methods (even when periodic workers are off).
         let sig_conn = connection.clone();
@@ -747,7 +753,7 @@ impl DaemonRuntime {
         }
 
         if spawn_workers {
-            spawn_periodic_worker(
+            if let Some(w) = spawn_periodic_worker(
                 "uccd-worker-tel",
                 Duration::from_millis(800),
                 Arc::clone(&worker_stop),
@@ -755,8 +761,10 @@ impl DaemonRuntime {
                 |b| {
                     b.poll_telemetry_once();
                 },
-            );
-            spawn_periodic_worker(
+            ) {
+                os_workers.push(w);
+            }
+            if let Some(w) = spawn_periodic_worker(
                 "uccd-worker-fan",
                 Duration::from_secs(1),
                 Arc::clone(&worker_stop),
@@ -764,8 +772,10 @@ impl DaemonRuntime {
                 |b| {
                     b.tick_fans_once();
                 },
-            );
-            spawn_periodic_worker(
+            ) {
+                os_workers.push(w);
+            }
+            if let Some(w) = spawn_periodic_worker(
                 "uccd-worker-pow",
                 Duration::from_millis(200),
                 Arc::clone(&worker_stop),
@@ -773,8 +783,10 @@ impl DaemonRuntime {
                 move |b| {
                     b.reconcile_power_state(false);
                 },
-            );
-            spawn_periodic_worker(
+            ) {
+                os_workers.push(w);
+            }
+            if let Some(w) = spawn_periodic_worker(
                 "uccd-worker-cpu",
                 Duration::from_secs(10),
                 Arc::clone(&worker_stop),
@@ -782,11 +794,13 @@ impl DaemonRuntime {
                 move |b| {
                     b.validate_and_reapply_cpu_once();
                 },
-            );
+            ) {
+                os_workers.push(w);
+            }
             {
                 let stop = Arc::clone(&worker_stop);
                 let lb_backend = Arc::clone(&backend);
-                if let Err(err) = std::thread::Builder::new()
+                match std::thread::Builder::new()
                     .name("uccd-worker-lightbar".to_string())
                     .spawn(move || {
                         let mut anim_started: Option<Instant> = None;
@@ -840,42 +854,154 @@ impl DaemonRuntime {
                             next_tick =
                                 (next_tick + ucc_lighting::LIGHTBAR_FRAME_INTERVAL).max(now);
                         }
-                    })
-                {
-                    warn!("Failed to spawn lightbar worker: {err}");
+                    }) {
+                    Ok(handle) => os_workers.push(("uccd-worker-lightbar", handle)),
+                    Err(err) => warn!("Failed to spawn lightbar worker: {err}"),
                 }
             }
 
             if backend.platform_backend_name() == "uwcc" {
                 #[cfg(target_os = "linux")]
-                match ucc_hardware::LinuxUinputEmitter::open_default() {
-                    Ok(emitter) => {
-                        spawn_periodic_worker(
-                            "uccd-worker-wmi-uinput",
-                            Duration::from_millis(50),
-                            Arc::clone(&worker_stop),
-                            Arc::clone(&backend),
-                            move |b| {
-                                use ucc_hardware::UinputEmitter as _;
-                                for _ in 0..16 {
-                                    match b.poll_uwcc_wmi_event() {
-                                        Ok(Some(evt)) => {
-                                            if let Err(err) = emitter.handle_wmi_event(evt) {
-                                                tracing::debug!(
-                                                    "Failed emitting WMI uinput event 0x{:04x}: {}",
-                                                    evt.code,
-                                                    err
-                                                );
-                                            }
-                                        }
-                                        Ok(None) | Err(_) => break,
+                let emitter: Option<Arc<dyn ucc_hardware::UinputEmitter>> =
+                    match ucc_hardware::LinuxUinputEmitter::open_default() {
+                        Ok(em) => Some(Arc::new(em)),
+                        Err(err) => {
+                            warn!(
+                                "WMI->uinput relay unavailable (/dev/uinput): {err}; continuing /dev/uwcc WMI polling without uinput"
+                            );
+                            None
+                        }
+                    };
+                #[cfg(not(target_os = "linux"))]
+                let emitter: Option<Arc<dyn ucc_hardware::UinputEmitter>> = None;
+
+                // Dedicated bounded channel + worker for 0x00B0 mode-button actions so heavy
+                // profile switching never stalls the 50ms WMI event poller.
+                let (action_tx, action_rx) = std::sync::mpsc::sync_channel::<String>(8);
+                {
+                    let action_stop = Arc::clone(&worker_stop);
+                    let action_backend = Arc::clone(&backend);
+                    let action_emitter = emitter.clone();
+                    match std::thread::Builder::new()
+                        .name("uccd-worker-wmi-action".to_string())
+                        .spawn(move || loop {
+                            if *action_stop.0.lock().unwrap_or_else(|e| e.into_inner())
+                                || action_backend.is_shutting_down()
+                            {
+                                break;
+                            }
+                            match action_rx.recv_timeout(Duration::from_millis(200)) {
+                                Ok(action) => {
+                                    let Some(_op_guard) = action_backend.enter_worker_hw_op()
+                                    else {
+                                        break;
+                                    };
+                                    if let Err(payload) = std::panic::catch_unwind(
+                                        std::panic::AssertUnwindSafe(|| {
+                                            action_backend.handle_mode_button_action(
+                                                &action,
+                                                action_emitter.as_deref(),
+                                            );
+                                        }),
+                                    ) {
+                                        error!(
+                                            "WMI action worker panicked: {}",
+                                            format_panic_payload(payload)
+                                        );
                                     }
                                 }
-                            },
-                        );
+                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                            }
+                        }) {
+                        Ok(handle) => os_workers.push(("uccd-worker-wmi-action", handle)),
+                        Err(err) => warn!("Failed to spawn WMI action worker: {err}"),
                     }
-                    Err(err) => {
-                        tracing::warn!("WMI->uinput relay unavailable (/dev/uinput): {}", err);
+                }
+
+                {
+                    let wmi_stop = Arc::clone(&worker_stop);
+                    let wmi_backend = Arc::clone(&backend);
+                    let wmi_emitter = emitter;
+                    match std::thread::Builder::new()
+                        .name("uccd-worker-wmi".to_string())
+                        .spawn(move || {
+                            const ERR_LOG_INTERVAL: Duration = Duration::from_secs(30);
+                            let mut last_err_log: Option<Instant> = None;
+                            let mut suppressed_errs: u64 = 0;
+
+                            'poll_loop: loop {
+                                {
+                                    let mut stopped =
+                                        wmi_stop.0.lock().unwrap_or_else(|e| e.into_inner());
+                                    if *stopped {
+                                        break;
+                                    }
+                                    let (guard, _) = wmi_stop
+                                        .1
+                                        .wait_timeout(stopped, Duration::from_millis(50))
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    stopped = guard;
+                                    if *stopped {
+                                        break;
+                                    }
+                                }
+                                let Some(_op_guard) = wmi_backend.enter_worker_hw_op() else {
+                                    break;
+                                };
+                                for _ in 0..16 {
+                                    match wmi_backend.poll_uwcc_wmi_event() {
+                                        Ok(Some(evt)) => {
+                                            let hotkey = ucc_hardware::translate_wmi_event(evt);
+                                            if hotkey
+                                                == ucc_hardware::UwccHotkeyEvent::PerformanceModeCycle
+                                            {
+                                                let action = wmi_backend.mode_button_action();
+                                                if action != "firmware" {
+                                                    if let Err(err) = action_tx.try_send(action) {
+                                                        warn!(
+                                                            "0x00B0 mode-button action queue full or closed: {err}"
+                                                        );
+                                                    }
+                                                }
+                                            } else if let Some(ref em) = wmi_emitter {
+                                                if let Err(err) = em.emit_hotkey(hotkey) {
+                                                    tracing::debug!(
+                                                        "Failed emitting WMI uinput event 0x{:04x}: {}",
+                                                        evt.code,
+                                                        err
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        Ok(None) => break,
+                                        Err(ucc_hardware::PlatformError::Unsupported(reason)) => {
+                                            tracing::info!(
+                                                "Stopping WMI poller thread: platform reported unsupported ({reason})"
+                                            );
+                                            break 'poll_loop;
+                                        }
+                                        Err(err) => {
+                                            let should_log = last_err_log.is_none_or(|t| {
+                                                t.elapsed() >= ERR_LOG_INTERVAL
+                                            });
+                                            if should_log {
+                                                warn!(
+                                                    "WMI event poll failed (suppressed {suppressed_errs} errors since last log): {err}"
+                                                );
+                                                last_err_log = Some(Instant::now());
+                                                suppressed_errs = 0;
+                                            } else {
+                                                suppressed_errs = suppressed_errs.saturating_add(1);
+                                            }
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }) {
+                        Ok(handle) => os_workers.push(("uccd-worker-wmi", handle)),
+                        Err(err) => warn!("Failed to spawn WMI poller worker: {err}"),
                     }
                 }
             }
@@ -904,6 +1030,7 @@ impl DaemonRuntime {
             stop_tx,
             worker_stop,
             tasks,
+            os_workers,
         }))
     }
 
@@ -974,13 +1101,26 @@ impl DaemonRuntime {
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         let backend_timeout = Arc::clone(&self.backend);
         let backend = self.backend;
+        let os_workers = self.os_workers;
+        let join_deadline =
+            Instant::now() + deadline.saturating_duration_since(tokio::time::Instant::now());
         let spawn_err_tx = handoff_guard.tx.clone();
         match std::thread::Builder::new()
             .name("uccd-shutdown".to_string())
             .spawn(move || {
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    backend.wait_in_flight_hw_ops();
-                    backend.shutdown();
+                    if !backend.wait_in_flight_hw_ops_until(join_deadline) {
+                        backend.mark_shutdown_wait_expired();
+                        warn!(
+                            "Timed out draining in-flight hardware operations; forcing EC handoff"
+                        );
+                        backend.emergency_ec_handoff();
+                    } else {
+                        backend.shutdown();
+                    }
+                    for (name, handle) in os_workers {
+                        join_thread_with_deadline(name, handle, join_deadline);
+                    }
                     backend.take_unrestored_cpu_defaults()
                 }));
                 match res {
@@ -1003,10 +1143,11 @@ impl DaemonRuntime {
                 }
             }
             Err(err) => {
+                warn!("Failed to spawn detached shutdown thread ({err}); executing minimal synchronous EC handoff");
+                backend_timeout.emergency_ec_handoff();
                 let _ = spawn_err_tx.send(ShutdownOutcome::Failed(format!(
                     "failed to spawn shutdown thread: {err}"
                 )));
-                warn!("Failed to spawn detached shutdown thread ({err}); skipping blocking hardware teardown past deadline");
             }
         }
     }

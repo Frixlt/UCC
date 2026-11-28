@@ -400,6 +400,13 @@ pub trait UccdBackend: Send + Sync + 'static {
     fn get_cpu_frequency_mhz(&self) -> i32 {
         0
     }
+    fn get_mode_button_action(&self) -> String {
+        "firmware".to_string()
+    }
+    fn set_mode_button_action(&self, _action: String) -> bool {
+        false
+    }
+    fn on_client_disconnected(&self, _sender: &str) {}
 }
 
 /// Default mock/in-memory backend for UccdInterface.

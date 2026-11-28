@@ -20,14 +20,22 @@ use ucc_hardware::{
 };
 
 pub(super) const AQUARIS_CONFIG_PATH: &str = "/etc/ucc/aquaris.json";
+pub(super) const MAX_CUSTOM_FAN_PROFILES: usize = 64;
 const WC_CONNECT_DEBOUNCE: Duration = Duration::from_secs(3);
 const WC_DISCONNECT_DEBOUNCE: Duration = Duration::from_secs(10);
+const BLE_DISCOVER_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn round_point_array_coords(points: &mut [Value]) -> bool {
     for pt in points.iter_mut() {
         let Some(pt_obj) = pt.as_object_mut() else {
             return false;
         };
+        if !pt_obj
+            .keys()
+            .all(|k| matches!(k.as_str(), "temp" | "speed"))
+        {
+            return false;
+        }
         for coord in ["temp", "speed"] {
             if let Some(val) = pt_obj.get(coord) {
                 if val.as_i64().is_none() {
@@ -47,10 +55,26 @@ pub(super) fn normalize_and_parse_custom_fan_profile(
     outer_name: &str,
     raw: &Value,
 ) -> Option<(FanProfile, Value)> {
-    let mut obj = raw.as_object()?.clone();
+    const ALLOWED_KEYS: &[&str] = &[
+        "id",
+        "name",
+        "tableCPU",
+        "cpu",
+        "tableGPU",
+        "gpu",
+        "tableWaterCoolerFan",
+        "waterCoolerFan",
+        "tablePump",
+        "pump",
+    ];
+    let raw_obj = raw.as_object()?;
     if id.trim().is_empty() {
         return None;
     }
+    if !raw_obj.keys().all(|k| ALLOWED_KEYS.contains(&k.as_str())) {
+        return None;
+    }
+    let mut obj = raw_obj.clone();
     if obj
         .get("id")
         .and_then(|v| v.as_str())
@@ -89,13 +113,14 @@ pub(super) fn normalize_and_parse_custom_fan_profile(
         }
     }
 
-    let normalized_val = Value::Object(obj);
-    let mut fp = serde_json::from_value::<FanProfile>(normalized_val.clone()).ok()?;
+    let mut fp = serde_json::from_value::<FanProfile>(Value::Object(obj)).ok()?;
     if fp.validate().is_err() {
         return None;
     }
+    fp.id = id.to_string();
     fp.name = resolved_name;
-    Some((fp, normalized_val))
+    let canonical_val = serde_json::to_value(&fp).ok()?;
+    Some((fp, canonical_val))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -132,7 +157,7 @@ fn build_builtin_fan_profiles() -> Vec<FanProfile> {
             .map(|&(t, s)| PumpPoint { temp: t, speed: s })
             .collect()
     };
-    let default_pump = || pump_pts(&[(35, 1), (50, 2), (65, 3), (75, 4)]);
+    let default_pump = || pump_pts(&[(35, 1), (50, 2), (65, 3)]);
 
     vec![
         FanProfile {
@@ -679,7 +704,9 @@ impl LiveUccdBackend {
 
     /// Runs one synchronous fan control tick and records fan snapshots + auto WC target updates.
     pub fn tick_fans_once(&self) -> FanTickSnapshot {
-        if self.shutting_down.load(Ordering::SeqCst) {
+        if self.shutting_down.load(Ordering::SeqCst)
+            || self.cooler_suspending.load(Ordering::SeqCst)
+        {
             return self
                 .read_rw(&self.latest_fans)
                 .clone()
@@ -1242,16 +1269,23 @@ impl LiveUccdBackend {
 
         if self
             .update_settings(|s| {
-                s.custom_fan_profiles
-                    .get_or_insert_with(HashMap::new)
-                    .insert(
-                        id.to_string(),
-                        ucc_config::CustomFanProfile {
-                            id: id.to_string(),
-                            name: fp.name.clone(),
-                            json: normalized_val,
-                        },
+                let map = s.custom_fan_profiles.get_or_insert_with(HashMap::new);
+                if !map.contains_key(id) && map.len() >= MAX_CUSTOM_FAN_PROFILES {
+                    warn!(
+                        id,
+                        limit = MAX_CUSTOM_FAN_PROFILES,
+                        "save_custom_fan_profile rejected: custom fan profile limit reached"
                     );
+                    return None;
+                }
+                map.insert(
+                    id.to_string(),
+                    ucc_config::CustomFanProfile {
+                        id: id.to_string(),
+                        name: fp.name.clone(),
+                        json: normalized_val,
+                    },
+                );
                 for prof in s.profiles.values_mut() {
                     let key = prof.fan.fan_profile.trim();
                     if key.eq_ignore_ascii_case(id) || key.eq_ignore_ascii_case(&fp.name) {
@@ -1388,7 +1422,7 @@ impl LiveUccdBackend {
 
 async fn sync_wc_power_and_targets(backend: &Arc<LiveUccdBackend>, replay_targets: bool) {
     let b = Arc::clone(backend);
-    let _ = tokio::task::spawn_blocking(move || {
+    if let Err(err) = tokio::task::spawn_blocking(move || {
         if let Some(_g) = b.enter_worker_hw_op() {
             b.reconcile_power_state(false);
             if replay_targets {
@@ -1396,7 +1430,26 @@ async fn sync_wc_power_and_targets(backend: &Arc<LiveUccdBackend>, replay_target
             }
         }
     })
-    .await;
+    .await
+    {
+        warn!("sync_wc_power_and_targets blocking task failed: {err}");
+    }
+}
+
+async fn sync_wc_pwup_blocking(backend: &Arc<LiveUccdBackend>, enabled: bool) {
+    let b = Arc::clone(backend);
+    if let Err(err) = tokio::task::spawn_blocking(move || {
+        if let Some(_guard) = b.enter_worker_hw_op() {
+            b.sync_water_cooler_pwup(enabled);
+        }
+    })
+    .await
+    {
+        warn!(
+            enabled,
+            "sync_water_cooler_pwup blocking task failed: {err}"
+        );
+    }
 }
 
 /// Asynchronous BlueZ BLE GATT worker loop for external liquid coolers (`ISSUE-02`).
@@ -1449,7 +1502,7 @@ pub async fn run_water_cooler_ble_loop(
                 .lock_mutex(&backend.cooler_controller)
                 .on_disconnected();
             if backend.water_cooler_connected.swap(false, Ordering::SeqCst) {
-                backend.sync_water_cooler_pwup(false);
+                sync_wc_pwup_blocking(&backend, false).await;
                 backend.emit_signal(DbusSignalEvent::WaterCoolerStatusChanged {
                     status: "disconnected".to_string(),
                 });
@@ -1457,9 +1510,16 @@ pub async fn run_water_cooler_ble_loop(
                 had_activity = true;
             }
         } else if active_session.is_none() {
-            let saved = load_saved_cooler_identity(Path::new(AQUARIS_CONFIG_PATH));
-            match client.discover_coolers().await {
-                Ok(devices) => {
+            let saved = tokio::task::spawn_blocking(|| {
+                load_saved_cooler_identity(Path::new(AQUARIS_CONFIG_PATH))
+            })
+            .await
+            .unwrap_or_else(|err| {
+                warn!("load_saved_cooler_identity blocking task failed: {err}");
+                None
+            });
+            match tokio::time::timeout(BLE_DISCOVER_TIMEOUT, client.discover_coolers()).await {
+                Ok(Ok(devices)) => {
                     if let Some(chosen) = select_cooler(&devices, saved.as_ref()) {
                         match client.connect_cooler(chosen).await {
                             Ok(sess) => {
@@ -1480,7 +1540,11 @@ pub async fn run_water_cooler_ble_loop(
                         connect_since = None;
                     }
                 }
+                Ok(Err(_)) => {
+                    connect_since = None;
+                }
                 Err(_) => {
+                    warn!("BLE water cooler discovery timed out after 5s");
                     connect_since = None;
                 }
             }
@@ -1490,7 +1554,7 @@ pub async fn run_water_cooler_ble_loop(
                 if since.elapsed() >= WC_CONNECT_DEBOUNCE
                     && !backend.water_cooler_connected.swap(true, Ordering::SeqCst)
                 {
-                    backend.sync_water_cooler_pwup(true);
+                    sync_wc_pwup_blocking(&backend, true).await;
                     backend.emit_signal(DbusSignalEvent::WaterCoolerStatusChanged {
                         status: "connected".to_string(),
                     });
@@ -1522,7 +1586,7 @@ pub async fn run_water_cooler_ble_loop(
             if since.elapsed() >= WC_DISCONNECT_DEBOUNCE
                 && backend.water_cooler_connected.swap(false, Ordering::SeqCst)
             {
-                backend.sync_water_cooler_pwup(false);
+                sync_wc_pwup_blocking(&backend, false).await;
                 backend.emit_signal(DbusSignalEvent::WaterCoolerStatusChanged {
                     status: "disconnected".to_string(),
                 });

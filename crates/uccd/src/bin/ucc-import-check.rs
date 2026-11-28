@@ -3,6 +3,8 @@
 //! Offline configuration import preflight check (`ISSUE-04`).
 //! Never opens hardware, D-Bus, or installed settings.
 
+#![cfg_attr(not(windows), forbid(unsafe_code))]
+
 use serde_json::{json, Value};
 use std::fs;
 use std::path::Path;

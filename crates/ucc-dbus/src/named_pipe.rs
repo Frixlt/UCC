@@ -17,22 +17,24 @@ use crate::ipc::{
     IpcRequest, IpcResponse, MAX_IPC_FRAME_BYTES, WINDOWS_NAMED_PIPE_PATH,
 };
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 /// Default SDDL DACL for `\\.\pipe\ucc-rusted`:
 /// - `D:P` — Protected DACL (no inherited ACEs)
 /// - `(A;;GA;;;SY)` — LocalSystem: Generic All
 /// - `(A;;GA;;;BA)` — Local Administrators: Generic All
-/// - `(A;;GRGW;;;IU)` — Interactive local users: Generic Read + Generic Write
+/// - `(A;;0x0012019b;;;IU)` — Interactive local users: Read/Write data & attributes ONLY
+///   (explicitly excludes `FILE_CREATE_PIPE_INSTANCE` which `GW`/`GENERIC_WRITE` would grant).
 ///
 /// Explicitly omits `WD` (Everyone), `AN` (Anonymous), `NU` (Network), `AU` (Authenticated Users),
 /// and `BG` (Built-in Guests).
-pub const WINDOWS_PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)";
+pub const WINDOWS_PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019b;;;IU)";
 
 const REQUIRED_ALLOW_SIDS: &[&str] = &["SY", "BA", "IU"];
-const ALLOWED_INTERACTIVE_RIGHTS: &[&str] = &["GRGW", "GWGR", "GR", "GW"];
+const ALLOWED_INTERACTIVE_RIGHTS: &[&str] = &["0X0012019B", "GR"];
 
 fn is_allow_ace_type(ace_type: &str) -> bool {
     matches!(ace_type, "A" | "OA" | "XA" | "ZA")
@@ -170,7 +172,7 @@ impl PipeAclPolicy {
                 PipeAce {
                     ace_type: "A".to_string(),
                     ace_flags: String::new(),
-                    rights: "GRGW".to_string(),
+                    rights: "0X0012019B".to_string(),
                     object_guid: String::new(),
                     inherit_object_guid: String::new(),
                     account_sid: "IU".to_string(),
@@ -234,7 +236,9 @@ pub enum NamedPipeError {
 /// A single connected client session over a Named Pipe transport.
 pub trait NamedPipeConnection: Send {
     /// Returns the verified caller identity for this client connection.
-    fn caller_identity(&self) -> CallerIdentity;
+    ///
+    /// Strictly fail-closed: implementations must return `Err` if identity verification fails.
+    fn caller_identity(&self) -> Result<CallerIdentity, NamedPipeError>;
 
     /// Reads one newline-delimited UTF-8 frame bounded by `max_bytes`.
     /// Returns `Ok(None)` on clean EOF.
@@ -281,8 +285,8 @@ impl MockNamedPipeConnection {
 }
 
 impl NamedPipeConnection for MockNamedPipeConnection {
-    fn caller_identity(&self) -> CallerIdentity {
-        self.caller.clone()
+    fn caller_identity(&self) -> Result<CallerIdentity, NamedPipeError> {
+        Ok(self.caller.clone())
     }
 
     fn read_frame(&mut self, max_bytes: usize) -> Result<Option<String>, NamedPipeError> {
@@ -379,12 +383,86 @@ pub struct ServerStats {
     pub rejected_frames: usize,
 }
 
+/// Default maximum concurrent Named Pipe client worker threads.
+pub const DEFAULT_MAX_PIPE_WORKERS: usize = 16;
+/// Default timeout waiting for a bounded worker slot before rejecting a new connection.
+pub const DEFAULT_WORKER_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Default per-connection session timeout.
+pub const DEFAULT_CONNECTION_TIMEOUT: Duration = Duration::from_secs(300);
+
+struct BoundedWorkerPool {
+    available: Mutex<usize>,
+    cvar: Condvar,
+}
+
+struct WorkerPermit<'a> {
+    pool: &'a BoundedWorkerPool,
+}
+
+impl Drop for WorkerPermit<'_> {
+    fn drop(&mut self) {
+        let mut avail = self
+            .pool
+            .available
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *avail += 1;
+        self.pool.cvar.notify_one();
+    }
+}
+
+impl BoundedWorkerPool {
+    fn new(max_workers: usize) -> Self {
+        Self {
+            available: Mutex::new(max_workers.max(1)),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn acquire_timeout(&self, timeout: Duration) -> Option<WorkerPermit<'_>> {
+        let deadline = Instant::now() + timeout;
+        let mut avail = self.available.lock().unwrap_or_else(|e| e.into_inner());
+        while *avail == 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let (guard, res) = self
+                .cvar
+                .wait_timeout(avail, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|e| e.into_inner());
+            avail = guard;
+            if res.timed_out() && *avail == 0 {
+                return None;
+            }
+        }
+        *avail -= 1;
+        Some(WorkerPermit { pool: self })
+    }
+}
+
+struct ClientDisconnectGuard<'a> {
+    backend: &'a dyn UccdBackend,
+    principal: Option<String>,
+}
+
+impl Drop for ClientDisconnectGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(ref principal) = self.principal {
+            self.backend.on_client_disconnected(principal);
+        }
+    }
+}
+
 /// Framed JSON-RPC server running over any [`NamedPipeTransport`].
 pub struct NamedPipeServer<T: NamedPipeTransport> {
     transport: T,
     backend: Arc<dyn UccdBackend>,
     shutdown: Arc<AtomicBool>,
     max_frame_bytes: usize,
+    max_workers: usize,
+    worker_acquire_timeout: Duration,
+    connection_timeout: Duration,
 }
 
 impl<T: NamedPipeTransport> NamedPipeServer<T> {
@@ -404,7 +482,23 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
             backend,
             shutdown,
             max_frame_bytes: MAX_IPC_FRAME_BYTES,
+            max_workers: DEFAULT_MAX_PIPE_WORKERS,
+            worker_acquire_timeout: DEFAULT_WORKER_ACQUIRE_TIMEOUT,
+            connection_timeout: DEFAULT_CONNECTION_TIMEOUT,
         }
+    }
+
+    /// Configures bounded worker concurrency and timeouts for this server.
+    pub fn with_worker_limits(
+        mut self,
+        max_workers: usize,
+        worker_acquire_timeout: Duration,
+        connection_timeout: Duration,
+    ) -> Self {
+        self.max_workers = max_workers.max(1);
+        self.worker_acquire_timeout = worker_acquire_timeout;
+        self.connection_timeout = connection_timeout;
+        self
     }
 
     /// Returns a cloned handle to the server's cooperative shutdown flag.
@@ -427,7 +521,10 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
         &self.transport
     }
 
-    /// Serves all frames on a single client connection until EOF, shutdown, or oversized frame.
+    /// Serves all frames on a single client connection until EOF, shutdown, timeout, or error.
+    ///
+    /// Guarantees `backend.on_client_disconnected(&caller.principal)` is invoked when the
+    /// connection terminates (preventing `RegisterPowerRequest` leaks).
     ///
     /// Returns `(requests_served, rejected_frames)`.
     pub fn serve_connection(
@@ -435,21 +532,40 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
         conn: &mut T::Connection,
     ) -> Result<(usize, usize), NamedPipeError> {
         let mut caller: Option<CallerIdentity> = None;
+        let mut disconnect_guard = ClientDisconnectGuard {
+            backend: self.backend.as_ref(),
+            principal: None,
+        };
         let mut requests_served = 0usize;
         let mut rejected_frames = 0usize;
+        let started_at = Instant::now();
 
         while !self.is_shutdown() {
+            if started_at.elapsed() >= self.connection_timeout {
+                tracing::warn!(
+                    "Closing Named Pipe connection after reaching timeout {:?}",
+                    self.connection_timeout
+                );
+                break;
+            }
             match conn.read_frame(self.max_frame_bytes) {
                 Ok(None) => break,
                 Ok(Some(raw_frame)) => {
-                    let caller = caller.get_or_insert_with(|| conn.caller_identity());
+                    let caller_ref = match caller {
+                        Some(ref id) => id,
+                        None => {
+                            let id = conn.caller_identity()?;
+                            disconnect_guard.principal = Some(id.principal.clone());
+                            caller.insert(id)
+                        }
+                    };
                     let resp = match decode_frame_bounded::<IpcRequest>(
                         &raw_frame,
                         self.max_frame_bytes,
                     ) {
                         Ok(req) => {
                             requests_served += 1;
-                            dispatch_json_rpc_with_identity(self.backend.as_ref(), &req, caller)
+                            dispatch_json_rpc_with_identity(self.backend.as_ref(), &req, caller_ref)
                         }
                         Err(err) => {
                             rejected_frames += 1;
@@ -478,22 +594,86 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
             }
         }
 
+        drop(disconnect_guard);
         Ok((requests_served, rejected_frames))
     }
 
-    /// Accepts and serves connections until shutdown is requested or the transport drains.
+    /// Accepts and serves connections in a bounded worker pool until shutdown is requested
+    /// or the transport drains.
     pub fn run_until_shutdown(&self) -> Result<ServerStats, NamedPipeError> {
-        let mut stats = ServerStats::default();
-        while !self.is_shutdown() {
-            let Some(mut conn) = self.transport.accept()? else {
-                break;
-            };
-            stats.connections_served += 1;
-            let (reqs, rejected) = self.serve_connection(&mut conn)?;
-            stats.requests_served += reqs;
-            stats.rejected_frames += rejected;
+        let connections_served = AtomicUsize::new(0);
+        let requests_served = AtomicUsize::new(0);
+        let rejected_frames = AtomicUsize::new(0);
+        let pool = BoundedWorkerPool::new(self.max_workers);
+        let mut accept_err: Option<NamedPipeError> = None;
+
+        std::thread::scope(|scope| {
+            while !self.is_shutdown() {
+                let conn = match self.transport.accept() {
+                    Ok(Some(c)) => c,
+                    Ok(None) => break,
+                    Err(err) => {
+                        accept_err = Some(err);
+                        break;
+                    }
+                };
+                let Some(permit) = pool.acquire_timeout(self.worker_acquire_timeout) else {
+                    tracing::warn!(
+                        "Dropping Named Pipe connection: bounded worker pool ({}) saturated after {:?}",
+                        self.max_workers,
+                        self.worker_acquire_timeout
+                    );
+                    drop(conn);
+                    continue;
+                };
+                let req_counter = &requests_served;
+                let rej_counter = &rejected_frames;
+                let spawn_res = std::thread::Builder::new()
+                    .name("uccd-pipe-worker".to_string())
+                    .spawn_scoped(scope, move || {
+                        let _permit = permit;
+                        let mut conn = conn;
+                        let outcome =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                self.serve_connection(&mut conn)
+                            }));
+                        match outcome {
+                            Ok(Ok((reqs, rejected))) => {
+                                req_counter.fetch_add(reqs, Ordering::Relaxed);
+                                rej_counter.fetch_add(rejected, Ordering::Relaxed);
+                            }
+                            Ok(Err(err)) => {
+                                tracing::warn!(
+                                    "Named Pipe client session terminated with error: {err}"
+                                );
+                            }
+                            Err(_) => {
+                                tracing::error!(
+                                    "Named Pipe worker thread panicked while serving client session"
+                                );
+                            }
+                        }
+                    });
+                match spawn_res {
+                    Ok(_) => {
+                        connections_served.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(err) => {
+                        tracing::error!("Failed to spawn Named Pipe worker thread: {err}");
+                    }
+                }
+            }
+        });
+
+        if let Some(err) = accept_err {
+            return Err(err);
         }
-        Ok(stats)
+
+        Ok(ServerStats {
+            connections_served: connections_served.load(Ordering::Relaxed),
+            requests_served: requests_served.load(Ordering::Relaxed),
+            rejected_frames: rejected_frames.load(Ordering::Relaxed),
+        })
     }
 }
 
@@ -514,9 +694,14 @@ mod win32 {
     const SDDL_REVISION_1: u32 = 1;
     const ERROR_PIPE_CONNECTED: u32 = 535;
     const ERROR_BROKEN_PIPE: u32 = 109;
-    const GENERIC_READ: u32 = 0x8000_0000;
-    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const PIPE_CLIENT_ACCESS: u32 = 0x0012_019b;
     const OPEN_EXISTING: u32 = 3;
+    const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
+    const SECURITY_IDENTIFICATION_FLAG: u32 = 0x0001_0000;
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_IMPERSONATION_LEVEL_CLASS: u32 = 9;
+    const SECURITY_IDENTIFICATION: u32 = 1;
+    const WIN_INTERACTIVE_SID: u32 = 11;
     const WIN_BUILTIN_ADMINISTRATORS_SID: u32 = 26;
     const WIN_LOCAL_SYSTEM_SID: u32 = 22;
 
@@ -575,6 +760,7 @@ mod win32 {
             h_named_pipe: *mut c_void,
             client_process_id: *mut u32,
         ) -> i32;
+        fn GetCurrentThread() -> *mut c_void;
         fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
         fn GetLastError() -> u32;
     }
@@ -594,6 +780,19 @@ mod win32 {
             domain_sid: *const c_void,
             p_sid: *mut c_void,
             cb_sid: *mut u32,
+        ) -> i32;
+        fn OpenThreadToken(
+            thread_handle: *mut c_void,
+            desired_access: u32,
+            open_as_self: i32,
+            token_handle: *mut *mut c_void,
+        ) -> i32;
+        fn GetTokenInformation(
+            token_handle: *mut c_void,
+            token_information_class: u32,
+            token_information: *mut c_void,
+            token_information_length: u32,
+            return_length: *mut u32,
         ) -> i32;
         fn CheckTokenMembership(
             token_handle: *mut c_void,
@@ -716,34 +915,98 @@ mod win32 {
     fn pipe_client_principal(handle: *mut c_void, role: &str) -> String {
         let mut pid: u32 = 0;
         // SAFETY: `handle` is an active connected named pipe handle and `pid` is valid.
+        let conn_id = next_fallback_conn_id();
         if unsafe { GetNamedPipeClientProcessId(handle, &mut pid) } != 0 && pid != 0 {
-            format!("{role}:pid:{pid}")
+            format!("{role}:pid:{pid}:conn:{conn_id}")
         } else {
-            format!("{role}:conn:{}", next_fallback_conn_id())
+            format!("{role}:conn:{conn_id}")
         }
     }
 
-    fn inspect_pipe_client_identity(handle: *mut c_void) -> CallerIdentity {
+    struct ImpersonationGuard;
+
+    impl Drop for ImpersonationGuard {
+        fn drop(&mut self) {
+            // SAFETY: Always revert impersonation before returning to daemon context;
+            // abort immediately if reverting fails so the service never runs under a client token.
+            if unsafe { RevertToSelf() } == 0 {
+                std::process::abort();
+            }
+        }
+    }
+
+    fn inspect_pipe_client_identity(handle: *mut c_void) -> Result<CallerIdentity, NamedPipeError> {
         // SAFETY: `handle` is an active connected named pipe handle.
         if unsafe { ImpersonateNamedPipeClient(handle) } == 0 {
-            return CallerIdentity::interactive(pipe_client_principal(
-                handle,
-                "windows-pipe-client",
-            ));
+            let err = unsafe { GetLastError() };
+            return Err(NamedPipeError::Io(format!(
+                "ImpersonateNamedPipeClient failed (Win32 error {err})"
+            )));
         }
+        let _revert_guard = ImpersonationGuard;
+
+        let mut raw_token: *mut c_void = ptr::null_mut();
+        // SAFETY: Querying the current thread's impersonation token opened as self.
+        if unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut raw_token) } == 0 {
+            let err = unsafe { GetLastError() };
+            return Err(NamedPipeError::Io(format!(
+                "OpenThreadToken failed (Win32 error {err})"
+            )));
+        }
+        let Some(token) = Win32Handle::new(raw_token) else {
+            return Err(NamedPipeError::Io(
+                "OpenThreadToken returned an invalid handle".to_string(),
+            ));
+        };
+
+        let mut imp_level: u32 = 0;
+        let mut ret_len: u32 = 0;
+        // SAFETY: `imp_level` and `ret_len` are valid stack locals for TokenImpersonationLevel.
+        let ok = unsafe {
+            GetTokenInformation(
+                token.as_raw(),
+                TOKEN_IMPERSONATION_LEVEL_CLASS,
+                (&mut imp_level as *mut u32).cast::<c_void>(),
+                std::mem::size_of::<u32>() as u32,
+                &mut ret_len,
+            )
+        };
+        if ok == 0 || ret_len != std::mem::size_of::<u32>() as u32 {
+            let err = unsafe { GetLastError() };
+            return Err(NamedPipeError::Io(format!(
+                "GetTokenInformation(TokenImpersonationLevel) failed (Win32 error {err})"
+            )));
+        }
+        if imp_level < SECURITY_IDENTIFICATION {
+            return Err(NamedPipeError::Io(format!(
+                "client impersonation level {imp_level} is below SecurityIdentification"
+            )));
+        }
+
         let is_system = is_impersonated_member_of(WIN_LOCAL_SYSTEM_SID);
         let is_admin = !is_system && is_impersonated_member_of(WIN_BUILTIN_ADMINISTRATORS_SID);
-        // SAFETY: Always revert impersonation before returning to daemon context;
-        // abort immediately if reverting fails so the service never runs under a client token.
-        if unsafe { RevertToSelf() } == 0 {
-            std::process::abort();
-        }
+        let is_interactive =
+            !is_system && !is_admin && is_impersonated_member_of(WIN_INTERACTIVE_SID);
+
+        drop(token);
+        drop(_revert_guard);
+
         if is_system {
-            CallerIdentity::privileged(pipe_client_principal(handle, "SY"))
+            Ok(CallerIdentity::privileged(pipe_client_principal(
+                handle, "SY",
+            )))
         } else if is_admin {
-            CallerIdentity::privileged(pipe_client_principal(handle, "BA"))
+            Ok(CallerIdentity::privileged(pipe_client_principal(
+                handle, "BA",
+            )))
+        } else if is_interactive {
+            Ok(CallerIdentity::interactive(pipe_client_principal(
+                handle, "IU",
+            )))
         } else {
-            CallerIdentity::interactive(pipe_client_principal(handle, "IU"))
+            Err(NamedPipeError::Io(
+                "pipe client token is not a member of SY, BA, or IU".to_string(),
+            ))
         }
     }
 
@@ -860,14 +1123,14 @@ mod win32 {
     }
 
     impl NamedPipeConnection for Win32NamedPipeConnection {
-        fn caller_identity(&self) -> CallerIdentity {
+        fn caller_identity(&self) -> Result<CallerIdentity, NamedPipeError> {
             let mut cached = self.caller.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(ref id) = *cached {
-                return id.clone();
+                return Ok(id.clone());
             }
-            let id = inspect_pipe_client_identity(self.handle.as_raw());
+            let id = inspect_pipe_client_identity(self.handle.as_raw())?;
             *cached = Some(id.clone());
-            id
+            Ok(id)
         }
 
         fn read_frame(&mut self, max_bytes: usize) -> Result<Option<String>, NamedPipeError> {
@@ -875,7 +1138,8 @@ mod win32 {
             if frame.is_some() {
                 let mut cached = self.caller.lock().unwrap_or_else(|e| e.into_inner());
                 if cached.is_none() {
-                    *cached = Some(inspect_pipe_client_identity(self.handle.as_raw()));
+                    let id = inspect_pipe_client_identity(self.handle.as_raw())?;
+                    *cached = Some(id);
                 }
             }
             Ok(frame)
@@ -1039,11 +1303,11 @@ mod win32 {
             let raw_handle = unsafe {
                 CreateFileW(
                     wide_name.as_ptr(),
-                    GENERIC_READ | GENERIC_WRITE,
+                    PIPE_CLIENT_ACCESS,
                     0,
                     ptr::null(),
                     OPEN_EXISTING,
-                    0,
+                    SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION_FLAG,
                     ptr::null_mut(),
                 )
             };

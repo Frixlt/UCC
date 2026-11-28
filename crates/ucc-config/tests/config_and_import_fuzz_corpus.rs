@@ -1254,8 +1254,9 @@ fn fuzz_domain4_backup_recovery_and_persistence_invariants() {
     // 3. Orphan temp file cleanup leaves legitimate files intact.
     let clean_dir = tmp.path().join("cleanup");
     fs::create_dir_all(&clean_dir).expect("mkdir cleanup");
-    fs::write(clean_dir.join(".settings.json.tmp.1.1"), b"x").expect("write tmp");
-    fs::write(clean_dir.join(".settings.json.tmp_restore.2.2"), b"y").expect("write tmp_restore");
+    fs::write(clean_dir.join(".settings.json.tmp.9999991.1"), b"x").expect("write tmp");
+    fs::write(clean_dir.join(".settings.json.tmp_restore.9999992.2"), b"y")
+        .expect("write tmp_restore");
     fs::write(clean_dir.join("settings.json"), &valid_v1_bytes).expect("write settings");
     fs::write(clean_dir.join("settings.json.bak"), &valid_v1_bytes).expect("write bak");
     let removed = cleanup_temp_files(&clean_dir).expect("cleanup");

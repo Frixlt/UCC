@@ -346,9 +346,39 @@ impl Drop for SenderAuthGuard {
     }
 }
 
-fn should_try_legacy_action(err: &zbus::Error) -> bool {
-    let text = err.to_string();
-    text.contains("Action") || text.contains("does not exist") || text.contains("NotFound")
+/// Returns `true` only when Polkit explicitly reports that a canonical `com.uniwill.uccd.*`
+/// action ID is not registered / not found, so we can fall back to the legacy `de.uniwill.uccd.*`
+/// policy action without spuriously retrying on unrelated errors (e.g. "Action cancelled").
+pub fn should_try_legacy_action(err: &zbus::Error) -> bool {
+    const CANONICAL_ACTIONS: &[&str] = &[ACTION_READ, ACTION_CONTROL, ACTION_MANAGE_HARDWARE];
+
+    let zbus::Error::MethodError(err_name, err_msg, _) = err else {
+        return false;
+    };
+
+    let name_str = err_name.as_str();
+    if name_str == "org.freedesktop.PolicyKit1.Error.NotFound" {
+        return true;
+    }
+
+    if name_str != "org.freedesktop.PolicyKit1.Error.Failed" {
+        return false;
+    }
+
+    let Some(msg) = err_msg.as_deref() else {
+        return false;
+    };
+
+    let mentions_canonical = CANONICAL_ACTIONS.iter().any(|id| msg.contains(id));
+    if !mentions_canonical {
+        return false;
+    }
+
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("is not registered")
+        || lower.contains("does not exist")
+        || lower.contains("unknown action")
+        || lower.contains("not found")
 }
 
 impl PolkitAuthorizer {

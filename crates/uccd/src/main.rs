@@ -5,11 +5,16 @@
 //! Provides D-Bus object server for com.uniwill.uccd / de.uniwill.uccd with Polkit authentication,
 //! hardware controllers, and power/thermal profile management.
 
+#![cfg_attr(not(windows), forbid(unsafe_code))]
+
+use nix::errno::Errno;
 use nix::libc;
+use nix::sys::signal::{kill, Signal};
 use nix::sys::stat::fstat;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use nix::unistd::{access, geteuid, AccessFlags, Pid};
+use std::fs::{self, OpenOptions};
+use std::io::Read;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -17,18 +22,19 @@ use std::time::Duration;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use ucc_dbus::PolkitAuthorizer;
-use uccd::{DaemonRuntime, LiveUccdBackend};
+use uccd::{DaemonRuntime, LiveUccdBackend, PidLock};
 
 const DAEMON_NAME: &str = "uccd";
-const PRIMARY_PID_FILE: &str = "/run/uccd.pid";
+const RUNTIME_PID_DIR: &str = "/run/ucc";
+const RUNTIME_PID_FILE: &str = "/run/ucc/uccd.pid";
+const FALLBACK_SYSTEM_PID_FILE: &str = "/run/uccd.pid";
 
 fn resolve_pid_file() -> PathBuf {
-    #[cfg(unix)]
-    {
-        use nix::unistd::{access, AccessFlags};
-        if access("/run", AccessFlags::W_OK).is_ok() {
-            return PathBuf::from(PRIMARY_PID_FILE);
-        }
+    if access(RUNTIME_PID_DIR, AccessFlags::W_OK).is_ok() {
+        return PathBuf::from(RUNTIME_PID_FILE);
+    }
+    if access("/run", AccessFlags::W_OK).is_ok() {
+        return PathBuf::from(FALLBACK_SYSTEM_PID_FILE);
     }
     if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") {
         let runtime_path = PathBuf::from(runtime_dir);
@@ -36,115 +42,91 @@ fn resolve_pid_file() -> PathBuf {
             return runtime_path.join("uccd.pid");
         }
     }
-    PathBuf::from(format!("/run/user/{}/uccd.pid", unsafe { libc::geteuid() }))
+    PathBuf::from(format!("/run/user/{}/uccd.pid", geteuid().as_raw()))
 }
 
-struct PidLock {
-    file: File,
-    path: PathBuf,
+fn parse_proc_starttime(stat_contents: &str) -> Option<u64> {
+    // `/proc/<pid>/stat` format: `<pid> (<comm>) <state> <ppid> ...` where `<comm>` may contain
+    // spaces or parentheses, so anchor after the final `')'`. Field 22 (`starttime`) is index 19
+    // in the whitespace-separated tail after `')'`.
+    let tail = stat_contents.rsplit_once(')')?.1;
+    tail.split_whitespace().nth(19)?.parse::<u64>().ok()
 }
 
-impl PidLock {
-    fn acquire(path: &Path) -> Result<Self, String> {
-        use std::os::unix::fs::MetadataExt;
-
-        const MAX_ATTEMPTS: usize = 5;
-        for _ in 0..MAX_ATTEMPTS {
-            // Refuse to follow symlinks to protect external files
-            if let Ok(meta) = fs::symlink_metadata(path) {
-                if meta.file_type().is_symlink() {
-                    return Err(format!("PID file {} is a symlink", path.display()));
-                }
-            }
-
-            let mut opts = OpenOptions::new();
-            opts.read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .mode(0o600);
-            #[cfg(unix)]
-            {
-                opts.custom_flags(libc::O_NOFOLLOW);
-            }
-
-            let file = opts
-                .open(path)
-                .map_err(|e| format!("Failed to open/create PID file {}: {e}", path.display()))?;
-
-            let fd = file.as_raw_fd();
-            let st = fstat(fd)
-                .map_err(|e| format!("Failed to stat PID file {}: {e}", path.display()))?;
-            if (st.st_mode & libc::S_IFMT) != libc::S_IFREG
-                || st.st_uid != unsafe { libc::geteuid() }
-            {
-                return Err(format!(
-                    "PID file {} is not a regular file owned by current UID",
-                    path.display()
-                ));
-            }
-            let ret = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
-            if ret != 0 {
-                let mut existing_pid = String::new();
-                let mut f = &file;
-                let _ = f.read_to_string(&mut existing_pid);
-                return Err(format!(
-                    "Daemon is already running with PID {}",
-                    existing_pid.trim()
-                ));
-            }
-
-            // Verify locked inode still matches the directory entry at `path` (`V2-P2-01`).
-            match fs::symlink_metadata(path) {
-                Ok(meta)
-                    if !meta.file_type().is_symlink()
-                        && meta.dev() == st.st_dev
-                        && meta.ino() == st.st_ino =>
-                {
-                    let mut lock = Self {
-                        file,
-                        path: path.to_path_buf(),
-                    };
-                    lock.write_pid()?;
-                    return Ok(lock);
-                }
-                Ok(meta) if meta.file_type().is_symlink() => {
-                    return Err(format!("PID file {} is a symlink", path.display()));
-                }
-                _ => {
-                    unsafe {
-                        libc::flock(fd, libc::LOCK_UN);
-                    }
-                    continue;
-                }
-            }
+fn parse_proc_status_uids(status_contents: &str) -> Option<(u32, u32)> {
+    for line in status_contents.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            let mut parts = rest.split_whitespace();
+            let real_uid = parts.next()?.parse::<u32>().ok()?;
+            let eff_uid = parts.next()?.parse::<u32>().ok()?;
+            return Some((real_uid, eff_uid));
         }
-        Err(format!(
-            "Failed to acquire stable PID lock on {} after {} attempts",
-            path.display(),
-            MAX_ATTEMPTS
-        ))
+    }
+    None
+}
+
+/// Verifies process identity (UID via `/proc/<pid>` metadata + `/proc/<pid>/status`, exact `comm`,
+/// and monotonic `starttime` from `/proc/<pid>/stat`) to prevent signaling another user's process
+/// or a recycled PID.
+fn verify_daemon_process(
+    pid: i32,
+    expected_uid: u32,
+    expected_starttime: Option<u64>,
+) -> Result<u64, String> {
+    let proc_dir = format!("/proc/{pid}");
+    let dir_meta = fs::metadata(&proc_dir)
+        .map_err(|e| format!("Failed to inspect {proc_dir}: {e}; refusing to signal."))?;
+    if dir_meta.uid() != expected_uid {
+        return Err(format!(
+            "PID {pid} is owned by UID {}, expected UID {expected_uid}; refusing to signal.",
+            dir_meta.uid()
+        ));
     }
 
-    fn write_pid(&mut self) -> Result<(), String> {
-        unsafe {
-            libc::ftruncate(self.file.as_raw_fd(), 0);
-            libc::lseek(self.file.as_raw_fd(), 0, libc::SEEK_SET);
-        }
-        let pid_str = format!("{}\n", std::process::id());
-        self.file
-            .write_all(pid_str.as_bytes())
-            .map_err(|e| format!("Failed to write PID to file: {e}"))?;
-        let _ = self.file.flush();
-        Ok(())
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).map_err(|e| {
+        format!("Failed to verify /proc/{pid}/status UID: {e}; refusing to signal.")
+    })?;
+    let (real_uid, eff_uid) = parse_proc_status_uids(&status)
+        .ok_or_else(|| format!("Failed to parse Uid in /proc/{pid}/status; refusing to signal."))?;
+    if real_uid != expected_uid || eff_uid != expected_uid {
+        return Err(format!(
+            "PID {pid} Uid ({real_uid}/{eff_uid}) does not match current UID {expected_uid}; refusing to signal."
+        ));
     }
+
+    let comm = fs::read_to_string(format!("/proc/{pid}/comm")).map_err(|e| {
+        format!("Failed to verify /proc/{pid}/comm identity: {e}; refusing to signal.")
+    })?;
+    let comm_trimmed = comm.trim();
+    if comm_trimmed != DAEMON_NAME {
+        return Err(format!(
+            "PID {pid} comm ('{comm_trimmed}') does not match daemon name '{DAEMON_NAME}'"
+        ));
+    }
+
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).map_err(|e| {
+        format!("Failed to verify /proc/{pid}/stat starttime: {e}; refusing to signal.")
+    })?;
+    let starttime = parse_proc_starttime(&stat).ok_or_else(|| {
+        format!("Failed to parse starttime from /proc/{pid}/stat; refusing to signal.")
+    })?;
+    if let Some(expected) = expected_starttime {
+        if starttime != expected {
+            return Err(format!(
+                "PID {pid} was recycled (starttime changed from {expected} to {starttime}); refusing to signal."
+            ));
+        }
+    }
+    Ok(starttime)
 }
 
-impl Drop for PidLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-        unsafe {
-            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+fn remove_pid_file_if_same_inode(pid_path: &Path, expected_dev: u64, expected_ino: u64) {
+    if let Ok(meta) = fs::symlink_metadata(pid_path) {
+        if !meta.file_type().is_symlink()
+            && meta.dev() == expected_dev
+            && meta.ino() == expected_ino
+        {
+            let _ = fs::remove_file(pid_path);
         }
     }
 }
@@ -161,11 +143,8 @@ fn stop_daemon(pid_path: &Path) -> i32 {
     }
 
     let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
+    opts.read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
 
     let Ok(mut file) = opts.open(pid_path) else {
         eprintln!(
@@ -175,10 +154,11 @@ fn stop_daemon(pid_path: &Path) -> i32 {
         return 1;
     };
 
-    match fstat(file.as_raw_fd()) {
-        Ok(st)
-            if (st.st_mode & libc::S_IFMT) == libc::S_IFREG
-                && st.st_uid == unsafe { libc::geteuid() } => {}
+    let current_uid = geteuid().as_raw();
+    let (pid_dev, pid_ino) = match fstat(file.as_raw_fd()) {
+        Ok(st) if (st.st_mode & libc::S_IFMT) == libc::S_IFREG && st.st_uid == current_uid => {
+            (st.st_dev, st.st_ino)
+        }
         _ => {
             eprintln!(
                 "PID file {} failed ownership or regular-file verification; refusing to stop.",
@@ -186,7 +166,7 @@ fn stop_daemon(pid_path: &Path) -> i32 {
             );
             return 1;
         }
-    }
+    };
 
     let mut pid_str = String::new();
     if file.read_to_string(&mut pid_str).is_err() {
@@ -194,63 +174,75 @@ fn stop_daemon(pid_path: &Path) -> i32 {
         return 1;
     }
 
-    let Ok(pid) = pid_str.trim().parse::<i32>() else {
+    let Ok(pid_raw) = pid_str.trim().parse::<i32>() else {
         eprintln!("Invalid PID in file: '{}'", pid_str.trim());
         return 1;
     };
 
-    if pid <= 1 {
-        eprintln!("Invalid PID ({pid}); refusing to send signal to system processes.");
+    if pid_raw <= 1 {
+        eprintln!("Invalid PID ({pid_raw}); refusing to send signal to system processes.");
         return 1;
     }
+    let pid = Pid::from_raw(pid_raw);
 
-    // Check if running
-    if unsafe { libc::kill(pid, 0) } != 0 {
-        eprintln!("Daemon process (PID {pid}) is not running.");
-        let _ = fs::remove_file(pid_path);
+    // Check if running.
+    if matches!(kill(pid, None), Err(Errno::ESRCH)) {
+        eprintln!("Daemon process (PID {pid_raw}) is not running.");
+        remove_pid_file_if_same_inode(pid_path, pid_dev, pid_ino);
         return 0;
     }
 
-    // Verify process identity to avoid signaling a recycled PID (fail closed on unreadable comm).
-    match fs::read_to_string(format!("/proc/{pid}/comm")) {
-        Ok(comm) => {
-            let comm_trimmed = comm.trim();
-            if comm_trimmed != DAEMON_NAME {
-                eprintln!(
-                    "PID {pid} comm ('{comm_trimmed}') does not match daemon name '{DAEMON_NAME}'"
-                );
-                return 1;
-            }
+    let initial_starttime = match verify_daemon_process(pid_raw, current_uid, None) {
+        Ok(st) => st,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return 1;
         }
-        Err(err) => {
-            eprintln!("Failed to verify /proc/{pid}/comm identity: {err}; refusing to signal.");
+    };
+
+    // Send SIGTERM.
+    println!("Sending SIGTERM to PID {pid_raw}...");
+    if let Err(err) = kill(pid, Signal::SIGTERM) {
+        if err == Errno::ESRCH {
+            println!("uccd daemon stopped.");
+            remove_pid_file_if_same_inode(pid_path, pid_dev, pid_ino);
+            return 0;
+        }
+        eprintln!("Failed to send SIGTERM to PID {pid_raw}: {err}");
+        return 1;
+    }
+
+    // Wait up to 8 seconds (giving the daemon's 5s graceful shutdown budget headroom).
+    for _ in 0..80 {
+        if matches!(kill(pid, None), Err(Errno::ESRCH)) {
+            println!("uccd daemon stopped.");
+            remove_pid_file_if_same_inode(pid_path, pid_dev, pid_ino);
+            return 0;
+        }
+        if verify_daemon_process(pid_raw, current_uid, Some(initial_starttime)).is_err() {
+            println!("uccd daemon stopped (PID {pid_raw} exited).");
+            remove_pid_file_if_same_inode(pid_path, pid_dev, pid_ino);
+            return 0;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // Re-verify process identity and starttime before escalating to SIGKILL.
+    if let Err(msg) = verify_daemon_process(pid_raw, current_uid, Some(initial_starttime)) {
+        eprintln!("Skipping SIGKILL: {msg}");
+        remove_pid_file_if_same_inode(pid_path, pid_dev, pid_ino);
+        return 0;
+    }
+
+    eprintln!("Daemon did not exit gracefully within 8s. Sending SIGKILL...");
+    if let Err(err) = kill(pid, Signal::SIGKILL) {
+        if err != Errno::ESRCH {
+            eprintln!("Failed to send SIGKILL to PID {pid_raw}: {err}");
             return 1;
         }
     }
-
-    // Send SIGTERM
-    println!("Sending SIGTERM to PID {pid}...");
-    unsafe {
-        libc::kill(pid, libc::SIGTERM);
-    }
-
-    // Wait up to 8 seconds (giving the daemon's 5s graceful shutdown budget headroom)
-    for _ in 0..80 {
-        if unsafe { libc::kill(pid, 0) } != 0 {
-            println!("uccd daemon stopped.");
-            let _ = fs::remove_file(pid_path);
-            return 0;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-
-    // Force kill if still running
-    eprintln!("Daemon did not exit gracefully within 8s. Sending SIGKILL...");
-    unsafe {
-        libc::kill(pid, libc::SIGKILL);
-    }
-    std::thread::sleep(std::time::Duration::from_millis(200));
-    let _ = fs::remove_file(pid_path);
+    std::thread::sleep(Duration::from_millis(200));
+    remove_pid_file_if_same_inode(pid_path, pid_dev, pid_ino);
     println!("uccd daemon force-killed.");
     0
 }
@@ -341,8 +333,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Connect to D-Bus without acquiring com.uniwill.uccd yet: register objects BEFORE
     // requesting the well-known name so Type=dbus activation sees ready endpoints immediately (M8.2).
     // Fail closed when the system D-Bus is unavailable unless an explicit non-root test flag opts in.
-    let allow_session_fallback = std::env::var("UCC_ALLOW_SESSION_BUS").as_deref() == Ok("1")
-        && unsafe { libc::geteuid() } != 0;
+    let allow_session_fallback =
+        std::env::var("UCC_ALLOW_SESSION_BUS").as_deref() == Ok("1") && geteuid().as_raw() != 0;
     let (connection, bus_label) = match zbus::connection::Builder::system() {
         Ok(builder) => match builder.build().await {
             Ok(conn) => (conn, "system"),

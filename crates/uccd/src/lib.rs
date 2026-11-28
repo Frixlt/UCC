@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Library components of `uccd`: real hardware backend, orchestrator runtime, lid/wakeup policy,
-//! volatile sleep-state persistence, and Windows Service Control Manager lifecycle wrapper.
+//! volatile sleep-state persistence, PID lock management, and Windows Service Control Manager
+//! lifecycle wrapper.
+
+#![cfg_attr(not(windows), forbid(unsafe_code))]
 
 pub mod backend;
 pub mod lid;
@@ -23,8 +26,8 @@ pub use lid::{
 };
 pub use orchestrator::DaemonRuntime;
 pub use sleep_state::{
-    prepare_sleep, resume_sleep, SleepOperations, SleepState, SleepStateStore,
-    DEFAULT_SLEEP_STATE_PATH,
+    prepare_sleep, prepare_sleep_with_ec_handoff, resolve_systemctl_bin, resume_sleep,
+    SleepOperations, SleepState, SleepStateStore, DEFAULT_SLEEP_STATE_PATH,
 };
 #[cfg(windows)]
 pub use windows_service::{run_windows_service, Win32ServiceStatusReporter};
@@ -35,3 +38,140 @@ pub use windows_service::{
     SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, WINDOWS_SERVICE_DISPLAY_NAME,
     WINDOWS_SERVICE_NAME,
 };
+
+#[cfg(unix)]
+mod pid_lock_unix {
+    use nix::fcntl::{Flock, FlockArg};
+    use nix::libc;
+    use nix::sys::stat::fstat;
+    use nix::unistd::geteuid;
+    use std::fs::{self, File, OpenOptions};
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::io::AsRawFd;
+    use std::path::{Path, PathBuf};
+
+    /// Exclusive advisory-locked PID file that verifies `(dev, ino)` before unlinking on drop
+    /// so a replaced lockfile belonging to another daemon instance is never removed.
+    pub struct PidLock {
+        lock: Option<Flock<File>>,
+        path: PathBuf,
+        dev: u64,
+        ino: u64,
+    }
+
+    impl PidLock {
+        pub fn acquire(path: &Path) -> Result<Self, String> {
+            const MAX_ATTEMPTS: usize = 5;
+            let current_uid = geteuid().as_raw();
+
+            for _ in 0..MAX_ATTEMPTS {
+                // Refuse to follow symlinks to protect external files.
+                if let Ok(meta) = fs::symlink_metadata(path) {
+                    if meta.file_type().is_symlink() {
+                        return Err(format!("PID file {} is a symlink", path.display()));
+                    }
+                }
+
+                let mut opts = OpenOptions::new();
+                opts.read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+
+                let file = opts.open(path).map_err(|e| {
+                    format!("Failed to open/create PID file {}: {e}", path.display())
+                })?;
+
+                let st = fstat(file.as_raw_fd())
+                    .map_err(|e| format!("Failed to stat PID file {}: {e}", path.display()))?;
+                if (st.st_mode & libc::S_IFMT) != libc::S_IFREG || st.st_uid != current_uid {
+                    return Err(format!(
+                        "PID file {} is not a regular file owned by current UID",
+                        path.display()
+                    ));
+                }
+
+                let locked = match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
+                    Ok(guard) => guard,
+                    Err((mut unlocked_file, _errno)) => {
+                        let mut existing_pid = String::new();
+                        let _ = unlocked_file.read_to_string(&mut existing_pid);
+                        return Err(format!(
+                            "Daemon is already running with PID {}",
+                            existing_pid.trim()
+                        ));
+                    }
+                };
+
+                // Verify locked inode still matches the directory entry at `path` (`V2-P2-01`).
+                match fs::symlink_metadata(path) {
+                    Ok(meta)
+                        if !meta.file_type().is_symlink()
+                            && meta.dev() == st.st_dev
+                            && meta.ino() == st.st_ino =>
+                    {
+                        let mut pid_lock = Self {
+                            lock: Some(locked),
+                            path: path.to_path_buf(),
+                            dev: st.st_dev,
+                            ino: st.st_ino,
+                        };
+                        pid_lock.write_pid()?;
+                        return Ok(pid_lock);
+                    }
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        let _ = locked.unlock();
+                        return Err(format!("PID file {} is a symlink", path.display()));
+                    }
+                    _ => {
+                        let _ = locked.unlock();
+                        continue;
+                    }
+                }
+            }
+            Err(format!(
+                "Failed to acquire stable PID lock on {} after {} attempts",
+                path.display(),
+                MAX_ATTEMPTS
+            ))
+        }
+
+        fn write_pid(&mut self) -> Result<(), String> {
+            let file = self
+                .lock
+                .as_deref_mut()
+                .ok_or_else(|| "PID lock file handle missing".to_string())?;
+            file.set_len(0)
+                .map_err(|e| format!("Failed to truncate PID file: {e}"))?;
+            file.seek(SeekFrom::Start(0))
+                .map_err(|e| format!("Failed to seek PID file: {e}"))?;
+            let pid_str = format!("{}\n", std::process::id());
+            file.write_all(pid_str.as_bytes())
+                .map_err(|e| format!("Failed to write PID to file: {e}"))?;
+            let _ = file.flush();
+            Ok(())
+        }
+    }
+
+    impl Drop for PidLock {
+        fn drop(&mut self) {
+            if let Ok(meta) = fs::symlink_metadata(&self.path) {
+                if !meta.file_type().is_symlink()
+                    && meta.dev() == self.dev
+                    && meta.ino() == self.ino
+                {
+                    let _ = fs::remove_file(&self.path);
+                }
+            }
+            if let Some(lock) = self.lock.take() {
+                let _ = lock.unlock();
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+pub use pid_lock_unix::PidLock;

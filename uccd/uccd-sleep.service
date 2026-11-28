@@ -14,8 +14,24 @@ ExecStart=/usr/lib/ucc/ucc-sleep prepare
 ExecStopPost=/usr/lib/ucc/ucc-sleep resume
 TimeoutStartSec=60s
 TimeoutStopSec=30s
+RuntimeDirectory=ucc
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
 User=root
 UMask=0077
+
+# Security hardening
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+ReadWritePaths=/run/ucc /sys/devices
 
 [Install]
 RequiredBy=sleep.target

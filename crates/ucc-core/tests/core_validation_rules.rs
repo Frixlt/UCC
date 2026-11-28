@@ -172,8 +172,8 @@ fn profile_manual_fan_speed_and_pump_voltage_deserialization_bounds() {
         assert!(out["fan"].get("manualPumpVoltage").is_none());
     }
 
-    // 3. Out-of-range manualFanSpeed in JSON (-2, 101, 1000) normalizes to None on deserialize,
-    //    while direct struct assignment > 100 is rejected by validate().
+    // 3. Out-of-range manualFanSpeed in JSON (-2, 101, 1000) is rejected on deserialize,
+    //    and direct struct assignment > 100 is rejected by validate().
     for oob_fan in [-2i64, 101, 1000] {
         let payload = json!({
             "id": "manual-fan-oob",
@@ -182,10 +182,11 @@ fn profile_manual_fan_speed_and_pump_voltage_deserialization_bounds() {
                 "manualFanSpeed": oob_fan
             }
         });
-        let prof: UccProfile =
-            serde_json::from_value(payload).expect("out-of-range manualFanSpeed normalizes");
-        assert_eq!(prof.fan.manual_fan_speed, None);
-        assert!(prof.validate().is_ok());
+        let res: Result<UccProfile, _> = serde_json::from_value(payload);
+        assert!(
+            res.is_err(),
+            "out-of-range manualFanSpeed {oob_fan} must be rejected on deserialize"
+        );
     }
     let mut direct_oob = UccProfile::new("direct-fan-oob", "Direct Fan OOB");
     direct_oob.fan.manual_fan_speed = Some(101);
@@ -194,21 +195,18 @@ fn profile_manual_fan_speed_and_pump_voltage_deserialization_bounds() {
         Err(ValidationError::InvalidFanSpeed { speed: 101 })
     );
 
-    // 4. Negative manualPumpVoltage (e.g. -5) normalizes to None, whereas forbidden/out-of-range
-    //    non-negative codes (1 = V12, 5, 99) deserialize as Some(code) and fail validate().
-    let neg_pump_payload = json!({
-        "id": "manual-pump-neg",
-        "name": "Manual Pump Neg",
-        "fan": {
-            "manualPumpVoltage": -5
-        }
-    });
-    let neg_pump_prof: UccProfile =
-        serde_json::from_value(neg_pump_payload).expect("negative pump code normalizes to None");
-    assert_eq!(neg_pump_prof.fan.manual_pump_voltage, None);
-    assert!(neg_pump_prof.validate().is_ok());
+    // 4. Only -1 is a sentinel for manualPumpVoltage; -5 and invalid/V12 codes (1, 5, 99)
+    //    are rejected immediately at the serde boundary, and direct struct mutation is caught by validate().
+    let sentinel_pump_prof: UccProfile = serde_json::from_value(json!({
+        "id": "manual-pump-sentinel",
+        "name": "Manual Pump Sentinel",
+        "fan": { "manualPumpVoltage": -1 }
+    }))
+    .expect("-1 sentinel normalizes to None");
+    assert_eq!(sentinel_pump_prof.fan.manual_pump_voltage, None);
+    assert!(sentinel_pump_prof.validate().is_ok());
 
-    for invalid_code in [1i32, 5, 99] {
+    for invalid_code in [-5i32, -2, 1, 5, 99] {
         let payload = json!({
             "id": "manual-pump-invalid",
             "name": "Manual Pump Invalid",
@@ -216,9 +214,12 @@ fn profile_manual_fan_speed_and_pump_voltage_deserialization_bounds() {
                 "manualPumpVoltage": invalid_code
             }
         });
-        let prof: UccProfile = serde_json::from_value(payload)
-            .expect("non-negative pump code deserializes before validation");
-        assert_eq!(prof.fan.manual_pump_voltage, Some(invalid_code));
+        assert!(
+            serde_json::from_value::<UccProfile>(payload).is_err(),
+            "manualPumpVoltage {invalid_code} must be rejected during deserialization"
+        );
+        let mut prof = UccProfile::new("manual-pump-invalid", "Manual Pump Invalid");
+        prof.fan.manual_pump_voltage = Some(invalid_code);
         assert_eq!(
             prof.validate(),
             Err(ValidationError::InvalidPumpVoltage(invalid_code))

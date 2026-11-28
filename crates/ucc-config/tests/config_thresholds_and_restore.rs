@@ -95,13 +95,17 @@ fn v2_p2_12_restore_from_backup_rejects_symlink_target_and_uses_fd_permissions()
         .map(|rel| fn_start + rel)
         .unwrap_or(manager_src.len());
     let fn_body = &manager_src[fn_start..fn_end];
+    let persistence_src =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/persistence.rs"))
+            .expect("read src/persistence.rs");
     assert!(
-        fn_body.contains("libc::O_NOFOLLOW"),
-        "V2-P2-12: restore_from_backup must set libc::O_NOFOLLOW"
+        fn_body.contains("write_atomic_restore(") && persistence_src.contains("OFlag::O_NOFOLLOW"),
+        "V2-P2-12: restore_from_backup must delegate to openat/O_NOFOLLOW write_atomic_restore"
     );
     assert!(
-        fn_body.contains("temp_file.set_permissions("),
-        "V2-P2-12: restore_from_backup must call set_permissions on opened File handle"
+        persistence_src.contains("temp_file.set_permissions(")
+            && persistence_src.contains("fchmod("),
+        "V2-P2-12: restore_from_backup must apply FD-based permissions on opened handle"
     );
     assert!(
         !fn_body.contains("fs::set_permissions(&temp_path"),

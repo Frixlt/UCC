@@ -73,7 +73,33 @@ pub struct OfflineImportOutput {
 }
 
 fn read_json_file(path: &Path) -> Result<Value, ConfigError> {
-    let text = fs::read_to_string(path)?;
+    let limit = crate::persistence::MAX_CONFIG_FILE_BYTES as u64;
+    let meta = fs::metadata(path)?;
+    if meta.len() > limit {
+        return Err(ConfigError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "JSON file {} exceeds maximum allowed size of {} bytes",
+                path.display(),
+                limit
+            ),
+        )));
+    }
+    let file = File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(limit + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > limit {
+        return Err(ConfigError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "JSON file {} exceeds maximum allowed size of {} bytes",
+                path.display(),
+                limit
+            ),
+        )));
+    }
+    let text = String::from_utf8(buf)
+        .map_err(|e| ConfigError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
     Ok(serde_json::from_str(&text)?)
 }
 
@@ -171,21 +197,39 @@ pub fn effective_tcc_fan_table(
             "Invalid TCC fan modifier".to_string(),
         ));
     }
+    let first = points
+        .first()
+        .ok_or_else(|| ConfigError::Validation("Invalid TCC fan table size".to_string()))?;
+    let last = points
+        .last()
+        .ok_or_else(|| ConfigError::Validation("Invalid TCC fan table size".to_string()))?;
     let mut result = Vec::with_capacity(101);
     for temp in 0..=100_i64 {
-        let speed = if temp <= points[0].temp {
-            points[0].speed
-        } else if temp >= points[points.len() - 1].temp {
-            points[points.len() - 1].speed
+        let speed = if temp <= first.temp {
+            first.speed
+        } else if temp >= last.temp {
+            last.speed
         } else {
-            let high = points
-                .iter()
-                .position(|p| p.temp >= temp)
-                .expect("point exists below points.last()");
-            let a = &points[high - 1];
-            let b = &points[high];
-            let interpolated = a.speed as f64
-                + (b.speed - a.speed) as f64 * (temp - a.temp) as f64 / (b.temp - a.temp) as f64;
+            let high = points.iter().position(|p| p.temp >= temp).ok_or_else(|| {
+                ConfigError::Validation("Invalid TCC fan table interpolation".to_string())
+            })?;
+            let a = high
+                .checked_sub(1)
+                .and_then(|idx| points.get(idx))
+                .ok_or_else(|| {
+                    ConfigError::Validation("Invalid TCC fan table interpolation".to_string())
+                })?;
+            let b = points.get(high).ok_or_else(|| {
+                ConfigError::Validation("Invalid TCC fan table interpolation".to_string())
+            })?;
+            let denom = (b.temp - a.temp) as f64;
+            let interpolated =
+                a.speed as f64 + (b.speed - a.speed) as f64 * (temp - a.temp) as f64 / denom;
+            if !interpolated.is_finite() {
+                return Err(ConfigError::Validation(
+                    "Non-finite fan curve interpolation result".to_string(),
+                ));
+            }
             (interpolated + 0.5).floor() as i64
         };
         let clamped = (speed + offset).min(maximum).max(minimum).clamp(0, 100);
@@ -343,7 +387,9 @@ fn normalize_js_literal(raw: &str, allowed_keys: &[&str], convert_single_quotes:
         }
 
         let rest = &raw[i..];
-        let next_char = rest.chars().next().expect("valid utf-8 boundary");
+        let Some(next_char) = rest.chars().next() else {
+            break;
+        };
         out.push(next_char);
         i += next_char.len_utf8();
     }
@@ -355,15 +401,13 @@ fn normalize_js_literal(raw: &str, allowed_keys: &[&str], convert_single_quotes:
 pub fn read_tcc_fan_presets(archive: &Path) -> Result<BTreeMap<String, TccFanPreset>, ConfigError> {
     let mut file = File::open(archive)?;
     let mut prefix = [0_u8; 16];
-    let n = file.read(&mut prefix)?;
-    if n != 16 {
-        return Err(ConfigError::Validation("Truncated TCC archive".to_string()));
-    }
+    file.read_exact(&mut prefix)
+        .map_err(|_| ConfigError::Validation("Truncated TCC archive".to_string()))?;
 
-    let size = u32::from_le_bytes(prefix[0..4].try_into().unwrap()) as u64;
-    let header_size = u32::from_le_bytes(prefix[4..8].try_into().unwrap()) as u64;
-    let _unk = u32::from_le_bytes(prefix[8..12].try_into().unwrap()) as u64;
-    let json_size = u32::from_le_bytes(prefix[12..16].try_into().unwrap()) as u64;
+    let size = u32::from_le_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]) as u64;
+    let header_size = u32::from_le_bytes([prefix[4], prefix[5], prefix[6], prefix[7]]) as u64;
+    let _unk = u32::from_le_bytes([prefix[8], prefix[9], prefix[10], prefix[11]]) as u64;
+    let json_size = u32::from_le_bytes([prefix[12], prefix[13], prefix[14], prefix[15]]) as u64;
 
     if size != 4
         || json_size == 0
@@ -689,12 +733,16 @@ pub fn merge_tcc(
                     display.insert("refreshRate".to_string(), json!(-1));
                 }
                 Some(Value::Number(num)) if num.as_i64().is_none() => {
-                    if let Some(rate) = num.as_f64() {
-                        display.insert(
-                            "refreshRate".to_string(),
-                            json!((rate + 0.5).floor() as i64),
-                        );
-                    }
+                    let rate = num
+                        .as_f64()
+                        .filter(|r| r.is_finite() && (-1.0..=1000.0).contains(r))
+                        .ok_or_else(|| {
+                            ConfigError::Validation("Invalid display refreshRate".to_string())
+                        })?;
+                    display.insert(
+                        "refreshRate".to_string(),
+                        json!((rate + 0.5).floor() as i64),
+                    );
                 }
                 _ => {}
             }
@@ -1372,6 +1420,18 @@ pub fn convert_mechrevo_tcc(
 
     for old in profiles_arr {
         let mut p = require_object(old, "Invalid profile entry")?.clone();
+        let id = p
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ConfigError::Validation("Missing profile id".to_string()))?
+            .to_string();
+        if out_profiles.contains_key(&id) {
+            return Err(ConfigError::Validation(format!(
+                "Duplicate Mechrevo profile id: {id}"
+            )));
+        }
+        let fan_profile_id = format!("tcc-imported-{id}");
         let old_name = p
             .get("name")
             .and_then(Value::as_str)
@@ -1439,7 +1499,7 @@ pub fn convert_mechrevo_tcc(
         if let Some(use_ctrl) = fan.get("useControl") {
             new_fan.insert("useControl".to_string(), use_ctrl.clone());
         }
-        new_fan.insert("fanProfile".to_string(), json!("tcc-imported"));
+        new_fan.insert("fanProfile".to_string(), json!(fan_profile_id));
         new_fan.insert("sameSpeed".to_string(), json!(false));
         new_fan.insert("autoControlWC".to_string(), json!(true));
         new_fan.insert("enableWaterCooler".to_string(), json!(true));
@@ -1492,9 +1552,9 @@ pub fn convert_mechrevo_tcc(
 
         p.insert("fan".to_string(), Value::Object(new_fan));
         custom_fans.insert(
-            "tcc-imported".to_string(),
+            fan_profile_id.clone(),
             json!({
-                "id": "tcc-imported",
+                "id": fan_profile_id,
                 "name": "Imported TCC Balanced +20%",
                 "json": Value::Object(fan_json),
             }),
@@ -1521,16 +1581,6 @@ pub fn convert_mechrevo_tcc(
         );
         p.insert("selectedKeyboardProfile".to_string(), json!("tcc-keyboard"));
 
-        let id = p
-            .get("id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| ConfigError::Validation("Missing profile id".to_string()))?
-            .to_string();
-        if out_profiles.contains_key(&id) {
-            return Err(ConfigError::Validation(format!(
-                "Duplicate Mechrevo profile id: {id}"
-            )));
-        }
         out_profiles.insert(id, Value::Object(p));
     }
 
@@ -1631,8 +1681,23 @@ pub fn write_offline_import_bundle(
         return Err(err);
     }
 
-    if let Ok(dir) = fs::File::open(parent) {
-        let _ = dir.sync_all();
+    match fs::File::open(parent) {
+        Ok(dir) => {
+            if let Err(err) = dir.sync_all() {
+                tracing::warn!(
+                    path = %parent.display(),
+                    error = %err,
+                    "Failed to sync parent directory after writing offline import bundle"
+                );
+            }
+        }
+        Err(err) => {
+            tracing::warn!(
+                path = %parent.display(),
+                error = %err,
+                "Failed to open parent directory for sync after writing offline import bundle"
+            );
+        }
     }
     Ok(())
 }

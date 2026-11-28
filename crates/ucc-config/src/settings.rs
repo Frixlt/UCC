@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use ucc_core::{KeyboardBacklightState, UccProfile};
+use ucc_core::{ExperimentalSettings, KeyboardBacklightState, UccProfile};
 
 /// Supported format variants for display YCbCr 4:2:0 workaround entries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -211,6 +211,10 @@ pub struct UccSettings {
     )]
     pub platform_backend: Option<String>,
 
+    /// Experimental hardware and feature settings (`CONTRACT.md` §2.2).
+    #[serde(default)]
+    pub experimental: ExperimentalSettings,
+
     /// Preserves unknown/vendor-specific legacy attributes without loss.
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
@@ -255,6 +259,7 @@ impl<'de> serde::Deserialize<'de> for UccSettings {
                 let mut keyboard_backlight_control_supported: Option<bool> = None;
                 let mut ycbcr420_workaround: Option<Vec<YCbCrWorkaroundEntry>> = None;
                 let mut platform_backend: Option<String> = None;
+                let mut experimental: ExperimentalSettings = ExperimentalSettings::default();
                 let mut extra: HashMap<String, serde_json::Value> = HashMap::new();
 
                 // Single-pass map scan: overwrites on duplicate keys (preserving last-value
@@ -294,6 +299,11 @@ impl<'de> serde::Deserialize<'de> for UccSettings {
                         }
                         "ycbcr420Workaround" => ycbcr420_workaround = map.next_value()?,
                         "platformBackend" => platform_backend = map.next_value()?,
+                        "experimental" => {
+                            experimental = map
+                                .next_value::<Option<ExperimentalSettings>>()?
+                                .unwrap_or_default()
+                        }
                         _ => {
                             let v: serde_json::Value = map.next_value()?;
                             extra.insert(key.into_owned(), v);
@@ -322,6 +332,7 @@ impl<'de> serde::Deserialize<'de> for UccSettings {
                     keyboard_backlight_control_supported,
                     ycbcr420_workaround,
                     platform_backend,
+                    experimental,
                     extra,
                 })
             }
@@ -521,6 +532,7 @@ pub fn create_default_settings() -> UccSettings {
         keyboard_backlight_control_supported: Some(true),
         ycbcr420_workaround: Some(Vec::new()),
         platform_backend: None,
+        experimental: ExperimentalSettings::default(),
         extra: HashMap::new(),
     }
 }
