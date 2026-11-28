@@ -3,6 +3,7 @@
 use crate::cli::CoolerAction;
 use crate::client::{with_write_rpc_timeout, CliClient};
 use crate::format::*;
+use crate::outln;
 use serde_json::json;
 
 pub async fn run_cooler(
@@ -12,7 +13,10 @@ pub async fn run_cooler(
 ) -> Result<(), i32> {
     match action {
         CoolerAction::Status => {
-            let wc = client.get_water_cooler_metrics().await;
+            let wc = client.try_get_water_cooler_metrics().await.map_err(|err| {
+                eprintln!("Error: Could not retrieve water cooler status: {err}");
+                1
+            })?;
 
             if json_mode {
                 let out = json!({
@@ -22,29 +26,29 @@ pub async fn run_cooler(
                     "fanSpeed": wc.fan_speed,
                     "pumpLevel": wc.pump_level,
                 });
-                print_json(&out);
+                print_json(&out)?;
                 return Ok(());
             }
 
             if !wc.supported {
-                println!("Water cooler: not supported");
+                outln!("Water cooler: not supported")?;
                 return Ok(());
             }
 
-            println!("=== Water Cooler ===");
-            print_val_bool("Supported:", Some(wc.supported));
-            print_val_bool("Connected:", Some(wc.connected));
-            print_val_bool("Enabled:", wc.enabled);
+            outln!("=== Water Cooler ===")?;
+            print_val_bool("Supported:", Some(wc.supported))?;
+            print_val_bool("Connected:", Some(wc.connected))?;
+            print_val_bool("Enabled:", wc.enabled)?;
             if wc.connected || wc.enabled.unwrap_or(false) {
                 if let Some(s) = wc.fan_speed.filter(|_| wc.connected) {
-                    println!("  {:<24} {} %", "Fan speed:", s);
+                    outln!("  {:<24} {} %", "Fan speed:", s)?;
                 } else {
-                    println!("  {:<24} not connected", "Fan speed:");
+                    outln!("  {:<24} not connected", "Fan speed:")?;
                 }
                 if let Some(p) = wc.pump_level.filter(|_| wc.connected) {
-                    println!("  {:<24} {}", "Pump level:", p);
+                    outln!("  {:<24} {}", "Pump level:", p)?;
                 } else {
-                    println!("  {:<24} not connected", "Pump level:");
+                    outln!("  {:<24} not connected", "Pump level:")?;
                 }
             }
 

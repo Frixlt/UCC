@@ -2,6 +2,7 @@
 
 use crate::cli::MonitorArgs;
 use crate::client::CliClient;
+use crate::outln;
 use serde_json::json;
 use std::time::Duration;
 
@@ -14,8 +15,12 @@ pub async fn run_monitor(
         eprintln!("Error: --count must be >= 0 (0 = continuous)");
         return Err(1);
     }
+    if args.interval < 1 {
+        eprintln!("Error: --interval must be >= 1");
+        return Err(1);
+    }
     let mut remaining = args.count;
-    let interval = Duration::from_secs(args.interval.max(1));
+    let interval = Duration::from_secs(args.interval);
     let mut first = true;
 
     while args.count <= 0 || remaining > 0 {
@@ -41,7 +46,7 @@ pub async fn run_monitor(
                     "fanPercent": gpu.fan_percent,
                 }
             });
-            println!("{}", row);
+            outln!("{}", row)?;
         } else {
             let fmt_i = |v: Option<i32>| -> String {
                 v.map_or_else(|| "N/A".to_string(), |n| n.to_string())
@@ -49,7 +54,7 @@ pub async fn run_monitor(
             let fmt_f = |v: Option<f64>| -> String {
                 v.map_or_else(|| "N/A".to_string(), |n| format!("{n:.1}"))
             };
-            println!(
+            outln!(
                 "CPU: {:>3}°C  {:>5}MHz  {:>5}W  Fan:{:>3}%  |  GPU: {:>3}°C  {:>5}MHz  {:>5}W  Fan:{:>3}%",
                 fmt_i(cpu.temperature),
                 fmt_i(cpu.frequency),
@@ -59,7 +64,7 @@ pub async fn run_monitor(
                 fmt_i(gpu.frequency),
                 fmt_f(gpu.power),
                 fmt_i(gpu.fan_percent),
-            );
+            )?;
         }
 
         if args.count > 0 {

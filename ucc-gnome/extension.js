@@ -317,7 +317,7 @@ class UccIndicator extends PanelMenu.Button {
         // Water cooler metrics (hidden until supported)
         this._wcMetricsBox = new St.BoxLayout({ vertical: true, style_class: 'ucc-cpu-gpu-model' });
         this._wcMetricsBox.visible = false;
-        box.add_child(new St.Label({ text: 'Water Cooler', style_class: 'ucc-section-title' }));
+        this._wcMetricsBox.add_child(new St.Label({ text: 'Water Cooler', style_class: 'ucc-section-title' }));
         this._lWcFan  = labelRow('Fan');   this._wcMetricsBox.add_child(this._lWcFan.box);
         this._lWcPump = labelRow('Pump');  this._wcMetricsBox.add_child(this._lWcPump.box);
         box.add_child(this._wcMetricsBox);
@@ -498,11 +498,16 @@ class UccIndicator extends PanelMenu.Button {
             toggle_mode: true,
             label: 'OFF',
         });
-        this._wcEnableSwitch.connect('clicked', () => {
+        this._wcEnableSwitch.connect('clicked', async () => {
             const val = this._wcEnableSwitch.checked;
-            this._client.enableWaterCooler(val);
-            this._state.wcEnabled = val;
-            this._wcEnableSwitch.label = val ? 'ON' : 'OFF';
+            const prev = this._state.wcEnabled;
+            const generation = this._connectionGeneration;
+            const ok = await this._client.enableWaterCooler(val);
+            if (this._destroyed || generation !== this._connectionGeneration) return;
+            const resolved = ok ? val : prev;
+            this._state.wcEnabled = resolved;
+            this._wcEnableSwitch.checked = resolved;
+            this._wcEnableSwitch.label = resolved ? 'ON' : 'OFF';
         });
         enRow.add_child(this._wcEnableSwitch);
         box.add_child(enRow);
@@ -512,12 +517,26 @@ class UccIndicator extends PanelMenu.Button {
         const fanRow = new St.BoxLayout({ style_class: 'ucc-hw-row', x_expand: true });
         this._wcFanSlider = new Slider.Slider(0.5);
         this._wcFanSlider.x_expand = true;
-        this._wcFanSlider.connect('notify::value', () => {
+        this._wcFanSlider.connect('notify::value', async () => {
             if (this._updatingControls) return;
             const val = Math.round(this._wcFanSlider.value * 100);
-            this._client.setWaterCoolerFanSpeed(val);
-            this._state.wcFanPercent = val;
+            const generation = this._connectionGeneration;
+            const seq = (this._wcFanReqSeq = (this._wcFanReqSeq ?? 0) + 1);
             this._wcFanValueLabel.text = `${val}%`;
+            const ok = await this._client.setWaterCoolerFanSpeed(val);
+            if (this._destroyed || generation !== this._connectionGeneration || seq !== this._wcFanReqSeq) return;
+            if (ok) {
+                this._state.wcFanPercent = val;
+            } else {
+                const prev = this._state.wcFanPercent;
+                this._updatingControls = true;
+                try {
+                    this._wcFanSlider.value = prev / 100;
+                    this._wcFanValueLabel.text = `${prev}%`;
+                } finally {
+                    this._updatingControls = false;
+                }
+            }
         });
         this._wcFanValueLabel = new St.Label({
             text: '50%',
@@ -549,9 +568,12 @@ class UccIndicator extends PanelMenu.Button {
                 x_expand: true,
             });
             btn._voltageCode = code;
-            btn.connect('clicked', () => {
-                this._client.setWaterCoolerPumpVoltage(code);
-                this._state.wcPumpVoltageCode = code;
+            btn.connect('clicked', async () => {
+                const prev = this._state.wcPumpVoltageCode;
+                const generation = this._connectionGeneration;
+                const ok = await this._client.setWaterCoolerPumpVoltage(code);
+                if (this._destroyed || generation !== this._connectionGeneration) return;
+                this._state.wcPumpVoltageCode = ok ? code : prev;
                 this._updatePumpVoltageUI();
             });
             this._pumpVoltageBox.add_child(btn);
@@ -571,18 +593,21 @@ class UccIndicator extends PanelMenu.Button {
             toggle_mode: true,
             label: 'OFF',
         });
-        this._wcLedSwitch.connect('clicked', () => {
+        this._wcLedSwitch.connect('clicked', async () => {
             const val = this._wcLedSwitch.checked;
-            if (val) {
-                this._client.setWaterCoolerLEDColor(
+            const prev = this._state.wcLedEnabled;
+            const generation = this._connectionGeneration;
+            const ok = val
+                ? await this._client.setWaterCoolerLEDColor(
                     this._state.wcLedR, this._state.wcLedG,
                     this._state.wcLedB, this._state.wcLedMode,
-                );
-            } else {
-                this._client.turnOffWaterCoolerLED();
-            }
-            this._state.wcLedEnabled = val;
-            this._wcLedSwitch.label = val ? 'ON' : 'OFF';
+                )
+                : await this._client.turnOffWaterCoolerLED();
+            if (this._destroyed || generation !== this._connectionGeneration) return;
+            const resolved = ok ? val : prev;
+            this._state.wcLedEnabled = resolved;
+            this._wcLedSwitch.checked = resolved;
+            this._wcLedSwitch.label = resolved ? 'ON' : 'OFF';
         });
         ledRow.add_child(this._wcLedSwitch);
         box.add_child(ledRow);
@@ -656,9 +681,12 @@ class UccIndicator extends PanelMenu.Button {
             const id = s.fanProfileIds[i];
             const name = s.fanProfileNames[i] ?? id;
             const isActive = id === s.activeProfileFanId;
-            const row = this._makeChooserRow(name, isActive, () => {
-                this._applyFanProfile(id);
-                s.activeProfileFanId = id;
+            const row = this._makeChooserRow(name, isActive, async () => {
+                const prev = s.activeProfileFanId;
+                const generation = this._connectionGeneration;
+                const ok = await this._applyFanProfile(id);
+                if (this._destroyed || generation !== this._connectionGeneration) return;
+                s.activeProfileFanId = ok ? id : prev;
                 this._rebuildFanProfileButtons();
             });
             this._fanProfileListBox.add_child(row);
@@ -691,7 +719,7 @@ class UccIndicator extends PanelMenu.Button {
     async _applyFanProfile(fanProfileId) {
         const generation = this._connectionGeneration;
         const raw = await this._client.getFanProfile(fanProfileId);
-        if (!raw || this._destroyed || generation !== this._connectionGeneration) return;
+        if (!raw || this._destroyed || generation !== this._connectionGeneration) return false;
         try {
             const src = JSON.parse(raw);
             const dst = { fanProfileId };
@@ -699,8 +727,10 @@ class UccIndicator extends PanelMenu.Button {
             if (src.tableGPU)            dst.gpu            = src.tableGPU;
             if (src.tablePump)           dst.pump           = src.tablePump;
             if (src.tableWaterCoolerFan) dst.waterCoolerFan = src.tableWaterCoolerFan;
-            this._client.applyFanProfiles(JSON.stringify(dst));
-        } catch { /* ignore parse errors */ }
+            return Boolean(await this._client.applyFanProfiles(JSON.stringify(dst)));
+        } catch {
+            return false;
+        }
     }
 
     async _applyKeyboardProfile(kbProfileId) {

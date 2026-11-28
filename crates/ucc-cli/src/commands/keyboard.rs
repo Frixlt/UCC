@@ -3,7 +3,25 @@
 use crate::cli::KeyboardAction;
 use crate::client::{with_rpc_timeout, with_write_rpc_timeout, CliClient};
 use crate::format::*;
+use crate::outln;
 use serde_json::{json, Value};
+
+/// Upper bound on keyboard zones accepted from daemon capabilities to prevent OOM DoS.
+pub const MAX_KEYBOARD_ZONES: usize = 256;
+
+/// Parse and clamp the keyboard zone count from capabilities JSON to `1..=256`.
+pub fn parse_clamped_keyboard_zones(cap_val: &Value) -> usize {
+    let Some(v) = cap_val.get("zones") else {
+        return 1;
+    };
+    if let Some(z) = v.as_i64() {
+        usize::try_from(z.clamp(1, MAX_KEYBOARD_ZONES as i64)).unwrap_or(1)
+    } else if let Some(z) = v.as_u64() {
+        usize::try_from(z.clamp(1, MAX_KEYBOARD_ZONES as u64)).unwrap_or(MAX_KEYBOARD_ZONES)
+    } else {
+        1
+    }
+}
 
 pub async fn run_keyboard(
     client: &CliClient,
@@ -15,30 +33,35 @@ pub async fn run_keyboard(
             let info_raw =
                 with_rpc_timeout(client.proxy().get_keyboard_backlight_capabilities_json())
                     .await
-                    .map_err(|_| 1)?;
+                    .map_err(|err| {
+                        eprintln!(
+                            "Error: Could not retrieve keyboard backlight capabilities: {err}"
+                        );
+                        1
+                    })?;
             let val: Value =
                 serde_json::from_str(&info_raw).unwrap_or(Value::Object(serde_json::Map::new()));
 
             if json_mode {
-                print_json(&val);
+                print_json(&val)?;
                 return Ok(());
             }
 
-            println!("=== Keyboard Backlight ===");
+            outln!("=== Keyboard Backlight ===")?;
             if let Some(z) = val.get("zones").and_then(|v| v.as_i64()) {
-                println!("  {:<24} {}", "Zones:", z);
+                outln!("  {:<24} {}", "Zones:", z)?;
             }
             if let Some(mb) = val.get("maxBrightness").and_then(|v| v.as_i64()) {
-                println!("  {:<24} {}", "Max brightness:", mb);
+                outln!("  {:<24} {}", "Max brightness:", mb)?;
             }
             if let Some(mr) = val.get("maxRed").and_then(|v| v.as_i64()) {
-                println!("  {:<24} {}", "Max red:", mr);
+                outln!("  {:<24} {}", "Max red:", mr)?;
             }
             if let Some(mg) = val.get("maxGreen").and_then(|v| v.as_i64()) {
-                println!("  {:<24} {}", "Max green:", mg);
+                outln!("  {:<24} {}", "Max green:", mg)?;
             }
             if let Some(mbl) = val.get("maxBlue").and_then(|v| v.as_i64()) {
-                println!("  {:<24} {}", "Max blue:", mbl);
+                outln!("  {:<24} {}", "Max blue:", mbl)?;
             }
             if let Some(modes) = val.get("modes").and_then(|v| v.as_array()) {
                 let mstrs: Vec<String> = modes
@@ -51,7 +74,7 @@ pub async fn run_keyboard(
                         other => other.to_string(),
                     })
                     .collect();
-                println!("  {:<24} {}", "Modes:", mstrs.join(", "));
+                outln!("  {:<24} {}", "Modes:", mstrs.join(", "))?;
             }
 
             Ok(())
@@ -59,12 +82,15 @@ pub async fn run_keyboard(
         KeyboardAction::Get => {
             let states_raw = with_rpc_timeout(client.proxy().get_keyboard_backlight_states_json())
                 .await
-                .map_err(|_| 1)?;
+                .map_err(|err| {
+                    eprintln!("Error: Could not retrieve keyboard backlight state: {err}");
+                    1
+                })?;
             let val: Value =
                 serde_json::from_str(&states_raw).unwrap_or(Value::Object(serde_json::Map::new()));
 
             if json_mode {
-                print_json(&val);
+                print_json(&val)?;
                 return Ok(());
             }
 
@@ -85,9 +111,9 @@ pub async fn run_keyboard(
                 (br, zones)
             };
 
-            println!("=== Keyboard Backlight State ===");
-            println!("  {:<24} {}", "Global brightness:", brightness);
-            println!("  {:<24} {}", "Zones:", arr.len());
+            outln!("=== Keyboard Backlight State ===")?;
+            outln!("  {:<24} {}", "Global brightness:", brightness)?;
+            outln!("  {:<24} {}", "Zones:", arr.len())?;
 
             if arr.is_empty() {
                 return Ok(());
@@ -119,20 +145,26 @@ pub async fn run_keyboard(
                     _ => "unknown",
                 };
 
-                println!("  {:<24} uniform", "Pattern:");
-                println!("  {:<24} rgb({}, {}, {})", "Color:", r, g, b);
-                println!("  {:<24} {}", "Zone brightness:", zb);
-                println!("  {:<24} {}", "Mode:", mode_str);
+                outln!("  {:<24} uniform", "Pattern:")?;
+                outln!("  {:<24} rgb({}, {}, {})", "Color:", r, g, b)?;
+                outln!("  {:<24} {}", "Zone brightness:", zb)?;
+                outln!("  {:<24} {}", "Mode:", mode_str)?;
             } else {
-                println!();
-                println!(
+                outln!()?;
+                outln!(
                     "  {:<6} {:<6} {:<14} {:<12}",
-                    "Zone", "Mode", "Color", "Brightness"
-                );
-                println!(
+                    "Zone",
+                    "Mode",
+                    "Color",
+                    "Brightness"
+                )?;
+                outln!(
                     "  {:<6} {:<6} {:<14} {:<12}",
-                    "----", "----", "-----------", "----------"
-                );
+                    "----",
+                    "----",
+                    "-----------",
+                    "----------"
+                )?;
                 for (i, z) in arr.iter().enumerate() {
                     let r = z.get("red").and_then(|v| v.as_i64()).unwrap_or(0);
                     let g = z.get("green").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -147,13 +179,14 @@ pub async fn run_keyboard(
                         _ => "?",
                     };
                     let color = format!("({},{},{})", r, g, b);
-                    println!("  {:<6} {:<6} {:<14} {:<12}", i + 1, m_str, color, zb);
+                    outln!("  {:<6} {:<6} {:<14} {:<12}", i + 1, m_str, color, zb)?;
                 }
             }
 
             Ok(())
         }
         KeyboardAction::Set { json } => {
+            validate_json_payload(json)?;
             let res = crate::client::unwrap_write_rpc(
                 with_write_rpc_timeout(client.proxy().set_keyboard_backlight_states_json(json))
                     .await,
@@ -169,16 +202,17 @@ pub async fn run_keyboard(
             let info_raw =
                 with_rpc_timeout(client.proxy().get_keyboard_backlight_capabilities_json())
                     .await
-                    .unwrap_or_else(|_| "{}".to_string());
+                    .map_err(|err| {
+                        eprintln!(
+                            "Error: Could not retrieve keyboard backlight capabilities: {err}"
+                        );
+                        1
+                    })?;
             let cap_val: Value = serde_json::from_str(&info_raw).unwrap_or(Value::Null);
-            let zones = cap_val
-                .get("zones")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(1)
-                .max(1) as usize;
+            let zones = parse_clamped_keyboard_zones(&cap_val);
             let br = brightness.unwrap_or(128);
 
-            let mut states = Vec::new();
+            let mut states = Vec::with_capacity(zones);
             for _ in 0..zones {
                 states.push(json!({
                     "mode": 0,
@@ -203,26 +237,26 @@ pub async fn run_keyboard(
             let assignments = client.load_local_assignments().await;
             let raw = with_rpc_timeout(client.proxy().get_custom_keyboard_profiles_json())
                 .await
-                .map_err(|_| {
-                    eprintln!("Error: Could not retrieve keyboard profiles");
+                .map_err(|err| {
+                    eprintln!("Error: Could not retrieve keyboard profiles: {err}");
                     1
                 })?;
             let val: Value = serde_json::from_str(&raw).unwrap_or(Value::Array(vec![]));
 
             if json_mode {
-                print_json(&val);
+                print_json(&val)?;
                 return Ok(());
             }
 
             let arr = match val.as_array() {
                 Some(a) if !a.is_empty() => a,
                 _ => {
-                    println!("No custom keyboard profiles found.");
+                    outln!("No custom keyboard profiles found.")?;
                     return Ok(());
                 }
             };
 
-            println!("Keyboard profiles:");
+            outln!("Keyboard profiles:")?;
             for v in arr {
                 let id = v.get("id").and_then(|s| s.as_str()).unwrap_or("");
                 let name = v.get("name").and_then(|s| s.as_str()).unwrap_or("");
@@ -233,7 +267,7 @@ pub async fn run_keyboard(
                         .map(|v| v.as_slice())
                         .unwrap_or(&[]),
                 );
-                println!("  {:<36}  {}{}", id, name, tag);
+                outln!("  {:<36}  {}{}", id, name, tag)?;
             }
 
             Ok(())
@@ -241,7 +275,10 @@ pub async fn run_keyboard(
         KeyboardAction::Activate { id } => {
             let raw = with_rpc_timeout(client.proxy().get_custom_keyboard_profiles_json())
                 .await
-                .map_err(|_| 1)?;
+                .map_err(|err| {
+                    eprintln!("Error: Could not retrieve keyboard profiles: {err}");
+                    1
+                })?;
             let val: Value = serde_json::from_str(&raw).unwrap_or(Value::Array(vec![]));
             if let Some(arr) = val.as_array() {
                 for item in arr {
