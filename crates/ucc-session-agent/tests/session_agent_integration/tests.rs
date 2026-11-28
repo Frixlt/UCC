@@ -187,7 +187,9 @@ async fn full_27_06_refresh_advisor_and_lid_dpms_dispatch() {
         .env("UCC_LID_BUS_SESSION", "1")
         .env("UCC_DRM_ROOT", &drm_dir)
         .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .env("XDG_CURRENT_DESKTOP", "Hyprland")
         .env("HYPRLAND_INSTANCE_SIGNATURE", "test-instance")
+        .env_remove("KDE_SESSION_VERSION")
         .env("PATH", test_path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -339,7 +341,9 @@ async fn recheck_04_stale_refresh_offer_invalidated_after_profile_power_sleep_an
         .env("UCC_LID_BUS_SESSION", "1")
         .env("UCC_DRM_ROOT", &drm_dir)
         .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .env("XDG_CURRENT_DESKTOP", "Hyprland")
         .env("HYPRLAND_INSTANCE_SIGNATURE", "test-instance")
+        .env_remove("KDE_SESSION_VERSION")
         .env("PATH", test_path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -586,7 +590,9 @@ async fn deep_04_hung_hyprctl_does_not_delay_driver_health_notification_and_is_r
         .env("UCC_HEALTH_POLL_MS", "50")
         .env("UCC_COMPOSITOR_CMD_TIMEOUT_MS", "900")
         .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .env("XDG_CURRENT_DESKTOP", "Hyprland")
         .env("HYPRLAND_INSTANCE_SIGNATURE", "test-instance")
+        .env_remove("KDE_SESSION_VERSION")
         .env("PATH", test_path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -772,4 +778,126 @@ async fn ta_14_sigterm_during_hung_driver_health_exits_promptly_and_reaps_monito
         .expect("TA-14: ucc-session-agent must exit within 1s on SIGTERM despite hung GetDriverHealthJSON")
         .unwrap();
     assert_eq!(status.code(), Some(0));
+}
+
+#[tokio::test]
+async fn sub34_reconnects_and_resubscribes_after_uccd_starts_late_and_restarts() {
+    let (bus_dir, bus_addr, mut _dbus_child) = spawn_isolated_dbus().await;
+    let runtime_dir = bus_dir.path().join("runtime");
+    let drm_dir = bus_dir.path().join("drm");
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+    std::fs::create_dir_all(&drm_dir).unwrap();
+
+    let notif_state = Arc::new(FakeNotificationsState::default());
+    let _notif_conn = zbus::connection::Builder::address(bus_addr.as_str())
+        .unwrap()
+        .name("org.freedesktop.Notifications")
+        .unwrap()
+        .serve_at(
+            "/org/freedesktop/Notifications",
+            FakeNotifications(Arc::clone(&notif_state)),
+        )
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+
+    let svc_name = "org.test.uccd.session.reconnect";
+    let exe = env!("CARGO_BIN_EXE_ucc-session-agent");
+    // Start agent BEFORE uccd exists on the bus (must not exit(2)).
+    let mut agent = Command::new(exe)
+        .env("DBUS_SESSION_BUS_ADDRESS", &bus_addr)
+        .env("UCCD_DBUS_SERVICE", svc_name)
+        .env("UCC_LID_BUS_SESSION", "1")
+        .env("UCC_DRM_ROOT", &drm_dir)
+        .env("UCC_HEALTH_POLL_MS", "100")
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .env_remove("HYPRLAND_INSTANCE_SIGNATURE")
+        .env_remove("KDE_SESSION_VERSION")
+        .env_remove("XDG_CURRENT_DESKTOP")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        agent.try_wait().unwrap().is_none(),
+        "ucc-session-agent must stay alive and retry when uccd is absent at startup"
+    );
+
+    // 1. Start first uccd instance and verify agent connects and hydrates state.
+    let uccd_state_1 = Arc::new(FakeUccdState::new("ac", 240, false));
+    let uccd_conn_1 = zbus::connection::Builder::address(bus_addr.as_str())
+        .unwrap()
+        .name(svc_name)
+        .unwrap()
+        .serve_at("/com/uniwill/uccd", FakeUccd(Arc::clone(&uccd_state_1)))
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+
+    assert!(
+        poll_until(Duration::from_secs(5), || {
+            uccd_state_1.profile_reads.load(Ordering::SeqCst) >= 1
+        })
+        .await,
+        "expected agent to connect and hydrate from late-starting uccd"
+    );
+
+    // 2. Simulate uccd restart: drop old connection, wait briefly, register new connection.
+    drop(uccd_conn_1);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let uccd_state_2 = Arc::new(FakeUccdState::new("ac", 240, false));
+    let uccd_conn_2 = zbus::connection::Builder::address(bus_addr.as_str())
+        .unwrap()
+        .name(svc_name)
+        .unwrap()
+        .serve_at("/com/uniwill/uccd", FakeUccd(Arc::clone(&uccd_state_2)))
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+
+    assert!(
+        poll_until(Duration::from_secs(6), || {
+            uccd_state_2.profile_reads.load(Ordering::SeqCst) >= 1
+        })
+        .await,
+        "expected agent to reconnect and re-hydrate after uccd restart"
+    );
+
+    // 3. Emit PowerPolicyChanged signal on restarted uccd and verify resubscribed stream delivers it.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let bat_policy =
+        json!({"real_power_source": "bat", "current_mode": "bat", "effective_source": "bat"})
+            .to_string();
+    *uccd_state_2.policy_json.lock().unwrap() = bat_policy.clone();
+    let iface_ref = uccd_conn_2
+        .object_server()
+        .interface::<_, FakeUccd>("/com/uniwill/uccd")
+        .await
+        .unwrap();
+    FakeUccd::power_policy_changed(iface_ref.signal_emitter(), &bat_policy)
+        .await
+        .unwrap();
+
+    assert!(
+        poll_until(Duration::from_secs(4), || {
+            notif_state
+                .notifies
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|n| n.icon == "battery")
+        })
+        .await,
+        "expected resubscribed PowerPolicyChanged stream to deliver battery transition notification after uccd restart"
+    );
+
+    let _ = agent.kill().await;
 }

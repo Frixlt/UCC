@@ -111,6 +111,7 @@ fn t_desk01_disconnected_daemon_disables_controls_and_shows_service_unavailable(
                 if std_item.label.contains("Service unavailable") {
                     saw_unavailable = true;
                     assert!(!std_item.enabled);
+                    assert!(std_item.visible);
                 } else if std_item.label.starts_with("Fan:") {
                     fan_disabled = !std_item.enabled;
                     (std_item.activate)(&mut tray);
@@ -150,13 +151,13 @@ fn t_desk01_disconnected_daemon_disables_controls_and_shows_service_unavailable(
 
     tray.set_daemon_connected(true);
     let reenabled_menu = tray.menu();
-    let has_unavailable = reenabled_menu.iter().any(|item| match item {
-        MenuItem::Standard(s) => s.label.contains("Service unavailable"),
+    let has_visible_unavailable = reenabled_menu.iter().any(|item| match item {
+        MenuItem::Standard(s) => s.label.contains("Service unavailable") && s.visible,
         _ => false,
     });
     assert!(
-        !has_unavailable,
-        "reconnected menu should clear 'Service unavailable'"
+        !has_visible_unavailable,
+        "reconnected menu should hide 'Service unavailable' via visible=false"
     );
 }
 
