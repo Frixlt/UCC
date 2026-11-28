@@ -2,7 +2,7 @@
 # Arch Linux DKMS package for the uwcc-rs Rust-for-Linux kernel driver.
 
 pkgname=uwcc-dkms
-pkgver=0.0.1
+pkgver=1.0.0
 pkgrel=1
 pkgdesc="Rust-for-Linux DKMS driver for Uniwill INOU0000 EC, WMI events, and D3cold-safe hwmon (/dev/uwcc)"
 arch=('x86_64')

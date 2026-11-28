@@ -115,6 +115,7 @@ in
         TimeoutStopSec = "10s";
         RuntimeDirectory = "ucc";
         RuntimeDirectoryMode = "0700";
+        RuntimeDirectoryPreserve = "yes";
         User = "root";
         StandardOutput = "journal";
         StandardError = "journal";
@@ -176,6 +177,9 @@ in
         Environment = [ "UCC_SYSTEMCTL=${config.systemd.package}/bin/systemctl" ];
         TimeoutStartSec = "60s";
         TimeoutStopSec = "30s";
+        RuntimeDirectory = "ucc";
+        RuntimeDirectoryMode = "0700";
+        RuntimeDirectoryPreserve = "yes";
         User = "root";
         UMask = "0077";
         ProtectSystem = "strict";
@@ -186,8 +190,8 @@ in
         RestrictNamespaces = true;
         LockPersonality = true;
         ReadWritePaths = [
-          "/etc/ucc"
-          "/run"
+          "/run/ucc"
+          "/sys/devices"
         ];
       };
     };
