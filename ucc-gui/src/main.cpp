@@ -18,7 +18,10 @@
 #include <QMessageBox>
 #include <QTextStream>
 #include <QTimer>
+#include <algorithm>
+#include <cerrno>
 #include <cstdlib>
+#include <limits>
 #include "MainWindow.hpp"
 #include "PreviewMode.hpp"
 #include "FluentTheme.hpp"
@@ -38,7 +41,11 @@ int main( int argc, char *argv[] )
 
     if ( std::string( argv[i] ) == "--display" && i + 1 < argc )
     {
-      displayCount = static_cast< int >( std::strtol( argv[i + 1], nullptr, 10 ) );
+      errno = 0;
+      char *end = nullptr;
+      const long parsed = std::strtol( argv[i + 1], &end, 10 );
+      if ( end != argv[i + 1] && *end == '\0' && errno != ERANGE && parsed > 0 )
+        displayCount = static_cast< int >( std::min< long >( parsed, std::numeric_limits< int >::max() ) );
       break;
     }
   }

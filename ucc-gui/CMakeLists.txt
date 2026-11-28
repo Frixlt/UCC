@@ -127,3 +127,64 @@ add_custom_target( run
 )
 
 target_link_libraries(ucc-gui PRIVATE ucc-window-activation)
+
+if( BUILD_TESTS )
+  find_package( Qt6 REQUIRED COMPONENTS Test )
+  set( UCC_GUI_TEST_SOURCES
+    tests/test_gui_memory_lifetime.cpp
+    resources/fluent.qrc
+    src/FluentTheme.cpp
+    inc/FluentTheme.hpp
+    src/NotificationCenter.cpp
+    inc/NotificationCenter.hpp
+    src/ProfileManager.cpp
+    inc/ProfileManager.hpp
+    src/SystemMonitor.cpp
+    inc/SystemMonitor.hpp
+    src/LCTWaterCoolerController.cpp
+    inc/LCTWaterCoolerController.hpp
+    src/PowerDevicesTab.cpp
+    inc/PowerDevicesTab.hpp
+    src/MonitorTab.cpp
+    inc/MonitorTab.hpp
+    src/DashboardTab.cpp
+    inc/DashboardTab.hpp
+    src/HardwareTab.cpp
+    inc/HardwareTab.hpp
+    src/FanControlTab.cpp
+    inc/FanControlTab.hpp
+    src/FanCurveEditorWidget.cpp
+    inc/FanCurveEditorWidget.hpp
+    src/PumpCurveEditorWidget.cpp
+    inc/PumpCurveEditorWidget.hpp
+    src/KeyboardVisualizerWidget.cpp
+    inc/KeyboardVisualizerWidget.hpp
+    src/DetectLayout.cpp
+    inc/DetectLayout.hpp
+    src/AssignKeyZones.cpp
+    inc/AssignKeyZones.hpp
+    inc/BatterySettingsWidget.hpp
+    inc/CpuCoreSelectionWidget.hpp
+    inc/FluentToggle.hpp
+  )
+  add_executable( test_gui_memory_lifetime ${UCC_GUI_TEST_SOURCES} )
+  target_include_directories( test_gui_memory_lifetime PRIVATE
+    inc/
+    ${CMAKE_SOURCE_DIR}/libucc-dbus
+  )
+  target_link_libraries( test_gui_memory_lifetime PRIVATE
+    ${UCC_GUI_LIBRARIES}
+    Qt6::Test
+  )
+  target_compile_options( test_gui_memory_lifetime PRIVATE
+    -Wall
+    -Wextra
+    -Wpedantic
+    -Werror
+  )
+  enable_testing()
+  add_test( NAME test_gui_memory_lifetime COMMAND test_gui_memory_lifetime )
+  set_tests_properties( test_gui_memory_lifetime PROPERTIES
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+  )
+endif()

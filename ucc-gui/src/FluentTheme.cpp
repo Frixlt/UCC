@@ -5,14 +5,20 @@
 #include <QTimer>
 #include <QStyleOptionComboBox>
 #include <QStyleHints>
+#include <QChildEvent>
+#include <QPointer>
 #include <algorithm>
 #include <QSettings>
 #include "PreviewMode.hpp"
 namespace ucc::FluentTheme {
 namespace {
 Mode currentMode=Mode::Auto;
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
 Qt::ColorScheme systemScheme=Qt::ColorScheme::Unknown;
-bool initialized=false;
+#else
+bool systemDark=false;
+#endif
+QPointer<QApplication> initializedApp;
 void applyPalette(QApplication &app);
 class FluentSelector : public QComboBox {
 public:
@@ -32,12 +38,26 @@ protected:
 class CardVisibility : public QObject {
 public:
   explicit CardVisibility(QFrame *card) : QObject(card), m_card(card) {
+    if (!card) return;
+    card->installEventFilter(this);
     for (auto *child : card->findChildren<QWidget *>(QString(), Qt::FindDirectChildrenOnly))
       child->installEventFilter(this);
     schedule();
   }
 protected:
-  bool eventFilter(QObject *, QEvent *event) override {
+  bool eventFilter(QObject *watched, QEvent *event) override {
+    if (watched == m_card) {
+      if (event->type() == QEvent::ChildAdded) {
+        auto *childEvent = static_cast<QChildEvent *>(event);
+        if (auto *childWidget = qobject_cast<QWidget *>(childEvent->child())) {
+          childWidget->installEventFilter(this);
+          schedule();
+        }
+      } else if (event->type() == QEvent::ChildRemoved) {
+        schedule();
+      }
+      return false;
+    }
     if (event->type() == QEvent::Show || event->type() == QEvent::Hide ||
         event->type() == QEvent::ShowToParent || event->type() == QEvent::HideToParent)
       schedule();
@@ -45,22 +65,23 @@ protected:
   }
 private:
   void schedule() {
-    if (m_pending) return;
+    if (m_pending || !m_card) return;
     m_pending = true;
     QTimer::singleShot(0, this, [this] {
       m_pending = false;
+      if (!m_card) return;
       bool anyVisible = false;
       for (auto *child : m_card->findChildren<QWidget *>(QString(), Qt::FindDirectChildrenOnly))
         anyVisible |= !child->isHidden();
       m_card->setVisible(anyVisible);
     });
   }
-  QFrame *m_card;
+  QPointer<QFrame> m_card;
   bool m_pending = false;
 };
 }
 QComboBox *createSelector(QWidget *parent) { return new FluentSelector(parent); }
-void collapseWhenEmpty(QFrame *card) { new CardVisibility(card); }
+void collapseWhenEmpty(QFrame *card) { if (card) new CardVisibility(card); }
 void styleSliderRow(QHBoxLayout *layout, QLabel *value) {
   layout->setSpacing(24);
   value->setMinimumWidth(80);
@@ -149,9 +170,20 @@ QIcon icon(const QString &name, const QColor &stroke) {
   }
   return QIcon(image);
 }
-ThemeEvents *events() { static auto *value=new ThemeEvents(qApp);return value; }
+ThemeEvents *events() {
+  static QPointer<ThemeEvents> value;
+  if (!qApp) return nullptr;
+  if (!value) value = new ThemeEvents(qApp);
+  return value.data();
+}
 Mode mode() { return currentMode; }
-bool isDark() { return currentMode==Mode::Dark || (currentMode==Mode::Auto && systemScheme==Qt::ColorScheme::Dark); }
+bool isDark() {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
+  return currentMode==Mode::Dark || (currentMode==Mode::Auto && systemScheme==Qt::ColorScheme::Dark);
+#else
+  return currentMode==Mode::Dark || (currentMode==Mode::Auto && systemDark);
+#endif
+}
 Colors colors() {
   if(isDark()) return {QColor("#191C23"),QColor("#242831"),QColor("#2D323D"),QColor("#F1F3F7"),QColor("#B0BACB"),QColor("#424B5C"),QColor("#75BAFF"),QColor("#191C23"),QColor("#333A47"),QColor("#283E59"),QColor("#252A34"),QColor("#8792A4"),QColor("#78D99B"),QColor("#F2C66D")};
   return {QColor("#F7F8FC"),QColor("#FFFFFF"),QColor("#F4F6FA"),QColor("#20232B"),QColor("#687487"),QColor("#E1E5ED"),QColor("#0067C0"),QColor("#FFFFFF"),QColor("#F2F5FA"),QColor("#DEE9FB"),QColor("#F5F6F8"),QColor("#9299A6"),QColor("#16813D"),QColor("#8D6000")};
@@ -163,23 +195,34 @@ QString modeLabel() {
 void setMode(Mode value,bool persist) {
   currentMode=value;
   if(persist && !readOnlyPreview) QSettings("UniwillControlCenter","appearance").setValue("themeMode",static_cast<int>(value));
-  applyPalette(*qApp);
-  emit events()->changed();
+  if(qApp) applyPalette(*qApp);
+  if(auto *ev=events()) emit ev->changed();
 }
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
 void updateSystemScheme(Qt::ColorScheme value) {
   systemScheme=value;
-  if(currentMode==Mode::Auto){applyPalette(*qApp);emit events()->changed();}
+  if(currentMode==Mode::Auto){
+    if(qApp) applyPalette(*qApp);
+    if(auto *ev=events()) emit ev->changed();
+  }
 }
+#endif
 void apply(QApplication &app) {
-  if(!initialized) {
-    initialized=true;
+  if(initializedApp != &app) {
+    initializedApp = &app;
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
     systemScheme=app.styleHints()->colorScheme();
+#else
+    systemDark=app.palette().color(QPalette::Window).lightness() < 128;
+#endif
     if(!readOnlyPreview) {
       const int saved=QSettings("UniwillControlCenter","appearance").value("themeMode",static_cast<int>(Mode::Auto)).toInt();
       if(saved>=0 && saved<=2) currentMode=static_cast<Mode>(saved);
     }
     app.setStyle(QStyleFactory::create("Fusion"));
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
     QObject::connect(app.styleHints(),&QStyleHints::colorSchemeChanged,&app,[](Qt::ColorScheme scheme){updateSystemScheme(scheme);});
+#endif
     QFont font=app.font();font.setPointSize(10);app.setFont(font);
   }
   applyPalette(app);
@@ -241,6 +284,7 @@ QLabel[aboutMetadata="true"] { font-size: 16px; font-weight: 600; }
 QLabel#aboutMark { background: @selected; color: @accent; border-radius: 12px; font-size: 15px; font-weight: 700; }
 QLabel#cardTitle { font-size: 16px; font-weight: 600; }
 QLabel#previewBadge { background: @selected; color: @accent; border-radius: 4px; padding: 6px 10px; }
+QLabel#driverHealthBanner { background: @dangerBg; color: @dangerText; border: 1px solid @dangerBorder; border-radius: 8px; }
 QListWidget#navigation { background: transparent; border: none; outline: none; font-size: 14px; }
 QListWidget#navigation::item { padding: 14px 12px; margin: 3px 0; border-radius: 5px; border-left: 3px solid transparent; }
 QListWidget#navigation::item:selected { color: @accent; background: @selected; border-left: 3px solid @accent; }
@@ -318,7 +362,7 @@ QCheckBox::indicator:checked { background: @accent; border-color: @accent; image
 QCheckBox::indicator:disabled { background: @disabled; border-color: @border; }
 QCheckBox::indicator:checked:disabled { background: @disabledText; }
 )QSS";
-  const QHash<QString,QColor> tokens={{"@canvas",c.canvas},{"@surface",c.surface},{"@inset",c.inset},{"@text",c.text},{"@secondary",c.secondary},{"@border",c.border},{"@accent",c.accent},{"@onAccent",c.onAccent},{"@hover",c.hover},{"@selected",c.selected},{"@disabled",c.disabled},{"@disabledText",c.disabledText},{"@success",c.success},{"@warning",c.warning},{"@controlBorder",isDark() ? QColor("#586477") : QColor("#CDD3DF")},{"@controlHoverBorder",isDark() ? QColor("#798AA4") : QColor("#ABB7CA")},{"@accentHover",isDark() ? QColor("#8EC7FF") : QColor("#005BAA")},{"@scrollbar",isDark() ? QColor("#59667B") : QColor("#C2C8D3")},{"@segTrack",isDark() ? c.surface : QColor("#EAEFF7")},{"@segActiveBg",isDark() ? c.selected : QColor("#FFFFFF")},{"@segActiveBorder",isDark() ? QColor("#3B5B82") : QColor("#CDD5E1")}};
+  const QHash<QString,QColor> tokens={{"@canvas",c.canvas},{"@surface",c.surface},{"@inset",c.inset},{"@text",c.text},{"@secondary",c.secondary},{"@border",c.border},{"@accent",c.accent},{"@onAccent",c.onAccent},{"@hover",c.hover},{"@selected",c.selected},{"@disabled",c.disabled},{"@disabledText",c.disabledText},{"@success",c.success},{"@warning",c.warning},{"@controlBorder",isDark() ? QColor("#586477") : QColor("#CDD3DF")},{"@controlHoverBorder",isDark() ? QColor("#798AA4") : QColor("#ABB7CA")},{"@accentHover",isDark() ? QColor("#8EC7FF") : QColor("#005BAA")},{"@scrollbar",isDark() ? QColor("#59667B") : QColor("#C2C8D3")},{"@segTrack",isDark() ? c.surface : QColor("#EAEFF7")},{"@segActiveBg",isDark() ? c.selected : QColor("#FFFFFF")},{"@segActiveBorder",isDark() ? QColor("#3B5B82") : QColor("#CDD5E1")},{"@dangerBg",isDark() ? QColor("#511F26") : QColor("#FDE7E9")},{"@dangerText",isDark() ? QColor("#FFF0F0") : QColor("#6E131B")},{"@dangerBorder",isDark() ? QColor("#EF5B66") : QColor("#D13438")}};
   // Replace long names first so @accent does not consume @accentHover.
   auto keys=tokens.keys();std::sort(keys.begin(),keys.end(),[](const auto &a,const auto &b){return a.size()>b.size();});
   for(const auto &key:keys) sheet.replace(key,tokens.value(key).name());

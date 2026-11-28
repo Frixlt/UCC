@@ -19,6 +19,7 @@
 #include <QCoreApplication>
 #include <QElapsedTimer>
 #include <QStandardPaths>
+#include <QThread>
 #include <algorithm>
 #include <optional>
 
@@ -57,6 +58,14 @@ QString normalizeLayout(const QString &layout)
 
 QString detectKeyboardLayout()
 {
+  auto isInterrupted = []() -> bool {
+    QThread *current = QThread::currentThread();
+    return current && current->isInterruptionRequested();
+  };
+
+  if ( isInterrupted() )
+    return {};
+
   // Fast env-var check avoids spawning any subprocess when XKB_DEFAULT_LAYOUT is provided.
   if ( QString xkbLayout = qgetenv( "XKB_DEFAULT_LAYOUT" ); !xkbLayout.isEmpty() )
   {
@@ -73,31 +82,52 @@ QString detectKeyboardLayout()
   static constexpr qint64 kTotalBudgetMs = 500;
   static constexpr qint64 kPerProcessMs = 250;
 
+  static constexpr qint64 kPollSliceMs = 20;
+
   auto runBounded = [&]( const QString &program, const QStringList &args ) -> std::optional< QString > {
+    if ( isInterrupted() )
+      return std::nullopt;
     const qint64 remaining = kTotalBudgetMs - budget.elapsed();
     if ( remaining <= 0 )
       return std::nullopt;
     const QString exe = QStandardPaths::findExecutable( program );
-    if ( exe.isEmpty() )
+    if ( exe.isEmpty() || isInterrupted() )
       return std::nullopt;
 
     QProcess process;
     process.start( exe, args );
-    const int waitMs = static_cast< int >( std::min< qint64 >( kPerProcessMs, remaining ) );
-    if ( !process.waitForStarted( waitMs ) )
+    QElapsedTimer procTimer;
+    procTimer.start();
+
+    while ( process.state() == QProcess::Starting )
     {
-      process.kill();
-      process.waitForFinished( 50 );
-      return std::nullopt;
+      const qint64 left = std::min( kPerProcessMs - procTimer.elapsed(), kTotalBudgetMs - budget.elapsed() );
+      if ( isInterrupted() || left <= 0 )
+      {
+        process.kill();
+        process.waitForFinished( 50 );
+        return std::nullopt;
+      }
+      if ( process.waitForStarted( static_cast< int >( std::min( kPollSliceMs, left ) ) ) )
+        break;
     }
-    const qint64 afterStartRemaining = kTotalBudgetMs - budget.elapsed();
-    if ( afterStartRemaining <= 0 ||
-         !process.waitForFinished( static_cast< int >( std::min< qint64 >( kPerProcessMs, afterStartRemaining ) ) ) )
+    if ( process.state() == QProcess::NotRunning && process.error() != QProcess::UnknownError )
+      return std::nullopt;
+
+    while ( process.state() != QProcess::NotRunning )
     {
-      process.kill();
-      process.waitForFinished( 50 );
-      return std::nullopt;
+      const qint64 left = std::min( kPerProcessMs - procTimer.elapsed(), kTotalBudgetMs - budget.elapsed() );
+      if ( isInterrupted() || left <= 0 )
+      {
+        process.kill();
+        process.waitForFinished( 50 );
+        return std::nullopt;
+      }
+      if ( process.waitForFinished( static_cast< int >( std::min( kPollSliceMs, left ) ) ) )
+        break;
     }
+    if ( isInterrupted() )
+      return std::nullopt;
     return QString::fromLocal8Bit( process.readAllStandardOutput() );
   };
 
@@ -172,6 +202,9 @@ QString detectKeyboardLayout()
     }
   }
 
+  if ( isInterrupted() )
+    return {};
+
   if ( auto output = runBounded( QStringLiteral( "localectl" ), {} ) )
   {
     for ( const QString &line : output->split( '\n' ) )
@@ -186,6 +219,9 @@ QString detectKeyboardLayout()
     }
   }
 
+  if ( isInterrupted() )
+    return {};
+
   if ( auto output = runBounded( QStringLiteral( "setxkbmap" ), { QStringLiteral( "-query" ) } ) )
   {
     for ( const QString &line : output->split( '\n' ) )
@@ -199,6 +235,9 @@ QString detectKeyboardLayout()
       }
     }
   }
+
+  if ( isInterrupted() )
+    return {};
 
   if ( isWayland )
   {
@@ -223,6 +262,9 @@ QString detectKeyboardLayout()
       }
     }
   }
+
+  if ( isInterrupted() )
+    return {};
 
   if ( QString lang = qgetenv( "LANG" ); !lang.isEmpty() )
   {

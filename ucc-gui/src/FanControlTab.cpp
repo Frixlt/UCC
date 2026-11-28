@@ -47,12 +47,9 @@ FanControlTab::FanControlTab( UccdClient *client,
   , m_waterCoolerSupported( waterCoolerSupported )
 {
   // Water cooler polling timer (uses shared UccdClient / AsyncRead instead of a standalone QDBusInterface)
-  if ( m_waterCoolerSupported )
-  {
-    m_waterCoolerPollTimer = new QTimer( this );
-    connect(m_waterCoolerPollTimer, &QTimer::timeout, this, &FanControlTab::pollWaterCoolerStatus);
-    // Don't start timer immediately - wait for water cooler to be enabled
-  }
+  m_waterCoolerPollTimer = new QTimer( this );
+  connect(m_waterCoolerPollTimer, &QTimer::timeout, this, &FanControlTab::pollWaterCoolerStatus);
+  // Don't start timer immediately - wait for water cooler to be supported and enabled
 
   setupUI();
   connectSignals();
@@ -65,12 +62,12 @@ FanControlTab::~FanControlTab() {
 
 void FanControlTab::pollWaterCoolerStatus()
 {
-  if (!isVisible() || window()->isMinimized() || !isWaterCoolerEnabled() || m_waterCoolerReadPending) return;
+  if (!m_waterCoolerSupported || !isVisible() || (window() && window()->isMinimized()) || !isWaterCoolerEnabled() || m_waterCoolerReadPending) return;
   m_waterCoolerReadPending = true;
   readUccdBatch(this, {"GetWaterCoolerConnected", "GetWaterCoolerPumpLevel", "GetWaterCoolerFanSpeed"},
     [this](const QVariantMap &values) {
       m_waterCoolerReadPending = false;
-      if (!isVisible() || window()->isMinimized() || !isWaterCoolerEnabled() ||
+      if (!m_waterCoolerSupported || !isVisible() || (window() && window()->isMinimized()) || !isWaterCoolerEnabled() ||
           !values.contains("GetWaterCoolerConnected")) return;
       if (!values.value("GetWaterCoolerConnected").toBool()) { onDisconnected(); return; }
       onConnected();
@@ -183,8 +180,7 @@ void FanControlTab::setupUI()
     subTabs->addTab( scroll, "System (CPU / GPU)" );
   }
 
-  // Sub-tab 2: Water Cooler (only if water cooler supported)
-  if ( m_waterCoolerSupported )
+  // Sub-tab 2: Water Cooler (always created; visibility controlled via setTabVisible)
   {
     QWidget *wcWidget = new QWidget();
     QScrollArea *scroll = new QScrollArea();
@@ -292,6 +288,7 @@ void FanControlTab::setupUI()
 
     scroll->setWidget( wcWidget );
     subTabs->addTab( scroll, "Water Cooler" );
+    subTabs->setTabVisible( 1, m_waterCoolerSupported );
   }
 
   mainLayout->addWidget( subTabs );
@@ -318,13 +315,10 @@ void FanControlTab::connectSignals()
   connect( m_gpuFanCurveEditor, &FanCurveEditorWidget::pointsChanged,
            this, &FanControlTab::gpuPointsChanged );
 
-  if ( m_waterCoolerSupported )
-  {
-    connect( m_waterCoolerFanCurveEditor, &FanCurveEditorWidget::pointsChanged,
-             this, &FanControlTab::wcFanPointsChanged );
-    connect( m_pumpCurveEditor, &PumpCurveEditorWidget::pointsChanged,
-             this, &FanControlTab::pumpPointsChanged );
-  }
+  connect( m_waterCoolerFanCurveEditor, &FanCurveEditorWidget::pointsChanged,
+           this, &FanControlTab::wcFanPointsChanged );
+  connect( m_pumpCurveEditor, &PumpCurveEditorWidget::pointsChanged,
+           this, &FanControlTab::pumpPointsChanged );
 
   // Action buttons -> signals
   connect( m_applyFanProfilesButton, &QPushButton::clicked,
@@ -337,21 +331,18 @@ void FanControlTab::connectSignals()
            this, &FanControlTab::removeRequested );
 
   // Water cooler hardware controls
-  if ( m_waterCoolerSupported )
-  {
-    connect( m_waterCoolerEnableCheckBox, &QCheckBox::toggled,
-             this, &FanControlTab::onWaterCoolerEnableToggled );
-    connect( m_pumpVoltageCombo, QOverload< int >::of( &QComboBox::currentIndexChanged ),
-             this, &FanControlTab::onPumpVoltageChanged );
-    connect( m_fanSpeedSlider, &QSlider::valueChanged,
-             this, &FanControlTab::onFanSpeedChanged );
-    connect( m_ledOnOffCheckBox, &QCheckBox::toggled,
-             this, &FanControlTab::onLEDOnOffChanged );
-    connect( m_colorPickerButton, &QPushButton::clicked,
-             this, &FanControlTab::onColorPickerClicked );
-    connect( m_ledModeCombo, QOverload< int >::of( &QComboBox::currentIndexChanged ),
-             this, &FanControlTab::onLEDModeChanged );
-  }
+  connect( m_waterCoolerEnableCheckBox, &QCheckBox::toggled,
+           this, &FanControlTab::onWaterCoolerEnableToggled );
+  connect( m_pumpVoltageCombo, QOverload< int >::of( &QComboBox::currentIndexChanged ),
+           this, &FanControlTab::onPumpVoltageChanged );
+  connect( m_fanSpeedSlider, &QSlider::valueChanged,
+           this, &FanControlTab::onFanSpeedChanged );
+  connect( m_ledOnOffCheckBox, &QCheckBox::toggled,
+           this, &FanControlTab::onLEDOnOffChanged );
+  connect( m_colorPickerButton, &QPushButton::clicked,
+           this, &FanControlTab::onColorPickerClicked );
+  connect( m_ledModeCombo, QOverload< int >::of( &QComboBox::currentIndexChanged ),
+           this, &FanControlTab::onLEDModeChanged );
 
   // Initialize water cooler polling based on initial enabled state
   updateWaterCoolerPolling();
@@ -385,6 +376,8 @@ void FanControlTab::setWaterCoolerSupported( bool supported )
        subTabs && subTabs->count() > 1 )
   {
     subTabs->setTabVisible( 1, supported );
+    if ( !supported && subTabs->currentIndex() == 1 )
+      subTabs->setCurrentIndex( 0 );
   }
   updateWaterCoolerPolling();
 }
@@ -721,7 +714,8 @@ void FanControlTab::updateWaterCoolerPolling()
 {
   if ( !m_waterCoolerPollTimer ) return;
 
-  bool wcEnabled = m_waterCoolerEnableCheckBox ? m_waterCoolerEnableCheckBox->isChecked() : false;
+  bool wcEnabled = m_waterCoolerSupported &&
+                   ( m_waterCoolerEnableCheckBox ? m_waterCoolerEnableCheckBox->isChecked() : false );
 
   if ( wcEnabled ) {
     if ( !m_waterCoolerPollTimer->isActive() )
