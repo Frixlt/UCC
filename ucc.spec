@@ -8,14 +8,13 @@ Summary:        ucc-rusted - System control application suite for Uniwill/Clevo/
 License:        GPL-3.0-or-later
 
 URL:            https://github.com/Frixlt/UCC
-Source0:        https://github.com/Frixlt/UCC/releases/download/v%{version}/ucc-rusted-%{version}.tar.gz
+Source0:        https://github.com/Frixlt/UCC/releases/download/v%{version}/ucc-%{version}.tar.gz
 Provides:       ucc-rusted = %{epoch}:%{version}-%{release}
 
 BuildRequires:  cmake >= 3.20
 BuildRequires:  cargo >= 1.89
 BuildRequires:  rust >= 1.89
 BuildRequires:  gcc-c++
-BuildRequires:  nlohmann-json-devel
 BuildRequires:  qt6-qtbase-devel >= 6.0
 BuildRequires:  qt6-qtcharts-devel
 BuildRequires:  systemd-devel
@@ -25,8 +24,8 @@ BuildRequires:  libgudev-devel
 Requires:       systemd
 Requires:       qt6-qtbase >= 6.0
 Requires:       qt6-qtcharts
-Requires:       tuxedo-drivers
 Requires:       polkit
+Recommends:     (uwcc-dkms or tuxedo-drivers)
 Requires(post): systemd
 Requires(preun): systemd
 Requires(postun): systemd
@@ -64,6 +63,12 @@ cargo build --workspace --release --locked --offline --bins --target-dir target/
 %cmake_install
 target/rpm/release/xtask install-runtime "%{buildroot}%{_prefix}" target/rpm/release
 
+# Install user systemd units and ensure legacy uccd-pre-sleep.service symlink exists
+install -Dm644 packaging/systemd/ucc-desktop-tray.service %{buildroot}%{_userunitdir}/ucc-desktop-tray.service
+install -Dm644 packaging/systemd/ucc-session-agent.service %{buildroot}%{_userunitdir}/ucc-session-agent.service
+install -dm755 %{buildroot}%{_unitdir}
+ln -sfn uccd-sleep.service %{buildroot}%{_unitdir}/uccd-pre-sleep.service
+
 # Create configuration directory
 mkdir -p %{buildroot}%{_sysconfdir}/ucc
 
@@ -97,6 +102,8 @@ systemctl daemon-reload > /dev/null 2>&1 || true
 %{_unitdir}/uccd.service
 %{_unitdir}/uccd-pre-sleep.service
 %{_unitdir}/uccd-sleep.service
+%{_userunitdir}/ucc-desktop-tray.service
+%{_userunitdir}/ucc-session-agent.service
 %{_datadir}/dbus-1/system-services/com.uniwill.uccd.service
 %{_datadir}/dbus-1/system.d/com.uniwill.uccd.conf
 %{_datadir}/polkit-1/actions/com.uniwill.uccd.policy

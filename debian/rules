@@ -23,6 +23,12 @@ override_dh_auto_build:
 override_dh_auto_install:
 	dh_auto_install --destdir=$(CURDIR)/debian/tmp
 	"$(RUST_TARGET_DIR)/release/xtask" install-runtime debian/tmp/usr "$(RUST_TARGET_DIR)/release"
+	# Install user systemd units
+	install -Dm644 packaging/systemd/ucc-desktop-tray.service debian/tmp/usr/lib/systemd/user/ucc-desktop-tray.service
+	install -Dm644 packaging/systemd/ucc-session-agent.service debian/tmp/usr/lib/systemd/user/ucc-session-agent.service
+	# Ensure legacy uccd-pre-sleep.service compatibility symlink exists
+	install -dm755 debian/tmp/usr/lib/systemd/system
+	ln -sfn uccd-sleep.service debian/tmp/usr/lib/systemd/system/uccd-pre-sleep.service
 	# Create configuration directory
 	mkdir -p debian/tmp/etc/ucc
 	chmod 755 debian/tmp/etc/ucc

@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   verify-and-dist:
-    name: Verify versions, workspace tests, kernel UAPI & vendored archive
+    name: Verify versions, security audit, workspace tests, kernel UAPI & vendored archive
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -30,6 +30,11 @@ jobs:
         with:
           toolchain: "1.99.1"
           components: clippy, rustfmt
+
+      - name: Install cargo-audit and cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit,cargo-deny
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -48,6 +53,11 @@ jobs:
             exit 1
           fi
 
+      - name: Run cargo audit & cargo deny check
+        run: |
+          cargo audit
+          cargo deny check
+
       - name: Verify Rust formatting
         run: cargo fmt --all -- --check
 
@@ -57,14 +67,21 @@ jobs:
       - name: Run workspace tests
         run: dbus-run-session -- cargo test --workspace --locked --no-fail-fast
 
-      - name: Verify uwcc-rs kernel no_std tests & packaging syntax
+      - name: Verify uwcc-rs kernel formatting, no_std tests & packaging syntax
         run: |
+          rustfmt --edition 2021 --check kernel/uwcc-rs/src/uwcc_rs.rs kernel/uwcc-rs/src/ring_buffer.rs kernel/uwcc-rs/src/validation.rs
           rustc --edition 2021 --test kernel/uwcc-rs/src/ring_buffer.rs -o /tmp/uwcc_ring_buffer_test
           /tmp/uwcc_ring_buffer_test
           rustc --edition 2021 --test kernel/uwcc-rs/src/validation.rs -o /tmp/uwcc_validation_test
           /tmp/uwcc_validation_test
           bash -n kernel/uwcc-rs/packaging/arch/PKGBUILD
+          bash -n kernel/uwcc-rs/packaging/arch/uwcc-dkms.install
           bash -n kernel/uwcc-rs/dkms.conf
+          test -s kernel/uwcc-rs/packaging/arch/uwcc-dkms.install
+          test -s kernel/uwcc-rs/udev/99-uwcc.rules
+          test -s kernel/uwcc-rs/modprobe/uwcc-blacklist-tuxedo.conf
+          test -s kernel/uwcc-rs/modules-load/uwcc_rs.conf
+          grep -qx 'uwcc_rs' kernel/uwcc-rs/modules-load/uwcc_rs.conf
 
       - name: Build vendored release source archive
         run: make dist

@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 ## arg 1: new package version
 
 post_install() {
@@ -12,6 +13,7 @@ post_install() {
 
 # Older local packages owned a private backup-marked /etc/ucc/settings.
 # Preserve it while switching to a public package that owns no personal settings.
+# shellcheck disable=SC2120
 ucc_preserve_settings() {
   local package_root="${1:-}"
   rm -f "$package_root/var/lib/ucc/package-upgrade/pending"
@@ -40,7 +42,9 @@ ucc_recover_pacsave_configs() {
   done
 
   for pacsave in "$etc_dir"/*.pacsave; do
-    [ -f "$pacsave" ] && [ ! -L "$pacsave" ] || continue
+    if [ ! -f "$pacsave" ] || [ -L "$pacsave" ]; then
+      continue
+    fi
     target="${pacsave%.pacsave}"
     if [ ! -e "$target" ] && [ ! -L "$target" ]; then
       if install -d -m 0755 "$etc_dir" && install -m 0600 "$pacsave" "$target"; then
@@ -50,6 +54,7 @@ ucc_recover_pacsave_configs() {
   done
 }
 
+# shellcheck disable=SC2120
 ucc_restore_settings() {
   local package_root="${1:-}"
   if [ ! -e "$package_root/etc/ucc/settings" ] && [ ! -L "$package_root/etc/ucc/settings" ] &&
@@ -113,6 +118,7 @@ ucc_sleep_hook_enabled() {
   esac
 }
 
+# shellcheck disable=SC2120
 ucc_migrate_sleep_hook() {
   local state
   state=$(ucc_sleep_hook_state "${1:-}")
@@ -138,9 +144,6 @@ post_upgrade() {
   fi
 
   echo ":: Restart uccd and desktop clients when ready to use the upgraded version."
-
-  gtk-update-icon-cache -q -t -f usr/share/icons/hicolor 2>/dev/null || true
-  update-desktop-database -q usr/share/applications 2>/dev/null || true
 }
 
 pre_remove() {
@@ -159,7 +162,4 @@ post_remove() {
   if [ -d /run/systemd/system ]; then
     systemctl daemon-reload 2>/dev/null || true
   fi
-
-  gtk-update-icon-cache -q -t -f usr/share/icons/hicolor 2>/dev/null || true
-  update-desktop-database -q usr/share/applications 2>/dev/null || true
 }

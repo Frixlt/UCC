@@ -113,6 +113,8 @@ in
         Restart = "on-failure";
         RestartSec = "5s";
         TimeoutStopSec = "10s";
+        RuntimeDirectory = "ucc";
+        RuntimeDirectoryMode = "0700";
         User = "root";
         StandardOutput = "journal";
         StandardError = "journal";
@@ -130,6 +132,7 @@ in
           "-/proc/sys/vm/dirty_writeback_centisecs"
           "-/sys/module/snd_hda_intel/parameters/power_save"
           "-/sys/module/pcie_aspm/parameters/policy"
+          "-/sys/firmware/acpi/platform_profile"
         ];
         # Hardware controls use writable device sysfs (CPU, LEDs and charging).
         ProtectKernelTunables = false;

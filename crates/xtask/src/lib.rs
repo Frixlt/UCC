@@ -2,7 +2,10 @@
 
 //! Library modules shared by `xtask` CLI binary and integration tests.
 
+#![forbid(unsafe_code)]
+
 pub mod maintenance;
+pub mod release;
 
 /// Pure-Rust SHA-256 hex digest (zero external dependencies, works offline everywhere).
 pub fn sha256_hex(data: &[u8]) -> String {

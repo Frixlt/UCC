@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   docs-hygiene:
-    name: Repo hygiene, shellcheck & JSON validation
+    name: Repo hygiene, shellcheck, SPDX & JSON validation
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -30,21 +30,92 @@ jobs:
       - name: Validate JSON metadata and execution registries
         run: |
           python3 - << 'EOF'
-          import json, pathlib, sys
+          import json, pathlib
           files = list(pathlib.Path("docs/rust").rglob("*.json")) + [pathlib.Path("ucc-gnome/metadata.json")]
           for p in sorted(files):
               if p.exists():
                   json.loads(p.read_text(encoding="utf-8"))
           print(f"Validated {len(files)} JSON files.")
           EOF
-      - name: Check shell scripts syntax
+      - name: Check shell scripts syntax & shellcheck
         run: |
-          for script in scripts/*.sh tests/*.sh contrib/package-rust-vendor.sh run-preview.sh; do
+          for script in \
+            scripts/*.sh \
+            tests/*.sh \
+            contrib/package-rust-vendor.sh \
+            run-preview.sh \
+            ucc.install \
+            PKGBUILD \
+            kernel/uwcc-rs/packaging/arch/uwcc-dkms.install; do
             [ -f "$script" ] && bash -n "$script"
           done
-          if command -v shellcheck >/dev/null 2>&1; then
-            shellcheck -S warning scripts/check_gui_ldd.sh contrib/package-rust-vendor.sh || true
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck
           fi
+          shellcheck -S warning \
+            scripts/check_gui_ldd.sh \
+            contrib/package-rust-vendor.sh \
+            tests/*.sh \
+            run-preview.sh
+          shellcheck -s bash -S warning \
+            ucc.install \
+            kernel/uwcc-rs/packaging/arch/uwcc-dkms.install
+          # Exclude SC2034 (unused makepkg metadata vars) and SC2154 (srcdir/pkgdir provided by makepkg) for Arch PKGBUILD
+          shellcheck -s bash -S warning -e SC2034,SC2154 \
+            PKGBUILD
+      - name: Check SPDX-License-Identifier headers (warning-only until post-merge sweep)
+        run: |
+          python3 - << 'EOF'
+          import pathlib, subprocess
+
+          SOURCE_EXTS = {".rs", ".c", ".h", ".cpp", ".hpp", ".sh", ".py", ".js", ".nix", ".cmake"}
+          EXCLUDED_PREFIXES = ("uccd/3rdparty/", "vendor/", "target/", "docs/")
+
+          tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          missing = []
+          checked = 0
+
+          for rel in sorted(tracked):
+              if rel.startswith(EXCLUDED_PREFIXES):
+                  continue
+              p = pathlib.Path(rel)
+              if not p.is_file():
+                  continue
+              if p.suffix in SOURCE_EXTS or p.name == "CMakeLists.txt":
+                  checked += 1
+                  head = "\n".join(p.read_text(encoding="utf-8", errors="replace").splitlines()[:10])
+                  if "SPDX-License-Identifier:" not in head:
+                      missing.append(rel)
+
+          print(f"Checked {checked} source files; {len(missing)} missing SPDX-License-Identifier.")
+          if missing:
+              # TODO(v1.0.0-rc1): After the final post-merge SPDX sweep across all branches,
+              # switch ::warning:: to ::error:: and call sys.exit(1) to enforce SPDX strictly.
+              print(
+                  f"::warning::SPDX-License-Identifier missing in {len(missing)}/{checked} "
+                  "source files (warning-only until final post-merge SPDX sweep)."
+              )
+              for rel in missing:
+                  print(f"  - {rel}")
+          EOF
+
+  security-audit:
+    name: Security & dependency audit (cargo-audit & cargo-deny)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: "1.99.1"
+      - name: Install cargo-audit and cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit,cargo-deny
+      - name: Run cargo audit
+        run: cargo audit
+      - name: Run cargo deny check
+        run: cargo deny check
 
   uwcc-kernel-uapi:
     name: uwcc-rs UAPI ABI (C11/C++20), no_std tests & packaging
@@ -90,7 +161,7 @@ jobs:
           static_assert(sizeof(uwcc_mux_state) == 8);
           EOF
       - name: Check kernel Rust formatting
-        run: rustfmt --edition 2021 --check kernel/uwcc-rs/src/ring_buffer.rs kernel/uwcc-rs/src/validation.rs
+        run: rustfmt --edition 2021 --check kernel/uwcc-rs/src/uwcc_rs.rs kernel/uwcc-rs/src/ring_buffer.rs kernel/uwcc-rs/src/validation.rs
       - name: Run kernel no_std Rust unit tests (ring_buffer & validation)
         run: |
           rustc --edition 2021 --test kernel/uwcc-rs/src/ring_buffer.rs -o /tmp/uwcc_ring_buffer_test
@@ -99,12 +170,20 @@ jobs:
           /tmp/uwcc_validation_test
       - name: Verify userspace <-> kernel UWCC ABI tests
         run: cargo test -p ucc-hardware --locked --test uwcc_backend
-      - name: Verify Arch PKGBUILD, DKMS, udev & modprobe configs
+      - name: Verify Arch PKGBUILD, DKMS, udev, modprobe & modules-load configs
         run: |
           bash -n kernel/uwcc-rs/packaging/arch/PKGBUILD
+          bash -n kernel/uwcc-rs/packaging/arch/uwcc-dkms.install
           bash -n kernel/uwcc-rs/dkms.conf
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck
+          fi
+          shellcheck -s bash -S warning kernel/uwcc-rs/packaging/arch/uwcc-dkms.install
+          test -s kernel/uwcc-rs/packaging/arch/uwcc-dkms.install
           test -s kernel/uwcc-rs/udev/99-uwcc.rules
           test -s kernel/uwcc-rs/modprobe/uwcc-blacklist-tuxedo.conf
+          test -s kernel/uwcc-rs/modules-load/uwcc_rs.conf
+          grep -qx 'uwcc_rs' kernel/uwcc-rs/modules-load/uwcc_rs.conf
 
   rust-primary:
     name: rust fmt, clippy, tests & interop (1.99.1)
@@ -232,10 +311,9 @@ jobs:
             -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_FLAGS="-D_GLIBCXX_ASSERTIONS" \
+            -DUCC_WERROR=ON \
             -DBUILD_GUI=ON \
-            -DBUILD_TRAY=ON \
             -DBUILD_GNOME=ON \
-            -DBUILD_CLI=ON \
             -DBUILD_TESTS=ON \
             -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
 
@@ -252,15 +330,15 @@ jobs:
             ctest --output-on-failure --parallel "$(nproc)"
           runuser -u ucc-ci -- python3 "$GITHUB_WORKSPACE/contrib/mechrevo/tests/test_migration.py"
 
-      - name: Verify standalone packaged Rust runtime build (BUILD_TRAY=OFF)
+      - name: Verify standalone packaged Rust runtime build (UCC_PACKAGE_RUST_RUNTIME=ON)
         if: matrix.build_type == 'RelWithDebInfo'
         run: |
           runuser -u ucc-ci -- cmake -S . -B build-rust-runtime -G Ninja \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_FLAGS="-D_GLIBCXX_ASSERTIONS" \
+            -DUCC_WERROR=ON \
             -DUCC_PACKAGE_RUST_RUNTIME=ON \
-            -DBUILD_TRAY=OFF \
             -DBUILD_TESTS=ON
           runuser -u ucc-ci -- cmake --build build-rust-runtime --parallel "$(nproc)"
           runuser -u ucc-ci -- bash scripts/check_gui_ldd.sh build-rust-runtime/bin/ucc-gui
@@ -274,9 +352,9 @@ jobs:
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_FLAGS="-D_GLIBCXX_ASSERTIONS" \
+            -DUCC_WERROR=ON \
             -DUCC_READ_ONLY_PREVIEW=ON \
             -DUCC_PACKAGE_RUST_RUNTIME=ON \
-            -DBUILD_TRAY=OFF \
             -DBUILD_TESTS=ON
           runuser -u ucc-ci -- cmake --build build-preview --parallel "$(nproc)" --target test_gui_audit test_gui_instance test_app_logging ucc-gui
           runuser -u ucc-ci -- bash scripts/check_gui_ldd.sh build-preview/bin/ucc-gui

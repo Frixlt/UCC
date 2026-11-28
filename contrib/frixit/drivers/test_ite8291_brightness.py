@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Compile the patched driver's actual callbacks against a mock USB/LED device.
 
-Usage: python3 tests/test_ite8291_brightness.py /path/to/patched/tuxedo-drivers
+Usage: python3 contrib/frixit/drivers/test_ite8291_brightness.py /path/to/patched/tuxedo-drivers
 The driver source keeps its original GPL-2.0 license. No copied driver is bundled.
 """
 import pathlib

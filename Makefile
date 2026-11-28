@@ -1,16 +1,21 @@
 .PHONY: all dist clean distclean print-name help build check-gui-ldd rpm srpm deb arch nix
 
 # Extract version from CMakeLists.txt (preferred method)
-VERSION := $(shell grep -E 'VERSION\s+[0-9]+\.[0-9]+\.[0-9]+' CMakeLists.txt | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+')
+VERSION := $(shell grep -E 'VERSION[[:space:]]+[0-9]+\.[0-9]+\.[0-9]+' CMakeLists.txt | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+')
+
+# If VERSION is empty, try Cargo.toml workspace version
+ifeq ($(VERSION),)
+  VERSION := $(shell awk '/^\[workspace\.package\]/{f=1;next} /^\[/{f=0} f && /^version *=/{gsub(/.*"/,"",$$0); gsub(/".*/,"",$$0); print; exit}' Cargo.toml 2>/dev/null)
+endif
 
 # If VERSION is empty, try git tag
 ifeq ($(VERSION),)
   VERSION := $(shell git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//')
 endif
 
-# If VERSION is still empty, use 0.2.0 as fallback
+# If VERSION is still empty, use 0.0.1 as fallback (matches Cargo.toml / CMakeLists.txt / PKGBUILD)
 ifeq ($(VERSION),)
-  VERSION := 0.2.0
+  VERSION := 0.0.1
 endif
 
 # Get git hash for archive naming

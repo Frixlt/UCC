@@ -49,11 +49,16 @@ if( NOT CMAKE_BUILD_TYPE )
 endif()
 
 # Compiler flags
+option( UCC_WERROR "Treat compiler warnings as errors" OFF )
+
 add_compile_options(
   -Wall
   -Wextra
   -Wpedantic
 )
+if( UCC_WERROR )
+  add_compile_options( -Werror )
+endif()
 
 string(TOUPPER "${CMAKE_BUILD_TYPE}" _ucc_build_type_upper)
 if(_ucc_build_type_upper STREQUAL "DEBUG")
@@ -77,10 +82,10 @@ set( CMAKE_AUTOMOC ON )
 
 # Options
 option( BUILD_GUI "Build the main GUI application" ON )
-option( BUILD_CLI "Build the command-line interface" ON )
-option( BUILD_DESKTOP_TRAY "Build the standalone desktop tray" ON )
-option( BUILD_TRAY "Build the system tray applet" OFF )
-option( BUILD_SESSION_AGENT "Build the desktop notification relay" ON )
+option( BUILD_CLI "Legacy C++ CLI (removed in M13.7-M13.8; replaced by Rust ucc-cli)" OFF )
+option( BUILD_DESKTOP_TRAY "Legacy C++ desktop tray (removed in M13.7-M13.8; replaced by Rust ucc-desktop-tray)" OFF )
+option( BUILD_TRAY "Build the system tray applet (legacy, removed per ADR-03)" OFF )
+option( BUILD_SESSION_AGENT "Legacy C++ session agent (removed in M13.7-M13.8; replaced by Rust ucc-session-agent)" OFF )
 option( BUILD_GNOME "Install the GNOME Shell extension" ON )
 option( BUILD_TESTS "Build the unit test suite" OFF )
 option( UCC_PACKAGE_RUST_RUNTIME "Install Qt GUI and integration files for the Rust runtime" OFF )
@@ -88,18 +93,10 @@ set( UCC_AUTOSTART_DIR "${CMAKE_INSTALL_FULL_SYSCONFDIR}/xdg/autostart" CACHE ST
 option( UCC_READ_ONLY_PREVIEW "Block hardware/settings writes in prototype clients" OFF )
 
 if( BUILD_TRAY )
-  find_package( ECM REQUIRED NO_MODULE )
-  set( CMAKE_MODULE_PATH ${ECM_MODULE_PATH} )
-  include( KDEInstallDirs )
-  include( KDECMakeSettings )
-  include( ECMQmlModule )
-  find_package( KF6Config REQUIRED )
-  find_package( KF6CoreAddons REQUIRED )
-  find_package( Plasma REQUIRED )
+  message( WARNING "BUILD_TRAY is deprecated and ignored: legacy Plasma C++ tray was removed in M13.7-M13.8 per ADR-03." )
 endif()
 
-# KDECMakeSettings resets these directories. Set the shared layout afterwards
-# so clients, tests and gallery capture use the same paths with/without Plasma.
+# Shared output layout so clients, tests and gallery capture use the same paths.
 set( CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin" )
 set( CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib" )
 set( CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib" )
@@ -109,34 +106,31 @@ if( BUILD_TESTS )
   find_package( Qt6 REQUIRED COMPONENTS Test )
 endif()
 
-# Include directories (source headers + generated version.h)
-include_directories( ${CMAKE_SOURCE_DIR}/include ${CMAKE_BINARY_DIR}/include )
+# Include directories (source headers + generated version.h + libucc-dbus)
+include_directories(
+  ${CMAKE_SOURCE_DIR}/include
+  ${CMAKE_BINARY_DIR}/include
+  ${CMAKE_SOURCE_DIR}/libucc-dbus
+)
 
-
-# Subdirectories
+# Interface targets
 # User-initiated tray activation on Wayland uses native Qt6 XDG_ACTIVATION_TOKEN
 # forwarding (ADR-01 / M12.7: ucc-gui must never link KF6WindowSystem).
 add_library(ucc-window-activation INTERFACE)
-
 add_library(ucc-native-tray INTERFACE)
-if(BUILD_DESKTOP_TRAY AND NOT UCC_PACKAGE_RUST_RUNTIME)
-  find_package(KF6StatusNotifierItem QUIET)
-  if(TARGET KF6::StatusNotifierItem)
-    target_link_libraries(ucc-native-tray INTERFACE KF6::StatusNotifierItem)
-    target_compile_definitions(ucc-native-tray INTERFACE UCC_HAVE_KSTATUSNOTIFIERITEM)
-  endif()
-endif()
 
-add_subdirectory( uccd )
 # Optional native backdrop blur on X11 compositors that implement the blur protocol.
 find_package(PkgConfig QUIET)
 if(PkgConfig_FOUND)
   pkg_check_modules(UCC_XCB QUIET IMPORTED_TARGET GLOBAL xcb)
 endif()
 
+# Subdirectories (Rust runtime binaries are built via Cargo; CMake builds libucc-dbus + ucc-gui + tests)
 add_subdirectory( libucc-dbus )
 
-if( BUILD_GUI OR BUILD_DESKTOP_TRAY )
+# ucc-gui/CMakeLists.txt still links ucc-desktop-support (Agent 3's zone).
+# Guard on EXISTS so deleting ucc-desktop/ after SessionProcessesWidget moves into ucc-gui/ works cleanly.
+if( (BUILD_GUI OR BUILD_TESTS) AND EXISTS "${CMAKE_SOURCE_DIR}/ucc-desktop/CMakeLists.txt" )
   add_subdirectory( ucc-desktop )
 endif()
 
@@ -144,21 +138,84 @@ if( BUILD_GUI )
   add_subdirectory( ucc-gui )
 endif()
 
-if( BUILD_CLI AND (NOT UCC_PACKAGE_RUST_RUNTIME OR BUILD_TESTS) )
-  add_subdirectory( ucc-cli )
-endif()
-
-if( BUILD_TRAY )
-  add_subdirectory( ucc-tray )
-endif()
-
-if( BUILD_SESSION_AGENT )
-  add_subdirectory( ucc-session )
-endif()
-
 if( BUILD_TESTS )
   enable_testing()
   add_subdirectory( tests )
+endif()
+
+# ---------- Shared system integration assets (detached from legacy C++ uccd) ----------
+# Systemd service files (deduplicate legacy uccd-pre-sleep.service as a symlink)
+if( EXISTS "${CMAKE_SOURCE_DIR}/uccd/uccd.service" AND EXISTS "${CMAKE_SOURCE_DIR}/uccd/uccd-sleep.service" )
+  install( FILES
+    uccd/uccd.service
+    uccd/uccd-sleep.service
+    DESTINATION lib/systemd/system
+  )
+  install( CODE [==[
+    file(MAKE_DIRECTORY "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}/lib/systemd/system")
+    file(REMOVE "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}/lib/systemd/system/uccd-pre-sleep.service")
+    execute_process(
+      COMMAND "${CMAKE_COMMAND}" -E create_symlink
+        uccd-sleep.service
+        "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}/lib/systemd/system/uccd-pre-sleep.service"
+      RESULT_VARIABLE _ucc_symlink_res
+    )
+    if(NOT _ucc_symlink_res EQUAL 0)
+      message(FATAL_ERROR "Failed to create uccd-pre-sleep.service symlink (exit ${_ucc_symlink_res})")
+
+    endif()
+  ]==] )
+endif()
+
+# User systemd units for Rust tray and session agent
+if( EXISTS "${CMAKE_SOURCE_DIR}/packaging/systemd/ucc-desktop-tray.service"
+    AND EXISTS "${CMAKE_SOURCE_DIR}/packaging/systemd/ucc-session-agent.service" )
+  install( FILES
+    packaging/systemd/ucc-desktop-tray.service
+    packaging/systemd/ucc-session-agent.service
+    DESTINATION lib/systemd/user
+  )
+endif()
+
+# D-Bus system activation service
+if( EXISTS "${CMAKE_SOURCE_DIR}/uccd/com.uniwill.uccd.service" )
+  install( FILES uccd/com.uniwill.uccd.service
+    DESTINATION share/dbus-1/system-services
+  )
+endif()
+
+# D-Bus policy file to allow user access
+if( EXISTS "${CMAKE_SOURCE_DIR}/uccd/com.uniwill.uccd.conf" )
+  install( FILES uccd/com.uniwill.uccd.conf
+    DESTINATION share/dbus-1/system.d
+  )
+endif()
+
+# Polkit policy file for authorization
+if( EXISTS "${CMAKE_SOURCE_DIR}/uccd/com.uniwill.uccd.policy" )
+  install( FILES uccd/com.uniwill.uccd.policy
+    DESTINATION share/polkit-1/actions
+  )
+endif()
+
+# Daemon manpage
+if( EXISTS "${CMAKE_SOURCE_DIR}/uccd/uccd.8" )
+  install( FILES uccd/uccd.8
+    DESTINATION ${CMAKE_INSTALL_MANDIR}/man8
+  )
+endif()
+
+# XDG autostart desktop entries for Rust desktop/session helpers
+if( NOT BUILD_DESKTOP_TRAY AND EXISTS "${CMAKE_SOURCE_DIR}/ucc-desktop/ucc-desktop-tray.desktop" )
+  install( FILES ucc-desktop/ucc-desktop-tray.desktop
+    DESTINATION ${UCC_AUTOSTART_DIR}
+  )
+endif()
+
+if( EXISTS "${CMAKE_SOURCE_DIR}/ucc-session/ucc-session-agent.desktop" )
+  install( FILES ucc-session/ucc-session-agent.desktop
+    DESTINATION ${UCC_AUTOSTART_DIR}
+  )
 endif()
 
 install(FILES LICENSE COPYING THIRD_PARTY.md PROJECT_ORIGINS.md README.md README.ru.md CHANGELOG.md DESTINATION share/doc/ucc)
@@ -209,25 +266,21 @@ install(FILES icons/ucc-tray_48.png  DESTINATION share/icons/hicolor/48x48/apps 
 install(FILES icons/ucc-tray_64.png  DESTINATION share/icons/hicolor/64x64/apps RENAME ucc-tray.png)
 install(FILES icons/ucc-tray_128.png DESTINATION share/icons/hicolor/128x128/apps RENAME ucc-tray.png)
 
-# Install common headers
-# install(FILES include/CommonTypes.hpp DESTINATION include/ucc)
-
 # Summary
 message(STATUS "")
 message(STATUS "=== Uniwill Control Center Build Configuration ===")
-message(STATUS "  Version:          ${UCC_VERSION_FULL}")
-message(STATUS "  Build type:       ${CMAKE_BUILD_TYPE}")
-message(STATUS "  C++ Standard:     ${CMAKE_CXX_STANDARD}")
-message(STATUS "  Qt Version:       ${Qt6_VERSION}")
+message(STATUS "  Version:            ${UCC_VERSION_FULL}")
+message(STATUS "  Build type:         ${CMAKE_BUILD_TYPE}")
+message(STATUS "  C++ Standard:       ${CMAKE_CXX_STANDARD}")
+message(STATUS "  Warnings as errors: ${UCC_WERROR}")
+message(STATUS "  Qt Version:         ${Qt6_VERSION}")
 message(STATUS "")
 message(STATUS "  Components:")
-message(STATUS "    DBus Library:   ON")
-message(STATUS "    GUI App:        ${BUILD_GUI}")
-message(STATUS "    CLI Tool:       ${BUILD_CLI}")
-message(STATUS "    Tray Applet:    ${BUILD_TRAY}")
-message(STATUS "    GNOME Ext:      ${BUILD_GNOME}")
-message(STATUS "    Unit Tests:     ${BUILD_TESTS}")
+message(STATUS "    DBus Library:     ON")
+message(STATUS "    GUI App:          ${BUILD_GUI}")
+message(STATUS "    GNOME Ext:        ${BUILD_GNOME}")
+message(STATUS "    Unit Tests:       ${BUILD_TESTS}")
 message(STATUS "")
-message(STATUS "  Install prefix:   ${CMAKE_INSTALL_PREFIX}")
+message(STATUS "  Install prefix:     ${CMAKE_INSTALL_PREFIX}")
 message(STATUS "===================================================")
 message(STATUS "")

@@ -7,7 +7,6 @@ Build-Depends: debhelper (>= 13),
                rustc (>= 1.89),
                cmake (>= 3.20),
                g++ (>= 9),
-               nlohmann-json3-dev,
                qt6-base-dev (>= 6.0),
                qt6-charts-dev,
                qt6-tools-dev,
@@ -24,9 +23,9 @@ Architecture: any
 Section: utils
 Depends: ${shlibs:Depends}, ${misc:Depends},
          systemd,
-         tuxedo-drivers,
          qt6-qpa-plugins,
          polkitd | policykit-1
+Recommends: uwcc-dkms | tuxedo-drivers
 Description: ucc-rusted (Uniwill Control Center)
  ucc-rusted is a Rust-backed system control application suite for Uniwill
  (TUXEDO, XMG, Mechrevo, Clevo) laptops. Includes the Rust system daemon,
