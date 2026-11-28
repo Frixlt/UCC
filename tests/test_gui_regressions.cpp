@@ -739,14 +739,17 @@ private slots:
   // N12: MainWindow ctor must not block the UI thread with synchronous
   // getWaterCoolerSupported() / getHwpDynamicBoostSupported() D-Bus calls.
   void n12_mainwindow_ctor_avoids_sync_dbus_capability_calls() {
-    control(QStringLiteral("TestCapabilityDelayMs"), {350});
+    control(QStringLiteral("TestCapabilityDelayMs"), {1200});
+    const auto resetDelay = qScopeGuard([&] {
+      control(QStringLiteral("TestCapabilityDelayMs"), {0});
+    });
 
     QElapsedTimer timer;
     timer.start();
     ucc::MainWindow window;
     const qint64 elapsedMs = timer.elapsed();
 
-    QVERIFY2(elapsedMs < 300,
+    QVERIFY2(elapsedMs < 800,
              qPrintable(QString("N12: MainWindow ctor blocked UI thread for %1 ms on sync "
                                 "GetWaterCoolerSupported/GetHwpDynamicBoostSupported")
                             .arg(elapsedMs)));
