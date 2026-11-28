@@ -297,12 +297,17 @@ impl WindowsLidTransport for MockWindowsLidTransport {
 
 type LidStateCallback = Arc<dyn Fn(LidSwitchState) + Send + Sync>;
 
+#[derive(Default)]
+struct LidMonitorState {
+    current_state: Option<LidSwitchState>,
+    transitions: Vec<LidSwitchState>,
+}
+
 /// Monitors Windows lid switch power broadcasts with deduplicated state tracking and RAII cleanup.
 pub struct WindowsLidMonitor {
     transport: Arc<dyn WindowsLidTransport>,
     handle: Mutex<Option<LidRegistrationHandle>>,
-    current_state: Mutex<Option<LidSwitchState>>,
-    transitions: Mutex<Vec<LidSwitchState>>,
+    state: Mutex<LidMonitorState>,
     callbacks: Mutex<Vec<LidStateCallback>>,
 }
 
@@ -312,8 +317,7 @@ impl WindowsLidMonitor {
         Self {
             transport,
             handle: Mutex::new(None),
-            current_state: Mutex::new(None),
-            transitions: Mutex::new(Vec::new()),
+            state: Mutex::new(LidMonitorState::default()),
             callbacks: Mutex::new(Vec::new()),
         }
     }
@@ -381,16 +385,13 @@ impl WindowsLidMonitor {
     ) -> Option<LidSwitchState> {
         let next_state = parse_lid_power_broadcast(guid_bytes, data)?;
         {
-            let mut cur = self.current_state.lock().unwrap_or_else(|e| e.into_inner());
-            if *cur == Some(next_state) {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.current_state == Some(next_state) {
                 return None;
             }
-            *cur = Some(next_state);
+            st.current_state = Some(next_state);
+            st.transitions.push(next_state);
         }
-        self.transitions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(next_state);
 
         let callbacks: Vec<LidStateCallback> = self
             .callbacks
@@ -411,14 +412,18 @@ impl WindowsLidMonitor {
 
     /// Returns the most recently observed lid switch state, if any.
     pub fn current_state(&self) -> Option<LidSwitchState> {
-        *self.current_state.lock().unwrap_or_else(|e| e.into_inner())
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .current_state
     }
 
     /// Returns the deduplicated history of observed lid switch transitions.
     pub fn transitions(&self) -> Vec<LidSwitchState> {
-        self.transitions
+        self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .transitions
             .clone()
     }
 }

@@ -544,19 +544,37 @@ pub fn spawn_fan_worker(
 
             // Sleep until next tick interval, waking immediately on stop or config update.
             let (lock, cvar) = &*worker_shared;
-            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if !guard.stopped
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let deadline = std::time::Instant::now() + tick_interval;
+            while !guard.stopped
                 && !worker_stop.load(Ordering::Acquire)
                 && guard.generation == seen_generation
             {
-                let _ = cvar.wait_timeout(guard, tick_interval);
+                let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now())
+                else {
+                    break;
+                };
+                if remaining.is_zero() {
+                    break;
+                }
+                let (next_guard, wait_res) = cvar
+                    .wait_timeout(guard, remaining)
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = next_guard;
+                if wait_res.timed_out() {
+                    break;
+                }
             }
         }
 
-        // Bounded restoration attempts with exponential backoff on exit
+        // Bounded restoration attempts with exponential backoff on exit (serialized with Drop via io_lock)
         let mut last_err = None;
         for attempt in 0..3u32 {
-            match controller.restore_auto(worker_backend.as_ref()) {
+            let res = {
+                let _io_guard = worker_io_lock.lock().unwrap_or_else(|e| e.into_inner());
+                controller.restore_auto(worker_backend.as_ref())
+            };
+            match res {
                 Ok(()) => return Ok(()),
                 Err(e) => {
                     last_err = Some(e);

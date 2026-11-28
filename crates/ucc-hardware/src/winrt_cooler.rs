@@ -553,6 +553,14 @@ impl WinRtCoolerTransport {
         bluetooth_address: u64,
     ) -> Result<WinRtGattHandles, WinRtBleError> {
         let (service_guid, tx_guid, rx_guid) = nordic_uart_guids()?;
+        if let Some(prev) = self
+            .active_session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = self.bridge.disconnect(prev.bluetooth_address);
+        }
         self.bridge.connect(bluetooth_address)?;
         let handles = match self.bridge.resolve_gatt_service(
             bluetooth_address,
@@ -688,6 +696,12 @@ fn select_winrt_cooler<'a>(
         Some(&devices[0])
     } else {
         None
+    }
+}
+
+impl Drop for WinRtCoolerTransport {
+    fn drop(&mut self) {
+        let _ = self.disconnect();
     }
 }
 

@@ -7,7 +7,9 @@
 
 #[cfg(unix)]
 use nix::libc;
+#[cfg(unix)]
 use std::ffi::CStr;
+#[cfg(unix)]
 use std::fs::File;
 #[cfg(unix)]
 use std::fs::OpenOptions;
@@ -123,7 +125,7 @@ pub enum IoctlError {
     IoctlFailed {
         request: u64,
         #[source]
-        source: nix::Error,
+        source: std::io::Error,
     },
     #[error("String returned from ioctl is not valid UTF-8: {0}")]
     InvalidUtf8(#[from] std::str::Utf8Error),
@@ -273,7 +275,9 @@ where
 
 /// Typed wrapper around a character device like `/dev/tuxedo_io`.
 pub struct TuxedoIoDevice {
+    #[cfg(unix)]
     file: File,
+    #[allow(dead_code)]
     path: PathBuf,
 }
 
@@ -324,7 +328,10 @@ impl TuxedoIoDevice {
 
         let mut val: i32 = 0;
         retry_eintr(|| libc::ioctl(self.file.as_raw_fd(), request as libc::Ioctl, &mut val))
-            .map_err(|source| IoctlError::IoctlFailed { request, source })?;
+            .map_err(|source| IoctlError::IoctlFailed {
+                request,
+                source: std::io::Error::from(source),
+            })?;
         Ok(val)
     }
 
@@ -346,7 +353,10 @@ impl TuxedoIoDevice {
             ));
         }
         retry_eintr(|| libc::ioctl(self.file.as_raw_fd(), request as libc::Ioctl, &mut val))
-            .map_err(|source| IoctlError::IoctlFailed { request, source })?;
+            .map_err(|source| IoctlError::IoctlFailed {
+                request,
+                source: std::io::Error::from(source),
+            })?;
         Ok(())
     }
 
@@ -366,8 +376,12 @@ impl TuxedoIoDevice {
                 "Cannot invoke call_none with argument-bearing or unsupported ioctl request",
             ));
         }
-        retry_eintr(|| libc::ioctl(self.file.as_raw_fd(), request as libc::Ioctl))
-            .map_err(|source| IoctlError::IoctlFailed { request, source })?;
+        retry_eintr(|| libc::ioctl(self.file.as_raw_fd(), request as libc::Ioctl)).map_err(
+            |source| IoctlError::IoctlFailed {
+                request,
+                source: std::io::Error::from(source),
+            },
+        )?;
         Ok(())
     }
 
@@ -427,7 +441,10 @@ impl TuxedoIoDevice {
                 buffer.as_mut_ptr(),
             )
         })
-        .map_err(|source| IoctlError::IoctlFailed { request, source })?;
+        .map_err(|source| IoctlError::IoctlFailed {
+            request,
+            source: std::io::Error::from(source),
+        })?;
         let c_str = CStr::from_bytes_until_nul(&buffer).map_err(|_| {
             IoctlError::PreconditionFailed("String from ioctl is missing NUL terminator")
         })?;
@@ -450,8 +467,12 @@ impl TuxedoIoDevice {
         request: u64,
         arg: *mut libc::c_void,
     ) -> Result<i32, IoctlError> {
-        retry_eintr(|| libc::ioctl(self.file.as_raw_fd(), request as libc::Ioctl, arg))
-            .map_err(|source| IoctlError::IoctlFailed { request, source })
+        retry_eintr(|| libc::ioctl(self.file.as_raw_fd(), request as libc::Ioctl, arg)).map_err(
+            |source| IoctlError::IoctlFailed {
+                request,
+                source: std::io::Error::from(source),
+            },
+        )
     }
 
     /// Checks if this device instance is open and valid.

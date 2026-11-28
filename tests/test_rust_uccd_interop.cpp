@@ -463,6 +463,9 @@ private slots:
                                   .toString();
     const QString nextId = (ids.at(0) == currentId) ? ids.at(1) : ids.at(0);
 
+    // Drain any in-flight startup ProfileChanged emitted by the restarted daemon before measuring
+    // the single signal expected from setActiveProfile(nextId).
+    QTest::qWait(150);
     profileSpy.clear();
 #ifdef UCC_READ_ONLY_PREVIEW
     QVERIFY(!client.setActiveProfile(nextId.toStdString()));

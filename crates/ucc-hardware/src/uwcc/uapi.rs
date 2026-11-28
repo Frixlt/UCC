@@ -372,7 +372,7 @@ impl UwccTransport for UwccDevice {
         .map_err(|source| {
             PlatformError::Ioctl(crate::ioctl::IoctlError::IoctlFailed {
                 request: UWCC_IOC_GET_INFO,
-                source,
+                source: std::io::Error::from(source),
             })
         })?;
         Ok(info)
@@ -395,7 +395,7 @@ impl UwccTransport for UwccDevice {
         .map_err(|source| {
             PlatformError::Ioctl(crate::ioctl::IoctlError::IoctlFailed {
                 request: UWCC_IOC_EC_READ,
-                source,
+                source: std::io::Error::from(source),
             })
         })?;
         Ok(reg.val)
@@ -414,7 +414,7 @@ impl UwccTransport for UwccDevice {
         .map_err(|source| {
             PlatformError::Ioctl(crate::ioctl::IoctlError::IoctlFailed {
                 request: UWCC_IOC_EC_WRITE,
-                source,
+                source: std::io::Error::from(source),
             })
         })?;
         Ok(())
@@ -437,7 +437,7 @@ impl UwccTransport for UwccDevice {
         .map_err(|source| {
             PlatformError::Ioctl(crate::ioctl::IoctlError::IoctlFailed {
                 request: UWCC_IOC_SMRW,
-                source,
+                source: std::io::Error::from(source),
             })
         })?;
         Ok(req)
@@ -464,7 +464,7 @@ impl UwccTransport for UwccDevice {
         .map_err(|source| {
             PlatformError::Ioctl(crate::ioctl::IoctlError::IoctlFailed {
                 request: UWCC_IOC_PWUP,
-                source,
+                source: std::io::Error::from(source),
             })
         })?;
         Ok(())
@@ -492,7 +492,7 @@ impl UwccTransport for UwccDevice {
         .map_err(|source| {
             PlatformError::Ioctl(crate::ioctl::IoctlError::IoctlFailed {
                 request: UWCC_IOC_GPU_POWER,
-                source,
+                source: std::io::Error::from(source),
             })
         })?;
         Ok(())
@@ -511,7 +511,7 @@ impl UwccTransport for UwccDevice {
         .map_err(|source| {
             PlatformError::Ioctl(crate::ioctl::IoctlError::IoctlFailed {
                 request: UWCC_IOC_MUX_GET,
-                source,
+                source: std::io::Error::from(source),
             })
         })?;
         Ok(state)
@@ -538,7 +538,7 @@ impl UwccTransport for UwccDevice {
         .map_err(|source| {
             PlatformError::Ioctl(crate::ioctl::IoctlError::IoctlFailed {
                 request: UWCC_IOC_MUX_SET,
-                source,
+                source: std::io::Error::from(source),
             })
         })?;
         Ok(())
@@ -563,7 +563,10 @@ impl UwccTransport for UwccDevice {
             }
             Err(source) => {
                 return Err(PlatformError::Ioctl(
-                    crate::ioctl::IoctlError::IoctlFailed { request: 0, source },
+                    crate::ioctl::IoctlError::IoctlFailed {
+                        request: 0,
+                        source: source.into(),
+                    },
                 ));
             }
         };

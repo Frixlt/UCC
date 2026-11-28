@@ -189,6 +189,16 @@ impl CoolerPacketEncoder {
         }
         Ok(())
     }
+
+    /// Validates an outbound cooler TX packet, enforcing framing, fan duty `<= 100`, and `V12` ban.
+    pub fn validate_tx_packet(raw: &[u8]) -> Result<(), CoolerError> {
+        Self::validate_packet(raw)?;
+        match raw[1] {
+            CMD_PUMP if raw[3] == (PumpVoltage::V12 as u8) => Err(CoolerError::V12Forbidden),
+            CMD_FAN if raw[3] > 100 => Err(CoolerError::InvalidFanSpeed(raw[3])),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// BLE Write rate limiter ensuring at least `BLE_WRITE_GAP` (80 ms) between writes

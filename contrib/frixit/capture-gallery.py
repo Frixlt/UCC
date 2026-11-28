@@ -10,7 +10,7 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[2]
 PAGES = ('overview', 'profiles', 'cooler-settings', 'watercool-settings', 'monitor',
-         'keyboard-hardware', 'about', 'power-devices', 'lightbar', 'battery-processes', 'driver-warning')
+         'lighting', 'power-devices', 'battery-processes', 'experimental', 'about', 'driver-warning')
 
 
 def main():

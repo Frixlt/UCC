@@ -429,6 +429,35 @@ impl BluezCoolerClient {
         Ok(())
     }
 
+    /// Best-effort stops BlueZ LE/adapter discovery on all `org.bluez.Adapter1` objects.
+    pub async fn stop_discovery(&self) {
+        let Ok(objects) = self.get_managed_objects().await else {
+            return;
+        };
+        for (path, ifaces) in &objects {
+            if !ifaces.contains_key("org.bluez.Adapter1") {
+                continue;
+            }
+            if let Ok(Ok(adapter)) = tokio::time::timeout(
+                BLUEZ_GATT_TIMEOUT,
+                Proxy::new(
+                    &self.conn,
+                    self.bus_name.clone(),
+                    path.as_str().to_string(),
+                    "org.bluez.Adapter1",
+                ),
+            )
+            .await
+            {
+                let _ = tokio::time::timeout(
+                    BLUEZ_GATT_TIMEOUT,
+                    adapter.call_method("StopDiscovery", &()),
+                )
+                .await;
+            }
+        }
+    }
+
     async fn purge_device_cache(&self, device_path: &str) {
         let Some((adapter_path, _)) = device_path.rsplit_once('/') else {
             return;
@@ -521,7 +550,7 @@ impl BluezGattSession {
     }
 
     pub async fn write_packet(&self, packet: [u8; 8]) -> Result<(), CoolerError> {
-        CoolerPacketEncoder::validate_packet(&packet)?;
+        CoolerPacketEncoder::validate_tx_packet(&packet)?;
         let opts: HashMap<String, Value<'_>> = HashMap::new();
         tokio::time::timeout(
             BLUEZ_GATT_TIMEOUT,

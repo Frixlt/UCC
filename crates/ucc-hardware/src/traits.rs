@@ -136,7 +136,7 @@ impl HardwareIo for MockHardwareIo {
         {
             return Err(IoctlError::IoctlFailed {
                 request,
-                source: nix::Error::EIO,
+                source: std::io::Error::other("MockHardwareIo injected EIO"),
             });
         }
         self.i32_reads
@@ -144,9 +144,12 @@ impl HardwareIo for MockHardwareIo {
             .unwrap_or_else(|e| e.into_inner())
             .get(&request)
             .copied()
-            .ok_or(IoctlError::IoctlFailed {
+            .ok_or_else(|| IoctlError::IoctlFailed {
                 request,
-                source: nix::Error::ENOTTY,
+                source: std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "MockHardwareIo ENOTTY",
+                ),
             })
     }
 
@@ -162,7 +165,7 @@ impl HardwareIo for MockHardwareIo {
         {
             return Err(IoctlError::IoctlFailed {
                 request,
-                source: nix::Error::EIO,
+                source: std::io::Error::other("MockHardwareIo injected EIO"),
             });
         }
         self.journal
@@ -188,7 +191,7 @@ impl HardwareIo for MockHardwareIo {
         {
             return Err(IoctlError::IoctlFailed {
                 request,
-                source: nix::Error::EIO,
+                source: std::io::Error::other("MockHardwareIo injected EIO"),
             });
         }
         self.journal
@@ -213,7 +216,7 @@ impl HardwareIo for MockHardwareIo {
         {
             return Err(IoctlError::IoctlFailed {
                 request,
-                source: nix::Error::EIO,
+                source: std::io::Error::other("MockHardwareIo injected EIO"),
             });
         }
         self.str_reads
@@ -223,7 +226,10 @@ impl HardwareIo for MockHardwareIo {
             .cloned()
             .ok_or(IoctlError::IoctlFailed {
                 request,
-                source: nix::Error::ENOTTY,
+                source: std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "MockHardwareIo ENOTTY",
+                ),
             })
     }
 
@@ -329,12 +335,7 @@ impl Sysfs for RealSysfs {
 
     fn read_dir(&self, path: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
         let (root, target) = sysfs_root_and_target(path)?;
-        let resolved = root.resolve(target).map_err(sysfs_error_to_io)?;
-        let mut entries = Vec::new();
-        for entry in std::fs::read_dir(&resolved)? {
-            entries.push(entry?.path());
-        }
-        Ok(entries)
+        root.read_dir(target).map_err(sysfs_error_to_io)
     }
 }
 
@@ -391,6 +392,20 @@ impl MockSysfs {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(path.as_ref().to_path_buf());
+    }
+
+    pub fn clear_read_error(&self, path: impl AsRef<Path>) {
+        self.fail_reads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(path.as_ref());
+    }
+
+    pub fn clear_write_error(&self, path: impl AsRef<Path>) {
+        self.fail_writes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(path.as_ref());
     }
 
     pub fn journal(&self) -> Vec<SysfsWrite> {
@@ -474,6 +489,17 @@ impl Sysfs for MockSysfs {
     }
 
     fn read_dir(&self, path: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
+        if self
+            .fail_reads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(path)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("MockSysfs injected read_dir error on {}", path.display()),
+            ));
+        }
         let files = self.files.lock().unwrap_or_else(|e| e.into_inner());
         let mut results = HashSet::new();
         for key in files.keys() {

@@ -445,12 +445,6 @@ pub fn nvidia_telemetry_due(sysfs: &dyn Sysfs, cycle: u32, pci_root: &Path) -> b
         if nvidia_device_telemetry_due(sysfs, cycle, &base) {
             return true;
         }
-        let Ok(status) = sysfs.read(&base.join("power/runtime_status")) else {
-            continue;
-        };
-        if status.trim() == "active" {
-            return false;
-        }
     }
     false
 }

@@ -639,6 +639,9 @@ mod win32 {
             }
 
             // Modify DM_DISPLAYFREQUENCY only so resolution and color depth stay untouched.
+            // Reset dm_size and dm_driver_extra so Win32 never reads driver-private trailing bytes off stack.
+            mode.dm_size = std::mem::size_of::<DevModeW>() as u16;
+            mode.dm_driver_extra = 0;
             mode.dm_fields = DM_DISPLAYFREQUENCY;
             mode.dm_display_frequency = refresh_hz;
 

@@ -159,6 +159,13 @@ fn is_transient_io_error(err: &LightingError) -> bool {
             ) {
                 return true;
             }
+            #[cfg(windows)]
+            if matches!(
+                io_err.raw_os_error(),
+                Some(21 | 31 | 32 | 121 | 170 | 995 | 997)
+            ) {
+                return true;
+            }
             false
         }
         _ => false,

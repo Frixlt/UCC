@@ -280,7 +280,7 @@ impl LinuxUinputEmitter {
                 |source| {
                     PlatformError::Ioctl(crate::ioctl::IoctlError::IoctlFailed {
                         request: req,
-                        source,
+                        source: std::io::Error::from(source),
                     })
                 },
             )?;
@@ -338,7 +338,7 @@ impl LinuxUinputEmitter {
         .map_err(|source| {
             PlatformError::Ioctl(crate::ioctl::IoctlError::IoctlFailed {
                 request: linux_uinput_abi::UI_DEV_SETUP,
-                source,
+                source: std::io::Error::from(source),
             })
         })?;
 
@@ -349,7 +349,7 @@ impl LinuxUinputEmitter {
         .map_err(|source| {
             PlatformError::Ioctl(crate::ioctl::IoctlError::IoctlFailed {
                 request: linux_uinput_abi::UI_DEV_CREATE,
-                source,
+                source: std::io::Error::from(source),
             })
         })?;
 

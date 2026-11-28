@@ -359,6 +359,7 @@ impl NvApiState {
                         unsafe extern "C" fn(*mut c_void, *mut u32) -> i32,
                     >(slot_ptr)
                 });
+            self.attempted = true;
             if fn_init() != 0 {
                 return;
             }
@@ -370,7 +371,6 @@ impl NvApiState {
                 }
                 return;
             }
-            self.attempted = true;
             self.gpu_handles = raw_handles[..usize::min(count as usize, raw_handles.len())]
                 .iter()
                 .filter(|p| !p.is_null())
@@ -1279,18 +1279,26 @@ impl NvmlWrapper {
                     (None, None)
                 };
 
-            let current_bdfs: Vec<String> = self
-                .power_guard
-                .find_nvidia_devices()
-                .unwrap_or_default()
-                .into_iter()
+            let current_devices = self.power_guard.find_nvidia_devices().unwrap_or_default();
+            let current_bdfs: Vec<String> = current_devices
+                .iter()
                 .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
                 .collect();
-            let core_voltage_mv = self
-                .nvapi
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .read_voltage_mv_for_bdf(target_bdf, &current_bdfs);
+            let all_nvidia_active = !current_devices.is_empty()
+                && current_devices
+                    .iter()
+                    .any(|p| p.file_name().and_then(|n| n.to_str()) == Some(target_bdf))
+                && current_devices
+                    .iter()
+                    .all(|p| self.power_guard.get_runtime_status(p) == GpuRuntimeStatus::Active);
+            let core_voltage_mv = if all_nvidia_active {
+                self.nvapi
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .read_voltage_mv_for_bdf(target_bdf, &current_bdfs)
+            } else {
+                None
+            };
 
             if temperature_c.is_none()
                 && power_usage_mw.is_none()
