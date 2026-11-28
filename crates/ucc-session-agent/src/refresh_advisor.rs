@@ -14,15 +14,33 @@ pub enum RefreshBackend {
 
 impl RefreshBackend {
     pub fn detect_from_env() -> Self {
-        let xdg = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
-        let lower = xdg.to_ascii_lowercase();
-        if lower.split(':').any(|p| p == "hyprland") {
-            Self::Hyprland
-        } else if lower.split(':').any(|p| p == "kde") {
-            Self::Kde
-        } else {
-            Self::Unsupported
+        let xdg = std::env::var("XDG_CURRENT_DESKTOP").ok();
+        let hypr = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok();
+        let kde = std::env::var("KDE_SESSION_VERSION").ok();
+        Self::detect_from_values(xdg.as_deref(), hypr.as_deref(), kde.as_deref())
+    }
+
+    pub fn detect_from_values(
+        xdg_current_desktop: Option<&str>,
+        hyprland_instance_signature: Option<&str>,
+        kde_session_version: Option<&str>,
+    ) -> Self {
+        if let Some(xdg) = xdg_current_desktop {
+            let lower = xdg.to_ascii_lowercase();
+            if lower.split(':').any(|p| p == "hyprland") {
+                return Self::Hyprland;
+            }
+            if lower.split(':').any(|p| p == "kde") {
+                return Self::Kde;
+            }
         }
+        if hyprland_instance_signature.is_some_and(|v| !v.trim().is_empty()) {
+            return Self::Hyprland;
+        }
+        if kde_session_version.is_some_and(|v| !v.trim().is_empty()) {
+            return Self::Kde;
+        }
+        Self::Unsupported
     }
 
     pub fn command_name(&self) -> Option<&'static str> {
@@ -388,5 +406,41 @@ mod tests {
         let outputs = parsed["outputs"].as_array().unwrap();
         assert_eq!(outputs.len(), 1);
         assert_eq!(outputs[0]["currentModeId"], "2560x1600@240.00");
+    }
+
+    #[test]
+    fn detects_hyprland_and_kde_from_session_env_fallbacks() {
+        assert_eq!(
+            RefreshBackend::detect_from_values(Some("Hyprland"), None, None),
+            RefreshBackend::Hyprland
+        );
+        assert_eq!(
+            RefreshBackend::detect_from_values(Some("KDE"), None, None),
+            RefreshBackend::Kde
+        );
+        assert_eq!(
+            RefreshBackend::detect_from_values(None, Some("abc123_1700000"), None),
+            RefreshBackend::Hyprland
+        );
+        assert_eq!(
+            RefreshBackend::detect_from_values(Some(""), Some("abc123"), None),
+            RefreshBackend::Hyprland
+        );
+        assert_eq!(
+            RefreshBackend::detect_from_values(None, None, Some("6")),
+            RefreshBackend::Kde
+        );
+        assert_eq!(
+            RefreshBackend::detect_from_values(Some("GNOME"), None, Some("6")),
+            RefreshBackend::Kde
+        );
+        assert_eq!(
+            RefreshBackend::detect_from_values(None, Some("   "), Some("  ")),
+            RefreshBackend::Unsupported
+        );
+        assert_eq!(
+            RefreshBackend::detect_from_values(None, None, None),
+            RefreshBackend::Unsupported
+        );
     }
 }

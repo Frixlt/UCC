@@ -4,12 +4,13 @@
 
 use serde_json::Value;
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
+use tokio::time::MissedTickBehavior;
 use tracing::{info, warn};
 use ucc_dbus::{UccdProxy, DBUS_INTERFACE, DBUS_PATH, DBUS_SERVICE};
 use ucc_desktop::{
-    activate_or_launch_gui, spawn_tray_bounded, update_active_profile, update_daemon_connected,
-    update_fan_auto, update_profiles, update_water_cooler_state, TrayAction,
+    activate_or_launch_gui, spawn_tray_bounded_with_quit, update_fan_auto,
+    update_water_cooler_state, TrayAction,
 };
 use zbus::Connection;
 
@@ -27,31 +28,43 @@ fn rpc_timeout_duration() -> Duration {
     Duration::from_secs(3)
 }
 
-fn install_shutdown_watch() -> tokio::sync::watch::Receiver<bool> {
-    let (tx, rx) = tokio::sync::watch::channel(false);
+fn install_shutdown_watch() -> watch::Receiver<bool> {
+    let (tx, rx) = watch::channel(false);
+    let mut sigterm = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    {
+        Ok(s) => Some(s),
+        Err(err) => {
+            warn!("Failed to install SIGTERM handler: {err}");
+            None
+        }
+    };
     tokio::spawn(async move {
-        let mut sigterm =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                info!("Received SIGINT, closing tray");
+            res = tokio::signal::ctrl_c() => {
+                if let Err(err) = res {
+                    warn!("SIGINT listener failed: {err}");
+                } else {
+                    info!("Received SIGINT, closing tray");
+                }
             }
             _ = async {
                 match sigterm.as_mut() {
-                    Some(s) => s.recv().await,
-                    None => std::future::pending().await,
+                    Some(s) => {
+                        s.recv().await;
+                    }
+                    None => std::future::pending::<()>().await,
                 }
             } => {
                 info!("Received SIGTERM, closing tray");
             }
         }
-        let _ = tx.send(true);
+        tx.send_replace(true);
     });
     rx
 }
 
 async fn run_rpc_or_shutdown<F, T>(
-    shutdown_rx: &tokio::sync::watch::Receiver<bool>,
+    shutdown_rx: &watch::Receiver<bool>,
     fut: F,
 ) -> Option<Result<T, String>>
 where
@@ -202,11 +215,20 @@ fn filter_profiles_to_bound(
 
 async fn fetch_snapshot(
     proxy: &UccdProxy<'_>,
-    shutdown_rx: &tokio::sync::watch::Receiver<bool>,
+    shutdown_rx: &watch::Receiver<bool>,
 ) -> Result<DaemonSnapshot, String> {
+    let (default_res, custom_res, settings_res, active_res, wc_enabled_res, wc_connected_res) = tokio::join!(
+        run_rpc_or_shutdown(shutdown_rx, proxy.get_default_profiles_json()),
+        run_rpc_or_shutdown(shutdown_rx, proxy.get_custom_profiles_json()),
+        run_rpc_or_shutdown(shutdown_rx, proxy.get_settings_json()),
+        run_rpc_or_shutdown(shutdown_rx, proxy.get_active_profile_json()),
+        run_rpc_or_shutdown(shutdown_rx, proxy.is_water_cooler_enabled()),
+        run_rpc_or_shutdown(shutdown_rx, proxy.get_water_cooler_connected()),
+    );
+
     let mut any_ok = false;
     let mut list = Vec::new();
-    match run_rpc_or_shutdown(shutdown_rx, proxy.get_default_profiles_json()).await {
+    match default_res {
         None => return Err("shutdown requested".to_string()),
         Some(Ok(raw)) => {
             any_ok = true;
@@ -214,7 +236,7 @@ async fn fetch_snapshot(
         }
         Some(Err(_)) => {}
     }
-    match run_rpc_or_shutdown(shutdown_rx, proxy.get_custom_profiles_json()).await {
+    match custom_res {
         None => return Err("shutdown requested".to_string()),
         Some(Ok(raw)) => {
             any_ok = true;
@@ -233,7 +255,7 @@ async fn fetch_snapshot(
         }
     }
 
-    let bound_ids = match run_rpc_or_shutdown(shutdown_rx, proxy.get_settings_json()).await {
+    let bound_ids = match settings_res {
         None => return Err("shutdown requested".to_string()),
         Some(Ok(raw)) => {
             any_ok = true;
@@ -242,7 +264,7 @@ async fn fetch_snapshot(
         Some(Err(_)) => Vec::new(),
     };
 
-    let active_id = match run_rpc_or_shutdown(shutdown_rx, proxy.get_active_profile_json()).await {
+    let active_id = match active_res {
         None => return Err("shutdown requested".to_string()),
         Some(Ok(s)) => {
             any_ok = true;
@@ -260,7 +282,7 @@ async fn fetch_snapshot(
         .and_then(|id| list.iter().position(|(pid, _)| pid == id))
         .unwrap_or(0);
 
-    let wc_enabled = match run_rpc_or_shutdown(shutdown_rx, proxy.is_water_cooler_enabled()).await {
+    let wc_enabled = match wc_enabled_res {
         None => return Err("shutdown requested".to_string()),
         Some(Ok(enabled)) => {
             any_ok = true;
@@ -269,15 +291,14 @@ async fn fetch_snapshot(
         Some(Err(_)) => None,
     };
 
-    let wc_connected =
-        match run_rpc_or_shutdown(shutdown_rx, proxy.get_water_cooler_connected()).await {
-            None => return Err("shutdown requested".to_string()),
-            Some(Ok(connected)) => {
-                any_ok = true;
-                Some(connected)
-            }
-            Some(Err(_)) => None,
-        };
+    let wc_connected = match wc_connected_res {
+        None => return Err("shutdown requested".to_string()),
+        Some(Ok(connected)) => {
+            any_ok = true;
+            Some(connected)
+        }
+        Some(Err(_)) => None,
+    };
 
     if !any_ok {
         return Err("uccd D-Bus service unavailable".to_string());
@@ -291,6 +312,14 @@ async fn fetch_snapshot(
         wc_enabled,
         wc_connected,
     })
+}
+
+fn should_reset_fan_auto_on_snapshot(
+    reconnected: bool,
+    profiles_changed: bool,
+    active_changed: bool,
+) -> bool {
+    reconnected || profiles_changed || active_changed
 }
 
 #[tokio::main]
@@ -314,6 +343,8 @@ async fn main() {
     }
 
     tracing_subscriber::fmt::init();
+
+    let shutdown_rx = install_shutdown_watch();
 
     let preview = args.iter().any(|a| a == "--preview")
         || std::env::var("UCC_PREVIEW").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
@@ -350,8 +381,6 @@ async fn main() {
         }
     }
 
-    let shutdown_rx = install_shutdown_watch();
-
     let mut conn_rx = shutdown_rx.clone();
     let mut conn_pair = tokio::select! {
         biased;
@@ -384,29 +413,34 @@ async fn main() {
     };
 
     let (tx, mut rx) = mpsc::channel(ACTION_CHANNEL_CAPACITY);
-    let handle = match spawn_tray_bounded(initial_names, state.active_idx, tx).await {
+    let (quit_tx, mut quit_rx) = watch::channel(false);
+    let handle = match spawn_tray_bounded_with_quit(
+        initial_names,
+        state.active_idx,
+        connected,
+        state.wc_enabled.unwrap_or(false),
+        state.wc_connected.unwrap_or(false),
+        tx,
+        quit_tx,
+    )
+    .await
+    {
         Ok(h) => h,
         Err(err) => {
             eprintln!("Error: failed to register StatusNotifierItem tray: {err}");
             std::process::exit(1);
         }
     };
-    update_daemon_connected(&handle, connected).await;
-    update_water_cooler_state(
-        &handle,
-        state.wc_enabled.unwrap_or(false),
-        state.wc_connected.unwrap_or(false),
-    )
-    .await;
     info!(
         "ucc-desktop-tray registered StatusNotifierItem (preview={preview}, connected={connected})"
     );
 
     let mut refresh = tokio::time::interval(Duration::from_secs(5));
+    refresh.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut fan_auto = true;
 
     loop {
-        if *shutdown_rx.borrow() {
+        if *shutdown_rx.borrow() || *quit_rx.borrow() {
             break;
         }
         let mut loop_stop_rx = shutdown_rx.clone();
@@ -414,6 +448,10 @@ async fn main() {
         tokio::select! {
             biased;
             _ = loop_stop_rx.wait_for(|&stop| stop) => {
+                break;
+            }
+            _ = quit_rx.wait_for(|&quit| quit) => {
+                info!("Quit requested from tray menu");
                 break;
             }
             _ = refresh.tick() => {
@@ -429,26 +467,55 @@ async fn main() {
                 if let Some((_, ref proxy)) = conn_pair {
                     match fetch_snapshot(proxy, &shutdown_rx).await {
                         Ok(next) => {
-                            if !connected {
+                            let reconnected = !connected;
+                            let profiles_changed = next.profile_names != state.profile_names
+                                && !next.profile_names.is_empty();
+                            let active_changed =
+                                !profiles_changed && next.active_idx != state.active_idx;
+                            let wc_changed = next.wc_enabled != state.wc_enabled
+                                || next.wc_connected != state.wc_connected;
+                            let reset_fan_auto = should_reset_fan_auto_on_snapshot(
+                                reconnected,
+                                profiles_changed,
+                                active_changed,
+                            );
+
+                            if reconnected {
                                 connected = true;
-                                update_daemon_connected(&handle, true).await;
                             }
-                            if next.profile_names != state.profile_names && !next.profile_names.is_empty() {
-                                update_profiles(&handle, next.profile_names.clone(), next.active_idx).await;
+                            if reset_fan_auto {
                                 fan_auto = true;
-                                update_fan_auto(&handle, true).await;
-                            } else if next.active_idx != state.active_idx {
-                                update_active_profile(&handle, next.active_idx).await;
-                                fan_auto = true;
-                                update_fan_auto(&handle, true).await;
                             }
-                            if next.wc_enabled != state.wc_enabled || next.wc_connected != state.wc_connected {
-                                update_water_cooler_state(
-                                    &handle,
-                                    next.wc_enabled.unwrap_or(false),
-                                    next.wc_connected.unwrap_or(false),
-                                )
-                                .await;
+
+                            if reconnected || profiles_changed || active_changed || wc_changed {
+                                let next_profiles =
+                                    profiles_changed.then(|| next.profile_names.clone());
+                                let next_active_idx = next.active_idx;
+                                let next_wc_enabled = next.wc_enabled.unwrap_or(false);
+                                let next_wc_connected = next.wc_connected.unwrap_or(false);
+                                if handle
+                                    .update(move |tray| {
+                                        if reconnected {
+                                            tray.set_daemon_connected(true);
+                                        }
+                                        if let Some(profiles) = next_profiles {
+                                            tray.set_profiles(profiles, next_active_idx);
+                                        } else if active_changed {
+                                            tray.set_active_profile(next_active_idx);
+                                        }
+                                        if reset_fan_auto {
+                                            tray.set_fan_auto(true);
+                                        }
+                                        if wc_changed {
+                                            tray.set_water_cooler_enabled(next_wc_enabled);
+                                            tray.set_water_cooler_connected(next_wc_connected);
+                                        }
+                                    })
+                                    .await
+                                    .is_none()
+                                {
+                                    warn!("Tray handle closed during atomic snapshot update");
+                                }
                             }
                             state = next;
                         }
@@ -458,7 +525,17 @@ async fn main() {
                             }
                             if connected {
                                 connected = false;
-                                update_daemon_connected(&handle, false).await;
+                                fan_auto = true;
+                                if handle
+                                    .update(|tray| {
+                                        tray.set_daemon_connected(false);
+                                        tray.set_fan_auto(true);
+                                    })
+                                    .await
+                                    .is_none()
+                                {
+                                    warn!("Tray handle closed while marking daemon disconnected");
+                                }
                                 warn!("Lost connection to uccd; waiting to reconnect");
                             }
                             conn_pair = None;
@@ -466,7 +543,17 @@ async fn main() {
                     }
                 } else if connected {
                     connected = false;
-                    update_daemon_connected(&handle, false).await;
+                    fan_auto = true;
+                    if handle
+                        .update(|tray| {
+                            tray.set_daemon_connected(false);
+                            tray.set_fan_auto(true);
+                        })
+                        .await
+                        .is_none()
+                    {
+                        warn!("Tray handle closed while marking daemon disconnected");
+                    }
                 }
             }
             action = rx.recv() => {
@@ -507,9 +594,17 @@ async fn main() {
                                 None => break,
                                 Some(Ok(true)) => {
                                     state.active_idx = idx;
-                                    update_active_profile(&handle, idx).await;
                                     fan_auto = true;
-                                    update_fan_auto(&handle, true).await;
+                                    if handle
+                                        .update(move |tray| {
+                                            tray.set_active_profile(idx);
+                                            tray.set_fan_auto(true);
+                                        })
+                                        .await
+                                        .is_none()
+                                    {
+                                        warn!("Tray handle closed after SelectProfile");
+                                    }
                                 }
                                 Some(Ok(false)) => {
                                     warn!("Daemon rejected profile switch to {id}");
@@ -620,8 +715,8 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        filter_profiles_to_bound, next_wc_toggle_target, parse_bound_profile_ids, DaemonSnapshot,
-        MAX_FAN_CURVES_JSON,
+        filter_profiles_to_bound, next_wc_toggle_target, parse_bound_profile_ids,
+        should_reset_fan_auto_on_snapshot, DaemonSnapshot, MAX_FAN_CURVES_JSON,
     };
 
     #[test]
@@ -684,5 +779,13 @@ mod tests {
             ..Default::default()
         };
         assert!(next_wc_toggle_target(&disabled));
+    }
+
+    #[test]
+    fn reconnect_always_resets_fan_auto() {
+        assert!(should_reset_fan_auto_on_snapshot(true, false, false));
+        assert!(should_reset_fan_auto_on_snapshot(false, true, false));
+        assert!(should_reset_fan_auto_on_snapshot(false, false, true));
+        assert!(!should_reset_fan_auto_on_snapshot(false, false, false));
     }
 }

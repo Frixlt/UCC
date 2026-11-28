@@ -80,6 +80,23 @@ pub async fn next_optional<S: Stream + Unpin>(stream: &mut Option<S>) -> S::Item
     }
 }
 
+/// Polls an optional stream and surfaces `None` once when an active stream terminates
+/// (instead of silently parking forever on `pending()`), allowing callers to reconnect
+/// and resubscribe.
+pub async fn next_optional_status<S: Stream + Unpin>(stream: &mut Option<S>) -> Option<S::Item> {
+    if let Some(ref mut inner) = stream {
+        match poll_fn(|cx| Pin::new(&mut *inner).poll_next(cx)).await {
+            Some(item) => Some(item),
+            None => {
+                *stream = None;
+                None
+            }
+        }
+    } else {
+        std::future::pending::<Option<S::Item>>().await
+    }
+}
+
 pub async fn send_notify(
     proxy: Option<&NotificationsProxy<'_>>,
     app_icon: &str,

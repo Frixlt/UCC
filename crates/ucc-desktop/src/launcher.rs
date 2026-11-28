@@ -4,7 +4,8 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
+use tokio::process::Command as TokioCommand;
 
 fn is_executable_file(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
@@ -64,8 +65,13 @@ pub const GUI_DBUS_PATH: &str = "/com/uniwill/UccGui";
 pub const GUI_DBUS_PREVIEW_PATH: &str = "/com/uniwill/UccGuiPreview";
 pub const GUI_DBUS_INTERFACE: &str = "com.uniwill.UccGui";
 
-fn spawn_gui_binary(bin: &Path, activation_token: Option<&str>) -> std::io::Result<()> {
-    let mut cmd = Command::new(bin);
+fn spawn_gui_binary_tokio(
+    handle: &tokio::runtime::Handle,
+    bin: &Path,
+    activation_token: Option<&str>,
+) -> std::io::Result<()> {
+    let _guard = handle.enter();
+    let mut cmd = TokioCommand::new(bin);
     cmd.arg("--show")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -74,9 +80,34 @@ fn spawn_gui_binary(bin: &Path, activation_token: Option<&str>) -> std::io::Resu
         cmd.env("XDG_ACTIVATION_TOKEN", token);
     }
     let mut child = cmd.spawn()?;
-    std::thread::spawn(move || {
-        let _ = child.wait();
+    handle.spawn(async move {
+        if let Err(err) = child.wait().await {
+            tracing::debug!("Failed to reap spawned GUI process: {err}");
+        }
     });
+    Ok(())
+}
+
+fn spawn_gui_binary(bin: &Path, activation_token: Option<&str>) -> std::io::Result<()> {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        return spawn_gui_binary_tokio(&handle, bin, activation_token);
+    }
+    let mut cmd = std::process::Command::new(bin);
+    cmd.arg("--show")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(token) = activation_token.filter(|t| !t.trim().is_empty()) {
+        cmd.env("XDG_ACTIVATION_TOKEN", token);
+    }
+    let mut child = cmd.spawn()?;
+    std::thread::Builder::new()
+        .name("ucc-gui-reaper".to_string())
+        .spawn(move || {
+            if let Err(err) = child.wait() {
+                tracing::debug!("Failed to reap spawned GUI process: {err}");
+            }
+        })?;
     Ok(())
 }
 
@@ -143,6 +174,7 @@ pub async fn activate_or_launch_gui(
     ) {
         return Ok(());
     }
+    let handle = tokio::runtime::Handle::current();
     if preview {
         let bin = find_preview_gui_binary().ok_or_else(|| {
             std::io::Error::new(
@@ -150,9 +182,15 @@ pub async fn activate_or_launch_gui(
                 "Preview ucc-gui instance not running and no preview binary available",
             )
         })?;
-        spawn_gui_binary(&bin, activation_token)
+        spawn_gui_binary_tokio(&handle, &bin, activation_token)
     } else {
-        launch_gui(activation_token)
+        let bin = find_gui_binary().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "ucc-gui executable not found in UCC_GUI_BIN, sibling directory, or PATH",
+            )
+        })?;
+        spawn_gui_binary_tokio(&handle, &bin, activation_token)
     }
 }
 
@@ -204,6 +242,35 @@ mod tests {
             Some(v) => std::env::set_var("PATH", v),
             None => std::env::remove_var("PATH"),
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn async_gui_spawn_uses_tokio_process_and_reaps_child_without_zombies() {
+        let dir = std::env::temp_dir().join(format!("ucc-tokio-spawn-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let marker = dir.join("spawned.txt");
+        let fake_bin = dir.join("fake-gui");
+        std::fs::write(
+            &fake_bin,
+            format!(
+                "#!/bin/sh\nprintf '%s|%s' \"$*\" \"${{XDG_ACTIVATION_TOKEN:-}}\" > {}\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let handle = tokio::runtime::Handle::current();
+        spawn_gui_binary_tokio(&handle, &fake_bin, Some("tok-123")).unwrap();
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !marker.exists() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let contents = std::fs::read_to_string(&marker).unwrap_or_default();
+        assert_eq!(contents, "--show|tok-123");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
