@@ -1,7 +1,7 @@
 # M16 — Architecture Hardening & Extensibility Foundation (`UCC-Revorked v1.1.0`)
 
 **Базовый срез репозитория:** `rust/migration` @ `90c8344` (после чистого слияния веток `a1` + `a2` + `a3` + `a4`, 995/995 Rust-тестов, 11/11 `no_std` тестов `uwcc-rs`, 0 clippy/fmt предупреждений).  
-**Статус документа:** Архитектурный план и спецификация, прошедшая 10-агентное независимое ревью (только проектирование; рабочий код `v1.0.0` не изменяется до стабилизации релиза).  
+**Статус документа:** Архитектурный план и спецификация, прошедшая двойное 10-агентное ревью (`AR1–AR10` + финальная выверка `FR1–FR10` по зоне Агента 2) и согласованная с Агентами 1 и 4 (`ACK_M16`); рабочий код `v1.0.0` не изменяется до стабилизации релиза.  
 **Продолжение серии ADR:** `ADR-07` — `ADR-13` (существующие `ADR-01` — `ADR-06` расположены в `docs/rust/execution/decisions/`).
 
 ---
@@ -17,7 +17,7 @@
 | `crates/uccd/src/backend/profile_tx.rs` | **2 564 LOC** | Императивный 3-фазный транзакционный код с 6 ручными `*_write_seq` и 4 `in_flight_*_baselines` |
 | `crates/uccd/src/backend/display_gpu.rs` | **2 296 LOC** | Смешение NVML, cTGP, зарядки батареи, PRIME, backlight, webcam, PCI sysfs и кэша SystemInfo |
 | `crates/uccd/src/backend/cooling.rs` | **1 641 LOC** | `FanController` + BLE GATT СЖО + валидация кастомных профилей в одном файле |
-| `crates/uccd/src/backend/dbus_impl.rs` | **1 437 LOC** | 128 D-Bus методов и 7 сигналов вызывают приватные поля `LiveUccdBackend` напрямую |
+| `crates/uccd/src/backend/dbus_impl.rs` | **1 437 LOC** | 127 D-Bus/IPC методов и 7 сигналов вызывают приватные поля `LiveUccdBackend` напрямую |
 | `crates/uccd/src/orchestrator.rs` | **1 424 LOC** | Управление 8 OS-воркерами, WMI-поллером `0x00B0` и shutdown handoff через прямой доступ к бэкенду |
 
 ### Конкретные дефекты, проявленные на Фазе 2 ревью `v1.0.0` как следствие God Object
@@ -33,10 +33,10 @@
 ### Существующие механизмы `v1.0.0`, которые НЕ дублируются, а переиспользуются
 
 - **`PlatformBackend` (`crates/ucc-hardware/src/platform.rs`), `Sysfs` (`traits.rs`), `ucc_hardware::cpu::CpuController`, `FanController`, `CoolerController`, `TelemetryCollector`, `MetricsHistoryStore`:** сохраняются без breaking changes как нижний драйверный слой (согласовано с Агентом 1).
-- **`OffloadLane` (`crates/ucc-dbus/src/interface.rs`):** 8 семафорных линий (`Read=16`, 6 мутационных линий по `4`, `Misc=8`). В M16 lock-free `Read` RPC обходят блокирующий `OffloadWorkerPool` (выполняются inline после проверки прав), а мутационные линии работают как транспортный ingress-ограничитель перед `ActionExecutor` и `HardwareArbiter`.
+- **`OffloadLane` (`crates/ucc-dbus/src/interface.rs`):** 8 семафорных линий (`Read=16`, 6 мутационных линий по `4`, `Misc=8`). В M16 `Read` RPC явно разделяются на два класса: (а) **inline lock-free** (`StateStore`/`CapabilityRegistry` через `ArcSwap`, обходят `OffloadWorkerPool`: `GetCpuPowerValuesJSON`, `GetDGpuInfoValuesJSON`, `GetFanDataCPU/GPU1/GPU2`, `GetSystemInfoJSON`, `GetDriverHealthJSON`, `GetPowerPolicyJSON`, `GetActiveProfileJSON`, `GetSettingsJSON`, `GetCapabilitiesJSON`, `GetActiveLeasesJSON`, capability-флаги) и (б) **blocking `OffloadLane::Read`** (сохраняется для `GetPrimeState`, `GetDisplayModesJSON`, `GetKeyboardBacklightStatesJSON`, `GetCharge*`, `GetFnLock*`, `ODMPowerLimitsJSON`, `GetMonitorDataSince` и прочих `Read`-методов с sysfs/HID/subprocess I/O до их перевода на `StateStore`). Мутационные линии работают как транспортный ingress-ограничитель перед `ActionExecutor` и `HardwareArbiter`.
 - **`DbusSignalEvent` (`crates/uccd/src/backend.rs`, 7 сигналов):** эволюционирует в типизированную `EventBus` с 1:1 маппингом всех 7 сигналов на оба D-Bus интерфейса (`com.uniwill.uccd` и legacy-алиас `de.uniwill.uccd`).
 - **`UwccHotkeyEvent` и `UinputEmitter` (`crates/ucc-hardware/src/uwcc/wmi_events.rs`, включая `KEY_F14 = 184`):** используются напрямую как встроенный источник событий (без дублирования).
-- **`UccdBackend` (`crates/ucc-dbus/src/backend.rs`, 128 методов) + JSON-RPC/Named Pipe (`ipc.rs`, `named_pipe.rs`):** сохраняют 100% обратную совместимость для `ucc-gui` (`C++20 Qt6::Widgets` + `libucc-dbus`), `ucc-cli`, `ucc-desktop-tray` и `ucc-session-agent` (согласовано с Агентом 3).
+- **`UccdBackend` (`crates/ucc-dbus/src/backend.rs`, 127 D-Bus/IPC методов + 3 внутренних `*_with_sender`/`on_client_disconnected`) + JSON-RPC/Named Pipe (`ipc.rs`, `named_pipe.rs`):** сохраняют 100% обратную совместимость для `ucc-gui` (`C++20 Qt6::Widgets` + `libucc-dbus`), `ucc-cli`, `ucc-desktop-tray` и `ucc-session-agent` (согласовано с Агентом 3).
 - **`deny.toml`, `xtask`, CI (`build.yml`, `windows-check.yml`, `nix.yml`, `release.yml`), `arc-swap` (`1.9.3` уже в `Cargo.lock`), zero-dep property-тесты `ucc-core`:** переиспользуются и расширяются без раздувания зависимостей (согласовано с Агентом 4).
 
 ---
@@ -56,17 +56,17 @@
 | Контроллер | Эксклюзивное владение состоянием | Аппаратные ресурсы |
 | --- | --- | --- |
 | **`ProfileController`** | `ConfigManager` / `SettingsStore`, `config_recovered`, `has_persisted_config`, `next_custom_profile_seq`, `mode_button_custom_max_prev` (до M18) | Координирует мульти-доменные транзакции через `ProfileTxEngine` |
-| **`PowerThermalController`** | `PowerPolicy`, `PowerDeviceController`, `initial_tdp_defaults`, управление зарядкой батареи (`/sys/class/power_supply/BAT*`), PL1/PL2/PL4, TCC (`maxTempC`), ODM/PMSC, NVIDIA cTGP / Dynamic Boost | EC TDP/ODM/TCC/GPU + NVML + battery sysfs через `HardwareArbiter` |
+| **`PowerThermalController`** | `PowerDeviceController`, `initial_tdp_defaults` (читает `PowerPolicy` из `StateStore`), управление зарядкой батареи (`/sys/class/power_supply/BAT*`), PL1/PL2/PL4, TCC (`maxTempC`), ODM/PMSC, NVIDIA cTGP / Dynamic Boost | EC TDP/ODM/TCC/GPU + NVML + battery sysfs через `HardwareArbiter` |
 | **`CoolingController`** | `FanController` (выполняется через scoped EC-задачу арбитра), `CoolerController`, `custom_fan_profiles`, `custom_fan_profile_cache`, `temporary_saved_fan_profile_id`, `lid_saved_wc_rgb`, `water_cooler_user_disabled`, `fan_control_enabled`, BLE GATT СЖО, `PWUP` | EC fan/RamFan через `HardwareArbiter`, BlueZ BLE |
 | **`CpuDomainController`** | Делегирует `ucc_hardware::cpu::CpuController` (без дублирования), `initial_cpu_defaults`, `cached_real_topology`, `cached_mock_core_types`, `cpu_reapply_attempts` | `/sys/devices/system/cpu` через `HardwareArbiter` (`SysfsCpu`) |
 | **`DisplayDeviceController`** | `LidController`, `prime_state_cache`, `SystemInfoStaticCache`, `prime_degraded`, backlight, webcam, Fn/Win Lock, USB sleep charging, MUX | Backlight sysfs, `/usr/bin/prime-select` & `/sbin/prime-select`, EC switches через `HardwareArbiter` |
-| **`LightingController`** | `KeyboardBacklightController` (с `BufferInputGuard`), `LightbarController`, `lid_saved_keyboard_states`, `lightbar_animating`, `lightbar_wake`, кастомные профили клавиатуры (лимит 64) | `LightingTransport` (HID в независимом домене; EC-хуки `EcLightbarPowerHook`/`EcLidLogoHook` проксируются через `ArbiterHandle`) |
+| **`LightingController`** | `KeyboardBacklightController` (с `BufferInputGuard`), `LightbarController`, `lid_saved_keyboard_states`, `lightbar_animating`, `lightbar_wake`, кастомные профили клавиатуры (лимит 64) | `LightingTransport` в домене `HidLighting`; EC-шаги (`set_lightbar_power`, `set_lid_logo_ec`) секвенируются на домене `Ec` **до** HID-записи (или под единым `DomainMask(Ec \| HidLighting)` в каноническом порядке `Ec < HidLighting` без реентерабельного вызова арбитра) |
 | **`TelemetryStore`** | `MetricsHistoryStore`, `TelemetryCollector`, `sensor_data_collection`, `dgpu_d0_metrics`, `telemetry_poll_in_flight` | Read-only опрос через `HardwareArbiter` (`P4 Telemetry`) с публикацией в `StateStore::ObservedState` |
 
 ```mermaid
 flowchart TB
     subgraph Transport["Transport & OS Auth (ucc-dbus)"]
-        DBus["zbus D-Bus Interface<br/>(128 methods + 7 signals, Polkit, OffloadLanes)"]
+        DBus["zbus D-Bus Interface<br/>(127 methods + 7 signals, Polkit, OffloadLanes)"]
         Pipe["Windows Named Pipe<br/>(SDDL 0x0012019b, JSON-RPC)"]
     end
 
@@ -109,17 +109,17 @@ flowchart TB
     Facade -->|mutations + AuthContext| Exec
     Facade -->|wait-free reads| State
     Facade -->|capabilities| Cap
-    Exec --> Lease & C1 & C2 & C3 & C4 & C5 & C6
+    Exec --> Lease & C1 & C2 & C3 & C4 & C5 & C6 & C7
     Recon --> Tx & C2 & C3 & C4 & C5 & C6
     C1 --> Tx
     Tx -->|TxStep adapters| C2 & C3 & C4 & C5 & C6
     C2 & C3 & C4 & C5 & C6 & C7 --> Arb
     Life -->|P0 Shutdown/Suspend| Arb
     Arb --> Plat
-    C1 & Lease & Recon -->|Desired| State
+    C1 & Lease & Exec -->|Desired| State
     Tx & Arb -->|Applied + write-through Observed| State
-    C7 -->|Observed| State
-    Coord -->|events| Bus
+    C3 & C5 & C7 -->|Observed| State
+    Exec & Recon & Tx & Life & Cap & C3 & C5 -->|events| Bus
     Bus --> DBus
     Bus -.->|v1.2+ push| Pipe
 ```
@@ -158,12 +158,12 @@ flowchart TB
 | --- | --- | --- | --- |
 | **`DesiredState`** | `UccSettings`, активный профиль (`state_map` + активные `Lease`), `lid_lighting_policy`, `mode_button_action`, интерактивные P2-оверлеи + доменные ревизии (`profile_gen`, `cooling_gen`, `charging_gen`, `lighting_gen`, `power_devices_gen`, `cpu_overlay_rev`) | `ProfileController`, `LeaseManager`, `ActionExecutor` (P2 Interactive Override) | `Reconciler`, `ProfileTxEngine`, `UccdFacade` (`GetActiveProfileJSON`, `GetSettingsJSON`, `GetModeButtonAction`, `GetPowerPolicyJSON`, `GetPowerDeviceSettingsJSON`, `IsWaterCoolerEnabled`) |
 | **`AppliedState`** | Доменные секции (`odm_tdp`, `tcc`, `gpu_ctgp_db`, `cpu` с `AppliedDomainStatus::{Applied, PartialRetry, Failed}`, `charging: ChargingCommittedState`, `display_webcam`, `lighting`) + `committed_gen` и `committed_at` | `ProfileTxEngine`, `HardwareArbiter` | `Reconciler` (расчёт diff), `Rollback`, `UccdFacade` |
-| **`ObservedState`** | `TelemetrySnapshot`, `FanTickSnapshot` + RPM, `EcLiveSnapshot` (`pl1W`, `pl2W`, `pl4W`, `tccLimitC`, `pmscMode`, `ctgpW`, `dynamicBoostW`, `tccSupported`, `tccMinC`, `tccMaxC`), `nvidia_default_power_limit_w`, `lid_closed`, `water_cooler_connected`, `driver_health`, статусы `Degraded` + `observed_at` | `TelemetryStore` (P4) + **write-through** после P1/P2 мутаций | `UccdFacade` (`GetCpuPowerValuesJSON`, `GetDGpuInfoValuesJSON`, `GetFanDataCPU/GPU1/GPU2`, `GetSystemInfoJSON`, `GetDriverHealthJSON`, `GetWaterCoolerConnected`), `Reconciler` (только при `observed_at >= applied.committed_at`) |
+| **`ObservedState`** | `TelemetrySnapshot`, `FanTickSnapshot` + RPM + отдельная монотонная метка **`fan_observed_at`** (обновляется **только** `FanControlTick` / thermal probe), `EcLiveSnapshot` (`pl1W`, `pl2W`, `pl4W`, `tcc_offset` → `tccOffset`/`tccLimitC = 105 - tcc_offset`, `pmscMode`, `ctgpW`, `dynamicBoostW`, `tccSupported`, `tccMinC`, `tccMaxC`, `mux: Option<MuxState>`, `tdp_limits`, `ctgp_limits`), кэшируемые readback-поля (`webcam_enabled`, `display_brightness`, `fn_lock_enabled`, `charging_profile`, `charge_thresholds`), `nvidia_default_power_limit_w`, `lid_closed`, `water_cooler_connected`, `driver_health`, статусы `Degraded` + `observed_at` | `TelemetryStore` (P4 с проверкой `sample_started_at`/`sampled_committed_gen`) + **write-through** после P1/P2 мутаций | `UccdFacade` (`GetCpuPowerValuesJSON`, `GetDGpuInfoValuesJSON`, `GetFanDataCPU/GPU1/GPU2`, `GetSystemInfoJSON`, `GetDriverHealthJSON`, `GetWaterCoolerConnected`), `Reconciler` (только при `observed_at >= applied.committed_at`) |
 
 **Обязательные инварианты согласованности (`AR1`, `AR7`):**
-- **Read-Your-Writes (Write-Through Snapshot):** каждая успешная мутация P1/P2 (`SetActiveProfile`, `ApplyProfile`, `SetNVIDIAPowerOffset`, `SetModeButtonAction`, `EnableWaterCooler`, `SetDisplayBrightness`, `SetWebcam`, `SetFnLockStatus`, `SetCharge*`) обязана синхронно обновить `DesiredState`/`AppliedState` и записать верифицированные readback-значения в `ObservedState` **строго до возврата ответа D-Bus RPC и до публикации сигнала в `EventBus`**.
+- **Read-Your-Writes (Write-Through Snapshot) и защита от гонки P4:** каждая успешная мутация P1/P2 (`SetActiveProfile`, `ApplyProfile`, `SetNVIDIAPowerOffset`, `SetModeButtonAction`, `EnableWaterCooler`, `SetDisplayBrightness`, `SetWebcam`, `SetFnLockStatus`, `SetCharge*`) обязана синхронно обновить `DesiredState`/`AppliedState` и записать верифицированные readback-значения в `ObservedState` **строго до возврата ответа D-Bus RPC и до публикации сигнала в `EventBus`**. Для P4 `TelemetryStore` метод `patch_observed(...)` обязан принимать `sample_started_at` и `sampled_committed_gen`, снятые **до** начала чтения железа: если `sample_started_at < current.applied.committed_at` (или `sampled_committed_gen < current.applied.committed_gen`), P4 пропускает перезапись EC/управляемых полей в `ObservedState`, обновляя только ортогональные сенсоры (температуры, `powerDraw`).
 - **Interactive Override:** любая P2-команда обновляет соответствующий overlay в `DesiredState` и секцию в `AppliedState`, поэтому следующий тик `diff(Desired, Applied, Observed)` никогда не откатит ручное изменение пользователя.
-- **Startup Priming & Preview/Sensor контракт:** в фазе `Starting -> Running` выполняется один первичный синхронный probe EC (`tccSupported`, `tccMinC=80`, `tccMaxC=95`, `pl1W..pl4W`, `ctgpW`, `dynamicBoostW`, `pmscMode`) **до регистрации `com.uniwill.uccd` на D-Bus** (и повторно на `Resumed`); при `sensor_data_collection == false` метод `GetCpuPowerValuesJSON` по-прежнему возвращает строго `{"powerDraw": -1.0}`.
+- **Startup Priming & Preview/Sensor контракт:** в фазе `Starting -> Running` выполняется один первичный read-only probe EC (`tccSupported`, `tcc_offset`, `tccMinC=80`, `tccMaxC=95`, `pl1W..pl4W`, `tdp_limits`, `ctgpW`, `ctgp_limits`, `dynamicBoostW`, `pmscMode`, `mux`, `webcam_enabled`, `display_brightness`, `fn_lock_enabled`, `charging_profile`/`charge_thresholds`) **до регистрации `com.uniwill.uccd` на D-Bus** (и повторно на `Resumed`); при `sensor_data_collection == false` метод `GetCpuPowerValuesJSON` по-прежнему возвращает строго `{"powerDraw": -1.0}`.
 
 ### 1.4 Единый арбитраж аппаратных операций (`HardwareArbiter`)
 
@@ -173,17 +173,17 @@ flowchart TB
 `Ec < SysfsCpu < SysfsDevice < Nvml (ADR-04) < HidLighting < BleCooler`.
 - Реентерабельные вызовы `HardwareArbiter` изнутри доменных воркеров **запрещены**.
 - **`Ec` исполнитель** является единственным userspace-сериализатором многорегистровых RMW-последовательностей `UwccBackend`/`TuxedoIoBackend`/`WindowsWmiEcBackend` (`set_ctgp`, `set_dynamic_boost`, `enable_custom_mode_0x1a`, `apply_ramfan_curve`).
-- **`EcLightbarPowerHook` и `EcLidLogoHook`** (`UniwillHidTransport`) привязываются к `ArbiterHandle` (P2 EC-очередь), а сам `LightingTransport` работает в `HidLighting` без удержания EC-лока.
+- **`EcLightbarPowerHook` и `EcLidLogoHook` (`UniwillHidTransport`, без инверсии `Ec < HidLighting`):** синхронный вызов `ArbiterHandle` (`Ec`) изнутри воркера `HidLighting` **запрещён** (иначе при P1 `DomainMask(Ec | HidLighting)` возникает AB-BA deadlock). EC-шаги (`set_lightbar_power`, `set_lid_logo_ec`) выполняются либо на уровне `LightingController` через домен `Ec` **строго до** отправки HID-записи в `HidLighting`, либо под единым `DomainMask(Ec | HidLighting)` в каноническом порядке `Ec < HidLighting` с пробросом прямого scoped-токена `Ec` без постановки в очередь арбитра (согласовано с Агентом 1).
 - **`FanController::tick_cancellable` / `restore_auto`** исполняются внутри scoped EC-задачи арбитра с пробросом `p0_pending` в `is_cancelled` (встроенный `spawn_fan_worker` из `ucc-hardware` в `uccd` не используется).
 - **`poll_wmi_event()` выведен из EC-очереди арбитра:** он читает non-blocking ядерный ring-buffer (`UWCC_WMI_RING_CAPACITY = 64`, не берёт `uwcc_ec_lock`), маршрутизируя хоткеи в `InputEvents`, а системные EC-коды (`0x00AB`, `0x00AE`, `0x00BB`, `0x00C2`) — напрямую в `PowerEvents` / `SafetyLifecycle`.
 - **Multi-Domain Transaction Fence (`DomainMask`):** на время P1-транзакции арбитр резервирует нужные домены в каноническом порядке, исключая интерливинг P2/P3 с фазами транзакции, при этом непересекающиеся домены остаются свободны.
 
 | Приоритет | Очередь (Lane) | Лимит | Примеры операций | Политика при переполнении / прерывании |
 | :---: | --- | :---: | --- | --- |
-| **P0 (высший)** | `SafetyLifecycle` | 16 | `EmergencyOverheat` (включая BLE СЖО при `is_overheat_override_active()`), `ShutdownHandoff` (`set_pwup(false, 0)` + `set_mode_enable(false)` + `set_fans_auto()`), `PrepareForSleep` | Никогда не отбрасывается; отменяет незапущенные P1–P4; при зависании домена сверх `drain_deadline` активирует **P0 Emergency Bypass** (помечает домен `Poisoned/Abandoned` и шлёт минимальную EC-триаду напрямую) |
+| **P0 (высший)** | `SafetyLifecycle` | 16 | `EmergencyOverheat` (включая BLE СЖО при `is_overheat_override_active()`), `ShutdownHandoff` (`set_pwup(false, 0)` + `set_mode_enable(false)` + `set_fans_auto()`), `PrepareForSleep` | Никогда не отбрасывается; отменяет незапущенные P1–P4; при зависании **не-EC** домена сверх `drain_deadline` помечает `Poisoned/Abandoned` только зависший домен, а P0 EC-триада идёт штатно на `Ec`-воркере; при зависании самого **`Ec`**-воркера помечает `Ec` как `Poisoned/Abandoned` и запускает прямую EC-триаду в detached-потоке с дедлайном в рамках `ShutdownBudget` (при зависании внутри ядерного `uwcc_ec_lock` выход гарантируется таймаутом `ShutdownBudget` + `ExecStopPost`) |
 | **P1** | `ProfileTransaction` | 8 | Атомарный `ApplyProfile` / `Rollback` / `DeleteProfileAndFallback` / `SetModeButtonAction` | Сериализуются 1-at-a-time по `DomainMask`; pending-задачи коалесцируются по `profile_gen` |
 | **P2** | `InteractiveControl` | 32 | `SetBrightness`, `SetKeyboardRGB`, `SetLightbar`, `SetChargeThresholds`, `SetNvidiaPowerOffset`, `ToggleCustomMax` | Идемпотентные слайдеры (яркость, RGB) коалесцируются по ключу ресурса (`last-write-wins`); остальные fail-fast `ArbiterError::QueueFull` (маппится в `false` на `UccdFacade` v1) |
-| **P3** | `PeriodicControl` | 8 | 1 Hz `FanControlTick`, 200ms `PowerReconcile`, 30 Hz lightbar tick (в `HidLighting`), BLE cooler sync | `DropOldest` + **Anti-Starvation Watchdog**: при задержке `FanControlTick > 2 с` приоритет повышается до P1/P0-thermal; при устаревании `ObservedState > 3 с` — эскалация в P0 (`set_fans_auto()` + `sensor_invalid` override) |
+| **P3** | `PeriodicControl` | 8 | 1 Hz `FanControlTick`, 200ms `PowerReconcile`, 30 Hz lightbar tick (в `HidLighting`), BLE cooler sync | `DropOldest` + **Anti-Starvation Watchdog**: при задержке `FanControlTick > 2 с` приоритет повышается до P1/P0-thermal; при устаревании **`ObservedState.fan_observed_at > 3 с`** (не зависит от P1/P2 write-through) — эскалация в P0: `FanController::restore_auto` (или raw `set_fans_auto()` при bypass) на `Ec` + `CoolerController::apply_profile_temperature(&profile, -1)` на `BleCooler` (при `water_cooler_connected`, штатно взводит `overheat_override` / `sensor_invalid`) |
 | **P4 (низший)** | `Telemetry` | 4 | Периодический опрос EC/TDP/TCC/PMSC/cTGP/NVML с кооперативной отменой `is_cancelled` между регистрами | Пропуск тика при занятости арбитра; никогда не будит dGPU из D3cold (`ADR-04`) |
 
 ### 1.5 Формальный автомат транзакций (`ProfileTxEngine`)
@@ -219,8 +219,10 @@ stateDiagram-v2
     RollingBack --> Failed: TxJournal replayed in reverse (on step error -> mark Degraded)
     RollingBack --> StaleRevision: CAS rollback completed
     RollingBack --> Reconciling: Superseded during rollback
+    RollingBack --> AbortingLifecycle: P0 Shutdown / Suspend (shutdown_wait_expired)
     Reconciling --> Superseded: TxStep::reconcile_with_winner OK
     Reconciling --> Failed: Repair failed (sync_applied_from_hw_readback + mode_reapply_pending=true)
+    Reconciling --> AbortingLifecycle: P0 Shutdown / Suspend
     AbortingLifecycle --> Aborted: Bounded rollback (shutdown_wait_expired) + P0 EC handoff
 
     Committed --> [*]
@@ -240,11 +242,11 @@ stateDiagram-v2
 
 Фазы `LifecycleCoordinator`: `Starting → Running → Suspending → Suspended → Resuming → ShuttingDown → Stopped` (плюс обязательные переходы **`Suspending → ShuttingDown`** и **`Suspended → ShuttingDown`** с немедленным освобождением logind `sleep_inhibitor_fd`, когда `ucc-sleep prepare` вызывает `systemctl stop uccd.service` параллельно с `PrepareForSleep(true)`).
 
-- **Фаза `Starting → Running`:** `wait_for_predecessor_shutdown()` (fail-closed при `ShutdownOutcome::Failed`) → `CpuDomainController::seed_inherited_cpu_defaults()` → чтение `/run/ucc/sleep-state.json` (read-only до `RequestName`) → первичный EC probe (`Startup Priming`) → `activate_hardware()` → двухфазная очистка `clear_consumed_sleep_state()` (`FULL-27-01`) → открытие 5-секундного барьера `activation_wait` для входящих P1/P2-мутаций (`TA-04`).
+- **Фаза `Starting → Running`:** взвод 5-секундного барьера `activation_wait` (`set_activation_pending(true)`) → чтение `/run/ucc/sleep-state.json` (read-only до `RequestName`) → первичный read-only EC/telemetry probe (`Startup Priming`, `M8-PROD-02`) → экспорт D-Bus путей и эксклюзивный `RequestName(DoNotQueue)` → `wait_for_predecessor_shutdown()` (fail-closed при `ShutdownOutcome::Failed`) → `CpuDomainController::seed_inherited_cpu_defaults()` → `activate_hardware()` → двухфазная очистка `clear_consumed_sleep_state()` (`FULL-27-01`) → снятие барьера `activation_wait` для входящих P1/P2-мутаций (`TA-04`).
 - **Фаза `Suspending`:** lock-free `Read` RPC (`GetPowerPolicyJSON`, `IsWaterCoolerEnabled`) остаются доступными для `ucc-sleep prepare` и отражают логическое состояние до сна; очереди P1–P4 арбитра замораживаются; P0 выполняет `CoolerController::on_prepare_for_sleep(true)` + `set_pwup(false, 0)` + `set_mode_enable(false)` + `FanController::restore_auto()`.
 - **Фаза `ShuttingDown` (`ShutdownBudget = 5 s`, согласовано с `TimeoutStopSec=10s` в `uccd.service` и 20 s таймаутом `ucc-sleep`):**
   1. `register_in_flight_shutdown` → `unregister_uccd_paths` + `release_name` (bounded, чтобы новый инстанс сразу увидел handoff-токен).
-  2. Drain активной P1-транзакции до `2 s`; при таймауте взводится защёлка **`shutdown_wait_expired = true`** (немедленный аборт всех не-P0 записей и `restore_cpu_defaults`) + P0 `emergency_ec_handoff()` (`set_pwup(false, 0)` + `set_mode_enable(false)` + `set_fans_auto()`).
+  2. Drain активной P1-транзакции до `2 s`: в штатной ветке выполняются `restore_cpu_defaults()` + `CoolerController::on_disconnected()` + `lightbar.shutdown()` + P0 `ShutdownHandoff` (`set_pwup(false, 0)` + `set_mode_enable(false)` + `FanController::restore_auto()`); при таймауте взводится защёлка **`shutdown_wait_expired = true`** (немедленный аборт всех не-P0 записей и пропуск `restore_cpu_defaults`/`lightbar.shutdown()`) + P0 `emergency_ec_handoff()` (`set_pwup(false, 0)` + `set_mode_enable(false)` + `set_fans_auto()`).
   3. Bounded join всех OS-воркеров (включая `uccd-nvml-init` ≤ `500 ms` строго **после** P0 EC handoff).
   4. `handoff_guard.complete(CpuDomainController::take_unrestored_cpu_defaults())` → снятие `PidLock` с `(dev, ino)` проверкой.
 
@@ -259,23 +261,33 @@ stateDiagram-v2
 - **`CapabilityDescriptor`**: декларативное описание аппаратной возможности.
 
 Граница ответственности:
-- **`ucc-dbus` (Transport + OS AuthZ):** парсинг D-Bus / JSON-RPC (`IpcRequest`), лимит 256 KiB, аутентификация клиента (`Authorizer::check_auth -> Result<CallerPrincipal, AuthError>`, без повторного `GetConnectionUnixUser`), вычисление требуемого уровня прав через единую чистую функцию `ActionPayload::required_privilege(&self)` из `ucc-contracts`, выполнение Polkit/SDDL и передача подтверждённого `AuthContext { principal, granted: PrivilegeLevel }` через аддитивные `*_with_ctx` методы `UccdBackend` (с дефолтным делегированием в legacy-методы для 100% совместимости моков).
+- **`ucc-dbus` (Transport + OS AuthZ):** парсинг D-Bus / JSON-RPC (`IpcRequest`), лимит 256 KiB, аутентификация клиента через аддитивный метод `Authorizer::check_auth_principal(...) -> Pin<Box<dyn Future<Output = Result<CallerPrincipal, AuthError>> + Send + 'a>>` (с дефолтной реализацией поверх существующего `check_auth` для 100% совместимости моков и переопределением в `PolkitAuthorizer` без повторного `GetConnectionUnixUser`; на Windows — расширение `CallerIdentity` полями `user_sid: Option<String>` и `client_pid: Option<u32>` через `GetTokenInformation(TokenUser)` + `ConvertSidToStringSidW` с `LocalFree` и fail-closed отказом), вычисление требуемого уровня прав через `ActionPayload::required_privilege(&self)` из `ucc-contracts`, выполнение Polkit/SDDL и передача подтверждённого `AuthContext { principal, granted: PrivilegeLevel }` через аддитивные `*_with_ctx` методы `UccdBackend`.
 - **`ucc-daemon-core` (`ActionExecutor`):** не вызывает Polkit/SDDL; выполняет defense-in-depth проверку `ctx.granted >= payload.required_privilege()`, доменную валидацию, управление `Lease` и маршрутизацию в контроллеры / `HardwareArbiter`.
 
 ```rust
-pub struct ActionEnvelope {
-    pub id: ActionId,                 // "profile.apply", "cooling.set_fan_boost", "mode_button.set_action"
+/// Wire-DTO клиента для ExecuteActionJSON (строго НЕ содержит origin / AuthContext — защита от confused deputy).
+#[serde(deny_unknown_fields)]
+pub struct ActionRequest {
+    pub id: ActionId,                    // "profile.apply", "cooling.set_fan_boost", "mode_button.set_action"
     pub schema_version: ContractVersion, // { major: 1, minor: 1, patch: 0 }
-    pub payload: ActionPayload,       // строго типизированный enum (#[serde(deny_unknown_fields)])
-    pub origin: ActionOrigin,         // Dbus { sender, uid }, NamedPipe { principal, sid }, HardwareKey, Internal
-    pub lease: Option<LeaseSpec>,     // опциональный TTL (приоритет всегда назначается сервером!)
+    pub payload: ActionPayload,          // строго типизированный enum (#[serde(deny_unknown_fields)])
+    pub lease: Option<LeaseSpec>,        // опциональный TTL (приоритет всегда назначается сервером!)
+}
+
+/// Внутренний конверт, собираемый исключительно в ucc-dbus / ядре из проверенного AuthContext.
+pub struct ActionEnvelope {
+    pub request: ActionRequest,
+    pub origin: ActionOrigin,            // Dbus { sender, uid }, NamedPipe { principal, sid }, HardwareKey, Internal
 }
 
 impl ActionPayload {
     /// Единый источник истины для ucc-dbus (до Polkit/SDDL) и ActionExecutor (defense-in-depth).
     /// Для ApplyProfile / Add|Save|UpdateCustomProfile динамически возвращает ManageHardware,
-    /// если задано хотя бы одно из 8 привилегированных полей профиля (TDP, fan.useControl=false,
-    /// charging.*, cTGP, manualPumpVoltage, nvidiaDynamicBoostW, cpu.maxTempC).
+    /// если сработала любая из 8 привилегированных проверок профиля (ipc.rs:373-380):
+    /// 1) odmPowerLimits / TDP, 2) fan.useControl=false, 3) top-level chargingProfile/chargingPriority/
+    /// chargeStartThreshold/chargeEndThreshold/chargeType, 4) вложенный charging.*,
+    /// 5) cTGP (nvidiaPowerCTRLProfile.cTGPOffset | ctgpOffset | nvidiaCTGPOffset),
+    /// 6) fan.manualPumpVoltage, 7) nvidiaDynamicBoostW, 8) cpu.maxTempC.
     pub fn required_privilege(&self) -> PrivilegeLevel { /* ... */ }
 }
 
@@ -286,7 +298,10 @@ pub enum ActionOutcome {
 }
 ```
 
-*Политика state-dependent действий по ID (`SetActiveProfile`, `SetTempProfile`, `SetStateMap`):* остаются `PrivilegeLevel::Control` на основании инварианта `v1.0.0` — запись/изменение любого кастомного профиля с `ManageHardware`-полями уже защищена при `Add/Save/UpdateCustomProfile`, а встроенные профили доверенные.
+*Политика `ManagePlugins`, `ReadOnlyPreview` и state-dependent действий по ID:*
+- **До Polkit/SDDL в `ucc-dbus` (`interface.rs` и `ipc.rs`):** если `payload.required_privilege() == PrivilegeLevel::ManagePlugins`, запрос отклоняется fail-closed (`ActionOutcome::Rejected(ActionError::UnsupportedInVersion)`) немедленно, без обращения к Polkit и без понижения уровня прав.
+- **Централизованная проверка `ReadOnlyPreview` в `ActionExecutor`:** все мутирующие `ActionPayload` и операции `AcquireLease`/`ReleaseLease` при `ucc_config::is_read_only_preview()` возвращают `ActionError::ReadOnlyPreview` (маппится в `false` на legacy v1-методах); `GetCapabilitiesJSON` и `GetActiveLeasesJSON` (`PrivilegeLevel::Read`) всегда разрешены, а legacy-исключения (`SetSensorDataCollectionStatus`, `SetMonitorHistoryHorizon`) сохраняют поведение `v1.0.0`.
+- **State-dependent действия по ID (`SetActiveProfile`, `SetTempProfile`, `SetStateMap`):** остаются `PrivilegeLevel::Control` на основании инварианта `v1.0.0` — запись/изменение любого кастомного профиля с `ManageHardware`-полями уже защищена при `Add/Save/UpdateCustomProfile`, а встроенные профили доверенные.
 
 ### 2.2 Типизированный Event API (`EventBus`)
 
@@ -305,7 +320,7 @@ pub enum ActionOutcome {
 | `WaterCoolerStatusChanged { status }` | `DeviceEvents::WaterCoolerStatusChanged { status }` |
 
 Дополнительные внутренние категории: `DeviceEvents::LidStateChanged { closed }`, `CapabilityEvents::SnapshotUpdated { generation }`, `InputEvents::HardwareKey { code, source, received_at }`, `LifecycleEvents::{Degraded, ShuttingDown}`.  
-При `RecvError::Lagged(n)` D-Bus-мост логирует предупреждение и выполняет **re-sync эмит** актуальных `ProfileChanged`, `PowerStateChanged`, `PowerPolicyChanged`, `ModeReapplyPendingChanged`, `WaterCoolerStatusChanged` из `StateStore`. Для Windows Named Pipe в `v1.1.0` сохраняется request-response (push-нотификации планируются в M17/v1.2).
+При `RecvError::Lagged(n)` D-Bus-мост логирует предупреждение и выполняет **re-sync эмит** всех 7 актуальных state-сигналов (`ProfileChanged`, `ModeReapplyPendingChanged`, `PowerStateChanged`, `PowerPolicyChanged`, `PowerDeviceStatusChanged`, `LightbarSettingsChanged`, `WaterCoolerStatusChanged`) из `StateStore`. Для Windows Named Pipe в `v1.1.0` сохраняется request-response (push-нотификации планируются в M17/v1.2).
 
 ### 2.3 Динамический `CapabilityRegistry`
 
@@ -316,7 +331,7 @@ pub enum ActionOutcome {
 ### 2.4 Версионируемые контракты (`ucc-contracts`)
 
 - Новый крейт **`crates/ucc-contracts`** (`#![forbid(unsafe_code)]`, зависимости: `ucc-core`, `serde`, `serde_json`, `thiserror`) с протокольной константой `CONTRACT_VERSION: ContractVersion = ContractVersion::new(1, 1, 0)` (независимой от `[workspace.package] version`, проверяемой `xtask check-versions`).
-- **Граница с `ucc-core`:** `ucc-core` сохраняет доменные модели, математику охлаждения и `Legacy*Dto` (обратная совместимость D-Bus v1); `ucc-contracts` содержит v1.1 контракты (`ActionEnvelope`/`ActionPayload`, `SystemEvent`, `CapabilityDescriptor`, `Lease`, `PrivilegeLevel`, `ContractVersion`) и забирает единые константы валидации (`FORBIDDEN_PUMP_VOLTAGE_CODE`, `VALID_MODE_BUTTON_ACTIONS`, `profile_requires_manage_hardware`).
+- **Граница с `ucc-core`:** `ucc-core` сохраняет доменные модели, математику охлаждения, `Legacy*Dto` и каноническую константу `VALID_MODE_BUTTON_ACTIONS` (единый источник истины; дубликаты в `ucc-dbus/src/ipc.rs` и `uccd/src/backend/dbus_impl.rs` удаляются, в `ucc-contracts` — `pub use ucc_core::VALID_MODE_BUTTON_ACTIONS;`); `ucc-contracts` содержит v1.1 контракты (`ActionRequest`/`ActionEnvelope`/`ActionPayload`, `SystemEvent`, `CapabilityDescriptor`, `Lease`, `PrivilegeLevel`, `ContractVersion`) и забирает `FORBIDDEN_PUMP_VOLTAGE_CODE` и `profile_requires_manage_hardware` из `ucc-dbus/src/ipc.rs`.
 - **Политика совместимости:** в `1.x` допускаются только аддитивные опциональные поля; `major != 1` → отказ `UnsupportedSchemaVersion`; для мутаций `minor > supported` → fail-closed отказ + `#[serde(deny_unknown_fields)]` на `ActionPayload`.
 - **Важно (не замораживать непроверенные схемы M17–M19 в `1.1.0`):** будущие контракты расширений (`PluginManifest`, `DeviceProviderProtocol`, `UiExtensionSchema`, внешние `InputEvent`) в `v1.1.0` фиксируются в спецификации `ADR-13` (либо под `ucc_contracts::experimental::v0` без гарантий стабильности `1.x`).
 
@@ -346,7 +361,7 @@ flowchart LR
 
     subgraph SandboxZone["Untrusted Extensions (v1.2+ separate unprivileged processes)"]
         DP["Device Provider<br/>(SCM_RIGHTS / DuplicateHandle FD)"]
-        Ext["Third-Party Plugin<br/>(plugin.<id>.* namespace)"]
+        Ext["Third-Party Plugin<br/>(plugin.&lt;id&gt;.* namespace)"]
     end
 
     subgraph UIZone["User Session (unprivileged user)"]
@@ -374,7 +389,7 @@ flowchart LR
 | **Binding Engine** *(M18)* | Декларативный in-core маршрутизатор `InputEvent (+ condition) -> ActionId(params)` внутри `ucc-daemon-core` (не в `SandboxZone`, т.к. не исполняет сторонний код). Заменит статический `modeButton0x00b0Action` с 100% обратной совместимостью. | Max depth = 1 (запрет рекурсии), rate-limit 10 actions/s; при исчезновении `plugin.<id>.*` правило переходит в `Inactive { reason: MissingAction }` без сбоя. |
 | **Automation Engine** *(M19)* | Декларативный in-core движок правил `Trigger + Guard -> Action(Lease)` внутри `ucc-daemon-core`. Все изменения строго через `Lease` (запрет перезаписи `settings.json`), с обязательным `cooldown_ms` / hysteresis и разрешением конфликтов через `Lease.priority`. | Детектор запуска процессов (`Process` trigger) работает в **`ucc-session-agent`** (в пользовательской сессии — решает Linux `hidepid=2` и Windows Session 0) и пушит события в `uccd`. |
 | **Declarative UI Extensions** *(M19)* | Pure-JSON контракт `UiExtensionSchema` строго под `Qt6::Widgets` CPU-raster (`ADR-01`, без QML/Quick/WebEngine/OpenGL/`QPluginLoader`, без пробуждения dGPU D3cold). Pull-on-start гидратация под эфемерный цикл «0 МБ Qt в фоне». | Нативный маппинг `FluentTheme`: `SectionCard` → `createCard()` + `collapseWhenEmpty()`, `Toggle` → `FluentToggle`, `IntSlider(min, max, step, unit, commit_mode: OnRelease \| DebouncedMs)` → `QSlider` + `styleSliderRow()`, `Select` → `createSelector()`, `Readout` → `QLabel#detailValue`. Обязательно: `Qt::PlainText`, `mount_target` enum (`hardware\|lighting\|power\|extensions`), allowlist `FluentTheme::icon()`, запрет inline QSS/цветов, привязка только к `plugin.<id>.*`, `busy`+откат+`QSignalBlocker`, disable в `readOnlyPreview`, лимиты (≤ 32 виджетов, ≤ 128B label, ≤ 64 опции). |
-| **Изоляция сторонних драйверных провайдеров** *(M17)* | Транспорт без общего сокета: анонимный **`socketpair(AF_UNIX, SOCK_SEQPACKET \| SOCK_CLOEXEC)`** (Linux) или персональный Named Pipe (`max_instances = 1`, уникальный случайный путь + SDDL только для SID процесса, Windows). | 256-bit CSPRNG токен только по приватному каналу (не `argv`/`env`), привязка к `SO_PEERCRED`/PID; каталог бинарников `root:root 0755` / `SYSTEM+Administrators`, проверка Ed25519 / pinned SHA-256 + запуск через `O_NOFOLLOW`/`fexecve` (anti-TOCTOU); 3 сбоя IPC → backoff `1s→30s`, 3 crash/OOM за 5 мин → **`Quarantined`** (снятие только `plugin.unquarantine` с `ManagePlugins`). |
+| **Изоляция сторонних драйверных провайдеров** *(M17)* | Транспорт без общего сокета: **Linux** — `socketpair(AF_UNIX, SOCK_SEQPACKET \| SOCK_CLOEXEC)` с передачей дочернего FD в `StartTransientUnit` через `StandardInputFileDescriptor` (и немедленным `close()` в `uccd`), верификация PID/UID через **`SO_PASSCRED` + `SCM_CREDENTIALS`** на `Handshake` (или per-plugin Unix socket `/run/ucc/plugins/<id>.sock`); **Windows** — персональный Named Pipe (`FILE_FLAG_FIRST_PIPE_INSTANCE \| PIPE_REJECT_REMOTE_CLIENTS`, `max_instances = 1`, SDDL с DACL на SID процесса/AppContainer и SACL **`S:(ML;;NW;;;LW)`** для Low Integrity MIC, проверка `GetNamedPipeClientProcessId`). | 256-bit CSPRNG `CapToken` (не `argv`/`env`): на Linux — по переданному `socketpair` с привязкой к `SCM_CREDENTIALS`, на Windows — out-of-band bootstrap имени пайпа и токена при `CreateProcessAsUser` через унаследованный анонимный `stdin`-пайп (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, одноразовое чтение и закрытие). Anti-TOCTOU под `StartTransientUnit`: доверенный helper `/usr/lib/ucc/ucc-plugin-launcher` (`root:root 0755`) внутри transient-юнита делает `open(O_NOFOLLOW \| O_CLOEXEC)` → проверку Ed25519 / pinned SHA-256 → `fexecve`; 3 сбоя IPC → backoff `1s→30s`, 3 crash/OOM за 5 мин → **`Quarantined`** (снятие только `plugin.unquarantine` с `ManagePlugins`). |
 
 ---
 
@@ -386,7 +401,7 @@ flowchart LR
 | --- | --- | --- | --- |
 | **Zone 0 — Kernel / EC** | `kernel/uwcc-rs`, ACPI/EC `0x1A` | Ring 0 (`GPL-2.0-only`) | Write allowlist, атомарный `uwcc_acpi_ec_rmw`, `PWUP <= 7`, запрет `0x0753`/`0x0762`/`0x07A4`/`0x07A5` (Агент 1) |
 | **Zone 1 — Privileged Core** | `uccd`, `ucc-sleep`, `ucc-hardware` (`ucc-daemon-core`, `ucc-config`, `ucc-dbus`, `ucc-hardware`) | `root` / `SYSTEM`; `ucc-core`/`ucc-contracts`/`ucc-config`/`ucc-daemon-core` — `#![forbid(unsafe_code)]`; `uccd`/`ucc-dbus` — `#![cfg_attr(not(windows), forbid(unsafe_code))]`; `ucc-hardware` — `unsafe` изолирован строго в `ioctl`/FFI/NVML (`ADR-04`) | Валидация схем до `ActionExecutor`, fail-closed auth (`Option<IpcAccessLevel>`), `openat`/`O_NOFOLLOW` конфиги (8 MiB max) |
-| **Zone 2 — Extension Sandbox** *(v1.2+)* | Внешние `DeviceProvider` / `Plugin` процессы | Непривилегированный UID (`StartTransientUnit` / `DynamicUser`) или Windows Restricted Token + Job Object | Приватный `socketpair`/Named Pipe + 256-bit CapToken (привязка к `SO_PEERCRED`/PID), FD passing, квоты IPC |
+| **Zone 2 — Extension Sandbox** *(v1.2+)* | Внешние `DeviceProvider` / `Plugin` процессы | Непривилегированный UID (`StartTransientUnit` / `DynamicUser`) или Windows Restricted Token + Job Object | Приватный `socketpair`/Named Pipe + 256-bit CapToken (привязка к `SCM_CREDENTIALS` на Linux / `GetNamedPipeClientProcessId` на Windows), FD passing, квоты IPC |
 | **Zone 3 — User Session** | `ucc-gui`, `ucc-cli`, `ucc-desktop-tray`, `ucc-session-agent` | Обычный пользователь сессии | Polkit (`Read` / `Control` / `ManageHardware`) или Win32 SDDL (`0x0012019b`, `ImpersonateNamedPipeClient` fail-closed) |
 
 ### 4.2 Изоляция отказов (Fault Isolation)
@@ -399,7 +414,7 @@ flowchart LR
 
 | Ресурс | Лимит | Политика при исчерпании |
 | --- | --- | --- |
-| D-Bus `OffloadLane` (мутации) | `Profile/Charging/Lighting/PowerGpu/Cooler/Display=4`, `Misc=8` (`Read` обходит blocking pool!) | Таймаут 500 мс → отказ; для `NamedPipeServer` (16 воркеров) — max 4 на PID/SID + резерв 2 слота для `SY`/`BA` |
+| D-Bus `OffloadLane` | `Profile/Charging/Lighting/PowerGpu/Cooler/Display=4`, `Misc=8`; `Read=16` (inline lock-free `StateStore`-геттеры обходят blocking pool; blocking `Read` с sysfs/HID/subprocess остаются в `OffloadLane::Read`) | Таймаут 500 мс → отказ; для `NamedPipeServer` (16 воркеров) — per-PID лимит (`GetNamedPipeClientProcessId` до спауна воркера, max 4) + per-SID квота и резерв 2 слота для `SY`/`BA` после аутентификации первого фрейма |
 | `HardwareArbiter` очереди P0–P4 | P0=16, P1=8, P2=32, P3=8, P4=4 | P0 с дедлайном + Emergency Bypass; P1/P2(sliders)/P3 coalescing; P2(non-idempotent) fail-fast; P4 drop |
 | `EventBus` broadcast + `watch` | `broadcast(256)` (только state-сигналы) + `watch` (телеметрия) | `Lagged(n)` → D-Bus мост делает re-sync эмит актуальных сигналов из `StateStore` |
 | `InputEvent` каналы | Core WMI = 64 (изолирован); per-plugin = token-bucket ≤ 20 ev/s | Drop-on-full с rate-limited warning; плагин не может забить Core WMI |
@@ -415,7 +430,7 @@ flowchart LR
 ```rust
 pub enum LeaseLifetime {
     /// Автоотзыв при on_client_disconnected(conn_id) или истечении TTL (RegisterPowerRequest, AutomationOverride, плагины).
-    SessionBound { ttl: Option<Duration> }, // max MAX_LEASE_TTL = 24h, с renew() только от owner / root
+    SessionBound { ttl: Option<Duration> }, // max MAX_LEASE_TTL = 24h, с renew() и revoke() только от owner / root / SYSTEM
     /// Переживает закрытие соединения (100% совместимость для ucc-cli fan apply, SetTempProfile, кнопки 0x00B0).
     ExplicitOrProfileBound { revoke_on_power_state_change: bool },
 }
@@ -432,15 +447,15 @@ pub struct Lease {
 ```
 
 - **Разрешение конфликтов по типу ресурса:**
-  - `ProfileOverride` (объединяет `TempProfile` и будущий `AutomationOverride`) и `TempFanCurves`: **приоритетный стек** с tie-breaker `(priority DESC, acquired_seq DESC)`; при освобождении верхнего `Lease` автоматически активируется предыдущий. `SetActiveProfile` / `SetTempProfile("")` отзывают активный `ExplicitOrProfileBound` `TempProfile` и запускают синхронный reconcile.
+  - `ProfileOverride` (объединяет `TempProfile` и будущий `AutomationOverride`) и `TempFanCurves`: **приоритетный стек** с tie-breaker `(priority DESC, acquired_seq DESC)`; при освобождении верхнего `Lease` автоматически активируется предыдущий. Для legacy single-slot API (`SetTempProfile`, `TempFanCurves`, кнопка `0x00B0`) `ExplicitOrProfileBound` работает в режиме **upsert (replace-in-place)** по ключу `(resource_kind, explicit_slot)` — повторные вызовы не накапливают стек и не расходуют квоту `4/UID`; `SetActiveProfile` / `SetTempProfile("")` очищают весь `ExplicitOrProfileBound` слот `TempProfile` и запускают синхронный reconcile.
   - `PowerInhibit`: **монотонная агрегация `max(rank)`** (`Ac=3 > TypeC=2 > Bat=1`) с сохранением `ManualPowerMode > PowerInhibit > physical source` (100% паритет с `PowerPolicy::evaluate()`).
 - **Защита от гонки отключения (`M8-REVIEW-19`):** `LeaseManager` хранит bounded `departed_principals: BoundedSet<ClientPrincipal>` (1024 записи) и выполняет fail-closed проверку + post-acquire `sender_is_alive()` для `SessionBound` lease.
 
 ### 4.5 Гарантии независимой работы критических функций UCC
 
 Даже при деградации GUI, BlueZ, NVML или переполнении P2–P4 очередей ядро `uccd` гарантирует:
-1. **Аварийную термозащиту (3 контура):** (а) аппаратный failsafe СЖО `!(1..=150) °C || temp_c >= 90 °C → FanSpeed(100) + PumpVoltage::V11` (сброс только при валидном `< 80 °C`, эскалация BLE-записи в P0, бан `PumpVoltage::V12` код `1`); (б) внутренние вентиляторы `OVERHEAT_TEMPERATURE_C = 90 °C → speed >= 80%`; (в) `TemperatureFilter::MIN_ALPHA = 1e-4` с fail-safe `90 °C` при `NaN`/`Inf` + watchdog устаревания телеметрии `> 3 с`.
-2. **Чистый EC handoff при shutdown и suspend:** полная триада **`set_pwup(false, 0)` + `set_mode_enable(false)` + `set_fans_auto()`** в P0 (`Shutdown`/`PrepareForSleep`) + аварийный хук `ExecStopPost=-/usr/lib/ucc/ucc-hardware --fan-auto` в `uccd.service`. Снапшот `/run/ucc/sleep-state.json` записывается `ucc-sleep prepare` до `systemctl stop uccd.service`, сохраняется благодаря **`RuntimeDirectoryPreserve=yes` в обоих юнитах** (`uccd.service`, `uccd-sleep.service` и `nix/nixos-module.nix`), и очищается `uccd` после `activate_hardware()`.
+1. **Аварийную термозащиту (3 контура):** (а) аппаратный failsafe СЖО `!(1..=150) °C || temp_c >= 90 °C → FanSpeed(100) + PumpVoltage::V11` (сброс только при валидном `< 80 °C`, эскалация BLE-записи в P0, бан `PumpVoltage::V12` код `1`); (б) внутренние вентиляторы `CRITICAL_TEMPERATURE_C = 85 °C → speed >= 80%`, `OVERHEAT_TEMPERATURE_C = 90 °C → 100%`; (в) `TemperatureFilter::MIN_ALPHA = 1e-4` с fail-safe `90 °C` при `NaN`/`Inf` + watchdog устаревания телеметрии `> 3 с`.
+2. **Чистый EC handoff при shutdown и suspend:** полная триада **`set_pwup(false, 0)` + `set_mode_enable(false)` + `set_fans_auto()`** в P0 (`Shutdown`/`PrepareForSleep`) + аварийный хук `ExecStopPost=-/usr/lib/ucc/ucc-hardware --fan-auto` в `uccd.service`. Снапшот `/run/ucc/sleep-state.json` записывается `ucc-sleep prepare` до `systemctl stop uccd.service`, сохраняется благодаря **`RuntimeDirectoryPreserve=yes` в обоих юнитах** (`uccd.service`, `uccd-sleep.service` и обоих сервисах `nix/nixos-module.nix` вместе с `RuntimeDirectory = "ucc"`, `RuntimeDirectoryMode = "0700"` и `"/sys/devices"` в `ReadWritePaths` для `uccd-sleep`), и очищается `uccd` после `activate_hardware()`.
 3. **Нулевой оверхед будущих расширений в `v1.1.0`:** runtime-хост плагинов в `v1.1.0` не компилируется и не запускается (флаги в `settings.json` до M17 не добавляются).
 
 ---
@@ -451,7 +466,9 @@ pub struct Lease {
 
 К текущим 10 крейтам (`Cargo.toml` @ `90c8344`) добавляются **2 внутренних библиотечных крейта** (`ucc-contracts` и `ucc-daemon-core`, оба с `publish = false`, `version/edition/authors/license/rust-version.workspace = true` и `SPDX-License-Identifier: GPL-3.0-or-later`).
 
-**Обязательный пререквизит M16.0/M16.1 (согласовано с Агентами 1 и 4):** в `crates/ucc-hardware/Cargo.toml` перенести `nix` и `libc` в `[target.'cfg(unix)'.dependencies]`, а `zbus` (`bluez_cooler`) — в опциональную фичу `bluez`, чтобы `ucc-daemon-core` подключал `ucc-hardware = { workspace = true, default-features = false }` **без транзитивного `zbus`** и чисто собирался на `x86_64-pc-windows-msvc`!
+**Обязательный пререквизит M16.0 (согласовано с Агентами 1 и 4):**
+- В `crates/ucc-hardware/Cargo.toml`: `default = []`, `bluez = ["dep:zbus"]` (с `zbus = { workspace = true, optional = true }` и `nix`/`libc` под `[target.'cfg(unix)'.dependencies]`, удаление дубля `libloading`, `required-features = ["bluez"]` для `hardware_safety`/`fake_bluez_cooler`); в `crates/ucc-lighting/Cargo.toml` — `ucc-hardware = { workspace = true, default-features = false }`; включение `features = ["bluez"]` — **только** в `crates/uccd/Cargo.toml` под `[target.'cfg(target_os = "linux")'.dependencies]` (исключает транзитивную утечку `zbus` через `ucc-lighting` и workspace feature unification).
+- В исходниках `crates/ucc-hardware/src/`: перевести `IoctlError::IoctlFailed` (`ioctl.rs:126`, `traits.rs:139–226`) на платформо-независимую ошибку, закрыть `libc::EBUSY` в `cpu/worker.rs:127` через `#[cfg(unix)]` / `ErrorKind::ResourceBusy`, вынести чистые типы (`detect_lct_model`, `LctDeviceModel`, `SavedCoolerIdentity`) для `winrt_cooler.rs` и закрыть `BluezCoolerClient` под `#[cfg(feature = "bluez")]` (в `ucc-daemon-core` `CoolingController` работает через `zbus`-free `BleTransport` / `set_cooler_connected_state` + `drain_cooler_commands`, инжектируемые из `uccd`).
 
 ```mermaid
 flowchart TD
@@ -496,52 +513,57 @@ flowchart TD
     xtask --> config
 ```
 
-**Запрещённые зависимости (проверяются `xtask arch-check` через `cargo metadata --format-version 1 --locked --offline` на прямых и транзитивных рёбрах):**
-- `ucc-core` и `ucc-contracts` не зависят от `tokio`, `zbus`, `nix`, `ucc-hardware`, `ucc-dbus`.
-- `ucc-daemon-core` не зависит от `zbus` и `ucc-dbus` (при `ucc-hardware` с `default-features = false`).
-- `ucc-hardware` и `ucc-lighting` не зависят от `ucc-config`, `ucc-dbus`, `ucc-daemon-core`.
-- `ucc-cli`, `ucc-desktop`, `ucc-session-agent` не зависят от `ucc-hardware` и `ucc-daemon-core`.
-- В `deny.toml` добавляется явный запрет `async-io` (`[bans] deny = [{ name = "async-io", reason = "Use zbus with tokio backend only" }]`) и таргет `"x86_64-pc-windows-msvc"` в `[graph].targets`.
+**Запрещённые зависимости (проверяются гибридным `xtask arch-check` после `cargo fetch --locked` в `build.yml`/`release.yml`):**
+- `cargo metadata --format-version 1 --locked --offline` проверяет состав workspace, `forbid(unsafe_code)` на всех `lib`/`bin` корнях, отсутствие `tokio/full` и `async-io`.
+- Per-crate `cargo tree -p <crate> --edges normal --locked --offline --prefix none --format "{p}"` (и `cargo tree -p ucc-hardware --no-default-features --edges normal` в M16.0) проверяет запрещённые транзитивные рёбра **без ложных срабатываний от workspace feature unification `uccd`**:
+  - `ucc-core` и `ucc-contracts` не зависят от `tokio`, `zbus`, `nix`, `ucc-hardware`, `ucc-dbus`;
+  - `ucc-daemon-core` не зависит от `zbus` и `ucc-dbus`;
+  - `ucc-hardware` и `ucc-lighting` не зависят от `ucc-config`, `ucc-dbus`, `ucc-daemon-core`;
+  - `ucc-cli`, `ucc-desktop`, `ucc-session-agent` не зависят от `ucc-hardware` и `ucc-daemon-core`.
+- Поэтапное включение правил `xtask arch-check`: **M16.0** (существующие крейты + `ucc-hardware --no-default-features`, без падения на ещё не созданных крейтах) → **M16.1** (`REQUIRE_M16_CRATES`, `≤ 800` non-test physical LOC в `ucc-daemon-core`) → **M16.5** (`REQUIRE_UCCD_FACADE`, `≤ 12` полей, `0` `Mutex`/`RwLock`, `0` прямых `PlatformBackend::set_*` в `uccd`, режим `--strict`).
+- В `deny.toml` (v2 синтаксис) добавляется запрет `async-io`: `{ crate = "async-io", reason = "Use zbus with tokio backend only", use-instead = "tokio" }` и таргет `"x86_64-pc-windows-msvc"` в `[graph].targets`.
 
 ### 5.2 Архитектурные инварианты
 
 1. **Строгий `unsafe`-контроль:** `#![forbid(unsafe_code)]` в `ucc-core`, `ucc-contracts`, `ucc-config`, `ucc-daemon-core`, `xtask`; `#![cfg_attr(not(windows), forbid(unsafe_code))]` в `ucc-dbus` и `uccd`; в `ucc-hardware` `unsafe` изолирован в `ioctl`/FFI/NVML (`ADR-04`).
 2. **Единая точка записи в железо:** ни один модуль `ucc-daemon-core` не вызывает `PlatformBackend::set_*` в обход `HardwareArbiter` (приватное поле `platform` + scoped-выполнение `FanController` + проксирование EC-хуков `LightingTransport` через `ArbiterHandle`).
-3. **Lock-free `Read` RPC с Read-Your-Writes:** все `Get*JSON` и `GetFanData*` читают `StateStore` (`ArcSwap`) за O(1) без синхронного EC I/O, а все P1/P2 мутации обновляют `ObservedState`/`AppliedState` до возврата ответа.
+3. **Lock-free `Read` RPC с Read-Your-Writes:** все `StateStore`-геттеры (`GetCpuPowerValuesJSON`, `GetDGpuInfoValuesJSON`, `GetFanDataCPU/GPU1/GPU2`, `GetSystemInfoJSON`, `GetDriverHealthJSON`, `GetPowerPolicyJSON`, `GetActiveProfileJSON`, `GetSettingsJSON`, `GetCapabilitiesJSON`, `GetActiveLeasesJSON`) читают `StateStore`/`CapabilityRegistry` (`ArcSwap`) inline за O(1) без синхронного EC I/O, а все P1/P2 мутации обновляют `ObservedState`/`AppliedState` до возврата ответа; blocking `Read` RPC с sysfs/HID/subprocess I/O остаются на `OffloadLane::Read` до миграции на `StateStore`.
 4. **Запрет `let _ =` на критичных путях** (EC, rollback, persistence, lifecycle).
-5. **Лимит сложности:** ни один файл в `crates/ucc-daemon-core/src/**/*.rs` не превышает **800 LOC**, а `UccdFacade` содержит `≤ 12` полей и `0` `Mutex`/`RwLock` (проверяется автоматически в `xtask arch-check`).
-6. **100% обратная совместимость D-Bus API:** все 128 методов и 7 сигналов `v1.0.0` на `/com/uniwill/uccd` и `/de/uniwill/uccd` неизменны; 3 аддитивных метода v1.1 (`GetCapabilitiesJSON`, `ExecuteActionJSON`, `GetActiveLeasesJSON`) проверяются обновлением golden-снапшота `dbus_introspection_parity` (superset-совместимость).
+5. **Лимит сложности:** ни один файл в `crates/ucc-daemon-core/src/**/*.rs` не превышает **800 non-test physical LOC** (исключая `#[cfg(test)]`), а `UccdFacade` содержит `≤ 12` полей и `0` `Mutex`/`RwLock` (проверяется автоматически в `xtask arch-check`).
+6. **100% обратная совместимость D-Bus API:** все 127 методов и 7 сигналов `v1.0.0` на `/com/uniwill/uccd` и `/de/uniwill/uccd` неизменны; 3 аддитивных метода v1.1 (`GetCapabilitiesJSON`, `ExecuteActionJSON`, `GetActiveLeasesJSON`) проверяются через `contract_tests::introspection_and_auth` (`docs/rust/execution/dbus-status.json`) и утилиту экспорта `dbus_introspection_parity.rs` (superset-совместимость).
 
 ### 5.3 Стратегия инкрементальной миграции (Strangler Fig — 1:1 с Roadmap M16)
 
 Рефакторинг выполняется **7 последовательными PR-этапами (`M16.0`–`M16.6`)**, без циклических зависимостей и без «большого взрыва»:
-- **M16.0 (ADR + Guardrails):** публикация `ADR-07` — `ADR-13`, Unix/feature-гейтинг `nix`/`libc`/`zbus` в `crates/ucc-hardware/Cargo.toml`, внедрение `xtask arch-check` в `build.yml`/`release.yml`, обновление `deny.toml` (`async-io`, `x86_64-pc-windows-msvc`) и `nix/nixos-module.nix` (`RuntimeDirectoryPreserve = "yes"`).
-- **M16.1 (`ucc-contracts` + `ucc-daemon-core` + `StateStore` + `LeaseManager`):** создание обоих крейтов, промоут уже присутствующего в `Cargo.lock` `arc-swap` (`1.9.3`) в `[workspace.dependencies]`, ввод `StateStore` (`ArcSwap<StateSnapshot>`) и изолированного `LeaseManager` (с unit-тестами), добавление опционального `read_ec_live_snapshot()` в `PlatformBackend`, расширение `tick_telemetry()` сбором live EC-полей + Startup Priming + Write-Through (без преждевременного слома `a2_backend_regressions.rs`).
-- **M16.2 (`HardwareArbiter` + `LifecycleCoordinator`):** синхронный `HardwareArbiter` (P0–P4, per-domain workers, `DomainMask`, Emergency Bypass), переходный lock-order (`hw_reconcile_lock` всегда до арбитра), перевод `shutdown()` и `on_system_suspend()` на P0 триаду + `unrestored_cpu_defaults` handoff.
-- **M16.3 (6 доменных контроллеров):** поочерёдный перенос `TelemetryStore` (переключение `Get*JSON` на lock-free `ObservedState`), `LightingController`, `CpuDomainController`, `DisplayDeviceController`, `CoolingController` (перевод `temporary_fan_curves` на `LeaseManager`) и `PowerThermalController` (перевод `RegisterPowerRequest` на `LeaseManager`, зарядка батареи, NVML/cTGP/DB).
+- **M16.0 (ADR + Guardrails):** публикация `ADR-07` — `ADR-13`, Unix/feature-гейтинг `nix`/`libc`/`zbus` в `crates/ucc-hardware` (Cargo + исходники `ioctl.rs`/`traits.rs`/`cpu/worker.rs`/`bluez_cooler`) и `ucc-lighting` (`default-features = false`), добавление `-p ucc-hardware -p ucc-lighting` в `windows-check.yml`, внедрение поэтапного `xtask arch-check` (+ `cargo fetch --locked` и `cargo check -p ucc-hardware --no-default-features --locked`) в `build.yml`/`release.yml`, обновление `deny.toml` (v2 `{ crate = "async-io" }`, `x86_64-pc-windows-msvc`) и полный паритет `nix/nixos-module.nix` (`RuntimeDirectoryPreserve = "yes"` для обоих юнитов + `RuntimeDirectory`/`ReadWritePaths` `"/sys/devices"` для `uccd-sleep`).
+- **M16.1 (`ucc-contracts` + `ucc-daemon-core` + `StateStore` + `LeaseManager`):** создание обоих крейтов (с `[lints.rust] unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }` в `ucc-daemon-core/Cargo.toml`), добавление `-p ucc-contracts -p ucc-daemon-core` в `windows-check.yml` (cross-check, MSVC clippy, `cargo test`), промоут `arc-swap` (`1.9.3`) в `[workspace.dependencies]`, расширение `CallerIdentity` Win32 `TokenUser` SID в `named_pipe.rs`, ввод `StateStore` (`ArcSwap<StateSnapshot>` с `fan_observed_at`) и изолированного `LeaseManager` (с unit-тестами), добавление опционального `read_ec_live_snapshot()` в `PlatformBackend`, расширение **`poll_telemetry_once()`** сбором live EC-полей + Startup Priming + Write-Through.
+- **M16.2 (`HardwareArbiter` + `LifecycleCoordinator`):** синхронный `HardwareArbiter` (P0–P4, per-domain workers, `DomainMask`, Emergency Bypass) и `LifecycleCoordinator` (`sleep_state.rs` остаётся в `crates/uccd` за платформо-независимым `SleepStateProvider`). На M16.2–M16.3 `Arc<dyn PlatformBackend>` разделяется между `LiveUccdBackend` и арбитром (эксклюзивное владение — с M16.4), переходный lock-order `hw_reconcile_lock` до арбитра, а P0 `shutdown()`/`on_system_suspend()` либо переводят `tick_fans_once()` на scoped EC-задачу уже в M16.2, либо вызывают `platform.set_fans_auto()` без захвата `fan_controller` внутри EC-воркера (исключая AB-BA deadlock).
+- **M16.3 (6 доменных контроллеров):** поочерёдный перенос `TelemetryStore` (переключение `StateStore`-геттеров `Get*JSON` на inline lock-free `ObservedState`), `LightingController`, `CpuDomainController` (замена `nix::libc::EBUSY` в `cpu.rs:448,613` на `ErrorKind::ResourceBusy`), `DisplayDeviceController` (`lid.rs` переносится в `ucc-daemon-core` с реэкспортом `pub use ucc_daemon_core::lid::*;` в `crates/uccd/src/lid.rs`), `CoolingController` (`run_water_cooler_ble_loop` остаётся в `crates/uccd/src/orchestrator.rs`, перевод `temporary_fan_curves` на `LeaseManager`) и `PowerThermalController` (перевод `RegisterPowerRequest` на `LeaseManager`, зарядка батареи, NVML/cTGP/DB). Переходный мост до M16.4: `LightingController` и `PowerThermalController` инкрементируют `StateStore` ревизии (`lighting_gen`, `charging_gen`, `gpu_ctgp_gen`), а `profile_tx.rs` читает их вместо локальных `*_write_seq`.
 - **M16.4 (`ProfileController` + `ProfileTxEngine` FSM):** переписывание `profile_tx.rs` (2 564 LOC) на формальный FSM + `TxStep` (`OdmTdpStep` и др.) + `TxJournal`, перевод `temp_profile_name` на `LeaseManager` (`ExplicitOrProfileBound`), удаление `hw_reconcile_lock`, 6 `*_write_seq` и 4 `in_flight_*_baselines`.
-- **M16.5 (`ActionExecutor` + `EventBus` + `CapabilityRegistry` + `UccdFacade`):** унификация мутаций (динамический `ActionPayload::required_privilege`), 1:1 маппинг 7 сигналов + `watch` для телеметрии, аддитивные `GetCapabilitiesJSON`/`ExecuteActionJSON`/`GetActiveLeasesJSON`, сжатие `LiveUccdBackend` в `UccdFacade` (`≤ 12` полей).
-- **M16.6 (Верификация и hardening):** `loom` (для `std::sync` примитивов), барьерные тесты с `FakeClock`, 2-уровневый Fault Injection (`FaultyTxStep` + per-op инжекторы в `MockPlatformBackend`), `proptest` (`default-features = false, features = ["std"]`) в `ucc-daemon-core`, и release-gate `cargo-mutants` в `.github/workflows/nightly-mutants.yml`.
+- **M16.5 (`ActionExecutor` + `EventBus` + `CapabilityRegistry` + `UccdFacade`):** унификация мутаций (динамический `ActionPayload::required_privilege`, `ReadOnlyPreview` / `ManagePlugins` проверки), 1:1 маппинг 7 сигналов + `watch` для телеметрии, аддитивные `GetCapabilitiesJSON`/`ExecuteActionJSON`/`GetActiveLeasesJSON`, сжатие `LiveUccdBackend` в `UccdFacade` (`≤ 12` полей, с `pub type LiveUccdBackend = UccdFacade;` и обновлением `crates/uccd/examples/interop_daemon.rs` с 5s shutdown timeout); подключение `NamedPipeServer` к `UccdFacade` в `uccd/src/main.rs` (`#[cfg(windows)]`) остаётся опциональным за `windows_service::run_windows_service` + `stop_flag` (в v1.1.0 базовый минимум — библиотечный `ipc.rs`/`named_pipe.rs` с Win32 `TokenUser` SID).
+- **M16.6 (Верификация и hardening):** `loom` `0.7` (под `cfg(loom)`, nightly на Rust `1.99.1`), барьерные тесты с существующим `ucc_hardware::Clock`/`MockClock` и `tokio` `test-util` (`[dev-dependencies]`), 2-уровневый Fault Injection (`FaultyTxStep` + per-op инжекторы в `MockPlatformBackend`), `proptest = { version = "1.11", default-features = false, features = ["std"] }` с `FileFailurePersistence::Off` в `ucc-daemon-core`, изолированный soak-тест RSS и release-gate `cargo-mutants` в `.github/workflows/nightly-mutants.yml`.
+
+**Инварианты промежуточных коммитов и стратегия отката:** на каждом PR `M16.0`–`M16.6` неизменны on-disk схемы `settings.json` и `/run/ucc/sleep-state.json` (v1), D-Bus/Named Pipe контракт (127 методов + 7 сигналов) и публичные реэкспорты `crates/uccd/src/lib.rs` (`LiveUccdBackend`, `UccdDependencies`, `DbusSignalEvent`, `LidController`, `SleepStateStore`). Откат любого этапа `M16.k` выполняется стандартным `git revert` в обратном порядке (`M16.6 → M16.0`) без миграции пользовательских данных; при откате `M16.5` синхронно откатывается `docs/rust/execution/dbus-status.json`.
 
 ### 5.4 Тестирование: Конкурентность, Fault Injection, Property и Mutation
 
 | Метод верификации | Инструмент и интеграция в CI | Область покрытия |
 | --- | --- | --- |
-| **Детерминированные тесты конкурентности** | 1. `loom` в `[target.'cfg(loom)'.dev-dependencies]` (отдельный opt-in/nightly job `RUSTFLAGS="--cfg loom"` через `ucc_daemon_core::sync`).<br/>2. Управляемые барьеры (`Barrier`/`Condvar`) + `FakeClock` / `tokio::time::pause()` в обычном PR CI. | `loom`: строго малые `std::sync` примитивы (`LeaseManager` eviction, priority-gate арбитра — **без** `ArcSwap`/`tokio`).<br/>Барьеры + `FakeClock`: `StateStore`, `ProfileTxEngine` FSM, `suspend vs fan-tick`, `temp_profile vs reconcile`, `shutdown vs in-flight tx`. |
+| **Детерминированные тесты конкурентности** | 1. `loom = { version = "0.7", default-features = false }` в `[target.'cfg(loom)'.dev-dependencies]` + `[lints.rust] unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }` в `ucc-daemon-core/Cargo.toml` (отдельный nightly job на Rust `1.99.1` с `RUSTFLAGS="--cfg loom"`, т.к. `generator 0.8.12` требует Rust 1.95 > MSRV 1.89).<br/>2. Управляемые барьеры (`Barrier`/`Condvar`) + существующий `ucc_hardware::Clock`/`MockClock` и `tokio = { workspace = true, features = ["test-util"] }` (только в `[dev-dependencies]`) в PR CI. | `loom`: строго малые `std::sync` примитивы (`LeaseManager` eviction, priority-gate арбитра — **без** `ArcSwap`/`tokio`).<br/>Барьеры + `MockClock`: `StateStore`, `ProfileTxEngine` FSM, `suspend vs fan-tick`, `temp_profile vs reconcile`, `shutdown vs in-flight tx`. |
 | **Fault Injection (2 уровня)** | 1. Unit-матрица `FaultyTxStep` внутри `ucc-daemon-core` (`baseline_err`, `apply_err`, `readback_mismatch`, `timeout`, `unsupported`).<br/>2. Программируемые per-op инжекторы в `MockPlatformBackend`/`MockSysfs` (`ucc-hardware`, без зависимости от `ucc-daemon-core`), сохраняя `fault_matrix.rs`. | Полный перебор сбоев на каждом шаге транзакции: после любого отказа `AppliedState == hardware_state`, `TxJournal` полностью откатан. |
-| **Property-Based Testing** | Сохранить существующие zero-dep property-тесты в `crates/ucc-core/tests/` (`property_invariants.rs`, `power_policy_properties.rs`, `cpu_and_cooling_properties.rs`); добавить `proptest = { version = "1", default-features = false, features = ["std"] }` только в `[dev-dependencies]` `ucc-daemon-core` (с проверкой `cargo deny --locked check`, MSRV 1.89 и размера `make dist` tarball). | Автоматический shrinking stateful-последовательностей `ApplyProfile` / `AcquireLease` / `Disconnect` / `Suspend` / `PowerSourceChanged`: 0 утечек `Lease`, консистентность `Desired`/`Applied`/`Observed`. |
-| **Mutation Testing** | Отдельный workflow `.github/workflows/nightly-mutants.yml` (`schedule` + `workflow_dispatch`): `cargo mutants -p ucc-daemon-core --lib -f src/tx.rs -f src/arbiter.rs -f src/lease.rs --timeout 60`. | Формула `caught / (caught + missed) ≥ 85%` (исключая `unviable` и `#[mutants::skip]` на `tracing`/`Display` в `.cargo/mutants.toml`) — **release-gate перед тегом `v1.1.0`** (не PR-блокер). |
+| **Property-Based Testing** | Сохранить существующие zero-dep property-тесты в `crates/ucc-core/tests/` (`property_invariants.rs`, `power_policy_properties.rs`, `cpu_and_cooling_properties.rs`); добавить `proptest = { version = "1.11", default-features = false, features = ["std"] }` только в `[dev-dependencies]` `ucc-daemon-core` с `FileFailurePersistence::Off` (чтобы offline `PKGBUILD` `check()` не писал в read-only дерево исходников; проверка `cargo deny --locked check`, MSRV 1.89 и размера `make dist` tarball). | Автоматический shrinking stateful-последовательностей `ApplyProfile` / `AcquireLease` / `Disconnect` / `Suspend` / `PowerSourceChanged`: 0 утечек `Lease`, консистентность `Desired`/`Applied`/`Observed`. |
+| **Mutation Testing** | Отдельный workflow `.github/workflows/nightly-mutants.yml` (`schedule` + `workflow_dispatch`): `cargo mutants -p ucc-daemon-core --lib --cargo-arg=--locked -f crates/ucc-daemon-core/src/tx.rs -f crates/ucc-daemon-core/src/arbiter.rs -f crates/ucc-daemon-core/src/lease.rs --timeout 60`. | Формула `caught / (caught + missed) ≥ 85%` по `mutants.out/outcomes.json` (исключая `unviable` и zero-dep фильтры `exclude_re`/`exclude_globs` для `tracing::*`/`fmt::Display` в `.cargo/mutants.toml`, **без** добавления крейта `mutants` в `[dependencies]`) — **release-gate перед тегом `v1.1.0`** (не PR-блокер). |
 | **Architecture Guardrails** | `cargo deny --locked check` + `cargo run -p xtask --locked -- arch-check` в `build.yml` (`rust-primary`) и `release.yml` (< 2 с). | Запрещённые рёбра графа, отсутствие `tokio/full` и `async-io`, `forbid(unsafe_code)`, `≤ 800 LOC` в `ucc-daemon-core`, `0` `Mutex`/`RwLock` в `UccdFacade`. |
 
 ### 5.5 Измеримые критерии производительности и приёмки
 
 | Метрика | Целевой порог (`v1.1.0`) | Способ измерения |
 | --- | --- | --- |
-| In-process латентность `UccdFacade` `Read` RPC (`GetCpuPowerValuesJSON`, `GetDGpuInfoValuesJSON`, `GetFanDataCPU/GPU1/GPU2`, `GetDriverHealthJSON`, `GetPowerPolicyJSON`) | **`p99 < 1 ms`** и строго **`0`** вызовов `PlatformBackend::read_*` на запрос (private D-Bus round-trip без Polkit: `p99 < 10 ms` информационно) | Benchmark-тест в `uccd` с `MockPlatformBackend` под нагрузкой P1/P2 |
+| In-process латентность inline lock-free `UccdFacade` `Read` RPC (`GetCpuPowerValuesJSON`, `GetDGpuInfoValuesJSON`, `GetFanDataCPU/GPU1/GPU2`, `GetSystemInfoJSON`, `GetDriverHealthJSON`, `GetPowerPolicyJSON`) | **`p99 < 1 ms`** и строго **`0`** вызовов `PlatformBackend::read_*` на запрос (private D-Bus round-trip без Polkit: `p99 < 10 ms` информационно) | Benchmark-тест в `uccd` с `MockPlatformBackend` под нагрузкой P1/P2 |
 | Реакция P0 EC handoff (`shutdown` / `on_system_suspend`) | **`< 250 ms`** после drain budget (`< 2.5 s` total) при зависшем не-EC домене (NVML/BlueZ/HID/sysfs) или очереди EC. Для блокирующего kernel D-state `ioctl` / Windows `WBEM_NEXT_TIMEOUT_MS = 5s`: гарантированный выход в `ShutdownBudget = 5 s` + `ExecStopPost` `ucc-hardware --fan-auto` | Интеграционный тест с барьерами в `MockPlatformBackend` / `MockSysfs` |
-| Память `uccd` (steady-state и утечки) | Steady-state RSS **`≤ RSS(v1.0.0) + 2 MiB`**; дрейф на тиках `2 000 → 10 000` (`FakeClock`) **`≤ 1%`** и **`0`** активных `Lease` после отключения клиентов | Интеграционный soak-тест в `uccd` |
-| Размер и чистота `UccdFacade` | **`≤ 12` полей**, **`0` `Mutex`/`RwLock`** бизнес-состояния; каждый файл `ucc-daemon-core` **`≤ 800 LOC`** | Автоматически в `xtask arch-check` |
-| Совместимость и регрессии | **0 поведенческих регрессий** в 995+ Rust-тестах (допускается точечная адаптация white-box `tick_telemetry()` в `a2_backend_regressions.rs`), **100%** superset `dbus_introspection_parity`, **100%** CTest `ucc-gui` & `test_rust_uccd_interop` | `build.yml` + `windows-check.yml` + `nix.yml` |
+| Память `uccd` (steady-state и утечки) | Steady-state RSS **`≤ RSS(v1.0.0) + 2 MiB`**; дрейф `VmRSS` на тиках `2 000 → 10 000` (`MockClock`) **`≤ max(2%, 512 KiB)`** + детерминированные инварианты (`0` активных `Lease`, `departed_principals.len() <= 1024`, буфер `MetricsHistoryStore` ограничен `DEFAULT_HORIZON_S`) | Изолированный soak-тест `cargo test -p uccd --test soak_rss -- --test-threads=1` |
+| Размер и чистота `UccdFacade` | **`≤ 12` полей**, **`0` `Mutex`/`RwLock`** бизнес-состояния; каждый файл `ucc-daemon-core` **`≤ 800` non-test physical LOC** | Автоматически в `xtask arch-check` |
+| Совместимость и регрессии | **0 поведенческих регрессий** в 995+ Rust-тестах (допускается точечная адаптация white-box вызовов `prime_read_only()`/`poll_telemetry_once()` в `a2_backend_regressions.rs`, `uwcc_backend_integration.rs` и `daemon_integration/power_reconciliation.rs`), **100%** superset `contract_tests::introspection_and_auth` (`dbus-status.json`), **100%** CTest `ucc-gui` & `test_rust_uccd_interop` | `build.yml` + `windows-check.yml` + `nix.yml` |
 
 ---
 
@@ -551,9 +573,9 @@ flowchart TD
 
 | Зона / Агент | Согласованные требования и обязательства для `v1.1.0` |
 | --- | --- |
-| **Агент 1** (`kernel/uwcc-rs`, `ucc-hardware`, `ucc-lighting`) | 1. Сигнатуры `PlatformBackend` (`read/set_tcc_offset`, `read/set_dynamic_boost_watts`, `read_pmsc_mode`, `poll_wmi_event`), `Sysfs`, `FanController`, `CoolerController` и `LightingTransport` остаются **без breaking changes**. 2. Пререквизит M16.0: Unix-гейтинг `nix`/`libc` и опциональная фича `bluez` (`zbus`) в `crates/ucc-hardware/Cargo.toml`. 3. Опциональный `read_ec_live_snapshot(&self, is_cancelled)` с `Option<T>`-полями (partial-failure tolerant; реальное сокращение ioctl требует отдельного аддитивного `UWCC_IOC_EC_READ_BATCH` в `kernel/uwcc-rs` и переиспользования `WmiServicesSession` на Windows). 4. Программируемые per-op инжекторы отказов в `MockPlatformBackend` / `MockSysfs`. |
-| **Агент 3** (`ucc-gui`, `libucc-dbus`, `ucc-desktop`, `ucc-session-agent`, `ucc-cli`) | 1. **Нулевые breaking changes** для всех 128 методов и 7 сигналов на `/com/uniwill/uccd` и `/de/uniwill/uccd` (`UccdClient.cpp`, `ProfileManager`, `Dashboard`, `ucc-desktop-tray`, `ucc-session-agent`, `ucc-cli`). 2. 3 аддитивных метода v1.1: `GetCapabilitiesJSON() -> s` (`Read`), `GetActiveLeasesJSON() -> s` (`Read`, совместим с `PreviewMode.hpp`), `ExecuteActionJSON(s) -> s` (динамический `PrivilegeLevel` до Polkit/SDDL) с обновлением `dbus_introspection_parity` и `ipc.rs`. 3. Гарантия *Read-Your-Writes* + `Startup Priming` для `tccSupported` и `ExplicitOrProfileBound` lease для `ucc-cli fan apply` / `SetTempProfile`. 4. `Declarative UI Extensions` (M19) строго под CPU-raster `Qt6::Widgets` + `FluentTheme` (`ADR-01`). |
-| **Агент 4** (`Cargo.toml`, `deny.toml`, CI, `xtask`, packaging) | 1. Новые `ucc-contracts` и `ucc-daemon-core` наследуют все поля `[workspace.package]`, `publish = false`, `SPDX: GPL-3.0-or-later`; `arc-swap` (`1.9.3`) промоутится в `[workspace.dependencies]`; `proptest` с `default-features = false, features = ["std"]`; `loom` под `cfg(loom)`. 2. `deny.toml`: добавить `"x86_64-pc-windows-msvc"` в `[graph].targets` и запрет `async-io` в `[bans].deny`. 3. CI: добавить `xtask arch-check` в `build.yml`/`release.yml`, включить `-p ucc-contracts` и `-p ucc-daemon-core` в `windows-check.yml`, вынести `cargo-mutants` в `.github/workflows/nightly-mutants.yml`. 4. Packaging: `PKGBUILD`/`debian/control`/`ucc.spec`/`package.nix` структурно не меняются (только `Cargo.lock`), а в `nix/nixos-module.nix` добавить `RuntimeDirectoryPreserve = "yes"` для паритета с `uccd.service`. |
+| **Агент 1** (`kernel/uwcc-rs`, `ucc-hardware`, `ucc-lighting`) *(ACK_M16)* | 1. Сигнатуры `PlatformBackend` (`read/set_tcc_offset`, `read/set_dynamic_boost_watts`, `read_pmsc_mode`, `poll_wmi_event`), `Sysfs`, `FanController`, `CoolerController` и `LightingTransport` остаются **без breaking changes**. 2. Пререквизит M16.0: `default = []`, `bluez = ["dep:zbus"]`, Unix-гейтинг `nix`/`libc` в `ucc-hardware` (Cargo + исходники `ioctl.rs`/`traits.rs`/`cpu/worker.rs`/`bluez_cooler` + чистые типы для `winrt_cooler.rs`) и `default-features = false` в `ucc-lighting`. 3. Опциональный `read_ec_live_snapshot(&self, is_cancelled)` с `Option<T>`-полями (partial-failure tolerant; `UWCC_IOC_EC_READ_BATCH` в `kernel/uwcc-rs` — опционально аддитивно позже). 4. Программируемые per-op инжекторы отказов в `MockPlatformBackend` / `MockSysfs`. |
+| **Агент 3** (`ucc-gui`, `libucc-dbus`, `ucc-desktop`, `ucc-session-agent`, `ucc-cli`) | 1. **Нулевые breaking changes** для всех 127 методов и 7 сигналов на `/com/uniwill/uccd` и `/de/uniwill/uccd` (`UccdClient.cpp`, `ProfileManager`, `Dashboard`, `ucc-desktop-tray`, `ucc-session-agent`, `ucc-cli`). 2. 3 аддитивных метода v1.1: `GetCapabilitiesJSON() -> s` (`Read`), `GetActiveLeasesJSON() -> s` (`Read`, совместим с `PreviewMode.hpp`), `ExecuteActionJSON(s) -> s` (динамический `PrivilegeLevel` до Polkit/SDDL, fail-closed для `ManagePlugins` и `ReadOnlyPreview`) с обновлением `docs/rust/execution/dbus-status.json` (`contract_tests::introspection_and_auth`) и `ipc.rs`. 3. Гарантия *Read-Your-Writes* + `Startup Priming` для `tccSupported`/`mux` и `ExplicitOrProfileBound` (upsert) lease для `ucc-cli fan apply` / `SetTempProfile`. 4. `Declarative UI Extensions` (M19) строго под CPU-raster `Qt6::Widgets` + `FluentTheme` (`ADR-01`). |
+| **Агент 4** (`Cargo.toml`, `deny.toml`, CI, `xtask`, packaging) *(ACK_M16)* | 1. Новые `ucc-contracts` и `ucc-daemon-core` наследуют `[workspace.package]`, `publish = false`, строгий `SPDX: GPL-3.0-or-later` (`::error::`); `arc-swap` (`1.9.3`) в `[workspace.dependencies]`; `proptest` `1.11` (`default-features = false, features = ["std"]`, `FileFailurePersistence::Off`); `loom` `0.7` под `cfg(loom)` с `check-cfg = ['cfg(loom)']` (nightly на `1.99.1`). 2. `deny.toml` (v2): `"x86_64-pc-windows-msvc"` в `[graph].targets` и `{ crate = "async-io", use-instead = "tokio" }` в `[bans].deny`. 3. CI: гибридный поэтапный `xtask arch-check` (+ `cargo fetch --locked` и `cargo check -p ucc-hardware --no-default-features`) в `build.yml`/`release.yml`, поэтапный `windows-check.yml` (M16.0: `ucc-hardware`/`ucc-lighting`; M16.1: `ucc-contracts`/`ucc-daemon-core` + `cargo test`), `.github/workflows/nightly-mutants.yml` (`.cargo/mutants.toml` `exclude_re`, `outcomes.json`). 4. Packaging: `PKGBUILD`/`debian/*`/`ucc.spec`/`package.nix` структурно без изменений; в `nix/nixos-module.nix` — `RuntimeDirectoryPreserve = "yes"` в **обоих** `uccd` и `uccd-sleep` + `RuntimeDirectory = "ucc"`/`"0700"` и `ReadWritePaths = ["/sys/devices"]` в `uccd-sleep`. |
 
 ### 6.2 Реестр ADR для M16 (продолжение `ADR-01` — `ADR-06`)
 
@@ -590,11 +612,11 @@ flowchart TD
 | Этап | Версия | Содержание | Критерий выхода (Exit Gate) | Обязательность |
 | --- | :---: | --- | --- | :---: |
 | **M16.0** | `v1.1.0` | Публикация `ADR-07`–`ADR-13`; Unix/feature-гейтинг `ucc-hardware/Cargo.toml`; `xtask arch-check`; `deny.toml` (`async-io`, Windows target); `nix/nixos-module.nix` (`RuntimeDirectoryPreserve`) | `xtask arch-check`, `cargo deny --locked check`, `build.yml` + `windows-check.yml` зелёные | **Обязательно (v1.1.0)** |
-| **M16.1** | `v1.1.0` | Создание `ucc-contracts` и `ucc-daemon-core`; промоут `arc-swap`; `StateStore` (`ArcSwap<StateSnapshot>`), `LeaseManager`, опциональный `read_ec_live_snapshot`, `tick_telemetry()` live EC + Startup Priming + Write-Through | Компиляция Linux + Windows MSVC (`-p ucc-contracts -p ucc-daemon-core`), unit-тесты `StateStore`/`LeaseManager`, 995/995 PASS | **Обязательно (v1.1.0)** |
+| **M16.1** | `v1.1.0` | Создание `ucc-contracts` и `ucc-daemon-core`; промоут `arc-swap`; `StateStore` (`ArcSwap<StateSnapshot>`), `LeaseManager`, опциональный `read_ec_live_snapshot`, `poll_telemetry_once()` live EC + Startup Priming + Write-Through | Компиляция и тесты Linux + Windows MSVC (`-p ucc-contracts -p ucc-daemon-core`), unit-тесты `StateStore`/`LeaseManager`, 995/995 PASS | **Обязательно (v1.1.0)** |
 | **M16.2** | `v1.1.0` | Синхронный `HardwareArbiter` (P0–P4, per-domain workers, `DomainMask`, Emergency Bypass) + `LifecycleCoordinator` (P0 триада + `unrestored_cpu_defaults` + `ucc-sleep` контракт) | Барьерные тесты P0 handoff `< 250 ms` при зависшем не-EC домене и `Suspending → ShuttingDown`, 995/995 PASS | **Обязательно (v1.1.0)** |
 | **M16.3** | `v1.1.0` | Перенос 6 контроллеров в `ucc-daemon-core`: `TelemetryStore` (lock-free `Get*JSON`), `Lighting`, `CpuDomain`, `DisplayDevice`, `Cooling` (`TempFanCurves` → `Lease`), `PowerThermal` (`PowerInhibit` → `Lease`, charging, NVML/cTGP/DB) | 0 синхронных EC-чтений в `Get*JSON`, все файлы `≤ 800 LOC`, `xtask arch-check` PASS, 995+ PASS | **Обязательно (v1.1.0)** |
 | **M16.4** | `v1.1.0` | Выделение `ProfileController` + `ProfileTxEngine` FSM (`TxStep`, `OdmTdpStep`, `TxJournal`, `DeleteProfileAndFallback`); перевод `temp_profile_name` на `LeaseManager`; удаление `hw_reconcile_lock` и `*_write_seq` | Полная матрица `FaultyTxStep`, `StaleRevision`/`Superseded`/`SoftwareOnly` тесты PASS, 0 `hw_reconcile_lock` | **Обязательно (v1.1.0)** |
-| **M16.5** | `v1.1.0` | `ActionExecutor` (динамический `required_privilege`), `EventBus` (7 сигналов + `watch` + `Lagged` re-sync), `CapabilityRegistry` (`ArcSwap`), 3 аддитивных D-Bus метода (`GetCapabilitiesJSON`, `ExecuteActionJSON`, `GetActiveLeasesJSON`), сжатие `LiveUccdBackend` → `UccdFacade` | `UccdFacade ≤ 12` полей / `0` бизнес-мьютексов, superset `dbus_introspection_parity`, CTest `ucc-gui` & interop PASS | **Обязательно (v1.1.0)** |
+| **M16.5** | `v1.1.0` | `ActionExecutor` (динамический `required_privilege`), `EventBus` (7 сигналов + `watch` + `Lagged` re-sync), `CapabilityRegistry` (`ArcSwap`), 3 аддитивных D-Bus метода (`GetCapabilitiesJSON`, `ExecuteActionJSON`, `GetActiveLeasesJSON`), сжатие `LiveUccdBackend` → `UccdFacade` + `examples/interop_daemon.rs` | `UccdFacade ≤ 12` полей / `0` бизнес-мьютексов, superset `contract_tests::introspection_and_auth` (`dbus-status.json`), CTest `ucc-gui` & interop PASS | **Обязательно (v1.1.0)** |
 | **M16.6** | `v1.1.0` | `loom` (`cfg(loom)`), `proptest` (`ucc-daemon-core`), per-op Fault Injection в `MockPlatformBackend`, soak-тест RSS, `.github/workflows/nightly-mutants.yml` | Все SLA §5.5 выполнены, `cargo-mutants` ≥ 85% release-gate PASS | **Обязательно (v1.1.0)** |
 | **M17** | `v1.2.0+` | Реализация `Plugin Host` & Sandbox (`StartTransientUnit` / JobObject), `Device Provider API` (`SCM_RIGHTS`/`DuplicateHandle`), динамический `Action Registry` (`plugin.*`) | Изолированный референсный mock-провайдер + security/quarantine тесты | *Будущее (вне v1.1.0)* |
 | **M18** | `v1.2.0+` | Реализация `Universal Input API` (evdev/HID/`Raw Input` + Windows `ucc-session-agent` bridge) и in-core `Binding Engine` | Миграция `modeButton0x00b0Action` с 100% обратной совместимостью | *Будущее (вне v1.1.0)* |
@@ -604,11 +626,11 @@ flowchart TD
 
 - [ ] Все 7 ADR (`ADR-07` — `ADR-13`) опубликованы в `docs/rust/execution/decisions/` и согласованы с Агентами 1, 3 и 4.
 - [ ] `LiveUccdBackend` заменён на тонкий `UccdFacade` (`≤ 12` полей, `0` бизнес-мьютексов); каждый файл в `ucc-daemon-core` не превышает **800 LOC** (подтверждено `xtask arch-check`).
-- [ ] Все D-Bus `Read` RPC читают `StateStore` (`p99 < 1 ms` in-process, `0` синхронных EC-вызовов) с гарантией *Read-Your-Writes* и *Startup Priming* (`tccSupported`).
+- [ ] Все `StateStore`-ориентированные D-Bus `Read` RPC читают `StateStore`/`CapabilityRegistry` inline (`p99 < 1 ms` in-process, `0` синхронных EC-вызовов) с гарантией *Read-Your-Writes* и *Startup Priming* (`tccSupported`, `mux`); blocking `Read` RPC изолированы в `OffloadLane::Read`.
 - [ ] Все аппаратные мутации проходят через `HardwareArbiter` (P0–P4); P0 `Shutdown`/`Suspend` гарантированно выполняет полную триаду (`set_pwup(false, 0)` + `set_mode_enable(false)` + `set_fans_auto()`) + `CoolerController::on_prepare_for_sleep(true)` с соблюдением контракта `ucc-sleep` и `RuntimeDirectoryPreserve=yes` (включая `nix/nixos-module.nix`).
-- [ ] `ProfileTxEngine` реализован как явный FSM (`TxStep`, `OdmTdpStep`, `TxJournal`) и покрыт матрицей Fault Injection + `proptest` + детерминированными тестами конкурентности (`loom` для `std::sync` + барьеры/`FakeClock`).
+- [ ] `ProfileTxEngine` реализован как явный FSM (`TxStep`, `OdmTdpStep`, `TxJournal`) и покрыт матрицей Fault Injection + `proptest` (`FileFailurePersistence::Off`) + детерминированными тестами конкурентности (`loom` для `std::sync` + барьеры/`MockClock`).
 - [ ] Все временные переопределения работают через `LeaseManager` (`SessionBound` для `RegisterPowerRequest` с автоотзывом на D-Bus `NameOwnerChanged` и Windows Named Pipe EOF + `departed_principals`; `ExplicitOrProfileBound` для `SetTempProfile` и `ApplyFanProfiles` с сохранением работы `ucc-cli`).
-- [ ] Подтверждены изоляция отказов (`Degraded` без остановки ядра), инвариант `ADR-04` (P4-телеметрия не будит dGPU из D3cold) и память (`steady-state RSS ≤ v1.0.0 + 2 MiB`, дрейф `≤ 1%` на тиках `2 000 → 10 000`).
-- [ ] Проходят на 100%: `xtask arch-check`, `cargo deny --locked check`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings` (Linux) и Windows MSVC clippy (`windows-check.yml`), все 995+ Rust-тестов, superset `dbus_introspection_parity`, CTest `ucc-gui` и `test_rust_uccd_interop`.
-- [ ] Release-gate `cargo-mutants` (`nightly-mutants.yml`, `--lib` на `ucc-daemon-core/src/{tx,arbiter,lease}.rs`): `caught / (caught + missed) ≥ 85%`.
+- [ ] Подтверждены изоляция отказов (`Degraded` без остановки ядра), инвариант `ADR-04` (P4-телеметрия не будит dGPU из D3cold) и память (`steady-state RSS ≤ v1.0.0 + 2 MiB`, дрейф `≤ max(2%, 512 KiB)` в изолированном `soak_rss` на тиках `2 000 → 10 000`).
+- [ ] Проходят на 100%: `xtask arch-check`, `cargo deny --locked check`, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings` (Linux) и Windows MSVC clippy/tests (`windows-check.yml`), все 995+ Rust-тестов, superset `contract_tests::introspection_and_auth` (`dbus-status.json`), CTest `ucc-gui` и `test_rust_uccd_interop`.
+- [ ] Release-gate `cargo-mutants` (`nightly-mutants.yml`, `--lib --cargo-arg=--locked` на `crates/ucc-daemon-core/src/{tx,arbiter,lease}.rs`, `.cargo/mutants.toml` `exclude_re`): `caught / (caught + missed) ≥ 85%`.
 - [ ] В `v1.1.0` **отсутствует** runtime-код плагинов, флаги `plugins_enabled` в `settings.json` и поддержка конкретной сторонней периферии — только стабильные контракты `v1.1.0` в `ucc-contracts` и спецификация M17–M19 в `ADR-13`.
