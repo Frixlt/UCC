@@ -165,16 +165,32 @@ pub async fn run_fan(client: &CliClient, action: &FanAction, json_mode: bool) ->
             outln!("=== Fan Profile: {} ===", display_name)?;
             outln!("  {:<24} {}", "ID:", id)?;
 
-            if let Some(arr) = val.get("tableCPU").and_then(|v| v.as_array()) {
+            if let Some(arr) = val
+                .get("tableCPU")
+                .or_else(|| val.get("cpu"))
+                .and_then(|v| v.as_array())
+            {
                 print_curve_table("CPU fan curve", arr)?;
             }
-            if let Some(arr) = val.get("tableGPU").and_then(|v| v.as_array()) {
+            if let Some(arr) = val
+                .get("tableGPU")
+                .or_else(|| val.get("gpu"))
+                .and_then(|v| v.as_array())
+            {
                 print_curve_table("GPU fan curve", arr)?;
             }
-            if let Some(arr) = val.get("tablePump").and_then(|v| v.as_array()) {
+            if let Some(arr) = val
+                .get("tablePump")
+                .or_else(|| val.get("pump"))
+                .and_then(|v| v.as_array())
+            {
                 print_curve_table("Pump curve", arr)?;
             }
-            if let Some(arr) = val.get("tableWaterCoolerFan").and_then(|v| v.as_array()) {
+            if let Some(arr) = val
+                .get("tableWaterCoolerFan")
+                .or_else(|| val.get("waterCoolerFan"))
+                .and_then(|v| v.as_array())
+            {
                 print_curve_table("Water cooler fan curve", arr)?;
             }
 
@@ -238,6 +254,7 @@ pub async fn run_fan(client: &CliClient, action: &FanAction, json_mode: bool) ->
             };
 
             let mut dst = serde_json::Map::new();
+            dst.insert("fanProfileId".into(), Value::String(id.clone()));
             if let Some(v) = val.get("tableCPU") {
                 dst.insert("cpu".into(), v.clone());
             }

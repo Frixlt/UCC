@@ -463,8 +463,22 @@ async fn main() {
                 if let Some((_, ref proxy)) = conn_pair {
                     match fetch_snapshot(proxy, &shutdown_rx).await {
                         Ok(next) => {
+                            let mut merged = next;
+                            if merged.profile_names.is_empty() && !state.profile_names.is_empty() {
+                                merged.profile_ids = state.profile_ids.clone();
+                                merged.profile_names = state.profile_names.clone();
+                                merged.active_idx = state.active_idx;
+                            }
+                            if merged.wc_enabled.is_none() {
+                                merged.wc_enabled = state.wc_enabled;
+                            }
+                            if merged.wc_connected.is_none() {
+                                merged.wc_connected = state.wc_connected;
+                            }
+                            let next = merged;
                             let reconnected = !connected;
-                            let profiles_changed = next.profile_names != state.profile_names
+                            let profiles_changed = (next.profile_names != state.profile_names
+                                || next.profile_ids != state.profile_ids)
                                 && !next.profile_names.is_empty();
                             let active_changed =
                                 !profiles_changed && next.active_idx != state.active_idx;
@@ -561,12 +575,16 @@ async fn main() {
                     TrayAction::OpenGui(tray_token) => {
                         let env_token = std::env::var("XDG_ACTIVATION_TOKEN").ok();
                         let token = tray_token.or(env_token);
-                        match tokio::time::timeout(
-                            rpc_timeout_duration(),
-                            activate_or_launch_gui(token.as_deref(), preview),
-                        )
-                        .await
-                        {
+                        let mut open_stop_rx = shutdown_rx.clone();
+                        let res = tokio::select! {
+                            biased;
+                            _ = open_stop_rx.wait_for(|&stop| stop) => break,
+                            r = tokio::time::timeout(
+                                rpc_timeout_duration(),
+                                activate_or_launch_gui(token.as_deref(), preview),
+                            ) => r,
+                        };
+                        match res {
                             Ok(Ok(())) => {}
                             Ok(Err(err)) => {
                                 warn!("Failed to activate or launch ucc-gui: {err}");

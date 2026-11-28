@@ -195,6 +195,7 @@ namespace ucc
     QString m_lastModeButtonAction = QStringLiteral( "firmware" );
     bool m_modeButtonBusy = false;
     bool m_modeButtonSynced = false;
+    quint64 m_modeButtonGen = 0;
     bool m_experimentalRisksAccepted = false;
     QPointer< QDialog > m_experimentalRiskDialog;
     bool m_experimentalPromptOpen = false;

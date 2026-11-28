@@ -118,9 +118,10 @@ export class UccdClient {
             try {
                 const params = args !== null
                     ? new GLib.Variant(`(${signature})`, args) : null;
+                const timeoutMs = voidResult ? 35000 : 2000;
                 this._bus.call(
                     BUS_NAME, OBJECT_PATH, IFACE_NAME, method, params, null,
-                    Gio.DBusCallFlags.NONE, 2000, cancellable,
+                    Gio.DBusCallFlags.NONE, timeoutMs, cancellable,
                     (connection, asyncResult) => {
                         try {
                             const result = connection.call_finish(asyncResult);

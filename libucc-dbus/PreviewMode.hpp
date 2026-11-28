@@ -13,6 +13,10 @@ inline constexpr bool readOnlyPreview =
 inline bool mayDispatchUccdMethod(const QString &method) {
   return !readOnlyPreview || method.startsWith(QStringLiteral("Get")) ||
          method.startsWith(QStringLiteral("Is")) || method == QStringLiteral("ODMPowerLimitsJSON") ||
-         method == QStringLiteral("WebcamSWAvailable");
+         method == QStringLiteral("WebcamSWAvailable") ||
+         method == QStringLiteral("FanHwmonAvailable") ||
+         method == QStringLiteral("ODMProfilesAvailable") ||
+         method == QStringLiteral("TuxedoWmiAvailable") ||
+         method == QStringLiteral("UccdVersion");
 }
 }

@@ -84,7 +84,16 @@ static int methodTimeoutMs( const QString &method )
        method == QLatin1String( "SetWebcam" ) ||
        method == QLatin1String( "SetFnLockStatus" ) ||
        method == QLatin1String( "SetModeButtonAction" ) ||
-       method == QLatin1String( "SetMonitorHistoryHorizon" ) )
+       method == QLatin1String( "SetMonitorHistoryHorizon" ) ||
+       method == QLatin1String( "SetDisplayBrightness" ) ||
+       method == QLatin1String( "SetDGpuD0Metrics" ) ||
+       method == QLatin1String( "SetSensorDataCollectionStatus" ) ||
+       method == QLatin1String( "TurnOffWaterCoolerFan" ) ||
+       method == QLatin1String( "TurnOffWaterCoolerPump" ) ||
+       method == QLatin1String( "ConsumeModeReapplyPending" ) ||
+       method == QLatin1String( "AddCustomProfile" ) ||
+       method == QLatin1String( "UpdateCustomProfile" ) ||
+       method == QLatin1String( "ExecuteActionJSON" ) )
     return 35000;
   if ( method.startsWith( QLatin1String( "Set" ) ) ||
        method.startsWith( QLatin1String( "Enable" ) ) ||
@@ -169,6 +178,8 @@ UccdClient::UccdClient( QObject *parent )
            this, &UccdClient::onServiceRegistered );
   connect( m_serviceWatcher, &QDBusServiceWatcher::serviceUnregistered,
            this, &UccdClient::onServiceUnregistered );
+  connect( m_serviceWatcher, &QDBusServiceWatcher::serviceOwnerChanged,
+           this, &UccdClient::onServiceOwnerChanged );
 
   // Initial connection attempt (uccd may not be running yet - that's fine)
   connectToDaemon();
@@ -203,6 +214,14 @@ void UccdClient::subscribeDbusSignals()
     m_dbusSignalsSubscribed[4] = bus.connect( DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE,
                                               "PowerStateChanged", this,
                                               SLOT( onPowerStateChangedSignal( QString ) ) );
+  if ( !m_dbusSignalsSubscribed[5] )
+    m_dbusSignalsSubscribed[5] = bus.connect( DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE,
+                                              "ModeReapplyPendingChanged", this,
+                                              SIGNAL( modeReapplyPendingChanged( bool ) ) );
+  if ( !m_dbusSignalsSubscribed[6] )
+    m_dbusSignalsSubscribed[6] = bus.connect( DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE,
+                                              "WaterCoolerStatusChanged", this,
+                                              SIGNAL( waterCoolerStatusChanged( QString ) ) );
 }
 
 void UccdClient::connectToDaemon()
@@ -244,6 +263,7 @@ void UccdClient::connectToDaemon()
   {
     qWarning() << "[UccdClient] uccd D-Bus interface not valid:"
                << m_interface->lastError().message();
+    m_interface.reset();
   }
 }
 
@@ -264,6 +284,17 @@ void UccdClient::onServiceUnregistered( const QString &service )
   m_connected = false;
   m_interface.reset();
   emit connectionStatusChanged( false );
+}
+
+void UccdClient::onServiceOwnerChanged( const QString &service, const QString &oldOwner, const QString &newOwner )
+{
+  Q_UNUSED( service )
+  if ( !oldOwner.isEmpty() && !newOwner.isEmpty() && oldOwner != newOwner )
+  {
+    qInfo() << "[UccdClient] uccd bus owner changed" << oldOwner << "->" << newOwner << "— reconnecting";
+    connectToDaemon();
+    emit connectionStatusChanged( m_connected );
+  }
 }
 
 bool UccdClient::isConnected() const
@@ -342,7 +373,7 @@ bool UccdClient::callVoidMethod( const QString &method ) const
   m_interface->setTimeout( methodTimeoutMs( method ) );
   QDBusMessage reply = m_interface->call( method );
   m_interface->setTimeout( prevTimeout );
-  if ( reply.type() == QDBusMessage::ErrorMessage )
+  if ( reply.type() != QDBusMessage::ReplyMessage )
   {
     qWarning() << "DBus call failed:" << method << "-" << reply.errorMessage();
     return false;
@@ -362,7 +393,7 @@ bool UccdClient::callVoidMethod( const QString &method, const Args &...args ) co
   m_interface->setTimeout( methodTimeoutMs( method ) );
   QDBusMessage reply = m_interface->call( method, args... );
   m_interface->setTimeout( prevTimeout );
-  if ( reply.type() == QDBusMessage::ErrorMessage )
+  if ( reply.type() != QDBusMessage::ReplyMessage )
   {
     qWarning() << "DBus call failed:" << method << "-" << reply.errorMessage();
     return false;
@@ -737,9 +768,10 @@ QDBusPendingCallWatcher *UccdClient::callBoolAsync(
         watcher->deleteLater();
       if ( !guard || !cb )
         return;
-      if ( reply.type() == QDBusMessage::ErrorMessage )
+      if ( finished->isError() || reply.type() != QDBusMessage::ReplyMessage )
       {
-        cb( false, reply.errorMessage() );
+        const QString errMsg = finished->error().isValid() ? finished->error().message() : reply.errorMessage();
+        cb( false, errMsg );
         return;
       }
       if ( reply.arguments().isEmpty() )
@@ -747,7 +779,13 @@ QDBusPendingCallWatcher *UccdClient::callBoolAsync(
         cb( true, QString() );
         return;
       }
-      const bool ok = reply.arguments().front().toBool();
+      const QVariant &front = reply.arguments().front();
+      if ( front.metaType().id() != QMetaType::Bool )
+      {
+        cb( false, QStringLiteral( "Unexpected non-boolean reply for %1" ).arg( method ) );
+        return;
+      }
+      const bool ok = front.toBool();
       cb( ok, ok ? QString() : QStringLiteral( "Daemon rejected %1" ).arg( method ) );
     } );
   return watcher;

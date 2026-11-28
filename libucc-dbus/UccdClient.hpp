@@ -334,6 +334,8 @@ signals:
   void powerPolicyChanged(const QString &json);
   void powerDeviceStatusChanged(const QString &json);
   void lightbarSettingsChanged(const QString &json);
+  void modeReapplyPendingChanged( bool pending );
+  void waterCoolerStatusChanged( const QString &status );
   void connectionStatusChanged( bool connected );
 
 private slots:
@@ -343,6 +345,7 @@ private slots:
   void onPowerStateChangedSignal( const QString &state );
   void onServiceRegistered( const QString &service );
   void onServiceUnregistered( const QString &service );
+  void onServiceOwnerChanged( const QString &service, const QString &oldOwner, const QString &newOwner );
 
 private:
   void connectToDaemon();          ///< (Re)create the interface and subscribe to D-Bus signals
@@ -351,7 +354,7 @@ private:
   std::unique_ptr< QDBusInterface > m_interface;
   QDBusServiceWatcher *m_serviceWatcher = nullptr;
   bool m_connected = false;
-  std::array< bool, 5 > m_dbusSignalsSubscribed = { false, false, false, false, false };
+  std::array< bool, 7 > m_dbusSignalsSubscribed = { false, false, false, false, false, false, false };
 
   static constexpr const char *DBUS_SERVICE = "com.uniwill.uccd";
   static constexpr const char *DBUS_PATH = "/com/uniwill/uccd";
