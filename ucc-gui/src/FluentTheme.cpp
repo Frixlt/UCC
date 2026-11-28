@@ -28,6 +28,7 @@ protected:
     QComboBox::paintEvent(event);
     QStyleOptionComboBox option;initStyleOption(&option);
     const auto arrow=style()->subControlRect(QStyle::CC_ComboBox,&option,QStyle::SC_ComboBoxArrow,this);
+    if(!arrow.isValid()) return;
     QPainter painter(this);painter.setRenderHint(QPainter::Antialiasing);
     painter.setPen(QPen(isEnabled() ? colors().secondary : colors().disabledText,1.5));
     const auto center=QPointF(arrow.center());
@@ -81,8 +82,9 @@ private:
 };
 }
 QComboBox *createSelector(QWidget *parent) { return new FluentSelector(parent); }
-void collapseWhenEmpty(QFrame *card) { if (card) new CardVisibility(card); }
+void collapseWhenEmpty(QFrame *card) { if (!card || card->property("_fluentCollapseWatcher").toBool()) return; card->setProperty("_fluentCollapseWatcher", true); new CardVisibility(card); }
 void styleSliderRow(QHBoxLayout *layout, QLabel *value) {
+  if (!layout || !value) return;
   layout->setSpacing(24);
   value->setMinimumWidth(80);
   value->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
@@ -311,7 +313,7 @@ QSlider::groove:horizontal { height: 4px; background: @border; border-radius: 2p
 QSlider::sub-page:horizontal { background: @accent; border-radius: 2px; }
 QSlider::sub-page:horizontal:disabled { background: @disabledText; }
 QSlider::handle:horizontal:disabled { background: @disabledText; }
-QComboBox:disabled, QLineEdit:disabled, QTextEdit:disabled { color: @disabledText; background: @disabled; }
+QComboBox:disabled, QLineEdit:disabled, QTextEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled { color: @disabledText; background: @disabled; }
 QSlider::handle:horizontal { background: @accent; border: 3px solid @surface; width: 14px; margin: -7px 0; border-radius: 9px; }
 QCheckBox { spacing: 8px; background: transparent; }
 QCheckBox::indicator { width: 16px; height: 16px; }

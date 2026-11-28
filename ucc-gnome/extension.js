@@ -633,6 +633,7 @@ class UccIndicator extends PanelMenu.Button {
         ledRow.add_child(this._wcLedSwitch);
         box.add_child(ledRow);
 
+        this._updateWaterCoolerControlsEnabled();
         this._tabs['watercooler'] = box;
     }
 
@@ -678,8 +679,9 @@ class UccIndicator extends PanelMenu.Button {
             const isActive = id === s.activeProfileId;
             const row = this._makeChooserRow(name, isActive, async () => {
                 const generation = this._connectionGeneration;
+                const seq = (this._profileReqSeq = (this._profileReqSeq ?? 0) + 1);
                 if (await this._client.setActiveProfile(id) && !this._destroyed &&
-                    generation === this._connectionGeneration) {
+                    generation === this._connectionGeneration && seq === this._profileReqSeq) {
                     s.activeProfileId = id;
                     s.activeProfileName = name;
                     this._rebuildProfileButtons();
@@ -1087,20 +1089,24 @@ class UccIndicator extends PanelMenu.Button {
         ]), ([ap, ps, webcam, fn, br, wcEn, wcConn]) => {
             const s = this._state;
 
-            // Active profile
+            // Active profile and sub-profiles (compare independently so post-switch refreshes always apply)
             if (ap) {
                 try {
                     const obj = JSON.parse(ap);
                     const newId = obj.id ?? '';
+                    const nextFanId = obj.fan?.fanProfile ?? '';
+                    const nextKbId = this._resolveKeyboardProfileId(obj.selectedKeyboardProfile ?? '');
                     if (newId !== s.activeProfileId) {
                         s.activeProfileId = newId;
                         s.activeProfileName = obj.name ?? '';
-                        s.activeProfileFanId = obj.fan?.fanProfile ?? '';
-                        // Extract keyboard profile reference
-                        const kbRef = obj.selectedKeyboardProfile ?? '';
-                        s.activeKeyboardProfileId = this._resolveKeyboardProfileId(kbRef);
                         this._rebuildProfileButtons();
+                    }
+                    if (nextFanId !== s.activeProfileFanId) {
+                        s.activeProfileFanId = nextFanId;
                         this._rebuildFanProfileButtons();
+                    }
+                    if (nextKbId !== s.activeKeyboardProfileId) {
+                        s.activeKeyboardProfileId = nextKbId;
                         this._rebuildKeyboardProfileButtons();
                     }
                     const oldAutoControl = s.wcAutoControl;
@@ -1239,15 +1245,20 @@ class UccIndicator extends PanelMenu.Button {
             if (!parent) return;
 
             this._uccrcMonitor = parent.monitor_directory(
-                Gio.FileMonitorFlags.NONE, null);
+                Gio.FileMonitorFlags.WATCH_MOVES, null);
 
-            this._uccrcMonitorChangedId = this._uccrcMonitor.connect('changed', (_monitor, changedFile, _otherFile, eventType) => {
+            this._uccrcMonitorChangedId = this._uccrcMonitor.connect('changed', (_monitor, changedFile, otherFile, eventType) => {
                 if (this._destroyed) return;
-                // React to CREATED / CHANGED / CHANGES_DONE_HINT for uccrc
-                if (changedFile.get_basename() !== 'uccrc') return;
+                // React to CREATED / CHANGED / CHANGES_DONE_HINT / atomic rename for uccrc
+                const isTarget = changedFile?.get_basename() === 'uccrc' ||
+                    otherFile?.get_basename() === 'uccrc';
+                if (!isTarget) return;
                 if (eventType !== Gio.FileMonitorEvent.CHANGES_DONE_HINT &&
                     eventType !== Gio.FileMonitorEvent.CREATED &&
-                    eventType !== Gio.FileMonitorEvent.CHANGED) return;
+                    eventType !== Gio.FileMonitorEvent.CHANGED &&
+                    eventType !== Gio.FileMonitorEvent.RENAMED &&
+                    eventType !== Gio.FileMonitorEvent.MOVED_IN &&
+                    eventType !== Gio.FileMonitorEvent.MOVED) return;
 
                 // Debounce: delay reload slightly (some editors do delete + create)
                 if (this._uccrcReloadId) {

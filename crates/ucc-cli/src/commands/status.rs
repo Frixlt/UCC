@@ -19,6 +19,28 @@ pub async fn run_status(client: &CliClient, json_mode: bool) -> Result<(), i32> 
         client.get_charging_metrics(),
     );
 
+    if sys_info.is_none()
+        && power_state.is_none()
+        && active_profile.is_none()
+        && power_policy.is_none()
+        && cpu.temperature.is_none()
+        && cpu.frequency.is_none()
+        && cpu.power.is_none()
+        && cpu.fan_percent.is_none()
+        && gpu.temperature.is_none()
+        && gpu.frequency.is_none()
+        && gpu.power.is_none()
+        && igpu.temperature.is_none()
+        && hw.display_brightness.is_none()
+        && hw.webcam_enabled.is_none()
+        && hw.fn_lock.is_none()
+        && !wc.supported
+        && !ch.available
+    {
+        eprintln!("Error: Could not retrieve system status from uccd");
+        return Err(1);
+    }
+
     if json_mode {
         let mut root = json!({
             "connected": true,

@@ -180,7 +180,7 @@ PowerDevicesTab::PowerDevicesTab(UccdClient *client,QWidget *parent) : QWidget(p
     connect(m_client,&UccdClient::powerDeviceStatusChanged,this,&PowerDevicesTab::showStatus);
     connect(m_client,&UccdClient::connectionStatusChanged,this,[this](bool connected){
       if(connected) reloadAsync();
-      else {m_save->setEnabled(false);m_scan->setEnabled(false);m_wakeOnlyLidKbd->setEnabled(false);m_status->setText("Service unavailable");}
+      else {++m_generation;m_save->setEnabled(false);m_scan->setEnabled(false);m_wakeOnlyLidKbd->setEnabled(false);m_status->setText("Service unavailable");}
     });
   }
   reloadAsync();
@@ -196,8 +196,10 @@ void PowerDevicesTab::reloadAsync() {
     m_status->setText("Service unavailable");
     return;
   }
+  const auto gen=++m_generation;
   readUccdBatch(this,{QStringLiteral("GetPowerDeviceSettingsJSON"),QStringLiteral("GetPowerDeviceStatusJSON")},
-    [this](const QVariantMap &values){
+    [this,gen](const QVariantMap &values){
+      if(gen!=m_generation) return;
       const auto document=values.contains(QStringLiteral("GetPowerDeviceSettingsJSON"))
         ? QJsonDocument::fromJson(values.value(QStringLiteral("GetPowerDeviceSettingsJSON")).toString().toUtf8())
         : QJsonDocument();
@@ -208,7 +210,7 @@ void PowerDevicesTab::reloadAsync() {
 }
 
 void PowerDevicesTab::applySettingsDocument(const QJsonDocument &document) {
-  const bool available=document.isObject() && m_client!=nullptr;
+  const bool available=document.isObject() && m_client && m_client->isConnected();
   m_save->setEnabled(available && !readOnlyPreview);m_scan->setEnabled(available && !readOnlyPreview);
   m_wakeOnlyLidKbd->setEnabled(available && !readOnlyPreview);
   if(!available) {m_status->setText("Per-device controls require the updated UCC daemon.");return;}
@@ -315,8 +317,9 @@ void PowerDevicesTab::save() {
   m_scan->setEnabled(false);
   m_status->setText("Saving power policies...");
   m_client->setPowerDeviceSettingsJSONAsync(json,this,[this](bool ok,const QString &) {
-    m_save->setEnabled(!readOnlyPreview);
-    m_scan->setEnabled(!readOnlyPreview);
+    const bool canWrite=!readOnlyPreview && m_client && m_client->isConnected();
+    m_save->setEnabled(canWrite);
+    m_scan->setEnabled(canWrite);
     if(ok) {emit message("Power policies saved; applying to the current mode");reloadAsync();}
     else {emit message("Power policies could not be saved; check values and daemon logs");m_status->setText("Failed to save power policies");}
   });
@@ -328,8 +331,9 @@ void PowerDevicesTab::scan() {
   m_save->setEnabled(false);
   m_status->setText("Scanning hardware...");
   m_client->scanPowerDevicesAsync(this,[this](bool ok,const QString &) {
-    m_scan->setEnabled(!readOnlyPreview);
-    m_save->setEnabled(!readOnlyPreview);
+    const bool canWrite=!readOnlyPreview && m_client && m_client->isConnected();
+    m_scan->setEnabled(canWrite);
+    m_save->setEnabled(canWrite);
     if(ok) {emit message("Hardware scan complete; existing per-mode settings preserved");reloadAsync();}
     else {emit message("Hardware scan failed");m_status->setText("Hardware scan failed");}
   });

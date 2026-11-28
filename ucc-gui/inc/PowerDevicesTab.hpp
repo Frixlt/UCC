@@ -37,5 +37,6 @@ private:
   QLabel *m_status = nullptr;
   QLineEdit *m_search = nullptr;
   QPushButton *m_save = nullptr,*m_scan = nullptr;
+  quint64 m_generation = 0;
 };
 }
