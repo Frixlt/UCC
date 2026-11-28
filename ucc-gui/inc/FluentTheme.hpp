@@ -25,7 +25,9 @@ Mode mode();
 bool isDark();
 Colors colors();
 void setMode(Mode mode, bool persist = true);
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
 void updateSystemScheme(Qt::ColorScheme scheme);
+#endif
 QString modeLabel();
 QComboBox *createSelector(QWidget *parent = nullptr);
 void apply(QApplication &app);

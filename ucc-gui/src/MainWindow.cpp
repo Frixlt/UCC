@@ -467,6 +467,14 @@ void MainWindow::setupUI()
       cpuModel    = obj.value( "cpuModel" ).toString();
       dGpuModel   = obj.value( "dGpuModel" ).toString();
       iGpuModel   = obj.value( "iGpuModel" ).toString();
+      m_tccSupported = obj.value( "tccSupported" ).toBool( false );
+      const int minC = obj.value( "tccMinC" ).toInt( 80 );
+      const int maxC = obj.value( "tccMaxC" ).toInt( 95 );
+      if ( minC > 0 && maxC >= minC )
+      {
+        m_tccMinC = minC;
+        m_tccMaxC = maxC;
+      }
     }
   }
 
@@ -572,6 +580,39 @@ void MainWindow::setupUI()
   connect(m_muxReloadButton, &QPushButton::clicked, this, &MainWindow::refreshMuxState);
   connect(m_muxApplyButton, &QPushButton::clicked, this, &MainWindow::applyMuxBootMode);
   experimentalLayout->addWidget(m_experimentalOptionsCard);
+
+  m_modeButtonCard = FluentTheme::createCard();
+  m_modeButtonCard->setProperty("role", "experimentalOptionsCard");
+  m_modeButtonCard->setObjectName("modeButtonCard");
+  auto *modeButtonLayout = new QVBoxLayout(m_modeButtonCard);
+  modeButtonLayout->setContentsMargins(20, 18, 20, 18);
+  modeButtonLayout->setSpacing(12);
+  auto *modeBtnTitle = new QLabel("Mode Button (0x00B0)");
+  modeBtnTitle->setObjectName("cardTitle");
+  modeButtonLayout->addWidget(modeBtnTitle);
+  auto *modeBtnDesc = new QLabel(
+      "Remap the hardware Mode / Performance button (WMI event 0x00B0) to a custom action.");
+  modeBtnDesc->setObjectName("muted");
+  modeBtnDesc->setWordWrap(true);
+  modeButtonLayout->addWidget(modeBtnDesc);
+  auto *modeBtnForm = new QFormLayout();
+  modeBtnForm->setContentsMargins(0, 4, 0, 4);
+  modeBtnForm->setSpacing(10);
+  m_modeButtonActionCombo = new QComboBox();
+  m_modeButtonActionCombo->setObjectName("modeButtonActionCombo");
+  m_modeButtonActionCombo->addItem("Firmware default", QStringLiteral("firmware"));
+  m_modeButtonActionCombo->addItem("Cycle UCC profiles", QStringLiteral("cycle_profiles"));
+  m_modeButtonActionCombo->addItem("Toggle Custom Max", QStringLiteral("toggle_custom_max"));
+  m_modeButtonActionCombo->addItem("Emit F14", QStringLiteral("emit_key_f14"));
+  modeBtnForm->addRow("Button action", m_modeButtonActionCombo);
+  modeButtonLayout->addLayout(modeBtnForm);
+  m_modeButtonStatusLabel = new QLabel("Waiting for daemon…");
+  m_modeButtonStatusLabel->setObjectName("modeButtonStatusLabel");
+  m_modeButtonStatusLabel->setWordWrap(true);
+  modeButtonLayout->addWidget(m_modeButtonStatusLabel);
+  connect(m_modeButtonActionCombo, QOverload<int>::of(&QComboBox::activated),
+          this, &MainWindow::applyModeButtonAction);
+  experimentalLayout->addWidget(m_modeButtonCard);
   experimentalLayout->addStretch(1);
   updateExperimentalLockState();
   m_tabs->addTab(m_experimentalPage, "Experimental");
@@ -1173,6 +1214,34 @@ void MainWindow::setupProfilesPage()
   detailsLayout->addWidget( m_hwpDynamicBoostCheckBox, row, 1, Qt::AlignLeft );
   row++;
 
+  m_cpuMaxTempLabel = new QLabel( "Max CPU temperature (TCC)" );
+  m_cpuMaxTempRow = new QWidget();
+  m_cpuMaxTempRow->setObjectName( "cpuMaxTempRow" );
+  auto *tccLayout = new QHBoxLayout( m_cpuMaxTempRow );
+  tccLayout->setContentsMargins( 0, 0, 0, 0 );
+  m_cpuMaxTempCheckBox = new QCheckBox( "Limit" );
+  m_cpuMaxTempCheckBox->setObjectName( "cpuMaxTempCheckBox" );
+  m_cpuMaxTempCheckBox->setToolTip(
+    "Set a custom CPU thermal throttle target (TCC). Leave unchecked to keep the firmware default." );
+  m_cpuMaxTempSlider = new QSlider( Qt::Horizontal );
+  m_cpuMaxTempSlider->setObjectName( "cpuMaxTempSlider" );
+  m_cpuMaxTempSlider->setMinimum( m_tccMinC );
+  m_cpuMaxTempSlider->setMaximum( m_tccMaxC );
+  m_cpuMaxTempSlider->setValue( m_tccMaxC );
+  m_cpuMaxTempSlider->setEnabled( false );
+  m_cpuMaxTempValue = new QLabel( "Default" );
+  m_cpuMaxTempValue->setObjectName( "cpuMaxTempValue" );
+  m_cpuMaxTempValue->setMinimumWidth( 60 );
+  tccLayout->addWidget( m_cpuMaxTempCheckBox );
+  tccLayout->addWidget( m_cpuMaxTempSlider, 1 );
+  tccLayout->addWidget( m_cpuMaxTempValue );
+  FluentTheme::styleSliderRow( tccLayout, m_cpuMaxTempValue );
+  m_cpuMaxTempLabel->setVisible( m_tccSupported );
+  m_cpuMaxTempRow->setVisible( m_tccSupported );
+  detailsLayout->addWidget( m_cpuMaxTempLabel, row, 0 );
+  detailsLayout->addWidget( m_cpuMaxTempRow, row, 1 );
+  row++;
+
   // Add spacer
   detailsLayout->addItem( new QSpacerItem( 0, 10 ), row, 0, 1, 2 );
   row++;
@@ -1424,6 +1493,22 @@ void MainWindow::connectSignals()
     connect( m_hwpDynamicBoostCheckBox, &QCheckBox::toggled,
              this, [this]() { markChanged(); } );
 
+  if ( m_cpuMaxTempCheckBox && m_cpuMaxTempSlider )
+  {
+    connect( m_cpuMaxTempCheckBox, &QCheckBox::toggled,
+             this, [this]( bool checked ) {
+               const bool isCustom = m_profileManager && !m_currentLoadedProfile.isEmpty()
+                                     && m_profileManager->isCustomProfile( m_currentLoadedProfile );
+               m_cpuMaxTempSlider->setEnabled( isCustom && m_tccSupported && checked );
+               onCpuMaxTempChanged( m_cpuMaxTempSlider->value() );
+               markChanged();
+             } );
+    connect( m_cpuMaxTempSlider, &QSlider::valueChanged,
+             this, &MainWindow::onCpuMaxTempChanged );
+    connect( m_cpuMaxTempSlider, &QSlider::valueChanged,
+             this, [this]() { markChanged(); } );
+  }
+
   connect( m_minFrequencySlider, &QSlider::valueChanged,
            this, [this]() { markChanged(); } );
 
@@ -1645,6 +1730,7 @@ void MainWindow::onTabChanged( int index )
   if ( m_experimentalPage && m_tabs && m_tabs->widget( index ) == m_experimentalPage )
   {
     refreshMuxState();
+    refreshModeButtonAction();
     updateExperimentalLockState();
     if ( !m_experimentalRisksAccepted && !m_experimentalPromptOpen )
     {
@@ -1674,6 +1760,10 @@ void MainWindow::updateExperimentalLockState()
     m_muxApplyButton->setEnabled( m_experimentalRisksAccepted && m_muxAvailable && !readOnlyPreview );
   if ( m_muxReloadButton )
     m_muxReloadButton->setEnabled( m_experimentalRisksAccepted );
+  if ( m_modeButtonCard )
+    m_modeButtonCard->setEnabled( m_experimentalRisksAccepted );
+  if ( m_modeButtonActionCombo )
+    m_modeButtonActionCombo->setEnabled( m_experimentalRisksAccepted && !readOnlyPreview && !m_modeButtonBusy );
 }
 
 void MainWindow::promptExperimentalRisks()
@@ -1798,6 +1888,91 @@ void MainWindow::applyMuxBootMode()
         if ( m_muxStatusLabel )
           m_muxStatusLabel->setText( "Failed to write Display MUX boot mode via uwcc." );
       }
+    } );
+}
+
+void MainWindow::refreshModeButtonAction()
+{
+  if ( !m_UccdClient || !m_modeButtonActionCombo || !m_modeButtonStatusLabel )
+    return;
+  if ( !m_UccdClient->isConnected() )
+  {
+    m_modeButtonStatusLabel->setText( "Daemon is disconnected." );
+    return;
+  }
+  m_UccdClient->getModeButtonActionAsync( this,
+    [this]( const std::optional< std::string > &action, const QString &error ) {
+      if ( m_closing || !m_modeButtonActionCombo || !m_modeButtonStatusLabel )
+        return;
+      if ( !action )
+      {
+        m_modeButtonStatusLabel->setText(
+          error.isEmpty()
+            ? QStringLiteral( "Mode button action unavailable from daemon." )
+            : QStringLiteral( "Failed to read mode button action: %1" ).arg( error ) );
+        return;
+      }
+      const QString actStr = QString::fromStdString( *action ).trimmed();
+      const int idx = m_modeButtonActionCombo->findData( actStr );
+      if ( idx >= 0 )
+      {
+        m_lastModeButtonAction = actStr;
+        const QSignalBlocker blocked( m_modeButtonActionCombo );
+        m_modeButtonActionCombo->setCurrentIndex( idx );
+        m_modeButtonStatusLabel->setText(
+          QStringLiteral( "Current action: %1" ).arg( m_modeButtonActionCombo->itemText( idx ) ) );
+      }
+      else
+      {
+        m_modeButtonStatusLabel->setText(
+          QStringLiteral( "Unknown mode button action reported by daemon: %1" ).arg( actStr ) );
+      }
+    } );
+}
+
+void MainWindow::applyModeButtonAction()
+{
+  if ( !m_experimentalRisksAccepted || readOnlyPreview || !m_UccdClient || !m_modeButtonActionCombo || m_modeButtonBusy )
+    return;
+  const QString newAction = m_modeButtonActionCombo->currentData().toString();
+  if ( newAction.isEmpty() || newAction == m_lastModeButtonAction )
+    return;
+  const QString previousAction = m_lastModeButtonAction;
+  const QString labelText = m_modeButtonActionCombo->currentText();
+  m_modeButtonBusy = true;
+  updateExperimentalLockState();
+  if ( m_modeButtonStatusLabel )
+    m_modeButtonStatusLabel->setText( "Applying mode button action…" );
+
+  m_UccdClient->setModeButtonActionAsync( newAction.toStdString(), this,
+    [this, newAction, previousAction, labelText]( bool ok, const QString &error ) {
+      if ( m_closing )
+        return;
+      m_modeButtonBusy = false;
+      if ( ok )
+      {
+        m_lastModeButtonAction = newAction;
+        if ( m_modeButtonStatusLabel )
+          m_modeButtonStatusLabel->setText( QStringLiteral( "Current action: %1" ).arg( labelText ) );
+        statusBar()->showMessage( QStringLiteral( "Mode button action updated: %1" ).arg( labelText ), 4000 );
+      }
+      else
+      {
+        if ( m_modeButtonActionCombo )
+        {
+          const QSignalBlocker blocked( m_modeButtonActionCombo );
+          const int prevIdx = m_modeButtonActionCombo->findData( previousAction );
+          if ( prevIdx >= 0 )
+            m_modeButtonActionCombo->setCurrentIndex( prevIdx );
+        }
+        const QString msg = error.isEmpty()
+          ? QStringLiteral( "Failed to update mode button action (Polkit/D-Bus rejected)." )
+          : QStringLiteral( "Failed to update mode button action: %1" ).arg( error );
+        if ( m_modeButtonStatusLabel )
+          m_modeButtonStatusLabel->setText( msg );
+        statusBar()->showMessage( msg, 5000 );
+      }
+      updateExperimentalLockState();
     } );
 }
 
@@ -2180,6 +2355,16 @@ void MainWindow::onCtgpSliderChanged( int value )
   m_ctgpValueLabel->setText( QString::number( value ) + " W" );
 }
 
+void MainWindow::onCpuMaxTempChanged( int value )
+{
+  if ( !m_cpuMaxTempValue )
+    return;
+  if ( m_cpuMaxTempCheckBox && !m_cpuMaxTempCheckBox->isChecked() )
+    m_cpuMaxTempValue->setText( QStringLiteral( "Default" ) );
+  else
+    m_cpuMaxTempValue->setText( QString::number( value ) + QStringLiteral( " °C" ) );
+}
+
 void MainWindow::loadProfileDetails( const QString &profileId )
 {
   // Increment generation counter so stale async replies from earlier clicks are discarded
@@ -2452,6 +2637,26 @@ void MainWindow::loadProfileDetails( const QString &profileId )
 
     if ( m_hwpDynamicBoostCheckBox && m_hwpDynamicBoostSupported )
       m_hwpDynamicBoostCheckBox->setChecked( cpuObj["hwpDynamicBoost"].toBool( false ) );
+
+    if ( m_cpuMaxTempCheckBox && m_cpuMaxTempSlider )
+    {
+      const QSignalBlocker bCheck( m_cpuMaxTempCheckBox );
+      const QSignalBlocker bSlider( m_cpuMaxTempSlider );
+      m_cpuMaxTempSlider->setMinimum( m_tccMinC );
+      m_cpuMaxTempSlider->setMaximum( m_tccMaxC );
+      if ( cpuObj.contains( "maxTempC" ) && cpuObj.value( "maxTempC" ).isDouble() )
+      {
+        const int clamped = std::clamp( qRound( cpuObj.value( "maxTempC" ).toDouble() ), m_tccMinC, m_tccMaxC );
+        m_cpuMaxTempCheckBox->setChecked( true );
+        m_cpuMaxTempSlider->setValue( clamped );
+      }
+      else
+      {
+        m_cpuMaxTempCheckBox->setChecked( false );
+        m_cpuMaxTempSlider->setValue( m_tccMaxC );
+      }
+      onCpuMaxTempChanged( m_cpuMaxTempSlider->value() );
+    }
   }
   else
   {
@@ -2460,6 +2665,17 @@ void MainWindow::loadProfileDetails( const QString &profileId )
     m_minFrequencySlider->setMaximum( m_cpuMaxFreqKHz );
     m_maxFrequencySlider->setMinimum( m_cpuMinFreqKHz );
     m_maxFrequencySlider->setMaximum( m_cpuMaxFreqKHz );
+
+    if ( m_cpuMaxTempCheckBox && m_cpuMaxTempSlider )
+    {
+      const QSignalBlocker bCheck( m_cpuMaxTempCheckBox );
+      const QSignalBlocker bSlider( m_cpuMaxTempSlider );
+      m_cpuMaxTempSlider->setMinimum( m_tccMinC );
+      m_cpuMaxTempSlider->setMaximum( m_tccMaxC );
+      m_cpuMaxTempCheckBox->setChecked( false );
+      m_cpuMaxTempSlider->setValue( m_tccMaxC );
+      onCpuMaxTempChanged( m_cpuMaxTempSlider->value() );
+    }
   }
 
   // Load ODM Power Limits (TDP) settings (nested in odmPowerLimits object)
@@ -2739,6 +2955,9 @@ void MainWindow::updateProfileEditingWidgets( bool isCustom )
   if ( m_minFrequencySlider ) m_minFrequencySlider->setEnabled( isCustom );
   if ( m_maxFrequencySlider ) m_maxFrequencySlider->setEnabled( isCustom );
   if ( m_hwpDynamicBoostCheckBox ) m_hwpDynamicBoostCheckBox->setEnabled( isCustom );
+  if ( m_cpuMaxTempCheckBox ) m_cpuMaxTempCheckBox->setEnabled( isCustom && m_tccSupported );
+  if ( m_cpuMaxTempSlider )
+    m_cpuMaxTempSlider->setEnabled( isCustom && m_tccSupported && m_cpuMaxTempCheckBox && m_cpuMaxTempCheckBox->isChecked() );
 
   // Keyboard profile and per-profile lid lighting
   if ( m_profileKeyboardProfileCombo ) m_profileKeyboardProfileCombo->setEnabled( isCustom );
@@ -2796,6 +3015,54 @@ void MainWindow::applyHwpDynamicBoostSupported( bool supported )
     m_hwpDynamicBoostCheckBox->setVisible( supported );
 }
 
+void MainWindow::applyTccCapabilities( bool supported, int minC, int maxC )
+{
+  m_tccSupported = supported;
+  if ( minC > 0 && maxC >= minC )
+  {
+    m_tccMinC = minC;
+    m_tccMaxC = maxC;
+  }
+  else
+  {
+    m_tccMinC = 80;
+    m_tccMaxC = 95;
+  }
+  if ( m_cpuMaxTempLabel )
+    m_cpuMaxTempLabel->setVisible( m_tccSupported );
+  if ( m_cpuMaxTempRow )
+    m_cpuMaxTempRow->setVisible( m_tccSupported );
+  if ( m_cpuMaxTempCheckBox && m_cpuMaxTempSlider )
+  {
+    const QSignalBlocker bCheck( m_cpuMaxTempCheckBox );
+    const QSignalBlocker bSlider( m_cpuMaxTempSlider );
+    m_cpuMaxTempSlider->setMinimum( m_tccMinC );
+    m_cpuMaxTempSlider->setMaximum( m_tccMaxC );
+    if ( !m_currentLoadedProfile.isEmpty() && m_profileManager )
+    {
+      const QJsonObject cpuObj =
+        QJsonDocument::fromJson( m_profileManager->getProfileDetails( m_currentLoadedProfile ).toUtf8() )
+          .object().value( "cpu" ).toObject();
+      if ( cpuObj.contains( "maxTempC" ) && cpuObj.value( "maxTempC" ).isDouble() )
+      {
+        const int clamped = std::clamp( qRound( cpuObj.value( "maxTempC" ).toDouble() ), m_tccMinC, m_tccMaxC );
+        m_cpuMaxTempCheckBox->setChecked( true );
+        m_cpuMaxTempSlider->setValue( clamped );
+      }
+      else
+      {
+        m_cpuMaxTempCheckBox->setChecked( false );
+        m_cpuMaxTempSlider->setValue( m_tccMaxC );
+      }
+    }
+    const bool isCustom = m_profileManager && !m_currentLoadedProfile.isEmpty()
+                          && m_profileManager->isCustomProfile( m_currentLoadedProfile );
+    m_cpuMaxTempCheckBox->setEnabled( isCustom && m_tccSupported );
+    m_cpuMaxTempSlider->setEnabled( isCustom && m_tccSupported && m_cpuMaxTempCheckBox->isChecked() );
+    onCpuMaxTempChanged( m_cpuMaxTempSlider->value() );
+  }
+}
+
 void MainWindow::fetchStartupCapabilities()
 {
   m_cTGPAdjustmentSupported = false;
@@ -2806,6 +3073,7 @@ void MainWindow::fetchStartupCapabilities()
   {
     applyWaterCoolerSupported( false );
     applyHwpDynamicBoostSupported( false );
+    applyTccCapabilities( false, 80, 95 );
     updateCtgpVisibility();
     return;
   }
@@ -2821,8 +3089,11 @@ void MainWindow::fetchStartupCapabilities()
     QStringLiteral( "GetNVIDIAPowerCTRLMaxPowerLimit" ),
     QStringLiteral( "GetDisplayModesJSON" ),
     QStringLiteral( "GetCpuFrequencyLimitsJSON" ),
-    QStringLiteral( "GetPowerDeviceSettingsJSON" )
+    QStringLiteral( "GetPowerDeviceSettingsJSON" ),
+    QStringLiteral( "GetSystemInfoJSON" )
   };
+
+  refreshModeButtonAction();
 
   readUccdBatch( this, capabilityMethods, [this]( const QVariantMap &values ) {
     if ( m_closing )
@@ -2833,6 +3104,20 @@ void MainWindow::fetchStartupCapabilities()
 
     if ( values.contains( QStringLiteral( "GetHwpDynamicBoostSupported" ) ) )
       applyHwpDynamicBoostSupported( values.value( QStringLiteral( "GetHwpDynamicBoostSupported" ) ).toBool() );
+
+    if ( values.contains( QStringLiteral( "GetSystemInfoJSON" ) ) )
+    {
+      const QJsonDocument sysDoc = QJsonDocument::fromJson(
+        values.value( QStringLiteral( "GetSystemInfoJSON" ) ).toString().toUtf8() );
+      if ( sysDoc.isObject() )
+      {
+        const QJsonObject sysObj = sysDoc.object();
+        applyTccCapabilities(
+          sysObj.value( "tccSupported" ).toBool( false ),
+          sysObj.value( "tccMinC" ).toInt( 80 ),
+          sysObj.value( "tccMaxC" ).toInt( 95 ) );
+      }
+    }
 
     if ( values.contains( QStringLiteral( "GetCTGPAdjustmentSupported" ) ) )
       m_cTGPAdjustmentSupported = values.value( QStringLiteral( "GetCTGPAdjustmentSupported" ) ).toBool();
@@ -3120,6 +3405,19 @@ QString MainWindow::buildProfileJSON() const
   cpuObj["scalingMaxFrequency"]         = std::clamp( m_maxFrequencySlider->value(), cpuMinFreqKHz, cpuMaxFreqKHz );
   if ( m_hwpDynamicBoostCheckBox && m_hwpDynamicBoostSupported )
     cpuObj["hwpDynamicBoost"]           = m_hwpDynamicBoostCheckBox->isChecked();
+  if ( m_tccSupported && m_cpuMaxTempCheckBox && m_cpuMaxTempSlider )
+  {
+    if ( m_cpuMaxTempCheckBox->isChecked() )
+      cpuObj["maxTempC"] = std::clamp( m_cpuMaxTempSlider->value(), m_tccMinC, m_tccMaxC );
+  }
+  else if ( m_profileManager )
+  {
+    const QJsonObject existingCpu =
+      QJsonDocument::fromJson( m_profileManager->getProfileDetails( profileId ).toUtf8() )
+        .object().value( "cpu" ).toObject();
+    if ( existingCpu.contains( "maxTempC" ) && existingCpu.value( "maxTempC" ).isDouble() )
+      cpuObj["maxTempC"] = existingCpu.value( "maxTempC" );
+  }
   profileObj["cpu"] = cpuObj;
 
   // ODM Power Limits (TDP)

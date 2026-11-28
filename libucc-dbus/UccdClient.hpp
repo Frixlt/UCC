@@ -144,6 +144,13 @@ public:
     const std::string &mode,
     QObject *context,
     std::function< void( bool, const QString & ) > callback );
+  QDBusPendingCallWatcher *getModeButtonActionAsync(
+    QObject *context,
+    std::function< void( const std::optional< std::string > &, const QString & ) > callback );
+  QDBusPendingCallWatcher *setModeButtonActionAsync(
+    const std::string &action,
+    QObject *context,
+    std::function< void( bool, const QString & ) > callback );
   bool saveCustomProfile( const std::string &profileJSON );
   bool deleteCustomProfile( const std::string &profileId );
   std::optional< std::string > getFanProfile( const std::string &fanProfileId );

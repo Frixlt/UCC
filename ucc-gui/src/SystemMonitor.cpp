@@ -78,85 +78,144 @@ void SystemMonitor::updateMetrics()
     if (!self) return;
     m_metricsPending = false;
     if (!m_monitoringActive || generation != m_monitorGeneration || snapshot.isEmpty()) return;
-    const auto json = [&snapshot](const QString &method) {
-      return QJsonDocument::fromJson(snapshot.value(method).toString().toUtf8()).object();
-    };
-    const auto gpu = json("GetDGpuInfoValuesJSON");
-    const auto igpu = json("GetIGpuInfoValuesJSON");
-    const auto cpu = json("GetCpuPowerValuesJSON");
-    const auto numeric = [](const QJsonObject &object, const char *key) {
-      const auto value = object.value(QLatin1String(key));
-      return value.isDouble() ? value.toDouble() : -1.0;
-    };
-    const auto fallback = [](double first, double second) { return first >= 0 ? first : second; };
-    const auto formatted = [](double value, const QString &unit, int precision = 0) {
-      return value < 0 ? QString("--") : QString::number(value, 'f', precision) + unit;
-    };
-    const auto setText = [this](QString &field, const QString &value, auto changed) {
-      if (field != value) { field = value; (this->*changed)(); }
-    };
-    const auto setInt = [this](int &field, int value, auto changed) {
-      if (field != value) { field = value; (this->*changed)(); }
-    };
-    const auto cpuFan = snapshot.value("GetFanDataCPU");
-    const auto gpuFan1Data = snapshot.value("GetFanDataGPU1");
-    const auto gpuFan2Data = snapshot.value("GetFanDataGPU2");
-    const int gpu1 = fanValue(gpuFan1Data, "speed");
-    const int gpu2 = fanValue(gpuFan2Data, "speed");
-    const int gpuFan = gpu1 < 0 ? gpu2 : gpu2 < 0 ? gpu1 : (gpu1 + gpu2) / 2;
-    const int cpuRpmVal = fanValue(cpuFan, "realRpm");
-    const int gpu1Rpm = fanValue(gpuFan1Data, "realRpm");
-    const int gpu2Rpm = fanValue(gpuFan2Data, "realRpm");
-    const int gpuRpmVal = gpu1Rpm < 0 ? gpu2Rpm : gpu2Rpm < 0 ? gpu1Rpm : (gpu1Rpm + gpu2Rpm) / 2;
-    const int cpuTempVal = fanValue(cpuFan, "temp");
-    if (snapshot.contains("GetFanDataCPU") && (cpuTempVal >= 0 || m_cpuTemp == "--"))
-      setText(m_cpuTemp, formatted(cpuTempVal, "°C"), &SystemMonitor::cpuTempChanged);
-    setText(m_cpuFrequency, formatted(snapshot.value("GetCpuFrequencyMHz",-1).toInt()," MHz"), &SystemMonitor::cpuFrequencyChanged);
-    setText(m_cpuPower, formatted(numeric(cpu,"powerDraw")," W",1), &SystemMonitor::cpuPowerChanged);
-    setText(m_gpuTemp, formatted(numeric(gpu,"temp"),"°C"), &SystemMonitor::gpuTempChanged);
-    setText(m_gpuFrequency, formatted(fallback(numeric(gpu,"coreFrequency"),numeric(gpu,"coreFreq"))," MHz"), &SystemMonitor::gpuFrequencyChanged);
-    setText(m_gpuPower, formatted(numeric(gpu,"powerDraw")," W",1), &SystemMonitor::gpuPowerChanged);
-    setText(m_iGpuFrequency, formatted(numeric(igpu,"coreFrequency")," MHz"), &SystemMonitor::iGpuFrequencyChanged);
-    setText(m_iGpuPower, formatted(numeric(igpu,"powerDraw")," W",1), &SystemMonitor::iGpuPowerChanged);
-    setText(m_iGpuTemp, formatted(numeric(igpu,"temp"),"°C"), &SystemMonitor::iGpuTempChanged);
-    const int cpuSpeedVal = fanValue(cpuFan, "speed");
-    if (snapshot.contains("GetFanDataCPU") && (cpuSpeedVal >= 0 || m_fanSpeed == "--"))
-      setText(m_fanSpeed, formatted(cpuSpeedVal, " %"), &SystemMonitor::fanSpeedChanged);
-    if ((snapshot.contains("GetFanDataGPU1") || snapshot.contains("GetFanDataGPU2")) && (gpuFan >= 0 || m_gpuFanSpeed == "--"))
-      setText(m_gpuFanSpeed, formatted(gpuFan, " %"), &SystemMonitor::gpuFanSpeedChanged);
-    if (snapshot.contains("GetFanDataCPU"))
-      setInt(m_cpuFanRpm, cpuRpmVal, &SystemMonitor::cpuFanRpmChanged);
-    if (snapshot.contains("GetFanDataGPU1") || snapshot.contains("GetFanDataGPU2"))
-      setInt(m_gpuFanRpm, gpuRpmVal, &SystemMonitor::gpuFanRpmChanged);
-    setInt(m_dGpuComputeUtil, gpu.value("computeUtilPct").toInt(-1), &SystemMonitor::dGpuComputeUtilChanged);
-    setInt(m_dGpuMemoryUtil, gpu.value("memoryUtilPct").toInt(-1), &SystemMonitor::dGpuMemoryUtilChanged);
-    setInt(m_dGpuPstate, gpu.value("currentPstate").toInt(-1), &SystemMonitor::dGpuPstateChanged);
-    setInt(m_dGpuGrClockOffset, gpu.value("grClockOffsetMHz").toInt(-999), &SystemMonitor::dGpuGrClockOffsetChanged);
-    setInt(m_dGpuMemClockOffset, gpu.value("memClockOffsetMHz").toInt(-999), &SystemMonitor::dGpuMemClockOffsetChanged);
-    if (snapshot.contains("GetWaterCoolerFanSpeed")) {
-      const int wcSpeed = snapshot.value("GetWaterCoolerFanSpeed", -1).toInt();
-      if (wcSpeed >= 0 || m_waterCoolerFanSpeed == "--")
-        setText(m_waterCoolerFanSpeed, formatted(wcSpeed, " %"), &SystemMonitor::waterCoolerFanSpeedChanged);
-    }
-    if (snapshot.contains("GetWaterCoolerPumpLevel")) {
-      const int pump = snapshot.value("GetWaterCoolerPumpLevel", -1).toInt();
-      const QStringList levels = {"High", "Max", "Low", "Med", "Off"};
-      const QString lvl = levels.value(pump, "--");
-      if (lvl != "--" || m_waterCoolerPumpLevel == "--")
-        setText(m_waterCoolerPumpLevel, lvl, &SystemMonitor::waterCoolerPumpLevelChanged);
-    }
-    if (!m_brightnessPending && brightnessRevision == m_brightnessRevision && snapshot.contains("GetDisplayBrightness"))
-      setInt(m_displayBrightness, snapshot.value("GetDisplayBrightness").toInt(), &SystemMonitor::displayBrightnessChanged);
-    if (snapshot.contains("GetWebcamSWStatus")) {
-      const bool value = snapshot.value("GetWebcamSWStatus").toBool();
-      if (value != m_webcamEnabled) { m_webcamEnabled = value; emit webcamEnabledChanged(); }
-    }
-    if (snapshot.contains("GetFnLockStatus")) {
-      const bool value = snapshot.value("GetFnLockStatus").toBool();
-      if (value != m_fnLock) { m_fnLock = value; emit fnLockChanged(); }
-    }
-    emit metricsUpdated();
+    applyMonitoringSnapshot(snapshot, !m_brightnessPending && brightnessRevision == m_brightnessRevision);
   }, this);
+}
+
+void SystemMonitor::applyMonitoringSnapshot( const QVariantMap &snapshot, bool allowBrightnessUpdate )
+{
+  if ( snapshot.isEmpty() )
+    return;
+
+  const auto json = [&snapshot](const QString &method) {
+    return QJsonDocument::fromJson(snapshot.value(method).toString().toUtf8()).object();
+  };
+  const auto gpu = json("GetDGpuInfoValuesJSON");
+  const auto igpu = json("GetIGpuInfoValuesJSON");
+  const auto cpu = json("GetCpuPowerValuesJSON");
+  const auto numeric = [](const QJsonObject &object, const char *key) {
+    const auto value = object.value(QLatin1String(key));
+    return value.isDouble() ? value.toDouble() : -1.0;
+  };
+  const auto optionalPositiveInt = [](const QJsonObject &object, const char *key) -> int {
+    const auto value = object.value(QLatin1String(key));
+    if (!value.isDouble()) return -1;
+    const int iv = qRound(value.toDouble());
+    return iv > 0 ? iv : -1;
+  };
+  const auto optionalNonNegInt = [](const QJsonObject &object, const char *key) -> int {
+    const auto value = object.value(QLatin1String(key));
+    if (!value.isDouble()) return -1;
+    const int iv = qRound(value.toDouble());
+    return iv >= 0 ? iv : -1;
+  };
+  const auto parsePmscMode = [](const QJsonObject &object) -> QString {
+    const auto value = object.value(QStringLiteral("pmscMode"));
+    if (!value.isString()) return QString();
+    const QString mode = value.toString().trimmed().toLower();
+    if (mode == QLatin1String("office") || mode == QLatin1String("gaming") ||
+        mode == QLatin1String("turbo") || mode == QLatin1String("custom"))
+      return mode;
+    return QString();
+  };
+  const auto fallback = [](double first, double second) { return first >= 0 ? first : second; };
+  const auto formatted = [](double value, const QString &unit, int precision = 0) {
+    return value < 0 ? QString("--") : QString::number(value, 'f', precision) + unit;
+  };
+  const auto setText = [this](QString &field, const QString &value, auto changed) {
+    if (field != value) { field = value; (this->*changed)(); }
+  };
+  const auto setInt = [this](int &field, int value, auto changed) {
+    if (field != value) { field = value; (this->*changed)(); }
+  };
+  const auto cpuFan = snapshot.value("GetFanDataCPU");
+  const auto gpuFan1Data = snapshot.value("GetFanDataGPU1");
+  const auto gpuFan2Data = snapshot.value("GetFanDataGPU2");
+  const int gpu1 = fanValue(gpuFan1Data, "speed");
+  const int gpu2 = fanValue(gpuFan2Data, "speed");
+  const int gpuFan = gpu1 < 0 ? gpu2 : gpu2 < 0 ? gpu1 : (gpu1 + gpu2) / 2;
+  const int cpuRpmVal = fanValue(cpuFan, "realRpm");
+  const int gpu1Rpm = fanValue(gpuFan1Data, "realRpm");
+  const int gpu2Rpm = fanValue(gpuFan2Data, "realRpm");
+  const int gpuRpmVal = gpu1Rpm < 0 ? gpu2Rpm : gpu2Rpm < 0 ? gpu1Rpm : (gpu1Rpm + gpu2Rpm) / 2;
+  const int cpuTempVal = fanValue(cpuFan, "temp");
+  if (snapshot.contains("GetFanDataCPU") && (cpuTempVal >= 0 || m_cpuTemp == "--"))
+    setText(m_cpuTemp, formatted(cpuTempVal, "°C"), &SystemMonitor::cpuTempChanged);
+  setText(m_cpuFrequency, formatted(snapshot.value("GetCpuFrequencyMHz",-1).toInt()," MHz"), &SystemMonitor::cpuFrequencyChanged);
+  setText(m_cpuPower, formatted(numeric(cpu,"powerDraw")," W",1), &SystemMonitor::cpuPowerChanged);
+  setText(m_gpuTemp, formatted(numeric(gpu,"temp"),"°C"), &SystemMonitor::gpuTempChanged);
+  setText(m_gpuFrequency, formatted(fallback(numeric(gpu,"coreFrequency"),numeric(gpu,"coreFreq"))," MHz"), &SystemMonitor::gpuFrequencyChanged);
+  setText(m_gpuPower, formatted(numeric(gpu,"powerDraw")," W",1), &SystemMonitor::gpuPowerChanged);
+  setText(m_iGpuFrequency, formatted(numeric(igpu,"coreFrequency")," MHz"), &SystemMonitor::iGpuFrequencyChanged);
+  setText(m_iGpuPower, formatted(numeric(igpu,"powerDraw")," W",1), &SystemMonitor::iGpuPowerChanged);
+  setText(m_iGpuTemp, formatted(numeric(igpu,"temp"),"°C"), &SystemMonitor::iGpuTempChanged);
+  const int cpuSpeedVal = fanValue(cpuFan, "speed");
+  if (snapshot.contains("GetFanDataCPU") && (cpuSpeedVal >= 0 || m_fanSpeed == "--"))
+    setText(m_fanSpeed, formatted(cpuSpeedVal, " %"), &SystemMonitor::fanSpeedChanged);
+  if ((snapshot.contains("GetFanDataGPU1") || snapshot.contains("GetFanDataGPU2")) && (gpuFan >= 0 || m_gpuFanSpeed == "--"))
+    setText(m_gpuFanSpeed, formatted(gpuFan, " %"), &SystemMonitor::gpuFanSpeedChanged);
+  if (snapshot.contains("GetFanDataCPU"))
+    setInt(m_cpuFanRpm, cpuRpmVal, &SystemMonitor::cpuFanRpmChanged);
+  if (snapshot.contains("GetFanDataGPU1") || snapshot.contains("GetFanDataGPU2"))
+    setInt(m_gpuFanRpm, gpuRpmVal, &SystemMonitor::gpuFanRpmChanged);
+  setInt(m_dGpuComputeUtil, gpu.value("computeUtilPct").toInt(-1), &SystemMonitor::dGpuComputeUtilChanged);
+  setInt(m_dGpuMemoryUtil, gpu.value("memoryUtilPct").toInt(-1), &SystemMonitor::dGpuMemoryUtilChanged);
+  setInt(m_dGpuPstate, gpu.value("currentPstate").toInt(-1), &SystemMonitor::dGpuPstateChanged);
+  setInt(m_dGpuGrClockOffset, gpu.value("grClockOffsetMHz").toInt(-999), &SystemMonitor::dGpuGrClockOffsetChanged);
+  setInt(m_dGpuMemClockOffset, gpu.value("memClockOffsetMHz").toInt(-999), &SystemMonitor::dGpuMemClockOffsetChanged);
+
+  // Live EC CPU power limits / TCC / PMSC mode (optional fields in GetCpuPowerValuesJSON)
+  if (snapshot.contains("GetCpuPowerValuesJSON")) {
+    const int newPl1W = optionalPositiveInt(cpu, "pl1W");
+    const int newPl2W = optionalPositiveInt(cpu, "pl2W");
+    const int newPl4W = optionalPositiveInt(cpu, "pl4W");
+    const int newTccLimitC = optionalPositiveInt(cpu, "tccLimitC");
+    const QString newPmscMode = parsePmscMode(cpu);
+    if (newPl1W != m_cpuPl1W || newPl2W != m_cpuPl2W || newPl4W != m_cpuPl4W ||
+        newTccLimitC != m_cpuTccLimitC || newPmscMode != m_cpuPmscMode) {
+      m_cpuPl1W = newPl1W;
+      m_cpuPl2W = newPl2W;
+      m_cpuPl4W = newPl4W;
+      m_cpuTccLimitC = newTccLimitC;
+      m_cpuPmscMode = newPmscMode;
+      emit cpuLimitsChanged();
+    }
+  }
+
+  // Live EC dGPU cTGP / Dynamic Boost (optional fields in GetDGpuInfoValuesJSON)
+  if (snapshot.contains("GetDGpuInfoValuesJSON")) {
+    const int newCtgpW = optionalPositiveInt(gpu, "ctgpW");
+    const int newDynamicBoostW = optionalNonNegInt(gpu, "dynamicBoostW");
+    if (newCtgpW != m_dGpuCtgpW || newDynamicBoostW != m_dGpuDynamicBoostW) {
+      m_dGpuCtgpW = newCtgpW;
+      m_dGpuDynamicBoostW = newDynamicBoostW;
+      emit dGpuLimitsChanged();
+    }
+  }
+
+  if (snapshot.contains("GetWaterCoolerFanSpeed")) {
+    const int wcSpeed = snapshot.value("GetWaterCoolerFanSpeed", -1).toInt();
+    if (wcSpeed >= 0 || m_waterCoolerFanSpeed == "--")
+      setText(m_waterCoolerFanSpeed, formatted(wcSpeed, " %"), &SystemMonitor::waterCoolerFanSpeedChanged);
+  }
+  if (snapshot.contains("GetWaterCoolerPumpLevel")) {
+    const int pump = snapshot.value("GetWaterCoolerPumpLevel", -1).toInt();
+    const QStringList levels = {"High", "Max", "Low", "Med", "Off"};
+    const QString lvl = levels.value(pump, "--");
+    if (lvl != "--" || m_waterCoolerPumpLevel == "--")
+      setText(m_waterCoolerPumpLevel, lvl, &SystemMonitor::waterCoolerPumpLevelChanged);
+  }
+  if (allowBrightnessUpdate && snapshot.contains("GetDisplayBrightness"))
+    setInt(m_displayBrightness, snapshot.value("GetDisplayBrightness").toInt(), &SystemMonitor::displayBrightnessChanged);
+  if (snapshot.contains("GetWebcamSWStatus")) {
+    const bool value = snapshot.value("GetWebcamSWStatus").toBool();
+    if (value != m_webcamEnabled) { m_webcamEnabled = value; emit webcamEnabledChanged(); }
+  }
+  if (snapshot.contains("GetFnLockStatus")) {
+    const bool value = snapshot.value("GetFnLockStatus").toBool();
+    if (value != m_fnLock) { m_fnLock = value; emit fnLockChanged(); }
+  }
+  emit metricsUpdated();
 }
 
 void SystemMonitor::setDisplayBrightness( int brightness )

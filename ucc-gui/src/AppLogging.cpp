@@ -9,7 +9,11 @@
 #include <QLoggingCategory>
 #include <QSettings>
 #include <QStandardPaths>
+#if __has_include(<QtLogging>)
 #include <QtLogging>
+#else
+#include <QtGlobal>
+#endif
 #include <cstdio>
 #include <mutex>
 

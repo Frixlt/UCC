@@ -842,6 +842,75 @@ QDBusPendingCallWatcher *UccdClient::setManualPowerModeAsync(
     std::move( callback ) );
 }
 
+QDBusPendingCallWatcher *UccdClient::getModeButtonActionAsync(
+  QObject *context,
+  std::function< void( const std::optional< std::string > &, const QString & ) > callback )
+{
+  const QString method = QStringLiteral( "GetModeButtonAction" );
+  if ( !mayDispatchUccdMethod( method ) )
+  {
+    if ( callback )
+      callback( std::nullopt, QStringLiteral( "Blocked in read-only preview mode" ) );
+    return nullptr;
+  }
+  if ( !isConnected() )
+  {
+    connectToDaemon();
+  }
+  if ( !isConnected() || !m_interface )
+  {
+    if ( callback )
+      callback( std::nullopt, QStringLiteral( "UCC daemon is unavailable" ) );
+    return nullptr;
+  }
+
+  auto message = QDBusMessage::createMethodCall(
+    m_interface->service(),
+    QLatin1String( DBUS_PATH ),
+    QLatin1String( DBUS_INTERFACE ),
+    method );
+  message.setAutoStartService( false );
+
+  QDBusPendingCall pending = QDBusConnection::systemBus().asyncCall( message, methodTimeoutMs( method ) );
+  QObject *owner = context ? context : this;
+  auto *watcher = new QDBusPendingCallWatcher( pending, owner );
+  QObject::connect(
+    watcher,
+    &QDBusPendingCallWatcher::finished,
+    owner,
+    [watcher, cb = std::move( callback )]( QDBusPendingCallWatcher *finished ) {
+      const QDBusMessage reply = finished->reply();
+      if ( finished == watcher )
+        watcher->deleteLater();
+      if ( !cb )
+        return;
+      if ( reply.type() == QDBusMessage::ErrorMessage )
+      {
+        cb( std::nullopt, reply.errorMessage() );
+        return;
+      }
+      if ( reply.arguments().isEmpty() )
+      {
+        cb( std::nullopt, QStringLiteral( "Empty reply from GetModeButtonAction" ) );
+        return;
+      }
+      cb( reply.arguments().front().toString().toStdString(), QString() );
+    } );
+  return watcher;
+}
+
+QDBusPendingCallWatcher *UccdClient::setModeButtonActionAsync(
+  const std::string &action,
+  QObject *context,
+  std::function< void( bool, const QString & ) > callback )
+{
+  return callBoolAsync(
+    QStringLiteral( "SetModeButtonAction" ),
+    { QString::fromStdString( action ) },
+    context,
+    std::move( callback ) );
+}
+
 bool UccdClient::saveCustomProfile( [[maybe_unused]] [[maybe_unused]] const std::string &profileJSON )
 {
   return callMethod< bool >( "SaveCustomProfile", QString::fromStdString( profileJSON ) ).value_or( false );

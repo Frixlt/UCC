@@ -11,7 +11,9 @@
 namespace ucc::FluentTheme {
 namespace {
 Mode currentMode=Mode::Auto;
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
 Qt::ColorScheme systemScheme=Qt::ColorScheme::Unknown;
+#endif
 bool initialized=false;
 void applyPalette(QApplication &app);
 class FluentSelector : public QComboBox {
@@ -151,7 +153,13 @@ QIcon icon(const QString &name, const QColor &stroke) {
 }
 ThemeEvents *events() { static auto *value=new ThemeEvents(qApp);return value; }
 Mode mode() { return currentMode; }
-bool isDark() { return currentMode==Mode::Dark || (currentMode==Mode::Auto && systemScheme==Qt::ColorScheme::Dark); }
+bool isDark() {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
+  return currentMode==Mode::Dark || (currentMode==Mode::Auto && systemScheme==Qt::ColorScheme::Dark);
+#else
+  return currentMode==Mode::Dark;
+#endif
+}
 Colors colors() {
   if(isDark()) return {QColor("#191C23"),QColor("#242831"),QColor("#2D323D"),QColor("#F1F3F7"),QColor("#B0BACB"),QColor("#424B5C"),QColor("#75BAFF"),QColor("#191C23"),QColor("#333A47"),QColor("#283E59"),QColor("#252A34"),QColor("#8792A4"),QColor("#78D99B"),QColor("#F2C66D")};
   return {QColor("#F7F8FC"),QColor("#FFFFFF"),QColor("#F4F6FA"),QColor("#20232B"),QColor("#687487"),QColor("#E1E5ED"),QColor("#0067C0"),QColor("#FFFFFF"),QColor("#F2F5FA"),QColor("#DEE9FB"),QColor("#F5F6F8"),QColor("#9299A6"),QColor("#16813D"),QColor("#8D6000")};
@@ -166,20 +174,26 @@ void setMode(Mode value,bool persist) {
   applyPalette(*qApp);
   emit events()->changed();
 }
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
 void updateSystemScheme(Qt::ColorScheme value) {
   systemScheme=value;
   if(currentMode==Mode::Auto){applyPalette(*qApp);emit events()->changed();}
 }
+#endif
 void apply(QApplication &app) {
   if(!initialized) {
     initialized=true;
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
     systemScheme=app.styleHints()->colorScheme();
+#endif
     if(!readOnlyPreview) {
       const int saved=QSettings("UniwillControlCenter","appearance").value("themeMode",static_cast<int>(Mode::Auto)).toInt();
       if(saved>=0 && saved<=2) currentMode=static_cast<Mode>(saved);
     }
     app.setStyle(QStyleFactory::create("Fusion"));
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
     QObject::connect(app.styleHints(),&QStyleHints::colorSchemeChanged,&app,[](Qt::ColorScheme scheme){updateSystemScheme(scheme);});
+#endif
     QFont font=app.font();font.setPointSize(10);app.setFont(font);
   }
   applyPalette(app);
