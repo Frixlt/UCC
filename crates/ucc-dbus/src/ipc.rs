@@ -364,12 +364,20 @@ pub fn profile_requires_manage_hardware(profile_json: &str) -> bool {
             _ => true,
         });
 
+    let has_dynamic_boost = val.get("nvidiaDynamicBoostW").is_some_and(|v| !v.is_null());
+    let has_tcc_limit = val
+        .get("cpu")
+        .and_then(|c| c.get("maxTempC"))
+        .is_some_and(|v| !v.is_null());
+
     has_custom_tdp
         || disables_fan_control
         || has_top_charging
         || has_nested_charging
         || has_custom_ctgp
         || has_manual_pump_voltage
+        || has_dynamic_boost
+        || has_tcc_limit
 }
 
 /// Validates `fan.manualPumpVoltage` on a parsed JSON profile object.
@@ -383,8 +391,13 @@ fn validate_raw_profile_pump_voltage(val: &Value) -> Result<(), String> {
     let Some(code_i64) = raw.as_i64() else {
         return Err("invalid fan.manualPumpVoltage; valid manual codes are 0, 2, 3, 4".to_string());
     };
-    if code_i64 < 0 {
+    if code_i64 == -1 {
         return Ok(());
+    }
+    if code_i64 < -1 {
+        return Err(format!(
+            "invalid pump voltage code {code_i64}; expected -1 sentinel or valid manual code (0, 2, 3, 4)"
+        ));
     }
     let Ok(code) = i32::try_from(code_i64) else {
         return Err(format!(
@@ -637,12 +650,6 @@ pub fn dispatch_json_rpc_with_identity(
     }
 
     dispatch_inner(backend, req, caller)
-}
-
-#[cfg(test)]
-#[allow(dead_code)]
-pub(crate) fn dispatch_json_rpc(backend: &dyn UccdBackend, req: &IpcRequest) -> IpcResponse {
-    dispatch_json_rpc_authorized(backend, req, true)
 }
 
 fn dispatch_inner(

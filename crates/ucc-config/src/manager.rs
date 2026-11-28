@@ -270,26 +270,25 @@ impl ConfigManager {
             }
         }
         if let Some(ref ct) = settings.charge_type {
-            if !ct.trim().is_empty() && ucc_core::ChargeType::parse(ct).is_none() {
+            if !ct.is_empty() && ucc_core::ChargeType::parse(ct).is_none() {
                 return Err(ConfigError::Validation(format!(
                     "Invalid global chargeType: {ct:?}"
                 )));
             }
         }
         if let Some(ref backend) = settings.platform_backend {
-            if !matches!(backend.as_str(), "auto" | "uwcc" | "tuxedo_io") {
+            if !matches!(
+                backend.trim().to_ascii_lowercase().as_str(),
+                "auto" | "uwcc" | "tuxedo_io" | "tuxedo-io" | "tuxedoio"
+            ) {
                 return Err(ConfigError::Validation(format!(
                     "Invalid platformBackend: {backend:?} (expected one of: auto, uwcc, tuxedo_io)"
                 )));
             }
         }
-        if !matches!(
-            settings.experimental.mode_button_0x00b0_action.as_str(),
-            "firmware" | "cycle_profiles" | "toggle_custom_max" | "emit_key_f14"
-        ) {
+        if let Err(err) = settings.experimental.validate() {
             return Err(ConfigError::Validation(format!(
-                "Invalid experimental.modeButton0x00b0Action: {:?} (expected one of: firmware, cycle_profiles, toggle_custom_max, emit_key_f14)",
-                settings.experimental.mode_button_0x00b0_action
+                "Invalid experimental settings: {err}"
             )));
         }
         for (state_key, profile_id) in &settings.state_map {

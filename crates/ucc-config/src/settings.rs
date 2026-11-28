@@ -299,7 +299,11 @@ impl<'de> serde::Deserialize<'de> for UccSettings {
                         }
                         "ycbcr420Workaround" => ycbcr420_workaround = map.next_value()?,
                         "platformBackend" => platform_backend = map.next_value()?,
-                        "experimental" => experimental = map.next_value()?,
+                        "experimental" => {
+                            experimental = map
+                                .next_value::<Option<ExperimentalSettings>>()?
+                                .unwrap_or_default()
+                        }
                         _ => {
                             let v: serde_json::Value = map.next_value()?;
                             extra.insert(key.into_owned(), v);

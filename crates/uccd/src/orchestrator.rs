@@ -1109,8 +1109,15 @@ impl DaemonRuntime {
             .name("uccd-shutdown".to_string())
             .spawn(move || {
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    backend.wait_in_flight_hw_ops();
-                    backend.shutdown();
+                    if !backend.wait_in_flight_hw_ops_until(join_deadline) {
+                        backend.mark_shutdown_wait_expired();
+                        warn!(
+                            "Timed out draining in-flight hardware operations; forcing EC handoff"
+                        );
+                        backend.emergency_ec_handoff();
+                    } else {
+                        backend.shutdown();
+                    }
                     for (name, handle) in os_workers {
                         join_thread_with_deadline(name, handle, join_deadline);
                     }
@@ -1136,10 +1143,11 @@ impl DaemonRuntime {
                 }
             }
             Err(err) => {
+                warn!("Failed to spawn detached shutdown thread ({err}); executing minimal synchronous EC handoff");
+                backend_timeout.emergency_ec_handoff();
                 let _ = spawn_err_tx.send(ShutdownOutcome::Failed(format!(
                     "failed to spawn shutdown thread: {err}"
                 )));
-                warn!("Failed to spawn detached shutdown thread ({err}); skipping blocking hardware teardown past deadline");
             }
         }
     }

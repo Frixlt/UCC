@@ -626,7 +626,6 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
                     drop(conn);
                     continue;
                 };
-                connections_served.fetch_add(1, Ordering::Relaxed);
                 let req_counter = &requests_served;
                 let rej_counter = &rejected_frames;
                 let spawn_res = std::thread::Builder::new()
@@ -634,20 +633,34 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
                     .spawn_scoped(scope, move || {
                         let _permit = permit;
                         let mut conn = conn;
-                        match self.serve_connection(&mut conn) {
-                            Ok((reqs, rejected)) => {
+                        let outcome =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                self.serve_connection(&mut conn)
+                            }));
+                        match outcome {
+                            Ok(Ok((reqs, rejected))) => {
                                 req_counter.fetch_add(reqs, Ordering::Relaxed);
                                 rej_counter.fetch_add(rejected, Ordering::Relaxed);
                             }
-                            Err(err) => {
+                            Ok(Err(err)) => {
                                 tracing::warn!(
                                     "Named Pipe client session terminated with error: {err}"
                                 );
                             }
+                            Err(_) => {
+                                tracing::error!(
+                                    "Named Pipe worker thread panicked while serving client session"
+                                );
+                            }
                         }
                     });
-                if let Err(err) = spawn_res {
-                    tracing::error!("Failed to spawn Named Pipe worker thread: {err}");
+                match spawn_res {
+                    Ok(_) => {
+                        connections_served.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(err) => {
+                        tracing::error!("Failed to spawn Named Pipe worker thread: {err}");
+                    }
                 }
             }
         });
@@ -902,10 +915,11 @@ mod win32 {
     fn pipe_client_principal(handle: *mut c_void, role: &str) -> String {
         let mut pid: u32 = 0;
         // SAFETY: `handle` is an active connected named pipe handle and `pid` is valid.
+        let conn_id = next_fallback_conn_id();
         if unsafe { GetNamedPipeClientProcessId(handle, &mut pid) } != 0 && pid != 0 {
-            format!("{role}:pid:{pid}")
+            format!("{role}:pid:{pid}:conn:{conn_id}")
         } else {
-            format!("{role}:conn:{}", next_fallback_conn_id())
+            format!("{role}:conn:{conn_id}")
         }
     }
 

@@ -28,9 +28,10 @@ impl Default for TemperatureFilter {
 impl TemperatureFilter {
     pub const DEFAULT_ALPHA_RISING: f64 = 0.5;
     pub const DEFAULT_ALPHA_FALLING: f64 = 0.15;
+    pub const MIN_ALPHA: f64 = 1e-4;
 
     const fn sanitize_alpha(alpha: f64, fallback: f64) -> f64 {
-        if alpha > 0.0 && alpha <= 1.0 {
+        if alpha >= Self::MIN_ALPHA && alpha <= 1.0 {
             alpha
         } else if alpha > 1.0 && alpha != f64::INFINITY {
             1.0
@@ -52,12 +53,12 @@ impl TemperatureFilter {
 
     /// Checked constructor that rejects non-finite or out-of-range `(0.0..=1.0]` alphas.
     pub fn try_new(alpha_rising: f64, alpha_falling: f64) -> Result<Self, ValidationError> {
-        if !alpha_rising.is_finite() || alpha_rising <= 0.0 || alpha_rising > 1.0 {
+        if !alpha_rising.is_finite() || alpha_rising < Self::MIN_ALPHA || alpha_rising > 1.0 {
             return Err(ValidationError::Custom(format!(
                 "alpha_rising {alpha_rising} must be finite and within (0.0..=1.0]"
             )));
         }
-        if !alpha_falling.is_finite() || alpha_falling <= 0.0 || alpha_falling > 1.0 {
+        if !alpha_falling.is_finite() || alpha_falling < Self::MIN_ALPHA || alpha_falling > 1.0 {
             return Err(ValidationError::Custom(format!(
                 "alpha_falling {alpha_falling} must be finite and within (0.0..=1.0]"
             )));

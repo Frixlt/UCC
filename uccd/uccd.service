@@ -20,6 +20,7 @@ RestartSec=5s
 TimeoutStopSec=10s
 RuntimeDirectory=ucc
 RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
 User=root
 StandardOutput=journal
 StandardError=journal

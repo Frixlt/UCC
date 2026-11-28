@@ -11,7 +11,7 @@ use ucc_core::{ProfileState, UccProfile};
 pub const DEFAULT_SETTINGS_FILE: &str = "/etc/ucc/settings";
 
 /// Maximum size in bytes (16 MiB) allowed when reading legacy settings or backup files.
-const MAX_LEGACY_SETTINGS_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_LEGACY_SETTINGS_BYTES: u64 = crate::persistence::MAX_CONFIG_FILE_BYTES as u64;
 
 use crate::error::ConfigError;
 use crate::persistence::append_suffix;

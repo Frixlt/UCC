@@ -71,6 +71,7 @@ impl LiveUccdBackend {
         if ucc_config::is_read_only_preview() || self.write_aborted_by_shutdown() {
             return false;
         }
+        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
         let prev_action = self.get_mode_button_action_impl();
         let enable_override = trimmed != "firmware";
         if !self.is_vendor_unsupported() && self.platform.is_available() {
@@ -456,13 +457,15 @@ impl UccdBackend for LiveUccdBackend {
             return false;
         };
         if profile_name.trim().is_empty() {
+            if ucc_config::is_read_only_preview() || self.write_aborted_by_shutdown() {
+                return false;
+            }
             {
                 let _guard = self.lock_mutex(&self.hw_reconcile_lock);
                 *self.write_rw(&self.temp_profile_name) = None;
                 *self.lock_mutex(&self.last_applied_profile_state) = None;
             }
-            self.reconcile_power_state(true);
-            return true;
+            return self.reconcile_power_state_checked(true);
         }
         for _ in 0..3 {
             let found = {
@@ -481,9 +484,9 @@ impl UccdBackend for LiveUccdBackend {
                 Some(&prof),
                 TempProfileOp::Set(prof.id.clone()),
             ) {
-                ApplyOutcome::Committed | ApplyOutcome::SupersededReconciled => return true,
+                ApplyOutcome::Committed => return true,
+                ApplyOutcome::SupersededReconciled | ApplyOutcome::Failed => return false,
                 ApplyOutcome::StaleRevision => continue,
-                ApplyOutcome::Failed => return false,
             }
         }
         false
@@ -1424,5 +1427,9 @@ impl UccdBackend for LiveUccdBackend {
 
     fn set_mode_button_action(&self, action: String) -> bool {
         self.set_mode_button_action_impl(&action)
+    }
+
+    fn on_client_disconnected(&self, sender: &str) {
+        self.on_dbus_client_disconnected(sender);
     }
 }

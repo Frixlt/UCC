@@ -414,6 +414,14 @@ impl<'a> LegacyProfileDtoRef<'a> {
             Some(v) => Some(convert_u32_to_i32_checked("scalingMaxFrequency", v)?),
             None => profile.cpu.max_freq_sentinel,
         };
+        if let Some(cores) = profile.cpu.enabled_cores.as_deref() {
+            for &core_id in cores {
+                convert_u32_to_i32_checked("enabledCores", core_id)?;
+            }
+        }
+        for &tdp in &profile.odm_power_limits {
+            convert_u32_to_i32_checked("odmPowerLimits", tdp)?;
+        }
 
         let cpu = LegacyCpuDtoRef {
             online_cores,
@@ -938,6 +946,8 @@ pub struct LegacySettingsDto {
     pub charge_start_threshold: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub charge_end_threshold: Option<i32>,
+    #[serde(default)]
+    pub experimental: crate::ExperimentalSettings,
 }
 
 fn default_auto() -> String {

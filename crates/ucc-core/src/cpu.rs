@@ -150,12 +150,14 @@ pub mod cpu_sentinel_serde {
     {
         let opt = Option::<i128>::deserialize(deserializer)?;
         match opt {
-            Some(v) if v <= 0 => Ok(None),
+            None | Some(0) | Some(-1) => Ok(None),
+            Some(v) if v < -1 => Err(serde::de::Error::custom(format!(
+                "invalid CPU sentinel value {v} (expected 0, -1, or positive integer)"
+            ))),
             Some(v) if v <= u32::MAX as i128 => Ok(Some(v as u32)),
             Some(_) => Err(serde::de::Error::custom(
                 "CPU numeric value exceeds u32::MAX",
             )),
-            None => Ok(None),
         }
     }
 
@@ -243,10 +245,9 @@ struct ProfileCpuWireRef<'a> {
 fn split_freq_value(raw: Option<i64>) -> Result<(Option<u32>, Option<i32>), &'static str> {
     match raw {
         None | Some(0) => Ok((None, None)),
-        Some(v) if v < 0 => {
-            let sentinel = i32::try_from(v).map_err(|_| "CPU frequency sentinel out of range")?;
-            Ok((None, Some(sentinel)))
-        }
+        Some(-1) => Ok((None, Some(-1))),
+        Some(-2) => Ok((None, Some(-2))),
+        Some(v) if v < 0 => Err("CPU frequency sentinel must be -1 or -2"),
         Some(v) => {
             let khz = u32::try_from(v).map_err(|_| "CPU frequency exceeds u32::MAX")?;
             Ok((Some(khz), None))
@@ -319,6 +320,18 @@ impl ProfileCpu {
 
     pub fn validate(&self, tdp_values: &[u32]) -> Result<(), ValidationError> {
         self.to_limits(tdp_values).validate()?;
+        for (field, sentinel) in [
+            ("scalingMinFrequency", self.min_freq_sentinel),
+            ("scalingMaxFrequency", self.max_freq_sentinel),
+        ] {
+            if let Some(s) = sentinel {
+                if !matches!(s, -1 | -2) {
+                    return Err(ValidationError::Custom(format!(
+                        "{field} sentinel {s} is invalid (must be -1 or -2)"
+                    )));
+                }
+            }
+        }
         validate_cpu_policy_token("governor", &self.governor)?;
         validate_cpu_policy_token(
             "energy_performance_preference",

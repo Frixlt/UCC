@@ -530,3 +530,60 @@ async fn p0_dbus_read_rpc_does_not_block_tokio_executor() {
     assert!(entered.load(Ordering::SeqCst));
     assert_eq!(res.unwrap(), r#"{"slow":true}"#);
 }
+
+#[test]
+fn r3_profile_dynamic_boost_and_tcc_require_manage_hardware() {
+    struct MinimalBackend;
+    impl UccdBackend for MinimalBackend {}
+    let backend = MinimalBackend;
+    let db_profile = serde_json::json!({
+        "id": "p-db",
+        "name": "Dynamic Boost",
+        "nvidiaDynamicBoostW": 15
+    })
+    .to_string();
+    let req_db = ucc_dbus::IpcRequest {
+        id: 901,
+        method: "ApplyProfile".to_string(),
+        params: serde_json::json!({ "profileJson": db_profile }),
+    };
+    assert!(
+        !ucc_dbus::dispatch_json_rpc_authorized(&backend, &req_db, false).ok,
+        "nvidiaDynamicBoostW must require ManageHardware (privileged caller)"
+    );
+    assert!(
+        ucc_dbus::dispatch_json_rpc_authorized(&backend, &req_db, true).ok,
+        "nvidiaDynamicBoostW should succeed for privileged caller"
+    );
+
+    let tcc_profile = serde_json::json!({
+        "id": "p-tcc",
+        "name": "TCC Limit",
+        "cpu": { "maxTempC": 85 }
+    })
+    .to_string();
+    let req_tcc = ucc_dbus::IpcRequest {
+        id: 902,
+        method: "ApplyProfile".to_string(),
+        params: serde_json::json!({ "profileJson": tcc_profile }),
+    };
+    assert!(
+        !ucc_dbus::dispatch_json_rpc_authorized(&backend, &req_tcc, false).ok,
+        "cpu.maxTempC must require ManageHardware (privileged caller)"
+    );
+    assert!(
+        ucc_dbus::dispatch_json_rpc_authorized(&backend, &req_tcc, true).ok,
+        "cpu.maxTempC should succeed for privileged caller"
+    );
+
+    let bad_pump_profile = serde_json::json!({
+        "id": "p-bad-pump",
+        "name": "Bad Pump",
+        "fan": { "manualPumpVoltage": -2 }
+    })
+    .to_string();
+    assert!(
+        ucc_dbus::validate_profile_json(&bad_pump_profile).is_err(),
+        "manualPumpVoltage -2 must be rejected on IPC/D-Bus boundary"
+    );
+}

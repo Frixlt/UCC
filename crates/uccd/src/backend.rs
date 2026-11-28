@@ -1135,6 +1135,28 @@ impl LiveUccdBackend {
         }
     }
 
+    /// Waits for in-flight hardware operations until `deadline`, returning `true` if all
+    /// operations drained cleanly before the deadline.
+    pub fn wait_in_flight_hw_ops_until(&self, deadline: Instant) -> bool {
+        let (lock, cvar) = &*self.in_flight_ops_wait;
+        let mut count = self.lock_mutex(lock);
+        while *count > 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let (guard, timeout_res) = cvar
+                .wait_timeout(count, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            count = guard;
+            if timeout_res.timed_out() && *count > 0 {
+                return false;
+            }
+        }
+        true
+    }
+
     pub(super) fn capture_initial_tdp_defaults(&self) {
         if !self.platform.is_available() || self.capabilities.tdp_channels == 0 {
             return;
@@ -1434,7 +1456,10 @@ impl LiveUccdBackend {
                     "Failed to disable EC mode-enable (0x0741 BIT(0)) before suspend: {err}"
                 );
             }
-            if let Err(err) = self.platform.set_fans_auto() {
+            if let Err(err) = self
+                .lock_mutex(&self.fan_controller)
+                .restore_auto(self.platform.as_ref())
+            {
                 tracing::warn!(
                     "Failed to restore fans to firmware auto control before suspend: {err}"
                 );
@@ -1470,18 +1495,33 @@ impl LiveUccdBackend {
         &self.lid_controller
     }
 
+    /// Minimal non-blocking EC handoff fallback when the shutdown worker thread cannot be spawned.
+    pub fn emergency_ec_handoff(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        self.fan_control_enabled.store(false, Ordering::SeqCst);
+        if ucc_config::is_read_only_preview() || self.is_vendor_unsupported() {
+            return;
+        }
+        if let Err(err) = self.platform.set_mode_enable(false) {
+            tracing::warn!("Fallback EC set_mode_enable(false) failed: {err}");
+        }
+        if let Err(err) = self.platform.set_fans_auto() {
+            tracing::warn!("Fallback EC set_fans_auto() failed: {err}");
+        }
+    }
+
     /// Bounded hardware cleanup on shutdown (`M8.3`).
     pub fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
         self.fan_control_enabled.store(false, Ordering::SeqCst);
-        if let Some(handle) = self.take_nvml_init_handle() {
-            join_thread_with_deadline(
-                "uccd-nvml-init",
-                handle,
-                Instant::now() + std::time::Duration::from_millis(500),
-            );
-        }
         if ucc_config::is_read_only_preview() || self.is_vendor_unsupported() {
+            if let Some(handle) = self.take_nvml_init_handle() {
+                join_thread_with_deadline(
+                    "uccd-nvml-init",
+                    handle,
+                    Instant::now() + std::time::Duration::from_millis(500),
+                );
+            }
             return;
         }
         if !self.shutdown_wait_expired.load(Ordering::SeqCst) {

@@ -139,11 +139,21 @@ mod manual_pump_voltage_serde {
     where
         D: Deserializer<'de>,
     {
-        let opt: Option<i32> = Option::deserialize(deserializer)?;
-        Ok(match opt {
-            Some(v) if v >= 0 => Some(v),
-            _ => None, // -1 sentinel or None
-        })
+        let opt: Option<i64> = Option::deserialize(deserializer)?;
+        match opt {
+            None | Some(-1) => Ok(None),
+            Some(v) => {
+                let code = i32::try_from(v).map_err(|_| {
+                    serde::de::Error::custom(format!("manualPumpVoltage {v} out of range"))
+                })?;
+                super::PumpVoltage::from_discrete_code(code).map_err(|_| {
+                    serde::de::Error::custom(format!(
+                        "manualPumpVoltage must be -1 or a valid discrete voltage code (0, 2, 3, 4), got {v}"
+                    ))
+                })?;
+                Ok(Some(code))
+            }
+        }
     }
 }
 

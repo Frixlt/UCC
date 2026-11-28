@@ -3408,7 +3408,7 @@ macro_rules! impl_uccd_methods {
                         "Polkit authorization denied".into(),
                     ));
                 }
-                self.offload_result(OffloadLane::Read, move |b| {
+                self.offload_result(OffloadLane::Misc, move |b| {
                     b.set_monitor_history_horizon(seconds)
                 })
                 .await?;

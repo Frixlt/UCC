@@ -383,3 +383,42 @@ fn regression_dto_no_silent_clamp_and_maps_new_fields_and_try_from() {
         "from_profile must not wrap u32::MAX to -1"
     );
 }
+
+#[test]
+fn r1_regressions_strict_sentinels_subnormal_alpha_and_dto_overflow() {
+    // manualPumpVoltage: only -1 is sentinel; -2, 1 (V12), 99 must fail deserialization
+    let neg2 = r#"{"id":"p","name":"P","fan":{"manualPumpVoltage":-2}}"#;
+    assert!(serde_json::from_str::<UccProfile>(neg2).is_err());
+    let v12 = r#"{"id":"p","name":"P","fan":{"manualPumpVoltage":1}}"#;
+    assert!(serde_json::from_str::<UccProfile>(v12).is_err());
+    let bad99 = r#"{"id":"p","name":"P","fan":{"manualPumpVoltage":99}}"#;
+    assert!(serde_json::from_str::<UccProfile>(bad99).is_err());
+    let sentinel = r#"{"id":"p","name":"P","fan":{"manualPumpVoltage":-1}}"#;
+    let parsed_sentinel: UccProfile = serde_json::from_str(sentinel).unwrap();
+    assert_eq!(parsed_sentinel.fan.manual_pump_voltage, None);
+
+    // onlineCores: -5 must fail deserialization
+    let bad_cores = r#"{"id":"p","name":"P","cpu":{"onlineCores":-5}}"#;
+    assert!(serde_json::from_str::<UccProfile>(bad_cores).is_err());
+
+    // scalingMinFrequency: arbitrary sentinel -3 must fail deserialization
+    let bad_freq_sentinel = r#"{"id":"p","name":"P","cpu":{"scalingMinFrequency":-3}}"#;
+    assert!(serde_json::from_str::<UccProfile>(bad_freq_sentinel).is_err());
+
+    // TemperatureFilter: subnormal alpha and -0.0 must not freeze filter
+    assert!(TemperatureFilter::try_new(f64::MIN_POSITIVE, 0.15).is_err());
+    let mut tf_sub = TemperatureFilter::new(f64::MIN_POSITIVE, -0.0);
+    assert!(tf_sub.alpha_rising() >= TemperatureFilter::MIN_ALPHA);
+    assert!(tf_sub.alpha_falling() >= TemperatureFilter::MIN_ALPHA);
+    tf_sub.add_value(40);
+    tf_sub.add_value(95);
+    assert!(tf_sub.filtered_value() > 40);
+
+    // LegacyProfileDto::to_json must reject enabled_cores / odm_power_limits > i32::MAX
+    let mut prof = UccProfile::new("p", "P");
+    prof.odm_power_limits = vec![u32::MAX];
+    assert!(LegacyProfileDto::to_json(&prof).is_err());
+    let mut prof2 = UccProfile::new("p", "P");
+    prof2.cpu.enabled_cores = Some(vec![u32::MAX]);
+    assert!(LegacyProfileDto::to_json(&prof2).is_err());
+}

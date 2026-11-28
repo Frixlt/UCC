@@ -64,14 +64,7 @@ pub(crate) fn is_root_euid() -> bool {
 pub(crate) fn clamp_file_mode(existing_mode: Option<u32>, is_root: bool) -> u32 {
     let max_mask: u32 = if is_root { 0o644 } else { 0o600 };
     match existing_mode {
-        Some(m) => {
-            let masked = m & max_mask;
-            if masked == 0 {
-                max_mask
-            } else {
-                masked
-            }
-        }
+        Some(m) => (m & max_mask) | 0o600,
         None => max_mask,
     }
 }
@@ -239,6 +232,12 @@ mod unix_io {
                         display_path.display()
                     )));
                 }
+                if !is_regular_mode(mode) {
+                    return Err(ConfigError::PermissionDenied(format!(
+                        "Refusing to operate on non-regular file {}",
+                        display_path.display()
+                    )));
+                }
                 Ok(Some(mode))
             }
             Err(Errno::ENOENT) => Ok(None),
@@ -259,7 +258,7 @@ mod unix_io {
         let raw_fd = match openat(
             Some(dir_fd),
             name,
-            OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK,
             Mode::empty(),
         ) {
             Ok(fd) => RawFdGuard(fd),
@@ -277,6 +276,16 @@ mod unix_io {
                 ));
             }
         };
+
+        let st = nix::sys::stat::fstat(raw_fd.0).map_err(|err| {
+            map_errno(err, &format!("Failed to fstat {}", display_path.display()))
+        })?;
+        if !is_regular_mode(st.st_mode) {
+            return Err(ConfigError::PermissionDenied(format!(
+                "Refusing to read non-regular file {}",
+                display_path.display()
+            )));
+        }
 
         let mut buf = Vec::new();
         let mut chunk = [0_u8; 8192];
@@ -848,18 +857,27 @@ pub fn cleanup_temp_files(dir: impl AsRef<Path>) -> Result<usize, std::io::Error
         use nix::fcntl::AtFlags;
         use nix::sys::stat::fstatat;
         use nix::unistd::{unlinkat, UnlinkatFlags};
+        use std::ffi::OsStr;
         use std::os::fd::AsRawFd;
+        use std::os::unix::ffi::OsStrExt;
 
-        let dir_handle = match unix_io::open_dir_nofollow(dir) {
+        let mut dir_handle = match unix_io::open_dir_nofollow(dir) {
             Ok(d) => d,
             Err(_) => return Ok(0),
         };
         let dir_fd = dir_handle.as_raw_fd();
 
         let mut count = 0;
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
-            let name = entry.file_name();
+        let mut candidates: Vec<OsString> = Vec::new();
+        for entry in dir_handle.iter() {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let name_bytes = entry.file_name().to_bytes();
+            if name_bytes == b"." || name_bytes == b".." {
+                continue;
+            }
+            let name = OsStr::from_bytes(name_bytes);
             let name_str = name.to_string_lossy();
             if !(name_str.starts_with('.')
                 && (name_str.contains(".tmp.") || name_str.contains(".tmp_restore.")))
@@ -871,6 +889,9 @@ pub fn cleanup_temp_files(dir: impl AsRef<Path>) -> Result<usize, std::io::Error
                     continue;
                 }
             }
+            candidates.push(name.to_os_string());
+        }
+        for name in candidates {
             // Never follow symlinks and never remove non-regular entries.
             match fstatat(Some(dir_fd), name.as_os_str(), AtFlags::AT_SYMLINK_NOFOLLOW) {
                 Ok(st) if unix_io::is_regular_mode(st.st_mode) => {

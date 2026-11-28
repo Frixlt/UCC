@@ -1396,7 +1396,9 @@ impl LiveUccdBackend {
                         readback = ?readback,
                         "Profile apply failed: pre-ODM TDP write or readback mismatch"
                     );
-                    let _ = self.rollback_tx(undo, Some(start_epoch));
+                    if !self.rollback_tx(undo, Some(start_epoch)) {
+                        warn!(profile_id = %profile.id, "Profile transaction rollback reported incomplete restoration");
+                    }
                     return ApplyOutcome::Failed;
                 }
             }
@@ -1438,7 +1440,9 @@ impl LiveUccdBackend {
                         "Profile apply failed: ODM profile write mismatch (no prior ODM)"
                     );
                     undo.wrote_odm = true;
-                    let _ = self.rollback_tx(undo, Some(start_epoch));
+                    if !self.rollback_tx(undo, Some(start_epoch)) {
+                        warn!(profile_id = %profile.id, "Profile transaction rollback reported incomplete restoration");
+                    }
                     return ApplyOutcome::Failed;
                 }
 
@@ -1477,7 +1481,9 @@ impl LiveUccdBackend {
                             readback = ?readback,
                             "Profile apply failed: post-ODM TDP write or readback mismatch"
                         );
-                        let _ = self.rollback_tx(undo, Some(start_epoch));
+                        if !self.rollback_tx(undo, Some(start_epoch)) {
+                            warn!(profile_id = %profile.id, "Profile transaction rollback reported incomplete restoration");
+                        }
                         return ApplyOutcome::Failed;
                     }
                 }
@@ -1519,7 +1525,9 @@ impl LiveUccdBackend {
                         code,
                         "Profile apply failed: ODM profile write or readback mismatch"
                     );
-                    let _ = self.rollback_tx(undo, Some(start_epoch));
+                    if !self.rollback_tx(undo, Some(start_epoch)) {
+                        warn!(profile_id = %profile.id, "Profile transaction rollback reported incomplete restoration");
+                    }
                     return ApplyOutcome::Failed;
                 }
             }
@@ -1563,7 +1571,9 @@ impl LiveUccdBackend {
                             readback = ?readback,
                             "Profile apply failed: TDP write or readback mismatch"
                         );
-                        let _ = self.rollback_tx(undo, Some(start_epoch));
+                        if !self.rollback_tx(undo, Some(start_epoch)) {
+                            warn!(profile_id = %profile.id, "Profile transaction rollback reported incomplete restoration");
+                        }
                         return ApplyOutcome::Failed;
                     }
                 }
@@ -1629,7 +1639,9 @@ impl LiveUccdBackend {
                             error = %err,
                             "Profile apply failed: set_tcc_offset error"
                         );
-                        let _ = self.rollback_tx(undo, Some(start_epoch));
+                        if !self.rollback_tx(undo, Some(start_epoch)) {
+                            warn!(profile_id = %profile.id, "Profile transaction rollback reported incomplete restoration");
+                        }
                         return ApplyOutcome::Failed;
                     }
                 }
@@ -1654,7 +1666,9 @@ impl LiveUccdBackend {
                     brightness = profile.display.brightness,
                     "Profile apply failed: display brightness write failed"
                 );
-                let _ = self.rollback_tx(undo, Some(start_epoch));
+                if !self.rollback_tx(undo, Some(start_epoch)) {
+                    warn!(profile_id = %profile.id, "Profile transaction rollback reported incomplete restoration");
+                }
                 return ApplyOutcome::Failed;
             }
             undo.wrote_brightness = true;
@@ -1672,7 +1686,9 @@ impl LiveUccdBackend {
                     status = profile.webcam.status,
                     "Profile apply failed: webcam switch write failed"
                 );
-                let _ = self.rollback_tx(undo, Some(start_epoch));
+                if !self.rollback_tx(undo, Some(start_epoch)) {
+                    warn!(profile_id = %profile.id, "Profile transaction rollback reported incomplete restoration");
+                }
                 return ApplyOutcome::Failed;
             }
             undo.wrote_webcam = true;
@@ -1694,7 +1710,9 @@ impl LiveUccdBackend {
                     profile_id = %profile.id,
                     "Profile apply failed: charging settings write failed"
                 );
-                let _ = self.rollback_tx(undo, Some(start_epoch));
+                if !self.rollback_tx(undo, Some(start_epoch)) {
+                    warn!(profile_id = %profile.id, "Profile transaction rollback reported incomplete restoration");
+                }
                 return ApplyOutcome::Failed;
             }
         }
@@ -1734,17 +1752,19 @@ impl LiveUccdBackend {
                         offset,
                         "Profile apply failed: cTGP baseline unavailable"
                     );
-                    let _ = self.rollback_tx(undo, Some(start_epoch));
+                    if !self.rollback_tx(undo, Some(start_epoch)) {
+                        warn!(profile_id = %profile.id, "Profile transaction rollback reported incomplete restoration");
+                    }
                     return ApplyOutcome::Failed;
                 };
                 self.record_in_flight_ctgp_baseline(tx_id, base);
                 if self.set_nvidia_power_offset_internal(offset) {
                     undo.wrote_ctgp = true;
                 } else {
+                    undo.wrote_ctgp = undo.prev_ctgp.is_some();
                     if self.shutting_down.load(Ordering::SeqCst) {
                         return self.abort_apply_on_shutdown(undo);
                     }
-                    undo.wrote_ctgp = undo.prev_ctgp.is_some();
                     if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
                         return self.reconcile_to_latest_committed(undo);
                     }
@@ -1753,7 +1773,9 @@ impl LiveUccdBackend {
                         offset,
                         "Profile apply failed: cTGP offset write failed"
                     );
-                    let _ = self.rollback_tx(undo, Some(start_epoch));
+                    if !self.rollback_tx(undo, Some(start_epoch)) {
+                        warn!(profile_id = %profile.id, "Profile transaction rollback reported incomplete restoration");
+                    }
                     return ApplyOutcome::Failed;
                 }
             }
@@ -1800,7 +1822,9 @@ impl LiveUccdBackend {
                             error = %err,
                             "Profile apply failed: NVIDIA Dynamic Boost write failed"
                         );
-                        let _ = self.rollback_tx(undo, Some(start_epoch));
+                        if !self.rollback_tx(undo, Some(start_epoch)) {
+                            warn!(profile_id = %profile.id, "Profile transaction rollback reported incomplete restoration");
+                        }
                         return ApplyOutcome::Failed;
                     }
                 }
@@ -1829,7 +1853,9 @@ impl LiveUccdBackend {
                         "Profile apply failed: keyboard backlight hardware write error"
                     );
                     undo.wrote_kb = undo.prev_kb.is_some();
-                    let _ = self.rollback_tx(undo, Some(start_epoch));
+                    if !self.rollback_tx(undo, Some(start_epoch)) {
+                        warn!(profile_id = %profile.id, "Profile transaction rollback reported incomplete restoration");
+                    }
                     return ApplyOutcome::Failed;
                 }
             }
@@ -2190,10 +2216,6 @@ impl LiveUccdBackend {
 
         let mut applied_profile_now = false;
         if profile_pending {
-            if state_changed && !force_apply {
-                let _guard = self.lock_mutex(&self.hw_reconcile_lock);
-                *self.write_rw(&self.temp_profile_name) = None;
-            }
             let temp_op = if state_changed || force_apply {
                 TempProfileOp::Clear
             } else {

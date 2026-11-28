@@ -704,7 +704,9 @@ impl LiveUccdBackend {
 
     /// Runs one synchronous fan control tick and records fan snapshots + auto WC target updates.
     pub fn tick_fans_once(&self) -> FanTickSnapshot {
-        if self.shutting_down.load(Ordering::SeqCst) {
+        if self.shutting_down.load(Ordering::SeqCst)
+            || self.cooler_suspending.load(Ordering::SeqCst)
+        {
             return self
                 .read_rw(&self.latest_fans)
                 .clone()
@@ -1437,7 +1439,9 @@ async fn sync_wc_power_and_targets(backend: &Arc<LiveUccdBackend>, replay_target
 async fn sync_wc_pwup_blocking(backend: &Arc<LiveUccdBackend>, enabled: bool) {
     let b = Arc::clone(backend);
     if let Err(err) = tokio::task::spawn_blocking(move || {
-        b.sync_water_cooler_pwup(enabled);
+        if let Some(_guard) = b.enter_worker_hw_op() {
+            b.sync_water_cooler_pwup(enabled);
+        }
     })
     .await
     {
