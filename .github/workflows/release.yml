@@ -69,8 +69,7 @@ jobs:
 
       - name: Verify uwcc-rs kernel formatting, no_std tests & packaging syntax
         run: |
-          rustfmt --edition 2021 --check < kernel/uwcc-rs/src/uwcc_rs.rs
-          rustfmt --edition 2021 --check kernel/uwcc-rs/src/ring_buffer.rs
+          rustfmt --edition 2021 --check kernel/uwcc-rs/src/uwcc_rs.rs
           rustc --edition 2021 --test kernel/uwcc-rs/src/ring_buffer.rs -o /tmp/uwcc_ring_buffer_test
           /tmp/uwcc_ring_buffer_test
           rustc --edition 2021 --test kernel/uwcc-rs/src/validation.rs -o /tmp/uwcc_validation_test

@@ -927,11 +927,12 @@ dependencies = [
 name = "ucc-config"
 version = "0.0.1"
 dependencies = [
- "libc",
+ "nix",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror",
+ "tracing",
  "ucc-core",
 ]
 
@@ -999,7 +1000,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
- "tracing",
  "ucc-core",
  "ucc-hardware",
 ]

@@ -347,8 +347,13 @@ private slots:
     QVERIFY(client.setWaterCoolerPumpVoltage(4));
     QCOMPARE(client.getWaterCoolerPumpLevel(), std::optional<int>(4));
 
-    QVERIFY(client.saveCustomKeyboardProfile(
+    // Unknown-key schema payloads are rejected by uccd strict validation.
+    QVERIFY(!client.saveCustomKeyboardProfile(
         "interop-kbd", "Interop KBD", R"({"color":"#123456"})"));
+    QVERIFY(client.saveCustomKeyboardProfile(
+        "interop-kbd",
+        "Interop KBD",
+        R"({"states":[{"mode":0,"brightness":128,"red":18,"green":52,"blue":86}]})"));
     const auto kbdRaw = client.getCustomKeyboardProfiles();
     QVERIFY(kbdRaw.has_value());
     const QJsonDocument kbdDoc = QJsonDocument::fromJson(QByteArray::fromStdString(*kbdRaw));

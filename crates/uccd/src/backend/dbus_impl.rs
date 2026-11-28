@@ -25,9 +25,11 @@ const VALID_MODE_BUTTON_ACTIONS: &[&str] = &[
 ];
 
 impl LiveUccdBackend {
-    /// Maps platform performance profile code to CONTRACT.md §2.3 `pmscMode` label.
-    /// CONTRACT.md §2.1: prefer `self.platform.read_pmsc_mode()` once PlatformBackend v1.0 merges.
+    /// Maps platform performance profile to CONTRACT.md §2.3 `pmscMode` label.
     pub(super) fn read_pmsc_mode_label(&self) -> Option<&'static str> {
+        if let Ok(mode) = self.platform.read_pmsc_mode() {
+            return Some(mode);
+        }
         let code = self.platform.read_perf_profile().ok()?;
         match self.capabilities.device.vendor {
             DeviceVendor::Uniwill => match code {

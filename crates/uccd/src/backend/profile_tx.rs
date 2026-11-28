@@ -448,26 +448,21 @@ impl LiveUccdBackend {
     }
 
     /// Reads current NVIDIA Dynamic Boost wattage via platform backend when supported.
-    /// CONTRACT.md §2.1: pending `PlatformBackend::read_dynamic_boost_watts` merge from Agent 1.
     pub(super) fn read_platform_dynamic_boost(&self) -> Result<u8, PlatformError> {
-        // CONTRACT.md §2.1
-        Err(PlatformError::Unsupported(
-            "Dynamic Boost pending PlatformBackend v1.0 merge",
-        ))
+        let watts = self.platform.read_dynamic_boost_watts()?;
+        u8::try_from(watts).map_err(|_| {
+            PlatformError::InvalidArgument("NVIDIA Dynamic Boost wattage out of range")
+        })
     }
 
     /// Applies NVIDIA Dynamic Boost wattage (`0..=25` W) via platform backend when supported.
-    /// CONTRACT.md §2.1: pending `PlatformBackend::set_dynamic_boost_watts` merge from Agent 1.
     pub(super) fn apply_platform_dynamic_boost(&self, watts: u8) -> Result<(), PlatformError> {
         if watts > 25 {
             return Err(PlatformError::InvalidArgument(
                 "NVIDIA Dynamic Boost must be 0..=25 W",
             ));
         }
-        // CONTRACT.md §2.1
-        Err(PlatformError::Unsupported(
-            "Dynamic Boost pending PlatformBackend v1.0 merge",
-        ))
+        self.platform.set_dynamic_boost_watts(i32::from(watts))
     }
 
     pub(super) fn restore_device_writes(

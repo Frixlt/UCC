@@ -159,11 +159,7 @@ jobs:
           static_assert(sizeof(uwcc_mux_state) == 8);
           EOF
       - name: Check kernel Rust formatting
-        run: |
-          # Check uwcc_rs.rs via stdin so stable rustfmt does not recurse into mod validation
-          # until Agent 1 formats kernel/uwcc-rs/src/validation.rs.
-          rustfmt --edition 2021 --check < kernel/uwcc-rs/src/uwcc_rs.rs
-          rustfmt --edition 2021 --check kernel/uwcc-rs/src/ring_buffer.rs
+        run: rustfmt --edition 2021 --check kernel/uwcc-rs/src/uwcc_rs.rs
       - name: Run kernel no_std Rust unit tests (ring_buffer & validation)
         run: |
           rustc --edition 2021 --test kernel/uwcc-rs/src/ring_buffer.rs -o /tmp/uwcc_ring_buffer_test
