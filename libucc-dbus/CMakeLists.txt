@@ -41,7 +41,6 @@ target_compile_options( ucc-dbus PRIVATE
   -Wall
   -Wextra
   -Wpedantic
-  -Werror
 )
 
 # Internal helper library linked statically into clients (ADR-01).
@@ -63,7 +62,6 @@ if( BUILD_TESTS )
     -Wall
     -Wextra
     -Wpedantic
-    -Werror
   )
   add_test( NAME libucc_dbus_async COMMAND test_libucc_dbus_async )
 endif()

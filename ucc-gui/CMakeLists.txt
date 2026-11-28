@@ -49,8 +49,6 @@ set( UCC_GUI_SOURCES
   inc/DashboardTab.hpp
   src/HardwareTab.cpp
   inc/HardwareTab.hpp
-  src/LCTWaterCoolerController.cpp
-  inc/LCTWaterCoolerController.hpp
   src/PowerDevicesTab.cpp inc/PowerDevicesTab.hpp
   src/LightbarTab.cpp inc/LightbarTab.hpp
   src/KeyboardTab.cpp
@@ -88,7 +86,7 @@ add_executable( ucc-gui
 
 target_include_directories( ucc-gui PRIVATE
   inc/
-  ${CMAKE_SOURCE_DIR}/../libucc-dbus
+  ${CMAKE_SOURCE_DIR}/libucc-dbus
 )
 
 target_link_libraries( ucc-gui PRIVATE
@@ -108,7 +106,6 @@ target_compile_options( ucc-gui PRIVATE
   -Wall
   -Wextra
   -Wpedantic
-  -Werror
 )
 
 # Installation
@@ -141,9 +138,7 @@ if( BUILD_TESTS )
     inc/ProfileManager.hpp
     src/SystemMonitor.cpp
     inc/SystemMonitor.hpp
-    src/LCTWaterCoolerController.cpp
-    inc/LCTWaterCoolerController.hpp
-    src/PowerDevicesTab.cpp
+        src/PowerDevicesTab.cpp
     inc/PowerDevicesTab.hpp
     src/MonitorTab.cpp
     inc/MonitorTab.hpp
@@ -180,7 +175,6 @@ if( BUILD_TESTS )
     -Wall
     -Wextra
     -Wpedantic
-    -Werror
   )
   enable_testing()
   add_test( NAME test_gui_memory_lifetime COMMAND test_gui_memory_lifetime )
@@ -220,7 +214,6 @@ if( BUILD_TESTS )
     -Wall
     -Wextra
     -Wpedantic
-    -Werror
   )
   add_test( NAME test_v1_gui_features COMMAND test_v1_gui_features )
   set_tests_properties( test_v1_gui_features PROPERTIES

@@ -24,7 +24,6 @@
 #include "FanControlTab.hpp"
 #include "FluentTheme.hpp"
 #include "KeyboardVisualizerWidget.hpp"
-#include "LCTWaterCoolerController.hpp"
 #include "MonitorTab.hpp"
 #include "NotificationCenter.hpp"
 #include "PowerDevicesTab.hpp"
@@ -49,11 +48,7 @@ private slots:
       ProfileManager pm( nullptr );
       QVERIFY( pm.findChildren< UccdClient * >().isEmpty() );
     }
-    {
-      LCTWaterCoolerController wc;
-      QVERIFY( wc.findChildren< QDBusInterface * >().isEmpty() );
-    }
-    {
+{
       UccdClient sharedClient;
       {
         ProfileManager pm( &sharedClient );
