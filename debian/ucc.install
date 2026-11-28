@@ -9,6 +9,8 @@ usr/lib/ucc/ucc-import-check
 usr/lib/systemd/system/uccd.service
 usr/lib/systemd/system/uccd-pre-sleep.service
 usr/lib/systemd/system/uccd-sleep.service
+usr/lib/systemd/user/ucc-desktop-tray.service
+usr/lib/systemd/user/ucc-session-agent.service
 usr/share/dbus-1/system-services/com.uniwill.uccd.service
 usr/share/dbus-1/system.d/com.uniwill.uccd.conf
 usr/share/polkit-1/actions/com.uniwill.uccd.policy

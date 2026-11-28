@@ -113,6 +113,8 @@ in
         Restart = "on-failure";
         RestartSec = "5s";
         TimeoutStopSec = "10s";
+        RuntimeDirectory = "ucc";
+        RuntimeDirectoryMode = "0700";
         User = "root";
         StandardOutput = "journal";
         StandardError = "journal";
@@ -130,6 +132,7 @@ in
           "-/proc/sys/vm/dirty_writeback_centisecs"
           "-/sys/module/snd_hda_intel/parameters/power_save"
           "-/sys/module/pcie_aspm/parameters/policy"
+          "-/sys/firmware/acpi/platform_profile"
         ];
         # Hardware controls use writable device sysfs (CPU, LEDs and charging).
         ProtectKernelTunables = false;
@@ -175,6 +178,17 @@ in
         TimeoutStopSec = "30s";
         User = "root";
         UMask = "0077";
+        ProtectSystem = "strict";
+        ProtectHome = true;
+        PrivateTmp = true;
+        NoNewPrivileges = true;
+        ProtectKernelModules = true;
+        RestrictNamespaces = true;
+        LockPersonality = true;
+        ReadWritePaths = [
+          "/etc/ucc"
+          "/run"
+        ];
       };
     };
   };

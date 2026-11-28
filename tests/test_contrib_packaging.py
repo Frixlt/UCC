@@ -259,27 +259,10 @@ class Repro1d07126ContribTest(unittest.TestCase):
         )
 
 
-    def test_n22_plasma_tray_handles_json_object_keyboard_profile(self):
-        tray_cpp = SOURCE / 'ucc-tray/src/TrayBackend.cpp'
-        content = tray_cpp.read_text(encoding='utf-8')
-        match = re.search(
-            r'void\s+TrayBackend::setActiveKeyboardProfile\s*\([^)]*\)\s*\{(.*?)\n\}',
-            content,
-            flags=re.DOTALL,
-        )
-        self.assertIsNotNone(match, 'N22: could not locate TrayBackend::setActiveKeyboardProfile in TrayBackend.cpp')
-        body = match.group(1)
-
-        self.assertNotRegex(
-            body,
-            r'\[\s*"json"\s*\]\s*\.toString\s*\(\s*\)',
-            'N22: TrayBackend::setActiveKeyboardProfile unconditionally calls ["json"].toString(), '
-            'which returns empty when "json" is a JSON object instead of a string',
-        )
-        handles_json_value_object = bool(re.search(r'(?<!\bdoc)\.isObject\s*\(\s*\)', body))
-        self.assertTrue(
-            handles_json_value_object,
-            'N22: TrayBackend::setActiveKeyboardProfile must check QJsonValue::isObject() on the "json" field',
+    def test_n22_plasma_tray_removed_per_adr03_m13_7(self):
+        self.assertFalse(
+            (SOURCE / 'ucc-tray').exists(),
+            'N22/M13.7: legacy Plasma QML ucc-tray/ must remain removed in favor of Rust ucc-desktop-tray',
         )
 
     def test_n32_preview_ctest_separates_write_expecting_targets(self):

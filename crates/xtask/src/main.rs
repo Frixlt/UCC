@@ -2,6 +2,8 @@
 
 //! Workspace automation tasks for building assets, completions, manpages, dist bundles, and test fixtures.
 
+#![forbid(unsafe_code)]
+
 use clap_complete::Shell;
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -12,6 +14,7 @@ use xtask::maintenance::{
     self, CaptureGalleryArgs, DeploymentManager, DesktopTransition, PrepareDeploymentArgs,
     SystemCommandRunner,
 };
+use xtask::release;
 use xtask::sha256_hex;
 
 fn repo_root() -> PathBuf {
@@ -111,34 +114,82 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         "release" => {
             let rest: Vec<String> = args.map(|s| s.to_string_lossy().into_owned()).collect();
-            let dry_run = rest.iter().any(|a| a == "--dry-run");
-            let version = rest
-                .iter()
-                .find(|a| !a.starts_with('-'))
-                .ok_or("Usage: cargo xtask release <X.Y.Z[-prerelease]> [--dry-run]")?;
+            let parsed = release::parse_release_args(&rest)?;
+            validate_semver(&parsed.version)?;
             let root = repo_root();
-            let changed = bump_versions_in_root(&root, version, dry_run)?;
-            if dry_run {
+            let pkgbuild_path = root.join("PKGBUILD");
+            // Pre-flight: resolve tarball/hash and verify PKGBUILD syntax BEFORE mutating any manifest.
+            let resolved_sha = match &parsed.checksum {
+                Some(src) => {
+                    let digest = release::resolve_release_sha256(src)?;
+                    let current_pkgbuild = fs::read_to_string(&pkgbuild_path)
+                        .map_err(|e| format!("Failed reading {}: {e}", pkgbuild_path.display()))?;
+                    let _ = release::rewrite_pkgbuild_sha256(&current_pkgbuild, &digest)?;
+                    Some(digest)
+                }
+                None => None,
+            };
+            let changed = bump_versions_in_root(&root, &parsed.version, parsed.dry_run)?;
+            let sha_updated = match &resolved_sha {
+                Some(digest) => {
+                    release::update_pkgbuild_sha256(&pkgbuild_path, digest, parsed.dry_run)?
+                }
+                None => false,
+            };
+            if parsed.dry_run {
                 println!(
-                    "Dry-run complete for version {version} ({} files checked):",
+                    "Dry-run complete for version {} ({} files checked):",
+                    parsed.version,
                     changed.len()
                 );
                 for p in &changed {
                     println!("  would update {}", p.display());
                 }
+                if let Some(digest) = &resolved_sha {
+                    if sha_updated {
+                        println!("  would update PKGBUILD sha256sums to {digest}");
+                    } else {
+                        println!("  PKGBUILD sha256sums already matches {digest}");
+                    }
+                }
             } else {
-                println!("Updated {} manifests to version {version}:", changed.len());
+                println!(
+                    "Updated {} manifests to version {}:",
+                    changed.len(),
+                    parsed.version
+                );
                 for p in &changed {
                     println!("  {}", p.display());
                 }
-                maybe_run_git_cliff(&root, version);
+                if let Some(digest) = &resolved_sha {
+                    if sha_updated {
+                        println!("Updated PKGBUILD sha256sums to {digest}");
+                    } else {
+                        println!("PKGBUILD sha256sums already matches {digest}");
+                    }
+                }
+                maybe_run_git_cliff(&root, &parsed.version);
                 println!("Next steps:");
                 println!("  1. cargo update --workspace --offline");
                 println!(
                     "  2. cargo clippy --workspace --all-targets --locked --offline -- -D warnings"
                 );
                 println!("  3. dbus-run-session -- cargo test --workspace --locked --offline --no-fail-fast");
-                println!("  4. git commit -am \"chore(release): v{version}\" && git tag -a v{version} -m \"v{version}\"");
+                if resolved_sha.is_none() {
+                    println!(
+                        "  4. Update PKGBUILD sha256sums once the release tarball is ready: cargo xtask release {} --tarball <tar.gz>",
+                        parsed.version
+                    );
+                    println!(
+                        "  5. git commit -am \"chore(release): v{}\" && git tag -a v{} -m \"v{}\"",
+                        parsed.version, parsed.version, parsed.version
+                    );
+                } else {
+                    println!(
+                        "  4. git commit -am \"chore(release): v{}\" && git tag -a v{} -m \"v{}\"",
+                        parsed.version, parsed.version, parsed.version
+                    );
+                }
             }
         }
         "import-offline" => {
@@ -194,7 +245,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         _ => {
-            eprintln!("Usage: cargo xtask <dist [dir [bin-dir]]|install-runtime <dir> <bin-dir>|dist-cli|completions|manpages|build-fixtures|check-versions|release <ver> [--dry-run]|import-offline|maintenance|capture-gallery|parser-check>");
+            eprintln!("Usage: cargo xtask <dist [dir [bin-dir]]|install-runtime <dir> <bin-dir>|dist-cli|completions|manpages|build-fixtures|check-versions|release <ver> [--dry-run] [--tarball <path>|--sha256 <hex>]|import-offline|maintenance|capture-gallery|parser-check>");
             std::process::exit(1);
         }
     }
@@ -263,6 +314,7 @@ fn stage_dist_assets(dest: &Path) -> Result<(), Box<dyn std::error::Error>> {
         Err(err) => return Err(err.into()),
     }
     std::os::unix::fs::symlink("uccd-sleep.service", sleep_alias)?;
+    maintenance::install_user_systemd_units(&root, dest).map_err(|e| io::Error::other(e))?;
     stage_release_metadata(&root, dest)?;
     Ok(())
 }
@@ -428,6 +480,7 @@ fn run_desktop_transition_cli(args: &[String], runner: &SystemCommandRunner) -> 
     let mut positional = Vec::new();
     let mut source: Option<PathBuf> = None;
     let mut preferences: Option<PathBuf> = None;
+    let mut user_unit_dir: Option<PathBuf> = None;
     let mut home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/tmp"));
@@ -451,6 +504,12 @@ fn run_desktop_transition_cli(args: &[String], runner: &SystemCommandRunner) -> 
                 i += 1;
                 home = PathBuf::from(args.get(i).ok_or("--home requires a path")?);
             }
+            "--user-unit-dir" => {
+                i += 1;
+                user_unit_dir = Some(PathBuf::from(
+                    args.get(i).ok_or("--user-unit-dir requires a path")?,
+                ));
+            }
             other if other.starts_with('-') => {
                 return Err(format!("Unknown desktop-transition flag: {other}"));
             }
@@ -461,27 +520,36 @@ fn run_desktop_transition_cli(args: &[String], runner: &SystemCommandRunner) -> 
 
     if positional.len() != 2 {
         return Err(
-            "Usage: cargo xtask maintenance desktop-transition <quiesce|activate|restore> <state-dir> [--source <dir>] [--preferences <file>] [--home <dir>]"
+            "Usage: cargo xtask maintenance desktop-transition <quiesce|activate|restore> <state-dir> [--source <dir>] [--preferences <file>] [--home <dir>] [--user-unit-dir <dir>]"
                 .to_string(),
         );
     }
     let action = positional[0].as_str();
     let state_dir = PathBuf::from(&positional[1]);
-    let transition = DesktopTransition::new(&state_dir, &home, runner);
+    let mut transition = DesktopTransition::new(&state_dir, &home, runner);
+    if let Some(dir) = user_unit_dir {
+        transition = transition.with_user_unit_dir(dir);
+    }
     match action {
         "quiesce" => {
             let src = source.ok_or("--source is required for quiesce")?;
             let state = transition.quiesce(&src)?;
-            println!("{}", serde_json::to_string_pretty(&state).unwrap());
+            let json = serde_json::to_string_pretty(&state)
+                .map_err(|e| format!("Failed serializing desktop transition state: {e}"))?;
+            println!("{json}");
         }
         "activate" => {
             let prefs = preferences.ok_or("--preferences is required for activate")?;
             let state = transition.activate(&prefs)?;
-            println!("{}", serde_json::to_string_pretty(&state).unwrap());
+            let json = serde_json::to_string_pretty(&state)
+                .map_err(|e| format!("Failed serializing desktop transition state: {e}"))?;
+            println!("{json}");
         }
         "restore" => {
             let state = transition.restore()?;
-            println!("{}", serde_json::to_string_pretty(&state).unwrap());
+            let json = serde_json::to_string_pretty(&state)
+                .map_err(|e| format!("Failed serializing desktop transition state: {e}"))?;
+            println!("{json}");
         }
         other => return Err(format!("Unknown desktop-transition action: {other}")),
     }

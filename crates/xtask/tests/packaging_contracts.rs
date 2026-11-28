@@ -114,11 +114,16 @@ fn t_pkg_08_systemd_units_and_hardware_helper_dmi_gate() {
         "uccd-sleep.service must order After=dbus.service"
     );
 
-    // Neither legacy C++ hardware-helper nor new Rust ucc-hardware may restrict --fan-auto to one personal laptop DMI
-    let hw_helper = std::fs::read_to_string(root.join("uccd/src/hardware-helper.cpp")).unwrap();
+    // Legacy C++ hardware-helper is removed in M13.7; Rust ucc-hardware must not restrict --fan-auto to one personal laptop DMI
+    assert!(
+        !root.join("uccd/src/hardware-helper.cpp").exists(),
+        "legacy C++ uccd/src/hardware-helper.cpp should be removed in M13.7"
+    );
+    let hw_helper =
+        std::fs::read_to_string(root.join("crates/uccd/src/bin/ucc-hardware.rs")).unwrap();
     assert!(
         !hw_helper.contains("YAOSHI Series-X6AR55xY"),
-        "hardware-helper must not hardcode one personal laptop DMI board_name blocking fan auto restore everywhere else"
+        "Rust ucc-hardware must not hardcode one personal laptop DMI board_name blocking fan auto restore everywhere else"
     );
     assert!(
         root.join("crates/uccd/src/bin").exists()

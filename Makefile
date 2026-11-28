@@ -1,16 +1,21 @@
 .PHONY: all dist clean distclean print-name help build check-gui-ldd rpm srpm deb arch nix
 
 # Extract version from CMakeLists.txt (preferred method)
-VERSION := $(shell grep -E 'VERSION\s+[0-9]+\.[0-9]+\.[0-9]+' CMakeLists.txt | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+')
+VERSION := $(shell grep -E 'VERSION[[:space:]]+[0-9]+\.[0-9]+\.[0-9]+' CMakeLists.txt | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+')
+
+# If VERSION is empty, try Cargo.toml workspace version
+ifeq ($(VERSION),)
+  VERSION := $(shell awk '/^\[workspace\.package\]/{f=1;next} /^\[/{f=0} f && /^version *=/{gsub(/.*"/,"",$$0); gsub(/".*/,"",$$0); print; exit}' Cargo.toml 2>/dev/null)
+endif
 
 # If VERSION is empty, try git tag
 ifeq ($(VERSION),)
   VERSION := $(shell git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//')
 endif
 
-# If VERSION is still empty, use 0.2.0 as fallback
+# If VERSION is still empty, use 0.0.1 as fallback (matches Cargo.toml / CMakeLists.txt / PKGBUILD)
 ifeq ($(VERSION),)
-  VERSION := 0.2.0
+  VERSION := 0.0.1
 endif
 
 # Get git hash for archive naming
@@ -24,7 +29,7 @@ DISTNAME := ucc-$(VERSION)-$(GITHASH)
 ARCHIVE := $(DISTNAME).tar.gz
 
 # Temporary directory used when creating the dist tarball
-TMPDIR := dist/$(DISTNAME)-tmp
+DIST_TMPDIR := dist/$(DISTNAME)-tmp
 
 help:
 	@echo "Uniwill Control Center - Build and Package Targets"
@@ -74,14 +79,14 @@ distclean: clean
 dist:
 	@echo "Creating source archive: $(ARCHIVE)"
 	@mkdir -p dist
-	@rm -rf $(TMPDIR); mkdir -p $(TMPDIR)
-	@echo "Preparing source tree in $(TMPDIR)/ucc-$(VERSION)..."
-	@git archive --format=tar --prefix=ucc-$(VERSION)/ --output=$(TMPDIR)/source.tar HEAD
-	@tar xf $(TMPDIR)/source.tar -C $(TMPDIR)
-	@printf '%s\n' "$(GITHASH)" > $(TMPDIR)/ucc-$(VERSION)/.release-commit
-	@bash contrib/package-rust-vendor.sh $(TMPDIR)/ucc-$(VERSION)
-	@tar czf dist/$(ARCHIVE) -C $(TMPDIR) ucc-$(VERSION)
-	@rm -rf $(TMPDIR)
+	@rm -rf $(DIST_TMPDIR); mkdir -p $(DIST_TMPDIR)
+	@echo "Preparing source tree in $(DIST_TMPDIR)/ucc-$(VERSION)..."
+	@git archive --format=tar --prefix=ucc-$(VERSION)/ --output=$(DIST_TMPDIR)/source.tar HEAD
+	@tar xf $(DIST_TMPDIR)/source.tar -C $(DIST_TMPDIR)
+	@printf '%s\n' "$(GITHASH)" > $(DIST_TMPDIR)/ucc-$(VERSION)/.release-commit
+	@bash contrib/package-rust-vendor.sh $(DIST_TMPDIR)/ucc-$(VERSION)
+	@tar czf dist/$(ARCHIVE) -C $(DIST_TMPDIR) ucc-$(VERSION)
+	@rm -rf $(DIST_TMPDIR)
 	@echo "Created dist/$(ARCHIVE)"
 	@cd dist && sha256sum $(ARCHIVE) > $(ARCHIVE).sha256
 	@echo "SHA256: $$(cat dist/$(ARCHIVE).sha256)"

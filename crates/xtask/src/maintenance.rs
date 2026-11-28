@@ -36,6 +36,21 @@ pub const DESKTOP_FILES: [&str; 3] = [
 pub const DESKTOP_ACTIVATE_UNITS: [&str; 2] =
     ["ucc-desktop-tray.service", "ucc-session-agent.service"];
 
+/// Default installation directory for packaged systemd user units.
+pub const USER_SYSTEMD_UNIT_DIR: &str = "/usr/lib/systemd/user";
+
+/// Packaged systemd user unit filenames and their repository-relative source paths.
+pub const USER_SYSTEMD_UNITS: [(&str, &str); 2] = [
+    (
+        "ucc-desktop-tray.service",
+        "packaging/systemd/ucc-desktop-tray.service",
+    ),
+    (
+        "ucc-session-agent.service",
+        "packaging/systemd/ucc-session-agent.service",
+    ),
+];
+
 /// All user units stopped cleanly on desktop restore.
 pub const DESKTOP_STOP_UNITS: [&str; 3] = [
     "ucc-desktop-tray.service",
@@ -1689,6 +1704,35 @@ pub struct DesktopTransitionState {
     pub old_units: Vec<String>,
 }
 
+/// Installs packaged systemd user units into `<dest_usr>/lib/systemd/user/`.
+pub fn install_user_systemd_units(
+    repo_root: &Path,
+    dest_usr: &Path,
+) -> Result<Vec<PathBuf>, String> {
+    let unit_dir = dest_usr.join("lib/systemd/user");
+    fs::create_dir_all(&unit_dir)
+        .map_err(|e| format!("Failed creating {}: {e}", unit_dir.display()))?;
+    let mut installed = Vec::with_capacity(USER_SYSTEMD_UNITS.len());
+    for (unit_name, rel_src) in USER_SYSTEMD_UNITS {
+        let src = repo_root.join(rel_src);
+        let content = fs::read_to_string(&src)
+            .map_err(|e| format!("Failed reading user unit {}: {e}", src.display()))?;
+        let dst = unit_dir.join(unit_name);
+        write_private_file(&dst, &content, 0o644)?;
+        installed.push(dst);
+    }
+    Ok(installed)
+}
+
+/// Reloads the user systemd manager and restarts active UCC desktop user units.
+pub fn restart_user_units(runner: &dyn CommandRunner) -> Result<(), String> {
+    run_checked(runner, "systemctl", &["--user", "daemon-reload"], &[])?;
+    let mut args = vec!["--user", "try-restart"];
+    args.extend(DESKTOP_ACTIVATE_UNITS);
+    run_checked(runner, "systemctl", &args, &[])?;
+    Ok(())
+}
+
 /// Handles user desktop session quiesce, activation (`ADR-01` on-demand GUI), and restore.
 pub struct DesktopTransition<'a> {
     pub directory: PathBuf,
@@ -1696,6 +1740,7 @@ pub struct DesktopTransition<'a> {
     pub runner: &'a dyn CommandRunner,
     pub poll_attempts: usize,
     pub poll_interval: Duration,
+    pub user_unit_dir: Option<PathBuf>,
 }
 
 impl<'a> DesktopTransition<'a> {
@@ -1706,7 +1751,18 @@ impl<'a> DesktopTransition<'a> {
             runner,
             poll_attempts: 10,
             poll_interval: Duration::from_secs(1),
+            user_unit_dir: Some(PathBuf::from(USER_SYSTEMD_UNIT_DIR)),
         }
+    }
+
+    pub fn with_user_unit_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.user_unit_dir = Some(dir.into());
+        self
+    }
+
+    pub fn without_user_unit_dir(mut self) -> Self {
+        self.user_unit_dir = None;
+        self
     }
 
     fn save(&self, state: &DesktopTransitionState) -> Result<(), String> {
@@ -1813,16 +1869,48 @@ impl<'a> DesktopTransition<'a> {
         )?;
         run_checked(self.runner, "systemctl", &["--user", "daemon-reload"], &[])?;
 
+        let mut started_units: Vec<(&str, bool)> = Vec::with_capacity(DESKTOP_ACTIVATE_UNITS.len());
         for unit in DESKTOP_ACTIVATE_UNITS {
-            let unit_flag = format!("--unit={unit}");
-            let bin_name = unit.strip_suffix(".service").unwrap_or(unit);
-            let bin_path = format!("/usr/bin/{bin_name}");
-            run_checked(
-                self.runner,
-                "systemd-run",
-                &["--user", "--collect", &unit_flag, &bin_path],
-                &[],
-            )?;
+            let has_packaged_unit = self
+                .user_unit_dir
+                .as_ref()
+                .is_some_and(|dir| dir.join(unit).is_file());
+            let step_result = if has_packaged_unit {
+                run_checked(self.runner, "systemctl", &["--user", "enable", unit], &[]).and_then(
+                    |_| run_checked(self.runner, "systemctl", &["--user", "restart", unit], &[]),
+                )
+            } else {
+                let unit_flag = format!("--unit={unit}");
+                let bin_name = unit.strip_suffix(".service").unwrap_or(unit);
+                let bin_path = format!("/usr/bin/{bin_name}");
+                run_checked(
+                    self.runner,
+                    "systemd-run",
+                    &["--user", "--collect", &unit_flag, &bin_path],
+                    &[],
+                )
+            };
+            if let Err(err) = step_result {
+                // Roll back any units started earlier in this activation attempt.
+                for (prev_unit, was_packaged) in started_units.iter().rev() {
+                    if let Err(stop_err) =
+                        run_unchecked(self.runner, "systemctl", &["--user", "stop", prev_unit])
+                    {
+                        eprintln!("warning: rollback stop {prev_unit} failed: {stop_err}");
+                    }
+                    if *was_packaged {
+                        if let Err(dis_err) = run_unchecked(
+                            self.runner,
+                            "systemctl",
+                            &["--user", "disable", prev_unit],
+                        ) {
+                            eprintln!("warning: rollback disable {prev_unit} failed: {dis_err}");
+                        }
+                    }
+                }
+                return Err(err);
+            }
+            started_units.push((unit, has_packaged_unit));
         }
 
         for attempt in 0..self.poll_attempts {
@@ -1852,7 +1940,42 @@ impl<'a> DesktopTransition<'a> {
         let mut state = self.load()?;
         let mut stop_args: Vec<&str> = vec!["--user", "stop"];
         stop_args.extend(DESKTOP_STOP_UNITS);
-        let _ = run_unchecked(self.runner, "systemctl", &stop_args);
+        let stop_out = run_unchecked(self.runner, "systemctl", &stop_args)?;
+        if stop_out.status != 0 && !stop_out.stderr.trim().is_empty() {
+            eprintln!(
+                "warning: systemctl --user stop exited with {}: {}",
+                stop_out.status,
+                stop_out.stderr.trim()
+            );
+        }
+        if let Some(dir) = &self.user_unit_dir {
+            let installed: Vec<&str> = DESKTOP_ACTIVATE_UNITS
+                .iter()
+                .copied()
+                .filter(|unit| dir.join(unit).is_file())
+                .collect();
+            if !installed.is_empty() {
+                let mut disable_args: Vec<&str> = vec!["--user", "disable"];
+                disable_args.extend(installed);
+                let disable_out = run_unchecked(self.runner, "systemctl", &disable_args)?;
+                if disable_out.status != 0 && !disable_out.stderr.trim().is_empty() {
+                    eprintln!(
+                        "warning: systemctl --user disable exited with {}: {}",
+                        disable_out.status,
+                        disable_out.stderr.trim()
+                    );
+                }
+                let reload_out =
+                    run_unchecked(self.runner, "systemctl", &["--user", "daemon-reload"])?;
+                if reload_out.status != 0 && !reload_out.stderr.trim().is_empty() {
+                    eprintln!(
+                        "warning: systemctl --user daemon-reload exited with {}: {}",
+                        reload_out.status,
+                        reload_out.stderr.trim()
+                    );
+                }
+            }
+        }
 
         let canonical_home = fs::canonicalize(&self.home).unwrap_or_else(|_| self.home.clone());
         for (relative, existed) in &state.files {
@@ -2387,4 +2510,165 @@ pub fn run_parser_check(
         sbom_components,
         importer_self_test: true,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[derive(Default)]
+    struct MockRunner {
+        calls: RefCell<Vec<(String, Vec<String>)>>,
+    }
+
+    impl CommandRunner for MockRunner {
+        fn run_with_env(
+            &self,
+            program: &str,
+            args: &[String],
+            _envs: &[(&str, &str)],
+        ) -> Result<CmdOutput, String> {
+            self.calls
+                .borrow_mut()
+                .push((program.to_string(), args.to_vec()));
+            if program == "systemctl" && args.iter().any(|a| a == "--output=json") {
+                return Ok(CmdOutput::ok("[]"));
+            }
+            Ok(CmdOutput::ok("active\n"))
+        }
+    }
+
+    #[test]
+    fn packaged_user_systemd_units_match_constants_and_contract() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let unit_names: Vec<&str> = USER_SYSTEMD_UNITS.iter().map(|(name, _)| *name).collect();
+        assert_eq!(unit_names.as_slice(), DESKTOP_ACTIVATE_UNITS);
+        assert_eq!(USER_SYSTEMD_UNIT_DIR, "/usr/lib/systemd/user");
+
+        for (unit_name, rel_path) in USER_SYSTEMD_UNITS {
+            let content = fs::read_to_string(root.join(rel_path))
+                .unwrap_or_else(|e| panic!("missing {rel_path}: {e}"));
+            let bin_name = unit_name.strip_suffix(".service").unwrap();
+            assert!(
+                content.contains("PartOf=graphical-session.target"),
+                "{rel_path} must declare PartOf=graphical-session.target"
+            );
+            assert!(
+                content.contains("After=graphical-session.target"),
+                "{rel_path} must order After=graphical-session.target"
+            );
+            assert!(
+                content.contains("Restart=on-failure"),
+                "{rel_path} must declare Restart=on-failure"
+            );
+            assert!(
+                content.contains(&format!("ExecStart=/usr/bin/{bin_name}")),
+                "{rel_path} must invoke /usr/bin/{bin_name}"
+            );
+            assert!(
+                content.contains("WantedBy=graphical-session.target"),
+                "{rel_path} must install into graphical-session.target"
+            );
+        }
+    }
+
+    #[test]
+    fn install_user_systemd_units_stages_both_units_with_0644_permissions() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let tmp = tempfile::tempdir().unwrap();
+        let installed = install_user_systemd_units(&root, tmp.path()).unwrap();
+        assert_eq!(installed.len(), 2);
+        for (unit_name, _) in USER_SYSTEMD_UNITS {
+            let dst = tmp.path().join("lib/systemd/user").join(unit_name);
+            assert!(dst.is_file(), "expected staged unit {}", dst.display());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(&dst).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o644);
+            }
+        }
+    }
+
+    #[test]
+    fn desktop_transition_uses_installed_user_units_when_present() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let source = tmp.path().join("old-tcc");
+        let state_dir = tmp.path().join("state");
+        let unit_dir = tmp.path().join("usr/lib/systemd/user");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&unit_dir).unwrap();
+        for unit in DESKTOP_ACTIVATE_UNITS {
+            fs::write(unit_dir.join(unit), "[Unit]\nDescription=Test\n").unwrap();
+        }
+        let prefs = tmp.path().join("prefs.json");
+        fs::write(&prefs, "{}").unwrap();
+
+        let runner = MockRunner::default();
+        let mut transition =
+            DesktopTransition::new(&state_dir, &home, &runner).with_user_unit_dir(&unit_dir);
+        transition.poll_interval = Duration::ZERO;
+
+        transition.quiesce(&source).unwrap();
+        let activated = transition.activate(&prefs).unwrap();
+        assert_eq!(activated.phase, "activated");
+        transition.restore().unwrap();
+
+        let calls = runner.calls.borrow();
+        assert!(
+            !calls.iter().any(|(prog, _)| prog == "systemd-run"),
+            "should not use systemd-run when packaged user units exist"
+        );
+        for unit in DESKTOP_ACTIVATE_UNITS {
+            assert!(
+                calls
+                    .iter()
+                    .any(|(p, a)| p == "systemctl" && a == &["--user", "enable", unit]),
+                "expected systemctl --user enable {unit}"
+            );
+            assert!(
+                calls
+                    .iter()
+                    .any(|(p, a)| p == "systemctl" && a == &["--user", "restart", unit]),
+                "expected systemctl --user restart {unit}"
+            );
+        }
+        assert!(calls.iter().any(|(p, a)| p == "systemctl"
+            && a == &[
+                "--user",
+                "disable",
+                "ucc-desktop-tray.service",
+                "ucc-session-agent.service"
+            ]));
+    }
+
+    #[test]
+    fn restart_user_units_reloads_and_try_restarts_activate_units() {
+        let runner = MockRunner::default();
+        restart_user_units(&runner).unwrap();
+        let calls = runner.calls.borrow();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[0],
+            (
+                "systemctl".to_string(),
+                vec!["--user".to_string(), "daemon-reload".to_string()]
+            )
+        );
+        assert_eq!(
+            calls[1],
+            (
+                "systemctl".to_string(),
+                vec![
+                    "--user".to_string(),
+                    "try-restart".to_string(),
+                    "ucc-desktop-tray.service".to_string(),
+                    "ucc-session-agent.service".to_string(),
+                ]
+            )
+        );
+    }
 }

@@ -88,7 +88,7 @@ values and brightness or reboot after installing.
 To exercise the actual patched callbacks with a mocked USB/LED device:
 
 ```sh
-python3 tests/test_ite8291_brightness.py /path/to/patched/tuxedo-drivers
+python3 contrib/frixit/drivers/test_ite8291_brightness.py /path/to/patched/tuxedo-drivers
 ```
 
 The test checks a 126-zone brightness update, unchanged scaled colors, color-only

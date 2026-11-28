@@ -12,9 +12,7 @@
   cargo,
   rustc,
   rustPlatform,
-  nlohmann_json,
   pkg-config,
-  libxrandr,
   libxcb-cursor,
   systemd,
   makeWrapper,
@@ -47,8 +45,6 @@ stdenv.mkDerivation {
     kdePackages.qtbase
     kdePackages.qtcharts
     kdePackages.qtwayland
-    nlohmann_json
-    libxrandr
     libxcb-cursor
     systemd
   ]
@@ -117,6 +113,15 @@ stdenv.mkDerivation {
       --replace-fail "/usr/lib/ucc/ucc-sleep" "$out/lib/ucc/ucc-sleep" \
       --replace-fail "[Service]" "$(printf '[Service]\nEnvironment=UCC_SYSTEMCTL=%s/bin/systemctl' "${systemd}")"
     ln -sfn uccd-sleep.service "$out/lib/systemd/system/uccd-pre-sleep.service"
+
+    if [ -f "$out/lib/systemd/user/ucc-desktop-tray.service" ]; then
+      substituteInPlace "$out/lib/systemd/user/ucc-desktop-tray.service" \
+        --replace-fail "/usr/bin/ucc-desktop-tray" "$out/bin/ucc-desktop-tray"
+    fi
+    if [ -f "$out/lib/systemd/user/ucc-session-agent.service" ]; then
+      substituteInPlace "$out/lib/systemd/user/ucc-session-agent.service" \
+        --replace-fail "/usr/bin/ucc-session-agent" "$out/bin/ucc-session-agent"
+    fi
 
     if [ -f "$out/lib/systemd/system/uccd.service" ]; then
       if ! grep -q '^Type=dbus$' "$out/lib/systemd/system/uccd.service"; then

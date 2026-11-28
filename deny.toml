@@ -1,0 +1,60 @@
+# cargo-deny configuration for UCC-Revorked (cargo-deny v0.16+ / v2 format).
+# Run `cargo deny --locked check` in CI and locally to audit advisories, licenses, bans, and sources.
+
+[graph]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+]
+all-features = true
+
+[advisories]
+yanked = "deny"
+ignore = []
+
+[licenses]
+confidence-threshold = 0.8
+unused-allowed-license = "allow"
+# Strictly GPL-3.0-or-later compatible SPDX allowlist.
+# All unlisted, proprietary, or GPL-3.0-incompatible licenses are denied by default.
+allow = [
+    # Workspace license
+    "GPL-3.0-or-later",
+    # GPL-3.0-compatible copyleft / weak copyleft licenses
+    "LGPL-2.1-or-later",
+    "LGPL-3.0-or-later",
+    "MPL-2.0",
+    # GPL-3.0-compatible permissive & public-domain-equivalent licenses
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "BSL-1.0",
+    "0BSD",
+    "CC0-1.0",
+    "Unlicense",
+    # Unicode character database licenses (used by unicode-ident)
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+]
+exceptions = []
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+deny = []
+skip = []
+skip-tree = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

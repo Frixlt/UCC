@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+[Unit]
+Description=UCC Desktop System Tray Icon
+PartOf=graphical-session.target
+After=graphical-session.target
+StartLimitIntervalSec=60s
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/ucc-desktop-tray
+Restart=on-failure
+RestartSec=3s
+NoNewPrivileges=yes
+PrivateTmp=yes
+LockPersonality=yes
+RestrictNamespaces=yes
+
+[Install]
+WantedBy=graphical-session.target
