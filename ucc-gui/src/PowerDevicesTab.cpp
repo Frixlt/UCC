@@ -175,15 +175,22 @@ PowerDevicesTab::PowerDevicesTab(UccdClient *client,QWidget *parent) : QWidget(p
   connect(reloadButton,&QPushButton::clicked,this,&PowerDevicesTab::reload);
   connect(m_save,&QPushButton::clicked,this,&PowerDevicesTab::save);
   connect(m_scan,&QPushButton::clicked,this,&PowerDevicesTab::scan);
-  connect(m_client,&UccdClient::powerDeviceStatusChanged,this,&PowerDevicesTab::showStatus);
-  connect(m_client,&UccdClient::connectionStatusChanged,this,[this](bool connected){
-    if(connected) reload();
-    else {m_save->setEnabled(false);m_scan->setEnabled(false);m_wakeOnlyLidKbd->setEnabled(false);m_status->setText("Service unavailable");}
-  });
+  if(m_client) {
+    connect(m_client,&UccdClient::powerDeviceStatusChanged,this,&PowerDevicesTab::showStatus);
+    connect(m_client,&UccdClient::connectionStatusChanged,this,[this](bool connected){
+      if(connected) reload();
+      else {m_save->setEnabled(false);m_scan->setEnabled(false);m_wakeOnlyLidKbd->setEnabled(false);m_status->setText("Service unavailable");}
+    });
+  }
   reload();
 }
 
 void PowerDevicesTab::reload() {
+  if(!m_client) {
+    m_save->setEnabled(false);m_scan->setEnabled(false);m_wakeOnlyLidKbd->setEnabled(false);
+    m_status->setText("Service unavailable");
+    return;
+  }
   const auto json=m_client->getPowerDeviceSettingsJSON();
   const auto document=json ? QJsonDocument::fromJson(QByteArray::fromStdString(*json)) : QJsonDocument();
   const bool available=document.isObject();
@@ -273,8 +280,10 @@ QJsonObject PowerDevicesTab::collect() const {
     auto entry=entries[row].toObject();
     for(int column=1;column<=3;++column) {
       auto *widget=m_devices->cellWidget(row,column);
-      const QString value=qobject_cast<QComboBox *>(widget) ? qobject_cast<QComboBox *>(widget)->currentData().toString() : QString::number(qobject_cast<QSpinBox *>(widget)->value());
-      entry[modes[column-1]+"_val"]=value;
+      if(auto *combo=qobject_cast<QComboBox *>(widget))
+        entry[modes[column-1]+"_val"]=combo->currentData().toString();
+      else if(auto *spin=qobject_cast<QSpinBox *>(widget))
+        entry[modes[column-1]+"_val"]=QString::number(spin->value());
     }
     entries[row]=entry;
   }

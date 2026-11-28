@@ -27,7 +27,7 @@ namespace ucc
 
 SystemMonitor::SystemMonitor( UccdClient *client, QObject *parent )
   : QObject( parent )
-  , m_ownedClient( client ? nullptr : std::make_unique< UccdClient >( this ) )
+  , m_ownedClient( client ? nullptr : std::make_unique< UccdClient >( nullptr ) )
   , m_client( client ? client : m_ownedClient.get() )
   , m_updateTimer( new QTimer( this ) )
 {
@@ -52,7 +52,11 @@ SystemMonitor::SystemMonitor( UccdClient *client, QObject *parent )
   // Timer will be started when monitoring becomes active
 }
 
-SystemMonitor::~SystemMonitor() = default;
+SystemMonitor::~SystemMonitor()
+{
+  if ( m_updateTimer )
+    m_updateTimer->stop();
+}
 
 namespace {
 QVariantMap decodeMap(const QVariant &value) {

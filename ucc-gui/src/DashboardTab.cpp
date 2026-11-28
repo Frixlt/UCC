@@ -177,7 +177,6 @@ void DashboardTab::setupUI()
   m_driverHealthBanner=new QLabel(body);m_driverHealthBanner->setObjectName("driverHealthBanner");
   m_driverHealthBanner->setWordWrap(true);m_driverHealthBanner->setTextFormat(Qt::PlainText);
   m_driverHealthBanner->setTextInteractionFlags(Qt::TextSelectableByMouse);m_driverHealthBanner->setMargin(16);
-  m_driverHealthBanner->setStyleSheet("QLabel#driverHealthBanner { background: #511f26; color: #fff0f0; border: 1px solid #ef5b66; border-radius: 8px; }");
   m_driverHealthBanner->hide();layout->addWidget(m_driverHealthBanner);
   auto title=[](const QString &text){auto *label=new QLabel(text);label->setObjectName("cardTitle");return label;};
   auto muted=[](const QString &text){auto *label=new QLabel(text);label->setObjectName("muted");label->setWordWrap(true);return label;};

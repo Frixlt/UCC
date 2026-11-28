@@ -12,6 +12,7 @@
 #include <QPainterPath>
 #include <QLocale>
 #include <algorithm>
+#include <limits>
 namespace ucc {
 NotificationCenter::NotificationCenter(QPushButton *bell, QWidget *parent)
     : QFrame(parent,Qt::Popup), m_bell(bell) {
@@ -28,15 +29,17 @@ NotificationCenter::NotificationCenter(QPushButton *bell, QWidget *parent)
   m_empty->setAlignment(Qt::AlignCenter);m_empty->setMinimumHeight(100);layout->addWidget(m_empty);
   connect(m_read,&QPushButton::clicked,this,&NotificationCenter::markAllRead);
   connect(m_clear,&QPushButton::clicked,this,&NotificationCenter::clearAll);
-  connect(m_bell,&QPushButton::clicked,this,&NotificationCenter::openPanel);
+  if(m_bell) connect(m_bell,&QPushButton::clicked,this,&NotificationCenter::openPanel);
   connect(m_list,&QListWidget::itemClicked,this,[this](QListWidgetItem *item){
     const int row=m_list->row(item);if(row>=0 && row<m_events.size()) {m_events[row].unread=false;refresh();}
   });
-  connect(FluentTheme::events(),&FluentTheme::ThemeEvents::changed,this,[this]{refreshBell();});
+  if(auto *themeEvents=FluentTheme::events())
+    connect(themeEvents,&FluentTheme::ThemeEvents::changed,this,[this]{refreshBell();});
   refresh();hide();
 }
 int NotificationCenter::unreadCount() const {
-  return std::count_if(m_events.begin(),m_events.end(),[](const Event &event){return event.unread;});
+  const auto count=std::count_if(m_events.begin(),m_events.end(),[](const Event &event){return event.unread;});
+  return static_cast<int>(std::clamp<decltype(count)>(count,0,std::numeric_limits<int>::max()));
 }
 void NotificationCenter::addEvent(const QString &section,const QString &message,const QDateTime &time) {
   if(message.trimmed().isEmpty() || message=="Ready") return;
@@ -56,6 +59,7 @@ void NotificationCenter::addEvent(const QString &section,const QString &message,
 void NotificationCenter::markAllRead() { for(auto &event:m_events) event.unread=false;refresh(); }
 void NotificationCenter::clearAll() {m_events.clear();refresh();}
 void NotificationCenter::refreshBell() {
+  if(!m_bell) return;
   const auto c=FluentTheme::colors();QPixmap pixmap(48,48);pixmap.fill(Qt::transparent);
   QPainter p(&pixmap);p.setRenderHint(QPainter::Antialiasing);p.scale(2,2);
   p.setPen(QPen(c.secondary,1.6,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));
@@ -104,10 +108,16 @@ void NotificationCenter::refresh() {
 }
 void NotificationCenter::openPanel() {
   if(isVisible()) {hide();return;}
-  const QRect available=m_bell->screen()->availableGeometry();
-  const QPoint anchor=m_bell->mapToGlobal(QPoint(m_bell->width(),m_bell->height()+8));
-  move(std::clamp(anchor.x()-width(),available.left(),std::max(available.left(),available.right()-width()+1)),
-       std::clamp(anchor.y(),available.top(),std::max(available.top(),available.bottom()-height()+1)));
+  if(m_bell) {
+    QScreen *screen=m_bell->screen();
+    if(!screen) screen=QGuiApplication::primaryScreen();
+    if(screen) {
+      const QRect available=screen->availableGeometry();
+      const QPoint anchor=m_bell->mapToGlobal(QPoint(m_bell->width(),m_bell->height()+8));
+      move(std::clamp(anchor.x()-width(),available.left(),std::max(available.left(),available.right()-width()+1)),
+           std::clamp(anchor.y(),available.top(),std::max(available.top(),available.bottom()-height()+1)));
+    }
+  }
   show();raise();m_list->setFocus();
 }
 }

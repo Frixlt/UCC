@@ -44,7 +44,7 @@ LCTWaterCoolerController::LCTWaterCoolerController(QObject *parent)
     if (!destination.isEmpty()) m_dbus = std::make_unique<QDBusInterface>(destination,
                                              QStringLiteral("/com/uniwill/uccd"),
                                              QStringLiteral("com.uniwill.uccd"),
-                                             QDBusConnection::systemBus(), this);
+                                             QDBusConnection::systemBus(), nullptr);
 
     // Poll daemon for availability/connection and emit signals when state changes
     m_pollTimer = new QTimer(this);

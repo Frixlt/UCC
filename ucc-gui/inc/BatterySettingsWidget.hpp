@@ -33,7 +33,7 @@ public:
     form->addRow(m_apply);m_status=new QLabel("Loading charging settings…");m_status->setWordWrap(true);form->addRow(m_status);
     m_form=form;
     connect(m_apply,&QPushButton::clicked,this,[this]{apply();});
-    connect(m_client,&UccdClient::connectionStatusChanged,this,[this](bool connected){if(connected) reload();else {m_apply->setEnabled(false);m_status->setText("Service unavailable");}});
+    if(m_client) connect(m_client,&UccdClient::connectionStatusChanged,this,[this](bool connected){if(connected) reload();else {m_apply->setEnabled(false);m_status->setText("Service unavailable");}});
     reload();
   }
   void reload() {
@@ -73,7 +73,7 @@ public:
   }
 private:
   void apply() {
-    if(readOnlyPreview || !m_apply->isEnabled()) return;
+    if(readOnlyPreview || !m_client || !m_apply->isEnabled()) return;
     bool ok=true;
     const auto mode=m_mode->currentData().toString(),priority=m_priority->currentData().toString();
     if(!mode.isEmpty() && mode!=m_current.value("GetCurrentChargingProfile").toString()) ok=m_client->setChargingProfile(mode.toStdString()) && ok;

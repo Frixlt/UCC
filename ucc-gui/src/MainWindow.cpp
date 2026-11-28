@@ -140,9 +140,9 @@ namespace ucc
 
 MainWindow::MainWindow( QWidget *parent )
   : QMainWindow( parent )
-  , m_UccdClient( std::make_unique< UccdClient >( this ) )
-  , m_profileManager( std::make_unique< ProfileManager >( m_UccdClient.get(), this ) )
-  , m_systemMonitor( std::make_unique< SystemMonitor >( m_UccdClient.get(), this ) )
+  , m_UccdClient( std::make_unique< UccdClient >( nullptr ) )
+  , m_profileManager( std::make_unique< ProfileManager >( m_UccdClient.get(), nullptr ) )
+  , m_systemMonitor( std::make_unique< SystemMonitor >( m_UccdClient.get(), nullptr ) )
 {
 
   // Defer D-Bus capability queries asynchronously so MainWindow construction never blocks the UI thread (`N12`).
@@ -213,6 +213,15 @@ MainWindow::MainWindow( QWidget *parent )
 MainWindow::~MainWindow()
 {
   for(auto *child:findChildren<QObject*>()) QObject::disconnect(child,nullptr,this,nullptr);
+  if ( m_systemMonitor )
+  {
+    m_systemMonitor->setMonitoringActive( false );
+    QObject::disconnect( m_systemMonitor.get(), nullptr, this, nullptr );
+  }
+  if ( m_profileManager )
+    QObject::disconnect( m_profileManager.get(), nullptr, this, nullptr );
+  if ( m_UccdClient )
+    QObject::disconnect( m_UccdClient.get(), nullptr, this, nullptr );
 }
 
 void MainWindow::showEvent(QShowEvent *event)

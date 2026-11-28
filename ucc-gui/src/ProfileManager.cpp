@@ -28,7 +28,7 @@ namespace ucc
 
 ProfileManager::ProfileManager( UccdClient *client, QObject *parent )
   : QObject( parent )
-  , m_ownedClient( client ? nullptr : std::make_unique< UccdClient >( this ) )
+  , m_ownedClient( client ? nullptr : std::make_unique< UccdClient >( nullptr ) )
   , m_client( client ? client : m_ownedClient.get() )
 {
   m_connected = m_client->isConnected();
