@@ -143,7 +143,8 @@ impl LogicalCpu {
 
     pub fn write_online(&self, online: bool) -> Result<(), std::io::Error> {
         match self.write_cpu_node("online", if online { "1" } else { "0" }) {
-            Ok(()) | Err(SysfsError::NotFound(_)) => Ok(()), // Non-hotpluggable core 0
+            Ok(()) => Ok(()),
+            Err(SysfsError::NotFound(_)) if online => Ok(()), // Non-hotpluggable core 0
             Err(err) => Err(sysfs_error_to_io(err)),
         }
     }

@@ -124,7 +124,17 @@ impl CpuWorker {
             if self.is_epp_available(epp) {
                 let mut epp_write_ok = true;
                 if let Err(e) = self.cpu_ctrl.set_energy_performance_preference(Some(epp)) {
-                    if e.raw_os_error() == Some(libc::EBUSY) {
+                    let is_ebusy = {
+                        #[cfg(unix)]
+                        {
+                            e.raw_os_error() == Some(libc::EBUSY)
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            false
+                        }
+                    };
+                    if is_ebusy {
                         epp_write_ok = false;
                         debug!("CpuWorker: EPP write returned transient EBUSY; keeping EPP management enabled");
                     } else if e.kind() != std::io::ErrorKind::NotFound {

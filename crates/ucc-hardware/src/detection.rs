@@ -661,6 +661,7 @@ pub fn is_device_supported(dmi: &DmiInfo) -> bool {
     }
 
     SUPPORTED_DEVICE_SKUS.contains(&dmi.product_sku.as_str())
+        || SUPPORTED_DEVICE_SKUS.contains(&dmi.product_name.as_str())
 }
 
 /// Identifies the specific Uniwill device ID from DMI and hardware descriptors.

@@ -724,6 +724,50 @@ impl PlatformBackend for WindowsWmiEcBackend {
     fn set_webcam(&self, enabled: bool) -> Result<(), PlatformError> {
         self.set_webcam_switch(enabled)
     }
+
+    fn read_charge_thresholds(&self) -> Result<(u8, u8), PlatformError> {
+        WindowsWmiEcBackend::read_charge_thresholds(self)
+    }
+
+    fn set_charge_thresholds(&self, start: u8, end: u8) -> Result<(), PlatformError> {
+        WindowsWmiEcBackend::set_charge_thresholds(self, start, end)
+    }
+
+    fn read_fn_lock(&self) -> Result<bool, PlatformError> {
+        WindowsWmiEcBackend::read_fn_lock(self)
+    }
+
+    fn set_fn_lock(&self, enabled: bool) -> Result<(), PlatformError> {
+        WindowsWmiEcBackend::set_fn_lock(self, enabled)
+    }
+
+    fn set_lightbar_power(&self, enabled: bool) -> Result<(), PlatformError> {
+        WindowsWmiEcBackend::set_lightbar_power(self, enabled)
+    }
+
+    fn set_fan_boost(&self, enabled: bool) -> Result<(), PlatformError> {
+        WindowsWmiEcBackend::set_fan_boost(self, enabled)
+    }
+
+    fn read_ctgp_watts(&self) -> Result<i32, PlatformError> {
+        self.read_ctgp_offset_watts().map(i32::from)
+    }
+
+    fn set_ctgp_watts(&self, watts: i32) -> Result<(), PlatformError> {
+        let watts_u8 = u8::try_from(watts)
+            .map_err(|_| PlatformError::InvalidArgument("cTGP wattage out of u8 range"))?;
+        self.set_ctgp_offset_watts(watts_u8)
+    }
+
+    fn read_dynamic_boost_watts(&self) -> Result<i32, PlatformError> {
+        WindowsWmiEcBackend::read_dynamic_boost_watts(self).map(i32::from)
+    }
+
+    fn set_dynamic_boost_watts(&self, watts: i32) -> Result<(), PlatformError> {
+        let watts_u8 = u8::try_from(watts)
+            .map_err(|_| PlatformError::InvalidArgument("Dynamic Boost wattage out of u8 range"))?;
+        WindowsWmiEcBackend::set_dynamic_boost_watts(self, watts_u8)
+    }
 }
 
 #[cfg(windows)]
@@ -1253,6 +1297,25 @@ mod win32_wmi {
         }
         // SAFETY: `CreateInstanceEnum` succeeded and returned an owned enumerator.
         let enumerator = unsafe { ComPtr::from_raw(enum_raw) }?;
+        let hr = unsafe {
+            CoSetProxyBlanket(
+                enumerator.as_ptr().cast::<c_void>(),
+                RPC_C_AUTHN_WINNT,
+                RPC_C_AUTHZ_NONE,
+                ptr::null(),
+                RPC_C_AUTHN_LEVEL_CALL,
+                RPC_C_IMP_LEVEL_IMPERSONATE,
+                ptr::null_mut(),
+                EOAC_NONE,
+            )
+        };
+        if hr < 0 {
+            tracing::warn!(
+                hresult = format_args!("0x{:08x}", hr as u32),
+                "CoSetProxyBlanket on IEnumWbemClassObject failed"
+            );
+            return Err(PlatformError::Unavailable);
+        }
 
         let mut obj_raw: *mut IWbemClassObject = ptr::null_mut();
         let mut returned: u32 = 0;

@@ -903,11 +903,12 @@ impl Drop for UwccBackend {
                 0,
                 uwcc_ec_reg::AP_OEM_6_UNIVERSAL_FAN_BIT,
             );
-            let _ = self.rmw_ec_bits(
-                uwcc_ec_reg::FAN_MANUAL_MODE,
-                0,
-                uwcc_ec_reg::FAN_MODE_USER_BIT | uwcc_ec_reg::FAN_MODE_BOOST_BIT,
-            );
+            let mut fan_clear_mask =
+                uwcc_ec_reg::FAN_MODE_USER_BIT | uwcc_ec_reg::FAN_MODE_BOOST_BIT;
+            if self.is_chassis_0x1a() {
+                fan_clear_mask |= uwcc_ec_reg::FAN_MODE_HIGH_BIT | uwcc_ec_reg::FAN_MODE_TURBO_BIT;
+            }
+            let _ = self.rmw_ec_bits(uwcc_ec_reg::FAN_MANUAL_MODE, 0, fan_clear_mask);
             // 2. On 0x1A, clear CUME (0x0727 BIT(6), preserving PL4D BIT(7)) and 0x0726 BIT(7).
             if self.is_chassis_0x1a() {
                 let _ = self.disable_custom_mode_0x1a();
@@ -1087,29 +1088,70 @@ impl PlatformBackend for UwccBackend {
         let duty = percent_to_ec_duty(percent);
         // On Uniwill 0x1A, setting UFME (0x0751 BIT(7)) without CUME (0x0727 BIT(6)) forces
         // Office mode (45 W CPU cap). Latch Custom mode bits and disarm RamFan table latch.
+        let mut saved_0x1a: Option<(Option<u8>, Option<u8>, Option<u8>)> = None;
         if self.is_chassis_0x1a() {
-            self.rmw_ec_bits(
-                uwcc_ec_reg::CUSTOM_MODE_CTRL,
-                uwcc_ec_reg::CUSTOM_MODE_CTRL_BIT,
-                0,
-            )?;
-            self.rmw_ec_bits(
-                uwcc_ec_reg::CUSTOM_MODE_ENABLE,
-                uwcc_ec_reg::CUSTOM_MODE_CUME_BIT,
-                0,
-            )?;
-            self.rmw_ec_bits(
-                uwcc_ec_reg::AP_OEM_6,
-                0,
-                uwcc_ec_reg::AP_OEM_6_UNIVERSAL_FAN_BIT,
-            )?;
+            let prev_ctrl = self.transport.ec_read(uwcc_ec_reg::CUSTOM_MODE_CTRL).ok();
+            let prev_cume = self.transport.ec_read(uwcc_ec_reg::CUSTOM_MODE_ENABLE).ok();
+            let prev_oem6 = self.transport.ec_read(uwcc_ec_reg::AP_OEM_6).ok();
+            saved_0x1a = Some((prev_ctrl, prev_cume, prev_oem6));
+
+            let setup_res = (|| -> Result<(), PlatformError> {
+                self.rmw_ec_bits(
+                    uwcc_ec_reg::CUSTOM_MODE_CTRL,
+                    uwcc_ec_reg::CUSTOM_MODE_CTRL_BIT,
+                    0,
+                )?;
+                self.rmw_ec_bits(
+                    uwcc_ec_reg::CUSTOM_MODE_ENABLE,
+                    uwcc_ec_reg::CUSTOM_MODE_CUME_BIT,
+                    0,
+                )?;
+                self.rmw_ec_bits(
+                    uwcc_ec_reg::AP_OEM_6,
+                    0,
+                    uwcc_ec_reg::AP_OEM_6_UNIVERSAL_FAN_BIT,
+                )?;
+                Ok(())
+            })();
+            if let Err(err) = setup_res {
+                if let Some(v) = prev_oem6 {
+                    let _ = self.transport.ec_write(uwcc_ec_reg::AP_OEM_6, v);
+                }
+                if let Some(v) = prev_cume {
+                    let _ = self.transport.ec_write(uwcc_ec_reg::CUSTOM_MODE_ENABLE, v);
+                }
+                if let Some(v) = prev_ctrl {
+                    let _ = self.transport.ec_write(uwcc_ec_reg::CUSTOM_MODE_CTRL, v);
+                }
+                return Err(err);
+            }
             self.ramfan.invalidate_cache();
         }
-        let prev = self.transport.ec_read(uwcc_ec_reg::FAN_MANUAL_MODE)?;
+        let rollback_0x1a = |saved: Option<(Option<u8>, Option<u8>, Option<u8>)>| {
+            if let Some((prev_ctrl, prev_cume, prev_oem6)) = saved {
+                if let Some(v) = prev_oem6 {
+                    let _ = self.transport.ec_write(uwcc_ec_reg::AP_OEM_6, v);
+                }
+                if let Some(v) = prev_cume {
+                    let _ = self.transport.ec_write(uwcc_ec_reg::CUSTOM_MODE_ENABLE, v);
+                }
+                if let Some(v) = prev_ctrl {
+                    let _ = self.transport.ec_write(uwcc_ec_reg::CUSTOM_MODE_CTRL, v);
+                }
+            }
+        };
+        let prev = match self.transport.ec_read(uwcc_ec_reg::FAN_MANUAL_MODE) {
+            Ok(v) => v,
+            Err(err) => {
+                rollback_0x1a(saved_0x1a);
+                return Err(err);
+            }
+        };
         let mut next = prev | uwcc_ec_reg::FAN_MODE_USER_BIT;
         // On Uniwill 0x1A, legacy manual duty caps around ~60% (~3500 RPM) unless FAN_MODE_BOOST
-        // (0x0751 BIT(6)) is set (hysteresis: >= 98% on, < 95% off).
+        // (0x0751 BIT(6)) is set (hysteresis: >= 98% on, < 95% off), and Office/Turbo bits must be cleared.
         if self.is_chassis_0x1a() {
+            next &= !(uwcc_ec_reg::FAN_MODE_TURBO_BIT | uwcc_ec_reg::FAN_MODE_HIGH_BIT);
             if percent >= 98 {
                 next |= uwcc_ec_reg::FAN_MODE_BOOST_BIT;
             } else if percent < 95 {
@@ -1118,13 +1160,16 @@ impl PlatformBackend for UwccBackend {
         }
         let changed_mode = next != prev;
         if changed_mode {
-            self.transport
-                .ec_write(uwcc_ec_reg::FAN_MANUAL_MODE, next)?;
+            if let Err(err) = self.transport.ec_write(uwcc_ec_reg::FAN_MANUAL_MODE, next) {
+                rollback_0x1a(saved_0x1a);
+                return Err(err);
+            }
         }
         if let Err(err) = self.transport.ec_write(reg, duty) {
             if changed_mode {
                 let _ = self.transport.ec_write(uwcc_ec_reg::FAN_MANUAL_MODE, prev);
             }
+            rollback_0x1a(saved_0x1a);
             return Err(err);
         }
         Ok(())
@@ -1619,11 +1664,20 @@ impl PlatformBackend for UwccBackend {
                 "Charge thresholds must satisfy 20 <= start <= 95 and start < end <= 100",
             ));
         }
+        let prev_start = self.transport.ec_read(uwcc_ec_reg::CHARGE_LIMIT_DOWN).ok();
         self.transport
             .ec_write(uwcc_ec_reg::CHARGE_LIMIT_DOWN, start)?;
         // NEVER write back BIT(7) (CHARGE_CTRL_REACHED); write literal 100 (0x64) for 100%.
         let end_raw = end & uwcc_ec_reg::CHARGE_CTRL_MASK;
-        self.transport.ec_write(uwcc_ec_reg::CHARGE_CTRL, end_raw)
+        if let Err(err) = self.transport.ec_write(uwcc_ec_reg::CHARGE_CTRL, end_raw) {
+            if let Some(prev) = prev_start {
+                let _ = self
+                    .transport
+                    .ec_write(uwcc_ec_reg::CHARGE_LIMIT_DOWN, prev);
+            }
+            return Err(err);
+        }
+        Ok(())
     }
 
     fn set_fan_boost(&self, enabled: bool) -> Result<(), PlatformError> {

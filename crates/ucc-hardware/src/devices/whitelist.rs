@@ -133,14 +133,21 @@ pub fn is_valid_path(device_type: &str, path: &str) -> bool {
                 return false;
             };
             !id.is_empty()
+                && id != "."
+                && !id.contains("..")
                 && id
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '-'))
         }
         "wifi" => {
-            // Interface name: 1..=32 chars in [A-Za-z0-9_.:-]
+            // Interface name: 1..=32 chars in [A-Za-z0-9_.:-], must start with ASCII alphanumeric
             !path.is_empty()
                 && path.len() <= 32
+                && path != "."
+                && path
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric())
                 && path
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '-'))

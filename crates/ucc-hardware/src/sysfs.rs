@@ -212,10 +212,19 @@ impl SysfsRoot {
         let joined = self.root_path.join(relative);
 
         // Strict symlink boundary enforcement:
-        // Ensure resolved canonical path does NOT escape the canonical root.
+        // Walk ancestors so escaping symlinked parents are caught even when the leaf doesn't exist.
         if let Ok(canon_target) = fs::canonicalize(&joined) {
             if !canon_target.starts_with(&self.canonical_root) {
                 return Err(SysfsError::UnsafePath(joined));
+            }
+        } else {
+            for anc in joined.ancestors().skip(1) {
+                if let Ok(canon_anc) = fs::canonicalize(anc) {
+                    if !canon_anc.starts_with(&self.canonical_root) {
+                        return Err(SysfsError::UnsafePath(joined));
+                    }
+                    break;
+                }
             }
         }
 
@@ -328,6 +337,48 @@ impl SysfsRoot {
             Ok(p) => std::fs::symlink_metadata(&p).is_ok(),
             Err(_) => false,
         }
+    }
+
+    /// Reads directory entries with `O_NOFOLLOW | O_DIRECTORY` containment on Unix.
+    pub fn read_dir(&self, path: impl AsRef<Path>) -> Result<Vec<PathBuf>, SysfsError> {
+        let full_path = self.resolve(path.as_ref())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            use std::os::unix::io::AsRawFd;
+            let mut opts = OpenOptions::new();
+            opts.read(true);
+            opts.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
+            let dir_file = opts
+                .open(&full_path)
+                .map_err(|e| SysfsError::from_io(e, full_path.clone()))?;
+            #[cfg(target_os = "linux")]
+            {
+                if let Ok(meta) = fs::symlink_metadata(&self.root_path) {
+                    if meta.file_type().is_symlink() {
+                        return Err(SysfsError::PermissionDenied(self.root_path.clone()));
+                    }
+                }
+                let proc_link = fs::read_link(format!("/proc/self/fd/{}", dir_file.as_raw_fd()))
+                    .map_err(|e| SysfsError::from_io(e, full_path.clone()))?;
+                if self.root_path == Path::new("/") {
+                    if !proc_link.starts_with("/sys") && !proc_link.starts_with("/proc") {
+                        return Err(SysfsError::UnsafePath(proc_link));
+                    }
+                } else if !proc_link.starts_with(&self.canonical_root) {
+                    return Err(SysfsError::UnsafePath(proc_link));
+                }
+            }
+            drop(dir_file);
+        }
+        let mut entries = Vec::new();
+        for entry in
+            fs::read_dir(&full_path).map_err(|e| SysfsError::from_io(e, full_path.clone()))?
+        {
+            let entry = entry.map_err(|e| SysfsError::from_io(e, full_path.clone()))?;
+            entries.push(entry.path());
+        }
+        Ok(entries)
     }
 }
 
