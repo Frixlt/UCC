@@ -879,7 +879,7 @@ mod win32 {
         }
     }
 
-    fn is_impersonated_member_of(well_known_sid: u32) -> bool {
+    fn is_impersonated_member_of(token: *mut c_void, well_known_sid: u32) -> bool {
         let mut sid_buf = [0u32; 17];
         let mut sid_len = std::mem::size_of_val(&sid_buf) as u32;
         // SAFETY: `sid_buf` is 4-byte aligned and 68 bytes (SECURITY_MAX_SID_SIZE).
@@ -895,13 +895,12 @@ mod win32 {
             return false;
         }
         let mut is_member: i32 = 0;
-        // SAFETY: Passing NULL token checks the current thread's impersonation token.
+        // SAFETY: `token` is a valid impersonation token opened with `OpenAsSelf = TRUE`
+        // and `TOKEN_QUERY`; passing it explicitly works at SecurityIdentification level
+        // (whereas NULL internally calls OpenThreadToken(..., OpenAsSelf = FALSE) and fails
+        // with ERROR_BAD_IMPERSONATION_LEVEL on SecurityIdentification tokens).
         let checked = unsafe {
-            CheckTokenMembership(
-                ptr::null_mut(),
-                sid_buf.as_ptr().cast::<c_void>(),
-                &mut is_member,
-            )
+            CheckTokenMembership(token, sid_buf.as_ptr().cast::<c_void>(), &mut is_member)
         };
         checked != 0 && is_member != 0
     }
@@ -983,10 +982,12 @@ mod win32 {
             )));
         }
 
-        let is_system = is_impersonated_member_of(WIN_LOCAL_SYSTEM_SID);
-        let is_admin = !is_system && is_impersonated_member_of(WIN_BUILTIN_ADMINISTRATORS_SID);
-        let is_interactive =
-            !is_system && !is_admin && is_impersonated_member_of(WIN_INTERACTIVE_SID);
+        let is_system = is_impersonated_member_of(token.as_raw(), WIN_LOCAL_SYSTEM_SID);
+        let is_admin =
+            !is_system && is_impersonated_member_of(token.as_raw(), WIN_BUILTIN_ADMINISTRATORS_SID);
+        let is_interactive = !is_system
+            && !is_admin
+            && is_impersonated_member_of(token.as_raw(), WIN_INTERACTIVE_SID);
 
         drop(token);
         drop(_revert_guard);

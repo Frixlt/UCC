@@ -150,7 +150,7 @@ void GuiAudit::deviceMatrixKeepsThreeIndependentModes() {
     QVERIFY(!pdTab->findChild<QComboBox*>("lidActionAc"));
     QVERIFY(!pdTab->findChild<QComboBox*>("lidActionTypeC"));
     QVERIFY(!pdTab->findChild<QComboBox*>("lidActionBat"));
-    auto *table=window.findChild<QTableWidget *>("powerDeviceTable");QVERIFY(table);QCOMPARE(table->rowCount(),4);
+    auto *table=window.findChild<QTableWidget *>("powerDeviceTable");QVERIFY(table);QTRY_COMPARE(table->rowCount(),4);
     auto *cpuGrid=window.findChild<QWidget *>("cpuPowerPolicyGrid");QVERIFY(cpuGrid);QCOMPARE(cpuGrid->findChildren<QComboBox *>().size(),9);
     auto *advPcie=window.findChild<QCheckBox *>("showAdvancedPcieDevices");QVERIFY(advPcie);QVERIFY(!advPcie->isChecked());
     auto *battery=qobject_cast<QComboBox *>(table->cellWidget(0,3));QVERIFY(battery);

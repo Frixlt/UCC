@@ -61,6 +61,7 @@ namespace ucc
   public:
     explicit MainWindow( QWidget *parent = nullptr );
     ~MainWindow() override;
+    SystemMonitor *systemMonitor() const { return m_systemMonitor.get(); }
 
   protected:
     void showEvent(QShowEvent *event) override;

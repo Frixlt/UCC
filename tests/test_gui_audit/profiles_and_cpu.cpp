@@ -44,8 +44,7 @@ void GuiAudit::profileRefreshRateSavesAndChargingLivesOutsideProfiles() {
     QVERIFY(saved["lid"].toObject()["turnOffWaterCoolerLedOnLidClose"].toBool());
     QVERIFY(!saved.contains("chargingProfile"));QVERIFY(!saved.contains("chargeType"));
     rate->setCurrentIndex(0);window.findChild<QPushButton*>("saveProfile")->click();
-    saved=QJsonDocument::fromJson(control("TestLastSavedProfile").toString().toUtf8()).object();
-    QVERIFY(!saved["display"].toObject()["useRefRate"].toBool());
+    QTRY_VERIFY(!QJsonDocument::fromJson(control("TestLastSavedProfile").toString().toUtf8()).object()["display"].toObject()["useRefRate"].toBool());
 #else
     QVERIFY(!lidOffKbd->isEnabled());QVERIFY(!lidOffWcLed->isEnabled());
 #endif
@@ -169,7 +168,7 @@ void GuiAudit::displayBrightnessCommitsOnReleaseAndIgnoresMonitorDuringDrag() {
     control("TestVisualFixture");
     ucc::MainWindow window; window.resize(1280,900); window.show();
     auto *slider = window.findChild<QSlider*>("displayBrightnessSlider"); QVERIFY(slider);
-    auto *monitor = window.findChild<ucc::SystemMonitor*>(); QVERIFY(monitor);
+    auto *monitor = window.systemMonitor(); QVERIFY(monitor);
     QTRY_VERIFY(monitor->displayBrightness() >= 0);
     QVERIFY(!slider->hasTracking());
     QCOMPARE(stats()["writes"].toArray().size(),0);
@@ -236,6 +235,7 @@ void GuiAudit::batterySettingsRaisesWindowSetsEndBeforeStart() {
     QTRY_COMPARE(limit->currentData().toString(),QString("stationary"));
     limit->setCurrentIndex(limit->findData("reduced"));
     widget.findChild<QPushButton*>("saveBatterySettings")->click();
+    QTRY_VERIFY(stats()["writes"].toArray().contains("SetChargeStartThreshold") && stats()["writes"].toArray().contains("SetChargeEndThreshold"));
     const auto wr=stats()["writes"].toArray();
     int idxStart=-1,idxEnd=-1;
     for(int i=0;i<wr.size();++i) {
