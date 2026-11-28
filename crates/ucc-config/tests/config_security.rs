@@ -86,7 +86,7 @@ fn t_cfg_01_settings_roundtrip_preserves_cpp_profile_charging_and_ctgp() {
         "chargeType": "Custom",
         "chargeStartThreshold": 50,
         "chargeEndThreshold": 80,
-        "nvidiaCTGPOffset": -5
+        "nvidiaCTGPOffset": 25
     });
 
     fs::write(&path, serde_json::to_string_pretty(&base).unwrap()).unwrap();
@@ -105,7 +105,7 @@ fn t_cfg_01_settings_roundtrip_preserves_cpp_profile_charging_and_ctgp() {
     assert_eq!(saved_prof["chargeType"], "Custom");
     assert_eq!(saved_prof["chargeStartThreshold"], 50);
     assert_eq!(saved_prof["chargeEndThreshold"], 80);
-    assert_eq!(saved_prof["nvidiaCTGPOffset"], -5);
+    assert_eq!(saved_prof["nvidiaCTGPOffset"], 25);
 
     let _ = fs::remove_dir_all(&dir);
 }

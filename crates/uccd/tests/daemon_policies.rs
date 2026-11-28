@@ -488,14 +488,22 @@ fn r06_corrupted_sleep_state_file_can_be_overwritten_and_cleared() {
 fn r08_pidlock_and_stop_daemon_fail_closed_on_unreadable_comm() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let main_path = manifest_dir.join("src/main.rs");
+    let lib_path = manifest_dir.join("src/lib.rs");
     let source = std::fs::read_to_string(&main_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", main_path.display()));
+    let lib_source = std::fs::read_to_string(&lib_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", lib_path.display()));
 
     // Check PidLock::drop ordering: must not call LOCK_UN before fs::remove_file(&self.path).
-    let drop_start = source
+    let drop_source = if source.contains("impl Drop for PidLock") {
+        &source
+    } else {
+        &lib_source
+    };
+    let drop_start = drop_source
         .find("impl Drop for PidLock")
-        .expect("impl Drop for PidLock must exist in crates/uccd/src/main.rs");
-    let drop_section = &source[drop_start..source.len().min(drop_start + 500)];
+        .expect("impl Drop for PidLock must exist in crates/uccd/src/{main,lib}.rs");
+    let drop_section = &drop_source[drop_start..drop_source.len().min(drop_start + 500)];
     if let (Some(unlock_pos), Some(remove_pos)) = (
         drop_section.find("LOCK_UN"),
         drop_section.find("remove_file"),

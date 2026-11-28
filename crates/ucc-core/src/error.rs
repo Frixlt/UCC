@@ -20,7 +20,7 @@ pub enum ValidationError {
     #[error("Invalid pump voltage code {0}: code 1 is forbidden, valid codes are {{0, 2, 3, 4}}")]
     InvalidPumpVoltage(i32),
 
-    #[error("Invalid pump speed level {0} (must be 0..=4)")]
+    #[error("Invalid pump speed level {0} (must be 0..=3; level 4/V12 is forbidden)")]
     InvalidPumpSpeedLevel(u8),
 
     #[error("Invalid frequency range: min {min} kHz > max {max} kHz")]

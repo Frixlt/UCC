@@ -28,6 +28,19 @@ pub const fn is_valid_pump_voltage_code(code: i32) -> bool {
     matches!(code, 0 | 2 | 3 | 4)
 }
 
+/// Allowed actions for the experimental hardware mode button (`0x00B0`).
+pub const VALID_MODE_BUTTON_ACTIONS: &[&str] = &[
+    "firmware",
+    "cycle_profiles",
+    "toggle_custom_max",
+    "emit_key_f14",
+];
+
+/// Returns `true` when `action` is a valid hardware mode button action.
+pub fn is_valid_mode_button_action(action: &str) -> bool {
+    VALID_MODE_BUTTON_ACTIONS.contains(&action)
+}
+
 /// IPC transport selected for the current platform/daemon runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IpcTransportKind {
@@ -359,12 +372,8 @@ pub fn profile_requires_manage_hardware(profile_json: &str) -> bool {
         || has_manual_pump_voltage
 }
 
-/// Validates that `fan.manualPumpVoltage` in a profile JSON payload never carries
-/// the forbidden code `1` (`V12`) or any out-of-range non-negative pump voltage code.
-fn validate_profile_pump_voltage(req_id: u64, profile_json: &str) -> Result<(), IpcResponse> {
-    let Ok(val) = serde_json::from_str::<Value>(profile_json) else {
-        return Ok(());
-    };
+/// Validates `fan.manualPumpVoltage` on a parsed JSON profile object.
+fn validate_raw_profile_pump_voltage(val: &Value) -> Result<(), String> {
     let Some(raw) = val.get("fan").and_then(|f| f.get("manualPumpVoltage")) else {
         return Ok(());
     };
@@ -372,37 +381,57 @@ fn validate_profile_pump_voltage(req_id: u64, profile_json: &str) -> Result<(), 
         return Ok(());
     }
     let Some(code_i64) = raw.as_i64() else {
-        return Err(IpcResponse::failure(
-            req_id,
-            "invalid fan.manualPumpVoltage; valid manual codes are 0, 2, 3, 4",
-        ));
+        return Err("invalid fan.manualPumpVoltage; valid manual codes are 0, 2, 3, 4".to_string());
     };
     if code_i64 < 0 {
         return Ok(());
     }
     let Ok(code) = i32::try_from(code_i64) else {
-        return Err(IpcResponse::failure(
-            req_id,
-            format!("invalid pump voltage code {code_i64}; valid manual codes are 0, 2, 3, 4"),
+        return Err(format!(
+            "invalid pump voltage code {code_i64}; valid manual codes are 0, 2, 3, 4"
         ));
     };
     if code == FORBIDDEN_PUMP_VOLTAGE_CODE {
-        return Err(IpcResponse::failure(
-            req_id,
-            "pump voltage code 1 (V12) is forbidden; valid manual codes are 0, 2, 3, 4",
-        ));
+        return Err(
+            "pump voltage code 1 (V12) is forbidden; valid manual codes are 0, 2, 3, 4".to_string(),
+        );
     }
     if !is_valid_pump_voltage_code(code) {
-        return Err(IpcResponse::failure(
-            req_id,
-            format!("invalid pump voltage code {code}; valid manual codes are 0, 2, 3, 4"),
+        return Err(format!(
+            "invalid pump voltage code {code}; valid manual codes are 0, 2, 3, 4"
         ));
     }
     Ok(())
 }
 
+/// Validates a profile JSON payload at the IPC/D-Bus boundary by enforcing size limits,
+/// pump voltage invariants, deserialization into [`ucc_core::UccProfile`], and
+/// [`ucc_core::UccProfile::validate`].
+pub fn validate_profile_json(profile_json: &str) -> Result<ucc_core::UccProfile, String> {
+    if profile_json.len() > MAX_IPC_FRAME_BYTES {
+        return Err(format!(
+            "param 'profileJson' exceeds max size of {MAX_IPC_FRAME_BYTES} bytes ({})",
+            profile_json.len()
+        ));
+    }
+    let raw: Value =
+        serde_json::from_str(profile_json).map_err(|e| format!("invalid profile JSON: {e}"))?;
+    if !raw.is_object() {
+        return Err("invalid profile JSON: expected JSON object".to_string());
+    }
+    validate_raw_profile_pump_voltage(&raw)?;
+    let profile: ucc_core::UccProfile =
+        serde_json::from_value(raw).map_err(|e| format!("invalid UccProfile schema: {e}"))?;
+    profile
+        .validate()
+        .map_err(|e| format!("invalid UccProfile: {e}"))?;
+    Ok(profile)
+}
+
 /// Determines the [`IpcAccessLevel`] required to invoke `req`.
-pub fn required_access_level(req: &IpcRequest) -> IpcAccessLevel {
+///
+/// Strictly fail-closed: unknown method names return `None` and must be rejected.
+pub fn required_access_level(req: &IpcRequest) -> Option<IpcAccessLevel> {
     match req.method.as_str() {
         "SetChargeStartThreshold"
         | "SetChargeEndThreshold"
@@ -411,17 +440,20 @@ pub fn required_access_level(req: &IpcRequest) -> IpcAccessLevel {
         | "SetChargingPriority"
         | "SetNVIDIAPowerOffset"
         | "SetWaterCoolerPumpVoltage"
-        | "SetMuxBootMode" => IpcAccessLevel::ManageHardware,
+        | "TurnOffWaterCoolerFan"
+        | "TurnOffWaterCoolerPump"
+        | "SetMuxBootMode"
+        | "SetModeButtonAction" => Some(IpcAccessLevel::ManageHardware),
 
         "ApplyProfile" | "AddCustomProfile" | "SaveCustomProfile" | "UpdateCustomProfile" => {
             if let Some(profile_json) = str_param(&req.params, "profileJson")
                 .or_else(|| str_param(&req.params, "profile_json"))
             {
                 if profile_requires_manage_hardware(&profile_json) {
-                    return IpcAccessLevel::ManageHardware;
+                    return Some(IpcAccessLevel::ManageHardware);
                 }
             }
-            IpcAccessLevel::Control
+            Some(IpcAccessLevel::Control)
         }
 
         "SetManualPowerMode"
@@ -455,14 +487,90 @@ pub fn required_access_level(req: &IpcRequest) -> IpcAccessLevel {
         | "SetWaterCoolerFanSpeed"
         | "SetWaterCoolerLEDColor"
         | "TurnOffWaterCoolerLED"
-        | "TurnOffWaterCoolerFan"
-        | "TurnOffWaterCoolerPump"
         | "SetWaterCoolerAutoControl"
         | "SetSensorDataCollectionStatus"
         | "SetDGpuD0Metrics"
-        | "SetMonitorHistoryHorizon" => IpcAccessLevel::Control,
+        | "SetMonitorHistoryHorizon" => Some(IpcAccessLevel::Control),
 
-        _ => IpcAccessLevel::Read,
+        "GetDeviceName"
+        | "UccdVersion"
+        | "IsDeviceSupported"
+        | "GetSystemInfoJSON"
+        | "GetDisplayModesJSON"
+        | "GetDisplayBrightness"
+        | "GetPrimeState"
+        | "GetDGpuInfoValuesJSON"
+        | "GetIGpuInfoValuesJSON"
+        | "GetCpuPowerValuesJSON"
+        | "GetCpuFrequencyLimitsJSON"
+        | "GetCpuCoreCount"
+        | "GetCpuTopologyJSON"
+        | "GetCpuFrequencyMHz"
+        | "GetAvailableGovernors"
+        | "GetAvailableEPPs"
+        | "GetActiveProfileJSON"
+        | "GetProfilesJSON"
+        | "GetCustomProfilesJSON"
+        | "GetDefaultProfilesJSON"
+        | "GetDefaultValuesProfileJSON"
+        | "GetSettingsJSON"
+        | "GetPowerState"
+        | "GetPowerPolicyJSON"
+        | "GetPowerDeviceSettingsJSON"
+        | "GetPowerDeviceStatusJSON"
+        | "GetLightbarSettingsJSON"
+        | "GetLightbarStatusJSON"
+        | "GetDriverHealthJSON"
+        | "GetMuxStateJSON"
+        | "GetFanProfileNames"
+        | "GetFanProfile"
+        | "GetFansMinSpeed"
+        | "GetFansOffAvailable"
+        | "GetChargingProfilesAvailable"
+        | "GetCurrentChargingProfile"
+        | "GetChargingPrioritiesAvailable"
+        | "GetCurrentChargingPriority"
+        | "GetChargeStartAvailableThresholds"
+        | "GetChargeEndAvailableThresholds"
+        | "GetChargeStartThreshold"
+        | "GetChargeEndThreshold"
+        | "GetChargeType"
+        | "GetFnLockSupported"
+        | "GetFnLockStatus"
+        | "GetNVIDIAPowerCTRLAvailable"
+        | "GetNVIDIAPowerCTRLDefaultPowerLimit"
+        | "GetNVIDIAPowerCTRLMaxPowerLimit"
+        | "GetCTGPAdjustmentSupported"
+        | "GetHwpDynamicBoostSupported"
+        | "GetWaterCoolerAvailable"
+        | "GetWaterCoolerSupported"
+        | "GetWaterCoolerConnected"
+        | "GetWaterCoolerFanSpeed"
+        | "GetWaterCoolerPumpLevel"
+        | "IsWaterCoolerEnabled"
+        | "IsWaterCoolerAutoControlEnabled"
+        | "GetKeyboardBacklightCapabilitiesJSON"
+        | "GetKeyboardBacklightStatesJSON"
+        | "ODMProfilesAvailable"
+        | "ODMPowerLimitsJSON"
+        | "GetMonitorHistoryHorizon"
+        | "GetSensorDataCollectionStatus"
+        | "GetFanDataCPU"
+        | "GetFanDataGPU1"
+        | "GetFanDataGPU2"
+        | "GetCustomFanProfilesJSON"
+        | "GetCustomKeyboardProfilesJSON"
+        | "GetMonitorDataSince"
+        | "GetWebcamSWStatus"
+        | "WebcamSWAvailable"
+        | "GetKeyboardBacklightControlSupported"
+        | "GetForceYUV420OutputSwitchAvailable"
+        | "GetIsX11"
+        | "TuxedoWmiAvailable"
+        | "FanHwmonAvailable"
+        | "GetModeButtonAction" => Some(IpcAccessLevel::Read),
+
+        _ => None,
     }
 }
 
@@ -482,8 +590,8 @@ fn check_payload_size(req_id: u64, param_name: &str, payload: &str) -> Result<()
 /// Dispatches a transport-agnostic [`IpcRequest`] onto [`UccdBackend`] with caller authorization.
 ///
 /// Privileged hardware mutations (`ManageHardware`: TDP, `fan.useControl == false`, charging
-/// thresholds/type, cTGP / NVIDIA power offset, manual pump voltage) require
-/// `caller_is_privileged == true`.
+/// thresholds/type, cTGP / NVIDIA power offset, manual pump voltage, turning off cooler fan/pump,
+/// mode button remapping) require `caller_is_privileged == true`.
 pub fn dispatch_json_rpc_authorized(
     backend: &dyn UccdBackend,
     req: &IpcRequest,
@@ -511,7 +619,13 @@ pub fn dispatch_json_rpc_with_identity(
         );
     }
 
-    let required = required_access_level(req);
+    let Some(required) = required_access_level(req) else {
+        return IpcResponse::failure(
+            req.id,
+            format!("authorization denied: unknown IPC method '{}'", req.method),
+        );
+    };
+
     if !caller.allows(required) {
         return IpcResponse::failure(
             req.id,
@@ -525,12 +639,9 @@ pub fn dispatch_json_rpc_with_identity(
     dispatch_inner(backend, req, caller)
 }
 
-/// Dispatches a transport-agnostic [`IpcRequest`] onto [`UccdBackend`] in a trusted/privileged
-/// caller context.
-///
-/// Use [`dispatch_json_rpc_authorized`] or [`dispatch_json_rpc_with_identity`] when serving
-/// untrusted or interactive client connections.
-pub fn dispatch_json_rpc(backend: &dyn UccdBackend, req: &IpcRequest) -> IpcResponse {
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn dispatch_json_rpc(backend: &dyn UccdBackend, req: &IpcRequest) -> IpcResponse {
     dispatch_json_rpc_authorized(backend, req, true)
 }
 
@@ -756,6 +867,9 @@ fn dispatch_inner(
         "GetIsX11" => IpcResponse::success(req.id, json!(backend.get_is_x11())),
         "TuxedoWmiAvailable" => IpcResponse::success(req.id, json!(backend.tuxedo_wmi_available())),
         "FanHwmonAvailable" => IpcResponse::success(req.id, json!(backend.fan_hwmon_available())),
+        "GetModeButtonAction" => {
+            IpcResponse::success(req.id, json!(backend.get_mode_button_action()))
+        }
 
         // --- Control ---
         "SetManualPowerMode" => {
@@ -784,11 +898,8 @@ fn dispatch_inner(
             else {
                 return IpcResponse::failure(req.id, "missing string param 'profileJson'");
             };
-            if let Err(resp) = check_payload_size(req.id, "profileJson", &profile_json) {
-                return resp;
-            }
-            if let Err(resp) = validate_profile_pump_voltage(req.id, &profile_json) {
-                return resp;
+            if let Err(err) = validate_profile_json(&profile_json) {
+                return IpcResponse::failure(req.id, err);
             }
             IpcResponse::success(req.id, json!(backend.apply_profile(&profile_json)))
         }
@@ -798,11 +909,8 @@ fn dispatch_inner(
             else {
                 return IpcResponse::failure(req.id, "missing string param 'profileJson'");
             };
-            if let Err(resp) = check_payload_size(req.id, "profileJson", &profile_json) {
-                return resp;
-            }
-            if let Err(resp) = validate_profile_pump_voltage(req.id, &profile_json) {
-                return resp;
+            if let Err(err) = validate_profile_json(&profile_json) {
+                return IpcResponse::failure(req.id, err);
             }
             IpcResponse::success(req.id, json!(backend.add_custom_profile(&profile_json)))
         }
@@ -812,11 +920,8 @@ fn dispatch_inner(
             else {
                 return IpcResponse::failure(req.id, "missing string param 'profileJson'");
             };
-            if let Err(resp) = check_payload_size(req.id, "profileJson", &profile_json) {
-                return resp;
-            }
-            if let Err(resp) = validate_profile_pump_voltage(req.id, &profile_json) {
-                return resp;
+            if let Err(err) = validate_profile_json(&profile_json) {
+                return IpcResponse::failure(req.id, err);
             }
             IpcResponse::success(req.id, json!(backend.save_custom_profile(&profile_json)))
         }
@@ -826,11 +931,8 @@ fn dispatch_inner(
             else {
                 return IpcResponse::failure(req.id, "missing string param 'profileJson'");
             };
-            if let Err(resp) = check_payload_size(req.id, "profileJson", &profile_json) {
-                return resp;
-            }
-            if let Err(resp) = validate_profile_pump_voltage(req.id, &profile_json) {
-                return resp;
+            if let Err(err) = validate_profile_json(&profile_json) {
+                return IpcResponse::failure(req.id, err);
             }
             IpcResponse::success(req.id, json!(backend.update_custom_profile(&profile_json)))
         }
@@ -845,17 +947,32 @@ fn dispatch_inner(
             let Some(brightness) = i32_param(p, "brightness") else {
                 return IpcResponse::failure(req.id, "missing int param 'brightness'");
             };
+            if !(0..=100).contains(&brightness) {
+                return IpcResponse::failure(
+                    req.id,
+                    format!("brightness {brightness} out of range 0..=100"),
+                );
+            }
             IpcResponse::success(req.id, json!(backend.set_display_brightness(brightness)))
         }
         "SetDisplayRefreshRate" => {
             let Some(display) = str_param(p, "display") else {
                 return IpcResponse::failure(req.id, "missing string param 'display'");
             };
+            if display.trim().is_empty() {
+                return IpcResponse::failure(req.id, "param 'display' must not be empty");
+            }
             let Some(refresh_rate) =
                 i32_param(p, "refreshRate").or_else(|| i32_param(p, "refresh_rate"))
             else {
                 return IpcResponse::failure(req.id, "missing int param 'refreshRate'");
             };
+            if !(1..=1000).contains(&refresh_rate) {
+                return IpcResponse::failure(
+                    req.id,
+                    format!("refreshRate {refresh_rate} out of range 1..=1000"),
+                );
+            }
             IpcResponse::success(
                 req.id,
                 json!(backend.set_display_refresh_rate(&display, refresh_rate)),
@@ -1079,6 +1196,12 @@ fn dispatch_inner(
             else {
                 return IpcResponse::failure(req.id, "missing int param 'speed'");
             };
+            if !(0..=100).contains(&speed) {
+                return IpcResponse::failure(
+                    req.id,
+                    format!("water cooler fan speed {speed} out of range 0..=100"),
+                );
+            }
             IpcResponse::success(req.id, json!(backend.set_water_cooler_fan_speed(speed)))
         }
         "SetWaterCoolerLEDColor" => {
@@ -1094,6 +1217,18 @@ fn dispatch_inner(
             let Some(mode) = i32_param(p, "mode").or_else(|| i32_param(p, "mode_val")) else {
                 return IpcResponse::failure(req.id, "missing int param 'mode'");
             };
+            if !(0..=255).contains(&red)
+                || !(0..=255).contains(&green)
+                || !(0..=255).contains(&blue)
+                || !(0..=10).contains(&mode)
+            {
+                return IpcResponse::failure(
+                    req.id,
+                    format!(
+                        "water cooler LED color/mode out of range (rgb 0..=255, mode 0..=10): ({red},{green},{blue},{mode})"
+                    ),
+                );
+            }
             IpcResponse::success(
                 req.id,
                 json!(backend.set_water_cooler_led_color(red, green, blue, mode)),
@@ -1135,6 +1270,12 @@ fn dispatch_inner(
             let Some(seconds) = i32_param(p, "seconds") else {
                 return IpcResponse::failure(req.id, "missing int param 'seconds'");
             };
+            if !(1..=86_400).contains(&seconds) {
+                return IpcResponse::failure(
+                    req.id,
+                    format!("monitor history horizon {seconds} out of range 1..=86400"),
+                );
+            }
             backend.set_monitor_history_horizon(seconds);
             IpcResponse::success(req.id, json!(true))
         }
@@ -1160,12 +1301,24 @@ fn dispatch_inner(
             let Some(value) = i32_param(p, "value") else {
                 return IpcResponse::failure(req.id, "missing int param 'value'");
             };
+            if !(0..=100).contains(&value) {
+                return IpcResponse::failure(
+                    req.id,
+                    format!("charge start threshold {value} out of range 0..=100"),
+                );
+            }
             IpcResponse::success(req.id, json!(backend.set_charge_start_threshold(value)))
         }
         "SetChargeEndThreshold" => {
             let Some(value) = i32_param(p, "value") else {
                 return IpcResponse::failure(req.id, "missing int param 'value'");
             };
+            if !(0..=100).contains(&value) {
+                return IpcResponse::failure(
+                    req.id,
+                    format!("charge end threshold {value} out of range 0..=100"),
+                );
+            }
             IpcResponse::success(req.id, json!(backend.set_charge_end_threshold(value)))
         }
         "SetChargeType" => {
@@ -1179,7 +1332,28 @@ fn dispatch_inner(
             let Some(offset) = i32_param(p, "offset") else {
                 return IpcResponse::failure(req.id, "missing int param 'offset'");
             };
+            if !(-1000..=1000).contains(&offset) {
+                return IpcResponse::failure(
+                    req.id,
+                    format!("NVIDIA power offset {offset} out of range -1000..=1000"),
+                );
+            }
             IpcResponse::success(req.id, json!(backend.set_nvidia_power_offset(offset)))
+        }
+        "SetModeButtonAction" => {
+            let Some(action) = str_param(p, "action") else {
+                return IpcResponse::failure(req.id, "missing string param 'action'");
+            };
+            if !is_valid_mode_button_action(&action) {
+                return IpcResponse::failure(
+                    req.id,
+                    format!(
+                        "invalid mode button action '{action}'; valid actions are: {}",
+                        VALID_MODE_BUTTON_ACTIONS.join(", ")
+                    ),
+                );
+            }
+            IpcResponse::success(req.id, json!(backend.set_mode_button_action(action)))
         }
         "SetWaterCoolerPumpVoltage" => {
             let Some(voltage) = i32_param(p, "voltage").or_else(|| i32_param(p, "voltage_code"))

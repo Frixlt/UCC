@@ -1,7 +1,10 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Pure domain model for UCC (Universal Control Center / Frixit Control Center).
 //!
 //! Provides core domain entities, validation invariants, fan curve calculations,
 //! power policy state machines, and CPU/charging/lighting configuration types.
+
+#![forbid(unsafe_code)]
 
 pub mod charging;
 pub mod cooling;
@@ -12,6 +15,7 @@ pub mod fan;
 pub mod led;
 pub mod power;
 pub mod profile;
+pub mod settings;
 
 // Re-exports for convenient access
 pub use charging::{ChargeType, ChargingPolicy};
@@ -36,3 +40,4 @@ pub use profile::{
     ProfileDisplay, ProfileFanControl, ProfileKeyboard, ProfileLidLighting, ProfileWebcam,
     UccProfile,
 };
+pub use settings::{default_mode_btn, ExperimentalSettings, VALID_MODE_BUTTON_ACTIONS};

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#![cfg_attr(not(windows), forbid(unsafe_code))]
+
 //! D-Bus service and client proxy interface for `com.uniwill.uccd` and `de.uniwill.uccd`.
 //!
 //! Provides D-Bus object server endpoints, client proxies, and signal definitions
@@ -11,17 +15,19 @@ pub mod named_pipe;
 pub mod proxy;
 
 pub use auth::{
-    AllowAllAuthorizer, AuthAction, Authorizer, DenyAllAuthorizer, PolkitAuthorizer,
-    TrackingAuthorizer, ACTION_CONTROL, ACTION_MANAGE_HARDWARE, ACTION_READ, LEGACY_ACTION_CONTROL,
-    LEGACY_ACTION_MANAGE_HARDWARE, LEGACY_ACTION_READ,
+    should_try_legacy_action, AllowAllAuthorizer, AuthAction, Authorizer, DenyAllAuthorizer,
+    PolkitAuthorizer, TrackingAuthorizer, ACTION_CONTROL, ACTION_MANAGE_HARDWARE, ACTION_READ,
+    LEGACY_ACTION_CONTROL, LEGACY_ACTION_MANAGE_HARDWARE, LEGACY_ACTION_READ,
 };
 pub use backend::{DefaultUccdBackend, UccdBackend};
 pub use interface::{UccdInterface, UccdLegacyInterface};
 pub use ipc::{
-    decode_frame, decode_frame_bounded, dispatch_json_rpc, dispatch_json_rpc_authorized,
-    dispatch_json_rpc_with_identity, encode_frame, is_valid_pump_voltage_code,
-    required_access_level, CallerIdentity, IpcAccessLevel, IpcFrameError, IpcRequest, IpcResponse,
-    IpcTransportKind, FORBIDDEN_PUMP_VOLTAGE_CODE, MAX_IPC_FRAME_BYTES, WINDOWS_NAMED_PIPE_PATH,
+    decode_frame, decode_frame_bounded, dispatch_json_rpc_authorized,
+    dispatch_json_rpc_with_identity, encode_frame, is_valid_mode_button_action,
+    is_valid_pump_voltage_code, required_access_level, validate_profile_json, CallerIdentity,
+    IpcAccessLevel, IpcFrameError, IpcRequest, IpcResponse, IpcTransportKind,
+    FORBIDDEN_PUMP_VOLTAGE_CODE, MAX_IPC_FRAME_BYTES, VALID_MODE_BUTTON_ACTIONS,
+    WINDOWS_NAMED_PIPE_PATH,
 };
 pub use named_pipe::{
     MockNamedPipeConnection, MockNamedPipeTransport, NamedPipeConnection, NamedPipeError,

@@ -172,8 +172,8 @@ fn profile_manual_fan_speed_and_pump_voltage_deserialization_bounds() {
         assert!(out["fan"].get("manualPumpVoltage").is_none());
     }
 
-    // 3. Out-of-range manualFanSpeed in JSON (-2, 101, 1000) normalizes to None on deserialize,
-    //    while direct struct assignment > 100 is rejected by validate().
+    // 3. Out-of-range manualFanSpeed in JSON (-2, 101, 1000) is rejected on deserialize,
+    //    and direct struct assignment > 100 is rejected by validate().
     for oob_fan in [-2i64, 101, 1000] {
         let payload = json!({
             "id": "manual-fan-oob",
@@ -182,10 +182,11 @@ fn profile_manual_fan_speed_and_pump_voltage_deserialization_bounds() {
                 "manualFanSpeed": oob_fan
             }
         });
-        let prof: UccProfile =
-            serde_json::from_value(payload).expect("out-of-range manualFanSpeed normalizes");
-        assert_eq!(prof.fan.manual_fan_speed, None);
-        assert!(prof.validate().is_ok());
+        let res: Result<UccProfile, _> = serde_json::from_value(payload);
+        assert!(
+            res.is_err(),
+            "out-of-range manualFanSpeed {oob_fan} must be rejected on deserialize"
+        );
     }
     let mut direct_oob = UccProfile::new("direct-fan-oob", "Direct Fan OOB");
     direct_oob.fan.manual_fan_speed = Some(101);

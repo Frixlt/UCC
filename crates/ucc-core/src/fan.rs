@@ -178,7 +178,7 @@ impl PumpVoltage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct PumpPoint {
     pub temp: i32,
-    /// Pump speed discrete level: 0=Off, 1=V7, 2=V8, 3=V11, 4=V12
+    /// Pump speed discrete level: 0=Off, 1=V7, 2=V8, 3=V11 (level 4/V12 is forbidden)
     pub speed: u8,
 }
 
@@ -188,11 +188,39 @@ impl PumpPoint {
     }
 
     pub fn validate(&self) -> Result<(), ValidationError> {
-        if self.speed > 4 {
+        if self.speed > 3 {
             return Err(ValidationError::InvalidPumpSpeedLevel(self.speed));
         }
         if self.temp < -20 || self.temp > 150 {
             return Err(ValidationError::InvalidTemperature { temp: self.temp });
+        }
+        Ok(())
+    }
+
+    /// Validates a pump curve slice against range and monotonicity invariants:
+    /// 1. Each point has `temp` in `-20..=150` and `speed` in `0..=3` (forbids `V12`).
+    /// 2. Temperatures are strictly monotonically increasing: `t_{i-1} < t_i`.
+    /// 3. Speeds are monotonically non-decreasing: `s_{i-1} <= s_i`.
+    pub fn validate_slice(points: &[PumpPoint]) -> Result<(), ValidationError> {
+        for (i, point) in points.iter().enumerate() {
+            point.validate()?;
+            if i > 0 {
+                let prev = &points[i - 1];
+                if point.temp <= prev.temp {
+                    return Err(ValidationError::NonMonotonicTemperature {
+                        index: i,
+                        prev: prev.temp,
+                        curr: point.temp,
+                    });
+                }
+                if point.speed < prev.speed {
+                    return Err(ValidationError::NonMonotonicSpeed {
+                        index: i,
+                        prev: prev.speed,
+                        curr: point.speed,
+                    });
+                }
+            }
         }
         Ok(())
     }
@@ -289,8 +317,8 @@ impl FanProfile {
         if !self.table_water_cooler_fan.is_empty() {
             FanCurve::validate_slice(&self.table_water_cooler_fan)?;
         }
-        for point in &self.table_pump {
-            point.validate()?;
+        if !self.table_pump.is_empty() {
+            PumpPoint::validate_slice(&self.table_pump)?;
         }
         Ok(())
     }

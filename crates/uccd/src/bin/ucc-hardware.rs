@@ -5,7 +5,9 @@
 //! Uses the unified [`uccd::select_platform_backend`] selection (`UCC_PLATFORM_BACKEND` ->
 //! `settings.platformBackend` -> `"auto"` `/dev/uwcc` -> `/dev/tuxedo_io`) so `ExecStopPost`
 //! restores firmware automatic fan control (`RamFan 1.5` auto on `uwcc` or EC auto on
-//! `tuxedo_io`) on any supported laptop.
+//! `tuxedo_io`) and clears `0x0741 BIT(0)` (`set_mode_enable(false)`) on any supported laptop.
+
+#![cfg_attr(not(windows), forbid(unsafe_code))]
 
 use std::sync::Arc;
 use ucc_config::ConfigManager;
@@ -37,8 +39,21 @@ fn run() -> i32 {
     }
 
     if args[1] == "--fan-auto" {
-        let _ = backend.set_pwup(false, 0);
-        let ok = backend.set_fans_auto().is_ok();
+        if let Err(err) = backend.set_pwup(false, 0) {
+            tracing::warn!("Failed to disable PWUP during --fan-auto: {err}");
+        }
+        if let Err(err) = backend.set_mode_enable(false) {
+            tracing::warn!(
+                "Failed to disable EC mode-enable (0x0741 BIT(0)) during --fan-auto: {err}"
+            );
+        }
+        let ok = match backend.set_fans_auto() {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::warn!("Failed to restore firmware fan auto control: {err}");
+                false
+            }
+        };
         println!(
             "Firmware fan control restore: {}",
             if ok { "OK" } else { "FAILED" }

@@ -349,7 +349,6 @@ impl PowerPolicy {
             other => other,
         };
 
-        let forced = self.manual_mode != ManualPowerMode::Auto;
         let mut minimum_rank = 0u8;
         let mut registered_apps = Vec::new();
 
@@ -368,21 +367,30 @@ impl PowerPolicy {
             }
         }
 
-        let mut overridden = forced;
-        if forced {
-            effective = match self.manual_mode {
-                ManualPowerMode::Ac => ProfileState::Ac,
-                ManualPowerMode::TypeC => ProfileState::TypeC,
-                ManualPowerMode::Bat => ProfileState::Bat,
-                ManualPowerMode::Auto => unreachable!(),
-            };
-        } else if minimum_rank > effective.rank() {
-            overridden = true;
-            effective = match minimum_rank {
-                3 => ProfileState::Ac,
-                2 => ProfileState::TypeC,
-                _ => ProfileState::Bat,
-            };
+        let mut overridden = false;
+        match self.manual_mode {
+            ManualPowerMode::Ac => {
+                overridden = true;
+                effective = ProfileState::Ac;
+            }
+            ManualPowerMode::TypeC => {
+                overridden = true;
+                effective = ProfileState::TypeC;
+            }
+            ManualPowerMode::Bat => {
+                overridden = true;
+                effective = ProfileState::Bat;
+            }
+            ManualPowerMode::Auto => {
+                if minimum_rank > effective.rank() {
+                    overridden = true;
+                    effective = match minimum_rank {
+                        3 => ProfileState::Ac,
+                        2 => ProfileState::TypeC,
+                        _ => ProfileState::Bat,
+                    };
+                }
+            }
         }
 
         let selected = if !overridden && water_cooler_connected {

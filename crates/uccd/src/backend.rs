@@ -24,7 +24,6 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
-use tracing::error;
 use ucc_config::{
     create_default_settings, default_high_performance_profile, ConfigManager, UccSettings,
 };
@@ -42,6 +41,45 @@ use zbus::zvariant::{OwnedValue, Value as ZValue};
 
 /// Environment variable overriding `settings.platformBackend` (`"auto"`, `"uwcc"`, `"tuxedo_io"`).
 pub const ENV_PLATFORM_BACKEND: &str = "UCC_PLATFORM_BACKEND";
+
+/// Valid values for `experimental.modeButton0x00b0Action` (`CONTRACT.md` §2.2).
+pub const MODE_BUTTON_ACTIONS: &[&str] = &[
+    "firmware",
+    "cycle_profiles",
+    "toggle_custom_max",
+    "emit_key_f14",
+];
+
+/// Linux `<linux/input-event-codes.h>` keycode for `KEY_F14`.
+pub const LINUX_KEY_F14: u16 = 184;
+
+/// Returns true if `action` is a supported `0x00B0` mode-button action.
+pub fn is_valid_mode_button_action(action: &str) -> bool {
+    MODE_BUTTON_ACTIONS.contains(&action)
+}
+
+/// Joins an OS worker thread up to `deadline` without spawning auxiliary threads.
+pub(crate) fn join_thread_with_deadline(
+    name: &str,
+    handle: std::thread::JoinHandle<()>,
+    deadline: Instant,
+) {
+    while !handle.is_finished() {
+        if Instant::now() >= deadline {
+            tracing::warn!("Timed out waiting for OS worker thread '{name}' to exit");
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    if let Err(payload) = handle.join() {
+        let msg = payload
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_string())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "panic payload".to_string());
+        tracing::warn!("OS worker thread '{name}' panicked before join: {msg}");
+    }
+}
 
 /// Parses a platform backend selection string (`"auto"`, `"uwcc"`, `"tuxedo_io"`).
 pub fn parse_platform_backend_choice(raw: &str) -> Option<PlatformBackendSelection> {
@@ -235,20 +273,6 @@ pub(super) struct CommittedProfileRecord {
     pub(super) hw_kb: Option<lighting_power::KeyboardRollbackSnapshot>,
 }
 
-#[derive(Default)]
-pub(super) struct SupersededUndo<'a> {
-    pub(super) hw_odm_prev: Option<i32>,
-    pub(super) wrote_odm: bool,
-    pub(super) prev_tdps: &'a [Option<i32>],
-    pub(super) tdps_written: usize,
-    pub(super) cpu_rollback: Vec<(PathBuf, String)>,
-    pub(super) charging_rb: Option<&'a display_gpu::ChargingRollback>,
-    pub(super) prev_ctgp: Option<i32>,
-    pub(super) wrote_ctgp: bool,
-    pub(super) prev_kb: Option<&'a lighting_power::KeyboardRollbackSnapshot>,
-    pub(super) wrote_kb: bool,
-}
-
 pub(super) struct InFlightTxGuard<'a> {
     pub(super) backend: &'a LiveUccdBackend,
     pub(super) tx_id: u64,
@@ -370,7 +394,7 @@ pub struct LiveUccdBackend {
 
     pub(super) sensor_data_collection: AtomicBool,
     pub(super) dgpu_d0_metrics: AtomicBool,
-    pub(super) shutting_down: AtomicBool,
+    pub(super) shutting_down: Arc<AtomicBool>,
     pub(super) shutdown_wait_expired: AtomicBool,
     pub(super) prime_degraded: AtomicBool,
     pub(super) startup_degraded: AtomicBool,
@@ -380,6 +404,8 @@ pub struct LiveUccdBackend {
     pub(super) activation_wait: Arc<(Mutex<bool>, Condvar)>,
     pub(super) in_flight_ops_wait: Arc<(Mutex<usize>, Condvar)>,
     pub(super) nvml: Arc<OnceLock<Option<Arc<NvmlWrapper>>>>,
+    pub(super) nvml_init_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+    pub(super) mode_button_custom_max_prev: Mutex<Option<String>>,
     pub(super) primed_read_only: AtomicBool,
     pub(super) nvidia_default_power_limit_w: Mutex<Option<(String, f64)>>,
     pub(super) nvidia_power_offset: Mutex<Option<i32>>,
@@ -569,7 +595,7 @@ impl LiveUccdBackend {
             lid_controller: Mutex::new(LidController::new(deps.lid_policy)),
             sensor_data_collection: AtomicBool::new(true),
             dgpu_d0_metrics: AtomicBool::new(true),
-            shutting_down: AtomicBool::new(false),
+            shutting_down: Arc::new(AtomicBool::new(false)),
             shutdown_wait_expired: AtomicBool::new(false),
             prime_degraded: AtomicBool::new(false),
             startup_degraded: AtomicBool::new(false),
@@ -579,6 +605,8 @@ impl LiveUccdBackend {
             activation_wait: Arc::new((Mutex::new(false), Condvar::new())),
             in_flight_ops_wait: Arc::new((Mutex::new(0), Condvar::new())),
             nvml,
+            nvml_init_handle: Mutex::new(None),
+            mode_button_custom_max_prev: Mutex::new(None),
             primed_read_only: AtomicBool::new(false),
             nvidia_default_power_limit_w: Mutex::new(None),
             nvidia_power_offset: Mutex::new(None),
@@ -672,20 +700,31 @@ impl LiveUccdBackend {
         );
         backend.load_aquaris_saved_state_from(Path::new(cooling::AQUARIS_CONFIG_PATH));
 
-        // Initialize NVML on a detached background thread and attach it once ready.
+        // Initialize NVML on a tracked background thread and attach it once ready, aborting
+        // cleanly if daemon shutdown begins before initialization completes.
         let nvml_slot = Arc::clone(&backend.nvml);
         let telemetry_arc = Arc::clone(&backend.telemetry);
         let sysfs_bg = Arc::clone(&backend.sysfs);
         let history_bg = Arc::clone(&backend.history);
         let sys_root_bg = backend.sys_root.clone();
-        let _ = std::thread::Builder::new()
+        let shutting_down_bg = Arc::clone(&backend.shutting_down);
+        match std::thread::Builder::new()
             .name("uccd-nvml-init".to_string())
             .spawn(move || {
+                if shutting_down_bg.load(Ordering::SeqCst) {
+                    return;
+                }
                 let initialized = NvmlWrapper::new(NvidiaPowerGuard::default())
                     .ok()
                     .map(Arc::new);
+                if shutting_down_bg.load(Ordering::SeqCst) {
+                    return;
+                }
                 let _ = nvml_slot.set(initialized.clone());
                 if let Some(nvml) = initialized {
+                    if shutting_down_bg.load(Ordering::SeqCst) {
+                        return;
+                    }
                     let mut tel = telemetry_arc.lock().unwrap_or_else(|e| e.into_inner());
                     let d0 = tel.dgpu_d0_metrics();
                     *tel = TelemetryCollector::new(
@@ -699,7 +738,14 @@ impl LiveUccdBackend {
                     );
                     tel.set_dgpu_d0_metrics(d0);
                 }
-            });
+            }) {
+            Ok(handle) => {
+                *backend.lock_mutex(&backend.nvml_init_handle) = Some(handle);
+            }
+            Err(err) => {
+                tracing::warn!("Failed to spawn uccd-nvml-init worker thread: {err}");
+            }
+        }
 
         backend
     }
@@ -773,14 +819,127 @@ impl LiveUccdBackend {
         }
     }
 
-    /// Polls one pending kernel WMI hotkey event when running on `UwccBackend`.
+    /// Takes the tracked `uccd-nvml-init` worker `JoinHandle`, if still present.
+    pub(crate) fn take_nvml_init_handle(&self) -> Option<std::thread::JoinHandle<()>> {
+        self.lock_mutex(&self.nvml_init_handle).take()
+    }
+
+    /// Polls one pending kernel WMI hotkey event when running on `UwccBackend` (or `Mock`).
     pub fn poll_uwcc_wmi_event(
         &self,
     ) -> Result<Option<ucc_hardware::UwccWmiEvent>, ucc_hardware::PlatformError> {
-        if self.platform.kind() != PlatformBackendKind::Uwcc {
-            return Ok(None);
+        if !matches!(
+            self.platform.kind(),
+            PlatformBackendKind::Uwcc | PlatformBackendKind::Mock
+        ) {
+            return Err(ucc_hardware::PlatformError::Unsupported(
+                "WMI event polling requires UwccBackend",
+            ));
         }
         self.platform.poll_wmi_event()
+    }
+
+    /// Returns the configured experimental `0x00B0` mode-button action (`"firmware"` by default).
+    pub fn mode_button_action(&self) -> String {
+        let action = self.get_mode_button_action_impl();
+        if is_valid_mode_button_action(&action) {
+            action
+        } else {
+            "firmware".to_string()
+        }
+    }
+
+    /// Synchronizes EC `0x0741 BIT(0)` (`AP_EXIST`) with `experimental.modeButton0x00b0Action`.
+    pub fn sync_mode_button_ec_enable(&self, force_write_disable: bool) {
+        if ucc_config::is_read_only_preview() || self.is_vendor_unsupported() {
+            return;
+        }
+        let enable = self.mode_button_action() != "firmware";
+        if enable || force_write_disable {
+            if let Err(err) = self.platform.set_mode_enable(enable) {
+                tracing::warn!("Failed to set EC mode-enable (0x0741 BIT(0)) to {enable}: {err}");
+            }
+        }
+    }
+
+    /// Executes the configured `0x00B0` mode-button action off the 50ms WMI polling thread.
+    pub fn handle_mode_button_action(
+        &self,
+        action: &str,
+        emitter: Option<&dyn ucc_hardware::UinputEmitter>,
+    ) {
+        use ucc_dbus::UccdBackend as _;
+        match action {
+            "firmware" => {}
+            "emit_key_f14" => {
+                if let Some(em) = emitter {
+                    if let Err(err) = em.emit_key_click(LINUX_KEY_F14) {
+                        tracing::warn!("Failed emitting KEY_F14 for 0x00B0 mode button: {err}");
+                    }
+                } else {
+                    tracing::warn!(
+                        "Cannot emit KEY_F14 for 0x00B0 mode button: /dev/uinput unavailable"
+                    );
+                }
+            }
+            "cycle_profiles" => {
+                let next_id = {
+                    let settings = self.read_rw(&self.settings);
+                    let active_id = self.read_rw(&self.active_profile).id.clone();
+                    let mut ids: Vec<String> = settings.profiles.keys().cloned().collect();
+                    ids.sort();
+                    if ids.is_empty() {
+                        None
+                    } else {
+                        let cur_idx = ids.iter().position(|id| id == &active_id);
+                        let next_idx = cur_idx.map_or(0, |i| (i + 1) % ids.len());
+                        Some(ids[next_idx].clone())
+                    }
+                };
+                if let Some(id) = next_id {
+                    if !self.set_active_profile(&id) {
+                        tracing::warn!("0x00B0 cycle_profiles failed to activate profile '{id}'");
+                    }
+                }
+            }
+            "toggle_custom_max" => {
+                let prev_id = self.lock_mutex(&self.mode_button_custom_max_prev).take();
+                if let Some(prev) = prev_id {
+                    let _ = self.set_temp_profile("");
+                    if !prev.is_empty() && self.read_rw(&self.active_profile).id != prev {
+                        if !self.set_active_profile(&prev) {
+                            tracing::warn!(
+                                "0x00B0 toggle_custom_max failed to restore previous profile '{prev}'"
+                            );
+                        }
+                    }
+                } else {
+                    let current_id = self.read_rw(&self.active_profile).id.clone();
+                    let target_profile = {
+                        let settings = self.read_rw(&self.settings);
+                        settings
+                            .get_profile("__high_performance__")
+                            .or_else(|| settings.get_profile("high_performance"))
+                            .cloned()
+                            .unwrap_or_else(default_high_performance_profile)
+                    };
+                    let ok = self.set_temp_profile(&target_profile.id)
+                        || serde_json::to_string(&target_profile)
+                            .ok()
+                            .is_some_and(|json| self.apply_profile(&json));
+                    if ok {
+                        *self.lock_mutex(&self.mode_button_custom_max_prev) = Some(current_id);
+                    } else {
+                        tracing::warn!(
+                            "0x00B0 toggle_custom_max failed to apply high-performance profile"
+                        );
+                    }
+                }
+            }
+            other => {
+                tracing::warn!("Ignoring unknown 0x00B0 mode-button action '{other}'");
+            }
+        }
     }
 
     /// Returns the most recently sampled real tachometer RPM for `fan_idx`, if supported.
@@ -995,7 +1154,7 @@ impl LiveUccdBackend {
         }
         let test_path = self.sys_root.join("run/ucc/sleep-state.json");
         if std::fs::symlink_metadata(&test_path).is_ok() {
-            let owner_uid = unsafe { nix::libc::geteuid() };
+            let owner_uid = nix::unistd::geteuid().as_raw();
             return Some(SleepStateStore::new(test_path, owner_uid));
         }
         None
@@ -1165,6 +1324,7 @@ impl LiveUccdBackend {
             let _ = self.tick_fans_once();
         }
         if !self.shutting_down.load(Ordering::SeqCst) {
+            self.sync_mode_button_ec_enable(false);
             self.mark_startup_degraded(false);
             self.set_activation_pending(false);
         }
@@ -1256,7 +1416,8 @@ impl LiveUccdBackend {
         }
     }
 
-    /// Tears down transient BLE cooler state before system suspend (`PrepareForSleep(true)`).
+    /// Tears down transient BLE cooler state and hands EC control cleanly back to firmware
+    /// (`set_mode_enable(false)` + `set_fans_auto()`) before system suspend (`PrepareForSleep(true)`).
     pub fn on_system_suspend(&self) {
         self.cooler_suspending.store(true, Ordering::SeqCst);
         self.lock_mutex(&self.cooler_controller)
@@ -1267,9 +1428,22 @@ impl LiveUccdBackend {
             });
         }
         self.sync_water_cooler_pwup(false);
+        if !ucc_config::is_read_only_preview() && !self.is_vendor_unsupported() {
+            if let Err(err) = self.platform.set_mode_enable(false) {
+                tracing::warn!(
+                    "Failed to disable EC mode-enable (0x0741 BIT(0)) before suspend: {err}"
+                );
+            }
+            if let Err(err) = self.platform.set_fans_auto() {
+                tracing::warn!(
+                    "Failed to restore fans to firmware auto control before suspend: {err}"
+                );
+            }
+        }
     }
 
-    /// Restores lightbar idle state on resume from sleep without repeating welcome animation (`ISSUE-04`).
+    /// Restores lightbar idle state and experimental mode-button intercept on resume from sleep
+    /// without repeating welcome animation (`ISSUE-04`).
     pub fn on_system_resume(&self) {
         self.cooler_suspending.store(false, Ordering::SeqCst);
         self.lock_mutex(&self.cooler_controller)
@@ -1285,6 +1459,7 @@ impl LiveUccdBackend {
         if !self.is_lid_closed() {
             self.restore_lid_lighting();
         }
+        self.sync_mode_button_ec_enable(false);
     }
 
     pub fn config_recovered_at_startup(&self) -> bool {
@@ -1299,6 +1474,13 @@ impl LiveUccdBackend {
     pub fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
         self.fan_control_enabled.store(false, Ordering::SeqCst);
+        if let Some(handle) = self.take_nvml_init_handle() {
+            join_thread_with_deadline(
+                "uccd-nvml-init",
+                handle,
+                Instant::now() + std::time::Duration::from_millis(500),
+            );
+        }
         if ucc_config::is_read_only_preview() || self.is_vendor_unsupported() {
             return;
         }
@@ -1313,6 +1495,11 @@ impl LiveUccdBackend {
             self.lightbar_animating.store(false, Ordering::SeqCst);
         }
         *self.lock_mutex(&self.temporary_fan_curves) = None;
+        if let Err(err) = self.platform.set_mode_enable(false) {
+            tracing::warn!(
+                "Failed to disable EC mode-enable (0x0741 BIT(0)) during shutdown: {err}"
+            );
+        }
         let auto_res = {
             let mut ctrl = self.lock_mutex(&self.fan_controller);
             ctrl.clear_temporary_curves();
@@ -1320,7 +1507,9 @@ impl LiveUccdBackend {
                 .map_err(|e| e.to_string())
         };
         if let Err(err) = auto_res {
-            error!("Failed to restore fans to firmware auto control during shutdown: {err}");
+            tracing::warn!(
+                "Failed to restore fans to firmware auto control during shutdown: {err}"
+            );
         }
     }
 }

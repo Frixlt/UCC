@@ -8,7 +8,8 @@
   <vendor_url>https://github.com/Frixlt/UCC</vendor_url>
 
   <!--
-    Read-only queries: any active session may call these without authentication.
+    Read-only queries: any active session may call these without authentication,
+    including GetModeButtonAction and hardware telemetry reads.
   -->
   <action id="com.uniwill.uccd.read">
     <description>Read hardware status from UCC daemon</description>
@@ -22,8 +23,8 @@
 
   <!--
     Normal control operations: profile switching, keyboard backlight,
-    display brightness, cooler fan/pump controls and curves, keyboard/system profile
-    editing and application, charging profile.
+    display brightness, cooler fan speed/curves and LED, keyboard/system profile
+    editing and application (without privileged hardware overrides).
     Allowed for the active session user without prompting for a password.
   -->
   <action id="com.uniwill.uccd.control">
@@ -37,12 +38,14 @@
   </action>
 
   <!--
-    Dangerous hardware operations: setting TDP, disabling fans, setting
-    arbitrary charge thresholds and charge type.
+    Dangerous hardware operations: setting TDP, disabling fans, turning off
+    water cooler fan or pump, setting manual pump voltage, setting arbitrary
+    charge thresholds/profile/priority/type, MUX boot mode, NVIDIA cTGP offset,
+    and remapping the hardware mode button (SetModeButtonAction).
     Requires admin authentication (password prompt).
   -->
   <action id="com.uniwill.uccd.manage-hardware">
-    <description>Manage dangerous hardware settings (TDP, fans, power)</description>
+    <description>Manage dangerous hardware settings (TDP, fans, cooler pump/fan off, power, mode button)</description>
     <message>Authentication is required to change critical hardware settings. This could affect system stability.</message>
     <defaults>
       <allow_any>no</allow_any>

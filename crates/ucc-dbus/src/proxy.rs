@@ -430,6 +430,12 @@ pub mod primary {
 
         #[zbus(name = "GetCpuFrequencyMHz")]
         fn get_cpu_frequency_mhz(&self) -> zbus::Result<i32>;
+
+        #[zbus(name = "GetModeButtonAction")]
+        fn get_mode_button_action(&self) -> zbus::Result<String>;
+
+        #[zbus(name = "SetModeButtonAction")]
+        fn set_mode_button_action(&self, action: &str) -> zbus::Result<bool>;
     }
 }
 
@@ -863,6 +869,12 @@ pub mod legacy {
 
         #[zbus(name = "GetCpuFrequencyMHz")]
         fn get_cpu_frequency_mhz(&self) -> zbus::Result<i32>;
+
+        #[zbus(name = "GetModeButtonAction")]
+        fn get_mode_button_action(&self) -> zbus::Result<String>;
+
+        #[zbus(name = "SetModeButtonAction")]
+        fn set_mode_button_action(&self, action: &str) -> zbus::Result<bool>;
     }
 }
 

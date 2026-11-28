@@ -35,25 +35,31 @@ fn pipe_sddl_default_policy_allows_local_principals_and_denies_remote_or_anonymo
 fn pipe_sddl_validator_rejects_unprotected_or_overly_permissive_descriptors() {
     // Missing protected DACL flag 'P'
     assert_eq!(
-        PipeAclPolicy::parse_and_validate("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)"),
+        PipeAclPolicy::parse_and_validate("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019b;;;IU)"),
         Err(PipeAclError::MissingProtectedDacl)
     );
 
     // Forbidden Everyone (WD)
     assert_eq!(
-        PipeAclPolicy::parse_and_validate("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)(A;;GR;;;WD)"),
+        PipeAclPolicy::parse_and_validate(
+            "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019b;;;IU)(A;;GR;;;WD)"
+        ),
         Err(PipeAclError::ForbiddenAllowSid("WD".to_string()))
     );
 
     // Forbidden Anonymous (AN)
     assert_eq!(
-        PipeAclPolicy::parse_and_validate("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)(A;;GR;;;AN)"),
+        PipeAclPolicy::parse_and_validate(
+            "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019b;;;IU)(A;;GR;;;AN)"
+        ),
         Err(PipeAclError::ForbiddenAllowSid("AN".to_string()))
     );
 
     // Forbidden Network (NU)
     assert_eq!(
-        PipeAclPolicy::parse_and_validate("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)(A;;GR;;;NU)"),
+        PipeAclPolicy::parse_and_validate(
+            "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019b;;;IU)(A;;GR;;;NU)"
+        ),
         Err(PipeAclError::ForbiddenAllowSid("NU".to_string()))
     );
 
@@ -65,7 +71,7 @@ fn pipe_sddl_validator_rejects_unprotected_or_overly_permissive_descriptors() {
 
     // Missing required Built-in Administrators (BA)
     assert_eq!(
-        PipeAclPolicy::parse_and_validate("D:P(A;;GA;;;SY)(A;;GRGW;;;IU)"),
+        PipeAclPolicy::parse_and_validate("D:P(A;;GA;;;SY)(A;;0x0012019b;;;IU)"),
         Err(PipeAclError::MissingRequiredSid("BA".to_string()))
     );
 }
@@ -107,7 +113,7 @@ fn authorization_blocks_unprivileged_manage_hardware_and_allows_read_control() {
         method: "GetChargeStartThreshold".to_string(),
         params: json!({}),
     };
-    assert_eq!(required_access_level(&read_req), IpcAccessLevel::Read);
+    assert_eq!(required_access_level(&read_req), Some(IpcAccessLevel::Read));
     let read_resp = dispatch_json_rpc_authorized(&backend, &read_req, false);
     assert!(read_resp.ok);
 
@@ -116,7 +122,10 @@ fn authorization_blocks_unprivileged_manage_hardware_and_allows_read_control() {
         method: "SetDisplayBrightness".to_string(),
         params: json!({ "brightness": 75 }),
     };
-    assert_eq!(required_access_level(&control_req), IpcAccessLevel::Control);
+    assert_eq!(
+        required_access_level(&control_req),
+        Some(IpcAccessLevel::Control)
+    );
     let control_resp = dispatch_json_rpc_authorized(&backend, &control_req, false);
     assert!(control_resp.ok);
     assert_eq!(control_resp.result, Some(json!(true)));
@@ -181,7 +190,7 @@ fn authorization_blocks_unprivileged_manage_hardware_and_allows_read_control() {
     for req in &privileged_requests {
         assert_eq!(
             required_access_level(req),
-            IpcAccessLevel::ManageHardware,
+            Some(IpcAccessLevel::ManageHardware),
             "method '{}' must require ManageHardware",
             req.method
         );
@@ -347,29 +356,34 @@ fn named_pipe_server_serves_sessions_enforces_acl_bounds_and_shuts_down_cleanly(
 #[test]
 fn pipe_sddl_validator_enforces_case_insensitivity_strict_sids_and_iu_rights_allowlist() {
     // Lowercase ACE types, rights, and SIDs normalize cleanly to uppercase.
-    let lower = PipeAclPolicy::parse_and_validate("D:P(a;;ga;;;sy)(a;;ga;;;ba)(a;;grgw;;;iu)")
-        .expect("lowercase valid SDDL should normalize and pass");
+    let lower =
+        PipeAclPolicy::parse_and_validate("D:P(a;;ga;;;sy)(a;;ga;;;ba)(a;;0x0012019b;;;iu)")
+            .expect("lowercase valid SDDL should normalize and pass");
     assert!(lower.allows_sid("SY"));
     assert!(lower.allows_sid("BA"));
     assert!(lower.allows_sid("IU"));
 
     // Lowercase forbidden SID (wd) is rejected after normalization.
     assert_eq!(
-        PipeAclPolicy::parse_and_validate("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)(a;;gr;;;wd)"),
+        PipeAclPolicy::parse_and_validate(
+            "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019b;;;IU)(a;;gr;;;wd)"
+        ),
         Err(PipeAclError::ForbiddenAllowSid("WD".to_string()))
     );
 
     // Raw numeric Everyone SID (S-1-1-0) is rejected.
     assert_eq!(
         PipeAclPolicy::parse_and_validate(
-            "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)(A;;GR;;;S-1-1-0)"
+            "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019b;;;IU)(A;;GR;;;S-1-1-0)"
         ),
         Err(PipeAclError::ForbiddenAllowSid("S-1-1-0".to_string()))
     );
 
     // Object Allow ACE (OA) for a non-allowlisted SID is rejected.
     assert_eq!(
-        PipeAclPolicy::parse_and_validate("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)(OA;;GR;;;WD)"),
+        PipeAclPolicy::parse_and_validate(
+            "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019b;;;IU)(OA;;GR;;;WD)"
+        ),
         Err(PipeAclError::ForbiddenAllowSid("WD".to_string()))
     );
 
@@ -395,7 +409,7 @@ fn profile_nvidia_ctgp_offset_and_manual_pump_voltage_require_manage_hardware() 
     };
     assert_eq!(
         required_access_level(&ctgp_req),
-        IpcAccessLevel::ManageHardware
+        Some(IpcAccessLevel::ManageHardware)
     );
     let ctgp_denied = dispatch_json_rpc_authorized(&backend, &ctgp_req, false);
     assert!(!ctgp_denied.ok);
@@ -414,7 +428,7 @@ fn profile_nvidia_ctgp_offset_and_manual_pump_voltage_require_manage_hardware() 
     };
     assert_eq!(
         required_access_level(&pump_req),
-        IpcAccessLevel::ManageHardware
+        Some(IpcAccessLevel::ManageHardware)
     );
     let pump_denied = dispatch_json_rpc_authorized(&backend, &pump_req, false);
     assert!(!pump_denied.ok);
@@ -432,7 +446,10 @@ fn profile_nvidia_ctgp_offset_and_manual_pump_voltage_require_manage_hardware() 
             "profileJson": r#"{"nvidiaCTGPOffset":0,"fan":{"manualPumpVoltage":null}}"#
         }),
     };
-    assert_eq!(required_access_level(&benign_req), IpcAccessLevel::Control);
+    assert_eq!(
+        required_access_level(&benign_req),
+        Some(IpcAccessLevel::Control)
+    );
 }
 
 #[test]
@@ -444,7 +461,10 @@ fn canonical_dbus_method_casing_and_display_refresh_rate_dispatch() {
         method: "SetDisplayRefreshRate".to_string(),
         params: json!({ "display": "eDP-1", "refreshRate": 144 }),
     };
-    assert_eq!(required_access_level(&refresh_req), IpcAccessLevel::Control);
+    assert_eq!(
+        required_access_level(&refresh_req),
+        Some(IpcAccessLevel::Control)
+    );
     let refresh_resp = dispatch_json_rpc_authorized(&backend, &refresh_req, false);
     assert!(refresh_resp.ok);
     assert_eq!(refresh_resp.result, Some(json!(false)));
@@ -454,7 +474,7 @@ fn canonical_dbus_method_casing_and_display_refresh_rate_dispatch() {
         method: "GetDGpuInfoValuesJSON".to_string(),
         params: json!({}),
     };
-    assert_eq!(required_access_level(&dgpu_req), IpcAccessLevel::Read);
+    assert_eq!(required_access_level(&dgpu_req), Some(IpcAccessLevel::Read));
     let dgpu_resp = dispatch_json_rpc_authorized(&backend, &dgpu_req, false);
     assert!(dgpu_resp.ok);
     assert_eq!(dgpu_resp.result, Some(json!("{}")));
@@ -464,7 +484,7 @@ fn canonical_dbus_method_casing_and_display_refresh_rate_dispatch() {
         method: "GetAvailableEPPs".to_string(),
         params: json!({}),
     };
-    assert_eq!(required_access_level(&epps_req), IpcAccessLevel::Read);
+    assert_eq!(required_access_level(&epps_req), Some(IpcAccessLevel::Read));
     let epps_resp = dispatch_json_rpc_authorized(&backend, &epps_req, false);
     assert!(epps_resp.ok);
     assert_eq!(epps_resp.result, Some(json!("[]")));
@@ -474,7 +494,10 @@ fn canonical_dbus_method_casing_and_display_refresh_rate_dispatch() {
         method: "SetWaterCoolerLEDColor".to_string(),
         params: json!({ "red": 255, "green": 64, "blue": 0, "mode": 1 }),
     };
-    assert_eq!(required_access_level(&led_req), IpcAccessLevel::Control);
+    assert_eq!(
+        required_access_level(&led_req),
+        Some(IpcAccessLevel::Control)
+    );
     let led_resp = dispatch_json_rpc_authorized(&backend, &led_req, false);
     assert!(led_resp.ok);
     assert_eq!(led_resp.result, Some(json!(true)));
@@ -488,6 +511,7 @@ fn profile_negative_manual_pump_voltage_sentinel_is_not_escalated_and_v12_is_rej
 
     // -1 sentinel means unset manual pump voltage (not ManageHardware)
     let unset_profile = json!({
+        "id": "balanced",
         "name": "Balanced",
         "fan": { "useControl": true, "manualPumpVoltage": -1 }
     })
@@ -497,7 +521,10 @@ fn profile_negative_manual_pump_voltage_sentinel_is_not_escalated_and_v12_is_rej
         method: "ApplyProfile".into(),
         params: json!({ "profile_json": unset_profile }),
     };
-    assert_eq!(required_access_level(&req_unset), IpcAccessLevel::Control);
+    assert_eq!(
+        required_access_level(&req_unset),
+        Some(IpcAccessLevel::Control)
+    );
     let resp_unset = dispatch_json_rpc_with_identity(&backend, &req_unset, &interactive);
     assert!(
         resp_unset.ok,
@@ -518,7 +545,7 @@ fn profile_negative_manual_pump_voltage_sentinel_is_not_escalated_and_v12_is_rej
         };
         assert_eq!(
             required_access_level(&req_v12),
-            IpcAccessLevel::ManageHardware
+            Some(IpcAccessLevel::ManageHardware)
         );
         let resp_v12 = dispatch_json_rpc_with_identity(&backend, &req_v12, &privileged);
         assert!(
@@ -913,7 +940,7 @@ fn win32_named_pipe_roundtrip_and_sddl_enforcement() {
     // Reject overly permissive SDDL (Everyone / WD) before creating any Win32 pipe handle.
     let bad_sddl = Win32NamedPipeTransport::new(
         &pipe_path,
-        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)(A;;GR;;;WD)",
+        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019b;;;IU)(A;;GR;;;WD)",
     );
     assert!(matches!(
         bad_sddl,

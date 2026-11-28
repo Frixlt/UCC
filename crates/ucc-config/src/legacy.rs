@@ -14,6 +14,7 @@ pub const DEFAULT_SETTINGS_FILE: &str = "/etc/ucc/settings";
 const MAX_LEGACY_SETTINGS_BYTES: u64 = 16 * 1024 * 1024;
 
 use crate::error::ConfigError;
+use crate::persistence::append_suffix;
 
 fn read_bounded_to_string(path: &Path) -> std::io::Result<String> {
     use std::io::Read as _;
@@ -226,19 +227,30 @@ impl SettingsManager {
         if let Some(s) = parsed.get("chargeType").and_then(|v| v.as_str()) {
             settings.charge_type = Some(s.to_string());
         }
-        if let Some(i) = parsed.get("chargeStartThreshold").and_then(|v| v.as_i64()) {
-            settings.charge_start_threshold = Some(i as i32);
+        if let Some(i) = parsed
+            .get("chargeStartThreshold")
+            .and_then(|v| v.as_i64())
+            .and_then(|v| i32::try_from(v).ok())
+        {
+            settings.charge_start_threshold = Some(i);
         }
-        if let Some(i) = parsed.get("chargeEndThreshold").and_then(|v| v.as_i64()) {
-            settings.charge_end_threshold = Some(i as i32);
+        if let Some(i) = parsed
+            .get("chargeEndThreshold")
+            .and_then(|v| v.as_i64())
+            .and_then(|v| i32::try_from(v).ok())
+        {
+            settings.charge_end_threshold = Some(i);
         }
 
         // Parse ycbcr420Workaround array matching C++ structure
         if let Some(ycbcr) = parsed.get("ycbcr420Workaround").and_then(|v| v.as_array()) {
             let mut cards = Vec::new();
             for (i, card_val) in ycbcr.iter().enumerate() {
+                let Ok(card_idx) = i32::try_from(i) else {
+                    break;
+                };
                 let mut card = YCbCr420Card {
-                    card: i as i32,
+                    card: card_idx,
                     ports: Vec::new(),
                 };
                 if let Some(obj) = card_val.as_object() {
@@ -400,8 +412,8 @@ impl SettingsManager {
 
         // Fallback to .bak or .backup
         let candidate_backups = [
-            PathBuf::from(format!("{}.bak", self.settings_file.display())),
-            PathBuf::from(format!("{}.backup", self.settings_file.display())),
+            append_suffix(&self.settings_file, ".bak"),
+            append_suffix(&self.settings_file, ".backup"),
             self.settings_file.with_extension("json.backup"),
             self.settings_file.with_extension("bak"),
         ];

@@ -8,9 +8,9 @@
 use nix::libc;
 use nix::sys::stat::fstat;
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
@@ -202,15 +202,11 @@ impl SleepStateStore {
             .parent()
             .ok_or_else(|| "Invalid sleep snapshot path".to_string())?;
         if create {
-            if let Err(err) = fs::create_dir(dir) {
+            let mut builder = DirBuilder::new();
+            builder.mode(0o700);
+            if let Err(err) = builder.create(dir) {
                 if err.kind() != std::io::ErrorKind::AlreadyExists {
                     return Err("Cannot create sleep snapshot directory".to_string());
-                }
-            } else {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
                 }
             }
         }
@@ -255,6 +251,40 @@ pub fn prepare_sleep(store: &SleepStateStore, ops: &dyn SleepOperations) -> Resu
     state.was_active = true;
     store.save(&state)?;
     ops.stop_daemon()
+}
+
+/// Runs `prepare_sleep` and invokes `restore_ec` ONLY when `prepare_sleep` (including `stop_daemon`)
+/// succeeds, ensuring EC registers are never mutated concurrently with a still-running `uccd`.
+pub fn prepare_sleep_with_ec_handoff<F>(
+    store: &SleepStateStore,
+    ops: &dyn SleepOperations,
+    restore_ec: F,
+) -> Result<(), String>
+where
+    F: FnOnce(),
+{
+    prepare_sleep(store, ops)?;
+    restore_ec();
+    Ok(())
+}
+
+/// Resolves the `systemctl` executable path.
+///
+/// Outside test builds (`allow_test_override == false`), `UCC_SYSTEMCTL` is strictly ignored so
+/// an unprivileged or poisoned environment cannot redirect privileged root `ucc-sleep` execution.
+pub fn resolve_systemctl_bin(env_override: Option<&str>, allow_test_override: bool) -> String {
+    if allow_test_override {
+        if let Some(custom) = env_override {
+            if !custom.trim().is_empty() {
+                return custom.to_string();
+            }
+        }
+    }
+    if Path::new("/usr/bin/systemctl").exists() {
+        "/usr/bin/systemctl".to_string()
+    } else {
+        "systemctl".to_string()
+    }
 }
 
 pub fn resume_sleep(store: &SleepStateStore, ops: &dyn SleepOperations) -> Result<(), String> {

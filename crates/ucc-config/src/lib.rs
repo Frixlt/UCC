@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Configuration crate for Frixit Control Center.
 //!
 //! Handles:

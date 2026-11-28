@@ -1,7 +1,4 @@
-use ucc_core::{
-    ChargeType, FanPoint, LegacyFanDto, LegacyFanPointDto, LegacyProfileDto, PumpPoint,
-    ValidationError,
-};
+use ucc_core::{ChargeType, LegacyFanDto, LegacyFanPointDto, LegacyProfileDto, ValidationError};
 
 #[test]
 fn legacy_profile_rejects_negative_core_ids() {
@@ -26,118 +23,92 @@ fn legacy_profile_never_shifts_tdp_slot_by_filtering_entries() {
 }
 
 #[test]
-fn legacy_profile_dto_clamping_and_roundtrip_boundaries() {
-    // 1. Out-of-range fan/charging values and negative pump sentinel follow the clamping & None-mapping contract.
-    let dto = LegacyProfileDto {
-        id: "clamp-boundaries".to_string(),
-        name: "Clamp Boundaries".to_string(),
+fn legacy_profile_dto_rejects_out_of_range_and_preserves_valid_boundaries() {
+    // 1. Out-of-range fan/pump/charging values must be rejected rather than silently clamped or dropped.
+    let bad_manual_fan = LegacyProfileDto {
+        id: "bad-fan".to_string(),
+        name: "Bad Fan".to_string(),
         fan: Some(LegacyFanDto {
             use_control: true,
             fan_profile: "fan-custom".to_string(),
             same_speed: false,
             auto_control_wc: false,
-            manual_fan_speed: 150,   // > 100 -> None
-            manual_pump_voltage: -1, // negative legacy sentinel -> None
+            manual_fan_speed: 150,
+            manual_pump_voltage: -1,
             enable_water_cooler: true,
-            table_cpu: vec![
-                LegacyFanPointDto {
-                    temp: 30,
-                    speed: -25,
-                }, // clamped to 0
-                LegacyFanPointDto {
-                    temp: 80,
-                    speed: 140,
-                }, // clamped to 100
-            ],
-            table_gpu: vec![
-                LegacyFanPointDto {
-                    temp: 35,
-                    speed: -1,
-                }, // clamped to 0
-                LegacyFanPointDto {
-                    temp: 85,
-                    speed: 255,
-                }, // clamped to 100
-            ],
-            table_water_cooler_fan: vec![
-                LegacyFanPointDto {
-                    temp: 40,
-                    speed: -10,
-                }, // clamped to 0
-                LegacyFanPointDto {
-                    temp: 75,
-                    speed: 101,
-                }, // clamped to 100
-            ],
-            table_pump: vec![
-                LegacyFanPointDto {
-                    temp: 40,
-                    speed: -5,
-                }, // clamped to 0
-                LegacyFanPointDto {
-                    temp: 75,
-                    speed: 99,
-                }, // clamped to 4
-            ],
+            table_cpu: Vec::new(),
+            table_gpu: Vec::new(),
+            table_pump: Vec::new(),
+            table_water_cooler_fan: Vec::new(),
         }),
-        charge_type: Some("UnknownMode".to_string()), // unrecognized -> None
-        charge_start_threshold: Some(-5),             // out of 0..=100 -> None
-        charge_end_threshold: Some(105),              // out of 0..=100 -> None
         ..LegacyProfileDto::default()
     };
+    assert_eq!(
+        bad_manual_fan.into_profile(),
+        Err(ValidationError::InvalidFanSpeed { speed: 150 })
+    );
 
-    let profile = dto
-        .into_profile()
-        .expect("out-of-range legacy fan/pump/charging values clamp or normalize cleanly");
+    let bad_curve = LegacyProfileDto {
+        id: "bad-curve".to_string(),
+        name: "Bad Curve".to_string(),
+        fan: Some(LegacyFanDto {
+            use_control: true,
+            fan_profile: "fan-custom".to_string(),
+            same_speed: false,
+            auto_control_wc: false,
+            manual_fan_speed: -1,
+            manual_pump_voltage: -1,
+            enable_water_cooler: false,
+            table_cpu: vec![LegacyFanPointDto {
+                temp: 30,
+                speed: -25,
+            }],
+            table_gpu: Vec::new(),
+            table_pump: Vec::new(),
+            table_water_cooler_fan: Vec::new(),
+        }),
+        ..LegacyProfileDto::default()
+    };
+    assert!(bad_curve.into_profile().is_err());
 
-    assert_eq!(profile.fan.manual_fan_speed, None);
-    assert_eq!(profile.fan.manual_pump_voltage, None);
+    let bad_pump_v12 = LegacyProfileDto {
+        id: "bad-pump".to_string(),
+        name: "Bad Pump".to_string(),
+        fan: Some(LegacyFanDto {
+            use_control: true,
+            fan_profile: "fan-custom".to_string(),
+            same_speed: false,
+            auto_control_wc: false,
+            manual_fan_speed: -1,
+            manual_pump_voltage: -1,
+            enable_water_cooler: true,
+            table_cpu: Vec::new(),
+            table_gpu: Vec::new(),
+            table_pump: vec![LegacyFanPointDto { temp: 75, speed: 4 }],
+            table_water_cooler_fan: Vec::new(),
+        }),
+        ..LegacyProfileDto::default()
+    };
     assert_eq!(
-        profile.fan.table_cpu,
-        vec![FanPoint::new(30, 0), FanPoint::new(80, 100)]
+        bad_pump_v12.into_profile(),
+        Err(ValidationError::InvalidPumpSpeedLevel(4))
     );
-    assert_eq!(
-        profile.fan.table_gpu,
-        vec![FanPoint::new(35, 0), FanPoint::new(85, 100)]
-    );
-    assert_eq!(
-        profile.fan.table_water_cooler_fan,
-        vec![FanPoint::new(40, 0), FanPoint::new(75, 100)]
-    );
-    assert_eq!(
-        profile.fan.table_pump,
-        vec![PumpPoint::new(40, 0), PumpPoint::new(75, 4)]
-    );
-    assert_eq!(profile.charging.charge_type, None);
-    assert_eq!(profile.charging.start_threshold, None);
-    assert_eq!(profile.charging.end_threshold, None);
 
-    // Roundtrip back via from_profile emits -1 sentinels for None manual fan/pump,
-    // None for unset charging fields, and preserves clamped table values.
-    let roundtrip = LegacyProfileDto::from_profile(&profile);
-    let rt_fan = roundtrip.fan.as_ref().expect("fan dto present");
-    assert_eq!(rt_fan.manual_fan_speed, -1);
-    assert_eq!(rt_fan.manual_pump_voltage, -1);
-    assert_eq!(
-        rt_fan.table_cpu,
-        vec![
-            LegacyFanPointDto { temp: 30, speed: 0 },
-            LegacyFanPointDto {
-                temp: 80,
-                speed: 100
-            },
-        ]
-    );
-    assert_eq!(
-        rt_fan.table_pump,
-        vec![
-            LegacyFanPointDto { temp: 40, speed: 0 },
-            LegacyFanPointDto { temp: 75, speed: 4 },
-        ]
-    );
-    assert_eq!(roundtrip.charge_type, None);
-    assert_eq!(roundtrip.charge_start_threshold, None);
-    assert_eq!(roundtrip.charge_end_threshold, None);
+    let bad_charge_type = LegacyProfileDto {
+        id: "bad-charge-type".to_string(),
+        name: "Bad Charge Type".to_string(),
+        charge_type: Some("UnknownMode".to_string()),
+        ..LegacyProfileDto::default()
+    };
+    assert!(bad_charge_type.into_profile().is_err());
+
+    let bad_charge_threshold = LegacyProfileDto {
+        id: "bad-charge-thresh".to_string(),
+        name: "Bad Charge Thresh".to_string(),
+        charge_start_threshold: Some(-5),
+        ..LegacyProfileDto::default()
+    };
+    assert!(bad_charge_threshold.into_profile().is_err());
 
     // 2. Exact inclusive boundary values (0, 100, discrete pump codes {0, 2, 3, 4}, Long Life alias)
     //    roundtrip faithfully through into_profile -> from_profile.

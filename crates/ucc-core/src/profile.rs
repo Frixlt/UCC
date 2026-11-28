@@ -4,6 +4,12 @@ use crate::error::ValidationError;
 use crate::fan::{FanCurve, FanPoint, PumpPoint, PumpVoltage};
 use serde::{Deserialize, Serialize};
 
+const MAX_DISPLAY_REFRESH_RATE_HZ: i32 = 1000;
+const MAX_DISPLAY_RESOLUTION_PX: i32 = 16384;
+const NVIDIA_CTGP_OFFSET_MIN: i32 = 0;
+const NVIDIA_CTGP_OFFSET_MAX: i32 = 1000;
+const NVIDIA_DYNAMIC_BOOST_MAX_W: u8 = 25;
+
 /// Display resolution and refresh rate settings for a profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -50,6 +56,21 @@ impl ProfileDisplay {
         if self.use_brightness && !(0..=100).contains(&self.brightness) {
             return Err(ValidationError::InvalidDisplayBrightness(self.brightness));
         }
+        if self.use_ref_rate && !(1..=MAX_DISPLAY_REFRESH_RATE_HZ).contains(&self.refresh_rate) {
+            return Err(ValidationError::Custom(format!(
+                "invalid display refreshRate {} (must be 1..={MAX_DISPLAY_REFRESH_RATE_HZ} when useRefRate is true)",
+                self.refresh_rate
+            )));
+        }
+        if self.use_resolution
+            && (!(1..=MAX_DISPLAY_RESOLUTION_PX).contains(&self.x_resolution)
+                || !(1..=MAX_DISPLAY_RESOLUTION_PX).contains(&self.y_resolution))
+        {
+            return Err(ValidationError::Custom(format!(
+                "invalid display resolution {}x{} (must be 1..={MAX_DISPLAY_RESOLUTION_PX} when useResolution is true)",
+                self.x_resolution, self.y_resolution
+            )));
+        }
         Ok(())
     }
 }
@@ -91,10 +112,13 @@ mod manual_fan_speed_serde {
         D: Deserializer<'de>,
     {
         let opt: Option<i64> = Option::deserialize(deserializer)?;
-        Ok(match opt {
-            Some(v) if (0..=100).contains(&v) => Some(v as u8),
-            _ => None, // -1 sentinel or None
-        })
+        match opt {
+            None | Some(-1) => Ok(None),
+            Some(v) if (0..=100).contains(&v) => Ok(Some(v as u8)),
+            Some(v) => Err(serde::de::Error::custom(format!(
+                "manualFanSpeed must be -1 or 0..=100, got {v}"
+            ))),
+        }
     }
 }
 
@@ -200,8 +224,8 @@ impl ProfileFanControl {
         if !self.table_water_cooler_fan.is_empty() {
             FanCurve::validate_slice(&self.table_water_cooler_fan)?;
         }
-        for point in &self.table_pump {
-            point.validate()?;
+        if !self.table_pump.is_empty() {
+            PumpPoint::validate_slice(&self.table_pump)?;
         }
 
         Ok(())
@@ -323,6 +347,8 @@ pub struct UccProfile {
     pub odm_profile_name: Option<String>,
     pub odm_power_limits: Vec<u32>,
     pub nvidia_ctgp_offset: Option<i32>,
+    /// Optional NVIDIA Dynamic Boost budget in Watts (`0..=25`).
+    pub nvidia_dynamic_boost_w: Option<u8>,
     pub selected_keyboard_profile: Option<String>,
     pub charging: ChargingPolicy,
     pub extra: std::collections::BTreeMap<String, serde_json::Value>,
@@ -361,6 +387,8 @@ struct UccProfileWire {
     odm_power_limits: Vec<u32>,
     #[serde(default, rename = "nvidiaCTGPOffset")]
     nvidia_ctgp_offset: Option<i32>,
+    #[serde(default, rename = "nvidiaDynamicBoostW")]
+    nvidia_dynamic_boost_w: Option<u8>,
     #[serde(default, rename = "selectedKeyboardProfile")]
     selected_keyboard_profile: Option<String>,
     #[serde(default)]
@@ -416,6 +444,11 @@ struct UccProfileWireRef<'a> {
     #[serde(rename = "nvidiaCTGPOffset", skip_serializing_if = "Option::is_none")]
     nvidia_ctgp_offset: Option<i32>,
     #[serde(
+        rename = "nvidiaDynamicBoostW",
+        skip_serializing_if = "Option::is_none"
+    )]
+    nvidia_dynamic_boost_w: Option<u8>,
+    #[serde(
         rename = "selectedKeyboardProfile",
         skip_serializing_if = "Option::is_none"
     )]
@@ -469,6 +502,7 @@ impl<'de> Deserialize<'de> for UccProfile {
             odm_profile_name: wire.odm_profile_name,
             odm_power_limits: wire.odm_power_limits,
             nvidia_ctgp_offset: wire.nvidia_ctgp_offset,
+            nvidia_dynamic_boost_w: wire.nvidia_dynamic_boost_w,
             selected_keyboard_profile: wire.selected_keyboard_profile,
             charging,
             extra: wire.extra,
@@ -494,6 +528,7 @@ impl Serialize for UccProfile {
             odm_profile_name: self.odm_profile_name.as_deref(),
             odm_power_limits: &self.odm_power_limits,
             nvidia_ctgp_offset: self.nvidia_ctgp_offset,
+            nvidia_dynamic_boost_w: self.nvidia_dynamic_boost_w,
             selected_keyboard_profile: self.selected_keyboard_profile.as_deref(),
             charging_profile: self.charging.charging_profile.as_deref(),
             charging_priority: self.charging.charging_priority.as_deref(),
@@ -521,6 +556,7 @@ impl UccProfile {
             odm_profile_name: None,
             odm_power_limits: Vec::new(),
             nvidia_ctgp_offset: None,
+            nvidia_dynamic_boost_w: None,
             selected_keyboard_profile: None,
             charging: ChargingPolicy::default(),
             extra: std::collections::BTreeMap::new(),
@@ -528,12 +564,38 @@ impl UccProfile {
     }
 
     /// Validates the profile against all domain invariants:
-    /// - Display brightness
-    /// - CPU limits, frequency bounds, core selection
+    /// - Non-empty profile `id` and `name`
+    /// - Display brightness, refresh rate, and resolution when enabled
+    /// - CPU limits, frequency bounds, core selection, governor/EPP charset, TCC `max_temp_c`
     /// - ODM power limits (TDP range and monotonicity)
-    /// - Fan speed, pump voltage, and curve monotonicity
+    /// - NVIDIA cTGP offset (`0..=1000`) and Dynamic Boost (`0..=25`)
+    /// - Fan speed, pump voltage, and curve/pump monotonicity
     /// - Charging policy thresholds
     pub fn validate(&self) -> Result<(), ValidationError> {
+        if self.id.trim().is_empty() {
+            return Err(ValidationError::Custom(
+                "profile id must not be empty".to_string(),
+            ));
+        }
+        if self.name.trim().is_empty() {
+            return Err(ValidationError::Custom(
+                "profile name must not be empty".to_string(),
+            ));
+        }
+        if let Some(offset) = self.nvidia_ctgp_offset {
+            if !(NVIDIA_CTGP_OFFSET_MIN..=NVIDIA_CTGP_OFFSET_MAX).contains(&offset) {
+                return Err(ValidationError::Custom(format!(
+                    "nvidiaCTGPOffset {offset} out of range (must be {NVIDIA_CTGP_OFFSET_MIN}..={NVIDIA_CTGP_OFFSET_MAX})"
+                )));
+            }
+        }
+        if let Some(boost_w) = self.nvidia_dynamic_boost_w {
+            if boost_w > NVIDIA_DYNAMIC_BOOST_MAX_W {
+                return Err(ValidationError::Custom(format!(
+                    "nvidiaDynamicBoostW {boost_w} out of range (must be 0..={NVIDIA_DYNAMIC_BOOST_MAX_W})"
+                )));
+            }
+        }
         self.display.validate()?;
         self.cpu.validate(&self.odm_power_limits)?;
         self.fan.validate()?;

@@ -2,8 +2,8 @@
 
 use serde_json::json;
 use ucc_dbus::{
-    decode_frame, dispatch_json_rpc, encode_frame, DefaultUccdBackend, IpcRequest, IpcResponse,
-    IpcTransportKind, WINDOWS_NAMED_PIPE_PATH,
+    decode_frame, dispatch_json_rpc_authorized, encode_frame, DefaultUccdBackend, IpcRequest,
+    IpcResponse, IpcTransportKind, WINDOWS_NAMED_PIPE_PATH,
 };
 
 #[test]
@@ -19,7 +19,7 @@ fn transport_agnostic_json_rpc_dispatches_backend_methods() {
     };
     let wire = encode_frame(&req).unwrap();
     let decoded: IpcRequest = decode_frame(&wire).unwrap();
-    let resp = dispatch_json_rpc(&backend, &decoded);
+    let resp = dispatch_json_rpc_authorized(&backend, &decoded, true);
     assert!(resp.ok);
     assert_eq!(resp.result, Some(json!("ucc-rusted Laptop")));
 
@@ -28,8 +28,10 @@ fn transport_agnostic_json_rpc_dispatches_backend_methods() {
         method: "SetManualPowerMode".to_string(),
         params: json!({ "mode": "bat" }),
     };
-    let mode_resp: IpcResponse =
-        decode_frame(&encode_frame(&dispatch_json_rpc(&backend, &mode_req)).unwrap()).unwrap();
+    let mode_resp: IpcResponse = decode_frame(
+        &encode_frame(&dispatch_json_rpc_authorized(&backend, &mode_req, true)).unwrap(),
+    )
+    .unwrap();
     assert!(mode_resp.ok);
     assert_eq!(mode_resp.result, Some(json!(true)));
 
@@ -38,7 +40,7 @@ fn transport_agnostic_json_rpc_dispatches_backend_methods() {
         method: "SetManualPowerMode".to_string(),
         params: json!({}),
     };
-    let err_resp = dispatch_json_rpc(&backend, &missing_param);
+    let err_resp = dispatch_json_rpc_authorized(&backend, &missing_param, true);
     assert!(!err_resp.ok);
     assert!(err_resp.error.unwrap().contains("missing string param"));
 }
@@ -186,13 +188,14 @@ fn ipc_dispatch_covers_core_methods_and_param_aliases() {
     ];
 
     for (idx, (method, params)) in valid_cases.into_iter().enumerate() {
-        let resp = dispatch_json_rpc(
+        let resp = dispatch_json_rpc_authorized(
             &backend,
             &IpcRequest {
                 id: (idx + 1) as u64,
                 method: method.to_string(),
                 params,
             },
+            true,
         );
         assert!(
             resp.ok,
@@ -257,13 +260,14 @@ fn ipc_dispatch_covers_core_methods_and_param_aliases() {
     ];
 
     for (idx, (method, params, expected_err)) in wrong_type_cases.into_iter().enumerate() {
-        let resp = dispatch_json_rpc(
+        let resp = dispatch_json_rpc_authorized(
             &backend,
             &IpcRequest {
                 id: 100 + idx as u64,
                 method: method.to_string(),
                 params,
             },
+            true,
         );
         assert!(!resp.ok, "wrong param type for '{method}' must fail");
         assert!(
@@ -294,13 +298,14 @@ fn ipc_dispatch_covers_core_methods_and_param_aliases() {
     ];
 
     for (idx, (method, params, expected_err)) in missing_param_cases.into_iter().enumerate() {
-        let resp = dispatch_json_rpc(
+        let resp = dispatch_json_rpc_authorized(
             &backend,
             &IpcRequest {
                 id: 200 + idx as u64,
                 method: method.to_string(),
                 params,
             },
+            true,
         );
         assert!(!resp.ok, "missing param for '{method}' must fail");
         assert!(
@@ -311,13 +316,14 @@ fn ipc_dispatch_covers_core_methods_and_param_aliases() {
     }
 
     // Unknown method rejection
-    let unknown_resp = dispatch_json_rpc(
+    let unknown_resp = dispatch_json_rpc_authorized(
         &backend,
         &IpcRequest {
             id: 300,
             method: "NonExistentMethod".to_string(),
             params: json!({}),
         },
+        true,
     );
     assert!(!unknown_resp.ok);
     assert!(unknown_resp

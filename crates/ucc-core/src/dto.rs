@@ -52,6 +52,60 @@ fn default_fan_profile() -> String {
     "fan-balanced".to_string()
 }
 
+fn convert_u32_to_i32_checked(field: &str, value: u32) -> Result<i32, ValidationError> {
+    i32::try_from(value)
+        .map_err(|_| ValidationError::Custom(format!("{field} value {value} exceeds i32::MAX")))
+}
+
+fn convert_fan_points(points: Vec<LegacyFanPointDto>) -> Result<Vec<FanPoint>, ValidationError> {
+    points
+        .into_iter()
+        .map(|p| {
+            if !(0..=100).contains(&p.speed) {
+                return match u8::try_from(p.speed) {
+                    Ok(speed) => Err(ValidationError::InvalidFanSpeed { speed }),
+                    Err(_) => Err(ValidationError::Custom(format!(
+                        "invalid fan point speed {} at {}°C (must be 0..=100)",
+                        p.speed, p.temp
+                    ))),
+                };
+            }
+            Ok(FanPoint::new(p.temp, p.speed as u8))
+        })
+        .collect()
+}
+
+fn convert_pump_points(points: Vec<LegacyFanPointDto>) -> Result<Vec<PumpPoint>, ValidationError> {
+    points
+        .into_iter()
+        .map(|p| {
+            let speed = u8::try_from(p.speed).map_err(|_| {
+                ValidationError::Custom(format!(
+                    "invalid pump point speed {} at {}°C (must be 0..=3)",
+                    p.speed, p.temp
+                ))
+            })?;
+            if speed > 3 {
+                return Err(ValidationError::InvalidPumpSpeedLevel(speed));
+            }
+            Ok(PumpPoint::new(p.temp, speed))
+        })
+        .collect()
+}
+
+fn convert_charge_threshold(raw: Option<i32>) -> Result<Option<u8>, ValidationError> {
+    match raw {
+        None | Some(-1) => Ok(None),
+        Some(v) if (0..=100).contains(&v) => Ok(Some(v as u8)),
+        Some(v) => match u8::try_from(v) {
+            Ok(u) => Err(ValidationError::ThresholdOutOfRange(u)),
+            Err(_) => Err(ValidationError::Custom(format!(
+                "charging threshold {v} out of range (must be -1 or 0..=100)"
+            ))),
+        },
+    }
+}
+
 /// Legacy wire DTO for CPU settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -72,6 +126,8 @@ pub struct LegacyCpuDto {
     pub no_turbo: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hwp_dynamic_boost: Option<bool>,
+    #[serde(rename = "maxTempC", default, skip_serializing_if = "Option::is_none")]
+    pub max_temp_c: Option<u8>,
 }
 
 /// Legacy wire DTO for webcam settings.
@@ -183,6 +239,12 @@ pub struct LegacyProfileDto {
         skip_serializing_if = "Option::is_none"
     )]
     pub nvidia_ctgp_offset: Option<i32>,
+    #[serde(
+        default,
+        rename = "nvidiaDynamicBoostW",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub nvidia_dynamic_boost_w: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub charging_profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -234,6 +296,8 @@ struct LegacyCpuDtoRef<'a> {
     no_turbo: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     hwp_dynamic_boost: Option<bool>,
+    #[serde(rename = "maxTempC", skip_serializing_if = "Option::is_none")]
+    max_temp_c: Option<u8>,
 }
 
 #[derive(Serialize)]
@@ -308,6 +372,11 @@ struct LegacyProfileDtoRef<'a> {
     selected_keyboard_profile: Option<&'a str>,
     #[serde(rename = "nvidiaCTGPOffset", skip_serializing_if = "Option::is_none")]
     nvidia_ctgp_offset: Option<i32>,
+    #[serde(
+        rename = "nvidiaDynamicBoostW",
+        skip_serializing_if = "Option::is_none"
+    )]
+    nvidia_dynamic_boost_w: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     charging_profile: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -321,7 +390,7 @@ struct LegacyProfileDtoRef<'a> {
 }
 
 impl<'a> LegacyProfileDtoRef<'a> {
-    fn from_profile(profile: &'a UccProfile) -> Self {
+    fn try_from_profile(profile: &'a UccProfile) -> Result<Self, ValidationError> {
         let display = LegacyDisplayDtoRef {
             brightness: profile.display.brightness,
             use_brightness: profile.display.use_brightness,
@@ -332,19 +401,25 @@ impl<'a> LegacyProfileDtoRef<'a> {
             use_resolution: profile.display.use_resolution,
         };
 
+        let online_cores = profile
+            .cpu
+            .online_cores
+            .map(|v| convert_u32_to_i32_checked("onlineCores", v))
+            .transpose()?;
+        let scaling_min_frequency = match profile.cpu.min_freq_khz {
+            Some(v) => Some(convert_u32_to_i32_checked("scalingMinFrequency", v)?),
+            None => profile.cpu.min_freq_sentinel,
+        };
+        let scaling_max_frequency = match profile.cpu.max_freq_khz {
+            Some(v) => Some(convert_u32_to_i32_checked("scalingMaxFrequency", v)?),
+            None => profile.cpu.max_freq_sentinel,
+        };
+
         let cpu = LegacyCpuDtoRef {
-            online_cores: profile.cpu.online_cores.map(|v| v as i32),
+            online_cores,
             enabled_cores: profile.cpu.enabled_cores.as_deref(),
-            scaling_min_frequency: profile
-                .cpu
-                .min_freq_khz
-                .map(|v| v as i32)
-                .or(profile.cpu.min_freq_sentinel),
-            scaling_max_frequency: profile
-                .cpu
-                .max_freq_khz
-                .map(|v| v as i32)
-                .or(profile.cpu.max_freq_sentinel),
+            scaling_min_frequency,
+            scaling_max_frequency,
             governor: if profile.cpu.governor.is_empty() {
                 None
             } else {
@@ -357,6 +432,7 @@ impl<'a> LegacyProfileDtoRef<'a> {
             },
             no_turbo: Some(profile.cpu.no_turbo),
             hwp_dynamic_boost: Some(profile.cpu.hwp_dynamic_boost),
+            max_temp_c: profile.cpu.max_temp_c,
         };
 
         let webcam = LegacyWebcamDtoRef {
@@ -369,7 +445,7 @@ impl<'a> LegacyProfileDtoRef<'a> {
             fan_profile: &profile.fan.fan_profile,
             same_speed: profile.fan.same_speed,
             auto_control_wc: profile.fan.auto_control_wc,
-            manual_fan_speed: profile.fan.manual_fan_speed.map(|s| s as i32).unwrap_or(-1),
+            manual_fan_speed: profile.fan.manual_fan_speed.map(i32::from).unwrap_or(-1),
             manual_pump_voltage: profile.fan.manual_pump_voltage.unwrap_or(-1),
             enable_water_cooler: profile.fan.enable_water_cooler,
             table_cpu: &profile.fan.table_cpu,
@@ -404,7 +480,7 @@ impl<'a> LegacyProfileDtoRef<'a> {
             })
         };
 
-        Self {
+        Ok(Self {
             id: &profile.id,
             name: &profile.name,
             description: if profile.description.is_empty() {
@@ -425,17 +501,19 @@ impl<'a> LegacyProfileDtoRef<'a> {
                 Some(&profile.keyboard.keyboard_profile_id)
             },
             nvidia_ctgp_offset: profile.nvidia_ctgp_offset,
+            nvidia_dynamic_boost_w: profile.nvidia_dynamic_boost_w,
             charging_profile: profile.charging.charging_profile.as_deref(),
             charging_priority: profile.charging.charging_priority.as_deref(),
             charge_type: profile.charging.charge_type.map(ChargeType::as_str),
-            charge_start_threshold: profile.charging.start_threshold.map(|v| v as i32),
-            charge_end_threshold: profile.charging.end_threshold.map(|v| v as i32),
-        }
+            charge_start_threshold: profile.charging.start_threshold.map(i32::from),
+            charge_end_threshold: profile.charging.end_threshold.map(i32::from),
+        })
     }
 }
 
 impl LegacyProfileDto {
     /// Converts legacy DTO into the internal strongly-typed `UccProfile`.
+    /// Rejects out-of-range values instead of silently clamping or dropping them before validation.
     pub fn into_profile(self) -> Result<UccProfile, ValidationError> {
         let display = if let Some(d) = self.display {
             ProfileDisplay {
@@ -453,40 +531,54 @@ impl LegacyProfileDto {
         };
 
         let cpu = if let Some(c) = self.cpu {
-            if let Some(ref cores) = c.enabled_cores {
-                if cores.iter().any(|&x| x < 0) {
-                    return Err(crate::ValidationError::InvalidCoreSelection(
-                        "Negative core ID is not allowed in enabledCores".to_string(),
-                    ));
+            let online_cores = match c.online_cores {
+                None | Some(0) | Some(-1) => None,
+                Some(v) if v > 0 => Some(u32::try_from(v).map_err(|_| {
+                    ValidationError::InvalidCoreSelection(format!("invalid onlineCores {v}"))
+                })?),
+                Some(v) => {
+                    return Err(ValidationError::InvalidCoreSelection(format!(
+                        "onlineCores must be -1, 0, or > 0, got {v}"
+                    )));
                 }
-            }
+            };
+            let enabled_cores = c
+                .enabled_cores
+                .map(|cores| {
+                    cores
+                        .into_iter()
+                        .map(|x| {
+                            u32::try_from(x).map_err(|_| {
+                                ValidationError::InvalidCoreSelection(
+                                    "Negative core ID is not allowed in enabledCores".to_string(),
+                                )
+                            })
+                        })
+                        .collect::<Result<Vec<u32>, ValidationError>>()
+                })
+                .transpose()?;
+            let (min_freq_khz, min_freq_sentinel) = match c.scaling_min_frequency {
+                None | Some(0) => (None, None),
+                Some(v) if v < 0 => (None, Some(v)),
+                Some(v) => (Some(v as u32), None),
+            };
+            let (max_freq_khz, max_freq_sentinel) = match c.scaling_max_frequency {
+                None | Some(0) => (None, None),
+                Some(v) if v < 0 => (None, Some(v)),
+                Some(v) => (Some(v as u32), None),
+            };
             ProfileCpu {
-                online_cores: c
-                    .online_cores
-                    .and_then(|v| if v > 0 { Some(v as u32) } else { None }),
-                enabled_cores: c
-                    .enabled_cores
-                    .map(|cores| cores.into_iter().map(|x| x as u32).collect()),
-                min_freq_khz: c.scaling_min_frequency.and_then(|v| {
-                    if v > 0 {
-                        Some(v as u32)
-                    } else {
-                        None
-                    }
-                }),
-                max_freq_khz: c.scaling_max_frequency.and_then(|v| {
-                    if v > 0 {
-                        Some(v as u32)
-                    } else {
-                        None
-                    }
-                }),
-                min_freq_sentinel: c.scaling_min_frequency.filter(|&v| v < 0),
-                max_freq_sentinel: c.scaling_max_frequency.filter(|&v| v < 0),
+                online_cores,
+                enabled_cores,
+                min_freq_khz,
+                max_freq_khz,
+                min_freq_sentinel,
+                max_freq_sentinel,
                 governor: c.governor.unwrap_or_default(),
                 energy_performance_preference: c.energy_performance_preference.unwrap_or_default(),
                 no_turbo: c.no_turbo.unwrap_or(false),
                 hwp_dynamic_boost: c.hwp_dynamic_boost.unwrap_or(false),
+                max_temp_c: c.max_temp_c,
             }
         } else {
             ProfileCpu::default()
@@ -502,41 +594,31 @@ impl LegacyProfileDto {
         };
 
         let fan = if let Some(f) = self.fan {
-            let manual_fan_speed = if (0..=100).contains(&f.manual_fan_speed) {
-                Some(f.manual_fan_speed as u8)
-            } else {
-                None
+            let manual_fan_speed = match f.manual_fan_speed {
+                -1 => None,
+                v if (0..=100).contains(&v) => Some(v as u8),
+                v => {
+                    return match u8::try_from(v) {
+                        Ok(speed) => Err(ValidationError::InvalidFanSpeed { speed }),
+                        Err(_) => Err(ValidationError::Custom(format!(
+                            "manualFanSpeed must be -1 or 0..=100, got {v}"
+                        ))),
+                    };
+                }
             };
 
-            // Negative values (e.g. -1 legacy sentinel) represent unset/auto.
-            // Preserve all non-negative codes (including forbidden code 1 / V12)
-            // so `profile.validate()` explicitly rejects invalid pump voltage codes.
-            let manual_pump_voltage = if f.manual_pump_voltage < 0 {
-                None
-            } else {
-                Some(f.manual_pump_voltage)
+            // Only -1 is the unset/auto sentinel; negative values < -1 and invalid non-negative
+            // codes (such as forbidden code 1 / V12) must be rejected explicitly.
+            let manual_pump_voltage = match f.manual_pump_voltage {
+                -1 => None,
+                v if v < -1 => return Err(ValidationError::InvalidPumpVoltage(v)),
+                v => Some(v),
             };
 
-            let table_cpu = f
-                .table_cpu
-                .into_iter()
-                .map(|p| FanPoint::new(p.temp, p.speed.clamp(0, 100) as u8))
-                .collect();
-            let table_gpu = f
-                .table_gpu
-                .into_iter()
-                .map(|p| FanPoint::new(p.temp, p.speed.clamp(0, 100) as u8))
-                .collect();
-            let table_water_cooler_fan = f
-                .table_water_cooler_fan
-                .into_iter()
-                .map(|p| FanPoint::new(p.temp, p.speed.clamp(0, 100) as u8))
-                .collect();
-            let table_pump = f
-                .table_pump
-                .into_iter()
-                .map(|p| PumpPoint::new(p.temp, p.speed.clamp(0, 4) as u8))
-                .collect();
+            let table_cpu = convert_fan_points(f.table_cpu)?;
+            let table_gpu = convert_fan_points(f.table_gpu)?;
+            let table_water_cooler_fan = convert_fan_points(f.table_water_cooler_fan)?;
+            let table_pump = convert_pump_points(f.table_pump)?;
 
             ProfileFanControl {
                 use_control: f.use_control,
@@ -570,27 +652,32 @@ impl LegacyProfileDto {
             extra: std::collections::BTreeMap::new(),
         };
 
-        let odm_power_limits = self
-            .odm_power_limits
-            .map(|l| l.tdp_values.into_iter().map(|x| x.max(0) as u32).collect())
-            .unwrap_or_default();
+        let odm_power_limits = match self.odm_power_limits {
+            Some(l) => l
+                .tdp_values
+                .into_iter()
+                .map(|x| {
+                    u32::try_from(x).map_err(|_| {
+                        ValidationError::Custom(format!(
+                            "negative TDP value {x} is not allowed in odmPowerLimits"
+                        ))
+                    })
+                })
+                .collect::<Result<Vec<u32>, ValidationError>>()?,
+            None => Vec::new(),
+        };
 
-        let charge_type = self.charge_type.as_deref().and_then(ChargeType::parse);
+        let charge_type = match self.charge_type.as_deref() {
+            None => None,
+            Some(s) if s.trim().is_empty() => None,
+            Some(s) => Some(
+                ChargeType::parse(s)
+                    .ok_or_else(|| ValidationError::Custom(format!("invalid chargeType '{s}'")))?,
+            ),
+        };
 
-        let start_threshold = self.charge_start_threshold.and_then(|t| {
-            if (0..=100).contains(&t) {
-                Some(t as u8)
-            } else {
-                None
-            }
-        });
-        let end_threshold = self.charge_end_threshold.and_then(|t| {
-            if (0..=100).contains(&t) {
-                Some(t as u8)
-            } else {
-                None
-            }
-        });
+        let start_threshold = convert_charge_threshold(self.charge_start_threshold)?;
+        let end_threshold = convert_charge_threshold(self.charge_end_threshold)?;
 
         let charging = ChargingPolicy {
             charging_profile: self.charging_profile,
@@ -613,6 +700,7 @@ impl LegacyProfileDto {
             odm_profile_name: self.odm_profile.and_then(|o| o.name),
             odm_power_limits,
             nvidia_ctgp_offset: self.nvidia_ctgp_offset,
+            nvidia_dynamic_boost_w: self.nvidia_dynamic_boost_w,
             selected_keyboard_profile: self.selected_keyboard_profile,
             charging,
             extra: std::collections::BTreeMap::new(),
@@ -635,21 +723,25 @@ impl LegacyProfileDto {
         });
 
         let cpu = Some(LegacyCpuDto {
-            online_cores: profile.cpu.online_cores.map(|v| v as i32),
-            enabled_cores: profile
+            online_cores: profile
                 .cpu
-                .enabled_cores
-                .as_ref()
-                .map(|cores| cores.iter().map(|&x| x as i32).collect()),
+                .online_cores
+                .map(|v| i32::try_from(v).unwrap_or(i32::MAX)),
+            enabled_cores: profile.cpu.enabled_cores.as_ref().map(|cores| {
+                cores
+                    .iter()
+                    .map(|&x| i32::try_from(x).unwrap_or(i32::MAX))
+                    .collect()
+            }),
             scaling_min_frequency: profile
                 .cpu
                 .min_freq_khz
-                .map(|v| v as i32)
+                .map(|v| i32::try_from(v).unwrap_or(i32::MAX))
                 .or(profile.cpu.min_freq_sentinel),
             scaling_max_frequency: profile
                 .cpu
                 .max_freq_khz
-                .map(|v| v as i32)
+                .map(|v| i32::try_from(v).unwrap_or(i32::MAX))
                 .or(profile.cpu.max_freq_sentinel),
             governor: if profile.cpu.governor.is_empty() {
                 None
@@ -663,6 +755,7 @@ impl LegacyProfileDto {
             },
             no_turbo: Some(profile.cpu.no_turbo),
             hwp_dynamic_boost: Some(profile.cpu.hwp_dynamic_boost),
+            max_temp_c: profile.cpu.max_temp_c,
         });
 
         let webcam = Some(LegacyWebcamDto {
@@ -675,7 +768,7 @@ impl LegacyProfileDto {
             fan_profile: profile.fan.fan_profile.clone(),
             same_speed: profile.fan.same_speed,
             auto_control_wc: profile.fan.auto_control_wc,
-            manual_fan_speed: profile.fan.manual_fan_speed.map(|s| s as i32).unwrap_or(-1),
+            manual_fan_speed: profile.fan.manual_fan_speed.map(i32::from).unwrap_or(-1),
             manual_pump_voltage: profile.fan.manual_pump_voltage.unwrap_or(-1),
             enable_water_cooler: profile.fan.enable_water_cooler,
             table_cpu: profile
@@ -684,7 +777,7 @@ impl LegacyProfileDto {
                 .iter()
                 .map(|p| LegacyFanPointDto {
                     temp: p.temp,
-                    speed: p.speed as i32,
+                    speed: i32::from(p.speed),
                 })
                 .collect(),
             table_gpu: profile
@@ -693,7 +786,7 @@ impl LegacyProfileDto {
                 .iter()
                 .map(|p| LegacyFanPointDto {
                     temp: p.temp,
-                    speed: p.speed as i32,
+                    speed: i32::from(p.speed),
                 })
                 .collect(),
             table_pump: profile
@@ -702,7 +795,7 @@ impl LegacyProfileDto {
                 .iter()
                 .map(|p| LegacyFanPointDto {
                     temp: p.temp,
-                    speed: p.speed as i32,
+                    speed: i32::from(p.speed),
                 })
                 .collect(),
             table_water_cooler_fan: profile
@@ -711,7 +804,7 @@ impl LegacyProfileDto {
                 .iter()
                 .map(|p| LegacyFanPointDto {
                     temp: p.temp,
-                    speed: p.speed as i32,
+                    speed: i32::from(p.speed),
                 })
                 .collect(),
         });
@@ -740,7 +833,11 @@ impl LegacyProfileDto {
             None
         } else {
             Some(LegacyOdmPowerLimitsDto {
-                tdp_values: profile.odm_power_limits.iter().map(|&x| x as i32).collect(),
+                tdp_values: profile
+                    .odm_power_limits
+                    .iter()
+                    .map(|&x| i32::try_from(x).unwrap_or(i32::MAX))
+                    .collect(),
             })
         };
 
@@ -767,11 +864,12 @@ impl LegacyProfileDto {
                 Some(profile.keyboard.keyboard_profile_id.clone())
             },
             nvidia_ctgp_offset: profile.nvidia_ctgp_offset,
+            nvidia_dynamic_boost_w: profile.nvidia_dynamic_boost_w,
             charging_profile: profile.charging.charging_profile.clone(),
             charging_priority: profile.charging.charging_priority.clone(),
             charge_type,
-            charge_start_threshold: profile.charging.start_threshold.map(|v| v as i32),
-            charge_end_threshold: profile.charging.end_threshold.map(|v| v as i32),
+            charge_start_threshold: profile.charging.start_threshold.map(i32::from),
+            charge_end_threshold: profile.charging.end_threshold.map(i32::from),
         }
     }
 
@@ -784,7 +882,7 @@ impl LegacyProfileDto {
 
     /// Serializes typed `UccProfile` into legacy wire JSON without cloning strings or curves.
     pub fn to_json(profile: &UccProfile) -> Result<String, CoreError> {
-        let dto = LegacyProfileDtoRef::from_profile(profile);
+        let dto = LegacyProfileDtoRef::try_from_profile(profile)?;
         let s = serde_json::to_string(&dto)?;
         Ok(s)
     }

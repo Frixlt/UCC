@@ -653,7 +653,7 @@ fn m12_5_fuzz_smoke_malformed_settings_never_panics() {
 fn readonly_target_file_rejected_cross_platform_and_no_temp_left() {
     #[cfg(unix)]
     {
-        if unsafe { libc::geteuid() == 0 } {
+        if nix::unistd::geteuid().is_root() {
             return;
         }
     }

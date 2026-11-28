@@ -3,7 +3,8 @@
 use crate::auth::{AuthAction, Authorizer, PolkitAuthorizer};
 use crate::backend::{DefaultUccdBackend, UccdBackend};
 use crate::ipc::{
-    is_valid_pump_voltage_code, profile_requires_manage_hardware, FORBIDDEN_PUMP_VOLTAGE_CODE,
+    is_valid_mode_button_action, is_valid_pump_voltage_code, profile_requires_manage_hardware,
+    validate_profile_json, FORBIDDEN_PUMP_VOLTAGE_CODE,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -699,7 +700,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return String::new();
                 }
-                self.backend.get_device_name()
+                self.offload_or(OffloadLane::Read, String::new(), |b| b.get_device_name()).await
             }
 
             #[zbus(name = "GetSystemInfoJSON")]
@@ -716,7 +717,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return "{}".to_string();
                 }
-                self.backend.get_system_info_json()
+                self.offload_or(OffloadLane::Read, "{}".to_string(), |b| b.get_system_info_json()).await
             }
 
             #[zbus(name = "IsDeviceSupported")]
@@ -733,7 +734,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return false;
                 }
-                self.backend.is_device_supported()
+                self.offload_or(OffloadLane::Read, false, |b| b.is_device_supported()).await
             }
 
             #[zbus(name = "GetDisplayModesJSON")]
@@ -750,7 +751,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return "[]".to_string();
                 }
-                self.backend.get_display_modes_json()
+                self.offload_or(OffloadLane::Read, "[]".to_string(), |b| b.get_display_modes_json()).await
             }
 
             #[zbus(name = "GetIsX11")]
@@ -767,7 +768,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return false;
                 }
-                self.backend.get_is_x11()
+                self.offload_or(OffloadLane::Read, false, |b| b.get_is_x11()).await
             }
 
             #[zbus(name = "TuxedoWmiAvailable")]
@@ -784,7 +785,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return false;
                 }
-                self.backend.tuxedo_wmi_available()
+                self.offload_or(OffloadLane::Read, false, |b| b.tuxedo_wmi_available()).await
             }
 
             #[zbus(name = "FanHwmonAvailable")]
@@ -801,7 +802,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return false;
                 }
-                self.backend.fan_hwmon_available()
+                self.offload_or(OffloadLane::Read, false, |b| b.fan_hwmon_available()).await
             }
 
             #[zbus(name = "UccdVersion")]
@@ -818,7 +819,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return String::new();
                 }
-                self.backend.uccd_version()
+                self.offload_or(OffloadLane::Read, String::new(), |b| b.uccd_version()).await
             }
 
             #[zbus(name = "GetFanDataCPU")]
@@ -835,7 +836,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return HashMap::new();
                 }
-                self.backend.get_fan_data_cpu()
+                self.offload_or(OffloadLane::Read, HashMap::new(), |b| b.get_fan_data_cpu()).await
             }
 
             #[zbus(name = "GetFanDataGPU1")]
@@ -852,7 +853,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return HashMap::new();
                 }
-                self.backend.get_fan_data_gpu1()
+                self.offload_or(OffloadLane::Read, HashMap::new(), |b| b.get_fan_data_gpu1()).await
             }
 
             #[zbus(name = "GetFanDataGPU2")]
@@ -869,7 +870,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return HashMap::new();
                 }
-                self.backend.get_fan_data_gpu2()
+                self.offload_or(OffloadLane::Read, HashMap::new(), |b| b.get_fan_data_gpu2()).await
             }
 
             #[zbus(name = "WebcamSWAvailable")]
@@ -886,7 +887,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return false;
                 }
-                self.backend.webcam_sw_available()
+                self.offload_or(OffloadLane::Read, false, |b| b.webcam_sw_available()).await
             }
 
             #[zbus(name = "GetWebcamSWStatus")]
@@ -903,7 +904,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return false;
                 }
-                self.backend.get_webcam_sw_status()
+                self.offload_or(OffloadLane::Read, false, |b| b.get_webcam_sw_status()).await
             }
 
             #[zbus(name = "SetWebcam")]
@@ -945,7 +946,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return false;
                 }
-                self.backend.get_force_yuv420_output_switch_available()
+                self.offload_or(OffloadLane::Read, false, |b| b.get_force_yuv420_output_switch_available()).await
             }
 
             #[zbus(name = "GetDisplayBrightness")]
@@ -962,7 +963,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return -1;
                 }
-                self.backend.get_display_brightness()
+                self.offload_or(OffloadLane::Read, -1, |b| b.get_display_brightness()).await
             }
 
             #[zbus(name = "GetKeyboardBacklightControlSupported")]
@@ -979,7 +980,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return false;
                 }
-                self.backend.get_keyboard_backlight_control_supported()
+                self.offload_or(OffloadLane::Read, false, |b| b.get_keyboard_backlight_control_supported()).await
             }
 
             #[zbus(name = "SetDisplayBrightness")]
@@ -989,6 +990,10 @@ macro_rules! impl_uccd_methods {
                 #[zbus(connection)] conn: &zbus::Connection,
                 brightness: i32,
             ) -> bool {
+                if !(0..=100).contains(&brightness) {
+                    tracing::warn!("Rejecting out-of-range brightness {brightness} on D-Bus");
+                    return false;
+                }
                 let sender = header.sender().map(|s| s.as_str());
                 if !self
                     .authorizer
@@ -1016,6 +1021,13 @@ macro_rules! impl_uccd_methods {
                 refresh_rate: i32,
             ) -> bool {
                 if !payload_within_limit("SetDisplayRefreshRate", display) {
+                    return false;
+                }
+                if display.trim().is_empty() || !(1..=1000).contains(&refresh_rate) {
+                    let disp_name = display;
+                    tracing::warn!(
+                        "Rejecting invalid display/refresh_rate ('{disp_name}', {refresh_rate}) on D-Bus"
+                    );
                     return false;
                 }
                 let sender = header.sender().map(|s| s.as_str());
@@ -1051,7 +1063,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return "{}".to_string();
                 }
-                self.backend.get_dgpu_info_values_json()
+                self.offload_or(OffloadLane::Read, "{}".to_string(), |b| b.get_dgpu_info_values_json()).await
             }
 
             #[zbus(name = "GetIGpuInfoValuesJSON")]
@@ -1068,7 +1080,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return "{}".to_string();
                 }
-                self.backend.get_igpu_info_values_json()
+                self.offload_or(OffloadLane::Read, "{}".to_string(), |b| b.get_igpu_info_values_json()).await
             }
 
             #[zbus(name = "GetCpuPowerValuesJSON")]
@@ -1085,7 +1097,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return "{}".to_string();
                 }
-                self.backend.get_cpu_power_values_json()
+                self.offload_or(OffloadLane::Read, "{}".to_string(), |b| b.get_cpu_power_values_json()).await
             }
 
             #[zbus(name = "GetPrimeState")]
@@ -1120,7 +1132,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return false;
                 }
-                self.backend.consume_mode_reapply_pending()
+                self.offload_or(OffloadLane::Misc, false, |b| b.consume_mode_reapply_pending()).await
             }
 
             #[zbus(name = "GetActiveProfileJSON")]
@@ -1137,7 +1149,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return "{}".to_string();
                 }
-                self.backend.get_active_profile_json()
+                self.offload_or(OffloadLane::Read, "{}".to_string(), |b| b.get_active_profile_json()).await
             }
 
             #[zbus(name = "GetPowerState")]
@@ -1154,7 +1166,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return String::new();
                 }
-                self.backend.get_power_state()
+                self.offload_or(OffloadLane::Read, String::new(), |b| b.get_power_state()).await
             }
 
             #[zbus(name = "GetPowerPolicyJSON")]
@@ -1171,7 +1183,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return "{}".to_string();
                 }
-                self.backend.get_power_policy_json()
+                self.offload_or(OffloadLane::Read, "{}".to_string(), |b| b.get_power_policy_json()).await
             }
 
             #[zbus(name = "GetPowerDeviceSettingsJSON")]
@@ -1188,7 +1200,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return "{}".to_string();
                 }
-                self.backend.get_power_device_settings_json()
+                self.offload_or(OffloadLane::Read, "{}".to_string(), |b| b.get_power_device_settings_json()).await
             }
 
             #[zbus(name = "GetPowerDeviceStatusJSON")]
@@ -1205,7 +1217,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return "{}".to_string();
                 }
-                self.backend.get_power_device_status_json()
+                self.offload_or(OffloadLane::Read, "{}".to_string(), |b| b.get_power_device_status_json()).await
             }
 
             #[zbus(name = "SetPowerDeviceSettingsJSON")]
@@ -1275,7 +1287,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return "{}".to_string();
                 }
-                self.backend.get_lightbar_settings_json()
+                self.offload_or(OffloadLane::Read, "{}".to_string(), |b| b.get_lightbar_settings_json()).await
             }
 
             #[zbus(name = "GetLightbarStatusJSON")]
@@ -1292,7 +1304,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return "{}".to_string();
                 }
-                self.backend.get_lightbar_status_json()
+                self.offload_or(OffloadLane::Read, "{}".to_string(), |b| b.get_lightbar_status_json()).await
             }
 
             #[zbus(name = "GetDriverHealthJSON")]
@@ -1309,7 +1321,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return "{}".to_string();
                 }
-                self.backend.get_driver_health_json()
+                self.offload_or(OffloadLane::Read, "{}".to_string(), |b| b.get_driver_health_json()).await
             }
 
             #[zbus(name = "GetMuxStateJSON")]
@@ -1602,6 +1614,10 @@ macro_rules! impl_uccd_methods {
                 if !payload_within_limit("ApplyProfile", profile_json) {
                     return false;
                 }
+                if let Err(err) = validate_profile_json(profile_json) {
+                    tracing::warn!("Rejecting invalid profile JSON on ApplyProfile: {err}");
+                    return false;
+                }
                 let sender = header.sender().map(|s| s.as_str());
                 let action = if profile_requires_manage_hardware(profile_json) {
                     AuthAction::ManageHardware
@@ -1636,7 +1652,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return "[]".to_string();
                 }
-                self.backend.get_profiles_json()
+                self.offload_or(OffloadLane::Read, "[]".to_string(), |b| b.get_profiles_json()).await
             }
 
             #[zbus(name = "GetCustomProfilesJSON")]
@@ -1653,7 +1669,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return "[]".to_string();
                 }
-                self.backend.get_custom_profiles_json()
+                self.offload_or(OffloadLane::Read, "[]".to_string(), |b| b.get_custom_profiles_json()).await
             }
 
             #[zbus(name = "SetFanProfileCPU")]
@@ -1781,7 +1797,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return "[]".to_string();
                 }
-                self.backend.get_default_profiles_json()
+                self.offload_or(OffloadLane::Read, "[]".to_string(), |b| b.get_default_profiles_json()).await
             }
 
             #[zbus(name = "GetCpuFrequencyLimitsJSON")]
@@ -1798,7 +1814,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return "{}".to_string();
                 }
-                self.backend.get_cpu_frequency_limits_json()
+                self.offload_or(OffloadLane::Read, "{}".to_string(), |b| b.get_cpu_frequency_limits_json()).await
             }
 
             #[zbus(name = "GetDefaultValuesProfileJSON")]
@@ -1815,7 +1831,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return "{}".to_string();
                 }
-                self.backend.get_default_values_profile_json()
+                self.offload_or(OffloadLane::Read, "{}".to_string(), |b| b.get_default_values_profile_json()).await
             }
 
             #[zbus(name = "AddCustomProfile")]
@@ -1826,6 +1842,10 @@ macro_rules! impl_uccd_methods {
                 profile_json: &str,
             ) -> bool {
                 if !payload_within_limit("AddCustomProfile", profile_json) {
+                    return false;
+                }
+                if let Err(err) = validate_profile_json(profile_json) {
+                    tracing::warn!("Rejecting invalid profile JSON on AddCustomProfile: {err}");
                     return false;
                 }
                 let sender = header.sender().map(|s| s.as_str());
@@ -1856,6 +1876,10 @@ macro_rules! impl_uccd_methods {
                 profile_json: &str,
             ) -> bool {
                 if !payload_within_limit("SaveCustomProfile", profile_json) {
+                    return false;
+                }
+                if let Err(err) = validate_profile_json(profile_json) {
+                    tracing::warn!("Rejecting invalid profile JSON on SaveCustomProfile: {err}");
                     return false;
                 }
                 let sender = header.sender().map(|s| s.as_str());
@@ -1917,6 +1941,10 @@ macro_rules! impl_uccd_methods {
                 if !payload_within_limit("UpdateCustomProfile", profile_json) {
                     return false;
                 }
+                if let Err(err) = validate_profile_json(profile_json) {
+                    tracing::warn!("Rejecting invalid profile JSON on UpdateCustomProfile: {err}");
+                    return false;
+                }
                 let sender = header.sender().map(|s| s.as_str());
                 let action = if profile_requires_manage_hardware(profile_json) {
                     AuthAction::ManageHardware
@@ -1955,7 +1983,8 @@ macro_rules! impl_uccd_methods {
                 {
                     return "{}".to_string();
                 }
-                self.backend.get_fan_profile(name)
+                let name = name.to_owned();
+                self.offload_or(OffloadLane::Read, "{}".to_string(), move |b| b.get_fan_profile(&name)).await
             }
 
             #[zbus(name = "GetFanProfileNames")]
@@ -1972,7 +2001,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return "[]".to_string();
                 }
-                self.backend.get_fan_profile_names()
+                self.offload_or(OffloadLane::Read, "[]".to_string(), |b| b.get_fan_profile_names()).await
             }
 
             #[zbus(name = "SetFanProfile")]
@@ -2022,7 +2051,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return "{}".to_string();
                 }
-                self.backend.get_settings_json()
+                self.offload_or(OffloadLane::Read, "{}".to_string(), |b| b.get_settings_json()).await
             }
 
             #[zbus(name = "SetStateMap")]
@@ -2101,7 +2130,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return Vec::new();
                 }
-                self.backend.odm_profiles_available()
+                self.offload_or(OffloadLane::Read, Vec::new(), |b| b.odm_profiles_available()).await
             }
 
             #[zbus(name = "ODMPowerLimitsJSON")]
@@ -2118,7 +2147,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return "[]".to_string();
                 }
-                self.backend.odm_power_limits_json()
+                self.offload_or(OffloadLane::Read, "[]".to_string(), |b| b.odm_power_limits_json()).await
             }
 
             #[zbus(name = "GetKeyboardBacklightCapabilitiesJSON")]
@@ -2135,7 +2164,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return "{}".to_string();
                 }
-                self.backend.get_keyboard_backlight_capabilities_json()
+                self.offload_or(OffloadLane::Read, "{}".to_string(), |b| b.get_keyboard_backlight_capabilities_json()).await
             }
 
             #[zbus(name = "GetKeyboardBacklightStatesJSON")]
@@ -2152,7 +2181,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return "[]".to_string();
                 }
-                self.backend.get_keyboard_backlight_states_json()
+                self.offload_or(OffloadLane::Read, "[]".to_string(), |b| b.get_keyboard_backlight_states_json()).await
             }
 
             #[zbus(name = "SetKeyboardBacklightStatesJSON")]
@@ -2201,7 +2230,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return "[]".to_string();
                 }
-                self.backend.get_custom_keyboard_profiles_json()
+                self.offload_or(OffloadLane::Read, "[]".to_string(), |b| b.get_custom_keyboard_profiles_json()).await
             }
 
             #[zbus(name = "SaveCustomKeyboardProfile")]
@@ -2283,7 +2312,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return "[]".to_string();
                 }
-                self.backend.get_custom_fan_profiles_json()
+                self.offload_or(OffloadLane::Read, "[]".to_string(), |b| b.get_custom_fan_profiles_json()).await
             }
 
             #[zbus(name = "SaveCustomFanProfile")]
@@ -2365,7 +2394,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return 0;
                 }
-                self.backend.get_fans_min_speed()
+                self.offload_or(OffloadLane::Read, 0, |b| b.get_fans_min_speed()).await
             }
 
             #[zbus(name = "GetFansOffAvailable")]
@@ -2382,7 +2411,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return false;
                 }
-                self.backend.get_fans_off_available()
+                self.offload_or(OffloadLane::Read, false, |b| b.get_fans_off_available()).await
             }
 
             #[zbus(name = "GetChargingProfilesAvailable")]
@@ -2399,7 +2428,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return "[]".to_string();
                 }
-                self.backend.get_charging_profiles_available()
+                self.offload_or(OffloadLane::Read, "[]".to_string(), |b| b.get_charging_profiles_available()).await
             }
 
             #[zbus(name = "GetCurrentChargingProfile")]
@@ -2416,7 +2445,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return String::new();
                 }
-                self.backend.get_current_charging_profile()
+                self.offload_or(OffloadLane::Read, String::new(), |b| b.get_current_charging_profile()).await
             }
 
             #[zbus(name = "SetChargingProfile")]
@@ -2462,7 +2491,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return "[]".to_string();
                 }
-                self.backend.get_charging_priorities_available()
+                self.offload_or(OffloadLane::Read, "[]".to_string(), |b| b.get_charging_priorities_available()).await
             }
 
             #[zbus(name = "GetCurrentChargingPriority")]
@@ -2479,7 +2508,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return String::new();
                 }
-                self.backend.get_current_charging_priority()
+                self.offload_or(OffloadLane::Read, String::new(), |b| b.get_current_charging_priority()).await
             }
 
             #[zbus(name = "SetChargingPriority")]
@@ -2525,7 +2554,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return "[]".to_string();
                 }
-                self.backend.get_charge_start_available_thresholds()
+                self.offload_or(OffloadLane::Read, "[]".to_string(), |b| b.get_charge_start_available_thresholds()).await
             }
 
             #[zbus(name = "GetChargeEndAvailableThresholds")]
@@ -2542,7 +2571,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return "[]".to_string();
                 }
-                self.backend.get_charge_end_available_thresholds()
+                self.offload_or(OffloadLane::Read, "[]".to_string(), |b| b.get_charge_end_available_thresholds()).await
             }
 
             #[zbus(name = "GetChargeStartThreshold")]
@@ -2559,7 +2588,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return -1;
                 }
-                self.backend.get_charge_start_threshold()
+                self.offload_or(OffloadLane::Read, -1, |b| b.get_charge_start_threshold()).await
             }
 
             #[zbus(name = "GetChargeEndThreshold")]
@@ -2576,7 +2605,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return -1;
                 }
-                self.backend.get_charge_end_threshold()
+                self.offload_or(OffloadLane::Read, -1, |b| b.get_charge_end_threshold()).await
             }
 
             #[zbus(name = "SetChargeStartThreshold")]
@@ -2586,6 +2615,10 @@ macro_rules! impl_uccd_methods {
                 #[zbus(connection)] conn: &zbus::Connection,
                 value: i32,
             ) -> bool {
+                if !(0..=100).contains(&value) {
+                    tracing::warn!("Rejecting out-of-range charge start threshold {value} on D-Bus");
+                    return false;
+                }
                 let sender = header.sender().map(|s| s.as_str());
                 if !self
                     .authorizer
@@ -2611,6 +2644,10 @@ macro_rules! impl_uccd_methods {
                 #[zbus(connection)] conn: &zbus::Connection,
                 value: i32,
             ) -> bool {
+                if !(0..=100).contains(&value) {
+                    tracing::warn!("Rejecting out-of-range charge end threshold {value} on D-Bus");
+                    return false;
+                }
                 let sender = header.sender().map(|s| s.as_str());
                 if !self
                     .authorizer
@@ -2643,7 +2680,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return String::new();
                 }
-                self.backend.get_charge_type()
+                self.offload_or(OffloadLane::Read, String::new(), |b| b.get_charge_type()).await
             }
 
             #[zbus(name = "SetChargeType")]
@@ -2689,7 +2726,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return false;
                 }
-                self.backend.get_fn_lock_supported()
+                self.offload_or(OffloadLane::Read, false, |b| b.get_fn_lock_supported()).await
             }
 
             #[zbus(name = "GetFnLockStatus")]
@@ -2706,7 +2743,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return false;
                 }
-                self.backend.get_fn_lock_status()
+                self.offload_or(OffloadLane::Read, false, |b| b.get_fn_lock_status()).await
             }
 
             #[zbus(name = "SetFnLockStatus")]
@@ -2773,7 +2810,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return false;
                 }
-                self.backend.get_sensor_data_collection_status()
+                self.offload_or(OffloadLane::Read, false, |b| b.get_sensor_data_collection_status()).await
             }
 
             #[zbus(name = "SetDGpuD0Metrics")]
@@ -2814,7 +2851,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return 0;
                 }
-                self.backend.get_nvidia_power_ctrl_default_power_limit()
+                self.offload_or(OffloadLane::Read, 0, |b| b.get_nvidia_power_ctrl_default_power_limit()).await
             }
 
             #[zbus(name = "GetNVIDIAPowerCTRLMaxPowerLimit")]
@@ -2831,7 +2868,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return 0;
                 }
-                self.backend.get_nvidia_power_ctrl_max_power_limit()
+                self.offload_or(OffloadLane::Read, 0, |b| b.get_nvidia_power_ctrl_max_power_limit()).await
             }
 
             #[zbus(name = "GetNVIDIAPowerCTRLAvailable")]
@@ -2848,7 +2885,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return false;
                 }
-                self.backend.get_nvidia_power_ctrl_available()
+                self.offload_or(OffloadLane::Read, false, |b| b.get_nvidia_power_ctrl_available()).await
             }
 
             #[zbus(name = "SetNVIDIAPowerOffset")]
@@ -2858,6 +2895,10 @@ macro_rules! impl_uccd_methods {
                 #[zbus(connection)] conn: &zbus::Connection,
                 offset: i32,
             ) -> bool {
+                if !(-1000..=1000).contains(&offset) {
+                    tracing::warn!("Rejecting out-of-range NVIDIA power offset {offset} on D-Bus");
+                    return false;
+                }
                 let sender = header.sender().map(|s| s.as_str());
                 if !self
                     .authorizer
@@ -2890,7 +2931,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return "[]".to_string();
                 }
-                self.backend.get_available_governors()
+                self.offload_or(OffloadLane::Read, "[]".to_string(), |b| b.get_available_governors()).await
             }
 
             #[zbus(name = "GetAvailableEPPs")]
@@ -2907,7 +2948,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return "[]".to_string();
                 }
-                self.backend.get_available_epps()
+                self.offload_or(OffloadLane::Read, "[]".to_string(), |b| b.get_available_epps()).await
             }
 
             #[zbus(name = "GetCpuCoreCount")]
@@ -2924,7 +2965,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return 0;
                 }
-                self.backend.get_cpu_core_count()
+                self.offload_or(OffloadLane::Read, 0, |b| b.get_cpu_core_count()).await
             }
 
             #[zbus(name = "GetCpuTopologyJSON")]
@@ -2941,7 +2982,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return "[]".to_string();
                 }
-                self.backend.get_cpu_topology_json()
+                self.offload_or(OffloadLane::Read, "[]".to_string(), |b| b.get_cpu_topology_json()).await
             }
 
             #[zbus(name = "GetWaterCoolerAvailable")]
@@ -2958,7 +2999,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return false;
                 }
-                self.backend.get_water_cooler_available()
+                self.offload_or(OffloadLane::Read, false, |b| b.get_water_cooler_available()).await
             }
 
             #[zbus(name = "GetWaterCoolerConnected")]
@@ -2975,7 +3016,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return false;
                 }
-                self.backend.get_water_cooler_connected()
+                self.offload_or(OffloadLane::Read, false, |b| b.get_water_cooler_connected()).await
             }
 
             #[zbus(name = "GetWaterCoolerFanSpeed")]
@@ -2992,7 +3033,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return -1;
                 }
-                self.backend.get_water_cooler_fan_speed()
+                self.offload_or(OffloadLane::Read, -1, |b| b.get_water_cooler_fan_speed()).await
             }
 
             #[zbus(name = "GetWaterCoolerPumpLevel")]
@@ -3009,7 +3050,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return -1;
                 }
-                self.backend.get_water_cooler_pump_level()
+                self.offload_or(OffloadLane::Read, -1, |b| b.get_water_cooler_pump_level()).await
             }
 
             #[zbus(name = "EnableWaterCooler")]
@@ -3051,7 +3092,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return false;
                 }
-                self.backend.is_water_cooler_enabled()
+                self.offload_or(OffloadLane::Read, false, |b| b.is_water_cooler_enabled()).await
             }
 
             #[zbus(name = "SetWaterCoolerFanSpeed")]
@@ -3061,6 +3102,12 @@ macro_rules! impl_uccd_methods {
                 #[zbus(connection)] conn: &zbus::Connection,
                 duty_cycle_percent: i32,
             ) -> bool {
+                if !(0..=100).contains(&duty_cycle_percent) {
+                    tracing::warn!(
+                        "Rejecting out-of-range water cooler fan speed {duty_cycle_percent} on D-Bus"
+                    );
+                    return false;
+                }
                 let sender = header.sender().map(|s| s.as_str());
                 if !self
                     .authorizer
@@ -3086,14 +3133,6 @@ macro_rules! impl_uccd_methods {
                 #[zbus(connection)] conn: &zbus::Connection,
                 voltage: i32,
             ) -> bool {
-                let sender = header.sender().map(|s| s.as_str());
-                if !self
-                    .authorizer
-                    .check_auth(conn, sender, AuthAction::ManageHardware)
-                    .await
-                {
-                    return false;
-                }
                 if voltage == FORBIDDEN_PUMP_VOLTAGE_CODE {
                     tracing::warn!(
                         "Rejecting forbidden water cooler pump voltage code {} (V12) on D-Bus",
@@ -3106,6 +3145,14 @@ macro_rules! impl_uccd_methods {
                         "Rejecting invalid water cooler pump voltage code {} on D-Bus",
                         voltage
                     );
+                    return false;
+                }
+                let sender = header.sender().map(|s| s.as_str());
+                if !self
+                    .authorizer
+                    .check_auth(conn, sender, AuthAction::ManageHardware)
+                    .await
+                {
                     return false;
                 }
                 self.offload_or_checked(
@@ -3128,6 +3175,16 @@ macro_rules! impl_uccd_methods {
                 blue: i32,
                 mode_val: i32,
             ) -> bool {
+                if !(0..=255).contains(&red)
+                    || !(0..=255).contains(&green)
+                    || !(0..=255).contains(&blue)
+                    || !(0..=10).contains(&mode_val)
+                {
+                    tracing::warn!(
+                        "Rejecting out-of-range water cooler LED params ({red}, {green}, {blue}, {mode_val}) on D-Bus"
+                    );
+                    return false;
+                }
                 let sender = header.sender().map(|s| s.as_str());
                 if !self
                     .authorizer
@@ -3179,7 +3236,7 @@ macro_rules! impl_uccd_methods {
                 let sender = header.sender().map(|s| s.as_str());
                 if !self
                     .authorizer
-                    .check_auth(conn, sender, AuthAction::Control)
+                    .check_auth(conn, sender, AuthAction::ManageHardware)
                     .await
                 {
                     return false;
@@ -3203,7 +3260,7 @@ macro_rules! impl_uccd_methods {
                 let sender = header.sender().map(|s| s.as_str());
                 if !self
                     .authorizer
-                    .check_auth(conn, sender, AuthAction::Control)
+                    .check_auth(conn, sender, AuthAction::ManageHardware)
                     .await
                 {
                     return false;
@@ -3232,7 +3289,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return false;
                 }
-                self.backend.is_water_cooler_auto_control_enabled()
+                self.offload_or(OffloadLane::Read, false, |b| b.is_water_cooler_auto_control_enabled()).await
             }
 
             #[zbus(name = "SetWaterCoolerAutoControl")]
@@ -3274,7 +3331,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return false;
                 }
-                self.backend.get_water_cooler_supported()
+                self.offload_or(OffloadLane::Read, false, |b| b.get_water_cooler_supported()).await
             }
 
             #[zbus(name = "GetCTGPAdjustmentSupported")]
@@ -3291,7 +3348,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return false;
                 }
-                self.backend.get_ctgp_adjustment_supported()
+                self.offload_or(OffloadLane::Read, false, |b| b.get_ctgp_adjustment_supported()).await
             }
 
             #[zbus(name = "GetHwpDynamicBoostSupported")]
@@ -3308,7 +3365,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return false;
                 }
-                self.backend.get_hwp_dynamic_boost_supported()
+                self.offload_or(OffloadLane::Read, false, |b| b.get_hwp_dynamic_boost_supported()).await
             }
 
             #[zbus(name = "GetMonitorDataSince")]
@@ -3326,7 +3383,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return Vec::new();
                 }
-                self.backend.get_monitor_data_since(since_timestamp_ms)
+                self.offload_or(OffloadLane::Read, Vec::new(), move |b| b.get_monitor_data_since(since_timestamp_ms)).await
             }
 
             #[zbus(name = "SetMonitorHistoryHorizon")]
@@ -3336,6 +3393,11 @@ macro_rules! impl_uccd_methods {
                 #[zbus(connection)] conn: &zbus::Connection,
                 seconds: i32,
             ) -> zbus::fdo::Result<()> {
+                if !(1..=86_400).contains(&seconds) {
+                    return Err(zbus::fdo::Error::InvalidArgs(format!(
+                        "monitor history horizon {seconds} out of range 1..=86400"
+                    )));
+                }
                 let sender = header.sender().map(|s| s.as_str());
                 if !self
                     .authorizer
@@ -3367,7 +3429,7 @@ macro_rules! impl_uccd_methods {
                 {
                     return 0;
                 }
-                self.backend.get_monitor_history_horizon()
+                self.offload_or(OffloadLane::Read, 0, |b| b.get_monitor_history_horizon()).await
             }
 
             #[zbus(name = "GetCpuFrequencyMHz")]
@@ -3384,7 +3446,60 @@ macro_rules! impl_uccd_methods {
                 {
                     return 0;
                 }
-                self.backend.get_cpu_frequency_mhz()
+                self.offload_or(OffloadLane::Read, 0, |b| b.get_cpu_frequency_mhz()).await
+            }
+
+            #[zbus(name = "GetModeButtonAction")]
+            pub async fn get_mode_button_action(
+                &self,
+                #[zbus(header)] header: zbus::message::Header<'_>,
+                #[zbus(connection)] conn: &zbus::Connection,
+            ) -> String {
+                let sender = header.sender().map(|s| s.as_str());
+                if !self
+                    .authorizer
+                    .check_auth(conn, sender, AuthAction::Read)
+                    .await
+                {
+                    return String::new();
+                }
+                self.offload_or(OffloadLane::Read, String::new(), |b| {
+                    b.get_mode_button_action()
+                })
+                .await
+            }
+
+            #[zbus(name = "SetModeButtonAction")]
+            pub async fn set_mode_button_action(
+                &self,
+                #[zbus(header)] header: zbus::message::Header<'_>,
+                #[zbus(connection)] conn: &zbus::Connection,
+                action: &str,
+            ) -> bool {
+                if !payload_within_limit("SetModeButtonAction", action) {
+                    return false;
+                }
+                if !is_valid_mode_button_action(action) {
+                    tracing::warn!("Rejecting invalid mode button action '{action}' on D-Bus");
+                    return false;
+                }
+                let sender = header.sender().map(|s| s.as_str());
+                if !self
+                    .authorizer
+                    .check_auth(conn, sender, AuthAction::ManageHardware)
+                    .await
+                {
+                    return false;
+                }
+                let action = action.to_owned();
+                self.offload_or_checked(
+                    OffloadLane::Misc,
+                    conn,
+                    header.sender().map(|s| s.as_str()),
+                    false,
+                    move |b| b.set_mode_button_action(action),
+                )
+                .await
             }
         }
     };

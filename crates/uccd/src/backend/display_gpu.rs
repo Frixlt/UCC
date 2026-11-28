@@ -414,7 +414,11 @@ impl LiveUccdBackend {
             "perfProfilesAvailable": self.capabilities.perf_profiles_available,
         });
         if let Some(obj) = payload.as_object_mut() {
-            if let Ok(tcc_offset) = self.platform.read_tcc_offset() {
+            let tcc_offset_res = self.platform.read_tcc_offset();
+            obj.insert("tccSupported".to_string(), json!(tcc_offset_res.is_ok()));
+            obj.insert("tccMinC".to_string(), json!(80));
+            obj.insert("tccMaxC".to_string(), json!(95));
+            if let Ok(tcc_offset) = tcc_offset_res {
                 obj.insert("tccOffset".to_string(), json!(i32::from(tcc_offset)));
             }
             let cached_rpms = self.read_rw(&self.latest_fan_rpms).clone();
@@ -1664,10 +1668,16 @@ impl LiveUccdBackend {
     pub(super) fn get_prime_state_impl(&self) -> String {
         const PRIME_STATE_CACHE_TTL: Duration = Duration::from_secs(10);
         let prime_cmd = if self.sys_root == Path::new("/") {
-            Some(PathBuf::from("prime-select"))
+            [
+                PathBuf::from("/usr/bin/prime-select"),
+                PathBuf::from("/sbin/prime-select"),
+            ]
+            .into_iter()
+            .find(|p| p.is_file())
         } else {
             [
                 self.sys_root.join("usr/bin/prime-select"),
+                self.sys_root.join("sbin/prime-select"),
                 self.sys_root.join("bin/prime-select"),
             ]
             .into_iter()
@@ -1860,22 +1870,43 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn get_dgpu_info_values_json_impl(&self) -> String {
-        if let Some(ref snap) = *self.read_rw(&self.latest_telemetry) {
+        let mut val = if let Some(ref snap) = *self.read_rw(&self.latest_telemetry) {
             if let Some(ref dgpu) = snap.dgpu {
-                return dgpu_to_legacy_json(dgpu).to_string();
+                dgpu_to_legacy_json(dgpu)
+            } else {
+                json!({
+                    "vendor": "unknown",
+                    "temp": -1.0,
+                    "coreFrequency": -1.0,
+                    "maxCoreFrequency": -1.0,
+                    "powerDraw": -1.0,
+                    "perfLimitReason": "",
+                    "grClockOffsetMHz": -999,
+                })
+            }
+        } else {
+            // Return neutral unknown values rather than fabricating vendor = "nvidia" (`t_hw_07`, `ISSUE-21`).
+            json!({
+                "vendor": "unknown",
+                "temp": -1.0,
+                "coreFrequency": -1.0,
+                "maxCoreFrequency": -1.0,
+                "powerDraw": -1.0,
+                "perfLimitReason": "",
+                "grClockOffsetMHz": -999,
+            })
+        };
+        if let Some(obj) = val.as_object_mut() {
+            if self.platform.is_available() {
+                if let Ok(ctgp_w) = self.platform.read_ctgp_watts() {
+                    obj.insert("ctgpW".to_string(), json!(ctgp_w));
+                }
+                if let Ok(db_w) = self.read_platform_dynamic_boost() {
+                    obj.insert("dynamicBoostW".to_string(), json!(i32::from(db_w)));
+                }
             }
         }
-        // Return neutral unknown values rather than fabricating vendor = "nvidia" (`t_hw_07`, `ISSUE-21`).
-        json!({
-            "vendor": "unknown",
-            "temp": -1.0,
-            "coreFrequency": -1.0,
-            "maxCoreFrequency": -1.0,
-            "powerDraw": -1.0,
-            "perfLimitReason": "",
-            "grClockOffsetMHz": -999,
-        })
-        .to_string()
+        val.to_string()
     }
 
     pub(super) fn get_igpu_info_values_json_impl(&self) -> String {
