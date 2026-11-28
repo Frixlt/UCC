@@ -4,6 +4,7 @@
 #include <QDBusConnection>
 #include <QDBusMessage>
 #include <QDBusPendingCallWatcher>
+#include <QMetaObject>
 #include <QObject>
 #include <QPointer>
 #include <QStringList>
@@ -13,34 +14,53 @@
 #include <optional>
 
 namespace ucc {
-// Watchers belong to the consumer, so destroying a tab discards its late replies.
+// Watchers belong to the consumer (or self-clean when consumer == nullptr),
+// so destroying a tab discards its late replies without leaking watchers.
 inline void readUccdAsync(QObject *consumer, const QString &method, const QVariantList &args,
                           std::function<void(std::optional<QVariant>)> ready)
 {
-  if (!mayDispatchUccdMethod(method)) { ready(std::nullopt); return; }
+  if (!mayDispatchUccdMethod(method)) {
+    if (ready) ready(std::nullopt);
+    return;
+  }
   auto message = QDBusMessage::createMethodCall("com.uniwill.uccd", "/com/uniwill/uccd",
                                                 "com.uniwill.uccd", method);
   message.setArguments(args);
   message.setAutoStartService(false);
   auto *watcher = new QDBusPendingCallWatcher(QDBusConnection::systemBus().asyncCall(message, 1500), consumer);
-  QObject::connect(watcher, &QDBusPendingCallWatcher::finished, consumer,
-    [ready = std::move(ready)](QDBusPendingCallWatcher *done) {
-      const auto reply = done->reply();
-      done->deleteLater();
-      if (reply.type() == QDBusMessage::ErrorMessage || reply.arguments().isEmpty()) ready(std::nullopt);
-      else ready(reply.arguments().front());
-    });
+  QObject *context = consumer ? consumer : static_cast<QObject *>(watcher);
+  const bool hasConsumer = (consumer != nullptr);
+  QPointer<QObject> guard(consumer);
+  auto handleFinished = [ready = std::move(ready), guard, hasConsumer](QDBusPendingCallWatcher *done) {
+    const auto reply = done->reply();
+    done->deleteLater();
+    if (hasConsumer && !guard) return;
+    if (!ready) return;
+    if (reply.type() == QDBusMessage::ErrorMessage || reply.arguments().isEmpty()) ready(std::nullopt);
+    else ready(reply.arguments().front());
+  };
+  if (watcher->isFinished()) {
+    QMetaObject::invokeMethod(context, [watcher, fn = std::move(handleFinished)]() mutable {
+      fn(watcher);
+    }, Qt::QueuedConnection);
+  } else {
+    QObject::connect(watcher, &QDBusPendingCallWatcher::finished, context, std::move(handleFinished));
+  }
 }
 
 inline void readUccdBatch(QObject *consumer, const QStringList &methods,
                           std::function<void(QVariantMap)> ready)
 {
-  if (methods.isEmpty()) { ready({}); return; }
+  if (methods.isEmpty()) {
+    if (ready) ready({});
+    return;
+  }
   // Limit per-batch concurrent D-Bus calls below the daemon's 8-per-sender Polkit read cap
   // so multi-metric refreshes do not trigger spurious transient auth rejections (`TA-16`).
   static constexpr qsizetype kMaxBatchInFlight = 4;
   struct BatchState : std::enable_shared_from_this<BatchState> {
     QPointer<QObject> consumer;
+    bool hasConsumer = false;
     QStringList methods;
     std::function<void(QVariantMap)> ready;
     QVariantMap values;
@@ -50,7 +70,7 @@ inline void readUccdBatch(QObject *consumer, const QStringList &methods,
 
     void pump() {
       while (inFlight < kMaxBatchInFlight && nextIndex < methods.size()) {
-        if (!consumer) return;
+        if (hasConsumer && !consumer) return;
         const QString method = methods.at(nextIndex++);
         ++inFlight;
         auto self = shared_from_this();
@@ -58,7 +78,7 @@ inline void readUccdBatch(QObject *consumer, const QStringList &methods,
           --self->inFlight;
           if (value) self->values[method] = *value;
           if (--self->remaining == 0) {
-            self->ready(self->values);
+            if (self->ready) self->ready(self->values);
           } else {
             self->pump();
           }
@@ -68,6 +88,7 @@ inline void readUccdBatch(QObject *consumer, const QStringList &methods,
   };
   auto state = std::make_shared<BatchState>();
   state->consumer = consumer;
+  state->hasConsumer = (consumer != nullptr);
   state->methods = methods;
   state->ready = std::move(ready);
   state->remaining = methods.size();

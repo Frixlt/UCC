@@ -276,24 +276,38 @@ void DashboardTab::setupUI()
   }
   connect(m_waterCoolerFanSelector,&QComboBox::activated,this,[this](int index){
     if(readOnlyPreview){m_previewFanEdited=true;return;}
-    if(index<0) return;
+    if(index<0 || !m_profileManager || !m_profileManager->getClient()) return;
     const int speed=m_waterCoolerFanSelector->itemData(index).toInt();
-    const bool applied=speed<0 ? m_profileManager->getClient()->setWaterCoolerAutoControl(true)
-                               : m_profileManager->getClient()->setWaterCoolerFanSpeed(speed);
-    if(applied) {
-      m_waterCoolerAutoControl=speed<0;
-      emit waterCoolerManualChanged(speed<0, speed<0 ? "Water cooler automatic control enabled" : QString("Water cooler fan set to %1%").arg(speed));
-    }
-    else refreshWaterCoolerStatus();
+    m_waterCoolerFanSelector->setEnabled(false);
+    auto onDone=[this,speed](bool applied,const QString &){
+      m_waterCoolerFanSelector->setEnabled(!readOnlyPreview);
+      if(applied) {
+        m_waterCoolerAutoControl=speed<0;
+        emit waterCoolerManualChanged(speed<0, speed<0 ? "Water cooler automatic control enabled" : QString("Water cooler fan set to %1%").arg(speed));
+      } else {
+        refreshWaterCoolerStatus();
+      }
+    };
+    if(speed<0)
+      m_profileManager->getClient()->setWaterCoolerAutoControlAsync(true,this,std::move(onDone));
+    else
+      m_profileManager->getClient()->setWaterCoolerFanSpeedAsync(speed,this,std::move(onDone));
   });
   connect(m_waterCoolerPumpSelector,&QComboBox::activated,this,[this](int index){
     if(readOnlyPreview){m_previewPumpEdited=true;return;}
-    if(index<0) return;
-    if(m_profileManager->getClient()->setWaterCoolerPumpVoltage(m_waterCoolerPumpSelector->itemData(index).toInt())) {
-      m_waterCoolerAutoControl=false;
-      emit waterCoolerManualChanged(false,"Water cooler pump set to "+m_waterCoolerPumpSelector->itemText(index));
-    }
-    else refreshWaterCoolerStatus();
+    if(index<0 || !m_profileManager || !m_profileManager->getClient()) return;
+    const int voltage=m_waterCoolerPumpSelector->itemData(index).toInt();
+    const QString label=m_waterCoolerPumpSelector->itemText(index);
+    m_waterCoolerPumpSelector->setEnabled(false);
+    m_profileManager->getClient()->setWaterCoolerPumpVoltageAsync(voltage,this,[this,label](bool applied,const QString &){
+      m_waterCoolerPumpSelector->setEnabled(!readOnlyPreview);
+      if(applied) {
+        m_waterCoolerAutoControl=false;
+        emit waterCoolerManualChanged(false,"Water cooler pump set to "+label);
+      } else {
+        refreshWaterCoolerStatus();
+      }
+    });
   });
   m_waterCoolerGrid=new QGridLayout;m_waterCoolerGrid->addWidget(waterValues,0,0);waterLayout->addLayout(m_waterCoolerGrid);
   waterLayout->addWidget(m_waterCoolerEnableCheckBox,0,Qt::AlignBottom);

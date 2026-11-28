@@ -144,6 +144,53 @@ public:
     const std::string &mode,
     QObject *context,
     std::function< void( bool, const QString & ) > callback );
+  QDBusPendingCallWatcher *getModeButtonActionAsync(
+    QObject *context,
+    std::function< void( const std::optional< std::string > &, const QString & ) > callback );
+  QDBusPendingCallWatcher *setModeButtonActionAsync(
+    const std::string &action,
+    QObject *context,
+    std::function< void( bool, const QString & ) > callback );
+  QDBusPendingCallWatcher *setWebcamEnabledAsync(
+    bool enabled,
+    QObject *context,
+    std::function< void( bool, const QString & ) > callback );
+  QDBusPendingCallWatcher *setFnLockAsync(
+    bool enabled,
+    QObject *context,
+    std::function< void( bool, const QString & ) > callback );
+  QDBusPendingCallWatcher *setChargingProfileAsync(
+    const std::string &profileDescriptor,
+    QObject *context,
+    std::function< void( bool, const QString & ) > callback );
+  QDBusPendingCallWatcher *setChargingPriorityAsync(
+    const std::string &priorityDescriptor,
+    QObject *context,
+    std::function< void( bool, const QString & ) > callback );
+  QDBusPendingCallWatcher *setChargeStartThresholdAsync(
+    int value,
+    QObject *context,
+    std::function< void( bool, const QString & ) > callback );
+  QDBusPendingCallWatcher *setChargeEndThresholdAsync(
+    int value,
+    QObject *context,
+    std::function< void( bool, const QString & ) > callback );
+  QDBusPendingCallWatcher *setChargeTypeAsync(
+    const std::string &type,
+    QObject *context,
+    std::function< void( bool, const QString & ) > callback );
+  QDBusPendingCallWatcher *setWaterCoolerAutoControlAsync(
+    bool enabled,
+    QObject *context,
+    std::function< void( bool, const QString & ) > callback );
+  QDBusPendingCallWatcher *setWaterCoolerFanSpeedAsync(
+    int dutyCyclePercent,
+    QObject *context,
+    std::function< void( bool, const QString & ) > callback );
+  QDBusPendingCallWatcher *setWaterCoolerPumpVoltageAsync(
+    int voltageCode,
+    QObject *context,
+    std::function< void( bool, const QString & ) > callback );
   bool saveCustomProfile( const std::string &profileJSON );
   bool deleteCustomProfile( const std::string &profileId );
   std::optional< std::string > getFanProfile( const std::string &fanProfileId );
@@ -154,30 +201,20 @@ public:
   bool setDisplayBrightness( int brightness );
   void setDisplayBrightnessAsync(int brightness, std::function<void(bool)> ready, QObject *context = nullptr);
   std::optional< int > getDisplayBrightness();
-  bool setYCbCr420Workaround( bool enabled );
-  std::optional< bool > getYCbCr420Workaround();
   bool setDisplayRefreshRate( const std::string &display, int refreshRate );
 
   // CPU Control
-  bool setCpuScalingGovernor( const std::string &governor );
-  std::optional< std::string > getCpuScalingGovernor();
   std::optional< std::vector< std::string > > getAvailableCpuGovernors();
-  bool setCpuFrequency( int minFreq, int maxFreq );
-  bool setEnergyPerformancePreference( const std::string &preference );
   std::optional< std::vector< std::string > > getAvailableEPPs();
   std::optional< int > getCpuCoreCount();
 
   // Fan Control
-  bool setFanProfile( const std::string &profileJSON );
   bool setFanProfileCPU( const std::string &pointsJSON );
   bool setFanProfileDGPU( const std::string &pointsJSON );
   bool applyFanProfiles( const std::string &fanProfilesJSON );
   bool revertFanProfiles();
-  std::optional< std::string > getCurrentFanSpeed();
-  std::optional< std::string > getFanTemperatures();
 
   // Power Management
-  bool setODMPowerLimits( const std::vector< int > &limits );
   std::optional< std::vector< int > > getODMPowerLimits();
 
   // Charging Profile (firmware-level charging modes)
@@ -208,9 +245,7 @@ public:
   std::optional< int > getNVIDIAPowerCTRLMaxPowerLimit();
   std::optional< int > getNVIDIAPowerCTRLDefaultPowerLimit();
   std::optional< bool > getNVIDIAPowerCTRLAvailable();
-  bool setPrimeProfile( const std::string &profile );
   std::optional< std::string > getPrimeProfile();
-  std::optional< std::string > getGpuInfo();
 
   // Device Capability Queries
   std::optional< bool > getWaterCoolerSupported();
@@ -240,10 +275,6 @@ public:
   bool setWebcamEnabled( bool enabled );
   std::optional< bool > getWebcamEnabled();
 
-  // ODM Profile
-  bool setODMPerformanceProfile( const std::string &profile );
-  std::optional< std::string > getODMPerformanceProfile();
-  std::optional< std::vector< std::string > > getAvailableODMProfiles();
 
   // System Monitoring
   std::optional< int > getCpuTemperature();
@@ -290,12 +321,7 @@ public:
   bool setMonitorHistoryHorizon( int seconds );
   std::optional< int > getMonitorHistoryHorizon();
 
-  // Signal Subscription
-  using ProfileChangedCallback = std::function< void( const std::string &profileId ) >;
-  using PowerStateChangedCallback = std::function< void( const std::string &state ) >;
 
-  void subscribeProfileChanged( ProfileChangedCallback callback );
-  void subscribePowerStateChanged( PowerStateChangedCallback callback );
 
   // Connection status
   bool isConnected() const;

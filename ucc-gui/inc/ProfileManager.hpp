@@ -23,6 +23,7 @@
 #include <QJsonObject>
 #include <memory>
 #include <map>
+#include <functional>
 #include "UccdClient.hpp"
 
 namespace ucc
@@ -72,6 +73,11 @@ public:
   const QJsonArray& builtinFanProfilesData() const { return m_builtinFanProfilesData; }
   const QJsonArray& customFanProfilesData() const { return m_customFanProfilesData; }
   const QJsonArray& customKeyboardProfilesData() const { return m_customKeyboardProfilesData; }
+
+  void saveProfileAsync( const QString &profileJSON, QObject *context, std::function< void( bool, const QString & ) > callback );
+  void setKeyboardProfileAsync( const QString &keyboardProfileId, const QString &name, const QString &json, QObject *context, std::function< void( bool, const QString & ) > callback );
+  void deleteKeyboardProfileAsync( const QString &keyboardProfileId, QObject *context, std::function< void( bool, const QString & ) > callback );
+  void setBatchStateMapAsync( const std::map< QString, QString > &entries, QObject *context, std::function< void( bool, const QString & ) > callback );
 
 public slots:
   void refresh();

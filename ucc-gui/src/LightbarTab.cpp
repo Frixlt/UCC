@@ -72,22 +72,23 @@ LightbarTab::LightbarTab(UccdClient *client,QWidget *parent):QWidget(parent),m_c
   reload();
 }
 void LightbarTab::reload() {
-  const auto json=m_client->getLightbarSettingsJSON();
-  const auto doc=json ? QJsonDocument::fromJson(QByteArray::fromStdString(*json)) : QJsonDocument();
-  const bool available=doc.isObject() && doc.object()["power_settings"].isObject();
-  m_save->setEnabled(available && !readOnlyPreview);m_test->setEnabled(available && !readOnlyPreview);
-  m_managed->setEnabled(available && !readOnlyPreview);m_silent->setEnabled(available && !readOnlyPreview);m_welcome->setEnabled(available && !readOnlyPreview);
-  if(!available) {m_status->setText("Lightbar controls require the updated UCC daemon.");return;}
-  m_settings=doc.object();m_managed->setChecked(m_settings["managed"].toBool());m_silent->setChecked(m_settings["silent_mode"].toBool());m_welcome->setChecked(m_settings["welcome_anim"].toBool());
-  for(int i=0;i<3;++i) {
-    auto &mode=m_modes[static_cast<size_t>(i)];const auto source=m_settings["power_settings"].toObject()[modes[i]].toObject();
-    mode.enabled->setChecked(source["enabled"].toBool());mode.brightness->setValue(source["brightness_val"].toInt());mode.animation->setCurrentIndex(qMax(0,mode.animation->findText(source["mode"].toString())));
-    const auto rgb=source["color_mode"].toArray();
-    if(rgb.size()==3) {mode.rgb=QColor(rgb[0].toInt(),rgb[1].toInt(),rgb[2].toInt());const int preset=mode.color->findData(mode.rgb.name());mode.color->setCurrentIndex(preset<0 ? mode.color->findData("custom") : preset);}
-    else mode.color->setCurrentIndex(0);
-    mode.custom->setText("Custom: "+mode.rgb.name());
-  }
-  showStatus();
+  readUccdAsync(this,QStringLiteral("GetLightbarSettingsJSON"),{},[this](std::optional<QVariant> val) {
+    const auto doc=val ? QJsonDocument::fromJson(val->toString().toUtf8()) : QJsonDocument();
+    const bool available=doc.isObject() && doc.object()["power_settings"].isObject();
+    m_save->setEnabled(available && !readOnlyPreview);m_test->setEnabled(available && !readOnlyPreview);
+    m_managed->setEnabled(available && !readOnlyPreview);m_silent->setEnabled(available && !readOnlyPreview);m_welcome->setEnabled(available && !readOnlyPreview);
+    if(!available) {m_status->setText("Lightbar controls require the updated UCC daemon.");return;}
+    m_settings=doc.object();m_managed->setChecked(m_settings["managed"].toBool());m_silent->setChecked(m_settings["silent_mode"].toBool());m_welcome->setChecked(m_settings["welcome_anim"].toBool());
+    for(int i=0;i<3;++i) {
+      auto &mode=m_modes[static_cast<size_t>(i)];const auto source=m_settings["power_settings"].toObject()[modes[i]].toObject();
+      mode.enabled->setChecked(source["enabled"].toBool());mode.brightness->setValue(source["brightness_val"].toInt());mode.animation->setCurrentIndex(qMax(0,mode.animation->findText(source["mode"].toString())));
+      const auto rgb=source["color_mode"].toArray();
+      if(rgb.size()==3) {mode.rgb=QColor(rgb[0].toInt(),rgb[1].toInt(),rgb[2].toInt());const int preset=mode.color->findData(mode.rgb.name());mode.color->setCurrentIndex(preset<0 ? mode.color->findData("custom") : preset);}
+      else mode.color->setCurrentIndex(0);
+      mode.custom->setText("Custom: "+mode.rgb.name());
+    }
+    showStatus();
+  });
 }
 QJsonObject LightbarTab::collect() const {
   auto settings=m_settings;settings["managed"]=m_managed->isChecked();settings["silent_mode"]=m_silent->isChecked();settings["welcome_anim"]=m_welcome->isChecked();
@@ -182,30 +183,31 @@ LogoTab::LogoTab(UccdClient *client,QWidget *parent):QWidget(parent),m_client(cl
 }
 
 void LogoTab::reload() {
-  const auto json=m_client->getLightbarSettingsJSON();
-  const auto doc=json ? QJsonDocument::fromJson(QByteArray::fromStdString(*json)) : QJsonDocument();
-  const bool available=doc.isObject() && doc.object()["power_settings"].isObject();
-  if(!available) {
-    m_hasLidLogo=false;
-    m_enabled->setEnabled(false);m_brightness->setEnabled(false);m_colorButton->setEnabled(false);m_save->setEnabled(false);
-    m_status->setText("Lid logo controls require the updated UCC daemon.");
-    return;
-  }
-  m_settings=doc.object();
-  if(m_settings["lid_logo"].isObject()) {
-    const auto logo=m_settings["lid_logo"].toObject();
-    m_enabled->setChecked(logo["enabled"].toBool(false));
-    m_brightness->setValue(qBound(0,logo["brightness"].toInt(255),255));
-    const auto rgb=logo["color"].toArray();
-    if(rgb.size()==3) m_rgb=QColor(qBound(0,rgb[0].toInt(255),255),qBound(0,rgb[1].toInt(255),255),qBound(0,rgb[2].toInt(255),255));
-    else m_rgb=Qt::white;
-  } else {
-    m_enabled->setChecked(false);
-    m_brightness->setValue(255);
-    m_rgb=Qt::white;
-  }
-  m_colorButton->setText("Color: "+m_rgb.name());
-  showStatus();
+  readUccdAsync(this,QStringLiteral("GetLightbarSettingsJSON"),{},[this](std::optional<QVariant> val) {
+    const auto doc=val ? QJsonDocument::fromJson(val->toString().toUtf8()) : QJsonDocument();
+    const bool available=doc.isObject() && doc.object()["power_settings"].isObject();
+    if(!available) {
+      m_hasLidLogo=false;
+      m_enabled->setEnabled(false);m_brightness->setEnabled(false);m_colorButton->setEnabled(false);m_save->setEnabled(false);
+      m_status->setText("Lid logo controls require the updated UCC daemon.");
+      return;
+    }
+    m_settings=doc.object();
+    if(m_settings["lid_logo"].isObject()) {
+      const auto logo=m_settings["lid_logo"].toObject();
+      m_enabled->setChecked(logo["enabled"].toBool(false));
+      m_brightness->setValue(qBound(0,logo["brightness"].toInt(255),255));
+      const auto rgb=logo["color"].toArray();
+      if(rgb.size()==3) m_rgb=QColor(qBound(0,rgb[0].toInt(255),255),qBound(0,rgb[1].toInt(255),255),qBound(0,rgb[2].toInt(255),255));
+      else m_rgb=Qt::white;
+    } else {
+      m_enabled->setChecked(false);
+      m_brightness->setValue(255);
+      m_rgb=Qt::white;
+    }
+    m_colorButton->setText("Color: "+m_rgb.name());
+    showStatus();
+  });
 }
 
 void LogoTab::save() {

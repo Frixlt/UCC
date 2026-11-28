@@ -9,7 +9,7 @@
 #include <QLoggingCategory>
 #include <QSettings>
 #include <QStandardPaths>
-#include <QtLogging>
+#include <qlogging.h>
 #include <cstdio>
 #include <mutex>
 

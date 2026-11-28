@@ -36,11 +36,11 @@ public:
     connect(m_client,&UccdClient::connectionStatusChanged,this,[this](bool connected){if(connected) reload();else {m_apply->setEnabled(false);m_status->setText("Service unavailable");}});
     reload();
   }
-  void reload() {
+  void reload(const QString& statusOverride={}) {
     const auto generation=++m_generation;
     readUccdBatch(this,{"GetChargingProfilesAvailable","GetCurrentChargingProfile","GetChargingPrioritiesAvailable","GetCurrentChargingPriority",
       "GetChargeStartAvailableThresholds","GetChargeEndAvailableThresholds","GetChargeType","GetChargeStartThreshold","GetChargeEndThreshold"},
-      [this,generation](const QVariantMap& data) {
+      [this,generation,statusOverride](const QVariantMap& data) {
         if(generation!=m_generation) return;
         m_current=data;
         const auto populate=[](QComboBox* combo,const QVariant& json,const QString& current) {
@@ -68,20 +68,30 @@ public:
         const bool available=m_mode->count()>0 || m_priority->count()>0 || m_thresholds;
         m_mode->setEnabled(!readOnlyPreview);m_priority->setEnabled(!readOnlyPreview);m_limit->setEnabled(!readOnlyPreview);
         m_apply->setEnabled(available && !readOnlyPreview);
-        m_status->setText(available ? "Global charging settings" : "Charging controls are not supported by this device.");
+        if(!statusOverride.isEmpty()) m_status->setText(statusOverride);
+        else m_status->setText(available ? "Global charging settings" : "Charging controls are not supported by this device.");
       });
   }
 private:
   void apply() {
-    if(readOnlyPreview || !m_apply->isEnabled()) return;
-    bool ok=true;
+    if(readOnlyPreview || !m_apply->isEnabled() || !m_client) return;
+    struct PendingOp {
+      std::function<void(std::function<void(bool, const QString&)>)> dispatch;
+    };
+    QVector<PendingOp> ops;
     const auto mode=m_mode->currentData().toString(),priority=m_priority->currentData().toString();
-    if(!mode.isEmpty() && mode!=m_current.value("GetCurrentChargingProfile").toString()) ok=m_client->setChargingProfile(mode.toStdString()) && ok;
-    if(!priority.isEmpty() && priority!=m_current.value("GetCurrentChargingPriority").toString()) ok=m_client->setChargingPriority(priority.toStdString()) && ok;
+    if(!mode.isEmpty() && mode!=m_current.value("GetCurrentChargingProfile").toString()) {
+      ops.push_back({[this,mode](auto cb){ m_client->setChargingProfileAsync(mode.toStdString(), this, std::move(cb)); }});
+    }
+    if(!priority.isEmpty() && priority!=m_current.value("GetCurrentChargingPriority").toString()) {
+      ops.push_back({[this,priority](auto cb){ m_client->setChargingPriorityAsync(priority.toStdString(), this, std::move(cb)); }});
+    }
     const auto preset=m_limit->currentData().toString();
     if(m_thresholds && preset!="current") {
       if(preset=="full") {
-        if(m_current.value("GetChargeType").toString()!="Standard") ok=m_client->setChargeType("Standard") && ok;
+        if(m_current.value("GetChargeType").toString()!="Standard") {
+          ops.push_back({[this](auto cb){ m_client->setChargeTypeAsync("Standard", this, std::move(cb)); }});
+        }
       } else {
         const int start=preset=="stationary" ? 40 : 60,end=preset=="stationary" ? 80 : 90;
         // Only advertised presets can be selected on this hardware.
@@ -90,18 +100,45 @@ private:
         if(!starts.contains(start) || !ends.contains(end)) {m_status->setText("This charge limit is not supported by the battery.");return;}
         const int curStart=m_current.value("GetChargeStartThreshold").toInt();
         const int curEnd=m_current.value("GetChargeEndThreshold").toInt();
-        if(m_current.value("GetChargeType").toString()!="Custom") ok=m_client->setChargeType("Custom") && ok;
+        if(m_current.value("GetChargeType").toString()!="Custom") {
+          ops.push_back({[this](auto cb){ m_client->setChargeTypeAsync("Custom", this, std::move(cb)); }});
+        }
         if(end>curEnd) {
-          if(curEnd!=end) ok=m_client->setChargeEndThreshold(end) && ok;
-          if(curStart!=start) ok=m_client->setChargeStartThreshold(start) && ok;
+          if(curEnd!=end) ops.push_back({[this,end](auto cb){ m_client->setChargeEndThresholdAsync(end, this, std::move(cb)); }});
+          if(curStart!=start) ops.push_back({[this,start](auto cb){ m_client->setChargeStartThresholdAsync(start, this, std::move(cb)); }});
         } else {
-          if(curStart!=start) ok=m_client->setChargeStartThreshold(start) && ok;
-          if(curEnd!=end) ok=m_client->setChargeEndThreshold(end) && ok;
+          if(curStart!=start) ops.push_back({[this,start](auto cb){ m_client->setChargeStartThresholdAsync(start, this, std::move(cb)); }});
+          if(curEnd!=end) ops.push_back({[this,end](auto cb){ m_client->setChargeEndThresholdAsync(end, this, std::move(cb)); }});
         }
       }
     }
-    if(ok) {reload();m_status->setText("Charging settings saved.");}
-    else m_status->setText("Some charging settings could not be saved. Reload the page to check the current state.");
+    if(ops.isEmpty()) {
+      m_status->setText("Charging settings saved.");
+      return;
+    }
+    struct ApplyState {
+      qsizetype remaining=0;
+      bool allOk=true;
+    };
+    auto state=std::make_shared<ApplyState>();
+    state->remaining=ops.size();
+    m_apply->setEnabled(false);
+    m_status->setText("Saving charging settings…");
+    QPointer<BatterySettingsWidget> self(this);
+    for(auto &op : ops) {
+      op.dispatch([self,state](bool ok,const QString&) {
+        if(!self) return;
+        state->allOk = state->allOk && ok;
+        if(--state->remaining == 0) {
+          if(state->allOk) {
+            self->reload(QStringLiteral("Charging settings saved."));
+          } else {
+            self->m_apply->setEnabled(!readOnlyPreview);
+            self->m_status->setText("Some charging settings could not be saved. Reload the page to check the current state.");
+          }
+        }
+      });
+    }
   }
   UccdClient* m_client;
   QFormLayout* m_form;

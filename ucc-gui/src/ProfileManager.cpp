@@ -15,6 +15,7 @@
 
 #include "ProfileManager.hpp"
 #include <QDebug>
+#include <QPointer>
 #include <QJsonDocument>
 #include <QJsonArray>
 #include <QJsonObject>
@@ -351,6 +352,58 @@ bool ProfileManager::saveProfile( const QString &profileJSON )
   return true;
 }
 
+void ProfileManager::saveProfileAsync( const QString &profileJSON,
+                                       QObject *context,
+                                       std::function< void( bool, const QString & ) > callback )
+{
+  QJsonDocument doc = QJsonDocument::fromJson( profileJSON.toUtf8() );
+  if ( !doc.isObject() )
+  {
+    emit error( "Invalid profile JSON" );
+    if ( callback ) callback( false, QStringLiteral( "Invalid profile JSON" ) );
+    return;
+  }
+
+  QJsonObject profileObj = doc.object();
+  QString profileId = profileObj.value( "id" ).toString();
+  QString profileName = profileObj.value( "name" ).toString();
+
+  if ( profileId.isEmpty() || profileName.isEmpty() )
+  {
+    emit error( "Profile missing id or name" );
+    if ( callback ) callback( false, QStringLiteral( "Profile missing id or name" ) );
+    return;
+  }
+
+  if ( !m_connected || !m_client )
+  {
+    emit error( "Failed to save profile via uccd" );
+    if ( callback ) callback( false, QStringLiteral( "UCC daemon is unavailable" ) );
+    return;
+  }
+
+  QPointer< ProfileManager > self( this );
+  QPointer< QObject > ctxGuard( context );
+  const bool hasCtx = ( context != nullptr );
+  m_client->saveCustomProfileAsync( profileJSON.toStdString(), this,
+    [this, self, ctxGuard, hasCtx, profileName, cb = std::move( callback )]( bool ok, const QString &err ) {
+      if ( !self )
+        return;
+      if ( !ok )
+      {
+        emit error( err.isEmpty() ? QStringLiteral( "Failed to save profile via uccd" ) : err );
+        if ( ( !hasCtx || ctxGuard ) && cb )
+          cb( false, err );
+        return;
+      }
+      loadCustomProfilesFromSettings();
+      updateAllProfiles();
+      qDebug() << "Profile saved:" << profileName;
+      if ( ( !hasCtx || ctxGuard ) && cb )
+        cb( true, QString() );
+    } );
+}
+
 void ProfileManager::deleteProfile( const QString &profileId )
 {
   if ( !m_connected || !m_client->deleteCustomProfile( profileId.toStdString() ) )
@@ -591,6 +644,47 @@ bool ProfileManager::setBatchStateMap( const std::map< QString, QString > &entri
       m_stateMap[state] = profileId;
   }
   return true;
+}
+
+void ProfileManager::setBatchStateMapAsync( const std::map< QString, QString > &entries,
+                                            QObject *context,
+                                            std::function< void( bool, const QString & ) > callback )
+{
+  if ( !m_client || !m_client->isConnected() )
+  {
+    emit error( "Failed to update power state assignments via uccd" );
+    if ( callback ) callback( false, QStringLiteral( "UCC daemon is unavailable" ) );
+    return;
+  }
+
+  std::map< std::string, std::string > stdEntries;
+  for ( const auto &[state, profileId] : entries )
+    stdEntries[state.toStdString()] = profileId.toStdString();
+
+  QPointer< ProfileManager > self( this );
+  QPointer< QObject > ctxGuard( context );
+  const bool hasCtx = ( context != nullptr );
+  m_client->setBatchStateMapAsync( stdEntries, this,
+    [this, self, ctxGuard, hasCtx, entries, cb = std::move( callback )]( bool ok, const QString &err ) {
+      if ( !self )
+        return;
+      if ( !ok )
+      {
+        emit error( err.isEmpty() ? QStringLiteral( "Failed to update power state assignments via uccd" ) : err );
+        if ( ( !hasCtx || ctxGuard ) && cb )
+          cb( false, err );
+        return;
+      }
+      for ( const auto &[state, profileId] : entries )
+      {
+        if ( profileId.isEmpty() )
+          m_stateMap.remove( state );
+        else
+          m_stateMap[state] = profileId;
+      }
+      if ( ( !hasCtx || ctxGuard ) && cb )
+        cb( true, QString() );
+    } );
 }
 
 // Custom profiles + stateMap (daemon-managed via D-Bus)
@@ -864,6 +958,66 @@ bool ProfileManager::deleteKeyboardProfile( const QString &keyboardProfileId )
     emit customKeyboardProfilesChanged();
   }
   return success;
+}
+
+void ProfileManager::setKeyboardProfileAsync( const QString &keyboardProfileId,
+                                              const QString &name,
+                                              const QString &json,
+                                              QObject *context,
+                                              std::function< void( bool, const QString & ) > callback )
+{
+  if ( !m_client || !m_client->isConnected() )
+  {
+    if ( callback ) callback( false, QStringLiteral( "UCC daemon is unavailable" ) );
+    return;
+  }
+  QPointer< ProfileManager > self( this );
+  QPointer< QObject > ctxGuard( context );
+  const bool hasCtx = ( context != nullptr );
+  m_client->callBoolAsync(
+    QStringLiteral( "SaveCustomKeyboardProfile" ),
+    { keyboardProfileId, name, json },
+    this,
+    [this, self, ctxGuard, hasCtx, cb = std::move( callback )]( bool ok, const QString &err ) {
+      if ( !self )
+        return;
+      if ( ok )
+      {
+        loadCustomKeyboardProfilesFromSettings();
+        emit customKeyboardProfilesChanged();
+      }
+      if ( ( !hasCtx || ctxGuard ) && cb )
+        cb( ok, err );
+    } );
+}
+
+void ProfileManager::deleteKeyboardProfileAsync( const QString &keyboardProfileId,
+                                                 QObject *context,
+                                                 std::function< void( bool, const QString & ) > callback )
+{
+  if ( !m_client || !m_client->isConnected() )
+  {
+    if ( callback ) callback( false, QStringLiteral( "UCC daemon is unavailable" ) );
+    return;
+  }
+  QPointer< ProfileManager > self( this );
+  QPointer< QObject > ctxGuard( context );
+  const bool hasCtx = ( context != nullptr );
+  m_client->callBoolAsync(
+    QStringLiteral( "DeleteCustomKeyboardProfile" ),
+    { keyboardProfileId },
+    this,
+    [this, self, ctxGuard, hasCtx, cb = std::move( callback )]( bool ok, const QString &err ) {
+      if ( !self )
+        return;
+      if ( ok )
+      {
+        loadCustomKeyboardProfilesFromSettings();
+        emit customKeyboardProfilesChanged();
+      }
+      if ( ( !hasCtx || ctxGuard ) && cb )
+        cb( ok, err );
+    } );
 }
 
 bool ProfileManager::renameKeyboardProfile( const QString &keyboardProfileId, const QString &newName )
