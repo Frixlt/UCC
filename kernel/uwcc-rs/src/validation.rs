@@ -131,17 +131,39 @@ pub(crate) const fn ec_write_mask(addr: u16) -> u8 {
         // ONLY BIT(2) fan-curve latch + BIT(1..0) whisper level;
         // strictly preserve BIT(6) X6AR power-button and BIT(3..4).
         0x07C6 => 0x07,
-        // Forbid setting BIT(4) (0x10, fan thermal safety disable).
+        // Allow bits 7..5 and 3..0; BIT(4) (fan thermal safety disable) is force-cleared to 0.
         0x07C5 => 0xEF,
         // ONLY BIT(7) Custom mode + BIT(3) AC auto-boot; preserve bits 4..6 thermal protection.
         0x0726 => 0x88,
-        // Strictly preserve/never write back BIT(7) CHARGE_CTRL_REACHED.
+        // Allow bits 6..0 (charge threshold); BIT(7) CHARGE_CTRL_REACHED is force-cleared to 0.
         0x07B9 => 0x7F,
         // ONLY BIT(4) Fn Lock.
         0x074E => 0x10,
         _ if is_valid_ec_write_addr(addr) => 0xFF,
         _ => 0x00,
     }
+}
+
+/// Returns the kernel-enforced bitmask of bits that MUST always be cleared to `0` on write.
+///
+/// Unlike preserved bits in `ec_write_mask()` (which keep their prior EC value), bits set in
+/// `ec_write_clear_mask()` are unconditionally forced to `0` even if they were `1` in the
+/// current EC register value:
+/// - `0x07B9 BIT(7)` (`CHARGE_CTRL_REACHED`): EC status flag that MUST NEVER be written back.
+/// - `0x07C5 BIT(4)` (fan thermal safety disable): MUST ALWAYS be cleared to `0` on write.
+#[inline]
+pub(crate) const fn ec_write_clear_mask(addr: u16) -> u8 {
+    match addr {
+        0x07B9 => 0x80,
+        0x07C5 => 0x10,
+        _ => 0x00,
+    }
+}
+
+/// Pure RMW bit calculation mirroring `uwcc_acpi_ec_rmw()` in `acpi_shim.c`.
+#[cfg(test)]
+pub(crate) const fn apply_ec_rmw(cur: u8, write_mask: u8, force_clear_mask: u8, val: u8) -> u8 {
+    ((cur & !write_mask) | (val & write_mask)) & !force_clear_mask
 }
 
 /// Validates an `UWCC_IOC_EC_READ` request.
@@ -339,8 +361,41 @@ mod tests {
         assert_eq!(ec_write_mask(0x07C6), 0x07); // ONLY BIT(2..0); protects BIT(6) power button & BIT(3..4)
         assert_eq!(ec_write_mask(0x07C5), 0xEF); // Forbids BIT(4) fan safety disable
         assert_eq!(ec_write_mask(0x0726), 0x88); // ONLY BIT(7) Custom + BIT(3) AC auto-boot
-        assert_eq!(ec_write_mask(0x07B9), 0x7F); // Never writes BIT(7) CHARGE_CTRL_REACHED
+        assert_eq!(ec_write_mask(0x07B9), 0x7F); // Bits 6..0 writable; BIT(7) force-cleared
         assert_eq!(ec_write_mask(0x074E), 0x10); // ONLY BIT(4) Fn Lock
+        assert_eq!(ec_write_clear_mask(0x07B9), 0x80); // Force-clear BIT(7) CHARGE_CTRL_REACHED
+        assert_eq!(ec_write_clear_mask(0x07C5), 0x10); // Force-clear BIT(4) fan safety disable
+        assert_eq!(ec_write_clear_mask(0x0727), 0x00); // Preserve BIT(7) PL4D
+                                                       // Verify RMW math never writes back 0x07B9 BIT(7) even when cur has BIT(7) set
+        assert_eq!(
+            apply_ec_rmw(
+                0x80 | 90,
+                ec_write_mask(0x07B9),
+                ec_write_clear_mask(0x07B9),
+                0x80 | 80
+            ),
+            80
+        );
+        // Verify RMW math clears 0x07C5 BIT(4) even if cur already had BIT(4) set
+        assert_eq!(
+            apply_ec_rmw(
+                0x11,
+                ec_write_mask(0x07C5),
+                ec_write_clear_mask(0x07C5),
+                0x13
+            ),
+            0x03
+        );
+        // Verify RMW math preserves 0x0727 BIT(7) PL4D when toggling BIT(6) CUME
+        assert_eq!(
+            apply_ec_rmw(
+                0x80,
+                ec_write_mask(0x0727),
+                ec_write_clear_mask(0x0727),
+                0x40
+            ),
+            0xC0
+        );
 
         // All other allowlisted registers receive full 0xFF write mask.
         for addr in [

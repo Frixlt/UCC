@@ -244,13 +244,11 @@ impl UsbWebcamController {
         if webcams.is_empty() {
             return Err(PlatformError::Unsupported("No USB UVC webcam detected"));
         }
-        let mut any_read_ok = false;
         let mut last_err: Option<std::io::Error> = None;
         for cam in &webcams {
             let auth_path = cam.device_path.join("authorized");
             match self.sysfs.read(&auth_path) {
                 Ok(raw) => {
-                    any_read_ok = true;
                     if raw.trim() == "1" {
                         return Ok(true);
                     }
@@ -265,13 +263,11 @@ impl UsbWebcamController {
                 }
             }
         }
-        if !any_read_ok {
-            if let Some(source) = last_err {
-                return Err(PlatformError::Io {
-                    context: "Reading USB webcam authorized sysfs attribute failed",
-                    source,
-                });
-            }
+        if let Some(source) = last_err {
+            return Err(PlatformError::Io {
+                context: "Reading USB webcam authorized sysfs attribute failed",
+                source,
+            });
         }
         Ok(false)
     }

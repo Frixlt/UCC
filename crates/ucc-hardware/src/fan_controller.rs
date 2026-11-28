@@ -284,9 +284,10 @@ impl FanController {
         }
 
         let probing_recovery = if self.write_failsafe_active {
-            let recovery_due = self
-                .write_failsafe_retry_after_ms
-                .is_some_and(|retry_at| timestamp_ms >= retry_at);
+            let recovery_due = self.write_failsafe_retry_after_ms.is_some_and(|retry_at| {
+                timestamp_ms >= retry_at
+                    || retry_at.saturating_sub(timestamp_ms) > WRITE_FAILSAFE_MAX_BACKOFF_MS
+            });
             if !recovery_due {
                 if !self.in_failsafe_auto && !is_cancelled() && backend.set_fans_auto().is_ok() {
                     self.in_failsafe_auto = true;
@@ -382,6 +383,7 @@ pub struct FanWorkerConfig {
 struct SharedWorkerState {
     config: FanWorkerConfig,
     generation: u64,
+    stopped: bool,
 }
 
 /// Handle controlling a running background [`FanController`] loop with guaranteed firmware-auto
@@ -390,6 +392,7 @@ pub struct FanWorkerHandle {
     backend: Arc<dyn PlatformBackend>,
     shared: Arc<(Mutex<SharedWorkerState>, Condvar)>,
     stop_flag: Arc<AtomicBool>,
+    io_lock: Arc<Mutex<()>>,
     latest_snapshot: Arc<Mutex<Option<FanTickSnapshot>>>,
     join_handle: Option<JoinHandle<Result<(), PlatformError>>>,
     shutdown_completed: bool,
@@ -414,7 +417,12 @@ impl FanWorkerHandle {
     /// Gracefully stops the worker loop and awaits firmware-auto restoration.
     pub async fn shutdown(mut self) -> Result<(), PlatformError> {
         self.stop_flag.store(true, Ordering::Release);
-        self.shared.1.notify_all();
+        {
+            let (lock, cvar) = &*self.shared;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.stopped = true;
+            cvar.notify_all();
+        }
         let res = if let Some(handle) = self.join_handle.take() {
             match handle.await {
                 Ok(res) => res,
@@ -431,8 +439,14 @@ impl FanWorkerHandle {
 impl Drop for FanWorkerHandle {
     fn drop(&mut self) {
         self.stop_flag.store(true, Ordering::Release);
-        self.shared.1.notify_all();
+        {
+            let (lock, cvar) = &*self.shared;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard.stopped = true;
+            cvar.notify_all();
+        }
         if !self.shutdown_completed {
+            let _io_guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
             let _ = self.backend.set_fans_auto();
         }
     }
@@ -457,15 +471,18 @@ pub fn spawn_fan_worker(
         Mutex::new(SharedWorkerState {
             config: initial.clone(),
             generation: 0,
+            stopped: false,
         }),
         Condvar::new(),
     ));
     let stop_flag = Arc::new(AtomicBool::new(false));
+    let io_lock = Arc::new(Mutex::new(()));
     let latest_snapshot = Arc::new(Mutex::new(None));
 
     let worker_backend = Arc::clone(&backend);
     let worker_shared = Arc::clone(&shared);
     let worker_stop = Arc::clone(&stop_flag);
+    let worker_io_lock = Arc::clone(&io_lock);
     let snapshot_ref = Arc::clone(&latest_snapshot);
     let tick_interval = interval.max(Duration::from_millis(10));
 
@@ -507,12 +524,18 @@ pub fn spawn_fan_worker(
                 }
             }
 
-            let snap = controller.tick_cancellable(
-                worker_backend.as_ref(),
-                current_cfg.fan_control_enabled,
-                current_epoch_ms(),
-                || worker_stop.load(Ordering::Acquire),
-            );
+            let snap = {
+                let _io_guard = worker_io_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if worker_stop.load(Ordering::Acquire) {
+                    break;
+                }
+                controller.tick_cancellable(
+                    worker_backend.as_ref(),
+                    current_cfg.fan_control_enabled,
+                    current_epoch_ms(),
+                    || worker_stop.load(Ordering::Acquire),
+                )
+            };
             *snapshot_ref.lock().unwrap_or_else(|e| e.into_inner()) = Some(snap);
 
             if worker_stop.load(Ordering::Acquire) {
@@ -522,7 +545,10 @@ pub fn spawn_fan_worker(
             // Sleep until next tick interval, waking immediately on stop or config update.
             let (lock, cvar) = &*worker_shared;
             let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if !worker_stop.load(Ordering::Acquire) && guard.generation == seen_generation {
+            if !guard.stopped
+                && !worker_stop.load(Ordering::Acquire)
+                && guard.generation == seen_generation
+            {
                 let _ = cvar.wait_timeout(guard, tick_interval);
             }
         }
@@ -548,6 +574,7 @@ pub fn spawn_fan_worker(
         backend,
         shared,
         stop_flag,
+        io_lock,
         latest_snapshot,
         join_handle: Some(join_handle),
         shutdown_completed: false,

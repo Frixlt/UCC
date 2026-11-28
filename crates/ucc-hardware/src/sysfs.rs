@@ -322,10 +322,10 @@ impl SysfsRoot {
         }
     }
 
-    /// Checks if a sysfs node exists and is accessible.
+    /// Checks if a sysfs node exists without following terminal symlinks.
     pub fn exists(&self, path: impl AsRef<Path>) -> bool {
         match self.resolve(path) {
-            Ok(p) => p.exists(),
+            Ok(p) => std::fs::symlink_metadata(&p).is_ok(),
             Err(_) => false,
         }
     }

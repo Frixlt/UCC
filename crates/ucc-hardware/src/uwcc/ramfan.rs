@@ -297,8 +297,12 @@ impl RamFanController {
         // Strictly RMW 0x07C6 BIT(2) = 0 and 0x0751 BIT(6) = 0; NEVER touch 0x0F00 or 0x0F5C.
         let latch_res = self.rmw_ec_bits(reg::AP_OEM_6, 0, flags::ENABLE_UNIVERSAL_FAN_CTRL);
         let boost_res = self.rmw_ec_bits(reg::FAN_MANUAL_MODE, 0, flags::FAN_MODE_BOOST);
-        state.custom_active = false;
-        state.fan_boost = false;
+        if latch_res.is_ok() {
+            state.custom_active = false;
+        }
+        if boost_res.is_ok() {
+            state.fan_boost = false;
+        }
         latch_res.and(boost_res)
     }
 

@@ -416,9 +416,9 @@ impl SmrwPowerLimits {
         let ctgp_min_w = base_tgp_w;
         let ctgp_max_w = base_tgp_w + ctgp_offset_max_w;
 
-        if pl1_max_w < 15
-            || pl2_max_w < 15
-            || pl4_max_w < 15
+        if !(15..=253).contains(&pl1_max_w)
+            || !(15..=253).contains(&pl2_max_w)
+            || !(15..=250).contains(&pl4_max_w)
             || dynamic_boost_max_w > 100
             || !(35..=250).contains(&base_tgp_w)
             || ctgp_max_w > i32::from(u8::MAX)
@@ -895,8 +895,9 @@ impl UwccBackend {
 
 impl Drop for UwccBackend {
     fn drop(&mut self) {
-        if self.transport.is_available() && (self.info.flags & UWCC_FLAG_HAS_EC) != 0 {
-            // 1. Disarm RamFan 1.5 table latch (0x07C6 BIT(2)) and Fan Boost (0x0751 BIT(6)).
+        if self.is_available() && (self.info.flags & UWCC_FLAG_HAS_EC) != 0 {
+            // 1. Disarm RamFan 1.5 table latch (0x07C6 BIT(2)), UFME (0x0751 BIT(7)), and Fan Boost
+            //    (0x0751 BIT(6)). Clearing UFME before CUME avoids dropping 0x1A into 45 W Office mode.
             let _ = self.rmw_ec_bits(
                 uwcc_ec_reg::AP_OEM_6,
                 0,
@@ -905,7 +906,7 @@ impl Drop for UwccBackend {
             let _ = self.rmw_ec_bits(
                 uwcc_ec_reg::FAN_MANUAL_MODE,
                 0,
-                uwcc_ec_reg::FAN_MODE_BOOST_BIT,
+                uwcc_ec_reg::FAN_MODE_USER_BIT | uwcc_ec_reg::FAN_MODE_BOOST_BIT,
             );
             // 2. On 0x1A, clear CUME (0x0727 BIT(6), preserving PL4D BIT(7)) and 0x0726 BIT(7).
             if self.is_chassis_0x1a() {
@@ -1102,6 +1103,7 @@ impl PlatformBackend for UwccBackend {
                 0,
                 uwcc_ec_reg::AP_OEM_6_UNIVERSAL_FAN_BIT,
             )?;
+            self.ramfan.invalidate_cache();
         }
         let prev = self.transport.ec_read(uwcc_ec_reg::FAN_MANUAL_MODE)?;
         let mut next = prev | uwcc_ec_reg::FAN_MODE_USER_BIT;
@@ -1273,25 +1275,21 @@ impl PlatformBackend for UwccBackend {
 
     fn set_mode_enable(&self, enable: bool) -> Result<(), PlatformError> {
         self.require_ec()?;
-        if self.is_chassis_0x1a() {
-            // On 0x1A, 0x0753 is CPU VRM current limit (NOT MODE_ENABLE).
-            // Software manual control enable is EC_ADDR_AP_OEM BIT(0) (0x0741).
-            return if enable {
-                self.rmw_ec_bits(
-                    uwcc_ec_reg::AP_OEM,
-                    uwcc_ec_reg::AP_OEM_ENABLE_MANUAL_CTRL_BIT,
-                    0,
-                )
-            } else {
-                self.rmw_ec_bits(
-                    uwcc_ec_reg::AP_OEM,
-                    0,
-                    uwcc_ec_reg::AP_OEM_ENABLE_MANUAL_CTRL_BIT,
-                )
-            };
+        // EC 0x0753 is CPU VRM current limit (forbidden in kernel EC write allowlist).
+        // Software manual control enable is EC_ADDR_AP_OEM BIT(0) (0x0741) across Uniwill chassis.
+        if enable {
+            self.rmw_ec_bits(
+                uwcc_ec_reg::AP_OEM,
+                uwcc_ec_reg::AP_OEM_ENABLE_MANUAL_CTRL_BIT,
+                0,
+            )
+        } else {
+            self.rmw_ec_bits(
+                uwcc_ec_reg::AP_OEM,
+                0,
+                uwcc_ec_reg::AP_OEM_ENABLE_MANUAL_CTRL_BIT,
+            )
         }
-        self.transport
-            .ec_write(uwcc_ec_reg::MODE_ENABLE, u8::from(enable))
     }
 
     fn set_mode(&self, mode: i32) -> Result<(), PlatformError> {
@@ -1612,22 +1610,19 @@ impl PlatformBackend for UwccBackend {
 
     fn set_charge_thresholds(&self, start: u8, end: u8) -> Result<(), PlatformError> {
         self.require_ec()?;
-        if !(MIN_CHARGE_THRESHOLD_PCT..=MAX_CHARGE_THRESHOLD_PCT).contains(&start)
+        const MAX_CHARGE_START_PCT: u8 = 95;
+        if !(MIN_CHARGE_THRESHOLD_PCT..=MAX_CHARGE_START_PCT).contains(&start)
             || !(MIN_CHARGE_THRESHOLD_PCT..=MAX_CHARGE_THRESHOLD_PCT).contains(&end)
             || start >= end
         {
             return Err(PlatformError::InvalidArgument(
-                "Charge thresholds must satisfy 20 <= start < end <= 100",
+                "Charge thresholds must satisfy 20 <= start <= 95 and start < end <= 100",
             ));
         }
         self.transport
             .ec_write(uwcc_ec_reg::CHARGE_LIMIT_DOWN, start)?;
-        // NEVER write back BIT(7) (CHARGE_CTRL_REACHED); encode 100% as 0.
-        let end_raw = (if end == MAX_CHARGE_THRESHOLD_PCT {
-            0
-        } else {
-            end
-        }) & uwcc_ec_reg::CHARGE_CTRL_MASK;
+        // NEVER write back BIT(7) (CHARGE_CTRL_REACHED); write literal 100 (0x64) for 100%.
+        let end_raw = end & uwcc_ec_reg::CHARGE_CTRL_MASK;
         self.transport.ec_write(uwcc_ec_reg::CHARGE_CTRL, end_raw)
     }
 

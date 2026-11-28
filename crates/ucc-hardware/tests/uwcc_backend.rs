@@ -369,11 +369,16 @@ fn uwcc_backend_charge_thresholds_ec_switches_and_lightbar_power() {
     );
     assert_eq!(backend.read_charge_thresholds().unwrap(), (50, 80));
 
-    // End = 100 encodes as 0x00 in 0x07B9 and reads back as 100%.
+    // End = 100 writes literal 100 (0x64) to 0x07B9 (never 0x00) and reads back as 100%.
     backend.set_charge_thresholds(60, 100).unwrap();
     assert_eq!(transport.get_reg(uwcc_ec_reg::CHARGE_LIMIT_DOWN), Some(60));
-    assert_eq!(transport.get_reg(uwcc_ec_reg::CHARGE_CTRL), Some(0x00));
+    assert_eq!(transport.get_reg(uwcc_ec_reg::CHARGE_CTRL), Some(100));
     assert_eq!(backend.read_charge_thresholds().unwrap(), (60, 100));
+    // Start > 95 is rejected for 0x07D0 (1..=95 hardware range).
+    assert!(matches!(
+        backend.set_charge_thresholds(96, 100),
+        Err(PlatformError::InvalidArgument(_))
+    ));
 
     // Readback masks out BIT(7) when EC sets CHARGE_CTRL_REACHED.
     transport.set_reg(uwcc_ec_reg::CHARGE_CTRL, 0x80 | 85);
@@ -1817,7 +1822,9 @@ fn set_tdp_latches_ap_oem_manual_ctrl_preserving_upper_bits() {
 #[test]
 fn wmi_0x00b0_is_performance_mode_not_touchpad_toggle() {
     assert_eq!(wmi_code::PERF_MODE_CYCLE, 0x00B0);
-    assert_eq!(wmi_code::TOUCHPAD_TOGGLE, 0x0004);
+    assert_eq!(wmi_code::TOUCHPAD_TOGGLE_ON, 0x0004);
+    assert_eq!(wmi_code::TOUCHPAD_TOGGLE_OFF, 0x0005);
+    assert_eq!(wmi_code::TOUCHPAD_TOGGLE, 0x0005);
     assert_eq!(
         translate_wmi_event(UwccWmiEvent {
             timestamp_ns: 1,
@@ -1927,11 +1934,13 @@ fn chassis_0x1a_custom_mode_tdp_profiles_mode_enable_and_drop_cleanup() {
         transport.clear_journal();
     }
 
-    // 4. Dropping UwccBackend clears 0x07C6 BIT(2), 0x0751 BIT(6), CUME/0x0726 BIT(7), then 0x0741 BIT(0).
+    // 4. Dropping UwccBackend clears 0x07C6 BIT(2), 0x0751 BIT(7|6), CUME/0x0726 BIT(7), then 0x0741 BIT(0).
     assert_eq!(transport.get_reg(uwcc_ec_reg::AP_OEM_6), Some(0x40));
     assert_eq!(
-        transport.get_reg(uwcc_ec_reg::FAN_MANUAL_MODE).unwrap() & uwcc_ec_reg::FAN_MODE_BOOST_BIT,
-        0
+        transport.get_reg(uwcc_ec_reg::FAN_MANUAL_MODE).unwrap()
+            & (uwcc_ec_reg::FAN_MODE_USER_BIT | uwcc_ec_reg::FAN_MODE_BOOST_BIT),
+        0,
+        "Drop must clear both UFME (BIT 7) and BOOST (BIT 6) so 0x1A does not fall into 45 W Office mode"
     );
     assert_eq!(
         transport.get_reg(uwcc_ec_reg::CUSTOM_MODE_ENABLE),
@@ -2330,4 +2339,12 @@ fn regression_set_fan_speed_percent_propagates_rmw_errors_and_non_0x1a_drop_clea
     assert_eq!(non_1a.get_reg(uwcc_ec_reg::FAN_MANUAL_MODE), Some(0x00));
     assert_eq!(non_1a.get_reg(uwcc_ec_reg::AP_OEM), Some(0x80));
     assert_eq!(non_1a.get_reg(uwcc_ec_reg::CUSTOM_MODE_ENABLE), Some(0xC0));
+}
+
+#[test]
+fn decode_inou0000_12byte_rejects_0xff_pl_sentinels() {
+    let bad_pl4 = [120, 160, 0xFF, 20, 25, 25, 87, 115, 0xFF, 0xFF, 0xFF, 0xFF];
+    assert!(SmrwPowerLimits::decode_inou0000_12byte(&bad_pl4).is_none());
+    let bad_pl1 = [0xFF, 160, 120, 20, 25, 25, 87, 115, 0xFF, 0xFF, 0xFF, 0xFF];
+    assert!(SmrwPowerLimits::decode_inou0000_12byte(&bad_pl1).is_none());
 }

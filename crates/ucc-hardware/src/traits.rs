@@ -328,8 +328,10 @@ impl Sysfs for RealSysfs {
     }
 
     fn read_dir(&self, path: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
+        let (root, target) = sysfs_root_and_target(path)?;
+        let resolved = root.resolve(target).map_err(sysfs_error_to_io)?;
         let mut entries = Vec::new();
-        for entry in std::fs::read_dir(path)? {
+        for entry in std::fs::read_dir(&resolved)? {
             entries.push(entry?.path());
         }
         Ok(entries)

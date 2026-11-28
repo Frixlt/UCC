@@ -190,6 +190,33 @@ pub fn read_sysfs_hidraw_usage_page(sysfs_hidraw_root: &Path, hidraw_name: &str)
     parse_hid_report_descriptor_usage_page(&bytes)
 }
 
+/// Reads the USB `bcdDevice` hardware revision from sysfs for a Linux `hidraw` device.
+///
+/// Checks `{root}/{hidraw}/device/../../bcdDevice` (standard USB device parent above the
+/// USB interface and HID child), with fallbacks to `device/../bcdDevice` and `device/bcdDevice`.
+pub fn read_sysfs_hidraw_version_number(
+    sysfs_hidraw_root: &Path,
+    hidraw_name: &str,
+) -> Option<u16> {
+    if !is_valid_hidraw_name(hidraw_name) {
+        return None;
+    }
+    let device_dir = sysfs_hidraw_root.join(hidraw_name).join("device");
+    let candidates = [
+        device_dir.join("..").join("..").join("bcdDevice"),
+        device_dir.join("..").join("bcdDevice"),
+        device_dir.join("bcdDevice"),
+    ];
+    for path in candidates {
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if let Ok(ver) = u16::from_str_radix(raw.trim(), 16) {
+                return Some(ver);
+            }
+        }
+    }
+    None
+}
+
 pub(crate) fn is_valid_hidraw_name(name: &str) -> bool {
     let Some(suffix) = name.strip_prefix("hidraw") else {
         return false;
@@ -545,6 +572,11 @@ impl HidDeviceTransport for HidrawDeviceTransport {
     fn device_usage_page(&self, path: &str) -> Option<u16> {
         let name = self.hidraw_name_from_path(path)?;
         read_sysfs_hidraw_usage_page(&self.sysfs_hidraw_root, name)
+    }
+
+    fn device_version_number(&self, path: &str) -> Option<u16> {
+        let name = self.hidraw_name_from_path(path)?;
+        read_sysfs_hidraw_version_number(&self.sysfs_hidraw_root, name)
     }
 
     fn device_interface_number(&self, path: &str) -> Option<i32> {

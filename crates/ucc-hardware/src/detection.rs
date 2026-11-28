@@ -584,8 +584,11 @@ pub fn disambiguate_chassis_profile(
     project_id: Option<u32>,
 ) -> ChassisProfile {
     let board = dmi.board_name.trim();
+    let board_upper = board.to_ascii_uppercase();
     let is_intel_board = board.eq_ignore_ascii_case("YAOSHI Series-X6AR55xY")
         || board.eq_ignore_ascii_case("X6AR55xY")
+        || board_upper.starts_with("X6AR5")
+        || board_upper.contains("-X6AR5")
         || MECHREVO_INTEL_BOARD_NAMES
             .iter()
             .any(|name| board.eq_ignore_ascii_case(name));
@@ -600,7 +603,8 @@ pub fn disambiguate_chassis_profile(
     let is_amd_board = MECHREVO_AMD_BOARD_NAMES
         .iter()
         .any(|name| board.eq_ignore_ascii_case(name))
-        || board.starts_with("X6FR5");
+        || board_upper.starts_with("X6FR5")
+        || board_upper.contains("-X6FR5");
     if is_amd_board {
         return if cpu_vendor == CpuVendor::Intel {
             ChassisProfile::generic(cpu_vendor)
@@ -610,17 +614,23 @@ pub fn disambiguate_chassis_profile(
     }
 
     match identify_device(dmi, None) {
-        Some(UniwillDeviceID::STELLARIS16I07 | UniwillDeviceID::XNE16E25)
-            if cpu_vendor != CpuVendor::Amd =>
-        {
-            return ChassisProfile::intel_x6ar55xy();
+        Some(UniwillDeviceID::STELLARIS16I07 | UniwillDeviceID::XNE16E25) => {
+            return if cpu_vendor == CpuVendor::Amd {
+                ChassisProfile::generic(cpu_vendor)
+            } else {
+                ChassisProfile::intel_x6ar55xy()
+            };
         }
         Some(
             UniwillDeviceID::STELLARIS16A07
             | UniwillDeviceID::XNE16A25
             | UniwillDeviceID::PCS_X6FR559Y,
-        ) if cpu_vendor != CpuVendor::Intel => {
-            return ChassisProfile::amd_x6fr5xxy();
+        ) => {
+            return if cpu_vendor == CpuVendor::Intel {
+                ChassisProfile::generic(cpu_vendor)
+            } else {
+                ChassisProfile::amd_x6fr5xxy()
+            };
         }
         _ => {}
     }
@@ -958,5 +968,24 @@ vendor_id	: AuthenticAMD
 ",
         );
         assert_eq!(CpuVendor::read_from_sysfs(&sysfs), CpuVendor::Amd);
+
+        // Phase-2 regression: conflicting Intel device ID + AMD CPU on 0x1A must fail-safe to Generic
+        let conflicting_dmi = DmiInfo {
+            product_sku: "STELLARIS16I07".into(),
+            ..DmiInfo::default()
+        };
+        assert_eq!(
+            disambiguate_chassis_profile(&conflicting_dmi, CpuVendor::Amd, Some(0x1A)).family,
+            ChassisFamily::Generic
+        );
+        // Case-insensitive X6AR5 / X6FR5 board matching
+        let lower_x6fr = DmiInfo {
+            board_name: "yaoshi series-x6fr559y".into(),
+            ..DmiInfo::default()
+        };
+        assert_eq!(
+            disambiguate_chassis_profile(&lower_x6fr, CpuVendor::Amd, Some(0x1A)).family,
+            ChassisFamily::AmdX6FR5xxY
+        );
     }
 }

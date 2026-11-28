@@ -230,24 +230,27 @@ int uwcc_acpi_ec_write(u16 addr, u8 val)
 	return ret;
 }
 
-int uwcc_acpi_ec_rmw(u16 addr, u8 mask, u8 val)
+int uwcc_acpi_ec_rmw(u16 addr, u8 write_mask, u8 force_clear_mask, u8 val)
 {
 	u8 cur = 0;
 	u8 next;
 	int ret;
 
-	if (mask == 0U)
+	if (write_mask == 0U && force_clear_mask == 0U)
 		return -EACCES;
 
 	if (mutex_lock_interruptible(&uwcc_ec_lock))
 		return -ERESTARTSYS;
 
-	if (mask == 0xFFU) {
+	if (write_mask == 0xFFU && force_clear_mask == 0U) {
 		ret = uwcc_ec_write_locked(addr, val);
+	} else if ((u8)(write_mask | force_clear_mask) == 0xFFU) {
+		next = (u8)((val & write_mask) & ~force_clear_mask);
+		ret = uwcc_ec_write_locked(addr, next);
 	} else {
 		ret = uwcc_ec_read_locked(addr, &cur);
 		if (!ret) {
-			next = (u8)((cur & ~mask) | (val & mask));
+			next = (u8)(((cur & ~write_mask) | (val & write_mask)) & ~force_clear_mask);
 			ret = uwcc_ec_write_locked(addr, next);
 		}
 	}

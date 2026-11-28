@@ -1037,6 +1037,10 @@ impl LightingTransport for UniwillHidTransport {
     }
 
     fn write_keyboard_brightness(&self, brightness: u32) -> Result<(), LightingError> {
+        let _io_guard = self
+            .keyboard_io_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         // ITE 048D:600B / 048D:CE00 hardware brightness register accepts 0..=50.
         let level = Self::scale_keyboard_brightness(brightness);
         self.with_keyboard_retry(|dev| {

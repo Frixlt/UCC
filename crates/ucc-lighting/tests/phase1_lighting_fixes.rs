@@ -519,3 +519,27 @@ fn framing_transient_retry_windows_cache_invalidation_and_resume() {
         4
     ])));
 }
+
+#[test]
+fn hidraw_linux_reads_usb_bcd_device_version_number() {
+    let dir = tempfile::tempdir().unwrap();
+    let usb_dev = dir.path().join("usb1");
+    let usb_iface = usb_dev.join("1-1:1.0");
+    let hid_dev = usb_iface.join("0003:048D:CE00.0001");
+    let hidraw_dir = dir.path().join("hidraw0");
+    std::fs::create_dir_all(&hid_dev).unwrap();
+    std::fs::create_dir_all(&hidraw_dir).unwrap();
+    std::fs::write(usb_dev.join("bcdDevice"), "0003\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&hid_dev, hidraw_dir.join("device")).unwrap();
+
+    #[cfg(unix)]
+    {
+        let transport = ucc_lighting::HidrawDeviceTransport::with_sysfs_root(dir.path());
+        use ucc_lighting::HidDeviceTransport;
+        assert_eq!(
+            transport.device_version_number("/dev/hidraw0"),
+            Some(0x0003)
+        );
+    }
+}

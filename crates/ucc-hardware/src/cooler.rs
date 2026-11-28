@@ -715,7 +715,7 @@ impl CoolerController {
         temp_c: i32,
         force: bool,
     ) -> Result<(), CoolerError> {
-        let sensor_invalid = !(0..=150).contains(&temp_c);
+        let sensor_invalid = !(1..=150).contains(&temp_c);
         let mut fan_changed = false;
         let mut pump_changed = false;
 
@@ -1101,5 +1101,25 @@ impl CoolerController {
                 state,
             }),
         };
+    }
+}
+
+#[cfg(test)]
+mod review_regression_tests {
+    use super::*;
+
+    #[test]
+    fn zero_temp_triggers_and_preserves_overheat_override() {
+        let mut ctrl = CoolerController::new();
+        let profile = ucc_core::FanProfile::default();
+        ctrl.apply_profile_temperature(&profile, 96).unwrap();
+        assert!(ctrl.overheat_override);
+        // 0 C is an invalid sensor reading and must NOT release overheat override.
+        ctrl.apply_profile_temperature(&profile, 0).unwrap();
+        assert!(ctrl.overheat_override);
+
+        let mut ctrl2 = CoolerController::new();
+        ctrl2.apply_profile_temperature(&profile, 0).unwrap();
+        assert!(ctrl2.overheat_override);
     }
 }

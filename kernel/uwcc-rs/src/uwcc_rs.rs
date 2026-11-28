@@ -24,8 +24,8 @@ use kernel::prelude::*;
 pub use ring_buffer::WmiEvent;
 use ring_buffer::WmiRingBuffer;
 use validation::{
-    ec_write_mask, validate_ec_read, validate_ec_write, validate_gpu_power, validate_mux_set,
-    validate_pwup, validate_smrw,
+    ec_write_clear_mask, ec_write_mask, validate_ec_read, validate_ec_write, validate_gpu_power,
+    validate_mux_set, validate_pwup, validate_smrw,
 };
 
 // ---------------------------------------------------------------------------
@@ -120,7 +120,7 @@ extern "C" {
     fn uwcc_misc_register() -> i32;
     fn uwcc_misc_deregister();
     fn uwcc_acpi_ec_read(addr: u16, out_val: *mut u8) -> i32;
-    fn uwcc_acpi_ec_rmw(addr: u16, mask: u8, val: u8) -> i32;
+    fn uwcc_acpi_ec_rmw(addr: u16, write_mask: u8, force_clear_mask: u8, val: u8) -> i32;
     fn uwcc_acpi_smrw(offset: u16, len: u16, out_buf: *mut u8) -> i32;
     fn uwcc_acpi_pwup(enable: u32, level: u32) -> i32;
     fn uwcc_acpi_gpu_power(op: u32, value: u32) -> i32;
@@ -354,9 +354,10 @@ pub unsafe extern "C" fn uwcc_rs_ioctl_ec_write(
         return err.to_errno();
     }
 
-    let mask = ec_write_mask(req.addr);
+    let write_mask = ec_write_mask(req.addr);
+    let force_clear_mask = ec_write_clear_mask(req.addr);
     // SAFETY: Address, permissions, and RMW bitmask policy were validated above.
-    unsafe { uwcc_acpi_ec_rmw(req.addr, mask, req.val) }
+    unsafe { uwcc_acpi_ec_rmw(req.addr, write_mask, force_clear_mask, req.val) }
 }
 
 /// Validates bounds and dispatches `UWCC_IOC_SMRW`.

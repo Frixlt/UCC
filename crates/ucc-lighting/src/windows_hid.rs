@@ -838,10 +838,7 @@ mod win_hid_ffi {
             let ok =
                 unsafe { HidD_SetFeature(handle.as_raw(), report.as_ptr() as *const c_void, len) };
             if ok == 0 {
-                return Err(LightingError::WriteFailed(format!(
-                    "HidD_SetFeature failed on {path}: {}",
-                    std::io::Error::last_os_error()
-                )));
+                return Err(LightingError::Io(std::io::Error::last_os_error()));
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
             Ok(())
@@ -856,10 +853,7 @@ mod win_hid_ffi {
                 HidD_SetOutputReport(handle.as_raw(), report.as_ptr() as *const c_void, len)
             };
             if ok == 0 {
-                return Err(LightingError::WriteFailed(format!(
-                    "HidD_SetOutputReport failed on {path}: {}",
-                    std::io::Error::last_os_error()
-                )));
+                return Err(LightingError::Io(std::io::Error::last_os_error()));
             }
             Ok(())
         }
@@ -872,10 +866,7 @@ mod win_hid_ffi {
             let ok =
                 unsafe { HidD_GetFeature(handle.as_raw(), buf.as_mut_ptr() as *mut c_void, len) };
             if ok == 0 {
-                return Err(LightingError::WriteFailed(format!(
-                    "HidD_GetFeature failed on {path}: {}",
-                    std::io::Error::last_os_error()
-                )));
+                return Err(LightingError::Io(std::io::Error::last_os_error()));
             }
             Ok(())
         }

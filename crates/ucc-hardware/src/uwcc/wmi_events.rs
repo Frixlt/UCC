@@ -26,9 +26,11 @@ pub const UINPUT_DEVICE_PATH: &str = "/dev/uinput";
 /// (synchronized with upstream Linux `drivers/platform/x86/uniwill/uniwill-wmi.h`).
 pub mod wmi_code {
     /// Upstream `uniwill-wmi.h`: `UNIWILL_OSD_TOUCHPAD_ON` (`0x0004`).
-    pub const TOUCHPAD_TOGGLE: u32 = 0x0004;
+    pub const TOUCHPAD_TOGGLE_ON: u32 = 0x0004;
     /// Upstream `uniwill-wmi.h`: `UNIWILL_OSD_TOUCHPAD_OFF` (`0x0005`).
-    pub const TOUCHPAD_TOGGLE_ON: u32 = 0x0005;
+    pub const TOUCHPAD_TOGGLE_OFF: u32 = 0x0005;
+    /// Backwards-compatible alias for `UNIWILL_OSD_TOUCHPAD_OFF` (`0x0005`).
+    pub const TOUCHPAD_TOGGLE: u32 = TOUCHPAD_TOGGLE_OFF;
     /// Upstream `uniwill-wmi.h`: `UNIWILL_OSD_SUPER_KEY_DISABLE` (`0x0040`).
     pub const WIN_LOCK_DISABLE: u32 = 0x0040;
     /// Upstream `uniwill-wmi.h`: `UNIWILL_OSD_SUPER_KEY_ENABLE` (`0x0041`).
@@ -91,7 +93,9 @@ pub fn translate_wmi_event(event: UwccWmiEvent) -> UwccHotkeyEvent {
         wmi_code::WIN_LOCK_TOGGLE | wmi_code::WIN_LOCK_DISABLE | wmi_code::WIN_LOCK_ENABLE => {
             UwccHotkeyEvent::WinLockToggle
         }
-        wmi_code::TOUCHPAD_TOGGLE | wmi_code::TOUCHPAD_TOGGLE_ON => UwccHotkeyEvent::TouchpadToggle,
+        wmi_code::TOUCHPAD_TOGGLE_ON | wmi_code::TOUCHPAD_TOGGLE_OFF => {
+            UwccHotkeyEvent::TouchpadToggle
+        }
         wmi_code::PERF_MODE_CYCLE => UwccHotkeyEvent::PerformanceModeCycle,
         wmi_code::KBD_BRIGHTNESS_UP => UwccHotkeyEvent::KeyboardBrightnessUp,
         wmi_code::KBD_BRIGHTNESS_DOWN => UwccHotkeyEvent::KeyboardBrightnessDown,
@@ -509,8 +513,9 @@ mod tests {
 
     #[test]
     fn wmi_codes_match_upstream_uniwill_wmi_h() {
-        assert_eq!(wmi_code::TOUCHPAD_TOGGLE, 0x0004);
-        assert_eq!(wmi_code::TOUCHPAD_TOGGLE_ON, 0x0005);
+        assert_eq!(wmi_code::TOUCHPAD_TOGGLE_ON, 0x0004);
+        assert_eq!(wmi_code::TOUCHPAD_TOGGLE_OFF, 0x0005);
+        assert_eq!(wmi_code::TOUCHPAD_TOGGLE, 0x0005);
         assert_eq!(wmi_code::WIN_LOCK_DISABLE, 0x0040);
         assert_eq!(wmi_code::WIN_LOCK_ENABLE, 0x0041);
         assert_eq!(wmi_code::WIN_LOCK_TOGGLE, 0x00A5);
