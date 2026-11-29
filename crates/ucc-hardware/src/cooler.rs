@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Liquid Cooled Technology (LCT) BLE Water Cooler protocol and state machine.
 //!
 //! Controls external LCT water coolers (e.g. LCT21001, LCT22002) over Nordic UART Service (NUS).

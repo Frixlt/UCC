@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! GPU sysfs readers (Intel `i915`/`xe`, AMD `hwmon`, NVIDIA D3cold cadence) (`M7.2`, `M7.5`).
 
 use crate::cpu::parse_cpu_range_list;

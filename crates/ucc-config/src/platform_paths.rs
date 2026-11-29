@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Cross-platform configuration, user preference, and runtime state directory paths (`M15.1`).
 //!
 //! Resolves standard FHS paths on Unix (`/etc/ucc`, `~/.config/ucc`, `/run/ucc`) and standard

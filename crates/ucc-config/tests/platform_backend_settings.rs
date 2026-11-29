@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use ucc_config::{create_default_settings, UccSettings};
 
 #[test]

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Domain-level platform backend seam decoupling control logic from `/dev/tuxedo_io`.
 //!
 //! Defines [`PlatformBackend`] covering core EC fan, TDP, and performance profile operations

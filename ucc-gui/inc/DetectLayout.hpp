@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #ifndef DETECT_LAYOUT_HPP
 #define DETECT_LAYOUT_HPP
 

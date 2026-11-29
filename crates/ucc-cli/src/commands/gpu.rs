@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! GPU command implementation.
 
 use crate::client::{with_rpc_timeout, CliClient};

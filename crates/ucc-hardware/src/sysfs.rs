@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Sysfs and Procfs abstraction layer with type safety, path sandbox isolation,
 //! and write journaling for non-destructive testing and hardware resilience.
 

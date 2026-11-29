@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Hardware vendor detection, DMI identification, descriptors, and exact DMI quirks.
 //!
 //! Handles identification of Clevo, Uniwill, and Unsupported devices based on

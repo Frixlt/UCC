@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Hardware abstraction traits and test mock implementations with write journals.
 //!
 //! Provides `HardwareIo`, `Sysfs`, `ProcessRunner`, `Clock`, and `GpuBackend` traits

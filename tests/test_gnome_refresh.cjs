@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Exercise the actual indicator refresh methods without a live GNOME Shell.
 const fs = require('node:fs');
 const vm = require('node:vm');

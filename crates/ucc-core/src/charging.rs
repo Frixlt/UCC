@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use crate::error::ValidationError;
 use serde::de::IntoDeserializer;
 use serde::{Deserialize, Deserializer, Serialize};

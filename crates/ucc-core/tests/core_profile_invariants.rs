@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use ucc_core::fan::{FanProfile, PumpPoint, PumpVoltage};
 use ucc_core::ValidationError;
 

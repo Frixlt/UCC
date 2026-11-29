@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Integration tests for UCC configuration persistence, atomic updates, and preview protection.
 
 use std::fs;

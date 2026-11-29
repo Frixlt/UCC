@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Hardware hotkey remapping command implementation (`ucc-cli hotkeys`).
 
 use crate::cli::{HotkeyActionArg, HotkeyKeyArg, HotkeysAction};

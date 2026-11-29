@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Bounded 10-series metrics history ring buffer and native-endian binary codec (`M7.6`).
 //!
 //! Wire format matches `uccd/inc/MetricsHistoryStore.hpp` for full D-Bus compatibility:

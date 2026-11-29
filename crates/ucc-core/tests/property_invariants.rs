@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Property-based and edge-case tests of domain model invariants.
 //!
 //! Covers:

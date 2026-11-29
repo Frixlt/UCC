@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Deterministic property-based tests for CPU limits, fan curves, pump voltage
 //! validation, and `FanControlLogic` cooling behavior in `ucc-core`.
 //!

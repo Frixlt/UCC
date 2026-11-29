@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Charging command implementation.
 
 use crate::cli::ChargingAction;

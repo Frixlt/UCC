@@ -1,4 +1,5 @@
 #![cfg(unix)]
+// SPDX-License-Identifier: GPL-3.0-or-later
 use std::{collections::HashMap, sync::Arc};
 use ucc_dbus::{
     register_uccd_service, AllowAllAuthorizer, AuthAction, Authorizer, DefaultUccdBackend,

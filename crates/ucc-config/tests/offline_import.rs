@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Full parity tests for the Rust offline importer (`M11.1`, `M11.2`),
 //! matching `tests/test_tcc_import.py`, `tests/test_controlcenter_migration.py`,
 //! and `contrib/mechrevo/tests/test_migration.py`.

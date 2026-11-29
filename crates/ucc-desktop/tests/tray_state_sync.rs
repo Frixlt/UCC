@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use ksni::menu::MenuItem;
 use ksni::Tray;
 use tokio::sync::mpsc;

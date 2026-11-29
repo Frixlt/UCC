@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Configuration manager orchestrating path resolution, loading, and persistence.
 //!
 //! Supports system-wide (`/etc/ucc/settings.json`) and per-user

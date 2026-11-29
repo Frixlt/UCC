@@ -58,10 +58,10 @@ jobs:
             run-preview.sh
           shellcheck -s bash -S warning ucc.install
           shellcheck -s bash -S warning PKGBUILD
-      - name: Check SPDX-License-Identifier headers (warning-only until post-merge sweep)
+      - name: Check SPDX-License-Identifier headers
         run: |
           python3 - << 'EOF'
-          import pathlib, subprocess
+          import pathlib, subprocess, sys
 
           SOURCE_EXTS = {".rs", ".c", ".h", ".cpp", ".hpp", ".sh", ".py", ".js", ".cjs", ".nix", ".cmake"}
           EXCLUDED_PREFIXES = ("uccd/3rdparty/", "target/", "docs/")
@@ -84,14 +84,12 @@ jobs:
 
           print(f"Checked {checked} source files; {len(missing)} missing SPDX-License-Identifier.")
           if missing:
-              # TODO(v1.0.0-rc1): After the final post-merge SPDX sweep across all branches,
-              # switch ::warning:: to ::error:: and call sys.exit(1) to enforce SPDX strictly.
               print(
-                  f"::warning::SPDX-License-Identifier missing in {len(missing)}/{checked} "
-                  "source files (warning-only until final post-merge SPDX sweep)."
+                  f"::error::SPDX-License-Identifier missing in {len(missing)}/{checked} source files."
               )
               for rel in missing:
                   print(f"  - {rel}")
+              sys.exit(1)
           EOF
 
   security-audit:

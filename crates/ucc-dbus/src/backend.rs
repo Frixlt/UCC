@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Backend trait defining the business logic for UCC D-Bus methods.
 
 use std::collections::HashMap;

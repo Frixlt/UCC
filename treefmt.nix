@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 # treefmt-nix configuration — one command to format Nix sources.
 #
 # Usage:   nix fmt                # format Nix files

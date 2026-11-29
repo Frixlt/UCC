@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Configuration errors for Frixit Control Center.
 
 use thiserror::Error;

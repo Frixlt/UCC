@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Client proxies for `com.uniwill.uccd` and `de.uniwill.uccd`.
 
 pub mod primary {

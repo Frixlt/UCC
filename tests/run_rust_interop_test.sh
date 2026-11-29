@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
 set -euo pipefail
 
 TEST_BIN="${1:?usage: run_rust_interop_test.sh <test-binary> <source-dir>}"

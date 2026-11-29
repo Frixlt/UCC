@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Keyboard command implementation.
 
 use crate::cli::KeyboardAction;

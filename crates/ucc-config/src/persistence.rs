@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Atomic file persistence with backup rotation and permission validation.
 //!
 //! Implements safe transactional writes via directory-anchored `openat(2)`/`renameat(2)`

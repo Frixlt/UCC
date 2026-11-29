@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use serde_json::json;
 use std::{fs, os::unix::fs::symlink};
 use ucc_core::UccProfile;

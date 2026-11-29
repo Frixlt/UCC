@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use libloading::Library;
 use std::process::Command;
 use std::{fs, path::Path, path::PathBuf, sync::Mutex};

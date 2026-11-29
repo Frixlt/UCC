@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Power devices command implementation.
 
 use crate::cli::DevicesAction;

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Transport-agnostic JSON-RPC IPC framing and dispatch (`M15.1`, `ADR-06`).
 //!
 //! Decouples `UccdBackend` method invocation from Linux D-Bus so Windows builds can expose

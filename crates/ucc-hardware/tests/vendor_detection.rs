@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use std::path::Path;
 use ucc_hardware::detection::{
     build_laptop_model, classify_manufacturer, detect_device_capabilities, detect_vendor,

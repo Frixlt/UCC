@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Integration tests for UCC CLI (clap parsing, aliases, exit codes, completions, manpages).
 
 use clap::Parser;

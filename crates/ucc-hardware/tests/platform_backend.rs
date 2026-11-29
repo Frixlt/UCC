@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use std::sync::Arc;
 use ucc_hardware::ioctl::requests;
 use ucc_hardware::traits::{HardwareIoWrite, MockHardwareIo};

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Stress tests and fault-injection tests of configuration persistence,
 //! corrupted JSON handling, .bak recovery, and atomic write resilience.
 //!

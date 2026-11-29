@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Exercise the actual tray button callback against the GNOME app boundary.
 const fs=require('node:fs');
 const vm=require('node:vm');

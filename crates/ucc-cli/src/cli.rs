@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! CLI definition with clap, subcommands, aliases, completions, and manpages.
 
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};

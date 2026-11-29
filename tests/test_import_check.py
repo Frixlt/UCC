@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Exercise the offline Rust import preflight (ucc-import-check) with valid and corrupted imports."""
 import copy
 import json

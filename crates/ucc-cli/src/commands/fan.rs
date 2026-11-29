@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Fan command implementation.
 
 use crate::cli::FanAction;

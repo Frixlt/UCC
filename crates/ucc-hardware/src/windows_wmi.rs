@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Windows driverless ACPI WMI (`root\WMI` `AcpiTest_MULong` over `wmiacpi.sys`) EC backend (`M15.2`, `ADR-06`).
 //!
 //! Provides a portable trait boundary ([`WmiEcTransport`]), machine-readable EV/WHQL driver

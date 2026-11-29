@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! UCC command-line client library and runner.
 
 #![forbid(unsafe_code)]

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Run on a private D-Bus. A slow daemon must not block the client's event loop.
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';

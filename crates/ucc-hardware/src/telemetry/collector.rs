@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Unified telemetry collector, freshness tracking, and IPC sentinel boundary (`M7.3`–`M7.5`, `M7.7`).
 
 use crate::nvml::{NvmlError, NvmlWrapper, NVIDIA_PCI_VENDOR_ID};

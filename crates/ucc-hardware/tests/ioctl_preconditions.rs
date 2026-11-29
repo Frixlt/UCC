@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use ucc_hardware::detection::DeviceVendor;
 use ucc_hardware::ioctl::{
     read_uniwill_fan_speed, read_uniwill_fan_temp, read_uniwill_tdp_limits, requests,

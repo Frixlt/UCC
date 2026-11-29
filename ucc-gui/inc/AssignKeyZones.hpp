@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #ifndef ASSIGN_KEY_ZONES_HPP
 #define ASSIGN_KEY_ZONES_HPP
 

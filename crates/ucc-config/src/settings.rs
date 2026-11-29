@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! System settings document representation and serialization.
 //!
 //! Models `settings.json`, mapping system power modes (AC, Type-C, Battery, Water Cooler)

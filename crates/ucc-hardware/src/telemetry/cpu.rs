@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! CPU frequency, package temperature, and RAPL energy/power telemetry (`M7.1`).
 
 use crate::cpu::parse_cpu_range_list;

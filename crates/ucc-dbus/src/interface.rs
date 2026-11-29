@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! D-Bus Interface definitions for `com.uniwill.uccd` and `de.uniwill.uccd`.
 
 use crate::auth::{AuthAction, Authorizer, PolkitAuthorizer};

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use super::mock_backend::*;
 use std::sync::atomic::Ordering;
 use ucc_dbus::*;

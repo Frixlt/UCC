@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 mod common;
 
 use common::{cli_command_on_bus, connect_on_bus, unique_service_name, PrivateDbusDaemon};

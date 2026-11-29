@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Pure fan cooling mathematics ported from `FanControlWorker.hpp`.
 //!
 //! Combines linear fan-curve interpolation, falling hysteresis, asymmetric EWMA

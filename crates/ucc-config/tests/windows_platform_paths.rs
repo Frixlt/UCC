@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Cross-platform configuration and runtime path resolution contract tests (`M15.1`, `M15.5`).
 //!
 //! Verifies deterministic `PlatformPaths` resolution for both Unix (FHS / XDG) and Windows

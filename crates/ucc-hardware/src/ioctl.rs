@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Linux `/dev/tuxedo_io` ioctl request definitions and safe abstraction.
 //!
 //! Note on ABI: The Tuxedo IO driver historically defines `_IOR` / `_IOW` using pointer types

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use std::fs;
 use ucc_config::{ConfigManager, SettingsManager, UccSettings};
 

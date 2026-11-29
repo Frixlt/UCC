@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Cooler (liquid cooling / LCT) command implementation.
 
 use crate::cli::{validate_pump_code, CoolerAction};

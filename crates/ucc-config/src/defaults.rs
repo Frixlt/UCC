@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Default profiles and device-specific defaults.
 //!
 //! Exposes the standard Built-in profiles from the C++ baseline:

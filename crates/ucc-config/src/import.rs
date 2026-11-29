@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Read-only offline importer for legacy UCC, TCC, and user `Data/` settings.
 //!
 //! No JavaScript is ever executed and no live system paths are modified here.

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Fan control orchestrator operating strictly against [`PlatformBackend`].
 
 use crate::platform::{PlatformBackend, PlatformError};

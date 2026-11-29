@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Output formatting helpers for UCC CLI matching C++ baseline.
 
 use serde_json::Value;

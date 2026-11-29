@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Polkit authorization for UCC D-Bus methods.
 //!
 //! Provides asynchronous Polkit authority verification via `org.freedesktop.PolicyKit1.Authority`

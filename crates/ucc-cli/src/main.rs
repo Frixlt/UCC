@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! UCC CLI executable entry point.
 
 #![forbid(unsafe_code)]

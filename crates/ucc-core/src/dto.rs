@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use crate::charging::{ChargeType, ChargingPolicy};
 use crate::cpu::ProfileCpu;
 use crate::error::{CoreError, ValidationError};

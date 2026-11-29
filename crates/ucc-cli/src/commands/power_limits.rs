@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Power limits command implementation.
 
 use crate::client::{rpc_read_json, CliClient};

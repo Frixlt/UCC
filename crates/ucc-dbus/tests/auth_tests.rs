@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #[cfg(unix)]
 use std::sync::Arc;
 use ucc_dbus::*;

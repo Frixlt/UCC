@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #include "PreviewMode.hpp"
 #include "FluentToggle.hpp"
 #include "FluentTheme.hpp"

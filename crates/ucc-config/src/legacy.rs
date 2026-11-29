@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Configuration management, persistence, and legacy DTO mapping for UCC.
 //!
 //! Handles `/etc/ucc/settings.json`, atomic writing with backup/recovery,

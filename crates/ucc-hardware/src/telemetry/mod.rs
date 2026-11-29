@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Unified hardware telemetry (`M7.1`–`M7.7`): CPU/RAPL, iGPU/dGPU sysfs, guarded NVML,
 //! bounded 10-series history store, binary codec, and legacy IPC sentinel conversion.
 

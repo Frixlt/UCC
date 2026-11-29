@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Production async BlueZ D-Bus GATT client for LCT21001/LCT22002 water coolers (`W1-10`).
 //!
 //! Uses `org.freedesktop.DBus.ObjectManager`, `org.bluez.Device1`, and `org.bluez.GattCharacteristic1`

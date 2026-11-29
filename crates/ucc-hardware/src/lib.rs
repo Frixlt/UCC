@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 pub mod bluez_cooler;
 pub mod cooler;
 pub mod cpu;

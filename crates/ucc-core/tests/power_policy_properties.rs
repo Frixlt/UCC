@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Deterministic property-based tests for `ucc_core::power` (`PowerPolicy` matrix).
 //!
 //! Uses a self-contained SplitMix64 PRNG with fixed seeds (zero external dev-dependencies)

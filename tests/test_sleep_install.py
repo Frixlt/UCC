@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Check upgrade decisions against systemctl's real offline unit-file handling."""
 from pathlib import Path
 import os

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Standalone unittest/pytest packaging, CI, and GUI ldd invariant tests (N22, N32, R18, R19, M-EXT-10, M-PKG-06, M12.7, M13)."""
 import json
 import os

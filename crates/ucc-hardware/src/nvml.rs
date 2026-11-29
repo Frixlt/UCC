@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! NVIDIA NVML safe dynamic wrapper and runtime power management guard.
 //!
 //! Avoids static build-time dependencies on the proprietary CUDA/NVML SDK.

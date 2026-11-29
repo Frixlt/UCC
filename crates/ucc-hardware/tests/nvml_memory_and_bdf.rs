@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use libloading::Library;
 use std::{fs, path::Path, path::PathBuf, process::Command, sync::Mutex};
 use ucc_hardware::{NvidiaPowerGuard, NvmlError, NvmlWrapper};
