@@ -2348,3 +2348,91 @@ fn decode_inou0000_12byte_rejects_0xff_pl_sentinels() {
     let bad_pl1 = [0xFF, 160, 120, 20, 25, 25, 87, 115, 0xFF, 0xFF, 0xFF, 0xFF];
     assert!(SmrwPowerLimits::decode_inou0000_12byte(&bad_pl1).is_none());
 }
+
+#[test]
+fn chassis_0x1a_ramfan_manual_speed_sets_independent_cpu_gpu_and_boost_on_max() {
+    let transport = Arc::new(MockUwccTransport::chassis_0x1a_default());
+    // Match live MECHREVO X6AR55xY EC: 0x078E = 0xFC (RamFan 1.5 BIT(6) set),
+    // 0x0727 = 0xC0 (PL4D + CUME), 0x1804/0x1809 unmapped (0xFF).
+    transport.set_reg(uwcc_ec_reg::FAN_CTRL_CAPS, 0xFC);
+    transport.set_reg(uwcc_ec_reg::CUSTOM_MODE_ENABLE, 0xC0);
+    transport.set_reg(uwcc_ec_reg::CUSTOM_MODE_CTRL, 0x80);
+    transport.set_reg(uwcc_ec_reg::FAN_MANUAL_MODE, 0x80);
+    transport.set_reg(uwcc_ec_reg::CPU_FAN_DUTY_WRITE, 0xFF);
+    transport.set_reg(uwcc_ec_reg::GPU_FAN_DUTY_WRITE, 0xFF);
+
+    {
+        let backend = UwccBackend::new(Arc::clone(&transport) as _, None, None);
+
+        // CPU at 100%, GPU at 55%: RamFan 1.5 must latch with CPU=200, GPU=110,
+        // and the cooler GPU MUST NOT clear FAN_MODE_BOOST (0x0751 BIT(6))!
+        backend.set_fan_speed_percent(0, 100).unwrap();
+        backend.set_fan_speed_percent(1, 55).unwrap();
+
+        assert_eq!(
+            transport.get_reg(uwcc_ec_reg::CPU_FAN_DUTY_WRITE),
+            Some(0xFF)
+        );
+        assert_eq!(
+            transport.get_reg(uwcc_ec_reg::GPU_FAN_DUTY_WRITE),
+            Some(0xFF)
+        );
+        assert_eq!(transport.get_reg(0x0F20), Some(0x00));
+        assert_eq!(transport.get_reg(0x0F21), Some(200));
+        assert_eq!(transport.get_reg(0x0F50), Some(0x00));
+        assert_eq!(transport.get_reg(0x0F51), Some(110));
+        assert_eq!(
+            transport.get_reg(uwcc_ec_reg::AP_OEM_6).unwrap()
+                & uwcc_ec_reg::AP_OEM_6_UNIVERSAL_FAN_BIT,
+            uwcc_ec_reg::AP_OEM_6_UNIVERSAL_FAN_BIT,
+            "RamFan 1.5 latch (0x07C6 BIT(2)) must be armed on 0x1A"
+        );
+        assert_eq!(
+            transport.get_reg(uwcc_ec_reg::CUSTOM_MODE_ENABLE),
+            Some(0xC0),
+            "CUME BIT(6) and PL4D BIT(7) must remain intact"
+        );
+        assert_eq!(
+            transport.get_reg(uwcc_ec_reg::FAN_MANUAL_MODE),
+            Some(uwcc_ec_reg::FAN_MODE_USER_BIT | uwcc_ec_reg::FAN_MODE_BOOST_BIT),
+            "Cool GPU fan (55%) must NOT clear FAN_MODE_BOOST while CPU fan is at 100%"
+        );
+
+        // Drop CPU to 80% (max(80, 55) = 80 < 95): BOOST clears cleanly, RamFan holds 80%/55%.
+        backend.set_fan_speed_percent(0, 80).unwrap();
+        assert_eq!(transport.get_reg(0x0F21), Some(160));
+        assert_eq!(transport.get_reg(0x0F51), Some(110));
+        assert_eq!(
+            transport.get_reg(uwcc_ec_reg::FAN_MANUAL_MODE),
+            Some(uwcc_ec_reg::FAN_MODE_USER_BIT)
+        );
+
+        // Explicit Fan Boost must not be clobbered by subsequent low-percent fan ticks.
+        backend.set_fan_boost(true).unwrap();
+        backend.set_fan_speed_percent(0, 40).unwrap();
+        backend.set_fan_speed_percent(1, 40).unwrap();
+        assert_eq!(
+            transport.get_reg(uwcc_ec_reg::FAN_MANUAL_MODE).unwrap()
+                & uwcc_ec_reg::FAN_MODE_BOOST_BIT,
+            uwcc_ec_reg::FAN_MODE_BOOST_BIT
+        );
+
+        // set_fans_auto clears RamFan latch, UFME, BOOST, and preserves PL4D.
+        backend.set_fans_auto().unwrap();
+        assert_eq!(
+            transport.get_reg(uwcc_ec_reg::AP_OEM_6).unwrap()
+                & uwcc_ec_reg::AP_OEM_6_UNIVERSAL_FAN_BIT,
+            0
+        );
+        assert_eq!(
+            transport.get_reg(uwcc_ec_reg::FAN_MANUAL_MODE).unwrap()
+                & (uwcc_ec_reg::FAN_MODE_USER_BIT | uwcc_ec_reg::FAN_MODE_BOOST_BIT),
+            0
+        );
+        assert_eq!(
+            transport.get_reg(uwcc_ec_reg::CUSTOM_MODE_ENABLE).unwrap()
+                & uwcc_ec_reg::CUSTOM_MODE_PL4D_BIT,
+            uwcc_ec_reg::CUSTOM_MODE_PL4D_BIT
+        );
+    }
+}

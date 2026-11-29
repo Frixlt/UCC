@@ -122,7 +122,8 @@ use crate::detection::{
 use crate::platform::{PlatformBackend, PlatformBackendKind, PlatformCapabilities, PlatformError};
 use crate::traits::Sysfs;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Chassis project ID for MECHREVO YAOSHI X6AR55xY (`0x1A`).
 pub const CHASSIS_PROJECT_0X1A: u32 = 0x1A;
@@ -505,6 +506,9 @@ pub struct UwccBackend {
     webcam: Option<UsbWebcamController>,
     info: UwccInfo,
     pl4_doubled: bool,
+    ramfan_supported: bool,
+    manual_fan_targets: Mutex<[Option<u8>; 2]>,
+    explicit_fan_boost: AtomicBool,
     smrw_limits: SmrwPowerLimits,
     capabilities: PlatformCapabilities,
 }
@@ -532,6 +536,11 @@ impl UwccBackend {
             && transport
                 .ec_read(uwcc_ec_reg::CUSTOM_MODE_ENABLE)
                 .is_ok_and(|v| (v & uwcc_ec_reg::CUSTOM_MODE_PL4D_BIT) != 0);
+        // EC 0x078E BIT(6) advertises native RamFan 1.5 table support (0x0F00..=0x0F5F).
+        let ramfan_supported = has_ec
+            && transport
+                .ec_read(uwcc_ec_reg::FAN_CTRL_CAPS)
+                .is_ok_and(|v| (v & uwcc_ec_reg::FAN_CTRL_CAPS_RAMFAN15_BIT) != 0);
 
         let smrw_limits = if api_version_valid {
             probe_smrw_limits(transport.as_ref(), info.flags, pl4_doubled)
@@ -576,6 +585,9 @@ impl UwccBackend {
             webcam,
             info,
             pl4_doubled,
+            ramfan_supported,
+            manual_fan_targets: Mutex::new([None, None]),
+            explicit_fan_boost: AtomicBool::new(false),
             smrw_limits,
             capabilities,
         }
@@ -1085,7 +1097,81 @@ impl PlatformBackend for UwccBackend {
                 ))
             }
         };
+
+        // Compute combined CPU/GPU manual targets so shared FAN_MODE_BOOST (0x0751 BIT(6)) and
+        // RamFan 1.5 split tables account for BOTH fans instead of letting a cooler GPU overwrite
+        // a 100% CPU fan target.
+        let mut next_targets = *self
+            .manual_fan_targets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        next_targets[fan_idx] = Some(percent);
+        let cpu_target = next_targets[0].unwrap_or(percent);
+        let gpu_target = next_targets[1].unwrap_or(percent);
+        let max_target = cpu_target.max(gpu_target);
+        let explicit_boost = self.explicit_fan_boost.load(Ordering::Acquire);
+
+        // On Uniwill 0x1A with RamFan 1.5 (0x078E BIT(6) == 1), legacy 0x1804/0x1809 are unmapped
+        // (read back 0xFF) and firmware caps non-RamFan/non-boost duty at ~57-58% (~3400 RPM).
+        // Drive independent CPU/GPU targets across the full 0..=100% range via RamFan 1.5 while
+        // preserving Custom mode (CUME + 0x0726 BIT(7) + UFME) and latching BOOST at >= 98%.
+        if self.is_chassis_0x1a() && self.ramfan_supported {
+            let prev_ctrl = self.transport.ec_read(uwcc_ec_reg::CUSTOM_MODE_CTRL).ok();
+            let prev_cume = self.transport.ec_read(uwcc_ec_reg::CUSTOM_MODE_ENABLE).ok();
+            let prev_fan_mode = self.transport.ec_read(uwcc_ec_reg::FAN_MANUAL_MODE).ok();
+
+            let res = (|| -> Result<(), PlatformError> {
+                self.rmw_ec_bits(
+                    uwcc_ec_reg::CUSTOM_MODE_CTRL,
+                    uwcc_ec_reg::CUSTOM_MODE_CTRL_BIT,
+                    0,
+                )?;
+                self.rmw_ec_bits(
+                    uwcc_ec_reg::CUSTOM_MODE_ENABLE,
+                    uwcc_ec_reg::CUSTOM_MODE_CUME_BIT,
+                    0,
+                )?;
+                let prev = self.transport.ec_read(uwcc_ec_reg::FAN_MANUAL_MODE)?;
+                let mut next = (prev | uwcc_ec_reg::FAN_MODE_USER_BIT)
+                    & !(uwcc_ec_reg::FAN_MODE_TURBO_BIT | uwcc_ec_reg::FAN_MODE_HIGH_BIT);
+                if explicit_boost || max_target >= 98 {
+                    next |= uwcc_ec_reg::FAN_MODE_BOOST_BIT;
+                } else if max_target < 95 {
+                    next &= !uwcc_ec_reg::FAN_MODE_BOOST_BIT;
+                }
+                if next != prev {
+                    self.transport
+                        .ec_write(uwcc_ec_reg::FAN_MANUAL_MODE, next)?;
+                }
+                let curve = RamFanCurve::from_points(
+                    &[RamFanPoint::new(1, 0), RamFanPoint::new(2, cpu_target)],
+                    &[RamFanPoint::new(1, 0), RamFanPoint::new(2, gpu_target)],
+                )?;
+                self.ramfan.apply_curve(&curve)
+            })();
+
+            if let Err(err) = res {
+                if let Some(v) = prev_fan_mode {
+                    let _ = self.transport.ec_write(uwcc_ec_reg::FAN_MANUAL_MODE, v);
+                }
+                if let Some(v) = prev_cume {
+                    let _ = self.transport.ec_write(uwcc_ec_reg::CUSTOM_MODE_ENABLE, v);
+                }
+                if let Some(v) = prev_ctrl {
+                    let _ = self.transport.ec_write(uwcc_ec_reg::CUSTOM_MODE_CTRL, v);
+                }
+                return Err(err);
+            }
+
+            *self
+                .manual_fan_targets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = next_targets;
+            return Ok(());
+        }
+
         let duty = percent_to_ec_duty(percent);
+        // Legacy path (non-0x1A or 0x1A without 0x078E BIT(6) RamFan 1.5):
         // On Uniwill 0x1A, setting UFME (0x0751 BIT(7)) without CUME (0x0727 BIT(6)) forces
         // Office mode (45 W CPU cap). Latch Custom mode bits and disarm RamFan table latch.
         let mut saved_0x1a: Option<(Option<u8>, Option<u8>, Option<u8>)> = None;
@@ -1149,12 +1235,13 @@ impl PlatformBackend for UwccBackend {
         };
         let mut next = prev | uwcc_ec_reg::FAN_MODE_USER_BIT;
         // On Uniwill 0x1A, legacy manual duty caps around ~60% (~3500 RPM) unless FAN_MODE_BOOST
-        // (0x0751 BIT(6)) is set (hysteresis: >= 98% on, < 95% off), and Office/Turbo bits must be cleared.
+        // (0x0751 BIT(6)) is set (hysteresis over max(cpu, gpu): >= 98% on, < 95% off), and
+        // Office/Turbo bits must be cleared.
         if self.is_chassis_0x1a() {
             next &= !(uwcc_ec_reg::FAN_MODE_TURBO_BIT | uwcc_ec_reg::FAN_MODE_HIGH_BIT);
-            if percent >= 98 {
+            if explicit_boost || max_target >= 98 {
                 next |= uwcc_ec_reg::FAN_MODE_BOOST_BIT;
-            } else if percent < 95 {
+            } else if max_target < 95 {
                 next &= !uwcc_ec_reg::FAN_MODE_BOOST_BIT;
             }
         }
@@ -1172,11 +1259,20 @@ impl PlatformBackend for UwccBackend {
             rollback_0x1a(saved_0x1a);
             return Err(err);
         }
+        *self
+            .manual_fan_targets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = next_targets;
         Ok(())
     }
 
     fn set_fans_auto(&self) -> Result<(), PlatformError> {
         self.require_ec()?;
+        *self
+            .manual_fan_targets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = [None, None];
+        self.explicit_fan_boost.store(false, Ordering::Release);
         let ramfan_res = self.ramfan.restore_firmware_auto();
         let ec_res = self
             .transport
@@ -1682,7 +1778,9 @@ impl PlatformBackend for UwccBackend {
 
     fn set_fan_boost(&self, enabled: bool) -> Result<(), PlatformError> {
         self.require_ec()?;
-        self.ramfan.set_fan_boost(enabled)
+        self.ramfan.set_fan_boost(enabled)?;
+        self.explicit_fan_boost.store(enabled, Ordering::Release);
+        Ok(())
     }
 
     fn apply_ramfan_curve(&self, curve: &RamFanCurve) -> Result<(), PlatformError> {
