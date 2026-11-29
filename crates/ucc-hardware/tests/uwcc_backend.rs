@@ -2436,3 +2436,24 @@ fn chassis_0x1a_ramfan_manual_speed_sets_independent_cpu_gpu_and_boost_on_max() 
         );
     }
 }
+
+#[test]
+fn set_ctgp_and_db_readback_succeeds_when_live_0x0788_0x07d5_lag() {
+    let transport = Arc::new(MockUwccTransport::chassis_0x1a_default());
+    let mut smrw = [0u8; 64];
+    // base_tgp=80, ctgp_offset_max=70 (max=150), db_max=25
+    smrw[..12].copy_from_slice(&[210, 210, 210, 10, 70, 25, 87, 80, 0xFF, 0xFF, 0xFF, 0xFF]);
+    transport.set_smrw_table(0, smrw);
+    // Simulate EC live registers lagging behind at stale/idle values (e.g. GPU in P8).
+    transport.set_reg(uwcc_ec_reg::CTGP_LIVE_OFFSET, 15);
+    transport.set_reg(uwcc_ec_reg::DB_LIVE_WATTS, 5);
+
+    let backend = UwccBackend::new(Arc::clone(&transport) as _, None, None);
+    backend.set_ctgp_watts(150).unwrap();
+    assert_eq!(backend.read_ctgp_watts().unwrap(), 150);
+    backend.set_ctgp_watts(80).unwrap();
+    assert_eq!(backend.read_ctgp_watts().unwrap(), 80);
+
+    backend.set_dynamic_boost_watts(25).unwrap();
+    assert_eq!(backend.read_dynamic_boost_watts().unwrap(), 25);
+}

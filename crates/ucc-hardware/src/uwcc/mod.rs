@@ -1500,6 +1500,20 @@ impl PlatformBackend for UwccBackend {
 
     fn read_ctgp_watts(&self) -> Result<i32, PlatformError> {
         self.require_ec()?;
+        // When software cTGP override is latched (0x0743 BIT(2)), read back the programmed
+        // register 0x0744 first: EC live telemetry 0x0788 updates asynchronously (or stays at
+        // idle/P8 value), which would otherwise fail immediate post-write verification.
+        let ctgp_override_active = self
+            .transport
+            .ec_read(uwcc_ec_reg::CTGP_DB_CTRL)
+            .is_ok_and(|ctrl| (ctrl & uwcc_ec_reg::CTGP_DB_CTGP_ENABLE_BIT) != 0);
+        if ctgp_override_active {
+            if let Ok(offset) = self.transport.ec_read(uwcc_ec_reg::CTGP_WATTS) {
+                if offset != u8::MAX {
+                    return Ok(self.smrw_limits.base_tgp_w + i32::from(offset));
+                }
+            }
+        }
         if let Ok(live) = self.transport.ec_read(uwcc_ec_reg::CTGP_LIVE_OFFSET) {
             if live != u8::MAX {
                 return Ok(self.smrw_limits.base_tgp_w + i32::from(live));
@@ -1518,6 +1532,17 @@ impl PlatformBackend for UwccBackend {
 
     fn read_dynamic_boost_watts(&self) -> Result<i32, PlatformError> {
         self.require_ec()?;
+        let db_override_active = self
+            .transport
+            .ec_read(uwcc_ec_reg::CTGP_DB_CTRL)
+            .is_ok_and(|ctrl| (ctrl & uwcc_ec_reg::CTGP_DB_DB_ENABLE_BIT) != 0);
+        if db_override_active {
+            if let Ok(raw) = self.transport.ec_read(uwcc_ec_reg::DYNAMIC_BOOST_WATTS) {
+                if raw != u8::MAX {
+                    return Ok(i32::from(raw));
+                }
+            }
+        }
         if let Ok(live) = self.transport.ec_read(uwcc_ec_reg::DB_LIVE_WATTS) {
             if live != u8::MAX {
                 return Ok(i32::from(live));
