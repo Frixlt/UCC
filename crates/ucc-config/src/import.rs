@@ -1345,14 +1345,38 @@ pub fn convert_mechrevo_tcc(
         .get("ledOn")
         .and_then(Value::as_bool)
         .ok_or_else(|| ConfigError::Validation("Invalid ledOn flag".to_string()))?;
+    let parse_channel = |key: &str| -> Result<i64, ConfigError> {
+        let Some(v) = saved.get(key) else {
+            return Ok(0);
+        };
+        let n = require_strict_int(v, "Invalid aquaris RGB channel")?;
+        if !(0..=255).contains(&n) {
+            return Err(ConfigError::Validation(format!(
+                "Aquaris {key} out of range 0..=255: {n}"
+            )));
+        }
+        Ok(n)
+    };
     let (red, green, blue) = if led_on {
         (
-            saved.get("red").cloned().unwrap_or(json!(0)),
-            saved.get("green").cloned().unwrap_or(json!(0)),
-            saved.get("blue").cloned().unwrap_or(json!(0)),
+            parse_channel("red")?,
+            parse_channel("green")?,
+            parse_channel("blue")?,
         )
     } else {
-        (json!(0), json!(0), json!(0))
+        (0, 0, 0)
+    };
+    let led_mode = match saved.get("ledMode") {
+        Some(v) => {
+            let m = require_strict_int(v, "Invalid aquaris ledMode")?;
+            if !(0..=3).contains(&m) {
+                return Err(ConfigError::Validation(format!(
+                    "Aquaris ledMode out of range 0..=3: {m}"
+                )));
+            }
+            m
+        }
+        None => 0,
     };
     let aquaris = json!({
         "address": device_uuid.to_ascii_uppercase(),
@@ -1360,7 +1384,7 @@ pub fn convert_mechrevo_tcc(
         "red": red,
         "green": green,
         "blue": blue,
-        "ledMode": saved.get("ledMode").cloned().unwrap_or(json!(0)),
+        "ledMode": led_mode,
     });
 
     let pump_on = saved
@@ -1482,26 +1506,30 @@ pub fn convert_mechrevo_tcc(
         let (min_fan, max_fan, off_fan) = if fan_profile_name == "Custom" {
             (0i64, 100i64, 0i64)
         } else {
-            (
-                require_strict_int(
-                    fan.get("minimumFanspeed").ok_or_else(|| {
-                        ConfigError::Validation("Missing minimumFanspeed".to_string())
-                    })?,
-                    "Invalid minimumFanspeed",
-                )?,
-                require_strict_int(
-                    fan.get("maximumFanspeed").ok_or_else(|| {
-                        ConfigError::Validation("Missing maximumFanspeed".to_string())
-                    })?,
-                    "Invalid maximumFanspeed",
-                )?,
-                require_strict_int(
-                    fan.get("offsetFanspeed").ok_or_else(|| {
-                        ConfigError::Validation("Missing offsetFanspeed".to_string())
-                    })?,
-                    "Invalid offsetFanspeed",
-                )?,
-            )
+            let min_f = require_strict_int(
+                fan.get("minimumFanspeed").ok_or_else(|| {
+                    ConfigError::Validation("Missing minimumFanspeed".to_string())
+                })?,
+                "Invalid minimumFanspeed",
+            )?;
+            let max_f = require_strict_int(
+                fan.get("maximumFanspeed").ok_or_else(|| {
+                    ConfigError::Validation("Missing maximumFanspeed".to_string())
+                })?,
+                "Invalid maximumFanspeed",
+            )?;
+            let off_f = require_strict_int(
+                fan.get("offsetFanspeed")
+                    .ok_or_else(|| ConfigError::Validation("Missing offsetFanspeed".to_string()))?,
+                "Invalid offsetFanspeed",
+            )?;
+            if !(0..=100).contains(&min_f) || !(0..=100).contains(&max_f) || min_f > max_f {
+                return Err(ConfigError::Validation(format!(
+                    "Invalid fan speed bounds: min={min_f}, max={max_f}"
+                )));
+            }
+
+            (min_f, max_f, off_f)
         };
 
         let mut new_fan = Map::new();
@@ -1521,9 +1549,9 @@ pub fn convert_mechrevo_tcc(
                     .ok_or_else(|| ConfigError::Validation(format!("Missing {key}")))?,
                 "Invalid fan curve array",
             )?;
-            if entries.len() < 2 {
+            if entries.len() < 2 || entries.len() > 512 {
                 return Err(ConfigError::Validation(format!(
-                    "Fan curve {key} must contain at least 2 points"
+                    "Fan curve {key} must contain between 2 and 512 points"
                 )));
             }
             let mut baked = Vec::with_capacity(entries.len());
@@ -1581,12 +1609,13 @@ pub fn convert_mechrevo_tcc(
         fan_json.insert("tableWaterCoolerFan".to_string(), wc_fan_table);
 
         p.insert("fan".to_string(), Value::Object(new_fan));
+        let display_off = off_fan.clamp(-100, 100);
         let fan_display_name = if fan_profile_name == "Custom" {
             "Imported TCC Custom".to_string()
-        } else if off_fan > 0 {
-            format!("Imported TCC {fan_profile_name} +{off_fan}%")
-        } else if off_fan < 0 {
-            format!("Imported TCC {fan_profile_name} {off_fan}%")
+        } else if display_off > 0 {
+            format!("Imported TCC {fan_profile_name} +{display_off}%")
+        } else if display_off < 0 {
+            format!("Imported TCC {fan_profile_name} {display_off}%")
         } else {
             format!("Imported TCC {fan_profile_name}")
         };

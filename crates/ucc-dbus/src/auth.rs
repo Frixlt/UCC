@@ -634,7 +634,10 @@ impl PolkitAuthorizer {
             {
                 Ok(Ok(u)) => u,
                 Ok(Err(e)) => {
-                    invalidate_dbus_proxy(conn);
+                    if matches!(e, zbus::fdo::Error::ZBus(ref ze) if !matches!(ze, zbus::Error::MethodError(..)))
+                    {
+                        invalidate_dbus_proxy(conn);
+                    }
                     tracing::warn!("Failed to query Unix UID for sender '{sender}': {e}");
                     return false;
                 }
@@ -767,7 +770,9 @@ impl PolkitAuthorizer {
                 );
             }
             Ok(Err(e)) => {
-                invalidate_polkit_proxy(conn);
+                if !matches!(e, zbus::Error::MethodError(..)) {
+                    invalidate_polkit_proxy(conn);
+                }
                 tracing::warn!(
                     "Polkit primary check error for '{}': {e}",
                     action.action_id()
@@ -805,7 +810,9 @@ impl PolkitAuthorizer {
         {
             Ok(Ok((is_authorized, _, _))) => is_authorized,
             Ok(Err(e)) => {
-                invalidate_polkit_proxy(conn);
+                if !matches!(e, zbus::Error::MethodError(..)) {
+                    invalidate_polkit_proxy(conn);
+                }
                 tracing::warn!(
                     "Polkit fallback check error for '{}': {e}",
                     action.legacy_action_id()

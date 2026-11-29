@@ -1242,7 +1242,11 @@ impl LiveUccdBackend {
         Ok(rb)
     }
 
-    pub(super) fn record_committed_charging_for_profile(&self, profile: &UccProfile) {
+    pub(super) fn record_committed_charging_for_profile(
+        &self,
+        profile: &UccProfile,
+        expected_write_seq: u64,
+    ) {
         let (cfg_start, cfg_end, cfg_type, cfg_prof, cfg_prio) = {
             let s = self.read_rw(&self.settings);
             if self.has_persisted_config {
@@ -1258,6 +1262,9 @@ impl LiveUccdBackend {
             }
         };
         let mut committed = self.lock_mutex(&self.charging_commit_state);
+        if self.charging_write_seq.load(Ordering::SeqCst) != expected_write_seq {
+            return;
+        }
         if let Some(v) = profile.charging.start_threshold.or(cfg_start) {
             committed.start_threshold = Some(v);
             committed.start_seq = self
@@ -1345,7 +1352,10 @@ impl LiveUccdBackend {
             } else {
                 (committed.end_threshold, committed.end_seq)
             };
-            if committed_seq < observed_seq && field_seq.in_flight.load(Ordering::SeqCst) > 1 {
+            if committed_seq < observed_seq
+                && (field_seq.in_flight.load(Ordering::SeqCst) > 1
+                    || self.in_flight_profile_txs.load(Ordering::SeqCst) > 0)
+            {
                 // Winner `observed_seq` is still in flight and has not committed yet;
                 // do not overwrite its hardware write with a stale committed value.
                 return;
@@ -1388,7 +1398,10 @@ impl LiveUccdBackend {
                     (committed.charging_priority, committed.charging_priority_seq)
                 }
             };
-            if committed_seq < observed_seq && field_seq.in_flight.load(Ordering::SeqCst) > 1 {
+            if committed_seq < observed_seq
+                && (field_seq.in_flight.load(Ordering::SeqCst) > 1
+                    || self.in_flight_profile_txs.load(Ordering::SeqCst) > 0)
+            {
                 // Winner `observed_seq` is still in flight; do not clobber it with stale state.
                 return;
             }
@@ -1422,9 +1435,18 @@ impl LiveUccdBackend {
         let _in_flight = ChargingFieldInFlightGuard::enter(field_seq);
         let my_seq = field_seq.seq.fetch_add(1, Ordering::SeqCst) + 1;
         let pre_write_seq = self.charging_write_seq.load(Ordering::SeqCst);
+        let restore_target = || -> u8 {
+            let st = self.lock_mutex(&self.charging_commit_state);
+            if is_start {
+                st.start_threshold
+            } else {
+                st.end_threshold
+            }
+            .unwrap_or(prev_hw)
+        };
         if !self.write_charging_u8_checked(path, target, false) {
             if field_seq.seq.load(Ordering::SeqCst) == my_seq {
-                let _ = self.write_charging_u8_checked(path, prev_hw, true);
+                let _ = self.write_charging_u8_checked(path, restore_target(), true);
                 if field_seq.seq.load(Ordering::SeqCst) != my_seq {
                     self.reconcile_charging_u8_to_committed(path, is_start, prev_hw);
                 }
@@ -1475,7 +1497,7 @@ impl LiveUccdBackend {
             .is_none()
         {
             if field_seq.seq.load(Ordering::SeqCst) == my_seq {
-                let _ = self.write_charging_u8_checked(path, prev_hw, true);
+                let _ = self.write_charging_u8_checked(path, restore_target(), true);
                 if field_seq.seq.load(Ordering::SeqCst) != my_seq {
                     self.reconcile_charging_u8_to_committed(path, is_start, prev_hw);
                 }
@@ -1509,9 +1531,18 @@ impl LiveUccdBackend {
         let _in_flight = ChargingFieldInFlightGuard::enter(field_seq);
         let my_seq = field_seq.seq.fetch_add(1, Ordering::SeqCst) + 1;
         let pre_write_seq = self.charging_write_seq.load(Ordering::SeqCst);
+        let restore_target = || -> String {
+            let st = self.lock_mutex(&self.charging_commit_state);
+            match kind {
+                ChargingTokenKind::ChargeType => st.charge_type.clone(),
+                ChargingTokenKind::ChargingProfile => st.charging_profile.clone(),
+                ChargingTokenKind::ChargingPriority => st.charging_priority.clone(),
+            }
+            .unwrap_or_else(|| prev_hw.to_string())
+        };
         if !self.write_charging_token_checked(path, target, false) {
             if field_seq.seq.load(Ordering::SeqCst) == my_seq {
-                let _ = self.write_charging_token_checked(path, prev_hw, true);
+                let _ = self.write_charging_token_checked(path, &restore_target(), true);
                 if field_seq.seq.load(Ordering::SeqCst) != my_seq {
                     self.reconcile_charging_token_to_committed(path, kind, prev_hw);
                 }
@@ -1565,7 +1596,7 @@ impl LiveUccdBackend {
             .is_none()
         {
             if field_seq.seq.load(Ordering::SeqCst) == my_seq {
-                let _ = self.write_charging_token_checked(path, prev_hw, true);
+                let _ = self.write_charging_token_checked(path, &restore_target(), true);
                 if field_seq.seq.load(Ordering::SeqCst) != my_seq {
                     self.reconcile_charging_token_to_committed(path, kind, prev_hw);
                 }
@@ -2178,7 +2209,10 @@ impl LiveUccdBackend {
                 let st = self.lock_mutex(&self.charging_commit_state);
                 (st.charging_profile.clone(), st.charging_profile_seq)
             };
-            if committed_seq < seq && field_seq.in_flight.load(Ordering::SeqCst) > 1 {
+            if committed_seq < seq
+                && (field_seq.in_flight.load(Ordering::SeqCst) > 1
+                    || self.in_flight_profile_txs.load(Ordering::SeqCst) > 0)
+            {
                 return;
             }
             let target = committed
@@ -2197,8 +2231,13 @@ impl LiveUccdBackend {
         let field_seq = &self.charging_op_seq.charging_profile;
         if field_seq.seq.load(Ordering::SeqCst) == my_seq {
             if !self.shutdown_wait_expired.load(Ordering::SeqCst) {
+                let restore = self
+                    .lock_mutex(&self.charging_commit_state)
+                    .charging_profile
+                    .clone()
+                    .unwrap_or_else(|| prev_hw.to_string());
                 self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
-                let _ = self.platform.set_charging_profile(prev_hw);
+                let _ = self.platform.set_charging_profile(&restore);
                 self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
             }
             if field_seq.seq.load(Ordering::SeqCst) != my_seq {

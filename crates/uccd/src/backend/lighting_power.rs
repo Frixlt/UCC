@@ -396,6 +396,18 @@ impl LiveUccdBackend {
                         *self.lock_mutex(&self.lid_saved_keyboard_states) = deferred_states;
                     }
                     (ok, true)
+                } else if !has_nonzero_brightness && snap.1.is_some() {
+                    if !ctrl.is_available() {
+                        let _ = ctrl.init();
+                    }
+                    let ok = snap
+                        .1
+                        .as_deref()
+                        .is_none_or(|saved| ctrl.apply_states(saved).is_ok());
+                    if ok {
+                        *self.lock_mutex(&self.lid_saved_keyboard_states) = None;
+                    }
+                    (ok, false)
                 } else {
                     let ok = ctrl.restore_hardware_state(&snap.0).is_ok();
                     if ok {

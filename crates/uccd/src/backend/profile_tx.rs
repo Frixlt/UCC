@@ -1148,6 +1148,16 @@ impl LiveUccdBackend {
         if self.is_vendor_unsupported() {
             {
                 let _guard = self.lock_mutex(&self.hw_reconcile_lock);
+                if let Some(expected) = expected_stored_profile {
+                    let s = self.read_rw(&self.settings);
+                    match s.profiles.get(&expected.id) {
+                        None => return ApplyOutcome::Failed,
+                        Some(current) if current != expected => {
+                            return ApplyOutcome::StaleRevision;
+                        }
+                        Some(_) => {}
+                    }
+                }
                 if persist_state_updates.is_some()
                     || persist_profile_update.is_some()
                     || delete_profile_id.is_some()
@@ -1217,10 +1227,7 @@ impl LiveUccdBackend {
             .next_profile_tx_id
             .fetch_add(1, Ordering::SeqCst)
             .saturating_add(1);
-        let _tx_guard = InFlightTxGuard {
-            backend: self,
-            tx_id,
-        };
+        let _tx_guard = InFlightTxGuard::enter(self, tx_id);
         let start_epoch = self.profile_commit_epoch.load(Ordering::SeqCst);
 
         let mut undo = TxUndo::default();
@@ -1990,18 +1997,20 @@ impl LiveUccdBackend {
                 }
             }
             if self.charging_write_seq.load(Ordering::SeqCst) != post_phase2_charging_seq {
-                if self
-                    .apply_charging_settings_checked(&committed_profile, None)
-                    .is_err()
-                {
-                    warn!(
-                        profile_id = %profile.id,
-                        "Phase 3 charging re-verification failed; rolling back under hw_reconcile_lock"
-                    );
-                    let _ = self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard);
-                    return ApplyOutcome::Failed;
+                match self.apply_charging_settings_checked(&committed_profile, None) {
+                    Ok(rb) => {
+                        undo.charging_rb = Some(rb);
+                        post_phase2_charging_seq = self.charging_write_seq.load(Ordering::SeqCst);
+                    }
+                    Err(()) => {
+                        warn!(
+                            profile_id = %profile.id,
+                            "Phase 3 charging re-verification failed; rolling back under hw_reconcile_lock"
+                        );
+                        let _ = self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard);
+                        return ApplyOutcome::Failed;
+                    }
                 }
-                post_phase2_charging_seq = self.charging_write_seq.load(Ordering::SeqCst);
             }
             if self.ctgp_write_seq.load(Ordering::SeqCst) != post_phase2_ctgp_seq {
                 let ctgp_ok = if let Some(offset) = target_ctgp_offset {
@@ -2190,7 +2199,10 @@ impl LiveUccdBackend {
                 hw_kb,
             });
             if self.charging_write_seq.load(Ordering::SeqCst) == post_phase2_charging_seq {
-                self.record_committed_charging_for_profile(&committed_profile);
+                self.record_committed_charging_for_profile(
+                    &committed_profile,
+                    post_phase2_charging_seq,
+                );
             }
         }
 
@@ -2236,6 +2248,9 @@ impl LiveUccdBackend {
             || self.is_vendor_unsupported()
         {
             return false;
+        }
+        if self.nvml_ctgp_reapply_pending.load(Ordering::Relaxed) {
+            self.reapply_nvml_ctgp_if_pending(None);
         }
         let phys_src = self.detect_physical_power_source();
         let ac_online = matches!(phys_src, ProfileState::Ac | ProfileState::TypeC);
@@ -2508,9 +2523,11 @@ impl LiveUccdBackend {
         }
 
         if let Some(policy_json) = policy_json_to_commit {
-            *self.lock_mutex(&self.last_policy_json) = Some(policy_json.clone());
-            if prev_policy_was_some {
-                self.emit_signal(DbusSignalEvent::PowerPolicyChanged { json: policy_json });
+            if self.read_rw(&self.power_policy).revision() == policy_state_dec.revision {
+                *self.lock_mutex(&self.last_policy_json) = Some(policy_json.clone());
+                if prev_policy_was_some {
+                    self.emit_signal(DbusSignalEvent::PowerPolicyChanged { json: policy_json });
+                }
             }
         }
         applied_profile_now

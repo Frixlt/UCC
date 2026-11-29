@@ -316,8 +316,18 @@ pub(super) struct InFlightTxGuard<'a> {
     pub(super) tx_id: u64,
 }
 
+impl<'a> InFlightTxGuard<'a> {
+    pub(super) fn enter(backend: &'a LiveUccdBackend, tx_id: u64) -> Self {
+        backend.in_flight_profile_txs.fetch_add(1, Ordering::SeqCst);
+        Self { backend, tx_id }
+    }
+}
+
 impl Drop for InFlightTxGuard<'_> {
     fn drop(&mut self) {
+        self.backend
+            .in_flight_profile_txs
+            .fetch_sub(1, Ordering::SeqCst);
         let mut tdps = self
             .backend
             .lock_mutex(&self.backend.in_flight_tdp_baselines);
@@ -467,6 +477,7 @@ pub struct LiveUccdBackend {
     pub(super) ctgp_write_seq: AtomicU64,
     pub(super) kb_write_seq: AtomicU64,
     pub(super) kb_settings_commit_seq: AtomicU64,
+    pub(super) in_flight_profile_txs: AtomicUsize,
     pub(super) sleep_state_pending_clear: AtomicBool,
     pub(super) cpu_reapply_attempts: AtomicU32,
     pub(super) in_flight_tdp_baselines: Mutex<Vec<(u64, usize, i32)>>,
@@ -686,6 +697,7 @@ impl LiveUccdBackend {
             ctgp_write_seq: AtomicU64::new(0),
             kb_write_seq: AtomicU64::new(0),
             kb_settings_commit_seq: AtomicU64::new(0),
+            in_flight_profile_txs: AtomicUsize::new(0),
             sleep_state_pending_clear: AtomicBool::new(false),
             cpu_reapply_attempts: AtomicU32::new(0),
             in_flight_tdp_baselines: Mutex::new(Vec::new()),
@@ -1695,74 +1707,98 @@ impl LiveUccdBackend {
         }
         self.record_nvidia_baseline_if_needed(&snap);
         *self.write_rw(&self.latest_telemetry) = Some(snap.clone());
-        if self.nvml_ctgp_reapply_pending.load(Ordering::SeqCst) {
-            if !self.capabilities.device.ctgp_supported {
+        self.reapply_nvml_ctgp_if_pending(Some(&snap));
+        snap
+    }
+
+    pub(super) fn reapply_nvml_ctgp_if_pending(&self, snap: Option<&TelemetrySnapshot>) {
+        if !self.nvml_ctgp_reapply_pending.load(Ordering::SeqCst) {
+            return;
+        }
+        if !self.capabilities.device.ctgp_supported {
+            self.nvml_ctgp_reapply_pending
+                .store(false, Ordering::SeqCst);
+            self.nvml_ctgp_reapply_failures.store(0, Ordering::SeqCst);
+            return;
+        }
+        if !self.hardware_activated.load(Ordering::SeqCst)
+            || self.hardware_activation_pending.load(Ordering::SeqCst)
+            || self.write_aborted_by_shutdown()
+            || ucc_config::is_read_only_preview()
+        {
+            return;
+        }
+        let has_nvml = self.nvml_wrapper().is_some();
+        if !has_nvml {
+            return;
+        }
+        let has_dgpu_bdf = snap
+            .and_then(|s| s.dgpu.as_ref())
+            .and_then(|d| d.bdf.as_ref())
+            .is_some()
+            || self
+                .read_rw(&self.latest_telemetry)
+                .as_ref()
+                .and_then(|s| s.dgpu.as_ref())
+                .and_then(|d| d.bdf.as_ref())
+                .is_some()
+            || !self.sensor_data_collection.load(Ordering::SeqCst);
+        let has_baseline = self
+            .lock_mutex(&self.nvidia_default_power_limit_w)
+            .is_some()
+            || snap.and_then(|s| s.dgpu.as_ref()).is_some_and(|d| {
+                d.default_power_limit_w.is_some() || d.max_power_limit_w.is_some()
+            })
+            || !self.sensor_data_collection.load(Ordering::SeqCst);
+        if !(has_dgpu_bdf && has_baseline) {
+            return;
+        }
+        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        if !self.nvml_ctgp_reapply_pending.load(Ordering::SeqCst) {
+            return;
+        }
+        let desired_offset = self.read_rw(&self.active_profile).nvidia_ctgp_offset;
+        let already_applied = self.lock_mutex(&self.nvidia_power_offset).is_some();
+        match desired_offset {
+            None => {
                 self.nvml_ctgp_reapply_pending
                     .store(false, Ordering::SeqCst);
                 self.nvml_ctgp_reapply_failures.store(0, Ordering::SeqCst);
-            } else if self.hardware_activated.load(Ordering::SeqCst)
-                && !self.hardware_activation_pending.load(Ordering::SeqCst)
-                && !self.write_aborted_by_shutdown()
-                && !ucc_config::is_read_only_preview()
-            {
-                let has_dgpu_bdf = snap.dgpu.as_ref().and_then(|d| d.bdf.as_ref()).is_some();
-                let has_nvml = self.nvml_wrapper().is_some();
-                let has_baseline = self
-                    .lock_mutex(&self.nvidia_default_power_limit_w)
-                    .is_some()
-                    || snap.dgpu.as_ref().is_some_and(|d| {
-                        d.default_power_limit_w.is_some() || d.max_power_limit_w.is_some()
-                    });
-                if has_dgpu_bdf && has_nvml && has_baseline {
-                    let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-                    if self.nvml_ctgp_reapply_pending.load(Ordering::SeqCst) {
-                        let desired_offset = self.read_rw(&self.active_profile).nvidia_ctgp_offset;
-                        let already_applied = self.lock_mutex(&self.nvidia_power_offset).is_some();
-                        match desired_offset {
-                            None => {
-                                self.nvml_ctgp_reapply_pending
-                                    .store(false, Ordering::SeqCst);
-                                self.nvml_ctgp_reapply_failures.store(0, Ordering::SeqCst);
-                            }
-                            Some(_) if already_applied => {
-                                self.nvml_ctgp_reapply_pending
-                                    .store(false, Ordering::SeqCst);
-                                self.nvml_ctgp_reapply_failures.store(0, Ordering::SeqCst);
-                            }
-                            Some(offset) => {
-                                if self.set_nvidia_power_offset_internal(offset) {
-                                    self.nvml_ctgp_reapply_pending
-                                        .store(false, Ordering::SeqCst);
-                                    self.nvml_ctgp_reapply_failures.store(0, Ordering::SeqCst);
-                                } else {
-                                    let failures = self
-                                        .nvml_ctgp_reapply_failures
-                                        .fetch_add(1, Ordering::SeqCst)
-                                        .saturating_add(1);
-                                    if failures >= 5 {
-                                        self.nvml_ctgp_reapply_pending
-                                            .store(false, Ordering::SeqCst);
-                                        tracing::warn!(
-                                            offset,
-                                            attempts = failures,
-                                            "Deferred NVML cTGP offset reapply failed after {} attempts; giving up",
-                                            failures
-                                        );
-                                    } else {
-                                        tracing::debug!(
-                                            offset,
-                                            attempt = failures,
-                                            "Deferred NVML cTGP offset reapply failed; will retry"
-                                        );
-                                    }
-                                }
-                            }
-                        }
+            }
+            Some(_) if already_applied => {
+                self.nvml_ctgp_reapply_pending
+                    .store(false, Ordering::SeqCst);
+                self.nvml_ctgp_reapply_failures.store(0, Ordering::SeqCst);
+            }
+            Some(offset) => {
+                if self.set_nvidia_power_offset_internal(offset) {
+                    self.nvml_ctgp_reapply_pending
+                        .store(false, Ordering::SeqCst);
+                    self.nvml_ctgp_reapply_failures.store(0, Ordering::SeqCst);
+                } else {
+                    let failures = self
+                        .nvml_ctgp_reapply_failures
+                        .fetch_add(1, Ordering::SeqCst)
+                        .saturating_add(1);
+                    if failures >= 5 {
+                        self.nvml_ctgp_reapply_pending
+                            .store(false, Ordering::SeqCst);
+                        tracing::warn!(
+                            offset,
+                            attempts = failures,
+                            "Deferred NVML cTGP offset reapply failed after {} attempts; giving up",
+                            failures
+                        );
+                    } else {
+                        tracing::debug!(
+                            offset,
+                            attempt = failures,
+                            "Deferred NVML cTGP offset reapply failed; will retry"
+                        );
                     }
                 }
             }
         }
-        snap
     }
 
     pub(super) fn record_nvidia_baseline_if_needed(&self, snap: &TelemetrySnapshot) {

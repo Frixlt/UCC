@@ -943,7 +943,9 @@ impl LiveUccdBackend {
         if !enabled {
             return;
         }
-        if self.cpu_reapply_attempts.load(Ordering::SeqCst) >= MAX_REAPPLY_ATTEMPTS {
+        if self.cpu_reapply_attempts.load(Ordering::SeqCst) >= MAX_REAPPLY_ATTEMPTS
+            || self.in_flight_profile_txs.load(Ordering::SeqCst) > 0
+        {
             return;
         }
         let start_epoch = self.profile_commit_epoch.load(Ordering::SeqCst);
@@ -1032,7 +1034,9 @@ impl LiveUccdBackend {
 
         if drifted {
             let _guard = self.lock_mutex(&self.hw_reconcile_lock);
-            if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
+            if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch
+                || self.in_flight_profile_txs.load(Ordering::SeqCst) > 0
+            {
                 return;
             }
             let attempt = self.cpu_reapply_attempts.fetch_add(1, Ordering::SeqCst) + 1;
