@@ -564,8 +564,10 @@ impl PowerDeviceController {
             }
         }
 
-        // 3. Enumerate nvidia-powerd service
-        if self.programs_path.join("nvidia-powerd").exists() {
+        // 3. Enumerate nvidia-powerd service (skip if nvidia-powerd.service alias already registered)
+        if self.programs_path.join("nvidia-powerd").exists()
+            && !existing.contains("nvidia-powerd.service")
+        {
             append_device(
                 &mut existing,
                 &mut devices,

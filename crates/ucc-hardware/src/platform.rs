@@ -825,7 +825,16 @@ impl<H: HardwareIo> PlatformBackend for TuxedoIoBackend<H> {
             else {
                 return SysfsFallbackOutcome::NotConfigured;
             };
-            if self.read_perf_profile().ok() == Some(profile_code) {
+            let live_str = if let Some(ref sys) = self.sysfs {
+                sys.read(path).ok()
+            } else {
+                crate::sysfs::SysfsRoot::production().read_string(path).ok()
+            };
+            if live_str.as_deref().map(str::trim) == Some(profile_str) {
+                *self
+                    .cached_perf_profile
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(profile_code);
                 return SysfsFallbackOutcome::Written;
             }
             let write_res = if let Some(ref sys) = self.sysfs {

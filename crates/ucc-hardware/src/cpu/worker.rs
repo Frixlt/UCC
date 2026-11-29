@@ -86,7 +86,7 @@ impl CpuWorker {
         if cpu.min_freq_khz.is_some() {
             let _ = self.cpu_ctrl.set_governor_scaling_min_frequency(None);
         }
-        if cpu.max_freq_khz.is_some() {
+        if cpu.min_freq_khz.is_some() || cpu.max_freq_khz.is_some() {
             let _ = self.cpu_ctrl.set_governor_scaling_max_frequency(None);
         }
 

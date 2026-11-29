@@ -1228,52 +1228,71 @@ impl NvmlWrapper {
         target_bdf: &str,
         last_err: &mut Option<c_uint>,
     ) -> StaticDeviceMetadata {
-        {
+        let existing = {
             let cache = self
                 .static_metadata
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some(ref meta) = *cache {
-                if meta.bdf == target_bdf {
-                    return meta.clone();
-                }
+            cache.as_ref().filter(|m| m.bdf == target_bdf).cloned()
+        };
+
+        if let Some(ref meta) = existing {
+            let all_known = meta.name.is_some()
+                && meta.max_power_limit_mw.is_some()
+                && (self.fn_device_get_power_management_default_limit.is_none()
+                    || meta.default_power_limit_mw.is_some())
+                && (self.fn_device_get_max_clock_info.is_none()
+                    || meta.max_core_clock_mhz.is_some());
+            if all_known {
+                return meta.clone();
             }
         }
 
-        let mut name_buf = [0 as c_char; 256];
-        let name_ret = unsafe { (self.fn_device_get_name)(handle, name_buf.as_mut_ptr(), 256) };
-        name_buf[255] = 0;
-        let name = if name_ret == NVML_SUCCESS {
-            unsafe { CStr::from_ptr(name_buf.as_ptr()) }
-                .to_str()
-                .ok()
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string())
+        let name = if let Some(cached) = existing.as_ref().and_then(|m| m.name.clone()) {
+            Some(cached)
         } else {
-            *last_err = Some(name_ret);
-            None
+            let mut name_buf = [0 as c_char; 256];
+            let name_ret = unsafe { (self.fn_device_get_name)(handle, name_buf.as_mut_ptr(), 256) };
+            name_buf[255] = 0;
+            if name_ret == NVML_SUCCESS {
+                unsafe { CStr::from_ptr(name_buf.as_ptr()) }
+                    .to_str()
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+            } else {
+                *last_err = Some(name_ret);
+                None
+            }
         };
 
-        let mut min_mw: c_uint = 0;
-        let mut max_mw: c_uint = 0;
-        let constr_ret = unsafe {
-            (self.fn_device_get_power_management_limit_constraints)(
-                handle,
-                &mut min_mw,
-                &mut max_mw,
-            )
-        };
-        let max_power_limit_mw = if constr_ret == NVML_SUCCESS && max_mw > 0 {
-            Some(max_mw)
-        } else {
-            if constr_ret != NVML_SUCCESS {
-                *last_err = Some(constr_ret);
-            }
-            None
-        };
+        let max_power_limit_mw =
+            if let Some(cached) = existing.as_ref().and_then(|m| m.max_power_limit_mw) {
+                Some(cached)
+            } else {
+                let mut min_mw: c_uint = 0;
+                let mut max_mw: c_uint = 0;
+                let constr_ret = unsafe {
+                    (self.fn_device_get_power_management_limit_constraints)(
+                        handle,
+                        &mut min_mw,
+                        &mut max_mw,
+                    )
+                };
+                if constr_ret == NVML_SUCCESS && max_mw > 0 {
+                    Some(max_mw)
+                } else {
+                    if constr_ret != NVML_SUCCESS {
+                        *last_err = Some(constr_ret);
+                    }
+                    None
+                }
+            };
 
         let default_power_limit_mw =
-            if let Some(get_def) = self.fn_device_get_power_management_default_limit {
+            if let Some(cached) = existing.as_ref().and_then(|m| m.default_power_limit_mw) {
+                Some(cached)
+            } else if let Some(get_def) = self.fn_device_get_power_management_default_limit {
                 let mut def_mw: c_uint = 0;
                 if unsafe { (get_def)(handle, &mut def_mw) } == NVML_SUCCESS && def_mw > 0 {
                     Some(def_mw)
@@ -1284,10 +1303,16 @@ impl NvmlWrapper {
                 None
             };
 
-        let max_core_clock_mhz = self.fn_device_get_max_clock_info.and_then(|f| {
-            let mut mhz: c_uint = 0;
-            (unsafe { f(handle, NVML_CLOCK_GRAPHICS, &mut mhz) } == NVML_SUCCESS).then_some(mhz)
-        });
+        let max_core_clock_mhz = if let Some(cached) =
+            existing.as_ref().and_then(|m| m.max_core_clock_mhz)
+        {
+            Some(cached)
+        } else {
+            self.fn_device_get_max_clock_info.and_then(|f| {
+                let mut mhz: c_uint = 0;
+                (unsafe { f(handle, NVML_CLOCK_GRAPHICS, &mut mhz) } == NVML_SUCCESS).then_some(mhz)
+            })
+        };
 
         let meta = StaticDeviceMetadata {
             bdf: target_bdf.to_string(),
@@ -1462,15 +1487,13 @@ impl NvmlWrapper {
                 None
             };
 
+            // Evaluate only live dynamic getters so cached static metadata never masks total NVML failure.
             if temperature_c.is_none()
                 && power_usage_mw.is_none()
                 && enforced_limit_mw.is_none()
-                && default_power_limit_mw.is_none()
-                && max_power_limit_mw.is_none()
                 && utilization.is_none()
                 && memory.is_none()
                 && core_clock_mhz.is_none()
-                && max_core_clock_mhz.is_none()
                 && vram_clock_mhz.is_none()
                 && perf_limit_reason.is_none()
                 && encoder_util_pct.is_none()
@@ -1478,6 +1501,10 @@ impl NvmlWrapper {
                 && current_pstate.is_none()
                 && core_voltage_mv.is_none()
             {
+                *self
+                    .static_metadata
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
                 return Err(NvmlError::NvmlCall(
                     last_err.unwrap_or(NVML_ERROR_NOT_SUPPORTED),
                 ));

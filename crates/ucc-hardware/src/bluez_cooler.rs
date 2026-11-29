@@ -692,7 +692,7 @@ impl BluezGattSession {
     }
 
     pub async fn disconnect(&self) -> Result<(), CoolerError> {
-        if self.disconnected.swap(true, Ordering::AcqRel) {
+        if self.disconnected.load(Ordering::Acquire) {
             return Ok(());
         }
         if let Some(ref rx_proxy) = self.rx_proxy {
@@ -707,6 +707,7 @@ impl BluezGattSession {
         .await
         .map_err(|_| CoolerError::NotConnected)?
         .map_err(|_| CoolerError::NotConnected)?;
+        self.disconnected.store(true, Ordering::Release);
         Ok(())
     }
 }

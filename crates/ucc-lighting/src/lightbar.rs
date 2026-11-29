@@ -537,6 +537,9 @@ impl LightbarController {
             self.discover();
             self.apply_idle_result()
         } else {
+            if self.caps.is_none() {
+                self.discover();
+            }
             self.apply_unmanaged_lid_logo_result()
         }
     }
