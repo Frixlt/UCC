@@ -19,7 +19,7 @@ path = "src/main.rs"
 ucc-dbus = { workspace = true }
 ucc-config = { workspace = true }
 zbus = { workspace = true }
-nix = { workspace = true }
+nix = { workspace = true, features = ["user"] }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

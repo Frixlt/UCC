@@ -31,6 +31,7 @@
 #include <QHash>
 #include <QVector>
 #include <QThread>
+#include <optional>
 #include <vector>
 
 namespace ucc
@@ -62,12 +63,17 @@ public:
   /**
    * @brief Update the colors of keys from JSON state array
    */
-  void updateFromJSON( const QJsonArray &states );
+  void updateFromJSON( const QJsonArray &states, int overrideBrightness = -1 );
 
   /**
    * @brief Get current keyboard state as JSON array
    */
   QJsonArray getJSONState() const;
+
+  /**
+   * @brief Return the common RGB color if all keys share the same color, or std::nullopt if empty or mixed
+   */
+  std::optional<QColor> uniformColor() const;
 
   /**
    * @brief Set global brightness for all keys

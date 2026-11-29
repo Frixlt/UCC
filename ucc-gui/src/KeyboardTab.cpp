@@ -261,26 +261,11 @@ void MainWindow::updateKeyboardAppearanceLabels( bool updateColor, const QJsonAr
   }
   if (!updateColor)
     return;
+  Q_UNUSED(states);
   if (m_keyboardVisualizer && m_keyboardColorLabel) {
-    QJsonArray ownedStates;
-    const QJsonArray &effectiveStates = states ? *states : (ownedStates = m_keyboardVisualizer->getJSONState());
-    if (effectiveStates.isEmpty()) return;
-    auto colorOf = [](const QJsonValue &value) {
-      const auto state = value.toObject();
-      return QColor(state[QStringLiteral("red")].toInt(),
-                    state[QStringLiteral("green")].toInt(),
-                    state[QStringLiteral("blue")].toInt());
-    };
-    const auto color = colorOf(effectiveStates.first());
-    bool uniform = true;
-    for (qsizetype i = 1; i < effectiveStates.size(); ++i) {
-      if (colorOf(effectiveStates[i]) != color) {
-        uniform = false;
-        break;
-      }
-    }
+    const auto uniform = m_keyboardVisualizer->uniformColor();
     const QString labelText = uniform
-      ? QStringLiteral("Color: ") + color.name().toUpper()
+      ? QStringLiteral("Color: ") + uniform->name().toUpper()
       : QStringLiteral("Color: Mixed");
     if (m_keyboardColorLabel->text() != labelText)
       m_keyboardColorLabel->setText(labelText);
@@ -521,11 +506,12 @@ void MainWindow::onKeyboardProfileChanged(const QString& profileId)
     }
   }
 
-  // Apply colors to keyboard visualizer if available
-  if ( !statesArray.isEmpty() && m_keyboardVisualizer )
+  // Apply colors (and any top-level brightness override) to keyboard visualizer in one pass
+  const bool visualizerUpdated = !statesArray.isEmpty() && m_keyboardVisualizer;
+  if ( visualizerUpdated )
   {
     const QSignalBlocker blocker( m_keyboardVisualizer );
-    m_keyboardVisualizer->updateFromJSON( statesArray );
+    m_keyboardVisualizer->updateFromJSON( statesArray, brightness );
   }
 
   // Send the states to hardware, wrapped with the keyboard profile ID
@@ -561,13 +547,13 @@ void MainWindow::onKeyboardProfileChanged(const QString& profileId)
       const QSignalBlocker blocker( m_keyboardBrightnessSlider );
       m_keyboardBrightnessSlider->setValue( brightness );
     }
-    if ( m_keyboardVisualizer )
+    if ( m_keyboardVisualizer && !visualizerUpdated )
     {
       const QSignalBlocker blocker( m_keyboardVisualizer );
       m_keyboardVisualizer->setGlobalBrightness( brightness );
     }
   }
-  updateKeyboardAppearanceLabels( true, statesArray.isEmpty() ? nullptr : &statesArray );
+  updateKeyboardAppearanceLabels( true );
 
   // Update button states
   updateKeyboardProfileButtonStates();

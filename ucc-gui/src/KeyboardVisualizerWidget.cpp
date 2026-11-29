@@ -149,14 +149,15 @@ void KeyboardVisualizerWidget::setupKeyboardLayout()
       if (!m_ledIds.isEmpty()) {
         ledToZone.reserve(m_ledIds.size());
         for (qsizetype i = 0; i < m_ledIds.size(); ++i) {
-          const int id = m_ledIds[i].toInt();
-          if (!ledToZone.contains(id))
+          const int id = m_ledIds[i].toInt(-1);
+          if (id >= 0 && !ledToZone.contains(id))
             ledToZone.insert(id, static_cast<int>(i));
         }
       }
       for (const auto &value : keys) {
         const auto key = value.toObject();
-        const int led = key["led"].toInt();
+        const int led = key["led"].toInt(-1);
+        if (led < 0) continue;
         const int zone = m_ledIds.isEmpty() ? led : ledToZone.value(led, -1);
         if (zone < 0 || zone >= m_zones) continue;
         const auto label = key["label"].toString();
@@ -458,21 +459,28 @@ void KeyboardVisualizerWidget::onKeyClicked()
     const QSet<QPushButton *> previouslySelected = m_selectedButtons;
     m_selectedZoneIds.clear();
     m_selectedButtons.clear();
+    const bool batch = previouslySelected.size() > 1 && updatesEnabled();
+    if (batch)
+      setUpdatesEnabled(false);
     for (QPushButton *prev : previouslySelected) {
       if (!prev || prev == button) continue;
       const int zone = prev->property("zoneId").toInt();
       if (zone >= 0 && zone < static_cast<int>(m_keys.size()))
         updateKeyAppearance(prev, m_keys[zone].color, m_keys[zone].brightness);
     }
+    selectButton(button,true);
+    if (batch)
+      setUpdatesEnabled(true);
+  } else {
+    selectButton(button,true);
   }
-  selectButton(button,true);
   showSelectionColorDialog();
 }
 
 void ucc::KeyboardVisualizerWidget::onColorChanged( const QColor &color )
 {
   bool anyChanged = false;
-  const bool batch = m_selectedZoneIds.size() > 1;
+  const bool batch = m_selectedZoneIds.size() > 1 && updatesEnabled();
   if ( batch )
     setUpdatesEnabled( false );
   for ( int zoneId : m_selectedZoneIds )
@@ -545,7 +553,7 @@ QColor ucc::KeyboardVisualizerWidget::applyBrightness( const QColor &color, int 
   return QColor( r, g, b );
 }
 
-void ucc::KeyboardVisualizerWidget::updateFromJSON( const QJsonArray &states )
+void ucc::KeyboardVisualizerWidget::updateFromJSON( const QJsonArray &states, int overrideBrightness )
 {
   const int limit = qMin( static_cast< int >( states.size() ), static_cast< int >( m_keys.size() ) );
   QVector< bool > changed( static_cast< int >( m_keys.size() ), false );
@@ -554,13 +562,25 @@ void ucc::KeyboardVisualizerWidget::updateFromJSON( const QJsonArray &states )
   {
     const QJsonObject state = states[i].toObject();
     const QColor color( state["red"].toInt(), state["green"].toInt(), state["blue"].toInt() );
-    const int brightness = state["brightness"].toInt();
+    const int brightness = ( overrideBrightness >= 0 ) ? overrideBrightness : state["brightness"].toInt();
     if ( m_keys[i].color != color || m_keys[i].brightness != brightness )
     {
       m_keys[i].color = color;
       m_keys[i].brightness = brightness;
       changed[i] = true;
       anyChanged = true;
+    }
+  }
+  if ( overrideBrightness >= 0 )
+  {
+    for ( int i = limit; i < static_cast< int >( m_keys.size() ); ++i )
+    {
+      if ( m_keys[i].brightness != overrideBrightness )
+      {
+        m_keys[i].brightness = overrideBrightness;
+        changed[i] = true;
+        anyChanged = true;
+      }
     }
   }
   if ( !anyChanged )
@@ -591,6 +611,20 @@ QJsonArray ucc::KeyboardVisualizerWidget::getJSONState() const
     states.append( state );
   }
   return states;
+}
+
+std::optional<QColor> ucc::KeyboardVisualizerWidget::uniformColor() const
+{
+  if ( m_keys.empty() )
+    return std::nullopt;
+  const QColor &first = m_keys.front().color;
+  const QRgb firstRgb = first.rgb();
+  for ( size_t i = 1; i < m_keys.size(); ++i )
+  {
+    if ( m_keys[i].color.rgb() != firstRgb )
+      return std::nullopt;
+  }
+  return first;
 }
 
 void ucc::KeyboardVisualizerWidget::setGlobalBrightness( int brightness )

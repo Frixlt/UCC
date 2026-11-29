@@ -275,8 +275,30 @@ void UccdClient::connectToDaemon()
   // just create a QDBusInterface, because with a D-Bus activation .service
   // file the bus would auto-start uccd during the introspection call that
   // QDBusInterface performs in its constructor.
-  if ( auto *busIface = QDBusConnection::systemBus().interface();
-       !busIface || !busIface->isServiceRegistered( dbusService() ) )
+  auto *busIface = QDBusConnection::systemBus().interface();
+  QString destination = dbusService();
+  if ( !busIface )
+  {
+    m_connected = false;
+    m_interface.reset();  // no interface while disconnected
+    qWarning() << "[UccdClient] uccd D-Bus service not registered on the system bus";
+    return;
+  }
+
+  if ( readOnlyPreview )
+  {
+    // A unique owner cannot activate a replacement daemon during a preview read.
+    const QDBusReply< QString > owner = busIface->serviceOwner( destination );
+    if ( !owner.isValid() || owner.value().isEmpty() )
+    {
+      m_connected = false;
+      m_interface.reset();  // no interface while disconnected
+      qWarning() << "[UccdClient] uccd D-Bus service not registered on the system bus";
+      return;
+    }
+    destination = owner.value();
+  }
+  else if ( !busIface->isServiceRegistered( destination ) )
   {
     m_connected = false;
     m_interface.reset();  // no interface while disconnected
@@ -286,12 +308,6 @@ void UccdClient::connectToDaemon()
 
   // The service is running - safe to introspect without triggering activation.
   // Do NOT pass a parent to QDBusInterface - unique_ptr owns its lifetime.
-  QString destination = dbusService();
-  if (readOnlyPreview) {
-    destination = QDBusConnection::systemBus().interface()->serviceOwner(destination).value();
-    if (destination.isEmpty()) { m_connected = false; m_interface.reset(); return; }
-  }
-  // A unique owner cannot activate a replacement daemon during a preview read.
   m_interface = std::make_unique< QDBusInterface >(
     destination,
     dbusPath(),
@@ -477,24 +493,6 @@ std::optional< std::string > UccdClient::getDefaultProfilesJSON()
   return std::nullopt;
 }
 
-std::optional< std::string > UccdClient::getCpuFrequencyLimitsJSON()
-{
-  if ( auto result = callMethod< QString >( "GetCpuFrequencyLimitsJSON" ) )
-  {
-    return result->toStdString();
-  }
-  return std::nullopt;
-}
-
-std::optional< std::string > UccdClient::getDefaultValuesProfileJSON()
-{
-  if ( auto result = callMethod< QString >( "GetDefaultValuesProfileJSON" ) )
-  {
-    return result->toStdString();
-  }
-  return std::nullopt;
-}
-
 std::optional< std::string > UccdClient::getCustomProfilesJSON()
 {
   if ( auto result = callMethod< QString >( "GetCustomProfilesJSON" ) )
@@ -537,16 +535,6 @@ std::optional<std::string> UccdClient::getPowerPolicyJSON()
   return std::nullopt;
 }
 
-std::optional<std::string> UccdClient::getPowerDeviceSettingsJSON()
-{
-  if(auto json=callMethod<QString>("GetPowerDeviceSettingsJSON")) return json->toStdString();
-  return std::nullopt;
-}
-std::optional<std::string> UccdClient::getPowerDeviceStatusJSON()
-{
-  if(auto json=callMethod<QString>("GetPowerDeviceStatusJSON")) return json->toStdString();
-  return std::nullopt;
-}
 bool UccdClient::setPowerDeviceSettingsJSON(const std::string &json)
 {
   return callMethod<bool>("SetPowerDeviceSettingsJSON",QString::fromStdString(json)).value_or(false);
@@ -556,16 +544,6 @@ bool UccdClient::scanPowerDevices()
   return callMethod<bool>("ScanPowerDevices").value_or(false);
 }
 
-std::optional<std::string> UccdClient::getLightbarSettingsJSON()
-{
-  if(auto json=callMethod<QString>("GetLightbarSettingsJSON")) return json->toStdString();
-  return std::nullopt;
-}
-std::optional<std::string> UccdClient::getLightbarStatusJSON()
-{
-  if(auto json=callMethod<QString>("GetLightbarStatusJSON")) return json->toStdString();
-  return std::nullopt;
-}
 bool UccdClient::setLightbarSettingsJSON(const std::string &json)
 {
   return callMethod<bool>("SetLightbarSettingsJSON",QString::fromStdString(json)).value_or(false);
@@ -574,16 +552,6 @@ bool UccdClient::triggerLightbarAnimation(bool force)
 {
   return callMethod<bool>("TriggerLightbarAnimation",force).value_or(false);
 }
-std::optional<std::string> UccdClient::getMuxStateJSON()
-{
-  if(auto json=callMethod<QString>("GetMuxStateJSON")) return json->toStdString();
-  return std::nullopt;
-}
-bool UccdClient::setMuxBootMode(const std::string &mode)
-{
-  return callMethod<bool>("SetMuxBootMode",QString::fromStdString(mode)).value_or(false);
-}
-
 bool UccdClient::setManualPowerMode(const std::string &mode)
 {
   return callMethod<bool>("SetManualPowerMode", QString::fromStdString(mode)).value_or(false);
@@ -599,13 +567,6 @@ bool UccdClient::registerPowerRequest(const std::string &name, const std::string
 bool UccdClient::unregisterPowerRequest(const std::string &name)
 {
   return callMethod<bool>("UnregisterPowerRequest", QString::fromStdString(name)).value_or(false);
-}
-
-bool UccdClient::setStateMap( const std::string &state, const std::string &profileId )
-{
-  const QString qState = QString::fromStdString( state );
-  const QString qProfileId = QString::fromStdString( profileId );
-  return callMethod< bool >( "SetStateMap", qState, qProfileId ).value_or( false );
 }
 
 bool UccdClient::setBatchStateMap( const std::map< std::string, std::string > &entries )
@@ -873,18 +834,6 @@ QDBusPendingCallWatcher *UccdClient::saveCustomProfileAsync(
     std::move( callback ) );
 }
 
-QDBusPendingCallWatcher *UccdClient::deleteCustomProfileAsync(
-  const std::string &profileId,
-  QObject *context,
-  std::function< void( bool, const QString & ) > callback )
-{
-  return callBoolAsync(
-    QStringLiteral( "DeleteCustomProfile" ),
-    { QString::fromStdString( profileId ) },
-    context,
-    std::move( callback ) );
-}
-
 QDBusPendingCallWatcher *UccdClient::setBatchStateMapAsync(
   const std::map< std::string, std::string > &entries,
   QObject *context,
@@ -1117,9 +1066,6 @@ std::optional< std::string > UccdClient::getFanProfilesJSON()
   return std::nullopt;
 }
 
-std::optional< bool > UccdClient::setFanProfile( const std::string &fanProfileId, const std::string &json )
-{ return callMethod< bool >( "SetFanProfile", QString::fromStdString( fanProfileId ), QString::fromStdString( json ) ); }
-
 bool UccdClient::setDisplayBrightness( int brightness )
 { return callMethod<bool>("SetDisplayBrightness", brightness).value_or(false); }
 
@@ -1133,20 +1079,10 @@ bool UccdClient::setWebcamEnabled( bool enabled )
   return callMethod< bool >( "SetWebcam", enabled ).value_or( false );
 }
 
-std::optional< bool > UccdClient::getWebcamEnabled()
-{
-  return callMethod< bool >( "GetWebcamSWStatus" );
-}
-
 // Device Capability Queries
 std::optional< bool > UccdClient::getWaterCoolerSupported()
 {
   return callMethod< bool >( "GetWaterCoolerSupported" );
-}
-
-std::optional< bool > UccdClient::getCTGPAdjustmentSupported()
-{
-  return callMethod< bool >( "GetCTGPAdjustmentSupported" );
 }
 
 std::optional< bool > UccdClient::getKeyboardBacklightControlSupported()
@@ -1163,17 +1099,6 @@ std::optional< bool > UccdClient::getHwpDynamicBoostSupported()
 bool UccdClient::setFnLock( bool enabled )
 {
   return callVoidMethod( "SetFnLockStatus", enabled );
-}
-
-std::optional< bool > UccdClient::getFnLock()
-{
-  return callMethod< bool >( "GetFnLockStatus" );
-}
-
-bool UccdClient::setDisplayRefreshRate( const std::string &display, int refreshRate )
-{
-  const QString qDisplay = QString::fromStdString( display );
-  return callMethod< bool >( "SetDisplayRefreshRate", qDisplay, refreshRate ).value_or( false );
 }
 
 std::optional< std::vector< std::string > > UccdClient::getAvailableCpuGovernors()
@@ -1219,11 +1144,6 @@ bool UccdClient::applyFanProfiles( const std::string &fanProfilesJSON )
   return callMethod< bool, QString >( "ApplyFanProfiles", js ).value_or( false );
 }
 
-bool UccdClient::revertFanProfiles()
-{
-  return callMethod< bool >( "RevertFanProfiles" ).value_or( false );
-}
-
 std::optional< std::vector< int > > UccdClient::getODMPowerLimits()
 {
   auto jsonStr = callMethod< QString >( "ODMPowerLimitsJSON" );
@@ -1250,102 +1170,6 @@ std::optional< std::vector< int > > UccdClient::getODMPowerLimits()
   return limits;
 }
 
-bool UccdClient::setChargingProfile( const std::string &profileDescriptor )
-{
-  return callMethod< bool >( "SetChargingProfile", QString::fromStdString( profileDescriptor ) ).value_or( false );
-}
-
-std::optional< std::string > UccdClient::getChargingProfilesAvailable()
-{
-  if ( auto result = callMethod< QString >( "GetChargingProfilesAvailable" ) )
-    return result->toStdString();
-
-  return std::nullopt;
-}
-
-std::optional< std::string > UccdClient::getCurrentChargingProfile()
-{
-  if ( auto result = callMethod< QString >( "GetCurrentChargingProfile" ) )
-    return result->toStdString();
-
-  return std::nullopt;
-}
-
-std::optional< std::string > UccdClient::getChargingPrioritiesAvailable()
-{
-  if ( auto result = callMethod< QString >( "GetChargingPrioritiesAvailable" ) )
-    return result->toStdString();
-
-  return std::nullopt;
-}
-
-std::optional< std::string > UccdClient::getCurrentChargingPriority()
-{
-  if ( auto result = callMethod< QString >( "GetCurrentChargingPriority" ) )
-    return result->toStdString();
-
-  return std::nullopt;
-}
-
-bool UccdClient::setChargingPriority( const std::string &priorityDescriptor )
-{
-  return callMethod< bool >( "SetChargingPriority", QString::fromStdString( priorityDescriptor ) ).value_or( false );
-}
-
-std::optional< std::string > UccdClient::getChargeStartAvailableThresholds()
-{
-  if ( auto result = callMethod< QString >( "GetChargeStartAvailableThresholds" ) )
-    return result->toStdString();
-
-  return std::nullopt;
-}
-
-std::optional< std::string > UccdClient::getChargeEndAvailableThresholds()
-{
-  if ( auto result = callMethod< QString >( "GetChargeEndAvailableThresholds" ) )
-    return result->toStdString();
-
-  return std::nullopt;
-}
-
-std::optional< int > UccdClient::getChargeStartThreshold()
-{
-  return callMethod< int >( "GetChargeStartThreshold" );
-}
-
-std::optional< int > UccdClient::getChargeEndThreshold()
-{
-  return callMethod< int >( "GetChargeEndThreshold" );
-}
-
-bool UccdClient::setChargeStartThreshold( int value )
-{
-  return callMethod< bool >( "SetChargeStartThreshold", value ).value_or( false );
-}
-
-bool UccdClient::setChargeEndThreshold( int value )
-{
-  return callMethod< bool >( "SetChargeEndThreshold", value ).value_or( false );
-}
-
-std::optional< std::string > UccdClient::getChargeType()
-{
-  if ( auto result = callMethod< QString >( "GetChargeType" ) )
-    return result->toStdString();
-
-  return std::nullopt;
-}
-
-bool UccdClient::setChargeType( const std::string &type )
-{
-  return callMethod< bool >( "SetChargeType", QString::fromStdString( type ) ).value_or( false );
-}
-
-bool UccdClient::setNVIDIAPowerOffset( int offset )
-{
-  return callMethod< bool >( "SetNVIDIAPowerOffset", offset ).value_or( false );
-}
-
 std::optional< int > UccdClient::getNVIDIAPowerOffset()
 {
   // Read the cTGP offset from the currently active profile
@@ -1361,28 +1185,6 @@ std::optional< int > UccdClient::getNVIDIAPowerOffset()
   return std::nullopt;
 }
 
-std::optional< int > UccdClient::getNVIDIAPowerCTRLMaxPowerLimit()
-{
-  return callMethod< int >( "GetNVIDIAPowerCTRLMaxPowerLimit" );
-}
-
-std::optional< int > UccdClient::getNVIDIAPowerCTRLDefaultPowerLimit()
-{
-  return callMethod< int >( "GetNVIDIAPowerCTRLDefaultPowerLimit" );
-}
-
-std::optional< bool > UccdClient::getNVIDIAPowerCTRLAvailable()
-{
-  return callMethod< bool >( "GetNVIDIAPowerCTRLAvailable" );
-}
-
-std::optional< std::string > UccdClient::getPrimeProfile()
-{
-  if ( auto result = callMethod< QString >( "GetPrimeState" ) )
-    return result->toStdString();
-  return std::nullopt;
-}
-
 bool UccdClient::setKeyboardBacklight( const std::string &config )
 {
   return callMethod< bool, QString >( "SetKeyboardBacklightStatesJSON", QString::fromStdString( config ) ).value_or( false );
@@ -1393,15 +1195,6 @@ std::optional< std::string > UccdClient::getKeyboardBacklightInfo()
   if ( auto caps = callMethod< QString >( "GetKeyboardBacklightCapabilitiesJSON" ); caps )
   {
     return caps->toStdString();
-  }
-  return std::nullopt;
-}
-
-std::optional< std::string > UccdClient::getKeyboardBacklightStates()
-{
-  if ( auto states = callMethod< QString >( "GetKeyboardBacklightStatesJSON" ); states )
-  {
-    return states->toStdString();
   }
   return std::nullopt;
 }
@@ -1433,19 +1226,6 @@ std::optional< std::string > UccdClient::getCustomFanProfiles()
   if ( auto json = callMethod< QString >( "GetCustomFanProfilesJSON" ) )
     return json->toStdString();
   return std::nullopt;
-}
-
-bool UccdClient::saveCustomFanProfile( const std::string &id, const std::string &name, const std::string &json )
-{
-  return callMethod< bool, QString, QString, QString >( "SaveCustomFanProfile",
-         QString::fromStdString( id ),
-         QString::fromStdString( name ),
-         QString::fromStdString( json ) ).value_or( false );
-}
-
-bool UccdClient::deleteCustomFanProfile( const std::string &id )
-{
-  return callMethod< bool, QString >( "DeleteCustomFanProfile", QString::fromStdString( id ) ).value_or( false );
 }
 
 namespace
@@ -1553,18 +1333,6 @@ std::optional< double > readJsonDouble( QDBusInterface *iface, const QString &me
   return ( val >= 0.0 ) ? std::optional< double >( val ) : std::nullopt;
 }
 
-std::optional< std::string > readJsonString( QDBusInterface *iface, const QString &method, const QString &key )
-{
-  const auto obj = readJsonObject( iface, method );
-  if ( !obj )
-    return std::nullopt;
-
-  const QJsonValue v = obj->value( key );
-  if ( !v.isString() )
-    return std::nullopt;
-
-  return v.toString().toStdString();
-}
 } // namespace
 
 // System Monitoring implementations
@@ -1579,17 +1347,6 @@ std::optional< int > UccdClient::getGpuTemperature()
     return temp;
 
   return readJsonInt( m_interface.get(), "GetIGpuInfoValuesJSON", "temp" );
-}
-
-std::optional< int > UccdClient::getIGpuTemperature()
-{
-  return readJsonInt( m_interface.get(), "GetIGpuInfoValuesJSON", "temp" );
-}
-
-std::optional< int > UccdClient::getCpuFrequency()
-{
-  // Read from daemon (sysfs reading moved to HardwareMonitorWorker)
-  return callMethod< int >( "GetCpuFrequencyMHz" );
 }
 
 std::optional< int > UccdClient::getGpuFrequency()
@@ -1611,11 +1368,6 @@ std::optional< int > UccdClient::getGpuFrequency()
   return readNonNegative( QLatin1String( "coreFreq" ) );
 }
 
-std::optional< int > UccdClient::getIGpuFrequency()
-{
-  return readJsonInt( m_interface.get(), "GetIGpuInfoValuesJSON", "coreFrequency" );
-}
-
 std::optional< double > UccdClient::getCpuPower()
 {
   return readJsonDouble( m_interface.get(), "GetCpuPowerValuesJSON", "powerDraw" );
@@ -1630,53 +1382,7 @@ std::optional< double > UccdClient::getGpuPower()
   return readJsonDouble( m_interface.get(), "GetIGpuInfoValuesJSON", "powerDraw" );
 }
 
-std::optional< double > UccdClient::getIGpuPower()
-{
-  return readJsonDouble( m_interface.get(), "GetIGpuInfoValuesJSON", "powerDraw" );
-}
-
 // Extended discrete GPU metrics
-
-std::optional< int > UccdClient::getDGpuComputeUtilPct()
-{
-  return readJsonInt( m_interface.get(), QStringLiteral( "GetDGpuInfoValuesJSON" ), QStringLiteral( "computeUtilPct" ) );
-}
-
-std::optional< int > UccdClient::getDGpuMemoryUtilPct()
-{
-  return readJsonInt( m_interface.get(), QStringLiteral( "GetDGpuInfoValuesJSON" ), QStringLiteral( "memoryUtilPct" ) );
-}
-
-std::optional< int > UccdClient::getDGpuVramUsedMiB()
-{
-  return readJsonInt( m_interface.get(), QStringLiteral( "GetDGpuInfoValuesJSON" ), QStringLiteral( "vramUsedMiB" ) );
-}
-
-std::optional< int > UccdClient::getDGpuVramTotalMiB()
-{
-  return readJsonInt( m_interface.get(), QStringLiteral( "GetDGpuInfoValuesJSON" ), QStringLiteral( "vramTotalMiB" ) );
-}
-
-std::optional< std::string > UccdClient::getDGpuPerfLimitReason()
-{
-  auto v = readJsonString( m_interface.get(), QStringLiteral( "GetDGpuInfoValuesJSON" ), QStringLiteral( "perfLimitReason" ) );
-  return ( v && !v->empty() ) ? v : std::nullopt;
-}
-
-std::optional< int > UccdClient::getDGpuEncoderUtilPct()
-{
-  return readJsonInt( m_interface.get(), QStringLiteral( "GetDGpuInfoValuesJSON" ), QStringLiteral( "encoderUtilPct" ) );
-}
-
-std::optional< int > UccdClient::getDGpuDecoderUtilPct()
-{
-  return readJsonInt( m_interface.get(), QStringLiteral( "GetDGpuInfoValuesJSON" ), QStringLiteral( "decoderUtilPct" ) );
-}
-
-std::optional< int > UccdClient::getDGpuCurrentPstate()
-{
-  return readJsonInt( m_interface.get(), QStringLiteral( "GetDGpuInfoValuesJSON" ), QStringLiteral( "currentPstate" ) );
-}
 
 std::optional< int > UccdClient::getDGpuGrClockOffsetMHz()
 {
@@ -1688,16 +1394,6 @@ std::optional< int > UccdClient::getDGpuMemClockOffsetMHz()
 {
   auto v = readJsonInt( m_interface.get(), QStringLiteral( "GetDGpuInfoValuesJSON" ), QStringLiteral( "memClockOffsetMHz" ), true );
   return ( v && *v != -999 ) ? v : std::nullopt;
-}
-
-std::optional< int > UccdClient::getDGpuVramFrequencyMHz()
-{
-  return readJsonInt( m_interface.get(), QStringLiteral( "GetDGpuInfoValuesJSON" ), QStringLiteral( "vramFrequency" ) );
-}
-
-std::optional< int > UccdClient::getDGpuCoreVoltageMv()
-{
-  return readJsonInt( m_interface.get(), QStringLiteral( "GetDGpuInfoValuesJSON" ), QStringLiteral( "coreVoltageMv" ) );
 }
 
 std::optional< int > UccdClient::getFanSpeedRPM()
@@ -1793,16 +1489,6 @@ std::optional< int > UccdClient::getWaterCoolerPumpLevel()
 std::optional< QByteArray > UccdClient::getMonitorDataSince( qint64 sinceTimestampMs )
 {
   return callMethod< QByteArray >( "GetMonitorDataSince", static_cast< qlonglong >( sinceTimestampMs ) );
-}
-
-bool UccdClient::setMonitorHistoryHorizon( int seconds )
-{
-  return callVoidMethod( "SetMonitorHistoryHorizon", seconds );
-}
-
-std::optional< int > UccdClient::getMonitorHistoryHorizon()
-{
-  return callMethod< int >( "GetMonitorHistoryHorizon" );
 }
 
 } // namespace ucc

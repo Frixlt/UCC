@@ -304,6 +304,7 @@ class UccIndicator extends PanelMenu.Button {
             this._contentBin.set_child(content);
         }
         if (id === 'dashboard' && this.menu?.isOpen) this._pollMetrics();
+        if (id === 'hardware' && this.menu?.isOpen && this._state.connected) this._pollSlowState();
     }
 
     // Dashboard tab
@@ -1168,12 +1169,13 @@ class UccIndicator extends PanelMenu.Button {
         if (!this._capabilitiesLoaded) this._loadCapabilities();
         if (!this._profilesLoaded) this._loadProfiles();
         const wcSupported = this._state.waterCoolerSupported !== false;
+        const hardwareVisible = !this._activeTab || this._activeTab === 'hardware';
         return this._readState('slow', () => Promise.all([
             this._client.getActiveProfileJSON(),
             this._client.getPowerState(),
-            this._client.getWebcamEnabled(),
-            this._client.getFnLock(),
-            this._client.getDisplayBrightness(),
+            hardwareVisible ? this._client.getWebcamEnabled() : Promise.resolve(null),
+            hardwareVisible ? this._client.getFnLock() : Promise.resolve(null),
+            hardwareVisible ? this._client.getDisplayBrightness() : Promise.resolve(null),
             wcSupported ? this._client.isWaterCoolerEnabled() : Promise.resolve(null),
             wcSupported ? this._client.getWaterCoolerConnected() : Promise.resolve(false),
         ]), ([ap, ps, webcam, fn, br, wcEn, wcConn]) => {
@@ -1385,6 +1387,10 @@ class UccIndicator extends PanelMenu.Button {
                 this._uccrcReloadId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, () => {
                     this._uccrcReloadId = 0;
                     if (this._destroyed) return GLib.SOURCE_REMOVE;
+                    if (!this.menu?.isOpen) {
+                        this._profilesLoaded = false;
+                        return GLib.SOURCE_REMOVE;
+                    }
                     console.log('[UCC] uccrc changed, reloading profiles…');
                     this._loadProfiles();
                     return GLib.SOURCE_REMOVE;

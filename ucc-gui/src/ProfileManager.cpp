@@ -107,6 +107,7 @@ ProfileManager::ProfileManager( UccdClient *client, QObject *parent )
     ++m_customFanProfilesGen;
     ++m_customKeyboardProfilesGen;
     m_builtinFanProfileCache.clear();
+    m_activeAutoControlWC.reset();
     m_connected = connected;
     if ( connected )
     {
@@ -237,6 +238,10 @@ void ProfileManager::updateProfiles( bool forceRefresh )
 
         // Fan profile ID (update even when cleared to "")
         const auto fanObj = obj[ "fan" ].toObject();
+        if ( fanObj.contains( QStringLiteral( "autoControlWC" ) ) )
+          m_activeAutoControlWC = fanObj[ QStringLiteral( "autoControlWC" ) ].toBool( true );
+        else
+          m_activeAutoControlWC.reset();
         const QString fpId = fanObj[ "fanProfile" ].toString();
         if ( fpId != m_activeFanProfileId )
         {
@@ -773,6 +778,9 @@ void ProfileManager::loadCustomFanProfilesFromSettings()
 
 QString ProfileManager::getFanProfile( const QString &fanProfileId )
 {
+  if ( fanProfileId.isEmpty() )
+    return QStringLiteral( "{}" );
+
   // Check custom fan profiles first (by ID)
   if ( const QString customJson = extractSubProfileJson( m_customFanProfilesData, fanProfileId, false );
        !customJson.isEmpty() )

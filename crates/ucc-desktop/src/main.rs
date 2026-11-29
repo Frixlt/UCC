@@ -178,6 +178,7 @@ async fn connect_uccd() -> Result<(Connection, UccdProxy<'static>), String> {
         .map_err(|e| format!("invalid D-Bus path: {e}"))?
         .interface(DBUS_INTERFACE)
         .map_err(|e| format!("invalid D-Bus interface: {e}"))?
+        .cache_properties(zbus::proxy::CacheProperties::No)
         .build()
         .await
         .map_err(|e| format!("failed to build uccd D-Bus proxy: {e}"))?;
@@ -301,18 +302,6 @@ async fn fetch_snapshot(
         }
         Some(Err(_)) => {}
     }
-    if list.is_empty() {
-        match run_rpc_or_shutdown(shutdown_rx, proxy.get_profiles_json()).await {
-            None => return Err("shutdown requested".to_string()),
-            Some(Ok(raw)) => {
-                any_ok = true;
-                fallback_ok = true;
-                parse_profiles_json(&raw, &mut list);
-            }
-            Some(Err(_)) => {}
-        }
-    }
-
     let mut settings_ok = false;
     let bound_ids = match settings_res {
         None => return Err("shutdown requested".to_string()),
@@ -323,7 +312,6 @@ async fn fetch_snapshot(
         }
         Some(Err(_)) => Vec::new(),
     };
-    let profiles_complete = ((default_ok && custom_ok) || fallback_ok) && settings_ok;
 
     let active_id = match active_res {
         None => return Err("shutdown requested".to_string()),
@@ -335,12 +323,6 @@ async fn fetch_snapshot(
         }
         Some(Err(_)) => None,
     };
-
-    let list = filter_profiles_to_bound(list, &bound_ids, active_id.as_deref());
-
-    let active_idx = active_id
-        .as_deref()
-        .and_then(|id| list.iter().position(|(pid, _)| pid == id));
 
     let wc_supported_flag = match wc_supported_res {
         None => return Err("shutdown requested".to_string()),
@@ -384,9 +366,28 @@ async fn fetch_snapshot(
         Some(Err(_)) => None,
     };
 
+    if list.is_empty() && any_ok {
+        match run_rpc_or_shutdown(shutdown_rx, proxy.get_profiles_json()).await {
+            None => return Err("shutdown requested".to_string()),
+            Some(Ok(raw)) => {
+                fallback_ok = true;
+                parse_profiles_json(&raw, &mut list);
+            }
+            Some(Err(_)) => {}
+        }
+    }
+
     if !any_ok {
         return Err("uccd D-Bus service unavailable".to_string());
     }
+
+    let profiles_complete = ((default_ok && custom_ok) || fallback_ok) && settings_ok;
+
+    let list = filter_profiles_to_bound(list, &bound_ids, active_id.as_deref());
+
+    let active_idx = active_id
+        .as_deref()
+        .and_then(|id| list.iter().position(|(pid, _)| pid == id));
 
     let (profile_ids, profile_names) = list.into_iter().unzip();
     Ok(DaemonSnapshot {

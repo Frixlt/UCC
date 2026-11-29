@@ -204,6 +204,7 @@ async fn connect_uccd() -> Result<(Connection, UccdProxy<'static>), String> {
         .map_err(|e| format!("invalid path: {e}"))?
         .interface(DBUS_INTERFACE)
         .map_err(|e| format!("invalid interface: {e}"))?
+        .cache_properties(zbus::proxy::CacheProperties::No)
         .build()
         .await
         .map_err(|e| format!("failed to build uccd proxy: {e}"))?;
@@ -645,7 +646,14 @@ async fn main() {
         .as_ref()
         .and_then(|c| c.unique_name().map(|n| n.as_str().to_string()));
     let notif_proxy = if let Some(ref sc) = session_conn {
-        match run_rpc_or_shutdown(&shutdown_rx, NotificationsProxy::new(sc)).await {
+        match run_rpc_or_shutdown(
+            &shutdown_rx,
+            NotificationsProxy::builder(sc)
+                .cache_properties(zbus::proxy::CacheProperties::No)
+                .build(),
+        )
+        .await
+        {
             None => {
                 shutdown_task.abort();
                 return;
@@ -847,7 +855,14 @@ async fn main() {
                 }
             };
             let owner_name = if sub_ok {
-                match run_rpc_or_shutdown(&shutdown_rx, zbus::fdo::DBusProxy::new(&$conn)).await {
+                match run_rpc_or_shutdown(
+                    &shutdown_rx,
+                    zbus::fdo::DBusProxy::builder(&$conn)
+                        .cache_properties(zbus::proxy::CacheProperties::No)
+                        .build(),
+                )
+                .await
+                {
                     None => $on_shutdown,
                     Some(Ok(dbus_proxy)) => {
                         let dest = $proxy.inner().destination().clone();
@@ -1104,6 +1119,7 @@ async fn main() {
                                     uccd_owner = owner_name;
                                     uccd_conn = Some((conn, proxy));
                                     uccd_backoff.reset();
+                                    state_tick.reset();
                                     consecutive_rpc_errors = 0;
                                     info!(
                                         "Connected to uccd D-Bus service and subscribed to signal streams"
@@ -1177,7 +1193,7 @@ async fn main() {
                     }
                 }
             }
-            _ = health_tick.tick() => {
+            _ = health_tick.tick(), if uccd_conn.is_some() => {
                 let Some((_, ref proxy)) = uccd_conn else {
                     continue;
                 };
@@ -1277,7 +1293,7 @@ async fn main() {
                     state.schedule_refresh_check(&comp_tx);
                 }
             }
-            _ = state_tick.tick() => {
+            _ = state_tick.tick(), if uccd_conn.is_some() => {
                 let Some((_, ref proxy)) = uccd_conn else {
                     continue;
                 };

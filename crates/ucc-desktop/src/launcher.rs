@@ -131,7 +131,13 @@ pub async fn activate_gui_dbus_on(
     } else {
         GUI_DBUS_PATH
     };
-    let proxy = zbus::Proxy::new(conn, service_name, object_path, GUI_DBUS_INTERFACE).await?;
+    let proxy: zbus::Proxy<'_> = zbus::proxy::Builder::new(conn)
+        .destination(service_name)?
+        .path(object_path)?
+        .interface(GUI_DBUS_INTERFACE)?
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()
+        .await?;
     let call_timeout = std::time::Duration::from_secs(3);
     if let Some(token) = activation_token.filter(|t| !t.trim().is_empty()) {
         match tokio::time::timeout(

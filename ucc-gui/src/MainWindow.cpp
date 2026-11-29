@@ -802,9 +802,6 @@ void MainWindow::setupFanControlTab()
   connectFanControlTab();
 
   m_tabs->addTab( m_fanControlTab, "Profile Fan Control" );
-
-  if ( !m_initializing && m_fanControlTab->fanProfileCombo()->count() > 0 )
-    onFanProfileChanged( m_fanControlTab->fanProfileCombo()->currentData().toString() );
 }
 
 void MainWindow::connectFanControlTab()
@@ -2529,7 +2526,10 @@ void MainWindow::loadProfileDetails( const QString &profileId )
   }
 
   const QJsonObject &obj = *objOpt;
-  if ( profileId == m_profileManager->activeProfileId() && m_UccdClient && m_UccdClient->isConnected() )
+  const bool isActiveProfile = ( profileId == m_profileManager->activeProfileId() );
+  const std::optional< bool > cachedAutoControlWC =
+    ( m_initializing && isActiveProfile ) ? m_profileManager->activeAutoControlWC() : std::nullopt;
+  if ( isActiveProfile && !m_initializing && m_UccdClient && m_UccdClient->isConnected() )
   {
     readUccdAsync( this, QStringLiteral( "GetActiveProfileJSON" ), {},
       [this, loadGen]( std::optional< QVariant > value ) {
@@ -2641,19 +2641,11 @@ void MainWindow::loadProfileDetails( const QString &profileId )
     else
       m_sameFanSpeedCheckBox->setChecked( true );
 
-    if ( fanObj.contains( "autoControlWC" ) )
-    {
-      bool autoControl = fanObj["autoControlWC"].toBool( true );
-      m_autoWaterControlCheckBox->setChecked( autoControl );
-      if ( m_fanControlTab )
-        m_fanControlTab->setWaterCoolerAutoControl( autoControl );
-    }
-    else
-    {
-      m_autoWaterControlCheckBox->setChecked( true );
-      if ( m_fanControlTab )
-        m_fanControlTab->setWaterCoolerAutoControl( true );
-    }
+    const bool autoControl = cachedAutoControlWC.value_or(
+      fanObj.contains( "autoControlWC" ) ? fanObj["autoControlWC"].toBool( true ) : true );
+    m_autoWaterControlCheckBox->setChecked( autoControl );
+    if ( m_fanControlTab )
+      m_fanControlTab->setWaterCoolerAutoControl( autoControl );
 
     // Apply profile value immediately, then refresh runtime water-cooler enable state asynchronously
     const bool profileWcEnable = fanObj["enableWaterCooler"].toBool( true );
@@ -2672,6 +2664,14 @@ void MainWindow::loadProfileDetails( const QString &profileId )
             m_dashboardTab->setWaterCoolerEnabled( wcEnable );
         } );
     }
+  }
+
+  else if ( cachedAutoControlWC.has_value() )
+  {
+    if ( m_autoWaterControlCheckBox )
+      m_autoWaterControlCheckBox->setChecked( *cachedAutoControlWC );
+    if ( m_fanControlTab )
+      m_fanControlTab->setWaterCoolerAutoControl( *cachedAutoControlWC );
   }
 
   // Load CPU settings (nested in cpu object)
@@ -3269,22 +3269,24 @@ void MainWindow::fetchStartupCapabilities()
                             && m_profileManager->isCustomProfile( m_currentLoadedProfile );
       m_ctgpSlider->setEnabled( isCustom && !readOnlyPreview && ctgpValid );
     }
-    if ( m_ctgpSlider && ctgpValid && !m_currentLoadedProfile.isEmpty() )
-    {
-      const auto profObj = m_profileManager ? m_profileManager->profileObjectById( m_currentLoadedProfile ) : std::nullopt;
-      const int ctgpOffset = profObj ? profObj->value( "nvidiaCTGPOffset" ).toInt( 0 ) : 0;
-      const QSignalBlocker blocked( m_ctgpSlider );
-      m_ctgpSlider->setMinimum( defaultPower );
-      m_ctgpSlider->setMaximum( maxPower );
-      m_ctgpSlider->setValue( std::clamp( defaultPower + ctgpOffset, defaultPower, maxPower ) );
-      if ( m_ctgpValueLabel )
-        m_ctgpValueLabel->setText( QString::number( m_ctgpSlider->value() ) + " W" );
-    }
-
     const std::optional< QJsonObject > loadedProfileObj =
       ( !m_profileChanged && !m_currentLoadedProfile.isEmpty() && m_profileManager )
         ? m_profileManager->profileObjectById( m_currentLoadedProfile )
         : std::nullopt;
+
+    if ( m_ctgpSlider && ctgpValid && !m_currentLoadedProfile.isEmpty() )
+    {
+      const QSignalBlocker blocked( m_ctgpSlider );
+      m_ctgpSlider->setMinimum( defaultPower );
+      m_ctgpSlider->setMaximum( maxPower );
+      if ( loadedProfileObj )
+      {
+        const int ctgpOffset = loadedProfileObj->value( "nvidiaCTGPOffset" ).toInt( 0 );
+        m_ctgpSlider->setValue( std::clamp( defaultPower + ctgpOffset, defaultPower, maxPower ) );
+      }
+      if ( m_ctgpValueLabel )
+        m_ctgpValueLabel->setText( QString::number( m_ctgpSlider->value() ) + " W" );
+    }
 
     if ( values.contains( QStringLiteral( "GetCpuFrequencyLimitsJSON" ) ) )
     {
@@ -4259,13 +4261,15 @@ void MainWindow::onUccdConnectionChanged( bool connected )
   }
 
   // Repopulate driver-reported option lists
+  const bool willReloadProfile = !m_currentLoadedProfile.isEmpty() && !m_profileChanged && !m_saveInProgress;
   if ( !m_initializing )
-    reloadFanProfiles();
+    reloadFanProfiles( !willReloadProfile );
   populateGovernorCombo();
   populateEppCombo();
-  refreshKeyboardLightingState();
+  if ( !m_initializing )
+    refreshKeyboardLightingState();
 
-  if ( !m_currentLoadedProfile.isEmpty() && !m_profileChanged && !m_saveInProgress )
+  if ( willReloadProfile )
     loadProfileDetails( m_currentLoadedProfile );
 
   // Refresh button/widget enabled states

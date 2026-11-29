@@ -63,12 +63,14 @@ void NotificationCenter::addEvent(const QString &section,const QString &message,
 }
 void NotificationCenter::markAllRead() {
   bool anyChanged=false;
+  m_list->setUpdatesEnabled(false);
   for(int row=0;row<m_events.size();++row) {
     if(!m_events[row].unread) continue;
     m_events[row].unread=false;
     updateCardReadState(row);
     anyChanged=true;
   }
+  m_list->setUpdatesEnabled(true);
   if(!anyChanged) return;
   syncChrome();
 }

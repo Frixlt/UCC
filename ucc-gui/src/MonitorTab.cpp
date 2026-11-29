@@ -355,7 +355,7 @@ void MonitorTab::refreshTheme() {
 
 void MonitorTab::syncFrameTimer()
 {
-  if (m_monitoringActive && !m_paused && isVisible())
+  if (m_monitoringActive && !m_paused && isVisible() && m_client && m_client->isConnected())
     m_frameTimer.start();
   else
     m_frameTimer.stop();
@@ -553,6 +553,7 @@ void MonitorTab::setupUI()
   updateMonitorStatus();
   if (m_client) {
     connect(m_client, &UccdClient::connectionStatusChanged, this, [this](bool connected) {
+      syncFrameTimer();
       updateMonitorStatus();
       if (connected) {
         if (m_coreTypes.isEmpty())
@@ -560,6 +561,9 @@ void MonitorTab::setupUI()
         initializeMaxPowerFromHardware();
         if (m_monitoringActive && !m_paused)
           fetchData();
+      } else {
+        ++m_fetchGeneration;
+        m_fetchPending = false;
       }
     });
   }
@@ -854,11 +858,18 @@ void MonitorTab::createUnifiedSeries()
     const double scale = fwdScale;
     if ( !rawBuffer.isEmpty() )
     {
-      QList< QPointF > pts;
-      pts.reserve( rawBuffer.size() );
-      for ( const auto &pt : rawBuffer )
-        pts.append( QPointF( pt.x(), pt.y() * scale ) );
-      ns->replace( pts );
+      if ( scale == 1.0 )
+      {
+        info.uniSeries->replace( info.buffer );
+      }
+      else
+      {
+        QList< QPointF > pts;
+        pts.reserve( rawBuffer.size() );
+        for ( const auto &pt : rawBuffer )
+          pts.append( QPointF( pt.x(), pt.y() * scale ) );
+        info.uniSeries->replace( pts );
+      }
     }
     info.uniDirty = false;
   }
@@ -2652,14 +2663,13 @@ void MonitorTab::applyBinaryData( const QByteArray &data )
     if ( count > static_cast<size_t>(end - p) / kPointSize )
       break;
 
-    const int idx = ( metricId < METRIC_COUNT ) ? metricIndexForKey( kMetrics[ metricId ].key ) : -1;
-    if ( idx < 0 )
+    if ( metricId >= METRIC_COUNT )
     {
       p += static_cast< size_t >( count ) * kPointSize;
       continue;
     }
 
-    auto &info = m_series[ static_cast< size_t >( idx ) ];
+    auto &info = m_series[ static_cast< size_t >( metricId ) ];
     if ( info.buffer.isEmpty() && count > 0 )
       info.buffer.reserve( static_cast< qsizetype >( count ) );
 
@@ -2765,11 +2775,18 @@ void MonitorTab::commitSeries()
     if ( m_unifiedSeriesActive && !perGroup && info.uniDirty && info.uniSeries )
     {
       const double scale = metricToNormalisedScale( kMetrics[ i ].group );
-      scaled.clear();
-      scaled.reserve( info.buffer.size() );
-      for ( const auto &pt : info.buffer )
-        scaled.append( QPointF( pt.x(), pt.y() * scale ) );
-      info.uniSeries->replace( scaled );
+      if ( scale == 1.0 )
+      {
+        info.uniSeries->replace( info.buffer );
+      }
+      else
+      {
+        scaled.clear();
+        scaled.reserve( info.buffer.size() );
+        for ( const auto &pt : info.buffer )
+          scaled.append( QPointF( pt.x(), pt.y() * scale ) );
+        info.uniSeries->replace( scaled );
+      }
       info.uniDirty = false;
     }
   }
