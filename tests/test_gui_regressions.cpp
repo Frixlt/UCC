@@ -806,6 +806,31 @@ private slots:
     QCOMPARE(slider->maximum(), 105);
   }
 
+  void monitor_fetch_interval_selector_updates_status_label() {
+    ucc::UccdClient client;
+    ucc::MonitorTab tab(&client);
+    auto *combo = tab.findChild<QComboBox *>(QStringLiteral("monitorFetchIntervalCombo"));
+    auto *status = tab.findChild<QLabel *>(QStringLiteral("monitorStatus"));
+    QVERIFY(combo != nullptr);
+    QVERIFY(status != nullptr);
+
+    tab.setMonitoringActive(true);
+    const int idx1s = combo->findData(1000);
+    const int idx5s = combo->findData(5000);
+    QVERIFY(idx1s >= 0);
+    QVERIFY(idx5s >= 0);
+
+    combo->setCurrentIndex(idx1s);
+    QCOMPARE(status->text(), QStringLiteral("● Live · 1 s delay"));
+
+    combo->setCurrentIndex(idx5s);
+    QCOMPARE(status->text(), QStringLiteral("● Live · 5 s delay"));
+
+    combo->setCurrentIndex(combo->findData(2000));
+    QCOMPARE(status->text(), QStringLiteral("● Live · 2 s delay"));
+    tab.setMonitoringActive(false);
+  }
+
   // N13: KeyboardVisualizerWidget ctor / DetectLayout must not block the UI
   // thread with sequential QProcess::waitForFinished(3000) calls.
   void n13_keyboard_visualizer_avoids_blocking_detect_layout_in_ctor() {

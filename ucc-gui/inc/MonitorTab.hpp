@@ -150,6 +150,7 @@ private:
 
   /** Apply a new time window (clears series, re-fetches, updates label). */
   void setTimeWindow( int seconds );
+  void setFetchIntervalMs( int intervalMs, bool persist = true );
 
   /** Toggle between per-group charts and a single unified chart. */
   void setUnifiedMode( bool unified );
@@ -341,10 +342,12 @@ private:
 
   // Controls
   QCheckBox *m_unifiedCheckBox = nullptr;
+  QComboBox *m_fetchIntervalCombo = nullptr; ///< Poll delay selector (1s/2s/5s/10s)
   QLabel    *m_pauseLabel      = nullptr;  ///< Status indicator for pause mode
 
   // State
   UccdClient *m_client = nullptr;
+  int         m_fetchIntervalMs = 2000;
   QTimer      m_fetchTimer;
   QTimer      m_frameTimer;
   qint64      m_presentationTimestamp = 0;
