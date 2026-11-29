@@ -23,6 +23,16 @@ pub const GATT_CACHE_PURGE_FAILURE_THRESHOLD: u32 = 3;
 pub const OVERHEAT_TRIGGER_TEMP_C: i32 = 90;
 pub const OVERHEAT_RELEASE_TEMP_C: i32 = 80;
 
+/// Default pump stabilization parameters (4-layer asymmetric EWMA + hysteresis + dwell).
+pub const PUMP_TEMP_ALPHA_UP: f64 = 0.35;
+pub const PUMP_TEMP_ALPHA_DOWN: f64 = 0.12;
+pub const PUMP_STEP_UP_DWELL: Duration = Duration::from_secs(3);
+pub const PUMP_STEP_DOWN_HYSTERESIS_C: i32 = 5;
+pub const PUMP_STEP_DOWN_DWELL: Duration = Duration::from_secs(15);
+pub const PUMP_STOP_HYSTERESIS_C: i32 = 6;
+pub const PUMP_STOP_DWELL: Duration = Duration::from_secs(45);
+pub const PUMP_EMERGENCY_STEP_UP_TEMP_C: i32 = 85;
+
 /// Protocol command IDs
 pub const CMD_RESET: u8 = 0x19;
 pub const CMD_FAN: u8 = 0x1b;
@@ -554,6 +564,297 @@ fn from_core_pump_voltage(v: ucc_core::PumpVoltage) -> PumpVoltage {
     }
 }
 
+fn pump_voltage_rank(v: PumpVoltage) -> u8 {
+    match v {
+        PumpVoltage::Off => 0,
+        PumpVoltage::V7 => 1,
+        PumpVoltage::V8 => 2,
+        PumpVoltage::V11 => 3,
+        PumpVoltage::V12 => 4,
+    }
+}
+
+/// Configuration for [`PumpStabilizer`], preventing rapid DC-voltage chatter on step boundaries.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PumpStabilizerConfig {
+    /// EWMA smoothing factor (`0.0..=1.0`) when temperature is rising.
+    pub alpha_up: f64,
+    /// EWMA smoothing factor (`0.0..=1.0`) when temperature is falling.
+    pub alpha_down: f64,
+    /// Sustained time above a higher tier threshold before stepping pump voltage UP.
+    pub step_up_dwell: Duration,
+    /// Temperature hysteresis (°C) below threshold required before stepping DOWN between running tiers.
+    pub step_down_hysteresis_c: i32,
+    /// Sustained time below `(threshold - step_down_hysteresis_c)` before stepping DOWN between running tiers.
+    pub step_down_dwell: Duration,
+    /// Wider temperature hysteresis (°C) below threshold required before stopping (`Running -> Off`).
+    pub stop_hysteresis_c: i32,
+    /// Longer sustained time below `(threshold - stop_hysteresis_c)` before stopping (`Running -> Off`).
+    pub stop_dwell: Duration,
+    /// Raw temperature (°C) at or above which upward pump transitions bypass EWMA lag and dwell.
+    pub emergency_step_up_temp_c: i32,
+}
+
+impl Default for PumpStabilizerConfig {
+    fn default() -> Self {
+        Self {
+            alpha_up: PUMP_TEMP_ALPHA_UP,
+            alpha_down: PUMP_TEMP_ALPHA_DOWN,
+            step_up_dwell: PUMP_STEP_UP_DWELL,
+            step_down_hysteresis_c: PUMP_STEP_DOWN_HYSTERESIS_C,
+            step_down_dwell: PUMP_STEP_DOWN_DWELL,
+            stop_hysteresis_c: PUMP_STOP_HYSTERESIS_C,
+            stop_dwell: PUMP_STOP_DWELL,
+            emergency_step_up_temp_c: PUMP_EMERGENCY_STEP_UP_TEMP_C,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PumpTransitionDir {
+    Up,
+    Down,
+    Stop,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingPumpTransition {
+    dir: PumpTransitionDir,
+    target: PumpVoltage,
+    since: Instant,
+}
+
+/// 4-layer asymmetric stabilizer for discrete DC-voltage liquid-cooler pumps (`Off / 7V / 8V / 11V`).
+///
+/// Combines:
+/// 1. Asymmetric EWMA temperature filtering (ignores 1 s CPU die boost spikes),
+/// 2. Short step-up dwell (`3 s` default) with immediate high-temp bypass (`>= 85 °C`),
+/// 3. Step-down hysteresis (`5 °C`) + dwell (`15 s`) between running tiers,
+/// 4. Wider stop hysteresis (`6 °C`) + stop dwell (`45 s`) for `Running -> Off`.
+#[derive(Debug, Clone)]
+pub struct PumpStabilizer {
+    config: PumpStabilizerConfig,
+    filtered_temp: Option<f64>,
+    current: Option<PumpVoltage>,
+    pending: Option<PendingPumpTransition>,
+}
+
+impl Default for PumpStabilizer {
+    fn default() -> Self {
+        Self::new(PumpStabilizerConfig::default())
+    }
+}
+
+impl PumpStabilizer {
+    pub fn new(config: PumpStabilizerConfig) -> Self {
+        Self {
+            config,
+            filtered_temp: None,
+            current: None,
+            pending: None,
+        }
+    }
+
+    pub fn config(&self) -> PumpStabilizerConfig {
+        self.config
+    }
+
+    pub fn filtered_temp(&self) -> Option<f64> {
+        self.filtered_temp
+    }
+
+    pub fn current_voltage(&self) -> Option<PumpVoltage> {
+        self.current
+    }
+
+    /// Resets filter and pending timers (e.g. on disconnect or suspend).
+    pub fn reset(&mut self) {
+        self.filtered_temp = None;
+        self.current = None;
+        self.pending = None;
+    }
+
+    /// Syncs the baseline voltage after an explicit Auto pump override and clears pending timers.
+    pub fn sync_current(&mut self, voltage: PumpVoltage) {
+        self.current = Some(voltage);
+        self.pending = None;
+    }
+
+    fn lowest_running_tier_below(
+        table: &[ucc_core::PumpPoint],
+        current: PumpVoltage,
+    ) -> Option<PumpVoltage> {
+        let cur_rank = pump_voltage_rank(current);
+        let mut lowest: Option<PumpVoltage> = None;
+        for pt in table {
+            if let Ok(core_v) = ucc_core::pump_speed_to_voltage(pt.speed.min(3)) {
+                let hw_v = from_core_pump_voltage(core_v);
+                let rank = pump_voltage_rank(hw_v);
+                if rank > 0
+                    && rank < cur_rank
+                    && lowest.is_none_or(|best| rank < pump_voltage_rank(best))
+                {
+                    lowest = Some(hw_v);
+                }
+            }
+        }
+        lowest
+    }
+
+    /// Evaluates the next stabilized pump voltage for `temp_c` at timestamp `now`.
+    ///
+    /// When `force` is `true` or on the very first reading, initializes the filter and applies
+    /// the curve target immediately without waiting for dwell timers.
+    pub fn evaluate(
+        &mut self,
+        profile: &ucc_core::FanProfile,
+        temp_c: i32,
+        force: bool,
+        now: Instant,
+    ) -> PumpVoltage {
+        let raw_target = from_core_pump_voltage(profile.get_pump_speed_for_temp(temp_c));
+
+        let Some(current) = self.current else {
+            self.filtered_temp = Some(temp_c as f64);
+            self.current = Some(raw_target);
+            self.pending = None;
+            return raw_target;
+        };
+
+        if force {
+            self.filtered_temp = Some(temp_c as f64);
+            self.current = Some(raw_target);
+            self.pending = None;
+            return raw_target;
+        }
+
+        // Layer 1: Asymmetric EWMA temperature filter.
+        let raw_f = temp_c as f64;
+        let filtered = match self.filtered_temp {
+            None => raw_f,
+            Some(prev) => {
+                let alpha = if raw_f >= prev {
+                    self.config.alpha_up.clamp(0.0, 1.0)
+                } else {
+                    self.config.alpha_down.clamp(0.0, 1.0)
+                };
+                prev + alpha * (raw_f - prev)
+            }
+        };
+        self.filtered_temp = Some(filtered);
+
+        let cur_rank = pump_voltage_rank(current);
+
+        // Layer 5: Emergency high-temp bypass for immediate ramp-up.
+        if temp_c >= self.config.emergency_step_up_temp_c
+            && pump_voltage_rank(raw_target) > cur_rank
+        {
+            self.filtered_temp = Some(filtered.max(raw_f));
+            self.current = Some(raw_target);
+            self.pending = None;
+            return raw_target;
+        }
+
+        // Use floor (not round) so EWMA values strictly below a step threshold (e.g. 49.7 °C)
+        // never prematurely cross a 50 °C boundary during 49 <-> 50 °C chatter.
+        let eval_temp = filtered.floor() as i32;
+        let up_target = from_core_pump_voltage(profile.get_pump_speed_for_temp(eval_temp));
+        let up_rank = pump_voltage_rank(up_target);
+        let raw_rank = pump_voltage_rank(raw_target);
+
+        // Layer 2: Step-up with short spike-rejection dwell.
+        // Require raw temperature to still be above the current tier so a step-up never fires
+        // after a brief CPU boost spike has already ended while EWMA is still decaying.
+        if up_rank > cur_rank && raw_rank > cur_rank {
+            let since = match self.pending {
+                Some(p) if p.dir == PumpTransitionDir::Up => p.since,
+                _ => now,
+            };
+            self.pending = Some(PendingPumpTransition {
+                dir: PumpTransitionDir::Up,
+                target: up_target,
+                since,
+            });
+            if now.saturating_duration_since(since) >= self.config.step_up_dwell {
+                self.current = Some(up_target);
+                self.pending = None;
+                return up_target;
+            }
+            return current;
+        }
+
+        // Inside current tier (or waiting for EWMA to decay after a spike ended): no transition.
+        if up_rank >= cur_rank {
+            self.pending = None;
+            return current;
+        }
+
+        // Layers 3 & 4: Step-down / stop with hysteresis + separate dwell.
+        let down_check_temp = eval_temp.saturating_add(self.config.step_down_hysteresis_c);
+        let down_target = from_core_pump_voltage(profile.get_pump_speed_for_temp(down_check_temp));
+        let down_rank = pump_voltage_rank(down_target);
+
+        if down_rank >= cur_rank {
+            // Still inside step-down hysteresis deadband.
+            self.pending = None;
+            return current;
+        }
+
+        // Determine whether this is a running-tier step-down or a full stop (`Running -> Off`).
+        let (dir, effective_target, required_dwell) = if down_target == PumpVoltage::Off {
+            // If a lower running tier exists (e.g. 11V/8V -> 7V), step down to that quiet running
+            // tier on `step_down_dwell` first instead of holding a loud high voltage for `stop_dwell`.
+            if let Some(lower_running) =
+                Self::lowest_running_tier_below(&profile.table_pump, current)
+            {
+                (
+                    PumpTransitionDir::Down,
+                    lower_running,
+                    self.config.step_down_dwell,
+                )
+            } else {
+                // Already at lowest running tier: enforce wider stop hysteresis before `Running -> Off`.
+                let stop_check_temp = eval_temp.saturating_add(self.config.stop_hysteresis_c);
+                let stop_target =
+                    from_core_pump_voltage(profile.get_pump_speed_for_temp(stop_check_temp));
+                if stop_target != PumpVoltage::Off {
+                    self.pending = None;
+                    return current;
+                }
+                (
+                    PumpTransitionDir::Stop,
+                    PumpVoltage::Off,
+                    self.config.stop_dwell,
+                )
+            }
+        } else {
+            (
+                PumpTransitionDir::Down,
+                down_target,
+                self.config.step_down_dwell,
+            )
+        };
+
+        let since = match self.pending {
+            Some(p) if p.dir == dir => p.since,
+            _ => now,
+        };
+        self.pending = Some(PendingPumpTransition {
+            dir,
+            target: effective_target,
+            since,
+        });
+
+        if now.saturating_duration_since(since) >= required_dwell {
+            self.current = Some(effective_target);
+            self.pending = None;
+            return effective_target;
+        }
+
+        current
+    }
+}
+
 /// Abstract BLE NUS TX transport for LCT21001/LCT22002 water coolers.
 pub trait BleTransport: Send + Sync {
     fn is_connected(&self) -> bool;
@@ -626,6 +927,7 @@ pub struct CoolerController {
     desired_rgb: RgbTarget,
     suspending: bool,
     overheat_override: bool,
+    pump_stabilizer: PumpStabilizer,
 }
 
 impl Default for CoolerController {
@@ -647,6 +949,7 @@ impl CoolerController {
             desired_rgb: RgbTarget::Unset,
             suspending: false,
             overheat_override: false,
+            pump_stabilizer: PumpStabilizer::default(),
         }
     }
 
@@ -725,6 +1028,20 @@ impl CoolerController {
         temp_c: i32,
         force: bool,
     ) -> Result<(), CoolerError> {
+        self.apply_profile_temperature_at(profile, temp_c, force, Instant::now())
+    }
+
+    /// Evaluates water cooler fan & pump curves for `temp_c` at an explicit monotonic timestamp `now`.
+    ///
+    /// Uses [`PumpStabilizer`] to prevent rapid DC-voltage chatter across step boundaries while
+    /// preserving immediate application on initial tick, `force == true`, or `>= 85 °C` emergency ramp-up.
+    pub fn apply_profile_temperature_at(
+        &mut self,
+        profile: &ucc_core::FanProfile,
+        temp_c: i32,
+        force: bool,
+        now: Instant,
+    ) -> Result<(), CoolerError> {
         let sensor_invalid = !(1..=150).contains(&temp_c);
         let mut fan_changed = false;
         let mut pump_changed = false;
@@ -738,9 +1055,7 @@ impl CoolerController {
             };
 
             let next_pump = if !profile.table_pump.is_empty() {
-                PumpTarget::Voltage(from_core_pump_voltage(
-                    profile.get_pump_speed_for_temp(temp_c),
-                ))
+                PumpTarget::Voltage(self.pump_stabilizer.evaluate(profile, temp_c, force, now))
             } else {
                 self.auto_pump
             };
@@ -854,7 +1169,10 @@ impl CoolerController {
             return Err(CoolerError::OverheatProtectionActive);
         }
         match self.mode {
-            CoolerMode::Auto => self.auto_pump = PumpTarget::Voltage(voltage),
+            CoolerMode::Auto => {
+                self.auto_pump = PumpTarget::Voltage(voltage);
+                self.pump_stabilizer.sync_current(voltage);
+            }
             CoolerMode::Manual => self.manual_pump = PumpTarget::Voltage(voltage),
         }
         self.queue.enqueue(cmd)
@@ -977,7 +1295,10 @@ impl CoolerController {
             return Err(CoolerError::OverheatProtectionActive);
         }
         match self.mode {
-            CoolerMode::Auto => self.auto_pump = PumpTarget::Voltage(PumpVoltage::Off),
+            CoolerMode::Auto => {
+                self.auto_pump = PumpTarget::Voltage(PumpVoltage::Off);
+                self.pump_stabilizer.sync_current(PumpVoltage::Off);
+            }
             CoolerMode::Manual => self.manual_pump = PumpTarget::Voltage(PumpVoltage::Off),
         }
         self.queue.enqueue(CoolerCommand::TurnOffPump)
@@ -1009,6 +1330,7 @@ impl CoolerController {
     pub fn on_disconnected(&mut self) {
         self.state_machine.on_disconnected();
         self.queue.bump_generation();
+        self.pump_stabilizer.reset();
     }
 
     pub fn on_prepare_for_sleep(&mut self, suspending: bool) {
@@ -1016,6 +1338,7 @@ impl CoolerController {
         if suspending {
             self.queue.bump_generation();
             self.state_machine.on_disconnected();
+            self.pump_stabilizer.reset();
         }
     }
 
@@ -1131,5 +1454,240 @@ mod review_regression_tests {
         let mut ctrl2 = CoolerController::new();
         ctrl2.apply_profile_temperature(&profile, 0).unwrap();
         assert!(ctrl2.overheat_override);
+    }
+
+    fn sample_three_tier_profile() -> ucc_core::FanProfile {
+        ucc_core::FanProfile {
+            table_pump: vec![
+                ucc_core::PumpPoint::new(35, 1), // 7V
+                ucc_core::PumpPoint::new(50, 2), // 8V
+                ucc_core::PumpPoint::new(65, 3), // 11V
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn pump_stabilizer_prevents_boundary_chatter_at_49_50c() {
+        let mut ctrl = CoolerController::new();
+        let profile = sample_three_tier_profile();
+        let t0 = Instant::now();
+
+        // First reading initializes immediately to 7V.
+        ctrl.apply_profile_temperature_at(&profile, 49, false, t0)
+            .unwrap();
+        assert_eq!(
+            ctrl.desired_pump_target(),
+            PumpTarget::Voltage(PumpVoltage::V7)
+        );
+
+        // Oscillate 49 <-> 50 C every second for 30 seconds: must stay steady at 7V.
+        for sec in 1..=30 {
+            let temp = if sec % 2 == 1 { 50 } else { 49 };
+            ctrl.apply_profile_temperature_at(&profile, temp, false, t0 + Duration::from_secs(sec))
+                .unwrap();
+            assert_eq!(
+                ctrl.desired_pump_target(),
+                PumpTarget::Voltage(PumpVoltage::V7),
+                "unexpected chatter at sec={sec} temp={temp}"
+            );
+        }
+    }
+
+    #[test]
+    fn pump_stabilizer_rejects_short_spike_and_steps_up_after_3s_dwell() {
+        let mut ctrl = CoolerController::new();
+        let profile = sample_three_tier_profile();
+        let t0 = Instant::now();
+
+        ctrl.apply_profile_temperature_at(&profile, 48, false, t0)
+            .unwrap();
+        assert_eq!(
+            ctrl.desired_pump_target(),
+            PumpTarget::Voltage(PumpVoltage::V7)
+        );
+
+        // 2-second CPU boost spike to 56 C, then back to 48 C -> stays 7V.
+        ctrl.apply_profile_temperature_at(&profile, 56, false, t0 + Duration::from_secs(1))
+            .unwrap();
+        ctrl.apply_profile_temperature_at(&profile, 56, false, t0 + Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(
+            ctrl.desired_pump_target(),
+            PumpTarget::Voltage(PumpVoltage::V7)
+        );
+        ctrl.apply_profile_temperature_at(&profile, 48, false, t0 + Duration::from_secs(3))
+            .unwrap();
+        assert_eq!(
+            ctrl.desired_pump_target(),
+            PumpTarget::Voltage(PumpVoltage::V7)
+        );
+
+        // Sustained load at 58 C -> EWMA crosses 50 C and after 3s dwell steps to 8V.
+        let mut stepped_at = None;
+        for sec in 4..=12 {
+            ctrl.apply_profile_temperature_at(&profile, 58, false, t0 + Duration::from_secs(sec))
+                .unwrap();
+            if ctrl.desired_pump_target() == PumpTarget::Voltage(PumpVoltage::V8) {
+                stepped_at = Some(sec);
+                break;
+            }
+        }
+        assert!(
+            stepped_at.is_some_and(|s| s >= 7),
+            "expected step-up after >=3s sustained dwell, got {stepped_at:?}"
+        );
+    }
+
+    #[test]
+    fn pump_stabilizer_enforces_5c_hysteresis_and_15s_dwell_on_step_down() {
+        let mut ctrl = CoolerController::new();
+        let profile = sample_three_tier_profile();
+        let t0 = Instant::now();
+
+        // Start at 8V (55 C).
+        ctrl.apply_profile_temperature_at(&profile, 55, false, t0)
+            .unwrap();
+        assert_eq!(
+            ctrl.desired_pump_target(),
+            PumpTarget::Voltage(PumpVoltage::V8)
+        );
+
+        // Drop to 46 C (within 5 C hysteresis of 50 C threshold): must stay 8V even after 60s.
+        for sec in 1..=60 {
+            ctrl.apply_profile_temperature_at(&profile, 46, false, t0 + Duration::from_secs(sec))
+                .unwrap();
+            assert_eq!(
+                ctrl.desired_pump_target(),
+                PumpTarget::Voltage(PumpVoltage::V8)
+            );
+        }
+
+        // Now drop well below 45 C (35 C): must wait for EWMA < 45 C + 15s dwell before 8V -> 7V.
+        let mut dropped_at = None;
+        for sec in 61..=100 {
+            ctrl.apply_profile_temperature_at(&profile, 35, false, t0 + Duration::from_secs(sec))
+                .unwrap();
+            if ctrl.desired_pump_target() == PumpTarget::Voltage(PumpVoltage::V7) {
+                dropped_at = Some(sec);
+                break;
+            }
+        }
+        let sec = dropped_at.expect("pump should step down to 7V after hysteresis + 15s dwell");
+        assert!(
+            sec >= 76,
+            "step-down occurred too early at sec={sec} (expected >= 76)"
+        );
+    }
+
+    #[test]
+    fn pump_stabilizer_enforces_6c_hysteresis_and_45s_stop_dwell_for_off() {
+        let mut ctrl = CoolerController::new();
+        let profile = sample_three_tier_profile();
+        let t0 = Instant::now();
+
+        // Start at 7V (36 C).
+        ctrl.apply_profile_temperature_at(&profile, 36, false, t0)
+            .unwrap();
+        assert_eq!(
+            ctrl.desired_pump_target(),
+            PumpTarget::Voltage(PumpVoltage::V7)
+        );
+
+        // Cool to 30 C (within 6 C stop deadband of 35 C threshold): must stay 7V for 90s.
+        for sec in 1..=90 {
+            ctrl.apply_profile_temperature_at(&profile, 30, false, t0 + Duration::from_secs(sec))
+                .unwrap();
+            assert_eq!(
+                ctrl.desired_pump_target(),
+                PumpTarget::Voltage(PumpVoltage::V7)
+            );
+        }
+
+        // Cool to 22 C (well below 29 C): must hold 7V for >= 45s before stopping to Off.
+        let mut stopped_at = None;
+        for sec in 91..=160 {
+            ctrl.apply_profile_temperature_at(&profile, 22, false, t0 + Duration::from_secs(sec))
+                .unwrap();
+            if ctrl.desired_pump_target() == PumpTarget::Voltage(PumpVoltage::Off) {
+                stopped_at = Some(sec);
+                break;
+            }
+        }
+        let sec = stopped_at.expect("pump should stop to Off after 6 C hysteresis + 45s dwell");
+        assert!(
+            sec >= 136,
+            "pump stopped too early at sec={sec} (expected >= 136)"
+        );
+    }
+
+    #[test]
+    fn pump_stabilizer_multi_tier_drop_uses_quiet_7v_before_off() {
+        let mut ctrl = CoolerController::new();
+        let profile = sample_three_tier_profile();
+        let t0 = Instant::now();
+
+        // Start at 11V (70 C).
+        ctrl.apply_profile_temperature_at(&profile, 70, false, t0)
+            .unwrap();
+        assert_eq!(
+            ctrl.desired_pump_target(),
+            PumpTarget::Voltage(PumpVoltage::V11)
+        );
+
+        // Sudden drop to 20 C: should step down to quiet 7V first (not wait 45s at loud 11V),
+        // then later stop to Off after 45s at 7V.
+        let mut saw_v7_at = None;
+        let mut saw_off_at = None;
+        for sec in 1..=120 {
+            ctrl.apply_profile_temperature_at(&profile, 20, false, t0 + Duration::from_secs(sec))
+                .unwrap();
+            match ctrl.desired_pump_target() {
+                PumpTarget::Voltage(PumpVoltage::V7) if saw_v7_at.is_none() => {
+                    saw_v7_at = Some(sec);
+                }
+                PumpTarget::Voltage(PumpVoltage::Off) if saw_off_at.is_none() => {
+                    saw_off_at = Some(sec);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let v7_sec = saw_v7_at.expect("must pass through quiet 7V tier");
+        let off_sec = saw_off_at.expect("must eventually stop to Off");
+        assert!(
+            off_sec >= v7_sec + 45,
+            "expected >= 45s stop dwell at 7V before Off (v7={v7_sec}, off={off_sec})"
+        );
+    }
+
+    #[test]
+    fn pump_stabilizer_emergency_bypass_and_force_apply_immediately() {
+        let mut ctrl = CoolerController::new();
+        let profile = sample_three_tier_profile();
+        let t0 = Instant::now();
+
+        ctrl.apply_profile_temperature_at(&profile, 40, false, t0)
+            .unwrap();
+        assert_eq!(
+            ctrl.desired_pump_target(),
+            PumpTarget::Voltage(PumpVoltage::V7)
+        );
+
+        // Emergency 85 C bypasses EWMA and 3s dwell immediately -> 11V.
+        ctrl.apply_profile_temperature_at(&profile, 85, false, t0 + Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(
+            ctrl.desired_pump_target(),
+            PumpTarget::Voltage(PumpVoltage::V11)
+        );
+
+        // Explicit force=true (e.g. profile switch) applies immediately without waiting for dwell.
+        ctrl.apply_profile_temperature_at(&profile, 40, true, t0 + Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(
+            ctrl.desired_pump_target(),
+            PumpTarget::Voltage(PumpVoltage::V7)
+        );
     }
 }
