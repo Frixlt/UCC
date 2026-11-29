@@ -110,7 +110,7 @@ pub(crate) const fn is_valid_ec_write_addr(addr: u16) -> bool {
         0x07B9 | 0x07CC | 0x07D0 => true,
         // Battery-mode lightbar control & RGB registers (0x07E2..=0x07E5)
         0x07E2..=0x07E5 => true,
-        // RamFan 1.5 16-point curve tables + CUME/UFME flags
+        // RamFan 1.5 96-byte 16-point CPU/GPU curve tables + factory table handshake (0x0F5D..=0x0F5F)
         0x0F00..=0x0F5F => true,
         // Legacy Uniwill CPU/GPU fan duty registers
         0x1804 | 0x1809 => true,
@@ -126,19 +126,32 @@ pub(crate) const fn is_valid_ec_write_addr(addr: u16) -> bool {
 #[inline]
 pub(crate) const fn ec_write_mask(addr: u16) -> u8 {
     match addr {
+        // ONLY BIT(7) Custom mode + BIT(3) AC auto-boot; preserve bits 4..6 thermal protection.
+        0x0726 => 0x88,
         // ONLY BIT(6) CUME; strictly preserve BIT(7) PL4D and all other bits.
         0x0727 => 0x40,
+        // BIT(0) AP_EXIST, BIT(2) activation ACK, BIT(3) reactive kbd; preserve BIT(5) FAN_ABNORMAL.
+        0x0741 => 0x0D,
+        // ONLY BIT(2..0) cTGP/DB enable flags.
+        0x0743 => 0x07,
+        // ONLY BIT(4) Fn Lock.
+        0x074E => 0x10,
+        // BIT(6) touchpad toggle + BIT(5..4) battery mode; preserve BIT(3) & BIT(1) OVERBOOST_DYN_TEMP_OFF.
+        0x07A6 => 0x70,
+        // BIT(7..5) lid logo brightness + BIT(0) logo exists; preserve BIT(4..1).
+        0x07AB => 0xE1,
+        // Allow bits 6..0 (charge threshold); BIT(7) CHARGE_CTRL_REACHED is force-cleared to 0.
+        0x07B9 => 0x7F,
+        // ONLY BIT(7..5) (split tables / Whisper Mode / lid logo); BIT(4) fan safety disable is
+        // force-cleared to 0 and undocumented BIT(3..0) are preserved via atomic RMW.
+        0x07C5 => 0xE0,
         // ONLY BIT(2) fan-curve latch + BIT(1..0) whisper level;
         // strictly preserve BIT(6) X6AR power-button and BIT(3..4).
         0x07C6 => 0x07,
-        // Allow bits 7..5 and 3..0; BIT(4) (fan thermal safety disable) is force-cleared to 0.
-        0x07C5 => 0xEF,
-        // ONLY BIT(7) Custom mode + BIT(3) AC auto-boot; preserve bits 4..6 thermal protection.
-        0x0726 => 0x88,
-        // Allow bits 6..0 (charge threshold); BIT(7) CHARGE_CTRL_REACHED is force-cleared to 0.
-        0x07B9 => 0x7F,
-        // ONLY BIT(4) Fn Lock.
-        0x074E => 0x10,
+        // ONLY BIT(1) LC_CONNECTED; preserve EC-published RO BIT(4..2) OC power level.
+        0x07C7 => 0x02,
+        // ONLY BIT(7) USB-C power priority.
+        0x07CC => 0x80,
         _ if is_valid_ec_write_addr(addr) => 0xFF,
         _ => 0x00,
     }
@@ -357,12 +370,18 @@ mod tests {
     #[test]
     fn ec_write_rmw_masks() {
         // RMW-critical registers have strict bitmasks.
-        assert_eq!(ec_write_mask(0x0727), 0x40); // ONLY BIT(6) CUME; protects BIT(7) PL4D
-        assert_eq!(ec_write_mask(0x07C6), 0x07); // ONLY BIT(2..0); protects BIT(6) power button & BIT(3..4)
-        assert_eq!(ec_write_mask(0x07C5), 0xEF); // Forbids BIT(4) fan safety disable
         assert_eq!(ec_write_mask(0x0726), 0x88); // ONLY BIT(7) Custom + BIT(3) AC auto-boot
-        assert_eq!(ec_write_mask(0x07B9), 0x7F); // Bits 6..0 writable; BIT(7) force-cleared
+        assert_eq!(ec_write_mask(0x0727), 0x40); // ONLY BIT(6) CUME; protects BIT(7) PL4D
+        assert_eq!(ec_write_mask(0x0741), 0x0D); // BIT(0,2,3); protects BIT(5) FAN_ABNORMAL
+        assert_eq!(ec_write_mask(0x0743), 0x07); // ONLY BIT(2..0) cTGP/DB enable
         assert_eq!(ec_write_mask(0x074E), 0x10); // ONLY BIT(4) Fn Lock
+        assert_eq!(ec_write_mask(0x07A6), 0x70); // BIT(6) touchpad + BIT(5..4) battery mode; protects BIT(3) & BIT(1)
+        assert_eq!(ec_write_mask(0x07AB), 0xE1); // BIT(7..5) logo brightness + BIT(0) exists; protects BIT(4..1)
+        assert_eq!(ec_write_mask(0x07B9), 0x7F); // Bits 6..0 writable; BIT(7) force-cleared
+        assert_eq!(ec_write_mask(0x07C5), 0xE0); // ONLY BIT(7..5); BIT(4) force-cleared, BIT(3..0) preserved
+        assert_eq!(ec_write_mask(0x07C6), 0x07); // ONLY BIT(2..0); protects BIT(6) power button & BIT(3..4)
+        assert_eq!(ec_write_mask(0x07C7), 0x02); // ONLY BIT(1) LC_CONNECTED; protects RO BIT(4..2) OC level
+        assert_eq!(ec_write_mask(0x07CC), 0x80); // ONLY BIT(7) USB-C power priority
         assert_eq!(ec_write_clear_mask(0x07B9), 0x80); // Force-clear BIT(7) CHARGE_CTRL_REACHED
         assert_eq!(ec_write_clear_mask(0x07C5), 0x10); // Force-clear BIT(4) fan safety disable
         assert_eq!(ec_write_clear_mask(0x0727), 0x00); // Preserve BIT(7) PL4D
@@ -376,15 +395,15 @@ mod tests {
             ),
             80
         );
-        // Verify RMW math clears 0x07C5 BIT(4) even if cur already had BIT(4) set
+        // Verify RMW math clears 0x07C5 BIT(4), updates BIT(7..5), and preserves BIT(3..0)
         assert_eq!(
             apply_ec_rmw(
-                0x11,
+                0x15,
                 ec_write_mask(0x07C5),
                 ec_write_clear_mask(0x07C5),
-                0x13
+                0xB3
             ),
-            0x03
+            0xA5
         );
         // Verify RMW math preserves 0x0727 BIT(7) PL4D when toggling BIT(6) CUME
         assert_eq!(
@@ -396,11 +415,41 @@ mod tests {
             ),
             0xC0
         );
+        // Verify RMW math preserves 0x0741 BIT(5) FAN_ABNORMAL when writing AP_EXIST | ACK
+        assert_eq!(
+            apply_ec_rmw(
+                0x20,
+                ec_write_mask(0x0741),
+                ec_write_clear_mask(0x0741),
+                0x05
+            ),
+            0x25
+        );
+        // Verify RMW math preserves 0x07A6 BIT(3) & BIT(1) when changing battery mode
+        assert_eq!(
+            apply_ec_rmw(
+                0x0A,
+                ec_write_mask(0x07A6),
+                ec_write_clear_mask(0x07A6),
+                0x20
+            ),
+            0x2A
+        );
+        // Verify RMW math preserves 0x07C7 BIT(4..2) OC level when toggling BIT(1) LC_CONNECTED
+        assert_eq!(
+            apply_ec_rmw(
+                0x10,
+                ec_write_mask(0x07C7),
+                ec_write_clear_mask(0x07C7),
+                0x0E
+            ),
+            0x12
+        );
 
         // All other allowlisted registers receive full 0xFF write mask.
         for addr in [
-            0x0706, 0x0741, 0x0746, 0x0748, 0x0751, 0x0752, 0x0767, 0x0783, 0x0787, 0x07A6, 0x07C7,
-            0x07D0, 0x07E2, 0x07E3, 0x07E4, 0x07E5, 0x0F00, 0x0F5F, 0x1804, 0x1809,
+            0x0706, 0x0746, 0x0748, 0x0751, 0x0752, 0x0767, 0x0783, 0x0787, 0x07D0, 0x07E2, 0x07E3,
+            0x07E4, 0x07E5, 0x0F00, 0x0F5F, 0x1804, 0x1809,
         ] {
             assert_eq!(
                 ec_write_mask(addr),

@@ -15,7 +15,7 @@ ifeq ($(origin LLVM),undefined)
 endif
 
 PACKAGE_NAME    := uwcc-rs
-PACKAGE_VERSION := 0.0.1
+PACKAGE_VERSION := 1.0.0
 DKMS_SRC_DIR    := /usr/src/$(PACKAGE_NAME)-$(PACKAGE_VERSION)
 
 .PHONY: all modules clean install modules_install check-rust dkms-install dkms-remove
