@@ -34,13 +34,13 @@ public:
     form->addRow(m_apply);m_status=new QLabel("Loading charging settings…");m_status->setWordWrap(true);form->addRow(m_status);
     m_form=form;
     connect(m_apply,&QPushButton::clicked,this,[this]{apply();});
-    if(m_client) connect(m_client,&UccdClient::connectionStatusChanged,this,[this](bool connected){if(connected) reload();else {++m_generation;m_apply->setEnabled(false);setStatusText(QStringLiteral("Service unavailable"));}});
+    if(m_client) connect(m_client,&UccdClient::connectionStatusChanged,this,[this](bool connected){if(connected) reload();else {++m_generation;setControlsEnabled(false);setStatusText(QStringLiteral("Service unavailable"));}});
     reload();
   }
   void reload(const QString& statusOverride={}) {
     const auto generation=++m_generation;
+    setControlsEnabled(false);
     if(!m_client || !m_client->isConnected()) {
-      m_apply->setEnabled(false);
       setStatusText(statusOverride.isEmpty() ? QStringLiteral("Service unavailable") : statusOverride);
       return;
     }
@@ -50,7 +50,7 @@ public:
       QStringLiteral("GetChargeStartAvailableThresholds"),QStringLiteral("GetChargeEndAvailableThresholds"),
       QStringLiteral("GetChargeType"),QStringLiteral("GetChargeStartThreshold"),QStringLiteral("GetChargeEndThreshold")},
       [this,generation,statusOverride](const QVariantMap& data) {
-        if(generation!=m_generation) return;
+        if(generation!=m_generation || !m_client || !m_client->isConnected()) return;
         m_current=data;
         const auto populate=[](QComboBox* combo,const QVariant& json,const QString& current) {
           combo->clear();
@@ -78,18 +78,24 @@ public:
         if(custom && preset==QLatin1String("full") && start>=0 && end>=0) {m_limit->addItem(QStringLiteral("Current (%1–%2%)").arg(start).arg(end),QStringLiteral("current"));preset=QStringLiteral("current");}
         m_limit->setCurrentIndex(m_limit->findData(preset));
         const bool available=m_mode->count()>0 || m_priority->count()>0 || m_thresholds;
-        m_mode->setEnabled(!readOnlyPreview);m_priority->setEnabled(!readOnlyPreview);m_limit->setEnabled(!readOnlyPreview);
-        m_apply->setEnabled(available && !readOnlyPreview && m_client && m_client->isConnected());
+        setControlsEnabled(available);
         if(!statusOverride.isEmpty()) setStatusText(statusOverride);
         else setStatusText(available ? QStringLiteral("Global charging settings") : QStringLiteral("Charging controls are not supported by this device."));
       });
   }
 private:
+  void setControlsEnabled(bool enabled) {
+    const bool interactive=enabled && !readOnlyPreview && m_client && m_client->isConnected();
+    if(m_mode) m_mode->setEnabled(interactive);
+    if(m_priority) m_priority->setEnabled(interactive);
+    if(m_limit) m_limit->setEnabled(interactive);
+    if(m_apply) m_apply->setEnabled(interactive);
+  }
   void setStatusText(const QString& text) {
     if(m_status->text()!=text) m_status->setText(text);
   }
   void apply() {
-    if(readOnlyPreview || !m_apply->isEnabled() || !m_client) return;
+    if(readOnlyPreview || !m_apply->isEnabled() || !m_client || !m_client->isConnected()) return;
     struct PendingOp {
       std::function<void(std::function<void(bool, const QString&)>)> dispatch;
     };
@@ -162,7 +168,7 @@ private:
     chain->self=this;
     chain->ops=std::move(ops);
     chain->generation=gen;
-    m_apply->setEnabled(false);
+    setControlsEnabled(false);
     setStatusText(QStringLiteral("Saving charging settings…"));
     chain->runNext();
   }

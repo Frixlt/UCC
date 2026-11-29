@@ -69,7 +69,7 @@ fn valid_identifier(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '@' | '+' | '-'))
 }
 
-fn is_internal_panel(name: &str) -> bool {
+pub fn is_internal_panel(name: &str) -> bool {
     let has_prefix = |p: &str| {
         name.get(..p.len())
             .is_some_and(|head| head.eq_ignore_ascii_case(p))

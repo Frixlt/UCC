@@ -13,10 +13,22 @@ fn insert_opt<T: Into<Value>>(map: &mut Map<String, Value>, key: &str, val: Opti
 
 pub async fn run_status(client: &CliClient, json_mode: bool) -> Result<(), i32> {
     let (sys_info, power_state, active_profile, power_policy, cpu, gpu, igpu, hw, wc, ch) = tokio::join!(
-        client.get_system_info_json(),
+        async {
+            if json_mode {
+                None
+            } else {
+                client.get_system_info_json().await
+            }
+        },
         client.get_power_state(),
         client.get_active_profile_json(),
-        client.get_power_policy_json(),
+        async {
+            if json_mode {
+                client.get_power_policy_json().await
+            } else {
+                None
+            }
+        },
         client.get_cpu_metrics(),
         client.get_gpu_metrics(),
         client.get_igpu_metrics(),

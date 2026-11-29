@@ -12,8 +12,9 @@ use std::pin::Pin;
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::Command;
+use tokio::sync::watch;
 use tracing::warn;
-use ucc_session_agent::refresh_advisor::hyprland_configuration;
+use ucc_session_agent::refresh_advisor::{hyprland_configuration, is_internal_panel};
 use ucc_session_agent::{RefreshBackend, RefreshPlan};
 use zbus::export::futures_core::Stream;
 use zbus::zvariant::Value as ZValue;
@@ -114,31 +115,49 @@ pub fn escape_pango_markup(input: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+async fn wait_for_shutdown(shutdown_rx: Option<&watch::Receiver<bool>>) {
+    match shutdown_rx {
+        Some(rx) => {
+            let mut rx = rx.clone();
+            let _ = rx.wait_for(|&stop| stop).await;
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn send_notify(
     proxy: Option<&NotificationsProxy<'_>>,
+    shutdown_rx: Option<&watch::Receiver<bool>>,
     app_icon: &str,
     summary: &str,
     body: &str,
     actions: &[&str],
     expire_timeout: i32,
 ) -> Option<u32> {
+    if shutdown_rx.is_some_and(|rx| *rx.borrow()) {
+        return None;
+    }
     let proxy = proxy?;
     let escaped_body = escape_pango_markup(body);
-    match tokio::time::timeout(
-        Duration::from_secs(3),
-        proxy.notify(
-            "ucc-rusted",
-            0,
-            app_icon,
-            summary,
-            &escaped_body,
-            actions,
-            HashMap::new(),
-            expire_timeout,
-        ),
-    )
-    .await
-    {
+    let res = tokio::select! {
+        biased;
+        _ = wait_for_shutdown(shutdown_rx) => return None,
+        res = tokio::time::timeout(
+            Duration::from_secs(3),
+            proxy.notify(
+                "ucc-rusted",
+                0,
+                app_icon,
+                summary,
+                &escaped_body,
+                actions,
+                HashMap::new(),
+                expire_timeout,
+            ),
+        ) => res,
+    };
+    match res {
         Ok(Ok(id)) => Some(id),
         Ok(Err(err)) => {
             warn!("Failed to send org.freedesktop.Notifications.Notify: {err}");
@@ -151,12 +170,21 @@ pub async fn send_notify(
     }
 }
 
-pub async fn close_notify(proxy: Option<&NotificationsProxy<'_>>, id: u32) {
-    if id == 0 {
+pub async fn close_notify(
+    proxy: Option<&NotificationsProxy<'_>>,
+    shutdown_rx: Option<&watch::Receiver<bool>>,
+    id: u32,
+) {
+    if id == 0 || shutdown_rx.is_some_and(|rx| *rx.borrow()) {
         return;
     }
     if let Some(proxy) = proxy {
-        match tokio::time::timeout(Duration::from_secs(3), proxy.close_notification(id)).await {
+        let res = tokio::select! {
+            biased;
+            _ = wait_for_shutdown(shutdown_rx) => return,
+            res = tokio::time::timeout(Duration::from_secs(3), proxy.close_notification(id)) => res,
+        };
+        match res {
             Ok(Ok(())) => {}
             Ok(Err(err)) => {
                 warn!("Failed to close desktop notification {id}: {err}");
@@ -293,11 +321,7 @@ pub fn internal_monitors_from_config(cfg: Option<&Value>) -> Vec<String> {
                 continue;
             }
             if let Some(name) = out.get("name").and_then(|v| v.as_str()) {
-                let has_prefix = |p: &str| {
-                    name.get(..p.len())
-                        .is_some_and(|head| head.eq_ignore_ascii_case(p))
-                };
-                if has_prefix("edp") || has_prefix("lvds") || has_prefix("dsi") {
+                if is_internal_panel(name) {
                     monitors.push(name.to_string());
                 }
             }
@@ -306,16 +330,19 @@ pub fn internal_monitors_from_config(cfg: Option<&Value>) -> Vec<String> {
     monitors
 }
 
-pub fn parse_policy_source(policy_json: &str) -> String {
-    let Ok(val) = serde_json::from_str::<Value>(policy_json) else {
-        return "ac".to_string();
-    };
+pub fn parse_policy_source_value(val: &Value) -> &str {
     val.get("effective_source")
         .or_else(|| val.get("real_power_source"))
         .or_else(|| val.get("current_mode"))
         .and_then(|v| v.as_str())
         .unwrap_or("ac")
-        .to_string()
+}
+
+pub fn parse_policy_source(policy_json: &str) -> String {
+    let Ok(val) = serde_json::from_str::<Value>(policy_json) else {
+        return "ac".to_string();
+    };
+    parse_policy_source_value(&val).to_string()
 }
 
 pub fn parse_requested_hz(profile_json: &str) -> i32 {

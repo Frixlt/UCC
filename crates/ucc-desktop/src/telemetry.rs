@@ -76,9 +76,16 @@ impl SessionReader {
     }
 
     pub fn read_trimmed(path: &Path) -> String {
-        fs::read_to_string(path)
-            .map(|s| s.trim().to_string())
-            .unwrap_or_default()
+        let Ok(mut s) = fs::read_to_string(path) else {
+            return String::new();
+        };
+        let end = s.trim_end().len();
+        s.truncate(end);
+        let start = s.len() - s.trim_start().len();
+        if start > 0 {
+            s.drain(..start);
+        }
+        s
     }
 
     fn read_number(path: &Path) -> Option<f64> {
@@ -87,10 +94,8 @@ impl SessionReader {
         value.is_finite().then_some(value)
     }
 
-    /// Inspects `/proc/<pid>` ownership, state, start_time (field 19 after `')'`), and comm.
-    pub fn process_identity(&self, pid: i64) -> Option<ProcessIdentity> {
-        let euid = unsafe { nix::libc::geteuid() };
-        if euid == 0 || pid <= 1 || pid == std::process::id() as i64 {
+    fn process_start_time(&self, pid: i64, euid: u32, self_pid: i64) -> Option<u64> {
+        if euid == 0 || pid <= 1 || pid == self_pid {
             return None;
         }
         let dir = self.paths.proc.join(pid.to_string());
@@ -110,7 +115,16 @@ impl SessionReader {
         if start_time == 0 {
             return None;
         }
+        Some(start_time)
+    }
 
+    /// Inspects `/proc/<pid>` ownership, state, start_time (field 19 after `')'`), and comm.
+    pub fn process_identity(&self, pid: i64) -> Option<ProcessIdentity> {
+        let euid = unsafe { nix::libc::geteuid() };
+        let self_pid = i64::from(std::process::id());
+        let start_time = self.process_start_time(pid, euid, self_pid)?;
+
+        let dir = self.paths.proc.join(pid.to_string());
         let comm = Self::read_trimmed(&dir.join("comm"));
         let name = if comm.is_empty() {
             "unknown".to_string()
@@ -249,8 +263,11 @@ impl SessionReader {
                     .collect();
                 pids.sort_unstable();
 
+                let euid = unsafe { nix::libc::geteuid() };
+                let self_pid = i64::from(std::process::id());
                 for pid in pids {
-                    let Some(before) = self.process_identity(pid) else {
+                    let Some(before_start_time) = self.process_start_time(pid, euid, self_pid)
+                    else {
                         continue;
                     };
                     if !self.holds_nvidia_device(pid) {
@@ -259,7 +276,7 @@ impl SessionReader {
                     let Some(after) = self.process_identity(pid) else {
                         continue;
                     };
-                    if before.start_time != after.start_time {
+                    if before_start_time != after.start_time {
                         continue;
                     }
                     if processes.len() >= MAX_SAMPLED_PROCESSES {

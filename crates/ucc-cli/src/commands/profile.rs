@@ -78,7 +78,13 @@ pub async fn run_profile(
     match action {
         ProfileAction::List => {
             let (assignments, defaults_res, customs_res, all_res, active) = tokio::join!(
-                client.load_local_assignments(),
+                async {
+                    if json_mode {
+                        LocalAssignments::default()
+                    } else {
+                        client.load_local_assignments().await
+                    }
+                },
                 with_rpc_timeout(client.proxy().get_default_profiles_json()),
                 with_rpc_timeout(client.proxy().get_custom_profiles_json()),
                 with_rpc_timeout(client.proxy().get_profiles_json()),
@@ -171,17 +177,14 @@ pub async fn run_profile(
                         }
                     }
                 };
-                let def_res = with_rpc_timeout(client.proxy().get_default_profiles_json()).await;
-                let mut found = find_in(def_res, "default profiles");
-                if found.is_none() {
-                    let cust_res =
-                        with_rpc_timeout(client.proxy().get_custom_profiles_json()).await;
-                    found = find_in(cust_res, "custom profiles");
-                }
-                if found.is_none() {
-                    let all_res = with_rpc_timeout(client.proxy().get_profiles_json()).await;
-                    found = find_in(all_res, "profiles");
-                }
+                let (def_res, cust_res, all_res) = tokio::join!(
+                    with_rpc_timeout(client.proxy().get_default_profiles_json()),
+                    with_rpc_timeout(client.proxy().get_custom_profiles_json()),
+                    with_rpc_timeout(client.proxy().get_profiles_json()),
+                );
+                let found = find_in(def_res, "default profiles")
+                    .or_else(|| find_in(cust_res, "custom profiles"))
+                    .or_else(|| find_in(all_res, "profiles"));
                 match found {
                     Some(p) => p,
                     None => {

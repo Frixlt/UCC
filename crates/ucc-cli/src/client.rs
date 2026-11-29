@@ -37,16 +37,6 @@ pub async fn with_write_rpc_timeout<T>(
     with_timeout(WRITE_RPC_TIMEOUT, fut).await
 }
 
-pub fn unwrap_write_rpc(res: zbus::Result<bool>) -> bool {
-    match res {
-        Ok(val) => val,
-        Err(err) => {
-            eprintln!("Error: D-Bus call failed: {err}");
-            false
-        }
-    }
-}
-
 /// Complete a write D-Bus RPC, formatting both boolean rejections and transport errors.
 pub fn finish_write_rpc(res: zbus::Result<bool>, json_mode: bool) -> Result<(), i32> {
     match res {
@@ -397,7 +387,8 @@ impl CliClient {
                     json_mode,
                     2,
                 )
-            })?;
+            })?
+            .cache_properties(zbus::proxy::CacheProperties::No);
         let proxy = match tokio::time::timeout(connect_timeout, proxy_builder.build()).await {
             Ok(Ok(proxy)) => proxy,
             Ok(Err(err)) => return Err(connect_err(&err)),

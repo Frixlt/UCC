@@ -46,12 +46,17 @@
 #include <QVector>
 #include <QPaintEvent>
 #include <QResizeEvent>
+#include <array>
+#include <limits>
 #include <map>
+#include <string_view>
 #include <vector>
 #include <functional>
 
 namespace ucc
 {
+
+inline constexpr int METRIC_COUNT = 10;
 
 class UccdClient;
 
@@ -204,9 +209,6 @@ private:
   /** Normalise a metric group value to [0, 100] for unified chart display. */
   double metricToNormalisedScale( MetricGroup g );
 
-  /** Undo normalisation to restore real value (inverse operation). */
-  double metricFromNormalisedScale( double normalisedValue, MetricGroup g );
-
   /** Update the X-axis range to [now - window, now]. */
   void updateAxes();
   void syncFrameTimer();
@@ -216,6 +218,7 @@ private:
   struct SeriesInfo
   {
     QLineSeries    *series = nullptr;
+    QLineSeries    *uniSeries = nullptr;
     QCheckBox      *toggle = nullptr;
     QString         label;
     QColor          color;
@@ -225,8 +228,8 @@ private:
     bool            uniDirty = false;  ///< Pending unified shadow series replace()
   };
 
-  // One entry per metric key string (e.g. "cpuTemp")
-  std::map< std::string, SeriesInfo > m_seriesMap;
+  // Indexed directly by metric index 0..METRIC_COUNT-1
+  std::array< SeriesInfo, METRIC_COUNT > m_series;
 
   // Charts
   QChart *m_tempChart     = nullptr;
@@ -297,7 +300,9 @@ private:
   struct StickyMetricEntry
   {
     std::string metricKey;
-    double      rawValue;
+    double      rawValue = 0.0;
+    QString     groupLabel{};    ///< Cached per-group label
+    QString     unifiedLabel{};  ///< Cached unified row label
   };
 
   /// A grouped sticky mark at a single timestamp, shown as one label box + vertical line
@@ -305,6 +310,7 @@ private:
   {
     qint64                            timestamp  = 0;
     double                            clickDataY = 0.5; ///< Fractional Y within plot area (0=top,1=bottom)
+    QString                           timestampText{};  ///< Cached formatted "HH:mm:ss"
     std::vector< StickyMetricEntry >  entries;
 
     // Per-group chart: individual mark per metric (kept for per-group view)
@@ -330,19 +336,20 @@ private:
   void createUnifiedMarkGfx();
   void destroyUnifiedMarkGfx();
   QChart *chartForGroup( MetricGroup g ) const;
-  static int metricIndexForKey( const std::string &key );
+  static int metricIndexForKey( std::string_view key );
 
   // Unified crosshair
   struct CrosshairLabel
   {
     QGraphicsRectItem       *bg   = nullptr;
     QGraphicsSimpleTextItem *text = nullptr;
+    qint64                   lastTenths = std::numeric_limits< qint64 >::min();
   };
 
   QGraphicsLineItem *m_crosshairLine = nullptr;
   std::vector< CrosshairLabel > m_crosshairLabels;   ///< One per visible metric
-  bool m_crosshairVisible = false;
   QPointF m_lastCrosshairPos;   ///< Last known cursor pos in viewport coords
+  qint64 m_lastCrosshairSec = -1;
   bool m_cursorInPlot = false;  ///< Is cursor currently inside the unified plot?
   bool m_annotationsVisible = true; ///< Annotations (RMB toggle) currently shown?
 

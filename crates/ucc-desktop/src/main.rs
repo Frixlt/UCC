@@ -21,21 +21,27 @@ const ACTION_CHANNEL_CAPACITY: usize = 32;
 const MAX_FAN_CURVES_JSON: &str = r#"{"cpu":[{"temp":20,"speed":100},{"temp":100,"speed":100}],"gpu":[{"temp":20,"speed":100},{"temp":100,"speed":100}],"waterCoolerFan":[{"temp":20,"speed":100},{"temp":100,"speed":100}]}"#;
 
 fn rpc_timeout_duration() -> Duration {
-    if let Ok(raw) = std::env::var("UCC_DBUS_TIMEOUT_MS") {
-        if let Ok(ms) = raw.trim().parse::<u64>() {
-            return Duration::from_millis(ms.max(50));
+    static TIMEOUT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *TIMEOUT.get_or_init(|| {
+        if let Ok(raw) = std::env::var("UCC_DBUS_TIMEOUT_MS") {
+            if let Ok(ms) = raw.trim().parse::<u64>() {
+                return Duration::from_millis(ms.max(50));
+            }
         }
-    }
-    Duration::from_secs(3)
+        Duration::from_secs(3)
+    })
 }
 
 fn write_rpc_timeout_duration() -> Duration {
-    if let Ok(raw) = std::env::var("UCC_DBUS_WRITE_TIMEOUT_MS") {
-        if let Ok(ms) = raw.trim().parse::<u64>() {
-            return Duration::from_millis(ms.max(50));
+    static TIMEOUT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *TIMEOUT.get_or_init(|| {
+        if let Ok(raw) = std::env::var("UCC_DBUS_WRITE_TIMEOUT_MS") {
+            if let Ok(ms) = raw.trim().parse::<u64>() {
+                return Duration::from_millis(ms.max(50));
+            }
         }
-    }
-    Duration::from_secs(35)
+        Duration::from_secs(35)
+    })
 }
 
 fn install_shutdown_watch() -> (watch::Sender<bool>, watch::Receiver<bool>) {
@@ -122,19 +128,7 @@ fn next_wc_toggle_target(state: &DaemonSnapshot) -> bool {
 }
 
 fn is_running_as_root() -> bool {
-    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
-        for line in status.lines() {
-            if let Some(rest) = line.strip_prefix("Uid:") {
-                let mut fields = rest.split_whitespace();
-                let real = fields.next().and_then(|s| s.parse::<u32>().ok());
-                let effective = fields.next().and_then(|s| s.parse::<u32>().ok());
-                if real == Some(0) || effective == Some(0) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+    nix::unistd::getuid().is_root() || nix::unistd::geteuid().is_root()
 }
 
 #[derive(Debug, Default, Clone)]
@@ -522,7 +516,8 @@ async fn main() {
         "ucc-desktop-tray registered StatusNotifierItem (preview={preview}, connected={connected})"
     );
 
-    let mut refresh = tokio::time::interval(Duration::from_secs(5));
+    let period = Duration::from_secs(5);
+    let mut refresh = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     refresh.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut fan_auto = true;
     let mut write_tasks: JoinSet<WriteRpcOutcome> = JoinSet::new();

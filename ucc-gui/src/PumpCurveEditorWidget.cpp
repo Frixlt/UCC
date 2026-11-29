@@ -1,5 +1,6 @@
 #include "PumpCurveEditorWidget.hpp"
 #include <QPainter>
+#include <QPolygonF>
 #include <QPalette>
 #include <QMouseEvent>
 #include <QResizeEvent>
@@ -19,7 +20,6 @@ PumpCurveEditorWidget::PumpCurveEditorWidget(QWidget *parent)
         {55.0, 2},  // at 55 degC: pump goes to level 2 (V8)
         {70.0, 3},  // at 70 degC: pump goes to level 3 (V11)
     };
-    setMouseTracking(true);
     setMinimumSize(160, 140);
     setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
 }
@@ -72,6 +72,7 @@ void PumpCurveEditorWidget::resetInteraction() {
 }
 
 void PumpCurveEditorWidget::setEditable(bool editable) {
+    if (m_editable == editable) return;
     resetInteraction();
     m_editable = editable;
     update();
@@ -182,7 +183,8 @@ void PumpCurveEditorWidget::ensureGridCache(const QRectF &plotRect,
     const int left = 80, right = 20, top = 28;
     const QSize pixelSize(qMax(1, qRound(logicalSize.width() * dpr)),
                           qMax(1, qRound(logicalSize.height() * dpr)));
-    m_gridCache = QPixmap(pixelSize);
+    if (m_gridCache.size() != pixelSize)
+        m_gridCache = QPixmap(pixelSize);
     m_gridCache.setDevicePixelRatio(dpr);
     m_gridCache.fill(bgColor);
 
@@ -308,34 +310,35 @@ void PumpCurveEditorWidget::paintEvent(QPaintEvent*) {
 
     // Draw step curve: Off from left edge to first point, then steps
     if (!m_points.isEmpty()) {
+        QPolygonF projected;
+        projected.reserve(m_points.size());
+        for (const Point &pt : m_points)
+            projected.append(toWidget(pt));
+
         p.setPen(QPen(curveColor, 3));
         p.setFont(tickFont);
 
-        // Baseline: Off level from left edge to first threshold
-        double offY = plotRect.top() + plotRect.height();  // level 0 = bottom
-        QPointF firstWidgetPt = toWidget(m_points[0]);
-        p.drawLine(QPointF(plotRect.left(), offY), QPointF(firstWidgetPt.x(), offY));
-
-        // Vertical rise to first point level
-        p.drawLine(QPointF(firstWidgetPt.x(), offY), firstWidgetPt);
-
-        // Step-wise between thresholds
-        for (int i = 0; i < m_points.size() - 1; ++i) {
-            QPointF cur = toWidget(m_points[i]);
-            QPointF next = toWidget(m_points[i + 1]);
-            // Horizontal at current level to next threshold's x
-            p.drawLine(cur, QPointF(next.x(), cur.y()));
-            // Vertical rise to next level
-            p.drawLine(QPointF(next.x(), cur.y()), next);
+        // Baseline: Off level from left edge to first threshold, then step-wise to right edge
+        const double offY = plotRect.top() + plotRect.height();  // level 0 = bottom
+        QPolygonF stepPoly;
+        stepPoly.reserve(projected.size() * 2 + 2);
+        stepPoly.append(QPointF(plotRect.left(), offY));
+        stepPoly.append(QPointF(projected.first().x(), offY));
+        stepPoly.append(projected.first());
+        for (qsizetype i = 0; i < projected.size() - 1; ++i) {
+            const QPointF &cur = projected[i];
+            const QPointF &next = projected[i + 1];
+            stepPoly.append(QPointF(next.x(), cur.y()));
+            stepPoly.append(next);
         }
-
-        // Horizontal from last point to right edge at last level
-        QPointF lastWidgetPt = toWidget(m_points.back());
-        p.drawLine(lastWidgetPt, QPointF(plotRect.right(), lastWidgetPt.y()));
+        stepPoly.append(QPointF(plotRect.right(), projected.last().y()));
+        p.drawPolyline(stepPoly);
 
         // Draw points
-        for (int i = 0; i < m_points.size(); ++i) {
-            QRectF r = pointRect(m_points[i]);
+        const int pointCount = static_cast<int>(projected.size());
+        for (int i = 0; i < pointCount; ++i) {
+            const QPointF &wp = projected[i];
+            const QRectF r(wp.x() - 8.0, wp.y() - 8.0, 16.0, 16.0);
             if (m_editable) {
                 bool selected = m_selectedIndices.contains(i);
                 if (selected) {
@@ -353,7 +356,6 @@ void PumpCurveEditorWidget::paintEvent(QPaintEvent*) {
 
             // Draw temperature label next to the point without spilling into the Y axis margin
             p.setPen(labelColor);
-            QPointF wp = toWidget(m_points[i]);
             QString tempLabel = QString::number(qRound(m_points[i].temp)) + QChar(0x00B0);
             const bool placeRight = (wp.x() - plotRect.left()) < 48.0;
             QRectF tLabelRect = placeRight
@@ -490,6 +492,11 @@ void PumpCurveEditorWidget::dragTo(const QPointF& position) {
     double deltaX = position.x() - m_dragStartX;
     double deltaTemp = deltaX / plotW * 80.0;
 
+    QVector<double> previousTemps;
+    previousTemps.reserve(m_points.size());
+    for (const Point& pt : m_points)
+        previousTemps.append(pt.temp);
+
     for (int i = 0; i < m_points.size(); ++i)
         m_points[i].temp = m_dragStartTemps[i];
 
@@ -500,6 +507,16 @@ void PumpCurveEditorWidget::dragTo(const QPointF& position) {
     }
 
     enforceOrdering();
+
+    bool changed = false;
+    for (int i = 0; i < m_points.size(); ++i) {
+        if (m_points[i].temp != previousTemps[i]) {
+            changed = true;
+            break;
+        }
+    }
+    if (!changed) return;
+
     update();
     emit pointsChanged(m_points);
 }

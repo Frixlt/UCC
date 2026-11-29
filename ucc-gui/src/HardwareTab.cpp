@@ -169,6 +169,8 @@ void HardwareTab::handleDaemonDisconnected()
 
 void HardwareTab::refreshCapabilities()
 {
+  if ( !m_daemonConnected )
+    return;
   const auto gen = ++m_capsGeneration;
   readUccdBatch( this,
     { QStringLiteral( "WebcamSWAvailable" ),
@@ -237,7 +239,7 @@ void HardwareTab::clearControlError()
 
 void HardwareTab::onDisplayBrightnessSliderChanged( int value )
 {
-  if ( m_updatingFromMonitor || readOnlyPreview )
+  if ( m_updatingFromMonitor || readOnlyPreview || !m_daemonConnected )
     return;
 
   if ( m_displayBrightnessValueLabel )
@@ -256,7 +258,7 @@ void HardwareTab::onDisplayBrightnessSliderChanged( int value )
 
 void HardwareTab::onWebcamToggled( bool checked )
 {
-  if ( m_updatingFromMonitor || readOnlyPreview )
+  if ( m_updatingFromMonitor || readOnlyPreview || !m_daemonConnected )
     return;
 
   if ( m_systemMonitor )
@@ -268,7 +270,7 @@ void HardwareTab::onWebcamToggled( bool checked )
 
 void HardwareTab::onFnLockToggled( bool checked )
 {
-  if ( m_updatingFromMonitor || readOnlyPreview )
+  if ( m_updatingFromMonitor || readOnlyPreview || !m_daemonConnected )
     return;
 
   if ( m_systemMonitor )

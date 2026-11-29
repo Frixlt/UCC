@@ -379,9 +379,9 @@ void LogoTab::reload() {
         setStatusText(QStringLiteral("Lid logo controls require the updated UCC daemon."));
         return;
       }
-      m_settings=doc.object();
-      if(m_settings[QStringLiteral("lid_logo")].isObject()) {
-        const auto logo=m_settings[QStringLiteral("lid_logo")].toObject();
+      const QJsonObject root=doc.object();
+      if(root[QStringLiteral("lid_logo")].isObject()) {
+        const auto logo=root[QStringLiteral("lid_logo")].toObject();
         m_enabled->setChecked(logo[QStringLiteral("enabled")].toBool(false));
         m_brightness->setValue(qBound(0,logo[QStringLiteral("brightness")].toInt(255),255));
         const auto rgb=logo[QStringLiteral("color")].toArray();
@@ -429,9 +429,8 @@ void LogoTab::save() {
     auto merged=latestDoc.object();
     merged[QStringLiteral("lid_logo")]=logo;
     const auto payload=QJsonDocument(merged).toJson(QJsonDocument::Compact).toStdString();
-    m_client->setLightbarSettingsJSONAsync(payload,this,[this,gen,merged](bool ok,const QString &errMsg) {
+    m_client->setLightbarSettingsJSONAsync(payload,this,[this,gen](bool ok,const QString &errMsg) {
       if(gen!=m_generation) return;
-      if(ok) m_settings=merged;
       readUccdAsync(this,QStringLiteral("GetLightbarStatusJSON"),{},[this,gen,ok,errMsg](std::optional<QVariant> val) {
         if(gen!=m_generation) return;
         m_saving=false;
@@ -454,15 +453,6 @@ void LogoTab::save() {
         }
       });
     });
-  });
-}
-
-void LogoTab::showStatus() {
-  const auto gen=m_generation;
-  readUccdAsync(this,QStringLiteral("GetLightbarStatusJSON"),{},[this,gen](std::optional<QVariant> val) {
-    if(gen!=m_generation) return;
-    const auto status=val ? QJsonDocument::fromJson(val->toString().toUtf8()).object() : QJsonObject();
-    applyStatusObject(status);
   });
 }
 }

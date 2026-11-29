@@ -32,7 +32,6 @@
 #include <QVector>
 #include <QThread>
 #include <vector>
-#include <map>
 
 namespace ucc
 {
@@ -44,7 +43,6 @@ struct KeyboardKey
 {
   int zoneId = -1;
   QString label;
-  QRect geometry;  // Position and size in the layout
   QColor color = Qt::white;
   int brightness = 255;
 };
@@ -60,11 +58,6 @@ public:
   explicit KeyboardVisualizerWidget( int zones, int maxBrightness = 255, QWidget *parent = nullptr,
                                      bool calibratedLayout = false, const QJsonArray &ledIds = {} );
   ~KeyboardVisualizerWidget() override;
-
-  /**
-   * @brief Load current keyboard backlight states from daemon
-   */
-  void loadCurrentStates( const std::string &statesJSON );
 
   /**
    * @brief Update the colors of keys from JSON state array
@@ -85,11 +78,6 @@ public:
    * @brief Set global color for all keys
    */
   void setGlobalColor( const QColor &color );
-
-  /**
-   * @brief Record a zone-to-key mapping
-   */
-  void recordZoneMapping( int zoneId, const QString &keyName );
 
   /**
    * @brief Get the key label for a zone ID
@@ -121,7 +109,6 @@ private:
   void selectButton( QPushButton *button, bool toggle );
   void showSelectionColorDialog();
   void setupKeyboardLayout();
-  void loadZoneMappings( const QString &layout );
   void createKeyButton( int zoneId, const QString &label, int row, int col, int width = 1, int height = 1 );
   QColor applyBrightness( const QColor &color, int brightness ) const;
   void updateKeyAppearance( QPushButton *button, const QColor &color, int brightness );

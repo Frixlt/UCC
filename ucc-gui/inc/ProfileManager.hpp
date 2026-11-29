@@ -18,12 +18,14 @@
 #include <QObject>
 #include <QString>
 #include <QStringList>
+#include <QHash>
 #include <QJsonDocument>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <memory>
 #include <map>
 #include <functional>
+#include <optional>
 #include "UccdClient.hpp"
 
 namespace ucc
@@ -43,9 +45,7 @@ public:
   explicit ProfileManager( UccdClient *client = nullptr, QObject *parent = nullptr );
   ~ProfileManager() override = default;
 
-  // Name lists for display (parallel to ID lists)
-  QStringList defaultProfiles() const { return m_defaultProfiles; }
-  QStringList customProfiles() const { return m_customProfiles; }
+  // Name list for display (parallel to ID list)
   QStringList allProfiles() const { return m_allProfiles; }
 
   // Active profile
@@ -53,10 +53,10 @@ public:
   QString activeProfileName() const;
   QString activeKeyboardProfileId() const { return m_activeKeyboardProfileId; }
   QString activeFanProfileId() const { return m_activeFanProfileId; }
-  QString powerState() const { return m_powerState; }
   int activeProfileIndex() const { return m_activeProfileIndex; }
   bool isConnected() const { return m_connected; }
   UccdClient* getClient() const { return m_client; }
+  QString keyboardLayout() const { return m_keyboardLayout; }
 
   // Data accessors for combos (id + name)
   const QJsonArray& defaultProfilesData() const { return m_defaultProfilesData; }
@@ -68,9 +68,9 @@ public:
   const QJsonArray& customKeyboardProfilesData() const { return m_customKeyboardProfilesData; }
 
   const QJsonObject &stateMap() const { return m_stateMap; }
+  std::optional< QJsonObject > profileObjectById( const QString &profileId ) const;
 
   void saveProfileAsync( const QString &profileJSON, QObject *context, std::function< void( bool, const QString & ) > callback );
-  void createProfileFromDefaultAsync( const QString &name, QObject *context, std::function< void( const QString &, const QString & ) > callback );
   void deleteProfileAsync( const QString &profileId, QObject *context, std::function< void( bool, const QString & ) > callback );
   void setKeyboardProfileAsync( const QString &keyboardProfileId, const QString &name, const QString &json, QObject *context, std::function< void( bool, const QString & ) > callback );
   void deleteKeyboardProfileAsync( const QString &keyboardProfileId, QObject *context, std::function< void( bool, const QString & ) > callback );
@@ -81,51 +81,32 @@ public:
   void setBatchStateMapAsync( const std::map< QString, QString > &entries, QObject *context, std::function< void( bool, const QString & ) > callback );
 
 public slots:
-  void refresh();
+  void refresh( bool reloadSettings = true );
   void setActiveProfile( const QString &profileId );
-  void setActiveProfileByIndex( int index );
   bool saveProfile( const QString &profileJSON );
   void deleteProfile( const QString &profileId );
-  QString getProfileDetails( const QString &profileId );
-  QString createProfileFromDefault( const QString &name );
   std::vector< int > getHardwarePowerLimits();
   bool isCustomProfile( const QString &profileId ) const;
 
   // ID-based lookups
   QString profileNameById( const QString &profileId ) const;
-  QString profileIdByName( const QString &profileName ) const;
 
   // Fan profiles (by ID)
   QString getFanProfile( const QString &fanProfileId );
-  bool setFanProfile( const QString &fanProfileId, const QString &name, const QString &json );
-  QStringList customFanProfiles() const { return m_customFanProfiles; }
-  bool deleteFanProfile( const QString &fanProfileId );
-  bool renameFanProfile( const QString &fanProfileId, const QString &newName );
 
   // Keyboard profiles (by ID)
   QString getKeyboardProfile( const QString &keyboardProfileId );
-  bool setKeyboardProfile( const QString &keyboardProfileId, const QString &name, const QString &json );
   QStringList customKeyboardProfiles() const { return m_customKeyboardProfiles; }
-  bool deleteKeyboardProfile( const QString &keyboardProfileId );
-  bool renameKeyboardProfile( const QString &keyboardProfileId, const QString &newName );
 
-  QString getSettingsJSON();
-  bool setStateMap( const QString &state, const QString &profileId );
-  bool setBatchStateMap( const std::map< QString, QString > &entries );
   QString resolveStateMapToProfileId( const QString &state );
 
 signals:
-  void defaultProfilesChanged();
-  void customProfilesChanged();
   void allProfilesChanged();
   void activeProfileChanged();
   void activeKeyboardProfileChanged( const QString &keyboardProfileId );
   void activeFanProfileChanged( const QString &fanProfileId );
-  void powerStateChanged();
   void activeProfileIndexChanged();
-  void connectedChanged();
   void customKeyboardProfilesChanged();
-  void customFanProfilesChanged();
   void error( const QString &message );
 
 private:
@@ -147,20 +128,18 @@ private:
   std::unique_ptr< UccdClient > m_ownedClient;
   UccdClient *m_client = nullptr;
 
-  // Profile names (for display) and parallel ID lists
-  QStringList m_defaultProfiles;
-  QStringList m_customProfiles;
+  // Profile names (for display) and parallel ID list
   QStringList m_allProfiles;
   QStringList m_allProfileIds;      ///< parallel to m_allProfiles
 
   // Sub-profile names (for display)
-  QStringList m_customFanProfiles;
   QStringList m_customKeyboardProfiles;
 
   QString m_activeProfileId;
   QString m_activeKeyboardProfileId;
   QString m_activeFanProfileId;
   QString m_powerState;
+  QString m_keyboardLayout;
   int m_activeProfileIndex = -1;
   bool m_connected = false;
   std::vector< int > m_hardwarePowerLimits;
@@ -168,6 +147,7 @@ private:
   QJsonArray m_defaultProfilesData;
   QJsonArray m_customProfilesData;
   QJsonArray m_builtinFanProfilesData;   ///< [{id, name}, ...] from daemon
+  QHash< QString, QString > m_builtinFanProfileCache;
   QJsonArray m_customFanProfilesData;    ///< [{id, name, json}, ...] local
   QJsonArray m_customKeyboardProfilesData;
   QJsonObject m_stateMap;

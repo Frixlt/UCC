@@ -219,24 +219,36 @@ bool isDark() {
   return currentMode==Mode::Dark || (currentMode==Mode::Auto && systemDark);
 #endif
 }
-Colors colors() {
-  if(isDark()) return {QColor("#191C23"),QColor("#242831"),QColor("#2D323D"),QColor("#F1F3F7"),QColor("#B0BACB"),QColor("#424B5C"),QColor("#75BAFF"),QColor("#191C23"),QColor("#333A47"),QColor("#283E59"),QColor("#252A34"),QColor("#8792A4"),QColor("#78D99B"),QColor("#F2C66D")};
-  return {QColor("#F7F8FC"),QColor("#FFFFFF"),QColor("#F4F6FA"),QColor("#20232B"),QColor("#687487"),QColor("#E1E5ED"),QColor("#0067C0"),QColor("#FFFFFF"),QColor("#F2F5FA"),QColor("#DEE9FB"),QColor("#F5F6F8"),QColor("#9299A6"),QColor("#16813D"),QColor("#8D6000")};
+namespace {
+const Colors &colorsFor(bool dark) {
+  static const Colors kDark = {QColor("#191C23"),QColor("#242831"),QColor("#2D323D"),QColor("#F1F3F7"),QColor("#B0BACB"),QColor("#424B5C"),QColor("#75BAFF"),QColor("#191C23"),QColor("#333A47"),QColor("#283E59"),QColor("#252A34"),QColor("#8792A4"),QColor("#78D99B"),QColor("#F2C66D")};
+  static const Colors kLight = {QColor("#F7F8FC"),QColor("#FFFFFF"),QColor("#F4F6FA"),QColor("#20232B"),QColor("#687487"),QColor("#E1E5ED"),QColor("#0067C0"),QColor("#FFFFFF"),QColor("#F2F5FA"),QColor("#DEE9FB"),QColor("#F5F6F8"),QColor("#9299A6"),QColor("#16813D"),QColor("#8D6000")};
+  return dark ? kDark : kLight;
+}
+}
+const Colors &colors() {
+  return colorsFor(isDark());
 }
 QString modeLabel() {
   switch(currentMode){case Mode::Light:return QStringLiteral("Light");case Mode::Dark:return QStringLiteral("Dark");case Mode::Auto:return QStringLiteral("Auto");}
   return {};
 }
 void setMode(Mode value,bool persist) {
+  const bool modeChanged=(currentMode!=value);
+  const bool wasDark=isDark();
   currentMode=value;
   if(persist && !readOnlyPreview) QSettings("UniwillControlCenter","appearance").setValue("themeMode",static_cast<int>(value));
-  if(qApp) applyPalette(*qApp);
-  if(auto *ev=events()) emit ev->changed();
+  if(qApp && isDark()!=wasDark) applyPalette(*qApp);
+  if(modeChanged) {
+    if(auto *ev=events()) emit ev->changed();
+  }
 }
 #if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
 void updateSystemScheme(Qt::ColorScheme value) {
+  if(systemScheme==value) return;
+  const bool wasDark=isDark();
   systemScheme=value;
-  if(currentMode==Mode::Auto){
+  if(currentMode==Mode::Auto && isDark()!=wasDark){
     if(qApp) applyPalette(*qApp);
     if(auto *ev=events()) emit ev->changed();
   }
@@ -264,27 +276,31 @@ void apply(QApplication &app) {
 }
 namespace {
 void applyPalette(QApplication &app) {
-  const auto c=colors();
-  QPalette palette;
-  for(auto group:{QPalette::Active,QPalette::Inactive,QPalette::Disabled}) {
-    const bool disabled=group==QPalette::Disabled;
-    for(auto role:{QPalette::WindowText,QPalette::Text,QPalette::ButtonText,QPalette::ToolTipText}) palette.setColor(group,role,disabled ? c.disabledText : c.text);
-    palette.setColor(group,QPalette::Window,c.canvas);
-    palette.setColor(group,QPalette::Base,c.surface);
-    palette.setColor(group,QPalette::AlternateBase,c.inset);
-    palette.setColor(group,QPalette::Button,disabled ? c.disabled : c.surface);
-    palette.setColor(group,QPalette::ToolTipBase,c.inset);
-    palette.setColor(group,QPalette::Highlight,c.accent);
-    palette.setColor(group,QPalette::HighlightedText,c.onAccent);
-    palette.setColor(group,QPalette::Link,c.accent);
-    palette.setColor(group,QPalette::Mid,c.border);
-    palette.setColor(group,QPalette::Light,c.border.lighter(120));
-    palette.setColor(group,QPalette::Dark,c.border.darker(120));
-    palette.setColor(group,QPalette::BrightText,c.onAccent);
-    palette.setColor(group,QPalette::PlaceholderText,c.secondary);
-  }
-  app.setPalette(palette);
-  QString sheet=R"QSS(
+  auto buildPalette=[](bool dark) {
+    const auto &c=colorsFor(dark);
+    QPalette palette;
+    for(auto group:{QPalette::Active,QPalette::Inactive,QPalette::Disabled}) {
+      const bool disabled=group==QPalette::Disabled;
+      for(auto role:{QPalette::WindowText,QPalette::Text,QPalette::ButtonText,QPalette::ToolTipText}) palette.setColor(group,role,disabled ? c.disabledText : c.text);
+      palette.setColor(group,QPalette::Window,c.canvas);
+      palette.setColor(group,QPalette::Base,c.surface);
+      palette.setColor(group,QPalette::AlternateBase,c.inset);
+      palette.setColor(group,QPalette::Button,disabled ? c.disabled : c.surface);
+      palette.setColor(group,QPalette::ToolTipBase,c.inset);
+      palette.setColor(group,QPalette::Highlight,c.accent);
+      palette.setColor(group,QPalette::HighlightedText,c.onAccent);
+      palette.setColor(group,QPalette::Link,c.accent);
+      palette.setColor(group,QPalette::Mid,c.border);
+      palette.setColor(group,QPalette::Light,c.border.lighter(120));
+      palette.setColor(group,QPalette::Dark,c.border.darker(120));
+      palette.setColor(group,QPalette::BrightText,c.onAccent);
+      palette.setColor(group,QPalette::PlaceholderText,c.secondary);
+    }
+    return palette;
+  };
+  auto buildSheet=[](bool dark) {
+    const auto &c=colorsFor(dark);
+    QString sheet=R"QSS(
 QWidget { color: @text; }
 QMainWindow { background: transparent; }
 QWidget#contentPane, QTabWidget#pages, QTabWidget#pages::pane { background: @canvas; border: none; }
@@ -401,12 +417,20 @@ QCheckBox::indicator:checked { background: @accent; border-color: @accent; image
 QCheckBox::indicator:disabled { background: @disabled; border-color: @border; }
 QCheckBox::indicator:checked:disabled { background: @disabledText; }
 )QSS";
-  const QHash<QString,QColor> tokens={{"@canvas",c.canvas},{"@surface",c.surface},{"@inset",c.inset},{"@text",c.text},{"@secondary",c.secondary},{"@border",c.border},{"@accent",c.accent},{"@onAccent",c.onAccent},{"@hover",c.hover},{"@selected",c.selected},{"@disabled",c.disabled},{"@disabledText",c.disabledText},{"@success",c.success},{"@warning",c.warning},{"@controlBorder",isDark() ? QColor("#586477") : QColor("#CDD3DF")},{"@controlHoverBorder",isDark() ? QColor("#798AA4") : QColor("#ABB7CA")},{"@accentHover",isDark() ? QColor("#8EC7FF") : QColor("#005BAA")},{"@scrollbar",isDark() ? QColor("#59667B") : QColor("#C2C8D3")},{"@segTrack",isDark() ? c.surface : QColor("#EAEFF7")},{"@segActiveBg",isDark() ? c.selected : QColor("#FFFFFF")},{"@segActiveBorder",isDark() ? QColor("#3B5B82") : QColor("#CDD5E1")},{"@dangerBg",isDark() ? QColor("#511F26") : QColor("#FDE7E9")},{"@dangerText",isDark() ? QColor("#FFF0F0") : QColor("#6E131B")},{"@dangerBorder",isDark() ? QColor("#EF5B66") : QColor("#D13438")}};
-  // Replace long names first so @accent does not consume @accentHover.
-  auto keys=tokens.keys();std::sort(keys.begin(),keys.end(),[](const auto &a,const auto &b){return a.size()>b.size();});
-  for(const auto &key:keys) sheet.replace(key,tokens.value(key).name());
-  sheet.replace("@theme",isDark() ? "dark" : "light");
-  app.setStyleSheet(sheet);
+    const QHash<QString,QColor> tokens={{"@canvas",c.canvas},{"@surface",c.surface},{"@inset",c.inset},{"@text",c.text},{"@secondary",c.secondary},{"@border",c.border},{"@accent",c.accent},{"@onAccent",c.onAccent},{"@hover",c.hover},{"@selected",c.selected},{"@disabled",c.disabled},{"@disabledText",c.disabledText},{"@success",c.success},{"@warning",c.warning},{"@controlBorder",dark ? QColor("#586477") : QColor("#CDD3DF")},{"@controlHoverBorder",dark ? QColor("#798AA4") : QColor("#ABB7CA")},{"@accentHover",dark ? QColor("#8EC7FF") : QColor("#005BAA")},{"@scrollbar",dark ? QColor("#59667B") : QColor("#C2C8D3")},{"@segTrack",dark ? c.surface : QColor("#EAEFF7")},{"@segActiveBg",dark ? c.selected : QColor("#FFFFFF")},{"@segActiveBorder",dark ? QColor("#3B5B82") : QColor("#CDD5E1")},{"@dangerBg",dark ? QColor("#511F26") : QColor("#FDE7E9")},{"@dangerText",dark ? QColor("#FFF0F0") : QColor("#6E131B")},{"@dangerBorder",dark ? QColor("#EF5B66") : QColor("#D13438")}};
+    // Replace long names first so @accent does not consume @accentHover.
+    auto keys=tokens.keys();std::sort(keys.begin(),keys.end(),[](const auto &a,const auto &b){return a.size()>b.size();});
+    for(const auto &key:keys) sheet.replace(key,tokens.value(key).name());
+    sheet.replace("@theme",dark ? "dark" : "light");
+    return sheet;
+  };
+  static const QPalette darkPalette=buildPalette(true);
+  static const QPalette lightPalette=buildPalette(false);
+  static const QString darkSheet=buildSheet(true);
+  static const QString lightSheet=buildSheet(false);
+  const bool dark=isDark();
+  app.setPalette(dark ? darkPalette : lightPalette);
+  app.setStyleSheet(dark ? darkSheet : lightSheet);
 }
 }
 }

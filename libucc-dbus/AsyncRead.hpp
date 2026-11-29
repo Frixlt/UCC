@@ -25,8 +25,8 @@ inline void readUccdAsync(QObject *consumer, const QString &method, const QVaria
     if (ready) ready(std::nullopt);
     return;
   }
-  auto message = QDBusMessage::createMethodCall(kDbusServiceLatin1, kDbusPathLatin1,
-                                                kDbusInterfaceLatin1, method);
+  auto message = QDBusMessage::createMethodCall(dbusService(), dbusPath(),
+                                                dbusInterface(), method);
   if (!args.isEmpty())
     message.setArguments(args);
   message.setAutoStartService(false);

@@ -25,8 +25,6 @@
 #include <QLabel>
 #include <QSlider>
 #include <QCheckBox>
-#include <QRadioButton>
-#include <QButtonGroup>
 #include <QTabWidget>
 #include <QPushButton>
 #include <QTextEdit>
@@ -34,9 +32,6 @@
 #include <QListWidget>
 #include "CpuCoreSelectionWidget.hpp"
 #include <QLineEdit>
-#include <QInputDialog>
-#include <QColorDialog>
-#include <QStackedWidget>
 #include <QtWidgets/QTableWidget>
 #include <memory>
 #include "ProfileManager.hpp"
@@ -104,7 +99,7 @@ namespace ucc
 
     // Dashboard page slots
     void onTabChanged( int index );
-    void updateKeyboardAppearanceLabels();
+    void updateKeyboardAppearanceLabels( bool updateColor = true, const QJsonArray *states = nullptr );
     void onKeyboardBrightnessChanged( int value );
     void onKeyboardColorClicked();
     void onKeyboardVisualizerColorsChanged();
@@ -120,8 +115,10 @@ namespace ucc
   private:
     void setupUI();
     void setupProfilesPage();
-    void setupLightingPage();
-    void setupKeyboardBacklightPage( QTabWidget *targetTabs = nullptr );
+    void setupLightingPage( const QString &boardName = QString(), const QString &laptopModel = QString() );
+    void setupKeyboardBacklightPage( QTabWidget *targetTabs = nullptr,
+                                     const QString &boardName = QString(),
+                                     const QString &laptopModel = QString() );
     void refreshKeyboardLightingState();
     void connectKeyboardBacklightPageWidgets();
     void saveFanPoints();
@@ -130,7 +127,7 @@ namespace ucc
     void populateEppCombo();
 
     // Update fan profile combo from daemon and custom store
-    void reloadFanProfiles();
+    void reloadFanProfiles( bool notifyCurrent = true );
 
     // Slot: called when DBus connection status changes
     void onUccdConnectionChanged( bool connected );
@@ -306,8 +303,10 @@ namespace ucc
     int m_tccMaxC = 105;
     int m_gpuDefaultPowerLimit = 0;  // Default GPU power limit in watts, queried from daemon
     int m_gpuMaxPowerLimit = 0;      // Max GPU power limit in watts, queried from daemon
+    bool m_systemInfoLoaded = false;
     bool m_cpuFreqLimitsLoaded = false;
     bool m_lidDefaultsLoaded = false;
+    bool m_capabilitiesInFlight = false;
     bool m_cachedDefaultLidOffKbd = true;
     bool m_cachedDefaultLidOffWcLed = false;
     quint64 m_profileLoadGen = 0;

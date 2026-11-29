@@ -16,9 +16,7 @@
 #include "KeyboardVisualizerWidget.hpp"
 #include "FluentTheme.hpp"
 #include <QVBoxLayout>
-#include <QHBoxLayout>
 #include <QPushButton>
-#include <QCoreApplication>
 #include <QLabel>
 #include <QColorDialog>
 #include <QApplication>
@@ -26,10 +24,6 @@
 #include <QFocusEvent>
 #include <QHideEvent>
 #include <QMouseEvent>
-#include <QProcess>
-#include <QDBusInterface>
-#include <QDBusReply>
-#include <QDBusArgument>
 #include <QThread>
 #include <QVector>
 #include <algorithm>
@@ -70,11 +64,15 @@ KeyboardVisualizerWidget::KeyboardVisualizerWidget( int zones, int maxBrightness
   setupKeyboardLayout();
   if (auto *themeEvents = FluentTheme::events())
     connect(themeEvents,&FluentTheme::ThemeEvents::changed,this,[this]{
-    for(auto *button:m_keyButtons) { if (!button) continue;
-      const int zone=button->property("zoneId").toInt();
-      if(zone>=0 && zone<static_cast<int>(m_keys.size())) updateKeyAppearance(button,m_keys[zone].color,m_keys[zone].brightness);
-    }
-  });
+      setUpdatesEnabled(false);
+      for(auto *button:m_keyButtons) {
+        if (!button) continue;
+        const int zone=button->property("zoneId").toInt();
+        if(zone>=0 && zone<static_cast<int>(m_keys.size()))
+          updateKeyAppearance(button,m_keys[zone].color,m_keys[zone].brightness);
+      }
+      setUpdatesEnabled(true);
+    });
 
   // Initialize color dialog
   m_colorDialog = new QColorDialog( this );
@@ -147,15 +145,19 @@ void KeyboardVisualizerWidget::setupKeyboardLayout()
     QFile file(":/keyboard/frixit-layout.json");
     if (file.open(QIODevice::ReadOnly)) {
       const auto keys = QJsonDocument::fromJson(file.readAll()).object()["keys"].toArray();
+      QHash<int, int> ledToZone;
+      if (!m_ledIds.isEmpty()) {
+        ledToZone.reserve(m_ledIds.size());
+        for (qsizetype i = 0; i < m_ledIds.size(); ++i) {
+          const int id = m_ledIds[i].toInt();
+          if (!ledToZone.contains(id))
+            ledToZone.insert(id, static_cast<int>(i));
+        }
+      }
       for (const auto &value : keys) {
         const auto key = value.toObject();
         const int led = key["led"].toInt();
-        int zone = led;
-        if (!m_ledIds.isEmpty()) {
-          zone = -1;
-          for (qsizetype i = 0; i < m_ledIds.size(); ++i)
-            if (m_ledIds[i].toInt() == led) { zone = static_cast<int>(i); break; }
-        }
+        const int zone = m_ledIds.isEmpty() ? led : ledToZone.value(led, -1);
         if (zone < 0 || zone >= m_zones) continue;
         const auto label = key["label"].toString();
         m_zoneMappings[zone] = label;
@@ -469,6 +471,10 @@ void KeyboardVisualizerWidget::onKeyClicked()
 
 void ucc::KeyboardVisualizerWidget::onColorChanged( const QColor &color )
 {
+  bool anyChanged = false;
+  const bool batch = m_selectedZoneIds.size() > 1;
+  if ( batch )
+    setUpdatesEnabled( false );
   for ( int zoneId : m_selectedZoneIds )
   {
     if ( zoneId >= 0 && zoneId < static_cast< int >( m_keys.size() ) )
@@ -476,11 +482,15 @@ void ucc::KeyboardVisualizerWidget::onColorChanged( const QColor &color )
       if ( m_keys[zoneId].color == color )
         continue;
       m_keys[zoneId].color = color;
+      anyChanged = true;
       if ( QPushButton *button = m_zoneToButton.value( zoneId, nullptr ) )
         updateKeyAppearance( button, color, m_keys[zoneId].brightness );
     }
   }
-  emit colorsChanged();
+  if ( batch )
+    setUpdatesEnabled( true );
+  if ( anyChanged )
+    emit colorsChanged();
 }
 
 void ucc::KeyboardVisualizerWidget::updateKeyAppearance( QPushButton *button, const QColor &color, int brightness )
@@ -533,15 +543,6 @@ QColor ucc::KeyboardVisualizerWidget::applyBrightness( const QColor &color, int 
   int b = qMin( 255, static_cast< int >( color.blue() * factor ) );
 
   return QColor( r, g, b );
-}
-
-void ucc::KeyboardVisualizerWidget::loadCurrentStates( const std::string &statesJSON )
-{
-  if ( QJsonDocument doc = QJsonDocument::fromJson( QString::fromStdString( statesJSON ).toUtf8() );
-       doc.isArray() )
-  {
-    updateFromJSON( doc.array() );
-  }
 }
 
 void ucc::KeyboardVisualizerWidget::updateFromJSON( const QJsonArray &states )
@@ -616,7 +617,8 @@ void ucc::KeyboardVisualizerWidget::setGlobalBrightness( int brightness )
     setUpdatesEnabled( true );
   }
 
-  emit colorsChanged();
+  if ( anyChanged )
+    emit colorsChanged();
 }
 
 void ucc::KeyboardVisualizerWidget::setGlobalColor( const QColor &color )
@@ -643,7 +645,8 @@ void ucc::KeyboardVisualizerWidget::setGlobalColor( const QColor &color )
     setUpdatesEnabled( true );
   }
 
-  emit colorsChanged();
+  if ( anyChanged )
+    emit colorsChanged();
 }
 
 QString KeyboardVisualizerWidget::getKeyLabel( int zoneId ) const

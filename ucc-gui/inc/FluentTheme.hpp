@@ -23,7 +23,7 @@ signals:
 ThemeEvents *events();
 Mode mode();
 bool isDark();
-Colors colors();
+const Colors &colors();
 void setMode(Mode mode, bool persist = true);
 #if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
 void updateSystemScheme(Qt::ColorScheme scheme);

@@ -40,7 +40,6 @@ export class UccdClient {
         this._destroyed = false;
         this._watchId = 0;
         this._watchGeneration = 0;
-        this._onConnectionChanged = null;
         this._busCancellable = new Gio.Cancellable();
         this._cancellable = new Gio.Cancellable();
         this._generation = 0;
@@ -55,7 +54,6 @@ export class UccdClient {
      * @param {function(boolean)} cb Invoked with true/false on appear/vanish
      */
     watch(cb) {
-        this._onConnectionChanged = cb;
         if (this._watchId) {
             Gio.bus_unwatch_name(this._watchId);
             this._watchId = 0;
@@ -209,14 +207,21 @@ export class UccdClient {
         return this._extractFanData(await this._call(method), key);
     }
 
-    /** Parse a JSON-returning D-Bus method and extract a numeric key. */
-    async _readJsonNum(method, key) {
+    /** Parse a JSON-returning D-Bus method into an object, or null on failure. */
+    async _readJsonObject(method) {
         const raw = await this._call(method);
         if (!raw) return null;
         try {
-            const v = JSON.parse(raw)[key];
-            return typeof v === 'number' && v >= 0 ? v : null;
+            const parsed = JSON.parse(raw);
+            return parsed && typeof parsed === 'object' ? parsed : null;
         } catch { return null; }
+    }
+
+    /** Parse a JSON-returning D-Bus method and extract a numeric key. */
+    async _readJsonNum(method, key) {
+        const parsed = await this._readJsonObject(method);
+        const v = parsed?.[key];
+        return typeof v === 'number' && v >= 0 ? v : null;
     }
 
     // Monitoring - fast poll (temperatures, frequencies, power, fans)
@@ -235,16 +240,41 @@ export class UccdClient {
     async getCpuFrequency() { return await this._call('GetCpuFrequencyMHz') ?? -1; }
 
     async getGpuFrequency() {
-        const raw = await this._call('GetDGpuInfoValuesJSON');
-        if (!raw) return -1;
-        try {
-            const parsed = JSON.parse(raw);
-            for (const key of ['coreFrequency', 'coreFreq']) {
-                const v = parsed[key];
+        const parsed = await this._readJsonObject('GetDGpuInfoValuesJSON');
+        if (!parsed) return -1;
+        for (const key of ['coreFrequency', 'coreFreq']) {
+            const v = parsed[key];
+            if (typeof v === 'number' && v >= 0) return v;
+        }
+        return -1;
+    }
+
+    async getGpuMetrics() {
+        const dgpu = await this._readJsonObject('GetDGpuInfoValuesJSON');
+        const readNum = (obj, ...keys) => {
+            if (!obj) return null;
+            for (const key of keys) {
+                const v = obj[key];
                 if (typeof v === 'number' && v >= 0) return v;
             }
-        } catch { /* ignore */ }
-        return -1;
+            return null;
+        };
+
+        let gpuTemp = readNum(dgpu, 'temp');
+        const gpuFreq = readNum(dgpu, 'coreFrequency', 'coreFreq') ?? -1;
+        let gpuPower = readNum(dgpu, 'powerDraw');
+
+        if (gpuTemp === null || gpuPower === null) {
+            const igpu = await this._readJsonObject('GetIGpuInfoValuesJSON');
+            if (gpuTemp === null) gpuTemp = readNum(igpu, 'temp');
+            if (gpuPower === null) gpuPower = readNum(igpu, 'powerDraw');
+        }
+
+        return {
+            gpuTemp: gpuTemp ?? -1,
+            gpuFreq,
+            gpuPower: gpuPower ?? -1,
+        };
     }
 
     async getCpuPower() {
@@ -377,6 +407,5 @@ export class UccdClient {
         }
         this._bus = null;
         this._connected = false;
-        this._onConnectionChanged = null;
     }
 }
