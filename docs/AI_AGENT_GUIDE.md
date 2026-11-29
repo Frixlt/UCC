@@ -25,7 +25,7 @@
 
 ### 1.2 Активный C++20 / Qt6 клиент и legacy-каталоги
 
-- **Активный GUI**: `ucc-gui/` (`src/MainWindow.cpp`, `src/ProfileManager.cpp`, `src/DashboardTab.cpp`, `src/PowerDevicesTab.cpp`, `src/LightbarTab.cpp`, `src/KeyboardTab.cpp`, `src/FanControlTab.cpp`, `src/HardwareTab.cpp`, `src/LCTWaterCoolerController.cpp`, `src/SystemMonitor.cpp`) + статически линкуемая обёртка `libucc-dbus/` (`UccdClient.hpp`, `UccdClient.cpp`, `AsyncRead.hpp`, `GuiLauncher.hpp`). При сборке с `-DUCC_PACKAGE_RUST_RUNTIME=ON -DBUILD_TRAY=OFF` в бинарнике `ucc-gui` допустимы только `Qt6::{Core, Gui, Widgets, DBus, Charts}`.
+- **Активный GUI**: `ucc-gui/` (`src/MainWindow.cpp`, `src/ProfileManager.cpp`, `src/DashboardTab.cpp`, `src/PowerDevicesTab.cpp`, `src/LightbarTab.cpp`, `src/KeyboardTab.cpp`, `src/FanControlTab.cpp`, `src/HardwareTab.cpp`, `src/LCTWaterCoolerController.cpp`, `src/SystemMonitor.cpp`) + статически линкуемая обёртка `libucc-dbus/` (`UccdClient.hpp`, `UccdClient.cpp`, `AsyncRead.hpp`). При сборке с `-DUCC_PACKAGE_RUST_RUNTIME=ON -DBUILD_TRAY=OFF` в бинарнике `ucc-gui` допустимы только `Qt6::{Core, Gui, Widgets, DBus, Charts}`.
 - **Legacy C++ (вывод из активной сборки в `M13.7+`)**: `uccd/` (кроме `uccd/com.uniwill.uccd.policy` и unit-файлов до их переноса), `ucc-cli/`, `ucc-tray/` (KDE Plasma апплет на KF6/QML), `ucc-session/`, опциональный GJS-адаптер `ucc-gnome/`.
 
 ---

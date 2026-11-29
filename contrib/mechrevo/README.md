@@ -1,7 +1,7 @@
 # Mechrevo YAOSHI integration — current fork and historical driver recipe
 
-For Frixit Control Center 0.3.0, use the root [build guide](../../docs/BUILDING.md),
-[personal migration](../frixit/README.md) and [Linux 7.3 recovery](../frixit/drivers/README.md).
+For current builds, use the root [build guide](../../docs/BUILDING.md)
+and [Linux 7.3 recovery](../frixit/drivers/README.md).
 The driver 4.23.0 recipe below is retained for its older pinned source; it is not
 the custom driver used for the recovered Linux 7.3 installation. Do not apply the
 7.3 patch to an unrelated snapshot without checking compatibility.

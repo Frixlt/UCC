@@ -104,7 +104,7 @@ sudo make KDIR=/lib/modules/$(uname -r)/build install
 
 ### 4.3. Установка через Arch Linux `PKGBUILD` (`uwcc-dkms`)
 
-Пакет `uwcc-dkms` конфликтует с `tuxedo-drivers-dkms`, устанавливает исходники DKMS в `/usr/src/uwcc-rs-0.0.1/`, правила udev в `/usr/lib/udev/rules.d/99-uwcc.rules` и blacklist модулей `tuxedo-drivers` в `/usr/lib/modprobe.d/uwcc-blacklist-tuxedo.conf`:
+Пакет `uwcc-dkms` конфликтует с `tuxedo-drivers-dkms`, устанавливает исходники DKMS в `/usr/src/uwcc-rs-1.0.0/`, правила udev в `/usr/lib/udev/rules.d/99-uwcc.rules` и blacklist модулей `tuxedo-drivers` в `/usr/lib/modprobe.d/uwcc-blacklist-tuxedo.conf`:
 
 ```bash
 cd kernel/uwcc-rs/packaging/arch
@@ -157,7 +157,7 @@ sudo systemctl start uccd.service
 
 | # | Проверка | Критерий приёмки |
 |---|---|---|
-| 1 | Сборка DKMS и загрузка модуля | `dkms status` показывает `uwcc-rs/0.0.1, installed`; `dmesg` содержит строку инициализации `project_id=0x1a` без `BUG`/`WARNING` |
+| 1 | Сборка DKMS и загрузка модуля | `dkms status` показывает `uwcc-rs/1.0.0, installed`; `dmesg` содержит строку инициализации `project_id=0x1a` без `BUG`/`WARNING` |
 | 2 | Устройство `/dev/uwcc` и `UWCC_IOC_GET_INFO` | Права `0660 root:root`; `api_version == 1`, `project_id == 0x1A`, выставлены флаги `HAS_EC` и `HAS_HWMON` |
 | 3 | Валидация границ и прав | Непривилегированный `EC_WRITE`/`PWUP` возвращает `EPERM`; запись в `0x043E`/`0x044F`/`0x0464` возвращает `EACCES`; `SMRW` с `len=0`/`len=65` возвращает `EINVAL` |
 | 4 | Нативный `hwmon` (`sensors` / `btop`) | Присутствуют `fan1_input`, `fan2_input` (реальные RPM), `pwm1`, `pwm2`, `temp1_input`, `temp2_input` |

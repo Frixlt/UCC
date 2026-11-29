@@ -1,4 +1,4 @@
-"""Exercise the actual offline C++ preflight with valid and corrupted imports."""
+"""Exercise the offline Rust import preflight (ucc-import-check) with valid and corrupted imports."""
 import copy
 import json
 from pathlib import Path

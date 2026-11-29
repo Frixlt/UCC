@@ -53,7 +53,7 @@ jobs:
         with:
           key: win-gnu-cross
       # Restricted to currently Windows-clean crates; ucc-hardware (and ucc-lighting/uccd
-      # via ucc-hardware) awaits Unix-gating of `nix` in crates/ucc-hardware/Cargo.toml.
+      # via ucc-hardware) still has unconditional Unix modules in crates/ucc-hardware/src/lib.rs.
       - name: Cross-check portable crates for Windows GNU
         run: cargo check -p ucc-core -p ucc-config -p ucc-dbus --target x86_64-pc-windows-gnu --locked
 
@@ -72,7 +72,7 @@ jobs:
         with:
           key: win-msvc-native
       # Restricted to currently Windows-clean crates; ucc-hardware (and ucc-lighting/uccd
-      # via ucc-hardware) awaits Unix-gating of `nix` in crates/ucc-hardware/Cargo.toml.
+      # via ucc-hardware) still has unconditional Unix modules in crates/ucc-hardware/src/lib.rs.
       - name: Clippy on Windows MSVC
         run: cargo clippy -p ucc-core -p ucc-config -p ucc-dbus --all-targets --target x86_64-pc-windows-msvc --locked -- -D warnings
       - name: Run portable crate test suites on Windows MSVC

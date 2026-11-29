@@ -100,10 +100,6 @@ stdenv.mkDerivation {
     if [ -f "$out/share/dbus-1/system-services/com.uniwill.uccd.service" ]; then
       substituteInPlace "$out/share/dbus-1/system-services/com.uniwill.uccd.service" \
         --replace-fail "/usr/bin/uccd" "$out/bin/uccd"
-      if ! grep -q '^SystemdService=uccd\\.service$' "$out/share/dbus-1/system-services/com.uniwill.uccd.service"; then
-        sed -i '/^Name=com\\.uniwill\\.uccd$/a SystemdService=uccd.service' \
-          "$out/share/dbus-1/system-services/com.uniwill.uccd.service"
-      fi
     fi
     if [ -f "$out/lib/systemd/system/uccd.service" ] && grep -q '/usr/lib/ucc/ucc-hardware' "$out/lib/systemd/system/uccd.service"; then
       substituteInPlace "$out/lib/systemd/system/uccd.service" \
@@ -112,7 +108,6 @@ stdenv.mkDerivation {
     substituteInPlace "$out/lib/systemd/system/uccd-sleep.service" \
       --replace-fail "/usr/lib/ucc/ucc-sleep" "$out/lib/ucc/ucc-sleep" \
       --replace-fail "[Service]" "$(printf '[Service]\nEnvironment=UCC_SYSTEMCTL=%s/bin/systemctl' "${systemd}")"
-    ln -sfn uccd-sleep.service "$out/lib/systemd/system/uccd-pre-sleep.service"
 
     if [ -f "$out/lib/systemd/user/ucc-desktop-tray.service" ]; then
       substituteInPlace "$out/lib/systemd/user/ucc-desktop-tray.service" \
@@ -123,14 +118,6 @@ stdenv.mkDerivation {
         --replace-fail "/usr/bin/ucc-session-agent" "$out/bin/ucc-session-agent"
     fi
 
-    if [ -f "$out/lib/systemd/system/uccd.service" ]; then
-      if ! grep -q '^Type=dbus$' "$out/lib/systemd/system/uccd.service"; then
-        sed -i 's/^Type=simple$/Type=dbus/' "$out/lib/systemd/system/uccd.service"
-      fi
-      if ! grep -q '^BusName=com\\.uniwill\\.uccd$' "$out/lib/systemd/system/uccd.service"; then
-        sed -i '/^Type=dbus$/a BusName=com.uniwill.uccd' "$out/lib/systemd/system/uccd.service"
-      fi
-    fi
   '';
 
   meta = with lib; {

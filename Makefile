@@ -13,9 +13,9 @@ ifeq ($(VERSION),)
   VERSION := $(shell git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//')
 endif
 
-# If VERSION is still empty, use 0.0.1 as fallback (matches Cargo.toml / CMakeLists.txt / PKGBUILD)
+# If VERSION is still empty, use 1.0.0 as fallback (matches Cargo.toml / CMakeLists.txt / PKGBUILD)
 ifeq ($(VERSION),)
-  VERSION := 0.0.1
+  VERSION := 1.0.0
 endif
 
 # Get git hash for archive naming

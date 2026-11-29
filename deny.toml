@@ -38,7 +38,6 @@ allow = [
     "Unlicense",
     # Unicode character database licenses (used by unicode-ident)
     "Unicode-3.0",
-    "Unicode-DFS-2016",
 ]
 exceptions = []
 

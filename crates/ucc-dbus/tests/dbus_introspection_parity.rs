@@ -21,10 +21,8 @@ async fn export_introspection() {
     .await
     .unwrap();
     let client = Builder::session().unwrap().build().await.unwrap();
-    for (path, filename) in [
-        ("/com/uniwill/uccd", "rust-dbus-primary.xml"),
-        ("/de/uniwill/uccd", "rust-dbus-alias.xml"),
-    ] {
+    let mut xmls = Vec::new();
+    for path in ["/com/uniwill/uccd", "/de/uniwill/uccd"] {
         let proxy = IntrospectableProxy::builder(&client)
             .destination(name)
             .unwrap()
@@ -34,12 +32,14 @@ async fn export_introspection() {
             .await
             .unwrap();
         let xml = proxy.introspect().await.unwrap();
-        std::fs::write(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../..")
-                .join(filename),
-            xml,
-        )
-        .unwrap();
+        assert!(
+            xml.contains("interface name=\"com.uniwill.uccd\""),
+            "{path} introspection must expose com.uniwill.uccd"
+        );
+        xmls.push(xml);
     }
+    assert_eq!(
+        xmls[0], xmls[1],
+        "primary and alias object paths must expose identical introspection XML"
+    );
 }

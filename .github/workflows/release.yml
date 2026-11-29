@@ -23,7 +23,7 @@ jobs:
           fetch-depth: 0
 
       - name: Install D-Bus runtime
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends dbus
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends dbus shellcheck
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@v1
@@ -69,17 +69,43 @@ jobs:
 
       - name: Verify uwcc-rs kernel formatting, no_std tests & packaging syntax
         run: |
-          rustfmt --edition 2021 --check kernel/uwcc-rs/src/uwcc_rs.rs
+          gcc -std=gnu11 -Wall -Wextra -Werror -pedantic -x c - -o /tmp/uwcc_uapi_abi << 'UAPI_EOF'
+          #include <stddef.h>
+          #include <stdint.h>
+          #include <sys/ioctl.h>
+          #include "kernel/uwcc-rs/include/uapi/uwcc.h"
+          _Static_assert(sizeof(struct uwcc_ec_reg) == 4, "uwcc_ec_reg");
+          _Static_assert(sizeof(struct uwcc_smrw) == 68, "uwcc_smrw");
+          _Static_assert(sizeof(struct uwcc_pwup) == 8, "uwcc_pwup");
+          _Static_assert(sizeof(struct uwcc_info) == 16, "uwcc_info");
+          _Static_assert(sizeof(struct uwcc_wmi_event) == 16, "uwcc_wmi_event");
+          _Static_assert(sizeof(struct uwcc_gpu_power) == 8, "uwcc_gpu_power");
+          _Static_assert(sizeof(struct uwcc_mux_state) == 8, "uwcc_mux_state");
+          int main(void) { return 0; }
+          UAPI_EOF
+          /tmp/uwcc_uapi_abi
+          g++ -std=c++20 -Wall -Wextra -Werror -fsyntax-only -x c++ - << 'UAPI_CXX_EOF'
+          #include <cstddef>
+          #include <cstdint>
+          #include <sys/ioctl.h>
+          #include "kernel/uwcc-rs/include/uapi/uwcc.h"
+          static_assert(sizeof(uwcc_ec_reg) == 4);
+          static_assert(sizeof(uwcc_smrw) == 68);
+          static_assert(sizeof(uwcc_pwup) == 8);
+          static_assert(sizeof(uwcc_info) == 16);
+          static_assert(sizeof(uwcc_wmi_event) == 16);
+          static_assert(sizeof(uwcc_gpu_power) == 8);
+          static_assert(sizeof(uwcc_mux_state) == 8);
+          UAPI_CXX_EOF
+          rustfmt --edition 2021 --check kernel/uwcc-rs/src/uwcc_rs.rs kernel/uwcc-rs/src/ring_buffer.rs kernel/uwcc-rs/src/validation.rs
           rustc --edition 2021 --test kernel/uwcc-rs/src/ring_buffer.rs -o /tmp/uwcc_ring_buffer_test
           /tmp/uwcc_ring_buffer_test
           rustc --edition 2021 --test kernel/uwcc-rs/src/validation.rs -o /tmp/uwcc_validation_test
           /tmp/uwcc_validation_test
           bash -n kernel/uwcc-rs/packaging/arch/PKGBUILD
           bash -n kernel/uwcc-rs/packaging/arch/uwcc-dkms.install
-          if command -v shellcheck >/dev/null 2>&1; then
-            shellcheck -s bash -S warning kernel/uwcc-rs/packaging/arch/uwcc-dkms.install
-            shellcheck -s bash -S warning -e SC2034,SC2154 kernel/uwcc-rs/packaging/arch/PKGBUILD
-          fi
+          shellcheck -s bash -S warning kernel/uwcc-rs/packaging/arch/uwcc-dkms.install
+          shellcheck -s bash -S warning -e SC2034,SC2154 kernel/uwcc-rs/packaging/arch/PKGBUILD
           bash -n kernel/uwcc-rs/dkms.conf
           test -s kernel/uwcc-rs/packaging/arch/uwcc-dkms.install
           test -s kernel/uwcc-rs/udev/99-uwcc.rules

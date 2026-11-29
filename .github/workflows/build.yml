@@ -45,8 +45,7 @@ jobs:
             contrib/package-rust-vendor.sh \
             run-preview.sh \
             ucc.install \
-            PKGBUILD \
-            kernel/uwcc-rs/packaging/arch/uwcc-dkms.install; do
+            PKGBUILD; do
             [ -f "$script" ] && bash -n "$script"
           done
           if ! command -v shellcheck >/dev/null 2>&1; then
@@ -57,9 +56,7 @@ jobs:
             contrib/package-rust-vendor.sh \
             tests/*.sh \
             run-preview.sh
-          shellcheck -s bash -S warning \
-            ucc.install \
-            kernel/uwcc-rs/packaging/arch/uwcc-dkms.install
+          shellcheck -s bash -S warning ucc.install
           shellcheck -s bash -S warning PKGBUILD
       - name: Check SPDX-License-Identifier headers (warning-only until post-merge sweep)
         run: |
@@ -67,7 +64,7 @@ jobs:
           import pathlib, subprocess
 
           SOURCE_EXTS = {".rs", ".c", ".h", ".cpp", ".hpp", ".sh", ".py", ".js", ".cjs", ".nix", ".cmake"}
-          EXCLUDED_PREFIXES = ("uccd/3rdparty/", "vendor/", "target/", "docs/")
+          EXCLUDED_PREFIXES = ("uccd/3rdparty/", "target/", "docs/")
 
           tracked = [p for p in subprocess.check_output(["git", "ls-files", "-z"], text=True).split("\0") if p]
           missing = []
@@ -159,7 +156,7 @@ jobs:
           static_assert(sizeof(uwcc_mux_state) == 8);
           EOF
       - name: Check kernel Rust formatting
-        run: rustfmt --edition 2021 --check kernel/uwcc-rs/src/uwcc_rs.rs
+        run: rustfmt --edition 2021 --check kernel/uwcc-rs/src/uwcc_rs.rs kernel/uwcc-rs/src/ring_buffer.rs kernel/uwcc-rs/src/validation.rs
       - name: Run kernel no_std Rust unit tests (ring_buffer & validation)
         run: |
           rustc --edition 2021 --test kernel/uwcc-rs/src/ring_buffer.rs -o /tmp/uwcc_ring_buffer_test
@@ -268,11 +265,9 @@ jobs:
             pkg-config \
             qt6-base-dev \
             qt6-base-dev-tools \
-            qt6-tools-dev \
             qt6-charts-dev \
             libgl1-mesa-dev \
             libxcb1-dev \
-            qt6-svg-dev \
             dbus gjs nodejs python3 fonts-dejavu-core
 
       - uses: actions/checkout@v4

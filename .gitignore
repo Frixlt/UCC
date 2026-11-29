@@ -1,6 +1,5 @@
 build
 build-*
-build/*
 target/
 dist
 Testing
@@ -20,7 +19,6 @@ verify-build.sh
 /build-system/
 /contrib/mechrevo/arch/*/src/
 /contrib/mechrevo/arch/*/pkg/
-/contrib/mechrevo/arch/drivers/tuxedo-drivers/
 *.pkg.tar.*
 __pycache__/
 
@@ -82,9 +80,7 @@ compile_commands.json
 # makepkg build artifacts
 /pkg/
 /src/
-/*.pkg.tar.*
 
 # Arch makepkg build outputs for uwcc-dkms
 kernel/uwcc-rs/packaging/arch/pkg/
 kernel/uwcc-rs/packaging/arch/src/
-kernel/uwcc-rs/packaging/arch/*.pkg.tar.*

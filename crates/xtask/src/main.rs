@@ -1168,7 +1168,7 @@ fn rewrite_manifest_version(
                 String::new(),
                 format!("  * Release v{new_version}."),
                 String::new(),
-                format!(" -- Frixit <Frixlt@users.noreply.github.com>  {rfc_date}"),
+                format!(" -- frixit <05mba0622@gmail.com>  {rfc_date}"),
                 String::new(),
             ];
             let mut combined = entry;

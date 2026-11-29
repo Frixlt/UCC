@@ -128,8 +128,7 @@ endif()
 # Subdirectories (Rust runtime binaries are built via Cargo; CMake builds libucc-dbus + ucc-gui + tests)
 add_subdirectory( libucc-dbus )
 
-# ucc-gui/CMakeLists.txt still links ucc-desktop-support (Agent 3's zone).
-# Guard on EXISTS so deleting ucc-desktop/ after SessionProcessesWidget moves into ucc-gui/ works cleanly.
+# Guard on EXISTS so ucc-desktop/ can be removed cleanly once ucc-desktop-support moves into ucc-gui/.
 if( (BUILD_GUI OR BUILD_TESTS) AND EXISTS "${CMAKE_SOURCE_DIR}/ucc-desktop/CMakeLists.txt" )
   add_subdirectory( ucc-desktop )
 endif()

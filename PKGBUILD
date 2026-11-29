@@ -60,12 +60,6 @@ package() {
   local source_root=${UCC_SOURCE_DIR:-$srcdir/ucc-$pkgver}
   DESTDIR="$pkgdir" cmake --install "$srcdir/build"
   "$srcdir/rust/release/xtask" install-runtime "$pkgdir/usr" "$srcdir/rust/release"
-  install -Dm644 "$source_root/packaging/systemd/ucc-desktop-tray.service" \
-    "$pkgdir/usr/lib/systemd/user/ucc-desktop-tray.service"
-  install -Dm644 "$source_root/packaging/systemd/ucc-session-agent.service" \
-    "$pkgdir/usr/lib/systemd/user/ucc-session-agent.service"
-  install -dm755 "$pkgdir/usr/lib/systemd/system"
-  ln -sfn uccd-sleep.service "$pkgdir/usr/lib/systemd/system/uccd-pre-sleep.service"
   install -dm755 "$pkgdir/etc/ucc"
   install -Dm644 "$source_root/COPYING" \
     "$pkgdir/usr/share/licenses/$pkgname/COPYING"
