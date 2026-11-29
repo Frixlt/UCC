@@ -953,3 +953,170 @@ fn fn_f2_default_emits_key_prog3_for_win_lock_codes_and_lock_screen_falls_back_t
         "fn_f2 -> lock_screen with uinput = None must emit DbusSignalEvent::LockSessionsRequested"
     );
 }
+
+#[test]
+fn concurrent_profile_power_charging_cpu_suspend_stress() {
+    use std::sync::Barrier;
+    use std::thread;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sysfs = Arc::new(MockSysfs::new());
+    sysfs.set_file(tmp.path().join("sys/class/power_supply/AC0/type"), "Mains");
+    sysfs.set_file(tmp.path().join("sys/class/power_supply/AC0/online"), "1");
+    sysfs.set_file(tmp.path().join("sys/devices/system/cpu/online"), "0-1");
+    for i in 0..2 {
+        sysfs.set_file(
+            tmp.path().join(format!(
+                "sys/devices/system/cpu/cpu{i}/cpufreq/scaling_governor"
+            )),
+            "powersave",
+        );
+        sysfs.set_file(
+            tmp.path().join(format!(
+                "sys/devices/system/cpu/cpu{i}/cpufreq/scaling_available_governors"
+            )),
+            "performance powersave",
+        );
+        sysfs.set_file(
+            tmp.path().join(format!(
+                "sys/devices/system/cpu/cpu{i}/cpufreq/cpuinfo_min_freq"
+            )),
+            "800000",
+        );
+        sysfs.set_file(
+            tmp.path().join(format!(
+                "sys/devices/system/cpu/cpu{i}/cpufreq/cpuinfo_max_freq"
+            )),
+            "4200000",
+        );
+        sysfs.set_file(
+            tmp.path().join(format!(
+                "sys/devices/system/cpu/cpu{i}/cpufreq/scaling_min_freq"
+            )),
+            "800000",
+        );
+        sysfs.set_file(
+            tmp.path().join(format!(
+                "sys/devices/system/cpu/cpu{i}/cpufreq/scaling_max_freq"
+            )),
+            "4200000",
+        );
+    }
+
+    let (backend, _platform, _lighting) = build_backend(tmp.path(), sysfs);
+    backend.activate_hardware();
+
+    let mut p_a = default_office_profile();
+    p_a.cpu.governor = "powersave".to_string();
+    p_a.cpu.min_freq_khz = Some(800_000);
+    p_a.cpu.max_freq_khz = Some(3_000_000);
+    p_a.charging.start_threshold = Some(45);
+    p_a.charging.end_threshold = Some(85);
+    let json_a = serde_json::to_string(&p_a).unwrap();
+
+    let mut p_b = default_high_performance_profile();
+    p_b.cpu.governor = "performance".to_string();
+    p_b.cpu.min_freq_khz = Some(1_200_000);
+    p_b.cpu.max_freq_khz = Some(4_200_000);
+    p_b.charging.start_threshold = Some(50);
+    p_b.charging.end_threshold = Some(90);
+    let json_b = serde_json::to_string(&p_b).unwrap();
+
+    let barrier = Arc::new(Barrier::new(6));
+    let mut handles = Vec::new();
+
+    {
+        let b = Arc::clone(&backend);
+        let bar = Arc::clone(&barrier);
+        let ja = json_a.clone();
+        let jb = json_b.clone();
+        handles.push(thread::spawn(move || {
+            bar.wait();
+            for i in 0..25 {
+                let _ = b.apply_profile(if i % 2 == 0 { &ja } else { &jb });
+            }
+        }));
+    }
+
+    {
+        let b = Arc::clone(&backend);
+        let bar = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            bar.wait();
+            for i in 0..25 {
+                let _ = b.set_manual_power_mode(if i % 3 == 0 { "ac" } else { "auto" });
+                b.reconcile_power_state(false);
+            }
+        }));
+    }
+
+    {
+        let b = Arc::clone(&backend);
+        let bar = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            bar.wait();
+            for _ in 0..30 {
+                b.validate_and_reapply_cpu_once();
+            }
+        }));
+    }
+
+    {
+        let b = Arc::clone(&backend);
+        let bar = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            bar.wait();
+            for i in 0..25 {
+                let _ = b.set_charge_start_threshold(30 + (i % 10));
+                let _ = b.set_charge_end_threshold(80 + (i % 15));
+                let _ = b.get_settings_json();
+            }
+        }));
+    }
+
+    {
+        let b = Arc::clone(&backend);
+        let bar = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            bar.wait();
+            for i in 0..15 {
+                if i % 2 == 0 {
+                    b.on_system_suspend();
+                } else {
+                    b.on_system_resume();
+                }
+                let _ = b.tick_fans_once();
+                let _ = b.get_fan_data_cpu();
+            }
+        }));
+    }
+
+    {
+        let b = Arc::clone(&backend);
+        let bar = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            bar.wait();
+            for _ in 0..40 {
+                let _ = b.get_active_profile_json();
+                let _ = b.get_profiles_json();
+                let _ = b.get_custom_profiles_json();
+                let _ = b.get_default_profiles_json();
+                let _ = b.get_power_policy_json();
+            }
+        }));
+    }
+
+    for h in handles {
+        h.join().expect("stress worker must not panic or deadlock");
+    }
+
+    let start = backend.get_charge_start_threshold();
+    let end = backend.get_charge_end_threshold();
+    assert!(
+        start >= 0 && end > start && end <= 100,
+        "charging thresholds must remain consistent after concurrent storm: start={start}, end={end}"
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&backend.get_settings_json()).unwrap();
+    assert!(parsed.is_object());
+    backend.shutdown();
+}

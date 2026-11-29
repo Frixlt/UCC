@@ -134,12 +134,12 @@ impl LiveUccdBackend {
 
     /// Serializes read-modify-save-commit under `config_manager` lock (`M8-RECHECK-06`),
     /// ensuring concurrent callers never overwrite one another's changes and RAM never diverges from disk.
-    /// Invokes `on_commit(&candidate)` while still holding `config_manager` after a successful save
+    /// Invokes `on_commit()` while still holding `config_manager` after a successful save
     /// or no-op (`candidate == current`).
     pub(super) fn update_settings_with_commit<T, F, C>(&self, mutate: F, on_commit: C) -> Option<T>
     where
         F: FnOnce(&mut UccSettings) -> Option<T>,
-        C: FnOnce(&UccSettings),
+        C: FnOnce(),
     {
         let mgr = self.lock_mutex(&self.config_manager);
         if self.write_aborted_by_shutdown() {
@@ -157,9 +157,9 @@ impl LiveUccdBackend {
                 tracing::warn!("update_settings: ConfigManager::save failed: {err}");
                 return None;
             }
-            *self.write_rw(&self.settings) = candidate.clone();
+            *self.write_rw(&self.settings) = candidate;
         }
-        on_commit(&candidate);
+        on_commit();
         drop(mgr);
         Some(outcome)
     }
@@ -170,7 +170,7 @@ impl LiveUccdBackend {
         &self,
         mutate: impl FnOnce(&mut UccSettings) -> Option<R>,
     ) -> Option<R> {
-        self.update_settings_with_commit(mutate, |_| {})
+        self.update_settings_with_commit(mutate, || {})
     }
 
     /// Persists a mutation to the currently active non-temporary profile in `settings.json`,
@@ -898,7 +898,7 @@ impl LiveUccdBackend {
                 *committed_active_id.borrow_mut() = Some(active_id.clone());
                 Some(KbSettingsOutcome::Committed)
             },
-            |_| {
+            || {
                 let active_id_guard = committed_active_id.borrow();
                 let Some(ref active_id) = *active_id_guard else {
                     return;

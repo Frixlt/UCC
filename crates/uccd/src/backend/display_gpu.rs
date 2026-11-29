@@ -1476,7 +1476,7 @@ impl LiveUccdBackend {
                     }
                     Some(())
                 },
-                |_| {
+                || {
                     let mut committed = self.lock_mutex(&self.charging_commit_state);
                     if field_seq.seq.load(Ordering::SeqCst) == my_seq {
                         if is_start {
@@ -1568,7 +1568,7 @@ impl LiveUccdBackend {
                     }
                     Some(())
                 },
-                |_| {
+                || {
                     let mut committed = self.lock_mutex(&self.charging_commit_state);
                     if field_seq.seq.load(Ordering::SeqCst) == my_seq {
                         match kind {
@@ -2273,7 +2273,7 @@ impl LiveUccdBackend {
                     s.charging_profile = Some(desc.to_string());
                     Some(())
                 },
-                |_| {
+                || {
                     let mut st = self.lock_mutex(&self.charging_commit_state);
                     if field_seq.seq.load(Ordering::SeqCst) == my_seq {
                         st.charging_profile = Some(desc.to_string());

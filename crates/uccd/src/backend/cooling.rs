@@ -1092,7 +1092,7 @@ impl LiveUccdBackend {
                 }));
                 Some(prev)
             },
-            |_| {
+            || {
                 let mut cooler = self.lock_mutex(&self.cooler_controller);
                 ok = if self.is_lid_closed() && blank_wc {
                     let res = cooler.turn_off_led().is_ok();
@@ -1138,7 +1138,7 @@ impl LiveUccdBackend {
                 s.water_cooler_led = Some(serde_json::json!({ "off": true }));
                 Some(prev)
             },
-            |_| {
+            || {
                 let mut cooler = self.lock_mutex(&self.cooler_controller);
                 let res = cooler.turn_off_led().is_ok();
                 if res {
@@ -1635,8 +1635,11 @@ impl LiveUccdBackend {
     /// Preserves the 80ms [`ucc_hardware::BLE_WRITE_GAP`] rate-limiter identically to
     /// [`Self::drain_cooler_commands`] while enabling deterministic, sleep-free tests.
     pub fn drain_cooler_commands_at(&self, now: Instant) -> Vec<[u8; 8]> {
-        let sink = MockBleTransport::new(true);
         let mut cooler = self.lock_mutex(&self.cooler_controller);
+        if cooler.pending_len() == 0 {
+            return Vec::new();
+        }
+        let sink = MockBleTransport::new(true);
         let _ = cooler.flush_ready(&sink, now);
         sink.packets()
     }
