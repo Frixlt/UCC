@@ -20,6 +20,7 @@
 
 #include <asm/byteorder.h>
 #include <linux/acpi.h>
+#include <linux/atomic.h>
 #include <linux/capability.h>
 #include <linux/delay.h>
 #include <linux/device.h>
@@ -35,6 +36,8 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/poll.h>
+#include <linux/printk.h>
+#include <linux/ratelimit.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
@@ -52,6 +55,14 @@
 
 #include "../include/uapi/uwcc.h"
 #include "acpi_shim.h"
+
+/* Per-fd WMI ring cursor entry points implemented in Rust (uwcc_rs.rs) */
+extern u64 uwcc_rs_wmi_open_cursor(void);
+extern bool uwcc_rs_wmi_peek(u64 read_seq, struct uwcc_wmi_event *out_event,
+			     u64 *out_next_seq, u64 *out_skipped);
+extern bool uwcc_rs_wmi_has_data_at(u64 read_seq);
+extern bool uwcc_rs_wmi_has_data_or_shutdown_at(u64 read_seq);
+void uwcc_wmi_warn_overflow(u64 dropped_total);
 
 /* ACPI hardware ID for Uniwill EC control interface */
 #define UWCC_ACPI_HID "INOU0000"
@@ -118,6 +129,7 @@ static acpi_handle uwcc_mux_handle;
 static bool uwcc_has_mux;
 #if IS_ENABLED(CONFIG_ACPI_WMI)
 static bool uwcc_wmi_registered;
+static atomic_t uwcc_wmi_bound = ATOMIC_INIT(0);
 #endif
 static bool uwcc_misc_registered;
 static struct device *uwcc_hwmon_dev;
@@ -169,7 +181,6 @@ static int uwcc_ec_write_locked(u16 addr, u8 val)
 {
 	union acpi_object args[2];
 	struct acpi_object_list params;
-	unsigned long long result = 0;
 	unsigned int attempt;
 	acpi_status status;
 
@@ -185,7 +196,7 @@ static int uwcc_ec_write_locked(u16 addr, u8 val)
 	params.pointer = args;
 
 	for (attempt = 0; attempt < UWCC_EC_MAX_RETRIES; attempt++) {
-		status = acpi_evaluate_integer(uwcc_acpi_handle, "ECRW", &params, &result);
+		status = acpi_evaluate_object(uwcc_acpi_handle, "ECRW", &params, NULL);
 		if (ACPI_SUCCESS(status)) {
 			memset(uwcc_hwmon_cache, 0, sizeof(uwcc_hwmon_cache));
 			return 0;
@@ -551,11 +562,29 @@ static const struct wmi_device_id uwcc_wmi_id_table[] = {
 };
 MODULE_DEVICE_TABLE(wmi, uwcc_wmi_id_table);
 
+static int uwcc_wmi_probe(struct wmi_device *wdev, const void *context)
+{
+	(void)wdev;
+	(void)context;
+
+	atomic_inc(&uwcc_wmi_bound);
+	return 0;
+}
+
+static void uwcc_wmi_remove(struct wmi_device *wdev)
+{
+	(void)wdev;
+
+	atomic_dec(&uwcc_wmi_bound);
+}
+
 static struct wmi_driver uwcc_wmi_driver = {
 	.driver = {
 		.name = "uwcc_wmi",
 	},
 	.id_table = uwcc_wmi_id_table,
+	.probe = uwcc_wmi_probe,
+	.remove = uwcc_wmi_remove,
 	.notify = uwcc_wmi_notify,
 	.no_singleton = true,
 };
@@ -565,12 +594,36 @@ static struct wmi_driver uwcc_wmi_driver = {
  * /dev/uwcc miscdevice with full file_operations delegating to Rust
  * -------------------------------------------------------------------------- */
 
+struct uwcc_file_ctx {
+	spinlock_t lock;
+	u64 read_seq;
+};
+
 static int uwcc_dev_open(struct inode *inode, struct file *filp)
 {
+	struct uwcc_file_ctx *ctx;
+
 	if (!uwcc_rs_is_ready())
 		return -ENODEV;
 
+	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+	if (!ctx)
+		return -ENOMEM;
+
+	spin_lock_init(&ctx->lock);
+	ctx->read_seq = uwcc_rs_wmi_open_cursor();
+	filp->private_data = ctx;
+
 	return nonseekable_open(inode, filp);
+}
+
+static int uwcc_dev_release(struct inode *inode, struct file *filp)
+{
+	(void)inode;
+
+	kfree(filp->private_data);
+	filp->private_data = NULL;
+	return 0;
 }
 
 static long uwcc_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
@@ -607,9 +660,12 @@ static long uwcc_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 
 	case UWCC_IOC_EC_WRITE: {
 		struct uwcc_ec_reg reg;
-		bool sys_admin = capable(CAP_SYS_ADMIN);
+		bool sys_admin;
 
-		if (!writable || !sys_admin)
+		if (!writable)
+			return -EPERM;
+		sys_admin = capable(CAP_SYS_ADMIN);
+		if (!sys_admin)
 			return -EPERM;
 		if (copy_from_user(&reg, argp, sizeof(reg)))
 			return -EFAULT;
@@ -631,9 +687,12 @@ static long uwcc_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 
 	case UWCC_IOC_PWUP: {
 		struct uwcc_pwup pwup;
-		bool sys_admin = capable(CAP_SYS_ADMIN);
+		bool sys_admin;
 
-		if (!writable || !sys_admin)
+		if (!writable)
+			return -EPERM;
+		sys_admin = capable(CAP_SYS_ADMIN);
+		if (!sys_admin)
 			return -EPERM;
 		if (copy_from_user(&pwup, argp, sizeof(pwup)))
 			return -EFAULT;
@@ -642,9 +701,12 @@ static long uwcc_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 
 	case UWCC_IOC_GPU_POWER: {
 		struct uwcc_gpu_power req;
-		bool sys_admin = capable(CAP_SYS_ADMIN);
+		bool sys_admin;
 
-		if (!writable || !sys_admin)
+		if (!writable)
+			return -EPERM;
+		sys_admin = capable(CAP_SYS_ADMIN);
+		if (!sys_admin)
 			return -EPERM;
 		if (copy_from_user(&req, argp, sizeof(req)))
 			return -EFAULT;
@@ -665,9 +727,12 @@ static long uwcc_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 
 	case UWCC_IOC_MUX_SET: {
 		struct uwcc_mux_state req;
-		bool sys_admin = capable(CAP_SYS_ADMIN);
+		bool sys_admin;
 
-		if (!writable || !sys_admin)
+		if (!writable)
+			return -EPERM;
+		sys_admin = capable(CAP_SYS_ADMIN);
+		if (!sys_admin)
 			return -EPERM;
 		if (copy_from_user(&req, argp, sizeof(req)))
 			return -EFAULT;
@@ -682,18 +747,37 @@ static long uwcc_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 static ssize_t uwcc_dev_read(struct file *filp, char __user *buf,
 			     size_t count, loff_t *ppos)
 {
+	struct uwcc_file_ctx *ctx = filp->private_data;
 	struct uwcc_wmi_event ev;
+	u64 cur_seq, next_seq = 0, skipped = 0;
 	int ret;
 
 	(void)ppos;
+
+	if (!ctx)
+		return -EINVAL;
 
 	if (count < sizeof(ev))
 		return -EINVAL;
 
 	for (;;) {
-		if (uwcc_rs_wmi_pop(&ev)) {
+		spin_lock(&ctx->lock);
+		cur_seq = ctx->read_seq;
+		spin_unlock(&ctx->lock);
+
+		if (uwcc_rs_wmi_peek(cur_seq, &ev, &next_seq, &skipped)) {
 			if (copy_to_user(buf, &ev, sizeof(ev)))
 				return -EFAULT;
+
+			spin_lock(&ctx->lock);
+			if (ctx->read_seq < next_seq)
+				ctx->read_seq = next_seq;
+			spin_unlock(&ctx->lock);
+
+			if (skipped > 0)
+				pr_warn_ratelimited("uwcc_rs: WMI reader overrun, skipped %llu events\n",
+						    (unsigned long long)skipped);
+
 			return (ssize_t)sizeof(ev);
 		}
 
@@ -704,7 +788,7 @@ static ssize_t uwcc_dev_read(struct file *filp, char __user *buf,
 			return -EAGAIN;
 
 		ret = wait_event_interruptible(uwcc_wmi_wq,
-					       uwcc_rs_wmi_has_data_or_shutdown());
+					       uwcc_rs_wmi_has_data_or_shutdown_at(cur_seq));
 		if (ret)
 			return -ERESTARTSYS;
 	}
@@ -712,11 +796,20 @@ static ssize_t uwcc_dev_read(struct file *filp, char __user *buf,
 
 static __poll_t uwcc_dev_poll(struct file *filp, struct poll_table_struct *wait)
 {
+	struct uwcc_file_ctx *ctx = filp->private_data;
 	__poll_t mask = 0;
+	u64 cur_seq;
+
+	if (!ctx)
+		return EPOLLERR;
 
 	poll_wait(filp, &uwcc_wmi_wq, wait);
 
-	if (uwcc_rs_wmi_has_data())
+	spin_lock(&ctx->lock);
+	cur_seq = ctx->read_seq;
+	spin_unlock(&ctx->lock);
+
+	if (uwcc_rs_wmi_has_data_at(cur_seq))
 		mask |= EPOLLIN | EPOLLRDNORM;
 	else if (!uwcc_rs_is_ready())
 		mask |= EPOLLHUP;
@@ -727,6 +820,7 @@ static __poll_t uwcc_dev_poll(struct file *filp, struct poll_table_struct *wait)
 static const struct file_operations uwcc_fops = {
 	.owner = THIS_MODULE,
 	.open = uwcc_dev_open,
+	.release = uwcc_dev_release,
 	.unlocked_ioctl = uwcc_dev_ioctl,
 	.compat_ioctl = compat_ptr_ioctl,
 	.read = uwcc_dev_read,
@@ -1120,10 +1214,12 @@ int uwcc_acpi_init(struct uwcc_acpi_caps *out_caps)
 	mutex_unlock(&uwcc_ec_lock);
 
 #if IS_ENABLED(CONFIG_ACPI_WMI)
+	atomic_set(&uwcc_wmi_bound, 0);
 	if (wmi_has_guid(UWCC_WMI_EVENT_GUID)) {
 		if (wmi_driver_register(&uwcc_wmi_driver) == 0) {
 			uwcc_wmi_registered = true;
-			flags |= UWCC_FLAG_HAS_WMI_EVENTS;
+			if (atomic_read(&uwcc_wmi_bound) > 0)
+				flags |= UWCC_FLAG_HAS_WMI_EVENTS;
 		}
 	}
 #endif
@@ -1140,6 +1236,7 @@ void uwcc_acpi_exit(void)
 	if (uwcc_wmi_registered) {
 		wmi_driver_unregister(&uwcc_wmi_driver);
 		uwcc_wmi_registered = false;
+		atomic_set(&uwcc_wmi_bound, 0);
 	}
 #endif
 
@@ -1183,12 +1280,18 @@ u64 uwcc_ktime_get_ns(void)
 
 void uwcc_wmi_wake_readers(void)
 {
-	wake_up_interruptible(&uwcc_wmi_wq);
+	wake_up_interruptible_all(&uwcc_wmi_wq);
 }
 
 void uwcc_wmi_wake_all(void)
 {
 	wake_up_interruptible_all(&uwcc_wmi_wq);
+}
+
+void uwcc_wmi_warn_overflow(u64 dropped_total)
+{
+	pr_warn_ratelimited("uwcc_rs: WMI event ring buffer overflow (total overwritten: %llu)\n",
+			    (unsigned long long)dropped_total);
 }
 
 #endif /* __KERNEL__ */

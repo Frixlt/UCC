@@ -138,45 +138,129 @@ fn parse_max_amd_freq_mhz(content: &str) -> Option<f64> {
     best
 }
 
-/// Reads Intel iGPU frequency, max frequency, and strictly per-GPU hwmon sensors (`i915` or `xe`).
-/// Never substitutes CPU package temperature for GPU temperature (`M7.2`).
-pub fn read_intel_igpu_sysfs(sysfs: &dyn Sysfs, card_dir: &Path, now: Instant) -> IGpuSnapshot {
-    let i915_cur = card_dir.join("gt_act_freq_mhz");
-    let i915_multi_gt_cur = card_dir.join("gt/gt0/rps_act_freq_mhz");
-    let (freq_path, fallback_freq_path, max_path) = if sysfs.exists(&i915_cur) {
-        (
-            i915_cur,
-            card_dir.join("gt_cur_freq_mhz"),
-            card_dir.join("gt_RP0_freq_mhz"),
-        )
-    } else if sysfs.exists(&i915_multi_gt_cur) {
-        (
-            i915_multi_gt_cur,
-            card_dir.join("gt/gt0/rps_cur_freq_mhz"),
-            card_dir.join("gt/gt0/rps_RP0_freq_mhz"),
-        )
-    } else {
-        (
-            card_dir.join("device/tile0/gt0/freq0/act_freq"),
-            card_dir.join("device/tile0/gt0/freq0/cur_freq"),
-            card_dir.join("device/tile0/gt0/freq0/rp0_freq"),
-        )
-    };
-
+fn read_intel_freq_pair(sysfs: &dyn Sysfs, act_path: &Path, cur_path: &Path) -> Option<f64> {
     // Intel xe/i915 drops `act_freq` to 0 during brief RC6 C-state idle windows while
     // `cur_freq` still reflects the requested active clock; fall back to `cur_freq` when > 0.
-    let raw_act = read_i64(sysfs, &freq_path).filter(|&v| v >= 0);
-    let raw_cur = read_i64(sysfs, &fallback_freq_path).filter(|&v| v > 0);
-    let core_freq_mhz = match (raw_act, raw_cur) {
+    let raw_act = read_i64(sysfs, act_path).filter(|&v| v >= 0);
+    let raw_cur = read_i64(sysfs, cur_path).filter(|&v| v > 0);
+    match (raw_act, raw_cur) {
         (Some(v), _) if v > 0 => Some(v as f64),
         (_, Some(cur)) => Some(cur as f64),
         (Some(0), None) => Some(0.0),
         (None, None) => None,
         (Some(v), None) => Some(v as f64),
+    }
+}
+
+fn read_intel_freq_from_dirs(
+    sysfs: &dyn Sysfs,
+    dirs: &[PathBuf],
+    act_name: &str,
+    cur_name: &str,
+    max_name: &str,
+) -> (Option<f64>, Option<f64>) {
+    let mut best_cur: Option<f64> = None;
+    let mut best_max: Option<f64> = None;
+    for dir in dirs {
+        if let Some(f) = read_intel_freq_pair(sysfs, &dir.join(act_name), &dir.join(cur_name)) {
+            best_cur = Some(best_cur.map_or(f, |prev| prev.max(f)));
+        }
+        if let Some(m) = read_i64(sysfs, &dir.join(max_name))
+            .filter(|&v| v >= 0)
+            .map(|v| v as f64)
+        {
+            best_max = Some(best_max.map_or(m, |prev| prev.max(m)));
+        }
+    }
+    (best_cur, best_max)
+}
+
+fn is_numbered_subdir(path: &Path, prefix: &str) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| {
+            name.len() > prefix.len()
+                && name.starts_with(prefix)
+                && name[prefix.len()..].bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
+/// Reads Intel iGPU frequency, max frequency, and strictly per-GPU hwmon sensors (`i915` or `xe`).
+/// Never substitutes CPU package temperature for GPU temperature (`M7.2`).
+pub fn read_intel_igpu_sysfs(sysfs: &dyn Sysfs, card_dir: &Path, now: Instant) -> IGpuSnapshot {
+    // 1. Multi-GT i915 (`cardN/gt/gt*/rps_*_freq_mhz`)
+    let mut i915_gt_dirs: Vec<PathBuf> = sysfs
+        .read_dir(&card_dir.join("gt"))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| is_numbered_subdir(p, "gt"))
+        .collect();
+    i915_gt_dirs.sort();
+    if i915_gt_dirs.is_empty() {
+        let gt0 = card_dir.join("gt/gt0");
+        if sysfs.exists(&gt0.join("rps_act_freq_mhz"))
+            || sysfs.exists(&gt0.join("rps_cur_freq_mhz"))
+            || sysfs.exists(&gt0.join("rps_RP0_freq_mhz"))
+        {
+            i915_gt_dirs.push(gt0);
+        }
+    }
+
+    let (mut core_freq_mhz, mut max_core_freq_mhz) = if !i915_gt_dirs.is_empty() {
+        read_intel_freq_from_dirs(
+            sysfs,
+            &i915_gt_dirs,
+            "rps_act_freq_mhz",
+            "rps_cur_freq_mhz",
+            "rps_RP0_freq_mhz",
+        )
+    } else {
+        (None, None)
     };
-    let max_core_freq_mhz = read_i64(sysfs, &max_path)
-        .filter(|&v| v >= 0)
-        .map(|v| v as f64);
+
+    // 2. Legacy single-GT i915 (`cardN/gt_*_freq_mhz`)
+    if core_freq_mhz.is_none() && max_core_freq_mhz.is_none() {
+        let legacy_act = card_dir.join("gt_act_freq_mhz");
+        let legacy_cur = card_dir.join("gt_cur_freq_mhz");
+        let legacy_max = card_dir.join("gt_RP0_freq_mhz");
+        if sysfs.exists(&legacy_act) || sysfs.exists(&legacy_cur) || sysfs.exists(&legacy_max) {
+            core_freq_mhz = read_intel_freq_pair(sysfs, &legacy_act, &legacy_cur);
+            max_core_freq_mhz = read_i64(sysfs, &legacy_max)
+                .filter(|&v| v >= 0)
+                .map(|v| v as f64);
+        }
+    }
+
+    // 3. Multi-tile/multi-GT xe (`cardN/device/tile*/gt*/freq0/*_freq`)
+    if core_freq_mhz.is_none() && max_core_freq_mhz.is_none() {
+        let mut xe_freq_dirs = Vec::new();
+        let mut tile_dirs: Vec<PathBuf> = sysfs
+            .read_dir(&card_dir.join("device"))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| is_numbered_subdir(p, "tile"))
+            .collect();
+        tile_dirs.sort();
+        for tile in tile_dirs {
+            let mut gts: Vec<PathBuf> = sysfs
+                .read_dir(&tile)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|p| is_numbered_subdir(p, "gt"))
+                .collect();
+            gts.sort();
+            for gt in gts {
+                xe_freq_dirs.push(gt.join("freq0"));
+            }
+        }
+        if xe_freq_dirs.is_empty() {
+            xe_freq_dirs.push(card_dir.join("device/tile0/gt0/freq0"));
+        }
+        let (xe_cur, xe_max) =
+            read_intel_freq_from_dirs(sysfs, &xe_freq_dirs, "act_freq", "cur_freq", "rp0_freq");
+        core_freq_mhz = xe_cur;
+        max_core_freq_mhz = xe_max;
+    }
 
     let mut temp_c = None;
     let mut power_w = None;
@@ -283,6 +367,12 @@ fn resolve_card_cpu_package_id(
     }
     let mut packages = BTreeSet::new();
     for cpu_id in cpus {
+        let online_path = sys_root.join(format!("sys/devices/system/cpu/cpu{cpu_id}/online"));
+        if let Ok(online) = sysfs.read(&online_path) {
+            if online.trim() == "0" {
+                continue;
+            }
+        }
         let pkg_path = sys_root.join(format!(
             "sys/devices/system/cpu/cpu{cpu_id}/topology/physical_package_id"
         ));
@@ -405,7 +495,11 @@ pub fn nvidia_device_telemetry_due(sysfs: &dyn Sysfs, cycle: u32, dev_path: &Pat
     let Ok(status) = sysfs.read(&dev_path.join("power/runtime_status")) else {
         return false;
     };
-    if status.trim() != "active" {
+    let status_trimmed = status.trim();
+    if status_trimmed == "unsupported" {
+        return true;
+    }
+    if status_trimmed != "active" {
         return false;
     }
     let control = sysfs

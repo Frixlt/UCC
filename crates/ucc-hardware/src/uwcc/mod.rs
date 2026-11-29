@@ -458,16 +458,28 @@ impl SmrwPowerLimits {
         let (ctgp_min_w, ctgp_max_w) = read_pair(3);
         let (dynamic_boost_min_w, dynamic_boost_max_w) = read_pair(4);
 
+        let sentinel = i32::from(u16::MAX);
         if pl1_min_w <= 0
             || pl1_min_w > pl1_max_w
+            || pl1_max_w > 255
+            || pl1_max_w == sentinel
             || pl2_min_w <= 0
             || pl2_min_w > pl2_max_w
+            || pl2_max_w > 255
+            || pl2_max_w == sentinel
             || pl4_min_w <= 0
             || pl4_min_w > pl4_max_w
+            || pl4_max_w > 500
+            || pl4_max_w == sentinel
             || ctgp_min_w <= 0
             || ctgp_min_w > ctgp_max_w
+            || ctgp_max_w > 300
+            || ctgp_max_w == sentinel
+            || (ctgp_max_w - ctgp_min_w) > 254
             || dynamic_boost_min_w < 0
             || dynamic_boost_min_w > dynamic_boost_max_w
+            || dynamic_boost_max_w > 100
+            || dynamic_boost_max_w == sentinel
         {
             return None;
         }
@@ -920,9 +932,10 @@ impl Drop for UwccBackend {
             if self.is_chassis_0x1a() {
                 fan_clear_mask |= uwcc_ec_reg::FAN_MODE_HIGH_BIT | uwcc_ec_reg::FAN_MODE_TURBO_BIT;
             }
-            let _ = self.rmw_ec_bits(uwcc_ec_reg::FAN_MANUAL_MODE, 0, fan_clear_mask);
-            // 2. On 0x1A, clear CUME (0x0727 BIT(6), preserving PL4D BIT(7)) and 0x0726 BIT(7).
-            if self.is_chassis_0x1a() {
+            let fan_clear_res = self.rmw_ec_bits(uwcc_ec_reg::FAN_MANUAL_MODE, 0, fan_clear_mask);
+            // 2. On 0x1A, clear CUME (0x0727 BIT(6), preserving PL4D BIT(7)) and 0x0726 BIT(7)
+            //    only if UFME was cleared above, avoiding a drop into 45 W Office mode.
+            if fan_clear_res.is_ok() && self.is_chassis_0x1a() {
                 let _ = self.disable_custom_mode_0x1a();
             }
             // 3. Release AP_EXIST (0x0741 BIT(0)) on all EC chassis so the physical mode button
@@ -936,13 +949,61 @@ impl Drop for UwccBackend {
     }
 }
 
+fn merge_ec_factory_tdp_ceilings(
+    transport: &dyn UwccTransport,
+    flags: u32,
+    pl4_doubled: bool,
+    limits: &mut SmrwPowerLimits,
+) {
+    // Merge optional EC factory Turbo ceiling registers (0x07A7..=0x07A9) ONLY when
+    // 0x078E BIT(6) (RamFan 1.5 capable) is set; otherwise 0x07A7..=0x07A9 is Battery Saver.
+    if (flags & UWCC_FLAG_HAS_EC) == 0 || !transport.is_available() {
+        return;
+    }
+    let has_ramfan15 = transport
+        .ec_read(uwcc_ec_reg::FAN_CTRL_CAPS)
+        .is_ok_and(|v| (v & uwcc_ec_reg::FAN_CTRL_CAPS_RAMFAN15_BIT) != 0);
+    if !has_ramfan15 {
+        return;
+    }
+    if let Ok(ec_pl1) = transport.ec_read(uwcc_ec_reg::TDP_FACTORY_PL1_MAX) {
+        if (15..u8::MAX).contains(&ec_pl1) {
+            limits.pl1_max_w = limits.pl1_max_w.max(i32::from(ec_pl1));
+        }
+    }
+    if let Ok(ec_pl2) = transport.ec_read(uwcc_ec_reg::TDP_FACTORY_PL2_MAX) {
+        if (15..u8::MAX).contains(&ec_pl2) {
+            limits.pl2_max_w = limits.pl2_max_w.max(i32::from(ec_pl2));
+        }
+    }
+    if let Ok(ec_pl4) = transport.ec_read(uwcc_ec_reg::TDP_FACTORY_PL4_MAX) {
+        if (15..u8::MAX).contains(&ec_pl4) {
+            let ec_pl4_w = if pl4_doubled {
+                i32::from(ec_pl4) * 2
+            } else {
+                i32::from(ec_pl4)
+            };
+            limits.pl4_max_w = limits.pl4_max_w.max(ec_pl4_w);
+        }
+    }
+}
+
 fn probe_smrw_limits(
     transport: &dyn UwccTransport,
     flags: u32,
     pl4_doubled: bool,
 ) -> SmrwPowerLimits {
+    let fallback_default = || {
+        let mut limits = SmrwPowerLimits::chassis_0x1a_default();
+        if pl4_doubled {
+            limits.pl4_max_w = 500;
+        }
+        merge_ec_factory_tdp_ceilings(transport, flags, pl4_doubled, &mut limits);
+        limits
+    };
+
     if !transport.is_available() || (flags & UWCC_FLAG_HAS_SMRW) == 0 {
-        return SmrwPowerLimits::chassis_0x1a_default();
+        return fallback_default();
     }
     // 1. Prefer native 12-byte INOU0000 SMRW read (zero AE_AML_BUFFER_LIMIT in kernel dmesg).
     let req12 = UwccSmrw {
@@ -955,35 +1016,7 @@ fn probe_smrw_limits(
             if pl4_doubled {
                 limits.pl4_max_w = limits.pl4_max_w.saturating_mul(2);
             }
-            // Merge optional EC factory Turbo ceiling registers (0x07A7..=0x07A9) ONLY when
-            // 0x078E BIT(6) (RamFan 1.5 capable) is set; otherwise 0x07A7..=0x07A9 is Battery Saver.
-            if (flags & UWCC_FLAG_HAS_EC) != 0 {
-                let has_ramfan15 = transport
-                    .ec_read(uwcc_ec_reg::FAN_CTRL_CAPS)
-                    .is_ok_and(|v| (v & uwcc_ec_reg::FAN_CTRL_CAPS_RAMFAN15_BIT) != 0);
-                if has_ramfan15 {
-                    if let Ok(ec_pl1) = transport.ec_read(uwcc_ec_reg::TDP_FACTORY_PL1_MAX) {
-                        if (15..u8::MAX).contains(&ec_pl1) {
-                            limits.pl1_max_w = limits.pl1_max_w.max(i32::from(ec_pl1));
-                        }
-                    }
-                    if let Ok(ec_pl2) = transport.ec_read(uwcc_ec_reg::TDP_FACTORY_PL2_MAX) {
-                        if (15..u8::MAX).contains(&ec_pl2) {
-                            limits.pl2_max_w = limits.pl2_max_w.max(i32::from(ec_pl2));
-                        }
-                    }
-                    if let Ok(ec_pl4) = transport.ec_read(uwcc_ec_reg::TDP_FACTORY_PL4_MAX) {
-                        if (15..u8::MAX).contains(&ec_pl4) {
-                            let ec_pl4_w = if pl4_doubled {
-                                i32::from(ec_pl4) * 2
-                            } else {
-                                i32::from(ec_pl4)
-                            };
-                            limits.pl4_max_w = limits.pl4_max_w.max(ec_pl4_w);
-                        }
-                    }
-                }
-            }
+            merge_ec_factory_tdp_ceilings(transport, flags, pl4_doubled, &mut limits);
             return limits;
         }
     }
@@ -994,11 +1027,16 @@ fn probe_smrw_limits(
         len: SMRW_POWER_LIMITS_LEN,
         data: [0u8; UWCC_SMRW_MAX_LEN],
     };
-    transport
+    if let Some(mut limits) = transport
         .smrw(req20)
         .ok()
         .and_then(|resp| SmrwPowerLimits::decode(&resp.data))
-        .unwrap_or_else(SmrwPowerLimits::chassis_0x1a_default)
+    {
+        merge_ec_factory_tdp_ceilings(transport, flags, pl4_doubled, &mut limits);
+        return limits;
+    }
+
+    fallback_default()
 }
 
 /// Combines tachometer high/low bytes into RPM with sane upper bound validation.
@@ -1101,10 +1139,11 @@ impl PlatformBackend for UwccBackend {
         // Compute combined CPU/GPU manual targets so shared FAN_MODE_BOOST (0x0751 BIT(6)) and
         // RamFan 1.5 split tables account for BOTH fans instead of letting a cooler GPU overwrite
         // a 100% CPU fan target.
-        let mut next_targets = *self
+        let mut targets_guard = self
             .manual_fan_targets
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let mut next_targets = *targets_guard;
         next_targets[fan_idx] = Some(percent);
         let cpu_target = next_targets[0].unwrap_or(percent);
         let gpu_target = next_targets[1].unwrap_or(percent);
@@ -1163,10 +1202,7 @@ impl PlatformBackend for UwccBackend {
                 return Err(err);
             }
 
-            *self
-                .manual_fan_targets
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = next_targets;
+            *targets_guard = next_targets;
             return Ok(());
         }
 
@@ -1259,19 +1295,17 @@ impl PlatformBackend for UwccBackend {
             rollback_0x1a(saved_0x1a);
             return Err(err);
         }
-        *self
-            .manual_fan_targets
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = next_targets;
+        *targets_guard = next_targets;
         Ok(())
     }
 
     fn set_fans_auto(&self) -> Result<(), PlatformError> {
         self.require_ec()?;
-        *self
+        let mut targets_guard = self
             .manual_fan_targets
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = [None, None];
+            .unwrap_or_else(|e| e.into_inner());
+        *targets_guard = [None, None];
         self.explicit_fan_boost.store(false, Ordering::Release);
         let ramfan_res = self.ramfan.restore_firmware_auto();
         let ec_res = self
@@ -1326,13 +1360,12 @@ impl PlatformBackend for UwccBackend {
             // On Uniwill 0x1A, custom PL1/PL2/PL4 only take effect in Custom mode (CUME + 0x0726
             // BIT(7) + AP_OEM BIT(0) + UFME); otherwise EC caps CPU at 45 W or zeroes 0x0783..=0x0785.
             self.enable_custom_mode_0x1a()?;
-        } else if let Ok(prev_oem) = self.transport.ec_read(uwcc_ec_reg::AP_OEM) {
-            if (prev_oem & uwcc_ec_reg::AP_OEM_ENABLE_MANUAL_CTRL_BIT) == 0 {
-                self.transport.ec_write(
-                    uwcc_ec_reg::AP_OEM,
-                    prev_oem | uwcc_ec_reg::AP_OEM_ENABLE_MANUAL_CTRL_BIT,
-                )?;
-            }
+        } else {
+            self.rmw_ec_bits(
+                uwcc_ec_reg::AP_OEM,
+                uwcc_ec_reg::AP_OEM_ENABLE_MANUAL_CTRL_BIT,
+                0,
+            )?;
         }
         self.transport.ec_write(reg, raw)
     }
@@ -1394,16 +1427,16 @@ impl PlatformBackend for UwccBackend {
                         uwcc_ec_reg::FAN_MODE_TURBO_BIT,
                     )
                 }
-                // 2 = Balanced / Gaming (CUME cleared, UFME/TBME/HIGH cleared)
+                // 2 = Balanced / Gaming (clear UFME/TBME/HIGH before CUME to avoid 45 W Office mode)
                 2 => {
-                    self.disable_custom_mode_0x1a()?;
                     self.rmw_ec_bits(
                         uwcc_ec_reg::FAN_MANUAL_MODE,
                         0,
                         uwcc_ec_reg::FAN_MODE_USER_BIT
                             | uwcc_ec_reg::FAN_MODE_TURBO_BIT
                             | uwcc_ec_reg::FAN_MODE_HIGH_BIT,
-                    )
+                    )?;
+                    self.disable_custom_mode_0x1a()
                 }
                 // 3 = Enthusiast / Custom (white LED, full user TDP & fan control)
                 3 => self.enable_custom_mode_0x1a(),
@@ -1466,7 +1499,15 @@ impl PlatformBackend for UwccBackend {
 
     fn read_tcc_offset(&self) -> Result<u8, PlatformError> {
         self.require_ec()?;
-        Ok(self.transport.ec_read(uwcc_ec_reg::TCC_OFFSET_READ)? & uwcc_ec_reg::TCC_OFFSET_MASK)
+        let raw = self.transport.ec_read(uwcc_ec_reg::TCC_OFFSET_READ)?;
+        if raw == u8::MAX {
+            return Err(PlatformError::Unavailable);
+        }
+        let offset = raw & uwcc_ec_reg::TCC_OFFSET_MASK;
+        if offset > MAX_TCC_OFFSET_C {
+            return Err(PlatformError::Unavailable);
+        }
+        Ok(offset)
     }
 
     fn set_tcc_offset(&self, offset_c: u8) -> Result<(), PlatformError> {
@@ -1532,15 +1573,24 @@ impl PlatformBackend for UwccBackend {
 
     fn read_dynamic_boost_watts(&self) -> Result<i32, PlatformError> {
         self.require_ec()?;
-        let db_override_active = self
-            .transport
-            .ec_read(uwcc_ec_reg::CTGP_DB_CTRL)
-            .is_ok_and(|ctrl| (ctrl & uwcc_ec_reg::CTGP_DB_DB_ENABLE_BIT) != 0);
-        if db_override_active {
-            if let Ok(raw) = self.transport.ec_read(uwcc_ec_reg::DYNAMIC_BOOST_WATTS) {
-                if raw != u8::MAX {
-                    return Ok(i32::from(raw));
+        if let Ok(ctrl) = self.transport.ec_read(uwcc_ec_reg::CTGP_DB_CTRL) {
+            if (ctrl & uwcc_ec_reg::CTGP_DB_DB_ENABLE_BIT) != 0 {
+                if let Ok(raw) = self.transport.ec_read(uwcc_ec_reg::DYNAMIC_BOOST_WATTS) {
+                    if raw != u8::MAX {
+                        return Ok(i32::from(raw));
+                    }
                 }
+            } else if (ctrl & uwcc_ec_reg::CTGP_DB_GENERAL_ENABLE_BIT) != 0
+                && self
+                    .transport
+                    .ec_read(uwcc_ec_reg::DYNAMIC_BOOST_WATTS)
+                    .is_ok_and(|raw| raw == 0)
+                && self
+                    .transport
+                    .ec_read(uwcc_ec_reg::DB_TPP_TARGET)
+                    .is_ok_and(|tpp| tpp == 0)
+            {
+                return Ok(0);
             }
         }
         if let Ok(live) = self.transport.ec_read(uwcc_ec_reg::DB_LIVE_WATTS) {

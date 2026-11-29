@@ -21,11 +21,13 @@ pub struct WmiEvent {
 
 const _: () = assert!(core::mem::size_of::<WmiEvent>() == 16);
 
-/// Fixed-size FIFO ring buffer with oldest-drop overwrite semantics.
+/// Fixed-size FIFO ring buffer with monotonic sequence numbers and oldest-drop overwrite semantics.
+///
+/// Supports multiple independent readers via per-fd monotonic `read_seq` cursors
+/// (`open_cursor` / `peek_at` / `has_data_at`) as well as legacy destructive `pop`.
 pub(crate) struct WmiRingBuffer {
     entries: [WmiEvent; WMI_RING_CAPACITY],
-    head: usize,
-    tail: usize,
+    write_seq: u64,
     len: usize,
     dropped: u64,
 }
@@ -39,30 +41,69 @@ impl WmiRingBuffer {
                 code: 0,
                 payload: 0,
             }; WMI_RING_CAPACITY],
-            head: 0,
-            tail: 0,
+            write_seq: 0,
             len: 0,
             dropped: 0,
         }
     }
 
+    /// Returns the monotonic sequence number of the oldest event currently retained.
+    #[inline]
+    pub(crate) const fn oldest_seq(&self) -> u64 {
+        self.write_seq.saturating_sub(self.len as u64)
+    }
+
+    /// Returns the next sequence number that will be assigned on `push()`.
+    #[cfg(test)]
+    #[inline]
+    pub(crate) const fn write_seq(&self) -> u64 {
+        self.write_seq
+    }
+
     /// Appends an event to the ring buffer.
     ///
     /// Returns `true` if inserted without overwriting an unread event, or
-    /// `false` if the buffer was full and the oldest entry was dropped.
+    /// `false` if the buffer was full and the oldest entry was overwritten.
     pub(crate) fn push(&mut self, event: WmiEvent) -> bool {
         let mut no_drop = true;
         if self.len == WMI_RING_CAPACITY {
-            self.tail = (self.tail + 1) % WMI_RING_CAPACITY;
-            self.len -= 1;
             self.dropped = self.dropped.saturating_add(1);
             no_drop = false;
+        } else {
+            self.len += 1;
         }
 
-        self.entries[self.head] = event;
-        self.head = (self.head + 1) % WMI_RING_CAPACITY;
-        self.len += 1;
+        let slot = (self.write_seq % (WMI_RING_CAPACITY as u64)) as usize;
+        self.entries[slot] = event;
+        self.write_seq = self.write_seq.wrapping_add(1);
         no_drop
+    }
+
+    /// Peeks the next unread event for a reader at monotonic cursor `read_seq`.
+    ///
+    /// Returns `Some((event, next_seq, skipped))` without mutating the ring buffer.
+    /// If `read_seq` fell behind the oldest retained entry, it resyncs to `oldest_seq()`
+    /// and reports the number of skipped events in `skipped`.
+    pub(crate) fn peek_at(&self, read_seq: u64) -> Option<(WmiEvent, u64, u64)> {
+        if read_seq >= self.write_seq || self.len == 0 {
+            return None;
+        }
+
+        let oldest = self.oldest_seq();
+        let (effective_seq, skipped) = if read_seq < oldest {
+            (oldest, oldest - read_seq)
+        } else {
+            (read_seq, 0)
+        };
+
+        let slot = (effective_seq % (WMI_RING_CAPACITY as u64)) as usize;
+        Some((self.entries[slot], effective_seq + 1, skipped))
+    }
+
+    /// Returns `true` if there is at least one unread event at or after `read_seq`.
+    #[inline]
+    pub(crate) const fn has_data_at(&self, read_seq: u64) -> bool {
+        self.len > 0 && read_seq < self.write_seq
     }
 
     /// Removes and returns the oldest event, or `None` if empty.
@@ -71,8 +112,9 @@ impl WmiRingBuffer {
             return None;
         }
 
-        let event = self.entries[self.tail];
-        self.tail = (self.tail + 1) % WMI_RING_CAPACITY;
+        let oldest = self.oldest_seq();
+        let slot = (oldest % (WMI_RING_CAPACITY as u64)) as usize;
+        let event = self.entries[slot];
         self.len -= 1;
         Some(event)
     }
@@ -98,16 +140,13 @@ impl WmiRingBuffer {
     }
 
     /// Returns the total number of overwritten events since initialization.
-    #[cfg(test)]
     #[inline]
     pub(crate) const fn dropped_count(&self) -> u64 {
         self.dropped
     }
 
-    /// Empties all queued events while preserving the dropped counter.
+    /// Empties all queued events while preserving the dropped counter and monotonic `write_seq`.
     pub(crate) fn clear(&mut self) {
-        self.head = 0;
-        self.tail = 0;
         self.len = 0;
     }
 }
@@ -250,5 +289,62 @@ mod tests {
         assert_eq!(rb.len(), 0);
         assert_eq!(rb.pop(), None);
         assert_eq!(rb.dropped_count(), expected_dropped);
+    }
+
+    #[test]
+    fn multi_reader_independent_cursors_and_overrun_resync() {
+        let mut rb = WmiRingBuffer::new();
+        let mut cursor_a = rb.oldest_seq();
+        let mut cursor_b = rb.oldest_seq();
+        assert!(!rb.has_data_at(cursor_a));
+        assert_eq!(rb.peek_at(cursor_a), None);
+
+        for i in 0..3u32 {
+            assert!(rb.push(WmiEvent {
+                timestamp_ns: (i as u64) * 100,
+                code: 0x10 + i,
+                payload: i,
+            }));
+        }
+
+        // Reader A reads all 3 events without stealing from Reader B.
+        for i in 0..3u32 {
+            assert!(rb.has_data_at(cursor_a));
+            let (ev, next_seq, skipped) = rb.peek_at(cursor_a).expect("event for A");
+            assert_eq!(ev.code, 0x10 + i);
+            assert_eq!(skipped, 0);
+            // Peek without advancing must return the exact same event (copy_to_user retry safety).
+            let (ev_retry, next_retry, skipped_retry) = rb.peek_at(cursor_a).expect("retry for A");
+            assert_eq!(ev_retry, ev);
+            assert_eq!(next_retry, next_seq);
+            assert_eq!(skipped_retry, 0);
+            cursor_a = next_seq;
+        }
+        assert!(!rb.has_data_at(cursor_a));
+        assert_eq!(cursor_a, rb.write_seq());
+
+        // Reader B still sees event 0.
+        let (ev_b0, next_b0, skipped_b0) = rb.peek_at(cursor_b).expect("event 0 for B");
+        assert_eq!(ev_b0.code, 0x10);
+        assert_eq!(skipped_b0, 0);
+        cursor_b = next_b0;
+
+        // Overflow the ring by pushing WMI_RING_CAPACITY + 5 more events while B stalls.
+        for i in 3..(WMI_RING_CAPACITY as u32 + 8) {
+            let _ = rb.push(WmiEvent {
+                timestamp_ns: (i as u64) * 100,
+                code: 0x10 + i,
+                payload: i,
+            });
+        }
+
+        // Reader B must resync to oldest_seq() and report skipped count.
+        let expected_oldest = rb.oldest_seq();
+        let expected_skipped = expected_oldest - cursor_b;
+        assert!(expected_skipped > 0);
+        let (ev_resync, next_resync, skipped) = rb.peek_at(cursor_b).expect("resync for B");
+        assert_eq!(skipped, expected_skipped);
+        assert_eq!(ev_resync.code, 0x10 + expected_oldest as u32);
+        assert_eq!(next_resync, expected_oldest + 1);
     }
 }

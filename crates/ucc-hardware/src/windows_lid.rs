@@ -341,13 +341,11 @@ impl WindowsLidMonitor {
 
     /// Unregisters the active lid switch notification handle if registered.
     pub fn unregister(&self) -> Result<(), WindowsLidError> {
-        let handle = self
-            .handle
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-            .ok_or(WindowsLidError::NotRegistered)?;
-        self.transport.unregister_lid_notification(handle)
+        let mut guard = self.handle.lock().unwrap_or_else(|e| e.into_inner());
+        let handle = (*guard).ok_or(WindowsLidError::NotRegistered)?;
+        self.transport.unregister_lid_notification(handle)?;
+        *guard = None;
+        Ok(())
     }
 
     /// Returns `true` while a notification handle is actively registered.

@@ -143,7 +143,16 @@ impl MetricsHistoryStore {
     pub fn set_horizon_seconds(&self, seconds: i32) {
         let clamped = seconds.clamp(Self::MIN_HORIZON_S, Self::MAX_HORIZON_S);
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        inner.horizon_ms = i64::from(clamped) * 1000;
+        let horizon_ms = i64::from(clamped) * 1000;
+        inner.horizon_ms = horizon_ms;
+        for buf in &mut inner.buffers {
+            if let Some(newest_ts) = buf.back().map(|p| p.timestamp_ms) {
+                let cutoff = newest_ts.saturating_sub(horizon_ms);
+                while buf.front().is_some_and(|p| p.timestamp_ms < cutoff) {
+                    buf.pop_front();
+                }
+            }
+        }
     }
 
     pub fn horizon_seconds(&self) -> i32 {
@@ -169,14 +178,24 @@ impl MetricsHistoryStore {
             timestamp_ms,
             value,
         };
-        if buf
-            .back()
-            .is_none_or(|last| last.timestamp_ms <= timestamp_ms)
-        {
-            buf.push_back(pt);
+        if let Some(last) = buf.back() {
+            if last.timestamp_ms <= timestamp_ms {
+                buf.push_back(pt);
+            } else if last.timestamp_ms.saturating_sub(timestamp_ms) >= horizon_ms {
+                // Large backward clock jump (NTP/RTC reset) that would otherwise evict all live samples.
+                while buf
+                    .back()
+                    .is_some_and(|entry| entry.timestamp_ms > timestamp_ms)
+                {
+                    buf.pop_back();
+                }
+                buf.push_back(pt);
+            } else {
+                let pos = buf.partition_point(|p| p.timestamp_ms <= timestamp_ms);
+                buf.insert(pos, pt);
+            }
         } else {
-            let idx = buf.partition_point(|existing| existing.timestamp_ms <= timestamp_ms);
-            buf.insert(idx, pt);
+            buf.push_back(pt);
         }
         let newest_ts = buf.back().map_or(timestamp_ms, |p| p.timestamp_ms);
         let cutoff = newest_ts.saturating_sub(horizon_ms);

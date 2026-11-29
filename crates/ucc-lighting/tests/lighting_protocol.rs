@@ -343,10 +343,25 @@ fn m_lgt_11_disco_animation_no_overflow_on_u64_max_and_hue_edge() {
 
     // On 1d07126 debug builds, `elapsed_ms / 90 * 137 + 41` panics with arithmetic overflow at u64::MAX.
     let base = RgbColor::new(255, 255, 255);
-    let _ = LightbarAnimation::Disco.frame(u64::MAX, base);
-    let _ = LightbarAnimation::Disco.frame(u64::MAX - 30, base);
-    let _ = LightbarAnimation::Disco.frame(0, base);
-    let _ = LightbarAnimation::Rainbow.frame(u64::MAX, base);
+    // u64::MAX % 90 == 15 (< 60), hue == (((u64::MAX / 90) % 360) * 137 + 41) % 360 == 121 -> (0, 255, 4).
+    assert_eq!(
+        LightbarAnimation::Disco.frame(u64::MAX, base),
+        RgbColor::new(0, 255, 4)
+    );
+    // (u64::MAX - 30) % 90 == 75 (>= 60) -> dark strobe phase (BLACK).
+    assert_eq!(
+        LightbarAnimation::Disco.frame(u64::MAX - 30, base),
+        RgbColor::BLACK
+    );
+    // elapsed_ms == 0 -> hue == 41 -> (255, 174, 0).
+    assert_eq!(
+        LightbarAnimation::Disco.frame(0, base),
+        RgbColor::new(255, 174, 0)
+    );
+    assert_eq!(
+        LightbarAnimation::Rainbow.frame(u64::MAX, base),
+        RgbColor::new(255, 0, 0)
+    );
 
     // Also guard against overflow in release builds where wrapping hides the bug silently.
     let lb_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lightbar.rs");

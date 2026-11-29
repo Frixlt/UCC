@@ -904,8 +904,12 @@ impl LightbarController {
             self.last_error = "Lightbar hardware unavailable".into();
             return Err(LightingError::Unavailable);
         };
-        let scaled =
-            ((brightness_val as f64) * (caps.max_brightness as f64) / 255.0).round() as u32;
+        let scaled = if brightness_val == 0 || caps.max_brightness == 0 {
+            0
+        } else {
+            (((brightness_val as f64) * (caps.max_brightness as f64) / 255.0).round() as u32)
+                .clamp(1, caps.max_brightness)
+        };
         if self.last_written_brightness == Some(scaled) {
             return Ok(());
         }

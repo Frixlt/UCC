@@ -13,6 +13,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+
+static SYSFS_ROOT_ENV_MUTEX: Mutex<()> = Mutex::new(());
 use tempfile::TempDir;
 use ucc_core::UccProfile;
 use ucc_hardware::ioctl::requests;
@@ -406,6 +408,9 @@ fn p0_05_sysfs_root_production_enforces_sys_proc_prefix_and_ignores_env() {
         }
     }
 
+    let _env_lock = SYSFS_ROOT_ENV_MUTEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let tmp = TempDir::new().unwrap();
     let _guard = EnvGuard(std::env::var("UCC_SYSFS_ROOT").ok());
     std::env::set_var("UCC_SYSFS_ROOT", tmp.path());
@@ -904,7 +909,7 @@ async fn p1_fan_worker_drop_synchronously_restores_fans_auto() {
         },
         Duration::from_millis(15),
     );
-    for _ in 0..50 {
+    for _ in 0..200 {
         if worker.latest_snapshot().is_some() {
             break;
         }

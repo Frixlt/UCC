@@ -123,6 +123,8 @@ pub enum BoostMode {
     Aggressive = 2,
     EfficientEnabled = 3,
     EfficientAggressive = 4,
+    AggressiveAtGuaranteed = 5,
+    EfficientAggressiveAtGuaranteed = 6,
 }
 
 impl BoostMode {
@@ -134,6 +136,8 @@ impl BoostMode {
             2 => Some(Self::Aggressive),
             3 => Some(Self::EfficientEnabled),
             4 => Some(Self::EfficientAggressive),
+            5 => Some(Self::AggressiveAtGuaranteed),
+            6 => Some(Self::EfficientAggressiveAtGuaranteed),
             _ => None,
         }
     }
@@ -464,13 +468,32 @@ impl WindowsPowerController {
                 "EPP percentage must be within 0..=100",
             ));
         }
+        let prev = self
+            .transport
+            .read_value_index(
+                source,
+                GUID_PROCESSOR_SETTINGS_SUBGROUP,
+                GUID_PROCESSOR_PERF_ENERGY_PREFERENCE,
+            )
+            .ok();
         self.transport.write_value_index(
             source,
             GUID_PROCESSOR_SETTINGS_SUBGROUP,
             GUID_PROCESSOR_PERF_ENERGY_PREFERENCE,
             percent,
         )?;
-        self.transport.apply_active_scheme()
+        if let Err(err) = self.transport.apply_active_scheme() {
+            if let Some(old) = prev {
+                let _ = self.transport.write_value_index(
+                    source,
+                    GUID_PROCESSOR_SETTINGS_SUBGROUP,
+                    GUID_PROCESSOR_PERF_ENERGY_PREFERENCE,
+                    old,
+                );
+            }
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Writes a UCC EPP preference string (`performance`, `balance_performance`, `balance_power`, `power`).
@@ -655,13 +678,32 @@ impl WindowsPowerController {
         source: WindowsPowerSource,
         max_mhz: u32,
     ) -> Result<(), WindowsPowerError> {
+        let prev = self
+            .transport
+            .read_value_index(
+                source,
+                GUID_PROCESSOR_SETTINGS_SUBGROUP,
+                GUID_PROCESSOR_FREQUENCY_MAXIMUM,
+            )
+            .ok();
         self.transport.write_value_index(
             source,
             GUID_PROCESSOR_SETTINGS_SUBGROUP,
             GUID_PROCESSOR_FREQUENCY_MAXIMUM,
             max_mhz,
         )?;
-        self.transport.apply_active_scheme()
+        if let Err(err) = self.transport.apply_active_scheme() {
+            if let Some(old) = prev {
+                let _ = self.transport.write_value_index(
+                    source,
+                    GUID_PROCESSOR_SETTINGS_SUBGROUP,
+                    GUID_PROCESSOR_FREQUENCY_MAXIMUM,
+                    old,
+                );
+            }
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Reads the active processor performance boost mode for `source`.
@@ -685,13 +727,32 @@ impl WindowsPowerController {
         source: WindowsPowerSource,
         mode: BoostMode,
     ) -> Result<(), WindowsPowerError> {
+        let prev = self
+            .transport
+            .read_value_index(
+                source,
+                GUID_PROCESSOR_SETTINGS_SUBGROUP,
+                GUID_PROCESSOR_PERF_BOOST_MODE,
+            )
+            .ok();
         self.transport.write_value_index(
             source,
             GUID_PROCESSOR_SETTINGS_SUBGROUP,
             GUID_PROCESSOR_PERF_BOOST_MODE,
             mode.as_raw(),
         )?;
-        self.transport.apply_active_scheme()
+        if let Err(err) = self.transport.apply_active_scheme() {
+            if let Some(old) = prev {
+                let _ = self.transport.write_value_index(
+                    source,
+                    GUID_PROCESSOR_SETTINGS_SUBGROUP,
+                    GUID_PROCESSOR_PERF_BOOST_MODE,
+                    old,
+                );
+            }
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Convenience toggle for processor turbo/boost (`true` = `Aggressive`, `false` = `Disabled`).

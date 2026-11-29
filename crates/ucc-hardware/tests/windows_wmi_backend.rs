@@ -302,7 +302,7 @@ fn extended_controls_charge_thresholds_switches_boost_and_ctgp() {
 
     // Fan boost.
     backend.set_fan_boost(true).unwrap();
-    assert_eq!(transport.get_reg(ec_reg::FAN_BOOST), Some(1));
+    assert_eq!(transport.get_reg(ec_reg::FAN_BOOST), Some(0x40));
     assert!(backend.read_fan_boost().unwrap());
     backend.set_fan_boost(false).unwrap();
     assert!(!backend.read_fan_boost().unwrap());

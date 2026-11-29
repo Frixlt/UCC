@@ -4,18 +4,33 @@
 //! over `zbus` (configurable bus name so both production `"org.bluez"` and isolated session-bus
 //! fake BlueZ test stands run through the exact same client entry points).
 
+#[cfg(feature = "bluez")]
 use crate::cooler::{
     CoolerController, CoolerError, CoolerPacketEncoder, GATT_CACHE_PURGE_FAILURE_THRESHOLD,
     NORDIC_UART_CHAR_RX, NORDIC_UART_CHAR_TX,
 };
+#[cfg(feature = "bluez")]
 use std::collections::HashMap;
+#[cfg(feature = "bluez")]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "bluez")]
 use std::time::{Duration, Instant};
+#[cfg(feature = "bluez")]
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+#[cfg(feature = "bluez")]
 use zbus::{Connection, Proxy};
 
+#[cfg(feature = "bluez")]
 const DEFAULT_GATT_RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(feature = "bluez")]
+const BLUEZ_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(feature = "bluez")]
 const GATT_POLL_INTERVAL: Duration = Duration::from_millis(25);
+#[cfg(feature = "bluez")]
 const BLUEZ_GATT_TIMEOUT: Duration = Duration::from_secs(3);
+#[cfg(feature = "bluez")]
+const STOP_NOTIFY_TIMEOUT: Duration = Duration::from_millis(500);
+#[cfg(feature = "bluez")]
 const MAX_DISCOVER_BACKOFF: Duration = Duration::from_secs(30);
 
 /// Supported LCT liquid cooler hardware revisions.
@@ -59,10 +74,23 @@ pub struct DiscoveredCooler {
     pub connected: bool,
 }
 
+fn normalize_non_empty(value: Option<&String>) -> Option<&str> {
+    value.map(|s| s.trim()).filter(|s| !s.is_empty())
+}
+
+fn normalize_mac(mac: &str) -> Option<String> {
+    let trimmed = mac.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.replace('-', ":").to_ascii_lowercase())
+}
+
 /// Selects the trusted LCT cooler from discovered BlueZ devices (`M5.5`).
 ///
-/// Matches exact MAC address first, then falls back to unique advertised name (handling rotating
-/// random BLE addresses without allowing impersonation when multiple candidates share a name).
+/// Strictly pins to a saved non-empty MAC address when present (without falling back to a generic
+/// model name), matches a unique saved name when no MAC is saved, or selects the sole discovered
+/// cooler when no saved identity is configured.
 pub fn select_cooler<'a>(
     devices: &'a [DiscoveredCooler],
     saved: Option<&SavedCoolerIdentity>,
@@ -72,23 +100,24 @@ pub fn select_cooler<'a>(
     }
 
     if let Some(id) = saved {
-        if id.address.is_some() || id.name.is_some() {
-            if let Some(ref addr) = id.address {
-                if let Some(found) = devices
-                    .iter()
-                    .find(|d| d.address.eq_ignore_ascii_case(addr))
-                {
-                    return Some(found);
-                }
-            }
-            if let Some(ref saved_name) = id.name {
-                let name_matches: Vec<&DiscoveredCooler> = devices
-                    .iter()
-                    .filter(|d| d.name.eq_ignore_ascii_case(saved_name))
-                    .collect();
-                if name_matches.len() == 1 {
-                    return Some(name_matches[0]);
-                }
+        let saved_addr = id.address.as_deref().and_then(normalize_mac);
+        let saved_name = normalize_non_empty(id.name.as_ref());
+
+        if let Some(ref target_addr) = saved_addr {
+            return devices.iter().find(|d| {
+                normalize_mac(&d.address)
+                    .as_deref()
+                    .is_some_and(|addr| addr == target_addr.as_str())
+            });
+        }
+
+        if let Some(target_name) = saved_name {
+            let name_matches: Vec<&DiscoveredCooler> = devices
+                .iter()
+                .filter(|d| d.name.trim().eq_ignore_ascii_case(target_name))
+                .collect();
+            if name_matches.len() == 1 {
+                return Some(name_matches[0]);
             }
             return None;
         }
@@ -101,15 +130,18 @@ pub fn select_cooler<'a>(
     }
 }
 
+#[cfg(feature = "bluez")]
 type ManagedObjectsMap = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedValue>>>;
 
 /// Production async BlueZ D-Bus GATT client (`org.bluez` by default).
+#[cfg(feature = "bluez")]
 #[derive(Clone)]
 pub struct BluezCoolerClient {
     conn: Connection,
     bus_name: String,
 }
 
+#[cfg(feature = "bluez")]
 impl BluezCoolerClient {
     /// Creates a client targeting `"org.bluez"` on the provided system D-Bus connection.
     pub fn new_system(conn: Connection) -> Self {
@@ -124,19 +156,37 @@ impl BluezCoolerClient {
         }
     }
 
+    async fn build_uncached_proxy(
+        &self,
+        path: &str,
+        interface: &str,
+        timeout: Duration,
+    ) -> Result<Proxy<'static>, CoolerError> {
+        if timeout.is_zero() {
+            return Err(CoolerError::NotConnected);
+        }
+        let builder = zbus::proxy::Builder::<Proxy>::new(&self.conn)
+            .destination(self.bus_name.clone())
+            .map_err(|_| CoolerError::NotConnected)?
+            .path(path.to_string())
+            .map_err(|_| CoolerError::NotConnected)?
+            .interface(interface.to_string())
+            .map_err(|_| CoolerError::NotConnected)?
+            .cache_properties(zbus::proxy::CacheProperties::No);
+        tokio::time::timeout(timeout, builder.build())
+            .await
+            .map_err(|_| CoolerError::NotConnected)?
+            .map_err(|_| CoolerError::NotConnected)
+    }
+
     async fn get_managed_objects(&self) -> Result<ManagedObjectsMap, CoolerError> {
-        let proxy = tokio::time::timeout(
-            BLUEZ_GATT_TIMEOUT,
-            Proxy::new(
-                &self.conn,
-                self.bus_name.as_str(),
+        let proxy = self
+            .build_uncached_proxy(
                 "/",
                 "org.freedesktop.DBus.ObjectManager",
-            ),
-        )
-        .await
-        .map_err(|_| CoolerError::NotConnected)?
-        .map_err(|_| CoolerError::NotConnected)?;
+                BLUEZ_GATT_TIMEOUT,
+            )
+            .await?;
 
         tokio::time::timeout(BLUEZ_GATT_TIMEOUT, proxy.call("GetManagedObjects", &()))
             .await
@@ -251,33 +301,34 @@ impl BluezCoolerClient {
         cooler: &DiscoveredCooler,
         gatt_timeout: Duration,
     ) -> Result<BluezGattSession, CoolerError> {
-        let deadline = tokio::time::Instant::now() + gatt_timeout;
-        let remaining_dev = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining_dev.is_zero() {
+        if gatt_timeout.is_zero() {
             return Err(CoolerError::NotConnected);
         }
-        let dev_builder = zbus::proxy::Builder::<Proxy>::new(&self.conn)
-            .destination(self.bus_name.clone())
-            .map_err(|_| CoolerError::NotConnected)?
-            .path(cooler.device_path.clone())
-            .map_err(|_| CoolerError::NotConnected)?
-            .interface("org.bluez.Device1")
-            .map_err(|_| CoolerError::NotConnected)?
-            .cache_properties(zbus::proxy::CacheProperties::No);
-        let dev_proxy = tokio::time::timeout(remaining_dev, dev_builder.build())
+
+        let dev_proxy = self
+            .build_uncached_proxy(
+                &cooler.device_path,
+                "org.bluez.Device1",
+                BLUEZ_CONNECT_TIMEOUT,
+            )
+            .await?;
+
+        match tokio::time::timeout(BLUEZ_CONNECT_TIMEOUT, dev_proxy.call_method("Connect", &()))
             .await
-            .map_err(|_| CoolerError::NotConnected)?
-            .map_err(|_| CoolerError::NotConnected)?;
-
-        let remaining_connect = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining_connect.is_zero() {
-            return Err(CoolerError::NotConnected);
-        }
-        match tokio::time::timeout(remaining_connect, dev_proxy.call_method("Connect", &())).await {
+        {
             Ok(Ok(_)) => {}
-            _ => return Err(CoolerError::NotConnected),
+            Err(_) => {
+                let _ = tokio::time::timeout(
+                    STOP_NOTIFY_TIMEOUT,
+                    dev_proxy.call_method("Disconnect", &()),
+                )
+                .await;
+                return Err(CoolerError::NotConnected);
+            }
+            Ok(Err(_)) => return Err(CoolerError::NotConnected),
         }
 
+        let deadline = tokio::time::Instant::now() + gatt_timeout;
         let (mut tx_opt, mut rx_opt) = (cooler.tx_char_path.clone(), cooler.rx_char_path.clone());
         if tx_opt.is_none() {
             loop {
@@ -310,34 +361,23 @@ impl BluezCoolerClient {
 
         let Some(tx_path) = tx_opt else {
             let _ = tokio::time::timeout(
-                Duration::from_millis(500),
+                STOP_NOTIFY_TIMEOUT,
                 dev_proxy.call_method("Disconnect", &()),
             )
             .await;
             return Err(CoolerError::NotConnected);
         };
 
+        let mut rx_proxy_opt = None;
         if let Some(ref rx_path) = rx_opt {
             let remaining_rx = deadline.saturating_duration_since(tokio::time::Instant::now());
-            let rx_proxy = if remaining_rx.is_zero() {
-                None
-            } else {
-                tokio::time::timeout(
-                    remaining_rx,
-                    Proxy::new(
-                        &self.conn,
-                        self.bus_name.clone(),
-                        rx_path.clone(),
-                        "org.bluez.GattCharacteristic1",
-                    ),
-                )
+            let rx_proxy = self
+                .build_uncached_proxy(rx_path, "org.bluez.GattCharacteristic1", remaining_rx)
                 .await
-                .ok()
-                .and_then(Result::ok)
-            };
+                .ok();
             let Some(rx_proxy) = rx_proxy else {
                 let _ = tokio::time::timeout(
-                    Duration::from_millis(500),
+                    STOP_NOTIFY_TIMEOUT,
                     dev_proxy.call_method("Disconnect", &()),
                 )
                 .await;
@@ -355,36 +395,32 @@ impl BluezCoolerClient {
                 );
             if !notify_ok {
                 let _ = tokio::time::timeout(
-                    Duration::from_millis(500),
+                    STOP_NOTIFY_TIMEOUT,
                     dev_proxy.call_method("Disconnect", &()),
                 )
                 .await;
                 return Err(CoolerError::NotConnected);
             }
+            rx_proxy_opt = Some(rx_proxy);
         }
 
         let remaining_tx = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let tx_proxy = if remaining_tx.is_zero() {
-            None
-        } else {
-            tokio::time::timeout(
-                remaining_tx,
-                Proxy::new(
-                    &self.conn,
-                    self.bus_name.clone(),
-                    tx_path,
-                    "org.bluez.GattCharacteristic1",
-                ),
-            )
+        let tx_proxy = self
+            .build_uncached_proxy(&tx_path, "org.bluez.GattCharacteristic1", remaining_tx)
             .await
-            .ok()
-            .and_then(Result::ok)
-        };
+            .ok();
         let tx_proxy = match tx_proxy {
             Some(proxy) => proxy,
             None => {
+                if let Some(ref rx_proxy) = rx_proxy_opt {
+                    let _ = tokio::time::timeout(
+                        STOP_NOTIFY_TIMEOUT,
+                        rx_proxy.call_method("StopNotify", &()),
+                    )
+                    .await;
+                }
                 let _ = tokio::time::timeout(
-                    Duration::from_millis(500),
+                    STOP_NOTIFY_TIMEOUT,
                     dev_proxy.call_method("Disconnect", &()),
                 )
                 .await;
@@ -395,9 +431,8 @@ impl BluezCoolerClient {
         Ok(BluezGattSession {
             dev_proxy,
             tx_proxy,
-            rx_path: rx_opt,
-            conn: self.conn.clone(),
-            bus_name: self.bus_name.clone(),
+            rx_proxy: rx_proxy_opt,
+            disconnected: AtomicBool::new(false),
         })
     }
 
@@ -408,16 +443,9 @@ impl BluezCoolerClient {
             if !ifaces.contains_key("org.bluez.Adapter1") {
                 continue;
             }
-            if let Ok(Ok(adapter)) = tokio::time::timeout(
-                BLUEZ_GATT_TIMEOUT,
-                Proxy::new(
-                    &self.conn,
-                    self.bus_name.clone(),
-                    path.as_str().to_string(),
-                    "org.bluez.Adapter1",
-                ),
-            )
-            .await
+            if let Ok(adapter) = self
+                .build_uncached_proxy(path.as_str(), "org.bluez.Adapter1", BLUEZ_GATT_TIMEOUT)
+                .await
             {
                 let _ = tokio::time::timeout(
                     BLUEZ_GATT_TIMEOUT,
@@ -438,16 +466,9 @@ impl BluezCoolerClient {
             if !ifaces.contains_key("org.bluez.Adapter1") {
                 continue;
             }
-            if let Ok(Ok(adapter)) = tokio::time::timeout(
-                BLUEZ_GATT_TIMEOUT,
-                Proxy::new(
-                    &self.conn,
-                    self.bus_name.clone(),
-                    path.as_str().to_string(),
-                    "org.bluez.Adapter1",
-                ),
-            )
-            .await
+            if let Ok(adapter) = self
+                .build_uncached_proxy(path.as_str(), "org.bluez.Adapter1", BLUEZ_GATT_TIMEOUT)
+                .await
             {
                 let _ = tokio::time::timeout(
                     BLUEZ_GATT_TIMEOUT,
@@ -466,16 +487,9 @@ impl BluezCoolerClient {
             return;
         }
         if let Ok(dev_obj) = OwnedObjectPath::try_from(device_path) {
-            if let Ok(Ok(adapter)) = tokio::time::timeout(
-                BLUEZ_GATT_TIMEOUT,
-                Proxy::new(
-                    &self.conn,
-                    self.bus_name.clone(),
-                    adapter_path.to_string(),
-                    "org.bluez.Adapter1",
-                ),
-            )
-            .await
+            if let Ok(adapter) = self
+                .build_uncached_proxy(adapter_path, "org.bluez.Adapter1", BLUEZ_GATT_TIMEOUT)
+                .await
             {
                 let _ = tokio::time::timeout(
                     BLUEZ_GATT_TIMEOUT,
@@ -489,8 +503,9 @@ impl BluezCoolerClient {
 
     /// Discovers coolers and retries with capped exponential backoff until a trusted match connects.
     ///
-    /// After [`GATT_CACHE_PURGE_FAILURE_THRESHOLD`] consecutive connection failures on a discovered
-    /// device, purges BlueZ's cached device entry and restarts discovery before retrying.
+    /// Starts BlueZ discovery if no matching cooler is cached, purges BlueZ's cached device entry
+    /// after [`GATT_CACHE_PURGE_FAILURE_THRESHOLD`] consecutive connection failures, and always
+    /// stops discovery before returning whenever it was started.
     pub async fn discover_and_connect(
         &self,
         saved: Option<&SavedCoolerIdentity>,
@@ -499,21 +514,36 @@ impl BluezCoolerClient {
     ) -> Result<(DiscoveredCooler, BluezGattSession), CoolerError> {
         let attempts = max_attempts.max(1);
         let mut consecutive_failures = 0u32;
+        let mut discovery_started = false;
+        let mut result = Err(CoolerError::NotConnected);
 
         for attempt in 0..attempts {
+            let mut matched = false;
             if let Ok(coolers) = self.discover_coolers().await {
                 if let Some(chosen) = select_cooler(&coolers, saved).cloned() {
+                    matched = true;
                     match self.connect_cooler(&chosen).await {
-                        Ok(session) => return Ok((chosen, session)),
+                        Ok(session) => {
+                            result = Ok((chosen, session));
+                            break;
+                        }
                         Err(_) => {
                             consecutive_failures = consecutive_failures.saturating_add(1);
                             if consecutive_failures >= GATT_CACHE_PURGE_FAILURE_THRESHOLD {
                                 self.purge_device_cache(&chosen.device_path).await;
+                                discovery_started = true;
                                 consecutive_failures = 0;
                             }
                         }
                     }
                 }
+            }
+            if !matched
+                && !discovery_started
+                && attempt + 1 < attempts
+                && self.start_discovery().await.is_ok()
+            {
+                discovery_started = true;
             }
             if attempt + 1 < attempts {
                 let shift = (attempt as u32).min(5);
@@ -523,20 +553,25 @@ impl BluezCoolerClient {
                 tokio::time::sleep(delay).await;
             }
         }
-        Err(CoolerError::NotConnected)
+
+        if discovery_started {
+            self.stop_discovery().await;
+        }
+        result
     }
 }
 
 /// Active BlueZ GATT NUS session connected to a single cooler device.
+#[cfg(feature = "bluez")]
 #[derive(Debug)]
 pub struct BluezGattSession {
     dev_proxy: Proxy<'static>,
     tx_proxy: Proxy<'static>,
-    rx_path: Option<String>,
-    conn: Connection,
-    bus_name: String,
+    rx_proxy: Option<Proxy<'static>>,
+    disconnected: AtomicBool,
 }
 
+#[cfg(feature = "bluez")]
 impl BluezGattSession {
     pub async fn is_connected(&self) -> bool {
         matches!(
@@ -596,24 +631,11 @@ impl BluezGattSession {
     }
 
     pub async fn disconnect(&self) -> Result<(), CoolerError> {
-        if let Some(ref rx_path) = self.rx_path {
-            if let Ok(Ok(rx_proxy)) = tokio::time::timeout(
-                BLUEZ_GATT_TIMEOUT,
-                Proxy::new(
-                    &self.conn,
-                    self.bus_name.clone(),
-                    rx_path.clone(),
-                    "org.bluez.GattCharacteristic1",
-                ),
-            )
-            .await
-            {
-                let _ = tokio::time::timeout(
-                    BLUEZ_GATT_TIMEOUT,
-                    rx_proxy.call_method("StopNotify", &()),
-                )
-                .await;
-            }
+        self.disconnected.store(true, Ordering::SeqCst);
+        if let Some(ref rx_proxy) = self.rx_proxy {
+            let _ =
+                tokio::time::timeout(STOP_NOTIFY_TIMEOUT, rx_proxy.call_method("StopNotify", &()))
+                    .await;
         }
         tokio::time::timeout(
             BLUEZ_GATT_TIMEOUT,
@@ -623,5 +645,32 @@ impl BluezGattSession {
         .map_err(|_| CoolerError::NotConnected)?
         .map_err(|_| CoolerError::NotConnected)?;
         Ok(())
+    }
+}
+
+#[cfg(feature = "bluez")]
+impl Drop for BluezGattSession {
+    fn drop(&mut self) {
+        if self.disconnected.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let dev_proxy = self.dev_proxy.clone();
+            let rx_proxy = self.rx_proxy.clone();
+            handle.spawn(async move {
+                if let Some(rx) = rx_proxy {
+                    let _ = tokio::time::timeout(
+                        STOP_NOTIFY_TIMEOUT,
+                        rx.call_method("StopNotify", &()),
+                    )
+                    .await;
+                }
+                let _ = tokio::time::timeout(
+                    STOP_NOTIFY_TIMEOUT,
+                    dev_proxy.call_method("Disconnect", &()),
+                )
+                .await;
+            });
+        }
     }
 }

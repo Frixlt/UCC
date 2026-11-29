@@ -28,17 +28,13 @@ impl CpuWorker {
         let cpu_ctrl = CpuController::new(&root);
         let topology = CpuTopology::new(&root);
 
-        let system_default_governor = if !cpu_ctrl.cores.is_empty() {
-            cpu_ctrl.cores[0].read_scaling_governor()
-        } else {
-            None
-        };
+        let system_default_governor = cpu_ctrl
+            .first_online_core()
+            .and_then(|c| c.read_scaling_governor());
 
-        let system_default_epp = if !cpu_ctrl.cores.is_empty() {
-            cpu_ctrl.cores[0].read_energy_performance_preference()
-        } else {
-            None
-        };
+        let system_default_epp = cpu_ctrl
+            .first_online_core()
+            .and_then(|c| c.read_energy_performance_preference());
 
         Self {
             cpu_ctrl,
@@ -90,14 +86,6 @@ impl CpuWorker {
         let _ = self.cpu_ctrl.set_governor_scaling_min_frequency(None);
         let _ = self.cpu_ctrl.set_governor_scaling_max_frequency(None);
 
-        if !self.no_epp_write_quirk {
-            if let Some(ref default_epp) = self.system_default_epp {
-                let _ = self
-                    .cpu_ctrl
-                    .set_energy_performance_preference(Some(default_epp));
-            }
-        }
-
         // 4. Resolve and apply governor
         let desired_governor = if !cpu.governor.is_empty() {
             Some(cpu.governor.as_str())
@@ -118,53 +106,73 @@ impl CpuWorker {
             }
         }
 
-        // 5. Apply Energy Performance Preference (EPP)
-        if !self.no_epp_write_quirk && !cpu.energy_performance_preference.is_empty() {
-            let epp = &cpu.energy_performance_preference;
-            if self.is_epp_available(epp) {
-                let mut epp_write_ok = true;
-                if let Err(e) = self.cpu_ctrl.set_energy_performance_preference(Some(epp)) {
-                    let is_ebusy = {
-                        #[cfg(unix)]
-                        {
-                            e.raw_os_error() == Some(libc::EBUSY)
-                        }
-                        #[cfg(not(unix))]
-                        {
-                            false
-                        }
-                    };
-                    if is_ebusy {
-                        epp_write_ok = false;
-                        debug!("CpuWorker: EPP write returned transient EBUSY; keeping EPP management enabled");
-                    } else if e.kind() != std::io::ErrorKind::NotFound {
-                        return Err(format!("Failed to apply CPU EPP '{epp}': {e}"));
-                    }
-                }
+        // 5. Apply Energy Performance Preference (EPP) after governor switch
+        let is_explicit_epp = !cpu.energy_performance_preference.is_empty();
+        let target_epp = if is_explicit_epp {
+            Some(cpu.energy_performance_preference.as_str())
+        } else {
+            self.system_default_epp.as_deref()
+        };
 
-                // Verification check: detect EPP write rejection quirks
-                if epp_write_ok && !self.cpu_ctrl.cores.is_empty() {
-                    let first_core = &self.cpu_ctrl.cores[0];
-                    if let Some(ref current_epp) = first_core.read_energy_performance_preference() {
-                        if current_epp != epp
-                            && !self.intel_pstate_performance_owns_epp(first_core, epp, current_epp)
-                        {
-                            self.no_epp_write_quirk = true;
-                            warn!(
-                                "CpuWorker: EPP write to sysfs rejected (requested '{}', got '{}'). Disabling EPP management",
-                                epp, current_epp
-                            );
-                        } else if self.intel_pstate_performance_owns_epp(
-                            first_core,
-                            epp,
-                            current_epp,
-                        ) {
-                            info!("CpuWorker: intel_pstate performance governor owns EPP; sysfs reports 'default'");
+        if !self.no_epp_write_quirk {
+            if let Some(epp) = target_epp {
+                if self.is_epp_available(epp) {
+                    let mut epp_write_ok = true;
+                    if let Err(e) = self.cpu_ctrl.set_energy_performance_preference(Some(epp)) {
+                        let is_ebusy = {
+                            #[cfg(unix)]
+                            {
+                                e.raw_os_error() == Some(libc::EBUSY)
+                            }
+                            #[cfg(not(unix))]
+                            {
+                                false
+                            }
+                        };
+                        if is_ebusy {
+                            epp_write_ok = false;
+                            debug!("CpuWorker: EPP write returned transient EBUSY; keeping EPP management enabled");
+                        } else if e.kind() != std::io::ErrorKind::NotFound && is_explicit_epp {
+                            return Err(format!("Failed to apply CPU EPP '{epp}': {e}"));
+                        } else {
+                            epp_write_ok = false;
                         }
                     }
+
+                    // Verification check: detect EPP write rejection quirks
+                    if is_explicit_epp && epp_write_ok {
+                        if let Some(first_core) = self.cpu_ctrl.first_online_core() {
+                            if let Some(ref current_epp) =
+                                first_core.read_energy_performance_preference()
+                            {
+                                if current_epp != epp
+                                    && !self.intel_pstate_performance_owns_epp(
+                                        first_core,
+                                        epp,
+                                        current_epp,
+                                    )
+                                {
+                                    self.no_epp_write_quirk = true;
+                                    warn!(
+                                        "CpuWorker: EPP write to sysfs rejected (requested '{}', got '{}'). Disabling EPP management",
+                                        epp, current_epp
+                                    );
+                                } else if self.intel_pstate_performance_owns_epp(
+                                    first_core,
+                                    epp,
+                                    current_epp,
+                                ) {
+                                    info!(
+                                        "CpuWorker: intel_pstate performance governor owns EPP; sysfs reports '{}'",
+                                        current_epp
+                                    );
+                                }
+                            }
+                        }
+                    }
+                } else if is_explicit_epp && self.warned_epps.insert(epp.to_string()) {
+                    warn!("CpuWorker: EPP '{}' is not available on this system", epp);
                 }
-            } else if self.warned_epps.insert(epp.clone()) {
-                warn!("CpuWorker: EPP '{}' is not available on this system", epp);
             }
         }
 
@@ -197,6 +205,13 @@ impl CpuWorker {
         let _ = self.cpu_ctrl.set_governor_scaling_min_frequency(None);
         let _ = self.cpu_ctrl.set_governor_scaling_max_frequency(None);
 
+        // Restore default governor before EPP so intel_pstate does not reject EPP with EBUSY
+        if let Some(ref default_gov) = self.system_default_governor {
+            if self.is_governor_available(default_gov) {
+                let _ = self.cpu_ctrl.set_governor(Some(default_gov));
+            }
+        }
+
         if !self.no_epp_write_quirk {
             if let Some(ref default_epp) = self.system_default_epp {
                 let _ = self
@@ -222,6 +237,16 @@ impl CpuWorker {
                     return false;
                 }
             }
+        } else if !self.cpu_ctrl.cores.is_empty() {
+            let total = self.cpu_ctrl.cores.len() as u32;
+            let count = cpu.online_cores.unwrap_or(total).clamp(1, total);
+            for (i, core) in self.cpu_ctrl.cores.iter().enumerate() {
+                let is_online = core.read_online().unwrap_or(true);
+                let should_be_online = (i as u32) < count || !core.is_online_controllable();
+                if is_online != should_be_online {
+                    return false;
+                }
+            }
         }
 
         // Validate governor drift per C++ CpuWorker.hpp:482-494
@@ -233,7 +258,7 @@ impl CpuWorker {
         if let Some(gov) = expected_governor {
             if self.is_governor_available(gov) {
                 for core in &self.cpu_ctrl.cores {
-                    if core.core_index == 0 || core.read_online().unwrap_or(false) {
+                    if core.read_online().unwrap_or(false) {
                         if let Some(cur_gov) = core.read_scaling_governor() {
                             if cur_gov != gov {
                                 debug!(
@@ -255,7 +280,7 @@ impl CpuWorker {
         {
             let epp = &cpu.energy_performance_preference;
             for core in &self.cpu_ctrl.cores {
-                if core.core_index == 0 || core.read_online().unwrap_or(false) {
+                if core.read_online().unwrap_or(false) {
                     if let Some(ref current_epp) = core.read_energy_performance_preference() {
                         if current_epp != epp
                             && !self.intel_pstate_performance_owns_epp(core, epp, current_epp)
@@ -281,8 +306,7 @@ impl CpuWorker {
         let acpi_fallback = self.cpu_ctrl.has_boost()
             && self
                 .cpu_ctrl
-                .cores
-                .first()
+                .first_online_core()
                 .and_then(|c| c.read_scaling_driver())
                 .as_deref()
                 == Some("acpi-cpufreq");
@@ -294,7 +318,7 @@ impl CpuWorker {
         }
 
         for core in &self.cpu_ctrl.cores {
-            if core.core_index == 0 || core.read_online().unwrap_or(false) {
+            if core.read_online().unwrap_or(false) {
                 if let Some(req_min) = cpu.min_freq_khz {
                     let current_min = core.read_scaling_min_freq();
                     let expected_min = self
@@ -379,8 +403,7 @@ impl CpuWorker {
 
     fn is_governor_available(&self, governor: &str) -> bool {
         self.cpu_ctrl
-            .cores
-            .first()
+            .first_online_core()
             .and_then(|c| c.read_scaling_available_governors())
             .map(|govs| govs.iter().any(|g| g == governor))
             .unwrap_or(false)
@@ -388,8 +411,7 @@ impl CpuWorker {
 
     fn is_epp_available(&self, epp: &str) -> bool {
         self.cpu_ctrl
-            .cores
-            .first()
+            .first_online_core()
             .and_then(|c| c.read_energy_performance_available_preferences())
             .map(|prefs| prefs.iter().any(|p| p == epp))
             .unwrap_or(false)
@@ -398,11 +420,10 @@ impl CpuWorker {
     fn intel_pstate_performance_owns_epp(
         &self,
         core: &LogicalCpu,
-        requested_epp: &str,
+        _requested_epp: &str,
         current_epp: &str,
     ) -> bool {
-        requested_epp == "performance"
-            && current_epp == "default"
+        matches!(current_epp, "performance" | "default")
             && core.read_scaling_driver().as_deref() == Some("intel_pstate")
             && core.read_scaling_governor().as_deref() == Some("performance")
     }

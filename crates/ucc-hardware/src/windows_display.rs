@@ -467,6 +467,11 @@ mod win32 {
         fn MonitorFromPoint(pt: Point, dw_flags: u32) -> *mut c_void;
     }
 
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLastError() -> u32;
+    }
+
     #[link(name = "dxva2")]
     extern "system" {
         fn GetNumberOfPhysicalMonitorsFromHMONITOR(
@@ -507,18 +512,21 @@ mod win32 {
             }
             let mut count: u32 = 0;
             let ok = unsafe { GetNumberOfPhysicalMonitorsFromHMONITOR(hmon, &mut count) };
-            if ok == 0 || count == 0 {
+            if ok == 0 {
                 return Err(WindowsDisplayError::Win32Error {
                     api: "GetNumberOfPhysicalMonitorsFromHMONITOR",
-                    code: ok,
+                    code: unsafe { GetLastError() } as i32,
                 });
+            }
+            if count == 0 {
+                return Err(WindowsDisplayError::Unavailable);
             }
             let mut monitors = vec![PhysicalMonitor::zeroed(); count as usize];
             let ok = unsafe { GetPhysicalMonitorsFromHMONITOR(hmon, count, monitors.as_mut_ptr()) };
             if ok == 0 {
                 return Err(WindowsDisplayError::Win32Error {
                     api: "GetPhysicalMonitorsFromHMONITOR",
-                    code: ok,
+                    code: unsafe { GetLastError() } as i32,
                 });
             }
             Ok(Self { monitors })
@@ -589,7 +597,7 @@ mod win32 {
             if ok == 0 {
                 return Err(WindowsDisplayError::Win32Error {
                     api: "EnumDisplaySettingsExW",
-                    code: ok,
+                    code: unsafe { GetLastError() } as i32,
                 });
             }
             Ok(mode.to_spec())
@@ -634,7 +642,7 @@ mod win32 {
             if ok == 0 {
                 return Err(WindowsDisplayError::Win32Error {
                     api: "EnumDisplaySettingsExW",
-                    code: ok,
+                    code: unsafe { GetLastError() } as i32,
                 });
             }
 
@@ -693,11 +701,16 @@ mod win32 {
             let mut cur_b: u32 = 0;
             let mut max_b: u32 = 0;
             let ok = unsafe { GetMonitorBrightness(handle, &mut min_b, &mut cur_b, &mut max_b) };
-            if ok == 0 || max_b <= min_b {
+            if ok == 0 {
                 return Err(WindowsDisplayError::Win32Error {
                     api: "GetMonitorBrightness",
-                    code: ok,
+                    code: unsafe { GetLastError() } as i32,
                 });
+            }
+            if max_b <= min_b {
+                return Err(WindowsDisplayError::Unsupported(
+                    "Monitor reported degenerate brightness range",
+                ));
             }
             let span = max_b - min_b;
             let clamped = cur_b.clamp(min_b, max_b) - min_b;
@@ -719,11 +732,16 @@ mod win32 {
             let mut cur_b: u32 = 0;
             let mut max_b: u32 = 0;
             let ok = unsafe { GetMonitorBrightness(handle, &mut min_b, &mut cur_b, &mut max_b) };
-            if ok == 0 || max_b <= min_b {
+            if ok == 0 {
                 return Err(WindowsDisplayError::Win32Error {
                     api: "GetMonitorBrightness",
-                    code: ok,
+                    code: unsafe { GetLastError() } as i32,
                 });
+            }
+            if max_b <= min_b {
+                return Err(WindowsDisplayError::Unsupported(
+                    "Monitor reported degenerate brightness range",
+                ));
             }
             let span = max_b - min_b;
             let target = min_b.saturating_add(((u64::from(pct) * u64::from(span)) / 100) as u32);
@@ -731,7 +749,7 @@ mod win32 {
             if set_ok == 0 {
                 return Err(WindowsDisplayError::Win32Error {
                     api: "SetMonitorBrightness",
-                    code: set_ok,
+                    code: unsafe { GetLastError() } as i32,
                 });
             }
             Ok(())

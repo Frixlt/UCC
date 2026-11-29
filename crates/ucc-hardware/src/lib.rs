@@ -29,9 +29,10 @@ pub use devices::{
 };
 
 pub use bluez_cooler::{
-    detect_lct_model, select_cooler, BluezCoolerClient, BluezGattSession, DiscoveredCooler,
-    LctDeviceModel, SavedCoolerIdentity,
+    detect_lct_model, select_cooler, DiscoveredCooler, LctDeviceModel, SavedCoolerIdentity,
 };
+#[cfg(feature = "bluez")]
+pub use bluez_cooler::{BluezCoolerClient, BluezGattSession};
 pub use cooler::{
     BleTransport, BleWriteLimiter, CoolerCommand, CoolerCommandQueue, CoolerController,
     CoolerError, CoolerMode, CoolerPacketEncoder, CoolerState, CoolerStateMachine, FanTarget,
@@ -44,19 +45,20 @@ pub use cooler::{
 };
 pub use detection::{
     build_laptop_model, classify_manufacturer, detect_device_capabilities, detect_vendor,
-    identify_device, is_ctgp_supported, is_device_supported, is_hwp_dynamic_boost_supported,
-    is_water_cooler_supported, DeviceCapabilities, DeviceVendor, DmiInfo, DmiQuirks, DmiTuple,
-    LaptopManufacturer, UniwillDeviceID, CTGP_HIDDEN_DEVICES, SUPPORTED_DEVICE_SKUS,
+    disambiguate_chassis_profile, identify_device, is_ctgp_supported, is_device_supported,
+    is_hwp_dynamic_boost_supported, is_water_cooler_supported, probe_uniwill_tdp_channels,
+    ChassisFamily, ChassisProfile, CpuVendor, DeviceCapabilities, DeviceVendor, DmiInfo, DmiQuirks,
+    DmiTuple, LaptopManufacturer, UniwillDeviceID, CTGP_HIDDEN_DEVICES, SUPPORTED_DEVICE_SKUS,
     WATER_COOLER_DEVICES,
 };
 pub use fan_controller::{
     spawn_fan_worker, FanController, FanTickSnapshot, FanWorkerConfig, FanWorkerHandle,
 };
 pub use ioctl::{
-    magic, read_uniwill_fan_speed, read_uniwill_fan_temp, read_uniwill_tdp_limits, requests,
-    set_clevo_fan_speed, set_clevo_fans_auto, set_perf_profile, set_uniwill_fan_speed,
-    set_uniwill_fans_auto, set_uniwill_mode, set_uniwill_mode_enable, set_uniwill_tdp, IoctlError,
-    TuxedoIoDevice,
+    magic, read_clevo_fan_speed_percent, read_uniwill_fan_speed, read_uniwill_fan_speed_percent,
+    read_uniwill_fan_temp, read_uniwill_tdp_limits, requests, set_clevo_fan_speed,
+    set_clevo_fans_auto, set_perf_profile, set_uniwill_fan_speed, set_uniwill_fans_auto,
+    set_uniwill_mode, set_uniwill_mode_enable, set_uniwill_tdp, IoctlError, TuxedoIoDevice,
 };
 pub use nvml::{
     windows_nvapi_candidate_path, windows_nvml_candidate_paths, GpuRuntimeStatus, NvidiaPowerGuard,
@@ -74,7 +76,7 @@ pub use telemetry::*;
 pub use traits::{
     Clock, GpuBackend, GpuTelemetry, GpuWrite, HardwareIo, HardwareIoWrite, MockClock,
     MockGpuBackend, MockHardwareIo, MockProcessRunner, MockSysfs, ProcessExecution, ProcessOutput,
-    ProcessRunner, RealClock, RealProcessRunner, RealSysfs, Sysfs, SysfsWrite,
+    ProcessRunner, RealClock, RealProcessRunner, RealSysfs, ScopedSysfs, Sysfs, SysfsWrite,
 };
 #[cfg(unix)]
 pub use uwcc::LinuxUinputEmitter;

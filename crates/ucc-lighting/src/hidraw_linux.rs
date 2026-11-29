@@ -28,8 +28,25 @@ const IOC_WRITE: u32 = 1;
 const IOC_READ: u32 = 2;
 const IOC_RDWR: u32 = IOC_WRITE | IOC_READ;
 const HIDRAW_IOC_MAGIC: u32 = b'H' as u32;
+#[cfg(target_os = "linux")]
+const HIDRAW_NR_GRAWINFO: u32 = 0x03;
 const HIDRAW_NR_SFEATURE: u32 = 0x06;
 const HIDRAW_NR_GFEATURE: u32 = 0x07;
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct HidrawDevinfo {
+    bustype: u32,
+    vendor: i16,
+    product: i16,
+}
+
+#[cfg(target_os = "linux")]
+const HIDIOCGRAWINFO: u32 = (IOC_READ << 30)
+    | ((std::mem::size_of::<HidrawDevinfo>() as u32) << 16)
+    | (HIDRAW_IOC_MAGIC << 8)
+    | HIDRAW_NR_GRAWINFO;
 
 /// Computes Linux `HIDIOCSFEATURE(len)` (`_IOC(_IOC_WRITE|_IOC_READ, 'H', 0x06, len)`).
 pub const fn hidiocsfeature_request(len: usize) -> Option<u32> {
@@ -240,6 +257,8 @@ pub struct HidrawDeviceTransport {
     dev_root: PathBuf,
     #[cfg(target_os = "linux")]
     open_files: Arc<Mutex<BTreeMap<String, HidrawFileSlot>>>,
+    #[cfg(target_os = "linux")]
+    known_ids: Arc<Mutex<BTreeMap<String, (u16, u16)>>>,
 }
 
 impl Default for HidrawDeviceTransport {
@@ -249,6 +268,8 @@ impl Default for HidrawDeviceTransport {
             dev_root: PathBuf::from(DEFAULT_DEV_ROOT),
             #[cfg(target_os = "linux")]
             open_files: Arc::new(Mutex::new(BTreeMap::new())),
+            #[cfg(target_os = "linux")]
+            known_ids: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 }
@@ -266,6 +287,8 @@ impl HidrawDeviceTransport {
             dev_root: PathBuf::from(DEFAULT_DEV_ROOT),
             #[cfg(target_os = "linux")]
             open_files: Arc::new(Mutex::new(BTreeMap::new())),
+            #[cfg(target_os = "linux")]
+            known_ids: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -276,6 +299,8 @@ impl HidrawDeviceTransport {
             dev_root: dev_root.into(),
             #[cfg(target_os = "linux")]
             open_files: Arc::new(Mutex::new(BTreeMap::new())),
+            #[cfg(target_os = "linux")]
+            known_ids: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -310,6 +335,7 @@ impl HidrawDeviceTransport {
     fn open_hidraw_file(&self, path: &str) -> Result<fs::File, LightingError> {
         use std::fs::OpenOptions;
         use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+        use std::os::unix::io::AsRawFd;
 
         let name = self.hidraw_name_from_path(path).ok_or_else(|| {
             LightingError::InvalidConfig(format!("Invalid hidraw device path: {path}"))
@@ -327,6 +353,44 @@ impl HidrawDeviceTransport {
                 "Refusing ioctl on non-character device: {}",
                 target.display()
             )));
+        }
+        // Verify VID/PID via HIDIOCGRAWINFO immediately after open to prevent hot-swap confusion.
+        let mut info = HidrawDevinfo::default();
+        // SAFETY: `file` is a validated `/dev/hidraw*` character device descriptor and
+        // `HIDIOCGRAWINFO` writes a `HidrawDevinfo` struct into `info`.
+        let ret = unsafe {
+            libc::ioctl(
+                file.as_raw_fd(),
+                HIDIOCGRAWINFO as libc::Ioctl,
+                &mut info as *mut HidrawDevinfo,
+            )
+        };
+        if ret < 0 {
+            return Err(LightingError::Io(std::io::Error::last_os_error()));
+        }
+        let actual_vid = info.vendor as u16;
+        let actual_pid = info.product as u16;
+        let expected_id = self
+            .known_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(path)
+            .copied()
+            .or_else(|| {
+                let uevent_path = self.sysfs_hidraw_root.join(name).join("device/uevent");
+                fs::read_to_string(uevent_path)
+                    .ok()
+                    .and_then(|u| parse_hid_id_from_uevent(&u))
+            });
+        if let Some((expected_vid, expected_pid)) = expected_id {
+            if actual_vid != expected_vid || actual_pid != expected_pid {
+                return Err(LightingError::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!(
+                        "HID device mismatch on {path}: expected {expected_vid:04X}:{expected_pid:04X}, got {actual_vid:04X}:{actual_pid:04X}"
+                    ),
+                )));
+            }
         }
         Ok(file)
     }
@@ -411,9 +475,24 @@ impl HidrawDeviceTransport {
 
 impl HidDeviceTransport for HidrawDeviceTransport {
     fn enumerate_devices(&self) -> Result<Vec<HidDeviceInfo>, LightingError> {
+        // Evict cached FDs on re-enumeration so stale pre-suspend/hot-swap handles are never reused.
+        #[cfg(target_os = "linux")]
+        {
+            self.open_files
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+        }
         let entries = match fs::read_dir(&self.sysfs_hidraw_root) {
             Ok(iter) => iter,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                #[cfg(target_os = "linux")]
+                self.known_ids
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+                return Ok(Vec::new());
+            }
             Err(err) => return Err(LightingError::Io(err)),
         };
 
@@ -446,6 +525,14 @@ impl HidDeviceTransport for HidrawDeviceTransport {
                 product_id,
                 path: dev_path,
             });
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let mut ids = self.known_ids.lock().unwrap_or_else(|e| e.into_inner());
+            ids.clear();
+            for dev in &devices {
+                ids.insert(dev.path.clone(), (dev.vendor_id, dev.product_id));
+            }
         }
         Ok(devices)
     }
@@ -538,31 +625,24 @@ impl HidDeviceTransport for HidrawDeviceTransport {
                 "Invalid HID feature report length: 0".to_string(),
             ));
         }
-        // Unified framing with Windows: `HIDIOCGFEATURE` uses `buf[0]` as the Report ID (`0x00`),
-        // so request `len + 1` bytes and strip the leading Report ID byte `0x00` on read.
-        let total_len = len.saturating_add(1);
-        let req = hidiocgfeature_request(total_len).ok_or_else(|| {
+        // Linux `usbhid_get_raw_report()` does not skip `buf[0]` or decrement `count` for
+        // unnumbered reports (Report ID `0x00`): it transfers `len` bytes directly into `buf[0..]`.
+        let req = hidiocgfeature_request(len).ok_or_else(|| {
             LightingError::InvalidConfig(format!("Invalid HID feature report length: {len}"))
         })?;
         self.with_hidraw_file(path, |file| {
-            let mut buf = vec![0u8; total_len];
+            let mut buf = vec![0u8; len];
             buf[0] = 0x00;
             // SAFETY: `file` is a validated `/dev/hidraw*` character device descriptor,
-            // `req` is `HIDIOCGFEATURE(total_len)`, and `buf` is a valid mutable byte buffer.
+            // `req` is `HIDIOCGFEATURE(len)`, and `buf` is a valid mutable byte buffer of `len` bytes.
             let ret =
                 unsafe { libc::ioctl(file.as_raw_fd(), req as libc::Ioctl, buf.as_mut_ptr()) };
             if ret < 0 {
                 return Err(LightingError::Io(std::io::Error::last_os_error()));
             }
-            buf.truncate((ret as usize).min(total_len));
-            let payload = if buf.first() == Some(&0x00) {
-                &buf[1..]
-            } else {
-                &buf[..]
-            };
+            let received = (ret as usize).min(len);
             let mut out = vec![0u8; len];
-            let copy_len = payload.len().min(len);
-            out[..copy_len].copy_from_slice(&payload[..copy_len]);
+            out[..received].copy_from_slice(&buf[..received]);
             Ok(out)
         })
     }

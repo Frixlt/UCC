@@ -353,10 +353,19 @@ fn validate_perf_profile_code(
     }
 }
 
+fn map_ioctl_err(err: IoctlError) -> PlatformError {
+    match err {
+        IoctlError::PreconditionFailed(msg) => PlatformError::InvalidArgument(msg),
+        IoctlError::DeviceUnavailable => PlatformError::Unavailable,
+        other => PlatformError::Ioctl(other),
+    }
+}
+
 /// [`PlatformBackend`] implementation backed by `/dev/tuxedo_io` (`HardwareIo`).
 pub struct TuxedoIoBackend<H: HardwareIo> {
     hw: H,
     capabilities: PlatformCapabilities,
+    ioctl_perf_profiles_available: usize,
     platform_profile_path: Option<std::path::PathBuf>,
     sysfs: Option<std::sync::Arc<dyn Sysfs>>,
     cached_perf_profile: std::sync::Mutex<Option<i32>>,
@@ -430,16 +439,38 @@ fn map_perf_profile_code_to_str(
         };
         if let Some(raw) = raw_choices {
             let tokens: Vec<&str> = raw.split_whitespace().collect();
-            if let Some(matched) = candidates
-                .iter()
-                .copied()
-                .find(|c| tokens.iter().any(|t| t.eq_ignore_ascii_case(c)))
-            {
-                return Some(matched);
+            if !tokens.is_empty() {
+                return candidates
+                    .iter()
+                    .copied()
+                    .find(|c| tokens.iter().any(|t| t.eq_ignore_ascii_case(c)));
             }
         }
     }
     candidates.first().copied()
+}
+
+fn count_platform_profile_choices(
+    vendor: DeviceVendor,
+    path: &std::path::Path,
+    sysfs: Option<&dyn Sysfs>,
+) -> Option<usize> {
+    let choices_path = path.parent()?.join("platform_profile_choices");
+    let raw = match sysfs {
+        Some(s) => s.read(&choices_path).ok()?,
+        None => read_to_string_nofollow(&choices_path).ok()?,
+    };
+    let mut codes = std::collections::HashSet::new();
+    for token in raw.split_whitespace() {
+        if let Some(code) = map_platform_profile_str_to_code(vendor, token) {
+            codes.insert(code);
+        }
+    }
+    if codes.is_empty() {
+        None
+    } else {
+        Some(codes.len())
+    }
 }
 
 fn read_to_string_nofollow(path: &std::path::Path) -> std::io::Result<String> {
@@ -504,13 +535,25 @@ impl<H: HardwareIo> TuxedoIoBackend<H> {
             DeviceVendor::Uniwill => probe_uniwill_tdp_channels(&hw),
             _ => 0,
         };
-        let perf_profiles_available = match device.vendor {
+        let ioctl_perf_profiles_available = match device.vendor {
             DeviceVendor::Clevo => 4,
             DeviceVendor::Uniwill => hw
                 .read_i32(requests::R_UW_PROFS_AVAILABLE)
                 .map(|v| v.max(0) as usize)
                 .unwrap_or(0),
             DeviceVendor::Unsupported => 0,
+        };
+        let perf_profiles_available = match device.vendor {
+            DeviceVendor::Uniwill if ioctl_perf_profiles_available < 2 => {
+                if let Some(ref path) = platform_profile_path {
+                    count_platform_profile_choices(device.vendor, path, sysfs)
+                        .map(|n| n.min(3))
+                        .unwrap_or(3)
+                } else {
+                    ioctl_perf_profiles_available
+                }
+            }
+            _ => ioctl_perf_profiles_available,
         };
 
         Self {
@@ -521,6 +564,7 @@ impl<H: HardwareIo> TuxedoIoBackend<H> {
                 tdp_channels,
                 perf_profiles_available,
             },
+            ioctl_perf_profiles_available,
             platform_profile_path,
             sysfs: owned_sysfs,
             cached_perf_profile: std::sync::Mutex::new(initial_perf_profile),
@@ -562,7 +606,7 @@ impl<H: HardwareIo> PlatformBackend for TuxedoIoBackend<H> {
     fn read_fan_temp(&self, fan_idx: usize) -> Result<i32, PlatformError> {
         match self.require_available()? {
             DeviceVendor::Uniwill => {
-                let temp = read_uniwill_fan_temp(&self.hw, fan_idx)?;
+                let temp = read_uniwill_fan_temp(&self.hw, fan_idx).map_err(map_ioctl_err)?;
                 if temp <= 0 || temp > 150 {
                     return Err(PlatformError::SensorUnavailable(fan_idx));
                 }
@@ -579,7 +623,7 @@ impl<H: HardwareIo> PlatformBackend for TuxedoIoBackend<H> {
                         ))
                     }
                 };
-                let info = self.hw.read_i32(req)?;
+                let info = self.hw.read_i32(req).map_err(map_ioctl_err)?;
                 let temp = ((info >> 16) & 0xff) as i8 as i32;
                 if temp <= 1 {
                     return Err(PlatformError::SensorUnavailable(fan_idx));
@@ -592,24 +636,32 @@ impl<H: HardwareIo> PlatformBackend for TuxedoIoBackend<H> {
 
     fn read_fan_speed_percent(&self, fan_idx: usize) -> Result<u8, PlatformError> {
         match self.require_available()? {
-            DeviceVendor::Uniwill => Ok(read_uniwill_fan_speed_percent(&self.hw, fan_idx)?),
-            DeviceVendor::Clevo => Ok(read_clevo_fan_speed_percent(&self.hw, fan_idx)?),
+            DeviceVendor::Uniwill => {
+                read_uniwill_fan_speed_percent(&self.hw, fan_idx).map_err(map_ioctl_err)
+            }
+            DeviceVendor::Clevo => {
+                read_clevo_fan_speed_percent(&self.hw, fan_idx).map_err(map_ioctl_err)
+            }
             DeviceVendor::Unsupported => Err(PlatformError::Unsupported("No supported vendor")),
         }
     }
 
     fn set_fan_speed_percent(&self, fan_idx: usize, percent: u8) -> Result<(), PlatformError> {
         match self.require_available()? {
-            DeviceVendor::Uniwill => Ok(set_uniwill_fan_speed(&self.hw, fan_idx, percent)?),
-            DeviceVendor::Clevo => Ok(set_clevo_fan_speed(&self.hw, fan_idx, percent)?),
+            DeviceVendor::Uniwill => {
+                set_uniwill_fan_speed(&self.hw, fan_idx, percent).map_err(map_ioctl_err)
+            }
+            DeviceVendor::Clevo => {
+                set_clevo_fan_speed(&self.hw, fan_idx, percent).map_err(map_ioctl_err)
+            }
             DeviceVendor::Unsupported => Err(PlatformError::Unsupported("No supported vendor")),
         }
     }
 
     fn set_fans_auto(&self) -> Result<(), PlatformError> {
         match self.require_available()? {
-            DeviceVendor::Uniwill => Ok(set_uniwill_fans_auto(&self.hw)?),
-            DeviceVendor::Clevo => Ok(set_clevo_fans_auto(&self.hw)?),
+            DeviceVendor::Uniwill => set_uniwill_fans_auto(&self.hw).map_err(map_ioctl_err),
+            DeviceVendor::Clevo => set_clevo_fans_auto(&self.hw).map_err(map_ioctl_err),
             DeviceVendor::Unsupported => Err(PlatformError::Unsupported("No supported vendor")),
         }
     }
@@ -630,7 +682,7 @@ impl<H: HardwareIo> PlatformBackend for TuxedoIoBackend<H> {
                 ))
             }
         };
-        Ok(self.hw.read_i32(req)?)
+        self.hw.read_i32(req).map_err(map_ioctl_err)
     }
 
     fn read_tdp_limits(&self, index: usize) -> Result<(i32, i32), PlatformError> {
@@ -639,7 +691,7 @@ impl<H: HardwareIo> PlatformBackend for TuxedoIoBackend<H> {
                 "TDP limits require Uniwill backend",
             ));
         }
-        Ok(read_uniwill_tdp_limits(&self.hw, index)?)
+        read_uniwill_tdp_limits(&self.hw, index).map_err(map_ioctl_err)
     }
 
     fn set_tdp(&self, index: usize, watts: i32) -> Result<(), PlatformError> {
@@ -648,17 +700,20 @@ impl<H: HardwareIo> PlatformBackend for TuxedoIoBackend<H> {
                 "TDP write requires Uniwill backend",
             ));
         }
-        Ok(set_uniwill_tdp(&self.hw, index, watts, None)?)
+        set_uniwill_tdp(&self.hw, index, watts, None).map_err(map_ioctl_err)
     }
 
     fn read_perf_profile(&self) -> Result<i32, PlatformError> {
         let vendor = self.require_available()?;
-        let path = self
-            .platform_profile_path
-            .as_ref()
-            .ok_or(PlatformError::Unsupported(
-                "Reading perf profile unsupported",
-            ))?;
+        let Some(path) = self.platform_profile_path.as_ref() else {
+            return self
+                .cached_perf_profile
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .ok_or(PlatformError::Unsupported(
+                    "Reading perf profile unsupported",
+                ));
+        };
         let raw_result = match self.sysfs {
             Some(ref sys) => sys.read(path),
             None => read_to_string_nofollow(path),
@@ -700,15 +755,11 @@ impl<H: HardwareIo> PlatformBackend for TuxedoIoBackend<H> {
 
     fn set_perf_profile(&self, profile_code: i32) -> Result<(), PlatformError> {
         let vendor = self.require_available()?;
-        let effective_available = if vendor == DeviceVendor::Uniwill
-            && self.capabilities.perf_profiles_available < 2
-            && self.platform_profile_path.is_some()
-        {
-            3
-        } else {
-            self.capabilities.perf_profiles_available
-        };
-        validate_perf_profile_code(vendor, effective_available, profile_code)?;
+        validate_perf_profile_code(
+            vendor,
+            self.capabilities.perf_profiles_available,
+            profile_code,
+        )?;
 
         enum SysfsFallbackOutcome {
             Written,
@@ -750,7 +801,7 @@ impl<H: HardwareIo> PlatformBackend for TuxedoIoBackend<H> {
             }
         };
 
-        if vendor == DeviceVendor::Uniwill && self.capabilities.perf_profiles_available < 2 {
+        if vendor == DeviceVendor::Uniwill && self.ioctl_perf_profiles_available < 2 {
             return match try_sysfs_fallback() {
                 SysfsFallbackOutcome::Written => Ok(()),
                 SysfsFallbackOutcome::WriteFailed(source) => Err(PlatformError::Io {
@@ -784,7 +835,7 @@ impl<H: HardwareIo> PlatformBackend for TuxedoIoBackend<H> {
                         source,
                     })
                 }
-                SysfsFallbackOutcome::NotConfigured => Err(ioctl_err.into()),
+                SysfsFallbackOutcome::NotConfigured => Err(map_ioctl_err(ioctl_err)),
             },
         }
     }
@@ -795,7 +846,7 @@ impl<H: HardwareIo> PlatformBackend for TuxedoIoBackend<H> {
                 "Mode enable requires Uniwill backend",
             ));
         }
-        Ok(set_uniwill_mode_enable(&self.hw, enable)?)
+        set_uniwill_mode_enable(&self.hw, enable).map_err(map_ioctl_err)
     }
 
     fn set_mode(&self, mode: i32) -> Result<(), PlatformError> {
@@ -804,7 +855,7 @@ impl<H: HardwareIo> PlatformBackend for TuxedoIoBackend<H> {
                 "Mode index requires Uniwill backend",
             ));
         }
-        Ok(set_uniwill_mode(&self.hw, mode)?)
+        set_uniwill_mode(&self.hw, mode).map_err(map_ioctl_err)
     }
 
     fn read_webcam(&self) -> Result<bool, PlatformError> {
@@ -812,7 +863,11 @@ impl<H: HardwareIo> PlatformBackend for TuxedoIoBackend<H> {
         if !self.capabilities.device.webcam_switch {
             return Err(PlatformError::Unsupported("Webcam switch unsupported"));
         }
-        Ok(self.hw.read_i32(requests::R_CL_WEBCAM_SW)? != 0)
+        Ok(self
+            .hw
+            .read_i32(requests::R_CL_WEBCAM_SW)
+            .map_err(map_ioctl_err)?
+            != 0)
     }
 
     fn set_webcam(&self, enabled: bool) -> Result<(), PlatformError> {
@@ -820,9 +875,9 @@ impl<H: HardwareIo> PlatformBackend for TuxedoIoBackend<H> {
         if !self.capabilities.device.webcam_switch {
             return Err(PlatformError::Unsupported("Webcam switch unsupported"));
         }
-        Ok(self
-            .hw
-            .write_i32(requests::W_CL_WEBCAM_SW, if enabled { 1 } else { 0 })?)
+        self.hw
+            .write_i32(requests::W_CL_WEBCAM_SW, if enabled { 1 } else { 0 })
+            .map_err(map_ioctl_err)
     }
 }
 

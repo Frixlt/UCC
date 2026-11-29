@@ -252,15 +252,14 @@ impl SysfsRoot {
                     }
                 }
                 let proc_link = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
-                let canon_fd = fs::canonicalize(&proc_link)?;
                 if self.root_path == Path::new("/") {
-                    if !canon_fd.starts_with("/sys") && !canon_fd.starts_with("/proc") {
+                    if !proc_link.starts_with("/sys") && !proc_link.starts_with("/proc") {
                         return Err(io::Error::new(
                             io::ErrorKind::PermissionDenied,
                             "Symlink escape outside /sys and /proc detected via descriptor",
                         ));
                     }
-                } else if !canon_fd.starts_with(&self.canonical_root) {
+                } else if !proc_link.starts_with(&self.canonical_root) {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
                         "Symlink escape detected via descriptor target",
@@ -296,15 +295,14 @@ impl SysfsRoot {
                     }
                 }
                 let proc_link = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
-                let canon_fd = fs::canonicalize(&proc_link)?;
                 if self.root_path == Path::new("/") {
-                    if !canon_fd.starts_with("/sys") && !canon_fd.starts_with("/proc") {
+                    if !proc_link.starts_with("/sys") && !proc_link.starts_with("/proc") {
                         return Err(io::Error::new(
                             io::ErrorKind::PermissionDenied,
                             "Symlink escape outside /sys and /proc detected via descriptor",
                         ));
                     }
-                } else if !canon_fd.starts_with(&self.canonical_root) {
+                } else if !proc_link.starts_with(&self.canonical_root) {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
                         "Symlink escape detected via descriptor target",
@@ -359,7 +357,8 @@ impl SysfsRoot {
                         return Err(SysfsError::PermissionDenied(self.root_path.clone()));
                     }
                 }
-                let proc_link = fs::read_link(format!("/proc/self/fd/{}", dir_file.as_raw_fd()))
+                let fd_path = format!("/proc/self/fd/{}", dir_file.as_raw_fd());
+                let proc_link = fs::read_link(&fd_path)
                     .map_err(|e| SysfsError::from_io(e, full_path.clone()))?;
                 if self.root_path == Path::new("/") {
                     if !proc_link.starts_with("/sys") && !proc_link.starts_with("/proc") {
@@ -368,17 +367,32 @@ impl SysfsRoot {
                 } else if !proc_link.starts_with(&self.canonical_root) {
                     return Err(SysfsError::UnsafePath(proc_link));
                 }
+                let mut entries = Vec::new();
+                for entry in
+                    fs::read_dir(&fd_path).map_err(|e| SysfsError::from_io(e, full_path.clone()))?
+                {
+                    let entry = entry.map_err(|e| SysfsError::from_io(e, full_path.clone()))?;
+                    entries.push(full_path.join(entry.file_name()));
+                }
+                drop(dir_file);
+                Ok(entries)
             }
-            drop(dir_file);
+            #[cfg(not(target_os = "linux"))]
+            {
+                drop(dir_file);
+            }
         }
-        let mut entries = Vec::new();
-        for entry in
-            fs::read_dir(&full_path).map_err(|e| SysfsError::from_io(e, full_path.clone()))?
+        #[cfg(not(target_os = "linux"))]
         {
-            let entry = entry.map_err(|e| SysfsError::from_io(e, full_path.clone()))?;
-            entries.push(entry.path());
+            let mut entries = Vec::new();
+            for entry in
+                fs::read_dir(&full_path).map_err(|e| SysfsError::from_io(e, full_path.clone()))?
+            {
+                let entry = entry.map_err(|e| SysfsError::from_io(e, full_path.clone()))?;
+                entries.push(entry.path());
+            }
+            Ok(entries)
         }
-        Ok(entries)
     }
 }
 

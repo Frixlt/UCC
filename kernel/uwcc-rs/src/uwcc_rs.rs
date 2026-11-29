@@ -133,6 +133,7 @@ extern "C" {
     fn uwcc_ktime_get_ns() -> u64;
     fn uwcc_wmi_wake_readers();
     fn uwcc_wmi_wake_all();
+    fn uwcc_wmi_warn_overflow(dropped_total: u64);
 }
 
 // ---------------------------------------------------------------------------
@@ -223,13 +224,23 @@ pub extern "C" fn uwcc_rs_on_wmi_event(code: u32, payload: u32) {
         payload,
     };
 
-    let pushed = with_state(|s| {
+    let (pushed, dropped_total) = with_state(|s| {
         if !s.ready {
-            return false;
+            return (false, None);
         }
-        let _ = s.ring.push(event);
-        true
+        let no_drop = s.ring.push(event);
+        let dropped = if no_drop {
+            None
+        } else {
+            Some(s.ring.dropped_count())
+        };
+        (true, dropped)
     });
+
+    if let Some(total) = dropped_total {
+        // SAFETY: Rate-limited kernel warning helper in acpi_shim.c, called outside spinlock.
+        unsafe { uwcc_wmi_warn_overflow(total) };
+    }
 
     if pushed {
         // SAFETY: Wakes sleepers on the static waitqueue in acpi_shim.c.
@@ -237,7 +248,58 @@ pub extern "C" fn uwcc_rs_on_wmi_event(code: u32, payload: u32) {
     }
 }
 
-/// Pops the oldest queued WMI event into `out_event`.
+/// Returns the initial monotonic sequence cursor for a newly opened `/dev/uwcc` fd.
+#[no_mangle]
+pub extern "C" fn uwcc_rs_wmi_open_cursor() -> u64 {
+    with_state(|s| s.ring.oldest_seq())
+}
+
+/// Peeks the next unread WMI event for a reader at `read_seq` without mutating the ring.
+///
+/// # Safety
+///
+/// `out_event` and `out_next_seq` must be either null or valid, writable, properly aligned
+/// pointers. `out_skipped` may be null or a valid writable pointer.
+#[no_mangle]
+pub unsafe extern "C" fn uwcc_rs_wmi_peek(
+    read_seq: u64,
+    out_event: *mut WmiEvent,
+    out_next_seq: *mut u64,
+    out_skipped: *mut u64,
+) -> bool {
+    if out_event.is_null() || out_next_seq.is_null() {
+        return false;
+    }
+
+    match with_state(|s| s.ring.peek_at(read_seq)) {
+        Some((ev, next_seq, skipped)) => {
+            // SAFETY: Pointers were checked non-null and point to valid caller stack locals.
+            unsafe {
+                *out_event = ev;
+                *out_next_seq = next_seq;
+                if !out_skipped.is_null() {
+                    *out_skipped = skipped;
+                }
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+/// Returns `true` if at least one unread WMI event is available at or after `read_seq`.
+#[no_mangle]
+pub extern "C" fn uwcc_rs_wmi_has_data_at(read_seq: u64) -> bool {
+    with_state(|s| s.ring.has_data_at(read_seq))
+}
+
+/// Waitqueue predicate for blocking `read()` on `/dev/uwcc` at per-fd cursor `read_seq`.
+#[no_mangle]
+pub extern "C" fn uwcc_rs_wmi_has_data_or_shutdown_at(read_seq: u64) -> bool {
+    with_state(|s| !s.ready || s.ring.has_data_at(read_seq))
+}
+
+/// Pops the oldest queued WMI event into `out_event` (retained for `acpi_shim.h` ABI).
 ///
 /// # Safety
 ///

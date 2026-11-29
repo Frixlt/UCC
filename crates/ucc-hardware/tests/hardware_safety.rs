@@ -1,21 +1,28 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use serde_json::json;
+#[cfg(feature = "bluez")]
 use std::collections::HashMap;
 use std::path::Path;
+#[cfg(feature = "bluez")]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use ucc_core::{FanCurve, FanPoint, FanProfile};
+#[cfg(feature = "bluez")]
 use ucc_hardware::cooler::NORDIC_UART_SERVICE_UUID;
 use ucc_hardware::ioctl::requests;
 use ucc_hardware::traits::MockHardwareIo;
+#[cfg(feature = "bluez")]
+use ucc_hardware::{detect_lct_model, BluezCoolerClient};
 use ucc_hardware::{
-    detect_lct_model, validate_settings_json, BluezCoolerClient, DmiInfo, FanController, GpuVendor,
-    MetricsHistoryStore, MockSysfs, PlatformBackend, PlatformCapabilities, PlatformError,
-    PowerDeviceController, RaplEnergyCounter, TelemetryCollector, TelemetryConfig, TuxedoIoBackend,
+    validate_settings_json, DmiInfo, FanController, GpuVendor, MetricsHistoryStore, MockSysfs,
+    PlatformBackend, PlatformCapabilities, PlatformError, PowerDeviceController, RaplEnergyCounter,
+    TelemetryCollector, TelemetryConfig, TuxedoIoBackend,
 };
+#[cfg(feature = "bluez")]
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+#[cfg(feature = "bluez")]
 use zbus::{connection, interface};
 
 #[test]
@@ -48,7 +55,8 @@ fn t_hw_04_uniwill_zero_fan_temp_returns_sensor_unavailable_and_triggers_auto() 
     };
     let mut fc = FanController::new(&backend, profile, false);
     let tick = fc.tick(&backend, true, 1000);
-    assert!(tick.fallback_auto || tick.calculated_speeds[0] != Some(0));
+    assert!(tick.fallback_auto);
+    assert_eq!(tick.speeds_percent[0], None);
 }
 
 #[test]
@@ -249,12 +257,14 @@ fn t_hw_12_tuxedo_io_read_perf_profile_uses_injected_sysfs() {
     );
 }
 
+#[cfg(feature = "bluez")]
 struct MockNonLctObjectManager {
     dev_name: String,
     address: String,
     connected: Arc<AtomicBool>,
 }
 
+#[cfg(feature = "bluez")]
 #[interface(name = "org.freedesktop.DBus.ObjectManager")]
 impl MockNonLctObjectManager {
     async fn get_managed_objects(
@@ -293,6 +303,7 @@ impl MockNonLctObjectManager {
     }
 }
 
+#[cfg(feature = "bluez")]
 #[tokio::test]
 async fn t_hw_13_bluez_cooler_does_not_match_generic_nus_device_without_lct_name() {
     assert_eq!(detect_lct_model("Flipper-Zero"), None);

@@ -606,9 +606,10 @@ fn assert_ble_packet_invariants(raw: &[u8]) {
     }
 
     if let Ok(arr) = <[u8; PACKET_LEN]>::try_from(raw) {
+        let tx_res = CoolerPacketEncoder::validate_tx_packet(&arr);
         let connected = MockBleTransport::new(true);
-        assert_eq!(connected.write_packet(arr), res);
-        assert_eq!(connected.packets().len(), usize::from(res.is_ok()));
+        assert_eq!(connected.write_packet(arr), tx_res);
+        assert_eq!(connected.packets().len(), usize::from(tx_res.is_ok()));
 
         let disconnected = MockBleTransport::new(false);
         assert_eq!(

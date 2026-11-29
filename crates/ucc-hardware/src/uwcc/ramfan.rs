@@ -180,16 +180,8 @@ pub fn encode_fan_table(points: &[RamFanPoint; RAMFAN_POINTS]) -> EncodedRamFanT
     }
 
     let mut down = [RAMFAN_PADDING_TEMP; RAMFAN_POINTS];
-    for i in 1..active {
+    for i in 1..=active.min(RAMFAN_POINTS - 1) {
         down[i] = up[i - 1].saturating_sub(RAMFAN_HYSTERESIS_C);
-    }
-    if active < RAMFAN_POINTS {
-        let prev_down = if active > 1 {
-            up[active - 2].saturating_sub(RAMFAN_HYSTERESIS_C)
-        } else {
-            0
-        };
-        down[active] = prev_down.saturating_add(RAMFAN_HYSTERESIS_C);
     }
 
     let mut duty = [0u8; RAMFAN_POINTS];
@@ -343,7 +335,7 @@ impl RamFanController {
     /// 1. RMW `0x07C6 BIT(2) = 0` (disarm table latch while updating);
     /// 2. RMW `0x07C5 BIT(7) = 1` (independent CPU/GPU tables);
     /// 3. Write CPU and GPU `UpT`, `DownT[1..16]`, and `Duty` bytes (diff-cached);
-    /// 4. Verify `EC[0x0F00] != 0 || EC[0x0F01] != 0`;
+    /// 4. Verify `EC[0x0F00] != 0 || EC[0x0F01] != 0` and `EC[0x0F30] != 0 || EC[0x0F31] != 0`;
     /// 5. RMW `0x07C6 BIT(2) = 1` (latch custom RAM table).
     ///
     /// On failure, invalidates the cache and attempts fail-safe firmware auto restore.
@@ -395,12 +387,19 @@ impl RamFanController {
                 &gpu_table,
                 prev_tables.as_ref().map(|(_, g)| g),
             )?;
-            // 4. Verify table is populated before latching.
-            let b0 = self.transport.ec_read(reg::CPU_UP_BASE)?;
-            let b1 = self.transport.ec_read(reg::CPU_UP_BASE + 1)?;
-            if b0 == 0 && b1 == 0 {
+            // 4. Verify both CPU and GPU tables are populated before latching.
+            let cpu_b0 = self.transport.ec_read(reg::CPU_UP_BASE)?;
+            let cpu_b1 = self.transport.ec_read(reg::CPU_UP_BASE + 1)?;
+            if cpu_b0 == 0 && cpu_b1 == 0 {
                 return Err(PlatformError::InvalidArgument(
                     "RamFan 1.5 verification failed: EC[0x0F00..=0x0F01] are zero",
+                ));
+            }
+            let gpu_b0 = self.transport.ec_read(reg::GPU_UP_BASE)?;
+            let gpu_b1 = self.transport.ec_read(reg::GPU_UP_BASE + 1)?;
+            if gpu_b0 == 0 && gpu_b1 == 0 {
+                return Err(PlatformError::InvalidArgument(
+                    "RamFan 1.5 verification failed: EC[0x0F30..=0x0F31] are zero",
                 ));
             }
             // 5. Latch custom table.

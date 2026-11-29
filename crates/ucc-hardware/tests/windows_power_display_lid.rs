@@ -27,7 +27,6 @@ fn windows_nvml_candidate_paths_defaults_custom_and_dedup() {
         vec![
             r"C:\Windows\System32\nvml.dll".to_string(),
             r"C:\Program Files\NVIDIA Corporation\NVSMI\nvml.dll".to_string(),
-            r"nvml.dll".to_string(),
         ]
     );
 
@@ -40,7 +39,6 @@ fn windows_nvml_candidate_paths_defaults_custom_and_dedup() {
         vec![
             r"D:\WinDir\System32\nvml.dll".to_string(),
             r"E:\Apps\NVIDIA Corporation\NVSMI\nvml.dll".to_string(),
-            r"nvml.dll".to_string(),
         ]
     );
 }
@@ -636,7 +634,7 @@ fn windows_power_error_paths_invalid_raw_and_write_failures() {
     ));
 
     // Invalid raw BoostMode value (> 4).
-    assert_eq!(BoostMode::from_raw(5), None);
+    assert_eq!(BoostMode::from_raw(7), None);
     assert_eq!(BoostMode::from_raw(u32::MAX), None);
     transport.seed_value(
         WindowsPowerSource::Dc,

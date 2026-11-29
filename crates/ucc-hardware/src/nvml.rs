@@ -91,6 +91,13 @@ pub enum GpuRuntimeStatus {
     Unknown,
 }
 
+impl GpuRuntimeStatus {
+    /// Returns true when the device is awake in D0 (active, or runtime PM unsupported so always on).
+    pub const fn is_awake(self) -> bool {
+        matches!(self, Self::Active | Self::Unsupported)
+    }
+}
+
 /// Guard to inspect sysfs runtime PM state before calling NVML
 pub struct NvidiaPowerGuard {
     sysfs_pci_root: PathBuf,
@@ -147,7 +154,7 @@ impl NvidiaPowerGuard {
         match self.find_nvidia_devices() {
             Ok(devices) => {
                 if let Some(dev_path) = devices.get(index as usize) {
-                    self.get_runtime_status(dev_path) == GpuRuntimeStatus::Active
+                    self.get_runtime_status(dev_path).is_awake()
                 } else {
                     false
                 }
@@ -167,6 +174,7 @@ impl NvidiaPowerGuard {
             Ok(content) => match content.trim() {
                 "active" => GpuRuntimeStatus::Active,
                 "suspended" => GpuRuntimeStatus::Suspended,
+                "unsupported" => GpuRuntimeStatus::Unsupported,
                 _ => GpuRuntimeStatus::Unknown,
             },
             Err(_) => GpuRuntimeStatus::Unknown,
@@ -183,7 +191,7 @@ impl NvidiaPowerGuard {
                 }
                 devices
                     .iter()
-                    .any(|d| self.get_runtime_status(d) == GpuRuntimeStatus::Active)
+                    .any(|d| self.get_runtime_status(d).is_awake())
             }
             Err(_) => false,
         }
@@ -593,8 +601,8 @@ pub struct NvmlWrapper {
 
 /// Returns ordered candidate DLL paths for locating `nvml.dll` on Windows.
 ///
-/// Prefers absolute trusted paths (`<SystemRoot>\System32\nvml.dll` and
-/// `<ProgramFiles>\NVIDIA Corporation\NVSMI\nvml.dll`) before falling back to bare
+/// Restricts loading to absolute trusted paths (`<SystemRoot>\System32\nvml.dll` and
+/// `<ProgramFiles>\NVIDIA Corporation\NVSMI\nvml.dll`) without falling back to bare
 /// `"nvml.dll"` to prevent DLL search-order hijacking when `uccd` runs as `LocalSystem`,
 /// deduplicating entries case-insensitively while preserving order.
 pub fn windows_nvml_candidate_paths(
@@ -615,7 +623,6 @@ pub fn windows_nvml_candidate_paths(
     let raw = [
         format!(r"{sys_root}\System32\nvml.dll"),
         format!(r"{prog_files}\NVIDIA Corporation\NVSMI\nvml.dll"),
-        String::from("nvml.dll"),
     ];
 
     let mut seen = HashSet::new();
@@ -672,11 +679,16 @@ impl NvmlWrapper {
                 Some(lib) => lib,
                 None => match last_err {
                     Some(err) => return Err(NvmlError::LibraryLoad(err)),
-                    None => unsafe { Library::new("nvml.dll")? },
+                    None => return Err(NvmlError::NoGpuFound),
                 },
             };
             let nvapi_path = PathBuf::from(windows_nvapi_candidate_path(sys_root.as_deref()));
             Self::from_library(power_guard, lib, Some(nvapi_path))
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = power_guard;
+            Err(NvmlError::NoGpuFound)
         }
     }
 
@@ -890,7 +902,7 @@ impl NvmlWrapper {
         let dev_path = devices
             .get(sysfs_idx as usize)
             .ok_or(NvmlError::NoGpuFound)?;
-        if self.power_guard.get_runtime_status(dev_path) != GpuRuntimeStatus::Active {
+        if !self.power_guard.get_runtime_status(dev_path).is_awake() {
             return Err(NvmlError::GpuSuspended);
         }
         Ok(dev_path.clone())
@@ -902,14 +914,14 @@ impl NvmlWrapper {
             .into_iter()
             .find(|d| d.file_name().and_then(|n| n.to_str()) == Some(bdf))
             .ok_or(NvmlError::NoGpuFound)?;
-        if self.power_guard.get_runtime_status(&dev_path) != GpuRuntimeStatus::Active {
+        if !self.power_guard.get_runtime_status(&dev_path).is_awake() {
             return Err(NvmlError::GpuSuspended);
         }
         Ok(dev_path)
     }
 
     fn ensure_active_and_initialized_for_path(&self, dev_path: &Path) -> Result<(), NvmlError> {
-        if self.power_guard.get_runtime_status(dev_path) != GpuRuntimeStatus::Active {
+        if !self.power_guard.get_runtime_status(dev_path).is_awake() {
             return Err(NvmlError::GpuSuspended);
         }
 
@@ -919,7 +931,7 @@ impl NvmlWrapper {
 
         let _guard = self.init_lock.lock().unwrap_or_else(|e| e.into_inner());
 
-        if self.power_guard.get_runtime_status(dev_path) != GpuRuntimeStatus::Active {
+        if !self.power_guard.get_runtime_status(dev_path).is_awake() {
             return Err(NvmlError::GpuSuspended);
         }
 
@@ -956,7 +968,7 @@ impl NvmlWrapper {
     /// - Index-only drivers fail closed whenever >1 NVIDIA display device is present (even if
     ///   all appear active) or the sole device does not match `dev_path`.
     fn get_device_handle_for_path(&self, dev_path: &Path) -> Result<*mut c_void, NvmlError> {
-        if self.power_guard.get_runtime_status(dev_path) != GpuRuntimeStatus::Active {
+        if !self.power_guard.get_runtime_status(dev_path).is_awake() {
             return Err(NvmlError::GpuSuspended);
         }
 
@@ -973,16 +985,10 @@ impl NvmlWrapper {
         }
 
         let devices = self.power_guard.find_nvidia_devices()?;
-        let mut live_count: c_uint = 0;
-        let count_ret = unsafe { (self.fn_device_get_count)(&mut live_count) };
-        if count_ret != NVML_SUCCESS {
-            return Err(NvmlError::NvmlCall(count_ret));
-        }
-        self.device_count.store(live_count, Ordering::SeqCst);
-        if devices.len() > 1 || live_count != 1 {
+        if devices.len() > 1 {
             let any_suspended = devices
                 .iter()
-                .any(|d| self.power_guard.get_runtime_status(d) != GpuRuntimeStatus::Active);
+                .any(|d| !self.power_guard.get_runtime_status(d).is_awake());
             return Err(if any_suspended {
                 NvmlError::GpuSuspended
             } else {
@@ -991,6 +997,16 @@ impl NvmlWrapper {
         }
         if devices.len() != 1 || devices[0] != dev_path {
             return Err(NvmlError::NoGpuFound);
+        }
+
+        let mut live_count: c_uint = 0;
+        let count_ret = unsafe { (self.fn_device_get_count)(&mut live_count) };
+        if count_ret != NVML_SUCCESS {
+            return Err(NvmlError::NvmlCall(count_ret));
+        }
+        self.device_count.store(live_count, Ordering::SeqCst);
+        if live_count != 1 {
+            return Err(NvmlError::NvmlCall(NVML_ERROR_NOT_SUPPORTED));
         }
 
         unsafe {
@@ -1290,7 +1306,7 @@ impl NvmlWrapper {
                     .any(|p| p.file_name().and_then(|n| n.to_str()) == Some(target_bdf))
                 && current_devices
                     .iter()
-                    .all(|p| self.power_guard.get_runtime_status(p) == GpuRuntimeStatus::Active);
+                    .all(|p| self.power_guard.get_runtime_status(p).is_awake());
             let core_voltage_mv = if all_nvidia_active {
                 self.nvapi
                     .lock()

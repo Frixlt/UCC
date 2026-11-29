@@ -280,6 +280,11 @@ impl CpuController {
         controller
     }
 
+    /// Return the first currently online logical core (if any).
+    pub fn first_online_core(&self) -> Option<&LogicalCpu> {
+        self.cores.iter().find(|c| c.read_online().unwrap_or(false))
+    }
+
     /// Discover and populate logical CPU cores from present and possible sysfs files.
     pub fn refresh_available_cores(&mut self) {
         self.cores.clear();
@@ -515,7 +520,7 @@ impl CpuController {
         let mut applied: Vec<(&LogicalCpu, Option<u32>)> = Vec::new();
 
         for core in &self.cores {
-            if core.core_index != 0 && !core.read_online().unwrap_or(false) {
+            if !core.read_online().unwrap_or(false) {
                 continue;
             }
 
@@ -549,12 +554,12 @@ impl CpuController {
         }
 
         // Handle boost for acpi-cpufreq
-        if !self.cores.is_empty() {
-            let max_frequency = self.cores[0].read_cpuinfo_max_freq().unwrap_or(0);
-            let available_frequencies = self.cores[0].read_scaling_available_frequencies();
+        if let Some(first_core) = self.first_online_core() {
+            let max_frequency = first_core.read_cpuinfo_max_freq().unwrap_or(0);
+            let available_frequencies = first_core.read_scaling_available_frequencies();
             let maximum_available = available_frequencies
                 .as_ref()
-                .and_then(|v| v.first().copied())
+                .and_then(|v| v.iter().copied().max())
                 .unwrap_or(max_frequency);
 
             if self.has_boost() && scaling_driver_str.as_deref() == Some("acpi-cpufreq") {
@@ -575,7 +580,7 @@ impl CpuController {
     ) -> Result<(), std::io::Error> {
         let mut applied: Vec<(&LogicalCpu, Option<u32>)> = Vec::new();
         for core in &self.cores {
-            if core.core_index != 0 && !core.read_online().unwrap_or(false) {
+            if !core.read_online().unwrap_or(false) {
                 continue;
             }
 
@@ -608,7 +613,7 @@ impl CpuController {
         let Some(gov) = governor else { return Ok(()) };
         let mut applied: Vec<(&LogicalCpu, Option<String>)> = Vec::new();
         for core in &self.cores {
-            if core.core_index != 0 && !core.read_online().unwrap_or(false) {
+            if !core.read_online().unwrap_or(false) {
                 continue;
             }
             if let Some(avail) = core.read_scaling_available_governors() {
@@ -639,7 +644,7 @@ impl CpuController {
         };
         let mut applied: Vec<(&LogicalCpu, Option<String>)> = Vec::new();
         for core in &self.cores {
-            if core.core_index != 0 && !core.read_online().unwrap_or(false) {
+            if !core.read_online().unwrap_or(false) {
                 continue;
             }
             if let Some(avail) = core.read_energy_performance_available_preferences() {

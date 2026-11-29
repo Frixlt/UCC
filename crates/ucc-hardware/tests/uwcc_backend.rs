@@ -715,7 +715,8 @@ fn uwcc_backend_dispatches_npcf_pwbt_pwdb_for_175w_nvidia_unlock_and_mux_switch(
     use ucc_hardware::{
         MuxActiveGpu, MuxBootMode, UwccGpuPower, UwccMuxState, UWCC_FLAG_HAS_EC,
         UWCC_GPU_POWER_OP_BASE_TGP, UWCC_GPU_POWER_OP_DYNAMIC_BOOST, UWCC_MUX_ACTIVE_DGPU,
-        UWCC_MUX_MODE_DGPU_ONLY,
+        UWCC_MUX_ACTIVE_IGPU, UWCC_MUX_MODE_DGPU_ONLY, UWCC_MUX_MODE_DYNAMIC,
+        UWCC_MUX_MODE_IGPU_ONLY, UWCC_MUX_MODE_MSHYBRID, UWCC_MUX_MODE_UNKNOWN,
     };
 
     assert_eq!(std::mem::size_of::<UwccGpuPower>(), 8);
@@ -761,6 +762,36 @@ fn uwcc_backend_dispatches_npcf_pwbt_pwdb_for_175w_nvidia_unlock_and_mux_switch(
     let after_reboot_mux = backend.read_mux_state().unwrap();
     assert_eq!(after_reboot_mux.active_gpu, MuxActiveGpu::Dgpu);
     assert_eq!(after_reboot_mux.boot_mode, MuxBootMode::DgpuOnly);
+
+    // Explicit numeric ACPI MXDM 1..=4 wire-code assertions and full 4-mode round-trip.
+    assert_eq!(UWCC_MUX_MODE_UNKNOWN, 0);
+    assert_eq!(UWCC_MUX_MODE_IGPU_ONLY, 1);
+    assert_eq!(UWCC_MUX_MODE_DGPU_ONLY, 2);
+    assert_eq!(UWCC_MUX_MODE_MSHYBRID, 3);
+    assert_eq!(UWCC_MUX_MODE_DYNAMIC, 4);
+    assert_eq!(MuxBootMode::from_raw(0), MuxBootMode::Unknown);
+    assert_eq!(MuxBootMode::from_raw(5), MuxBootMode::Unknown);
+    assert_eq!(MuxBootMode::Unknown.to_raw(), None);
+
+    for (mode, expected_raw) in [
+        (MuxBootMode::IgpuOnly, 1u32),
+        (MuxBootMode::DgpuOnly, 2u32),
+        (MuxBootMode::MsHybrid, 3u32),
+        (MuxBootMode::Dynamic, 4u32),
+    ] {
+        assert_eq!(mode.to_raw(), Some(expected_raw));
+        assert_eq!(MuxBootMode::from_raw(expected_raw), mode);
+        transport.clear_journal();
+        backend.set_mux_boot_mode(mode).unwrap();
+        assert!(transport.journal().contains(&UwccTransportWrite::MuxSet {
+            boot_mode: expected_raw,
+        }));
+        transport.set_mux_state(UwccMuxState {
+            active_gpu: UWCC_MUX_ACTIVE_IGPU,
+            boot_mode: expected_raw,
+        });
+        assert_eq!(backend.read_mux_state().unwrap().boot_mode, mode);
+    }
 
     assert!(matches!(
         backend.set_mux_boot_mode(MuxBootMode::Unknown),
@@ -1751,6 +1782,33 @@ fn ramfan_diff_write_cache_skips_unchanged_and_invalidates_on_reset_or_error() {
     ctrl.apply_curve(&curve).unwrap();
     // 0x07C6 BIT(2) was still 1 from before failed write, so: clear 0x07C6 + 94 table bytes + set 0x07C6 = 96 writes.
     assert_eq!(transport.journal().len(), 96);
+
+    // External EC reset clearing 0x07C6 BIT(2) behind the controller's back must force a full re-upload
+    // even when re-applying the exact same curve.
+    let prev_c6 = transport.get_reg(ramfan_reg::AP_OEM_6).unwrap_or(0);
+    transport.set_reg(
+        ramfan_reg::AP_OEM_6,
+        prev_c6 & !ramfan_flags::ENABLE_UNIVERSAL_FAN_CTRL,
+    );
+    transport.clear_journal();
+    ctrl.apply_curve(&curve).unwrap();
+    assert_eq!(transport.journal().len(), 95);
+    assert_ne!(
+        transport.get_reg(ramfan_reg::AP_OEM_6).unwrap_or(0)
+            & ramfan_flags::ENABLE_UNIVERSAL_FAN_CTRL,
+        0
+    );
+
+    // Explicit invalidate_cache() (e.g. post-suspend) also forces a full table re-upload on identical curve.
+    ctrl.invalidate_cache();
+    transport.clear_journal();
+    ctrl.apply_curve(&curve).unwrap();
+    assert_eq!(transport.journal().len(), 96);
+    assert_ne!(
+        transport.get_reg(ramfan_reg::AP_OEM_6).unwrap_or(0)
+            & ramfan_flags::ENABLE_UNIVERSAL_FAN_CTRL,
+        0
+    );
 }
 
 #[test]
@@ -2028,6 +2086,49 @@ fn chassis_0x1a_fan_boost_hysteresis_and_custom_mode_0706() {
         transport.get_reg(uwcc_ec_reg::FAN_MANUAL_MODE),
         Some(uwcc_ec_reg::FAN_MODE_USER_BIT)
     );
+
+    // Best-effort 0x0706 write rejection (e.g. older kernel allowlist) must not abort set_tdp.
+    struct Fail0706Transport(MockUwccTransport);
+    impl UwccTransport for Fail0706Transport {
+        fn is_available(&self) -> bool {
+            self.0.is_available()
+        }
+        fn get_info(&self) -> Result<UwccInfo, PlatformError> {
+            self.0.get_info()
+        }
+        fn ec_read(&self, addr: u16) -> Result<u8, PlatformError> {
+            self.0.ec_read(addr)
+        }
+        fn ec_write(&self, addr: u16, val: u8) -> Result<(), PlatformError> {
+            if addr == uwcc_ec_reg::CUSTOM_MODE_0706 {
+                return Err(PlatformError::InvalidArgument(
+                    "0x0706 blocked by allowlist",
+                ));
+            }
+            self.0.ec_write(addr, val)
+        }
+        fn smrw(&self, req: UwccSmrw) -> Result<UwccSmrw, PlatformError> {
+            self.0.smrw(req)
+        }
+        fn pwup(&self, enable: bool, level: u32) -> Result<(), PlatformError> {
+            self.0.pwup(enable, level)
+        }
+        fn poll_event(&self) -> Result<Option<UwccWmiEvent>, PlatformError> {
+            self.0.poll_event()
+        }
+    }
+    let inner_0706 = MockUwccTransport::chassis_0x1a_default();
+    inner_0706.set_reg(uwcc_ec_reg::CUSTOM_MODE_0706, 0x40);
+    inner_0706.set_reg(uwcc_ec_reg::CUSTOM_MODE_ENABLE, 0x80);
+    let tx_0706 = Arc::new(Fail0706Transport(inner_0706));
+    let backend_0706 = UwccBackend::new(Arc::clone(&tx_0706) as _, None, None);
+    backend_0706.set_tdp(0, 140).unwrap();
+    assert_eq!(tx_0706.0.get_reg(uwcc_ec_reg::PL1_WATTS), Some(140));
+    assert_eq!(tx_0706.0.get_reg(uwcc_ec_reg::CUSTOM_MODE_0706), Some(0x40));
+    assert_eq!(
+        tx_0706.0.get_reg(uwcc_ec_reg::CUSTOM_MODE_ENABLE),
+        Some(0xC0)
+    );
 }
 
 #[test]
@@ -2060,11 +2161,42 @@ fn regression_pl4_doubled_0x0727_bit7_scales_smrw_0x07a9_and_0x0785() {
     // Odd watts floor-divide: 301 / 2 = 150 -> reads back 300W.
     backend.set_tdp(2, 301).unwrap();
     assert_eq!(transport.get_reg(uwcc_ec_reg::PL4_WATTS), Some(150));
+    // Out-of-bounds PL4 writes (above scaled max 420W or below min 25W) must be rejected.
+    assert!(matches!(
+        backend.set_tdp(2, 421),
+        Err(PlatformError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        backend.set_tdp(2, 24),
+        Err(PlatformError::InvalidArgument(_))
+    ));
+    assert_eq!(transport.get_reg(uwcc_ec_reg::PL4_WATTS), Some(150));
+
     // 0x0727 BIT(7) must NEVER be cleared.
     assert_ne!(
         transport.get_reg(uwcc_ec_reg::CUSTOM_MODE_ENABLE).unwrap() & 0x80,
         0
     );
+
+    // Control case: when 0x0727 BIT(7) is clear, pl4_doubled == false (1 W/LSB encoding).
+    let tx_1x = Arc::new(MockUwccTransport::chassis_0x1a_default());
+    tx_1x.set_reg(uwcc_ec_reg::CUSTOM_MODE_ENABLE, 0x00);
+    tx_1x.set_reg(
+        uwcc_ec_reg::FAN_CTRL_CAPS,
+        uwcc_ec_reg::FAN_CTRL_CAPS_RAMFAN15_BIT,
+    );
+    tx_1x.set_smrw_table(SMRW_POWER_LIMITS_OFFSET, smrw);
+    tx_1x.set_reg(uwcc_ec_reg::TDP_FACTORY_PL4_MAX, 210);
+    let backend_1x = UwccBackend::new(Arc::clone(&tx_1x) as _, None, None);
+    assert!(!backend_1x.is_pl4_doubled());
+    assert_eq!(backend_1x.read_tdp_limits(2).unwrap(), (25, 210));
+    backend_1x.set_tdp(2, 180).unwrap();
+    assert_eq!(tx_1x.get_reg(uwcc_ec_reg::PL4_WATTS), Some(180));
+    assert_eq!(backend_1x.read_tdp(2).unwrap(), 180);
+    assert!(matches!(
+        backend_1x.set_tdp(2, 211),
+        Err(PlatformError::InvalidArgument(_))
+    ));
 }
 
 #[test]
@@ -2249,7 +2381,7 @@ fn regression_tear_free_rpm_retry_and_ramfan_10pt_padding_and_zero_verify() {
     assert_eq!(enc.up[15], 0xFF);
     assert_eq!(enc.down[1], 36); // 40 - 4
     assert_eq!(enc.down[9], 76); // 80 - 4
-    assert_eq!(enc.down[10], 80); // (80 - 4) + 4
+    assert_eq!(enc.down[10], 81); // up[9] (85) - 4
     assert_eq!(enc.down[11], 0xFF);
     assert_eq!(enc.duty[9], 184); // 92% * 2
     assert_eq!(enc.duty[10], 184); // padded with last duty
@@ -2456,6 +2588,68 @@ fn set_ctgp_and_db_readback_succeeds_when_live_0x0788_0x07d5_lag() {
 
     backend.set_dynamic_boost_watts(25).unwrap();
     assert_eq!(backend.read_dynamic_boost_watts().unwrap(), 25);
+
+    // Disabling Dynamic Boost (0W) clears 0x0743 BIT(1) and writes 0x00 to 0x0745/0x0746;
+    // readback must still report 0W even when live 0x07D5 lags behind at 5W.
+    backend.set_dynamic_boost_watts(0).unwrap();
+    assert_eq!(transport.get_reg(uwcc_ec_reg::DB_TPP_TARGET), Some(0x00));
+    assert_eq!(transport.get_reg(uwcc_ec_reg::DYNAMIC_BOOST_WATTS), Some(0));
+    assert_eq!(backend.read_dynamic_boost_watts().unwrap(), 0);
+
+    // When 0x0743 BIT(2) is set but 0x0744 holds invalid sentinel 0xFF, fall back to live 0x0788.
+    transport.set_reg(
+        uwcc_ec_reg::CTGP_DB_CTRL,
+        uwcc_ec_reg::CTGP_DB_GENERAL_ENABLE_BIT | uwcc_ec_reg::CTGP_DB_CTGP_ENABLE_BIT,
+    );
+    transport.set_reg(uwcc_ec_reg::CTGP_WATTS, 0xFF);
+    transport.set_reg(uwcc_ec_reg::CTGP_LIVE_OFFSET, 20);
+    assert_eq!(backend.read_ctgp_watts().unwrap(), 100);
+
+    // PWBT / PWDB ioctl write failures must roll back EC registers 0x0743..=0x0746.
+    struct FailGpuPowerTransport(MockUwccTransport);
+    impl UwccTransport for FailGpuPowerTransport {
+        fn is_available(&self) -> bool {
+            self.0.is_available()
+        }
+        fn get_info(&self) -> Result<UwccInfo, PlatformError> {
+            self.0.get_info()
+        }
+        fn ec_read(&self, addr: u16) -> Result<u8, PlatformError> {
+            self.0.ec_read(addr)
+        }
+        fn ec_write(&self, addr: u16, val: u8) -> Result<(), PlatformError> {
+            self.0.ec_write(addr, val)
+        }
+        fn smrw(&self, req: UwccSmrw) -> Result<UwccSmrw, PlatformError> {
+            self.0.smrw(req)
+        }
+        fn pwup(&self, enable: bool, level: u32) -> Result<(), PlatformError> {
+            self.0.pwup(enable, level)
+        }
+        fn set_gpu_power(&self, _op: u32, _value: u32) -> Result<(), PlatformError> {
+            Err(PlatformError::Unavailable)
+        }
+        fn poll_event(&self) -> Result<Option<UwccWmiEvent>, PlatformError> {
+            self.0.poll_event()
+        }
+    }
+    let rb_inner = MockUwccTransport::chassis_0x1a_default();
+    rb_inner.set_smrw_table(0, smrw);
+    rb_inner.set_reg(uwcc_ec_reg::CTGP_WATTS, 10);
+    rb_inner.set_reg(uwcc_ec_reg::DB_TPP_TARGET, 0x00);
+    rb_inner.set_reg(uwcc_ec_reg::DYNAMIC_BOOST_WATTS, 5);
+    rb_inner.set_reg(uwcc_ec_reg::CTGP_DB_CTRL, 0x01);
+    let rb_tx = Arc::new(FailGpuPowerTransport(rb_inner));
+    let rb_backend = UwccBackend::new(Arc::clone(&rb_tx) as _, None, None);
+
+    assert!(rb_backend.set_ctgp_watts(140).is_err());
+    assert_eq!(rb_tx.0.get_reg(uwcc_ec_reg::CTGP_WATTS), Some(10));
+    assert_eq!(rb_tx.0.get_reg(uwcc_ec_reg::CTGP_DB_CTRL), Some(0x01));
+
+    assert!(rb_backend.set_dynamic_boost_watts(20).is_err());
+    assert_eq!(rb_tx.0.get_reg(uwcc_ec_reg::DB_TPP_TARGET), Some(0x00));
+    assert_eq!(rb_tx.0.get_reg(uwcc_ec_reg::DYNAMIC_BOOST_WATTS), Some(5));
+    assert_eq!(rb_tx.0.get_reg(uwcc_ec_reg::CTGP_DB_CTRL), Some(0x01));
 }
 
 #[test]
@@ -2487,10 +2681,27 @@ fn wmi_0x1a_fn_f2_dedup_fn_f4_webcam_both_states_and_osd_status_ignored() {
 
     let backend = UwccBackend::new(Arc::clone(&transport) as _, None, None);
     let emitter = MockUinputEmitter::new();
+    let mut handled_events = Vec::new();
     while let Some(raw_evt) = backend.poll_wmi_event().unwrap() {
-        let _ = emitter.handle_wmi_event(raw_evt).unwrap();
+        handled_events.push(emitter.handle_wmi_event(raw_evt).unwrap());
     }
 
+    assert_eq!(
+        handled_events,
+        vec![
+            UwccHotkeyEvent::Unknown(wmi_code::WIN_LOCK_DISABLE),
+            UwccHotkeyEvent::WinLockToggle,
+            UwccHotkeyEvent::Unknown(wmi_code::WIN_LOCK_ENABLE),
+            UwccHotkeyEvent::WinLockToggle,
+            UwccHotkeyEvent::FnF4,
+            UwccHotkeyEvent::WebcamToggle,
+            UwccHotkeyEvent::WebcamToggle,
+            UwccHotkeyEvent::Unknown(wmi_code::OSD_CAPSLOCK),
+            UwccHotkeyEvent::Unknown(wmi_code::OSD_NUMLOCK),
+            UwccHotkeyEvent::Unknown(wmi_code::OSD_STATUS_C1),
+            UwccHotkeyEvent::Unknown(wmi_code::OSD_STATUS_D1),
+        ]
+    );
     assert_eq!(
         emitter.emitted_keys(),
         vec![
@@ -2501,4 +2712,21 @@ fn wmi_0x1a_fn_f2_dedup_fn_f4_webcam_both_states_and_osd_status_ignored() {
             linux_key::KEY_CAMERA,
         ]
     );
+
+    // Orphan 0x0040 / 0x0041 events without a paired 0x00A5 must emit zero keys and return Unknown.
+    let orphan_emitter = MockUinputEmitter::new();
+    for (ts, code) in [
+        (2000, wmi_code::WIN_LOCK_DISABLE),
+        (2100, wmi_code::WIN_LOCK_ENABLE),
+    ] {
+        let ev = orphan_emitter
+            .handle_wmi_event(UwccWmiEvent {
+                timestamp_ns: ts,
+                code,
+                payload: 0,
+            })
+            .unwrap();
+        assert_eq!(ev, UwccHotkeyEvent::Unknown(code));
+    }
+    assert!(orphan_emitter.emitted_keys().is_empty());
 }
