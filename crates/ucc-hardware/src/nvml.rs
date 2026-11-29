@@ -196,7 +196,6 @@ impl NvidiaPowerGuard {
                 "unsupported" => GpuRuntimeStatus::Unsupported,
                 _ => GpuRuntimeStatus::Unknown,
             },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => GpuRuntimeStatus::Unsupported,
             Err(_) => GpuRuntimeStatus::Unknown,
         }
     }
@@ -276,13 +275,12 @@ impl Default for NvApiVoltage {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct StaticDeviceMetadata {
-    bdf: String,
-    name: Option<String>,
-    max_power_limit_mw: Option<u32>,
-    default_power_limit_mw: Option<u32>,
-    max_core_clock_mhz: Option<u32>,
+    name: Option<Option<String>>,
+    max_power_limit_mw: Option<Option<u32>>,
+    default_power_limit_mw: Option<Option<u32>>,
+    max_core_clock_mhz: Option<Option<u32>>,
 }
 
 struct NvApiState {
@@ -610,7 +608,7 @@ pub struct NvmlWrapper {
     power_guard: NvidiaPowerGuard,
     nvapi_available: AtomicBool,
     nvapi: Mutex<NvApiState>,
-    static_metadata: Mutex<Option<StaticDeviceMetadata>>,
+    static_metadata: Mutex<HashMap<String, StaticDeviceMetadata>>,
 
     // Required function pointers
     fn_init: unsafe extern "C" fn() -> c_uint,
@@ -709,7 +707,7 @@ impl NvmlWrapper {
             let lib = unsafe {
                 Library::new("libnvidia-ml.so.1").or_else(|_| Library::new("libnvidia-ml.so"))?
             };
-            Self::from_library(power_guard, lib, Some(PathBuf::from("libnvidia-api.so.1")))
+            Self::from_library(power_guard, lib, None)
         }
         #[cfg(windows)]
         {
@@ -939,7 +937,7 @@ impl NvmlWrapper {
                 power_guard,
                 nvapi_available,
                 nvapi: Mutex::new(NvApiState::new(nvapi_path, &initial_bdfs)),
-                static_metadata: Mutex::new(None),
+                static_metadata: Mutex::new(HashMap::new()),
                 fn_init,
                 fn_shutdown,
                 fn_device_get_count,
@@ -1012,18 +1010,14 @@ impl NvmlWrapper {
     }
 
     fn ensure_active_and_initialized_for_path(&self, dev_path: &Path) -> Result<(), NvmlError> {
-        if !self.power_guard.get_runtime_status(dev_path).is_awake() {
-            return Err(NvmlError::GpuSuspended);
-        }
-
         let is_bdf_capable = self.fn_device_get_handle_by_pci_bus_id.is_some();
-        if !is_bdf_capable {
-            self.check_index_only_single_device(dev_path)?;
-        }
 
         if self.init_ok.load(Ordering::SeqCst)
             && (is_bdf_capable || self.device_count.load(Ordering::SeqCst) > 0)
         {
+            if !is_bdf_capable {
+                self.check_index_only_single_device(dev_path)?;
+            }
             return Ok(());
         }
 
@@ -1062,17 +1056,13 @@ impl NvmlWrapper {
         Ok(())
     }
 
-    /// Resolves an NVML handle for the already-pinned sysfs PCI device path (`W1-08`).
+    /// Resolves an NVML handle for the already-pinned and awake sysfs PCI device path (`W1-08`).
     ///
     /// - BDF-capable drivers bind directly to `dev_path`'s BDF without re-indexing sysfs,
     ///   preventing concurrent hotplug of a lower-BDF GPU from hijacking the selected card.
-    /// - Index-only drivers fail closed whenever >1 NVIDIA display device is present (even if
-    ///   all appear active) or the sole device does not match `dev_path`.
+    /// - Index-only drivers rely on the caller having already verified single-device ownership
+    ///   via `ensure_active_and_initialized_for_path`.
     fn get_device_handle_for_path(&self, dev_path: &Path) -> Result<*mut c_void, NvmlError> {
-        if !self.power_guard.get_runtime_status(dev_path).is_awake() {
-            return Err(NvmlError::GpuSuspended);
-        }
-
         if let Some(fn_by_pci) = self.fn_device_get_handle_by_pci_bus_id {
             let bdf_os = dev_path.file_name().ok_or(NvmlError::NoGpuFound)?;
             let bdf_str = bdf_os.to_str().ok_or(NvmlError::NoGpuFound)?;
@@ -1087,8 +1077,6 @@ impl NvmlWrapper {
             }
             return Ok(handle);
         }
-
-        self.check_index_only_single_device(dev_path)?;
 
         let mut live_count: c_uint = 0;
         let count_ret = unsafe { (self.fn_device_get_count)(&mut live_count) };
@@ -1233,17 +1221,15 @@ impl NvmlWrapper {
                 .static_metadata
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            cache.as_ref().filter(|m| m.bdf == target_bdf).cloned()
+            cache.get(target_bdf).cloned()
         };
 
         if let Some(ref meta) = existing {
-            let all_known = meta.name.is_some()
+            if meta.name.is_some()
                 && meta.max_power_limit_mw.is_some()
-                && (self.fn_device_get_power_management_default_limit.is_none()
-                    || meta.default_power_limit_mw.is_some())
-                && (self.fn_device_get_max_clock_info.is_none()
-                    || meta.max_core_clock_mhz.is_some());
-            if all_known {
+                && meta.default_power_limit_mw.is_some()
+                && meta.max_core_clock_mhz.is_some()
+            {
                 return meta.clone();
             }
         }
@@ -1255,14 +1241,15 @@ impl NvmlWrapper {
             let name_ret = unsafe { (self.fn_device_get_name)(handle, name_buf.as_mut_ptr(), 256) };
             name_buf[255] = 0;
             if name_ret == NVML_SUCCESS {
-                unsafe { CStr::from_ptr(name_buf.as_ptr()) }
+                let val = unsafe { CStr::from_ptr(name_buf.as_ptr()) }
                     .to_str()
                     .ok()
                     .filter(|s| !s.is_empty())
-                    .map(|s| s.to_string())
+                    .map(|s| s.to_string());
+                Some(val)
             } else {
                 *last_err = Some(name_ret);
-                None
+                (name_ret == NVML_ERROR_NOT_SUPPORTED).then_some(None)
             }
         };
 
@@ -1279,13 +1266,11 @@ impl NvmlWrapper {
                         &mut max_mw,
                     )
                 };
-                if constr_ret == NVML_SUCCESS && max_mw > 0 {
-                    Some(max_mw)
+                if constr_ret == NVML_SUCCESS {
+                    Some((max_mw > 0).then_some(max_mw))
                 } else {
-                    if constr_ret != NVML_SUCCESS {
-                        *last_err = Some(constr_ret);
-                    }
-                    None
+                    *last_err = Some(constr_ret);
+                    (constr_ret == NVML_ERROR_NOT_SUPPORTED).then_some(None)
                 }
             };
 
@@ -1294,28 +1279,32 @@ impl NvmlWrapper {
                 Some(cached)
             } else if let Some(get_def) = self.fn_device_get_power_management_default_limit {
                 let mut def_mw: c_uint = 0;
-                if unsafe { (get_def)(handle, &mut def_mw) } == NVML_SUCCESS && def_mw > 0 {
-                    Some(def_mw)
+                let def_ret = unsafe { (get_def)(handle, &mut def_mw) };
+                if def_ret == NVML_SUCCESS {
+                    Some((def_mw > 0).then_some(def_mw))
                 } else {
-                    None
+                    (def_ret == NVML_ERROR_NOT_SUPPORTED).then_some(None)
                 }
             } else {
-                None
+                Some(None)
             };
 
-        let max_core_clock_mhz = if let Some(cached) =
-            existing.as_ref().and_then(|m| m.max_core_clock_mhz)
-        {
-            Some(cached)
-        } else {
-            self.fn_device_get_max_clock_info.and_then(|f| {
+        let max_core_clock_mhz =
+            if let Some(cached) = existing.as_ref().and_then(|m| m.max_core_clock_mhz) {
+                Some(cached)
+            } else if let Some(f) = self.fn_device_get_max_clock_info {
                 let mut mhz: c_uint = 0;
-                (unsafe { f(handle, NVML_CLOCK_GRAPHICS, &mut mhz) } == NVML_SUCCESS).then_some(mhz)
-            })
-        };
+                let clk_ret = unsafe { f(handle, NVML_CLOCK_GRAPHICS, &mut mhz) };
+                if clk_ret == NVML_SUCCESS {
+                    Some(Some(mhz))
+                } else {
+                    (clk_ret == NVML_ERROR_NOT_SUPPORTED).then_some(None)
+                }
+            } else {
+                Some(None)
+            };
 
         let meta = StaticDeviceMetadata {
-            bdf: target_bdf.to_string(),
             name,
             max_power_limit_mw,
             default_power_limit_mw,
@@ -1331,9 +1320,9 @@ impl NvmlWrapper {
             || meta.default_power_limit_mw.is_some()
             || meta.max_core_clock_mhz.is_some()
         {
-            *cache = Some(meta.clone());
+            cache.insert(target_bdf.to_string(), meta.clone());
         } else {
-            *cache = None;
+            cache.remove(target_bdf);
         }
         meta
     }
@@ -1347,10 +1336,10 @@ impl NvmlWrapper {
             let mut last_err: Option<c_uint> = None;
 
             let static_meta = self.resolve_static_metadata(handle, target_bdf, &mut last_err);
-            let name = static_meta.name;
-            let max_power_limit_mw = static_meta.max_power_limit_mw;
-            let default_power_limit_mw = static_meta.default_power_limit_mw;
-            let max_core_clock_mhz = static_meta.max_core_clock_mhz;
+            let name = static_meta.name.flatten();
+            let max_power_limit_mw = static_meta.max_power_limit_mw.flatten();
+            let default_power_limit_mw = static_meta.default_power_limit_mw.flatten();
+            let max_core_clock_mhz = static_meta.max_core_clock_mhz.flatten();
 
             let mut temp: c_uint = 0;
             let temp_ret =
@@ -1501,10 +1490,10 @@ impl NvmlWrapper {
                 && current_pstate.is_none()
                 && core_voltage_mv.is_none()
             {
-                *self
-                    .static_metadata
+                self.static_metadata
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = None;
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(target_bdf);
                 return Err(NvmlError::NvmlCall(
                     last_err.unwrap_or(NVML_ERROR_NOT_SUPPORTED),
                 ));
@@ -1537,12 +1526,18 @@ impl NvmlWrapper {
     fn read_telemetry_for_handle(&self, handle: *mut c_void) -> Result<NvmlTelemetry, NvmlError> {
         unsafe {
             let mut name_buf = [0 as c_char; 256];
-            let _ = (self.fn_device_get_name)(handle, name_buf.as_mut_ptr(), 256);
+            let name_ret = (self.fn_device_get_name)(handle, name_buf.as_mut_ptr(), 256);
             name_buf[255] = 0;
-            let name = CStr::from_ptr(name_buf.as_ptr())
-                .to_str()
-                .unwrap_or("NVIDIA GPU")
-                .to_string();
+            let name = if name_ret == NVML_SUCCESS {
+                CStr::from_ptr(name_buf.as_ptr())
+                    .to_str()
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("NVIDIA GPU")
+                    .to_string()
+            } else {
+                "NVIDIA GPU".to_string()
+            };
 
             let mut temp: c_uint = 0;
             let temp_ret =

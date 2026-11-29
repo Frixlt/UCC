@@ -3,6 +3,7 @@
 
 #[cfg(unix)]
 use nix::libc;
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
@@ -234,11 +235,7 @@ impl SysfsRoot {
         Ok(())
     }
 
-    /// Resolves and sanitizes a relative or absolute sysfs/procfs path inside this root.
-    /// Rejects any path traversal attempts (e.g. containing `..`) that escape the root.
-    pub fn resolve(&self, target_path: impl AsRef<Path>) -> Result<PathBuf, SysfsError> {
-        let target = target_path.as_ref();
-
+    fn resolve_cow<'a>(&self, target: &'a Path) -> Result<Cow<'a, Path>, SysfsError> {
         // Check for disallowed path traversal components
         for c in target.components() {
             if let Component::ParentDir = c {
@@ -251,7 +248,7 @@ impl SysfsRoot {
             if !target.starts_with("/sys") && !target.starts_with("/proc") {
                 return Err(SysfsError::UnsafePath(target.to_path_buf()));
             }
-            return Ok(target.to_path_buf());
+            return Ok(Cow::Borrowed(target));
         }
 
         // Check if root_path was swapped with a symlink
@@ -287,29 +284,56 @@ impl SysfsRoot {
             }
         }
 
-        Ok(joined)
+        Ok(Cow::Owned(joined))
+    }
+
+    /// Resolves and sanitizes a relative or absolute sysfs/procfs path inside this root.
+    /// Rejects any path traversal attempts (e.g. containing `..`) that escape the root.
+    pub fn resolve(&self, target_path: impl AsRef<Path>) -> Result<PathBuf, SysfsError> {
+        self.resolve_cow(target_path.as_ref()).map(Cow::into_owned)
     }
 
     /// Reads raw string content from a sysfs node.
     pub fn read_string(&self, path: impl AsRef<Path>) -> Result<String, SysfsError> {
-        let full_path = self.resolve(path.as_ref())?;
+        let full_path = self.resolve_cow(path.as_ref())?;
         let res = (|| -> io::Result<String> {
             let mut opts = OpenOptions::new();
             opts.read(true);
             #[cfg(unix)]
             opts.custom_flags(libc::O_NOFOLLOW);
-            let mut file = opts.open(&full_path)?;
+            let mut file = opts.open(full_path.as_ref())?;
 
             #[cfg(target_os = "linux")]
             self.verify_fd_within_root(file.as_raw_fd())?;
 
-            let mut s = String::new();
-            file.read_to_string(&mut s)?;
-            let trimmed_len = s.trim_end_matches(['\r', '\n']).len();
-            s.truncate(trimmed_len);
+            let mut buf = [0u8; 256];
+            let mut n = 0usize;
+            while n < buf.len() {
+                match file.read(&mut buf[n..]) {
+                    Ok(0) => break,
+                    Ok(read) => n += read,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+
+            let s = if n < buf.len() {
+                let text = std::str::from_utf8(&buf[..n])
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                text.trim_end_matches(['\r', '\n']).to_string()
+            } else {
+                let mut bytes = Vec::with_capacity(512);
+                bytes.extend_from_slice(&buf[..n]);
+                file.read_to_end(&mut bytes)?;
+                let mut s = String::from_utf8(bytes)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                let trimmed_len = s.trim_end_matches(['\r', '\n']).len();
+                s.truncate(trimmed_len);
+                s
+            };
             Ok(s)
         })();
-        res.map_err(|e| SysfsError::from_io(e, full_path))
+        res.map_err(|e| SysfsError::from_io(e, full_path.into_owned()))
     }
 
     /// Writes raw string content to a sysfs node, logging to the journal.
@@ -346,8 +370,8 @@ impl SysfsRoot {
 
     /// Checks if a sysfs node exists without following terminal symlinks.
     pub fn exists(&self, path: impl AsRef<Path>) -> bool {
-        match self.resolve(path) {
-            Ok(p) => std::fs::symlink_metadata(&p).is_ok(),
+        match self.resolve_cow(path.as_ref()) {
+            Ok(p) => std::fs::symlink_metadata(p.as_ref()).is_ok(),
             Err(_) => false,
         }
     }

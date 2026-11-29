@@ -6,8 +6,7 @@
 //! [`crate::windows_wmi::WindowsWmiEcBackend`], and [`MockPlatformBackend`].
 
 use crate::detection::{
-    detect_device_capabilities, probe_uniwill_tdp_channels, DeviceCapabilities, DeviceVendor,
-    DmiInfo,
+    detect_device_capabilities_with_tdp, DeviceCapabilities, DeviceVendor, DmiInfo,
 };
 use crate::ioctl::{
     read_clevo_fan_speed_percent, read_uniwill_fan_speed_percent, read_uniwill_fan_temp,
@@ -370,29 +369,8 @@ pub struct TuxedoIoBackend<H: HardwareIo> {
     sysfs_perf_profile_codes: Option<Vec<i32>>,
     perf_profile_code_to_str: HashMap<i32, &'static str>,
     sysfs: Option<std::sync::Arc<dyn Sysfs>>,
+    production_sysfs: Option<crate::sysfs::SysfsRoot>,
     cached_perf_profile: std::sync::Mutex<Option<i32>>,
-}
-
-fn sysfs_err_to_io(err: crate::sysfs::SysfsError) -> std::io::Error {
-    match err {
-        crate::sysfs::SysfsError::NotFound(p) => std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            format!("Sysfs node not found: {}", p.display()),
-        ),
-        crate::sysfs::SysfsError::PermissionDenied(p) => std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!("Permission denied accessing sysfs node: {}", p.display()),
-        ),
-        crate::sysfs::SysfsError::UnsafePath(p) => std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!("Unsafe sysfs path: {}", p.display()),
-        ),
-        crate::sysfs::SysfsError::ParseError { path, reason } => std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("Parse error on {}: {reason}", path.display()),
-        ),
-        crate::sysfs::SysfsError::Io { source, .. } => source,
-    }
 }
 
 fn detect_readable_platform_profile(
@@ -443,16 +421,16 @@ fn perf_profile_candidates(
 ) -> Option<&'static [&'static str]> {
     match vendor {
         DeviceVendor::Uniwill => match profile_code {
-            1 => Some(&["low-power", "quiet", "power_save"]),
+            1 => Some(&["low-power", "quiet", "power_save", "powersave"]),
             2 => Some(&["balanced", "enthusiast", "office"]),
-            3 => Some(&["performance", "overboost"]),
+            3 => Some(&["performance", "overboost", "high_performance"]),
             _ => None,
         },
         DeviceVendor::Clevo => match profile_code {
-            0 => Some(&["quiet", "low-power"]),
-            1 => Some(&["power_saving", "powersave"]),
-            2 => Some(&["performance", "balanced"]),
-            3 => Some(&["entertainment", "overboost"]),
+            0 => Some(&["quiet", "low-power", "silent"]),
+            1 => Some(&["power_saving", "powersave", "power_save"]),
+            2 => Some(&["performance", "balanced", "enthusiast"]),
+            3 => Some(&["entertainment", "overboost", "high_performance"]),
             _ => None,
         },
         DeviceVendor::Unsupported => None,
@@ -463,6 +441,7 @@ fn resolve_platform_profile_choices(
     vendor: DeviceVendor,
     path: &std::path::Path,
     sysfs: Option<&dyn Sysfs>,
+    production_sysfs: Option<&crate::sysfs::SysfsRoot>,
 ) -> (Option<Vec<i32>>, HashMap<i32, &'static str>) {
     let valid_codes: &[i32] = match vendor {
         DeviceVendor::Uniwill => &[1, 2, 3],
@@ -475,9 +454,7 @@ fn resolve_platform_profile_choices(
         .map(|p| p.join("platform_profile_choices"))
         .and_then(|choices_path| match sysfs {
             Some(s) => s.read(&choices_path).ok(),
-            None => crate::sysfs::SysfsRoot::production()
-                .read_string(&choices_path)
-                .ok(),
+            None => production_sysfs.and_then(|root| root.read_string(&choices_path).ok()),
         });
 
     let mut code_to_str = HashMap::with_capacity(valid_codes.len());
@@ -536,7 +513,12 @@ impl<H: HardwareIo> TuxedoIoBackend<H> {
         sysfs: Option<&dyn Sysfs>,
         owned_sysfs: Option<std::sync::Arc<dyn Sysfs>>,
     ) -> Self {
-        let device = detect_device_capabilities(&hw, dmi, sysfs);
+        let (device, tdp_channels) = detect_device_capabilities_with_tdp(&hw, dmi, sysfs);
+        let production_sysfs = if owned_sysfs.is_none() {
+            Some(crate::sysfs::SysfsRoot::production())
+        } else {
+            None
+        };
         let (platform_profile_path, initial_perf_profile) =
             match detect_readable_platform_profile(device.device_id, sysfs) {
                 Some((path, raw)) => (
@@ -550,10 +532,6 @@ impl<H: HardwareIo> TuxedoIoBackend<H> {
         } else {
             PlatformBackendKind::TuxedoIo
         };
-        let tdp_channels = match device.vendor {
-            DeviceVendor::Uniwill => probe_uniwill_tdp_channels(&hw),
-            _ => 0,
-        };
         let ioctl_perf_profiles_available = match device.vendor {
             DeviceVendor::Clevo => 4,
             DeviceVendor::Uniwill => hw
@@ -564,7 +542,12 @@ impl<H: HardwareIo> TuxedoIoBackend<H> {
         };
         let (sysfs_perf_profile_codes, perf_profile_code_to_str) =
             match platform_profile_path.as_ref() {
-                Some(path) => resolve_platform_profile_choices(device.vendor, path, sysfs),
+                Some(path) => resolve_platform_profile_choices(
+                    device.vendor,
+                    path,
+                    sysfs,
+                    production_sysfs.as_ref(),
+                ),
                 None => (None, HashMap::new()),
             };
         let perf_profiles_available = match device.vendor {
@@ -594,7 +577,38 @@ impl<H: HardwareIo> TuxedoIoBackend<H> {
             sysfs_perf_profile_codes,
             perf_profile_code_to_str,
             sysfs: owned_sysfs,
+            production_sysfs,
             cached_perf_profile: std::sync::Mutex::new(initial_perf_profile),
+        }
+    }
+
+    fn read_sysfs_string(&self, path: &std::path::Path) -> Result<String, std::io::Error> {
+        if let Some(ref sys) = self.sysfs {
+            sys.read(path)
+        } else if let Some(ref root) = self.production_sysfs {
+            root.read_string(path).map_err(std::io::Error::from)
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "No sysfs backend configured",
+            ))
+        }
+    }
+
+    fn write_sysfs_string(
+        &self,
+        path: &std::path::Path,
+        value: &str,
+    ) -> Result<(), std::io::Error> {
+        if let Some(ref sys) = self.sysfs {
+            sys.write(path, value)
+        } else if let Some(ref root) = self.production_sysfs {
+            root.write_string(path, value).map_err(std::io::Error::from)
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "No sysfs backend configured",
+            ))
         }
     }
 
@@ -741,12 +755,7 @@ impl<H: HardwareIo> PlatformBackend for TuxedoIoBackend<H> {
                     "Reading perf profile unsupported",
                 ));
         };
-        let raw_result = match self.sysfs {
-            Some(ref sys) => sys.read(path),
-            None => crate::sysfs::SysfsRoot::production()
-                .read_string(path)
-                .map_err(sysfs_err_to_io),
-        };
+        let raw_result = self.read_sysfs_string(path);
         match raw_result {
             Ok(raw) => {
                 if let Some(code) = map_platform_profile_str_to_code(vendor, &raw) {
@@ -825,11 +834,7 @@ impl<H: HardwareIo> PlatformBackend for TuxedoIoBackend<H> {
             else {
                 return SysfsFallbackOutcome::NotConfigured;
             };
-            let live_str = if let Some(ref sys) = self.sysfs {
-                sys.read(path).ok()
-            } else {
-                crate::sysfs::SysfsRoot::production().read_string(path).ok()
-            };
+            let live_str = self.read_sysfs_string(path).ok();
             if live_str.as_deref().map(str::trim) == Some(profile_str) {
                 *self
                     .cached_perf_profile
@@ -837,13 +842,7 @@ impl<H: HardwareIo> PlatformBackend for TuxedoIoBackend<H> {
                     .unwrap_or_else(|e| e.into_inner()) = Some(profile_code);
                 return SysfsFallbackOutcome::Written;
             }
-            let write_res = if let Some(ref sys) = self.sysfs {
-                sys.write(path, profile_str)
-            } else {
-                crate::sysfs::SysfsRoot::production()
-                    .write_string(path, profile_str)
-                    .map_err(sysfs_err_to_io)
-            };
+            let write_res = self.write_sysfs_string(path, profile_str);
             match write_res {
                 Ok(()) => {
                     *self

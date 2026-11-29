@@ -7,6 +7,8 @@
 //! sends/receives HID feature reports via Linux `HIDIOCSFEATURE` / `HIDIOCGFEATURE` ioctls with
 //! `O_RDWR | O_NOFOLLOW | O_CLOEXEC`.
 
+#[cfg(target_os = "linux")]
+use crate::handle_cache::HandleSlotCache;
 use crate::hid_transport::{read_sysfs_hidraw_interface_number, HidDeviceInfo, HidDeviceTransport};
 use crate::transport::LightingError;
 #[cfg(target_os = "linux")]
@@ -244,16 +246,13 @@ fn hidraw_numeric_index(name: &str) -> u32 {
         .unwrap_or(u32::MAX)
 }
 
-#[cfg(target_os = "linux")]
-type HidrawFileSlot = Arc<Mutex<Option<fs::File>>>;
-
 /// Real Linux `/dev/hidraw*` implementation of [`HidDeviceTransport`].
 #[derive(Debug, Clone)]
 pub struct HidrawDeviceTransport {
     sysfs_hidraw_root: PathBuf,
     dev_root: PathBuf,
     #[cfg(target_os = "linux")]
-    open_files: Arc<Mutex<BTreeMap<String, HidrawFileSlot>>>,
+    open_files: HandleSlotCache<fs::File>,
     #[cfg(target_os = "linux")]
     known_ids: Arc<Mutex<BTreeMap<String, (u16, u16)>>>,
 }
@@ -264,7 +263,7 @@ impl Default for HidrawDeviceTransport {
             sysfs_hidraw_root: PathBuf::from(DEFAULT_SYSFS_HIDRAW_ROOT),
             dev_root: PathBuf::from(DEFAULT_DEV_ROOT),
             #[cfg(target_os = "linux")]
-            open_files: Arc::new(Mutex::new(BTreeMap::new())),
+            open_files: HandleSlotCache::new(),
             #[cfg(target_os = "linux")]
             known_ids: Arc::new(Mutex::new(BTreeMap::new())),
         }
@@ -283,7 +282,7 @@ impl HidrawDeviceTransport {
             sysfs_hidraw_root: sysfs_hidraw_root.into(),
             dev_root: PathBuf::from(DEFAULT_DEV_ROOT),
             #[cfg(target_os = "linux")]
-            open_files: Arc::new(Mutex::new(BTreeMap::new())),
+            open_files: HandleSlotCache::new(),
             #[cfg(target_os = "linux")]
             known_ids: Arc::new(Mutex::new(BTreeMap::new())),
         }
@@ -295,7 +294,7 @@ impl HidrawDeviceTransport {
             sysfs_hidraw_root: sysfs_hidraw_root.into(),
             dev_root: dev_root.into(),
             #[cfg(target_os = "linux")]
-            open_files: Arc::new(Mutex::new(BTreeMap::new())),
+            open_files: HandleSlotCache::new(),
             #[cfg(target_os = "linux")]
             known_ids: Arc::new(Mutex::new(BTreeMap::new())),
         }
@@ -397,80 +396,14 @@ impl HidrawDeviceTransport {
     }
 
     #[cfg(target_os = "linux")]
-    fn evict_open_file_slot(&self, path: &str, slot: &Arc<Mutex<Option<fs::File>>>) {
-        let mut map = self.open_files.lock().unwrap_or_else(|e| e.into_inner());
-        if map
-            .get(path)
-            .is_some_and(|cur| Arc::ptr_eq(cur, slot) && cur.try_lock().is_ok_and(|g| g.is_none()))
-        {
-            map.remove(path);
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn with_hidraw_file<T, F>(&self, path: &str, mut op: F) -> Result<T, LightingError>
+    fn with_hidraw_file<T, F>(&self, path: &str, op: F) -> Result<T, LightingError>
     where
         F: FnMut(&mut fs::File) -> Result<T, LightingError>,
     {
-        const MAX_OPEN_HIDRAW_FILES: usize = 16;
-
-        let slot = {
-            let mut map = self.open_files.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = map.get(path) {
-                Arc::clone(existing)
-            } else {
-                if map.len() >= MAX_OPEN_HIDRAW_FILES {
-                    let empty_keys: Vec<String> = map
-                        .iter()
-                        .filter(|(_, v)| {
-                            Arc::strong_count(v) == 1 && v.try_lock().is_ok_and(|g| g.is_none())
-                        })
-                        .map(|(k, _)| k.clone())
-                        .collect();
-                    for k in empty_keys {
-                        map.remove(&k);
-                    }
-                    if map.len() >= MAX_OPEN_HIDRAW_FILES {
-                        if let Some(evict_key) = map
-                            .iter()
-                            .find(|(_, v)| Arc::strong_count(v) == 1)
-                            .or_else(|| map.iter().next())
-                            .map(|(k, _)| k.clone())
-                        {
-                            map.remove(&evict_key);
-                        }
-                    }
-                }
-                let entry = Arc::new(Mutex::new(None));
-                map.insert(path.to_string(), Arc::clone(&entry));
-                entry
-            }
-        };
-        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.is_none() {
-            match self.open_hidraw_file(path) {
-                Ok(file) => *guard = Some(file),
-                Err(err) => {
-                    drop(guard);
-                    self.evict_open_file_slot(path, &slot);
-                    return Err(err);
-                }
-            }
-        }
-        let Some(file) = guard.as_mut() else {
-            drop(guard);
-            self.evict_open_file_slot(path, &slot);
-            return Err(LightingError::Unavailable);
-        };
         // Evict stale handle on any I/O failure and let `UniwillHidTransport` perform the single
         // top-level retry (prevents 2x2 double-retry amplification across layers).
-        let res = op(file);
-        if res.is_err() {
-            *guard = None;
-            drop(guard);
-            self.evict_open_file_slot(path, &slot);
-        }
-        res
+        self.open_files
+            .with_handle(path, || self.open_hidraw_file(path), op)
     }
 }
 
@@ -479,10 +412,7 @@ impl HidDeviceTransport for HidrawDeviceTransport {
         // Evict cached FDs on re-enumeration so stale pre-suspend/hot-swap handles are never reused.
         #[cfg(target_os = "linux")]
         {
-            self.open_files
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clear();
+            self.open_files.clear();
         }
         let entries = match fs::read_dir(&self.sysfs_hidraw_root) {
             Ok(iter) => iter,

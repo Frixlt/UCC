@@ -160,6 +160,30 @@ pub enum WindowsPowerWrite {
     ApplyActiveScheme,
 }
 
+/// Scoped handle pinned to a single active Windows power scheme GUID for the duration
+/// of a batched read/write/rollback/apply transaction.
+pub trait ActiveSchemeScope {
+    /// Reads a `DWORD` value index for `subgroup`/`setting` under `source` on the pinned scheme.
+    fn read_value_index(
+        &self,
+        source: WindowsPowerSource,
+        subgroup: PowerGuid,
+        setting: PowerGuid,
+    ) -> Result<u32, WindowsPowerError>;
+
+    /// Writes a `DWORD` value index for `subgroup`/`setting` under `source` on the pinned scheme.
+    fn write_value_index(
+        &self,
+        source: WindowsPowerSource,
+        subgroup: PowerGuid,
+        setting: PowerGuid,
+        value: u32,
+    ) -> Result<(), WindowsPowerError>;
+
+    /// Re-applies the pinned Windows power scheme so written values take immediate effect.
+    fn apply_scheme(&self) -> Result<(), WindowsPowerError>;
+}
+
 /// Low-level transport seam over Windows `powrprof.dll` power-scheme reads and writes.
 pub trait WindowsPowerTransport: Send + Sync {
     /// Returns `true` when the active Windows power scheme is accessible.
@@ -184,6 +208,46 @@ pub trait WindowsPowerTransport: Send + Sync {
 
     /// Re-applies the active Windows power scheme so written values take immediate effect.
     fn apply_active_scheme(&self) -> Result<(), WindowsPowerError>;
+
+    /// Runs `op` against a single pinned active power scheme GUID across reads, writes,
+    /// rollbacks, and the final scheme apply.
+    ///
+    /// The default implementation delegates directly to `self`'s trait methods so mock
+    /// transports continue working unchanged.
+    fn with_active_scheme(
+        &self,
+        op: &mut dyn FnMut(&dyn ActiveSchemeScope) -> Result<(), WindowsPowerError>,
+    ) -> Result<(), WindowsPowerError> {
+        struct DefaultSchemeScope<'a, T: WindowsPowerTransport + ?Sized>(&'a T);
+
+        impl<T: WindowsPowerTransport + ?Sized> ActiveSchemeScope for DefaultSchemeScope<'_, T> {
+            fn read_value_index(
+                &self,
+                source: WindowsPowerSource,
+                subgroup: PowerGuid,
+                setting: PowerGuid,
+            ) -> Result<u32, WindowsPowerError> {
+                self.0.read_value_index(source, subgroup, setting)
+            }
+
+            fn write_value_index(
+                &self,
+                source: WindowsPowerSource,
+                subgroup: PowerGuid,
+                setting: PowerGuid,
+                value: u32,
+            ) -> Result<(), WindowsPowerError> {
+                self.0.write_value_index(source, subgroup, setting, value)
+            }
+
+            fn apply_scheme(&self) -> Result<(), WindowsPowerError> {
+                self.0.apply_active_scheme()
+            }
+        }
+
+        let scope = DefaultSchemeScope(self);
+        op(&scope)
+    }
 }
 
 type PowerSettingKey = (WindowsPowerSource, PowerGuid, PowerGuid);
@@ -424,31 +488,27 @@ impl WindowsPowerController {
         setting: PowerGuid,
         value: u32,
     ) -> Result<(), WindowsPowerError> {
-        let prev = self
-            .transport
-            .read_value_index(source, GUID_PROCESSOR_SETTINGS_SUBGROUP, setting)
-            .ok();
-        if prev == Some(value) {
-            return Ok(());
-        }
-        self.transport.write_value_index(
-            source,
-            GUID_PROCESSOR_SETTINGS_SUBGROUP,
-            setting,
-            value,
-        )?;
-        if let Err(err) = self.transport.apply_active_scheme() {
-            if let Some(old) = prev {
-                let _ = self.transport.write_value_index(
-                    source,
-                    GUID_PROCESSOR_SETTINGS_SUBGROUP,
-                    setting,
-                    old,
-                );
+        self.transport.with_active_scheme(&mut |scheme| {
+            let prev = scheme
+                .read_value_index(source, GUID_PROCESSOR_SETTINGS_SUBGROUP, setting)
+                .ok();
+            if prev == Some(value) {
+                return Ok(());
             }
-            return Err(err);
-        }
-        Ok(())
+            scheme.write_value_index(source, GUID_PROCESSOR_SETTINGS_SUBGROUP, setting, value)?;
+            if let Err(err) = scheme.apply_scheme() {
+                if let Some(old) = prev {
+                    let _ = scheme.write_value_index(
+                        source,
+                        GUID_PROCESSOR_SETTINGS_SUBGROUP,
+                        setting,
+                        old,
+                    );
+                }
+                return Err(err);
+            }
+            Ok(())
+        })
     }
 
     /// Writes a validated Windows EPP percentage (`0..=100`) and re-applies the active scheme.
@@ -480,16 +540,22 @@ impl WindowsPowerController {
         &self,
         source: WindowsPowerSource,
     ) -> Result<(u32, u32), WindowsPowerError> {
-        let min = self.transport.read_value_index(
-            source,
-            GUID_PROCESSOR_SETTINGS_SUBGROUP,
-            GUID_PROCESSOR_THROTTLE_MINIMUM,
-        )?;
-        let max = self.transport.read_value_index(
-            source,
-            GUID_PROCESSOR_SETTINGS_SUBGROUP,
-            GUID_PROCESSOR_THROTTLE_MAXIMUM,
-        )?;
+        let mut bounds = (0u32, 0u32);
+        self.transport.with_active_scheme(&mut |scheme| {
+            let min = scheme.read_value_index(
+                source,
+                GUID_PROCESSOR_SETTINGS_SUBGROUP,
+                GUID_PROCESSOR_THROTTLE_MINIMUM,
+            )?;
+            let max = scheme.read_value_index(
+                source,
+                GUID_PROCESSOR_SETTINGS_SUBGROUP,
+                GUID_PROCESSOR_THROTTLE_MAXIMUM,
+            )?;
+            bounds = (min, max);
+            Ok(())
+        })?;
+        let (min, max) = bounds;
         if min > 100 || max > 100 {
             return Err(WindowsPowerError::Unsupported(
                 "Windows returned throttle percentage outside 0..=100",
@@ -520,150 +586,93 @@ impl WindowsPowerController {
             ));
         }
 
-        let prev_min = self
-            .transport
-            .read_value_index(
-                source,
-                GUID_PROCESSOR_SETTINGS_SUBGROUP,
-                GUID_PROCESSOR_THROTTLE_MINIMUM,
-            )
-            .ok();
-        let prev_max = self
-            .transport
-            .read_value_index(
-                source,
-                GUID_PROCESSOR_SETTINGS_SUBGROUP,
-                GUID_PROCESSOR_THROTTLE_MAXIMUM,
-            )
-            .ok();
-        if prev_min == Some(min_percent) && prev_max == Some(max_percent) {
-            return Ok(());
-        }
-        let current_max = prev_max.unwrap_or(100);
-
-        let max_first = min_percent > current_max;
-        let (wrote_min, wrote_max) = if max_first {
-            let wrote_max = if prev_max != Some(max_percent) {
-                self.transport.write_value_index(
-                    source,
-                    GUID_PROCESSOR_SETTINGS_SUBGROUP,
-                    GUID_PROCESSOR_THROTTLE_MAXIMUM,
-                    max_percent,
-                )?;
-                true
-            } else {
-                false
-            };
-            let wrote_min = if prev_min != Some(min_percent) {
-                if let Err(err) = self.transport.write_value_index(
+        self.transport.with_active_scheme(&mut |scheme| {
+            let prev_min = scheme
+                .read_value_index(
                     source,
                     GUID_PROCESSOR_SETTINGS_SUBGROUP,
                     GUID_PROCESSOR_THROTTLE_MINIMUM,
-                    min_percent,
-                ) {
-                    if wrote_max {
-                        if let Some(old_max) = prev_max {
-                            let _ = self.transport.write_value_index(
-                                source,
-                                GUID_PROCESSOR_SETTINGS_SUBGROUP,
-                                GUID_PROCESSOR_THROTTLE_MAXIMUM,
-                                old_max,
-                            );
-                        }
-                    }
-                    return Err(err);
-                }
-                true
-            } else {
-                false
-            };
-            (wrote_min, wrote_max)
-        } else {
-            let wrote_min = if prev_min != Some(min_percent) {
-                self.transport.write_value_index(
-                    source,
-                    GUID_PROCESSOR_SETTINGS_SUBGROUP,
-                    GUID_PROCESSOR_THROTTLE_MINIMUM,
-                    min_percent,
-                )?;
-                true
-            } else {
-                false
-            };
-            let wrote_max = if prev_max != Some(max_percent) {
-                if let Err(err) = self.transport.write_value_index(
+                )
+                .ok();
+            let prev_max = scheme
+                .read_value_index(
                     source,
                     GUID_PROCESSOR_SETTINGS_SUBGROUP,
                     GUID_PROCESSOR_THROTTLE_MAXIMUM,
-                    max_percent,
-                ) {
-                    if wrote_min {
-                        if let Some(old_min) = prev_min {
-                            let _ = self.transport.write_value_index(
-                                source,
-                                GUID_PROCESSOR_SETTINGS_SUBGROUP,
-                                GUID_PROCESSOR_THROTTLE_MINIMUM,
-                                old_min,
-                            );
-                        }
-                    }
-                    return Err(err);
-                }
-                true
-            } else {
-                false
-            };
-            (wrote_min, wrote_max)
-        };
-
-        if let Err(err) = self.transport.apply_active_scheme() {
-            // Roll back in reverse write order so min never transiently exceeds max.
-            if max_first {
-                if wrote_min {
-                    if let Some(old_min) = prev_min {
-                        let _ = self.transport.write_value_index(
-                            source,
-                            GUID_PROCESSOR_SETTINGS_SUBGROUP,
-                            GUID_PROCESSOR_THROTTLE_MINIMUM,
-                            old_min,
-                        );
-                    }
-                }
-                if wrote_max {
-                    if let Some(old_max) = prev_max {
-                        let _ = self.transport.write_value_index(
-                            source,
-                            GUID_PROCESSOR_SETTINGS_SUBGROUP,
-                            GUID_PROCESSOR_THROTTLE_MAXIMUM,
-                            old_max,
-                        );
-                    }
-                }
-            } else {
-                if wrote_max {
-                    if let Some(old_max) = prev_max {
-                        let _ = self.transport.write_value_index(
-                            source,
-                            GUID_PROCESSOR_SETTINGS_SUBGROUP,
-                            GUID_PROCESSOR_THROTTLE_MAXIMUM,
-                            old_max,
-                        );
-                    }
-                }
-                if wrote_min {
-                    if let Some(old_min) = prev_min {
-                        let _ = self.transport.write_value_index(
-                            source,
-                            GUID_PROCESSOR_SETTINGS_SUBGROUP,
-                            GUID_PROCESSOR_THROTTLE_MINIMUM,
-                            old_min,
-                        );
-                    }
-                }
+                )
+                .ok();
+            if prev_min == Some(min_percent) && prev_max == Some(max_percent) {
+                return Ok(());
             }
-            return Err(err);
-        }
-        Ok(())
+            let current_max = prev_max.unwrap_or(100);
+            let max_first = min_percent > current_max;
+
+            let [(g1, v1, p1), (g2, v2, p2)] = if max_first {
+                [
+                    (GUID_PROCESSOR_THROTTLE_MAXIMUM, max_percent, prev_max),
+                    (GUID_PROCESSOR_THROTTLE_MINIMUM, min_percent, prev_min),
+                ]
+            } else {
+                [
+                    (GUID_PROCESSOR_THROTTLE_MINIMUM, min_percent, prev_min),
+                    (GUID_PROCESSOR_THROTTLE_MAXIMUM, max_percent, prev_max),
+                ]
+            };
+
+            let wrote1 = if p1 != Some(v1) {
+                scheme.write_value_index(source, GUID_PROCESSOR_SETTINGS_SUBGROUP, g1, v1)?;
+                true
+            } else {
+                false
+            };
+
+            let wrote2 = if p2 != Some(v2) {
+                if let Err(err) =
+                    scheme.write_value_index(source, GUID_PROCESSOR_SETTINGS_SUBGROUP, g2, v2)
+                {
+                    if wrote1 {
+                        if let Some(old1) = p1 {
+                            let _ = scheme.write_value_index(
+                                source,
+                                GUID_PROCESSOR_SETTINGS_SUBGROUP,
+                                g1,
+                                old1,
+                            );
+                        }
+                    }
+                    return Err(err);
+                }
+                true
+            } else {
+                false
+            };
+
+            if let Err(err) = scheme.apply_scheme() {
+                // Roll back in reverse write order so min never transiently exceeds max.
+                if wrote2 {
+                    if let Some(old2) = p2 {
+                        let _ = scheme.write_value_index(
+                            source,
+                            GUID_PROCESSOR_SETTINGS_SUBGROUP,
+                            g2,
+                            old2,
+                        );
+                    }
+                }
+                if wrote1 {
+                    if let Some(old1) = p1 {
+                        let _ = scheme.write_value_index(
+                            source,
+                            GUID_PROCESSOR_SETTINGS_SUBGROUP,
+                            g1,
+                            old1,
+                        );
+                    }
+                }
+                return Err(err);
+            }
+            Ok(())
+        })
     }
 
     /// Reads the configured maximum processor frequency in MHz (`0` = unlimited).
@@ -728,7 +737,9 @@ impl WindowsPowerController {
 
 #[cfg(windows)]
 mod win32 {
-    use super::{PowerGuid, WindowsPowerError, WindowsPowerSource, WindowsPowerTransport};
+    use super::{
+        ActiveSchemeScope, PowerGuid, WindowsPowerError, WindowsPowerSource, WindowsPowerTransport,
+    };
     use std::ffi::c_void;
     use std::ptr;
 
@@ -825,24 +836,19 @@ mod win32 {
         }
     }
 
-    impl WindowsPowerTransport for Win32PowerTransport {
-        fn is_available(&self) -> bool {
-            ActiveSchemeGuard::query().is_ok()
-        }
-
+    impl ActiveSchemeScope for ActiveSchemeGuard {
         fn read_value_index(
             &self,
             source: WindowsPowerSource,
             subgroup: PowerGuid,
             setting: PowerGuid,
         ) -> Result<u32, WindowsPowerError> {
-            let scheme = ActiveSchemeGuard::query()?;
             let mut value: u32 = 0;
             let (api, code) = match source {
                 WindowsPowerSource::Ac => ("PowerReadACValueIndex", unsafe {
                     PowerReadACValueIndex(
                         ptr::null(),
-                        scheme.as_ptr(),
+                        self.as_ptr(),
                         &subgroup,
                         &setting,
                         &mut value,
@@ -851,7 +857,7 @@ mod win32 {
                 WindowsPowerSource::Dc => ("PowerReadDCValueIndex", unsafe {
                     PowerReadDCValueIndex(
                         ptr::null(),
-                        scheme.as_ptr(),
+                        self.as_ptr(),
                         &subgroup,
                         &setting,
                         &mut value,
@@ -871,13 +877,12 @@ mod win32 {
             setting: PowerGuid,
             value: u32,
         ) -> Result<(), WindowsPowerError> {
-            let scheme = ActiveSchemeGuard::query()?;
             let (api, code) = match source {
                 WindowsPowerSource::Ac => ("PowerWriteACValueIndex", unsafe {
-                    PowerWriteACValueIndex(ptr::null(), scheme.as_ptr(), &subgroup, &setting, value)
+                    PowerWriteACValueIndex(ptr::null(), self.as_ptr(), &subgroup, &setting, value)
                 }),
                 WindowsPowerSource::Dc => ("PowerWriteDCValueIndex", unsafe {
-                    PowerWriteDCValueIndex(ptr::null(), scheme.as_ptr(), &subgroup, &setting, value)
+                    PowerWriteDCValueIndex(ptr::null(), self.as_ptr(), &subgroup, &setting, value)
                 }),
             };
             if code != ERROR_SUCCESS {
@@ -886,9 +891,8 @@ mod win32 {
             Ok(())
         }
 
-        fn apply_active_scheme(&self) -> Result<(), WindowsPowerError> {
-            let scheme = ActiveSchemeGuard::query()?;
-            let code = unsafe { PowerSetActiveScheme(ptr::null(), scheme.as_ptr()) };
+        fn apply_scheme(&self) -> Result<(), WindowsPowerError> {
+            let code = unsafe { PowerSetActiveScheme(ptr::null(), self.as_ptr()) };
             if code != ERROR_SUCCESS {
                 return Err(WindowsPowerError::Win32Error {
                     api: "PowerSetActiveScheme",
@@ -896,6 +900,43 @@ mod win32 {
                 });
             }
             Ok(())
+        }
+    }
+
+    impl WindowsPowerTransport for Win32PowerTransport {
+        fn is_available(&self) -> bool {
+            ActiveSchemeGuard::query().is_ok()
+        }
+
+        fn read_value_index(
+            &self,
+            source: WindowsPowerSource,
+            subgroup: PowerGuid,
+            setting: PowerGuid,
+        ) -> Result<u32, WindowsPowerError> {
+            ActiveSchemeGuard::query()?.read_value_index(source, subgroup, setting)
+        }
+
+        fn write_value_index(
+            &self,
+            source: WindowsPowerSource,
+            subgroup: PowerGuid,
+            setting: PowerGuid,
+            value: u32,
+        ) -> Result<(), WindowsPowerError> {
+            ActiveSchemeGuard::query()?.write_value_index(source, subgroup, setting, value)
+        }
+
+        fn apply_active_scheme(&self) -> Result<(), WindowsPowerError> {
+            ActiveSchemeGuard::query()?.apply_scheme()
+        }
+
+        fn with_active_scheme(
+            &self,
+            op: &mut dyn FnMut(&dyn ActiveSchemeScope) -> Result<(), WindowsPowerError>,
+        ) -> Result<(), WindowsPowerError> {
+            let scheme = ActiveSchemeGuard::query()?;
+            op(&scheme)
         }
     }
 }

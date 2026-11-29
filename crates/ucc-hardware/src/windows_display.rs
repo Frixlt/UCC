@@ -70,6 +70,19 @@ pub trait WindowsDisplayTransport: Send + Sync {
         device_name: Option<&str>,
     ) -> Result<Vec<DisplayModeSpec>, WindowsDisplayError>;
 
+    /// Returns `true` if `target` is among the supported display modes for `device_name`.
+    ///
+    /// Native transports may override this to short-circuit on the first matching mode
+    /// without allocating a `Vec<DisplayModeSpec>`.
+    fn supports_mode(
+        &self,
+        device_name: Option<&str>,
+        target: DisplayModeSpec,
+    ) -> Result<bool, WindowsDisplayError> {
+        let modes = self.enumerate_modes(device_name)?;
+        Ok(modes.contains(&target))
+    }
+
     /// Applies `refresh_hz` using `DM_DISPLAYFREQUENCY` only, preserving resolution and color depth.
     fn apply_refresh_rate(
         &self,
@@ -288,13 +301,13 @@ impl WindowsDisplayController {
         if current.refresh_hz == target_hz {
             return Ok(current);
         }
-        let modes = self.transport.enumerate_modes(device_name)?;
-        let supported = modes.iter().any(|mode| {
-            mode.width == current.width
-                && mode.height == current.height
-                && mode.bits_per_pel == current.bits_per_pel
-                && mode.refresh_hz == target_hz
-        });
+        let target_mode = DisplayModeSpec {
+            width: current.width,
+            height: current.height,
+            refresh_hz: target_hz,
+            bits_per_pel: current.bits_per_pel,
+        };
+        let supported = self.transport.supports_mode(device_name, target_mode)?;
 
         if !supported {
             return Err(WindowsDisplayError::UnsupportedRefreshRate {
@@ -306,12 +319,7 @@ impl WindowsDisplayController {
         }
 
         self.transport.apply_refresh_rate(device_name, target_hz)?;
-        Ok(DisplayModeSpec {
-            width: current.width,
-            height: current.height,
-            refresh_hz: target_hz,
-            bits_per_pel: current.bits_per_pel,
-        })
+        Ok(target_mode)
     }
 
     /// Reads current monitor brightness (`0..=100`, clamped to `100` if firmware reports higher).
@@ -500,8 +508,46 @@ mod win32 {
         fn SetMonitorBrightness(h_monitor: *mut c_void, dw_new_brightness: u32) -> i32;
     }
 
-    fn encode_wide_optional(device_name: Option<&str>) -> Option<Vec<u16>> {
-        device_name.map(|name| name.encode_utf16().chain(std::iter::once(0)).collect())
+    const CCHDEVICENAME: usize = 32;
+
+    enum WideDeviceName {
+        None,
+        Stack([u16; CCHDEVICENAME]),
+        Heap(Vec<u16>),
+    }
+
+    impl WideDeviceName {
+        fn encode(device_name: Option<&str>) -> Self {
+            let Some(name) = device_name else {
+                return Self::None;
+            };
+            let mut buf = [0u16; CCHDEVICENAME];
+            let mut len = 0usize;
+            let mut iter = name.encode_utf16();
+            for unit in &mut iter {
+                if len < CCHDEVICENAME - 1 {
+                    buf[len] = unit;
+                    len += 1;
+                } else {
+                    let mut heap = Vec::with_capacity(CCHDEVICENAME + 16);
+                    heap.extend_from_slice(&buf[..len]);
+                    heap.push(unit);
+                    heap.extend(iter);
+                    heap.push(0);
+                    return Self::Heap(heap);
+                }
+            }
+            buf[len] = 0;
+            Self::Stack(buf)
+        }
+
+        fn as_ptr(&self) -> *const u16 {
+            match self {
+                Self::None => ptr::null(),
+                Self::Stack(buf) => buf.as_ptr(),
+                Self::Heap(vec) => vec.as_ptr(),
+            }
+        }
     }
 
     struct PhysicalMonitorsGuard {
@@ -593,8 +639,8 @@ mod win32 {
             &self,
             device_name: Option<&str>,
         ) -> Result<DisplayModeSpec, WindowsDisplayError> {
-            let wide = encode_wide_optional(device_name);
-            let dev_ptr = wide.as_ref().map_or(ptr::null(), |v| v.as_ptr());
+            let wide = WideDeviceName::encode(device_name);
+            let dev_ptr = wide.as_ptr();
             let mut mode = DevModeW::zeroed();
             let ok =
                 unsafe { EnumDisplaySettingsExW(dev_ptr, ENUM_CURRENT_SETTINGS, &mut mode, 0) };
@@ -611,12 +657,14 @@ mod win32 {
             &self,
             device_name: Option<&str>,
         ) -> Result<Vec<DisplayModeSpec>, WindowsDisplayError> {
-            let wide = encode_wide_optional(device_name);
-            let dev_ptr = wide.as_ref().map_or(ptr::null(), |v| v.as_ptr());
+            let wide = WideDeviceName::encode(device_name);
+            let dev_ptr = wide.as_ptr();
             let mut modes = Vec::new();
+            let mut mode = DevModeW::zeroed();
             let mut idx: u32 = 0;
             loop {
-                let mut mode = DevModeW::zeroed();
+                mode.dm_size = size_of::<DevModeW>() as u16;
+                mode.dm_driver_extra = 0;
                 let ok = unsafe { EnumDisplaySettingsExW(dev_ptr, idx, &mut mode, 0) };
                 if ok == 0 {
                     break;
@@ -633,13 +681,45 @@ mod win32 {
             Ok(modes)
         }
 
+        fn supports_mode(
+            &self,
+            device_name: Option<&str>,
+            target: DisplayModeSpec,
+        ) -> Result<bool, WindowsDisplayError> {
+            let wide = WideDeviceName::encode(device_name);
+            let dev_ptr = wide.as_ptr();
+            let mut mode = DevModeW::zeroed();
+            let mut saw_any = false;
+            let mut idx: u32 = 0;
+            loop {
+                mode.dm_size = size_of::<DevModeW>() as u16;
+                mode.dm_driver_extra = 0;
+                let ok = unsafe { EnumDisplaySettingsExW(dev_ptr, idx, &mut mode, 0) };
+                if ok == 0 {
+                    break;
+                }
+                saw_any = true;
+                if mode.to_spec() == target {
+                    return Ok(true);
+                }
+                idx = idx.saturating_add(1);
+                if idx == u32::MAX {
+                    break;
+                }
+            }
+            if !saw_any {
+                return Err(WindowsDisplayError::Unavailable);
+            }
+            Ok(false)
+        }
+
         fn apply_refresh_rate(
             &self,
             device_name: Option<&str>,
             refresh_hz: u32,
         ) -> Result<(), WindowsDisplayError> {
-            let wide = encode_wide_optional(device_name);
-            let dev_ptr = wide.as_ref().map_or(ptr::null(), |v| v.as_ptr());
+            let wide = WideDeviceName::encode(device_name);
+            let dev_ptr = wide.as_ptr();
             let mut mode = DevModeW::zeroed();
             let ok =
                 unsafe { EnumDisplaySettingsExW(dev_ptr, ENUM_CURRENT_SETTINGS, &mut mode, 0) };

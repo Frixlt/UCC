@@ -45,22 +45,22 @@ pub mod reg {
     pub const GPU_DUTY_BASE: u16 = 0x0F50;
 
     /// Manual fan control / mode register (`0x0751`, `BIT(6)` = `FAN_MODE_BOOST`).
-    pub const FAN_MANUAL_MODE: u16 = 0x0751;
+    pub const FAN_MANUAL_MODE: u16 = crate::uwcc::uwcc_ec_reg::FAN_MANUAL_MODE;
     /// Universal fan control register (`0x07C5`, `BIT(7)` = `SPLIT_TABLES` CPU/GPU independent).
-    pub const UNIVERSAL_FAN_CTRL: u16 = 0x07C5;
+    pub const UNIVERSAL_FAN_CTRL: u16 = crate::uwcc::uwcc_ec_reg::OEM_BYTE5;
     /// AP OEM 6 register (`0x07C6`, `BIT(2)` = `ENABLE_UNIVERSAL_FAN_CTRL` table latch).
     /// CRITICAL: Always modify via masked RMW (BIT(6) is power-button request on Intel EC 77.0).
-    pub const AP_OEM_6: u16 = 0x07C6;
+    pub const AP_OEM_6: u16 = crate::uwcc::uwcc_ec_reg::AP_OEM_6;
 }
 
 /// Control bitflags for `RamFan 1.5` EC registers (`0x0751`, `0x07C5`, `0x07C6`).
 pub mod flags {
     /// Maximum-speed Fan Boost override (`BIT(6)` of `0x0751`).
-    pub const FAN_MODE_BOOST: u8 = 1 << 6;
+    pub const FAN_MODE_BOOST: u8 = crate::uwcc::uwcc_ec_reg::FAN_MODE_BOOST_BIT;
     /// Independent CPU & GPU curves (`BIT(7)` of `0x07C5`).
     pub const SPLIT_TABLES: u8 = 1 << 7;
     /// Latch custom `0x0F00..=0x0F5F` RAM fan tables (`BIT(2)` of `0x07C6`).
-    pub const ENABLE_UNIVERSAL_FAN_CTRL: u8 = 1 << 2;
+    pub const ENABLE_UNIVERSAL_FAN_CTRL: u8 = crate::uwcc::uwcc_ec_reg::AP_OEM_6_UNIVERSAL_FAN_BIT;
 }
 
 /// Single `(temperature °C, duty %)` breakpoint in a 16-point `RamFan 1.5` table.
@@ -243,14 +243,25 @@ struct RamFanState {
 pub struct RamFanController {
     transport: Arc<dyn UwccTransport>,
     state: Mutex<RamFanState>,
+    ec_rmw_lock: Arc<Mutex<()>>,
 }
 
 impl RamFanController {
     /// Creates a new `RamFan 1.5` controller backed by `transport`.
     pub fn new(transport: Arc<dyn UwccTransport>) -> Self {
+        Self::with_ec_rmw_lock(transport, Arc::new(Mutex::new(())))
+    }
+
+    /// Creates a new `RamFan 1.5` controller sharing `ec_rmw_lock` with [`crate::uwcc::UwccBackend`]
+    /// to serialize EC read-modify-write sequences on shared registers (`0x0751`, `0x07C5`, `0x07C6`).
+    pub(crate) fn with_ec_rmw_lock(
+        transport: Arc<dyn UwccTransport>,
+        ec_rmw_lock: Arc<Mutex<()>>,
+    ) -> Self {
         Self {
             transport,
             state: Mutex::new(RamFanState::default()),
+            ec_rmw_lock,
         }
     }
 
@@ -258,7 +269,12 @@ impl RamFanController {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn lock_ec_rmw(&self) -> MutexGuard<'_, ()> {
+        self.ec_rmw_lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn rmw_ec_bits(&self, addr: u16, set_mask: u8, clear_mask: u8) -> Result<(), PlatformError> {
+        let _ec_guard = self.lock_ec_rmw();
         crate::uniwill_ec::rmw_ec_byte(
             |a| self.transport.ec_read(a),
             |a, v| self.transport.ec_write(a, v),
@@ -279,16 +295,25 @@ impl RamFanController {
         self.lock_state().fan_boost
     }
 
-    fn restore_firmware_auto_locked(&self, state: &mut RamFanState) -> Result<(), PlatformError> {
+    fn restore_firmware_auto_locked(
+        &self,
+        state: &mut RamFanState,
+        extra_fan_mode_clear: u8,
+    ) -> Result<(), PlatformError> {
         state.applied_tables = None;
         if !self.transport.is_available() {
             state.custom_active = false;
             state.fan_boost = false;
             return Err(PlatformError::Unavailable);
         }
-        // Strictly RMW 0x07C6 BIT(2) = 0 and 0x0751 BIT(6) = 0; NEVER touch 0x0F00 or 0x0F5C.
+        // Strictly RMW 0x07C6 BIT(2) = 0 and 0x0751 (BIT(6) | extra_fan_mode_clear) = 0;
+        // NEVER touch 0x0F00 or 0x0F5C.
         let latch_res = self.rmw_ec_bits(reg::AP_OEM_6, 0, flags::ENABLE_UNIVERSAL_FAN_CTRL);
-        let boost_res = self.rmw_ec_bits(reg::FAN_MANUAL_MODE, 0, flags::FAN_MODE_BOOST);
+        let boost_res = self.rmw_ec_bits(
+            reg::FAN_MANUAL_MODE,
+            0,
+            flags::FAN_MODE_BOOST | extra_fan_mode_clear,
+        );
         if latch_res.is_ok() {
             state.custom_active = false;
         }
@@ -362,32 +387,39 @@ impl RamFanController {
             return Err(PlatformError::Unavailable);
         }
 
-        let oem6 = match self.transport.ec_read(reg::AP_OEM_6) {
-            Ok(val) => val,
-            Err(err) => {
+        let disarm_result = {
+            let _ec_guard = self.lock_ec_rmw();
+            let oem6 = match self.transport.ec_read(reg::AP_OEM_6) {
+                Ok(val) => val,
+                Err(err) => {
+                    state.applied_tables = None;
+                    state.custom_active = false;
+                    return Err(err);
+                }
+            };
+            let live_custom_active = (oem6 & flags::ENABLE_UNIVERSAL_FAN_CTRL) != 0;
+            if (state.custom_active || state.applied_tables.is_some()) && !live_custom_active {
                 state.applied_tables = None;
                 state.custom_active = false;
-                return Err(err);
+            }
+
+            if state.custom_active && state.applied_tables == Some(next_tables) {
+                return Ok(());
+            }
+
+            // 1. Clear table latch before updating EC RAM under ec_rmw_lock.
+            let disarmed_oem6 = oem6 & !flags::ENABLE_UNIVERSAL_FAN_CTRL;
+            if disarmed_oem6 != oem6 {
+                self.transport.ec_write(reg::AP_OEM_6, disarmed_oem6)
+            } else {
+                Ok(())
             }
         };
-        let live_custom_active = (oem6 & flags::ENABLE_UNIVERSAL_FAN_CTRL) != 0;
-        if (state.custom_active || state.applied_tables.is_some()) && !live_custom_active {
-            state.applied_tables = None;
-            state.custom_active = false;
-        }
-
-        if state.custom_active && state.applied_tables == Some(next_tables) {
-            return Ok(());
-        }
 
         let prev_tables = state.applied_tables;
 
         let write_result = (|| -> Result<(), PlatformError> {
-            // 1. Clear table latch before updating EC RAM.
-            let disarmed_oem6 = oem6 & !flags::ENABLE_UNIVERSAL_FAN_CTRL;
-            if disarmed_oem6 != oem6 {
-                self.transport.ec_write(reg::AP_OEM_6, disarmed_oem6)?;
-            }
+            disarm_result?;
             // 2. Enable independent CPU/GPU curves.
             self.rmw_ec_bits(reg::UNIVERSAL_FAN_CTRL, flags::SPLIT_TABLES, 0)?;
             // 3. Write CPU & GPU RamFan 1.5 tables (0x0F00..=0x0F5F, skipping DownT[0]).
@@ -427,7 +459,7 @@ impl RamFanController {
 
         if let Err(err) = write_result {
             state.applied_tables = None;
-            let _ = self.restore_firmware_auto_locked(&mut state);
+            let _ = self.restore_firmware_auto_locked(&mut state, 0);
             return Err(err);
         }
 
@@ -454,8 +486,18 @@ impl RamFanController {
     /// Clears `0x07C6 BIT(2)` and `0x0751 BIT(6)` via RMW, restoring EC firmware automatic
     /// fan control without corrupting `0x0F00..=0x0F5F`.
     pub fn restore_firmware_auto(&self) -> Result<(), PlatformError> {
+        self.restore_firmware_auto_clearing(0)
+    }
+
+    /// Clears `0x07C6 BIT(2)` and `0x0751` (`BIT(6) | extra_fan_mode_clear`) in a single
+    /// `0x0751` RMW under `state`, restoring EC firmware automatic fan control without
+    /// corrupting `0x0F00..=0x0F5F`.
+    pub(crate) fn restore_firmware_auto_clearing(
+        &self,
+        extra_fan_mode_clear: u8,
+    ) -> Result<(), PlatformError> {
         let mut state = self.lock_state();
-        self.restore_firmware_auto_locked(&mut state)
+        self.restore_firmware_auto_locked(&mut state, extra_fan_mode_clear)
     }
 }
 

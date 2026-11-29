@@ -189,6 +189,12 @@ impl LogicalCpu {
         }
     }
 
+    pub(crate) fn has_available_epp(&self, target: &str) -> bool {
+        self.read_cpufreq_node("energy_performance_available_preferences")
+            .ok()
+            .is_some_and(|content| content.split_whitespace().any(|p| p == target))
+    }
+
     pub fn read_energy_performance_preference(&self) -> Option<String> {
         self.read_cpufreq_node("energy_performance_preference")
             .map(|s| s.trim().to_string())
@@ -207,6 +213,12 @@ impl LogicalCpu {
         } else {
             Some(govs)
         }
+    }
+
+    pub(crate) fn has_available_governor(&self, target: &str) -> bool {
+        self.read_cpufreq_node("scaling_available_governors")
+            .ok()
+            .is_some_and(|content| content.split_whitespace().any(|g| g == target))
     }
 
     pub fn read_scaling_governor(&self) -> Option<String> {
@@ -241,6 +253,43 @@ impl LogicalCpu {
         let min = self.read_cpuinfo_min_freq()?;
         let max = self.read_cpuinfo_max_freq()?;
         Some(min.midpoint(max))
+    }
+}
+
+/// Per-core frequency limits and available frequencies snapshotted once per tick/apply.
+#[derive(Debug, Clone)]
+pub(crate) struct CoreFreqSnapshot {
+    pub cpuinfo_min: Option<u32>,
+    pub cpuinfo_max: Option<u32>,
+    pub effective_hw_max: Option<u32>,
+    pub available_freqs: Option<Vec<u32>>,
+}
+
+impl CoreFreqSnapshot {
+    pub(crate) fn read(core: &LogicalCpu, no_turbo: bool) -> Self {
+        let cpuinfo_min = core.read_cpuinfo_min_freq();
+        let cpuinfo_max = core.read_cpuinfo_max_freq();
+        let effective_hw_max = cpuinfo_max.map(|mut maximum| {
+            if no_turbo {
+                if let Some(base) = core.read_base_frequency() {
+                    if base > 0 {
+                        maximum = maximum.min(base);
+                    }
+                }
+            }
+            maximum
+        });
+        let available_freqs = if cpuinfo_min.is_some() && cpuinfo_max.is_some() {
+            core.read_scaling_available_frequencies()
+        } else {
+            None
+        };
+        Self {
+            cpuinfo_min,
+            cpuinfo_max,
+            effective_hw_max,
+            available_freqs,
+        }
     }
 }
 
@@ -475,16 +524,15 @@ impl CpuController {
 
     pub(crate) fn compute_effective_max_freq_cached(
         &self,
-        core: &LogicalCpu,
+        snapshot: &CoreFreqSnapshot,
         target_max: Option<i64>,
         acpi_fallback: bool,
-        no_turbo: bool,
         scaling_min: Option<u32>,
         scaling_max: Option<u32>,
     ) -> Option<u32> {
-        let _ = core.read_cpuinfo_min_freq()?;
+        let core_min = snapshot.cpuinfo_min?;
         let _ = scaling_max?;
-        let core_max = self.effective_hardware_max_freq_with_no_turbo(core, no_turbo)?;
+        let core_max = snapshot.effective_hw_max?;
         let mut scaling_min = scaling_min?;
         scaling_min = scaling_min.min(core_max);
 
@@ -493,8 +541,17 @@ impl CpuController {
             Some(-1) => {
                 if acpi_fallback {
                     core_max
+                } else if let Some(avail) = snapshot
+                    .available_freqs
+                    .as_deref()
+                    .filter(|a| !a.is_empty())
+                {
+                    avail[avail.len() / 2]
                 } else {
-                    core.get_reduced_available_freq().unwrap_or(core_max)
+                    snapshot
+                        .cpuinfo_max
+                        .map(|raw_max| core_min.midpoint(raw_max))
+                        .unwrap_or(core_max)
                 }
             }
             Some(val) => val.clamp(0, u32::MAX as i64) as u32,
@@ -504,8 +561,8 @@ impl CpuController {
         freq = freq.clamp(scaling_min, core_max);
 
         // Snap to closest available frequency >= scaling_min and <= core_max
-        if let Some(avail) = core.read_scaling_available_frequencies() {
-            if let Some(snapped) = find_closest_in_range(freq, &avail, scaling_min, core_max) {
+        if let Some(avail) = snapshot.available_freqs.as_deref() {
+            if let Some(snapped) = find_closest_in_range(freq, avail, scaling_min, core_max) {
                 freq = snapped;
             }
         }
@@ -527,11 +584,11 @@ impl CpuController {
         let no_turbo = self.read_intel_pstate_no_turbo().unwrap_or(false);
         let scaling_max = core.read_scaling_max_freq();
         let scaling_min = core.read_scaling_min_freq();
+        let snapshot = CoreFreqSnapshot::read(core, no_turbo);
         self.compute_effective_max_freq_cached(
-            core,
+            &snapshot,
             target_max,
             acpi_fallback,
-            no_turbo,
             scaling_min,
             scaling_max,
         )
@@ -539,15 +596,14 @@ impl CpuController {
 
     pub(crate) fn compute_effective_min_freq_cached(
         &self,
-        core: &LogicalCpu,
+        snapshot: &CoreFreqSnapshot,
         target_min: Option<i64>,
-        no_turbo: bool,
         scaling_min: Option<u32>,
         scaling_max: Option<u32>,
     ) -> Option<u32> {
         let _ = scaling_min?;
-        let core_min = core.read_cpuinfo_min_freq()?;
-        let core_max = self.effective_hardware_max_freq_with_no_turbo(core, no_turbo)?;
+        let core_min = snapshot.cpuinfo_min?;
+        let core_max = snapshot.effective_hw_max?;
         let mut scaling_max = scaling_max?;
         scaling_max = scaling_max.min(core_max);
 
@@ -562,8 +618,8 @@ impl CpuController {
         };
 
         // Snap to closest available frequency between core_min and scaling_max
-        if let Some(avail) = core.read_scaling_available_frequencies() {
-            if let Some(snapped) = find_closest_in_range(freq, &avail, core_min, scaling_max) {
+        if let Some(avail) = snapshot.available_freqs.as_deref() {
+            if let Some(snapped) = find_closest_in_range(freq, avail, core_min, scaling_max) {
                 freq = snapped;
             }
         }
@@ -582,7 +638,8 @@ impl CpuController {
         let no_turbo = self.read_intel_pstate_no_turbo().unwrap_or(false);
         let scaling_min = core.read_scaling_min_freq();
         let scaling_max = core.read_scaling_max_freq();
-        self.compute_effective_min_freq_cached(core, target_min, no_turbo, scaling_min, scaling_max)
+        let snapshot = CoreFreqSnapshot::read(core, no_turbo);
+        self.compute_effective_min_freq_cached(&snapshot, target_min, scaling_min, scaling_max)
     }
 
     /// Set maximum scaling frequency for all online cores, rolling back prior cores on partial failure.
@@ -591,7 +648,7 @@ impl CpuController {
         set_max_frequency: Option<i64>,
     ) -> Result<(), std::io::Error> {
         let no_turbo = self.read_intel_pstate_no_turbo().unwrap_or(false);
-        let mut scaling_driver_str: Option<String> = None;
+        let mut driver_probed = false;
         let mut acpi_fallback = false;
         let mut first_online: Option<&LogicalCpu> = None;
         let mut eligible_cores = 0usize;
@@ -606,19 +663,19 @@ impl CpuController {
                 first_online = Some(core);
             }
 
-            if scaling_driver_str.is_none() {
-                scaling_driver_str = core.read_scaling_driver();
-                acpi_fallback =
-                    self.has_boost() && scaling_driver_str.as_deref() == Some("acpi-cpufreq");
+            if !driver_probed {
+                driver_probed = true;
+                acpi_fallback = core.read_scaling_driver().as_deref() == Some("acpi-cpufreq")
+                    && self.has_boost();
             }
 
             let prev = core.read_scaling_max_freq();
             let scaling_min = core.read_scaling_min_freq();
+            let snapshot = CoreFreqSnapshot::read(core, no_turbo);
             if let Some(effective) = self.compute_effective_max_freq_cached(
-                core,
+                &snapshot,
                 set_max_frequency,
                 acpi_fallback,
-                no_turbo,
                 scaling_min,
                 prev,
             ) {
@@ -680,10 +737,10 @@ impl CpuController {
 
             let prev = core.read_scaling_min_freq();
             let scaling_max = core.read_scaling_max_freq();
+            let snapshot = CoreFreqSnapshot::read(core, no_turbo);
             if let Some(effective) = self.compute_effective_min_freq_cached(
-                core,
+                &snapshot,
                 set_min_frequency,
-                no_turbo,
                 prev,
                 scaling_max,
             ) {
@@ -721,22 +778,20 @@ impl CpuController {
             if !core.read_online().unwrap_or(false) {
                 continue;
             }
-            if let Some(avail) = core.read_scaling_available_governors() {
-                if avail.iter().any(|g| g == gov) {
-                    let prev = core.read_scaling_governor();
-                    if prev.as_deref() == Some(gov) {
-                        continue;
-                    }
-                    if let Err(err) = core.write_scaling_governor(gov) {
-                        for (prev_core, prev_gov) in applied.into_iter().rev() {
-                            if let Some(ref g) = prev_gov {
-                                let _ = prev_core.write_scaling_governor(g);
-                            }
-                        }
-                        return Err(err);
-                    }
-                    applied.push((core, prev));
+            if core.has_available_governor(gov) {
+                let prev = core.read_scaling_governor();
+                if prev.as_deref() == Some(gov) {
+                    continue;
                 }
+                if let Err(err) = core.write_scaling_governor(gov) {
+                    for (prev_core, prev_gov) in applied.into_iter().rev() {
+                        if let Some(ref g) = prev_gov {
+                            let _ = prev_core.write_scaling_governor(g);
+                        }
+                    }
+                    return Err(err);
+                }
+                applied.push((core, prev));
             }
         }
         Ok(())
@@ -755,22 +810,20 @@ impl CpuController {
             if !core.read_online().unwrap_or(false) {
                 continue;
             }
-            if let Some(avail) = core.read_energy_performance_available_preferences() {
-                if avail.iter().any(|p| p == pref) {
-                    let prev = core.read_energy_performance_preference();
-                    if prev.as_deref() == Some(pref) {
-                        continue;
-                    }
-                    if let Err(err) = core.write_energy_performance_preference(pref) {
-                        for (prev_core, prev_epp) in applied.into_iter().rev() {
-                            if let Some(ref epp) = prev_epp {
-                                let _ = prev_core.write_energy_performance_preference(epp);
-                            }
-                        }
-                        return Err(err);
-                    }
-                    applied.push((core, prev));
+            if core.has_available_epp(pref) {
+                let prev = core.read_energy_performance_preference();
+                if prev.as_deref() == Some(pref) {
+                    continue;
                 }
+                if let Err(err) = core.write_energy_performance_preference(pref) {
+                    for (prev_core, prev_epp) in applied.into_iter().rev() {
+                        if let Some(ref epp) = prev_epp {
+                            let _ = prev_core.write_energy_performance_preference(epp);
+                        }
+                    }
+                    return Err(err);
+                }
+                applied.push((core, prev));
             }
         }
         Ok(())

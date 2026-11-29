@@ -8,6 +8,7 @@
 //! [`WindowsHidTransport`]), and deterministic unit testing via [`MockLightingTransport`] and
 //! [`MockHidTransport`].
 
+mod handle_cache;
 pub mod hid_transport;
 pub mod hidraw_linux;
 pub mod keyboard;

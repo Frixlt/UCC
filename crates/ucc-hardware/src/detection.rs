@@ -487,10 +487,9 @@ impl CpuVendor {
     /// Parses a CPU vendor identifier from `/proc/cpuinfo` `vendor_id` (`GenuineIntel`,
     /// `AuthenticAMD`) or a human-readable CPU model string.
     pub fn from_str_hint(raw: &str) -> Self {
-        let lower = raw.trim().to_ascii_lowercase();
-        if lower.contains("genuineintel") || lower.contains("intel") {
+        if contains_ascii_case_insensitive(raw, "intel") {
             Self::Intel
-        } else if lower.contains("authenticamd") || lower.contains("amd") {
+        } else if contains_ascii_case_insensitive(raw, "amd") {
             Self::Amd
         } else {
             Self::Unknown
@@ -817,37 +816,36 @@ pub fn is_hwp_dynamic_boost_supported(sysfs: &dyn Sysfs) -> bool {
     ))
 }
 
-/// Detect device capabilities from hardware interface, DMI data, and sysfs.
-///
-/// When the hardware interface is unavailable or unsupported, produces an honest
-/// fail-closed unsupported state with zero active features (FT-F01-03).
-pub fn detect_device_capabilities(
+pub(crate) fn detect_device_capabilities_with_tdp(
     hardware: &dyn HardwareIo,
     dmi: Option<&DmiInfo>,
     sysfs: Option<&dyn Sysfs>,
-) -> DeviceCapabilities {
+) -> (DeviceCapabilities, usize) {
     let vendor = detect_vendor(hardware);
 
     match vendor {
         DeviceVendor::Clevo => {
             let ctgp = is_ctgp_supported(None, sysfs);
             let hwp = sysfs.map(is_hwp_dynamic_boost_supported).unwrap_or(false);
-            DeviceCapabilities {
-                vendor,
-                device_id: None,
-                number_of_fans: 3,
-                fans_min_speed: 20,
-                fans_off_available: true,
-                fan_control: true,
-                tdp_control: false,
-                webcam_switch: true,
-                flightmode_switch: true,
-                touchpad_switch: true,
-                water_cooler_supported: false,
-                charging_thresholds: false,
-                ctgp_supported: ctgp,
-                hwp_dynamic_boost_supported: hwp,
-            }
+            (
+                DeviceCapabilities {
+                    vendor,
+                    device_id: None,
+                    number_of_fans: 3,
+                    fans_min_speed: 20,
+                    fans_off_available: true,
+                    fan_control: true,
+                    tdp_control: false,
+                    webcam_switch: true,
+                    flightmode_switch: true,
+                    touchpad_switch: true,
+                    water_cooler_supported: false,
+                    charging_thresholds: false,
+                    ctgp_supported: ctgp,
+                    hwp_dynamic_boost_supported: hwp,
+                },
+                0,
+            )
         }
         DeviceVendor::Uniwill => {
             let empty_dmi = DmiInfo::default();
@@ -863,42 +861,60 @@ pub fn detect_device_capabilities(
             let water_cooler = is_water_cooler_supported(device_id);
             let ctgp = is_ctgp_supported(device_id, sysfs);
             let hwp = sysfs.map(is_hwp_dynamic_boost_supported).unwrap_or(false);
-            let tdp_control = probe_uniwill_tdp_channels(hardware) > 0;
+            let tdp_channels = probe_uniwill_tdp_channels(hardware);
 
+            (
+                DeviceCapabilities {
+                    vendor,
+                    device_id,
+                    number_of_fans: 2,
+                    fans_min_speed: min_speed,
+                    fans_off_available: off_available,
+                    fan_control: true,
+                    tdp_control: tdp_channels > 0,
+                    webcam_switch: false,
+                    flightmode_switch: false,
+                    touchpad_switch: false,
+                    water_cooler_supported: water_cooler,
+                    charging_thresholds: true,
+                    ctgp_supported: ctgp,
+                    hwp_dynamic_boost_supported: hwp,
+                },
+                tdp_channels,
+            )
+        }
+        DeviceVendor::Unsupported => (
             DeviceCapabilities {
-                vendor,
-                device_id,
-                number_of_fans: 2,
-                fans_min_speed: min_speed,
-                fans_off_available: off_available,
-                fan_control: true,
-                tdp_control,
+                vendor: DeviceVendor::Unsupported,
+                device_id: None,
+                number_of_fans: 0,
+                fans_min_speed: 0,
+                fans_off_available: false,
+                fan_control: false,
+                tdp_control: false,
                 webcam_switch: false,
                 flightmode_switch: false,
                 touchpad_switch: false,
-                water_cooler_supported: water_cooler,
-                charging_thresholds: true,
-                ctgp_supported: ctgp,
-                hwp_dynamic_boost_supported: hwp,
-            }
-        }
-        DeviceVendor::Unsupported => DeviceCapabilities {
-            vendor: DeviceVendor::Unsupported,
-            device_id: None,
-            number_of_fans: 0,
-            fans_min_speed: 0,
-            fans_off_available: false,
-            fan_control: false,
-            tdp_control: false,
-            webcam_switch: false,
-            flightmode_switch: false,
-            touchpad_switch: false,
-            water_cooler_supported: false,
-            charging_thresholds: false,
-            ctgp_supported: false,
-            hwp_dynamic_boost_supported: false,
-        },
+                water_cooler_supported: false,
+                charging_thresholds: false,
+                ctgp_supported: false,
+                hwp_dynamic_boost_supported: false,
+            },
+            0,
+        ),
     }
+}
+
+/// Detect device capabilities from hardware interface, DMI data, and sysfs.
+///
+/// When the hardware interface is unavailable or unsupported, produces an honest
+/// fail-closed unsupported state with zero active features (FT-F01-03).
+pub fn detect_device_capabilities(
+    hardware: &dyn HardwareIo,
+    dmi: Option<&DmiInfo>,
+    sysfs: Option<&dyn Sysfs>,
+) -> DeviceCapabilities {
+    detect_device_capabilities_with_tdp(hardware, dmi, sysfs).0
 }
 
 #[cfg(test)]

@@ -879,9 +879,9 @@ impl PlatformBackend for WindowsWmiEcBackend {
 
     fn set_mode_enable(&self, value: bool) -> Result<(), PlatformError> {
         if value {
-            self.rmw_ec_bits(ec_reg::FAN_MANUAL_MODE, ec_reg::FAN_MANUAL_MODE_BIT, 0)?;
+            self.rmw_ec_bits(ec_reg::AP_OEM, ec_reg::AP_OEM_ENABLE_MANUAL_CTRL_BIT, 0)?;
         } else {
-            self.rmw_ec_bits(ec_reg::FAN_MANUAL_MODE, 0, ec_reg::FAN_MANUAL_MODE_BIT)?;
+            self.rmw_ec_bits(ec_reg::AP_OEM, 0, ec_reg::AP_OEM_ENABLE_MANUAL_CTRL_BIT)?;
         }
         Ok(())
     }
@@ -957,7 +957,8 @@ mod win32_wmi {
     };
     use std::ffi::c_void;
     use std::ptr::{self, NonNull};
-    use std::sync::Mutex;
+    use std::sync::{mpsc, Mutex};
+    use std::thread;
 
     type HResult = i32;
     type Bstr = *mut u16;
@@ -981,6 +982,29 @@ mod win32_wmi {
     const VT_UI4: u16 = 19;
     const VT_I8: u16 = 20;
     const VT_UI8: u16 = 21;
+
+    const PROP_DATA_UTF16: &[u16] = &[b'D' as u16, b'a' as u16, b't' as u16, b'a' as u16, 0];
+    const PROP_RETURN_UTF16: &[u16] = &[
+        b'R' as u16,
+        b'e' as u16,
+        b't' as u16,
+        b'u' as u16,
+        b'r' as u16,
+        b'n' as u16,
+        0,
+    ];
+    const PROP_RELPATH_UTF16: &[u16] = &[
+        b'_' as u16,
+        b'_' as u16,
+        b'R' as u16,
+        b'E' as u16,
+        b'L' as u16,
+        b'P' as u16,
+        b'A' as u16,
+        b'T' as u16,
+        b'H' as u16,
+        0,
+    ];
 
     type Guid = crate::WinGuid;
 
@@ -1373,79 +1397,197 @@ mod win32_wmi {
         }
     }
 
-    /// Active WMI services session keeping `IWbemServices` ahead of `ComInitGuard` so Rust
-    /// drops `services` (`IWbemServices::Release`) before `_com` (`CoUninitialize`).
-    struct WmiServicesSession {
+    /// Persistent WMI session owned by the dedicated MTA worker thread, caching
+    /// `IWbemServices`, target instance `__RELPATH`, method name BSTR, and a reusable
+    /// `GetSetULong` input parameter object.
+    struct CachedWmiSession {
+        in_params: ComPtr<IWbemClassObject>,
+        method_bstr: BstrGuard,
+        obj_path_bstr: BstrGuard,
         services: ComPtr<IWbemServices>,
-        _com: ComInitGuard,
     }
 
-    fn connect_wmi_services() -> Result<WmiServicesSession, PlatformError> {
-        let com = ComInitGuard::init()?;
+    impl CachedWmiSession {
+        fn connect() -> Result<Self, PlatformError> {
+            let mut locator_raw: *mut c_void = ptr::null_mut();
+            // SAFETY: `CLSID_WBEM_LOCATOR` and `IID_IWBEM_LOCATOR` are valid COM GUIDs and
+            // `locator_raw` is a valid out-pointer.
+            let hr = unsafe {
+                CoCreateInstance(
+                    &CLSID_WBEM_LOCATOR,
+                    ptr::null_mut(),
+                    CLSCTX_INPROC_SERVER,
+                    &IID_IWBEM_LOCATOR,
+                    &mut locator_raw,
+                )
+            };
+            if hr < 0 {
+                return Err(PlatformError::Unavailable);
+            }
+            // SAFETY: `CoCreateInstance` succeeded with `IID_IWBEM_LOCATOR`, returning an
+            // owned `IWbemLocator` COM interface pointer.
+            let locator = unsafe { ComPtr::from_raw(locator_raw.cast::<IWbemLocator>()) }?;
 
-        let mut locator_raw: *mut c_void = ptr::null_mut();
-        // SAFETY: `CLSID_WBEM_LOCATOR` and `IID_IWBEM_LOCATOR` are valid COM GUIDs and
-        // `locator_raw` is a valid out-pointer.
-        let hr = unsafe {
-            CoCreateInstance(
-                &CLSID_WBEM_LOCATOR,
-                ptr::null_mut(),
-                CLSCTX_INPROC_SERVER,
-                &IID_IWBEM_LOCATOR,
-                &mut locator_raw,
-            )
-        };
-        if hr < 0 {
-            return Err(PlatformError::Unavailable);
+            let namespace = BstrGuard::new(WMI_NAMESPACE)?;
+            let mut services_raw: *mut IWbemServices = ptr::null_mut();
+            // SAFETY: `locator` is a valid `IWbemLocator` COM object and `namespace` is a valid BSTR.
+            let hr = unsafe {
+                let vtbl = (*locator.as_ptr()).vtbl;
+                ((*vtbl).connect_server)(
+                    locator.as_ptr(),
+                    namespace.as_raw(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    0,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    &mut services_raw,
+                )
+            };
+            if hr < 0 {
+                return Err(PlatformError::Unavailable);
+            }
+            // SAFETY: `ConnectServer` succeeded and returned an owned `IWbemServices` pointer.
+            let services = unsafe { ComPtr::from_raw(services_raw) }?;
+
+            // SAFETY: `services` is a valid COM proxy returned by `ConnectServer`.
+            let hr = unsafe {
+                CoSetProxyBlanket(
+                    services.as_ptr().cast::<c_void>(),
+                    RPC_C_AUTHN_WINNT,
+                    RPC_C_AUTHZ_NONE,
+                    ptr::null(),
+                    RPC_C_AUTHN_LEVEL_CALL,
+                    RPC_C_IMP_LEVEL_IMPERSONATE,
+                    ptr::null_mut(),
+                    EOAC_NONE,
+                )
+            };
+            if hr < 0 {
+                return Err(PlatformError::Unavailable);
+            }
+
+            let relpath = find_first_instance_relpath(&services)?;
+
+            let class_bstr = BstrGuard::new(WMI_CLASS_ACPI_TEST)?;
+            let mut class_obj_raw: *mut IWbemClassObject = ptr::null_mut();
+            // SAFETY: `services` is a valid `IWbemServices` proxy and `class_bstr` is a valid BSTR.
+            let hr = unsafe {
+                let vtbl = (*services.as_ptr()).vtbl;
+                ((*vtbl).get_object)(
+                    services.as_ptr(),
+                    class_bstr.as_raw(),
+                    0,
+                    ptr::null_mut(),
+                    &mut class_obj_raw,
+                    ptr::null_mut(),
+                )
+            };
+            if hr < 0 {
+                return Err(PlatformError::Unavailable);
+            }
+            // SAFETY: `GetObject` succeeded and returned an owned class definition object.
+            let class_obj = unsafe { ComPtr::from_raw(class_obj_raw) }?;
+
+            let method_wide = to_wide_null(WMI_METHOD_GET_SET_ULONG);
+            let mut in_sig_raw: *mut IWbemClassObject = ptr::null_mut();
+            // SAFETY: `class_obj` is valid and `method_wide` is NUL-terminated UTF-16.
+            let hr = unsafe {
+                let vtbl = (*class_obj.as_ptr()).vtbl;
+                ((*vtbl).get_method)(
+                    class_obj.as_ptr(),
+                    method_wide.as_ptr(),
+                    0,
+                    &mut in_sig_raw,
+                    ptr::null_mut(),
+                )
+            };
+            if hr < 0 {
+                return Err(PlatformError::Unavailable);
+            }
+            // SAFETY: `GetMethod` succeeded and returned an owned input signature object.
+            let in_sig = unsafe { ComPtr::from_raw(in_sig_raw) }?;
+
+            let mut in_params_raw: *mut IWbemClassObject = ptr::null_mut();
+            // SAFETY: `in_sig` is a valid `IWbemClassObject`.
+            let hr = unsafe {
+                let vtbl = (*in_sig.as_ptr()).vtbl;
+                ((*vtbl).spawn_instance)(in_sig.as_ptr(), 0, &mut in_params_raw)
+            };
+            if hr < 0 {
+                return Err(PlatformError::Unavailable);
+            }
+            // SAFETY: `SpawnInstance` succeeded and returned an owned parameter instance.
+            let in_params = unsafe { ComPtr::from_raw(in_params_raw) }?;
+
+            let obj_path_bstr = BstrGuard::new(&relpath)?;
+            let method_bstr = BstrGuard::new(WMI_METHOD_GET_SET_ULONG)?;
+
+            Ok(Self {
+                in_params,
+                method_bstr,
+                obj_path_bstr,
+                services,
+            })
         }
-        // SAFETY: `CoCreateInstance` succeeded with `IID_IWBEM_LOCATOR`, returning an
-        // owned `IWbemLocator` COM interface pointer.
-        let locator = unsafe { ComPtr::from_raw(locator_raw.cast::<IWbemLocator>()) }?;
 
-        let namespace = BstrGuard::new(WMI_NAMESPACE)?;
-        let mut services_raw: *mut IWbemServices = ptr::null_mut();
-        // SAFETY: `locator` is a valid `IWbemLocator` COM object and `namespace` is a valid BSTR.
-        let hr = unsafe {
-            let vtbl = (*locator.as_ptr()).vtbl;
-            ((*vtbl).connect_server)(
-                locator.as_ptr(),
-                namespace.as_raw(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-                0,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                &mut services_raw,
-            )
-        };
-        if hr < 0 {
-            return Err(PlatformError::Unavailable);
+        fn exec_get_set_ulong(&mut self, arg: u64) -> Result<u64, PlatformError> {
+            let data_val = VariantGuard::from_wmi_u64(arg)?;
+            // SAFETY: `in_params` is valid, `PROP_DATA_UTF16` is NUL-terminated UTF-16, and `data_val` is valid.
+            let hr = unsafe {
+                let vtbl = (*self.in_params.as_ptr()).vtbl;
+                ((*vtbl).put)(
+                    self.in_params.as_ptr(),
+                    PROP_DATA_UTF16.as_ptr(),
+                    0,
+                    data_val.as_ptr(),
+                    0,
+                )
+            };
+            if hr < 0 {
+                return Err(PlatformError::Unavailable);
+            }
+
+            let mut out_params_raw: *mut IWbemClassObject = ptr::null_mut();
+            // SAFETY: `services`, `obj_path_bstr`, `method_bstr`, and `in_params` are all valid.
+            let hr = unsafe {
+                let vtbl = (*self.services.as_ptr()).vtbl;
+                ((*vtbl).exec_method)(
+                    self.services.as_ptr(),
+                    self.obj_path_bstr.as_raw(),
+                    self.method_bstr.as_raw(),
+                    0,
+                    ptr::null_mut(),
+                    self.in_params.as_ptr(),
+                    &mut out_params_raw,
+                    ptr::null_mut(),
+                )
+            };
+            if hr < 0 {
+                return Err(PlatformError::Unavailable);
+            }
+            // SAFETY: `ExecMethod` succeeded and returned an owned output parameters object.
+            let out_params = unsafe { ComPtr::from_raw(out_params_raw) }?;
+
+            let mut ret_val = VariantGuard::empty();
+            // SAFETY: `out_params` is valid, `PROP_RETURN_UTF16` is NUL-terminated UTF-16, and `ret_val` is initialized.
+            let hr = unsafe {
+                let vtbl = (*out_params.as_ptr()).vtbl;
+                ((*vtbl).get)(
+                    out_params.as_ptr(),
+                    PROP_RETURN_UTF16.as_ptr(),
+                    0,
+                    ret_val.as_mut_ptr(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            };
+            if hr < 0 {
+                return Err(PlatformError::Unavailable);
+            }
+            ret_val.to_u64()
         }
-        // SAFETY: `ConnectServer` succeeded and returned an owned `IWbemServices` pointer.
-        let services = unsafe { ComPtr::from_raw(services_raw) }?;
-
-        // SAFETY: `services` is a valid COM proxy returned by `ConnectServer`.
-        let hr = unsafe {
-            CoSetProxyBlanket(
-                services.as_ptr().cast::<c_void>(),
-                RPC_C_AUTHN_WINNT,
-                RPC_C_AUTHZ_NONE,
-                ptr::null(),
-                RPC_C_AUTHN_LEVEL_CALL,
-                RPC_C_IMP_LEVEL_IMPERSONATE,
-                ptr::null_mut(),
-                EOAC_NONE,
-            )
-        };
-        if hr < 0 {
-            return Err(PlatformError::Unavailable);
-        }
-
-        Ok(WmiServicesSession {
-            services,
-            _com: com,
-        })
     }
 
     fn find_first_instance_relpath(
@@ -1508,14 +1650,13 @@ mod win32_wmi {
         // SAFETY: `Next` returned 1 owned `IWbemClassObject` instance.
         let instance = unsafe { ComPtr::from_raw(obj_raw) }?;
 
-        let relpath_name = to_wide_null("__RELPATH");
         let mut val = VariantGuard::empty();
-        // SAFETY: `instance` is valid, `relpath_name` is NUL-terminated UTF-16, and `val` is initialized.
+        // SAFETY: `instance` is valid, `PROP_RELPATH_UTF16` is NUL-terminated UTF-16, and `val` is initialized.
         let hr = unsafe {
             let vtbl = (*instance.as_ptr()).vtbl;
             ((*vtbl).get)(
                 instance.as_ptr(),
-                relpath_name.as_ptr(),
+                PROP_RELPATH_UTF16.as_ptr(),
                 0,
                 val.as_mut_ptr(),
                 ptr::null_mut(),
@@ -1528,143 +1669,157 @@ mod win32_wmi {
         val.to_string_opt().ok_or(PlatformError::Unavailable)
     }
 
-    fn exec_get_set_ulong(arg: u64) -> Result<u64, PlatformError> {
-        let session = connect_wmi_services()?;
-        let services = &session.services;
-        let relpath = find_first_instance_relpath(services)?;
+    enum WmiWorkerRequest {
+        CheckAvailable {
+            reply: mpsc::Sender<bool>,
+        },
+        ExecGetSetUlong {
+            arg: u64,
+            reply: mpsc::Sender<Result<u64, PlatformError>>,
+        },
+    }
 
-        let class_bstr = BstrGuard::new(WMI_CLASS_ACPI_TEST)?;
-        let mut class_obj_raw: *mut IWbemClassObject = ptr::null_mut();
-        // SAFETY: `services` is a valid `IWbemServices` proxy and `class_bstr` is a valid BSTR.
-        let hr = unsafe {
-            let vtbl = (*services.as_ptr()).vtbl;
-            ((*vtbl).get_object)(
-                services.as_ptr(),
-                class_bstr.as_raw(),
-                0,
-                ptr::null_mut(),
-                &mut class_obj_raw,
-                ptr::null_mut(),
-            )
+    fn run_wmi_worker(rx: mpsc::Receiver<WmiWorkerRequest>) {
+        let _com = match ComInitGuard::init() {
+            Ok(guard) => guard,
+            Err(_) => return,
         };
-        if hr < 0 {
-            return Err(PlatformError::Unavailable);
-        }
-        // SAFETY: `GetObject` succeeded and returned an owned class definition object.
-        let class_obj = unsafe { ComPtr::from_raw(class_obj_raw) }?;
+        let mut session: Option<CachedWmiSession> = None;
 
-        let method_wide = to_wide_null(WMI_METHOD_GET_SET_ULONG);
-        let mut in_sig_raw: *mut IWbemClassObject = ptr::null_mut();
-        // SAFETY: `class_obj` is valid and `method_wide` is NUL-terminated UTF-16.
-        let hr = unsafe {
-            let vtbl = (*class_obj.as_ptr()).vtbl;
-            ((*vtbl).get_method)(
-                class_obj.as_ptr(),
-                method_wide.as_ptr(),
-                0,
-                &mut in_sig_raw,
-                ptr::null_mut(),
-            )
-        };
-        if hr < 0 {
-            return Err(PlatformError::Unavailable);
-        }
-        // SAFETY: `GetMethod` succeeded and returned an owned input signature object.
-        let in_sig = unsafe { ComPtr::from_raw(in_sig_raw) }?;
-
-        let mut in_params_raw: *mut IWbemClassObject = ptr::null_mut();
-        // SAFETY: `in_sig` is a valid `IWbemClassObject`.
-        let hr = unsafe {
-            let vtbl = (*in_sig.as_ptr()).vtbl;
-            ((*vtbl).spawn_instance)(in_sig.as_ptr(), 0, &mut in_params_raw)
-        };
-        if hr < 0 {
-            return Err(PlatformError::Unavailable);
-        }
-        // SAFETY: `SpawnInstance` succeeded and returned an owned parameter instance.
-        let in_params = unsafe { ComPtr::from_raw(in_params_raw) }?;
-
-        let data_name = to_wide_null("Data");
-        let data_val = VariantGuard::from_wmi_u64(arg)?;
-        // SAFETY: `in_params` is valid, `data_name` is NUL-terminated UTF-16, and `data_val` is valid.
-        let hr = unsafe {
-            let vtbl = (*in_params.as_ptr()).vtbl;
-            ((*vtbl).put)(
-                in_params.as_ptr(),
-                data_name.as_ptr(),
-                0,
-                data_val.as_ptr(),
-                0,
-            )
-        };
-        if hr < 0 {
-            return Err(PlatformError::Unavailable);
+        while let Ok(req) = rx.recv() {
+            match req {
+                WmiWorkerRequest::CheckAvailable { reply } => {
+                    let available = if session.is_some() {
+                        true
+                    } else {
+                        match CachedWmiSession::connect() {
+                            Ok(fresh) => {
+                                session = Some(fresh);
+                                true
+                            }
+                            Err(_) => false,
+                        }
+                    };
+                    let _ = reply.send(available);
+                }
+                WmiWorkerRequest::ExecGetSetUlong { arg, reply } => {
+                    let result = if let Some(active) = session.as_mut() {
+                        match active.exec_get_set_ulong(arg) {
+                            Ok(val) => Ok(val),
+                            Err(_) => {
+                                // Drop stale session and perform a one-shot reconnect.
+                                session = None;
+                                CachedWmiSession::connect().and_then(|mut fresh| {
+                                    let res = fresh.exec_get_set_ulong(arg);
+                                    if res.is_ok() {
+                                        session = Some(fresh);
+                                    }
+                                    res
+                                })
+                            }
+                        }
+                    } else {
+                        CachedWmiSession::connect().and_then(|mut fresh| {
+                            let res = fresh.exec_get_set_ulong(arg);
+                            if res.is_ok() {
+                                session = Some(fresh);
+                            }
+                            res
+                        })
+                    };
+                    let _ = reply.send(result);
+                }
+            }
         }
 
-        let obj_path_bstr = BstrGuard::new(&relpath)?;
-        let method_bstr = BstrGuard::new(WMI_METHOD_GET_SET_ULONG)?;
-        let mut out_params_raw: *mut IWbemClassObject = ptr::null_mut();
-        // SAFETY: `services`, `obj_path_bstr`, `method_bstr`, and `in_params` are all valid.
-        let hr = unsafe {
-            let vtbl = (*services.as_ptr()).vtbl;
-            ((*vtbl).exec_method)(
-                services.as_ptr(),
-                obj_path_bstr.as_raw(),
-                method_bstr.as_raw(),
-                0,
-                ptr::null_mut(),
-                in_params.as_ptr(),
-                &mut out_params_raw,
-                ptr::null_mut(),
-            )
-        };
-        if hr < 0 {
-            return Err(PlatformError::Unavailable);
-        }
-        // SAFETY: `ExecMethod` succeeded and returned an owned output parameters object.
-        let out_params = unsafe { ComPtr::from_raw(out_params_raw) }?;
+        // Explicitly release all COM pointers and BSTRs before `_com` calls `CoUninitialize`.
+        drop(session);
+    }
 
-        let ret_name = to_wide_null("Return");
-        let mut ret_val = VariantGuard::empty();
-        // SAFETY: `out_params` is valid, `ret_name` is NUL-terminated UTF-16, and `ret_val` is initialized.
-        let hr = unsafe {
-            let vtbl = (*out_params.as_ptr()).vtbl;
-            ((*vtbl).get)(
-                out_params.as_ptr(),
-                ret_name.as_ptr(),
-                0,
-                ret_val.as_mut_ptr(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-            )
-        };
-        if hr < 0 {
-            return Err(PlatformError::Unavailable);
+    #[derive(Debug)]
+    struct WmiWorkerHandle {
+        tx: Option<mpsc::Sender<WmiWorkerRequest>>,
+        join_handle: Option<thread::JoinHandle<()>>,
+    }
+
+    impl WmiWorkerHandle {
+        fn spawn() -> Result<Self, PlatformError> {
+            let (tx, rx) = mpsc::channel();
+            let join_handle = thread::Builder::new()
+                .name("ucc-wmi-ec".to_string())
+                .spawn(move || run_wmi_worker(rx))
+                .map_err(|_| PlatformError::Unavailable)?;
+            Ok(Self {
+                tx: Some(tx),
+                join_handle: Some(join_handle),
+            })
         }
-        ret_val.to_u64()
+
+        fn sender(&self) -> Result<&mpsc::Sender<WmiWorkerRequest>, PlatformError> {
+            self.tx.as_ref().ok_or(PlatformError::Unavailable)
+        }
+    }
+
+    impl Drop for WmiWorkerHandle {
+        fn drop(&mut self) {
+            // Closing the sole sender unblocks `rx.recv()` on the worker thread.
+            drop(self.tx.take());
+            if let Some(handle) = self.join_handle.take() {
+                let _ = handle.join();
+            }
+        }
     }
 
     /// Native Windows COM/WMI transport targeting `root\WMI` `AcpiTest_MULong::GetSetULong`
     /// over Windows built-in `wmiacpi.sys` (zero external Cargo dependencies).
+    ///
+    /// Lazily hosts a persistent MTA COM/WMI session on a dedicated worker thread to avoid
+    /// per-byte COM/WMI teardown and rebuild overhead, with clean thread shutdown on `Drop`.
     #[derive(Debug, Default)]
     pub struct Win32WmiEcTransport {
-        io_lock: Mutex<()>,
+        worker: Mutex<Option<WmiWorkerHandle>>,
     }
 
     impl Win32WmiEcTransport {
         pub fn new() -> Self {
             Self {
-                io_lock: Mutex::new(()),
+                worker: Mutex::new(None),
+            }
+        }
+
+        fn send_request<T>(
+            &self,
+            make_req: impl FnOnce(mpsc::Sender<T>) -> WmiWorkerRequest,
+        ) -> Result<T, PlatformError> {
+            let mut guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_none() {
+                *guard = Some(WmiWorkerHandle::spawn()?);
+            }
+            let (reply_tx, reply_rx) = mpsc::channel();
+            let send_res = guard
+                .as_ref()
+                .ok_or(PlatformError::Unavailable)?
+                .sender()?
+                .send(make_req(reply_tx));
+            if send_res.is_err() {
+                // Worker exited (e.g., COM initialization failed); drop dead handle.
+                *guard = None;
+                return Err(PlatformError::Unavailable);
+            }
+            match reply_rx.recv() {
+                Ok(val) => Ok(val),
+                Err(_) => {
+                    *guard = None;
+                    Err(PlatformError::Unavailable)
+                }
             }
         }
     }
 
     impl WmiEcTransport for Win32WmiEcTransport {
         fn is_available(&self) -> bool {
-            let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
-            connect_wmi_services()
-                .and_then(|session| find_first_instance_relpath(&session.services))
-                .is_ok()
+            self.send_request(|reply| WmiWorkerRequest::CheckAvailable { reply })
+                .unwrap_or(false)
         }
 
         fn read_ec_byte(&self, addr: u16) -> Result<u8, PlatformError> {
@@ -1683,8 +1838,7 @@ mod win32_wmi {
                     "Only AcpiTest_MULong::GetSetULong (method_id 0x04) is supported driverless",
                 ));
             }
-            let _guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
-            exec_get_set_ulong(arg)
+            self.send_request(|reply| WmiWorkerRequest::ExecGetSetUlong { arg, reply })?
         }
     }
 }

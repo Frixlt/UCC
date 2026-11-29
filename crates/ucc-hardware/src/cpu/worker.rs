@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use super::controller::{CpuController, LogicalCpu};
+use super::controller::{CoreFreqSnapshot, CpuController, LogicalCpu};
 use super::topology::CpuTopology;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -154,6 +154,8 @@ impl CpuWorker {
                                         first_core,
                                         epp,
                                         current_epp,
+                                        None,
+                                        None,
                                     ) {
                                         info!(
                                             "CpuWorker: intel_pstate performance governor owns EPP; sysfs reports '{}'",
@@ -280,10 +282,11 @@ impl CpuWorker {
 
         let mut gov_to_check: Option<Option<&str>> = None;
         let mut epp_to_check: Option<Option<&str>> = None;
+        let mut cached_driver: Option<Option<String>> = None;
         let mut acpi_fallback: Option<bool> = None;
 
         for (i, core) in self.cpu_ctrl.cores.iter().enumerate() {
-            let online_opt = core.read_online();
+            let (controllable, online_opt) = core.read_online_state();
 
             if let Some(ref set) = enabled_set {
                 let is_online = online_opt.unwrap_or(true);
@@ -293,7 +296,7 @@ impl CpuWorker {
                 }
             } else if let Some(count) = target_online_count {
                 let is_online = online_opt.unwrap_or(true);
-                let should_be_online = (i as u32) < count || !core.is_online_controllable();
+                let should_be_online = (i as u32) < count || !controllable;
                 if is_online != should_be_online {
                     return false;
                 }
@@ -305,17 +308,16 @@ impl CpuWorker {
 
             // Validate governor drift per C++ CpuWorker.hpp:482-494
             let resolved_gov = *gov_to_check.get_or_insert_with(|| {
-                desired_governor.filter(|&gov| {
-                    core.read_scaling_available_governors()
-                        .is_some_and(|govs| govs.iter().any(|g| g.as_str() == gov))
-                })
+                desired_governor.filter(|&gov| core.has_available_governor(gov))
             });
+            let mut cur_gov: Option<String> = None;
             if let Some(gov) = resolved_gov {
-                if let Some(cur_gov) = core.read_scaling_governor() {
-                    if cur_gov != gov {
+                cur_gov = core.read_scaling_governor();
+                if let Some(ref actual_gov) = cur_gov {
+                    if actual_gov != gov {
                         debug!(
                             "CpuWorker: Core {} scaling governor '{}' != expected '{}'",
-                            core.core_index, cur_gov, gov
+                            core.core_index, actual_gov, gov
                         );
                         return false;
                     }
@@ -323,22 +325,27 @@ impl CpuWorker {
             }
 
             // Validate EPP drift per C++ CpuWorker.hpp:496-512
-            let resolved_epp = *epp_to_check.get_or_insert_with(|| {
-                desired_epp.filter(|&epp| {
-                    core.read_energy_performance_available_preferences()
-                        .is_some_and(|prefs| prefs.iter().any(|p| p.as_str() == epp))
-                })
-            });
+            let resolved_epp = *epp_to_check
+                .get_or_insert_with(|| desired_epp.filter(|&epp| core.has_available_epp(epp)));
             if let Some(epp) = resolved_epp {
                 if let Some(ref current_epp) = core.read_energy_performance_preference() {
-                    if current_epp != epp
-                        && !self.intel_pstate_performance_owns_epp(core, epp, current_epp)
-                    {
-                        debug!(
-                            "CpuWorker: Core {} EPP '{}' != expected '{}'",
-                            core.core_index, current_epp, epp
-                        );
-                        return false;
+                    if current_epp != epp {
+                        let driver = cached_driver
+                            .get_or_insert_with(|| core.read_scaling_driver())
+                            .as_deref();
+                        if !self.intel_pstate_performance_owns_epp(
+                            core,
+                            epp,
+                            current_epp,
+                            cur_gov.as_deref(),
+                            Some(driver),
+                        ) {
+                            debug!(
+                                "CpuWorker: Core {} EPP '{}' != expected '{}'",
+                                core.core_index, current_epp, epp
+                            );
+                            return false;
+                        }
                     }
                 }
             }
@@ -346,12 +353,12 @@ impl CpuWorker {
             if cpu.min_freq_khz.is_some() || cpu.max_freq_khz.is_some() {
                 let scaling_min = core.read_scaling_min_freq();
                 let scaling_max = core.read_scaling_max_freq();
+                let snapshot = CoreFreqSnapshot::read(core, no_turbo);
 
                 if let Some(req_min) = cpu.min_freq_khz {
                     let expected_min = self.cpu_ctrl.compute_effective_min_freq_cached(
-                        core,
+                        &snapshot,
                         Some(req_min as i64),
-                        no_turbo,
                         scaling_min,
                         scaling_max,
                     );
@@ -369,14 +376,15 @@ impl CpuWorker {
 
                 if let Some(req_max) = cpu.max_freq_khz {
                     let acpi_fb = *acpi_fallback.get_or_insert_with(|| {
-                        self.cpu_ctrl.has_boost()
-                            && core.read_scaling_driver().as_deref() == Some("acpi-cpufreq")
+                        let driver = cached_driver
+                            .get_or_insert_with(|| core.read_scaling_driver())
+                            .as_deref();
+                        driver == Some("acpi-cpufreq") && self.cpu_ctrl.has_boost()
                     });
                     let expected_max = self.cpu_ctrl.compute_effective_max_freq_cached(
-                        core,
+                        &snapshot,
                         Some(req_max as i64),
                         acpi_fb,
-                        no_turbo,
                         scaling_min,
                         scaling_max,
                     );
@@ -441,17 +449,13 @@ impl CpuWorker {
     fn is_governor_available(&self, governor: &str) -> bool {
         self.cpu_ctrl
             .first_online_core()
-            .and_then(|c| c.read_scaling_available_governors())
-            .map(|govs| govs.iter().any(|g| g == governor))
-            .unwrap_or(false)
+            .is_some_and(|c| c.has_available_governor(governor))
     }
 
     fn is_epp_available(&self, epp: &str) -> bool {
         self.cpu_ctrl
             .first_online_core()
-            .and_then(|c| c.read_energy_performance_available_preferences())
-            .map(|prefs| prefs.iter().any(|p| p == epp))
-            .unwrap_or(false)
+            .is_some_and(|c| c.has_available_epp(epp))
     }
 
     fn intel_pstate_performance_owns_epp(
@@ -459,12 +463,25 @@ impl CpuWorker {
         core: &LogicalCpu,
         _requested_epp: &str,
         current_epp: &str,
+        cur_gov: Option<&str>,
+        scaling_driver: Option<Option<&str>>,
     ) -> bool {
-        matches!(current_epp, "performance" | "default")
-            && matches!(
+        if !matches!(current_epp, "performance" | "default") {
+            return false;
+        }
+        let driver_matches = match scaling_driver {
+            Some(d) => matches!(d, Some("intel_pstate" | "amd-pstate-epp")),
+            None => matches!(
                 core.read_scaling_driver().as_deref(),
                 Some("intel_pstate" | "amd-pstate-epp")
-            )
-            && core.read_scaling_governor().as_deref() == Some("performance")
+            ),
+        };
+        if !driver_matches {
+            return false;
+        }
+        match cur_gov {
+            Some(g) => g == "performance",
+            None => core.read_scaling_governor().as_deref() == Some("performance"),
+        }
     }
 }

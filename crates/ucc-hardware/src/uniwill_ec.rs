@@ -15,6 +15,8 @@ pub mod reg {
     pub const CPU_TEMP_C: u16 = 0x043E;
     pub const GPU_TEMP_C: u16 = 0x044F;
     pub const PERF_MODE: u16 = 0x0752;
+    pub const AP_OEM: u16 = 0x0741;
+    pub const AP_OEM_ENABLE_MANUAL_CTRL_BIT: u8 = 1 << 0;
     pub const CUSTOM_MODE_ENABLE: u16 = 0x0727;
     pub const CUSTOM_MODE_CUME_BIT: u8 = 1 << 6;
     pub const CUSTOM_MODE_PL4D_BIT: u8 = 1 << 7;

@@ -24,7 +24,7 @@ pub const DEFAULT_WEBCAM_CACHE_TTL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Default)]
 struct WebcamCache {
-    devices: Vec<UsbWebcamDevice>,
+    devices: Arc<[UsbWebcamDevice]>,
     last_scan: Option<Instant>,
     generation: u64,
 }
@@ -92,6 +92,10 @@ impl UsbWebcamController {
     /// Discovers all parent USB devices under `/sys/bus/usb/devices` that expose at least one
     /// UVC video interface (`bInterfaceClass == "0e"`) and an `authorized` control attribute.
     pub fn discover_webcams(&self) -> Result<Vec<UsbWebcamDevice>, PlatformError> {
+        Ok(self.discover_webcams_shared()?.to_vec())
+    }
+
+    fn discover_webcams_shared(&self) -> Result<Arc<[UsbWebcamDevice]>, PlatformError> {
         let (gen_before, prev_cached) = {
             let cache = self
                 .cached_devices
@@ -99,10 +103,10 @@ impl UsbWebcamController {
                 .unwrap_or_else(|e| e.into_inner());
             if let Some(last_scan) = cache.last_scan {
                 if last_scan.elapsed() < self.cache_ttl {
-                    return Ok(cache.devices.clone());
+                    return Ok(Arc::clone(&cache.devices));
                 }
             }
-            (cache.generation, cache.devices.clone())
+            (cache.generation, Arc::clone(&cache.devices))
         };
 
         let entries = self.sysfs.read_dir(&self.usb_root).map_err(|source| {
@@ -199,7 +203,7 @@ impl UsbWebcamController {
         // Retain previously discovered UVC parent devices while deauthorized (`authorized == "0"`),
         // because Linux `usb_deauthorize_device` unregisters `<parent>:<iface>` child entries from
         // sysfs while keeping `<parent>/authorized`, `idVendor`, and `idProduct`.
-        for cached in prev_cached {
+        for cached in prev_cached.iter() {
             if seen_paths.contains(cached.device_path.as_path()) {
                 continue;
             }
@@ -229,32 +233,33 @@ impl UsbWebcamController {
             {
                 continue;
             }
-            webcams.push(cached);
+            webcams.push(cached.clone());
         }
         webcams.sort_by(|a, b| a.device_path.cmp(&b.device_path));
+        let shared: Arc<[UsbWebcamDevice]> = Arc::from(webcams);
         {
             let mut cache = self
                 .cached_devices
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if cache.generation == gen_before {
-                cache.devices = webcams.clone();
+                cache.devices = Arc::clone(&shared);
                 cache.last_scan = Some(Instant::now());
                 cache.generation = cache.generation.wrapping_add(1);
             }
         }
 
-        Ok(webcams)
+        Ok(shared)
     }
 
     /// Reads whether any discovered USB UVC webcam is currently authorized (`"1"`).
     pub fn is_enabled(&self) -> Result<bool, PlatformError> {
-        let webcams = self.discover_webcams()?;
+        let webcams = self.discover_webcams_shared()?;
         if webcams.is_empty() {
             return Err(PlatformError::Unsupported("No USB UVC webcam detected"));
         }
         let mut last_err: Option<std::io::Error> = None;
-        for cam in &webcams {
+        for cam in webcams.iter() {
             let auth_path = cam.device_path.join("authorized");
             match self.sysfs.read(&auth_path) {
                 Ok(raw) => {
@@ -287,12 +292,12 @@ impl UsbWebcamController {
     /// Sets `authorized` (`"1"` or `"0"`) on all discovered USB UVC webcam parent devices
     /// (covering combined RGB + IR composite webcams). Never touches non-UVC USB devices.
     pub fn set_enabled(&self, enabled: bool) -> Result<(), PlatformError> {
-        let webcams = self.discover_webcams()?;
+        let webcams = self.discover_webcams_shared()?;
         if webcams.is_empty() {
             return Err(PlatformError::Unsupported("No USB UVC webcam detected"));
         }
         let val = if enabled { "1" } else { "0" };
-        for cam in &webcams {
+        for cam in webcams.iter() {
             // Re-verify device identity immediately before mutating `authorized` to prevent
             // TOCTOU port-reuse from touching an unrelated USB device.
             let current_vid = match self.sysfs.read(&cam.device_path.join("idVendor")) {

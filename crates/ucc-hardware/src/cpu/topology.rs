@@ -75,21 +75,10 @@ impl CpuTopology {
         for id in present_ids {
             let cpu_dir = self.root_path.join(format!("cpu{}", id));
             let online_file = cpu_dir.join("online");
-            let hotplug = online_file.exists();
-            let online = if !hotplug {
-                true // Core 0 without online file is always online
-            } else {
-                read_file_bool(&online_file).unwrap_or(false)
-            };
-
-            let (physical, siblings) = if online {
-                let physical = read_file_u32(&cpu_dir.join("topology/core_id")).unwrap_or(id);
-                let siblings = fs::read_to_string(cpu_dir.join("topology/thread_siblings_list"))
-                    .map(|s| s.trim().to_string())
-                    .unwrap_or_else(|_| id.to_string());
-                (physical, siblings)
-            } else {
-                (id, id.to_string())
+            let (hotplug, online) = match fs::read_to_string(&online_file) {
+                Ok(content) => (true, parse_bool_str(&content).unwrap_or(false)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (false, true),
+                Err(_) => (true, false),
             };
 
             let already_probed = self.cache.get(&id).is_some_and(|c| c.probed);
@@ -102,8 +91,11 @@ impl CpuTopology {
             let cached = self.cache.entry(id).or_default();
 
             if online {
-                cached.physical_core = physical;
-                cached.siblings = siblings;
+                cached.physical_core =
+                    read_file_u32(&cpu_dir.join("topology/core_id")).unwrap_or(id);
+                cached.siblings = fs::read_to_string(cpu_dir.join("topology/thread_siblings_list"))
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_else(|_| id.to_string());
                 if let Some(t) = probed_type {
                     cached.core_type = t;
                     cached.probed = true;
@@ -175,8 +167,7 @@ pub fn parse_cpu_range_list(s: &str) -> Vec<u32> {
     ids
 }
 
-fn read_file_bool(path: &Path) -> Option<bool> {
-    let content = fs::read_to_string(path).ok()?;
+fn parse_bool_str(content: &str) -> Option<bool> {
     match content.trim() {
         "1" | "true" | "y" | "yes" => Some(true),
         "0" | "false" | "n" | "no" => Some(false),

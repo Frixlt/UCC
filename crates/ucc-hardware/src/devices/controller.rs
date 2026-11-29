@@ -195,38 +195,39 @@ impl PowerDeviceController {
         }
     }
 
-    fn resolve_root_and_rel(&self, path: &str) -> Option<(&crate::SysfsRoot, PathBuf)> {
+    fn resolve_root_and_rel<'a>(
+        &'a self,
+        path: &'a str,
+    ) -> Option<(&'a crate::SysfsRoot, &'a Path)> {
         let p = Path::new(path);
         if let Ok(rest) = p.strip_prefix(&self.sys_path) {
-            if self.sys_path == Path::new("/sys") {
-                return Some((&self.sys_root, self.sys_path.join(rest)));
-            }
-            return Some((&self.sys_root, rest.to_path_buf()));
+            let target = if self.sys_path == Path::new("/sys") {
+                p
+            } else {
+                rest
+            };
+            return Some((&self.sys_root, target));
         }
         if let Ok(rest) = p.strip_prefix(&self.proc_path) {
-            if self.proc_path == Path::new("/proc") {
-                return Some((&self.proc_root, self.proc_path.join(rest)));
-            }
-            return Some((&self.proc_root, rest.to_path_buf()));
+            let target = if self.proc_path == Path::new("/proc") {
+                p
+            } else {
+                rest
+            };
+            return Some((&self.proc_root, target));
         }
         if let Some(rest) = path.strip_prefix("/sys/") {
-            if self.sys_path == Path::new("/sys") {
-                return Some((&self.sys_root, PathBuf::from(path)));
-            }
-            return Some((&self.sys_root, PathBuf::from(rest)));
+            return Some((&self.sys_root, Path::new(rest)));
         }
         if let Some(rest) = path.strip_prefix("/proc/") {
-            if self.proc_path == Path::new("/proc") {
-                return Some((&self.proc_root, PathBuf::from(path)));
-            }
-            return Some((&self.proc_root, PathBuf::from(rest)));
+            return Some((&self.proc_root, Path::new(rest)));
         }
         None
     }
 
     pub fn read_file(&self, path: &str) -> String {
         if let Some((root, rel)) = self.resolve_root_and_rel(path) {
-            root.read_string(&rel).unwrap_or_default()
+            root.read_string(rel).unwrap_or_default()
         } else {
             String::new()
         }
@@ -234,12 +235,12 @@ impl PowerDeviceController {
 
     pub fn write_file(&self, path: &str, value: &str) -> bool {
         if let Some((root, rel)) = self.resolve_root_and_rel(path) {
-            if let Ok(current) = root.read_string(&rel) {
+            if let Ok(current) = root.read_string(rel) {
                 if current.trim() == value.trim() {
                     return true;
                 }
             }
-            root.write_string(&rel, value).is_ok()
+            root.write_string(rel, value).is_ok()
         } else {
             false
         }
@@ -346,8 +347,11 @@ impl PowerDeviceController {
                             if let Some(parent) = p.parent().and_then(|p| p.parent()) {
                                 let vendor =
                                     self.read_file(&parent.join("vendor").to_string_lossy());
-                                let class = self.read_file(&parent.join("class").to_string_lossy());
-                                if vendor == "0x10de" && class.starts_with("0x03") {
+                                if vendor == "0x10de"
+                                    && self
+                                        .read_file(&parent.join("class").to_string_lossy())
+                                        .starts_with("0x03")
+                                {
                                     manage_nvidia = true;
                                     let rt_status = self.read_file(
                                         &parent.join("power/runtime_status").to_string_lossy(),
@@ -486,11 +490,6 @@ impl PowerDeviceController {
             let bus_dir = self.sys_path.join(format!("bus/{}/devices", bus));
             if let Ok(entries) = fs::read_dir(bus_dir) {
                 for entry in entries.flatten() {
-                    let control_path = entry.path().join("power/control");
-                    if !control_path.exists() {
-                        continue;
-                    }
-
                     let id = entry.file_name().to_string_lossy().to_string();
                     let sysfs_path = format!("/sys/bus/{}/devices/{}/power/control", bus, id);
 
@@ -498,11 +497,16 @@ impl PowerDeviceController {
                         continue;
                     }
 
+                    let entry_path = entry.path();
+                    if !entry_path.join("power/control").exists() {
+                        continue;
+                    }
+
                     let name = if *bus == "usb" {
-                        let mfg = fs::read_to_string(entry.path().join("manufacturer"))
+                        let mfg = fs::read_to_string(entry_path.join("manufacturer"))
                             .map(|s| s.trim().to_string())
                             .unwrap_or_default();
-                        let prod = fs::read_to_string(entry.path().join("product"))
+                        let prod = fs::read_to_string(entry_path.join("product"))
                             .map(|s| s.trim().to_string())
                             .unwrap_or_default();
                         let combined = format!("{} {}", mfg, prod).trim().to_string();
@@ -512,22 +516,25 @@ impl PowerDeviceController {
                             format!("usb {}", id)
                         }
                     } else {
-                        let vendor = fs::read_to_string(entry.path().join("vendor"))
+                        let vendor = fs::read_to_string(entry_path.join("vendor"))
                             .map(|s| s.trim().to_string())
                             .unwrap_or_default();
-                        let device = fs::read_to_string(entry.path().join("device"))
+                        let device = fs::read_to_string(entry_path.join("device"))
                             .map(|s| s.trim().to_string())
                             .unwrap_or_default();
                         format!("pci {} ({}:{})", id, vendor, device)
                     };
 
-                    let lower = name.to_lowercase();
-                    let critical = *bus == "usb"
-                        && (lower.contains("keyboard")
+                    let critical = if *bus == "usb" {
+                        let lower = name.to_lowercase();
+                        lower.contains("keyboard")
                             || lower.contains("mouse")
                             || lower.contains("bluetooth")
                             || lower.contains("receiver")
-                            || lower.contains("controller"));
+                            || lower.contains("controller")
+                    } else {
+                        false
+                    };
 
                     append_device(
                         &mut existing,

@@ -623,6 +623,7 @@ impl LightbarController {
         self.animating = false;
         self.anim_started = None;
         self.flash_off = false;
+        self.last_written_color = None;
         self.consecutive_anim_errors = 0;
         self.power_mode = mode;
         if self.config.managed {
@@ -636,6 +637,9 @@ impl LightbarController {
             && self.current_profile().color_mode == LightbarColorMode::Auto
             && !self.flash_off
         {
+            if self.last_written_color == Some(self.resolve_color()) {
+                return;
+            }
             self.apply_idle();
         }
     }
@@ -723,6 +727,7 @@ impl LightbarController {
             } else {
                 self.resolve_color()
             };
+            self.last_written_color = None;
             self.write_color_result(final_color)?;
             if let Some(logo) = self.config.lid_logo {
                 if self.has_lid_logo {
@@ -844,6 +849,7 @@ impl LightbarController {
                 }
                 // 048D:7001 stop_fx extinguishes the front bar until brightness is re-sent.
                 self.last_written_brightness = None;
+                self.last_written_color = None;
             }
         }
         if prof.brightness_val == 0 {
@@ -883,6 +889,9 @@ impl LightbarController {
     }
 
     fn write_color_result(&mut self, rgb: RgbColor) -> Result<(), LightingError> {
+        if self.last_written_color == Some(rgb) {
+            return Ok(());
+        }
         match self.transport.write_lightbar_color(rgb) {
             Ok(()) => {
                 self.last_written_color = Some(rgb);

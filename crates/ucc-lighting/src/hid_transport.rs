@@ -855,16 +855,11 @@ impl UniwillHidTransport {
         if let Some(mask) = state.cached_ite7000_zones {
             return mask;
         }
-        match self.probe_ite7000_topology_once(dev) {
-            Ok(mask) => {
-                state.cached_ite7000_zones = Some(mask);
-                mask
-            }
-            Err(_) => {
-                // Do not cache fallback topology on I/O failure so a subsequent call can re-probe.
-                Ite7000ZoneMask::ALL
-            }
-        }
+        let mask = self
+            .probe_ite7000_topology_once(dev)
+            .unwrap_or(Ite7000ZoneMask::ALL);
+        state.cached_ite7000_zones = Some(mask);
+        mask
     }
 
     fn send_lid_logo_color_for(
@@ -1139,11 +1134,14 @@ impl LightingTransport for UniwillHidTransport {
             state.cached_colors.clear();
             return Ok(());
         }
-        let mut merged = state.cached_colors.clone();
-        if merged.len() < colors.len() {
-            merged.resize(colors.len(), RgbColor::BLACK);
-        }
-        merged[..colors.len()].copy_from_slice(colors);
+        let effective: std::borrow::Cow<'_, [RgbColor]> =
+            if colors.len() >= state.cached_colors.len() {
+                std::borrow::Cow::Borrowed(colors)
+            } else {
+                let mut merged = state.cached_colors.clone();
+                merged[..colors.len()].copy_from_slice(colors);
+                std::borrow::Cow::Owned(merged)
+            };
 
         let level = match state.cached_brightness {
             Some(b) => Self::scale_keyboard_brightness(b),
@@ -1153,7 +1151,7 @@ impl LightingTransport for UniwillHidTransport {
         self.with_cached_device_retry(&mut *state, |state, dev| {
             match self.keyboard_kind_for(state, dev) {
                 IteKeyboardKind::FourZone => {
-                    for (idx, c) in merged.iter().take(4).enumerate() {
+                    for (idx, c) in effective.iter().take(4).enumerate() {
                         let pkt = [0x14, 0x00, (idx + 1) as u8, c.r, c.g, c.b, 0x00, 0x00];
                         self.hid.send_feature_report(&dev.path, &pkt)?;
                     }
@@ -1172,7 +1170,7 @@ impl LightingTransport for UniwillHidTransport {
                     //   buf[22..43]  = Green (21 cols)
                     //   buf[43..64]  = Red   (21 cols)
                     let mut rows = [[0u8; ITE_KEYBOARD_ROW_REPORT_LEN]; ITE_KEYBOARD_ROWS];
-                    for (idx, c) in merged
+                    for (idx, c) in effective
                         .iter()
                         .take(ITE_KEYBOARD_ROWS * ITE_KEYBOARD_COLS)
                         .enumerate()
@@ -1196,7 +1194,15 @@ impl LightingTransport for UniwillHidTransport {
                 }
             }
         })?;
-        state.cached_colors = merged;
+        match effective {
+            std::borrow::Cow::Borrowed(slice) => {
+                state.cached_colors.clear();
+                state.cached_colors.extend_from_slice(slice);
+            }
+            std::borrow::Cow::Owned(merged) => {
+                state.cached_colors = merged;
+            }
+        }
         Ok(())
     }
 

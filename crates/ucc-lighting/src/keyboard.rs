@@ -306,12 +306,15 @@ impl KeyboardBacklightController {
             ));
         }
 
-        let prev_brightness = self
-            .transport
-            .read_keyboard_brightness()
-            .ok()
-            .flatten()
-            .or_else(|| self.current_states.first().map(|s| s.brightness as u32));
+        let prev_brightness = if caps.max_red > 0 {
+            self.transport
+                .read_keyboard_brightness()
+                .ok()
+                .flatten()
+                .or_else(|| self.current_states.first().map(|s| s.brightness as u32))
+        } else {
+            None
+        };
         let buffer_guard = BufferInputGuard::acquire(Arc::clone(&self.transport))?;
 
         let max_b_u8 = caps.max_brightness.min(u8::MAX as u32) as u8;

@@ -47,12 +47,12 @@ impl WinHidDeviceRecord {
     }
 }
 
-fn frame_windows_report(
+fn validate_windows_report_len(
     report: &[u8],
     report_byte_length: usize,
     kind: &str,
     len_field: &str,
-) -> Result<Vec<u8>, LightingError> {
+) -> Result<(), LightingError> {
     if report.is_empty() {
         return Err(LightingError::InvalidConfig(format!(
             "HID {kind} report must not be empty"
@@ -71,10 +71,42 @@ fn frame_windows_report(
             report_byte_length
         )));
     }
+    Ok(())
+}
+
+fn frame_windows_report(
+    report: &[u8],
+    report_byte_length: usize,
+    kind: &str,
+    len_field: &str,
+) -> Result<Vec<u8>, LightingError> {
+    validate_windows_report_len(report, report_byte_length, kind, len_field)?;
     let mut framed = vec![0u8; report_byte_length];
     framed[0] = 0x00;
     framed[1..1 + report.len()].copy_from_slice(report);
     Ok(framed)
+}
+
+fn with_framed_windows_report<T>(
+    report: &[u8],
+    report_byte_length: usize,
+    kind: &str,
+    len_field: &str,
+    send: impl FnOnce(&[u8]) -> Result<T, LightingError>,
+) -> Result<T, LightingError> {
+    const STACK_REPORT_CAP: usize = 65;
+    validate_windows_report_len(report, report_byte_length, kind, len_field)?;
+    if report_byte_length <= STACK_REPORT_CAP {
+        let mut buf = [0u8; STACK_REPORT_CAP];
+        buf[0] = 0x00;
+        buf[1..1 + report.len()].copy_from_slice(report);
+        send(&buf[..report_byte_length])
+    } else {
+        let mut framed = vec![0u8; report_byte_length];
+        framed[0] = 0x00;
+        framed[1..1 + report.len()].copy_from_slice(report);
+        send(&framed)
+    }
 }
 
 /// Frames a HID feature report payload for Windows `HidD_SetFeature`.
@@ -315,11 +347,12 @@ impl WindowsHidTransport {
     }
 
     fn refresh_cache(&self) -> Result<Vec<WinHidDeviceRecord>, LightingError> {
-        let records = self.sys.enumerate_hid_devices()?;
+        let mut records = self.sys.enumerate_hid_devices()?;
         let mut cache = self.device_cache.lock().unwrap_or_else(|e| e.into_inner());
         cache.clear();
-        for rec in &records {
-            cache.insert(rec.path.to_ascii_lowercase(), rec.clone());
+        for rec in &mut records {
+            rec.path.make_ascii_lowercase();
+            cache.insert(rec.path.clone(), rec.clone());
         }
         Ok(records)
     }
@@ -336,14 +369,19 @@ impl WindowsHidTransport {
         path: &str,
         extract: impl Fn(&WinHidDeviceRecord) -> T,
     ) -> Result<T, LightingError> {
-        let key = path.to_ascii_lowercase();
-        if let Some(val) = self
-            .device_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&key)
-            .map(&extract)
-        {
+        if let Some(val) = {
+            let cache = self.device_cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache
+                .get(path)
+                .or_else(|| {
+                    if path.bytes().any(|b| b.is_ascii_uppercase()) {
+                        cache.get(&path.to_ascii_lowercase())
+                    } else {
+                        None
+                    }
+                })
+                .map(&extract)
+        } {
             return Ok(val);
         }
         let records = self.refresh_cache()?;
@@ -366,22 +404,36 @@ impl HidDeviceTransport for WindowsHidTransport {
 
     fn send_feature_report(&self, path: &str, report: &[u8]) -> Result<(), LightingError> {
         let feature_len = self.resolve_field(path, |r| r.feature_report_byte_length)?;
-        let framed = frame_windows_feature_report(report, feature_len)?;
-        let res = self.sys.set_feature_report(path, &framed);
-        if res.is_err() {
-            self.invalidate_cache();
-        }
-        res
+        with_framed_windows_report(
+            report,
+            feature_len,
+            "feature",
+            "FeatureReportByteLength",
+            |framed| {
+                let res = self.sys.set_feature_report(path, framed);
+                if res.is_err() {
+                    self.invalidate_cache();
+                }
+                res
+            },
+        )
     }
 
     fn send_output_report(&self, path: &str, report: &[u8]) -> Result<(), LightingError> {
         let output_len = self.resolve_field(path, |r| r.output_report_byte_length)?;
-        let framed = frame_windows_output_report(report, output_len)?;
-        let res = self.sys.set_output_report(path, &framed);
-        if res.is_err() {
-            self.invalidate_cache();
-        }
-        res
+        with_framed_windows_report(
+            report,
+            output_len,
+            "output",
+            "report byte length",
+            |framed| {
+                let res = self.sys.set_output_report(path, framed);
+                if res.is_err() {
+                    self.invalidate_cache();
+                }
+                res
+            },
+        )
     }
 
     fn get_feature_report(&self, path: &str, len: usize) -> Result<Vec<u8>, LightingError> {
@@ -429,12 +481,12 @@ impl HidDeviceTransport for WindowsHidTransport {
 #[cfg(windows)]
 mod win_hid_ffi {
     use super::{WinHidDeviceRecord, WinHidSysApi};
+    use crate::handle_cache::HandleSlotCache;
     use crate::transport::LightingError;
     use core::ffi::c_void;
-    use std::collections::BTreeMap;
+    use std::borrow::Cow;
     use std::mem::size_of;
     use std::ptr;
-    use std::sync::{Arc, Mutex};
 
     type Handle = *mut c_void;
     type HDevInfo = *mut c_void;
@@ -680,12 +732,10 @@ mod win_hid_ffi {
         }
     }
 
-    type WinHandleSlot = Arc<Mutex<Option<WinHandleGuard>>>;
-
     /// Live Windows HID system API backed by `hid.dll`, `setupapi.dll`, and `kernel32.dll`.
     #[derive(Debug, Default)]
     pub struct LiveWinHidSysApi {
-        open_handles: Mutex<BTreeMap<String, WinHandleSlot>>,
+        open_handles: HandleSlotCache<WinHandleGuard>,
     }
 
     impl LiveWinHidSysApi {
@@ -693,79 +743,21 @@ mod win_hid_ffi {
             Self::default()
         }
 
-        fn evict_open_handle_slot(&self, key: &str, slot: &WinHandleSlot) {
-            let mut map = self.open_handles.lock().unwrap_or_else(|e| e.into_inner());
-            if map.get(key).is_some_and(|cur| {
-                Arc::ptr_eq(cur, slot) && cur.try_lock().is_ok_and(|g| g.is_none())
-            }) {
-                map.remove(key);
-            }
-        }
-
         fn with_open_handle<T>(
             &self,
             path: &str,
             mut op: impl FnMut(&WinHandleGuard) -> Result<T, LightingError>,
         ) -> Result<T, LightingError> {
-            const MAX_OPEN_WIN_HANDLES: usize = 16;
-
-            let key = path.to_ascii_lowercase();
-            let slot = {
-                let mut map = self.open_handles.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(existing) = map.get(&key) {
-                    Arc::clone(existing)
-                } else {
-                    if map.len() >= MAX_OPEN_WIN_HANDLES {
-                        let empty_keys: Vec<String> = map
-                            .iter()
-                            .filter(|(_, v)| {
-                                Arc::strong_count(v) == 1 && v.try_lock().is_ok_and(|g| g.is_none())
-                            })
-                            .map(|(k, _)| k.clone())
-                            .collect();
-                        for k in empty_keys {
-                            map.remove(&k);
-                        }
-                        if map.len() >= MAX_OPEN_WIN_HANDLES {
-                            if let Some(evict_key) = map
-                                .iter()
-                                .find(|(_, v)| Arc::strong_count(v) == 1)
-                                .or_else(|| map.iter().next())
-                                .map(|(k, _)| k.clone())
-                            {
-                                map.remove(&evict_key);
-                            }
-                        }
-                    }
-                    let entry = Arc::new(Mutex::new(None));
-                    map.insert(key.clone(), Arc::clone(&entry));
-                    entry
-                }
+            let key: Cow<'_, str> = if path.bytes().any(|b| b.is_ascii_uppercase()) {
+                Cow::Owned(path.to_ascii_lowercase())
+            } else {
+                Cow::Borrowed(path)
             };
-
-            let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.is_none() {
-                match WinHandleGuard::open(path, GENERIC_READ | GENERIC_WRITE) {
-                    Ok(handle) => *guard = Some(handle),
-                    Err(err) => {
-                        drop(guard);
-                        self.evict_open_handle_slot(&key, &slot);
-                        return Err(err);
-                    }
-                }
-            }
-            let Some(handle) = guard.as_ref() else {
-                drop(guard);
-                self.evict_open_handle_slot(&key, &slot);
-                return Err(LightingError::Unavailable);
-            };
-            let res = op(handle);
-            if res.is_err() {
-                *guard = None;
-                drop(guard);
-                self.evict_open_handle_slot(&key, &slot);
-            }
-            res
+            self.open_handles.with_handle(
+                &key,
+                || WinHandleGuard::open(path, GENERIC_READ | GENERIC_WRITE),
+                |handle| op(handle),
+            )
         }
 
         fn read_interface_path(
@@ -826,7 +818,9 @@ mod win_hid_ffi {
             if wide.is_empty() {
                 None
             } else {
-                Some(String::from_utf16_lossy(&wide))
+                let mut path = String::from_utf16_lossy(&wide);
+                path.make_ascii_lowercase();
+                Some(path)
             }
         }
 
@@ -866,10 +860,7 @@ mod win_hid_ffi {
 
     impl WinHidSysApi for LiveWinHidSysApi {
         fn enumerate_hid_devices(&self) -> Result<Vec<WinHidDeviceRecord>, LightingError> {
-            self.open_handles
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clear();
+            self.open_handles.clear();
             let mut hid_guid = HidGuid::default();
             unsafe {
                 HidD_GetHidGuid(&mut hid_guid);

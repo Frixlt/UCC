@@ -479,6 +479,7 @@ impl WinRtGattBridge for MockWinRtGattBridge {
 pub struct WinRtCoolerTransport {
     bridge: Arc<dyn WinRtGattBridge>,
     active_session: Mutex<Option<WinRtGattHandles>>,
+    connect_lock: Mutex<()>,
 }
 
 impl WinRtCoolerTransport {
@@ -486,6 +487,7 @@ impl WinRtCoolerTransport {
         Self {
             bridge,
             active_session: Mutex::new(None),
+            connect_lock: Mutex::new(()),
         }
     }
 
@@ -506,11 +508,13 @@ impl WinRtCoolerTransport {
         &self,
         bluetooth_address: u64,
     ) -> Result<WinRtGattHandles, WinRtBleError> {
-        let mut session = self
+        let _connect_guard = self.connect_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = self
             .active_session
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(prev) = session.take() {
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(prev) = prev {
             let _ = self.bridge.disconnect(prev.bluetooth_address);
         }
         self.bridge.connect(bluetooth_address)?;
@@ -526,7 +530,10 @@ impl WinRtCoolerTransport {
                 return Err(err);
             }
         };
-        *session = Some(handles);
+        *self
+            .active_session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(handles);
         Ok(handles)
     }
 
@@ -554,11 +561,12 @@ impl WinRtCoolerTransport {
 
     /// Disconnects the currently active GATT session, if any.
     pub fn disconnect(&self) -> Result<(), WinRtBleError> {
-        let mut session = self
+        let handles = self
             .active_session
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(handles) = session.take() {
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(handles) = handles {
             self.bridge.disconnect(handles.bluetooth_address)?;
         }
         Ok(())
@@ -577,11 +585,11 @@ impl WinRtCoolerTransport {
     /// Rejects malformed frames and enforces hard invariant #4 (forbidding pump code `1` / `V12`).
     pub fn write_uart(&self, packet: [u8; 8]) -> Result<(), CoolerError> {
         validate_cooler_tx_packet(&packet)?;
-        let session = self
+        let handles = (*self
             .active_session
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let handles = (*session).ok_or(CoolerError::NotConnected)?;
+            .unwrap_or_else(|e| e.into_inner()))
+        .ok_or(CoolerError::NotConnected)?;
         self.bridge
             .write_characteristic(handles.bluetooth_address, handles.tx_char_handle, &packet)
             .map_err(CoolerError::from)

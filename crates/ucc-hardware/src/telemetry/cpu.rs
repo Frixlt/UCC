@@ -138,11 +138,22 @@ pub struct CpuTelemetrySnapshot {
     pub collected_at: Instant,
 }
 
+const SENSOR_RETRY_INTERVAL: u32 = 20;
+
+#[derive(Debug, Clone)]
+enum TempSensorCache {
+    Unprobed,
+    Found(PathBuf),
+    Absent { misses: u32 },
+}
+
 /// Discovers and samples CPU package temperature, scaling frequencies, and package RAPL power.
 pub struct CpuTelemetryReader {
     sys_root: PathBuf,
     rapl: Option<RaplEnergyCounter>,
-    temp_input_path: Mutex<Option<PathBuf>>,
+    rapl_absent_misses: Option<u32>,
+    temp_input_path: Mutex<TempSensorCache>,
+    freq_paths_cache: Mutex<Option<(String, Vec<PathBuf>)>>,
 }
 
 impl CpuTelemetryReader {
@@ -150,7 +161,9 @@ impl CpuTelemetryReader {
         Self {
             sys_root: sys_root.as_ref().to_path_buf(),
             rapl: None,
-            temp_input_path: Mutex::new(None),
+            rapl_absent_misses: None,
+            temp_input_path: Mutex::new(TempSensorCache::Unprobed),
+            freq_paths_cache: Mutex::new(None),
         }
     }
 
@@ -162,8 +175,16 @@ impl CpuTelemetryReader {
         if self.rapl.is_some() {
             return;
         }
+        if let Some(ref mut misses) = self.rapl_absent_misses {
+            *misses = misses.saturating_add(1);
+            if *misses < SENSOR_RETRY_INTERVAL {
+                return;
+            }
+            self.rapl_absent_misses = None;
+        }
         let powercap = self.path("sys/class/powercap");
         let Ok(mut entries) = sysfs.read_dir(&powercap) else {
+            self.rapl_absent_misses = Some(0);
             return;
         };
         entries.sort();
@@ -177,10 +198,12 @@ impl CpuTelemetryReader {
             if let Ok(name) = sysfs.read(&entry.join("name")) {
                 if name.trim().starts_with("package-") {
                     self.rapl = Some(RaplEnergyCounter::new(entry));
+                    self.rapl_absent_misses = None;
                     return;
                 }
             }
         }
+        self.rapl_absent_misses = Some(0);
     }
 
     /// Reads average online core frequency in MHz across `cpufreq/scaling_cur_freq` (kHz -> MHz).
@@ -190,20 +213,36 @@ impl CpuTelemetryReader {
         let mut count: u64 = 0;
 
         if let Ok(online_raw) = sysfs.read(&cpu_dir.join("online")) {
-            let cpus = parse_cpu_range_list(&online_raw);
-            if !cpus.is_empty() {
-                for cpu_id in cpus {
-                    let freq_path = cpu_dir.join(format!("cpu{cpu_id}/cpufreq/scaling_cur_freq"));
-                    if let Ok(khz_str) = sysfs.read(&freq_path) {
-                        if let Ok(khz) = khz_str.trim().parse::<u64>() {
-                            if khz > 0 {
-                                sum_khz = sum_khz.saturating_add(khz);
-                                count += 1;
+            let mut guard = self
+                .freq_paths_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let needs_rebuild = match guard.as_ref() {
+                Some((cached_raw, _)) => cached_raw != &online_raw,
+                None => true,
+            };
+            if needs_rebuild {
+                let cpus = parse_cpu_range_list(&online_raw);
+                let built: Vec<PathBuf> = cpus
+                    .into_iter()
+                    .map(|cpu_id| cpu_dir.join(format!("cpu{cpu_id}/cpufreq/scaling_cur_freq")))
+                    .collect();
+                *guard = Some((online_raw, built));
+            }
+            if let Some((_, ref paths)) = *guard {
+                if !paths.is_empty() {
+                    for freq_path in paths {
+                        if let Ok(khz_str) = sysfs.read(freq_path) {
+                            if let Ok(khz) = khz_str.trim().parse::<u64>() {
+                                if khz > 0 {
+                                    sum_khz = sum_khz.saturating_add(khz);
+                                    count += 1;
+                                }
                             }
                         }
                     }
+                    return sum_khz.checked_div(count).map(|avg| (avg / 1000) as u32);
                 }
-                return sum_khz.checked_div(count).map(|avg| (avg / 1000) as u32);
             }
         }
 
@@ -241,12 +280,30 @@ impl CpuTelemetryReader {
 
     /// Reads CPU package temperature in Celsius from `coretemp`, `k10temp`, or `zenpower` hwmon nodes.
     pub fn read_package_temp_c(&self, sysfs: &dyn Sysfs) -> Option<f64> {
-        let cached = self
-            .temp_input_path
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if let Some(ref path) = cached {
+        let cached_path = {
+            let mut guard = self
+                .temp_input_path
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut reset_to_unprobed = false;
+            let found = match &mut *guard {
+                TempSensorCache::Found(path) => Some(path.clone()),
+                TempSensorCache::Absent { misses } => {
+                    *misses = misses.saturating_add(1);
+                    if *misses < SENSOR_RETRY_INTERVAL {
+                        return None;
+                    }
+                    reset_to_unprobed = true;
+                    None
+                }
+                TempSensorCache::Unprobed => None,
+            };
+            if reset_to_unprobed {
+                *guard = TempSensorCache::Unprobed;
+            }
+            found
+        };
+        if let Some(ref path) = cached_path {
             if let Ok(milli_c) = sysfs.read(path) {
                 if let Ok(val) = milli_c.trim().parse::<i64>() {
                     if val >= 0 {
@@ -257,11 +314,15 @@ impl CpuTelemetryReader {
             *self
                 .temp_input_path
                 .lock()
-                .unwrap_or_else(|e| e.into_inner()) = None;
+                .unwrap_or_else(|e| e.into_inner()) = TempSensorCache::Unprobed;
         }
 
         let hwmon_root = self.path("sys/class/hwmon");
         let Ok(mut entries) = sysfs.read_dir(&hwmon_root) else {
+            *self
+                .temp_input_path
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = TempSensorCache::Absent { misses: 0 };
             return None;
         };
         entries.sort();
@@ -281,12 +342,16 @@ impl CpuTelemetryReader {
                         *self
                             .temp_input_path
                             .lock()
-                            .unwrap_or_else(|e| e.into_inner()) = Some(temp_path);
+                            .unwrap_or_else(|e| e.into_inner()) = TempSensorCache::Found(temp_path);
                         return Some(val as f64 / 1000.0);
                     }
                 }
             }
         }
+        *self
+            .temp_input_path
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = TempSensorCache::Absent { misses: 0 };
         None
     }
 
@@ -308,6 +373,7 @@ impl CpuTelemetryReader {
         };
         if clear_rapl {
             self.rapl = None;
+            self.rapl_absent_misses = None;
         }
 
         CpuTelemetrySnapshot {

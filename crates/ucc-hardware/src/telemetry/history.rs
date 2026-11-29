@@ -126,7 +126,7 @@ impl Serialize for SeriesSlice<'_> {
         let len = self.buf.len().saturating_sub(self.start);
         let mut seq = serializer.serialize_seq(Some(len))?;
         for pt in self.buf.iter().skip(self.start) {
-            seq.serialize_element(&[pt.timestamp_ms as f64, pt.value])?;
+            seq.serialize_element(&(pt.timestamp_ms, pt.value))?;
         }
         seq.end()
     }

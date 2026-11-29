@@ -204,7 +204,10 @@ fn windows_wmi_backend_reads_and_writes_ec_within_bounds() {
     ));
 
     backend.set_mode_enable(true).unwrap();
-    assert_eq!(transport.get_reg(ec_reg::FAN_MANUAL_MODE), Some(0x80));
+    assert_eq!(
+        transport.get_reg(ec_reg::AP_OEM),
+        Some(ec_reg::AP_OEM_ENABLE_MANUAL_CTRL_BIT)
+    );
     backend.set_mode(2).unwrap();
     assert_eq!(transport.get_reg(ec_reg::PERF_MODE), Some(2));
     assert!(matches!(

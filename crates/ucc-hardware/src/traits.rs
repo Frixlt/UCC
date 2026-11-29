@@ -334,6 +334,17 @@ fn production_sysfs_root() -> &'static crate::sysfs::SysfsRoot {
     PRODUCTION_ROOT.get_or_init(crate::sysfs::SysfsRoot::production)
 }
 
+#[cfg(any(test, debug_assertions))]
+fn temp_sysfs_root() -> &'static (PathBuf, PathBuf, crate::sysfs::SysfsRoot) {
+    static TEMP_ROOT: OnceLock<(PathBuf, PathBuf, crate::sysfs::SysfsRoot)> = OnceLock::new();
+    TEMP_ROOT.get_or_init(|| {
+        let temp_dir = std::env::temp_dir();
+        let canon_temp = std::fs::canonicalize(&temp_dir).unwrap_or_else(|_| temp_dir.clone());
+        let root = crate::sysfs::SysfsRoot::custom(&canon_temp);
+        (temp_dir, canon_temp, root)
+    })
+}
+
 fn with_sysfs_root<T>(
     path: &Path,
     f: impl FnOnce(&crate::sysfs::SysfsRoot, &Path) -> Result<T, std::io::Error>,
@@ -343,16 +354,14 @@ fn with_sysfs_root<T>(
     }
     #[cfg(any(test, debug_assertions))]
     {
-        let temp_dir = std::env::temp_dir();
-        let canon_temp = std::fs::canonicalize(&temp_dir).unwrap_or_else(|_| temp_dir.clone());
+        let (temp_dir, canon_temp, root) = temp_sysfs_root();
         let rel = path
-            .strip_prefix(&canon_temp)
+            .strip_prefix(canon_temp)
             .ok()
-            .or_else(|| path.strip_prefix(&temp_dir).ok())
+            .or_else(|| path.strip_prefix(temp_dir).ok())
             .filter(|rel| !rel.as_os_str().is_empty());
         if let Some(rel) = rel {
-            let root = crate::sysfs::SysfsRoot::custom(canon_temp);
-            return f(&root, rel);
+            return f(root, rel);
         }
     }
     Err(std::io::Error::new(

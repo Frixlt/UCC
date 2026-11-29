@@ -27,6 +27,10 @@ const BLUEZ_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(feature = "bluez")]
 const GATT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 #[cfg(feature = "bluez")]
+const GATT_POLL_MAX_INTERVAL: Duration = Duration::from_millis(250);
+#[cfg(feature = "bluez")]
+const RX_RESOLVE_GRACE_WINDOW: Duration = Duration::from_millis(250);
+#[cfg(feature = "bluez")]
 const BLUEZ_GATT_TIMEOUT: Duration = Duration::from_secs(3);
 #[cfg(feature = "bluez")]
 const STOP_NOTIFY_TIMEOUT: Duration = Duration::from_millis(500);
@@ -196,15 +200,33 @@ impl BluezCoolerClient {
         chars
     }
 
+    fn extract_adapter_paths(objects: &ManagedObjectsMap) -> Vec<String> {
+        objects
+            .iter()
+            .filter(|(_, ifaces)| ifaces.contains_key("org.bluez.Adapter1"))
+            .map(|(path, _)| path.as_str().to_string())
+            .collect()
+    }
+
     async fn resolve_gatt_for_device(
         &self,
         device_path: &str,
-    ) -> Result<(Option<String>, Option<String>), CoolerError> {
+    ) -> Result<(Option<String>, Option<String>, bool), CoolerError> {
         let objects = self.get_managed_objects().await?;
         let mut tx = None;
         let mut rx = None;
+        let mut services_resolved = false;
         for (path, ifaces) in &objects {
             let cp = path.as_str();
+            if cp == device_path {
+                if let Some(dev_props) = ifaces.get("org.bluez.Device1") {
+                    services_resolved = dev_props
+                        .get("ServicesResolved")
+                        .and_then(|v| v.downcast_ref::<bool>().ok())
+                        .unwrap_or(false);
+                }
+                continue;
+            }
             if !cp
                 .strip_prefix(device_path)
                 .is_some_and(|rest| rest.starts_with('/'))
@@ -229,18 +251,14 @@ impl BluezCoolerClient {
                 break;
             }
         }
-        Ok((tx, rx))
+        Ok((tx, rx, services_resolved))
     }
 
-    /// Enumerates BlueZ managed objects and returns discovered LCT water coolers.
-    ///
-    /// Handles missing/late adapters gracefully (returning an empty list rather than crashing).
-    pub async fn discover_coolers(&self) -> Result<Vec<DiscoveredCooler>, CoolerError> {
-        let objects = self.get_managed_objects().await?;
-        let chars_by_prefix = Self::extract_gatt_chars(&objects);
+    fn parse_coolers_from_objects(objects: &ManagedObjectsMap) -> Vec<DiscoveredCooler> {
+        let chars_by_prefix = Self::extract_gatt_chars(objects);
 
         let mut coolers = Vec::new();
-        for (path, ifaces) in &objects {
+        for (path, ifaces) in objects {
             let Some(dev_props) = ifaces.get("org.bluez.Device1") else {
                 continue;
             };
@@ -295,7 +313,24 @@ impl BluezCoolerClient {
         }
 
         coolers.sort_by(|a, b| a.device_path.cmp(&b.device_path));
-        Ok(coolers)
+        coolers
+    }
+
+    async fn discover_coolers_and_adapters(
+        &self,
+    ) -> Result<(Vec<DiscoveredCooler>, Vec<String>), CoolerError> {
+        let objects = self.get_managed_objects().await?;
+        let coolers = Self::parse_coolers_from_objects(&objects);
+        let adapters = Self::extract_adapter_paths(&objects);
+        Ok((coolers, adapters))
+    }
+
+    /// Enumerates BlueZ managed objects and returns discovered LCT water coolers.
+    ///
+    /// Handles missing/late adapters gracefully (returning an empty list rather than crashing).
+    pub async fn discover_coolers(&self) -> Result<Vec<DiscoveredCooler>, CoolerError> {
+        let objects = self.get_managed_objects().await?;
+        Ok(Self::parse_coolers_from_objects(&objects))
     }
 
     /// Connects `org.bluez.Device1` FIRST, then resolves Nordic UART TX/RX GATT characteristics
@@ -344,28 +379,56 @@ impl BluezCoolerClient {
 
         let deadline = tokio::time::Instant::now() + gatt_timeout;
         let (mut tx_opt, mut rx_opt) = (cooler.tx_char_path.clone(), cooler.rx_char_path.clone());
+        let mut poll_interval = GATT_POLL_INTERVAL;
+        let mut rx_grace_deadline: Option<tokio::time::Instant> = tx_opt
+            .as_ref()
+            .map(|_| (tokio::time::Instant::now() + RX_RESOLVE_GRACE_WINDOW).min(deadline));
         while tx_opt.is_none() || rx_opt.is_none() {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let effective_deadline = if tx_opt.is_some() {
+                rx_grace_deadline.unwrap_or(deadline).min(deadline)
+            } else {
+                deadline
+            };
+            let remaining =
+                effective_deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 break;
             }
             match tokio::time::timeout(remaining, self.resolve_gatt_for_device(&cooler.device_path))
                 .await
             {
-                Ok(Ok((tx, rx))) => {
+                Ok(Ok((tx, rx, services_resolved))) => {
                     tx_opt = tx_opt.or(tx);
                     rx_opt = rx_opt.or(rx);
                     if tx_opt.is_some() && rx_opt.is_some() {
                         break;
                     }
+                    if tx_opt.is_some() {
+                        if services_resolved {
+                            break;
+                        }
+                        if rx_grace_deadline.is_none() {
+                            rx_grace_deadline = Some(
+                                (tokio::time::Instant::now() + RX_RESOLVE_GRACE_WINDOW)
+                                    .min(deadline),
+                            );
+                        }
+                    }
                 }
                 _ => break,
             }
-            let remaining_sleep = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let effective_deadline = if tx_opt.is_some() {
+                rx_grace_deadline.unwrap_or(deadline).min(deadline)
+            } else {
+                deadline
+            };
+            let remaining_sleep =
+                effective_deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining_sleep.is_zero() {
                 break;
             }
-            tokio::time::sleep(GATT_POLL_INTERVAL.min(remaining_sleep)).await;
+            tokio::time::sleep(poll_interval.min(remaining_sleep)).await;
+            poll_interval = poll_interval.saturating_mul(2).min(GATT_POLL_MAX_INTERVAL);
         }
 
         let Some(tx_path) = tx_opt else {
@@ -450,14 +513,9 @@ impl BluezCoolerClient {
         })
     }
 
-    /// Starts BlueZ LE/adapter discovery on any available `org.bluez.Adapter1` objects (`ISSUE-36`).
-    pub async fn start_discovery(&self) -> Result<(), CoolerError> {
-        let objects = self.get_managed_objects().await?;
-        let mut started_any = false;
-        for (path, ifaces) in &objects {
-            if !ifaces.contains_key("org.bluez.Adapter1") {
-                continue;
-            }
+    async fn start_discovery_on_adapters(&self, adapter_paths: &[String]) -> Vec<String> {
+        let mut started = Vec::new();
+        for path in adapter_paths {
             match tokio::time::timeout(
                 BLUEZ_GATT_TIMEOUT,
                 self.conn.call_method(
@@ -470,29 +528,34 @@ impl BluezCoolerClient {
             )
             .await
             {
-                Ok(Ok(_)) => started_any = true,
+                Ok(Ok(_)) => started.push(path.clone()),
                 Ok(Err(err)) if err.to_string().contains("InProgress") => {
-                    started_any = true;
+                    started.push(path.clone());
                 }
                 _ => {}
             }
         }
-        if started_any {
-            Ok(())
-        } else {
+        started
+    }
+
+    async fn start_discovery_adapters(&self) -> Result<Vec<String>, CoolerError> {
+        let objects = self.get_managed_objects().await?;
+        let adapter_paths = Self::extract_adapter_paths(&objects);
+        let started = self.start_discovery_on_adapters(&adapter_paths).await;
+        if started.is_empty() {
             Err(CoolerError::NotConnected)
+        } else {
+            Ok(started)
         }
     }
 
-    /// Best-effort stops BlueZ LE/adapter discovery on all `org.bluez.Adapter1` objects.
-    pub async fn stop_discovery(&self) {
-        let Ok(objects) = self.get_managed_objects().await else {
-            return;
-        };
-        for (path, ifaces) in &objects {
-            if !ifaces.contains_key("org.bluez.Adapter1") {
-                continue;
-            }
+    /// Starts BlueZ LE/adapter discovery on any available `org.bluez.Adapter1` objects (`ISSUE-36`).
+    pub async fn start_discovery(&self) -> Result<(), CoolerError> {
+        self.start_discovery_adapters().await.map(|_| ())
+    }
+
+    async fn stop_discovery_on_adapters(&self, adapter_paths: &[String]) {
+        for path in adapter_paths {
             let _ = tokio::time::timeout(
                 BLUEZ_GATT_TIMEOUT,
                 self.conn.call_method(
@@ -507,12 +570,21 @@ impl BluezCoolerClient {
         }
     }
 
-    async fn purge_device_cache(&self, device_path: &str) -> bool {
+    /// Best-effort stops BlueZ LE/adapter discovery on all `org.bluez.Adapter1` objects.
+    pub async fn stop_discovery(&self) {
+        let Ok(objects) = self.get_managed_objects().await else {
+            return;
+        };
+        let adapter_paths = Self::extract_adapter_paths(&objects);
+        self.stop_discovery_on_adapters(&adapter_paths).await;
+    }
+
+    async fn purge_device_cache(&self, device_path: &str, adapter_paths: &[String]) -> Vec<String> {
         let Some((adapter_path, _)) = device_path.rsplit_once('/') else {
-            return false;
+            return Vec::new();
         };
         if adapter_path.is_empty() {
-            return false;
+            return Vec::new();
         }
         if let Ok(dev_obj) = OwnedObjectPath::try_from(device_path) {
             let _ = tokio::time::timeout(
@@ -527,7 +599,11 @@ impl BluezCoolerClient {
             )
             .await;
         }
-        self.start_discovery().await.is_ok()
+        if adapter_paths.is_empty() {
+            self.start_discovery_adapters().await.unwrap_or_default()
+        } else {
+            self.start_discovery_on_adapters(adapter_paths).await
+        }
     }
 
     /// Discovers coolers and retries with capped exponential backoff until a trusted match connects.
@@ -543,18 +619,33 @@ impl BluezCoolerClient {
     ) -> Result<(DiscoveredCooler, BluezGattSession), CoolerError> {
         struct DiscoveryGuard {
             client: BluezCoolerClient,
-            active: bool,
+            adapters: Vec<String>,
+        }
+
+        impl DiscoveryGuard {
+            fn record_adapters(&mut self, paths: Vec<String>) {
+                for path in paths {
+                    if !self.adapters.contains(&path) {
+                        self.adapters.push(path);
+                    }
+                }
+            }
+
+            fn is_active(&self) -> bool {
+                !self.adapters.is_empty()
+            }
         }
 
         impl Drop for DiscoveryGuard {
             fn drop(&mut self) {
-                if !self.active {
+                if self.adapters.is_empty() {
                     return;
                 }
+                let adapters = std::mem::take(&mut self.adapters);
                 if let Ok(handle) = tokio::runtime::Handle::try_current() {
                     let client = self.client.clone();
                     handle.spawn(async move {
-                        client.stop_discovery().await;
+                        client.stop_discovery_on_adapters(&adapters).await;
                     });
                 }
             }
@@ -564,13 +655,15 @@ impl BluezCoolerClient {
         let mut consecutive_failures = 0u32;
         let mut discovery_guard = DiscoveryGuard {
             client: self.clone(),
-            active: false,
+            adapters: Vec::new(),
         };
         let mut result = Err(CoolerError::NotConnected);
 
         for attempt in 0..attempts {
             let mut matched = false;
-            if let Ok(coolers) = self.discover_coolers().await {
+            let mut adapters = Vec::new();
+            if let Ok((coolers, discovered_adapters)) = self.discover_coolers_and_adapters().await {
+                adapters = discovered_adapters;
                 if let Some(chosen) = select_cooler(&coolers, saved).cloned() {
                     matched = true;
                     match self.connect_cooler(&chosen).await {
@@ -583,20 +676,23 @@ impl BluezCoolerClient {
                             if consecutive_failures >= GATT_CACHE_PURGE_FAILURE_THRESHOLD
                                 && attempt + 1 < attempts
                             {
-                                discovery_guard.active |=
-                                    self.purge_device_cache(&chosen.device_path).await;
+                                let started = self
+                                    .purge_device_cache(&chosen.device_path, &adapters)
+                                    .await;
+                                discovery_guard.record_adapters(started);
                                 consecutive_failures = 0;
                             }
                         }
                     }
                 }
             }
-            if !matched
-                && !discovery_guard.active
-                && attempt + 1 < attempts
-                && self.start_discovery().await.is_ok()
-            {
-                discovery_guard.active = true;
+            if !matched && !discovery_guard.is_active() && attempt + 1 < attempts {
+                let started = if adapters.is_empty() {
+                    self.start_discovery_adapters().await.unwrap_or_default()
+                } else {
+                    self.start_discovery_on_adapters(&adapters).await
+                };
+                discovery_guard.record_adapters(started);
             }
             if attempt + 1 < attempts {
                 let shift = (attempt as u32).min(5);
@@ -607,9 +703,9 @@ impl BluezCoolerClient {
             }
         }
 
-        if discovery_guard.active {
-            self.stop_discovery().await;
-            discovery_guard.active = false;
+        if discovery_guard.is_active() {
+            let adapters = std::mem::take(&mut discovery_guard.adapters);
+            self.stop_discovery_on_adapters(&adapters).await;
         }
         result
     }
@@ -652,43 +748,33 @@ impl BluezGattSession {
         Ok(())
     }
 
-    /// Flushes ready commands from [`CoolerController`] over this BlueZ session while preserving
-    /// the 80ms gap (measured after each BLE write completes) and keeping any failed packet queued
-    /// for retry (`W1-05`).
+    /// Flushes the next ready command from [`CoolerController`] over this BlueZ session while
+    /// preserving the 80ms gap (measured after the BLE write completes) and keeping any failed
+    /// packet queued for retry (`W1-05`).
     pub async fn flush_controller(
         &self,
         controller: &mut CoolerController,
         now: Instant,
     ) -> Result<usize, CoolerError> {
-        let mut check_now = now;
-        let Some(mut queued) = controller.peek_ready_at(check_now) else {
+        let Some(queued) = controller.peek_ready_at(now) else {
             return Ok(0);
         };
-        if !self.is_connected().await {
+        if self.disconnected.load(Ordering::Acquire) {
             return Err(CoolerError::NotConnected);
         }
-        let mut sent = 0usize;
-        loop {
-            let pkt = queued.command.encode()?;
-            match self.write_packet(pkt).await {
-                Ok(()) => {
-                    let completed_at = Instant::now().max(check_now);
-                    controller.commit_sent_command_at(queued, completed_at);
-                    check_now = completed_at;
-                    sent += 1;
-                }
-                Err(err) => {
-                    let failed_at = Instant::now().max(check_now);
-                    controller.record_write_attempt_at(failed_at);
-                    return Err(err);
-                }
+        let pkt = queued.command.encode()?;
+        match self.write_packet(pkt).await {
+            Ok(()) => {
+                let completed_at = Instant::now().max(now);
+                controller.commit_sent_command_at(queued, completed_at);
+                Ok(1)
             }
-            match controller.peek_ready_at(check_now) {
-                Some(next) => queued = next,
-                None => break,
+            Err(err) => {
+                let failed_at = Instant::now().max(now);
+                controller.record_write_attempt_at(failed_at);
+                Err(err)
             }
         }
-        Ok(sent)
     }
 
     pub async fn disconnect(&self) -> Result<(), CoolerError> {
