@@ -780,7 +780,7 @@ QDBusPendingCallWatcher *UccdClient::callBoolAsync(
         cb( true, QString() );
         return;
       }
-      const QVariant &front = reply.arguments().front();
+      const QVariant front = reply.arguments().front();
       if ( front.metaType().id() != QMetaType::Bool )
       {
         cb( false, QStringLiteral( "Unexpected non-boolean reply for %1" ).arg( method ) );

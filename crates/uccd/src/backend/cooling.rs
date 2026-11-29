@@ -889,7 +889,7 @@ impl LiveUccdBackend {
     ) {
         let temp_c = self.current_wc_control_temp_c();
         let fan_profile = self.effective_fan_profile_for_ucc_profile(profile);
-        let _ = cooler.apply_profile_temperature(&fan_profile, temp_c);
+        let _ = cooler.apply_profile_temperature_force(&fan_profile, temp_c, true);
         self.apply_lid_blank_to_wc_if_closed_locked(cooler);
         cooler.force_reapply_active_targets();
     }
@@ -1411,6 +1411,9 @@ impl LiveUccdBackend {
                 .clear_temporary_curves();
             let resolved = self.fan_profile_from_ucc_profile(&updated);
             self.lock_mutex(&self.fan_controller).set_profile(resolved);
+            if self.water_cooler_enabled.load(Ordering::SeqCst) {
+                self.replay_active_cooler_profile();
+            }
             self.emit_profile_changed(&updated);
             let _ = self.tick_fans_once();
         }
