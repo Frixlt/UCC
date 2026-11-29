@@ -1815,8 +1815,9 @@ pub fn write_offline_import_bundle(
                             format!("Output directory already exists: {}", output_dir.display()),
                         )));
                     }
-                    nix::fcntl::renameat(Some(fd), staging_name, Some(fd), target_name)
-                        .map_err(|e| ConfigError::Io(std::io::Error::from_raw_os_error(e as i32)))?;
+                    nix::fcntl::renameat(Some(fd), staging_name, Some(fd), target_name).map_err(
+                        |e| ConfigError::Io(std::io::Error::from_raw_os_error(e as i32)),
+                    )?;
                 }
                 Err(e) => {
                     return Err(ConfigError::Io(std::io::Error::from_raw_os_error(e as i32)));
