@@ -796,53 +796,6 @@ impl LiveUccdBackend {
         {
             return ApplyOutcome::Failed;
         }
-        if undo.wrote_odm && latest.profile.odm_profile_name.is_none() {
-            if let Some(code) = latest.hw_odm.or(undo.hw_odm_prev) {
-                self.odm_write_seq.fetch_add(1, Ordering::SeqCst);
-                let res = self.platform.set_perf_profile(code);
-                self.odm_write_seq.fetch_add(1, Ordering::SeqCst);
-                if res.is_err() {
-                    repair_ok = false;
-                } else if let Ok(actual) = self.platform.read_perf_profile() {
-                    if actual != code {
-                        repair_ok = false;
-                    }
-                }
-            } else {
-                repair_ok = false;
-            }
-        }
-        let undo_tdp_count = if undo.wrote_odm {
-            undo.prev_tdps.len()
-        } else {
-            undo.tdps_written.min(undo.prev_tdps.len())
-        };
-        if self.platform.is_available() && self.capabilities.tdp_channels > 0 {
-            for idx in 0..undo_tdp_count {
-                if self.shutting_down.load(Ordering::SeqCst)
-                    || self.shutdown_wait_expired.load(Ordering::SeqCst)
-                {
-                    return ApplyOutcome::Failed;
-                }
-                if idx >= latest.profile.odm_power_limits.len() {
-                    let expected = latest
-                        .hw_tdps
-                        .get(idx)
-                        .copied()
-                        .flatten()
-                        .or_else(|| undo.prev_tdps.get(idx).copied().flatten());
-                    match expected {
-                        Some(w) => {
-                            if !self.write_tdp_verified(idx, w) {
-                                repair_ok = false;
-                            }
-                        }
-                        None => repair_ok = false,
-                    }
-                }
-            }
-        }
-
         if self.apply_cpu_settings(&latest.profile).is_err() {
             repair_ok = false;
         }
@@ -852,6 +805,9 @@ impl LiveUccdBackend {
             return ApplyOutcome::Failed;
         }
 
+        // Reconcile ODM profile BEFORE restoring/applying TDP channels, because EC
+        // `set_perf_profile()` resets TDP channels to ODM firmware defaults.
+        let mut wrote_odm_here = false;
         if let Some(ref odm_name) = latest.profile.odm_profile_name {
             if self.platform.is_available() && self.capabilities.perf_profiles_available > 0 {
                 if let Some(code) = self.resolve_odm_profile_code(odm_name) {
@@ -860,14 +816,35 @@ impl LiveUccdBackend {
                     self.odm_write_seq.fetch_add(1, Ordering::SeqCst);
                     if res.is_err() {
                         repair_ok = false;
-                    } else if let Ok(actual) = self.platform.read_perf_profile() {
-                        if actual != code {
-                            repair_ok = false;
+                    } else {
+                        wrote_odm_here = true;
+                        if let Ok(actual) = self.platform.read_perf_profile() {
+                            if actual != code {
+                                repair_ok = false;
+                            }
                         }
                     }
                 } else {
                     repair_ok = false;
                 }
+            }
+        } else if undo.wrote_odm {
+            if let Some(code) = latest.hw_odm.or(undo.hw_odm_prev) {
+                self.odm_write_seq.fetch_add(1, Ordering::SeqCst);
+                let res = self.platform.set_perf_profile(code);
+                self.odm_write_seq.fetch_add(1, Ordering::SeqCst);
+                if res.is_err() {
+                    repair_ok = false;
+                } else {
+                    wrote_odm_here = true;
+                    if let Ok(actual) = self.platform.read_perf_profile() {
+                        if actual != code {
+                            repair_ok = false;
+                        }
+                    }
+                }
+            } else {
+                repair_ok = false;
             }
         }
         if self.shutting_down.load(Ordering::SeqCst)
@@ -876,10 +853,12 @@ impl LiveUccdBackend {
             return ApplyOutcome::Failed;
         }
 
-        if !latest.profile.odm_power_limits.is_empty()
-            && self.platform.is_available()
-            && self.capabilities.tdp_channels > 0
-        {
+        let undo_tdp_count = if undo.wrote_odm {
+            undo.prev_tdps.len()
+        } else {
+            undo.tdps_written.min(undo.prev_tdps.len())
+        };
+        if self.platform.is_available() && self.capabilities.tdp_channels > 0 {
             for (idx, &watts) in latest.profile.odm_power_limits.iter().enumerate() {
                 if self.shutting_down.load(Ordering::SeqCst)
                     || self.shutdown_wait_expired.load(Ordering::SeqCst)
@@ -892,6 +871,34 @@ impl LiveUccdBackend {
                 };
                 if !self.write_tdp_verified(idx, w_i32) {
                     repair_ok = false;
+                }
+            }
+
+            let unmanaged_tdp_count = if wrote_odm_here {
+                self.capabilities.tdp_channels.max(undo_tdp_count)
+            } else {
+                undo_tdp_count
+            };
+            for idx in latest.profile.odm_power_limits.len()..unmanaged_tdp_count {
+                if self.shutting_down.load(Ordering::SeqCst)
+                    || self.shutdown_wait_expired.load(Ordering::SeqCst)
+                {
+                    return ApplyOutcome::Failed;
+                }
+                let expected = latest
+                    .hw_tdps
+                    .get(idx)
+                    .copied()
+                    .flatten()
+                    .or_else(|| undo.prev_tdps.get(idx).copied().flatten());
+                match expected {
+                    Some(w) => {
+                        if !self.write_tdp_verified(idx, w) {
+                            repair_ok = false;
+                        }
+                    }
+                    None if idx < undo_tdp_count => repair_ok = false,
+                    None => {}
                 }
             }
         }
@@ -2258,28 +2265,27 @@ impl LiveUccdBackend {
                     post_phase2_charging_seq,
                 );
             }
-        }
-
-        let decision = self.current_decision();
-        *self.lock_mutex(&self.cpu_policy_applied_rev) = if cpu_res.fully_applied {
-            Some((phase1_pd_rev, phase1_effective))
-        } else {
-            None
-        };
-        if persist_state_updates.is_some() {
-            if let Some(applied_state) = target_state_key {
-                if decision.profile_state.as_str() == applied_state {
-                    *self.lock_mutex(&self.last_applied_profile_state) =
-                        Some(applied_state.to_string());
-                } else {
-                    *self.lock_mutex(&self.last_applied_profile_state) = None;
-                }
+            let decision = self.current_decision();
+            *self.lock_mutex(&self.cpu_policy_applied_rev) = if cpu_res.fully_applied {
+                Some((phase1_pd_rev, phase1_effective))
             } else {
-                *self.lock_mutex(&self.last_applied_profile_state) =
-                    Some(decision.profile_state.as_str().to_string());
+                None
+            };
+            if persist_state_updates.is_some() {
+                if let Some(applied_state) = target_state_key {
+                    if decision.profile_state.as_str() == applied_state {
+                        *self.lock_mutex(&self.last_applied_profile_state) =
+                            Some(applied_state.to_string());
+                    } else {
+                        *self.lock_mutex(&self.last_applied_profile_state) = None;
+                    }
+                } else {
+                    *self.lock_mutex(&self.last_applied_profile_state) =
+                        Some(decision.profile_state.as_str().to_string());
+                }
             }
+            self.set_mode_reapply_pending(false);
         }
-        self.set_mode_reapply_pending(false);
         let _ = self.tick_fans_once();
         if emit_signal {
             self.emit_profile_changed(&committed_profile);
@@ -2297,6 +2303,7 @@ impl LiveUccdBackend {
     /// applied cleanly (meaning charging and initial fan tick already ran inside the transaction) (`TA-22`).
     pub(super) fn reconcile_power_state_checked(&self, force_apply: bool) -> bool {
         if self.shutting_down.load(Ordering::SeqCst)
+            || self.cooler_suspending.load(Ordering::SeqCst)
             || ucc_config::is_read_only_preview()
             || self.is_vendor_unsupported()
         {
@@ -2572,17 +2579,31 @@ impl LiveUccdBackend {
                 }
             }
             if !applied_profile_now || cpu_overlay_pending {
-                if self.shutting_down.load(Ordering::SeqCst) {
+                if self.shutting_down.load(Ordering::SeqCst)
+                    || self.in_flight_profile_txs.load(Ordering::SeqCst) > 0
+                {
                     return applied_profile_now;
                 }
-                let current_active = self.read_rw(&self.active_profile).clone();
-                match self.apply_cpu_settings(&current_active) {
-                    Ok(res) if res.fully_applied => {
-                        *self.lock_mutex(&self.cpu_policy_applied_rev) =
-                            Some((pd_rev, side_effect_mode));
-                    }
-                    _ => {
-                        *self.lock_mutex(&self.cpu_policy_applied_rev) = None;
+                let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+                if self.shutting_down.load(Ordering::SeqCst)
+                    || self.in_flight_profile_txs.load(Ordering::SeqCst) > 0
+                {
+                    return applied_profile_now;
+                }
+                let latest_pd_rev = self.power_devices.revision();
+                if latest_pd_rev == pd_rev
+                    && *self.lock_mutex(&self.cpu_policy_applied_rev)
+                        != Some((pd_rev, side_effect_mode))
+                {
+                    let current_active = self.read_rw(&self.active_profile).clone();
+                    match self.apply_cpu_settings(&current_active) {
+                        Ok(res) if res.fully_applied => {
+                            *self.lock_mutex(&self.cpu_policy_applied_rev) =
+                                Some((pd_rev, side_effect_mode));
+                        }
+                        _ => {
+                            *self.lock_mutex(&self.cpu_policy_applied_rev) = None;
+                        }
                     }
                 }
             }

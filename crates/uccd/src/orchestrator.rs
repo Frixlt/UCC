@@ -662,7 +662,9 @@ impl DaemonRuntime {
                     let _ = activate_backend.load_sleep_state_read_only();
                     activate_backend.seed_inherited_cpu_defaults(inherited_cpu_defaults);
                     activate_backend.activate_hardware();
-                    activate_backend.clear_consumed_sleep_state();
+                    if !activate_backend.is_shutting_down() {
+                        activate_backend.clear_consumed_sleep_state();
+                    }
                 }),
             ) => {
                 match act_res {

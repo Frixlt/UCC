@@ -47,6 +47,7 @@ fn system_config_json_path() -> PathBuf {
     }
 }
 
+#[cfg(not(windows))]
 fn resolve_user_config_in_base(base: &Path) -> PathBuf {
     let path = base.join(USER_CONFIG_REL_PATH);
     if path.exists() {
