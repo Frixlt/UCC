@@ -56,8 +56,10 @@ pub mod wmi_code {
     pub const EV_SAFETY: u32 = 0x00BB;
     /// System EC event: liquid cooler power level change (`0x00C2`, `0x07C7 bits 4:2`).
     pub const EV_HWOC: u32 = 0x00C2;
-    /// Upstream `uniwill-wmi.h`: `UNIWILL_OSD_WEBCAM_TOGGLE` (`0x00CF`).
+    /// Upstream `uniwill-wmi.h`: `UNIWILL_OSD_WEBCAM_TOGGLE` (`0x00CF`, `Fn + Sc` on X6AR55xY).
     pub const WEBCAM_TOGGLE: u32 = 0x00CF;
+    /// Live-verified X6AR55xY `Sc` key (`0x00D0`, paired with `Fn + Sc` = `0x00CF` webcam toggle).
+    pub const SCREEN_CAPTURE: u32 = 0x00D0;
 }
 
 /// Standard Linux `<linux/input-event-codes.h>` keycodes emitted via `/dev/uinput`.
@@ -65,12 +67,15 @@ pub mod linux_key {
     pub const KEY_PROG1: u16 = 148;
     pub const KEY_PROG2: u16 = 149;
     pub const KEY_F14: u16 = 184;
+    pub const KEY_F15: u16 = 185;
+    pub const KEY_F16: u16 = 186;
     pub const KEY_PROG3: u16 = 202;
     pub const KEY_CAMERA: u16 = 212;
     pub const KEY_KBDILLUMDOWN: u16 = 229;
     pub const KEY_KBDILLUMUP: u16 = 230;
     pub const KEY_FN_ESC: u16 = 465;
     pub const KEY_TOUCHPAD_TOGGLE: u16 = 530;
+    pub const KEY_SELECTIVE_SCREENSHOT: u16 = 634;
 }
 
 /// Semantic hotkey events decoded from raw `/dev/uwcc` WMI notifications.
@@ -83,6 +88,7 @@ pub enum UwccHotkeyEvent {
     KeyboardBrightnessUp,
     KeyboardBrightnessDown,
     WebcamToggle,
+    ScreenCapture,
     FanBoostToggle,
     Unknown(u32),
 }
@@ -101,6 +107,7 @@ pub fn translate_wmi_event(event: UwccWmiEvent) -> UwccHotkeyEvent {
         wmi_code::KBD_BRIGHTNESS_UP => UwccHotkeyEvent::KeyboardBrightnessUp,
         wmi_code::KBD_BRIGHTNESS_DOWN => UwccHotkeyEvent::KeyboardBrightnessDown,
         wmi_code::WEBCAM_TOGGLE => UwccHotkeyEvent::WebcamToggle,
+        wmi_code::SCREEN_CAPTURE => UwccHotkeyEvent::ScreenCapture,
         wmi_code::FAN_BOOST_TOGGLE => UwccHotkeyEvent::FanBoostToggle,
         other => UwccHotkeyEvent::Unknown(other),
     }
@@ -116,6 +123,7 @@ pub fn hotkey_to_linux_keycode(event: UwccHotkeyEvent) -> Option<u16> {
         UwccHotkeyEvent::KeyboardBrightnessUp => Some(linux_key::KEY_KBDILLUMUP),
         UwccHotkeyEvent::KeyboardBrightnessDown => Some(linux_key::KEY_KBDILLUMDOWN),
         UwccHotkeyEvent::WebcamToggle => Some(linux_key::KEY_CAMERA),
+        UwccHotkeyEvent::ScreenCapture => Some(linux_key::KEY_F15),
         UwccHotkeyEvent::FanBoostToggle => Some(linux_key::KEY_PROG2),
         UwccHotkeyEvent::Unknown(_) => None,
     }
@@ -300,12 +308,15 @@ impl LinuxUinputEmitter {
             linux_key::KEY_PROG1,
             linux_key::KEY_PROG2,
             linux_key::KEY_F14,
+            linux_key::KEY_F15,
+            linux_key::KEY_F16,
             linux_key::KEY_PROG3,
             linux_key::KEY_CAMERA,
             linux_key::KEY_KBDILLUMDOWN,
             linux_key::KEY_KBDILLUMUP,
             linux_key::KEY_FN_ESC,
             linux_key::KEY_TOUCHPAD_TOGGLE,
+            linux_key::KEY_SELECTIVE_SCREENSHOT,
         ];
         for key in supported_keys {
             ioctl_int(linux_uinput_abi::UI_SET_KEYBIT, libc::c_int::from(key))?;
@@ -531,6 +542,7 @@ mod tests {
         assert_eq!(wmi_code::EV_SAFETY, 0x00BB);
         assert_eq!(wmi_code::EV_HWOC, 0x00C2);
         assert_eq!(wmi_code::WEBCAM_TOGGLE, 0x00CF);
+        assert_eq!(wmi_code::SCREEN_CAPTURE, 0x00D0);
 
         let evt = |code| UwccWmiEvent {
             timestamp_ns: 1,
@@ -564,6 +576,14 @@ mod tests {
         assert_eq!(
             translate_wmi_event(evt(wmi_code::WEBCAM_TOGGLE)),
             UwccHotkeyEvent::WebcamToggle
+        );
+        assert_eq!(
+            translate_wmi_event(evt(wmi_code::SCREEN_CAPTURE)),
+            UwccHotkeyEvent::ScreenCapture
+        );
+        assert_eq!(
+            hotkey_to_linux_keycode(UwccHotkeyEvent::ScreenCapture),
+            Some(linux_key::KEY_F15)
         );
         assert_eq!(
             translate_wmi_event(evt(wmi_code::FAN_BOOST_TOGGLE)),
