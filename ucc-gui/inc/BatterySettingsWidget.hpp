@@ -68,7 +68,7 @@ public:
         const int start=data.value("GetChargeStartThreshold",-1).toInt(),end=data.value("GetChargeEndThreshold",-1).toInt();
         const bool custom=data.value("GetChargeType").toString()=="Custom";
         QString preset=custom && start==40 && end==80 ? "stationary" : custom && start==60 && end==90 ? "reduced" : "full";
-        if(custom && preset=="full") {m_limit->addItem(QString("Current (%1–%2%)").arg(start).arg(end),"current");preset="current";}
+        if(custom && preset=="full" && start>=0 && end>=0) {m_limit->addItem(QString("Current (%1–%2%)").arg(start).arg(end),"current");preset="current";}
         m_limit->setCurrentIndex(m_limit->findData(preset));
         const bool available=m_mode->count()>0 || m_priority->count()>0 || m_thresholds;
         m_mode->setEnabled(!readOnlyPreview);m_priority->setEnabled(!readOnlyPreview);m_limit->setEnabled(!readOnlyPreview);
@@ -126,22 +126,23 @@ private:
       QVector<PendingOp> ops;
       quint64 generation=0;
       qsizetype index=0;
-      bool allOk=true;
       void runNext() {
         if(!self || generation!=self->m_generation || !self->m_client || !self->m_client->isConnected()) return;
         if(index>=ops.size()) {
-          if(allOk) {
-            self->reload(QStringLiteral("Charging settings saved."));
-          } else {
-            self->m_apply->setEnabled(!readOnlyPreview && self->m_client && self->m_client->isConnected());
-            self->m_status->setText("Some charging settings could not be saved. Reload the page to check the current state.");
-          }
+          self->reload(QStringLiteral("Charging settings saved."));
           return;
         }
         const auto current=index++;
         auto keepAlive=shared_from_this();
-        ops[current].dispatch([keepAlive](bool ok,const QString&) {
-          keepAlive->allOk = keepAlive->allOk && ok;
+        ops[current].dispatch([keepAlive](bool ok,const QString& errMsg) {
+          if(!keepAlive->self || keepAlive->generation!=keepAlive->self->m_generation) return;
+          if(!ok) {
+            const QString errorText=errMsg.isEmpty()
+              ? QStringLiteral("Failed to save charging settings.")
+              : QStringLiteral("Failed to save charging settings: %1").arg(errMsg);
+            keepAlive->self->reload(errorText);
+            return;
+          }
           keepAlive->runNext();
         });
       }

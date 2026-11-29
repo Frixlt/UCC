@@ -358,7 +358,7 @@ private:
   int         m_windowSeconds = 300;  ///< Visible time window (default 5 min)
   bool        m_unifiedSeriesActive = false;  ///< Shadow series created?
   bool        m_paused = false;                ///< Pause mode active?
-  int         m_maxPowerW = 150;               ///< Platform max power (TDP); adjust for your hardware
+  int         m_maxPowerW = 200;               ///< Platform max power (TDP); adjust for your hardware
 };
 
 } // namespace ucc

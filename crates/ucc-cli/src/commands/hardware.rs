@@ -32,10 +32,11 @@ pub async fn run_brightness(
             Ok(())
         }
         BrightnessAction::Set { value } => {
+            client.ensure_writable(json_mode)?;
             let res = crate::client::unwrap_write_rpc(
                 with_write_rpc_timeout(client.proxy().set_display_brightness(*value)).await,
             );
-            ok(res)
+            ok_json(res, json_mode)
         }
     }
 }
@@ -62,6 +63,7 @@ pub async fn run_webcam(
             Ok(())
         }
         ToggleAction::Set { value } => {
+            client.ensure_writable(json_mode)?;
             let enable = match parse_bool_arg(value) {
                 Some(b) => b,
                 None => {
@@ -72,7 +74,7 @@ pub async fn run_webcam(
             let res = crate::client::unwrap_write_rpc(
                 with_write_rpc_timeout(client.proxy().set_webcam(enable)).await,
             );
-            ok(res)
+            ok_json(res, json_mode)
         }
     }
 }
@@ -99,6 +101,7 @@ pub async fn run_fnlock(
             Ok(())
         }
         ToggleAction::Set { value } => {
+            client.ensure_writable(json_mode)?;
             let enable = match parse_bool_arg(value) {
                 Some(b) => b,
                 None => {
@@ -111,7 +114,7 @@ pub async fn run_fnlock(
                     .await
                     .map(|()| true),
             );
-            ok(res)
+            ok_json(res, json_mode)
         }
     }
 }

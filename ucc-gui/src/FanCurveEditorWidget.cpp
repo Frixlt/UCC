@@ -16,23 +16,34 @@ FanCurveEditorWidget::FanCurveEditorWidget(QWidget *parent)
     // initialize 17 evenly spaced points from 20..100 with linear duty 0..100
     const int count = 17;
     for (int i = 0; i < count; ++i) {
-        double t = 20.0 + (80.0 * i) / (count - 1); // 20..100
-        double d = (100.0 * i) / (count - 1); // 0..100
+        double t = static_cast<double>(qRound(20.0 + (80.0 * i) / (count - 1))); // 20..100
+        double d = static_cast<double>(qRound((100.0 * i) / (count - 1))); // 0..100
         m_points.append({t, d});
     }
     setMouseTracking(true);
+    setMinimumSize(160, 140);
     setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
 }
 
 void FanCurveEditorWidget::setPoints(const QVector<Point>& pts) {
     resetInteraction();
-    m_points = pts;
+    m_points.clear();
+    m_points.reserve(pts.size());
+    for (const Point& pt : pts) {
+        if (!std::isfinite(pt.temp) || !std::isfinite(pt.duty))
+            continue;
+        m_points.append({
+            std::clamp(pt.temp, 0.0, 100.0),
+            std::clamp(pt.duty, 0.0, 100.0)
+        });
+    }
     sortPoints();
     // Enforce monotonicity on all points
     for (int i = 0; i < m_points.size(); ++i) {
         enforceMonotonicity(i);
     }
     m_selectedIndices.clear();
+    m_gridCacheDirty = true;
     update();
     emit pointsChanged(m_points);
 }
@@ -52,7 +63,9 @@ void FanCurveEditorWidget::setEditable(bool editable) {
 }
 
 double FanCurveEditorWidget::minimumTemperature() const {
-    return m_points.isEmpty() ? 20.0 : std::min(20.0, std::floor(m_points.first().temp / 5.0) * 5.0);
+    if (m_points.isEmpty() || !std::isfinite(m_points.first().temp))
+        return 20.0;
+    return std::clamp(std::floor(m_points.first().temp / 5.0) * 5.0, 0.0, 20.0);
 }
 
 double FanCurveEditorWidget::dutyAtTemperature(double temp) const
@@ -79,6 +92,8 @@ double FanCurveEditorWidget::dutyAtTemperature(double temp) const
 
 void FanCurveEditorWidget::setCrosshair( double temp, double duty )
 {
+    if (!std::isfinite(temp) || !std::isfinite(duty))
+        return;
     m_crosshairVisible = true;
     m_crosshairTemp = temp;
     m_crosshairDuty = duty;
@@ -106,21 +121,27 @@ void FanCurveEditorWidget::sortPoints() {
 QPointF FanCurveEditorWidget::toWidget(const Point& pt) const {
     // use same margins as paintEvent for consistent mapping
     const int left = 80, right = 20, top = 28, bottom = 68;
-    double plotW = width() - left - right;
-    double plotH = height() - top - bottom;
+    const double plotW = std::max(1.0, static_cast<double>(width() - left - right));
+    const double plotH = std::max(1.0, static_cast<double>(height() - top - bottom));
     const double minimum = minimumTemperature();
-    double x = left + (pt.temp - minimum) / (100.0 - minimum) * plotW;
-    double y = top + (1.0 - pt.duty / 100.0) * plotH;
+    const double tempSpan = std::max(1.0, 100.0 - minimum);
+    const double safeTemp = std::isfinite(pt.temp) ? pt.temp : minimum;
+    const double safeDuty = std::isfinite(pt.duty) ? pt.duty : 0.0;
+    double x = left + (safeTemp - minimum) / tempSpan * plotW;
+    double y = top + (1.0 - safeDuty / 100.0) * plotH;
     return QPointF(x, y);
 }
 
 FanCurveEditorWidget::Point FanCurveEditorWidget::fromWidget(const QPointF& pos) const {
     const int left = 80, right = 20, top = 28, bottom = 68;
-    double plotW = width() - left - right;
-    double plotH = height() - top - bottom;
+    const double plotW = std::max(1.0, static_cast<double>(width() - left - right));
+    const double plotH = std::max(1.0, static_cast<double>(height() - top - bottom));
     const double minimum = minimumTemperature();
-    double temp = (pos.x() - left) / plotW * (100.0 - minimum) + minimum;
-    double duty = (1.0 - (pos.y() - top) / plotH) * 100.0;
+    const double tempSpan = std::max(1.0, 100.0 - minimum);
+    const double px = std::isfinite(pos.x()) ? pos.x() : static_cast<double>(left);
+    const double py = std::isfinite(pos.y()) ? pos.y() : static_cast<double>(top + plotH);
+    double temp = (px - left) / plotW * tempSpan + minimum;
+    double duty = (1.0 - (py - top) / plotH) * 100.0;
     return { std::clamp(temp, minimum, 100.0), std::clamp(duty, 0.0, 100.0) };
 }
 
@@ -162,9 +183,9 @@ void FanCurveEditorWidget::changeEvent(QEvent *event) {
         case QEvent::FontChange:
 #if QT_VERSION >= QT_VERSION_CHECK(6, 6, 0)
         case QEvent::DevicePixelRatioChange:
+#endif
             m_gridCacheDirty = true;
             break;
-#endif
         default:
             break;
         }
@@ -235,8 +256,9 @@ void FanCurveEditorWidget::ensureGridCache(const QRectF &plotRect, double minimu
 
     // X grid/ticks/labels (minimum-100 degC)
     const int tickStep = (logicalSize.width() - left - right) < 850 ? 10 : 5;
+    const double tempSpan = std::max(1.0, 100.0 - minimum);
     for (int temp = static_cast<int>(minimum); temp <= 100; temp += tickStep) {
-        double frac = (temp - minimum) / (100.0 - minimum);
+        double frac = (temp - minimum) / tempSpan;
         qreal x = plotRect.left() + frac * plotRect.width();
         qreal xx = qRound(x) + 0.5;
         gp.setPen(gridColor);
@@ -305,7 +327,9 @@ void FanCurveEditorWidget::paintEvent(QPaintEvent*) {
 
     // Margins for axes
     int left = 80, right = 20, top = 28, bottom = 68;
-    QRectF plotRect(left, top, width() - left - right, height() - top - bottom);
+    QRectF plotRect(left, top,
+                    std::max(1.0, static_cast<double>(width() - left - right)),
+                    std::max(1.0, static_cast<double>(height() - top - bottom)));
     const double minimum = minimumTemperature();
 
     // Blit cached static background/grid/axes/labels layer; only dynamic curve,
@@ -532,7 +556,8 @@ void FanCurveEditorWidget::dragTo(const QPointF& position) {
     if (m_draggedIndex < 0 || m_dragStartDuties.size() != m_points.size()) return;
 
     const int top = 28, bottom = 68;
-    double plotH = height() - top - bottom;
+    const double plotH = std::max(1.0, static_cast<double>(height() - top - bottom));
+    if (!std::isfinite(position.y()) || !std::isfinite(m_dragStartY)) return;
     double deltaY = position.y() - m_dragStartY;
     double deltaDuty = -(deltaY / plotH) * 100.0;
 

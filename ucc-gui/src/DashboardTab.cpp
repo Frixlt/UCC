@@ -134,6 +134,13 @@ void DashboardTab::setWaterCoolerSupported( bool supported )
       m_waterCoolerPollTimer = new QTimer( this );
       connect( m_waterCoolerPollTimer, &QTimer::timeout, this, &DashboardTab::updateWaterCoolerStatus );
     }
+    readUccdAsync( this, QStringLiteral( "IsWaterCoolerEnabled" ), {}, [this]( std::optional< QVariant > value ) {
+      if ( value && m_waterCoolerSupported )
+      {
+        setWaterCoolerEnabled( value->toBool() );
+        updateWaterCoolerStatus();
+      }
+    } );
     if ( !m_waterCoolerPollTimer->isActive() )
     {
       m_waterCoolerPollTimer->start( 2000 );
@@ -221,25 +228,26 @@ void DashboardTab::setupUI()
     l->addWidget(statsWidget);
   };
   auto *cpu=FluentTheme::createCard();auto *cpuLayout=new QVBoxLayout(cpu);cpuLayout->setContentsMargins(16,16,16,16);cpuLayout->setSpacing(0);
-  auto *cpuHead=title("CPU");cpuHead->setFixedHeight(24);cpuLayout->addWidget(cpuHead);cpuLayout->addSpacing(4);
-  auto *cpuModel=muted(m_cpuModel.isEmpty() ? "Processor" : m_cpuModel);cpuModel->setFixedHeight(28);cpuModel->setAlignment(Qt::AlignLeft|Qt::AlignTop);cpuLayout->addWidget(cpuModel);
+  auto *cpuHead=title("CPU");cpuHead->setMinimumHeight(24);cpuLayout->addWidget(cpuHead);cpuLayout->addSpacing(4);
+  auto *cpuModel=muted(m_cpuModel.isEmpty() ? "Processor" : m_cpuModel);cpuModel->setMinimumHeight(28);cpuModel->setAlignment(Qt::AlignLeft|Qt::AlignTop);cpuLayout->addWidget(cpuModel);
   addMetrics(cpuLayout,m_cpuTempLabel,m_fanSpeedLabel,m_cpuFrequencyLabel,m_cpuPowerLabel,&m_fanRpmLabel,"cpuFanRpmLabel");
+  m_cpuLimitsSpacer=new QWidget;m_cpuLimitsSpacer->setFixedHeight(12);m_cpuLimitsSpacer->hide();
   m_cpuLimitsRow=new QWidget;m_cpuLimitsRow->setObjectName("cpuLimitsRow");m_cpuLimitsRow->setAttribute(Qt::WA_StyledBackground);
   auto *cpuLimitsLayout=new QVBoxLayout(m_cpuLimitsRow);cpuLimitsLayout->setContentsMargins(12,10,12,10);cpuLimitsLayout->setSpacing(3);
   auto *cpuLimitsCaption=new QLabel("Power & thermal limits");cpuLimitsCaption->setObjectName("limitsCaption");cpuLimitsCaption->setWordWrap(false);
   m_cpuLimitsLabel=new QLabel("");m_cpuLimitsLabel->setObjectName("cpuLimitsLabel");m_cpuLimitsLabel->setWordWrap(true);
   cpuLimitsLayout->addWidget(cpuLimitsCaption);
   cpuLimitsLayout->addWidget(m_cpuLimitsLabel);
-  m_cpuLimitsRow->hide();cpuLayout->addSpacing(12);cpuLayout->addStretch(1);cpuLayout->addWidget(m_cpuLimitsRow);
+  m_cpuLimitsRow->hide();cpuLayout->addStretch(1);cpuLayout->addWidget(m_cpuLimitsSpacer);cpuLayout->addWidget(m_cpuLimitsRow);
   metrics->addWidget(cpu,1);
   auto *gpu=FluentTheme::createCard();auto *gpuLayout=new QVBoxLayout(gpu);gpuLayout->setContentsMargins(16,16,16,16);gpuLayout->setSpacing(0);
-  auto *gpuHeader=new QWidget;gpuHeader->setFixedHeight(24);auto *gpuHead=new QHBoxLayout(gpuHeader);gpuHead->setContentsMargins(0,0,0,0);gpuHead->addWidget(title("GPU"),1);
+  auto *gpuHeader=new QWidget;gpuHeader->setMinimumHeight(24);auto *gpuHead=new QHBoxLayout(gpuHeader);gpuHead->setContentsMargins(0,0,0,0);gpuHead->addWidget(title("GPU"),1);
   m_gpuToggleButton=new QPushButton("Show iGPU");m_gpuToggleButton->setStyleSheet("padding: 3px 8px; min-height: 14px;");m_gpuToggleButton->hide();gpuHead->addWidget(m_gpuToggleButton);gpuLayout->addWidget(gpuHeader);gpuLayout->addSpacing(4);
   m_gpuHeaderLabel=muted(!m_dGpuModel.isEmpty() ? m_dGpuModel : m_iGpuModel.isEmpty() ? "Graphics processor" : m_iGpuModel);
-  m_gpuHeaderLabel->setFixedHeight(28);m_gpuHeaderLabel->setAlignment(Qt::AlignLeft|Qt::AlignTop);gpuLayout->addWidget(m_gpuHeaderLabel);
+  m_gpuHeaderLabel->setMinimumHeight(28);m_gpuHeaderLabel->setAlignment(Qt::AlignLeft|Qt::AlignTop);gpuLayout->addWidget(m_gpuHeaderLabel);
   m_dGpuGaugeContainer=new QWidget;auto *dLayout=new QVBoxLayout(m_dGpuGaugeContainer);dLayout->setContentsMargins(0,0,0,0);dLayout->setSpacing(0);
   addMetrics(dLayout,m_gpuTempLabel,m_gpuFanSpeedLabel,m_gpuFrequencyLabel,m_gpuPowerLabel,&m_gpuFanRpmLabel,"gpuFanRpmLabel");
-  m_dGpuExtraHSep=new QFrame;m_dGpuExtraHSep->hide();dLayout->addWidget(m_dGpuExtraHSep);
+  m_dGpuExtraHSep=new QFrame;m_dGpuExtraHSep->setFrameShape(QFrame::NoFrame);m_dGpuExtraHSep->setFixedHeight(12);m_dGpuExtraHSep->hide();
   m_dGpuExtraRow=new QWidget;m_dGpuExtraRow->setObjectName("gpuDetails");m_dGpuExtraRow->setAttribute(Qt::WA_StyledBackground);
   auto *gpuDetailsVBox=new QVBoxLayout(m_dGpuExtraRow);gpuDetailsVBox->setContentsMargins(12,10,12,10);gpuDetailsVBox->setSpacing(8);
   m_gpuNvmlMetricsWidget=new QWidget;
@@ -265,13 +273,13 @@ void DashboardTab::setupUI()
   gpuLimitsLayout->addWidget(m_gpuPowerLimitsLabel,1);
   m_gpuPowerLimitsContainer->hide();
   gpuDetailsVBox->addWidget(m_gpuPowerLimitsContainer);
-  m_dGpuExtraRow->hide();dLayout->addSpacing(12);dLayout->addStretch(1);dLayout->addWidget(m_dGpuExtraRow);gpuLayout->addWidget(m_dGpuGaugeContainer,1);
+  m_dGpuExtraRow->hide();dLayout->addStretch(1);dLayout->addWidget(m_dGpuExtraHSep);dLayout->addWidget(m_dGpuExtraRow);gpuLayout->addWidget(m_dGpuGaugeContainer,1);
   m_iGpuGaugeContainer=new QWidget;auto *iLayout=new QVBoxLayout(m_iGpuGaugeContainer);iLayout->setContentsMargins(0,0,0,0);iLayout->setSpacing(0);iLayout->setAlignment(Qt::AlignTop);
   addMetrics(iLayout,m_iGpuTempLabel,m_iGpuFanSpeedLabel,m_iGpuFrequencyLabel,m_iGpuPowerLabel);m_iGpuGaugeContainer->hide();gpuLayout->addWidget(m_iGpuGaugeContainer);metrics->addWidget(gpu,1);
   layout->addLayout(metrics);
   m_waterCoolerHeader=title("Water cooler");m_waterCoolerHeader->setVisible(m_waterCoolerSupported);
   m_waterCoolerStatusLabel=new QLabel("Disconnected");
-  m_waterCoolerEnableCheckBox=new FluentToggle("Enabled");m_waterCoolerEnableCheckBox->setObjectName("waterCoolerEnabledToggle");m_waterCoolerEnableCheckBox->setFixedWidth(124);m_waterCoolerEnableCheckBox->setAccessibleName("Water cooler enabled");m_waterCoolerEnableCheckBox->setChecked(WATER_COOLER_INITIAL_STATE);
+  m_waterCoolerEnableCheckBox=new FluentToggle("Enabled");m_waterCoolerEnableCheckBox->setObjectName("waterCoolerEnabledToggle");m_waterCoolerEnableCheckBox->setMinimumWidth(qMax(140,m_waterCoolerEnableCheckBox->sizeHint().width()));m_waterCoolerEnableCheckBox->setAccessibleName("Water cooler enabled");m_waterCoolerEnableCheckBox->setChecked(WATER_COOLER_INITIAL_STATE);
   auto *water=FluentTheme::createCard();auto *waterLayout=new QHBoxLayout(water);waterLayout->setContentsMargins(16,16,16,16);waterLayout->setSpacing(12);
   auto *waterText=new QVBoxLayout;waterText->addWidget(m_waterCoolerHeader);waterText->addWidget(m_waterCoolerStatusLabel);waterLayout->addLayout(waterText,1);
   auto *waterValues=new QWidget;auto *waterValuesLayout=new QHBoxLayout(waterValues);waterValuesLayout->setContentsMargins(0,0,0,0);
@@ -298,8 +306,12 @@ void DashboardTab::setupUI()
     if(readOnlyPreview){m_previewFanEdited=true;return;}
     if(index<0 || !m_profileManager || !m_profileManager->getClient()) return;
     const int speed=m_waterCoolerFanSelector->itemData(index).toInt();
+    m_wcFanWriteBusy=true;
+    const quint64 gen=++m_wcFanWriteGen;
     m_waterCoolerFanSelector->setEnabled(false);
-    auto onDone=[this,speed](bool applied,const QString &){
+    auto onDone=[this,speed,gen](bool applied,const QString &){
+      if(gen!=m_wcFanWriteGen) return;
+      m_wcFanWriteBusy=false;
       m_waterCoolerFanSelector->setEnabled(!readOnlyPreview);
       if(applied) {
         m_waterCoolerAutoControl=speed<0;
@@ -318,8 +330,12 @@ void DashboardTab::setupUI()
     if(index<0 || !m_profileManager || !m_profileManager->getClient()) return;
     const int voltage=m_waterCoolerPumpSelector->itemData(index).toInt();
     const QString label=m_waterCoolerPumpSelector->itemText(index);
+    m_wcPumpWriteBusy=true;
+    const quint64 gen=++m_wcPumpWriteGen;
     m_waterCoolerPumpSelector->setEnabled(false);
-    m_profileManager->getClient()->setWaterCoolerPumpVoltageAsync(voltage,this,[this,label](bool applied,const QString &){
+    m_profileManager->getClient()->setWaterCoolerPumpVoltageAsync(voltage,this,[this,label,gen](bool applied,const QString &){
+      if(gen!=m_wcPumpWriteGen) return;
+      m_wcPumpWriteBusy=false;
       m_waterCoolerPumpSelector->setEnabled(!readOnlyPreview);
       if(applied) {
         m_waterCoolerAutoControl=false;
@@ -420,19 +436,21 @@ void DashboardTab::updateWaterCoolerStatus()
     // Only user activation dispatches commands; polling only reflects current state.
     m_waterCoolerAutoControl=values.value("IsWaterCoolerAutoControlEnabled",true).toBool();
     const bool manualAllowed=connected && m_waterCoolerEnableCheckBox->isChecked();
-    for(auto *combo:{m_waterCoolerFanSelector,m_waterCoolerPumpSelector}) {
-      combo->setEnabled(readOnlyPreview || manualAllowed);
-      combo->setToolTip(readOnlyPreview ? "Preview: selection is not applied to hardware" :
-        "Selection applies immediately; manual values turn off automatic fan and pump control");
-    }
-    if(!m_previewFanEdited && values.contains("GetWaterCoolerFanSpeed")) {
+    const QString comboTip = readOnlyPreview
+      ? QStringLiteral("Preview: selection is not applied to hardware")
+      : QStringLiteral("Selection applies immediately; manual values turn off automatic fan and pump control");
+    m_waterCoolerFanSelector->setEnabled((readOnlyPreview || manualAllowed) && !m_wcFanWriteBusy);
+    m_waterCoolerFanSelector->setToolTip(comboTip);
+    m_waterCoolerPumpSelector->setEnabled((readOnlyPreview || manualAllowed) && !m_wcPumpWriteBusy);
+    m_waterCoolerPumpSelector->setToolTip(comboTip);
+    if(!m_wcFanWriteBusy && !m_previewFanEdited && values.contains("GetWaterCoolerFanSpeed")) {
       const int speed=values.value("GetWaterCoolerFanSpeed").toInt();
       const int index=m_waterCoolerFanSelector->findData(m_waterCoolerAutoControl ? -1 : speed);
       m_waterCoolerFanSelector->setCurrentIndex(index);
       if(index<0) m_waterCoolerFanSelector->setEditText(speed>=0 ? QString::number(speed)+"%" : QStringLiteral("—"));
       if(m_waterCoolerAutoControl) m_waterCoolerFanSelector->setToolTip("Auto · current fan speed: "+QString::number(speed)+"%");
     }
-    if(!m_previewPumpEdited && values.contains("GetWaterCoolerPumpLevel")) {
+    if(!m_wcPumpWriteBusy && !m_previewPumpEdited && values.contains("GetWaterCoolerPumpLevel")) {
       const int index=m_waterCoolerPumpSelector->findData(values.value("GetWaterCoolerPumpLevel").toInt());
       m_waterCoolerPumpSelector->setCurrentIndex(index);
       if(index<0) m_waterCoolerPumpSelector->setEditText(QStringLiteral("—"));
@@ -605,6 +623,7 @@ void DashboardTab::onGpuPowerChanged()
   if ( ok && watts > 0.0 )
   {
     m_gpuPowerLabel->setText( QString::number( watts, 'f', 1 ) );
+    if ( !m_hasDGpuData ) { m_hasDGpuData = true; updateGpuSwitchVisibility(); }
     return;
   }
   m_gpuPowerLabel->setText( "--" );
@@ -625,7 +644,7 @@ void DashboardTab::onIGpuFrequencyChanged()
       {
         double ghz = mhz / 1000.0;
         m_iGpuFrequencyLabel->setText( QString::number( ghz, 'f', 2 ) );
-        if ( !m_hasIGpuData ) { m_hasIGpuData = true; updateGpuSwitchVisibility(); }
+        if ( mhz > 0.0 && !m_hasIGpuData ) { m_hasIGpuData = true; updateGpuSwitchVisibility(); }
         return;
       }
       m_iGpuFrequencyLabel->setText( "--" );
@@ -645,7 +664,7 @@ void DashboardTab::onIGpuPowerChanged()
   if ( ok && watts >= 0.0 )
   {
     m_iGpuPowerLabel->setText( QString::number( watts, 'f', 1 ) );
-    if ( !m_hasIGpuData ) { m_hasIGpuData = true; updateGpuSwitchVisibility(); }
+    if ( watts > 0.0 && !m_hasIGpuData ) { m_hasIGpuData = true; updateGpuSwitchVisibility(); }
     return;
   }
   m_iGpuPowerLabel->setText( "--" );
@@ -791,7 +810,10 @@ void DashboardTab::onCpuLimitsChanged()
     m_systemMonitor->cpuTccLimitC(),
     m_systemMonitor->cpuPmscMode() );
   m_cpuLimitsLabel->setText( summary );
-  m_cpuLimitsRow->setVisible( !summary.isEmpty() );
+  const bool visible = !summary.isEmpty();
+  m_cpuLimitsRow->setVisible( visible );
+  if ( m_cpuLimitsSpacer )
+    m_cpuLimitsSpacer->setVisible( visible );
 }
 
 void DashboardTab::onDGpuLimitsChanged()
@@ -829,6 +851,11 @@ void DashboardTab::updateDGpuExtraRowVisibility()
   m_dGpuExtraRow->setVisible( show );
   if ( m_dGpuExtraHSep )
     m_dGpuExtraHSep->setVisible( show );
+  if ( show && !m_hasDGpuData )
+  {
+    m_hasDGpuData = true;
+    updateGpuSwitchVisibility();
+  }
 }
 
 void DashboardTab::onDGpuComputeUtilChanged()

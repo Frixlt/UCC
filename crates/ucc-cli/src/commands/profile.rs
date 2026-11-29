@@ -28,22 +28,24 @@ pub async fn run_profile(
                 return Err(1);
             }
 
-            let defaults_arr: Vec<Value> = defaults_res
-                .ok()
-                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                .and_then(|v| v.as_array().cloned())
-                .unwrap_or_default();
-            let mut customs_arr: Vec<Value> = customs_res
-                .ok()
-                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                .and_then(|v| v.as_array().cloned())
-                .unwrap_or_default();
+            let defaults_arr: Vec<Value> = match defaults_res {
+                Ok(s) => parse_daemon_json(&s, "default profiles")?
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default(),
+                Err(_) => Vec::new(),
+            };
+            let mut customs_arr: Vec<Value> = match customs_res {
+                Ok(s) => parse_daemon_json(&s, "custom profiles")?
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default(),
+                Err(_) => Vec::new(),
+            };
 
             if let Ok(all_raw) = all_res {
-                if let Some(all_arr) = serde_json::from_str::<Value>(&all_raw)
-                    .ok()
-                    .and_then(|v| v.as_array().cloned())
-                {
+                let all_val = parse_daemon_json(&all_raw, "profiles")?;
+                if let Some(all_arr) = all_val.as_array().cloned() {
                     let mut seen: std::collections::HashSet<String> = defaults_arr
                         .iter()
                         .chain(customs_arr.iter())
@@ -170,10 +172,7 @@ pub async fn run_profile(
                         eprintln!("Error: Could not retrieve active profile: {err}");
                         1
                     })?;
-                serde_json::from_str::<Value>(&raw).map_err(|err| {
-                    eprintln!("Error: Invalid active profile JSON: {err}");
-                    1
-                })?
+                parse_daemon_json(&raw, "active profile")?
             };
 
             if json_mode {
@@ -184,10 +183,11 @@ pub async fn run_profile(
             Ok(())
         }
         ProfileAction::Set { id } => {
+            client.ensure_writable(json_mode)?;
             let res = crate::client::unwrap_write_rpc(
                 with_write_rpc_timeout(client.proxy().set_active_profile(id)).await,
             );
-            ok(res)
+            ok_json(res, json_mode)
         }
         ProfileAction::Defaults => {
             let def_raw = with_rpc_timeout(client.proxy().get_default_profiles_json())
@@ -196,7 +196,7 @@ pub async fn run_profile(
                     eprintln!("Error: Could not retrieve default profiles: {err}");
                     1
                 })?;
-            let val: Value = serde_json::from_str(&def_raw).unwrap_or(Value::Array(vec![]));
+            let val = parse_daemon_json(&def_raw, "default profiles")?;
             if json_mode {
                 print_json(&val)?;
             } else if let Some(arr) = val.as_array() {
@@ -222,7 +222,7 @@ pub async fn run_profile(
                     eprintln!("Error: Could not retrieve custom profiles: {err}");
                     1
                 })?;
-            let val: Value = serde_json::from_str(&cust_raw).unwrap_or(Value::Array(vec![]));
+            let val = parse_daemon_json(&cust_raw, "custom profiles")?;
             if json_mode {
                 print_json(&val)?;
             } else if let Some(arr) = val.as_array() {
@@ -246,24 +246,27 @@ pub async fn run_profile(
             Ok(())
         }
         ProfileAction::Apply { json } => {
+            client.ensure_writable(json_mode)?;
             validate_json_payload(json)?;
             let res = crate::client::unwrap_write_rpc(
                 with_write_rpc_timeout(client.proxy().apply_profile(json)).await,
             );
-            ok(res)
+            ok_json(res, json_mode)
         }
         ProfileAction::Save { json } => {
+            client.ensure_writable(json_mode)?;
             validate_json_payload(json)?;
             let res = crate::client::unwrap_write_rpc(
                 with_write_rpc_timeout(client.proxy().save_custom_profile(json)).await,
             );
-            ok(res)
+            ok_json(res, json_mode)
         }
         ProfileAction::Delete { id } => {
+            client.ensure_writable(json_mode)?;
             let res = crate::client::unwrap_write_rpc(
                 with_write_rpc_timeout(client.proxy().delete_custom_profile(id)).await,
             );
-            ok(res)
+            ok_json(res, json_mode)
         }
     }
 }

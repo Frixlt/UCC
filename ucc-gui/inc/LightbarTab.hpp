@@ -18,6 +18,7 @@ public:
 signals:
   void message(const QString &text);
 private:
+  void setControlsEnabled(bool enabled);
   void reload();
   QJsonObject collect() const;
   void save();
@@ -29,6 +30,9 @@ private:
   QPushButton *m_save,*m_test;
   QLabel *m_status;
   std::array<Mode,3> m_modes;
+  quint64 m_generation = 0;
+  bool m_saving = false;
+  bool m_available = false;
 };
 
 class LogoTab:public QWidget {
@@ -38,6 +42,7 @@ public:
 signals:
   void message(const QString &text);
 private:
+  void setControlsEnabled(bool enabled);
   void reload();
   void save();
   void showStatus();
@@ -49,6 +54,8 @@ private:
   QPushButton *m_save = nullptr;
   QLabel *m_status = nullptr;
   QColor m_rgb = Qt::white;
+  quint64 m_generation = 0;
+  bool m_saving = false;
   bool m_hasLidLogo = false;
 };
 }

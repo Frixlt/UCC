@@ -30,31 +30,42 @@ GuiInstance::Result GuiInstance::startOrActivate() {
   if (m_primary) return Result::Primary;
   const auto token=takeActivationToken();
   auto bus = QDBusConnection::sessionBus();
-  if (!bus.isConnected() ||
-      !bus.registerObject(path, this, QDBusConnection::ExportAllSlots)) {
+  if (!bus.isConnected()) {
     qWarning() << "Cannot register the GUI session endpoint:" << bus.lastError().message();
     return Result::Error;
   }
-  // D-Bus ownership is atomic, including simultaneous launches. Claim it before
-  // constructing MainWindow or any hardware client.
-  if (bus.registerService(service)) {
-    m_primary = true;
-    m_activationToken=token;m_activationPending=!token.isEmpty();
-    return Result::Primary;
+
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    if (!bus.registerObject(path, this, QDBusConnection::ExportAllSlots)) {
+      qWarning() << "Cannot register the GUI session endpoint:" << bus.lastError().message();
+      return Result::Error;
+    }
+    // D-Bus ownership is atomic, including simultaneous launches. Claim it before
+    // constructing MainWindow or any hardware client.
+    if (bus.registerService(service)) {
+      m_primary = true;
+      m_activationToken=token;m_activationPending=!token.isEmpty();
+      return Result::Primary;
+    }
+    bus.unregisterObject(path);
+    auto request = QDBusMessage::createMethodCall(service, path, interfaceName, token.isEmpty() ? "Activate" : "ActivateWithToken");
+    if(!token.isEmpty()) request.setArguments({token});
+    auto reply = bus.call(request, QDBus::Block, 3000);
+    if(reply.type()==QDBusMessage::ErrorMessage && reply.errorName()=="org.freedesktop.DBus.Error.UnknownMethod" && !token.isEmpty()) {
+      request=QDBusMessage::createMethodCall(service,path,interfaceName,"Activate");
+      reply=bus.call(request,QDBus::Block,3000);
+    }
+    if (reply.type() == QDBusMessage::ErrorMessage) {
+      if (reply.errorName() == QLatin1String("org.freedesktop.DBus.Error.NameHasNoOwner") &&
+          attempt == 0) {
+        continue;
+      }
+      qWarning() << "Could not activate the existing GUI:" << reply.errorMessage();
+      return Result::Error;
+    }
+    return Result::ActivatedExisting;
   }
-  bus.unregisterObject(path);
-  auto request = QDBusMessage::createMethodCall(service, path, interfaceName, token.isEmpty() ? "Activate" : "ActivateWithToken");
-  if(!token.isEmpty()) request.setArguments({token});
-  auto reply = bus.call(request, QDBus::Block, 3000);
-  if(reply.type()==QDBusMessage::ErrorMessage && reply.errorName()=="org.freedesktop.DBus.Error.UnknownMethod" && !token.isEmpty()) {
-    request=QDBusMessage::createMethodCall(service,path,interfaceName,"Activate");
-    reply=bus.call(request,QDBus::Block,3000);
-  }
-  if (reply.type() == QDBusMessage::ErrorMessage) {
-    qWarning() << "Could not activate the existing GUI:" << reply.errorMessage();
-    return Result::Error;
-  }
-  return Result::ActivatedExisting;
+  return Result::Error;
 }
 
 void GuiInstance::setWindow(QWidget *window) {

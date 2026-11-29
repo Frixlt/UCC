@@ -156,29 +156,80 @@ static const char *metricGroupUnit( MetricGroup g )
 
 void MonitorTab::initializeMaxPowerFromHardware()
 {
+  if ( m_maxPowerW <= 0 )
+    m_maxPowerW = 200;
   if ( !m_client )
   {
     m_maxPowerW = 200;
     return;
   }
 
-  // Get GPU TGP (cTGP) maximum
-  int maxGpuTgp = 0;
-  int maxBoostTdp = 0;
+  QPointer< MonitorTab > self( this );
+  readUccdBatch( this,
+    { QStringLiteral( "GetNVIDIAPowerCTRLMaxPowerLimit" ),
+      QStringLiteral( "ODMPowerLimitsJSON" ) },
+    [this, self]( const QVariantMap &data ) {
+      if ( !self )
+        return;
 
-  if ( auto gpuMax = m_client->getNVIDIAPowerCTRLMaxPowerLimit() )
-    maxGpuTgp = *gpuMax;
+      int maxGpuTgp = 0;
+      int maxBoostTdp = 0;
 
-  // Get boost TDP maximum (index 1 from ODM power limits)
-  if ( auto tdpLimits = m_client->getODMPowerLimits() )
-  {
-    // Index 1 is typically "Boost TDP"
-    if ( tdpLimits->size() > 1 )
-      maxBoostTdp = (*tdpLimits)[1];
-  }
+      if ( data.contains( QStringLiteral( "GetNVIDIAPowerCTRLMaxPowerLimit" ) ) )
+        maxGpuTgp = data.value( QStringLiteral( "GetNVIDIAPowerCTRLMaxPowerLimit" ) ).toInt();
 
-  if ( m_maxPowerW = std::max( maxGpuTgp, maxBoostTdp ); m_maxPowerW <= 0 )
-    m_maxPowerW = 200;  // Fallback to default
+      if ( data.contains( QStringLiteral( "ODMPowerLimitsJSON" ) ) )
+      {
+        QJsonParseError parseErr;
+        const QJsonDocument doc = QJsonDocument::fromJson(
+          data.value( QStringLiteral( "ODMPowerLimitsJSON" ) ).toString().toUtf8(), &parseErr );
+        if ( parseErr.error == QJsonParseError::NoError && doc.isArray() )
+        {
+          std::vector< int > limits;
+          for ( const QJsonValue &value : doc.array() )
+          {
+            if ( value.isObject() )
+            {
+              const QJsonObject obj = value.toObject();
+              if ( obj.contains( QStringLiteral( "max" ) ) && obj[ QStringLiteral( "max" ) ].isDouble() )
+              {
+                const double d = obj[ QStringLiteral( "max" ) ].toDouble();
+                if ( std::isfinite( d ) )
+                  limits.push_back( qRound( d ) );
+              }
+            }
+          }
+          // Index 1 is typically "Boost TDP"
+          if ( limits.size() > 1 )
+            maxBoostTdp = limits[ 1 ];
+        }
+      }
+
+      const int resolvedMax = std::max( maxGpuTgp, maxBoostTdp );
+      if ( resolvedMax <= 0 || resolvedMax == m_maxPowerW )
+        return;
+
+      m_maxPowerW = resolvedMax;
+      if ( m_unifiedSeriesActive )
+      {
+        for ( int i = 0; i < METRIC_COUNT; ++i )
+        {
+          const auto &md = kMetrics[ i ];
+          if ( md.group != MetricGroup::Power )
+            continue;
+          auto &info = m_seriesMap[ md.key ];
+          const double fwdScale = metricToNormalisedScale( md.group );
+          info.series->setProperty( "_uniScale", fwdScale );
+          const QVariant uv = info.series->property( "_uniSeries" );
+          if ( uv.isValid() )
+          {
+            if ( auto *uni = qobject_cast< QLineSeries * >( uv.value< QObject * >() ) )
+              uni->setProperty( "_realScale", 1.0 / fwdScale );
+          }
+        }
+        commitSeries();
+      }
+    } );
 }
 
 static QColor metricColor(const MetricDef &metric) {
@@ -344,6 +395,7 @@ void MonitorTab::setMonitoringActive( bool active )
   syncFrameTimer();
   updateMonitorStatus();
   ++m_fetchGeneration;
+  m_fetchPending = false;
   if ( active )
   {
     // Clear all in-memory buffers and series to avoid overlapping time ranges
@@ -494,8 +546,11 @@ void MonitorTab::setupUI()
   if (m_client) {
     connect(m_client, &UccdClient::connectionStatusChanged, this, [this](bool connected) {
       updateMonitorStatus();
-      if (connected && m_coreTypes.isEmpty())
-        fetchCpuTopology();
+      if (connected) {
+        if (m_coreTypes.isEmpty())
+          fetchCpuTopology();
+        initializeMaxPowerFromHardware();
+      }
     });
   }
   legendLayout->addWidget( m_pauseLabel, row, col,1,2 );
@@ -602,6 +657,11 @@ void MonitorTab::setupUI()
     connect( m_coreLoadCheckBox, &QCheckBox::toggled,
              this, &MonitorTab::updateGroupChartVisibility );
   }
+  if ( m_unifiedCheckBox )
+  {
+    connect( m_unifiedCheckBox, &QCheckBox::toggled,
+             this, &MonitorTab::saveCheckboxStates );
+  }
 
   // Apply initial group visibility after loading saved states
   updateGroupChartVisibility();
@@ -616,6 +676,7 @@ void MonitorTab::setTimeWindow( int seconds )
 {
   m_windowSeconds = std::clamp( seconds, 60, 1800 );
   ++m_fetchGeneration;
+  m_fetchPending = false;
 
   // Update the main window status bar
   if ( auto *mw = qobject_cast< QMainWindow * >( window() ) )
@@ -2209,8 +2270,17 @@ void CpuCoreGridWidget::paintEvent( QPaintEvent *event )
 void MonitorTab::setupCoreLoadCard()
 {
   m_coreLoadCard = FluentTheme::createCard();
-  m_coreLoadCard->setObjectName( "cpuCoreLoadCard" );
-  auto *layout = new QVBoxLayout( m_coreLoadCard );
+  m_coreLoadCard->setProperty( "role", QStringLiteral( "cpuCoreLoadCard" ) );
+  auto *outerLayout = new QVBoxLayout( m_coreLoadCard );
+  outerLayout->setContentsMargins( 0, 0, 0, 0 );
+  outerLayout->setSpacing( 0 );
+
+  auto *content = new QFrame( m_coreLoadCard );
+  content->setObjectName( QStringLiteral( "cpuCoreLoadCard" ) );
+  content->setFrameShape( QFrame::NoFrame );
+  outerLayout->addWidget( content );
+
+  auto *layout = new QVBoxLayout( content );
   layout->setContentsMargins( 14, 12, 14, 12 );
   layout->setSpacing( 8 );
 
@@ -2366,8 +2436,9 @@ void MonitorTab::fetchData()
     : 0;
   readUccdAsync(this, "GetMonitorDataSince", {QVariant::fromValue<qlonglong>(fetchSince)},
     [this, generation](std::optional<QVariant> result) {
+      if (generation != m_fetchGeneration) return;
       m_fetchPending = false;
-      if (!m_monitoringActive || m_paused || generation != m_fetchGeneration ||
+      if (!m_monitoringActive || m_paused ||
           !result || result->toByteArray().isEmpty()) return;
       // Suspend painting on ALL chart views during the batch update
       m_tempChartView->setUpdatesEnabled( false );
@@ -2457,7 +2528,7 @@ void MonitorTab::applyBinaryData( const QByteArray &data )
       std::memcpy( &val, p + sizeof(ts), sizeof( val ) );
       p += kPointSize;
 
-      if ( valid )
+      if ( valid && std::isfinite( val ) )
       {
         auto &info = m_seriesMap[ kMetrics[ metricId ].key ];
         const qreal tsReal = static_cast< qreal >( ts );
@@ -2666,7 +2737,9 @@ void MonitorTab::setFetchIntervalMs( int intervalMs, bool persist )
 {
   // Snap to supported >= 1 s intervals (daemon telemetry cadence is 1 Hz)
   int normalized = 2000;
-  if ( intervalMs <= 1000 )
+  if ( intervalMs <= 0 )
+    normalized = 2000;
+  else if ( intervalMs <= 1000 )
     normalized = 1000;
   else if ( intervalMs <= 2000 )
     normalized = 2000;

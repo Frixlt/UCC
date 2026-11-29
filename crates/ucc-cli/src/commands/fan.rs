@@ -39,11 +39,11 @@ pub async fn run_fan(client: &CliClient, action: &FanAction, json_mode: bool) ->
                 eprintln!("Error: Could not retrieve fan profiles: {err}");
                 1
             })?;
-            let customs_raw = customs_res.unwrap_or_else(|_| "[]".to_string());
-
-            let names_val: Value = serde_json::from_str(&names_raw).unwrap_or(Value::Array(vec![]));
-            let customs_val: Value =
-                serde_json::from_str(&customs_raw).unwrap_or(Value::Array(vec![]));
+            let names_val = parse_daemon_json(&names_raw, "fan profile names")?;
+            let customs_val = match customs_res {
+                Ok(raw) => parse_daemon_json(&raw, "custom fan profiles")?,
+                Err(_) => Value::Array(vec![]),
+            };
 
             if json_mode {
                 let out = serde_json::json!({
@@ -197,6 +197,7 @@ pub async fn run_fan(client: &CliClient, action: &FanAction, json_mode: bool) ->
             Ok(())
         }
         FanAction::Set { id } => {
+            client.ensure_writable(json_mode)?;
             // Find fan profile JSON and apply
             let builtin_res = with_rpc_timeout(client.proxy().get_fan_profile(id)).await;
             let builtin_err = builtin_res.as_ref().err().map(ToString::to_string);
@@ -254,7 +255,6 @@ pub async fn run_fan(client: &CliClient, action: &FanAction, json_mode: bool) ->
             };
 
             let mut dst = serde_json::Map::new();
-            dst.insert("fanProfileId".into(), Value::String(id.clone()));
             if let Some(v) = val.get("tableCPU") {
                 dst.insert("cpu".into(), v.clone());
             }
@@ -280,28 +280,34 @@ pub async fn run_fan(client: &CliClient, action: &FanAction, json_mode: bool) ->
                 dst.insert("waterCoolerFan".into(), v.clone());
             }
 
-            let apply_json = serde_json::to_string(&Value::Object(dst)).unwrap_or_default();
-            if is_empty_fan_profile_payload(Some(&apply_json)) {
+            let curves_json =
+                serde_json::to_string(&Value::Object(dst.clone())).unwrap_or_default();
+            if dst.is_empty() || is_empty_fan_profile_payload(Some(&curves_json)) {
                 eprintln!("Error: Fan profile contains no fan curve tables");
                 return Err(1);
             }
+
+            dst.insert("fanProfileId".into(), Value::String(id.clone()));
+            let apply_json = serde_json::to_string(&Value::Object(dst)).unwrap_or_default();
             let res = crate::client::unwrap_write_rpc(
                 with_write_rpc_timeout(client.proxy().apply_fan_profiles(&apply_json)).await,
             );
-            ok(res)
+            ok_json(res, json_mode)
         }
         FanAction::Apply { json } => {
+            client.ensure_writable(json_mode)?;
             validate_json_payload(json)?;
             let res = crate::client::unwrap_write_rpc(
                 with_write_rpc_timeout(client.proxy().apply_fan_profiles(json)).await,
             );
-            ok(res)
+            ok_json(res, json_mode)
         }
         FanAction::Revert => {
+            client.ensure_writable(json_mode)?;
             let res = crate::client::unwrap_write_rpc(
                 with_write_rpc_timeout(client.proxy().revert_fan_profiles()).await,
             );
-            ok(res)
+            ok_json(res, json_mode)
         }
     }
 }

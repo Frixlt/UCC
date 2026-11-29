@@ -18,6 +18,7 @@
 #include <QDebug>
 #include <QCoreApplication>
 #include <QElapsedTimer>
+#include <QRegularExpression>
 #include <QStandardPaths>
 #include <QThread>
 #include <algorithm>
@@ -63,13 +64,27 @@ QString detectKeyboardLayout()
     return current && current->isInterruptionRequested();
   };
 
+  auto extractPrimaryLayout = []( const QString &raw ) -> QString {
+    for ( const QString &part : raw.split( ',', Qt::SkipEmptyParts ) )
+    {
+      const QString token = part.trimmed().section( '+', 0, 0 ).section( '(', 0, 0 ).trimmed();
+      if ( !token.isEmpty() )
+      {
+        const QString normalized = normalizeLayout( token );
+        if ( !normalized.isEmpty() )
+          return normalized;
+      }
+    }
+    return {};
+  };
+
   if ( isInterrupted() )
     return {};
 
   // Fast env-var check avoids spawning any subprocess when XKB_DEFAULT_LAYOUT is provided.
   if ( QString xkbLayout = qgetenv( "XKB_DEFAULT_LAYOUT" ); !xkbLayout.isEmpty() )
   {
-    QString normalized = normalizeLayout( xkbLayout.split( ',' ).first() );
+    QString normalized = extractPrimaryLayout( xkbLayout );
     if ( !normalized.isEmpty() )
     {
       qDebug() << "Detected layout from XKB_DEFAULT_LAYOUT:" << normalized;
@@ -184,20 +199,22 @@ QString detectKeyboardLayout()
            { QStringLiteral( "get" ), QStringLiteral( "org.gnome.desktop.input-sources" ),
              QStringLiteral( "sources" ) } ) )
     {
-      const QStringList supportedLayouts = { "tr", "fr", "es", "it", "ar", "de", "us", "en" };
-      for ( const QString &layout : supportedLayouts )
+      // Parse GVariant list of tuples like [('xkb', 'us'), ('xkb', 'de+nodeadkeys')]
+      static const QRegularExpression xkbRx( QStringLiteral( R"(\(\s*['"]xkb['"]\s*,\s*['"]([^'"]+)['"]\s*\))" ) );
+      auto match = xkbRx.match( *output );
+      if ( match.hasMatch() )
       {
-        if ( output->contains( layout ) ||
-             ( layout == "tr" && ( output->contains( "turkish" ) || output->contains( "türkçe" ) ) ) ||
-             ( layout == "fr" && ( output->contains( "french" ) || output->contains( "français" ) ) ) ||
-             ( layout == "es" && ( output->contains( "spanish" ) || output->contains( "español" ) ) ) ||
-             ( layout == "it" && ( output->contains( "italian" ) || output->contains( "italiano" ) ) ) ||
-             ( layout == "ar" && ( output->contains( "arabic" ) || output->contains( "العربية" ) ) ) ||
-             ( layout == "de" && ( output->contains( "deutsch" ) || output->contains( "german" ) ) ) ||
-             ( layout == "us" && ( output->contains( "english" ) || output->contains( "en" ) ) ) )
-        {
-          return layout;
-        }
+        const QString normalized = extractPrimaryLayout( match.captured( 1 ) );
+        if ( !normalized.isEmpty() )
+          return normalized;
+      }
+      static const QRegularExpression anyRx( QStringLiteral( R"(\(\s*['"][^'"]+['"]\s*,\s*['"]([^'"]+)['"]\s*\))" ) );
+      auto anyMatch = anyRx.match( *output );
+      if ( anyMatch.hasMatch() )
+      {
+        const QString normalized = extractPrimaryLayout( anyMatch.captured( 1 ) );
+        if ( !normalized.isEmpty() )
+          return normalized;
       }
     }
   }
@@ -212,7 +229,7 @@ QString detectKeyboardLayout()
       if ( line.contains( "X11 Layout:" ) || line.contains( "VC Keymap:" ) )
       {
         QString layout = line.split( ':' ).value( 1 ).trimmed();
-        QString normalized = normalizeLayout( layout.split( ',' ).first() );
+        QString normalized = extractPrimaryLayout( layout );
         if ( !normalized.isEmpty() )
           return normalized;
       }
@@ -229,7 +246,7 @@ QString detectKeyboardLayout()
       if ( line.startsWith( "layout:" ) )
       {
         QString layout = line.split( ':' ).value( 1 ).trimmed();
-        QString normalized = normalizeLayout( layout );
+        QString normalized = extractPrimaryLayout( layout );
         if ( !normalized.isEmpty() && ( !isWayland || normalized != "us" ) )
           return normalized;
       }
@@ -268,8 +285,14 @@ QString detectKeyboardLayout()
 
   if ( QString lang = qgetenv( "LANG" ); !lang.isEmpty() )
   {
-    if ( QString normalizedLang = normalizeLayout( lang ); !normalizedLang.isEmpty() && normalizedLang != "us" )
-      return normalizedLang;
+    const QString base = lang.section( '.', 0, 0 ).section( '@', 0, 0 ).trimmed();
+    const QString upper = base.toUpper();
+    if ( !base.isEmpty() && upper != QLatin1String( "C" ) && upper != QLatin1String( "POSIX" ) )
+    {
+      const QString langCode = base.section( '_', 0, 0 ).section( '-', 0, 0 ).trimmed();
+      if ( QString normalizedLang = normalizeLayout( langCode ); !normalizedLang.isEmpty() && normalizedLang != "us" )
+        return normalizedLang;
+    }
   }
 
   return "us";

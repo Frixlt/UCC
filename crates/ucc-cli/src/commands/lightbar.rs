@@ -4,7 +4,6 @@ use crate::cli::LightbarAction;
 use crate::client::{with_rpc_timeout, with_write_rpc_timeout, CliClient};
 use crate::format::*;
 use crate::outln;
-use serde_json::Value;
 
 pub async fn run_lightbar(
     client: &CliClient,
@@ -20,8 +19,8 @@ pub async fn run_lightbar(
                     return Err(1);
                 }
             };
+            let val = parse_daemon_json(&raw, "lightbar settings")?;
             if json_mode {
-                let val: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
                 print_json(&val)?;
             } else {
                 outln!("{}", raw)?;
@@ -36,8 +35,8 @@ pub async fn run_lightbar(
                     return Err(1);
                 }
             };
+            let val = parse_daemon_json(&raw, "lightbar status")?;
             if json_mode {
-                let val: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
                 print_json(&val)?;
             } else {
                 outln!("{}", raw)?;
@@ -45,23 +44,26 @@ pub async fn run_lightbar(
             Ok(())
         }
         LightbarAction::Set { json } => {
+            client.ensure_writable(json_mode)?;
             validate_json_payload(json)?;
             let res = crate::client::unwrap_write_rpc(
                 with_write_rpc_timeout(client.proxy().set_lightbar_settings_json(json)).await,
             );
-            ok(res)
+            ok_json(res, json_mode)
         }
         LightbarAction::Test => {
+            client.ensure_writable(json_mode)?;
             let res = crate::client::unwrap_write_rpc(
                 with_write_rpc_timeout(client.proxy().trigger_lightbar_animation(true)).await,
             );
-            ok(res)
+            ok_json(res, json_mode)
         }
         LightbarAction::Notify => {
+            client.ensure_writable(json_mode)?;
             let res = crate::client::unwrap_write_rpc(
                 with_write_rpc_timeout(client.proxy().trigger_lightbar_animation(false)).await,
             );
-            ok(res)
+            ok_json(res, json_mode)
         }
     }
 }

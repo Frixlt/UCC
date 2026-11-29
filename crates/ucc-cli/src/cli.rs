@@ -293,7 +293,7 @@ pub enum ProfileAction {
     /// Apply profile from JSON string
     Apply {
         /// Profile JSON string
-        #[arg(value_parser = parse_valid_json)]
+        #[arg(id = "payload", value_name = "JSON", value_parser = parse_valid_json)]
         json: String,
     },
 
@@ -301,7 +301,7 @@ pub enum ProfileAction {
     #[command(visible_alias = "create")]
     Save {
         /// Profile JSON string
-        #[arg(value_parser = parse_valid_json)]
+        #[arg(id = "payload", value_name = "JSON", value_parser = parse_valid_json)]
         json: String,
     },
 
@@ -352,7 +352,7 @@ pub enum FanAction {
     /// Apply fan curve tables from JSON
     Apply {
         /// Fan profiles JSON
-        #[arg(value_parser = parse_valid_json)]
+        #[arg(id = "payload", value_name = "JSON", value_parser = parse_valid_json)]
         json: String,
     },
 
@@ -373,7 +373,7 @@ pub enum KeyboardAction {
     /// Apply keyboard backlight configuration JSON
     Set {
         /// Backlight JSON string
-        #[arg(value_parser = parse_valid_json)]
+        #[arg(id = "payload", value_name = "JSON", value_parser = parse_valid_json)]
         json: String,
     },
 
@@ -548,7 +548,7 @@ pub enum LightbarAction {
     /// Set lightbar settings from JSON string
     Set {
         /// Settings JSON string
-        #[arg(value_parser = parse_valid_json)]
+        #[arg(id = "payload", value_name = "JSON", value_parser = parse_valid_json)]
         json: String,
     },
 
@@ -573,7 +573,7 @@ pub enum DevicesAction {
     /// Set power device settings from JSON
     Set {
         /// Device settings JSON
-        #[arg(value_parser = parse_valid_json)]
+        #[arg(id = "payload", value_name = "JSON", value_parser = parse_valid_json)]
         json: String,
     },
 }

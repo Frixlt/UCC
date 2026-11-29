@@ -34,8 +34,10 @@ void pruneFiles() {
 }
 bool openFile() {
   auto &s=state();s.file.close();
-  if(!QDir().mkpath(directory())) {s.error="Cannot create the logs directory: "+directory();return false;}
-  s.path=directory()+"/ucc-gui-"+QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss-zzz")+"-"+QString::number(QCoreApplication::applicationPid())+"-"+QString::number(++s.sequence)+".log";
+  const QString dirPath = directory();
+  if(!QDir().mkpath(dirPath)) {s.error="Cannot create the logs directory: "+dirPath;return false;}
+  QFile::setPermissions(dirPath, QFileDevice::ReadOwner|QFileDevice::WriteOwner|QFileDevice::ExeOwner);
+  s.path=dirPath+"/ucc-gui-"+QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss-zzz")+"-"+QString::number(QCoreApplication::applicationPid())+"-"+QString::number(++s.sequence)+".log";
   s.file.setFileName(s.path);
   if(!s.file.open(QIODevice::WriteOnly|QIODevice::NewOnly)) {s.error=s.file.errorString();return false;}
   s.file.setPermissions(QFileDevice::ReadOwner|QFileDevice::WriteOwner);
@@ -68,20 +70,33 @@ void handler(QtMsgType type,const QMessageLogContext &context,const QString &mes
 }
 bool configure(bool enabled) {
   auto &s=state();std::lock_guard lock(s.mutex);
-  if(enabled) QLoggingCategory::setFilterRules(QStringLiteral("*.debug=true\nqt.*.debug=false"));
-  if(enabled==s.enabled && (!enabled || s.file.isOpen())) return true;
+  if(enabled==s.enabled && (!enabled || s.file.isOpen())) {
+    if(enabled) QLoggingCategory::setFilterRules(QStringLiteral("*.debug=true\nqt.*.debug=false"));
+    return true;
+  }
   if(enabled) {
     if(!openFile()) return false;
+    QLoggingCategory::setFilterRules(QStringLiteral("*.debug=true\nqt.*.debug=false"));
     if(!s.enabled) s.previous=qInstallMessageHandler(handler);
     s.enabled=true;
   } else {
-    qInstallMessageHandler(s.previous);s.enabled=false;
+    qInstallMessageHandler(s.previous);s.previous=nullptr;s.enabled=false;
+    QLoggingCategory::setFilterRules(QString());
     if(s.file.isOpen()) {s.file.write((timestamp()+" INFO File logging stopped\n").toUtf8());s.file.flush();s.file.close();}
   }
   return true;
 }
 }
-QString directory() {return QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation)+"/logs";}
+QString directory() {
+  QString base = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
+  if (base.isEmpty()) {
+    const QString home = QDir::homePath();
+    base = !home.isEmpty()
+      ? home + QStringLiteral("/.local/share/UniwillControlCenter/ucc-gui")
+      : QDir::tempPath() + QStringLiteral("/ucc-gui");
+  }
+  return base + QStringLiteral("/logs");
+}
 QString currentFile() {auto &s=state();std::lock_guard lock(s.mutex);return s.path;}
 QString lastError() {auto &s=state();std::lock_guard lock(s.mutex);return s.error;}
 bool isEnabled() {auto &s=state();std::lock_guard lock(s.mutex);return s.enabled && s.file.isOpen();}

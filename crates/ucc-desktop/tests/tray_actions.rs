@@ -7,7 +7,7 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 use ucc_desktop::activate_or_launch_gui;
 
 struct TempDirGuard {
@@ -93,8 +93,11 @@ async fn r09_preview_tray_fallback_must_not_launch_production_gui_and_reaps_chil
         "unix:path=/nonexistent/ucc_r09_no_preview_owner",
     );
 
-    let _ = activate_or_launch_gui(None, true).await;
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    let res = activate_or_launch_gui(None, true).await;
+    assert!(
+        res.is_err(),
+        "R09: preview activation must fail rather than launching production ucc-gui"
+    );
 
     assert!(
         !marker.exists(),

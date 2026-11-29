@@ -1,3 +1,6 @@
+mod common;
+
+use common::{connect_on_bus, run_cli_on_bus_timeout, PrivateDbusDaemon};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -5,7 +8,6 @@ use std::{
     process::{Command, Output},
     sync::{Arc, Mutex as StdMutex},
 };
-use tokio::sync::Mutex as TokioMutex;
 use ucc_dbus::{
     register_uccd_service, AllowAllAuthorizer, Authorizer, DenyAllAuthorizer, UccdBackend,
     DBUS_SERVICE,
@@ -14,8 +16,6 @@ use zbus::{
     connection::{Builder, Connection},
     zvariant::{OwnedValue, Value as DbusValue},
 };
-
-static CLI_TEST_LOCK: TokioMutex<()> = TokioMutex::const_new(());
 
 #[derive(Default)]
 struct Backend {
@@ -68,20 +68,17 @@ impl UccdBackend for Backend {
     }
 }
 
-async fn serve(backend: Arc<Backend>, auth: Arc<dyn Authorizer>) -> Connection {
-    let conn = Builder::session()
-        .unwrap()
-        .name(DBUS_SERVICE)
-        .unwrap()
-        .build()
-        .await
-        .unwrap();
+async fn serve(
+    daemon: &PrivateDbusDaemon,
+    backend: Arc<Backend>,
+    auth: Arc<dyn Authorizer>,
+) -> Connection {
+    let conn = connect_on_bus(&daemon.address, DBUS_SERVICE).await;
     register_uccd_service(&conn, backend, auth).await.unwrap();
     conn
 }
 
-fn cpp(args: &[&str]) -> Option<Output> {
-    let address = std::env::var("DBUS_SESSION_BUS_ADDRESS").expect("Use dbus-run-session");
+fn cpp(address: &str, args: &[&str]) -> Option<Output> {
     let bin = std::env::var("UCC_AUDIT_CPP_CLI")
         .ok()
         .map(PathBuf::from)
@@ -116,27 +113,21 @@ fn cpp(args: &[&str]) -> Option<Output> {
     )
 }
 
-fn rust(args: &[&str]) -> Output {
-    Command::new("timeout")
-        .arg("8s")
-        .arg(env!("CARGO_BIN_EXE_ucc-cli"))
-        .args(args)
-        .env("UCCD_DBUS_SERVICE", DBUS_SERVICE)
-        .output()
-        .unwrap()
+fn rust(daemon: &PrivateDbusDaemon, args: &[&str]) -> Output {
+    run_cli_on_bus_timeout(&daemon.address, DBUS_SERVICE, "8s", args)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fan_set_uses_baseline_apply_protocol() {
-    let _lock = CLI_TEST_LOCK.lock().await;
+    let daemon = PrivateDbusDaemon::spawn();
     let backend = Arc::new(Backend::default());
-    let _conn = serve(backend.clone(), Arc::new(AllowAllAuthorizer)).await;
-    if let Some(cpp_output) = cpp(&["fan", "set", "fixture"]) {
+    let _conn = serve(&daemon, backend.clone(), Arc::new(AllowAllAuthorizer)).await;
+    if let Some(cpp_output) = cpp(&daemon.address, &["fan", "set", "fixture"]) {
         assert!(cpp_output.status.success(), "{cpp_output:?}");
         assert_eq!(backend.actions.lock().unwrap().as_slice(), ["apply:true"]);
         backend.actions.lock().unwrap().clear();
     }
-    let output = rust(&["fan", "set", "fixture"]);
+    let output = rust(&daemon, &["fan", "set", "fixture"]);
     let journal = backend.actions.lock().unwrap();
     assert!(
         output.status.success() && journal.as_slice() == ["apply:true"],
@@ -146,15 +137,20 @@ async fn fan_set_uses_baseline_apply_protocol() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn status_decodes_baseline_nested_fan_sample() {
-    let _lock = CLI_TEST_LOCK.lock().await;
-    let _conn = serve(Arc::new(Backend::default()), Arc::new(AllowAllAuthorizer)).await;
-    let rust_output = rust(&["status", "--json"]);
+    let daemon = PrivateDbusDaemon::spawn();
+    let _conn = serve(
+        &daemon,
+        Arc::new(Backend::default()),
+        Arc::new(AllowAllAuthorizer),
+    )
+    .await;
+    let rust_output = rust(&daemon, &["status", "--json"]);
     let rust_json: Value =
         serde_json::from_slice(&rust_output.stdout).unwrap_or_else(|_| panic!("{rust_output:?}"));
     assert_eq!(rust_json["cpu"]["fanPercent"], json!(65));
     assert_eq!(rust_json["cpu"]["temperature"], json!(72));
 
-    if let Some(cpp_output) = cpp(&["status", "--json"]) {
+    if let Some(cpp_output) = cpp(&daemon.address, &["status", "--json"]) {
         let cpp_json: Value =
             serde_json::from_slice(&cpp_output.stdout).unwrap_or_else(|_| panic!("{cpp_output:?}"));
         assert_eq!(
@@ -170,16 +166,16 @@ async fn status_decodes_baseline_nested_fan_sample() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unsupported_cpu_mutations_do_not_report_success() {
-    let _lock = CLI_TEST_LOCK.lock().await;
+    let daemon = PrivateDbusDaemon::spawn();
     let backend = Arc::new(Backend::default());
-    let _conn = serve(backend.clone(), Arc::new(AllowAllAuthorizer)).await;
+    let _conn = serve(&daemon, backend.clone(), Arc::new(AllowAllAuthorizer)).await;
     let mut false_success = Vec::new();
     for args in [
         ["cpu", "epp", "power"].as_slice(),
         ["cpu", "frequency", "800", "2500"].as_slice(),
     ] {
         backend.actions.lock().unwrap().clear();
-        let output = rust(args);
+        let output = rust(&daemon, args);
         if output.status.success() && backend.actions.lock().unwrap().is_empty() {
             false_success.push((
                 args.to_vec(),
@@ -192,12 +188,21 @@ async fn unsupported_cpu_mutations_do_not_report_success() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn denied_fnlock_has_error_reply_and_cli_failure() {
-    let _lock = CLI_TEST_LOCK.lock().await;
-    let _conn = serve(Arc::new(Backend::default()), Arc::new(DenyAllAuthorizer)).await;
-    let client = Builder::session().unwrap().build().await.unwrap();
+    let daemon = PrivateDbusDaemon::spawn();
+    let _conn = serve(
+        &daemon,
+        Arc::new(Backend::default()),
+        Arc::new(DenyAllAuthorizer),
+    )
+    .await;
+    let client = Builder::address(daemon.address.as_str())
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
     let proxy = ucc_dbus::UccdProxy::new(&client).await.unwrap();
     let response = proxy.set_fn_lock_status(true).await;
-    let output = rust(&["fnlock", "set", "on"]);
+    let output = rust(&daemon, &["fnlock", "set", "on"]);
     assert!(
         response.is_err() && !output.status.success(),
         "D-Bus={response:?}, CLI={output:?}"
@@ -212,20 +217,14 @@ impl Unrelated {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn owned_bus_name_without_api_is_not_connected_status() {
-    let _lock = CLI_TEST_LOCK.lock().await;
-    let _conn = Builder::session()
-        .unwrap()
-        .name(DBUS_SERVICE)
-        .unwrap()
-        .build()
-        .await
-        .unwrap();
+    let daemon = PrivateDbusDaemon::spawn();
+    let _conn = connect_on_bus(&daemon.address, DBUS_SERVICE).await;
     _conn
         .object_server()
         .at(ucc_dbus::DBUS_PATH, Unrelated)
         .await
         .unwrap();
-    let output = rust(&["status", "--json"]);
+    let output = rust(&daemon, &["status", "--json"]);
     assert_ne!(
         output.status.code(),
         Some(124),

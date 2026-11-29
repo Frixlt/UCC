@@ -4,7 +4,6 @@ use crate::cli::StatemapAction;
 use crate::client::{with_rpc_timeout, with_write_rpc_timeout, CliClient};
 use crate::format::*;
 use crate::outln;
-use serde_json::Value;
 
 pub async fn run_statemap(
     client: &CliClient,
@@ -19,10 +18,7 @@ pub async fn run_statemap(
                     eprintln!("Error: Could not retrieve settings: {err}");
                     1
                 })?;
-            let settings: Value = serde_json::from_str(&raw).map_err(|err| {
-                eprintln!("Error: Invalid settings JSON: {err}");
-                1
-            })?;
+            let settings = parse_daemon_json(&raw, "settings")?;
 
             if json_mode {
                 print_json(&settings)?;
@@ -86,11 +82,12 @@ pub async fn run_statemap(
             Ok(())
         }
         StatemapAction::Set { state, profile_id } => {
+            client.ensure_writable(json_mode)?;
             let res = crate::client::unwrap_write_rpc(
                 with_write_rpc_timeout(client.proxy().set_state_map(state.as_str(), profile_id))
                     .await,
             );
-            ok(res)
+            ok_json(res, json_mode)
         }
     }
 }

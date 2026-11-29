@@ -1,7 +1,10 @@
+mod common;
+
+use common::{connect_on_bus, run_cli_on_bus_timeout, unique_service_name, PrivateDbusDaemon};
 use serde_json::Value;
-use std::{collections::HashMap, process::Command, sync::Arc, time::SystemTime};
+use std::{collections::HashMap, sync::Arc};
 use ucc_dbus::{register_uccd_service, AllowAllAuthorizer, UccdBackend, DBUS_PATH};
-use zbus::{connection::Builder, zvariant::OwnedValue};
+use zbus::zvariant::OwnedValue;
 
 struct WideSample;
 impl UccdBackend for WideSample {
@@ -26,30 +29,13 @@ impl SlowService {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn status_does_not_wrap_out_of_range_dbus_fan_sample() {
-    let unique_id = format!(
-        "{}_{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
-    let bus_name = format!("com.uniwill.uccd.sample_{unique_id}");
-    let conn = Builder::session()
-        .unwrap()
-        .name(bus_name.as_str())
-        .unwrap()
-        .build()
-        .await
-        .unwrap();
+    let daemon = PrivateDbusDaemon::spawn();
+    let bus_name = unique_service_name("sample");
+    let conn = connect_on_bus(&daemon.address, &bus_name).await;
     register_uccd_service(&conn, Arc::new(WideSample), Arc::new(AllowAllAuthorizer))
         .await
         .unwrap();
-    let output = Command::new("timeout")
-        .args(["5s", env!("CARGO_BIN_EXE_ucc-cli"), "status", "--json"])
-        .env("UCCD_DBUS_SERVICE", &bus_name)
-        .output()
-        .unwrap();
+    let output = run_cli_on_bus_timeout(&daemon.address, &bus_name, "5s", &["status", "--json"]);
     assert!(output.status.success(), "{output:?}");
     let data: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert!(
@@ -61,31 +47,14 @@ async fn status_does_not_wrap_out_of_range_dbus_fan_sample() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn post_handshake_status_rpc_has_a_deadline() {
-    let unique_id = format!(
-        "{}_{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
-    let bus_name = format!("com.uniwill.uccd.deadline_{unique_id}");
-    let conn = Builder::session()
-        .unwrap()
-        .name(bus_name.as_str())
-        .unwrap()
-        .build()
-        .await
-        .unwrap();
+    let daemon = PrivateDbusDaemon::spawn();
+    let bus_name = unique_service_name("deadline");
+    let conn = connect_on_bus(&daemon.address, &bus_name).await;
     conn.object_server()
         .at(DBUS_PATH, SlowService)
         .await
         .unwrap();
-    let output = Command::new("timeout")
-        .args(["5s", env!("CARGO_BIN_EXE_ucc-cli"), "status", "--json"])
-        .env("UCCD_DBUS_SERVICE", &bus_name)
-        .output()
-        .unwrap();
+    let output = run_cli_on_bus_timeout(&daemon.address, &bus_name, "5s", &["status", "--json"]);
     assert_ne!(
         output.status.code(),
         Some(124),

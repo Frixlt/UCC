@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Shared isolated D-Bus daemon and CLI runner helpers for `ucc-cli` integration tests.
+
+use std::io::{BufRead, BufReader};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+use zbus::connection::Builder;
+
+static SERVICE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Ephemeral isolated `dbus-daemon --session` instance per test.
+pub struct PrivateDbusDaemon {
+    child: Child,
+    pub address: String,
+}
+
+impl PrivateDbusDaemon {
+    pub fn spawn() -> Self {
+        let mut child = Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("dbus-daemon must be installed to run CLI integration tests");
+        let stdout = child.stdout.take().expect("piped stdout");
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        reader
+            .read_line(&mut line)
+            .expect("failed reading dbus-daemon address");
+        let address = line.trim().to_string();
+        assert!(!address.is_empty(), "empty dbus-daemon address");
+        Self { child, address }
+    }
+}
+
+impl Drop for PrivateDbusDaemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[allow(dead_code)]
+pub fn unique_service_name(tag: &str) -> String {
+    let seq = SERVICE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    format!(
+        "org.test.uccd.{tag}_{}_{}_{}",
+        std::process::id(),
+        nanos,
+        seq
+    )
+}
+
+#[allow(dead_code)]
+pub async fn connect_on_bus(address: &str, bus_name: &str) -> zbus::Connection {
+    Builder::address(address)
+        .expect("dbus address builder")
+        .name(bus_name)
+        .expect("dbus service name")
+        .build()
+        .await
+        .expect("dbus connection")
+}
+
+#[allow(dead_code)]
+pub fn cli_command_on_bus(address: &str, bus_name: &str) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ucc-cli"));
+    cmd.env("DBUS_SESSION_BUS_ADDRESS", address)
+        .env("UCCD_DBUS_SERVICE", bus_name);
+    cmd
+}
+
+#[allow(dead_code)]
+pub fn run_cli_on_bus(address: &str, bus_name: &str, args: &[&str]) -> Output {
+    cli_command_on_bus(address, bus_name)
+        .args(args)
+        .output()
+        .expect("failed to spawn ucc-cli binary")
+}
+
+#[allow(dead_code)]
+pub fn run_cli_on_bus_timeout(
+    address: &str,
+    bus_name: &str,
+    timeout_secs: &str,
+    args: &[&str],
+) -> Output {
+    Command::new("timeout")
+        .arg(timeout_secs)
+        .arg(env!("CARGO_BIN_EXE_ucc-cli"))
+        .args(args)
+        .env("DBUS_SESSION_BUS_ADDRESS", address)
+        .env("UCCD_DBUS_SERVICE", bus_name)
+        .output()
+        .expect("failed to spawn ucc-cli binary under timeout")
+}

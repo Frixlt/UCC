@@ -42,6 +42,7 @@ LightbarTab::LightbarTab(UccdClient *client,QWidget *parent):QWidget(parent),m_c
     mode.color->addItem("Custom…","custom");form->addRow("Color",mode.color);
     mode.custom=new QPushButton("Choose custom color");form->addRow(QString(),mode.custom);
     connect(mode.custom,&QPushButton::clicked,this,[this,i] {
+      if(readOnlyPreview || m_saving) return;
       auto &current=m_modes[static_cast<size_t>(i)];const auto picked=QColorDialog::getColor(current.rgb,this,"Lightbar color");
       if(picked.isValid()) {current.rgb=picked;current.custom->setText("Custom: "+picked.name());current.color->setCurrentIndex(current.color->findData("custom"));}
     });
@@ -55,29 +56,58 @@ LightbarTab::LightbarTab(UccdClient *client,QWidget *parent):QWidget(parent),m_c
   auto *hint=new QLabel("Test uses the saved settings for the current effective power mode and bypasses Silent mode. A disabled mode stays off. Flash and Pulse (stays off) end off; the other animations restore the selected color.");
   hint->setWordWrap(true);hint->setObjectName("muted");layout->addWidget(hint);
   m_status=new QLabel;m_status->setObjectName("lightbarStatus");m_status->setWordWrap(true);layout->addWidget(m_status);layout->addStretch();
+  setControlsEnabled(false);
   connect(reloadButton,&QPushButton::clicked,this,&LightbarTab::reload);
   connect(m_save,&QPushButton::clicked,this,&LightbarTab::save);
   connect(m_test,&QPushButton::clicked,this,[this] {
-    if(readOnlyPreview || !m_client) return;
+    if(readOnlyPreview || m_saving || !m_client || !m_client->isConnected()) return;
+    const auto gen=m_generation;
     m_test->setEnabled(false);
-    m_client->triggerLightbarAnimationAsync(true,this,[this](bool ok,const QString &) {
-      m_test->setEnabled(!readOnlyPreview);
+    m_client->triggerLightbarAnimationAsync(true,this,[this,gen](bool ok,const QString &) {
+      if(gen!=m_generation) return;
+      m_test->setEnabled(m_available && !readOnlyPreview && !m_saving && m_client && m_client->isConnected());
       emit message(ok ? "Lightbar animation started" : "Animation did not start; check hardware, control enable and the current power mode");
       showStatus();
     });
   });
-  connect(m_client,&UccdClient::connectionStatusChanged,this,[this](bool connected){if(connected) reload(); else showStatus();});
-  connect(m_client,&UccdClient::lightbarSettingsChanged,this,[this](const QString &){reload();});
-  connect(m_client,&UccdClient::powerPolicyChanged,this,[this](const QString &){if(isVisible()) showStatus();});
+  if(m_client) {
+    connect(m_client,&UccdClient::connectionStatusChanged,this,[this](bool connected){
+      if(connected) {m_saving=false;reload();}
+      else {++m_generation;m_saving=false;m_available=false;setControlsEnabled(false);m_status->setText("Lightbar status unavailable");}
+    });
+    connect(m_client,&UccdClient::lightbarSettingsChanged,this,[this](const QString &){if(!m_saving) reload();});
+    connect(m_client,&UccdClient::powerPolicyChanged,this,[this](const QString &){if(isVisible() && !m_saving) showStatus();});
+  }
   reload();
 }
+void LightbarTab::setControlsEnabled(bool enabled) {
+  const bool interactive=enabled && !readOnlyPreview && !m_saving && m_client && m_client->isConnected();
+  m_managed->setEnabled(interactive);
+  m_silent->setEnabled(interactive);
+  m_welcome->setEnabled(interactive);
+  m_save->setEnabled(interactive);
+  m_test->setEnabled(interactive);
+  for(auto &mode : m_modes) {
+    mode.enabled->setEnabled(interactive);
+    mode.animation->setEnabled(interactive);
+    mode.color->setEnabled(interactive);
+    mode.brightness->setEnabled(interactive);
+    mode.custom->setEnabled(interactive);
+  }
+}
 void LightbarTab::reload() {
-  readUccdAsync(this,QStringLiteral("GetLightbarSettingsJSON"),{},[this](std::optional<QVariant> val) {
+  if(m_saving) return;
+  const auto gen=++m_generation;
+  readUccdAsync(this,QStringLiteral("GetLightbarSettingsJSON"),{},[this,gen](std::optional<QVariant> val) {
+    if(gen!=m_generation) return;
     const auto doc=val ? QJsonDocument::fromJson(val->toString().toUtf8()) : QJsonDocument();
     const bool available=doc.isObject() && doc.object()["power_settings"].isObject();
-    m_save->setEnabled(available && !readOnlyPreview);m_test->setEnabled(available && !readOnlyPreview);
-    m_managed->setEnabled(available && !readOnlyPreview);m_silent->setEnabled(available && !readOnlyPreview);m_welcome->setEnabled(available && !readOnlyPreview);
-    if(!available) {m_status->setText("Lightbar controls require the updated UCC daemon.");return;}
+    m_available=available;
+    if(!available) {
+      setControlsEnabled(false);
+      m_status->setText("Lightbar controls require the updated UCC daemon.");
+      return;
+    }
     m_settings=doc.object();m_managed->setChecked(m_settings["managed"].toBool());m_silent->setChecked(m_settings["silent_mode"].toBool());m_welcome->setChecked(m_settings["welcome_anim"].toBool());
     for(int i=0;i<3;++i) {
       auto &mode=m_modes[static_cast<size_t>(i)];const auto source=m_settings["power_settings"].toObject()[modes[i]].toObject();
@@ -105,38 +135,57 @@ QJsonObject LightbarTab::collect() const {
   return settings;
 }
 void LightbarTab::save() {
-  if(readOnlyPreview || !m_client) return;
-  const auto payload=QJsonDocument(collect()).toJson(QJsonDocument::Compact).toStdString();
-  m_save->setEnabled(false);
-  m_test->setEnabled(false);
+  if(readOnlyPreview || m_saving || !m_client || !m_client->isConnected()) return;
+  const auto localSettings=collect();
+  m_saving=true;
+  const auto gen=++m_generation;
+  setControlsEnabled(false);
   m_status->setText("Saving lightbar settings...");
-  m_client->setLightbarSettingsJSONAsync(payload,this,[this](bool ok,const QString &errMsg) {
-    readUccdAsync(this,QStringLiteral("GetLightbarStatusJSON"),{},[this,ok,errMsg](std::optional<QVariant> val) {
-      m_save->setEnabled(!readOnlyPreview);
-      m_test->setEnabled(!readOnlyPreview);
-      const auto status=val ? QJsonDocument::fromJson(val->toString().toUtf8()).object() : QJsonObject();
-      if(ok) {
-        if(!status.isEmpty() && !status["ok"].toBool(true) && status["available"].toBool(true)) {
-          const QString err=status["error"].toString();
-          emit message(err.isEmpty() ? QStringLiteral("Lightbar settings could not be applied") : QStringLiteral("Lightbar error: %1").arg(err));
+  readUccdAsync(this,QStringLiteral("GetLightbarSettingsJSON"),{},[this,gen,localSettings](std::optional<QVariant> latestVal) {
+    if(gen!=m_generation) return;
+    auto merged=localSettings;
+    if(latestVal) {
+      const auto latestDoc=QJsonDocument::fromJson(latestVal->toString().toUtf8());
+      if(latestDoc.isObject() && latestDoc.object().contains(QStringLiteral("lid_logo")))
+        merged[QStringLiteral("lid_logo")]=latestDoc.object().value(QStringLiteral("lid_logo"));
+    }
+    m_settings=merged;
+    const auto payload=QJsonDocument(merged).toJson(QJsonDocument::Compact).toStdString();
+    m_client->setLightbarSettingsJSONAsync(payload,this,[this,gen](bool ok,const QString &errMsg) {
+      if(gen!=m_generation) return;
+      readUccdAsync(this,QStringLiteral("GetLightbarStatusJSON"),{},[this,gen,ok,errMsg](std::optional<QVariant> val) {
+        if(gen!=m_generation) return;
+        m_saving=false;
+        const auto status=val ? QJsonDocument::fromJson(val->toString().toUtf8()).object() : QJsonObject();
+        const bool statusReady=!status.isEmpty() && m_client && m_client->isConnected();
+        setControlsEnabled(m_available && statusReady);
+        if(ok) {
+          if(!status.isEmpty() && !status["ok"].toBool(true) && status["available"].toBool(true)) {
+            const QString err=status["error"].toString();
+            emit message(err.isEmpty() ? QStringLiteral("Lightbar settings could not be applied") : QStringLiteral("Lightbar error: %1").arg(err));
+          } else {
+            emit message("Lightbar settings saved and applied");
+          }
         } else {
-          emit message("Lightbar settings saved and applied");
+          const QString err=status["error"].toString().isEmpty() ? errMsg : status["error"].toString();
+          emit message(err.isEmpty() ? QStringLiteral("Lightbar settings could not be saved") : QStringLiteral("Lightbar settings could not be applied: %1").arg(err));
         }
-      } else {
-        const QString err=status["error"].toString().isEmpty() ? errMsg : status["error"].toString();
-        emit message(err.isEmpty() ? QStringLiteral("Lightbar settings could not be saved") : QStringLiteral("Lightbar settings could not be applied: %1").arg(err));
-      }
-      if(status.isEmpty()) {m_status->setText("Lightbar status unavailable");return;}
-      if(!status["available"].toBool()) {m_status->setText("Lightbar hardware not detected. Settings can still be saved.");return;}
-      m_status->setText(QString("%1 zones · Hardware brightness 0–%2 · Mode: %3 · %4").arg(status["zones"].toInt()).arg(status["maxBrightness"].toInt()).arg(status["mode"].toString(),status["managed"].toBool() ? "UCC control enabled" : "UCC control disabled"));
-      if(!status["ok"].toBool(true)) m_status->setText(m_status->text()+" · "+status["error"].toString());
+        if(!statusReady) {m_status->setText("Lightbar status unavailable");return;}
+        if(!status["available"].toBool()) {m_status->setText("Lightbar hardware not detected. Settings can still be saved.");return;}
+        m_status->setText(QString("%1 zones · Hardware brightness 0–%2 · Mode: %3 · %4").arg(status["zones"].toInt()).arg(status["maxBrightness"].toInt()).arg(status["mode"].toString(),status["managed"].toBool() ? "UCC control enabled" : "UCC control disabled"));
+        if(!status["ok"].toBool(true)) m_status->setText(m_status->text()+" · "+status["error"].toString());
+      });
     });
   });
 }
 void LightbarTab::showStatus() {
-  readUccdAsync(this,QStringLiteral("GetLightbarStatusJSON"),{},[this](std::optional<QVariant> val) {
+  const auto gen=m_generation;
+  readUccdAsync(this,QStringLiteral("GetLightbarStatusJSON"),{},[this,gen](std::optional<QVariant> val) {
+    if(gen!=m_generation) return;
     const auto status=val ? QJsonDocument::fromJson(val->toString().toUtf8()).object() : QJsonObject();
-    if(status.isEmpty()) {m_save->setEnabled(false);m_test->setEnabled(false);m_managed->setEnabled(false);m_silent->setEnabled(false);m_welcome->setEnabled(false);m_status->setText("Lightbar status unavailable");return;}
+    const bool statusReady=!status.isEmpty() && m_client && m_client->isConnected();
+    if(!statusReady) {setControlsEnabled(false);m_status->setText("Lightbar status unavailable");return;}
+    setControlsEnabled(m_available);
     if(!status["available"].toBool()) {m_status->setText("Lightbar hardware not detected. Settings can still be saved.");return;}
     m_status->setText(QString("%1 zones · Hardware brightness 0–%2 · Mode: %3 · %4").arg(status["zones"].toInt()).arg(status["maxBrightness"].toInt()).arg(status["mode"].toString(),status["managed"].toBool() ? "UCC control enabled" : "UCC control disabled"));
     if(!status["ok"].toBool(true)) m_status->setText(m_status->text()+" · "+status["error"].toString());
@@ -161,7 +210,7 @@ LogoTab::LogoTab(UccdClient *client,QWidget *parent):QWidget(parent),m_client(cl
   m_brightness=new Brightness;m_brightness->setRange(0,255);m_brightness->setValue(255);m_brightness->setObjectName("lidLogoBrightness");form->addRow("Brightness (0–255)",m_brightness);
   m_colorButton=new QPushButton("Color: #ffffff");m_colorButton->setObjectName("lidLogoColor");form->addRow("Color",m_colorButton);
   connect(m_colorButton,&QPushButton::clicked,this,[this] {
-    if(readOnlyPreview) return;
+    if(readOnlyPreview || m_saving) return;
     const auto picked=QColorDialog::getColor(m_rgb,this,"Lid logo color");
     if(picked.isValid()) {m_rgb=picked;m_colorButton->setText("Color: "+picked.name());}
   });
@@ -175,20 +224,37 @@ LogoTab::LogoTab(UccdClient *client,QWidget *parent):QWidget(parent),m_client(cl
   m_status=new QLabel;m_status->setObjectName("lidLogoStatus");m_status->setWordWrap(true);layout->addWidget(m_status);
   layout->addStretch(1);
 
+  setControlsEnabled(false);
   connect(reloadButton,&QPushButton::clicked,this,&LogoTab::reload);
   connect(m_save,&QPushButton::clicked,this,&LogoTab::save);
-  connect(m_client,&UccdClient::connectionStatusChanged,this,[this](bool connected){if(connected) reload(); else showStatus();});
-  connect(m_client,&UccdClient::lightbarSettingsChanged,this,[this](const QString &){reload();});
+  if(m_client) {
+    connect(m_client,&UccdClient::connectionStatusChanged,this,[this](bool connected){
+      if(connected) {m_saving=false;reload();}
+      else {++m_generation;m_saving=false;m_hasLidLogo=false;setControlsEnabled(false);m_status->setText("Lid logo status unavailable");}
+    });
+    connect(m_client,&UccdClient::lightbarSettingsChanged,this,[this](const QString &){if(!m_saving) reload();});
+  }
   reload();
 }
 
+void LogoTab::setControlsEnabled(bool enabled) {
+  const bool interactive=enabled && m_hasLidLogo && !readOnlyPreview && !m_saving && m_client && m_client->isConnected();
+  m_enabled->setEnabled(interactive);
+  m_brightness->setEnabled(interactive);
+  m_colorButton->setEnabled(interactive);
+  m_save->setEnabled(interactive);
+}
+
 void LogoTab::reload() {
-  readUccdAsync(this,QStringLiteral("GetLightbarSettingsJSON"),{},[this](std::optional<QVariant> val) {
+  if(m_saving) return;
+  const auto gen=++m_generation;
+  readUccdAsync(this,QStringLiteral("GetLightbarSettingsJSON"),{},[this,gen](std::optional<QVariant> val) {
+    if(gen!=m_generation) return;
     const auto doc=val ? QJsonDocument::fromJson(val->toString().toUtf8()) : QJsonDocument();
     const bool available=doc.isObject() && doc.object()["power_settings"].isObject();
     if(!available) {
       m_hasLidLogo=false;
-      m_enabled->setEnabled(false);m_brightness->setEnabled(false);m_colorButton->setEnabled(false);m_save->setEnabled(false);
+      setControlsEnabled(false);
       m_status->setText("Lid logo controls require the updated UCC daemon.");
       return;
     }
@@ -211,40 +277,51 @@ void LogoTab::reload() {
 }
 
 void LogoTab::save() {
-  if(readOnlyPreview || !m_hasLidLogo || !m_client) return;
+  if(readOnlyPreview || m_saving || !m_hasLidLogo || !m_client || !m_client->isConnected()) return;
   QJsonObject logo;
   logo["enabled"]=m_enabled->isChecked();
   logo["brightness"]=m_brightness->value();
   logo["color"]=QJsonArray{m_rgb.red(),m_rgb.green(),m_rgb.blue()};
-  m_save->setEnabled(false);
+  m_saving=true;
+  const auto gen=++m_generation;
+  setControlsEnabled(false);
   m_status->setText("Saving lid logo settings...");
-  readUccdAsync(this,QStringLiteral("GetLightbarSettingsJSON"),{},[this,logo](std::optional<QVariant> latestVal) {
+  readUccdAsync(this,QStringLiteral("GetLightbarSettingsJSON"),{},[this,gen,logo](std::optional<QVariant> latestVal) {
+    if(gen!=m_generation) return;
     auto merged=m_settings;
     if(latestVal) {
       const auto latestDoc=QJsonDocument::fromJson(latestVal->toString().toUtf8());
       if(latestDoc.isObject() && latestDoc.object()["power_settings"].isObject()) merged=latestDoc.object();
     }
     merged["lid_logo"]=logo;
+    m_settings=merged;
     const auto payload=QJsonDocument(merged).toJson(QJsonDocument::Compact).toStdString();
-    m_client->setLightbarSettingsJSONAsync(payload,this,[this](bool ok,const QString &errMsg) {
-      readUccdAsync(this,QStringLiteral("GetLightbarStatusJSON"),{},[this,ok,errMsg](std::optional<QVariant> val) {
+    m_client->setLightbarSettingsJSONAsync(payload,this,[this,gen](bool ok,const QString &errMsg) {
+      if(gen!=m_generation) return;
+      readUccdAsync(this,QStringLiteral("GetLightbarStatusJSON"),{},[this,gen,ok,errMsg](std::optional<QVariant> val) {
+        if(gen!=m_generation) return;
+        m_saving=false;
         const auto status=val ? QJsonDocument::fromJson(val->toString().toUtf8()).object() : QJsonObject();
-        m_save->setEnabled(m_hasLidLogo && !readOnlyPreview);
+        const bool statusReady=!status.isEmpty() && m_client && m_client->isConnected();
         if(ok) {
-          emit message("Lid logo settings saved and applied");
+          if(!status.isEmpty() && !status["ok"].toBool(true) && status["hasLidLogo"].toBool(true)) {
+            const QString err=status["error"].toString();
+            emit message(err.isEmpty() ? QStringLiteral("Lid logo settings could not be applied") : QStringLiteral("Lid logo error: %1").arg(err));
+          } else {
+            emit message("Lid logo settings saved and applied");
+          }
         } else {
           const QString err=status["error"].toString().isEmpty() ? errMsg : status["error"].toString();
           emit message(err.isEmpty() ? QStringLiteral("Lid logo settings could not be applied") : QStringLiteral("Lid logo error: %1").arg(err));
         }
-        if(status.isEmpty()) {
+        if(!statusReady) {
           m_hasLidLogo=false;
-          m_enabled->setEnabled(false);m_brightness->setEnabled(false);m_colorButton->setEnabled(false);m_save->setEnabled(false);
+          setControlsEnabled(false);
           m_status->setText("Lid logo status unavailable");
           return;
         }
         m_hasLidLogo=status["hasLidLogo"].toBool();
-        const bool interactive=m_hasLidLogo && !readOnlyPreview;
-        m_enabled->setEnabled(interactive);m_brightness->setEnabled(interactive);m_colorButton->setEnabled(interactive);m_save->setEnabled(interactive);
+        setControlsEnabled(true);
         if(!m_hasLidLogo) {
           m_status->setText("Lid logo LED hardware not detected on this device.");
           return;
@@ -257,17 +334,19 @@ void LogoTab::save() {
 }
 
 void LogoTab::showStatus() {
-  readUccdAsync(this,QStringLiteral("GetLightbarStatusJSON"),{},[this](std::optional<QVariant> val) {
+  const auto gen=m_generation;
+  readUccdAsync(this,QStringLiteral("GetLightbarStatusJSON"),{},[this,gen](std::optional<QVariant> val) {
+    if(gen!=m_generation) return;
     const auto status=val ? QJsonDocument::fromJson(val->toString().toUtf8()).object() : QJsonObject();
-    if(status.isEmpty()) {
+    const bool statusReady=!status.isEmpty() && m_client && m_client->isConnected();
+    if(!statusReady) {
       m_hasLidLogo=false;
-      m_enabled->setEnabled(false);m_brightness->setEnabled(false);m_colorButton->setEnabled(false);m_save->setEnabled(false);
+      setControlsEnabled(false);
       m_status->setText("Lid logo status unavailable");
       return;
     }
     m_hasLidLogo=status["hasLidLogo"].toBool();
-    const bool interactive=m_hasLidLogo && !readOnlyPreview;
-    m_enabled->setEnabled(interactive);m_brightness->setEnabled(interactive);m_colorButton->setEnabled(interactive);m_save->setEnabled(interactive);
+    setControlsEnabled(true);
     if(!m_hasLidLogo) {
       m_status->setText("Lid logo LED hardware not detected on this device.");
       return;

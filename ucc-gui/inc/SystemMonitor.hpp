@@ -20,7 +20,9 @@
 #include <QStringList>
 #include <QTimer>
 #include <QElapsedTimer>
+#include <limits>
 #include <memory>
+#include <optional>
 #include "UccdClient.hpp"
 
 namespace ucc
@@ -109,7 +111,10 @@ public:
   int dGpuCtgpW() const { return m_dGpuCtgpW; }
   int dGpuDynamicBoostW() const { return m_dGpuDynamicBoostW; }
 
-  void applyMonitoringSnapshot( const QVariantMap &snapshot, bool allowBrightnessUpdate = true );
+  void applyMonitoringSnapshot( const QVariantMap &snapshot,
+                                bool allowBrightnessUpdate = true,
+                                bool allowWebcamUpdate = true,
+                                bool allowFnLockUpdate = true );
   QString waterCoolerFanSpeed() const { return m_waterCoolerFanSpeed; }
   QString waterCoolerPumpLevel() const { return m_waterCoolerPumpLevel; }
   int displayBrightness() const { return m_displayBrightness; }
@@ -188,6 +193,7 @@ private slots:
 
 private:
   void initializeChargingState();
+  void resetMetrics();
 
   std::unique_ptr< UccdClient > m_ownedClient;
   UccdClient *m_client = nullptr;
@@ -196,25 +202,25 @@ private:
   bool m_metricsPending = false;
   unsigned m_monitorGeneration = 0;
 
-  QString m_cpuUsage = "0%";
-  QString m_cpuTemp = "0°C";
-  QString m_cpuFrequency = "0 MHz";
-  QString m_cpuPower = "0 W";
-  QString m_gpuTemp = "0°C";
-  QString m_gpuFrequency = "0 MHz";
-  QString m_gpuPower = "0 W";
-  QString m_iGpuFrequency = "0 MHz";
-  QString m_iGpuPower = "0 W";
-  QString m_iGpuTemp = "0\u00b0C";
-  QString m_fanSpeed = "0 RPM";
-  QString m_gpuFanSpeed = "0 RPM";
+  QString m_cpuUsage = "--";
+  QString m_cpuTemp = "--";
+  QString m_cpuFrequency = "--";
+  QString m_cpuPower = "--";
+  QString m_gpuTemp = "--";
+  QString m_gpuFrequency = "--";
+  QString m_gpuPower = "--";
+  QString m_iGpuFrequency = "--";
+  QString m_iGpuPower = "--";
+  QString m_iGpuTemp = "--";
+  QString m_fanSpeed = "--";
+  QString m_gpuFanSpeed = "--";
   int m_cpuFanRpm = -1;
   int m_gpuFanRpm = -1;
   int m_dGpuComputeUtil    = -1;
   int m_dGpuMemoryUtil     = -1;
   int m_dGpuPstate         = -1;
-  int m_dGpuGrClockOffset  = -999;
-  int m_dGpuMemClockOffset = -999;
+  int m_dGpuGrClockOffset  = std::numeric_limits<int>::min();
+  int m_dGpuMemClockOffset = std::numeric_limits<int>::min();
   int m_cpuPl1W = -1;
   int m_cpuPl2W = -1;
   int m_cpuPl4W = -1;
@@ -229,7 +235,13 @@ private:
   int m_queuedBrightness = -1;
   unsigned m_brightnessRevision = 0;
   bool m_webcamEnabled = true;
+  bool m_webcamPending = false;
+  std::optional< bool > m_queuedWebcamEnabled;
+  unsigned m_webcamRevision = 0;
   bool m_fnLock = false;
+  bool m_fnLockPending = false;
+  std::optional< bool > m_queuedFnLock;
+  unsigned m_fnLockRevision = 0;
   bool m_monitoringActive = false;
   bool m_isACPower = false;
 

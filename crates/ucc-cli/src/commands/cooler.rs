@@ -55,24 +55,28 @@ pub async fn run_cooler(
             Ok(())
         }
         CoolerAction::Enable => {
+            client.ensure_writable(json_mode)?;
             let res = crate::client::unwrap_write_rpc(
                 with_write_rpc_timeout(client.proxy().enable_water_cooler(true)).await,
             );
-            ok(res)
+            ok_json(res, json_mode)
         }
         CoolerAction::Disable => {
+            client.ensure_writable(json_mode)?;
             let res = crate::client::unwrap_write_rpc(
                 with_write_rpc_timeout(client.proxy().enable_water_cooler(false)).await,
             );
-            ok(res)
+            ok_json(res, json_mode)
         }
         CoolerAction::Fan { percent } => {
+            client.ensure_writable(json_mode)?;
             let res = crate::client::unwrap_write_rpc(
                 with_write_rpc_timeout(client.proxy().set_water_cooler_fan_speed(*percent)).await,
             );
-            ok(res)
+            ok_json(res, json_mode)
         }
         CoolerAction::Pump { code } => {
+            client.ensure_writable(json_mode)?;
             if !matches!(*code, 0 | 2 | 3 | 4) {
                 eprintln!(
                     "Error: invalid pump voltage code {code} (allowed: 0=11V High, 2=7V Low, 3=8V Med, 4=Off; 1=12V rejected)"
@@ -82,22 +86,24 @@ pub async fn run_cooler(
             let res = crate::client::unwrap_write_rpc(
                 with_write_rpc_timeout(client.proxy().set_water_cooler_pump_voltage(*code)).await,
             );
-            ok(res)
+            ok_json(res, json_mode)
         }
         CoolerAction::Led { r, g, b, mode } => {
+            client.ensure_writable(json_mode)?;
             let res = crate::client::unwrap_write_rpc(
                 with_write_rpc_timeout(
                     client.proxy().set_water_cooler_led_color(*r, *g, *b, *mode),
                 )
                 .await,
             );
-            ok(res)
+            ok_json(res, json_mode)
         }
         CoolerAction::LedOff => {
+            client.ensure_writable(json_mode)?;
             let res = crate::client::unwrap_write_rpc(
                 with_write_rpc_timeout(client.proxy().turn_off_water_cooler_led()).await,
             );
-            ok(res)
+            ok_json(res, json_mode)
         }
     }
 }

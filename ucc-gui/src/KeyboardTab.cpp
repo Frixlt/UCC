@@ -1,4 +1,5 @@
 #include "FluentTheme.hpp"
+#include "PreviewMode.hpp"
 #include <QScrollArea>
 /*
  * This program is free software: you can redistribute it and/or modify
@@ -32,6 +33,8 @@
 #include <QJsonArray>
 #include <QMessageBox>
 #include <QInputDialog>
+#include <QPointer>
+#include <QSignalBlocker>
 #include <QUuid>
 
 namespace ucc
@@ -56,11 +59,14 @@ void MainWindow::connectKeyboardBacklightPageWidgets()
       onKeyboardProfileChanged( m_keyboardProfileCombo->itemData( index ).toString() );
   } );
 
-  connect( m_keyboardProfileCombo->lineEdit(), &QLineEdit::editingFinished,
-           this, &MainWindow::onKeyboardProfileComboRenamed );
+  if ( auto *lineEdit = m_keyboardProfileCombo->lineEdit() )
+  {
+    connect( lineEdit, &QLineEdit::editingFinished,
+             this, &MainWindow::onKeyboardProfileComboRenamed );
 
-  connect( m_keyboardProfileCombo->lineEdit(), &QLineEdit::textChanged,
-           this, [this]() { updateKeyboardProfileButtonStates(); } );
+    connect( lineEdit, &QLineEdit::textChanged,
+             this, [this]() { updateKeyboardProfileButtonStates(); } );
+  }
 
   connect( m_copyKeyboardProfileButton, &QPushButton::clicked,
            this, &MainWindow::onCopyKeyboardProfileClicked );
@@ -86,7 +92,7 @@ void MainWindow::setupKeyboardBacklightPage( QTabWidget *targetTabs )
   profileLayout->setSpacing(12);
   QLabel *profileLabel = new QLabel( "Keyboard Profile:" );
   m_keyboardProfileCombo = new QComboBox();
-  m_keyboardProfileCombo->setEditable( true );
+  m_keyboardProfileCombo->setEditable( !readOnlyPreview );
   m_keyboardProfileCombo->setInsertPolicy( QComboBox::NoInsert );
   m_keyboardProfileCombo->setSizeAdjustPolicy( QComboBox::AdjustToMinimumContentsLengthWithIcon );
   m_keyboardProfileCombo->setMinimumContentsLength( 10 );
@@ -139,6 +145,7 @@ void MainWindow::setupKeyboardBacklightPage( QTabWidget *targetTabs )
         m_keyboardBrightnessSlider->setMinimum( 0 );
         m_keyboardBrightnessSlider->setMaximum( maxBrightness );
         m_keyboardBrightnessSlider->setValue( maxBrightness );
+        m_keyboardBrightnessSlider->setEnabled( !readOnlyPreview );
         m_keyboardBrightnessValueLabel = new QLabel( QString::number( maxBrightness ) );
         m_keyboardBrightnessValueLabel->setMinimumWidth( 40 );
 
@@ -153,6 +160,7 @@ void MainWindow::setupKeyboardBacklightPage( QTabWidget *targetTabs )
           m_keyboardColorLabel = new QLabel( "Color:" );
           m_keyboardColorLabel->setObjectName("muted");
           m_keyboardColorButton = new QPushButton( "Choose Color" );
+          m_keyboardColorButton->setEnabled( !readOnlyPreview );
           brightnessLayout->addWidget( m_keyboardColorLabel );
           brightnessLayout->addWidget( m_keyboardColorButton );
         }
@@ -172,6 +180,7 @@ void MainWindow::setupKeyboardBacklightPage( QTabWidget *targetTabs )
           }
           m_keyboardVisualizer = new KeyboardVisualizerWidget( zones, maxBrightness, keyboardWidget,
                                                                calibrated, caps["ledIds"].toArray() );
+          m_keyboardVisualizer->setEnabled( !readOnlyPreview );
           lightingLayout->addWidget(m_keyboardVisualizer);
           m_keyboardVisualizer->setMinimumHeight(300);m_keyboardVisualizer->setMaximumHeight(380);
         }
@@ -189,6 +198,8 @@ void MainWindow::setupKeyboardBacklightPage( QTabWidget *targetTabs )
     QLabel *noSupportLabel = new QLabel( "Keyboard backlight not available." );
     lightingLayout->addWidget(noSupportLabel);
   }
+
+  updateKeyboardProfileButtonStates();
 
   mainLayout->addStretch();
   if ( targetTabs )
@@ -232,16 +243,16 @@ void MainWindow::reloadKeyboardProfiles()
 
 void MainWindow::updateKeyboardProfileButtonStates()
 {
-  if ( not m_keyboardProfileCombo or not m_copyKeyboardProfileButton or not m_removeKeyboardProfileButton )
+  if ( not m_keyboardProfileCombo or not m_copyKeyboardProfileButton or not m_removeKeyboardProfileButton or not m_saveKeyboardProfileButton )
     return;
 
   bool hasProfile = ( m_keyboardProfileCombo->count() > 0 );
   bool hasSelection = hasProfile || !m_keyboardProfileCombo->currentText().trimmed().isEmpty();
   bool canRemove = ( m_keyboardProfileCombo->count() > 1 ); // Keep at least one profile
 
-  m_copyKeyboardProfileButton->setEnabled( hasProfile );
-  m_saveKeyboardProfileButton->setEnabled( hasSelection );
-  m_removeKeyboardProfileButton->setEnabled( canRemove );
+  m_copyKeyboardProfileButton->setEnabled( hasProfile && !readOnlyPreview );
+  m_saveKeyboardProfileButton->setEnabled( hasSelection && !readOnlyPreview );
+  m_removeKeyboardProfileButton->setEnabled( canRemove && !readOnlyPreview );
 }
 
 void MainWindow::updateKeyboardAppearanceLabels()
@@ -267,7 +278,7 @@ void MainWindow::onKeyboardBrightnessChanged( int value )
 {
   updateKeyboardAppearanceLabels();
 
-  if ( m_initializing )
+  if ( m_initializing || readOnlyPreview )
     return;
 
   // Update visualizer preview - block colorsChanged signal to avoid double hardware write
@@ -286,9 +297,15 @@ void MainWindow::onKeyboardBrightnessChanged( int value )
     {
       QJsonDocument doc( statesArray );
       m_UccdClient->setKeyboardBacklightAsync( doc.toJson( QJsonDocument::Compact ).toStdString(), this,
-        [this]( bool ok, const QString & ) {
+        [this]( bool ok, const QString &err ) {
           if ( !ok && !m_closing )
-            statusBar()->showMessage( "Failed to set keyboard backlight", 3000 );
+          {
+            statusBar()->showMessage(
+              err.isEmpty() ? QStringLiteral( "Failed to set keyboard backlight" )
+                            : QStringLiteral( "Failed to set keyboard backlight: %1" ).arg( err ),
+              4000 );
+            refreshKeyboardLightingState();
+          }
         } );
     }
   }
@@ -307,17 +324,47 @@ void MainWindow::onKeyboardBrightnessChanged( int value )
 
     QJsonDocument doc( statesArray );
     m_UccdClient->setKeyboardBacklightAsync( doc.toJson( QJsonDocument::Compact ).toStdString(), this,
-      [this]( bool ok, const QString & ) {
+      [this]( bool ok, const QString &err ) {
         if ( !ok && !m_closing )
-          statusBar()->showMessage( "Failed to set keyboard backlight", 3000 );
+        {
+          statusBar()->showMessage(
+            err.isEmpty() ? QStringLiteral( "Failed to set keyboard backlight" )
+                          : QStringLiteral( "Failed to set keyboard backlight: %1" ).arg( err ),
+            4000 );
+          readUccdAsync( this, QStringLiteral( "GetKeyboardBacklightStatesJSON" ), {},
+            [this]( std::optional< QVariant > val ) {
+              if ( m_closing || !val )
+                return;
+              const QJsonDocument statesDoc = QJsonDocument::fromJson( val->toString().toUtf8() );
+              if ( statesDoc.isArray() && !statesDoc.array().isEmpty() )
+              {
+                const QJsonObject first = statesDoc.array().first().toObject();
+                const int hwBrightness = first["brightness"].toInt( -1 );
+                if ( hwBrightness >= 0 && m_keyboardBrightnessSlider )
+                {
+                  const QSignalBlocker sliderBlocker( m_keyboardBrightnessSlider );
+                  m_keyboardBrightnessSlider->setValue( hwBrightness );
+                  updateKeyboardAppearanceLabels();
+                }
+                if ( first.contains( "red" ) && first.contains( "green" ) && first.contains( "blue" ) )
+                  m_singleZoneKeyboardColor = QColor( first["red"].toInt(), first["green"].toInt(), first["blue"].toInt() );
+              }
+            } );
+        }
       } );
   }
 }
 
 void MainWindow::onKeyboardColorClicked()
 {
+  if ( readOnlyPreview )
+    return;
+
   // Open color dialog
+  QPointer< MainWindow > self( this );
   QColor color = QColorDialog::getColor( Qt::white, this, "Choose Keyboard Color", QColorDialog::DontUseNativeDialog );
+  if ( !self || m_closing )
+    return;
   if ( color.isValid() )
   {
     // Update visualizer if it exists
@@ -326,6 +373,7 @@ void MainWindow::onKeyboardColorClicked()
     else
     {
       // Fallback for single zone keyboards
+      const QColor previousColor = m_singleZoneKeyboardColor;
       m_singleZoneKeyboardColor = color;
       int brightness = m_keyboardBrightnessSlider->value();
 
@@ -342,9 +390,15 @@ void MainWindow::onKeyboardColorClicked()
       QString json = doc.toJson( QJsonDocument::Compact );
 
       m_UccdClient->setKeyboardBacklightAsync( json.toStdString(), this,
-        [this]( bool ok, const QString & ) {
+        [this, previousColor]( bool ok, const QString &err ) {
           if ( !ok && !m_closing )
-            statusBar()->showMessage( "Failed to set keyboard backlight", 3000 );
+          {
+            m_singleZoneKeyboardColor = previousColor;
+            statusBar()->showMessage(
+              err.isEmpty() ? QStringLiteral( "Failed to set keyboard backlight" )
+                            : QStringLiteral( "Failed to set keyboard backlight: %1" ).arg( err ),
+              4000 );
+          }
         } );
     }
   }
@@ -353,7 +407,7 @@ void MainWindow::onKeyboardColorClicked()
 void MainWindow::onKeyboardVisualizerColorsChanged()
 {
   updateKeyboardAppearanceLabels();
-  if ( m_initializing )
+  if ( m_initializing || readOnlyPreview )
     return;
 
   if ( not m_keyboardVisualizer )
@@ -368,9 +422,15 @@ void MainWindow::onKeyboardVisualizerColorsChanged()
   QString json = doc.toJson( QJsonDocument::Compact );
 
   m_UccdClient->setKeyboardBacklightAsync( json.toStdString(), this,
-    [this]( bool ok, const QString & ) {
+    [this]( bool ok, const QString &err ) {
       if ( !ok && !m_closing )
-        statusBar()->showMessage( "Failed to set keyboard backlight", 3000 );
+      {
+        statusBar()->showMessage(
+          err.isEmpty() ? QStringLiteral( "Failed to set keyboard backlight" )
+                        : QStringLiteral( "Failed to set keyboard backlight: %1" ).arg( err ),
+          4000 );
+        refreshKeyboardLightingState();
+      }
     } );
 }
 
@@ -447,7 +507,7 @@ void MainWindow::onKeyboardProfileChanged(const QString& profileId)
 
   // Send the states to hardware, wrapped with the keyboard profile ID
   // so uccd can notify other clients about the profile selection change.
-  if ( !statesArray.isEmpty() )
+  if ( !statesArray.isEmpty() && !readOnlyPreview )
   {
     QJsonObject wrapper;
     wrapper[ "keyboardProfileId" ] = profileId;
@@ -456,9 +516,15 @@ void MainWindow::onKeyboardProfileChanged(const QString& profileId)
     wrapper[ "states" ] = statesArray;
     QJsonDocument wrapperDoc( wrapper );
     m_UccdClient->setKeyboardBacklightAsync( wrapperDoc.toJson( QJsonDocument::Compact ).toStdString(), this,
-      [this]( bool ok, const QString & ) {
+      [this]( bool ok, const QString &err ) {
         if ( !ok && !m_closing )
-          statusBar()->showMessage( "Failed to apply keyboard profile", 3000 );
+        {
+          statusBar()->showMessage(
+            err.isEmpty() ? QStringLiteral( "Failed to apply keyboard profile" )
+                          : QStringLiteral( "Failed to apply keyboard profile: %1" ).arg( err ),
+            4000 );
+          refreshKeyboardLightingState();
+        }
       } );
   }
 
@@ -488,6 +554,9 @@ void MainWindow::onKeyboardProfileChanged(const QString& profileId)
 
 void MainWindow::onCopyKeyboardProfileClicked()
 {
+  if ( readOnlyPreview )
+    return;
+
   QString currentId = m_keyboardProfileCombo->currentData().toString();
   QString currentName = m_keyboardProfileCombo->currentText();
 
@@ -514,7 +583,7 @@ void MainWindow::onCopyKeyboardProfileClicked()
       return;
     }
     m_profileManager->setKeyboardProfileAsync( newId, name, json, this,
-      [this, newId, currentName, name]( bool ok, const QString & ) {
+      [this, newId, currentName, name]( bool ok, const QString &err ) {
         if ( m_closing )
           return;
         if ( ok )
@@ -527,7 +596,10 @@ void MainWindow::onCopyKeyboardProfileClicked()
         }
         else
         {
-          QMessageBox::warning( this, "Copy Failed", "Failed to copy keyboard profile." );
+          QMessageBox::warning(
+            this, "Copy Failed",
+            err.isEmpty() ? QStringLiteral( "Failed to copy keyboard profile." )
+                          : QStringLiteral( "Failed to copy keyboard profile: %1" ).arg( err ) );
         }
       } );
   };
@@ -572,6 +644,9 @@ void MainWindow::onCopyKeyboardProfileClicked()
 
 void MainWindow::onSaveKeyboardProfileClicked()
 {
+  if ( readOnlyPreview )
+    return;
+
   QString currentId = m_keyboardProfileCombo->currentData().toString();
   QString currentName = m_keyboardProfileCombo->currentText().trimmed();
 
@@ -591,13 +666,66 @@ void MainWindow::onSaveKeyboardProfileClicked()
       return;
     }
     m_profileManager->setKeyboardProfileAsync( currentId, currentName, json, this,
-      [this, currentName]( bool ok, const QString & ) {
+      [this, currentId, currentName, json]( bool ok, const QString &err ) {
         if ( m_closing )
           return;
-        if ( ok )
-          statusBar()->showMessage( QString("Keyboard profile '%1' saved and applied").arg(currentName) );
+        if ( !ok )
+        {
+          QMessageBox::warning(
+            this, "Save Failed",
+            err.isEmpty() ? QStringLiteral( "Failed to save keyboard profile." )
+                          : QStringLiteral( "Failed to save keyboard profile: %1" ).arg( err ) );
+          return;
+        }
+
+        // Select the saved profile (especially when newly created) without firing a duplicate apply
+        if ( m_keyboardProfileCombo )
+        {
+          int savedIdx = m_keyboardProfileCombo->findData( currentId );
+          if ( savedIdx < 0 )
+          {
+            reloadKeyboardProfiles();
+            savedIdx = m_keyboardProfileCombo->findData( currentId );
+          }
+          if ( savedIdx >= 0 && m_keyboardProfileCombo->currentIndex() != savedIdx )
+          {
+            const QSignalBlocker blocker( m_keyboardProfileCombo );
+            m_keyboardProfileCombo->setCurrentIndex( savedIdx );
+          }
+        }
+        updateKeyboardProfileButtonStates();
+
+        // Apply the saved profile to hardware via SetKeyboardBacklightStatesJSON
+        const QJsonDocument doc = QJsonDocument::fromJson( json.toUtf8() );
+        QJsonObject wrapper = doc.isObject() ? doc.object() : QJsonObject{};
+        wrapper[ QStringLiteral( "keyboardProfileId" ) ] = currentId;
+        const QJsonArray states = wrapper[ QStringLiteral( "states" ) ].toArray();
+        if ( !states.isEmpty() )
+        {
+          const std::string applyPayload = QJsonDocument( wrapper ).toJson( QJsonDocument::Compact ).toStdString();
+          m_UccdClient->setKeyboardBacklightAsync( applyPayload, this,
+            [this, currentName]( bool applyOk, const QString &applyErr ) {
+              if ( m_closing )
+                return;
+              if ( applyOk )
+              {
+                statusBar()->showMessage( QString("Keyboard profile '%1' saved and applied").arg(currentName) );
+              }
+              else
+              {
+                statusBar()->showMessage(
+                  applyErr.isEmpty()
+                    ? QStringLiteral( "Keyboard profile '%1' saved, but failed to apply" ).arg( currentName )
+                    : QStringLiteral( "Keyboard profile '%1' saved, but failed to apply: %2" ).arg( currentName, applyErr ),
+                  4000 );
+                refreshKeyboardLightingState();
+              }
+            } );
+        }
         else
-          QMessageBox::warning( this, "Save Failed", "Failed to save keyboard profile." );
+        {
+          statusBar()->showMessage( QString("Keyboard profile '%1' saved").arg(currentName) );
+        }
       } );
   };
 
@@ -634,6 +762,9 @@ void MainWindow::onSaveKeyboardProfileClicked()
 
 void MainWindow::onRemoveKeyboardProfileClicked()
 {
+  if ( readOnlyPreview )
+    return;
+
   QString currentId = m_keyboardProfileCombo->currentData().toString();
   QString currentName = m_keyboardProfileCombo->currentText();
 
@@ -668,21 +799,28 @@ void MainWindow::onRemoveKeyboardProfileClicked()
   }
 
   // Confirm deletion
+  QPointer< MainWindow > self( this );
   QMessageBox::StandardButton reply = QMessageBox::question(
     this, "Remove Keyboard Profile",
     confirmMessage,
     QMessageBox::Yes | QMessageBox::No
   );
 
+  if ( !self || m_closing )
+    return;
+
   if ( reply == QMessageBox::Yes )
   {
     m_profileManager->deleteKeyboardProfileAsync( currentId, this,
-      [this, currentName]( bool ok, const QString & ) {
+      [this, currentName]( bool ok, const QString &err ) {
         if ( m_closing )
           return;
         if ( !ok )
         {
-          QMessageBox::warning(this, "Remove Failed", "Failed to remove custom keyboard profile.");
+          QMessageBox::warning(
+            this, "Remove Failed",
+            err.isEmpty() ? QStringLiteral( "Failed to remove custom keyboard profile." )
+                          : QStringLiteral( "Failed to remove custom keyboard profile: %1" ).arg( err ) );
           return;
         }
         QString newId = m_keyboardProfileCombo->currentData().toString();

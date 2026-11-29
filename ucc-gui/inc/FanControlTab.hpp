@@ -166,6 +166,19 @@ private:
   bool m_waterCoolerReadPending = false;
   bool m_waterCoolerSupported = false;
   bool m_waterCoolerMode = false;
+
+  bool m_wcEnableBusy = false;
+  quint64 m_wcEnableGen = 0;
+  bool m_wcPumpBusy = false;
+  quint64 m_wcPumpGen = 0;
+  int m_lastAppliedPumpIndex = 0;
+  bool m_wcFanBusy = false;
+  quint64 m_wcFanGen = 0;
+  int m_lastAppliedFanSpeed = 0;
+  bool m_wcLedBusy = false;
+  quint64 m_wcLedGen = 0;
+  bool m_lastAppliedLedEnabled = true;
+  int m_lastAppliedLedModeIndex = 0;
 };
 
 } // namespace ucc

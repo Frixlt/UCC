@@ -127,7 +127,7 @@ template <typename Fn>
 void connectWatcherOnce(QDBusPendingCallWatcher *watcher, QObject *owner, Fn &&fn)
 {
   auto handled = std::make_shared<bool>(false);
-  auto invoke = [watcher, handled, fn = std::forward<Fn>(fn)](QDBusPendingCallWatcher *w) mutable {
+  auto invoke = [handled, fn = std::forward<Fn>(fn)](QDBusPendingCallWatcher *w) mutable {
     if (*handled) return;
     *handled = true;
     fn(w);
@@ -227,6 +227,8 @@ void UccdClient::subscribeDbusSignals()
 
 void UccdClient::connectToDaemon()
 {
+  const bool wasConnected = isConnected();
+
   // Check if the service actually has an owner on the bus. We must NOT
   // just create a QDBusInterface, because with a D-Bus activation .service
   // file the bus would auto-start uccd during the introspection call that
@@ -259,6 +261,8 @@ void UccdClient::connectToDaemon()
   if ( m_connected )
   {
     subscribeDbusSignals();
+    if ( !wasConnected )
+      emit connectionStatusChanged( true );
   }
   else
   {
@@ -274,8 +278,10 @@ void UccdClient::onServiceRegistered( const QString &service )
 {
   Q_UNUSED( service )
   qInfo() << "[UccdClient] uccd appeared on the system bus — reconnecting";
+  const bool wasConnected = isConnected();
   connectToDaemon();
-  emit connectionStatusChanged( m_connected );
+  if ( !( !wasConnected && m_connected ) )
+    emit connectionStatusChanged( m_connected );
 }
 
 void UccdClient::onServiceUnregistered( const QString &service )
@@ -293,8 +299,10 @@ void UccdClient::onServiceOwnerChanged( const QString &service, const QString &o
   if ( !oldOwner.isEmpty() && !newOwner.isEmpty() && oldOwner != newOwner )
   {
     qInfo() << "[UccdClient] uccd bus owner changed" << oldOwner << "->" << newOwner << "— reconnecting";
+    const bool wasConnected = isConnected();
     connectToDaemon();
-    emit connectionStatusChanged( m_connected );
+    if ( !( !wasConnected && m_connected ) )
+      emit connectionStatusChanged( m_connected );
   }
 }
 
@@ -729,7 +737,8 @@ QDBusPendingCallWatcher *UccdClient::callBoolAsync(
   const QString &method,
   const QVariantList &args,
   QObject *context,
-  std::function< void( bool, const QString & ) > callback )
+  std::function< void( bool, const QString & ) > callback,
+  bool allowEmptyReply )
 {
   if ( !mayDispatchUccdMethod( method ) )
   {
@@ -763,7 +772,7 @@ QDBusPendingCallWatcher *UccdClient::callBoolAsync(
   connectWatcherOnce(
     watcher,
     owner,
-    [watcher, guard, cb = std::move( callback ), method]( QDBusPendingCallWatcher *finished ) {
+    [watcher, guard, cb = std::move( callback ), method, allowEmptyReply]( QDBusPendingCallWatcher *finished ) {
       const QDBusMessage reply = finished->reply();
       if ( finished == watcher )
         watcher->deleteLater();
@@ -777,7 +786,10 @@ QDBusPendingCallWatcher *UccdClient::callBoolAsync(
       }
       if ( reply.arguments().isEmpty() )
       {
-        cb( true, QString() );
+        if ( allowEmptyReply )
+          cb( true, QString() );
+        else
+          cb( false, QStringLiteral( "Empty reply for %1" ).arg( method ) );
         return;
       }
       const QVariant front = reply.arguments().front();
@@ -788,6 +800,73 @@ QDBusPendingCallWatcher *UccdClient::callBoolAsync(
       }
       const bool ok = front.toBool();
       cb( ok, ok ? QString() : QStringLiteral( "Daemon rejected %1" ).arg( method ) );
+    } );
+  return watcher;
+}
+
+QDBusPendingCallWatcher *UccdClient::callStringAsync(
+  const QString &method,
+  const QVariantList &args,
+  QObject *context,
+  std::function< void( const std::optional< std::string > &, const QString & ) > callback )
+{
+  if ( !mayDispatchUccdMethod( method ) )
+  {
+    if ( callback )
+      callback( std::nullopt, QStringLiteral( "Blocked in read-only preview mode" ) );
+    return nullptr;
+  }
+  if ( !isConnected() )
+  {
+    connectToDaemon();
+  }
+  if ( !isConnected() || !m_interface )
+  {
+    if ( callback )
+      callback( std::nullopt, QStringLiteral( "UCC daemon is unavailable" ) );
+    return nullptr;
+  }
+
+  auto message = QDBusMessage::createMethodCall(
+    m_interface->service(),
+    QLatin1String( DBUS_PATH ),
+    QLatin1String( DBUS_INTERFACE ),
+    method );
+  if ( !args.isEmpty() )
+    message.setArguments( args );
+  message.setAutoStartService( false );
+
+  QDBusPendingCall pending = QDBusConnection::systemBus().asyncCall( message, methodTimeoutMs( method ) );
+  QObject *owner = context ? context : this;
+  auto *watcher = new QDBusPendingCallWatcher( pending, owner );
+  QPointer< QObject > guard( owner );
+  connectWatcherOnce(
+    watcher,
+    owner,
+    [watcher, guard, cb = std::move( callback ), method]( QDBusPendingCallWatcher *finished ) {
+      const QDBusMessage reply = finished->reply();
+      if ( finished == watcher )
+        watcher->deleteLater();
+      if ( !guard || !cb )
+        return;
+      if ( finished->isError() || reply.type() != QDBusMessage::ReplyMessage )
+      {
+        const QString errMsg = finished->error().isValid() ? finished->error().message() : reply.errorMessage();
+        cb( std::nullopt, errMsg );
+        return;
+      }
+      if ( reply.arguments().isEmpty() )
+      {
+        cb( std::nullopt, QStringLiteral( "Empty reply for %1" ).arg( method ) );
+        return;
+      }
+      const QVariant front = reply.arguments().front();
+      if ( front.metaType().id() != QMetaType::QString )
+      {
+        cb( std::nullopt, QStringLiteral( "Unexpected non-string reply for %1" ).arg( method ) );
+        return;
+      }
+      cb( front.toString().toStdString(), QString() );
     } );
   return watcher;
 }
@@ -919,60 +998,11 @@ QDBusPendingCallWatcher *UccdClient::getModeButtonActionAsync(
   QObject *context,
   std::function< void( const std::optional< std::string > &, const QString & ) > callback )
 {
-  const QString method = QStringLiteral( "GetModeButtonAction" );
-  if ( !mayDispatchUccdMethod( method ) )
-  {
-    if ( callback )
-      callback( std::nullopt, QStringLiteral( "Blocked in read-only preview mode" ) );
-    return nullptr;
-  }
-  if ( !isConnected() )
-  {
-    connectToDaemon();
-  }
-  if ( !isConnected() || !m_interface )
-  {
-    if ( callback )
-      callback( std::nullopt, QStringLiteral( "UCC daemon is unavailable" ) );
-    return nullptr;
-  }
-
-  auto message = QDBusMessage::createMethodCall(
-    m_interface->service(),
-    QLatin1String( DBUS_PATH ),
-    QLatin1String( DBUS_INTERFACE ),
-    method );
-  message.setAutoStartService( false );
-
-  QDBusPendingCall pending = QDBusConnection::systemBus().asyncCall( message, methodTimeoutMs( method ) );
-  QObject *owner = context ? context : this;
-  auto *watcher = new QDBusPendingCallWatcher( pending, owner );
-  QPointer< QObject > guard( context );
-  const bool hasContext = ( context != nullptr );
-  connectWatcherOnce(
-    watcher,
-    owner,
-    [watcher, guard, hasContext, cb = std::move( callback )]( QDBusPendingCallWatcher *finished ) {
-      const QDBusMessage reply = finished->reply();
-      if ( finished == watcher )
-        watcher->deleteLater();
-      if ( hasContext && !guard )
-        return;
-      if ( !cb )
-        return;
-      if ( reply.type() == QDBusMessage::ErrorMessage )
-      {
-        cb( std::nullopt, reply.errorMessage() );
-        return;
-      }
-      if ( reply.arguments().isEmpty() )
-      {
-        cb( std::nullopt, QStringLiteral( "Empty reply for GetModeButtonAction" ) );
-        return;
-      }
-      cb( reply.arguments().front().toString().toStdString(), QString() );
-    } );
-  return watcher;
+  return callStringAsync(
+    QStringLiteral( "GetModeButtonAction" ),
+    {},
+    context,
+    std::move( callback ) );
 }
 
 QDBusPendingCallWatcher *UccdClient::setModeButtonActionAsync(
@@ -991,60 +1021,11 @@ QDBusPendingCallWatcher *UccdClient::getHotkeyActionsJsonAsync(
   QObject *context,
   std::function< void( const std::optional< std::string > &, const QString & ) > callback )
 {
-  const QString method = QStringLiteral( "GetHotkeyActionsJSON" );
-  if ( !mayDispatchUccdMethod( method ) )
-  {
-    if ( callback )
-      callback( std::nullopt, QStringLiteral( "Blocked in read-only preview mode" ) );
-    return nullptr;
-  }
-  if ( !isConnected() )
-  {
-    connectToDaemon();
-  }
-  if ( !isConnected() || !m_interface )
-  {
-    if ( callback )
-      callback( std::nullopt, QStringLiteral( "UCC daemon is unavailable" ) );
-    return nullptr;
-  }
-
-  auto message = QDBusMessage::createMethodCall(
-    m_interface->service(),
-    QLatin1String( DBUS_PATH ),
-    QLatin1String( DBUS_INTERFACE ),
-    method );
-  message.setAutoStartService( false );
-
-  QDBusPendingCall pending = QDBusConnection::systemBus().asyncCall( message, methodTimeoutMs( method ) );
-  QObject *owner = context ? context : this;
-  auto *watcher = new QDBusPendingCallWatcher( pending, owner );
-  QPointer< QObject > guard( context );
-  const bool hasContext = ( context != nullptr );
-  connectWatcherOnce(
-    watcher,
-    owner,
-    [watcher, guard, hasContext, cb = std::move( callback )]( QDBusPendingCallWatcher *finished ) {
-      const QDBusMessage reply = finished->reply();
-      if ( finished == watcher )
-        watcher->deleteLater();
-      if ( hasContext && !guard )
-        return;
-      if ( !cb )
-        return;
-      if ( reply.type() == QDBusMessage::ErrorMessage )
-      {
-        cb( std::nullopt, reply.errorMessage() );
-        return;
-      }
-      if ( reply.arguments().isEmpty() )
-      {
-        cb( std::nullopt, QStringLiteral( "Empty reply for GetHotkeyActionsJSON" ) );
-        return;
-      }
-      cb( reply.arguments().front().toString().toStdString(), QString() );
-    } );
-  return watcher;
+  return callStringAsync(
+    QStringLiteral( "GetHotkeyActionsJSON" ),
+    {},
+    context,
+    std::move( callback ) );
 }
 
 QDBusPendingCallWatcher *UccdClient::setHotkeyActionAsync(
@@ -1081,7 +1062,8 @@ QDBusPendingCallWatcher *UccdClient::setFnLockAsync(
     QStringLiteral( "SetFnLockStatus" ),
     { enabled },
     context,
-    std::move( callback ) );
+    std::move( callback ),
+    /*allowEmptyReply=*/true );
 }
 
 QDBusPendingCallWatcher *UccdClient::setChargingProfileAsync(
@@ -1479,8 +1461,9 @@ std::optional< int > UccdClient::getNVIDIAPowerOffset()
     if ( QJsonDocument doc = QJsonDocument::fromJson( QString::fromStdString( *json ).toUtf8() ); doc.isObject() )
     {
       QJsonObject obj = doc.object();
-      if ( obj.contains( "nvidiaCTGPOffset" ) )
-        return obj["nvidiaCTGPOffset"].toInt();
+      const QJsonValue offsetVal = obj.value( QStringLiteral( "nvidiaCTGPOffset" ) );
+      if ( offsetVal.isDouble() )
+        return offsetVal.toInt();
     }
   }
   return std::nullopt;
@@ -1609,13 +1592,21 @@ std::optional< int > readFanDataValue( QDBusInterface *iface, const QString &met
   if ( !innerMap.contains( "data" ) )
     return std::nullopt;
 
-  int value = innerMap.value( "data" ).toInt();
+  const QVariant dataVal = innerMap.value( "data" );
+  if ( !dataVal.isValid() || dataVal.isNull() || dataVal.metaType().id() == QMetaType::Bool )
+    return std::nullopt;
 
-  // Treat entries with a zero timestamp as missing data
+  bool ok = false;
+  const int value = dataVal.toInt( &ok );
+  if ( !ok )
+    return std::nullopt;
+
+  // Treat entries with a zero or invalid timestamp as missing data
   if ( innerMap.contains( "timestamp" ) )
   {
-    qint64 ts = innerMap.value( "timestamp" ).toLongLong();
-    if ( ts == 0 )
+    bool tsOk = false;
+    const qint64 ts = innerMap.value( "timestamp" ).toLongLong( &tsOk );
+    if ( !tsOk || ts == 0 )
     {
       // Silently treat as missing data - this is normal during startup
       // before fan monitoring worker has collected initial readings
@@ -1686,12 +1677,13 @@ std::optional< double > readJsonDouble( QDBusInterface *iface, const QString &me
   }
 
   QJsonObject obj = doc.object();
-  if ( !obj.contains( key ) )
+  const QJsonValue v = obj.value( key );
+  if ( !v.isDouble() )
   {
     return std::nullopt;
   }
 
-  double val = obj[ key ].toDouble();
+  double val = v.toDouble();
   return ( val >= 0.0 ) ? std::optional< double >( val ) : std::nullopt;
 }
 

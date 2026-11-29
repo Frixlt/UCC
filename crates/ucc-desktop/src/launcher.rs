@@ -134,15 +134,19 @@ pub async fn activate_gui_dbus_on(
     let proxy = zbus::Proxy::new(conn, service_name, object_path, GUI_DBUS_INTERFACE).await?;
     let call_timeout = std::time::Duration::from_secs(3);
     if let Some(token) = activation_token.filter(|t| !t.trim().is_empty()) {
-        if matches!(
-            tokio::time::timeout(
-                call_timeout,
-                proxy.call::<_, _, ()>("ActivateWithToken", &(token,)),
-            )
-            .await,
-            Ok(Ok(()))
-        ) {
-            return Ok(());
+        match tokio::time::timeout(
+            call_timeout,
+            proxy.call::<_, _, ()>("ActivateWithToken", &(token,)),
+        )
+        .await
+        {
+            Ok(Ok(())) => return Ok(()),
+            Err(_) => {
+                return Err(zbus::Error::Failure(
+                    "GUI D-Bus ActivateWithToken call timed out".to_string(),
+                ));
+            }
+            Ok(Err(_)) => {}
         }
     }
     tokio::time::timeout(call_timeout, proxy.call::<_, _, ()>("Activate", &()))

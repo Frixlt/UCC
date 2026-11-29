@@ -3,6 +3,7 @@
 #include <QPalette>
 #include <QMouseEvent>
 #include <algorithm>
+#include <cmath>
 #include <ranges>
 
 PumpCurveEditorWidget::PumpCurveEditorWidget(QWidget *parent)
@@ -17,6 +18,7 @@ PumpCurveEditorWidget::PumpCurveEditorWidget(QWidget *parent)
         {70.0, 3},  // at 70 degC: pump goes to level 3 (V11)
     };
     setMouseTracking(true);
+    setMinimumSize(160, 140);
     setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
 }
 
@@ -32,19 +34,31 @@ QString PumpCurveEditorWidget::levelLabel(int level) {
 }
 
 void PumpCurveEditorWidget::setPoints(const QVector<Point>& pts) {
-    m_points = pts;
-    // Ensure exactly 3 points with levels 1..3 (12V/level 4 omitted)
-    // If old profiles had 4 points, drop the highest
+    m_draggedIndex = -1;
+    m_dragStartTemps.clear();
+    m_rubberBandActive = false;
+    m_rubberBandRect = QRect();
+
+    m_points.clear();
+    m_points.reserve(pts.size());
+    for (const Point& pt : pts) {
+        if (!std::isfinite(pt.temp))
+            continue;
+        m_points.append({
+            std::clamp(pt.temp, 20.0, 100.0),
+            std::clamp(pt.level, 1, 3)
+        });
+    }
+    // Sort before truncating so legacy 4-point profiles drop the highest threshold (12V)
+    sortPoints();
     if (m_points.size() > 3)
         m_points.resize(3);
     while (m_points.size() < 3) {
-        int lvl = m_points.size() + 1;
+        int lvl = static_cast<int>(m_points.size()) + 1;
         m_points.append({20.0 + lvl * 20.0, lvl});
     }
-    // Fix levels to 1..3 in order
-    for (int i = 0; i < 3; ++i)
-        m_points[i].level = i + 1;
     sortPoints();
+    enforceOrdering();
     m_selectedIndices.clear();
     update();
     emit pointsChanged(m_points);
@@ -59,6 +73,8 @@ void PumpCurveEditorWidget::sortPoints() {
 
 void PumpCurveEditorWidget::setCrosshair( double temp, int level )
 {
+    if (!std::isfinite(temp))
+        return;
     m_crosshairVisible = true;
     m_crosshairTemp = temp;
     m_crosshairLevel = std::clamp( level, 0, 3 );
@@ -73,17 +89,21 @@ void PumpCurveEditorWidget::clearCrosshair()
 
 QPointF PumpCurveEditorWidget::toWidget(const Point& pt) const {
     const int left = 80, right = 20, top = 28, bottom = 68;
-    double plotW = width() - left - right;
-    double plotH = height() - top - bottom;
-    double x = left + (pt.temp - 20.0) / 80.0 * plotW;
+    const double plotW = std::max(1.0, static_cast<double>(width() - left - right));
+    const double plotH = std::max(1.0, static_cast<double>(height() - top - bottom));
+    const double safeTemp = std::isfinite(pt.temp) ? pt.temp : 20.0;
+    const int safeLevel = std::clamp(pt.level, 0, 3);
+    double x = left + (safeTemp - 20.0) / 80.0 * plotW;
     // Map level 0..3 to y axis (bottom=0, top=3)
-    double y = top + (1.0 - pt.level / 3.0) * plotH;
+    double y = top + (1.0 - safeLevel / 3.0) * plotH;
     return QPointF(x, y);
 }
 
 double PumpCurveEditorWidget::tempFromWidgetX(double x) const {
     const int left = 80, right = 20;
-    double plotW = width() - left - right;
+    const double plotW = std::max(1.0, static_cast<double>(width() - left - right));
+    if (!std::isfinite(x))
+        return 20.0;
     double temp = (x - left) / plotW * 80.0 + 20.0;
     return std::clamp(temp, 20.0, 100.0);
 }
@@ -143,7 +163,9 @@ void PumpCurveEditorWidget::paintEvent(QPaintEvent*) {
         p.drawText(titleRect, Qt::AlignLeft | Qt::AlignVCenter, m_title);
     }
 
-    QRectF plotRect(left, top, width() - left - right, height() - top - bottom);
+    QRectF plotRect(left, top,
+                    std::max(1.0, static_cast<double>(width() - left - right)),
+                    std::max(1.0, static_cast<double>(height() - top - bottom)));
 
     QFont tickFont = font();
     tickFont.setPointSize(9);
@@ -381,14 +403,15 @@ void PumpCurveEditorWidget::mouseMoveEvent(QMouseEvent* e) {
 
     // Drag horizontally (temperature only; levels are fixed 1..3)
     const int left = 80, right = 20;
-    double plotW = width() - left - right;
+    const double plotW = std::max(1.0, static_cast<double>(width() - left - right));
+    if (!std::isfinite(m_dragStartX) || m_dragStartTemps.size() != m_points.size()) return;
     double deltaX = e->pos().x() - m_dragStartX;
     double deltaTemp = deltaX / plotW * 80.0;
 
     for (int idx : m_selectedIndices) {
         if (idx < 0 || idx >= m_points.size()) continue;
         double newTemp = m_dragStartTemps[idx] + deltaTemp;
-        m_points[idx].temp = std::clamp(newTemp, 20.0, 100.0);
+        m_points[idx].temp = static_cast<double>(qRound(std::clamp(newTemp, 20.0, 100.0)));
     }
 
     enforceOrdering();

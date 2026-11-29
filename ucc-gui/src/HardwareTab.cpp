@@ -28,6 +28,7 @@
 #include <QCheckBox>
 #include <QListWidget>
 #include <QProgressBar>
+#include <QDBusConnection>
 
 #include "SystemMonitor.hpp"
 
@@ -56,11 +57,15 @@ void HardwareTab::setupUI( QWidget *parent )
   m_displayBrightnessSlider=new QSlider(Qt::Horizontal);m_displayBrightnessSlider->setObjectName("displayBrightnessSlider");m_displayBrightnessSlider->setTracking(false);m_displayBrightnessSlider->setRange(0,100);m_displayBrightnessSlider->setValue(50);
   m_displayBrightnessValueLabel=new QLabel("—");m_displayBrightnessValueLabel->setMinimumWidth(40);
   brightness->addWidget(m_displayBrightnessSlider,1);brightness->addWidget(m_displayBrightnessValueLabel);FluentTheme::styleSliderRow(brightness,m_displayBrightnessValueLabel);controlsLayout->addLayout(brightness);
+  m_statusLabel = new QLabel;
+  m_statusLabel->setObjectName( QStringLiteral( "hardwareStatusLabel" ) );
+  m_statusLabel->setWordWrap( true );
+  m_statusLabel->hide();
+  controlsLayout->addWidget( m_statusLabel );
   Q_UNUSED( parent )
   auto *ownLayout = new QVBoxLayout( this );
   ownLayout->setContentsMargins( 0, 0, 0, 0 );
   ownLayout->addWidget( quickControlsGroup );
-
 }
 
 void HardwareTab::connectSignals()
@@ -88,6 +93,29 @@ void HardwareTab::connectSignals()
     connect( m_systemMonitor, &SystemMonitor::fnLockChanged,
              this, &HardwareTab::onFnLockUpdated );
   }
+
+  m_serviceWatcher = new QDBusServiceWatcher(
+      QStringLiteral( "com.uniwill.uccd" ),
+      QDBusConnection::systemBus(),
+      QDBusServiceWatcher::WatchForRegistration | QDBusServiceWatcher::WatchForUnregistration,
+      this );
+  connect( m_serviceWatcher, &QDBusServiceWatcher::serviceRegistered, this, [this]( const QString & ) {
+    refreshCapabilities();
+  } );
+  connect( m_serviceWatcher, &QDBusServiceWatcher::serviceUnregistered, this, [this]( const QString & ) {
+    ++m_capsGeneration;
+    m_webcamSWAvailable = false;
+    m_fnLockSupported = false;
+    m_pendingBrightnessTarget.reset();
+    m_pendingWebcamTarget.reset();
+    m_pendingFnLockTarget.reset();
+    if ( m_webcamCheckBox )
+      m_webcamCheckBox->setEnabled( false );
+    if ( m_fnLockCheckBox )
+      m_fnLockCheckBox->setEnabled( false );
+    if ( m_displayBrightnessSlider )
+      m_displayBrightnessSlider->setEnabled( false );
+  } );
 }
 
 void HardwareTab::initializeFromMonitor()
@@ -110,18 +138,48 @@ void HardwareTab::initializeFromMonitor()
   m_fnLockCheckBox->setEnabled( m_fnLockSupported && !readOnlyPreview );
   m_displayBrightnessSlider->setEnabled( brightness >= 0 && !readOnlyPreview );
 
-  readUccdBatch( this, {"WebcamSWAvailable", "GetFnLockSupported"}, [this](const QVariantMap &caps) {
-    if (caps.contains("WebcamSWAvailable"))
-      m_webcamSWAvailable = caps.value("WebcamSWAvailable").toBool();
-    if (caps.contains("GetFnLockSupported"))
-      m_fnLockSupported = caps.value("GetFnLockSupported").toBool();
-    if (m_webcamCheckBox)
-      m_webcamCheckBox->setEnabled( m_webcamSWAvailable && !readOnlyPreview );
-    if (m_fnLockCheckBox)
-      m_fnLockCheckBox->setEnabled( m_fnLockSupported && !readOnlyPreview );
-  });
-
   m_updatingFromMonitor = false;
+
+  refreshCapabilities();
+}
+
+void HardwareTab::refreshCapabilities()
+{
+  const auto gen = ++m_capsGeneration;
+  readUccdBatch( this, { QStringLiteral( "WebcamSWAvailable" ), QStringLiteral( "GetFnLockSupported" ) },
+    [this, gen]( const QVariantMap &caps ) {
+      if ( gen != m_capsGeneration )
+        return;
+      m_webcamSWAvailable = caps.value( QStringLiteral( "WebcamSWAvailable" ), false ).toBool();
+      m_fnLockSupported = caps.value( QStringLiteral( "GetFnLockSupported" ), false ).toBool();
+      if ( m_webcamCheckBox )
+        m_webcamCheckBox->setEnabled( m_webcamSWAvailable && !readOnlyPreview );
+      if ( m_fnLockCheckBox )
+        m_fnLockCheckBox->setEnabled( m_fnLockSupported && !readOnlyPreview );
+    } );
+}
+
+void HardwareTab::reportControlError( const QString &message )
+{
+  if ( m_statusLabel )
+  {
+    m_statusLabel->setText( message );
+    m_statusLabel->show();
+  }
+  if ( auto *mainWindow = qobject_cast< QMainWindow * >( window() ) )
+  {
+    if ( auto *bar = mainWindow->statusBar() )
+      bar->showMessage( message, 4000 );
+  }
+}
+
+void HardwareTab::clearControlError()
+{
+  if ( m_statusLabel && m_statusLabel->isVisible() )
+  {
+    m_statusLabel->clear();
+    m_statusLabel->hide();
+  }
 }
 
 // =====================================================================
@@ -130,43 +188,63 @@ void HardwareTab::initializeFromMonitor()
 
 void HardwareTab::onDisplayBrightnessSliderChanged( int value )
 {
-  if ( m_updatingFromMonitor )
+  if ( m_updatingFromMonitor || readOnlyPreview )
     return;
 
   if ( m_displayBrightnessValueLabel )
     m_displayBrightnessValueLabel->setText( QString::number( value ) + "%" );
 
   if ( m_systemMonitor )
+  {
+    m_pendingBrightnessTarget = value;
     m_systemMonitor->setDisplayBrightness( value );
+  }
 }
 
 void HardwareTab::onWebcamToggled( bool checked )
 {
-  if ( m_updatingFromMonitor )
+  if ( m_updatingFromMonitor || readOnlyPreview )
     return;
 
   if ( m_systemMonitor )
+  {
+    m_pendingWebcamTarget = checked;
     m_systemMonitor->setWebcamEnabled( checked );
+  }
 }
 
 void HardwareTab::onFnLockToggled( bool checked )
 {
-  if ( m_updatingFromMonitor )
+  if ( m_updatingFromMonitor || readOnlyPreview )
     return;
 
   if ( m_systemMonitor )
+  {
+    m_pendingFnLockTarget = checked;
     m_systemMonitor->setFnLock( checked );
+  }
 }
 
 void HardwareTab::onDisplayBrightnessUpdated()
 {
-  if (not m_systemMonitor || m_displayBrightnessSlider->isSliderDown()) return;
+  if ( not m_systemMonitor || m_displayBrightnessSlider->isSliderDown() )
+    return;
+
+  const int brightness = m_systemMonitor->displayBrightness();
+  if ( m_pendingBrightnessTarget.has_value() )
+  {
+    if ( brightness != *m_pendingBrightnessTarget )
+      reportControlError( QStringLiteral( "Failed to set display brightness (authorization denied or daemon error)." ) );
+    else
+      clearControlError();
+    m_pendingBrightnessTarget.reset();
+  }
 
   m_updatingFromMonitor = true;
-  int brightness = m_systemMonitor->displayBrightness();
-  m_displayBrightnessSlider->setEnabled(brightness >= 0 && !readOnlyPreview);
-  if (brightness >= 0) m_displayBrightnessSlider->setValue(brightness);
-  m_displayBrightnessValueLabel->setText(brightness >= 0 ? QString::number(brightness) + "%" : "—");
+  m_displayBrightnessSlider->setEnabled( brightness >= 0 && !readOnlyPreview );
+  if ( brightness >= 0 )
+    m_displayBrightnessSlider->setValue( brightness );
+  m_displayBrightnessValueLabel->setText( brightness >= 0 ? QString::number( brightness ) + "%" : "—" );
   m_updatingFromMonitor = false;
 }
 
@@ -175,8 +253,18 @@ void HardwareTab::onWebcamEnabledUpdated()
   if ( not m_systemMonitor )
     return;
 
+  const bool actual = m_systemMonitor->webcamEnabled();
+  if ( m_pendingWebcamTarget.has_value() )
+  {
+    if ( actual != *m_pendingWebcamTarget )
+      reportControlError( QStringLiteral( "Failed to change webcam state (authorization denied or daemon error)." ) );
+    else
+      clearControlError();
+    m_pendingWebcamTarget.reset();
+  }
+
   m_updatingFromMonitor = true;
-  m_webcamCheckBox->setChecked( m_systemMonitor->webcamEnabled() );
+  m_webcamCheckBox->setChecked( actual );
   m_updatingFromMonitor = false;
 }
 
@@ -185,8 +273,18 @@ void HardwareTab::onFnLockUpdated()
   if ( not m_systemMonitor )
     return;
 
+  const bool actual = m_systemMonitor->fnLock();
+  if ( m_pendingFnLockTarget.has_value() )
+  {
+    if ( actual != *m_pendingFnLockTarget )
+      reportControlError( QStringLiteral( "Failed to change Fn Lock state (authorization denied or daemon error)." ) );
+    else
+      clearControlError();
+    m_pendingFnLockTarget.reset();
+  }
+
   m_updatingFromMonitor = true;
-  m_fnLockCheckBox->setChecked( m_systemMonitor->fnLock() );
+  m_fnLockCheckBox->setChecked( actual );
   m_updatingFromMonitor = false;
 }
 

@@ -118,7 +118,7 @@ install( FILES ucc-gui.desktop DESTINATION share/applications )
 
 # Custom run target
 add_custom_target( run
-  COMMAND ${CMAKE_CURRENT_BINARY_DIR}/ucc-gui
+  COMMAND $<TARGET_FILE:ucc-gui>
   DEPENDS ucc-gui
   COMMENT "Running UCC GUI application..."
 )
@@ -145,10 +145,17 @@ if( BUILD_TESTS )
     -Wpedantic
   )
   enable_testing()
-  add_test( NAME test_gui_memory_lifetime COMMAND test_gui_memory_lifetime )
-  set_tests_properties( test_gui_memory_lifetime PROPERTIES
-    ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
-  )
+  find_program( DBUS_RUN_SESSION_EXECUTABLE dbus-run-session )
+  if( DBUS_RUN_SESSION_EXECUTABLE )
+    add_test( NAME test_gui_memory_lifetime
+      COMMAND ${DBUS_RUN_SESSION_EXECUTABLE} -- bash ${CMAKE_SOURCE_DIR}/tests/run_gui_audit_test.sh $<TARGET_FILE:test_gui_memory_lifetime>
+    )
+  else()
+    add_test( NAME test_gui_memory_lifetime COMMAND $<TARGET_FILE:test_gui_memory_lifetime> )
+    set_tests_properties( test_gui_memory_lifetime PROPERTIES
+      ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+    )
+  endif()
 
   add_executable( test_v1_gui_features
     tests/test_v1_gui_features.cpp
@@ -183,8 +190,14 @@ if( BUILD_TESTS )
     -Wextra
     -Wpedantic
   )
-  add_test( NAME test_v1_gui_features COMMAND test_v1_gui_features )
-  set_tests_properties( test_v1_gui_features PROPERTIES
-    ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
-  )
+  if( DBUS_RUN_SESSION_EXECUTABLE )
+    add_test( NAME test_v1_gui_features
+      COMMAND ${DBUS_RUN_SESSION_EXECUTABLE} -- bash ${CMAKE_SOURCE_DIR}/tests/run_gui_audit_test.sh $<TARGET_FILE:test_v1_gui_features>
+    )
+  else()
+    add_test( NAME test_v1_gui_features COMMAND $<TARGET_FILE:test_v1_gui_features> )
+    set_tests_properties( test_v1_gui_features PROPERTIES
+      ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+    )
+  endif()
 endif()

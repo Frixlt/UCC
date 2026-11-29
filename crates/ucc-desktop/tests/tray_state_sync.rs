@@ -26,43 +26,75 @@ fn queued_fan_command_is_not_displayed_as_an_applied_state() {
 #[tokio::test]
 async fn ta_14_tray_sigterm_exits_promptly_during_hung_dbus_rpc() {
     use std::io::{BufRead, BufReader};
-    use std::process::Stdio;
+    use std::process::{Child, Stdio};
+    use std::sync::Arc;
     use std::time::Duration;
+    use tokio::sync::Notify;
 
-    let mut dbus = std::process::Command::new("dbus-daemon")
-        .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("dbus-daemon required");
-    let mut reader = BufReader::new(dbus.stdout.take().unwrap());
-    let mut addr = String::new();
-    reader.read_line(&mut addr).unwrap();
-    let addr = addr.trim().to_string();
+    struct DbusDaemonGuard {
+        child: Child,
+        address: String,
+    }
 
-    struct HungUccd;
+    impl DbusDaemonGuard {
+        fn spawn() -> Self {
+            let mut child = std::process::Command::new("dbus-daemon")
+                .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("dbus-daemon required");
+            let mut reader = BufReader::new(child.stdout.take().unwrap());
+            let mut addr = String::new();
+            reader.read_line(&mut addr).unwrap();
+            let address = addr.trim().to_string();
+            assert!(!address.is_empty(), "empty dbus-daemon address");
+            Self { child, address }
+        }
+    }
+
+    impl Drop for DbusDaemonGuard {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    let dbus = DbusDaemonGuard::spawn();
+    let call_entered = Arc::new(Notify::new());
+
+    struct HungUccd {
+        entered: Arc<Notify>,
+    }
     #[zbus::interface(name = "com.uniwill.uccd")]
     impl HungUccd {
         #[zbus(name = "GetDefaultProfilesJSON")]
         async fn get_default_profiles_json(&self) -> String {
+            self.entered.notify_waiters();
             tokio::time::sleep(Duration::from_secs(30)).await;
             "[]".to_string()
         }
     }
 
     let svc = "org.test.uccd.tray.hung";
-    let _server = zbus::connection::Builder::address(addr.as_str())
+    let _server = zbus::connection::Builder::address(dbus.address.as_str())
         .unwrap()
         .name(svc)
         .unwrap()
-        .serve_at("/com/uniwill/uccd", HungUccd)
+        .serve_at(
+            "/com/uniwill/uccd",
+            HungUccd {
+                entered: Arc::clone(&call_entered),
+            },
+        )
         .unwrap()
         .build()
         .await
         .unwrap();
 
+    let notified = call_entered.notified();
     let mut tray_proc = tokio::process::Command::new(env!("CARGO_BIN_EXE_ucc-desktop-tray"))
-        .env("DBUS_SESSION_BUS_ADDRESS", &addr)
+        .env("DBUS_SESSION_BUS_ADDRESS", &dbus.address)
         .env("UCCD_DBUS_SERVICE", svc)
         .env("UCC_DBUS_TIMEOUT_MS", "5000")
         .stdin(Stdio::null())
@@ -72,7 +104,9 @@ async fn ta_14_tray_sigterm_exits_promptly_during_hung_dbus_rpc() {
         .spawn()
         .unwrap();
 
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    tokio::time::timeout(Duration::from_secs(5), notified)
+        .await
+        .expect("TA-14: tray must issue initial GetDefaultProfilesJSON call");
     let pid = nix::unistd::Pid::from_raw(tray_proc.id().unwrap() as i32);
     nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
 
@@ -80,7 +114,5 @@ async fn ta_14_tray_sigterm_exits_promptly_during_hung_dbus_rpc() {
         .await
         .expect("TA-14: tray must exit within 1s on SIGTERM despite hung D-Bus call")
         .unwrap();
-    let _ = dbus.kill();
-    let _ = dbus.wait();
     assert_eq!(status.code(), Some(0));
 }

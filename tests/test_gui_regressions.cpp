@@ -268,12 +268,20 @@ public:
     }
     if (method == QStringLiteral("SetHotkeyAction")) {
       m_writes.append(method);
-      if (m_failControl) {
+      const QString key = msg.arguments().value(0).toString();
+      const QString action = msg.arguments().value(1).toString();
+      if (m_failControl || key.trimmed().isEmpty() || action.trimmed().isEmpty()) {
         bus.send(msg.createReply(false));
         return true;
       }
-      m_lastHotkeySetKey = msg.arguments().value(0).toString();
-      m_lastHotkeySetAction = msg.arguments().value(1).toString();
+      m_lastHotkeySetKey = key;
+      m_lastHotkeySetAction = action;
+      const QString currentPayload = m_hotkeyActionsJson.isEmpty()
+          ? QStringLiteral(R"({"fn_f2":"default","fn_f4":"default","fn_f6":"default","fn_f7":"default","camera":"default","fan_boost":"default","mode_button":"firmware"})")
+          : m_hotkeyActionsJson;
+      QJsonObject obj = QJsonDocument::fromJson(currentPayload.toUtf8()).object();
+      obj[key] = action;
+      m_hotkeyActionsJson = QString::fromUtf8(QJsonDocument(obj).toJson(QJsonDocument::Compact));
       bus.send(msg.createReply(true));
       return true;
     }
@@ -518,12 +526,11 @@ private slots:
 
     brightnessSlider->setValue(25);
     emit brightnessSlider->sliderReleased();
-    QCoreApplication::processEvents();
 
+    QTRY_VERIFY_WITH_TIMEOUT(
+        stats()["writes"].toArray().contains(QStringLiteral("SetKeyboardBacklightStatesJSON")),
+        3000);
     const QJsonObject s = stats();
-    const QJsonArray writes = s["writes"].toArray();
-    QVERIFY2(writes.contains(QStringLiteral("SetKeyboardBacklightStatesJSON")),
-             "N07: moving single-zone keyboard brightness slider did not call SetKeyboardBacklightStatesJSON");
     const QString payloadStr = s["lastKeyboardBacklight"].toString();
     QVERIFY(!payloadStr.isEmpty());
     QVERIFY(payloadStr.contains(QStringLiteral("25")));
@@ -558,10 +565,9 @@ private slots:
     const int legacyIdx = kbCombo->findData(QStringLiteral("kb-legacy"));
     QVERIFY(legacyIdx >= 0);
     kbCombo->setCurrentIndex(legacyIdx);
-    QCoreApplication::processEvents();
 
+    QTRY_VERIFY_WITH_TIMEOUT(!stats()["lastKeyboardBacklight"].toString().isEmpty(), 3000);
     const QString payloadStr = stats()["lastKeyboardBacklight"].toString();
-    QVERIFY2(!payloadStr.isEmpty(), "Expected SetKeyboardBacklightStatesJSON call when selecting keyboard profile");
 
     const QJsonObject wrapper = QJsonDocument::fromJson(payloadStr.toUtf8()).object();
     QCOMPARE(wrapper["keyboardProfileId"].toString(), QStringLiteral("kb-legacy"));
@@ -605,24 +611,23 @@ private slots:
     const int idx = profileCombo->findData(QStringLiteral("custom-bat"));
     QVERIFY(idx >= 0);
     profileCombo->setCurrentIndex(idx);
-    QCoreApplication::processEvents();
 
     QPushButton *batteryBtn = findButtonByText(&window, QStringLiteral("Battery"));
     QVERIFY(batteryBtn != nullptr);
-    QVERIFY2(batteryBtn->isChecked(), "Precondition: Battery button should reflect power_bat stateMap binding");
+    QTRY_VERIFY_WITH_TIMEOUT(batteryBtn->isChecked(), 3000);
 
     // Uncheck Battery and click Save.
     batteryBtn->setChecked(false);
     auto *saveBtn = window.findChild<QPushButton *>(QStringLiteral("saveProfile"));
     QVERIFY(saveBtn != nullptr);
     saveBtn->click();
-    QCoreApplication::processEvents();
 
+    QTRY_VERIFY_WITH_TIMEOUT(
+        !stats()["stateMap"].toObject().contains(QStringLiteral("power_bat")) ||
+            stats()["stateMap"].toObject()["power_bat"].toString() != QStringLiteral("custom-bat"),
+        3000);
     const QJsonObject finalStateMap = stats()["stateMap"].toObject();
     QCOMPARE(finalStateMap["power_ac"].toString(), QStringLiteral("custom-bat"));
-    QVERIFY2(!finalStateMap.contains(QStringLiteral("power_bat")) ||
-                 finalStateMap["power_bat"].toString() != QStringLiteral("custom-bat"),
-             "N09: unchecking Battery and saving left stale power_bat binding in stateMap");
   }
 
   // N10: When saveProfile fails synchronously, MainWindow must keep the error
@@ -653,14 +658,14 @@ private slots:
     auto *saveBtn = window.findChild<QPushButton *>(QStringLiteral("saveProfile"));
     QVERIFY(saveBtn != nullptr);
     saveBtn->click();
-    QCoreApplication::processEvents();
 
+    QTRY_VERIFY_WITH_TIMEOUT(
+        window.statusBar()->currentMessage().contains(QStringLiteral("Error"), Qt::CaseInsensitive) ||
+            window.statusBar()->currentMessage().contains(QStringLiteral("Failed"), Qt::CaseInsensitive),
+        3000);
     const QString statusMsg = window.statusBar()->currentMessage();
     QVERIFY2(statusMsg != QStringLiteral("Saving profile..."),
              "N10: failed saveProfile was overwritten by stuck 'Saving profile...' status");
-    QVERIFY2(statusMsg.contains(QStringLiteral("Error"), Qt::CaseInsensitive) ||
-                 statusMsg.contains(QStringLiteral("Failed"), Qt::CaseInsensitive),
-             qPrintable(QString("N10: expected error status message, got: '%1'").arg(statusMsg)));
   }
 
   // N11: Saving or deleting an inactive custom profile calls

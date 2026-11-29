@@ -43,6 +43,23 @@ pub fn unwrap_write_rpc(res: zbus::Result<bool>) -> bool {
     }
 }
 
+/// Block write operations when `UCC_READ_ONLY_PREVIEW` is active.
+pub fn ensure_writable(json_mode: bool) -> Result<(), i32> {
+    if ucc_config::is_read_only_preview() {
+        let msg = "Write operations are disabled in read-only preview mode (UCC_READ_ONLY_PREVIEW)";
+        if json_mode {
+            let payload = serde_json::json!({
+                "ok": false,
+                "error": msg,
+            });
+            let _ = crate::format::write_stdout_line(&payload.to_string());
+        }
+        eprintln!("Error: {msg}");
+        return Err(1);
+    }
+    Ok(())
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct LocalAssignments {
     pub profile_states: HashMap<String, Vec<String>>,
@@ -347,6 +364,11 @@ impl CliClient {
         &self.proxy
     }
 
+    /// Guard write operations against `UCC_READ_ONLY_PREVIEW`.
+    pub fn ensure_writable(&self, json_mode: bool) -> Result<(), i32> {
+        ensure_writable(json_mode)
+    }
+
     pub async fn get_system_info_json(&self) -> Option<Value> {
         if let Ok(raw) = with_rpc_timeout(self.proxy.get_system_info_json()).await {
             serde_json::from_str(&raw).ok()
@@ -383,11 +405,14 @@ impl CliClient {
         }
     }
 
-    pub async fn get_cpu_metrics(&self) -> CpuMetrics {
+    fn parse_cpu_metrics(
+        fan_res: Option<HashMap<String, zbus::zvariant::OwnedValue>>,
+        freq_res: Option<i32>,
+        pow_res: Option<String>,
+    ) -> CpuMetrics {
         let mut m = CpuMetrics::default();
 
-        // Temperature and fan speed from GetFanDataCPU or sensors
-        if let Ok(raw_fan) = with_rpc_timeout(self.proxy.get_fan_data_cpu()).await {
+        if let Some(raw_fan) = fan_res {
             if !fan_map_entry_is_stale(&raw_fan, "temp") {
                 if let Some(temp) = raw_fan.get("temp").and_then(extract_variant_i32) {
                     if temp >= 0 {
@@ -412,15 +437,13 @@ impl CliClient {
             }
         }
 
-        // Frequency
-        if let Ok(freq) = with_rpc_timeout(self.proxy.get_cpu_frequency_mhz()).await {
+        if let Some(freq) = freq_res {
             if freq > 0 {
                 m.frequency = Some(freq);
             }
         }
 
-        // Power from GetCpuPowerValuesJSON
-        if let Ok(raw_pow) = with_rpc_timeout(self.proxy.get_cpu_power_values_json()).await {
+        if let Some(raw_pow) = pow_res {
             if let Ok(val) = serde_json::from_str::<Value>(&raw_pow) {
                 if let Some(p) = val.get("powerDraw").and_then(|v| v.as_f64()) {
                     if p >= 0.0 {
@@ -433,11 +456,14 @@ impl CliClient {
         m
     }
 
-    pub async fn get_gpu_metrics(&self) -> GpuMetrics {
+    fn parse_gpu_metrics(
+        dgpu_res: Option<String>,
+        gpu1_map: Option<HashMap<String, zbus::zvariant::OwnedValue>>,
+        gpu2_map: Option<HashMap<String, zbus::zvariant::OwnedValue>>,
+    ) -> GpuMetrics {
         let mut m = GpuMetrics::default();
 
-        // Live dGPU data
-        if let Ok(raw) = with_rpc_timeout(self.proxy.get_dgpu_info_values_json()).await {
+        if let Some(raw) = dgpu_res {
             if let Ok(val) = serde_json::from_str::<Value>(&raw) {
                 if let Some(t) = val.get("temp").and_then(json_number_as_i32) {
                     if t >= 0 {
@@ -460,10 +486,6 @@ impl CliClient {
                 }
             }
         }
-
-        // Fan speeds (and optional real tachometer RPM) from GPU1 and GPU2
-        let gpu1_map = with_rpc_timeout(self.proxy.get_fan_data_gpu1()).await.ok();
-        let gpu2_map = with_rpc_timeout(self.proxy.get_fan_data_gpu2()).await.ok();
 
         let extract_fresh = |map: &Option<HashMap<String, zbus::zvariant::OwnedValue>>,
                              key: &str| {
@@ -513,6 +535,46 @@ impl CliClient {
         }
 
         m
+    }
+
+    pub async fn get_cpu_metrics(&self) -> CpuMetrics {
+        let (fan_res, freq_res, pow_res) = tokio::join!(
+            with_rpc_timeout(self.proxy.get_fan_data_cpu()),
+            with_rpc_timeout(self.proxy.get_cpu_frequency_mhz()),
+            with_rpc_timeout(self.proxy.get_cpu_power_values_json()),
+        );
+        Self::parse_cpu_metrics(fan_res.ok(), freq_res.ok(), pow_res.ok())
+    }
+
+    pub async fn get_gpu_metrics(&self) -> GpuMetrics {
+        let (dgpu_res, gpu1_res, gpu2_res) = tokio::join!(
+            with_rpc_timeout(self.proxy.get_dgpu_info_values_json()),
+            with_rpc_timeout(self.proxy.get_fan_data_gpu1()),
+            with_rpc_timeout(self.proxy.get_fan_data_gpu2()),
+        );
+        Self::parse_gpu_metrics(dgpu_res.ok(), gpu1_res.ok(), gpu2_res.ok())
+    }
+
+    /// Fetch CPU and GPU metrics for `monitor`, failing if every underlying D-Bus RPC errors.
+    pub async fn try_get_monitor_metrics(&self) -> Result<(CpuMetrics, GpuMetrics), String> {
+        let (fan_res, freq_res, pow_res, dgpu_res, gpu1_res, gpu2_res) = tokio::join!(
+            with_rpc_timeout(self.proxy.get_fan_data_cpu()),
+            with_rpc_timeout(self.proxy.get_cpu_frequency_mhz()),
+            with_rpc_timeout(self.proxy.get_cpu_power_values_json()),
+            with_rpc_timeout(self.proxy.get_dgpu_info_values_json()),
+            with_rpc_timeout(self.proxy.get_fan_data_gpu1()),
+            with_rpc_timeout(self.proxy.get_fan_data_gpu2()),
+        );
+
+        if let (Err(e_fan), Err(_), Err(_), Err(_), Err(_), Err(_)) = (
+            &fan_res, &freq_res, &pow_res, &dgpu_res, &gpu1_res, &gpu2_res,
+        ) {
+            return Err(format!("Could not retrieve telemetry from uccd: {e_fan}"));
+        }
+
+        let cpu = Self::parse_cpu_metrics(fan_res.ok(), freq_res.ok(), pow_res.ok());
+        let gpu = Self::parse_gpu_metrics(dgpu_res.ok(), gpu1_res.ok(), gpu2_res.ok());
+        Ok((cpu, gpu))
     }
 
     pub async fn get_igpu_metrics(&self) -> IGpuMetrics {

@@ -4,7 +4,6 @@ use crate::cli::HotkeysAction;
 use crate::client::{unwrap_write_rpc, with_rpc_timeout, with_write_rpc_timeout, CliClient};
 use crate::format::*;
 use crate::outln;
-use serde_json::Value;
 
 const HOTKEY_ORDER: &[(&str, &str)] = &[
     ("mode_button", "Performance Mode (0x00B0)"),
@@ -23,27 +22,14 @@ pub async fn run_hotkeys(
 ) -> Result<(), i32> {
     match action {
         HotkeysAction::List => {
-            let raw = match with_rpc_timeout(
-                client
-                    .proxy()
-                    .inner()
-                    .call::<_, _, String>("GetHotkeyActionsJSON", &()),
-            )
-            .await
-            {
+            let raw = match with_rpc_timeout(client.proxy().get_hotkey_actions_json()).await {
                 Ok(s) => s,
                 Err(err) => {
                     eprintln!("Error: Could not retrieve hotkey actions: {err}");
                     return Err(1);
                 }
             };
-            let val: Value = match serde_json::from_str(&raw) {
-                Ok(v) => v,
-                Err(err) => {
-                    eprintln!("Error: Invalid hotkey actions JSON from daemon: {err}");
-                    return Err(1);
-                }
-            };
+            let val = parse_daemon_json(&raw, "hotkey actions")?;
             if json_mode {
                 print_json(&val)?;
             } else {
@@ -68,6 +54,7 @@ pub async fn run_hotkeys(
             Ok(())
         }
         HotkeysAction::Set { key, action } => {
+            client.ensure_writable(json_mode)?;
             let key_str = key.as_str();
             let action_str = action.as_str();
             if action_str == "firmware" && key_str != "mode_button" {
@@ -77,15 +64,9 @@ pub async fn run_hotkeys(
                 return Err(1);
             }
             let res = unwrap_write_rpc(
-                with_write_rpc_timeout(
-                    client
-                        .proxy()
-                        .inner()
-                        .call::<_, _, bool>("SetHotkeyAction", &(key_str, action_str)),
-                )
-                .await,
+                with_write_rpc_timeout(client.proxy().set_hotkey_action(key_str, action_str)).await,
             );
-            ok(res)
+            ok_json(res, json_mode)
         }
     }
 }

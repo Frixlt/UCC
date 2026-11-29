@@ -1,21 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+mod common;
+
+use common::{connect_on_bus, run_cli_on_bus_timeout, unique_service_name, PrivateDbusDaemon};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 use ucc_dbus::{register_uccd_service, AllowAllAuthorizer, UccdBackend, DBUS_PATH};
-use zbus::connection::Builder;
 use zbus::zvariant::OwnedValue;
-
-fn unique_service_name(tag: &str) -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    format!("org.test.uccd.cli_{tag}_{}_{}", std::process::id(), nanos)
-}
 
 #[derive(Default)]
 struct AuditCliMockBackend {
@@ -179,37 +172,26 @@ impl UccdBackend for AuditCliMockBackend {
 async fn start_mock_service(
     tag: &str,
     backend: Arc<AuditCliMockBackend>,
-) -> (zbus::Connection, String) {
+) -> (PrivateDbusDaemon, zbus::Connection, String) {
+    let daemon = PrivateDbusDaemon::spawn();
     let bus_name = unique_service_name(tag);
-    let conn = Builder::session()
-        .unwrap()
-        .name(bus_name.as_str())
-        .unwrap()
-        .build()
-        .await
-        .unwrap();
+    let conn = connect_on_bus(&daemon.address, &bus_name).await;
     register_uccd_service(&conn, backend, Arc::new(AllowAllAuthorizer))
         .await
         .unwrap();
-    (conn, bus_name)
+    (daemon, conn, bus_name)
 }
 
-fn run_cli(bus_name: &str, args: &[&str]) -> std::process::Output {
-    Command::new("timeout")
-        .arg("5s")
-        .arg(env!("CARGO_BIN_EXE_ucc-cli"))
-        .args(args)
-        .env("UCCD_DBUS_SERVICE", bus_name)
-        .output()
-        .expect("spawn ucc-cli")
+fn run_cli(daemon: &PrivateDbusDaemon, bus_name: &str, args: &[&str]) -> std::process::Output {
+    run_cli_on_bus_timeout(&daemon.address, bus_name, "5s", args)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t_cli_01_keyboard_color_get_activate_and_info_wire_format() {
     let backend = Arc::new(AuditCliMockBackend::default());
-    let (_conn, bus_name) = start_mock_service("kb", backend.clone()).await;
+    let (daemon, _conn, bus_name) = start_mock_service("kb", backend.clone()).await;
 
-    let out_get = run_cli(&bus_name, &["keyboard", "get"]);
+    let out_get = run_cli(&daemon, &bus_name, &["keyboard", "get"]);
     assert!(out_get.status.success(), "{out_get:?}");
     let stdout_get = String::from_utf8_lossy(&out_get.stdout);
     assert!(
@@ -217,27 +199,33 @@ async fn t_cli_01_keyboard_color_get_activate_and_info_wire_format() {
         "keyboard get failed to parse real array payload: {stdout_get}"
     );
 
-    let out_act = run_cli(&bus_name, &["keyboard", "activate", "kb_prof1"]);
+    let out_act = run_cli(&daemon, &bus_name, &["keyboard", "activate", "kb_prof1"]);
     assert!(
         out_act.status.success(),
         "keyboard activate must accept structured `json` field in custom keyboard profile: {}",
         String::from_utf8_lossy(&out_act.stderr)
     );
 
-    let out_color = run_cli(&bus_name, &["keyboard", "color", "10", "20", "30", "200"]);
+    let out_color = run_cli(
+        &daemon,
+        &bus_name,
+        &["keyboard", "color", "10", "20", "30", "200"],
+    );
     assert!(out_color.status.success(), "{out_color:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t_cli_02_lightbar_and_devices_status_vs_get() {
     let backend = Arc::new(AuditCliMockBackend::default());
-    let (_conn, bus_name) = start_mock_service("status_get", backend).await;
+    let (daemon, _conn, bus_name) = start_mock_service("status_get", backend).await;
 
-    let lb_status: Value =
-        serde_json::from_slice(&run_cli(&bus_name, &["lightbar", "status", "--json"]).stdout)
-            .unwrap();
+    let lb_status: Value = serde_json::from_slice(
+        &run_cli(&daemon, &bus_name, &["lightbar", "status", "--json"]).stdout,
+    )
+    .unwrap();
     let lb_get: Value =
-        serde_json::from_slice(&run_cli(&bus_name, &["lightbar", "get", "--json"]).stdout).unwrap();
+        serde_json::from_slice(&run_cli(&daemon, &bus_name, &["lightbar", "get", "--json"]).stdout)
+            .unwrap();
     assert_eq!(
         lb_status["kind"], "status",
         "lightbar status must call GetLightbarStatusJSON"
@@ -247,11 +235,13 @@ async fn t_cli_02_lightbar_and_devices_status_vs_get() {
         "lightbar get must call GetLightbarSettingsJSON"
     );
 
-    let dev_status: Value =
-        serde_json::from_slice(&run_cli(&bus_name, &["devices", "status", "--json"]).stdout)
-            .unwrap();
+    let dev_status: Value = serde_json::from_slice(
+        &run_cli(&daemon, &bus_name, &["devices", "status", "--json"]).stdout,
+    )
+    .unwrap();
     let dev_get: Value =
-        serde_json::from_slice(&run_cli(&bus_name, &["devices", "get", "--json"]).stdout).unwrap();
+        serde_json::from_slice(&run_cli(&daemon, &bus_name, &["devices", "get", "--json"]).stdout)
+            .unwrap();
     assert_eq!(
         dev_status["kind"], "status",
         "devices status must call GetPowerDeviceStatusJSON"
@@ -265,9 +255,9 @@ async fn t_cli_02_lightbar_and_devices_status_vs_get() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t_cli_03_power_limits_parses_channel_array_json() {
     let backend = Arc::new(AuditCliMockBackend::default());
-    let (_conn, bus_name) = start_mock_service("tdp", backend).await;
+    let (daemon, _conn, bus_name) = start_mock_service("tdp", backend).await;
 
-    let out = run_cli(&bus_name, &["power-limits"]);
+    let out = run_cli(&daemon, &bus_name, &["power-limits"]);
     assert!(out.status.success(), "{out:?}");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
@@ -279,9 +269,9 @@ async fn t_cli_03_power_limits_parses_channel_array_json() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t_cli_04_profile_get_fields_and_ac_tags() {
     let backend = Arc::new(AuditCliMockBackend::default());
-    let (_conn, bus_name) = start_mock_service("prof", backend).await;
+    let (daemon, _conn, bus_name) = start_mock_service("prof", backend).await;
 
-    let out_prof = run_cli(&bus_name, &["profile", "get"]);
+    let out_prof = run_cli(&daemon, &bus_name, &["profile", "get"]);
     assert!(out_prof.status.success(), "{out_prof:?}");
     let stdout = String::from_utf8_lossy(&out_prof.stdout);
     assert!(
@@ -293,7 +283,7 @@ async fn t_cli_04_profile_get_fields_and_ac_tags() {
         "profile get must not report 50% active brightness when useBrightness is false:\n{stdout}"
     );
 
-    let out_list = run_cli(&bus_name, &["profile", "list"]);
+    let out_list = run_cli(&daemon, &bus_name, &["profile", "list"]);
     assert!(out_list.status.success(), "{out_list:?}");
     let stdout_list = String::from_utf8_lossy(&out_list.stdout);
     assert!(
@@ -305,17 +295,17 @@ async fn t_cli_04_profile_get_fields_and_ac_tags() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t_cli_05_cooler_pump_protocol_codes() {
     let backend = Arc::new(AuditCliMockBackend::default());
-    let (_conn, bus_name) = start_mock_service("pump", backend.clone()).await;
+    let (daemon, _conn, bus_name) = start_mock_service("pump", backend.clone()).await;
 
     for code in ["0", "2", "3", "4"] {
-        let out = run_cli(&bus_name, &["cooler", "pump", code]);
+        let out = run_cli(&daemon, &bus_name, &["cooler", "pump", code]);
         assert!(
             out.status.success(),
             "cooler pump {code} must succeed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
     }
-    let bad = run_cli(&bus_name, &["cooler", "pump", "1"]);
+    let bad = run_cli(&daemon, &bus_name, &["cooler", "pump", "1"]);
     assert!(
         !bad.status.success(),
         "cooler pump 1 (prohibited 12V) must be rejected with non-zero exit"
@@ -329,9 +319,9 @@ async fn t_cli_06_nonzero_exit_on_brightness_minus_one_and_dbus_errors() {
         brightness_val: -1,
         ..Default::default()
     });
-    let (_conn, bus_name) = start_mock_service("err_bright", backend).await;
+    let (daemon, _conn, bus_name) = start_mock_service("err_bright", backend).await;
 
-    let out = run_cli(&bus_name, &["brightness", "get"]);
+    let out = run_cli(&daemon, &bus_name, &["brightness", "get"]);
     assert!(
         !out.status.success(),
         "brightness get returning -1 sentinel must exit non-zero"
@@ -344,7 +334,7 @@ async fn t_cli_06_nonzero_exit_on_brightness_minus_one_and_dbus_errors() {
         &["fan", "list"][..],
         &["profile", "list"][..],
     ] {
-        let res = run_cli(&dead_bus, args);
+        let res = run_cli(&daemon, &dead_bus, args);
         assert!(
             !res.status.success(),
             "subcommand {args:?} must exit non-zero on D-Bus failure"
@@ -369,20 +359,15 @@ impl HangingProfilesService {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t_cli_07_rpc_deadline_applies_to_non_status_subcommands() {
+    let daemon = PrivateDbusDaemon::spawn();
     let bus_name = unique_service_name("hang_prof");
-    let conn = Builder::session()
-        .unwrap()
-        .name(bus_name.as_str())
-        .unwrap()
-        .build()
-        .await
-        .unwrap();
+    let conn = connect_on_bus(&daemon.address, &bus_name).await;
     conn.object_server()
         .at(DBUS_PATH, HangingProfilesService)
         .await
         .unwrap();
 
-    let out = run_cli(&bus_name, &["profile", "list"]);
+    let out = run_cli(&daemon, &bus_name, &["profile", "list"]);
     assert_ne!(
         out.status.code(),
         Some(124),
@@ -403,15 +388,15 @@ async fn t_cli_08_version_subcommand_bools_negative_count_and_zero_timestamp_fan
     );
 
     let backend = Arc::new(AuditCliMockBackend::default());
-    let (_conn, bus_name) = start_mock_service("misc", backend).await;
+    let (daemon, _conn, bus_name) = start_mock_service("misc", backend).await;
 
-    let neg = run_cli(&bus_name, &["monitor", "--count", "-1"]);
+    let neg = run_cli(&daemon, &bus_name, &["monitor", "--count", "-1"]);
     assert!(
         !neg.status.success(),
         "monitor --count -1 must be rejected rather than running infinite loop"
     );
 
-    let out_status = run_cli(&bus_name, &["status", "--json"]);
+    let out_status = run_cli(&daemon, &bus_name, &["status", "--json"]);
     assert!(out_status.status.success(), "{out_status:?}");
     let data: Value = serde_json::from_slice(&out_status.stdout).unwrap();
     assert!(

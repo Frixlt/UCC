@@ -23,6 +23,8 @@
 #include <QColorDialog>
 #include <QApplication>
 #include <QFile>
+#include <QFocusEvent>
+#include <QHideEvent>
 #include <QMouseEvent>
 #include <QProcess>
 #include <QDBusInterface>
@@ -46,16 +48,21 @@ KeyboardVisualizerWidget::KeyboardVisualizerWidget( int zones, int maxBrightness
   , m_calibratedLayout( calibratedLayout )
   , m_ledIds( ledIds )
 {
-  // Initialize immediately with US layout so widget construction never blocks on subprocesses;
-  // detect the active desktop keyboard layout asynchronously when non-calibrated.
-  m_zoneMappings = assignKeyZones( QStringLiteral( "us" ) );
+  const bool zonedLayout = !m_calibratedLayout && m_zones < 126;
+
+  // Initialize immediately with US layout (for per-key keyboards) or zone labels (for zoned keyboards)
+  // so widget construction never blocks on subprocesses.
+  if ( !zonedLayout )
+    m_zoneMappings = assignKeyZones( QStringLiteral( "us" ) );
 
   // Initialize m_keys with default entries for all zones
   m_keys.resize( m_zones );
   for ( int i = 0; i < m_zones; ++i )
   {
     m_keys[i].zoneId = i;
-    m_keys[i].label = QString( "Zone %1" ).arg( i );
+    m_keys[i].label = zonedLayout ? QString( "Zone %1" ).arg( i + 1 ) : QString( "Zone %1" ).arg( i );
+    if ( zonedLayout )
+      m_zoneMappings[i] = m_keys[i].label;
     m_keys[i].color = Qt::white;
     m_keys[i].brightness = m_maxBrightness;
   }
@@ -76,7 +83,7 @@ KeyboardVisualizerWidget::KeyboardVisualizerWidget( int zones, int maxBrightness
 
   connect( m_colorDialog, &QColorDialog::colorSelected, this, &KeyboardVisualizerWidget::onColorChanged );
 
-  if ( !calibratedLayout )
+  if ( !calibratedLayout && !zonedLayout )
   {
     auto detectedLayout = std::make_shared< QString >();
     m_layoutThread = QThread::create( [detectedLayout]() {
@@ -107,6 +114,7 @@ KeyboardVisualizerWidget::KeyboardVisualizerWidget( int zones, int maxBrightness
 
 KeyboardVisualizerWidget::~KeyboardVisualizerWidget()
 {
+  releaseShiftGrab();
   if ( m_layoutThread )
   {
     QThread *thread = m_layoutThread.data();
@@ -169,6 +177,29 @@ void KeyboardVisualizerWidget::setupKeyboardLayout()
       mainLayout->addWidget(instructions);
       return;
     }
+  }
+
+  // Multi-zone keyboards (e.g. 3/4-zone): build a clean grid of m_zones buttons with valid zone IDs
+  if ( !m_calibratedLayout && m_zones < 126 )
+  {
+    const int cols = ( m_zones <= 4 ) ? qMax( 1, m_zones ) : ( m_zones <= 12 ? 4 : 8 );
+    for ( int i = 0; i < m_zones; ++i )
+    {
+      const int row = i / cols;
+      const int col = i % cols;
+      createKeyButton( i, getKeyLabel( i ), row, col );
+    }
+    for ( int col = 0; col < cols; ++col )
+      m_layout->setColumnStretch( col, 1 );
+
+    m_scrollArea->setWidget( m_keyboardWidget );
+    mainLayout->addWidget( m_scrollArea );
+
+    QLabel *instructions = new QLabel( "Click on a zone to select and change its color. Hold Shift and drag or Ctrl-click to select multiple zones. Use global controls for all zones." );
+    instructions->setObjectName( "muted" );
+    instructions->setWordWrap( true );
+    mainLayout->addWidget( instructions );
+    return;
   }
 
   // Create a realistic German QWERTZ keyboard layout
@@ -316,6 +347,35 @@ void ucc::KeyboardVisualizerWidget::createKeyButton( int zoneId, const QString &
   m_layout->addWidget( button, row, col, height, width );
 }
 
+void KeyboardVisualizerWidget::releaseShiftGrab()
+{
+  m_shiftSelecting = false;
+  if ( m_mouseGrabButton )
+  {
+    m_mouseGrabButton->releaseMouse();
+    m_mouseGrabButton = nullptr;
+  }
+}
+
+void KeyboardVisualizerWidget::hideEvent( QHideEvent *event )
+{
+  releaseShiftGrab();
+  QWidget::hideEvent( event );
+}
+
+void KeyboardVisualizerWidget::focusOutEvent( QFocusEvent *event )
+{
+  releaseShiftGrab();
+  QWidget::focusOutEvent( event );
+}
+
+void KeyboardVisualizerWidget::changeEvent( QEvent *event )
+{
+  if ( event && ( event->type() == QEvent::WindowDeactivate || event->type() == QEvent::ActivationChange ) )
+    releaseShiftGrab();
+  QWidget::changeEvent( event );
+}
+
 void KeyboardVisualizerWidget::selectButton(QPushButton *button, bool toggle)
 {
   if (!button) return;
@@ -349,25 +409,40 @@ bool KeyboardVisualizerWidget::eventFilter(QObject *object, QEvent *event)
 {
   auto *button = qobject_cast<QPushButton *>(object);
   if (!button) return QWidget::eventFilter(object,event);
+  if (event->type() == QEvent::WindowDeactivate ||
+      event->type() == QEvent::Hide ||
+      event->type() == QEvent::FocusOut) {
+    if (m_shiftSelecting || m_mouseGrabButton)
+      releaseShiftGrab();
+    return QWidget::eventFilter(object, event);
+  }
   if (event->type() == QEvent::MouseButtonPress) {
     auto *mouse = static_cast<QMouseEvent *>(event);
     if (mouse->button() == Qt::LeftButton && (mouse->modifiers() & Qt::ShiftModifier)) {
+      releaseShiftGrab();
       m_shiftSelecting = true;
+      m_mouseGrabButton = button;
       selectButton(button,true);
       button->grabMouse();
       return true;
     }
   } else if (event->type() == QEvent::MouseMove && m_shiftSelecting) {
     auto *mouse = static_cast<QMouseEvent *>(event);
+    if (!(mouse->buttons() & Qt::LeftButton)) {
+      releaseShiftGrab();
+      return false;
+    }
     if (auto *hovered = qobject_cast<QPushButton *>(m_keyboardWidget->childAt(
           m_keyboardWidget->mapFromGlobal(mouse->globalPosition().toPoint()))))
       selectButton(hovered,false);
     return true;
   } else if (event->type() == QEvent::MouseButtonRelease && m_shiftSelecting) {
-    m_shiftSelecting = false;
-    button->releaseMouse();
-    showSelectionColorDialog();
-    return true;
+    auto *mouse = static_cast<QMouseEvent *>(event);
+    if (mouse->button() == Qt::LeftButton) {
+      releaseShiftGrab();
+      showSelectionColorDialog();
+      return true;
+    }
   }
   return QWidget::eventFilter(object,event);
 }

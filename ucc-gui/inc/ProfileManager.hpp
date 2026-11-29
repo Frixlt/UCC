@@ -183,6 +183,8 @@ private:
   QJsonArray m_customKeyboardProfilesData;
   QJsonObject m_stateMap;
   quint64 m_activeProfileRequestSeq = 0;
+  quint64 m_profileMutationSeq = 0;
+  quint64 m_stateMapSeq = 0;
   quint64 m_customProfilesGen = 0;
   quint64 m_customFanProfilesGen = 0;
   quint64 m_customKeyboardProfilesGen = 0;

@@ -104,7 +104,13 @@ public:
     const QString &method,
     const QVariantList &args,
     QObject *context,
-    std::function< void( bool, const QString & ) > callback );
+    std::function< void( bool, const QString & ) > callback,
+    bool allowEmptyReply = false );
+  QDBusPendingCallWatcher *callStringAsync(
+    const QString &method,
+    const QVariantList &args,
+    QObject *context,
+    std::function< void( const std::optional< std::string > &, const QString & ) > callback );
   QDBusPendingCallWatcher *setKeyboardBacklightAsync(
     const std::string &config,
     QObject *context,

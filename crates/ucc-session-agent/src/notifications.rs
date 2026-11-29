@@ -97,6 +97,19 @@ pub async fn next_optional_status<S: Stream + Unpin>(stream: &mut Option<S>) -> 
     }
 }
 
+pub fn escape_pango_markup(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 pub async fn send_notify(
     proxy: Option<&NotificationsProxy<'_>>,
     app_icon: &str,
@@ -106,6 +119,7 @@ pub async fn send_notify(
     expire_timeout: i32,
 ) -> Option<u32> {
     let proxy = proxy?;
+    let escaped_body = escape_pango_markup(body);
     match tokio::time::timeout(
         Duration::from_secs(3),
         proxy.notify(
@@ -113,7 +127,7 @@ pub async fn send_notify(
             0,
             app_icon,
             summary,
-            body,
+            &escaped_body,
             actions,
             HashMap::new(),
             expire_timeout,
@@ -178,23 +192,31 @@ async fn run_compositor_command(
         .stderr(Stdio::null())
         .kill_on_drop(true);
 
+    const MAX_COMPOSITOR_STDOUT_BYTES: u64 = 1024 * 1024;
+
     let mut child = cmd.spawn()?;
-    let stdout_task = child.stdout.take().map(|mut pipe| {
+    let stdout_task = child.stdout.take().map(|pipe| {
         tokio::spawn(async move {
             let mut buf = Vec::new();
-            let _ = pipe.read_to_end(&mut buf).await;
+            let _ = pipe
+                .take(MAX_COMPOSITOR_STDOUT_BYTES)
+                .read_to_end(&mut buf)
+                .await;
             buf
         })
     });
 
     match tokio::time::timeout(compositor_cmd_timeout(), child.wait()).await {
         Ok(Ok(status)) => {
-            let stdout = if let Some(task) = stdout_task {
-                tokio::time::timeout(std::time::Duration::from_millis(200), task)
-                    .await
-                    .ok()
-                    .and_then(|r| r.ok())
-                    .unwrap_or_default()
+            let stdout = if let Some(mut task) = stdout_task {
+                match tokio::time::timeout(std::time::Duration::from_millis(200), &mut task).await {
+                    Ok(Ok(buf)) => buf,
+                    Ok(Err(_)) => Vec::new(),
+                    Err(_) => {
+                        task.abort();
+                        Vec::new()
+                    }
+                }
             } else {
                 Vec::new()
             };

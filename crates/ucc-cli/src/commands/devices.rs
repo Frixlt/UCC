@@ -4,7 +4,6 @@ use crate::cli::DevicesAction;
 use crate::client::{with_rpc_timeout, with_write_rpc_timeout, CliClient};
 use crate::format::*;
 use crate::outln;
-use serde_json::Value;
 
 pub async fn run_devices(
     client: &CliClient,
@@ -21,8 +20,8 @@ pub async fn run_devices(
                     return Err(1);
                 }
             };
+            let val = parse_daemon_json(&raw, "power device settings")?;
             if json_mode {
-                let val: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
                 print_json(&val)?;
             } else {
                 outln!("{}", raw)?;
@@ -37,8 +36,8 @@ pub async fn run_devices(
                     return Err(1);
                 }
             };
+            let val = parse_daemon_json(&raw, "power device status")?;
             if json_mode {
-                let val: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
                 print_json(&val)?;
             } else {
                 outln!("{}", raw)?;
@@ -46,17 +45,19 @@ pub async fn run_devices(
             Ok(())
         }
         DevicesAction::Scan => {
+            client.ensure_writable(json_mode)?;
             let res = crate::client::unwrap_write_rpc(
                 with_write_rpc_timeout(client.proxy().scan_power_devices()).await,
             );
-            ok(res)
+            ok_json(res, json_mode)
         }
         DevicesAction::Set { json } => {
+            client.ensure_writable(json_mode)?;
             validate_json_payload(json)?;
             let res = crate::client::unwrap_write_rpc(
                 with_write_rpc_timeout(client.proxy().set_power_device_settings_json(json)).await,
             );
-            ok(res)
+            ok_json(res, json_mode)
         }
     }
 }

@@ -121,14 +121,34 @@ pub fn print_val_bool(label: &str, v: Option<bool>) -> Result<(), i32> {
     }
 }
 
-/// Print OK on success, or FAILED to stderr on failure.
-pub fn ok(success: bool) -> Result<(), i32> {
+/// Print `{"ok":true}` in JSON mode or `OK` in text mode on success, or report failure.
+pub fn ok_json(success: bool, json_mode: bool) -> Result<(), i32> {
     if success {
-        write_stdout_line("OK")
+        if json_mode {
+            write_stdout_line(r#"{"ok":true}"#)
+        } else {
+            write_stdout_line("OK")
+        }
     } else {
+        if json_mode {
+            let _ = write_stdout_line(r#"{"ok":false}"#);
+        }
         eprintln!("FAILED");
         Err(1)
     }
+}
+
+/// Print OK on success, or FAILED to stderr on failure.
+pub fn ok(success: bool) -> Result<(), i32> {
+    ok_json(success, false)
+}
+
+/// Parse a JSON string returned by the daemon, returning `Err(1)` on malformed JSON.
+pub fn parse_daemon_json(raw: &str, label: &str) -> Result<Value, i32> {
+    serde_json::from_str::<Value>(raw).map_err(|err| {
+        eprintln!("Error: Invalid {label} JSON from daemon: {err}");
+        1
+    })
 }
 
 /// Validate a JSON payload string locally before invoking D-Bus.

@@ -9,40 +9,22 @@
 //! - `BrokenPipe` (`SIGPIPE`) stdout protection without panic
 //! - Elimination of `i32` overflow/truncation in metric conversions
 
+mod common;
+
 use clap::Parser;
+use common::{connect_on_bus, run_cli_on_bus_timeout, unique_service_name, PrivateDbusDaemon};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::path::Path;
-use std::process::Command;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 use ucc_cli::cli::{Cli, Commands, PowerAction, PowerModeArg, PowerStateArg, StatemapAction};
 use ucc_cli::client::{checked_avg_i32, extract_variant_i32, f64_to_i32, json_number_as_i32};
 use ucc_cli::commands::keyboard::{parse_clamped_keyboard_zones, MAX_KEYBOARD_ZONES};
 use ucc_cli::format::write_line_to;
 use ucc_cli::run_cli;
 use ucc_dbus::{register_uccd_service, AllowAllAuthorizer, UccdBackend, DBUS_PATH};
-use zbus::connection::Builder;
 use zbus::zvariant::{OwnedValue, Value as DbusValue};
-
-fn unique_service_name(tag: &str) -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    format!("org.test.uccd.v1reg_{tag}_{}_{}", std::process::id(), nanos)
-}
-
-fn run_cli_bin(bus_name: &str, args: &[&str]) -> std::process::Output {
-    Command::new("timeout")
-        .arg("5s")
-        .arg(env!("CARGO_BIN_EXE_ucc-cli"))
-        .args(args)
-        .env("UCCD_DBUS_SERVICE", bus_name)
-        .output()
-        .expect("spawn ucc-cli")
-}
 
 #[test]
 fn forbid_unsafe_code_is_enabled_in_lib_and_main() {
@@ -207,20 +189,20 @@ impl UccdBackend for HugeZonesMockBackend {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn keyboard_color_clamps_malicious_zone_count_end_to_end() {
+    let daemon = PrivateDbusDaemon::spawn();
     let backend = Arc::new(HugeZonesMockBackend::default());
     let bus_name = unique_service_name("kb_oom");
-    let _conn = Builder::session()
-        .unwrap()
-        .name(bus_name.as_str())
-        .unwrap()
-        .build()
-        .await
-        .unwrap();
+    let _conn = connect_on_bus(&daemon.address, &bus_name).await;
     register_uccd_service(&_conn, backend.clone(), Arc::new(AllowAllAuthorizer))
         .await
         .unwrap();
 
-    let out = run_cli_bin(&bus_name, &["keyboard", "color", "10", "20", "30", "128"]);
+    let out = run_cli_on_bus_timeout(
+        &daemon.address,
+        &bus_name,
+        "5s",
+        &["keyboard", "color", "10", "20", "30", "128"],
+    );
     assert!(
         out.status.success(),
         "keyboard color with huge zone count should succeed after clamping to 256: {}",
@@ -250,14 +232,9 @@ impl PartialRpcFailureService {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dbus_rpc_errors_exit_nonzero_with_stderr_and_distinguish_from_unsupported() {
+    let daemon = PrivateDbusDaemon::spawn();
     let bus_name = unique_service_name("rpc_err");
-    let conn = Builder::session()
-        .unwrap()
-        .name(bus_name.as_str())
-        .unwrap()
-        .build()
-        .await
-        .unwrap();
+    let conn = connect_on_bus(&daemon.address, &bus_name).await;
     conn.object_server()
         .at(DBUS_PATH, PartialRpcFailureService)
         .await
@@ -281,7 +258,7 @@ async fn dbus_rpc_errors_exit_nonzero_with_stderr_and_distinguish_from_unsupport
         &["profile", "get"][..],
         &["fan", "get", "default"][..],
     ] {
-        let out = run_cli_bin(&bus_name, args);
+        let out = run_cli_on_bus_timeout(&daemon.address, &bus_name, "5s", args);
         assert!(
             !out.status.success(),
             "command {args:?} must exit non-zero on D-Bus RPC failure; stdout={}",
