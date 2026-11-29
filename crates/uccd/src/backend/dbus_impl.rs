@@ -308,9 +308,15 @@ impl UccdBackend for LiveUccdBackend {
             (tick.timestamp_ms, temp, speed)
         });
         if let Some((timestamp_ms, temp, speed)) = cached {
-            let rpm = self
-                .latest_fan_rpm(0)
-                .or_else(|| self.platform.read_fan_rpm(0).ok());
+            let rpm = {
+                let rpms = self.read_rw(&self.latest_fan_rpms);
+                if !rpms.is_empty() {
+                    rpms[0]
+                } else {
+                    drop(rpms);
+                    self.platform.read_fan_rpm(0).ok()
+                }
+            };
             return Self::fan_map_with_rpm(timestamp_ms, temp, speed, rpm);
         }
         let temp = self.platform.read_fan_temp(0).unwrap_or(-1);
@@ -336,9 +342,15 @@ impl UccdBackend for LiveUccdBackend {
             (tick.timestamp_ms, temp, speed)
         });
         if let Some((timestamp_ms, temp, speed)) = cached {
-            let rpm = self
-                .latest_fan_rpm(1)
-                .or_else(|| self.platform.read_fan_rpm(1).ok());
+            let rpm = {
+                let rpms = self.read_rw(&self.latest_fan_rpms);
+                if rpms.len() > 1 {
+                    rpms[1]
+                } else {
+                    drop(rpms);
+                    self.platform.read_fan_rpm(1).ok()
+                }
+            };
             return Self::fan_map_with_rpm(timestamp_ms, temp, speed, rpm);
         }
         let temp = self.platform.read_fan_temp(1).unwrap_or(-1);
@@ -364,9 +376,15 @@ impl UccdBackend for LiveUccdBackend {
             (tick.timestamp_ms, temp, speed)
         });
         if let Some((timestamp_ms, temp, speed)) = cached {
-            let rpm = self
-                .latest_fan_rpm(2)
-                .or_else(|| self.platform.read_fan_rpm(2).ok());
+            let rpm = {
+                let rpms = self.read_rw(&self.latest_fan_rpms);
+                if rpms.len() > 2 {
+                    rpms[2]
+                } else {
+                    drop(rpms);
+                    self.platform.read_fan_rpm(2).ok()
+                }
+            };
             return Self::fan_map_with_rpm(timestamp_ms, temp, speed, rpm);
         }
         let temp = self.platform.read_fan_temp(2).unwrap_or(-1);
@@ -510,8 +528,8 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_active_profile_json(&self) -> String {
-        let p = self.read_rw(&self.active_profile).clone();
-        serde_json::to_string(&p).unwrap_or_else(|_| "{}".to_string())
+        let p = self.read_rw(&self.active_profile);
+        serde_json::to_string(&*p).unwrap_or_else(|_| "{}".to_string())
     }
 
     fn get_power_state(&self) -> String {
@@ -786,23 +804,18 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_profiles_json(&self) -> String {
-        let mut list: Vec<UccProfile> = self
-            .read_rw(&self.settings)
-            .profiles
-            .values()
-            .cloned()
-            .collect();
+        let settings = self.read_rw(&self.settings);
+        let mut list: Vec<&UccProfile> = settings.profiles.values().collect();
         list.sort_by(|a, b| a.id.cmp(&b.id));
         serde_json::to_string(&list).unwrap_or_else(|_| "[]".to_string())
     }
 
     fn get_custom_profiles_json(&self) -> String {
-        let mut list: Vec<UccProfile> = self
-            .read_rw(&self.settings)
+        let settings = self.read_rw(&self.settings);
+        let mut list: Vec<&UccProfile> = settings
             .profiles
             .values()
             .filter(|p| !is_builtin_profile_id(&p.id))
-            .cloned()
             .collect();
         list.sort_by(|a, b| a.id.cmp(&b.id));
         serde_json::to_string(&list).unwrap_or_else(|_| "[]".to_string())
@@ -825,13 +838,18 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_default_profiles_json(&self) -> String {
-        serde_json::to_string(&[
-            default_quiet_profile(),
-            default_office_profile(),
-            default_high_performance_profile(),
-            default_max_energy_save_profile(),
-        ])
-        .unwrap_or_else(|_| "[]".to_string())
+        static CACHED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        CACHED
+            .get_or_init(|| {
+                serde_json::to_string(&[
+                    default_quiet_profile(),
+                    default_office_profile(),
+                    default_high_performance_profile(),
+                    default_max_energy_save_profile(),
+                ])
+                .unwrap_or_else(|_| "[]".to_string())
+            })
+            .clone()
     }
 
     fn get_cpu_frequency_limits_json(&self) -> String {
@@ -858,7 +876,13 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_default_values_profile_json(&self) -> String {
-        serde_json::to_string(&default_office_profile()).unwrap_or_else(|_| "{}".to_string())
+        static CACHED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        CACHED
+            .get_or_init(|| {
+                serde_json::to_string(&default_office_profile())
+                    .unwrap_or_else(|_| "{}".to_string())
+            })
+            .clone()
     }
 
     fn add_custom_profile(&self, profile_json: &str) -> bool {
@@ -895,11 +919,16 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_fan_profile_names(&self) -> String {
-        let entries: Vec<Value> = builtin_fan_profiles_cached()
-            .iter()
-            .map(|fp| json!({ "id": fp.id, "name": fp.name }))
-            .collect();
-        serde_json::to_string(&entries).unwrap_or_else(|_| "[]".to_string())
+        static CACHED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        CACHED
+            .get_or_init(|| {
+                let entries: Vec<Value> = builtin_fan_profiles_cached()
+                    .iter()
+                    .map(|fp| json!({ "id": fp.id, "name": fp.name }))
+                    .collect();
+                serde_json::to_string(&entries).unwrap_or_else(|_| "[]".to_string())
+            })
+            .clone()
     }
 
     fn set_fan_profile(&self, name: &str, json_str: &str) -> bool {
@@ -907,27 +936,25 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_settings_json(&self) -> String {
-        let settings = self.read_rw(&self.settings);
-        let Ok(mut val) = serde_json::to_value(&*settings) else {
-            return settings
-                .to_json_pretty()
-                .unwrap_or_else(|_| "{}".to_string());
-        };
-        if let Some(obj) = val.as_object_mut() {
-            obj.insert(
-                "hwpDynamicBoostSupported".to_string(),
-                json!(self.capabilities.device.hwp_dynamic_boost_supported),
-            );
-            obj.insert(
-                "waterCoolerSupported".to_string(),
-                json!(self.capabilities.device.water_cooler_supported),
-            );
-            obj.insert(
-                "ctgpSupported".to_string(),
-                json!(self.capabilities.device.ctgp_supported),
-            );
+        #[derive(serde::Serialize)]
+        struct SettingsWithCaps<'a> {
+            #[serde(flatten)]
+            settings: &'a ucc_config::UccSettings,
+            #[serde(rename = "hwpDynamicBoostSupported")]
+            hwp_dynamic_boost_supported: bool,
+            #[serde(rename = "waterCoolerSupported")]
+            water_cooler_supported: bool,
+            #[serde(rename = "ctgpSupported")]
+            ctgp_supported: bool,
         }
-        serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".to_string())
+        let settings = self.read_rw(&self.settings);
+        let wrapped = SettingsWithCaps {
+            settings: &settings,
+            hwp_dynamic_boost_supported: self.capabilities.device.hwp_dynamic_boost_supported,
+            water_cooler_supported: self.capabilities.device.water_cooler_supported,
+            ctgp_supported: self.capabilities.device.ctgp_supported,
+        };
+        serde_json::to_string_pretty(&wrapped).unwrap_or_else(|_| "{}".to_string())
     }
 
     fn set_state_map(&self, state: &str, profile_id: &str) -> bool {
@@ -1335,7 +1362,12 @@ impl UccdBackend for LiveUccdBackend {
         if !self.sysfs.exists(&path) {
             return false;
         }
-        let end = self.get_charge_end_threshold();
+        let end = self
+            .sysfs
+            .read(&bat.join("charge_control_end_threshold"))
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .unwrap_or(-1);
         if end >= 0 && value >= end {
             return false;
         }
@@ -1364,7 +1396,12 @@ impl UccdBackend for LiveUccdBackend {
         if !self.sysfs.exists(&path) {
             return false;
         }
-        let start = self.get_charge_start_threshold();
+        let start = self
+            .sysfs
+            .read(&bat.join("charge_control_start_threshold"))
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .unwrap_or(-1);
         if start >= 0 && value <= start {
             return false;
         }

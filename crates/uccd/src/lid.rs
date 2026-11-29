@@ -429,47 +429,52 @@ pub fn apply_wakeup_policy(
         let mut stack: Vec<(PathBuf, usize)> = vec![(devices_root.clone(), 0)];
 
         while let Some((dir, depth)) = stack.pop() {
-            let power_dir = dir.join("power");
-            let pw_path = dir.join("power/wakeup");
-            if reject_if_symlink(&power_dir).is_ok() && reject_if_symlink(&pw_path).is_ok() {
-                if let Ok(cur_raw) = sysfs.read(&pw_path) {
-                    let cur = cur_raw.trim();
-                    if is_allowed_wakeup_device(&dir, &devices_root, sysfs) {
-                        if cur == "disabled" {
-                            if sysfs.write(&pw_path, "enabled\n").is_ok() {
-                                result.enabled += 1;
-                            } else {
-                                result.failed += 1;
+            let mut has_power_child = depth >= 16;
+            if depth < 16 {
+                if let Ok(children) = sysfs.read_dir(&dir) {
+                    for child in children {
+                        let Some(fname) = child.file_name().and_then(|n| n.to_str()) else {
+                            continue;
+                        };
+                        if fname == "power" {
+                            has_power_child = true;
+                            continue;
+                        }
+                        if matches!(fname, "subsystem" | "driver" | "firmware_node") {
+                            continue;
+                        }
+                        if let Ok(meta) = std::fs::symlink_metadata(&child) {
+                            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                                continue;
                             }
                         }
-                    } else if cur == "enabled" {
-                        if sysfs.write(&pw_path, "disabled\n").is_ok() {
-                            result.disabled += 1;
-                        } else {
-                            result.failed += 1;
-                        }
+                        stack.push((child, depth + 1));
                     }
                 }
             }
 
-            if depth >= 16 {
-                continue;
-            }
-
-            if let Ok(children) = sysfs.read_dir(&dir) {
-                for child in children {
-                    let Some(fname) = child.file_name().and_then(|n| n.to_str()) else {
-                        continue;
-                    };
-                    if matches!(fname, "power" | "subsystem" | "driver" | "firmware_node") {
-                        continue;
-                    }
-                    if let Ok(meta) = std::fs::symlink_metadata(&child) {
-                        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                            continue;
+            if has_power_child {
+                let power_dir = dir.join("power");
+                let pw_path = power_dir.join("wakeup");
+                if reject_if_symlink(&power_dir).is_ok() && reject_if_symlink(&pw_path).is_ok() {
+                    if let Ok(cur_raw) = sysfs.read(&pw_path) {
+                        let cur = cur_raw.trim();
+                        if is_allowed_wakeup_device(&dir, &devices_root, sysfs) {
+                            if cur == "disabled" {
+                                if sysfs.write(&pw_path, "enabled\n").is_ok() {
+                                    result.enabled += 1;
+                                } else {
+                                    result.failed += 1;
+                                }
+                            }
+                        } else if cur == "enabled" {
+                            if sysfs.write(&pw_path, "disabled\n").is_ok() {
+                                result.disabled += 1;
+                            } else {
+                                result.failed += 1;
+                            }
                         }
                     }
-                    stack.push((child, depth + 1));
                 }
             }
         }

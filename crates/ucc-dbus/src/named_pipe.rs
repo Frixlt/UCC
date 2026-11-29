@@ -1016,8 +1016,10 @@ mod win32 {
         pending: &mut Vec<u8>,
         max_bytes: usize,
     ) -> Result<Option<String>, NamedPipeError> {
+        let mut scan_from = 0usize;
         loop {
-            if let Some(pos) = pending.iter().position(|&b| b == b'\n') {
+            if let Some(rel) = pending[scan_from..].iter().position(|&b| b == b'\n') {
+                let pos = scan_from + rel;
                 let line_bytes: Vec<u8> = pending.drain(..=pos).collect();
                 if line_bytes.len() > max_bytes {
                     return Err(NamedPipeError::FrameTooLarge {
@@ -1030,6 +1032,7 @@ mod win32 {
                 return Ok(Some(line));
             }
 
+            scan_from = pending.len();
             if pending.len() > max_bytes {
                 let actual = pending.len();
                 pending.clear();

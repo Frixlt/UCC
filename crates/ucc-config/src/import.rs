@@ -74,8 +74,9 @@ pub struct OfflineImportOutput {
 
 fn read_json_file(path: &Path) -> Result<Value, ConfigError> {
     let limit = crate::persistence::MAX_CONFIG_FILE_BYTES as u64;
-    let meta = fs::metadata(path)?;
-    if meta.len() > limit {
+    let file = File::open(path)?;
+    let meta_len = file.metadata()?.len();
+    if meta_len > limit {
         return Err(ConfigError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!(
@@ -85,8 +86,7 @@ fn read_json_file(path: &Path) -> Result<Value, ConfigError> {
             ),
         )));
     }
-    let file = File::open(path)?;
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(meta_len.min(limit) as usize);
     file.take(limit + 1).read_to_end(&mut buf)?;
     if buf.len() as u64 > limit {
         return Err(ConfigError::Io(std::io::Error::new(
@@ -423,13 +423,13 @@ pub fn read_tcc_fan_presets(archive: &Path) -> Result<BTreeMap<String, TccFanPre
     let mut header_buf = vec![0_u8; json_size as usize];
     file.read_exact(&mut header_buf)
         .map_err(|_| ConfigError::Validation("Truncated TCC archive".to_string()))?;
-    let mut node: Value = serde_json::from_slice(&header_buf)?;
+    let header: Value = serde_json::from_slice(&header_buf)?;
+    let mut node: &Value = &header;
 
     for part in ASAR_TARGET_PATH {
         node = node
             .get("files")
             .and_then(|files| files.get(part))
-            .cloned()
             .ok_or_else(|| {
                 ConfigError::Validation("Missing TccFanTable.js in TCC archive".to_string())
             })?;
@@ -1662,7 +1662,7 @@ pub fn convert_mechrevo_tcc(
     }
 
     let result_val = Value::Object(result_map);
-    serde_json::from_value::<crate::UccSettings>(result_val.clone()).map_err(|err| {
+    crate::UccSettings::deserialize(&result_val).map_err(|err| {
         ConfigError::Validation(format!(
             "Converted settings failed schema validation: {err}"
         ))

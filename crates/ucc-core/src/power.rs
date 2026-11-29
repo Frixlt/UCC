@@ -83,8 +83,17 @@ impl<'de> Deserialize<'de> for ProfileState {
     where
         D: Deserializer<'de>,
     {
-        let s = String::deserialize(deserializer)?;
-        s.parse().map_err(serde::de::Error::custom)
+        struct ProfileStateVisitor;
+        impl<'de> serde::de::Visitor<'de> for ProfileStateVisitor {
+            type Value = ProfileState;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a valid profile state string")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                v.parse().map_err(E::custom)
+            }
+        }
+        deserializer.deserialize_str(ProfileStateVisitor)
     }
 }
 
@@ -155,8 +164,17 @@ impl<'de> Deserialize<'de> for PowerMode {
     where
         D: Deserializer<'de>,
     {
-        let s = String::deserialize(deserializer)?;
-        s.parse().map_err(serde::de::Error::custom)
+        struct PowerModeVisitor;
+        impl<'de> serde::de::Visitor<'de> for PowerModeVisitor {
+            type Value = PowerMode;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a valid power mode string")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                v.parse().map_err(E::custom)
+            }
+        }
+        deserializer.deserialize_str(PowerModeVisitor)
     }
 }
 
@@ -215,8 +233,17 @@ impl<'de> Deserialize<'de> for ManualPowerMode {
     where
         D: Deserializer<'de>,
     {
-        let s = String::deserialize(deserializer)?;
-        s.parse().map_err(serde::de::Error::custom)
+        struct ManualPowerModeVisitor;
+        impl<'de> serde::de::Visitor<'de> for ManualPowerModeVisitor {
+            type Value = ManualPowerMode;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a valid manual power mode string")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                v.parse().map_err(E::custom)
+            }
+        }
+        deserializer.deserialize_str(ManualPowerModeVisitor)
     }
 }
 
@@ -321,24 +348,33 @@ impl PowerPolicy {
         }
 
         let key = (owner.to_string(), name.to_string());
-        if !self.requests.contains_key(&key) {
-            if self.requests.len() >= 256 {
-                return false;
+        if let Some(existing) = self.requests.get_mut(&key) {
+            if existing.reason != reason || existing.mode != mode {
+                existing.reason.clear();
+                existing.reason.push_str(reason);
+                existing.mode.clear();
+                existing.mode.push_str(mode);
+                self.revision = self.revision.wrapping_add(1);
             }
-            let owner_count = self.requests.keys().filter(|k| k.0 == owner).count();
-            if owner_count >= 32 {
-                return false;
-            }
+            return true;
         }
 
-        let request = AppPowerRequest {
-            reason: reason.to_string(),
-            mode: mode.to_string(),
-        };
-        if self.requests.get(&key) != Some(&request) {
-            self.requests.insert(key, request);
-            self.revision = self.revision.wrapping_add(1);
+        if self.requests.len() >= 256 {
+            return false;
         }
+        let owner_count = self.requests.keys().filter(|k| k.0 == owner).count();
+        if owner_count >= 32 {
+            return false;
+        }
+
+        self.requests.insert(
+            key,
+            AppPowerRequest {
+                reason: reason.to_string(),
+                mode: mode.to_string(),
+            },
+        );
+        self.revision = self.revision.wrapping_add(1);
         true
     }
 
@@ -386,22 +422,29 @@ impl PowerPolicy {
                 effective = ProfileState::Bat;
             }
             ManualPowerMode::Auto => {
-                let mut minimum_rank = 0u8;
-                for req in self.requests.values() {
-                    let rank = match req.mode.as_str() {
-                        "ac" => PowerMode::Ac.rank(),
-                        "type_c" => PowerMode::TypeC.rank(),
-                        "bat" => PowerMode::Bat.rank(),
-                        _ => 0,
-                    };
-                    minimum_rank = minimum_rank.max(rank);
-                }
-                if minimum_rank > effective.rank() {
-                    effective = match minimum_rank {
-                        3 => ProfileState::Ac,
-                        2 => ProfileState::TypeC,
-                        _ => ProfileState::Bat,
-                    };
+                if effective.rank() < PowerMode::Ac.rank() {
+                    let mut minimum_rank = 0u8;
+                    for req in self.requests.values() {
+                        let rank = match req.mode.as_str() {
+                            "ac" => PowerMode::Ac.rank(),
+                            "type_c" => PowerMode::TypeC.rank(),
+                            "bat" => PowerMode::Bat.rank(),
+                            _ => 0,
+                        };
+                        if rank > minimum_rank {
+                            minimum_rank = rank;
+                            if minimum_rank >= PowerMode::Ac.rank() {
+                                break;
+                            }
+                        }
+                    }
+                    if minimum_rank > effective.rank() {
+                        effective = match minimum_rank {
+                            3 => ProfileState::Ac,
+                            2 => ProfileState::TypeC,
+                            _ => ProfileState::Bat,
+                        };
+                    }
                 }
             }
         }

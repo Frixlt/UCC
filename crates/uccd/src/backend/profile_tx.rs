@@ -2258,12 +2258,14 @@ impl LiveUccdBackend {
             .update_power_source(std::time::Instant::now(), ac_online);
 
         let policy_state_dec = self.current_decision_state_for(phys_src);
-        let state_str = policy_state_dec.profile_state.as_str().to_string();
+        let state_str = policy_state_dec.profile_state.as_str();
         let effective_mode = policy_state_dec.effective;
         let pd_rev = self.power_devices.revision();
 
-        let prev_state = self.lock_mutex(&self.last_power_state).clone();
-        let state_changed = prev_state.as_deref() != Some(state_str.as_str());
+        let (prev_state_was_some, state_changed) = {
+            let guard = self.lock_mutex(&self.last_power_state);
+            (guard.is_some(), guard.as_deref() != Some(state_str))
+        };
         let prev_effective = *self.lock_mutex(&self.last_effective_mode);
         let effective_changed = prev_effective != Some(effective_mode);
         let wc_uses_effective_fallback = policy_state_dec.profile_state == ProfileState::Wc
@@ -2274,7 +2276,6 @@ impl LiveUccdBackend {
                 .is_some_and(|id| !id.is_empty());
         let effective_profile_changed = wc_uses_effective_fallback && effective_changed;
         let has_temp_profile = self.read_rw(&self.temp_profile_name).is_some();
-        let prev_applied_state = self.lock_mutex(&self.last_applied_profile_state).clone();
         // Skip periodic 200ms state_map overwrite while a temporary profile override is active
         // and neither the power state changed nor a forced re-apply was requested.
         let profile_pending =
@@ -2284,9 +2285,10 @@ impl LiveUccdBackend {
                 force_apply
                     || state_changed
                     || effective_profile_changed
-                    || prev_applied_state.as_deref() != Some(state_str.as_str())
+                    || self.lock_mutex(&self.last_applied_profile_state).as_deref()
+                        != Some(state_str)
             };
-        let wc_connected = self.water_cooler_connected.load(Ordering::SeqCst);
+        let wc_connected = policy_state_dec.water_cooler_connected;
         let (prev_policy_was_some, policy_json_to_commit) = {
             let prev_guard = self.lock_mutex(&self.last_policy_json);
             let prev_was_some = prev_guard.is_some();
@@ -2378,7 +2380,7 @@ impl LiveUccdBackend {
                 }
                 match self.apply_profile_internal(
                     &target_profile,
-                    prev_state.is_some() || state_changed || effective_profile_changed,
+                    prev_state_was_some || state_changed || effective_profile_changed,
                     None,
                     None,
                     None,
@@ -2485,10 +2487,10 @@ impl LiveUccdBackend {
         }
 
         if state_changed_for_side_effects {
-            *self.lock_mutex(&self.last_power_state) = Some(state_str.clone());
-            if prev_state.is_some() {
+            *self.lock_mutex(&self.last_power_state) = Some(state_str.to_string());
+            if prev_state_was_some {
                 self.emit_signal(DbusSignalEvent::PowerStateChanged {
-                    state: state_str.clone(),
+                    state: state_str.to_string(),
                 });
             }
         }

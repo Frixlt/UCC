@@ -137,59 +137,45 @@ impl LiveUccdBackend {
         None
     }
 
-    fn host_pci_ids_index() -> &'static std::collections::HashMap<(u32, u32), String> {
-        static INDEX: std::sync::OnceLock<std::collections::HashMap<(u32, u32), String>> =
-            std::sync::OnceLock::new();
-        INDEX.get_or_init(|| {
-            let mut map = std::collections::HashMap::new();
-            for host in [
-                "/usr/share/hwdata/pci.ids",
-                "/usr/share/misc/pci.ids",
-                "/usr/share/pci.ids",
-            ] {
-                if let Ok(content) = std::fs::read_to_string(host) {
-                    let mut current_vendor: Option<u32> = None;
-                    for line in content.lines() {
-                        if line.is_empty() || line.starts_with('#') {
-                            continue;
-                        }
-                        if line.starts_with("C ") {
-                            break;
-                        }
-                        if !line.starts_with('\t') {
-                            let mut parts = line.splitn(2, char::is_whitespace);
-                            let vid_str = parts.next().unwrap_or_default().trim();
-                            current_vendor = if vid_str.len() == 4 {
-                                u32::from_str_radix(vid_str, 16).ok()
-                            } else {
-                                None
-                            };
-                        } else if !line.starts_with("\t\t") {
-                            if let Some(vid) = current_vendor {
-                                let stripped = line.trim_start_matches('\t');
-                                let mut parts = stripped.splitn(2, char::is_whitespace);
-                                let did_str = parts.next().unwrap_or_default().trim();
-                                if did_str.len() == 4 {
-                                    if let Ok(did) = u32::from_str_radix(did_str, 16) {
-                                        if let Some(name) = parts.next() {
-                                            let trimmed = name.trim();
-                                            if !trimmed.is_empty() {
-                                                map.entry((vid, did))
-                                                    .or_insert_with(|| trimmed.to_string());
-                                            }
-                                        }
-                                    }
-                                }
+    fn lookup_pci_ids_in_file(path: &str, vendor: u32, device: u32) -> Option<String> {
+        use std::io::BufRead as _;
+        let file = std::fs::File::open(path).ok()?;
+        let mut reader = std::io::BufReader::new(file);
+        let target_vendor = format!("{vendor:04x}");
+        let target_device = format!("{device:04x}");
+        let mut in_vendor = false;
+        let mut line = String::new();
+        while reader.read_line(&mut line).ok()? > 0 {
+            let trimmed_line = line.trim_end_matches(['\r', '\n']);
+            if !trimmed_line.is_empty() && !trimmed_line.starts_with('#') {
+                if trimmed_line.starts_with("C ") {
+                    break;
+                }
+                if !trimmed_line.starts_with('\t') {
+                    if in_vendor {
+                        break;
+                    }
+                    let vid = trimmed_line.split_whitespace().next().unwrap_or_default();
+                    if vid.eq_ignore_ascii_case(&target_vendor) {
+                        in_vendor = true;
+                    }
+                } else if in_vendor && !trimmed_line.starts_with("\t\t") {
+                    let stripped = trimmed_line.trim_start_matches('\t');
+                    let mut parts = stripped.splitn(2, char::is_whitespace);
+                    let did = parts.next().unwrap_or_default().trim();
+                    if did.eq_ignore_ascii_case(&target_device) {
+                        if let Some(name) = parts.next() {
+                            let trimmed = name.trim();
+                            if !trimmed.is_empty() {
+                                return Some(trimmed.to_string());
                             }
                         }
                     }
-                    if !map.is_empty() {
-                        break;
-                    }
                 }
             }
-            map
-        })
+            line.clear();
+        }
+        None
     }
 
     pub(super) fn lookup_pci_ids(&self, vendor: u32, device: u32) -> Option<String> {
@@ -207,7 +193,16 @@ impl LiveUccdBackend {
                 }
             }
         }
-        Self::host_pci_ids_index().get(&(vendor, device)).cloned()
+        for host in [
+            "/usr/share/hwdata/pci.ids",
+            "/usr/share/misc/pci.ids",
+            "/usr/share/pci.ids",
+        ] {
+            if let Some(found) = Self::lookup_pci_ids_in_file(host, vendor, device) {
+                return Some(found);
+            }
+        }
+        None
     }
 
     pub(super) fn read_pci_gpu_product_name(&self, dev_dir: &Path) -> Option<String> {
@@ -2113,9 +2108,14 @@ impl LiveUccdBackend {
             }
         }
 
-        let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease")
-            .map(|s| s.trim().to_string())
-            .unwrap_or_default();
+        static KERNEL_RELEASE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let kernel = KERNEL_RELEASE
+            .get_or_init(|| {
+                std::fs::read_to_string("/proc/sys/kernel/osrelease")
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default()
+            })
+            .as_str();
         let healthy = issues.is_empty();
         let message = if healthy {
             String::new()

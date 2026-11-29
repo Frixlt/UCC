@@ -64,12 +64,16 @@ pub(crate) fn join_thread_with_deadline(
     handle: std::thread::JoinHandle<()>,
     deadline: Instant,
 ) {
+    let mut backoff_ms = 1u64;
     while !handle.is_finished() {
-        if Instant::now() >= deadline {
+        let now = Instant::now();
+        if now >= deadline {
             tracing::warn!("Timed out waiting for OS worker thread '{name}' to exit");
             return;
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        let sleep_dur = std::time::Duration::from_millis(backoff_ms).min(deadline - now);
+        std::thread::sleep(sleep_dur);
+        backoff_ms = (backoff_ms * 2).min(10);
     }
     if let Err(payload) = handle.join() {
         let msg = payload
