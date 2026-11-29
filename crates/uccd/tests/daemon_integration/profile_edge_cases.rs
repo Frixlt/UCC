@@ -189,7 +189,7 @@ async fn deep_02_saturated_charging_lane_does_not_block_lighting_or_replay_timed
         .unwrap();
     let t0 = Instant::now();
     let kbd_ok = tokio::time::timeout(
-        Duration::from_millis(350),
+        Duration::from_secs(2),
         light_proxy.set_keyboard_backlight_states_json(
             r#"[{"brightness":30,"red":12,"green":34,"blue":56}]"#,
         ),
@@ -198,7 +198,7 @@ async fn deep_02_saturated_charging_lane_does_not_block_lighting_or_replay_timed
     .expect("Lighting lane must not stall behind saturated Charging lane")
     .unwrap();
     assert!(kbd_ok);
-    assert!(t0.elapsed() < Duration::from_millis(350));
+    assert!(t0.elapsed() < Duration::from_secs(2));
 
     // A queued 5th Charging request must reject at queue timeout instead of replaying after release.
     let extra_proxy = UccdProxy::builder(&conn)

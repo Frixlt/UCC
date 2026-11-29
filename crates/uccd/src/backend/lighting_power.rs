@@ -1265,12 +1265,10 @@ impl LiveUccdBackend {
                             if let Some(scanned_devs) =
                                 scanned.get("devices").and_then(|d| d.as_array())
                             {
-                                let entry = merged
-                                    .as_object_mut()
-                                    .map(|obj| {
-                                        obj.entry("devices".to_string())
-                                            .or_insert_with(|| serde_json::Value::Array(Vec::new()))
-                                    });
+                                let entry = merged.as_object_mut().map(|obj| {
+                                    obj.entry("devices".to_string())
+                                        .or_insert_with(|| serde_json::Value::Array(Vec::new()))
+                                });
                                 if let Some(serde_json::Value::Array(existing_devs)) = entry {
                                     let known_paths: std::collections::HashSet<String> =
                                         existing_devs
@@ -1282,8 +1280,7 @@ impl LiveUccdBackend {
                                             })
                                             .collect();
                                     for dev in scanned_devs {
-                                        if let Some(path) =
-                                            dev.get("path").and_then(|p| p.as_str())
+                                        if let Some(path) = dev.get("path").and_then(|p| p.as_str())
                                         {
                                             if !known_paths.contains(path) {
                                                 existing_devs.push(dev.clone());

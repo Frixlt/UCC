@@ -99,7 +99,7 @@ pub fn user_config_path() -> Option<PathBuf> {
         {
             return Some(plain_path);
         }
-        return Some(json_path);
+        Some(json_path)
     }
 
     #[cfg(not(windows))]
