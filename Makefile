@@ -24,6 +24,10 @@ GITHASH := $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 # Release timestamp: 0.YYYYMMDD.HHMM
 RELEASE_TS := 0.$(shell date +%Y%m%d.%H%M)
 
+# RPM and Debian prerelease versions use tilde (~) so 1.0.0~rc1 < 1.0.0
+RPM_VERSION := $(subst -,~,$(VERSION))
+DEB_VERSION := $(subst -,~,$(VERSION))
+
 # Canonical release archive name matching PKGBUILD and ucc.spec: ucc-<version>.tar.gz
 DISTNAME := ucc-$(VERSION)
 ARCHIVE := $(DISTNAME).tar.gz
@@ -99,7 +103,8 @@ rpm: dist
 	@mkdir -p $(addprefix dist/rpmbuild/,BUILD BUILDROOT RPMS SOURCES SPECS SRPMS)
 	@cp dist/$(ARCHIVE) dist/rpmbuild/SOURCES/
 	@# Create modified spec file with correct version, release, and source filename
-	@sed -e 's/^Version:.*/Version:        $(VERSION)/' \
+	@sed -e 's/^%global dist_version .*/%global dist_version $(VERSION)/' \
+	     -e 's/^Version:.*/Version:        $(RPM_VERSION)/' \
 	     -e 's/^Release:.*/Release:        $(RELEASE_TS)/' \
 	     -e 's/Source0:.*/Source0:        $(ARCHIVE)/' \
 	     ucc.spec > dist/rpmbuild/SPECS/ucc.spec
@@ -117,7 +122,8 @@ srpm: dist
 	@mkdir -p $(addprefix dist/rpmbuild/,BUILD BUILDROOT RPMS SOURCES SPECS SRPMS)
 	@cp dist/$(ARCHIVE) dist/rpmbuild/SOURCES/
 	@# Create modified spec file with correct version, release, and source filename
-	@sed -e 's/^Version:.*/Version:        $(VERSION)/' \
+	@sed -e 's/^%global dist_version .*/%global dist_version $(VERSION)/' \
+	     -e 's/^Version:.*/Version:        $(RPM_VERSION)/' \
 	     -e 's/^Release:.*/Release:        $(RELEASE_TS)/' \
 	     -e 's/Source0:.*/Source0:        $(ARCHIVE)/' \
 	     ucc.spec > dist/rpmbuild/SPECS/ucc.spec
@@ -133,7 +139,7 @@ deb: dist
 	@echo "Building Debian packages..."
 	@mkdir -p dist/deb
 	@cd dist/deb && tar xzf ../$(ARCHIVE)
-	@sed -i '1s/(\([^:)]*:\)\?[^)]*)/(\1$(VERSION)+$(RELEASE_TS))/' dist/deb/ucc-$(VERSION)/debian/changelog
+	@sed -i '1s/(\([^:)]*:\)\?[^)]*)/(\1$(DEB_VERSION)+$(RELEASE_TS))/' dist/deb/ucc-$(VERSION)/debian/changelog
 	@cd dist/deb/ucc-$(VERSION) && debuild -uc -us
 	@echo "Debian packages created in dist/"
 

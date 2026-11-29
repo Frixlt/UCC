@@ -933,15 +933,22 @@ enum ManifestKind {
     RpmSpec,
     PackageNix,
     DebianChangelog,
+    DkmsConf,
+    KernelPkgbuild,
 }
 
-const VERSIONED_MANIFESTS: [(&str, ManifestKind); 6] = [
+const VERSIONED_MANIFESTS: [(&str, ManifestKind); 8] = [
     ("Cargo.toml", ManifestKind::CargoToml),
     ("CMakeLists.txt", ManifestKind::CMakeLists),
     ("PKGBUILD", ManifestKind::Pkgbuild),
     ("ucc.spec", ManifestKind::RpmSpec),
     ("package.nix", ManifestKind::PackageNix),
     ("debian/changelog", ManifestKind::DebianChangelog),
+    ("kernel/uwcc-rs/dkms.conf", ManifestKind::DkmsConf),
+    (
+        "kernel/uwcc-rs/packaging/arch/PKGBUILD",
+        ManifestKind::KernelPkgbuild,
+    ),
 ];
 
 fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, String> {
@@ -1078,6 +1085,40 @@ fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, S
             }
             Err("Missing top version entry in debian/changelog".to_string())
         }
+        ManifestKind::DkmsConf => {
+            for line in content.lines() {
+                if let Some(rest) = line.trim().strip_prefix("PACKAGE_VERSION=\"") {
+                    if let Some(ver) = rest.strip_suffix('"') {
+                        return Ok(ver.to_string());
+                    }
+                }
+            }
+            Err("Missing PACKAGE_VERSION= in kernel/uwcc-rs/dkms.conf".to_string())
+        }
+        ManifestKind::KernelPkgbuild => {
+            let mut pkgver = None;
+            let mut dkms_ver = None;
+            for line in content.lines() {
+                if let Some(rest) = line.strip_prefix("pkgver=") {
+                    pkgver = Some(rest.trim().to_string());
+                } else if let Some(rest) = line.strip_prefix("_dkms_ver=") {
+                    dkms_ver = Some(rest.trim().to_string());
+                }
+            }
+            let pkgver = pkgver.ok_or_else(|| {
+                "Missing pkgver= in kernel/uwcc-rs/packaging/arch/PKGBUILD".to_string()
+            })?;
+            if let Some(dv) = dkms_ver {
+                let expected_pkgver = format_arch_pkgver(&dv);
+                if pkgver != expected_pkgver {
+                    return Err(format!(
+                        "kernel PKGBUILD pkgver={pkgver} does not match _dkms_ver={dv} (expected {expected_pkgver})"
+                    ));
+                }
+                return Ok(dv);
+            }
+            Ok(pkgver)
+        }
     }
 }
 
@@ -1170,19 +1211,24 @@ fn rewrite_manifest_version(
         }
         ManifestKind::Pkgbuild => {
             let arch_ver = format_arch_pkgver(new_version);
-            let mut found_ver = false;
-            for line in &mut lines {
+            let mut found_ver_idx = None;
+            let mut found_distver = false;
+            for (idx, line) in lines.iter_mut().enumerate() {
                 if line.starts_with("pkgver=") {
                     *line = format!("pkgver={arch_ver}");
-                    found_ver = true;
+                    found_ver_idx = Some(idx);
                 } else if line.starts_with("_distver=") {
                     *line = format!("_distver={new_version}");
+                    found_distver = true;
                 } else if line.starts_with("pkgrel=") {
                     *line = "pkgrel=1".to_string();
                 }
             }
-            if !found_ver {
+            let Some(ver_idx) = found_ver_idx else {
                 return Err("Could not update pkgver= in PKGBUILD".to_string());
+            };
+            if !found_distver && new_version.contains('-') {
+                lines.insert(ver_idx + 1, format!("_distver={new_version}"));
             }
         }
         ManifestKind::RpmSpec => {
@@ -1253,6 +1299,36 @@ fn rewrite_manifest_version(
             let mut combined = entry;
             combined.extend(lines);
             lines = combined;
+        }
+        ManifestKind::DkmsConf => {
+            let mut found = false;
+            for line in &mut lines {
+                if line.trim().starts_with("PACKAGE_VERSION=\"") {
+                    *line = format!("PACKAGE_VERSION=\"{new_version}\"");
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return Err("Could not update PACKAGE_VERSION in dkms.conf".to_string());
+            }
+        }
+        ManifestKind::KernelPkgbuild => {
+            let arch_ver = format_arch_pkgver(new_version);
+            let mut found_ver = false;
+            for line in &mut lines {
+                if line.starts_with("pkgver=") {
+                    *line = format!("pkgver={arch_ver}");
+                    found_ver = true;
+                } else if line.starts_with("_dkms_ver=") {
+                    *line = format!("_dkms_ver={new_version}");
+                } else if line.starts_with("pkgrel=") {
+                    *line = "pkgrel=1".to_string();
+                }
+            }
+            if !found_ver {
+                return Err("Could not update pkgver= in kernel PKGBUILD".to_string());
+            }
         }
     }
     let mut out = lines.join("\n");
@@ -1366,8 +1442,8 @@ mod tests {
     #[test]
     fn live_repo_manifests_have_matching_versions() {
         let versions = check_versions_in_root(&repo_root())
-            .expect("all 6 repo manifests must match on valid SemVer");
-        assert_eq!(versions.len(), 6);
+            .expect("all 8 repo manifests must match on valid SemVer");
+        assert_eq!(versions.len(), 8);
     }
 
     #[test]
@@ -1375,6 +1451,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         fs::create_dir_all(root.join("debian")).unwrap();
+        fs::create_dir_all(root.join("kernel/uwcc-rs/packaging/arch")).unwrap();
 
         fs::write(
             root.join("Cargo.toml"),
@@ -1406,6 +1483,16 @@ mod tests {
             "ucc (0.3.0) unstable; urgency=medium\n\n  * Initial.\n\n -- Frixit <Frixlt@users.noreply.github.com>  Thu, 22 Oct 2026 22:00:00 +0300\n",
         )
         .unwrap();
+        fs::write(
+            root.join("kernel/uwcc-rs/dkms.conf"),
+            "PACKAGE_NAME=\"uwcc-rs\"\nPACKAGE_VERSION=\"0.3.0\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("kernel/uwcc-rs/packaging/arch/PKGBUILD"),
+            "pkgname=uwcc-dkms\npkgver=0.3.0\n_dkms_ver=0.3.0\npkgrel=2\n",
+        )
+        .unwrap();
 
         // Dry run leaves 0.3.0 intact
         bump_versions_in_root(root, "0.4.0", true).unwrap();
@@ -1427,6 +1514,24 @@ mod tests {
         bump_versions_in_root(root, "0.4.0", false).unwrap();
         let changelog_twice = fs::read_to_string(root.join("debian/changelog")).unwrap();
         assert_eq!(changelog_once, changelog_twice);
+
+        // Prerelease bump formats per-ecosystem versions cleanly and still passes check_versions
+        bump_versions_in_root(root, "1.0.0-rc1", false).unwrap();
+        let rc_versions = check_versions_in_root(root).unwrap();
+        assert_eq!(rc_versions.len(), 8);
+        assert!(rc_versions.iter().all(|(_, v)| v == "1.0.0-rc1"));
+        assert!(fs::read_to_string(root.join("PKGBUILD"))
+            .unwrap()
+            .contains("pkgver=1.0.0rc1"));
+        assert!(fs::read_to_string(root.join("ucc.spec"))
+            .unwrap()
+            .contains("Version:        1.0.0~rc1"));
+        assert!(fs::read_to_string(root.join("debian/changelog"))
+            .unwrap()
+            .starts_with("ucc (1.0.0~rc1)"));
+        assert!(fs::read_to_string(root.join("kernel/uwcc-rs/dkms.conf"))
+            .unwrap()
+            .contains("PACKAGE_VERSION=\"1.0.0-rc1\""));
     }
 
     #[test]
