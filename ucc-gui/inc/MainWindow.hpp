@@ -318,7 +318,7 @@ namespace ucc
     bool m_hwpDynamicBoostSupported = false;
     bool m_tccSupported = false;
     int m_tccMinC = 80;
-    int m_tccMaxC = 95;
+    int m_tccMaxC = 105;
     int m_gpuDefaultPowerLimit = 0;  // Default GPU power limit in watts, queried from daemon
     int m_gpuMaxPowerLimit = 0;      // Max GPU power limit in watts, queried from daemon
     bool m_cpuFreqLimitsLoaded = false;

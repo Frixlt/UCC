@@ -798,6 +798,14 @@ private slots:
     QVERIFY(coolingPages->isTabVisible(1));
   }
 
+  void tcc_slider_default_max_is_105() {
+    ucc::MainWindow window;
+    auto *slider = window.findChild<QSlider *>(QStringLiteral("cpuMaxTempSlider"));
+    QVERIFY(slider != nullptr);
+    QCOMPARE(slider->minimum(), 80);
+    QCOMPARE(slider->maximum(), 105);
+  }
+
   // N13: KeyboardVisualizerWidget ctor / DetectLayout must not block the UI
   // thread with sequential QProcess::waitForFinished(3000) calls.
   void n13_keyboard_visualizer_avoids_blocking_detect_layout_in_ctor() {

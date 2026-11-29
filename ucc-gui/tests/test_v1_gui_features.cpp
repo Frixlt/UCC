@@ -210,6 +210,12 @@ private slots:
     QVERIFY( !cpuLimitsRow->isHidden() );
     QCOMPARE( cpuLimitsLabel->text(), QStringLiteral( "PL1 45W / PL2 65W / PL4 115W · TCC 90°C · Turbo" ) );
 
+    // Verify 105 °C TCC ceiling (offset = 0) formats and displays cleanly
+    monitor.applyMonitoringSnapshot( makeCpuSnapshot(
+      QStringLiteral( R"({"pl1W": 80, "pl2W": 115, "pl4W": 140, "tccLimitC": 105, "pmscMode": "custom"})" ) ) );
+    QCOMPARE( monitor.cpuTccLimitC(), 105 );
+    QCOMPARE( cpuLimitsLabel->text(), QStringLiteral( "PL1 80W / PL2 115W / PL4 140W · TCC 105°C · Custom" ) );
+
     // Clearing CPU EC limits automatically hides m_cpuLimitsRow
     monitor.applyMonitoringSnapshot( makeCpuSnapshot( QStringLiteral( R"({"powerDraw": 12.0})" ) ) );
     QVERIFY( cpuLimitsRow->isHidden() );

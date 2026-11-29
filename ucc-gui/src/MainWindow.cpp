@@ -499,7 +499,7 @@ void MainWindow::setupUI()
       iGpuModel   = obj.value( "iGpuModel" ).toString();
       m_tccSupported = obj.value( "tccSupported" ).toBool( false );
       const int minC = obj.value( "tccMinC" ).toInt( 80 );
-      const int maxC = obj.value( "tccMaxC" ).toInt( 95 );
+      const int maxC = obj.value( "tccMaxC" ).toInt( 105 );
       if ( minC > 0 && maxC >= minC )
       {
         m_tccMinC = minC;
@@ -3084,7 +3084,7 @@ void MainWindow::applyTccCapabilities( bool supported, int minC, int maxC )
   else
   {
     m_tccMinC = 80;
-    m_tccMaxC = 95;
+    m_tccMaxC = 105;
   }
   if ( m_cpuMaxTempLabel )
     m_cpuMaxTempLabel->setVisible( m_tccSupported );
@@ -3136,7 +3136,7 @@ void MainWindow::fetchStartupCapabilities()
   {
     applyWaterCoolerSupported( false );
     applyHwpDynamicBoostSupported( false );
-    applyTccCapabilities( false, 80, 95 );
+    applyTccCapabilities( false, 80, 105 );
     updateCtgpVisibility();
     return;
   }
@@ -3184,7 +3184,7 @@ void MainWindow::fetchStartupCapabilities()
         applyTccCapabilities(
           sysObj.value( "tccSupported" ).toBool( false ),
           sysObj.value( "tccMinC" ).toInt( 80 ),
-          sysObj.value( "tccMaxC" ).toInt( 95 ) );
+          sysObj.value( "tccMaxC" ).toInt( 105 ) );
       }
     }
 
