@@ -23,11 +23,16 @@ protected:
     const QString label=fontMetrics().elidedText(text(),Qt::ElideRight,textWidth);
     p.drawText(QRect(0,0,textWidth,height()),Qt::AlignVCenter|Qt::AlignLeft,label);
     const QRectF track(width()-46,(height()-22)/2.,42,22);
-    p.setPen(Qt::NoPen);
-    const QColor trackColor=en ? (chk ? c.accent : c.border) : c.disabled;
+    const QColor trackColor=en ? (chk ? c.accent : c.inset) : (chk ? c.border : c.disabled);
     const QColor thumbColor=en ? (chk ? c.onAccent : c.text) : c.disabledText;
-    p.setBrush(trackColor);p.drawRoundedRect(track,11,11);
-    p.setBrush(thumbColor);p.drawEllipse(QPointF(track.left()+(chk?31:11),track.center().y()),7,7);
+    if (chk) {
+      p.setPen(Qt::NoPen);
+    } else {
+      p.setPen(QPen(en ? c.secondary : c.border, 1.25));
+    }
+    p.setBrush(trackColor);p.drawRoundedRect(track.adjusted(0.75,0.75,-0.75,-0.75),10.25,10.25);
+    p.setPen(Qt::NoPen);
+    p.setBrush(thumbColor);p.drawEllipse(QPointF(track.left()+(chk?31:11),track.center().y()),6.5,6.5);
     if(hasFocus()){p.setBrush(Qt::NoBrush);p.setPen(QPen(c.accent,1,Qt::DotLine));p.drawRoundedRect(rect().adjusted(1,1,-1,-1),4,4);}
   }
 };

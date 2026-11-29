@@ -432,7 +432,11 @@ void MainWindow::setupUI()
     }
     if(m_fanControlTab && (row==2 || row==3)) {
       m_fanControlTab->setWaterCoolerMode(row==3);
-      m_fanControlTab->findChild<QTabWidget *>("coolingPages")->setCurrentIndex(row-2);
+      if ( auto *coolingPages = m_fanControlTab->findChild<QTabWidget *>( QStringLiteral( "coolingPages" ) ) ) {
+        if ( row == 3 && coolingPages->count() > 1 )
+          coolingPages->setTabVisible( 1, true );
+        coolingPages->setCurrentIndex( row - 2 );
+      }
     }
     const bool samePage=m_tabs->currentIndex()==pages[row];
     m_tabs->setCurrentIndex(pages[row]);showNavigationHeading(row);
@@ -470,7 +474,10 @@ void MainWindow::setupUI()
       m_aboutNavButton->setChecked(false);
     }
     int row=index<3 ? index : index+1;
-    if(index==2 && m_fanControlTab) row=2+m_fanControlTab->findChild<QTabWidget *>("coolingPages")->currentIndex();
+    if(index==2 && m_fanControlTab) {
+      if ( auto *coolingPages = m_fanControlTab->findChild<QTabWidget *>( QStringLiteral( "coolingPages" ) ) )
+        row = 2 + coolingPages->currentIndex();
+    }
     const QSignalBlocker blocked(navigation);navigation->setCurrentRow(row);showNavigationHeading(row);
     m_entrance->play();
   });
@@ -492,7 +499,7 @@ void MainWindow::setupUI()
       iGpuModel   = obj.value( "iGpuModel" ).toString();
       m_tccSupported = obj.value( "tccSupported" ).toBool( false );
       const int minC = obj.value( "tccMinC" ).toInt( 80 );
-      const int maxC = obj.value( "tccMaxC" ).toInt( 95 );
+      const int maxC = obj.value( "tccMaxC" ).toInt( 105 );
       if ( minC > 0 && maxC >= minC )
       {
         m_tccMinC = minC;
@@ -609,31 +616,68 @@ void MainWindow::setupUI()
   auto *modeButtonLayout = new QVBoxLayout(m_modeButtonCard);
   modeButtonLayout->setContentsMargins(20, 18, 20, 18);
   modeButtonLayout->setSpacing(12);
-  auto *modeBtnTitle = new QLabel("Mode Button (0x00B0)");
+  auto *modeBtnTitle = new QLabel("Hardware Hotkeys");
   modeBtnTitle->setObjectName("cardTitle");
   modeButtonLayout->addWidget(modeBtnTitle);
   auto *modeBtnDesc = new QLabel(
-      "Remap the hardware Mode / Performance button (WMI event 0x00B0) to a custom action.");
+      "Remap laptop WMI hardware hotkeys to custom actions. Changes are saved and applied immediately.");
   modeBtnDesc->setObjectName("muted");
   modeBtnDesc->setWordWrap(true);
   modeButtonLayout->addWidget(modeBtnDesc);
   auto *modeBtnForm = new QFormLayout();
   modeBtnForm->setContentsMargins(0, 4, 0, 4);
   modeBtnForm->setSpacing(10);
-  m_modeButtonActionCombo = new QComboBox();
-  m_modeButtonActionCombo->setObjectName("modeButtonActionCombo");
-  m_modeButtonActionCombo->addItem("Firmware default", QStringLiteral("firmware"));
-  m_modeButtonActionCombo->addItem("Cycle UCC profiles", QStringLiteral("cycle_profiles"));
-  m_modeButtonActionCombo->addItem("Toggle Custom Max", QStringLiteral("toggle_custom_max"));
-  m_modeButtonActionCombo->addItem("Emit F14", QStringLiteral("emit_key_f14"));
-  modeBtnForm->addRow("Button action", m_modeButtonActionCombo);
+  const QList<QPair<QString, QString>> hotkeySpecs = {
+    { QStringLiteral("mode_button"), QStringLiteral("Performance Mode (0x00B0)") },
+    { QStringLiteral("fn_f2"),       QStringLiteral("Fn+F2 (Win-Lock)") },
+    { QStringLiteral("fn_f4"),       QStringLiteral("Fn+F4 (0x00A4)") },
+    { QStringLiteral("fn_f6"),       QStringLiteral("Fn+F6 (Kbd Brightness −)") },
+    { QStringLiteral("fn_f7"),       QStringLiteral("Fn+F7 (Kbd Brightness +)") },
+    { QStringLiteral("camera"),      QStringLiteral("Camera (Sc / 0x00CF)") },
+    { QStringLiteral("fan_boost"),   QStringLiteral("Fan Boost (0x00A7)") },
+  };
+  const QList<QPair<QString, QString>> commonActions = {
+    { QStringLiteral("Disabled"),          QStringLiteral("disabled") },
+    { QStringLiteral("Lock screen"),       QStringLiteral("lock_screen") },
+    { QStringLiteral("Cycle UCC profiles"),QStringLiteral("cycle_profiles") },
+    { QStringLiteral("Toggle Custom Max"), QStringLiteral("toggle_custom_max") },
+    { QStringLiteral("Toggle webcam"),     QStringLiteral("toggle_webcam") },
+    { QStringLiteral("Toggle Win-Lock"),   QStringLiteral("toggle_win_lock") },
+    { QStringLiteral("Emit F13"),          QStringLiteral("emit_key_f13") },
+    { QStringLiteral("Emit F14"),          QStringLiteral("emit_key_f14") },
+    { QStringLiteral("Emit F15"),          QStringLiteral("emit_key_f15") },
+    { QStringLiteral("Emit F16"),          QStringLiteral("emit_key_f16") },
+    { QStringLiteral("Emit F17"),          QStringLiteral("emit_key_f17") },
+    { QStringLiteral("Emit F18"),          QStringLiteral("emit_key_f18") },
+    { QStringLiteral("Emit F19"),          QStringLiteral("emit_key_f19") },
+    { QStringLiteral("Emit F20"),          QStringLiteral("emit_key_f20") },
+  };
+  for (const auto &spec : hotkeySpecs) {
+    const QString &key = spec.first;
+    const QString &label = spec.second;
+    const bool isModeBtn = (key == QLatin1String("mode_button"));
+    auto *combo = new QComboBox();
+    combo->setObjectName(isModeBtn ? QStringLiteral("modeButtonActionCombo")
+                                   : QStringLiteral("hotkeyAction_%1").arg(key));
+    if (isModeBtn)
+      combo->addItem(QStringLiteral("Firmware default"), QStringLiteral("firmware"));
+    else
+      combo->addItem(QStringLiteral("System default"), QStringLiteral("default"));
+    for (const auto &act : commonActions)
+      combo->addItem(act.first, act.second);
+    m_hotkeyActionCombos.insert(key, combo);
+    m_lastHotkeyActions.insert(key, isModeBtn ? QStringLiteral("firmware") : QStringLiteral("default"));
+    if (isModeBtn)
+      m_modeButtonActionCombo = combo;
+    connect(combo, QOverload<int>::of(&QComboBox::activated),
+            this, [this, key](int) { applyHotkeyAction(key); });
+    modeBtnForm->addRow(label, combo);
+  }
   modeButtonLayout->addLayout(modeBtnForm);
   m_modeButtonStatusLabel = new QLabel("Waiting for daemon…");
   m_modeButtonStatusLabel->setObjectName("modeButtonStatusLabel");
   m_modeButtonStatusLabel->setWordWrap(true);
   modeButtonLayout->addWidget(m_modeButtonStatusLabel);
-  connect(m_modeButtonActionCombo, QOverload<int>::of(&QComboBox::activated),
-          this, &MainWindow::applyModeButtonAction);
   experimentalLayout->addWidget(m_modeButtonCard);
   experimentalLayout->addStretch(1);
   updateExperimentalLockState();
@@ -1815,9 +1859,13 @@ void MainWindow::updateExperimentalLockState()
     m_muxReloadButton->setEnabled( m_experimentalRisksAccepted );
   if ( m_modeButtonCard )
     m_modeButtonCard->setEnabled( m_experimentalRisksAccepted );
-  if ( m_modeButtonActionCombo )
-    m_modeButtonActionCombo->setEnabled( m_experimentalRisksAccepted && !readOnlyPreview && !m_modeButtonBusy
-                                         && m_UccdClient && m_UccdClient->isConnected() );
+  const bool hotkeysEnabled = m_experimentalRisksAccepted && !readOnlyPreview && !m_modeButtonBusy
+                              && m_UccdClient && m_UccdClient->isConnected();
+  for ( auto *combo : std::as_const( m_hotkeyActionCombos ) )
+  {
+    if ( combo )
+      combo->setEnabled( hotkeysEnabled );
+  }
 }
 
 void MainWindow::promptExperimentalRisks()
@@ -1951,7 +1999,7 @@ void MainWindow::applyMuxBootMode()
 
 void MainWindow::refreshModeButtonAction()
 {
-  if ( !m_UccdClient || !m_modeButtonActionCombo || !m_modeButtonStatusLabel || m_modeButtonBusy )
+  if ( !m_UccdClient || m_hotkeyActionCombos.isEmpty() || !m_modeButtonStatusLabel || m_modeButtonBusy )
     return;
   const quint64 gen = ++m_modeButtonGen;
   if ( !m_UccdClient->isConnected() )
@@ -1961,81 +2009,113 @@ void MainWindow::refreshModeButtonAction()
     updateExperimentalLockState();
     return;
   }
-  m_UccdClient->getModeButtonActionAsync( this,
-    [this, gen]( const std::optional< std::string > &action, const QString &error ) {
-      if ( m_closing || gen != m_modeButtonGen || m_modeButtonBusy || !m_modeButtonActionCombo || !m_modeButtonStatusLabel )
+  m_UccdClient->getHotkeyActionsJsonAsync( this,
+    [this, gen]( const std::optional< std::string > &rawJson, const QString &error ) {
+      if ( m_closing || gen != m_modeButtonGen || m_modeButtonBusy || !m_modeButtonStatusLabel )
         return;
-      if ( !action )
+      if ( !rawJson )
       {
         m_modeButtonSynced = false;
         m_modeButtonStatusLabel->setText(
           error.isEmpty()
-            ? QStringLiteral( "Mode button action unavailable from daemon." )
-            : QStringLiteral( "Failed to read mode button action: %1" ).arg( error ) );
+            ? QStringLiteral( "Hardware hotkey actions unavailable from daemon." )
+            : QStringLiteral( "Failed to read hotkey actions: %1" ).arg( error ) );
         updateExperimentalLockState();
         return;
       }
-      const QString actStr = QString::fromStdString( *action ).trimmed();
-      const int idx = m_modeButtonActionCombo->findData( actStr );
-      if ( idx >= 0 )
-      {
-        m_lastModeButtonAction = actStr;
-        m_modeButtonSynced = true;
-        const QSignalBlocker blocked( m_modeButtonActionCombo );
-        m_modeButtonActionCombo->setCurrentIndex( idx );
-        m_modeButtonStatusLabel->setText(
-          QStringLiteral( "Current action: %1" ).arg( m_modeButtonActionCombo->itemText( idx ) ) );
-      }
-      else
+      const QJsonDocument doc = QJsonDocument::fromJson( QByteArray::fromStdString( *rawJson ) );
+      if ( !doc.isObject() )
       {
         m_modeButtonSynced = false;
-        m_modeButtonStatusLabel->setText(
-          QStringLiteral( "Unknown mode button action reported by daemon: %1" ).arg( actStr ) );
+        m_modeButtonStatusLabel->setText( QStringLiteral( "Invalid hotkey actions JSON from daemon." ) );
+        updateExperimentalLockState();
+        return;
       }
+      const QJsonObject obj = doc.object();
+      bool anyMatched = false;
+      for ( auto it = m_hotkeyActionCombos.constBegin(); it != m_hotkeyActionCombos.constEnd(); ++it )
+      {
+        const QString &key = it.key();
+        QComboBox *combo = it.value();
+        if ( !combo )
+          continue;
+        QString actStr = obj.value( key ).toString().trimmed();
+        if ( key == QLatin1String( "mode_button" ) && actStr == QLatin1String( "default" ) )
+          actStr = QStringLiteral( "firmware" );
+        if ( actStr.isEmpty() )
+          continue;
+        const int idx = combo->findData( actStr );
+        if ( idx >= 0 )
+        {
+          m_lastHotkeyActions.insert( key, actStr );
+          if ( key == QLatin1String( "mode_button" ) )
+            m_lastModeButtonAction = actStr;
+          const QSignalBlocker blocked( combo );
+          combo->setCurrentIndex( idx );
+          anyMatched = true;
+        }
+      }
+      m_modeButtonSynced = anyMatched;
+      m_modeButtonStatusLabel->setText(
+        anyMatched
+          ? QStringLiteral( "Hardware hotkey mappings synced with daemon." )
+          : QStringLiteral( "No recognized hotkey mappings returned by daemon." ) );
       updateExperimentalLockState();
     } );
 }
 
 void MainWindow::applyModeButtonAction()
 {
-  if ( !m_experimentalRisksAccepted || readOnlyPreview || !m_UccdClient || !m_modeButtonActionCombo || m_modeButtonBusy )
+  applyHotkeyAction( QStringLiteral( "mode_button" ) );
+}
+
+void MainWindow::applyHotkeyAction( const QString &key )
+{
+  QComboBox *combo = m_hotkeyActionCombos.value( key, nullptr );
+  if ( !m_experimentalRisksAccepted || readOnlyPreview || !m_UccdClient || !combo || m_modeButtonBusy )
     return;
-  const QString newAction = m_modeButtonActionCombo->currentData().toString();
-  if ( newAction.isEmpty() || ( m_modeButtonSynced && newAction == m_lastModeButtonAction ) )
+  const QString newAction = combo->currentData().toString();
+  const QString fallbackDefault = ( key == QLatin1String( "mode_button" ) )
+    ? QStringLiteral( "firmware" )
+    : QStringLiteral( "default" );
+  const QString previousAction = m_lastHotkeyActions.value( key, fallbackDefault );
+  if ( newAction.isEmpty() || ( m_modeButtonSynced && newAction == previousAction ) )
     return;
   const quint64 gen = ++m_modeButtonGen;
-  const QString previousAction = m_lastModeButtonAction;
-  const QString labelText = m_modeButtonActionCombo->currentText();
+  const QString labelText = combo->currentText();
   m_modeButtonBusy = true;
   updateExperimentalLockState();
   if ( m_modeButtonStatusLabel )
-    m_modeButtonStatusLabel->setText( "Applying mode button action…" );
+    m_modeButtonStatusLabel->setText( QStringLiteral( "Applying %1 → %2…" ).arg( key, labelText ) );
 
-  m_UccdClient->setModeButtonActionAsync( newAction.toStdString(), this,
-    [this, gen, newAction, previousAction, labelText]( bool ok, const QString &error ) {
+  m_UccdClient->setHotkeyActionAsync( key.toStdString(), newAction.toStdString(), this,
+    [this, gen, key, newAction, previousAction, labelText]( bool ok, const QString &error ) {
       if ( m_closing || gen != m_modeButtonGen )
         return;
       m_modeButtonBusy = false;
       if ( ok )
       {
-        m_lastModeButtonAction = newAction;
+        m_lastHotkeyActions.insert( key, newAction );
+        if ( key == QLatin1String( "mode_button" ) )
+          m_lastModeButtonAction = newAction;
         m_modeButtonSynced = true;
+        const QString msg = QStringLiteral( "Hotkey '%1' updated: %2" ).arg( key, labelText );
         if ( m_modeButtonStatusLabel )
-          m_modeButtonStatusLabel->setText( QStringLiteral( "Current action: %1" ).arg( labelText ) );
-        statusBar()->showMessage( QStringLiteral( "Mode button action updated: %1" ).arg( labelText ), 4000 );
+          m_modeButtonStatusLabel->setText( msg );
+        statusBar()->showMessage( msg, 4000 );
       }
       else
       {
-        if ( m_modeButtonActionCombo )
+        if ( QComboBox *target = m_hotkeyActionCombos.value( key, nullptr ) )
         {
-          const QSignalBlocker blocked( m_modeButtonActionCombo );
-          const int prevIdx = m_modeButtonActionCombo->findData( previousAction );
+          const QSignalBlocker blocked( target );
+          const int prevIdx = target->findData( previousAction );
           if ( prevIdx >= 0 )
-            m_modeButtonActionCombo->setCurrentIndex( prevIdx );
+            target->setCurrentIndex( prevIdx );
         }
         const QString msg = error.isEmpty()
-          ? QStringLiteral( "Failed to update mode button action (Polkit/D-Bus rejected)." )
-          : QStringLiteral( "Failed to update mode button action: %1" ).arg( error );
+          ? QStringLiteral( "Failed to update hotkey '%1' (Polkit/D-Bus rejected)." ).arg( key )
+          : QStringLiteral( "Failed to update hotkey '%1': %2" ).arg( key, error );
         if ( m_modeButtonStatusLabel )
           m_modeButtonStatusLabel->setText( msg );
         statusBar()->showMessage( msg, 5000 );
@@ -3049,6 +3129,8 @@ void MainWindow::applyWaterCoolerSupported( bool supported )
     if ( auto *row = m_waterCoolerStatusBarLabel->parentWidget() )
       row->setVisible( supported );
   }
+  if ( m_waterCoolerButton )
+    m_waterCoolerButton->setVisible( supported );
   if ( m_dashboardTab )
     m_dashboardTab->setWaterCoolerSupported( supported );
   if ( m_fanControlTab )
@@ -3075,7 +3157,7 @@ void MainWindow::applyTccCapabilities( bool supported, int minC, int maxC )
   else
   {
     m_tccMinC = 80;
-    m_tccMaxC = 95;
+    m_tccMaxC = 105;
   }
   if ( m_cpuMaxTempLabel )
     m_cpuMaxTempLabel->setVisible( m_tccSupported );
@@ -3127,7 +3209,7 @@ void MainWindow::fetchStartupCapabilities()
   {
     applyWaterCoolerSupported( false );
     applyHwpDynamicBoostSupported( false );
-    applyTccCapabilities( false, 80, 95 );
+    applyTccCapabilities( false, 80, 105 );
     updateCtgpVisibility();
     return;
   }
@@ -3136,6 +3218,7 @@ void MainWindow::fetchStartupCapabilities()
   // so startup never fires an unthrottled D-Bus burst against uccd's per-sender Polkit cap.
   const QStringList capabilityMethods = {
     QStringLiteral( "GetWaterCoolerSupported" ),
+    QStringLiteral( "GetWaterCoolerAvailable" ),
     QStringLiteral( "GetHwpDynamicBoostSupported" ),
     QStringLiteral( "GetCTGPAdjustmentSupported" ),
     QStringLiteral( "GetNVIDIAPowerCTRLAvailable" ),
@@ -3153,8 +3236,13 @@ void MainWindow::fetchStartupCapabilities()
     if ( m_closing )
       return;
 
-    if ( values.contains( QStringLiteral( "GetWaterCoolerSupported" ) ) )
-      applyWaterCoolerSupported( values.value( QStringLiteral( "GetWaterCoolerSupported" ) ).toBool() );
+    if ( values.contains( QStringLiteral( "GetWaterCoolerSupported" ) )
+         || values.contains( QStringLiteral( "GetWaterCoolerAvailable" ) ) )
+    {
+      const bool wcSupported = values.value( QStringLiteral( "GetWaterCoolerSupported" ) ).toBool()
+                            || values.value( QStringLiteral( "GetWaterCoolerAvailable" ) ).toBool();
+      applyWaterCoolerSupported( wcSupported );
+    }
 
     if ( values.contains( QStringLiteral( "GetHwpDynamicBoostSupported" ) ) )
       applyHwpDynamicBoostSupported( values.value( QStringLiteral( "GetHwpDynamicBoostSupported" ) ).toBool() );
@@ -3169,7 +3257,7 @@ void MainWindow::fetchStartupCapabilities()
         applyTccCapabilities(
           sysObj.value( "tccSupported" ).toBool( false ),
           sysObj.value( "tccMinC" ).toInt( 80 ),
-          sysObj.value( "tccMaxC" ).toInt( 95 ) );
+          sysObj.value( "tccMaxC" ).toInt( 105 ) );
       }
     }
 

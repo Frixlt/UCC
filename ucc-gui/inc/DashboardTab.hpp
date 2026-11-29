@@ -138,6 +138,9 @@ private slots:
     QLabel *m_gpuClockOffsetLabel = nullptr;
     QWidget *m_dGpuExtraRow  = nullptr;
     QFrame  *m_dGpuExtraHSep = nullptr;
+    QWidget *m_gpuNvmlMetricsWidget = nullptr;
+    QFrame  *m_gpuPowerLimitsDivider = nullptr;
+    QWidget *m_gpuPowerLimitsContainer = nullptr;
     QWidget *m_cpuLimitsRow = nullptr;
     QLabel  *m_cpuLimitsLabel = nullptr;
     QLabel  *m_gpuPowerLimitsLabel = nullptr;

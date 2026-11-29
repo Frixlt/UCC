@@ -263,7 +263,7 @@ MonitorTab::MonitorTab( UccdClient *client, QWidget *parent )
 
   setFocusPolicy( Qt::StrongFocus );  // Enable keyboard events for spacebar pause
 
-  m_fetchTimer.setInterval( 2000 );
+  m_fetchTimer.setInterval( m_fetchIntervalMs );
   connect( &m_fetchTimer, &QTimer::timeout, this, &MonitorTab::fetchData );
   // Advance chart axes at a 10 Hz CoarseTimer cadence instead of a 60 Hz
   // PreciseTimer so timeline scrolling stays smooth with 6x fewer QChart relayouts.
@@ -391,7 +391,7 @@ void MonitorTab::updateMonitorStatus()
   QString text = "Idle";
   if (!m_client || !m_client->isConnected()) text = "Waiting for service";
   else if (m_paused) { text = "Ⅱ Paused"; color = FluentTheme::colors().warning.name(); }
-  else if (m_monitoringActive) { text = "● Live · 2 s delay"; color = FluentTheme::colors().success.name(); }
+  else if (m_monitoringActive) { text = QStringLiteral("● Live · %1 s delay").arg(std::max(1, m_fetchIntervalMs / 1000)); color = FluentTheme::colors().success.name(); }
   m_pauseLabel->setText(text);
   m_pauseLabel->setStyleSheet("QLabel { color: " + color + "; font-weight: bold; padding: 8px; }");
 }
@@ -464,6 +464,26 @@ void MonitorTab::setupUI()
   connect( m_unifiedCheckBox, &QCheckBox::toggled, this, &MonitorTab::setUnifiedMode );
   legendLayout->setRowMinimumHeight(row,44);
   legendLayout->addWidget( m_unifiedCheckBox, row, col,1,2 );
+
+  ++row;
+  auto *delayLabel = new QLabel( "Update delay" );
+  delayLabel->setObjectName( "muted" );
+  m_fetchIntervalCombo = FluentTheme::createSelector();
+  m_fetchIntervalCombo->setObjectName( "monitorFetchIntervalCombo" );
+  m_fetchIntervalCombo->setToolTip( "How often the Monitor tab polls telemetry from uccd (daemon samples at 1 Hz)" );
+  m_fetchIntervalCombo->addItem( "1 s", 1000 );
+  m_fetchIntervalCombo->addItem( "2 s", 2000 );
+  m_fetchIntervalCombo->addItem( "5 s", 5000 );
+  m_fetchIntervalCombo->addItem( "10 s", 10000 );
+  m_fetchIntervalCombo->setCurrentIndex( 1 ); // 2 s default
+  connect( m_fetchIntervalCombo, QOverload<int>::of( &QComboBox::currentIndexChanged ),
+           this, [this]( int idx ) {
+    if ( idx < 0 || !m_fetchIntervalCombo )
+      return;
+    setFetchIntervalMs( m_fetchIntervalCombo->itemData( idx ).toInt(), true );
+  } );
+  legendLayout->addWidget( delayLabel, row, 0 );
+  legendLayout->addWidget( m_fetchIntervalCombo, row, 1 );
 
   ++row;
   // Pause indicator (hidden by default, shown when spacebar pauses updates)
@@ -2631,11 +2651,56 @@ void MonitorTab::loadCheckboxStates()
   // Load time window in seconds (default 5 min = 300s)
   m_windowSeconds = std::clamp( settings.value( "TimeWindowSeconds", 300 ).toInt(), 60, 1800 );
 
+  // Load poll delay interval in ms (default 2000ms)
+  const int savedInterval = settings.value( "FetchIntervalMs", 2000 ).toInt();
+  setFetchIntervalMs( savedInterval, false );
+
   // Load unified mode checkbox state (default to false)
   const bool unifiedMode = settings.value( "UnifiedMode", false ).toBool();
   m_unifiedCheckBox->setChecked( unifiedMode );
 
   settings.endGroup();
+}
+
+void MonitorTab::setFetchIntervalMs( int intervalMs, bool persist )
+{
+  // Snap to supported >= 1 s intervals (daemon telemetry cadence is 1 Hz)
+  int normalized = 2000;
+  if ( intervalMs <= 1000 )
+    normalized = 1000;
+  else if ( intervalMs <= 2000 )
+    normalized = 2000;
+  else if ( intervalMs <= 5000 )
+    normalized = 5000;
+  else
+    normalized = 10000;
+
+  m_fetchIntervalMs = normalized;
+  m_fetchTimer.setInterval( m_fetchIntervalMs );
+
+  if ( m_fetchIntervalCombo )
+  {
+    const QSignalBlocker blocked( m_fetchIntervalCombo );
+    if ( const int idx = m_fetchIntervalCombo->findData( m_fetchIntervalMs ); idx >= 0 )
+      m_fetchIntervalCombo->setCurrentIndex( idx );
+  }
+
+  updateMonitorStatus();
+
+  if ( m_monitoringActive && !m_paused )
+  {
+    m_fetchTimer.start();
+    fetchData();
+  }
+
+  if ( persist && !readOnlyPreview )
+  {
+    QSettings settings( QDir::homePath() + "/.config/uccrc", QSettings::IniFormat );
+    settings.beginGroup( "MonitorTab" );
+    settings.setValue( "FetchIntervalMs", m_fetchIntervalMs );
+    settings.endGroup();
+    settings.sync();
+  }
 }
 
 } // namespace ucc

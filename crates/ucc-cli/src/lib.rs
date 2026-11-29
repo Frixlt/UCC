@@ -139,6 +139,9 @@ where
         Commands::Power { ref action } => {
             commands::power::run_power(&client, action, cli.json).await
         }
+        Commands::Hotkeys { ref action } => {
+            commands::hotkeys::run_hotkeys(&client, action, cli.json).await
+        }
         Commands::Completions { .. } | Commands::Man | Commands::Version => unreachable!(),
     };
 

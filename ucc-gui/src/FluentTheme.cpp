@@ -278,8 +278,11 @@ QLabel#heroUnit { font-size: 18px; color: @secondary; }
 QLabel#metricValue { font-size: 18px; font-weight: 600; color: @text; }
 QLabel#metricUnit { font-size: 12px; color: @secondary; }
 QLabel#metadataValue { font-size: 13px; color: @secondary; }
-QWidget#gpuDetails, QWidget#cpuLimitsRow { background: @inset; border: none; border-radius: 6px; }
+QWidget#gpuDetails, QWidget#cpuLimitsRow { background: @inset; border: 1px solid @border; border-radius: 8px; }
 QLabel#detailValue { font-size: 13px; font-weight: 600; color: @text; }
+QLabel#limitsCaption { font-size: 11px; color: @secondary; }
+QLabel#cpuLimitsLabel, QLabel#gpuPowerLimitsLabel { font-size: 12px; font-weight: 500; color: @text; }
+QFrame#limitsDivider { border: none; background: @border; max-height: 1px; min-height: 1px; }
 QLabel#settingValue { font-size: 14px; font-weight: 600; color: @accent; }
 QFrame#metricDivider { border: none; background: @border; }
 QLabel[aboutMetadata="true"] { font-size: 16px; font-weight: 600; }
@@ -291,6 +294,7 @@ QListWidget#navigation { background: transparent; border: none; outline: none; f
 QListWidget#navigation::item { padding: 14px 12px; margin: 3px 0; border-radius: 5px; border-left: 3px solid transparent; }
 QListWidget#navigation::item:selected { color: @accent; background: @selected; border-left: 3px solid @accent; }
 QListWidget#navigation::item:hover { background: @hover; }
+QListWidget#navigation::item:disabled { color: @disabledText; }
 QPushButton#aboutNavigation { text-align: left; padding: 12px 12px; margin: 2px 0; border: none; border-radius: 5px; border-left: 3px solid transparent; background: transparent; font-size: 14px; font-weight: 400; }
 QPushButton#aboutNavigation:hover { background: @hover; }
 QPushButton#aboutNavigation:checked { color: @accent; background: @selected; border-left: 3px solid @accent; }

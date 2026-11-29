@@ -151,6 +151,14 @@ public:
     const std::string &action,
     QObject *context,
     std::function< void( bool, const QString & ) > callback );
+  QDBusPendingCallWatcher *getHotkeyActionsJsonAsync(
+    QObject *context,
+    std::function< void( const std::optional< std::string > &, const QString & ) > callback );
+  QDBusPendingCallWatcher *setHotkeyActionAsync(
+    const std::string &key,
+    const std::string &action,
+    QObject *context,
+    std::function< void( bool, const QString & ) > callback );
   QDBusPendingCallWatcher *setWebcamEnabledAsync(
     bool enabled,
     QObject *context,

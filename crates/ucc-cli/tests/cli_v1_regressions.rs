@@ -342,3 +342,44 @@ fn no_i32_overflow_or_truncation_in_conversions() {
     assert_eq!(checked_avg_i32(i32::MAX, i32::MAX), Some(i32::MAX));
     assert_eq!(checked_avg_i32(i32::MIN, i32::MIN), Some(i32::MIN));
 }
+
+#[test]
+fn hotkeys_subcommand_parses_all_7_keys_and_actions() {
+    use clap::Parser;
+    use ucc_cli::cli::{Cli, Commands, HotkeyActionArg, HotkeyKeyArg, HotkeysAction};
+
+    let parsed = Cli::try_parse_from(["ucc-cli", "hotkeys", "list"]).unwrap();
+    assert!(matches!(
+        parsed.command,
+        Some(Commands::Hotkeys {
+            action: HotkeysAction::List
+        })
+    ));
+
+    let parsed =
+        Cli::try_parse_from(["ucc-cli", "hotkeys", "set", "fn_f2", "lock_screen"]).unwrap();
+    assert!(matches!(
+        parsed.command,
+        Some(Commands::Hotkeys {
+            action: HotkeysAction::Set {
+                key: HotkeyKeyArg::FnF2,
+                action: HotkeyActionArg::LockScreen,
+            }
+        })
+    ));
+
+    let parsed =
+        Cli::try_parse_from(["ucc-cli", "hotkey", "set", "mode_button", "emit_key_f20"]).unwrap();
+    assert!(matches!(
+        parsed.command,
+        Some(Commands::Hotkeys {
+            action: HotkeysAction::Set {
+                key: HotkeyKeyArg::ModeButton,
+                action: HotkeyActionArg::EmitKeyF20,
+            }
+        })
+    ));
+
+    assert!(Cli::try_parse_from(["ucc-cli", "hotkeys", "set", "unknown_key", "default"]).is_err());
+    assert!(Cli::try_parse_from(["ucc-cli", "hotkeys", "set", "fn_f2", "emit_key_f21"]).is_err());
+}

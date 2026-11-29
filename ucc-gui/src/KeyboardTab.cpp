@@ -99,7 +99,7 @@ void MainWindow::setupKeyboardBacklightPage( QTabWidget *targetTabs )
   }
 
   m_copyKeyboardProfileButton = new QPushButton("Copy");
-  m_saveKeyboardProfileButton = new QPushButton("Save");
+  m_saveKeyboardProfileButton = new QPushButton("Save && Apply");
   m_saveKeyboardProfileButton->setProperty("primary",true);
   m_removeKeyboardProfileButton = new QPushButton("Remove");
 
@@ -595,7 +595,7 @@ void MainWindow::onSaveKeyboardProfileClicked()
         if ( m_closing )
           return;
         if ( ok )
-          statusBar()->showMessage( QString("Keyboard profile '%1' saved").arg(currentName) );
+          statusBar()->showMessage( QString("Keyboard profile '%1' saved and applied").arg(currentName) );
         else
           QMessageBox::warning( this, "Save Failed", "Failed to save keyboard profile." );
       } );

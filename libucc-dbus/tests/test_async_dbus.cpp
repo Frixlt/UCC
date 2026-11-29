@@ -131,6 +131,47 @@ private slots:
     QVERIFY( brightCalled );
     QVERIFY( !brightOk );
   }
+
+  void hotkeyActionsAsyncHandlesUnavailableDaemonAndNullContext()
+  {
+    ucc::UccdClient client;
+    if ( client.isConnected() )
+      QSKIP( "System uccd daemon is running; disconnected contract test skipped" );
+
+    bool getCalled = false;
+    std::optional< std::string > gotJson;
+    QString getErr;
+    QCOMPARE(
+      client.getHotkeyActionsJsonAsync(
+        nullptr,
+        [&]( const std::optional< std::string > &raw, const QString &err ) {
+          getCalled = true;
+          gotJson = raw;
+          getErr = err;
+        } ),
+      nullptr );
+    QVERIFY( getCalled );
+    QVERIFY( !gotJson.has_value() );
+    QVERIFY( !getErr.isEmpty() );
+
+    bool setCalled = false;
+    bool setOk = true;
+    QString setErr;
+    QCOMPARE(
+      client.setHotkeyActionAsync(
+        "fn_f2",
+        "lock_screen",
+        nullptr,
+        [&]( bool ok, const QString &err ) {
+          setCalled = true;
+          setOk = ok;
+          setErr = err;
+        } ),
+      nullptr );
+    QVERIFY( setCalled );
+    QVERIFY( !setOk );
+    QVERIFY( !setErr.isEmpty() );
+  }
 };
 
 QTEST_GUILESS_MAIN( TestLibUccDbusAsync )
