@@ -213,6 +213,7 @@ fn experimental_settings_roundtrip_and_global_validation_enforcement() {
         let mut settings = create_default_settings();
         settings.experimental = ExperimentalSettings {
             mode_button_0x00b0_action: action.to_string(),
+            ..Default::default()
         };
         ConfigManager::validate_settings(&settings)
             .unwrap_or_else(|e| panic!("action {action} should be valid: {e}"));

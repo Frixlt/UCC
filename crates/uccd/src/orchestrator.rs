@@ -875,9 +875,13 @@ impl DaemonRuntime {
                 #[cfg(not(target_os = "linux"))]
                 let emitter: Option<Arc<dyn ucc_hardware::UinputEmitter>> = None;
 
-                // Dedicated bounded channel + worker for 0x00B0 mode-button actions so heavy
-                // profile switching never stalls the 50ms WMI event poller.
-                let (action_tx, action_rx) = std::sync::mpsc::sync_channel::<String>(8);
+                // Dedicated bounded channel + worker for remapped WMI hotkey actions so heavy
+                // profile switching or EC writes never stall the 50ms WMI event poller.
+                let (action_tx, action_rx) = std::sync::mpsc::sync_channel::<(
+                    &'static str,
+                    String,
+                    ucc_hardware::UwccWmiEvent,
+                )>(16);
                 {
                     let action_stop = Arc::clone(&worker_stop);
                     let action_backend = Arc::clone(&backend);
@@ -891,15 +895,17 @@ impl DaemonRuntime {
                                 break;
                             }
                             match action_rx.recv_timeout(Duration::from_millis(200)) {
-                                Ok(action) => {
+                                Ok((key_id, action, raw_evt)) => {
                                     let Some(_op_guard) = action_backend.enter_worker_hw_op()
                                     else {
                                         break;
                                     };
                                     if let Err(payload) = std::panic::catch_unwind(
                                         std::panic::AssertUnwindSafe(|| {
-                                            action_backend.handle_mode_button_action(
+                                            action_backend.handle_wmi_hotkey_action(
+                                                key_id,
                                                 &action,
+                                                raw_evt,
                                                 action_emitter.as_deref(),
                                             );
                                         }),
@@ -926,6 +932,7 @@ impl DaemonRuntime {
                     match std::thread::Builder::new()
                         .name("uccd-worker-wmi".to_string())
                         .spawn(move || {
+                            use ucc_hardware::uwcc::wmi_events::wmi_code;
                             const ERR_LOG_INTERVAL: Duration = Duration::from_secs(30);
                             let mut last_err_log: Option<Instant> = None;
                             let mut suppressed_errs: u64 = 0;
@@ -952,19 +959,49 @@ impl DaemonRuntime {
                                 for _ in 0..16 {
                                     match wmi_backend.poll_uwcc_wmi_event() {
                                         Ok(Some(evt)) => {
-                                            let hotkey = ucc_hardware::translate_wmi_event(evt);
-                                            if hotkey
-                                                == ucc_hardware::UwccHotkeyEvent::PerformanceModeCycle
-                                            {
-                                                let action = wmi_backend.mode_button_action();
-                                                if action != "firmware" {
-                                                    if let Err(err) = action_tx.try_send(action) {
-                                                        warn!(
-                                                            "0x00B0 mode-button action queue full or closed: {err}"
-                                                        );
-                                                    }
+                                            // Ignore EC status/OSD notifications and Fn+F2 state-only codes
+                                            // (0x0040/0x0041 arrive ~200ms before 0x00A5 WIN_LOCK_TOGGLE on 0x1A).
+                                            if matches!(
+                                                evt.code,
+                                                wmi_code::OSD_CAPSLOCK
+                                                    | wmi_code::OSD_NUMLOCK
+                                                    | wmi_code::OSD_STATUS_C1
+                                                    | wmi_code::OSD_STATUS_D1
+                                                    | wmi_code::WIN_LOCK_DISABLE
+                                                    | wmi_code::WIN_LOCK_ENABLE
+                                            ) {
+                                                continue;
+                                            }
+                                            let key_id: Option<&'static str> = match evt.code {
+                                                wmi_code::PERF_MODE_CYCLE => Some("mode_button"),
+                                                wmi_code::FAN_BOOST_TOGGLE => Some("fan_boost"),
+                                                wmi_code::WIN_LOCK_TOGGLE => Some("fn_f2"),
+                                                wmi_code::FN_F4_HOTKEY => Some("fn_f4"),
+                                                wmi_code::KBD_BRIGHTNESS_DOWN => Some("fn_f6"),
+                                                wmi_code::KBD_BRIGHTNESS_UP => Some("fn_f7"),
+                                                wmi_code::WEBCAM_TOGGLE | wmi_code::WEBCAM_OFF => {
+                                                    Some("camera")
+                                                }
+                                                _ => None,
+                                            };
+
+                                            if let Some(kid) = key_id {
+                                                let action = wmi_backend.hotkey_action_for(kid);
+                                                if kid == "mode_button"
+                                                    && (action == "firmware" || action == "default")
+                                                {
+                                                    continue;
+                                                }
+                                                if let Err(err) =
+                                                    action_tx.try_send((kid, action, evt))
+                                                {
+                                                    warn!(
+                                                        key_id = kid,
+                                                        "WMI hotkey action queue full or closed: {err}"
+                                                    );
                                                 }
                                             } else if let Some(ref em) = wmi_emitter {
+                                                let hotkey = ucc_hardware::translate_wmi_event(evt);
                                                 if let Err(err) = em.emit_hotkey(hotkey) {
                                                     tracing::debug!(
                                                         "Failed emitting WMI uinput event 0x{:04x}: {}",

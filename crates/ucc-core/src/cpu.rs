@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 const MAX_SUPPORTED_CORES: u32 = 4096;
 const MAX_CPU_POLICY_TOKEN_LEN: usize = 64;
 const TCC_MAX_TEMP_MIN_C: u8 = 80;
-const TCC_MAX_TEMP_MAX_C: u8 = 95;
+const TCC_MAX_TEMP_MAX_C: u8 = 105;
 
 /// Validates an optional CPU sysfs policy token (`governor` or `energy_performance_preference`).
 /// Empty string means unset (no override). Non-empty values must be ASCII alphanumeric plus
@@ -185,7 +185,7 @@ pub struct ProfileCpu {
     pub energy_performance_preference: String,
     pub no_turbo: bool,
     pub hwp_dynamic_boost: bool,
-    /// Optional CPU maximum temperature target (TCC) in °C (`80..=95`, `None` = do not change).
+    /// Optional CPU maximum temperature target (TCC) in °C (`80..=105`, `None` = do not change).
     pub max_temp_c: Option<u8>,
 }
 

@@ -34,6 +34,7 @@ fn default_uniwill_caps() -> PlatformCapabilities {
             fans_off_available: true,
             fan_control: true,
             water_cooler_supported: true,
+            webcam_switch: true,
             ctgp_supported: true,
             hwp_dynamic_boost_supported: true,
             tdp_control: true,
@@ -381,7 +382,7 @@ fn dbus_json_telemetry_exposes_contract_v1_live_ec_fields() {
     let sys_info: Value = serde_json::from_str(&backend.get_system_info_json()).unwrap();
     assert_eq!(sys_info["tccSupported"].as_bool(), Some(true));
     assert_eq!(sys_info["tccMinC"].as_i64(), Some(80));
-    assert_eq!(sys_info["tccMaxC"].as_i64(), Some(95));
+    assert_eq!(sys_info["tccMaxC"].as_i64(), Some(105));
     assert_eq!(sys_info["tccOffset"].as_i64(), Some(15));
 }
 
@@ -420,4 +421,187 @@ fn mode_button_action_validates_persists_and_toggles_ec_mode_enable() {
     assert!(platform
         .journal()
         .contains(&PlatformWrite::SetModeEnable(false)));
+}
+
+#[test]
+fn overview_and_dbus_toggles_persist_across_daemon_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sysfs = Arc::new(MockSysfs::new());
+    let fn_lock_path = tmp.path().join("sys/devices/platform/uniwill/fn_lock");
+    sysfs.set_file(&fn_lock_path, "0");
+
+    // First daemon session: activate, then toggle Overview/D-Bus controls.
+    {
+        let (backend, _platform, _lighting) = build_backend(tmp.path(), Arc::clone(&sysfs));
+        backend.activate_hardware();
+
+        // 1. Water cooler toggle on Overview
+        assert!(backend.enable_water_cooler(true));
+        assert!(backend.is_water_cooler_enabled());
+
+        // 2. Water cooler manual mode, fan speed, pump voltage, LED color
+        assert!(backend.set_water_cooler_auto_control(false));
+        assert!(!backend.is_water_cooler_auto_control_enabled());
+        assert!(backend.set_water_cooler_fan_speed(75));
+        assert!(backend.set_water_cooler_pump_voltage(2));
+        assert!(backend.set_water_cooler_led_color(120, 40, 210, 1));
+
+        // 3. Webcam toggle
+        assert!(backend.set_webcam(false));
+
+        // 4. Fn-Lock toggle
+        backend.set_fn_lock_status(true).unwrap();
+        assert!(backend.get_fn_lock_status());
+
+        // 5. Telemetry & history toggles
+        backend.set_sensor_data_collection_status(false);
+        assert!(!backend.get_sensor_data_collection_status());
+        backend.set_dgpu_d0_metrics(false);
+        backend.set_monitor_history_horizon(1800);
+        assert_eq!(backend.get_monitor_history_horizon(), 1800);
+    }
+
+    // Simulate OS reboot resetting sysfs fn_lock back to 0 before daemon restart.
+    sysfs.set_file(&fn_lock_path, "0");
+
+    // Second daemon session: must restore every persisted toggle from settings.json.
+    {
+        let (backend, _platform, _lighting) = build_backend(tmp.path(), Arc::clone(&sysfs));
+        backend.activate_hardware();
+
+        assert!(
+            backend.is_water_cooler_enabled(),
+            "EnableWaterCooler(true) must survive uccd restart"
+        );
+        assert!(
+            !backend.is_water_cooler_auto_control_enabled(),
+            "SetWaterCoolerAutoControl(false) must survive uccd restart"
+        );
+        assert_eq!(backend.get_water_cooler_fan_speed(), 75);
+        assert_eq!(backend.get_water_cooler_pump_level(), 2);
+        assert!(
+            !backend.get_webcam_sw_status(),
+            "SetWebcam(false) must survive uccd restart"
+        );
+        assert!(
+            backend.get_fn_lock_status(),
+            "SetFnLockStatus(true) must be restored to sysfs on uccd restart"
+        );
+        assert!(
+            !backend.get_sensor_data_collection_status(),
+            "SetSensorDataCollectionStatus(false) must survive uccd restart"
+        );
+        assert_eq!(backend.get_monitor_history_horizon(), 1800);
+
+        let settings_val: Value = serde_json::from_str(&backend.get_settings_json()).unwrap();
+        assert_eq!(settings_val["waterCoolerEnabled"].as_bool(), Some(true));
+        assert_eq!(settings_val["dgpuD0Metrics"].as_bool(), Some(false));
+        assert_eq!(settings_val["waterCoolerLed"]["red"].as_i64(), Some(120));
+        assert_eq!(settings_val["waterCoolerLed"]["ledMode"].as_i64(), Some(1));
+
+        // Now explicitly disable water cooler and turn off LED, then verify across another restart.
+        assert!(backend.enable_water_cooler(false));
+        assert!(backend.turn_off_water_cooler_led());
+    }
+
+    // Third daemon session: disabled state must also survive restart.
+    {
+        let (backend, _platform, _lighting) = build_backend(tmp.path(), Arc::clone(&sysfs));
+        backend.activate_hardware();
+        assert!(
+            !backend.is_water_cooler_enabled(),
+            "EnableWaterCooler(false) must survive uccd restart"
+        );
+        let settings_val: Value = serde_json::from_str(&backend.get_settings_json()).unwrap();
+        assert_eq!(settings_val["waterCoolerEnabled"].as_bool(), Some(false));
+        assert_eq!(settings_val["waterCoolerLed"]["off"].as_bool(), Some(true));
+    }
+}
+
+#[test]
+fn full_wmi_hotkey_remapper_persists_validates_and_reverts_fn_f2_win_lock() {
+    use ucc_hardware::{MockUinputEmitter, UwccWmiEvent};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sysfs = Arc::new(MockSysfs::new());
+
+    // 1. Configure remappings and execute them.
+    {
+        let (backend, platform, _lighting) = build_backend(tmp.path(), Arc::clone(&sysfs));
+        backend.activate_hardware();
+
+        let defaults: Value = serde_json::from_str(&backend.get_hotkey_actions_json()).unwrap();
+        assert_eq!(defaults["fn_f2"].as_str(), Some("default"));
+        assert_eq!(defaults["fn_f4"].as_str(), Some("default"));
+        assert_eq!(defaults["camera"].as_str(), Some("default"));
+        assert_eq!(defaults["mode_button"].as_str(), Some("firmware"));
+
+        // Invalid key or action must be rejected.
+        assert!(!backend.set_hotkey_action("unknown_key".into(), "lock_screen".into()));
+        assert!(!backend.set_hotkey_action("fn_f2".into(), "exec_shell".into()));
+
+        // Map Fn+F2 -> lock_screen, Fn+F4 -> emit_key_f15, camera -> toggle_webcam, mode_button -> emit_key_f14.
+        assert!(backend.set_hotkey_action("fn_f2".into(), "lock_screen".into()));
+        assert!(backend.set_hotkey_action("fn_f4".into(), "emit_key_f15".into()));
+        assert!(backend.set_hotkey_action("camera".into(), "toggle_webcam".into()));
+        platform.clear_journal();
+        assert!(backend.set_hotkey_action("mode_button".into(), "emit_key_f14".into()));
+        assert!(platform
+            .journal()
+            .contains(&PlatformWrite::SetModeEnable(true)));
+        assert_eq!(backend.get_mode_button_action(), "emit_key_f14");
+
+        // Simulate EC toggling win_lock=true on Fn+F2 press -> lock_screen must revert win_lock=false and emit KEY_SCREENLOCK (152).
+        platform.set_mock_win_lock(true);
+        let uinput = MockUinputEmitter::new();
+        let fn_f2_evt = UwccWmiEvent {
+            timestamp_ns: 1,
+            code: 0x00A5,
+            payload: 0,
+        };
+        backend.handle_wmi_hotkey_action("fn_f2", "lock_screen", fn_f2_evt, Some(&uinput));
+        assert!(
+            !platform.read_win_lock().unwrap(),
+            "fn_f2 -> lock_screen must revert EC win_lock back to false"
+        );
+        assert_eq!(uinput.emitted_keys(), vec![152]);
+
+        // Fn+F4 -> emit_key_f15 (185)
+        let fn_f4_evt = UwccWmiEvent {
+            timestamp_ns: 2,
+            code: 0x00A4,
+            payload: 0,
+        };
+        backend.handle_wmi_hotkey_action("fn_f4", "emit_key_f15", fn_f4_evt, Some(&uinput));
+        assert_eq!(uinput.emitted_keys(), vec![152, 185]);
+
+        // Camera (0x00D0) -> toggle_webcam
+        assert!(backend.set_webcam(true));
+        let cam_evt = UwccWmiEvent {
+            timestamp_ns: 3,
+            code: 0x00D0,
+            payload: 0,
+        };
+        backend.handle_wmi_hotkey_action("camera", "toggle_webcam", cam_evt, Some(&uinput));
+        assert!(!backend.get_webcam_sw_status());
+    }
+
+    // 2. Restart daemon and verify all hotkeyActions persisted in settings.json.
+    {
+        let (backend, platform, _lighting) = build_backend(tmp.path(), Arc::clone(&sysfs));
+        backend.activate_hardware();
+        let restored: Value = serde_json::from_str(&backend.get_hotkey_actions_json()).unwrap();
+        assert_eq!(restored["fn_f2"].as_str(), Some("lock_screen"));
+        assert_eq!(restored["fn_f4"].as_str(), Some("emit_key_f15"));
+        assert_eq!(restored["camera"].as_str(), Some("toggle_webcam"));
+        assert_eq!(restored["mode_button"].as_str(), Some("emit_key_f14"));
+
+        // Reset mode_button back to default -> disables EC 0x0741 BIT(0).
+        platform.clear_journal();
+        assert!(backend.set_hotkey_action("mode_button".into(), "default".into()));
+        assert!(platform
+            .journal()
+            .contains(&PlatformWrite::SetModeEnable(false)));
+        assert_eq!(backend.get_mode_button_action(), "firmware");
+    }
 }

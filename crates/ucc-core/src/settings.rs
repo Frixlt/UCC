@@ -2,6 +2,7 @@
 
 use crate::error::ValidationError;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Allowed actions for the physical `0x00B0` performance mode button.
 pub const VALID_MODE_BUTTON_ACTIONS: &[&str] = &[
@@ -9,6 +10,37 @@ pub const VALID_MODE_BUTTON_ACTIONS: &[&str] = &[
     "cycle_profiles",
     "toggle_custom_max",
     "emit_key_f14",
+];
+
+/// Supported WMI hotkey identifiers for full hardware hotkey remapping (`experimental.hotkeyActions`).
+pub const VALID_HOTKEY_IDS: &[&str] = &[
+    "fn_f2",
+    "fn_f4",
+    "fn_f6",
+    "fn_f7",
+    "camera",
+    "fan_boost",
+    "mode_button",
+];
+
+/// Supported actions for remappable WMI hotkeys (`experimental.hotkeyActions`).
+pub const VALID_HOTKEY_ACTIONS: &[&str] = &[
+    "default",
+    "firmware",
+    "disabled",
+    "lock_screen",
+    "cycle_profiles",
+    "toggle_custom_max",
+    "toggle_webcam",
+    "toggle_win_lock",
+    "emit_key_f13",
+    "emit_key_f14",
+    "emit_key_f15",
+    "emit_key_f16",
+    "emit_key_f17",
+    "emit_key_f18",
+    "emit_key_f19",
+    "emit_key_f20",
 ];
 
 /// Default action for `ExperimentalSettings::mode_button_0x00b0_action`.
@@ -21,24 +53,47 @@ pub fn default_mode_btn() -> String {
 pub struct ExperimentalSettings {
     #[serde(rename = "modeButton0x00b0Action", default = "default_mode_btn")]
     pub mode_button_0x00b0_action: String,
+
+    /// Per-hotkey remapping table (`VALID_HOTKEY_IDS` -> `VALID_HOTKEY_ACTIONS`).
+    #[serde(
+        rename = "hotkeyActions",
+        default,
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub hotkey_actions: BTreeMap<String, String>,
 }
 
 impl Default for ExperimentalSettings {
     fn default() -> Self {
         Self {
             mode_button_0x00b0_action: default_mode_btn(),
+            hotkey_actions: BTreeMap::new(),
         }
     }
 }
 
 impl ExperimentalSettings {
-    /// Validates experimental settings against the frozen v1.0.0 contract.
+    /// Validates experimental settings against the contract.
     pub fn validate(&self) -> Result<(), ValidationError> {
         if !VALID_MODE_BUTTON_ACTIONS.contains(&self.mode_button_0x00b0_action.as_str()) {
             return Err(ValidationError::Custom(format!(
                 "invalid modeButton0x00b0Action '{}': must be one of {:?}",
                 self.mode_button_0x00b0_action, VALID_MODE_BUTTON_ACTIONS
             )));
+        }
+        for (key, action) in &self.hotkey_actions {
+            if !VALID_HOTKEY_IDS.contains(&key.as_str()) {
+                return Err(ValidationError::Custom(format!(
+                    "invalid hotkeyActions key '{key}': must be one of {:?}",
+                    VALID_HOTKEY_IDS
+                )));
+            }
+            if !VALID_HOTKEY_ACTIONS.contains(&action.as_str()) {
+                return Err(ValidationError::Custom(format!(
+                    "invalid hotkeyActions action '{action}' for '{key}': must be one of {:?}",
+                    VALID_HOTKEY_ACTIONS
+                )));
+            }
         }
         Ok(())
     }

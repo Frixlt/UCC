@@ -40,4 +40,7 @@ pub use profile::{
     ProfileDisplay, ProfileFanControl, ProfileKeyboard, ProfileLidLighting, ProfileWebcam,
     UccProfile,
 };
-pub use settings::{default_mode_btn, ExperimentalSettings, VALID_MODE_BUTTON_ACTIONS};
+pub use settings::{
+    default_mode_btn, ExperimentalSettings, VALID_HOTKEY_ACTIONS, VALID_HOTKEY_IDS,
+    VALID_MODE_BUTTON_ACTIONS,
+};

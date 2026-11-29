@@ -519,15 +519,22 @@ impl LiveUccdBackend {
         )));
 
         let history = Arc::new(MetricsHistoryStore::new());
+        if let Some(horizon_s) = settings.monitor_history_horizon_seconds {
+            history.set_horizon_seconds(horizon_s);
+        }
+        let initial_sensor_collection = settings.sensor_data_collection.unwrap_or(true);
+        let initial_dgpu_d0_metrics = settings.dgpu_d0_metrics.unwrap_or(true);
         let nvml = Arc::new(OnceLock::new());
         if let Some(ref existing_nvml) = deps.telemetry_config.nvml {
             let _ = nvml.set(Some(Arc::clone(existing_nvml)));
         }
-        let telemetry = Arc::new(Mutex::new(TelemetryCollector::new(
+        let mut telemetry_collector = TelemetryCollector::new(
             Arc::clone(&deps.sysfs),
             deps.telemetry_config,
             Arc::clone(&history),
-        )));
+        );
+        telemetry_collector.set_dgpu_d0_metrics(initial_dgpu_d0_metrics);
+        let telemetry = Arc::new(Mutex::new(telemetry_collector));
 
         let keyboard_ctrl = KeyboardBacklightController::new(Arc::clone(&deps.lighting_transport));
         let mut lightbar_ctrl = LightbarController::new(Arc::clone(&deps.lighting_transport));
@@ -549,9 +556,15 @@ impl LiveUccdBackend {
             .and_then(|id| settings.get_profile(id))
             .is_some_and(|p| p.fan.enable_water_cooler);
         let initial_wc_enabled = wc_supported
-            && (configured_initial_profile.fan.enable_water_cooler || power_wc_enables_wc);
+            && settings.water_cooler_enabled.unwrap_or(
+                configured_initial_profile.fan.enable_water_cooler || power_wc_enables_wc,
+            );
+        let initial_wc_user_disabled = settings.water_cooler_enabled == Some(false);
 
-        let cooler_ctrl = CoolerController::new();
+        let mut cooler_ctrl = CoolerController::new();
+        if let Some(ref led_val) = settings.water_cooler_led {
+            cooling::apply_saved_wc_led_preference(&mut cooler_ctrl, led_val);
+        }
         let (signal_tx, _) = broadcast::channel(256);
 
         Self {
@@ -579,7 +592,7 @@ impl LiveUccdBackend {
             fan_control_enabled: AtomicBool::new(fan_enabled),
             cooler_controller: Arc::new(Mutex::new(cooler_ctrl)),
             water_cooler_enabled: AtomicBool::new(initial_wc_enabled),
-            water_cooler_user_disabled: AtomicBool::new(false),
+            water_cooler_user_disabled: AtomicBool::new(initial_wc_user_disabled),
             water_cooler_available: AtomicBool::new(wc_supported),
             water_cooler_connected: AtomicBool::new(false),
             cooler_suspending: AtomicBool::new(false),
@@ -593,8 +606,8 @@ impl LiveUccdBackend {
             power_devices: deps.power_devices,
             power_policy: RwLock::new(power_policy),
             lid_controller: Mutex::new(LidController::new(deps.lid_policy)),
-            sensor_data_collection: AtomicBool::new(true),
-            dgpu_d0_metrics: AtomicBool::new(true),
+            sensor_data_collection: AtomicBool::new(initial_sensor_collection),
+            dgpu_d0_metrics: AtomicBool::new(initial_dgpu_d0_metrics),
             shutting_down: Arc::new(AtomicBool::new(false)),
             shutdown_wait_expired: AtomicBool::new(false),
             prime_degraded: AtomicBool::new(false),
@@ -849,12 +862,32 @@ impl LiveUccdBackend {
         }
     }
 
-    /// Synchronizes EC `0x0741 BIT(0)` (`AP_EXIST`) with `experimental.modeButton0x00b0Action`.
+    /// Returns the effective remapped action for `key_id` (`"default"` or `"firmware"` if unset).
+    pub fn hotkey_action_for(&self, key_id: &str) -> String {
+        let settings = self.read_rw(&self.settings);
+        if let Some(configured) = settings.experimental.hotkey_actions.get(key_id) {
+            if ucc_core::VALID_HOTKEY_ACTIONS.contains(&configured.as_str()) {
+                return configured.clone();
+            }
+        }
+        if key_id == "mode_button" {
+            let legacy = &settings.experimental.mode_button_0x00b0_action;
+            if is_valid_mode_button_action(legacy) {
+                return legacy.clone();
+            }
+            return "firmware".to_string();
+        }
+        "default".to_string()
+    }
+
+    /// Synchronizes EC `0x0741 BIT(0)` (`AP_EXIST`) with `experimental.modeButton0x00b0Action`
+    /// and `experimental.hotkeyActions["mode_button"]`.
     pub fn sync_mode_button_ec_enable(&self, force_write_disable: bool) {
         if ucc_config::is_read_only_preview() || self.is_vendor_unsupported() {
             return;
         }
-        let enable = self.mode_button_action() != "firmware";
+        let mode_act = self.hotkey_action_for("mode_button");
+        let enable = mode_act != "firmware" && mode_act != "default";
         if enable || force_write_disable {
             if let Err(err) = self.platform.set_mode_enable(enable) {
                 tracing::warn!("Failed to set EC mode-enable (0x0741 BIT(0)) to {enable}: {err}");
@@ -939,6 +972,112 @@ impl LiveUccdBackend {
             }
             other => {
                 tracing::warn!("Ignoring unknown 0x00B0 mode-button action '{other}'");
+            }
+        }
+    }
+
+    /// Executes a remapped WMI hotkey action off the 50ms WMI polling thread.
+    pub fn handle_wmi_hotkey_action(
+        &self,
+        key_id: &str,
+        action: &str,
+        raw_evt: ucc_hardware::UwccWmiEvent,
+        emitter: Option<&dyn ucc_hardware::UinputEmitter>,
+    ) {
+        use ucc_dbus::UccdBackend as _;
+        use ucc_hardware::uwcc::wmi_events::linux_key;
+
+        let revert_fn_f2_win_lock = || {
+            if key_id == "fn_f2" && !self.is_vendor_unsupported() && self.platform.is_available() {
+                if let Err(err) = self.platform.set_win_lock(false) {
+                    if !matches!(err, ucc_hardware::PlatformError::Unsupported(_)) {
+                        tracing::warn!("fn_f2 remap: failed reverting EC win_lock to false: {err}");
+                    }
+                }
+            }
+        };
+
+        match action {
+            "firmware" | "default" => {
+                if key_id == "mode_button" {
+                    return;
+                }
+                if let Some(em) = emitter {
+                    let hotkey = ucc_hardware::translate_wmi_event(raw_evt);
+                    if let Err(err) = em.emit_hotkey(hotkey) {
+                        tracing::debug!(
+                            "Failed emitting default WMI uinput event 0x{:04x}: {}",
+                            raw_evt.code,
+                            err
+                        );
+                    }
+                }
+            }
+            "disabled" => {
+                revert_fn_f2_win_lock();
+            }
+            "lock_screen" => {
+                revert_fn_f2_win_lock();
+                if let Some(em) = emitter {
+                    if let Err(err) = em.emit_key_click(linux_key::KEY_SCREENLOCK) {
+                        tracing::warn!(
+                            key_id,
+                            "Failed emitting KEY_SCREENLOCK (152) for remapped WMI hotkey: {err}"
+                        );
+                    }
+                } else {
+                    tracing::warn!(
+                        key_id,
+                        "Cannot emit KEY_SCREENLOCK: /dev/uinput unavailable"
+                    );
+                }
+            }
+            "cycle_profiles" | "toggle_custom_max" => {
+                revert_fn_f2_win_lock();
+                self.handle_mode_button_action(action, emitter);
+            }
+            "toggle_webcam" => {
+                revert_fn_f2_win_lock();
+                let next = !self.get_webcam_sw_status();
+                if !self.set_webcam(next) {
+                    tracing::warn!(key_id, next, "WMI hotkey toggle_webcam failed");
+                }
+            }
+            "toggle_win_lock" => {
+                if key_id != "fn_f2"
+                    && !self.is_vendor_unsupported()
+                    && self.platform.is_available()
+                {
+                    let cur = self.platform.read_win_lock().unwrap_or(false);
+                    if let Err(err) = self.platform.set_win_lock(!cur) {
+                        tracing::warn!(key_id, "WMI hotkey toggle_win_lock failed: {err}");
+                    }
+                }
+            }
+            "emit_key_f13" | "emit_key_f14" | "emit_key_f15" | "emit_key_f16" | "emit_key_f17"
+            | "emit_key_f18" | "emit_key_f19" | "emit_key_f20" => {
+                revert_fn_f2_win_lock();
+                let offset = action
+                    .strip_prefix("emit_key_f")
+                    .and_then(|s| s.parse::<u16>().ok())
+                    .unwrap_or(14)
+                    .saturating_sub(13);
+                let keycode = linux_key::KEY_F13.saturating_add(offset);
+                if let Some(em) = emitter {
+                    if let Err(err) = em.emit_key_click(keycode) {
+                        tracing::warn!(
+                            key_id,
+                            action,
+                            keycode,
+                            "Failed emitting remapped F-key via uinput: {err}"
+                        );
+                    }
+                } else {
+                    tracing::warn!(key_id, action, "Cannot emit F-key: /dev/uinput unavailable");
+                }
+            }
+            other => {
+                tracing::warn!(key_id, action = other, "Ignoring unknown WMI hotkey action");
             }
         }
     }
@@ -1282,14 +1421,22 @@ impl LiveUccdBackend {
         }
         let prime_ms = prime_started.elapsed().as_millis();
 
-        let (kb_states, lb_val, pd_val) = {
+        let (kb_states, lb_val, pd_val, fn_lock_saved) = {
             let s = self.read_rw(&self.settings);
             (
                 s.keyboard_backlight_states.clone(),
                 s.lightbar.clone(),
                 s.power_devices.clone(),
+                s.fn_lock_enabled,
             )
         };
+        if let Some(fn_lock) = fn_lock_saved {
+            if let Some(path) = self.discover_fn_lock_path() {
+                if !self.shutting_down.load(Ordering::SeqCst) {
+                    let _ = self.sysfs.write(&path, if fn_lock { "1" } else { "0" });
+                }
+            }
+        }
 
         let kbd_started = Instant::now();
         {

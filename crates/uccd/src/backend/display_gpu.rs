@@ -417,7 +417,7 @@ impl LiveUccdBackend {
             let tcc_offset_res = self.platform.read_tcc_offset();
             obj.insert("tccSupported".to_string(), json!(tcc_offset_res.is_ok()));
             obj.insert("tccMinC".to_string(), json!(80));
-            obj.insert("tccMaxC".to_string(), json!(95));
+            obj.insert("tccMaxC".to_string(), json!(105));
             if let Ok(tcc_offset) = tcc_offset_res {
                 obj.insert("tccOffset".to_string(), json!(i32::from(tcc_offset)));
             }
@@ -2029,7 +2029,25 @@ impl LiveUccdBackend {
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
-        self.set_nvidia_power_offset_internal(offset)
+        if !self.set_nvidia_power_offset_internal(offset) {
+            return false;
+        }
+        let applied_offset = self.lock_mutex(&self.nvidia_power_offset).unwrap_or(offset);
+        if (0..=1000).contains(&applied_offset) {
+            let updated = {
+                let mut active = self.write_rw(&self.active_profile);
+                active.nvidia_ctgp_offset = Some(applied_offset);
+                active.clone()
+            };
+            let _ = self.persist_active_profile_and_settings(
+                |_| {},
+                |prof| {
+                    prof.nvidia_ctgp_offset = Some(applied_offset);
+                },
+            );
+            self.emit_profile_changed(&updated);
+        }
+        true
     }
 
     pub(super) fn set_nvidia_power_offset_internal(&self, offset: i32) -> bool {

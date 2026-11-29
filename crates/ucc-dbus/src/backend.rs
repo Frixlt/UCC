@@ -406,6 +406,14 @@ pub trait UccdBackend: Send + Sync + 'static {
     fn set_mode_button_action(&self, _action: String) -> bool {
         false
     }
+
+    fn get_hotkey_actions_json(&self) -> String {
+        "{}".to_string()
+    }
+
+    fn set_hotkey_action(&self, _key: String, _action: String) -> bool {
+        false
+    }
     fn on_client_disconnected(&self, _sender: &str) {}
 }
 

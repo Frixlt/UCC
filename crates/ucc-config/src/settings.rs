@@ -211,6 +211,30 @@ pub struct UccSettings {
     )]
     pub platform_backend: Option<String>,
 
+    /// Persisted water cooler toggle state from Overview/D-Bus (`EnableWaterCooler`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub water_cooler_enabled: Option<bool>,
+
+    /// Persisted water cooler RGB LED preference (`{"red", "green", "blue", "ledMode"}` or `{"off": true}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub water_cooler_led: Option<serde_json::Value>,
+
+    /// Persisted Fn-Lock toggle state (`SetFnLockStatus`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fn_lock_enabled: Option<bool>,
+
+    /// Persisted sensor data collection toggle (`SetSensorDataCollectionStatus`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensor_data_collection: Option<bool>,
+
+    /// Persisted dGPU D0 telemetry polling toggle (`SetDgpuD0Metrics`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dgpu_d0_metrics: Option<bool>,
+
+    /// Persisted monitor history horizon in seconds (`SetMonitorHistoryHorizon`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor_history_horizon_seconds: Option<i32>,
+
     /// Experimental hardware and feature settings (`CONTRACT.md` §2.2).
     #[serde(default)]
     pub experimental: ExperimentalSettings,
@@ -259,6 +283,12 @@ impl<'de> serde::Deserialize<'de> for UccSettings {
                 let mut keyboard_backlight_control_supported: Option<bool> = None;
                 let mut ycbcr420_workaround: Option<Vec<YCbCrWorkaroundEntry>> = None;
                 let mut platform_backend: Option<String> = None;
+                let mut water_cooler_enabled: Option<bool> = None;
+                let mut water_cooler_led: Option<serde_json::Value> = None;
+                let mut fn_lock_enabled: Option<bool> = None;
+                let mut sensor_data_collection: Option<bool> = None;
+                let mut dgpu_d0_metrics: Option<bool> = None;
+                let mut monitor_history_horizon_seconds: Option<i32> = None;
                 let mut experimental: ExperimentalSettings = ExperimentalSettings::default();
                 let mut extra: HashMap<String, serde_json::Value> = HashMap::new();
 
@@ -299,6 +329,14 @@ impl<'de> serde::Deserialize<'de> for UccSettings {
                         }
                         "ycbcr420Workaround" => ycbcr420_workaround = map.next_value()?,
                         "platformBackend" => platform_backend = map.next_value()?,
+                        "waterCoolerEnabled" => water_cooler_enabled = map.next_value()?,
+                        "waterCoolerLed" => water_cooler_led = map.next_value()?,
+                        "fnLockEnabled" => fn_lock_enabled = map.next_value()?,
+                        "sensorDataCollection" => sensor_data_collection = map.next_value()?,
+                        "dgpuD0Metrics" => dgpu_d0_metrics = map.next_value()?,
+                        "monitorHistoryHorizonSeconds" => {
+                            monitor_history_horizon_seconds = map.next_value()?;
+                        }
                         "experimental" => {
                             experimental = map
                                 .next_value::<Option<ExperimentalSettings>>()?
@@ -332,6 +370,12 @@ impl<'de> serde::Deserialize<'de> for UccSettings {
                     keyboard_backlight_control_supported,
                     ycbcr420_workaround,
                     platform_backend,
+                    water_cooler_enabled,
+                    water_cooler_led,
+                    fn_lock_enabled,
+                    sensor_data_collection,
+                    dgpu_d0_metrics,
+                    monitor_history_horizon_seconds,
                     experimental,
                     extra,
                 })
@@ -532,6 +576,12 @@ pub fn create_default_settings() -> UccSettings {
         keyboard_backlight_control_supported: Some(true),
         ycbcr420_workaround: Some(Vec::new()),
         platform_backend: None,
+        water_cooler_enabled: None,
+        water_cooler_led: None,
+        fn_lock_enabled: None,
+        sensor_data_collection: None,
+        dgpu_d0_metrics: None,
+        monitor_history_horizon_seconds: None,
         experimental: ExperimentalSettings::default(),
         extra: HashMap::new(),
     }

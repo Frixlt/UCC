@@ -41,6 +41,22 @@ pub fn is_valid_mode_button_action(action: &str) -> bool {
     VALID_MODE_BUTTON_ACTIONS.contains(&action)
 }
 
+/// Allowed WMI hotkey identifiers for `SetHotkeyAction`.
+pub const VALID_HOTKEY_IDS: &[&str] = ucc_core::VALID_HOTKEY_IDS;
+
+/// Allowed WMI hotkey actions for `SetHotkeyAction`.
+pub const VALID_HOTKEY_ACTIONS: &[&str] = ucc_core::VALID_HOTKEY_ACTIONS;
+
+/// Returns `true` when `key` is a supported WMI hotkey identifier.
+pub fn is_valid_hotkey_id(key: &str) -> bool {
+    VALID_HOTKEY_IDS.contains(&key)
+}
+
+/// Returns `true` when `action` is a supported WMI hotkey action.
+pub fn is_valid_hotkey_action(action: &str) -> bool {
+    VALID_HOTKEY_ACTIONS.contains(&action)
+}
+
 /// IPC transport selected for the current platform/daemon runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IpcTransportKind {
@@ -456,7 +472,8 @@ pub fn required_access_level(req: &IpcRequest) -> Option<IpcAccessLevel> {
         | "TurnOffWaterCoolerFan"
         | "TurnOffWaterCoolerPump"
         | "SetMuxBootMode"
-        | "SetModeButtonAction" => Some(IpcAccessLevel::ManageHardware),
+        | "SetModeButtonAction"
+        | "SetHotkeyAction" => Some(IpcAccessLevel::ManageHardware),
 
         "ApplyProfile" | "AddCustomProfile" | "SaveCustomProfile" | "UpdateCustomProfile" => {
             if let Some(profile_json) = str_param(&req.params, "profileJson")
@@ -581,7 +598,8 @@ pub fn required_access_level(req: &IpcRequest) -> Option<IpcAccessLevel> {
         | "GetIsX11"
         | "TuxedoWmiAvailable"
         | "FanHwmonAvailable"
-        | "GetModeButtonAction" => Some(IpcAccessLevel::Read),
+        | "GetModeButtonAction"
+        | "GetHotkeyActionsJSON" => Some(IpcAccessLevel::Read),
 
         _ => None,
     }
@@ -876,6 +894,9 @@ fn dispatch_inner(
         "FanHwmonAvailable" => IpcResponse::success(req.id, json!(backend.fan_hwmon_available())),
         "GetModeButtonAction" => {
             IpcResponse::success(req.id, json!(backend.get_mode_button_action()))
+        }
+        "GetHotkeyActionsJSON" => {
+            IpcResponse::success(req.id, json!(backend.get_hotkey_actions_json()))
         }
 
         // --- Control ---
@@ -1361,6 +1382,33 @@ fn dispatch_inner(
                 );
             }
             IpcResponse::success(req.id, json!(backend.set_mode_button_action(action)))
+        }
+        "SetHotkeyAction" => {
+            let Some(key) = str_param(p, "key") else {
+                return IpcResponse::failure(req.id, "missing string param 'key'");
+            };
+            let Some(action) = str_param(p, "action") else {
+                return IpcResponse::failure(req.id, "missing string param 'action'");
+            };
+            if !is_valid_hotkey_id(&key) {
+                return IpcResponse::failure(
+                    req.id,
+                    format!(
+                        "invalid hotkey id '{key}'; valid ids are: {}",
+                        VALID_HOTKEY_IDS.join(", ")
+                    ),
+                );
+            }
+            if !is_valid_hotkey_action(&action) {
+                return IpcResponse::failure(
+                    req.id,
+                    format!(
+                        "invalid hotkey action '{action}'; valid actions are: {}",
+                        VALID_HOTKEY_ACTIONS.join(", ")
+                    ),
+                );
+            }
+            IpcResponse::success(req.id, json!(backend.set_hotkey_action(key, action)))
         }
         "SetWaterCoolerPumpVoltage" => {
             let Some(voltage) = i32_param(p, "voltage").or_else(|| i32_param(p, "voltage_code"))

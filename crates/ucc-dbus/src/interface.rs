@@ -3,8 +3,9 @@
 use crate::auth::{AuthAction, Authorizer, PolkitAuthorizer};
 use crate::backend::{DefaultUccdBackend, UccdBackend};
 use crate::ipc::{
-    is_valid_mode_button_action, is_valid_pump_voltage_code, profile_requires_manage_hardware,
-    validate_profile_json, FORBIDDEN_PUMP_VOLTAGE_CODE,
+    is_valid_hotkey_action, is_valid_hotkey_id, is_valid_mode_button_action,
+    is_valid_pump_voltage_code, profile_requires_manage_hardware, validate_profile_json,
+    FORBIDDEN_PUMP_VOLTAGE_CODE,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -3498,6 +3499,65 @@ macro_rules! impl_uccd_methods {
                     header.sender().map(|s| s.as_str()),
                     false,
                     move |b| b.set_mode_button_action(action),
+                )
+                .await
+            }
+
+            #[zbus(name = "GetHotkeyActionsJSON")]
+            pub async fn get_hotkey_actions_json(
+                &self,
+                #[zbus(header)] header: zbus::message::Header<'_>,
+                #[zbus(connection)] conn: &zbus::Connection,
+            ) -> String {
+                let sender = header.sender().map(|s| s.as_str());
+                if !self
+                    .authorizer
+                    .check_auth(conn, sender, AuthAction::Read)
+                    .await
+                {
+                    return "{}".to_string();
+                }
+                self.offload_or(OffloadLane::Read, "{}".to_string(), |b| {
+                    b.get_hotkey_actions_json()
+                })
+                .await
+            }
+
+            #[zbus(name = "SetHotkeyAction")]
+            pub async fn set_hotkey_action(
+                &self,
+                #[zbus(header)] header: zbus::message::Header<'_>,
+                #[zbus(connection)] conn: &zbus::Connection,
+                key: &str,
+                action: &str,
+            ) -> bool {
+                if !payload_within_limit("SetHotkeyAction", key)
+                    || !payload_within_limit("SetHotkeyAction", action)
+                {
+                    return false;
+                }
+                if !is_valid_hotkey_id(key) || !is_valid_hotkey_action(action) {
+                    tracing::warn!(
+                        "Rejecting invalid hotkey mapping '{key}' -> '{action}' on D-Bus"
+                    );
+                    return false;
+                }
+                let sender = header.sender().map(|s| s.as_str());
+                if !self
+                    .authorizer
+                    .check_auth(conn, sender, AuthAction::ManageHardware)
+                    .await
+                {
+                    return false;
+                }
+                let key = key.to_owned();
+                let action = action.to_owned();
+                self.offload_or_checked(
+                    OffloadLane::Misc,
+                    conn,
+                    header.sender().map(|s| s.as_str()),
+                    false,
+                    move |b| b.set_hotkey_action(key, action),
                 )
                 .await
             }

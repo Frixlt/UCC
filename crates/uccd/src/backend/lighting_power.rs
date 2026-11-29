@@ -144,6 +144,27 @@ impl LiveUccdBackend {
         Some(outcome)
     }
 
+    /// Persists a mutation to the currently active non-temporary profile in `settings.json`,
+    /// optionally updating global `UccSettings` fields in the same atomic write.
+    pub(super) fn persist_active_profile_and_settings(
+        &self,
+        mutate_global: impl FnOnce(&mut UccSettings),
+        mutate_profile: impl FnOnce(&mut UccProfile),
+    ) -> bool {
+        let is_temp = self.read_rw(&self.temp_profile_name).is_some();
+        let active_id = self.read_rw(&self.active_profile).id.clone();
+        self.update_settings(|s| {
+            mutate_global(s);
+            if !is_temp {
+                if let Some(prof) = s.profiles.get_mut(&active_id) {
+                    mutate_profile(prof);
+                }
+            }
+            Some(())
+        })
+        .is_some()
+    }
+
     pub(super) fn set_mode_reapply_pending(&self, pending: bool) {
         let prev = self.mode_reapply_pending.swap(pending, Ordering::SeqCst);
         if prev != pending {
@@ -652,9 +673,19 @@ impl LiveUccdBackend {
             *self.lock_mutex(&self.lid_saved_keyboard_states) = None;
         }
 
+        let is_temp = self.read_rw(&self.temp_profile_name).is_some();
+        let active_id = self.read_rw(&self.active_profile).id.clone();
         if self
             .update_settings(|s| {
                 s.keyboard_backlight_states = Some(states.clone());
+                if !is_temp {
+                    if let Some(ref pid) = kb_profile_id {
+                        if let Some(prof) = s.profiles.get_mut(&active_id) {
+                            prof.selected_keyboard_profile = Some(pid.clone());
+                            prof.keyboard.keyboard_profile_id = pid.clone();
+                        }
+                    }
+                }
                 Some(())
             })
             .is_none()

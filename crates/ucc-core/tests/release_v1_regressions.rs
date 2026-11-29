@@ -79,8 +79,8 @@ fn regression_profile_cpu_max_temp_c_contract_and_validation() {
     let default_val = serde_json::to_value(&default_cpu).unwrap();
     assert!(default_val.get("maxTempC").is_none());
 
-    // Valid range 80..=95 roundtrips via camelCase `maxTempC`.
-    for temp in [80u8, 85, 90, 95] {
+    // Valid range 80..=105 roundtrips via camelCase `maxTempC`.
+    for temp in [80u8, 85, 90, 95, 100, 105] {
         let raw = json!({ "maxTempC": temp });
         let cpu: ProfileCpu = serde_json::from_value(raw).unwrap();
         assert_eq!(cpu.max_temp_c, Some(temp));
@@ -90,14 +90,14 @@ fn regression_profile_cpu_max_temp_c_contract_and_validation() {
     }
 
     // Out-of-range values fail validate().
-    for bad_temp in [0u8, 50, 79, 96, 105, 255] {
+    for bad_temp in [0u8, 50, 79, 106, 110, 255] {
         let cpu = ProfileCpu {
             max_temp_c: Some(bad_temp),
             ..ProfileCpu::default()
         };
         assert!(
             cpu.validate(&[]).is_err(),
-            "max_temp_c={bad_temp} outside 80..=95 must be rejected"
+            "max_temp_c={bad_temp} outside 80..=105 must be rejected"
         );
     }
 }
@@ -155,6 +155,7 @@ fn regression_experimental_settings_contract_and_validation() {
     for invalid in ["", "FIRMWARE", "reboot", "emit_key_f15", "firmware\n"] {
         let bad = ExperimentalSettings {
             mode_button_0x00b0_action: invalid.to_string(),
+            ..Default::default()
         };
         assert!(
             bad.validate().is_err(),
