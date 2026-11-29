@@ -329,9 +329,6 @@ impl<'a> InFlightTxGuard<'a> {
 
 impl Drop for InFlightTxGuard<'_> {
     fn drop(&mut self) {
-        self.backend
-            .in_flight_profile_txs
-            .fetch_sub(1, Ordering::SeqCst);
         let mut tdps = self
             .backend
             .lock_mutex(&self.backend.in_flight_tdp_baselines);
@@ -356,6 +353,9 @@ impl Drop for InFlightTxGuard<'_> {
         self.backend.odm_write_seq.fetch_add(1, Ordering::SeqCst);
         self.backend.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
         self.backend.kb_write_seq.fetch_add(1, Ordering::SeqCst);
+        self.backend
+            .in_flight_profile_txs
+            .fetch_sub(1, Ordering::SeqCst);
     }
 }
 

@@ -1193,6 +1193,7 @@ impl LiveUccdBackend {
             return false;
         }
         let mut set_ok = false;
+        let mut committed_pd_rev = 0u64;
         if self
             .update_settings_with_commit(
                 |s| {
@@ -1200,7 +1201,10 @@ impl LiveUccdBackend {
                     Some(())
                 },
                 || {
-                    set_ok = self.power_devices.set_settings(val.clone()).is_ok();
+                    if self.power_devices.set_settings(val.clone()).is_ok() {
+                        set_ok = true;
+                        committed_pd_rev = self.power_devices.revision();
+                    }
                 },
             )
             .is_none()
@@ -1213,15 +1217,27 @@ impl LiveUccdBackend {
             self.power_devices.apply(effective_mode.mode_name());
             self.apply_wakeup_policy_from_settings(&val);
         }
-        let pd_rev = self.power_devices.revision();
-        *self.lock_mutex(&self.last_power_device_revision) = Some(pd_rev);
-        let active = self.read_rw(&self.active_profile).clone();
-        match self.apply_cpu_settings(&active) {
-            Ok(res) if res.fully_applied => {
-                *self.lock_mutex(&self.cpu_policy_applied_rev) = Some((pd_rev, effective_mode));
-            }
-            _ => {
-                *self.lock_mutex(&self.cpu_policy_applied_rev) = None;
+        if self.power_devices.revision() == committed_pd_rev {
+            *self.lock_mutex(&self.last_power_device_revision) = Some(committed_pd_rev);
+        }
+        if self.in_flight_profile_txs.load(Ordering::SeqCst) == 0 {
+            let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+            if self.in_flight_profile_txs.load(Ordering::SeqCst) == 0
+                && self.power_devices.revision() == committed_pd_rev
+            {
+                let active = self.read_rw(&self.active_profile).clone();
+                let locked_mode = self.current_decision().effective;
+                match self.apply_cpu_settings(&active) {
+                    Ok(res) if res.fully_applied => {
+                        if self.power_devices.revision() == committed_pd_rev {
+                            *self.lock_mutex(&self.cpu_policy_applied_rev) =
+                                Some((committed_pd_rev, locked_mode));
+                        }
+                    }
+                    _ => {
+                        *self.lock_mutex(&self.cpu_policy_applied_rev) = None;
+                    }
+                }
             }
         }
         self.emit_signal(DbusSignalEvent::PowerDeviceStatusChanged {

@@ -2271,7 +2271,9 @@ impl LiveUccdBackend {
             } else {
                 None
             };
-            if persist_state_updates.is_some() {
+            if persist_state_updates.is_some()
+                || (target_state_key.is_some() && matches!(temp_profile_op, TempProfileOp::Clear))
+            {
                 if let Some(applied_state) = target_state_key {
                     if decision.profile_state.as_str() == applied_state {
                         *self.lock_mutex(&self.last_applied_profile_state) =
@@ -2285,6 +2287,7 @@ impl LiveUccdBackend {
                 }
             }
             self.set_mode_reapply_pending(false);
+            drop(_tx_guard);
         }
         let _ = self.tick_fans_once();
         if emit_signal {
