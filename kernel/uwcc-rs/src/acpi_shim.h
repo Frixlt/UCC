@@ -35,6 +35,11 @@ struct uwcc_acpi_caps {
  */
 extern bool uwcc_rs_is_ready(void);
 extern void uwcc_rs_on_wmi_event(u32 code, u32 payload);
+extern u64 uwcc_rs_wmi_open_cursor(void);
+extern bool uwcc_rs_wmi_peek(u64 read_seq, struct uwcc_wmi_event *out_event,
+			     u64 *out_next_seq, u64 *out_skipped);
+extern bool uwcc_rs_wmi_has_data_at(u64 read_seq);
+extern bool uwcc_rs_wmi_has_data_or_shutdown_at(u64 read_seq);
 extern bool uwcc_rs_wmi_pop(struct uwcc_wmi_event *out_event);
 extern bool uwcc_rs_wmi_has_data(void);
 extern bool uwcc_rs_wmi_has_data_or_shutdown(void);

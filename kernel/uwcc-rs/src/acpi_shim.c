@@ -56,14 +56,6 @@
 #include "../include/uapi/uwcc.h"
 #include "acpi_shim.h"
 
-/* Per-fd WMI ring cursor entry points implemented in Rust (uwcc_rs.rs) */
-extern u64 uwcc_rs_wmi_open_cursor(void);
-extern bool uwcc_rs_wmi_peek(u64 read_seq, struct uwcc_wmi_event *out_event,
-			     u64 *out_next_seq, u64 *out_skipped);
-extern bool uwcc_rs_wmi_has_data_at(u64 read_seq);
-extern bool uwcc_rs_wmi_has_data_or_shutdown_at(u64 read_seq);
-void uwcc_wmi_warn_overflow(u64 dropped_total);
-
 /* ACPI hardware ID for Uniwill EC control interface */
 #define UWCC_ACPI_HID "INOU0000"
 
@@ -595,6 +587,7 @@ static struct wmi_driver uwcc_wmi_driver = {
  * -------------------------------------------------------------------------- */
 
 struct uwcc_file_ctx {
+	struct mutex read_lock;
 	spinlock_t lock;
 	u64 read_seq;
 };
@@ -610,6 +603,7 @@ static int uwcc_dev_open(struct inode *inode, struct file *filp)
 	if (!ctx)
 		return -ENOMEM;
 
+	mutex_init(&ctx->read_lock);
 	spin_lock_init(&ctx->lock);
 	ctx->read_seq = uwcc_rs_wmi_open_cursor();
 	filp->private_data = ctx;
@@ -619,10 +613,15 @@ static int uwcc_dev_open(struct inode *inode, struct file *filp)
 
 static int uwcc_dev_release(struct inode *inode, struct file *filp)
 {
+	struct uwcc_file_ctx *ctx = filp->private_data;
+
 	(void)inode;
 
-	kfree(filp->private_data);
-	filp->private_data = NULL;
+	if (ctx) {
+		mutex_destroy(&ctx->read_lock);
+		kfree(ctx);
+		filp->private_data = NULL;
+	}
 	return 0;
 }
 
@@ -761,18 +760,25 @@ static ssize_t uwcc_dev_read(struct file *filp, char __user *buf,
 		return -EINVAL;
 
 	for (;;) {
+		if (mutex_lock_interruptible(&ctx->read_lock))
+			return -ERESTARTSYS;
+
 		spin_lock(&ctx->lock);
 		cur_seq = ctx->read_seq;
 		spin_unlock(&ctx->lock);
 
 		if (uwcc_rs_wmi_peek(cur_seq, &ev, &next_seq, &skipped)) {
-			if (copy_to_user(buf, &ev, sizeof(ev)))
+			if (copy_to_user(buf, &ev, sizeof(ev))) {
+				mutex_unlock(&ctx->read_lock);
 				return -EFAULT;
+			}
 
 			spin_lock(&ctx->lock);
 			if (ctx->read_seq < next_seq)
 				ctx->read_seq = next_seq;
 			spin_unlock(&ctx->lock);
+
+			mutex_unlock(&ctx->read_lock);
 
 			if (skipped > 0)
 				pr_warn_ratelimited("uwcc_rs: WMI reader overrun, skipped %llu events\n",
@@ -780,6 +786,8 @@ static ssize_t uwcc_dev_read(struct file *filp, char __user *buf,
 
 			return (ssize_t)sizeof(ev);
 		}
+
+		mutex_unlock(&ctx->read_lock);
 
 		if (!uwcc_rs_is_ready())
 			return 0;
@@ -1286,12 +1294,6 @@ void uwcc_wmi_wake_readers(void)
 void uwcc_wmi_wake_all(void)
 {
 	wake_up_interruptible_all(&uwcc_wmi_wq);
-}
-
-void uwcc_wmi_warn_overflow(u64 dropped_total)
-{
-	pr_warn_ratelimited("uwcc_rs: WMI event ring buffer overflow (total overwritten: %llu)\n",
-			    (unsigned long long)dropped_total);
 }
 
 #endif /* __KERNEL__ */

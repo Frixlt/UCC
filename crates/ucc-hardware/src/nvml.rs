@@ -196,6 +196,19 @@ impl NvidiaPowerGuard {
             Err(_) => false,
         }
     }
+
+    /// Returns true only if at least one NVIDIA display/graphics device exists and ALL are awake.
+    fn are_all_dgpus_awake(&self) -> bool {
+        match self.find_nvidia_devices() {
+            Ok(devices) => {
+                !devices.is_empty()
+                    && devices
+                        .iter()
+                        .all(|d| self.get_runtime_status(d).is_awake())
+            }
+            Err(_) => false,
+        }
+    }
 }
 
 pub struct NvmlTelemetry {
@@ -847,14 +860,20 @@ impl NvmlWrapper {
             let device_count = Arc::new(AtomicU32::new(0));
 
             // Strict D3cold guard: do NOT invoke native nvmlInit during construction
-            // if the discrete GPU is suspended, avoiding waking the hardware.
-            if power_guard.is_dgpu_awake() {
+            // if all discrete GPUs are suspended, and only call nvmlDeviceGetCount when
+            // all discovered NVIDIA display devices are awake so no suspended sibling is woken.
+            let all_awake = power_guard.are_all_dgpus_awake();
+            if all_awake
+                || (fn_device_get_handle_by_pci_bus_id.is_some() && power_guard.is_dgpu_awake())
+            {
                 let ret = fn_init();
                 if ret == NVML_SUCCESS {
                     init_ok.store(true, Ordering::SeqCst);
-                    let mut count: c_uint = 0;
-                    if fn_device_get_count(&mut count) == NVML_SUCCESS && count > 0 {
-                        device_count.store(count, Ordering::SeqCst);
+                    if all_awake {
+                        let mut count: c_uint = 0;
+                        if fn_device_get_count(&mut count) == NVML_SUCCESS && count > 0 {
+                            device_count.store(count, Ordering::SeqCst);
+                        }
                     }
                 }
             }
@@ -920,12 +939,38 @@ impl NvmlWrapper {
         Ok(dev_path)
     }
 
+    fn check_index_only_single_device(&self, dev_path: &Path) -> Result<(), NvmlError> {
+        let devices = self.power_guard.find_nvidia_devices()?;
+        if devices.len() > 1 {
+            let any_suspended = devices
+                .iter()
+                .any(|d| !self.power_guard.get_runtime_status(d).is_awake());
+            return Err(if any_suspended {
+                NvmlError::GpuSuspended
+            } else {
+                NvmlError::NvmlCall(NVML_ERROR_NOT_SUPPORTED)
+            });
+        }
+        if devices.len() != 1 || devices[0] != dev_path {
+            return Err(NvmlError::NoGpuFound);
+        }
+        Ok(())
+    }
+
     fn ensure_active_and_initialized_for_path(&self, dev_path: &Path) -> Result<(), NvmlError> {
         if !self.power_guard.get_runtime_status(dev_path).is_awake() {
             return Err(NvmlError::GpuSuspended);
         }
 
-        if self.init_ok.load(Ordering::SeqCst) && self.device_count.load(Ordering::SeqCst) > 0 {
+        let is_bdf_capable = self.fn_device_get_handle_by_pci_bus_id.is_some();
+        if !is_bdf_capable {
+            self.check_index_only_single_device(dev_path)?;
+        }
+
+        if self.init_ok.load(Ordering::SeqCst)
+            && (self.device_count.load(Ordering::SeqCst) > 0
+                || (is_bdf_capable && !self.power_guard.are_all_dgpus_awake()))
+        {
             return Ok(());
         }
 
@@ -933,6 +978,9 @@ impl NvmlWrapper {
 
         if !self.power_guard.get_runtime_status(dev_path).is_awake() {
             return Err(NvmlError::GpuSuspended);
+        }
+        if !is_bdf_capable {
+            self.check_index_only_single_device(dev_path)?;
         }
 
         if !self.init_ok.load(Ordering::SeqCst) {
@@ -945,7 +993,7 @@ impl NvmlWrapper {
             }
         }
 
-        if self.device_count.load(Ordering::SeqCst) == 0 {
+        if self.device_count.load(Ordering::SeqCst) == 0 && self.power_guard.are_all_dgpus_awake() {
             unsafe {
                 let mut count: c_uint = 0;
                 let count_ret = (self.fn_device_get_count)(&mut count);
@@ -984,20 +1032,7 @@ impl NvmlWrapper {
             return Ok(handle);
         }
 
-        let devices = self.power_guard.find_nvidia_devices()?;
-        if devices.len() > 1 {
-            let any_suspended = devices
-                .iter()
-                .any(|d| !self.power_guard.get_runtime_status(d).is_awake());
-            return Err(if any_suspended {
-                NvmlError::GpuSuspended
-            } else {
-                NvmlError::NvmlCall(NVML_ERROR_NOT_SUPPORTED)
-            });
-        }
-        if devices.len() != 1 || devices[0] != dev_path {
-            return Err(NvmlError::NoGpuFound);
-        }
+        self.check_index_only_single_device(dev_path)?;
 
         let mut live_count: c_uint = 0;
         let count_ret = unsafe { (self.fn_device_get_count)(&mut live_count) };

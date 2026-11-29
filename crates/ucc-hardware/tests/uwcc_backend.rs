@@ -2730,3 +2730,105 @@ fn wmi_0x1a_fn_f2_dedup_fn_f4_webcam_both_states_and_osd_status_ignored() {
     }
     assert!(orphan_emitter.emitted_keys().is_empty());
 }
+
+#[test]
+fn regression_webcam_toctou_ramfan_gpu_zero_verify_tcc_sentinels_and_pl4_fallback() {
+    use ucc_hardware::uwcc::UsbWebcamController;
+    use ucc_hardware::{Sysfs, UWCC_FLAG_HAS_EC};
+
+    // 1. UsbWebcamController::set_enabled must abort with Unavailable if idVendor/idProduct
+    //    changed at the cached sysfs path between discover_webcams() and set_enabled() (TOCTOU).
+    let sysfs = Arc::new(MockSysfs::new());
+    sysfs.set_file("/sys/bus/usb/devices/1-6/authorized", "1");
+    sysfs.set_file("/sys/bus/usb/devices/1-6/idVendor", "04f2");
+    sysfs.set_file("/sys/bus/usb/devices/1-6/idProduct", "b751");
+    sysfs.set_file("/sys/bus/usb/devices/1-6:1.0/bInterfaceClass", "0e");
+    let cam = UsbWebcamController::new(Arc::clone(&sysfs) as _);
+    assert_eq!(cam.discover_webcams().unwrap().len(), 1);
+
+    // Simulate USB port reuse by an unrelated device before set_enabled().
+    sysfs.set_file("/sys/bus/usb/devices/1-6/idVendor", "1234");
+    sysfs.set_file("/sys/bus/usb/devices/1-6/idProduct", "5678");
+    assert!(matches!(
+        cam.set_enabled(false),
+        Err(PlatformError::Unavailable)
+    ));
+    assert_eq!(
+        sysfs
+            .read(std::path::Path::new("/sys/bus/usb/devices/1-6/authorized"))
+            .unwrap(),
+        "1",
+        "TOCTOU mismatch must never mutate authorized on a swapped USB device"
+    );
+
+    // 2. RamFanController::apply_curve must fail and disarm 0x07C6 BIT(2) if GPU table
+    //    EC[0x0F30..=0x0F31] reads back as zero.
+    struct ZeroGpuUpTransport(MockUwccTransport);
+    impl UwccTransport for ZeroGpuUpTransport {
+        fn is_available(&self) -> bool {
+            self.0.is_available()
+        }
+        fn get_info(&self) -> Result<UwccInfo, PlatformError> {
+            self.0.get_info()
+        }
+        fn ec_read(&self, addr: u16) -> Result<u8, PlatformError> {
+            if addr == ramfan_reg::GPU_UP_BASE || addr == ramfan_reg::GPU_UP_BASE + 1 {
+                return Ok(0);
+            }
+            self.0.ec_read(addr)
+        }
+        fn ec_write(&self, addr: u16, val: u8) -> Result<(), PlatformError> {
+            self.0.ec_write(addr, val)
+        }
+        fn smrw(&self, req: UwccSmrw) -> Result<UwccSmrw, PlatformError> {
+            self.0.smrw(req)
+        }
+        fn pwup(&self, enable: bool, level: u32) -> Result<(), PlatformError> {
+            self.0.pwup(enable, level)
+        }
+        fn poll_event(&self) -> Result<Option<UwccWmiEvent>, PlatformError> {
+            self.0.poll_event()
+        }
+    }
+    let gpu_zero_tx = Arc::new(ZeroGpuUpTransport(MockUwccTransport::chassis_0x1a_default()));
+    let ramfan = RamFanController::new(Arc::clone(&gpu_zero_tx) as _);
+    let curve = RamFanCurve::balanced_default();
+    assert!(matches!(
+        ramfan.apply_curve(&curve),
+        Err(PlatformError::InvalidArgument(_))
+    ));
+    assert_eq!(
+        gpu_zero_tx.0.get_reg(ramfan_reg::AP_OEM_6).unwrap_or(0)
+            & ramfan_flags::ENABLE_UNIVERSAL_FAN_CTRL,
+        0
+    );
+
+    // 3. read_tcc_offset must reject 0xFF and values > MAX_TCC_OFFSET_C (40) as Unavailable.
+    let tcc_tx = Arc::new(MockUwccTransport::chassis_0x1a_default());
+    let tcc_backend = UwccBackend::new(Arc::clone(&tcc_tx) as _, None, None);
+    tcc_tx.set_reg(uwcc_ec_reg::TCC_OFFSET_READ, 0xFF);
+    assert!(matches!(
+        tcc_backend.read_tcc_offset(),
+        Err(PlatformError::Unavailable)
+    ));
+    tcc_tx.set_reg(uwcc_ec_reg::TCC_OFFSET_READ, 0x80 | 41);
+    assert!(matches!(
+        tcc_backend.read_tcc_offset(),
+        Err(PlatformError::Unavailable)
+    ));
+    tcc_tx.set_reg(uwcc_ec_reg::TCC_OFFSET_READ, 0x80 | 25);
+    assert_eq!(tcc_backend.read_tcc_offset().unwrap(), 25);
+
+    // 4. pl4_doubled fallback without SMRW must lift pl4_max_w from 255W to 500W.
+    let no_smrw_tx = Arc::new(MockUwccTransport::chassis_0x1a_default());
+    no_smrw_tx.set_info(UwccInfo {
+        api_version: ucc_hardware::UWCC_API_VERSION,
+        project_id: 0x1A,
+        ec_version: 0x4D00,
+        flags: UWCC_FLAG_HAS_EC,
+    });
+    no_smrw_tx.set_reg(uwcc_ec_reg::CUSTOM_MODE_ENABLE, 0x80);
+    let no_smrw_backend = UwccBackend::new(Arc::clone(&no_smrw_tx) as _, None, None);
+    assert!(no_smrw_backend.is_pl4_doubled());
+    assert_eq!(no_smrw_backend.read_tdp_limits(2).unwrap(), (25, 500));
+}

@@ -521,6 +521,7 @@ pub struct UwccBackend {
     ramfan_supported: bool,
     manual_fan_targets: Mutex<[Option<u8>; 2]>,
     explicit_fan_boost: AtomicBool,
+    dynamic_boost_zero_latched: AtomicBool,
     smrw_limits: SmrwPowerLimits,
     capabilities: PlatformCapabilities,
 }
@@ -600,6 +601,7 @@ impl UwccBackend {
             ramfan_supported,
             manual_fan_targets: Mutex::new([None, None]),
             explicit_fan_boost: AtomicBool::new(false),
+            dynamic_boost_zero_latched: AtomicBool::new(false),
             smrw_limits,
             capabilities,
         }
@@ -767,6 +769,8 @@ impl UwccBackend {
                 return Err(err);
             }
         }
+        self.dynamic_boost_zero_latched
+            .store(raw == 0, Ordering::Release);
         Ok(())
     }
 
@@ -1182,10 +1186,13 @@ impl PlatformBackend for UwccBackend {
                     self.transport
                         .ec_write(uwcc_ec_reg::FAN_MANUAL_MODE, next)?;
                 }
-                let curve = RamFanCurve::from_points(
-                    &[RamFanPoint::new(1, 0), RamFanPoint::new(2, cpu_target)],
-                    &[RamFanPoint::new(1, 0), RamFanPoint::new(2, gpu_target)],
-                )?;
+                let cpu_off = [RamFanPoint::new(RAMFAN_MAX_TEMP_C, 100)];
+                let cpu_on = [RamFanPoint::new(1, 0), RamFanPoint::new(2, cpu_target)];
+                let gpu_off = [RamFanPoint::new(RAMFAN_MAX_TEMP_C, 100)];
+                let gpu_on = [RamFanPoint::new(1, 0), RamFanPoint::new(2, gpu_target)];
+                let cpu_points: &[RamFanPoint] = if cpu_target == 0 { &cpu_off } else { &cpu_on };
+                let gpu_points: &[RamFanPoint] = if gpu_target == 0 { &gpu_off } else { &gpu_on };
+                let curve = RamFanCurve::from_points(cpu_points, gpu_points)?;
                 self.ramfan.apply_curve(&curve)
             })();
 
@@ -1580,7 +1587,7 @@ impl PlatformBackend for UwccBackend {
                         return Ok(i32::from(raw));
                     }
                 }
-            } else if (ctrl & uwcc_ec_reg::CTGP_DB_GENERAL_ENABLE_BIT) != 0
+            } else if self.dynamic_boost_zero_latched.load(Ordering::Acquire)
                 && self
                     .transport
                     .ec_read(uwcc_ec_reg::DYNAMIC_BOOST_WATTS)
@@ -1853,6 +1860,10 @@ impl PlatformBackend for UwccBackend {
 
     fn set_fan_boost(&self, enabled: bool) -> Result<(), PlatformError> {
         self.require_ec()?;
+        let _targets_guard = self
+            .manual_fan_targets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         self.ramfan.set_fan_boost(enabled)?;
         self.explicit_fan_boost.store(enabled, Ordering::Release);
         Ok(())

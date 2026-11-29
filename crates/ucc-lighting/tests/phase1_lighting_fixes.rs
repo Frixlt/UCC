@@ -543,3 +543,76 @@ fn hidraw_linux_reads_usb_bcd_device_version_number() {
         );
     }
 }
+
+#[test]
+fn ite7000_a2_topology_probe_retries_transient_io_and_does_not_cache_fallback() {
+    struct FlakyA2HidTransport {
+        dev: HidDeviceInfo,
+        fail_remaining: AtomicUsize,
+        a2_attempts: AtomicUsize,
+        topology_code: u8,
+    }
+
+    impl HidDeviceTransport for FlakyA2HidTransport {
+        fn enumerate_devices(&self) -> Result<Vec<HidDeviceInfo>, LightingError> {
+            Ok(vec![self.dev.clone()])
+        }
+
+        fn send_feature_report(&self, _path: &str, report: &[u8]) -> Result<(), LightingError> {
+            if report.first() == Some(&0xA2) {
+                self.a2_attempts.fetch_add(1, Ordering::SeqCst);
+                let prev = self.fail_remaining.load(Ordering::SeqCst);
+                if prev > 0 {
+                    self.fail_remaining.fetch_sub(1, Ordering::SeqCst);
+                    return Err(LightingError::Io(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        "transient 0xA2 busy",
+                    )));
+                }
+            }
+            Ok(())
+        }
+
+        fn send_output_report(&self, _path: &str, _report: &[u8]) -> Result<(), LightingError> {
+            Ok(())
+        }
+
+        fn get_feature_report(&self, _path: &str, _len: usize) -> Result<Vec<u8>, LightingError> {
+            Ok(vec![0xA2, self.topology_code, 0, 0, 0, 0, 0, 0])
+        }
+    }
+
+    let dev = HidDeviceInfo {
+        vendor_id: ITE_VENDOR_ID,
+        product_id: ITE_LIGHTBAR_PRODUCT_ID_5ZONE,
+        path: "/dev/hidraw2".to_string(),
+    };
+
+    // 1. Single transient 0xA2 failure succeeds on immediate retry within detect_lightbar().
+    let flaky_once = Arc::new(FlakyA2HidTransport {
+        dev: dev.clone(),
+        fail_remaining: AtomicUsize::new(1),
+        a2_attempts: AtomicUsize::new(0),
+        topology_code: 6, // Hinge + Base (no Logo)
+    });
+    let t_retry = UniwillHidTransport::new(Arc::clone(&flaky_once) as _);
+    let caps = t_retry.detect_lightbar().unwrap().unwrap();
+    assert_eq!(caps.zones, 2);
+    assert_eq!(flaky_once.a2_attempts.load(Ordering::SeqCst), 2);
+    assert!(!t_retry.has_lid_logo().unwrap());
+
+    // 2. If both initial 0xA2 attempts fail, fallback topology (3 zones) is NOT cached so a
+    //    subsequent call re-probes 0xA2 and picks up the true hardware topology.
+    let flaky_twice = Arc::new(FlakyA2HidTransport {
+        dev,
+        fail_remaining: AtomicUsize::new(2),
+        a2_attempts: AtomicUsize::new(0),
+        topology_code: 6, // Hinge + Base (no Logo)
+    });
+    let t_recover = UniwillHidTransport::new(Arc::clone(&flaky_twice) as _);
+    let fallback_caps = t_recover.detect_lightbar().unwrap().unwrap();
+    assert_eq!(fallback_caps.zones, 3);
+    assert_eq!(flaky_twice.a2_attempts.load(Ordering::SeqCst), 2);
+    assert!(!t_recover.has_lid_logo().unwrap());
+    assert_eq!(flaky_twice.a2_attempts.load(Ordering::SeqCst), 3);
+}

@@ -683,6 +683,48 @@ pub fn is_device_supported(dmi: &DmiInfo) -> bool {
         || SUPPORTED_DEVICE_SKUS.contains(&dmi.product_name.as_str())
 }
 
+fn match_sku(sku: &str) -> Option<UniwillDeviceID> {
+    match sku {
+        "IBS1706" => Some(UniwillDeviceID::IBP17G6),
+        "IBP1XI08MK1" | "IBP1XI08MK2" | "IBP14I08MK2" | "IBP16I08MK2" | "OMNIA08IMK2" => {
+            Some(UniwillDeviceID::IBPG8)
+        }
+        "IBP14A10MK1 / IBP15A10MK1" | "IIBP14A10MK1 / IBP15A10MK1" => {
+            Some(UniwillDeviceID::IBPG10AMD)
+        }
+        "POLARIS1XA02" => Some(UniwillDeviceID::POLARIS1XA02),
+        "POLARIS1XI02" => Some(UniwillDeviceID::POLARIS1XI02),
+        "POLARIS1XA03" => Some(UniwillDeviceID::POLARIS1XA03),
+        "POLARIS1XI03" => Some(UniwillDeviceID::POLARIS1XI03),
+        "STELLARIS1XA03" => Some(UniwillDeviceID::STELLARIS1XA03),
+        "STEPOL1XA04" => Some(UniwillDeviceID::STEPOL1XA04),
+        "STELLARIS1XI03" => Some(UniwillDeviceID::STELLARIS1XI03),
+        "STELLARIS1XI04" => Some(UniwillDeviceID::STELLARIS1XI04),
+        "PULSE1502" => Some(UniwillDeviceID::PULSE1502),
+        "PULSE1403" => Some(UniwillDeviceID::PULSE1403),
+        "PULSE1404" => Some(UniwillDeviceID::PULSE1404),
+        "STELLARIS1XI05" => Some(UniwillDeviceID::STELLARIS1XI05),
+        "POLARIS1XA05" => Some(UniwillDeviceID::POLARIS1XA05),
+        "STELLARIS1XA05" => Some(UniwillDeviceID::STELLARIS1XA05),
+        "STELLARIS16I06" => Some(UniwillDeviceID::STELLARIS16I06),
+        "STELLARIS17I06" => Some(UniwillDeviceID::STELLARIS17I06),
+        "STELLSL15A06" => Some(UniwillDeviceID::STELLSL15A06),
+        "STELLSL15I06" => Some(UniwillDeviceID::STELLSL15I06),
+        "AURA14GEN3" => Some(UniwillDeviceID::AURA14G3),
+        "AURA15GEN3" => Some(UniwillDeviceID::AURA15G3),
+        "STELLARIS16A07" => Some(UniwillDeviceID::STELLARIS16A07),
+        "STELLARIS16I07" => Some(UniwillDeviceID::STELLARIS16I07),
+        "XNE16A25" => Some(UniwillDeviceID::XNE16A25),
+        "XNE16E25" => Some(UniwillDeviceID::XNE16E25),
+        "GEMINI17I04" | "GEMINIGEN4I" => Some(UniwillDeviceID::GEMINI17I04),
+        "IBM15A10" => Some(UniwillDeviceID::IBM15A10),
+        "SIRIUS1601" => Some(UniwillDeviceID::SIRIUS1601),
+        "SIRIUS1602" => Some(UniwillDeviceID::SIRIUS1602),
+        "X6FR559Y" => Some(UniwillDeviceID::PCS_X6FR559Y),
+        _ => None,
+    }
+}
+
 /// Identifies the specific Uniwill device ID from DMI and hardware descriptors.
 pub fn identify_device(
     dmi: &DmiInfo,
@@ -703,49 +745,13 @@ pub fn identify_device(
     }
 
     // 2. SKU matching table
-    match dmi.product_sku.as_str() {
-        "IBS1706" => return Some(UniwillDeviceID::IBP17G6),
-        "IBP1XI08MK1" | "IBP1XI08MK2" | "IBP14I08MK2" | "IBP16I08MK2" | "OMNIA08IMK2" => {
-            return Some(UniwillDeviceID::IBPG8);
-        }
-        "IBP14A10MK1 / IBP15A10MK1" | "IIBP14A10MK1 / IBP15A10MK1" => {
-            return Some(UniwillDeviceID::IBPG10AMD);
-        }
-        "POLARIS1XA02" => return Some(UniwillDeviceID::POLARIS1XA02),
-        "POLARIS1XI02" => return Some(UniwillDeviceID::POLARIS1XI02),
-        "POLARIS1XA03" => return Some(UniwillDeviceID::POLARIS1XA03),
-        "POLARIS1XI03" => return Some(UniwillDeviceID::POLARIS1XI03),
-        "STELLARIS1XA03" => return Some(UniwillDeviceID::STELLARIS1XA03),
-        "STEPOL1XA04" => return Some(UniwillDeviceID::STEPOL1XA04),
-        "STELLARIS1XI03" => return Some(UniwillDeviceID::STELLARIS1XI03),
-        "STELLARIS1XI04" => return Some(UniwillDeviceID::STELLARIS1XI04),
-        "PULSE1502" => return Some(UniwillDeviceID::PULSE1502),
-        "PULSE1403" => return Some(UniwillDeviceID::PULSE1403),
-        "PULSE1404" => return Some(UniwillDeviceID::PULSE1404),
-        "STELLARIS1XI05" => return Some(UniwillDeviceID::STELLARIS1XI05),
-        "POLARIS1XA05" => return Some(UniwillDeviceID::POLARIS1XA05),
-        "STELLARIS1XA05" => return Some(UniwillDeviceID::STELLARIS1XA05),
-        "STELLARIS16I06" => return Some(UniwillDeviceID::STELLARIS16I06),
-        "STELLARIS17I06" => return Some(UniwillDeviceID::STELLARIS17I06),
-        "STELLSL15A06" => return Some(UniwillDeviceID::STELLSL15A06),
-        "STELLSL15I06" => return Some(UniwillDeviceID::STELLSL15I06),
-        "AURA14GEN3" => return Some(UniwillDeviceID::AURA14G3),
-        "AURA15GEN3" => return Some(UniwillDeviceID::AURA15G3),
-        "STELLARIS16A07" => return Some(UniwillDeviceID::STELLARIS16A07),
-        "STELLARIS16I07" => return Some(UniwillDeviceID::STELLARIS16I07),
-        "XNE16A25" => return Some(UniwillDeviceID::XNE16A25),
-        "XNE16E25" => return Some(UniwillDeviceID::XNE16E25),
-        "GEMINI17I04" | "GEMINIGEN4I" => return Some(UniwillDeviceID::GEMINI17I04),
-        "IBM15A10" => return Some(UniwillDeviceID::IBM15A10),
-        "SIRIUS1601" => return Some(UniwillDeviceID::SIRIUS1601),
-        "SIRIUS1602" => return Some(UniwillDeviceID::SIRIUS1602),
-        "X6FR559Y" => return Some(UniwillDeviceID::PCS_X6FR559Y),
-        _ => {}
+    if let Some(id) = match_sku(&dmi.product_sku) {
+        return Some(id);
     }
 
     // 3. Product name matching table
-    if dmi.product_name == "X6FR559Y" {
-        return Some(UniwillDeviceID::PCS_X6FR559Y);
+    if let Some(id) = match_sku(&dmi.product_name) {
+        return Some(id);
     }
 
     // 4. UWID (Uniwill WMI interface) model ID check via ioctl

@@ -455,3 +455,100 @@ fn keyboard_apply_states_json_and_profile_json_validation() {
         }
     );
 }
+
+#[test]
+fn lightbar_low_nonzero_brightness_floors_to_one_and_keyboard_clamps_current_states() {
+    // 1. LightbarController: non-zero brightness_val (1 out of 255) with max_brightness=50
+    //    must clamp to >= 1 instead of rounding down to 0 and extinguishing the bar.
+    let lb_mock = Arc::new(MockLightingTransport::new());
+    lb_mock.set_lightbar_caps(Some(LightbarCapabilities {
+        zones: 4,
+        max_brightness: 50,
+    }));
+    let mut lb = LightbarController::new(Arc::clone(&lb_mock) as _);
+    lb.configure(&json!({
+        "managed": true,
+        "welcome_anim": false,
+        "power_settings": {
+            "ac": {
+                "enabled": true,
+                "brightness_val": 1,
+                "anim": "none",
+                "color_mode": [255, 255, 255]
+            }
+        }
+    }))
+    .expect("configure dim lightbar");
+    assert!(lb.trigger(true));
+    assert!(
+        lb_mock
+            .ops()
+            .contains(&LightingOp::WriteLightbarBrightness(1)),
+        "Non-zero lightbar brightness must floor to 1, got ops: {:?}",
+        lb_mock.ops()
+    );
+
+    lb_mock.clear_ops();
+    lb.configure(&json!({
+        "managed": true,
+        "welcome_anim": false,
+        "power_settings": {
+            "ac": {
+                "enabled": true,
+                "brightness_val": 0,
+                "anim": "none",
+                "color_mode": [255, 255, 255]
+            }
+        }
+    }))
+    .expect("configure zero lightbar");
+    assert!(lb.trigger(true));
+    assert!(
+        lb_mock
+            .ops()
+            .contains(&LightingOp::WriteLightbarBrightness(0)),
+        "Explicit zero brightness must still write 0"
+    );
+
+    // 2. KeyboardBacklightController::apply_states must store brightness clamped to max_brightness
+    //    in current_states for both full and partial zone slices.
+    let kbd_mock = Arc::new(MockLightingTransport::new());
+    kbd_mock.set_keyboard_caps(Some(KeyboardCapabilities {
+        zones: 2,
+        max_brightness: 50,
+        max_red: 255,
+        max_green: 255,
+        max_blue: 255,
+        led_ids: vec![0, 1],
+    }));
+    let mut kbd = KeyboardBacklightController::new(Arc::clone(&kbd_mock) as _);
+    kbd.init().expect("init keyboard");
+
+    kbd.apply_states(&[
+        KeyboardBacklightState {
+            brightness: 200,
+            red: 10,
+            green: 20,
+            blue: 30,
+        },
+        KeyboardBacklightState {
+            brightness: 180,
+            red: 40,
+            green: 50,
+            blue: 60,
+        },
+    ])
+    .expect("apply full unclamped states");
+    assert_eq!(kbd.current_states()[0].brightness, 50);
+    assert_eq!(kbd.current_states()[1].brightness, 50);
+
+    kbd.apply_states(&[KeyboardBacklightState {
+        brightness: 120,
+        red: 1,
+        green: 2,
+        blue: 3,
+    }])
+    .expect("apply partial unclamped state");
+    assert_eq!(kbd.current_states()[0].brightness, 50);
+    assert_eq!(kbd.current_states()[1].brightness, 50);
+}

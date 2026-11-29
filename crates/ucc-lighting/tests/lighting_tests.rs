@@ -481,3 +481,65 @@ fn lightbar_settings_normalize_json_invalid_types_and_roundtrip() {
     assert_eq!(parsed, reparsed);
     assert_eq!(roundtripped_json, valid_input);
 }
+
+#[test]
+fn sysfs_led_transport_write_lightbar_zones_preserves_untouched_and_commits_brightness() {
+    use ucc_hardware::MockSysfs;
+
+    let sysfs = Arc::new(MockSysfs::new());
+    let lb_dir = Path::new("/sys/class/leds/rgb:lightbar");
+    sysfs.set_file(
+        lb_dir.join("max_brightness"),
+        "255
+",
+    );
+    sysfs.set_file(
+        lb_dir.join("brightness"),
+        "120
+",
+    );
+    sysfs.set_file(
+        lb_dir.join("multi_intensity"),
+        "0 0 0 0 0 0 0 0 0
+",
+    );
+
+    let transport = SysfsLedTransport::new(Arc::clone(&sysfs) as _, Path::new("/"));
+    let caps = transport.detect_lightbar().unwrap().unwrap();
+    assert_eq!(caps.zones, 3);
+
+    // write_lightbar_color must flush brightness after multi_intensity for led-class-multicolor.
+    sysfs.clear_journal();
+    transport
+        .write_lightbar_color(RgbColor::new(12, 34, 56))
+        .unwrap();
+    let color_writes = sysfs.journal();
+    assert_eq!(color_writes.len(), 2);
+    assert_eq!(color_writes[0].path, lb_dir.join("multi_intensity"));
+    assert_eq!(color_writes[0].content, "12 34 56 12 34 56 12 34 56");
+    assert_eq!(color_writes[1].path, lb_dir.join("brightness"));
+    assert_eq!(color_writes[1].content, "120");
+
+    // Partial write_lightbar_zones (2 of 3 zones) preserves zone 2 and flushes cached brightness.
+    transport.write_lightbar_brightness(180).unwrap();
+    sysfs.clear_journal();
+    transport
+        .write_lightbar_zones(&[RgbColor::new(1, 2, 3), RgbColor::new(4, 5, 6)])
+        .unwrap();
+    let zone_writes = sysfs.journal();
+    assert_eq!(zone_writes.len(), 2);
+    assert_eq!(zone_writes[0].path, lb_dir.join("multi_intensity"));
+    assert_eq!(zone_writes[0].content, "1 2 3 4 5 6 12 34 56");
+    assert_eq!(zone_writes[1].path, lb_dir.join("brightness"));
+    assert_eq!(zone_writes[1].content, "180");
+
+    // Empty and over-count zone slices must be rejected.
+    assert!(matches!(
+        transport.write_lightbar_zones(&[]),
+        Err(LightingError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        transport.write_lightbar_zones(&[RgbColor::WHITE; 4]),
+        Err(LightingError::InvalidConfig(_))
+    ));
+}

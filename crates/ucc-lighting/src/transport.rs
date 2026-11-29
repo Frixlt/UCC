@@ -258,6 +258,7 @@ impl LightingTransport for SysfsLedTransport {
                 cache.kbd_led_paths = paths;
                 cache.kbd_buffer_input = None;
                 cache.kbd_is_rgb = false;
+                cache.last_kbd_brightness = None;
                 return Ok(Some(caps));
             }
         }
@@ -285,6 +286,7 @@ impl LightingTransport for SysfsLedTransport {
             cache.kbd_led_paths = paths;
             cache.kbd_buffer_input = has_buf.then_some(buffer_path);
             cache.kbd_is_rgb = true;
+            cache.last_kbd_brightness = None;
             return Ok(Some(caps));
         }
 
@@ -310,6 +312,7 @@ impl LightingTransport for SysfsLedTransport {
             cache.kbd_led_paths.clear();
             cache.kbd_buffer_input = None;
             cache.kbd_is_rgb = false;
+            cache.last_kbd_brightness = None;
             return Ok(None);
         }
 
@@ -331,6 +334,7 @@ impl LightingTransport for SysfsLedTransport {
         cache.kbd_led_paths = zone_paths;
         cache.kbd_buffer_input = has_buf.then_some(buffer_path);
         cache.kbd_is_rgb = true;
+        cache.last_kbd_brightness = None;
         Ok(Some(caps))
     }
 

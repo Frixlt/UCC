@@ -915,6 +915,10 @@ async fn p1_fan_worker_drop_synchronously_restores_fans_auto() {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    assert!(
+        worker.latest_snapshot().is_some(),
+        "fan worker must complete at least one tick before drop"
+    );
     backend.clear_journal();
 
     // Drop without calling shutdown().await -> Drop must synchronously call set_fans_auto().

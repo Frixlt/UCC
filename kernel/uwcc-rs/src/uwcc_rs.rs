@@ -133,7 +133,6 @@ extern "C" {
     fn uwcc_ktime_get_ns() -> u64;
     fn uwcc_wmi_wake_readers();
     fn uwcc_wmi_wake_all();
-    fn uwcc_wmi_warn_overflow(dropped_total: u64);
 }
 
 // ---------------------------------------------------------------------------
@@ -224,23 +223,13 @@ pub extern "C" fn uwcc_rs_on_wmi_event(code: u32, payload: u32) {
         payload,
     };
 
-    let (pushed, dropped_total) = with_state(|s| {
+    let pushed = with_state(|s| {
         if !s.ready {
-            return (false, None);
+            return false;
         }
-        let no_drop = s.ring.push(event);
-        let dropped = if no_drop {
-            None
-        } else {
-            Some(s.ring.dropped_count())
-        };
-        (true, dropped)
+        let _ = s.ring.push(event);
+        true
     });
-
-    if let Some(total) = dropped_total {
-        // SAFETY: Rate-limited kernel warning helper in acpi_shim.c, called outside spinlock.
-        unsafe { uwcc_wmi_warn_overflow(total) };
-    }
 
     if pushed {
         // SAFETY: Wakes sleepers on the static waitqueue in acpi_shim.c.

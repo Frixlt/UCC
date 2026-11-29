@@ -79,7 +79,7 @@
 ## 3. Полный регистровый аудит allowlist `kernel/uwcc-rs/src/validation.rs`
 
 Актуальный `is_valid_ec_write_addr()` в `kernel/uwcc-rs/src/validation.rs` (L83–119) разрешает запись в:
-`0x0706`, `0x0708..=0x0709`, `0x0726..=0x0727`, `0x0741`, `0x0743..=0x0746`, `0x0748..=0x074B`, `0x074E`, `0x0751..=0x0752`, `0x0767`, `0x0769..=0x076B`, `0x0783..=0x0787`, `0x078C`, `0x07A6`, `0x07AB`, `0x07B9`, `0x07C5..=0x07C7`, `0x07CC`, `0x07D0`, `0x07E2..=0x07E5`, `0x0F00..=0x0F5F`, `0x1804`, `0x1809` (опасные `0x0753`, `0x0762`, `0x07A4`, `0x07A5` удалены; ядерные RMW-маски `ec_write_mask()`/`ec_write_clear_mask()` применяются к `0x0726`, `0x0727`, `0x074E`, `0x07B9`, `0x07C5`, `0x07C6`).
+`0x0706`, `0x0708..=0x0709`, `0x0726..=0x0727`, `0x0741`, `0x0743..=0x0746`, `0x0748..=0x074B`, `0x074E`, `0x0751..=0x0752`, `0x0767`, `0x0769..=0x076B`, `0x0783..=0x0787`, `0x078C`, `0x07A6`, `0x07AB`, `0x07B9`, `0x07C5..=0x07C7`, `0x07CC`, `0x07D0`, `0x07E2..=0x07E5`, `0x0F00..=0x0F5F`, `0x1804`, `0x1809` (опасные `0x0753`, `0x0762`, `0x07A4`, `0x07A5` удалены; ядерные RMW-маски `ec_write_mask()`/`ec_write_clear_mask()` применяются ко всем 12 регистрам категории B: `0x0726`, `0x0727`, `0x0741`, `0x0743`, `0x074E`, `0x07A6`, `0x07AB`, `0x07B9`, `0x07C5`, `0x07C6`, `0x07C7`, `0x07CC`).
 
 Ниже представлен аудит всех регистров по 5 категориям безопасности с сопоставлением против `uniwill-acpi.c` (`uniwill_writeable_reg`), `MechControl-RE` (`WriteGuard`) и `open-uniwill-cc` (`Registers.ru.md`).
 
@@ -116,8 +116,8 @@
 | `0x074E` | `EC_ADDR_BIOS_OEM`: **`BIT(4)` — реальный `FN_LOCK_STATUS`!** (volatile). | **Разрешён** (маска `0x10`, `validation.rs:93, 141`) | **Исправлено** — ядерный RMW по `BIT(4)` | [uniwill-acpi.c](https://raw.githubusercontent.com/torvalds/linux/master/drivers/platform/x86/uniwill/uniwill-acpi.c), [Registers.ru.md](https://github.com/aspidovss/open-uniwill-cc/blob/main/docs/EC/Registers.ru.md) |
 | `0x0751` | `FAN_MODE`: `BIT(4)` `TBME`, `BIT(5)` `HIGH`, `BIT(6)` `FAN_BOOST`, `BIT(7)` `UFME`. | Разрешён | Оставить, RMW при переключении `FAN_BOOST` | [uniwill-acpi.c](https://raw.githubusercontent.com/torvalds/linux/master/drivers/platform/x86/uniwill/uniwill-acpi.c), [Registers.ru.md](https://github.com/aspidovss/open-uniwill-cc/blob/main/docs/EC/Registers.ru.md) |
 | `0x0782` | `EC_ADDR_BIOS_OEM_2`: `BIT(6)` `ENABLE_CHINA_MODE` (остальные биты — конфигурация BIOS). | **Запрещён** (отвергнут в тесте L407) | Опционально добавить для `uniwill-acpi.c`-совместимости, строго RMW | [uniwill-acpi.c](https://raw.githubusercontent.com/torvalds/linux/master/drivers/platform/x86/uniwill/uniwill-acpi.c) |
-| `0x07A6` | `EC_ADDR_OEM_4`: `bits 4..5` (маска `0x38` с `BIT(3)`) режим батареи (`0x08`/`0x18`/`0x28`), `BIT(6)` `TOUCHPAD_TOGGLE_OFF`, `BIT(1)` `OVERBOOST_DYN_TEMP_OFF`. | Разрешён | Оставить, строго RMW | [uniwill-acpi.c](https://raw.githubusercontent.com/torvalds/linux/master/drivers/platform/x86/uniwill/uniwill-acpi.c), [Registers.ru.md](https://github.com/aspidovss/open-uniwill-cc/blob/main/docs/EC/Registers.ru.md) |
-| `0x07AB` | Яркость/флаг логотипа (`BIT(0)` logo exists, `bits 5..7` яркость `0x20`/`0x40`/`0x80`). | Разрешён | Оставить, строго RMW с сохранением `0x1F \| 0x01` | [Registers.ru.md](https://github.com/aspidovss/open-uniwill-cc/blob/main/docs/EC/Registers.ru.md) |
+| `0x07A6` | `EC_ADDR_OEM_4`: `bits 4..5` (маска `0x30`, сохраняя `BIT(3)`) режим батареи (`0x00`/`0x10`/`0x20`), `BIT(6)` `TOUCHPAD_TOGGLE_OFF`, `BIT(1)` `OVERBOOST_DYN_TEMP_OFF`. | Разрешён (маска `0x70`, `validation.rs:140`) | Оставить, строго RMW | [uniwill-acpi.c](https://raw.githubusercontent.com/torvalds/linux/master/drivers/platform/x86/uniwill/uniwill-acpi.c), [Registers.ru.md](https://github.com/aspidovss/open-uniwill-cc/blob/main/docs/EC/Registers.ru.md) |
+| `0x07AB` | Яркость/флаг логотипа (`BIT(0)` logo exists, `bits 5..7` яркость `0x00`/`0x20`/`0x40`/`0x60`/`0x80`, с `BIT(0)`: `0x01`/`0x21`/`0x41`/`0x61`/`0x81`). | Разрешён (маска `0xE1`, `validation.rs:142`) | Оставить, строго RMW с сохранением `BIT(4..1)` | [Registers.ru.md](https://github.com/aspidovss/open-uniwill-cc/blob/main/docs/EC/Registers.ru.md) |
 | `0x07B9` | `EC_ADDR_CHARGE_CTRL`: `bits 0..6` порог заряда (`0x7F`, `0` = 100 %). **`BIT(7)` (`CHARGE_CTRL_REACHED`) ставится EC и НЕ должен записываться обратно!** | Разрешён | Оставить; писать `(end & 0x7F)`, сбрасывая `BIT(7)` | [uniwill-acpi.c](https://raw.githubusercontent.com/torvalds/linux/master/drivers/platform/x86/uniwill/uniwill-acpi.c), [Registers.ru.md](https://github.com/aspidovss/open-uniwill-cc/blob/main/docs/EC/Registers.ru.md) |
 | `0x07C5` | `BIT(7)` `SPLIT_TABLES`, `BIT(6)` Whisper Mode off (EC сам сбрасывает), `BIT(5)` флаг логотипа. **НИКОГДА не ставить `BIT(4)` (отключает аварийную защиту вентиляторов)!** | Разрешён | Оставить, строго RMW; запретить установку `BIT(4)` | [Registers.ru.md](https://github.com/aspidovss/open-uniwill-cc/blob/main/docs/EC/Registers.ru.md), [ec.cpp](https://github.com/Liddo-kun/MechControl-RE/blob/main/src/ec.cpp) |
 | `0x07C6` | `EC_ADDR_AP_OEM_6`: `BIT(2)` `ENABLE_UNIVERSAL_FAN_CTRL`. **Критически RMW по маске `0x04`** (на EC 77.0 `BIT(6)` — кнопка питания; `BIT(3)`/`BIT(4)` — статус ERM батареи). | Разрешён | Оставить, **только RMW по `0x04`** | [architecture.md](https://github.com/Liddo-kun/MechControl-RE/blob/main/docs/architecture.md), [uniwill-acpi.c](https://raw.githubusercontent.com/torvalds/linux/master/drivers/platform/x86/uniwill/uniwill-acpi.c) |
@@ -164,16 +164,15 @@ EC автоматически сбрасывает или перезаписыв
    * **Исправлено:** `ramfan.rs` переписан на реальную 96-байтовую карту `0x0F00..=0x0F5F`, протокол `0x07C6 BIT(2)` / `0x07C5 BIT(7)` и `0x0751 BIT(6)` (RMW).
    * **Остаётся (P1/P2):** в `encode_fan_table()` (`ramfan.rs:173-204`) `duty[1..active]` берётся из `points[1..active]` (теряется `points[0].duty_percent` и сдвигается соответствие `UpT`/`Duty`); `encode_active_duty(0)` зажимает `0 %` к `2` (`1 %`); нет handshake `0x0F5D..=0x0F5F`.
 
-2. **[Исправлено — с оговоркой по RMW-маскам] Allowlist `kernel/uwcc-rs/src/validation.rs` (L83–161)**
-   * **Исправлено:** удалены `0x0753`, `0x0762`, `0x07A4`, `0x07A5`; добавлены `0x0746`, `0x074E`, `0x0787`, `0x07D0`, `0x07E2..=0x07E5`; добавлены ядерные RMW-маски для `0x0726`, `0x0727`, `0x074E`, `0x07B9`, `0x07C5`, `0x07C6`.
-   * **Остаётся (P1):** добавить ядерные RMW-маски в `ec_write_mask()` (`validation.rs:127-145`) для остальных регистров категории B (`0x0741`, `0x0743`, `0x07A6`, `0x07AB`, `0x07C7`, `0x07CC`) и гейт для `0x0752` на `0x1A`.
+2. **[Исправлено] Allowlist и ядерные RMW-маски `kernel/uwcc-rs/src/validation.rs` (L83–165)**
+   * **Исправлено:** удалены `0x0753`, `0x0762`, `0x07A4`, `0x07A5`; добавлены `0x0746`, `0x074E`, `0x0787`, `0x07D0`, `0x07E2..=0x07E5`; реализованы все 12 ядерных RMW-масок в `ec_write_mask()` (`0x0726`, `0x0727`, `0x0741`, `0x0743`, `0x074E`, `0x07A6`, `0x07AB`, `0x07B9`, `0x07C5`, `0x07C6`, `0x07C7`, `0x07CC`).
+   * **Остаётся (P2):** ядерный гейт для `0x0752` по `project_id != 0x1A` (в userspace `mod.rs:1438` уже заблокировано).
 
-3. **[Исправлено — с оговоркой по fallback] Кодировка `PL4` (`0x0727 BIT(7)`) в `crates/ucc-hardware/src/uwcc/mod.rs` (L364, L535–538, L955–984, L1289–1338)**
-   * **Исправлено:** `pl4_doubled` читается из `0x0727 BIT(7)` при старте и масштабирует `read_tdp(2)`, `set_tdp(2)`, `SMRW[2]` и `0x07A9`.
-   * **Остаётся (P2):** `chassis_0x1a_default()` (`mod.rs:364`) по-прежнему ограничивает `pl4_max_w = 255` при fallback без `SMRW`.
+3. **[Исправлено] Кодировка `PL4` (`0x0727 BIT(7)`) в `crates/ucc-hardware/src/uwcc/mod.rs` (L535–538, L996–1003, L1289–1338)**
+   * **Исправлено:** `pl4_doubled` читается из `0x0727 BIT(7)` при старте и масштабирует `read_tdp(2)`, `set_tdp(2)`, `SMRW[2]`, `0x07A9` и `fallback_default` (`pl4_max_w = 500` при отсутствии `SMRW`).
 
-4. **[Остаётся — P0 Windows] Неверная карта EC-регистров в `crates/ucc-hardware/src/windows_wmi.rs` (L36–54, L469–585, L634–770)**
-   * **Проблема:** `LIGHTBAR_POWER = 0x0780` (`ecBypass`), `FAN_BOOST = 0x0753` (VRM limit), `PL1/PL2/PL4 = 0x0740..=0x0742` (без `pl4_doubled`), `CTGP/DB = 0x0748..=0x0749`, `FN_LOCK = 0x0760`, `CHARGE_START = 0x07B8`.
+4. **[Исправлено] Карта EC-регистров и RMW-маски в `crates/ucc-hardware/src/windows_wmi.rs` (L38–55, L469–620, L667–720)**
+   * **Исправлено:** синхронизированы адреса и RMW-маски (`FAN_BOOST`/`FAN_MANUAL_MODE = 0x0751` `BIT(6)`/`BIT(7)`, `PL1..PL4 = 0x0783..=0x0785`, `CTGP/DB = 0x0744`/`0x0746` + защёлка `0x0743`/`0x0745`, `FN_LOCK = 0x074E BIT(4)`, `LIGHTBAR_POWER = 0x0748 BIT(0)` + инвертированный `BIT(2)`, `CHARGE_START/END = 0x07D0`/`0x07B9` с `& 0x7F` и безопасным порядком записи).
 
 ### P1 — Высокие
 

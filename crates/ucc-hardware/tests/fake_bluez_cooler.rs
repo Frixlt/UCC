@@ -374,6 +374,27 @@ async fn production_bluez_client_discovers_connects_and_drives_cooler_controller
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].model, ucc_hardware::LctDeviceModel::Lct22002);
 
+    // Pinned MAC address must NEVER fall back to a matching generic model name on mismatch
+    let mismatched_mac = ucc_hardware::SavedCoolerIdentity {
+        address: Some("11:22:33:44:55:66".into()),
+        name: Some("CoolingSystem LCT22002".into()),
+    };
+    assert_eq!(
+        ucc_hardware::select_cooler(&found, Some(&mismatched_mac)),
+        None,
+        "Pinned MAC mismatch must return None instead of falling back to model name"
+    );
+
+    // Hyphenated / lowercase MAC normalization still matches the pinned cooler
+    let normalized_mac = ucc_hardware::SavedCoolerIdentity {
+        address: Some(found[0].address.replace(':', "-").to_ascii_lowercase()),
+        name: None,
+    };
+    assert_eq!(
+        ucc_hardware::select_cooler(&found, Some(&normalized_mac)),
+        Some(&found[0])
+    );
+
     // Match by unique name when no pinned MAC address is saved
     let saved = ucc_hardware::SavedCoolerIdentity {
         address: None,

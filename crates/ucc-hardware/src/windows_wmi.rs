@@ -35,6 +35,7 @@ pub const MAX_CHARGE_THRESHOLD_PERCENT: u8 = 100;
 /// Uniwill EC register addresses exposed through ACPI `INOU0000` / `AcpiTest_MULong`.
 pub mod ec_reg {
     pub const FAN_MANUAL_MODE: u16 = 0x0751;
+    pub const FAN_MANUAL_MODE_BIT: u8 = 1 << 7;
     pub const CPU_FAN_DUTY: u16 = 0x1804;
     pub const GPU_FAN_DUTY: u16 = 0x1809;
     pub const CPU_TEMP_C: u16 = 0x043E;
@@ -45,13 +46,22 @@ pub mod ec_reg {
     pub const PL1_WATTS: u16 = 0x0783;
     pub const PL2_WATTS: u16 = 0x0784;
     pub const PL4_WATTS: u16 = 0x0785;
+    pub const CTGP_DB_CTRL: u16 = 0x0743;
+    pub const CTGP_DB_GENERAL_ENABLE_BIT: u8 = 1 << 0;
+    pub const CTGP_DB_DB_ENABLE_BIT: u8 = 1 << 1;
+    pub const CTGP_DB_CTGP_ENABLE_BIT: u8 = 1 << 2;
     pub const CTGP_OFFSET_WATTS: u16 = 0x0744;
+    pub const DB_TPP_TARGET: u16 = 0x0745;
     pub const DYNAMIC_BOOST_WATTS: u16 = 0x0746;
     pub const FN_LOCK: u16 = 0x074E;
+    pub const FN_LOCK_BIT: u8 = 1 << 4;
     pub const WEBCAM_SWITCH: u16 = 0x0761;
     pub const LIGHTBAR_POWER: u16 = 0x0748;
+    pub const LIGHTBAR_APP_EXISTS_BIT: u8 = 1 << 0;
+    pub const LIGHTBAR_S0_OFF_BIT: u8 = 1 << 2;
     pub const CHARGE_START_THRESHOLD: u16 = 0x07D0;
     pub const CHARGE_END_THRESHOLD: u16 = 0x07B9;
+    pub const CHARGE_END_MASK: u8 = 0x7F;
 }
 
 /// Windows driver signing / deployment requirement for each Uniwill WMI feature (`ADR-06`).
@@ -454,6 +464,24 @@ impl WindowsWmiEcBackend {
         }
     }
 
+    fn rmw_ec_bits(&self, addr: u16, set_mask: u8, clear_mask: u8) -> Result<u8, PlatformError> {
+        let prev = self.transport.read_ec_byte(addr)?;
+        let next = (prev | set_mask) & !clear_mask;
+        if next != prev {
+            self.transport.write_ec_byte(addr, next)?;
+        }
+        Ok(prev)
+    }
+
+    fn decode_charge_end(raw: u8) -> u8 {
+        let masked = raw & ec_reg::CHARGE_END_MASK;
+        if masked == 0 {
+            MAX_CHARGE_THRESHOLD_PERCENT
+        } else {
+            masked
+        }
+    }
+
     /// Checks whether `feature` is supported on the driverless `wmiacpi.sys` path.
     ///
     /// Returns [`PlatformError::Unsupported`] for features requiring a signed EV/WHQL KMDF driver.
@@ -471,14 +499,15 @@ impl WindowsWmiEcBackend {
         let start = self
             .transport
             .read_ec_byte(ec_reg::CHARGE_START_THRESHOLD)?;
-        let end = self.transport.read_ec_byte(ec_reg::CHARGE_END_THRESHOLD)?;
-        Ok((start, end))
+        let raw_end = self.transport.read_ec_byte(ec_reg::CHARGE_END_THRESHOLD)?;
+        Ok((start, Self::decode_charge_end(raw_end)))
     }
 
     /// Writes battery charge `(start_percent, end_percent)` thresholds (`0x07D0`/`0x07B9`).
     ///
     /// Enforces `20..=100` bounds for both values and `start_percent < end_percent`, ordering
-    /// writes so `start < end` holds transiently and rolling back the first write on failure.
+    /// writes so `start < end` holds transiently, masking `BIT(7)` on `0x07B9`, and rolling back
+    /// the first write on failure.
     pub fn set_charge_thresholds(
         &self,
         start_percent: u8,
@@ -503,19 +532,22 @@ impl WindowsWmiEcBackend {
             .transport
             .read_ec_byte(ec_reg::CHARGE_START_THRESHOLD)
             .ok();
-        let prev_end = self
+        let prev_end_raw = self
             .transport
             .read_ec_byte(ec_reg::CHARGE_END_THRESHOLD)
             .ok();
-        let current_end = prev_end.unwrap_or(MAX_CHARGE_THRESHOLD_PERCENT);
+        let prev_end_masked = prev_end_raw.map(|raw| raw & ec_reg::CHARGE_END_MASK);
+        let current_end =
+            prev_end_raw.map_or(MAX_CHARGE_THRESHOLD_PERCENT, Self::decode_charge_end);
+        let end_masked = end_percent & ec_reg::CHARGE_END_MASK;
         if start_percent >= current_end {
             self.transport
-                .write_ec_byte(ec_reg::CHARGE_END_THRESHOLD, end_percent)?;
+                .write_ec_byte(ec_reg::CHARGE_END_THRESHOLD, end_masked)?;
             if let Err(err) = self
                 .transport
                 .write_ec_byte(ec_reg::CHARGE_START_THRESHOLD, start_percent)
             {
-                if let Some(prev) = prev_end {
+                if let Some(prev) = prev_end_masked {
                     let _ = self
                         .transport
                         .write_ec_byte(ec_reg::CHARGE_END_THRESHOLD, prev);
@@ -527,7 +559,7 @@ impl WindowsWmiEcBackend {
                 .write_ec_byte(ec_reg::CHARGE_START_THRESHOLD, start_percent)?;
             if let Err(err) = self
                 .transport
-                .write_ec_byte(ec_reg::CHARGE_END_THRESHOLD, end_percent)
+                .write_ec_byte(ec_reg::CHARGE_END_THRESHOLD, end_masked)
             {
                 if let Some(prev) = prev_start {
                     let _ = self
@@ -540,15 +572,19 @@ impl WindowsWmiEcBackend {
         Ok(())
     }
 
-    /// Reads the Fn-Lock hardware switch state (`0x074E`).
+    /// Reads the Fn-Lock hardware switch state (`0x074E BIT(4)`).
     pub fn read_fn_lock(&self) -> Result<bool, PlatformError> {
-        Ok(self.transport.read_ec_byte(ec_reg::FN_LOCK)? != 0)
+        Ok((self.transport.read_ec_byte(ec_reg::FN_LOCK)? & ec_reg::FN_LOCK_BIT) != 0)
     }
 
-    /// Sets the Fn-Lock hardware switch state (`0x074E`).
+    /// Sets the Fn-Lock hardware switch state (`0x074E BIT(4)`), preserving other bits.
     pub fn set_fn_lock(&self, enabled: bool) -> Result<(), PlatformError> {
-        self.transport
-            .write_ec_byte(ec_reg::FN_LOCK, u8::from(enabled))
+        if enabled {
+            self.rmw_ec_bits(ec_reg::FN_LOCK, ec_reg::FN_LOCK_BIT, 0)?;
+        } else {
+            self.rmw_ec_bits(ec_reg::FN_LOCK, 0, ec_reg::FN_LOCK_BIT)?;
+        }
+        Ok(())
     }
 
     /// Reads the firmware webcam hardware switch state (`0x0761`).
@@ -562,15 +598,31 @@ impl WindowsWmiEcBackend {
             .write_ec_byte(ec_reg::WEBCAM_SWITCH, u8::from(enabled))
     }
 
-    /// Reads the chassis lightbar power rail switch (`0x0748`).
+    /// Reads the chassis lightbar power rail switch (`0x0748`, active-low `BIT(2)` `LIGHTBAR_S0_OFF`).
     pub fn read_lightbar_power(&self) -> Result<bool, PlatformError> {
-        Ok(self.transport.read_ec_byte(ec_reg::LIGHTBAR_POWER)? != 0)
+        Ok(
+            (self.transport.read_ec_byte(ec_reg::LIGHTBAR_POWER)? & ec_reg::LIGHTBAR_S0_OFF_BIT)
+                == 0,
+        )
     }
 
-    /// Enables or disables the chassis lightbar power rail (`0x0748`).
+    /// Enables or disables the chassis lightbar power rail (`0x0748`), keeping `BIT(0)` set and
+    /// toggling `BIT(2)` (`LIGHTBAR_S0_OFF`: `0` = on, `1` = off) while preserving other bits.
     pub fn set_lightbar_power(&self, enabled: bool) -> Result<(), PlatformError> {
-        self.transport
-            .write_ec_byte(ec_reg::LIGHTBAR_POWER, u8::from(enabled))
+        if enabled {
+            self.rmw_ec_bits(
+                ec_reg::LIGHTBAR_POWER,
+                ec_reg::LIGHTBAR_APP_EXISTS_BIT,
+                ec_reg::LIGHTBAR_S0_OFF_BIT,
+            )?;
+        } else {
+            self.rmw_ec_bits(
+                ec_reg::LIGHTBAR_POWER,
+                ec_reg::LIGHTBAR_APP_EXISTS_BIT | ec_reg::LIGHTBAR_S0_OFF_BIT,
+                0,
+            )?;
+        }
+        Ok(())
     }
 
     /// Reads the EC Fan Boost mode state (`0x0751 BIT(6)`).
@@ -594,10 +646,25 @@ impl WindowsWmiEcBackend {
         self.transport.read_ec_byte(ec_reg::CTGP_OFFSET_WATTS)
     }
 
-    /// Writes the dGPU cTGP offset in watts (`0x0744`).
+    /// Writes the dGPU cTGP offset in watts (`0x0744`) and latches `0x0743` (`BIT(0) | BIT(2)`),
+    /// rolling back `0x0744` on failure.
     pub fn set_ctgp_offset_watts(&self, watts: u8) -> Result<(), PlatformError> {
+        let prev_offset = self.transport.read_ec_byte(ec_reg::CTGP_OFFSET_WATTS).ok();
         self.transport
-            .write_ec_byte(ec_reg::CTGP_OFFSET_WATTS, watts)
+            .write_ec_byte(ec_reg::CTGP_OFFSET_WATTS, watts)?;
+        if let Err(err) = self.rmw_ec_bits(
+            ec_reg::CTGP_DB_CTRL,
+            ec_reg::CTGP_DB_GENERAL_ENABLE_BIT | ec_reg::CTGP_DB_CTGP_ENABLE_BIT,
+            0,
+        ) {
+            if let Some(prev) = prev_offset {
+                let _ = self
+                    .transport
+                    .write_ec_byte(ec_reg::CTGP_OFFSET_WATTS, prev);
+            }
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Reads the dGPU Dynamic Boost budget in watts (`0x0746`).
@@ -605,10 +672,49 @@ impl WindowsWmiEcBackend {
         self.transport.read_ec_byte(ec_reg::DYNAMIC_BOOST_WATTS)
     }
 
-    /// Writes the dGPU Dynamic Boost budget in watts (`0x0746`).
+    /// Writes the dGPU Dynamic Boost budget in watts (`0x0746`), updates `0x0745` (`DB_TPP_TARGET`),
+    /// and latches `0x0743` (`BIT(0) | BIT(1)` when enabling, clearing `BIT(1)` when `0`),
+    /// rolling back on error.
     pub fn set_dynamic_boost_watts(&self, watts: u8) -> Result<(), PlatformError> {
+        let tpp_target: u8 = if watts > 0 { 0xFF } else { 0x00 };
+        let prev_tpp = self.transport.read_ec_byte(ec_reg::DB_TPP_TARGET).ok();
+        let prev_db = self
+            .transport
+            .read_ec_byte(ec_reg::DYNAMIC_BOOST_WATTS)
+            .ok();
+
         self.transport
+            .write_ec_byte(ec_reg::DB_TPP_TARGET, tpp_target)?;
+        if let Err(err) = self
+            .transport
             .write_ec_byte(ec_reg::DYNAMIC_BOOST_WATTS, watts)
+        {
+            if let Some(prev) = prev_tpp {
+                let _ = self.transport.write_ec_byte(ec_reg::DB_TPP_TARGET, prev);
+            }
+            return Err(err);
+        }
+        let ctrl_res = if watts > 0 {
+            self.rmw_ec_bits(
+                ec_reg::CTGP_DB_CTRL,
+                ec_reg::CTGP_DB_GENERAL_ENABLE_BIT | ec_reg::CTGP_DB_DB_ENABLE_BIT,
+                0,
+            )
+        } else {
+            self.rmw_ec_bits(ec_reg::CTGP_DB_CTRL, 0, ec_reg::CTGP_DB_DB_ENABLE_BIT)
+        };
+        if let Err(err) = ctrl_res {
+            if let Some(prev) = prev_db {
+                let _ = self
+                    .transport
+                    .write_ec_byte(ec_reg::DYNAMIC_BOOST_WATTS, prev);
+            }
+            if let Some(prev) = prev_tpp {
+                let _ = self.transport.write_ec_byte(ec_reg::DB_TPP_TARGET, prev);
+            }
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Explicit EV/WHQL boundary guard for the OEM ACPI `PWUP` method.
@@ -672,13 +778,14 @@ impl PlatformBackend for WindowsWmiEcBackend {
         }
         let reg = Self::fan_duty_reg(fan_idx)?;
         let ec_duty = ((u16::from(percent) * 200) / 100) as u8;
-        let prev_mode = self.transport.read_ec_byte(ec_reg::FAN_MANUAL_MODE).ok();
-        self.transport.write_ec_byte(ec_reg::FAN_MANUAL_MODE, 1)?;
+        let prev_mode =
+            self.rmw_ec_bits(ec_reg::FAN_MANUAL_MODE, ec_reg::FAN_MANUAL_MODE_BIT, 0)?;
+        let changed_mode = (prev_mode & ec_reg::FAN_MANUAL_MODE_BIT) == 0;
         if let Err(err) = self.transport.write_ec_byte(reg, ec_duty) {
-            if let Some(prev) = prev_mode {
-                if prev != 1 {
-                    let _ = self.transport.write_ec_byte(ec_reg::FAN_MANUAL_MODE, prev);
-                }
+            if changed_mode {
+                let _ = self
+                    .transport
+                    .write_ec_byte(ec_reg::FAN_MANUAL_MODE, prev_mode);
             }
             return Err(err);
         }
@@ -686,7 +793,12 @@ impl PlatformBackend for WindowsWmiEcBackend {
     }
 
     fn set_fans_auto(&self) -> Result<(), PlatformError> {
-        self.transport.write_ec_byte(ec_reg::FAN_MANUAL_MODE, 0)
+        self.rmw_ec_bits(
+            ec_reg::FAN_MANUAL_MODE,
+            0,
+            ec_reg::FAN_MANUAL_MODE_BIT | ec_reg::FAN_BOOST_BIT,
+        )?;
+        Ok(())
     }
 
     fn read_tdp(&self, idx: usize) -> Result<i32, PlatformError> {
@@ -730,8 +842,12 @@ impl PlatformBackend for WindowsWmiEcBackend {
     }
 
     fn set_mode_enable(&self, value: bool) -> Result<(), PlatformError> {
-        self.transport
-            .write_ec_byte(ec_reg::FAN_MANUAL_MODE, u8::from(value))
+        if value {
+            self.rmw_ec_bits(ec_reg::FAN_MANUAL_MODE, ec_reg::FAN_MANUAL_MODE_BIT, 0)?;
+        } else {
+            self.rmw_ec_bits(ec_reg::FAN_MANUAL_MODE, 0, ec_reg::FAN_MANUAL_MODE_BIT)?;
+        }
+        Ok(())
     }
 
     fn set_mode(&self, value: i32) -> Result<(), PlatformError> {

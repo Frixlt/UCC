@@ -645,6 +645,10 @@ impl WinRtCoolerTransport {
     /// Rejects malformed frames and enforces hard invariant #4 (forbidding pump code `1` / `V12`).
     pub fn write_uart(&self, packet: [u8; 8]) -> Result<(), CoolerError> {
         validate_cooler_tx_packet(&packet)?;
+        let _lifecycle = self
+            .lifecycle_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let handles = self
             .active_session
             .lock()

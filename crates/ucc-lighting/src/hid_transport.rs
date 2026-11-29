@@ -705,9 +705,9 @@ impl UniwillHidTransport {
     fn probe_ite7000_topology(
         &self,
         dev: &HidDeviceInfo,
-    ) -> Result<Vec<Ite7000Zone>, LightingError> {
+    ) -> Result<(HidDeviceInfo, Vec<Ite7000Zone>), LightingError> {
         match self.probe_ite7000_topology_once(dev) {
-            Ok(zones) => Ok(zones),
+            Ok(zones) => Ok((dev.clone(), zones)),
             Err(first_err) => {
                 if matches!(
                     first_err,
@@ -728,46 +728,48 @@ impl UniwillHidTransport {
                     }
                     _ => dev.clone(),
                 };
-                self.probe_ite7000_topology_once(&retry_dev)
+                let zones = self.probe_ite7000_topology_once(&retry_dev)?;
+                Ok((retry_dev, zones))
             }
         }
     }
 
-    fn ite7000_zones_for(&self, dev: &HidDeviceInfo) -> Vec<Ite7000Zone> {
+    fn ite7000_zones_for(&self, dev: &HidDeviceInfo) -> (HidDeviceInfo, Vec<Ite7000Zone>) {
         if let Some(zones) = self
             .cached_ite7000_zones
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
         {
-            return zones;
+            return (dev.clone(), zones);
         }
         match self.probe_ite7000_topology(dev) {
-            Ok(zones) => {
+            Ok((active_dev, zones)) => {
                 *self
                     .cached_ite7000_zones
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = Some(zones.clone());
-                zones
+                (active_dev, zones)
             }
             Err(_) => {
                 // Do not cache fallback topology on I/O failure so a subsequent call can re-probe.
-                default_ite7000_topology()
+                (dev.clone(), default_ite7000_topology())
             }
         }
     }
 
-    fn ite7000_front_zones(&self, dev: &HidDeviceInfo) -> Vec<Ite7000Zone> {
-        let front: Vec<Ite7000Zone> = self
-            .ite7000_zones_for(dev)
+    fn ite7000_front_zones(&self, dev: &HidDeviceInfo) -> (HidDeviceInfo, Vec<Ite7000Zone>) {
+        let (active_dev, zones) = self.ite7000_zones_for(dev);
+        let front: Vec<Ite7000Zone> = zones
             .into_iter()
             .filter(|&z| z != Ite7000Zone::Logo)
             .collect();
-        if front.is_empty() {
+        let resolved = if front.is_empty() {
             vec![Ite7000Zone::Hinge]
         } else {
             front
-        }
+        };
+        (active_dev, resolved)
     }
 
     fn with_lightbar_retry<T, F>(&self, mut op: F) -> Result<T, LightingError>
@@ -860,7 +862,8 @@ impl UniwillHidTransport {
         if dev.product_id != ITE_LIGHTBAR_PRODUCT_ID_5ZONE {
             return Err(LightingError::Unavailable);
         }
-        if !self.ite7000_zones_for(dev).contains(&Ite7000Zone::Logo) {
+        let (active_dev, zones) = self.ite7000_zones_for(dev);
+        if !zones.contains(&Ite7000Zone::Logo) {
             return Err(LightingError::Unavailable);
         }
         if rgb != RgbColor::BLACK {
@@ -876,7 +879,7 @@ impl UniwillHidTransport {
             0x00,
             0x00,
         ];
-        self.hid.send_feature_report(&dev.path, &packet)
+        self.hid.send_feature_report(&active_dev.path, &packet)
     }
 
     /// Returns `true` when a lid logo LED is supported (`048D:7000` with `Logo` topology or `048D:7001` + EC).
@@ -889,7 +892,7 @@ impl UniwillHidTransport {
             return Ok(false);
         };
         if dev.product_id == ITE_LIGHTBAR_PRODUCT_ID_5ZONE {
-            return Ok(self.ite7000_zones_for(&dev).contains(&Ite7000Zone::Logo));
+            return Ok(self.ite7000_zones_for(&dev).1.contains(&Ite7000Zone::Logo));
         }
         Ok(dev.product_id == ITE_LIGHTBAR_PRODUCT_ID_4ZONE && self.ec_lid_logo_hook.is_some())
     }
@@ -907,7 +910,8 @@ impl UniwillHidTransport {
             .unwrap_or_else(|e| e.into_inner());
         self.with_lightbar_retry(|dev| {
             if dev.product_id == ITE_LIGHTBAR_PRODUCT_ID_5ZONE {
-                if !self.ite7000_zones_for(dev).contains(&Ite7000Zone::Logo) {
+                let (active_dev, zones) = self.ite7000_zones_for(dev);
+                if !zones.contains(&Ite7000Zone::Logo) {
                     return Err(LightingError::Unavailable);
                 }
                 if enabled && brightness > 0 {
@@ -933,8 +937,8 @@ impl UniwillHidTransport {
                         0x00,
                         0x00,
                     ];
-                    self.hid.send_feature_report(&dev.path, &set_col)?;
-                    self.hid.send_feature_report(&dev.path, &apply)?;
+                    self.hid.send_feature_report(&active_dev.path, &set_col)?;
+                    self.hid.send_feature_report(&active_dev.path, &apply)?;
                 } else {
                     let stop_fx = [0x08, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
                     let off_logo = [
@@ -947,8 +951,8 @@ impl UniwillHidTransport {
                         0x00,
                         0x00,
                     ];
-                    self.hid.send_feature_report(&dev.path, &stop_fx)?;
-                    self.hid.send_feature_report(&dev.path, &off_logo)?;
+                    self.hid.send_feature_report(&active_dev.path, &stop_fx)?;
+                    self.hid.send_feature_report(&active_dev.path, &off_logo)?;
                 }
                 return Ok(());
             }
@@ -1025,7 +1029,7 @@ impl UniwillHidTransport {
                 return Ok(());
             }
 
-            let topology = self.ite7000_zones_for(dev);
+            let (active_dev, topology) = self.ite7000_zones_for(dev);
             let max_zones = topology.len();
             if zone_colors.is_empty() || zone_colors.len() > max_zones {
                 return Err(LightingError::InvalidConfig(format!(
@@ -1047,7 +1051,7 @@ impl UniwillHidTransport {
                     0x00,
                     0x00,
                 ];
-                self.hid.send_feature_report(&dev.path, &packet)?;
+                self.hid.send_feature_report(&active_dev.path, &packet)?;
             }
             Ok(())
         })
@@ -1096,6 +1100,10 @@ impl LightingTransport for UniwillHidTransport {
     }
 
     fn set_keyboard_buffer_input(&self, _enabled: bool) -> Result<(), LightingError> {
+        let _io_guard = self
+            .keyboard_io_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         // Sysfs `buffer_input` is only needed to batch per-LED sysfs writes in `ite_8291.ko`.
         // Direct HID already uploads all rows/zones atomically in `write_keyboard_zones`; sending
         // command `0x09` (`SET_BRIGHTNESS`) here would overwrite hardware brightness to 0/1.
@@ -1239,7 +1247,7 @@ impl LightingTransport for UniwillHidTransport {
             return Ok(None);
         };
         let zones = if dev.product_id == ITE_LIGHTBAR_PRODUCT_ID_5ZONE {
-            self.ite7000_zones_for(&dev).len()
+            self.ite7000_zones_for(&dev).1.len()
         } else {
             LIGHTBAR_FRONT_ZONES
         };
@@ -1280,7 +1288,7 @@ impl LightingTransport for UniwillHidTransport {
                 }
             } else {
                 let level = Self::scale_keyboard_brightness(brightness);
-                let front_zones = self.ite7000_front_zones(dev);
+                let (active_dev, front_zones) = self.ite7000_front_zones(dev);
                 if level > 0 {
                     self.ensure_lightbar_ec_power_on()?;
                     for zone in front_zones {
@@ -1294,12 +1302,12 @@ impl LightingTransport for UniwillHidTransport {
                             0x00,
                             0x00,
                         ];
-                        self.hid.send_feature_report(&dev.path, &pkt)?;
+                        self.hid.send_feature_report(&active_dev.path, &pkt)?;
                     }
                 } else {
                     for zone in front_zones {
                         let pkt = [0x08, 0x01, zone.color_flag(), 0x00, 0x00, 0x00, 0x00, 0x00];
-                        self.hid.send_feature_report(&dev.path, &pkt)?;
+                        self.hid.send_feature_report(&active_dev.path, &pkt)?;
                     }
                     self.set_lightbar_ec_power_unlocked(false)?;
                 }
@@ -1337,7 +1345,8 @@ impl LightingTransport for UniwillHidTransport {
                     self.hid.send_feature_report(&dev.path, &apply)?;
                 }
             } else {
-                for zone in self.ite7000_front_zones(dev) {
+                let (active_dev, front_zones) = self.ite7000_front_zones(dev);
+                for zone in front_zones {
                     let packet = [
                         0x14,
                         zone.color_flag(),
@@ -1348,7 +1357,7 @@ impl LightingTransport for UniwillHidTransport {
                         0x00,
                         0x00,
                     ];
-                    self.hid.send_feature_report(&dev.path, &packet)?;
+                    self.hid.send_feature_report(&active_dev.path, &packet)?;
                 }
             }
             Ok(())

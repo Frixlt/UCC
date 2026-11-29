@@ -144,7 +144,7 @@ fn windows_wmi_backend_reads_and_writes_ec_within_bounds() {
     ));
 
     backend.set_fan_speed_percent(0, 50).unwrap();
-    assert_eq!(transport.get_reg(ec_reg::FAN_MANUAL_MODE), Some(1));
+    assert_eq!(transport.get_reg(ec_reg::FAN_MANUAL_MODE), Some(0x80));
     assert_eq!(transport.get_reg(ec_reg::CPU_FAN_DUTY), Some(100));
     assert_eq!(backend.read_fan_speed_percent(0).unwrap(), 50);
 
@@ -204,7 +204,7 @@ fn windows_wmi_backend_reads_and_writes_ec_within_bounds() {
     ));
 
     backend.set_mode_enable(true).unwrap();
-    assert_eq!(transport.get_reg(ec_reg::FAN_MANUAL_MODE), Some(1));
+    assert_eq!(transport.get_reg(ec_reg::FAN_MANUAL_MODE), Some(0x80));
     backend.set_mode(2).unwrap();
     assert_eq!(transport.get_reg(ec_reg::PERF_MODE), Some(2));
     assert!(matches!(
@@ -231,11 +231,12 @@ fn fan_duty_write_failure_rolls_back_manual_mode_only_when_previously_auto() {
     // Because FAN_MANUAL_MODE was 0 prior to the call, rollback must restore 0.
     assert_eq!(transport.get_reg(ec_reg::FAN_MANUAL_MODE), Some(0));
 
-    // When FAN_MANUAL_MODE was already 1, a failed duty write must leave it at 1.
-    transport.set_reg(ec_reg::FAN_MANUAL_MODE, 1);
+    // When FAN_MANUAL_MODE already had UFME (BIT(7) = 0x80) + FAN_BOOST (BIT(6) = 0x40),
+    // a failed duty write must preserve both bits.
+    transport.set_reg(ec_reg::FAN_MANUAL_MODE, 0xC0);
     let err2 = backend.set_fan_speed_percent(0, 80);
     assert!(matches!(err2, Err(PlatformError::Unavailable)));
-    assert_eq!(transport.get_reg(ec_reg::FAN_MANUAL_MODE), Some(1));
+    assert_eq!(transport.get_reg(ec_reg::FAN_MANUAL_MODE), Some(0xC0));
 }
 
 #[test]
@@ -277,11 +278,14 @@ fn extended_controls_charge_thresholds_switches_boost_and_ctgp() {
     assert_eq!(transport.get_reg(ec_reg::CHARGE_END_THRESHOLD), Some(80));
     transport.set_fail_write_reg(None);
 
-    // Fn-Lock.
+    // Fn-Lock (0x074E BIT(4) RMW, preserving other bits).
+    transport.set_reg(ec_reg::FN_LOCK, 0xA5);
+    assert!(!backend.read_fn_lock().unwrap());
     backend.set_fn_lock(true).unwrap();
-    assert_eq!(transport.get_reg(ec_reg::FN_LOCK), Some(1));
+    assert_eq!(transport.get_reg(ec_reg::FN_LOCK), Some(0xB5));
     assert!(backend.read_fn_lock().unwrap());
     backend.set_fn_lock(false).unwrap();
+    assert_eq!(transport.get_reg(ec_reg::FN_LOCK), Some(0xA5));
     assert!(!backend.read_fn_lock().unwrap());
 
     // Webcam switch (both helper methods and PlatformBackend trait methods).
@@ -293,28 +297,42 @@ fn extended_controls_charge_thresholds_switches_boost_and_ctgp() {
     assert_eq!(transport.get_reg(ec_reg::WEBCAM_SWITCH), Some(0));
     assert!(!backend.read_webcam().unwrap());
 
-    // Lightbar power.
+    // Lightbar power (0x0748 BIT(0) APP_EXISTS + inverted BIT(2) S0_OFF, preserving other bits).
+    transport.set_reg(ec_reg::LIGHTBAR_POWER, 0x40);
     backend.set_lightbar_power(true).unwrap();
-    assert_eq!(transport.get_reg(ec_reg::LIGHTBAR_POWER), Some(1));
+    assert_eq!(transport.get_reg(ec_reg::LIGHTBAR_POWER), Some(0x41));
     assert!(backend.read_lightbar_power().unwrap());
     backend.set_lightbar_power(false).unwrap();
+    assert_eq!(transport.get_reg(ec_reg::LIGHTBAR_POWER), Some(0x45));
     assert!(!backend.read_lightbar_power().unwrap());
 
-    // Fan boost.
+    // Fan boost (0x0751 BIT(6) RMW, preserving UFME BIT(7) and TBME BIT(4)).
+    transport.set_reg(ec_reg::FAN_BOOST, 0x90);
+    assert!(!backend.read_fan_boost().unwrap());
     backend.set_fan_boost(true).unwrap();
-    assert_eq!(transport.get_reg(ec_reg::FAN_BOOST), Some(0x40));
+    assert_eq!(transport.get_reg(ec_reg::FAN_BOOST), Some(0xD0));
     assert!(backend.read_fan_boost().unwrap());
     backend.set_fan_boost(false).unwrap();
+    assert_eq!(transport.get_reg(ec_reg::FAN_BOOST), Some(0x90));
     assert!(!backend.read_fan_boost().unwrap());
 
-    // cTGP offset & Dynamic Boost.
+    // cTGP offset & Dynamic Boost (with 0x0743 ctrl latch and 0x0745 TPP target).
     backend.set_ctgp_offset_watts(15).unwrap();
     assert_eq!(transport.get_reg(ec_reg::CTGP_OFFSET_WATTS), Some(15));
+    assert_eq!(transport.get_reg(0x0743).unwrap_or(0) & 0x05, 0x05);
     assert_eq!(backend.read_ctgp_offset_watts().unwrap(), 15);
 
     backend.set_dynamic_boost_watts(25).unwrap();
     assert_eq!(transport.get_reg(ec_reg::DYNAMIC_BOOST_WATTS), Some(25));
+    assert_eq!(transport.get_reg(0x0745), Some(0xFF));
+    assert_eq!(transport.get_reg(0x0743).unwrap_or(0) & 0x03, 0x03);
     assert_eq!(backend.read_dynamic_boost_watts().unwrap(), 25);
+
+    backend.set_dynamic_boost_watts(0).unwrap();
+    assert_eq!(transport.get_reg(ec_reg::DYNAMIC_BOOST_WATTS), Some(0));
+    assert_eq!(transport.get_reg(0x0745), Some(0x00));
+    assert_eq!(transport.get_reg(0x0743).unwrap_or(0) & 0x02, 0x00);
+    assert_eq!(backend.read_dynamic_boost_watts().unwrap(), 0);
 }
 
 #[test]
@@ -620,4 +638,41 @@ fn windows_wmi_backend_unavailable_transport_fail_closed() {
 
     // Unavailable transport must not record any executed EC operations.
     assert!(transport.ops().is_empty());
+}
+
+#[test]
+fn charge_thresholds_start_ge_current_end_orders_writes_strips_bit7_and_rolls_back_end() {
+    let transport = Arc::new(MockWmiEcTransport::new(true));
+    let backend =
+        WindowsWmiEcBackend::new(Arc::clone(&transport) as _, WmiPlatformLimits::default());
+
+    // Seed 0x07B9 with CHARGE_CTRL_REACHED (BIT(7) = 0x80) set alongside end = 60%.
+    transport.set_reg(ec_reg::CHARGE_START_THRESHOLD, 40);
+    transport.set_reg(ec_reg::CHARGE_END_THRESHOLD, 0x80 | 60);
+    assert_eq!(backend.read_charge_thresholds().unwrap(), (40, 60));
+
+    // Raising thresholds from (40, 60) -> (70, 90) has start (70) >= current_end (60),
+    // so END (0x07B9) must be written before START (0x07D0) with BIT(7) cleared.
+    // Injecting a START write failure must roll END back to 60 (with BIT(7) cleared).
+    transport.set_fail_write_reg(Some(ec_reg::CHARGE_START_THRESHOLD));
+    assert!(matches!(
+        backend.set_charge_thresholds(70, 90),
+        Err(PlatformError::Unavailable)
+    ));
+    assert_eq!(transport.get_reg(ec_reg::CHARGE_START_THRESHOLD), Some(40));
+    assert_eq!(
+        transport.get_reg(ec_reg::CHARGE_END_THRESHOLD).unwrap() & 0x7F,
+        60
+    );
+    assert_eq!(
+        transport.get_reg(ec_reg::CHARGE_END_THRESHOLD).unwrap() & 0x80,
+        0
+    );
+
+    // Succeeding write strips BIT(7) on 0x07B9.
+    transport.set_fail_write_reg(None);
+    backend.set_charge_thresholds(70, 90).unwrap();
+    assert_eq!(transport.get_reg(ec_reg::CHARGE_START_THRESHOLD), Some(70));
+    assert_eq!(transport.get_reg(ec_reg::CHARGE_END_THRESHOLD), Some(90));
+    assert_eq!(backend.read_charge_thresholds().unwrap(), (70, 90));
 }

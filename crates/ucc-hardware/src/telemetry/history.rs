@@ -181,7 +181,7 @@ impl MetricsHistoryStore {
         if let Some(last) = buf.back() {
             if last.timestamp_ms <= timestamp_ms {
                 buf.push_back(pt);
-            } else if last.timestamp_ms.saturating_sub(timestamp_ms) >= horizon_ms {
+            } else if last.timestamp_ms.saturating_sub(timestamp_ms) > horizon_ms {
                 // Large backward clock jump (NTP/RTC reset) that would otherwise evict all live samples.
                 while buf
                     .back()

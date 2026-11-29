@@ -231,6 +231,17 @@ fn winrt_cooler_discover_and_connect_prefers_saved_identity() {
         name: Some("LCT22002".to_string()),
     };
 
+    // Pinned MAC mismatch must fail closed even when saved.name matches a discovered cooler.
+    let mismatched_pin = SavedCoolerIdentity {
+        address: Some("FF:EE:DD:CC:BB:AA".to_string()),
+        name: Some("LCT22002".to_string()),
+    };
+    assert!(matches!(
+        transport.discover_and_connect(Some(&mismatched_pin)),
+        Err(WinRtBleError::DeviceNotFound(_))
+    ));
+    assert!(!transport.is_connected());
+
     let connected = transport.discover_and_connect(Some(&saved)).unwrap();
     assert_eq!(connected.bluetooth_address, target_addr);
     assert!(transport.is_connected());

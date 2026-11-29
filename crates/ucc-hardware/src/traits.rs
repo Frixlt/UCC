@@ -230,18 +230,25 @@ impl HardwareIo for MockHardwareIo {
                 source: std::io::Error::other("MockHardwareIo injected EIO"),
             });
         }
-        self.str_reads
+        let s = self
+            .str_reads
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&request)
             .cloned()
-            .ok_or(IoctlError::IoctlFailed {
+            .ok_or_else(|| IoctlError::IoctlFailed {
                 request,
                 source: std::io::Error::new(
                     std::io::ErrorKind::Unsupported,
                     "MockHardwareIo ENOTTY",
                 ),
-            })
+            })?;
+        if s.len() >= max_len {
+            return Err(IoctlError::PreconditionFailed(
+                "String from ioctl is missing NUL terminator",
+            ));
+        }
+        Ok(s)
     }
 
     fn is_available(&self) -> bool {

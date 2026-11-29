@@ -367,6 +367,7 @@ pub struct TuxedoIoBackend<H: HardwareIo> {
     capabilities: PlatformCapabilities,
     ioctl_perf_profiles_available: usize,
     platform_profile_path: Option<std::path::PathBuf>,
+    sysfs_perf_profile_codes: Option<Vec<i32>>,
     sysfs: Option<std::sync::Arc<dyn Sysfs>>,
     cached_perf_profile: std::sync::Mutex<Option<i32>>,
 }
@@ -454,23 +455,19 @@ fn count_platform_profile_choices(
     vendor: DeviceVendor,
     path: &std::path::Path,
     sysfs: Option<&dyn Sysfs>,
-) -> Option<usize> {
+) -> Option<Vec<i32>> {
     let choices_path = path.parent()?.join("platform_profile_choices");
     let raw = match sysfs {
         Some(s) => s.read(&choices_path).ok()?,
         None => read_to_string_nofollow(&choices_path).ok()?,
     };
-    let mut codes = std::collections::HashSet::new();
-    for token in raw.split_whitespace() {
-        if let Some(code) = map_platform_profile_str_to_code(vendor, token) {
-            codes.insert(code);
-        }
-    }
-    if codes.is_empty() {
-        None
-    } else {
-        Some(codes.len())
-    }
+    let mut codes: Vec<i32> = raw
+        .split_whitespace()
+        .filter_map(|token| map_platform_profile_str_to_code(vendor, token))
+        .collect();
+    codes.sort_unstable();
+    codes.dedup();
+    Some(codes)
 }
 
 fn read_to_string_nofollow(path: &std::path::Path) -> std::io::Result<String> {
@@ -543,11 +540,15 @@ impl<H: HardwareIo> TuxedoIoBackend<H> {
                 .unwrap_or(0),
             DeviceVendor::Unsupported => 0,
         };
+        let sysfs_perf_profile_codes = platform_profile_path
+            .as_ref()
+            .and_then(|path| count_platform_profile_choices(device.vendor, path, sysfs));
         let perf_profiles_available = match device.vendor {
             DeviceVendor::Uniwill if ioctl_perf_profiles_available < 2 => {
-                if let Some(ref path) = platform_profile_path {
-                    count_platform_profile_choices(device.vendor, path, sysfs)
-                        .map(|n| n.min(3))
+                if platform_profile_path.is_some() {
+                    sysfs_perf_profile_codes
+                        .as_ref()
+                        .map(|codes| codes.len().min(3))
                         .unwrap_or(3)
                 } else {
                     ioctl_perf_profiles_available
@@ -566,6 +567,7 @@ impl<H: HardwareIo> TuxedoIoBackend<H> {
             },
             ioctl_perf_profiles_available,
             platform_profile_path,
+            sysfs_perf_profile_codes,
             sysfs: owned_sysfs,
             cached_perf_profile: std::sync::Mutex::new(initial_perf_profile),
         }
@@ -755,11 +757,32 @@ impl<H: HardwareIo> PlatformBackend for TuxedoIoBackend<H> {
 
     fn set_perf_profile(&self, profile_code: i32) -> Result<(), PlatformError> {
         let vendor = self.require_available()?;
-        validate_perf_profile_code(
-            vendor,
-            self.capabilities.perf_profiles_available,
-            profile_code,
-        )?;
+        if vendor == DeviceVendor::Uniwill && self.ioctl_perf_profiles_available < 2 {
+            if let Some(ref codes) = self.sysfs_perf_profile_codes {
+                if codes.len() < 2 {
+                    return Err(PlatformError::Unsupported(
+                        "Uniwill device reports fewer than 2 performance profiles",
+                    ));
+                }
+                if !codes.contains(&profile_code) {
+                    return Err(PlatformError::InvalidArgument(
+                        "Uniwill performance profile code outside available 1-based wire codes",
+                    ));
+                }
+            } else {
+                validate_perf_profile_code(
+                    vendor,
+                    self.capabilities.perf_profiles_available,
+                    profile_code,
+                )?;
+            }
+        } else {
+            validate_perf_profile_code(
+                vendor,
+                self.capabilities.perf_profiles_available,
+                profile_code,
+            )?;
+        }
 
         enum SysfsFallbackOutcome {
             Written,

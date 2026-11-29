@@ -346,7 +346,15 @@ impl SysfsRoot {
             use std::os::unix::io::AsRawFd;
             let mut opts = OpenOptions::new();
             opts.read(true);
-            opts.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
+            #[cfg(target_os = "linux")]
+            let flags = if self.root_path == Path::new("/") {
+                libc::O_DIRECTORY
+            } else {
+                libc::O_DIRECTORY | libc::O_NOFOLLOW
+            };
+            #[cfg(not(target_os = "linux"))]
+            let flags = libc::O_DIRECTORY | libc::O_NOFOLLOW;
+            opts.custom_flags(flags);
             let dir_file = opts
                 .open(&full_path)
                 .map_err(|e| SysfsError::from_io(e, full_path.clone()))?;

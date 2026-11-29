@@ -374,7 +374,7 @@ impl HidrawDeviceTransport {
             .known_ids
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(path)
+            .get(name)
             .copied()
             .or_else(|| {
                 let uevent_path = self.sysfs_hidraw_root.join(name).join("device/uevent");
@@ -382,15 +382,19 @@ impl HidrawDeviceTransport {
                     .ok()
                     .and_then(|u| parse_hid_id_from_uevent(&u))
             });
-        if let Some((expected_vid, expected_pid)) = expected_id {
-            if actual_vid != expected_vid || actual_pid != expected_pid {
-                return Err(LightingError::Io(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    format!(
-                        "HID device mismatch on {path}: expected {expected_vid:04X}:{expected_pid:04X}, got {actual_vid:04X}:{actual_pid:04X}"
-                    ),
-                )));
-            }
+        let Some((expected_vid, expected_pid)) = expected_id else {
+            return Err(LightingError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("Unable to verify expected HID VID/PID for {path}"),
+            )));
+        };
+        if actual_vid != expected_vid || actual_pid != expected_pid {
+            return Err(LightingError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!(
+                    "HID device mismatch on {path}: expected {expected_vid:04X}:{expected_pid:04X}, got {actual_vid:04X}:{actual_pid:04X}"
+                ),
+            )));
         }
         Ok(file)
     }
@@ -511,6 +515,8 @@ impl HidDeviceTransport for HidrawDeviceTransport {
         });
 
         let mut devices = Vec::new();
+        #[cfg(target_os = "linux")]
+        let mut discovered_ids = BTreeMap::new();
         for name in hidraw_names {
             let uevent_path = self.sysfs_hidraw_root.join(&name).join("device/uevent");
             let Ok(uevent) = fs::read_to_string(&uevent_path) else {
@@ -520,6 +526,8 @@ impl HidDeviceTransport for HidrawDeviceTransport {
                 continue;
             };
             let dev_path = self.dev_root.join(&name).to_string_lossy().into_owned();
+            #[cfg(target_os = "linux")]
+            discovered_ids.insert(name, (vendor_id, product_id));
             devices.push(HidDeviceInfo {
                 vendor_id,
                 product_id,
@@ -528,11 +536,7 @@ impl HidDeviceTransport for HidrawDeviceTransport {
         }
         #[cfg(target_os = "linux")]
         {
-            let mut ids = self.known_ids.lock().unwrap_or_else(|e| e.into_inner());
-            ids.clear();
-            for dev in &devices {
-                ids.insert(dev.path.clone(), (dev.vendor_id, dev.product_id));
-            }
+            *self.known_ids.lock().unwrap_or_else(|e| e.into_inner()) = discovered_ids;
         }
         Ok(devices)
     }

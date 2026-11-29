@@ -377,3 +377,46 @@ fn pump_stabilizer_integration_disconnect_suspend_reset_and_auto_override_sync()
         PumpTarget::Voltage(PumpVoltage::V8)
     );
 }
+
+#[test]
+fn fan_controller_skips_never_populated_channel_but_failsafes_when_active_sensor_drops() {
+    let backend = MockPlatformBackend::uniwill_default();
+    backend.set_fan_temp(0, 65);
+    // Fan 1 has never reported a valid sensor (e.g. iGPU-only SKU on a 2-channel backend).
+    backend.set_fan_temp_error(1);
+
+    let mut controller = FanController::new(&backend, sample_fan_profile(), false);
+    let snap1 = controller.tick(&backend, true, 1000);
+    assert!(
+        !snap1.fallback_auto,
+        "Unpopulated fan channel that was never valid must not trip global fail-safe auto"
+    );
+    assert!(snap1.speeds_percent[0].is_some());
+    assert_eq!(snap1.speeds_percent[1], None);
+    assert_eq!(snap1.calculated_speeds[1], None);
+    assert!(backend
+        .journal()
+        .iter()
+        .any(|w| matches!(w, PlatformWrite::SetFanSpeed { fan_idx: 0, .. })));
+    assert!(!backend
+        .journal()
+        .iter()
+        .any(|w| matches!(w, PlatformWrite::SetFanSpeed { fan_idx: 1, .. })));
+
+    // Once fan 1 reports a valid reading, losing it later MUST trip global fail-safe auto.
+    backend.clear_journal();
+    backend.set_fan_temp(1, 55);
+    let snap2 = controller.tick(&backend, true, 2000);
+    assert!(!snap2.fallback_auto);
+    assert!(snap2.speeds_percent[1].is_some());
+
+    backend.clear_journal();
+    backend.set_fan_temp_error(1);
+    let snap3 = controller.tick(&backend, true, 3000);
+    assert!(
+        snap3.fallback_auto,
+        "Previously valid fan sensor dropping must trigger global fail-safe auto"
+    );
+    assert_eq!(snap3.speeds_percent, vec![None, None]);
+    assert!(backend.journal().contains(&PlatformWrite::SetFansAuto));
+}

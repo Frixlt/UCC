@@ -1018,6 +1018,18 @@ fn bluez_cooler_discovery_and_selection_fuzz_invariants() {
         let chosen = select_cooler(&devices, Some(&saved));
         if let Some(dev) = chosen {
             assert!(devices.contains(dev));
+            if let Some(ref pinned_addr) = saved.address {
+                assert!(
+                    dev.address.eq_ignore_ascii_case(pinned_addr),
+                    "select_cooler must never return a non-matching MAC when address is pinned: saved={pinned_addr}, got={}",
+                    dev.address
+                );
+            } else if let Some(ref pinned_name) = saved.name {
+                assert!(
+                    dev.name.eq_ignore_ascii_case(pinned_name),
+                    "select_cooler must match saved name when no MAC is pinned"
+                );
+            }
         }
 
         // Unsaved selection must return Some iff devices.len() == 1

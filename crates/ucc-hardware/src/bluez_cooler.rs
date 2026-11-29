@@ -439,6 +439,7 @@ impl BluezCoolerClient {
     /// Starts BlueZ LE/adapter discovery on any available `org.bluez.Adapter1` objects (`ISSUE-36`).
     pub async fn start_discovery(&self) -> Result<(), CoolerError> {
         let objects = self.get_managed_objects().await?;
+        let mut started_any = false;
         for (path, ifaces) in &objects {
             if !ifaces.contains_key("org.bluez.Adapter1") {
                 continue;
@@ -447,14 +448,25 @@ impl BluezCoolerClient {
                 .build_uncached_proxy(path.as_str(), "org.bluez.Adapter1", BLUEZ_GATT_TIMEOUT)
                 .await
             {
-                let _ = tokio::time::timeout(
+                match tokio::time::timeout(
                     BLUEZ_GATT_TIMEOUT,
                     adapter.call_method("StartDiscovery", &()),
                 )
-                .await;
+                .await
+                {
+                    Ok(Ok(_)) => started_any = true,
+                    Ok(Err(err)) if err.to_string().contains("InProgress") => {
+                        started_any = true;
+                    }
+                    _ => {}
+                }
             }
         }
-        Ok(())
+        if started_any {
+            Ok(())
+        } else {
+            Err(CoolerError::NotConnected)
+        }
     }
 
     /// Best-effort stops BlueZ LE/adapter discovery on all `org.bluez.Adapter1` objects.
@@ -479,12 +491,12 @@ impl BluezCoolerClient {
         }
     }
 
-    async fn purge_device_cache(&self, device_path: &str) {
+    async fn purge_device_cache(&self, device_path: &str) -> bool {
         let Some((adapter_path, _)) = device_path.rsplit_once('/') else {
-            return;
+            return false;
         };
         if adapter_path.is_empty() {
-            return;
+            return false;
         }
         if let Ok(dev_obj) = OwnedObjectPath::try_from(device_path) {
             if let Ok(adapter) = self
@@ -498,7 +510,7 @@ impl BluezCoolerClient {
                 .await;
             }
         }
-        let _ = self.start_discovery().await;
+        self.start_discovery().await.is_ok()
     }
 
     /// Discovers coolers and retries with capped exponential backoff until a trusted match connects.
@@ -512,9 +524,31 @@ impl BluezCoolerClient {
         max_attempts: usize,
         backoff: Duration,
     ) -> Result<(DiscoveredCooler, BluezGattSession), CoolerError> {
+        struct DiscoveryGuard {
+            client: BluezCoolerClient,
+            active: bool,
+        }
+
+        impl Drop for DiscoveryGuard {
+            fn drop(&mut self) {
+                if !self.active {
+                    return;
+                }
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let client = self.client.clone();
+                    handle.spawn(async move {
+                        client.stop_discovery().await;
+                    });
+                }
+            }
+        }
+
         let attempts = max_attempts.max(1);
         let mut consecutive_failures = 0u32;
-        let mut discovery_started = false;
+        let mut discovery_guard = DiscoveryGuard {
+            client: self.clone(),
+            active: false,
+        };
         let mut result = Err(CoolerError::NotConnected);
 
         for attempt in 0..attempts {
@@ -530,8 +564,8 @@ impl BluezCoolerClient {
                         Err(_) => {
                             consecutive_failures = consecutive_failures.saturating_add(1);
                             if consecutive_failures >= GATT_CACHE_PURGE_FAILURE_THRESHOLD {
-                                self.purge_device_cache(&chosen.device_path).await;
-                                discovery_started = true;
+                                discovery_guard.active |=
+                                    self.purge_device_cache(&chosen.device_path).await;
                                 consecutive_failures = 0;
                             }
                         }
@@ -539,11 +573,11 @@ impl BluezCoolerClient {
                 }
             }
             if !matched
-                && !discovery_started
+                && !discovery_guard.active
                 && attempt + 1 < attempts
                 && self.start_discovery().await.is_ok()
             {
-                discovery_started = true;
+                discovery_guard.active = true;
             }
             if attempt + 1 < attempts {
                 let shift = (attempt as u32).min(5);
@@ -554,8 +588,9 @@ impl BluezCoolerClient {
             }
         }
 
-        if discovery_started {
+        if discovery_guard.active {
             self.stop_discovery().await;
+            discovery_guard.active = false;
         }
         result
     }
@@ -631,7 +666,6 @@ impl BluezGattSession {
     }
 
     pub async fn disconnect(&self) -> Result<(), CoolerError> {
-        self.disconnected.store(true, Ordering::SeqCst);
         if let Some(ref rx_proxy) = self.rx_proxy {
             let _ =
                 tokio::time::timeout(STOP_NOTIFY_TIMEOUT, rx_proxy.call_method("StopNotify", &()))
@@ -644,6 +678,7 @@ impl BluezGattSession {
         .await
         .map_err(|_| CoolerError::NotConnected)?
         .map_err(|_| CoolerError::NotConnected)?;
+        self.disconnected.store(true, Ordering::SeqCst);
         Ok(())
     }
 }

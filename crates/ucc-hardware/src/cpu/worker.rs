@@ -424,7 +424,10 @@ impl CpuWorker {
         current_epp: &str,
     ) -> bool {
         matches!(current_epp, "performance" | "default")
-            && core.read_scaling_driver().as_deref() == Some("intel_pstate")
+            && matches!(
+                core.read_scaling_driver().as_deref(),
+                Some("intel_pstate" | "amd-pstate-epp")
+            )
             && core.read_scaling_governor().as_deref() == Some("performance")
     }
 }
