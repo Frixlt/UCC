@@ -201,6 +201,7 @@ private:
   QElapsedTimer m_controlsAge;
   bool m_metricsPending = false;
   unsigned m_monitorGeneration = 0;
+  unsigned m_controlWriteGen = 0;
 
   QString m_cpuUsage = "--";
   QString m_cpuTemp = "--";

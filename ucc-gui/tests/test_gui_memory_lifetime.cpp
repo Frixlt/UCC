@@ -241,10 +241,18 @@ private slots:
     tab.setWaterCoolerSupported( true );
     QVERIFY( subTabs->isTabVisible( 1 ) );
 
-    // Toggle water cooler checkbox ON -> polling starts.
+    // Toggle water cooler checkbox ON while hidden -> polling stays paused until shown.
     auto *enableCheck = tab.findChild< QCheckBox * >();
     QVERIFY( enableCheck != nullptr );
     enableCheck->setChecked( true );
+    QVERIFY( !pollTimer->isActive() );
+
+    // Showing the tab starts polling; hiding stops it.
+    tab.show();
+    QVERIFY( pollTimer->isActive() );
+    tab.hide();
+    QVERIFY( !pollTimer->isActive() );
+    tab.show();
     QVERIFY( pollTimer->isActive() );
 
     // Disable support while checkbox is still checked -> tab hidden AND timer stopped.

@@ -829,6 +829,7 @@ void ProfileManager::loadCustomProfilesFromSettings()
 
   if ( auto json = m_client->getCustomProfilesJSON() )
   {
+    ++m_customProfilesGen;
     parseNamedJsonArray(
       QByteArray::fromRawData( json->data(), static_cast< qsizetype >( json->size() ) ),
       m_customProfilesData, &m_customProfiles );

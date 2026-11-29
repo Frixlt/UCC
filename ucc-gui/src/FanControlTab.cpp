@@ -1025,8 +1025,12 @@ void FanControlTab::updateWaterCoolerPolling()
                    ( m_waterCoolerEnableCheckBox ? m_waterCoolerEnableCheckBox->isChecked() : false );
 
   if ( wcEnabled ) {
-    if ( !m_waterCoolerPollTimer->isActive() )
-      m_waterCoolerPollTimer->start( 2000 );
+    if ( isVisible() ) {
+      if ( !m_waterCoolerPollTimer->isActive() )
+        m_waterCoolerPollTimer->start( 2000 );
+    } else {
+      m_waterCoolerPollTimer->stop();
+    }
   } else {
     m_waterCoolerPollTimer->stop();
     onDisconnected();

@@ -53,6 +53,7 @@ SystemMonitor::SystemMonitor( UccdClient *client, QObject *parent )
     else
     {
       ++m_monitorGeneration;
+      ++m_controlWriteGen;
       m_metricsPending = false;
       m_brightnessPending = m_webcamPending = m_fnLockPending = false;
       resetMetrics();
@@ -376,10 +377,10 @@ void SystemMonitor::setDisplayBrightness( int brightness )
   m_queuedBrightness = -1;
   m_brightnessPending = true;
   ++m_brightnessRevision;
-  const auto generation = m_monitorGeneration;
+  const auto generation = m_controlWriteGen;
   QPointer<SystemMonitor> self(this);
   m_client->setDisplayBrightnessAsync(target, [this, self, target, generation](bool success) {
-    if (!self || generation != m_monitorGeneration) return;
+    if (!self || generation != m_controlWriteGen) return;
     m_brightnessPending = false;
     if (success) m_displayBrightness = target;
     if (m_queuedBrightness >= 0 && m_queuedBrightness != target) {
@@ -399,10 +400,10 @@ void SystemMonitor::setWebcamEnabled( bool enabled )
   m_queuedWebcamEnabled.reset();
   m_webcamPending = true;
   ++m_webcamRevision;
-  const auto generation = m_monitorGeneration;
+  const auto generation = m_controlWriteGen;
   QPointer< SystemMonitor > self( this );
   m_client->setWebcamEnabledAsync( target, this, [this, self, target, generation]( bool ok, const QString & ) {
-    if ( !self || generation != m_monitorGeneration )
+    if ( !self || generation != m_controlWriteGen )
       return;
     m_webcamPending = false;
     if ( ok )
@@ -427,10 +428,10 @@ void SystemMonitor::setFnLock( bool enabled )
   m_queuedFnLock.reset();
   m_fnLockPending = true;
   ++m_fnLockRevision;
-  const auto generation = m_monitorGeneration;
+  const auto generation = m_controlWriteGen;
   QPointer< SystemMonitor > self( this );
   m_client->setFnLockAsync( target, this, [this, self, target, generation]( bool ok, const QString & ) {
-    if ( !self || generation != m_monitorGeneration )
+    if ( !self || generation != m_controlWriteGen )
       return;
     m_fnLockPending = false;
     if ( ok )
@@ -643,7 +644,6 @@ void SystemMonitor::setMonitoringActive( bool active )
   {
     ++m_monitorGeneration;
     m_metricsPending = false;
-    m_brightnessPending = m_webcamPending = m_fnLockPending = false;
     m_monitoringActive = active;
     emit monitoringActiveChanged();
 
