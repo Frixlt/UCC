@@ -406,7 +406,15 @@ void MonitorTab::setupUI()
   // The control panel is secondary to the telemetry plots.
   auto *legendBox = FluentTheme::createCard();
   legendBox->setFixedWidth(205);
-  auto *legendLayout = new QGridLayout( legendBox );
+  auto *legendBoxOuter = new QVBoxLayout( legendBox );
+  legendBoxOuter->setContentsMargins( 0, 0, 0, 0 );
+  legendBoxOuter->setSpacing( 0 );
+  auto *legendScroll = new QScrollArea( legendBox );
+  legendScroll->setWidgetResizable( true );
+  legendScroll->setFrameShape( QFrame::NoFrame );
+  legendScroll->setHorizontalScrollBarPolicy( Qt::ScrollBarAlwaysOff );
+  auto *legendContent = new QWidget();
+  auto *legendLayout = new QGridLayout( legendContent );
   legendLayout->setContentsMargins(18,20,18,20);
   legendLayout->setVerticalSpacing(12);
   legendLayout->setHorizontalSpacing(12);
@@ -501,6 +509,8 @@ void MonitorTab::setupUI()
   legendLayout->addWidget( m_pauseLabel, row, col,1,2 );
 
   legendLayout->setRowStretch(row+1,1);
+  legendScroll->setWidget( legendContent );
+  legendBoxOuter->addWidget( legendScroll );
   mainLayout->addWidget(legendBox);
 
   // Per-group page (4 charts filling available space)
