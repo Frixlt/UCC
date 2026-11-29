@@ -871,14 +871,7 @@ impl UwccBackend {
     }
 
     fn tdp_reg(index: usize) -> Result<u16, PlatformError> {
-        match index {
-            0 => Ok(uwcc_ec_reg::PL1_WATTS),
-            1 => Ok(uwcc_ec_reg::PL2_WATTS),
-            2 => Ok(uwcc_ec_reg::PL4_WATTS),
-            _ => Err(PlatformError::InvalidArgument(
-                "Uniwill TDP channel index must be 0..=2",
-            )),
-        }
+        crate::uniwill_ec::tdp_reg(index)
     }
 
     fn is_chassis_0x1a(&self) -> bool {
@@ -888,11 +881,13 @@ impl UwccBackend {
     /// Sets or clears `mask` in EC register `reg` via read-modify-write, skipping the write
     /// if the register already has the desired bit state.
     fn rmw_ec_bits(&self, reg: u16, set_mask: u8, clear_mask: u8) -> Result<(), PlatformError> {
-        let prev = self.transport.ec_read(reg)?;
-        let next = (prev & !clear_mask) | set_mask;
-        if next != prev {
-            self.transport.ec_write(reg, next)?;
-        }
+        crate::uniwill_ec::rmw_ec_byte(
+            |a| self.transport.ec_read(a),
+            |a, v| self.transport.ec_write(a, v),
+            reg,
+            set_mask,
+            clear_mask,
+        )?;
         Ok(())
     }
 

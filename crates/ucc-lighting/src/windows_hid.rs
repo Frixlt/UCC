@@ -459,14 +459,7 @@ mod win_hid_ffi {
     const SP_DEVICE_INTERFACE_DETAIL_DATA_W_CB_SIZE: u32 = 6;
 
     #[allow(dead_code)]
-    #[repr(C)]
-    #[derive(Default)]
-    struct HidGuid {
-        data1: u32,
-        data2: u16,
-        data3: u16,
-        data4: [u8; 8],
-    }
+    type HidGuid = ucc_hardware::WinGuid;
 
     #[allow(dead_code)]
     #[repr(C)]

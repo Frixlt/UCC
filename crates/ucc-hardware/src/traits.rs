@@ -287,28 +287,6 @@ pub struct SysfsWrite {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RealSysfs;
 
-fn sysfs_error_to_io(err: crate::sysfs::SysfsError) -> std::io::Error {
-    match err {
-        crate::sysfs::SysfsError::NotFound(p) => std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            format!("Sysfs node not found: {}", p.display()),
-        ),
-        crate::sysfs::SysfsError::PermissionDenied(p) => std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!("Permission denied accessing sysfs node: {}", p.display()),
-        ),
-        crate::sysfs::SysfsError::UnsafePath(p) => std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!("Unsafe sysfs path: {}", p.display()),
-        ),
-        crate::sysfs::SysfsError::ParseError { path, reason } => std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("Parse error on {}: {reason}", path.display()),
-        ),
-        crate::sysfs::SysfsError::Io { source, .. } => source,
-    }
-}
-
 /// Sandboxed `Sysfs` implementation pinned to a specific [`crate::sysfs::SysfsRoot`].
 #[derive(Debug, Clone)]
 pub struct ScopedSysfs {
@@ -333,13 +311,13 @@ impl ScopedSysfs {
 
 impl Sysfs for ScopedSysfs {
     fn read(&self, path: &Path) -> Result<String, std::io::Error> {
-        self.root.read_string(path).map_err(sysfs_error_to_io)
+        self.root.read_string(path).map_err(std::io::Error::from)
     }
 
     fn write(&self, path: &Path, content: &str) -> Result<(), std::io::Error> {
         self.root
             .write_string(path, content)
-            .map_err(sysfs_error_to_io)
+            .map_err(std::io::Error::from)
     }
 
     fn exists(&self, path: &Path) -> bool {
@@ -347,7 +325,7 @@ impl Sysfs for ScopedSysfs {
     }
 
     fn read_dir(&self, path: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
-        self.root.read_dir(path).map_err(sysfs_error_to_io)
+        self.root.read_dir(path).map_err(std::io::Error::from)
     }
 }
 
@@ -389,14 +367,14 @@ fn with_sysfs_root<T>(
 impl Sysfs for RealSysfs {
     fn read(&self, path: &Path) -> Result<String, std::io::Error> {
         with_sysfs_root(path, |root, target| {
-            root.read_string(target).map_err(sysfs_error_to_io)
+            root.read_string(target).map_err(std::io::Error::from)
         })
     }
 
     fn write(&self, path: &Path, content: &str) -> Result<(), std::io::Error> {
         with_sysfs_root(path, |root, target| {
             root.write_string(target, content)
-                .map_err(sysfs_error_to_io)
+                .map_err(std::io::Error::from)
         })
     }
 
@@ -406,7 +384,7 @@ impl Sysfs for RealSysfs {
 
     fn read_dir(&self, path: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
         with_sysfs_root(path, |root, target| {
-            root.read_dir(target).map_err(sysfs_error_to_io)
+            root.read_dir(target).map_err(std::io::Error::from)
         })
     }
 }

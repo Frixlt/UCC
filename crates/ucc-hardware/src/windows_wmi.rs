@@ -33,39 +33,8 @@ pub const MIN_CHARGE_THRESHOLD_PERCENT: u8 = 20;
 /// Maximum allowed battery charge threshold percentage (`20..=100`).
 pub const MAX_CHARGE_THRESHOLD_PERCENT: u8 = 100;
 
-/// Uniwill EC register addresses exposed through ACPI `INOU0000` / `AcpiTest_MULong`.
-pub mod ec_reg {
-    pub const FAN_MANUAL_MODE: u16 = 0x0751;
-    pub const FAN_MANUAL_MODE_BIT: u8 = 1 << 7;
-    pub const CPU_FAN_DUTY: u16 = 0x1804;
-    pub const GPU_FAN_DUTY: u16 = 0x1809;
-    pub const CPU_TEMP_C: u16 = 0x043E;
-    pub const GPU_TEMP_C: u16 = 0x044F;
-    pub const PERF_MODE: u16 = 0x0752;
-    pub const FAN_BOOST: u16 = 0x0751;
-    pub const FAN_BOOST_BIT: u8 = 1 << 6;
-    pub const CUSTOM_MODE_ENABLE: u16 = 0x0727;
-    pub const CUSTOM_MODE_PL4D_BIT: u8 = 1 << 7;
-    pub const PL1_WATTS: u16 = 0x0783;
-    pub const PL2_WATTS: u16 = 0x0784;
-    pub const PL4_WATTS: u16 = 0x0785;
-    pub const CTGP_DB_CTRL: u16 = 0x0743;
-    pub const CTGP_DB_GENERAL_ENABLE_BIT: u8 = 1 << 0;
-    pub const CTGP_DB_DB_ENABLE_BIT: u8 = 1 << 1;
-    pub const CTGP_DB_CTGP_ENABLE_BIT: u8 = 1 << 2;
-    pub const CTGP_OFFSET_WATTS: u16 = 0x0744;
-    pub const DB_TPP_TARGET: u16 = 0x0745;
-    pub const DYNAMIC_BOOST_WATTS: u16 = 0x0746;
-    pub const FN_LOCK: u16 = 0x074E;
-    pub const FN_LOCK_BIT: u8 = 1 << 4;
-    pub const WEBCAM_SWITCH: u16 = 0x0761;
-    pub const LIGHTBAR_POWER: u16 = 0x0748;
-    pub const LIGHTBAR_APP_EXISTS_BIT: u8 = 1 << 0;
-    pub const LIGHTBAR_S0_OFF_BIT: u8 = 1 << 2;
-    pub const CHARGE_START_THRESHOLD: u16 = 0x07D0;
-    pub const CHARGE_END_THRESHOLD: u16 = 0x07B9;
-    pub const CHARGE_END_MASK: u8 = 0x7F;
-}
+/// Uniwill EC register addresses accessible over `AcpiTest_MULong::GetSetULong` (canonical shared map).
+pub use crate::uniwill_ec::reg as ec_reg;
 
 /// Windows driver signing / deployment requirement for each Uniwill WMI feature (`ADR-06`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -462,21 +431,17 @@ impl WindowsWmiEcBackend {
     }
 
     fn tdp_reg(idx: usize) -> Result<u16, PlatformError> {
-        match idx {
-            0 => Ok(ec_reg::PL1_WATTS),
-            1 => Ok(ec_reg::PL2_WATTS),
-            2 => Ok(ec_reg::PL4_WATTS),
-            _ => Err(PlatformError::InvalidArgument("Invalid TDP channel index")),
-        }
+        crate::uniwill_ec::tdp_reg(idx)
     }
 
     fn rmw_ec_bits(&self, addr: u16, set_mask: u8, clear_mask: u8) -> Result<u8, PlatformError> {
-        let prev = self.transport.read_ec_byte(addr)?;
-        let next = (prev & !clear_mask) | set_mask;
-        if next != prev {
-            self.transport.write_ec_byte(addr, next)?;
-        }
-        Ok(prev)
+        crate::uniwill_ec::rmw_ec_byte(
+            |a| self.transport.read_ec_byte(a),
+            |a, v| self.transport.write_ec_byte(a, v),
+            addr,
+            set_mask,
+            clear_mask,
+        )
     }
 
     fn is_pl4_doubled(&self) -> Result<bool, PlatformError> {
@@ -1017,13 +982,7 @@ mod win32_wmi {
     const VT_I8: u16 = 20;
     const VT_UI8: u16 = 21;
 
-    #[repr(C)]
-    struct Guid {
-        data1: u32,
-        data2: u16,
-        data3: u16,
-        data4: [u8; 8],
-    }
+    type Guid = crate::WinGuid;
 
     // CLSID_WbemLocator = {4590f811-1d3a-11d0-891f-00aa004b2e24}
     const CLSID_WBEM_LOCATOR: Guid = Guid {

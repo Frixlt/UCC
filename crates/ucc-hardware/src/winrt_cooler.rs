@@ -10,46 +10,11 @@
 use crate::bluez_cooler::{detect_lct_model, LctDeviceModel, SavedCoolerIdentity};
 use crate::cooler::{BleTransport, CoolerError, CoolerPacketEncoder};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
-/// WinRT / COM 128-bit GUID matching Windows `GUID` ABI layout (`Data1`, `Data2`, `Data3`, `Data4`).
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct WinRtGuid {
-    pub data1: u32,
-    pub data2: u16,
-    pub data3: u16,
-    pub data4: [u8; 8],
-}
-
-impl WinRtGuid {
-    /// Formats this GUID as a canonical lowercase hyphenated RFC 4122 UUID string.
-    pub fn to_uuid_string(&self) -> String {
-        self.to_string()
-    }
-}
-
-impl fmt::Display for WinRtGuid {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-            self.data1,
-            self.data2,
-            self.data3,
-            self.data4[0],
-            self.data4[1],
-            self.data4[2],
-            self.data4[3],
-            self.data4[4],
-            self.data4[5],
-            self.data4[6],
-            self.data4[7],
-        )
-    }
-}
+/// WinRT / COM 128-bit GUID matching Windows `GUID` ABI layout, aliased to [`crate::WinGuid`].
+pub type WinRtGuid = crate::WinGuid;
 
 /// Nordic UART Service (NUS) WinRT GUID (`6e400001-b5a3-f393-e0a9-e50e24dcca9e`).
 pub const NORDIC_UART_SERVICE_GUID: WinRtGuid = WinRtGuid {

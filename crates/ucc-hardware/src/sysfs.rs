@@ -461,6 +461,39 @@ impl SysfsValue for String {
     }
 }
 
+/// Parses a single Linux CPU range token (`"N"` or `"A-B"`) within `0..=4096`.
+pub(crate) fn parse_cpu_range_token(token: &str) -> Result<(u32, u32), String> {
+    let t = token.trim();
+    if t.is_empty() {
+        return Err("Empty segment in range list".to_string());
+    }
+    if let Some((start_s, end_s)) = t.split_once('-') {
+        let start = start_s
+            .trim()
+            .parse::<i32>()
+            .map_err(|e| format!("Invalid range start '{start_s}': {e}"))?;
+        let end = end_s
+            .trim()
+            .parse::<i32>()
+            .map_err(|e| format!("Invalid range end '{end_s}': {e}"))?;
+        if start > end {
+            return Err(format!("Inverted range: '{start}-{end}'"));
+        }
+        if !(0..=4096).contains(&start) || !(0..=4096).contains(&end) {
+            return Err(format!("Range out of sane CPU boundaries: '{start}-{end}'"));
+        }
+        Ok((start as u32, end as u32))
+    } else {
+        let cpu = t
+            .parse::<i32>()
+            .map_err(|e| format!("Invalid CPU index '{t}': {e}"))?;
+        if !(0..=4096).contains(&cpu) {
+            return Err(format!("CPU index out of sane boundaries: '{cpu}'"));
+        }
+        Ok((cpu as u32, cpu as u32))
+    }
+}
+
 /// Parser for Linux CPU range syntax (e.g. "0-7" or "0,2,4-7" or "0-3,8-11").
 pub fn parse_cpu_range(s: &str) -> Result<Vec<i32>, String> {
     let trimmed = s.trim();
@@ -470,39 +503,9 @@ pub fn parse_cpu_range(s: &str) -> Result<Vec<i32>, String> {
 
     let mut result = Vec::new();
     for token in trimmed.split(',') {
-        let t = token.trim();
-        if t.is_empty() {
-            return Err("Empty segment in range list".to_string());
-        }
-
-        if let Some((start_s, end_s)) = t.split_once('-') {
-            let start = start_s
-                .trim()
-                .parse::<i32>()
-                .map_err(|e| format!("Invalid range start '{start_s}': {e}"))?;
-            let end = end_s
-                .trim()
-                .parse::<i32>()
-                .map_err(|e| format!("Invalid range end '{end_s}': {e}"))?;
-
-            if start > end {
-                return Err(format!("Inverted range: '{start}-{end}'"));
-            }
-            if !(0..=4096).contains(&start) || !(0..=4096).contains(&end) {
-                return Err(format!("Range out of sane CPU boundaries: '{start}-{end}'"));
-            }
-
-            for cpu in start..=end {
-                result.push(cpu);
-            }
-        } else {
-            let cpu = t
-                .parse::<i32>()
-                .map_err(|e| format!("Invalid CPU index '{t}': {e}"))?;
-            if !(0..=4096).contains(&cpu) {
-                return Err(format!("CPU index out of sane boundaries: '{cpu}'"));
-            }
-            result.push(cpu);
+        let (start, end) = parse_cpu_range_token(token)?;
+        for cpu in start..=end {
+            result.push(cpu as i32);
         }
     }
 

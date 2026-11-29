@@ -10,7 +10,9 @@ pub mod platform;
 pub mod sysfs;
 pub mod telemetry;
 pub mod traits;
+pub(crate) mod uniwill_ec;
 pub mod uwcc;
+mod win_guid;
 pub mod windows_display;
 pub mod windows_lid;
 pub mod windows_power;
@@ -100,6 +102,7 @@ pub use uwcc::{
     UWCC_NR_EC_WRITE, UWCC_NR_GET_INFO, UWCC_NR_GPU_POWER, UWCC_NR_MUX_GET, UWCC_NR_MUX_SET,
     UWCC_NR_PWUP, UWCC_NR_SMRW, UWCC_SMRW_MAX_LEN, UWCC_WMI_RING_CAPACITY,
 };
+pub use win_guid::WinGuid;
 pub use windows_display::{
     DisplayModeSpec, MockWindowsDisplayTransport, WindowsDisplayController, WindowsDisplayError,
     WindowsDisplayTransport, WindowsDisplayWrite,

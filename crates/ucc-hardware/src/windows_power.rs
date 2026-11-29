@@ -12,52 +12,8 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
-/// Binary-compatible Windows `GUID` structure (`repr(C)`).
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct PowerGuid {
-    pub data1: u32,
-    pub data2: u16,
-    pub data3: u16,
-    pub data4: [u8; 8],
-}
-
-impl PowerGuid {
-    /// Constructs a `PowerGuid` from its canonical Windows GUID fields.
-    pub const fn new(data1: u32, data2: u16, data3: u16, data4: [u8; 8]) -> Self {
-        Self {
-            data1,
-            data2,
-            data3,
-            data4,
-        }
-    }
-
-    /// Encodes the GUID in Windows little-endian wire layout.
-    pub const fn to_le_bytes(self) -> [u8; 16] {
-        let d1 = self.data1.to_le_bytes();
-        let d2 = self.data2.to_le_bytes();
-        let d3 = self.data3.to_le_bytes();
-        [
-            d1[0],
-            d1[1],
-            d1[2],
-            d1[3],
-            d2[0],
-            d2[1],
-            d3[0],
-            d3[1],
-            self.data4[0],
-            self.data4[1],
-            self.data4[2],
-            self.data4[3],
-            self.data4[4],
-            self.data4[5],
-            self.data4[6],
-            self.data4[7],
-        ]
-    }
-}
+/// Binary-compatible Windows `GUID` structure (`repr(C)`), aliased to [`crate::WinGuid`].
+pub type PowerGuid = crate::WinGuid;
 
 /// Processor power settings subgroup (`{54533251-82BE-4824-96C1-47B60B740D00}`).
 pub const GUID_PROCESSOR_SETTINGS_SUBGROUP: PowerGuid = PowerGuid::new(

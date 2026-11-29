@@ -259,11 +259,13 @@ impl RamFanController {
     }
 
     fn rmw_ec_bits(&self, addr: u16, set_mask: u8, clear_mask: u8) -> Result<(), PlatformError> {
-        let prev = self.transport.ec_read(addr)?;
-        let next = (prev & !clear_mask) | set_mask;
-        if next != prev {
-            self.transport.ec_write(addr, next)?;
-        }
+        crate::uniwill_ec::rmw_ec_byte(
+            |a| self.transport.ec_read(a),
+            |a, v| self.transport.ec_write(a, v),
+            addr,
+            set_mask,
+            clear_mask,
+        )?;
         Ok(())
     }
 
@@ -418,11 +420,8 @@ impl RamFanController {
                     "RamFan 1.5 verification failed: EC[0x0F30..=0x0F31] are zero",
                 ));
             }
-            // 5. Latch custom table.
-            self.transport.ec_write(
-                reg::AP_OEM_6,
-                disarmed_oem6 | flags::ENABLE_UNIVERSAL_FAN_CTRL,
-            )?;
+            // 5. Latch custom table via fresh RMW so concurrent EC updates to 0x07C6 (e.g. BIT(6)) are preserved.
+            self.rmw_ec_bits(reg::AP_OEM_6, flags::ENABLE_UNIVERSAL_FAN_CTRL, 0)?;
             Ok(())
         })();
 

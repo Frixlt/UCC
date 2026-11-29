@@ -166,24 +166,8 @@ impl CpuTopology {
 pub fn parse_cpu_range_list(s: &str) -> Vec<u32> {
     let mut ids = Vec::new();
     for token in s.trim().split(',') {
-        let token = token.trim();
-        if token.is_empty() {
-            continue;
-        }
-        if let Some((start_s, end_s)) = token.split_once('-') {
-            if let (Ok(start), Ok(end)) =
-                (start_s.trim().parse::<u32>(), end_s.trim().parse::<u32>())
-            {
-                if start <= end && end <= 4096 {
-                    for i in start..=end {
-                        ids.push(i);
-                    }
-                }
-            }
-        } else if let Ok(val) = token.parse::<u32>() {
-            if val <= 4096 {
-                ids.push(val);
-            }
+        if let Ok((start, end)) = crate::sysfs::parse_cpu_range_token(token) {
+            ids.extend(start..=end);
         }
     }
     ids.sort_unstable();

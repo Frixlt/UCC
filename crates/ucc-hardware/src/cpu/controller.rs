@@ -6,28 +6,6 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-fn sysfs_error_to_io(err: SysfsError) -> std::io::Error {
-    match err {
-        SysfsError::NotFound(p) => std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            format!("Sysfs node not found: {}", p.display()),
-        ),
-        SysfsError::PermissionDenied(p) => std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!("Permission denied accessing sysfs node: {}", p.display()),
-        ),
-        SysfsError::UnsafePath(p) => std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!("Unsafe sysfs path: {}", p.display()),
-        ),
-        SysfsError::ParseError { path, reason } => std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("Parse error on {}: {reason}", path.display()),
-        ),
-        SysfsError::Io { source, .. } => source,
-    }
-}
-
 fn make_sysfs_root(base: &Path) -> Arc<SysfsRoot> {
     if base.starts_with("/sys") || base.starts_with("/proc") {
         Arc::new(SysfsRoot::production())
@@ -115,7 +93,7 @@ impl LogicalCpu {
         let path = self.cpufreq_path.join(node);
         self.sysfs
             .write_string(self.resolve_for_sysfs(&path), data)
-            .map_err(sysfs_error_to_io)
+            .map_err(std::io::Error::from)
     }
 
     fn read_cpufreq_u32(&self, node: &str) -> Option<u32> {
@@ -154,7 +132,7 @@ impl LogicalCpu {
         match self.write_cpu_node("online", if online { "1" } else { "0" }) {
             Ok(()) => Ok(()),
             Err(SysfsError::NotFound(_)) if online => Ok(()), // Non-hotpluggable core 0
-            Err(err) => Err(sysfs_error_to_io(err)),
+            Err(err) => Err(err.into()),
         }
     }
 
@@ -809,7 +787,7 @@ impl CpuController {
 
     pub fn write_intel_pstate_no_turbo(&self, val: bool) -> Result<(), std::io::Error> {
         self.write_rel("intel_pstate/no_turbo", if val { "1" } else { "0" })
-            .map_err(sysfs_error_to_io)
+            .map_err(std::io::Error::from)
     }
 
     pub fn read_intel_hwp_dynamic_boost(&self) -> Option<bool> {
@@ -826,7 +804,7 @@ impl CpuController {
             "intel_pstate/hwp_dynamic_boost",
             if val { "1" } else { "0" },
         )
-        .map_err(sysfs_error_to_io)
+        .map_err(std::io::Error::from)
     }
 
     pub fn has_boost(&self) -> bool {
@@ -835,7 +813,7 @@ impl CpuController {
 
     pub fn write_boost(&self, val: bool) -> Result<(), std::io::Error> {
         self.write_rel("cpufreq/boost", if val { "1" } else { "0" })
-            .map_err(sysfs_error_to_io)
+            .map_err(std::io::Error::from)
     }
 }
 
