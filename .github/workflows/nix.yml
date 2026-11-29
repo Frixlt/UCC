@@ -9,7 +9,6 @@ on:
       - 'flake.nix'
       - 'flake.lock'
       - 'package.nix'
-      - 'default.nix'
       - 'treefmt.nix'
       - 'nix/**'
       - 'Cargo.toml'
@@ -28,7 +27,7 @@ jobs:
     name: nix flake check, module eval & build .#ucc
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@v21

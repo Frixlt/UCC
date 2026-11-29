@@ -12,9 +12,6 @@
 
 **ucc-rusted** — набор системного управления для ноутбуков Uniwill, Clevo, Mechrevo и TUXEDO под Linux (`x86_64`), перенесённый с C++ на Rust из Uniwill Control Center (`UCC`). Фоновый демон, аппаратные бэкенды (ioctl, sysfs, procfs, BlueZ, NVML), контроллер подсветки, CLI, системный трей, сессионный агент и утилиты сна/восстановления реализованы на Rust (MSRV `1.89`, edition `2021`). Окно настроек (`ucc-gui`) является автономным D-Bus-клиентом на `C++20 / Qt6` без зависимостей `KF6` и `QML` согласно `ADR-01`.
 
-<!-- SCREENSHOT PLACEHOLDER: screenshots/current/dark/overview.png -->
-> **Слот главного скриншота (`Overview`, тёмная тема):** `screenshots/current/dark/overview.png`
-
 ---
 
 ## Область проекта и архитектура процессов
@@ -53,51 +50,29 @@
 
 ---
 
-## Разделы GUI и слоты для скриншотов
+## Разделы GUI
 
-Интерфейс `ucc-gui` содержит 10 рабочих вкладок и баннер предупреждения о состоянии драйвера на вкладке `Overview`. Слоты ниже соответствуют путям из [`screenshots/current/manifest.json`](screenshots/current/manifest.json) (разрешение `1440x1000`, изолированная D-Bus-фикстура в режиме `offscreen`, без записи в реальное оборудование).
+Интерфейс `ucc-gui` содержит 11 рабочих вкладок и баннер предупреждения о состоянии драйвера на вкладке `Overview`:
 
-<!-- SCREENSHOT PLACEHOLDER: screenshots/current/dark/overview.png -->
-<!-- SCREENSHOT PLACEHOLDER: screenshots/current/light/overview.png -->
-<!-- SCREENSHOT PLACEHOLDER: screenshots/current/dark/profiles.png -->
-<!-- SCREENSHOT PLACEHOLDER: screenshots/current/light/profiles.png -->
-<!-- SCREENSHOT PLACEHOLDER: screenshots/current/dark/cooler-settings.png -->
-<!-- SCREENSHOT PLACEHOLDER: screenshots/current/light/cooler-settings.png -->
-<!-- SCREENSHOT PLACEHOLDER: screenshots/current/dark/watercool-settings.png -->
-<!-- SCREENSHOT PLACEHOLDER: screenshots/current/light/watercool-settings.png -->
-<!-- SCREENSHOT PLACEHOLDER: screenshots/current/dark/keyboard-hardware.png -->
-<!-- SCREENSHOT PLACEHOLDER: screenshots/current/light/keyboard-hardware.png -->
-<!-- SCREENSHOT PLACEHOLDER: screenshots/current/dark/lightbar.png -->
-<!-- SCREENSHOT PLACEHOLDER: screenshots/current/light/lightbar.png -->
-<!-- SCREENSHOT PLACEHOLDER: screenshots/current/dark/power-devices.png -->
-<!-- SCREENSHOT PLACEHOLDER: screenshots/current/light/power-devices.png -->
-<!-- SCREENSHOT PLACEHOLDER: screenshots/current/dark/battery-processes.png -->
-<!-- SCREENSHOT PLACEHOLDER: screenshots/current/light/battery-processes.png -->
-<!-- SCREENSHOT PLACEHOLDER: screenshots/current/dark/monitor.png -->
-<!-- SCREENSHOT PLACEHOLDER: screenshots/current/light/monitor.png -->
-<!-- SCREENSHOT PLACEHOLDER: screenshots/current/dark/about.png -->
-<!-- SCREENSHOT PLACEHOLDER: screenshots/current/light/about.png -->
-<!-- SCREENSHOT PLACEHOLDER: screenshots/current/dark/driver-warning.png -->
-<!-- SCREENSHOT PLACEHOLDER: screenshots/current/light/driver-warning.png -->
+| Вкладка / состояние GUI | Содержимое |
+| --- | --- |
+| Overview | Телеметрия CPU/GPU, активный профиль, быстрые контролы водянки, статус драйвера |
+| Profiles | Ядра и частоты CPU, лимиты мощности, TCC/Dynamic Boost, зарядка, частота экрана, клавиатура, привязка профилей |
+| Cooler Settings | Температурные кривые CPU/GPU, копирование/сохранение пресетов, совместная скорость `sameSpeed` |
+| Watercool Settings | Подключение Bluetooth LCT, ручное управление вентилятором и помпой, LED, кривые |
+| Keyboard & Hardware | Поклавишный RGB-редактор, яркость, аппаратные переключатели (веб-камера, Fn Lock, экран) |
+| Lightbar | Цвет и яркость по режимам питания, 5 анимаций уведомлений, Silent, Welcome, Test |
+| Power & Devices | Раздельные политики CPU и устройств для AC / Type-C / Battery (governor, EPP, turbo, ASPM, PCI/USB PM, Wi-Fi) |
+| Battery & Processes | Расход батареи (Вт), пользовательские процессы NVIDIA, параметры запуска и частоты KDE |
+| Monitor | Графики истории (температура, мощность, частоты, обороты, напряжение), масштаб и маркеры |
+| Experimental | Ремаппер аппаратных WMI-клавиш и экспериментальные параметры EC/платформы |
+| About | Версия и коммит сборки, версия Qt, ссылки на исходники, авторы, лицензии, журналы |
+| Driver Warning | Красный баннер на `Overview` при сбое проверки `uwcc_rs` / `tuxedo-drivers` |
 
-| Вкладка / состояние GUI | Содержимое | Слот (тёмная тема) | Слот (светлая тема) |
-| --- | --- | --- | --- |
-| Overview | Телеметрия CPU/GPU, активный профиль, быстрые контролы водянки, статус драйвера | `screenshots/current/dark/overview.png` | `screenshots/current/light/overview.png` |
-| Profiles | Ядра и частоты CPU, лимиты мощности, зарядка, частота экрана, клавиатура, привязка профилей | `screenshots/current/dark/profiles.png` | `screenshots/current/light/profiles.png` |
-| Cooler Settings | Температурные кривые CPU/GPU, копирование/сохранение пресетов, совместная скорость `sameSpeed` | `screenshots/current/dark/cooler-settings.png` | `screenshots/current/light/cooler-settings.png` |
-| Watercool Settings | Подключение Bluetooth LCT, ручное управление вентилятором и помпой, LED, кривые | `screenshots/current/dark/watercool-settings.png` | `screenshots/current/light/watercool-settings.png` |
-| Keyboard & Hardware | Поклавишный RGB-редактор, яркость, аппаратные переключатели (веб-камера, Fn Lock, экран) | `screenshots/current/dark/keyboard-hardware.png` | `screenshots/current/light/keyboard-hardware.png` |
-| Lightbar | Цвет и яркость по режимам питания, 5 анимаций уведомлений, Silent, Welcome, Test | `screenshots/current/dark/lightbar.png` | `screenshots/current/light/lightbar.png` |
-| Power & Devices | Раздельные политики CPU и устройств для AC / Type-C / Battery (governor, EPP, turbo, ASPM, PCI/USB PM, Wi-Fi) | `screenshots/current/dark/power-devices.png` | `screenshots/current/light/power-devices.png` |
-| Battery & Processes | Расход батареи (Вт), пользовательские процессы NVIDIA, параметры запуска и частоты KDE | `screenshots/current/dark/battery-processes.png` | `screenshots/current/light/battery-processes.png` |
-| Monitor | Графики истории (температура, мощность, частоты, обороты, напряжение), масштаб и маркеры | `screenshots/current/dark/monitor.png` | `screenshots/current/light/monitor.png` |
-| About | Версия и коммит сборки, версия Qt, ссылки на исходники, авторы, лицензии, журналы | `screenshots/current/dark/about.png` | `screenshots/current/light/about.png` |
-| Driver Warning | Красный баннер на `Overview` при сбое проверки `tuxedo-drivers` / аппаратного интерфейса | `screenshots/current/dark/driver-warning.png` | `screenshots/current/light/driver-warning.png` |
-
-Повторная генерация галереи на изолированной шине D-Bus:
+Генерация локальной галереи на изолированной шине D-Bus:
 
 ```bash
-python3 contrib/frixit/capture-gallery.py --build build --output screenshots/current
+cargo run -p xtask -- capture-gallery --build build --output artifacts/gallery
 ```
 
 ---
@@ -108,8 +83,8 @@ python3 contrib/frixit/capture-gallery.py --build build --output screenshots/cur
 - **Основная проверенная система**: **MECHREVO YAOSHI Series-X6AR55xY** (Intel Core Ultra 9 275HX, NVIDIA RTX 5080 Laptop, CachyOS, Qt 6.12, KDE Wayland). Таблицы устройств upstream для Uniwill/Clevo/TUXEDO сохранены; полное повторное тестирование на остальных моделях не проводилось.
 - **Физическая калибровка клавиатуры Mechrevo**: сохранены разреженные физические индексы LED: Enter = `56`, левый Shift = `21`, левый Ctrl = `0`.
 - **Водяное охлаждение по Bluetooth (LCT)**: поддерживается на совместимых шасси Uniwill (`STELLARIS1XI04`, `STEPOL1XA04`, `STELLARIS1XI05`, `STELLARIS16I06`, `STELLARIS17I06`, `STELLARIS16A07`, `STELLARIS16I07`, `PCS_X6FR559Y`, `XNE16A25`, `XNE16E25`) через BlueZ GATT.
-- **Требования к драйверу ядра**: `ucc-rusted` не включает модули ядра. Необходимы отдельно установленные совместимые `tuxedo-drivers` и заголовки текущего ядра (DKMS). Инструкции по восстановлению для Linux 7.3 приведены в [`contrib/frixit/drivers/README.md`](contrib/frixit/drivers/README.md), полная матрица устройств — в [`docs/HARDWARE_MATRIX.md`](docs/HARDWARE_MATRIX.md).
-- **Исключённые функции**: принудительное ограничение температуры CPU и утилита `gpu-run` не перенесены. Необязательный пресет вентиляторов на 85 °C ([`contrib/frixit/fan-max-performance-85.json`](contrib/frixit/fan-max-performance-85.json)) выводит вентиляторы на 100% при 85 °C и не ограничивает температуру процессора.
+- **Требования к драйверу ядра**: установите либо встроенный DKMS-драйвер `uwcc-rs` (см. [`docs/UWCC_DRIVER.md`](docs/UWCC_DRIVER.md)), либо совместимые `tuxedo-drivers` и заголовки текущего ядра. Полная матрица устройств — в [`docs/HARDWARE_MATRIX.md`](docs/HARDWARE_MATRIX.md).
+- **Исключённые функции**: утилита `gpu-run` не перенесена намеренно.
 
 ---
 

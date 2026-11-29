@@ -104,10 +104,6 @@ UCC_INTEROP_DAEMON_BIN=/tmp/ucc-cargo-target/debug/examples/interop_daemon \
 - **19 C++ unit tests**: `test_session_telemetry`, `test_process_terminator`, `test_state_utils`, `test_sleep_state`, `test_lightbar`, `test_driver_health`, `test_notification_monitor`, `test_power_policy`, `test_cpu_selection`, `test_power_devices`, `test_lid_wakeup`, `test_gpu_sysfs`, `test_display_backlight`, `test_keyboard_controller`, `test_fan_profile`, `test_profile_manager`, `test_settings_manager`, `test_metrics_history`, `test_aquaris_selection`.
 - **14 Python CTest suites**: `test_deployment`, `test_prepare_deployment`, `test_desktop_transition`, `test_import_check`, `test_sleep_install`, `test_tcc_import`, `test_controlcenter_migration`, `test_control_authorization`, `test_watercooler_override`, `test_device_identification`, `test_bluetooth_retry`, `test_bluetooth_startup`, `test_display_identity`, `test_contrib_packaging`.
   - Note: `tests/` contains **15** `test_*.py` files in total. The 15th file, `tests/test_ite8291_brightness.py`, is a standalone kernel-driver callback harness invoked manually against a patched `tuxedo-drivers` source tree (`python3 tests/test_ite8291_brightness.py /path/to/tuxedo-drivers`).
-  - Additionally, `PKGBUILD` executes the Mechrevo migration test:
-    ```bash
-    python3 contrib/mechrevo/tests/test_migration.py
-    ```
 - **3 session-agent D-Bus tests**: `test_driver_alert`, `test_refresh_advisor_modes`, `test_refresh_advisor_lifecycle`.
 - **4 GNOME Shell tests**:
   - 1 GJS test (when `gjs` is installed): `test_gnome_async` (`tests/test_gnome_async.js` via `tests/run_gnome_async_test.sh`);
@@ -201,7 +197,7 @@ UCC_FIXTURES_DIR=/tmp/ucc-fixtures cargo run -p xtask -- build-fixtures
 
 | Source | Artifact | Purpose & Control Environment Variables |
 | --- | --- | --- |
-| `stand-fixtures/open-ancestor.c`, `extra-fixtures/open-ancestor.c` | `stand/open-ancestor.so`, `extra/open-ancestor.so` | Intercepts `open64` (`O_WRONLY`) on `UCC_E1_SWAP_OPEN_PATH`: renames parent directory `UCC_E1_SWAP_ANCESTOR` and replaces it with a symlink to `UCC_E1_SWAP_DESTINATION` (ancestor TOCTOU defense test) |
+| `extra-fixtures/open-ancestor.c` | `extra/open-ancestor.so` | Intercepts `open64` (`O_WRONLY`) on `UCC_E1_SWAP_OPEN_PATH`: renames parent directory `UCC_E1_SWAP_ANCESTOR` and replaces it with a symlink to `UCC_E1_SWAP_DESTINATION` (ancestor TOCTOU defense test) |
 | `stand-fixtures/open-swap.c` | `stand/open-swap.so` | Intercepts `open64` (`O_WRONLY`) on `UCC_AUDIT_SWAP_TARGET`: performs `unlink` + `symlink` to `UCC_AUDIT_SWAP_DESTINATION` (target-file TOCTOU defense test) |
 | `stand-fixtures/nvml.c` | `stand/libnvidia-ml.so.1` | Mock NVML tracking refcounts (`nvmlAuditRefCount`) and sleeping-GPU probes (`nvmlAuditSleepingProbes`). Controls: `UCC_E1_FIXTURE_SLOW_INIT`, `UCC_AUDIT_FAIL_FIRST_NVML_COUNT`, `UCC_E1_FIXTURE_REVERSED_ORDER`, `UCC_AUDIT_REVERSED_NVML_INDEX` |
 | `extra-fixtures/nvml.c` | `extra/index/libnvidia-ml.so.1` | Extended mock NVML without `nvmlDeviceGetHandleByPciBusId_v2` (index fallback, hotplug swap via `UCC_E16_FIXTURE_HOTPLUG_FROM`/`TO`, `UCC_E16_FIXTURE_FORWARD_ORDER`) |

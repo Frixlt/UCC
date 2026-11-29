@@ -830,17 +830,6 @@ fn build_fixtures() -> Result<PathBuf, Box<dyn std::error::Error>> {
             stand_dir.join("open-swap.so").into_os_string(),
         ],
     )?;
-    run_cmd(
-        "cc",
-        [
-            OsString::from("-shared"),
-            OsString::from("-fPIC"),
-            stand_src.join("open-ancestor.c").into_os_string(),
-            OsString::from("-ldl"),
-            OsString::from("-o"),
-            stand_dir.join("open-ancestor.so").into_os_string(),
-        ],
-    )?;
 
     let extra_src = root.join("extra-fixtures");
     run_cmd(

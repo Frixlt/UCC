@@ -570,3 +570,29 @@ gdbus monitor --system \
   --dest com.uniwill.uccd \
   --object-path /com/uniwill/uccd
 ```
+
+---
+
+## v1.0.0 Extended Platform, Schema & D-Bus Contract
+
+### PlatformBackend Extensions (`crates/ucc-hardware/src/platform.rs`)
+- `read_tcc_offset(&self) -> Result<u8, PlatformError>` — returns offset in °C from TjMax (e.g. `10` for `95 °C` at `TjMax = 105 °C`; on chassis `0x1A` reads `0x0463 & 0x7F`).
+- `set_tcc_offset(&self, offset_c: u8) -> Result<(), PlatformError>` — on `0x1A` writes `0x80 | offset_c` to `0x0786` (valid range `0..=40`; user-facing `80..=105 °C` maps to `0..=25`).
+- `read_dynamic_boost_watts(&self) -> Result<i32, PlatformError>` — on `0x1A` reads `0x07D5` live or `0x0746`.
+- `set_dynamic_boost_watts(&self, watts: i32) -> Result<(), PlatformError>` — on `0x1A` writes `0x0743 BIT(1)`, `0x0745 = 0xFF/0x00`, `0x0746 = watts`, `PWDB`.
+- `read_pmsc_mode(&self) -> Result<&'static str, PlatformError>` — returns one of `"office"`, `"gaming"`, `"turbo"`, `"custom"`.
+
+### Profile & Settings Schema Extensions (`crates/ucc-core/`, `crates/ucc-config/`)
+- `ProfileCpu.maxTempC` (`Option<u8>`, range `80..=105`, `None` = leave TCC unchanged).
+- `UccProfile.nvidia_ctgp_offset` (`Option<i32>`, range `0..=1000`) and `nvidiaDynamicBoostW` (`Option<u8>`, range `0..=25`).
+- `UccSettings` persisted top-level fields (optional, omitted when `None`): `waterCoolerEnabled`, `waterCoolerLed`, `fnLockEnabled`, `sensorDataCollection`, `dgpuD0Metrics`, `monitorHistoryHorizonSeconds` (`1..=86400`), and `experimental`:
+  - `experimental.modeButton0x00b0Action`: `"firmware"` (default), `"cycle_profiles"`, `"toggle_custom_max"`, `"emit_key_f14"`.
+  - `experimental.hotkeyActions`: map from `VALID_HOTKEY_IDS` (`fn_f2`, `fn_f4`, `fn_f6`, `fn_f7`, `camera`, `fan_boost`, `mode_button`) to `VALID_HOTKEY_ACTIONS` (`default`, `firmware`, `disabled`, `lock_screen`, `cycle_profiles`, `toggle_custom_max`, `toggle_webcam`, `toggle_win_lock`, `emit_key_f13`..`emit_key_f20`).
+
+### D-Bus / IPC Extensions (`com.uniwill.uccd`)
+- `GetCpuPowerValuesJSON() -> s`: optional `"pl1W"`, `"pl2W"`, `"pl4W"`, `"tccLimitC"`, `"pmscMode"` (`"office"|"gaming"|"turbo"|"custom"`).
+- `GetDGpuInfoValuesJSON() -> s`: optional `"ctgpW"`, `"dynamicBoostW"`.
+- `GetSystemInfoJSON() -> s`: `"tccSupported"`, `"tccMinC": 80`, `"tccMaxC": 105`, `"tccOffset"`, `"tccLimitC"` (`105 - tccOffset`).
+- Experimental & hotkey methods (`Read` for getters, `ManageHardware` for setters):
+  - `GetModeButtonAction() -> s`, `SetModeButtonAction(action: s) -> b`
+  - `GetHotkeyActionsJSON() -> s`, `SetHotkeyAction(key: s, action: s) -> b`

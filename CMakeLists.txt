@@ -231,22 +231,10 @@ if( BUILD_GNOME )
   )
 endif()
 
-# Icon install (all sizes)
+# Icon install (scalable SVGs)
 install(FILES
   icons/ucc-gui.svg
-  icons/ucc-gui_16.svg
-  icons/ucc-gui_24.svg
-  icons/ucc-gui_32.svg
-  icons/ucc-gui_48.svg
-  icons/ucc-gui_64.svg
-  icons/ucc-gui_128.svg
   icons/ucc-tray.svg
-  icons/ucc-tray_16.svg
-  icons/ucc-tray_24.svg
-  icons/ucc-tray_32.svg
-  icons/ucc-tray_48.svg
-  icons/ucc-tray_64.svg
-  icons/ucc-tray_128.svg
   DESTINATION share/icons/hicolor/scalable/apps
 )
 

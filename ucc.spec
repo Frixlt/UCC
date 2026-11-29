@@ -108,21 +108,9 @@ systemctl daemon-reload > /dev/null 2>&1 || true
 %{_datadir}/polkit-1/actions/com.uniwill.uccd.policy
 %dir %{_sysconfdir}/ucc
 %{_datadir}/applications/ucc-gui.desktop
-# Icons (SVG and PNG, all sizes)
+# Icons (scalable SVG and sized PNGs)
 %{_datadir}/icons/hicolor/scalable/apps/ucc-gui.svg
-%{_datadir}/icons/hicolor/scalable/apps/ucc-gui_16.svg
-%{_datadir}/icons/hicolor/scalable/apps/ucc-gui_24.svg
-%{_datadir}/icons/hicolor/scalable/apps/ucc-gui_32.svg
-%{_datadir}/icons/hicolor/scalable/apps/ucc-gui_48.svg
-%{_datadir}/icons/hicolor/scalable/apps/ucc-gui_64.svg
-%{_datadir}/icons/hicolor/scalable/apps/ucc-gui_128.svg
 %{_datadir}/icons/hicolor/scalable/apps/ucc-tray.svg
-%{_datadir}/icons/hicolor/scalable/apps/ucc-tray_16.svg
-%{_datadir}/icons/hicolor/scalable/apps/ucc-tray_24.svg
-%{_datadir}/icons/hicolor/scalable/apps/ucc-tray_32.svg
-%{_datadir}/icons/hicolor/scalable/apps/ucc-tray_48.svg
-%{_datadir}/icons/hicolor/scalable/apps/ucc-tray_64.svg
-%{_datadir}/icons/hicolor/scalable/apps/ucc-tray_128.svg
 %{_datadir}/icons/hicolor/16x16/apps/ucc-gui.png
 %{_datadir}/icons/hicolor/24x24/apps/ucc-gui.png
 %{_datadir}/icons/hicolor/32x32/apps/ucc-gui.png

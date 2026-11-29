@@ -53,7 +53,6 @@ check() {
   local source_root=${UCC_SOURCE_DIR:-$srcdir/ucc-$pkgver}
   (cd "$source_root" || exit 1; dbus-run-session -- cargo test --workspace --locked --offline --target-dir "$srcdir/rust")
   bash "$source_root/scripts/check_gui_ldd.sh" "$srcdir/build/bin/ucc-gui"
-  python3 "$source_root/contrib/mechrevo/tests/test_migration.py"
 }
 
 package() {

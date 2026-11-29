@@ -339,8 +339,8 @@ fn t_m11_8_research_probes_excluded_from_runtime_and_attribution_preserved() {
         "LICENSE",
         "PROJECT_ORIGINS.md",
         "THIRD_PARTY.md",
-        "nvidia_findings/README.md",
-        "nvidia_findings/nvidia_undocumented_api_findings.md",
+        "docs/research/nvidia/README.md",
+        "docs/research/nvidia/nvidia_undocumented_api_findings.md",
     ] {
         let path = root.join(doc);
         assert!(path.is_file(), "missing attribution/historical doc {doc}");

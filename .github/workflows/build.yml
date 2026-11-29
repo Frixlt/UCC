@@ -18,7 +18,7 @@ jobs:
     name: Repo hygiene, shellcheck, SPDX & JSON validation
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Verify no ignored files are tracked in Git
         run: |
           TRACKED_IGNORED="$(git ls-files -ci --exclude-standard)"
@@ -98,7 +98,7 @@ jobs:
     name: Security & dependency audit (cargo-audit & cargo-deny)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@v1
         with:
@@ -116,7 +116,7 @@ jobs:
     name: uwcc-rs UAPI ABI (C11/C++20), no_std tests & packaging
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@v1
         with:
@@ -185,7 +185,7 @@ jobs:
     name: rust fmt, clippy, tests & interop (1.99.1)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Install D-Bus runtime
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends dbus
       - name: Install Rust toolchain
@@ -212,7 +212,7 @@ jobs:
           cp target/debug/examples/interop_daemon ci-interop/interop_daemon
           cp target/debug/ucc-import-check ci-interop/ucc-import-check
       - name: Upload Rust test fixtures
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: interop-daemon
           path: ci-interop/
@@ -223,7 +223,7 @@ jobs:
     name: rust MSRV tests (1.89.0)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Install D-Bus runtime
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends dbus
       - name: Install Rust toolchain
@@ -270,7 +270,7 @@ jobs:
             libxcb1-dev \
             dbus gjs nodejs python3 fonts-dejavu-core
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           fetch-depth: 0
 
@@ -280,7 +280,7 @@ jobs:
           key: cmake-${{ matrix.build_type }}
 
       - name: Download prebuilt interop_daemon
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: interop-daemon
           path: ci-interop
@@ -310,13 +310,12 @@ jobs:
       - name: Verify ucc-gui ldd invariants (M12.7 / ADR-01)
         run: runuser -u ucc-ci -- bash scripts/check_gui_ldd.sh build/bin/ucc-gui
 
-      - name: Run CTest & Mechrevo migration script tests
+      - name: Run CTest
         working-directory: build
         run: |
           runuser -u ucc-ci -- env UCC_INTEROP_DAEMON_BIN="$GITHUB_WORKSPACE/ci-interop/interop_daemon" \
             UCC_IMPORT_CHECK_BIN="$GITHUB_WORKSPACE/ci-interop/ucc-import-check" \
             ctest --output-on-failure --parallel "$(nproc)"
-          runuser -u ucc-ci -- python3 "$GITHUB_WORKSPACE/contrib/mechrevo/tests/test_migration.py"
 
       - name: Verify standalone packaged Rust runtime build (UCC_PACKAGE_RUST_RUNTIME=ON)
         if: matrix.build_type == 'RelWithDebInfo'
@@ -349,21 +348,9 @@ jobs:
           runuser -u ucc-ci -- bash scripts/check_gui_ldd.sh build-preview/bin/ucc-gui
           runuser -u ucc-ci -- ctest --test-dir build-preview -R "^(test_gui_audit_preview_gallery|test_gui_instance|test_app_logging|test_gui_ldd_invariants)$" --output-on-failure
 
-      - name: Capture current GUI pages on an isolated bus
-        run: runuser -u ucc-ci -- python3 contrib/frixit/capture-gallery.py --build build --output artifacts/ci-gallery
-
-      - name: Upload GUI gallery artifact
-        if: matrix.build_type == 'RelWithDebInfo' || failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: gui-gallery-${{ matrix.build_type }}
-          path: artifacts/ci-gallery
-          if-no-files-found: warn
-          retention-days: 7
-
       - name: Upload compile_commands.json
         if: matrix.build_type == 'RelWithDebInfo'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: compile-commands
           path: build/compile_commands.json

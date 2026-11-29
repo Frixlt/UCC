@@ -12,9 +12,6 @@
 
 **ucc-rusted** is the Rust system control suite for Uniwill, Clevo, Mechrevo, and TUXEDO laptops on Linux (`x86_64`), migrated from Uniwill Control Center (`UCC`). The background daemon, hardware/sysfs/ioctl/BlueZ/NVML backends, lighting engine, CLI, system tray, session agent, and systemd sleep/recovery helpers run as compiled Rust binaries (MSRV `1.89`, edition `2021`). The configuration window (`ucc-gui`) is a standalone on-demand `C++20 / Qt6` D-Bus client with zero `KF6` or `QML` dependencies per `ADR-01`.
 
-<!-- SCREENSHOT PLACEHOLDER: screenshots/current/dark/overview.png -->
-> **Hero screenshot slot (`Overview`, dark theme):** `screenshots/current/dark/overview.png`
-
 ---
 
 ## Project Scope & Process Architecture
@@ -53,51 +50,29 @@ The deprecated Plasma C++/QML applet (`ucc-tray`) is excluded from packaged buil
 
 ---
 
-## GUI Sections & Screenshot Placeholders
+## GUI Sections
 
-`ucc-gui` exposes 10 functional tabs plus an inline driver-health warning banner on `Overview`. Screenshot slots below map to the exact paths tracked in [`screenshots/current/manifest.json`](screenshots/current/manifest.json) (viewport `1440x1000`, offscreen isolated D-Bus fixture, no live hardware writes).
+`ucc-gui` exposes 11 functional tabs plus an inline driver-health warning banner on `Overview`:
 
-<!-- SCREENSHOT PLACEHOLDER: screenshots/current/dark/overview.png -->
-<!-- SCREENSHOT PLACEHOLDER: screenshots/current/light/overview.png -->
-<!-- SCREENSHOT PLACEHOLDER: screenshots/current/dark/profiles.png -->
-<!-- SCREENSHOT PLACEHOLDER: screenshots/current/light/profiles.png -->
-<!-- SCREENSHOT PLACEHOLDER: screenshots/current/dark/cooler-settings.png -->
-<!-- SCREENSHOT PLACEHOLDER: screenshots/current/light/cooler-settings.png -->
-<!-- SCREENSHOT PLACEHOLDER: screenshots/current/dark/watercool-settings.png -->
-<!-- SCREENSHOT PLACEHOLDER: screenshots/current/light/watercool-settings.png -->
-<!-- SCREENSHOT PLACEHOLDER: screenshots/current/dark/keyboard-hardware.png -->
-<!-- SCREENSHOT PLACEHOLDER: screenshots/current/light/keyboard-hardware.png -->
-<!-- SCREENSHOT PLACEHOLDER: screenshots/current/dark/lightbar.png -->
-<!-- SCREENSHOT PLACEHOLDER: screenshots/current/light/lightbar.png -->
-<!-- SCREENSHOT PLACEHOLDER: screenshots/current/dark/power-devices.png -->
-<!-- SCREENSHOT PLACEHOLDER: screenshots/current/light/power-devices.png -->
-<!-- SCREENSHOT PLACEHOLDER: screenshots/current/dark/battery-processes.png -->
-<!-- SCREENSHOT PLACEHOLDER: screenshots/current/light/battery-processes.png -->
-<!-- SCREENSHOT PLACEHOLDER: screenshots/current/dark/monitor.png -->
-<!-- SCREENSHOT PLACEHOLDER: screenshots/current/light/monitor.png -->
-<!-- SCREENSHOT PLACEHOLDER: screenshots/current/dark/about.png -->
-<!-- SCREENSHOT PLACEHOLDER: screenshots/current/light/about.png -->
-<!-- SCREENSHOT PLACEHOLDER: screenshots/current/dark/driver-warning.png -->
-<!-- SCREENSHOT PLACEHOLDER: screenshots/current/light/driver-warning.png -->
+| GUI Tab / State | Scope |
+| --- | --- |
+| Overview | CPU/GPU telemetry, active profile, water-cooler quick controls, driver status |
+| Profiles | CPU cores/frequencies, power limits, TCC/Dynamic Boost, charging, display refresh, keyboard, state assignments |
+| Cooler Settings | CPU/GPU fan curves, copy/save presets, `sameSpeed` shared fan duty |
+| Watercool Settings | Bluetooth LCT connection, fan/pump manual overrides, LED, temperature curves |
+| Keyboard & Hardware | Per-key RGB editor, brightness, hardware toggles (webcam, Fn Lock, display) |
+| Lightbar | Per-power-mode color/brightness, 5 notification animations, Silent, Welcome, Test |
+| Power & Devices | Independent AC / Type-C / Battery CPU & device policies (governor, EPP, turbo, ASPM, PCI/USB PM, Wi-Fi) |
+| Battery & Processes | Battery discharge watts, current user's NVIDIA processes, startup & KDE refresh preferences |
+| Monitor | Time-series history (temperature, power, clocks, fans, voltage) with zoom and markers |
+| Experimental | Hardware WMI hotkey remapper and experimental EC/platform controls |
+| About | Build version/commit, Qt version, repository links, credits, licenses, diagnostic logs |
+| Driver Warning | Red `Overview` banner displayed when `uwcc_rs` / `tuxedo-drivers` hardware checks fail |
 
-| GUI Tab / State | Scope | Dark Theme Slot | Light Theme Slot |
-| --- | --- | --- | --- |
-| Overview | CPU/GPU telemetry, active profile, water-cooler quick controls, driver status | `screenshots/current/dark/overview.png` | `screenshots/current/light/overview.png` |
-| Profiles | CPU cores/frequencies, power limits, charging, display refresh, keyboard, state assignments | `screenshots/current/dark/profiles.png` | `screenshots/current/light/profiles.png` |
-| Cooler Settings | CPU/GPU fan curves, copy/save presets, `sameSpeed` shared fan duty | `screenshots/current/dark/cooler-settings.png` | `screenshots/current/light/cooler-settings.png` |
-| Watercool Settings | Bluetooth LCT connection, fan/pump manual overrides, LED, temperature curves | `screenshots/current/dark/watercool-settings.png` | `screenshots/current/light/watercool-settings.png` |
-| Keyboard & Hardware | Per-key RGB editor, brightness, hardware toggles (webcam, Fn Lock, display) | `screenshots/current/dark/keyboard-hardware.png` | `screenshots/current/light/keyboard-hardware.png` |
-| Lightbar | Per-power-mode color/brightness, 5 notification animations, Silent, Welcome, Test | `screenshots/current/dark/lightbar.png` | `screenshots/current/light/lightbar.png` |
-| Power & Devices | Independent AC / Type-C / Battery CPU & device policies (governor, EPP, turbo, ASPM, PCI/USB PM, Wi-Fi) | `screenshots/current/dark/power-devices.png` | `screenshots/current/light/power-devices.png` |
-| Battery & Processes | Battery discharge watts, current user's NVIDIA processes, startup & KDE refresh preferences | `screenshots/current/dark/battery-processes.png` | `screenshots/current/light/battery-processes.png` |
-| Monitor | Time-series history (temperature, power, clocks, fans, voltage) with zoom and markers | `screenshots/current/dark/monitor.png` | `screenshots/current/light/monitor.png` |
-| About | Build version/commit, Qt version, repository links, credits, licenses, diagnostic logs | `screenshots/current/dark/about.png` | `screenshots/current/light/about.png` |
-| Driver Warning | Red `Overview` banner displayed when `tuxedo-drivers` / hardware interface checks fail | `screenshots/current/dark/driver-warning.png` | `screenshots/current/light/driver-warning.png` |
-
-To regenerate all screenshots against the isolated offscreen D-Bus fixture:
+To capture a local offscreen GUI gallery against an isolated D-Bus fixture:
 
 ```bash
-python3 contrib/frixit/capture-gallery.py --build build --output screenshots/current
+cargo run -p xtask -- capture-gallery --build build --output artifacts/gallery
 ```
 
 ---
@@ -108,8 +83,8 @@ python3 contrib/frixit/capture-gallery.py --build build --output screenshots/cur
 - **Primary verified target**: **MECHREVO YAOSHI Series-X6AR55xY** (Intel Core Ultra 9 275HX, NVIDIA RTX 5080 Laptop, CachyOS, Qt 6.12, KDE Wayland). Upstream Uniwill/Clevo/TUXEDO device tables are preserved, though full hardware re-testing on other models has not been executed.
 - **Mechrevo physical keyboard calibration**: Sparse physical LED indices are preserved: Enter = `56`, Left Shift = `21`, Left Ctrl = `0`.
 - **Bluetooth water cooler (LCT)**: Supported for Uniwill liquid-cooled chassis (`STELLARIS1XI04`, `STEPOL1XA04`, `STELLARIS1XI05`, `STELLARIS16I06`, `STELLARIS17I06`, `STELLARIS16A07`, `STELLARIS16I07`, `PCS_X6FR559Y`, `XNE16A25`, `XNE16E25`) via BlueZ GATT.
-- **Kernel driver prerequisite**: `ucc-rusted` does not bundle kernel drivers. Install compatible `tuxedo-drivers` and matching kernel headers separately. See [`contrib/frixit/drivers/README.md`](contrib/frixit/drivers/README.md) for Linux 7.3 recovery notes and [`docs/HARDWARE_MATRIX.md`](docs/HARDWARE_MATRIX.md) for the full device matrix.
-- **Explicitly excluded features**: CPU thermal-limit overrides and `gpu-run` are omitted by design. The optional 85 °C fan preset ([`contrib/frixit/fan-max-performance-85.json`](contrib/frixit/fan-max-performance-85.json)) ramps fans to 100% duty at 85 °C; it does not cap CPU temperature.
+- **Kernel driver prerequisite**: Install either the in-tree `uwcc-rs` DKMS driver (see [`docs/UWCC_DRIVER.md`](docs/UWCC_DRIVER.md)) or compatible `tuxedo-drivers` and matching kernel headers. See [`docs/HARDWARE_MATRIX.md`](docs/HARDWARE_MATRIX.md) for the full device matrix.
+- **Explicitly excluded features**: `gpu-run` is omitted by design.
 
 ---
 

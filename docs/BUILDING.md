@@ -226,7 +226,7 @@ UCC_SOURCE_DIR="$PWD" makepkg -sf --noconfirm
 sudo pacman -U ./dist/arch/ucc-rusted-*.pkg.tar.zst
 ```
 
-The `check()` stage in `PKGBUILD` automatically runs `dbus-run-session -- cargo test --workspace --locked --offline --target-dir "$srcdir/rust"`, builds `interop_daemon`, executes `ctest --test-dir "$srcdir/build" -j1 --output-on-failure` with `UCC_INTEROP_DAEMON_BIN`, and runs `python3 contrib/mechrevo/tests/test_migration.py`.
+The `check()` stage in `PKGBUILD` automatically runs `dbus-run-session -- cargo test --workspace --locked --offline --target-dir "$srcdir/rust"` and `bash scripts/check_gui_ldd.sh "$srcdir/build/bin/ucc-gui"`.
 
 ### Debian / Ubuntu (`debian/*`)
 

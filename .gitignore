@@ -17,8 +17,6 @@ verify-build.sh
 
 # Local verification and Arch package artifacts
 /build-system/
-/contrib/mechrevo/arch/*/src/
-/contrib/mechrevo/arch/*/pkg/
 *.pkg.tar.*
 __pycache__/
 
@@ -31,16 +29,6 @@ __pycache__/
 rust-dbus-*.xml
 stand-fixtures/*.so*
 extra-fixtures/**/*.so*
-nvidia_findings/clockboost_scan
-nvidia_findings/deep_fields
-nvidia_findings/deep_nvapi
-nvidia_findings/deep_nvml_probe
-nvidia_findings/final_detail
-nvidia_findings/nvml_detail
-nvidia_findings/nvml_fine_scan
-nvidia_findings/nvml_scan2
-nvidia_findings/probe_nvapi
-nvidia_findings/probe_nvapi_data
 
 # Vendored crates, CI artifacts, and distro packaging outputs
 vendor/

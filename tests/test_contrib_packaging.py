@@ -1,8 +1,4 @@
-"""Standalone unittest/pytest reproduction tests for contrib/ and tests/ findings on commit 1d07126 (N03, N22, N27, N32, R18, R19, M-EXT-10, M-PKG-06).
-
-Matches tests/test_deployment.py conventions; no host commands or root writes.
-"""
-import importlib.util
+"""Standalone unittest/pytest packaging, CI, and GUI ldd invariant tests (N22, N32, R18, R19, M-EXT-10, M-PKG-06, M12.7, M13)."""
 import json
 import os
 from pathlib import Path
@@ -15,180 +11,18 @@ import unittest
 
 def resolve_repo_root() -> Path:
     env_dir = os.environ.get('UCC_REPO_DIR')
-    if env_dir and (Path(env_dir) / 'contrib/frixit/deploy-system.py').is_file():
+    if env_dir and (Path(env_dir) / 'Cargo.toml').is_file():
         return Path(env_dir).resolve()
     drop_in = Path(__file__).resolve().parents[1]
-    if (drop_in / 'contrib/frixit/deploy-system.py').is_file():
+    if (drop_in / 'Cargo.toml').is_file():
         return drop_in
-    sibling = Path(__file__).resolve().parents[2] / 'ucc_review/UCC-rust-migration'
-    if (sibling / 'contrib/frixit/deploy-system.py').is_file():
-        return sibling
     raise RuntimeError('Could not locate UCC repository root (set UCC_REPO_DIR or drop into tests/)')
 
 
 SOURCE = resolve_repo_root()
-SPEC = importlib.util.spec_from_file_location('deploy_system', SOURCE / 'contrib/frixit/deploy-system.py')
-deploy = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(deploy)
-
-
-class FakeSystem:
-    def __init__(self, root: Path):
-        self.root = root
-        self.calls = []
-        self.active = {name: 'active' if name != 'tccd-sleep.service' else 'inactive' for name in deploy.OLD_UNITS}
-        self.enabled = {name: 'enabled' for name in deploy.OLD_UNITS}
-        self.installed = False
-
-    def __call__(self, args, *, check=True):
-        args = tuple(map(str, args))
-        self.calls.append(args)
-        output, code = '', 0
-        if args[:2] == ('pacman', '-Q'):
-            code = 0 if self.installed else 1
-        elif args[:2] == ('pacman', '-U'):
-            self.installed = True
-            settings = self.root / 'etc/ucc/settings'
-            settings.parent.mkdir(parents=True, exist_ok=True)
-            settings.write_text('{}')
-        elif args[:2] == ('pacman', '-R'):
-            self.installed = False
-        elif args[:2] == ('systemctl', 'is-active'):
-            output = self.active.get(args[2], 'inactive')
-        elif args[:2] == ('systemctl', 'is-enabled'):
-            output = self.enabled.get(args[2], 'not-found')
-        elif args[:2] in (('systemctl', 'start'), ('systemctl', 'stop')):
-            for name in args[2:]:
-                self.active[name] = 'active' if args[1] == 'start' else 'inactive'
-        elif args[:2] in (('systemctl', 'enable'), ('systemctl', 'disable')):
-            for name in args[2:]:
-                self.enabled[name] = 'enabled' if args[1] == 'enable' else 'disabled'
-        elif args[0] == 'busctl':
-            output = 'b true'
-        elif args[0] == 'ucc-cli':
-            output = '{"current_mode":"ac"}'
-        return subprocess.CompletedProcess(args, code, output, '')
 
 
 class Repro1d07126ContribTest(unittest.TestCase):
-    def test_n03_pacman_hook_has_no_user_home_or_tmp_paths_and_checks_failed_kernels(self):
-        patch_path = SOURCE / 'contrib/frixit/drivers/update-hook.patch'
-        content = patch_path.read_text(encoding='utf-8')
-        # Inspect post-patch lines (context + added lines, ignoring removed '-' lines and diff headers).
-        effective_lines = [
-            line[1:] if line.startswith(('+', ' ')) else line
-            for line in content.splitlines()
-            if not line.startswith(('---', '+++', '@@', '-'))
-        ]
-        effective_text = '\n'.join(effective_lines)
-
-        self.assertNotRegex(
-            effective_text,
-            r'/home/[^\s"\']+',
-            'N03: root-run pacman hook/worker must not execute scripts or patches from a user /home directory',
-        )
-        self.assertNotRegex(
-            effective_text,
-            r'LOG_FILE\s*=\s*["\']?/tmp/',
-            'N03: root-run pacman hook must not write logs to a predictable /tmp path',
-        )
-
-        # .installed_version marker must only be written AFTER verifying FAILED_KERNELS is empty.
-        version_idx = next(
-            (i for i, line in enumerate(effective_lines) if '.installed_version' in line),
-            None,
-        )
-        failed_check_idx = next(
-            (i for i, line in enumerate(effective_lines) if 'if [ -n "$FAILED_KERNELS" ]' in line),
-            None,
-        )
-        self.assertIsNotNone(failed_check_idx, 'N03: expected FAILED_KERNELS guard in worker patch')
-        if version_idx is not None:
-            self.assertGreater(
-                version_idx,
-                failed_check_idx,
-                'N03: .installed_version is written before checking FAILED_KERNELS',
-            )
-
-    def test_n27_deploy_system_copies_package_to_private_dir_and_blocks_path_traversal(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            base = Path(tmp)
-
-            # 1) Private copy check: pacman -U must receive a private root-owned copy
-            #    of the verified package, not the user-writable bundle path.
-            root = base / 'root'
-            bundle = base / 'bundle'
-            bundle.mkdir()
-            src_cfg = root / 'home/test/Data/config.json'
-            src_cfg.parent.mkdir(parents=True)
-            src_cfg.write_text('{"original":true}')
-            pkg = bundle / 'frixit-control-center-0.2.0-1-x86_64.pkg.tar.zst'
-            pkg.write_bytes(b'fake-package-bytes')
-            manifest = {
-                'package': pkg.name,
-                'packageSha256': deploy.digest(pkg),
-                'inputs': [{'path': '/home/test/Data/config.json', 'sha256': deploy.digest(src_cfg)}],
-            }
-            (bundle / 'deployment.json').write_text(json.dumps(manifest))
-
-            system = FakeSystem(root)
-            deployment = deploy.Deployment(bundle, root, system)
-            deployment.install()
-
-            pacman_u_calls = [c for c in system.calls if c[:2] == ('pacman', '-U')]
-            self.assertEqual(len(pacman_u_calls), 1)
-            installed_pkg_arg = Path(pacman_u_calls[0][-1]).resolve()
-            self.assertNotEqual(
-                installed_pkg_arg.parent,
-                bundle.resolve(),
-                'N27: pacman -U must install from a private root-owned copy, not directly from the user bundle dir',
-            )
-
-            # 2) Path traversal check: ../ components in manifest inputs must be rejected.
-            root2 = base / 'root2'
-            bundle2 = base / 'bundle2'
-            bundle2.mkdir()
-            secret = root2 / 'etc/secret.conf'
-            secret.parent.mkdir(parents=True)
-            secret.write_text('secret-data')
-            (root2 / 'home/test').mkdir(parents=True)
-            pkg2 = bundle2 / 'frixit-control-center-0.2.0-1-x86_64.pkg.tar.zst'
-            pkg2.write_bytes(b'fake-package-bytes')
-            traversal_manifest = {
-                'package': pkg2.name,
-                'packageSha256': deploy.digest(pkg2),
-                'inputs': [{'path': '/home/test/../../etc/secret.conf', 'sha256': deploy.digest(secret)}],
-            }
-            (bundle2 / 'deployment.json').write_text(json.dumps(traversal_manifest))
-            with self.assertRaises(
-                ValueError,
-                msg='N27: deploy-system.py must reject ../ path traversal in manifest inputs',
-            ):
-                deploy.Deployment(bundle2, root2, FakeSystem(root2)).verify_bundle()
-
-            # 3) Symlink check: symlinked manifest input must be rejected.
-            root3 = base / 'root3'
-            bundle3 = base / 'bundle3'
-            bundle3.mkdir()
-            outside = base / 'outside_target.json'
-            outside.write_text('{"outside":true}')
-            link_input = root3 / 'home/test/Data/config.json'
-            link_input.parent.mkdir(parents=True)
-            link_input.symlink_to(outside)
-            pkg3 = bundle3 / 'frixit-control-center-0.2.0-1-x86_64.pkg.tar.zst'
-            pkg3.write_bytes(b'fake-package-bytes')
-            symlink_manifest = {
-                'package': pkg3.name,
-                'packageSha256': deploy.digest(pkg3),
-                'inputs': [{'path': '/home/test/Data/config.json', 'sha256': deploy.digest(outside)}],
-            }
-            (bundle3 / 'deployment.json').write_text(json.dumps(symlink_manifest))
-            with self.assertRaises(
-                ValueError,
-                msg='N27: deploy-system.py must reject symlinked manifest inputs',
-            ):
-                deploy.Deployment(bundle3, root3, FakeSystem(root3)).verify_bundle()
-
     def test_r19_run_rust_interop_preserves_orig_home_and_toolchain(self):
         script = SOURCE / 'tests/run_rust_interop_test.sh'
         with tempfile.TemporaryDirectory() as tmp:

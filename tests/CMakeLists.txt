@@ -42,17 +42,12 @@ endif()
 # ---------- Python tests (deployment, migration, packaging, Rust ucc-import-check) ----------
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
-add_test(NAME test_deployment COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_deployment.py)
-add_test(NAME test_prepare_deployment COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_prepare_deployment.py)
-add_test(NAME test_desktop_transition COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_desktop_transition.py)
 add_test(
   NAME test_import_check
   COMMAND bash "${CMAKE_SOURCE_DIR}/tests/run_import_check_test.sh"
     "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}"
 )
 add_test(NAME test_sleep_install COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_sleep_install.py)
-add_test(NAME test_tcc_import COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_tcc_import.py)
-add_test(NAME test_controlcenter_migration COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_controlcenter_migration.py)
 add_test(NAME test_contrib_packaging COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_contrib_packaging.py)
 
 # ---------- GNOME Shell extension tests ----------
