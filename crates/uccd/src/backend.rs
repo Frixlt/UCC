@@ -329,9 +329,6 @@ impl<'a> InFlightTxGuard<'a> {
 
 impl Drop for InFlightTxGuard<'_> {
     fn drop(&mut self) {
-        self.backend
-            .in_flight_profile_txs
-            .fetch_sub(1, Ordering::SeqCst);
         let mut tdps = self
             .backend
             .lock_mutex(&self.backend.in_flight_tdp_baselines);
@@ -356,6 +353,9 @@ impl Drop for InFlightTxGuard<'_> {
         self.backend.odm_write_seq.fetch_add(1, Ordering::SeqCst);
         self.backend.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
         self.backend.kb_write_seq.fetch_add(1, Ordering::SeqCst);
+        self.backend
+            .in_flight_profile_txs
+            .fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -481,6 +481,7 @@ pub struct LiveUccdBackend {
     pub(super) ctgp_write_seq: AtomicU64,
     pub(super) kb_write_seq: AtomicU64,
     pub(super) kb_settings_commit_seq: AtomicU64,
+    pub(super) lightbar_commit_seq: AtomicU64,
     pub(super) in_flight_profile_txs: AtomicUsize,
     pub(super) sleep_state_pending_clear: AtomicBool,
     pub(super) cpu_reapply_attempts: AtomicU32,
@@ -701,6 +702,7 @@ impl LiveUccdBackend {
             ctgp_write_seq: AtomicU64::new(0),
             kb_write_seq: AtomicU64::new(0),
             kb_settings_commit_seq: AtomicU64::new(0),
+            lightbar_commit_seq: AtomicU64::new(0),
             in_flight_profile_txs: AtomicUsize::new(0),
             sleep_state_pending_clear: AtomicBool::new(false),
             cpu_reapply_attempts: AtomicU32::new(0),
@@ -1502,7 +1504,7 @@ impl LiveUccdBackend {
 
     /// Deletes a previously loaded sleep snapshot once daemon hardware activation completes (`FULL-27-01`).
     pub fn clear_consumed_sleep_state(&self) {
-        if ucc_config::is_read_only_preview() {
+        if ucc_config::is_read_only_preview() || self.is_shutting_down() {
             return;
         }
         if !self.sleep_state_pending_clear.swap(false, Ordering::SeqCst) {
@@ -1738,19 +1740,25 @@ impl LiveUccdBackend {
         }
         // Fast-path: if the active profile needs no cTGP offset or it is already applied,
         // clear the pending flag immediately without probing sysfs/EC every 200ms (`U6-OPT1`).
-        let no_work_needed = self
-            .read_rw(&self.active_profile)
-            .nvidia_ctgp_offset
-            .is_none()
-            || self.lock_mutex(&self.nvidia_power_offset).is_some();
+        if self.in_flight_profile_txs.load(Ordering::SeqCst) > 0 {
+            return;
+        }
+        let desired_fast = self.read_rw(&self.active_profile).nvidia_ctgp_offset;
+        let no_work_needed = match desired_fast {
+            None => true,
+            Some(offset) => *self.lock_mutex(&self.nvidia_power_offset) == Some(offset),
+        };
         if no_work_needed {
             let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-            if self
-                .read_rw(&self.active_profile)
-                .nvidia_ctgp_offset
-                .is_none()
-                || self.lock_mutex(&self.nvidia_power_offset).is_some()
-            {
+            if self.in_flight_profile_txs.load(Ordering::SeqCst) > 0 {
+                return;
+            }
+            let desired_locked = self.read_rw(&self.active_profile).nvidia_ctgp_offset;
+            let done_locked = match desired_locked {
+                None => true,
+                Some(offset) => *self.lock_mutex(&self.nvidia_power_offset) == Some(offset),
+            };
+            if done_locked {
                 self.nvml_ctgp_reapply_pending
                     .store(false, Ordering::SeqCst);
                 self.nvml_ctgp_reapply_failures.store(0, Ordering::SeqCst);
@@ -1780,18 +1788,19 @@ impl LiveUccdBackend {
             return;
         }
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-        if !self.nvml_ctgp_reapply_pending.load(Ordering::SeqCst) {
+        if !self.nvml_ctgp_reapply_pending.load(Ordering::SeqCst)
+            || self.in_flight_profile_txs.load(Ordering::SeqCst) > 0
+        {
             return;
         }
         let desired_offset = self.read_rw(&self.active_profile).nvidia_ctgp_offset;
-        let already_applied = self.lock_mutex(&self.nvidia_power_offset).is_some();
         match desired_offset {
             None => {
                 self.nvml_ctgp_reapply_pending
                     .store(false, Ordering::SeqCst);
                 self.nvml_ctgp_reapply_failures.store(0, Ordering::SeqCst);
             }
-            Some(_) if already_applied => {
+            Some(offset) if *self.lock_mutex(&self.nvidia_power_offset) == Some(offset) => {
                 self.nvml_ctgp_reapply_pending
                     .store(false, Ordering::SeqCst);
                 self.nvml_ctgp_reapply_failures.store(0, Ordering::SeqCst);

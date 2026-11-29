@@ -360,8 +360,15 @@ impl LiveUccdBackend {
                     _ => "Unknown GPU".to_string(),
                 });
 
-            let is_igpu = (bus == 0 && (vendor == 0x8086 || vendor == 0x1002))
-                || (vendor == 0x8086 && base_class == 0x030000);
+            let is_boot_vga = self
+                .sysfs
+                .read(&entry.join("boot_vga"))
+                .is_ok_and(|s| s.trim() == "1");
+            let is_igpu = match vendor {
+                0x8086 => bus == 0,
+                0x1002 => bus == 0 || (is_boot_vga && base_class == 0x030000),
+                _ => false,
+            };
             if is_igpu {
                 if igpu_model.is_empty() {
                     igpu_model = model;
@@ -730,7 +737,7 @@ impl LiveUccdBackend {
             std::thread::sleep(step.min(remaining));
             step = (step * 2).min(BACKLIGHT_RAMP_MAX_STEP);
         }
-        if !self.shutdown_wait_expired.load(Ordering::SeqCst) {
+        if !allow_during_shutdown_rollback && !self.shutdown_wait_expired.load(Ordering::SeqCst) {
             if let Some(prev) = prev_raw {
                 let _ = self.sysfs.write(&brightness_path, prev.trim());
             }

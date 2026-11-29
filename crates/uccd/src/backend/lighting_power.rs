@@ -1039,7 +1039,7 @@ impl LiveUccdBackend {
             return false;
         }
         let normalized_json = normalized_cfg.to_json();
-        let (cfg_res, actual_json, prev_cfg) = {
+        let (cfg_res, actual_json, prev_cfg, my_seq) = {
             let mut lb = self.lock_mutex(&self.lightbar_ctrl);
             let prev_cfg = lb.settings().clone();
             let res = lb.configure(&val);
@@ -1050,30 +1050,53 @@ impl LiveUccdBackend {
             }
             self.set_lightbar_animating(lb.is_animating());
             let json = lb.settings_json().to_string();
-            (res, json, prev_cfg)
+            let seq = match &res {
+                Ok(()) | Err(ucc_lighting::LightingError::Unavailable) => {
+                    Some(self.lightbar_commit_seq.fetch_add(1, Ordering::SeqCst) + 1)
+                }
+                Err(_) => None,
+            };
+            (res, json, prev_cfg, seq)
         };
         if let Err(err) = cfg_res {
             if !matches!(err, ucc_lighting::LightingError::Unavailable) {
                 return false;
             }
         }
+        let Some(my_seq) = my_seq else {
+            return false;
+        };
+        let mut superseded = false;
         if self
             .update_settings(|s| {
+                if self.lightbar_commit_seq.load(Ordering::SeqCst) != my_seq {
+                    superseded = true;
+                    return None;
+                }
                 s.lightbar = Some(normalized_json.clone());
                 Some(())
             })
             .is_none()
         {
-            if !self.write_aborted_by_shutdown() {
+            if superseded {
+                return false;
+            }
+            if !self.write_aborted_by_shutdown()
+                && self.lightbar_commit_seq.load(Ordering::SeqCst) == my_seq
+            {
                 let persisted_json = self.read_rw(&self.settings).lightbar.clone();
                 let mut lb = self.lock_mutex(&self.lightbar_ctrl);
-                let rollback_json = persisted_json.unwrap_or_else(|| prev_cfg.to_json());
-                let _ = lb.configure(&rollback_json);
-                self.set_lightbar_animating(lb.is_animating());
+                if self.lightbar_commit_seq.load(Ordering::SeqCst) == my_seq {
+                    let rollback_json = persisted_json.unwrap_or_else(|| prev_cfg.to_json());
+                    let _ = lb.configure(&rollback_json);
+                    self.set_lightbar_animating(lb.is_animating());
+                }
             }
             return false;
         }
-        self.emit_signal(DbusSignalEvent::LightbarSettingsChanged { json: actual_json });
+        if self.lightbar_commit_seq.load(Ordering::SeqCst) == my_seq {
+            self.emit_signal(DbusSignalEvent::LightbarSettingsChanged { json: actual_json });
+        }
         true
     }
 
@@ -1170,6 +1193,7 @@ impl LiveUccdBackend {
             return false;
         }
         let mut set_ok = false;
+        let mut committed_pd_rev = 0u64;
         if self
             .update_settings_with_commit(
                 |s| {
@@ -1177,7 +1201,10 @@ impl LiveUccdBackend {
                     Some(())
                 },
                 || {
-                    set_ok = self.power_devices.set_settings(val.clone()).is_ok();
+                    if self.power_devices.set_settings(val.clone()).is_ok() {
+                        set_ok = true;
+                        committed_pd_rev = self.power_devices.revision();
+                    }
                 },
             )
             .is_none()
@@ -1190,15 +1217,27 @@ impl LiveUccdBackend {
             self.power_devices.apply(effective_mode.mode_name());
             self.apply_wakeup_policy_from_settings(&val);
         }
-        let pd_rev = self.power_devices.revision();
-        *self.lock_mutex(&self.last_power_device_revision) = Some(pd_rev);
-        let active = self.read_rw(&self.active_profile).clone();
-        match self.apply_cpu_settings(&active) {
-            Ok(res) if res.fully_applied => {
-                *self.lock_mutex(&self.cpu_policy_applied_rev) = Some((pd_rev, effective_mode));
-            }
-            _ => {
-                *self.lock_mutex(&self.cpu_policy_applied_rev) = None;
+        if self.power_devices.revision() == committed_pd_rev {
+            *self.lock_mutex(&self.last_power_device_revision) = Some(committed_pd_rev);
+        }
+        if self.in_flight_profile_txs.load(Ordering::SeqCst) == 0 {
+            let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+            if self.in_flight_profile_txs.load(Ordering::SeqCst) == 0
+                && self.power_devices.revision() == committed_pd_rev
+            {
+                let active = self.read_rw(&self.active_profile).clone();
+                let locked_mode = self.current_decision().effective;
+                match self.apply_cpu_settings(&active) {
+                    Ok(res) if res.fully_applied => {
+                        if self.power_devices.revision() == committed_pd_rev {
+                            *self.lock_mutex(&self.cpu_policy_applied_rev) =
+                                Some((committed_pd_rev, locked_mode));
+                        }
+                    }
+                    _ => {
+                        *self.lock_mutex(&self.cpu_policy_applied_rev) = None;
+                    }
+                }
             }
         }
         self.emit_signal(DbusSignalEvent::PowerDeviceStatusChanged {
@@ -1215,14 +1254,59 @@ impl LiveUccdBackend {
         if PowerDeviceController::validate(&scanned).is_err() {
             return false;
         }
+        let merged_to_commit: std::cell::RefCell<Option<serde_json::Value>> =
+            std::cell::RefCell::new(None);
         if self
             .update_settings_with_commit(
                 |s| {
-                    s.power_devices = Some(scanned.clone());
+                    let candidate = match s.power_devices.as_ref() {
+                        Some(existing) if existing.is_object() => {
+                            let mut merged = existing.clone();
+                            if let Some(scanned_devs) =
+                                scanned.get("devices").and_then(|d| d.as_array())
+                            {
+                                let entry = merged
+                                    .as_object_mut()
+                                    .map(|obj| {
+                                        obj.entry("devices".to_string())
+                                            .or_insert_with(|| serde_json::Value::Array(Vec::new()))
+                                    });
+                                if let Some(serde_json::Value::Array(existing_devs)) = entry {
+                                    let known_paths: std::collections::HashSet<String> =
+                                        existing_devs
+                                            .iter()
+                                            .filter_map(|d| {
+                                                d.get("path")
+                                                    .and_then(|p| p.as_str())
+                                                    .map(str::to_string)
+                                            })
+                                            .collect();
+                                    for dev in scanned_devs {
+                                        if let Some(path) =
+                                            dev.get("path").and_then(|p| p.as_str())
+                                        {
+                                            if !known_paths.contains(path) {
+                                                existing_devs.push(dev.clone());
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            merged
+                        }
+                        _ => scanned.clone(),
+                    };
+                    if PowerDeviceController::validate(&candidate).is_err() {
+                        return None;
+                    }
+                    s.power_devices = Some(candidate.clone());
+                    *merged_to_commit.borrow_mut() = Some(candidate);
                     Some(())
                 },
                 || {
-                    let _ = self.power_devices.set_settings(scanned.clone());
+                    if let Some(merged) = merged_to_commit.borrow_mut().take() {
+                        let _ = self.power_devices.set_settings(merged);
+                    }
                 },
             )
             .is_none()

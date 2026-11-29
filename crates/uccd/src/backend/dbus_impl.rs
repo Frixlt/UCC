@@ -611,17 +611,17 @@ impl UccdBackend for LiveUccdBackend {
             return false;
         };
         let owner = if sender.is_empty() { "local" } else { sender };
-        if owner.starts_with(':')
-            && self
-                .lock_mutex(&self.disconnected_senders)
-                .0
-                .contains(owner)
-        {
-            return false;
-        }
-        let ok = self
-            .write_rw(&self.power_policy)
-            .register_request(owner, name, reason, mode_val);
+        let ok = if owner.starts_with(':') {
+            let disconnected = self.lock_mutex(&self.disconnected_senders);
+            if disconnected.0.contains(owner) {
+                return false;
+            }
+            self.write_rw(&self.power_policy)
+                .register_request(owner, name, reason, mode_val)
+        } else {
+            self.write_rw(&self.power_policy)
+                .register_request(owner, name, reason, mode_val)
+        };
         if ok {
             self.reconcile_power_state(false);
         }
@@ -790,14 +790,7 @@ impl UccdBackend for LiveUccdBackend {
             None,
             TempProfileOp::Clear,
         ) {
-            ApplyOutcome::Committed => {
-                if self.get_power_state() == initial_state {
-                    *self.lock_mutex(&self.last_applied_profile_state) = Some(initial_state);
-                } else {
-                    *self.lock_mutex(&self.last_applied_profile_state) = None;
-                }
-                true
-            }
+            ApplyOutcome::Committed => true,
             ApplyOutcome::SupersededReconciled => true,
             ApplyOutcome::StaleRevision | ApplyOutcome::Failed => false,
         }

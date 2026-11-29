@@ -6,7 +6,8 @@
 #![cfg_attr(not(windows), forbid(unsafe_code))]
 
 use serde_json::{json, Value};
-use std::fs;
+use std::fs::OpenOptions;
+use std::io::Read as _;
 use std::path::Path;
 use ucc_config::UccSettings;
 use ucc_hardware::PowerDeviceController;
@@ -15,11 +16,32 @@ use ucc_lighting::LightbarSettings;
 const MAX_IMPORT_BYTES: u64 = 16 * 1024 * 1024;
 
 fn read_json(path: &str) -> Result<Value, String> {
-    let meta = fs::metadata(Path::new(path)).map_err(|_| format!("Cannot open input: {path}"))?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags((nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_CLOEXEC | nix::fcntl::OFlag::O_NONBLOCK).bits());
+    }
+    let file = opts
+        .open(Path::new(path))
+        .map_err(|_| format!("Cannot open input: {path}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|_| format!("Cannot open input: {path}"))?;
+    if !meta.is_file() {
+        return Err(format!("Input is not a regular file: {path}"));
+    }
     if meta.len() > MAX_IMPORT_BYTES {
         return Err(format!("Input exceeds size limit: {path}"));
     }
-    let bytes = fs::read(path).map_err(|_| format!("Cannot open input: {path}"))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_IMPORT_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|_| format!("Cannot open input: {path}"))?;
+    if bytes.len() as u64 > MAX_IMPORT_BYTES {
+        return Err(format!("Input exceeds size limit: {path}"));
+    }
     serde_json::from_slice(&bytes).map_err(|e| format!("Invalid JSON in {path}: {e}"))
 }
 

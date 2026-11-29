@@ -240,22 +240,25 @@ fn run() -> Result<(), String> {
             restore_platform_safe_sleep_state(platform_choice.as_deref());
         })
     } else {
+        let restore_if_inactive = || {
+            if matches!(ops.is_daemon_active(), Ok(false)) {
+                let (_, platform_choice) = load_sleep_config();
+                restore_platform_safe_sleep_state(platform_choice.as_deref());
+            }
+        };
         match store.load() {
             Ok(Some(state)) if state.was_active => ops.start_daemon(),
             Ok(Some(_)) => {
                 let res = store.clear();
-                let (_, platform_choice) = load_sleep_config();
-                restore_platform_safe_sleep_state(platform_choice.as_deref());
+                restore_if_inactive();
                 res
             }
             Ok(None) => {
-                let (_, platform_choice) = load_sleep_config();
-                restore_platform_safe_sleep_state(platform_choice.as_deref());
+                restore_if_inactive();
                 Ok(())
             }
             Err(err) => {
-                let (_, platform_choice) = load_sleep_config();
-                restore_platform_safe_sleep_state(platform_choice.as_deref());
+                restore_if_inactive();
                 Err(err)
             }
         }
