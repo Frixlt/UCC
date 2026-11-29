@@ -295,11 +295,13 @@ fn legacy_dgpu_json_contract_and_extended_nvml_nvapi_metrics() {
         .unwrap()
         .success());
 
-    let nvml = NvmlWrapper::with_library_paths(
-        NvidiaPowerGuard::new(&pci),
-        ext_nvml_so,
-        Some(&mock_nvapi_so),
-    )
+    let nvml = unsafe {
+        NvmlWrapper::with_library_paths(
+            NvidiaPowerGuard::new(&pci),
+            ext_nvml_so,
+            Some(&mock_nvapi_so),
+        )
+    }
     .unwrap();
     let history = Arc::new(MetricsHistoryStore::new());
     let mut collector = TelemetryCollector::new(
@@ -472,9 +474,10 @@ fn nvapi_voltage_binding_rejects_bdf_replacement_and_topology_drift() {
         .success());
 
     // 1. one -> one BDF replacement returns None
-    let nvml =
+    let nvml = unsafe {
         NvmlWrapper::with_library_paths(NvidiaPowerGuard::new(&pci), &nvml_so, Some(&nvapi_so))
-            .unwrap();
+    }
+    .unwrap();
     assert_eq!(
         nvml.get_telemetry_snapshot_by_bdf("0000:01:00.0")
             .unwrap()
@@ -493,9 +496,10 @@ fn nvapi_voltage_binding_rejects_bdf_replacement_and_topology_drift() {
     // 2. one -> many -> one never reuses unverified handle
     let pci2 = tmp.path().join("pci2");
     write_nvidia_pci_dev(&pci2, "0000:01:00.0", "active", "on");
-    let nvml2 =
+    let nvml2 = unsafe {
         NvmlWrapper::with_library_paths(NvidiaPowerGuard::new(&pci2), &nvml_so, Some(&nvapi_so))
-            .unwrap();
+    }
+    .unwrap();
     assert_eq!(
         nvml2
             .get_telemetry_snapshot_by_bdf("0000:01:00.0")
@@ -524,9 +528,10 @@ fn nvapi_voltage_binding_rejects_bdf_replacement_and_topology_drift() {
     let pci3 = tmp.path().join("pci3");
     write_nvidia_pci_dev(&pci3, "0000:01:00.0", "active", "on");
     write_nvidia_pci_dev(&pci3, "0000:02:00.0", "active", "on");
-    let nvml3 =
+    let nvml3 = unsafe {
         NvmlWrapper::with_library_paths(NvidiaPowerGuard::new(&pci3), &nvml_so, Some(&nvapi_so))
-            .unwrap();
+    }
+    .unwrap();
     std::fs::remove_dir_all(pci3.join("0000:01:00.0")).unwrap();
     assert_eq!(
         nvml3
@@ -614,11 +619,13 @@ fn nvapi_singleton_drift_before_first_sample_and_domain_collisions_fail_closed()
     // 1. Singleton drift BEFORE the very first sample -> None
     let pci_drift = tmp.path().join("pci_drift");
     write_nvidia_pci_dev(&pci_drift, "0000:01:00.0", "active", "on");
-    let nvml_drift = NvmlWrapper::with_library_paths(
-        NvidiaPowerGuard::new(&pci_drift),
-        &nvml_so,
-        Some(&nvapi_nobus_so),
-    )
+    let nvml_drift = unsafe {
+        NvmlWrapper::with_library_paths(
+            NvidiaPowerGuard::new(&pci_drift),
+            &nvml_so,
+            Some(&nvapi_nobus_so),
+        )
+    }
     .unwrap();
     std::fs::remove_dir_all(pci_drift.join("0000:01:00.0")).unwrap();
     write_nvidia_pci_dev(&pci_drift, "0000:02:00.0", "active", "on");
@@ -634,9 +641,10 @@ fn nvapi_singleton_drift_before_first_sample_and_domain_collisions_fail_closed()
     let pci_dom = tmp.path().join("pci_dom");
     write_nvidia_pci_dev(&pci_dom, "0000:01:00.0", "active", "on");
     write_nvidia_pci_dev(&pci_dom, "0001:01:00.0", "active", "on");
-    let nvml_dom =
+    let nvml_dom = unsafe {
         NvmlWrapper::with_library_paths(NvidiaPowerGuard::new(&pci_dom), &nvml_so, Some(&nvapi_so))
-            .unwrap();
+    }
+    .unwrap();
     assert_eq!(
         nvml_dom
             .get_telemetry_snapshot_by_bdf("0001:01:00.0")

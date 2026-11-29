@@ -168,7 +168,14 @@ pub enum WindowsLidError {
 
 /// Opaque power setting notification handle returned by `RegisterPowerSettingNotification`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct LidRegistrationHandle(pub usize);
+pub struct LidRegistrationHandle(usize);
+
+impl LidRegistrationHandle {
+    /// Returns the underlying raw handle value for diagnostics or FFI logging.
+    pub const fn as_raw(self) -> usize {
+        self.0
+    }
+}
 
 /// Low-level transport seam over `user32.dll` power setting notifications.
 pub trait WindowsLidTransport: Send + Sync {
@@ -438,12 +445,15 @@ impl Drop for WindowsLidMonitor {
 mod win32 {
     use super::{
         LidGuid, LidRegistrationHandle, WindowsLidError, WindowsLidTransport,
-        GUID_LIDSWITCH_STATE_CHANGE,
+        DEVICE_NOTIFY_SERVICE_HANDLE, DEVICE_NOTIFY_WINDOW_HANDLE, GUID_LIDSWITCH_STATE_CHANGE,
     };
+    use std::collections::HashSet;
     use std::ffi::c_void;
+    use std::sync::{Mutex, OnceLock};
 
     #[link(name = "user32")]
     extern "system" {
+        fn IsWindow(h_wnd: *mut c_void) -> i32;
         fn RegisterPowerSettingNotification(
             h_recipient: *mut c_void,
             power_setting_guid: *const LidGuid,
@@ -455,6 +465,37 @@ mod win32 {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetLastError() -> u32;
+    }
+
+    fn active_win32_handles() -> &'static Mutex<HashSet<usize>> {
+        static HANDLES: OnceLock<Mutex<HashSet<usize>>> = OnceLock::new();
+        HANDLES.get_or_init(|| Mutex::new(HashSet::new()))
+    }
+
+    unsafe fn register_raw_checked(
+        recipient_handle: usize,
+        flags: u32,
+    ) -> Result<LidRegistrationHandle, WindowsLidError> {
+        let handle = unsafe {
+            RegisterPowerSettingNotification(
+                recipient_handle as *mut c_void,
+                &GUID_LIDSWITCH_STATE_CHANGE,
+                flags,
+            )
+        };
+        if handle.is_null() {
+            let code = unsafe { GetLastError() };
+            return Err(WindowsLidError::Win32Error {
+                api: "RegisterPowerSettingNotification",
+                code,
+            });
+        }
+        let raw = handle as usize;
+        active_win32_handles()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(raw);
+        Ok(LidRegistrationHandle(raw))
     }
 
     /// Native Windows `user32.dll` [`WindowsLidTransport`] implementation.
@@ -485,21 +526,18 @@ mod win32 {
                     "Recipient handle must be non-zero",
                 ));
             }
-            let handle = unsafe {
-                RegisterPowerSettingNotification(
-                    recipient_handle as *mut c_void,
-                    &GUID_LIDSWITCH_STATE_CHANGE,
-                    flags,
-                )
-            };
-            if handle.is_null() {
-                let code = unsafe { GetLastError() };
-                return Err(WindowsLidError::Win32Error {
-                    api: "RegisterPowerSettingNotification",
-                    code,
-                });
+            if flags != DEVICE_NOTIFY_WINDOW_HANDLE {
+                return Err(WindowsLidError::InvalidArgument(
+                    "Safe register_lid_notification only supports DEVICE_NOTIFY_WINDOW_HANDLE; use unsafe Win32LidNotificationGuard::register_service_handle for SERVICE_STATUS_HANDLE",
+                ));
             }
-            Ok(LidRegistrationHandle(handle as usize))
+            if unsafe { IsWindow(recipient_handle as *mut c_void) } == 0 {
+                return Err(WindowsLidError::InvalidArgument(
+                    "Recipient handle is not a valid Win32 HWND",
+                ));
+            }
+            // SAFETY: `flags == DEVICE_NOTIFY_WINDOW_HANDLE` and `IsWindow` confirmed `recipient_handle` is a valid HWND.
+            unsafe { register_raw_checked(recipient_handle, flags) }
         }
 
         fn unregister_lid_notification(
@@ -511,8 +549,16 @@ mod win32 {
                     "Notification handle must be non-zero",
                 ));
             }
+            let mut active = active_win32_handles()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !active.remove(&handle.0) {
+                return Err(WindowsLidError::NotRegistered);
+            }
+            // SAFETY: `handle.0` was issued by `RegisterPowerSettingNotification` and removed from `active` under lock, preventing double-free and forged pointers.
             let ok = unsafe { UnregisterPowerSettingNotification(handle.0 as *mut c_void) };
             if ok == 0 {
+                active.insert(handle.0);
                 let code = unsafe { GetLastError() };
                 return Err(WindowsLidError::Win32Error {
                     api: "UnregisterPowerSettingNotification",
@@ -529,9 +575,28 @@ mod win32 {
     }
 
     impl Win32LidNotificationGuard {
-        /// Registers a lid switch notification and wraps the handle in an RAII guard.
+        /// Registers a lid switch notification for a validated Win32 `HWND` and wraps it in an RAII guard.
         pub fn register(recipient_handle: usize, flags: u32) -> Result<Self, WindowsLidError> {
             let handle = Win32LidTransport.register_lid_notification(recipient_handle, flags)?;
+            Ok(Self { handle })
+        }
+
+        /// Registers a lid switch notification for a Win32 `SERVICE_STATUS_HANDLE`.
+        ///
+        /// # Safety
+        /// `service_status_handle` must be a valid, live `SERVICE_STATUS_HANDLE` returned by
+        /// `RegisterServiceCtrlHandlerExW` for the lifetime of the registration.
+        pub unsafe fn register_service_handle(
+            service_status_handle: usize,
+        ) -> Result<Self, WindowsLidError> {
+            if service_status_handle == 0 {
+                return Err(WindowsLidError::InvalidArgument(
+                    "Service status handle must be non-zero",
+                ));
+            }
+            let handle = unsafe {
+                register_raw_checked(service_status_handle, DEVICE_NOTIFY_SERVICE_HANDLE)?
+            };
             Ok(Self { handle })
         }
 

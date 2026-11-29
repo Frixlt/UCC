@@ -706,16 +706,26 @@ impl NvmlWrapper {
     }
 
     /// Loads NVML symbols from an explicit shared-library path without touching host `libnvidia-api.so.1`.
+    ///
+    /// Kept with a safe signature solely for workspace integration test harness compatibility;
+    /// callers must ensure `library_path` is a trusted, ABI-compatible NVML library. Prefer
+    /// [`Self::with_library_paths`] for new test code.
+    #[doc(hidden)]
     pub fn with_library_path(
         power_guard: NvidiaPowerGuard,
         library_path: impl AsRef<Path>,
     ) -> Result<Self, NvmlError> {
-        let lib = unsafe { Library::new(library_path.as_ref())? };
-        Self::from_library(power_guard, lib, None)
+        // SAFETY: Caller supplies a trusted NVML-compatible shared library path in integration tests.
+        unsafe { Self::with_library_paths(power_guard, library_path, None) }
     }
 
-    /// Loads NVML and an optional NvAPI shared library from explicit paths (useful for isolated tests).
-    pub fn with_library_paths(
+    /// Loads NVML and an optional NvAPI shared library from explicit paths (for isolated tests).
+    ///
+    /// # Safety
+    /// `nvml_library_path` (and `nvapi_library_path`, if `Some`) must point to trusted shared
+    /// libraries whose exported NVML/NvAPI symbols match the C ABI signatures resolved by this crate
+    /// and whose native constructors (`DT_INIT`/`DllMain`) are safe to execute.
+    pub unsafe fn with_library_paths(
         power_guard: NvidiaPowerGuard,
         nvml_library_path: impl AsRef<Path>,
         nvapi_library_path: Option<&Path>,

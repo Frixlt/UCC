@@ -676,3 +676,21 @@ fn charge_thresholds_start_ge_current_end_orders_writes_strips_bit7_and_rolls_ba
     assert_eq!(transport.get_reg(ec_reg::CHARGE_END_THRESHOLD), Some(90));
     assert_eq!(backend.read_charge_thresholds().unwrap(), (70, 90));
 }
+
+#[test]
+fn windows_wmi_pl4_doubled_scaling_via_0x0727_bit7() {
+    let transport = Arc::new(MockWmiEcTransport::new(true));
+    transport
+        .write_ec_byte(ec_reg::CUSTOM_MODE_ENABLE, ec_reg::CUSTOM_MODE_PL4D_BIT)
+        .unwrap();
+    transport.write_ec_byte(ec_reg::PL4_WATTS, 210).unwrap();
+    let limits = WmiPlatformLimits {
+        tdp_limits: [(15, 210), (15, 210), (15, 500)],
+        ..WmiPlatformLimits::default()
+    };
+    let backend = WindowsWmiEcBackend::new(transport.clone(), limits);
+
+    assert_eq!(backend.read_tdp(2).unwrap(), 420);
+    backend.set_tdp(2, 420).unwrap();
+    assert_eq!(transport.read_ec_byte(ec_reg::PL4_WATTS).unwrap(), 210);
+}

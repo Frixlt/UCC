@@ -29,6 +29,7 @@ pub(crate) struct WmiRingBuffer {
     entries: [WmiEvent; WMI_RING_CAPACITY],
     write_seq: u64,
     len: usize,
+    #[cfg(test)]
     dropped: u64,
 }
 
@@ -43,6 +44,7 @@ impl WmiRingBuffer {
             }; WMI_RING_CAPACITY],
             write_seq: 0,
             len: 0,
+            #[cfg(test)]
             dropped: 0,
         }
     }
@@ -67,7 +69,10 @@ impl WmiRingBuffer {
     pub(crate) fn push(&mut self, event: WmiEvent) -> bool {
         let mut no_drop = true;
         if self.len == WMI_RING_CAPACITY {
-            self.dropped = self.dropped.saturating_add(1);
+            #[cfg(test)]
+            {
+                self.dropped = self.dropped.saturating_add(1);
+            }
             no_drop = false;
         } else {
             self.len += 1;
@@ -140,6 +145,7 @@ impl WmiRingBuffer {
     }
 
     /// Returns the total number of overwritten events since initialization.
+    #[cfg(test)]
     #[inline]
     pub(crate) const fn dropped_count(&self) -> u64 {
         self.dropped

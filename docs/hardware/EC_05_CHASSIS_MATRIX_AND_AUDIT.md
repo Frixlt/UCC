@@ -162,7 +162,7 @@ EC автоматически сбрасывает или перезаписыв
 
 1. **[Частично исправлено — остаётся сдвиг `Duty[]` в `encode_fan_table`] Карта регистров `RamFan 1.5` в `crates/ucc-hardware/src/uwcc/ramfan.rs` (L18–64, L167–212, L350–422)**
    * **Исправлено:** `ramfan.rs` переписан на реальную 96-байтовую карту `0x0F00..=0x0F5F`, протокол `0x07C6 BIT(2)` / `0x07C5 BIT(7)` и `0x0751 BIT(6)` (RMW).
-   * **Остаётся (P1/P2):** в `encode_fan_table()` (`ramfan.rs:173-204`) `duty[1..active]` берётся из `points[1..active]` (теряется `points[0].duty_percent` и сдвигается соответствие `UpT`/`Duty`); `encode_active_duty(0)` зажимает `0 %` к `2` (`1 %`); нет handshake `0x0F5D..=0x0F5F`.
+   * **Остаётся (P1/P2):** в `encode_fan_table()` (`ramfan.rs:173-204`) `duty[1..active]` берётся из `points[1..active]` (теряется `points[0].duty_percent` и сдвигается соответствие `UpT`/`Duty`); нет handshake `0x0F5D..=0x0F5F` (остановка вентилятора на `0 %` в `set_fan_speed_percent(idx, 0)` исправлена через `duty[0] = 0x00` в `uwcc/mod.rs:1189-1195`).
 
 2. **[Исправлено] Allowlist и ядерные RMW-маски `kernel/uwcc-rs/src/validation.rs` (L83–165)**
    * **Исправлено:** удалены `0x0753`, `0x0762`, `0x07A4`, `0x07A5`; добавлены `0x0746`, `0x074E`, `0x0787`, `0x07D0`, `0x07E2..=0x07E5`; реализованы все 12 ядерных RMW-масок в `ec_write_mask()` (`0x0726`, `0x0727`, `0x0741`, `0x0743`, `0x074E`, `0x07A6`, `0x07AB`, `0x07B9`, `0x07C5`, `0x07C6`, `0x07C7`, `0x07CC`).
@@ -172,7 +172,7 @@ EC автоматически сбрасывает или перезаписыв
    * **Исправлено:** `pl4_doubled` читается из `0x0727 BIT(7)` при старте и масштабирует `read_tdp(2)`, `set_tdp(2)`, `SMRW[2]`, `0x07A9` и `fallback_default` (`pl4_max_w = 500` при отсутствии `SMRW`).
 
 4. **[Исправлено] Карта EC-регистров и RMW-маски в `crates/ucc-hardware/src/windows_wmi.rs` (L38–55, L469–620, L667–720)**
-   * **Исправлено:** синхронизированы адреса и RMW-маски (`FAN_BOOST`/`FAN_MANUAL_MODE = 0x0751` `BIT(6)`/`BIT(7)`, `PL1..PL4 = 0x0783..=0x0785`, `CTGP/DB = 0x0744`/`0x0746` + защёлка `0x0743`/`0x0745`, `FN_LOCK = 0x074E BIT(4)`, `LIGHTBAR_POWER = 0x0748 BIT(0)` + инвертированный `BIT(2)`, `CHARGE_START/END = 0x07D0`/`0x07B9` с `& 0x7F` и безопасным порядком записи).
+   * **Исправлено:** синхронизированы адреса и RMW-маски (`FAN_BOOST`/`FAN_MANUAL_MODE = 0x0751` `BIT(6)`/`BIT(7)`, `PL1..PL4 = 0x0783..=0x0785` (включая масштабирование `pl4_doubled` по `0x0727 BIT(7)`), `CTGP/DB = 0x0744`/`0x0746` + защёлка `0x0743`/`0x0745`, `FN_LOCK = 0x074E BIT(4)`, `LIGHTBAR_POWER = 0x0748 BIT(0)` + инвертированный `BIT(2)`, `CHARGE_START/END = 0x07D0`/`0x07B9` с `& 0x7F` и безопасным порядком записи).
 
 ### P1 — Высокие
 

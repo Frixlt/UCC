@@ -43,6 +43,8 @@ pub mod ec_reg {
     pub const PERF_MODE: u16 = 0x0752;
     pub const FAN_BOOST: u16 = 0x0751;
     pub const FAN_BOOST_BIT: u8 = 1 << 6;
+    pub const CUSTOM_MODE_ENABLE: u16 = 0x0727;
+    pub const CUSTOM_MODE_PL4D_BIT: u8 = 1 << 7;
     pub const PL1_WATTS: u16 = 0x0783;
     pub const PL2_WATTS: u16 = 0x0784;
     pub const PL4_WATTS: u16 = 0x0785;
@@ -803,7 +805,13 @@ impl PlatformBackend for WindowsWmiEcBackend {
 
     fn read_tdp(&self, idx: usize) -> Result<i32, PlatformError> {
         let reg = Self::tdp_reg(idx)?;
-        Ok(i32::from(self.transport.read_ec_byte(reg)?))
+        let raw = i32::from(self.transport.read_ec_byte(reg)?);
+        let pl4_doubled = idx == 2
+            && self
+                .transport
+                .read_ec_byte(ec_reg::CUSTOM_MODE_ENABLE)
+                .is_ok_and(|v| (v & ec_reg::CUSTOM_MODE_PL4D_BIT) != 0);
+        Ok(if pl4_doubled { raw * 2 } else { raw })
     }
 
     fn read_tdp_limits(&self, idx: usize) -> Result<(i32, i32), PlatformError> {
@@ -822,7 +830,13 @@ impl PlatformBackend for WindowsWmiEcBackend {
                 "TDP watts out of platform bounds",
             ));
         }
-        let watts_u8 = u8::try_from(watts).map_err(|_| {
+        let pl4_doubled = idx == 2
+            && self
+                .transport
+                .read_ec_byte(ec_reg::CUSTOM_MODE_ENABLE)
+                .is_ok_and(|v| (v & ec_reg::CUSTOM_MODE_PL4D_BIT) != 0);
+        let encoded = if pl4_doubled { watts / 2 } else { watts };
+        let watts_u8 = u8::try_from(encoded).map_err(|_| {
             PlatformError::InvalidArgument("TDP watts exceeds 8-bit EC register range")
         })?;
         self.transport.write_ec_byte(reg, watts_u8)
