@@ -952,46 +952,11 @@ impl LiveUccdBackend {
             }
         }
 
-        // Reconcile charging
+        // Reconcile charging: always restore any charging fields dirtied by the aborted tx
+        // before re-applying `latest.profile`, so unmanaged fields cannot leak on hardware
+        // when `latest` manages a different subset of charging fields.
         if let Some(ref rb) = undo.charging_rb {
-            let (cfg_start, cfg_end, cfg_type, cfg_prof, cfg_prio) = {
-                let s = self.read_rw(&self.settings);
-                if self.has_persisted_config {
-                    (
-                        s.charge_start_threshold,
-                        s.charge_end_threshold,
-                        s.charge_type.clone(),
-                        s.charging_profile.clone(),
-                        s.charging_priority.clone(),
-                    )
-                } else {
-                    (None, None, None, None, None)
-                }
-            };
-            let latest_has_charging = latest
-                .profile
-                .charging
-                .start_threshold
-                .or(cfg_start)
-                .is_some()
-                || latest.profile.charging.end_threshold.or(cfg_end).is_some()
-                || latest.profile.charging.charge_type.is_some()
-                || cfg_type.is_some()
-                || latest
-                    .profile
-                    .charging
-                    .charging_profile
-                    .as_deref()
-                    .or(cfg_prof.as_deref())
-                    .is_some()
-                || latest
-                    .profile
-                    .charging
-                    .charging_priority
-                    .as_deref()
-                    .or(cfg_prio.as_deref())
-                    .is_some();
-            if !latest_has_charging && !self.restore_charging_rollback(rb, None) {
+            if !self.restore_charging_rollback(rb, None) {
                 repair_ok = false;
             }
         }
@@ -1449,6 +1414,10 @@ impl LiveUccdBackend {
         }
 
         // Phase 1: Reversible CPU writes FIRST (`M8-PROD-04`).
+        // Snapshot the power-device revision and effective mode before Phase 1 so any
+        // concurrent update during Phases 1-3 remains pending for the reconciler.
+        let phase1_effective = self.current_decision().effective;
+        let phase1_pd_rev = self.power_devices.revision();
         let Ok(cpu_res) = self.apply_cpu_settings(profile) else {
             warn!(profile_id = %profile.id, "Profile apply failed: apply_cpu_settings error");
             if !self.shutting_down.load(Ordering::SeqCst)
@@ -2292,9 +2261,8 @@ impl LiveUccdBackend {
         }
 
         let decision = self.current_decision();
-        let pd_rev = self.power_devices.revision();
         *self.lock_mutex(&self.cpu_policy_applied_rev) = if cpu_res.fully_applied {
-            Some((pd_rev, decision.effective))
+            Some((phase1_pd_rev, phase1_effective))
         } else {
             None
         };

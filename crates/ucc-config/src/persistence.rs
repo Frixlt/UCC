@@ -728,8 +728,21 @@ pub fn write_atomic(target_path: impl AsRef<Path>, content: &[u8]) -> Result<(),
     {
         use std::io::{Read as _, Write as _};
 
-        if target_path.exists() {
-            let meta = fs::metadata(target_path)?;
+        if let Ok(pmeta) = fs::symlink_metadata(parent) {
+            if pmeta.file_type().is_symlink() {
+                return Err(ConfigError::PermissionDenied(format!(
+                    "Refusing to write inside symlink parent directory {}",
+                    parent.display()
+                )));
+            }
+        }
+        if let Ok(meta) = fs::symlink_metadata(target_path) {
+            if !meta.is_file() {
+                return Err(ConfigError::PermissionDenied(format!(
+                    "Refusing to write non-regular target {}",
+                    target_path.display()
+                )));
+            }
             if meta.permissions().readonly() {
                 return Err(ConfigError::PermissionDenied(format!(
                     "Target file {} is read-only",
@@ -792,11 +805,9 @@ pub fn write_atomic(target_path: impl AsRef<Path>, content: &[u8]) -> Result<(),
 
         if target_path.exists() {
             let mut target_bytes = Vec::new();
-            if let Ok(f) = fs::File::open(target_path) {
-                let _ = f
-                    .take((MAX_CONFIG_FILE_BYTES + 1) as u64)
-                    .read_to_end(&mut target_bytes);
-            }
+            let f = fs::File::open(target_path)?;
+            f.take((MAX_CONFIG_FILE_BYTES + 1) as u64)
+                .read_to_end(&mut target_bytes)?;
             if target_bytes.len() <= MAX_CONFIG_FILE_BYTES {
                 let target_is_valid = std::str::from_utf8(&target_bytes)
                     .map(crate::manager::is_valid_settings_content)
@@ -914,10 +925,18 @@ pub(crate) fn write_atomic_restore(
     {
         use std::io::Write as _;
         let _ = fallback_mode;
-        if let Ok(meta) = fs::symlink_metadata(target_path) {
-            if meta.file_type().is_symlink() {
+        if let Ok(pmeta) = fs::symlink_metadata(parent) {
+            if pmeta.file_type().is_symlink() {
                 return Err(ConfigError::PermissionDenied(format!(
-                    "Refusing to restore backup over symlink target {}",
+                    "Refusing to restore backup inside symlink parent directory {}",
+                    parent.display()
+                )));
+            }
+        }
+        if let Ok(meta) = fs::symlink_metadata(target_path) {
+            if !meta.is_file() {
+                return Err(ConfigError::PermissionDenied(format!(
+                    "Refusing to restore backup over non-regular target {}",
                     target_path.display()
                 )));
             }

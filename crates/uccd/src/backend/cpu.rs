@@ -74,13 +74,11 @@ impl LiveUccdBackend {
         }
         self.discover_all_cpu_dirs()
             .into_iter()
-            .find(|(id, dir)| {
-                *id == 0
-                    || self
-                        .sysfs
-                        .read(&dir.join("online"))
-                        .map(|v| v.trim() == "1")
-                        .unwrap_or(true)
+            .find(|(_, dir)| {
+                self.sysfs
+                    .read(&dir.join("online"))
+                    .map(|v| v.trim() == "1")
+                    .unwrap_or(true)
             })
             .map(|(_, dir)| dir)
     }
@@ -997,13 +995,11 @@ impl LiveUccdBackend {
         } else {
             self.discover_all_cpu_dirs()
                 .into_iter()
-                .filter(|(id, dir)| {
-                    *id == 0
-                        || self
-                            .sysfs
-                            .read(&dir.join("online"))
-                            .map(|v| v.trim() == "1")
-                            .unwrap_or(true)
+                .filter(|(_, dir)| {
+                    self.sysfs
+                        .read(&dir.join("online"))
+                        .map(|v| v.trim() == "1")
+                        .unwrap_or(true)
                 })
                 .map(|(_, dir)| dir)
                 .collect()

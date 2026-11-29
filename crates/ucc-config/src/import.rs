@@ -1790,14 +1790,38 @@ pub fn write_offline_import_bundle(
                 ))
             })?;
             let fd = parent_dir.as_raw_fd();
-            nix::fcntl::renameat2(
+            match nix::fcntl::renameat2(
                 Some(fd),
                 staging_name,
                 Some(fd),
                 target_name,
                 nix::fcntl::RenameFlags::RENAME_NOREPLACE,
-            )
-            .map_err(|e| ConfigError::Io(std::io::Error::from_raw_os_error(e as i32)))?;
+            ) {
+                Ok(()) => {}
+                Err(
+                    nix::errno::Errno::ENOSYS
+                    | nix::errno::Errno::EINVAL
+                    | nix::errno::Errno::EOPNOTSUPP,
+                ) => {
+                    if nix::sys::stat::fstatat(
+                        Some(fd),
+                        target_name,
+                        nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
+                    )
+                    .is_ok()
+                    {
+                        return Err(ConfigError::Io(std::io::Error::new(
+                            std::io::ErrorKind::AlreadyExists,
+                            format!("Output directory already exists: {}", output_dir.display()),
+                        )));
+                    }
+                    nix::fcntl::renameat(Some(fd), staging_name, Some(fd), target_name)
+                        .map_err(|e| ConfigError::Io(std::io::Error::from_raw_os_error(e as i32)))?;
+                }
+                Err(e) => {
+                    return Err(ConfigError::Io(std::io::Error::from_raw_os_error(e as i32)));
+                }
+            }
         }
         #[cfg(not(target_os = "linux"))]
         {

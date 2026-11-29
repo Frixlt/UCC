@@ -181,9 +181,9 @@ pub struct LegacyFanDto {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct LegacyKeyboardDto {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keyboard_profile_data: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keyboard_profile_name: Option<String>,
 }
 
@@ -343,7 +343,9 @@ struct LegacyFanDtoRef<'a> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct LegacyKeyboardDtoRef<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
     keyboard_profile_data: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     keyboard_profile_name: Option<&'a str>,
 }
 
@@ -912,7 +914,7 @@ impl LegacyProfileDto {
 }
 
 /// Legacy wire DTO for `/etc/ucc/settings.json` and `GetSettingsJSON()`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LegacySettingsDto {
     #[serde(default)]
@@ -963,6 +965,33 @@ pub struct LegacySettingsDto {
     pub charge_end_threshold: Option<i32>,
     #[serde(default)]
     pub experimental: crate::ExperimentalSettings,
+}
+
+impl Default for LegacySettingsDto {
+    fn default() -> Self {
+        Self {
+            fahrenheit: false,
+            state_map: BTreeMap::new(),
+            profiles: BTreeMap::new(),
+            custom_keyboard_profiles: BTreeMap::new(),
+            custom_fan_profiles: BTreeMap::new(),
+            shutdown_time: None,
+            cpu_settings_enabled: true,
+            fan_control_enabled: true,
+            keyboard_backlight_control_supported: true,
+            keyboard_layout: default_auto(),
+            keyboard_backlight_states: None,
+            power_devices: None,
+            lightbar: None,
+            ycbcr420_workaround: None,
+            charging_profile: None,
+            charging_priority: None,
+            charge_type: None,
+            charge_start_threshold: None,
+            charge_end_threshold: None,
+            experimental: crate::ExperimentalSettings::default(),
+        }
+    }
 }
 
 fn default_auto() -> String {

@@ -1169,16 +1169,20 @@ impl LiveUccdBackend {
         if PowerDeviceController::validate(&val).is_err() {
             return false;
         }
+        let mut set_ok = false;
         if self
-            .update_settings(|s| {
-                s.power_devices = Some(val.clone());
-                Some(())
-            })
+            .update_settings_with_commit(
+                |s| {
+                    s.power_devices = Some(val.clone());
+                    Some(())
+                },
+                || {
+                    set_ok = self.power_devices.set_settings(val.clone()).is_ok();
+                },
+            )
             .is_none()
+            || !set_ok
         {
-            return false;
-        }
-        if self.power_devices.set_settings(val.clone()).is_err() {
             return false;
         }
         let effective_mode = self.current_decision().effective;
@@ -1212,15 +1216,19 @@ impl LiveUccdBackend {
             return false;
         }
         if self
-            .update_settings(|s| {
-                s.power_devices = Some(scanned.clone());
-                Some(())
-            })
+            .update_settings_with_commit(
+                |s| {
+                    s.power_devices = Some(scanned.clone());
+                    Some(())
+                },
+                || {
+                    let _ = self.power_devices.set_settings(scanned.clone());
+                },
+            )
             .is_none()
         {
             return false;
         }
-        let _ = self.power_devices.set_settings(scanned);
         true
     }
 }

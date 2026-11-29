@@ -1537,15 +1537,15 @@ impl UccdBackend for LiveUccdBackend {
         if ucc_config::is_read_only_preview() || self.write_aborted_by_shutdown() {
             return;
         }
-        if self
-            .update_settings(|s| {
+        let _ = self.update_settings_with_commit(
+            |s| {
                 s.sensor_data_collection = Some(status);
                 Some(())
-            })
-            .is_some()
-        {
-            self.sensor_data_collection.store(status, Ordering::SeqCst);
-        }
+            },
+            || {
+                self.sensor_data_collection.store(status, Ordering::SeqCst);
+            },
+        );
     }
 
     fn get_sensor_data_collection_status(&self) -> bool {
@@ -1556,16 +1556,16 @@ impl UccdBackend for LiveUccdBackend {
         if ucc_config::is_read_only_preview() || self.write_aborted_by_shutdown() {
             return;
         }
-        if self
-            .update_settings(|s| {
+        let _ = self.update_settings_with_commit(
+            |s| {
                 s.dgpu_d0_metrics = Some(status);
                 Some(())
-            })
-            .is_some()
-        {
-            self.dgpu_d0_metrics.store(status, Ordering::SeqCst);
-            self.lock_mutex(&self.telemetry).set_dgpu_d0_metrics(status);
-        }
+            },
+            || {
+                self.dgpu_d0_metrics.store(status, Ordering::SeqCst);
+                self.lock_mutex(&self.telemetry).set_dgpu_d0_metrics(status);
+            },
+        );
     }
 
     fn get_nvidia_power_ctrl_default_power_limit(&self) -> i32 {
@@ -1782,15 +1782,15 @@ impl UccdBackend for LiveUccdBackend {
             MetricsHistoryStore::MIN_HORIZON_S,
             MetricsHistoryStore::MAX_HORIZON_S,
         );
-        if self
-            .update_settings(|s| {
+        let _ = self.update_settings_with_commit(
+            |s| {
                 s.monitor_history_horizon_seconds = Some(clamped);
                 Some(())
-            })
-            .is_some()
-        {
-            self.history.set_horizon_seconds(clamped);
-        }
+            },
+            || {
+                self.history.set_horizon_seconds(clamped);
+            },
+        );
     }
 
     fn get_monitor_history_horizon(&self) -> i32 {

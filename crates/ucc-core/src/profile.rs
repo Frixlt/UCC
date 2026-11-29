@@ -242,15 +242,23 @@ impl ProfileFanControl {
     }
 }
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 /// Keyboard backlight references within a profile.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ProfileKeyboard {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub keyboard_profile_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub keyboard_profile_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub keyboard_profile_data: String,
     #[serde(
         flatten,
@@ -372,17 +380,17 @@ pub struct UccProfile {
 struct UccProfileWire {
     id: String,
     name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     description: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     display: ProfileDisplay,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     cpu: ProfileCpu,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     webcam: ProfileWebcam,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     fan: ProfileFanControl,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     keyboard: ProfileKeyboard,
     #[serde(default)]
     lid: Option<ProfileLidLighting>,

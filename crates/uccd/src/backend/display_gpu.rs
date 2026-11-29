@@ -330,10 +330,10 @@ impl LiveUccdBackend {
                 .and_then(|b| u32::from_str_radix(b, 16).ok())
                 .unwrap_or(0);
 
-            let is_suspended = self
+            let is_active = self
                 .sysfs
                 .read(&entry.join("power/runtime_status"))
-                .is_ok_and(|s| s.trim() == "suspended");
+                .is_ok_and(|s| s.trim() == "active");
 
             let model = self
                 .sysfs
@@ -343,7 +343,7 @@ impl LiveUccdBackend {
                 .filter(|s| !s.is_empty())
                 .or_else(|| self.read_pci_gpu_product_name(&entry))
                 .or_else(|| {
-                    if !is_suspended {
+                    if vendor == 0x10de && is_active {
                         self.read_nvidia_gpu_information_model(&bdf)
                     } else {
                         None
@@ -1516,14 +1516,14 @@ impl LiveUccdBackend {
                 },
                 || {
                     let mut committed = self.lock_mutex(&self.charging_commit_state);
-                    if field_seq.seq.load(Ordering::SeqCst) == my_seq {
-                        if is_start {
+                    if is_start {
+                        if my_seq > committed.start_seq {
                             committed.start_threshold = Some(target);
                             committed.start_seq = my_seq;
-                        } else {
-                            committed.end_threshold = Some(target);
-                            committed.end_seq = my_seq;
                         }
+                    } else if my_seq > committed.end_seq {
+                        committed.end_threshold = Some(target);
+                        committed.end_seq = my_seq;
                     }
                 },
             )
@@ -1608,17 +1608,21 @@ impl LiveUccdBackend {
                 },
                 || {
                     let mut committed = self.lock_mutex(&self.charging_commit_state);
-                    if field_seq.seq.load(Ordering::SeqCst) == my_seq {
-                        match kind {
-                            ChargingTokenKind::ChargeType => {
+                    match kind {
+                        ChargingTokenKind::ChargeType => {
+                            if my_seq > committed.charge_type_seq {
                                 committed.charge_type = Some(target.to_string());
                                 committed.charge_type_seq = my_seq;
                             }
-                            ChargingTokenKind::ChargingProfile => {
+                        }
+                        ChargingTokenKind::ChargingProfile => {
+                            if my_seq > committed.charging_profile_seq {
                                 committed.charging_profile = Some(target.to_string());
                                 committed.charging_profile_seq = my_seq;
                             }
-                            ChargingTokenKind::ChargingPriority => {
+                        }
+                        ChargingTokenKind::ChargingPriority => {
+                            if my_seq > committed.charging_priority_seq {
                                 committed.charging_priority = Some(target.to_string());
                                 committed.charging_priority_seq = my_seq;
                             }
@@ -2310,7 +2314,7 @@ impl LiveUccdBackend {
                 },
                 || {
                     let mut st = self.lock_mutex(&self.charging_commit_state);
-                    if field_seq.seq.load(Ordering::SeqCst) == my_seq {
+                    if my_seq > st.charging_profile_seq {
                         st.charging_profile = Some(desc.to_string());
                         st.charging_profile_seq = my_seq;
                     }

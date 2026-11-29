@@ -694,6 +694,7 @@ mod win32 {
     const SDDL_REVISION_1: u32 = 1;
     const ERROR_PIPE_CONNECTED: u32 = 535;
     const ERROR_BROKEN_PIPE: u32 = 109;
+    const ERROR_NO_DATA: u32 = 232;
     const PIPE_CLIENT_ACCESS: u32 = 0x0012_019b;
     const OPEN_EXISTING: u32 = 3;
     const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
@@ -1264,23 +1265,36 @@ mod win32 {
                 }
             };
 
-            // SAFETY: `handle` is a valid pipe instance created above.
-            let connected = unsafe { ConnectNamedPipe(handle.as_raw(), ptr::null_mut()) };
-            if connected == 0 {
-                let err = unsafe { GetLastError() };
-                if err != ERROR_PIPE_CONNECTED {
-                    // Keep a listening instance open before dropping `handle` so the pipe
-                    // instance count never drops to 0.
-                    if let Ok(replacement) = self.create_pipe_instance(false) {
-                        let mut slot = self.next_handle.lock().unwrap_or_else(|e| e.into_inner());
-                        if slot.is_none() {
-                            *slot = Some(replacement);
-                        }
-                    }
-                    return Err(NamedPipeError::Io(format!(
-                        "ConnectNamedPipe failed (Win32 error {err})"
-                    )));
+            loop {
+                // SAFETY: `handle` is a valid pipe instance created above.
+                let connected = unsafe { ConnectNamedPipe(handle.as_raw(), ptr::null_mut()) };
+                if connected != 0 {
+                    break;
                 }
+                let err = unsafe { GetLastError() };
+                if err == ERROR_PIPE_CONNECTED {
+                    break;
+                }
+                if err == ERROR_NO_DATA {
+                    // Client connected and closed before ConnectNamedPipe ran; reset the
+                    // instance back to listening state instead of killing the server.
+                    // SAFETY: `handle` is a valid server pipe instance.
+                    unsafe {
+                        DisconnectNamedPipe(handle.as_raw());
+                    }
+                    continue;
+                }
+                // Keep a listening instance open before dropping `handle` so the pipe
+                // instance count never drops to 0.
+                if let Ok(replacement) = self.create_pipe_instance(false) {
+                    let mut slot = self.next_handle.lock().unwrap_or_else(|e| e.into_inner());
+                    if slot.is_none() {
+                        *slot = Some(replacement);
+                    }
+                }
+                return Err(NamedPipeError::Io(format!(
+                    "ConnectNamedPipe failed (Win32 error {err})"
+                )));
             }
 
             // Pre-create the next pipe instance before returning the connected handle so the
