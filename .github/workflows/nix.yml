@@ -4,8 +4,23 @@ permissions:
   contents: read
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/nix.yml'
+      - 'flake.nix'
+      - 'flake.lock'
+      - 'package.nix'
+      - 'treefmt.nix'
+      - 'nix/**'
+      - 'Cargo.toml'
+      - 'crates/**/Cargo.toml'
+      - 'Cargo.lock'
+      - 'tests/CMakeLists.txt'
+      - 'CMakeLists.txt'
   pull_request:
     paths:
+      - '.github/workflows/nix.yml'
       - 'flake.nix'
       - 'flake.lock'
       - 'package.nix'
