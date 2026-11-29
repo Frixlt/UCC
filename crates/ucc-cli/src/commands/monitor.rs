@@ -4,7 +4,41 @@ use crate::cli::MonitorArgs;
 use crate::client::CliClient;
 use crate::outln;
 use serde_json::json;
+use std::fmt;
+use std::io::{Cursor, Write};
 use std::time::Duration;
+
+struct OptI32(Option<i32>);
+
+impl fmt::Display for OptI32 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(n) => n.fmt(f),
+            None => f.pad("N/A"),
+        }
+    }
+}
+
+struct OptF64(Option<f64>);
+
+impl fmt::Display for OptF64 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(n) => {
+                let mut buf = [0u8; 32];
+                let mut cursor = Cursor::new(&mut buf[..]);
+                if write!(cursor, "{n:.1}").is_ok() {
+                    let len = cursor.position() as usize;
+                    if let Ok(s) = std::str::from_utf8(&buf[..len]) {
+                        return f.pad(s);
+                    }
+                }
+                write!(f, "{n:.1}")
+            }
+            None => f.pad("N/A"),
+        }
+    }
+}
 
 pub async fn run_monitor(
     client: &CliClient,
@@ -52,24 +86,18 @@ pub async fn run_monitor(
                     "fanPercent": gpu.fan_percent,
                 }
             });
-            outln!("{}", row)?;
+            outln!("{row}")?;
         } else {
-            let fmt_i = |v: Option<i32>| -> String {
-                v.map_or_else(|| "N/A".to_string(), |n| n.to_string())
-            };
-            let fmt_f = |v: Option<f64>| -> String {
-                v.map_or_else(|| "N/A".to_string(), |n| format!("{n:.1}"))
-            };
             outln!(
                 "CPU: {:>3}°C  {:>5}MHz  {:>5}W  Fan:{:>3}%  |  GPU: {:>3}°C  {:>5}MHz  {:>5}W  Fan:{:>3}%",
-                fmt_i(cpu.temperature),
-                fmt_i(cpu.frequency),
-                fmt_f(cpu.power),
-                fmt_i(cpu.fan_percent),
-                fmt_i(gpu.temperature),
-                fmt_i(gpu.frequency),
-                fmt_f(gpu.power),
-                fmt_i(gpu.fan_percent),
+                OptI32(cpu.temperature),
+                OptI32(cpu.frequency),
+                OptF64(cpu.power),
+                OptI32(cpu.fan_percent),
+                OptI32(gpu.temperature),
+                OptI32(gpu.frequency),
+                OptF64(gpu.power),
+                OptI32(gpu.fan_percent),
             )?;
         }
 

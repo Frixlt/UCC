@@ -1,7 +1,7 @@
 //! Cooler (liquid cooling / LCT) command implementation.
 
-use crate::cli::CoolerAction;
-use crate::client::{finish_write_rpc, with_write_rpc_timeout, CliClient};
+use crate::cli::{validate_pump_code, CoolerAction};
+use crate::client::CliClient;
 use crate::format::*;
 use crate::outln;
 use serde_json::json;
@@ -26,13 +26,11 @@ pub async fn run_cooler(
                     "fanSpeed": wc.fan_speed,
                     "pumpLevel": wc.pump_level,
                 });
-                print_json(&out)?;
-                return Ok(());
+                return print_json(&out);
             }
 
             if !wc.supported {
-                outln!("Water cooler: not supported")?;
-                return Ok(());
+                return outln!("Water cooler: not supported");
             }
 
             outln!("=== Water Cooler ===")?;
@@ -40,12 +38,12 @@ pub async fn run_cooler(
             print_val_bool("Connected:", Some(wc.connected))?;
             print_val_bool("Enabled:", wc.enabled)?;
             if wc.connected || wc.enabled.unwrap_or(false) {
-                if let Some(s) = wc.fan_speed.filter(|_| wc.connected) {
+                if let Some(s) = wc.fan_speed {
                     outln!("  {:<24} {} %", "Fan speed:", s)?;
                 } else {
                     outln!("  {:<24} not connected", "Fan speed:")?;
                 }
-                if let Some(p) = wc.pump_level.filter(|_| wc.connected) {
+                if let Some(p) = wc.pump_level {
                     outln!("  {:<24} {}", "Pump level:", p)?;
                 } else {
                     outln!("  {:<24} not connected", "Pump level:")?;
@@ -55,58 +53,47 @@ pub async fn run_cooler(
             Ok(())
         }
         CoolerAction::Enable => {
-            client.ensure_writable(json_mode)?;
-            finish_write_rpc(
-                with_write_rpc_timeout(client.proxy().enable_water_cooler(true)).await,
-                json_mode,
-            )
+            client
+                .run_write_rpc(client.proxy().enable_water_cooler(true), json_mode)
+                .await
         }
         CoolerAction::Disable => {
-            client.ensure_writable(json_mode)?;
-            finish_write_rpc(
-                with_write_rpc_timeout(client.proxy().enable_water_cooler(false)).await,
-                json_mode,
-            )
+            client
+                .run_write_rpc(client.proxy().enable_water_cooler(false), json_mode)
+                .await
         }
         CoolerAction::Fan { percent } => {
-            client.ensure_writable(json_mode)?;
-            finish_write_rpc(
-                with_write_rpc_timeout(client.proxy().set_water_cooler_fan_speed(*percent)).await,
-                json_mode,
-            )
+            client
+                .run_write_rpc(
+                    client.proxy().set_water_cooler_fan_speed(*percent),
+                    json_mode,
+                )
+                .await
         }
         CoolerAction::Pump { code } => {
             client.ensure_writable(json_mode)?;
-            if !matches!(*code, 0 | 2 | 3 | 4) {
-                return Err(err_json(
-                    &format!(
-                        "invalid pump voltage code {code} (allowed: 0=11V High, 2=7V Low, 3=8V Med, 4=Off; 1=12V rejected)"
-                    ),
-                    json_mode,
-                    1,
-                ));
+            if let Err(msg) = validate_pump_code(*code) {
+                return Err(err_json(&msg, json_mode, 1));
             }
-            finish_write_rpc(
-                with_write_rpc_timeout(client.proxy().set_water_cooler_pump_voltage(*code)).await,
-                json_mode,
-            )
+            client
+                .run_write_rpc(
+                    client.proxy().set_water_cooler_pump_voltage(*code),
+                    json_mode,
+                )
+                .await
         }
         CoolerAction::Led { r, g, b, mode } => {
-            client.ensure_writable(json_mode)?;
-            finish_write_rpc(
-                with_write_rpc_timeout(
+            client
+                .run_write_rpc(
                     client.proxy().set_water_cooler_led_color(*r, *g, *b, *mode),
+                    json_mode,
                 )
-                .await,
-                json_mode,
-            )
+                .await
         }
         CoolerAction::LedOff => {
-            client.ensure_writable(json_mode)?;
-            finish_write_rpc(
-                with_write_rpc_timeout(client.proxy().turn_off_water_cooler_led()).await,
-                json_mode,
-            )
+            client
+                .run_write_rpc(client.proxy().turn_off_water_cooler_led(), json_mode)
+                .await
         }
     }
 }

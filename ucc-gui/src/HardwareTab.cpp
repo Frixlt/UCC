@@ -1,5 +1,3 @@
-#include "FluentTheme.hpp"
-#include "FluentToggle.hpp"
 /*
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -17,20 +15,16 @@
 
 #include "HardwareTab.hpp"
 #include "AsyncRead.hpp"
+#include "FluentTheme.hpp"
+#include "FluentToggle.hpp"
 #include "PreviewMode.hpp"
-
-#include <QWidget>
-#include <QVBoxLayout>
-#include <QHBoxLayout>
-#include <QGroupBox>
-#include <QLabel>
-#include <QSlider>
-#include <QCheckBox>
-#include <QListWidget>
-#include <QProgressBar>
-#include <QDBusConnection>
-
 #include "SystemMonitor.hpp"
+
+#include <QDBusConnection>
+#include <QHBoxLayout>
+#include <QMainWindow>
+#include <QStatusBar>
+#include <QVBoxLayout>
 
 namespace ucc
 {
@@ -39,12 +33,12 @@ HardwareTab::HardwareTab( SystemMonitor *systemMonitor, QWidget *parent )
   : QWidget( parent )
   , m_systemMonitor( systemMonitor )
 {
-  setupUI( parent );
+  setupUI();
   connectSignals();
   initializeFromMonitor();
 }
 
-void HardwareTab::setupUI( QWidget *parent )
+void HardwareTab::setupUI()
 {
   // Quick Controls Group
   auto *quickControlsGroup=FluentTheme::createCard();
@@ -62,7 +56,6 @@ void HardwareTab::setupUI( QWidget *parent )
   m_statusLabel->setWordWrap( true );
   m_statusLabel->hide();
   controlsLayout->addWidget( m_statusLabel );
-  Q_UNUSED( parent )
   auto *ownLayout = new QVBoxLayout( this );
   ownLayout->setContentsMargins( 0, 0, 0, 0 );
   ownLayout->addWidget( quickControlsGroup );
@@ -71,7 +64,9 @@ void HardwareTab::setupUI( QWidget *parent )
 void HardwareTab::connectSignals()
 {
   connect(m_displayBrightnessSlider, &QSlider::sliderMoved, this, [this](int value) {
-    m_displayBrightnessValueLabel->setText(QString::number(value) + "%");
+    const QString text = QString::number(value) + QLatin1Char('%');
+    if (m_displayBrightnessValueLabel->text() != text)
+      m_displayBrightnessValueLabel->setText(text);
   });
   // Outbound: user changes -> daemon
   connect( m_displayBrightnessSlider, &QSlider::valueChanged,
@@ -129,7 +124,7 @@ void HardwareTab::initializeFromMonitor()
   if ( brightness >= 0 )
   {
     m_displayBrightnessSlider->setValue( brightness );
-    m_displayBrightnessValueLabel->setText( QString::number( brightness ) + "%" );
+    m_displayBrightnessValueLabel->setText( QString::number( brightness ) + QLatin1Char( '%' ) );
   }
 
   m_webcamCheckBox->setChecked( m_systemMonitor->webcamEnabled() );
@@ -168,9 +163,14 @@ void HardwareTab::refreshCapabilities()
         if ( brightness >= 0 && !m_displayBrightnessSlider->isSliderDown() && !m_pendingBrightnessTarget.has_value() )
         {
           m_updatingFromMonitor = true;
-          m_displayBrightnessSlider->setValue( brightness );
+          if ( m_displayBrightnessSlider->value() != brightness )
+            m_displayBrightnessSlider->setValue( brightness );
           if ( m_displayBrightnessValueLabel )
-            m_displayBrightnessValueLabel->setText( QString::number( brightness ) + "%" );
+          {
+            const QString text = QString::number( brightness ) + QLatin1Char( '%' );
+            if ( m_displayBrightnessValueLabel->text() != text )
+              m_displayBrightnessValueLabel->setText( text );
+          }
           m_updatingFromMonitor = false;
         }
       }
@@ -181,8 +181,10 @@ void HardwareTab::reportControlError( const QString &message )
 {
   if ( m_statusLabel )
   {
-    m_statusLabel->setText( message );
-    m_statusLabel->show();
+    if ( m_statusLabel->text() != message )
+      m_statusLabel->setText( message );
+    if ( !m_statusLabel->isVisible() )
+      m_statusLabel->show();
   }
   if ( auto *mainWindow = qobject_cast< QMainWindow * >( window() ) )
   {
@@ -210,7 +212,11 @@ void HardwareTab::onDisplayBrightnessSliderChanged( int value )
     return;
 
   if ( m_displayBrightnessValueLabel )
-    m_displayBrightnessValueLabel->setText( QString::number( value ) + "%" );
+  {
+    const QString text = QString::number( value ) + QLatin1Char( '%' );
+    if ( m_displayBrightnessValueLabel->text() != text )
+      m_displayBrightnessValueLabel->setText( text );
+  }
 
   if ( m_systemMonitor )
   {
@@ -260,9 +266,13 @@ void HardwareTab::onDisplayBrightnessUpdated()
 
   m_updatingFromMonitor = true;
   m_displayBrightnessSlider->setEnabled( brightness >= 0 && !readOnlyPreview );
-  if ( brightness >= 0 )
+  if ( brightness >= 0 && m_displayBrightnessSlider->value() != brightness )
     m_displayBrightnessSlider->setValue( brightness );
-  m_displayBrightnessValueLabel->setText( brightness >= 0 ? QString::number( brightness ) + "%" : "—" );
+  const QString labelText = brightness >= 0
+    ? QString::number( brightness ) + QLatin1Char( '%' )
+    : QStringLiteral( "—" );
+  if ( m_displayBrightnessValueLabel->text() != labelText )
+    m_displayBrightnessValueLabel->setText( labelText );
   m_updatingFromMonitor = false;
 }
 
@@ -281,9 +291,12 @@ void HardwareTab::onWebcamEnabledUpdated()
     m_pendingWebcamTarget.reset();
   }
 
-  m_updatingFromMonitor = true;
-  m_webcamCheckBox->setChecked( actual );
-  m_updatingFromMonitor = false;
+  if ( m_webcamCheckBox->isChecked() != actual )
+  {
+    m_updatingFromMonitor = true;
+    m_webcamCheckBox->setChecked( actual );
+    m_updatingFromMonitor = false;
+  }
 }
 
 void HardwareTab::onFnLockUpdated()
@@ -301,9 +314,12 @@ void HardwareTab::onFnLockUpdated()
     m_pendingFnLockTarget.reset();
   }
 
-  m_updatingFromMonitor = true;
-  m_fnLockCheckBox->setChecked( actual );
-  m_updatingFromMonitor = false;
+  if ( m_fnLockCheckBox->isChecked() != actual )
+  {
+    m_updatingFromMonitor = true;
+    m_fnLockCheckBox->setChecked( actual );
+    m_updatingFromMonitor = false;
+  }
 }
 
 }

@@ -18,19 +18,14 @@
 
 #include "FanControlTab.hpp"
 
-#include <QFrame>
 #include <QTabBar>
-#include <QGroupBox>
 #include <QHBoxLayout>
 #include <QLineEdit>
 #include <QScrollArea>
 #include <QColorDialog>
 #include <QMainWindow>
 #include <QStatusBar>
-#include <QDBusReply>
-#include <QDBusConnectionInterface>
 #include <QDebug>
-#include "CommonTypes.hpp"
 #include "AsyncRead.hpp"
 #include <QSignalBlocker>
 
@@ -192,17 +187,12 @@ void FanControlTab::setupUI()
     layout->setSpacing(16);
 
     // Water cooler hardware controls
-    QHBoxLayout *wcHw = new QHBoxLayout();
-    wcHw->setContentsMargins( 0, 0, 0, 0 );
-    wcHw->setSpacing( 4 );
-
     m_waterCoolerEnableCheckBox = new FluentToggle( "" );
     m_waterCoolerEnableCheckBox->setFixedWidth(46);
     m_waterCoolerEnableCheckBox->setAccessibleName("Water cooler enabled");
     m_waterCoolerEnableCheckBox->setChecked( ucc::WATER_COOLER_INITIAL_STATE );
     m_waterCoolerEnableCheckBox->setToolTip( tr( "When enabled the daemon will scan for water cooler devices" ) );
     m_waterCoolerEnableCheckBox->setEnabled( !readOnlyPreview );
-    wcHw->addWidget( m_waterCoolerEnableCheckBox );
 
     QLabel *pumpVoltageLabel = new QLabel( "Pump Voltage:" );
     m_pumpVoltageCombo = new QComboBox();
@@ -212,13 +202,9 @@ void FanControlTab::setupUI()
     m_pumpVoltageCombo->addItem( "11V", static_cast<int>( PumpVoltage::V11 ) );
 
     // 12V option is intentionally omitted for safety of the pump.
-    // m_pumpVoltageCombo->addItem( "12V", QVariant::fromValue( PumpVoltage::V12 ) );
-
     m_pumpVoltageCombo->setCurrentIndex( 0 );
     m_pumpVoltageCombo->setEnabled( false );
     m_pumpVoltageCombo->setMaximumWidth( 70 );
-    wcHw->addWidget( pumpVoltageLabel );
-    wcHw->addWidget( m_pumpVoltageCombo );
 
     QLabel *fanSpeedLabel = new QLabel( "Fan Speed:" );
     m_fanSpeedSlider = new QSlider( Qt::Horizontal );
@@ -228,18 +214,13 @@ void FanControlTab::setupUI()
     m_fanSpeedSlider->setValue( 0 );
     m_fanSpeedSlider->setEnabled( false );
 
-    wcHw->addWidget( fanSpeedLabel );
-    wcHw->addWidget( m_fanSpeedSlider );
-
     m_ledOnOffCheckBox = new QCheckBox( "LED" );
     m_ledOnOffCheckBox->setChecked( true );
     m_ledOnOffCheckBox->setEnabled( !readOnlyPreview );
     m_ledOnOffCheckBox->setLayoutDirection( Qt::RightToLeft );
-    wcHw->addWidget( m_ledOnOffCheckBox );
 
     m_colorPickerButton = new QPushButton( "Choose Color" );
     m_colorPickerButton->setEnabled( false );
-    wcHw->addWidget( m_colorPickerButton );
 
     QLabel *ledModeLabel = new QLabel( "Mode:" );
     m_ledModeCombo = new QComboBox();
@@ -250,15 +231,10 @@ void FanControlTab::setupUI()
     m_ledModeCombo->addItem( "Temperature",   QVariant::fromValue( RGBState::Temperature ) );
     m_ledModeCombo->setCurrentIndex( 0 );
     m_ledModeCombo->setEnabled( !readOnlyPreview );
-    wcHw->addWidget( ledModeLabel );
-    wcHw->addWidget( m_ledModeCombo );
 
     // Set initial color button state
     updateColorButtonState();
 
-    // Reflow the existing controls without changing signals or parameter values.
-    while (wcHw->count()) delete wcHw->takeAt(0);
-    delete wcHw;
     auto *waterCoolerWidget=FluentTheme::createCard();
     auto *controls=new QGridLayout(waterCoolerWidget);controls->setContentsMargins(16,16,16,16);controls->setHorizontalSpacing(12);controls->setVerticalSpacing(14);
     auto *heading=new QLabel("Cooling controls");heading->setObjectName("cardTitle");controls->addWidget(heading,0,0,1,4);
@@ -447,10 +423,11 @@ void FanControlTab::reloadFanProfiles()
   // Restore selection by ID when still visible in the active mode
   if ( !prevId.isEmpty() )
   {
-    for ( int i = 0; i < m_fanProfileCombo->count(); ++i )
+    const int idx = m_fanProfileCombo->findData( prevId );
+    if ( idx >= 0 )
     {
-      if ( m_fanProfileCombo->itemData( i ).toString() == prevId )
-      { m_fanProfileCombo->setCurrentIndex( i ); return; }
+      m_fanProfileCombo->setCurrentIndex( idx );
+      return;
     }
   }
   if ( m_waterCoolerMode )
@@ -475,7 +452,6 @@ void FanControlTab::updateButtonStates( bool uccdConnected )
   if ( m_saveFanProfilesButton )    m_saveFanProfilesButton->setEnabled( isCustom && !readOnlyPreview );
   if ( m_copyFanProfileButton )     m_copyFanProfileButton->setEnabled( !id.isEmpty() && !readOnlyPreview );
   if ( m_removeFanProfileButton )   m_removeFanProfileButton->setEnabled( isCustom && uccdConnected && !readOnlyPreview );
-  if ( m_revertFanProfilesButton )  m_revertFanProfilesButton->setEnabled( isCustom && uccdConnected && !readOnlyPreview );
 
   // Only allow renaming custom fan profiles
   if ( m_fanProfileCombo && m_fanProfileCombo->lineEdit() )

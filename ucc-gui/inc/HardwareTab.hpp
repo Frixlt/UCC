@@ -19,15 +19,6 @@
 #include <QLabel>
 #include <QSlider>
 #include <QCheckBox>
-#include <QVBoxLayout>
-#include <QHBoxLayout>
-#include <QGroupBox>
-#include <QPushButton>
-#include <QMainWindow>
-#include <QStatusBar>
-#include <QListWidget>
-#include <QProgressBar>
-#include <QMessageBox>
 #include <QDBusServiceWatcher>
 #include <optional>
 
@@ -58,7 +49,7 @@ private slots:
     void onFnLockUpdated();
 
 private:
-    void setupUI( QWidget *parent );
+    void setupUI();
     void connectSignals();
     void initializeFromMonitor();
     void refreshCapabilities();

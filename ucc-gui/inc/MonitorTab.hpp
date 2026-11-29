@@ -76,20 +76,37 @@ public:
 protected:
   void paintEvent( QPaintEvent *event ) override;
   void resizeEvent( QResizeEvent *event ) override;
+  void changeEvent( QEvent *event ) override;
 
 private:
-  struct CoreGroup
+  struct CoreEntry
   {
-    QString title;
-    QVector< int > coreIds;
+    int     id = 0;
+    QString idText;
+    QString badgeText;
+    bool    hasBadge = false;
+    bool    isPCore  = false;
   };
 
-  QVector< CoreGroup > buildGroups() const;
+  struct CoreGroup
+  {
+    QString              title;
+    QVector< CoreEntry > cores;
+  };
+
+  void rebuildGroups();
+  void updateCachedFonts();
   int columnsForWidth( int width ) const;
   int computeContentHeight( int width ) const;
 
   QMap< int, QString > m_coreTypes;
   QVector< double > m_loads;
+  QVector< CoreGroup > m_cachedGroups;
+  QFont m_groupFont;
+  QFont m_labelFont;
+  QFont m_badgeFont;
+  QFont m_pctFont;
+  QFont m_pctBoldFont;
   int m_lastColumns = 2;
 };
 
@@ -144,7 +161,6 @@ private:
   void setupVoltageChart();
   void setupCoreLoadCard();
   void fetchCpuTopology();
-  void setupControls();
   void setupUnifiedChart();
   void sampleAndUpdateCoreLoad();
 
@@ -205,6 +221,8 @@ private:
     QColor          color;
     QList< QPointF > buffer;   ///< In-memory point buffer (source of truth)
     qint64          lastTimestamp = 0; ///< Per-series monotonic watermark (`TA-19`)
+    bool            dirty = false;     ///< Pending per-group series replace()
+    bool            uniDirty = false;  ///< Pending unified shadow series replace()
   };
 
   // One entry per metric key string (e.g. "cpuTemp")
@@ -328,6 +346,7 @@ private:
   bool m_cursorInPlot = false;  ///< Is cursor currently inside the unified plot?
   bool m_annotationsVisible = true; ///< Annotations (RMB toggle) currently shown?
 
+  void ensureCrosshairPool();
   void updateCrosshair( const QPointF &widgetPos, bool ctrlHeld );
   void hideCrosshair();
   void crosshairClick( const QPointF &widgetPos );
@@ -351,6 +370,9 @@ private:
   QTimer      m_fetchTimer;
   QTimer      m_frameTimer;
   qint64      m_presentationTimestamp = 0;
+  qint64      m_lastAxisTimestamp = 0;
+  int         m_lastAxisWindowSeconds = 0;
+  int         m_lastAxisStackIndex = -1;
   bool        m_monitoringActive = false;
   bool        m_fetchPending = false;
   unsigned    m_fetchGeneration = 0;

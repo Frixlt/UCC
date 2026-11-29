@@ -36,6 +36,7 @@
 #include <QJsonDocument>
 #include <QJsonArray>
 #include <QJsonObject>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <algorithm>
@@ -226,6 +227,7 @@ void MonitorTab::initializeMaxPowerFromHardware()
             if ( auto *uni = qobject_cast< QLineSeries * >( uv.value< QObject * >() ) )
               uni->setProperty( "_realScale", 1.0 / fwdScale );
           }
+          info.uniDirty = true;
         }
         commitSeries();
       }
@@ -356,6 +358,19 @@ void MonitorTab::refreshTheme() {
       mark.uniTexts[i]->setBrush(index>=0 ? metricColor(kMetrics[index]) : c.text);
     }
   }
+  if ( m_crosshairLabels.size() == static_cast< size_t >( METRIC_COUNT + 1 ) )
+  {
+    for ( int i = 0; i < METRIC_COUNT; ++i )
+    {
+      auto &cl = m_crosshairLabels[ static_cast< size_t >( i ) ];
+      const QColor col = metricColor( kMetrics[ i ] );
+      if ( cl.bg ) { cl.bg->setBrush( QBrush( c.inset ) ); cl.bg->setPen( QPen( col, 1 ) ); }
+      if ( cl.text ) cl.text->setBrush( col );
+    }
+    auto &tsCl = m_crosshairLabels[ static_cast< size_t >( METRIC_COUNT ) ];
+    if ( tsCl.bg ) { tsCl.bg->setBrush( QBrush( c.inset ) ); tsCl.bg->setPen( QPen( c.border, 1 ) ); }
+    if ( tsCl.text ) tsCl.text->setBrush( c.text );
+  }
   hideCrosshair();updateMonitorStatus();update();
 }
 
@@ -371,6 +386,14 @@ void MonitorTab::showEvent( QShowEvent *event )
 {
   QWidget::showEvent(event);
   syncFrameTimer();
+  if ( m_monitoringActive && !m_paused )
+  {
+    m_lastAxisStackIndex = -1;
+    commitSeries();
+    updateAxes();
+    updateStickyMarkPositions();
+    sampleAndUpdateCoreLoad();
+  }
 }
 
 void MonitorTab::hideEvent( QHideEvent *event )
@@ -381,10 +404,11 @@ void MonitorTab::hideEvent( QHideEvent *event )
 
 void MonitorTab::renderFrame()
 {
-  if (!m_monitoringActive || m_paused || !isVisible()) return;
+  if (!m_monitoringActive || m_paused || !isVisible() || (window() && window()->isMinimized())) return;
   updateAxes();
-  updateStickyMarkPositions();
-  if (m_cursorInPlot)
+  if (!m_stickyMarks.empty())
+    updateStickyMarkPositions();
+  if (m_cursorInPlot && m_unifiedSeriesActive)
     updateCrosshair(m_lastCrosshairPos,m_annotationsVisible);
 }
 
@@ -404,6 +428,8 @@ void MonitorTab::setMonitoringActive( bool active )
     {
       info.buffer.clear();
       info.lastTimestamp = 0;
+      info.dirty = false;
+      info.uniDirty = false;
       info.series->clear();
 
       QVariant uv = info.series->property( "_uniSeries" );
@@ -452,8 +478,6 @@ void MonitorTab::setupUI()
 {
   auto *mainLayout = new QHBoxLayout( this );
   mainLayout->setContentsMargins(0,0,0,0);mainLayout->setSpacing(16);
-
-  setupControls();
 
   // The control panel is secondary to the telemetry plots.
   auto *legendBox = FluentTheme::createCard();
@@ -649,6 +673,10 @@ void MonitorTab::setupUI()
              this, &MonitorTab::updateGroupChartVisibility );
     connect( info.toggle, &QCheckBox::toggled,
              this, &MonitorTab::updateStickyMarkPositions );
+    connect( info.toggle, &QCheckBox::toggled, this, [this]( bool checked ) {
+      if ( checked )
+        commitSeries();
+    } );
   }
   if ( m_coreLoadCheckBox )
   {
@@ -656,6 +684,10 @@ void MonitorTab::setupUI()
              this, &MonitorTab::saveCheckboxStates );
     connect( m_coreLoadCheckBox, &QCheckBox::toggled,
              this, &MonitorTab::updateGroupChartVisibility );
+    connect( m_coreLoadCheckBox, &QCheckBox::toggled, this, [this]( bool checked ) {
+      if ( checked && m_monitoringActive && !m_paused )
+        sampleAndUpdateCoreLoad();
+    } );
   }
   if ( m_unifiedCheckBox )
   {
@@ -665,11 +697,6 @@ void MonitorTab::setupUI()
 
   // Apply initial group visibility after loading saved states
   updateGroupChartVisibility();
-}
-
-void MonitorTab::setupControls()
-{
-  // Time window is controlled by mouse scroll; no combo box needed.
 }
 
 void MonitorTab::setTimeWindow( int seconds )
@@ -708,6 +735,8 @@ void MonitorTab::setTimeWindow( int seconds )
     {
       info.buffer.clear();
       info.lastTimestamp = 0;
+      info.dirty = false;
+      info.uniDirty = false;
       info.series->clear();
       QVariant uv = info.series->property( "_uniSeries" );
       if ( uv.isValid() )
@@ -842,6 +871,7 @@ void MonitorTab::createUnifiedSeries()
         pts.append( QPointF( pt.x(), pt.y() * scale ) );
       ns->replace( pts );
     }
+    m_seriesMap[ md.key ].uniDirty = false;
   }
 
   m_unifiedSeriesActive = true;
@@ -891,8 +921,12 @@ void MonitorTab::setUnifiedMode( bool unified )
     destroyUnifiedSeries();
   }
   m_chartStack->setCurrentIndex( unified ? 1 : 0 );
+  m_lastAxisStackIndex = -1;
+  commitSeries();
   updateAxes();
   updateStickyMarkPositions();
+  if ( !unified && m_monitoringActive && !m_paused )
+    sampleAndUpdateCoreLoad();
 }
 
 // Hover callout - shows exact value under the pointer
@@ -1221,41 +1255,50 @@ void MonitorTab::removeStickyMark( std::vector< StickyMark >::iterator it )
 
 void MonitorTab::updateStickyMarkPositions()
 {
+  if ( m_stickyMarks.empty() )
+    return;
+
+  const bool perGroup = ( !m_chartStack || m_chartStack->currentIndex() == 0 );
+
   for ( auto &mark : m_stickyMarks )
   {
-    // Per-group chart positioning (one per entry)
-    for ( size_t e = 0; e < mark.entries.size(); ++e )
+    if ( perGroup )
     {
-      if ( e >= mark.groupGfxList.size() )
-        break;
-
-      const auto &entry = mark.entries[ e ];
-      auto &gfx = mark.groupGfxList[ e ];
-
-      const int idx = metricIndexForKey( entry.metricKey );
-      if ( idx < 0 )
-        continue;
-
-      const auto &md = kMetrics[ idx ];
-      auto it = m_seriesMap.find( md.key );
-      const bool visible = ( it != m_seriesMap.end() && it->second.toggle->isChecked() );
-
-      if ( !visible )
+      // Per-group chart positioning (one per entry)
+      for ( size_t e = 0; e < mark.entries.size(); ++e )
       {
-        if ( gfx.bg ) { gfx.bg->hide(); gfx.text->hide(); }
-        continue;
+        if ( e >= mark.groupGfxList.size() )
+          break;
+
+        const auto &entry = mark.entries[ e ];
+        auto &gfx = mark.groupGfxList[ e ];
+
+        const int idx = metricIndexForKey( entry.metricKey );
+        if ( idx < 0 )
+          continue;
+
+        const auto &md = kMetrics[ idx ];
+        auto it = m_seriesMap.find( md.key );
+        const bool visible = ( it != m_seriesMap.end() && it->second.toggle->isChecked() );
+
+        if ( !visible )
+        {
+          if ( gfx.bg ) { gfx.bg->hide(); gfx.text->hide(); }
+          continue;
+        }
+
+        const QDateTime dt = QDateTime::fromMSecsSinceEpoch( mark.timestamp );
+        const QString unit = QString::fromUtf8( metricGroupUnit( md.group ) );
+        const QString label = QStringLiteral( "%1\n%2: %3 %4" )
+            .arg( dt.toString( "HH:mm:ss" ) )
+            .arg( md.label )
+            .arg( entry.rawValue, 0, 'f', 1 )
+            .arg( unit );
+
+        positionMarkGfx( gfx, chartForGroup( md.group ),
+            QPointF( static_cast< qreal >( mark.timestamp ), entry.rawValue ), label );
       }
-
-      const QDateTime dt = QDateTime::fromMSecsSinceEpoch( mark.timestamp );
-      const QString unit = QString::fromUtf8( metricGroupUnit( md.group ) );
-      const QString label = QStringLiteral( "%1\n%2: %3 %4" )
-          .arg( dt.toString( "HH:mm:ss" ) )
-          .arg( md.label )
-          .arg( entry.rawValue, 0, 'f', 1 )
-          .arg( unit );
-
-      positionMarkGfx( gfx, chartForGroup( md.group ),
-          QPointF( static_cast< qreal >( mark.timestamp ), entry.rawValue ), label );
+      continue;
     }
 
     // Unified chart grouped label
@@ -1552,6 +1595,43 @@ bool MonitorTab::eventFilter( QObject *watched, QEvent *event )
   return QWidget::eventFilter( watched, event );
 }
 
+void MonitorTab::ensureCrosshairPool()
+{
+  if ( !m_unifiedChart || !m_crosshairLabels.empty() )
+    return;
+
+  const auto c = FluentTheme::colors();
+  m_crosshairLabels.reserve( static_cast< size_t >( METRIC_COUNT + 1 ) );
+  for ( int i = 0; i < METRIC_COUNT; ++i )
+  {
+    const QColor col = metricColor( kMetrics[ i ] );
+    auto *bg   = new QGraphicsRectItem( m_unifiedChart );
+    auto *text = new QGraphicsSimpleTextItem( m_unifiedChart );
+    bg->setBrush( QBrush( c.inset ) );
+    bg->setPen( QPen( col, 1 ) );
+    bg->setZValue( 95 );
+    bg->hide();
+    text->setBrush( col );
+    text->setZValue( 96 );
+    text->setAcceptedMouseButtons( Qt::NoButton );
+    text->hide();
+    m_crosshairLabels.push_back( { bg, text } );
+  }
+
+  // Persistent timestamp label at index METRIC_COUNT
+  auto *tsBg   = new QGraphicsRectItem( m_unifiedChart );
+  auto *tsText = new QGraphicsSimpleTextItem( m_unifiedChart );
+  tsBg->setBrush( QBrush( c.inset ) );
+  tsBg->setPen( QPen( c.border, 1 ) );
+  tsBg->setZValue( 95 );
+  tsBg->hide();
+  tsText->setBrush( c.text );
+  tsText->setZValue( 96 );
+  tsText->setAcceptedMouseButtons( Qt::NoButton );
+  tsText->hide();
+  m_crosshairLabels.push_back( { tsBg, tsText } );
+}
+
 void MonitorTab::hideCrosshair()
 {
   if ( m_crosshairLine )
@@ -1559,10 +1639,11 @@ void MonitorTab::hideCrosshair()
 
   for ( auto &cl : m_crosshairLabels )
   {
-    delete cl.bg;
-    delete cl.text;
+    if ( cl.bg )
+      cl.bg->hide();
+    if ( cl.text )
+      cl.text->hide();
   }
-  m_crosshairLabels.clear();
   m_crosshairVisible = false;
 }
 
@@ -1593,19 +1674,20 @@ void MonitorTab::updateCrosshair( const QPointF &widgetPos, bool ctrlHeld )
                              scenePos.x(), plotArea.bottom() );
   m_crosshairLine->show();
 
-  // Clean up old labels
-  for ( auto &cl : m_crosshairLabels )
-  {
-    delete cl.bg;
-    delete cl.text;
-  }
-  m_crosshairLabels.clear();
-
   if ( !ctrlHeld )
   {
+    for ( auto &cl : m_crosshairLabels )
+    {
+      if ( cl.bg )
+        cl.bg->hide();
+      if ( cl.text )
+        cl.text->hide();
+    }
     m_crosshairVisible = true;
     return;
   }
+
+  ensureCrosshairPool();
 
   // Map scenePos to a data-space X (timestamp)
   const QPointF dataPos = m_unifiedChart->mapToValue( scenePos );
@@ -1621,21 +1703,25 @@ void MonitorTab::updateCrosshair( const QPointF &widgetPos, bool ctrlHeld )
       ++totalLabels;
   }
 
-  // For each visible metric, find the nearest data point and create a label
+  // Reuse persistent graphics items for each metric in place (zero per-move allocations)
   int labelIndex = 0;
+  constexpr qreal pad = 3.0;
   for ( int i = 0; i < METRIC_COUNT; ++i )
   {
     const auto &md  = kMetrics[ i ];
     auto &info = m_seriesMap[ md.key ];
-    if ( !info.toggle->isChecked() )
+    auto &cl = m_crosshairLabels[ static_cast< size_t >( i ) ];
+    if ( !info.toggle->isChecked() || info.buffer.isEmpty() )
+    {
+      cl.bg->hide();
+      cl.text->hide();
       continue;
+    }
 
     const auto &buf = info.buffer;
-    if ( buf.isEmpty() )
-      continue;
 
     // Binary search for the nearest timestamp in the raw buffer
-    int lo = 0, hi = buf.size() - 1;
+    int lo = 0, hi = static_cast< int >( buf.size() ) - 1;
     while ( lo < hi )
     {
       const int mid = lo + ( hi - lo ) / 2;
@@ -1656,35 +1742,16 @@ void MonitorTab::updateCrosshair( const QPointF &widgetPos, bool ctrlHeld )
     }
 
     const double rawVal = buf[ bestIdx ].y();
-    const qint64 snapTs = static_cast< qint64 >( buf[ bestIdx ].x() );
-
-    // Compute the normalised data point for potential future use
-    const double scale = metricToNormalisedScale( md.group );
-    (void) scale; // Used below for mapToPosition if needed
-
-    // Build label text
-    const QDateTime dt = QDateTime::fromMSecsSinceEpoch( snapTs );
     const QString unit = QString::fromUtf8( metricGroupUnit( md.group ) );
     const QString label = QStringLiteral( "%1: %2 %3" )
         .arg( md.label )
         .arg( rawVal, 0, 'f', 1 )
         .arg( unit );
 
-    // Create graphics items
-    auto *bg   = new QGraphicsRectItem( m_unifiedChart );
-    auto *text = new QGraphicsSimpleTextItem( m_unifiedChart );
+    if ( cl.text->text() != label )
+      cl.text->setText( label );
 
-    bg->setBrush( QBrush( FluentTheme::colors().inset ) );
-    bg->setPen( QPen( metricColor(md), 1 ) );
-    bg->setZValue( 95 );
-    text->setBrush( metricColor(md) );
-    text->setZValue( 96 );
-    text->setAcceptedMouseButtons( Qt::NoButton );
-
-    text->setText( label );
-
-    constexpr qreal pad = 3.0;
-    const QRectF textRect = text->boundingRect();
+    const QRectF textRect = cl.text->boundingRect();
 
     // Stack labels centered on the cursor Y
     const qreal rowH   = textRect.height() + 2 * pad + 2;
@@ -1698,35 +1765,24 @@ void MonitorTab::updateCrosshair( const QPointF &widgetPos, bool ctrlHeld )
     if ( tx + textRect.width() + 2 * pad > plotArea.right() )
       tx = scenePos.x() - textRect.width() - 2 * pad - 12;
 
-    text->setPos( tx, baseY );
-    bg->setRect( tx - pad, baseY - pad,
-                 textRect.width() + 2 * pad,
-                 textRect.height() + 2 * pad );
+    cl.text->setPos( tx, baseY );
+    cl.bg->setRect( tx - pad, baseY - pad,
+                    textRect.width() + 2 * pad,
+                    textRect.height() + 2 * pad );
 
-    bg->show();
-    text->show();
-
-    m_crosshairLabels.push_back( { bg, text } );
+    cl.bg->show();
+    cl.text->show();
     ++labelIndex;
   }
 
-  // Time label - always shown at the bottom of the stack (white)
+  // Time label - always shown at the bottom of the stack
   {
-    constexpr qreal pad = 3.0;
-    auto *bg   = new QGraphicsRectItem( m_unifiedChart );
-    auto *text = new QGraphicsSimpleTextItem( m_unifiedChart );
+    auto &tsCl = m_crosshairLabels[ static_cast< size_t >( METRIC_COUNT ) ];
+    const QString timeStr = QDateTime::fromMSecsSinceEpoch( cursorTs ).toString( QStringLiteral( "HH:mm:ss" ) );
+    if ( tsCl.text->text() != timeStr )
+      tsCl.text->setText( timeStr );
 
-    bg->setBrush( QBrush( FluentTheme::colors().inset ) );
-    bg->setPen( QPen( FluentTheme::colors().border, 1 ) );
-    bg->setZValue( 95 );
-    text->setBrush( FluentTheme::colors().text );
-    text->setZValue( 96 );
-    text->setAcceptedMouseButtons( Qt::NoButton );
-
-    const QDateTime dt = QDateTime::fromMSecsSinceEpoch( cursorTs );
-    text->setText( dt.toString( "HH:mm:ss" ) );
-
-    const QRectF textRect = text->boundingRect();
+    const QRectF textRect = tsCl.text->boundingRect();
     const qreal rowH   = textRect.height() + 2 * pad + 2;
     const qreal startY = std::max( plotArea.top() + 2,
                            std::min( scenePos.y() - totalLabels * rowH / 2.0,
@@ -1736,14 +1792,12 @@ void MonitorTab::updateCrosshair( const QPointF &widgetPos, bool ctrlHeld )
     if ( tx + textRect.width() + 2 * pad > plotArea.right() )
       tx = scenePos.x() - textRect.width() - 2 * pad - 12;
 
-    text->setPos( tx, baseY );
-    bg->setRect( tx - pad, baseY - pad,
-                 textRect.width() + 2 * pad,
-                 textRect.height() + 2 * pad );
-    bg->show();
-    text->show();
-
-    m_crosshairLabels.push_back( { bg, text } );
+    tsCl.text->setPos( tx, baseY );
+    tsCl.bg->setRect( tx - pad, baseY - pad,
+                      textRect.width() + 2 * pad,
+                      textRect.height() + 2 * pad );
+    tsCl.bg->show();
+    tsCl.text->show();
   }
 
   m_crosshairVisible = true;
@@ -1872,6 +1926,7 @@ void MonitorTab::resetZoom()
 
   m_unifiedYAxis->setRange( 0, 100 );
   m_zoomed = false;
+  m_lastAxisStackIndex = -1;
   updateStickyMarkPositions();
   // The X axis will be restored by updateAxes() on the next tick
 }
@@ -1973,22 +2028,65 @@ void MonitorTab::setupVoltageChart()
   m_voltChartView = createChartView( m_voltChart );
 }
 
+namespace
+{
+const std::array< QString, 101 > &cachedPctStrings()
+{
+  static const std::array< QString, 101 > table = []() {
+    std::array< QString, 101 > arr;
+    for ( size_t i = 0; i < arr.size(); ++i )
+      arr[ i ] = QString::number( static_cast< int >( i ) ) + QLatin1Char( '%' );
+    return arr;
+  }();
+  return table;
+}
+} // namespace
+
 CpuCoreGridWidget::CpuCoreGridWidget( QWidget *parent )
   : QWidget( parent )
 {
   setObjectName( QStringLiteral( "cpuCoreGridWidget" ) );
   setSizePolicy( QSizePolicy::Expanding, QSizePolicy::Minimum );
   setMinimumHeight( 72 );
+  updateCachedFonts();
+}
+
+void CpuCoreGridWidget::updateCachedFonts()
+{
+  m_groupFont = font();
+  m_groupFont.setPixelSize( 11 );
+  m_groupFont.setWeight( QFont::DemiBold );
+
+  m_labelFont = font();
+  m_labelFont.setPixelSize( 11 );
+  m_labelFont.setStyleHint( QFont::Monospace );
+
+  m_badgeFont = font();
+  m_badgeFont.setPixelSize( 9 );
+  m_badgeFont.setWeight( QFont::Bold );
+
+  m_pctFont = m_labelFont;
+  m_pctBoldFont = m_labelFont;
+  m_pctBoldFont.setWeight( QFont::Bold );
+}
+
+void CpuCoreGridWidget::changeEvent( QEvent *event )
+{
+  if ( event && event->type() == QEvent::FontChange )
+    updateCachedFonts();
+  QWidget::changeEvent( event );
 }
 
 void CpuCoreGridWidget::setTopology( const QMap< int, QString > &coreTypes )
 {
   m_coreTypes = coreTypes;
+  rebuildGroups();
   const int w = width() > 0 ? width() : 640;
   m_lastColumns = columnsForWidth( w );
   setMinimumHeight( computeContentHeight( w ) );
   updateGeometry();
-  update();
+  if ( isVisible() )
+    update();
 }
 
 void CpuCoreGridWidget::setCoreLoads( const QVector< double > &loads )
@@ -1997,27 +2095,30 @@ void CpuCoreGridWidget::setCoreLoads( const QVector< double > &loads )
   m_loads = loads;
   if ( countChanged )
   {
+    rebuildGroups();
     const int w = width() > 0 ? width() : 640;
     m_lastColumns = columnsForWidth( w );
     setMinimumHeight( computeContentHeight( w ) );
     updateGeometry();
   }
-  update();
+  if ( isVisible() )
+    update();
 }
 
 void CpuCoreGridWidget::clearLoads()
 {
   for ( double &v : m_loads )
     v = -1.0;
-  update();
+  if ( isVisible() )
+    update();
 }
 
-QVector< CpuCoreGridWidget::CoreGroup > CpuCoreGridWidget::buildGroups() const
+void CpuCoreGridWidget::rebuildGroups()
 {
-  QVector< CoreGroup > groups;
+  m_cachedGroups.clear();
   const int count = static_cast< int >( m_loads.size() );
   if ( count <= 0 )
-    return groups;
+    return;
 
   bool hasHybrid = false;
   for ( int id = 0; id < count; ++id )
@@ -2030,15 +2131,29 @@ QVector< CpuCoreGridWidget::CoreGroup > CpuCoreGridWidget::buildGroups() const
     }
   }
 
+  auto makeEntry = [this]( int id ) -> CoreEntry {
+    const QString coreType = m_coreTypes.value( id );
+    const bool isP = ( coreType == QLatin1String( "P" ) );
+    const bool isE = ( coreType == QLatin1String( "E" ) );
+    CoreEntry entry;
+    entry.id = id;
+    entry.idText = QStringLiteral( "C%1" ).arg( id, 2, 10, QLatin1Char( '0' ) );
+    entry.hasBadge = isP || isE;
+    entry.isPCore = isP;
+    if ( entry.hasBadge )
+      entry.badgeText = coreType;
+    return entry;
+  };
+
   if ( !hasHybrid )
   {
     CoreGroup all;
     all.title = QStringLiteral( "Cores" );
-    all.coreIds.reserve( count );
+    all.cores.reserve( count );
     for ( int id = 0; id < count; ++id )
-      all.coreIds.push_back( id );
-    groups.push_back( std::move( all ) );
-    return groups;
+      all.cores.push_back( makeEntry( id ) );
+    m_cachedGroups.push_back( std::move( all ) );
+    return;
   }
 
   CoreGroup pGroup{ QStringLiteral( "P-cores" ), {} };
@@ -2046,21 +2161,20 @@ QVector< CpuCoreGridWidget::CoreGroup > CpuCoreGridWidget::buildGroups() const
   CoreGroup otherGroup{ QStringLiteral( "Other cores" ), {} };
   for ( int id = 0; id < count; ++id )
   {
-    const QString t = m_coreTypes.value( id );
-    if ( t == QLatin1String( "P" ) )
-      pGroup.coreIds.push_back( id );
-    else if ( t == QLatin1String( "E" ) )
-      eGroup.coreIds.push_back( id );
+    CoreEntry entry = makeEntry( id );
+    if ( entry.isPCore )
+      pGroup.cores.push_back( std::move( entry ) );
+    else if ( entry.hasBadge )
+      eGroup.cores.push_back( std::move( entry ) );
     else
-      otherGroup.coreIds.push_back( id );
+      otherGroup.cores.push_back( std::move( entry ) );
   }
-  if ( !pGroup.coreIds.isEmpty() )
-    groups.push_back( std::move( pGroup ) );
-  if ( !eGroup.coreIds.isEmpty() )
-    groups.push_back( std::move( eGroup ) );
-  if ( !otherGroup.coreIds.isEmpty() )
-    groups.push_back( std::move( otherGroup ) );
-  return groups;
+  if ( !pGroup.cores.isEmpty() )
+    m_cachedGroups.push_back( std::move( pGroup ) );
+  if ( !eGroup.cores.isEmpty() )
+    m_cachedGroups.push_back( std::move( eGroup ) );
+  if ( !otherGroup.cores.isEmpty() )
+    m_cachedGroups.push_back( std::move( otherGroup ) );
 }
 
 int CpuCoreGridWidget::columnsForWidth( int w ) const
@@ -2074,8 +2188,7 @@ int CpuCoreGridWidget::columnsForWidth( int w ) const
 
 int CpuCoreGridWidget::computeContentHeight( int w ) const
 {
-  const auto groups = buildGroups();
-  if ( groups.isEmpty() )
+  if ( m_cachedGroups.isEmpty() )
     return 56;
   const int cols = columnsForWidth( w > 0 ? w : 640 );
   constexpr int kHeaderH = 18;
@@ -2083,12 +2196,12 @@ int CpuCoreGridWidget::computeContentHeight( int w ) const
   constexpr int kRowGap = 4;
   constexpr int kGroupGap = 10;
   int totalH = 4;
-  for ( qsizetype g = 0; g < groups.size(); ++g )
+  for ( qsizetype g = 0; g < m_cachedGroups.size(); ++g )
   {
     if ( g > 0 )
       totalH += kGroupGap;
     totalH += kHeaderH;
-    const int rows = ( static_cast< int >( groups[g].coreIds.size() ) + cols - 1 ) / cols;
+    const int rows = ( static_cast< int >( m_cachedGroups[g].cores.size() ) + cols - 1 ) / cols;
     totalH += rows * kRowH + std::max( 0, rows - 1 ) * kRowGap;
   }
   totalH += 4;
@@ -2127,16 +2240,27 @@ void CpuCoreGridWidget::paintEvent( QPaintEvent *event )
 
   const auto c = FluentTheme::colors();
   const bool dark = FluentTheme::isDark();
-  const auto groups = buildGroups();
-  if ( groups.isEmpty() )
+  if ( m_cachedGroups.isEmpty() )
   {
+    static const QString kSamplingText = QStringLiteral( "Sampling CPU cores…" );
     p.setPen( c.secondary );
-    p.drawText( rect(), Qt::AlignCenter, QStringLiteral( "Sampling CPU cores…" ) );
+    p.drawText( rect(), Qt::AlignCenter, kSamplingText );
     return;
   }
 
+  static const QString kDashPct = QStringLiteral( "—%" );
+  const auto &pctStrings = cachedPctStrings();
+
   const QColor amber = dark ? QColor( "#F59E0B" ) : QColor( "#D97706" );
   const QColor crimson = dark ? QColor( "#F87171" ) : QColor( "#DC2626" );
+  QColor badgeBgP = c.accent;
+  badgeBgP.setAlpha( dark ? 48 : 32 );
+  QColor badgeBgE = c.secondary;
+  badgeBgE.setAlpha( dark ? 48 : 32 );
+  QColor tickColor = c.surface;
+  tickColor.setAlpha( dark ? 70 : 95 );
+  const QPen borderPen( c.border, 1.0 );
+  const QPen tickPen( tickColor, 1.0 );
 
   const int cols = columnsForWidth( width() );
   constexpr int kColGap = 14;
@@ -2148,39 +2272,24 @@ void CpuCoreGridWidget::paintEvent( QPaintEvent *event )
   const int usableW = std::max( 1, width() - ( cols - 1 ) * kColGap );
   const int cellW = usableW / cols;
 
-  QFont groupFont = font();
-  groupFont.setPixelSize( 11 );
-  groupFont.setWeight( QFont::DemiBold );
-
-  QFont labelFont = font();
-  labelFont.setPixelSize( 11 );
-  labelFont.setStyleHint( QFont::Monospace );
-
-  QFont badgeFont = font();
-  badgeFont.setPixelSize( 9 );
-  badgeFont.setWeight( QFont::Bold );
-
-  QFont pctFont = labelFont;
-  QFont pctBoldFont = labelFont;
-  pctBoldFont.setWeight( QFont::Bold );
-
   int y = 2;
-  for ( qsizetype g = 0; g < groups.size(); ++g )
+  for ( qsizetype g = 0; g < m_cachedGroups.size(); ++g )
   {
     if ( g > 0 )
       y += kGroupGap;
 
-    const auto &group = groups[g];
-    p.setFont( groupFont );
+    const auto &group = m_cachedGroups[g];
+    p.setFont( m_groupFont );
     p.setPen( c.secondary );
     p.drawText( QRect( 0, y, width(), kHeaderH ), Qt::AlignLeft | Qt::AlignVCenter, group.title );
     y += kHeaderH;
 
-    const int n = static_cast< int >( group.coreIds.size() );
+    const int n = static_cast< int >( group.cores.size() );
     const int rows = ( n + cols - 1 ) / cols;
     for ( int i = 0; i < n; ++i )
     {
-      const int coreId = group.coreIds[i];
+      const auto &entry = group.cores[i];
+      const int coreId = entry.id;
       const int col = i % cols;
       const int row = i / cols;
       const int x = col * ( cellW + kColGap );
@@ -2191,35 +2300,29 @@ void CpuCoreGridWidget::paintEvent( QPaintEvent *event )
         : -1.0;
       const bool hasVal = ( rawVal >= 0.0 );
       const double pct = hasVal ? std::clamp( rawVal, 0.0, 100.0 ) : 0.0;
-      const int pctInt = hasVal ? qRound( pct ) : -1;
-
-      const QString coreType = m_coreTypes.value( coreId );
-      const bool hasBadge = ( coreType == QLatin1String( "P" ) || coreType == QLatin1String( "E" ) );
+      const int pctInt = hasVal ? std::clamp( qRound( pct ), 0, 100 ) : -1;
 
       // Core ID label (e.g. C03)
       constexpr int kIdW = 28;
       constexpr int kBadgeW = 16;
       constexpr int kBadgeGap = 4;
       constexpr int kPctW = 34;
-      const int leftBlockW = kIdW + ( hasBadge ? ( kBadgeGap + kBadgeW ) : 0 );
+      const int leftBlockW = kIdW + ( entry.hasBadge ? ( kBadgeGap + kBadgeW ) : 0 );
 
-      p.setFont( labelFont );
+      p.setFont( m_labelFont );
       p.setPen( c.text );
-      const QString idText = QStringLiteral( "C%1" ).arg( coreId, 2, 10, QLatin1Char( '0' ) );
-      p.drawText( QRect( x, ry, kIdW, kRowH ), Qt::AlignLeft | Qt::AlignVCenter, idText );
+      p.drawText( QRect( x, ry, kIdW, kRowH ), Qt::AlignLeft | Qt::AlignVCenter, entry.idText );
 
       // Subtle P / E badge pill
-      if ( hasBadge )
+      if ( entry.hasBadge )
       {
         const QRect badgeRect( x + kIdW + kBadgeGap, ry + ( kRowH - 14 ) / 2, kBadgeW, 14 );
-        QColor badgeBg = ( coreType == QLatin1String( "P" ) ) ? c.accent : c.secondary;
-        badgeBg.setAlpha( dark ? 48 : 32 );
         p.setPen( Qt::NoPen );
-        p.setBrush( badgeBg );
+        p.setBrush( entry.isPCore ? badgeBgP : badgeBgE );
         p.drawRoundedRect( badgeRect, 3, 3 );
-        p.setFont( badgeFont );
-        p.setPen( ( coreType == QLatin1String( "P" ) ) ? c.accent : c.secondary );
-        p.drawText( badgeRect, Qt::AlignCenter, coreType );
+        p.setFont( m_badgeFont );
+        p.setPen( entry.isPCore ? c.accent : c.secondary );
+        p.drawText( badgeRect, Qt::AlignCenter, entry.badgeText );
       }
 
       // Horizontal btop-style bar
@@ -2229,7 +2332,7 @@ void CpuCoreGridWidget::paintEvent( QPaintEvent *event )
       const int barY = ry + ( kRowH - barH ) / 2;
       const QRectF trackRect( barX, barY, barW, barH );
 
-      p.setPen( QPen( c.border, 1.0 ) );
+      p.setPen( borderPen );
       p.setBrush( c.inset );
       p.drawRoundedRect( trackRect, 3.0, 3.0 );
 
@@ -2243,9 +2346,7 @@ void CpuCoreGridWidget::paintEvent( QPaintEvent *event )
         p.drawRoundedRect( fillRect, 2.0, 2.0 );
 
         // Subtle segmented btop ticks
-        QColor tickColor = c.surface;
-        tickColor.setAlpha( dark ? 70 : 95 );
-        p.setPen( QPen( tickColor, 1.0 ) );
+        p.setPen( tickPen );
         constexpr int kSegments = 10;
         for ( int seg = 1; seg < kSegments; ++seg )
         {
@@ -2257,9 +2358,9 @@ void CpuCoreGridWidget::paintEvent( QPaintEvent *event )
 
       // Right-aligned percentage
       const QRect pctRect( barX + barW + 6, ry, kPctW, kRowH );
-      p.setFont( pct >= 90.0 ? pctBoldFont : pctFont );
+      p.setFont( pct >= 90.0 ? m_pctBoldFont : m_pctFont );
       p.setPen( !hasVal ? c.secondary : ( pct >= 90.0 ? crimson : ( pct >= 70.0 ? amber : c.text ) ) );
-      const QString pctText = hasVal ? QStringLiteral( "%1%" ).arg( pctInt ) : QStringLiteral( "—%" );
+      const QString &pctText = hasVal ? pctStrings[ static_cast< size_t >( pctInt ) ] : kDashPct;
       p.drawText( pctRect, Qt::AlignRight | Qt::AlignVCenter, pctText );
     }
 
@@ -2323,6 +2424,11 @@ void MonitorTab::fetchCpuTopology()
 
 void MonitorTab::sampleAndUpdateCoreLoad()
 {
+  if ( !isVisible() || ( window() && window()->isMinimized() )
+       || ( m_coreLoadCard && !m_coreLoadCard->isVisible() )
+       || ( m_coreLoadCheckBox && !m_coreLoadCheckBox->isChecked() ) )
+    return;
+
   QFile statFile( QStringLiteral( "/proc/stat" ) );
   if ( !statFile.open( QIODevice::ReadOnly | QIODevice::Text ) )
     return;
@@ -2440,30 +2546,38 @@ void MonitorTab::fetchData()
       m_fetchPending = false;
       if (!m_monitoringActive || m_paused ||
           !result || result->toByteArray().isEmpty()) return;
-      // Suspend painting on ALL chart views during the batch update
-      m_tempChartView->setUpdatesEnabled( false );
-      m_dutyChartView->setUpdatesEnabled( false );
-      m_powerChartView->setUpdatesEnabled( false );
-      m_freqChartView->setUpdatesEnabled( false );
-      m_voltChartView->setUpdatesEnabled( false );
-      m_unifiedChartView->setUpdatesEnabled( false );
-
       applyBinaryData(result->toByteArray());
       trimSeries();
+
+      if ( !isVisible() || ( window() && window()->isMinimized() ) )
+        return;
+
+      // Suspend painting only on currently visible chart views during the batch update
+      QChartView *const views[] = {
+        m_tempChartView, m_dutyChartView, m_powerChartView,
+        m_freqChartView, m_voltChartView, m_unifiedChartView
+      };
+      std::array< QChartView *, 6 > suspended{};
+      size_t suspendedCount = 0;
+      for ( QChartView *view : views )
+      {
+        if ( view && view->isVisible() )
+        {
+          view->setUpdatesEnabled( false );
+          suspended[ suspendedCount++ ] = view;
+        }
+      }
+
       commitSeries();
       updateAxes();
       updateStickyMarkPositions();
 
-      // Resume painting - triggers a single composite repaint
-      m_tempChartView->setUpdatesEnabled( true );
-      m_dutyChartView->setUpdatesEnabled( true );
-      m_powerChartView->setUpdatesEnabled( true );
-      m_freqChartView->setUpdatesEnabled( true );
-      m_voltChartView->setUpdatesEnabled( true );
-      m_unifiedChartView->setUpdatesEnabled( true );
+      // Resume painting - triggers a single composite repaint on visible views only
+      for ( size_t i = 0; i < suspendedCount; ++i )
+        suspended[ i ]->setUpdatesEnabled( true );
 
       // Refresh floating crosshair labels so they don't lag behind the scrolling data
-      if ( m_cursorInPlot )
+      if ( m_cursorInPlot && m_unifiedSeriesActive )
         updateCrosshair( m_lastCrosshairPos, m_annotationsVisible );
     });
 }
@@ -2535,6 +2649,8 @@ void MonitorTab::applyBinaryData( const QByteArray &data )
         if ( info.buffer.isEmpty() || ts > info.lastTimestamp )
         {
           info.buffer.append( QPointF( tsReal, val ) );
+          info.dirty = true;
+          info.uniDirty = true;
           if ( ts > info.lastTimestamp )
             info.lastTimestamp = ts;
         }
@@ -2559,6 +2675,8 @@ void MonitorTab::applyBinaryData( const QByteArray &data )
           if ( !duplicate )
           {
             info.buffer.insert( pos, QPointF( tsReal, val ) );
+            info.dirty = true;
+            info.uniDirty = true;
           }
         }
         if ( ts > maxTs )
@@ -2587,34 +2705,50 @@ void MonitorTab::trimSeries()
       ++stale;
     // Keep one predecessor so the line reaches the left viewport edge.
     if ( stale > 1 )
+    {
       buf.remove( 0, stale - 1 );
+      info.dirty = true;
+      info.uniDirty = true;
+    }
   }
 }
 
 void MonitorTab::commitSeries()
 {
-  // Push in-memory buffers into QLineSeries via a single replace() call.
-  // This emits exactly ONE pointsReplaced signal per series, instead of
-  // separate pointsAdded + pointsRemoved signals from append() + removePoints().
+  // Push dirty in-memory buffers into visible QLineSeries via a single replace() call.
+  // Skips unchanged or hidden series/views to avoid redundant QtCharts repaints.
+  const bool perGroup = ( !m_chartStack || m_chartStack->currentIndex() == 0 );
 
   for ( int i = 0; i < METRIC_COUNT; ++i )
   {
     auto &info = m_seriesMap[ kMetrics[ i ].key ];
-    info.series->replace( info.buffer );
+    const bool enabled = ( !info.toggle || info.toggle->isChecked() );
+    if ( !enabled )
+      continue;
 
-    // Update unified shadow series if active - build normalised list on the fly
-    QVariant uv = info.series->property( "_uniSeries" );
-    if ( uv.isValid() )
+    if ( perGroup && info.dirty )
     {
-      auto *uni = qobject_cast< QLineSeries * >( uv.value< QObject * >() );
-      if ( uni )
+      info.series->replace( info.buffer );
+      info.dirty = false;
+    }
+
+    // Update unified shadow series only when unified view is active and dirty
+    if ( m_unifiedSeriesActive && !perGroup && info.uniDirty )
+    {
+      QVariant uv = info.series->property( "_uniSeries" );
+      if ( uv.isValid() )
       {
-        const double scale = metricToNormalisedScale( kMetrics[ i ].group );
-        QList< QPointF > scaled;
-        scaled.reserve( info.buffer.size() );
-        for ( const auto &pt : info.buffer )
-          scaled.append( QPointF( pt.x(), pt.y() * scale ) );
-        uni->replace( scaled );
+        auto *uni = qobject_cast< QLineSeries * >( uv.value< QObject * >() );
+        if ( uni )
+        {
+          const double scale = metricToNormalisedScale( kMetrics[ i ].group );
+          QList< QPointF > scaled;
+          scaled.reserve( info.buffer.size() );
+          for ( const auto &pt : info.buffer )
+            scaled.append( QPointF( pt.x(), pt.y() * scale ) );
+          uni->replace( scaled );
+          info.uniDirty = false;
+        }
       }
     }
   }
@@ -2624,17 +2758,28 @@ void MonitorTab::updateAxes()
 {
   if (!m_paused || !m_presentationTimestamp)
     m_presentationTimestamp = QDateTime::currentMSecsSinceEpoch() - m_fetchTimer.interval();
+
+  const int stackIndex = m_chartStack ? m_chartStack->currentIndex() : 0;
+  if ( m_presentationTimestamp == m_lastAxisTimestamp
+       && m_windowSeconds == m_lastAxisWindowSeconds
+       && stackIndex == m_lastAxisStackIndex )
+    return;
+
+  m_lastAxisTimestamp = m_presentationTimestamp;
+  m_lastAxisWindowSeconds = m_windowSeconds;
+  m_lastAxisStackIndex = stackIndex;
+
   const QDateTime now = QDateTime::fromMSecsSinceEpoch(m_presentationTimestamp);
   const QDateTime start = now.addSecs( -m_windowSeconds );
 
   // Only update axes for the currently visible chart view - the invisible
   // ones will be updated when they become visible again.
-  const bool perGroup = ( m_chartStack->currentIndex() == 0 );
+  const bool perGroup = ( stackIndex == 0 );
 
   if ( perGroup )
   {
     auto setRange = [&]( QDateTimeAxis *axis, QChartView *view ) {
-      if ( axis && view->isVisible() ) axis->setRange( start, now );
+      if ( axis && view && view->isVisible() ) axis->setRange( start, now );
     };
     setRange( m_tempXAxis, m_tempChartView );
     setRange( m_dutyXAxis, m_dutyChartView );
@@ -2644,7 +2789,7 @@ void MonitorTab::updateAxes()
   }
   else
   {
-    if ( m_unifiedXAxis && !m_zoomed )
+    if ( m_unifiedXAxis && !m_zoomed && m_unifiedChartView && m_unifiedChartView->isVisible() )
       m_unifiedXAxis->setRange( start, now );
   }
 }
@@ -2681,6 +2826,7 @@ void MonitorTab::updateGroupChartVisibility()
   }
   if ( m_coreLoadCard && m_coreLoadCheckBox )
     m_coreLoadCard->setVisible( m_coreLoadCheckBox->isChecked() );
+  m_lastAxisStackIndex = -1;
 }
 
 void MonitorTab::saveCheckboxStates()

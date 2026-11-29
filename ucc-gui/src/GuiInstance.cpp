@@ -4,7 +4,7 @@
 #include <QDBusMessage>
 #include <QDBusError>
 #include <QDebug>
-#include <QWindow>
+#include <utility>
 
 namespace ucc {
 namespace {
@@ -54,12 +54,15 @@ GuiInstance::Result GuiInstance::startOrActivate(bool startMinimized) {
       return Result::Primary;
     }
     bus.unregisterObject(path);
-    auto request = QDBusMessage::createMethodCall(service, path, interfaceName, token.isEmpty() ? "Activate" : "ActivateWithToken");
+    auto request = QDBusMessage::createMethodCall(
+      QLatin1String(service), QLatin1String(path), QLatin1String(interfaceName),
+      token.isEmpty() ? QStringLiteral("Activate") : QStringLiteral("ActivateWithToken"));
     request.setAutoStartService(false);
-    if(!token.isEmpty()) request.setArguments({token});
+    if (!token.isEmpty()) request.setArguments({token});
     auto reply = bus.call(request, QDBus::Block, 3000);
-    if(reply.type()==QDBusMessage::ErrorMessage && reply.errorName()=="org.freedesktop.DBus.Error.UnknownMethod" && !token.isEmpty()) {
-      request=QDBusMessage::createMethodCall(service,path,interfaceName,"Activate");
+    if (reply.type() == QDBusMessage::ErrorMessage && reply.errorName() == QLatin1String("org.freedesktop.DBus.Error.UnknownMethod") && !token.isEmpty()) {
+      request = QDBusMessage::createMethodCall(
+        QLatin1String(service), QLatin1String(path), QLatin1String(interfaceName), QStringLiteral("Activate"));
       request.setAutoStartService(false);
       reply=bus.call(request,QDBus::Block,3000);
     }
@@ -79,7 +82,10 @@ GuiInstance::Result GuiInstance::startOrActivate(bool startMinimized) {
 
 void GuiInstance::setWindow(QWidget *window) {
   m_window = window;
-  if (m_activationPending) ActivateWithToken(m_activationToken);
+  if (m_activationPending) {
+    const QString token = std::move(m_activationToken);
+    ActivateWithToken(token);
+  }
 }
 
 void GuiInstance::Activate() { ActivateWithToken({}); }

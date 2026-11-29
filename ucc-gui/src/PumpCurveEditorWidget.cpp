@@ -2,6 +2,8 @@
 #include <QPainter>
 #include <QPalette>
 #include <QMouseEvent>
+#include <QResizeEvent>
+#include <QEvent>
 #include <algorithm>
 #include <cmath>
 #include <ranges>
@@ -84,14 +86,19 @@ void PumpCurveEditorWidget::setCrosshair( double temp, int level )
 {
     if (!std::isfinite(temp))
         return;
+    const int clampedLevel = std::clamp( level, 0, 3 );
+    if (m_crosshairVisible && qFuzzyCompare(m_crosshairTemp, temp) && m_crosshairLevel == clampedLevel)
+        return;
     m_crosshairVisible = true;
     m_crosshairTemp = temp;
-    m_crosshairLevel = std::clamp( level, 0, 3 );
+    m_crosshairLevel = clampedLevel;
     update();
 }
 
 void PumpCurveEditorWidget::clearCrosshair()
 {
+    if (!m_crosshairVisible)
+        return;
     m_crosshairVisible = false;
     update();
 }
@@ -106,15 +113,6 @@ QPointF PumpCurveEditorWidget::toWidget(const Point& pt) const {
     // Map level 0..3 to y axis (bottom=0, top=3)
     double y = top + (1.0 - safeLevel / 3.0) * plotH;
     return QPointF(x, y);
-}
-
-double PumpCurveEditorWidget::tempFromWidgetX(double x) const {
-    const int left = 80, right = 20;
-    const double plotW = std::max(1.0, static_cast<double>(width() - left - right));
-    if (!std::isfinite(x))
-        return 20.0;
-    double temp = (x - left) / plotW * 80.0 + 20.0;
-    return std::clamp(temp, 20.0, 100.0);
 }
 
 QRectF PumpCurveEditorWidget::pointRect(const Point& pt) const {
@@ -137,6 +135,138 @@ void PumpCurveEditorWidget::enforceOrdering() {
     }
 }
 
+void PumpCurveEditorWidget::resizeEvent(QResizeEvent *event) {
+    m_gridCacheDirty = true;
+    QWidget::resizeEvent(event);
+}
+
+void PumpCurveEditorWidget::changeEvent(QEvent *event) {
+    if (event) {
+        switch (event->type()) {
+        case QEvent::PaletteChange:
+        case QEvent::StyleChange:
+        case QEvent::FontChange:
+#if QT_VERSION >= QT_VERSION_CHECK(6, 6, 0)
+        case QEvent::DevicePixelRatioChange:
+#endif
+            m_gridCacheDirty = true;
+            break;
+        default:
+            break;
+        }
+    }
+    QWidget::changeEvent(event);
+}
+
+void PumpCurveEditorWidget::ensureGridCache(const QRectF &plotRect,
+                                            const QColor &bgColor, const QColor &gridColor,
+                                            const QColor &labelColor) {
+    const qreal dpr = devicePixelRatioF();
+    const QSize logicalSize = size();
+    if (logicalSize.isEmpty())
+        return;
+
+    const bool unchanged = !m_gridCacheDirty
+        && !m_gridCache.isNull()
+        && m_gridCacheSize == logicalSize
+        && qFuzzyCompare(m_gridCacheDpr, dpr)
+        && m_gridCacheTitle == m_title
+        && m_gridCacheBg == bgColor.rgba()
+        && m_gridCacheGrid == gridColor.rgba()
+        && m_gridCacheLabel == labelColor.rgba();
+    if (unchanged)
+        return;
+
+    const int left = 80, right = 20, top = 28;
+    const QSize pixelSize(qMax(1, qRound(logicalSize.width() * dpr)),
+                          qMax(1, qRound(logicalSize.height() * dpr)));
+    m_gridCache = QPixmap(pixelSize);
+    m_gridCache.setDevicePixelRatio(dpr);
+    m_gridCache.fill(bgColor);
+
+    QPainter gp(&m_gridCache);
+    gp.setRenderHint(QPainter::Antialiasing);
+
+    // Draw title at the top of the widget if set
+    if (!m_title.isEmpty()) {
+        QFont titleFont = font();
+        titleFont.setPointSize(11);
+        titleFont.setWeight(QFont::Bold);
+        gp.setFont(titleFont);
+        gp.setPen(labelColor);
+        QRectF titleRect(left, 2, logicalSize.width() - left - right, top - 4);
+        gp.drawText(titleRect, Qt::AlignLeft | Qt::AlignVCenter, m_title);
+    }
+
+    QFont tickFont = font();
+    tickFont.setPointSize(9);
+    tickFont.setWeight(QFont::Normal);
+    gp.setFont(tickFont);
+
+    // Y grid/ticks/labels: pump levels Off, 7V, 8V, 11V
+    for (int lvl = 0; lvl <= 3; ++lvl) {
+        double frac = lvl / 3.0;
+        qreal y = plotRect.top() + (1.0 - frac) * plotRect.height();
+        qreal yy = qRound(y) + 0.5;
+        gp.setPen(gridColor);
+        gp.drawLine(QPointF(qRound(plotRect.left()) + 0.5, yy),
+                    QPointF(qRound(plotRect.right()) + 0.5, yy));
+        gp.setPen(labelColor);
+        QRectF labelRect(0, yy - 12, left - 16, 24);
+        gp.drawText(labelRect, Qt::AlignRight | Qt::AlignVCenter, levelLabel(lvl));
+    }
+
+    // X grid/ticks/labels: 20-100 degC every 5 degC
+    for (int i = 0; i <= 16; ++i) {
+        double frac = i / 16.0;
+        qreal x = plotRect.left() + frac * plotRect.width();
+        qreal xx = qRound(x) + 0.5;
+        gp.setPen(gridColor);
+        gp.drawLine(QPointF(xx, qRound(plotRect.top()) + 0.5),
+                    QPointF(xx, qRound(plotRect.bottom()) + 0.5));
+        int temp = 20 + i * 5;
+        gp.setPen(labelColor);
+        QRectF labelRect(xx - 20, plotRect.bottom() + 12, 40, 20);
+        gp.drawText(labelRect, Qt::AlignHCenter | Qt::AlignTop,
+                    QString::number(temp) + QChar(0x00B0) + "C");
+    }
+
+    // Y axis label
+    QFont yFont = font();
+    yFont.setPointSize(10);
+    gp.setPen(labelColor);
+    gp.save();
+    int yLabelX = 14; // close to the left edge of the widget
+    gp.translate(yLabelX, plotRect.center().y());
+    gp.rotate(-90);
+    gp.setFont(yFont);
+    QRectF yLabelRect(-plotRect.height() / 2, -12, plotRect.height(), 24);
+    gp.drawText(yLabelRect, Qt::AlignCenter, "Pump Level");
+    gp.restore();
+
+    // X axis label
+    QFont axisFont = font();
+    axisFont.setPointSize(11);
+    gp.setFont(axisFont);
+    gp.setPen(labelColor);
+    QRectF xLabelRect(plotRect.left(), plotRect.bottom() + 28, plotRect.width(), 20);
+    gp.drawText(xLabelRect, Qt::AlignHCenter | Qt::AlignTop, QString::fromUtf8("Temperature (°C)"));
+
+    // Border
+    gp.setPen(QPen(labelColor, 1));
+    QRectF borderRect(qRound(plotRect.left()) + 0.5, qRound(plotRect.top()) + 0.5,
+                      qRound(plotRect.width()) - 1.0, qRound(plotRect.height()) - 1.0);
+    gp.drawRect(borderRect);
+
+    m_gridCacheSize = logicalSize;
+    m_gridCacheDpr = dpr;
+    m_gridCacheTitle = m_title;
+    m_gridCacheBg = bgColor.rgba();
+    m_gridCacheGrid = gridColor.rgba();
+    m_gridCacheLabel = labelColor.rgba();
+    m_gridCacheDirty = false;
+}
+
 void PumpCurveEditorWidget::paintEvent(QPaintEvent*) {
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing);
@@ -157,145 +287,78 @@ void PumpCurveEditorWidget::paintEvent(QPaintEvent*) {
     const QColor selectedFill  = darkTheme ? QColor( 0xff, 0xa7, 0x26 ) : QColor( 0xfb, 0x8c, 0x00 );
     const QColor selectedBorder= darkTheme ? QColor( 0xff, 0x6f, 0x00 ) : QColor( 0xe6, 0x51, 0x00 );
 
-    p.fillRect(rect(), bgColor);
-
     const int left = 80, right = 20, top = 28, bottom = 68;
-
-    // Draw title at the top of the widget if set
-    if (!m_title.isEmpty()) {
-        QFont titleFont = font();
-        titleFont.setPointSize(11);
-        titleFont.setWeight(QFont::Bold);
-        p.setFont(titleFont);
-        p.setPen(labelColor);
-        QRectF titleRect(left, 2, width() - left - right, top - 4);
-        p.drawText(titleRect, Qt::AlignLeft | Qt::AlignVCenter, m_title);
-    }
-
     QRectF plotRect(left, top,
                     std::max(1.0, static_cast<double>(width() - left - right)),
                     std::max(1.0, static_cast<double>(height() - top - bottom)));
 
+    // Blit cached static background/grid/axes/labels layer; only dynamic curve,
+    // points, crosshair, and rubber band are painted per frame.
+    ensureGridCache(plotRect, bgColor, gridColor, labelColor);
+    if (!m_gridCache.isNull())
+        p.drawPixmap(0, 0, m_gridCache);
+    else
+        p.fillRect(rect(), bgColor);
+
     QFont tickFont = font();
     tickFont.setPointSize(9);
     tickFont.setWeight(QFont::Normal);
-    p.setFont(tickFont);
-
-    // Y grid/ticks/labels: pump levels Off, V7, V8, V11
-    const double clampedCrossY = m_crosshairVisible
-        ? std::clamp(toWidget(Point{m_crosshairTemp, m_crosshairLevel}).y(),
-                     static_cast<double>(plotRect.top()),
-                     static_cast<double>(plotRect.bottom()))
-        : -1.0;
-    for (int lvl = 0; lvl <= 3; ++lvl) {
-        double frac = lvl / 3.0;
-        qreal y = plotRect.top() + (1.0 - frac) * plotRect.height();
-        qreal yy = qRound(y) + 0.5;
-        p.setPen(gridColor);
-        p.drawLine(QPointF(qRound(plotRect.left()) + 0.5, yy),
-                   QPointF(qRound(plotRect.right()) + 0.5, yy));
-        if (m_crosshairVisible && std::abs(yy - clampedCrossY) < 16.0)
-            continue;
-        p.setPen(labelColor);
-        QRectF labelRect(0, yy - 12, left - 16, 24);
-        p.drawText(labelRect, Qt::AlignRight | Qt::AlignVCenter, levelLabel(lvl));
-    }
-
-    // X grid/ticks/labels: 20-100 degC every 5 degC
-    for (int i = 0; i <= 16; ++i) {
-        double frac = i / 16.0;
-        qreal x = plotRect.left() + frac * plotRect.width();
-        qreal xx = qRound(x) + 0.5;
-        p.setPen(gridColor);
-        p.drawLine(QPointF(xx, qRound(plotRect.top()) + 0.5),
-                   QPointF(xx, qRound(plotRect.bottom()) + 0.5));
-        int temp = 20 + i * 5;
-        p.setPen(labelColor);
-        QRectF labelRect(xx - 20, plotRect.bottom() + 12, 40, 20);
-        p.drawText(labelRect, Qt::AlignHCenter | Qt::AlignTop,
-                   QString::number(temp) + QChar(0x00B0) + "C");
-    }
-
-    // Y axis label
-    QFont yFont = font();
-    yFont.setPointSize(10);
-    p.setPen(labelColor);
-    p.save();
-    int yLabelX = 14; // close to the left edge of the widget
-    p.translate(yLabelX, plotRect.center().y());
-    p.rotate(-90);
-    p.setFont(yFont);
-    QRectF yLabelRect(-plotRect.height() / 2, -12, plotRect.height(), 24);
-    p.drawText(yLabelRect, Qt::AlignCenter, "Pump Level");
-    p.restore();
-
-    // X axis label
-    QFont axisFont = font();
-    axisFont.setPointSize(11);
-    p.setFont(axisFont);
-    p.setPen(labelColor);
-    QRectF xLabelRect(plotRect.left(), plotRect.bottom() + 28, plotRect.width(), 20);
-    p.drawText(xLabelRect, Qt::AlignHCenter | Qt::AlignTop, QString::fromUtf8("Temperature (°C)"));
-
-    // Border
-    p.setPen(QPen(labelColor, 1));
-    QRectF borderRect(qRound(plotRect.left()) + 0.5, qRound(plotRect.top()) + 0.5,
-                      qRound(plotRect.width()) - 1.0, qRound(plotRect.height()) - 1.0);
-    p.drawRect(borderRect);
 
     // Draw step curve: Off from left edge to first point, then steps
-    p.setPen(QPen(curveColor, 3));
-    p.setFont(tickFont);
+    if (!m_points.isEmpty()) {
+        p.setPen(QPen(curveColor, 3));
+        p.setFont(tickFont);
 
-    // Baseline: Off level from left edge to first threshold
-    double offY = plotRect.top() + plotRect.height();  // level 0 = bottom
-    QPointF firstWidgetPt = toWidget(m_points[0]);
-    p.drawLine(QPointF(plotRect.left(), offY), QPointF(firstWidgetPt.x(), offY));
+        // Baseline: Off level from left edge to first threshold
+        double offY = plotRect.top() + plotRect.height();  // level 0 = bottom
+        QPointF firstWidgetPt = toWidget(m_points[0]);
+        p.drawLine(QPointF(plotRect.left(), offY), QPointF(firstWidgetPt.x(), offY));
 
-    // Vertical rise to first point level
-    p.drawLine(QPointF(firstWidgetPt.x(), offY), firstWidgetPt);
+        // Vertical rise to first point level
+        p.drawLine(QPointF(firstWidgetPt.x(), offY), firstWidgetPt);
 
-    // Step-wise between thresholds
-    for (int i = 0; i < m_points.size() - 1; ++i) {
-        QPointF cur = toWidget(m_points[i]);
-        QPointF next = toWidget(m_points[i + 1]);
-        // Horizontal at current level to next threshold's x
-        p.drawLine(cur, QPointF(next.x(), cur.y()));
-        // Vertical rise to next level
-        p.drawLine(QPointF(next.x(), cur.y()), next);
-    }
-
-    // Horizontal from last point to right edge at last level
-    QPointF lastWidgetPt = toWidget(m_points.back());
-    p.drawLine(lastWidgetPt, QPointF(plotRect.right(), lastWidgetPt.y()));
-
-    // Draw points
-    for (int i = 0; i < m_points.size(); ++i) {
-        QRectF r = pointRect(m_points[i]);
-        if (m_editable) {
-            bool selected = m_selectedIndices.contains(i);
-            if (selected) {
-                p.setBrush(selectedFill);
-                p.setPen(QPen(selectedBorder, 2));
-            } else {
-                p.setBrush(brightText);
-                p.setPen(QPen(curveColor, 2));
-            }
-        } else {
-            p.setBrush(disabledFill);
-            p.setPen(QPen(disabledBorder, 2));
+        // Step-wise between thresholds
+        for (int i = 0; i < m_points.size() - 1; ++i) {
+            QPointF cur = toWidget(m_points[i]);
+            QPointF next = toWidget(m_points[i + 1]);
+            // Horizontal at current level to next threshold's x
+            p.drawLine(cur, QPointF(next.x(), cur.y()));
+            // Vertical rise to next level
+            p.drawLine(QPointF(next.x(), cur.y()), next);
         }
-        p.drawEllipse(r);
 
-        // Draw temperature label next to the point without spilling into the Y axis margin
-        p.setPen(labelColor);
-        QPointF wp = toWidget(m_points[i]);
-        QString tempLabel = QString::number(qRound(m_points[i].temp)) + QChar(0x00B0);
-        const bool placeRight = (wp.x() - plotRect.left()) < 48.0;
-        QRectF tLabelRect = placeRight
-            ? QRectF(wp.x() + 10, wp.y() + 6, 42, 16)
-            : QRectF(wp.x() - 50, wp.y() + 6, 42, 16);
-        p.drawText(tLabelRect, (placeRight ? Qt::AlignLeft : Qt::AlignRight) | Qt::AlignVCenter, tempLabel);
+        // Horizontal from last point to right edge at last level
+        QPointF lastWidgetPt = toWidget(m_points.back());
+        p.drawLine(lastWidgetPt, QPointF(plotRect.right(), lastWidgetPt.y()));
+
+        // Draw points
+        for (int i = 0; i < m_points.size(); ++i) {
+            QRectF r = pointRect(m_points[i]);
+            if (m_editable) {
+                bool selected = m_selectedIndices.contains(i);
+                if (selected) {
+                    p.setBrush(selectedFill);
+                    p.setPen(QPen(selectedBorder, 2));
+                } else {
+                    p.setBrush(brightText);
+                    p.setPen(QPen(curveColor, 2));
+                }
+            } else {
+                p.setBrush(disabledFill);
+                p.setPen(QPen(disabledBorder, 2));
+            }
+            p.drawEllipse(r);
+
+            // Draw temperature label next to the point without spilling into the Y axis margin
+            p.setPen(labelColor);
+            QPointF wp = toWidget(m_points[i]);
+            QString tempLabel = QString::number(qRound(m_points[i].temp)) + QChar(0x00B0);
+            const bool placeRight = (wp.x() - plotRect.left()) < 48.0;
+            QRectF tLabelRect = placeRight
+                ? QRectF(wp.x() + 10, wp.y() + 6, 42, 16)
+                : QRectF(wp.x() - 50, wp.y() + 6, 42, 16);
+            p.drawText(tLabelRect, (placeRight ? Qt::AlignLeft : Qt::AlignRight) | Qt::AlignVCenter, tempLabel);
+        }
     }
 
     // Draw live crosshair overlay
@@ -331,10 +394,10 @@ void PumpCurveEditorWidget::paintEvent(QPaintEvent*) {
         p.fillRect(tempLabelRect, bgColor);
         p.drawText(tempLabelRect, Qt::AlignHCenter | Qt::AlignTop, tempLabel);
 
-        // Level label (left of Y axis)
+        // Level label (left of Y axis) — clear the tick-label region without erasing the Y axis title
         QString lvlLabel = levelLabel(m_crosshairLevel);
         QRectF lvlLabelRect(plotRect.left() - 55, cp.y() - 7, 53, 14);
-        p.fillRect(lvlLabelRect, bgColor);
+        p.fillRect(QRectF(26, cp.y() - 12, left - 28, 24), bgColor);
         p.drawText(lvlLabelRect, Qt::AlignRight | Qt::AlignVCenter, lvlLabel);
     }
 

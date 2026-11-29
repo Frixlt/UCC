@@ -94,30 +94,38 @@ DashboardTab::DashboardTab( SystemMonitor *systemMonitor, ProfileManager *profil
   , m_systemMonitor( systemMonitor )
   , m_profileManager( profileManager )
   , m_waterCoolerSupported( waterCoolerSupported )
-  , m_laptopModel( laptopModel )
   , m_cpuModel( cpuModel )
   , m_dGpuModel( dGpuModel )
   , m_iGpuModel( iGpuModel )
 {
+  Q_UNUSED( laptopModel );
   setupUI();
   connectSignals();
-  auto *driverTimer=new QTimer(this);
-  connect(driverTimer,&QTimer::timeout,this,&DashboardTab::refreshDriverHealth);
-  driverTimer->start(5000);
-  QTimer::singleShot(0,this,&DashboardTab::refreshDriverHealth);
-
-  // m_activeProfileLabel is created but hidden; it's only for internal use
+  m_driverHealthTimer = new QTimer( this );
+  connect( m_driverHealthTimer, &QTimer::timeout, this, &DashboardTab::refreshDriverHealth );
+  if ( isVisible() )
+  {
+    m_driverHealthTimer->start( 5000 );
+    QTimer::singleShot( 0, this, &DashboardTab::refreshDriverHealth );
+  }
 
   // Initialize water cooler status polling only if supported
   if ( m_waterCoolerSupported )
   {
-    m_waterCoolerPollTimer = new QTimer(this);
-    connect(m_waterCoolerPollTimer, &QTimer::timeout, this, &DashboardTab::updateWaterCoolerStatus);
-    readUccdAsync(this,"IsWaterCoolerEnabled",{},[this](std::optional<QVariant> value){
-      if(value){setWaterCoolerEnabled(value->toBool());updateWaterCoolerStatus();}
-    });
-    m_waterCoolerPollTimer->start(2000);
-    updateWaterCoolerStatus();
+    m_waterCoolerPollTimer = new QTimer( this );
+    connect( m_waterCoolerPollTimer, &QTimer::timeout, this, &DashboardTab::updateWaterCoolerStatus );
+    readUccdAsync( this, "IsWaterCoolerEnabled", {}, [this]( std::optional<QVariant> value ) {
+      if ( value )
+      {
+        setWaterCoolerEnabled( value->toBool() );
+        updateWaterCoolerStatus();
+      }
+    } );
+    if ( isVisible() )
+    {
+      m_waterCoolerPollTimer->start( 2000 );
+      updateWaterCoolerStatus();
+    }
   }
 }
 
@@ -142,7 +150,7 @@ void DashboardTab::setWaterCoolerSupported( bool supported )
         updateWaterCoolerStatus();
       }
     } );
-    if ( !m_waterCoolerPollTimer->isActive() )
+    if ( isVisible() && !m_waterCoolerPollTimer->isActive() )
     {
       m_waterCoolerPollTimer->start( 2000 );
       updateWaterCoolerStatus();
@@ -157,7 +165,23 @@ void DashboardTab::setWaterCoolerSupported( bool supported )
 void DashboardTab::showEvent( QShowEvent *event )
 {
   QWidget::showEvent( event );
+  if ( m_driverHealthTimer && !m_driverHealthTimer->isActive() )
+    m_driverHealthTimer->start( 5000 );
   refreshDriverHealth();
+  if ( m_waterCoolerSupported && m_waterCoolerPollTimer && !m_waterCoolerPollTimer->isActive() )
+  {
+    m_waterCoolerPollTimer->start( 2000 );
+    updateWaterCoolerStatus();
+  }
+}
+
+void DashboardTab::hideEvent( QHideEvent *event )
+{
+  QWidget::hideEvent( event );
+  if ( m_driverHealthTimer )
+    m_driverHealthTimer->stop();
+  if ( m_waterCoolerPollTimer )
+    m_waterCoolerPollTimer->stop();
 }
 
 void DashboardTab::refreshDriverHealth()
@@ -425,12 +449,12 @@ void DashboardTab::connectSignals()
 
 void DashboardTab::updateWaterCoolerStatus()
 {
-  if (!isVisible() || window()->isMinimized() || m_waterCoolerReadPending ||
+  if (!isVisible() || (window() && window()->isMinimized()) || m_waterCoolerReadPending ||
       !m_waterCoolerSupported || !m_waterCoolerHeader) return;
   m_waterCoolerReadPending = true;
   readUccdBatch(this, {"GetWaterCoolerAvailable", "GetWaterCoolerConnected", "IsWaterCoolerAutoControlEnabled", "GetWaterCoolerFanSpeed", "GetWaterCoolerPumpLevel"}, [this](const QVariantMap &values) {
     m_waterCoolerReadPending = false;
-    if (!isVisible() || window()->isMinimized() || !m_waterCoolerSupported ||
+    if (!isVisible() || (window() && window()->isMinimized()) || !m_waterCoolerSupported ||
         !values.contains("GetWaterCoolerAvailable") || !values.contains("GetWaterCoolerConnected")) return;
     const bool scanning = values.value("GetWaterCoolerAvailable").toBool();
     const bool connected = values.value("GetWaterCoolerConnected").toBool();
@@ -472,15 +496,8 @@ void DashboardTab::updateWaterCoolerStatus()
     // Check if water cooler is enabled
     bool wcEnabled = m_waterCoolerEnableCheckBox ? m_waterCoolerEnableCheckBox->isChecked() : false;
 
-    // Compute explicit hex colors from the current palette so styles are consistent.
-    QPalette pal = this->palette();
-    const QString textHex = pal.color(QPalette::WindowText).name();
-    const QString midHex = pal.color(QPalette::Mid).name();
-    const QString highlightHex = pal.color(QPalette::Highlight).name();
-    const QString searchingColorHex = FluentTheme::colors().accent.name();  // Dark blue for searching
-
     // Keep the visible card and status bar in sync.
-    auto emitStatus = [this]( const QString &statusText, const QString & )
+    auto emitStatus = [this]( const QString &statusText )
     {
       m_waterCoolerStatusLabel->setText(statusText);
       emit waterCoolerStatusChanged(
@@ -490,23 +507,23 @@ void DashboardTab::updateWaterCoolerStatus()
     // Status progression: Disabled -> Disconnected -> Searching -> Connected
     if ( !wcEnabled )
     {
-      emitStatus( QStringLiteral("Disabled"), m_ringColorHex );
+      emitStatus( QStringLiteral("Disabled") );
       setWCStatus( false );
     }
     else if ( connected )
     {
-      emitStatus( QStringLiteral("Connected"), highlightHex );
+      emitStatus( QStringLiteral("Connected") );
       setWCStatus( true );
     }
     else if ( scanning )
     {
       // GetWaterCoolerAvailable == true means the daemon is actively scanning
-      emitStatus( QStringLiteral("Searching..."), searchingColorHex );
+      emitStatus( QStringLiteral("Searching...") );
       setWCStatus( false );
     }
     else
     {
-      emitStatus( QStringLiteral("Disconnected"), m_ringColorHex );
+      emitStatus( QStringLiteral("Disconnected") );
       setWCStatus( false );
     }
   });
@@ -687,33 +704,6 @@ void DashboardTab::onIGpuTempChanged()
   {
     m_iGpuTempLabel->setText( "---" );
   }
-}
-
-// Water cooler status slots
-void DashboardTab::onWaterCoolerConnected()
-{
-  updateWaterCoolerStatus();
-}
-
-void DashboardTab::onWaterCoolerDisconnected()
-{
-  updateWaterCoolerStatus();
-}
-
-void DashboardTab::onWaterCoolerDiscoveryStarted()
-{
-  updateWaterCoolerStatus();
-}
-
-void DashboardTab::onWaterCoolerDiscoveryFinished()
-{
-  updateWaterCoolerStatus();
-}
-
-void DashboardTab::onWaterCoolerConnectionError( const QString &error )
-{
-  Q_UNUSED( error );
-  updateWaterCoolerStatus();
 }
 
 // Note: status is determined by daemon; this function queries it and updates label/color

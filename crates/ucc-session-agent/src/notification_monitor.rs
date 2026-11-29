@@ -50,8 +50,8 @@ impl NotificationMonitorParser {
         let Some(ref own) = self.own_bus_name else {
             return false;
         };
-        let needle = format!("sender={own}");
-        line.split_whitespace().any(|tok| tok == needle)
+        line.split_whitespace()
+            .any(|tok| tok.strip_prefix("sender=") == Some(own.as_str()))
     }
 
     fn parse_string_arg(line: &str) -> Option<&str> {

@@ -165,10 +165,9 @@ enum WriteRpcOutcome {
 }
 
 async fn connect_uccd() -> Result<(Connection, UccdProxy<'static>), String> {
-    let service_name =
-        std::env::var("UCCD_DBUS_SERVICE").unwrap_or_else(|_| DBUS_SERVICE.to_string());
-    let use_session =
-        std::env::var("UCCD_DBUS_SERVICE").is_ok() || std::env::var("UCCD_DBUS_SESSION").is_ok();
+    let custom_service = std::env::var("UCCD_DBUS_SERVICE").ok();
+    let use_session = custom_service.is_some() || std::env::var_os("UCCD_DBUS_SESSION").is_some();
+    let service_name = custom_service.unwrap_or_else(|| DBUS_SERVICE.to_string());
 
     let conn = if use_session {
         Connection::session().await
@@ -244,23 +243,20 @@ fn parse_bound_profile_ids(raw: &str) -> Vec<String> {
 }
 
 fn filter_profiles_to_bound(
-    all: Vec<(String, String)>,
+    mut all: Vec<(String, String)>,
     bound_ids: &[String],
     active_id: Option<&str>,
 ) -> Vec<(String, String)> {
     if bound_ids.is_empty() {
         return all;
     }
-    let filtered: Vec<(String, String)> = all
-        .iter()
-        .filter(|(id, _)| bound_ids.iter().any(|b| b == id) || active_id.is_some_and(|a| a == id))
-        .cloned()
-        .collect();
-    if filtered.is_empty() {
-        all
-    } else {
-        filtered
+    let matches = |(id, _): &(String, String)| {
+        bound_ids.iter().any(|b| b == id) || active_id.is_some_and(|a| a == id)
+    };
+    if all.iter().any(matches) {
+        all.retain(matches);
     }
+    all
 }
 
 async fn fetch_snapshot(
@@ -526,7 +522,6 @@ async fn main() {
             break;
         }
         let mut loop_stop_rx = shutdown_rx.clone();
-        let mut inner_stop_rx = shutdown_rx.clone();
         tokio::select! {
             biased;
             _ = loop_stop_rx.wait_for(|&stop| stop) => {
@@ -612,6 +607,7 @@ async fn main() {
             }
             _ = refresh.tick() => {
                 if conn_pair.is_none() {
+                    let mut inner_stop_rx = shutdown_rx.clone();
                     conn_pair = tokio::select! {
                         biased;
                         _ = inner_stop_rx.wait_for(|&stop| stop) => break,
@@ -852,12 +848,17 @@ async fn main() {
                             )
                             .await;
                             let readback = if matches!(res, Some(Ok(true))) {
-                                let enabled = match run_rpc_or_shutdown(
-                                    &task_shutdown,
-                                    task_proxy.is_water_cooler_enabled(),
-                                )
-                                .await
-                                {
+                                let (enabled_res, conn_res) = tokio::join!(
+                                    run_rpc_or_shutdown(
+                                        &task_shutdown,
+                                        task_proxy.is_water_cooler_enabled(),
+                                    ),
+                                    run_rpc_or_shutdown(
+                                        &task_shutdown,
+                                        task_proxy.get_water_cooler_connected(),
+                                    ),
+                                );
+                                let enabled = match enabled_res {
                                     None => {
                                         return WriteRpcOutcome::ToggleWaterCooler {
                                             target,
@@ -871,12 +872,7 @@ async fn main() {
                                         target
                                     }
                                 };
-                                let wc_conn = match run_rpc_or_shutdown(
-                                    &task_shutdown,
-                                    task_proxy.get_water_cooler_connected(),
-                                )
-                                .await
-                                {
+                                let wc_conn = match conn_res {
                                     None => {
                                         return WriteRpcOutcome::ToggleWaterCooler {
                                             target,
@@ -886,7 +882,9 @@ async fn main() {
                                     }
                                     Some(Ok(v)) => v,
                                     Some(Err(err)) => {
-                                        warn!("Water cooler state readback failed after toggle: {err}");
+                                        warn!(
+                                            "Water cooler state readback failed after toggle: {err}"
+                                        );
                                         fallback_connected
                                     }
                                 };

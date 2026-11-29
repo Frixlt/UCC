@@ -2,19 +2,24 @@
 
 use serde_json::Value;
 use std::collections::HashMap;
+use std::fmt::Display;
+use std::future::Future;
+use std::time::Duration;
 use ucc_dbus::{UccdProxy, DBUS_INTERFACE, DBUS_PATH, DBUS_SERVICE};
+use zbus::zvariant::{OwnedValue, Value as ZValue};
 use zbus::Connection;
 
 pub const DAEMON_CONNECT_ERR: &str =
     "Error: Cannot connect to uccd daemon (com.uniwill.uccd on system bus).\nMake sure uccd is running: systemctl status uccd";
 
-pub const DEFAULT_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
-pub const WRITE_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(35);
+pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_millis(1500);
+pub const WRITE_RPC_TIMEOUT: Duration = Duration::from_secs(35);
 
-pub async fn with_rpc_timeout<T>(
-    fut: impl std::future::Future<Output = zbus::Result<T>>,
+async fn with_timeout<T>(
+    timeout: Duration,
+    fut: impl Future<Output = zbus::Result<T>>,
 ) -> zbus::Result<T> {
-    match tokio::time::timeout(DEFAULT_RPC_TIMEOUT, fut).await {
+    match tokio::time::timeout(timeout, fut).await {
         Ok(res) => res,
         Err(_) => Err(zbus::Error::Failure(
             "RPC call deadline exceeded".to_string(),
@@ -22,15 +27,14 @@ pub async fn with_rpc_timeout<T>(
     }
 }
 
+pub async fn with_rpc_timeout<T>(fut: impl Future<Output = zbus::Result<T>>) -> zbus::Result<T> {
+    with_timeout(DEFAULT_RPC_TIMEOUT, fut).await
+}
+
 pub async fn with_write_rpc_timeout<T>(
-    fut: impl std::future::Future<Output = zbus::Result<T>>,
+    fut: impl Future<Output = zbus::Result<T>>,
 ) -> zbus::Result<T> {
-    match tokio::time::timeout(WRITE_RPC_TIMEOUT, fut).await {
-        Ok(res) => res,
-        Err(_) => Err(zbus::Error::Failure(
-            "RPC call deadline exceeded".to_string(),
-        )),
-    }
+    with_timeout(WRITE_RPC_TIMEOUT, fut).await
 }
 
 pub fn unwrap_write_rpc(res: zbus::Result<bool>) -> bool {
@@ -52,6 +56,41 @@ pub fn finish_write_rpc(res: zbus::Result<bool>, json_mode: bool) -> Result<(), 
             json_mode,
             1,
         )),
+    }
+}
+
+/// Execute a read RPC with timeout and uniform error reporting.
+pub async fn rpc_read<T>(
+    fut: impl Future<Output = zbus::Result<T>>,
+    label: &str,
+) -> Result<T, i32> {
+    with_rpc_timeout(fut).await.map_err(|err| {
+        eprintln!("Error: Could not retrieve {label}: {err}");
+        1
+    })
+}
+
+/// Execute a read RPC returning JSON, validating and returning both raw text and parsed value.
+pub async fn rpc_read_json(
+    fut: impl Future<Output = zbus::Result<String>>,
+    label: &str,
+) -> Result<(String, Value), i32> {
+    let raw = rpc_read(fut, label).await?;
+    let val = crate::format::parse_daemon_json(&raw, label)?;
+    Ok((raw, val))
+}
+
+/// Execute a read RPC returning JSON and print pretty JSON (in JSON mode) or raw text.
+pub async fn run_raw_json_query(
+    fut: impl Future<Output = zbus::Result<String>>,
+    label: &str,
+    json_mode: bool,
+) -> Result<(), i32> {
+    let (raw, val) = rpc_read_json(fut, label).await?;
+    if json_mode {
+        crate::format::print_json(&val)
+    } else {
+        crate::outln!("{raw}")
     }
 }
 
@@ -146,40 +185,28 @@ pub fn json_number_as_i32(val: &Value) -> Option<i32> {
         .or_else(|| val.as_f64().and_then(f64_to_i32))
 }
 
-fn value_to_i64(v: &zbus::zvariant::Value<'_>) -> Option<i64> {
-    i64::try_from(v)
-        .ok()
-        .or_else(|| u64::try_from(v).ok().and_then(|u| i64::try_from(u).ok()))
-        .or_else(|| i32::try_from(v).ok().map(i64::from))
-        .or_else(|| u32::try_from(v).ok().map(i64::from))
+fn value_to_i64(v: &ZValue<'_>) -> Option<i64> {
+    match v {
+        ZValue::I64(n) => Some(*n),
+        ZValue::U64(u) => i64::try_from(*u).ok(),
+        ZValue::I32(n) => Some(i64::from(*n)),
+        ZValue::U32(u) => Some(i64::from(*u)),
+        ZValue::I16(n) => Some(i64::from(*n)),
+        ZValue::U16(u) => Some(i64::from(*u)),
+        ZValue::U8(u) => Some(i64::from(*u)),
+        ZValue::Value(inner) => value_to_i64(inner),
+        _ => None,
+    }
 }
 
-fn owned_value_to_i64(v: &zbus::zvariant::OwnedValue) -> Option<i64> {
-    v.downcast_ref::<i64>()
-        .ok()
-        .or_else(|| {
-            v.downcast_ref::<u64>()
-                .ok()
-                .and_then(|u| i64::try_from(u).ok())
-        })
-        .or_else(|| v.downcast_ref::<i32>().ok().map(i64::from))
-        .or_else(|| v.downcast_ref::<u32>().ok().map(i64::from))
-}
-
-fn fan_map_entry_is_stale(map: &HashMap<String, zbus::zvariant::OwnedValue>, field: &str) -> bool {
-    if let Some(ts) = map.get("timestamp").and_then(owned_value_to_i64) {
+fn fan_map_entry_is_stale(map: &HashMap<String, OwnedValue>, field: &str) -> bool {
+    if let Some(ts) = map.get("timestamp").and_then(|v| value_to_i64(v)) {
         if ts <= 0 {
             return true;
         }
     }
     if let Some(entry) = map.get(field) {
-        if let Ok(sub) = <HashMap<String, zbus::zvariant::OwnedValue>>::try_from(entry.clone()) {
-            if let Some(ts) = sub.get("timestamp").and_then(owned_value_to_i64) {
-                if ts <= 0 {
-                    return true;
-                }
-            }
-        } else if let zbus::zvariant::Value::Dict(ref dict) = **entry {
+        if let ZValue::Dict(ref dict) = **entry {
             for (k, val) in dict.iter() {
                 if matches!(<&str>::try_from(k), Ok("timestamp")) {
                     if let Some(ts) = value_to_i64(val) {
@@ -194,68 +221,102 @@ fn fan_map_entry_is_stale(map: &HashMap<String, zbus::zvariant::OwnedValue>, fie
     false
 }
 
-pub fn extract_variant_i32(v: &zbus::zvariant::OwnedValue) -> Option<i32> {
-    if let Ok(val) = v.downcast_ref::<i32>() {
-        return Some(val);
-    }
-    if let Ok(val) = v.downcast_ref::<f64>() {
-        return f64_to_i32(val);
-    }
-    if let Ok(val) = v.downcast_ref::<u32>() {
-        return i32::try_from(val).ok();
-    }
-    if let Ok(val) = v.downcast_ref::<i64>() {
-        return i32::try_from(val).ok();
-    }
-    if let Ok(val) = v.downcast_ref::<u64>() {
-        return i32::try_from(val).ok();
-    }
-    if let Ok(val) = v.downcast_ref::<u8>() {
-        return Some(i32::from(val));
-    }
-    if let Ok(val) = v.downcast_ref::<i16>() {
-        return Some(i32::from(val));
-    }
-    if let Ok(val) = v.downcast_ref::<u16>() {
-        return Some(i32::from(val));
-    }
-    if let Ok(map) =
-        <std::collections::HashMap<String, zbus::zvariant::OwnedValue>>::try_from(v.clone())
-    {
-        if let Some(data_val) = map.get("data") {
-            return extract_variant_i32(data_val);
-        }
-    }
-    if let Ok(map) = <std::collections::HashMap<String, i32>>::try_from(v.clone()) {
-        if let Some(&data_val) = map.get("data") {
-            return Some(data_val);
-        }
-    }
-    if let zbus::zvariant::Value::Dict(ref dict) = **v {
-        for (k, val) in dict.iter() {
-            if let Ok(key_str) = <&str>::try_from(k) {
-                if key_str == "data" {
-                    if let Ok(i) = i32::try_from(val) {
-                        return Some(i);
-                    }
-                    if let Ok(u) = u32::try_from(val) {
-                        return i32::try_from(u).ok();
-                    }
-                    if let Ok(ov) = zbus::zvariant::OwnedValue::try_from(val) {
-                        return extract_variant_i32(&ov);
-                    }
+fn extract_value_i32(v: &ZValue<'_>) -> Option<i32> {
+    match v {
+        ZValue::I32(val) => Some(*val),
+        ZValue::F64(val) => f64_to_i32(*val),
+        ZValue::U32(val) => i32::try_from(*val).ok(),
+        ZValue::I64(val) => i32::try_from(*val).ok(),
+        ZValue::U64(val) => i32::try_from(*val).ok(),
+        ZValue::U8(val) => Some(i32::from(*val)),
+        ZValue::I16(val) => Some(i32::from(*val)),
+        ZValue::U16(val) => Some(i32::from(*val)),
+        ZValue::Value(inner) => extract_value_i32(inner),
+        ZValue::Dict(dict) => {
+            for (k, val) in dict.iter() {
+                if matches!(<&str>::try_from(k), Ok("data")) {
+                    return extract_value_i32(val);
                 }
             }
+            None
+        }
+        ZValue::Structure(s) => s.fields().last().and_then(extract_value_i32),
+        _ => None,
+    }
+}
+
+pub fn extract_variant_i32(v: &OwnedValue) -> Option<i32> {
+    extract_value_i32(v)
+}
+
+fn parse_gpu_telemetry_json(raw: &str) -> (Option<i32>, Option<i32>, Option<f64>) {
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        return (None, None, None);
+    };
+    let temperature = val
+        .get("temp")
+        .and_then(json_number_as_i32)
+        .filter(|&t| t >= 0);
+    let frequency = val
+        .get("coreFrequency")
+        .or_else(|| val.get("coreFreq"))
+        .and_then(json_number_as_i32)
+        .filter(|&f| f >= 0);
+    let power = val
+        .get("powerDraw")
+        .and_then(Value::as_f64)
+        .filter(|&p| p >= 0.0);
+    (temperature, frequency, power)
+}
+
+fn push_unique_state(map: &mut HashMap<String, Vec<String>>, key: &str, state: &str) {
+    if key.is_empty() {
+        return;
+    }
+    let list = map.entry(key.to_string()).or_default();
+    if !list.iter().any(|s| s == state) {
+        list.push(state.to_string());
+    }
+}
+
+fn push_unique_states(map: &mut HashMap<String, Vec<String>>, key: &str, states: &[String]) {
+    if key.is_empty() {
+        return;
+    }
+    let list = map.entry(key.to_string()).or_default();
+    for s in states {
+        if !list.contains(s) {
+            list.push(s.clone());
         }
     }
-    if let zbus::zvariant::Value::Structure(ref s) = **v {
-        if let Some(last) = s.fields().last() {
-            if let Ok(val) = i32::try_from(last) {
-                return Some(val);
-            }
-        }
+}
+
+fn attach_sub_assignments(
+    fan_states: &mut HashMap<String, Vec<String>>,
+    kb_states: &mut HashMap<String, Vec<String>>,
+    prof: &Value,
+    states: &[String],
+) {
+    if let Some(fan_id) = prof
+        .get("fan")
+        .and_then(|f| f.get("fanProfile"))
+        .and_then(Value::as_str)
+    {
+        push_unique_states(fan_states, fan_id, states);
     }
-    None
+    if let Some(kb_id) = prof
+        .get("selectedKeyboardProfile")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            prof.get("keyboard")
+                .and_then(|kb| kb.get("keyboardProfileId"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+    {
+        push_unique_states(kb_states, kb_id, states);
+    }
 }
 
 pub struct CliClient {
@@ -264,44 +325,29 @@ pub struct CliClient {
 }
 
 impl CliClient {
-    /// Connect to system D-Bus (or session bus if UCCD_DBUS_SERVICE is set) and create UccdProxy.
-    /// Exits with code 2 if connection to daemon fails.
-    pub async fn connect() -> Result<Self, i32> {
-        Self::connect_with_json(false).await
-    }
-
     /// Connect to D-Bus, emitting `{"ok":false,"error":"..."}` on stdout when `json_mode` is true.
     pub async fn connect_with_json(json_mode: bool) -> Result<Self, i32> {
-        let service_name =
-            std::env::var("UCCD_DBUS_SERVICE").unwrap_or_else(|_| DBUS_SERVICE.to_string());
-        let use_session = std::env::var("UCCD_DBUS_SERVICE").is_ok()
-            || std::env::var("UCCD_DBUS_SESSION").is_ok();
-        let conn = if use_session {
-            match Connection::session().await {
-                Ok(c) => c,
-                Err(err) => {
-                    return Err(crate::format::err_json(
-                        &format!("{DAEMON_CONNECT_ERR}\nDetails: {err}"),
-                        json_mode,
-                        2,
-                    ));
-                }
-            }
-        } else {
-            match Connection::system().await {
-                Ok(c) => c,
-                Err(err) => {
-                    return Err(crate::format::err_json(
-                        &format!("{DAEMON_CONNECT_ERR}\nDetails: {err}"),
-                        json_mode,
-                        2,
-                    ));
-                }
-            }
+        let connect_err = |details: &dyn Display| {
+            crate::format::err_json(
+                &format!("{DAEMON_CONNECT_ERR}\nDetails: {details}"),
+                json_mode,
+                2,
+            )
         };
 
+        let service_env = std::env::var("UCCD_DBUS_SERVICE").ok();
+        let use_session = service_env.is_some() || std::env::var("UCCD_DBUS_SESSION").is_ok();
+        let service_name = service_env.unwrap_or_else(|| DBUS_SERVICE.to_string());
+
+        let conn = if use_session {
+            Connection::session().await
+        } else {
+            Connection::system().await
+        }
+        .map_err(|err| connect_err(&err))?;
+
         // Check if service exists / is owned on the bus
-        let has_owner = match conn
+        let has_owner = conn
             .call_method(
                 Some("org.freedesktop.DBus"),
                 "/org/freedesktop/DBus",
@@ -310,31 +356,16 @@ impl CliClient {
                 &(&service_name),
             )
             .await
-        {
-            Ok(msg) => match msg.body().deserialize::<bool>() {
-                Ok(v) => v,
-                Err(err) => {
-                    return Err(crate::format::err_json(
-                        &format!("{DAEMON_CONNECT_ERR}\nDetails: {err}"),
-                        json_mode,
-                        2,
-                    ));
-                }
-            },
-            Err(err) => {
-                return Err(crate::format::err_json(
-                    &format!("{DAEMON_CONNECT_ERR}\nDetails: {err}"),
-                    json_mode,
-                    2,
-                ));
-            }
-        };
+            .map_err(|err| connect_err(&err))?
+            .body()
+            .deserialize::<bool>()
+            .map_err(|err| connect_err(&err))?;
 
         if !has_owner {
             return Err(crate::format::err_json(DAEMON_CONNECT_ERR, json_mode, 2));
         }
 
-        let proxy = match UccdProxy::builder(&conn)
+        let proxy = UccdProxy::builder(&conn)
             .destination(service_name)
             .map_err(|err| {
                 crate::format::err_json(&format!("Invalid D-Bus service name: {err}"), json_mode, 2)
@@ -353,37 +384,13 @@ impl CliClient {
             })?
             .build()
             .await
-        {
-            Ok(p) => p,
-            Err(err) => {
-                return Err(crate::format::err_json(
-                    &format!("{DAEMON_CONNECT_ERR}\nDetails: {err}"),
-                    json_mode,
-                    2,
-                ));
-            }
-        };
+            .map_err(|err| connect_err(&err))?;
 
         // Verify that the destination actually exposes UCC API and is responsive
-        let api_check =
-            tokio::time::timeout(std::time::Duration::from_secs(2), proxy.get_device_name()).await;
-
-        match api_check {
+        match tokio::time::timeout(Duration::from_secs(2), proxy.get_device_name()).await {
             Ok(Ok(_)) => {}
-            Ok(Err(err)) => {
-                return Err(crate::format::err_json(
-                    &format!("{DAEMON_CONNECT_ERR}\nDetails: {err}"),
-                    json_mode,
-                    2,
-                ));
-            }
-            Err(_) => {
-                return Err(crate::format::err_json(
-                    &format!("{DAEMON_CONNECT_ERR}\nDetails: GetDeviceName timed out"),
-                    json_mode,
-                    2,
-                ));
-            }
+            Ok(Err(err)) => return Err(connect_err(&err)),
+            Err(_) => return Err(connect_err(&"GetDeviceName timed out")),
         }
 
         Ok(Self { _conn: conn, proxy })
@@ -399,12 +406,23 @@ impl CliClient {
         ensure_writable(json_mode)
     }
 
+    /// Guard writability and execute a mutating D-Bus RPC with write timeout and formatted output.
+    pub async fn run_write_rpc(
+        &self,
+        fut: impl Future<Output = zbus::Result<bool>>,
+        json_mode: bool,
+    ) -> Result<(), i32> {
+        self.ensure_writable(json_mode)?;
+        finish_write_rpc(with_write_rpc_timeout(fut).await, json_mode)
+    }
+
+    async fn fetch_json_opt(fut: impl Future<Output = zbus::Result<String>>) -> Option<Value> {
+        let raw = with_rpc_timeout(fut).await.ok()?;
+        serde_json::from_str(&raw).ok()
+    }
+
     pub async fn get_system_info_json(&self) -> Option<Value> {
-        if let Ok(raw) = with_rpc_timeout(self.proxy.get_system_info_json()).await {
-            serde_json::from_str(&raw).ok()
-        } else {
-            None
-        }
+        Self::fetch_json_opt(self.proxy.get_system_info_json()).await
     }
 
     pub async fn get_power_state(&self) -> Option<String> {
@@ -412,74 +430,53 @@ impl CliClient {
     }
 
     pub async fn get_active_profile_json(&self) -> Option<Value> {
-        if let Ok(raw) = with_rpc_timeout(self.proxy.get_active_profile_json()).await {
-            serde_json::from_str(&raw).ok()
-        } else {
-            None
-        }
+        Self::fetch_json_opt(self.proxy.get_active_profile_json()).await
     }
 
     pub async fn get_power_policy_json(&self) -> Option<Value> {
-        if let Ok(raw) = with_rpc_timeout(self.proxy.get_power_policy_json()).await {
-            serde_json::from_str(&raw).ok()
-        } else {
-            None
-        }
+        Self::fetch_json_opt(self.proxy.get_power_policy_json()).await
     }
 
     pub async fn get_settings_json(&self) -> Option<Value> {
-        if let Ok(raw) = with_rpc_timeout(self.proxy.get_settings_json()).await {
-            serde_json::from_str(&raw).ok()
-        } else {
-            None
-        }
+        Self::fetch_json_opt(self.proxy.get_settings_json()).await
     }
 
     fn parse_cpu_metrics(
-        fan_res: Option<HashMap<String, zbus::zvariant::OwnedValue>>,
+        fan_res: Option<HashMap<String, OwnedValue>>,
         freq_res: Option<i32>,
         pow_res: Option<String>,
     ) -> CpuMetrics {
         let mut m = CpuMetrics::default();
 
         if let Some(raw_fan) = fan_res {
-            if !fan_map_entry_is_stale(&raw_fan, "temp") {
-                if let Some(temp) = raw_fan.get("temp").and_then(extract_variant_i32) {
-                    if temp >= 0 {
-                        m.temperature = Some(temp);
-                    }
+            let fresh_i32 = |field: &str| {
+                if fan_map_entry_is_stale(&raw_fan, field) {
+                    None
+                } else {
+                    raw_fan
+                        .get(field)
+                        .and_then(extract_variant_i32)
+                        .filter(|&v| v >= 0)
                 }
+            };
+            m.temperature = fresh_i32("temp");
+            if let Some(spd) = fresh_i32("speed") {
+                m.fan_percent = Some(spd);
+                m.fan_rpm = spd.checked_mul(60);
             }
-            if !fan_map_entry_is_stale(&raw_fan, "speed") {
-                if let Some(spd) = raw_fan.get("speed").and_then(extract_variant_i32) {
-                    if spd >= 0 {
-                        m.fan_percent = Some(spd);
-                        m.fan_rpm = spd.checked_mul(60);
-                    }
-                }
-            }
-            if !fan_map_entry_is_stale(&raw_fan, "realRpm") {
-                if let Some(rpm) = raw_fan.get("realRpm").and_then(extract_variant_i32) {
-                    if rpm >= 0 {
-                        m.fan_rpm = Some(rpm);
-                    }
-                }
+            if let Some(rpm) = fresh_i32("realRpm") {
+                m.fan_rpm = Some(rpm);
             }
         }
 
-        if let Some(freq) = freq_res {
-            if freq > 0 {
-                m.frequency = Some(freq);
-            }
-        }
+        m.frequency = freq_res.filter(|&freq| freq > 0);
 
         if let Some(raw_pow) = pow_res {
             if let Ok(val) = serde_json::from_str::<Value>(&raw_pow) {
-                if let Some(p) = val.get("powerDraw").and_then(|v| v.as_f64()) {
-                    if p >= 0.0 {
-                        m.power = Some(p);
-                    }
-                }
+                m.power = val
+                    .get("powerDraw")
+                    .and_then(Value::as_f64)
+                    .filter(|&p| p >= 0.0);
             }
         }
 
@@ -488,80 +485,48 @@ impl CliClient {
 
     fn parse_gpu_metrics(
         dgpu_res: Option<String>,
-        gpu1_map: Option<HashMap<String, zbus::zvariant::OwnedValue>>,
-        gpu2_map: Option<HashMap<String, zbus::zvariant::OwnedValue>>,
+        gpu1_map: Option<HashMap<String, OwnedValue>>,
+        gpu2_map: Option<HashMap<String, OwnedValue>>,
     ) -> GpuMetrics {
         let mut m = GpuMetrics::default();
 
         if let Some(raw) = dgpu_res {
-            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                if let Some(t) = val.get("temp").and_then(json_number_as_i32) {
-                    if t >= 0 {
-                        m.temperature = Some(t);
-                    }
-                }
-                if let Some(f) = val
-                    .get("coreFrequency")
-                    .or_else(|| val.get("coreFreq"))
-                    .and_then(json_number_as_i32)
-                {
-                    if f >= 0 {
-                        m.frequency = Some(f);
-                    }
-                }
-                if let Some(p) = val.get("powerDraw").and_then(|v| v.as_f64()) {
-                    if p >= 0.0 {
-                        m.power = Some(p);
-                    }
-                }
-            }
+            let (temperature, frequency, power) = parse_gpu_telemetry_json(&raw);
+            m.temperature = temperature;
+            m.frequency = frequency;
+            m.power = power;
         }
 
-        let extract_fresh = |map: &Option<HashMap<String, zbus::zvariant::OwnedValue>>,
-                             key: &str| {
+        let extract_fresh = |map: &Option<HashMap<String, OwnedValue>>, key: &str| {
             map.as_ref().and_then(|m| {
                 if fan_map_entry_is_stale(m, key) {
                     None
                 } else {
-                    m.get(key).and_then(extract_variant_i32)
+                    m.get(key).and_then(extract_variant_i32).filter(|&v| v >= 0)
                 }
             })
         };
 
-        let gpu1_spd = extract_fresh(&gpu1_map, "speed");
-        let gpu2_spd = extract_fresh(&gpu2_map, "speed");
-        let gpu1_rpm = extract_fresh(&gpu1_map, "realRpm");
-        let gpu2_rpm = extract_fresh(&gpu2_map, "realRpm");
+        let combine = |a: Option<i32>, b: Option<i32>| match (a, b) {
+            (Some(x), Some(y)) => checked_avg_i32(x, y),
+            (Some(x), None) => Some(x),
+            (None, Some(y)) => Some(y),
+            (None, None) => None,
+        };
 
-        match (gpu1_spd, gpu2_spd) {
-            (Some(s1), Some(s2)) if s1 >= 0 && s2 >= 0 => {
-                if let Some(avg) = checked_avg_i32(s1, s2) {
-                    m.fan_percent = Some(avg);
-                    m.fan_rpm = avg.checked_mul(60);
-                }
-            }
-            (Some(s1), _) if s1 >= 0 => {
-                m.fan_percent = Some(s1);
-                m.fan_rpm = s1.checked_mul(60);
-            }
-            (_, Some(s2)) if s2 >= 0 => {
-                m.fan_percent = Some(s2);
-                m.fan_rpm = s2.checked_mul(60);
-            }
-            _ => {}
+        if let Some(spd) = combine(
+            extract_fresh(&gpu1_map, "speed"),
+            extract_fresh(&gpu2_map, "speed"),
+        ) {
+            m.fan_percent = Some(spd);
+            m.fan_rpm = spd.checked_mul(60);
         }
 
-        match (gpu1_rpm, gpu2_rpm) {
-            (Some(r1), Some(r2)) if r1 >= 0 && r2 >= 0 => {
-                m.fan_rpm = checked_avg_i32(r1, r2);
-            }
-            (Some(r1), _) if r1 >= 0 => {
-                m.fan_rpm = Some(r1);
-            }
-            (_, Some(r2)) if r2 >= 0 => {
-                m.fan_rpm = Some(r2);
-            }
-            _ => {}
+        if let Some(rpm) = combine(
+            extract_fresh(&gpu1_map, "realRpm"),
+            extract_fresh(&gpu2_map, "realRpm"),
+        ) {
+            m.fan_rpm = Some(rpm);
         }
 
         m
@@ -608,42 +573,27 @@ impl CliClient {
     }
 
     pub async fn get_igpu_metrics(&self) -> IGpuMetrics {
-        let mut m = IGpuMetrics::default();
-        if let Ok(raw) = with_rpc_timeout(self.proxy.get_igpu_info_values_json()).await {
-            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                if let Some(t) = val.get("temp").and_then(json_number_as_i32) {
-                    if t >= 0 {
-                        m.temperature = Some(t);
-                    }
-                }
-                if let Some(f) = val
-                    .get("coreFrequency")
-                    .or_else(|| val.get("coreFreq"))
-                    .and_then(json_number_as_i32)
-                {
-                    if f >= 0 {
-                        m.frequency = Some(f);
-                    }
-                }
-                if let Some(p) = val.get("powerDraw").and_then(|v| v.as_f64()) {
-                    if p >= 0.0 {
-                        m.power = Some(p);
-                    }
-                }
-            }
+        let Ok(raw) = with_rpc_timeout(self.proxy.get_igpu_info_values_json()).await else {
+            return IGpuMetrics::default();
+        };
+        let (temperature, frequency, power) = parse_gpu_telemetry_json(&raw);
+        IGpuMetrics {
+            temperature,
+            frequency,
+            power,
         }
-        m
     }
 
     pub async fn get_hardware_metrics(&self) -> HardwareMetrics {
+        let (brightness, webcam, fn_lock) = tokio::join!(
+            with_rpc_timeout(self.proxy.get_display_brightness()),
+            with_rpc_timeout(self.proxy.get_webcam_sw_status()),
+            with_rpc_timeout(self.proxy.get_fn_lock_status()),
+        );
         HardwareMetrics {
-            display_brightness: with_rpc_timeout(self.proxy.get_display_brightness())
-                .await
-                .ok(),
-            webcam_enabled: with_rpc_timeout(self.proxy.get_webcam_sw_status())
-                .await
-                .ok(),
-            fn_lock: with_rpc_timeout(self.proxy.get_fn_lock_status()).await.ok(),
+            display_brightness: brightness.ok(),
+            webcam_enabled: webcam.ok(),
+            fn_lock: fn_lock.ok(),
         }
     }
 
@@ -651,36 +601,35 @@ impl CliClient {
     pub async fn try_get_water_cooler_metrics(&self) -> zbus::Result<WaterCoolerMetrics> {
         let supported = with_rpc_timeout(self.proxy.get_water_cooler_supported()).await?;
         if !supported {
-            return Ok(WaterCoolerMetrics {
-                supported: false,
-                ..Default::default()
-            });
+            return Ok(WaterCoolerMetrics::default());
         }
-        let connected = with_rpc_timeout(self.proxy.get_water_cooler_connected()).await?;
-        let enabled = with_rpc_timeout(self.proxy.is_water_cooler_enabled())
-            .await
-            .ok();
-        let fan_speed = with_rpc_timeout(self.proxy.get_water_cooler_fan_speed())
-            .await
-            .ok();
-        let pump_level = with_rpc_timeout(self.proxy.get_water_cooler_pump_level())
-            .await
-            .ok();
+
+        let (connected_res, enabled_res) = tokio::join!(
+            with_rpc_timeout(self.proxy.get_water_cooler_connected()),
+            with_rpc_timeout(self.proxy.is_water_cooler_enabled()),
+        );
+        let connected = connected_res?;
+        let enabled = enabled_res.ok();
+
+        let (fan_speed, pump_level) = if connected {
+            let (fan_res, pump_res) = tokio::join!(
+                with_rpc_timeout(self.proxy.get_water_cooler_fan_speed()),
+                with_rpc_timeout(self.proxy.get_water_cooler_pump_level()),
+            );
+            (
+                fan_res.ok().filter(|&v| v >= 0),
+                pump_res.ok().filter(|&v| v >= 0),
+            )
+        } else {
+            (None, None)
+        };
 
         Ok(WaterCoolerMetrics {
             supported,
             connected,
             enabled,
-            fan_speed: if connected {
-                fan_speed.filter(|&v| v >= 0)
-            } else {
-                None
-            },
-            pump_level: if connected {
-                pump_level.filter(|&v| v >= 0)
-            } else {
-                None
-            },
+            fan_speed,
+            pump_level,
         })
     }
 
@@ -691,70 +640,45 @@ impl CliClient {
     }
 
     pub async fn get_charging_metrics(&self) -> ChargingMetrics {
-        let profiles_avail = with_rpc_timeout(self.proxy.get_charging_profiles_available())
+        let has_hw = with_rpc_timeout(self.proxy.get_charging_profiles_available())
             .await
-            .ok();
-        self.get_charging_metrics_with_profiles(profiles_avail.as_deref())
-            .await
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .is_some_and(|val| val.as_array().is_some_and(|a| !a.is_empty()));
+        self.get_charging_metrics_if_available(has_hw).await
     }
 
-    pub async fn get_charging_metrics_with_profiles(
-        &self,
-        profiles_avail: Option<&str>,
-    ) -> ChargingMetrics {
-        let has_hw = if let Some(raw) = profiles_avail {
-            if let Ok(val) = serde_json::from_str::<Value>(raw) {
-                val.as_array().is_some_and(|a| !a.is_empty())
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-
+    pub async fn get_charging_metrics_if_available(&self, has_hw: bool) -> ChargingMetrics {
         if !has_hw {
-            return ChargingMetrics {
-                available: false,
-                ..Default::default()
-            };
+            return ChargingMetrics::default();
         }
 
-        let profile = with_rpc_timeout(self.proxy.get_current_charging_profile())
-            .await
-            .ok()
-            .filter(|s| !s.is_empty());
-        let priority = with_rpc_timeout(self.proxy.get_current_charging_priority())
-            .await
-            .ok()
-            .filter(|s| !s.is_empty());
-        let charge_type = with_rpc_timeout(self.proxy.get_charge_type())
-            .await
+        let (profile_res, priority_res, charge_type_res, end_avail_res) = tokio::join!(
+            with_rpc_timeout(self.proxy.get_current_charging_profile()),
+            with_rpc_timeout(self.proxy.get_current_charging_priority()),
+            with_rpc_timeout(self.proxy.get_charge_type()),
+            with_rpc_timeout(self.proxy.get_charge_end_available_thresholds()),
+        );
+
+        let profile = profile_res.ok().filter(|s| !s.is_empty());
+        let priority = priority_res.ok().filter(|s| !s.is_empty());
+        let charge_type = charge_type_res
             .ok()
             .filter(|s| !s.is_empty() && s != "Unknown" && s != "N/A");
 
-        let end_avail = with_rpc_timeout(self.proxy.get_charge_end_available_thresholds())
-            .await
-            .ok();
-        let has_thresholds = if let Some(ref raw) = end_avail {
-            if let Ok(val) = serde_json::from_str::<Value>(raw) {
-                val.as_array().is_some_and(|a| !a.is_empty())
-            } else {
-                false
-            }
-        } else {
-            false
-        };
+        let has_thresholds = end_avail_res
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .is_some_and(|val| val.as_array().is_some_and(|a| !a.is_empty()));
 
         let (start_threshold, end_threshold) = if has_thresholds {
+            let (start_res, end_res) = tokio::join!(
+                with_rpc_timeout(self.proxy.get_charge_start_threshold()),
+                with_rpc_timeout(self.proxy.get_charge_end_threshold()),
+            );
             (
-                with_rpc_timeout(self.proxy.get_charge_start_threshold())
-                    .await
-                    .ok()
-                    .filter(|&v| v >= 0),
-                with_rpc_timeout(self.proxy.get_charge_end_threshold())
-                    .await
-                    .ok()
-                    .filter(|&v| v >= 0),
+                start_res.ok().filter(|&v| v >= 0),
+                end_res.ok().filter(|&v| v >= 0),
             )
         } else {
             (None, None)
@@ -772,82 +696,33 @@ impl CliClient {
 
     pub async fn load_local_assignments(&self) -> LocalAssignments {
         let mut assignments = LocalAssignments::default();
-        let settings = match self.get_settings_json().await {
-            Some(s) => s,
-            None => return assignments,
+        let Some(settings) = self.get_settings_json().await else {
+            return assignments;
         };
 
         // stateMap: { "power_ac": "uuid", ... }
-        if let Some(map) = settings.get("stateMap").and_then(|v| v.as_object()) {
+        if let Some(map) = settings.get("stateMap").and_then(Value::as_object) {
             for (state, prof_val) in map {
                 if let Some(prof_id) = prof_val.as_str() {
-                    if !prof_id.is_empty() {
-                        let list = assignments
-                            .profile_states
-                            .entry(prof_id.to_string())
-                            .or_default();
-                        if !list.contains(state) {
-                            list.push(state.clone());
-                        }
-                    }
+                    push_unique_state(&mut assignments.profile_states, prof_id, state);
                 }
             }
         }
 
         // profiles: can be EITHER { "power_ac": "profile_id" } OR { "profile_id": { ...UccProfile... } }
-        if let Some(profiles_obj) = settings.get("profiles").and_then(|v| v.as_object()) {
+        if let Some(profiles_obj) = settings.get("profiles").and_then(Value::as_object) {
             for (k, v) in profiles_obj {
                 if let Some(prof_id) = v.as_str() {
-                    if !prof_id.is_empty() {
-                        let list = assignments
-                            .profile_states
-                            .entry(prof_id.to_string())
-                            .or_default();
-                        if !list.contains(k) {
-                            list.push(k.clone());
-                        }
-                    }
+                    push_unique_state(&mut assignments.profile_states, prof_id, k);
                 } else if v.is_object() {
-                    let states = assignments
-                        .profile_states
-                        .get(k)
-                        .cloned()
-                        .unwrap_or_default();
-                    if !states.is_empty() {
-                        if let Some(fan_id) = v
-                            .get("fan")
-                            .and_then(|f| f.get("fanProfile"))
-                            .and_then(|s| s.as_str())
-                        {
-                            if !fan_id.is_empty() {
-                                let flist = assignments
-                                    .fan_states
-                                    .entry(fan_id.to_string())
-                                    .or_default();
-                                for s in &states {
-                                    if !flist.contains(s) {
-                                        flist.push(s.clone());
-                                    }
-                                }
-                            }
-                        }
-                        if let Some(kb_id) = v
-                            .get("selectedKeyboardProfile")
-                            .and_then(|s| s.as_str())
-                            .filter(|s| !s.is_empty())
-                            .or_else(|| {
-                                v.get("keyboard")
-                                    .and_then(|kb| kb.get("keyboardProfileId"))
-                                    .and_then(|s| s.as_str())
-                                    .filter(|s| !s.is_empty())
-                            })
-                        {
-                            let klist = assignments.kb_states.entry(kb_id.to_string()).or_default();
-                            for s in &states {
-                                if !klist.contains(s) {
-                                    klist.push(s.clone());
-                                }
-                            }
+                    if let Some(states) = assignments.profile_states.get(k) {
+                        if !states.is_empty() {
+                            attach_sub_assignments(
+                                &mut assignments.fan_states,
+                                &mut assignments.kb_states,
+                                v,
+                                states,
+                            );
                         }
                     }
                 }
@@ -855,43 +730,16 @@ impl CliClient {
         }
 
         // customProfiles: fan and keyboard profiles linked to assigned main profiles
-        if let Some(custom_profiles) = settings.get("customProfiles").and_then(|v| v.as_array()) {
+        if let Some(custom_profiles) = settings.get("customProfiles").and_then(Value::as_array) {
             for prof in custom_profiles {
-                if let Some(prof_id) = prof.get("id").and_then(|v| v.as_str()) {
-                    if let Some(states) = assignments.profile_states.get(prof_id).cloned() {
-                        // Fan profile
-                        if let Some(fan_id) = prof
-                            .get("fan")
-                            .and_then(|f| f.get("fanProfile"))
-                            .and_then(|v| v.as_str())
-                        {
-                            if !fan_id.is_empty() {
-                                let flist = assignments
-                                    .fan_states
-                                    .entry(fan_id.to_string())
-                                    .or_default();
-                                for s in &states {
-                                    if !flist.contains(s) {
-                                        flist.push(s.clone());
-                                    }
-                                }
-                            }
-                        }
-
-                        // Keyboard profile
-                        if let Some(kb_id) =
-                            prof.get("selectedKeyboardProfile").and_then(|v| v.as_str())
-                        {
-                            if !kb_id.is_empty() {
-                                let klist =
-                                    assignments.kb_states.entry(kb_id.to_string()).or_default();
-                                for s in &states {
-                                    if !klist.contains(s) {
-                                        klist.push(s.clone());
-                                    }
-                                }
-                            }
-                        }
+                if let Some(prof_id) = prof.get("id").and_then(Value::as_str) {
+                    if let Some(states) = assignments.profile_states.get(prof_id) {
+                        attach_sub_assignments(
+                            &mut assignments.fan_states,
+                            &mut assignments.kb_states,
+                            prof,
+                            states,
+                        );
                     }
                 }
             }

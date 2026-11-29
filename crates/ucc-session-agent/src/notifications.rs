@@ -4,6 +4,7 @@
 //! refresh-rate planning, and login1/UPower lid display management.
 
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::future::poll_fn;
 use std::path::Path;
@@ -97,7 +98,10 @@ pub async fn next_optional_status<S: Stream + Unpin>(stream: &mut Option<S>) -> 
     }
 }
 
-pub fn escape_pango_markup(input: &str) -> String {
+pub fn escape_pango_markup(input: &str) -> Cow<'_, str> {
+    if !input.bytes().any(|b| matches!(b, b'&' | b'<' | b'>')) {
+        return Cow::Borrowed(input);
+    }
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
         match ch {
@@ -107,7 +111,7 @@ pub fn escape_pango_markup(input: &str) -> String {
             _ => out.push(ch),
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 pub async fn send_notify(
@@ -216,7 +220,8 @@ async fn run_compositor_command(
         })
     }));
 
-    match tokio::time::timeout(compositor_cmd_timeout(), child.wait()).await {
+    let timeout = compositor_cmd_timeout();
+    match tokio::time::timeout(timeout, child.wait()).await {
         Ok(Ok(status)) => {
             let stdout = if let Some(task) = stdout_task.0.as_mut() {
                 match tokio::time::timeout(std::time::Duration::from_millis(200), task).await {
@@ -245,8 +250,7 @@ async fn run_compositor_command(
             let _ = child.wait().await;
             warn!(
                 "Compositor helper `{prog} {:?}` timed out after {:?} and was killed",
-                args,
-                compositor_cmd_timeout()
+                args, timeout
             );
             Ok(std::process::Output {
                 status: std::process::ExitStatus::from_raw(9),
@@ -289,9 +293,11 @@ pub fn internal_monitors_from_config(cfg: Option<&Value>) -> Vec<String> {
                 continue;
             }
             if let Some(name) = out.get("name").and_then(|v| v.as_str()) {
-                let upper = name.to_ascii_uppercase();
-                if upper.starts_with("EDP") || upper.starts_with("LVDS") || upper.starts_with("DSI")
-                {
+                let has_prefix = |p: &str| {
+                    name.get(..p.len())
+                        .is_some_and(|head| head.eq_ignore_ascii_case(p))
+                };
+                if has_prefix("edp") || has_prefix("lvds") || has_prefix("dsi") {
                     monitors.push(name.to_string());
                 }
             }

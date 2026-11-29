@@ -187,10 +187,9 @@ fn acquire_single_instance_lock() -> io::Result<Option<std::fs::File>> {
 }
 
 async fn connect_uccd() -> Result<(Connection, UccdProxy<'static>), String> {
-    let service_name =
-        std::env::var("UCCD_DBUS_SERVICE").unwrap_or_else(|_| DBUS_SERVICE.to_string());
-    let use_session =
-        std::env::var("UCCD_DBUS_SERVICE").is_ok() || std::env::var("UCCD_DBUS_SESSION").is_ok();
+    let custom_service = std::env::var("UCCD_DBUS_SERVICE").ok();
+    let use_session = custom_service.is_some() || std::env::var_os("UCCD_DBUS_SESSION").is_some();
+    let service_name = custom_service.unwrap_or_else(|| DBUS_SERVICE.to_string());
     let conn = if use_session {
         Connection::session().await
     } else {
@@ -362,15 +361,15 @@ impl SessionState {
         bg_tasks.spawn(async move {
             close_notify(notif.as_ref(), id).await;
 
-            let Ok(Ok(prof_raw)) =
-                tokio::time::timeout(Duration::from_secs(3), proxy.get_active_profile_json()).await
-            else {
+            let (prof_res, policy_res) = tokio::join!(
+                tokio::time::timeout(Duration::from_secs(3), proxy.get_active_profile_json()),
+                tokio::time::timeout(Duration::from_secs(3), proxy.get_power_policy_json()),
+            );
+            let Ok(Ok(prof_raw)) = prof_res else {
                 warn!("Aborting refresh apply: active profile re-query failed or timed out");
                 return;
             };
-            let Ok(Ok(policy_raw)) =
-                tokio::time::timeout(Duration::from_secs(3), proxy.get_power_policy_json()).await
-            else {
+            let Ok(Ok(policy_raw)) = policy_res else {
                 warn!("Aborting refresh apply: power policy re-query failed or timed out");
                 return;
             };
@@ -536,8 +535,13 @@ async fn hydrate_uccd_state(
     lid_handler: &mut LidDisplayHandler,
     state: &mut SessionState,
 ) -> Option<HydrateResult> {
+    let (policy_res, dev_settings_res, prof_res) = tokio::join!(
+        run_rpc_or_shutdown(shutdown_rx, proxy.get_power_policy_json()),
+        run_rpc_or_shutdown(shutdown_rx, proxy.get_power_device_settings_json()),
+        run_rpc_or_shutdown(shutdown_rx, proxy.get_active_profile_json()),
+    );
     let mut result = HydrateResult::default();
-    match run_rpc_or_shutdown(shutdown_rx, proxy.get_power_policy_json()).await {
+    match policy_res {
         None => return None,
         Some(Ok(policy_raw)) => {
             result.any_ok = true;
@@ -553,7 +557,7 @@ async fn hydrate_uccd_state(
         }
         Some(Err(())) => {}
     }
-    match run_rpc_or_shutdown(shutdown_rx, proxy.get_power_device_settings_json()).await {
+    match dev_settings_res {
         None => return None,
         Some(Ok(dev_settings_raw)) => {
             result.any_ok = true;
@@ -561,7 +565,7 @@ async fn hydrate_uccd_state(
         }
         Some(Err(())) => {}
     }
-    match run_rpc_or_shutdown(shutdown_rx, proxy.get_active_profile_json()).await {
+    match prof_res {
         None => return None,
         Some(Ok(prof_raw)) => {
             result.any_ok = true;
@@ -770,63 +774,48 @@ async fn main() {
 
     macro_rules! subscribe_uccd_streams {
         ($conn:expr, $proxy:expr, $on_shutdown:expr) => {{
+            let (p_res, pol_res, dev_res, own_res) = tokio::join!(
+                run_rpc_or_shutdown(&shutdown_rx, $proxy.receive_profile_changed()),
+                run_rpc_or_shutdown(&shutdown_rx, $proxy.receive_power_policy_changed()),
+                run_rpc_or_shutdown(&shutdown_rx, $proxy.receive_power_device_status_changed()),
+                run_rpc_or_shutdown(&shutdown_rx, $proxy.inner().receive_owner_changed()),
+            );
             let mut sub_ok = true;
-            let p_stream =
-                match run_rpc_or_shutdown(&shutdown_rx, $proxy.receive_profile_changed()).await {
-                    None => $on_shutdown,
-                    Some(Ok(s)) => Some(s),
-                    Some(Err(())) => {
-                        warn!("Failed or timed out subscribing to ProfileChanged");
-                        sub_ok = false;
-                        None
-                    }
-                };
-            let pol_stream = if sub_ok {
-                match run_rpc_or_shutdown(&shutdown_rx, $proxy.receive_power_policy_changed()).await
-                {
-                    None => $on_shutdown,
-                    Some(Ok(s)) => Some(s),
-                    Some(Err(())) => {
-                        warn!("Failed or timed out subscribing to PowerPolicyChanged");
-                        sub_ok = false;
-                        None
-                    }
+            let p_stream = match p_res {
+                None => $on_shutdown,
+                Some(Ok(s)) => Some(s),
+                Some(Err(())) => {
+                    warn!("Failed or timed out subscribing to ProfileChanged");
+                    sub_ok = false;
+                    None
                 }
-            } else {
-                None
             };
-            let dev_stream = if sub_ok {
-                match run_rpc_or_shutdown(
-                    &shutdown_rx,
-                    $proxy.receive_power_device_status_changed(),
-                )
-                .await
-                {
-                    None => $on_shutdown,
-                    Some(Ok(s)) => Some(s),
-                    Some(Err(())) => {
-                        warn!("Failed or timed out subscribing to PowerDeviceStatusChanged");
-                        sub_ok = false;
-                        None
-                    }
+            let pol_stream = match pol_res {
+                None => $on_shutdown,
+                Some(Ok(s)) => Some(s),
+                Some(Err(())) => {
+                    warn!("Failed or timed out subscribing to PowerPolicyChanged");
+                    sub_ok = false;
+                    None
                 }
-            } else {
-                None
             };
-            let own_stream = if sub_ok {
-                match run_rpc_or_shutdown(&shutdown_rx, $proxy.inner().receive_owner_changed())
-                    .await
-                {
-                    None => $on_shutdown,
-                    Some(Ok(s)) => Some(s),
-                    Some(Err(())) => {
-                        warn!("Failed or timed out subscribing to uccd owner changes");
-                        sub_ok = false;
-                        None
-                    }
+            let dev_stream = match dev_res {
+                None => $on_shutdown,
+                Some(Ok(s)) => Some(s),
+                Some(Err(())) => {
+                    warn!("Failed or timed out subscribing to PowerDeviceStatusChanged");
+                    sub_ok = false;
+                    None
                 }
-            } else {
-                None
+            };
+            let own_stream = match own_res {
+                None => $on_shutdown,
+                Some(Ok(s)) => Some(s),
+                Some(Err(())) => {
+                    warn!("Failed or timed out subscribing to uccd owner changes");
+                    sub_ok = false;
+                    None
+                }
             };
             let owner_name = if sub_ok {
                 match run_rpc_or_shutdown(&shutdown_rx, zbus::fdo::DBusProxy::new(&$conn)).await {
@@ -1395,41 +1384,45 @@ async fn main() {
                             let Some((_, ref proxy)) = uccd_conn else {
                                 continue;
                             };
-                            let settings = match run_rpc_or_shutdown(&shutdown_rx, proxy.get_lightbar_settings_json()).await {
+                            if lightbar_task
+                                .as_ref()
+                                .is_some_and(|handle| !handle.is_finished())
+                            {
+                                tracing::debug!(
+                                    "Coalescing lightbar notification trigger while previous RPC is in flight"
+                                );
+                                continue;
+                            }
+                            let (settings_res, policy_res) = tokio::join!(
+                                run_rpc_or_shutdown(&shutdown_rx, proxy.get_lightbar_settings_json()),
+                                run_rpc_or_shutdown(&shutdown_rx, proxy.get_power_policy_json()),
+                            );
+                            let settings = match settings_res {
                                 None => break,
                                 Some(Ok(s)) => serde_json::from_str::<Value>(&s).unwrap_or(Value::Null),
                                 Some(Err(())) => Value::Null,
                             };
-                            let policy = match run_rpc_or_shutdown(&shutdown_rx, proxy.get_power_policy_json()).await {
+                            let policy = match policy_res {
                                 None => break,
                                 Some(Ok(s)) => serde_json::from_str::<Value>(&s).unwrap_or(Value::Null),
                                 Some(Err(())) => Value::Null,
                             };
                             if lightbar_notify_enabled(&settings, &policy) {
-                                if lightbar_task
-                                    .as_ref()
-                                    .is_some_and(|handle| !handle.is_finished())
-                                {
-                                    tracing::debug!(
-                                        "Coalescing lightbar notification trigger while previous RPC is in flight"
-                                    );
-                                } else {
-                                    let lightbar_proxy = proxy.clone();
-                                    let lightbar_shutdown = shutdown_rx.clone();
-                                    lightbar_task = Some(tokio::spawn(async move {
-                                        if matches!(
-                                            run_rpc_with_timeout_or_shutdown(
-                                                &lightbar_shutdown,
-                                                write_rpc_timeout_duration(),
-                                                lightbar_proxy.trigger_lightbar_animation(false),
-                                            )
-                                            .await,
-                                            Some(Err(()))
-                                        ) {
-                                            warn!("Failed or timed out triggering lightbar notification animation");
-                                        }
-                                    }));
-                                }
+                                let lightbar_proxy = proxy.clone();
+                                let lightbar_shutdown = shutdown_rx.clone();
+                                lightbar_task = Some(tokio::spawn(async move {
+                                    if matches!(
+                                        run_rpc_with_timeout_or_shutdown(
+                                            &lightbar_shutdown,
+                                            write_rpc_timeout_duration(),
+                                            lightbar_proxy.trigger_lightbar_animation(false),
+                                        )
+                                        .await,
+                                        Some(Err(()))
+                                    ) {
+                                        warn!("Failed or timed out triggering lightbar notification animation");
+                                    }
+                                }));
                             }
                         }
                     }

@@ -38,13 +38,6 @@ namespace ucc
 class ProfileManager : public QObject
 {
   Q_OBJECT
-  Q_PROPERTY( QStringList defaultProfiles READ defaultProfiles NOTIFY defaultProfilesChanged )
-  Q_PROPERTY( QStringList customProfiles READ customProfiles NOTIFY customProfilesChanged )
-  Q_PROPERTY( QStringList allProfiles READ allProfiles NOTIFY allProfilesChanged )
-  Q_PROPERTY( QString activeProfile READ activeProfileName NOTIFY activeProfileChanged )
-  Q_PROPERTY( QString powerState READ powerState NOTIFY powerStateChanged )
-  Q_PROPERTY( int activeProfileIndex READ activeProfileIndex NOTIFY activeProfileIndexChanged )
-  Q_PROPERTY( bool connected READ isConnected NOTIFY connectedChanged )
 
 public:
   explicit ProfileManager( UccdClient *client = nullptr, QObject *parent = nullptr );
@@ -144,12 +137,9 @@ private:
   void updateAllProfiles();
   void updateActiveProfileIndex();
   void loadCustomProfilesFromSettings();
-  void saveCustomProfilesToSettings();
   void loadBuiltinFanProfiles();
   void loadCustomFanProfilesFromSettings();
-  void saveCustomFanProfilesToSettings();
   void loadCustomKeyboardProfilesFromSettings();
-  void saveCustomKeyboardProfilesToSettings();
   void reloadCustomProfilesAsync( std::function< void() > done = {} );
   void reloadCustomFanProfilesAsync( std::function< void() > done = {} );
   void reloadCustomKeyboardProfilesAsync( std::function< void() > done = {} );
@@ -163,8 +153,7 @@ private:
   QStringList m_allProfiles;
   QStringList m_allProfileIds;      ///< parallel to m_allProfiles
 
-  // Fan profile names (for display)
-  QStringList m_builtinFanProfiles;
+  // Sub-profile names (for display)
   QStringList m_customFanProfiles;
   QStringList m_customKeyboardProfiles;
 

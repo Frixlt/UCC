@@ -1,9 +1,8 @@
 //! Power devices command implementation.
 
 use crate::cli::DevicesAction;
-use crate::client::{finish_write_rpc, with_rpc_timeout, with_write_rpc_timeout, CliClient};
-use crate::format::*;
-use crate::outln;
+use crate::client::{run_raw_json_query, CliClient};
+use crate::format::validate_json_payload_mode;
 
 pub async fn run_devices(
     client: &CliClient,
@@ -12,52 +11,35 @@ pub async fn run_devices(
 ) -> Result<(), i32> {
     match action {
         DevicesAction::Get => {
-            let raw = match with_rpc_timeout(client.proxy().get_power_device_settings_json()).await
-            {
-                Ok(s) => s,
-                Err(err) => {
-                    eprintln!("Error: Could not retrieve power device settings: {err}");
-                    return Err(1);
-                }
-            };
-            let val = parse_daemon_json(&raw, "power device settings")?;
-            if json_mode {
-                print_json(&val)?;
-            } else {
-                outln!("{}", raw)?;
-            }
-            Ok(())
-        }
-        DevicesAction::Status => {
-            let raw = match with_rpc_timeout(client.proxy().get_power_device_status_json()).await {
-                Ok(s) => s,
-                Err(err) => {
-                    eprintln!("Error: Could not retrieve power device status: {err}");
-                    return Err(1);
-                }
-            };
-            let val = parse_daemon_json(&raw, "power device status")?;
-            if json_mode {
-                print_json(&val)?;
-            } else {
-                outln!("{}", raw)?;
-            }
-            Ok(())
-        }
-        DevicesAction::Scan => {
-            client.ensure_writable(json_mode)?;
-            finish_write_rpc(
-                with_write_rpc_timeout(client.proxy().scan_power_devices()).await,
+            run_raw_json_query(
+                client.proxy().get_power_device_settings_json(),
+                "power device settings",
                 json_mode,
             )
+            .await
+        }
+        DevicesAction::Status => {
+            run_raw_json_query(
+                client.proxy().get_power_device_status_json(),
+                "power device status",
+                json_mode,
+            )
+            .await
+        }
+        DevicesAction::Scan => {
+            client
+                .run_write_rpc(client.proxy().scan_power_devices(), json_mode)
+                .await
         }
         DevicesAction::Set { json } => {
             client.ensure_writable(json_mode)?;
             validate_json_payload_mode(json, json_mode)?;
-            finish_write_rpc(
-                with_write_rpc_timeout(client.proxy().set_power_device_settings_json(json)).await,
-                json_mode,
-            )
+            client
+                .run_write_rpc(
+                    client.proxy().set_power_device_settings_json(json),
+                    json_mode,
+                )
+                .await
         }
     }
 }

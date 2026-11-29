@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include "MainWindow.hpp"
 #include "PreviewMode.hpp"
@@ -40,7 +41,7 @@ int main( int argc, char *argv[] )
   for ( int i = 1; i < argc; ++i )
   {
 
-    if ( std::string( argv[i] ) == "--display" && i + 1 < argc )
+    if ( std::strcmp( argv[i], "--display" ) == 0 && i + 1 < argc )
     {
       errno = 0;
       char *end = nullptr;

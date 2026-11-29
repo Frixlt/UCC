@@ -1,4 +1,3 @@
-#include "PreviewMode.hpp"
 /*
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -15,87 +14,96 @@
  */
 
 #include "UccdClient.hpp"
-#include <QDBusMessage>
-#include <QDBusError>
-#include <QDBusPendingCallWatcher>
-#include <QDBusPendingReply>
+#include "AsyncRead.hpp"
+#include "DbusConstants.hpp"
+#include "PreviewMode.hpp"
+
 #include <QDBusArgument>
 #include <QDBusConnectionInterface>
 #include <QDBusError>
+#include <QDBusMessage>
 #include <QDBusPendingCall>
+#include <QDBusPendingCallWatcher>
 #include <QDBusPendingReply>
 #include <QDebug>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QJsonArray>
-#include <QDateTime>
-#include <QThread>
-#include <QFile>
 #include <QPointer>
 #include <QVariantMap>
-#include "AsyncRead.hpp"
+
+#include <algorithm>
+#include <array>
 
 namespace ucc
 {
 
 static int methodTimeoutMs( const QString &method )
 {
+  // Fast path for read-only getters/queries (the vast majority of calls).
+  if ( method.startsWith( QLatin1String( "Get" ) ) ||
+       method.startsWith( QLatin1String( "Is" ) ) )
+    return 1500;
+
   // Polkit-gated Control and ManageHardware setters can wait up to 30 s for an
   // interactive authentication dialog; give them a 35 s D-Bus timeout so they
-  // do not time out prematurely.
-  if ( method == QLatin1String( "ApplyProfile" ) ||
-       method == QLatin1String( "SaveCustomProfile" ) ||
-       method == QLatin1String( "DeleteCustomProfile" ) ||
-       method == QLatin1String( "SaveCustomFanProfile" ) ||
-       method == QLatin1String( "DeleteCustomFanProfile" ) ||
-       method == QLatin1String( "SaveCustomKeyboardProfile" ) ||
-       method == QLatin1String( "DeleteCustomKeyboardProfile" ) ||
-       method == QLatin1String( "RevertFanProfiles" ) ||
-       method == QLatin1String( "SetBatchStateMap" ) ||
-       method == QLatin1String( "SetStateMap" ) ||
-       method == QLatin1String( "SetActiveProfile" ) ||
-       method == QLatin1String( "SetTempProfile" ) ||
-       method == QLatin1String( "ApplyFanProfiles" ) ||
-       method == QLatin1String( "SetFanProfile" ) ||
-       method == QLatin1String( "SetFanProfileCPU" ) ||
-       method == QLatin1String( "SetFanProfileDGPU" ) ||
-       method == QLatin1String( "SetKeyboardBacklightStatesJSON" ) ||
-       method == QLatin1String( "SetLightbarSettingsJSON" ) ||
-       method == QLatin1String( "TriggerLightbarAnimation" ) ||
-       method == QLatin1String( "SetPowerDeviceSettingsJSON" ) ||
-       method == QLatin1String( "ScanPowerDevices" ) ||
-       method == QLatin1String( "SetMuxBootMode" ) ||
-       method == QLatin1String( "SetManualPowerMode" ) ||
-       method == QLatin1String( "RegisterPowerRequest" ) ||
-       method == QLatin1String( "UnregisterPowerRequest" ) ||
-       method == QLatin1String( "SetChargingProfile" ) ||
-       method == QLatin1String( "SetChargingPriority" ) ||
-       method == QLatin1String( "SetChargeStartThreshold" ) ||
-       method == QLatin1String( "SetChargeEndThreshold" ) ||
-       method == QLatin1String( "SetChargeType" ) ||
-       method == QLatin1String( "SetNVIDIAPowerOffset" ) ||
-       method == QLatin1String( "SetWaterCoolerPumpVoltage" ) ||
-       method == QLatin1String( "SetWaterCoolerAutoControl" ) ||
-       method == QLatin1String( "SetWaterCoolerFanSpeed" ) ||
-       method == QLatin1String( "SetWaterCoolerLEDColor" ) ||
-       method == QLatin1String( "TurnOffWaterCoolerLED" ) ||
-       method == QLatin1String( "EnableWaterCooler" ) ||
-       method == QLatin1String( "SetDisplayRefreshRate" ) ||
-       method == QLatin1String( "SetWebcam" ) ||
-       method == QLatin1String( "SetFnLockStatus" ) ||
-       method == QLatin1String( "SetModeButtonAction" ) ||
-       method == QLatin1String( "SetHotkeyAction" ) ||
-       method == QLatin1String( "SetMonitorHistoryHorizon" ) ||
-       method == QLatin1String( "SetDisplayBrightness" ) ||
-       method == QLatin1String( "SetDGpuD0Metrics" ) ||
-       method == QLatin1String( "SetSensorDataCollectionStatus" ) ||
-       method == QLatin1String( "TurnOffWaterCoolerFan" ) ||
-       method == QLatin1String( "TurnOffWaterCoolerPump" ) ||
-       method == QLatin1String( "ConsumeModeReapplyPending" ) ||
-       method == QLatin1String( "AddCustomProfile" ) ||
-       method == QLatin1String( "UpdateCustomProfile" ) ||
-       method == QLatin1String( "ExecuteActionJSON" ) )
+  // do not time out prematurely. Kept sorted for O(log N) binary_search.
+  static constexpr std::array< QLatin1String, 51 > kPolkitMethods = {
+    QLatin1String( "AddCustomProfile" ),
+    QLatin1String( "ApplyFanProfiles" ),
+    QLatin1String( "ApplyProfile" ),
+    QLatin1String( "ConsumeModeReapplyPending" ),
+    QLatin1String( "DeleteCustomFanProfile" ),
+    QLatin1String( "DeleteCustomKeyboardProfile" ),
+    QLatin1String( "DeleteCustomProfile" ),
+    QLatin1String( "EnableWaterCooler" ),
+    QLatin1String( "RegisterPowerRequest" ),
+    QLatin1String( "RevertFanProfiles" ),
+    QLatin1String( "SaveCustomFanProfile" ),
+    QLatin1String( "SaveCustomKeyboardProfile" ),
+    QLatin1String( "SaveCustomProfile" ),
+    QLatin1String( "ScanPowerDevices" ),
+    QLatin1String( "SetActiveProfile" ),
+    QLatin1String( "SetBatchStateMap" ),
+    QLatin1String( "SetChargeEndThreshold" ),
+    QLatin1String( "SetChargeStartThreshold" ),
+    QLatin1String( "SetChargeType" ),
+    QLatin1String( "SetChargingPriority" ),
+    QLatin1String( "SetChargingProfile" ),
+    QLatin1String( "SetDGpuD0Metrics" ),
+    QLatin1String( "SetDisplayBrightness" ),
+    QLatin1String( "SetDisplayRefreshRate" ),
+    QLatin1String( "SetFanProfile" ),
+    QLatin1String( "SetFanProfileCPU" ),
+    QLatin1String( "SetFanProfileDGPU" ),
+    QLatin1String( "SetFnLockStatus" ),
+    QLatin1String( "SetHotkeyAction" ),
+    QLatin1String( "SetKeyboardBacklightStatesJSON" ),
+    QLatin1String( "SetLightbarSettingsJSON" ),
+    QLatin1String( "SetManualPowerMode" ),
+    QLatin1String( "SetModeButtonAction" ),
+    QLatin1String( "SetMonitorHistoryHorizon" ),
+    QLatin1String( "SetMuxBootMode" ),
+    QLatin1String( "SetNVIDIAPowerOffset" ),
+    QLatin1String( "SetPowerDeviceSettingsJSON" ),
+    QLatin1String( "SetSensorDataCollectionStatus" ),
+    QLatin1String( "SetStateMap" ),
+    QLatin1String( "SetTempProfile" ),
+    QLatin1String( "SetWaterCoolerAutoControl" ),
+    QLatin1String( "SetWaterCoolerFanSpeed" ),
+    QLatin1String( "SetWaterCoolerLEDColor" ),
+    QLatin1String( "SetWaterCoolerPumpVoltage" ),
+    QLatin1String( "SetWebcam" ),
+    QLatin1String( "TriggerLightbarAnimation" ),
+    QLatin1String( "TurnOffWaterCoolerFan" ),
+    QLatin1String( "TurnOffWaterCoolerLED" ),
+    QLatin1String( "TurnOffWaterCoolerPump" ),
+    QLatin1String( "UnregisterPowerRequest" ),
+    QLatin1String( "UpdateCustomProfile" )
+  };
+  if ( std::binary_search( kPolkitMethods.begin(), kPolkitMethods.end(), method ) )
     return 35000;
+
   if ( method.startsWith( QLatin1String( "Set" ) ) ||
        method.startsWith( QLatin1String( "Enable" ) ) ||
        method.startsWith( QLatin1String( "Turn" ) ) ||
@@ -114,11 +122,20 @@ void UccdClient::requestMonitoringSnapshot(bool includeControls, std::function<v
     if (ready) ready({});
     return;
   }
-  QStringList methods = {"GetFanDataCPU", "GetFanDataGPU1", "GetFanDataGPU2",
-    "GetCpuFrequencyMHz", "GetCpuPowerValuesJSON", "GetDGpuInfoValuesJSON",
-    "GetIGpuInfoValuesJSON", "GetWaterCoolerFanSpeed", "GetWaterCoolerPumpLevel", "GetDisplayBrightness"};
+  QStringList methods;
+  methods.reserve(includeControls ? 12 : 10);
+  methods << QStringLiteral("GetFanDataCPU")
+          << QStringLiteral("GetFanDataGPU1")
+          << QStringLiteral("GetFanDataGPU2")
+          << QStringLiteral("GetCpuFrequencyMHz")
+          << QStringLiteral("GetCpuPowerValuesJSON")
+          << QStringLiteral("GetDGpuInfoValuesJSON")
+          << QStringLiteral("GetIGpuInfoValuesJSON")
+          << QStringLiteral("GetWaterCoolerFanSpeed")
+          << QStringLiteral("GetWaterCoolerPumpLevel")
+          << QStringLiteral("GetDisplayBrightness");
   if (includeControls)
-    methods << "GetWebcamSWStatus" << "GetFnLockStatus";
+    methods << QStringLiteral("GetWebcamSWStatus") << QStringLiteral("GetFnLockStatus");
   readUccdBatch(context ? context : this, methods, std::move(ready));
 }
 
@@ -126,38 +143,63 @@ namespace {
 template <typename Fn>
 void connectWatcherOnce(QDBusPendingCallWatcher *watcher, QObject *owner, Fn &&fn)
 {
-  auto handled = std::make_shared<bool>(false);
-  auto invoke = [handled, fn = std::forward<Fn>(fn)](QDBusPendingCallWatcher *w) mutable {
-    if (*handled) return;
-    *handled = true;
-    fn(w);
-  };
-  QObject::connect(watcher, &QDBusPendingCallWatcher::finished, owner, invoke);
   if (watcher->isFinished()) {
     QPointer<QDBusPendingCallWatcher> wGuard(watcher);
-    QMetaObject::invokeMethod(owner, [wGuard, invoke]() mutable {
-      if (wGuard) invoke(wGuard.data());
+    QMetaObject::invokeMethod(owner, [wGuard, fn = std::forward<Fn>(fn)]() mutable {
+      if (wGuard) fn(wGuard.data());
     }, Qt::QueuedConnection);
+  } else {
+    QObject::connect(watcher, &QDBusPendingCallWatcher::finished, owner, std::forward<Fn>(fn),
+                     Qt::SingleShotConnection);
   }
+}
+
+QString serializeStateMapJson( const std::map< std::string, std::string > &entries )
+{
+  QJsonObject obj;
+  for ( const auto &[state, profileId] : entries )
+    obj.insert( QString::fromStdString( state ), QString::fromStdString( profileId ) );
+  return QString::fromUtf8( QJsonDocument( obj ).toJson( QJsonDocument::Compact ) );
+}
+
+std::optional< std::vector< std::string > > parseJsonStringArray( const std::optional< QString > &jsonStr )
+{
+  if ( !jsonStr )
+    return std::nullopt;
+
+  const QJsonDocument doc = QJsonDocument::fromJson( jsonStr->toUtf8() );
+  if ( !doc.isArray() )
+    return std::nullopt;
+
+  const QJsonArray array = doc.array();
+  std::vector< std::string > items;
+  items.reserve( static_cast< std::size_t >( array.size() ) );
+  for ( const QJsonValue &value : array )
+  {
+    if ( value.isString() )
+      items.push_back( value.toString().toStdString() );
+  }
+  return items;
 }
 } // namespace
 
 void UccdClient::setDisplayBrightnessAsync(int brightness, std::function<void(bool)> ready, QObject *context)
 {
-  if (!mayDispatchUccdMethod("SetDisplayBrightness") || !isConnected()) {
+  const QString method = QStringLiteral("SetDisplayBrightness");
+  if (!mayDispatchUccdMethod(method) || !isConnected()) {
     if (ready) ready(false);
     return;
   }
   QObject *owner = context ? context : this;
-  QDBusMessage msg = QDBusMessage::createMethodCall(DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE, QStringLiteral("SetDisplayBrightness"));
+  QDBusMessage msg = QDBusMessage::createMethodCall(kDbusServiceLatin1, kDbusPathLatin1, kDbusInterfaceLatin1, method);
   msg.setArguments({ brightness });
   msg.setAutoStartService(false);
   auto *watcher = new QDBusPendingCallWatcher(
-    QDBusConnection::systemBus().asyncCall(msg, methodTimeoutMs(QStringLiteral("SetDisplayBrightness"))), owner);
+    QDBusConnection::systemBus().asyncCall(msg, methodTimeoutMs(method)), owner);
   QPointer<QObject> guard(owner);
-  connectWatcherOnce(watcher, owner, [watcher, guard, ready = std::move(ready)](QDBusPendingCallWatcher *finished) {
+  connectWatcherOnce(watcher, owner, [guard, ready = std::move(ready)](QDBusPendingCallWatcher *finished) {
     const QDBusPendingReply<bool> reply = *finished;
-    if (finished == watcher) watcher->deleteLater();
+    finished->deleteLater();
     if (!guard || !ready) return;
     ready(!reply.isError() && reply.value());
   });
@@ -170,7 +212,7 @@ UccdClient::UccdClient( QObject *parent )
   // isServiceRegistered() in connectToDaemon(), eliminating the startup TOCTOU
   // window where a registration event could be missed.
   m_serviceWatcher = new QDBusServiceWatcher(
-    QLatin1String( DBUS_SERVICE ),
+    kDbusServiceLatin1,
     QDBusConnection::systemBus(),
     QDBusServiceWatcher::WatchForOwnerChange,
     this );
@@ -196,31 +238,31 @@ void UccdClient::subscribeDbusSignals()
   // daemon restarts; track per-signal state to avoid duplicate connects on retry.
   auto bus = QDBusConnection::systemBus();
   if ( !m_dbusSignalsSubscribed[0] )
-    m_dbusSignalsSubscribed[0] = bus.connect( DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE,
+    m_dbusSignalsSubscribed[0] = bus.connect( kDbusServiceLatin1, kDbusPathLatin1, kDbusInterfaceLatin1,
                                               "LightbarSettingsChanged", this,
                                               SIGNAL( lightbarSettingsChanged( QString ) ) );
   if ( !m_dbusSignalsSubscribed[1] )
-    m_dbusSignalsSubscribed[1] = bus.connect( DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE,
+    m_dbusSignalsSubscribed[1] = bus.connect( kDbusServiceLatin1, kDbusPathLatin1, kDbusInterfaceLatin1,
                                               "PowerDeviceStatusChanged", this,
                                               SIGNAL( powerDeviceStatusChanged( QString ) ) );
   if ( !m_dbusSignalsSubscribed[2] )
-    m_dbusSignalsSubscribed[2] = bus.connect( DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE,
+    m_dbusSignalsSubscribed[2] = bus.connect( kDbusServiceLatin1, kDbusPathLatin1, kDbusInterfaceLatin1,
                                               "PowerPolicyChanged", this,
                                               SIGNAL( powerPolicyChanged( QString ) ) );
   if ( !m_dbusSignalsSubscribed[3] )
-    m_dbusSignalsSubscribed[3] = bus.connect( DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE,
+    m_dbusSignalsSubscribed[3] = bus.connect( kDbusServiceLatin1, kDbusPathLatin1, kDbusInterfaceLatin1,
                                               "ProfileChanged", this,
                                               SLOT( onProfileChangedSignal( QString, QString, QString ) ) );
   if ( !m_dbusSignalsSubscribed[4] )
-    m_dbusSignalsSubscribed[4] = bus.connect( DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE,
+    m_dbusSignalsSubscribed[4] = bus.connect( kDbusServiceLatin1, kDbusPathLatin1, kDbusInterfaceLatin1,
                                               "PowerStateChanged", this,
                                               SLOT( onPowerStateChangedSignal( QString ) ) );
   if ( !m_dbusSignalsSubscribed[5] )
-    m_dbusSignalsSubscribed[5] = bus.connect( DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE,
+    m_dbusSignalsSubscribed[5] = bus.connect( kDbusServiceLatin1, kDbusPathLatin1, kDbusInterfaceLatin1,
                                               "ModeReapplyPendingChanged", this,
                                               SIGNAL( modeReapplyPendingChanged( bool ) ) );
   if ( !m_dbusSignalsSubscribed[6] )
-    m_dbusSignalsSubscribed[6] = bus.connect( DBUS_SERVICE, DBUS_PATH, DBUS_INTERFACE,
+    m_dbusSignalsSubscribed[6] = bus.connect( kDbusServiceLatin1, kDbusPathLatin1, kDbusInterfaceLatin1,
                                               "WaterCoolerStatusChanged", this,
                                               SIGNAL( waterCoolerStatusChanged( QString ) ) );
 }
@@ -234,7 +276,7 @@ void UccdClient::connectToDaemon()
   // file the bus would auto-start uccd during the introspection call that
   // QDBusInterface performs in its constructor.
   if ( auto *busIface = QDBusConnection::systemBus().interface();
-       !busIface || !busIface->isServiceRegistered( QLatin1String( DBUS_SERVICE ) ) )
+       !busIface || !busIface->isServiceRegistered( kDbusServiceLatin1 ) )
   {
     m_connected = false;
     m_interface.reset();  // no interface while disconnected
@@ -244,7 +286,7 @@ void UccdClient::connectToDaemon()
 
   // The service is running - safe to introspect without triggering activation.
   // Do NOT pass a parent to QDBusInterface - unique_ptr owns its lifetime.
-  QString destination = QLatin1String(DBUS_SERVICE);
+  QString destination = kDbusServiceLatin1;
   if (readOnlyPreview) {
     destination = QDBusConnection::systemBus().interface()->serviceOwner(destination).value();
     if (destination.isEmpty()) { m_connected = false; m_interface.reset(); return; }
@@ -252,8 +294,8 @@ void UccdClient::connectToDaemon()
   // A unique owner cannot activate a replacement daemon during a preview read.
   m_interface = std::make_unique< QDBusInterface >(
     destination,
-    DBUS_PATH,
-    DBUS_INTERFACE,
+    kDbusPathLatin1,
+    kDbusInterfaceLatin1,
     QDBusConnection::systemBus() );
 
   m_connected = m_interface->isValid();
@@ -325,33 +367,10 @@ void UccdClient::onPowerStateChangedSignal( const QString &state )
 }
 
 // Template implementations
-template< typename T >
-std::optional< T > UccdClient::callMethod( const QString &method ) const
-{
-  if ( !mayDispatchUccdMethod(method) || !isConnected() )
-  {
-    return std::nullopt;
-  }
-
-  const int prevTimeout = m_interface->timeout();
-  m_interface->setTimeout( methodTimeoutMs( method ) );
-  QDBusReply< T > reply = m_interface->call( method );
-  m_interface->setTimeout( prevTimeout );
-  if ( reply.isValid() )
-  {
-    return reply.value();
-  }
-  else
-  {
-    qWarning() << "DBus call failed:" << method << "-" << reply.error().message();
-    return std::nullopt;
-  }
-}
-
 template< typename T, typename... Args >
 std::optional< T > UccdClient::callMethod( const QString &method, const Args &...args ) const
 {
-  if ( !mayDispatchUccdMethod(method) || !isConnected() )
+  if ( !mayDispatchUccdMethod( method ) || !isConnected() )
   {
     return std::nullopt;
   }
@@ -364,30 +383,8 @@ std::optional< T > UccdClient::callMethod( const QString &method, const Args &..
   {
     return reply.value();
   }
-  else
-  {
-    qWarning() << "DBus call failed:" << method << "-" << reply.error().message();
-    return std::nullopt;
-  }
-}
-
-bool UccdClient::callVoidMethod( const QString &method ) const
-{
-  if ( !mayDispatchUccdMethod(method) || !isConnected() )
-  {
-    return false;
-  }
-
-  const int prevTimeout = m_interface->timeout();
-  m_interface->setTimeout( methodTimeoutMs( method ) );
-  QDBusMessage reply = m_interface->call( method );
-  m_interface->setTimeout( prevTimeout );
-  if ( reply.type() != QDBusMessage::ReplyMessage )
-  {
-    qWarning() << "DBus call failed:" << method << "-" << reply.errorMessage();
-    return false;
-  }
-  return true;
+  qWarning() << "DBus call failed:" << method << "-" << reply.error().message();
+  return std::nullopt;
 }
 
 template< typename... Args >
@@ -613,67 +610,13 @@ bool UccdClient::setStateMap( const std::string &state, const std::string &profi
 
 bool UccdClient::setBatchStateMap( const std::map< std::string, std::string > &entries )
 {
-  QJsonObject obj;
-  for ( const auto &[state, profileId] : entries )
-    obj[QString::fromStdString( state )] = QString::fromStdString( profileId );
-  QString json = QJsonDocument( obj ).toJson( QJsonDocument::Compact );
-  return callMethod< bool >( "SetBatchStateMap", json ).value_or( false );
+  return callMethod< bool >( QStringLiteral( "SetBatchStateMap" ), serializeStateMapJson( entries ) ).value_or( false );
 }
 
 bool UccdClient::setActiveProfile( const std::string &profileId )
 {
   const QString id = QString::fromStdString( profileId );
-  return callMethod< bool >( "SetActiveProfile", id ).value_or( false );
-}
-
-static QDBusPendingCallWatcher *dispatchAsyncBoolProfileCall(
-  QDBusInterface *iface,
-  bool connected,
-  const QString &method,
-  const QString &payload,
-  QObject *context,
-  QObject *defaultOwner,
-  std::function< void( bool, const QString & ) > callback,
-  const QString &rejectMessage )
-{
-  if ( !connected || !iface )
-  {
-    if ( callback )
-      callback( false, QStringLiteral( "UCC daemon is unavailable" ) );
-    return nullptr;
-  }
-
-  auto message = QDBusMessage::createMethodCall(
-    iface->service(),
-    QLatin1String( "/com/uniwill/uccd" ),
-    QLatin1String( "com.uniwill.uccd" ),
-    method );
-  message.setArguments( { payload } );
-  message.setAutoStartService( false );
-  QDBusPendingCall pending = QDBusConnection::systemBus().asyncCall( message, methodTimeoutMs( method ) );
-  QObject *owner = context ? context : defaultOwner;
-  auto *watcher = new QDBusPendingCallWatcher( pending, owner );
-  QPointer< QObject > guard( owner );
-  connectWatcherOnce(
-    watcher,
-    owner,
-    [watcher, guard, cb = std::move( callback ), rejectMessage]( QDBusPendingCallWatcher *finished ) {
-      QDBusPendingReply< bool > reply = *finished;
-      if ( finished == watcher )
-        watcher->deleteLater();
-      if ( !guard || !cb )
-        return;
-      if ( reply.isValid() )
-      {
-        const bool ok = reply.value();
-        cb( ok, ok ? QString() : rejectMessage );
-      }
-      else
-      {
-        cb( false, reply.error().message() );
-      }
-    } );
-  return watcher;
+  return callMethod< bool >( QStringLiteral( "SetActiveProfile" ), id ).value_or( false );
 }
 
 QDBusPendingCallWatcher *UccdClient::setActiveProfileAsync(
@@ -681,30 +624,18 @@ QDBusPendingCallWatcher *UccdClient::setActiveProfileAsync(
   QObject *context,
   std::function< void( bool, const QString & ) > callback )
 {
-  if ( !mayDispatchUccdMethod( QStringLiteral( "SetActiveProfile" ) ) )
-  {
-    if ( callback )
-      callback( false, QStringLiteral( "Blocked in read-only preview mode" ) );
-    return nullptr;
-  }
-  if ( !isConnected() )
-  {
-    connectToDaemon();
-  }
-  return dispatchAsyncBoolProfileCall(
-    m_interface.get(),
-    isConnected(),
+  return callBoolAsyncImpl(
     QStringLiteral( "SetActiveProfile" ),
-    QString::fromStdString( profileId ),
+    { QString::fromStdString( profileId ) },
     context,
-    this,
     std::move( callback ),
+    false,
     QStringLiteral( "Daemon rejected profile switch" ) );
 }
 
 bool UccdClient::applyProfile( const std::string &profileJSON )
 {
-  return callMethod< bool >( "ApplyProfile", QString::fromStdString( profileJSON ) ).value_or( false );
+  return callMethod< bool >( QStringLiteral( "ApplyProfile" ), QString::fromStdString( profileJSON ) ).value_or( false );
 }
 
 QDBusPendingCallWatcher *UccdClient::applyProfileAsync(
@@ -712,24 +643,12 @@ QDBusPendingCallWatcher *UccdClient::applyProfileAsync(
   QObject *context,
   std::function< void( bool, const QString & ) > callback )
 {
-  if ( !mayDispatchUccdMethod( QStringLiteral( "ApplyProfile" ) ) )
-  {
-    if ( callback )
-      callback( false, QStringLiteral( "Blocked in read-only preview mode" ) );
-    return nullptr;
-  }
-  if ( !isConnected() )
-  {
-    connectToDaemon();
-  }
-  return dispatchAsyncBoolProfileCall(
-    m_interface.get(),
-    isConnected(),
+  return callBoolAsyncImpl(
     QStringLiteral( "ApplyProfile" ),
-    QString::fromStdString( profileJSON ),
+    { QString::fromStdString( profileJSON ) },
     context,
-    this,
     std::move( callback ),
+    false,
     QStringLiteral( "Daemon rejected profile apply" ) );
 }
 
@@ -739,6 +658,17 @@ QDBusPendingCallWatcher *UccdClient::callBoolAsync(
   QObject *context,
   std::function< void( bool, const QString & ) > callback,
   bool allowEmptyReply )
+{
+  return callBoolAsyncImpl( method, args, context, std::move( callback ), allowEmptyReply, QString() );
+}
+
+QDBusPendingCallWatcher *UccdClient::callBoolAsyncImpl(
+  const QString &method,
+  const QVariantList &args,
+  QObject *context,
+  std::function< void( bool, const QString & ) > callback,
+  bool allowEmptyReply,
+  const QString &rejectMessage )
 {
   if ( !mayDispatchUccdMethod( method ) )
   {
@@ -759,10 +689,11 @@ QDBusPendingCallWatcher *UccdClient::callBoolAsync(
 
   auto message = QDBusMessage::createMethodCall(
     m_interface->service(),
-    QLatin1String( DBUS_PATH ),
-    QLatin1String( DBUS_INTERFACE ),
+    kDbusPathLatin1,
+    kDbusInterfaceLatin1,
     method );
-  message.setArguments( args );
+  if ( !args.isEmpty() )
+    message.setArguments( args );
   message.setAutoStartService( false );
 
   QDBusPendingCall pending = QDBusConnection::systemBus().asyncCall( message, methodTimeoutMs( method ) );
@@ -772,10 +703,9 @@ QDBusPendingCallWatcher *UccdClient::callBoolAsync(
   connectWatcherOnce(
     watcher,
     owner,
-    [watcher, guard, cb = std::move( callback ), method, allowEmptyReply]( QDBusPendingCallWatcher *finished ) {
+    [guard, cb = std::move( callback ), method, allowEmptyReply, rejectMessage]( QDBusPendingCallWatcher *finished ) {
       const QDBusMessage reply = finished->reply();
-      if ( finished == watcher )
-        watcher->deleteLater();
+      finished->deleteLater();
       if ( !guard || !cb )
         return;
       if ( finished->isError() || reply.type() != QDBusMessage::ReplyMessage )
@@ -784,7 +714,8 @@ QDBusPendingCallWatcher *UccdClient::callBoolAsync(
         cb( false, errMsg );
         return;
       }
-      if ( reply.arguments().isEmpty() )
+      const QVariantList replyArgs = reply.arguments();
+      if ( replyArgs.isEmpty() )
       {
         if ( allowEmptyReply )
           cb( true, QString() );
@@ -792,14 +723,14 @@ QDBusPendingCallWatcher *UccdClient::callBoolAsync(
           cb( false, QStringLiteral( "Empty reply for %1" ).arg( method ) );
         return;
       }
-      const QVariant front = reply.arguments().front();
+      const QVariant &front = replyArgs.front();
       if ( front.metaType().id() != QMetaType::Bool )
       {
         cb( false, QStringLiteral( "Unexpected non-boolean reply for %1" ).arg( method ) );
         return;
       }
       const bool ok = front.toBool();
-      cb( ok, ok ? QString() : QStringLiteral( "Daemon rejected %1" ).arg( method ) );
+      cb( ok, ok ? QString() : ( rejectMessage.isEmpty() ? QStringLiteral( "Daemon rejected %1" ).arg( method ) : rejectMessage ) );
     } );
   return watcher;
 }
@@ -829,8 +760,8 @@ QDBusPendingCallWatcher *UccdClient::callStringAsync(
 
   auto message = QDBusMessage::createMethodCall(
     m_interface->service(),
-    QLatin1String( DBUS_PATH ),
-    QLatin1String( DBUS_INTERFACE ),
+    kDbusPathLatin1,
+    kDbusInterfaceLatin1,
     method );
   if ( !args.isEmpty() )
     message.setArguments( args );
@@ -843,10 +774,9 @@ QDBusPendingCallWatcher *UccdClient::callStringAsync(
   connectWatcherOnce(
     watcher,
     owner,
-    [watcher, guard, cb = std::move( callback ), method]( QDBusPendingCallWatcher *finished ) {
+    [guard, cb = std::move( callback ), method]( QDBusPendingCallWatcher *finished ) {
       const QDBusMessage reply = finished->reply();
-      if ( finished == watcher )
-        watcher->deleteLater();
+      finished->deleteLater();
       if ( !guard || !cb )
         return;
       if ( finished->isError() || reply.type() != QDBusMessage::ReplyMessage )
@@ -855,12 +785,13 @@ QDBusPendingCallWatcher *UccdClient::callStringAsync(
         cb( std::nullopt, errMsg );
         return;
       }
-      if ( reply.arguments().isEmpty() )
+      const QVariantList replyArgs = reply.arguments();
+      if ( replyArgs.isEmpty() )
       {
         cb( std::nullopt, QStringLiteral( "Empty reply for %1" ).arg( method ) );
         return;
       }
-      const QVariant front = reply.arguments().front();
+      const QVariant &front = replyArgs.front();
       if ( front.metaType().id() != QMetaType::QString )
       {
         cb( std::nullopt, QStringLiteral( "Unexpected non-string reply for %1" ).arg( method ) );
@@ -959,13 +890,9 @@ QDBusPendingCallWatcher *UccdClient::setBatchStateMapAsync(
   QObject *context,
   std::function< void( bool, const QString & ) > callback )
 {
-  QJsonObject obj;
-  for ( const auto &[state, profileId] : entries )
-    obj[QString::fromStdString( state )] = QString::fromStdString( profileId );
-  const QString json = QJsonDocument( obj ).toJson( QJsonDocument::Compact );
   return callBoolAsync(
     QStringLiteral( "SetBatchStateMap" ),
-    { json },
+    { serializeStateMapJson( entries ) },
     context,
     std::move( callback ) );
 }
@@ -1162,12 +1089,12 @@ QDBusPendingCallWatcher *UccdClient::setWaterCoolerPumpVoltageAsync(
     std::move( callback ) );
 }
 
-bool UccdClient::saveCustomProfile( [[maybe_unused]] [[maybe_unused]] const std::string &profileJSON )
+bool UccdClient::saveCustomProfile( const std::string &profileJSON )
 {
   return callMethod< bool >( "SaveCustomProfile", QString::fromStdString( profileJSON ) ).value_or( false );
 }
 
-bool UccdClient::deleteCustomProfile( [[maybe_unused]] const std::string &profileId )
+bool UccdClient::deleteCustomProfile( const std::string &profileId )
 {
   return callMethod< bool >( "DeleteCustomProfile", QString::fromStdString( profileId ) ).value_or( false );
 }
@@ -1251,46 +1178,12 @@ bool UccdClient::setDisplayRefreshRate( const std::string &display, int refreshR
 
 std::optional< std::vector< std::string > > UccdClient::getAvailableCpuGovernors()
 {
-  auto jsonStr = callMethod< QString >( "GetAvailableGovernors" );
-  if ( !jsonStr )
-    return std::nullopt;
-
-  QJsonDocument doc = QJsonDocument::fromJson( jsonStr->toUtf8() );
-  if ( !doc.isArray() )
-    return std::nullopt;
-
-  QJsonArray array = doc.array();
-  std::vector< std::string > governors;
-  for ( const QJsonValue &value : array )
-  {
-    if ( value.isString() )
-    {
-      governors.push_back( value.toString().toStdString() );
-    }
-  }
-  return governors;
+  return parseJsonStringArray( callMethod< QString >( QStringLiteral( "GetAvailableGovernors" ) ) );
 }
 
 std::optional< std::vector< std::string > > UccdClient::getAvailableEPPs()
 {
-  auto jsonStr = callMethod< QString >( "GetAvailableEPPs" );
-  if ( !jsonStr )
-    return std::nullopt;
-
-  QJsonDocument doc = QJsonDocument::fromJson( jsonStr->toUtf8() );
-  if ( !doc.isArray() )
-    return std::nullopt;
-
-  QJsonArray array = doc.array();
-  std::vector< std::string > epps;
-  for ( const QJsonValue &value : array )
-  {
-    if ( value.isString() )
-    {
-      epps.push_back( value.toString().toStdString() );
-    }
-  }
-  return epps;
+  return parseJsonStringArray( callMethod< QString >( QStringLiteral( "GetAvailableEPPs" ) ) );
 }
 
 std::optional< int > UccdClient::getCpuCoreCount()
@@ -1456,12 +1349,11 @@ bool UccdClient::setNVIDIAPowerOffset( int offset )
 std::optional< int > UccdClient::getNVIDIAPowerOffset()
 {
   // Read the cTGP offset from the currently active profile
-  if ( auto json = getActiveProfileJSON() )
+  if ( auto json = callMethod< QString >( QStringLiteral( "GetActiveProfileJSON" ) ) )
   {
-    if ( QJsonDocument doc = QJsonDocument::fromJson( QString::fromStdString( *json ).toUtf8() ); doc.isObject() )
+    if ( const QJsonDocument doc = QJsonDocument::fromJson( json->toUtf8() ); doc.isObject() )
     {
-      QJsonObject obj = doc.object();
-      const QJsonValue offsetVal = obj.value( QStringLiteral( "nvidiaCTGPOffset" ) );
+      const QJsonValue offsetVal = doc.object().value( QStringLiteral( "nvidiaCTGPOffset" ) );
       if ( offsetVal.isDouble() )
         return offsetVal.toInt();
     }
@@ -1561,38 +1453,35 @@ namespace
 std::optional< int > readFanDataValue( QDBusInterface *iface, const QString &method, const QString &key )
 {
   if ( !iface )
-  {
     return std::nullopt;
-  }
 
   const int prevTimeout = iface->timeout();
   iface->setTimeout( methodTimeoutMs( method ) );
-  QDBusMessage reply = iface->call( method );
+  const QDBusMessage reply = iface->call( method );
   iface->setTimeout( prevTimeout );
-  if ( reply.type() == QDBusMessage::ErrorMessage || reply.arguments().isEmpty() )
-  {
+  const QVariantList replyArgs = reply.arguments();
+  if ( reply.type() == QDBusMessage::ErrorMessage || replyArgs.isEmpty() )
     return std::nullopt;
-  }
 
   // The adaptor returns QVariantMap (D-Bus a{sv}).
   // Each value in the outer map is a variant wrapping another a{sv}.
   // Demarshall the outer map first.
-  QVariantMap outerMap = qdbus_cast< QVariantMap >( reply.arguments().at( 0 ).value< QDBusArgument >() );
-  if ( !outerMap.contains( key ) )
+  const QVariantMap outerMap = qdbus_cast< QVariantMap >( replyArgs.front().value< QDBusArgument >() );
+  const auto outerIt = outerMap.constFind( key );
+  if ( outerIt == outerMap.constEnd() )
     return std::nullopt;
 
   // The inner value is a variant containing a QDBusArgument for the nested a{sv}.
-  QVariant innerVariant = outerMap.value( key );
-  QVariantMap innerMap;
-  if ( innerVariant.canConvert< QDBusArgument >() )
-    innerMap = qdbus_cast< QVariantMap >( innerVariant.value< QDBusArgument >() );
-  else
-    innerMap = innerVariant.toMap();
+  const QVariant &innerVariant = outerIt.value();
+  const QVariantMap innerMap = innerVariant.canConvert< QDBusArgument >()
+    ? qdbus_cast< QVariantMap >( innerVariant.value< QDBusArgument >() )
+    : innerVariant.toMap();
 
-  if ( !innerMap.contains( "data" ) )
+  const auto dataIt = innerMap.constFind( QStringLiteral( "data" ) );
+  if ( dataIt == innerMap.constEnd() )
     return std::nullopt;
 
-  const QVariant dataVal = innerMap.value( "data" );
+  const QVariant &dataVal = dataIt.value();
   if ( !dataVal.isValid() || dataVal.isNull() || dataVal.metaType().id() == QMetaType::Bool )
     return std::nullopt;
 
@@ -1602,10 +1491,10 @@ std::optional< int > readFanDataValue( QDBusInterface *iface, const QString &met
     return std::nullopt;
 
   // Treat entries with a zero or invalid timestamp as missing data
-  if ( innerMap.contains( "timestamp" ) )
+  if ( const auto tsIt = innerMap.constFind( QStringLiteral( "timestamp" ) ); tsIt != innerMap.constEnd() )
   {
     bool tsOk = false;
-    const qint64 ts = innerMap.value( "timestamp" ).toLongLong( &tsOk );
+    const qint64 ts = tsIt.value().toLongLong( &tsOk );
     if ( !tsOk || ts == 0 )
     {
       // Silently treat as missing data - this is normal during startup
@@ -1614,109 +1503,67 @@ std::optional< int > readFanDataValue( QDBusInterface *iface, const QString &met
     }
   }
 
-  if ( value >= 0 )
-    return value;
+  return ( value >= 0 ) ? std::optional< int >( value ) : std::nullopt;
+}
 
-  return std::nullopt;
+std::optional< QJsonObject > readJsonObject( QDBusInterface *iface, const QString &method )
+{
+  if ( !iface )
+    return std::nullopt;
+
+  const int prevTimeout = iface->timeout();
+  iface->setTimeout( methodTimeoutMs( method ) );
+  const QDBusMessage reply = iface->call( method );
+  iface->setTimeout( prevTimeout );
+  const QVariantList replyArgs = reply.arguments();
+  if ( reply.type() == QDBusMessage::ErrorMessage || replyArgs.isEmpty() )
+    return std::nullopt;
+
+  const QJsonDocument doc = QJsonDocument::fromJson( replyArgs.front().toString().toUtf8() );
+  if ( !doc.isObject() )
+    return std::nullopt;
+  return doc.object();
 }
 
 std::optional< int > readJsonInt( QDBusInterface *iface, const QString &method, const QString &key, bool allowNegative = false )
 {
-  if ( !iface )
-  {
+  const auto obj = readJsonObject( iface, method );
+  if ( !obj )
     return std::nullopt;
-  }
 
-  const int prevTimeout = iface->timeout();
-  iface->setTimeout( 1500 );
-  QDBusMessage reply = iface->call( method );
-  iface->setTimeout( prevTimeout );
-  if ( reply.type() == QDBusMessage::ErrorMessage || reply.arguments().isEmpty() )
-  {
+  const QJsonValue v = obj->value( key );
+  if ( !v.isDouble() )
     return std::nullopt;
-  }
 
-  const QString json = reply.arguments().at( 0 ).toString();
-  QJsonDocument doc = QJsonDocument::fromJson( json.toUtf8() );
-  if ( doc.isNull() || !doc.isObject() )
-  {
-    return std::nullopt;
-  }
-
-  QJsonObject obj = doc.object();
-  if ( !obj.contains( key ) || !obj[ key ].isDouble() )
-  {
-    return std::nullopt;
-  }
-
-  int val = obj[ key ].toInt();
+  const int val = v.toInt();
   return ( allowNegative || val >= 0 ) ? std::optional< int >( val ) : std::nullopt;
 }
 
 std::optional< double > readJsonDouble( QDBusInterface *iface, const QString &method, const QString &key )
 {
-  if ( !iface )
-  {
+  const auto obj = readJsonObject( iface, method );
+  if ( !obj )
     return std::nullopt;
-  }
 
-  const int prevTimeout = iface->timeout();
-  iface->setTimeout( methodTimeoutMs( method ) );
-  QDBusMessage reply = iface->call( method );
-  iface->setTimeout( prevTimeout );
-  if ( reply.type() == QDBusMessage::ErrorMessage || reply.arguments().isEmpty() )
-  {
-    return std::nullopt;
-  }
-
-  const QString json = reply.arguments().at( 0 ).toString();
-  QJsonDocument doc = QJsonDocument::fromJson( json.toUtf8() );
-  if ( doc.isNull() || !doc.isObject() )
-  {
-    return std::nullopt;
-  }
-
-  QJsonObject obj = doc.object();
-  const QJsonValue v = obj.value( key );
+  const QJsonValue v = obj->value( key );
   if ( !v.isDouble() )
-  {
     return std::nullopt;
-  }
 
-  double val = v.toDouble();
+  const double val = v.toDouble();
   return ( val >= 0.0 ) ? std::optional< double >( val ) : std::nullopt;
 }
 
 std::optional< std::string > readJsonString( QDBusInterface *iface, const QString &method, const QString &key )
 {
-  if ( !iface )
-  {
+  const auto obj = readJsonObject( iface, method );
+  if ( !obj )
     return std::nullopt;
-  }
 
-  const int prevTimeout = iface->timeout();
-  iface->setTimeout( methodTimeoutMs( method ) );
-  QDBusMessage reply = iface->call( method );
-  iface->setTimeout( prevTimeout );
-  if ( reply.type() == QDBusMessage::ErrorMessage || reply.arguments().isEmpty() )
-  {
+  const QJsonValue v = obj->value( key );
+  if ( !v.isString() )
     return std::nullopt;
-  }
 
-  const QString json = reply.arguments().at( 0 ).toString();
-  QJsonDocument doc = QJsonDocument::fromJson( json.toUtf8() );
-  if ( doc.isNull() || !doc.isObject() )
-  {
-    return std::nullopt;
-  }
-
-  QJsonObject obj = doc.object();
-  if ( !obj.contains( key ) || !obj[ key ].isString() )
-  {
-    return std::nullopt;
-  }
-
-  return obj[ key ].toString().toStdString();
+  return v.toString().toStdString();
 }
 } // namespace
 
@@ -1782,92 +1629,76 @@ std::optional< double > UccdClient::getIGpuPower()
 
 std::optional< int > UccdClient::getDGpuComputeUtilPct()
 {
-  auto v = readJsonInt( m_interface.get(), "GetDGpuInfoValuesJSON", "computeUtilPct" );
-  return ( v && *v >= 0 ) ? v : std::nullopt;
+  return readJsonInt( m_interface.get(), QStringLiteral( "GetDGpuInfoValuesJSON" ), QStringLiteral( "computeUtilPct" ) );
 }
 
 std::optional< int > UccdClient::getDGpuMemoryUtilPct()
 {
-  auto v = readJsonInt( m_interface.get(), "GetDGpuInfoValuesJSON", "memoryUtilPct" );
-  return ( v && *v >= 0 ) ? v : std::nullopt;
+  return readJsonInt( m_interface.get(), QStringLiteral( "GetDGpuInfoValuesJSON" ), QStringLiteral( "memoryUtilPct" ) );
 }
 
 std::optional< int > UccdClient::getDGpuVramUsedMiB()
 {
-  auto v = readJsonInt( m_interface.get(), "GetDGpuInfoValuesJSON", "vramUsedMiB" );
-  return ( v && *v >= 0 ) ? v : std::nullopt;
+  return readJsonInt( m_interface.get(), QStringLiteral( "GetDGpuInfoValuesJSON" ), QStringLiteral( "vramUsedMiB" ) );
 }
 
 std::optional< int > UccdClient::getDGpuVramTotalMiB()
 {
-  auto v = readJsonInt( m_interface.get(), "GetDGpuInfoValuesJSON", "vramTotalMiB" );
-  return ( v && *v >= 0 ) ? v : std::nullopt;
+  return readJsonInt( m_interface.get(), QStringLiteral( "GetDGpuInfoValuesJSON" ), QStringLiteral( "vramTotalMiB" ) );
 }
 
 std::optional< std::string > UccdClient::getDGpuPerfLimitReason()
 {
-  auto v = readJsonString( m_interface.get(), "GetDGpuInfoValuesJSON", "perfLimitReason" );
+  auto v = readJsonString( m_interface.get(), QStringLiteral( "GetDGpuInfoValuesJSON" ), QStringLiteral( "perfLimitReason" ) );
   return ( v && !v->empty() ) ? v : std::nullopt;
 }
 
 std::optional< int > UccdClient::getDGpuEncoderUtilPct()
 {
-  auto v = readJsonInt( m_interface.get(), "GetDGpuInfoValuesJSON", "encoderUtilPct" );
-  return ( v && *v >= 0 ) ? v : std::nullopt;
+  return readJsonInt( m_interface.get(), QStringLiteral( "GetDGpuInfoValuesJSON" ), QStringLiteral( "encoderUtilPct" ) );
 }
 
 std::optional< int > UccdClient::getDGpuDecoderUtilPct()
 {
-  auto v = readJsonInt( m_interface.get(), "GetDGpuInfoValuesJSON", "decoderUtilPct" );
-  return ( v && *v >= 0 ) ? v : std::nullopt;
+  return readJsonInt( m_interface.get(), QStringLiteral( "GetDGpuInfoValuesJSON" ), QStringLiteral( "decoderUtilPct" ) );
 }
 
 std::optional< int > UccdClient::getDGpuCurrentPstate()
 {
-  auto v = readJsonInt( m_interface.get(), "GetDGpuInfoValuesJSON", "currentPstate" );
-  return ( v && *v >= 0 ) ? v : std::nullopt;
+  return readJsonInt( m_interface.get(), QStringLiteral( "GetDGpuInfoValuesJSON" ), QStringLiteral( "currentPstate" ) );
 }
 
 std::optional< int > UccdClient::getDGpuGrClockOffsetMHz()
 {
-  auto v = readJsonInt( m_interface.get(), "GetDGpuInfoValuesJSON", "grClockOffsetMHz", true );
+  auto v = readJsonInt( m_interface.get(), QStringLiteral( "GetDGpuInfoValuesJSON" ), QStringLiteral( "grClockOffsetMHz" ), true );
   return ( v && *v != -999 ) ? v : std::nullopt;
 }
 
 std::optional< int > UccdClient::getDGpuMemClockOffsetMHz()
 {
-  auto v = readJsonInt( m_interface.get(), "GetDGpuInfoValuesJSON", "memClockOffsetMHz", true );
+  auto v = readJsonInt( m_interface.get(), QStringLiteral( "GetDGpuInfoValuesJSON" ), QStringLiteral( "memClockOffsetMHz" ), true );
   return ( v && *v != -999 ) ? v : std::nullopt;
 }
 
 std::optional< int > UccdClient::getDGpuVramFrequencyMHz()
 {
-  auto v = readJsonInt( m_interface.get(), "GetDGpuInfoValuesJSON", "vramFrequency" );
-  return ( v && *v >= 0 ) ? v : std::nullopt;
+  return readJsonInt( m_interface.get(), QStringLiteral( "GetDGpuInfoValuesJSON" ), QStringLiteral( "vramFrequency" ) );
 }
 
 std::optional< int > UccdClient::getDGpuCoreVoltageMv()
 {
-  auto v = readJsonInt( m_interface.get(), "GetDGpuInfoValuesJSON", "coreVoltageMv" );
-  return ( v && *v >= 0 ) ? v : std::nullopt;
+  return readJsonInt( m_interface.get(), QStringLiteral( "GetDGpuInfoValuesJSON" ), QStringLiteral( "coreVoltageMv" ) );
 }
 
 std::optional< int > UccdClient::getFanSpeedRPM()
 {
-  if ( auto rpm = readFanDataValue( m_interface.get(), "GetFanDataCPU", "realRpm" );
-       rpm && *rpm >= 0 )
-  {
-    return rpm;
-  }
-  return std::nullopt;
+  return readFanDataValue( m_interface.get(), QStringLiteral( "GetFanDataCPU" ), QStringLiteral( "realRpm" ) );
 }
 
 std::optional< int > UccdClient::getGpuFanSpeedRPM()
 {
-  auto gpu1 = readFanDataValue( m_interface.get(), "GetFanDataGPU1", "realRpm" );
-  auto gpu2 = readFanDataValue( m_interface.get(), "GetFanDataGPU2", "realRpm" );
-  if ( gpu1 && *gpu1 < 0 ) gpu1.reset();
-  if ( gpu2 && *gpu2 < 0 ) gpu2.reset();
+  auto gpu1 = readFanDataValue( m_interface.get(), QStringLiteral( "GetFanDataGPU1" ), QStringLiteral( "realRpm" ) );
+  auto gpu2 = readFanDataValue( m_interface.get(), QStringLiteral( "GetFanDataGPU2" ), QStringLiteral( "realRpm" ) );
 
   if ( gpu1 && gpu2 )
   {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "AsyncRead.hpp"
+#include "DbusConstants.hpp"
 #include "UccdClient.hpp"
 
 #include <QtTest/QtTest>
@@ -163,17 +164,17 @@ public:
         {
           m_object = new MockUccdObject();
           const bool objOk = conn.registerObject(
-            QStringLiteral( "/com/uniwill/uccd" ),
+            ucc::kDbusPathLatin1,
             m_object,
             QDBusConnection::ExportAllSlots );
-          const bool svcOk = objOk && conn.registerService( QStringLiteral( "com.uniwill.uccd" ) );
+          const bool svcOk = objOk && conn.registerService( ucc::kDbusServiceLatin1 );
           if ( svcOk )
           {
             ok = true;
           }
           else
           {
-            conn.unregisterObject( QStringLiteral( "/com/uniwill/uccd" ) );
+            conn.unregisterObject( ucc::kDbusPathLatin1 );
             delete m_object;
             m_object = nullptr;
             QDBusConnection::disconnectFromBus( m_connName );
@@ -206,8 +207,8 @@ public:
         QDBusConnection conn( m_connName );
         if ( conn.isConnected() )
         {
-          conn.unregisterService( QStringLiteral( "com.uniwill.uccd" ) );
-          conn.unregisterObject( QStringLiteral( "/com/uniwill/uccd" ) );
+          conn.unregisterService( ucc::kDbusServiceLatin1 );
+          conn.unregisterObject( ucc::kDbusPathLatin1 );
         }
         delete m_object;
         m_object = nullptr;

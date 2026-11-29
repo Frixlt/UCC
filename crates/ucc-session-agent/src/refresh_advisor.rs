@@ -26,11 +26,10 @@ impl RefreshBackend {
         kde_session_version: Option<&str>,
     ) -> Self {
         if let Some(xdg) = xdg_current_desktop {
-            let lower = xdg.to_ascii_lowercase();
-            if lower.split(':').any(|p| p == "hyprland") {
+            if xdg.split(':').any(|p| p.eq_ignore_ascii_case("hyprland")) {
                 return Self::Hyprland;
             }
-            if lower.split(':').any(|p| p == "kde") {
+            if xdg.split(':').any(|p| p.eq_ignore_ascii_case("kde")) {
                 return Self::Kde;
             }
         }
@@ -71,11 +70,16 @@ fn valid_identifier(s: &str) -> bool {
 }
 
 fn is_internal_panel(name: &str) -> bool {
-    let upper = name.to_ascii_uppercase();
-    upper.starts_with("EDP-")
-        || upper.starts_with("LVDS-")
-        || upper.starts_with("DSI-")
-        || matches!(upper.as_str(), "EDP" | "LVDS" | "DSI")
+    let has_prefix = |p: &str| {
+        name.get(..p.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(p))
+    };
+    has_prefix("edp-")
+        || has_prefix("lvds-")
+        || has_prefix("dsi-")
+        || name.eq_ignore_ascii_case("edp")
+        || name.eq_ignore_ascii_case("lvds")
+        || name.eq_ignore_ascii_case("dsi")
 }
 
 fn nvidia_panel(name: &str, drm_root: &Path) -> bool {

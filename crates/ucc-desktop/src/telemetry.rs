@@ -3,6 +3,7 @@
 //! Non-waking session battery, PCI GPU runtime state, and GPU process telemetry.
 
 use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -74,10 +75,6 @@ impl SessionReader {
         Self { paths }
     }
 
-    pub fn paths(&self) -> &SessionPaths {
-        &self.paths
-    }
-
     pub fn read_trimmed(path: &Path) -> String {
         fs::read_to_string(path)
             .map(|s| s.trim().to_string())
@@ -104,11 +101,12 @@ impl SessionReader {
 
         let stat = Self::read_trimmed(&dir.join("stat"));
         let close_paren = stat.rfind(')')?;
-        let fields: Vec<&str> = stat[close_paren + 1..].split_whitespace().collect();
-        if fields.len() <= 19 || fields[0] == "Z" || fields[0] == "X" {
+        let mut fields = stat[close_paren + 1..].split_whitespace();
+        let state = fields.next()?;
+        if state == "Z" || state == "X" {
             return None;
         }
-        let start_time = fields[19].parse::<u64>().ok()?;
+        let start_time = fields.nth(18)?.parse::<u64>().ok()?;
         if start_time == 0 {
             return None;
         }
@@ -116,6 +114,8 @@ impl SessionReader {
         let comm = Self::read_trimmed(&dir.join("comm"));
         let name = if comm.is_empty() {
             "unknown".to_string()
+        } else if comm.len() <= 256 {
+            comm
         } else {
             comm.chars().take(256).collect()
         };
@@ -307,7 +307,7 @@ pub fn battery_summary(snapshot: &TelemetrySnapshot) -> String {
                     "Discharging" => "−",
                     _ => "",
                 };
-                line.push_str(&format!(" · {}{:.1} W", sign, w));
+                let _ = write!(line, " · {sign}{w:.1} W");
             }
             line
         })

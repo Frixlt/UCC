@@ -4,6 +4,7 @@
 #include <QVector>
 #include <QPointF>
 #include <QSet>
+#include <QPixmap>
 
 /**
  * @brief Pump curve editor widget
@@ -35,7 +36,7 @@ public:
     bool isEditable() const { return m_editable; }
 
     /** Set a title string drawn at the top of the widget. */
-    void setTitle(const QString &title) { m_title = title; update(); }
+    void setTitle(const QString &title) { if (m_title != title) { m_title = title; m_gridCacheDirty = true; update(); } }
     QString title() const { return m_title; }
 
     /** Set the live crosshair position (temperature in degC, pump level 0-3). */
@@ -52,6 +53,8 @@ signals:
 
 protected:
     void paintEvent(QPaintEvent *event) override;
+    void resizeEvent(QResizeEvent *event) override;
+    void changeEvent(QEvent *event) override;
     void mousePressEvent(QMouseEvent *event) override;
     void mouseMoveEvent(QMouseEvent *event) override;
     void mouseReleaseEvent(QMouseEvent *event) override;
@@ -78,7 +81,17 @@ private:
 
     QRectF pointRect(const Point &pt) const;
     QPointF toWidget(const Point &pt) const;
-    double tempFromWidgetX(double x) const;
     void sortPoints();
     void enforceOrdering();
+    void ensureGridCache(const QRectF &plotRect,
+                         const QColor &bgColor, const QColor &gridColor, const QColor &labelColor);
+
+    QPixmap m_gridCache;
+    QSize m_gridCacheSize;
+    qreal m_gridCacheDpr = 0.0;
+    QString m_gridCacheTitle;
+    QRgb m_gridCacheBg = 0;
+    QRgb m_gridCacheGrid = 0;
+    QRgb m_gridCacheLabel = 0;
+    bool m_gridCacheDirty = true;
 };

@@ -95,14 +95,9 @@ namespace ucc
     void onSaveClicked();
     void onApplyFanProfilesClicked();
     void onSaveFanProfilesClicked();
-    void onRevertFanProfilesClicked();
-    void onAddProfileClicked();
     void onCopyProfileClicked();
     void onRemoveProfileClicked();
     void onRemoveFanProfileClicked();
-    void onCpuFanPointsChanged(const QVector<FanCurveEditorWidget::Point>& points);
-    void onGpuFanPointsChanged(const QVector<FanCurveEditorWidget::Point>& points);
-    void onWaterCoolerFanPointsChanged(const QVector<FanCurveEditorWidget::Point>& points);
     void onPumpPointsChanged(const QVector<PumpCurveEditorWidget::Point>& points);
     void onFanProfileChanged(const QString& fanProfileId);
     void onCopyFanProfileClicked();
@@ -123,19 +118,12 @@ namespace ucc
     void onKeyboardProfileComboRenamed();
 
   private:
-    struct FanPoint {
-        int temp;
-        int speed;
-    };
-
     void setupUI();
-    void setupDashboardPage();
     void setupProfilesPage();
     void setupLightingPage();
     void setupKeyboardBacklightPage( QTabWidget *targetTabs = nullptr );
     void refreshKeyboardLightingState();
     void connectKeyboardBacklightPageWidgets();
-    void loadFanPoints();
     void saveFanPoints();
     void connectSignals();
     void populateGovernorCombo();
@@ -155,7 +143,6 @@ namespace ucc
     void setupFanControlTab();
     void connectFanControlTab();
     void updateProfileEditingWidgets( bool isCustom );
-    void refreshCtgpCapabilities();
     void fetchStartupCapabilities();
     void rebuildRefreshRateCombo( int selectedHz = 0 );
     void applyWaterCoolerSupported( bool supported );
@@ -169,7 +156,6 @@ namespace ucc
     void refreshMuxState();
     void applyMuxBootMode();
     void refreshModeButtonAction();
-    void applyModeButtonAction();
     void applyHotkeyAction( const QString &key );
     Q_INVOKABLE void updateSidebarConnectionStatus( bool connected );
 
@@ -192,11 +178,9 @@ namespace ucc
     QPushButton *m_muxApplyButton = nullptr;
     QLabel *m_muxStatusLabel = nullptr;
     QWidget *m_modeButtonCard = nullptr;
-    QComboBox *m_modeButtonActionCombo = nullptr;
     QHash< QString, QComboBox * > m_hotkeyActionCombos;
     QHash< QString, QString > m_lastHotkeyActions;
     QLabel *m_modeButtonStatusLabel = nullptr;
-    QString m_lastModeButtonAction = QStringLiteral( "firmware" );
     bool m_modeButtonBusy = false;
     QSet< QString > m_syncedHotkeyKeys;
     quint64 m_modeButtonGen = 0;
@@ -229,9 +213,6 @@ namespace ucc
     QPushButton *m_batteryButton = nullptr;
     QPushButton *m_waterCoolerButton = nullptr;
 
-    constexpr bool profileTopWidgetsAvailable() const
-    { return m_applyButton && m_saveButton && m_copyProfileButton && m_removeProfileButton && m_profileCombo; }
-
     // Display and lid lighting controls
     QCheckBox *m_setBrightnessCheckBox = nullptr;
     QComboBox *m_profileRefreshRate = nullptr;
@@ -250,9 +231,6 @@ namespace ucc
     QLabel *m_autoWaterControlLabel = nullptr;
     QCheckBox *m_autoWaterControlCheckBox = nullptr;
     QComboBox *m_profileFanProfileCombo = nullptr;
-    QVector<FanPoint> m_cpuFanPoints;
-    QVector<FanPoint> m_gpuFanPoints;
-    QVector<FanPoint> m_waterCoolerFanPoints;
 
     // Fan control tab (owns editors, combo, buttons, water cooler hw controls)
     FanControlTab *m_fanControlTab = nullptr;
@@ -312,9 +290,6 @@ namespace ucc
     QString m_currentLoadedProfile;
     QString m_currentFanProfile;
     bool m_loadedFanProfileHasWaterCooler = false;
-    bool m_loadedMainsAssignment = false;
-    bool m_loadedBatteryAssignment = false;
-    bool m_loadedWaterCoolerAssignment = false;
     bool m_saveInProgress = false;
     bool m_closing = false;
     bool m_resumingFromSleep = false;

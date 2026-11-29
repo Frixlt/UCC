@@ -40,11 +40,9 @@ target_link_libraries( ucc-dbus
     Qt6::DBus
 )
 
-target_compile_options( ucc-dbus PRIVATE
-  -Wall
-  -Wextra
-  -Wpedantic
-)
+if( CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR )
+  target_compile_options( ucc-dbus PRIVATE -Wall -Wextra -Wpedantic )
+endif()
 
 # Internal helper library linked statically into clients (ADR-01).
 
@@ -61,11 +59,9 @@ if( BUILD_TESTS )
     Qt6::DBus
     Qt6::Test
   )
-  target_compile_options( test_libucc_dbus_async PRIVATE
-    -Wall
-    -Wextra
-    -Wpedantic
-  )
+  if( CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR )
+    target_compile_options( test_libucc_dbus_async PRIVATE -Wall -Wextra -Wpedantic )
+  endif()
   find_program( DBUS_RUN_SESSION_EXECUTABLE dbus-run-session )
   if( DBUS_RUN_SESSION_EXECUTABLE )
     add_test(

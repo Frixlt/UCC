@@ -32,31 +32,19 @@
 #include <QFormLayout>
 #include <QSignalBlocker>
 #include <QTimer>
-#include <QPainter>
-#include <QStyleOptionComboBox>
-#include "ProfileManager.hpp"
-#include "SystemMonitor.hpp"
-#include "MonitorTab.hpp"
-
-#include "FanControlTab.hpp"
-#include "FanCurveEditorWidget.hpp"
-#include "PumpCurveEditorWidget.hpp"
-#include "../libucc-dbus/UccdClient.hpp"
 #include "AsyncRead.hpp"
-
-
-#include <QtWidgets/QTableWidget>
-#include <QtWidgets/QHeaderView>
+#include <QHBoxLayout>
+#include <QGridLayout>
+#include <QScrollArea>
+#include <QMessageBox>
+#include <QShowEvent>
+#include <QHideEvent>
+#include <QDebug>
 #include <QUuid>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonArray>
-#include <QDBusConnectionInterface>
-#include <QDBusMessage>
-#include <QDBusPendingCall>
-#include <QDBusPendingCallWatcher>
-#include <QDBusReply>
-#include <QEventLoop>
+#include <QDBusConnection>
 #include <algorithm>
 #include <set>
 #include <optional>
@@ -74,66 +62,63 @@ QLabel *addSidebarStatusRow(QVBoxLayout *layout, QLabel *text, const QString &ma
   line->addWidget(indicator);line->addWidget(text,1);layout->addWidget(row);
   return indicator;
 }
+
+bool selectComboByData(QComboBox *combo, const QString &data) {
+  if (!combo || data.isEmpty()) return false;
+  const int idx = combo->findData(data);
+  if (idx < 0) return false;
+  const QSignalBlocker blocked(combo);
+  combo->setCurrentIndex(idx);
+  return true;
 }
 
-// Helper widget for rotated y-axis label
-class RotatedLabel : public QLabel
-{
-public:
-  explicit RotatedLabel( const QString &text, QWidget *parent = nullptr )
-    : QLabel( text, parent )
-  {
-  }
+QString formatFreqGHz(int freqKHz) {
+  return QString::number(freqKHz / 1000000.0, 'f', 2) + QStringLiteral(" GHz");
+}
 
-protected:
-  void paintEvent( QPaintEvent *event ) override
-  {
-    ( void )event;
-    QPainter p( this );
-    p.setRenderHint( QPainter::Antialiasing );
-    p.translate( width() / 2.0, height() / 2.0 );
-    p.rotate( -90 );
-    p.translate( -height() / 2.0, -width() / 2.0 );
-    QRect r( 0, 0, height(), width() );
-    p.setPen( QColor( "#bdbdbd" ) );
-    QFont f = font();
-    f.setPointSize( 11 );
-    p.setFont( f );
-    p.drawText( r, Qt::AlignCenter, "% Duty" );
-  }
+QString defaultHotkeyAction(const QString &key) {
+  return (key == QLatin1String("mode_button")) ? QStringLiteral("firmware") : QStringLiteral("default");
+}
 
-  QSize minimumSizeHint() const override
-  {
-    return QSize( 24, 80 );
+QVector<FanCurveEditorWidget::Point> parseFanCurvePoints(const QJsonArray &arr) {
+  QVector<FanCurveEditorWidget::Point> points;
+  points.reserve(arr.size());
+  for (const QJsonValue &v : arr) {
+    const QJsonObject o = v.toObject();
+    points.append({o["temp"].toDouble(), o["speed"].toDouble()});
   }
+  return points;
+}
 
-  QSize sizeHint() const override
-  {
-    return QSize( 24, 120 );
+QJsonArray serializeFanCurvePoints(const FanCurveEditorWidget *editor, bool roundValues) {
+  QJsonArray arr;
+  if (!editor) return arr;
+  for (const auto &p : editor->points()) {
+    QJsonObject o;
+    if (roundValues) {
+      o["temp"] = qRound(p.temp);
+      o["speed"] = qRound(p.duty);
+    } else {
+      o["temp"] = p.temp;
+      o["speed"] = p.duty;
+    }
+    arr.append(o);
   }
-};
-#include <QWidget>
-#include <QVBoxLayout>
-#include <QHBoxLayout>
-#include <QGridLayout>
-#include <QGroupBox>
-#include <QPushButton>
-#include <QTabWidget>
-#include <QSlider>
-#include <QSpinBox>
-#include <QCheckBox>
-#include <QTextEdit>
-#include <QScrollArea>
-#include <QListWidget>
-#include <QLineEdit>
-#include <QMessageBox>
-#include <QMenu>
-#include <QAction>
-#include <QJsonDocument>
-#include <QJsonObject>
-#include <QDebug>
-#include <QShowEvent>
-#include <QHideEvent>
+  return arr;
+}
+
+QJsonArray serializePumpCurvePoints(const PumpCurveEditorWidget *editor, bool roundValues) {
+  QJsonArray arr;
+  if (!editor) return arr;
+  for (const auto &p : editor->points()) {
+    QJsonObject o;
+    o["temp"] = roundValues ? QJsonValue(qRound(p.temp)) : QJsonValue(p.temp);
+    o["speed"] = p.level;
+    arr.append(o);
+  }
+  return arr;
+}
+}
 
 namespace ucc
 {
@@ -701,9 +686,7 @@ void MainWindow::setupUI()
     for (const auto &act : commonActions)
       combo->addItem(act.first, act.second);
     m_hotkeyActionCombos.insert(key, combo);
-    m_lastHotkeyActions.insert(key, isModeBtn ? QStringLiteral("firmware") : QStringLiteral("default"));
-    if (isModeBtn)
-      m_modeButtonActionCombo = combo;
+    m_lastHotkeyActions.insert(key, defaultHotkeyAction(key));
     connect(combo, QOverload<int>::of(&QComboBox::activated),
             this, [this, key](int) { applyHotkeyAction(key); });
     modeBtnForm->addRow(label, combo);
@@ -823,12 +806,6 @@ void MainWindow::connectFanControlTab()
 {
   connect( m_fanControlTab, &FanControlTab::fanProfileChanged,
            this, &MainWindow::onFanProfileChanged );
-  connect( m_fanControlTab, &FanControlTab::cpuPointsChanged,
-           this, &MainWindow::onCpuFanPointsChanged );
-  connect( m_fanControlTab, &FanControlTab::gpuPointsChanged,
-           this, &MainWindow::onGpuFanPointsChanged );
-  connect( m_fanControlTab, &FanControlTab::wcFanPointsChanged,
-           this, &MainWindow::onWaterCoolerFanPointsChanged );
   connect( m_fanControlTab, &FanControlTab::pumpPointsChanged,
            this, &MainWindow::onPumpPointsChanged );
   connect( m_fanControlTab, &FanControlTab::applyRequested,
@@ -1270,8 +1247,7 @@ void MainWindow::setupProfilesPage()
 
   m_minFrequencyValue = new QLabel();
   m_minFrequencyValue->setMinimumWidth( 60 );
-  double freqGHz = minFreqKHz / 1000000.0;
-  m_minFrequencyValue->setText( QString::number( freqGHz, 'f', 2 ) + " GHz" );
+  m_minFrequencyValue->setText( formatFreqGHz( minFreqKHz ) );
 
   minFreqLayout->addWidget( m_minFrequencySlider, 1 );
   minFreqLayout->addWidget( m_minFrequencyValue );
@@ -1289,8 +1265,7 @@ void MainWindow::setupProfilesPage()
 
   m_maxFrequencyValue = new QLabel();
   m_maxFrequencyValue->setMinimumWidth( 60 );
-  freqGHz = maxFreqKHz / 1000000.0;
-  m_maxFrequencyValue->setText( QString::number( freqGHz, 'f', 2 ) + " GHz" );
+  m_maxFrequencyValue->setText( formatFreqGHz( maxFreqKHz ) );
   maxFreqLayout->addWidget( m_maxFrequencySlider, 1 );
   maxFreqLayout->addWidget( m_maxFrequencyValue );
   detailsLayout->addWidget( maxFreqLabel, row, 0 );
@@ -1477,8 +1452,7 @@ void MainWindow::connectSignals()
 
   connect( m_minFrequencySlider, &QSlider::valueChanged,
            this, [this]( int value ) {
-    double freqGHz = value / 1000000.0;  // Convert kHz to GHz for display
-    m_minFrequencyValue->setText( QString::number( freqGHz, 'f', 2 ) + " GHz" );
+    m_minFrequencyValue->setText( formatFreqGHz( value ) );
   } );
 
   // Enforce min <= max for frequency sliders without re-entrant signal cascades
@@ -1499,7 +1473,7 @@ void MainWindow::connectSignals()
       const QSignalBlocker minBlocker( m_minFrequencySlider );
       m_minFrequencySlider->setValue( value );
       if ( m_minFrequencyValue )
-        m_minFrequencyValue->setText( QString::number( m_minFrequencySlider->value() / 1000000.0, 'f', 2 ) + " GHz" );
+        m_minFrequencyValue->setText( formatFreqGHz( m_minFrequencySlider->value() ) );
     }
   } );
 
@@ -1755,17 +1729,12 @@ void MainWindow::populateEppCombo()
 
 std::optional< double > MainWindow::parseMonitorValue( const QString &str )
 {
-  QString s = str.trimmed();
-  if ( s == "--" || s.isEmpty() )
+  QStringView s = QStringView( str ).trimmed();
+  if ( s.isEmpty() || s == u"--" )
     return std::nullopt;
 
-  // Strip known suffixes (use QString for correct QChar-level chop)
-  static const QStringList suffixes = { QStringLiteral( "°C" ),
-                                        QStringLiteral( " %" ),
-                                        QStringLiteral( " MHz" ),
-                                        QStringLiteral( " W" ),
-                                        QStringLiteral( " RPM" ) };
-  for ( const auto &suffix : suffixes )
+  static constexpr QStringView suffixes[] = { u"°C", u" %", u" MHz", u" W", u" RPM" };
+  for ( const QStringView suffix : suffixes )
   {
     if ( s.endsWith( suffix ) )
     {
@@ -1775,66 +1744,62 @@ std::optional< double > MainWindow::parseMonitorValue( const QString &str )
   }
 
   bool ok = false;
-  double v = s.toDouble( &ok );
+  const double v = s.toDouble( &ok );
   return ok ? std::optional< double >( v ) : std::nullopt;
 }
 
 void MainWindow::updateFanCrosshairs()
 {
-  const int fanTabIndex = m_tabs->indexOf( m_fanControlTab );
-  if ( !m_fanControlTab || m_tabs->currentIndex() != fanTabIndex )
+  if ( !m_fanControlTab || !m_tabs || m_tabs->currentWidget() != m_fanControlTab )
     return;
 
+  const auto cpuTemp = parseMonitorValue( m_systemMonitor->cpuTemp() );
+
   // CPU fan editor
-  if ( m_fanControlTab->cpuEditor() )
+  if ( auto *editor = m_fanControlTab->cpuEditor() )
   {
-    auto temp = parseMonitorValue( m_systemMonitor->cpuTemp() );
-    auto duty = parseMonitorValue( m_systemMonitor->cpuFanSpeed() );
-    qDebug() << "[Crosshair] CPU raw:" << m_systemMonitor->cpuTemp() << m_systemMonitor->cpuFanSpeed()
-             << "parsed temp:" << ( temp ? *temp : -1 ) << "duty:" << ( duty ? *duty : -1 );
-    if ( temp && duty )
-      m_fanControlTab->cpuEditor()->setCrosshair( *temp, *duty );
+    const auto duty = parseMonitorValue( m_systemMonitor->cpuFanSpeed() );
+    if ( cpuTemp && duty )
+      editor->setCrosshair( *cpuTemp, *duty );
     else
-      m_fanControlTab->cpuEditor()->clearCrosshair();
+      editor->clearCrosshair();
   }
 
   // GPU fan editor
-  if ( m_fanControlTab->gpuEditor() )
+  if ( auto *editor = m_fanControlTab->gpuEditor() )
   {
-    auto temp = parseMonitorValue( m_systemMonitor->gpuTemp() );
-    auto duty = parseMonitorValue( m_systemMonitor->gpuFanSpeed() );
+    const auto temp = parseMonitorValue( m_systemMonitor->gpuTemp() );
+    const auto duty = parseMonitorValue( m_systemMonitor->gpuFanSpeed() );
     if ( temp && duty )
-      m_fanControlTab->gpuEditor()->setCrosshair( *temp, *duty );
+      editor->setCrosshair( *temp, *duty );
     else
-      m_fanControlTab->gpuEditor()->clearCrosshair();
+      editor->clearCrosshair();
   }
 
   // Water cooler fan editor (uses CPU temp as temperature source)
-  if ( m_fanControlTab->wcFanEditor() )
+  if ( auto *editor = m_fanControlTab->wcFanEditor() )
   {
-    auto temp = parseMonitorValue( m_systemMonitor->cpuTemp() );
-    auto duty = parseMonitorValue( m_systemMonitor->waterCoolerFanSpeed() );
-    if ( temp && duty )
-      m_fanControlTab->wcFanEditor()->setCrosshair( *temp, *duty );
+    const auto duty = parseMonitorValue( m_systemMonitor->waterCoolerFanSpeed() );
+    if ( cpuTemp && duty )
+      editor->setCrosshair( *cpuTemp, *duty );
     else
-      m_fanControlTab->wcFanEditor()->clearCrosshair();
+      editor->clearCrosshair();
   }
 
   // Pump curve editor (uses CPU temp and pump voltage level)
-  if ( m_fanControlTab->pumpEditor() )
+  if ( auto *editor = m_fanControlTab->pumpEditor() )
   {
-    auto temp = parseMonitorValue( m_systemMonitor->cpuTemp() );
     int pumpLevel = -1;
     const QString &lvlStr = m_systemMonitor->waterCoolerPumpLevel();
-    if ( lvlStr == "Off" )       pumpLevel = 0;
-    else if ( lvlStr == "Low" )  pumpLevel = 1;
-    else if ( lvlStr == "Med" )  pumpLevel = 2;
-    else if ( lvlStr == "High" || lvlStr == "Max" ) pumpLevel = 3;
+    if ( lvlStr == QLatin1String( "Off" ) )       pumpLevel = 0;
+    else if ( lvlStr == QLatin1String( "Low" ) )  pumpLevel = 1;
+    else if ( lvlStr == QLatin1String( "Med" ) )  pumpLevel = 2;
+    else if ( lvlStr == QLatin1String( "High" ) || lvlStr == QLatin1String( "Max" ) ) pumpLevel = 3;
 
-    if ( temp && pumpLevel >= 0 )
-      m_fanControlTab->pumpEditor()->setCrosshair( *temp, pumpLevel );
+    if ( cpuTemp && pumpLevel >= 0 )
+      editor->setCrosshair( *cpuTemp, pumpLevel );
     else
-      m_fanControlTab->pumpEditor()->clearCrosshair();
+      editor->clearCrosshair();
   }
 }
 
@@ -2117,8 +2082,6 @@ void MainWindow::refreshModeButtonAction()
         if ( idx >= 0 )
         {
           m_lastHotkeyActions.insert( key, actStr );
-          if ( key == QLatin1String( "mode_button" ) )
-            m_lastModeButtonAction = actStr;
           const QSignalBlocker blocked( combo );
           combo->setCurrentIndex( idx );
           m_syncedHotkeyKeys.insert( key );
@@ -2133,21 +2096,13 @@ void MainWindow::refreshModeButtonAction()
     } );
 }
 
-void MainWindow::applyModeButtonAction()
-{
-  applyHotkeyAction( QStringLiteral( "mode_button" ) );
-}
-
 void MainWindow::applyHotkeyAction( const QString &key )
 {
   QComboBox *combo = m_hotkeyActionCombos.value( key, nullptr );
   if ( !m_experimentalRisksAccepted || readOnlyPreview || !m_UccdClient || !combo || m_modeButtonBusy )
     return;
   const QString newAction = combo->currentData().toString();
-  const QString fallbackDefault = ( key == QLatin1String( "mode_button" ) )
-    ? QStringLiteral( "firmware" )
-    : QStringLiteral( "default" );
-  const QString previousAction = m_lastHotkeyActions.value( key, fallbackDefault );
+  const QString previousAction = m_lastHotkeyActions.value( key, defaultHotkeyAction( key ) );
   if ( newAction.isEmpty() || ( m_syncedHotkeyKeys.contains( key ) && newAction == previousAction ) )
     return;
   const quint64 gen = ++m_modeButtonGen;
@@ -2165,8 +2120,6 @@ void MainWindow::applyHotkeyAction( const QString &key )
       if ( ok )
       {
         m_lastHotkeyActions.insert( key, newAction );
-        if ( key == QLatin1String( "mode_button" ) )
-          m_lastModeButtonAction = newAction;
         m_syncedHotkeyKeys.insert( key );
         const QString msg = QStringLiteral( "Hotkey '%1' updated: %2" ).arg( key, labelText );
         if ( m_modeButtonStatusLabel )
@@ -2247,19 +2200,7 @@ void MainWindow::refreshKeyboardLightingState()
       if ( QJsonDocument doc = QJsonDocument::fromJson( profileJson.toUtf8() ); doc.isObject() )
       {
         const QString keyboardProfileId = doc.object()["selectedKeyboardProfile"].toString();
-        if ( !keyboardProfileId.isEmpty() && m_keyboardProfileCombo )
-        {
-          for ( int i = 0; i < m_keyboardProfileCombo->count(); ++i )
-          {
-            if ( m_keyboardProfileCombo->itemData( i ).toString() == keyboardProfileId )
-            {
-              m_keyboardProfileCombo->blockSignals( true );
-              m_keyboardProfileCombo->setCurrentIndex( i );
-              m_keyboardProfileCombo->blockSignals( false );
-              break;
-            }
-          }
-        }
+        selectComboByData( m_keyboardProfileCombo, keyboardProfileId );
       }
     }
   }
@@ -2286,11 +2227,9 @@ void MainWindow::onCustomKeyboardProfilesChanged()
   // Restore previous selection by ID
   if ( !prevId.isEmpty() )
   {
-    for ( int i = 0; i < m_profileKeyboardProfileCombo->count(); ++i )
-    {
-      if ( m_profileKeyboardProfileCombo->itemData( i ).toString() == prevId )
-      { m_profileKeyboardProfileCombo->setCurrentIndex( i ); break; }
-    }
+    const int idx = m_profileKeyboardProfileCombo->findData( prevId );
+    if ( idx >= 0 )
+      m_profileKeyboardProfileCombo->setCurrentIndex( idx );
   }
   m_profileKeyboardProfileCombo->blockSignals( false );
 
@@ -2466,35 +2405,8 @@ void MainWindow::onCpuCoresChanged( int value )
 
 void MainWindow::updateKeyboardEditorFromProfile( const QString &keyboardProfileId )
 {
-  // Update keyboard tab combo
-  if ( m_keyboardProfileCombo )
-  {
-    m_keyboardProfileCombo->blockSignals( true );
-    for ( int i = 0; i < m_keyboardProfileCombo->count(); ++i )
-    {
-      if ( m_keyboardProfileCombo->itemData( i ).toString() == keyboardProfileId )
-      {
-        m_keyboardProfileCombo->setCurrentIndex( i );
-        break;
-      }
-    }
-    m_keyboardProfileCombo->blockSignals( false );
-  }
-
-  // Update profile-page keyboard combo
-  if ( m_profileKeyboardProfileCombo )
-  {
-    m_profileKeyboardProfileCombo->blockSignals( true );
-    for ( int i = 0; i < m_profileKeyboardProfileCombo->count(); ++i )
-    {
-      if ( m_profileKeyboardProfileCombo->itemData( i ).toString() == keyboardProfileId )
-      {
-        m_profileKeyboardProfileCombo->setCurrentIndex( i );
-        break;
-      }
-    }
-    m_profileKeyboardProfileCombo->blockSignals( false );
-  }
+  selectComboByData( m_keyboardProfileCombo, keyboardProfileId );
+  selectComboByData( m_profileKeyboardProfileCombo, keyboardProfileId );
 
   // Update the keyboard visualizer without writing to hardware
   QString json = m_profileManager->getKeyboardProfile( keyboardProfileId );
@@ -2529,36 +2441,9 @@ void MainWindow::updateKeyboardEditorFromProfile( const QString &keyboardProfile
 
 void MainWindow::updateFanEditorFromProfile( const QString &fanProfileId )
 {
-  // Update fan tab combo
-  if ( m_fanControlTab && m_fanControlTab->fanProfileCombo() )
-  {
-    auto *combo = m_fanControlTab->fanProfileCombo();
-    combo->blockSignals( true );
-    for ( int i = 0; i < combo->count(); ++i )
-    {
-      if ( combo->itemData( i ).toString() == fanProfileId )
-      {
-        combo->setCurrentIndex( i );
-        break;
-      }
-    }
-    combo->blockSignals( false );
-  }
-
-  // Update profile-page fan combo
-  if ( m_profileFanProfileCombo )
-  {
-    m_profileFanProfileCombo->blockSignals( true );
-    for ( int i = 0; i < m_profileFanProfileCombo->count(); ++i )
-    {
-      if ( m_profileFanProfileCombo->itemData( i ).toString() == fanProfileId )
-      {
-        m_profileFanProfileCombo->setCurrentIndex( i );
-        break;
-      }
-    }
-    m_profileFanProfileCombo->blockSignals( false );
-  }
+  if ( m_fanControlTab )
+    selectComboByData( m_fanControlTab->fanProfileCombo(), fanProfileId );
+  selectComboByData( m_profileFanProfileCombo, fanProfileId );
 
   // Load fan curve data into editors without writing to hardware
   onFanProfileChanged( fanProfileId );
@@ -2566,8 +2451,7 @@ void MainWindow::updateFanEditorFromProfile( const QString &fanProfileId )
 
 void MainWindow::onMaxFrequencyChanged( int value )
 {
-  double freqGHz = value / 1000000.0;  // Convert kHz to GHz for display
-  m_maxFrequencyValue->setText( QString::number( freqGHz, 'f', 2 ) + " GHz" );
+  m_maxFrequencyValue->setText( formatFreqGHz( value ) );
 }
 
 void MainWindow::onODMPowerLimit1Changed( int value )
@@ -2700,23 +2584,12 @@ void MainWindow::loadProfileDetails( const QString &profileId )
     m_profileLidCloseAction->setCurrentIndex( lidIdx >= 0 ? lidIdx : 0 );
   }
 
-  if ( obj.contains( "display" ) && obj["display"].isObject() )
+  if ( !display.isEmpty() )
   {
-    QJsonObject displayObj = obj["display"].toObject();
-
-
-    if ( displayObj.contains( "brightness" ) )
-    {
-      int brightness = displayObj["brightness"].toInt( 100 );
-      m_brightnessSlider->setValue( brightness );
-    }
-
-
-    if ( displayObj.contains( "useBrightness" ) )
-    {
-      bool useBrightness = displayObj["useBrightness"].toBool( false );
-      m_setBrightnessCheckBox->setChecked( useBrightness );
-    }
+    if ( display.contains( "brightness" ) )
+      m_brightnessSlider->setValue( display["brightness"].toInt( 100 ) );
+    if ( display.contains( "useBrightness" ) )
+      m_setBrightnessCheckBox->setChecked( display["useBrightness"].toBool( false ) );
   }
 
   // Load Fan Control settings (nested in fan object)
@@ -2732,17 +2605,8 @@ void MainWindow::loadProfileDetails( const QString &profileId )
 
     if ( fanObj.contains( "fanProfile" ) )
     {
-      QString fanProfileRef = fanObj["fanProfile"].toString( "fan-balanced" );
-      int idx = -1;
-      for ( int i = 0; i < m_profileFanProfileCombo->count(); ++i )
-      {
-        if ( m_profileFanProfileCombo->itemData( i ).toString() == fanProfileRef )
-        {
-          idx = i;
-          break;
-        }
-      }
-
+      const QString fanProfileRef = fanObj["fanProfile"].toString( "fan-balanced" );
+      const int idx = m_profileFanProfileCombo->findData( fanProfileRef );
       if ( idx >= 0 )
       {
         m_profileFanProfileCombo->setCurrentIndex( idx );
@@ -2859,9 +2723,9 @@ void MainWindow::loadProfileDetails( const QString &profileId )
           if ( reqMaxKHz >= 0 )
             m_maxFrequencySlider->setValue( reqMaxKHz );
           if ( m_minFrequencyValue )
-            m_minFrequencyValue->setText( QString( "%1 GHz" ).arg( m_minFrequencySlider->value() / 1000000.0, 0, 'f', 2 ) );
+            m_minFrequencyValue->setText( formatFreqGHz( m_minFrequencySlider->value() ) );
           if ( m_maxFrequencyValue )
-            m_maxFrequencyValue->setText( QString( "%1 GHz" ).arg( m_maxFrequencySlider->value() / 1000000.0, 0, 'f', 2 ) );
+            m_maxFrequencyValue->setText( formatFreqGHz( m_maxFrequencySlider->value() ) );
         } );
     }
 
@@ -2996,14 +2860,8 @@ void MainWindow::loadProfileDetails( const QString &profileId )
   // Load Keyboard settings - check for embedded keyboard profile name
   if ( obj.contains( "selectedKeyboardProfile" ) )
   {
-    QString keyboardProfileId = obj["selectedKeyboardProfile"].toString();
-    // Find by ID in combo userData
-    int idx = -1;
-    for ( int i = 0; i < m_profileKeyboardProfileCombo->count(); ++i )
-    {
-      if ( m_profileKeyboardProfileCombo->itemData( i ).toString() == keyboardProfileId )
-      { idx = i; break; }
-    }
+    const QString keyboardProfileId = obj["selectedKeyboardProfile"].toString();
+    const int idx = m_profileKeyboardProfileCombo->findData( keyboardProfileId );
     if ( idx >= 0 )
     {
       m_profileKeyboardProfileCombo->setCurrentIndex( idx );
@@ -3079,11 +2937,6 @@ void MainWindow::loadProfileDetails( const QString &profileId )
   if ( m_batteryButton ) m_batteryButton->setChecked( batteryAssigned );
   if ( m_waterCoolerButton ) m_waterCoolerButton->setChecked( wcAssigned );
 
-  // Store the loaded power state assignments
-  m_loadedMainsAssignment = mainsAssigned;
-  m_loadedBatteryAssignment = batteryAssigned;
-  m_loadedWaterCoolerAssignment = wcAssigned;
-
   } // QSignalBlockers release here
 
   // Set initial auto control state for water cooler
@@ -3094,7 +2947,7 @@ void MainWindow::loadProfileDetails( const QString &profileId )
   onBrightnessSliderChanged( m_brightnessSlider->value() );
   onCpuCoresChanged( m_cpuCoresSlider->value() );
   if ( m_minFrequencyValue && m_minFrequencySlider )
-    m_minFrequencyValue->setText( QString::number( m_minFrequencySlider->value() / 1000000.0, 'f', 2 ) + " GHz" );
+    m_minFrequencyValue->setText( formatFreqGHz( m_minFrequencySlider->value() ) );
   onMaxFrequencyChanged( m_maxFrequencySlider->value() );
   onODMPowerLimit1Changed( m_odmPowerLimit1Slider->value() );
   onODMPowerLimit2Changed( m_odmPowerLimit2Slider->value() );
@@ -3424,9 +3277,9 @@ void MainWindow::fetchStartupCapabilities()
           m_maxFrequencySlider->setMinimum( m_cpuMinFreqKHz );
           m_maxFrequencySlider->setMaximum( m_cpuMaxFreqKHz );
           if ( m_minFrequencyValue )
-            m_minFrequencyValue->setText( QString( "%1 GHz" ).arg( m_minFrequencySlider->value() / 1000000.0, 0, 'f', 2 ) );
+            m_minFrequencyValue->setText( formatFreqGHz( m_minFrequencySlider->value() ) );
           if ( m_maxFrequencyValue )
-            m_maxFrequencyValue->setText( QString( "%1 GHz" ).arg( m_maxFrequencySlider->value() / 1000000.0, 0, 'f', 2 ) );
+            m_maxFrequencyValue->setText( formatFreqGHz( m_maxFrequencySlider->value() ) );
         }
       }
     }
@@ -3514,34 +3367,6 @@ void MainWindow::rebuildRefreshRateCombo( int selectedHz )
   m_profileRefreshRate->setCurrentIndex( qMax( 0, idx ) );
 }
 
-void MainWindow::refreshCtgpCapabilities()
-{
-  if ( !m_UccdClient || !m_UccdClient->isConnected() )
-  {
-    m_cTGPAdjustmentSupported = false;
-    m_nvidiaPowerCtrlAvailable = false;
-    m_gpuDefaultPowerLimit = 0;
-    m_gpuMaxPowerLimit = 0;
-    updateCtgpVisibility();
-    return;
-  }
-
-  readUccdBatch( this, {
-    QStringLiteral( "GetCTGPAdjustmentSupported" ),
-    QStringLiteral( "GetNVIDIAPowerCTRLAvailable" ),
-    QStringLiteral( "GetNVIDIAPowerCTRLDefaultPowerLimit" ),
-    QStringLiteral( "GetNVIDIAPowerCTRLMaxPowerLimit" )
-  }, [this]( const QVariantMap &values ) {
-    if ( m_closing )
-      return;
-    m_cTGPAdjustmentSupported = values.value( QStringLiteral( "GetCTGPAdjustmentSupported" ) ).toBool();
-    m_nvidiaPowerCtrlAvailable = values.value( QStringLiteral( "GetNVIDIAPowerCTRLAvailable" ) ).toBool();
-    m_gpuDefaultPowerLimit = values.value( QStringLiteral( "GetNVIDIAPowerCTRLDefaultPowerLimit" ) ).toInt();
-    m_gpuMaxPowerLimit = values.value( QStringLiteral( "GetNVIDIAPowerCTRLMaxPowerLimit" ) ).toInt();
-    updateCtgpVisibility();
-  } );
-}
-
 bool MainWindow::hasValidCtgpRange( int &defaultPower, int &maxPower ) const
 {
   if ( !m_cTGPAdjustmentSupported || !m_nvidiaPowerCtrlAvailable )
@@ -3600,8 +3425,12 @@ void MainWindow::updateButtonStates( void)
 
 QString MainWindow::buildProfileJSON() const
 {
-  QString profileId   = m_profileCombo->currentData().toString();
-  QString profileName = m_profileCombo->currentText();
+  const QString profileId   = m_profileCombo->currentData().toString();
+  const QString profileName = m_profileCombo->currentText();
+  const QJsonObject existingObj = m_profileManager
+    ? QJsonDocument::fromJson( m_profileManager->getProfileDetails( profileId ).toUtf8() ).object()
+    : QJsonObject();
+  const QJsonObject existingCpu = existingObj.value( "cpu" ).toObject();
 
   QJsonObject profileObj;
   profileObj["id"]          = profileId;
@@ -3609,7 +3438,7 @@ QString MainWindow::buildProfileJSON() const
   profileObj["description"] = m_descriptionEdit->toPlainText();
 
   // Brightness
-  QJsonObject displayObj = QJsonDocument::fromJson(m_profileManager->getProfileDetails(profileId).toUtf8()).object()["display"].toObject();
+  QJsonObject displayObj = existingObj.value( "display" ).toObject();
   const bool useBrightness = m_setBrightnessCheckBox->isChecked();
   displayObj["useBrightness"] = useBrightness;
   if ( useBrightness )
@@ -3647,7 +3476,9 @@ QString MainWindow::buildProfileJSON() const
   QJsonObject sourceFan;
   if (m_currentLoadedProfile == m_profileManager->activeProfileId()) {
     if (auto runtime = m_UccdClient->getActiveProfileJSON())
-      sourceFan = QJsonDocument::fromJson(QByteArray::fromStdString(*runtime)).object()["fan"].toObject();
+      sourceFan = QJsonDocument::fromJson(QByteArray::fromRawData(runtime->data(), static_cast<qsizetype>(runtime->size()))).object()["fan"].toObject();
+  } else if (m_currentLoadedProfile == profileId) {
+    sourceFan = existingObj.value("fan").toObject();
   } else {
     sourceFan = QJsonDocument::fromJson(m_profileManager->getProfileDetails(m_currentLoadedProfile).toUtf8()).object()["fan"].toObject();
   }
@@ -3673,26 +3504,18 @@ QString MainWindow::buildProfileJSON() const
   {
     cpuObj["hwpDynamicBoost"]           = m_hwpDynamicBoostCheckBox->isChecked();
   }
-  else if ( m_profileManager )
+  else if ( existingCpu.contains( "hwpDynamicBoost" ) && existingCpu.value( "hwpDynamicBoost" ).isBool() )
   {
-    const QJsonObject existingCpu =
-      QJsonDocument::fromJson( m_profileManager->getProfileDetails( profileId ).toUtf8() )
-        .object().value( "cpu" ).toObject();
-    if ( existingCpu.contains( "hwpDynamicBoost" ) && existingCpu.value( "hwpDynamicBoost" ).isBool() )
-      cpuObj["hwpDynamicBoost"] = existingCpu.value( "hwpDynamicBoost" );
+    cpuObj["hwpDynamicBoost"] = existingCpu.value( "hwpDynamicBoost" );
   }
   if ( m_tccSupported && m_cpuMaxTempCheckBox && m_cpuMaxTempSlider )
   {
     if ( m_cpuMaxTempCheckBox->isChecked() )
       cpuObj["maxTempC"] = std::clamp( m_cpuMaxTempSlider->value(), m_tccMinC, m_tccMaxC );
   }
-  else if ( m_profileManager )
+  else if ( existingCpu.contains( "maxTempC" ) && existingCpu.value( "maxTempC" ).isDouble() )
   {
-    const QJsonObject existingCpu =
-      QJsonDocument::fromJson( m_profileManager->getProfileDetails( profileId ).toUtf8() )
-        .object().value( "cpu" ).toObject();
-    if ( existingCpu.contains( "maxTempC" ) && existingCpu.value( "maxTempC" ).isDouble() )
-      cpuObj["maxTempC"] = existingCpu.value( "maxTempC" );
+    cpuObj["maxTempC"] = existingCpu.value( "maxTempC" );
   }
   profileObj["cpu"] = cpuObj;
 
@@ -3706,9 +3529,6 @@ QString MainWindow::buildProfileJSON() const
   profileObj["odmPowerLimits"] = odmObj;
 
   // GPU Power (cTGP) - embed cTGP offset directly in the profile
-  const QJsonObject existingObj = m_profileManager
-    ? QJsonDocument::fromJson( m_profileManager->getProfileDetails( profileId ).toUtf8() ).object()
-    : QJsonObject();
   int ctgpDefaultPower = 0;
   int ctgpMaxPower = 0;
   if ( m_ctgpSlider && hasValidCtgpRange( ctgpDefaultPower, ctgpMaxPower ) )
@@ -3891,34 +3711,6 @@ void MainWindow::onSaveFanProfilesClicked()
   saveFanPoints();
 }
 
-void MainWindow::onAddProfileClicked()
-{
-  // Generate a unique profile name
-  QString baseName = "New Profile";
-  QString profileName;
-  int counter = 1;
-
-  do {
-    profileName = QString("%1 %2").arg(baseName).arg(counter);
-    counter++;
-  } while (m_profileManager->allProfiles().contains(profileName));
-
-  // Create profile from default asynchronously
-  statusBar()->showMessage( QString("Creating profile '%1'...").arg(profileName) );
-  m_profileManager->createProfileFromDefaultAsync(profileName, this,
-    [this, profileName](const QString &profileJson, const QString &err) {
-      if (m_closing) return;
-      if (!profileJson.isEmpty()) {
-        statusBar()->showMessage( QString("Profile '%1' created successfully").arg(profileName) );
-        if (int newIndex = m_profileCombo->findText(profileName); newIndex != -1) {
-          m_profileCombo->setCurrentIndex(newIndex);
-        }
-      } else {
-        statusBar()->showMessage( err.isEmpty() ? QStringLiteral("Failed to create new profile.") : err, 5000 );
-        QMessageBox::warning(this, "Error", err.isEmpty() ? QStringLiteral("Failed to create new profile.") : err);
-      }
-    });
-}
 void MainWindow::onCopyProfileClicked()
 {
   QString current = m_profileCombo->currentText();
@@ -4192,49 +3984,25 @@ void MainWindow::onFanProfileChanged(const QString& fanProfileId)
 
     // Load CPU points
     if (obj.contains("tableCPU")) {
-      QJsonArray arr = obj["tableCPU"].toArray();
-      QVector<FanCurveEditorWidget::Point> cpuPoints;
-      for (const QJsonValue &v : arr) {
-        QJsonObject o = v.toObject();
-        double temp = o["temp"].toDouble();
-        double speed = o["speed"].toDouble();
-        cpuPoints.append({temp, speed});
-      }
-      if (m_fanControlTab->cpuEditor() && !cpuPoints.isEmpty()) {
+      const auto cpuPoints = parseFanCurvePoints(obj["tableCPU"].toArray());
+      if (m_fanControlTab->cpuEditor() && !cpuPoints.isEmpty())
         m_fanControlTab->cpuEditor()->setPoints(cpuPoints);
-      }
     }
 
     // Load GPU points
     if (obj.contains("tableGPU")) {
-      QJsonArray arr = obj["tableGPU"].toArray();
-      QVector<FanCurveEditorWidget::Point> gpuPoints;
-      for (const QJsonValue &v : arr) {
-        QJsonObject o = v.toObject();
-        double temp = o["temp"].toDouble();
-        double speed = o["speed"].toDouble();
-        gpuPoints.append({temp, speed});
-      }
-      if (m_fanControlTab->gpuEditor() && !gpuPoints.isEmpty()) {
+      const auto gpuPoints = parseFanCurvePoints(obj["tableGPU"].toArray());
+      if (m_fanControlTab->gpuEditor() && !gpuPoints.isEmpty())
         m_fanControlTab->gpuEditor()->setPoints(gpuPoints);
-      }
     }
 
     // Load water cooler fan points
     if (obj.contains("tableWaterCoolerFan")) {
-      QJsonArray arr = obj["tableWaterCoolerFan"].toArray();
-      QVector<FanCurveEditorWidget::Point> wcFanPoints;
-      for (const QJsonValue &v : arr) {
-        QJsonObject o = v.toObject();
-        double temp = o["temp"].toDouble();
-        double speed = o["speed"].toDouble();
-        wcFanPoints.append({temp, speed});
-      }
+      const auto wcFanPoints = parseFanCurvePoints(obj["tableWaterCoolerFan"].toArray());
       if (!wcFanPoints.isEmpty()) {
         hasWcFan = true;
-        if (m_fanControlTab->wcFanEditor()) {
+        if (m_fanControlTab->wcFanEditor())
           m_fanControlTab->wcFanEditor()->setPoints(wcFanPoints);
-        }
       }
     }
 
@@ -4270,7 +4038,6 @@ void MainWindow::onFanProfileChanged(const QString& fanProfileId)
     }
     const QSignalBlocker blocker(m_fanControlTab->wcFanEditor());
     m_fanControlTab->wcFanEditor()->setPoints(defaultWcFanPoints);
-    m_waterCoolerFanPoints.clear();
   }
   if (!hasPump && m_fanControlTab->pumpEditor()) {
     const QVector<PumpCurveEditorWidget::Point> defaultPumpPoints = {
@@ -4291,15 +4058,6 @@ void MainWindow::onFanProfileChanged(const QString& fanProfileId)
 
   // Update button states
   updateButtonStates();
-}
-
-void MainWindow::onCpuFanPointsChanged(const QVector<FanCurveEditorWidget::Point>& points)
-{
-  m_cpuFanPoints.clear();
-
-  for (const auto& p : points) {
-    m_cpuFanPoints.append({static_cast<int>(p.temp), static_cast<int>(p.duty)});
-  }
 }
 
 void MainWindow::reloadFanProfiles()
@@ -4389,10 +4147,7 @@ void MainWindow::onUccdConnectionChanged( bool connected )
       {
         if ( QComboBox *combo = it.value() )
         {
-          const QString fallback = ( it.key() == QLatin1String( "mode_button" ) )
-            ? QStringLiteral( "firmware" )
-            : QStringLiteral( "default" );
-          const QString prev = m_lastHotkeyActions.value( it.key(), fallback );
+          const QString prev = m_lastHotkeyActions.value( it.key(), defaultHotkeyAction( it.key() ) );
           const int prevIdx = combo->findData( prev );
           if ( prevIdx >= 0 )
           {
@@ -4424,22 +4179,6 @@ void MainWindow::onUccdConnectionChanged( bool connected )
 
   // Refresh button/widget enabled states
   updateButtonStates();
-}
-
-void MainWindow::onGpuFanPointsChanged(const QVector<FanCurveEditorWidget::Point>& points)
-{
-  m_gpuFanPoints.clear();
-  for (const auto& p : points) {
-    m_gpuFanPoints.append({static_cast<int>(p.temp), static_cast<int>(p.duty)});
-  }
-}
-
-void MainWindow::onWaterCoolerFanPointsChanged(const QVector<FanCurveEditorWidget::Point>& points)
-{
-  m_waterCoolerFanPoints.clear();
-  for (const auto& p : points) {
-    m_waterCoolerFanPoints.append({static_cast<int>(p.temp), static_cast<int>(p.duty)});
-  }
 }
 
 void MainWindow::onPumpPointsChanged(const QVector<PumpCurveEditorWidget::Point>& /*points*/)
@@ -4515,65 +4254,10 @@ void MainWindow::onApplyFanProfilesClicked()
   }
 
   QJsonObject root;
-  QJsonArray cpuArr;
-  QJsonArray gpuArr;
-
-  if ( m_fanControlTab->cpuEditor() )
-  {
-    const auto &cpuPoints = m_fanControlTab->cpuEditor()->points();
-    for ( const auto &p : cpuPoints )
-    {
-      QJsonObject o;
-      o["temp"] = qRound(p.temp);
-      o["speed"] = qRound(p.duty);
-      cpuArr.append( o );
-    }
-  }
-
-  if ( m_fanControlTab->gpuEditor() )
-  {
-    const auto &gpuPoints = m_fanControlTab->gpuEditor()->points();
-    for ( const auto &p : gpuPoints )
-    {
-      QJsonObject o;
-      o["temp"] = qRound(p.temp);
-      o["speed"] = qRound(p.duty);
-      gpuArr.append( o );
-    }
-  }
-
-  // Water cooler fan points
-  QJsonArray wcFanArr;
-  if ( m_fanControlTab->wcFanEditor() )
-  {
-    const auto &wcFanPoints = m_fanControlTab->wcFanEditor()->points();
-    for ( const auto &p : wcFanPoints )
-    {
-      QJsonObject o;
-      o["temp"] = qRound(p.temp);
-      o["speed"] = qRound(p.duty);
-      wcFanArr.append( o );
-    }
-  }
-
-  // Pump threshold points
-  QJsonArray pumpArr;
-  if ( m_fanControlTab->pumpEditor() )
-  {
-    const auto &pumpPoints = m_fanControlTab->pumpEditor()->points();
-    for ( const auto &p : pumpPoints )
-    {
-      QJsonObject o;
-      o["temp"] = qRound(p.temp);
-      o["speed"] = p.level;
-      pumpArr.append( o );
-    }
-  }
-
-  root[ "cpu" ] = cpuArr;
-  root[ "gpu" ] = gpuArr;
-  root[ "waterCoolerFan" ] = wcFanArr;
-  root[ "pump" ] = pumpArr;
+  root[ "cpu" ] = serializeFanCurvePoints( m_fanControlTab->cpuEditor(), true );
+  root[ "gpu" ] = serializeFanCurvePoints( m_fanControlTab->gpuEditor(), true );
+  root[ "waterCoolerFan" ] = serializeFanCurvePoints( m_fanControlTab->wcFanEditor(), true );
+  root[ "pump" ] = serializePumpCurvePoints( m_fanControlTab->pumpEditor(), true );
   if ( !m_currentFanProfile.isEmpty() )
     root[ "fanProfileId" ] = m_currentFanProfile;
 
@@ -4594,28 +4278,6 @@ void MainWindow::onApplyFanProfilesClicked()
       {
         statusBar()->showMessage( "Temporary fan profiles applied" );
 
-        // Keep an internal copy so UI actions like revert have the current values
-        m_cpuFanPoints.clear();
-        if ( m_fanControlTab && m_fanControlTab->cpuEditor() )
-        {
-          for ( const auto &p : m_fanControlTab->cpuEditor()->points() )
-            m_cpuFanPoints.append( { static_cast< int >( p.temp ), static_cast< int >( p.duty ) } );
-        }
-
-        m_gpuFanPoints.clear();
-        if ( m_fanControlTab && m_fanControlTab->gpuEditor() )
-        {
-          for ( const auto &p : m_fanControlTab->gpuEditor()->points() )
-            m_gpuFanPoints.append( { static_cast< int >( p.temp ), static_cast< int >( p.duty ) } );
-        }
-
-        m_waterCoolerFanPoints.clear();
-        if ( m_fanControlTab && m_fanControlTab->wcFanEditor() )
-        {
-          for ( const auto &p : m_fanControlTab->wcFanEditor()->points() )
-            m_waterCoolerFanPoints.append( { static_cast< int >( p.temp ), static_cast< int >( p.duty ) } );
-        }
-
         // Re-send the current water cooler enable state to the daemon so that
         // the profile apply (which may set enableWaterCooler from profile data)
         // doesn't override the user's current checkbox state.
@@ -4630,142 +4292,18 @@ void MainWindow::onApplyFanProfilesClicked()
     } );
 }
 
-void MainWindow::onRevertFanProfilesClicked()
-{
-  loadFanPoints();
-}
-
-void MainWindow::loadFanPoints()
-{
-  // Load fan profile JSON for the currently selected fan profile (if custom)
-  if ( m_currentFanProfile.isEmpty() ) return;
-
-  QString json = m_profileManager->getFanProfile( m_currentFanProfile );
-  QJsonDocument doc = QJsonDocument::fromJson(json.toUtf8());
-  if (doc.isObject()) {
-    QJsonObject obj = doc.object();
-    if (obj.contains("tableCPU")) {
-      QJsonArray arr = obj["tableCPU"].toArray();
-      m_cpuFanPoints.clear();
-      QVector<FanCurveEditorWidget::Point> cpuPoints;
-      for (const QJsonValue &v : arr) {
-        QJsonObject o = v.toObject();
-        int temp = o["temp"].toInt();
-        int speed = o["speed"].toInt();
-        m_cpuFanPoints.append({temp, speed});
-        cpuPoints.append({static_cast<double>(temp), static_cast<double>(speed)});
-      }
-      if (m_fanControlTab->cpuEditor()) {
-        m_fanControlTab->cpuEditor()->setPoints(cpuPoints);
-      }
-    }
-    if (obj.contains("tableGPU")) {
-      QJsonArray arr = obj["tableGPU"].toArray();
-      m_gpuFanPoints.clear();
-      QVector<FanCurveEditorWidget::Point> gpuPoints;
-      for (const QJsonValue &v : arr) {
-        QJsonObject o = v.toObject();
-        int temp = o["temp"].toInt();
-        int speed = o["speed"].toInt();
-        m_gpuFanPoints.append({temp, speed});
-        gpuPoints.append({static_cast<double>(temp), static_cast<double>(speed)});
-      }
-      if (m_fanControlTab->gpuEditor()) {
-        m_fanControlTab->gpuEditor()->setPoints(gpuPoints);
-      }
-    }
-    if (obj.contains("tableWaterCoolerFan")) {
-      QJsonArray arr = obj["tableWaterCoolerFan"].toArray();
-      m_waterCoolerFanPoints.clear();
-      QVector<FanCurveEditorWidget::Point> wcFanPoints;
-      for (const QJsonValue &v : arr) {
-        QJsonObject o = v.toObject();
-        int temp = o["temp"].toInt();
-        int speed = o["speed"].toInt();
-        m_waterCoolerFanPoints.append({temp, speed});
-        wcFanPoints.append({static_cast<double>(temp), static_cast<double>(speed)});
-      }
-      if (m_fanControlTab->wcFanEditor()) {
-        m_fanControlTab->wcFanEditor()->setPoints(wcFanPoints);
-      }
-    }
-    if (obj.contains("tablePump")) {
-      QJsonArray arr = obj["tablePump"].toArray();
-      QVector<PumpCurveEditorWidget::Point> pumpPoints;
-      for (const QJsonValue &v : arr) {
-        QJsonObject o = v.toObject();
-        double temp = o["temp"].toDouble();
-        int speed = o["speed"].toInt();
-        pumpPoints.append({temp, speed});
-      }
-      if (m_fanControlTab->pumpEditor() && !pumpPoints.isEmpty()) {
-        m_fanControlTab->pumpEditor()->setPoints(pumpPoints);
-      }
-    }
-  }
-}
-
-
 void MainWindow::saveFanPoints()
 {
   QJsonObject obj;
-
-  // Get CPU points from the editor
-  QJsonArray cpuArr;
-  if ( m_fanControlTab->cpuEditor() )
-  {
-    const auto& cpuPoints = m_fanControlTab->cpuEditor()->points();
-    for (const auto &p : cpuPoints) {
-      QJsonObject o;
-      o["temp"] = p.temp;
-      o["speed"] = p.duty;
-      cpuArr.append(o);
-    }
-  }
-  obj["tableCPU"] = cpuArr;
-
-  // Get GPU points from the editor
-  QJsonArray gpuArr;
-  if (m_fanControlTab->gpuEditor()) {
-    const auto& gpuPoints = m_fanControlTab->gpuEditor()->points();
-    for (const auto &p : gpuPoints) {
-      QJsonObject o;
-      o["temp"] = p.temp;
-      o["speed"] = p.duty;
-      gpuArr.append(o);
-    }
-  }
-  obj["tableGPU"] = gpuArr;
+  obj["tableCPU"] = serializeFanCurvePoints( m_fanControlTab->cpuEditor(), false );
+  obj["tableGPU"] = serializeFanCurvePoints( m_fanControlTab->gpuEditor(), false );
 
   const bool includeWaterCooler = m_loadedFanProfileHasWaterCooler
     || ( m_fanControlTab && m_fanControlTab->isWaterCoolerMode() );
   if ( includeWaterCooler )
   {
-    // Get water cooler fan points from the editor
-    QJsonArray wcFanArr;
-    if (m_fanControlTab->wcFanEditor()) {
-      const auto& wcFanPoints = m_fanControlTab->wcFanEditor()->points();
-      for (const auto &p : wcFanPoints) {
-        QJsonObject o;
-        o["temp"] = p.temp;
-        o["speed"] = p.duty;
-        wcFanArr.append(o);
-      }
-    }
-    obj["tableWaterCoolerFan"] = wcFanArr;
-
-    // Get pump points from the editor
-    QJsonArray pumpArr;
-    if (m_fanControlTab->pumpEditor()) {
-      const auto& pumpPoints = m_fanControlTab->pumpEditor()->points();
-      for (const auto &p : pumpPoints) {
-        QJsonObject o;
-        o["temp"] = p.temp;
-        o["speed"] = p.level;
-        pumpArr.append(o);
-      }
-    }
-    obj["tablePump"] = pumpArr;
+    obj["tableWaterCoolerFan"] = serializeFanCurvePoints( m_fanControlTab->wcFanEditor(), false );
+    obj["tablePump"] = serializePumpCurvePoints( m_fanControlTab->pumpEditor(), false );
   }
 
   QJsonDocument doc(obj);

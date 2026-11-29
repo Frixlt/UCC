@@ -70,6 +70,7 @@ namespace ucc
 
   protected:
   void showEvent( QShowEvent *event ) override;
+  void hideEvent( QHideEvent *event ) override;
 
 private slots:
     void onCpuTempChanged();
@@ -91,11 +92,6 @@ private slots:
     void onDGpuClockOffsetsChanged();
     void onCpuLimitsChanged();
     void onDGpuLimitsChanged();
-    void onWaterCoolerConnected();
-    void onWaterCoolerDisconnected();
-    void onWaterCoolerDiscoveryStarted();
-    void onWaterCoolerDiscoveryFinished();
-    void onWaterCoolerConnectionError(const QString &error);
 
   private:
     void setupUI();
@@ -112,6 +108,7 @@ private slots:
     QTimer *m_waterCoolerPollTimer = nullptr;
 
     bool m_driverHealthPending = false;
+    QTimer *m_driverHealthTimer = nullptr;
     QLabel *m_driverHealthBanner = nullptr;
 
     // Dashboard widgets
@@ -163,7 +160,6 @@ private slots:
     bool m_waterCoolerSupported = false;
 
     // System hardware info strings
-    QString m_laptopModel;
     QString m_cpuModel;
     QString m_dGpuModel;
     QString m_iGpuModel;
@@ -179,7 +175,5 @@ private slots:
     bool m_hasDGpuData = false;
     bool m_hasIGpuData = false;
 
-    // Theme colors
-    QString m_ringColorHex = "#d32f2f";  // Red for disconnected/disabled state
   };
 }

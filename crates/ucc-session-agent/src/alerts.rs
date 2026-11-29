@@ -28,18 +28,18 @@ impl DriverAlertState {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         let problem = if healthy {
-            String::new()
+            ""
         } else {
             status
                 .get("message")
                 .and_then(|v| v.as_str())
                 .unwrap_or("Kernel driver unavailable")
-                .to_string()
         };
 
         let mut close_id = None;
         if problem != self.current_problem {
-            self.current_problem = problem.clone();
+            self.current_problem.clear();
+            self.current_problem.push_str(problem);
             self.notified_problem.clear();
             self.generation += 1;
             self.pending = false;
@@ -58,12 +58,13 @@ impl DriverAlertState {
         }
 
         self.pending = true;
+        let problem_owned = problem.to_string();
         let act = match close_id {
             Some(id) => DriverAlertAction::Replace {
                 close_id: id,
-                problem,
+                problem: problem_owned,
             },
-            None => DriverAlertAction::Notify(problem),
+            None => DriverAlertAction::Notify(problem_owned),
         };
         (self.generation, act)
     }
@@ -116,14 +117,15 @@ impl PowerSourceAlertState {
             return false;
         }
         if self.source.is_empty() {
-            self.source = src.to_string();
-            self.announced = src.to_string();
+            self.source.push_str(src);
+            self.announced.push_str(src);
             return false;
         }
         if self.source == src {
             return false;
         }
-        self.source = src.to_string();
+        self.source.clear();
+        self.source.push_str(src);
         true
     }
 

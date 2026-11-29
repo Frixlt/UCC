@@ -66,7 +66,6 @@ public:
   QPushButton *saveButton()   const { return m_saveFanProfilesButton; }
   QPushButton *copyButton()   const { return m_copyFanProfileButton; }
   QPushButton *removeButton() const { return m_removeFanProfileButton; }
-  QPushButton *revertButton() const { return m_revertFanProfilesButton; }
 
   /** Update the water-cooler enable checkbox without re-triggering signals. */
   void setWaterCoolerEnabled( bool enabled );
@@ -100,7 +99,6 @@ signals:
   void waterCoolerManualChanged(bool automatic, const QString &message);
   void applyRequested();
   void saveRequested();
-  void revertRequested();
   void copyRequested();
   void removeRequested();
   void fanProfileChanged( const QString &fanProfileId );
@@ -137,7 +135,6 @@ private:
   QComboBox *m_fanProfileCombo = nullptr;
   QPushButton *m_applyFanProfilesButton = nullptr;
   QPushButton *m_saveFanProfilesButton = nullptr;
-  QPushButton *m_revertFanProfilesButton = nullptr;
   QPushButton *m_copyFanProfileButton = nullptr;
   QPushButton *m_removeFanProfileButton = nullptr;
   QStringList m_builtinFanProfiles;
