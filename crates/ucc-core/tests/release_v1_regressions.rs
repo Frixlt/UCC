@@ -2,10 +2,12 @@
 //! Regression tests for UCC-Revorked v1.0.0 Phase 1 (`ucc-core` P0/P1 fixes).
 
 use serde_json::json;
+use std::collections::BTreeMap;
 use ucc_core::{
-    default_mode_btn, CpuLimits, ExperimentalSettings, FanProfile, LegacyCpuDto, LegacyFanDto,
-    LegacyFanPointDto, LegacyOdmPowerLimitsDto, LegacyProfileDto, ProfileCpu, ProfileDisplay,
-    PumpPoint, TemperatureFilter, UccProfile, ValidationError, VALID_MODE_BUTTON_ACTIONS,
+    default_mode_btn, CpuLimits, ExperimentalSettings, FanControlLogic, FanLogicType, FanProfile,
+    LegacyCpuDto, LegacyFanDto, LegacyFanPointDto, LegacyOdmPowerLimitsDto, LegacyProfileDto,
+    ProfileCpu, ProfileDisplay, PumpPoint, TemperatureFilter, UccProfile, ValidationError,
+    VALID_HOTKEY_ACTIONS, VALID_HOTKEY_IDS, VALID_MODE_BUTTON_ACTIONS,
 };
 
 #[test]
@@ -430,4 +432,161 @@ fn r1_regressions_strict_sentinels_subnormal_alpha_and_dto_overflow() {
     let mut prof2 = UccProfile::new("p", "P");
     prof2.cpu.enabled_cores = Some(vec![u32::MAX]);
     assert!(LegacyProfileDto::to_json(&prof2).is_err());
+}
+
+#[test]
+fn regression_experimental_hotkey_actions_serde_and_validation() {
+    // 1. Default hotkey_actions is empty and omitted from JSON (skip_serializing_if = "BTreeMap::is_empty").
+    let def = ExperimentalSettings::default();
+    assert!(def.hotkey_actions.is_empty());
+    let def_val = serde_json::to_value(&def).unwrap();
+    assert!(
+        def_val.get("hotkeyActions").is_none(),
+        "empty hotkey_actions must be omitted from serialized JSON"
+    );
+    assert!(def_val.get("hotkey_actions").is_none());
+
+    // 2. camelCase `hotkeyActions` round-trip.
+    let raw = json!({
+        "modeButton0x00b0Action": "cycle_profiles",
+        "hotkeyActions": {
+            "fn_f2": "lock_screen",
+            "mode_button": "toggle_custom_max",
+            "camera": "toggle_webcam"
+        }
+    });
+    let parsed: ExperimentalSettings = serde_json::from_value(raw.clone()).unwrap();
+    assert_eq!(parsed.mode_button_0x00b0_action, "cycle_profiles");
+    assert_eq!(
+        parsed.hotkey_actions,
+        BTreeMap::from([
+            ("camera".to_string(), "toggle_webcam".to_string()),
+            ("fn_f2".to_string(), "lock_screen".to_string()),
+            ("mode_button".to_string(), "toggle_custom_max".to_string()),
+        ])
+    );
+    assert!(parsed.validate().is_ok());
+    let roundtripped = serde_json::to_value(&parsed).unwrap();
+    assert_eq!(roundtripped, raw);
+    assert!(roundtripped.get("hotkey_actions").is_none());
+
+    // 3. Validation accepts every VALID_HOTKEY_IDS x VALID_HOTKEY_ACTIONS combination.
+    for &key in VALID_HOTKEY_IDS {
+        for &action in VALID_HOTKEY_ACTIONS {
+            let mut settings = ExperimentalSettings::default();
+            settings
+                .hotkey_actions
+                .insert(key.to_string(), action.to_string());
+            assert!(
+                settings.validate().is_ok(),
+                "valid hotkey mapping ({key} -> {action}) must pass validate()"
+            );
+        }
+    }
+
+    // 4. Validation rejects invalid hotkey keys.
+    for bad_key in ["", "fn_f1", "FN_F2", "mode_button\n", "unknown_hotkey"] {
+        let mut settings = ExperimentalSettings::default();
+        settings
+            .hotkey_actions
+            .insert(bad_key.to_string(), "default".to_string());
+        assert!(
+            settings.validate().is_err(),
+            "invalid hotkeyActions key '{bad_key}' must be rejected"
+        );
+    }
+
+    // 5. Validation rejects invalid hotkey actions.
+    for bad_action in ["", "DEFAULT", "reboot", "emit_key_f21", "lock_screen\n"] {
+        let mut settings = ExperimentalSettings::default();
+        settings
+            .hotkey_actions
+            .insert("fn_f2".to_string(), bad_action.to_string());
+        assert!(
+            settings.validate().is_err(),
+            "invalid hotkeyActions action '{bad_action}' must be rejected"
+        );
+    }
+}
+
+#[test]
+fn regression_profile_cpu_rejects_simultaneous_concrete_freq_and_sentinel() {
+    for sentinel in [-1, -2] {
+        let min_both = ProfileCpu {
+            min_freq_khz: Some(800_000),
+            min_freq_sentinel: Some(sentinel),
+            ..ProfileCpu::default()
+        };
+        assert!(
+            min_both.validate(&[]).is_err(),
+            "simultaneous min_freq_khz + min_freq_sentinel={sentinel} must fail validate()"
+        );
+
+        let max_both = ProfileCpu {
+            max_freq_khz: Some(3_200_000),
+            max_freq_sentinel: Some(sentinel),
+            ..ProfileCpu::default()
+        };
+        assert!(
+            max_both.validate(&[]).is_err(),
+            "simultaneous max_freq_khz + max_freq_sentinel={sentinel} must fail validate()"
+        );
+
+        let mut prof = UccProfile::new("freq-conflict", "Freq Conflict");
+        prof.cpu = min_both;
+        assert!(
+            prof.validate().is_err(),
+            "UccProfile::validate() must reject simultaneous min_freq_khz + sentinel={sentinel}"
+        );
+        prof.cpu = max_both;
+        assert!(
+            prof.validate().is_err(),
+            "UccProfile::validate() must reject simultaneous max_freq_khz + sentinel={sentinel}"
+        );
+    }
+
+    // Mutually exclusive concrete frequencies or sentinels remain valid.
+    let concrete_only = ProfileCpu {
+        min_freq_khz: Some(800_000),
+        max_freq_khz: Some(3_200_000),
+        ..ProfileCpu::default()
+    };
+    assert!(concrete_only.validate(&[]).is_ok());
+
+    let sentinel_only = ProfileCpu {
+        min_freq_sentinel: Some(-1),
+        max_freq_sentinel: Some(-2),
+        ..ProfileCpu::default()
+    };
+    assert!(sentinel_only.validate(&[]).is_ok());
+}
+
+#[test]
+fn regression_fan_control_empty_curve_thermal_safety_override() {
+    for logic_type in [FanLogicType::Cpu, FanLogicType::Gpu] {
+        // Overheat (>= 90C) forces 100% in report_temperature() while report_temperature_checked() returns None.
+        for temp in [FanControlLogic::OVERHEAT_TEMPERATURE_C, 95] {
+            let mut logic = FanControlLogic::new(FanProfile::new("empty", "Empty"), logic_type);
+            assert_eq!(logic.report_temperature_checked(temp), None);
+            assert_eq!(logic.report_temperature(temp), 100);
+            assert_eq!(logic.speed_percent(), 100);
+        }
+
+        // Critical (>= 85C, < 90C) enforces high (>= 80%) fan in report_temperature() while checked returns None.
+        for temp in [FanControlLogic::CRITICAL_TEMPERATURE_C, 89] {
+            let mut logic = FanControlLogic::new(FanProfile::new("empty", "Empty"), logic_type);
+            assert_eq!(logic.report_temperature_checked(temp), None);
+            let speed = logic.report_temperature(temp);
+            assert_eq!(speed, 80);
+            assert_eq!(logic.speed_percent(), 80);
+        }
+
+        // Below critical (< 85C) returns 0% on empty curve while checked still returns None.
+        for temp in [60, FanControlLogic::CRITICAL_TEMPERATURE_C - 1] {
+            let mut logic = FanControlLogic::new(FanProfile::new("empty", "Empty"), logic_type);
+            assert_eq!(logic.report_temperature_checked(temp), None);
+            assert_eq!(logic.report_temperature(temp), 0);
+            assert_eq!(logic.speed_percent(), 0);
+        }
+    }
 }

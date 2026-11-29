@@ -24,34 +24,48 @@
 ### 2.1 `PlatformBackend` (`crates/ucc-hardware/src/platform.rs`, зона Агента 1)
 Сохранить существующие сигнатуры:
 - `fn read_tcc_offset(&self) -> Result<u8, PlatformError>` (возвращает offset в °C от TjMax, например `10` для `95 °C` при `TjMax=105`; на `0x1A` читает `0x0463 & 0x7F`).
-- `fn set_tcc_offset(&self, offset_c: u8) -> Result<(), PlatformError>` (на `0x1A` пишет `0x80 | offset_c` в `0x0786`, допустимый диапазон `0..=40`, на `0x1A` пользовательский `80..=95 °C` -> `offset 10..=25`).
+- `fn set_tcc_offset(&self, offset_c: u8) -> Result<(), PlatformError>` (на `0x1A` пишет `0x80 | offset_c` в `0x0786`, допустимый диапазон `0..=40`, на `0x1A` пользовательский `80..=105 °C` -> `offset 0..=25`).
 
 Добавить методы с дефолтной реализацией `Err(PlatformError::Unsupported(...))` (чтобы все моки в `uccd` и тестах компилировались без поломок):
 - `fn read_dynamic_boost_watts(&self) -> Result<i32, PlatformError>` (на `0x1A` читает `0x07D5` live или `0x0746`).
 - `fn set_dynamic_boost_watts(&self, watts: i32) -> Result<(), PlatformError>` (на `0x1A` пишет `0x0743 BIT(1)`, `0x0745 = 0xFF/0x00`, `0x0746 = watts`, `PWDB`).
 - `fn read_pmsc_mode(&self) -> Result<&'static str, PlatformError>` (возвращает строго одно из: `"office"`, `"gaming"`, `"turbo"`, `"custom"`).
 
-### 2.2 Схема профиля и настроек (`crates/ucc-core/`, зона Агента 2; читается в `ucc-gui/`, зона Агента 3)
+### 2.2 Схема профиля и настроек (`crates/ucc-core/`, `crates/ucc-config/`, зона Агента 2; читается в `ucc-gui/`, зона Агента 3)
 - В `ProfileCpu` (`cpu` в JSON профиля):
-  - `#[serde(rename = "maxTempC", default, skip_serializing_if = "Option::is_none")] pub max_temp_c: Option<u8>` — диапазон `80..=95` (`None` = не менять TCC).
+  - `#[serde(rename = "maxTempC", default, skip_serializing_if = "Option::is_none")] pub max_temp_c: Option<u8>` — диапазон `80..=105` (`None` = не менять TCC).
 - В `UccProfile` (JSON профиля):
   - `nvidia_ctgp_offset: Option<i32>` — валидация `0..=1000`.
   - `#[serde(rename = "nvidiaDynamicBoostW", default, skip_serializing_if = "Option::is_none")] pub nvidia_dynamic_boost_w: Option<u8>` — диапазон `0..=25`.
 - В `UccSettings` (`settings.json`):
+  - Persisted поля верхнего уровня (все `Option<T>`, `skip_serializing_if = "Option::is_none"`):
+    - `waterCoolerEnabled: Option<bool>` — состояние переключателя СЖО (`EnableWaterCooler`).
+    - `waterCoolerLed: Option<serde_json::Value>` — настройки RGB LED СЖО (`{"red", "green", "blue", "ledMode"}` или `{"off": true}`).
+    - `fnLockEnabled: Option<bool>` — состояние Fn-Lock (`SetFnLockStatus`), восстанавливается в sysfs после перезапуска и выхода из сна.
+    - `sensorDataCollection: Option<bool>` — флаг сбора телеметрии (`SetSensorDataCollectionStatus`).
+    - `dgpuD0Metrics: Option<bool>` — флаг опроса D0-метрик dGPU (`SetDGpuD0Metrics`).
+    - `monitorHistoryHorizonSeconds: Option<i32>` — горизонт истории мониторинга в секундах (`SetMonitorHistoryHorizon`, валидация `1..=86400`).
   - `#[serde(default)] pub experimental: ExperimentalSettings`
-  - `ExperimentalSettings { #[serde(rename = "modeButton0x00b0Action", default = "default_mode_btn")] pub mode_button_0x00b0_action: String }`
-  - Допустимые значения: `"firmware"` (по умолчанию), `"cycle_profiles"`, `"toggle_custom_max"`, `"emit_key_f14"`.
+  - `ExperimentalSettings`:
+    - `#[serde(rename = "modeButton0x00b0Action", default = "default_mode_btn")] pub mode_button_0x00b0_action: String` — допустимые значения (`VALID_MODE_BUTTON_ACTIONS`): `"firmware"` (по умолчанию), `"cycle_profiles"`, `"toggle_custom_max"`, `"emit_key_f14"`.
+    - `#[serde(rename = "hotkeyActions", default, skip_serializing_if = "BTreeMap::is_empty")] pub hotkey_actions: BTreeMap<String, String>` — таблица переназначения WMI-клавиш:
+      - 7 допустимых ключей (`VALID_HOTKEY_IDS`): `"fn_f2"`, `"fn_f4"`, `"fn_f6"`, `"fn_f7"`, `"camera"`, `"fan_boost"`, `"mode_button"`.
+      - 16 допустимых действий (`VALID_HOTKEY_ACTIONS`): `"default"`, `"firmware"`, `"disabled"`, `"lock_screen"`, `"cycle_profiles"`, `"toggle_custom_max"`, `"toggle_webcam"`, `"toggle_win_lock"`, `"emit_key_f13"`, `"emit_key_f14"`, `"emit_key_f15"`, `"emit_key_f16"`, `"emit_key_f17"`, `"emit_key_f18"`, `"emit_key_f19"`, `"emit_key_f20"`.
 
-### 2.3 D-Bus контракт (`com.uniwill.uccd`, зона Агента 2 + клиент в `libucc-dbus`, зона Агента 3)
+### 2.3 D-Bus/IPC контракт (`com.uniwill.uccd`, зона Агента 2 + клиент в `libucc-dbus`, зона Агента 3)
 1. **`GetCpuPowerValuesJSON() -> s`** — сохранить существующие поля (`powerDraw`, `maxPowerLimit`) и добавить опциональные:
    - `"pl1W": i32`, `"pl2W": i32`, `"pl4W": i32`, `"tccLimitC": i32`, `"pmscMode": "office"|"gaming"|"turbo"|"custom"`.
 2. **`GetDGpuInfoValuesJSON() -> s`** — сохранить существующие поля и добавить опциональные:
    - `"ctgpW": i32`, `"dynamicBoostW": i32`.
-3. **`GetSystemInfoJSON() -> s`** — добавить:
-   - `"tccSupported": bool`, `"tccMinC": 80`, `"tccMaxC": 95`.
-4. **Новые экспериментальные методы (Polkit `ManageHardware` для записи, `Read` для чтения):**
-   - `GetModeButtonAction() -> s`
-   - `SetModeButtonAction(action: s) -> b`
+3. **`GetSystemInfoJSON() -> s`** — добавить TCC-поля:
+   - `"tccSupported": bool`.
+   - `"tccMinC": 80`, `"tccMaxC": 105` (присутствуют при `tccSupported == true`).
+   - `"tccOffset": i32`, `"tccLimitC": i32` (присутствуют при успешном чтении текущего TCC offset; `tccLimitC = 105 - tccOffset`).
+4. **Экспериментальные методы и ремаппер горячих клавиш (Polkit/IPC `Read` для чтения, `ManageHardware` для записи):**
+   - `GetModeButtonAction() -> s` (`Read`)
+   - `SetModeButtonAction(action: s) -> b` (`ManageHardware`)
+   - `GetHotkeyActionsJSON() -> s` (`Read`) — возвращает JSON-объект для всех 7 ключей `VALID_HOTKEY_IDS`.
+   - `SetHotkeyAction(key: s, action: s) -> b` (`ManageHardware`) — валидирует `key ∈ VALID_HOTKEY_IDS`, `action ∈ VALID_HOTKEY_ACTIONS`, сохраняет в `experimental.hotkeyActions`.
 
 ---
 

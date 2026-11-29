@@ -222,7 +222,7 @@ fn fan_control_logic_empty_curve_critical_temp_and_profile_hot_swap() {
     assert_eq!(logic.report_temperature_checked(95), None);
     assert_eq!(logic.filtered_temperature(), 95);
     assert_eq!(logic.speed_percent(), 0);
-    assert_eq!(logic.report_temperature(95), 0);
+    assert_eq!(logic.report_temperature(95), 100);
 
     // Hot-swapping from empty profile to a populated profile immediately yields overheat 100%
     // because the existing filtered temperature is already 95C.

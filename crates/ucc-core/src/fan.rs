@@ -109,15 +109,15 @@ impl FanCurve {
             }
 
             if temp > prev.temp && temp < entry.temp {
-                let temp_diff = i128::from(entry.temp) - i128::from(prev.temp);
+                let temp_diff = i64::from(entry.temp) - i64::from(prev.temp);
                 if temp_diff == 0 || prev.speed == entry.speed {
                     return prev.speed as i32;
                 }
-                let dt = i128::from(temp) - i128::from(prev.temp);
-                let ds = i128::from(entry.speed) - i128::from(prev.speed);
+                let dt = i64::from(temp) - i64::from(prev.temp);
+                let ds = i64::from(entry.speed) - i64::from(prev.speed);
                 // Exact non-negative rational value: (prev.speed * temp_diff + dt * ds) / temp_diff.
                 // Round half away from zero: (2 * total_num + temp_diff) / (2 * temp_diff).
-                let total_num = i128::from(prev.speed) * temp_diff + dt * ds;
+                let total_num = i64::from(prev.speed) * temp_diff + dt * ds;
                 return ((total_num * 2 + temp_diff) / (2 * temp_diff)) as i32;
             }
         }

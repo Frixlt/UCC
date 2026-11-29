@@ -407,3 +407,198 @@ fn legacy_settings_parser_uses_checked_i32_conversion() {
         "overflowing i64 chargeEndThreshold must not silently truncate via `as i32`"
     );
 }
+
+#[test]
+fn typed_persistence_fields_roundtrip_without_extra_and_skip_when_none() {
+    const NEW_FIELD_KEYS: [&str; 6] = [
+        "waterCoolerEnabled",
+        "waterCoolerLed",
+        "fnLockEnabled",
+        "sensorDataCollection",
+        "dgpuD0Metrics",
+        "monitorHistoryHorizonSeconds",
+    ];
+
+    // 1. When all 6 fields are None (default), skip_serializing_if omits them from JSON.
+    let defaults = create_default_settings();
+    let default_json = defaults.to_json().expect("serialize default settings");
+    let default_val: Value = serde_json::from_str(&default_json).expect("parse default json");
+    let default_obj = default_val.as_object().expect("default settings object");
+    for key in NEW_FIELD_KEYS {
+        assert!(
+            !default_obj.contains_key(key),
+            "default settings must omit None field {key:?} via skip_serializing_if"
+        );
+    }
+
+    // 2. When populated, all 6 fields serialize under camelCase keys and deserialize
+    //    into typed struct fields rather than landing in `extra`.
+    let led_value = json!({
+        "red": 12,
+        "green": 34,
+        "blue": 56,
+        "ledMode": 2
+    });
+    let mut populated = create_default_settings();
+    populated.water_cooler_enabled = Some(true);
+    populated.water_cooler_led = Some(led_value.clone());
+    populated.fn_lock_enabled = Some(false);
+    populated.sensor_data_collection = Some(true);
+    populated.dgpu_d0_metrics = Some(true);
+    populated.monitor_history_horizon_seconds = Some(3600);
+
+    let serialized = populated.to_json().expect("serialize populated settings");
+    let serialized_val: Value = serde_json::from_str(&serialized).expect("parse serialized json");
+    let serialized_obj = serialized_val.as_object().expect("serialized object");
+    for key in NEW_FIELD_KEYS {
+        assert!(
+            serialized_obj.contains_key(key),
+            "serialized JSON must contain typed field {key:?}"
+        );
+    }
+
+    let restored = UccSettings::from_json(&serialized).expect("deserialize populated settings");
+    assert_eq!(restored.water_cooler_enabled, Some(true));
+    assert_eq!(restored.water_cooler_led, Some(led_value));
+    assert_eq!(restored.fn_lock_enabled, Some(false));
+    assert_eq!(restored.sensor_data_collection, Some(true));
+    assert_eq!(restored.dgpu_d0_metrics, Some(true));
+    assert_eq!(restored.monitor_history_horizon_seconds, Some(3600));
+    for key in NEW_FIELD_KEYS {
+        assert!(
+            !restored.extra.contains_key(key),
+            "typed field {key:?} must not land in UccSettings::extra"
+        );
+    }
+}
+
+#[test]
+fn validate_settings_enforces_hotkey_actions_horizon_and_water_cooler_led() {
+    // 1. experimental.hotkeyActions: invalid key or invalid action rejected; valid mapping accepted.
+    let mut bad_hotkey_id = create_default_settings();
+    bad_hotkey_id
+        .experimental
+        .hotkey_actions
+        .insert("unknown_key".to_string(), "default".to_string());
+    assert!(
+        ConfigManager::validate_settings(&bad_hotkey_id).is_err(),
+        "unknown experimental.hotkeyActions key must fail validation"
+    );
+
+    let mut bad_hotkey_action = create_default_settings();
+    bad_hotkey_action
+        .experimental
+        .hotkey_actions
+        .insert("fn_f2".to_string(), "invalid_hotkey_action".to_string());
+    assert!(
+        ConfigManager::validate_settings(&bad_hotkey_action).is_err(),
+        "unknown experimental.hotkeyActions action must fail validation"
+    );
+
+    let mut good_hotkeys = create_default_settings();
+    good_hotkeys
+        .experimental
+        .hotkey_actions
+        .insert("fn_f2".to_string(), "lock_screen".to_string());
+    good_hotkeys
+        .experimental
+        .hotkey_actions
+        .insert("mode_button".to_string(), "cycle_profiles".to_string());
+    ConfigManager::validate_settings(&good_hotkeys)
+        .expect("valid experimental.hotkeyActions should pass validation");
+
+    // 2. monitorHistoryHorizonSeconds: <= 0 or > 86400 rejected; 1..=86400 accepted.
+    for invalid_horizon in [-100, 0, 86_401] {
+        let mut settings = create_default_settings();
+        settings.monitor_history_horizon_seconds = Some(invalid_horizon);
+        assert!(
+            ConfigManager::validate_settings(&settings).is_err(),
+            "monitorHistoryHorizonSeconds={invalid_horizon} must fail validation"
+        );
+    }
+    for valid_horizon in [1, 3600, 86_400] {
+        let mut settings = create_default_settings();
+        settings.monitor_history_horizon_seconds = Some(valid_horizon);
+        ConfigManager::validate_settings(&settings).unwrap_or_else(|e| {
+            panic!("monitorHistoryHorizonSeconds={valid_horizon} should pass validation: {e}")
+        });
+    }
+
+    // 3. waterCoolerLed: malformed payloads rejected; {"off": true} and valid RGB+ledMode accepted.
+    let invalid_leds = [
+        json!({ "red": 300, "green": 100, "blue": 50, "ledMode": 0 }),
+        json!({ "red": -1, "green": 0, "blue": 0, "ledMode": 0 }),
+        json!("off"),
+        json!({ "red": "255", "green": 0, "blue": 0, "ledMode": 0 }),
+        json!({ "red": 10, "green": 20, "blue": 30, "ledMode": 4 }),
+        json!({ "red": 10, "green": 20, "blue": 30, "ledMode": -1 }),
+        json!({ "off": false }),
+    ];
+    for bad_led in invalid_leds {
+        let mut settings = create_default_settings();
+        settings.water_cooler_led = Some(bad_led.clone());
+        assert!(
+            ConfigManager::validate_settings(&settings).is_err(),
+            "malformed waterCoolerLed {bad_led} must fail validation"
+        );
+    }
+
+    let valid_leds = [
+        json!({ "off": true }),
+        json!({ "red": 0, "green": 128, "blue": 255, "ledMode": 0 }),
+        json!({ "red": 255, "green": 255, "blue": 255, "ledMode": 3 }),
+    ];
+    for good_led in valid_leds {
+        let mut settings = create_default_settings();
+        settings.water_cooler_led = Some(good_led.clone());
+        ConfigManager::validate_settings(&settings)
+            .unwrap_or_else(|e| panic!("valid waterCoolerLed {good_led} should pass: {e}"));
+    }
+}
+
+#[test]
+fn settings_json_allows_null_maps_and_backfills_missing_custom_fan_profile_id() {
+    let raw_json = r#"{
+        "stateMap": null,
+        "profiles": null,
+        "customFanProfiles": {
+            "quiet-custom": {
+                "name": "Quiet Custom",
+                "json": {
+                    "tableCPU": [{ "temp": 50, "speed": 25 }],
+                    "tableGPU": [{ "temp": 50, "speed": 20 }]
+                }
+            }
+        }
+    }"#;
+
+    let settings = UccSettings::from_json(raw_json).expect(
+        "settings.json with null stateMap/profiles and id-less customFanProfiles must deserialize",
+    );
+
+    assert!(
+        settings.state_map.is_empty(),
+        "null stateMap must deserialize to empty map"
+    );
+    assert!(
+        settings.profiles.is_empty(),
+        "null profiles must deserialize to empty map"
+    );
+
+    let custom_fans = settings
+        .custom_fan_profiles
+        .as_ref()
+        .expect("customFanProfiles should be Some");
+    let entry = custom_fans
+        .get("quiet-custom")
+        .expect("quiet-custom entry should be keyed by map key");
+    assert_eq!(
+        entry.id, "quiet-custom",
+        "omitted customFanProfiles entry id must be backfilled from map key"
+    );
+    assert_eq!(entry.name, "Quiet Custom");
+    assert_eq!(entry.json["tableCPU"][0]["speed"], json!(25));
+    assert!(!settings.extra.contains_key("stateMap"));
+    assert!(!settings.extra.contains_key("profiles"));
+    assert!(!settings.extra.contains_key("customFanProfiles"));
+}

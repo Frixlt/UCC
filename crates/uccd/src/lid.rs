@@ -279,25 +279,58 @@ impl WakeupPolicy {
     }
 
     /// Validates and resolves a wakeup sysfs node strictly inside `<sys_dir>/devices/.../power/wakeup`
-    /// or `<proc_dir>/acpi/wakeup`, rejecting any `..` traversal or unexpected node names.
+    /// or `<proc_dir>/acpi/wakeup`, rejecting any `.`/`..` traversal, symlinks, or unexpected node names.
     pub fn resolve_wakeup_path(&self, raw_path: &str) -> Result<PathBuf, &'static str> {
+        if !raw_path.starts_with('/') || raw_path.contains("//") {
+            return Err("Invalid wakeup path");
+        }
         let p = Path::new(raw_path);
-        if p.components().any(|c| matches!(c, Component::ParentDir)) {
+        if p.components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+            || raw_path.split('/').any(|seg| seg == "." || seg == "..")
+        {
             return Err("Path traversal rejected in wakeup path");
         }
-        let rel = p.strip_prefix("/").unwrap_or(p);
+        let rel = p.strip_prefix("/").map_err(|_| "Invalid wakeup path")?;
         let rel_str = rel.to_str().ok_or("Invalid UTF-8 in wakeup path")?;
-        if rel_str.starts_with("sys/devices/") && rel_str.ends_with("/power/wakeup") {
-            let after_sys = rel_str.strip_prefix("sys/").unwrap_or(rel_str);
-            return Ok(self.sys_dir.join(after_sys));
+        if let Some(after_devices) = rel_str.strip_prefix("sys/devices/") {
+            if after_devices.starts_with('/') || after_devices.split('/').any(|seg| seg.is_empty())
+            {
+                return Err("Invalid wakeup path");
+            }
+            if let Some(device_subpath) = after_devices.strip_suffix("/power/wakeup") {
+                if !device_subpath.is_empty()
+                    && !device_subpath.split('/').any(|seg| seg.is_empty())
+                {
+                    let devices_root = self.sys_dir.join("devices");
+                    let mut cur = devices_root.clone();
+                    reject_if_symlink(&cur)?;
+                    for comp in Path::new(after_devices).components() {
+                        match comp {
+                            Component::Normal(seg) => cur.push(seg),
+                            _ => return Err("Invalid wakeup path"),
+                        }
+                        reject_if_symlink(&cur)?;
+                    }
+                    if !cur.starts_with(&devices_root) || cur == devices_root {
+                        return Err("Invalid wakeup path");
+                    }
+                    return Ok(cur);
+                }
+            }
         }
         if rel_str == "proc/acpi/wakeup" {
-            return Ok(self.proc_dir.join("acpi/wakeup"));
+            let acpi_dir = self.proc_dir.join("acpi");
+            let acpi_wakeup = self.proc_dir.join("acpi/wakeup");
+            reject_if_symlink(&self.proc_dir)?;
+            reject_if_symlink(&acpi_dir)?;
+            reject_if_symlink(&acpi_wakeup)?;
+            return Ok(acpi_wakeup);
         }
         Err("Wakeup path outside allowlisted sysfs/procfs nodes")
     }
 
-    /// Applies `"enabled"` or `"disabled"` to an allowlisted wakeup control node via [`Sysfs`].
+    /// Applies `"enabled"` or `"disabled"` to an allowlisted sysfs wakeup control node via [`Sysfs`].
     pub fn set_device_wakeup(
         &self,
         sysfs: &dyn Sysfs,
@@ -307,6 +340,12 @@ impl WakeupPolicy {
         let target = self
             .resolve_wakeup_path(raw_path)
             .map_err(|e| e.to_string())?;
+        if target == self.proc_dir.join("acpi/wakeup") {
+            return Err(
+                "proc/acpi/wakeup does not accept enabled/disabled; use apply_wakeup_policy"
+                    .to_string(),
+            );
+        }
         let val = if enabled { "enabled" } else { "disabled" };
         sysfs
             .write(&target, val)
@@ -363,6 +402,15 @@ pub fn is_allowed_wakeup_device(device_dir: &Path, devices_root: &Path, sysfs: &
     false
 }
 
+fn reject_if_symlink(path: &Path) -> Result<(), &'static str> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err("Symlink rejected in wakeup path");
+        }
+    }
+    Ok(())
+}
+
 /// Applies the wakeup policy across `sys_dir/devices` (`.../power/wakeup`) and `proc_dir/acpi/wakeup`.
 pub fn apply_wakeup_policy(
     wake_only_lid_and_keyboard: bool,
@@ -376,53 +424,52 @@ pub fn apply_wakeup_policy(
     }
 
     let devices_root = sys_dir.join("devices");
-    let mut stack: Vec<(PathBuf, usize)> = vec![(devices_root.clone(), 0)];
-    let mut visited: HashSet<PathBuf> = HashSet::new();
+    if reject_if_symlink(&devices_root).is_ok() {
+        let mut stack: Vec<(PathBuf, usize)> = vec![(devices_root.clone(), 0)];
 
-    while let Some((dir, depth)) = stack.pop() {
-        if !visited.insert(dir.clone()) {
-            continue;
-        }
-
-        let pw_path = dir.join("power/wakeup");
-        if let Ok(cur_raw) = sysfs.read(&pw_path) {
-            let cur = cur_raw.trim();
-            if is_allowed_wakeup_device(&dir, &devices_root, sysfs) {
-                if cur == "disabled" {
-                    if sysfs.write(&pw_path, "enabled\n").is_ok() {
-                        result.enabled += 1;
-                    } else {
-                        result.failed += 1;
+        while let Some((dir, depth)) = stack.pop() {
+            let power_dir = dir.join("power");
+            let pw_path = dir.join("power/wakeup");
+            if reject_if_symlink(&power_dir).is_ok() && reject_if_symlink(&pw_path).is_ok() {
+                if let Ok(cur_raw) = sysfs.read(&pw_path) {
+                    let cur = cur_raw.trim();
+                    if is_allowed_wakeup_device(&dir, &devices_root, sysfs) {
+                        if cur == "disabled" {
+                            if sysfs.write(&pw_path, "enabled\n").is_ok() {
+                                result.enabled += 1;
+                            } else {
+                                result.failed += 1;
+                            }
+                        }
+                    } else if cur == "enabled" {
+                        if sysfs.write(&pw_path, "disabled\n").is_ok() {
+                            result.disabled += 1;
+                        } else {
+                            result.failed += 1;
+                        }
                     }
-                }
-            } else if cur == "enabled" {
-                if sysfs.write(&pw_path, "disabled\n").is_ok() {
-                    result.disabled += 1;
-                } else {
-                    result.failed += 1;
                 }
             }
-        }
 
-        if depth >= 16 {
-            continue;
-        }
+            if depth >= 16 {
+                continue;
+            }
 
-        if let Ok(mut children) = sysfs.read_dir(&dir) {
-            children.sort();
-            for child in children {
-                let Some(fname) = child.file_name().and_then(|n| n.to_str()) else {
-                    continue;
-                };
-                if matches!(fname, "power" | "subsystem" | "driver" | "firmware_node") {
-                    continue;
-                }
-                if let Ok(meta) = std::fs::symlink_metadata(&child) {
-                    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            if let Ok(children) = sysfs.read_dir(&dir) {
+                for child in children {
+                    let Some(fname) = child.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    if matches!(fname, "power" | "subsystem" | "driver" | "firmware_node") {
                         continue;
                     }
+                    if let Ok(meta) = std::fs::symlink_metadata(&child) {
+                        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                            continue;
+                        }
+                    }
+                    stack.push((child, depth + 1));
                 }
-                stack.push((child, depth + 1));
             }
         }
     }
@@ -430,36 +477,39 @@ pub fn apply_wakeup_policy(
     const ALLOWED_ACPI_WAKEUP_DEVICES: &[&str] =
         &["LID", "LID0", "LID1", "PS2K", "KBC", "KBC0", "KBD", "KBD0"];
 
+    let acpi_dir = proc_dir.join("acpi");
     let acpi_wakeup = proc_dir.join("acpi/wakeup");
-    if let Ok(content) = sysfs.read(&acpi_wakeup) {
-        let mut toggled = HashSet::new();
-        for (idx, line) in content.lines().enumerate() {
-            if idx == 0 && line.trim_start().starts_with("Device") {
-                continue;
-            }
-            let mut parts = line.split_whitespace();
-            let Some(dev) = parts.next() else {
-                continue;
-            };
-            let Some(_sstate) = parts.next() else {
-                continue;
-            };
-            let Some(status) = parts.next() else {
-                continue;
-            };
-            if dev == "Device"
-                || ALLOWED_ACPI_WAKEUP_DEVICES.contains(&dev)
-                || !status.starts_with("*enabled")
-            {
-                continue;
-            }
-            if !toggled.insert(dev.to_string()) {
-                continue;
-            }
-            if sysfs.write(&acpi_wakeup, &format!("{dev}\n")).is_ok() {
-                result.disabled += 1;
-            } else {
-                result.failed += 1;
+    if reject_if_symlink(&acpi_dir).is_ok() && reject_if_symlink(&acpi_wakeup).is_ok() {
+        if let Ok(content) = sysfs.read(&acpi_wakeup) {
+            let mut toggled: HashSet<&str> = HashSet::new();
+            for (idx, line) in content.lines().enumerate() {
+                if idx == 0 && line.trim_start().starts_with("Device") {
+                    continue;
+                }
+                let mut parts = line.split_whitespace();
+                let Some(dev) = parts.next() else {
+                    continue;
+                };
+                let Some(_sstate) = parts.next() else {
+                    continue;
+                };
+                let Some(status) = parts.next() else {
+                    continue;
+                };
+                if dev == "Device"
+                    || ALLOWED_ACPI_WAKEUP_DEVICES.contains(&dev)
+                    || !status.starts_with("*enabled")
+                {
+                    continue;
+                }
+                if !toggled.insert(dev) {
+                    continue;
+                }
+                if sysfs.write(&acpi_wakeup, &format!("{dev}\n")).is_ok() {
+                    result.disabled += 1;
+                } else {
+                    result.failed += 1;
+                }
             }
         }
     }

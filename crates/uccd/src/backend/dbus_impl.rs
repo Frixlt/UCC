@@ -2,7 +2,7 @@
 
 //! `UccdBackend` D-Bus trait implementation delegating cleanly to modular services inside `LiveUccdBackend`.
 
-use super::cooling::builtin_fan_profiles;
+use super::cooling::builtin_fan_profiles_cached;
 use super::profile_tx::{is_builtin_profile_id, TempProfileOp};
 use super::{unix_ms, ApplyOutcome, DbusSignalEvent, LiveUccdBackend};
 use serde_json::{json, Value};
@@ -12,17 +12,12 @@ use ucc_config::{
     default_high_performance_profile, default_max_energy_save_profile, default_office_profile,
     default_quiet_profile,
 };
-use ucc_core::{ProfileState, UccProfile};
+use ucc_core::{ProfileState, UccProfile, VALID_MODE_BUTTON_ACTIONS};
 use ucc_dbus::UccdBackend;
-use ucc_hardware::{CoolerMode, CoolerState, DeviceVendor};
+use ucc_hardware::{CoolerMode, CoolerState, DeviceVendor, MetricsHistoryStore};
 use zbus::zvariant::OwnedValue;
 
-const VALID_MODE_BUTTON_ACTIONS: &[&str] = &[
-    "firmware",
-    "cycle_profiles",
-    "toggle_custom_max",
-    "emit_key_f14",
-];
+const MAX_STATE_MAP_JSON_BYTES: usize = 64 * 1024;
 
 impl LiveUccdBackend {
     /// Maps platform performance profile to CONTRACT.md §2.3 `pmscMode` label.
@@ -50,13 +45,21 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn get_mode_button_action_impl(&self) -> String {
-        let action = self
-            .read_rw(&self.settings)
-            .experimental
-            .mode_button_0x00b0_action
-            .clone();
+        let settings = self.read_rw(&self.settings);
+        if let Some(configured) = settings.experimental.hotkey_actions.get("mode_button") {
+            let trimmed = configured.trim();
+            if trimmed == "default" {
+                return "firmware".to_string();
+            }
+            if VALID_MODE_BUTTON_ACTIONS.contains(&trimmed)
+                || ucc_core::VALID_HOTKEY_ACTIONS.contains(&trimmed)
+            {
+                return trimmed.to_string();
+            }
+        }
+        let action = &settings.experimental.mode_button_0x00b0_action;
         if VALID_MODE_BUTTON_ACTIONS.contains(&action.as_str()) {
-            action
+            action.clone()
         } else {
             "firmware".to_string()
         }
@@ -74,7 +77,10 @@ impl LiveUccdBackend {
             return false;
         }
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-        let prev_action = self.get_mode_button_action_impl();
+        let prev_enable = {
+            let cur = self.hotkey_action_for("mode_button");
+            cur != "firmware" && cur != "default"
+        };
         let enable_override = trimmed != "firmware";
         if !self.is_vendor_unsupported() && self.platform.is_available() {
             match self.platform.set_mode_enable(enable_override) {
@@ -104,12 +110,14 @@ impl LiveUccdBackend {
             })
             .is_some();
         if !persisted {
-            if !self.is_vendor_unsupported() && self.platform.is_available() {
-                let prev_enable = prev_action != "firmware";
+            if !self.is_vendor_unsupported()
+                && self.platform.is_available()
+                && !self.shutdown_wait_expired.load(Ordering::SeqCst)
+            {
                 if let Err(err) = self.platform.set_mode_enable(prev_enable) {
                     if !matches!(err, ucc_hardware::PlatformError::Unsupported(_)) {
                         tracing::warn!(
-                            prev_action,
+                            prev_enable,
                             error = %err,
                             "set_mode_button_action: failed rolling back set_mode_enable"
                         );
@@ -198,8 +206,19 @@ impl LiveUccdBackend {
                 })
                 .is_some();
             if !persisted {
-                if !self.is_vendor_unsupported() && self.platform.is_available() {
-                    let _ = self.platform.set_mode_enable(prev_enable);
+                if !self.is_vendor_unsupported()
+                    && self.platform.is_available()
+                    && !self.shutdown_wait_expired.load(Ordering::SeqCst)
+                {
+                    if let Err(err) = self.platform.set_mode_enable(prev_enable) {
+                        if !matches!(err, ucc_hardware::PlatformError::Unsupported(_)) {
+                            tracing::warn!(
+                                prev_enable,
+                                error = %err,
+                                "set_hotkey_action(mode_button): failed rolling back set_mode_enable"
+                            );
+                        }
+                    }
                 }
                 return false;
             }
@@ -277,8 +296,7 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_fan_data_cpu(&self) -> HashMap<String, OwnedValue> {
-        let cached = self.read_rw(&self.latest_fans).clone();
-        if let Some(tick) = cached {
+        let cached = self.read_rw(&self.latest_fans).as_ref().map(|tick| {
             let temp = tick.temps_c.first().copied().flatten().unwrap_or(-1);
             let speed = tick
                 .speeds_percent
@@ -287,10 +305,13 @@ impl UccdBackend for LiveUccdBackend {
                 .flatten()
                 .map(i32::from)
                 .unwrap_or(-1);
+            (tick.timestamp_ms, temp, speed)
+        });
+        if let Some((timestamp_ms, temp, speed)) = cached {
             let rpm = self
                 .latest_fan_rpm(0)
                 .or_else(|| self.platform.read_fan_rpm(0).ok());
-            return Self::fan_map_with_rpm(tick.timestamp_ms, temp, speed, rpm);
+            return Self::fan_map_with_rpm(timestamp_ms, temp, speed, rpm);
         }
         let temp = self.platform.read_fan_temp(0).unwrap_or(-1);
         let speed = self
@@ -303,8 +324,7 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_fan_data_gpu1(&self) -> HashMap<String, OwnedValue> {
-        let cached = self.read_rw(&self.latest_fans).clone();
-        if let Some(tick) = cached {
+        let cached = self.read_rw(&self.latest_fans).as_ref().map(|tick| {
             let temp = tick.temps_c.get(1).copied().flatten().unwrap_or(-1);
             let speed = tick
                 .speeds_percent
@@ -313,10 +333,13 @@ impl UccdBackend for LiveUccdBackend {
                 .flatten()
                 .map(i32::from)
                 .unwrap_or(-1);
+            (tick.timestamp_ms, temp, speed)
+        });
+        if let Some((timestamp_ms, temp, speed)) = cached {
             let rpm = self
                 .latest_fan_rpm(1)
                 .or_else(|| self.platform.read_fan_rpm(1).ok());
-            return Self::fan_map_with_rpm(tick.timestamp_ms, temp, speed, rpm);
+            return Self::fan_map_with_rpm(timestamp_ms, temp, speed, rpm);
         }
         let temp = self.platform.read_fan_temp(1).unwrap_or(-1);
         let speed = self
@@ -329,8 +352,7 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_fan_data_gpu2(&self) -> HashMap<String, OwnedValue> {
-        let cached = self.read_rw(&self.latest_fans).clone();
-        if let Some(tick) = cached {
+        let cached = self.read_rw(&self.latest_fans).as_ref().map(|tick| {
             let temp = tick.temps_c.get(2).copied().flatten().unwrap_or(-1);
             let speed = tick
                 .speeds_percent
@@ -339,10 +361,13 @@ impl UccdBackend for LiveUccdBackend {
                 .flatten()
                 .map(i32::from)
                 .unwrap_or(-1);
+            (tick.timestamp_ms, temp, speed)
+        });
+        if let Some((timestamp_ms, temp, speed)) = cached {
             let rpm = self
                 .latest_fan_rpm(2)
                 .or_else(|| self.platform.read_fan_rpm(2).ok());
-            return Self::fan_map_with_rpm(tick.timestamp_ms, temp, speed, rpm);
+            return Self::fan_map_with_rpm(timestamp_ms, temp, speed, rpm);
         }
         let temp = self.platform.read_fan_temp(2).unwrap_or(-1);
         let speed = self
@@ -366,23 +391,47 @@ impl UccdBackend for LiveUccdBackend {
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
+        if self.write_aborted_by_shutdown() {
+            return false;
+        }
+        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        let prev_hw = self.platform.read_webcam().ok();
         if !self.set_webcam_internal(enabled) {
             return false;
         }
-        let updated = {
+        let (prev_webcam, changed, updated) = {
             let mut active = self.write_rw(&self.active_profile);
+            let prev = active.webcam.clone();
             active.webcam.use_status = true;
             active.webcam.status = enabled;
-            active.clone()
+            let changed = active.webcam != prev;
+            (prev, changed, active.clone())
         };
-        let _ = self.persist_active_profile_and_settings(
+        let persisted = self.persist_active_profile_and_settings(
             |_| {},
             |prof| {
                 prof.webcam.use_status = true;
                 prof.webcam.status = enabled;
             },
         );
-        self.emit_profile_changed(&updated);
+        if !persisted {
+            if !self.shutdown_wait_expired.load(Ordering::SeqCst) {
+                if let Some(prev_enabled) = prev_hw {
+                    if let Err(err) = self.platform.set_webcam(prev_enabled) {
+                        tracing::warn!(
+                            prev_enabled,
+                            error = %err,
+                            "set_webcam: failed rolling back hardware webcam state"
+                        );
+                    }
+                }
+            }
+            self.write_rw(&self.active_profile).webcam = prev_webcam;
+            return false;
+        }
+        if changed {
+            self.emit_profile_changed(&updated);
+        }
         true
     }
 
@@ -466,7 +515,10 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_power_state(&self) -> String {
-        self.current_decision().profile_state.as_str().to_string()
+        self.current_decision_state_for(self.detect_physical_power_source())
+            .profile_state
+            .as_str()
+            .to_string()
     }
 
     fn get_power_policy_json(&self) -> String {
@@ -584,12 +636,64 @@ impl UccdBackend for LiveUccdBackend {
             if ucc_config::is_read_only_preview() || self.write_aborted_by_shutdown() {
                 return false;
             }
-            {
-                let _guard = self.lock_mutex(&self.hw_reconcile_lock);
-                *self.write_rw(&self.temp_profile_name) = None;
-                *self.lock_mutex(&self.last_applied_profile_state) = None;
+            if self.is_vendor_unsupported() {
+                let phys_src = self.detect_physical_power_source();
+                let dec = self.current_decision_state_for(phys_src);
+                let apply_state = dec.profile_state.as_str().to_string();
+                let phys_fallback = dec.effective.as_str().to_string();
+                let target_profile = {
+                    let s = self.read_rw(&self.settings);
+                    match s.get_active_profile_for_mode_with_fallback(
+                        &apply_state,
+                        Some(&phys_fallback),
+                    ) {
+                        Some(p) => p.clone(),
+                        None => {
+                            let cur = self.read_rw(&self.active_profile).clone();
+                            if s.profiles.contains_key(&cur.id) {
+                                cur
+                            } else {
+                                default_high_performance_profile()
+                            }
+                        }
+                    }
+                };
+                if target_profile.validate().is_err() {
+                    return false;
+                }
+                let committed_profile = self.resolve_profile_with_fan_preset(&target_profile);
+                {
+                    let _guard = self.lock_mutex(&self.hw_reconcile_lock);
+                    *self.write_rw(&self.active_profile) = committed_profile.clone();
+                    *self.write_rw(&self.temp_profile_name) = None;
+                    *self.lock_mutex(&self.last_applied_profile_state) = Some(apply_state);
+                    self.profile_commit_epoch.fetch_add(1, Ordering::SeqCst);
+                }
+                self.emit_profile_changed(&committed_profile);
+                let policy_json = self.current_decision_for(phys_src).status.to_string();
+                *self.lock_mutex(&self.last_policy_json) = Some(policy_json.clone());
+                self.emit_signal(DbusSignalEvent::PowerPolicyChanged { json: policy_json });
+                return true;
             }
-            return self.reconcile_power_state_checked(true);
+            let (start_epoch, prev_temp, prev_applied_state) = {
+                let _guard = self.lock_mutex(&self.hw_reconcile_lock);
+                let start_epoch = self.profile_commit_epoch.load(Ordering::SeqCst);
+                let prev_temp = self.write_rw(&self.temp_profile_name).take();
+                let prev_applied_state = self.lock_mutex(&self.last_applied_profile_state).take();
+                (start_epoch, prev_temp, prev_applied_state)
+            };
+            if !self.reconcile_power_state_checked(true) {
+                let _guard = self.lock_mutex(&self.hw_reconcile_lock);
+                if self.profile_commit_epoch.load(Ordering::SeqCst) == start_epoch {
+                    let had_temp = prev_temp.is_some();
+                    *self.write_rw(&self.temp_profile_name) = prev_temp;
+                    if had_temp {
+                        *self.lock_mutex(&self.last_applied_profile_state) = prev_applied_state;
+                    }
+                }
+                return false;
+            }
+            return true;
         }
         for _ in 0..3 {
             let found = {
@@ -773,7 +877,7 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_fan_profile(&self, name: &str) -> String {
-        let builtins = builtin_fan_profiles();
+        let builtins = builtin_fan_profiles_cached();
         if let Some(fp) = builtins
             .iter()
             .find(|fp| fp.id == name)
@@ -790,8 +894,8 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_fan_profile_names(&self) -> String {
-        let entries: Vec<Value> = builtin_fan_profiles()
-            .into_iter()
+        let entries: Vec<Value> = builtin_fan_profiles_cached()
+            .iter()
             .map(|fp| json!({ "id": fp.id, "name": fp.name }))
             .collect();
         serde_json::to_string(&entries).unwrap_or_else(|_| "[]".to_string())
@@ -892,6 +996,9 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_batch_state_map(&self, state_map_json: &str) -> bool {
+        if state_map_json.len() > MAX_STATE_MAP_JSON_BYTES {
+            return false;
+        }
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
@@ -1042,7 +1149,10 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn delete_custom_keyboard_profile(&self, id: &str) -> bool {
-        if ucc_config::is_read_only_preview() || self.shutting_down.load(Ordering::SeqCst) {
+        let Some(_op_guard) = self.enter_hardware_op() else {
+            return false;
+        };
+        if ucc_config::is_read_only_preview() || self.write_aborted_by_shutdown() {
             return false;
         }
         self.update_settings(|s| {
@@ -1328,23 +1438,52 @@ impl UccdBackend for LiveUccdBackend {
         if self.write_aborted_by_shutdown() {
             return Err("Daemon shutting down".to_string());
         }
+        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        let prev_val = self
+            .sysfs
+            .read(&path)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         self.sysfs
             .write(&path, if status { "1" } else { "0" })
             .map_err(|e| format!("Failed to write Fn-Lock status: {e}"))?;
-        let _ = self.update_settings(|s| {
-            s.fn_lock_enabled = Some(status);
-            Some(())
-        });
+        let persisted = self
+            .update_settings(|s| {
+                s.fn_lock_enabled = Some(status);
+                Some(())
+            })
+            .is_some();
+        if !persisted {
+            if !self.shutdown_wait_expired.load(Ordering::SeqCst) {
+                if let Some(prev) = prev_val {
+                    if let Err(err) = self.sysfs.write(&path, &prev) {
+                        tracing::warn!(
+                            path = %path.display(),
+                            prev,
+                            error = %err,
+                            "set_fn_lock_status: failed rolling back sysfs value"
+                        );
+                    }
+                }
+            }
+            return Err("Failed to persist Fn-Lock status".to_string());
+        }
         Ok(())
     }
 
     fn set_sensor_data_collection_status(&self, status: bool) {
-        self.sensor_data_collection.store(status, Ordering::SeqCst);
-        if !ucc_config::is_read_only_preview() {
-            let _ = self.update_settings(|s| {
+        if ucc_config::is_read_only_preview() || self.write_aborted_by_shutdown() {
+            return;
+        }
+        if self
+            .update_settings(|s| {
                 s.sensor_data_collection = Some(status);
                 Some(())
-            });
+            })
+            .is_some()
+        {
+            self.sensor_data_collection.store(status, Ordering::SeqCst);
         }
     }
 
@@ -1353,13 +1492,18 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_dgpu_d0_metrics(&self, status: bool) {
-        self.dgpu_d0_metrics.store(status, Ordering::SeqCst);
-        self.lock_mutex(&self.telemetry).set_dgpu_d0_metrics(status);
-        if !ucc_config::is_read_only_preview() {
-            let _ = self.update_settings(|s| {
+        if ucc_config::is_read_only_preview() || self.write_aborted_by_shutdown() {
+            return;
+        }
+        if self
+            .update_settings(|s| {
                 s.dgpu_d0_metrics = Some(status);
                 Some(())
-            });
+            })
+            .is_some()
+        {
+            self.dgpu_d0_metrics.store(status, Ordering::SeqCst);
+            self.lock_mutex(&self.telemetry).set_dgpu_d0_metrics(status);
         }
     }
 
@@ -1476,18 +1620,21 @@ impl UccdBackend for LiveUccdBackend {
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
-        if !self.water_cooler_available.load(Ordering::SeqCst) {
+        if !self.water_cooler_available.load(Ordering::SeqCst) || self.write_aborted_by_shutdown() {
             return false;
         }
-        self.water_cooler_user_disabled
-            .store(!enable, Ordering::SeqCst);
-        let prev = self.water_cooler_enabled.swap(enable, Ordering::SeqCst);
-        let updated = {
+        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        let prev_user_disabled = self
+            .water_cooler_user_disabled
+            .swap(!enable, Ordering::SeqCst);
+        let prev_enabled = self.water_cooler_enabled.swap(enable, Ordering::SeqCst);
+        let (prev_profile_enabled, updated) = {
             let mut active = self.write_rw(&self.active_profile);
+            let prev = active.fan.enable_water_cooler;
             active.fan.enable_water_cooler = enable;
-            active.clone()
+            (prev, active.clone())
         };
-        let _ = self.persist_active_profile_and_settings(
+        let persisted = self.persist_active_profile_and_settings(
             |s| {
                 s.water_cooler_enabled = Some(enable);
             },
@@ -1495,8 +1642,18 @@ impl UccdBackend for LiveUccdBackend {
                 prof.fan.enable_water_cooler = enable;
             },
         );
-        self.emit_profile_changed(&updated);
-        if prev != enable {
+        if !persisted {
+            self.water_cooler_user_disabled
+                .store(prev_user_disabled, Ordering::SeqCst);
+            self.water_cooler_enabled
+                .store(prev_enabled, Ordering::SeqCst);
+            self.write_rw(&self.active_profile).fan.enable_water_cooler = prev_profile_enabled;
+            return false;
+        }
+        if prev_profile_enabled != enable {
+            self.emit_profile_changed(&updated);
+        }
+        if prev_enabled != enable {
             self.emit_signal(DbusSignalEvent::WaterCoolerStatusChanged {
                 status: if enable { "enabled" } else { "disabled" }.to_string(),
             });
@@ -1557,13 +1714,21 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_monitor_history_horizon(&self, seconds: i32) {
-        self.history.set_horizon_seconds(seconds);
-        let clamped = self.history.horizon_seconds();
-        if !ucc_config::is_read_only_preview() {
-            let _ = self.update_settings(|s| {
+        if ucc_config::is_read_only_preview() || self.write_aborted_by_shutdown() {
+            return;
+        }
+        let clamped = seconds.clamp(
+            MetricsHistoryStore::MIN_HORIZON_S,
+            MetricsHistoryStore::MAX_HORIZON_S,
+        );
+        if self
+            .update_settings(|s| {
                 s.monitor_history_horizon_seconds = Some(clamped);
                 Some(())
-            });
+            })
+            .is_some()
+        {
+            self.history.set_horizon_seconds(clamped);
         }
     }
 

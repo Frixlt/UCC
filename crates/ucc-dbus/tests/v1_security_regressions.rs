@@ -590,3 +590,429 @@ fn r3_profile_dynamic_boost_and_tcc_require_manage_hardware() {
         "manualPumpVoltage -2 must be rejected on IPC/D-Bus boundary"
     );
 }
+
+#[test]
+fn p1_hotkey_actions_ipc_auth_and_validation() {
+    use std::collections::BTreeMap;
+    use ucc_dbus::{is_valid_hotkey_action, is_valid_hotkey_id};
+
+    struct HotkeyActionsBackend {
+        actions: Mutex<BTreeMap<String, String>>,
+        set_calls: AtomicUsize,
+    }
+
+    impl UccdBackend for HotkeyActionsBackend {
+        fn get_hotkey_actions_json(&self) -> String {
+            serde_json::to_string(&*self.actions.lock().unwrap()).unwrap()
+        }
+
+        fn set_hotkey_action(&self, key: String, action: String) -> bool {
+            self.set_calls.fetch_add(1, Ordering::SeqCst);
+            self.actions.lock().unwrap().insert(key, action);
+            true
+        }
+    }
+
+    let mut initial = BTreeMap::new();
+    initial.insert("fn_f2".to_string(), "default".to_string());
+    let backend = HotkeyActionsBackend {
+        actions: Mutex::new(initial),
+        set_calls: AtomicUsize::new(0),
+    };
+
+    // GetHotkeyActionsJSON is Read
+    let get_req = IpcRequest {
+        id: 1,
+        method: "GetHotkeyActionsJSON".to_string(),
+        params: json!({}),
+    };
+    assert_eq!(
+        required_access_level(&get_req),
+        Some(IpcAccessLevel::Read),
+        "GetHotkeyActionsJSON must require Read"
+    );
+    let get_resp = dispatch_json_rpc_authorized(&backend, &get_req, false);
+    assert!(get_resp.ok);
+    assert_eq!(get_resp.result, Some(json!(r#"{"fn_f2":"default"}"#)));
+
+    // SetHotkeyAction is ManageHardware
+    let set_req = IpcRequest {
+        id: 2,
+        method: "SetHotkeyAction".to_string(),
+        params: json!({ "key": "fn_f2", "action": "lock_screen" }),
+    };
+    assert_eq!(
+        required_access_level(&set_req),
+        Some(IpcAccessLevel::ManageHardware),
+        "SetHotkeyAction must require ManageHardware"
+    );
+    // Unauthorized (Control-tier / non-privileged) caller must be rejected
+    let denied = dispatch_json_rpc_authorized(&backend, &set_req, false);
+    assert!(!denied.ok, "unprivileged SetHotkeyAction must be denied");
+    assert!(
+        denied
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("authorization denied"),
+        "unexpected error for unauthorized SetHotkeyAction: {:?}",
+        denied.error
+    );
+    assert_eq!(backend.set_calls.load(Ordering::SeqCst), 0);
+
+    // Missing 'key' or 'action' rejected for privileged caller without hitting backend
+    let missing_key_req = IpcRequest {
+        id: 3,
+        method: "SetHotkeyAction".to_string(),
+        params: json!({ "action": "lock_screen" }),
+    };
+    let missing_key_resp = dispatch_json_rpc_authorized(&backend, &missing_key_req, true);
+    assert!(!missing_key_resp.ok, "missing 'key' must be rejected");
+    assert!(
+        missing_key_resp
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("key"),
+        "missing 'key' error should mention key: {:?}",
+        missing_key_resp.error
+    );
+
+    let missing_action_req = IpcRequest {
+        id: 4,
+        method: "SetHotkeyAction".to_string(),
+        params: json!({ "key": "fn_f2" }),
+    };
+    let missing_action_resp = dispatch_json_rpc_authorized(&backend, &missing_action_req, true);
+    assert!(!missing_action_resp.ok, "missing 'action' must be rejected");
+    assert!(
+        missing_action_resp
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("action"),
+        "missing 'action' error should mention action: {:?}",
+        missing_action_resp.error
+    );
+
+    // Invalid key or invalid action rejected even for privileged caller without hitting backend
+    let invalid_key_req = IpcRequest {
+        id: 5,
+        method: "SetHotkeyAction".to_string(),
+        params: json!({ "key": "unknown_hotkey", "action": "lock_screen" }),
+    };
+    assert!(!is_valid_hotkey_id("unknown_hotkey"));
+    let invalid_key_resp = dispatch_json_rpc_authorized(&backend, &invalid_key_req, true);
+    assert!(!invalid_key_resp.ok, "invalid hotkey id must be rejected");
+
+    let invalid_action_req = IpcRequest {
+        id: 6,
+        method: "SetHotkeyAction".to_string(),
+        params: json!({ "key": "fn_f2", "action": "exec_shell" }),
+    };
+    assert!(!is_valid_hotkey_action("exec_shell"));
+    let invalid_action_resp = dispatch_json_rpc_authorized(&backend, &invalid_action_req, true);
+    assert!(
+        !invalid_action_resp.ok,
+        "invalid hotkey action must be rejected"
+    );
+    assert_eq!(backend.set_calls.load(Ordering::SeqCst), 0);
+
+    // Valid (key, action) pairs succeed for privileged caller
+    for (key, action) in [
+        ("fn_f2", "lock_screen"),
+        ("camera", "toggle_webcam"),
+        ("fan_boost", "toggle_custom_max"),
+        ("mode_button", "emit_key_f14"),
+    ] {
+        assert!(is_valid_hotkey_id(key));
+        assert!(is_valid_hotkey_action(action));
+        let req = IpcRequest {
+            id: 7,
+            method: "SetHotkeyAction".to_string(),
+            params: json!({ "key": key, "action": action }),
+        };
+        let resp = dispatch_json_rpc_authorized(&backend, &req, true);
+        assert!(
+            resp.ok,
+            "valid hotkey mapping '{key}' -> '{action}' must succeed: {:?}",
+            resp.error
+        );
+        assert_eq!(resp.result, Some(json!(true)));
+    }
+    assert_eq!(backend.set_calls.load(Ordering::SeqCst), 4);
+
+    let updated_resp = dispatch_json_rpc_authorized(&backend, &get_req, false);
+    assert!(updated_resp.ok);
+    let updated_json = updated_resp.result.unwrap();
+    let parsed: BTreeMap<String, String> =
+        serde_json::from_str(updated_json.as_str().unwrap()).unwrap();
+    assert_eq!(parsed.get("fn_f2").map(String::as_str), Some("lock_screen"));
+    assert_eq!(
+        parsed.get("camera").map(String::as_str),
+        Some("toggle_webcam")
+    );
+    assert_eq!(
+        parsed.get("fan_boost").map(String::as_str),
+        Some("toggle_custom_max")
+    );
+    assert_eq!(
+        parsed.get("mode_button").map(String::as_str),
+        Some("emit_key_f14")
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p1_dbus_boundary_hotkey_actions_auth_and_validation() {
+    use std::collections::BTreeMap;
+    use ucc_dbus::{register_uccd_service, AuthAction, TrackingAuthorizer, UccdProxy, DBUS_PATH};
+
+    struct HotkeyBoundaryBackend {
+        get_calls: AtomicUsize,
+        set_calls: AtomicUsize,
+        actions: Mutex<BTreeMap<String, String>>,
+    }
+
+    impl UccdBackend for HotkeyBoundaryBackend {
+        fn get_hotkey_actions_json(&self) -> String {
+            self.get_calls.fetch_add(1, Ordering::SeqCst);
+            serde_json::to_string(&*self.actions.lock().unwrap()).unwrap()
+        }
+
+        fn set_hotkey_action(&self, key: String, action: String) -> bool {
+            self.set_calls.fetch_add(1, Ordering::SeqCst);
+            self.actions.lock().unwrap().insert(key, action);
+            true
+        }
+    }
+
+    let make_backend = || {
+        let mut initial = BTreeMap::new();
+        initial.insert("fn_f2".to_string(), "default".to_string());
+        Arc::new(HotkeyBoundaryBackend {
+            get_calls: AtomicUsize::new(0),
+            set_calls: AtomicUsize::new(0),
+            actions: Mutex::new(initial),
+        })
+    };
+
+    // 1. Read denial on GetHotkeyActionsJSON must return "{}" without hitting backend
+    let deny_service = format!("org.test.uccd.v1_hotkey_deny_{}", std::process::id());
+    let deny_server_conn = zbus::connection::Builder::session()
+        .unwrap()
+        .name(deny_service.as_str())
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    let deny_backend = make_backend();
+    let deny_tracker = Arc::new(TrackingAuthorizer::new(false));
+    register_uccd_service(
+        &deny_server_conn,
+        deny_backend.clone(),
+        deny_tracker.clone(),
+    )
+    .await
+    .unwrap();
+
+    let client_conn = zbus::connection::Builder::session()
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    let deny_proxy = UccdProxy::builder(&client_conn)
+        .destination(deny_service.as_str())
+        .unwrap()
+        .path(DBUS_PATH)
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+
+    assert_eq!(
+        deny_proxy.get_hotkey_actions_json().await.unwrap(),
+        "{}",
+        "GetHotkeyActionsJSON must return \"{{}}\" when Read auth is denied"
+    );
+    assert_eq!(deny_backend.get_calls.load(Ordering::SeqCst), 0);
+    let deny_actions: Vec<AuthAction> = deny_tracker
+        .recorded_actions()
+        .into_iter()
+        .map(|(_, a)| a)
+        .collect();
+    assert_eq!(deny_actions, vec![AuthAction::Read]);
+
+    // 2. Authorized service: invalid & oversized (>64 bytes) key/action rejected BEFORE Polkit
+    let allow_service = format!("org.test.uccd.v1_hotkey_allow_{}", std::process::id());
+    let allow_server_conn = zbus::connection::Builder::session()
+        .unwrap()
+        .name(allow_service.as_str())
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    let allow_backend = make_backend();
+    let allow_tracker = Arc::new(TrackingAuthorizer::new(true));
+    register_uccd_service(
+        &allow_server_conn,
+        allow_backend.clone(),
+        allow_tracker.clone(),
+    )
+    .await
+    .unwrap();
+
+    let allow_proxy = UccdProxy::builder(&client_conn)
+        .destination(allow_service.as_str())
+        .unwrap()
+        .path(DBUS_PATH)
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+
+    let oversized_key = "k".repeat(65);
+    let oversized_action = "a".repeat(65);
+    assert!(!allow_proxy
+        .set_hotkey_action("invalid_key", "lock_screen")
+        .await
+        .unwrap());
+    assert!(!allow_proxy
+        .set_hotkey_action("fn_f2", "invalid_action")
+        .await
+        .unwrap());
+    assert!(!allow_proxy
+        .set_hotkey_action(&oversized_key, "lock_screen")
+        .await
+        .unwrap());
+    assert!(!allow_proxy
+        .set_hotkey_action("fn_f2", &oversized_action)
+        .await
+        .unwrap());
+    assert_eq!(
+        allow_tracker.recorded_actions().len(),
+        0,
+        "invalid or oversized (>64 bytes) hotkey payloads must be rejected BEFORE Polkit ManageHardware"
+    );
+    assert_eq!(allow_backend.set_calls.load(Ordering::SeqCst), 0);
+
+    // 3. Valid authorized GetHotkeyActionsJSON (Read) and SetHotkeyAction (ManageHardware)
+    assert_eq!(
+        allow_proxy.get_hotkey_actions_json().await.unwrap(),
+        r#"{"fn_f2":"default"}"#
+    );
+    assert!(allow_proxy
+        .set_hotkey_action("fn_f2", "lock_screen")
+        .await
+        .unwrap());
+    assert_eq!(
+        allow_proxy.get_hotkey_actions_json().await.unwrap(),
+        r#"{"fn_f2":"lock_screen"}"#
+    );
+    assert_eq!(allow_backend.set_calls.load(Ordering::SeqCst), 1);
+
+    let allow_actions: Vec<AuthAction> = allow_tracker
+        .recorded_actions()
+        .into_iter()
+        .map(|(_, a)| a)
+        .collect();
+    assert_eq!(
+        allow_actions,
+        vec![
+            AuthAction::Read,
+            AuthAction::ManageHardware,
+            AuthAction::Read
+        ]
+    );
+}
+
+#[test]
+fn p1_profile_requires_manage_hardware_fails_closed_on_malformed_json() {
+    assert!(
+        ucc_dbus::ipc::profile_requires_manage_hardware("{malformed-json"),
+        "malformed profile JSON must fail closed by requiring ManageHardware"
+    );
+}
+
+#[test]
+fn r3_ipc_payload_size_limit_and_error_truncation() {
+    let backend = DefaultUccdBackend;
+    let oversized = "x".repeat(ucc_dbus::MAX_IPC_FRAME_BYTES + 1);
+
+    for (method, key) in [("GetFanProfile", "name"), ("SetMuxBootMode", "mode")] {
+        let req = IpcRequest {
+            id: 910,
+            method: method.to_string(),
+            params: json!({ key: oversized }),
+        };
+        let resp = dispatch_json_rpc_authorized(&backend, &req, true);
+        assert!(!resp.ok, "{method} must reject >256 KiB '{key}' param");
+        let err = resp.error.as_deref().unwrap_or("");
+        assert!(
+            err.contains("exceeds max size"),
+            "unexpected oversized payload error for {method}: {err}"
+        );
+    }
+
+    let long_invalid = "A".repeat(200);
+    let unknown_req = IpcRequest {
+        id: 911,
+        method: long_invalid.clone(),
+        params: json!({}),
+    };
+    let unknown_resp = dispatch_json_rpc_authorized(&backend, &unknown_req, true);
+    assert!(!unknown_resp.ok);
+    let unknown_err = unknown_resp.error.as_deref().unwrap_or("");
+    assert!(
+        unknown_err.contains("...") && !unknown_err.contains(&"A".repeat(65)),
+        "unknown method error must truncate reflected input: {unknown_err}"
+    );
+
+    let bad_mode_req = IpcRequest {
+        id: 912,
+        method: "SetModeButtonAction".to_string(),
+        params: json!({ "action": long_invalid }),
+    };
+    let bad_mode_resp = dispatch_json_rpc_authorized(&backend, &bad_mode_req, true);
+    assert!(!bad_mode_resp.ok);
+    let bad_mode_err = bad_mode_resp.error.as_deref().unwrap_or("");
+    assert!(
+        bad_mode_err.contains("...") && !bad_mode_err.contains(&"A".repeat(65)),
+        "invalid mode button action error must truncate reflected input: {bad_mode_err}"
+    );
+}
+
+#[tokio::test]
+async fn r3_uid_read_auth_guard_per_uid_isolation() {
+    use ucc_dbus::auth::{UidReadAuthGuard, MAX_PER_UID_READ_AUTH};
+
+    let uid_a = format!("r3-test-{}:uid:1001", std::process::id());
+    let uid_b = format!("r3-test-{}:uid:1002", std::process::id());
+
+    let mut guards_a = Vec::with_capacity(MAX_PER_UID_READ_AUTH);
+    for _ in 0..MAX_PER_UID_READ_AUTH {
+        guards_a.push(
+            UidReadAuthGuard::acquire(&uid_a)
+                .await
+                .expect("acquire within per-UID cap must succeed"),
+        );
+    }
+
+    assert!(
+        UidReadAuthGuard::acquire(&uid_a).await.is_none(),
+        "saturated UID must be rejected beyond MAX_PER_UID_READ_AUTH"
+    );
+
+    let guard_b = UidReadAuthGuard::acquire(&uid_b).await;
+    assert!(
+        guard_b.is_some(),
+        "saturated UID must not block another UID from acquiring UidReadAuthGuard"
+    );
+    drop(guard_b);
+
+    drop(guards_a);
+    assert!(
+        UidReadAuthGuard::acquire(&uid_a).await.is_some(),
+        "UID quota must be released once guards drop"
+    );
+}

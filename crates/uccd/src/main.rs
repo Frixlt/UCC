@@ -8,6 +8,7 @@
 #![cfg_attr(not(windows), forbid(unsafe_code))]
 
 use nix::errno::Errno;
+use nix::fcntl::{Flock, FlockArg};
 use nix::libc;
 use nix::sys::signal::{kill, Signal};
 use nix::sys::stat::fstat;
@@ -18,7 +19,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use ucc_dbus::PolkitAuthorizer;
@@ -120,7 +121,71 @@ fn verify_daemon_process(
     Ok(starttime)
 }
 
+fn candidate_pid_files(primary: &Path) -> Vec<PathBuf> {
+    let mut paths = vec![primary.to_path_buf()];
+    for fallback in [
+        PathBuf::from(RUNTIME_PID_FILE),
+        PathBuf::from(FALLBACK_SYSTEM_PID_FILE),
+    ] {
+        if !paths.contains(&fallback) {
+            paths.push(fallback);
+        }
+    }
+    if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") {
+        let runtime_path = PathBuf::from(runtime_dir);
+        if runtime_path.is_absolute() {
+            let p = runtime_path.join("uccd.pid");
+            if !paths.contains(&p) {
+                paths.push(p);
+            }
+        }
+    }
+    let user_run = PathBuf::from(format!("/run/user/{}/uccd.pid", geteuid().as_raw()));
+    if !paths.contains(&user_run) {
+        paths.push(user_run);
+    }
+    paths
+}
+
+fn resolve_existing_pid_file(primary: &Path) -> PathBuf {
+    if fs::symlink_metadata(primary).is_ok() {
+        return primary.to_path_buf();
+    }
+    for candidate in candidate_pid_files(primary).into_iter().skip(1) {
+        if fs::symlink_metadata(&candidate).is_ok() {
+            return candidate;
+        }
+    }
+    primary.to_path_buf()
+}
+
 fn remove_pid_file_if_same_inode(pid_path: &Path, expected_dev: u64, expected_ino: u64) {
+    let mut opts = OpenOptions::new();
+    opts.read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    let Ok(file) = opts.open(pid_path) else {
+        return;
+    };
+    let Ok(st) = fstat(file.as_raw_fd()) else {
+        return;
+    };
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG
+        || st.st_dev != expected_dev
+        || st.st_ino != expected_ino
+    {
+        return;
+    }
+    let mut file_for_lock = file;
+    let locked = loop {
+        match Flock::lock(file_for_lock, FlockArg::LockExclusiveNonblock) {
+            Ok(guard) => break guard,
+            Err((unlocked, Errno::EINTR)) => {
+                file_for_lock = unlocked;
+                continue;
+            }
+            Err(_) => return,
+        }
+    };
     if let Ok(meta) = fs::symlink_metadata(pid_path) {
         if !meta.file_type().is_symlink()
             && meta.dev() == expected_dev
@@ -129,9 +194,12 @@ fn remove_pid_file_if_same_inode(pid_path: &Path, expected_dev: u64, expected_in
             let _ = fs::remove_file(pid_path);
         }
     }
+    let _ = locked.unlock();
 }
 
 fn stop_daemon(pid_path: &Path) -> i32 {
+    let resolved_path = resolve_existing_pid_file(pid_path);
+    let pid_path = resolved_path.as_path();
     if let Ok(meta) = fs::symlink_metadata(pid_path) {
         if meta.file_type().is_symlink() {
             eprintln!(
@@ -213,18 +281,32 @@ fn stop_daemon(pid_path: &Path) -> i32 {
     }
 
     // Wait up to 8 seconds (giving the daemon's 5s graceful shutdown budget headroom).
-    for _ in 0..80 {
+    let proc_stat_path = format!("/proc/{pid_raw}/stat");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    const BACKOFF_MS: [u64; 4] = [10, 25, 50, 100];
+    let mut attempt: usize = 0;
+    loop {
         if matches!(kill(pid, None), Err(Errno::ESRCH)) {
             println!("uccd daemon stopped.");
             remove_pid_file_if_same_inode(pid_path, pid_dev, pid_ino);
             return 0;
         }
-        if verify_daemon_process(pid_raw, current_uid, Some(initial_starttime)).is_err() {
+        let same_instance = fs::read_to_string(&proc_stat_path)
+            .ok()
+            .and_then(|stat| parse_proc_starttime(&stat))
+            .is_some_and(|st| st == initial_starttime);
+        if !same_instance {
             println!("uccd daemon stopped (PID {pid_raw} exited).");
             remove_pid_file_if_same_inode(pid_path, pid_dev, pid_ino);
             return 0;
         }
-        std::thread::sleep(Duration::from_millis(100));
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let step = Duration::from_millis(BACKOFF_MS[attempt.min(BACKOFF_MS.len() - 1)]);
+        attempt = attempt.saturating_add(1);
+        std::thread::sleep(step.min(remaining));
     }
 
     // Re-verify process identity and starttime before escalating to SIGKILL.
@@ -262,9 +344,9 @@ fn print_version() {
     println!("Daemon for ucc-rusted (Uniwill/Clevo/TUXEDO Control Center)");
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
+    let prog = args.first().map(String::as_str).unwrap_or("uccd");
     let mut debug_mode = false;
     let mut stop_daemon_flag = false;
 
@@ -275,7 +357,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
             "-h" | "--help" => {
-                print_usage(&args[0]);
+                print_usage(prog);
                 return Ok(());
             }
             "--debug" => {
@@ -287,7 +369,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             other => {
                 eprintln!("Unknown argument: {other}");
-                print_usage(&args[0]);
+                print_usage(prog);
                 std::process::exit(1);
             }
         }
@@ -318,7 +400,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         env!("CARGO_PKG_VERSION")
     );
 
-    // Acquire exclusive PID lock
+    // Acquire exclusive PID lock before constructing the Tokio runtime
     let _lock = match PidLock::acquire(&pid_path) {
         Ok(l) => {
             info!("Acquired PID lock on {}", pid_path.display());
@@ -330,6 +412,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(4)
+        .enable_all()
+        .build()?;
+    rt.block_on(run_daemon())
+}
+
+async fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
     // Connect to D-Bus without acquiring com.uniwill.uccd yet: register objects BEFORE
     // requesting the well-known name so Type=dbus activation sees ready endpoints immediately (M8.2).
     // Fail closed when the system D-Bus is unavailable unless an explicit non-root test flag opts in.

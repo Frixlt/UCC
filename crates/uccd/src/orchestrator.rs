@@ -242,12 +242,19 @@ fn spawn_periodic_worker(
 }
 
 /// Coordinates active background workers and D-Bus lifetime for `uccd`.
+type WmiActionItem = (&'static str, String, ucc_hardware::UwccWmiEvent);
+type WmiActionQueue = Arc<(
+    Mutex<(std::collections::VecDeque<WmiActionItem>, bool)>,
+    Condvar,
+)>;
+
 pub struct DaemonRuntime {
     connection: zbus::Connection,
     bus_name: String,
     backend: Arc<LiveUccdBackend>,
     stop_tx: watch::Sender<bool>,
     worker_stop: Arc<(Mutex<bool>, Condvar)>,
+    wmi_action_queue: Option<WmiActionQueue>,
     tasks: Vec<JoinHandle<()>>,
     os_workers: Vec<(&'static str, std::thread::JoinHandle<()>)>,
 }
@@ -317,6 +324,7 @@ async fn dispatch_signal_event(connection: &zbus::Connection, event: &DbusSignal
                     )
                     .await;
                 }
+                DbusSignalEvent::LockSessionsRequested => {}
             }
         }
 
@@ -373,6 +381,7 @@ async fn dispatch_signal_event(connection: &zbus::Connection, event: &DbusSignal
                     )
                     .await;
                 }
+                DbusSignalEvent::LockSessionsRequested => {}
             }
         }
     }
@@ -468,12 +477,26 @@ impl DaemonRuntime {
             let (done_tx, done_rx) = tokio::sync::oneshot::channel();
             let backend_timeout = Arc::clone(&backend);
             let spawn_err_tx = handoff_guard.tx.clone();
+            let total_budget = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let headroom = if total_budget >= Duration::from_secs(3) {
+                Duration::from_millis(1500)
+            } else {
+                total_budget / 5
+            };
+            let drain_deadline = Instant::now() + total_budget.saturating_sub(headroom);
             match std::thread::Builder::new()
                 .name("uccd-startup-abort".to_string())
                 .spawn(move || {
                     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        backend.wait_in_flight_hw_ops();
-                        backend.shutdown();
+                        if !backend.wait_in_flight_hw_ops_until(drain_deadline) {
+                            backend.mark_shutdown_wait_expired();
+                            warn!(
+                                "Timed out draining in-flight hardware operations during startup abort; forcing EC handoff"
+                            );
+                            backend.emergency_ec_handoff();
+                        } else {
+                            backend.shutdown();
+                        }
                         backend.take_unrestored_cpu_defaults()
                     }));
                     match res {
@@ -495,6 +518,8 @@ impl DaemonRuntime {
                     }
                 }
                 Err(err) => {
+                    warn!("Failed to spawn startup-abort thread ({err}); executing minimal synchronous EC handoff");
+                    backend_timeout.emergency_ec_handoff();
                     let _ = spawn_err_tx.send(ShutdownOutcome::Failed(format!(
                         "failed to spawn startup-abort thread: {err}"
                     )));
@@ -643,9 +668,13 @@ impl DaemonRuntime {
                 match act_res {
                     Ok(Ok(())) => {}
                     Ok(Err(err)) => {
-                        unregister_uccd_paths(&connection).await;
-                        let _ = connection.release_name(bus_name.as_str()).await;
-                        backend.set_activation_pending(false);
+                        if backend.was_hardware_activated() {
+                            abort_startup(connection, bus_name, backend, true, true).await;
+                        } else {
+                            unregister_uccd_paths(&connection).await;
+                            let _ = connection.release_name(bus_name.as_str()).await;
+                            backend.set_activation_pending(false);
+                        }
                         return Err(zbus::Error::Failure(format!(
                             "Daemon hardware activation failed: {err}"
                         )));
@@ -666,6 +695,7 @@ impl DaemonRuntime {
 
         let (stop_tx, stop_rx) = watch::channel(false);
         let worker_stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let mut wmi_action_queue: Option<WmiActionQueue> = None;
         let mut tasks = Vec::new();
         let mut os_workers: Vec<(&'static str, std::thread::JoinHandle<()>)> = Vec::new();
 
@@ -759,7 +789,9 @@ impl DaemonRuntime {
                 Arc::clone(&worker_stop),
                 Arc::clone(&backend),
                 |b| {
-                    b.poll_telemetry_once();
+                    if b.get_sensor_data_collection_status() {
+                        b.poll_telemetry_once();
+                    }
                 },
             ) {
                 os_workers.push(w);
@@ -814,7 +846,18 @@ impl DaemonRuntime {
                             let animating = lb_backend.is_lightbar_animating();
                             if !animating {
                                 anim_started = None;
-                                lb_backend.wait_lightbar_idle(Duration::from_secs(5));
+                                let (lock, cvar) = &*lb_backend.lightbar_wake;
+                                let mut seq = lock.lock().unwrap_or_else(|e| e.into_inner());
+                                loop {
+                                    if *stop.0.lock().unwrap_or_else(|e| e.into_inner())
+                                        || lb_backend.is_shutting_down()
+                                        || lb_backend.is_lightbar_animating()
+                                    {
+                                        break;
+                                    }
+                                    seq = cvar.wait(seq).unwrap_or_else(|e| e.into_inner());
+                                }
+                                drop(seq);
                                 next_tick = Instant::now();
                                 continue;
                             }
@@ -875,55 +918,76 @@ impl DaemonRuntime {
                 #[cfg(not(target_os = "linux"))]
                 let emitter: Option<Arc<dyn ucc_hardware::UinputEmitter>> = None;
 
-                // Dedicated bounded channel + worker for remapped WMI hotkey actions so heavy
-                // profile switching or EC writes never stall the 50ms WMI event poller.
-                let (action_tx, action_rx) = std::sync::mpsc::sync_channel::<(
-                    &'static str,
-                    String,
-                    ucc_hardware::UwccWmiEvent,
-                )>(16);
-                {
+                // Dedicated bounded Condvar queue + worker for remapped WMI hotkey actions so
+                // heavy profile switching or EC writes never stall the WMI poller, with zero idle
+                // wakeups and immediate shutdown wakeup even if the WMI poller is stalled.
+                const WMI_ACTION_QUEUE_CAP: usize = 16;
+                let action_queue: WmiActionQueue = Arc::new((
+                    Mutex::new((
+                        std::collections::VecDeque::with_capacity(WMI_ACTION_QUEUE_CAP),
+                        false,
+                    )),
+                    Condvar::new(),
+                ));
+                wmi_action_queue = Some(Arc::clone(&action_queue));
+                let action_worker_handle = {
                     let action_stop = Arc::clone(&worker_stop);
                     let action_backend = Arc::clone(&backend);
                     let action_emitter = emitter.clone();
+                    let action_q = Arc::clone(&action_queue);
                     match std::thread::Builder::new()
                         .name("uccd-worker-wmi-action".to_string())
                         .spawn(move || loop {
+                            let item = {
+                                let (lock, cvar) = &*action_q;
+                                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                                loop {
+                                    if guard.1
+                                        || *action_stop.0.lock().unwrap_or_else(|e| e.into_inner())
+                                        || action_backend.is_shutting_down()
+                                    {
+                                        break None;
+                                    }
+                                    if let Some(ev) = guard.0.pop_front() {
+                                        break Some(ev);
+                                    }
+                                    guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                                }
+                            };
+                            let Some((key_id, action, raw_evt)) = item else {
+                                break;
+                            };
                             if *action_stop.0.lock().unwrap_or_else(|e| e.into_inner())
                                 || action_backend.is_shutting_down()
                             {
                                 break;
                             }
-                            match action_rx.recv_timeout(Duration::from_millis(200)) {
-                                Ok((key_id, action, raw_evt)) => {
-                                    let Some(_op_guard) = action_backend.enter_worker_hw_op()
-                                    else {
-                                        break;
-                                    };
-                                    if let Err(payload) = std::panic::catch_unwind(
-                                        std::panic::AssertUnwindSafe(|| {
-                                            action_backend.handle_wmi_hotkey_action(
-                                                key_id,
-                                                &action,
-                                                raw_evt,
-                                                action_emitter.as_deref(),
-                                            );
-                                        }),
-                                    ) {
-                                        error!(
-                                            "WMI action worker panicked: {}",
-                                            format_panic_payload(payload)
-                                        );
-                                    }
-                                }
-                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                            let Some(_op_guard) = action_backend.enter_worker_hw_op() else {
+                                break;
+                            };
+                            if let Err(payload) =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    action_backend.handle_wmi_hotkey_action(
+                                        key_id,
+                                        &action,
+                                        raw_evt,
+                                        action_emitter.as_deref(),
+                                    );
+                                }))
+                            {
+                                error!(
+                                    "WMI action worker panicked: {}",
+                                    format_panic_payload(payload)
+                                );
                             }
                         }) {
-                        Ok(handle) => os_workers.push(("uccd-worker-wmi-action", handle)),
-                        Err(err) => warn!("Failed to spawn WMI action worker: {err}"),
+                        Ok(handle) => Some(handle),
+                        Err(err) => {
+                            warn!("Failed to spawn WMI action worker: {err}");
+                            None
+                        }
                     }
-                }
+                };
 
                 {
                     let wmi_stop = Arc::clone(&worker_stop);
@@ -934,8 +998,10 @@ impl DaemonRuntime {
                         .spawn(move || {
                             use ucc_hardware::uwcc::wmi_events::wmi_code;
                             const ERR_LOG_INTERVAL: Duration = Duration::from_secs(30);
+                            const WIN_LOCK_DEDUP_WINDOW: Duration = Duration::from_millis(400);
                             let mut last_err_log: Option<Instant> = None;
                             let mut suppressed_errs: u64 = 0;
+                            let mut last_win_lock_trigger: Option<Instant> = None;
 
                             'poll_loop: loop {
                                 {
@@ -959,23 +1025,41 @@ impl DaemonRuntime {
                                 for _ in 0..16 {
                                     match wmi_backend.poll_uwcc_wmi_event() {
                                         Ok(Some(evt)) => {
-                                            // Ignore EC status/OSD notifications and Fn+F2 state-only codes
-                                            // (0x0040/0x0041 arrive ~200ms before 0x00A5 WIN_LOCK_TOGGLE on 0x1A).
+                                            // Ignore EC status/OSD notifications.
                                             if matches!(
                                                 evt.code,
                                                 wmi_code::OSD_CAPSLOCK
                                                     | wmi_code::OSD_NUMLOCK
                                                     | wmi_code::OSD_STATUS_C1
                                                     | wmi_code::OSD_STATUS_D1
-                                                    | wmi_code::WIN_LOCK_DISABLE
-                                                    | wmi_code::WIN_LOCK_ENABLE
                                             ) {
                                                 continue;
+                                            }
+                                            // Suppress daemon-induced win_lock EC echoes and deduplicate
+                                            // 0x0040/0x0041 + 0x00A5 pairs within a 400ms window so both
+                                            // 0x1A and older Uniwill chassis trigger fn_f2 exactly once.
+                                            if matches!(
+                                                evt.code,
+                                                wmi_code::WIN_LOCK_DISABLE
+                                                    | wmi_code::WIN_LOCK_ENABLE
+                                                    | wmi_code::WIN_LOCK_TOGGLE
+                                            ) {
+                                                if wmi_backend.is_recent_daemon_win_lock(400) {
+                                                    continue;
+                                                }
+                                                if last_win_lock_trigger.is_some_and(|t| {
+                                                    t.elapsed() < WIN_LOCK_DEDUP_WINDOW
+                                                }) {
+                                                    continue;
+                                                }
+                                                last_win_lock_trigger = Some(Instant::now());
                                             }
                                             let key_id: Option<&'static str> = match evt.code {
                                                 wmi_code::PERF_MODE_CYCLE => Some("mode_button"),
                                                 wmi_code::FAN_BOOST_TOGGLE => Some("fan_boost"),
-                                                wmi_code::WIN_LOCK_TOGGLE => Some("fn_f2"),
+                                                wmi_code::WIN_LOCK_DISABLE
+                                                | wmi_code::WIN_LOCK_ENABLE
+                                                | wmi_code::WIN_LOCK_TOGGLE => Some("fn_f2"),
                                                 wmi_code::FN_F4_HOTKEY => Some("fn_f4"),
                                                 wmi_code::KBD_BRIGHTNESS_DOWN => Some("fn_f6"),
                                                 wmi_code::KBD_BRIGHTNESS_UP => Some("fn_f7"),
@@ -992,12 +1076,24 @@ impl DaemonRuntime {
                                                 {
                                                     continue;
                                                 }
-                                                if let Err(err) =
-                                                    action_tx.try_send((kid, action, evt))
-                                                {
+                                                let pushed = {
+                                                    let (lock, cvar) = &*action_queue;
+                                                    let mut guard = lock
+                                                        .lock()
+                                                        .unwrap_or_else(|e| e.into_inner());
+                                                    if !guard.1 && guard.0.len() < WMI_ACTION_QUEUE_CAP {
+                                                        guard.0.push_back((kid, action, evt));
+                                                        drop(guard);
+                                                        cvar.notify_one();
+                                                        true
+                                                    } else {
+                                                        false
+                                                    }
+                                                };
+                                                if !pushed {
                                                     warn!(
                                                         key_id = kid,
-                                                        "WMI hotkey action queue full or closed: {err}"
+                                                        "WMI hotkey action queue full or closed"
                                                     );
                                                 }
                                             } else if let Some(ref em) = wmi_emitter {
@@ -1036,10 +1132,19 @@ impl DaemonRuntime {
                                     }
                                 }
                             }
+                            let (lock, cvar) = &*action_queue;
+                            {
+                                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                                guard.1 = true;
+                            }
+                            cvar.notify_all();
                         }) {
                         Ok(handle) => os_workers.push(("uccd-worker-wmi", handle)),
                         Err(err) => warn!("Failed to spawn WMI poller worker: {err}"),
                     }
+                }
+                if let Some(handle) = action_worker_handle {
+                    os_workers.push(("uccd-worker-wmi-action", handle));
                 }
             }
 
@@ -1066,6 +1171,7 @@ impl DaemonRuntime {
             backend,
             stop_tx,
             worker_stop,
+            wmi_action_queue,
             tasks,
             os_workers,
         }))
@@ -1089,6 +1195,14 @@ impl DaemonRuntime {
             let mut stopped = self.worker_stop.0.lock().unwrap_or_else(|e| e.into_inner());
             *stopped = true;
             self.worker_stop.1.notify_all();
+        }
+        if let Some(ref action_q) = self.wmi_action_queue {
+            let (lock, cvar) = &**action_q;
+            {
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                guard.1 = true;
+            }
+            cvar.notify_all();
         }
         let _ = self.stop_tx.send(true);
 
@@ -1139,14 +1253,20 @@ impl DaemonRuntime {
         let backend_timeout = Arc::clone(&self.backend);
         let backend = self.backend;
         let os_workers = self.os_workers;
-        let join_deadline =
-            Instant::now() + deadline.saturating_duration_since(tokio::time::Instant::now());
+        let total_budget = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let join_deadline = Instant::now() + total_budget;
+        let headroom = if total_budget >= Duration::from_secs(3) {
+            Duration::from_millis(1500)
+        } else {
+            total_budget / 5
+        };
+        let drain_deadline = Instant::now() + total_budget.saturating_sub(headroom);
         let spawn_err_tx = handoff_guard.tx.clone();
         match std::thread::Builder::new()
             .name("uccd-shutdown".to_string())
             .spawn(move || {
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    if !backend.wait_in_flight_hw_ops_until(join_deadline) {
+                    if !backend.wait_in_flight_hw_ops_until(drain_deadline) {
                         backend.mark_shutdown_wait_expired();
                         warn!(
                             "Timed out draining in-flight hardware operations; forcing EC handoff"
@@ -1429,6 +1549,11 @@ async fn run_logind_monitor_loop(
                     )
                     | Err(broadcast::error::RecvError::Lagged(_)) => {
                         sync_lid_inhibitor(&login_proxy, &backend, &mut inhibitor_fd).await;
+                    }
+                    Ok(DbusSignalEvent::LockSessionsRequested) => {
+                        if let Err(err) = login_proxy.call::<_, _, ()>("LockSessions", &()).await {
+                            warn!("logind LockSessions fallback for WMI lock_screen failed: {err}");
+                        }
                     }
                     Ok(_) => {}
                     Err(broadcast::error::RecvError::Closed) => {

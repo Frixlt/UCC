@@ -8,7 +8,7 @@ use crate::auth::AuthAction;
 use crate::backend::UccdBackend;
 use serde::de::Error as _;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 use thiserror::Error;
 
 /// Standard Windows Named Pipe endpoint mirroring `com.uniwill.uccd`.
@@ -29,12 +29,7 @@ pub const fn is_valid_pump_voltage_code(code: i32) -> bool {
 }
 
 /// Allowed actions for the experimental hardware mode button (`0x00B0`).
-pub const VALID_MODE_BUTTON_ACTIONS: &[&str] = &[
-    "firmware",
-    "cycle_profiles",
-    "toggle_custom_max",
-    "emit_key_f14",
-];
+pub use ucc_core::VALID_MODE_BUTTON_ACTIONS;
 
 /// Returns `true` when `action` is a valid hardware mode button action.
 pub fn is_valid_mode_button_action(action: &str) -> bool {
@@ -246,11 +241,8 @@ pub fn decode_frame_bounded<T: for<'de> Deserialize<'de>>(
     serde_json::from_str(trimmed).map_err(IpcFrameError::Json)
 }
 
-fn str_param(params: &Value, key: &str) -> Option<String> {
-    params
-        .get(key)
-        .and_then(|v| v.as_str())
-        .map(ToString::to_string)
+fn str_param<'a>(params: &'a Value, key: &str) -> Option<&'a str> {
+    params.get(key).and_then(|v| v.as_str())
 }
 
 fn i32_param(params: &Value, key: &str) -> Option<i32> {
@@ -320,8 +312,11 @@ fn has_active_charging_value(v: &Value) -> bool {
 
 pub fn profile_requires_manage_hardware(profile_json: &str) -> bool {
     let Ok(val) = serde_json::from_str::<Value>(profile_json) else {
-        return false;
+        return true;
     };
+    if !val.is_object() {
+        return true;
+    }
     let has_custom_tdp = match val.get("odmPowerLimits") {
         Some(Value::Array(arr)) => !arr.is_empty(),
         Some(Value::Object(obj)) => obj
@@ -479,7 +474,7 @@ pub fn required_access_level(req: &IpcRequest) -> Option<IpcAccessLevel> {
             if let Some(profile_json) = str_param(&req.params, "profileJson")
                 .or_else(|| str_param(&req.params, "profile_json"))
             {
-                if profile_requires_manage_hardware(&profile_json) {
+                if profile_requires_manage_hardware(profile_json) {
                     return Some(IpcAccessLevel::ManageHardware);
                 }
             }
@@ -605,6 +600,18 @@ pub fn required_access_level(req: &IpcRequest) -> Option<IpcAccessLevel> {
     }
 }
 
+const MAX_ERROR_REFLECT_CHARS: usize = 64;
+
+fn truncate_error_value(s: &str) -> String {
+    let mut chars = s.chars();
+    let truncated: String = chars.by_ref().take(MAX_ERROR_REFLECT_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{truncated}...")
+    } else {
+        truncated
+    }
+}
+
 fn check_payload_size(req_id: u64, param_name: &str, payload: &str) -> Result<(), IpcResponse> {
     if payload.len() > MAX_IPC_FRAME_BYTES {
         let actual = payload.len();
@@ -653,7 +660,10 @@ pub fn dispatch_json_rpc_with_identity(
     let Some(required) = required_access_level(req) else {
         return IpcResponse::failure(
             req.id,
-            format!("authorization denied: unknown IPC method '{}'", req.method),
+            format!(
+                "authorization denied: unknown IPC method '{}'",
+                truncate_error_value(&req.method)
+            ),
         );
     };
 
@@ -678,181 +688,218 @@ fn dispatch_inner(
     let p = &req.params;
     match req.method.as_str() {
         // --- Read / Telemetry / Capabilities ---
-        "GetDeviceName" => IpcResponse::success(req.id, json!(backend.get_device_name())),
-        "UccdVersion" => IpcResponse::success(req.id, json!(backend.uccd_version())),
-        "IsDeviceSupported" => IpcResponse::success(req.id, json!(backend.is_device_supported())),
-        "GetSystemInfoJSON" => IpcResponse::success(req.id, json!(backend.get_system_info_json())),
+        "GetDeviceName" => IpcResponse::success(req.id, Value::String(backend.get_device_name())),
+        "UccdVersion" => IpcResponse::success(req.id, Value::String(backend.uccd_version())),
+        "IsDeviceSupported" => {
+            IpcResponse::success(req.id, Value::Bool(backend.is_device_supported()))
+        }
+        "GetSystemInfoJSON" => {
+            IpcResponse::success(req.id, Value::String(backend.get_system_info_json()))
+        }
         "GetDisplayModesJSON" => {
-            IpcResponse::success(req.id, json!(backend.get_display_modes_json()))
+            IpcResponse::success(req.id, Value::String(backend.get_display_modes_json()))
         }
         "GetDisplayBrightness" => {
-            IpcResponse::success(req.id, json!(backend.get_display_brightness()))
+            IpcResponse::success(req.id, Value::from(backend.get_display_brightness()))
         }
-        "GetPrimeState" => IpcResponse::success(req.id, json!(backend.get_prime_state())),
+        "GetPrimeState" => IpcResponse::success(req.id, Value::String(backend.get_prime_state())),
         "GetDGpuInfoValuesJSON" => {
-            IpcResponse::success(req.id, json!(backend.get_dgpu_info_values_json()))
+            IpcResponse::success(req.id, Value::String(backend.get_dgpu_info_values_json()))
         }
         "GetIGpuInfoValuesJSON" => {
-            IpcResponse::success(req.id, json!(backend.get_igpu_info_values_json()))
+            IpcResponse::success(req.id, Value::String(backend.get_igpu_info_values_json()))
         }
         "GetCpuPowerValuesJSON" => {
-            IpcResponse::success(req.id, json!(backend.get_cpu_power_values_json()))
+            IpcResponse::success(req.id, Value::String(backend.get_cpu_power_values_json()))
         }
-        "GetCpuFrequencyLimitsJSON" => {
-            IpcResponse::success(req.id, json!(backend.get_cpu_frequency_limits_json()))
+        "GetCpuFrequencyLimitsJSON" => IpcResponse::success(
+            req.id,
+            Value::String(backend.get_cpu_frequency_limits_json()),
+        ),
+        "GetCpuCoreCount" => {
+            IpcResponse::success(req.id, Value::from(backend.get_cpu_core_count()))
         }
-        "GetCpuCoreCount" => IpcResponse::success(req.id, json!(backend.get_cpu_core_count())),
         "GetCpuTopologyJSON" => {
-            IpcResponse::success(req.id, json!(backend.get_cpu_topology_json()))
+            IpcResponse::success(req.id, Value::String(backend.get_cpu_topology_json()))
         }
         "GetCpuFrequencyMHz" => {
-            IpcResponse::success(req.id, json!(backend.get_cpu_frequency_mhz()))
+            IpcResponse::success(req.id, Value::from(backend.get_cpu_frequency_mhz()))
         }
         "GetAvailableGovernors" => {
-            IpcResponse::success(req.id, json!(backend.get_available_governors()))
+            IpcResponse::success(req.id, Value::String(backend.get_available_governors()))
         }
-        "GetAvailableEPPs" => IpcResponse::success(req.id, json!(backend.get_available_epps())),
+        "GetAvailableEPPs" => {
+            IpcResponse::success(req.id, Value::String(backend.get_available_epps()))
+        }
         "GetActiveProfileJSON" => {
-            IpcResponse::success(req.id, json!(backend.get_active_profile_json()))
+            IpcResponse::success(req.id, Value::String(backend.get_active_profile_json()))
         }
-        "GetProfilesJSON" => IpcResponse::success(req.id, json!(backend.get_profiles_json())),
+        "GetProfilesJSON" => {
+            IpcResponse::success(req.id, Value::String(backend.get_profiles_json()))
+        }
         "GetCustomProfilesJSON" => {
-            IpcResponse::success(req.id, json!(backend.get_custom_profiles_json()))
+            IpcResponse::success(req.id, Value::String(backend.get_custom_profiles_json()))
         }
         "GetDefaultProfilesJSON" => {
-            IpcResponse::success(req.id, json!(backend.get_default_profiles_json()))
+            IpcResponse::success(req.id, Value::String(backend.get_default_profiles_json()))
         }
-        "GetDefaultValuesProfileJSON" => {
-            IpcResponse::success(req.id, json!(backend.get_default_values_profile_json()))
+        "GetDefaultValuesProfileJSON" => IpcResponse::success(
+            req.id,
+            Value::String(backend.get_default_values_profile_json()),
+        ),
+        "GetSettingsJSON" => {
+            IpcResponse::success(req.id, Value::String(backend.get_settings_json()))
         }
-        "GetSettingsJSON" => IpcResponse::success(req.id, json!(backend.get_settings_json())),
-        "GetPowerState" => IpcResponse::success(req.id, json!(backend.get_power_state())),
+        "GetPowerState" => IpcResponse::success(req.id, Value::String(backend.get_power_state())),
         "GetPowerPolicyJSON" => {
-            IpcResponse::success(req.id, json!(backend.get_power_policy_json()))
+            IpcResponse::success(req.id, Value::String(backend.get_power_policy_json()))
         }
-        "GetPowerDeviceSettingsJSON" => {
-            IpcResponse::success(req.id, json!(backend.get_power_device_settings_json()))
-        }
-        "GetPowerDeviceStatusJSON" => {
-            IpcResponse::success(req.id, json!(backend.get_power_device_status_json()))
-        }
+        "GetPowerDeviceSettingsJSON" => IpcResponse::success(
+            req.id,
+            Value::String(backend.get_power_device_settings_json()),
+        ),
+        "GetPowerDeviceStatusJSON" => IpcResponse::success(
+            req.id,
+            Value::String(backend.get_power_device_status_json()),
+        ),
         "GetLightbarSettingsJSON" => {
-            IpcResponse::success(req.id, json!(backend.get_lightbar_settings_json()))
+            IpcResponse::success(req.id, Value::String(backend.get_lightbar_settings_json()))
         }
         "GetLightbarStatusJSON" => {
-            IpcResponse::success(req.id, json!(backend.get_lightbar_status_json()))
+            IpcResponse::success(req.id, Value::String(backend.get_lightbar_status_json()))
         }
         "GetDriverHealthJSON" => {
-            IpcResponse::success(req.id, json!(backend.get_driver_health_json()))
+            IpcResponse::success(req.id, Value::String(backend.get_driver_health_json()))
         }
-        "GetMuxStateJSON" => IpcResponse::success(req.id, json!(backend.get_mux_state_json())),
+        "GetMuxStateJSON" => {
+            IpcResponse::success(req.id, Value::String(backend.get_mux_state_json()))
+        }
         "SetMuxBootMode" => {
             let Some(mode) = str_param(p, "mode") else {
                 return IpcResponse::failure(req.id, "missing string param 'mode'");
             };
-            IpcResponse::success(req.id, json!(backend.set_mux_boot_mode(&mode)))
+            if let Err(resp) = check_payload_size(req.id, "mode", mode) {
+                return resp;
+            }
+            IpcResponse::success(req.id, Value::Bool(backend.set_mux_boot_mode(mode)))
         }
         "GetFanProfileNames" => {
-            IpcResponse::success(req.id, json!(backend.get_fan_profile_names()))
+            IpcResponse::success(req.id, Value::String(backend.get_fan_profile_names()))
         }
         "GetFanProfile" => {
             let Some(name) = str_param(p, "name") else {
                 return IpcResponse::failure(req.id, "missing string param 'name'");
             };
-            IpcResponse::success(req.id, json!(backend.get_fan_profile(&name)))
+            if let Err(resp) = check_payload_size(req.id, "name", name) {
+                return resp;
+            }
+            IpcResponse::success(req.id, Value::String(backend.get_fan_profile(name)))
         }
-        "GetFansMinSpeed" => IpcResponse::success(req.id, json!(backend.get_fans_min_speed())),
+        "GetFansMinSpeed" => {
+            IpcResponse::success(req.id, Value::from(backend.get_fans_min_speed()))
+        }
         "GetFansOffAvailable" => {
-            IpcResponse::success(req.id, json!(backend.get_fans_off_available()))
+            IpcResponse::success(req.id, Value::Bool(backend.get_fans_off_available()))
         }
-        "GetChargingProfilesAvailable" => {
-            IpcResponse::success(req.id, json!(backend.get_charging_profiles_available()))
-        }
-        "GetCurrentChargingProfile" => {
-            IpcResponse::success(req.id, json!(backend.get_current_charging_profile()))
-        }
-        "GetChargingPrioritiesAvailable" => {
-            IpcResponse::success(req.id, json!(backend.get_charging_priorities_available()))
-        }
-        "GetCurrentChargingPriority" => {
-            IpcResponse::success(req.id, json!(backend.get_current_charging_priority()))
-        }
+        "GetChargingProfilesAvailable" => IpcResponse::success(
+            req.id,
+            Value::String(backend.get_charging_profiles_available()),
+        ),
+        "GetCurrentChargingProfile" => IpcResponse::success(
+            req.id,
+            Value::String(backend.get_current_charging_profile()),
+        ),
+        "GetChargingPrioritiesAvailable" => IpcResponse::success(
+            req.id,
+            Value::String(backend.get_charging_priorities_available()),
+        ),
+        "GetCurrentChargingPriority" => IpcResponse::success(
+            req.id,
+            Value::String(backend.get_current_charging_priority()),
+        ),
         "GetChargeStartAvailableThresholds" => IpcResponse::success(
             req.id,
-            json!(backend.get_charge_start_available_thresholds()),
+            Value::String(backend.get_charge_start_available_thresholds()),
         ),
-        "GetChargeEndAvailableThresholds" => {
-            IpcResponse::success(req.id, json!(backend.get_charge_end_available_thresholds()))
-        }
+        "GetChargeEndAvailableThresholds" => IpcResponse::success(
+            req.id,
+            Value::String(backend.get_charge_end_available_thresholds()),
+        ),
         "GetChargeStartThreshold" => {
-            IpcResponse::success(req.id, json!(backend.get_charge_start_threshold()))
+            IpcResponse::success(req.id, Value::from(backend.get_charge_start_threshold()))
         }
         "GetChargeEndThreshold" => {
-            IpcResponse::success(req.id, json!(backend.get_charge_end_threshold()))
+            IpcResponse::success(req.id, Value::from(backend.get_charge_end_threshold()))
         }
-        "GetChargeType" => IpcResponse::success(req.id, json!(backend.get_charge_type())),
+        "GetChargeType" => IpcResponse::success(req.id, Value::String(backend.get_charge_type())),
         "GetFnLockSupported" => {
-            IpcResponse::success(req.id, json!(backend.get_fn_lock_supported()))
+            IpcResponse::success(req.id, Value::Bool(backend.get_fn_lock_supported()))
         }
-        "GetFnLockStatus" => IpcResponse::success(req.id, json!(backend.get_fn_lock_status())),
-        "GetNVIDIAPowerCTRLAvailable" => {
-            IpcResponse::success(req.id, json!(backend.get_nvidia_power_ctrl_available()))
+        "GetFnLockStatus" => {
+            IpcResponse::success(req.id, Value::Bool(backend.get_fn_lock_status()))
         }
+        "GetNVIDIAPowerCTRLAvailable" => IpcResponse::success(
+            req.id,
+            Value::Bool(backend.get_nvidia_power_ctrl_available()),
+        ),
         "GetNVIDIAPowerCTRLDefaultPowerLimit" => IpcResponse::success(
             req.id,
-            json!(backend.get_nvidia_power_ctrl_default_power_limit()),
+            Value::from(backend.get_nvidia_power_ctrl_default_power_limit()),
         ),
         "GetNVIDIAPowerCTRLMaxPowerLimit" => IpcResponse::success(
             req.id,
-            json!(backend.get_nvidia_power_ctrl_max_power_limit()),
+            Value::from(backend.get_nvidia_power_ctrl_max_power_limit()),
         ),
         "GetCTGPAdjustmentSupported" => {
-            IpcResponse::success(req.id, json!(backend.get_ctgp_adjustment_supported()))
+            IpcResponse::success(req.id, Value::Bool(backend.get_ctgp_adjustment_supported()))
         }
-        "GetHwpDynamicBoostSupported" => {
-            IpcResponse::success(req.id, json!(backend.get_hwp_dynamic_boost_supported()))
-        }
+        "GetHwpDynamicBoostSupported" => IpcResponse::success(
+            req.id,
+            Value::Bool(backend.get_hwp_dynamic_boost_supported()),
+        ),
         "GetWaterCoolerAvailable" => {
-            IpcResponse::success(req.id, json!(backend.get_water_cooler_available()))
+            IpcResponse::success(req.id, Value::Bool(backend.get_water_cooler_available()))
         }
         "GetWaterCoolerSupported" => {
-            IpcResponse::success(req.id, json!(backend.get_water_cooler_supported()))
+            IpcResponse::success(req.id, Value::Bool(backend.get_water_cooler_supported()))
         }
         "GetWaterCoolerConnected" => {
-            IpcResponse::success(req.id, json!(backend.get_water_cooler_connected()))
+            IpcResponse::success(req.id, Value::Bool(backend.get_water_cooler_connected()))
         }
         "GetWaterCoolerFanSpeed" => {
-            IpcResponse::success(req.id, json!(backend.get_water_cooler_fan_speed()))
+            IpcResponse::success(req.id, Value::from(backend.get_water_cooler_fan_speed()))
         }
         "GetWaterCoolerPumpLevel" => {
-            IpcResponse::success(req.id, json!(backend.get_water_cooler_pump_level()))
+            IpcResponse::success(req.id, Value::from(backend.get_water_cooler_pump_level()))
         }
         "IsWaterCoolerEnabled" => {
-            IpcResponse::success(req.id, json!(backend.is_water_cooler_enabled()))
+            IpcResponse::success(req.id, Value::Bool(backend.is_water_cooler_enabled()))
         }
         "IsWaterCoolerAutoControlEnabled" => IpcResponse::success(
             req.id,
-            json!(backend.is_water_cooler_auto_control_enabled()),
+            Value::Bool(backend.is_water_cooler_auto_control_enabled()),
         ),
         "GetKeyboardBacklightCapabilitiesJSON" => IpcResponse::success(
             req.id,
-            json!(backend.get_keyboard_backlight_capabilities_json()),
+            Value::String(backend.get_keyboard_backlight_capabilities_json()),
         ),
-        "GetKeyboardBacklightStatesJSON" => {
-            IpcResponse::success(req.id, json!(backend.get_keyboard_backlight_states_json()))
-        }
+        "GetKeyboardBacklightStatesJSON" => IpcResponse::success(
+            req.id,
+            Value::String(backend.get_keyboard_backlight_states_json()),
+        ),
         "ODMProfilesAvailable" => {
-            IpcResponse::success(req.id, json!(backend.odm_profiles_available()))
+            IpcResponse::success(req.id, Value::from(backend.odm_profiles_available()))
         }
         "ODMPowerLimitsJSON" => {
-            IpcResponse::success(req.id, json!(backend.odm_power_limits_json()))
+            IpcResponse::success(req.id, Value::String(backend.odm_power_limits_json()))
         }
         "GetMonitorHistoryHorizon" => {
-            IpcResponse::success(req.id, json!(backend.get_monitor_history_horizon()))
+            IpcResponse::success(req.id, Value::from(backend.get_monitor_history_horizon()))
         }
-        "GetSensorDataCollectionStatus" => {
-            IpcResponse::success(req.id, json!(backend.get_sensor_data_collection_status()))
-        }
+        "GetSensorDataCollectionStatus" => IpcResponse::success(
+            req.id,
+            Value::Bool(backend.get_sensor_data_collection_status()),
+        ),
         "GetFanDataCPU" => {
             IpcResponse::success(req.id, fan_data_to_json(backend.get_fan_data_cpu()))
         }
@@ -862,12 +909,14 @@ fn dispatch_inner(
         "GetFanDataGPU2" => {
             IpcResponse::success(req.id, fan_data_to_json(backend.get_fan_data_gpu2()))
         }
-        "GetCustomFanProfilesJSON" => {
-            IpcResponse::success(req.id, json!(backend.get_custom_fan_profiles_json()))
-        }
-        "GetCustomKeyboardProfilesJSON" => {
-            IpcResponse::success(req.id, json!(backend.get_custom_keyboard_profiles_json()))
-        }
+        "GetCustomFanProfilesJSON" => IpcResponse::success(
+            req.id,
+            Value::String(backend.get_custom_fan_profiles_json()),
+        ),
+        "GetCustomKeyboardProfilesJSON" => IpcResponse::success(
+            req.id,
+            Value::String(backend.get_custom_keyboard_profiles_json()),
+        ),
         "GetMonitorDataSince" => {
             let Some(since_timestamp_ms) =
                 i64_param(p, "sinceTimestampMs").or_else(|| i64_param(p, "since_timestamp_ms"))
@@ -876,27 +925,35 @@ fn dispatch_inner(
             };
             IpcResponse::success(
                 req.id,
-                json!(backend.get_monitor_data_since(since_timestamp_ms)),
+                Value::from(backend.get_monitor_data_since(since_timestamp_ms)),
             )
         }
-        "GetWebcamSWStatus" => IpcResponse::success(req.id, json!(backend.get_webcam_sw_status())),
-        "WebcamSWAvailable" => IpcResponse::success(req.id, json!(backend.webcam_sw_available())),
+        "GetWebcamSWStatus" => {
+            IpcResponse::success(req.id, Value::Bool(backend.get_webcam_sw_status()))
+        }
+        "WebcamSWAvailable" => {
+            IpcResponse::success(req.id, Value::Bool(backend.webcam_sw_available()))
+        }
         "GetKeyboardBacklightControlSupported" => IpcResponse::success(
             req.id,
-            json!(backend.get_keyboard_backlight_control_supported()),
+            Value::Bool(backend.get_keyboard_backlight_control_supported()),
         ),
         "GetForceYUV420OutputSwitchAvailable" => IpcResponse::success(
             req.id,
-            json!(backend.get_force_yuv420_output_switch_available()),
+            Value::Bool(backend.get_force_yuv420_output_switch_available()),
         ),
-        "GetIsX11" => IpcResponse::success(req.id, json!(backend.get_is_x11())),
-        "TuxedoWmiAvailable" => IpcResponse::success(req.id, json!(backend.tuxedo_wmi_available())),
-        "FanHwmonAvailable" => IpcResponse::success(req.id, json!(backend.fan_hwmon_available())),
+        "GetIsX11" => IpcResponse::success(req.id, Value::Bool(backend.get_is_x11())),
+        "TuxedoWmiAvailable" => {
+            IpcResponse::success(req.id, Value::Bool(backend.tuxedo_wmi_available()))
+        }
+        "FanHwmonAvailable" => {
+            IpcResponse::success(req.id, Value::Bool(backend.fan_hwmon_available()))
+        }
         "GetModeButtonAction" => {
-            IpcResponse::success(req.id, json!(backend.get_mode_button_action()))
+            IpcResponse::success(req.id, Value::String(backend.get_mode_button_action()))
         }
         "GetHotkeyActionsJSON" => {
-            IpcResponse::success(req.id, json!(backend.get_hotkey_actions_json()))
+            IpcResponse::success(req.id, Value::String(backend.get_hotkey_actions_json()))
         }
 
         // --- Control ---
@@ -904,13 +961,19 @@ fn dispatch_inner(
             let Some(mode) = str_param(p, "mode").or_else(|| str_param(p, "mode_val")) else {
                 return IpcResponse::failure(req.id, "missing string param 'mode'");
             };
-            IpcResponse::success(req.id, json!(backend.set_manual_power_mode(&mode)))
+            if let Err(resp) = check_payload_size(req.id, "mode", mode) {
+                return resp;
+            }
+            IpcResponse::success(req.id, Value::Bool(backend.set_manual_power_mode(mode)))
         }
         "SetActiveProfile" => {
             let Some(id) = str_param(p, "id").or_else(|| str_param(p, "profile_id")) else {
                 return IpcResponse::failure(req.id, "missing string param 'id'");
             };
-            IpcResponse::success(req.id, json!(backend.set_active_profile(&id)))
+            if let Err(resp) = check_payload_size(req.id, "id", id) {
+                return resp;
+            }
+            IpcResponse::success(req.id, Value::Bool(backend.set_active_profile(id)))
         }
         "SetTempProfile" => {
             let Some(profile_name) =
@@ -918,7 +981,10 @@ fn dispatch_inner(
             else {
                 return IpcResponse::failure(req.id, "missing string param 'profileName'");
             };
-            IpcResponse::success(req.id, json!(backend.set_temp_profile(&profile_name)))
+            if let Err(resp) = check_payload_size(req.id, "profileName", profile_name) {
+                return resp;
+            }
+            IpcResponse::success(req.id, Value::Bool(backend.set_temp_profile(profile_name)))
         }
         "ApplyProfile" => {
             let Some(profile_json) =
@@ -926,10 +992,10 @@ fn dispatch_inner(
             else {
                 return IpcResponse::failure(req.id, "missing string param 'profileJson'");
             };
-            if let Err(err) = validate_profile_json(&profile_json) {
+            if let Err(err) = validate_profile_json(profile_json) {
                 return IpcResponse::failure(req.id, err);
             }
-            IpcResponse::success(req.id, json!(backend.apply_profile(&profile_json)))
+            IpcResponse::success(req.id, Value::Bool(backend.apply_profile(profile_json)))
         }
         "AddCustomProfile" => {
             let Some(profile_json) =
@@ -937,10 +1003,13 @@ fn dispatch_inner(
             else {
                 return IpcResponse::failure(req.id, "missing string param 'profileJson'");
             };
-            if let Err(err) = validate_profile_json(&profile_json) {
+            if let Err(err) = validate_profile_json(profile_json) {
                 return IpcResponse::failure(req.id, err);
             }
-            IpcResponse::success(req.id, json!(backend.add_custom_profile(&profile_json)))
+            IpcResponse::success(
+                req.id,
+                Value::Bool(backend.add_custom_profile(profile_json)),
+            )
         }
         "SaveCustomProfile" => {
             let Some(profile_json) =
@@ -948,10 +1017,13 @@ fn dispatch_inner(
             else {
                 return IpcResponse::failure(req.id, "missing string param 'profileJson'");
             };
-            if let Err(err) = validate_profile_json(&profile_json) {
+            if let Err(err) = validate_profile_json(profile_json) {
                 return IpcResponse::failure(req.id, err);
             }
-            IpcResponse::success(req.id, json!(backend.save_custom_profile(&profile_json)))
+            IpcResponse::success(
+                req.id,
+                Value::Bool(backend.save_custom_profile(profile_json)),
+            )
         }
         "UpdateCustomProfile" => {
             let Some(profile_json) =
@@ -959,17 +1031,26 @@ fn dispatch_inner(
             else {
                 return IpcResponse::failure(req.id, "missing string param 'profileJson'");
             };
-            if let Err(err) = validate_profile_json(&profile_json) {
+            if let Err(err) = validate_profile_json(profile_json) {
                 return IpcResponse::failure(req.id, err);
             }
-            IpcResponse::success(req.id, json!(backend.update_custom_profile(&profile_json)))
+            IpcResponse::success(
+                req.id,
+                Value::Bool(backend.update_custom_profile(profile_json)),
+            )
         }
         "DeleteCustomProfile" => {
             let Some(profile_id) = str_param(p, "profileId").or_else(|| str_param(p, "profile_id"))
             else {
                 return IpcResponse::failure(req.id, "missing string param 'profileId'");
             };
-            IpcResponse::success(req.id, json!(backend.delete_custom_profile(&profile_id)))
+            if let Err(resp) = check_payload_size(req.id, "profileId", profile_id) {
+                return resp;
+            }
+            IpcResponse::success(
+                req.id,
+                Value::Bool(backend.delete_custom_profile(profile_id)),
+            )
         }
         "SetDisplayBrightness" => {
             let Some(brightness) = i32_param(p, "brightness") else {
@@ -981,12 +1062,18 @@ fn dispatch_inner(
                     format!("brightness {brightness} out of range 0..=100"),
                 );
             }
-            IpcResponse::success(req.id, json!(backend.set_display_brightness(brightness)))
+            IpcResponse::success(
+                req.id,
+                Value::Bool(backend.set_display_brightness(brightness)),
+            )
         }
         "SetDisplayRefreshRate" => {
             let Some(display) = str_param(p, "display") else {
                 return IpcResponse::failure(req.id, "missing string param 'display'");
             };
+            if let Err(resp) = check_payload_size(req.id, "display", display) {
+                return resp;
+            }
             if display.trim().is_empty() {
                 return IpcResponse::failure(req.id, "param 'display' must not be empty");
             }
@@ -1003,72 +1090,93 @@ fn dispatch_inner(
             }
             IpcResponse::success(
                 req.id,
-                json!(backend.set_display_refresh_rate(&display, refresh_rate)),
+                Value::Bool(backend.set_display_refresh_rate(display, refresh_rate)),
             )
         }
         "ConsumeModeReapplyPending" => {
-            IpcResponse::success(req.id, json!(backend.consume_mode_reapply_pending()))
+            IpcResponse::success(req.id, Value::Bool(backend.consume_mode_reapply_pending()))
         }
         "SaveCustomFanProfile" => {
             let Some(id) = str_param(p, "id") else {
                 return IpcResponse::failure(req.id, "missing string param 'id'");
             };
+            if let Err(resp) = check_payload_size(req.id, "id", id) {
+                return resp;
+            }
             let Some(name) = str_param(p, "name") else {
                 return IpcResponse::failure(req.id, "missing string param 'name'");
             };
+            if let Err(resp) = check_payload_size(req.id, "name", name) {
+                return resp;
+            }
             let Some(json_str) = str_param(p, "json") else {
                 return IpcResponse::failure(req.id, "missing string param 'json'");
             };
-            if let Err(resp) = check_payload_size(req.id, "json", &json_str) {
+            if let Err(resp) = check_payload_size(req.id, "json", json_str) {
                 return resp;
             }
             IpcResponse::success(
                 req.id,
-                json!(backend.save_custom_fan_profile(&id, &name, &json_str)),
+                Value::Bool(backend.save_custom_fan_profile(id, name, json_str)),
             )
         }
         "DeleteCustomFanProfile" => {
             let Some(id) = str_param(p, "id") else {
                 return IpcResponse::failure(req.id, "missing string param 'id'");
             };
-            IpcResponse::success(req.id, json!(backend.delete_custom_fan_profile(&id)))
+            if let Err(resp) = check_payload_size(req.id, "id", id) {
+                return resp;
+            }
+            IpcResponse::success(req.id, Value::Bool(backend.delete_custom_fan_profile(id)))
         }
         "SaveCustomKeyboardProfile" => {
             let Some(id) = str_param(p, "id") else {
                 return IpcResponse::failure(req.id, "missing string param 'id'");
             };
+            if let Err(resp) = check_payload_size(req.id, "id", id) {
+                return resp;
+            }
             let Some(name) = str_param(p, "name") else {
                 return IpcResponse::failure(req.id, "missing string param 'name'");
             };
+            if let Err(resp) = check_payload_size(req.id, "name", name) {
+                return resp;
+            }
             let Some(json_str) = str_param(p, "json") else {
                 return IpcResponse::failure(req.id, "missing string param 'json'");
             };
-            if let Err(resp) = check_payload_size(req.id, "json", &json_str) {
+            if let Err(resp) = check_payload_size(req.id, "json", json_str) {
                 return resp;
             }
             IpcResponse::success(
                 req.id,
-                json!(backend.save_custom_keyboard_profile(&id, &name, &json_str)),
+                Value::Bool(backend.save_custom_keyboard_profile(id, name, json_str)),
             )
         }
         "DeleteCustomKeyboardProfile" => {
             let Some(id) = str_param(p, "id") else {
                 return IpcResponse::failure(req.id, "missing string param 'id'");
             };
-            IpcResponse::success(req.id, json!(backend.delete_custom_keyboard_profile(&id)))
+            if let Err(resp) = check_payload_size(req.id, "id", id) {
+                return resp;
+            }
+            IpcResponse::success(
+                req.id,
+                Value::Bool(backend.delete_custom_keyboard_profile(id)),
+            )
         }
         "SetWebcam" => {
             let Some(enabled) = bool_param(p, "enabled") else {
                 return IpcResponse::failure(req.id, "missing bool param 'enabled'");
             };
-            IpcResponse::success(req.id, json!(backend.set_webcam(enabled)))
+            IpcResponse::success(req.id, Value::Bool(backend.set_webcam(enabled)))
         }
         "SetFnLockStatus" => {
             let Some(status) = bool_param(p, "status") else {
                 return IpcResponse::failure(req.id, "missing bool param 'status'");
             };
             match backend.set_fn_lock_status(status) {
-                Ok(()) => IpcResponse::success(req.id, json!(true)),
+                Ok(()) => IpcResponse::success(req.id, Value::Bool(true)),
                 Err(err) => IpcResponse::failure(req.id, err),
             }
         }
@@ -1076,11 +1184,20 @@ fn dispatch_inner(
             let Some(state) = str_param(p, "state") else {
                 return IpcResponse::failure(req.id, "missing string param 'state'");
             };
+            if let Err(resp) = check_payload_size(req.id, "state", state) {
+                return resp;
+            }
             let Some(profile_id) = str_param(p, "profileId").or_else(|| str_param(p, "profile_id"))
             else {
                 return IpcResponse::failure(req.id, "missing string param 'profileId'");
             };
-            IpcResponse::success(req.id, json!(backend.set_state_map(&state, &profile_id)))
+            if let Err(resp) = check_payload_size(req.id, "profileId", profile_id) {
+                return resp;
+            }
+            IpcResponse::success(
+                req.id,
+                Value::Bool(backend.set_state_map(state, profile_id)),
+            )
         }
         "SetBatchStateMap" => {
             let Some(state_map_json) =
@@ -1088,10 +1205,13 @@ fn dispatch_inner(
             else {
                 return IpcResponse::failure(req.id, "missing string param 'stateMapJson'");
             };
-            if let Err(resp) = check_payload_size(req.id, "stateMapJson", &state_map_json) {
+            if let Err(resp) = check_payload_size(req.id, "stateMapJson", state_map_json) {
                 return resp;
             }
-            IpcResponse::success(req.id, json!(backend.set_batch_state_map(&state_map_json)))
+            IpcResponse::success(
+                req.id,
+                Value::Bool(backend.set_batch_state_map(state_map_json)),
+            )
         }
         "SetFanProfileCPU" => {
             let Some(points_json) =
@@ -1099,10 +1219,13 @@ fn dispatch_inner(
             else {
                 return IpcResponse::failure(req.id, "missing string param 'pointsJson'");
             };
-            if let Err(resp) = check_payload_size(req.id, "pointsJson", &points_json) {
+            if let Err(resp) = check_payload_size(req.id, "pointsJson", points_json) {
                 return resp;
             }
-            IpcResponse::success(req.id, json!(backend.set_fan_profile_cpu(&points_json)))
+            IpcResponse::success(
+                req.id,
+                Value::Bool(backend.set_fan_profile_cpu(points_json)),
+            )
         }
         "SetFanProfileDGPU" => {
             let Some(points_json) =
@@ -1110,10 +1233,13 @@ fn dispatch_inner(
             else {
                 return IpcResponse::failure(req.id, "missing string param 'pointsJson'");
             };
-            if let Err(resp) = check_payload_size(req.id, "pointsJson", &points_json) {
+            if let Err(resp) = check_payload_size(req.id, "pointsJson", points_json) {
                 return resp;
             }
-            IpcResponse::success(req.id, json!(backend.set_fan_profile_dgpu(&points_json)))
+            IpcResponse::success(
+                req.id,
+                Value::Bool(backend.set_fan_profile_dgpu(points_json)),
+            )
         }
         "ApplyFanProfiles" => {
             let Some(fan_profiles_json) =
@@ -1121,26 +1247,31 @@ fn dispatch_inner(
             else {
                 return IpcResponse::failure(req.id, "missing string param 'fanProfilesJson'");
             };
-            if let Err(resp) = check_payload_size(req.id, "fanProfilesJson", &fan_profiles_json) {
+            if let Err(resp) = check_payload_size(req.id, "fanProfilesJson", fan_profiles_json) {
                 return resp;
             }
             IpcResponse::success(
                 req.id,
-                json!(backend.apply_fan_profiles(&fan_profiles_json)),
+                Value::Bool(backend.apply_fan_profiles(fan_profiles_json)),
             )
         }
-        "RevertFanProfiles" => IpcResponse::success(req.id, json!(backend.revert_fan_profiles())),
+        "RevertFanProfiles" => {
+            IpcResponse::success(req.id, Value::Bool(backend.revert_fan_profiles()))
+        }
         "SetFanProfile" => {
             let Some(name) = str_param(p, "name") else {
                 return IpcResponse::failure(req.id, "missing string param 'name'");
             };
+            if let Err(resp) = check_payload_size(req.id, "name", name) {
+                return resp;
+            }
             let Some(json_str) = str_param(p, "json") else {
                 return IpcResponse::failure(req.id, "missing string param 'json'");
             };
-            if let Err(resp) = check_payload_size(req.id, "json", &json_str) {
+            if let Err(resp) = check_payload_size(req.id, "json", json_str) {
                 return resp;
             }
-            IpcResponse::success(req.id, json!(backend.set_fan_profile(&name, &json_str)))
+            IpcResponse::success(req.id, Value::Bool(backend.set_fan_profile(name, json_str)))
         }
         "SetKeyboardBacklightStatesJSON" => {
             let Some(json_str) =
@@ -1148,59 +1279,76 @@ fn dispatch_inner(
             else {
                 return IpcResponse::failure(req.id, "missing string param 'json'");
             };
-            if let Err(resp) = check_payload_size(req.id, "json", &json_str) {
+            if let Err(resp) = check_payload_size(req.id, "json", json_str) {
                 return resp;
             }
             IpcResponse::success(
                 req.id,
-                json!(backend.set_keyboard_backlight_states_json(&json_str)),
+                Value::Bool(backend.set_keyboard_backlight_states_json(json_str)),
             )
         }
         "SetLightbarSettingsJSON" => {
             let Some(json_str) = str_param(p, "json") else {
                 return IpcResponse::failure(req.id, "missing string param 'json'");
             };
-            if let Err(resp) = check_payload_size(req.id, "json", &json_str) {
+            if let Err(resp) = check_payload_size(req.id, "json", json_str) {
                 return resp;
             }
-            IpcResponse::success(req.id, json!(backend.set_lightbar_settings_json(&json_str)))
+            IpcResponse::success(
+                req.id,
+                Value::Bool(backend.set_lightbar_settings_json(json_str)),
+            )
         }
         "TriggerLightbarAnimation" => {
             let Some(force) = bool_param(p, "force") else {
                 return IpcResponse::failure(req.id, "missing bool param 'force'");
             };
-            IpcResponse::success(req.id, json!(backend.trigger_lightbar_animation(force)))
+            IpcResponse::success(
+                req.id,
+                Value::Bool(backend.trigger_lightbar_animation(force)),
+            )
         }
         "SetPowerDeviceSettingsJSON" => {
             let Some(json_str) = str_param(p, "json") else {
                 return IpcResponse::failure(req.id, "missing string param 'json'");
             };
-            if let Err(resp) = check_payload_size(req.id, "json", &json_str) {
+            if let Err(resp) = check_payload_size(req.id, "json", json_str) {
                 return resp;
             }
             IpcResponse::success(
                 req.id,
-                json!(backend.set_power_device_settings_json(&json_str)),
+                Value::Bool(backend.set_power_device_settings_json(json_str)),
             )
         }
-        "ScanPowerDevices" => IpcResponse::success(req.id, json!(backend.scan_power_devices())),
+        "ScanPowerDevices" => {
+            IpcResponse::success(req.id, Value::Bool(backend.scan_power_devices()))
+        }
         "RegisterPowerRequest" => {
             let Some(name) = str_param(p, "name") else {
                 return IpcResponse::failure(req.id, "missing string param 'name'");
             };
+            if let Err(resp) = check_payload_size(req.id, "name", name) {
+                return resp;
+            }
             let Some(reason) = str_param(p, "reason") else {
                 return IpcResponse::failure(req.id, "missing string param 'reason'");
             };
+            if let Err(resp) = check_payload_size(req.id, "reason", reason) {
+                return resp;
+            }
             let Some(mode) = str_param(p, "mode").or_else(|| str_param(p, "mode_val")) else {
                 return IpcResponse::failure(req.id, "missing string param 'mode'");
             };
+            if let Err(resp) = check_payload_size(req.id, "mode", mode) {
+                return resp;
+            }
             IpcResponse::success(
                 req.id,
-                json!(backend.register_power_request_with_sender(
+                Value::Bool(backend.register_power_request_with_sender(
                     &caller.principal,
-                    &name,
-                    &reason,
-                    &mode
+                    name,
+                    reason,
+                    mode,
                 )),
             )
         }
@@ -1208,16 +1356,19 @@ fn dispatch_inner(
             let Some(name) = str_param(p, "name") else {
                 return IpcResponse::failure(req.id, "missing string param 'name'");
             };
+            if let Err(resp) = check_payload_size(req.id, "name", name) {
+                return resp;
+            }
             IpcResponse::success(
                 req.id,
-                json!(backend.unregister_power_request_with_sender(&caller.principal, &name)),
+                Value::Bool(backend.unregister_power_request_with_sender(&caller.principal, name)),
             )
         }
         "EnableWaterCooler" => {
             let Some(enable) = bool_param(p, "enable") else {
                 return IpcResponse::failure(req.id, "missing bool param 'enable'");
             };
-            IpcResponse::success(req.id, json!(backend.enable_water_cooler(enable)))
+            IpcResponse::success(req.id, Value::Bool(backend.enable_water_cooler(enable)))
         }
         "SetWaterCoolerFanSpeed" => {
             let Some(speed) = i32_param(p, "speed").or_else(|| i32_param(p, "duty_cycle_percent"))
@@ -1230,7 +1381,10 @@ fn dispatch_inner(
                     format!("water cooler fan speed {speed} out of range 0..=100"),
                 );
             }
-            IpcResponse::success(req.id, json!(backend.set_water_cooler_fan_speed(speed)))
+            IpcResponse::success(
+                req.id,
+                Value::Bool(backend.set_water_cooler_fan_speed(speed)),
+            )
         }
         "SetWaterCoolerLEDColor" => {
             let Some(red) = i32_param(p, "red") else {
@@ -1259,17 +1413,17 @@ fn dispatch_inner(
             }
             IpcResponse::success(
                 req.id,
-                json!(backend.set_water_cooler_led_color(red, green, blue, mode)),
+                Value::Bool(backend.set_water_cooler_led_color(red, green, blue, mode)),
             )
         }
         "TurnOffWaterCoolerLED" => {
-            IpcResponse::success(req.id, json!(backend.turn_off_water_cooler_led()))
+            IpcResponse::success(req.id, Value::Bool(backend.turn_off_water_cooler_led()))
         }
         "TurnOffWaterCoolerFan" => {
-            IpcResponse::success(req.id, json!(backend.turn_off_water_cooler_fan()))
+            IpcResponse::success(req.id, Value::Bool(backend.turn_off_water_cooler_fan()))
         }
         "TurnOffWaterCoolerPump" => {
-            IpcResponse::success(req.id, json!(backend.turn_off_water_cooler_pump()))
+            IpcResponse::success(req.id, Value::Bool(backend.turn_off_water_cooler_pump()))
         }
         "SetWaterCoolerAutoControl" => {
             let Some(enabled) = bool_param(p, "enabled") else {
@@ -1277,7 +1431,7 @@ fn dispatch_inner(
             };
             IpcResponse::success(
                 req.id,
-                json!(backend.set_water_cooler_auto_control(enabled)),
+                Value::Bool(backend.set_water_cooler_auto_control(enabled)),
             )
         }
         "SetSensorDataCollectionStatus" => {
@@ -1285,14 +1439,14 @@ fn dispatch_inner(
                 return IpcResponse::failure(req.id, "missing bool param 'status'");
             };
             backend.set_sensor_data_collection_status(status);
-            IpcResponse::success(req.id, json!(true))
+            IpcResponse::success(req.id, Value::Bool(true))
         }
         "SetDGpuD0Metrics" => {
             let Some(status) = bool_param(p, "status") else {
                 return IpcResponse::failure(req.id, "missing bool param 'status'");
             };
             backend.set_dgpu_d0_metrics(status);
-            IpcResponse::success(req.id, json!(true))
+            IpcResponse::success(req.id, Value::Bool(true))
         }
         "SetMonitorHistoryHorizon" => {
             let Some(seconds) = i32_param(p, "seconds") else {
@@ -1305,7 +1459,7 @@ fn dispatch_inner(
                 );
             }
             backend.set_monitor_history_horizon(seconds);
-            IpcResponse::success(req.id, json!(true))
+            IpcResponse::success(req.id, Value::Bool(true))
         }
 
         // --- Privileged (ManageHardware) ---
@@ -1315,7 +1469,10 @@ fn dispatch_inner(
             else {
                 return IpcResponse::failure(req.id, "missing string param 'profile'");
             };
-            IpcResponse::success(req.id, json!(backend.set_charging_profile(&profile)))
+            if let Err(resp) = check_payload_size(req.id, "profile", profile) {
+                return resp;
+            }
+            IpcResponse::success(req.id, Value::Bool(backend.set_charging_profile(profile)))
         }
         "SetChargingPriority" => {
             let Some(priority) =
@@ -1323,7 +1480,10 @@ fn dispatch_inner(
             else {
                 return IpcResponse::failure(req.id, "missing string param 'priority'");
             };
-            IpcResponse::success(req.id, json!(backend.set_charging_priority(&priority)))
+            if let Err(resp) = check_payload_size(req.id, "priority", priority) {
+                return resp;
+            }
+            IpcResponse::success(req.id, Value::Bool(backend.set_charging_priority(priority)))
         }
         "SetChargeStartThreshold" => {
             let Some(value) = i32_param(p, "value") else {
@@ -1335,7 +1495,10 @@ fn dispatch_inner(
                     format!("charge start threshold {value} out of range 0..=100"),
                 );
             }
-            IpcResponse::success(req.id, json!(backend.set_charge_start_threshold(value)))
+            IpcResponse::success(
+                req.id,
+                Value::Bool(backend.set_charge_start_threshold(value)),
+            )
         }
         "SetChargeEndThreshold" => {
             let Some(value) = i32_param(p, "value") else {
@@ -1347,14 +1510,17 @@ fn dispatch_inner(
                     format!("charge end threshold {value} out of range 0..=100"),
                 );
             }
-            IpcResponse::success(req.id, json!(backend.set_charge_end_threshold(value)))
+            IpcResponse::success(req.id, Value::Bool(backend.set_charge_end_threshold(value)))
         }
         "SetChargeType" => {
             let Some(charge_type) = str_param(p, "chargeType").or_else(|| str_param(p, "type_val"))
             else {
                 return IpcResponse::failure(req.id, "missing string param 'chargeType'");
             };
-            IpcResponse::success(req.id, json!(backend.set_charge_type(&charge_type)))
+            if let Err(resp) = check_payload_size(req.id, "chargeType", charge_type) {
+                return resp;
+            }
+            IpcResponse::success(req.id, Value::Bool(backend.set_charge_type(charge_type)))
         }
         "SetNVIDIAPowerOffset" => {
             let Some(offset) = i32_param(p, "offset") else {
@@ -1366,49 +1532,67 @@ fn dispatch_inner(
                     format!("NVIDIA power offset {offset} out of range -1000..=1000"),
                 );
             }
-            IpcResponse::success(req.id, json!(backend.set_nvidia_power_offset(offset)))
+            IpcResponse::success(req.id, Value::Bool(backend.set_nvidia_power_offset(offset)))
         }
         "SetModeButtonAction" => {
             let Some(action) = str_param(p, "action") else {
                 return IpcResponse::failure(req.id, "missing string param 'action'");
             };
-            if !is_valid_mode_button_action(&action) {
+            if let Err(resp) = check_payload_size(req.id, "action", action) {
+                return resp;
+            }
+            if !is_valid_mode_button_action(action) {
                 return IpcResponse::failure(
                     req.id,
                     format!(
-                        "invalid mode button action '{action}'; valid actions are: {}",
+                        "invalid mode button action '{}'; valid actions are: {}",
+                        truncate_error_value(action),
                         VALID_MODE_BUTTON_ACTIONS.join(", ")
                     ),
                 );
             }
-            IpcResponse::success(req.id, json!(backend.set_mode_button_action(action)))
+            IpcResponse::success(
+                req.id,
+                Value::Bool(backend.set_mode_button_action(action.to_string())),
+            )
         }
         "SetHotkeyAction" => {
             let Some(key) = str_param(p, "key") else {
                 return IpcResponse::failure(req.id, "missing string param 'key'");
             };
+            if let Err(resp) = check_payload_size(req.id, "key", key) {
+                return resp;
+            }
             let Some(action) = str_param(p, "action") else {
                 return IpcResponse::failure(req.id, "missing string param 'action'");
             };
-            if !is_valid_hotkey_id(&key) {
+            if let Err(resp) = check_payload_size(req.id, "action", action) {
+                return resp;
+            }
+            if !is_valid_hotkey_id(key) {
                 return IpcResponse::failure(
                     req.id,
                     format!(
-                        "invalid hotkey id '{key}'; valid ids are: {}",
+                        "invalid hotkey id '{}'; valid ids are: {}",
+                        truncate_error_value(key),
                         VALID_HOTKEY_IDS.join(", ")
                     ),
                 );
             }
-            if !is_valid_hotkey_action(&action) {
+            if !is_valid_hotkey_action(action) {
                 return IpcResponse::failure(
                     req.id,
                     format!(
-                        "invalid hotkey action '{action}'; valid actions are: {}",
+                        "invalid hotkey action '{}'; valid actions are: {}",
+                        truncate_error_value(action),
                         VALID_HOTKEY_ACTIONS.join(", ")
                     ),
                 );
             }
-            IpcResponse::success(req.id, json!(backend.set_hotkey_action(key, action)))
+            IpcResponse::success(
+                req.id,
+                Value::Bool(backend.set_hotkey_action(key.to_string(), action.to_string())),
+            )
         }
         "SetWaterCoolerPumpVoltage" => {
             let Some(voltage) = i32_param(p, "voltage").or_else(|| i32_param(p, "voltage_code"))
@@ -1431,10 +1615,13 @@ fn dispatch_inner(
             }
             IpcResponse::success(
                 req.id,
-                json!(backend.set_water_cooler_pump_voltage(voltage)),
+                Value::Bool(backend.set_water_cooler_pump_voltage(voltage)),
             )
         }
 
-        other => IpcResponse::failure(req.id, format!("unknown IPC method '{other}'")),
+        other => IpcResponse::failure(
+            req.id,
+            format!("unknown IPC method '{}'", truncate_error_value(other)),
+        ),
     }
 }

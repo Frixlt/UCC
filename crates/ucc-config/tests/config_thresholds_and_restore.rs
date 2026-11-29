@@ -103,8 +103,7 @@ fn v2_p2_12_restore_from_backup_rejects_symlink_target_and_uses_fd_permissions()
         "V2-P2-12: restore_from_backup must delegate to openat/O_NOFOLLOW write_atomic_restore"
     );
     assert!(
-        persistence_src.contains("temp_file.set_permissions(")
-            && persistence_src.contains("fchmod("),
+        persistence_src.contains("fchmod("),
         "V2-P2-12: restore_from_backup must apply FD-based permissions on opened handle"
     );
     assert!(

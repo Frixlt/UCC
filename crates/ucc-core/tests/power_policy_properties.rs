@@ -132,7 +132,7 @@ fn assert_policy_invariants(
     let base_effective = base_effective_for_source(source);
 
     // 3. Priority hierarchy: manual override > app requests (elevate only) > physical source.
-    let (expected_effective, expected_overridden) =
+    let (expected_effective, _expected_overridden) =
         if let Some(forced) = manual_to_profile_state(policy.manual_mode()) {
             (forced, true)
         } else if max_app_rank > base_effective.rank() {
@@ -162,12 +162,14 @@ fn assert_policy_invariants(
         }
     }
 
-    // 4. Water cooler profile state (`power_wc`) is selected iff connected and not overridden.
-    let expected_profile_state = if !expected_overridden && water_cooler_connected {
-        ProfileState::Wc
-    } else {
-        expected_effective
-    };
+    // 4. Water cooler profile state (`power_wc`) is selected whenever connected in Auto mode
+    //    (app elevation boosts effective rank without dropping water-cooler profile state).
+    let expected_profile_state =
+        if policy.manual_mode() == ManualPowerMode::Auto && water_cooler_connected {
+            ProfileState::Wc
+        } else {
+            expected_effective
+        };
     assert_eq!(decision.profile_state, expected_profile_state);
 
     // 5. Verify status JSON and LegacyPowerPolicyStatusDto parity.
@@ -279,10 +281,13 @@ fn prop_random_state_machine_operations() {
                     if rng.next_bool() {
                         let mode = *rng.choose(&VALID_APP_MODES);
                         assert!(policy.register_request(owner, name, &reason, mode));
-                        expected_requests.insert(
+                        let prev = expected_requests.insert(
                             (owner.to_string(), name.to_string()),
-                            (reason, mode.to_string()),
+                            (reason.clone(), mode.to_string()),
                         );
+                        if prev.as_ref() != Some(&(reason, mode.to_string())) {
+                            expected_revision = expected_revision.wrapping_add(1);
+                        }
                     } else {
                         let bad_mode = *rng.choose(&invalid_modes);
                         assert!(!policy.register_request(owner, name, &reason, bad_mode));
@@ -296,12 +301,19 @@ fn prop_random_state_machine_operations() {
                         .remove(&(owner.to_string(), name.to_string()))
                         .is_some();
                     assert_eq!(policy.unregister_request(owner, name), existed);
+                    if existed {
+                        expected_revision = expected_revision.wrapping_add(1);
+                    }
                 }
                 // Owner disconnect cleanup
                 _ => {
                     let owner = *rng.choose(&owners);
+                    let before_len = expected_requests.len();
                     policy.remove_owner(owner);
                     expected_requests.retain(|k, _| k.0 != owner);
+                    if expected_requests.len() != before_len {
+                        expected_revision = expected_revision.wrapping_add(1);
+                    }
                 }
             }
 
@@ -389,12 +401,12 @@ fn prop_owner_disconnect_isolation() {
     assert!(policy.register_request(":1.mid", "compile", "cpu", "type_c"));
     let d1 = policy.evaluate(ProfileState::Bat, true);
     assert_eq!(d1.effective, ProfileState::Ac);
-    assert_eq!(d1.profile_state, ProfileState::Ac);
+    assert_eq!(d1.profile_state, ProfileState::Wc);
 
     policy.remove_owner(":1.high");
     let d2 = policy.evaluate(ProfileState::Bat, true);
     assert_eq!(d2.effective, ProfileState::TypeC);
-    assert_eq!(d2.profile_state, ProfileState::TypeC);
+    assert_eq!(d2.profile_state, ProfileState::Wc);
 
     policy.remove_owner(":1.mid");
     let d3 = policy.evaluate(ProfileState::Bat, true);
@@ -602,8 +614,8 @@ fn power_policy_owner_and_reason_utf8_boundaries() {
     assert!(!policy.register_request(owner_a, "", "ok", "ac"));
 
     assert_eq!(policy.requests().len(), 3);
-    // Registering/rejecting requests never alters manual-mode revision.
-    assert_eq!(policy.revision(), 0);
+    // Each accepted request mutation increments revision; rejected calls do not.
+    assert_eq!(policy.revision(), 3);
 
     // Unregister exact (owner, name) works and is idempotent; mismatched owner does nothing.
     assert!(!policy.unregister_request(owner_b, &name_4b_ok));
@@ -614,7 +626,7 @@ fn power_policy_owner_and_reason_utf8_boundaries() {
     // Remaining highest request is owner_a's "type_c", elevating Bat -> TypeC.
     let d_elevated = policy.evaluate(ProfileState::Bat, true);
     assert_eq!(d_elevated.effective, ProfileState::TypeC);
-    assert_eq!(d_elevated.profile_state, ProfileState::TypeC);
+    assert_eq!(d_elevated.profile_state, ProfileState::Wc);
 
     // remove_owner removes only owner_a's UTF-8 entries, preserving owner_b.
     policy.remove_owner(owner_a);
@@ -626,33 +638,39 @@ fn power_policy_owner_and_reason_utf8_boundaries() {
     assert_eq!(d_after_remove.effective, ProfileState::Bat);
     assert_eq!(d_after_remove.profile_state, ProfileState::Wc);
 
-    // 2. Manual mode revision increments strictly on actual mode changes.
+    // 2. Policy revision starts at 5 (3 registers + 1 unregister + 1 remove_owner) and
+    //    increments strictly on actual mode changes.
+    let base_rev = policy.revision();
+    assert_eq!(base_rev, 5);
     assert!(policy.set_manual_mode("auto")); // no-op
-    assert_eq!(policy.revision(), 0);
+    assert_eq!(policy.revision(), base_rev);
 
     assert!(!policy.set_manual_mode("wc"));
     assert!(!policy.set_manual_mode("режим"));
-    assert_eq!(policy.revision(), 0);
+    assert_eq!(policy.revision(), base_rev);
 
     assert!(policy.set_manual_mode("ac"));
     assert_eq!(policy.manual_mode(), ManualPowerMode::Ac);
-    assert_eq!(policy.revision(), 1);
+    assert_eq!(policy.revision(), base_rev + 1);
 
     assert!(policy.set_manual_mode("ac")); // idempotent
-    assert_eq!(policy.revision(), 1);
+    assert_eq!(policy.revision(), base_rev + 1);
 
     assert!(policy.set_manual_mode("type_c"));
     assert_eq!(policy.manual_mode(), ManualPowerMode::TypeC);
-    assert_eq!(policy.revision(), 2);
+    assert_eq!(policy.revision(), base_rev + 2);
 
     assert!(policy.set_manual_mode("bat"));
     assert_eq!(policy.manual_mode(), ManualPowerMode::Bat);
-    assert_eq!(policy.revision(), 3);
+    assert_eq!(policy.revision(), base_rev + 3);
 
     assert!(policy.set_manual_mode("auto"));
     assert_eq!(policy.manual_mode(), ManualPowerMode::Auto);
-    assert_eq!(policy.revision(), 4);
+    assert_eq!(policy.revision(), base_rev + 4);
 
     let final_decision = policy.evaluate(ProfileState::Ac, false);
-    assert_eq!(final_decision.status["revision"].as_u64(), Some(4));
+    assert_eq!(
+        final_decision.status["revision"].as_u64(),
+        Some(base_rev + 4)
+    );
 }

@@ -15,6 +15,7 @@ use zbus::object_server::SignalEmitter;
 use zbus::zvariant::OwnedValue;
 
 pub const MAX_DBUS_JSON_PAYLOAD_BYTES: usize = 256 * 1024;
+const MAX_DBUS_IDENTIFIER_BYTES: usize = 64;
 
 /// Subsystem lanes isolating D-Bus offload threads so a stall in one subsystem
 /// (e.g. Charging) never starves independent subsystems (`DEEP-02`).
@@ -87,6 +88,9 @@ async fn acquire_lane_permit(
     label: &'static str,
     live_check: Option<(&zbus::Connection, Option<&str>)>,
 ) -> Result<OwnedSemaphorePermit, String> {
+    if let Ok(permit) = lanes.semaphore(lane).try_acquire_owned() {
+        return Ok(permit);
+    }
     let wait_start = Instant::now();
     let timeout = offload_queue_timeout();
     let permit = match tokio::time::timeout(timeout, lanes.semaphore(lane).acquire_owned()).await {
@@ -122,17 +126,48 @@ fn payload_within_limit(method: &str, payload: &str) -> bool {
     false
 }
 
+fn identifier_within_limit(method: &str, param: &str, value: &str) -> bool {
+    if value.len() <= MAX_DBUS_IDENTIFIER_BYTES {
+        return true;
+    }
+    tracing::warn!(
+        "Rejecting oversized D-Bus identifier '{param}' on {method}: {} bytes (limit {MAX_DBUS_IDENTIFIER_BYTES})",
+        value.len()
+    );
+    false
+}
+
+fn sanitize_log_arg(s: &str) -> String {
+    const MAX_LOG_CHARS: usize = 64;
+    let mut chars = s.chars();
+    let truncated: String = chars.by_ref().take(MAX_LOG_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{truncated}...")
+    } else {
+        truncated
+    }
+}
+
 async fn sender_is_alive(conn: &zbus::Connection, sender: &str) -> bool {
+    if sender.is_empty() {
+        return false;
+    }
     if !sender.starts_with(':') {
         return true;
     }
-    let Ok(proxy) = zbus::fdo::DBusProxy::new(conn).await else {
-        return false;
-    };
     let Ok(unique) = zbus::names::BusName::try_from(sender) else {
         return false;
     };
-    proxy.name_has_owner(unique).await.unwrap_or(false)
+    matches!(
+        tokio::time::timeout(Duration::from_secs(4), async {
+            let Ok(proxy) = crate::auth::get_or_create_dbus_proxy(conn).await else {
+                return false;
+            };
+            matches!(proxy.name_has_owner(unique).await, Ok(true))
+        })
+        .await,
+        Ok(true)
+    )
 }
 
 const MAX_OFFLOAD_WORKERS: usize = 48;
@@ -165,6 +200,7 @@ impl OffloadWorkerPool {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.queue.push_back(job);
         if st.idle_workers >= st.queue.len() {
+            drop(st);
             self.cvar.notify_one();
             return Ok(());
         }
@@ -182,10 +218,12 @@ impl OffloadWorkerPool {
                     st.queue.clear();
                     return Err(err);
                 }
+                drop(st);
                 self.cvar.notify_one();
             }
             return Ok(());
         }
+        drop(st);
         self.cvar.notify_one();
         Ok(())
     }
@@ -193,18 +231,43 @@ impl OffloadWorkerPool {
     fn worker_loop(self: Arc<Self>) {
         struct WorkerGuard {
             pool: Arc<OffloadWorkerPool>,
+            exited_cleanly: bool,
         }
         impl Drop for WorkerGuard {
             fn drop(&mut self) {
+                if self.exited_cleanly {
+                    return;
+                }
                 let mut st = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.total_workers = st.total_workers.saturating_sub(1);
-                if st.total_workers == 0 {
-                    st.queue.clear();
+                if st.total_workers == 0 && !st.queue.is_empty() {
+                    if st.total_workers < MAX_OFFLOAD_WORKERS {
+                        st.total_workers += 1;
+                        drop(st);
+                        let pool = Arc::clone(&self.pool);
+                        if std::thread::Builder::new()
+                            .name("uccd-dbus-io".to_string())
+                            .spawn(move || pool.worker_loop())
+                            .is_err()
+                        {
+                            let mut st = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
+                            st.total_workers = st.total_workers.saturating_sub(1);
+                            if st.total_workers == 0 {
+                                st.queue.clear();
+                            }
+                        }
+                    } else {
+                        st.queue.clear();
+                    }
+                } else if !st.queue.is_empty() {
+                    drop(st);
+                    self.pool.cvar.notify_one();
                 }
             }
         }
-        let _guard = WorkerGuard {
+        let mut worker_guard = WorkerGuard {
             pool: Arc::clone(&self),
+            exited_cleanly: false,
         };
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
@@ -221,6 +284,8 @@ impl OffloadWorkerPool {
                 st = guard;
                 st.idle_workers = st.idle_workers.saturating_sub(1);
                 if timeout_res.timed_out() && st.queue.is_empty() {
+                    st.total_workers = st.total_workers.saturating_sub(1);
+                    worker_guard.exited_cleanly = true;
                     break;
                 }
             }
@@ -1021,13 +1086,13 @@ macro_rules! impl_uccd_methods {
                 display: &str,
                 refresh_rate: i32,
             ) -> bool {
-                if !payload_within_limit("SetDisplayRefreshRate", display) {
+                if !identifier_within_limit("SetDisplayRefreshRate", "display", display) {
                     return false;
                 }
                 if display.trim().is_empty() || !(1..=1000).contains(&refresh_rate) {
-                    let disp_name = display;
+                    let disp_name = sanitize_log_arg(display);
                     tracing::warn!(
-                        "Rejecting invalid display/refresh_rate ('{disp_name}', {refresh_rate}) on D-Bus"
+                        "Rejecting invalid display/refresh_rate ({disp_name:?}, {refresh_rate}) on D-Bus"
                     );
                     return false;
                 }
@@ -1133,7 +1198,14 @@ macro_rules! impl_uccd_methods {
                 {
                     return false;
                 }
-                self.offload_or(OffloadLane::Misc, false, |b| b.consume_mode_reapply_pending()).await
+                self.offload_or_checked(
+                    OffloadLane::Misc,
+                    conn,
+                    sender,
+                    false,
+                    |b| b.consume_mode_reapply_pending(),
+                )
+                .await
             }
 
             #[zbus(name = "GetActiveProfileJSON")]
@@ -1616,7 +1688,10 @@ macro_rules! impl_uccd_methods {
                     return false;
                 }
                 if let Err(err) = validate_profile_json(profile_json) {
-                    tracing::warn!("Rejecting invalid profile JSON on ApplyProfile: {err}");
+                    tracing::warn!(
+                        "Rejecting invalid profile JSON on ApplyProfile: {:?}",
+                        sanitize_log_arg(&err)
+                    );
                     return false;
                 }
                 let sender = header.sender().map(|s| s.as_str());
@@ -1846,7 +1921,10 @@ macro_rules! impl_uccd_methods {
                     return false;
                 }
                 if let Err(err) = validate_profile_json(profile_json) {
-                    tracing::warn!("Rejecting invalid profile JSON on AddCustomProfile: {err}");
+                    tracing::warn!(
+                        "Rejecting invalid profile JSON on AddCustomProfile: {:?}",
+                        sanitize_log_arg(&err)
+                    );
                     return false;
                 }
                 let sender = header.sender().map(|s| s.as_str());
@@ -1880,7 +1958,10 @@ macro_rules! impl_uccd_methods {
                     return false;
                 }
                 if let Err(err) = validate_profile_json(profile_json) {
-                    tracing::warn!("Rejecting invalid profile JSON on SaveCustomProfile: {err}");
+                    tracing::warn!(
+                        "Rejecting invalid profile JSON on SaveCustomProfile: {:?}",
+                        sanitize_log_arg(&err)
+                    );
                     return false;
                 }
                 let sender = header.sender().map(|s| s.as_str());
@@ -1943,7 +2024,10 @@ macro_rules! impl_uccd_methods {
                     return false;
                 }
                 if let Err(err) = validate_profile_json(profile_json) {
-                    tracing::warn!("Rejecting invalid profile JSON on UpdateCustomProfile: {err}");
+                    tracing::warn!(
+                        "Rejecting invalid profile JSON on UpdateCustomProfile: {:?}",
+                        sanitize_log_arg(&err)
+                    );
                     return false;
                 }
                 let sender = header.sender().map(|s| s.as_str());
@@ -3477,11 +3561,14 @@ macro_rules! impl_uccd_methods {
                 #[zbus(connection)] conn: &zbus::Connection,
                 action: &str,
             ) -> bool {
-                if !payload_within_limit("SetModeButtonAction", action) {
+                if !identifier_within_limit("SetModeButtonAction", "action", action) {
                     return false;
                 }
                 if !is_valid_mode_button_action(action) {
-                    tracing::warn!("Rejecting invalid mode button action '{action}' on D-Bus");
+                    tracing::warn!(
+                        "Rejecting invalid mode button action {:?} on D-Bus",
+                        sanitize_log_arg(action)
+                    );
                     return false;
                 }
                 let sender = header.sender().map(|s| s.as_str());
@@ -3531,14 +3618,16 @@ macro_rules! impl_uccd_methods {
                 key: &str,
                 action: &str,
             ) -> bool {
-                if !payload_within_limit("SetHotkeyAction", key)
-                    || !payload_within_limit("SetHotkeyAction", action)
+                if !identifier_within_limit("SetHotkeyAction", "key", key)
+                    || !identifier_within_limit("SetHotkeyAction", "action", action)
                 {
                     return false;
                 }
                 if !is_valid_hotkey_id(key) || !is_valid_hotkey_action(action) {
                     tracing::warn!(
-                        "Rejecting invalid hotkey mapping '{key}' -> '{action}' on D-Bus"
+                        "Rejecting invalid hotkey mapping {:?} -> {:?} on D-Bus",
+                        sanitize_log_arg(key),
+                        sanitize_log_arg(action)
                     );
                     return false;
                 }

@@ -4,7 +4,8 @@ use crate::error::{CoreError, ValidationError};
 use crate::fan::{FanPoint, PumpPoint};
 use crate::power::PolicyDecision;
 use crate::profile::{
-    ProfileDisplay, ProfileFanControl, ProfileKeyboard, ProfileWebcam, UccProfile,
+    ProfileDisplay, ProfileFanControl, ProfileKeyboard, ProfileLidLighting, ProfileWebcam,
+    UccProfile,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -34,6 +35,12 @@ pub struct LegacyDisplayDto {
     pub y_resolution: i32,
     #[serde(default)]
     pub use_resolution: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "lidCloseAction"
+    )]
+    pub lid_close_action: Option<String>,
 }
 
 const fn default_hundred() -> i32 {
@@ -58,39 +65,37 @@ fn convert_u32_to_i32_checked(field: &str, value: u32) -> Result<i32, Validation
 }
 
 fn convert_fan_points(points: Vec<LegacyFanPointDto>) -> Result<Vec<FanPoint>, ValidationError> {
-    points
-        .into_iter()
-        .map(|p| {
-            if !(0..=100).contains(&p.speed) {
-                return match u8::try_from(p.speed) {
-                    Ok(speed) => Err(ValidationError::InvalidFanSpeed { speed }),
-                    Err(_) => Err(ValidationError::Custom(format!(
-                        "invalid fan point speed {} at {}°C (must be 0..=100)",
-                        p.speed, p.temp
-                    ))),
-                };
-            }
-            Ok(FanPoint::new(p.temp, p.speed as u8))
-        })
-        .collect()
+    let mut out = Vec::with_capacity(points.len());
+    for p in points {
+        if !(0..=100).contains(&p.speed) {
+            return match u8::try_from(p.speed) {
+                Ok(speed) => Err(ValidationError::InvalidFanSpeed { speed }),
+                Err(_) => Err(ValidationError::Custom(format!(
+                    "invalid fan point speed {} at {}°C (must be 0..=100)",
+                    p.speed, p.temp
+                ))),
+            };
+        }
+        out.push(FanPoint::new(p.temp, p.speed as u8));
+    }
+    Ok(out)
 }
 
 fn convert_pump_points(points: Vec<LegacyFanPointDto>) -> Result<Vec<PumpPoint>, ValidationError> {
-    points
-        .into_iter()
-        .map(|p| {
-            let speed = u8::try_from(p.speed).map_err(|_| {
-                ValidationError::Custom(format!(
-                    "invalid pump point speed {} at {}°C (must be 0..=3)",
-                    p.speed, p.temp
-                ))
-            })?;
-            if speed > 3 {
-                return Err(ValidationError::InvalidPumpSpeedLevel(speed));
-            }
-            Ok(PumpPoint::new(p.temp, speed))
-        })
-        .collect()
+    let mut out = Vec::with_capacity(points.len());
+    for p in points {
+        let speed = u8::try_from(p.speed).map_err(|_| {
+            ValidationError::Custom(format!(
+                "invalid pump point speed {} at {}°C (must be 0..=3)",
+                p.speed, p.temp
+            ))
+        })?;
+        if speed > 3 {
+            return Err(ValidationError::InvalidPumpSpeedLevel(speed));
+        }
+        out.push(PumpPoint::new(p.temp, speed));
+    }
+    Ok(out)
 }
 
 fn convert_charge_threshold(raw: Option<i32>) -> Result<Option<u8>, ValidationError> {
@@ -120,7 +125,7 @@ pub struct LegacyCpuDto {
     pub scaling_max_frequency: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub governor: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, alias = "epp", skip_serializing_if = "Option::is_none")]
     pub energy_performance_preference: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_turbo: Option<bool>,
@@ -227,6 +232,8 @@ pub struct LegacyProfileDto {
     pub odm_power_limits: Option<LegacyOdmPowerLimitsDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keyboard: Option<LegacyKeyboardDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lid: Option<ProfileLidLighting>,
     #[serde(
         default,
         rename = "selectedKeyboardProfile",
@@ -267,7 +274,7 @@ fn is_empty_pump_points(s: &&[PumpPoint]) -> bool {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct LegacyDisplayDtoRef {
+struct LegacyDisplayDtoRef<'a> {
     brightness: i32,
     use_brightness: bool,
     refresh_rate: i32,
@@ -275,6 +282,8 @@ struct LegacyDisplayDtoRef {
     x_resolution: i32,
     y_resolution: i32,
     use_resolution: bool,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "lidCloseAction")]
+    lid_close_action: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -356,7 +365,7 @@ struct LegacyProfileDtoRef<'a> {
     name: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     description: Option<&'a str>,
-    display: LegacyDisplayDtoRef,
+    display: LegacyDisplayDtoRef<'a>,
     cpu: LegacyCpuDtoRef<'a>,
     webcam: LegacyWebcamDtoRef,
     fan: LegacyFanDtoRef<'a>,
@@ -365,6 +374,8 @@ struct LegacyProfileDtoRef<'a> {
     #[serde(rename = "odmPowerLimits", skip_serializing_if = "Option::is_none")]
     odm_power_limits: Option<LegacyOdmPowerLimitsDtoRef<'a>>,
     keyboard: LegacyKeyboardDtoRef<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lid: Option<&'a ProfileLidLighting>,
     #[serde(
         rename = "selectedKeyboardProfile",
         skip_serializing_if = "Option::is_none"
@@ -399,6 +410,7 @@ impl<'a> LegacyProfileDtoRef<'a> {
             x_resolution: profile.display.x_resolution,
             y_resolution: profile.display.y_resolution,
             use_resolution: profile.display.use_resolution,
+            lid_close_action: profile.display.lid_close_action.as_deref(),
         };
 
         let online_cores = profile
@@ -503,6 +515,7 @@ impl<'a> LegacyProfileDtoRef<'a> {
             odm_profile,
             odm_power_limits,
             keyboard,
+            lid: profile.lid.as_ref(),
             selected_keyboard_profile: if profile.keyboard.keyboard_profile_id.is_empty() {
                 profile.selected_keyboard_profile.as_deref()
             } else {
@@ -532,7 +545,7 @@ impl LegacyProfileDto {
                 x_resolution: d.x_resolution,
                 y_resolution: d.y_resolution,
                 use_resolution: d.use_resolution,
-                lid_close_action: None,
+                lid_close_action: d.lid_close_action,
             }
         } else {
             ProfileDisplay::default()
@@ -550,21 +563,21 @@ impl LegacyProfileDto {
                     )));
                 }
             };
-            let enabled_cores = c
-                .enabled_cores
-                .map(|cores| {
-                    cores
-                        .into_iter()
-                        .map(|x| {
-                            u32::try_from(x).map_err(|_| {
-                                ValidationError::InvalidCoreSelection(
-                                    "Negative core ID is not allowed in enabledCores".to_string(),
-                                )
-                            })
-                        })
-                        .collect::<Result<Vec<u32>, ValidationError>>()
-                })
-                .transpose()?;
+            let enabled_cores = match c.enabled_cores {
+                Some(cores) => {
+                    let mut out = Vec::with_capacity(cores.len());
+                    for x in cores {
+                        let core_id = u32::try_from(x).map_err(|_| {
+                            ValidationError::InvalidCoreSelection(
+                                "Negative core ID is not allowed in enabledCores".to_string(),
+                            )
+                        })?;
+                        out.push(core_id);
+                    }
+                    Some(out)
+                }
+                None => None,
+            };
             let (min_freq_khz, min_freq_sentinel) = match c.scaling_min_frequency {
                 None | Some(0) => (None, None),
                 Some(v) if v < 0 => (None, Some(v)),
@@ -645,33 +658,33 @@ impl LegacyProfileDto {
             ProfileFanControl::default()
         };
 
+        let (keyboard_profile_name, keyboard_profile_data) = match self.keyboard {
+            Some(k) => (
+                k.keyboard_profile_name.unwrap_or_default(),
+                k.keyboard_profile_data.unwrap_or_default(),
+            ),
+            None => (String::new(), String::new()),
+        };
         let keyboard = ProfileKeyboard {
-            keyboard_profile_name: self
-                .keyboard
-                .as_ref()
-                .and_then(|k| k.keyboard_profile_name.clone())
-                .unwrap_or_default(),
+            keyboard_profile_name,
             keyboard_profile_id: self.selected_keyboard_profile.clone().unwrap_or_default(),
-            keyboard_profile_data: self
-                .keyboard
-                .as_ref()
-                .and_then(|k| k.keyboard_profile_data.clone())
-                .unwrap_or_default(),
+            keyboard_profile_data,
             extra: std::collections::BTreeMap::new(),
         };
 
         let odm_power_limits = match self.odm_power_limits {
-            Some(l) => l
-                .tdp_values
-                .into_iter()
-                .map(|x| {
-                    u32::try_from(x).map_err(|_| {
+            Some(l) => {
+                let mut out = Vec::with_capacity(l.tdp_values.len());
+                for x in l.tdp_values {
+                    let tdp = u32::try_from(x).map_err(|_| {
                         ValidationError::Custom(format!(
                             "negative TDP value {x} is not allowed in odmPowerLimits"
                         ))
-                    })
-                })
-                .collect::<Result<Vec<u32>, ValidationError>>()?,
+                    })?;
+                    out.push(tdp);
+                }
+                out
+            }
             None => Vec::new(),
         };
 
@@ -704,7 +717,7 @@ impl LegacyProfileDto {
             webcam,
             fan,
             keyboard,
-            lid: None,
+            lid: self.lid,
             odm_profile_name: self.odm_profile.and_then(|o| o.name),
             odm_power_limits,
             nvidia_ctgp_offset: self.nvidia_ctgp_offset,
@@ -728,6 +741,7 @@ impl LegacyProfileDto {
             x_resolution: profile.display.x_resolution,
             y_resolution: profile.display.y_resolution,
             use_resolution: profile.display.use_resolution,
+            lid_close_action: profile.display.lid_close_action.clone(),
         });
 
         let cpu = Some(LegacyCpuDto {
@@ -866,6 +880,7 @@ impl LegacyProfileDto {
             odm_profile,
             odm_power_limits,
             keyboard,
+            lid: profile.lid.clone(),
             selected_keyboard_profile: if profile.keyboard.keyboard_profile_id.is_empty() {
                 profile.selected_keyboard_profile.clone()
             } else {
@@ -1019,4 +1034,37 @@ pub struct LegacyMetricDataDto {
 pub struct LegacyFanDataDto {
     pub speed: LegacyMetricDataDto,
     pub temp: LegacyMetricDataDto,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_dto_preserves_lid_close_action_and_lid_lighting() {
+        let mut profile = UccProfile::new("p1", "Profile 1");
+        profile.display.lid_close_action = Some("suspend".to_string());
+        profile.lid = Some(ProfileLidLighting {
+            turn_off_keyboard_backlight_on_lid_close: Some(true),
+            turn_off_water_cooler_led_on_lid_close: Some(false),
+        });
+
+        let owned = LegacyProfileDto::from_profile(&profile);
+        assert_eq!(
+            owned
+                .display
+                .as_ref()
+                .and_then(|d| d.lid_close_action.as_deref()),
+            Some("suspend")
+        );
+        assert_eq!(owned.lid, profile.lid);
+
+        let via_to_json = LegacyProfileDto::to_json(&profile).expect("to_json");
+        let via_owned_json = serde_json::to_string(&owned).expect("owned json");
+        assert_eq!(via_to_json, via_owned_json);
+
+        let parsed = LegacyProfileDto::parse_json(&via_to_json).expect("parse_json");
+        assert_eq!(parsed.display.lid_close_action.as_deref(), Some("suspend"));
+        assert_eq!(parsed.lid, profile.lid);
+    }
 }

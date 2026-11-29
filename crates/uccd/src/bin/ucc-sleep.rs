@@ -13,8 +13,8 @@ use ucc_config::{is_read_only_preview, ConfigManager};
 use ucc_dbus::{DBUS_INTERFACE, DBUS_PATH};
 use ucc_hardware::{DmiInfo, RealSysfs, Sysfs};
 use uccd::{
-    prepare_sleep_with_ec_handoff, resolve_systemctl_bin, resume_sleep, select_platform_backend,
-    SleepOperations, SleepState, SleepStateStore, WakeupPolicy, ENV_PLATFORM_BACKEND,
+    prepare_sleep_with_ec_handoff, resolve_systemctl_bin, select_platform_backend, SleepOperations,
+    SleepState, SleepStateStore, WakeupPolicy, ENV_PLATFORM_BACKEND,
 };
 
 const DBUS_SERVICE_NAME: &str = "com.uniwill.uccd";
@@ -200,18 +200,7 @@ impl SleepOperations for SystemdSleepOps {
     }
 }
 
-fn run() -> Result<(), String> {
-    if is_read_only_preview() {
-        return Err("Sleep integration is disabled in read-only previews".to_string());
-    }
-    let args: Vec<String> = std::env::args().collect();
-    if geteuid().as_raw() != 0 || args.len() != 2 || (args[1] != "prepare" && args[1] != "resume") {
-        return Err("Usage (root only): ucc-sleep prepare|resume".to_string());
-    }
-
-    let store = SleepStateStore::default();
-    let ops = SystemdSleepOps;
-
+fn load_sleep_config() -> (bool, Option<String>) {
     let mut wake_only = true;
     let mut platform_choice: Option<String> = None;
     if let Some(read_path) = ConfigManager::new().resolve_read_path() {
@@ -228,20 +217,48 @@ fn run() -> Result<(), String> {
             }
         }
     }
+    (wake_only, platform_choice)
+}
+
+fn run() -> Result<(), String> {
+    if is_read_only_preview() {
+        return Err("Sleep integration is disabled in read-only previews".to_string());
+    }
+    let args: Vec<String> = std::env::args().collect();
+    if geteuid().as_raw() != 0 || args.len() != 2 || (args[1] != "prepare" && args[1] != "resume") {
+        return Err("Usage (root only): ucc-sleep prepare|resume".to_string());
+    }
+
+    let store = SleepStateStore::default();
+    let ops = SystemdSleepOps;
 
     if args[1] == "prepare" {
+        let (wake_only, platform_choice) = load_sleep_config();
         let wakeup_res = WakeupPolicy::default().apply(wake_only, &RealSysfs);
         tracing::debug!(?wakeup_res, "Applied wakeup policy before sleep");
         prepare_sleep_with_ec_handoff(&store, &ops, || {
             restore_platform_safe_sleep_state(platform_choice.as_deref());
         })
     } else {
-        let was_active = store.load().ok().flatten().is_some_and(|s| s.was_active);
-        let res = resume_sleep(&store, &ops);
-        if !was_active {
-            restore_platform_safe_sleep_state(platform_choice.as_deref());
+        match store.load() {
+            Ok(Some(state)) if state.was_active => ops.start_daemon(),
+            Ok(Some(_)) => {
+                let res = store.clear();
+                let (_, platform_choice) = load_sleep_config();
+                restore_platform_safe_sleep_state(platform_choice.as_deref());
+                res
+            }
+            Ok(None) => {
+                let (_, platform_choice) = load_sleep_config();
+                restore_platform_safe_sleep_state(platform_choice.as_deref());
+                Ok(())
+            }
+            Err(err) => {
+                let (_, platform_choice) = load_sleep_config();
+                restore_platform_safe_sleep_state(platform_choice.as_deref());
+                Err(err)
+            }
         }
-        res
     }
 }
 

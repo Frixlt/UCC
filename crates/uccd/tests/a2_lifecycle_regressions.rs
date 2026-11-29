@@ -3,31 +3,36 @@
 //! Regression tests for Agent 2.5 (lifecycle, clean EC handoff, 0x00B0 mode button,
 //! PID lock safety, sleep-state directory permissions, and ucc-sleep hardening).
 
+use serde_json::Value;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use ucc_config::ConfigManager;
+use ucc_config::{create_default_settings, default_high_performance_profile, ConfigManager};
 use ucc_dbus::UccdBackend;
 use ucc_hardware::{
     default_process_runner, DeviceCapabilities, DeviceVendor, MockPlatformBackend, MockSysfs,
-    MockUinputEmitter, PlatformBackendKind, PlatformCapabilities, PlatformWrite,
-    PowerDeviceController, TelemetryConfig,
+    MockUinputEmitter, PlatformBackend, PlatformBackendKind, PlatformCapabilities, PlatformWrite,
+    PowerDeviceController, Sysfs, TelemetryConfig,
 };
 use ucc_lighting::{KeyboardCapabilities, LightbarCapabilities, MockLightingTransport};
 use uccd::{
     prepare_sleep_with_ec_handoff, resolve_systemctl_bin, LidPolicyConfig, LiveUccdBackend,
-    PidLock, SleepOperations, SleepState, SleepStateStore, UccdDependencies,
+    PidLock, SleepOperations, SleepState, SleepStateStore, UccdDependencies, WakeupPolicy,
 };
 
 fn default_uniwill_caps() -> PlatformCapabilities {
+    uniwill_caps(false)
+}
+
+fn uniwill_caps(water_cooler_supported: bool) -> PlatformCapabilities {
     PlatformCapabilities {
         backend: PlatformBackendKind::Mock,
         device: DeviceCapabilities {
             vendor: DeviceVendor::Uniwill,
             number_of_fans: 2,
-            water_cooler_supported: false,
+            water_cooler_supported,
             webcam_switch: true,
             ..Default::default()
         },
@@ -37,7 +42,14 @@ fn default_uniwill_caps() -> PlatformCapabilities {
 }
 
 fn build_test_backend(tmp: &Path) -> (Arc<LiveUccdBackend>, Arc<MockPlatformBackend>) {
-    let sysfs = Arc::new(MockSysfs::new());
+    build_test_backend_with(tmp, default_uniwill_caps(), Arc::new(MockSysfs::new()))
+}
+
+fn build_test_backend_with(
+    tmp: &Path,
+    caps: PlatformCapabilities,
+    sysfs: Arc<MockSysfs>,
+) -> (Arc<LiveUccdBackend>, Arc<MockPlatformBackend>) {
     sysfs.set_file(
         tmp.join("sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq"),
         "3200000",
@@ -48,7 +60,7 @@ fn build_test_backend(tmp: &Path) -> (Arc<LiveUccdBackend>, Arc<MockPlatformBack
     sysfs.set_file(tmp.join("sys/class/power_supply/AC/type"), "Mains");
     sysfs.set_file(tmp.join("sys/class/power_supply/AC/online"), "1");
 
-    let platform = Arc::new(MockPlatformBackend::new(default_uniwill_caps()));
+    let platform = Arc::new(MockPlatformBackend::new(caps));
     platform.set_fan_temp(0, 55);
     platform.set_fan_temp(1, 50);
     platform.set_fan_speed(0, 40);
@@ -314,4 +326,191 @@ fn mode_button_0x00b0_actions_and_ec_enable_sync() {
         before_id, after_id,
         "cycle_profiles should switch active profile"
     );
+}
+
+#[test]
+fn load_sleep_state_from_syncs_water_cooler_user_disabled_and_ignores_inactive_snapshot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut ac_profile = default_high_performance_profile();
+    ac_profile.id = "ac-wc-on".to_string();
+    ac_profile.odm_profile_name = None;
+    ac_profile.odm_power_limits.clear();
+    ac_profile.fan.enable_water_cooler = true;
+
+    let mut settings = create_default_settings();
+    settings.profiles.insert(ac_profile.id.clone(), ac_profile);
+    settings.set_active_profile_for_mode("power_ac", "ac-wc-on".to_string());
+    ConfigManager::with_custom_path(tmp.path().join("settings.json"))
+        .save(&settings)
+        .unwrap();
+
+    let (backend, _platform) =
+        build_test_backend_with(tmp.path(), uniwill_caps(true), Arc::new(MockSysfs::new()));
+    let uid = nix::unistd::geteuid().as_raw();
+
+    // 1. Active sleep snapshot with cooler_enabled=false must sync water_cooler_user_disabled so a
+    //    subsequent reconcile_power_state(true) with enable_water_cooler=true does not re-enable it.
+    let active_store = SleepStateStore::new(tmp.path().join("sleep-active/sleep-state.json"), uid);
+    active_store
+        .save(&SleepState {
+            was_active: true,
+            manual_mode: "ac".to_string(),
+            cooler_enabled: false,
+        })
+        .expect("save active sleep snapshot");
+
+    assert!(backend.load_sleep_state_from(&active_store));
+    assert!(
+        !backend.is_water_cooler_enabled(),
+        "load_sleep_state_from(cooler_enabled: false, was_active: true) must keep cooler disabled"
+    );
+
+    backend.reconcile_power_state(true);
+    assert!(
+        !backend.is_water_cooler_enabled(),
+        "reconcile_power_state(true) with enable_water_cooler=true must not re-enable water cooler after active cooler_enabled=false sleep snapshot"
+    );
+    let policy_after_active: Value =
+        serde_json::from_str(&backend.get_power_policy_json()).unwrap();
+    assert_eq!(policy_after_active["manual_mode"], "ac");
+
+    // 2. Inactive sleep snapshot (was_active=false) must not override established runtime state.
+    assert!(backend.enable_water_cooler(true));
+    assert!(backend.is_water_cooler_enabled());
+    assert!(backend.set_manual_power_mode("ac"));
+
+    let inactive_store =
+        SleepStateStore::new(tmp.path().join("sleep-inactive/sleep-state.json"), uid);
+    inactive_store
+        .save(&SleepState {
+            was_active: false,
+            manual_mode: "bat".to_string(),
+            cooler_enabled: false,
+        })
+        .expect("save inactive sleep snapshot");
+
+    assert!(!backend.load_sleep_state_from(&inactive_store));
+    assert!(
+        backend.is_water_cooler_enabled(),
+        "was_active=false sleep snapshot must not override runtime water_cooler_enabled"
+    );
+    let policy_after_inactive: Value =
+        serde_json::from_str(&backend.get_power_policy_json()).unwrap();
+    assert_eq!(
+        policy_after_inactive["manual_mode"], "ac",
+        "was_active=false sleep snapshot must not override runtime manual_mode"
+    );
+
+    backend.reconcile_power_state(true);
+    assert!(
+        backend.is_water_cooler_enabled(),
+        "was_active=false sleep snapshot must not set water_cooler_user_disabled"
+    );
+}
+
+#[test]
+fn on_system_resume_restores_persisted_fn_lock_after_s3_reset() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sysfs = Arc::new(MockSysfs::new());
+    let fn_lock_path = tmp.path().join("sys/devices/platform/uniwill/fn_lock");
+    sysfs.set_file(&fn_lock_path, "0");
+
+    let (backend, _platform) =
+        build_test_backend_with(tmp.path(), default_uniwill_caps(), Arc::clone(&sysfs));
+    backend.activate_hardware();
+
+    assert!(backend.get_fn_lock_supported());
+    backend
+        .set_fn_lock_status(true)
+        .expect("persist fnLockEnabled=true");
+    assert!(backend.get_fn_lock_status());
+    let settings_val: Value = serde_json::from_str(&backend.get_settings_json()).unwrap();
+    assert_eq!(settings_val["fnLockEnabled"].as_bool(), Some(true));
+
+    // Simulate suspend followed by S3 firmware reset clearing sysfs fn_lock back to "0".
+    backend.on_system_suspend();
+    sysfs.set_file(&fn_lock_path, "0");
+    assert!(!backend.get_fn_lock_status());
+
+    backend.on_system_resume();
+    assert!(
+        backend.get_fn_lock_status(),
+        "on_system_resume() must restore persisted fnLockEnabled=true back to sysfs after S3 reset"
+    );
+    assert_eq!(
+        sysfs.read(&fn_lock_path).unwrap().trim(),
+        "1",
+        "sysfs fn_lock file must contain \"1\" after on_system_resume()"
+    );
+}
+
+#[test]
+fn activate_hardware_clears_stale_mode_enable_bit_when_mode_button_is_firmware() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (backend, platform) = build_test_backend(tmp.path());
+    assert_eq!(backend.get_mode_button_action(), "firmware");
+
+    // Simulate a stale 0x0741 BIT(0) left enabled in EC before daemon startup.
+    platform
+        .set_mode_enable(true)
+        .expect("seed stale EC mode-enable bit");
+    platform.clear_journal();
+
+    backend.activate_hardware();
+
+    let journal = platform.journal();
+    assert!(
+        journal.contains(&PlatformWrite::SetModeEnable(false)),
+        "activate_hardware() must call sync_mode_button_ec_enable(true) to clear stale 0x0741 BIT(0) via set_mode_enable(false) when mode_button is \"firmware\"; journal: {journal:?}"
+    );
+    assert!(
+        !journal.contains(&PlatformWrite::SetModeEnable(true)),
+        "activate_hardware() must not set 0x0741 BIT(0) when mode_button is \"firmware\"; journal: {journal:?}"
+    );
+
+    // Direct sync_mode_button_ec_enable(true) must also emit set_mode_enable(false) for "firmware".
+    platform.clear_journal();
+    backend.sync_mode_button_ec_enable(true);
+    assert!(
+        platform
+            .journal()
+            .contains(&PlatformWrite::SetModeEnable(false)),
+        "sync_mode_button_ec_enable(true) must explicitly clear 0x0741 BIT(0) when mode_button is \"firmware\""
+    );
+}
+
+#[test]
+fn wakeup_policy_rejects_double_slash_curdir_and_parentdir_traversal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sys_dir = tmp.path().join("sys");
+    let proc_dir = tmp.path().join("proc");
+    let policy = WakeupPolicy::with_sys_proc(&sys_dir, &proc_dir);
+    let sysfs = MockSysfs::new();
+
+    let valid_node = sys_dir.join("devices/pci0000:00/0000:00:14.0/power/wakeup");
+    sysfs.set_file(&valid_node, "disabled");
+
+    for invalid_path in [
+        "/sys/devices//tmp/evil/power/wakeup",
+        "sys/devices//tmp/evil/power/wakeup",
+        "/sys/devices/./power/wakeup",
+        "/sys/devices/../etc/power/wakeup",
+    ] {
+        assert!(
+            policy
+                .set_device_wakeup(&sysfs, invalid_path, true)
+                .is_err(),
+            "set_device_wakeup must reject traversal/double-slash path: {invalid_path}"
+        );
+    }
+
+    assert_eq!(
+        policy.set_device_wakeup(
+            &sysfs,
+            "/sys/devices/pci0000:00/0000:00:14.0/power/wakeup",
+            true
+        ),
+        Ok(())
+    );
+    assert_eq!(sysfs.read(&valid_node).unwrap().trim(), "enabled");
 }

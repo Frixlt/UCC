@@ -1049,3 +1049,176 @@ async fn recheck_09_system_info_detects_igpu_and_dgpu_from_pci_sysfs_without_tel
     assert_eq!(info["iGpuModel"], "Intel Iris Xe Graphics");
     assert_eq!(info["dGpuModel"], "NVIDIA GeForce RTX 4060 Max-Q / Mobile");
 }
+
+#[tokio::test]
+async fn recheck_10_sync_saved_profile_wc_flag_does_not_clobber_disabled_water_cooler() {
+    let root = tempfile::tempdir().unwrap();
+    let mut wc_custom = handoff_profile_with_tdps("wc-custom", [45, 75, 95]);
+    wc_custom.fan.enable_water_cooler = true;
+    handoff_save_profiles(root.path(), &[&wc_custom]);
+    let (backend, platform, _, _) = build_custom_backend(root.path(), true, |_| {}, |p| p);
+    let name = "org.test.uccd.reg.recheck_10";
+    let runtime = start_runtime(backend, name, false).await;
+    let conn = session_conn().await;
+    let proxy = uccd_proxy(&conn, name).await;
+
+    assert!(proxy.enable_water_cooler(false).await.unwrap());
+    assert!(!proxy.is_water_cooler_enabled().await.unwrap());
+
+    assert!(proxy.set_active_profile(&wc_custom.id).await.unwrap());
+    assert!(!proxy.is_water_cooler_enabled().await.unwrap());
+
+    let mut edited = wc_custom.clone();
+    edited.description = "Updated description".into();
+    edited.odm_power_limits[0] = 50;
+    assert!(proxy
+        .update_custom_profile(&serde_json::to_string(&edited).unwrap())
+        .await
+        .unwrap());
+
+    let wc_enabled = proxy.is_water_cooler_enabled().await.unwrap();
+    let saved = ConfigManager::load_from_path(&root.path().join("settings.json")).unwrap();
+    let pl1 = platform.read_tdp(0).unwrap();
+    runtime.shutdown(Duration::from_secs(1)).await;
+
+    assert!(
+        !wc_enabled,
+        "editing an unrelated field must not clobber water_cooler_enabled back to true"
+    );
+    assert_eq!(saved.water_cooler_enabled, Some(false));
+    assert_eq!(
+        saved.profiles[&wc_custom.id].description,
+        "Updated description"
+    );
+    assert_eq!(pl1, 50);
+}
+
+#[tokio::test]
+async fn recheck_11_set_temp_profile_clear_preserves_temp_state_on_failed_reconcile() {
+    let root = tempfile::tempdir().unwrap();
+    let ac_profile = handoff_profile_with_tdps("ac-baseline", [55, 80, 95]);
+    let temp_profile = handoff_profile_with_tdps("temp-override", [45, 75, 90]);
+    let mut cfg = create_default_settings();
+    cfg.profiles
+        .insert(ac_profile.id.clone(), ac_profile.clone());
+    cfg.profiles
+        .insert(temp_profile.id.clone(), temp_profile.clone());
+    cfg.set_active_profile_for_mode("power_ac", &ac_profile.id);
+    ConfigManager::with_custom_path(root.path().join("settings.json"))
+        .save(&cfg)
+        .unwrap();
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (backend, _, _, _) = build_custom_backend(
+        root.path(),
+        true,
+        |_| {},
+        |p| {
+            let wrapper = Arc::new(TxRegressionPlatform::new(p));
+            tx.send(wrapper.clone()).unwrap();
+            wrapper
+        },
+    );
+    let ctl = rx.recv().unwrap();
+    let name = "org.test.uccd.reg.recheck_11";
+    let runtime = start_runtime(backend.clone(), name, false).await;
+    let conn = session_conn().await;
+    let proxy = uccd_proxy(&conn, name).await;
+
+    backend.reconcile_power_state(false);
+    assert_eq!(
+        active_profile_id(&proxy.get_active_profile_json().await.unwrap()),
+        ac_profile.id
+    );
+
+    assert!(proxy.set_temp_profile(&temp_profile.id).await.unwrap());
+    assert_eq!(
+        active_profile_id(&proxy.get_active_profile_json().await.unwrap()),
+        temp_profile.id
+    );
+
+    ctl.reject_second_tdp
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        !proxy.set_temp_profile("").await.unwrap(),
+        "clearing temp profile must fail when reconciliation hardware write fails"
+    );
+    assert_eq!(
+        active_profile_id(&proxy.get_active_profile_json().await.unwrap()),
+        temp_profile.id
+    );
+
+    ctl.reject_second_tdp
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    backend.reconcile_power_state(false);
+    assert_eq!(
+        active_profile_id(&proxy.get_active_profile_json().await.unwrap()),
+        temp_profile.id,
+        "temp_profile_name must remain set after failed clear so periodic reconcile does not overwrite it"
+    );
+
+    assert!(proxy.set_temp_profile("").await.unwrap());
+    assert_eq!(
+        active_profile_id(&proxy.get_active_profile_json().await.unwrap()),
+        ac_profile.id
+    );
+    runtime.shutdown(Duration::from_secs(1)).await;
+}
+
+#[tokio::test]
+async fn recheck_12_set_hotkey_action_rejects_calls_when_shutting_down() {
+    let root = tempfile::tempdir().unwrap();
+    let (backend, platform, _, _) = build_custom_backend(root.path(), true, |_| {}, |p| p);
+    let name = "org.test.uccd.reg.recheck_12";
+    let runtime = start_runtime(backend.clone(), name, false).await;
+    let conn = session_conn().await;
+    let proxy = uccd_proxy(&conn, name).await;
+
+    assert!(proxy
+        .set_hotkey_action("fn_f6", "emit_key_f13")
+        .await
+        .unwrap());
+
+    platform.clear_journal();
+    backend.begin_shutdown();
+
+    assert!(
+        !proxy
+            .set_hotkey_action("mode_button", "cycle_profiles")
+            .await
+            .unwrap(),
+        "set_hotkey_action(mode_button) must reject during shutdown"
+    );
+    assert!(
+        !proxy
+            .set_hotkey_action("fn_f6", "lock_screen")
+            .await
+            .unwrap(),
+        "set_hotkey_action(fn_f6) must reject during shutdown"
+    );
+
+    let actions: serde_json::Value =
+        serde_json::from_str(&proxy.get_hotkey_actions_json().await.unwrap()).unwrap();
+    let saved = ConfigManager::load_from_path(&root.path().join("settings.json")).unwrap();
+    let writes = platform.journal();
+    runtime.shutdown(Duration::from_secs(1)).await;
+
+    assert!(
+        writes.is_empty(),
+        "no platform writes expected during shutdown: {writes:?}"
+    );
+    assert_eq!(actions["mode_button"], "firmware");
+    assert_eq!(actions["fn_f6"], "emit_key_f13");
+    assert_eq!(
+        saved
+            .experimental
+            .hotkey_actions
+            .get("fn_f6")
+            .map(String::as_str),
+        Some("emit_key_f13")
+    );
+    assert!(!saved
+        .experimental
+        .hotkey_actions
+        .contains_key("mode_button"));
+}

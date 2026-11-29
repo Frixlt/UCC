@@ -442,10 +442,18 @@ impl UccdBackend for DefaultUccdBackend {
         if profile.validate().is_err() {
             return false;
         }
-        if let Ok(mut lock) = ACTIVE_PROFILE_JSON.write() {
-            *lock = Some(profile_json.to_string());
+        match ACTIVE_PROFILE_JSON.write() {
+            Ok(mut lock) => {
+                *lock = Some(profile_json.to_string());
+                true
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "ACTIVE_PROFILE_JSON lock poisoned in DefaultUccdBackend::apply_profile: {e}"
+                );
+                false
+            }
         }
-        true
     }
 
     fn get_active_profile_json(&self) -> String {

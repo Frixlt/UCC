@@ -10,7 +10,7 @@ use nix::sys::stat::fstat;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
@@ -74,10 +74,10 @@ impl SleepStateStore {
         &self.path
     }
 
-    fn verify_existing_file_safe(&self) -> Result<bool, String> {
+    fn open_verified_file(&self) -> Result<Option<File>, String> {
         if let Err(err) = fs::symlink_metadata(&self.path) {
             if err.kind() == std::io::ErrorKind::NotFound {
-                return Ok(false);
+                return Ok(None);
             }
             return Err("Cannot inspect sleep snapshot".to_string());
         }
@@ -96,27 +96,13 @@ impl SleepStateStore {
         if !is_reg || st.st_uid != self.owner_uid || bad_perms || size > MAX_SLEEP_SNAPSHOT_BYTES {
             return Err("Unsafe sleep snapshot ownership, permissions or size".to_string());
         }
-        Ok(true)
+        Ok(Some(file))
     }
 
     pub fn load(&self) -> Result<Option<SleepState>, String> {
-        if !self.verify_existing_file_safe()? {
+        let Some(file) = self.open_verified_file()? else {
             return Ok(None);
-        }
-
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&self.path)
-            .map_err(|_| "Cannot open sleep snapshot".to_string())?;
-
-        let st = fstat(file.as_raw_fd()).map_err(|_| "Cannot stat sleep snapshot".to_string())?;
-        let is_reg = (st.st_mode & libc::S_IFMT) == libc::S_IFREG;
-        let bad_perms = (st.st_mode & 0o077) != 0;
-        let size = u64::try_from(st.st_size).unwrap_or(u64::MAX);
-        if !is_reg || st.st_uid != self.owner_uid || bad_perms || size > MAX_SLEEP_SNAPSHOT_BYTES {
-            return Err("Unsafe sleep snapshot ownership, permissions or size".to_string());
-        }
+        };
 
         let mut buf = Vec::new();
         file.take(MAX_SLEEP_SNAPSHOT_BYTES + 1)
@@ -144,7 +130,7 @@ impl SleepStateStore {
             return Err("Invalid manual power mode".to_string());
         }
         self.verify_directory(true)?;
-        let _ = self.verify_existing_file_safe()?;
+        let _ = self.open_verified_file()?;
 
         let parent = self
             .path
@@ -190,7 +176,7 @@ impl SleepStateStore {
     }
 
     pub fn clear(&self) -> Result<(), String> {
-        if !self.verify_existing_file_safe()? {
+        if self.open_verified_file()?.is_none() {
             return Ok(());
         }
         fs::remove_file(&self.path).map_err(|_| "Cannot remove sleep snapshot".to_string())
@@ -210,10 +196,20 @@ impl SleepStateStore {
                 }
             }
         }
-        let meta =
+        let mut meta =
             fs::symlink_metadata(dir).map_err(|_| "Unsafe sleep snapshot directory".to_string())?;
-        let bad_perms = (meta.mode() & 0o022) != 0;
-        if !meta.file_type().is_dir() || meta.uid() != self.owner_uid || bad_perms {
+        if !meta.file_type().is_dir() || meta.uid() != self.owner_uid || (meta.mode() & 0o022) != 0
+        {
+            return Err("Unsafe sleep snapshot directory".to_string());
+        }
+        if create && (meta.mode() & 0o077) != 0 {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+                .map_err(|_| "Unsafe sleep snapshot directory".to_string())?;
+            meta = fs::symlink_metadata(dir)
+                .map_err(|_| "Unsafe sleep snapshot directory".to_string())?;
+        }
+        if !meta.file_type().is_dir() || meta.uid() != self.owner_uid || (meta.mode() & 0o077) != 0
+        {
             return Err("Unsafe sleep snapshot directory".to_string());
         }
         Ok(())

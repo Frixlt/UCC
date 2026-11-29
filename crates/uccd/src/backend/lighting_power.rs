@@ -106,21 +106,62 @@ impl LiveUccdBackend {
         &self,
         m: &'a std::sync::Mutex<T>,
     ) -> std::sync::MutexGuard<'a, T> {
-        m.lock().unwrap_or_else(|e| e.into_inner())
+        m.lock().unwrap_or_else(|e| {
+            tracing::error!("Mutex poisoned; recovering inner guard");
+            e.into_inner()
+        })
     }
 
     pub(super) fn read_rw<'a, T>(
         &self,
         rw: &'a std::sync::RwLock<T>,
     ) -> std::sync::RwLockReadGuard<'a, T> {
-        rw.read().unwrap_or_else(|e| e.into_inner())
+        rw.read().unwrap_or_else(|e| {
+            tracing::error!("RwLock poisoned on read; recovering inner guard");
+            e.into_inner()
+        })
     }
 
     pub(super) fn write_rw<'a, T>(
         &self,
         rw: &'a std::sync::RwLock<T>,
     ) -> std::sync::RwLockWriteGuard<'a, T> {
-        rw.write().unwrap_or_else(|e| e.into_inner())
+        rw.write().unwrap_or_else(|e| {
+            tracing::error!("RwLock poisoned on write; recovering inner guard");
+            e.into_inner()
+        })
+    }
+
+    /// Serializes read-modify-save-commit under `config_manager` lock (`M8-RECHECK-06`),
+    /// ensuring concurrent callers never overwrite one another's changes and RAM never diverges from disk.
+    /// Invokes `on_commit(&candidate)` while still holding `config_manager` after a successful save
+    /// or no-op (`candidate == current`).
+    pub(super) fn update_settings_with_commit<T, F, C>(&self, mutate: F, on_commit: C) -> Option<T>
+    where
+        F: FnOnce(&mut UccSettings) -> Option<T>,
+        C: FnOnce(&UccSettings),
+    {
+        let mgr = self.lock_mutex(&self.config_manager);
+        if self.write_aborted_by_shutdown() {
+            tracing::warn!("update_settings aborted by shutdown");
+            return None;
+        }
+        let mut candidate = self.read_rw(&self.settings).clone();
+        let outcome = mutate(&mut candidate)?;
+        let changed = {
+            let cur = self.read_rw(&self.settings);
+            candidate != *cur
+        };
+        if changed {
+            if let Err(err) = mgr.save(&candidate) {
+                tracing::warn!("update_settings: ConfigManager::save failed: {err}");
+                return None;
+            }
+            *self.write_rw(&self.settings) = candidate.clone();
+        }
+        on_commit(&candidate);
+        drop(mgr);
+        Some(outcome)
     }
 
     /// Serializes read-modify-save-commit under `config_manager` lock (`M8-RECHECK-06`),
@@ -129,19 +170,7 @@ impl LiveUccdBackend {
         &self,
         mutate: impl FnOnce(&mut UccSettings) -> Option<R>,
     ) -> Option<R> {
-        let mgr = self.lock_mutex(&self.config_manager);
-        if self.write_aborted_by_shutdown() {
-            tracing::warn!("update_settings aborted by shutdown");
-            return None;
-        }
-        let mut candidate = self.read_rw(&self.settings).clone();
-        let outcome = mutate(&mut candidate)?;
-        if let Err(err) = mgr.save(&candidate) {
-            tracing::warn!("update_settings: ConfigManager::save failed: {err}");
-            return None;
-        }
-        *self.write_rw(&self.settings) = candidate;
-        Some(outcome)
+        self.update_settings_with_commit(mutate, |_| {})
     }
 
     /// Persists a mutation to the currently active non-temporary profile in `settings.json`,
@@ -151,11 +180,11 @@ impl LiveUccdBackend {
         mutate_global: impl FnOnce(&mut UccSettings),
         mutate_profile: impl FnOnce(&mut UccProfile),
     ) -> bool {
-        let is_temp = self.read_rw(&self.temp_profile_name).is_some();
-        let active_id = self.read_rw(&self.active_profile).id.clone();
         self.update_settings(|s| {
             mutate_global(s);
+            let is_temp = self.read_rw(&self.temp_profile_name).is_some();
             if !is_temp {
+                let active_id = self.read_rw(&self.active_profile).id.clone();
                 if let Some(prof) = s.profiles.get_mut(&active_id) {
                     mutate_profile(prof);
                 }
@@ -181,7 +210,6 @@ impl LiveUccdBackend {
             return ProfileState::Ac;
         };
         let mut saw_ac = false;
-        let mut saw_usb = false;
         let mut known_supply = false;
         for entry in entries {
             let Ok(kind_raw) = sysfs.read(&entry.join("type")) else {
@@ -197,6 +225,9 @@ impl LiveUccdBackend {
                 || dir_name.starts_with("USB");
             let is_mains = kind == "Mains";
             known_supply |= is_usb || is_mains || kind == "Battery";
+            if !(is_usb || is_mains) {
+                continue;
+            }
 
             let online = sysfs
                 .read(&entry.join("online"))
@@ -205,12 +236,12 @@ impl LiveUccdBackend {
             if !online {
                 continue;
             }
-            saw_usb |= is_usb;
-            saw_ac |= is_mains;
+            if is_usb {
+                return ProfileState::TypeC;
+            }
+            saw_ac = true;
         }
-        if saw_usb {
-            ProfileState::TypeC
-        } else if saw_ac {
+        if saw_ac {
             ProfileState::Ac
         } else if known_supply {
             ProfileState::Bat
@@ -223,10 +254,21 @@ impl LiveUccdBackend {
         Self::detect_physical_power_source_for(&self.sysfs, &self.sys_root)
     }
 
-    pub(super) fn current_decision(&self) -> PolicyDecision {
-        let src = self.detect_physical_power_source();
+    pub(super) fn current_decision_state_for(
+        &self,
+        src: ProfileState,
+    ) -> ucc_core::PolicyStateDecision {
+        let wc = self.water_cooler_connected.load(Ordering::SeqCst);
+        self.read_rw(&self.power_policy).evaluate_state(src, wc)
+    }
+
+    pub(super) fn current_decision_for(&self, src: ProfileState) -> PolicyDecision {
         let wc = self.water_cooler_connected.load(Ordering::SeqCst);
         self.read_rw(&self.power_policy).evaluate(src, wc)
+    }
+
+    pub(super) fn current_decision(&self) -> PolicyDecision {
+        self.current_decision_for(self.detect_physical_power_source())
     }
 
     /// Parses either a flat `Vec<KeyboardBacklightState>` OR an object `{states, keyboardProfileId?, brightness?}` (`ISSUE-13`).
@@ -283,10 +325,8 @@ impl LiveUccdBackend {
         if self.is_vendor_unsupported() || ucc_config::is_read_only_preview() {
             return None;
         }
-        let hw = {
-            let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
-            ctrl.snapshot_hardware_state()
-        }?;
+        let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
+        let hw = ctrl.snapshot_hardware_state()?;
         let lid_saved = self.lock_mutex(&self.lid_saved_keyboard_states).clone();
         Some((hw, lid_saved))
     }
@@ -296,19 +336,57 @@ impl LiveUccdBackend {
         snap: &KeyboardRollbackSnapshot,
         start_epoch: Option<u64>,
     ) -> bool {
+        self.restore_keyboard_rollback_inner(snap, start_epoch, None)
+    }
+
+    pub(super) fn restore_keyboard_rollback_if_seq(
+        &self,
+        snap: KeyboardRollbackSnapshot,
+        expected_seq: u64,
+    ) -> bool {
+        self.restore_keyboard_rollback_inner(&snap, None, Some(expected_seq))
+    }
+
+    fn restore_keyboard_rollback_inner(
+        &self,
+        snap: &KeyboardRollbackSnapshot,
+        start_epoch: Option<u64>,
+        expected_seq: Option<u64>,
+    ) -> bool {
         let superseded =
             start_epoch.is_some_and(|e| self.profile_commit_epoch.load(Ordering::SeqCst) != e);
         if self.shutdown_wait_expired.load(Ordering::SeqCst) || superseded {
             return false;
         }
-        self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
-        let ok = {
+        let blank_kb = self.effective_lid_lighting_policy().0;
+        let (ok, blanked_under_lid) = {
             let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
-            ctrl.restore_hardware_state(&snap.0).is_ok()
+            if expected_seq.is_some_and(|seq| self.kb_write_seq.load(Ordering::SeqCst) != seq) {
+                return false;
+            }
+            self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
+            let has_nonzero_brightness = snap.0.states.iter().any(|s| s.brightness > 0)
+                || snap.0.brightness.is_some_and(|b| b > 0);
+            let (ok, blanked_under_lid) =
+                if self.is_lid_closed() && blank_kb && has_nonzero_brightness {
+                    let deferred_states = if !snap.0.states.is_empty() {
+                        Some(snap.0.states.clone())
+                    } else {
+                        snap.1.clone()
+                    };
+                    *self.lock_mutex(&self.lid_saved_keyboard_states) = deferred_states;
+                    (true, true)
+                } else {
+                    let ok = ctrl.restore_hardware_state(&snap.0).is_ok();
+                    if ok {
+                        *self.lock_mutex(&self.lid_saved_keyboard_states) = snap.1.clone();
+                    }
+                    (ok, false)
+                };
+            self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
+            (ok, blanked_under_lid)
         };
-        *self.lock_mutex(&self.lid_saved_keyboard_states) = snap.1.clone();
-        self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
-        if ok {
+        if ok && !blanked_under_lid {
             self.lock_mutex(&self.lightbar_ctrl).keyboard_changed();
         }
         ok
@@ -342,15 +420,7 @@ impl LiveUccdBackend {
             return Ok(false);
         };
         let (blank_kbd_on_lid_close, _) = self.effective_lid_lighting_policy_for(profile);
-        let blanked_under_lid = self.is_lid_closed() && blank_kbd_on_lid_close;
-        let prev_lid_saved = self.lock_mutex(&self.lid_saved_keyboard_states).clone();
-        let target_states = if blanked_under_lid {
-            Self::blanked_keyboard_states(&states)
-        } else {
-            states.clone()
-        };
-        self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
-        let hw_res = {
+        let (blanked_under_lid, hw_res) = {
             let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
             if !ctrl.is_available() {
                 let _ = ctrl.init();
@@ -358,17 +428,28 @@ impl LiveUccdBackend {
             if !ctrl.is_available() {
                 return Ok(false);
             }
-            ctrl.apply_states(&target_states)
+            let blanked_under_lid = self.is_lid_closed() && blank_kbd_on_lid_close;
+            let target_states = if blanked_under_lid {
+                Self::blanked_keyboard_states(&states)
+            } else {
+                states.clone()
+            };
+            self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
+            let hw_res = ctrl.apply_states(&target_states);
+            if hw_res.is_ok() {
+                if blanked_under_lid {
+                    *self.lock_mutex(&self.lid_saved_keyboard_states) = Some(states);
+                } else {
+                    *self.lock_mutex(&self.lid_saved_keyboard_states) = None;
+                }
+            }
+            self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
+            (blanked_under_lid, hw_res)
         };
-        self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
         if hw_res.is_err() {
-            *self.lock_mutex(&self.lid_saved_keyboard_states) = prev_lid_saved;
             return Err(());
         }
-        if blanked_under_lid {
-            *self.lock_mutex(&self.lid_saved_keyboard_states) = Some(states);
-        } else {
-            *self.lock_mutex(&self.lid_saved_keyboard_states) = None;
+        if !blanked_under_lid {
             self.lock_mutex(&self.lightbar_ctrl).keyboard_changed();
         }
         Ok(true)
@@ -380,22 +461,41 @@ impl LiveUccdBackend {
         parse_lid_policy_from_json(&pd_val)
     }
 
+    fn resolve_lid_lighting_options(
+        &self,
+        kbd_override: Option<bool>,
+        wc_override: Option<bool>,
+    ) -> (bool, bool) {
+        if let (Some(kbd), Some(wc)) = (kbd_override, wc_override) {
+            return (kbd, wc);
+        }
+        let fallback = self.current_lid_source_policy();
+        (
+            kbd_override.unwrap_or(fallback.turn_off_keyboard_backlight_on_lid_close),
+            wc_override.unwrap_or(fallback.turn_off_water_cooler_led_on_lid_close),
+        )
+    }
+
     /// Returns `(turn_off_keyboard_backlight_on_lid_close, turn_off_water_cooler_led_on_lid_close)`
     /// checking per-profile `lid` overrides first and falling back to global `powerDevices.lid`.
     pub(super) fn effective_lid_lighting_policy_for(&self, profile: &UccProfile) -> (bool, bool) {
-        let fallback = self.current_lid_source_policy();
         let lid = profile.lid.as_ref();
-        (
-            lid.and_then(|l| l.turn_off_keyboard_backlight_on_lid_close)
-                .unwrap_or(fallback.turn_off_keyboard_backlight_on_lid_close),
-            lid.and_then(|l| l.turn_off_water_cooler_led_on_lid_close)
-                .unwrap_or(fallback.turn_off_water_cooler_led_on_lid_close),
+        self.resolve_lid_lighting_options(
+            lid.and_then(|l| l.turn_off_keyboard_backlight_on_lid_close),
+            lid.and_then(|l| l.turn_off_water_cooler_led_on_lid_close),
         )
     }
 
     pub(super) fn effective_lid_lighting_policy(&self) -> (bool, bool) {
-        let active = self.read_rw(&self.active_profile).clone();
-        self.effective_lid_lighting_policy_for(&active)
+        let (kbd_override, wc_override) = {
+            let active = self.read_rw(&self.active_profile);
+            let lid = active.lid.as_ref();
+            (
+                lid.and_then(|l| l.turn_off_keyboard_backlight_on_lid_close),
+                lid.and_then(|l| l.turn_off_water_cooler_led_on_lid_close),
+            )
+        };
+        self.resolve_lid_lighting_options(kbd_override, wc_override)
     }
 
     pub(super) fn is_water_cooler_connected_now(&self) -> bool {
@@ -454,29 +554,35 @@ impl LiveUccdBackend {
             self.effective_lid_lighting_policy();
         if blank_kbd_on_lid_close {
             let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
-            if !ctrl.is_available() {
-                let _ = ctrl.init();
-            }
-            if ctrl.is_available() && ctrl.current_states().is_empty() {
-                ctrl.hydrate_from_hardware();
-            }
-            if ctrl.is_available() {
-                let current = ctrl.current_states().to_vec();
-                if !current.is_empty() && current.iter().any(|s| s.brightness > 0) {
-                    {
-                        let mut saved = self.lock_mutex(&self.lid_saved_keyboard_states);
-                        if saved.is_none() {
-                            *saved = Some(current.clone());
+            if self.is_lid_closed() {
+                if !ctrl.is_available() {
+                    let _ = ctrl.init();
+                }
+                if ctrl.is_available() && ctrl.current_states().is_empty() {
+                    ctrl.hydrate_from_hardware();
+                }
+                if ctrl.is_available() {
+                    let current = ctrl.current_states().to_vec();
+                    if !current.is_empty() && current.iter().any(|s| s.brightness > 0) {
+                        let dark = Self::blanked_keyboard_states(&current);
+                        self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
+                        let apply_res = ctrl.apply_states(&dark);
+                        if let Err(err) = apply_res {
+                            tracing::warn!(
+                                "Failed to blank keyboard backlight on lid close: {err}"
+                            );
+                            *self.lock_mutex(&self.lid_saved_keyboard_states) = None;
+                        } else {
+                            let mut saved = self.lock_mutex(&self.lid_saved_keyboard_states);
+                            if saved.is_none() {
+                                *saved = Some(current);
+                            }
+                            tracing::info!(
+                                zones = dark.len(),
+                                "Blanked keyboard backlight in RAM on lid close"
+                            );
                         }
-                    }
-                    let dark = Self::blanked_keyboard_states(&current);
-                    if let Err(err) = ctrl.apply_states(&dark) {
-                        tracing::warn!("Failed to blank keyboard backlight on lid close: {err}");
-                    } else {
-                        tracing::info!(
-                            zones = dark.len(),
-                            "Blanked keyboard backlight in RAM on lid close"
-                        );
+                        self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
                     }
                 }
             }
@@ -484,15 +590,19 @@ impl LiveUccdBackend {
 
         if blank_wc_led_on_lid_close && self.is_water_cooler_connected_now() {
             let mut cooler = self.lock_mutex(&self.cooler_controller);
-            let current_rgb = cooler.desired_rgb_target();
-            if current_rgb != RgbTarget::Off {
-                {
-                    let mut saved = self.lock_mutex(&self.lid_saved_wc_rgb);
-                    if saved.is_none() {
-                        *saved = Some(current_rgb);
+            if self.is_lid_closed() {
+                let current_rgb = cooler.desired_rgb_target();
+                if current_rgb != RgbTarget::Off {
+                    if let Err(err) = cooler.turn_off_led() {
+                        tracing::warn!("Failed to blank water cooler LED on lid close: {err}");
+                        *self.lock_mutex(&self.lid_saved_wc_rgb) = None;
+                    } else {
+                        let mut saved = self.lock_mutex(&self.lid_saved_wc_rgb);
+                        if saved.is_none() {
+                            *saved = Some(current_rgb);
+                        }
                     }
                 }
-                let _ = cooler.turn_off_led();
             }
         }
         true
@@ -501,6 +611,12 @@ impl LiveUccdBackend {
     /// Returns `true` when `uccd` has a configured lid-close policy (either on the active profile
     /// or in `powerDevices.lid`) and should hold the systemd-logind `handle-lid-switch` inhibitor (`V2-P1-02`).
     pub fn should_inhibit_lid_switch(&self) -> bool {
+        if self.is_vendor_unsupported()
+            || ucc_config::is_read_only_preview()
+            || self.shutting_down.load(Ordering::SeqCst)
+        {
+            return false;
+        }
         let profile_override = {
             let active = self.read_rw(&self.active_profile);
             active
@@ -517,8 +633,15 @@ impl LiveUccdBackend {
         }
         serde_json::from_str::<Value>(&self.get_power_device_settings_json())
             .ok()
-            .and_then(|v| v.get("lid").cloned())
-            .is_some_and(|v| !v.is_null())
+            .and_then(|v| v.get("lid").and_then(|l| l.as_object()).cloned())
+            .is_some_and(|lid| {
+                ["ac", "type_c", "bat"].iter().any(|k| {
+                    lid.get(*k)
+                        .and_then(|v| v.as_str())
+                        .and_then(crate::lid::LidSourceAction::parse)
+                        .is_some()
+                })
+            })
     }
 
     /// Evaluates the configured lid-close power action for the current power source (`N01`, `V2-P1-02`).
@@ -557,45 +680,59 @@ impl LiveUccdBackend {
         {
             return;
         }
-        let saved_kbd = self.lock_mutex(&self.lid_saved_keyboard_states).take();
-        if let Some(states) = saved_kbd {
+        {
             let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
-            if !ctrl.is_available() {
-                let _ = ctrl.init();
-            }
-            if ctrl.is_available() {
-                if let Err(err) = ctrl.apply_states(&states) {
-                    tracing::warn!("Failed to restore keyboard backlight after lid open: {err}");
-                } else {
-                    tracing::info!(
-                        zones = states.len(),
-                        "Restored keyboard backlight from RAM after lid open"
-                    );
+            if !self.is_lid_closed() {
+                let saved_kbd = self.lock_mutex(&self.lid_saved_keyboard_states).clone();
+                if let Some(states) = saved_kbd {
+                    if !ctrl.is_available() {
+                        let _ = ctrl.init();
+                    }
+                    if ctrl.is_available() {
+                        self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
+                        let apply_res = ctrl.apply_states(&states);
+                        if let Err(err) = apply_res {
+                            tracing::warn!(
+                                "Failed to restore keyboard backlight after lid open: {err}"
+                            );
+                        } else {
+                            *self.lock_mutex(&self.lid_saved_keyboard_states) = None;
+                            tracing::info!(
+                                zones = states.len(),
+                                "Restored keyboard backlight from RAM after lid open"
+                            );
+                        }
+                        self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
+                    }
                 }
             }
         }
-        let saved_wc = self.lock_mutex(&self.lid_saved_wc_rgb).take();
-        if let Some(saved_wc_rgb) = saved_wc {
+        {
             let mut cooler = self.lock_mutex(&self.cooler_controller);
-            match saved_wc_rgb {
-                RgbTarget::Color {
-                    red,
-                    green,
-                    blue,
-                    state,
-                } => {
-                    // Always restore `desired_rgb` even if BLE is currently disconnected so
-                    // `CoolerController::on_connected()` replays the saved color on reconnect (`TA-06`).
-                    let _ = cooler.set_rgb(red, green, blue, state);
+            if !self.is_lid_closed() {
+                let saved_wc = self.lock_mutex(&self.lid_saved_wc_rgb).take();
+                if let Some(saved_wc_rgb) = saved_wc {
+                    match saved_wc_rgb {
+                        RgbTarget::Color {
+                            red,
+                            green,
+                            blue,
+                            state,
+                        } => {
+                            // Always restore `desired_rgb` even if BLE is currently disconnected so
+                            // `CoolerController::on_connected()` replays the saved color on reconnect (`TA-06`).
+                            let _ = cooler.set_rgb(red, green, blue, state);
+                        }
+                        RgbTarget::Unset => {
+                            // `TurnOffLed` was already sent over BLE on lid close, so merely clearing
+                            // `desired_rgb` to `Unset` would leave the hardware LED dark. Enqueue an
+                            // explicit default static white RGB command so the BLE loop wakes and
+                            // restores illumination immediately.
+                            let _ = cooler.set_rgb(255, 255, 255, ucc_hardware::RgbState::Static);
+                        }
+                        RgbTarget::Off => {}
+                    }
                 }
-                RgbTarget::Unset => {
-                    // `TurnOffLed` was already sent over BLE on lid close, so merely clearing
-                    // `desired_rgb` to `Unset` would leave the hardware LED dark. Enqueue an
-                    // explicit default static white RGB command so the BLE loop wakes and
-                    // restores illumination immediately.
-                    let _ = cooler.set_rgb(255, 255, 255, ucc_hardware::RgbState::Static);
-                }
-                RgbTarget::Off => {}
             }
         }
     }
@@ -636,10 +773,16 @@ impl LiveUccdBackend {
             );
             return false;
         }
-        let prev_kb = self.snapshot_keyboard_rollback();
-        let blanked_under_lid = self.is_lid_closed() && self.effective_lid_lighting_policy().0;
-        let my_seq = self.kb_write_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        {
+        enum KbSettingsOutcome {
+            Committed(String),
+            Superseded,
+        }
+
+        let passive_mode = self.is_vendor_unsupported();
+        let (prev_kb, blanked_under_lid, write_res, my_seq) = if passive_mode {
+            (None, false, Ok(()), None)
+        } else {
+            let (blank_kbd_on_lid_close, _) = self.effective_lid_lighting_policy();
             let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
             if !ctrl.is_available() {
                 if let Err(err) = ctrl.init() {
@@ -648,70 +791,105 @@ impl LiveUccdBackend {
                     );
                 }
             }
+            let prev_kb = if ucc_config::is_read_only_preview() {
+                None
+            } else {
+                ctrl.snapshot_hardware_state().map(|hw| {
+                    let lid_saved = self.lock_mutex(&self.lid_saved_keyboard_states).clone();
+                    (hw, lid_saved)
+                })
+            };
+            let blanked_under_lid = self.is_lid_closed() && blank_kbd_on_lid_close;
+            self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
             let write_res = if blanked_under_lid {
                 let dark = Self::blanked_keyboard_states(&states);
                 ctrl.apply_states(&dark)
             } else {
                 ctrl.apply_states(&states)
             };
-            drop(ctrl);
-            if let Err(err) = write_res {
-                tracing::warn!(
-                    "set_keyboard_backlight_states_json rejected: ctrl.apply_states failed: {err}"
-                );
-                if let Some(ref snap) = prev_kb {
-                    if self.kb_write_seq.load(Ordering::SeqCst) == my_seq {
-                        let _ = self.restore_keyboard_rollback(snap, None);
-                    }
+            if write_res.is_ok() {
+                if blanked_under_lid {
+                    *self.lock_mutex(&self.lid_saved_keyboard_states) = Some(states.clone());
+                } else {
+                    *self.lock_mutex(&self.lid_saved_keyboard_states) = None;
                 }
-                return false;
             }
-        }
-        if blanked_under_lid {
-            *self.lock_mutex(&self.lid_saved_keyboard_states) = Some(states.clone());
-        } else {
-            *self.lock_mutex(&self.lid_saved_keyboard_states) = None;
-        }
-
-        let is_temp = self.read_rw(&self.temp_profile_name).is_some();
-        let active_id = self.read_rw(&self.active_profile).id.clone();
-        if self
-            .update_settings(|s| {
-                s.keyboard_backlight_states = Some(states.clone());
-                if !is_temp {
-                    if let Some(ref pid) = kb_profile_id {
-                        if let Some(prof) = s.profiles.get_mut(&active_id) {
-                            prof.selected_keyboard_profile = Some(pid.clone());
-                            prof.keyboard.keyboard_profile_id = pid.clone();
-                        }
-                    }
-                }
-                Some(())
-            })
-            .is_none()
-        {
+            let my_seq = self.kb_write_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            (prev_kb, blanked_under_lid, write_res, Some(my_seq))
+        };
+        if let Err(err) = write_res {
             tracing::warn!(
-                "set_keyboard_backlight_states_json rejected: update_settings returned None"
+                "set_keyboard_backlight_states_json rejected: ctrl.apply_states failed: {err}"
             );
-            if let Some(ref snap) = prev_kb {
-                if self.kb_write_seq.load(Ordering::SeqCst) == my_seq {
-                    let _ = self.restore_keyboard_rollback(snap, None);
-                }
+            if let (Some(snap), Some(seq)) = (prev_kb, my_seq) {
+                let _ = self.restore_keyboard_rollback_if_seq(snap, seq);
             }
             return false;
         }
 
-        if !blanked_under_lid {
+        let is_superseded =
+            || my_seq.is_some_and(|seq| self.kb_write_seq.load(Ordering::SeqCst) != seq);
+
+        let active_id = match self.update_settings(|s| {
+            if is_superseded() {
+                return Some(KbSettingsOutcome::Superseded);
+            }
+            s.keyboard_backlight_states = Some(states.clone());
+            let is_temp = self.read_rw(&self.temp_profile_name).is_some();
+            let active_id = self.read_rw(&self.active_profile).id.clone();
+            if !is_temp {
+                if let Some(prof) = s.profiles.get_mut(&active_id) {
+                    if let Some(ref pid) = kb_profile_id {
+                        prof.selected_keyboard_profile = Some(pid.clone());
+                        prof.keyboard.keyboard_profile_id = pid.clone();
+                    } else {
+                        prof.selected_keyboard_profile = None;
+                        prof.keyboard.keyboard_profile_id.clear();
+                    }
+                }
+            }
+            Some(KbSettingsOutcome::Committed(active_id))
+        }) {
+            Some(KbSettingsOutcome::Committed(active_id)) => active_id,
+            Some(KbSettingsOutcome::Superseded) => return true,
+            None => {
+                tracing::warn!(
+                    "set_keyboard_backlight_states_json rejected: update_settings returned None"
+                );
+                if let (Some(snap), Some(seq)) = (prev_kb, my_seq) {
+                    let _ = self.restore_keyboard_rollback_if_seq(snap, seq);
+                }
+                return false;
+            }
+        };
+
+        if !passive_mode && !blanked_under_lid && !is_superseded() {
             self.lock_mutex(&self.lightbar_ctrl).keyboard_changed();
         }
 
-        if let Some(ref pid) = kb_profile_id {
-            let updated = {
-                let mut active = self.write_rw(&self.active_profile);
-                active.selected_keyboard_profile = Some(pid.clone());
-                active.keyboard.keyboard_profile_id = pid.clone();
-                active.clone()
-            };
+        let updated = {
+            let mut active = self.write_rw(&self.active_profile);
+            if is_superseded() {
+                None
+            } else if active.id == active_id {
+                if let Some(ref pid) = kb_profile_id {
+                    active.selected_keyboard_profile = Some(pid.clone());
+                    active.keyboard.keyboard_profile_id = pid.clone();
+                    Some(active.clone())
+                } else if active.selected_keyboard_profile.is_some()
+                    || !active.keyboard.keyboard_profile_id.is_empty()
+                {
+                    active.selected_keyboard_profile = None;
+                    active.keyboard.keyboard_profile_id.clear();
+                    Some(active.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(updated) = updated {
             self.emit_profile_changed(&updated);
         }
         true
@@ -793,6 +971,13 @@ impl LiveUccdBackend {
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
+        if json_str.len() > 1024 * 1024 {
+            tracing::warn!(
+                len = json_str.len(),
+                "set_lightbar_settings_json rejected: payload exceeds 1 MiB"
+            );
+            return false;
+        }
         let Ok(val) = serde_json::from_str::<Value>(json_str) else {
             return false;
         };
@@ -828,7 +1013,7 @@ impl LiveUccdBackend {
             })
             .is_none()
         {
-            if !self.shutdown_wait_expired.load(Ordering::SeqCst) {
+            if !self.write_aborted_by_shutdown() {
                 let persisted_json = self.read_rw(&self.settings).lightbar.clone();
                 let mut lb = self.lock_mutex(&self.lightbar_ctrl);
                 let rollback_json = persisted_json.unwrap_or_else(|| prev_cfg.to_json());
@@ -920,6 +1105,13 @@ impl LiveUccdBackend {
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
+        if json_str.len() > 1024 * 1024 {
+            tracing::warn!(
+                len = json_str.len(),
+                "set_power_device_settings_json rejected: payload exceeds 1 MiB"
+            );
+            return false;
+        }
         let Ok(val) = serde_json::from_str::<Value>(json_str) else {
             return false;
         };

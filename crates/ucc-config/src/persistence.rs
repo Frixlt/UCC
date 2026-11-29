@@ -104,12 +104,13 @@ mod unix_io {
     use nix::errno::Errno;
     use nix::fcntl::{openat, renameat, AtFlags, OFlag};
     use nix::sys::stat::{fchmod, fstatat, Mode, SFlag};
-    use nix::unistd::{close, faccessat, fsync, read, unlinkat, AccessFlags, UnlinkatFlags};
+    use nix::unistd::{
+        close, faccessat, fsync, linkat, read, unlinkat, AccessFlags, UnlinkatFlags,
+    };
     use std::ffi::{OsStr, OsString};
     use std::fs;
     use std::io::Write;
     use std::os::fd::{AsRawFd, RawFd};
-    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 
     /// RAII wrapper for a raw file descriptor closed on drop.
@@ -284,8 +285,19 @@ mod unix_io {
             )));
         }
 
-        let mut buf = Vec::new();
-        let mut chunk = [0_u8; 8192];
+        if st.st_size > MAX_CONFIG_FILE_BYTES as i64 {
+            return Err(ConfigError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "Configuration file {} exceeds maximum allowed size of {} bytes",
+                    display_path.display(),
+                    MAX_CONFIG_FILE_BYTES
+                ),
+            )));
+        }
+
+        let mut buf = Vec::with_capacity((st.st_size.max(0) as usize).min(MAX_CONFIG_FILE_BYTES));
+        let mut chunk = [0_u8; 32 * 1024];
         loop {
             match read(raw_fd.0, &mut chunk) {
                 Ok(0) => break,
@@ -310,16 +322,15 @@ mod unix_io {
     }
 
     /// Creates a uniquely-named temporary file in `dir_fd` via `openat`, writes `content`,
-    /// applies FD-based permissions (`fchmod`), syncs it, and atomically renames it over `dest_name`
-    /// via `renameat`.
-    pub(crate) fn write_temp_and_rename_in_dir(
+    /// applies FD-based permissions (`fchmod`) once, syncs it directly via `fsync`, and returns
+    /// an RAII guard for subsequent `renameat` (and optional `linkat`).
+    pub(crate) fn write_temp_in_dir(
         dir_fd: RawFd,
         temp_name: OsString,
-        dest_name: &OsStr,
         content: &[u8],
         mode: u32,
         context_dir: &Path,
-    ) -> Result<(), ConfigError> {
+    ) -> Result<TempFileGuard, ConfigError> {
         if content.len() > MAX_CONFIG_FILE_BYTES {
             return Err(ConfigError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -348,24 +359,50 @@ mod unix_io {
             )
         })?;
         let raw_fd = RawFdGuard(raw_fd);
-        let mut guard = TempFileGuard::new(dir_fd, temp_name);
+        let guard = TempFileGuard::new(dir_fd, temp_name);
 
         // Open a File handle referencing the exact opened inode via /proc/self/fd
-        // so we can use std::io::Write + flush + sync_all without any unsafe code.
+        // (required under `#![forbid(unsafe_code)]` since nix 0.29 `openat` returns
+        // `RawFd` while `nix::unistd::write` requires `AsFd`), then apply a single
+        // FD-based `fchmod` and `fsync` directly on `raw_fd.0`.
         {
             let mut temp_file = fs::OpenOptions::new()
                 .write(true)
                 .open(format!("/proc/self/fd/{}", raw_fd.0))?;
             temp_file.write_all(content)?;
-            temp_file.flush()?;
-            // Apply final clamped FD-based permissions (fchmod) before sync and rename.
-            temp_file.set_permissions(fs::Permissions::from_mode(mode))?;
             fchmod(raw_fd.0, Mode::from_bits_truncate(mode))
                 .map_err(|e| ConfigError::Io(std::io::Error::from(e)))?;
-            temp_file.sync_all()?;
+            fsync(raw_fd.0).map_err(|e| ConfigError::Io(std::io::Error::from(e)))?;
         }
         drop(raw_fd);
 
+        Ok(guard)
+    }
+
+    /// Creates a directory-anchored hard link to an existing temp file without following symlinks.
+    pub(crate) fn link_temp_in_dir(
+        dir_fd: RawFd,
+        src_name: &OsStr,
+        dst_name: OsString,
+    ) -> Result<TempFileGuard, Errno> {
+        linkat(
+            Some(dir_fd),
+            src_name,
+            Some(dir_fd),
+            dst_name.as_os_str(),
+            AtFlags::empty(),
+        )?;
+        Ok(TempFileGuard::new(dir_fd, dst_name))
+    }
+
+    /// Atomically renames a guarded temporary file over `dest_name` inside `dir_fd`
+    /// and disarms the cleanup guard on success.
+    pub(crate) fn rename_temp_in_dir(
+        dir_fd: RawFd,
+        guard: &mut TempFileGuard,
+        dest_name: &OsStr,
+        context_dir: &Path,
+    ) -> Result<(), ConfigError> {
         renameat(Some(dir_fd), guard.name(), Some(dir_fd), dest_name).map_err(|err| {
             map_errno(
                 err,
@@ -374,6 +411,21 @@ mod unix_io {
         })?;
         guard.disarm();
         Ok(())
+    }
+
+    /// Creates a uniquely-named temporary file in `dir_fd` via `openat`, writes `content`,
+    /// applies FD-based permissions (`fchmod`), syncs it, and atomically renames it over `dest_name`
+    /// via `renameat`.
+    pub(crate) fn write_temp_and_rename_in_dir(
+        dir_fd: RawFd,
+        temp_name: OsString,
+        dest_name: &OsStr,
+        content: &[u8],
+        mode: u32,
+        context_dir: &Path,
+    ) -> Result<(), ConfigError> {
+        let mut guard = write_temp_in_dir(dir_fd, temp_name, content, mode, context_dir)?;
+        rename_temp_in_dir(dir_fd, &mut guard, dest_name, context_dir)
     }
 
     pub(crate) fn sync_dir_logged(dir: &Dir, parent: &Path) {
@@ -522,11 +574,23 @@ pub fn write_atomic(target_path: impl AsRef<Path>, content: &[u8]) -> Result<(),
 
         // 4. Rotate backup of existing target file (both canonical .bak and legacy .backup)
         if existing_mode.is_some() {
-            if let Some(target_bytes) =
-                unix_io::read_bounded_in_dir(dir_fd, file_name, target_path)?
+            let existing_bytes = match unix_io::read_bounded_in_dir(dir_fd, file_name, target_path)
             {
-                let target_content = String::from_utf8_lossy(&target_bytes);
-                let target_is_valid = crate::manager::is_valid_settings_content(&target_content);
+                Ok(bytes) => bytes,
+                Err(ConfigError::Io(err)) if err.kind() == std::io::ErrorKind::InvalidData => {
+                    tracing::warn!(
+                        path = %target_path.display(),
+                        error = %err,
+                        "Existing target exceeds maximum config size; skipping backup rotation"
+                    );
+                    None
+                }
+                Err(err) => return Err(err),
+            };
+            if let Some(target_bytes) = existing_bytes {
+                let target_is_valid = std::str::from_utf8(&target_bytes)
+                    .map(crate::manager::is_valid_settings_content)
+                    .unwrap_or(false);
 
                 let bak_name = append_os_suffix(file_name, ".bak");
                 let backup_name = append_os_suffix(file_name, ".backup");
@@ -547,13 +611,62 @@ pub fn write_atomic(target_path: impl AsRef<Path>, content: &[u8]) -> Result<(),
                 };
 
                 if target_is_valid {
-                    rotate_backup(&bak_name)?;
-                    if let Err(err) = rotate_backup(&backup_name) {
-                        tracing::warn!(
-                            path = %append_suffix(target_path, ".backup").display(),
-                            error = %err,
-                            "Failed to rotate legacy .backup copy"
-                        );
+                    let (b_pid, b_seq, b_nanos) = next_temp_id();
+                    let mut bak_tmp = OsString::from(".");
+                    bak_tmp.push(&bak_name);
+                    bak_tmp.push(format!(".bak.tmp.{b_pid}.{b_seq}.{b_nanos}"));
+
+                    let mut bak_guard = unix_io::write_temp_in_dir(
+                        dir_fd,
+                        bak_tmp,
+                        &target_bytes,
+                        target_mode,
+                        parent,
+                    )?;
+
+                    let (b2_pid, b2_seq, b2_nanos) = next_temp_id();
+                    let mut backup_tmp = OsString::from(".");
+                    backup_tmp.push(&backup_name);
+                    backup_tmp.push(format!(".bak.tmp.{b2_pid}.{b2_seq}.{b2_nanos}"));
+
+                    match unix_io::link_temp_in_dir(dir_fd, bak_guard.name(), backup_tmp) {
+                        Ok(mut backup_guard) => {
+                            unix_io::rename_temp_in_dir(dir_fd, &mut bak_guard, &bak_name, parent)?;
+                            if let Err(err) = unix_io::rename_temp_in_dir(
+                                dir_fd,
+                                &mut backup_guard,
+                                &backup_name,
+                                parent,
+                            ) {
+                                tracing::warn!(
+                                    path = %append_suffix(target_path, ".backup").display(),
+                                    error = %err,
+                                    "Failed to rotate legacy .backup copy"
+                                );
+                            }
+                        }
+                        Err(
+                            nix::errno::Errno::EXDEV
+                            | nix::errno::Errno::EPERM
+                            | nix::errno::Errno::EOPNOTSUPP,
+                        ) => {
+                            unix_io::rename_temp_in_dir(dir_fd, &mut bak_guard, &bak_name, parent)?;
+                            if let Err(err) = rotate_backup(&backup_name) {
+                                tracing::warn!(
+                                    path = %append_suffix(target_path, ".backup").display(),
+                                    error = %err,
+                                    "Failed to rotate legacy .backup copy"
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            unix_io::rename_temp_in_dir(dir_fd, &mut bak_guard, &bak_name, parent)?;
+                            tracing::warn!(
+                                path = %append_suffix(target_path, ".backup").display(),
+                                error = %std::io::Error::from(err),
+                                "Failed to rotate legacy .backup copy"
+                            );
+                        }
                     }
                 } else {
                     // Target is corrupted or domain-invalid: do NOT overwrite valid existing backups!
@@ -676,8 +789,9 @@ pub fn write_atomic(target_path: impl AsRef<Path>, content: &[u8]) -> Result<(),
                     .read_to_end(&mut target_bytes);
             }
             if target_bytes.len() <= MAX_CONFIG_FILE_BYTES {
-                let target_content = String::from_utf8_lossy(&target_bytes);
-                let target_is_valid = crate::manager::is_valid_settings_content(&target_content);
+                let target_is_valid = std::str::from_utf8(&target_bytes)
+                    .map(crate::manager::is_valid_settings_content)
+                    .unwrap_or(false);
                 let bak_path = append_suffix(target_path, ".bak");
                 let backup_path = append_suffix(target_path, ".backup");
                 if target_is_valid {
@@ -691,10 +805,26 @@ pub fn write_atomic(target_path: impl AsRef<Path>, content: &[u8]) -> Result<(),
                     }
                 } else {
                     let has_valid_backup = [&bak_path, &backup_path].iter().any(|p| {
-                        p.exists()
-                            && fs::read_to_string(p)
-                                .map(|s| crate::manager::is_valid_settings_content(&s))
-                                .unwrap_or(false)
+                        let Ok(meta) = fs::metadata(p) else {
+                            return false;
+                        };
+                        if meta.len() > MAX_CONFIG_FILE_BYTES as u64 {
+                            return false;
+                        }
+                        let Ok(f) = fs::File::open(p) else {
+                            return false;
+                        };
+                        let mut buf = Vec::new();
+                        if f.take((MAX_CONFIG_FILE_BYTES + 1) as u64)
+                            .read_to_end(&mut buf)
+                            .is_err()
+                            || buf.len() > MAX_CONFIG_FILE_BYTES
+                        {
+                            return false;
+                        }
+                        std::str::from_utf8(&buf)
+                            .map(crate::manager::is_valid_settings_content)
+                            .unwrap_or(false)
                     });
                     if !has_valid_backup {
                         let _ = rotate_backup(&target_bytes, &bak_path);
@@ -749,6 +879,16 @@ pub(crate) fn write_atomic_restore(
         // Reject symlink targets via fstatat(..., AT_SYMLINK_NOFOLLOW)
         let existing_mode = unix_io::stat_regular_in_dir(dir_fd, file_name, target_path)?;
         let is_root = is_root_euid();
+        if !is_root {
+            if let Some(m) = existing_mode {
+                if (m & 0o222) == 0 {
+                    return Err(ConfigError::PermissionDenied(format!(
+                        "Target file {} is read-only",
+                        target_path.display()
+                    )));
+                }
+            }
+        }
         let mode = unix_io::target_mode_from_stat(existing_mode.or(fallback_mode), is_root);
 
         let (pid, seq, nanos) = next_temp_id();
@@ -769,6 +909,12 @@ pub(crate) fn write_atomic_restore(
             if meta.file_type().is_symlink() {
                 return Err(ConfigError::PermissionDenied(format!(
                     "Refusing to restore backup over symlink target {}",
+                    target_path.display()
+                )));
+            }
+            if meta.permissions().readonly() {
+                return Err(ConfigError::PermissionDenied(format!(
+                    "Target file {} is read-only",
                     target_path.display()
                 )));
             }
@@ -840,6 +986,9 @@ fn is_pid_alive(pid: u32) -> bool {
 /// Skips symlinks, non-regular entries, and temporary files belonging to live PIDs.
 /// Returns the number of removed temporary files.
 pub fn cleanup_temp_files(dir: impl AsRef<Path>) -> Result<usize, std::io::Error> {
+    if is_read_only_preview() {
+        return Ok(0);
+    }
     let dir = dir.as_ref();
     let dir_meta = match fs::symlink_metadata(dir) {
         Ok(m) => m,
@@ -993,5 +1142,77 @@ mod tests {
         // Clean up env
         std::env::remove_var(ENV_READ_ONLY_PREVIEW);
         assert!(!is_read_only_preview());
+    }
+
+    #[test]
+    fn test_cleanup_temp_files_noop_in_preview_mode() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stale = dir.path().join(".settings.json.tmp.999999.0.1");
+        fs::write(&stale, b"stale").expect("write stale");
+
+        std::env::set_var(ENV_READ_ONLY_PREVIEW, "1");
+        let removed = cleanup_temp_files(dir.path()).expect("cleanup in preview mode");
+        std::env::remove_var(ENV_READ_ONLY_PREVIEW);
+
+        assert_eq!(removed, 0);
+        assert!(
+            stale.exists(),
+            "Stale temp file must remain in preview mode"
+        );
+    }
+
+    #[test]
+    fn test_non_utf8_target_does_not_overwrite_healthy_backup() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        std::env::remove_var(ENV_READ_ONLY_PREVIEW);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("settings.json");
+        let bak = dir.path().join("settings.json.bak");
+        let healthy = crate::settings::create_default_settings()
+            .to_json_pretty()
+            .expect("serialize");
+
+        fs::write(&bak, &healthy).expect("write healthy bak");
+        // Valid JSON wrapper with invalid UTF-8 bytes inside a string value
+        let mut corrupt = b"{\"keyboardLayout\":\"".to_vec();
+        corrupt.extend_from_slice(&[0xff, 0xfe]);
+        corrupt.extend_from_slice(b"\"}");
+        fs::write(&target, &corrupt).expect("write non-utf8 target");
+
+        write_atomic(&target, healthy.as_bytes()).expect("write_atomic");
+        assert_eq!(
+            fs::read_to_string(&bak).expect("read bak"),
+            healthy,
+            "Healthy backup must not be overwritten by non-UTF-8 target"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_write_atomic_restore_rejects_readonly_target_for_non_root() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = TEST_MUTEX.lock().unwrap();
+        std::env::remove_var(ENV_READ_ONLY_PREVIEW);
+
+        if is_root_euid() {
+            return;
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("settings.json");
+        let file = fs::File::create(&target).expect("create target");
+        file.set_permissions(fs::Permissions::from_mode(0o444))
+            .expect("chmod 0444");
+
+        let res = write_atomic_restore(&target, b"{\"restored\":true}", Some(0o600));
+        assert!(
+            matches!(res, Err(ConfigError::PermissionDenied(_))),
+            "Expected PermissionDenied for read-only target, got {res:?}"
+        );
+
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
     }
 }
