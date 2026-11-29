@@ -185,7 +185,7 @@ fn t_cfg_05_get_profile_does_not_shadow_deleted_custom_profile_via_substring() {
 #[test]
 fn t_cfg_06_cleanup_temp_files_removes_restore_temp_orphans() {
     let dir = unique_temp_dir("cleanup_restore");
-    let orphan = dir.join(".settings.json.tmp_restore.1234.5678");
+    let orphan = dir.join(".settings.json.tmp_restore.999999901.5678");
     fs::write(&orphan, "stale").unwrap();
 
     let _ = cleanup_temp_files(&dir);

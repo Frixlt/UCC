@@ -404,8 +404,8 @@ fn write_atomic_sequential_and_backup_rotation_cross_platform() {
     assert_eq!(reloaded.charging_profile.as_deref(), Some("stationary"));
 
     // 5. Orphaned temp files in Unicode/space directory are cleaned up without touching config/backups
-    let orphan_tmp = nested.join(".настройки settings.json.tmp.1234.999999");
-    let orphan_restore = nested.join(".настройки settings.json.tmp_restore.5678.999999");
+    let orphan_tmp = nested.join(".настройки settings.json.tmp.999999901.999999");
+    let orphan_restore = nested.join(".настройки settings.json.tmp_restore.999999902.999999");
     fs::write(&orphan_tmp, b"stale tmp").expect("write orphan tmp");
     fs::write(&orphan_restore, b"stale restore").expect("write orphan restore");
 

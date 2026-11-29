@@ -542,8 +542,9 @@ void MonitorTab::setupUI()
       return;
     setFetchIntervalMs( m_fetchIntervalCombo->itemData( idx ).toInt(), true );
   } );
-  legendLayout->addWidget( delayLabel, row, 0 );
-  legendLayout->addWidget( m_fetchIntervalCombo, row, 1 );
+  legendLayout->addWidget( delayLabel, row, 0, 1, 2 );
+  ++row;
+  legendLayout->addWidget( m_fetchIntervalCombo, row, 0, 1, 2 );
 
   ++row;
   // Pause indicator (hidden by default, shown when spacebar pauses updates)

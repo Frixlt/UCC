@@ -394,9 +394,9 @@ fn test_cleanup_stale_temp_files() {
     let temp_dir = create_unique_temp_dir("temp_cleanup");
 
     // Create several orphan temporary files left from crashes
-    let stale_tmp1 = temp_dir.join(".settings.json.tmp.1234.169999999");
-    let stale_tmp2 = temp_dir.join(".settings.json.tmp.5678.170000000");
-    let stale_tmp3 = temp_dir.join(".custom.json.tmp.9999.170000001");
+    let stale_tmp1 = temp_dir.join(".settings.json.tmp.999999901.169999999");
+    let stale_tmp2 = temp_dir.join(".settings.json.tmp.999999902.170000000");
+    let stale_tmp3 = temp_dir.join(".custom.json.tmp.999999903.170000001");
     let legit_file = temp_dir.join("settings.json");
     let legit_bak = temp_dir.join("settings.json.bak");
 
