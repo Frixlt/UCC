@@ -458,6 +458,8 @@ void PowerDevicesTab::filter() {
   const auto query=m_search->text();
   const bool showAdvanced=m_showAdvancedPcie && m_showAdvancedPcie->isChecked();
   const int rowCount=static_cast<int>(m_rowMeta.size());
+  const bool wasEnabled=m_devices->updatesEnabled();
+  if(wasEnabled) m_devices->setUpdatesEnabled(false);
   for(int row=0;row<rowCount;++row) {
     const auto &meta=m_rowMeta[row];
     const bool matchesQuery=query.isEmpty() || meta.searchKey.contains(query,Qt::CaseInsensitive);
@@ -465,6 +467,7 @@ void PowerDevicesTab::filter() {
     if(m_devices->isRowHidden(row)!=hide)
       m_devices->setRowHidden(row,hide);
   }
+  if(wasEnabled) m_devices->setUpdatesEnabled(true);
 }
 
 void PowerDevicesTab::showStatus(const QString &json) {

@@ -53,6 +53,7 @@ public:
   QString activeProfileName() const;
   QString activeKeyboardProfileId() const { return m_activeKeyboardProfileId; }
   QString activeFanProfileId() const { return m_activeFanProfileId; }
+  std::optional< bool > activeAutoControlWC() const { return m_activeAutoControlWC; }
   int activeProfileIndex() const { return m_activeProfileIndex; }
   bool isConnected() const { return m_connected; }
   UccdClient* getClient() const { return m_client; }
@@ -138,6 +139,7 @@ private:
   QString m_activeProfileId;
   QString m_activeKeyboardProfileId;
   QString m_activeFanProfileId;
+  std::optional< bool > m_activeAutoControlWC;
   QString m_powerState;
   QString m_keyboardLayout;
   int m_activeProfileIndex = -1;

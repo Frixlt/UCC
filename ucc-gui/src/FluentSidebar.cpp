@@ -65,12 +65,15 @@ bool FluentSidebar::event(QEvent *event) {
   return handled;
 }
 void FluentSidebar::scheduleBackdropBlur() {
+#if defined(UCC_HAS_X11_BLUR) && QT_CONFIG(xcb)
+  if (QGuiApplication::platformName() != QLatin1String("xcb")) return;
   if (m_blurPending) return;
   m_blurPending = true;
   QTimer::singleShot(0,this,[this]{
     m_blurPending = false;
     requestBackdropBlur();
   });
+#endif
 }
 void FluentSidebar::requestBackdropBlur() {
 #if defined(UCC_HAS_X11_BLUR) && QT_CONFIG(xcb)
