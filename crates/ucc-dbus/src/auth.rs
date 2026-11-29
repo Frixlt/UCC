@@ -778,30 +778,62 @@ impl PolkitAuthorizer {
             },
         };
 
+        struct PolkitCancelGuard {
+            authority: PolicyKitAuthorityProxy<'static>,
+            cancel_id: String,
+            active: bool,
+        }
+
+        impl Drop for PolkitCancelGuard {
+            fn drop(&mut self) {
+                if !self.active {
+                    return;
+                }
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let authority = self.authority.clone();
+                    let cancel_id = std::mem::take(&mut self.cancel_id);
+                    handle.spawn(async move {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            authority.cancel_check_authorization(&cancel_id),
+                        )
+                        .await;
+                    });
+                }
+            }
+        }
+
         // Check primary action
-        let primary_cancel_id = next_cancellation_id();
-        match tokio::time::timeout(
+        let mut primary_guard = PolkitCancelGuard {
+            authority: authority.clone(),
+            cancel_id: next_cancellation_id(),
+            active: true,
+        };
+        let primary_res = tokio::time::timeout(
             timeout,
             authority.check_authorization(
                 &subject,
                 action.action_id(),
                 &details,
                 flags,
-                &primary_cancel_id,
+                &primary_guard.cancel_id,
             ),
         )
-        .await
-        {
+        .await;
+        match primary_res {
             Ok(Ok((is_authorized, _, _))) => {
+                primary_guard.active = false;
                 return is_authorized;
             }
             Ok(Err(e)) if should_try_legacy_action(&e) => {
+                primary_guard.active = false;
                 tracing::debug!(
                     "Polkit primary check missing action '{}': {e}, trying legacy",
                     action.action_id()
                 );
             }
             Ok(Err(e)) => {
+                primary_guard.active = false;
                 if !matches!(e, zbus::Error::MethodError(..)) {
                     invalidate_polkit_proxy(conn);
                 }
@@ -812,6 +844,7 @@ impl PolkitAuthorizer {
                 return false;
             }
             Err(_) => {
+                primary_guard.active = false;
                 invalidate_polkit_proxy(conn);
                 tracing::warn!(
                     "Polkit primary check timed out for '{}'",
@@ -819,7 +852,7 @@ impl PolkitAuthorizer {
                 );
                 let _ = tokio::time::timeout(
                     Duration::from_secs(2),
-                    authority.cancel_check_authorization(&primary_cancel_id),
+                    authority.cancel_check_authorization(&primary_guard.cancel_id),
                 )
                 .await;
                 return false;
@@ -827,21 +860,29 @@ impl PolkitAuthorizer {
         }
 
         // Fallback to legacy action ID (`de.uniwill.uccd.*`) only when primary action is unregistered
-        let fallback_cancel_id = next_cancellation_id();
-        match tokio::time::timeout(
+        let mut fallback_guard = PolkitCancelGuard {
+            authority: authority.clone(),
+            cancel_id: next_cancellation_id(),
+            active: true,
+        };
+        let fallback_res = tokio::time::timeout(
             timeout,
             authority.check_authorization(
                 &subject,
                 action.legacy_action_id(),
                 &details,
                 flags,
-                &fallback_cancel_id,
+                &fallback_guard.cancel_id,
             ),
         )
-        .await
-        {
-            Ok(Ok((is_authorized, _, _))) => is_authorized,
+        .await;
+        match fallback_res {
+            Ok(Ok((is_authorized, _, _))) => {
+                fallback_guard.active = false;
+                is_authorized
+            }
             Ok(Err(e)) => {
+                fallback_guard.active = false;
                 if !matches!(e, zbus::Error::MethodError(..)) {
                     invalidate_polkit_proxy(conn);
                 }
@@ -852,6 +893,7 @@ impl PolkitAuthorizer {
                 false
             }
             Err(_) => {
+                fallback_guard.active = false;
                 invalidate_polkit_proxy(conn);
                 tracing::warn!(
                     "Polkit fallback check timed out for '{}'",
@@ -859,7 +901,7 @@ impl PolkitAuthorizer {
                 );
                 let _ = tokio::time::timeout(
                     Duration::from_secs(2),
-                    authority.cancel_check_authorization(&fallback_cancel_id),
+                    authority.cancel_check_authorization(&fallback_guard.cancel_id),
                 )
                 .await;
                 false

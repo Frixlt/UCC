@@ -745,7 +745,6 @@ mod win32 {
             lp_number_of_bytes_written: *mut u32,
             lp_overlapped: *mut c_void,
         ) -> i32;
-        fn FlushFileBuffers(h_file: *mut c_void) -> i32;
         fn CloseHandle(h_object: *mut c_void) -> i32;
         fn CreateFileW(
             lp_file_name: *const u16,
@@ -1110,8 +1109,9 @@ mod win32 {
             }
             offset += written as usize;
         }
-        // SAFETY: `handle` is an active pipe handle.
-        let _ = unsafe { FlushFileBuffers(handle) };
+        // Do not call `FlushFileBuffers`: on Windows Named Pipes it blocks indefinitely
+        // if a stalled peer stops reading, whereas `WriteFile` already enqueues bytes in
+        // the kernel pipe buffer (`U4-01`).
         Ok(())
     }
 

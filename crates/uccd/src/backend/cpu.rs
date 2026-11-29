@@ -55,17 +55,34 @@ impl LiveUccdBackend {
         Self::discover_all_cpu_dirs_for(self.sysfs.as_ref(), &self.sys_root)
     }
 
-    pub(super) fn discover_cpu_dirs(&self) -> Vec<PathBuf> {
+    /// Returns the first online CPU directory without scanning all cores in the common `cpu0` case.
+    pub(super) fn first_online_cpu_dir(&self) -> Option<PathBuf> {
+        let cpu0 = self.sys_root.join("sys/devices/system/cpu/cpu0");
+        let cpu0_present = self.sysfs.exists(&cpu0)
+            || self.sysfs.exists(&cpu0.join("cpufreq/scaling_governor"))
+            || self.sysfs.exists(&cpu0.join("cpufreq/cpuinfo_min_freq"))
+            || self.sysfs.exists(&cpu0.join("cpufreq/cpuinfo_max_freq"));
+        if cpu0_present {
+            let online = self
+                .sysfs
+                .read(&cpu0.join("online"))
+                .map(|v| v.trim() == "1")
+                .unwrap_or(true);
+            if online {
+                return Some(cpu0);
+            }
+        }
         self.discover_all_cpu_dirs()
             .into_iter()
-            .filter_map(|(_, entry)| {
-                let is_online = match self.sysfs.read(&entry.join("online")) {
-                    Ok(v) => v.trim() == "1",
-                    Err(_) => true,
-                };
-                is_online.then_some(entry)
+            .find(|(id, dir)| {
+                *id == 0
+                    || self
+                        .sysfs
+                        .read(&dir.join("online"))
+                        .map(|v| v.trim() == "1")
+                        .unwrap_or(true)
             })
-            .collect()
+            .map(|(_, dir)| dir)
     }
 
     /// Returns present CPU core count (`ISSUE-07`: reads `/sys/devices/system/cpu/present`, not merely online count).
@@ -500,7 +517,9 @@ impl LiveUccdBackend {
                                 .sysfs
                                 .write(&epp_path, &cpu.energy_performance_preference)
                             {
-                                if err.raw_os_error() == Some(nix::libc::EBUSY) {
+                                if err.raw_os_error() == Some(nix::libc::EBUSY)
+                                    || err.kind() == std::io::ErrorKind::ResourceBusy
+                                {
                                     if cpu.governor == "performance" {
                                         debug!(
                                             "EPP '{}' locked by performance governor on {}; skipping",

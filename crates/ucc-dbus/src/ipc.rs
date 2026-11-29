@@ -389,6 +389,9 @@ fn profile_value_requires_manage_hardware(val: &Value) -> bool {
 }
 
 pub fn profile_requires_manage_hardware(profile_json: &str) -> bool {
+    if profile_json.len() > MAX_IPC_FRAME_BYTES {
+        return true;
+    }
     let Ok(val) = serde_json::from_str::<Value>(profile_json) else {
         return true;
     };

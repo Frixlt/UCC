@@ -1368,8 +1368,12 @@ impl LiveUccdBackend {
         };
 
         let curves = if any_curve {
-            let active = self.read_rw(&self.active_profile).clone();
-            let fallback = self.fan_profile_from_ucc_profile(&active);
+            let fallback = if let Some(ref fp) = resolved_named {
+                fp.clone()
+            } else {
+                let active = self.read_rw(&self.active_profile).clone();
+                self.fan_profile_from_ucc_profile(&active)
+            };
             TemporaryFanCurves {
                 cpu: dto
                     .cpu
@@ -1960,7 +1964,17 @@ pub async fn run_water_cooler_ble_loop(
 
         let sleep_dur = if had_activity || active_session.is_some() {
             backoff_idx = 0;
-            Duration::from_millis(BLE_BACKOFF_MS[0])
+            let base = Duration::from_millis(BLE_BACKOFF_MS[0]);
+            if active_session.is_some() {
+                let cooler = backend.lock_mutex(&backend.cooler_controller);
+                if cooler.pending_len() > 0 {
+                    cooler.next_flush_delay_at(Instant::now()).min(base)
+                } else {
+                    base
+                }
+            } else {
+                base
+            }
         } else {
             let dur = Duration::from_millis(BLE_BACKOFF_MS[backoff_idx]);
             backoff_idx = (backoff_idx + 1).min(BLE_BACKOFF_MS.len() - 1);

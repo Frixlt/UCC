@@ -17,7 +17,6 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use ucc_config::UccSettings;
 use ucc_core::{KeyboardBacklightState, PolicyDecision, ProfileState, UccProfile};
-use ucc_dbus::UccdBackend;
 use ucc_hardware::{
     CoolerState, PlatformBackend, PlatformBackendKind, PlatformError, PowerDeviceController,
     RgbTarget, Sysfs,
@@ -492,8 +491,7 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn current_lid_source_policy(&self) -> LidSourcePolicy {
-        let pd_val = serde_json::from_str::<Value>(&self.get_power_device_settings_json())
-            .unwrap_or(Value::Null);
+        let pd_val = self.power_devices.settings();
         parse_lid_policy_from_json(&pd_val)
     }
 
@@ -667,9 +665,10 @@ impl LiveUccdBackend {
         if profile_override {
             return true;
         }
-        serde_json::from_str::<Value>(&self.get_power_device_settings_json())
-            .ok()
-            .and_then(|v| v.get("lid").and_then(|l| l.as_object()).cloned())
+        let pd_val = self.power_devices.settings();
+        pd_val
+            .get("lid")
+            .and_then(|l| l.as_object())
             .is_some_and(|lid| {
                 ["ac", "type_c", "bat"].iter().any(|k| {
                     lid.get(*k)

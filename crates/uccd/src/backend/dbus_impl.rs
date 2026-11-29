@@ -853,7 +853,7 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_cpu_frequency_limits_json(&self) -> String {
-        let Some(first) = self.discover_cpu_dirs().into_iter().next() else {
+        let Some(first) = self.first_online_cpu_dir() else {
             return "{}".to_string();
         };
         let cpufreq = first.join("cpufreq");
@@ -1634,7 +1634,7 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_available_governors(&self) -> String {
-        let Some(first) = self.discover_cpu_dirs().into_iter().next() else {
+        let Some(first) = self.first_online_cpu_dir() else {
             return "[]".to_string();
         };
         let tokens =
@@ -1643,7 +1643,7 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_available_epps(&self) -> String {
-        let Some(first) = self.discover_cpu_dirs().into_iter().next() else {
+        let Some(first) = self.first_online_cpu_dir() else {
             return "[]".to_string();
         };
         let tokens = self.read_whitespace_tokens(

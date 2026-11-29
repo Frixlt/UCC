@@ -1475,10 +1475,8 @@ async fn run_logind_monitor_loop(
 
     let mut sig_rx = Some(backend.subscribe_signals());
     let mut inhibitor_fd: Option<zbus::zvariant::OwnedFd> = None;
-    sync_lid_inhibitor(&login_proxy, &backend, &mut inhibitor_fd).await;
 
     let Ok(sleep_stream) = login_proxy.receive_signal("PrepareForSleep").await else {
-        drop(inhibitor_fd);
         return;
     };
     let mut sleep_inhibitor_fd = acquire_sleep_delay_inhibitor(&login_proxy).await;
@@ -1515,6 +1513,10 @@ async fn run_logind_monitor_loop(
             .map(Box::pin),
         Err(_) => None,
     };
+
+    if login_props_stream.is_some() || upower_props_stream.is_some() {
+        sync_lid_inhibitor(&login_proxy, &backend, &mut inhibitor_fd).await;
+    }
 
     loop {
         tokio::select! {
@@ -1555,7 +1557,11 @@ async fn run_logind_monitor_loop(
                         | DbusSignalEvent::ProfileChanged { .. },
                     )
                     | Err(broadcast::error::RecvError::Lagged(_)) => {
-                        sync_lid_inhibitor(&login_proxy, &backend, &mut inhibitor_fd).await;
+                        if login_props_stream.is_some() || upower_props_stream.is_some() {
+                            sync_lid_inhibitor(&login_proxy, &backend, &mut inhibitor_fd).await;
+                        } else {
+                            inhibitor_fd = None;
+                        }
                     }
                     Ok(DbusSignalEvent::LockSessionsRequested) => {
                         if let Err(err) = login_proxy.call::<_, _, ()>("LockSessions", &()).await {
@@ -1571,6 +1577,9 @@ async fn run_logind_monitor_loop(
             maybe_msg = next_signal_opt(login_props_stream.as_mut()) => {
                 let Some(msg) = maybe_msg else {
                     login_props_stream = None;
+                    if upower_props_stream.is_none() {
+                        inhibitor_fd = None;
+                    }
                     continue;
                 };
                 if let Some(closed) = extract_lid_closed_change(&msg, "org.freedesktop.login1.Manager", "LidClosed") {
@@ -1580,6 +1589,9 @@ async fn run_logind_monitor_loop(
             maybe_msg = next_signal_opt(upower_props_stream.as_mut()) => {
                 let Some(msg) = maybe_msg else {
                     upower_props_stream = None;
+                    if login_props_stream.is_none() {
+                        inhibitor_fd = None;
+                    }
                     continue;
                 };
                 if let Some(closed) = extract_lid_closed_change(&msg, "org.freedesktop.UPower", "LidIsClosed") {

@@ -1736,27 +1736,47 @@ impl LiveUccdBackend {
         if !has_nvml {
             return;
         }
-        let has_non_nvml_ctgp =
-            self.nvidia_ctgp_sysfs_path().is_some() || self.platform.read_ctgp_limits().is_some();
-        let has_dgpu_bdf = has_non_nvml_ctgp
-            || snap
-                .and_then(|s| s.dgpu.as_ref())
-                .and_then(|d| d.bdf.as_ref())
-                .is_some()
+        // Fast-path: if the active profile needs no cTGP offset or it is already applied,
+        // clear the pending flag immediately without probing sysfs/EC every 200ms (`U6-OPT1`).
+        let no_work_needed = self
+            .read_rw(&self.active_profile)
+            .nvidia_ctgp_offset
+            .is_none()
+            || self.lock_mutex(&self.nvidia_power_offset).is_some();
+        if no_work_needed {
+            let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+            if self
+                .read_rw(&self.active_profile)
+                .nvidia_ctgp_offset
+                .is_none()
+                || self.lock_mutex(&self.nvidia_power_offset).is_some()
+            {
+                self.nvml_ctgp_reapply_pending
+                    .store(false, Ordering::SeqCst);
+                self.nvml_ctgp_reapply_failures.store(0, Ordering::SeqCst);
+                return;
+            }
+        }
+        let has_dgpu_bdf = snap
+            .and_then(|s| s.dgpu.as_ref())
+            .and_then(|d| d.bdf.as_ref())
+            .is_some()
             || self
                 .read_rw(&self.latest_telemetry)
                 .as_ref()
                 .and_then(|s| s.dgpu.as_ref())
                 .and_then(|d| d.bdf.as_ref())
                 .is_some();
-        let has_baseline = has_non_nvml_ctgp
-            || self
-                .lock_mutex(&self.nvidia_default_power_limit_w)
-                .is_some()
+        let has_baseline = self
+            .lock_mutex(&self.nvidia_default_power_limit_w)
+            .is_some()
             || snap.and_then(|s| s.dgpu.as_ref()).is_some_and(|d| {
                 d.default_power_limit_w.is_some() || d.max_power_limit_w.is_some()
             });
-        if !(has_dgpu_bdf && has_baseline) {
+        if !(has_dgpu_bdf && has_baseline)
+            && self.nvidia_ctgp_sysfs_path().is_none()
+            && self.platform.read_ctgp_limits().is_none()
+        {
             return;
         }
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
