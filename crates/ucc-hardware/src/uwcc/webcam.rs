@@ -26,6 +26,7 @@ pub const DEFAULT_WEBCAM_CACHE_TTL: Duration = Duration::from_secs(5);
 struct WebcamCache {
     devices: Vec<UsbWebcamDevice>,
     last_scan: Option<Instant>,
+    generation: u64,
 }
 
 /// Discovered USB UVC webcam device node in sysfs.
@@ -72,6 +73,7 @@ impl UsbWebcamController {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         cache.last_scan = None;
+        cache.generation = cache.generation.wrapping_add(1);
     }
 
     /// Restricts toggling to a specific USB `(idVendor, idProduct)` pair (case-insensitive hex).
@@ -90,7 +92,7 @@ impl UsbWebcamController {
     /// Discovers all parent USB devices under `/sys/bus/usb/devices` that expose at least one
     /// UVC video interface (`bInterfaceClass == "0e"`) and an `authorized` control attribute.
     pub fn discover_webcams(&self) -> Result<Vec<UsbWebcamDevice>, PlatformError> {
-        {
+        let gen_before = {
             let cache = self
                 .cached_devices
                 .lock()
@@ -100,7 +102,8 @@ impl UsbWebcamController {
                     return Ok(cache.devices.clone());
                 }
             }
-        }
+            cache.generation
+        };
 
         let entries = self.sysfs.read_dir(&self.usb_root).map_err(|source| {
             if source.kind() == std::io::ErrorKind::NotFound {
@@ -159,18 +162,17 @@ impl UsbWebcamController {
                 continue;
             }
 
-            let vendor_id = self
-                .sysfs
-                .read(&dev_path.join("idVendor"))
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase();
-            let product_id = self
-                .sysfs
-                .read(&dev_path.join("idProduct"))
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase();
+            let Ok(vendor_raw) = self.sysfs.read(&dev_path.join("idVendor")) else {
+                continue;
+            };
+            let vendor_id = vendor_raw.trim().to_ascii_lowercase();
+            let Ok(product_raw) = self.sysfs.read(&dev_path.join("idProduct")) else {
+                continue;
+            };
+            let product_id = product_raw.trim().to_ascii_lowercase();
+            if vendor_id.is_empty() || product_id.is_empty() {
+                continue;
+            }
 
             if let Some((ref expected_vid, ref expected_pid)) = self.vid_pid_filter {
                 if &vendor_id != expected_vid || &product_id != expected_pid {
@@ -205,22 +207,30 @@ impl UsbWebcamController {
             if seen_paths.contains(&cached.device_path) {
                 continue;
             }
-            if !self.sysfs.exists(&cached.device_path.join("authorized")) {
+            if cached.vendor_id.is_empty() || cached.product_id.is_empty() {
                 continue;
             }
-            let current_vid = self
+            let is_deauthorized = self
                 .sysfs
-                .read(&cached.device_path.join("idVendor"))
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase();
-            let current_pid = self
-                .sysfs
-                .read(&cached.device_path.join("idProduct"))
-                .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase();
-            if current_vid != cached.vendor_id || current_pid != cached.product_id {
+                .read(&cached.device_path.join("authorized"))
+                .ok()
+                .is_some_and(|v| v.trim() == "0");
+            if !is_deauthorized {
+                continue;
+            }
+            let Ok(current_vid_raw) = self.sysfs.read(&cached.device_path.join("idVendor")) else {
+                continue;
+            };
+            let current_vid = current_vid_raw.trim().to_ascii_lowercase();
+            let Ok(current_pid_raw) = self.sysfs.read(&cached.device_path.join("idProduct")) else {
+                continue;
+            };
+            let current_pid = current_pid_raw.trim().to_ascii_lowercase();
+            if current_vid.is_empty()
+                || current_pid.is_empty()
+                || current_vid != cached.vendor_id
+                || current_pid != cached.product_id
+            {
                 continue;
             }
             if let Some((ref expected_vid, ref expected_pid)) = self.vid_pid_filter {
@@ -232,8 +242,11 @@ impl UsbWebcamController {
             webcams.push(cached.clone());
         }
         webcams.sort_by(|a, b| a.device_path.cmp(&b.device_path));
-        cache.devices = webcams.clone();
-        cache.last_scan = Some(Instant::now());
+        if cache.generation == gen_before {
+            cache.devices = webcams.clone();
+            cache.last_scan = Some(Instant::now());
+            cache.generation = cache.generation.wrapping_add(1);
+        }
 
         Ok(webcams)
     }
@@ -254,6 +267,9 @@ impl UsbWebcamController {
                     }
                 }
                 Err(err) => {
+                    if err.kind() == std::io::ErrorKind::NotFound {
+                        self.invalidate_cache();
+                    }
                     tracing::warn!(
                         path = %auth_path.display(),
                         error = %err,
@@ -281,8 +297,64 @@ impl UsbWebcamController {
         }
         let val = if enabled { "1" } else { "0" };
         for cam in &webcams {
+            // Re-verify device identity immediately before mutating `authorized` to prevent
+            // TOCTOU port-reuse from touching an unrelated USB device.
+            let current_vid = match self.sysfs.read(&cam.device_path.join("idVendor")) {
+                Ok(raw) => raw.trim().to_ascii_lowercase(),
+                Err(source) => {
+                    if source.kind() == std::io::ErrorKind::NotFound {
+                        self.invalidate_cache();
+                    }
+                    tracing::warn!(
+                        path = %cam.device_path.display(),
+                        error = %source,
+                        "Failed to re-verify USB webcam idVendor before setting authorized state"
+                    );
+                    return Err(PlatformError::Io {
+                        context: "Verifying USB webcam idVendor sysfs attribute failed",
+                        source,
+                    });
+                }
+            };
+            let current_pid = match self.sysfs.read(&cam.device_path.join("idProduct")) {
+                Ok(raw) => raw.trim().to_ascii_lowercase(),
+                Err(source) => {
+                    if source.kind() == std::io::ErrorKind::NotFound {
+                        self.invalidate_cache();
+                    }
+                    tracing::warn!(
+                        path = %cam.device_path.display(),
+                        error = %source,
+                        "Failed to re-verify USB webcam idProduct before setting authorized state"
+                    );
+                    return Err(PlatformError::Io {
+                        context: "Verifying USB webcam idProduct sysfs attribute failed",
+                        source,
+                    });
+                }
+            };
+            if current_vid.is_empty()
+                || current_pid.is_empty()
+                || current_vid != cam.vendor_id
+                || current_pid != cam.product_id
+            {
+                self.invalidate_cache();
+                tracing::warn!(
+                    path = %cam.device_path.display(),
+                    expected_vid = %cam.vendor_id,
+                    expected_pid = %cam.product_id,
+                    actual_vid = %current_vid,
+                    actual_pid = %current_pid,
+                    "USB webcam identity changed at cached sysfs path; aborting authorized write"
+                );
+                return Err(PlatformError::Unavailable);
+            }
+
             let auth_path = cam.device_path.join("authorized");
             self.sysfs.write(&auth_path, val).map_err(|source| {
+                if source.kind() == std::io::ErrorKind::NotFound {
+                    self.invalidate_cache();
+                }
                 tracing::warn!(
                     path = %auth_path.display(),
                     value = val,

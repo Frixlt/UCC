@@ -112,6 +112,7 @@ struct DiscoveredSysfsPaths {
     last_kbd_brightness: Option<u32>,
     lightbar_path: Option<PathBuf>,
     lightbar_zones: usize,
+    last_lightbar_brightness: Option<u32>,
 }
 
 /// Sysfs LED-class transport implementing C++ `KeyboardBacklightController` + `LightbarController` discovery.
@@ -470,6 +471,7 @@ impl LightingTransport for SysfsLedTransport {
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             cache.lightbar_path = None;
             cache.lightbar_zones = 0;
+            cache.last_lightbar_brightness = None;
             return Ok(None);
         };
         entries.sort();
@@ -516,6 +518,7 @@ impl LightingTransport for SysfsLedTransport {
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             cache.lightbar_path = Some(path);
             cache.lightbar_zones = zones;
+            cache.last_lightbar_brightness = None;
             return Ok(Some(LightbarCapabilities {
                 zones,
                 max_brightness: max_b,
@@ -525,6 +528,7 @@ impl LightingTransport for SysfsLedTransport {
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         cache.lightbar_path = None;
         cache.lightbar_zones = 0;
+        cache.last_lightbar_brightness = None;
         Ok(None)
     }
 
@@ -538,25 +542,92 @@ impl LightingTransport for SysfsLedTransport {
             .ok_or(LightingError::Unavailable)?;
         self.sysfs
             .write(&path.join("brightness"), &brightness.to_string())?;
+        self.cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_lightbar_brightness = Some(brightness);
         Ok(())
     }
 
     fn write_lightbar_color(&self, rgb: RgbColor) -> Result<(), LightingError> {
-        let (path, zones) = {
+        let (path, zones, last_brightness) = {
             let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            (cache.lightbar_path.clone(), cache.lightbar_zones)
+            (
+                cache.lightbar_path.clone(),
+                cache.lightbar_zones,
+                cache.last_lightbar_brightness,
+            )
         };
         let path = path.ok_or(LightingError::Unavailable)?;
         if zones == 0 {
             return Err(LightingError::Unavailable);
         }
-        let mut parts = Vec::with_capacity(zones * 3);
+        let mut parts = Vec::with_capacity(zones);
         let triplet = format!("{} {} {}", rgb.r, rgb.g, rgb.b);
         for _ in 0..zones {
             parts.push(triplet.as_str());
         }
         let payload = parts.join(" ");
         self.sysfs.write(&path.join("multi_intensity"), &payload)?;
+        // Linux led-class-multicolor drivers (e.g. ite_8291_lb, tuxedo-keyboard) stage
+        // multi_intensity in kernel memory and only flush to hardware on a brightness write.
+        let commit_brightness = last_brightness.or_else(|| self.read_u32(&path.join("brightness")));
+        if let Some(b) = commit_brightness {
+            self.sysfs.write(&path.join("brightness"), &b.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn write_lightbar_zones(&self, zone_colors: &[RgbColor]) -> Result<(), LightingError> {
+        if zone_colors.is_empty() {
+            return Err(LightingError::InvalidConfig(
+                "Lightbar zone colors cannot be empty".into(),
+            ));
+        }
+        let (path, zones, last_brightness) = {
+            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                cache.lightbar_path.clone(),
+                cache.lightbar_zones,
+                cache.last_lightbar_brightness,
+            )
+        };
+        let path = path.ok_or(LightingError::Unavailable)?;
+        if zones == 0 {
+            return Err(LightingError::Unavailable);
+        }
+        if zone_colors.len() > zones {
+            return Err(LightingError::InvalidConfig(format!(
+                "Lightbar zone count {} out of range 1..={zones}",
+                zone_colors.len()
+            )));
+        }
+        let mut resolved = if zone_colors.len() < zones {
+            let existing = self
+                .read_trimmed(&path.join("multi_intensity"))
+                .map(|t| Self::parse_rgb_triples(&t))
+                .unwrap_or_default();
+            let mut buf = vec![RgbColor::BLACK; zones];
+            for (dst, src) in buf.iter_mut().zip(existing) {
+                *dst = src;
+            }
+            buf
+        } else {
+            vec![RgbColor::BLACK; zones]
+        };
+        for (dst, &src) in resolved.iter_mut().zip(zone_colors.iter()) {
+            *dst = src;
+        }
+        let payload = resolved
+            .iter()
+            .map(|c| format!("{} {} {}", c.r, c.g, c.b))
+            .collect::<Vec<_>>()
+            .join(" ");
+        self.sysfs.write(&path.join("multi_intensity"), &payload)?;
+        let commit_brightness = last_brightness.or_else(|| self.read_u32(&path.join("brightness")));
+        if let Some(b) = commit_brightness {
+            self.sysfs.write(&path.join("brightness"), &b.to_string())?;
+        }
         Ok(())
     }
 }

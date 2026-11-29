@@ -204,7 +204,10 @@ impl CoolerPacketEncoder {
     pub fn validate_tx_packet(raw: &[u8]) -> Result<(), CoolerError> {
         Self::validate_packet(raw)?;
         match raw[1] {
-            CMD_PUMP if raw[3] == (PumpVoltage::V12 as u8) => Err(CoolerError::V12Forbidden),
+            CMD_PUMP if raw[4] == (PumpVoltage::V12 as u8) => Err(CoolerError::V12Forbidden),
+            CMD_PUMP if raw[2] != 0x00 && PumpVoltage::try_from(raw[4]).is_err() => {
+                Err(CoolerError::InvalidVoltageCode(raw[4]))
+            }
             CMD_FAN if raw[3] > 100 => Err(CoolerError::InvalidFanSpeed(raw[3])),
             _ => Ok(()),
         }
@@ -426,6 +429,7 @@ pub struct CoolerCommandQueue {
     generation: u64,
     queue: VecDeque<QueuedCoolerCommand>,
     limiter: BleWriteLimiter,
+    last_peeked: Option<QueuedCoolerCommand>,
 }
 
 impl Default for CoolerCommandQueue {
@@ -440,6 +444,7 @@ impl CoolerCommandQueue {
             generation: 0,
             queue: VecDeque::new(),
             limiter: BleWriteLimiter::new(min_gap),
+            last_peeked: None,
         }
     }
 
@@ -498,15 +503,51 @@ impl CoolerCommandQueue {
             if !self.limiter.required_delay_at(now).is_zero() {
                 return None;
             }
-            return Some(*front);
+            let ready = *front;
+            self.last_peeked = Some(ready);
+            return Some(ready);
         }
+        self.last_peeked = None;
         None
     }
 
-    /// Removes the head command after a confirmed transport write and records the throttle timestamp.
-    pub fn commit_sent_at(&mut self, now: Instant) {
-        self.queue.pop_front();
+    /// Removes the head command only if it still matches `expected` (same generation and command)
+    /// and records the throttle timestamp. Returns `true` if the head was popped.
+    pub fn commit_sent_command_at(&mut self, expected: QueuedCoolerCommand, now: Instant) -> bool {
         self.limiter.record_write_at(now);
+        if self.queue.front() == Some(&expected) {
+            self.queue.pop_front();
+            if self.last_peeked == Some(expected) {
+                self.last_peeked = None;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Removes the head command after a confirmed transport write and records the throttle timestamp.
+    ///
+    /// When preceded by [`Self::peek_ready_at`], only pops the head if it still matches the peeked
+    /// generation and command (preventing silent drops after coalescing or generation bumps).
+    pub fn commit_sent_at(&mut self, now: Instant) {
+        self.limiter.record_write_at(now);
+        match self.last_peeked.take() {
+            Some(expected) => {
+                if self.queue.front() == Some(&expected) {
+                    self.queue.pop_front();
+                }
+            }
+            None => {
+                if self
+                    .queue
+                    .front()
+                    .is_some_and(|front| front.generation == self.generation)
+                {
+                    self.queue.pop_front();
+                }
+            }
+        }
     }
 
     /// Leaves the failed command queued for retry on the same connection while advancing the 80ms
@@ -518,7 +559,7 @@ impl CoolerCommandQueue {
     /// Pops the next queued command if its generation is current and the 80ms BLE write gap elapsed.
     pub fn pop_ready_at(&mut self, now: Instant) -> Option<QueuedCoolerCommand> {
         let ready = self.peek_ready_at(now)?;
-        self.commit_sent_at(now);
+        self.commit_sent_command_at(ready, now);
         Some(ready)
     }
 }
@@ -744,23 +785,23 @@ impl PumpStabilizer {
         self.filtered_temp = Some(filtered);
 
         let cur_rank = pump_voltage_rank(current);
+        let raw_rank = pump_voltage_rank(raw_target);
 
-        // Layer 5: Emergency high-temp bypass for immediate ramp-up.
-        if temp_c >= self.config.emergency_step_up_temp_c
-            && pump_voltage_rank(raw_target) > cur_rank
-        {
+        // Layer 5: Emergency high-temp bypass for immediate ramp-up (and canceling any pending
+        // step-down when already at or above the emergency target tier).
+        if temp_c >= self.config.emergency_step_up_temp_c && raw_rank >= cur_rank {
             self.filtered_temp = Some(filtered.max(raw_f));
             self.current = Some(raw_target);
             self.pending = None;
             return raw_target;
         }
 
-        // Use floor (not round) so EWMA values strictly below a step threshold (e.g. 49.7 °C)
-        // never prematurely cross a 50 °C boundary during 49 <-> 50 °C chatter.
-        let eval_temp = filtered.floor() as i32;
+        // Use round (not floor) so sustained exact-threshold temperatures (e.g. 35/50/65 °C)
+        // cannot stall indefinitely at the IEEE-754 f64 EWMA fixed point `T - ulp`.
+        // Boundary 49 <-> 50 °C chatter is still rejected by `raw_rank > cur_rank` + `step_up_dwell`.
+        let eval_temp = filtered.round() as i32;
         let up_target = from_core_pump_voltage(profile.get_pump_speed_for_temp(eval_temp));
         let up_rank = pump_voltage_rank(up_target);
-        let raw_rank = pump_voltage_rank(raw_target);
 
         // Layer 2: Step-up with short spike-rejection dwell.
         // Require raw temperature to still be above the current tier so a step-up never fires
@@ -785,6 +826,12 @@ impl PumpStabilizer {
 
         // Inside current tier (or waiting for EWMA to decay after a spike ended): no transition.
         if up_rank >= cur_rank {
+            self.pending = None;
+            return current;
+        }
+
+        // Never step down or stop while raw temperature is already back in or above the current tier.
+        if raw_rank >= cur_rank {
             self.pending = None;
             return current;
         }
@@ -905,7 +952,7 @@ impl BleTransport for MockBleTransport {
         if !self.is_connected() {
             return Err(CoolerError::NotConnected);
         }
-        CoolerPacketEncoder::validate_packet(&packet)?;
+        CoolerPacketEncoder::validate_tx_packet(&packet)?;
         self.packets
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1043,10 +1090,20 @@ impl CoolerController {
         now: Instant,
     ) -> Result<(), CoolerError> {
         let sensor_invalid = !(1..=150).contains(&temp_c);
+        let was_overheat = self.overheat_override;
+        if sensor_invalid || temp_c >= OVERHEAT_TRIGGER_TEMP_C {
+            self.overheat_override = true;
+        } else if self.overheat_override && temp_c < OVERHEAT_RELEASE_TEMP_C {
+            self.overheat_override = false;
+        }
+        let recovering_from_overheat = was_overheat && !self.overheat_override;
+
         let mut fan_changed = false;
         let mut pump_changed = false;
 
-        if !sensor_invalid {
+        if sensor_invalid {
+            self.pump_stabilizer.reset();
+        } else {
             let curve_fan = profile.get_water_cooler_fan_speed_for_temp(temp_c);
             let next_fan = if curve_fan >= 0 {
                 FanTarget::Speed(curve_fan.clamp(0, 100) as u8)
@@ -1055,7 +1112,12 @@ impl CoolerController {
             };
 
             let next_pump = if !profile.table_pump.is_empty() {
-                PumpTarget::Voltage(self.pump_stabilizer.evaluate(profile, temp_c, force, now))
+                PumpTarget::Voltage(self.pump_stabilizer.evaluate(
+                    profile,
+                    temp_c,
+                    force || recovering_from_overheat,
+                    now,
+                ))
             } else {
                 self.auto_pump
             };
@@ -1064,13 +1126,6 @@ impl CoolerController {
             pump_changed = next_pump != self.auto_pump;
             self.auto_fan = next_fan;
             self.auto_pump = next_pump;
-        }
-
-        let was_overheat = self.overheat_override;
-        if sensor_invalid || temp_c >= OVERHEAT_TRIGGER_TEMP_C {
-            self.overheat_override = true;
-        } else if self.overheat_override && temp_c < OVERHEAT_RELEASE_TEMP_C {
-            self.overheat_override = false;
         }
 
         if self.overheat_override {
@@ -1357,7 +1412,7 @@ impl CoolerController {
             let pkt = queued.command.encode()?;
             match transport.write_packet(pkt) {
                 Ok(()) => {
-                    self.queue.commit_sent_at(now);
+                    self.queue.commit_sent_command_at(queued, now);
                     sent += 1;
                 }
                 Err(err) => {
@@ -1370,6 +1425,7 @@ impl CoolerController {
     }
 
     /// Exposed for async BlueZ transport flushing without duplicating queue/state logic.
+    #[cfg(feature = "bluez")]
     pub(crate) fn peek_ready_at(&mut self, now: Instant) -> Option<QueuedCoolerCommand> {
         if self.suspending || !self.state_machine.is_connected() {
             return None;
@@ -1377,10 +1433,12 @@ impl CoolerController {
         self.queue.peek_ready_at(now)
     }
 
+    #[cfg(feature = "bluez")]
     pub(crate) fn commit_sent_at(&mut self, now: Instant) {
         self.queue.commit_sent_at(now);
     }
 
+    #[cfg(feature = "bluez")]
     pub(crate) fn record_write_attempt_at(&mut self, now: Instant) {
         self.queue.record_write_attempt_at(now);
     }
@@ -1688,6 +1746,208 @@ mod review_regression_tests {
         assert_eq!(
             ctrl.desired_pump_target(),
             PumpTarget::Voltage(PumpVoltage::V7)
+        );
+    }
+    #[test]
+    fn validate_tx_packet_enforces_v12_ban_and_voltage_code_on_byte_4() {
+        // Raw V12 pump packet: byte 3 is duty (60), byte 4 is V12 (0x01) -> MUST be rejected.
+        let v12_pkt = [
+            PACKET_HEADER,
+            CMD_PUMP,
+            0x01,
+            60,
+            PumpVoltage::V12 as u8,
+            0x00,
+            0x00,
+            PACKET_FOOTER,
+        ];
+        assert_eq!(
+            CoolerPacketEncoder::validate_tx_packet(&v12_pkt),
+            Err(CoolerError::V12Forbidden)
+        );
+
+        // MockBleTransport must enforce validate_tx_packet (rejecting V12).
+        let transport = MockBleTransport::new(true);
+        assert_eq!(
+            transport.write_packet(v12_pkt),
+            Err(CoolerError::V12Forbidden)
+        );
+
+        // Valid pump packet with duty 1% in byte 3 and safe V7 (0x02) in byte 4 -> allowed.
+        let low_duty_v7_pkt = [
+            PACKET_HEADER,
+            CMD_PUMP,
+            0x01,
+            0x01,
+            PumpVoltage::V7 as u8,
+            0x00,
+            0x00,
+            PACKET_FOOTER,
+        ];
+        assert_eq!(
+            CoolerPacketEncoder::validate_tx_packet(&low_duty_v7_pkt),
+            Ok(())
+        );
+
+        // Unknown pump voltage code (0x09) in byte 4 when enabled -> InvalidVoltageCode.
+        let bad_voltage_pkt = [
+            PACKET_HEADER,
+            CMD_PUMP,
+            0x01,
+            60,
+            0x09,
+            0x00,
+            0x00,
+            PACKET_FOOTER,
+        ];
+        assert_eq!(
+            CoolerPacketEncoder::validate_tx_packet(&bad_voltage_pkt),
+            Err(CoolerError::InvalidVoltageCode(0x09))
+        );
+
+        // Disabled pump packet (turn_off) -> allowed.
+        assert_eq!(
+            CoolerPacketEncoder::validate_tx_packet(&CoolerPacketEncoder::turn_off(CMD_PUMP)),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn pump_stabilizer_steps_up_at_exact_50c_threshold_without_stalling() {
+        let mut ctrl = CoolerController::new();
+        let profile = sample_three_tier_profile();
+        let t0 = Instant::now();
+
+        ctrl.apply_profile_temperature_at(&profile, 49, false, t0)
+            .unwrap();
+        assert_eq!(
+            ctrl.desired_pump_target(),
+            PumpTarget::Voltage(PumpVoltage::V7)
+        );
+
+        // Sustained exact 50 C must cross 49.5 and step up to 8V after 3s dwell (no T - ulp stall).
+        let mut stepped_at = None;
+        for sec in 1..=10 {
+            ctrl.apply_profile_temperature_at(&profile, 50, false, t0 + Duration::from_secs(sec))
+                .unwrap();
+            if ctrl.desired_pump_target() == PumpTarget::Voltage(PumpVoltage::V8) {
+                stepped_at = Some(sec);
+                break;
+            }
+        }
+        assert!(
+            stepped_at.is_some_and(|s| (4..=6).contains(&s)),
+            "expected step-up at exact 50 C within 4..=6s, got {stepped_at:?}"
+        );
+    }
+
+    #[test]
+    fn pump_stabilizer_does_not_step_down_on_86c_spike_during_step_down_dwell() {
+        let mut ctrl = CoolerController::new();
+        let profile = sample_three_tier_profile();
+        let t0 = Instant::now();
+
+        // Start at 11V (70 C), then cool at 20 C for 16s so a 15s step-down dwell is about to expire.
+        ctrl.apply_profile_temperature_at(&profile, 70, false, t0)
+            .unwrap();
+        for sec in 1..=16 {
+            ctrl.apply_profile_temperature_at(&profile, 20, false, t0 + Duration::from_secs(sec))
+                .unwrap();
+        }
+        assert_eq!(
+            ctrl.desired_pump_target(),
+            PumpTarget::Voltage(PumpVoltage::V11)
+        );
+
+        // Sudden 86 C spike at sec=17 must hold 11V, snap filtered_temp, and cancel step-down dwell.
+        ctrl.apply_profile_temperature_at(&profile, 86, false, t0 + Duration::from_secs(17))
+            .unwrap();
+        assert_eq!(
+            ctrl.desired_pump_target(),
+            PumpTarget::Voltage(PumpVoltage::V11)
+        );
+
+        // Likewise, a non-emergency spike back into the current tier (75 C) must not step down.
+        let mut ctrl2 = CoolerController::new();
+        ctrl2
+            .apply_profile_temperature_at(&profile, 70, false, t0)
+            .unwrap();
+        for sec in 1..=16 {
+            ctrl2
+                .apply_profile_temperature_at(&profile, 20, false, t0 + Duration::from_secs(sec))
+                .unwrap();
+        }
+        ctrl2
+            .apply_profile_temperature_at(&profile, 75, false, t0 + Duration::from_secs(17))
+            .unwrap();
+        assert_eq!(
+            ctrl2.desired_pump_target(),
+            PumpTarget::Voltage(PumpVoltage::V11)
+        );
+    }
+
+    #[test]
+    fn sensor_invalid_overheat_recovery_at_75c_immediately_applies_live_tier() {
+        let mut ctrl = CoolerController::new();
+        let profile = sample_three_tier_profile();
+        let t0 = Instant::now();
+
+        // Start cool at 30 C (pump Off).
+        ctrl.apply_profile_temperature_at(&profile, 30, false, t0)
+            .unwrap();
+        assert_eq!(
+            ctrl.desired_pump_target(),
+            PumpTarget::Voltage(PumpVoltage::Off)
+        );
+
+        // Invalid sensor reading triggers overheat failsafe (11V) and resets stale stabilizer state.
+        ctrl.apply_profile_temperature_at(&profile, 0, false, t0 + Duration::from_secs(1))
+            .unwrap();
+        assert!(ctrl.is_overheat_override_active());
+        assert_eq!(
+            ctrl.desired_pump_target(),
+            PumpTarget::Voltage(PumpVoltage::V11)
+        );
+
+        // Sensor recovers at 75 C (< 80 C release): must immediately stay at 11V, NOT drop to Off.
+        ctrl.apply_profile_temperature_at(&profile, 75, false, t0 + Duration::from_secs(2))
+            .unwrap();
+        assert!(!ctrl.is_overheat_override_active());
+        assert_eq!(
+            ctrl.desired_pump_target(),
+            PumpTarget::Voltage(PumpVoltage::V11)
+        );
+    }
+
+    #[test]
+    fn command_queue_commit_does_not_drop_coalesced_or_new_generation_head() {
+        let mut queue = CoolerCommandQueue::default();
+        let t0 = Instant::now();
+
+        queue.enqueue(CoolerCommand::FanSpeed(50)).unwrap();
+        let peeked = queue.peek_ready_at(t0).expect("head ready");
+        assert_eq!(peeked.command, CoolerCommand::FanSpeed(50));
+
+        // Coalesce a newer fan target while the peeked write is in flight.
+        queue.enqueue(CoolerCommand::FanSpeed(80)).unwrap();
+        // Checked commit for the old command must NOT pop the newer 80% command.
+        assert!(!queue.commit_sent_command_at(peeked, t0));
+        assert_eq!(queue.pending_len(), 1);
+        assert_eq!(
+            queue.peek_ready_at(t0 + BLE_WRITE_GAP).map(|q| q.command),
+            Some(CoolerCommand::FanSpeed(80))
+        );
+
+        // Similarly, bump_generation + new enqueue between peek and commit_sent_at must not drop.
+        let t1 = t0 + BLE_WRITE_GAP;
+        let _peeked2 = queue.peek_ready_at(t1).expect("head ready");
+        queue.bump_generation();
+        queue.enqueue(CoolerCommand::FanSpeed(100)).unwrap();
+        queue.commit_sent_at(t1);
+        assert_eq!(queue.pending_len(), 1);
+        assert_eq!(
+            queue.peek_ready_at(t1 + BLE_WRITE_GAP).map(|q| q.command),
+            Some(CoolerCommand::FanSpeed(100))
         );
     }
 }

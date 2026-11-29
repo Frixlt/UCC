@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use ucc_hardware::cooler::*;
 
 #[test]
@@ -89,20 +89,30 @@ fn test_stress_pump_voltage_coverage_and_safety() {
 #[test]
 fn test_stress_rapid_burst_writes_rate_limiting() {
     let mut limiter = BleWriteLimiter::new(Duration::from_millis(80));
+    let t0 = Instant::now();
 
     // First write: no delay
-    assert_eq!(limiter.required_delay(), Duration::ZERO);
-    limiter.record_write();
+    assert_eq!(limiter.required_delay_at(t0), Duration::ZERO);
+    limiter.record_write_at(t0);
 
-    // Immediate second write: must enforce delay <= 80ms
-    let delay1 = limiter.required_delay();
-    assert!(delay1 > Duration::from_millis(70) && delay1 <= Duration::from_millis(80));
-
-    // Simulate elapsed time (by testing with tiny limiter)
-    let mut fast_limiter = BleWriteLimiter::new(Duration::from_millis(5));
-    fast_limiter.record_write();
-    std::thread::sleep(Duration::from_millis(6));
-    assert_eq!(fast_limiter.required_delay(), Duration::ZERO);
+    // Immediate and partial-gap checks use deterministic instants (no wall-clock flakiness)
+    assert_eq!(limiter.required_delay_at(t0), Duration::from_millis(80));
+    assert_eq!(
+        limiter.required_delay_at(t0 + Duration::from_millis(30)),
+        Duration::from_millis(50)
+    );
+    assert_eq!(
+        limiter.required_delay_at(t0 + Duration::from_millis(79)),
+        Duration::from_millis(1)
+    );
+    assert_eq!(
+        limiter.required_delay_at(t0 + Duration::from_millis(80)),
+        Duration::ZERO
+    );
+    assert_eq!(
+        limiter.required_delay_at(t0 + Duration::from_millis(120)),
+        Duration::ZERO
+    );
 }
 
 #[test]

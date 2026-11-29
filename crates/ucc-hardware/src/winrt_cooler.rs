@@ -524,6 +524,7 @@ impl WinRtGattBridge for MockWinRtGattBridge {
 /// High-level WinRT BLE GATT cooler transport implementing [`BleTransport`].
 pub struct WinRtCoolerTransport {
     bridge: Arc<dyn WinRtGattBridge>,
+    lifecycle_lock: Mutex<()>,
     active_session: Mutex<Option<WinRtGattHandles>>,
 }
 
@@ -531,6 +532,7 @@ impl WinRtCoolerTransport {
     pub fn new(bridge: Arc<dyn WinRtGattBridge>) -> Self {
         Self {
             bridge,
+            lifecycle_lock: Mutex::new(()),
             active_session: Mutex::new(None),
         }
     }
@@ -552,6 +554,10 @@ impl WinRtCoolerTransport {
         &self,
         bluetooth_address: u64,
     ) -> Result<WinRtGattHandles, WinRtBleError> {
+        let _lifecycle = self
+            .lifecycle_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let (service_guid, tx_guid, rx_guid) = nordic_uart_guids()?;
         if let Some(prev) = self
             .active_session
@@ -574,10 +580,16 @@ impl WinRtCoolerTransport {
                 return Err(err);
             }
         };
-        *self
+        let replaced = self
             .active_session
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(handles.clone());
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(handles.clone());
+        if let Some(prev) = replaced {
+            if prev.bluetooth_address != handles.bluetooth_address {
+                let _ = self.bridge.disconnect(prev.bluetooth_address);
+            }
+        }
         Ok(handles)
     }
 
@@ -605,6 +617,10 @@ impl WinRtCoolerTransport {
 
     /// Disconnects the currently active GATT session, if any.
     pub fn disconnect(&self) -> Result<(), WinRtBleError> {
+        let _lifecycle = self
+            .lifecycle_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let prev = self
             .active_session
             .lock()
@@ -671,22 +687,25 @@ fn select_winrt_cooler<'a>(
     }
 
     if let Some(id) = saved {
-        if id.address.is_some() || id.name.is_some() {
-            if let Some(ref addr) = id.address {
-                if let Ok(target) = parse_ble_address_u64(addr) {
-                    if let Some(found) = devices.iter().find(|d| d.bluetooth_address == target) {
-                        return Some(found);
-                    }
-                }
-            }
-            if let Some(ref saved_name) = id.name {
-                let matches: Vec<&WinRtBleDeviceInfo> = devices
-                    .iter()
-                    .filter(|d| d.name.eq_ignore_ascii_case(saved_name))
-                    .collect();
-                if matches.len() == 1 {
-                    return Some(matches[0]);
-                }
+        let saved_addr = id
+            .address
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let saved_name = id.name.as_deref().map(str::trim).filter(|s| !s.is_empty());
+
+        if let Some(addr) = saved_addr {
+            let target = parse_ble_address_u64(addr).ok()?;
+            return devices.iter().find(|d| d.bluetooth_address == target);
+        }
+
+        if let Some(target_name) = saved_name {
+            let matches: Vec<&WinRtBleDeviceInfo> = devices
+                .iter()
+                .filter(|d| d.name.trim().eq_ignore_ascii_case(target_name))
+                .collect();
+            if matches.len() == 1 {
+                return Some(matches[0]);
             }
             return None;
         }

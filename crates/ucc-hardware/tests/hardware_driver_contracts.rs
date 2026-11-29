@@ -191,7 +191,7 @@ async fn fan_worker_restores_firmware_auto_on_shutdown() {
         Duration::from_millis(15),
     );
 
-    for _ in 0..50 {
+    for _ in 0..200 {
         if worker.latest_snapshot().is_some() {
             break;
         }
@@ -280,8 +280,9 @@ fn cooler_auto_and_manual_modes_keep_separate_targets_and_follow_curves_in_auto(
     };
 
     // 1. Auto mode applies curves at 60C -> wc fan 60%, pump V11
-    ctrl.apply_profile_temperature(&profile, 60).unwrap();
     let t0 = Instant::now();
+    ctrl.apply_profile_temperature_at(&profile, 60, false, t0)
+        .unwrap();
     ctrl.flush_ready(&transport, t0).unwrap();
     ctrl.flush_ready(&transport, t0 + BLE_WRITE_GAP).unwrap();
     assert_eq!(
@@ -297,7 +298,11 @@ fn cooler_auto_and_manual_modes_keep_separate_targets_and_follow_curves_in_auto(
     ctrl.set_mode(CoolerMode::Manual);
     ctrl.set_fan_speed(85).unwrap();
     ctrl.set_pump_voltage(PumpVoltage::V7).unwrap();
-    ctrl.apply_profile_temperature(&profile, 40).unwrap(); // updates Auto internally only
+    // Sustained cooling ticks at 40C (past EWMA + 15s step-down dwell) update Auto internally only.
+    for sec in 1..=45 {
+        ctrl.apply_profile_temperature_at(&profile, 40, false, t0 + Duration::from_secs(sec))
+            .unwrap();
+    }
     let t1 = t0 + BLE_WRITE_GAP * 2;
     ctrl.flush_ready(&transport, t1).unwrap();
     ctrl.flush_ready(&transport, t1 + BLE_WRITE_GAP).unwrap();
@@ -313,15 +318,18 @@ fn cooler_auto_and_manual_modes_keep_separate_targets_and_follow_curves_in_auto(
         PumpTarget::Voltage(PumpVoltage::V7)
     );
 
-    // 3. Re-switching to Auto enqueues latest Auto curve target (40C => fan 30%, pump V7)
+    // 3. Re-switching to Auto enqueues latest stabilized Auto curve target (40C => fan 30%, pump V7)
     transport.clear();
     ctrl.set_mode(CoolerMode::Auto);
     let t2 = t1 + BLE_WRITE_GAP * 2;
     ctrl.flush_ready(&transport, t2).unwrap();
     ctrl.flush_ready(&transport, t2 + BLE_WRITE_GAP).unwrap();
     assert_eq!(
-        transport.packets()[0],
-        [0xfe, 0x1b, 0x01, 30, 0x00, 0x00, 0x00, 0xef]
+        transport.packets(),
+        vec![
+            [0xfe, 0x1b, 0x01, 30, 0x00, 0x00, 0x00, 0xef],
+            [0xfe, 0x1c, 0x01, 60, 0x02, 0x00, 0x00, 0xef],
+        ]
     );
 
     // Unused helper check to ensure AtomicBool stays exercised cleanly

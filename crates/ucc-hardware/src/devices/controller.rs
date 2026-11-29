@@ -15,12 +15,11 @@ fn resolve_trusted_program(program: &str) -> Option<&'static str> {
         "nvidia-smi" | "/usr/bin/nvidia-smi" => Path::new("/usr/bin/nvidia-smi")
             .exists()
             .then_some("/usr/bin/nvidia-smi"),
-        "systemctl" | "/usr/bin/systemctl" => Path::new("/usr/bin/systemctl")
-            .exists()
-            .then_some("/usr/bin/systemctl"),
-        "/bin/systemctl" => Path::new("/bin/systemctl")
-            .exists()
-            .then_some("/bin/systemctl"),
+        "systemctl" | "/usr/bin/systemctl" | "/bin/systemctl" => {
+            ["/usr/bin/systemctl", "/bin/systemctl"]
+                .into_iter()
+                .find(|p| Path::new(p).exists())
+        }
         "iw" | "/usr/bin/iw" | "/usr/sbin/iw" | "/sbin/iw" => {
             ["/usr/bin/iw", "/usr/sbin/iw", "/sbin/iw"]
                 .into_iter()
@@ -153,21 +152,33 @@ impl PowerDeviceController {
     fn resolve_root_and_rel(&self, path: &str) -> Option<(crate::SysfsRoot, PathBuf)> {
         let p = Path::new(path);
         if let Ok(rest) = p.strip_prefix(&self.sys_path) {
+            if self.sys_path == Path::new("/sys") {
+                return Some((crate::SysfsRoot::production(), self.sys_path.join(rest)));
+            }
             return Some((crate::SysfsRoot::custom(&self.sys_path), rest.to_path_buf()));
         }
         if let Ok(rest) = p.strip_prefix(&self.proc_path) {
+            if self.proc_path == Path::new("/proc") {
+                return Some((crate::SysfsRoot::production(), self.proc_path.join(rest)));
+            }
             return Some((
                 crate::SysfsRoot::custom(&self.proc_path),
                 rest.to_path_buf(),
             ));
         }
         if let Some(rest) = path.strip_prefix("/sys/") {
+            if self.sys_path == Path::new("/sys") {
+                return Some((crate::SysfsRoot::production(), PathBuf::from(path)));
+            }
             return Some((
                 crate::SysfsRoot::custom(&self.sys_path),
                 PathBuf::from(rest),
             ));
         }
         if let Some(rest) = path.strip_prefix("/proc/") {
+            if self.proc_path == Path::new("/proc") {
+                return Some((crate::SysfsRoot::production(), PathBuf::from(path)));
+            }
             return Some((
                 crate::SysfsRoot::custom(&self.proc_path),
                 PathBuf::from(rest),

@@ -453,6 +453,7 @@ pub fn read_sysfs_hidraw_interface_number(
 pub struct UniwillHidTransport {
     hid: Arc<dyn HidDeviceTransport>,
     keyboard_io_lock: Mutex<()>,
+    lightbar_io_lock: Mutex<()>,
     cached_colors: Mutex<Vec<RgbColor>>,
     cached_keyboard_brightness: Mutex<Option<u32>>,
     cached_keyboard_dev: Mutex<Option<HidDeviceInfo>>,
@@ -470,6 +471,7 @@ impl UniwillHidTransport {
         Self {
             hid,
             keyboard_io_lock: Mutex::new(()),
+            lightbar_io_lock: Mutex::new(()),
             cached_colors: Mutex::new(Vec::new()),
             cached_keyboard_brightness: Mutex::new(None),
             cached_keyboard_dev: Mutex::new(None),
@@ -539,6 +541,14 @@ impl UniwillHidTransport {
 
     /// Invokes the optional EC Lightbar power-rail callback (`0x0748`).
     pub fn set_lightbar_ec_power(&self, enabled: bool) -> Result<(), LightingError> {
+        let _io_guard = self
+            .lightbar_io_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.set_lightbar_ec_power_unlocked(enabled)
+    }
+
+    fn set_lightbar_ec_power_unlocked(&self, enabled: bool) -> Result<(), LightingError> {
         if let Some(hook) = &self.ec_lightbar_power_hook {
             hook(enabled)?;
             *self
@@ -559,7 +569,7 @@ impl UniwillHidTransport {
             .unwrap_or_else(|e| e.into_inner())
             == Some(true);
         if !already_on {
-            self.set_lightbar_ec_power(true)?;
+            self.set_lightbar_ec_power_unlocked(true)?;
         }
         Ok(())
     }
@@ -678,16 +688,48 @@ impl UniwillHidTransport {
             .unwrap_or_else(|e| e.into_inner()) = None;
     }
 
-    fn probe_ite7000_topology(&self, dev: &HidDeviceInfo) -> Vec<Ite7000Zone> {
+    fn probe_ite7000_topology_once(
+        &self,
+        dev: &HidDeviceInfo,
+    ) -> Result<Vec<Ite7000Zone>, LightingError> {
         let probe = [0xA2, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
-        if self.hid.send_feature_report(&dev.path, &probe).is_err() {
-            return default_ite7000_topology();
+        self.hid.send_feature_report(&dev.path, &probe)?;
+        let resp = self.hid.get_feature_report(&dev.path, 8)?;
+        if resp.len() >= 2 && resp[0] == 0xA2 {
+            Ok(decode_ite7000_topology(resp[1]).unwrap_or_else(default_ite7000_topology))
+        } else {
+            Ok(default_ite7000_topology())
         }
-        match self.hid.get_feature_report(&dev.path, 8) {
-            Ok(resp) if resp.len() >= 2 && resp[0] == 0xA2 => {
-                decode_ite7000_topology(resp[1]).unwrap_or_else(default_ite7000_topology)
+    }
+
+    fn probe_ite7000_topology(
+        &self,
+        dev: &HidDeviceInfo,
+    ) -> Result<Vec<Ite7000Zone>, LightingError> {
+        match self.probe_ite7000_topology_once(dev) {
+            Ok(zones) => Ok(zones),
+            Err(first_err) => {
+                if matches!(
+                    first_err,
+                    LightingError::InvalidConfig(_) | LightingError::Unavailable
+                ) {
+                    return Err(first_err);
+                }
+                if is_transient_io_error(&first_err) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let retry_dev = match self.find_device(&ITE_LIGHTBAR_PRODUCT_IDS) {
+                    Ok(Some(fresh)) if fresh.product_id == ITE_LIGHTBAR_PRODUCT_ID_5ZONE => {
+                        *self
+                            .cached_lightbar_dev
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(fresh.clone());
+                        fresh
+                    }
+                    _ => dev.clone(),
+                };
+                self.probe_ite7000_topology_once(&retry_dev)
             }
-            _ => default_ite7000_topology(),
         }
     }
 
@@ -700,12 +742,19 @@ impl UniwillHidTransport {
         {
             return zones;
         }
-        let zones = self.probe_ite7000_topology(dev);
-        *self
-            .cached_ite7000_zones
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(zones.clone());
-        zones
+        match self.probe_ite7000_topology(dev) {
+            Ok(zones) => {
+                *self
+                    .cached_ite7000_zones
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(zones.clone());
+                zones
+            }
+            Err(_) => {
+                // Do not cache fallback topology on I/O failure so a subsequent call can re-probe.
+                default_ite7000_topology()
+            }
+        }
     }
 
     fn ite7000_front_zones(&self, dev: &HidDeviceInfo) -> Vec<Ite7000Zone> {
@@ -832,6 +881,10 @@ impl UniwillHidTransport {
 
     /// Returns `true` when a lid logo LED is supported (`048D:7000` with `Logo` topology or `048D:7001` + EC).
     pub fn has_lid_logo(&self) -> Result<bool, LightingError> {
+        let _io_guard = self
+            .lightbar_io_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let Some(dev) = self.find_lightbar_cached()? else {
             return Ok(false);
         };
@@ -848,6 +901,10 @@ impl UniwillHidTransport {
         rgb: RgbColor,
         brightness: u8,
     ) -> Result<(), LightingError> {
+        let _io_guard = self
+            .lightbar_io_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         self.with_lightbar_retry(|dev| {
             if dev.product_id == ITE_LIGHTBAR_PRODUCT_ID_5ZONE {
                 if !self.ite7000_zones_for(dev).contains(&Ite7000Zone::Logo) {
@@ -933,6 +990,10 @@ impl UniwillHidTransport {
 
     /// Writes individual per-zone RGB colors to Lightbar zones (`048D:7001` Zone 2 or `048D:7000` topology).
     pub fn write_lightbar_zones(&self, zone_colors: &[RgbColor]) -> Result<(), LightingError> {
+        let _io_guard = self
+            .lightbar_io_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         self.with_lightbar_retry(|dev| {
             if dev.product_id == ITE_LIGHTBAR_PRODUCT_ID_4ZONE {
                 let max_zones = LIGHTBAR_FRONT_ZONES;
@@ -997,12 +1058,20 @@ impl UniwillHidTransport {
     /// Returns [`LightingError::Unavailable`] if no Lightbar controller is present, if the
     /// attached controller is `048D:7001`, or if `048D:7000` does not report a `Logo` zone.
     pub fn write_lid_logo_color(&self, rgb: RgbColor) -> Result<(), LightingError> {
+        let _io_guard = self
+            .lightbar_io_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         self.with_lightbar_retry(|dev| self.send_lid_logo_color_for(dev, rgb))
     }
 }
 
 impl LightingTransport for UniwillHidTransport {
     fn detect_keyboard(&self) -> Result<Option<KeyboardCapabilities>, LightingError> {
+        let _io_guard = self
+            .keyboard_io_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         self.invalidate_keyboard_cache();
         let dev = self.find_device(&ITE_KEYBOARD_PRODUCT_IDS)?;
         *self
@@ -1156,6 +1225,10 @@ impl LightingTransport for UniwillHidTransport {
     }
 
     fn detect_lightbar(&self) -> Result<Option<LightbarCapabilities>, LightingError> {
+        let _io_guard = self
+            .lightbar_io_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         self.invalidate_lightbar_cache();
         let dev = self.find_device(&ITE_LIGHTBAR_PRODUCT_IDS)?;
         *self
@@ -1177,6 +1250,10 @@ impl LightingTransport for UniwillHidTransport {
     }
 
     fn write_lightbar_brightness(&self, brightness: u32) -> Result<(), LightingError> {
+        let _io_guard = self
+            .lightbar_io_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         self.with_lightbar_retry(|dev| {
             if dev.product_id == ITE_LIGHTBAR_PRODUCT_ID_4ZONE {
                 let lb_level = Self::scale_lightbar_7001_brightness(brightness);
@@ -1199,7 +1276,7 @@ impl LightingTransport for UniwillHidTransport {
                         .lightbar_7001_powered
                         .lock()
                         .unwrap_or_else(|e| e.into_inner()) = false;
-                    self.set_lightbar_ec_power(false)?;
+                    self.set_lightbar_ec_power_unlocked(false)?;
                 }
             } else {
                 let level = Self::scale_keyboard_brightness(brightness);
@@ -1224,7 +1301,7 @@ impl LightingTransport for UniwillHidTransport {
                         let pkt = [0x08, 0x01, zone.color_flag(), 0x00, 0x00, 0x00, 0x00, 0x00];
                         self.hid.send_feature_report(&dev.path, &pkt)?;
                     }
-                    self.set_lightbar_ec_power(false)?;
+                    self.set_lightbar_ec_power_unlocked(false)?;
                 }
             }
             Ok(())
@@ -1237,6 +1314,10 @@ impl LightingTransport for UniwillHidTransport {
     }
 
     fn write_lightbar_color(&self, rgb: RgbColor) -> Result<(), LightingError> {
+        let _io_guard = self
+            .lightbar_io_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         self.with_lightbar_retry(|dev| {
             if rgb != RgbColor::BLACK {
                 self.ensure_lightbar_ec_power_on()?;

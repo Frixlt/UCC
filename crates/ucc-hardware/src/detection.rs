@@ -187,6 +187,7 @@ pub const SUPPORTED_DEVICE_SKUS: &[&str] = &[
     "XNE16A25",
     "X6FR559Y",
     "IBP14A10MK1 / IBP15A10MK1",
+    "IIBP14A10MK1 / IBP15A10MK1",
 ];
 
 /// Devices supporting Aquaris liquid water cooler matching baseline `UccDBusService.cpp`
@@ -390,6 +391,15 @@ impl DmiQuirks {
     ///
     /// Every near miss (typo, prefix mismatch, different revision) strictly fails the gate.
     pub fn exact_dmi_match(dmi: &DmiInfo, required: &DmiTuple) -> bool {
+        if required.sys_vendor.is_none()
+            && required.board_vendor.is_none()
+            && required.product_name.is_none()
+            && required.product_sku.is_none()
+            && required.board_name.is_none()
+            && required.board_version.is_none()
+        {
+            return false;
+        }
         if let Some(v) = required.sys_vendor {
             if dmi.sys_vendor != v {
                 return false;
@@ -546,6 +556,9 @@ impl ChassisProfile {
 /// Known MECHREVO Intel `X6AR5*` DMI `board_name` values (excluding the exact 4-field
 /// `YAOSHI Series-X6AR55xY` tuple which is gated strictly on all 4 DMI fields).
 const MECHREVO_INTEL_BOARD_NAMES: &[&str] = &[
+    "X6AR55xY",
+    "X6AR55xY_mLED",
+    "YAOSHI Series-X6AR55xY_mLED",
     "X6AR5xxY",
     "X6AR5xxY_mLED",
     "YAOSHI Series-X6AR5xxY",
@@ -566,11 +579,17 @@ fn match_mechrevo_expanded_board(dmi: &DmiInfo) -> Option<UniwillDeviceID> {
     if classify_manufacturer(&dmi.sys_vendor, &dmi.board_vendor) != LaptopManufacturer::Mechrevo {
         return None;
     }
-    let board = dmi.board_name.as_str();
-    if MECHREVO_INTEL_BOARD_NAMES.contains(&board) {
+    let board = dmi.board_name.trim();
+    if MECHREVO_INTEL_BOARD_NAMES
+        .iter()
+        .any(|name| board.eq_ignore_ascii_case(name))
+    {
         return Some(UniwillDeviceID::STELLARIS16I07);
     }
-    if MECHREVO_AMD_BOARD_NAMES.contains(&board) {
+    if MECHREVO_AMD_BOARD_NAMES
+        .iter()
+        .any(|name| board.eq_ignore_ascii_case(name))
+    {
         return Some(UniwillDeviceID::STELLARIS16A07);
     }
     None
@@ -720,6 +739,7 @@ pub fn identify_device(
         "IBM15A10" => return Some(UniwillDeviceID::IBM15A10),
         "SIRIUS1601" => return Some(UniwillDeviceID::SIRIUS1601),
         "SIRIUS1602" => return Some(UniwillDeviceID::SIRIUS1602),
+        "X6FR559Y" => return Some(UniwillDeviceID::PCS_X6FR559Y),
         _ => {}
     }
 
@@ -755,14 +775,18 @@ pub fn is_water_cooler_supported(device_id: Option<UniwillDeviceID>) -> bool {
 /// Checks if cTGP adjustment is supported.
 pub fn is_ctgp_supported(device_id: Option<UniwillDeviceID>, sysfs: Option<&dyn Sysfs>) -> bool {
     if let Some(id) = device_id {
-        !CTGP_HIDDEN_DEVICES.contains(&id)
-    } else if let Some(s) = sysfs {
-        s.exists(Path::new(
-            "/sys/devices/platform/tuxedo_nvidia_power_ctrl/ctgp_offset",
-        ))
-    } else {
-        false
+        if CTGP_HIDDEN_DEVICES.contains(&id) {
+            return false;
+        }
     }
+    if let Some(s) = sysfs {
+        return s.exists(Path::new(
+            "/sys/devices/platform/tuxedo_nvidia_power_ctrl/ctgp_offset",
+        )) || s.exists(Path::new(
+            "/sys/devices/platform/tuxedo_nvidia_ctgp/ctgp_offset",
+        ));
+    }
+    device_id.is_some()
 }
 
 /// Checks if Intel HWP dynamic boost is supported.
@@ -785,6 +809,7 @@ pub fn detect_device_capabilities(
 
     match vendor {
         DeviceVendor::Clevo => {
+            let ctgp = is_ctgp_supported(None, sysfs);
             let hwp = sysfs.map(is_hwp_dynamic_boost_supported).unwrap_or(false);
             DeviceCapabilities {
                 vendor,
@@ -799,12 +824,13 @@ pub fn detect_device_capabilities(
                 touchpad_switch: true,
                 water_cooler_supported: false,
                 charging_thresholds: false,
-                ctgp_supported: false,
+                ctgp_supported: ctgp,
                 hwp_dynamic_boost_supported: hwp,
             }
         }
         DeviceVendor::Uniwill => {
-            let device_id = dmi.and_then(|d| identify_device(d, Some(hardware)));
+            let empty_dmi = DmiInfo::default();
+            let device_id = identify_device(dmi.unwrap_or(&empty_dmi), Some(hardware));
             let min_speed = hardware
                 .read_i32(requests::R_UW_FANS_MIN_SPEED)
                 .unwrap_or(0);

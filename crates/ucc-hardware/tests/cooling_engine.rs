@@ -1,10 +1,11 @@
 use std::time::{Duration, Instant};
 use ucc_core::{
-    FanControlLogic, FanLogicType, FanPoint, FanProfile, TemperatureFilter, TemporaryFanCurves,
+    FanControlLogic, FanLogicType, FanPoint, FanProfile, PumpPoint, TemperatureFilter,
+    TemporaryFanCurves,
 };
 use ucc_hardware::{
     CoolerCommand, CoolerController, CoolerError, CoolerMode, FanController, MockBleTransport,
-    MockPlatformBackend, PlatformWrite, PumpVoltage, RgbState, BLE_WRITE_GAP,
+    MockPlatformBackend, PlatformWrite, PumpTarget, PumpVoltage, RgbState, BLE_WRITE_GAP,
 };
 
 fn sample_fan_profile() -> FanProfile {
@@ -294,4 +295,85 @@ fn ta_02_cooler_rejected_manual_command_preserves_auto_mode() {
     );
     assert_eq!(ctrl.mode(), CoolerMode::Auto);
     assert_eq!(ctrl.pending_len(), 0);
+}
+
+#[test]
+fn pump_stabilizer_integration_disconnect_suspend_reset_and_auto_override_sync() {
+    let profile = FanProfile {
+        table_water_cooler_fan: vec![FanPoint::new(35, 30), FanPoint::new(70, 80)],
+        table_pump: vec![
+            PumpPoint::new(35, 1), // 7V
+            PumpPoint::new(50, 2), // 8V
+            PumpPoint::new(65, 3), // 11V
+        ],
+        ..Default::default()
+    };
+
+    let mut ctrl = CoolerController::new();
+    let t0 = Instant::now();
+
+    // 1. Initial reading at 68C starts immediately at 11V.
+    ctrl.apply_profile_temperature_at(&profile, 68, false, t0)
+        .unwrap();
+    assert_eq!(
+        ctrl.desired_pump_target(),
+        PumpTarget::Voltage(PumpVoltage::V11)
+    );
+
+    // 2. Drop to 40C for 5s (< 15s step-down dwell): stays 11V while connected.
+    for sec in 1..=5 {
+        ctrl.apply_profile_temperature_at(&profile, 40, false, t0 + Duration::from_secs(sec))
+            .unwrap();
+    }
+    assert_eq!(
+        ctrl.desired_pump_target(),
+        PumpTarget::Voltage(PumpVoltage::V11)
+    );
+
+    // 3. on_disconnected() resets PumpStabilizer so the next reading applies immediately.
+    ctrl.on_disconnected();
+    ctrl.apply_profile_temperature_at(&profile, 40, false, t0 + Duration::from_secs(6))
+        .unwrap();
+    assert_eq!(
+        ctrl.desired_pump_target(),
+        PumpTarget::Voltage(PumpVoltage::V7)
+    );
+
+    // 4. Explicit Auto override syncs PumpStabilizer baseline via sync_current():
+    //    overriding to 11V in Auto means a 1s reading at 40C does NOT immediately snap back to 7V.
+    ctrl.set_pump_voltage(PumpVoltage::V11).unwrap();
+    assert_eq!(
+        ctrl.desired_pump_target(),
+        PumpTarget::Voltage(PumpVoltage::V11)
+    );
+    ctrl.apply_profile_temperature_at(&profile, 40, false, t0 + Duration::from_secs(7))
+        .unwrap();
+    assert_eq!(
+        ctrl.desired_pump_target(),
+        PumpTarget::Voltage(PumpVoltage::V11)
+    );
+
+    // 5. Explicit turn_off_pump() in Auto also syncs baseline to Off so a 1s spike at 52C
+    //    waits for the 3s step-up dwell rather than snapping immediately.
+    ctrl.turn_off_pump().unwrap();
+    assert_eq!(
+        ctrl.desired_pump_target(),
+        PumpTarget::Voltage(PumpVoltage::Off)
+    );
+    ctrl.apply_profile_temperature_at(&profile, 52, false, t0 + Duration::from_secs(8))
+        .unwrap();
+    assert_eq!(
+        ctrl.desired_pump_target(),
+        PumpTarget::Voltage(PumpVoltage::Off)
+    );
+
+    // 6. on_prepare_for_sleep(true) resets PumpStabilizer so wake applies fresh temperature immediately.
+    ctrl.on_prepare_for_sleep(true);
+    ctrl.on_prepare_for_sleep(false);
+    ctrl.apply_profile_temperature_at(&profile, 55, false, t0 + Duration::from_secs(9))
+        .unwrap();
+    assert_eq!(
+        ctrl.desired_pump_target(),
+        PumpTarget::Voltage(PumpVoltage::V8)
+    );
 }

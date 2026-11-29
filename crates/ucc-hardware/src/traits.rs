@@ -49,13 +49,19 @@ pub enum HardwareIoWrite {
 }
 
 /// Thread-safe mock implementation of `HardwareIo` with a write journal.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct MockHardwareIo {
     pub available: AtomicBool,
     pub i32_reads: Mutex<HashMap<u64, i32>>,
     pub str_reads: Mutex<HashMap<u64, String>>,
     pub error_requests: Mutex<HashSet<u64>>,
     pub journal: Arc<Mutex<Vec<HardwareIoWrite>>>,
+}
+
+impl Default for MockHardwareIo {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl MockHardwareIo {
@@ -204,9 +210,14 @@ impl HardwareIo for MockHardwareIo {
         Ok(())
     }
 
-    fn read_str(&self, request: u64, _max_len: usize) -> Result<String, IoctlError> {
+    fn read_str(&self, request: u64, max_len: usize) -> Result<String, IoctlError> {
         if !self.is_available() {
             return Err(IoctlError::DeviceUnavailable);
+        }
+        if max_len == 0 {
+            return Err(IoctlError::PreconditionFailed(
+                "Buffer length must be greater than zero",
+            ));
         }
         if self
             .error_requests
@@ -291,27 +302,75 @@ fn sysfs_error_to_io(err: crate::sysfs::SysfsError) -> std::io::Error {
     }
 }
 
+/// Sandboxed `Sysfs` implementation pinned to a specific [`crate::sysfs::SysfsRoot`].
+#[derive(Debug, Clone)]
+pub struct ScopedSysfs {
+    root: crate::sysfs::SysfsRoot,
+}
+
+impl ScopedSysfs {
+    pub fn new(root: crate::sysfs::SysfsRoot) -> Self {
+        Self { root }
+    }
+
+    pub fn with_root(path: impl Into<PathBuf>) -> Self {
+        Self {
+            root: crate::sysfs::SysfsRoot::custom(path),
+        }
+    }
+
+    pub fn root(&self) -> &crate::sysfs::SysfsRoot {
+        &self.root
+    }
+}
+
+impl Sysfs for ScopedSysfs {
+    fn read(&self, path: &Path) -> Result<String, std::io::Error> {
+        self.root.read_string(path).map_err(sysfs_error_to_io)
+    }
+
+    fn write(&self, path: &Path, content: &str) -> Result<(), std::io::Error> {
+        self.root
+            .write_string(path, content)
+            .map_err(sysfs_error_to_io)
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        self.root.exists(path)
+    }
+
+    fn read_dir(&self, path: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
+        self.root.read_dir(path).map_err(sysfs_error_to_io)
+    }
+}
+
 fn sysfs_root_and_target(
     path: &Path,
 ) -> Result<(crate::sysfs::SysfsRoot, PathBuf), std::io::Error> {
     if path.starts_with("/sys") || path.starts_with("/proc") {
         return Ok((crate::sysfs::SysfsRoot::production(), path.to_path_buf()));
     }
-    let parent = path.parent().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!("Path has no parent directory: {}", path.display()),
-        )
-    })?;
-    let file_name = path.file_name().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("Path has no file name: {}", path.display()),
-        )
-    })?;
-    Ok((
-        crate::sysfs::SysfsRoot::custom(parent),
-        PathBuf::from(file_name),
+    #[cfg(any(test, debug_assertions))]
+    {
+        let temp_dir = std::env::temp_dir();
+        let canon_temp = std::fs::canonicalize(&temp_dir).unwrap_or_else(|_| temp_dir.clone());
+        for base in [&canon_temp, &temp_dir] {
+            if let Ok(rel) = path.strip_prefix(base) {
+                if !rel.as_os_str().is_empty() {
+                    return Ok((
+                        crate::sysfs::SysfsRoot::custom(canon_temp.clone()),
+                        rel.to_path_buf(),
+                    ));
+                }
+            }
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        format!(
+            "Unsafe sysfs path outside /sys and /proc: {}",
+            path.display()
+        ),
     ))
 }
 
@@ -501,6 +560,12 @@ impl Sysfs for MockSysfs {
             ));
         }
         let files = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        if files.contains_key(path) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotADirectory,
+                format!("Path is not a directory: {}", path.display()),
+            ));
+        }
         let mut results = HashSet::new();
         for key in files.keys() {
             if let Ok(rel) = key.strip_prefix(path) {
@@ -509,7 +574,7 @@ impl Sysfs for MockSysfs {
                 }
             }
         }
-        if results.is_empty() && !files.keys().any(|k| k == path) {
+        if results.is_empty() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 format!("Directory not found: {}", path.display()),

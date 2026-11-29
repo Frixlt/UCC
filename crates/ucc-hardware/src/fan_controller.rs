@@ -32,6 +32,7 @@ pub struct FanTickSnapshot {
 pub struct FanController {
     base_profile: FanProfile,
     fan_logics: Vec<FanControlLogic>,
+    seen_valid_sensor: Vec<bool>,
     same_speed: bool,
     temporary_curves: Option<TemporaryFanCurves>,
     was_control_enabled: bool,
@@ -52,7 +53,10 @@ impl FanController {
         if fan_count == 0 && backend.is_available() {
             if let Ok(temp) = backend.read_fan_temp(0) {
                 if (0..=150).contains(&temp) {
-                    fan_count = 2;
+                    fan_count = match backend.read_fan_temp(1) {
+                        Ok(t1) if (0..=150).contains(&t1) => 2,
+                        _ => 1,
+                    };
                 }
             }
         }
@@ -72,6 +76,7 @@ impl FanController {
 
         Self {
             base_profile: profile,
+            seen_valid_sensor: vec![false; fan_logics.len()],
             fan_logics,
             same_speed,
             temporary_curves: None,
@@ -207,6 +212,7 @@ impl FanController {
             match backend.read_fan_temp(i) {
                 Ok(temp) if (0..=150).contains(&temp) => {
                     temps_c.push(Some(temp));
+                    self.seen_valid_sensor[i] = true;
                     *slot = self.fan_logics[i].report_temperature_checked(temp);
                 }
                 _ => temps_c.push(None),
@@ -248,10 +254,14 @@ impl FanController {
 
         self.was_control_enabled = true;
 
-        // Fail-safe check (`W1-03`, `TA-01`): if ANY fan channel's sensor failed/is out-of-range
-        // or lacks a curve, fall back the entire fan bank to firmware auto rather than commanding
-        // 0% to an unmonitored channel or borrowing another channel's cold temperature.
-        let has_failed_sensor = temps_c.iter().any(Option::is_none);
+        // Fail-safe check (`W1-03`, `TA-01`): if ANY previously active fan channel's sensor
+        // failed/is out-of-range, all sensors are absent, or a monitored channel lacks a curve,
+        // fall back the entire fan bank to firmware auto rather than commanding 0% to an
+        // unmonitored channel or borrowing another channel's cold temperature.
+        let has_failed_sensor = temps_c
+            .iter()
+            .zip(self.seen_valid_sensor.iter())
+            .any(|(t, &seen)| seen && t.is_none());
         let has_missing_curve = temps_c
             .iter()
             .zip(calculated_speeds.iter())
@@ -274,13 +284,18 @@ impl FanController {
             };
         };
 
-        let mut target_speeds = Vec::with_capacity(count);
-        for calc in &calculated_speeds {
-            let target = match calc {
-                Some(spd) if !self.same_speed => *spd,
-                _ => highest_speed,
-            };
-            target_speeds.push(target);
+        let mut target_speeds: Vec<Option<u8>> = Vec::with_capacity(count);
+        for (temp, calc) in temps_c.iter().zip(calculated_speeds.iter()) {
+            if temp.is_none() {
+                // Unpopulated fan channel (never reported a valid sensor): skip manual writes.
+                target_speeds.push(None);
+            } else {
+                let target = match calc {
+                    Some(spd) if !self.same_speed => *spd,
+                    _ => highest_speed,
+                };
+                target_speeds.push(Some(target));
+            }
         }
 
         let probing_recovery = if self.write_failsafe_active {
@@ -296,7 +311,7 @@ impl FanController {
                     timestamp_ms,
                     temps_c,
                     speeds_percent: vec![None; count],
-                    calculated_speeds: target_speeds.into_iter().map(Some).collect(),
+                    calculated_speeds: target_speeds,
                     fallback_auto: self.in_failsafe_auto,
                 };
             }
@@ -309,17 +324,21 @@ impl FanController {
 
         let mut speeds_percent = Vec::with_capacity(count);
         let mut any_write_failed = false;
-        for (i, &target) in target_speeds.iter().enumerate() {
+        for (i, &target_opt) in target_speeds.iter().enumerate() {
             if is_cancelled() {
                 speeds_percent.resize(count, None);
                 return FanTickSnapshot {
                     timestamp_ms,
                     temps_c,
                     speeds_percent,
-                    calculated_speeds: target_speeds.into_iter().map(Some).collect(),
+                    calculated_speeds: target_speeds,
                     fallback_auto: false,
                 };
             }
+            let Some(target) = target_opt else {
+                speeds_percent.push(None);
+                continue;
+            };
             match backend.set_fan_speed_percent(i, target) {
                 Ok(()) => {
                     let measured = backend.read_fan_speed_percent(i).ok().unwrap_or(target);
@@ -343,7 +362,7 @@ impl FanController {
                     timestamp_ms,
                     temps_c,
                     speeds_percent: vec![None; count],
-                    calculated_speeds: target_speeds.into_iter().map(Some).collect(),
+                    calculated_speeds: target_speeds,
                     fallback_auto: self.in_failsafe_auto,
                 };
             }
@@ -355,7 +374,7 @@ impl FanController {
             timestamp_ms,
             temps_c,
             speeds_percent,
-            calculated_speeds: target_speeds.into_iter().map(Some).collect(),
+            calculated_speeds: target_speeds,
             fallback_auto: false,
         }
     }
@@ -423,15 +442,27 @@ impl FanWorkerHandle {
             guard.stopped = true;
             cvar.notify_all();
         }
+        let mut restored = false;
         let res = if let Some(handle) = self.join_handle.take() {
             match handle.await {
-                Ok(res) => res,
-                Err(_) => Err(PlatformError::Unavailable),
+                Ok(Ok(())) => {
+                    restored = true;
+                    Ok(())
+                }
+                Ok(Err(e)) => Err(e),
+                Err(_) => {
+                    let _io_guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if self.backend.set_fans_auto().is_ok() {
+                        restored = true;
+                    }
+                    Err(PlatformError::Unavailable)
+                }
             }
         } else {
+            restored = true;
             Ok(())
         };
-        self.shutdown_completed = true;
+        self.shutdown_completed = restored;
         res
     }
 }

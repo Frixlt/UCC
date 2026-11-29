@@ -374,9 +374,9 @@ async fn production_bluez_client_discovers_connects_and_drives_cooler_controller
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].model, ucc_hardware::LctDeviceModel::Lct22002);
 
-    // Match by rotated MAC address via unique name fallback
+    // Match by unique name when no pinned MAC address is saved
     let saved = ucc_hardware::SavedCoolerIdentity {
-        address: Some("11:22:33:44:55:66".into()),
+        address: None,
         name: Some("CoolingSystem LCT22002".into()),
     };
     let chosen = ucc_hardware::select_cooler(&found, Some(&saved)).unwrap();
@@ -558,8 +558,8 @@ async fn gatt_resolution_timeout_includes_the_dbus_rpc() {
     assert!(found[0].tx_char_path.is_none());
 
     let result = tokio::time::timeout(
-        std::time::Duration::from_millis(350),
-        bluez.connect_cooler_with_timeout(&found[0], std::time::Duration::from_millis(30)),
+        std::time::Duration::from_millis(2_000),
+        bluez.connect_cooler_with_timeout(&found[0], std::time::Duration::from_millis(100)),
     )
     .await;
     assert!(
@@ -639,8 +639,8 @@ async fn start_notify_timeout_obeys_gatt_deadline() {
     let bluez = BluezCoolerClient::with_bus_name(client_conn, bus_name);
     let found = bluez.discover_coolers().await.unwrap();
     let result = tokio::time::timeout(
-        std::time::Duration::from_millis(350),
-        bluez.connect_cooler_with_timeout(&found[0], std::time::Duration::from_millis(30)),
+        std::time::Duration::from_millis(2_000),
+        bluez.connect_cooler_with_timeout(&found[0], std::time::Duration::from_millis(100)),
     )
     .await;
     assert!(

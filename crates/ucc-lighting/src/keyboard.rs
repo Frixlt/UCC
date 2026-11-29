@@ -312,8 +312,11 @@ impl KeyboardBacklightController {
             .or_else(|| self.current_states.first().map(|s| s.brightness as u32));
         let buffer_guard = BufferInputGuard::acquire(Arc::clone(&self.transport))?;
 
+        let max_b_u8 = caps.max_brightness.min(u8::MAX as u32) as u8;
+        let target_brightness = (states[0].brightness as u32).min(caps.max_brightness);
+        let clamped_brightness = target_brightness.min(u8::MAX as u32) as u8;
+
         let write_res = (|| -> Result<(), LightingError> {
-            let target_brightness = (states[0].brightness as u32).min(caps.max_brightness);
             self.transport
                 .write_keyboard_brightness(target_brightness)?;
 
@@ -334,15 +337,24 @@ impl KeyboardBacklightController {
         release_res?;
 
         if states.len() < self.current_states.len() {
-            let shared_brightness = states[0].brightness;
             for (idx, state) in states.iter().enumerate() {
-                self.current_states[idx] = *state;
+                let mut clamped = *state;
+                clamped.brightness = state.brightness.min(max_b_u8);
+                self.current_states[idx] = clamped;
             }
             for untouched in &mut self.current_states[states.len()..] {
-                untouched.brightness = shared_brightness;
+                untouched.brightness = clamped_brightness;
             }
         } else {
-            self.current_states = states.to_vec();
+            self.current_states = states
+                .iter()
+                .map(|state| KeyboardBacklightState {
+                    brightness: state.brightness.min(max_b_u8),
+                    red: state.red,
+                    green: state.green,
+                    blue: state.blue,
+                })
+                .collect();
         }
         Ok(())
     }

@@ -40,16 +40,17 @@ pub mod ec_reg {
     pub const CPU_TEMP_C: u16 = 0x043E;
     pub const GPU_TEMP_C: u16 = 0x044F;
     pub const PERF_MODE: u16 = 0x0752;
-    pub const FAN_BOOST: u16 = 0x0753;
-    pub const PL1_WATTS: u16 = 0x0740;
-    pub const PL2_WATTS: u16 = 0x0741;
-    pub const PL4_WATTS: u16 = 0x0742;
-    pub const CTGP_OFFSET_WATTS: u16 = 0x0748;
-    pub const DYNAMIC_BOOST_WATTS: u16 = 0x0749;
-    pub const FN_LOCK: u16 = 0x0760;
+    pub const FAN_BOOST: u16 = 0x0751;
+    pub const FAN_BOOST_BIT: u8 = 1 << 6;
+    pub const PL1_WATTS: u16 = 0x0783;
+    pub const PL2_WATTS: u16 = 0x0784;
+    pub const PL4_WATTS: u16 = 0x0785;
+    pub const CTGP_OFFSET_WATTS: u16 = 0x0744;
+    pub const DYNAMIC_BOOST_WATTS: u16 = 0x0746;
+    pub const FN_LOCK: u16 = 0x074E;
     pub const WEBCAM_SWITCH: u16 = 0x0761;
-    pub const LIGHTBAR_POWER: u16 = 0x0780;
-    pub const CHARGE_START_THRESHOLD: u16 = 0x07B8;
+    pub const LIGHTBAR_POWER: u16 = 0x0748;
+    pub const CHARGE_START_THRESHOLD: u16 = 0x07D0;
     pub const CHARGE_END_THRESHOLD: u16 = 0x07B9;
 }
 
@@ -102,7 +103,7 @@ pub const WINDOWS_WMI_CAPABILITY_MATRIX: &[WmiFeatureSupport] = &[
         feature: WmiFeature::FanBoost,
         requirement: DriverRequirement::DriverlessWmiAcpi,
         transport_path: r"root\WMI:AcpiTest_MULong::GetSetULong (wmiacpi.sys)",
-        notes: "EC register 0x0753",
+        notes: "EC register 0x0751 BIT(6)",
     },
     WmiFeatureSupport {
         feature: WmiFeature::TempSensors,
@@ -120,25 +121,25 @@ pub const WINDOWS_WMI_CAPABILITY_MATRIX: &[WmiFeatureSupport] = &[
         feature: WmiFeature::TdpPl1Pl2Pl4,
         requirement: DriverRequirement::DriverlessWmiAcpi,
         transport_path: r"root\WMI:AcpiTest_MULong::GetSetULong (wmiacpi.sys)",
-        notes: "EC registers 0x0740..=0x0742",
+        notes: "EC registers 0x0783..=0x0785",
     },
     WmiFeatureSupport {
         feature: WmiFeature::CtgpDynamicBoost,
         requirement: DriverRequirement::DriverlessWmiAcpi,
         transport_path: r"root\WMI:AcpiTest_MULong::GetSetULong (wmiacpi.sys)",
-        notes: "EC registers 0x0748 (cTGP), 0x0749 (Dynamic Boost)",
+        notes: "EC registers 0x0744 (cTGP), 0x0746 (Dynamic Boost)",
     },
     WmiFeatureSupport {
         feature: WmiFeature::ChargeThresholds,
         requirement: DriverRequirement::DriverlessWmiAcpi,
         transport_path: r"root\WMI:AcpiTest_MULong::GetSetULong (wmiacpi.sys)",
-        notes: "EC registers 0x07B8 (start), 0x07B9 (end)",
+        notes: "EC registers 0x07D0 (start), 0x07B9 (end)",
     },
     WmiFeatureSupport {
         feature: WmiFeature::FnLock,
         requirement: DriverRequirement::DriverlessWmiAcpi,
         transport_path: r"root\WMI:AcpiTest_MULong::GetSetULong (wmiacpi.sys)",
-        notes: "EC register 0x0760",
+        notes: "EC register 0x074E",
     },
     WmiFeatureSupport {
         feature: WmiFeature::WebcamSwitch,
@@ -150,7 +151,7 @@ pub const WINDOWS_WMI_CAPABILITY_MATRIX: &[WmiFeatureSupport] = &[
         feature: WmiFeature::LightbarPower,
         requirement: DriverRequirement::DriverlessWmiAcpi,
         transport_path: r"root\WMI:AcpiTest_MULong::GetSetULong (wmiacpi.sys)",
-        notes: "EC register 0x0780",
+        notes: "EC register 0x0748",
     },
     WmiFeatureSupport {
         feature: WmiFeature::OemMethodPwup,
@@ -465,7 +466,7 @@ impl WindowsWmiEcBackend {
         }
     }
 
-    /// Reads battery charge `(start_percent, end_percent)` thresholds (`0x07B8`/`0x07B9`).
+    /// Reads battery charge `(start_percent, end_percent)` thresholds (`0x07D0`/`0x07B9`).
     pub fn read_charge_thresholds(&self) -> Result<(u8, u8), PlatformError> {
         let start = self
             .transport
@@ -474,10 +475,10 @@ impl WindowsWmiEcBackend {
         Ok((start, end))
     }
 
-    /// Writes battery charge `(start_percent, end_percent)` thresholds (`0x07B8`/`0x07B9`).
+    /// Writes battery charge `(start_percent, end_percent)` thresholds (`0x07D0`/`0x07B9`).
     ///
-    /// Enforces `20..=100` bounds for both values and `start_percent < end_percent`, rolling back
-    /// the start register if the second write fails.
+    /// Enforces `20..=100` bounds for both values and `start_percent < end_percent`, ordering
+    /// writes so `start < end` holds transiently and rolling back the first write on failure.
     pub fn set_charge_thresholds(
         &self,
         start_percent: u8,
@@ -502,28 +503,49 @@ impl WindowsWmiEcBackend {
             .transport
             .read_ec_byte(ec_reg::CHARGE_START_THRESHOLD)
             .ok();
-        self.transport
-            .write_ec_byte(ec_reg::CHARGE_START_THRESHOLD, start_percent)?;
-        if let Err(err) = self
+        let prev_end = self
             .transport
-            .write_ec_byte(ec_reg::CHARGE_END_THRESHOLD, end_percent)
-        {
-            if let Some(prev) = prev_start {
-                let _ = self
-                    .transport
-                    .write_ec_byte(ec_reg::CHARGE_START_THRESHOLD, prev);
+            .read_ec_byte(ec_reg::CHARGE_END_THRESHOLD)
+            .ok();
+        let current_end = prev_end.unwrap_or(MAX_CHARGE_THRESHOLD_PERCENT);
+        if start_percent >= current_end {
+            self.transport
+                .write_ec_byte(ec_reg::CHARGE_END_THRESHOLD, end_percent)?;
+            if let Err(err) = self
+                .transport
+                .write_ec_byte(ec_reg::CHARGE_START_THRESHOLD, start_percent)
+            {
+                if let Some(prev) = prev_end {
+                    let _ = self
+                        .transport
+                        .write_ec_byte(ec_reg::CHARGE_END_THRESHOLD, prev);
+                }
+                return Err(err);
             }
-            return Err(err);
+        } else {
+            self.transport
+                .write_ec_byte(ec_reg::CHARGE_START_THRESHOLD, start_percent)?;
+            if let Err(err) = self
+                .transport
+                .write_ec_byte(ec_reg::CHARGE_END_THRESHOLD, end_percent)
+            {
+                if let Some(prev) = prev_start {
+                    let _ = self
+                        .transport
+                        .write_ec_byte(ec_reg::CHARGE_START_THRESHOLD, prev);
+                }
+                return Err(err);
+            }
         }
         Ok(())
     }
 
-    /// Reads the Fn-Lock hardware switch state (`0x0760`).
+    /// Reads the Fn-Lock hardware switch state (`0x074E`).
     pub fn read_fn_lock(&self) -> Result<bool, PlatformError> {
         Ok(self.transport.read_ec_byte(ec_reg::FN_LOCK)? != 0)
     }
 
-    /// Sets the Fn-Lock hardware switch state (`0x0760`).
+    /// Sets the Fn-Lock hardware switch state (`0x074E`).
     pub fn set_fn_lock(&self, enabled: bool) -> Result<(), PlatformError> {
         self.transport
             .write_ec_byte(ec_reg::FN_LOCK, u8::from(enabled))
@@ -540,45 +562,50 @@ impl WindowsWmiEcBackend {
             .write_ec_byte(ec_reg::WEBCAM_SWITCH, u8::from(enabled))
     }
 
-    /// Reads the chassis lightbar power rail switch (`0x0780`).
+    /// Reads the chassis lightbar power rail switch (`0x0748`).
     pub fn read_lightbar_power(&self) -> Result<bool, PlatformError> {
         Ok(self.transport.read_ec_byte(ec_reg::LIGHTBAR_POWER)? != 0)
     }
 
-    /// Enables or disables the chassis lightbar power rail (`0x0780`).
+    /// Enables or disables the chassis lightbar power rail (`0x0748`).
     pub fn set_lightbar_power(&self, enabled: bool) -> Result<(), PlatformError> {
         self.transport
             .write_ec_byte(ec_reg::LIGHTBAR_POWER, u8::from(enabled))
     }
 
-    /// Reads the EC Fan Boost mode state (`0x0753`).
+    /// Reads the EC Fan Boost mode state (`0x0751 BIT(6)`).
     pub fn read_fan_boost(&self) -> Result<bool, PlatformError> {
-        Ok(self.transport.read_ec_byte(ec_reg::FAN_BOOST)? != 0)
+        Ok((self.transport.read_ec_byte(ec_reg::FAN_BOOST)? & ec_reg::FAN_BOOST_BIT) != 0)
     }
 
-    /// Enables or disables EC Fan Boost mode (`0x0753`).
+    /// Enables or disables EC Fan Boost mode (`0x0751 BIT(6)`), preserving other bits.
     pub fn set_fan_boost(&self, enabled: bool) -> Result<(), PlatformError> {
-        self.transport
-            .write_ec_byte(ec_reg::FAN_BOOST, u8::from(enabled))
+        let current = self.transport.read_ec_byte(ec_reg::FAN_BOOST)?;
+        let next = if enabled {
+            current | ec_reg::FAN_BOOST_BIT
+        } else {
+            current & !ec_reg::FAN_BOOST_BIT
+        };
+        self.transport.write_ec_byte(ec_reg::FAN_BOOST, next)
     }
 
-    /// Reads the dGPU cTGP offset in watts (`0x0748`).
+    /// Reads the dGPU cTGP offset in watts (`0x0744`).
     pub fn read_ctgp_offset_watts(&self) -> Result<u8, PlatformError> {
         self.transport.read_ec_byte(ec_reg::CTGP_OFFSET_WATTS)
     }
 
-    /// Writes the dGPU cTGP offset in watts (`0x0748`).
+    /// Writes the dGPU cTGP offset in watts (`0x0744`).
     pub fn set_ctgp_offset_watts(&self, watts: u8) -> Result<(), PlatformError> {
         self.transport
             .write_ec_byte(ec_reg::CTGP_OFFSET_WATTS, watts)
     }
 
-    /// Reads the dGPU Dynamic Boost budget in watts (`0x0749`).
+    /// Reads the dGPU Dynamic Boost budget in watts (`0x0746`).
     pub fn read_dynamic_boost_watts(&self) -> Result<u8, PlatformError> {
         self.transport.read_ec_byte(ec_reg::DYNAMIC_BOOST_WATTS)
     }
 
-    /// Writes the dGPU Dynamic Boost budget in watts (`0x0749`).
+    /// Writes the dGPU Dynamic Boost budget in watts (`0x0746`).
     pub fn set_dynamic_boost_watts(&self, watts: u8) -> Result<(), PlatformError> {
         self.transport
             .write_ec_byte(ec_reg::DYNAMIC_BOOST_WATTS, watts)
@@ -645,14 +672,13 @@ impl PlatformBackend for WindowsWmiEcBackend {
         }
         let reg = Self::fan_duty_reg(fan_idx)?;
         let ec_duty = ((u16::from(percent) * 200) / 100) as u8;
-        let prev_mode = self
-            .transport
-            .read_ec_byte(ec_reg::FAN_MANUAL_MODE)
-            .unwrap_or(0);
+        let prev_mode = self.transport.read_ec_byte(ec_reg::FAN_MANUAL_MODE).ok();
         self.transport.write_ec_byte(ec_reg::FAN_MANUAL_MODE, 1)?;
         if let Err(err) = self.transport.write_ec_byte(reg, ec_duty) {
-            if prev_mode == 0 {
-                let _ = self.transport.write_ec_byte(ec_reg::FAN_MANUAL_MODE, 0);
+            if let Some(prev) = prev_mode {
+                if prev != 1 {
+                    let _ = self.transport.write_ec_byte(ec_reg::FAN_MANUAL_MODE, prev);
+                }
             }
             return Err(err);
         }

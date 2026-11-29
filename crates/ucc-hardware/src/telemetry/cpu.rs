@@ -52,6 +52,12 @@ impl RaplEnergyCounter {
                 .and_then(|s| s.trim().parse::<u64>().ok());
         }
 
+        if let Some(t0) = self.prev_time {
+            if now <= t0 {
+                return None;
+            }
+        }
+
         let prev_e = self.prev_energy_uj.replace(curr);
         let prev_t = self.prev_time.replace(now);
 
@@ -67,7 +73,7 @@ impl RaplEnergyCounter {
             curr - prev
         } else {
             let max_range = self.max_energy_range_uj?;
-            if max_range > prev {
+            if max_range >= prev && curr <= max_range {
                 (max_range - prev).saturating_add(curr)
             } else {
                 return None;

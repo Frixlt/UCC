@@ -39,6 +39,7 @@ struct CachedCoreInfo {
     core_type: String,
     physical_core: u32,
     siblings: String,
+    probed: bool,
 }
 
 impl Default for CpuTopology {
@@ -91,12 +92,8 @@ impl CpuTopology {
                 (id, id.to_string())
             };
 
-            let cached_type = self
-                .cache
-                .get(&id)
-                .map(|c| c.core_type.clone())
-                .unwrap_or_default();
-            let probed_type = if online && (cached_type.is_empty() || cached_type == "unknown") {
+            let already_probed = self.cache.get(&id).is_some_and(|c| c.probed);
+            let probed_type = if online && !already_probed {
                 Some(self.probe_core_type(id))
             } else {
                 None
@@ -109,6 +106,7 @@ impl CpuTopology {
                 cached.siblings = siblings;
                 if let Some(t) = probed_type {
                     cached.core_type = t;
+                    cached.probed = true;
                 }
             }
 
@@ -118,11 +116,12 @@ impl CpuTopology {
                 cached.core_type.clone()
             };
 
-            let physical_core = if cached.physical_core != 0 || !cached.core_type.is_empty() {
-                cached.physical_core
-            } else {
-                id
-            };
+            let physical_core =
+                if cached.physical_core != 0 || cached.probed || !cached.core_type.is_empty() {
+                    cached.physical_core
+                } else {
+                    id
+                };
 
             let siblings = if cached.siblings.is_empty() {
                 id.to_string()

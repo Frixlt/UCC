@@ -35,14 +35,17 @@ const fn _io(type_: u32, nr: u32) -> u64 {
     _ioc(IOC_NONE, type_, nr, 0)
 }
 
-/// Helper for `_IOR(type, nr, pointer_type)` on 64-bit Linux (size = 8)
+/// Pointer size encoded in Tuxedo IO pointer-typed `_IOR`/`_IOW` requests.
+const PTR_SIZE: u32 = std::mem::size_of::<*const ()>() as u32;
+
+/// Helper for `_IOR(type, nr, pointer_type)` matching target pointer width.
 const fn _ior_ptr(type_: u32, nr: u32) -> u64 {
-    _ioc(IOC_READ, type_, nr, 8)
+    _ioc(IOC_READ, type_, nr, PTR_SIZE)
 }
 
-/// Helper for `_IOW(type, nr, pointer_type)` on 64-bit Linux (size = 8)
+/// Helper for `_IOW(type, nr, pointer_type)` matching target pointer width.
 const fn _iow_ptr(type_: u32, nr: u32) -> u64 {
-    _ioc(IOC_WRITE, type_, nr, 8)
+    _ioc(IOC_WRITE, type_, nr, PTR_SIZE)
 }
 
 pub mod magic {
@@ -142,7 +145,7 @@ fn is_valid_tuxedo_read_i32(request: u64) -> bool {
     }
     let dir = (request >> 30) & 3;
     let size = (request >> 16) & 0x3FFF;
-    if dir != IOC_READ as u64 || size != 8 {
+    if dir != IOC_READ as u64 || size != PTR_SIZE as u64 {
         return false;
     }
     matches!(
@@ -184,7 +187,7 @@ fn is_valid_tuxedo_write_i32(request: u64) -> bool {
     }
     let dir = (request >> 30) & 3;
     let size = (request >> 16) & 0x3FFF;
-    if dir != IOC_WRITE as u64 || size != 8 {
+    if dir != IOC_WRITE as u64 || size != PTR_SIZE as u64 {
         return false;
     }
     matches!(
@@ -226,7 +229,7 @@ fn is_valid_tuxedo_read_str(request: u64) -> bool {
     }
     let dir = (request >> 30) & 3;
     let size = (request >> 16) & 0x3FFF;
-    if dir != IOC_READ as u64 || size != 8 {
+    if dir != IOC_READ as u64 || size != PTR_SIZE as u64 {
         return false;
     }
     matches!(
@@ -453,7 +456,6 @@ impl TuxedoIoDevice {
 
     #[cfg(not(unix))]
     pub unsafe fn read_str(&self, _request: u64, _max_len: usize) -> Result<String, IoctlError> {
-        let _ = CStr::from_bytes_until_nul(b"\0");
         Err(IoctlError::DeviceUnavailable)
     }
 
@@ -484,7 +486,6 @@ impl TuxedoIoDevice {
 
     #[cfg(not(unix))]
     pub fn is_available(&self) -> bool {
-        let _ = &self.file;
         false
     }
 
@@ -775,9 +776,19 @@ pub fn set_perf_profile(
     }
     match vendor {
         crate::detection::DeviceVendor::Clevo => {
+            if !(0..=3).contains(&profile_code) {
+                return Err(IoctlError::PreconditionFailed(
+                    "Clevo performance profile code must be 0..=3",
+                ));
+            }
             hw.write_i32(requests::W_CL_PERF_PROFILE, profile_code)
         }
         crate::detection::DeviceVendor::Uniwill => {
+            if !(1..=3).contains(&profile_code) {
+                return Err(IoctlError::PreconditionFailed(
+                    "Uniwill performance profile code must be 1..=3",
+                ));
+            }
             hw.write_i32(requests::W_UW_PERF_PROF, profile_code)
         }
         crate::detection::DeviceVendor::Unsupported => Err(IoctlError::PreconditionFailed(

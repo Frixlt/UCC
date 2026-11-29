@@ -129,7 +129,7 @@ pub struct TelemetryCollector {
     config: TelemetryConfig,
     cpu_reader: CpuTelemetryReader,
     intel_igpu_rapl: Option<RaplEnergyCounter>,
-    intel_prev_hwmon_energy: Option<(u64, Instant)>,
+    intel_prev_hwmon_energy: Option<(PathBuf, u64, Instant)>,
     history: Arc<MetricsHistoryStore>,
     cycle_counter: u32,
     nvidia_cache: HashMap<String, DGpuSnapshot>,
@@ -402,28 +402,41 @@ impl TelemetryCollector {
         }
         if snap.power_w.is_none() {
             if let Some(curr_uj) = read_intel_igpu_energy_uj(self.sysfs.as_ref(), card_path) {
-                if let Some((prev_uj, prev_t)) = self.intel_prev_hwmon_energy {
-                    let dt = now.saturating_duration_since(prev_t).as_secs_f64();
-                    if dt > 0.0 && curr_uj >= prev_uj {
-                        let watts = (curr_uj - prev_uj) as f64 / 1_000_000.0 / dt;
-                        if watts.is_finite() && (0.0..=1000.0).contains(&watts) {
-                            snap.power_w = Some(watts);
+                let mut update_baseline = true;
+                if let Some((ref prev_card, prev_uj, prev_t)) = self.intel_prev_hwmon_energy {
+                    if prev_card.as_path() == card_path {
+                        if now <= prev_t {
+                            update_baseline = false;
+                        } else {
+                            let dt = now.saturating_duration_since(prev_t).as_secs_f64();
+                            if dt > 0.0 && curr_uj >= prev_uj {
+                                let watts = (curr_uj - prev_uj) as f64 / 1_000_000.0 / dt;
+                                if watts.is_finite() && (0.0..=1000.0).contains(&watts) {
+                                    snap.power_w = Some(watts);
+                                }
+                            }
                         }
                     }
                 }
-                self.intel_prev_hwmon_energy = Some((curr_uj, now));
+                if update_baseline {
+                    self.intel_prev_hwmon_energy = Some((card_path.to_path_buf(), curr_uj, now));
+                }
+            } else {
+                self.intel_prev_hwmon_energy = None;
             }
+        } else {
+            self.intel_prev_hwmon_energy = None;
         }
         snap
     }
 
     /// Polls NVIDIA dGPU respecting D3cold guard, BDF-keyed caching, and hardware freshness.
-    /// Returns `(snapshot, is_new_hw_measurement)`.
-    fn poll_nvidia_dgpu(&mut self, now: Instant) -> (Option<DGpuSnapshot>, bool) {
+    /// Returns `(nvidia_present, snapshot, is_new_hw_measurement)`.
+    fn poll_nvidia_dgpu(&mut self, now: Instant) -> (bool, Option<DGpuSnapshot>, bool) {
         let pci_root = self.pci_root();
         let Ok(mut entries) = self.sysfs.read_dir(&pci_root) else {
             self.nvidia_cache.clear();
-            return (None, false);
+            return (false, None, false);
         };
         entries.sort();
 
@@ -449,7 +462,7 @@ impl TelemetryCollector {
                 .sysfs
                 .read(&base.join("power/runtime_status"))
                 .unwrap_or_default();
-            if status.trim() == "active" {
+            if matches!(status.trim(), "active" | "unsupported") {
                 if let Some(bdf_str) = base.file_name().and_then(|n| n.to_str()) {
                     active_bdfs.insert(bdf_str.to_string());
                     active_devs.push((base.clone(), bdf_str.to_string()));
@@ -462,7 +475,7 @@ impl TelemetryCollector {
 
         if nvidia_devices.is_empty() {
             self.nvidia_cache.clear();
-            return (None, false);
+            return (false, None, false);
         }
 
         let Some((dev_path, bdf_str)) = active_devs.into_iter().next() else {
@@ -471,45 +484,17 @@ impl TelemetryCollector {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .map(str::to_string);
-            return (Some(DGpuSnapshot::sleeping_nvidia(first_bdf, now)), false);
-        };
-
-        let Some(ref nvml) = self.config.nvml else {
             return (
-                Some(DGpuSnapshot {
-                    vendor: GpuVendor::Nvidia,
-                    bdf: Some(bdf_str),
-                    is_sleeping: false,
-                    from_cache: false,
-                    d0_metrics_usage: true,
-                    temp_c: None,
-                    core_freq_mhz: None,
-                    max_core_freq_mhz: None,
-                    vram_freq_mhz: None,
-                    power_w: None,
-                    default_power_limit_w: None,
-                    max_power_limit_w: None,
-                    enforced_power_limit_w: None,
-                    compute_util_pct: None,
-                    memory_util_pct: None,
-                    vram_used_mib: None,
-                    vram_total_mib: None,
-                    perf_limit_reason: None,
-                    encoder_util_pct: None,
-                    decoder_util_pct: None,
-                    current_pstate: None,
-                    gr_clock_offset_mhz: None,
-                    mem_clock_offset_mhz: None,
-                    core_voltage_mv: None,
-                    collected_at: now,
-                }),
                 true,
+                Some(DGpuSnapshot::sleeping_nvidia(first_bdf, now)),
+                false,
             );
         };
 
         if !self.dgpu_d0_metrics {
             self.nvidia_cache.remove(&bdf_str);
             return (
+                true,
                 Some(DGpuSnapshot {
                     vendor: GpuVendor::Nvidia,
                     bdf: Some(bdf_str),
@@ -541,6 +526,40 @@ impl TelemetryCollector {
             );
         }
 
+        let Some(ref nvml) = self.config.nvml else {
+            return (
+                true,
+                Some(DGpuSnapshot {
+                    vendor: GpuVendor::Nvidia,
+                    bdf: Some(bdf_str),
+                    is_sleeping: false,
+                    from_cache: false,
+                    d0_metrics_usage: true,
+                    temp_c: None,
+                    core_freq_mhz: None,
+                    max_core_freq_mhz: None,
+                    vram_freq_mhz: None,
+                    power_w: None,
+                    default_power_limit_w: None,
+                    max_power_limit_w: None,
+                    enforced_power_limit_w: None,
+                    compute_util_pct: None,
+                    memory_util_pct: None,
+                    vram_used_mib: None,
+                    vram_total_mib: None,
+                    perf_limit_reason: None,
+                    encoder_util_pct: None,
+                    decoder_util_pct: None,
+                    current_pstate: None,
+                    gr_clock_offset_mhz: None,
+                    mem_clock_offset_mhz: None,
+                    core_voltage_mv: None,
+                    collected_at: now,
+                }),
+                true,
+            );
+        };
+
         if !nvidia_device_telemetry_due(self.sysfs.as_ref(), self.cycle_counter, &dev_path) {
             if let Some(cached) = self.nvidia_cache.get(&bdf_str) {
                 if now.saturating_duration_since(cached.collected_at)
@@ -548,16 +567,16 @@ impl TelemetryCollector {
                 {
                     let mut out = cached.clone();
                     out.from_cache = true;
-                    return (Some(out), false);
+                    return (true, Some(out), false);
                 }
             }
             self.nvidia_cache.remove(&bdf_str);
-            return (None, false);
+            return (true, None, false);
         }
 
         let Ok(snap) = nvml.get_telemetry_snapshot_by_bdf(&bdf_str) else {
             self.nvidia_cache.remove(&bdf_str);
-            return (None, false);
+            return (true, None, false);
         };
 
         let sample = DGpuSnapshot {
@@ -588,7 +607,7 @@ impl TelemetryCollector {
             collected_at: now,
         };
         self.nvidia_cache.insert(bdf_str, sample.clone());
-        (Some(sample), true)
+        (true, Some(sample), true)
     }
 
     fn discover_amd_dgpu(&self) -> Option<(PathBuf, Option<PathBuf>)> {
@@ -632,8 +651,8 @@ impl TelemetryCollector {
     }
 
     fn poll_dgpu(&mut self, now: Instant) -> (Option<DGpuSnapshot>, bool) {
-        let (nv, is_new) = self.poll_nvidia_dgpu(now);
-        if nv.is_some() {
+        let (nv_present, nv, is_new) = self.poll_nvidia_dgpu(now);
+        if nv_present {
             return (nv, is_new);
         }
 
@@ -655,6 +674,7 @@ impl TelemetryCollector {
                 amd_pci_dir
                     .file_name()
                     .and_then(|n| n.to_str())
+                    .filter(|&name| name != "device")
                     .map(str::to_string)
             });
 
@@ -664,6 +684,39 @@ impl TelemetryCollector {
                     vendor: GpuVendor::Amd,
                     bdf,
                     is_sleeping: true,
+                    from_cache: false,
+                    d0_metrics_usage: false,
+                    temp_c: None,
+                    core_freq_mhz: None,
+                    max_core_freq_mhz: None,
+                    vram_freq_mhz: None,
+                    power_w: None,
+                    default_power_limit_w: None,
+                    max_power_limit_w: None,
+                    enforced_power_limit_w: None,
+                    compute_util_pct: None,
+                    memory_util_pct: None,
+                    vram_used_mib: None,
+                    vram_total_mib: None,
+                    perf_limit_reason: None,
+                    encoder_util_pct: None,
+                    decoder_util_pct: None,
+                    current_pstate: None,
+                    gr_clock_offset_mhz: None,
+                    mem_clock_offset_mhz: None,
+                    core_voltage_mv: None,
+                    collected_at: now,
+                }),
+                false,
+            );
+        }
+
+        if !self.dgpu_d0_metrics {
+            return (
+                Some(DGpuSnapshot {
+                    vendor: GpuVendor::Amd,
+                    bdf,
+                    is_sleeping: false,
                     from_cache: false,
                     d0_metrics_usage: false,
                     temp_c: None,
