@@ -169,6 +169,8 @@ void HardwareTab::handleDaemonDisconnected()
 
 void HardwareTab::refreshCapabilities()
 {
+  if ( !m_daemonConnected )
+    return;
   const auto gen = ++m_capsGeneration;
   readUccdBatch( this,
     { QStringLiteral( "WebcamSWAvailable" ),

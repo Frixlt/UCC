@@ -49,9 +49,7 @@ private:
   void applyStatusObject(const QJsonObject &status);
   void reload();
   void save();
-  void showStatus();
   UccdClient *m_client;
-  QJsonObject m_settings;
   QCheckBox *m_enabled = nullptr;
   QSpinBox *m_brightness = nullptr;
   QPushButton *m_colorButton = nullptr;

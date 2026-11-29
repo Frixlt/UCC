@@ -123,21 +123,33 @@ void UccdClient::requestMonitoringSnapshot(bool includeControls, std::function<v
     if (ready) ready({});
     return;
   }
-  QStringList methods;
-  methods.reserve(includeControls ? 12 : 10);
-  methods << QStringLiteral("GetFanDataCPU")
-          << QStringLiteral("GetFanDataGPU1")
-          << QStringLiteral("GetFanDataGPU2")
-          << QStringLiteral("GetCpuFrequencyMHz")
-          << QStringLiteral("GetCpuPowerValuesJSON")
-          << QStringLiteral("GetDGpuInfoValuesJSON")
-          << QStringLiteral("GetIGpuInfoValuesJSON")
-          << QStringLiteral("GetWaterCoolerFanSpeed")
-          << QStringLiteral("GetWaterCoolerPumpLevel")
-          << QStringLiteral("GetDisplayBrightness");
-  if (includeControls)
-    methods << QStringLiteral("GetWebcamSWStatus") << QStringLiteral("GetFnLockStatus");
-  readUccdBatch(context ? context : this, methods, std::move(ready));
+  static const QStringList kBaseMethods = {
+    QStringLiteral("GetFanDataCPU"),
+    QStringLiteral("GetFanDataGPU1"),
+    QStringLiteral("GetFanDataGPU2"),
+    QStringLiteral("GetCpuFrequencyMHz"),
+    QStringLiteral("GetCpuPowerValuesJSON"),
+    QStringLiteral("GetDGpuInfoValuesJSON"),
+    QStringLiteral("GetIGpuInfoValuesJSON"),
+    QStringLiteral("GetWaterCoolerFanSpeed"),
+    QStringLiteral("GetWaterCoolerPumpLevel"),
+    QStringLiteral("GetDisplayBrightness")
+  };
+  static const QStringList kControlMethods = {
+    QStringLiteral("GetFanDataCPU"),
+    QStringLiteral("GetFanDataGPU1"),
+    QStringLiteral("GetFanDataGPU2"),
+    QStringLiteral("GetCpuFrequencyMHz"),
+    QStringLiteral("GetCpuPowerValuesJSON"),
+    QStringLiteral("GetDGpuInfoValuesJSON"),
+    QStringLiteral("GetIGpuInfoValuesJSON"),
+    QStringLiteral("GetWaterCoolerFanSpeed"),
+    QStringLiteral("GetWaterCoolerPumpLevel"),
+    QStringLiteral("GetDisplayBrightness"),
+    QStringLiteral("GetWebcamSWStatus"),
+    QStringLiteral("GetFnLockStatus")
+  };
+  readUccdBatch(context ? context : this, includeControls ? kControlMethods : kBaseMethods, std::move(ready));
 }
 
 namespace {
@@ -192,7 +204,7 @@ void UccdClient::setDisplayBrightnessAsync(int brightness, std::function<void(bo
     return;
   }
   QObject *owner = context ? context : this;
-  QDBusMessage msg = QDBusMessage::createMethodCall(kDbusServiceLatin1, kDbusPathLatin1, kDbusInterfaceLatin1, method);
+  QDBusMessage msg = QDBusMessage::createMethodCall(dbusService(), dbusPath(), dbusInterface(), method);
   msg.setArguments({ brightness });
   msg.setAutoStartService(false);
   auto *watcher = new QDBusPendingCallWatcher(
@@ -690,8 +702,8 @@ QDBusPendingCallWatcher *UccdClient::callBoolAsyncImpl(
 
   auto message = QDBusMessage::createMethodCall(
     m_interface->service(),
-    kDbusPathLatin1,
-    kDbusInterfaceLatin1,
+    dbusPath(),
+    dbusInterface(),
     method );
   if ( !args.isEmpty() )
     message.setArguments( args );
@@ -761,8 +773,8 @@ QDBusPendingCallWatcher *UccdClient::callStringAsync(
 
   auto message = QDBusMessage::createMethodCall(
     m_interface->service(),
-    kDbusPathLatin1,
-    kDbusInterfaceLatin1,
+    dbusPath(),
+    dbusInterface(),
     method );
   if ( !args.isEmpty() )
     message.setArguments( args );
@@ -1595,11 +1607,21 @@ std::optional< int > UccdClient::getCpuFrequency()
 
 std::optional< int > UccdClient::getGpuFrequency()
 {
-  if ( auto freq = readJsonInt( m_interface.get(), "GetDGpuInfoValuesJSON", "coreFrequency" ) )
-  {
+  const auto obj = readJsonObject( m_interface.get(), QStringLiteral( "GetDGpuInfoValuesJSON" ) );
+  if ( !obj )
+    return std::nullopt;
+
+  const auto readNonNegative = [&obj]( QLatin1String key ) -> std::optional< int > {
+    const QJsonValue v = obj->value( key );
+    if ( !v.isDouble() )
+      return std::nullopt;
+    const int val = v.toInt();
+    return ( val >= 0 ) ? std::optional< int >( val ) : std::nullopt;
+  };
+
+  if ( auto freq = readNonNegative( QLatin1String( "coreFrequency" ) ) )
     return freq;
-  }
-  return readJsonInt( m_interface.get(), "GetDGpuInfoValuesJSON", "coreFreq" );
+  return readNonNegative( QLatin1String( "coreFreq" ) );
 }
 
 std::optional< int > UccdClient::getIGpuFrequency()

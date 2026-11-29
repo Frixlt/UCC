@@ -140,11 +140,6 @@ pub fn ok_json(success: bool, json_mode: bool) -> Result<(), i32> {
     }
 }
 
-/// Parse a JSON string returned by the daemon, returning `Err(1)` on malformed JSON.
-pub fn parse_daemon_json(raw: &str, label: &str) -> Result<Value, i32> {
-    parse_daemon_json_mode(raw, label, false)
-}
-
 /// Parse a JSON string returned by the daemon, optionally emitting a JSON error payload on stdout.
 pub fn parse_daemon_json_mode(raw: &str, label: &str, json_mode: bool) -> Result<Value, i32> {
     serde_json::from_str::<Value>(raw).map_err(|err| {

@@ -204,9 +204,6 @@ private:
   /** Normalise a metric group value to [0, 100] for unified chart display. */
   double metricToNormalisedScale( MetricGroup g );
 
-  /** Undo normalisation to restore real value (inverse operation). */
-  double metricFromNormalisedScale( double normalisedValue, MetricGroup g );
-
   /** Update the X-axis range to [now - window, now]. */
   void updateAxes();
   void syncFrameTimer();
@@ -297,7 +294,9 @@ private:
   struct StickyMetricEntry
   {
     std::string metricKey;
-    double      rawValue;
+    double      rawValue = 0.0;
+    QString     groupLabel{};    ///< Cached per-group label
+    QString     unifiedLabel{};  ///< Cached unified row label
   };
 
   /// A grouped sticky mark at a single timestamp, shown as one label box + vertical line
@@ -305,6 +304,7 @@ private:
   {
     qint64                            timestamp  = 0;
     double                            clickDataY = 0.5; ///< Fractional Y within plot area (0=top,1=bottom)
+    QString                           timestampText{};  ///< Cached formatted "HH:mm:ss"
     std::vector< StickyMetricEntry >  entries;
 
     // Per-group chart: individual mark per metric (kept for per-group view)
@@ -341,7 +341,6 @@ private:
 
   QGraphicsLineItem *m_crosshairLine = nullptr;
   std::vector< CrosshairLabel > m_crosshairLabels;   ///< One per visible metric
-  bool m_crosshairVisible = false;
   QPointF m_lastCrosshairPos;   ///< Last known cursor pos in viewport coords
   bool m_cursorInPlot = false;  ///< Is cursor currently inside the unified plot?
   bool m_annotationsVisible = true; ///< Annotations (RMB toggle) currently shown?

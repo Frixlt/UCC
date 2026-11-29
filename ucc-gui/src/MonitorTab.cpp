@@ -38,7 +38,9 @@
 #include <QJsonObject>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <algorithm>
 #include <functional>
 
@@ -107,23 +109,6 @@ static const MetricDef kMetrics[ METRIC_COUNT ] =
 };
 
 // Helpers
-
-/**
- * @brief Undo the normalisation applied to a metric value to restore its real value.
- * Inverse of metricToNormalisedScale().
- */
-double MonitorTab::metricFromNormalisedScale( double normalisedValue, MetricGroup g )
-{
-  switch ( g )
-  {
-    case MetricGroup::Temp:  return normalisedValue / (100.0 / 105.0);  // 0-100 -> 0-105 degC
-    case MetricGroup::Duty:  return normalisedValue;                     // already %
-    case MetricGroup::Power: return normalisedValue / (100.0 / m_maxPowerW);  // 0-100 -> 0-m_maxPowerW W
-    case MetricGroup::Freq:  return normalisedValue / (100.0 / 6000.0);  // 0-100 -> 0-6000 MHz
-    case MetricGroup::Volt:  return normalisedValue / (100.0 / 1500.0);  // 0-100 -> 0-1500 mV
-  }
-  return normalisedValue;
-}
 
 /**
  * @brief Scale factor for normalising a metric group value to [0, 100].
@@ -320,7 +305,7 @@ MonitorTab::MonitorTab( UccdClient *client, QWidget *parent )
   connect( &m_fetchTimer, &QTimer::timeout, this, &MonitorTab::fetchData );
   // Advance chart axes at a 10 Hz CoarseTimer cadence instead of a 60 Hz
   // PreciseTimer so timeline scrolling stays smooth with 6x fewer QChart relayouts.
-  m_frameTimer.setInterval( 100 );
+  m_frameTimer.setInterval( 50 );
   m_frameTimer.setTimerType( Qt::CoarseTimer );
   connect( &m_frameTimer, &QTimer::timeout, this, &MonitorTab::renderFrame );
 }
@@ -1091,7 +1076,8 @@ void MonitorTab::positionMarkGfx( MarkGfx &gfx, QChart *chart,
     return;
   }
 
-  gfx.text->setText( label );
+  if ( gfx.text->text() != label )
+    gfx.text->setText( label );
 
   constexpr qreal pad = 4.0;
   const QRectF textRect = gfx.text->boundingRect();
@@ -1167,9 +1153,25 @@ void MonitorTab::addStickyMarkGroup( qint64 ts, double clickDataY,
                                      const std::vector< StickyMetricEntry > &entries )
 {
   StickyMark mark;
-  mark.timestamp  = ts;
-  mark.clickDataY = clickDataY;
-  mark.entries    = entries;
+  mark.timestamp     = ts;
+  mark.clickDataY    = clickDataY;
+  mark.timestampText = QDateTime::fromMSecsSinceEpoch( ts ).toString( QStringLiteral( "HH:mm:ss" ) );
+  mark.entries       = entries;
+
+  for ( auto &entry : mark.entries )
+  {
+    const int idx = metricIndexForKey( entry.metricKey );
+    if ( idx < 0 )
+      continue;
+    const auto &md = kMetrics[ idx ];
+    const QString unit = QString::fromUtf8( metricGroupUnit( md.group ) );
+    entry.unifiedLabel = QStringLiteral( "%1: %2 %3" )
+        .arg( md.label )
+        .arg( entry.rawValue, 0, 'f', 1 )
+        .arg( unit );
+    entry.groupLabel = QStringLiteral( "%1\n%2" )
+        .arg( mark.timestampText, entry.unifiedLabel );
+  }
 
   // Build a remove callback
   const qint64 capturedTs = ts;
@@ -1292,16 +1294,8 @@ void MonitorTab::updateStickyMarkPositions()
           continue;
         }
 
-        const QDateTime dt = QDateTime::fromMSecsSinceEpoch( mark.timestamp );
-        const QString unit = QString::fromUtf8( metricGroupUnit( md.group ) );
-        const QString label = QStringLiteral( "%1\n%2: %3 %4" )
-            .arg( dt.toString( "HH:mm:ss" ) )
-            .arg( md.label )
-            .arg( entry.rawValue, 0, 'f', 1 )
-            .arg( unit );
-
         positionMarkGfx( gfx, chartForGroup( md.group ),
-            QPointF( static_cast< qreal >( mark.timestamp ), entry.rawValue ), label );
+            QPointF( static_cast< qreal >( mark.timestamp ), entry.rawValue ), entry.groupLabel );
       }
       continue;
     }
@@ -1341,8 +1335,8 @@ void MonitorTab::updateStickyMarkPositions()
     }
 
     // Set timestamp header text
-    const QDateTime dt = QDateTime::fromMSecsSinceEpoch( mark.timestamp );
-    mark.uniTexts[ 0 ]->setText( dt.toString( "HH:mm:ss" ) );
+    if ( mark.uniTexts[ 0 ]->text() != mark.timestampText )
+      mark.uniTexts[ 0 ]->setText( mark.timestampText );
 
     // Set per-metric texts, build up total height
     constexpr qreal pad = 4.0;
@@ -1378,13 +1372,8 @@ void MonitorTab::updateStickyMarkPositions()
         continue;
       }
 
-      const QString unit = QString::fromUtf8( metricGroupUnit( md.group ) );
-      const QString rowText = QStringLiteral( "%1: %2 %3" )
-          .arg( md.label )
-          .arg( entry.rawValue, 0, 'f', 1 )
-          .arg( unit );
-
-      mark.uniTexts[ txtIdx ]->setText( rowText );
+      if ( mark.uniTexts[ txtIdx ]->text() != entry.unifiedLabel )
+        mark.uniTexts[ txtIdx ]->setText( entry.unifiedLabel );
       mark.uniTexts[ txtIdx ]->show();
 
       const QRectF r = mark.uniTexts[ txtIdx ]->boundingRect();
@@ -1649,7 +1638,6 @@ void MonitorTab::hideCrosshair()
     if ( cl.text )
       cl.text->hide();
   }
-  m_crosshairVisible = false;
 }
 
 void MonitorTab::updateCrosshair( const QPointF &widgetPos, bool ctrlHeld )
@@ -1688,7 +1676,6 @@ void MonitorTab::updateCrosshair( const QPointF &widgetPos, bool ctrlHeld )
       if ( cl.text )
         cl.text->hide();
     }
-    m_crosshairVisible = true;
     return;
   }
 
@@ -1804,8 +1791,6 @@ void MonitorTab::updateCrosshair( const QPointF &widgetPos, bool ctrlHeld )
     tsCl.bg->show();
     tsCl.text->show();
   }
-
-  m_crosshairVisible = true;
 }
 
 void MonitorTab::crosshairClick( const QPointF &widgetPos )
@@ -2448,27 +2433,55 @@ void MonitorTab::sampleAndUpdateCoreLoad()
     quint64 total = 0;
   };
   QVector< ParsedCore > parsed;
-  const QByteArray raw = statFile.readAll();
-  for ( const QByteArray &line : raw.split( '\n' ) )
+  if ( !m_prevCoreSamples.empty() )
+    parsed.reserve( static_cast< qsizetype >( m_prevCoreSamples.size() ) );
+  char line[ 256 ];
+  while ( true )
   {
-    if ( !line.startsWith( "cpu" ) )
+    const qint64 len = statFile.readLine( line, sizeof( line ) );
+    if ( len <= 0 )
+      break;
+    if ( len < 3 || std::memcmp( line, "cpu", 3 ) != 0 )
+    {
+      if ( !parsed.isEmpty() )
+        break;
       continue;
-    if ( line.size() < 4 || line[ 3 ] < '0' || line[ 3 ] > '9' )
+    }
+    if ( len < 4 || line[ 3 ] < '0' || line[ 3 ] > '9' )
       continue; // skip aggregate "cpu " line
-    const QList< QByteArray > parts = line.simplified().split( ' ' );
-    if ( parts.size() < 5 )
+
+    char *endPtr = nullptr;
+    const unsigned long long rawIdx = std::strtoull( line + 3, &endPtr, 10 );
+    if ( endPtr == line + 3 || ( *endPtr != ' ' && *endPtr != '\t' )
+         || rawIdx > static_cast< unsigned long long >( std::numeric_limits< int >::max() ) )
       continue;
-    bool okIdx = false;
-    const int idx = parts[ 0 ].mid( 3 ).toInt( &okIdx );
-    if ( !okIdx || idx < 0 )
+    const int idx = static_cast< int >( rawIdx );
+
+    // Parse columns 1..8 (user..steal), excluding guest / guest_nice (cols 9..10)
+    quint64 cols[ 8 ] = {};
+    int colCount = 0;
+    char *p = endPtr;
+    while ( colCount < 8 )
+    {
+      while ( *p == ' ' || *p == '\t' )
+        ++p;
+      if ( *p < '0' || *p > '9' )
+        break;
+      char *next = nullptr;
+      cols[ colCount ] = static_cast< quint64 >( std::strtoull( p, &next, 10 ) );
+      if ( next == p )
+        break;
+      ++colCount;
+      p = next;
+    }
+    if ( colCount < 4 )
       continue;
 
     quint64 total = 0;
-    const int maxCol = std::min< int >( static_cast< int >( parts.size() ), 9 );
-    for ( int col = 1; col < maxCol; ++col )
-      total += parts[ col ].toULongLong();
-    const quint64 idle = parts[ 4 ].toULongLong();
-    const quint64 iowait = ( parts.size() > 5 ) ? parts[ 5 ].toULongLong() : 0ULL;
+    for ( int col = 0; col < colCount; ++col )
+      total += cols[ col ];
+    const quint64 idle = cols[ 3 ];
+    const quint64 iowait = ( colCount > 4 ) ? cols[ 4 ] : 0ULL;
     const quint64 idleAll = idle + iowait;
     const quint64 busy = ( total > idleAll ) ? ( total - idleAll ) : 0ULL;
     parsed.push_back( { idx, busy, total } );
@@ -2640,8 +2653,18 @@ void MonitorTab::applyBinaryData( const QByteArray &data )
     if ( count > static_cast<size_t>(end - p) / kPointSize )
       break;
 
-    const bool valid = ( metricId < METRIC_COUNT )
-                       && ( m_seriesMap.count( kMetrics[ metricId ].key ) > 0 );
+    auto seriesIt = ( metricId < METRIC_COUNT )
+                      ? m_seriesMap.find( kMetrics[ metricId ].key )
+                      : m_seriesMap.end();
+    if ( seriesIt == m_seriesMap.end() )
+    {
+      p += static_cast< size_t >( count ) * kPointSize;
+      continue;
+    }
+
+    auto &info = seriesIt->second;
+    if ( count > 0 )
+      info.buffer.reserve( info.buffer.size() + static_cast< qsizetype >( count ) );
 
     for ( uint32_t j = 0; j < count; ++j )
     {
@@ -2651,9 +2674,8 @@ void MonitorTab::applyBinaryData( const QByteArray &data )
       std::memcpy( &val, p + sizeof(ts), sizeof( val ) );
       p += kPointSize;
 
-      if ( valid && std::isfinite( val ) )
+      if ( std::isfinite( val ) )
       {
-        auto &info = m_seriesMap[ kMetrics[ metricId ].key ];
         const qreal tsReal = static_cast< qreal >( ts );
         if ( info.buffer.isEmpty() || ts > info.lastTimestamp )
         {

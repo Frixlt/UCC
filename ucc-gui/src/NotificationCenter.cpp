@@ -11,6 +11,7 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QLocale>
+#include <QStyle>
 #include <algorithm>
 #include <limits>
 namespace ucc {
@@ -31,7 +32,11 @@ NotificationCenter::NotificationCenter(QPushButton *bell, QWidget *parent)
   connect(m_clear,&QPushButton::clicked,this,&NotificationCenter::clearAll);
   if(m_bell) connect(m_bell,&QPushButton::clicked,this,&NotificationCenter::openPanel);
   connect(m_list,&QListWidget::itemClicked,this,[this](QListWidgetItem *item){
-    const int row=m_list->row(item);if(row>=0 && row<m_events.size()) {m_events[row].unread=false;refresh();}
+    const int row=m_list->row(item);
+    if(row<0 || row>=m_events.size() || !m_events[row].unread) return;
+    m_events[row].unread=false;
+    updateCardReadState(row);
+    syncChrome();
   });
   if(auto *themeEvents=FluentTheme::events())
     connect(themeEvents,&FluentTheme::ThemeEvents::changed,this,[this]{refreshBell();});
@@ -56,21 +61,39 @@ void NotificationCenter::addEvent(const QString &section,const QString &message,
   }
   syncChrome();
 }
-void NotificationCenter::markAllRead() { for(auto &event:m_events) event.unread=false;refresh(); }
+void NotificationCenter::markAllRead() {
+  bool anyChanged=false;
+  for(int row=0;row<m_events.size();++row) {
+    if(!m_events[row].unread) continue;
+    m_events[row].unread=false;
+    updateCardReadState(row);
+    anyChanged=true;
+  }
+  if(!anyChanged) return;
+  syncChrome();
+}
 void NotificationCenter::clearAll() {m_events.clear();refresh();}
 void NotificationCenter::refreshBell() {
   if(!m_bell) return;
-  const auto c=FluentTheme::colors();QPixmap pixmap(48,48);pixmap.fill(Qt::transparent);
-  QPainter p(&pixmap);p.setRenderHint(QPainter::Antialiasing);p.scale(2,2);
-  p.setPen(QPen(c.secondary,1.6,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));
-  QPainterPath path;path.moveTo(5,17);path.lineTo(7,14);path.lineTo(7,9);
-  path.cubicTo(7,2,17,2,17,9);path.lineTo(17,14);path.lineTo(19,17);path.closeSubpath();
-  p.drawPath(path);p.drawArc(QRectF(10,17,4,4),180*16,180*16);p.drawLine(12,2,12,4);
-  if(unreadCount()) {p.setPen(QPen(c.surface,1.4));p.setBrush(c.accent);p.drawEllipse(QPointF(19,5),3.3,3.3);}
-  p.end();pixmap.setDevicePixelRatio(2);m_bell->setIcon(QIcon(pixmap));
-  const QString caption=tr("Notifications · %1 unread").arg(unreadCount());
+  const int unread=unreadCount();
+  const bool hasUnread=unread>0;
+  const bool dark=FluentTheme::isDark();
+  if(!m_bellIconValid || m_bellIconHasUnread!=hasUnread || m_bellIconDark!=dark) {
+    const auto c=FluentTheme::colors();QPixmap pixmap(48,48);pixmap.fill(Qt::transparent);
+    QPainter p(&pixmap);p.setRenderHint(QPainter::Antialiasing);p.scale(2,2);
+    p.setPen(QPen(c.secondary,1.6,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));
+    QPainterPath path;path.moveTo(5,17);path.lineTo(7,14);path.lineTo(7,9);
+    path.cubicTo(7,2,17,2,17,9);path.lineTo(17,14);path.lineTo(19,17);path.closeSubpath();
+    p.drawPath(path);p.drawArc(QRectF(10,17,4,4),180*16,180*16);p.drawLine(12,2,12,4);
+    if(hasUnread) {p.setPen(QPen(c.surface,1.4));p.setBrush(c.accent);p.drawEllipse(QPointF(19,5),3.3,3.3);}
+    p.end();pixmap.setDevicePixelRatio(2);m_bell->setIcon(QIcon(pixmap));
+    m_bellIconValid=true;
+    m_bellIconHasUnread=hasUnread;
+    m_bellIconDark=dark;
+  }
+  const QString caption=tr("Notifications · %1 unread").arg(unread);
   m_bell->setToolTip(caption);m_bell->setAccessibleName(caption);
-  m_bell->setProperty("unreadCount",unreadCount());
+  m_bell->setProperty("unreadCount",unread);
 }
 QWidget *NotificationCenter::buildCard(const Event &event,QSize &hintOut) {
   auto *card=new QWidget;auto *layout=new QVBoxLayout(card);
@@ -87,6 +110,25 @@ QWidget *NotificationCenter::buildCard(const Event &event,QSize &hintOut) {
   card->setFixedWidth(374);
   hintOut=QSize(374,layout->heightForWidth(374));
   return card;
+}
+void NotificationCenter::updateCardReadState(int row) {
+  if(row<0 || row>=m_events.size()) return;
+  QListWidgetItem *item=m_list->item(row);
+  if(!item) return;
+  QWidget *card=m_list->itemWidget(item);
+  if(!card) return;
+  if(auto *title=card->findChild<QLabel *>(QStringLiteral("notificationTitle"))) {
+    const auto &event=m_events[row];
+    title->setText((event.unread ? QStringLiteral("●  ") : QString())+event.section);
+    title->setProperty("unread",event.unread);
+    if(auto *style=title->style()) {
+      style->unpolish(title);
+      style->polish(title);
+    }
+    title->update();
+  }
+  if(auto *layout=card->layout())
+    item->setSizeHint(QSize(374,layout->heightForWidth(374)));
 }
 void NotificationCenter::syncChrome() {
   const bool hasEvents=!m_events.isEmpty();m_list->setVisible(hasEvents);m_empty->setVisible(!hasEvents);

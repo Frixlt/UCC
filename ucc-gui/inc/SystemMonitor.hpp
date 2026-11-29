@@ -36,7 +36,6 @@ namespace ucc
 class SystemMonitor : public QObject
 {
   Q_OBJECT
-  Q_PROPERTY( QString cpuUsage READ cpuUsage NOTIFY cpuUsageChanged )
   Q_PROPERTY( QString cpuTemp READ cpuTemp NOTIFY cpuTempChanged )
   Q_PROPERTY( QString cpuFrequency READ cpuFrequency NOTIFY cpuFrequencyChanged )
   Q_PROPERTY( QString cpuPower READ cpuPower NOTIFY cpuPowerChanged )
@@ -68,23 +67,11 @@ class SystemMonitor : public QObject
   Q_PROPERTY( bool webcamEnabled READ webcamEnabled WRITE setWebcamEnabled NOTIFY webcamEnabledChanged )
   Q_PROPERTY( bool fnLock READ fnLock WRITE setFnLock NOTIFY fnLockChanged )
   Q_PROPERTY( bool monitoringActive READ monitoringActive WRITE setMonitoringActive NOTIFY monitoringActiveChanged )
-  Q_PROPERTY( bool isACPower READ isACPower NOTIFY isACPowerChanged )
-
-  // Charging properties
-  Q_PROPERTY( QStringList chargingProfilesAvailable READ chargingProfilesAvailable NOTIFY chargingProfilesAvailableChanged )
-  Q_PROPERTY( QString currentChargingProfile READ currentChargingProfile WRITE setCurrentChargingProfile NOTIFY currentChargingProfileChanged )
-  Q_PROPERTY( QStringList chargingPrioritiesAvailable READ chargingPrioritiesAvailable NOTIFY chargingPrioritiesAvailableChanged )
-  Q_PROPERTY( QString currentChargingPriority READ currentChargingPriority WRITE setCurrentChargingPriority NOTIFY currentChargingPriorityChanged )
-  Q_PROPERTY( bool chargeThresholdsAvailable READ chargeThresholdsAvailable NOTIFY chargeThresholdsAvailableChanged )
-  Q_PROPERTY( int chargeStartThreshold READ chargeStartThreshold WRITE setChargeStartThreshold NOTIFY chargeStartThresholdChanged )
-  Q_PROPERTY( int chargeEndThreshold READ chargeEndThreshold WRITE setChargeEndThreshold NOTIFY chargeEndThresholdChanged )
-  Q_PROPERTY( QString chargeType READ chargeType WRITE setChargeType NOTIFY chargeTypeChanged )
 
 public:
   explicit SystemMonitor( UccdClient *client = nullptr, QObject *parent = nullptr );
   ~SystemMonitor() override;
 
-  QString cpuUsage() const { return m_cpuUsage; }
   QString cpuTemp() const { return m_cpuTemp; }
   QString cpuFrequency() const { return m_cpuFrequency; }
   QString cpuPower() const { return m_cpuPower; }
@@ -121,17 +108,6 @@ public:
   bool webcamEnabled() const { return m_webcamEnabled; }
   bool fnLock() const { return m_fnLock; }
   bool monitoringActive() const { return m_monitoringActive; }
-  bool isACPower() const { return m_isACPower; }
-
-  // Charging getters
-  QStringList chargingProfilesAvailable() const { return m_chargingProfilesAvailable; }
-  QString currentChargingProfile() const { return m_currentChargingProfile; }
-  QStringList chargingPrioritiesAvailable() const { return m_chargingPrioritiesAvailable; }
-  QString currentChargingPriority() const { return m_currentChargingPriority; }
-  bool chargeThresholdsAvailable() const { return m_chargeThresholdsAvailable; }
-  int chargeStartThreshold() const { return m_chargeStartThreshold; }
-  int chargeEndThreshold() const { return m_chargeEndThreshold; }
-  QString chargeType() const { return m_chargeType; }
 
 public slots:
   void setDisplayBrightness( int brightness );
@@ -140,16 +116,8 @@ public slots:
   void setMonitoringActive( bool active );
   void refreshAll();
 
-  // Charging setters
-  void setCurrentChargingProfile( const QString &profile );
-  void setCurrentChargingPriority( const QString &priority );
-  void setChargeStartThreshold( int value );
-  void setChargeEndThreshold( int value );
-  void setChargeType( const QString &type );
-
 signals:
   void metricsUpdated();
-  void cpuUsageChanged();
   void cpuTempChanged();
   void cpuFrequencyChanged();
   void cpuPowerChanged();
@@ -176,23 +144,11 @@ signals:
   void webcamEnabledChanged();
   void fnLockChanged();
   void monitoringActiveChanged();
-  void isACPowerChanged();
-
-  // Charging signals
-  void chargingProfilesAvailableChanged();
-  void currentChargingProfileChanged();
-  void chargingPrioritiesAvailableChanged();
-  void currentChargingPriorityChanged();
-  void chargeThresholdsAvailableChanged();
-  void chargeStartThresholdChanged();
-  void chargeEndThresholdChanged();
-  void chargeTypeChanged();
 
 private slots:
   void updateMetrics();
 
 private:
-  void initializeChargingState();
   void resetMetrics();
 
   std::unique_ptr< UccdClient > m_ownedClient;
@@ -203,7 +159,6 @@ private:
   unsigned m_monitorGeneration = 0;
   unsigned m_controlWriteGen = 0;
 
-  QString m_cpuUsage = "--";
   QString m_cpuTemp = "--";
   QString m_cpuFrequency = "--";
   QString m_cpuPower = "--";
@@ -244,17 +199,6 @@ private:
   std::optional< bool > m_queuedFnLock;
   unsigned m_fnLockRevision = 0;
   bool m_monitoringActive = false;
-  bool m_isACPower = false;
-
-  // Charging state
-  QStringList m_chargingProfilesAvailable;
-  QString m_currentChargingProfile;
-  QStringList m_chargingPrioritiesAvailable;
-  QString m_currentChargingPriority;
-  bool m_chargeThresholdsAvailable = false;
-  int m_chargeStartThreshold = 0;
-  int m_chargeEndThreshold = 100;
-  QString m_chargeType;
 };
 
 } // namespace ucc

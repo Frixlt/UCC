@@ -220,8 +220,9 @@ bool isDark() {
 #endif
 }
 Colors colors() {
-  if(isDark()) return {QColor("#191C23"),QColor("#242831"),QColor("#2D323D"),QColor("#F1F3F7"),QColor("#B0BACB"),QColor("#424B5C"),QColor("#75BAFF"),QColor("#191C23"),QColor("#333A47"),QColor("#283E59"),QColor("#252A34"),QColor("#8792A4"),QColor("#78D99B"),QColor("#F2C66D")};
-  return {QColor("#F7F8FC"),QColor("#FFFFFF"),QColor("#F4F6FA"),QColor("#20232B"),QColor("#687487"),QColor("#E1E5ED"),QColor("#0067C0"),QColor("#FFFFFF"),QColor("#F2F5FA"),QColor("#DEE9FB"),QColor("#F5F6F8"),QColor("#9299A6"),QColor("#16813D"),QColor("#8D6000")};
+  static const Colors dark = {QColor("#191C23"),QColor("#242831"),QColor("#2D323D"),QColor("#F1F3F7"),QColor("#B0BACB"),QColor("#424B5C"),QColor("#75BAFF"),QColor("#191C23"),QColor("#333A47"),QColor("#283E59"),QColor("#252A34"),QColor("#8792A4"),QColor("#78D99B"),QColor("#F2C66D")};
+  static const Colors light = {QColor("#F7F8FC"),QColor("#FFFFFF"),QColor("#F4F6FA"),QColor("#20232B"),QColor("#687487"),QColor("#E1E5ED"),QColor("#0067C0"),QColor("#FFFFFF"),QColor("#F2F5FA"),QColor("#DEE9FB"),QColor("#F5F6F8"),QColor("#9299A6"),QColor("#16813D"),QColor("#8D6000")};
+  return isDark() ? dark : light;
 }
 QString modeLabel() {
   switch(currentMode){case Mode::Light:return QStringLiteral("Light");case Mode::Dark:return QStringLiteral("Dark");case Mode::Auto:return QStringLiteral("Auto");}

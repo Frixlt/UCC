@@ -20,7 +20,6 @@ FanCurveEditorWidget::FanCurveEditorWidget(QWidget *parent)
         double d = static_cast<double>(qRound((100.0 * i) / (count - 1))); // 0..100
         m_points.append({t, d});
     }
-    setMouseTracking(true);
     setMinimumSize(160, 140);
     setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
 }
@@ -43,7 +42,6 @@ void FanCurveEditorWidget::setPoints(const QVector<Point>& pts) {
         enforceMonotonicity(i);
     }
     m_selectedIndices.clear();
-    m_gridCacheDirty = true;
     update();
     emit pointsChanged(m_points);
 }
@@ -207,7 +205,8 @@ void FanCurveEditorWidget::ensureGridCache(const QRectF &plotRect, double minimu
     const int left = 80, right = 20, top = 28;
     const QSize pixelSize(qMax(1, qRound(logicalSize.width() * dpr)),
                           qMax(1, qRound(logicalSize.height() * dpr)));
-    m_gridCache = QPixmap(pixelSize);
+    if (m_gridCache.size() != pixelSize)
+        m_gridCache = QPixmap(pixelSize);
     m_gridCache.setDevicePixelRatio(dpr);
     m_gridCache.fill(bgColor);
 
@@ -331,12 +330,7 @@ void FanCurveEditorWidget::paintEvent(QPaintEvent*) {
     else
         p.fillRect(rect(), bgColor);
 
-    QFont tickFont = font();
-    tickFont.setPointSize(9);
-    tickFont.setWeight(QFont::Normal);
-
     // Draw curve
-    p.setFont(tickFont);
     p.setPen(QPen(curveColor, 3));
     for (int i = 1; i < m_points.size(); ++i) {
         p.drawLine(toWidget(m_points[i-1]), toWidget(m_points[i]));
@@ -552,6 +546,11 @@ void FanCurveEditorWidget::dragTo(const QPointF& position) {
     double deltaY = position.y() - m_dragStartY;
     double deltaDuty = -(deltaY / plotH) * 100.0;
 
+    QVector<double> previousDuties;
+    previousDuties.reserve(m_points.size());
+    for (const Point& pt : m_points)
+        previousDuties.append(pt.duty);
+
     // Rebuild every preview from the press snapshot. Otherwise monotonicity
     // edits to neighbouring points accumulate and cannot be undone by dragging back.
     for (int i = 0; i < m_points.size(); ++i)
@@ -571,6 +570,15 @@ void FanCurveEditorWidget::dragTo(const QPointF& position) {
     for (int idx : sorted) {
         enforceMonotonicity(idx);
     }
+
+    bool changed = false;
+    for (int i = 0; i < m_points.size(); ++i) {
+        if (m_points[i].duty != previousDuties[i]) {
+            changed = true;
+            break;
+        }
+    }
+    if (!changed) return;
 
     update();
     emit pointsChanged(m_points);

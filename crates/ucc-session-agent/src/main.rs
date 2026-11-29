@@ -644,28 +644,30 @@ async fn main() {
         None
     };
 
-    let mut action_stream = match notif_proxy.as_ref() {
-        Some(np) => match run_rpc_or_shutdown(&shutdown_rx, np.receive_action_invoked()).await {
+    let (mut action_stream, mut closed_stream) = if let Some(np) = notif_proxy.as_ref() {
+        let (action_res, closed_res) = tokio::join!(
+            run_rpc_or_shutdown(&shutdown_rx, np.receive_action_invoked()),
+            run_rpc_or_shutdown(&shutdown_rx, np.receive_notification_closed()),
+        );
+        let action_stream = match action_res {
             None => {
                 shutdown_task.abort();
                 return;
             }
             Some(Ok(s)) => Some(s),
             Some(Err(())) => None,
-        },
-        None => None,
-    };
-    let mut closed_stream = match notif_proxy.as_ref() {
-        Some(np) => match run_rpc_or_shutdown(&shutdown_rx, np.receive_notification_closed()).await
-        {
+        };
+        let closed_stream = match closed_res {
             None => {
                 shutdown_task.abort();
                 return;
             }
             Some(Ok(s)) => Some(s),
             Some(Err(())) => None,
-        },
-        None => None,
+        };
+        (action_stream, closed_stream)
+    } else {
+        (None, None)
     };
 
     let lid_conn = if std::env::var_os("UCC_LID_BUS_SESSION").is_some() {
@@ -680,65 +682,79 @@ async fn main() {
             Some(Err(())) => None,
         }
     };
-    let login_proxy = match lid_conn.as_ref() {
-        Some(lc) => match run_rpc_or_shutdown(&shutdown_rx, LoginManagerProxy::new(lc)).await {
+    let (login_proxy, upower_proxy) = if let Some(lc) = lid_conn.as_ref() {
+        let (login_res, upower_res) = tokio::join!(
+            run_rpc_or_shutdown(&shutdown_rx, LoginManagerProxy::new(lc)),
+            run_rpc_or_shutdown(&shutdown_rx, UPowerProxy::new(lc)),
+        );
+        let login_proxy = match login_res {
             None => {
                 shutdown_task.abort();
                 return;
             }
             Some(Ok(p)) => Some(p),
             Some(Err(())) => None,
-        },
-        None => None,
-    };
-    let upower_proxy = match lid_conn.as_ref() {
-        Some(lc) => match run_rpc_or_shutdown(&shutdown_rx, UPowerProxy::new(lc)).await {
+        };
+        let upower_proxy = match upower_res {
             None => {
                 shutdown_task.abort();
                 return;
             }
             Some(Ok(p)) => Some(p),
             Some(Err(())) => None,
-        },
-        None => None,
+        };
+        (login_proxy, upower_proxy)
+    } else {
+        (None, None)
     };
 
-    let mut lid_closed_stream = match login_proxy.as_ref() {
-        Some(lp) => {
-            match run_future_or_shutdown(&shutdown_rx, lp.receive_lid_closed_changed()).await {
-                None => {
-                    shutdown_task.abort();
-                    return;
+    let (lid_closed_res, sleep_res, upower_lid_res) = tokio::join!(
+        async {
+            match login_proxy.as_ref() {
+                Some(lp) => {
+                    run_future_or_shutdown(&shutdown_rx, lp.receive_lid_closed_changed()).await
                 }
-                Some(Ok(s)) => Some(s),
-                Some(Err(())) => None,
+                None => Some(Err(())),
             }
-        }
-        None => None,
-    };
-    let mut sleep_stream = match login_proxy.as_ref() {
-        Some(lp) => match run_rpc_or_shutdown(&shutdown_rx, lp.receive_prepare_for_sleep()).await {
-            None => {
-                shutdown_task.abort();
-                return;
-            }
-            Some(Ok(s)) => Some(s),
-            Some(Err(())) => None,
         },
-        None => None,
-    };
-    let mut upower_lid_stream = match upower_proxy.as_ref() {
-        Some(up) => {
-            match run_future_or_shutdown(&shutdown_rx, up.receive_lid_is_closed_changed()).await {
-                None => {
-                    shutdown_task.abort();
-                    return;
-                }
-                Some(Ok(s)) => Some(s),
-                Some(Err(())) => None,
+        async {
+            match login_proxy.as_ref() {
+                Some(lp) => run_rpc_or_shutdown(&shutdown_rx, lp.receive_prepare_for_sleep()).await,
+                None => Some(Err(())),
             }
+        },
+        async {
+            match upower_proxy.as_ref() {
+                Some(up) => {
+                    run_future_or_shutdown(&shutdown_rx, up.receive_lid_is_closed_changed()).await
+                }
+                None => Some(Err(())),
+            }
+        },
+    );
+    let mut lid_closed_stream = match lid_closed_res {
+        None => {
+            shutdown_task.abort();
+            return;
         }
-        None => None,
+        Some(Ok(s)) => Some(s),
+        Some(Err(())) => None,
+    };
+    let mut sleep_stream = match sleep_res {
+        None => {
+            shutdown_task.abort();
+            return;
+        }
+        Some(Ok(s)) => Some(s),
+        Some(Err(())) => None,
+    };
+    let mut upower_lid_stream = match upower_lid_res {
+        None => {
+            shutdown_task.abort();
+            return;
+        }
+        Some(Ok(s)) => Some(s),
+        Some(Err(())) => None,
     };
 
     let backend = RefreshBackend::detect_from_env();

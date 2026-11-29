@@ -55,10 +55,6 @@ impl LidDisplayHandler {
         }
     }
 
-    pub fn action_for_source(&self, source: &str) -> String {
-        self.action_for_source_str(source).to_string()
-    }
-
     pub fn is_lid_closed(&self) -> bool {
         self.lid_closed
     }

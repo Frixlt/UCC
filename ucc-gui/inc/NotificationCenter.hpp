@@ -24,7 +24,11 @@ private:
   QPushButton *m_read, *m_clear;
   QListWidget *m_list;
   QLabel *m_empty;
+  bool m_bellIconValid = false;
+  bool m_bellIconHasUnread = false;
+  bool m_bellIconDark = false;
   void refresh();
+  void updateCardReadState(int row);
   void syncChrome();
   void refreshBell();
   void openPanel();

@@ -19,7 +19,6 @@ PumpCurveEditorWidget::PumpCurveEditorWidget(QWidget *parent)
         {55.0, 2},  // at 55 degC: pump goes to level 2 (V8)
         {70.0, 3},  // at 70 degC: pump goes to level 3 (V11)
     };
-    setMouseTracking(true);
     setMinimumSize(160, 140);
     setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
 }
@@ -182,7 +181,8 @@ void PumpCurveEditorWidget::ensureGridCache(const QRectF &plotRect,
     const int left = 80, right = 20, top = 28;
     const QSize pixelSize(qMax(1, qRound(logicalSize.width() * dpr)),
                           qMax(1, qRound(logicalSize.height() * dpr)));
-    m_gridCache = QPixmap(pixelSize);
+    if (m_gridCache.size() != pixelSize)
+        m_gridCache = QPixmap(pixelSize);
     m_gridCache.setDevicePixelRatio(dpr);
     m_gridCache.fill(bgColor);
 
@@ -490,6 +490,11 @@ void PumpCurveEditorWidget::dragTo(const QPointF& position) {
     double deltaX = position.x() - m_dragStartX;
     double deltaTemp = deltaX / plotW * 80.0;
 
+    QVector<double> previousTemps;
+    previousTemps.reserve(m_points.size());
+    for (const Point& pt : m_points)
+        previousTemps.append(pt.temp);
+
     for (int i = 0; i < m_points.size(); ++i)
         m_points[i].temp = m_dragStartTemps[i];
 
@@ -500,6 +505,16 @@ void PumpCurveEditorWidget::dragTo(const QPointF& position) {
     }
 
     enforceOrdering();
+
+    bool changed = false;
+    for (int i = 0; i < m_points.size(); ++i) {
+        if (m_points[i].temp != previousTemps[i]) {
+            changed = true;
+            break;
+        }
+    }
+    if (!changed) return;
+
     update();
     emit pointsChanged(m_points);
 }

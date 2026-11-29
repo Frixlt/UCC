@@ -20,7 +20,6 @@
 #include <QJsonDocument>
 #include <QJsonArray>
 #include <QJsonObject>
-#include <QUuid>
 
 namespace ucc
 {
@@ -116,11 +115,9 @@ ProfileManager::ProfileManager( UccdClient *client, QObject *parent )
       loadCustomFanProfilesFromSettings();
       loadCustomProfilesFromSettings();
       loadCustomKeyboardProfilesFromSettings();
-      emit customFanProfilesChanged();
       emit customKeyboardProfilesChanged();
       updateProfiles( true );
     }
-    emit connectedChanged();
   } );
 
   if ( m_connected )
@@ -134,14 +131,13 @@ ProfileManager::ProfileManager( UccdClient *client, QObject *parent )
     loadCustomProfilesFromSettings();
     loadCustomKeyboardProfilesFromSettings();
   }
-  emit connectedChanged();
 }
 
 // Refresh / update
 
-void ProfileManager::refresh()
+void ProfileManager::refresh( bool reloadSettings )
 {
-  if ( m_connected )
+  if ( m_connected && reloadSettings )
   {
     loadBuiltinFanProfiles();
     loadCustomFanProfilesFromSettings();
@@ -161,15 +157,12 @@ void ProfileManager::updateProfiles( bool forceRefresh )
       {
         parseNamedJsonArray(
           QByteArray::fromRawData( json->data(), static_cast< qsizetype >( json->size() ) ),
-          m_defaultProfilesData, &m_defaultProfiles );
+          m_defaultProfilesData );
       }
     } catch ( const std::exception &e ) {
       qWarning() << "Failed to get default profiles:" << e.what();
     }
   }
-
-  emit defaultProfilesChanged();
-  emit customProfilesChanged();
 
   // Ensure combined list is up-to-date
   updateAllProfiles();
@@ -184,7 +177,6 @@ void ProfileManager::updateProfiles( bool forceRefresh )
         if ( newState != m_powerState )
         {
           m_powerState = newState;
-          emit powerStateChanged();
         }
       }
     } catch ( const std::exception &e ) {
@@ -293,28 +285,6 @@ QString ProfileManager::profileNameById( const QString &profileId ) const
   return QString();
 }
 
-QString ProfileManager::profileIdByName( const QString &profileName ) const
-{
-  if ( profileName.isEmpty() ) return QString();
-
-  // Search custom profiles first
-  for ( const auto &p : m_customProfilesData )
-  {
-    if ( !p.isObject() ) continue;
-    const QJsonObject obj = p.toObject();
-    if ( obj["name"].toString() == profileName )
-      return obj["id"].toString();
-  }
-  for ( const auto &p : m_defaultProfilesData )
-  {
-    if ( !p.isObject() ) continue;
-    const QJsonObject obj = p.toObject();
-    if ( obj["name"].toString() == profileName )
-      return obj["id"].toString();
-  }
-  return QString();
-}
-
 // Set active profile by ID
 
 void ProfileManager::setActiveProfile( const QString &profileId )
@@ -397,7 +367,6 @@ bool ProfileManager::saveProfile( const QString &profileJSON )
 
   ++m_profileMutationSeq;
   loadCustomProfilesFromSettings();
-  emit customProfilesChanged();
   updateAllProfiles();
   updateActiveProfileIndex();
   qDebug() << "Profile saved:" << profileName;
@@ -480,9 +449,7 @@ void ProfileManager::saveProfileAsync( const QString &profileJSON,
       }
       if ( !replaced )
         m_customProfilesData.append( profileObj );
-      m_customProfiles = extractProfileNames( m_customProfilesData );
       ++m_customProfilesGen;
-      emit customProfilesChanged();
       updateAllProfiles();
       updateActiveProfileIndex();
       qDebug() << "Profile saved:" << profileName;
@@ -501,73 +468,38 @@ void ProfileManager::deleteProfile( const QString &profileId )
 
   ++m_profileMutationSeq;
   loadCustomProfilesFromSettings();
-  emit customProfilesChanged();
   updateAllProfiles();
   updateActiveProfileIndex();
   qDebug() << "Profile deleted:" << profileId;
 }
 
-QString ProfileManager::createProfileFromDefault( const QString &name )
-{
-  if ( !m_connected )
-  {
-    emit error( "Not connected to uccd" );
-    return QString();
-  }
-
-  auto defaultJson = m_client->getDefaultValuesProfileJSON();
-  if ( !defaultJson )
-  {
-    emit error( "Failed to get default profile template" );
-    return QString();
-  }
-
-  QJsonDocument doc = QJsonDocument::fromJson( QString::fromStdString( *defaultJson ).toUtf8() );
-  if ( !doc.isObject() )
-  {
-    emit error( "Invalid default profile template" );
-    return QString();
-  }
-
-  QJsonObject profileObj = doc.object();
-  QString id = QUuid::createUuid().toString( QUuid::WithoutBraces );
-  profileObj["name"] = name;
-  profileObj["id"] = id;
-  QString profileJSON = QJsonDocument( profileObj ).toJson( QJsonDocument::Compact );
-
-  if ( !m_client->saveCustomProfile( profileJSON.toStdString() ) )
-  {
-    emit error( "Failed to save new profile via uccd" );
-    return QString();
-  }
-
-  ++m_profileMutationSeq;
-  loadCustomProfilesFromSettings();
-  emit customProfilesChanged();
-  updateAllProfiles();
-  updateActiveProfileIndex();
-  qDebug() << "Created new profile from default:" << name;
-  return profileJSON;
-}
-
 // Profile details
 
-QString ProfileManager::getProfileDetails( const QString &profileId )
+std::optional< QJsonObject > ProfileManager::profileObjectById( const QString &profileId ) const
 {
   // Search in custom profiles first
   for ( const auto &profile : m_customProfilesData )
   {
+    if ( !profile.isObject() ) continue;
     const QJsonObject obj = profile.toObject();
     if ( obj["id"].toString() == profileId )
-      return QString::fromUtf8( QJsonDocument( obj ).toJson( QJsonDocument::Compact ) );
+      return obj;
   }
   // Then default profiles
   for ( const auto &profile : m_defaultProfilesData )
   {
+    if ( !profile.isObject() ) continue;
     const QJsonObject obj = profile.toObject();
     if ( obj["id"].toString() == profileId )
-      return QString::fromUtf8( QJsonDocument( obj ).toJson( QJsonDocument::Compact ) );
+      return obj;
   }
+  return std::nullopt;
+}
+
+QString ProfileManager::getProfileDetails( const QString &profileId )
+{
+  if ( const auto obj = profileObjectById( profileId ) )
+    return QString::fromUtf8( QJsonDocument( *obj ).toJson( QJsonDocument::Compact ) );
   return QString();
 }
 
@@ -606,7 +538,10 @@ void ProfileManager::onProfileChanged( const std::string &profileId,
     qDebug() << "Active fan profile updated from signal:" << fpId;
   }
 
-  updateProfiles();
+  if ( m_defaultProfilesData.isEmpty() )
+    updateProfiles( false );
+  else
+    updateActiveProfileIndex();
 }
 
 void ProfileManager::onPowerStateChanged( const QString &state )
@@ -615,7 +550,6 @@ void ProfileManager::onPowerStateChanged( const QString &state )
   qDebug() << "Power state changed:" << state;
 
   m_powerState = state;
-  emit powerStateChanged();
 
   // Resolve the mapped profile ID for display purposes only.
   // The daemon is responsible for applying the correct profile.
@@ -675,14 +609,6 @@ void ProfileManager::updateActiveProfileIndex()
   }
 }
 
-void ProfileManager::setActiveProfileByIndex( int index )
-{
-  if ( index >= 0 && index < m_allProfileIds.size() )
-  {
-    setActiveProfile( m_allProfileIds.at( index ) );
-  }
-}
-
 std::vector< int > ProfileManager::getHardwarePowerLimits()
 {
   return m_hardwarePowerLimits;
@@ -704,44 +630,6 @@ QString ProfileManager::resolveStateMapToProfileId( const QString &state )
 {
   if ( !m_stateMap.contains( state ) ) return QString();
   return m_stateMap[state].toString();
-}
-
-bool ProfileManager::setStateMap( const QString &state, const QString &profileId )
-{
-  if ( !m_client || !m_client->isConnected() ) return false;
-  if ( !m_client->setStateMap( state.toStdString(), profileId.toStdString() ) )
-    return false;
-  ++m_stateMapSeq;
-  if ( profileId.isEmpty() )
-    m_stateMap.remove( state );
-  else
-    m_stateMap[state] = profileId;
-  return true;
-}
-
-bool ProfileManager::setBatchStateMap( const std::map< QString, QString > &entries )
-{
-  if ( !m_client || !m_client->isConnected() ) return false;
-
-  std::map< std::string, std::string > stdEntries;
-  for ( const auto &[state, profileId] : entries )
-    stdEntries[state.toStdString()] = profileId.toStdString();
-
-  if ( !m_client->setBatchStateMap( stdEntries ) )
-  {
-    emit error( "Failed to update power state assignments via uccd" );
-    return false;
-  }
-
-  ++m_stateMapSeq;
-  for ( const auto &[state, profileId] : entries )
-  {
-    if ( profileId.isEmpty() )
-      m_stateMap.remove( state );
-    else
-      m_stateMap[state] = profileId;
-  }
-  return true;
 }
 
 void ProfileManager::setBatchStateMapAsync( const std::map< QString, QString > &entries,
@@ -782,9 +670,11 @@ void ProfileManager::setBatchStateMapAsync( const std::map< QString, QString > &
               const QJsonDocument doc = QJsonDocument::fromJson( val->toString().toUtf8(), &parseErr );
               if ( parseErr.error == QJsonParseError::NoError && doc.isObject() )
               {
-                const QJsonValue sm = doc.object().value( QStringLiteral( "stateMap" ) );
+                const QJsonObject settingsObj = doc.object();
+                const QJsonValue sm = settingsObj.value( QStringLiteral( "stateMap" ) );
                 if ( sm.isObject() )
                   m_stateMap = sm.toObject();
+                m_keyboardLayout = settingsObj.value( QStringLiteral( "keyboardLayout" ) ).toString();
               }
             }
             if ( ( !hasCtx || ctxGuard ) && cb )
@@ -832,22 +722,24 @@ void ProfileManager::loadCustomProfilesFromSettings()
     ++m_customProfilesGen;
     parseNamedJsonArray(
       QByteArray::fromRawData( json->data(), static_cast< qsizetype >( json->size() ) ),
-      m_customProfilesData, &m_customProfiles );
+      m_customProfilesData );
   }
 
-  // stateMap lives inside the settings object returned by GetSettingsJSON
+  // stateMap and keyboardLayout live inside the settings object returned by GetSettingsJSON
   if ( auto settingsJson = m_client->getSettingsJSON() )
   {
     QJsonParseError parseErr;
     const QJsonDocument doc = QJsonDocument::fromJson( QByteArray::fromStdString( *settingsJson ), &parseErr );
     if ( parseErr.error == QJsonParseError::NoError && doc.isObject() )
     {
-      const QJsonValue sm = doc.object().value( "stateMap" );
+      const QJsonObject settingsObj = doc.object();
+      const QJsonValue sm = settingsObj.value( "stateMap" );
       if ( sm.isObject() )
       {
         ++m_stateMapSeq;
         m_stateMap = sm.toObject();
       }
+      m_keyboardLayout = settingsObj.value( QStringLiteral( "keyboardLayout" ) ).toString();
     }
   }
 }
@@ -879,7 +771,7 @@ void ProfileManager::loadCustomFanProfilesFromSettings()
   ++m_customFanProfilesGen;
   parseNamedJsonArray(
     QByteArray::fromRawData( jsonOpt->data(), static_cast< qsizetype >( jsonOpt->size() ) ),
-    m_customFanProfilesData, &m_customFanProfiles );
+    m_customFanProfilesData );
 }
 
 QString ProfileManager::getFanProfile( const QString &fanProfileId )
@@ -894,46 +786,6 @@ QString ProfileManager::getFanProfile( const QString &fanProfileId )
     return QString::fromStdString( *json );
 
   return "{}";
-}
-
-bool ProfileManager::setFanProfile( const QString &fanProfileId, const QString &name, const QString &json )
-{
-  if ( !m_client || !m_client->isConnected() ) return false;
-
-  if ( !m_client->saveCustomFanProfile( fanProfileId.toStdString(), name.toStdString(), json.toStdString() ) )
-    return false;
-
-  loadCustomFanProfilesFromSettings();
-  emit customFanProfilesChanged();
-  return true;
-}
-
-bool ProfileManager::deleteFanProfile( const QString &fanProfileId )
-{
-  if ( !m_client || !m_client->isConnected() ) return false;
-
-  if ( !m_client->deleteCustomFanProfile( fanProfileId.toStdString() ) )
-    return false;
-
-  loadCustomFanProfilesFromSettings();
-  emit customFanProfilesChanged();
-  return true;
-}
-
-bool ProfileManager::renameFanProfile( const QString &fanProfileId, const QString &newName )
-{
-  if ( newName.isEmpty() || !m_client || !m_client->isConnected() ) return false;
-
-  // Fetch existing JSON, then re-save with new name.
-  const QString existingJson = extractSubProfileJson( m_customFanProfilesData, fanProfileId, false );
-  if ( existingJson.isEmpty() ) return false;
-
-  if ( !m_client->saveCustomFanProfile( fanProfileId.toStdString(), newName.toStdString(), existingJson.toStdString() ) )
-    return false;
-
-  loadCustomFanProfilesFromSettings();
-  emit customFanProfilesChanged();
-  return true;
 }
 
 // Custom keyboard profiles (local storage, by ID)
@@ -961,32 +813,6 @@ QString ProfileManager::getKeyboardProfile( const QString &keyboardProfileId )
   if ( found )
     qWarning() << "[ProfileManager] Keyboard profile" << keyboardProfileId << "has empty JSON";
   return "{}";
-}
-
-bool ProfileManager::setKeyboardProfile( const QString &keyboardProfileId, const QString &name, const QString &json )
-{
-  if ( !m_client || !m_client->isConnected() ) return false;
-
-  bool success = m_client->saveCustomKeyboardProfile( keyboardProfileId.toStdString(), name.toStdString(), json.toStdString() );
-  if ( success )
-  {
-    loadCustomKeyboardProfilesFromSettings();
-    emit customKeyboardProfilesChanged();
-  }
-  return success;
-}
-
-bool ProfileManager::deleteKeyboardProfile( const QString &keyboardProfileId )
-{
-  if ( !m_client || !m_client->isConnected() ) return false;
-
-  bool success = m_client->deleteCustomKeyboardProfile( keyboardProfileId.toStdString() );
-  if ( success )
-  {
-    loadCustomKeyboardProfilesFromSettings();
-    emit customKeyboardProfilesChanged();
-  }
-  return success;
 }
 
 void ProfileManager::setKeyboardProfileAsync( const QString &keyboardProfileId,
@@ -1059,37 +885,6 @@ void ProfileManager::deleteKeyboardProfileAsync( const QString &keyboardProfileI
     } );
 }
 
-bool ProfileManager::renameKeyboardProfile( const QString &keyboardProfileId, const QString &newName )
-{
-  if ( newName.isEmpty() || !m_client || !m_client->isConnected() ) return false;
-
-  // Retrieve current json directly from our array before saving
-  QString existingJson = getKeyboardProfile( keyboardProfileId );
-  if ( existingJson.isEmpty() || existingJson == "{}" ) return false;
-  
-  bool success = m_client->saveCustomKeyboardProfile( keyboardProfileId.toStdString(), newName.toStdString(), existingJson.toStdString() );
-  if ( success )
-  {
-    loadCustomKeyboardProfilesFromSettings();
-    emit customKeyboardProfilesChanged();
-  }
-  return success;
-}
-
-// Settings JSON
-
-QString ProfileManager::getSettingsJSON()
-{
-  try {
-    if ( auto json = m_client->getSettingsJSON() )
-      return QString::fromStdString( *json );
-  } catch ( const std::exception &e ) {
-    qWarning() << "Failed to get settings JSON:" << e.what();
-  }
-  return "{}";
-}
-
-
 void ProfileManager::reloadCustomProfilesAsync( std::function< void() > done )
 {
   if ( !m_client || !m_client->isConnected() )
@@ -1113,12 +908,9 @@ void ProfileManager::reloadCustomProfilesAsync( std::function< void() > done )
       {
         if ( data.contains( QStringLiteral( "GetCustomProfilesJSON" ) ) )
         {
-          if ( parseNamedJsonArray(
-                 data.value( QStringLiteral( "GetCustomProfilesJSON" ) ).toString().toUtf8(),
-                 m_customProfilesData, &m_customProfiles ) )
-          {
-            emit customProfilesChanged();
-          }
+          parseNamedJsonArray(
+            data.value( QStringLiteral( "GetCustomProfilesJSON" ) ).toString().toUtf8(),
+            m_customProfilesData );
         }
         if ( stateSeq == m_stateMapSeq && data.contains( QStringLiteral( "GetSettingsJSON" ) ) )
         {
@@ -1127,9 +919,11 @@ void ProfileManager::reloadCustomProfilesAsync( std::function< void() > done )
             data.value( QStringLiteral( "GetSettingsJSON" ) ).toString().toUtf8(), &parseErr );
           if ( parseErr.error == QJsonParseError::NoError && doc.isObject() )
           {
-            const QJsonValue sm = doc.object().value( QStringLiteral( "stateMap" ) );
+            const QJsonObject settingsObj = doc.object();
+            const QJsonValue sm = settingsObj.value( QStringLiteral( "stateMap" ) );
             if ( sm.isObject() )
               m_stateMap = sm.toObject();
+            m_keyboardLayout = settingsObj.value( QStringLiteral( "keyboardLayout" ) ).toString();
           }
         }
         updateAllProfiles();
@@ -1154,8 +948,7 @@ void ProfileManager::reloadCustomFanProfilesAsync( std::function< void() > done 
         return;
       if ( gen == m_customFanProfilesGen && val )
       {
-        parseNamedJsonArray( val->toString().toUtf8(), m_customFanProfilesData, &m_customFanProfiles );
-        emit customFanProfilesChanged();
+        parseNamedJsonArray( val->toString().toUtf8(), m_customFanProfilesData );
       }
       if ( done ) done();
     } );
@@ -1180,52 +973,6 @@ void ProfileManager::reloadCustomKeyboardProfilesAsync( std::function< void() > 
         emit customKeyboardProfilesChanged();
       }
       if ( done ) done();
-    } );
-}
-
-void ProfileManager::createProfileFromDefaultAsync(
-  const QString &name,
-  QObject *context,
-  std::function< void( const QString &, const QString & ) > callback )
-{
-  if ( !m_connected || !m_client )
-  {
-    emit error( "Not connected to uccd" );
-    if ( callback ) callback( QString(), QStringLiteral( "Not connected to uccd" ) );
-    return;
-  }
-  QPointer< ProfileManager > self( this );
-  QPointer< QObject > ctxGuard( context );
-  const bool hasCtx = ( context != nullptr );
-  readUccdAsync( this, QStringLiteral( "GetDefaultValuesProfileJSON" ), {},
-    [this, self, ctxGuard, hasCtx, name, cb = std::move( callback )]( std::optional< QVariant > val ) mutable {
-      if ( !self || ( hasCtx && !ctxGuard ) )
-        return;
-      if ( !val )
-      {
-        emit error( "Failed to get default profile template" );
-        if ( ( !hasCtx || ctxGuard ) && cb )
-          cb( QString(), QStringLiteral( "Failed to get default profile template" ) );
-        return;
-      }
-      QJsonDocument doc = QJsonDocument::fromJson( val->toString().toUtf8() );
-      if ( !doc.isObject() )
-      {
-        emit error( "Invalid default profile template" );
-        if ( ( !hasCtx || ctxGuard ) && cb )
-          cb( QString(), QStringLiteral( "Invalid default profile template" ) );
-        return;
-      }
-      QJsonObject profileObj = doc.object();
-      const QString id = QUuid::createUuid().toString( QUuid::WithoutBraces );
-      profileObj["name"] = name;
-      profileObj["id"] = id;
-      const QString profileJSON = QJsonDocument( profileObj ).toJson( QJsonDocument::Compact );
-      saveProfileAsync( profileJSON, ctxGuard.data(),
-        [ctxGuard, hasCtx, profileJSON, cb = std::move( cb )]( bool ok, const QString &err ) {
-          if ( ( !hasCtx || ctxGuard ) && cb )
-            cb( ok ? profileJSON : QString(), err );
-        } );
     } );
 }
 

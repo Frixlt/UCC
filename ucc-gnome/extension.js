@@ -162,9 +162,12 @@ class UccIndicator extends PanelMenu.Button {
         // Build the popup UI
         this._buildPopup();
         this._menuOpenChangedId = this.menu.connect('open-state-changed', (_menu, open) => {
-            if (open && !this._destroyed) {
-                this._pollMetrics();
+            if (open && !this._destroyed && this.visible) {
+                this._startTimers();
+                if ((!this._activeTab || this._activeTab === 'dashboard')) this._pollMetrics();
                 this._pollSlowState();
+            } else if (!open) {
+                this._stopTimers();
             }
         });
 
@@ -195,7 +198,6 @@ class UccIndicator extends PanelMenu.Button {
         // Timers
         this._fastTimerId = 0;
         this._slowTimerId = 0;
-        this._startTimers();
     }
 
     // Popup layout
@@ -291,6 +293,7 @@ class UccIndicator extends PanelMenu.Button {
         if (content) {
             this._contentBin.set_child(content);
         }
+        if (id === 'dashboard' && this.menu?.isOpen) this._pollMetrics();
     }
 
     // Dashboard tab
@@ -1097,14 +1100,18 @@ class UccIndicator extends PanelMenu.Button {
     // Polling
 
     _startTimers() {
-        this._fastTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1500, () => {
-            if (this.menu.isOpen) this._pollMetrics();
-            return GLib.SOURCE_CONTINUE;
-        });
-        this._slowTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 5000, () => {
-            if (this.menu.isOpen) this._pollSlowState();
-            return GLib.SOURCE_CONTINUE;
-        });
+        if (!this._fastTimerId) {
+            this._fastTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1500, () => {
+                if (this.menu.isOpen && (!this._activeTab || this._activeTab === 'dashboard')) this._pollMetrics();
+                return GLib.SOURCE_CONTINUE;
+            });
+        }
+        if (!this._slowTimerId) {
+            this._slowTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 5000, () => {
+                if (this.menu.isOpen) this._pollSlowState();
+                return GLib.SOURCE_CONTINUE;
+            });
+        }
     }
 
     _stopTimers() {
@@ -1113,6 +1120,7 @@ class UccIndicator extends PanelMenu.Button {
     }
 
     _pollMetrics() {
+        const wcSupported = this._state.waterCoolerSupported !== false;
         return this._readState('metrics', () => Promise.all([
             this._client.getCpuTemperature(),
             this._client.getGpuTemperature(),
@@ -1124,8 +1132,8 @@ class UccIndicator extends PanelMenu.Button {
             this._client.getGpuFanSpeedRPM(),
             this._client.getFanSpeedPercent(),
             this._client.getGpuFanSpeedPercent(),
-            this._client.getWaterCoolerFanSpeed(),
-            this._client.getWaterCoolerPumpLevel()
+            wcSupported ? this._client.getWaterCoolerFanSpeed() : Promise.resolve(-1),
+            wcSupported ? this._client.getWaterCoolerPumpLevel() : Promise.resolve(-1),
         ]), ([cpuTemp, gpuTemp, cpuFreq, gpuFreq, cpuPower, gpuPower, cpuFanRPM, gpuFanRPM, cpuFanPct, gpuFanPct, wcFanSpeed, wcPumpLevel]) => {
             Object.assign(this._state, {cpuTemp, gpuTemp, cpuFreq, gpuFreq, cpuPower, gpuPower, cpuFanRPM, gpuFanRPM, cpuFanPct, gpuFanPct, wcFanSpeed, wcPumpLevel});
             this._updateDashboard();
@@ -1135,14 +1143,15 @@ class UccIndicator extends PanelMenu.Button {
     _pollSlowState() {
         if (!this._capabilitiesLoaded) this._loadCapabilities();
         if (!this._profilesLoaded) this._loadProfiles();
+        const wcSupported = this._state.waterCoolerSupported !== false;
         return this._readState('slow', () => Promise.all([
             this._client.getActiveProfileJSON(),
             this._client.getPowerState(),
             this._client.getWebcamEnabled(),
             this._client.getFnLock(),
             this._client.getDisplayBrightness(),
-            this._client.isWaterCoolerEnabled(),
-            this._client.getWaterCoolerConnected()
+            wcSupported ? this._client.isWaterCoolerEnabled() : Promise.resolve(null),
+            wcSupported ? this._client.getWaterCoolerConnected() : Promise.resolve(false),
         ]), ([ap, ps, webcam, fn, br, wcEn, wcConn]) => {
             const s = this._state;
 

@@ -70,11 +70,15 @@ KeyboardVisualizerWidget::KeyboardVisualizerWidget( int zones, int maxBrightness
   setupKeyboardLayout();
   if (auto *themeEvents = FluentTheme::events())
     connect(themeEvents,&FluentTheme::ThemeEvents::changed,this,[this]{
-    for(auto *button:m_keyButtons) { if (!button) continue;
-      const int zone=button->property("zoneId").toInt();
-      if(zone>=0 && zone<static_cast<int>(m_keys.size())) updateKeyAppearance(button,m_keys[zone].color,m_keys[zone].brightness);
-    }
-  });
+      setUpdatesEnabled(false);
+      for(auto *button:m_keyButtons) {
+        if (!button) continue;
+        const int zone=button->property("zoneId").toInt();
+        if(zone>=0 && zone<static_cast<int>(m_keys.size()))
+          updateKeyAppearance(button,m_keys[zone].color,m_keys[zone].brightness);
+      }
+      setUpdatesEnabled(true);
+    });
 
   // Initialize color dialog
   m_colorDialog = new QColorDialog( this );
@@ -469,6 +473,7 @@ void KeyboardVisualizerWidget::onKeyClicked()
 
 void ucc::KeyboardVisualizerWidget::onColorChanged( const QColor &color )
 {
+  bool anyChanged = false;
   for ( int zoneId : m_selectedZoneIds )
   {
     if ( zoneId >= 0 && zoneId < static_cast< int >( m_keys.size() ) )
@@ -476,11 +481,13 @@ void ucc::KeyboardVisualizerWidget::onColorChanged( const QColor &color )
       if ( m_keys[zoneId].color == color )
         continue;
       m_keys[zoneId].color = color;
+      anyChanged = true;
       if ( QPushButton *button = m_zoneToButton.value( zoneId, nullptr ) )
         updateKeyAppearance( button, color, m_keys[zoneId].brightness );
     }
   }
-  emit colorsChanged();
+  if ( anyChanged )
+    emit colorsChanged();
 }
 
 void ucc::KeyboardVisualizerWidget::updateKeyAppearance( QPushButton *button, const QColor &color, int brightness )
@@ -616,7 +623,8 @@ void ucc::KeyboardVisualizerWidget::setGlobalBrightness( int brightness )
     setUpdatesEnabled( true );
   }
 
-  emit colorsChanged();
+  if ( anyChanged )
+    emit colorsChanged();
 }
 
 void ucc::KeyboardVisualizerWidget::setGlobalColor( const QColor &color )
@@ -643,7 +651,8 @@ void ucc::KeyboardVisualizerWidget::setGlobalColor( const QColor &color )
     setUpdatesEnabled( true );
   }
 
-  emit colorsChanged();
+  if ( anyChanged )
+    emit colorsChanged();
 }
 
 QString KeyboardVisualizerWidget::getKeyLabel( int zoneId ) const
