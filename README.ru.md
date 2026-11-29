@@ -12,7 +12,7 @@
 [![GUI: C++20 / Qt6](https://img.shields.io/badge/GUI-C%2B%2B20%20%2F%20Qt6-41CD52.svg)](CMakeLists.txt)
 [![Платформа: Linux x86_64 | Windows L1/L2](https://img.shields.io/badge/platform-Linux%20x86__64%20%7C%20Windows%20L1%2FL2-lightgrey.svg)](docs/rust/WINDOWS_PORT.md)
 [![D-Bus API: 129 methods | 7 signals](https://img.shields.io/badge/D--Bus%20API-129%20methods%20%7C%207%20signals-blueviolet.svg)](docs/DBUS_API.md)
-[![Тесты: 1 081 Rust | 25 CTest](https://img.shields.io/badge/tests-1%20081%20Rust%20%7C%2025%20CTest-success.svg)](docs/TESTING.md)
+[![Тесты: 1 079 Rust | 25 CTest](https://img.shields.io/badge/tests-1%20079%20Rust%20%7C%2025%20CTest-success.svg)](docs/TESTING.md)
 [![SPDX: 389/389](https://img.shields.io/badge/SPDX-389%2F389-informational.svg)](COPYING)
 
 **ucc-rusted `1.0.0`** — набор системного управления для ноутбуков Uniwill, Clevo, Mechrevo и TUXEDO (Linux-first `x86_64`, плюс порт Windows уровня L1/L2 в CI), перенесённый с C++ на Rust из Uniwill Control Center (`UCC`). Workspace из 10 крейтов Rust (`MSRV 1.89`, edition `2021`) включает системный демон, аппаратные бэкенды (`/dev/uwcc`, `tuxedo-drivers`, sysfs, BlueZ, NVML), прямой USB HID-движок подсветки, CLI, SNI-трей, сессионный агент и утилиты сна/восстановления, а также встроенный драйвер ядра Rust-for-Linux (`kernel/uwcc-rs`, `GPL-2.0-only`). Окно настроек (`ucc-gui`) является автономным D-Bus-клиентом на `C++20 / Qt6` без зависимостей `KF6` и `QML` согласно `ADR-01`.
@@ -29,7 +29,7 @@
 
 ## Область проекта и архитектура процессов
 
-Все привилегированные операции с оборудованием выполняются внутри единственного root-демона (`uccd`) с последовательной обработкой команд. Пользовательские клиенты работают без прав root и взаимодействуют с демоном исключительно через системную шину D-Bus (`com.uniwill.uccd` по пути `/com/uniwill/uccd` и прозрачный совместимый псевдоним `de.uniwill.uccd` по пути `/de/uniwill/uccd`: 123 метода и 7 сигналов).
+Все привилегированные операции с оборудованием выполняются внутри единственного root-демона (`uccd`) с последовательной обработкой команд. Пользовательские клиенты работают без прав root и взаимодействуют с демоном исключительно через системную шину D-Bus (`com.uniwill.uccd` по пути `/com/uniwill/uccd` и прозрачный совместимый псевдоним `de.uniwill.uccd` по пути `/de/uniwill/uccd`: 129 методов и 7 сигналов).
 
 ### Исполняемые файлы времени выполнения (7 Rust + 1 автономный Qt6 GUI)
 
@@ -234,7 +234,7 @@ ucc-session-agent               # Запуск сессионного агент
 
 ## Проверка и тестирование
 
-Репозиторий включает **1 069 тестов Rust workspace** (`91` unit + `978` интеграционных в 119 целях по 10 крейтам, плюс **12** host-тестов `no_std` в `kernel/uwcc-rs/src/` = **1 081 тест Rust**), а также **25 целей CTest** (3 C++ unit-теста, 3 контрактных Python-теста, 4 теста GNOME Shell, 12 Qt6 GUI-тестов включая 5 шардов `test_gui_audit_*`, `libucc_dbus_async`, `test_rust_uccd_interop` и `test_gui_ldd_invariants` — отсутствие `KF6`, `QML`/`Qt6Qml`/`Qt6Quick`, `Qt6Bluetooth` и `libucc-dbus.so` по `M12.7` / `ADR-01`). В CI также выполняются `cargo-audit`, `cargo-deny`, строгий контроль SPDX (`389/389`), воспроизводимый `make dist` + CycloneDX SBOM и проверки Windows L1/L2 (`windows-check.yml`).
+Репозиторий включает **1 067 тестов Rust workspace** (`91` unit + `976` интеграционных в 119 целях по 10 крейтам, плюс **12** host-тестов `no_std` в `kernel/uwcc-rs/src/` = **1 079 тест Rust**), а также **25 целей CTest** (3 C++ unit-теста, 3 контрактных Python-теста, 4 теста GNOME Shell, 12 Qt6 GUI-тестов включая 5 шардов `test_gui_audit_*`, `libucc_dbus_async`, `test_rust_uccd_interop` и `test_gui_ldd_invariants` — отсутствие `KF6`, `QML`/`Qt6Qml`/`Qt6Quick`, `Qt6Bluetooth` и `libucc-dbus.so` по `M12.7` / `ADR-01`). В CI также выполняются `cargo-audit`, `cargo-deny`, строгий контроль SPDX (`389/389`), воспроизводимый `make dist` + CycloneDX SBOM и проверки Windows L1/L2 (`windows-check.yml`).
 
 ```bash
 export CARGO_TARGET_DIR=/tmp/ucc-cargo-target
@@ -283,7 +283,7 @@ dbus-run-session -- cargo test --workspace --locked --offline --no-fail-fast
 | [`docs/DBUS_API.md`](docs/DBUS_API.md) | Полный справочник `com.uniwill.uccd` / `de.uniwill.uccd` (129 методов, 7 сигналов, действия Polkit) |
 | [`docs/CLI_REFERENCE.md`](docs/CLI_REFERENCE.md) | Подкоманды `ucc-cli`, флаги, схемы JSON-вывода, коды возврата |
 | [`docs/BUILDING.md`](docs/BUILDING.md) | Зависимости сборки, параметры CMake/Cargo, упаковка (Arch/DEB/RPM/Nix), режим предпросмотра |
-| [`docs/TESTING.md`](docs/TESTING.md) | Тесты workspace (1 069+12 Rust / 25 CTest), `ldd`-инварианты `ucc-gui`, D-Bus interop, фикстуры аудита GUI |
+| [`docs/TESTING.md`](docs/TESTING.md) | Тесты workspace (1 067+12 Rust / 25 CTest), `ldd`-инварианты `ucc-gui`, D-Bus interop, фикстуры аудита GUI |
 | [`docs/MIGRATION_AND_RECOVERY.md`](docs/MIGRATION_AND_RECOVERY.md) | Автономная миграция настроек, резервное копирование, откат, восстановление драйвера ядра |
 | [`docs/COMPARISON.md`](docs/COMPARISON.md) | Функциональное и архитектурное сравнение с `0.3.0`, upstream UCC Revorked (`eb98bfa`) и 6 утилитами |
 | [`docs/releases/1.0.0-rc1.ru.md`](docs/releases/1.0.0-rc1.ru.md) | Заметки о пре-релизе `v1.0.0-rc1` и сравнение `main (0.3.0)` vs `1.0.0-rc1` ([EN](docs/releases/1.0.0-rc1.md)) |

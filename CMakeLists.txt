@@ -8,6 +8,9 @@ project( ucc
   LANGUAGES CXX
 )
 
+# Optional SemVer prerelease suffix (empty for stable releases, e.g. "rc1" for 1.0.0-rc1).
+set( UCC_PRERELEASE "rc1" )
+
 # ---------- Version / release tag -------------------------------------------
 # Detect short git commit hash; used as the RELEASE component in version.h.
 find_package( Git QUIET )
@@ -26,10 +29,15 @@ else()
   set( UCC_GIT_HASH "" )
 endif()
 
-if( UCC_GIT_HASH )
-  set( UCC_VERSION_FULL "${PROJECT_VERSION}+${UCC_GIT_HASH}" )
+if( UCC_PRERELEASE )
+  set( _ucc_ver_base "${PROJECT_VERSION}-${UCC_PRERELEASE}" )
 else()
-  set( UCC_VERSION_FULL "${PROJECT_VERSION}" )
+  set( _ucc_ver_base "${PROJECT_VERSION}" )
+endif()
+if( UCC_GIT_HASH )
+  set( UCC_VERSION_FULL "${_ucc_ver_base}+${UCC_GIT_HASH}" )
+else()
+  set( UCC_VERSION_FULL "${_ucc_ver_base}" )
 endif()
 
 configure_file(

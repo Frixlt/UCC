@@ -470,11 +470,22 @@ fn check_versions_cli_and_kernel_dkms_packaging_contracts() {
         kernel_pkgbuild.contains("pkgname=uwcc-dkms"),
         "kernel PKGBUILD must define pkgname=uwcc-dkms"
     );
-    let expected_pkgver = format!("pkgver={workspace_version}");
+    let arch_pkgver = match workspace_version.split_once('-') {
+        Some((base, pre)) => format!("{base}{}", pre.replace(['-', '.'], "")),
+        None => workspace_version.to_string(),
+    };
+    let expected_pkgver = format!("pkgver={arch_pkgver}");
     assert!(
         kernel_pkgbuild.contains(&expected_pkgver),
         "kernel PKGBUILD must contain {expected_pkgver}"
     );
+    if workspace_version.contains('-') {
+        let expected_dkms_var = format!("_dkms_ver={workspace_version}");
+        assert!(
+            kernel_pkgbuild.contains(&expected_dkms_var),
+            "kernel PKGBUILD must contain {expected_dkms_var}"
+        );
+    }
     let conflicts_line = kernel_pkgbuild
         .lines()
         .find(|line| line.trim_start().starts_with("conflicts=("))

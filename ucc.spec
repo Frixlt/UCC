@@ -1,14 +1,15 @@
 %global _hardened_build 1
+%global dist_version 1.0.0-rc1
 
 Name:           ucc
 Epoch:          1
-Version:        1.0.0
+Version:        1.0.0~rc1
 Release:        1%{?dist}
 Summary:        ucc-rusted - System control application suite for Uniwill/Clevo/TUXEDO laptops
 License:        GPL-3.0-or-later
 
 URL:            https://github.com/Frixlt/UCC
-Source0:        https://github.com/Frixlt/UCC/releases/download/v%{version}/ucc-%{version}.tar.gz
+Source0:        https://github.com/Frixlt/UCC/releases/download/v%{dist_version}/ucc-%{dist_version}.tar.gz
 Provides:       ucc-rusted = %{epoch}:%{version}-%{release}
 
 BuildRequires:  cmake >= 3.20
@@ -42,7 +43,7 @@ Features include fan control, keyboard backlight management, display settings,
 CPU power management, and water cooler control for supported systems.
 
 %prep
-%autosetup -n ucc-%{version}
+%autosetup -n ucc-%{dist_version}
 
 %build
 cargo build --workspace --release --locked --offline --bins --target-dir target/rpm

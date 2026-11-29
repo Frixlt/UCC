@@ -2,7 +2,8 @@
 # shellcheck disable=SC2034,SC2154
 # ucc-rusted release; no private settings or kernel driver bundled.
 pkgname=ucc-rusted
-pkgver=1.0.0
+pkgver=1.0.0rc1
+_distver=1.0.0-rc1
 pkgrel=1
 epoch=1
 pkgdesc='ucc-rusted: Rust system control daemon, CLI, tray, and Qt6 GUI for Uniwill/Clevo/TUXEDO laptops'
@@ -30,17 +31,17 @@ if [[ -n ${UCC_SOURCE_DIR:-} ]]; then
   source=()
   sha256sums=()
 else
-  source=("ucc-$pkgver.tar.gz::$url/releases/download/v$pkgver/ucc-$pkgver.tar.gz")
+  source=("ucc-$_distver.tar.gz::$url/releases/download/v$_distver/ucc-$_distver.tar.gz")
   sha256sums=("${UCC_TARBALL_SHA256:-$_release_sha256}")
 fi
 
 prepare() {
-  local source_root=${UCC_SOURCE_DIR:-$srcdir/ucc-$pkgver}
+  local source_root=${UCC_SOURCE_DIR:-$srcdir/ucc-$_distver}
   (cd "$source_root" || exit 1; cargo fetch --locked)
 }
 
 build() {
-  local source_root=${UCC_SOURCE_DIR:-$srcdir/ucc-$pkgver}
+  local source_root=${UCC_SOURCE_DIR:-$srcdir/ucc-$_distver}
   (cd "$source_root" || exit 1; cargo build --workspace --bins --release --locked --offline --target-dir "$srcdir/rust")
   cmake -S "$source_root" -B "$srcdir/build" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_INSTALL_LIBDIR=lib \
@@ -50,13 +51,13 @@ build() {
 }
 
 check() {
-  local source_root=${UCC_SOURCE_DIR:-$srcdir/ucc-$pkgver}
+  local source_root=${UCC_SOURCE_DIR:-$srcdir/ucc-$_distver}
   (cd "$source_root" || exit 1; dbus-run-session -- cargo test --workspace --locked --offline --target-dir "$srcdir/rust")
   bash "$source_root/scripts/check_gui_ldd.sh" "$srcdir/build/bin/ucc-gui"
 }
 
 package() {
-  local source_root=${UCC_SOURCE_DIR:-$srcdir/ucc-$pkgver}
+  local source_root=${UCC_SOURCE_DIR:-$srcdir/ucc-$_distver}
   DESTDIR="$pkgdir" cmake --install "$srcdir/build"
   "$srcdir/rust/release/xtask" install-runtime "$pkgdir/usr" "$srcdir/rust/release"
   install -dm755 "$pkgdir/etc/ucc"

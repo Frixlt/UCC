@@ -967,6 +967,8 @@ fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, S
         }
         ManifestKind::CMakeLists => {
             let mut in_project = false;
+            let mut numeric = None;
+            let mut prerelease = None;
             for line in content.lines() {
                 let trimmed = line.trim();
                 if trimmed.starts_with("project(") {
@@ -975,30 +977,77 @@ fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, S
                 }
                 if in_project {
                     if let Some(rest) = trimmed.strip_prefix("VERSION ") {
-                        return Ok(rest.trim().to_string());
+                        numeric = Some(rest.trim().to_string());
                     }
                     if trimmed.contains(')') {
-                        break;
+                        in_project = false;
+                    }
+                    continue;
+                }
+                if let Some(rest) = trimmed.strip_prefix("set(") {
+                    let rest = rest.trim();
+                    if let Some(after_key) = rest.strip_prefix("UCC_PRERELEASE") {
+                        let after_key = after_key.trim();
+                        if let Some(q1) = after_key.find('"') {
+                            if let Some(q2) = after_key[q1 + 1..].find('"') {
+                                let val = after_key[q1 + 1..q1 + 1 + q2].trim();
+                                if !val.is_empty() {
+                                    prerelease = Some(val.to_string());
+                                }
+                            }
+                        }
                     }
                 }
             }
-            Err("Missing project(ucc VERSION ...) in CMakeLists.txt".to_string())
+            let base = numeric
+                .ok_or_else(|| "Missing project(ucc VERSION ...) in CMakeLists.txt".to_string())?;
+            Ok(match prerelease {
+                Some(pre) => format!("{base}-{pre}"),
+                None => base,
+            })
         }
         ManifestKind::Pkgbuild => {
+            let mut pkgver = None;
+            let mut distver = None;
             for line in content.lines() {
                 if let Some(rest) = line.strip_prefix("pkgver=") {
-                    return Ok(rest.trim().to_string());
+                    pkgver = Some(rest.trim().to_string());
+                } else if let Some(rest) = line.strip_prefix("_distver=") {
+                    distver = Some(rest.trim().to_string());
                 }
             }
-            Err("Missing pkgver= in PKGBUILD".to_string())
+            let pkgver = pkgver.ok_or_else(|| "Missing pkgver= in PKGBUILD".to_string())?;
+            if let Some(dv) = distver {
+                let expected_pkgver = format_arch_pkgver(&dv);
+                if pkgver != expected_pkgver {
+                    return Err(format!(
+                        "PKGBUILD pkgver={pkgver} does not match _distver={dv} (expected {expected_pkgver})"
+                    ));
+                }
+                return Ok(dv);
+            }
+            Ok(pkgver)
         }
         ManifestKind::RpmSpec => {
+            let mut ver = None;
+            let mut dist_ver = None;
             for line in content.lines() {
                 if let Some(rest) = line.strip_prefix("Version:") {
-                    return Ok(rest.trim().to_string());
+                    ver = Some(rest.trim().to_string());
+                } else if let Some(rest) = line.strip_prefix("%global dist_version ") {
+                    dist_ver = Some(rest.trim().to_string());
                 }
             }
-            Err("Missing Version: in ucc.spec".to_string())
+            let ver = ver.ok_or_else(|| "Missing Version: in ucc.spec".to_string())?;
+            let normalized = ver.replacen('~', "-", 1);
+            if let Some(dv) = dist_ver {
+                if dv != normalized {
+                    return Err(format!(
+                        "ucc.spec %global dist_version ({dv}) does not match Version ({ver})"
+                    ));
+                }
+            }
+            Ok(normalized)
         }
         ManifestKind::PackageNix => {
             for line in content.lines() {
@@ -1024,11 +1073,34 @@ fn parse_manifest_version(kind: ManifestKind, content: &str) -> Result<String, S
                         }
                         _ => raw,
                     };
-                    return Ok(stripped.to_string());
+                    return Ok(stripped.replacen('~', "-", 1));
                 }
             }
             Err("Missing top version entry in debian/changelog".to_string())
         }
+    }
+}
+
+fn split_semver_prerelease(version: &str) -> (&str, Option<&str>) {
+    match version.split_once('-') {
+        Some((base, pre)) => (base, Some(pre)),
+        None => (version, None),
+    }
+}
+
+fn format_arch_pkgver(semver: &str) -> String {
+    let (base, pre) = split_semver_prerelease(semver);
+    match pre {
+        Some(p) => format!("{base}{}", p.replace(['-', '.'], "")),
+        None => base.to_string(),
+    }
+}
+
+fn format_tilde_version(semver: &str) -> String {
+    let (base, pre) = split_semver_prerelease(semver);
+    match pre {
+        Some(p) => format!("{base}~{p}"),
+        None => base.to_string(),
     }
 }
 
@@ -1060,8 +1132,11 @@ fn rewrite_manifest_version(
             }
         }
         ManifestKind::CMakeLists => {
+            let (base, pre) = split_semver_prerelease(new_version);
+            let pre_str = pre.unwrap_or("");
             let mut in_project = false;
             let mut replaced = false;
+            let mut updated_pre = false;
             for line in &mut lines {
                 let trimmed = line.trim();
                 if trimmed.starts_with("project(") {
@@ -1069,28 +1144,39 @@ fn rewrite_manifest_version(
                     continue;
                 }
                 if in_project {
+                    let closes_project = trimmed.contains(')');
                     if trimmed.starts_with("VERSION ") {
                         let indent: String =
                             line.chars().take_while(|c| c.is_whitespace()).collect();
-                        *line = format!("{indent}VERSION {new_version}");
+                        *line = format!("{indent}VERSION {base}");
                         replaced = true;
-                        break;
                     }
-                    if trimmed.contains(')') {
-                        break;
+                    if closes_project {
+                        in_project = false;
                     }
+                    continue;
+                }
+                if trimmed.starts_with("set(") && trimmed.contains("UCC_PRERELEASE") {
+                    *line = format!("set( UCC_PRERELEASE \"{pre_str}\" )");
+                    updated_pre = true;
                 }
             }
             if !replaced {
                 return Err("Could not update VERSION in CMakeLists.txt".to_string());
             }
+            if !updated_pre && !pre_str.is_empty() {
+                lines.push(format!("set( UCC_PRERELEASE \"{pre_str}\" )"));
+            }
         }
         ManifestKind::Pkgbuild => {
+            let arch_ver = format_arch_pkgver(new_version);
             let mut found_ver = false;
             for line in &mut lines {
                 if line.starts_with("pkgver=") {
-                    *line = format!("pkgver={new_version}");
+                    *line = format!("pkgver={arch_ver}");
                     found_ver = true;
+                } else if line.starts_with("_distver=") {
+                    *line = format!("_distver={new_version}");
                 } else if line.starts_with("pkgrel=") {
                     *line = "pkgrel=1".to_string();
                 }
@@ -1100,11 +1186,14 @@ fn rewrite_manifest_version(
             }
         }
         ManifestKind::RpmSpec => {
+            let rpm_ver = format_tilde_version(new_version);
             let mut found_ver = false;
             for line in &mut lines {
                 if line.starts_with("Version:") {
-                    *line = format!("Version:        {new_version}");
+                    *line = format!("Version:        {rpm_ver}");
                     found_ver = true;
+                } else if line.starts_with("%global dist_version ") {
+                    *line = format!("%global dist_version {new_version}");
                 } else if line.starts_with("Release:") {
                     *line = "Release:        1%{?dist}".to_string();
                 }
@@ -1143,13 +1232,14 @@ fn rewrite_manifest_version(
                 .and_then(|r| r.split_once(')').map(|x| x.0))
                 .unwrap_or("")
                 .trim();
+            let tilde_ver = format_tilde_version(new_version);
             let deb_version = match raw_top.split_once(':') {
                 Some((epoch, _))
                     if !epoch.is_empty() && epoch.chars().all(|c| c.is_ascii_digit()) =>
                 {
-                    format!("{epoch}:{new_version}")
+                    format!("{epoch}:{tilde_ver}")
                 }
-                _ => new_version.to_string(),
+                _ => tilde_ver,
             };
             let rfc_date = current_rfc2822_date();
             let entry = vec![

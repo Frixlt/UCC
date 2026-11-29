@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.0.0 — 2026-11-28
+## 1.0.0-rc1 — 2026-11-29
 
 Полный переход runtime-стека на Rust (`uccd`, `ucc-cli`, `ucc-desktop-tray`,
 `ucc-session-agent`, `ucc-sleep`, `ucc-hardware`, `ucc-lighting`, `uwcc-rs`).

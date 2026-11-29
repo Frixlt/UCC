@@ -40,9 +40,9 @@ CARGO_TARGET_DIR=/tmp/ucc-cargo-target \
 
 In CI (`.github/workflows/build.yml`), Rust checks run on a toolchain matrix of MSRV `1.89.0` and pinned `1.99.1` with `--locked --no-fail-fast`.
 
-### Rust Crate Test Inventory (10 Crates, 119 Integration Targets, 1,069 Workspace Tests + 12 Kernel `no_std` Tests)
+### Rust Crate Test Inventory (10 Crates, 119 Integration Targets, 1,067 Workspace Tests + 12 Kernel `no_std` Tests)
 
-Counts reflect the live `v1.0.0-rc1` tree (`91` unit + `978` integration = `1,069` workspace tests across 10 crates, plus `12` host `no_std` unit tests in `kernel/uwcc-rs/src/{ring_buffer,validation}.rs` = `1,081` total Rust tests; see [`docs/releases/1.0.0-rc1.md`](releases/1.0.0-rc1.md) for the full breakdown). Historical mid-migration breakdown below:
+Counts reflect the live `v1.0.0-rc1` tree (`91` unit + `976` integration = `1,067` workspace tests across 10 crates, plus `12` host `no_std` unit tests in `kernel/uwcc-rs/src/{ring_buffer,validation}.rs` = `1,079` total Rust tests; see [`docs/releases/1.0.0-rc1.md`](releases/1.0.0-rc1.md) for the full breakdown). Historical mid-migration breakdown below:
 
 | Crate | Unit | Integration | Total | Integration Suites (`crates/<crate>/tests/`) |
 | --- | ---: | ---: | ---: | --- |

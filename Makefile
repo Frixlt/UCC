@@ -1,11 +1,11 @@
 .PHONY: all dist clean distclean print-name help build check-gui-ldd rpm srpm deb arch nix
 
-# Extract version from CMakeLists.txt (preferred method)
-VERSION := $(shell grep -E 'VERSION[[:space:]]+[0-9]+\.[0-9]+\.[0-9]+' CMakeLists.txt | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+')
+# Extract canonical SemVer from Cargo.toml workspace (supports prereleases like 1.0.0-rc1)
+VERSION := $(shell sed -n '/^\[workspace\.package\]/,/^\[/{s/^version *= *"\([^"]*\)".*/\1/p}' Cargo.toml 2>/dev/null | head -n 1)
 
-# If VERSION is empty, try Cargo.toml workspace version
+# Fallback to CMakeLists.txt numeric version
 ifeq ($(VERSION),)
-  VERSION := $(shell awk '/^\[workspace\.package\]/{f=1;next} /^\[/{f=0} f && /^version *=/{gsub(/.*"/,"",$$0); gsub(/".*/,"",$$0); print; exit}' Cargo.toml 2>/dev/null)
+  VERSION := $(shell grep -E 'VERSION[[:space:]]+[0-9]+\.[0-9]+\.[0-9]+' CMakeLists.txt | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+')
 endif
 
 # If VERSION is empty, try git tag
@@ -24,8 +24,8 @@ GITHASH := $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 # Release timestamp: 0.YYYYMMDD.HHMM
 RELEASE_TS := 0.$(shell date +%Y%m%d.%H%M)
 
-# Archive name: ucc-<version>-<githash>.tar.gz
-DISTNAME := ucc-$(VERSION)-$(GITHASH)
+# Canonical release archive name matching PKGBUILD and ucc.spec: ucc-<version>.tar.gz
+DISTNAME := ucc-$(VERSION)
 ARCHIVE := $(DISTNAME).tar.gz
 
 # Temporary directory used when creating the dist tarball
