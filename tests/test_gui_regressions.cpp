@@ -80,6 +80,9 @@ class ReproAuditDaemon : public QDBusVirtualObject {
   int m_capabilityDelayMs = 0;
   bool m_waterCoolerSupported = false;
   bool m_waterCoolerAvailable = false;
+  QString m_hotkeyActionsJson;
+  QString m_lastHotkeySetKey;
+  QString m_lastHotkeySetAction;
   bool m_visualFixture = false;
 
   QString currentSettingsJson() const {
@@ -125,6 +128,9 @@ public:
       m_capabilityDelayMs = 0;
       m_waterCoolerSupported = false;
       m_waterCoolerAvailable = false;
+      m_hotkeyActionsJson.clear();
+      m_lastHotkeySetKey.clear();
+      m_lastHotkeySetAction.clear();
       m_visualFixture = false;
       bus.send(msg.createReply(true));
       return true;
@@ -195,6 +201,11 @@ public:
       bus.send(msg.createReply(true));
       return true;
     }
+    if (method == QStringLiteral("TestHotkeyActionsJson")) {
+      m_hotkeyActionsJson = msg.arguments().value(0).toString();
+      bus.send(msg.createReply(true));
+      return true;
+    }
     if (method == QStringLiteral("TestStats")) {
       QJsonObject stats{
           {"writes", m_writes},
@@ -202,6 +213,8 @@ public:
           {"lastKeyboardBacklight", m_lastKeyboardBacklight},
           {"lastSavedProfile", m_lastSavedProfile},
           {"stateMap", m_stateMap},
+          {"lastHotkeySetKey", m_lastHotkeySetKey},
+          {"lastHotkeySetAction", m_lastHotkeySetAction},
       };
       bus.send(msg.createReply(QString::fromUtf8(QJsonDocument(stats).toJson(QJsonDocument::Compact))));
       return true;
@@ -244,6 +257,24 @@ public:
     }
     if (method == QStringLiteral("GetDGpuInfoValuesJSON") && !m_dGpuInfoJson.isEmpty()) {
       bus.send(msg.createReply(m_dGpuInfoJson));
+      return true;
+    }
+    if (method == QStringLiteral("GetHotkeyActionsJSON")) {
+      const QString payload = m_hotkeyActionsJson.isEmpty()
+          ? QStringLiteral(R"({"fn_f2":"default","fn_f4":"default","fn_f6":"default","fn_f7":"default","camera":"default","fan_boost":"default","mode_button":"firmware"})")
+          : m_hotkeyActionsJson;
+      bus.send(msg.createReply(payload));
+      return true;
+    }
+    if (method == QStringLiteral("SetHotkeyAction")) {
+      m_writes.append(method);
+      if (m_failControl) {
+        bus.send(msg.createReply(false));
+        return true;
+      }
+      m_lastHotkeySetKey = msg.arguments().value(0).toString();
+      m_lastHotkeySetAction = msg.arguments().value(1).toString();
+      bus.send(msg.createReply(true));
       return true;
     }
     if (m_capabilityDelayMs > 0 &&
@@ -829,6 +860,50 @@ private slots:
     combo->setCurrentIndex(combo->findData(2000));
     QCOMPARE(status->text(), QStringLiteral("● Live · 2 s delay"));
     tab.setMonitoringActive(false);
+  }
+
+  void experimental_hotkeys_loads_applies_and_rolls_back() {
+    control(QStringLiteral("TestHotkeyActionsJson"),
+            {QStringLiteral(R"({"fn_f2":"lock_screen","fn_f4":"emit_key_f15","fn_f6":"default","fn_f7":"default","camera":"toggle_webcam","fan_boost":"toggle_custom_max","mode_button":"cycle_profiles"})")});
+    QSettings("UniwillControlCenter", "desktop").setValue("experimentalRisksAcceptedPermanently", true);
+    const auto cleanupSettings = qScopeGuard([] {
+      QSettings("UniwillControlCenter", "desktop").remove("experimentalRisksAcceptedPermanently");
+    });
+
+    ucc::MainWindow window;
+    auto *modeCombo = window.findChild<QComboBox *>(QStringLiteral("modeButtonActionCombo"));
+    auto *fnF2Combo = window.findChild<QComboBox *>(QStringLiteral("hotkeyAction_fn_f2"));
+    auto *cameraCombo = window.findChild<QComboBox *>(QStringLiteral("hotkeyAction_camera"));
+    auto *fanBoostCombo = window.findChild<QComboBox *>(QStringLiteral("hotkeyAction_fan_boost"));
+    QVERIFY(modeCombo != nullptr);
+    QVERIFY(fnF2Combo != nullptr);
+    QVERIFY(cameraCombo != nullptr);
+    QVERIFY(fanBoostCombo != nullptr);
+
+    QTRY_COMPARE_WITH_TIMEOUT(modeCombo->currentData().toString(), QStringLiteral("cycle_profiles"), 3000);
+    QCOMPARE(fnF2Combo->currentData().toString(), QStringLiteral("lock_screen"));
+    QCOMPARE(cameraCombo->currentData().toString(), QStringLiteral("toggle_webcam"));
+    QCOMPARE(fanBoostCombo->currentData().toString(), QStringLiteral("toggle_custom_max"));
+
+    // Apply a valid change on fn_f2
+    const int f14Idx = fnF2Combo->findData(QStringLiteral("emit_key_f14"));
+    QVERIFY(f14Idx >= 0);
+    fnF2Combo->setCurrentIndex(f14Idx);
+    emit fnF2Combo->activated(f14Idx);
+
+    QTRY_COMPARE_WITH_TIMEOUT(stats().value("lastHotkeySetKey").toString(), QStringLiteral("fn_f2"), 3000);
+    QCOMPARE(stats().value("lastHotkeySetAction").toString(), QStringLiteral("emit_key_f14"));
+    // Wait until MainWindow finishes handling the async D-Bus reply and unlocks the combo
+    QTRY_VERIFY_WITH_TIMEOUT(fnF2Combo->isEnabled(), 3000);
+
+    // Simulate Polkit/D-Bus rejection -> combo rolls back to previous action (emit_key_f14)
+    control(QStringLiteral("TestFailControl"), {true});
+    const int disabledIdx = fnF2Combo->findData(QStringLiteral("disabled"));
+    QVERIFY(disabledIdx >= 0);
+    fnF2Combo->setCurrentIndex(disabledIdx);
+    emit fnF2Combo->activated(disabledIdx);
+
+    QTRY_COMPARE_WITH_TIMEOUT(fnF2Combo->currentData().toString(), QStringLiteral("emit_key_f14"), 3000);
   }
 
   // N13: KeyboardVisualizerWidget ctor / DetectLayout must not block the UI

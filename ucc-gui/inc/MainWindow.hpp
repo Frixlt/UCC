@@ -168,6 +168,7 @@ namespace ucc
     void applyMuxBootMode();
     void refreshModeButtonAction();
     void applyModeButtonAction();
+    void applyHotkeyAction( const QString &key );
     Q_INVOKABLE void updateSidebarConnectionStatus( bool connected );
 
     /** Parse a numeric value from a SystemMonitor formatted string (e.g. "65 degC" -> 65). */
@@ -190,6 +191,8 @@ namespace ucc
     QLabel *m_muxStatusLabel = nullptr;
     QWidget *m_modeButtonCard = nullptr;
     QComboBox *m_modeButtonActionCombo = nullptr;
+    QHash< QString, QComboBox * > m_hotkeyActionCombos;
+    QHash< QString, QString > m_lastHotkeyActions;
     QLabel *m_modeButtonStatusLabel = nullptr;
     QString m_lastModeButtonAction = QStringLiteral( "firmware" );
     bool m_modeButtonBusy = false;

@@ -7,6 +7,7 @@ pub mod devices;
 pub mod fan;
 pub mod gpu;
 pub mod hardware;
+pub mod hotkeys;
 pub mod keyboard;
 pub mod lightbar;
 pub mod monitor;

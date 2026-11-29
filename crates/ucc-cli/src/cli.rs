@@ -220,6 +220,13 @@ pub enum Commands {
         action: PowerAction,
     },
 
+    /// Hardware WMI hotkey remapping (mode_button, fn_f2, fn_f4, fn_f6, fn_f7, camera, fan_boost)
+    #[command(visible_alias = "hotkey")]
+    Hotkeys {
+        #[command(subcommand)]
+        action: HotkeysAction,
+    },
+
     /// Generate shell completion scripts (bash, zsh, fish, powershell, elvish)
     Completions {
         /// Shell to generate completions for
@@ -581,6 +588,115 @@ pub enum PowerAction {
         /// Mode name
         #[arg(value_enum)]
         mode: PowerModeArg,
+    },
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotkeyKeyArg {
+    #[value(name = "mode_button")]
+    ModeButton,
+    #[value(name = "fn_f2")]
+    FnF2,
+    #[value(name = "fn_f4")]
+    FnF4,
+    #[value(name = "fn_f6")]
+    FnF6,
+    #[value(name = "fn_f7")]
+    FnF7,
+    #[value(name = "camera")]
+    Camera,
+    #[value(name = "fan_boost")]
+    FanBoost,
+}
+
+impl HotkeyKeyArg {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ModeButton => "mode_button",
+            Self::FnF2 => "fn_f2",
+            Self::FnF4 => "fn_f4",
+            Self::FnF6 => "fn_f6",
+            Self::FnF7 => "fn_f7",
+            Self::Camera => "camera",
+            Self::FanBoost => "fan_boost",
+        }
+    }
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotkeyActionArg {
+    #[value(name = "default")]
+    Default,
+    #[value(name = "firmware")]
+    Firmware,
+    #[value(name = "disabled")]
+    Disabled,
+    #[value(name = "lock_screen")]
+    LockScreen,
+    #[value(name = "cycle_profiles")]
+    CycleProfiles,
+    #[value(name = "toggle_custom_max")]
+    ToggleCustomMax,
+    #[value(name = "toggle_webcam")]
+    ToggleWebcam,
+    #[value(name = "toggle_win_lock")]
+    ToggleWinLock,
+    #[value(name = "emit_key_f13")]
+    EmitKeyF13,
+    #[value(name = "emit_key_f14")]
+    EmitKeyF14,
+    #[value(name = "emit_key_f15")]
+    EmitKeyF15,
+    #[value(name = "emit_key_f16")]
+    EmitKeyF16,
+    #[value(name = "emit_key_f17")]
+    EmitKeyF17,
+    #[value(name = "emit_key_f18")]
+    EmitKeyF18,
+    #[value(name = "emit_key_f19")]
+    EmitKeyF19,
+    #[value(name = "emit_key_f20")]
+    EmitKeyF20,
+}
+
+impl HotkeyActionArg {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Firmware => "firmware",
+            Self::Disabled => "disabled",
+            Self::LockScreen => "lock_screen",
+            Self::CycleProfiles => "cycle_profiles",
+            Self::ToggleCustomMax => "toggle_custom_max",
+            Self::ToggleWebcam => "toggle_webcam",
+            Self::ToggleWinLock => "toggle_win_lock",
+            Self::EmitKeyF13 => "emit_key_f13",
+            Self::EmitKeyF14 => "emit_key_f14",
+            Self::EmitKeyF15 => "emit_key_f15",
+            Self::EmitKeyF16 => "emit_key_f16",
+            Self::EmitKeyF17 => "emit_key_f17",
+            Self::EmitKeyF18 => "emit_key_f18",
+            Self::EmitKeyF19 => "emit_key_f19",
+            Self::EmitKeyF20 => "emit_key_f20",
+        }
+    }
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum HotkeysAction {
+    /// List current mappings for all 7 hardware WMI hotkeys
+    #[command(visible_aliases = ["ls", "get", "show"])]
+    List,
+
+    /// Remap a hardware hotkey to an action
+    Set {
+        /// Hardware hotkey identifier
+        #[arg(value_enum)]
+        key: HotkeyKeyArg,
+
+        /// Action to bind to the hotkey
+        #[arg(value_enum)]
+        action: HotkeyActionArg,
     },
 }
 
