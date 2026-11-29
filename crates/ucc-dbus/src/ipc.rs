@@ -310,10 +310,7 @@ fn has_active_charging_value(v: &Value) -> bool {
     }
 }
 
-pub fn profile_requires_manage_hardware(profile_json: &str) -> bool {
-    let Ok(val) = serde_json::from_str::<Value>(profile_json) else {
-        return true;
-    };
+fn profile_value_requires_manage_hardware(val: &Value) -> bool {
     if !val.is_object() {
         return true;
     }
@@ -391,6 +388,16 @@ pub fn profile_requires_manage_hardware(profile_json: &str) -> bool {
         || has_tcc_limit
 }
 
+pub fn profile_requires_manage_hardware(profile_json: &str) -> bool {
+    if profile_json.len() > MAX_IPC_FRAME_BYTES {
+        return true;
+    }
+    let Ok(val) = serde_json::from_str::<Value>(profile_json) else {
+        return true;
+    };
+    profile_value_requires_manage_hardware(&val)
+}
+
 /// Validates `fan.manualPumpVoltage` on a parsed JSON profile object.
 fn validate_raw_profile_pump_voltage(val: &Value) -> Result<(), String> {
     let Some(raw) = val.get("fan").and_then(|f| f.get("manualPumpVoltage")) else {
@@ -431,7 +438,11 @@ fn validate_raw_profile_pump_voltage(val: &Value) -> Result<(), String> {
 /// Validates a profile JSON payload at the IPC/D-Bus boundary by enforcing size limits,
 /// pump voltage invariants, deserialization into [`ucc_core::UccProfile`], and
 /// [`ucc_core::UccProfile::validate`].
-pub fn validate_profile_json(profile_json: &str) -> Result<ucc_core::UccProfile, String> {
+/// Validates a profile JSON payload and classifies whether it requires `ManageHardware`
+/// privilege in a single JSON parse pass.
+pub fn validate_and_classify_profile_json(
+    profile_json: &str,
+) -> Result<(ucc_core::UccProfile, bool), String> {
     if profile_json.len() > MAX_IPC_FRAME_BYTES {
         return Err(format!(
             "param 'profileJson' exceeds max size of {MAX_IPC_FRAME_BYTES} bytes ({})",
@@ -444,12 +455,17 @@ pub fn validate_profile_json(profile_json: &str) -> Result<ucc_core::UccProfile,
         return Err("invalid profile JSON: expected JSON object".to_string());
     }
     validate_raw_profile_pump_voltage(&raw)?;
+    let requires_manage_hw = profile_value_requires_manage_hardware(&raw);
     let profile: ucc_core::UccProfile =
         serde_json::from_value(raw).map_err(|e| format!("invalid UccProfile schema: {e}"))?;
     profile
         .validate()
         .map_err(|e| format!("invalid UccProfile: {e}"))?;
-    Ok(profile)
+    Ok((profile, requires_manage_hw))
+}
+
+pub fn validate_profile_json(profile_json: &str) -> Result<ucc_core::UccProfile, String> {
+    validate_and_classify_profile_json(profile_json).map(|(p, _)| p)
 }
 
 /// Determines the [`IpcAccessLevel`] required to invoke `req`.

@@ -22,12 +22,30 @@ pub(crate) fn deserialize_opt_charge_type<'de, D>(
 where
     D: Deserializer<'de>,
 {
-    let opt: Option<String> = Option::deserialize(deserializer)?;
-    match opt {
-        None => Ok(None),
-        Some(s) if s.trim().is_empty() => Ok(None),
-        Some(s) => ChargeType::deserialize(s.as_str().into_deserializer()).map(Some),
+    struct OptChargeTypeVisitor;
+    impl<'de> serde::de::Visitor<'de> for OptChargeTypeVisitor {
+        type Value = Option<ChargeType>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an optional ChargeType string or null")
+        }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+            d.deserialize_str(self)
+        }
+        fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Self::Value, E> {
+            if s.trim().is_empty() {
+                Ok(None)
+            } else {
+                ChargeType::deserialize(s.into_deserializer()).map(Some)
+            }
+        }
     }
+    deserializer.deserialize_option(OptChargeTypeVisitor)
 }
 
 /// Battery charging control mode.

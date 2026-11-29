@@ -23,9 +23,28 @@ pub const USER_CONFIG_REL_PATH: &str = "ucc/settings";
 /// Alternate relative path under user config directory.
 pub const USER_CONFIG_JSON_REL_PATH: &str = "ucc/settings.json";
 
-/// Returns the standard system configuration path (`/etc/ucc/settings`).
+/// Returns the standard system configuration path (`/etc/ucc/settings` on Unix,
+/// `%ProgramData%\ucc-rusted\settings.json` on Windows).
 pub fn system_config_path() -> PathBuf {
-    PathBuf::from(SYSTEM_CONFIG_PATH)
+    #[cfg(windows)]
+    {
+        crate::platform_paths::default_system_settings_path()
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from(SYSTEM_CONFIG_PATH)
+    }
+}
+
+fn system_config_json_path() -> PathBuf {
+    #[cfg(windows)]
+    {
+        crate::platform_paths::default_system_settings_path()
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from(SYSTEM_CONFIG_JSON_PATH)
+    }
 }
 
 fn resolve_user_config_in_base(base: &Path) -> PathBuf {
@@ -52,23 +71,53 @@ fn resolve_user_config_in_base(base: &Path) -> PathBuf {
     path
 }
 
-/// Returns the current user's configuration path (`~/.config/ucc/settings` or `$XDG_CONFIG_HOME/ucc/settings`).
+/// Returns the current user's configuration path (`~/.config/ucc/settings` or `$XDG_CONFIG_HOME/ucc/settings`
+/// on Unix; `%APPDATA%\ucc-rusted\settings.json` on Windows).
 /// Also checks `settings.json` and `.bak`/`.backup` recovery candidates when primary files are missing.
 pub fn user_config_path() -> Option<PathBuf> {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        if !xdg.trim().is_empty() {
-            return Some(resolve_user_config_in_base(Path::new(&xdg)));
+    #[cfg(windows)]
+    {
+        let user_dir = crate::platform_paths::default_user_config_dir();
+        let json_path = user_dir.join("settings.json");
+        if json_path.exists() {
+            return Some(json_path);
         }
+        let plain_path = user_dir.join("settings");
+        if plain_path.exists() {
+            return Some(plain_path);
+        }
+        if ConfigManager::backup_paths(&json_path)
+            .iter()
+            .any(|b| b.exists())
+        {
+            return Some(json_path);
+        }
+        if ConfigManager::backup_paths(&plain_path)
+            .iter()
+            .any(|b| b.exists())
+        {
+            return Some(plain_path);
+        }
+        return Some(json_path);
     }
 
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.trim().is_empty() {
-            let base = PathBuf::from(home).join(".config");
-            return Some(resolve_user_config_in_base(&base));
+    #[cfg(not(windows))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+            if !xdg.trim().is_empty() {
+                return Some(resolve_user_config_in_base(Path::new(&xdg)));
+            }
         }
-    }
 
-    None
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.trim().is_empty() {
+                let base = PathBuf::from(home).join(".config");
+                return Some(resolve_user_config_in_base(&base));
+            }
+        }
+
+        None
+    }
 }
 
 /// Checks whether raw JSON content represents valid loadable settings under the same
@@ -151,7 +200,7 @@ impl ConfigManager {
         }
 
         let sys_path = system_config_path();
-        let sys_json = PathBuf::from(SYSTEM_CONFIG_JSON_PATH);
+        let sys_json = system_config_json_path();
         if sys_path.exists() {
             return Some(sys_path);
         }
@@ -180,14 +229,14 @@ impl ConfigManager {
         }
 
         let sys_path = system_config_path();
-        let sys_json = Path::new(SYSTEM_CONFIG_JSON_PATH);
+        let sys_json = system_config_json_path();
 
         #[cfg(unix)]
         if nix::unistd::geteuid().is_root() {
-            return Self::resolve_system_write_path(&sys_path, sys_json);
+            return Self::resolve_system_write_path(&sys_path, &sys_json);
         }
 
-        user_config_path().unwrap_or_else(|| Self::resolve_system_write_path(&sys_path, sys_json))
+        user_config_path().unwrap_or_else(|| Self::resolve_system_write_path(&sys_path, &sys_json))
     }
 
     /// Loads settings from disk or returns defaults if no configuration file exists.
@@ -368,8 +417,24 @@ impl ConfigManager {
     pub fn load_from_path(path: &Path) -> Result<UccSettings, ConfigError> {
         use std::io::Read as _;
         let limit = MAX_CONFIG_FILE_BYTES as u64;
-        let file = fs::File::open(path)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits());
+        }
+        let file = opts.open(path)?;
         let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(ConfigError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "Refusing to read non-regular config file {}",
+                    path.display()
+                ),
+            )));
+        }
         if meta.len() > limit {
             return Err(ConfigError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,

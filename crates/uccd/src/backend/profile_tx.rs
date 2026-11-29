@@ -538,7 +538,7 @@ impl LiveUccdBackend {
                 return false;
             }
             if let Some(prev) = prev_brightness {
-                if !self.set_display_brightness_internal(prev) {
+                if !self.set_display_brightness_internal_checked(prev, true) {
                     warn!(prev, "Failed restoring display brightness during rollback");
                     ok = false;
                 }
@@ -952,46 +952,11 @@ impl LiveUccdBackend {
             }
         }
 
-        // Reconcile charging
+        // Reconcile charging: always restore any charging fields dirtied by the aborted tx
+        // before re-applying `latest.profile`, so unmanaged fields cannot leak on hardware
+        // when `latest` manages a different subset of charging fields.
         if let Some(ref rb) = undo.charging_rb {
-            let (cfg_start, cfg_end, cfg_type, cfg_prof, cfg_prio) = {
-                let s = self.read_rw(&self.settings);
-                if self.has_persisted_config {
-                    (
-                        s.charge_start_threshold,
-                        s.charge_end_threshold,
-                        s.charge_type.clone(),
-                        s.charging_profile.clone(),
-                        s.charging_priority.clone(),
-                    )
-                } else {
-                    (None, None, None, None, None)
-                }
-            };
-            let latest_has_charging = latest
-                .profile
-                .charging
-                .start_threshold
-                .or(cfg_start)
-                .is_some()
-                || latest.profile.charging.end_threshold.or(cfg_end).is_some()
-                || latest.profile.charging.charge_type.is_some()
-                || cfg_type.is_some()
-                || latest
-                    .profile
-                    .charging
-                    .charging_profile
-                    .as_deref()
-                    .or(cfg_prof.as_deref())
-                    .is_some()
-                || latest
-                    .profile
-                    .charging
-                    .charging_priority
-                    .as_deref()
-                    .or(cfg_prio.as_deref())
-                    .is_some();
-            if !latest_has_charging && !self.restore_charging_rollback(rb, None) {
+            if !self.restore_charging_rollback(rb, None) {
                 repair_ok = false;
             }
         }
@@ -1146,55 +1111,80 @@ impl LiveUccdBackend {
         let committed_profile = self.resolve_profile_with_fan_preset(profile);
 
         if self.is_vendor_unsupported() {
-            if persist_state_updates.is_some()
-                || persist_profile_update.is_some()
-                || delete_profile_id.is_some()
-            {
-                let updated = self.update_settings(|s| {
-                    if let Some((updated_prof, require_existing)) = persist_profile_update {
-                        if is_builtin_profile_id(&updated_prof.id)
-                            || (require_existing && !s.profiles.contains_key(&updated_prof.id))
-                        {
-                            return None;
-                        }
-                        s.profiles
-                            .insert(updated_prof.id.clone(), updated_prof.clone());
-                    }
-                    if let Some(del_id) = delete_profile_id {
-                        if is_builtin_profile_id(del_id) || del_id == committed_profile.id {
-                            return None;
-                        }
-                        s.profiles.remove(del_id)?;
-                        let fallback_id = default_office_profile().id;
-                        for target in s.state_map.values_mut() {
-                            if target == del_id {
-                                *target = fallback_id.clone();
-                            }
-                        }
-                    }
-                    if let Some(updates) = persist_state_updates {
-                        if updates
-                            .iter()
-                            .any(|(_, pid)| !pid.is_empty() && !s.profiles.contains_key(pid))
-                        {
-                            return None;
-                        }
-                        for (k, pid) in updates {
-                            if pid.is_empty() {
-                                s.state_map.remove(k);
-                            } else {
-                                s.state_map.insert(k.clone(), pid.clone());
-                            }
-                        }
-                    }
-                    Some(())
-                });
-                if updated.is_none() {
-                    return ApplyOutcome::Failed;
-                }
-            }
             {
                 let _guard = self.lock_mutex(&self.hw_reconcile_lock);
+                if persist_state_updates.is_some()
+                    || persist_profile_update.is_some()
+                    || delete_profile_id.is_some()
+                {
+                    let mut stale_err = false;
+                    let updated = self.update_settings(|s| {
+                        if let Some(expected) = expected_stored_profile {
+                            match s.profiles.get(&expected.id) {
+                                None => return None,
+                                Some(current) if current != expected => {
+                                    stale_err = true;
+                                    return None;
+                                }
+                                Some(_) => {}
+                            }
+                        }
+                        if let Some((updated_prof, require_existing)) = persist_profile_update {
+                            if is_builtin_profile_id(&updated_prof.id)
+                                || (require_existing && !s.profiles.contains_key(&updated_prof.id))
+                            {
+                                return None;
+                            }
+                            s.profiles
+                                .insert(updated_prof.id.clone(), updated_prof.clone());
+                        }
+                        if let Some(del_id) = delete_profile_id {
+                            if is_builtin_profile_id(del_id) || del_id == committed_profile.id {
+                                return None;
+                            }
+                            s.profiles.remove(del_id)?;
+                            let fallback_id = default_office_profile().id;
+                            for target in s.state_map.values_mut() {
+                                if target == del_id {
+                                    *target = fallback_id.clone();
+                                }
+                            }
+                        }
+                        if let Some(updates) = persist_state_updates {
+                            if updates
+                                .iter()
+                                .any(|(_, pid)| !pid.is_empty() && !s.profiles.contains_key(pid))
+                            {
+                                return None;
+                            }
+                            for (k, pid) in updates {
+                                if pid.is_empty() {
+                                    s.state_map.remove(k);
+                                } else {
+                                    s.state_map.insert(k.clone(), pid.clone());
+                                }
+                            }
+                        }
+                        Some(())
+                    });
+                    if updated.is_none() {
+                        return if stale_err {
+                            ApplyOutcome::StaleRevision
+                        } else {
+                            ApplyOutcome::Failed
+                        };
+                    }
+                } else if let Some(expected) = expected_stored_profile {
+                    let _cfg_guard = self.lock_mutex(&self.config_manager);
+                    let s = self.read_rw(&self.settings);
+                    match s.profiles.get(&expected.id) {
+                        None => return ApplyOutcome::Failed,
+                        Some(current) if current != expected => {
+                            return ApplyOutcome::StaleRevision;
+                        }
+                        Some(_) => {}
+                    }
+                }
                 *self.write_rw(&self.active_profile) = committed_profile.clone();
                 match &temp_profile_op {
                     TempProfileOp::Keep => {}
@@ -1205,6 +1195,7 @@ impl LiveUccdBackend {
                         *self.write_rw(&self.temp_profile_name) = Some(id.clone());
                     }
                 }
+                self.profile_commit_epoch.fetch_add(1, Ordering::SeqCst);
             }
             if emit_signal {
                 self.emit_profile_changed(&committed_profile);
@@ -1216,10 +1207,73 @@ impl LiveUccdBackend {
             .next_profile_tx_id
             .fetch_add(1, Ordering::SeqCst)
             .saturating_add(1);
-        let _tx_guard = InFlightTxGuard {
-            backend: self,
-            tx_id,
+        let _tx_guard = InFlightTxGuard::enter(self, tx_id);
+        let (has_start, has_end, has_type, has_prof, has_prio) = {
+            let s = self.read_rw(&self.settings);
+            let cfg_start = if self.has_persisted_config {
+                s.charge_start_threshold
+            } else {
+                None
+            };
+            let cfg_end = if self.has_persisted_config {
+                s.charge_end_threshold
+            } else {
+                None
+            };
+            let cfg_type = if self.has_persisted_config {
+                s.charge_type.as_deref()
+            } else {
+                None
+            };
+            let cfg_prof = if self.has_persisted_config {
+                s.charging_profile.as_deref()
+            } else {
+                None
+            };
+            let cfg_prio = if self.has_persisted_config {
+                s.charging_priority.as_deref()
+            } else {
+                None
+            };
+            (
+                committed_profile
+                    .charging
+                    .start_threshold
+                    .or(cfg_start)
+                    .is_some(),
+                committed_profile
+                    .charging
+                    .end_threshold
+                    .or(cfg_end)
+                    .is_some(),
+                committed_profile.charging.charge_type.is_some() || cfg_type.is_some(),
+                committed_profile
+                    .charging
+                    .charging_profile
+                    .as_deref()
+                    .or(cfg_prof)
+                    .is_some(),
+                committed_profile
+                    .charging
+                    .charging_priority
+                    .as_deref()
+                    .or(cfg_prio)
+                    .is_some(),
+            )
         };
+        let _chg_start_guard = has_start.then(|| {
+            super::ChargingFieldInFlightGuard::enter(&self.charging_op_seq.start_threshold)
+        });
+        let _chg_end_guard = has_end
+            .then(|| super::ChargingFieldInFlightGuard::enter(&self.charging_op_seq.end_threshold));
+        let _chg_type_guard = has_type
+            .then(|| super::ChargingFieldInFlightGuard::enter(&self.charging_op_seq.charge_type));
+        let _chg_prof_guard = has_prof.then(|| {
+            super::ChargingFieldInFlightGuard::enter(&self.charging_op_seq.charging_profile)
+        });
+        let _chg_prio_guard = has_prio.then(|| {
+            super::ChargingFieldInFlightGuard::enter(&self.charging_op_seq.charging_priority)
+        });
         let start_epoch = self.profile_commit_epoch.load(Ordering::SeqCst);
 
         let mut undo = TxUndo::default();
@@ -1360,6 +1414,10 @@ impl LiveUccdBackend {
         }
 
         // Phase 1: Reversible CPU writes FIRST (`M8-PROD-04`).
+        // Snapshot the power-device revision and effective mode before Phase 1 so any
+        // concurrent update during Phases 1-3 remains pending for the reconciler.
+        let phase1_effective = self.current_decision().effective;
+        let phase1_pd_rev = self.power_devices.revision();
         let Ok(cpu_res) = self.apply_cpu_settings(profile) else {
             warn!(profile_id = %profile.id, "Profile apply failed: apply_cpu_settings error");
             if !self.shutting_down.load(Ordering::SeqCst)
@@ -1761,7 +1819,7 @@ impl LiveUccdBackend {
                 return ApplyOutcome::Failed;
             }
         }
-        let post_phase2_charging_seq = self.charging_write_seq.load(Ordering::SeqCst);
+        let mut post_phase2_charging_seq = self.charging_write_seq.load(Ordering::SeqCst);
 
         let prev_active_had_ctgp = self
             .read_rw(&self.active_profile)
@@ -1988,17 +2046,25 @@ impl LiveUccdBackend {
                     }
                 }
             }
-            if self.charging_write_seq.load(Ordering::SeqCst) != post_phase2_charging_seq
-                && self
-                    .apply_charging_settings_checked(&committed_profile, None)
-                    .is_err()
-            {
-                warn!(
-                    profile_id = %profile.id,
-                    "Phase 3 charging re-verification failed; rolling back under hw_reconcile_lock"
-                );
-                let _ = self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard);
-                return ApplyOutcome::Failed;
+            if self.charging_write_seq.load(Ordering::SeqCst) != post_phase2_charging_seq {
+                match self.apply_charging_settings_checked(&committed_profile, None) {
+                    Ok(rb) => {
+                        if let Some(ref mut existing) = undo.charging_rb {
+                            existing.merge_from(rb);
+                        } else {
+                            undo.charging_rb = Some(rb);
+                        }
+                        post_phase2_charging_seq = self.charging_write_seq.load(Ordering::SeqCst);
+                    }
+                    Err(()) => {
+                        warn!(
+                            profile_id = %profile.id,
+                            "Phase 3 charging re-verification failed; rolling back under hw_reconcile_lock"
+                        );
+                        let _ = self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard);
+                        return ApplyOutcome::Failed;
+                    }
+                }
             }
             if self.ctgp_write_seq.load(Ordering::SeqCst) != post_phase2_ctgp_seq {
                 let ctgp_ok = if let Some(offset) = target_ctgp_offset {
@@ -2186,14 +2252,17 @@ impl LiveUccdBackend {
                 hw_ctgp,
                 hw_kb,
             });
-            self.record_committed_charging_for_profile(&committed_profile);
-            self.charging_op_seq.fetch_add(1, Ordering::SeqCst);
+            if self.charging_write_seq.load(Ordering::SeqCst) == post_phase2_charging_seq {
+                self.record_committed_charging_for_profile(
+                    &committed_profile,
+                    post_phase2_charging_seq,
+                );
+            }
         }
 
         let decision = self.current_decision();
-        let pd_rev = self.power_devices.revision();
         *self.lock_mutex(&self.cpu_policy_applied_rev) = if cpu_res.fully_applied {
-            Some((pd_rev, decision.effective))
+            Some((phase1_pd_rev, phase1_effective))
         } else {
             None
         };
@@ -2233,18 +2302,23 @@ impl LiveUccdBackend {
         {
             return false;
         }
+        if self.nvml_ctgp_reapply_pending.load(Ordering::Relaxed) {
+            self.reapply_nvml_ctgp_if_pending(None);
+        }
         let phys_src = self.detect_physical_power_source();
         let ac_online = matches!(phys_src, ProfileState::Ac | ProfileState::TypeC);
         self.lock_mutex(&self.lid_controller)
             .update_power_source(std::time::Instant::now(), ac_online);
 
         let policy_state_dec = self.current_decision_state_for(phys_src);
-        let state_str = policy_state_dec.profile_state.as_str().to_string();
+        let state_str = policy_state_dec.profile_state.as_str();
         let effective_mode = policy_state_dec.effective;
         let pd_rev = self.power_devices.revision();
 
-        let prev_state = self.lock_mutex(&self.last_power_state).clone();
-        let state_changed = prev_state.as_deref() != Some(state_str.as_str());
+        let (prev_state_was_some, state_changed) = {
+            let guard = self.lock_mutex(&self.last_power_state);
+            (guard.is_some(), guard.as_deref() != Some(state_str))
+        };
         let prev_effective = *self.lock_mutex(&self.last_effective_mode);
         let effective_changed = prev_effective != Some(effective_mode);
         let wc_uses_effective_fallback = policy_state_dec.profile_state == ProfileState::Wc
@@ -2255,7 +2329,6 @@ impl LiveUccdBackend {
                 .is_some_and(|id| !id.is_empty());
         let effective_profile_changed = wc_uses_effective_fallback && effective_changed;
         let has_temp_profile = self.read_rw(&self.temp_profile_name).is_some();
-        let prev_applied_state = self.lock_mutex(&self.last_applied_profile_state).clone();
         // Skip periodic 200ms state_map overwrite while a temporary profile override is active
         // and neither the power state changed nor a forced re-apply was requested.
         let profile_pending =
@@ -2265,9 +2338,10 @@ impl LiveUccdBackend {
                 force_apply
                     || state_changed
                     || effective_profile_changed
-                    || prev_applied_state.as_deref() != Some(state_str.as_str())
+                    || self.lock_mutex(&self.last_applied_profile_state).as_deref()
+                        != Some(state_str)
             };
-        let wc_connected = self.water_cooler_connected.load(Ordering::SeqCst);
+        let wc_connected = policy_state_dec.water_cooler_connected;
         let (prev_policy_was_some, policy_json_to_commit) = {
             let prev_guard = self.lock_mutex(&self.last_policy_json);
             let prev_was_some = prev_guard.is_some();
@@ -2296,7 +2370,7 @@ impl LiveUccdBackend {
         };
         let prev_pd_rev = *self.lock_mutex(&self.last_power_device_revision);
         let pd_changed = prev_pd_rev != Some(pd_rev);
-        if prev_state.is_none() || force_apply {
+        if force_apply {
             *self.lock_mutex(&self.reconcile_backoff) = None;
         } else {
             let mut slot = self.lock_mutex(&self.reconcile_backoff);
@@ -2359,7 +2433,7 @@ impl LiveUccdBackend {
                 }
                 match self.apply_profile_internal(
                     &target_profile,
-                    prev_state.is_some() || state_changed || effective_profile_changed,
+                    prev_state_was_some || state_changed || effective_profile_changed,
                     None,
                     None,
                     None,
@@ -2446,6 +2520,17 @@ impl LiveUccdBackend {
             && (state_changed || effective_profile_changed);
         let effective_changed_for_side_effects =
             effective_changed && !defer_temp_transition_side_effects;
+        // Re-check whether physical power source, water cooler connection, or power policy
+        // changed while the slow profile apply loop ran so a slower reconcile cannot overwrite
+        // a newer state or emit stale signals (`V6-03`).
+        let snapshot_still_current = !profile_pending
+            || (self.detect_physical_power_source() == phys_src
+                && self.water_cooler_connected.load(Ordering::SeqCst) == wc_connected
+                && self.read_rw(&self.power_policy).revision() == policy_state_dec.revision);
+        if !snapshot_still_current {
+            return applied_profile_now;
+        }
+
         let state_changed_for_side_effects = state_changed && !defer_temp_transition_side_effects;
         let side_effect_mode = if defer_temp_transition_side_effects {
             prev_effective.unwrap_or(effective_mode)
@@ -2466,10 +2551,10 @@ impl LiveUccdBackend {
         }
 
         if state_changed_for_side_effects {
-            *self.lock_mutex(&self.last_power_state) = Some(state_str.clone());
-            if prev_state.is_some() {
+            *self.lock_mutex(&self.last_power_state) = Some(state_str.to_string());
+            if prev_state_was_some {
                 self.emit_signal(DbusSignalEvent::PowerStateChanged {
-                    state: state_str.clone(),
+                    state: state_str.to_string(),
                 });
             }
         }
@@ -2504,9 +2589,16 @@ impl LiveUccdBackend {
         }
 
         if let Some(policy_json) = policy_json_to_commit {
-            *self.lock_mutex(&self.last_policy_json) = Some(policy_json.clone());
-            if prev_policy_was_some {
-                self.emit_signal(DbusSignalEvent::PowerPolicyChanged { json: policy_json });
+            let policy_guard = self.read_rw(&self.power_policy);
+            if policy_guard.revision() == policy_state_dec.revision
+                && self.water_cooler_connected.load(Ordering::SeqCst) == wc_connected
+                && self.detect_physical_power_source() == phys_src
+            {
+                *self.lock_mutex(&self.last_policy_json) = Some(policy_json.clone());
+                drop(policy_guard);
+                if prev_policy_was_some {
+                    self.emit_signal(DbusSignalEvent::PowerPolicyChanged { json: policy_json });
+                }
             }
         }
         applied_profile_now

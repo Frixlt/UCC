@@ -229,13 +229,13 @@ struct ProfileCpuWire {
     #[serde(rename = "scalingMaxFrequency", default)]
     scaling_max_frequency: Option<i64>,
     #[serde(default)]
-    governor: String,
+    governor: Option<String>,
     #[serde(default, alias = "epp")]
-    energy_performance_preference: String,
+    energy_performance_preference: Option<String>,
     #[serde(rename = "noTurbo", default)]
-    no_turbo: bool,
+    no_turbo: Option<bool>,
     #[serde(rename = "hwpDynamicBoost", default)]
-    hwp_dynamic_boost: bool,
+    hwp_dynamic_boost: Option<bool>,
     #[serde(rename = "maxTempC", default)]
     max_temp_c: Option<u8>,
 }
@@ -300,10 +300,10 @@ impl<'de> Deserialize<'de> for ProfileCpu {
             max_freq_khz,
             min_freq_sentinel,
             max_freq_sentinel,
-            governor: wire.governor,
-            energy_performance_preference: wire.energy_performance_preference,
-            no_turbo: wire.no_turbo,
-            hwp_dynamic_boost: wire.hwp_dynamic_boost,
+            governor: wire.governor.unwrap_or_default(),
+            energy_performance_preference: wire.energy_performance_preference.unwrap_or_default(),
+            no_turbo: wire.no_turbo.unwrap_or_default(),
+            hwp_dynamic_boost: wire.hwp_dynamic_boost.unwrap_or_default(),
             max_temp_c: wire.max_temp_c,
         })
     }

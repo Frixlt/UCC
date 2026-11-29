@@ -1239,11 +1239,19 @@ impl DaemonRuntime {
         let handoff_guard = register_in_flight_shutdown(&self.bus_name);
 
         // Unexport objects and release the public well-known name BEFORE slow hardware cleanup
-        // so clients/shared connections observe clean D-Bus teardown even under tight timeouts.
-        let _ = tokio::time::timeout_at(deadline, unregister_uccd_paths(&self.connection)).await;
+        // so clients/shared connections observe clean D-Bus teardown even under tight timeouts,
+        // while bounding D-Bus teardown so a stalled dbus-daemon cannot starve hardware restore.
+        let dbus_remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let dbus_step_budget = (dbus_remaining / 4)
+            .min(Duration::from_secs(2))
+            .max(Duration::from_millis(50).min(dbus_remaining));
+        let unreg_deadline = (tokio::time::Instant::now() + dbus_step_budget).min(deadline);
+        let _ =
+            tokio::time::timeout_at(unreg_deadline, unregister_uccd_paths(&self.connection)).await;
         if tokio::time::Instant::now() < deadline {
+            let rel_deadline = (tokio::time::Instant::now() + dbus_step_budget).min(deadline);
             let _ = tokio::time::timeout_at(
-                deadline,
+                rel_deadline,
                 self.connection.release_name(self.bus_name.as_str()),
             )
             .await;
@@ -1467,11 +1475,8 @@ async fn run_logind_monitor_loop(
 
     let mut sig_rx = Some(backend.subscribe_signals());
     let mut inhibitor_fd: Option<zbus::zvariant::OwnedFd> = None;
-    sync_lid_inhibitor(&login_proxy, &backend, &mut inhibitor_fd).await;
 
     let Ok(sleep_stream) = login_proxy.receive_signal("PrepareForSleep").await else {
-        let _ = stop_rx.changed().await;
-        drop(inhibitor_fd);
         return;
     };
     let mut sleep_inhibitor_fd = acquire_sleep_delay_inhibitor(&login_proxy).await;
@@ -1508,6 +1513,10 @@ async fn run_logind_monitor_loop(
             .map(Box::pin),
         Err(_) => None,
     };
+
+    if login_props_stream.is_some() || upower_props_stream.is_some() {
+        sync_lid_inhibitor(&login_proxy, &backend, &mut inhibitor_fd).await;
+    }
 
     loop {
         tokio::select! {
@@ -1548,7 +1557,11 @@ async fn run_logind_monitor_loop(
                         | DbusSignalEvent::ProfileChanged { .. },
                     )
                     | Err(broadcast::error::RecvError::Lagged(_)) => {
-                        sync_lid_inhibitor(&login_proxy, &backend, &mut inhibitor_fd).await;
+                        if login_props_stream.is_some() || upower_props_stream.is_some() {
+                            sync_lid_inhibitor(&login_proxy, &backend, &mut inhibitor_fd).await;
+                        } else {
+                            inhibitor_fd = None;
+                        }
                     }
                     Ok(DbusSignalEvent::LockSessionsRequested) => {
                         if let Err(err) = login_proxy.call::<_, _, ()>("LockSessions", &()).await {
@@ -1564,6 +1577,9 @@ async fn run_logind_monitor_loop(
             maybe_msg = next_signal_opt(login_props_stream.as_mut()) => {
                 let Some(msg) = maybe_msg else {
                     login_props_stream = None;
+                    if upower_props_stream.is_none() {
+                        inhibitor_fd = None;
+                    }
                     continue;
                 };
                 if let Some(closed) = extract_lid_closed_change(&msg, "org.freedesktop.login1.Manager", "LidClosed") {
@@ -1573,6 +1589,9 @@ async fn run_logind_monitor_loop(
             maybe_msg = next_signal_opt(upower_props_stream.as_mut()) => {
                 let Some(msg) = maybe_msg else {
                     upower_props_stream = None;
+                    if login_props_stream.is_none() {
+                        inhibitor_fd = None;
+                    }
                     continue;
                 };
                 if let Some(closed) = extract_lid_closed_change(&msg, "org.freedesktop.UPower", "LidIsClosed") {

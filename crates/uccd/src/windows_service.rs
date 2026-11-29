@@ -288,7 +288,6 @@ impl<R: ServiceStatusReporter> ServiceLifecycle<R> {
         self.reporter.report_status(&report)?;
         self.state = ServiceState::StartPending;
         self.checkpoint = 1;
-        self.stop_requested.store(false, Ordering::SeqCst);
         Ok(())
     }
 
@@ -352,10 +351,10 @@ impl<R: ServiceStatusReporter> ServiceLifecycle<R> {
             win32_exit_code: 0,
             accepted_controls: 0,
         };
+        self.stop_requested.store(true, Ordering::SeqCst);
         self.reporter.report_status(&report)?;
         self.state = ServiceState::StopPending;
         self.checkpoint = 1;
-        self.stop_requested.store(true, Ordering::SeqCst);
         Ok(())
     }
 
@@ -370,6 +369,23 @@ impl<R: ServiceStatusReporter> ServiceLifecycle<R> {
                 to: ServiceState::Stopped,
             });
         }
+        let report = ServiceStatusReport {
+            state: ServiceState::Stopped,
+            checkpoint: 0,
+            wait_hint_ms: 0,
+            win32_exit_code,
+            accepted_controls: 0,
+        };
+        self.reporter.report_status(&report)?;
+        self.state = ServiceState::Stopped;
+        self.checkpoint = 0;
+        Ok(())
+    }
+
+    /// Best-effort fallback used on process exit if `begin_stop()` failed transiently
+    /// so Windows SCM still receives `SERVICE_STOPPED`.
+    #[cfg(windows)]
+    fn force_mark_stopped(&mut self, win32_exit_code: u32) -> Result<(), ServiceError> {
         let report = ServiceStatusReport {
             state: ServiceState::Stopped,
             checkpoint: 0,
@@ -418,6 +434,10 @@ impl<R: ServiceStatusReporter> ServiceLifecycle<R> {
             }
             ServiceControl::PowerEvent(kind) => {
                 if self.config.accepts_power_events {
+                    const MAX_RECORDED_POWER_EVENTS: usize = 256;
+                    if self.power_events.len() >= MAX_RECORDED_POWER_EVENTS {
+                        self.power_events.remove(0);
+                    }
                     self.power_events.push(kind);
                 }
                 Ok(self.state)
@@ -548,76 +568,96 @@ mod win32_scm {
         _event_data: *mut c_void,
         _context: *mut c_void,
     ) -> u32 {
-        let parsed = ServiceControl::from_win32(control, event_type);
-        let lifecycle = {
-            let guard = active_service_slot()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            guard.as_ref().and_then(|s| s.lifecycle.clone())
-        };
-        let Some(lifecycle) = lifecycle else {
-            return ERROR_CALL_NOT_IMPLEMENTED;
-        };
-        let mut guard = lifecycle.lock().unwrap_or_else(|e| e.into_inner());
-        match guard.handle_control(parsed) {
-            Ok(_) => NO_ERROR,
-            Err(_) => ERROR_CALL_NOT_IMPLEMENTED,
-        }
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let parsed = ServiceControl::from_win32(control, event_type);
+            let lifecycle = {
+                let guard = active_service_slot()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.as_ref().and_then(|s| s.lifecycle.clone())
+            };
+            let Some(lifecycle) = lifecycle else {
+                return ERROR_CALL_NOT_IMPLEMENTED;
+            };
+            let mut guard = lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.handle_control(parsed) {
+                Ok(_) => NO_ERROR,
+                Err(_) => ERROR_CALL_NOT_IMPLEMENTED,
+            }
+        }))
+        .unwrap_or(ERROR_CALL_NOT_IMPLEMENTED)
     }
 
     extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
-        let (config, runner) = {
-            let mut guard = active_service_slot()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let Some(slot) = guard.as_mut() else {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (config, runner) = {
+                let mut guard = active_service_slot()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let Some(slot) = guard.as_mut() else {
+                    return;
+                };
+                (slot.config.clone(), slot.runner.take())
+            };
+
+            let wide_name = encode_wide(&config.service_name);
+            // SAFETY: `wide_name` is null-terminated UTF-16 and `service_ctrl_handler` has
+            // `extern "system"` ABI matching `LPHANDLER_FUNCTION_EX`.
+            let raw_handle = unsafe {
+                RegisterServiceCtrlHandlerExW(
+                    wide_name.as_ptr(),
+                    service_ctrl_handler,
+                    ptr::null_mut(),
+                )
+            };
+            let Some(reporter) = Win32ServiceStatusReporter::from_raw(raw_handle) else {
                 return;
             };
-            (slot.config.clone(), slot.runner.take())
-        };
 
-        let wide_name = encode_wide(&config.service_name);
-        // SAFETY: `wide_name` is null-terminated UTF-16 and `service_ctrl_handler` has
-        // `extern "system"` ABI matching `LPHANDLER_FUNCTION_EX`.
-        let raw_handle = unsafe {
-            RegisterServiceCtrlHandlerExW(wide_name.as_ptr(), service_ctrl_handler, ptr::null_mut())
-        };
-        let Some(reporter) = Win32ServiceStatusReporter::from_raw(raw_handle) else {
-            return;
-        };
-
-        let lifecycle = Arc::new(Mutex::new(ServiceLifecycle::new(config, reporter)));
-        {
-            let mut guard = active_service_slot()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(slot) = guard.as_mut() {
-                slot.lifecycle = Some(Arc::clone(&lifecycle));
+            let mut lc = ServiceLifecycle::new(config, reporter);
+            if lc.begin_start().is_err() {
+                return;
             }
-        }
+            let lifecycle = Arc::new(Mutex::new(lc));
+            {
+                let mut guard = active_service_slot()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(slot) = guard.as_mut() {
+                    slot.lifecycle = Some(Arc::clone(&lifecycle));
+                }
+            }
 
-        let stop_flag = {
+            let stop_flag = {
+                let mut guard = lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.state() == ServiceState::StartPending {
+                    if guard.mark_running().is_err() {
+                        let _ = guard.mark_stopped(1);
+                        return;
+                    }
+                }
+                guard.stop_flag()
+            };
+
+            let exit_code = match runner {
+                Some(run_fn) => {
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        run_fn(stop_flag)
+                    })) {
+                        Ok(code) => code,
+                        Err(_) => 1,
+                    }
+                }
+                None => 0,
+            };
+
             let mut guard = lifecycle.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.begin_start().is_err() {
-                return;
+            if guard.state() == ServiceState::Running && guard.begin_stop().is_err() {
+                let _ = guard.force_mark_stopped(exit_code);
+            } else {
+                let _ = guard.mark_stopped(exit_code);
             }
-            if guard.mark_running().is_err() {
-                let _ = guard.mark_stopped(1);
-                return;
-            }
-            guard.stop_flag()
-        };
-
-        let exit_code = match runner {
-            Some(run_fn) => run_fn(stop_flag),
-            None => 0,
-        };
-
-        let mut guard = lifecycle.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.state() == ServiceState::Running {
-            let _ = guard.begin_stop();
-        }
-        let _ = guard.mark_stopped(exit_code);
+        }));
     }
 
     /// Connects the process main thread to the Windows Service Control Manager via

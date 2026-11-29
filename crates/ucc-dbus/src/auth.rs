@@ -59,7 +59,7 @@ impl AuthAction {
 pub trait PolicyKitAuthority {
     fn check_authorization(
         &self,
-        subject: &(String, HashMap<String, Value<'_>>),
+        subject: &(&str, HashMap<&str, Value<'_>>),
         action_id: &str,
         details: &HashMap<&str, &str>,
         flags: u32,
@@ -139,7 +139,7 @@ fn polkit_proxy_cache() -> &'static RwLock<Vec<PolicyKitAuthorityProxy<'static>>
     CACHE.get_or_init(|| RwLock::new(Vec::new()))
 }
 
-type UnixUserCacheMap = HashMap<(String, String), (u32, Instant)>;
+type UnixUserCacheMap = HashMap<String, HashMap<String, (u32, Instant)>>;
 
 fn unix_user_cache() -> &'static RwLock<UnixUserCacheMap> {
     static CACHE: OnceLock<RwLock<UnixUserCacheMap>> = OnceLock::new();
@@ -150,10 +150,9 @@ fn cached_unix_user(server_guid: &str, sender: &str) -> Option<u32> {
     if !sender.starts_with(':') {
         return None;
     }
-    let key = (server_guid.to_string(), sender.to_string());
     let now = Instant::now();
     let cache = unix_user_cache().read().unwrap_or_else(|e| e.into_inner());
-    let (uid, cached_at) = cache.get(&key)?;
+    let (uid, cached_at) = cache.get(server_guid)?.get(sender)?;
     if now.saturating_duration_since(*cached_at) < UNIX_USER_CACHE_TTL {
         Some(*uid)
     } else {
@@ -166,15 +165,32 @@ fn store_cached_unix_user(server_guid: &str, sender: &str, uid: u32) {
         return;
     }
     let now = Instant::now();
-    let key = (server_guid.to_string(), sender.to_string());
     let mut cache = unix_user_cache().write().unwrap_or_else(|e| e.into_inner());
-    if cache.len() >= MAX_TRACKED_AUTH_SENDERS && !cache.contains_key(&key) {
-        cache.retain(|_, (_, ts)| now.saturating_duration_since(*ts) < UNIX_USER_CACHE_TTL);
-        if cache.len() >= MAX_TRACKED_AUTH_SENDERS {
+    let total_entries: usize = cache.values().map(HashMap::len).sum();
+    let already_present = cache
+        .get(server_guid)
+        .is_some_and(|m| m.contains_key(sender));
+    if total_entries >= MAX_TRACKED_AUTH_SENDERS && !already_present {
+        cache.retain(|_, inner| {
+            inner.retain(|_, (_, ts)| now.saturating_duration_since(*ts) < UNIX_USER_CACHE_TTL);
+            !inner.is_empty()
+        });
+        let remaining: usize = cache.values().map(HashMap::len).sum();
+        if remaining >= MAX_TRACKED_AUTH_SENDERS {
             cache.clear();
         }
     }
-    cache.insert(key, (uid, now));
+    if let Some(inner) = cache.get_mut(server_guid) {
+        if let Some(slot) = inner.get_mut(sender) {
+            *slot = (uid, now);
+        } else {
+            inner.insert(sender.to_string(), (uid, now));
+        }
+    } else {
+        let mut inner = HashMap::new();
+        inner.insert(sender.to_string(), (uid, now));
+        cache.insert(server_guid.to_string(), inner);
+    }
 }
 
 pub(crate) async fn get_or_create_dbus_proxy(
@@ -266,22 +282,20 @@ fn read_polkit_semaphore() -> &'static Arc<Semaphore> {
     SEM.get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_READ_POLKIT)))
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct SenderAuthCounts {
-    uid_read_sem: Arc<Semaphore>,
+    uid_read_sem: Option<Arc<Semaphore>>,
     uid_read_queued: usize,
     control: usize,
     manage_hardware: usize,
 }
 
-impl Default for SenderAuthCounts {
-    fn default() -> Self {
-        Self {
-            uid_read_sem: Arc::new(Semaphore::new(MAX_PER_UID_READ_AUTH)),
-            uid_read_queued: 0,
-            control: 0,
-            manage_hardware: 0,
-        }
+impl SenderAuthCounts {
+    fn uid_read_semaphore(&mut self) -> Arc<Semaphore> {
+        Arc::clone(
+            self.uid_read_sem
+                .get_or_insert_with(|| Arc::new(Semaphore::new(MAX_PER_UID_READ_AUTH))),
+        )
     }
 }
 
@@ -361,10 +375,14 @@ impl SenderAuthGuard {
                 let mut map = sender_inflight_auth()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                if !map.contains_key(uid_key) && map.len() >= MAX_TRACKED_AUTH_SENDERS {
-                    return None;
-                }
-                let entry = map.entry(uid_key.to_string()).or_default();
+                let entry = if let Some(entry) = map.get_mut(uid_key) {
+                    entry
+                } else {
+                    if map.len() >= MAX_TRACKED_AUTH_SENDERS {
+                        return None;
+                    }
+                    map.entry(uid_key.to_string()).or_default()
+                };
                 if entry.control >= MAX_PER_SENDER_INTERACTIVE_AUTH {
                     return None;
                 }
@@ -379,10 +397,14 @@ impl SenderAuthGuard {
                 let mut map = sender_inflight_auth()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                if !map.contains_key(uid_key) && map.len() >= MAX_TRACKED_AUTH_SENDERS {
-                    return None;
-                }
-                let entry = map.entry(uid_key.to_string()).or_default();
+                let entry = if let Some(entry) = map.get_mut(uid_key) {
+                    entry
+                } else {
+                    if map.len() >= MAX_TRACKED_AUTH_SENDERS {
+                        return None;
+                    }
+                    map.entry(uid_key.to_string()).or_default()
+                };
                 if entry.manage_hardware >= MAX_PER_SENDER_INTERACTIVE_AUTH {
                     return None;
                 }
@@ -400,10 +422,14 @@ impl SenderAuthGuard {
             let mut map = sender_read_inflight_auth()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if !map.contains_key(uid_key) && map.len() >= MAX_TRACKED_AUTH_SENDERS {
-                return None;
-            }
-            let entry = map.entry(uid_key.to_string()).or_default();
+            let entry = if let Some(entry) = map.get_mut(uid_key) {
+                entry
+            } else {
+                if map.len() >= MAX_TRACKED_AUTH_SENDERS {
+                    return None;
+                }
+                map.entry(uid_key.to_string()).or_default()
+            };
             if entry.read_queued >= MAX_PER_SENDER_READ_QUEUED {
                 return None;
             }
@@ -427,12 +453,12 @@ impl SenderAuthGuard {
                 _ => return None,
             },
         };
-        // Mark ownership transferred so SenderQueueSlot drops cleanly (freeing String + Arc)
-        // while SenderAuthGuard::drop decrements `read_queued` alongside `_read_permit` (`TA-17`).
+        // Transfer key ownership to SenderAuthGuard without re-allocating (`TA-17`).
         queue_slot.transferred = true;
+        let sender = std::mem::take(&mut queue_slot.sender_key);
         drop(queue_slot);
         Some(Self {
-            sender: uid_key.to_string(),
+            sender,
             action: AuthAction::Read,
             _read_permit: Some(permit),
         })
@@ -505,17 +531,22 @@ impl UidReadAuthGuard {
             let mut map = sender_inflight_auth()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if !map.contains_key(uid_key) && map.len() >= MAX_TRACKED_AUTH_SENDERS {
-                return None;
-            }
-            let entry = map.entry(uid_key.to_string()).or_default();
+            let entry = if let Some(entry) = map.get_mut(uid_key) {
+                entry
+            } else {
+                if map.len() >= MAX_TRACKED_AUTH_SENDERS {
+                    return None;
+                }
+                map.entry(uid_key.to_string()).or_default()
+            };
             if entry.uid_read_queued >= MAX_PER_UID_READ_QUEUED {
                 return None;
             }
             entry.uid_read_queued += 1;
+            let sem = entry.uid_read_semaphore();
             UidReadQueueSlot {
                 uid_key: uid_key.to_string(),
-                sem: Arc::clone(&entry.uid_read_sem),
+                sem,
                 transferred: false,
             }
         };
@@ -533,9 +564,10 @@ impl UidReadAuthGuard {
             },
         };
         queue_slot.transferred = true;
+        let uid_key_owned = std::mem::take(&mut queue_slot.uid_key);
         drop(queue_slot);
         Some(Self {
-            uid_key: uid_key.to_string(),
+            uid_key: uid_key_owned,
             _permit: permit,
         })
     }
@@ -614,8 +646,8 @@ impl PolkitAuthorizer {
             }
         };
 
-        let server_guid = conn.server_guid().to_string();
-        let uid = if let Some(cached_uid) = cached_unix_user(&server_guid, sender) {
+        let server_guid = conn.server_guid().as_str();
+        let uid = if let Some(cached_uid) = cached_unix_user(server_guid, sender) {
             cached_uid
         } else {
             let dbus_proxy = match get_or_create_dbus_proxy(conn).await {
@@ -634,7 +666,10 @@ impl PolkitAuthorizer {
             {
                 Ok(Ok(u)) => u,
                 Ok(Err(e)) => {
-                    invalidate_dbus_proxy(conn);
+                    if matches!(e, zbus::fdo::Error::ZBus(ref ze) if !matches!(ze, zbus::Error::MethodError(..)))
+                    {
+                        invalidate_dbus_proxy(conn);
+                    }
                     tracing::warn!("Failed to query Unix UID for sender '{sender}': {e}");
                     return false;
                 }
@@ -647,7 +682,7 @@ impl PolkitAuthorizer {
                     return false;
                 }
             };
-            store_cached_unix_user(&server_guid, sender, uid);
+            store_cached_unix_user(server_guid, sender, uid);
             uid
         };
 
@@ -661,19 +696,6 @@ impl PolkitAuthorizer {
         // non-interactive `Read` quotas scoped per D-Bus connection (plus a per-UID ceiling so one
         // UID opening many connections cannot exhaust all global Read permits) (`t_sec_ipc03`).
         let uid_key = format!("{server_guid}:uid:{uid}");
-        let _uid_read_guard = if action == AuthAction::Read {
-            let Some(guard) = UidReadAuthGuard::acquire(&uid_key).await else {
-                tracing::warn!(
-                    "Rejecting Polkit Read check for uid {} (sender '{}'): per-UID Read limit ({MAX_PER_UID_READ_AUTH}) exceeded",
-                    uid,
-                    sender
-                );
-                return false;
-            };
-            Some(guard)
-        } else {
-            None
-        };
         let quota_key = match action {
             AuthAction::Read => format!("{server_guid}:read:{sender}"),
             AuthAction::Control | AuthAction::ManageHardware => uid_key.clone(),
@@ -687,6 +709,19 @@ impl PolkitAuthorizer {
             );
             return false;
         };
+        let _uid_read_guard = if action == AuthAction::Read {
+            let Some(guard) = UidReadAuthGuard::acquire(&uid_key).await else {
+                tracing::warn!(
+                    "Rejecting Polkit Read check for uid {} (sender '{}'): per-UID Read limit ({MAX_PER_UID_READ_AUTH}) exceeded",
+                    uid,
+                    sender
+                );
+                return false;
+            };
+            Some(guard)
+        } else {
+            None
+        };
 
         let authority = match get_or_create_polkit_proxy(conn).await {
             Ok(a) => a,
@@ -697,9 +732,9 @@ impl PolkitAuthorizer {
         };
 
         // Race-free D-Bus unique-name subject (CVE-2013-4288 safe, `ISSUE-17`)
-        let mut subject_details = HashMap::new();
-        subject_details.insert("name".to_string(), Value::from(sender));
-        let subject = ("system-bus-name".to_string(), subject_details);
+        let mut subject_details = HashMap::with_capacity(1);
+        subject_details.insert("name", Value::from(sender));
+        let subject = ("system-bus-name", subject_details);
         let details = HashMap::new();
         let (flags, timeout) = match action {
             AuthAction::Read => (0u32, Duration::from_secs(5)),
@@ -743,31 +778,65 @@ impl PolkitAuthorizer {
             },
         };
 
+        struct PolkitCancelGuard {
+            authority: PolicyKitAuthorityProxy<'static>,
+            cancel_id: String,
+            active: bool,
+        }
+
+        impl Drop for PolkitCancelGuard {
+            fn drop(&mut self) {
+                if !self.active {
+                    return;
+                }
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let authority = self.authority.clone();
+                    let cancel_id = std::mem::take(&mut self.cancel_id);
+                    handle.spawn(async move {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            authority.cancel_check_authorization(&cancel_id),
+                        )
+                        .await;
+                    });
+                }
+            }
+        }
+
         // Check primary action
-        let primary_cancel_id = next_cancellation_id();
-        match tokio::time::timeout(
+        let mut primary_guard = PolkitCancelGuard {
+            authority: authority.clone(),
+            cancel_id: next_cancellation_id(),
+            active: true,
+        };
+        let primary_res = tokio::time::timeout(
             timeout,
             authority.check_authorization(
                 &subject,
                 action.action_id(),
                 &details,
                 flags,
-                &primary_cancel_id,
+                &primary_guard.cancel_id,
             ),
         )
-        .await
-        {
+        .await;
+        match primary_res {
             Ok(Ok((is_authorized, _, _))) => {
+                primary_guard.active = false;
                 return is_authorized;
             }
             Ok(Err(e)) if should_try_legacy_action(&e) => {
+                primary_guard.active = false;
                 tracing::debug!(
                     "Polkit primary check missing action '{}': {e}, trying legacy",
                     action.action_id()
                 );
             }
             Ok(Err(e)) => {
-                invalidate_polkit_proxy(conn);
+                primary_guard.active = false;
+                if !matches!(e, zbus::Error::MethodError(..)) {
+                    invalidate_polkit_proxy(conn);
+                }
                 tracing::warn!(
                     "Polkit primary check error for '{}': {e}",
                     action.action_id()
@@ -775,6 +844,7 @@ impl PolkitAuthorizer {
                 return false;
             }
             Err(_) => {
+                primary_guard.active = false;
                 invalidate_polkit_proxy(conn);
                 tracing::warn!(
                     "Polkit primary check timed out for '{}'",
@@ -782,7 +852,7 @@ impl PolkitAuthorizer {
                 );
                 let _ = tokio::time::timeout(
                     Duration::from_secs(2),
-                    authority.cancel_check_authorization(&primary_cancel_id),
+                    authority.cancel_check_authorization(&primary_guard.cancel_id),
                 )
                 .await;
                 return false;
@@ -790,22 +860,32 @@ impl PolkitAuthorizer {
         }
 
         // Fallback to legacy action ID (`de.uniwill.uccd.*`) only when primary action is unregistered
-        let fallback_cancel_id = next_cancellation_id();
-        match tokio::time::timeout(
+        let mut fallback_guard = PolkitCancelGuard {
+            authority: authority.clone(),
+            cancel_id: next_cancellation_id(),
+            active: true,
+        };
+        let fallback_res = tokio::time::timeout(
             timeout,
             authority.check_authorization(
                 &subject,
                 action.legacy_action_id(),
                 &details,
                 flags,
-                &fallback_cancel_id,
+                &fallback_guard.cancel_id,
             ),
         )
-        .await
-        {
-            Ok(Ok((is_authorized, _, _))) => is_authorized,
+        .await;
+        match fallback_res {
+            Ok(Ok((is_authorized, _, _))) => {
+                fallback_guard.active = false;
+                is_authorized
+            }
             Ok(Err(e)) => {
-                invalidate_polkit_proxy(conn);
+                fallback_guard.active = false;
+                if !matches!(e, zbus::Error::MethodError(..)) {
+                    invalidate_polkit_proxy(conn);
+                }
                 tracing::warn!(
                     "Polkit fallback check error for '{}': {e}",
                     action.legacy_action_id()
@@ -813,6 +893,7 @@ impl PolkitAuthorizer {
                 false
             }
             Err(_) => {
+                fallback_guard.active = false;
                 invalidate_polkit_proxy(conn);
                 tracing::warn!(
                     "Polkit fallback check timed out for '{}'",
@@ -820,7 +901,7 @@ impl PolkitAuthorizer {
                 );
                 let _ = tokio::time::timeout(
                     Duration::from_secs(2),
-                    authority.cancel_check_authorization(&fallback_cancel_id),
+                    authority.cancel_check_authorization(&fallback_guard.cancel_id),
                 )
                 .await;
                 false

@@ -721,12 +721,51 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn fan_profile_from_ucc_profile(&self, p: &UccProfile) -> FanProfile {
-        let resolved = self.resolve_profile_with_fan_preset(p);
-        let mut fp = FanProfile::new(&resolved.fan.fan_profile, &resolved.fan.fan_profile);
-        fp.table_cpu = resolved.fan.table_cpu;
-        fp.table_gpu = resolved.fan.table_gpu;
-        fp.table_pump = resolved.fan.table_pump;
-        fp.table_water_cooler_fan = resolved.fan.table_water_cooler_fan;
+        let fp_key = p.fan.fan_profile.trim();
+        let mut fp = FanProfile::new(&p.fan.fan_profile, &p.fan.fan_profile);
+        fp.table_cpu = p.fan.table_cpu.clone();
+        fp.table_gpu = p.fan.table_gpu.clone();
+        fp.table_pump = p.fan.table_pump.clone();
+        fp.table_water_cooler_fan = p.fan.table_water_cooler_fan.clone();
+        if fp_key.is_empty() {
+            return fp;
+        }
+        if let Some(custom) = self.resolve_custom_fan_profile(fp_key) {
+            if !custom.table_cpu.is_empty() {
+                fp.table_cpu = custom.table_cpu;
+            }
+            if !custom.table_gpu.is_empty() {
+                fp.table_gpu = custom.table_gpu;
+            }
+            if !custom.table_water_cooler_fan.is_empty() {
+                fp.table_water_cooler_fan = custom.table_water_cooler_fan;
+            }
+            if !custom.table_pump.is_empty() {
+                fp.table_pump = custom.table_pump;
+            }
+            return fp;
+        }
+        if fp.table_cpu.is_empty()
+            || fp.table_gpu.is_empty()
+            || fp.table_water_cooler_fan.is_empty()
+            || fp.table_pump.is_empty()
+        {
+            if let Some(preset) = self.resolve_named_fan_profile(fp_key) {
+                if !preset.table_cpu.is_empty() && fp.table_cpu.is_empty() {
+                    fp.table_cpu = preset.table_cpu;
+                }
+                if !preset.table_gpu.is_empty() && fp.table_gpu.is_empty() {
+                    fp.table_gpu = preset.table_gpu;
+                }
+                if !preset.table_water_cooler_fan.is_empty() && fp.table_water_cooler_fan.is_empty()
+                {
+                    fp.table_water_cooler_fan = preset.table_water_cooler_fan;
+                }
+                if !preset.table_pump.is_empty() && fp.table_pump.is_empty() {
+                    fp.table_pump = preset.table_pump;
+                }
+            }
+        }
         fp
     }
 
@@ -867,7 +906,7 @@ impl LiveUccdBackend {
                         .iter()
                         .flatten()
                         .copied()
-                        .filter(|t| (1..=150).contains(t))
+                        .filter(|t| *t >= 1)
                         .max(),
                 ),
                 None => (false, None),
@@ -878,7 +917,7 @@ impl LiveUccdBackend {
         }
         if let Some(live_temp) = (0..self.capabilities.device.number_of_fans)
             .filter_map(|i| self.platform.read_fan_temp(i).ok())
-            .filter(|t| (1..=150).contains(t))
+            .filter(|t| *t >= 1)
             .max()
         {
             return live_temp;
@@ -1040,41 +1079,44 @@ impl LiveUccdBackend {
             0..=3 => mode_val,
             _ => 0,
         };
-        let Some(prev_led) = self.update_settings(|s| {
-            let prev = s.water_cooler_led.clone();
-            s.water_cooler_led = Some(serde_json::json!({
-                "red": r,
-                "green": g,
-                "blue": b,
-                "ledMode": persisted_mode,
-            }));
-            Some(prev)
-        }) else {
+        let blank_wc = self.effective_lid_lighting_policy().1;
+        let mut ok = false;
+        let Some(prev_led) = self.update_settings_with_commit(
+            |s| {
+                let prev = s.water_cooler_led.clone();
+                s.water_cooler_led = Some(serde_json::json!({
+                    "red": r,
+                    "green": g,
+                    "blue": b,
+                    "ledMode": persisted_mode,
+                }));
+                Some(prev)
+            },
+            || {
+                let mut cooler = self.lock_mutex(&self.cooler_controller);
+                ok = if self.is_lid_closed() && blank_wc {
+                    let res = cooler.turn_off_led().is_ok();
+                    if res {
+                        *self.lock_mutex(&self.lid_saved_wc_rgb) =
+                            Some(ucc_hardware::RgbTarget::Color {
+                                red: r,
+                                green: g,
+                                blue: b,
+                                state,
+                            });
+                    }
+                    res
+                } else {
+                    let res = cooler.set_rgb(r, g, b, state).is_ok();
+                    if res {
+                        *self.lock_mutex(&self.lid_saved_wc_rgb) = None;
+                    }
+                    res
+                };
+            },
+        ) else {
             warn!("Failed to persist water_cooler_led color preference to settings");
             return false;
-        };
-        let blank_wc = self.effective_lid_lighting_policy().1;
-        let ok = {
-            let mut cooler = self.lock_mutex(&self.cooler_controller);
-            if self.is_lid_closed() && blank_wc {
-                let res = cooler.turn_off_led().is_ok();
-                if res {
-                    *self.lock_mutex(&self.lid_saved_wc_rgb) =
-                        Some(ucc_hardware::RgbTarget::Color {
-                            red: r,
-                            green: g,
-                            blue: b,
-                            state,
-                        });
-                }
-                res
-            } else {
-                let res = cooler.set_rgb(r, g, b, state).is_ok();
-                if res {
-                    *self.lock_mutex(&self.lid_saved_wc_rgb) = None;
-                }
-                res
-            }
         };
         if !ok {
             let _ = self.update_settings(|s| {
@@ -1089,21 +1131,24 @@ impl LiveUccdBackend {
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
-        let Some(prev_led) = self.update_settings(|s| {
-            let prev = s.water_cooler_led.clone();
-            s.water_cooler_led = Some(serde_json::json!({ "off": true }));
-            Some(prev)
-        }) else {
+        let mut ok = false;
+        let Some(prev_led) = self.update_settings_with_commit(
+            |s| {
+                let prev = s.water_cooler_led.clone();
+                s.water_cooler_led = Some(serde_json::json!({ "off": true }));
+                Some(prev)
+            },
+            || {
+                let mut cooler = self.lock_mutex(&self.cooler_controller);
+                let res = cooler.turn_off_led().is_ok();
+                if res {
+                    *self.lock_mutex(&self.lid_saved_wc_rgb) = None;
+                }
+                ok = res;
+            },
+        ) else {
             warn!("Failed to persist water_cooler_led off preference to settings");
             return false;
-        };
-        let ok = {
-            let mut cooler = self.lock_mutex(&self.cooler_controller);
-            let res = cooler.turn_off_led().is_ok();
-            if res {
-                *self.lock_mutex(&self.lid_saved_wc_rgb) = None;
-            }
-            res
         };
         if !ok {
             let _ = self.update_settings(|s| {
@@ -1323,8 +1368,12 @@ impl LiveUccdBackend {
         };
 
         let curves = if any_curve {
-            let active = self.read_rw(&self.active_profile).clone();
-            let fallback = self.fan_profile_from_ucc_profile(&active);
+            let fallback = if let Some(ref fp) = resolved_named {
+                fp.clone()
+            } else {
+                let active = self.read_rw(&self.active_profile).clone();
+                self.fan_profile_from_ucc_profile(&active)
+            };
             TemporaryFanCurves {
                 cpu: dto
                     .cpu
@@ -1593,8 +1642,11 @@ impl LiveUccdBackend {
     /// Preserves the 80ms [`ucc_hardware::BLE_WRITE_GAP`] rate-limiter identically to
     /// [`Self::drain_cooler_commands`] while enabling deterministic, sleep-free tests.
     pub fn drain_cooler_commands_at(&self, now: Instant) -> Vec<[u8; 8]> {
-        let sink = MockBleTransport::new(true);
         let mut cooler = self.lock_mutex(&self.cooler_controller);
+        if cooler.pending_len() == 0 {
+            return Vec::new();
+        }
+        let sink = MockBleTransport::new(true);
         let _ = cooler.flush_ready(&sink, now);
         sink.packets()
     }
@@ -1915,7 +1967,17 @@ pub async fn run_water_cooler_ble_loop(
 
         let sleep_dur = if had_activity || active_session.is_some() {
             backoff_idx = 0;
-            Duration::from_millis(BLE_BACKOFF_MS[0])
+            let base = Duration::from_millis(BLE_BACKOFF_MS[0]);
+            if active_session.is_some() {
+                let cooler = backend.lock_mutex(&backend.cooler_controller);
+                if cooler.pending_len() > 0 {
+                    cooler.next_flush_delay_at(Instant::now()).min(base)
+                } else {
+                    base
+                }
+            } else {
+                base
+            }
         } else {
             let dur = Duration::from_millis(BLE_BACKOFF_MS[backoff_idx]);
             backoff_idx = (backoff_idx + 1).min(BLE_BACKOFF_MS.len() - 1);

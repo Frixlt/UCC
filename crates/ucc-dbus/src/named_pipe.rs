@@ -694,6 +694,7 @@ mod win32 {
     const SDDL_REVISION_1: u32 = 1;
     const ERROR_PIPE_CONNECTED: u32 = 535;
     const ERROR_BROKEN_PIPE: u32 = 109;
+    const ERROR_NO_DATA: u32 = 232;
     const PIPE_CLIENT_ACCESS: u32 = 0x0012_019b;
     const OPEN_EXISTING: u32 = 3;
     const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
@@ -745,7 +746,6 @@ mod win32 {
             lp_number_of_bytes_written: *mut u32,
             lp_overlapped: *mut c_void,
         ) -> i32;
-        fn FlushFileBuffers(h_file: *mut c_void) -> i32;
         fn CloseHandle(h_object: *mut c_void) -> i32;
         fn CreateFileW(
             lp_file_name: *const u16,
@@ -1016,8 +1016,10 @@ mod win32 {
         pending: &mut Vec<u8>,
         max_bytes: usize,
     ) -> Result<Option<String>, NamedPipeError> {
+        let mut scan_from = 0usize;
         loop {
-            if let Some(pos) = pending.iter().position(|&b| b == b'\n') {
+            if let Some(rel) = pending[scan_from..].iter().position(|&b| b == b'\n') {
+                let pos = scan_from + rel;
                 let line_bytes: Vec<u8> = pending.drain(..=pos).collect();
                 if line_bytes.len() > max_bytes {
                     return Err(NamedPipeError::FrameTooLarge {
@@ -1030,6 +1032,7 @@ mod win32 {
                 return Ok(Some(line));
             }
 
+            scan_from = pending.len();
             if pending.len() > max_bytes {
                 let actual = pending.len();
                 pending.clear();
@@ -1067,7 +1070,13 @@ mod win32 {
                 )));
             }
             if bytes_read == 0 {
-                return Ok(None);
+                if pending.is_empty() {
+                    return Ok(None);
+                }
+                let tail = std::mem::take(pending);
+                let line = String::from_utf8(tail)
+                    .map_err(|e| NamedPipeError::InvalidFrame(e.to_string()))?;
+                return Ok(Some(line));
             }
             pending.extend_from_slice(&chunk[..bytes_read as usize]);
         }
@@ -1101,8 +1110,9 @@ mod win32 {
             }
             offset += written as usize;
         }
-        // SAFETY: `handle` is an active pipe handle.
-        let _ = unsafe { FlushFileBuffers(handle) };
+        // Do not call `FlushFileBuffers`: on Windows Named Pipes it blocks indefinitely
+        // if a stalled peer stops reading, whereas `WriteFile` already enqueues bytes in
+        // the kernel pipe buffer (`U4-01`).
         Ok(())
     }
 
@@ -1115,9 +1125,9 @@ mod win32 {
 
     impl Drop for Win32NamedPipeConnection {
         fn drop(&mut self) {
-            // SAFETY: Flushing and disconnecting an owned server pipe handle before close.
+            // SAFETY: Disconnecting an owned server pipe handle before close without blocking
+            // on a non-reading peer (`FlushFileBuffers` would block indefinitely on stalled clients).
             unsafe {
-                FlushFileBuffers(self.handle.as_raw());
                 DisconnectNamedPipe(self.handle.as_raw());
             }
         }
@@ -1255,23 +1265,36 @@ mod win32 {
                 }
             };
 
-            // SAFETY: `handle` is a valid pipe instance created above.
-            let connected = unsafe { ConnectNamedPipe(handle.as_raw(), ptr::null_mut()) };
-            if connected == 0 {
-                let err = unsafe { GetLastError() };
-                if err != ERROR_PIPE_CONNECTED {
-                    // Keep a listening instance open before dropping `handle` so the pipe
-                    // instance count never drops to 0.
-                    if let Ok(replacement) = self.create_pipe_instance(false) {
-                        let mut slot = self.next_handle.lock().unwrap_or_else(|e| e.into_inner());
-                        if slot.is_none() {
-                            *slot = Some(replacement);
-                        }
-                    }
-                    return Err(NamedPipeError::Io(format!(
-                        "ConnectNamedPipe failed (Win32 error {err})"
-                    )));
+            loop {
+                // SAFETY: `handle` is a valid pipe instance created above.
+                let connected = unsafe { ConnectNamedPipe(handle.as_raw(), ptr::null_mut()) };
+                if connected != 0 {
+                    break;
                 }
+                let err = unsafe { GetLastError() };
+                if err == ERROR_PIPE_CONNECTED {
+                    break;
+                }
+                if err == ERROR_NO_DATA {
+                    // Client connected and closed before ConnectNamedPipe ran; reset the
+                    // instance back to listening state instead of killing the server.
+                    // SAFETY: `handle` is a valid server pipe instance.
+                    unsafe {
+                        DisconnectNamedPipe(handle.as_raw());
+                    }
+                    continue;
+                }
+                // Keep a listening instance open before dropping `handle` so the pipe
+                // instance count never drops to 0.
+                if let Ok(replacement) = self.create_pipe_instance(false) {
+                    let mut slot = self.next_handle.lock().unwrap_or_else(|e| e.into_inner());
+                    if slot.is_none() {
+                        *slot = Some(replacement);
+                    }
+                }
+                return Err(NamedPipeError::Io(format!(
+                    "ConnectNamedPipe failed (Win32 error {err})"
+                )));
             }
 
             // Pre-create the next pipe instance before returning the connected handle so the

@@ -72,10 +72,29 @@ pub struct OfflineImportOutput {
     pub pending: Value,
 }
 
+fn open_regular_nonblocking(path: &Path) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits());
+    }
+    let file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("Refusing to read non-regular file {}", path.display()),
+        ));
+    }
+    Ok(file)
+}
+
 fn read_json_file(path: &Path) -> Result<Value, ConfigError> {
     let limit = crate::persistence::MAX_CONFIG_FILE_BYTES as u64;
-    let meta = fs::metadata(path)?;
-    if meta.len() > limit {
+    let file = open_regular_nonblocking(path)?;
+    let meta_len = file.metadata()?.len();
+    if meta_len > limit {
         return Err(ConfigError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!(
@@ -85,8 +104,7 @@ fn read_json_file(path: &Path) -> Result<Value, ConfigError> {
             ),
         )));
     }
-    let file = File::open(path)?;
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(meta_len.min(limit) as usize);
     file.take(limit + 1).read_to_end(&mut buf)?;
     if buf.len() as u64 > limit {
         return Err(ConfigError::Io(std::io::Error::new(
@@ -399,7 +417,7 @@ fn normalize_js_literal(raw: &str, allowed_keys: &[&str], convert_single_quotes:
 
 /// Reads named TCC fan presets from an ASAR package without executing any JavaScript.
 pub fn read_tcc_fan_presets(archive: &Path) -> Result<BTreeMap<String, TccFanPreset>, ConfigError> {
-    let mut file = File::open(archive)?;
+    let mut file = open_regular_nonblocking(archive)?;
     let mut prefix = [0_u8; 16];
     file.read_exact(&mut prefix)
         .map_err(|_| ConfigError::Validation("Truncated TCC archive".to_string()))?;
@@ -423,13 +441,13 @@ pub fn read_tcc_fan_presets(archive: &Path) -> Result<BTreeMap<String, TccFanPre
     let mut header_buf = vec![0_u8; json_size as usize];
     file.read_exact(&mut header_buf)
         .map_err(|_| ConfigError::Validation("Truncated TCC archive".to_string()))?;
-    let mut node: Value = serde_json::from_slice(&header_buf)?;
+    let header: Value = serde_json::from_slice(&header_buf)?;
+    let mut node: &Value = &header;
 
     for part in ASAR_TARGET_PATH {
         node = node
             .get("files")
             .and_then(|files| files.get(part))
-            .cloned()
             .ok_or_else(|| {
                 ConfigError::Validation("Missing TccFanTable.js in TCC archive".to_string())
             })?;
@@ -1345,14 +1363,38 @@ pub fn convert_mechrevo_tcc(
         .get("ledOn")
         .and_then(Value::as_bool)
         .ok_or_else(|| ConfigError::Validation("Invalid ledOn flag".to_string()))?;
+    let parse_channel = |key: &str| -> Result<i64, ConfigError> {
+        let Some(v) = saved.get(key) else {
+            return Ok(0);
+        };
+        let n = require_strict_int(v, "Invalid aquaris RGB channel")?;
+        if !(0..=255).contains(&n) {
+            return Err(ConfigError::Validation(format!(
+                "Aquaris {key} out of range 0..=255: {n}"
+            )));
+        }
+        Ok(n)
+    };
     let (red, green, blue) = if led_on {
         (
-            saved.get("red").cloned().unwrap_or(json!(0)),
-            saved.get("green").cloned().unwrap_or(json!(0)),
-            saved.get("blue").cloned().unwrap_or(json!(0)),
+            parse_channel("red")?,
+            parse_channel("green")?,
+            parse_channel("blue")?,
         )
     } else {
-        (json!(0), json!(0), json!(0))
+        (0, 0, 0)
+    };
+    let led_mode = match saved.get("ledMode") {
+        Some(v) => {
+            let m = require_strict_int(v, "Invalid aquaris ledMode")?;
+            if !(0..=3).contains(&m) {
+                return Err(ConfigError::Validation(format!(
+                    "Aquaris ledMode out of range 0..=3: {m}"
+                )));
+            }
+            m
+        }
+        None => 0,
     };
     let aquaris = json!({
         "address": device_uuid.to_ascii_uppercase(),
@@ -1360,7 +1402,7 @@ pub fn convert_mechrevo_tcc(
         "red": red,
         "green": green,
         "blue": blue,
-        "ledMode": saved.get("ledMode").cloned().unwrap_or(json!(0)),
+        "ledMode": led_mode,
     });
 
     let pump_on = saved
@@ -1479,21 +1521,34 @@ pub fn convert_mechrevo_tcc(
         };
         let curves = require_object(curves_val, "Invalid fan curves object")?;
 
-        let min_fan = require_strict_int(
-            fan.get("minimumFanspeed")
-                .ok_or_else(|| ConfigError::Validation("Missing minimumFanspeed".to_string()))?,
-            "Invalid minimumFanspeed",
-        )?;
-        let max_fan = require_strict_int(
-            fan.get("maximumFanspeed")
-                .ok_or_else(|| ConfigError::Validation("Missing maximumFanspeed".to_string()))?,
-            "Invalid maximumFanspeed",
-        )?;
-        let off_fan = require_strict_int(
-            fan.get("offsetFanspeed")
-                .ok_or_else(|| ConfigError::Validation("Missing offsetFanspeed".to_string()))?,
-            "Invalid offsetFanspeed",
-        )?;
+        let (min_fan, max_fan, off_fan) = if fan_profile_name == "Custom" {
+            (0i64, 100i64, 0i64)
+        } else {
+            let min_f = require_strict_int(
+                fan.get("minimumFanspeed").ok_or_else(|| {
+                    ConfigError::Validation("Missing minimumFanspeed".to_string())
+                })?,
+                "Invalid minimumFanspeed",
+            )?;
+            let max_f = require_strict_int(
+                fan.get("maximumFanspeed").ok_or_else(|| {
+                    ConfigError::Validation("Missing maximumFanspeed".to_string())
+                })?,
+                "Invalid maximumFanspeed",
+            )?;
+            let off_f = require_strict_int(
+                fan.get("offsetFanspeed")
+                    .ok_or_else(|| ConfigError::Validation("Missing offsetFanspeed".to_string()))?,
+                "Invalid offsetFanspeed",
+            )?;
+            if !(0..=100).contains(&min_f) || !(0..=100).contains(&max_f) || min_f > max_f {
+                return Err(ConfigError::Validation(format!(
+                    "Invalid fan speed bounds: min={min_f}, max={max_f}"
+                )));
+            }
+
+            (min_f, max_f, off_f)
+        };
 
         let mut new_fan = Map::new();
         if let Some(use_ctrl) = fan.get("useControl") {
@@ -1512,13 +1567,34 @@ pub fn convert_mechrevo_tcc(
                     .ok_or_else(|| ConfigError::Validation(format!("Missing {key}")))?,
                 "Invalid fan curve array",
             )?;
+            if entries.len() < 2 || entries.len() > 512 {
+                return Err(ConfigError::Validation(format!(
+                    "Fan curve {key} must contain between 2 and 512 points"
+                )));
+            }
             let mut baked = Vec::with_capacity(entries.len());
+            let mut prev_temp: Option<i64> = None;
             for entry in entries {
                 let entry_obj = require_object(entry, "Invalid fan curve entry")?;
-                let temp = entry_obj
-                    .get("temp")
-                    .cloned()
-                    .ok_or_else(|| ConfigError::Validation("Missing temp".to_string()))?;
+                let temp = require_strict_int(
+                    entry_obj
+                        .get("temp")
+                        .ok_or_else(|| ConfigError::Validation("Missing temp".to_string()))?,
+                    "Invalid temp",
+                )?;
+                if !(0..=120).contains(&temp) {
+                    return Err(ConfigError::Validation(format!(
+                        "Fan curve {key} temperature {temp} out of range 0..=120"
+                    )));
+                }
+                if let Some(prev) = prev_temp {
+                    if temp <= prev {
+                        return Err(ConfigError::Validation(format!(
+                            "Fan curve {key} temperatures must be strictly increasing"
+                        )));
+                    }
+                }
+                prev_temp = Some(temp);
                 let speed = require_strict_int(
                     entry_obj
                         .get("speed")
@@ -1551,11 +1627,21 @@ pub fn convert_mechrevo_tcc(
         fan_json.insert("tableWaterCoolerFan".to_string(), wc_fan_table);
 
         p.insert("fan".to_string(), Value::Object(new_fan));
+        let display_off = off_fan.clamp(-100, 100);
+        let fan_display_name = if fan_profile_name == "Custom" {
+            "Imported TCC Custom".to_string()
+        } else if display_off > 0 {
+            format!("Imported TCC {fan_profile_name} +{display_off}%")
+        } else if display_off < 0 {
+            format!("Imported TCC {fan_profile_name} {display_off}%")
+        } else {
+            format!("Imported TCC {fan_profile_name}")
+        };
         custom_fans.insert(
             fan_profile_id.clone(),
             json!({
                 "id": fan_profile_id,
-                "name": "Imported TCC Balanced +20%",
+                "name": fan_display_name,
                 "json": Value::Object(fan_json),
             }),
         );
@@ -1593,7 +1679,13 @@ pub fn convert_mechrevo_tcc(
         }
     }
 
-    Ok((Value::Object(result_map), aquaris))
+    let result_val = Value::Object(result_map);
+    crate::UccSettings::deserialize(&result_val).map_err(|err| {
+        ConfigError::Validation(format!(
+            "Converted settings failed schema validation: {err}"
+        ))
+    })?;
+    Ok((result_val, aquaris))
 }
 
 /// Writes the offline import bundle into a brand-new `0o700` directory with `0o600` files.
@@ -1672,7 +1764,69 @@ pub fn write_offline_import_bundle(
                 format!("Output directory already exists: {}", output_dir.display()),
             )));
         }
-        fs::rename(&staging_dir, output_dir)?;
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            use std::os::unix::io::AsRawFd;
+            let parent_dir = OpenOptions::new()
+                .read(true)
+                .custom_flags(
+                    (nix::fcntl::OFlag::O_DIRECTORY
+                        | nix::fcntl::OFlag::O_NOFOLLOW
+                        | nix::fcntl::OFlag::O_CLOEXEC)
+                        .bits(),
+                )
+                .open(parent)?;
+            let staging_name = staging_dir.file_name().ok_or_else(|| {
+                ConfigError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Invalid staging directory name",
+                ))
+            })?;
+            let target_name = output_dir.file_name().ok_or_else(|| {
+                ConfigError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Invalid output directory name",
+                ))
+            })?;
+            let fd = parent_dir.as_raw_fd();
+            match nix::fcntl::renameat2(
+                Some(fd),
+                staging_name,
+                Some(fd),
+                target_name,
+                nix::fcntl::RenameFlags::RENAME_NOREPLACE,
+            ) {
+                Ok(()) => {}
+                Err(
+                    nix::errno::Errno::ENOSYS
+                    | nix::errno::Errno::EINVAL
+                    | nix::errno::Errno::EOPNOTSUPP,
+                ) => {
+                    if nix::sys::stat::fstatat(
+                        Some(fd),
+                        target_name,
+                        nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
+                    )
+                    .is_ok()
+                    {
+                        return Err(ConfigError::Io(std::io::Error::new(
+                            std::io::ErrorKind::AlreadyExists,
+                            format!("Output directory already exists: {}", output_dir.display()),
+                        )));
+                    }
+                    nix::fcntl::renameat(Some(fd), staging_name, Some(fd), target_name)
+                        .map_err(|e| ConfigError::Io(std::io::Error::from_raw_os_error(e as i32)))?;
+                }
+                Err(e) => {
+                    return Err(ConfigError::Io(std::io::Error::from_raw_os_error(e as i32)));
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            fs::rename(&staging_dir, output_dir)?;
+        }
         Ok(())
     })();
 
