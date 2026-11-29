@@ -4,10 +4,46 @@ use ucc_config::{
 
 #[test]
 fn legacy_config_path_is_preserved() {
-    assert_eq!(
-        system_config_path(),
-        std::path::PathBuf::from("/etc/ucc/settings")
-    );
+    #[cfg(not(windows))]
+    {
+        assert_eq!(
+            system_config_path(),
+            std::path::PathBuf::from("/etc/ucc/settings")
+        );
+    }
+
+    #[cfg(windows)]
+    {
+        struct EnvVarGuard {
+            key: &'static str,
+            prev: Option<std::ffi::OsString>,
+        }
+        impl EnvVarGuard {
+            fn set(key: &'static str, val: &std::path::Path) -> Self {
+                let prev = std::env::var_os(key);
+                std::env::set_var(key, val);
+                Self { key, prev }
+            }
+        }
+        impl Drop for EnvVarGuard {
+            fn drop(&mut self) {
+                if let Some(ref prev) = self.prev {
+                    std::env::set_var(self.key, prev);
+                } else {
+                    std::env::remove_var(self.key);
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let _program_data = EnvVarGuard::set("PROGRAMDATA", dir.path());
+        let expected = dir.path().join("ucc-rusted").join("settings.json");
+        assert_eq!(system_config_path(), expected);
+        assert_eq!(
+            system_config_path(),
+            ucc_config::default_system_settings_path()
+        );
+    }
 }
 
 #[test]

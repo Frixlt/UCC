@@ -107,31 +107,56 @@ fn quarantine_validation_aligned_with_is_valid_settings_content() {
     assert!(!is_valid_settings_content(all_invalid));
 }
 
+struct EnvVarGuard {
+    key: &'static str,
+    prev: Option<std::ffi::OsString>,
+}
+
+impl EnvVarGuard {
+    fn set(key: &'static str, val: &std::path::Path) -> Self {
+        let prev = std::env::var_os(key);
+        std::env::set_var(key, val);
+        Self { key, prev }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        if let Some(ref prev) = self.prev {
+            std::env::set_var(self.key, prev);
+        } else {
+            std::env::remove_var(self.key);
+        }
+    }
+}
+
 #[test]
 fn user_settings_json_bak_recovery_when_primary_missing() {
-    let _guard = ENV_MUTEX.lock().unwrap();
+    let _guard = ENV_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
-    let ucc_dir = dir.path().join("ucc");
+
+    #[cfg(windows)]
+    let (ucc_dir, _env_guard) = (
+        dir.path().join("ucc-rusted"),
+        EnvVarGuard::set("APPDATA", dir.path()),
+    );
+    #[cfg(not(windows))]
+    let (ucc_dir, _env_guard) = (
+        dir.path().join("ucc"),
+        EnvVarGuard::set("XDG_CONFIG_HOME", dir.path()),
+    );
+
     fs::create_dir_all(&ucc_dir).unwrap();
 
     // Primary `settings` and `settings.json` are missing; only `settings.json.bak` exists.
     let json_bak = ucc_dir.join("settings.json.bak");
     fs::write(&json_bak, r#"{"fahrenheit":true,"keyboardLayout":"iso"}"#).unwrap();
 
-    let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
-    std::env::set_var("XDG_CONFIG_HOME", dir.path());
-
     let expected_json = ucc_dir.join("settings.json");
     let resolved_user = user_config_path();
     let mgr = ConfigManager::new();
     let resolved_read = mgr.resolve_read_path();
     let loaded = mgr.load();
-
-    if let Some(prev) = prev_xdg {
-        std::env::set_var("XDG_CONFIG_HOME", prev);
-    } else {
-        std::env::remove_var("XDG_CONFIG_HOME");
-    }
 
     assert_eq!(resolved_user.as_deref(), Some(expected_json.as_path()));
     assert_eq!(resolved_read.as_deref(), Some(expected_json.as_path()));
