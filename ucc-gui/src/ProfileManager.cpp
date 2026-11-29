@@ -71,7 +71,7 @@ ProfileManager::ProfileManager( UccdClient *client, QObject *parent )
       loadCustomFanProfilesFromSettings();
       loadCustomProfilesFromSettings();
       loadCustomKeyboardProfilesFromSettings();
-      updateProfiles();
+      updateProfiles( true );
     }
     emit connectedChanged();
   } );
@@ -102,10 +102,10 @@ void ProfileManager::refresh()
     loadCustomProfilesFromSettings();
     loadCustomKeyboardProfilesFromSettings();
   }
-  updateProfiles();
+  updateProfiles( true );
 }
 
-void ProfileManager::updateProfiles()
+void ProfileManager::updateProfiles( bool forceRefresh )
 {
   // Fetch default profiles if not already loaded
   if ( m_defaultProfilesData.isEmpty() )
@@ -144,13 +144,17 @@ void ProfileManager::updateProfiles()
   updateAllProfiles();
 
   // Query daemon for current power state
-  if ( m_powerState.isEmpty() )
+  if ( forceRefresh || m_powerState.isEmpty() )
   {
     try {
       if ( auto state = m_client->getPowerState() )
       {
-        m_powerState = QString::fromStdString( *state );
-        emit powerStateChanged();
+        const QString newState = QString::fromStdString( *state );
+        if ( newState != m_powerState )
+        {
+          m_powerState = newState;
+          emit powerStateChanged();
+        }
       }
     } catch ( const std::exception &e ) {
       qWarning() << "Failed to get power state:" << e.what();
@@ -161,17 +165,22 @@ void ProfileManager::updateProfiles()
   // This is the authoritative source: if the user set a built-in profile via
   // SetStateMap, the stateMap reflects that - whereas the daemon's
   // GetActiveProfileJSON only reports the *running* profile which may differ.
-  if ( m_activeProfileId.isEmpty() && !m_powerState.isEmpty() )
+  bool activeProfileResolved = !forceRefresh && !m_activeProfileId.isEmpty();
+  if ( !activeProfileResolved && !m_powerState.isEmpty() )
   {
     if ( QString mapped = resolveStateMapToProfileId( m_powerState ); !mapped.isEmpty() )
     {
-      m_activeProfileId = mapped;
-      emit activeProfileChanged();
+      activeProfileResolved = true;
+      if ( m_activeProfileId != mapped )
+      {
+        m_activeProfileId = mapped;
+        emit activeProfileChanged();
+      }
     }
   }
 
   // Fallback: ask daemon for currently running profile (e.g. fresh install, no stateMap yet)
-  if ( m_activeProfileId.isEmpty() )
+  if ( !activeProfileResolved )
   {
     try
     {
@@ -183,7 +192,7 @@ void ProfileManager::updateProfiles()
           QJsonObject obj = doc.object();
           QString id = obj["id"].toString();
 
-          if ( !id.isEmpty() )
+          if ( !id.isEmpty() && m_activeProfileId != id )
           {
             m_activeProfileId = id;
             emit activeProfileChanged();
@@ -360,6 +369,7 @@ bool ProfileManager::saveProfile( const QString &profileJSON )
 
   ++m_profileMutationSeq;
   loadCustomProfilesFromSettings();
+  emit customProfilesChanged();
   updateAllProfiles();
   updateActiveProfileIndex();
   qDebug() << "Profile saved:" << profileName;
@@ -397,6 +407,7 @@ void ProfileManager::saveProfileAsync( const QString &profileJSON,
   }
 
   const quint64 mutationSeq = ++m_profileMutationSeq;
+  ++m_inFlightProfileMutations;
   QPointer< ProfileManager > self( this );
   QPointer< QObject > ctxGuard( context );
   const bool hasCtx = ( context != nullptr );
@@ -404,6 +415,12 @@ void ProfileManager::saveProfileAsync( const QString &profileJSON,
     [this, self, ctxGuard, hasCtx, mutationSeq, profileId, profileName, profileObj, cb = std::move( callback )]( bool ok, const QString &err ) {
       if ( !self )
         return;
+      const bool canPatchLocally =
+        ( m_inFlightProfileMutations == 1 &&
+          mutationSeq == m_profileMutationSeq &&
+          m_inFlightCustomProfilesReloads == 0 );
+      if ( m_inFlightProfileMutations > 0 )
+        --m_inFlightProfileMutations;
       if ( !ok )
       {
         emit error( err.isEmpty() ? QStringLiteral( "Failed to save profile via uccd" ) : err );
@@ -411,9 +428,9 @@ void ProfileManager::saveProfileAsync( const QString &profileJSON,
           cb( false, err );
         return;
       }
-      if ( mutationSeq != m_profileMutationSeq )
+      if ( !canPatchLocally )
       {
-        // Another save/delete raced with this request — resync from daemon instead of applying a stale patch.
+        // Another mutation or reload overlapped — resync from daemon instead of applying a local patch.
         reloadCustomProfilesAsync( [self, ctxGuard, hasCtx, cb]() {
           if ( !self )
             return;
@@ -465,6 +482,7 @@ void ProfileManager::deleteProfile( const QString &profileId )
 
   ++m_profileMutationSeq;
   loadCustomProfilesFromSettings();
+  emit customProfilesChanged();
   updateAllProfiles();
   updateActiveProfileIndex();
   qDebug() << "Profile deleted:" << profileId;
@@ -506,6 +524,7 @@ QString ProfileManager::createProfileFromDefault( const QString &name )
 
   ++m_profileMutationSeq;
   loadCustomProfilesFromSettings();
+  emit customProfilesChanged();
   updateAllProfiles();
   updateActiveProfileIndex();
   qDebug() << "Created new profile from default:" << name;
@@ -731,22 +750,50 @@ void ProfileManager::setBatchStateMapAsync( const std::map< QString, QString > &
     [this, self, ctxGuard, hasCtx, stateSeq, entries, cb = std::move( callback )]( bool ok, const QString &err ) {
       if ( !self )
         return;
+      auto reloadStateMapAndFinish = [this, self, ctxGuard, hasCtx, cb]( bool resultOk, const QString &resultErr ) {
+        const quint64 reloadSeq = m_stateMapSeq;
+        readUccdAsync( this, QStringLiteral( "GetSettingsJSON" ), {},
+          [this, self, ctxGuard, hasCtx, reloadSeq, resultOk, resultErr, cb]( std::optional< QVariant > val ) {
+            if ( !self )
+              return;
+            if ( reloadSeq == m_stateMapSeq && val )
+            {
+              QJsonParseError parseErr;
+              const QJsonDocument doc = QJsonDocument::fromJson( val->toString().toUtf8(), &parseErr );
+              if ( parseErr.error == QJsonParseError::NoError && doc.isObject() )
+              {
+                const QJsonValue sm = doc.object().value( QStringLiteral( "stateMap" ) );
+                if ( sm.isObject() )
+                  m_stateMap = sm.toObject();
+              }
+            }
+            if ( ( !hasCtx || ctxGuard ) && cb )
+              cb( resultOk, resultErr );
+          } );
+      };
       if ( !ok )
       {
         emit error( err.isEmpty() ? QStringLiteral( "Failed to update power state assignments via uccd" ) : err );
+        if ( stateSeq != m_stateMapSeq )
+        {
+          reloadStateMapAndFinish( false, err );
+          return;
+        }
         if ( ( !hasCtx || ctxGuard ) && cb )
           cb( false, err );
         return;
       }
-      if ( stateSeq == m_stateMapSeq )
+      if ( stateSeq != m_stateMapSeq )
       {
-        for ( const auto &[state, profileId] : entries )
-        {
-          if ( profileId.isEmpty() )
-            m_stateMap.remove( state );
-          else
-            m_stateMap[state] = profileId;
-        }
+        reloadStateMapAndFinish( true, QString() );
+        return;
+      }
+      for ( const auto &[state, profileId] : entries )
+      {
+        if ( profileId.isEmpty() )
+          m_stateMap.remove( state );
+        else
+          m_stateMap[state] = profileId;
       }
       if ( ( !hasCtx || ctxGuard ) && cb )
         cb( true, QString() );
@@ -788,7 +835,10 @@ void ProfileManager::loadCustomProfilesFromSettings()
     {
       const QJsonValue sm = doc.object().value( "stateMap" );
       if ( sm.isObject() )
+      {
+        ++m_stateMapSeq;
         m_stateMap = sm.toObject();
+      }
     }
   }
 }
@@ -1140,12 +1190,15 @@ void ProfileManager::reloadCustomProfilesAsync( std::function< void() > done )
   const quint64 gen = ++m_customProfilesGen;
   const quint64 mutationSeq = m_profileMutationSeq;
   const quint64 stateSeq = m_stateMapSeq;
+  ++m_inFlightCustomProfilesReloads;
   QPointer< ProfileManager > self( this );
   readUccdBatch( this,
     { QStringLiteral( "GetCustomProfilesJSON" ), QStringLiteral( "GetSettingsJSON" ) },
     [this, self, gen, mutationSeq, stateSeq, done = std::move( done )]( const QVariantMap &data ) {
       if ( !self )
         return;
+      if ( m_inFlightCustomProfilesReloads > 0 )
+        --m_inFlightCustomProfilesReloads;
       if ( gen == m_customProfilesGen && mutationSeq == m_profileMutationSeq )
       {
         if ( data.contains( QStringLiteral( "GetCustomProfilesJSON" ) ) )
@@ -1326,6 +1379,8 @@ void ProfileManager::deleteProfileAsync(
     return;
   }
   ++m_profileMutationSeq;
+  ++m_stateMapSeq;
+  ++m_inFlightProfileMutations;
   QPointer< ProfileManager > self( this );
   QPointer< QObject > ctxGuard( context );
   const bool hasCtx = ( context != nullptr );
@@ -1336,6 +1391,8 @@ void ProfileManager::deleteProfileAsync(
     [this, self, ctxGuard, hasCtx, profileId, cb = std::move( callback )]( bool ok, const QString &err ) {
       if ( !self )
         return;
+      if ( m_inFlightProfileMutations > 0 )
+        --m_inFlightProfileMutations;
       if ( !ok )
       {
         emit error( "Failed to delete profile via uccd: " + profileId );

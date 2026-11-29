@@ -1,7 +1,7 @@
 //! Hardware hotkey remapping command implementation (`ucc-cli hotkeys`).
 
 use crate::cli::HotkeysAction;
-use crate::client::{unwrap_write_rpc, with_rpc_timeout, with_write_rpc_timeout, CliClient};
+use crate::client::{finish_write_rpc, with_rpc_timeout, with_write_rpc_timeout, CliClient};
 use crate::format::*;
 use crate::outln;
 
@@ -58,15 +58,18 @@ pub async fn run_hotkeys(
             let key_str = key.as_str();
             let action_str = action.as_str();
             if action_str == "firmware" && key_str != "mode_button" {
-                eprintln!(
-                    "Error: Action 'firmware' is only valid for 'mode_button' (use 'default' for '{key_str}')."
-                );
-                return Err(1);
+                return Err(err_json(
+                    &format!(
+                        "Action 'firmware' is only valid for 'mode_button' (use 'default' for '{key_str}')."
+                    ),
+                    json_mode,
+                    1,
+                ));
             }
-            let res = unwrap_write_rpc(
+            finish_write_rpc(
                 with_write_rpc_timeout(client.proxy().set_hotkey_action(key_str, action_str)).await,
-            );
-            ok_json(res, json_mode)
+                json_mode,
+            )
         }
     }
 }

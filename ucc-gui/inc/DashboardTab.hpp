@@ -154,6 +154,7 @@ private slots:
     bool m_wcPumpWriteBusy = false;
     quint64 m_wcPumpWriteGen = 0;
     bool m_waterCoolerAutoControl = true;
+    bool m_waterCoolerConnected = false;
     QGridLayout *m_waterCoolerGrid = nullptr;
     QLabel *m_waterCoolerHeader = nullptr;
     QWidget *m_waterCoolerCard = nullptr;

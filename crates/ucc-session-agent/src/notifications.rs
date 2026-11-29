@@ -194,8 +194,18 @@ async fn run_compositor_command(
 
     const MAX_COMPOSITOR_STDOUT_BYTES: u64 = 1024 * 1024;
 
+    struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+
+    impl<T> Drop for AbortOnDrop<T> {
+        fn drop(&mut self) {
+            if let Some(handle) = self.0.take() {
+                handle.abort();
+            }
+        }
+    }
+
     let mut child = cmd.spawn()?;
-    let stdout_task = child.stdout.take().map(|pipe| {
+    let mut stdout_task = AbortOnDrop(child.stdout.take().map(|pipe| {
         tokio::spawn(async move {
             let mut buf = Vec::new();
             let _ = pipe
@@ -204,18 +214,21 @@ async fn run_compositor_command(
                 .await;
             buf
         })
-    });
+    }));
 
     match tokio::time::timeout(compositor_cmd_timeout(), child.wait()).await {
         Ok(Ok(status)) => {
-            let stdout = if let Some(mut task) = stdout_task {
-                match tokio::time::timeout(std::time::Duration::from_millis(200), &mut task).await {
-                    Ok(Ok(buf)) => buf,
-                    Ok(Err(_)) => Vec::new(),
-                    Err(_) => {
-                        task.abort();
+            let stdout = if let Some(task) = stdout_task.0.as_mut() {
+                match tokio::time::timeout(std::time::Duration::from_millis(200), task).await {
+                    Ok(Ok(buf)) => {
+                        stdout_task.0 = None;
+                        buf
+                    }
+                    Ok(Err(_)) => {
+                        stdout_task.0 = None;
                         Vec::new()
                     }
+                    Err(_) => Vec::new(),
                 }
             } else {
                 Vec::new()
@@ -226,18 +239,10 @@ async fn run_compositor_command(
                 stderr: Vec::new(),
             })
         }
-        Ok(Err(err)) => {
-            if let Some(task) = stdout_task {
-                task.abort();
-            }
-            Err(err)
-        }
+        Ok(Err(err)) => Err(err),
         Err(_) => {
             let _ = child.kill().await;
             let _ = child.wait().await;
-            if let Some(task) = stdout_task {
-                task.abort();
-            }
             warn!(
                 "Compositor helper `{prog} {:?}` timed out after {:?} and was killed",
                 args,

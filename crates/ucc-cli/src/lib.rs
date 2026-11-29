@@ -74,9 +74,18 @@ fn is_write_command(command: &Commands) -> bool {
         ),
         Commands::Power { action } => matches!(action, cli::PowerAction::Mode { .. }),
         Commands::Hotkeys { action } => matches!(action, cli::HotkeysAction::Set { .. }),
+        Commands::Cpu { action } => matches!(
+            action,
+            Some(
+                cli::CpuAction::Governor { name: Some(_) }
+                    | cli::CpuAction::Epp {
+                        preference: Some(_)
+                    }
+                    | cli::CpuAction::Frequency { .. }
+            )
+        ),
         Commands::Status
         | Commands::Monitor(_)
-        | Commands::Cpu { .. }
         | Commands::Gpu
         | Commands::PowerLimits
         | Commands::Completions { .. }
@@ -94,7 +103,14 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
-    let cli = match Cli::try_parse_from(args) {
+    let args_vec: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    let json_requested = args_vec
+        .iter()
+        .skip(1)
+        .take_while(|a| *a != "--")
+        .any(|a| *a == "--json" || *a == "-j");
+
+    let cli = match Cli::try_parse_from(&args_vec) {
         Ok(c) => c,
         Err(err) => {
             if err.kind() == ErrorKind::DisplayHelp || err.kind() == ErrorKind::DisplayVersion {
@@ -103,8 +119,8 @@ where
                     Err(code) => code,
                 };
             } else {
-                eprint!("{}", err);
-                return 1;
+                let rendered = err.to_string();
+                return format::err_json(rendered.trim_end(), json_requested, 1);
             }
         }
     };
@@ -112,6 +128,9 @@ where
     let command = match cli.command {
         Some(cmd) => cmd,
         None => {
+            if cli.json {
+                return format::err_json("No subcommand provided", true, 1);
+            }
             let mut cmd = Cli::command();
             let mut buf = Vec::new();
             if let Err(e) = cmd.write_help(&mut buf) {
@@ -172,7 +191,7 @@ where
     }
 
     // Connect to D-Bus
-    let client = match CliClient::connect().await {
+    let client = match CliClient::connect_with_json(cli.json).await {
         Ok(c) => c,
         Err(code) => return code,
     };

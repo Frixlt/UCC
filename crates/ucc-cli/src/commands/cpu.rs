@@ -97,8 +97,12 @@ pub async fn run_cpu(
         }
         Some(CpuAction::Governor { name }) => {
             if let Some(ref _gov) = name {
-                eprintln!("Error: Setting CPU governor directly via D-Bus is unsupported; configure via profile");
-                Err(1)
+                client.ensure_writable(json_mode)?;
+                Err(err_json(
+                    "Setting CPU governor directly via D-Bus is unsupported; configure via profile",
+                    json_mode,
+                    1,
+                ))
             } else {
                 let govs_raw = with_rpc_timeout(client.proxy().get_available_governors())
                     .await
@@ -118,8 +122,12 @@ pub async fn run_cpu(
         }
         Some(CpuAction::Epp { preference }) => {
             if let Some(ref _epp) = preference {
-                eprintln!("Error: Setting CPU EPP directly via D-Bus is unsupported; configure via profile");
-                Err(1)
+                client.ensure_writable(json_mode)?;
+                Err(err_json(
+                    "Setting CPU EPP directly via D-Bus is unsupported; configure via profile",
+                    json_mode,
+                    1,
+                ))
             } else {
                 let epps_raw = with_rpc_timeout(client.proxy().get_available_epps())
                     .await
@@ -138,8 +146,12 @@ pub async fn run_cpu(
             }
         }
         Some(CpuAction::Frequency { min: _, max: _ }) => {
-            eprintln!("Error: Setting CPU frequency directly via D-Bus is unsupported; configure via profile");
-            Err(1)
+            client.ensure_writable(json_mode)?;
+            Err(err_json(
+                "Setting CPU frequency directly via D-Bus is unsupported; configure via profile",
+                json_mode,
+                1,
+            ))
         }
     }
 }

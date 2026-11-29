@@ -43,19 +43,23 @@ pub fn unwrap_write_rpc(res: zbus::Result<bool>) -> bool {
     }
 }
 
+/// Complete a write D-Bus RPC, formatting both boolean rejections and transport errors.
+pub fn finish_write_rpc(res: zbus::Result<bool>, json_mode: bool) -> Result<(), i32> {
+    match res {
+        Ok(val) => crate::format::ok_json(val, json_mode),
+        Err(err) => Err(crate::format::err_json(
+            &format!("D-Bus call failed: {err}"),
+            json_mode,
+            1,
+        )),
+    }
+}
+
 /// Block write operations when `UCC_READ_ONLY_PREVIEW` is active.
 pub fn ensure_writable(json_mode: bool) -> Result<(), i32> {
     if ucc_config::is_read_only_preview() {
         let msg = "Write operations are disabled in read-only preview mode (UCC_READ_ONLY_PREVIEW)";
-        if json_mode {
-            let payload = serde_json::json!({
-                "ok": false,
-                "error": msg,
-            });
-            let _ = crate::format::write_stdout_line(&payload.to_string());
-        }
-        eprintln!("Error: {msg}");
-        return Err(1);
+        return Err(crate::format::err_json(msg, json_mode, 1));
     }
     Ok(())
 }
@@ -263,6 +267,11 @@ impl CliClient {
     /// Connect to system D-Bus (or session bus if UCCD_DBUS_SERVICE is set) and create UccdProxy.
     /// Exits with code 2 if connection to daemon fails.
     pub async fn connect() -> Result<Self, i32> {
+        Self::connect_with_json(false).await
+    }
+
+    /// Connect to D-Bus, emitting `{"ok":false,"error":"..."}` on stdout when `json_mode` is true.
+    pub async fn connect_with_json(json_mode: bool) -> Result<Self, i32> {
         let service_name =
             std::env::var("UCCD_DBUS_SERVICE").unwrap_or_else(|_| DBUS_SERVICE.to_string());
         let use_session = std::env::var("UCCD_DBUS_SERVICE").is_ok()
@@ -271,16 +280,22 @@ impl CliClient {
             match Connection::session().await {
                 Ok(c) => c,
                 Err(err) => {
-                    eprintln!("{DAEMON_CONNECT_ERR}\nDetails: {err}");
-                    return Err(2);
+                    return Err(crate::format::err_json(
+                        &format!("{DAEMON_CONNECT_ERR}\nDetails: {err}"),
+                        json_mode,
+                        2,
+                    ));
                 }
             }
         } else {
             match Connection::system().await {
                 Ok(c) => c,
                 Err(err) => {
-                    eprintln!("{DAEMON_CONNECT_ERR}\nDetails: {err}");
-                    return Err(2);
+                    return Err(crate::format::err_json(
+                        &format!("{DAEMON_CONNECT_ERR}\nDetails: {err}"),
+                        json_mode,
+                        2,
+                    ));
                 }
             }
         };
@@ -299,44 +314,53 @@ impl CliClient {
             Ok(msg) => match msg.body().deserialize::<bool>() {
                 Ok(v) => v,
                 Err(err) => {
-                    eprintln!("{DAEMON_CONNECT_ERR}\nDetails: {err}");
-                    return Err(2);
+                    return Err(crate::format::err_json(
+                        &format!("{DAEMON_CONNECT_ERR}\nDetails: {err}"),
+                        json_mode,
+                        2,
+                    ));
                 }
             },
             Err(err) => {
-                eprintln!("{DAEMON_CONNECT_ERR}\nDetails: {err}");
-                return Err(2);
+                return Err(crate::format::err_json(
+                    &format!("{DAEMON_CONNECT_ERR}\nDetails: {err}"),
+                    json_mode,
+                    2,
+                ));
             }
         };
 
         if !has_owner {
-            eprintln!("{}", DAEMON_CONNECT_ERR);
-            return Err(2);
+            return Err(crate::format::err_json(DAEMON_CONNECT_ERR, json_mode, 2));
         }
 
         let proxy = match UccdProxy::builder(&conn)
             .destination(service_name)
             .map_err(|err| {
-                eprintln!("Error: Invalid D-Bus service name: {err}");
-                2
+                crate::format::err_json(&format!("Invalid D-Bus service name: {err}"), json_mode, 2)
             })?
             .path(DBUS_PATH)
             .map_err(|err| {
-                eprintln!("Error: Invalid D-Bus object path: {err}");
-                2
+                crate::format::err_json(&format!("Invalid D-Bus object path: {err}"), json_mode, 2)
             })?
             .interface(DBUS_INTERFACE)
             .map_err(|err| {
-                eprintln!("Error: Invalid D-Bus interface name: {err}");
-                2
+                crate::format::err_json(
+                    &format!("Invalid D-Bus interface name: {err}"),
+                    json_mode,
+                    2,
+                )
             })?
             .build()
             .await
         {
             Ok(p) => p,
             Err(err) => {
-                eprintln!("{DAEMON_CONNECT_ERR}\nDetails: {err}");
-                return Err(2);
+                return Err(crate::format::err_json(
+                    &format!("{DAEMON_CONNECT_ERR}\nDetails: {err}"),
+                    json_mode,
+                    2,
+                ));
             }
         };
 
@@ -347,12 +371,18 @@ impl CliClient {
         match api_check {
             Ok(Ok(_)) => {}
             Ok(Err(err)) => {
-                eprintln!("{DAEMON_CONNECT_ERR}\nDetails: {err}");
-                return Err(2);
+                return Err(crate::format::err_json(
+                    &format!("{DAEMON_CONNECT_ERR}\nDetails: {err}"),
+                    json_mode,
+                    2,
+                ));
             }
             Err(_) => {
-                eprintln!("{DAEMON_CONNECT_ERR}\nDetails: GetDeviceName timed out");
-                return Err(2);
+                return Err(crate::format::err_json(
+                    &format!("{DAEMON_CONNECT_ERR}\nDetails: GetDeviceName timed out"),
+                    json_mode,
+                    2,
+                ));
             }
         }
 

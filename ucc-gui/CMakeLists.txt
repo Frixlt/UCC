@@ -153,7 +153,7 @@ if( BUILD_TESTS )
   else()
     add_test( NAME test_gui_memory_lifetime COMMAND $<TARGET_FILE:test_gui_memory_lifetime> )
     set_tests_properties( test_gui_memory_lifetime PROPERTIES
-      ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+      ENVIRONMENT "QT_QPA_PLATFORM=offscreen;DBUS_SYSTEM_BUS_ADDRESS=unix:path=/nonexistent/ucc-test-system-bus;DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent/ucc-test-session-bus"
     )
   endif()
 
@@ -197,7 +197,7 @@ if( BUILD_TESTS )
   else()
     add_test( NAME test_v1_gui_features COMMAND $<TARGET_FILE:test_v1_gui_features> )
     set_tests_properties( test_v1_gui_features PROPERTIES
-      ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+      ENVIRONMENT "QT_QPA_PLATFORM=offscreen;DBUS_SYSTEM_BUS_ADDRESS=unix:path=/nonexistent/ucc-test-system-bus;DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent/ucc-test-session-bus"
     )
   endif()
 endif()

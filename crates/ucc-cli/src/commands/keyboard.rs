@@ -1,7 +1,7 @@
 //! Keyboard command implementation.
 
 use crate::cli::KeyboardAction;
-use crate::client::{with_rpc_timeout, with_write_rpc_timeout, CliClient};
+use crate::client::{finish_write_rpc, with_rpc_timeout, with_write_rpc_timeout, CliClient};
 use crate::format::*;
 use crate::outln;
 use serde_json::{json, Value};
@@ -185,12 +185,12 @@ pub async fn run_keyboard(
         }
         KeyboardAction::Set { json } => {
             client.ensure_writable(json_mode)?;
-            validate_json_payload(json)?;
-            let res = crate::client::unwrap_write_rpc(
+            validate_json_payload_mode(json, json_mode)?;
+            finish_write_rpc(
                 with_write_rpc_timeout(client.proxy().set_keyboard_backlight_states_json(json))
                     .await,
-            );
-            ok_json(res, json_mode)
+                json_mode,
+            )
         }
         KeyboardAction::Color {
             r,
@@ -203,12 +203,14 @@ pub async fn run_keyboard(
                 with_rpc_timeout(client.proxy().get_keyboard_backlight_capabilities_json())
                     .await
                     .map_err(|err| {
-                        eprintln!(
-                            "Error: Could not retrieve keyboard backlight capabilities: {err}"
-                        );
-                        1
+                        err_json(
+                            &format!("Could not retrieve keyboard backlight capabilities: {err}"),
+                            json_mode,
+                            1,
+                        )
                     })?;
-            let cap_val = parse_daemon_json(&info_raw, "keyboard backlight capabilities")?;
+            let cap_val =
+                parse_daemon_json_mode(&info_raw, "keyboard backlight capabilities", json_mode)?;
             let zones = parse_clamped_keyboard_zones(&cap_val);
             let br = brightness.unwrap_or(128);
 
@@ -227,11 +229,11 @@ pub async fn run_keyboard(
                 "states": states,
             });
             let payload = serde_json::to_string(&root).unwrap_or_else(|_| "{}".to_string());
-            let res = crate::client::unwrap_write_rpc(
+            finish_write_rpc(
                 with_write_rpc_timeout(client.proxy().set_keyboard_backlight_states_json(&payload))
                     .await,
-            );
-            ok_json(res, json_mode)
+                json_mode,
+            )
         }
         KeyboardAction::Profiles => {
             let assignments = client.load_local_assignments().await;
@@ -277,10 +279,13 @@ pub async fn run_keyboard(
             let raw = with_rpc_timeout(client.proxy().get_custom_keyboard_profiles_json())
                 .await
                 .map_err(|err| {
-                    eprintln!("Error: Could not retrieve keyboard profiles: {err}");
-                    1
+                    err_json(
+                        &format!("Could not retrieve keyboard profiles: {err}"),
+                        json_mode,
+                        1,
+                    )
                 })?;
-            let val = parse_daemon_json(&raw, "keyboard profiles")?;
+            let val = parse_daemon_json_mode(&raw, "keyboard profiles", json_mode)?;
             if let Some(arr) = val.as_array() {
                 for item in arr {
                     if item.get("id").and_then(|s| s.as_str()) == Some(id)
@@ -295,22 +300,21 @@ pub async fn run_keyboard(
                                 _ => None,
                             };
                             if let Some(json_content) = payload {
-                                let res = crate::client::unwrap_write_rpc(
+                                return finish_write_rpc(
                                     with_write_rpc_timeout(
                                         client
                                             .proxy()
                                             .set_keyboard_backlight_states_json(&json_content),
                                     )
                                     .await,
+                                    json_mode,
                                 );
-                                return ok_json(res, json_mode);
                             }
                         }
                     }
                 }
             }
-            eprintln!("Error: Keyboard profile not found");
-            Err(1)
+            Err(err_json("Keyboard profile not found", json_mode, 1))
         }
     }
 }

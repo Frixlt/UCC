@@ -121,6 +121,24 @@ pub fn print_val_bool(label: &str, v: Option<bool>) -> Result<(), i32> {
     }
 }
 
+/// Print an error to stderr, and in JSON mode also emit `{"ok":false,"error":"..."}` to stdout.
+/// Returns `code` so callers can propagate it as an exit code or `Err(code)`.
+pub fn err_json(msg: &str, json_mode: bool, code: i32) -> i32 {
+    if json_mode {
+        let payload = serde_json::json!({
+            "ok": false,
+            "error": msg,
+        });
+        let _ = write_stdout_line(&payload.to_string());
+    }
+    if msg.starts_with("Error:") || msg.starts_with("error:") {
+        eprintln!("{msg}");
+    } else {
+        eprintln!("Error: {msg}");
+    }
+    code
+}
+
 /// Print `{"ok":true}` in JSON mode or `OK` in text mode on success, or report failure.
 pub fn ok_json(success: bool, json_mode: bool) -> Result<(), i32> {
     if success {
@@ -145,17 +163,33 @@ pub fn ok(success: bool) -> Result<(), i32> {
 
 /// Parse a JSON string returned by the daemon, returning `Err(1)` on malformed JSON.
 pub fn parse_daemon_json(raw: &str, label: &str) -> Result<Value, i32> {
+    parse_daemon_json_mode(raw, label, false)
+}
+
+/// Parse a JSON string returned by the daemon, optionally emitting a JSON error payload on stdout.
+pub fn parse_daemon_json_mode(raw: &str, label: &str, json_mode: bool) -> Result<Value, i32> {
     serde_json::from_str::<Value>(raw).map_err(|err| {
-        eprintln!("Error: Invalid {label} JSON from daemon: {err}");
-        1
+        err_json(
+            &format!("Invalid {label} JSON from daemon: {err}"),
+            json_mode,
+            1,
+        )
     })
 }
 
 /// Validate a JSON payload string locally before invoking D-Bus.
 pub fn validate_json_payload(raw: &str) -> Result<(), i32> {
+    validate_json_payload_mode(raw, false)
+}
+
+/// Validate a JSON payload string locally before invoking D-Bus, optionally emitting a JSON error.
+pub fn validate_json_payload_mode(raw: &str, json_mode: bool) -> Result<(), i32> {
     if let Err(err) = serde_json::from_str::<Value>(raw) {
-        eprintln!("Error: Invalid JSON payload: {err}");
-        return Err(1);
+        return Err(err_json(
+            &format!("Invalid JSON payload: {err}"),
+            json_mode,
+            1,
+        ));
     }
     Ok(())
 }

@@ -992,6 +992,7 @@ async fn main() {
         None
     };
     let mut buf = [0u8; 4096];
+    let mut lightbar_task: Option<tokio::task::JoinHandle<()>> = None;
 
     macro_rules! disconnect_uccd {
         ($reason:expr, $immediate:expr) => {{
@@ -1405,22 +1406,30 @@ async fn main() {
                                 Some(Err(())) => Value::Null,
                             };
                             if lightbar_notify_enabled(&settings, &policy) {
-                                let lightbar_proxy = proxy.clone();
-                                let lightbar_shutdown = shutdown_rx.clone();
-                                while bg_tasks.try_join_next().is_some() {}
-                                bg_tasks.spawn(async move {
-                                    if matches!(
-                                        run_rpc_with_timeout_or_shutdown(
-                                            &lightbar_shutdown,
-                                            write_rpc_timeout_duration(),
-                                            lightbar_proxy.trigger_lightbar_animation(false),
-                                        )
-                                        .await,
-                                        Some(Err(()))
-                                    ) {
-                                        warn!("Failed or timed out triggering lightbar notification animation");
-                                    }
-                                });
+                                if lightbar_task
+                                    .as_ref()
+                                    .is_some_and(|handle| !handle.is_finished())
+                                {
+                                    tracing::debug!(
+                                        "Coalescing lightbar notification trigger while previous RPC is in flight"
+                                    );
+                                } else {
+                                    let lightbar_proxy = proxy.clone();
+                                    let lightbar_shutdown = shutdown_rx.clone();
+                                    lightbar_task = Some(tokio::spawn(async move {
+                                        if matches!(
+                                            run_rpc_with_timeout_or_shutdown(
+                                                &lightbar_shutdown,
+                                                write_rpc_timeout_duration(),
+                                                lightbar_proxy.trigger_lightbar_animation(false),
+                                            )
+                                            .await,
+                                            Some(Err(()))
+                                        ) {
+                                            warn!("Failed or timed out triggering lightbar notification animation");
+                                        }
+                                    }));
+                                }
                             }
                         }
                     }
@@ -1450,6 +1459,14 @@ async fn main() {
         if let Err(err) = t.await {
             if !err.is_cancelled() {
                 warn!("Lid task failed during shutdown: {err}");
+            }
+        }
+    }
+    if let Some(t) = lightbar_task.take() {
+        t.abort();
+        if let Err(err) = t.await {
+            if !err.is_cancelled() {
+                warn!("Lightbar task failed during shutdown: {err}");
             }
         }
     }

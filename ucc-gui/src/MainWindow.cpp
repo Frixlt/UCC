@@ -1106,18 +1106,18 @@ void MainWindow::setupProfilesPage()
   detailsLayout->addWidget( m_sameFanSpeedCheckBox, row, 1, Qt::AlignLeft );
   row++;
 
-  QLabel *autoWaterLabel = new QLabel( "Water cooler auto control" );
+  m_autoWaterControlLabel = new QLabel( "Water cooler auto control" );
   m_autoWaterControlCheckBox = new QCheckBox();
   m_autoWaterControlCheckBox->setChecked( true );
   m_autoWaterControlCheckBox->setToolTip( tr( "When enabled the daemon will control the water cooler automatically" ) );
-  detailsLayout->addWidget( autoWaterLabel, row, 0 );
+  detailsLayout->addWidget( m_autoWaterControlLabel, row, 0 );
   detailsLayout->addWidget( m_autoWaterControlCheckBox, row, 1, Qt::AlignLeft );
   row++;
 
   // Hide water cooler auto control if water cooler not supported
   if ( !m_waterCoolerSupported )
   {
-    autoWaterLabel->setVisible( false );
+    m_autoWaterControlLabel->setVisible( false );
     m_autoWaterControlCheckBox->setVisible( false );
   }
 
@@ -2195,27 +2195,43 @@ void MainWindow::applyHotkeyAction( const QString &key )
 
 void MainWindow::refreshKeyboardLightingState()
 {
-  if ( m_keyboardVisualizer )
+  if ( m_keyboardVisualizer || m_keyboardBrightnessSlider )
   {
     readUccdAsync( this, QStringLiteral( "GetKeyboardBacklightStatesJSON" ), {},
       [this]( std::optional< QVariant > val ) {
-        if ( m_closing || !val || !m_keyboardVisualizer )
+        if ( m_closing || !val || ( !m_keyboardVisualizer && !m_keyboardBrightnessSlider ) )
           return;
         const QString statesStr = val->toString();
-        const QSignalBlocker visBlocker( m_keyboardVisualizer );
-        m_keyboardVisualizer->loadCurrentStates( statesStr.toStdString() );
+        if ( m_keyboardVisualizer )
+        {
+          const QSignalBlocker visBlocker( m_keyboardVisualizer );
+          m_keyboardVisualizer->loadCurrentStates( statesStr.toStdString() );
+        }
 
-        // Read brightness from live hardware states and sync slider without overwriting hardware
+        // Read brightness (and single-zone color when visualizer is absent) from live hardware states
         if ( QJsonDocument statesDoc = QJsonDocument::fromJson( statesStr.toUtf8() );
              statesDoc.isArray() && !statesDoc.array().isEmpty() )
         {
-          const int hwBrightness = statesDoc.array()[0].toObject()["brightness"].toInt( -1 );
+          const QJsonObject first = statesDoc.array()[0].toObject();
+          bool labelsNeedUpdate = false;
+          if ( !m_keyboardVisualizer
+               && first.contains( "red" ) && first.contains( "green" ) && first.contains( "blue" ) )
+          {
+            m_singleZoneKeyboardColor = QColor(
+              first["red"].toInt(),
+              first["green"].toInt(),
+              first["blue"].toInt() );
+            labelsNeedUpdate = true;
+          }
+          const int hwBrightness = first["brightness"].toInt( -1 );
           if ( hwBrightness >= 0 && m_keyboardBrightnessSlider )
           {
             const QSignalBlocker sliderBlocker( m_keyboardBrightnessSlider );
             m_keyboardBrightnessSlider->setValue( hwBrightness );
-            updateKeyboardAppearanceLabels();
+            labelsNeedUpdate = true;
           }
+          if ( labelsNeedUpdate || !m_keyboardVisualizer )
+            updateKeyboardAppearanceLabels();
         }
       } );
   }
@@ -2290,7 +2306,6 @@ void MainWindow::onProfileIndexChanged( int index )
     qDebug() << "Profile selected:" << profileName << "at index" << index;
     m_selectedProfileIndex = index;
     loadProfileDetails( profileId );
-    m_copyProfileButton->setEnabled( true );
     updateButtonStates();
     statusBar()->showMessage( "Profile selected: " + profileName + " (click Apply to activate)" );
     if(m_entrance && m_tabs->currentIndex()==1) m_entrance->play();
@@ -2863,7 +2878,7 @@ void MainWindow::loadProfileDetails( const QString &profileId )
       m_maxFrequencySlider->setValue( requestedKHz );
     }
 
-    if ( m_hwpDynamicBoostCheckBox && m_hwpDynamicBoostSupported )
+    if ( m_hwpDynamicBoostCheckBox )
       m_hwpDynamicBoostCheckBox->setChecked( cpuObj["hwpDynamicBoost"].toBool( false ) );
 
     if ( m_cpuMaxTempCheckBox && m_cpuMaxTempSlider )
@@ -2894,6 +2909,9 @@ void MainWindow::loadProfileDetails( const QString &profileId )
     m_minFrequencySlider->setMaximum( m_cpuMaxFreqKHz );
     m_maxFrequencySlider->setMinimum( m_cpuMinFreqKHz );
     m_maxFrequencySlider->setMaximum( m_cpuMaxFreqKHz );
+
+    if ( m_hwpDynamicBoostCheckBox )
+      m_hwpDynamicBoostCheckBox->setChecked( false );
 
     if ( m_cpuMaxTempCheckBox && m_cpuMaxTempSlider )
     {
@@ -3212,6 +3230,8 @@ void MainWindow::applyWaterCoolerSupported( bool supported )
   }
   if ( m_waterCoolerButton )
     m_waterCoolerButton->setVisible( supported );
+  if ( m_autoWaterControlLabel )
+    m_autoWaterControlLabel->setVisible( supported );
   if ( m_autoWaterControlCheckBox )
     m_autoWaterControlCheckBox->setVisible( supported );
   if ( m_dashboardTab )
@@ -3555,22 +3575,27 @@ void MainWindow::markChanged()
 
 void MainWindow::updateButtonStates( void)
 {
-  // Update profile page buttons if available
-  if ( profileTopWidgetsAvailable() )
-  {
-    m_removeProfileButton->setEnabled( m_profileManager->isCustomProfile( m_profileCombo->currentData().toString() ) );
-  }
-  if ( m_saveButton )
-  {
-    const bool canSave = !readOnlyPreview && !m_saveInProgress
+  const bool canMutate = !readOnlyPreview
                          && m_UccdClient && m_UccdClient->isConnected()
                          && m_profileCombo && m_profileCombo->currentIndex() >= 0;
-    m_saveButton->setEnabled( canSave );
+
+  // Update profile page buttons if available
+  if ( m_applyButton )
+    m_applyButton->setEnabled( canMutate && !m_pendingApplyWatcher );
+  if ( m_copyProfileButton )
+    m_copyProfileButton->setEnabled( canMutate );
+  if ( m_removeProfileButton )
+  {
+    const bool isCustom = m_profileManager && m_profileCombo
+                          && m_profileManager->isCustomProfile( m_profileCombo->currentData().toString() );
+    m_removeProfileButton->setEnabled( canMutate && isCustom );
   }
+  if ( m_saveButton )
+    m_saveButton->setEnabled( canMutate && !m_saveInProgress );
 
   // Delegate fan profile button states to FanControlTab
   if ( m_fanControlTab )
-    m_fanControlTab->updateButtonStates( m_UccdClient->isConnected() );
+    m_fanControlTab->updateButtonStates( m_UccdClient && m_UccdClient->isConnected() );
 }
 
 QString MainWindow::buildProfileJSON() const
@@ -3645,7 +3670,17 @@ QString MainWindow::buildProfileJSON() const
   cpuObj["scalingMinFrequency"]         = std::clamp( m_minFrequencySlider->value(), cpuMinFreqKHz, cpuMaxFreqKHz );
   cpuObj["scalingMaxFrequency"]         = std::clamp( m_maxFrequencySlider->value(), cpuMinFreqKHz, cpuMaxFreqKHz );
   if ( m_hwpDynamicBoostCheckBox && m_hwpDynamicBoostSupported )
+  {
     cpuObj["hwpDynamicBoost"]           = m_hwpDynamicBoostCheckBox->isChecked();
+  }
+  else if ( m_profileManager )
+  {
+    const QJsonObject existingCpu =
+      QJsonDocument::fromJson( m_profileManager->getProfileDetails( profileId ).toUtf8() )
+        .object().value( "cpu" ).toObject();
+    if ( existingCpu.contains( "hwpDynamicBoost" ) && existingCpu.value( "hwpDynamicBoost" ).isBool() )
+      cpuObj["hwpDynamicBoost"] = existingCpu.value( "hwpDynamicBoost" );
+  }
   if ( m_tccSupported && m_cpuMaxTempCheckBox && m_cpuMaxTempSlider )
   {
     if ( m_cpuMaxTempCheckBox->isChecked() )
@@ -3713,6 +3748,11 @@ QString MainWindow::buildProfileJSON() const
 
 void MainWindow::onApplyClicked()
 {
+  const bool canMutate = !readOnlyPreview
+                         && m_UccdClient && m_UccdClient->isConnected()
+                         && m_profileCombo && m_profileCombo->currentIndex() >= 0;
+  if ( !canMutate )
+    return;
   if ( m_selectedProfileIndex < 0 )
   {
     statusBar()->showMessage( "No profile selected" );
@@ -3734,8 +3774,7 @@ void MainWindow::onApplyClicked()
       m_pendingApplyWatcher.clear();
       if ( m_closing )
         return;
-      if ( m_applyButton )
-        m_applyButton->setEnabled( true );
+      updateButtonStates();
       if ( !ok )
       {
         if ( m_profileManager )
@@ -4146,6 +4185,8 @@ void MainWindow::onFanProfileChanged(const QString& fanProfileId)
 {
   QString json = m_profileManager->getFanProfile(fanProfileId);
   QJsonDocument doc = QJsonDocument::fromJson(json.toUtf8());
+  bool hasWcFan = false;
+  bool hasPump = false;
   if (doc.isObject()) {
     QJsonObject obj = doc.object();
 
@@ -4189,8 +4230,11 @@ void MainWindow::onFanProfileChanged(const QString& fanProfileId)
         double speed = o["speed"].toDouble();
         wcFanPoints.append({temp, speed});
       }
-      if (m_fanControlTab->wcFanEditor() && !wcFanPoints.isEmpty()) {
-        m_fanControlTab->wcFanEditor()->setPoints(wcFanPoints);
+      if (!wcFanPoints.isEmpty()) {
+        hasWcFan = true;
+        if (m_fanControlTab->wcFanEditor()) {
+          m_fanControlTab->wcFanEditor()->setPoints(wcFanPoints);
+        }
       }
     }
 
@@ -4204,10 +4248,38 @@ void MainWindow::onFanProfileChanged(const QString& fanProfileId)
         int speed = o["speed"].toInt();
         pumpPoints.append({temp, speed});
       }
-      if (m_fanControlTab->pumpEditor() && !pumpPoints.isEmpty()) {
-        m_fanControlTab->pumpEditor()->setPoints(pumpPoints);
+      if (!pumpPoints.isEmpty()) {
+        hasPump = true;
+        if (m_fanControlTab->pumpEditor()) {
+          m_fanControlTab->pumpEditor()->setPoints(pumpPoints);
+        }
       }
     }
+
+  }
+
+  m_loadedFanProfileHasWaterCooler = hasWcFan || hasPump;
+  if (!hasWcFan && m_fanControlTab->wcFanEditor()) {
+    QVector<FanCurveEditorWidget::Point> defaultWcFanPoints;
+    constexpr int count = 17;
+    defaultWcFanPoints.reserve(count);
+    for (int i = 0; i < count; ++i) {
+      const double t = static_cast<double>(qRound(20.0 + (80.0 * i) / (count - 1)));
+      const double d = static_cast<double>(qRound((100.0 * i) / (count - 1)));
+      defaultWcFanPoints.append({t, d});
+    }
+    const QSignalBlocker blocker(m_fanControlTab->wcFanEditor());
+    m_fanControlTab->wcFanEditor()->setPoints(defaultWcFanPoints);
+    m_waterCoolerFanPoints.clear();
+  }
+  if (!hasPump && m_fanControlTab->pumpEditor()) {
+    const QVector<PumpCurveEditorWidget::Point> defaultPumpPoints = {
+      {40.0, 1},
+      {55.0, 2},
+      {70.0, 3},
+    };
+    const QSignalBlocker blocker(m_fanControlTab->pumpEditor());
+    m_fanControlTab->pumpEditor()->setPoints(defaultPumpPoints);
   }
 
   // Update the current fan profile ID
@@ -4372,12 +4444,9 @@ void MainWindow::onWaterCoolerFanPointsChanged(const QVector<FanCurveEditorWidge
 
 void MainWindow::onPumpPointsChanged(const QVector<PumpCurveEditorWidget::Point>& /*points*/)
 {
-  // Pump points changed - mark the fan profile as modified so it can be saved
+  // Pump points changed - refresh fan control button states
   if ( m_fanControlTab )
-  {
-    m_fanControlTab->saveButton()->setEnabled( true );
-    m_fanControlTab->applyButton()->setEnabled( true );
-  }
+    m_fanControlTab->updateButtonStates( m_UccdClient && m_UccdClient->isConnected() );
 }
 
 void MainWindow::onCopyFanProfileClicked()
@@ -4668,32 +4737,36 @@ void MainWindow::saveFanPoints()
   }
   obj["tableGPU"] = gpuArr;
 
-  // Get water cooler fan points from the editor
-  QJsonArray wcFanArr;
-  if (m_fanControlTab->wcFanEditor()) {
-    const auto& wcFanPoints = m_fanControlTab->wcFanEditor()->points();
-    for (const auto &p : wcFanPoints) {
-      QJsonObject o;
-      o["temp"] = p.temp;
-      o["speed"] = p.duty;
-      wcFanArr.append(o);
+  const bool includeWaterCooler = m_loadedFanProfileHasWaterCooler
+    || ( m_fanControlTab && m_fanControlTab->isWaterCoolerMode() );
+  if ( includeWaterCooler )
+  {
+    // Get water cooler fan points from the editor
+    QJsonArray wcFanArr;
+    if (m_fanControlTab->wcFanEditor()) {
+      const auto& wcFanPoints = m_fanControlTab->wcFanEditor()->points();
+      for (const auto &p : wcFanPoints) {
+        QJsonObject o;
+        o["temp"] = p.temp;
+        o["speed"] = p.duty;
+        wcFanArr.append(o);
+      }
     }
-  }
+    obj["tableWaterCoolerFan"] = wcFanArr;
 
-  obj["tableWaterCoolerFan"] = wcFanArr;
-
-  // Get pump points from the editor
-  QJsonArray pumpArr;
-  if (m_fanControlTab->pumpEditor()) {
-    const auto& pumpPoints = m_fanControlTab->pumpEditor()->points();
-    for (const auto &p : pumpPoints) {
-      QJsonObject o;
-      o["temp"] = p.temp;
-      o["speed"] = p.level;
-      pumpArr.append(o);
+    // Get pump points from the editor
+    QJsonArray pumpArr;
+    if (m_fanControlTab->pumpEditor()) {
+      const auto& pumpPoints = m_fanControlTab->pumpEditor()->points();
+      for (const auto &p : pumpPoints) {
+        QJsonObject o;
+        o["temp"] = p.temp;
+        o["speed"] = p.level;
+        pumpArr.append(o);
+      }
     }
+    obj["tablePump"] = pumpArr;
   }
-  obj["tablePump"] = pumpArr;
 
   QJsonDocument doc(obj);
   QString json = doc.toJson(QJsonDocument::Compact);

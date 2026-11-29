@@ -247,6 +247,7 @@ namespace ucc
 
     // Fan control widgets (profile page)
     QCheckBox *m_sameFanSpeedCheckBox = nullptr;
+    QLabel *m_autoWaterControlLabel = nullptr;
     QCheckBox *m_autoWaterControlCheckBox = nullptr;
     QComboBox *m_profileFanProfileCombo = nullptr;
     QVector<FanPoint> m_cpuFanPoints;
@@ -310,6 +311,7 @@ namespace ucc
     bool m_profileChanged = false;
     QString m_currentLoadedProfile;
     QString m_currentFanProfile;
+    bool m_loadedFanProfileHasWaterCooler = false;
     bool m_loadedMainsAssignment = false;
     bool m_loadedBatteryAssignment = false;
     bool m_loadedWaterCoolerAssignment = false;

@@ -5,6 +5,7 @@
 use serde_json::Value;
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinSet;
 use tokio::time::MissedTickBehavior;
 use tracing::{info, warn};
 use ucc_dbus::{UccdProxy, DBUS_INTERFACE, DBUS_PATH, DBUS_SERVICE};
@@ -144,6 +145,23 @@ struct DaemonSnapshot {
     wc_supported: Option<bool>,
     wc_enabled: Option<bool>,
     wc_connected: Option<bool>,
+}
+
+enum WriteRpcOutcome {
+    SelectProfile {
+        idx: usize,
+        id: String,
+        res: Option<Result<bool, String>>,
+    },
+    ToggleFanAuto {
+        target_fan_auto: bool,
+        res: Option<Result<bool, String>>,
+    },
+    ToggleWaterCooler {
+        target: bool,
+        res: Option<Result<bool, String>>,
+        readback: Option<(bool, bool)>,
+    },
 }
 
 async fn connect_uccd() -> Result<(Connection, UccdProxy<'static>), String> {
@@ -501,6 +519,7 @@ async fn main() {
     let mut refresh = tokio::time::interval(Duration::from_secs(5));
     refresh.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut fan_auto = true;
+    let mut write_tasks: JoinSet<WriteRpcOutcome> = JoinSet::new();
 
     loop {
         if *shutdown_rx.borrow() {
@@ -512,6 +531,84 @@ async fn main() {
             biased;
             _ = loop_stop_rx.wait_for(|&stop| stop) => {
                 break;
+            }
+            Some(joined) = write_tasks.join_next(), if !write_tasks.is_empty() => {
+                let outcome = match joined {
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        if !err.is_cancelled() {
+                            warn!("Background write RPC task failed: {err}");
+                        }
+                        continue;
+                    }
+                };
+                match outcome {
+                    WriteRpcOutcome::SelectProfile { idx, id, res } => {
+                        if !id.is_empty() {
+                            match res {
+                                None => break,
+                                Some(Ok(true)) => {
+                                    let resolved_idx = state
+                                        .profile_ids
+                                        .iter()
+                                        .position(|pid| pid == &id)
+                                        .unwrap_or(idx);
+                                    state.active_idx = Some(resolved_idx);
+                                    fan_auto = true;
+                                    if handle
+                                        .update(move |tray| {
+                                            tray.set_active_profile(resolved_idx);
+                                            tray.set_fan_auto(true);
+                                        })
+                                        .await
+                                        .is_none()
+                                    {
+                                        warn!("Tray handle closed after SelectProfile");
+                                    }
+                                }
+                                Some(Ok(false)) => {
+                                    warn!("Daemon rejected profile switch to {id}");
+                                }
+                                Some(Err(err)) => {
+                                    warn!("Failed to switch profile to {id}: {err}");
+                                }
+                            }
+                        }
+                    }
+                    WriteRpcOutcome::ToggleFanAuto { target_fan_auto, res } => {
+                        match res {
+                            None => break,
+                            Some(Ok(true)) => {
+                                fan_auto = target_fan_auto;
+                                update_fan_auto(&handle, fan_auto).await;
+                            }
+                            Some(Ok(false)) => {
+                                warn!("Daemon rejected fan Auto/Max toggle");
+                            }
+                            Some(Err(err)) => {
+                                warn!("Failed to toggle fan Auto/Max: {err}");
+                            }
+                        }
+                    }
+                    WriteRpcOutcome::ToggleWaterCooler { target, res, readback } => {
+                        match res {
+                            None => break,
+                            Some(Ok(true)) => {
+                                let (enabled, wc_conn) = readback
+                                    .unwrap_or((target, state.wc_connected.unwrap_or(false)));
+                                state.wc_enabled = Some(enabled);
+                                state.wc_connected = Some(wc_conn);
+                                update_water_cooler_state(&handle, enabled, wc_conn).await;
+                            }
+                            Some(Ok(false)) => {
+                                warn!("Daemon rejected EnableWaterCooler({target})");
+                            }
+                            Some(Err(err)) => {
+                                warn!("Failed to toggle EnableWaterCooler({target}): {err}");
+                            }
+                        }
+                    }
+                }
             }
             _ = refresh.tick() => {
                 if conn_pair.is_none() {
@@ -685,30 +782,17 @@ async fn main() {
                             warn!("Ignoring SelectProfile while uccd is disconnected");
                             continue;
                         };
-                        if let Some(id) = state.profile_ids.get(idx) {
-                            match run_write_rpc_or_shutdown(&shutdown_rx, proxy.set_active_profile(id)).await {
-                                None => break,
-                                Some(Ok(true)) => {
-                                    state.active_idx = Some(idx);
-                                    fan_auto = true;
-                                    if handle
-                                        .update(move |tray| {
-                                            tray.set_active_profile(idx);
-                                            tray.set_fan_auto(true);
-                                        })
-                                        .await
-                                        .is_none()
-                                    {
-                                        warn!("Tray handle closed after SelectProfile");
-                                    }
-                                }
-                                Some(Ok(false)) => {
-                                    warn!("Daemon rejected profile switch to {id}");
-                                }
-                                Some(Err(err)) => {
-                                    warn!("Failed to switch profile to {id}: {err}");
-                                }
-                            }
+                        if let Some(id) = state.profile_ids.get(idx).cloned() {
+                            let task_proxy = proxy.clone();
+                            let task_shutdown = shutdown_rx.clone();
+                            write_tasks.spawn(async move {
+                                let res = run_write_rpc_or_shutdown(
+                                    &task_shutdown,
+                                    task_proxy.set_active_profile(&id),
+                                )
+                                .await;
+                                WriteRpcOutcome::SelectProfile { idx, id, res }
+                            });
                         }
                     }
                     TrayAction::ToggleFanAuto => {
@@ -720,28 +804,29 @@ async fn main() {
                             warn!("Ignoring ToggleFanAuto while uccd is disconnected");
                             continue;
                         };
-                        let res = if fan_auto {
-                            run_write_rpc_or_shutdown(
-                                &shutdown_rx,
-                                proxy.apply_fan_profiles(MAX_FAN_CURVES_JSON),
-                            )
-                            .await
-                        } else {
-                            run_write_rpc_or_shutdown(&shutdown_rx, proxy.revert_fan_profiles()).await
-                        };
-                        match res {
-                            None => break,
-                            Some(Ok(true)) => {
-                                fan_auto = !fan_auto;
-                                update_fan_auto(&handle, fan_auto).await;
+                        let task_proxy = proxy.clone();
+                        let task_shutdown = shutdown_rx.clone();
+                        let apply_max = fan_auto;
+                        let target_fan_auto = !fan_auto;
+                        write_tasks.spawn(async move {
+                            let res = if apply_max {
+                                run_write_rpc_or_shutdown(
+                                    &task_shutdown,
+                                    task_proxy.apply_fan_profiles(MAX_FAN_CURVES_JSON),
+                                )
+                                .await
+                            } else {
+                                run_write_rpc_or_shutdown(
+                                    &task_shutdown,
+                                    task_proxy.revert_fan_profiles(),
+                                )
+                                .await
+                            };
+                            WriteRpcOutcome::ToggleFanAuto {
+                                target_fan_auto,
+                                res,
                             }
-                            Some(Ok(false)) => {
-                                warn!("Daemon rejected fan Auto/Max toggle");
-                            }
-                            Some(Err(err)) => {
-                                warn!("Failed to toggle fan Auto/Max: {err}");
-                            }
-                        }
+                        });
                     }
                     TrayAction::ToggleWaterCooler => {
                         if preview {
@@ -757,18 +842,29 @@ async fn main() {
                             continue;
                         };
                         let target = next_wc_toggle_target(&state);
-                        match run_write_rpc_or_shutdown(&shutdown_rx, proxy.enable_water_cooler(target))
-                            .await
-                        {
-                            None => break,
-                            Some(Ok(true)) => {
+                        let task_proxy = proxy.clone();
+                        let task_shutdown = shutdown_rx.clone();
+                        let fallback_connected = state.wc_connected.unwrap_or(false);
+                        write_tasks.spawn(async move {
+                            let res = run_write_rpc_or_shutdown(
+                                &task_shutdown,
+                                task_proxy.enable_water_cooler(target),
+                            )
+                            .await;
+                            let readback = if matches!(res, Some(Ok(true))) {
                                 let enabled = match run_rpc_or_shutdown(
-                                    &shutdown_rx,
-                                    proxy.is_water_cooler_enabled(),
+                                    &task_shutdown,
+                                    task_proxy.is_water_cooler_enabled(),
                                 )
                                 .await
                                 {
-                                    None => break,
+                                    None => {
+                                        return WriteRpcOutcome::ToggleWaterCooler {
+                                            target,
+                                            res: None,
+                                            readback: None,
+                                        };
+                                    }
                                     Some(Ok(v)) => v,
                                     Some(Err(err)) => {
                                         warn!("Water cooler enabled readback failed: {err}");
@@ -776,29 +872,34 @@ async fn main() {
                                     }
                                 };
                                 let wc_conn = match run_rpc_or_shutdown(
-                                    &shutdown_rx,
-                                    proxy.get_water_cooler_connected(),
+                                    &task_shutdown,
+                                    task_proxy.get_water_cooler_connected(),
                                 )
                                 .await
                                 {
-                                    None => break,
+                                    None => {
+                                        return WriteRpcOutcome::ToggleWaterCooler {
+                                            target,
+                                            res: None,
+                                            readback: None,
+                                        };
+                                    }
                                     Some(Ok(v)) => v,
                                     Some(Err(err)) => {
                                         warn!("Water cooler state readback failed after toggle: {err}");
-                                        state.wc_connected.unwrap_or(false)
+                                        fallback_connected
                                     }
                                 };
-                                state.wc_enabled = Some(enabled);
-                                state.wc_connected = Some(wc_conn);
-                                update_water_cooler_state(&handle, enabled, wc_conn).await;
+                                Some((enabled, wc_conn))
+                            } else {
+                                None
+                            };
+                            WriteRpcOutcome::ToggleWaterCooler {
+                                target,
+                                res,
+                                readback,
                             }
-                            Some(Ok(false)) => {
-                                warn!("Daemon rejected EnableWaterCooler({target})");
-                            }
-                            Some(Err(err)) => {
-                                warn!("Failed to toggle EnableWaterCooler({target}): {err}");
-                            }
-                        }
+                        });
                     }
                     TrayAction::Quit => {
                         info!("Quit requested from tray menu");
@@ -809,6 +910,7 @@ async fn main() {
         }
     }
 
+    write_tasks.shutdown().await;
     handle.shutdown().await;
 }
 

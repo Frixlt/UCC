@@ -64,6 +64,15 @@ void PumpCurveEditorWidget::setPoints(const QVector<Point>& pts) {
     emit pointsChanged(m_points);
 }
 
+void PumpCurveEditorWidget::setEditable(bool editable) {
+    m_draggedIndex = -1;
+    m_dragStartTemps.clear();
+    m_rubberBandActive = false;
+    m_rubberBandRect = QRect();
+    m_editable = editable;
+    update();
+}
+
 void PumpCurveEditorWidget::sortPoints() {
     std::ranges::sort(m_points, {}, &Point::temp);
     // Re-assign levels 1..3 in temperature order
@@ -342,7 +351,7 @@ void PumpCurveEditorWidget::paintEvent(QPaintEvent*) {
 }
 
 void PumpCurveEditorWidget::mousePressEvent(QMouseEvent* e) {
-    if (!m_editable) return;
+    if (!m_editable || e->button() != Qt::LeftButton) return;
     m_ctrlHeld = (e->modifiers() & Qt::ControlModifier);
 
     int hitIndex = -1;
@@ -384,7 +393,7 @@ void PumpCurveEditorWidget::mousePressEvent(QMouseEvent* e) {
 }
 
 void PumpCurveEditorWidget::mouseMoveEvent(QMouseEvent* e) {
-    if (!m_editable) return;
+    if (!m_editable || !(e->buttons() & Qt::LeftButton)) return;
 
     if (m_rubberBandActive) {
         m_rubberBandRect = QRect(m_rubberBandOrigin, e->pos()).normalized();
@@ -408,6 +417,9 @@ void PumpCurveEditorWidget::mouseMoveEvent(QMouseEvent* e) {
     double deltaX = e->pos().x() - m_dragStartX;
     double deltaTemp = deltaX / plotW * 80.0;
 
+    for (int i = 0; i < m_points.size(); ++i)
+        m_points[i].temp = m_dragStartTemps[i];
+
     for (int idx : m_selectedIndices) {
         if (idx < 0 || idx >= m_points.size()) continue;
         double newTemp = m_dragStartTemps[idx] + deltaTemp;
@@ -419,11 +431,13 @@ void PumpCurveEditorWidget::mouseMoveEvent(QMouseEvent* e) {
     emit pointsChanged(m_points);
 }
 
-void PumpCurveEditorWidget::mouseReleaseEvent(QMouseEvent*) {
+void PumpCurveEditorWidget::mouseReleaseEvent(QMouseEvent* e) {
+    if (e->button() != Qt::LeftButton) return;
     if (m_rubberBandActive) {
         m_rubberBandActive = false;
         m_rubberBandRect = QRect();
         update();
     }
     m_draggedIndex = -1;
+    m_dragStartTemps.clear();
 }

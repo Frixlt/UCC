@@ -112,7 +112,7 @@ int main( int argc, char *argv[] )
 #endif
 
   ucc::GuiInstance instance;
-  const auto instanceResult = instance.startOrActivate();
+  const auto instanceResult = instance.startOrActivate(startMinimized);
   if (instanceResult != ucc::GuiInstance::Result::Primary)
     return instanceResult == ucc::GuiInstance::Result::ActivatedExisting ? 0 : 1;
 

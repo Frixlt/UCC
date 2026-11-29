@@ -1,7 +1,7 @@
 //! Lightbar command implementation.
 
 use crate::cli::LightbarAction;
-use crate::client::{with_rpc_timeout, with_write_rpc_timeout, CliClient};
+use crate::client::{finish_write_rpc, with_rpc_timeout, with_write_rpc_timeout, CliClient};
 use crate::format::*;
 use crate::outln;
 
@@ -45,25 +45,25 @@ pub async fn run_lightbar(
         }
         LightbarAction::Set { json } => {
             client.ensure_writable(json_mode)?;
-            validate_json_payload(json)?;
-            let res = crate::client::unwrap_write_rpc(
+            validate_json_payload_mode(json, json_mode)?;
+            finish_write_rpc(
                 with_write_rpc_timeout(client.proxy().set_lightbar_settings_json(json)).await,
-            );
-            ok_json(res, json_mode)
+                json_mode,
+            )
         }
         LightbarAction::Test => {
             client.ensure_writable(json_mode)?;
-            let res = crate::client::unwrap_write_rpc(
+            finish_write_rpc(
                 with_write_rpc_timeout(client.proxy().trigger_lightbar_animation(true)).await,
-            );
-            ok_json(res, json_mode)
+                json_mode,
+            )
         }
         LightbarAction::Notify => {
             client.ensure_writable(json_mode)?;
-            let res = crate::client::unwrap_write_rpc(
+            finish_write_rpc(
                 with_write_rpc_timeout(client.proxy().trigger_lightbar_animation(false)).await,
-            );
-            ok_json(res, json_mode)
+                json_mode,
+            )
         }
     }
 }

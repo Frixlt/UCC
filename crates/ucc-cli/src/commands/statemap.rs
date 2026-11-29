@@ -1,7 +1,7 @@
 //! Statemap command implementation.
 
 use crate::cli::StatemapAction;
-use crate::client::{with_rpc_timeout, with_write_rpc_timeout, CliClient};
+use crate::client::{finish_write_rpc, with_rpc_timeout, with_write_rpc_timeout, CliClient};
 use crate::format::*;
 use crate::outln;
 
@@ -83,11 +83,11 @@ pub async fn run_statemap(
         }
         StatemapAction::Set { state, profile_id } => {
             client.ensure_writable(json_mode)?;
-            let res = crate::client::unwrap_write_rpc(
+            finish_write_rpc(
                 with_write_rpc_timeout(client.proxy().set_state_map(state.as_str(), profile_id))
                     .await,
-            );
-            ok_json(res, json_mode)
+                json_mode,
+            )
         }
     }
 }

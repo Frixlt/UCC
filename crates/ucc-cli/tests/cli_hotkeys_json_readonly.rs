@@ -208,6 +208,13 @@ impl UccdBackend for FullWriteMockBackend {
         }
         "[]".to_string()
     }
+
+    fn get_custom_fan_profiles_json(&self) -> String {
+        if self.broken_json {
+            return "{bad-custom-fan".to_string();
+        }
+        "[]".to_string()
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -470,4 +477,149 @@ async fn monitor_exits_nonzero_when_all_rpcs_fail() {
         stderr.contains("Error:"),
         "monitor must report error on stderr, got: {stderr}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn json_errors_for_writes_clap_and_dbus_connect() {
+    // 1. Clap parse errors with --json / -j emit {"ok":false,"error":"..."}
+    for args in [
+        &["nonexistent_cmd", "--json"][..],
+        &["fan", "apply", "{not-json", "-j"][..],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_ucc-cli"))
+            .args(args)
+            .output()
+            .expect("run clap error with json");
+        assert_eq!(out.status.code(), Some(1), "args={args:?}");
+        let val: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "clap error {args:?} must emit valid JSON: {e}; stdout={}",
+                String::from_utf8_lossy(&out.stdout)
+            )
+        });
+        assert_eq!(val["ok"], json!(false));
+        assert!(val["error"].as_str().is_some_and(|s| !s.is_empty()));
+    }
+
+    // 2. D-Bus connection failure with --json emits {"ok":false,"error":"..."} and exits 2
+    let daemon = PrivateDbusDaemon::spawn();
+    let offline = cli_command_on_bus(&daemon.address, "com.uniwill.uccd.offline_json_test")
+        .args(["profile", "set", "balanced", "--json"])
+        .output()
+        .expect("run offline json");
+    assert_eq!(offline.status.code(), Some(2));
+    let off_val: Value = serde_json::from_slice(&offline.stdout)
+        .expect("D-Bus connect error in --json mode must emit valid JSON");
+    assert_eq!(off_val["ok"], json!(false));
+    assert!(off_val["error"]
+        .as_str()
+        .is_some_and(|s| s.contains("Cannot connect")));
+
+    // 3. Write command validation/execution errors in --json mode emit {"ok":false,"error":"..."}
+    let backend = Arc::new(FullWriteMockBackend::with_default_hotkeys());
+    let svc = unique_service_name("write_err_json");
+    let _conn = connect_on_bus(&daemon.address, &svc).await;
+    register_uccd_service(&_conn, backend, Arc::new(AllowAllAuthorizer))
+        .await
+        .unwrap();
+
+    for args in [
+        &["charging", "set-thresholds", "80", "50", "--json"][..],
+        &["hotkeys", "set", "fn_f2", "firmware", "--json"][..],
+        &["fan", "set", "empty_curves", "--json"][..],
+        &["webcam", "set", "maybe", "--json"][..],
+        &["cpu", "governor", "performance", "--json"][..],
+        &["cpu", "epp", "power", "--json"][..],
+        &["cpu", "frequency", "800", "2500", "--json"][..],
+        &["keyboard", "activate", "missing-kb", "--json"][..],
+    ] {
+        let out = run_cli_on_bus(&daemon.address, &svc, args);
+        assert_eq!(out.status.code(), Some(1), "args={args:?}");
+        let val: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "write error {args:?} must emit valid JSON: {e}; stdout={}",
+                String::from_utf8_lossy(&out.stdout)
+            )
+        });
+        assert_eq!(val["ok"], json!(false), "args={args:?}");
+        assert!(
+            val["error"].as_str().is_some_and(|s| !s.is_empty()),
+            "args={args:?}, val={val}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn broken_json_in_fan_get_set_and_profile_get_reports_parse_error() {
+    let daemon = PrivateDbusDaemon::spawn();
+    let backend = Arc::new(FullWriteMockBackend {
+        broken_json: true,
+        ..Default::default()
+    });
+    let svc = unique_service_name("broken_json_lookup");
+    let _conn = connect_on_bus(&daemon.address, &svc).await;
+    register_uccd_service(&_conn, backend, Arc::new(AllowAllAuthorizer))
+        .await
+        .unwrap();
+
+    // fan get missing -> falls back to custom fan profiles -> must report invalid JSON, not "not found"
+    let fan_get = run_cli_on_bus(&daemon.address, &svc, &["fan", "get", "missing"]);
+    assert!(!fan_get.status.success());
+    let fg_err = String::from_utf8_lossy(&fan_get.stderr);
+    assert!(
+        fg_err.contains("Invalid custom fan profiles JSON"),
+        "expected invalid JSON error for fan get, got: {fg_err}"
+    );
+
+    // fan set missing --json -> must report invalid JSON in both stderr and stdout JSON
+    let fan_set = run_cli_on_bus(&daemon.address, &svc, &["fan", "set", "missing", "--json"]);
+    assert!(!fan_set.status.success());
+    let fs_val: Value = serde_json::from_slice(&fan_set.stdout)
+        .expect("fan set --json must emit valid JSON error on broken daemon JSON");
+    assert_eq!(fs_val["ok"], json!(false));
+    assert!(fs_val["error"]
+        .as_str()
+        .is_some_and(|s| s.contains("Invalid custom fan profiles JSON")));
+
+    // profile get missing -> default profiles JSON is broken -> must report invalid JSON, not "not found"
+    let prof_get = run_cli_on_bus(&daemon.address, &svc, &["profile", "get", "missing"]);
+    assert!(!prof_get.status.success());
+    let pg_err = String::from_utf8_lossy(&prof_get.stderr);
+    assert!(
+        pg_err.contains("Invalid default profiles JSON"),
+        "expected invalid JSON error for profile get, got: {pg_err}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_only_preview_blocks_cpu_mutations() {
+    let daemon = PrivateDbusDaemon::spawn();
+    let backend = Arc::new(FullWriteMockBackend::with_default_hotkeys());
+    let svc = unique_service_name("readonly_cpu");
+    let _conn = connect_on_bus(&daemon.address, &svc).await;
+    register_uccd_service(&_conn, backend, Arc::new(AllowAllAuthorizer))
+        .await
+        .unwrap();
+
+    for args in [
+        &["cpu", "governor", "performance", "--json"][..],
+        &["cpu", "epp", "power", "--json"][..],
+        &["cpu", "frequency", "800", "2500", "--json"][..],
+    ] {
+        let out = cli_command_on_bus(&daemon.address, &svc)
+            .args(args)
+            .env("UCC_READ_ONLY_PREVIEW", "1")
+            .output()
+            .expect("run cpu mutation under read-only preview");
+        assert!(!out.status.success(), "args={args:?}");
+        let val: Value = serde_json::from_slice(&out.stdout)
+            .expect("cpu mutation under read-only preview must emit valid JSON");
+        assert_eq!(val["ok"], json!(false));
+        assert!(
+            val["error"]
+                .as_str()
+                .is_some_and(|s| s.contains("UCC_READ_ONLY_PREVIEW")),
+            "expected read-only error for {args:?}, got: {val}"
+        );
+    }
 }

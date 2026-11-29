@@ -146,16 +146,34 @@ void HardwareTab::initializeFromMonitor()
 void HardwareTab::refreshCapabilities()
 {
   const auto gen = ++m_capsGeneration;
-  readUccdBatch( this, { QStringLiteral( "WebcamSWAvailable" ), QStringLiteral( "GetFnLockSupported" ) },
+  readUccdBatch( this,
+    { QStringLiteral( "WebcamSWAvailable" ),
+      QStringLiteral( "GetFnLockSupported" ),
+      QStringLiteral( "GetDisplayBrightness" ) },
     [this, gen]( const QVariantMap &caps ) {
       if ( gen != m_capsGeneration )
         return;
       m_webcamSWAvailable = caps.value( QStringLiteral( "WebcamSWAvailable" ), false ).toBool();
       m_fnLockSupported = caps.value( QStringLiteral( "GetFnLockSupported" ), false ).toBool();
+      bool brightnessOk = false;
+      const int rawBrightness = caps.value( QStringLiteral( "GetDisplayBrightness" ), -1 ).toInt( &brightnessOk );
+      const int brightness = brightnessOk ? rawBrightness : -1;
       if ( m_webcamCheckBox )
         m_webcamCheckBox->setEnabled( m_webcamSWAvailable && !readOnlyPreview );
       if ( m_fnLockCheckBox )
         m_fnLockCheckBox->setEnabled( m_fnLockSupported && !readOnlyPreview );
+      if ( m_displayBrightnessSlider )
+      {
+        m_displayBrightnessSlider->setEnabled( brightness >= 0 && !readOnlyPreview );
+        if ( brightness >= 0 && !m_displayBrightnessSlider->isSliderDown() && !m_pendingBrightnessTarget.has_value() )
+        {
+          m_updatingFromMonitor = true;
+          m_displayBrightnessSlider->setValue( brightness );
+          if ( m_displayBrightnessValueLabel )
+            m_displayBrightnessValueLabel->setText( QString::number( brightness ) + "%" );
+          m_updatingFromMonitor = false;
+        }
+      }
     } );
 }
 

@@ -26,7 +26,7 @@ GuiInstance::~GuiInstance() {
   }
 }
 
-GuiInstance::Result GuiInstance::startOrActivate() {
+GuiInstance::Result GuiInstance::startOrActivate(bool startMinimized) {
   if (m_primary) return Result::Primary;
   const auto token=takeActivationToken();
   auto bus = QDBusConnection::sessionBus();
@@ -44,19 +44,28 @@ GuiInstance::Result GuiInstance::startOrActivate() {
     // constructing MainWindow or any hardware client.
     if (bus.registerService(service)) {
       m_primary = true;
-      m_activationToken=token;m_activationPending=!token.isEmpty();
+      if (!startMinimized && !token.isEmpty()) {
+        m_activationToken = token;
+        m_activationPending = true;
+      } else {
+        m_activationToken.clear();
+        m_activationPending = false;
+      }
       return Result::Primary;
     }
     bus.unregisterObject(path);
     auto request = QDBusMessage::createMethodCall(service, path, interfaceName, token.isEmpty() ? "Activate" : "ActivateWithToken");
+    request.setAutoStartService(false);
     if(!token.isEmpty()) request.setArguments({token});
     auto reply = bus.call(request, QDBus::Block, 3000);
     if(reply.type()==QDBusMessage::ErrorMessage && reply.errorName()=="org.freedesktop.DBus.Error.UnknownMethod" && !token.isEmpty()) {
       request=QDBusMessage::createMethodCall(service,path,interfaceName,"Activate");
+      request.setAutoStartService(false);
       reply=bus.call(request,QDBus::Block,3000);
     }
     if (reply.type() == QDBusMessage::ErrorMessage) {
-      if (reply.errorName() == QLatin1String("org.freedesktop.DBus.Error.NameHasNoOwner") &&
+      if ((reply.errorName() == QLatin1String("org.freedesktop.DBus.Error.NameHasNoOwner") ||
+           reply.errorName() == QLatin1String("org.freedesktop.DBus.Error.ServiceUnknown")) &&
           attempt == 0) {
         continue;
       }

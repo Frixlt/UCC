@@ -256,14 +256,18 @@ void SystemMonitor::applyMonitoringSnapshot( const QVariantMap &snapshot,
   if (snapshot.contains("GetDGpuInfoValuesJSON")) {
     const auto gpu = json("GetDGpuInfoValuesJSON");
     constexpr int kClockOffsetUnavailable = std::numeric_limits<int>::min();
+    const auto parseClockOffset = [&](const char *key) -> int {
+      const int val = optionalJsonInt(gpu, key, kClockOffsetUnavailable);
+      return val == -999 ? kClockOffsetUnavailable : val;
+    };
     setText(m_gpuTemp, formatted(numeric(gpu,"temp"),"°C"), &SystemMonitor::gpuTempChanged);
     setText(m_gpuFrequency, formatted(fallback(numeric(gpu,"coreFrequency"),numeric(gpu,"coreFreq"))," MHz"), &SystemMonitor::gpuFrequencyChanged);
     setText(m_gpuPower, formatted(numeric(gpu,"powerDraw")," W",1), &SystemMonitor::gpuPowerChanged);
     setInt(m_dGpuComputeUtil, optionalJsonInt(gpu, "computeUtilPct", -1), &SystemMonitor::dGpuComputeUtilChanged);
     setInt(m_dGpuMemoryUtil, optionalJsonInt(gpu, "memoryUtilPct", -1), &SystemMonitor::dGpuMemoryUtilChanged);
     setInt(m_dGpuPstate, optionalJsonInt(gpu, "currentPstate", -1), &SystemMonitor::dGpuPstateChanged);
-    setInt(m_dGpuGrClockOffset, optionalJsonInt(gpu, "grClockOffsetMHz", kClockOffsetUnavailable), &SystemMonitor::dGpuGrClockOffsetChanged);
-    setInt(m_dGpuMemClockOffset, optionalJsonInt(gpu, "memClockOffsetMHz", kClockOffsetUnavailable), &SystemMonitor::dGpuMemClockOffsetChanged);
+    setInt(m_dGpuGrClockOffset, parseClockOffset("grClockOffsetMHz"), &SystemMonitor::dGpuGrClockOffsetChanged);
+    setInt(m_dGpuMemClockOffset, parseClockOffset("memClockOffsetMHz"), &SystemMonitor::dGpuMemClockOffsetChanged);
 
     // Live EC dGPU cTGP / Dynamic Boost (optional fields in GetDGpuInfoValuesJSON)
     const int newCtgpW = optionalPositiveInt(gpu, "ctgpW");

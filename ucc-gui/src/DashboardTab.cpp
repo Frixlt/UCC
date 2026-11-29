@@ -23,6 +23,7 @@
 #include "HardwareTab.hpp"
 #include <QScrollArea>
 #include <QTabWidget>
+#include <limits>
 #include <tuple>
 #include "SystemMonitor.hpp"
 #include "ProfileManager.hpp"
@@ -275,7 +276,7 @@ void DashboardTab::setupUI()
   gpuDetailsVBox->addWidget(m_gpuPowerLimitsContainer);
   m_dGpuExtraRow->hide();dLayout->addStretch(1);dLayout->addWidget(m_dGpuExtraHSep);dLayout->addWidget(m_dGpuExtraRow);gpuLayout->addWidget(m_dGpuGaugeContainer,1);
   m_iGpuGaugeContainer=new QWidget;auto *iLayout=new QVBoxLayout(m_iGpuGaugeContainer);iLayout->setContentsMargins(0,0,0,0);iLayout->setSpacing(0);iLayout->setAlignment(Qt::AlignTop);
-  addMetrics(iLayout,m_iGpuTempLabel,m_iGpuFanSpeedLabel,m_iGpuFrequencyLabel,m_iGpuPowerLabel);m_iGpuGaugeContainer->hide();gpuLayout->addWidget(m_iGpuGaugeContainer);metrics->addWidget(gpu,1);
+  addMetrics(iLayout,m_iGpuTempLabel,m_iGpuFanSpeedLabel,m_iGpuFrequencyLabel,m_iGpuPowerLabel);iLayout->addStretch(1);m_iGpuGaugeContainer->hide();gpuLayout->addWidget(m_iGpuGaugeContainer,1);metrics->addWidget(gpu,1);
   layout->addLayout(metrics);
   m_waterCoolerHeader=title("Water cooler");m_waterCoolerHeader->setVisible(m_waterCoolerSupported);
   m_waterCoolerStatusLabel=new QLabel("Disconnected");
@@ -312,7 +313,7 @@ void DashboardTab::setupUI()
     auto onDone=[this,speed,gen](bool applied,const QString &){
       if(gen!=m_wcFanWriteGen) return;
       m_wcFanWriteBusy=false;
-      m_waterCoolerFanSelector->setEnabled(!readOnlyPreview);
+      m_waterCoolerFanSelector->setEnabled(!readOnlyPreview && m_waterCoolerConnected && m_waterCoolerEnableCheckBox && m_waterCoolerEnableCheckBox->isChecked());
       if(applied) {
         m_waterCoolerAutoControl=speed<0;
         emit waterCoolerManualChanged(speed<0, speed<0 ? "Water cooler automatic control enabled" : QString("Water cooler fan set to %1%").arg(speed));
@@ -336,7 +337,7 @@ void DashboardTab::setupUI()
     m_profileManager->getClient()->setWaterCoolerPumpVoltageAsync(voltage,this,[this,label,gen](bool applied,const QString &){
       if(gen!=m_wcPumpWriteGen) return;
       m_wcPumpWriteBusy=false;
-      m_waterCoolerPumpSelector->setEnabled(!readOnlyPreview);
+      m_waterCoolerPumpSelector->setEnabled(!readOnlyPreview && m_waterCoolerConnected && m_waterCoolerEnableCheckBox && m_waterCoolerEnableCheckBox->isChecked());
       if(applied) {
         m_waterCoolerAutoControl=false;
         emit waterCoolerManualChanged(false,"Water cooler pump set to "+label);
@@ -429,10 +430,11 @@ void DashboardTab::updateWaterCoolerStatus()
   m_waterCoolerReadPending = true;
   readUccdBatch(this, {"GetWaterCoolerAvailable", "GetWaterCoolerConnected", "IsWaterCoolerAutoControlEnabled", "GetWaterCoolerFanSpeed", "GetWaterCoolerPumpLevel"}, [this](const QVariantMap &values) {
     m_waterCoolerReadPending = false;
-    if (!isVisible() || window()->isMinimized() ||
+    if (!isVisible() || window()->isMinimized() || !m_waterCoolerSupported ||
         !values.contains("GetWaterCoolerAvailable") || !values.contains("GetWaterCoolerConnected")) return;
     const bool scanning = values.value("GetWaterCoolerAvailable").toBool();
     const bool connected = values.value("GetWaterCoolerConnected").toBool();
+    m_waterCoolerConnected = connected;
     // Only user activation dispatches commands; polling only reflects current state.
     m_waterCoolerAutoControl=values.value("IsWaterCoolerAutoControlEnabled",true).toBool();
     const bool manualAllowed=connected && m_waterCoolerEnableCheckBox->isChecked();
@@ -448,7 +450,7 @@ void DashboardTab::updateWaterCoolerStatus()
       const int index=m_waterCoolerFanSelector->findData(m_waterCoolerAutoControl ? -1 : speed);
       m_waterCoolerFanSelector->setCurrentIndex(index);
       if(index<0) m_waterCoolerFanSelector->setEditText(speed>=0 ? QString::number(speed)+"%" : QStringLiteral("—"));
-      if(m_waterCoolerAutoControl) m_waterCoolerFanSelector->setToolTip("Auto · current fan speed: "+QString::number(speed)+"%");
+      if(m_waterCoolerAutoControl) m_waterCoolerFanSelector->setToolTip(speed>=0 ? "Auto · current fan speed: "+QString::number(speed)+"%" : QStringLiteral("Auto · current fan speed: —"));
     }
     if(!m_wcPumpWriteBusy && !m_previewPumpEdited && values.contains("GetWaterCoolerPumpLevel")) {
       const int index=m_waterCoolerPumpSelector->findData(values.value("GetWaterCoolerPumpLevel").toInt());
@@ -836,8 +838,8 @@ void DashboardTab::updateDGpuExtraRowVisibility()
     m_systemMonitor->dGpuComputeUtil() >= 0 ||
     m_systemMonitor->dGpuMemoryUtil() >= 0 ||
     m_systemMonitor->dGpuPstate() >= 0 ||
-    m_systemMonitor->dGpuGrClockOffset() > -999 ||
-    m_systemMonitor->dGpuMemClockOffset() > -999;
+    m_systemMonitor->dGpuGrClockOffset() != std::numeric_limits<int>::min() ||
+    m_systemMonitor->dGpuMemClockOffset() != std::numeric_limits<int>::min();
   const bool hasPowerLimits =
     m_systemMonitor->dGpuCtgpW() > 0 ||
     m_systemMonitor->dGpuDynamicBoostW() >= 0;
@@ -883,14 +885,15 @@ void DashboardTab::onDGpuClockOffsetsChanged()
 {
   int gr  = m_systemMonitor->dGpuGrClockOffset();
   int mem = m_systemMonitor->dGpuMemClockOffset();
-  if ( gr > -999 || mem > -999 )
+  constexpr int kClockOffsetUnavailable = std::numeric_limits<int>::min();
+  if ( gr != kClockOffsetUnavailable || mem != kClockOffsetUnavailable )
   {
     auto fmt = []( int v ) -> QString {
       return ( v >= 0 ? QStringLiteral( "+" ) : QString() ) + QString::number( v );
     };
     m_gpuClockOffsetLabel->setText(
-      ( gr  > -999 ? fmt( gr )  : "--" ) + " / " +
-      ( mem > -999 ? fmt( mem ) : "--" ) );
+      ( gr  != kClockOffsetUnavailable ? fmt( gr )  : "--" ) + " / " +
+      ( mem != kClockOffsetUnavailable ? fmt( mem ) : "--" ) );
   }
   else
     m_gpuClockOffsetLabel->setText( "--" );

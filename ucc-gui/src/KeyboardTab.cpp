@@ -272,6 +272,9 @@ void MainWindow::updateKeyboardAppearanceLabels()
     for (const auto &state : states) uniform &= colorOf(state) == color;
     m_keyboardColorLabel->setText(uniform ? "Color: " + color.name().toUpper() : "Color: Mixed");
   }
+  else if (m_keyboardColorLabel && m_singleZoneKeyboardColor.isValid()) {
+    m_keyboardColorLabel->setText("Color: " + m_singleZoneKeyboardColor.name().toUpper());
+  }
 }
 
 void MainWindow::onKeyboardBrightnessChanged( int value )
@@ -340,14 +343,14 @@ void MainWindow::onKeyboardBrightnessChanged( int value )
               {
                 const QJsonObject first = statesDoc.array().first().toObject();
                 const int hwBrightness = first["brightness"].toInt( -1 );
+                if ( first.contains( "red" ) && first.contains( "green" ) && first.contains( "blue" ) )
+                  m_singleZoneKeyboardColor = QColor( first["red"].toInt(), first["green"].toInt(), first["blue"].toInt() );
                 if ( hwBrightness >= 0 && m_keyboardBrightnessSlider )
                 {
                   const QSignalBlocker sliderBlocker( m_keyboardBrightnessSlider );
                   m_keyboardBrightnessSlider->setValue( hwBrightness );
-                  updateKeyboardAppearanceLabels();
                 }
-                if ( first.contains( "red" ) && first.contains( "green" ) && first.contains( "blue" ) )
-                  m_singleZoneKeyboardColor = QColor( first["red"].toInt(), first["green"].toInt(), first["blue"].toInt() );
+                updateKeyboardAppearanceLabels();
               }
             } );
         }
@@ -375,6 +378,7 @@ void MainWindow::onKeyboardColorClicked()
       // Fallback for single zone keyboards
       const QColor previousColor = m_singleZoneKeyboardColor;
       m_singleZoneKeyboardColor = color;
+      updateKeyboardAppearanceLabels();
       int brightness = m_keyboardBrightnessSlider->value();
 
       QJsonArray statesArray;
@@ -394,6 +398,7 @@ void MainWindow::onKeyboardColorClicked()
           if ( !ok && !m_closing )
           {
             m_singleZoneKeyboardColor = previousColor;
+            updateKeyboardAppearanceLabels();
             statusBar()->showMessage(
               err.isEmpty() ? QStringLiteral( "Failed to set keyboard backlight" )
                             : QStringLiteral( "Failed to set keyboard backlight: %1" ).arg( err ),
@@ -524,6 +529,28 @@ void MainWindow::onKeyboardProfileChanged(const QString& profileId)
                           : QStringLiteral( "Failed to apply keyboard profile: %1" ).arg( err ),
             4000 );
           refreshKeyboardLightingState();
+          if ( !m_keyboardVisualizer )
+          {
+            readUccdAsync( this, QStringLiteral( "GetKeyboardBacklightStatesJSON" ), {},
+              [this]( std::optional< QVariant > val ) {
+                if ( m_closing || !val )
+                  return;
+                const QJsonDocument statesDoc = QJsonDocument::fromJson( val->toString().toUtf8() );
+                if ( statesDoc.isArray() && !statesDoc.array().isEmpty() )
+                {
+                  const QJsonObject first = statesDoc.array().first().toObject();
+                  if ( first.contains( "red" ) && first.contains( "green" ) && first.contains( "blue" ) )
+                    m_singleZoneKeyboardColor = QColor( first["red"].toInt(), first["green"].toInt(), first["blue"].toInt() );
+                  const int hwBrightness = first["brightness"].toInt( -1 );
+                  if ( hwBrightness >= 0 && m_keyboardBrightnessSlider )
+                  {
+                    const QSignalBlocker sliderBlocker( m_keyboardBrightnessSlider );
+                    m_keyboardBrightnessSlider->setValue( hwBrightness );
+                  }
+                  updateKeyboardAppearanceLabels();
+                }
+              } );
+          }
         }
       } );
   }
@@ -538,7 +565,6 @@ void MainWindow::onKeyboardProfileChanged(const QString& profileId)
       m_keyboardBrightnessSlider->blockSignals( true );
       m_keyboardBrightnessSlider->setValue( brightness );
       m_keyboardBrightnessSlider->blockSignals( false );
-      updateKeyboardAppearanceLabels();
     }
     if ( m_keyboardVisualizer )
     {
@@ -547,6 +573,7 @@ void MainWindow::onKeyboardProfileChanged(const QString& profileId)
       m_keyboardVisualizer->blockSignals( false );
     }
   }
+  updateKeyboardAppearanceLabels();
 
   // Update button states
   updateKeyboardProfileButtonStates();
@@ -719,6 +746,28 @@ void MainWindow::onSaveKeyboardProfileClicked()
                     : QStringLiteral( "Keyboard profile '%1' saved, but failed to apply: %2" ).arg( currentName, applyErr ),
                   4000 );
                 refreshKeyboardLightingState();
+                if ( !m_keyboardVisualizer )
+                {
+                  readUccdAsync( this, QStringLiteral( "GetKeyboardBacklightStatesJSON" ), {},
+                    [this]( std::optional< QVariant > val ) {
+                      if ( m_closing || !val )
+                        return;
+                      const QJsonDocument statesDoc = QJsonDocument::fromJson( val->toString().toUtf8() );
+                      if ( statesDoc.isArray() && !statesDoc.array().isEmpty() )
+                      {
+                        const QJsonObject first = statesDoc.array().first().toObject();
+                        if ( first.contains( "red" ) && first.contains( "green" ) && first.contains( "blue" ) )
+                          m_singleZoneKeyboardColor = QColor( first["red"].toInt(), first["green"].toInt(), first["blue"].toInt() );
+                        const int hwBrightness = first["brightness"].toInt( -1 );
+                        if ( hwBrightness >= 0 && m_keyboardBrightnessSlider )
+                        {
+                          const QSignalBlocker sliderBlocker( m_keyboardBrightnessSlider );
+                          m_keyboardBrightnessSlider->setValue( hwBrightness );
+                        }
+                        updateKeyboardAppearanceLabels();
+                      }
+                    } );
+                }
               }
             } );
         }

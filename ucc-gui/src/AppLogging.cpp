@@ -10,8 +10,12 @@
 #include <QSettings>
 #include <QStandardPaths>
 #include <QtGlobal>
+#include <cerrno>
 #include <cstdio>
+#include <cstring>
+#include <fcntl.h>
 #include <mutex>
+#include <unistd.h>
 
 namespace ucc::AppLogging {
 namespace {
@@ -36,11 +40,19 @@ bool openFile() {
   auto &s=state();s.file.close();
   const QString dirPath = directory();
   if(!QDir().mkpath(dirPath)) {s.error="Cannot create the logs directory: "+dirPath;return false;}
-  QFile::setPermissions(dirPath, QFileDevice::ReadOwner|QFileDevice::WriteOwner|QFileDevice::ExeOwner);
+  if(!QFile::setPermissions(dirPath, QFileDevice::ReadOwner|QFileDevice::WriteOwner|QFileDevice::ExeOwner)) {
+    s.error="Cannot set permissions on the logs directory: "+dirPath;return false;
+  }
   s.path=dirPath+"/ucc-gui-"+QDateTime::currentDateTime().toString("yyyyMMdd-HHmmss-zzz")+"-"+QString::number(QCoreApplication::applicationPid())+"-"+QString::number(++s.sequence)+".log";
+  const QByteArray encodedPath = QFile::encodeName(s.path);
+  const int fd = ::open(encodedPath.constData(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+  if(fd < 0) {s.error=QString::fromLocal8Bit(std::strerror(errno));return false;}
   s.file.setFileName(s.path);
-  if(!s.file.open(QIODevice::WriteOnly|QIODevice::NewOnly)) {s.error=s.file.errorString();return false;}
-  s.file.setPermissions(QFileDevice::ReadOwner|QFileDevice::WriteOwner);
+  if(!s.file.open(fd, QIODevice::WriteOnly, QFileDevice::AutoCloseHandle)) {
+    s.error=s.file.errorString();
+    ::close(fd);
+    return false;
+  }
   const auto header=(timestamp()+" INFO UCC "+QString::fromUtf8(UCC_VERSION_FULL)+"; commit="+QString::fromUtf8(UCC_RELEASE)+"; Qt="+QString::fromLatin1(qVersion())+"; PID="+QString::number(QCoreApplication::applicationPid())+"\n"+timestamp()+" INFO File logging enabled: DEBUG, INFO, WARNING, CRITICAL, FATAL\n").toUtf8();
   if(s.file.write(header)!=header.size() || !s.file.flush()) {s.error=s.file.errorString();s.file.close();return false;}
   s.error.clear();pruneFiles();return true;
@@ -91,9 +103,10 @@ QString directory() {
   QString base = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
   if (base.isEmpty()) {
     const QString home = QDir::homePath();
-    base = !home.isEmpty()
-      ? home + QStringLiteral("/.local/share/UniwillControlCenter/ucc-gui")
-      : QDir::tempPath() + QStringLiteral("/ucc-gui");
+    if (!home.isEmpty())
+      return home + QStringLiteral("/.local/share/UniwillControlCenter/ucc-gui/logs");
+    return QDir::tempPath() + QLatin1Char('/') +
+           QStringLiteral("ucc-gui-%1/logs").arg(static_cast<qulonglong>(::getuid()));
   }
   return base + QStringLiteral("/logs");
 }

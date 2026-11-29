@@ -147,10 +147,11 @@ private:
         });
       }
     };
+    const auto gen=++m_generation;
     auto chain=std::make_shared<ApplyChain>();
     chain->self=this;
     chain->ops=std::move(ops);
-    chain->generation=m_generation;
+    chain->generation=gen;
     m_apply->setEnabled(false);
     m_status->setText("Saving charging settings…");
     chain->runNext();

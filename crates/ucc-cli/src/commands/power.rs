@@ -1,7 +1,7 @@
 //! Power command implementation.
 
 use crate::cli::PowerAction;
-use crate::client::{with_rpc_timeout, with_write_rpc_timeout, CliClient};
+use crate::client::{finish_write_rpc, with_rpc_timeout, with_write_rpc_timeout, CliClient};
 use crate::format::*;
 use crate::outln;
 
@@ -29,10 +29,10 @@ pub async fn run_power(
         }
         PowerAction::Mode { mode } => {
             client.ensure_writable(json_mode)?;
-            let res = crate::client::unwrap_write_rpc(
+            finish_write_rpc(
                 with_write_rpc_timeout(client.proxy().set_manual_power_mode(mode.as_str())).await,
-            );
-            ok_json(res, json_mode)
+                json_mode,
+            )
         }
     }
 }

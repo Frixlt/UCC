@@ -86,29 +86,32 @@ pub async fn run_charging(
         }
         ChargingAction::SetProfile { profile } => {
             client.ensure_writable(json_mode)?;
-            let res = crate::client::unwrap_write_rpc(
+            crate::client::finish_write_rpc(
                 crate::client::with_write_rpc_timeout(client.proxy().set_charging_profile(profile))
                     .await,
-            );
-            ok_json(res, json_mode)
+                json_mode,
+            )
         }
         ChargingAction::SetPriority { priority } => {
             client.ensure_writable(json_mode)?;
-            let res = crate::client::unwrap_write_rpc(
+            crate::client::finish_write_rpc(
                 crate::client::with_write_rpc_timeout(
                     client.proxy().set_charging_priority(priority),
                 )
                 .await,
-            );
-            ok_json(res, json_mode)
+                json_mode,
+            )
         }
         ChargingAction::SetThresholds { start, end } => {
             client.ensure_writable(json_mode)?;
             if *start < 0 || *end < 1 || *start > 100 || *end > 100 || *start >= *end {
-                eprintln!(
-                    "Error: start threshold ({start}) must be >= 0 and strictly less than end threshold ({end} <= 100)"
-                );
-                return Err(1);
+                return Err(err_json(
+                    &format!(
+                        "start threshold ({start}) must be >= 0 and strictly less than end threshold ({end} <= 100)"
+                    ),
+                    json_mode,
+                    1,
+                ));
             }
             let prev_start =
                 crate::client::with_rpc_timeout(client.proxy().get_charge_start_threshold())
@@ -129,8 +132,7 @@ pub async fn run_charging(
                     .await,
                 );
                 if !e {
-                    eprintln!("Error: failed to set charge end threshold");
-                    return Err(1);
+                    return Err(err_json("failed to set charge end threshold", json_mode, 1));
                 }
                 let s = crate::client::unwrap_write_rpc(
                     crate::client::with_write_rpc_timeout(
@@ -139,9 +141,6 @@ pub async fn run_charging(
                     .await,
                 );
                 if !s {
-                    eprintln!(
-                        "Error: failed to set charge start threshold, rolling back end threshold"
-                    );
                     if let Some(prev) = prev_end {
                         match crate::client::with_write_rpc_timeout(
                             client.proxy().set_charge_end_threshold(prev),
@@ -157,7 +156,11 @@ pub async fn run_charging(
                             ),
                         }
                     }
-                    return Err(1);
+                    return Err(err_json(
+                        "failed to set charge start threshold, rolling back end threshold",
+                        json_mode,
+                        1,
+                    ));
                 }
             } else {
                 let s = crate::client::unwrap_write_rpc(
@@ -167,8 +170,11 @@ pub async fn run_charging(
                     .await,
                 );
                 if !s {
-                    eprintln!("Error: failed to set charge start threshold");
-                    return Err(1);
+                    return Err(err_json(
+                        "failed to set charge start threshold",
+                        json_mode,
+                        1,
+                    ));
                 }
                 let e = crate::client::unwrap_write_rpc(
                     crate::client::with_write_rpc_timeout(
@@ -177,9 +183,6 @@ pub async fn run_charging(
                     .await,
                 );
                 if !e {
-                    eprintln!(
-                        "Error: failed to set charge end threshold, rolling back start threshold"
-                    );
                     if let Some(prev) = prev_start {
                         match crate::client::with_write_rpc_timeout(
                             client.proxy().set_charge_start_threshold(prev),
@@ -195,7 +198,11 @@ pub async fn run_charging(
                             ),
                         }
                     }
-                    return Err(1);
+                    return Err(err_json(
+                        "failed to set charge end threshold, rolling back start threshold",
+                        json_mode,
+                        1,
+                    ));
                 }
             }
             ok_json(true, json_mode)
