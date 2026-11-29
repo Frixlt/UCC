@@ -194,45 +194,45 @@
 
 ---
 
-## 4. Обнаруженные расхождения и дефекты в локальном репозитории `UCC-rust-migration`
+## 4. Статус аудита и оставшиеся расхождения в локальном репозитории `UCC-rust-migration`
 
 ### 4.1 `crates/ucc-hardware/src/uwcc/mod.rs`
 
-| # | Строки | Текущая реализация | Эталонная спецификация | Критичность и последствия |
-|---|---|---|---|---|
-| 1 | `L221–222`, `L1286–1300` | `FN_LOCK = 0x07A4`, `FN_LOCK_BIT = 1 << 3` | **`0x074E BIT(4)`** (`EC_ADDR_BIOS_OEM`, `FN_LOCK_STATUS`) по [uniwill-acpi.c](https://raw.githubusercontent.com/torvalds/linux/master/drivers/platform/x86/uniwill/uniwill-acpi.c) и [regs.py](https://github.com/aspidovss/open-uniwill-cc/blob/main/uwccd/regs.py) | **Критическая:** чтение/запись Fn Lock обращается к BIOS-байту `0x07A4` вместо рабочего регистра `0x074E`; функция Fn Lock не работает. |
-| 2 | `L227`, `L1320–1329` | `USB_SLEEP_CHARGING = 0x0762`, запись целого байта `0`/`1` | **`0x0767 BIT(4)`** (`TRIGGER_USB_CHARGING`) через RMW по [uniwill-acpi.c](https://raw.githubusercontent.com/torvalds/linux/master/drivers/platform/x86/uniwill/uniwill-acpi.c) и [regs.py](https://github.com/aspidovss/open-uniwill-cc/blob/main/uwccd/regs.py) | **Критическая:** адрес `0x0762` отсутствует во всех эталонных источниках; USB Sleep Charging не управляется и пишет в недокументированный адрес. |
-| 3 | `L229–230`, `L1331–1362` | `read_charge_thresholds` / `set_charge_thresholds` используют только `0x07B9`; `start` синтезируется как `end - 5` и игнорируется при записи; `end == 0` возвращает `Err`; при записи сохраняется `BIT(7)` (`prev & !0x7F`) | Нижний порог — **`0x07D0`** ([Registers.ru.md](https://github.com/aspidovss/open-uniwill-cc/blob/main/docs/EC/Registers.ru.md)); `0x07B9 & 0x7F == 0` означает **100 %** ([uniwill-acpi.c](https://raw.githubusercontent.com/torvalds/linux/master/drivers/platform/x86/uniwill/uniwill-acpi.c)); **`BIT(7)` (`CHARGE_CTRL_REACHED`) нельзя записывать обратно** ([Registers.ru.md](https://github.com/aspidovss/open-uniwill-cc/blob/main/docs/EC/Registers.ru.md)) | **Высокая:** на платах с заводским `0x07B9 = 0x00` чтение падает с ошибкой; при активном флаге `BIT(7)` хост ошибочно переписывает его обратно; `0x07D0` не поддерживается. |
-| 4 | `L510`, `L1169–1179` | Одновременно заявлены и `charging_thresholds = true`, и `charging_profiles_available()` на `0x1A` | `0x07B9` и `0x07A6` **взаимоисключающие** ([uniwill-acpi.c](https://raw.githubusercontent.com/torvalds/linux/master/drivers/platform/x86/uniwill/uniwill-acpi.c)); на `0x1A` (`X6AR55xY`) пороги требуют **Charge Hold `0x07F4..0x07F6`** ([architecture.md](https://github.com/Liddo-kun/MechControl-RE/blob/main/docs/architecture.md)) | **Высокая:** UI предлагает неработающие процентные пороги `0x07B9` на `X6AR55xY`. |
-| 5 | `L237–241`, `L1188–1221` | `BATTERY_CHARGE_MODE_MASK = 0x38`, жёсткие значения `0x08`/`0x18`/`0x28` | Маска **`0x30` (`GENMASK(5, 4)`)**, значения `0x00`/`0x10`/`0x20` ([uniwill-acpi.c](https://raw.githubusercontent.com/torvalds/linux/master/drivers/platform/x86/uniwill/uniwill-acpi.c)); `BIT(3)` — LED тачпада / платформенный бит ([ec_session.cpp](https://github.com/Liddo-kun/MechControl-RE/blob/main/src/ec_session.cpp)) | **Средняя/Высокая:** на платах с `0x07A6 BIT(3) == 0` чтение режима вернёт `Unavailable`, а запись принудительно выставит `BIT(3) = 1`. |
-| 6 | `L215`, `L217` | `TCC_OFFSET_C = 0x0743`; `DYNAMIC_BOOST_WATTS = 0x0745` | TCC Offset — **`0x0786`** (`BIT(7)` вкл + `BITS(6:0)` смещение, чтение `0x0463`); Dynamic Boost max TGP — **`0x0746`** (`0x0745` — `TPP_OFFSET`, обычно `255` или `0`) ([uniwill-acpi.c](https://raw.githubusercontent.com/torvalds/linux/master/drivers/platform/x86/uniwill/uniwill-acpi.c), [Registers.ru.md](https://github.com/aspidovss/open-uniwill-cc/blob/main/docs/EC/Registers.ru.md)) | **Высокая:** `set_dynamic_boost` пишет ватты Dynamic Boost в регистр `TPP_OFFSET` (`0x0745`) вместо `DB_OFFSET` (`0x0746`); константа `TCC_OFFSET_C` указывает на `CTGP_DB_CTRL`. |
-| 7 | Весь файл | Отсутствуют AC Auto Boot (`0x0726 BIT(3)`), Touchpad toggle (`0x07A6 BIT(6)`), Type-C priority (`0x07CC BIT(7)`), Charge Hold (`0x07F4..0x07F6`) и EC-телеметрия АКБ/БП (`0x0402..0x04AB`, `0x0448/0x0449`, `0x0490`, `0x060C/0x060D`, `0x0700/0x0701`) | Документировано в разделах 1 и 2 выше | **Функциональный пробел** |
+| # | Статус | Строки | Актуальное состояние |
+|---|---|---|---|
+| 1 | **Исправлено** | `L251–252`, `L1693–1705` | `FN_LOCK` переведён на `0x074E BIT(4)` (RMW, с ядерной маской `0x10` в `validation.rs:141`). |
+| 2 | **Исправлено** *(с оговоркой)* | `L258–259`, `L1725–1747` | `USB_SLEEP_CHARGING` переведён на `0x0767 BIT(4)` (RMW). **Остаётся:** нет проверки флага наличия `0x0766 BIT(1)`. |
+| 3 | **Исправлено** | `L262–265`, `L1749–1802` | Реализованы `0x07D0` (`CHARGE_LIMIT_DOWN`), санитизация `0 -> 100` и запись `end & 0x7F` без возврата `BIT(7)` (`CHARGE_CTRL_REACHED`), дополнительно принудительно очищаемого в ядре (`validation.rs:157`). |
+| 4 | **Остаётся (P1)** | `L570`, `L1562–1572` | `UwccBackend` всё ещё одновременно выставляет `charging_thresholds = has_ec` и возвращает профили `0x07A6` в `charging_profiles_available()` — `ChassisProfile::uses_charge_modes` (`detection.rs:511`) не подключён к `UwccBackend`. |
+| 5 | **Исправлено** | `L275–279`, `L1574–1614` | `BATTERY_CHARGE_MODE_MASK` исправлена на `0x30` (`0x00`/`0x10`/`0x20`), сохраняя `BIT(3)` и `BIT(6)`. |
+| 6 | **Исправлено** | `L226`, `L241–243`, `L685–759`, `L1467–1483` | `TCC_OFFSET_C` перенесён на `0x0786` (чтение `0x0463`); `DB_TPP_TARGET = 0x0745` (`0xFF`/`0x00`) и `DYNAMIC_BOOST_WATTS = 0x0746` разделены. |
+| 7 | **Остаётся (P2)** | Весь файл | По-прежнему отсутствуют AC Auto Boot (`0x0726 BIT(3)`), Touchpad toggle (`0x07A6 BIT(6)`), Type-C priority (`0x07CC BIT(7)`), Charge Hold (`0x07F4..0x07F6`) и EC-телеметрия АКБ/БП (`0x0402..0x04AB`, `0x0448/0x0449`, `0x0490`, `0x060C/0x060D`, `0x0700/0x0701`). |
 
 ### 4.2 `crates/ucc-hardware/src/uwcc/wmi_events.rs`
 
-Почти все коды в модуле `wmi_code` (`L26–40`) **не соответствуют** официальному заголовку [uniwill-wmi.h](https://raw.githubusercontent.com/torvalds/linux/master/drivers/platform/x86/uniwill/uniwill-wmi.h):
+Коды в `wmi_code` (`L27–73`) синхронизированы с [uniwill-wmi.h](https://raw.githubusercontent.com/torvalds/linux/master/drivers/platform/x86/uniwill/uniwill-wmi.h) и живыми замерами `0x1A`:
 
-| Константа в `wmi_events.rs` | Текущий код | Реальное значение этого кода в `uniwill-wmi.h` | Правильный код в `uniwill-wmi.h` |
-|---|---|---|---|
-| `TOUCHPAD_TOGGLE` / `TOUCHPAD_TOGGLE_ON` | `0x002E` / `0x002F` | **Не существуют** в `uniwill-wmi.h` | **`0x0004`** (`TOUCHPAD_ON`) / **`0x0005`** (`TOUCHPAD_OFF`) |
-| `PERF_MODE_CYCLE` | `0x00B0` | `UNIWILL_OSD_PERFORMANCE_MODE_TOGGLE` (совпадает) | `0x00B0` *(в `uniwill-acpi.c` маппится на `KEY_F14`, в `wmi_events.rs` — на `KEY_PROG1`)* |
-| `KBD_BRIGHTNESS_UP` | `0x00B2` | `UNIWILL_OSD_KBDILLUMUP` (совпадает) | `0x00B2` |
-| `KBD_BRIGHTNESS_DOWN` | `0x00B3` | `UNIWILL_OSD_BACKLIGHT_LEVEL_CHANGE` (ошибка!) | **`0x00B1`** (`UNIWILL_OSD_KBDILLUMDOWN`) |
-| `WEBCAM_TOGGLE` | `0x00B4` | `UNIWILL_OSD_BACKLIGHT_POWER_CHANGE` (ошибка!) | **`0x00CF`** (`UNIWILL_OSD_WEBCAM_TOGGLE`; также `0x12`/`0x13` и `0x90`/`0x91`) |
-| `FAN_BOOST_TOGGLE` | `0x00B5` | **Не существует** в `uniwill-wmi.h` | **`0x00A7`** (`UNIWILL_OSD_FAN_BOOST_STATE_CHANGED`) |
-| `FN_LOCK_TOGGLE` | `0x00B8` | `UNIWILL_OSD_FN_LOCK` (совпадает) | `0x00B8` |
-| `WIN_LOCK_TOGGLE` | `0x00B9` | `UNIWILL_OSD_KBDILLUMTOGGLE` (ошибка!) | **`0x0040`** (`SUPER_KEY_DISABLE`), **`0x0041`** (`SUPER_KEY_ENABLE`), **`0x00A5`** (`SUPER_KEY_STATE_CHANGED`) |
+| Константа в `wmi_events.rs` | Актуальный код | Статус и примечание |
+|---|---|---|
+| `TOUCHPAD_TOGGLE_ON` / `TOUCHPAD_TOGGLE_OFF` (`TOUCHPAD_TOGGLE`) | `0x0004` / `0x0005` | **Исправлено** (соответствует `uniwill-wmi.h`). |
+| `WIN_LOCK_DISABLE` / `WIN_LOCK_ENABLE` / `WIN_LOCK_TOGGLE` | `0x0040` / `0x0041` / `0x00A5` | **Исправлено** (`0x0040`/`0x0041` игнорируются как парный статус, `0x00A5` эмитит `KEY_PROG3` однократно). |
+| `FN_F4_HOTKEY` | `0x00A4` | **Добавлено** (живой замер `0x1A` `Fn+F4` → `KEY_F15`; в upstream `uniwill-wmi.h` — `UNIWILL_OSD_RFKILL` → `KEY_RFKILL`). |
+| `FAN_BOOST_TOGGLE` | `0x00A7` | **Исправлено** (`UNIWILL_OSD_FAN_BOOST_STATE_CHANGED`). |
+| `PERF_MODE_CYCLE` | `0x00B0` | **Совпадает** *(маппится на `KEY_PROG1`, в `uniwill-acpi.c` — `KEY_F14`)*. |
+| `KBD_BRIGHTNESS_DOWN` / `KBD_BRIGHTNESS_UP` | `0x00B1` / `0x00B2` | **Исправлено**. |
+| `FN_LOCK_TOGGLE` | `0x00B8` | **Совпадает**. |
+| `WEBCAM_TOGGLE` / `WEBCAM_OFF` | `0x00CF` / `0x00D0` | **Исправлено** для `0x00CF` (`UNIWILL_OSD_WEBCAM_TOGGLE`); `0x00D0` на `0x1A` живым замером отдаёт противоположное состояние камеры (`KEY_CAMERA`), что расходится с upstream `UNIWILL_OSD_ROTATE_SCREEN` (`KEY_ROTATE_DISPLAY`). |
 
-Кроме того, в `wmi_events.rs` отсутствуют критически важные системные WMI-события: `0x00AB` (`DC_ADAPTER_CHANGED` — необходим для восстановления режима АКБ и Type-C priority), `0x00AE` (`BATTERY_ALERT`), `0x00A4` (`RFKILL`), `0x00B7` (`MIC_MUTE`), `0x00B9` (`KBDILLUMTOGGLE`), `0x00C0` (`BENCHMARK_MODE_TOGGLE`), `0x00D0` (`ROTATE_SCREEN`) и `0x003B..0x003F` (`KB_LED_LEVEL0..4`).
+**Остаётся (P2):** системные коды `0x00AB` (`DC_ADAPTER_CHANGED`), `0x00AE` (`BATTERY_ALERT`), `0x00BB` (`EV_SAFETY`) и `0x00C2` (`EV_HWOC`) объявлены в `wmi_code`, но возвращают `UwccHotkeyEvent::Unknown` без обработчика восстановления `0x07A6`/`0x07CC`/`0x07B9` и синхронизации `PWUP`. Отсутствуют константы для `0x0039`/`0x003A`, `0x003B..0x003F`, `0x00AA`, `0x00B7`, `0x00B9`, `0x00C0`, `0x00CD`/`0x00CE`.
 
 ### 4.3 `kernel/uwcc-rs/src/validation.rs`
 
-| # | Строки | Дефект в `validation.rs` | Необходимое исправление |
+| # | Статус | Строки | Актуальное состояние |
 |---|---|---|---|
-| 1 | `L101–103`, `L259` | Регистр **`0x074E`** (реальный Fn Lock) **явно запрещён** (`Err(ReadOnlyOrForbidden)` в unit-тесте `L259`), тогда как `0x07A4` разрешён. | Добавить `0x074E` в `is_valid_ec_write_addr`; убрать `0x07A4` из разрешённых для записи (он read-only BIOS capability byte). |
-| 2 | `L97` | Разрешена запись в недокументированный **`0x0762`** для USB Sleep Charging (`0x0767` уже разрешён). | Удалить `0x0762` из allowlist; использовать `0x0767 BIT(4)`. |
-| 3 | `L105` | Отсутствует **`0x07D0`** (нижний порог заряда `CHARGE_LIMIT_DOWN`). | Добавить `0x07D0` в `is_valid_ec_write_addr`. |
-| 4 | `L105–107` | Отсутствуют **`0x07F4..=0x07F6`** (Charge Hold таймер и цель). | Добавить `0x07F4..=0x07F6` в `is_valid_ec_write_addr` (для реализации Charge Hold на `0x1A`). |
-| 5 | `L90`, `L259` | **`0x0746`** (`EC_ADDR_CTGP_DB_DB_OFFSET` / `GPU_DB_MAX_TGP`) явно заблокирован в allowlist и unit-тесте `L259`. | Расширить диапазон `0x0743..=0x0745` до `0x0743..=0x0746`. |
-| 6 | `L34` | `EC_READ_ADDR_MIN = 0x0400` блокирует чтение `0x030E..0x030F`, `0x0314..0x0315`, `0x039D`, необходимых для распознавания прошивки Charge Hold и возраста АКБ ([peripherals.cpp](https://github.com/Liddo-kun/MechControl-RE/blob/main/src/peripherals.cpp)). | При внедрении Charge Hold снизить `EC_READ_ADDR_MIN` до `0x0300` (аналогично диагностическому дампу [ec_session.cpp](https://github.com/Liddo-kun/MechControl-RE/blob/main/src/ec_session.cpp)). |
-| 7 | `L13` | `UWCC_PWUP_MAX_LEVEL = 3` ограничивает `PWUP` уровнем 3, тогда как на платах Uniwill подтверждены уровни `4` и `5` ([Registers.ru.md](https://github.com/aspidovss/open-uniwill-cc/blob/main/docs/EC/Registers.ru.md)). | Проверить по DSDT целевой платы и при необходимости повысить `UWCC_PWUP_MAX_LEVEL` до `5`. |
+| 1 | **Исправлено** | `L93`, `L141`, `L323` | `0x074E` добавлен с ядерной RMW-маской `0x10`; `0x07A4` удалён из allowlist (отвергается тестом L323). |
+| 2 | **Исправлено** | `L99`, `L323` | `0x0762` удалён из allowlist (отвергается тестом L323); используется `0x0767 BIT(4)`. |
+| 3 | **Исправлено** | `L110`, `L313` | `0x07D0` (`CHARGE_LIMIT_DOWN`) добавлен в `is_valid_ec_write_addr`. |
+| 4 | **Остаётся** *(до внедрения Charge Hold)* | `L105–112` | `0x07F4..=0x07F6` пока не добавлены (добавлять вместе с реализацией Charge Hold). |
+| 5 | **Исправлено** | `L91`, `L310` | Диапазон расширен до `0x0743..=0x0746`. |
+| 6 | **Остаётся** *(до внедрения Charge Hold)* | `L34` | `EC_READ_ADDR_MIN = 0x0400` пока не снижен до `0x0300` (требуется только для детектирования прошивки Charge Hold `0x030E..0x039D`). |
+| 7 | **Исправлено** | `L13`, `L226` | `UWCC_PWUP_MAX_LEVEL` повышен до `7`. |

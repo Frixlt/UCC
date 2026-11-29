@@ -136,35 +136,35 @@
 
 ---
 
-## 5. Аудит ошибок и расхождений в локальном репозитории `UCC-rust-migration`
+## 5. Статус аудита и оставшиеся расхождения в локальном репозитории `UCC-rust-migration`
 
-### 5.1 Критические ошибки в `crates/ucc-hardware/src/uwcc/ramfan.rs`
+### 5.1 Статус `crates/ucc-hardware/src/uwcc/ramfan.rs`
 
-| Проблема | Текущая реализация в `ramfan.rs` | Реальная спецификация EC | Последствия |
-|---|---|---|---|
-| **Неверная карта регистров (`0x0F00` и `0x0F5C`)** | `reg::CTRL = 0x0F00` с вымышленными битами `CUME=0x01`, `UFME=0x02`, `FAN_BOOST=0x04`; `reg::COMMIT = 0x0F5C` (`0x01`/`0x00`); `RAMFAN_END = 0x0F5C`. | `0x0F00` — это **`CPU_UpT[0]`**; `0x0F5C` — это **`GPU_Duty[12]`**; конец области — `0x0F5F`. Реальные флаги: `0x0727 BIT(6)` (`CUME`), `0x0751 BIT(7)` (`UFME`), `0x0751 BIT(6)` (`FAN_BOOST`), `0x07C5 BIT(7)` (split), `0x07C6 BIT(2)` (latch). | Запись `CTRL` и `COMMIT` портит `CPU_UpT[0]` и `GPU_Duty[12]`; защёлка `0x07C6 BIT(2)` никогда не взводится, кривая EC не активируется, а `set_fan_boost`/`restore_firmware_auto` не работают. |
-| **Смещённые базы таблиц и отсутствие `DownT`** | `CPU_TEMP_BASE = 0x0F10`, `CPU_DUTY_BASE = 0x0F20`, `GPU_TEMP_BASE = 0x0F30`, `GPU_DUTY_BASE = 0x0F40`; структура `RamFanPoint` не содержит `DownT`. | `0x0F00..0x0F0F` = `CPU_UpT`, `0x0F10..0x0F1F` = `CPU_DownT`, `0x0F20..0x0F2F` = `CPU_Duty`, `0x0F30..0x0F3F` = `GPU_UpT`, `0x0F40..0x0F4F` = `GPU_DownT`, `0x0F50..0x0F5F` = `GPU_Duty`. | Температуры CPU пишутся в `CPU_DownT`, скважность GPU пишется в `GPU_DownT`, а `CPU_UpT` и `GPU_Duty` остаются мусорными/неинициализированными. |
-| **Нарушение индексации и отсутствие маркера `Duty[0] = 0`** | Линейная запись `i = 0..15` без сдвига индексов и с `duty[0] = 20 %` (`raw = 40`). | `UpT[i]` соответствует уровню `i + 1`, `DownT[i + 1]` — возврату с уровня `i` (`DownT[0]` не пишется), `Duty[0]` обязан быть `0x00`, хвост дополняется `0xFF` (или `last` для `Duty`). | Несовместимая с прошивкой EC структура таблицы. |
-| **Отсутствие протокола записи и проверки состояния** | `apply_curve` не сбрасывает `0x07C6 BIT(2)` перед записью, не выставляет `0x07C5 BIT(7)` и проверяет активность через `ec_read(0x0F00) & 0x03 == 0x03`. | Последовательность: `0x07C6 BIT(2) = 0` (RMW) → `0x07C5 BIT(7)` (RMW) → запись 96 байт → проверка валидности → `0x07C6 BIT(2) = 1` (RMW). Активность проверяется по `(ec_read(0x07C6) & 0x04) != 0`. | Гонка чтения таблицы прошивкой во время частичной перезаписи и ложное определение активного состояния. |
-
-### 5.2 Ошибки и пробелы в `crates/ucc-hardware/src/uwcc/mod.rs`
-
-| Компонент / строка | Суть несоответствия | Рекомендуемое исправление |
+| Проблема | Статус | Актуальное состояние в `ramfan.rs` |
 |---|---|---|
-| `uwcc_ec_reg::TCC_OFFSET_C` (стр. 215) и `read_tcc_offset`/`set_tcc_offset` (стр. 1118–1135) | Константа указывает на `0x0743` (`EC_ADDR_CTGP_DB_CTRL`), а методы заглушены как `Unsupported`. | Перенести запись TCC на `0x0786` (`BIT(7)` enable, `BIT(6:0)` offset), а чтение — на `0x0463` (`105 - (val & 0x7F)` или `0x0786 & 0x7F` с учётом `verifyRedirect` из [IDY_7Y.json](https://github.com/Liddo-kun/MechControl-RE/blob/main/Profiles/MECHREVO/IDY_7Y.json)). |
-| `read_fan_rpm` (стр. 865–879) | Выполняет одиночные `ec_read(hi)` и `ec_read(lo)` без защиты от tearing. | Реализовать tear-free цикл `hi1 → lo → hi2` (до 3 повторов при `hi1 != hi2`). |
-| `set_fan_speed_percent` (стр. 881–942) и `set_fans_auto` (стр. 944–957) | Опирается на нестабильные legacy-регистры `0x1804`/`0x1809` (требуя костыля `FAN_MODE_BOOST` при `≥ 98 %`); `set_fans_auto` вызывает сломанный `ramfan.restore_firmware_auto()` (портящий `0x0F00`/`0x0F5C`) и не сбрасывает `0x07C6 BIT(2)`. | Перевести управление кривыми на исправленный RamFan 1.5; в `set_fans_auto` корректно сбрасывать `0x07C6 BIT(2)` (RMW) и `0x0751 BIT(6)` (RMW). |
-| `set_fan_boost` (стр. 1364–1383) | Для шасси с `project_id != 0x1A` вызывает сломанный `self.ramfan.set_fan_boost(enabled)`. | Использовать `0x0751 BIT(6)` (RMW) унифицированно для всех поддерживаемых шасси Uniwill. |
-| `set_ctgp` / `set_dynamic_boost` (стр. 553–624) | Пишут `0x0744`/`0x0745` без настройки битов включения `0x0743 BIT(0..2)` и без записи `0x0746` (`GPU_DB_MAX_TGP`). | Добавить RMW для `0x0743` (`BIT(0..2)`), запись `0x0746` и учёт смещения базового TGP для `0x0744` ([open-uniwill-cc: fan.py](https://github.com/aspidovss/open-uniwill-cc/blob/main/uwccd/fan.py), [Linux kernel: uniwill-acpi.c](https://raw.githubusercontent.com/torvalds/linux/master/drivers/platform/x86/uniwill/uniwill-acpi.c)). |
-| Конфликт `OEM_BYTE5_LOGO_BIT` (`0x07C5 BIT(5)`, стр. 251–252) | Пересекается с `BIT(5)` NVIDIA Whisper Mode (`0x07C5 BIT(6:5)`), документированным в `MechControl-RE`. | Задокументировать и ограничить запись `0x07C5 BIT(5)` только подтверждёнными шасси (с осторожным RMW, не затрагивая `BIT(7)`, `BIT(6)`, `BIT(4)`). |
-| Отсутствие EC-слоя СЖО | В `mod.rs` отсутствуют регистры `0x07A4 BIT(7)`, `0x07C8 BIT(5)`, `0x07C7` (`BIT(1)` + `BIT(4:2)`), `0x07E6`/`0x07E7` и handshake LC-таблиц `0x0F5D..0x0F5F`. | Добавить чтение возможностей СЖО, RMW `0x07C7 BIT(1)`, синхронизацию `0x07C7 BIT(4:2) → PWUP` по событию `0xC2`, чтение целей `0x07E6`/`0x07E7` и загрузку LC-таблиц. |
+| **Карта регистров (`0x0F00..=0x0F5F`, `0x0751`, `0x07C5`, `0x07C6`)** | **Исправлено** | `ramfan.rs:18-64` переписан на 96-байтовую раскладку (`CPU_UP/DOWN/DUTY`, `GPU_UP/DOWN/DUTY` до `0x0F5F`) и RMW-регистры `0x0751 BIT(6)`, `0x07C5 BIT(7)`, `0x07C6 BIT(2)`. |
+| **Базы таблиц и `DownT` (гистерезис 4 °C)** | **Исправлено** | `ramfan.rs:35-45, 182-193, 330-333` формирует `DownT[1..=active]` с гистерезисом 4 °C и не перезаписывает `DownT[0]`. |
+| **Протокол записи (`0x07C6 BIT(2)` / `0x07C5 BIT(7)`) и проверка `EC[0x0F00..=0x0F01]`** | **Исправлено** *(с оговоркой)* | `ramfan.rs:350-422` сбрасывает `0x07C6 BIT(2)`, выставляет `0x07C5 BIT(7)`, пишет таблицы, проверяет `EC[0x0F00..=0x0F01]` и взводит `0x07C6 BIT(2)`. **Остаётся (P2):** `0x07C5 BIT(7) = 1` (`ramfan.rs:382`) выставляется безусловно без проверки наличия dGPU; отсутствует handshake `0x0F5D..=0x0F5F` загрузки заводских/LC таблиц. |
+| **Сдвиг индексов `Duty[]` относительно `UpT[]` и порог `0 %`** | **Остаётся (P1/P2)** | `encode_fan_table()` (`ramfan.rs:167-212`) ставит `duty[0] = 0x00`, но пишет `up[0..active] = points[0..active].temp_c` и `duty[1..active] = points[1..active].duty_percent` — теряя `points[0].duty_percent` и сдвигая `Duty` на 1 ступень относительно `UpT`. Кроме того, `encode_active_duty()` (`ramfan.rs:155-158`) зажимает `0 %` к `raw = 2` (`1 %`), не позволяя полностью остановить вентилятор через `set_fan_speed_percent(idx, 0)`. |
 
-### 5.3 Ограничения и ошибки в `kernel/uwcc-rs/src/validation.rs`
+### 5.2 Статус `crates/ucc-hardware/src/uwcc/mod.rs`
 
-| Проверка / строка | Текущее поведение | Проблема и требуемое изменение |
+| Компонент / строка | Статус | Актуальное состояние |
 |---|---|---|
-| `UWCC_PWUP_MAX_LEVEL = 3` (стр. 13, 171) | Отклоняет `PWUP` с `level > 3` ошибкой `-EINVAL`. | Реальный EC публикует уровни СЖО `0..5` в 3-битном поле `0x07C7 BIT(4:2)` (на Tsunami проверены уровни `4` и `5` — [open-uniwill-cc: Registers.ru.md](https://github.com/aspidovss/open-uniwill-cc/blob/main/docs/EC/Registers.ru.md)). Требуется поднять потолок минимум до `5` (или `7` по ширине поля). |
-| `is_valid_ec_write_addr` — отсутствие `0x0787` (стр. 100, тест 407) | Запись в `0x0787` (`FAN_SWITCH_SPEED`) отклоняется с `-EACCES`. | Добавить `0x0787` в allowlist (`0x0783..=0x0787`), если требуется настройка рампы вентиляторов. |
-| `is_valid_ec_write_addr` — отсутствие `0x0746` (стр. 90, тест 259) | Запись в `0x0746` (`GPU_DB_MAX_TGP` / `EC_ADDR_CTGP_DB_DB_OFFSET`) отклоняется с `-EACCES`. | Расширить диапазон `0x0743..=0x0745` до `0x0743..=0x0746` в соответствии с [uniwill-acpi.c](https://raw.githubusercontent.com/torvalds/linux/master/drivers/platform/x86/uniwill/uniwill-acpi.c) и [open-uniwill-cc: regs.py](https://github.com/aspidovss/open-uniwill-cc/blob/main/uwccd/regs.py). |
-| `0x0759` / `0x075A` отсутствуют в allowlist | Запись запрещена (`-EACCES`). | **Корректно.** Сохранить запрет в ядре из-за отключения тепловой защиты EC при активации этих регистров. |
-| `0x0F60..0x0FEF` отсутствуют в allowlist | Разрешён только диапазон RamFan 1.5 (`0x0F00..=0x0F5F`). | Достаточно для RamFan 1.5; при добавлении поддержки 3-вентиляторных шасси RamFan 2 потребуется расширение до `0x0F00..=0x0FEF`. |
+| `uwcc_ec_reg::TCC_OFFSET_C` (L226), `TCC_OFFSET_READ` (L158), `read_tcc_offset`/`set_tcc_offset` (L1467–1483) | **Частично исправлено** | Перенесено на `0x0786` (запись `0x80 \| offset`) и `0x0463` (чтение `& 0x7F`) для Intel (`0..=40`). **Остаётся:** поддержка AMD `direct` (`80..=120 °C`). |
+| `read_fan_rpm` (L1061–1082) | **Исправлено** | Реализован tear-free цикл `hi1 → lo → hi2` (до 3 попыток) и в `mod.rs:1073-1080`, и в `acpi_shim.c:886-899`. |
+| `set_fan_speed_percent` (L1084–1267) и `set_fans_auto` (L1269–1287) | **Исправлено** | На `0x1A` при `0x078E BIT(6) == 1` (`ramfan_supported`) используется `RamFan 1.5` с сохранением Custom (`CUME` + `0x0726 BIT(7)` + `UFME`); `set_fans_auto` сбрасывает `0x07C6 BIT(2)`, `0x0751 BIT(7)` и `BIT(6)`. |
+| `set_fan_boost` (L1804–1809) | **Исправлено** | Унифицировано через `self.ramfan.set_fan_boost(enabled)` → RMW `0x0751 BIT(6)`. |
+| `set_ctgp` / `set_dynamic_boost` (L624–759) | **Исправлено** | Реализованы RMW `0x0743` (`BIT(0..2)`), смещение `watts - base_tgp_w` в `0x0744`, `0xFF`/`0x00` в `0x0745` и запись `0x0746`. |
+| Конфликт `OEM_BYTE5_LOGO_BIT` (`0x07C5 BIT(5)`, L292–293, L1650–1673) | **Частично исправлено** | Запись `0x07C5 BIT(5)` защищена проверкой `BIT(6) == 0` и симметрично очищается при выключении логотипа. **Остаётся:** очистка Whisper Mode (`0x07C5 val=0x40 mask=0x60` + `0x07C6 bits 1:0`) при активации EC не реализована. |
+| Отсутствие EC-слоя СЖО (`mod.rs:554-558`) | **Остаётся (P1)** | В `mod.rs` по-прежнему отсутствуют `0x07A4 BIT(7)`, `0x07C8 BIT(5)`, `0x07C7` (`BIT(1)` + `BIT(4:2)` → `PWUP` по `0x00C2`), `0x07E6`/`0x07E7` и handshake LC-таблиц `0x0F5D..0x0F5F`. |
+
+### 5.3 Статус `kernel/uwcc-rs/src/validation.rs`
+
+| Проверка / строка | Статус | Актуальное состояние |
+|---|---|---|
+| `UWCC_PWUP_MAX_LEVEL = 7` (L13, L226) | **Исправлено** | Потолок поднят до `7` (полное 3-битное поле `0x07C7 BIT(4:2)`). |
+| `is_valid_ec_write_addr` — `0x0787` (L103, тест L312) | **Исправлено** | `0x0787` (`FAN_SWITCH_SPEED`) добавлен в allowlist (`0x0783..=0x0787`). |
+| `is_valid_ec_write_addr` — `0x0746` (L91, тест L310) | **Исправлено** | Диапазон расширен до `0x0743..=0x0746`. |
+| `0x0759` / `0x075A` отсутствуют в allowlist | **Корректно** | Запись остаётся запрещённой (`-EACCES`). |
+| `0x0F60..0x0FEF` отсутствуют в allowlist (L114, L558) | **Ожидаемо** | Разрешён диапазон RamFan 1.5 (`0x0F00..=0x0F5F`); при добавлении RamFan 2 потребуется расширение до `0x0FEF`. (Примечание: комментарий в `validation.rs:113` всё ещё ошибочно упоминает `CUME/UFME flags` в `0x0F00..=0x0F5F`.) |
