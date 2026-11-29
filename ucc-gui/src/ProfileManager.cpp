@@ -207,6 +207,7 @@ void ProfileManager::updateProfiles( bool forceRefresh )
   // Query the daemon's live active profile once: used both as fallback for
   // m_activeProfileId (when stateMap has no mapping) and to learn the current
   // keyboard/fan sub-profile IDs (which a remote client like the tray may change).
+  m_activeAutoControlWC.reset();
   try
   {
     if ( auto json = m_client->getActiveProfileJSON() )
@@ -319,6 +320,7 @@ void ProfileManager::setActiveProfile( const QString &profileId )
       if ( m_activeProfileId != profileId )
       {
         m_activeProfileId = profileId;
+        m_activeAutoControlWC.reset();
         emit activeProfileChanged();
       }
       updateAllProfiles();
@@ -514,6 +516,7 @@ void ProfileManager::onProfileChanged( const std::string &profileId,
   if ( !qId.isEmpty() && m_activeProfileId != qId )
   {
     m_activeProfileId = qId;
+    m_activeAutoControlWC.reset();
     emit activeProfileChanged();
     qDebug() << "Active profile updated from signal:" << qId;
   }
@@ -562,6 +565,7 @@ void ProfileManager::onPowerStateChanged( const QString &state )
   if ( m_activeProfileId != desiredProfileId )
   {
     m_activeProfileId = desiredProfileId;
+    m_activeAutoControlWC.reset();
     emit activeProfileChanged();
     updateAllProfiles();
     updateActiveProfileIndex();

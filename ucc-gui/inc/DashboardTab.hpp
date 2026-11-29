@@ -158,6 +158,8 @@ private slots:
     quint64 m_wcFanWriteGen = 0;
     bool m_wcPumpWriteBusy = false;
     quint64 m_wcPumpWriteGen = 0;
+    quint64 m_waterCoolerEnableGen = 0;
+    QString m_lastEmittedWaterCoolerStatus;
     bool m_wcEnableBusy = false;
     bool m_waterCoolerAutoControl = true;
     bool m_waterCoolerConnected = false;
