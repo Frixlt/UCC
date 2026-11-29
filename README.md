@@ -17,6 +17,14 @@
 
 **ucc-rusted `1.0.0`** is the Rust system control suite for Uniwill, Clevo, Mechrevo, and TUXEDO laptops (Linux-first `x86_64`, with L1/L2 Windows port checks in CI), migrated from Uniwill Control Center (`UCC`). The 10-crate Rust workspace (`MSRV 1.89`, edition `2021`) delivers the background daemon, `/dev/uwcc` + `tuxedo-drivers` + sysfs/BlueZ/NVML backends, direct USB HID lighting engine, CLI, SNI tray, session agent, and systemd sleep/recovery helpers, alongside the in-tree Rust-for-Linux kernel driver (`kernel/uwcc-rs`, `GPL-2.0-only`). The configuration window (`ucc-gui`) is a standalone on-demand `C++20 / Qt6` D-Bus client with zero `KF6` or `QML` dependencies per `ADR-01`.
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="screenshots/current/dark/overview.png">
+    <source media="(prefers-color-scheme: light)" srcset="screenshots/current/light/overview.png">
+    <img alt="ucc-rusted — Overview" src="screenshots/current/dark/overview.png" width="100%">
+  </picture>
+</p>
+
 ---
 
 ## Project Scope & Process Architecture

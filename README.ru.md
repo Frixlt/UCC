@@ -17,6 +17,14 @@
 
 **ucc-rusted `1.0.0`** — набор системного управления для ноутбуков Uniwill, Clevo, Mechrevo и TUXEDO (Linux-first `x86_64`, плюс порт Windows уровня L1/L2 в CI), перенесённый с C++ на Rust из Uniwill Control Center (`UCC`). Workspace из 10 крейтов Rust (`MSRV 1.89`, edition `2021`) включает системный демон, аппаратные бэкенды (`/dev/uwcc`, `tuxedo-drivers`, sysfs, BlueZ, NVML), прямой USB HID-движок подсветки, CLI, SNI-трей, сессионный агент и утилиты сна/восстановления, а также встроенный драйвер ядра Rust-for-Linux (`kernel/uwcc-rs`, `GPL-2.0-only`). Окно настроек (`ucc-gui`) является автономным D-Bus-клиентом на `C++20 / Qt6` без зависимостей `KF6` и `QML` согласно `ADR-01`.
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="screenshots/current/dark/overview.png">
+    <source media="(prefers-color-scheme: light)" srcset="screenshots/current/light/overview.png">
+    <img alt="ucc-rusted — Overview" src="screenshots/current/dark/overview.png" width="100%">
+  </picture>
+</p>
+
 ---
 
 ## Область проекта и архитектура процессов
