@@ -7,9 +7,9 @@ mod notifications;
 
 use notifications::{
     close_notify, drm_root_from_env, format_refresh_prompt, internal_monitors_from_config,
-    next_optional, next_optional_status, parse_policy_source, parse_requested_hz,
-    query_compositor_config, run_commands, send_notify, LoginManagerProxy, NotificationsProxy,
-    UPowerProxy,
+    next_optional, next_optional_status, parse_policy_source, parse_policy_source_value,
+    parse_requested_hz, query_compositor_config, run_commands, send_notify, LoginManagerProxy,
+    NotificationsProxy, UPowerProxy,
 };
 use serde_json::Value;
 use std::fs::OpenOptions;
@@ -254,10 +254,11 @@ impl SessionState {
     async fn invalidate_pending_refresh(
         &mut self,
         notif: Option<&NotificationsProxy<'_>>,
+        shutdown_rx: Option<&watch::Receiver<bool>>,
         clear_last_notified: bool,
     ) {
         if let Some((old_id, _)) = self.pending_refresh.take() {
-            close_notify(notif, old_id).await;
+            close_notify(notif, shutdown_rx, old_id).await;
         }
         if clear_last_notified {
             self.last_notified_refresh = None;
@@ -304,25 +305,30 @@ impl SessionState {
         &mut self,
         cfg: Option<Value>,
         notif: Option<&NotificationsProxy<'_>>,
+        shutdown_rx: Option<&watch::Receiver<bool>>,
     ) {
         let Some(cfg) = cfg else {
-            self.invalidate_pending_refresh(notif, true).await;
+            self.invalidate_pending_refresh(notif, shutdown_rx, true)
+                .await;
             return;
         };
         let Some(plan) =
             RefreshAdvisor::plan(&cfg, &self.policy_source, &self.drm_root, self.requested_hz)
         else {
-            self.invalidate_pending_refresh(notif, true).await;
+            self.invalidate_pending_refresh(notif, shutdown_rx, true)
+                .await;
             return;
         };
         let key = (plan.output.clone(), plan.target_mode.clone());
         if self.last_notified_refresh.as_ref() == Some(&key) {
             return;
         }
-        self.invalidate_pending_refresh(notif, false).await;
+        self.invalidate_pending_refresh(notif, shutdown_rx, false)
+            .await;
         let body = format_refresh_prompt(&plan);
         if let Some(id) = send_notify(
             notif,
+            shutdown_rx,
             "video-display",
             "Display Refresh Rate",
             &body,
@@ -359,7 +365,7 @@ impl SessionState {
         let drm_root = self.drm_root.clone();
         while bg_tasks.try_join_next().is_some() {}
         bg_tasks.spawn(async move {
-            close_notify(notif.as_ref(), id).await;
+            close_notify(notif.as_ref(), None, id).await;
 
             let (prof_res, policy_res) = tokio::join!(
                 tokio::time::timeout(Duration::from_secs(3), proxy.get_active_profile_json()),
@@ -545,13 +551,20 @@ async fn hydrate_uccd_state(
         None => return None,
         Some(Ok(policy_raw)) => {
             result.any_ok = true;
-            if power_alert.on_policy_json(&policy_raw) {
-                result.power_changed = true;
-            }
-            lid_handler.policy_changed(&policy_raw);
-            let new_source = parse_policy_source(&policy_raw);
-            if new_source != state.policy_source {
-                state.policy_source = new_source;
+            if let Ok(policy_val) = serde_json::from_str::<Value>(&policy_raw) {
+                if power_alert.on_policy_value(&policy_val) {
+                    result.power_changed = true;
+                }
+                lid_handler.policy_value_changed(&policy_val);
+                let new_source = parse_policy_source_value(&policy_val);
+                if new_source != state.policy_source {
+                    state.policy_source.clear();
+                    state.policy_source.push_str(new_source);
+                    result.refresh_invalidated = true;
+                }
+            } else if state.policy_source != "ac" {
+                state.policy_source.clear();
+                state.policy_source.push_str("ac");
                 result.refresh_invalidated = true;
             }
         }
@@ -967,7 +980,10 @@ async fn main() {
         .unwrap_or(10_000);
     let mut health_tick = tokio::time::interval(Duration::from_millis(health_poll_ms));
     health_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut state_tick = tokio::time::interval(Duration::from_secs(5));
+    let mut state_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(5),
+        Duration::from_secs(5),
+    );
     state_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut power_notice_deadline: Option<tokio::time::Instant> = None;
 
@@ -1027,16 +1043,16 @@ async fn main() {
             }
             state.refresh_queued = false;
             state
-                .invalidate_pending_refresh(notif_proxy.as_ref(), true)
+                .invalidate_pending_refresh(notif_proxy.as_ref(), Some(&shutdown_rx), true)
                 .await;
         }};
     }
 
+    let mut loop_stop_rx = shutdown_rx.clone();
     loop {
         if *shutdown_rx.borrow() {
             break;
         }
-        let mut loop_stop_rx = shutdown_rx.clone();
         tokio::select! {
             biased;
             _ = loop_stop_rx.wait_for(|&stop| stop) => {
@@ -1074,7 +1090,11 @@ async fn main() {
                                     }
                                     if hr.refresh_invalidated {
                                         state
-                                            .invalidate_pending_refresh(notif_proxy.as_ref(), true)
+                                            .invalidate_pending_refresh(
+                                                notif_proxy.as_ref(),
+                                                Some(&shutdown_rx),
+                                                true,
+                                            )
                                             .await;
                                     }
                                     profile_stream = p_stream;
@@ -1133,7 +1153,11 @@ async fn main() {
                         state.refresh_task = None;
                         if uccd_conn.is_some() {
                             state
-                                .apply_compositor_config_for_refresh(cfg, notif_proxy.as_ref())
+                                .apply_compositor_config_for_refresh(
+                                    cfg,
+                                    notif_proxy.as_ref(),
+                                    Some(&shutdown_rx),
+                                )
                                 .await;
                             if std::mem::take(&mut state.refresh_queued) {
                                 state.schedule_refresh_check(&comp_tx);
@@ -1178,6 +1202,7 @@ async fn main() {
                             warn!("UCC driver health alert: {msg}");
                             let id = send_notify(
                                 notif_proxy.as_ref(),
+                                Some(&shutdown_rx),
                                 "dialog-warning",
                                 "UCC Driver Alert",
                                 &msg,
@@ -1186,14 +1211,15 @@ async fn main() {
                             )
                             .await;
                             if let Some(stale) = driver_alert.on_notify_finished(gen, id) {
-                                close_notify(notif_proxy.as_ref(), stale).await;
+                                close_notify(notif_proxy.as_ref(), Some(&shutdown_rx), stale).await;
                             }
                         }
                         DriverAlertAction::Replace { close_id, problem } => {
                             warn!("UCC driver health alert: {problem}");
-                            close_notify(notif_proxy.as_ref(), close_id).await;
+                            close_notify(notif_proxy.as_ref(), Some(&shutdown_rx), close_id).await;
                             let id = send_notify(
                                 notif_proxy.as_ref(),
+                                Some(&shutdown_rx),
                                 "dialog-warning",
                                 "UCC Driver Alert",
                                 &problem,
@@ -1202,11 +1228,11 @@ async fn main() {
                             )
                             .await;
                             if let Some(stale) = driver_alert.on_notify_finished(gen, id) {
-                                close_notify(notif_proxy.as_ref(), stale).await;
+                                close_notify(notif_proxy.as_ref(), Some(&shutdown_rx), stale).await;
                             }
                         }
                         DriverAlertAction::Close(id) => {
-                            close_notify(notif_proxy.as_ref(), id).await;
+                            close_notify(notif_proxy.as_ref(), Some(&shutdown_rx), id).await;
                         }
                         DriverAlertAction::None => {}
                     }
@@ -1219,14 +1245,34 @@ async fn main() {
                 };
                 if let Ok(args) = sig.args() {
                     let policy_raw = args.json;
-                    if power_alert.on_policy_json(&policy_raw) {
-                        power_notice_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(800));
-                    }
-                    lid_handler.policy_changed(&policy_raw);
-                    let new_source = parse_policy_source(&policy_raw);
-                    if new_source != state.policy_source {
-                        state.invalidate_pending_refresh(notif_proxy.as_ref(), true).await;
-                        state.policy_source = new_source;
+                    if let Ok(policy_val) = serde_json::from_str::<Value>(&policy_raw) {
+                        if power_alert.on_policy_value(&policy_val) {
+                            power_notice_deadline =
+                                Some(tokio::time::Instant::now() + Duration::from_millis(800));
+                        }
+                        lid_handler.policy_value_changed(&policy_val);
+                        let new_source = parse_policy_source_value(&policy_val);
+                        if new_source != state.policy_source {
+                            state
+                                .invalidate_pending_refresh(
+                                    notif_proxy.as_ref(),
+                                    Some(&shutdown_rx),
+                                    true,
+                                )
+                                .await;
+                            state.policy_source.clear();
+                            state.policy_source.push_str(new_source);
+                        }
+                    } else if state.policy_source != "ac" {
+                        state
+                            .invalidate_pending_refresh(
+                                notif_proxy.as_ref(),
+                                Some(&shutdown_rx),
+                                true,
+                            )
+                            .await;
+                        state.policy_source.clear();
+                        state.policy_source.push_str("ac");
                     }
                     state.schedule_refresh_check(&comp_tx);
                 }
@@ -1249,14 +1295,35 @@ async fn main() {
                         continue;
                     }
                 };
-                if power_alert.on_policy_json(&policy_raw) {
-                    power_notice_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(800));
-                }
-                lid_handler.policy_changed(&policy_raw);
-                let new_source = parse_policy_source(&policy_raw);
-                if new_source != state.policy_source {
-                    state.invalidate_pending_refresh(notif_proxy.as_ref(), true).await;
-                    state.policy_source = new_source;
+                if let Ok(policy_val) = serde_json::from_str::<Value>(&policy_raw) {
+                    if power_alert.on_policy_value(&policy_val) {
+                        power_notice_deadline =
+                            Some(tokio::time::Instant::now() + Duration::from_millis(800));
+                    }
+                    lid_handler.policy_value_changed(&policy_val);
+                    let new_source = parse_policy_source_value(&policy_val);
+                    if new_source != state.policy_source {
+                        state
+                            .invalidate_pending_refresh(
+                                notif_proxy.as_ref(),
+                                Some(&shutdown_rx),
+                                true,
+                            )
+                            .await;
+                        state.policy_source.clear();
+                        state.policy_source.push_str(new_source);
+                        state.schedule_refresh_check(&comp_tx);
+                    }
+                } else if state.policy_source != "ac" {
+                    state
+                        .invalidate_pending_refresh(
+                            notif_proxy.as_ref(),
+                            Some(&shutdown_rx),
+                            true,
+                        )
+                        .await;
+                    state.policy_source.clear();
+                    state.policy_source.push_str("ac");
                     state.schedule_refresh_check(&comp_tx);
                 }
             }
@@ -1271,6 +1338,7 @@ async fn main() {
                     info!("Power source transitioned: {}", notice.title);
                     let _ = send_notify(
                         notif_proxy.as_ref(),
+                        Some(&shutdown_rx),
                         notice.icon,
                         notice.title,
                         notice.body,
@@ -1285,7 +1353,9 @@ async fn main() {
                     disconnect_uccd!("uccd ProfileChanged stream ended", false);
                     continue;
                 }
-                state.invalidate_pending_refresh(notif_proxy.as_ref(), true).await;
+                state
+                    .invalidate_pending_refresh(notif_proxy.as_ref(), Some(&shutdown_rx), true)
+                    .await;
                 let Some((_, ref proxy)) = uccd_conn else {
                     continue;
                 };
@@ -1336,7 +1406,13 @@ async fn main() {
             }
             sig = next_optional(&mut sleep_stream) => {
                 if let Ok(args) = sig.args() {
-                    state.invalidate_pending_refresh(notif_proxy.as_ref(), true).await;
+                    state
+                        .invalidate_pending_refresh(
+                            notif_proxy.as_ref(),
+                            Some(&shutdown_rx),
+                            true,
+                        )
+                        .await;
                     if !args.start {
                         state.schedule_refresh_check(&comp_tx);
                     }

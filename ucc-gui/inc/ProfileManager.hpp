@@ -18,6 +18,7 @@
 #include <QObject>
 #include <QString>
 #include <QStringList>
+#include <QHash>
 #include <QJsonDocument>
 #include <QJsonArray>
 #include <QJsonObject>
@@ -84,7 +85,6 @@ public slots:
   void setActiveProfile( const QString &profileId );
   bool saveProfile( const QString &profileJSON );
   void deleteProfile( const QString &profileId );
-  QString getProfileDetails( const QString &profileId );
   std::vector< int > getHardwarePowerLimits();
   bool isCustomProfile( const QString &profileId ) const;
 
@@ -147,6 +147,7 @@ private:
   QJsonArray m_defaultProfilesData;
   QJsonArray m_customProfilesData;
   QJsonArray m_builtinFanProfilesData;   ///< [{id, name}, ...] from daemon
+  QHash< QString, QString > m_builtinFanProfileCache;
   QJsonArray m_customFanProfilesData;    ///< [{id, name, json}, ...] local
   QJsonArray m_customKeyboardProfilesData;
   QJsonObject m_stateMap;

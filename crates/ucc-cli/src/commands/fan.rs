@@ -94,7 +94,13 @@ pub async fn run_fan(client: &CliClient, action: &FanAction, json_mode: bool) ->
     match action {
         FanAction::List => {
             let (assignments, names_res, customs_res) = tokio::join!(
-                client.load_local_assignments(),
+                async {
+                    if json_mode {
+                        LocalAssignments::default()
+                    } else {
+                        client.load_local_assignments().await
+                    }
+                },
                 with_rpc_timeout(client.proxy().get_fan_profile_names()),
                 with_rpc_timeout(client.proxy().get_custom_fan_profiles_json()),
             );

@@ -46,12 +46,17 @@
 #include <QVector>
 #include <QPaintEvent>
 #include <QResizeEvent>
+#include <array>
+#include <limits>
 #include <map>
+#include <string_view>
 #include <vector>
 #include <functional>
 
 namespace ucc
 {
+
+inline constexpr int METRIC_COUNT = 10;
 
 class UccdClient;
 
@@ -213,6 +218,7 @@ private:
   struct SeriesInfo
   {
     QLineSeries    *series = nullptr;
+    QLineSeries    *uniSeries = nullptr;
     QCheckBox      *toggle = nullptr;
     QString         label;
     QColor          color;
@@ -222,8 +228,8 @@ private:
     bool            uniDirty = false;  ///< Pending unified shadow series replace()
   };
 
-  // One entry per metric key string (e.g. "cpuTemp")
-  std::map< std::string, SeriesInfo > m_seriesMap;
+  // Indexed directly by metric index 0..METRIC_COUNT-1
+  std::array< SeriesInfo, METRIC_COUNT > m_series;
 
   // Charts
   QChart *m_tempChart     = nullptr;
@@ -330,18 +336,20 @@ private:
   void createUnifiedMarkGfx();
   void destroyUnifiedMarkGfx();
   QChart *chartForGroup( MetricGroup g ) const;
-  static int metricIndexForKey( const std::string &key );
+  static int metricIndexForKey( std::string_view key );
 
   // Unified crosshair
   struct CrosshairLabel
   {
     QGraphicsRectItem       *bg   = nullptr;
     QGraphicsSimpleTextItem *text = nullptr;
+    qint64                   lastTenths = std::numeric_limits< qint64 >::min();
   };
 
   QGraphicsLineItem *m_crosshairLine = nullptr;
   std::vector< CrosshairLabel > m_crosshairLabels;   ///< One per visible metric
   QPointF m_lastCrosshairPos;   ///< Last known cursor pos in viewport coords
+  qint64 m_lastCrosshairSec = -1;
   bool m_cursorInPlot = false;  ///< Is cursor currently inside the unified plot?
   bool m_annotationsVisible = true; ///< Annotations (RMB toggle) currently shown?
 

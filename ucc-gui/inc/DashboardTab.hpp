@@ -23,7 +23,6 @@
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QGridLayout>
-#include <QDBusInterface>
 #include <QTimer>
 #include <QComboBox>
 #include <QJsonObject>

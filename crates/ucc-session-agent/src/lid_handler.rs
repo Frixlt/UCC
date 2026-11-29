@@ -2,12 +2,12 @@
 
 //! Lid-switch internal panel DPMS controller using standard Hyprland/KDE commands.
 
-use crate::refresh_advisor::RefreshBackend;
+use crate::refresh_advisor::{is_internal_panel, RefreshBackend};
 use serde_json::{Map, Value};
 
 pub struct LidDisplayHandler {
     backend: RefreshBackend,
-    source: String,
+    source: &'static str,
     lid_config: Map<String, Value>,
     lid_closed: bool,
     initialized: bool,
@@ -17,20 +17,27 @@ impl LidDisplayHandler {
     pub fn new(backend: RefreshBackend) -> Self {
         Self {
             backend,
-            source: "ac".to_string(),
+            source: "ac",
             lid_config: Map::new(),
             lid_closed: false,
             initialized: false,
         }
     }
 
+    pub fn policy_value_changed(&mut self, val: &Value) {
+        if let Some(src) = val.get("real_power_source").and_then(|v| v.as_str()) {
+            match src {
+                "ac" => self.source = "ac",
+                "type_c" => self.source = "type_c",
+                "bat" => self.source = "bat",
+                _ => {}
+            }
+        }
+    }
+
     pub fn policy_changed(&mut self, json: &str) {
         if let Ok(val) = serde_json::from_str::<Value>(json) {
-            if let Some(src) = val.get("real_power_source").and_then(|v| v.as_str()) {
-                if matches!(src, "ac" | "type_c" | "bat") {
-                    self.source = src.to_string();
-                }
-            }
+            self.policy_value_changed(&val);
         }
     }
 
@@ -76,7 +83,7 @@ impl LidDisplayHandler {
         self.lid_closed = closed;
 
         let enable = if closed {
-            let act = self.action_for_source_str(&self.source);
+            let act = self.action_for_source_str(self.source);
             if act != "screen_off" && act != "lock" {
                 return Vec::new();
             }
@@ -87,11 +94,7 @@ impl LidDisplayHandler {
 
         let mut cmds = Vec::new();
         for mon in internal_monitors {
-            let has_prefix = |p: &str| {
-                mon.get(..p.len())
-                    .is_some_and(|head| head.eq_ignore_ascii_case(p))
-            };
-            if !(has_prefix("edp-") || has_prefix("lvds-") || has_prefix("dsi-")) {
+            if !is_internal_panel(mon) {
                 continue;
             }
             match self.backend {

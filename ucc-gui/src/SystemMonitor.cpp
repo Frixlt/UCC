@@ -43,9 +43,12 @@ SystemMonitor::SystemMonitor( UccdClient *client, QObject *parent )
     {
       qInfo() << "[SystemMonitor] uccd reconnected — refreshing metrics";
       refreshAll();
+      if ( m_monitoringActive )
+        m_updateTimer->start();
     }
     else
     {
+      m_updateTimer->stop();
       ++m_monitorGeneration;
       ++m_controlWriteGen;
       m_metricsPending = false;
@@ -462,7 +465,8 @@ void SystemMonitor::setMonitoringActive( bool active )
     {
       qDebug() << "[SystemMonitor] Starting asynchronous monitoring at 2000ms";
       updateMetrics();
-      m_updateTimer->start();
+      if ( m_client->isConnected() )
+        m_updateTimer->start();
       qDebug() << "[SystemMonitor] Timer started, first update in 2000ms. Timer active:" << m_updateTimer->isActive();
     }
     else

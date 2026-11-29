@@ -387,7 +387,8 @@ impl CliClient {
                     json_mode,
                     2,
                 )
-            })?;
+            })?
+            .cache_properties(zbus::proxy::CacheProperties::No);
         let proxy = match tokio::time::timeout(connect_timeout, proxy_builder.build()).await {
             Ok(Ok(proxy)) => proxy,
             Ok(Err(err)) => return Err(connect_err(&err)),

@@ -567,7 +567,7 @@ void MainWindow::onKeyboardProfileChanged(const QString& profileId)
       m_keyboardVisualizer->setGlobalBrightness( brightness );
     }
   }
-  updateKeyboardAppearanceLabels();
+  updateKeyboardAppearanceLabels( true, statesArray.isEmpty() ? nullptr : &statesArray );
 
   // Update button states
   updateKeyboardProfileButtonStates();

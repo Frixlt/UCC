@@ -72,14 +72,13 @@ void NotificationCenter::markAllRead() {
   if(!anyChanged) return;
   syncChrome();
 }
-void NotificationCenter::clearAll() {m_events.clear();refresh();}
-void NotificationCenter::refreshBell() {
+void NotificationCenter::clearAll() {if(m_events.isEmpty()) return;m_events.clear();refresh();}
+void NotificationCenter::refreshBell(int unread) {
   if(!m_bell) return;
-  const int unread=unreadCount();
   const bool hasUnread=unread>0;
   const bool dark=FluentTheme::isDark();
   if(!m_bellIconValid || m_bellIconHasUnread!=hasUnread || m_bellIconDark!=dark) {
-    const auto c=FluentTheme::colors();QPixmap pixmap(48,48);pixmap.fill(Qt::transparent);
+    const auto &c=FluentTheme::colors();QPixmap pixmap(48,48);pixmap.fill(Qt::transparent);
     QPainter p(&pixmap);p.setRenderHint(QPainter::Antialiasing);p.scale(2,2);
     p.setPen(QPen(c.secondary,1.6,Qt::SolidLine,Qt::RoundCap,Qt::RoundJoin));
     QPainterPath path;path.moveTo(5,17);path.lineTo(7,14);path.lineTo(7,9);
@@ -132,10 +131,11 @@ void NotificationCenter::updateCardReadState(int row) {
 }
 void NotificationCenter::syncChrome() {
   const bool hasEvents=!m_events.isEmpty();m_list->setVisible(hasEvents);m_empty->setVisible(!hasEvents);
-  m_read->setEnabled(unreadCount()>0);m_clear->setEnabled(hasEvents);
+  const int unread=unreadCount();
+  m_read->setEnabled(unread>0);m_clear->setEnabled(hasEvents);
   const int targetHeight=hasEvents ? 450 : 190;
   if(height()!=targetHeight) setFixedHeight(targetHeight);
-  refreshBell();
+  refreshBell(unread);
 }
 void NotificationCenter::refresh() {
   m_list->clear();

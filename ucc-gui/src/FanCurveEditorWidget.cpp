@@ -1,5 +1,6 @@
 #include "FanCurveEditorWidget.hpp"
 #include <QPainter>
+#include <QPolygonF>
 #include <QPalette>
 #include <QMouseEvent>
 #include <QResizeEvent>
@@ -55,6 +56,7 @@ void FanCurveEditorWidget::resetInteraction() {
 }
 
 void FanCurveEditorWidget::setEditable(bool editable) {
+    if (m_editable == editable) return;
     resetInteraction();
     m_editable = editable;
     update();
@@ -330,14 +332,23 @@ void FanCurveEditorWidget::paintEvent(QPaintEvent*) {
     else
         p.fillRect(rect(), bgColor);
 
+    // Project control points once for curve polyline and markers
+    QPolygonF poly;
+    poly.reserve(m_points.size());
+    for (const Point &pt : m_points)
+        poly.append(toWidget(pt));
+
     // Draw curve
-    p.setPen(QPen(curveColor, 3));
-    for (int i = 1; i < m_points.size(); ++i) {
-        p.drawLine(toWidget(m_points[i-1]), toWidget(m_points[i]));
+    if (poly.size() >= 2) {
+        p.setPen(QPen(curveColor, 3));
+        p.drawPolyline(poly);
     }
     // Draw points
-    for (int i = 0; i < m_points.size(); ++i) {
-        QRectF r = pointRect(m_points[i]);
+    const double radius = std::clamp((width() - 100.0) / std::max(1LL, static_cast<long long>(m_points.size()) - 1) * 0.35, 3.0, 7.0);
+    const int pointCount = static_cast<int>(poly.size());
+    for (int i = 0; i < pointCount; ++i) {
+        const QPointF &c = poly[i];
+        const QRectF r(c.x() - radius, c.y() - radius, radius * 2.0, radius * 2.0);
         if (m_editable) {
             bool selected = m_selectedIndices.contains(i);
             if (selected) {

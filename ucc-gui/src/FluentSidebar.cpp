@@ -6,6 +6,9 @@
 #include <QPainter>
 #include <QLinearGradient>
 #include <QTimer>
+#include <QEvent>
+#include <QMoveEvent>
+#include <QPaintEvent>
 #include <QShowEvent>
 #include <QResizeEvent>
 #if defined(UCC_HAS_X11_BLUR) && QT_CONFIG(xcb)
@@ -30,13 +33,16 @@ FluentSidebar::FluentSidebar(QWidget *parent) : QFrame(parent) {
 void FluentSidebar::paintEvent(QPaintEvent *event) {
   {
     QPainter p(this);
+    const QRect paintRect = event ? event->rect() : rect();
+    static const bool isOffscreen = (QGuiApplication::platformName() == QLatin1String("offscreen"));
+    const bool dark = FluentTheme::isDark();
     // Offscreen reference renders have no desktop behind the window.
-    if (QGuiApplication::platformName()=="offscreen") p.fillRect(rect(),FluentTheme::colors().canvas);
-    QLinearGradient tint(rect().topLeft(),rect().bottomRight());
-    tint.setColorAt(0,FluentTheme::isDark() ? QColor(32,38,49,238) : QColor(240,244,251,238));
-    tint.setColorAt(1,FluentTheme::isDark() ? QColor(27,33,44,238) : QColor(227,235,248,238));
-    p.fillRect(rect(),tint);
-    p.fillRect(rect(), m_grainBrush);
+    if (isOffscreen) p.fillRect(paintRect, FluentTheme::colors().canvas);
+    QLinearGradient tint(rect().topLeft(), rect().bottomRight());
+    tint.setColorAt(0, dark ? QColor(32, 38, 49, 238) : QColor(240, 244, 251, 238));
+    tint.setColorAt(1, dark ? QColor(27, 33, 44, 238) : QColor(227, 235, 248, 238));
+    p.fillRect(paintRect, tint);
+    p.fillRect(paintRect, m_grainBrush);
   }
   QFrame::paintEvent(event);
 }
@@ -47,6 +53,16 @@ void FluentSidebar::showEvent(QShowEvent *event) {
 void FluentSidebar::resizeEvent(QResizeEvent *event) {
   QFrame::resizeEvent(event);
   scheduleBackdropBlur();
+}
+void FluentSidebar::moveEvent(QMoveEvent *event) {
+  QFrame::moveEvent(event);
+  scheduleBackdropBlur();
+}
+bool FluentSidebar::event(QEvent *event) {
+  const bool handled = QFrame::event(event);
+  if (event && event->type() == QEvent::ScreenChangeInternal)
+    scheduleBackdropBlur();
+  return handled;
 }
 void FluentSidebar::scheduleBackdropBlur() {
   if (m_blurPending) return;
@@ -82,11 +98,12 @@ void FluentSidebar::requestBackdropBlur() {
     static_cast<uint32_t>(qMax(0, qRound(height()*scale)))
   };
   const WId winId = window()->winId();
-  if (m_hasBlurRegion && m_lastBlurWinId == winId && m_lastBlurRegion == region) return;
+  if (m_hasBlurRegion && m_lastBlurConnection == connection && m_lastBlurWinId == winId && m_lastBlurRegion == region) return;
   xcb_change_property(connection,XCB_PROP_MODE_REPLACE,winId,cachedAtom,XCB_ATOM_CARDINAL,32,4,region.data());
   xcb_flush(connection);
   m_lastBlurRegion = region;
   m_lastBlurWinId = winId;
+  m_lastBlurConnection = connection;
   m_hasBlurRegion = true;
   // Compositors that support this window property blur the backdrop; others
   // retain the same translucent tint and grain without changing WM settings.

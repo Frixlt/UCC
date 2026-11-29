@@ -146,15 +146,17 @@ MainWindow::MainWindow( QWidget *parent )
   auto *statusLayout=findChild<QVBoxLayout *>("sidebarStatusLayout");
   // Status information lives in the navigation footer.
   // Water cooler status indicator (left of the connection indicator)
+  m_waterCoolerStatusBarLabel = new QLabel( this );
+  m_waterCoolerStatusBarLabel->setTextFormat( Qt::PlainText );
+  m_waterCoolerStatusBarLabel->setWordWrap(true);
+  addSidebarStatusRow(statusLayout,m_waterCoolerStatusBarLabel,"●","accent");
+  if ( auto *row = m_waterCoolerStatusBarLabel->parentWidget() )
+    row->setVisible( m_waterCoolerSupported );
+
+  connect( m_dashboardTab, &DashboardTab::waterCoolerStatusChanged,
+           m_waterCoolerStatusBarLabel, &QLabel::setText );
   if ( m_waterCoolerSupported )
   {
-    m_waterCoolerStatusBarLabel = new QLabel( this );
-    m_waterCoolerStatusBarLabel->setTextFormat( Qt::PlainText );
-    m_waterCoolerStatusBarLabel->setWordWrap(true);
-    addSidebarStatusRow(statusLayout,m_waterCoolerStatusBarLabel,"●","accent");
-
-    connect( m_dashboardTab, &DashboardTab::waterCoolerStatusChanged,
-             m_waterCoolerStatusBarLabel, &QLabel::setText );
     // Populate the label with the current status immediately
     m_dashboardTab->refreshWaterCoolerStatus();
   }
@@ -499,9 +501,11 @@ void MainWindow::setupUI()
   QString laptopModel, boardName, cpuModel, dGpuModel, iGpuModel;
   if ( auto sysInfoJson = m_UccdClient->getSystemInfoJSON() )
   {
-    QJsonDocument doc = QJsonDocument::fromJson( QByteArray::fromStdString( *sysInfoJson ) );
+    QJsonDocument doc = QJsonDocument::fromJson(
+      QByteArray::fromRawData( sysInfoJson->data(), static_cast< qsizetype >( sysInfoJson->size() ) ) );
     if ( doc.isObject() )
     {
+      m_systemInfoLoaded = true;
       const QJsonObject obj = doc.object();
       laptopModel = obj.value( "laptopModel" ).toString();
       boardName   = obj.value( "boardName" ).toString();
@@ -799,7 +803,7 @@ void MainWindow::setupFanControlTab()
 
   m_tabs->addTab( m_fanControlTab, "Profile Fan Control" );
 
-  if ( m_fanControlTab->fanProfileCombo()->count() > 0 )
+  if ( !m_initializing && m_fanControlTab->fanProfileCombo()->count() > 0 )
     onFanProfileChanged( m_fanControlTab->fanProfileCombo()->currentData().toString() );
 }
 
@@ -1385,7 +1389,10 @@ void MainWindow::connectSignals()
   // Profile page connections
 
   connect( m_profileManager.get(), &ProfileManager::allProfilesChanged,
-           this, &MainWindow::onAllProfilesChanged );
+           this, [this]() {
+    if ( m_initializing ) return;
+    onAllProfilesChanged();
+  } );
 
   const auto manualCoolerChanged = [this](bool automatic, const QString &message) {
     if (m_currentLoadedProfile == m_profileManager->activeProfileId()) {
@@ -2068,7 +2075,8 @@ void MainWindow::refreshModeButtonAction()
         updateExperimentalLockState();
         return;
       }
-      const QJsonDocument doc = QJsonDocument::fromJson( QByteArray::fromStdString( *rawJson ) );
+      const QJsonDocument doc = QJsonDocument::fromJson(
+        QByteArray::fromRawData( rawJson->data(), static_cast< qsizetype >( rawJson->size() ) ) );
       if ( !doc.isObject() )
       {
         m_syncedHotkeyKeys.clear();
@@ -2399,6 +2407,7 @@ void MainWindow::onActiveProfileIndexChanged()
     m_profileCombo->blockSignals( false );
   }
   m_selectedProfileIndex = activeIndex;
+  updateButtonStates();
 }
 
 // Profile detail control slot implementations
@@ -3094,7 +3103,11 @@ void MainWindow::applyWaterCoolerSupported( bool supported )
   if ( m_autoWaterControlCheckBox )
     m_autoWaterControlCheckBox->setVisible( supported );
   if ( m_dashboardTab )
+  {
     m_dashboardTab->setWaterCoolerSupported( supported );
+    if ( supported )
+      m_dashboardTab->refreshWaterCoolerStatus();
+  }
 }
 
 void MainWindow::applyHwpDynamicBoostSupported( bool supported )
@@ -3186,7 +3199,7 @@ void MainWindow::fetchStartupCapabilities()
 
   // Route all startup capability queries through readUccdBatch (kMaxBatchInFlight = 4)
   // so startup never fires an unthrottled D-Bus burst against uccd's per-sender Polkit cap.
-  const QStringList capabilityMethods = {
+  QStringList capabilityMethods = {
     QStringLiteral( "GetWaterCoolerSupported" ),
     QStringLiteral( "GetWaterCoolerAvailable" ),
     QStringLiteral( "GetHwpDynamicBoostSupported" ),
@@ -3196,9 +3209,10 @@ void MainWindow::fetchStartupCapabilities()
     QStringLiteral( "GetNVIDIAPowerCTRLMaxPowerLimit" ),
     QStringLiteral( "GetDisplayModesJSON" ),
     QStringLiteral( "GetCpuFrequencyLimitsJSON" ),
-    QStringLiteral( "GetPowerDeviceSettingsJSON" ),
-    QStringLiteral( "GetSystemInfoJSON" )
+    QStringLiteral( "GetPowerDeviceSettingsJSON" )
   };
+  if ( !m_systemInfoLoaded )
+    capabilityMethods.append( QStringLiteral( "GetSystemInfoJSON" ) );
 
   refreshModeButtonAction();
   refreshMuxState();
@@ -3227,6 +3241,7 @@ void MainWindow::fetchStartupCapabilities()
         values.value( QStringLiteral( "GetSystemInfoJSON" ) ).toString().toUtf8() );
       if ( sysDoc.isObject() )
       {
+        m_systemInfoLoaded = true;
         const QJsonObject sysObj = sysDoc.object();
         applyTccCapabilities(
           sysObj.value( "tccSupported" ).toBool( false ),
@@ -3266,6 +3281,11 @@ void MainWindow::fetchStartupCapabilities()
         m_ctgpValueLabel->setText( QString::number( m_ctgpSlider->value() ) + " W" );
     }
 
+    const std::optional< QJsonObject > loadedProfileObj =
+      ( !m_profileChanged && !m_currentLoadedProfile.isEmpty() && m_profileManager )
+        ? m_profileManager->profileObjectById( m_currentLoadedProfile )
+        : std::nullopt;
+
     if ( values.contains( QStringLiteral( "GetCpuFrequencyLimitsJSON" ) ) )
     {
       const QJsonDocument limDoc = QJsonDocument::fromJson(
@@ -3284,6 +3304,18 @@ void MainWindow::fetchStartupCapabilities()
           m_minFrequencySlider->setMaximum( m_cpuMaxFreqKHz );
           m_maxFrequencySlider->setMinimum( m_cpuMinFreqKHz );
           m_maxFrequencySlider->setMaximum( m_cpuMaxFreqKHz );
+          if ( loadedProfileObj )
+          {
+            const QJsonObject cpuObj = loadedProfileObj->value( QStringLiteral( "cpu" ) ).toObject();
+            const int reqMinKHz = cpuObj.contains( QStringLiteral( "scalingMinFrequency" ) )
+              ? cpuObj.value( QStringLiteral( "scalingMinFrequency" ) ).toInt( -1 ) : -1;
+            const int reqMaxKHz = cpuObj.contains( QStringLiteral( "scalingMaxFrequency" ) )
+              ? cpuObj.value( QStringLiteral( "scalingMaxFrequency" ) ).toInt( -1 ) : -1;
+            if ( reqMinKHz >= 0 )
+              m_minFrequencySlider->setValue( reqMinKHz );
+            if ( reqMaxKHz >= 0 )
+              m_maxFrequencySlider->setValue( reqMaxKHz );
+          }
           if ( m_minFrequencyValue )
             m_minFrequencyValue->setText( formatFreqGHz( m_minFrequencySlider->value() ) );
           if ( m_maxFrequencyValue )
@@ -3302,6 +3334,20 @@ void MainWindow::fetchStartupCapabilities()
       if ( pdLid.contains( "turnOffWaterCoolerLedOnLidClose" ) )
         m_cachedDefaultLidOffWcLed = pdLid.value( "turnOffWaterCoolerLedOnLidClose" ).toBool( false );
       m_lidDefaultsLoaded = true;
+      if ( loadedProfileObj )
+      {
+        const QJsonObject lidObj = loadedProfileObj->value( QStringLiteral( "lid" ) ).toObject();
+        if ( m_profileLidOffKbd && !lidObj.contains( QStringLiteral( "turnOffKeyboardBacklightOnLidClose" ) ) )
+        {
+          const QSignalBlocker b( m_profileLidOffKbd );
+          m_profileLidOffKbd->setChecked( m_cachedDefaultLidOffKbd );
+        }
+        if ( m_profileLidOffWcLed && !lidObj.contains( QStringLiteral( "turnOffWaterCoolerLedOnLidClose" ) ) )
+        {
+          const QSignalBlocker b( m_profileLidOffWcLed );
+          m_profileLidOffWcLed->setChecked( m_cachedDefaultLidOffWcLed );
+        }
+      }
     }
 
     if ( values.contains( QStringLiteral( "GetDisplayModesJSON" ) ) )
@@ -3573,7 +3619,7 @@ QString MainWindow::buildProfileJSON() const
     profileObj["lid"] = lidObj;
   }
 
-  return QString::fromUtf8( QJsonDocument( profileObj ).toJson() );
+  return QString::fromUtf8( QJsonDocument( profileObj ).toJson( QJsonDocument::Compact ) );
 }
 
 void MainWindow::onApplyClicked()
@@ -4154,6 +4200,7 @@ void MainWindow::onUccdConnectionChanged( bool connected )
   {
     ++m_capabilitiesGen;
     m_capabilitiesInFlight = false;
+    m_systemInfoLoaded = false;
     ++m_muxGen;
     if ( m_muxBusy && m_muxBootModeCombo && !m_lastMuxBootMode.isEmpty() )
     {
@@ -4212,7 +4259,8 @@ void MainWindow::onUccdConnectionChanged( bool connected )
   }
 
   // Repopulate driver-reported option lists
-  reloadFanProfiles();
+  if ( !m_initializing )
+    reloadFanProfiles();
   populateGovernorCombo();
   populateEppCombo();
   refreshKeyboardLightingState();

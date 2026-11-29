@@ -33,6 +33,7 @@ impl DriverAlertState {
             status
                 .get("message")
                 .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
                 .unwrap_or("Kernel driver unavailable")
         };
 
@@ -95,14 +96,37 @@ pub struct PowerSourceNotice {
 
 #[derive(Debug, Default, Clone)]
 pub struct PowerSourceAlertState {
-    source: String,
-    announced: String,
+    source: &'static str,
+    announced: &'static str,
 }
 
 impl PowerSourceAlertState {
     pub fn reset(&mut self) {
-        self.source.clear();
-        self.announced.clear();
+        self.source = "";
+        self.announced = "";
+    }
+
+    /// Returns `true` if the transition should schedule the debounce timer.
+    pub fn on_policy_value(&mut self, val: &Value) -> bool {
+        let Some(src) = val.get("real_power_source").and_then(|v| v.as_str()) else {
+            return false;
+        };
+        let normalized = match src {
+            "ac" => "ac",
+            "bat" => "bat",
+            "type_c" => "type_c",
+            _ => return false,
+        };
+        if self.source.is_empty() {
+            self.source = normalized;
+            self.announced = normalized;
+            return false;
+        }
+        if self.source == normalized {
+            return false;
+        }
+        self.source = normalized;
+        true
     }
 
     /// Returns `true` if the transition should schedule the debounce timer.
@@ -110,31 +134,15 @@ impl PowerSourceAlertState {
         let Ok(val) = serde_json::from_str::<Value>(json) else {
             return false;
         };
-        let Some(src) = val.get("real_power_source").and_then(|v| v.as_str()) else {
-            return false;
-        };
-        if !matches!(src, "ac" | "bat" | "type_c") {
-            return false;
-        }
-        if self.source.is_empty() {
-            self.source.push_str(src);
-            self.announced.push_str(src);
-            return false;
-        }
-        if self.source == src {
-            return false;
-        }
-        self.source.clear();
-        self.source.push_str(src);
-        true
+        self.on_policy_value(&val)
     }
 
     pub fn take_pending_notice(&mut self, read_only_preview: bool) -> Option<PowerSourceNotice> {
         if read_only_preview || self.source == self.announced || self.source.is_empty() {
             return None;
         }
-        self.announced = self.source.clone();
-        Some(match self.source.as_str() {
+        self.announced = self.source;
+        Some(match self.source {
             "bat" => PowerSourceNotice {
                 icon: "battery",
                 title: "Питание от батареи",

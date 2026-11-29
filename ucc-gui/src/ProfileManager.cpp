@@ -106,6 +106,7 @@ ProfileManager::ProfileManager( UccdClient *client, QObject *parent )
     ++m_stateMapSeq;
     ++m_customFanProfilesGen;
     ++m_customKeyboardProfilesGen;
+    m_builtinFanProfileCache.clear();
     m_connected = connected;
     if ( connected )
     {
@@ -496,13 +497,6 @@ std::optional< QJsonObject > ProfileManager::profileObjectById( const QString &p
   return std::nullopt;
 }
 
-QString ProfileManager::getProfileDetails( const QString &profileId )
-{
-  if ( const auto obj = profileObjectById( profileId ) )
-    return QString::fromUtf8( QJsonDocument( *obj ).toJson( QJsonDocument::Compact ) );
-  return QString();
-}
-
 // Profile changed signal (from daemon)
 
 void ProfileManager::onProfileChanged( const std::string &profileId,
@@ -729,7 +723,9 @@ void ProfileManager::loadCustomProfilesFromSettings()
   if ( auto settingsJson = m_client->getSettingsJSON() )
   {
     QJsonParseError parseErr;
-    const QJsonDocument doc = QJsonDocument::fromJson( QByteArray::fromStdString( *settingsJson ), &parseErr );
+    const QJsonDocument doc = QJsonDocument::fromJson(
+      QByteArray::fromRawData( settingsJson->data(), static_cast< qsizetype >( settingsJson->size() ) ),
+      &parseErr );
     if ( parseErr.error == QJsonParseError::NoError && doc.isObject() )
     {
       const QJsonObject settingsObj = doc.object();
@@ -748,6 +744,7 @@ void ProfileManager::loadCustomProfilesFromSettings()
 
 void ProfileManager::loadBuiltinFanProfiles()
 {
+  m_builtinFanProfileCache.clear();
   if ( !m_client || !m_client->isConnected() ) return;
 
   if ( auto json = m_client->getFanProfilesJSON() )
@@ -781,9 +778,19 @@ QString ProfileManager::getFanProfile( const QString &fanProfileId )
        !customJson.isEmpty() )
     return customJson;
 
+  // Check built-in fan profile cache before querying daemon
+  if ( const auto it = m_builtinFanProfileCache.constFind( fanProfileId );
+       it != m_builtinFanProfileCache.constEnd() )
+    return *it;
+
   // Fall back to daemon-provided built-in profiles
   if ( auto json = m_client->getFanProfile( fanProfileId.toStdString() ) )
-    return QString::fromStdString( *json );
+  {
+    const QString result = QString::fromStdString( *json );
+    if ( !result.isEmpty() && result != QLatin1String( "{}" ) )
+      m_builtinFanProfileCache.insert( fanProfileId, result );
+    return result;
+  }
 
   return "{}";
 }

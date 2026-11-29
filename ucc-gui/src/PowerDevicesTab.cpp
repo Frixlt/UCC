@@ -13,6 +13,7 @@
 #include <QSignalBlocker>
 #include <QWheelEvent>
 #include <algorithm>
+#include <utility>
 
 namespace ucc {
 namespace {
@@ -290,19 +291,23 @@ void PowerDevicesTab::applySettingsDocument(const QJsonDocument &document) {
     populateSelector(m_cpuCombos[static_cast<size_t>(row)][2],kAspms,policy[QStringLiteral("aspm")].toString(),true);
   }
 
-  QVector<QJsonObject> sortedEntries;
+  QVector<std::pair<int, QJsonObject>> sortedEntries;
   const auto rawDevices=m_settings[QStringLiteral("devices")].toArray();
   sortedEntries.reserve(rawDevices.size());
-  for(const auto &val:rawDevices) sortedEntries.push_back(val.toObject());
-  std::stable_sort(sortedEntries.begin(),sortedEntries.end(),[](const QJsonObject &a,const QJsonObject &b){
-    return devicePinPriority(a) < devicePinPriority(b);
+  for(const auto &val:rawDevices) {
+    QJsonObject obj=val.toObject();
+    const int priority=devicePinPriority(obj);
+    sortedEntries.push_back({priority, std::move(obj)});
+  }
+  std::stable_sort(sortedEntries.begin(),sortedEntries.end(),[](const auto &a,const auto &b){
+    return a.first < b.first;
   });
   m_entries=QJsonArray();
   m_rowMeta.clear();
   m_rowMeta.reserve(sortedEntries.size());
   m_rowByPath.clear();
   m_rowByPath.reserve(sortedEntries.size());
-  for(const auto &obj:sortedEntries) m_entries.append(obj);
+  for(const auto &entry:sortedEntries) m_entries.append(entry.second);
 
   static const QStringList kPciUsbVals = {QStringLiteral("on"), QStringLiteral("auto")};
   static const QStringList kWifiVals = {QStringLiteral("off"), QStringLiteral("on")};
@@ -463,6 +468,7 @@ void PowerDevicesTab::filter() {
 }
 
 void PowerDevicesTab::showStatus(const QString &json) {
+  if(m_busy || !m_available || !m_client || !m_client->isConnected()) return;
   const auto status=QJsonDocument::fromJson(json.toUtf8()).object();
   if(status.isEmpty()) {
     const QString emptyText=QStringLiteral("No application results yet");

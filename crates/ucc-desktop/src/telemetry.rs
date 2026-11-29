@@ -76,9 +76,16 @@ impl SessionReader {
     }
 
     pub fn read_trimmed(path: &Path) -> String {
-        fs::read_to_string(path)
-            .map(|s| s.trim().to_string())
-            .unwrap_or_default()
+        let Ok(mut s) = fs::read_to_string(path) else {
+            return String::new();
+        };
+        let end = s.trim_end().len();
+        s.truncate(end);
+        let start = s.len() - s.trim_start().len();
+        if start > 0 {
+            s.drain(..start);
+        }
+        s
     }
 
     fn read_number(path: &Path) -> Option<f64> {

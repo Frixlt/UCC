@@ -1,7 +1,7 @@
 //! Keyboard command implementation.
 
 use crate::cli::KeyboardAction;
-use crate::client::{rpc_read_json, with_rpc_timeout, CliClient};
+use crate::client::{rpc_read_json, with_rpc_timeout, CliClient, LocalAssignments};
 use crate::format::*;
 use crate::outln;
 use serde_json::{json, Value};
@@ -227,7 +227,13 @@ pub async fn run_keyboard(
         }
         KeyboardAction::Profiles => {
             let (assignments, raw_res) = tokio::join!(
-                client.load_local_assignments(),
+                async {
+                    if json_mode {
+                        LocalAssignments::default()
+                    } else {
+                        client.load_local_assignments().await
+                    }
+                },
                 with_rpc_timeout(client.proxy().get_custom_keyboard_profiles_json()),
             );
             let raw = raw_res.map_err(|err| {

@@ -25,8 +25,6 @@
 #include <QLabel>
 #include <QSlider>
 #include <QCheckBox>
-#include <QRadioButton>
-#include <QButtonGroup>
 #include <QTabWidget>
 #include <QPushButton>
 #include <QTextEdit>
@@ -34,9 +32,6 @@
 #include <QListWidget>
 #include "CpuCoreSelectionWidget.hpp"
 #include <QLineEdit>
-#include <QInputDialog>
-#include <QColorDialog>
-#include <QStackedWidget>
 #include <QtWidgets/QTableWidget>
 #include <memory>
 #include "ProfileManager.hpp"
@@ -308,6 +303,7 @@ namespace ucc
     int m_tccMaxC = 105;
     int m_gpuDefaultPowerLimit = 0;  // Default GPU power limit in watts, queried from daemon
     int m_gpuMaxPowerLimit = 0;      // Max GPU power limit in watts, queried from daemon
+    bool m_systemInfoLoaded = false;
     bool m_cpuFreqLimitsLoaded = false;
     bool m_lidDefaultsLoaded = false;
     bool m_capabilitiesInFlight = false;

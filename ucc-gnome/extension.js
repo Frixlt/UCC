@@ -106,13 +106,14 @@ function unwrapQByteArray(raw) {
 const UccIndicator = GObject.registerClass(
 class UccIndicator extends PanelMenu.Button {
 
-    _init(extensionObj) {
+    _init() {
         super._init(0.5, 'UCC');
-        this._ext = extensionObj;
         this._destroyed = false;
         this._connectionGeneration = 0;
         this._pendingReads = new Map();
         this._updatingControls = false;
+        this._lastBrightnessSent = null;
+        this._lastWcFanSent = null;
 
         // Panel icon - use the project's own tray icon (installed to share/pixmaps)
         this._icon = new St.Icon({
@@ -155,17 +156,24 @@ class UccIndicator extends PanelMenu.Button {
             wcAutoControl: true,
             wcFanPercent: 50,
             wcPumpVoltageCode: 4,
-            wcLedEnabled: true,
+            wcLedEnabled: false,
             wcLedR: 255, wcLedG: 0, wcLedB: 0, wcLedMode: 0,
         };
+
+        // Timers
+        this._fastTimerId = 0;
+        this._slowTimerId = 0;
 
         // Build the popup UI
         this._buildPopup();
         this._menuOpenChangedId = this.menu.connect('open-state-changed', (_menu, open) => {
             if (open && !this._destroyed && this.visible) {
-                this._startTimers();
-                if ((!this._activeTab || this._activeTab === 'dashboard')) this._pollMetrics();
-                this._pollSlowState();
+                if (this._state.connected) {
+                    this._startTimers();
+                    if (!this._profilesLoaded) this._loadProfiles();
+                    if (!this._activeTab || this._activeTab === 'dashboard') this._pollMetrics();
+                    this._pollSlowState();
+                }
             } else if (!open) {
                 this._stopTimers();
             }
@@ -178,14 +186,20 @@ class UccIndicator extends PanelMenu.Button {
             this._pendingReads.clear();
             this._capabilitiesLoaded = false;
             this._profilesLoaded = false;
+            this._lastBrightnessSent = null;
+            this._lastWcFanSent = null;
             this._state.connected = connected;
             this._updateConnectionUI();
             if (connected) {
                 this._loadCapabilities();
-                this._loadProfiles();
-                this._pollMetrics();
-                this._pollSlowState();
+                if (this.menu?.isOpen) {
+                    this._startTimers();
+                    this._loadProfiles();
+                    if (!this._activeTab || this._activeTab === 'dashboard') this._pollMetrics();
+                    this._pollSlowState();
+                }
             } else {
+                this._stopTimers();
                 this._resetDisconnectedMetrics();
             }
         });
@@ -194,10 +208,6 @@ class UccIndicator extends PanelMenu.Button {
         this._uccrcPath = GLib.build_filenamev([GLib.get_home_dir(), '.config', 'uccrc']);
         this._uccrcMonitor = null;
         this._startUccrcMonitor();
-
-        // Timers
-        this._fastTimerId = 0;
-        this._slowTimerId = 0;
     }
 
     // Popup layout
@@ -474,6 +484,8 @@ class UccIndicator extends PanelMenu.Button {
         this._brightnessSlider.connect('notify::value', async () => {
             if (this._updatingControls) return;
             const val = Math.round(this._brightnessSlider.value * 100);
+            if (val === this._lastBrightnessSent) return;
+            this._lastBrightnessSent = val;
             const generation = this._connectionGeneration;
             const seq = (this._brightnessReqSeq = (this._brightnessReqSeq ?? 0) + 1);
             this._brightnessValueLabel.text = `${val}%`;
@@ -483,6 +495,7 @@ class UccIndicator extends PanelMenu.Button {
                 this._state.displayBrightness = val;
             } else {
                 const prev = this._state.displayBrightness;
+                this._lastBrightnessSent = prev;
                 this._updatingControls = true;
                 try {
                     this._brightnessSlider.value = prev / 100;
@@ -571,6 +584,8 @@ class UccIndicator extends PanelMenu.Button {
         this._wcFanSlider.connect('notify::value', async () => {
             if (this._updatingControls) return;
             const val = Math.round(this._wcFanSlider.value * 100);
+            if (val === this._lastWcFanSent) return;
+            this._lastWcFanSent = val;
             const generation = this._connectionGeneration;
             const seq = (this._wcFanReqSeq = (this._wcFanReqSeq ?? 0) + 1);
             this._wcFanValueLabel.text = `${val}%`;
@@ -580,6 +595,7 @@ class UccIndicator extends PanelMenu.Button {
                 this._state.wcFanPercent = val;
             } else {
                 const prev = this._state.wcFanPercent;
+                this._lastWcFanSent = prev;
                 this._updatingControls = true;
                 try {
                     this._wcFanSlider.value = prev / 100;
@@ -1121,20 +1137,28 @@ class UccIndicator extends PanelMenu.Button {
 
     _pollMetrics() {
         const wcSupported = this._state.waterCoolerSupported !== false;
+        const hasCombinedGpu = 'getGpuMetrics' in this._client && typeof this._client.getGpuMetrics === 'function';
         return this._readState('metrics', () => Promise.all([
             this._client.getCpuTemperature(),
-            this._client.getGpuTemperature(),
             this._client.getCpuFrequency(),
-            this._client.getGpuFrequency(),
             this._client.getCpuPower(),
-            this._client.getGpuPower(),
             this._client.getFanSpeedRPM(),
             this._client.getGpuFanSpeedRPM(),
             this._client.getFanSpeedPercent(),
             this._client.getGpuFanSpeedPercent(),
             wcSupported ? this._client.getWaterCoolerFanSpeed() : Promise.resolve(-1),
             wcSupported ? this._client.getWaterCoolerPumpLevel() : Promise.resolve(-1),
-        ]), ([cpuTemp, gpuTemp, cpuFreq, gpuFreq, cpuPower, gpuPower, cpuFanRPM, gpuFanRPM, cpuFanPct, gpuFanPct, wcFanSpeed, wcPumpLevel]) => {
+            ...(hasCombinedGpu
+                ? [this._client.getGpuMetrics()]
+                : [
+                    this._client.getGpuTemperature(),
+                    this._client.getGpuFrequency(),
+                    this._client.getGpuPower(),
+                ]),
+        ]), ([cpuTemp, cpuFreq, cpuPower, cpuFanRPM, gpuFanRPM, cpuFanPct, gpuFanPct, wcFanSpeed, wcPumpLevel, gpuOrTemp, gpuFreqVal, gpuPowerVal]) => {
+            const { gpuTemp, gpuFreq, gpuPower } = hasCombinedGpu
+                ? (gpuOrTemp ?? { gpuTemp: -1, gpuFreq: -1, gpuPower: -1 })
+                : { gpuTemp: gpuOrTemp, gpuFreq: gpuFreqVal, gpuPower: gpuPowerVal };
             Object.assign(this._state, {cpuTemp, gpuTemp, cpuFreq, gpuFreq, cpuPower, gpuPower, cpuFanRPM, gpuFanRPM, cpuFanPct, gpuFanPct, wcFanSpeed, wcPumpLevel});
             this._updateDashboard();
         });
@@ -1212,6 +1236,7 @@ class UccIndicator extends PanelMenu.Button {
                 if (this._brightnessSlider.opacity !== 255) this._brightnessSlider.opacity = 255;
                 if (br !== s.displayBrightness) {
                     s.displayBrightness = br;
+                    this._lastBrightnessSent = br;
                     this._brightnessSlider.value = br / 100;
                     setLabelText(this._brightnessValueLabel, `${br}%`);
                 }
@@ -1413,7 +1438,7 @@ class UccIndicator extends PanelMenu.Button {
 
 export default class UccExtension extends Extension {
     enable() {
-        this._indicator = new UccIndicator(this);
+        this._indicator = new UccIndicator();
         Main.panel.addToStatusArea('ucc-indicator', this._indicator);
     }
 

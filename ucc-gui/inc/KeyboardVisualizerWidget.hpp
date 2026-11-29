@@ -32,7 +32,6 @@
 #include <QVector>
 #include <QThread>
 #include <vector>
-#include <map>
 
 namespace ucc
 {
@@ -59,11 +58,6 @@ public:
   explicit KeyboardVisualizerWidget( int zones, int maxBrightness = 255, QWidget *parent = nullptr,
                                      bool calibratedLayout = false, const QJsonArray &ledIds = {} );
   ~KeyboardVisualizerWidget() override;
-
-  /**
-   * @brief Load current keyboard backlight states from daemon
-   */
-  void loadCurrentStates( const std::string &statesJSON );
 
   /**
    * @brief Update the colors of keys from JSON state array

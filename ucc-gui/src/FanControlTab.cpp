@@ -84,7 +84,7 @@ void FanControlTab::pollWaterCoolerStatus()
       onConnected();
       // Reflect the running cooler; never send commands while hydrating the UI.
       if (!m_wcPumpBusy && values.contains("GetWaterCoolerPumpLevel") && !m_pumpVoltageCombo->hasFocus()) {
-        const int index = m_pumpVoltageCombo->findData(values.value("GetWaterCoolerPumpLevel"));
+        const int index = m_pumpVoltageCombo->findData(values.value("GetWaterCoolerPumpLevel").toInt());
         if (index >= 0) {
           const QSignalBlocker blocked(m_pumpVoltageCombo);
           m_pumpVoltageCombo->setCurrentIndex(index);
@@ -705,8 +705,6 @@ void FanControlTab::onConnectionStatusChanged( bool connected )
     if ( m_ledOnOffCheckBox )          m_ledOnOffCheckBox->setEnabled( false );
     if ( m_ledModeCombo )              m_ledModeCombo->setEnabled( false );
     if ( m_colorPickerButton )         m_colorPickerButton->setEnabled( false );
-    if ( m_saveFanProfilesButton )     m_saveFanProfilesButton->setEnabled( false );
-    if ( m_copyFanProfileButton )      m_copyFanProfileButton->setEnabled( false );
     updateButtonStates( false );
     if ( wasEnableBusy )
     {

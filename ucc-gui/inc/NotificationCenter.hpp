@@ -30,7 +30,8 @@ private:
   void refresh();
   void updateCardReadState(int row);
   void syncChrome();
-  void refreshBell();
+  void refreshBell(int unread);
+  void refreshBell() { refreshBell(unreadCount()); }
   void openPanel();
   static QWidget *buildCard(const Event &event, QSize &hintOut);
 };

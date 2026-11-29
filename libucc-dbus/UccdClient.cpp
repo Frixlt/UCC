@@ -198,24 +198,13 @@ std::optional< std::vector< std::string > > parseJsonStringArray( const std::opt
 
 void UccdClient::setDisplayBrightnessAsync(int brightness, std::function<void(bool)> ready, QObject *context)
 {
-  const QString method = QStringLiteral("SetDisplayBrightness");
-  if (!mayDispatchUccdMethod(method) || !isConnected()) {
-    if (ready) ready(false);
-    return;
-  }
-  QObject *owner = context ? context : this;
-  QDBusMessage msg = QDBusMessage::createMethodCall(dbusService(), dbusPath(), dbusInterface(), method);
-  msg.setArguments({ brightness });
-  msg.setAutoStartService(false);
-  auto *watcher = new QDBusPendingCallWatcher(
-    QDBusConnection::systemBus().asyncCall(msg, methodTimeoutMs(method)), owner);
-  QPointer<QObject> guard(owner);
-  connectWatcherOnce(watcher, owner, [guard, ready = std::move(ready)](QDBusPendingCallWatcher *finished) {
-    const QDBusPendingReply<bool> reply = *finished;
-    finished->deleteLater();
-    if (!guard || !ready) return;
-    ready(!reply.isError() && reply.value());
-  });
+  callBoolAsync(
+    QStringLiteral("SetDisplayBrightness"),
+    { brightness },
+    context,
+    [ready = std::move(ready)](bool ok, const QString &) {
+      if (ready) ready(ok);
+    });
 }
 
 UccdClient::UccdClient( QObject *parent )
@@ -225,7 +214,7 @@ UccdClient::UccdClient( QObject *parent )
   // isServiceRegistered() in connectToDaemon(), eliminating the startup TOCTOU
   // window where a registration event could be missed.
   m_serviceWatcher = new QDBusServiceWatcher(
-    kDbusServiceLatin1,
+    dbusService(),
     QDBusConnection::systemBus(),
     QDBusServiceWatcher::WatchForOwnerChange,
     this );
@@ -239,8 +228,6 @@ UccdClient::UccdClient( QObject *parent )
 
   // Initial connection attempt (uccd may not be running yet - that's fine)
   connectToDaemon();
-
-  emit connectionStatusChanged( m_connected );
 }
 
 // Internal helpers
@@ -251,32 +238,32 @@ void UccdClient::subscribeDbusSignals()
   // daemon restarts; track per-signal state to avoid duplicate connects on retry.
   auto bus = QDBusConnection::systemBus();
   if ( !m_dbusSignalsSubscribed[0] )
-    m_dbusSignalsSubscribed[0] = bus.connect( kDbusServiceLatin1, kDbusPathLatin1, kDbusInterfaceLatin1,
-                                              "LightbarSettingsChanged", this,
+    m_dbusSignalsSubscribed[0] = bus.connect( dbusService(), dbusPath(), dbusInterface(),
+                                              QStringLiteral( "LightbarSettingsChanged" ), this,
                                               SIGNAL( lightbarSettingsChanged( QString ) ) );
   if ( !m_dbusSignalsSubscribed[1] )
-    m_dbusSignalsSubscribed[1] = bus.connect( kDbusServiceLatin1, kDbusPathLatin1, kDbusInterfaceLatin1,
-                                              "PowerDeviceStatusChanged", this,
+    m_dbusSignalsSubscribed[1] = bus.connect( dbusService(), dbusPath(), dbusInterface(),
+                                              QStringLiteral( "PowerDeviceStatusChanged" ), this,
                                               SIGNAL( powerDeviceStatusChanged( QString ) ) );
   if ( !m_dbusSignalsSubscribed[2] )
-    m_dbusSignalsSubscribed[2] = bus.connect( kDbusServiceLatin1, kDbusPathLatin1, kDbusInterfaceLatin1,
-                                              "PowerPolicyChanged", this,
+    m_dbusSignalsSubscribed[2] = bus.connect( dbusService(), dbusPath(), dbusInterface(),
+                                              QStringLiteral( "PowerPolicyChanged" ), this,
                                               SIGNAL( powerPolicyChanged( QString ) ) );
   if ( !m_dbusSignalsSubscribed[3] )
-    m_dbusSignalsSubscribed[3] = bus.connect( kDbusServiceLatin1, kDbusPathLatin1, kDbusInterfaceLatin1,
-                                              "ProfileChanged", this,
+    m_dbusSignalsSubscribed[3] = bus.connect( dbusService(), dbusPath(), dbusInterface(),
+                                              QStringLiteral( "ProfileChanged" ), this,
                                               SLOT( onProfileChangedSignal( QString, QString, QString ) ) );
   if ( !m_dbusSignalsSubscribed[4] )
-    m_dbusSignalsSubscribed[4] = bus.connect( kDbusServiceLatin1, kDbusPathLatin1, kDbusInterfaceLatin1,
-                                              "PowerStateChanged", this,
+    m_dbusSignalsSubscribed[4] = bus.connect( dbusService(), dbusPath(), dbusInterface(),
+                                              QStringLiteral( "PowerStateChanged" ), this,
                                               SLOT( onPowerStateChangedSignal( QString ) ) );
   if ( !m_dbusSignalsSubscribed[5] )
-    m_dbusSignalsSubscribed[5] = bus.connect( kDbusServiceLatin1, kDbusPathLatin1, kDbusInterfaceLatin1,
-                                              "ModeReapplyPendingChanged", this,
+    m_dbusSignalsSubscribed[5] = bus.connect( dbusService(), dbusPath(), dbusInterface(),
+                                              QStringLiteral( "ModeReapplyPendingChanged" ), this,
                                               SIGNAL( modeReapplyPendingChanged( bool ) ) );
   if ( !m_dbusSignalsSubscribed[6] )
-    m_dbusSignalsSubscribed[6] = bus.connect( kDbusServiceLatin1, kDbusPathLatin1, kDbusInterfaceLatin1,
-                                              "WaterCoolerStatusChanged", this,
+    m_dbusSignalsSubscribed[6] = bus.connect( dbusService(), dbusPath(), dbusInterface(),
+                                              QStringLiteral( "WaterCoolerStatusChanged" ), this,
                                               SIGNAL( waterCoolerStatusChanged( QString ) ) );
 }
 
@@ -289,7 +276,7 @@ void UccdClient::connectToDaemon()
   // file the bus would auto-start uccd during the introspection call that
   // QDBusInterface performs in its constructor.
   if ( auto *busIface = QDBusConnection::systemBus().interface();
-       !busIface || !busIface->isServiceRegistered( kDbusServiceLatin1 ) )
+       !busIface || !busIface->isServiceRegistered( dbusService() ) )
   {
     m_connected = false;
     m_interface.reset();  // no interface while disconnected
@@ -299,7 +286,7 @@ void UccdClient::connectToDaemon()
 
   // The service is running - safe to introspect without triggering activation.
   // Do NOT pass a parent to QDBusInterface - unique_ptr owns its lifetime.
-  QString destination = kDbusServiceLatin1;
+  QString destination = dbusService();
   if (readOnlyPreview) {
     destination = QDBusConnection::systemBus().interface()->serviceOwner(destination).value();
     if (destination.isEmpty()) { m_connected = false; m_interface.reset(); return; }
@@ -307,8 +294,8 @@ void UccdClient::connectToDaemon()
   // A unique owner cannot activate a replacement daemon during a preview read.
   m_interface = std::make_unique< QDBusInterface >(
     destination,
-    kDbusPathLatin1,
-    kDbusInterfaceLatin1,
+    dbusPath(),
+    dbusInterface(),
     QDBusConnection::systemBus() );
 
   m_connected = m_interface->isValid();
