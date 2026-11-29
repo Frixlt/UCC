@@ -1239,11 +1239,19 @@ impl DaemonRuntime {
         let handoff_guard = register_in_flight_shutdown(&self.bus_name);
 
         // Unexport objects and release the public well-known name BEFORE slow hardware cleanup
-        // so clients/shared connections observe clean D-Bus teardown even under tight timeouts.
-        let _ = tokio::time::timeout_at(deadline, unregister_uccd_paths(&self.connection)).await;
+        // so clients/shared connections observe clean D-Bus teardown even under tight timeouts,
+        // while bounding D-Bus teardown so a stalled dbus-daemon cannot starve hardware restore.
+        let dbus_remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let dbus_step_budget = (dbus_remaining / 4)
+            .min(Duration::from_secs(2))
+            .max(Duration::from_millis(50).min(dbus_remaining));
+        let unreg_deadline = (tokio::time::Instant::now() + dbus_step_budget).min(deadline);
+        let _ =
+            tokio::time::timeout_at(unreg_deadline, unregister_uccd_paths(&self.connection)).await;
         if tokio::time::Instant::now() < deadline {
+            let rel_deadline = (tokio::time::Instant::now() + dbus_step_budget).min(deadline);
             let _ = tokio::time::timeout_at(
-                deadline,
+                rel_deadline,
                 self.connection.release_name(self.bus_name.as_str()),
             )
             .await;

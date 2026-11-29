@@ -538,7 +538,7 @@ impl LiveUccdBackend {
                 return false;
             }
             if let Some(prev) = prev_brightness {
-                if !self.set_display_brightness_internal(prev) {
+                if !self.set_display_brightness_internal_checked(prev, true) {
                     warn!(prev, "Failed restoring display brightness during rollback");
                     ok = false;
                 }
@@ -1205,6 +1205,7 @@ impl LiveUccdBackend {
                         *self.write_rw(&self.temp_profile_name) = Some(id.clone());
                     }
                 }
+                self.profile_commit_epoch.fetch_add(1, Ordering::SeqCst);
             }
             if emit_signal {
                 self.emit_profile_changed(&committed_profile);
@@ -2186,8 +2187,9 @@ impl LiveUccdBackend {
                 hw_ctgp,
                 hw_kb,
             });
-            self.record_committed_charging_for_profile(&committed_profile);
-            self.charging_op_seq.fetch_add(1, Ordering::SeqCst);
+            if self.charging_write_seq.load(Ordering::SeqCst) == post_phase2_charging_seq {
+                self.record_committed_charging_for_profile(&committed_profile);
+            }
         }
 
         let decision = self.current_decision();
@@ -2296,7 +2298,7 @@ impl LiveUccdBackend {
         };
         let prev_pd_rev = *self.lock_mutex(&self.last_power_device_revision);
         let pd_changed = prev_pd_rev != Some(pd_rev);
-        if prev_state.is_none() || force_apply {
+        if force_apply {
             *self.lock_mutex(&self.reconcile_backoff) = None;
         } else {
             let mut slot = self.lock_mutex(&self.reconcile_backoff);

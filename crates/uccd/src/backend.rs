@@ -259,10 +259,15 @@ impl Drop for HardwareOpGuard {
 #[derive(Debug, Clone, Default)]
 pub(super) struct ChargingCommittedState {
     pub(super) start_threshold: Option<u8>,
+    pub(super) start_seq: u64,
     pub(super) end_threshold: Option<u8>,
+    pub(super) end_seq: u64,
     pub(super) charge_type: Option<String>,
+    pub(super) charge_type_seq: u64,
     pub(super) charging_profile: Option<String>,
+    pub(super) charging_profile_seq: u64,
     pub(super) charging_priority: Option<String>,
+    pub(super) charging_priority_seq: u64,
 }
 
 #[derive(Debug, Default)]
@@ -281,11 +286,6 @@ impl ChargingOpSeqs {
         self.charge_type.fetch_add(delta, order);
         self.charging_profile.fetch_add(delta, order);
         self.charging_priority.fetch_add(delta, order);
-    }
-
-    pub(super) fn fetch_add(&self, delta: u64, order: Ordering) -> u64 {
-        self.bump_all(delta, order);
-        0
     }
 }
 
@@ -453,6 +453,7 @@ pub struct LiveUccdBackend {
     pub(super) charging_op_seq: ChargingOpSeqs,
     pub(super) ctgp_write_seq: AtomicU64,
     pub(super) kb_write_seq: AtomicU64,
+    pub(super) kb_settings_commit_seq: AtomicU64,
     pub(super) sleep_state_pending_clear: AtomicBool,
     pub(super) cpu_reapply_attempts: AtomicU32,
     pub(super) in_flight_tdp_baselines: Mutex<Vec<(u64, usize, i32)>>,
@@ -671,6 +672,7 @@ impl LiveUccdBackend {
             charging_op_seq: ChargingOpSeqs::default(),
             ctgp_write_seq: AtomicU64::new(0),
             kb_write_seq: AtomicU64::new(0),
+            kb_settings_commit_seq: AtomicU64::new(0),
             sleep_state_pending_clear: AtomicBool::new(false),
             cpu_reapply_attempts: AtomicU32::new(0),
             in_flight_tdp_baselines: Mutex::new(Vec::new()),

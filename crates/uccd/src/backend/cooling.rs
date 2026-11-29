@@ -867,7 +867,7 @@ impl LiveUccdBackend {
                         .iter()
                         .flatten()
                         .copied()
-                        .filter(|t| (1..=150).contains(t))
+                        .filter(|t| *t >= 1)
                         .max(),
                 ),
                 None => (false, None),
@@ -878,7 +878,7 @@ impl LiveUccdBackend {
         }
         if let Some(live_temp) = (0..self.capabilities.device.number_of_fans)
             .filter_map(|i| self.platform.read_fan_temp(i).ok())
-            .filter(|t| (1..=150).contains(t))
+            .filter(|t| *t >= 1)
             .max()
         {
             return live_temp;
@@ -1040,41 +1040,44 @@ impl LiveUccdBackend {
             0..=3 => mode_val,
             _ => 0,
         };
-        let Some(prev_led) = self.update_settings(|s| {
-            let prev = s.water_cooler_led.clone();
-            s.water_cooler_led = Some(serde_json::json!({
-                "red": r,
-                "green": g,
-                "blue": b,
-                "ledMode": persisted_mode,
-            }));
-            Some(prev)
-        }) else {
+        let blank_wc = self.effective_lid_lighting_policy().1;
+        let mut ok = false;
+        let Some(prev_led) = self.update_settings_with_commit(
+            |s| {
+                let prev = s.water_cooler_led.clone();
+                s.water_cooler_led = Some(serde_json::json!({
+                    "red": r,
+                    "green": g,
+                    "blue": b,
+                    "ledMode": persisted_mode,
+                }));
+                Some(prev)
+            },
+            |_| {
+                let mut cooler = self.lock_mutex(&self.cooler_controller);
+                ok = if self.is_lid_closed() && blank_wc {
+                    let res = cooler.turn_off_led().is_ok();
+                    if res {
+                        *self.lock_mutex(&self.lid_saved_wc_rgb) =
+                            Some(ucc_hardware::RgbTarget::Color {
+                                red: r,
+                                green: g,
+                                blue: b,
+                                state,
+                            });
+                    }
+                    res
+                } else {
+                    let res = cooler.set_rgb(r, g, b, state).is_ok();
+                    if res {
+                        *self.lock_mutex(&self.lid_saved_wc_rgb) = None;
+                    }
+                    res
+                };
+            },
+        ) else {
             warn!("Failed to persist water_cooler_led color preference to settings");
             return false;
-        };
-        let blank_wc = self.effective_lid_lighting_policy().1;
-        let ok = {
-            let mut cooler = self.lock_mutex(&self.cooler_controller);
-            if self.is_lid_closed() && blank_wc {
-                let res = cooler.turn_off_led().is_ok();
-                if res {
-                    *self.lock_mutex(&self.lid_saved_wc_rgb) =
-                        Some(ucc_hardware::RgbTarget::Color {
-                            red: r,
-                            green: g,
-                            blue: b,
-                            state,
-                        });
-                }
-                res
-            } else {
-                let res = cooler.set_rgb(r, g, b, state).is_ok();
-                if res {
-                    *self.lock_mutex(&self.lid_saved_wc_rgb) = None;
-                }
-                res
-            }
         };
         if !ok {
             let _ = self.update_settings(|s| {
@@ -1089,21 +1092,24 @@ impl LiveUccdBackend {
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
-        let Some(prev_led) = self.update_settings(|s| {
-            let prev = s.water_cooler_led.clone();
-            s.water_cooler_led = Some(serde_json::json!({ "off": true }));
-            Some(prev)
-        }) else {
+        let mut ok = false;
+        let Some(prev_led) = self.update_settings_with_commit(
+            |s| {
+                let prev = s.water_cooler_led.clone();
+                s.water_cooler_led = Some(serde_json::json!({ "off": true }));
+                Some(prev)
+            },
+            |_| {
+                let mut cooler = self.lock_mutex(&self.cooler_controller);
+                let res = cooler.turn_off_led().is_ok();
+                if res {
+                    *self.lock_mutex(&self.lid_saved_wc_rgb) = None;
+                }
+                ok = res;
+            },
+        ) else {
             warn!("Failed to persist water_cooler_led off preference to settings");
             return false;
-        };
-        let ok = {
-            let mut cooler = self.lock_mutex(&self.cooler_controller);
-            let res = cooler.turn_off_led().is_ok();
-            if res {
-                *self.lock_mutex(&self.lid_saved_wc_rgb) = None;
-            }
-            res
         };
         if !ok {
             let _ = self.update_settings(|s| {

@@ -638,37 +638,38 @@ impl UccdBackend for LiveUccdBackend {
             }
             if self.is_vendor_unsupported() {
                 let phys_src = self.detect_physical_power_source();
-                let dec = self.current_decision_state_for(phys_src);
-                let apply_state = dec.profile_state.as_str().to_string();
-                let phys_fallback = dec.effective.as_str().to_string();
-                let target_profile = {
-                    let s = self.read_rw(&self.settings);
-                    match s.get_active_profile_for_mode_with_fallback(
-                        &apply_state,
-                        Some(&phys_fallback),
-                    ) {
-                        Some(p) => p.clone(),
-                        None => {
-                            let cur = self.read_rw(&self.active_profile).clone();
-                            if s.profiles.contains_key(&cur.id) {
-                                cur
-                            } else {
-                                default_high_performance_profile()
+                let committed_profile = {
+                    let _guard = self.lock_mutex(&self.hw_reconcile_lock);
+                    let dec = self.current_decision_state_for(phys_src);
+                    let apply_state = dec.profile_state.as_str().to_string();
+                    let phys_fallback = dec.effective.as_str().to_string();
+                    let target_profile = {
+                        let s = self.read_rw(&self.settings);
+                        match s.get_active_profile_for_mode_with_fallback(
+                            &apply_state,
+                            Some(&phys_fallback),
+                        ) {
+                            Some(p) => p.clone(),
+                            None => {
+                                let cur = self.read_rw(&self.active_profile).clone();
+                                if s.profiles.contains_key(&cur.id) {
+                                    cur
+                                } else {
+                                    default_high_performance_profile()
+                                }
                             }
                         }
+                    };
+                    if target_profile.validate().is_err() {
+                        return false;
                     }
-                };
-                if target_profile.validate().is_err() {
-                    return false;
-                }
-                let committed_profile = self.resolve_profile_with_fan_preset(&target_profile);
-                {
-                    let _guard = self.lock_mutex(&self.hw_reconcile_lock);
-                    *self.write_rw(&self.active_profile) = committed_profile.clone();
+                    let committed = self.resolve_profile_with_fan_preset(&target_profile);
+                    *self.write_rw(&self.active_profile) = committed.clone();
                     *self.write_rw(&self.temp_profile_name) = None;
                     *self.lock_mutex(&self.last_applied_profile_state) = Some(apply_state);
                     self.profile_commit_epoch.fetch_add(1, Ordering::SeqCst);
-                }
+                    committed
+                };
                 self.emit_profile_changed(&committed_profile);
                 let policy_json = self.current_decision_for(phys_src).status.to_string();
                 *self.lock_mutex(&self.last_policy_json) = Some(policy_json.clone());

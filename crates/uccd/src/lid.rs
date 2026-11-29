@@ -302,6 +302,7 @@ impl WakeupPolicy {
                 if !device_subpath.is_empty()
                     && !device_subpath.split('/').any(|seg| seg.is_empty())
                 {
+                    reject_if_symlink(&self.sys_dir)?;
                     let devices_root = self.sys_dir.join("devices");
                     let mut cur = devices_root.clone();
                     reject_if_symlink(&cur)?;
@@ -424,7 +425,7 @@ pub fn apply_wakeup_policy(
     }
 
     let devices_root = sys_dir.join("devices");
-    if reject_if_symlink(&devices_root).is_ok() {
+    if reject_if_symlink(sys_dir).is_ok() && reject_if_symlink(&devices_root).is_ok() {
         let mut stack: Vec<(PathBuf, usize)> = vec![(devices_root.clone(), 0)];
 
         while let Some((dir, depth)) = stack.pop() {
@@ -479,7 +480,10 @@ pub fn apply_wakeup_policy(
 
     let acpi_dir = proc_dir.join("acpi");
     let acpi_wakeup = proc_dir.join("acpi/wakeup");
-    if reject_if_symlink(&acpi_dir).is_ok() && reject_if_symlink(&acpi_wakeup).is_ok() {
+    if reject_if_symlink(proc_dir).is_ok()
+        && reject_if_symlink(&acpi_dir).is_ok()
+        && reject_if_symlink(&acpi_wakeup).is_ok()
+    {
         if let Ok(content) = sysfs.read(&acpi_wakeup) {
             let mut toggled: HashSet<&str> = HashSet::new();
             for (idx, line) in content.lines().enumerate() {

@@ -371,9 +371,22 @@ impl LiveUccdBackend {
                 if self.is_lid_closed() && blank_kb && has_nonzero_brightness {
                     let deferred_states = if !snap.0.states.is_empty() {
                         Some(snap.0.states.clone())
-                    } else {
+                    } else if snap.1.is_some() {
                         snap.1.clone()
+                    } else {
+                        snap.0.brightness.filter(|&b| b > 0).map(|b| {
+                            vec![ucc_core::KeyboardBacklightState {
+                                brightness: b.min(u32::from(u8::MAX)) as u8,
+                                red: 255,
+                                green: 255,
+                                blue: 255,
+                            }]
+                        })
                     };
+                    if let Some(ref states) = deferred_states {
+                        let dark = Self::blanked_keyboard_states(states);
+                        let _ = ctrl.apply_states(&dark);
+                    }
                     *self.lock_mutex(&self.lid_saved_keyboard_states) = deferred_states;
                     (true, true)
                 } else {
@@ -437,6 +450,7 @@ impl LiveUccdBackend {
             self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
             let hw_res = ctrl.apply_states(&target_states);
             if hw_res.is_ok() {
+                self.kb_settings_commit_seq.fetch_add(1, Ordering::SeqCst);
                 if blanked_under_lid {
                     *self.lock_mutex(&self.lid_saved_keyboard_states) = Some(states);
                 } else {
@@ -774,13 +788,13 @@ impl LiveUccdBackend {
             return false;
         }
         enum KbSettingsOutcome {
-            Committed(String),
+            Committed,
             Superseded,
         }
 
         let passive_mode = self.is_vendor_unsupported();
-        let (prev_kb, blanked_under_lid, write_res, my_seq) = if passive_mode {
-            (None, false, Ok(()), None)
+        let (prev_kb, blanked_under_lid, write_res, my_seq, my_settings_seq) = if passive_mode {
+            (None, false, Ok(()), None, None)
         } else {
             let (blank_kbd_on_lid_close, _) = self.effective_lid_lighting_policy();
             let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
@@ -807,15 +821,24 @@ impl LiveUccdBackend {
             } else {
                 ctrl.apply_states(&states)
             };
-            if write_res.is_ok() {
+            let my_settings_seq = if write_res.is_ok() {
                 if blanked_under_lid {
                     *self.lock_mutex(&self.lid_saved_keyboard_states) = Some(states.clone());
                 } else {
                     *self.lock_mutex(&self.lid_saved_keyboard_states) = None;
                 }
-            }
+                Some(self.kb_settings_commit_seq.fetch_add(1, Ordering::SeqCst) + 1)
+            } else {
+                None
+            };
             let my_seq = self.kb_write_seq.fetch_add(1, Ordering::SeqCst) + 1;
-            (prev_kb, blanked_under_lid, write_res, Some(my_seq))
+            (
+                prev_kb,
+                blanked_under_lid,
+                write_res,
+                Some(my_seq),
+                my_settings_seq,
+            )
         };
         if let Err(err) = write_res {
             tracing::warn!(
@@ -827,30 +850,60 @@ impl LiveUccdBackend {
             return false;
         }
 
-        let is_superseded =
-            || my_seq.is_some_and(|seq| self.kb_write_seq.load(Ordering::SeqCst) != seq);
+        let is_superseded = || {
+            my_settings_seq
+                .is_some_and(|seq| self.kb_settings_commit_seq.load(Ordering::SeqCst) != seq)
+        };
 
-        let active_id = match self.update_settings(|s| {
-            if is_superseded() {
-                return Some(KbSettingsOutcome::Superseded);
-            }
-            s.keyboard_backlight_states = Some(states.clone());
-            let is_temp = self.read_rw(&self.temp_profile_name).is_some();
-            let active_id = self.read_rw(&self.active_profile).id.clone();
-            if !is_temp {
-                if let Some(prof) = s.profiles.get_mut(&active_id) {
-                    if let Some(ref pid) = kb_profile_id {
-                        prof.selected_keyboard_profile = Some(pid.clone());
-                        prof.keyboard.keyboard_profile_id = pid.clone();
-                    } else {
-                        prof.selected_keyboard_profile = None;
-                        prof.keyboard.keyboard_profile_id.clear();
+        let committed_active_id = std::cell::RefCell::new(None::<String>);
+        let mut updated_profile: Option<UccProfile> = None;
+        match self.update_settings_with_commit(
+            |s| {
+                if is_superseded() {
+                    return Some(KbSettingsOutcome::Superseded);
+                }
+                s.keyboard_backlight_states = Some(states.clone());
+                let is_temp = self.read_rw(&self.temp_profile_name).is_some();
+                let active_id = self.read_rw(&self.active_profile).id.clone();
+                if !is_temp {
+                    if let Some(prof) = s.profiles.get_mut(&active_id) {
+                        if let Some(ref pid) = kb_profile_id {
+                            prof.selected_keyboard_profile = Some(pid.clone());
+                            prof.keyboard.keyboard_profile_id = pid.clone();
+                        } else {
+                            prof.selected_keyboard_profile = None;
+                            prof.keyboard.keyboard_profile_id.clear();
+                        }
                     }
                 }
-            }
-            Some(KbSettingsOutcome::Committed(active_id))
-        }) {
-            Some(KbSettingsOutcome::Committed(active_id)) => active_id,
+                *committed_active_id.borrow_mut() = Some(active_id.clone());
+                Some(KbSettingsOutcome::Committed)
+            },
+            |_| {
+                let active_id_guard = committed_active_id.borrow();
+                let Some(ref active_id) = *active_id_guard else {
+                    return;
+                };
+                if is_superseded() {
+                    return;
+                }
+                let mut active = self.write_rw(&self.active_profile);
+                if active.id == *active_id {
+                    if let Some(ref pid) = kb_profile_id {
+                        active.selected_keyboard_profile = Some(pid.clone());
+                        active.keyboard.keyboard_profile_id = pid.clone();
+                        updated_profile = Some(active.clone());
+                    } else if active.selected_keyboard_profile.is_some()
+                        || !active.keyboard.keyboard_profile_id.is_empty()
+                    {
+                        active.selected_keyboard_profile = None;
+                        active.keyboard.keyboard_profile_id.clear();
+                        updated_profile = Some(active.clone());
+                    }
+                }
+            },
+        ) {
+            Some(KbSettingsOutcome::Committed) => {}
             Some(KbSettingsOutcome::Superseded) => return true,
             None => {
                 tracing::warn!(
@@ -861,35 +914,12 @@ impl LiveUccdBackend {
                 }
                 return false;
             }
-        };
+        }
 
         if !passive_mode && !blanked_under_lid && !is_superseded() {
             self.lock_mutex(&self.lightbar_ctrl).keyboard_changed();
         }
-
-        let updated = {
-            let mut active = self.write_rw(&self.active_profile);
-            if is_superseded() {
-                None
-            } else if active.id == active_id {
-                if let Some(ref pid) = kb_profile_id {
-                    active.selected_keyboard_profile = Some(pid.clone());
-                    active.keyboard.keyboard_profile_id = pid.clone();
-                    Some(active.clone())
-                } else if active.selected_keyboard_profile.is_some()
-                    || !active.keyboard.keyboard_profile_id.is_empty()
-                {
-                    active.selected_keyboard_profile = None;
-                    active.keyboard.keyboard_profile_id.clear();
-                    Some(active.clone())
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        };
-        if let Some(updated) = updated {
+        if let Some(updated) = updated_profile {
             self.emit_profile_changed(&updated);
         }
         true

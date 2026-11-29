@@ -278,8 +278,8 @@ impl LiveUccdBackend {
         val: &str,
         rollback: &mut Vec<(PathBuf, String)>,
     ) -> Result<(), String> {
-        if self.shutdown_wait_expired.load(Ordering::SeqCst) {
-            return Err("Shutdown deadline expired".to_string());
+        if self.write_aborted_by_shutdown() {
+            return Err("Shutdown in progress".to_string());
         }
         let prev = self
             .sysfs
@@ -288,8 +288,8 @@ impl LiveUccdBackend {
         if prev.trim() == val.trim() {
             return Ok(());
         }
-        if self.shutdown_wait_expired.load(Ordering::SeqCst) {
-            return Err("Shutdown deadline expired".to_string());
+        if self.write_aborted_by_shutdown() {
+            return Err("Shutdown in progress".to_string());
         }
         self.sysfs
             .write(path, val)

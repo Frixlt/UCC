@@ -597,7 +597,22 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn set_display_brightness_internal(&self, brightness: i32) -> bool {
-        if !(0..=100).contains(&brightness) || self.write_aborted_by_shutdown() {
+        self.set_display_brightness_internal_checked(brightness, false)
+    }
+
+    pub(super) fn set_display_brightness_internal_checked(
+        &self,
+        brightness: i32,
+        allow_during_shutdown_rollback: bool,
+    ) -> bool {
+        let aborted = || {
+            if allow_during_shutdown_rollback {
+                self.shutdown_wait_expired.load(Ordering::SeqCst)
+            } else {
+                self.write_aborted_by_shutdown()
+            }
+        };
+        if !(0..=100).contains(&brightness) || aborted() {
             return false;
         }
         let Some((dev, max_val, is_amdgpu)) = self.discover_backlight_device() else {
@@ -605,7 +620,7 @@ impl LiveUccdBackend {
         };
         let brightness_path = dev.join("brightness");
         let prev_raw = self.sysfs.read(&brightness_path).ok();
-        if self.write_aborted_by_shutdown() {
+        if aborted() {
             return false;
         }
         let mut raw = ((f64::from(brightness) / 100.0) * f64::from(max_val))
@@ -651,9 +666,7 @@ impl LiveUccdBackend {
         let deadline = Instant::now() + Duration::from_millis(BACKLIGHT_RAMP_MAX_WAIT_MS as u64);
         let mut step = BACKLIGHT_RAMP_POLL_STEP;
         loop {
-            if self.shutting_down.load(Ordering::SeqCst)
-                || self.shutdown_wait_expired.load(Ordering::SeqCst)
-            {
+            if aborted() {
                 break;
             }
             let read_raw = if has_actual {
@@ -671,9 +684,7 @@ impl LiveUccdBackend {
                 Some(v) if v >= 0 => raw_to_percent(v),
                 _ => -1,
             };
-            if self.shutting_down.load(Ordering::SeqCst)
-                || self.shutdown_wait_expired.load(Ordering::SeqCst)
-            {
+            if aborted() {
                 break;
             }
             if actual < 0 && !dev.exists() {
@@ -690,9 +701,7 @@ impl LiveUccdBackend {
             std::thread::sleep(step.min(remaining));
             step = (step * 2).min(BACKLIGHT_RAMP_MAX_STEP);
         }
-        if !self.shutting_down.load(Ordering::SeqCst)
-            && !self.shutdown_wait_expired.load(Ordering::SeqCst)
-        {
+        if !aborted() {
             if let Some(prev) = prev_raw {
                 let _ = self.sysfs.write(&brightness_path, prev.trim());
             }
@@ -1218,11 +1227,14 @@ impl LiveUccdBackend {
             }
         };
         let mut committed = self.lock_mutex(&self.charging_commit_state);
+        self.charging_op_seq.bump_all(1, Ordering::SeqCst);
         if let Some(v) = profile.charging.start_threshold.or(cfg_start) {
             committed.start_threshold = Some(v);
+            committed.start_seq = self.charging_op_seq.start_threshold.load(Ordering::SeqCst);
         }
         if let Some(v) = profile.charging.end_threshold.or(cfg_end) {
             committed.end_threshold = Some(v);
+            committed.end_seq = self.charging_op_seq.end_threshold.load(Ordering::SeqCst);
         }
         if let Some(v) = profile
             .charging
@@ -1232,12 +1244,19 @@ impl LiveUccdBackend {
             .or(cfg_type)
         {
             committed.charge_type = Some(v);
+            committed.charge_type_seq = self.charging_op_seq.charge_type.load(Ordering::SeqCst);
         }
         if let Some(v) = profile.charging.charging_profile.clone().or(cfg_prof) {
             committed.charging_profile = Some(v);
+            committed.charging_profile_seq =
+                self.charging_op_seq.charging_profile.load(Ordering::SeqCst);
         }
         if let Some(v) = profile.charging.charging_priority.clone().or(cfg_prio) {
             committed.charging_priority = Some(v);
+            committed.charging_priority_seq = self
+                .charging_op_seq
+                .charging_priority
+                .load(Ordering::SeqCst);
         }
     }
 
@@ -1270,11 +1289,16 @@ impl LiveUccdBackend {
             }
             let observed_seq = field_seq.load(Ordering::SeqCst);
             let committed = self.lock_mutex(&self.charging_commit_state).clone();
-            let target = if is_start {
-                committed.start_threshold
+            let (target, committed_seq) = if is_start {
+                (committed.start_threshold, committed.start_seq)
             } else {
-                committed.end_threshold
+                (committed.end_threshold, committed.end_seq)
             };
+            if committed_seq < observed_seq {
+                // Winner `observed_seq` is still in flight and has not committed yet;
+                // do not overwrite its hardware write with a stale committed value.
+                return;
+            }
             let desired = target.unwrap_or_else(|| {
                 let s = self.read_rw(&self.settings);
                 if is_start {
@@ -1304,11 +1328,19 @@ impl LiveUccdBackend {
             }
             let observed_seq = field_seq.load(Ordering::SeqCst);
             let committed = self.lock_mutex(&self.charging_commit_state).clone();
-            let target = match kind {
-                ChargingTokenKind::ChargeType => committed.charge_type,
-                ChargingTokenKind::ChargingProfile => committed.charging_profile,
-                ChargingTokenKind::ChargingPriority => committed.charging_priority,
+            let (target, committed_seq) = match kind {
+                ChargingTokenKind::ChargeType => (committed.charge_type, committed.charge_type_seq),
+                ChargingTokenKind::ChargingProfile => {
+                    (committed.charging_profile, committed.charging_profile_seq)
+                }
+                ChargingTokenKind::ChargingPriority => {
+                    (committed.charging_priority, committed.charging_priority_seq)
+                }
             };
+            if committed_seq < observed_seq {
+                // Winner `observed_seq` is still in flight; do not clobber it with stale state.
+                return;
+            }
             let desired = target.unwrap_or_else(|| {
                 let s = self.read_rw(&self.settings);
                 match kind {
@@ -1348,6 +1380,7 @@ impl LiveUccdBackend {
             }
             return false;
         }
+        let post_write_seq = self.charging_write_seq.load(Ordering::SeqCst);
         if field_seq.load(Ordering::SeqCst) != my_seq {
             self.reconcile_charging_u8_to_committed(path, is_start, prev_hw);
             return false;
@@ -1359,8 +1392,16 @@ impl LiveUccdBackend {
                         return None;
                     }
                     if is_start {
+                        if s.charge_end_threshold.is_some_and(|end| target >= end) {
+                            return None;
+                        }
                         s.charge_start_threshold = Some(target);
                     } else {
+                        if s.charge_start_threshold
+                            .is_some_and(|start| start >= target)
+                        {
+                            return None;
+                        }
                         s.charge_end_threshold = Some(target);
                     }
                     Some(())
@@ -1370,8 +1411,10 @@ impl LiveUccdBackend {
                     if field_seq.load(Ordering::SeqCst) == my_seq {
                         if is_start {
                             committed.start_threshold = Some(target);
+                            committed.start_seq = my_seq;
                         } else {
                             committed.end_threshold = Some(target);
+                            committed.end_seq = my_seq;
                         }
                     }
                 },
@@ -1387,6 +1430,11 @@ impl LiveUccdBackend {
                 self.reconcile_charging_u8_to_committed(path, is_start, prev_hw);
             }
             return false;
+        }
+        if self.charging_write_seq.load(Ordering::SeqCst) != post_write_seq
+            && field_seq.load(Ordering::SeqCst) == my_seq
+        {
+            let _ = self.write_charging_u8_checked(path, target, true);
         }
         true
     }
@@ -1414,6 +1462,7 @@ impl LiveUccdBackend {
             }
             return false;
         }
+        let post_write_seq = self.charging_write_seq.load(Ordering::SeqCst);
         if field_seq.load(Ordering::SeqCst) != my_seq {
             self.reconcile_charging_token_to_committed(path, kind, prev_hw);
             return false;
@@ -1440,13 +1489,16 @@ impl LiveUccdBackend {
                     if field_seq.load(Ordering::SeqCst) == my_seq {
                         match kind {
                             ChargingTokenKind::ChargeType => {
-                                committed.charge_type = Some(target.to_string())
+                                committed.charge_type = Some(target.to_string());
+                                committed.charge_type_seq = my_seq;
                             }
                             ChargingTokenKind::ChargingProfile => {
-                                committed.charging_profile = Some(target.to_string())
+                                committed.charging_profile = Some(target.to_string());
+                                committed.charging_profile_seq = my_seq;
                             }
                             ChargingTokenKind::ChargingPriority => {
-                                committed.charging_priority = Some(target.to_string())
+                                committed.charging_priority = Some(target.to_string());
+                                committed.charging_priority_seq = my_seq;
                             }
                         }
                     }
@@ -1463,6 +1515,11 @@ impl LiveUccdBackend {
                 self.reconcile_charging_token_to_committed(path, kind, prev_hw);
             }
             return false;
+        }
+        if self.charging_write_seq.load(Ordering::SeqCst) != post_write_seq
+            && field_seq.load(Ordering::SeqCst) == my_seq
+        {
+            let _ = self.write_charging_token_checked(path, target, true);
         }
         true
     }
@@ -2056,10 +2113,13 @@ impl LiveUccdBackend {
                 return;
             }
             let seq = field_seq.load(Ordering::SeqCst);
-            let committed = self
-                .lock_mutex(&self.charging_commit_state)
-                .charging_profile
-                .clone();
+            let (committed, committed_seq) = {
+                let st = self.lock_mutex(&self.charging_commit_state);
+                (st.charging_profile.clone(), st.charging_profile_seq)
+            };
+            if committed_seq < seq {
+                return;
+            }
             let target = committed
                 .or_else(|| self.read_rw(&self.settings).charging_profile.clone())
                 .unwrap_or_else(|| fallback.to_string());
@@ -2097,7 +2157,7 @@ impl LiveUccdBackend {
         self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
         let write_ok = self.platform.set_charging_profile(desc).is_ok()
             && self.platform.read_charging_profile().ok().as_deref() == Some(desc);
-        self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
+        let post_write_seq = self.charging_write_seq.fetch_add(1, Ordering::SeqCst) + 1;
         if !write_ok || field_seq.load(Ordering::SeqCst) != my_seq {
             self.restore_platform_charging_or_reconcile(my_seq, prev_hw);
             return false;
@@ -2115,6 +2175,7 @@ impl LiveUccdBackend {
                     let mut st = self.lock_mutex(&self.charging_commit_state);
                     if field_seq.load(Ordering::SeqCst) == my_seq {
                         st.charging_profile = Some(desc.to_string());
+                        st.charging_profile_seq = my_seq;
                     }
                 },
             )
@@ -2122,6 +2183,14 @@ impl LiveUccdBackend {
         if !persisted {
             self.restore_platform_charging_or_reconcile(my_seq, prev_hw);
             return false;
+        }
+        if self.charging_write_seq.load(Ordering::SeqCst) != post_write_seq
+            && field_seq.load(Ordering::SeqCst) == my_seq
+            && !self.shutdown_wait_expired.load(Ordering::SeqCst)
+        {
+            self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
+            let _ = self.platform.set_charging_profile(desc);
+            self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
         }
         true
     }

@@ -244,10 +244,8 @@ impl FanControlLogic {
                 let effective_temp = self
                     .last_effective_temp
                     .unwrap_or_else(|| self.temp_filter.filtered_value());
-                let mut speed = Self::manage_critical_temperature(effective_temp, 0);
-                if speed < 80 {
-                    speed = self.apply_hw_fan_limitations(speed);
-                }
+                let base = self.apply_hw_fan_limitations(0);
+                let speed = Self::manage_critical_temperature(effective_temp, base);
                 let speed = speed.clamp(0, 100) as u8;
                 self.smoothed_speed = Some(f64::from(speed));
                 self.latest_speed_percent = speed;

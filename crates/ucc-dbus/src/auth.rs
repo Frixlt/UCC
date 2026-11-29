@@ -661,19 +661,6 @@ impl PolkitAuthorizer {
         // non-interactive `Read` quotas scoped per D-Bus connection (plus a per-UID ceiling so one
         // UID opening many connections cannot exhaust all global Read permits) (`t_sec_ipc03`).
         let uid_key = format!("{server_guid}:uid:{uid}");
-        let _uid_read_guard = if action == AuthAction::Read {
-            let Some(guard) = UidReadAuthGuard::acquire(&uid_key).await else {
-                tracing::warn!(
-                    "Rejecting Polkit Read check for uid {} (sender '{}'): per-UID Read limit ({MAX_PER_UID_READ_AUTH}) exceeded",
-                    uid,
-                    sender
-                );
-                return false;
-            };
-            Some(guard)
-        } else {
-            None
-        };
         let quota_key = match action {
             AuthAction::Read => format!("{server_guid}:read:{sender}"),
             AuthAction::Control | AuthAction::ManageHardware => uid_key.clone(),
@@ -686,6 +673,19 @@ impl PolkitAuthorizer {
                 action
             );
             return false;
+        };
+        let _uid_read_guard = if action == AuthAction::Read {
+            let Some(guard) = UidReadAuthGuard::acquire(&uid_key).await else {
+                tracing::warn!(
+                    "Rejecting Polkit Read check for uid {} (sender '{}'): per-UID Read limit ({MAX_PER_UID_READ_AUTH}) exceeded",
+                    uid,
+                    sender
+                );
+                return false;
+            };
+            Some(guard)
+        } else {
+            None
         };
 
         let authority = match get_or_create_polkit_proxy(conn).await {
