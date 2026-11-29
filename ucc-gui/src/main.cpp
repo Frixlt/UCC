@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include "MainWindow.hpp"
 #include "PreviewMode.hpp"
@@ -40,7 +41,7 @@ int main( int argc, char *argv[] )
   for ( int i = 1; i < argc; ++i )
   {
 
-    if ( std::string( argv[i] ) == "--display" && i + 1 < argc )
+    if ( std::strcmp( argv[i], "--display" ) == 0 && i + 1 < argc )
     {
       errno = 0;
       char *end = nullptr;
@@ -104,11 +105,15 @@ int main( int argc, char *argv[] )
     if(arguments.contains("--preferences-only")) return 0;
   } else if(arguments.contains("--preferences-only")) {QTextStream(stderr)<<"--preferences-only requires --import-preferences FILE"<<Qt::endl;return 1;}
 
-  const bool startMinimized = !arguments.contains("--show") &&
-      (arguments.contains("--minimized") || ucc::startMinimizedPreference());
+  const bool showRequested = arguments.contains("--show");
+  const bool minimizedRequested = !showRequested && arguments.contains("--minimized");
 #ifdef UCC_PACKAGE_RUST_RUNTIME
-  if (startMinimized)
+  if (minimizedRequested)
     return 0;
+  const bool startMinimized = false;
+#else
+  const bool startMinimized = minimizedRequested ||
+      (!showRequested && ucc::startMinimizedPreference());
 #endif
 
   ucc::GuiInstance instance;

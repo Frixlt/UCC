@@ -370,18 +370,17 @@ private:
   bool m_connected = false;
   std::array< bool, 7 > m_dbusSignalsSubscribed = { false, false, false, false, false, false, false };
 
-  static constexpr const char *DBUS_SERVICE = "com.uniwill.uccd";
-  static constexpr const char *DBUS_PATH = "/com/uniwill/uccd";
-  static constexpr const char *DBUS_INTERFACE = "com.uniwill.uccd";
+  QDBusPendingCallWatcher *callBoolAsyncImpl(
+    const QString &method,
+    const QVariantList &args,
+    QObject *context,
+    std::function< void( bool, const QString & ) > callback,
+    bool allowEmptyReply,
+    const QString &rejectMessage );
 
   // Helper for DBus calls
-  template< typename T >
-  std::optional< T > callMethod( const QString &method ) const;
-
   template< typename T, typename... Args >
   std::optional< T > callMethod( const QString &method, const Args &...args ) const;
-
-  bool callVoidMethod( const QString &method ) const;
 
   template< typename... Args >
   bool callVoidMethod( const QString &method, const Args &...args ) const;

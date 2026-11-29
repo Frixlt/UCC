@@ -26,6 +26,7 @@ import GLib from 'gi://GLib';
 const BUS_NAME    = 'com.uniwill.uccd';
 const OBJECT_PATH = '/com/uniwill/uccd';
 const IFACE_NAME  = 'com.uniwill.uccd';
+const COALESCED_WRITES = new Set(['SetDisplayBrightness', 'SetWaterCoolerFanSpeed']);
 
 /**
  * Asynchronous D-Bus wrapper; daemon delays must never block GNOME Shell.
@@ -155,7 +156,7 @@ export class UccdClient {
     _callVoid(method, args = null, signature = null) {
         // Slider motion may outpace BLE/sysfs writes. Keep one request in flight
         // and only its latest replacement; do not coalesce profile saves/actions.
-        if (!['SetDisplayBrightness', 'SetWaterCoolerFanSpeed'].includes(method))
+        if (!COALESCED_WRITES.has(method))
             return this._request(method, args, signature, true);
         return new Promise(resolve => {
             let state = this._pendingWrites.get(method);
@@ -190,8 +191,7 @@ export class UccdClient {
      * The daemon returns a{sv} -> { speed: a{sv}{timestamp:x, data:i},
      * temp: a{sv}{timestamp:x, data:i} }
      */
-    async _readFanData(method, key) {
-        const outer = await this._call(method);
+    _extractFanData(outer, key) {
         if (!outer) return null;
         const inner = outer[key];
         if (!inner) return null;
@@ -203,6 +203,10 @@ export class UccdClient {
         }
         const v = Number(inner.data);
         return Number.isFinite(v) && v >= 0 ? v : null;
+    }
+
+    async _readFanData(method, key) {
+        return this._extractFanData(await this._call(method), key);
     }
 
     /** Parse a JSON-returning D-Bus method and extract a numeric key. */
@@ -231,9 +235,16 @@ export class UccdClient {
     async getCpuFrequency() { return await this._call('GetCpuFrequencyMHz') ?? -1; }
 
     async getGpuFrequency() {
-        return await this._readJsonNum('GetDGpuInfoValuesJSON', 'coreFrequency')
-            ?? await this._readJsonNum('GetDGpuInfoValuesJSON', 'coreFreq')
-            ?? -1;
+        const raw = await this._call('GetDGpuInfoValuesJSON');
+        if (!raw) return -1;
+        try {
+            const parsed = JSON.parse(raw);
+            for (const key of ['coreFrequency', 'coreFreq']) {
+                const v = parsed[key];
+                if (typeof v === 'number' && v >= 0) return v;
+            }
+        } catch { /* ignore */ }
+        return -1;
     }
 
     async getCpuPower() {
@@ -247,20 +258,23 @@ export class UccdClient {
     }
 
     async getFanSpeedRPM() {
-        return await this._readFanData('GetFanDataCPU', 'realRpm')
-            ?? await this._readFanData('GetFanDataCPU', 'rpm')
+        const outer = await this._call('GetFanDataCPU');
+        return this._extractFanData(outer, 'realRpm')
+            ?? this._extractFanData(outer, 'rpm')
             ?? -1;
     }
 
     async getGpuFanSpeedRPM() {
-        const g1 = await this._readFanData('GetFanDataGPU1', 'realRpm')
-            ?? await this._readFanData('GetFanDataGPU1', 'rpm');
-        const g2 = await this._readFanData('GetFanDataGPU2', 'realRpm')
-            ?? await this._readFanData('GetFanDataGPU2', 'rpm');
+        const [outer1, outer2] = await Promise.all([
+            this._call('GetFanDataGPU1'),
+            this._call('GetFanDataGPU2'),
+        ]);
+        const g1 = this._extractFanData(outer1, 'realRpm')
+            ?? this._extractFanData(outer1, 'rpm');
+        const g2 = this._extractFanData(outer2, 'realRpm')
+            ?? this._extractFanData(outer2, 'rpm');
         if (g1 !== null && g2 !== null) return Math.round((g1 + g2) / 2);
-        if (g1 !== null) return g1;
-        if (g2 !== null) return g2;
-        return -1;
+        return g1 ?? g2 ?? -1;
     }
 
     async getFanSpeedPercent() {
@@ -268,8 +282,10 @@ export class UccdClient {
     }
 
     async getGpuFanSpeedPercent() {
-        const g1 = await this._readFanData('GetFanDataGPU1', 'speed');
-        const g2 = await this._readFanData('GetFanDataGPU2', 'speed');
+        const [g1, g2] = await Promise.all([
+            this._readFanData('GetFanDataGPU1', 'speed'),
+            this._readFanData('GetFanDataGPU2', 'speed'),
+        ]);
         if (g1 !== null && g2 !== null) return Math.round((g1 + g2) / 2);
         return g1 ?? g2 ?? -1;
     }
@@ -292,12 +308,10 @@ export class UccdClient {
     async getFnLock()             { return await this._call('GetFnLockStatus'); }
     async getDisplayBrightness()  { return await this._call('GetDisplayBrightness'); }
 
-    async getAvailableODMProfiles()           { return await this._call('ODMProfilesAvailable') ?? []; }
     async getWaterCoolerSupported()           { return await this._call('GetWaterCoolerSupported'); }
     async getWaterCoolerConnected()           { return await this._call('GetWaterCoolerConnected') ?? false; }
     async isWaterCoolerEnabled()              { return await this._call('IsWaterCoolerEnabled'); }
     async isDeviceSupported()                 { return await this._call('IsDeviceSupported'); }
-    async getKeyboardBacklightControlEnabled(){ return await this._call('GetKeyboardBacklightControlSupported') ?? false; }
     async getSystemInfoJSON()                 { return await this._call('GetSystemInfoJSON'); }
 
     async getFanProfile(name) { return await this._call('GetFanProfile', [name], 's'); }

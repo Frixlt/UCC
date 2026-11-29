@@ -94,6 +94,8 @@ void FanCurveEditorWidget::setCrosshair( double temp, double duty )
 {
     if (!std::isfinite(temp) || !std::isfinite(duty))
         return;
+    if (m_crosshairVisible && qFuzzyCompare(m_crosshairTemp, temp) && qFuzzyCompare(m_crosshairDuty, duty))
+        return;
     m_crosshairVisible = true;
     m_crosshairTemp = temp;
     m_crosshairDuty = duty;
@@ -109,6 +111,8 @@ void FanCurveEditorWidget::setCrosshair( double temp, double duty )
 
 void FanCurveEditorWidget::clearCrosshair()
 {
+    if (!m_crosshairVisible && m_crosshairTrail.isEmpty())
+        return;
     m_crosshairVisible = false;
     m_crosshairTrail.clear();
     update();
@@ -130,19 +134,6 @@ QPointF FanCurveEditorWidget::toWidget(const Point& pt) const {
     double x = left + (safeTemp - minimum) / tempSpan * plotW;
     double y = top + (1.0 - safeDuty / 100.0) * plotH;
     return QPointF(x, y);
-}
-
-FanCurveEditorWidget::Point FanCurveEditorWidget::fromWidget(const QPointF& pos) const {
-    const int left = 80, right = 20, top = 28, bottom = 68;
-    const double plotW = std::max(1.0, static_cast<double>(width() - left - right));
-    const double plotH = std::max(1.0, static_cast<double>(height() - top - bottom));
-    const double minimum = minimumTemperature();
-    const double tempSpan = std::max(1.0, 100.0 - minimum);
-    const double px = std::isfinite(pos.x()) ? pos.x() : static_cast<double>(left);
-    const double py = std::isfinite(pos.y()) ? pos.y() : static_cast<double>(top + plotH);
-    double temp = (px - left) / plotW * tempSpan + minimum;
-    double duty = (1.0 - (py - top) / plotH) * 100.0;
-    return { std::clamp(temp, minimum, 100.0), std::clamp(duty, 0.0, 100.0) };
 }
 
 QRectF FanCurveEditorWidget::pointRect(const Point& pt) const {
@@ -461,7 +452,7 @@ void FanCurveEditorWidget::paintEvent(QPaintEvent*) {
         QRectF dutyLabelRect(plotRect.left() - 40, cp.y() - 7, 38, 14);
         // Clear the entire tick-label area before showing the live value.
         // At 100% a narrow mask otherwise leaves the first digit of the tick.
-        p.fillRect(QRectF(0, cp.y() - 12, left - 2, 24), bgColor);
+        p.fillRect(QRectF(26, cp.y() - 12, left - 28, 24), bgColor);
         p.drawText(dutyLabelRect, Qt::AlignRight | Qt::AlignVCenter, dutyLabel);
     }
 
@@ -598,43 +589,4 @@ void FanCurveEditorWidget::mouseReleaseEvent(QMouseEvent* e) {
 
 void FanCurveEditorWidget::contextMenuEvent(QContextMenuEvent*) {
     // No context menu - points are fixed
-}
-
-void FanCurveEditorWidget::addPoint(const Point& pt) {
-    // Snap temperature to nearest 5 degC grid position
-    double snappedTemp = std::round((pt.temp - 20.0) / 5.0) * 5.0 + 20.0;
-    snappedTemp = std::clamp(snappedTemp, 20.0, 100.0);
-
-    // Check if a point already exists at this temperature
-    for (const auto& existingPt : m_points) {
-        if (std::abs(existingPt.temp - snappedTemp) < 1.0) {
-            return; // Don't add duplicate
-        }
-    }
-
-    m_points.push_back({snappedTemp, pt.duty});
-    sortPoints();
-
-    // Find the index of the newly added point and enforce monotonicity
-    int newIndex = -1;
-    for (int i = 0; i < m_points.size(); ++i) {
-        if (std::abs(m_points[i].temp - snappedTemp) < 1.0) {
-            newIndex = i;
-            break;
-        }
-    }
-    if (newIndex >= 0) {
-        enforceMonotonicity(newIndex);
-    }
-
-    update();
-    emit pointsChanged(m_points);
-}
-
-void FanCurveEditorWidget::removePoint(int idx) {
-    if (idx > 0 && idx < m_points.size()-1 && m_points.size() > 9) {
-        m_points.remove(idx);
-        update();
-        emit pointsChanged(m_points);
-    }
 }

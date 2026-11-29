@@ -9,17 +9,21 @@
 #include <QHeaderView>
 #include <QScrollArea>
 #include <QSpinBox>
-#include <QComboBox>
 #include <QJsonDocument>
 #include <QSignalBlocker>
-#include <QVector>
 #include <QWheelEvent>
 #include <algorithm>
 
 namespace ucc {
 namespace {
-const QStringList modes={"ac","type_c","bat"};
-const QStringList modeLabels={"AC","Type-C","Battery"};
+const QStringList &modeKeys() {
+  static const QStringList keys = {QStringLiteral("ac"), QStringLiteral("type_c"), QStringLiteral("bat")};
+  return keys;
+}
+const QStringList &modeLabels() {
+  static const QStringList labels = {QStringLiteral("AC"), QStringLiteral("Type-C"), QStringLiteral("Battery")};
+  return labels;
+}
 
 class ValueSpin : public QSpinBox {
 public:
@@ -38,7 +42,7 @@ protected:
 void populateSelector(QComboBox *combo,const QStringList &values,const QString &selected,bool allowDefault=false) {
   const QSignalBlocker blocked(combo);
   combo->clear();
-  if(allowDefault) combo->addItem("Profile default",QString());
+  if(allowDefault) combo->addItem(QStringLiteral("Profile default"),QString());
   for(const auto &value:values) combo->addItem(value,value);
   int index=combo->findData(selected);
   if(index<0 && !selected.isEmpty()) {combo->addItem(selected,selected);index=combo->count()-1;}
@@ -57,8 +61,8 @@ QString cleanDeviceName(QString name) {
 }
 
 int devicePinPriority(const QJsonObject &entry) {
-  const QString type=entry["type"].toString().toLower();
-  const QString lower=cleanDeviceName(entry["name"].toString()).toLower();
+  const QString type=entry[QStringLiteral("type")].toString().toLower();
+  const QString lower=cleanDeviceName(entry[QStringLiteral("name")].toString()).toLower();
   if(lower.contains(QLatin1String("nvidia"))) return 0;
   if(type==QLatin1String("wifi") || lower.contains(QLatin1String("wi-fi")) || lower.contains(QLatin1String("wifi")) || lower.contains(QLatin1String("wireless"))) return 1;
   if(lower.contains(QLatin1String("audio")) || lower.contains(QLatin1String("sound")) || lower.contains(QLatin1String("hda"))) return 2;
@@ -66,9 +70,9 @@ int devicePinPriority(const QJsonObject &entry) {
   return 4;
 }
 
-bool isAdvancedPcieDevice(const QJsonObject &entry) {
-  if(entry["type"].toString()!=QLatin1String("pci")) return false;
-  const QString lower=cleanDeviceName(entry["name"].toString()).toLower();
+bool isAdvancedPcieDevice(const QString &type,const QString &displayName) {
+  if(type!=QLatin1String("pci")) return false;
+  const QString lower=displayName.toLower();
   return lower.contains(QLatin1String("root port")) ||
          lower.contains(QLatin1String("bridge"));
 }
@@ -114,8 +118,9 @@ PowerDevicesTab::PowerDevicesTab(UccdClient *client,QWidget *parent) : QWidget(p
     hdr->setObjectName("subheading");
     cpuGrid->addWidget(hdr,0,col);
   }
+  const auto &labels=modeLabels();
   for(int row=0;row<3;++row) {
-    auto *modeLabel=new QLabel(modeLabels[row],cpuGridHost);
+    auto *modeLabel=new QLabel(labels[row],cpuGridHost);
     modeLabel->setMinimumWidth(56);
     cpuGrid->addWidget(modeLabel,row+1,0);
     for(int col=0;col<3;++col) {
@@ -190,7 +195,7 @@ PowerDevicesTab::PowerDevicesTab(UccdClient *client,QWidget *parent) : QWidget(p
         m_busy=false;
         m_available=false;
         setControlsEnabled(false);
-        m_status->setText("Service unavailable");
+        m_status->setText(QStringLiteral("Service unavailable"));
       }
     });
   }
@@ -225,10 +230,11 @@ void PowerDevicesTab::reload() {
 }
 
 void PowerDevicesTab::reloadAsync() {
-  if(!m_client) {
+  if(!m_client || !m_client->isConnected()) {
+    ++m_generation;
     m_available=false;
     setControlsEnabled(false);
-    m_status->setText("Service unavailable");
+    m_status->setText(QStringLiteral("Service unavailable"));
     return;
   }
   if(m_busy) return;
@@ -236,12 +242,15 @@ void PowerDevicesTab::reloadAsync() {
   readUccdBatch(this,{QStringLiteral("GetPowerDeviceSettingsJSON"),QStringLiteral("GetPowerDeviceStatusJSON")},
     [this,gen](const QVariantMap &values){
       if(gen!=m_generation) return;
-      const auto document=values.contains(QStringLiteral("GetPowerDeviceSettingsJSON"))
-        ? QJsonDocument::fromJson(values.value(QStringLiteral("GetPowerDeviceSettingsJSON")).toString().toUtf8())
+      const auto settingsIt=values.constFind(QStringLiteral("GetPowerDeviceSettingsJSON"));
+      const auto document=(settingsIt!=values.constEnd())
+        ? QJsonDocument::fromJson(settingsIt.value().toString().toUtf8())
         : QJsonDocument();
       applySettingsDocument(document);
-      if(document.isObject() && values.contains(QStringLiteral("GetPowerDeviceStatusJSON")))
-        showStatus(values.value(QStringLiteral("GetPowerDeviceStatusJSON")).toString());
+      if(m_available) {
+        if(const auto statusIt=values.constFind(QStringLiteral("GetPowerDeviceStatusJSON")); statusIt!=values.constEnd())
+          showStatus(statusIt.value().toString());
+      }
     });
 }
 
@@ -250,54 +259,92 @@ void PowerDevicesTab::applySettingsDocument(const QJsonDocument &document) {
   m_available=available;
   if(!available) {
     setControlsEnabled(false);
-    m_status->setText("Per-device controls require the updated UCC daemon.");
+    m_status->setText(QStringLiteral("Per-device controls require the updated UCC daemon."));
     return;
   }
-  m_settings=document.object();m_enabled->setChecked(m_settings["enabled"].toBool(false));
-  m_nvidia->setChecked(m_settings["keepNvidiaAwake"].toBool(false));
-  const auto lid=m_settings["lid"].toObject();
-  m_wakeOnlyLidKbd->setChecked(lid.value("wakeOnlyLidAndKeyboard").toBool(true));
+  m_settings=document.object();
+  m_enabled->setChecked(m_settings[QStringLiteral("enabled")].toBool(false));
+  m_nvidia->setChecked(m_settings[QStringLiteral("keepNvidiaAwake")].toBool(false));
+  const auto lid=m_settings[QStringLiteral("lid")].toObject();
+  m_wakeOnlyLidKbd->setChecked(lid.value(QStringLiteral("wakeOnlyLidAndKeyboard")).toBool(true));
 
-  const auto cpu=m_settings["cpu"].toObject();
+  static const QStringList kGovernors = {
+    QStringLiteral("performance"), QStringLiteral("powersave"), QStringLiteral("ondemand"),
+    QStringLiteral("conservative"), QStringLiteral("schedutil"), QStringLiteral("userspace")
+  };
+  static const QStringList kEpps = {
+    QStringLiteral("performance"), QStringLiteral("balance_performance"),
+    QStringLiteral("balance_power"), QStringLiteral("power"), QStringLiteral("default")
+  };
+  static const QStringList kAspms = {
+    QStringLiteral("default"), QStringLiteral("performance"),
+    QStringLiteral("powersave"), QStringLiteral("powersupersave")
+  };
+
+  const auto &modes=modeKeys();
+  const auto cpu=m_settings[QStringLiteral("cpu")].toObject();
   for(int row=0;row<3;++row) {
     const auto policy=cpu[modes[row]].toObject();
-    populateSelector(m_cpuCombos[static_cast<size_t>(row)][0],{"performance","powersave","ondemand","conservative","schedutil","userspace"},policy["governor"].toString(),true);
-    populateSelector(m_cpuCombos[static_cast<size_t>(row)][1],{"performance","balance_performance","balance_power","power","default"},policy["epp"].toString(),true);
-    populateSelector(m_cpuCombos[static_cast<size_t>(row)][2],{"default","performance","powersave","powersupersave"},policy["aspm"].toString(),true);
+    populateSelector(m_cpuCombos[static_cast<size_t>(row)][0],kGovernors,policy[QStringLiteral("governor")].toString(),true);
+    populateSelector(m_cpuCombos[static_cast<size_t>(row)][1],kEpps,policy[QStringLiteral("epp")].toString(),true);
+    populateSelector(m_cpuCombos[static_cast<size_t>(row)][2],kAspms,policy[QStringLiteral("aspm")].toString(),true);
   }
 
   QVector<QJsonObject> sortedEntries;
-  const auto rawDevices=m_settings["devices"].toArray();
+  const auto rawDevices=m_settings[QStringLiteral("devices")].toArray();
   sortedEntries.reserve(rawDevices.size());
   for(const auto &val:rawDevices) sortedEntries.push_back(val.toObject());
   std::stable_sort(sortedEntries.begin(),sortedEntries.end(),[](const QJsonObject &a,const QJsonObject &b){
     return devicePinPriority(a) < devicePinPriority(b);
   });
   m_entries=QJsonArray();
+  m_rowMeta.clear();
+  m_rowMeta.reserve(sortedEntries.size());
+  m_rowByPath.clear();
+  m_rowByPath.reserve(sortedEntries.size());
   for(const auto &obj:sortedEntries) m_entries.append(obj);
 
-  m_devices->setRowCount(0);m_devices->setRowCount(static_cast<int>(m_entries.size()));
-  for(int row=0;row<m_entries.size();++row) {
+  static const QStringList kPciUsbVals = {QStringLiteral("on"), QStringLiteral("auto")};
+  static const QStringList kWifiVals = {QStringLiteral("off"), QStringLiteral("on")};
+  static const QStringList kServiceVals = {QStringLiteral("active"), QStringLiteral("inactive")};
+  static const QStringList kBinaryVals = {QStringLiteral("0"), QStringLiteral("1")};
+
+  m_devices->setUpdatesEnabled(false);
+  m_devices->setRowCount(0);
+  const int entryCount=static_cast<int>(m_entries.size());
+  m_devices->setRowCount(entryCount);
+  for(int row=0;row<entryCount;++row) {
     m_devices->setRowHeight(row,38);
-    const auto entry=m_entries[row].toObject();const auto type=entry["type"].toString(),path=entry["path"].toString();
-    auto *label=new QTableWidgetItem(cleanDeviceName(entry["name"].toString()));
-    label->setToolTip(type.toUpper()+" · "+path);
+    const auto entry=m_entries[row].toObject();
+    const auto type=entry[QStringLiteral("type")].toString();
+    const auto path=entry[QStringLiteral("path")].toString();
+    const auto displayName=cleanDeviceName(entry[QStringLiteral("name")].toString());
+    m_rowMeta.push_back({displayName + QLatin1Char(' ') + path, isAdvancedPcieDevice(type,displayName)});
+    m_rowByPath.insert(path,row);
+
+    auto *label=new QTableWidgetItem(displayName);
+    label->setToolTip(type.toUpper()+QStringLiteral(" · ")+path);
     m_devices->setItem(row,0,label);
+    const bool isPciUsb=(type==QLatin1String("pci") || type==QLatin1String("usb"));
+    const bool isWifi=(type==QLatin1String("wifi"));
+    const bool isService=(type==QLatin1String("service"));
+    const bool turbo=path.endsWith(QLatin1String("/no_turbo"));
+    const bool watchdog=path.endsWith(QLatin1String("/nmi_watchdog"));
+    const bool isDirtyWriteback=path.contains(QLatin1String("dirty_writeback"));
+    const bool isPowerSave=path.contains(QLatin1String("power_save"));
     for(int column=1;column<=3;++column) {
-      const auto value=entry[modes[column-1]+"_val"].toString();
-      QStringList values;
-      if(type=="pci" || type=="usb") values={"on","auto"};
-      else if(type=="wifi") values={"off","on"};
-      else if(type=="service") values={"active","inactive"};
-      const bool turbo=path.endsWith("/no_turbo"), watchdog=path.endsWith("/nmi_watchdog");
-      if(turbo || watchdog) values={"0","1"};
-      if(!values.isEmpty()) {
-        auto *combo=selector(values,value);
-        if(type=="pci" || type=="usb") {combo->setItemText(0,"Always on");combo->setItemText(1,"Power save (auto)");}
-        else if(type=="wifi") {combo->setItemText(0,"Max performance");combo->setItemText(1,"Power save");}
-        else if(type=="service") {combo->setItemText(0,"Enabled");combo->setItemText(1,"Disabled");}
-        else if(turbo) {combo->setItemText(0,"Enabled");combo->setItemText(1,"Disabled");}
-        else if(watchdog) {combo->setItemText(0,"Disabled");combo->setItemText(1,"Enabled");}
+      const auto value=entry[modes[column-1]+QStringLiteral("_val")].toString();
+      const QStringList *values=nullptr;
+      if(turbo || watchdog) values=&kBinaryVals;
+      else if(isPciUsb) values=&kPciUsbVals;
+      else if(isWifi) values=&kWifiVals;
+      else if(isService) values=&kServiceVals;
+      if(values) {
+        auto *combo=selector(*values,value);
+        if(isPciUsb) {combo->setItemText(0,QStringLiteral("Always on"));combo->setItemText(1,QStringLiteral("Power save (auto)"));}
+        else if(isWifi) {combo->setItemText(0,QStringLiteral("Max performance"));combo->setItemText(1,QStringLiteral("Power save"));}
+        else if(isService || turbo) {combo->setItemText(0,QStringLiteral("Enabled"));combo->setItemText(1,QStringLiteral("Disabled"));}
+        else if(watchdog) {combo->setItemText(0,QStringLiteral("Disabled"));combo->setItemText(1,QStringLiteral("Enabled"));}
         combo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
         combo->setMinimumContentsLength(8);
         combo->setMinimumWidth(92);
@@ -306,47 +353,52 @@ void PowerDevicesTab::applySettingsDocument(const QJsonDocument &document) {
         m_devices->setCellWidget(row,column,combo);
       }
       else {
-        auto *spin=new ValueSpin;spin->setRange(0,path.contains("dirty_writeback") ? 60000 : path.contains("power_save") ? 3600 : 1);
+        auto *spin=new ValueSpin;spin->setRange(0,isDirtyWriteback ? 60000 : isPowerSave ? 3600 : 1);
         spin->setMinimumWidth(84);spin->setMaximumWidth(132);
-        if(path.contains("dirty_writeback")) spin->setSuffix(" cs");
-        else if(path.contains("power_save")) {spin->setSuffix(" s");spin->setSpecialValueText("Off");}
+        if(isDirtyWriteback) spin->setSuffix(QStringLiteral(" cs"));
+        else if(isPowerSave) {spin->setSuffix(QStringLiteral(" s"));spin->setSpecialValueText(QStringLiteral("Off"));}
         spin->setValue(value.toInt());m_devices->setCellWidget(row,column,spin);
       }
     }
-    m_devices->setItem(row,4,new QTableWidgetItem("—"));
+    m_devices->setItem(row,4,new QTableWidgetItem(QStringLiteral("—")));
   }
   setControlsEnabled(true);
   filter();
+  m_devices->setUpdatesEnabled(true);
 }
 
 QJsonObject PowerDevicesTab::collect() const {
-  auto result=m_settings;result["enabled"]=m_enabled->isChecked();result["keepNvidiaAwake"]=m_nvidia->isChecked();
-  auto cpu=result["cpu"].toObject();
-  const QStringList policyKeys={"governor","epp","aspm"};
+  auto result=m_settings;
+  result[QStringLiteral("enabled")]=m_enabled->isChecked();
+  result[QStringLiteral("keepNvidiaAwake")]=m_nvidia->isChecked();
+  auto cpu=result[QStringLiteral("cpu")].toObject();
+  static const QStringList kPolicyKeys={QStringLiteral("governor"),QStringLiteral("epp"),QStringLiteral("aspm")};
+  const auto &modes=modeKeys();
   for(int row=0;row<3;++row) {
     auto policy=cpu[modes[row]].toObject();
     for(int col=0;col<3;++col) {
       if(auto *combo=m_cpuCombos[static_cast<size_t>(row)][static_cast<size_t>(col)])
-        policy[policyKeys[col]]=combo->currentData().toString();
+        policy[kPolicyKeys[col]]=combo->currentData().toString();
     }
     cpu[modes[row]]=policy;
   }
-  result["cpu"]=cpu;auto entries=m_entries;
-  for(int row=0;row<entries.size();++row) {
+  result[QStringLiteral("cpu")]=cpu;
+  auto entries=m_entries;
+  for(int row=0;row<static_cast<int>(entries.size());++row) {
     auto entry=entries[row].toObject();
     for(int column=1;column<=3;++column) {
       auto *widget=m_devices->cellWidget(row,column);
       if(auto *combo=qobject_cast<QComboBox *>(widget))
-        entry[modes[column-1]+"_val"]=combo->currentData().toString();
+        entry[modes[column-1]+QStringLiteral("_val")]=combo->currentData().toString();
       else if(auto *spin=qobject_cast<QSpinBox *>(widget))
-        entry[modes[column-1]+"_val"]=QString::number(spin->value());
+        entry[modes[column-1]+QStringLiteral("_val")]=QString::number(spin->value());
     }
     entries[row]=entry;
   }
-  result["devices"]=entries;
-  auto lid=result["lid"].toObject();
-  lid["wakeOnlyLidAndKeyboard"]=m_wakeOnlyLidKbd->isChecked();
-  result["lid"]=lid;
+  result[QStringLiteral("devices")]=entries;
+  auto lid=result[QStringLiteral("lid")].toObject();
+  lid[QStringLiteral("wakeOnlyLidAndKeyboard")]=m_wakeOnlyLidKbd->isChecked();
+  result[QStringLiteral("lid")]=lid;
   return result;
 }
 
@@ -356,13 +408,13 @@ void PowerDevicesTab::save() {
   m_busy=true;
   const auto gen=++m_generation;
   setControlsEnabled(false);
-  m_status->setText("Saving power policies...");
+  m_status->setText(QStringLiteral("Saving power policies..."));
   m_client->setPowerDeviceSettingsJSONAsync(json,this,[this,gen](bool ok,const QString &errMsg) {
     if(gen!=m_generation) return;
     m_busy=false;
     setControlsEnabled(m_available);
     if(ok) {
-      emit message("Power policies saved; applying to the current mode");
+      emit message(QStringLiteral("Power policies saved; applying to the current mode"));
       reloadAsync();
     } else {
       const QString detail=errMsg.isEmpty()
@@ -379,13 +431,13 @@ void PowerDevicesTab::scan() {
   m_busy=true;
   const auto gen=++m_generation;
   setControlsEnabled(false);
-  m_status->setText("Scanning hardware...");
+  m_status->setText(QStringLiteral("Scanning hardware..."));
   m_client->scanPowerDevicesAsync(this,[this,gen](bool ok,const QString &errMsg) {
     if(gen!=m_generation) return;
     m_busy=false;
     setControlsEnabled(m_available);
     if(ok) {
-      emit message("Hardware scan complete; existing per-mode settings preserved");
+      emit message(QStringLiteral("Hardware scan complete; existing per-mode settings preserved"));
       reloadAsync();
     } else {
       const QString detail=errMsg.isEmpty()
@@ -400,29 +452,50 @@ void PowerDevicesTab::scan() {
 void PowerDevicesTab::filter() {
   const auto query=m_search->text();
   const bool showAdvanced=m_showAdvancedPcie && m_showAdvancedPcie->isChecked();
-  for(int row=0;row<m_entries.size();++row) {
-    const auto entry=m_entries[row].toObject();
-    const QString displayName=cleanDeviceName(entry["name"].toString());
-    const bool matchesQuery=(displayName+" "+entry["path"].toString()).contains(query,Qt::CaseInsensitive);
-    const bool hiddenAdvanced=!showAdvanced && isAdvancedPcieDevice(entry);
-    m_devices->setRowHidden(row,!matchesQuery || hiddenAdvanced);
+  const int rowCount=static_cast<int>(m_rowMeta.size());
+  for(int row=0;row<rowCount;++row) {
+    const auto &meta=m_rowMeta[row];
+    const bool matchesQuery=query.isEmpty() || meta.searchKey.contains(query,Qt::CaseInsensitive);
+    const bool hide=!matchesQuery || (!showAdvanced && meta.advancedPcie);
+    if(m_devices->isRowHidden(row)!=hide)
+      m_devices->setRowHidden(row,hide);
   }
 }
 
 void PowerDevicesTab::showStatus(const QString &json) {
   const auto status=QJsonDocument::fromJson(json.toUtf8()).object();
-  if(status.isEmpty()) {m_status->setText("No application results yet");return;}
-  m_status->setText(status["enabled"].toBool() ? "Last applied mode: "+status["mode"].toString() : "Per-mode device policies are disabled");
-  const auto cpu=status["cpu"].toObject();
-  if(!cpu["governor"].toString().isEmpty()) m_status->setText(m_status->text()+" · CPU: "+cpu["governor"].toString()+" / "+cpu["epp"].toString());
-  if(status.contains("aspmApplied") && !status["aspmApplied"].toBool()) m_status->setText(m_status->text()+" · PCIe ASPM could not be applied");
-  for(const auto &value:status["devices"].toArray()) {
+  if(status.isEmpty()) {
+    const QString emptyText=QStringLiteral("No application results yet");
+    if(m_status->text()!=emptyText) m_status->setText(emptyText);
+    return;
+  }
+  QString statusText=status[QStringLiteral("enabled")].toBool()
+    ? QStringLiteral("Last applied mode: ")+status[QStringLiteral("mode")].toString()
+    : QStringLiteral("Per-mode device policies are disabled");
+  const auto cpu=status[QStringLiteral("cpu")].toObject();
+  const QString governor=cpu[QStringLiteral("governor")].toString();
+  if(!governor.isEmpty())
+    statusText += QStringLiteral(" · CPU: ") + governor + QStringLiteral(" / ") + cpu[QStringLiteral("epp")].toString();
+  if(status.contains(QStringLiteral("aspmApplied")) && !status[QStringLiteral("aspmApplied")].toBool())
+    statusText += QStringLiteral(" · PCIe ASPM could not be applied");
+  if(m_status->text()!=statusText)
+    m_status->setText(statusText);
+
+  for(const auto &value:status[QStringLiteral("devices")].toArray()) {
     const auto result=value.toObject();
-    for(int row=0;row<m_entries.size();++row) if(m_entries[row].toObject()["path"]==result["path"]) {
-      auto *item=m_devices->item(row,4);if(!item) continue;
-      item->setText(result["ok"].toBool() ? "Applied: "+result["value"].toString() : "Unavailable / failed");
-      item->setToolTip(result["guarded"].toBool() ? "NVIDIA D0 workaround overrides auto" : result["path"].toString());
-    }
+    const QString path=result[QStringLiteral("path")].toString();
+    const auto it=m_rowByPath.constFind(path);
+    if(it==m_rowByPath.constEnd()) continue;
+    auto *item=m_devices->item(it.value(),4);
+    if(!item) continue;
+    const QString text=result[QStringLiteral("ok")].toBool()
+      ? QStringLiteral("Applied: ")+result[QStringLiteral("value")].toString()
+      : QStringLiteral("Unavailable / failed");
+    if(item->text()!=text) item->setText(text);
+    const QString tip=result[QStringLiteral("guarded")].toBool()
+      ? QStringLiteral("NVIDIA D0 workaround overrides auto")
+      : path;
+    if(item->toolTip()!=tip) item->setToolTip(tip);
   }
 }
 }

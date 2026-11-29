@@ -1,6 +1,3 @@
-#include "FluentTheme.hpp"
-#include "PreviewMode.hpp"
-#include <QScrollArea>
 /*
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -18,21 +15,20 @@
 
 #include "MainWindow.hpp"
 #include "AsyncRead.hpp"
+#include "FluentTheme.hpp"
+#include "PreviewMode.hpp"
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QLabel>
-#include <QFrame>
 #include <QComboBox>
 #include <QPushButton>
+#include <QScrollArea>
 #include <QSlider>
-#include <QRadioButton>
-#include <QButtonGroup>
 #include <QColorDialog>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonArray>
 #include <QMessageBox>
-#include <QInputDialog>
 #include <QPointer>
 #include <QSignalBlocker>
 #include <QUuid>
@@ -144,8 +140,9 @@ void MainWindow::setupKeyboardBacklightPage( QTabWidget *targetTabs )
         m_keyboardBrightnessSlider = new QSlider( Qt::Horizontal );
         m_keyboardBrightnessSlider->setMinimum( 0 );
         m_keyboardBrightnessSlider->setMaximum( maxBrightness );
+        const bool keyboardEditable = m_UccdClient && m_UccdClient->isConnected() && !readOnlyPreview;
         m_keyboardBrightnessSlider->setValue( maxBrightness );
-        m_keyboardBrightnessSlider->setEnabled( !readOnlyPreview );
+        m_keyboardBrightnessSlider->setEnabled( keyboardEditable );
         m_keyboardBrightnessValueLabel = new QLabel( QString::number( maxBrightness ) );
         m_keyboardBrightnessValueLabel->setMinimumWidth( 40 );
 
@@ -160,12 +157,10 @@ void MainWindow::setupKeyboardBacklightPage( QTabWidget *targetTabs )
           m_keyboardColorLabel = new QLabel( "Color:" );
           m_keyboardColorLabel->setObjectName("muted");
           m_keyboardColorButton = new QPushButton( "Choose Color" );
-          m_keyboardColorButton->setEnabled( !readOnlyPreview );
+          m_keyboardColorButton->setEnabled( keyboardEditable );
           brightnessLayout->addWidget( m_keyboardColorLabel );
           brightnessLayout->addWidget( m_keyboardColorButton );
         }
-
-
 
         // Keyboard visualizer
         if ( zones > 1 )
@@ -180,7 +175,7 @@ void MainWindow::setupKeyboardBacklightPage( QTabWidget *targetTabs )
           }
           m_keyboardVisualizer = new KeyboardVisualizerWidget( zones, maxBrightness, keyboardWidget,
                                                                calibrated, caps["ledIds"].toArray() );
-          m_keyboardVisualizer->setEnabled( !readOnlyPreview );
+          m_keyboardVisualizer->setEnabled( keyboardEditable );
           lightingLayout->addWidget(m_keyboardVisualizer);
           m_keyboardVisualizer->setMinimumHeight(300);m_keyboardVisualizer->setMaximumHeight(380);
         }
@@ -213,29 +208,25 @@ void MainWindow::reloadKeyboardProfiles()
   if ( m_keyboardProfileCombo )
   {
     // Remember current selection so we can restore it after rebuild
-    QString prevId = m_keyboardProfileCombo->currentData().toString();
+    const QString prevId = m_keyboardProfileCombo->currentData().toString();
 
     // Block signals during combo rebuild to prevent spurious profile loads
-    m_keyboardProfileCombo->blockSignals( true );
+    const QSignalBlocker blocker( m_keyboardProfileCombo );
 
     m_keyboardProfileCombo->clear();
     for ( const auto &v : m_profileManager->customKeyboardProfilesData() )
     {
-      QJsonObject o = v.toObject();
-      m_keyboardProfileCombo->addItem( o["name"].toString(), o["id"].toString() );
+      const QJsonObject o = v.toObject();
+      m_keyboardProfileCombo->addItem( o[QStringLiteral("name")].toString(), o[QStringLiteral("id")].toString() );
     }
 
     // Restore previous selection by ID
     if ( !prevId.isEmpty() )
     {
-      for ( int i = 0; i < m_keyboardProfileCombo->count(); ++i )
-      {
-        if ( m_keyboardProfileCombo->itemData( i ).toString() == prevId )
-        { m_keyboardProfileCombo->setCurrentIndex( i ); break; }
-      }
+      const int idx = m_keyboardProfileCombo->findData( prevId );
+      if ( idx >= 0 )
+        m_keyboardProfileCombo->setCurrentIndex( idx );
     }
-
-    m_keyboardProfileCombo->blockSignals( false );
   }
 
   updateKeyboardProfileButtonStates();
@@ -250,9 +241,12 @@ void MainWindow::updateKeyboardProfileButtonStates()
   bool hasSelection = hasProfile || !m_keyboardProfileCombo->currentText().trimmed().isEmpty();
   bool canRemove = ( m_keyboardProfileCombo->count() > 1 ); // Keep at least one profile
 
-  m_copyKeyboardProfileButton->setEnabled( hasProfile && !readOnlyPreview );
-  m_saveKeyboardProfileButton->setEnabled( hasSelection && !readOnlyPreview );
-  m_removeKeyboardProfileButton->setEnabled( canRemove && !readOnlyPreview );
+  const bool canMutate = m_UccdClient && m_UccdClient->isConnected() && !readOnlyPreview;
+
+  m_keyboardProfileCombo->setEnabled( canMutate );
+  m_copyKeyboardProfileButton->setEnabled( hasProfile && canMutate );
+  m_saveKeyboardProfileButton->setEnabled( hasSelection && canMutate );
+  m_removeKeyboardProfileButton->setEnabled( canRemove && canMutate );
 }
 
 void MainWindow::updateKeyboardAppearanceLabels()
@@ -260,20 +254,40 @@ void MainWindow::updateKeyboardAppearanceLabels()
   if (m_keyboardBrightnessSlider && m_keyboardBrightnessValueLabel) {
     const int value = m_keyboardBrightnessSlider->value();
     const int maximum = m_keyboardBrightnessSlider->maximum();
-    m_keyboardBrightnessValueLabel->setText(QString::number(maximum > 0 ? qRound(100.0 * value / maximum) : 0) + "%");
-    m_keyboardBrightnessValueLabel->setToolTip(QString("Device value: %1 / %2").arg(value).arg(maximum));
+    const QString pctText = QString::number(maximum > 0 ? qRound(100.0 * value / maximum) : 0) + QLatin1Char('%');
+    if (m_keyboardBrightnessValueLabel->text() != pctText)
+      m_keyboardBrightnessValueLabel->setText(pctText);
+    const QString tipText = QStringLiteral("Device value: %1 / %2").arg(value).arg(maximum);
+    if (m_keyboardBrightnessValueLabel->toolTip() != tipText)
+      m_keyboardBrightnessValueLabel->setToolTip(tipText);
   }
   if (m_keyboardVisualizer && m_keyboardColorLabel) {
     const auto states = m_keyboardVisualizer->getJSONState();
     if (states.isEmpty()) return;
-    auto colorOf = [](const QJsonValue &value) { auto state = value.toObject(); return QColor(state["red"].toInt(),state["green"].toInt(),state["blue"].toInt()); };
+    auto colorOf = [](const QJsonValue &value) {
+      const auto state = value.toObject();
+      return QColor(state[QStringLiteral("red")].toInt(),
+                    state[QStringLiteral("green")].toInt(),
+                    state[QStringLiteral("blue")].toInt());
+    };
     const auto color = colorOf(states.first());
     bool uniform = true;
-    for (const auto &state : states) uniform &= colorOf(state) == color;
-    m_keyboardColorLabel->setText(uniform ? "Color: " + color.name().toUpper() : "Color: Mixed");
+    for (qsizetype i = 1; i < states.size(); ++i) {
+      if (colorOf(states[i]) != color) {
+        uniform = false;
+        break;
+      }
+    }
+    const QString labelText = uniform
+      ? QStringLiteral("Color: ") + color.name().toUpper()
+      : QStringLiteral("Color: Mixed");
+    if (m_keyboardColorLabel->text() != labelText)
+      m_keyboardColorLabel->setText(labelText);
   }
   else if (m_keyboardColorLabel && m_singleZoneKeyboardColor.isValid()) {
-    m_keyboardColorLabel->setText("Color: " + m_singleZoneKeyboardColor.name().toUpper());
+    const QString labelText = QStringLiteral("Color: ") + m_singleZoneKeyboardColor.name().toUpper();
+    if (m_keyboardColorLabel->text() != labelText)
+      m_keyboardColorLabel->setText(labelText);
   }
 }
 
@@ -287,9 +301,10 @@ void MainWindow::onKeyboardBrightnessChanged( int value )
   // Update visualizer preview - block colorsChanged signal to avoid double hardware write
   if ( m_keyboardVisualizer )
   {
-    m_keyboardVisualizer->blockSignals( true );
-    m_keyboardVisualizer->setGlobalBrightness( value );
-    m_keyboardVisualizer->blockSignals( false );
+    {
+      const QSignalBlocker blocker( m_keyboardVisualizer );
+      m_keyboardVisualizer->setGlobalBrightness( value );
+    }
 
     // Preview during dragging; send one hardware update after release.
     if (m_keyboardBrightnessSlider && m_keyboardBrightnessSlider->isSliderDown()) return;
@@ -462,7 +477,7 @@ void MainWindow::onKeyboardProfileChanged(const QString& profileId)
 
   if ( doc.isObject() )
   {
-  QJsonObject obj = doc.object();
+    QJsonObject obj = doc.object();
 
     // Check for top-level brightness (new format)
     if ( obj.contains( "brightness" ) )
@@ -505,14 +520,13 @@ void MainWindow::onKeyboardProfileChanged(const QString& profileId)
   // Apply colors to keyboard visualizer if available
   if ( !statesArray.isEmpty() && m_keyboardVisualizer )
   {
-    m_keyboardVisualizer->blockSignals( true );
+    const QSignalBlocker blocker( m_keyboardVisualizer );
     m_keyboardVisualizer->updateFromJSON( statesArray );
-    m_keyboardVisualizer->blockSignals( false );
   }
 
   // Send the states to hardware, wrapped with the keyboard profile ID
   // so uccd can notify other clients about the profile selection change.
-  if ( !statesArray.isEmpty() && !readOnlyPreview )
+  if ( !statesArray.isEmpty() && !readOnlyPreview && m_UccdClient && m_UccdClient->isConnected() )
   {
     QJsonObject wrapper;
     wrapper[ "keyboardProfileId" ] = profileId;
@@ -562,15 +576,13 @@ void MainWindow::onKeyboardProfileChanged(const QString& profileId)
              << "slider max:" << ( m_keyboardBrightnessSlider ? m_keyboardBrightnessSlider->maximum() : -1 );
     if ( m_keyboardBrightnessSlider )
     {
-      m_keyboardBrightnessSlider->blockSignals( true );
+      const QSignalBlocker blocker( m_keyboardBrightnessSlider );
       m_keyboardBrightnessSlider->setValue( brightness );
-      m_keyboardBrightnessSlider->blockSignals( false );
     }
     if ( m_keyboardVisualizer )
     {
-      m_keyboardVisualizer->blockSignals( true );
+      const QSignalBlocker blocker( m_keyboardVisualizer );
       m_keyboardVisualizer->setGlobalBrightness( brightness );
-      m_keyboardVisualizer->blockSignals( false );
     }
   }
   updateKeyboardAppearanceLabels();

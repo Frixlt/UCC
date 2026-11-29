@@ -66,7 +66,6 @@ public:
   QPushButton *saveButton()   const { return m_saveFanProfilesButton; }
   QPushButton *copyButton()   const { return m_copyFanProfileButton; }
   QPushButton *removeButton() const { return m_removeFanProfileButton; }
-  QPushButton *revertButton() const { return m_revertFanProfilesButton; }
 
   /** Update the water-cooler enable checkbox without re-triggering signals. */
   void setWaterCoolerEnabled( bool enabled );
@@ -100,7 +99,6 @@ signals:
   void waterCoolerManualChanged(bool automatic, const QString &message);
   void applyRequested();
   void saveRequested();
-  void revertRequested();
   void copyRequested();
   void removeRequested();
   void fanProfileChanged( const QString &fanProfileId );
@@ -110,10 +108,16 @@ signals:
   void wcFanPointsChanged( const QVector<FanCurveEditorWidget::Point> &points );
   void pumpPointsChanged( const QVector<PumpCurveEditorWidget::Point> &points );
   void waterCoolerEnableChanged( bool enabled );
+  void waterCoolerEnableBusyChanged( bool busy );
+
+protected:
+  void showEvent( QShowEvent *event ) override;
+  void hideEvent( QHideEvent *event ) override;
 
 private slots:
   // Water cooler hardware slots
   void onWaterCoolerEnableToggled( bool enabled );
+  void onConnectionStatusChanged( bool connected );
   void onConnected();
   void onDisconnected();
   void onPumpVoltageChanged( int index );
@@ -137,7 +141,6 @@ private:
   QComboBox *m_fanProfileCombo = nullptr;
   QPushButton *m_applyFanProfilesButton = nullptr;
   QPushButton *m_saveFanProfilesButton = nullptr;
-  QPushButton *m_revertFanProfilesButton = nullptr;
   QPushButton *m_copyFanProfileButton = nullptr;
   QPushButton *m_removeFanProfileButton = nullptr;
   QStringList m_builtinFanProfiles;
@@ -164,11 +167,13 @@ private:
 
   bool m_autoControl = true;
   bool m_waterCoolerReadPending = false;
+  quint64 m_waterCoolerReadGen = 0;
   bool m_waterCoolerSupported = false;
   bool m_waterCoolerMode = false;
 
   bool m_wcEnableBusy = false;
   quint64 m_wcEnableGen = 0;
+  bool m_lastAppliedWcEnabled = WATER_COOLER_INITIAL_STATE;
   bool m_wcPumpBusy = false;
   quint64 m_wcPumpGen = 0;
   int m_lastAppliedPumpIndex = 0;

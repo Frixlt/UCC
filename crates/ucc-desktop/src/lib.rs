@@ -16,7 +16,6 @@ pub use telemetry::{
     TelemetrySnapshot,
 };
 pub use tray::{
-    spawn_tray, spawn_tray_bounded, spawn_tray_bounded_with_quit, update_active_profile,
-    update_daemon_connected, update_fan_auto, update_profiles, update_water_cooler_connected,
-    update_water_cooler_state, TrayAction, UccTray,
+    spawn_tray_bounded, spawn_tray_bounded_with_quit, update_active_profile,
+    update_daemon_connected, update_fan_auto, update_water_cooler_state, TrayAction, UccTray,
 };

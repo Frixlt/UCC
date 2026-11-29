@@ -44,15 +44,19 @@ impl LidDisplayHandler {
         }
     }
 
-    pub fn action_for_source(&self, source: &str) -> String {
+    fn action_for_source_str(&self, source: &str) -> &str {
         if let Some(s) = self.lid_config.get(source).and_then(|v| v.as_str()) {
-            return s.to_string();
+            return s;
         }
         if source == "bat" {
-            "suspend".to_string()
+            "suspend"
         } else {
-            "screen_off".to_string()
+            "screen_off"
         }
+    }
+
+    pub fn action_for_source(&self, source: &str) -> String {
+        self.action_for_source_str(source).to_string()
     }
 
     pub fn is_lid_closed(&self) -> bool {
@@ -76,7 +80,7 @@ impl LidDisplayHandler {
         self.lid_closed = closed;
 
         let enable = if closed {
-            let act = self.action_for_source(&self.source);
+            let act = self.action_for_source_str(&self.source);
             if act != "screen_off" && act != "lock" {
                 return Vec::new();
             }
@@ -87,11 +91,11 @@ impl LidDisplayHandler {
 
         let mut cmds = Vec::new();
         for mon in internal_monitors {
-            let upper = mon.to_ascii_uppercase();
-            if !(upper.starts_with("EDP-")
-                || upper.starts_with("LVDS-")
-                || upper.starts_with("DSI-"))
-            {
+            let has_prefix = |p: &str| {
+                mon.get(..p.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(p))
+            };
+            if !(has_prefix("edp-") || has_prefix("lvds-") || has_prefix("dsi-")) {
                 continue;
             }
             match self.backend {

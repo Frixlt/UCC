@@ -141,6 +141,7 @@ fn is_running_as_root() -> bool {
 struct DaemonSnapshot {
     profile_ids: Vec<String>,
     profile_names: Vec<String>,
+    profiles_complete: bool,
     active_idx: Option<usize>,
     wc_supported: Option<bool>,
     wc_enabled: Option<bool>,
@@ -165,10 +166,9 @@ enum WriteRpcOutcome {
 }
 
 async fn connect_uccd() -> Result<(Connection, UccdProxy<'static>), String> {
-    let service_name =
-        std::env::var("UCCD_DBUS_SERVICE").unwrap_or_else(|_| DBUS_SERVICE.to_string());
-    let use_session =
-        std::env::var("UCCD_DBUS_SERVICE").is_ok() || std::env::var("UCCD_DBUS_SESSION").is_ok();
+    let custom_service = std::env::var("UCCD_DBUS_SERVICE").ok();
+    let use_session = custom_service.is_some() || std::env::var_os("UCCD_DBUS_SESSION").is_some();
+    let service_name = custom_service.unwrap_or_else(|| DBUS_SERVICE.to_string());
 
     let conn = if use_session {
         Connection::session().await
@@ -244,23 +244,20 @@ fn parse_bound_profile_ids(raw: &str) -> Vec<String> {
 }
 
 fn filter_profiles_to_bound(
-    all: Vec<(String, String)>,
+    mut all: Vec<(String, String)>,
     bound_ids: &[String],
     active_id: Option<&str>,
 ) -> Vec<(String, String)> {
     if bound_ids.is_empty() {
         return all;
     }
-    let filtered: Vec<(String, String)> = all
-        .iter()
-        .filter(|(id, _)| bound_ids.iter().any(|b| b == id) || active_id.is_some_and(|a| a == id))
-        .cloned()
-        .collect();
-    if filtered.is_empty() {
-        all
-    } else {
-        filtered
+    let matches = |(id, _): &(String, String)| {
+        bound_ids.iter().any(|b| b == id) || active_id.is_some_and(|a| a == id)
+    };
+    if all.iter().any(matches) {
+        all.retain(matches);
     }
+    all
 }
 
 async fn fetch_snapshot(
@@ -288,11 +285,15 @@ async fn fetch_snapshot(
     );
 
     let mut any_ok = false;
+    let mut default_ok = false;
+    let mut custom_ok = false;
+    let mut fallback_ok = false;
     let mut list = Vec::new();
     match default_res {
         None => return Err("shutdown requested".to_string()),
         Some(Ok(raw)) => {
             any_ok = true;
+            default_ok = true;
             parse_profiles_json(&raw, &mut list);
         }
         Some(Err(_)) => {}
@@ -301,6 +302,7 @@ async fn fetch_snapshot(
         None => return Err("shutdown requested".to_string()),
         Some(Ok(raw)) => {
             any_ok = true;
+            custom_ok = true;
             parse_profiles_json(&raw, &mut list);
         }
         Some(Err(_)) => {}
@@ -310,20 +312,24 @@ async fn fetch_snapshot(
             None => return Err("shutdown requested".to_string()),
             Some(Ok(raw)) => {
                 any_ok = true;
+                fallback_ok = true;
                 parse_profiles_json(&raw, &mut list);
             }
             Some(Err(_)) => {}
         }
     }
 
+    let mut settings_ok = false;
     let bound_ids = match settings_res {
         None => return Err("shutdown requested".to_string()),
         Some(Ok(raw)) => {
             any_ok = true;
+            settings_ok = true;
             parse_bound_profile_ids(&raw)
         }
         Some(Err(_)) => Vec::new(),
     };
+    let profiles_complete = ((default_ok && custom_ok) || fallback_ok) && settings_ok;
 
     let active_id = match active_res {
         None => return Err("shutdown requested".to_string()),
@@ -361,10 +367,9 @@ async fn fetch_snapshot(
     };
 
     let wc_supported = match (wc_supported_flag, wc_available_flag) {
-        (Some(s), Some(a)) => Some(s || a),
-        (Some(s), None) => Some(s),
-        (None, Some(a)) => Some(a),
-        (None, None) => None,
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), Some(false)) => Some(false),
+        _ => None,
     };
 
     let wc_enabled = match wc_enabled_res {
@@ -393,6 +398,7 @@ async fn fetch_snapshot(
     Ok(DaemonSnapshot {
         profile_ids,
         profile_names,
+        profiles_complete,
         active_idx,
         wc_supported,
         wc_enabled,
@@ -526,7 +532,6 @@ async fn main() {
             break;
         }
         let mut loop_stop_rx = shutdown_rx.clone();
-        let mut inner_stop_rx = shutdown_rx.clone();
         tokio::select! {
             biased;
             _ = loop_stop_rx.wait_for(|&stop| stop) => {
@@ -542,6 +547,9 @@ async fn main() {
                         continue;
                     }
                 };
+                if !connected {
+                    continue;
+                }
                 match outcome {
                     WriteRpcOutcome::SelectProfile { idx, id, res } => {
                         if !id.is_empty() {
@@ -612,6 +620,7 @@ async fn main() {
             }
             _ = refresh.tick() => {
                 if conn_pair.is_none() {
+                    let mut inner_stop_rx = shutdown_rx.clone();
                     conn_pair = tokio::select! {
                         biased;
                         _ = inner_stop_rx.wait_for(|&stop| stop) => break,
@@ -624,7 +633,9 @@ async fn main() {
                     match fetch_snapshot(proxy, &shutdown_rx).await {
                         Ok(next) => {
                             let mut merged = next;
-                            if merged.profile_names.is_empty() && !state.profile_names.is_empty() {
+                            if (!merged.profiles_complete || merged.profile_names.is_empty())
+                                && !state.profile_names.is_empty()
+                            {
                                 merged.profile_ids = state.profile_ids.clone();
                                 merged.profile_names = state.profile_names.clone();
                                 merged.active_idx = state.active_idx;
@@ -727,12 +738,14 @@ async fn main() {
                                 }
                                 warn!("Lost connection to uccd; waiting to reconnect");
                             }
+                            write_tasks.shutdown().await;
                             conn_pair = None;
                         }
                     }
                 } else if connected {
                     connected = false;
                     fan_auto = true;
+                    write_tasks.shutdown().await;
                     if handle
                         .update(|tray| {
                             tray.set_daemon_connected(false);
@@ -852,12 +865,17 @@ async fn main() {
                             )
                             .await;
                             let readback = if matches!(res, Some(Ok(true))) {
-                                let enabled = match run_rpc_or_shutdown(
-                                    &task_shutdown,
-                                    task_proxy.is_water_cooler_enabled(),
-                                )
-                                .await
-                                {
+                                let (enabled_res, conn_res) = tokio::join!(
+                                    run_rpc_or_shutdown(
+                                        &task_shutdown,
+                                        task_proxy.is_water_cooler_enabled(),
+                                    ),
+                                    run_rpc_or_shutdown(
+                                        &task_shutdown,
+                                        task_proxy.get_water_cooler_connected(),
+                                    ),
+                                );
+                                let enabled = match enabled_res {
                                     None => {
                                         return WriteRpcOutcome::ToggleWaterCooler {
                                             target,
@@ -871,12 +889,7 @@ async fn main() {
                                         target
                                     }
                                 };
-                                let wc_conn = match run_rpc_or_shutdown(
-                                    &task_shutdown,
-                                    task_proxy.get_water_cooler_connected(),
-                                )
-                                .await
-                                {
+                                let wc_conn = match conn_res {
                                     None => {
                                         return WriteRpcOutcome::ToggleWaterCooler {
                                             target,
@@ -886,7 +899,9 @@ async fn main() {
                                     }
                                     Some(Ok(v)) => v,
                                     Some(Err(err)) => {
-                                        warn!("Water cooler state readback failed after toggle: {err}");
+                                        warn!(
+                                            "Water cooler state readback failed after toggle: {err}"
+                                        );
                                         fallback_connected
                                     }
                                 };

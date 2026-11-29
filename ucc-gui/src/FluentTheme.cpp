@@ -7,6 +7,8 @@
 #include <QStyleHints>
 #include <QChildEvent>
 #include <QPointer>
+#include <QScreen>
+#include <QList>
 #include <algorithm>
 #include <QSettings>
 #include "PreviewMode.hpp"
@@ -98,8 +100,13 @@ QFrame *createCard(QWidget *parent) {
 QIcon icon(const QString &name) {
   return icon(name, colors().secondary);
 }
-QIcon icon(const QString &name, const QColor &stroke) {
-  QPixmap image(24,24); image.fill(Qt::transparent);
+namespace {
+QPixmap renderIconPixmap(const QString &name, const QColor &stroke, qreal dpr) {
+  const qreal scale = std::max<qreal>(1.0, dpr);
+  const int px = qMax(1, qRound(24.0 * scale));
+  QPixmap image(px, px);
+  image.setDevicePixelRatio(scale);
+  image.fill(Qt::transparent);
   QPainter p(&image); p.setRenderHint(QPainter::Antialiasing);
   p.setPen(QPen(stroke,1.5));
   if(name=="Light" || name=="Dark" || name=="Auto") {
@@ -170,7 +177,33 @@ QIcon icon(const QString &name, const QColor &stroke) {
     for(int y:{9,13}) for(int x:{6,10,14,18}) p.drawPoint(x,y);
     p.drawLine(7,16,17,16);
   }
-  return QIcon(image);
+  return image;
+}
+}
+QIcon icon(const QString &name, const QColor &stroke) {
+  QList<qreal> scales;
+  auto addScale = [&scales](qreal dpr) {
+    const qreal clamped = std::max<qreal>(1.0, dpr);
+    for (qreal existing : scales) {
+      if (qFuzzyCompare(existing, clamped))
+        return;
+    }
+    scales.append(clamped);
+  };
+  if (qApp) {
+    addScale(qApp->devicePixelRatio());
+    for (QScreen *screen : qApp->screens()) {
+      if (screen)
+        addScale(screen->devicePixelRatio());
+    }
+  } else {
+    addScale(1.0);
+  }
+  addScale(2.0);
+  QIcon result;
+  for (qreal dpr : scales)
+    result.addPixmap(renderIconPixmap(name, stroke, dpr));
+  return result;
 }
 ThemeEvents *events() {
   static QPointer<ThemeEvents> value;

@@ -1,10 +1,34 @@
 //! CPU command implementation.
 
 use crate::cli::CpuAction;
-use crate::client::{with_rpc_timeout, CliClient};
+use crate::client::{rpc_read_json, with_rpc_timeout, CliClient};
 use crate::format::*;
 use crate::outln;
 use serde_json::{json, Value};
+use std::future::Future;
+
+async fn run_cpu_list_query(
+    fut: impl Future<Output = zbus::Result<String>>,
+    label: &str,
+    json_mode: bool,
+) -> Result<(), i32> {
+    let (_, val) = rpc_read_json(fut, label, json_mode).await?;
+    if json_mode {
+        print_json(&val)?;
+    } else if val.is_array() {
+        outln!("{}", join_json_str_array(&val))?;
+    }
+    Ok(())
+}
+
+fn unsupported_cpu_mutation(client: &CliClient, kind: &str, json_mode: bool) -> Result<(), i32> {
+    client.ensure_writable(json_mode)?;
+    Err(err_json(
+        &format!("Setting CPU {kind} directly via D-Bus is unsupported; configure via profile"),
+        json_mode,
+        1,
+    ))
+}
 
 pub async fn run_cpu(
     client: &CliClient,
@@ -24,31 +48,34 @@ pub async fn run_cpu(
                 (&cores_res, &govs_res, &epps_res, &limits_res)
             {
                 if cpu.temperature.is_none() && cpu.frequency.is_none() && cpu.power.is_none() {
-                    eprintln!("Error: Could not retrieve CPU status: {err}");
-                    return Err(1);
+                    return Err(err_json(
+                        &format!("Could not retrieve CPU status: {err}"),
+                        json_mode,
+                        1,
+                    ));
                 }
             }
             let cores = cores_res.ok().filter(|&c| c > 0);
-            let govs_val: Value = match govs_res {
-                Ok(raw) => parse_daemon_json(&raw, "CPU governors")?,
-                Err(_) => Value::Array(vec![]),
+            let govs_val = match govs_res {
+                Ok(raw) => parse_daemon_json_mode(&raw, "CPU governors", json_mode)?,
+                Err(_) => Value::Array(Vec::new()),
             };
-            let epps_val: Value = match epps_res {
-                Ok(raw) => parse_daemon_json(&raw, "CPU EPPs")?,
-                Err(_) => Value::Array(vec![]),
+            let epps_val = match epps_res {
+                Ok(raw) => parse_daemon_json_mode(&raw, "CPU EPPs", json_mode)?,
+                Err(_) => Value::Array(Vec::new()),
             };
-            let limits_val: Value = match limits_res {
-                Ok(raw) => parse_daemon_json(&raw, "CPU frequency limits")?,
+            let limits_val = match limits_res {
+                Ok(raw) => parse_daemon_json_mode(&raw, "CPU frequency limits", json_mode)?,
                 Err(_) => Value::Object(serde_json::Map::new()),
             };
 
             let min_mhz = limits_val
                 .get("min")
-                .and_then(|v| v.as_i64())
+                .and_then(Value::as_i64)
                 .and_then(|k| i32::try_from(k / 1000).ok());
             let max_mhz = limits_val
                 .get("max")
-                .and_then(|v| v.as_i64())
+                .and_then(Value::as_i64)
                 .and_then(|k| i32::try_from(k / 1000).ok());
 
             if json_mode {
@@ -62,8 +89,7 @@ pub async fn run_cpu(
                     "minFrequencyMHz": min_mhz,
                     "maxFrequencyMHz": max_mhz,
                 });
-                print_json(&out)?;
-                return Ok(());
+                return print_json(&out);
             }
 
             outln!("=== CPU Info ===")?;
@@ -72,18 +98,14 @@ pub async fn run_cpu(
             print_val_opt("Frequency:", cpu.frequency, "MHz")?;
             print_val_f64("Power:", cpu.power, "W")?;
 
-            if let Some(arr) = govs_val.as_array() {
-                let items: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
-                if !items.is_empty() {
-                    outln!("  {:<24} {}", "Available governors:", items.join(", "))?;
-                }
+            let govs_str = join_json_str_array(&govs_val);
+            if !govs_str.is_empty() {
+                outln!("  {:<24} {}", "Available governors:", govs_str)?;
             }
 
-            if let Some(arr) = epps_val.as_array() {
-                let items: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
-                if !items.is_empty() {
-                    outln!("  {:<24} {}", "Available EPPs:", items.join(", "))?;
-                }
+            let epps_str = join_json_str_array(&epps_val);
+            if !epps_str.is_empty() {
+                outln!("  {:<24} {}", "Available EPPs:", epps_str)?;
             }
 
             if let Some(min) = min_mhz {
@@ -95,63 +117,25 @@ pub async fn run_cpu(
 
             Ok(())
         }
-        Some(CpuAction::Governor { name }) => {
-            if let Some(ref _gov) = name {
-                client.ensure_writable(json_mode)?;
-                Err(err_json(
-                    "Setting CPU governor directly via D-Bus is unsupported; configure via profile",
-                    json_mode,
-                    1,
-                ))
-            } else {
-                let govs_raw = with_rpc_timeout(client.proxy().get_available_governors())
-                    .await
-                    .map_err(|err| {
-                        eprintln!("Error: Could not retrieve available CPU governors: {err}");
-                        1
-                    })?;
-                let val = parse_daemon_json(&govs_raw, "CPU governors")?;
-                if json_mode {
-                    print_json(&val)?;
-                } else if let Some(arr) = val.as_array() {
-                    let items: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
-                    outln!("{}", items.join(", "))?;
-                }
-                Ok(())
-            }
+        Some(CpuAction::Governor { name: Some(_) }) => {
+            unsupported_cpu_mutation(client, "governor", json_mode)
         }
-        Some(CpuAction::Epp { preference }) => {
-            if let Some(ref _epp) = preference {
-                client.ensure_writable(json_mode)?;
-                Err(err_json(
-                    "Setting CPU EPP directly via D-Bus is unsupported; configure via profile",
-                    json_mode,
-                    1,
-                ))
-            } else {
-                let epps_raw = with_rpc_timeout(client.proxy().get_available_epps())
-                    .await
-                    .map_err(|err| {
-                        eprintln!("Error: Could not retrieve available CPU EPPs: {err}");
-                        1
-                    })?;
-                let val = parse_daemon_json(&epps_raw, "CPU EPPs")?;
-                if json_mode {
-                    print_json(&val)?;
-                } else if let Some(arr) = val.as_array() {
-                    let items: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
-                    outln!("{}", items.join(", "))?;
-                }
-                Ok(())
-            }
-        }
-        Some(CpuAction::Frequency { min: _, max: _ }) => {
-            client.ensure_writable(json_mode)?;
-            Err(err_json(
-                "Setting CPU frequency directly via D-Bus is unsupported; configure via profile",
+        Some(CpuAction::Governor { name: None }) => {
+            run_cpu_list_query(
+                client.proxy().get_available_governors(),
+                "CPU governors",
                 json_mode,
-                1,
-            ))
+            )
+            .await
+        }
+        Some(CpuAction::Epp {
+            preference: Some(_),
+        }) => unsupported_cpu_mutation(client, "EPP", json_mode),
+        Some(CpuAction::Epp { preference: None }) => {
+            run_cpu_list_query(client.proxy().get_available_epps(), "CPU EPPs", json_mode).await
+        }
+        Some(CpuAction::Frequency { .. }) => {
+            unsupported_cpu_mutation(client, "frequency", json_mode)
         }
     }
 }

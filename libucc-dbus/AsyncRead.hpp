@@ -1,4 +1,5 @@
 #pragma once
+#include "DbusConstants.hpp"
 #include "PreviewMode.hpp"
 
 #include <QDBusConnection>
@@ -12,6 +13,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <utility>
 
 namespace ucc {
 // Watchers belong to the consumer (or self-clean when consumer == nullptr),
@@ -23,9 +25,10 @@ inline void readUccdAsync(QObject *consumer, const QString &method, const QVaria
     if (ready) ready(std::nullopt);
     return;
   }
-  auto message = QDBusMessage::createMethodCall("com.uniwill.uccd", "/com/uniwill/uccd",
-                                                "com.uniwill.uccd", method);
-  message.setArguments(args);
+  auto message = QDBusMessage::createMethodCall(kDbusServiceLatin1, kDbusPathLatin1,
+                                                kDbusInterfaceLatin1, method);
+  if (!args.isEmpty())
+    message.setArguments(args);
   message.setAutoStartService(false);
   auto *watcher = new QDBusPendingCallWatcher(QDBusConnection::systemBus().asyncCall(message, 1500), consumer);
   QObject *context = consumer ? consumer : static_cast<QObject *>(watcher);
@@ -36,15 +39,17 @@ inline void readUccdAsync(QObject *consumer, const QString &method, const QVaria
     done->deleteLater();
     if (hasConsumer && !guard) return;
     if (!ready) return;
-    if (reply.type() == QDBusMessage::ErrorMessage || reply.arguments().isEmpty()) ready(std::nullopt);
-    else ready(reply.arguments().front());
+    const QVariantList replyArgs = reply.arguments();
+    if (reply.type() == QDBusMessage::ErrorMessage || replyArgs.isEmpty()) ready(std::nullopt);
+    else ready(replyArgs.front());
   };
   if (watcher->isFinished()) {
     QMetaObject::invokeMethod(context, [watcher, fn = std::move(handleFinished)]() mutable {
       fn(watcher);
     }, Qt::QueuedConnection);
   } else {
-    QObject::connect(watcher, &QDBusPendingCallWatcher::finished, context, std::move(handleFinished));
+    QObject::connect(watcher, &QDBusPendingCallWatcher::finished, context, std::move(handleFinished),
+                     Qt::SingleShotConnection);
   }
 }
 
@@ -73,12 +78,11 @@ inline void readUccdBatch(QObject *consumer, const QStringList &methods,
         if (hasConsumer && !consumer) return;
         const QString method = methods.at(nextIndex++);
         ++inFlight;
-        auto self = shared_from_this();
-        readUccdAsync(consumer.data(), method, {}, [self, method](std::optional<QVariant> value) {
+        readUccdAsync(consumer.data(), method, {}, [self = shared_from_this(), method](std::optional<QVariant> value) {
           --self->inFlight;
-          if (value) self->values[method] = *value;
+          if (value) self->values.insert(method, std::move(*value));
           if (--self->remaining == 0) {
-            if (self->ready) self->ready(self->values);
+            if (self->ready) self->ready(std::move(self->values));
           } else {
             self->pump();
           }

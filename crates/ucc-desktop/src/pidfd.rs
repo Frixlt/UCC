@@ -20,17 +20,6 @@ pub struct TerminationReport {
     pub errors: Vec<String>,
 }
 
-impl TerminationReport {
-    pub fn summary_text(&self) -> String {
-        let mut text = format!("Exited: {} · Forced: {}", self.terminated, self.killed);
-        if !self.errors.is_empty() {
-            text.push('\n');
-            text.push_str(&self.errors.join("\n"));
-        }
-        text
-    }
-}
-
 struct OpenTarget {
     pid: i64,
     fd: OwnedFd,
@@ -119,8 +108,8 @@ impl ProcessTerminator {
             return report;
         }
 
-        let mut seen = HashSet::new();
-        let mut open_targets = Vec::new();
+        let mut seen = HashSet::with_capacity(targets.len());
+        let mut open_targets = Vec::with_capacity(targets.len());
 
         for target in targets {
             if !seen.insert(target.pid) {

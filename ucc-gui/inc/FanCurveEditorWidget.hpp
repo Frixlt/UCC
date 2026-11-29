@@ -75,10 +75,7 @@ private:
     void resetInteraction();
     void dragTo(const QPointF& position);
     QPointF toWidget(const Point &pt) const;
-    Point fromWidget(const QPointF &pos) const;
     void sortPoints();
-    void addPoint(const Point &pt);
-    void removePoint(int idx);
     void enforceMonotonicity(int modifiedIndex);
     void ensureGridCache(const QRectF &plotRect, double minimum,
                          const QColor &bgColor, const QColor &gridColor, const QColor &labelColor);

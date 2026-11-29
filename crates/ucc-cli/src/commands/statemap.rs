@@ -1,9 +1,10 @@
 //! Statemap command implementation.
 
 use crate::cli::StatemapAction;
-use crate::client::{finish_write_rpc, with_rpc_timeout, with_write_rpc_timeout, CliClient};
-use crate::format::*;
+use crate::client::{rpc_read_json, CliClient};
+use crate::format::{power_state_label, print_json};
 use crate::outln;
+use serde_json::Value;
 
 pub async fn run_statemap(
     client: &CliClient,
@@ -12,22 +13,16 @@ pub async fn run_statemap(
 ) -> Result<(), i32> {
     match action {
         StatemapAction::Get => {
-            let raw = with_rpc_timeout(client.proxy().get_settings_json())
-                .await
-                .map_err(|err| {
-                    eprintln!("Error: Could not retrieve settings: {err}");
-                    1
-                })?;
-            let settings = parse_daemon_json(&raw, "settings")?;
+            let (_, settings) =
+                rpc_read_json(client.proxy().get_settings_json(), "settings", json_mode).await?;
 
             if json_mode {
-                print_json(&settings)?;
-                return Ok(());
+                return print_json(&settings);
             }
 
             outln!("=== Settings ===")?;
 
-            if let Some(sm) = settings.get("stateMap").and_then(|v| v.as_object()) {
+            if let Some(sm) = settings.get("stateMap").and_then(Value::as_object) {
                 outln!("\n  Power state → Profile mapping:")?;
                 for (state, prof_id) in sm {
                     let id_str = prof_id.as_str().unwrap_or("");
@@ -36,31 +31,20 @@ pub async fn run_statemap(
             }
 
             outln!("\n  Feature controls:")?;
-            if let Some(cpu) = settings.get("cpuSettingsEnabled").and_then(|v| v.as_bool()) {
-                outln!(
-                    "    {:<24} {}",
-                    "CPU settings:",
-                    if cpu { "enabled" } else { "disabled" }
-                )?;
+            for &(key, label) in &[
+                ("cpuSettingsEnabled", "CPU settings:"),
+                ("fanControlEnabled", "Fan control:"),
+                ("keyboardBacklightControlSupported", "Keyboard backlight:"),
+            ] {
+                if let Some(enabled) = settings.get(key).and_then(Value::as_bool) {
+                    outln!(
+                        "    {:<24} {}",
+                        label,
+                        if enabled { "enabled" } else { "disabled" }
+                    )?;
+                }
             }
-            if let Some(fan) = settings.get("fanControlEnabled").and_then(|v| v.as_bool()) {
-                outln!(
-                    "    {:<24} {}",
-                    "Fan control:",
-                    if fan { "enabled" } else { "disabled" }
-                )?;
-            }
-            if let Some(kb) = settings
-                .get("keyboardBacklightControlSupported")
-                .and_then(|v| v.as_bool())
-            {
-                outln!(
-                    "    {:<24} {}",
-                    "Keyboard backlight:",
-                    if kb { "enabled" } else { "disabled" }
-                )?;
-            }
-            if let Some(f) = settings.get("fahrenheit").and_then(|v| v.as_bool()) {
+            if let Some(f) = settings.get("fahrenheit").and_then(Value::as_bool) {
                 outln!(
                     "    {:<24} {}",
                     "Temperature unit:",
@@ -68,26 +52,26 @@ pub async fn run_statemap(
                 )?;
             }
 
-            if let Some(cp) = settings.get("chargingProfile").and_then(|v| v.as_str()) {
-                if !cp.is_empty() {
-                    outln!("    {:<24} {}", "Charging profile:", cp)?;
-                }
-            }
-            if let Some(pr) = settings.get("chargingPriority").and_then(|v| v.as_str()) {
-                if !pr.is_empty() {
-                    outln!("    {:<24} {}", "Charging priority:", pr)?;
+            for &(key, label) in &[
+                ("chargingProfile", "Charging profile:"),
+                ("chargingPriority", "Charging priority:"),
+            ] {
+                if let Some(val) = settings.get(key).and_then(Value::as_str) {
+                    if !val.is_empty() {
+                        outln!("    {:<24} {}", label, val)?;
+                    }
                 }
             }
 
             Ok(())
         }
         StatemapAction::Set { state, profile_id } => {
-            client.ensure_writable(json_mode)?;
-            finish_write_rpc(
-                with_write_rpc_timeout(client.proxy().set_state_map(state.as_str(), profile_id))
-                    .await,
-                json_mode,
-            )
+            client
+                .run_write_rpc(
+                    client.proxy().set_state_map(state.as_str(), profile_id),
+                    json_mode,
+                )
+                .await
         }
     }
 }

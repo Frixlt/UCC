@@ -1,6 +1,8 @@
 #include "FluentSidebar.hpp"
 #include "FluentTheme.hpp"
 #include <QGuiApplication>
+#include <QBrush>
+#include <QImage>
 #include <QPainter>
 #include <QLinearGradient>
 #include <QTimer>
@@ -22,16 +24,16 @@ void FluentSidebar::paintEvent(QPaintEvent *event) {
     tint.setColorAt(0,FluentTheme::isDark() ? QColor(32,38,49,238) : QColor(240,244,251,238));
     tint.setColorAt(1,FluentTheme::isDark() ? QColor(27,33,44,238) : QColor(227,235,248,238));
     p.fillRect(rect(),tint);
-    static const QPixmap grain=[] {
+    static const QImage grain=[] {
       QImage tile(64,64,QImage::Format_ARGB32_Premultiplied);tile.fill(Qt::transparent);
       for(int y=0;y<64;++y) for(int x=0;x<64;++x) {
         const int n=(x*17+y*23+x*y*7)%13;
         const int color=n<6 ? 0 : 255;
         tile.setPixelColor(x,y,QColor(color,color,color,n%4));
       }
-      return QPixmap::fromImage(tile);
+      return tile;
     }();
-    p.drawTiledPixmap(rect(),grain);
+    p.fillRect(rect(), QBrush(grain));
   }
   QFrame::paintEvent(event);
 }

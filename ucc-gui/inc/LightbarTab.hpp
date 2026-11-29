@@ -19,6 +19,8 @@ signals:
   void message(const QString &text);
 private:
   void setControlsEnabled(bool enabled);
+  void setStatusText(const QString &text);
+  void applyStatusObject(const QJsonObject &status);
   void reload();
   QJsonObject collect() const;
   void save();
@@ -43,6 +45,8 @@ signals:
   void message(const QString &text);
 private:
   void setControlsEnabled(bool enabled);
+  void setStatusText(const QString &text);
+  void applyStatusObject(const QJsonObject &status);
   void reload();
   void save();
   void showStatus();

@@ -2,9 +2,44 @@
 
 use crate::cli::MonitorArgs;
 use crate::client::CliClient;
+use crate::format::err_json;
 use crate::outln;
 use serde_json::json;
+use std::fmt;
+use std::io::{Cursor, Write};
 use std::time::Duration;
+
+struct OptI32(Option<i32>);
+
+impl fmt::Display for OptI32 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(n) => n.fmt(f),
+            None => f.pad("N/A"),
+        }
+    }
+}
+
+struct OptF64(Option<f64>);
+
+impl fmt::Display for OptF64 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(n) => {
+                let mut buf = [0u8; 32];
+                let mut cursor = Cursor::new(&mut buf[..]);
+                if write!(cursor, "{n:.1}").is_ok() {
+                    let len = cursor.position() as usize;
+                    if let Ok(s) = std::str::from_utf8(&buf[..len]) {
+                        return f.pad(s);
+                    }
+                }
+                write!(f, "{n:.1}")
+            }
+            None => f.pad("N/A"),
+        }
+    }
+}
 
 pub async fn run_monitor(
     client: &CliClient,
@@ -12,12 +47,14 @@ pub async fn run_monitor(
     json_mode: bool,
 ) -> Result<(), i32> {
     if args.count < 0 {
-        eprintln!("Error: --count must be >= 0 (0 = continuous)");
-        return Err(1);
+        return Err(err_json(
+            "--count must be >= 0 (0 = continuous)",
+            json_mode,
+            1,
+        ));
     }
     if args.interval < 1 {
-        eprintln!("Error: --interval must be >= 1");
-        return Err(1);
+        return Err(err_json("--interval must be >= 1", json_mode, 1));
     }
     let mut remaining = args.count;
     let interval = Duration::from_secs(args.interval);
@@ -31,10 +68,7 @@ pub async fn run_monitor(
 
         let (cpu, gpu) = match client.try_get_monitor_metrics().await {
             Ok(pair) => pair,
-            Err(err) => {
-                eprintln!("Error: {err}");
-                return Err(1);
-            }
+            Err(err) => return Err(err_json(&err, json_mode, 1)),
         };
 
         if json_mode {
@@ -52,24 +86,18 @@ pub async fn run_monitor(
                     "fanPercent": gpu.fan_percent,
                 }
             });
-            outln!("{}", row)?;
+            outln!("{row}")?;
         } else {
-            let fmt_i = |v: Option<i32>| -> String {
-                v.map_or_else(|| "N/A".to_string(), |n| n.to_string())
-            };
-            let fmt_f = |v: Option<f64>| -> String {
-                v.map_or_else(|| "N/A".to_string(), |n| format!("{n:.1}"))
-            };
             outln!(
                 "CPU: {:>3}°C  {:>5}MHz  {:>5}W  Fan:{:>3}%  |  GPU: {:>3}°C  {:>5}MHz  {:>5}W  Fan:{:>3}%",
-                fmt_i(cpu.temperature),
-                fmt_i(cpu.frequency),
-                fmt_f(cpu.power),
-                fmt_i(cpu.fan_percent),
-                fmt_i(gpu.temperature),
-                fmt_i(gpu.frequency),
-                fmt_f(gpu.power),
-                fmt_i(gpu.fan_percent),
+                OptI32(cpu.temperature),
+                OptI32(cpu.frequency),
+                OptF64(cpu.power),
+                OptI32(cpu.fan_percent),
+                OptI32(gpu.temperature),
+                OptI32(gpu.frequency),
+                OptF64(gpu.power),
+                OptI32(gpu.fan_percent),
             )?;
         }
 

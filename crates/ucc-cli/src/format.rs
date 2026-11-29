@@ -1,8 +1,20 @@
 //! Output formatting helpers for UCC CLI matching C++ baseline.
 
 use serde_json::Value;
+use std::borrow::Cow;
 use std::fmt;
 use std::io::{self, Write};
+
+fn handle_stdout_io(res: io::Result<()>) -> Result<(), i32> {
+    match res {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Err(0),
+        Err(e) => {
+            eprintln!("Error writing to stdout: {e}");
+            Err(1)
+        }
+    }
+}
 
 /// Write a single line to an arbitrary writer, treating `BrokenPipe` as a clean stop (`Ok(false)`).
 pub fn write_line_to<W: Write>(out: &mut W, line: &str) -> io::Result<bool> {
@@ -17,14 +29,7 @@ pub fn write_line_to<W: Write>(out: &mut W, line: &str) -> io::Result<bool> {
 /// Returns `Err(0)` on `BrokenPipe` so callers can exit cleanly with status 0.
 pub fn write_stdout_bytes(bytes: &[u8]) -> Result<(), i32> {
     let mut out = io::stdout().lock();
-    match out.write_all(bytes).and_then(|()| out.flush()) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Err(0),
-        Err(e) => {
-            eprintln!("Error writing to stdout: {e}");
-            Err(1)
-        }
-    }
+    handle_stdout_io(out.write_all(bytes).and_then(|()| out.flush()))
 }
 
 /// Write a string (without trailing newline) to stdout without panicking on `BrokenPipe`.
@@ -35,27 +40,13 @@ pub fn write_stdout_str(s: &str) -> Result<(), i32> {
 /// Write a single line to stdout without panicking on `BrokenPipe`.
 pub fn write_stdout_line(line: &str) -> Result<(), i32> {
     let mut out = io::stdout().lock();
-    match write_line_to(&mut out, line) {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(0),
-        Err(e) => {
-            eprintln!("Error writing to stdout: {e}");
-            Err(1)
-        }
-    }
+    handle_stdout_io(writeln!(out, "{line}"))
 }
 
 /// Write formatted arguments followed by a newline to stdout without panicking on `BrokenPipe`.
 pub fn write_stdout_fmt(args: fmt::Arguments<'_>) -> Result<(), i32> {
     let mut out = io::stdout().lock();
-    match writeln!(out, "{args}") {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Err(0),
-        Err(e) => {
-            eprintln!("Error writing to stdout: {e}");
-            Err(1)
-        }
-    }
+    handle_stdout_io(writeln!(out, "{args}"))
 }
 
 /// SIGPIPE-safe replacement for `println!` that propagates `Err(0)` on `BrokenPipe`.
@@ -69,7 +60,7 @@ macro_rules! outln {
     };
 }
 
-/// Pretty-print or dump a JSON value or string.
+/// Pretty-print or dump a JSON value.
 pub fn print_json(val: &Value) -> Result<(), i32> {
     if let Ok(pretty) = serde_json::to_string_pretty(val) {
         write_stdout_line(&pretty)
@@ -79,11 +70,7 @@ pub fn print_json(val: &Value) -> Result<(), i32> {
 }
 
 /// Print formatted key-value pair with unit.
-pub fn print_val_opt<T: std::fmt::Display>(
-    label: &str,
-    v: Option<T>,
-    unit: &str,
-) -> Result<(), i32> {
+pub fn print_val_opt<T: fmt::Display>(label: &str, v: Option<T>, unit: &str) -> Result<(), i32> {
     if let Some(val) = v {
         if unit.is_empty() {
             write_stdout_fmt(format_args!("  {:<24} {}", label, val))
@@ -110,15 +97,12 @@ pub fn print_val_f64(label: &str, v: Option<f64>, unit: &str) -> Result<(), i32>
 
 /// Print formatted boolean yes/no.
 pub fn print_val_bool(label: &str, v: Option<bool>) -> Result<(), i32> {
-    if let Some(val) = v {
-        write_stdout_fmt(format_args!(
-            "  {:<24} {}",
-            label,
-            if val { "yes" } else { "no" }
-        ))
-    } else {
-        write_stdout_fmt(format_args!("  {:<24} n/a", label))
-    }
+    let text = match v {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "n/a",
+    };
+    write_stdout_fmt(format_args!("  {:<24} {}", label, text))
 }
 
 /// Print an error to stderr, and in JSON mode also emit `{"ok":false,"error":"..."}` to stdout.
@@ -149,16 +133,11 @@ pub fn ok_json(success: bool, json_mode: bool) -> Result<(), i32> {
         }
     } else {
         if json_mode {
-            let _ = write_stdout_line(r#"{"ok":false}"#);
+            let _ = write_stdout_line(r#"{"ok":false,"error":"Command rejected by daemon"}"#);
         }
         eprintln!("FAILED");
         Err(1)
     }
-}
-
-/// Print OK on success, or FAILED to stderr on failure.
-pub fn ok(success: bool) -> Result<(), i32> {
-    ok_json(success, false)
 }
 
 /// Parse a JSON string returned by the daemon, returning `Err(1)` on malformed JSON.
@@ -177,11 +156,6 @@ pub fn parse_daemon_json_mode(raw: &str, label: &str, json_mode: bool) -> Result
     })
 }
 
-/// Validate a JSON payload string locally before invoking D-Bus.
-pub fn validate_json_payload(raw: &str) -> Result<(), i32> {
-    validate_json_payload_mode(raw, false)
-}
-
 /// Validate a JSON payload string locally before invoking D-Bus, optionally emitting a JSON error.
 pub fn validate_json_payload_mode(raw: &str, json_mode: bool) -> Result<(), i32> {
     if let Err(err) = serde_json::from_str::<Value>(raw) {
@@ -192,6 +166,32 @@ pub fn validate_json_payload_mode(raw: &str, json_mode: bool) -> Result<(), i32>
         ));
     }
     Ok(())
+}
+
+/// Extract a JSON field as a string, borrowing string values directly or serializing objects/arrays.
+pub fn json_field_to_string(v: &Value) -> Option<Cow<'_, str>> {
+    match v {
+        Value::String(s) => Some(Cow::Borrowed(s.as_str())),
+        Value::Object(_) | Value::Array(_) => serde_json::to_string(v).ok().map(Cow::Owned),
+        _ => None,
+    }
+}
+
+/// Join string elements of a JSON array with `", "` (returns empty string for non-arrays).
+pub fn join_json_str_array(val: &Value) -> String {
+    let Some(arr) = val.as_array() else {
+        return String::new();
+    };
+    let mut out = String::new();
+    let mut first = true;
+    for s in arr.iter().filter_map(Value::as_str) {
+        if !first {
+            out.push_str(", ");
+        }
+        first = false;
+        out.push_str(s);
+    }
+    out
 }
 
 /// Human-readable TDP label for index.
@@ -205,13 +205,13 @@ pub fn tdp_label(idx: usize) -> &'static str {
 }
 
 /// Human-readable power state label.
-pub fn power_state_label(raw: &str) -> String {
+pub fn power_state_label(raw: &str) -> &str {
     match raw {
-        "power_type_c" => "Type-C".to_string(),
-        "power_ac" => "AC".to_string(),
-        "power_bat" => "Battery".to_string(),
-        "power_wc" => "AC w/ Water Cooler".to_string(),
-        other => other.to_string(),
+        "power_type_c" => "Type-C",
+        "power_ac" => "AC",
+        "power_bat" => "Battery",
+        "power_wc" => "AC w/ Water Cooler",
+        other => other,
     }
 }
 
@@ -226,31 +226,55 @@ pub fn assignment_tag(states: &[String]) -> String {
     if states.is_empty() {
         return String::new();
     }
-    let labels: Vec<String> = states.iter().map(|s| state_short_label(s)).collect();
-    format!(" [{}]", labels.join(", "))
+    let mut out = String::with_capacity(3 + states.len() * 6);
+    out.push_str(" [");
+    for (i, state) in states.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let short = state.strip_prefix("power_").unwrap_or(state);
+        for ch in short.chars() {
+            for up in ch.to_uppercase() {
+                out.push(up);
+            }
+        }
+    }
+    out.push(']');
+    out
 }
 
 /// Extract human-readable name from profile JSON object.
-pub fn profile_name(obj: &Value) -> String {
+pub fn profile_name(obj: &Value) -> &str {
     obj.get("name")
-        .and_then(|v| v.as_str())
+        .and_then(Value::as_str)
         .unwrap_or("(unknown)")
-        .to_string()
 }
 
 /// Extract id from profile JSON object.
-pub fn profile_id(obj: &Value) -> String {
-    obj.get("id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string()
+pub fn profile_id(obj: &Value) -> &str {
+    obj.get("id").and_then(Value::as_str).unwrap_or("")
 }
 
 /// Parse boolean string ("on"/"off", "true"/"false", "1"/"0", "enabled"/"disabled").
 pub fn parse_bool_arg(s: &str) -> Option<bool> {
-    match s.trim().to_lowercase().as_str() {
-        "on" | "true" | "1" | "yes" | "enable" | "enabled" => Some(true),
-        "off" | "false" | "0" | "no" | "disable" | "disabled" => Some(false),
-        _ => None,
+    let trimmed = s.trim();
+    if trimmed.eq_ignore_ascii_case("on")
+        || trimmed.eq_ignore_ascii_case("true")
+        || trimmed == "1"
+        || trimmed.eq_ignore_ascii_case("yes")
+        || trimmed.eq_ignore_ascii_case("enable")
+        || trimmed.eq_ignore_ascii_case("enabled")
+    {
+        Some(true)
+    } else if trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("no")
+        || trimmed.eq_ignore_ascii_case("disable")
+        || trimmed.eq_ignore_ascii_case("disabled")
+    {
+        Some(false)
+    } else {
+        None
     }
 }

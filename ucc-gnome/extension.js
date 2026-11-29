@@ -28,6 +28,22 @@ import { UccdClient } from './uccdClient.js';
 
 // Helpers
 
+const PUMP_LABELS = ['High', 'Max', 'Low', 'Medium', 'Off'];
+
+function arraysEqual(a, b) {
+    if (!a || !b || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+        if (a[i] !== b[i]) return false;
+    }
+    return true;
+}
+
+function setLabelText(label, text) {
+    if (label && label.text !== text) {
+        label.text = text;
+    }
+}
+
 /** Create a label pair: "CPU Temp 68 degC" */
 function labelRow(labelText) {
     const box = new St.BoxLayout({
@@ -262,6 +278,12 @@ class UccIndicator extends PanelMenu.Button {
     }
 
     _selectTab(id) {
+        if (this._activeTab === id) {
+            const btn = this._tabButtons[id];
+            if (btn && !btn.checked) btn.checked = true;
+            return;
+        }
+        this._activeTab = id;
         for (const [tid, btn] of Object.entries(this._tabButtons)) {
             btn.checked = (tid === id);
         }
@@ -738,8 +760,9 @@ class UccIndicator extends PanelMenu.Button {
             const isActive = id === s.activeKeyboardProfileId;
             const row = this._makeChooserRow(name, isActive, async () => {
                 const generation = this._connectionGeneration;
+                const seq = (this._kbProfileReqSeq = (this._kbProfileReqSeq ?? 0) + 1);
                 const ok = await this._applyKeyboardProfile(id);
-                if (!ok || this._destroyed || generation !== this._connectionGeneration) return;
+                if (!ok || this._destroyed || generation !== this._connectionGeneration || seq !== this._kbProfileReqSeq) return;
                 s.activeKeyboardProfileId = id;
                 this._rebuildKeyboardProfileButtons();
             });
@@ -803,13 +826,18 @@ class UccIndicator extends PanelMenu.Button {
 
     _updateConnectionUI() {
         const c = this._state.connected;
-        this._connLabel.text = c ? 'Connected' : 'Disconnected';
-        this._connLabel.style_class = c
+        const nextText = c ? 'Connected' : 'Disconnected';
+        const nextStyle = c
             ? 'ucc-conn-label ucc-connected'
             : 'ucc-conn-label ucc-disconnected';
-        this._icon.icon_name = c
-            ? 'ucc-tray'
-            : 'dialog-warning-symbolic';
+        const nextIcon = c ? 'ucc-tray' : 'dialog-warning-symbolic';
+        setLabelText(this._connLabel, nextText);
+        if (this._connLabel.style_class !== nextStyle) {
+            this._connLabel.style_class = nextStyle;
+        }
+        if (this._icon.icon_name !== nextIcon) {
+            this._icon.icon_name = nextIcon;
+        }
     }
 
     // Data loading
@@ -910,7 +938,7 @@ class UccIndicator extends PanelMenu.Button {
             // GLib cannot interpret the @ByteArray encoding.
             let uccrcKf = null;
             try {
-                const uccrc = GLib.build_filenamev([GLib.get_home_dir(), '.config', 'uccrc']);
+                const uccrc = this._uccrcPath ?? GLib.build_filenamev([GLib.get_home_dir(), '.config', 'uccrc']);
                 uccrcKf = new GLib.KeyFile();
                 uccrcKf.load_from_file(uccrc, GLib.KeyFileFlags.NONE);
             } catch { /* file may not exist */ }
@@ -929,17 +957,28 @@ class UccIndicator extends PanelMenu.Button {
                 } catch { /* ignore parse errors */ }
             }
 
+            const prevProfileIds = s.profileIds;
+            const prevProfileNames = s.profileNames;
+            const prevActiveProfileId = s.activeProfileId;
+            const prevFanIds = s.fanProfileIds;
+            const prevFanNames = s.fanProfileNames;
+            const prevActiveFanId = s.activeProfileFanId;
+            const prevKbIds = s.keyboardProfileIds;
+            const prevKbNames = s.keyboardProfileNames;
+            const prevActiveKbId = s.activeKeyboardProfileId;
+
             s.profileNames = names;
             s.profileIds = ids;
 
-            // Active profile
+            // Active profile (parse once and reuse for keyboard profile resolution below)
+            let activeProfileObj = null;
             if (ap) {
                 try {
-                    const obj = JSON.parse(ap);
-                    s.activeProfileId = obj.id ?? '';
-                    s.activeProfileName = obj.name ?? '';
-                    s.activeProfileFanId = obj.fan?.fanProfile ?? '';
-                    s.wcAutoControl = obj.fan?.autoControlWC ?? true;
+                    activeProfileObj = JSON.parse(ap);
+                    s.activeProfileId = activeProfileObj.id ?? '';
+                    s.activeProfileName = activeProfileObj.name ?? '';
+                    s.activeProfileFanId = activeProfileObj.fan?.fanProfile ?? '';
+                    s.wcAutoControl = activeProfileObj.fan?.autoControlWC ?? true;
                 } catch { /* ignore */ }
             }
 
@@ -1017,19 +1056,30 @@ class UccIndicator extends PanelMenu.Button {
             s.keyboardProfileIds = kbIds;
             s.keyboardProfilesData = kbData;
 
-            // Extract active keyboard profile from the active profile JSON
-            if (ap) {
-                try {
-                    const obj = JSON.parse(ap);
-                    const kbRef = obj.selectedKeyboardProfile ?? '';
-                    // Resolve: may be a UUID or a display name
-                    s.activeKeyboardProfileId = this._resolveKeyboardProfileId(kbRef);
-                } catch { /* ignore */ }
+            // Extract active keyboard profile from the parsed active profile JSON
+            if (activeProfileObj) {
+                const kbRef = activeProfileObj.selectedKeyboardProfile ?? '';
+                // Resolve: may be a UUID or a display name
+                s.activeKeyboardProfileId = this._resolveKeyboardProfileId(kbRef);
             }
 
-            this._rebuildProfileButtons();
-            this._rebuildFanProfileButtons();
-            this._rebuildKeyboardProfileButtons();
+            const firstBuild = !this._profileButtonsBuilt;
+            this._profileButtonsBuilt = true;
+            if (firstBuild || s.activeProfileId !== prevActiveProfileId ||
+                !arraysEqual(s.profileIds, prevProfileIds) ||
+                !arraysEqual(s.profileNames, prevProfileNames)) {
+                this._rebuildProfileButtons();
+            }
+            if (firstBuild || s.activeProfileFanId !== prevActiveFanId ||
+                !arraysEqual(s.fanProfileIds, prevFanIds) ||
+                !arraysEqual(s.fanProfileNames, prevFanNames)) {
+                this._rebuildFanProfileButtons();
+            }
+            if (firstBuild || s.activeKeyboardProfileId !== prevActiveKbId ||
+                !arraysEqual(s.keyboardProfileIds, prevKbIds) ||
+                !arraysEqual(s.keyboardProfileNames, prevKbNames)) {
+                this._rebuildKeyboardProfileButtons();
+            }
         });
     }
 
@@ -1149,22 +1199,22 @@ class UccIndicator extends PanelMenu.Button {
             }
 
             if (br !== null && br >= 0) {
-                this._brightnessSlider.reactive = true;
-                this._brightnessSlider.opacity = 255;
+                if (!this._brightnessSlider.reactive) this._brightnessSlider.reactive = true;
+                if (this._brightnessSlider.opacity !== 255) this._brightnessSlider.opacity = 255;
                 if (br !== s.displayBrightness) {
                     s.displayBrightness = br;
                     this._brightnessSlider.value = br / 100;
-                    this._brightnessValueLabel.text = `${br}%`;
+                    setLabelText(this._brightnessValueLabel, `${br}%`);
                 }
             } else if (br !== null && br < 0) {
-                this._brightnessSlider.reactive = false;
-                this._brightnessSlider.opacity = 128;
-                this._brightnessValueLabel.text = '—';
+                if (this._brightnessSlider.reactive) this._brightnessSlider.reactive = false;
+                if (this._brightnessSlider.opacity !== 128) this._brightnessSlider.opacity = 128;
+                setLabelText(this._brightnessValueLabel, '—');
             }
 
             // Water cooler
             if (s.waterCoolerSupported) {
-                    if (wcEn !== null && wcEn !== s.wcEnabled) {
+                if (wcEn !== null && wcEn !== s.wcEnabled) {
                     s.wcEnabled = wcEn;
                     this._wcEnableSwitch.checked = wcEn;
                     this._wcEnableSwitch.label = wcEn ? 'ON' : 'OFF';
@@ -1180,26 +1230,34 @@ class UccIndicator extends PanelMenu.Button {
         const fmt = (v, unit) => v >= 0 ? `${Math.round(v)} ${unit}` : '—';
         const fmtF = (v, unit) => v >= 0 ? `${v.toFixed(1)} ${unit}` : '—';
 
-        this._lCpuTemp.valueLabel.text   = fmt(s.cpuTemp, '°C');
-        this._lGpuTemp.valueLabel.text   = fmt(s.gpuTemp, '°C');
-        this._lCpuFreq.valueLabel.text   = fmt(s.cpuFreq, 'MHz');
-        this._lGpuFreq.valueLabel.text   = fmt(s.gpuFreq, 'MHz');
-        this._lCpuPower.valueLabel.text  = fmtF(s.cpuPower, 'W');
-        this._lGpuPower.valueLabel.text  = fmtF(s.gpuPower, 'W');
-        this._lCpuFan.valueLabel.text    = s.cpuFanRPM >= 0
-            ? (s.cpuFanPct >= 0 ? `${s.cpuFanRPM} RPM (${s.cpuFanPct}%)` : `${s.cpuFanRPM} RPM`)
-            : (s.cpuFanPct >= 0 ? `${s.cpuFanPct}%` : '—');
-        this._lGpuFan.valueLabel.text    = s.gpuFanRPM >= 0
-            ? (s.gpuFanPct >= 0 ? `${s.gpuFanRPM} RPM (${s.gpuFanPct}%)` : `${s.gpuFanRPM} RPM`)
-            : (s.gpuFanPct >= 0 ? `${s.gpuFanPct}%` : '—');
+        setLabelText(this._lCpuTemp.valueLabel, fmt(s.cpuTemp, '°C'));
+        setLabelText(this._lGpuTemp.valueLabel, fmt(s.gpuTemp, '°C'));
+        setLabelText(this._lCpuFreq.valueLabel, fmt(s.cpuFreq, 'MHz'));
+        setLabelText(this._lGpuFreq.valueLabel, fmt(s.gpuFreq, 'MHz'));
+        setLabelText(this._lCpuPower.valueLabel, fmtF(s.cpuPower, 'W'));
+        setLabelText(this._lGpuPower.valueLabel, fmtF(s.gpuPower, 'W'));
+        setLabelText(
+            this._lCpuFan.valueLabel,
+            s.cpuFanRPM >= 0
+                ? (s.cpuFanPct >= 0 ? `${s.cpuFanRPM} RPM (${s.cpuFanPct}%)` : `${s.cpuFanRPM} RPM`)
+                : (s.cpuFanPct >= 0 ? `${s.cpuFanPct}%` : '—'),
+        );
+        setLabelText(
+            this._lGpuFan.valueLabel,
+            s.gpuFanRPM >= 0
+                ? (s.gpuFanPct >= 0 ? `${s.gpuFanRPM} RPM (${s.gpuFanPct}%)` : `${s.gpuFanRPM} RPM`)
+                : (s.gpuFanPct >= 0 ? `${s.gpuFanPct}%` : '—'),
+        );
 
         if (s.waterCoolerSupported) {
-            this._lWcFan.valueLabel.text  = fmt(s.wcFanSpeed, '%');
+            setLabelText(this._lWcFan.valueLabel, fmt(s.wcFanSpeed, '%'));
             // Display pump level as human-readable label (matches KDE applet)
-            const pumpLabels = ['High', 'Max', 'Low', 'Medium', 'Off'];
-            this._lWcPump.valueLabel.text = (s.wcPumpLevel >= 0 && s.wcPumpLevel < pumpLabels.length)
-                ? pumpLabels[s.wcPumpLevel]
-                : '—';
+            setLabelText(
+                this._lWcPump.valueLabel,
+                (s.wcPumpLevel >= 0 && s.wcPumpLevel < PUMP_LABELS.length)
+                    ? PUMP_LABELS[s.wcPumpLevel]
+                    : '—',
+            );
         }
     }
 
@@ -1208,19 +1266,18 @@ class UccIndicator extends PanelMenu.Button {
 
         // Laptop model title
         if (this._sysModelLabel) {
-            this._sysModelLabel.text    = s.laptopModel;
-            this._sysModelLabel.visible = s.laptopModel.length > 0;
+            setLabelText(this._sysModelLabel, s.laptopModel);
+            const showModel = s.laptopModel.length > 0;
+            if (this._sysModelLabel.visible !== showModel) {
+                this._sysModelLabel.visible = showModel;
+            }
         }
 
         // CPU section title
-        if (this._cpuTitleLabel) {
-            this._cpuTitleLabel.text = s.cpuModel || 'CPU';
-        }
+        setLabelText(this._cpuTitleLabel, s.cpuModel || 'CPU');
 
         // GPU section title
-        if (this._gpuTitleLabel) {
-            this._gpuTitleLabel.text = s.gpuModel || 'GPU';
-        }
+        setLabelText(this._gpuTitleLabel, s.gpuModel || 'GPU');
     }
 
     _resetDisconnectedMetrics() {
@@ -1248,13 +1305,17 @@ class UccIndicator extends PanelMenu.Button {
         const wcConnected = this._state.wcConnected;
 
         // Fan slider & pump voltage buttons: require wcConnected AND !autoControl
-        if (this._wcFanSlider) this._wcFanSlider.reactive = enabled;
+        if (this._wcFanSlider && this._wcFanSlider.reactive !== enabled) {
+            this._wcFanSlider.reactive = enabled;
+        }
         for (const btn of (this._pumpVoltageButtons ?? [])) {
-            btn.reactive = enabled;
+            if (btn.reactive !== enabled) btn.reactive = enabled;
         }
 
         // Enable/LED toggles: require wcConnected
-        if (this._wcLedSwitch) this._wcLedSwitch.reactive = wcConnected;
+        if (this._wcLedSwitch && this._wcLedSwitch.reactive !== wcConnected) {
+            this._wcLedSwitch.reactive = wcConnected;
+        }
     }
 
     // uccrc file monitor

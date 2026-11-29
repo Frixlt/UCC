@@ -1,9 +1,7 @@
 //! Power command implementation.
 
 use crate::cli::PowerAction;
-use crate::client::{finish_write_rpc, with_rpc_timeout, with_write_rpc_timeout, CliClient};
-use crate::format::*;
-use crate::outln;
+use crate::client::{run_raw_json_query, CliClient};
 
 pub async fn run_power(
     client: &CliClient,
@@ -12,27 +10,20 @@ pub async fn run_power(
 ) -> Result<(), i32> {
     match action {
         PowerAction::Status => {
-            let raw = match with_rpc_timeout(client.proxy().get_power_policy_json()).await {
-                Ok(s) => s,
-                Err(err) => {
-                    eprintln!("Error: Could not retrieve power policy: {err}");
-                    return Err(1);
-                }
-            };
-            let val = parse_daemon_json(&raw, "power policy")?;
-            if json_mode {
-                print_json(&val)?;
-            } else {
-                outln!("{}", raw)?;
-            }
-            Ok(())
-        }
-        PowerAction::Mode { mode } => {
-            client.ensure_writable(json_mode)?;
-            finish_write_rpc(
-                with_write_rpc_timeout(client.proxy().set_manual_power_mode(mode.as_str())).await,
+            run_raw_json_query(
+                client.proxy().get_power_policy_json(),
+                "power policy",
                 json_mode,
             )
+            .await
+        }
+        PowerAction::Mode { mode } => {
+            client
+                .run_write_rpc(
+                    client.proxy().set_manual_power_mode(mode.as_str()),
+                    json_mode,
+                )
+                .await
         }
     }
 }

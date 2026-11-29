@@ -13,10 +13,7 @@ pub fn parse_valid_json(raw: &str) -> Result<String, String> {
 }
 
 /// Validate water cooler pump voltage code (0=11V High, 2=7V Low, 3=8V Med, 4=Off; 1=12V rejected).
-pub fn parse_pump_code(raw: &str) -> Result<i32, String> {
-    let code: i32 = raw
-        .parse()
-        .map_err(|e| format!("invalid pump voltage code '{raw}': {e}"))?;
+pub fn validate_pump_code(code: i32) -> Result<i32, String> {
     if matches!(code, 0 | 2 | 3 | 4) {
         Ok(code)
     } else {
@@ -24,6 +21,14 @@ pub fn parse_pump_code(raw: &str) -> Result<i32, String> {
             "invalid pump voltage code {code} (allowed: 0=11V High, 2=7V Low, 3=8V Med, 4=Off; 1=12V rejected)"
         ))
     }
+}
+
+/// Parse and validate water cooler pump voltage code from CLI input.
+pub fn parse_pump_code(raw: &str) -> Result<i32, String> {
+    let code: i32 = raw
+        .parse()
+        .map_err(|e| format!("invalid pump voltage code '{raw}': {e}"))?;
+    validate_pump_code(code)
 }
 
 /// Power state keys accepted by `statemap set`.
@@ -610,7 +615,7 @@ pub enum HotkeyKeyArg {
 }
 
 impl HotkeyKeyArg {
-    pub fn as_str(&self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::ModeButton => "mode_button",
             Self::FnF2 => "fn_f2",
@@ -660,7 +665,7 @@ pub enum HotkeyActionArg {
 }
 
 impl HotkeyActionArg {
-    pub fn as_str(&self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Default => "default",
             Self::Firmware => "firmware",

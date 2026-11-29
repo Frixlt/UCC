@@ -132,11 +132,6 @@ impl UccTray {
         }
     }
 
-    pub fn with_daemon_connected(self, connected: bool) -> Self {
-        self.set_daemon_connected(connected);
-        self
-    }
-
     pub fn with_water_cooler_supported(self, supported: bool) -> Self {
         self.set_water_cooler_supported(supported);
         self
@@ -145,11 +140,6 @@ impl UccTray {
     pub fn with_water_cooler_state(self, enabled: bool, connected: bool) -> Self {
         self.set_water_cooler_enabled(enabled);
         self.set_water_cooler_connected(connected);
-        self
-    }
-
-    pub fn with_quit_watch(mut self, quit_tx: watch::Sender<bool>) -> Self {
-        self.quit_tx = Some(quit_tx);
         self
     }
 
@@ -177,25 +167,13 @@ impl UccTray {
         self.active_profile.store(valid_idx, Ordering::SeqCst);
     }
 
-    pub fn profiles(&self) -> &[String] {
-        &self.profiles
-    }
-
     pub fn set_fan_auto(&self, fan_auto: bool) {
         self.fan_auto.store(fan_auto, Ordering::SeqCst);
-    }
-
-    pub fn is_fan_auto(&self) -> bool {
-        self.fan_auto.load(Ordering::SeqCst)
     }
 
     pub fn set_water_cooler_supported(&self, supported: bool) {
         self.water_cooler_supported
             .store(supported, Ordering::SeqCst);
-    }
-
-    pub fn is_water_cooler_supported(&self) -> bool {
-        self.water_cooler_supported.load(Ordering::SeqCst)
     }
 
     pub fn set_water_cooler_enabled(&self, enabled: bool) {
@@ -278,30 +256,28 @@ impl Tray for UccTray {
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
         let current_profile = self.active_profile.load(Ordering::SeqCst);
-        let profiles = self.profiles.clone();
-
-        let profile_tx = self.action_tx.clone();
-        let open_tx = self.action_tx.clone();
-        let fan_tx = self.action_tx.clone();
-        let wc_tx = self.action_tx.clone();
-        let quit_action_tx = self.action_tx.clone();
-        let quit_watch_tx = self.quit_tx.clone();
-
         let wc_supported = self.water_cooler_supported.load(Ordering::SeqCst);
-        let wc_label = format!("Water Cooler: {}", self.water_cooler_status_text());
+        let wc_label = match (
+            self.water_cooler_connected.load(Ordering::SeqCst),
+            self.water_cooler_enabled.load(Ordering::SeqCst),
+        ) {
+            (true, _) => "Water Cooler: Connected",
+            (false, true) => "Water Cooler: Searching...",
+            (false, false) => "Water Cooler: Off",
+        };
         let fan_auto = self.fan_auto.load(Ordering::SeqCst);
         let daemon_connected = self.daemon_connected.load(Ordering::SeqCst);
-        let profile_options = if profiles.is_empty() {
+        let profile_options = if self.profiles.is_empty() {
             vec![RadioItem {
                 label: "Default".to_string(),
                 enabled: false,
                 ..Default::default()
             }]
         } else {
-            profiles
-                .into_iter()
+            self.profiles
+                .iter()
                 .map(|name| RadioItem {
-                    label: name,
+                    label: name.clone(),
                     enabled: daemon_connected,
                     ..Default::default()
                 })
@@ -311,8 +287,9 @@ impl Tray for UccTray {
         vec![
             MenuItem::Standard(StandardItem {
                 label: "Open Control Center".into(),
-                activate: Box::new(move |_| {
-                    open_tx.send_action(TrayAction::OpenGui(ksni::current_xdg_activation_token()));
+                activate: Box::new(|this: &mut Self| {
+                    this.action_tx
+                        .send_action(TrayAction::OpenGui(ksni::current_xdg_activation_token()));
                 }),
                 ..Default::default()
             }),
@@ -325,9 +302,9 @@ impl Tray for UccTray {
             MenuItem::Separator,
             MenuItem::RadioGroup(RadioGroup {
                 selected: current_profile,
-                select: Box::new(move |this: &mut Self, idx: usize| {
+                select: Box::new(|this: &mut Self, idx: usize| {
                     if this.daemon_connected.load(Ordering::SeqCst) && idx < this.profiles.len() {
-                        profile_tx.send_action(TrayAction::SelectProfile(idx));
+                        this.action_tx.send_action(TrayAction::SelectProfile(idx));
                     }
                 }),
                 options: profile_options,
@@ -340,22 +317,22 @@ impl Tray for UccTray {
                     "Fan: Max".into()
                 },
                 enabled: daemon_connected,
-                activate: Box::new(move |this: &mut Self| {
+                activate: Box::new(|this: &mut Self| {
                     if this.daemon_connected.load(Ordering::SeqCst) {
-                        fan_tx.send_action(TrayAction::ToggleFanAuto);
+                        this.action_tx.send_action(TrayAction::ToggleFanAuto);
                     }
                 }),
                 ..Default::default()
             }),
             MenuItem::Standard(StandardItem {
-                label: wc_label,
+                label: wc_label.into(),
                 enabled: daemon_connected && wc_supported,
                 visible: wc_supported,
-                activate: Box::new(move |this: &mut Self| {
+                activate: Box::new(|this: &mut Self| {
                     if this.daemon_connected.load(Ordering::SeqCst)
                         && this.water_cooler_supported.load(Ordering::SeqCst)
                     {
-                        wc_tx.send_action(TrayAction::ToggleWaterCooler);
+                        this.action_tx.send_action(TrayAction::ToggleWaterCooler);
                     }
                 }),
                 ..Default::default()
@@ -363,27 +340,17 @@ impl Tray for UccTray {
             MenuItem::Separator,
             MenuItem::Standard(StandardItem {
                 label: "Quit".into(),
-                activate: Box::new(move |_| {
-                    if let Some(ref quit_tx) = quit_watch_tx {
+                activate: Box::new(|this: &mut Self| {
+                    if let Some(ref quit_tx) = this.quit_tx {
                         quit_tx.send_replace(true);
                     } else {
-                        quit_action_tx.send_action(TrayAction::Quit);
+                        this.action_tx.send_action(TrayAction::Quit);
                     }
                 }),
                 ..Default::default()
             }),
         ]
     }
-}
-
-/// Spawns the StatusNotifierItem tray in the background
-pub async fn spawn_tray(
-    profiles: Vec<String>,
-    active_profile_idx: usize,
-    action_tx: mpsc::UnboundedSender<TrayAction>,
-) -> Result<ksni::Handle<UccTray>, ksni::Error> {
-    let tray = UccTray::new(profiles, active_profile_idx, action_tx);
-    tray.assume_sni_available(true).spawn().await
 }
 
 /// Spawns the StatusNotifierItem tray using a bounded action channel.
@@ -445,22 +412,6 @@ pub async fn update_active_profile(handle: &ksni::Handle<UccTray>, index: usize)
     }
 }
 
-pub async fn update_profiles(
-    handle: &ksni::Handle<UccTray>,
-    profiles: Vec<String>,
-    active_idx: usize,
-) {
-    if handle
-        .update(move |tray| {
-            tray.set_profiles(profiles, active_idx);
-        })
-        .await
-        .is_none()
-    {
-        tracing::debug!("Tray handle closed while updating profiles");
-    }
-}
-
 pub async fn update_fan_auto(handle: &ksni::Handle<UccTray>, fan_auto: bool) {
     if handle
         .update(move |tray| {
@@ -470,18 +421,6 @@ pub async fn update_fan_auto(handle: &ksni::Handle<UccTray>, fan_auto: bool) {
         .is_none()
     {
         tracing::debug!("Tray handle closed while updating fan_auto");
-    }
-}
-
-pub async fn update_water_cooler_connected(handle: &ksni::Handle<UccTray>, connected: bool) {
-    if handle
-        .update(move |tray| {
-            tray.set_water_cooler_connected(connected);
-        })
-        .await
-        .is_none()
-    {
-        tracing::debug!("Tray handle closed while updating water_cooler_connected");
     }
 }
 

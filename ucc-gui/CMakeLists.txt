@@ -14,7 +14,6 @@ set( CMAKE_CXX_EXTENSIONS OFF )
 
 set( CMAKE_AUTOMOC ON )
 set( CMAKE_AUTORCC ON )
-set( CMAKE_AUTOUIC ON )
 
 # Find Qt6
 find_package( Qt6 REQUIRED COMPONENTS
@@ -29,11 +28,15 @@ find_package( Qt6 REQUIRED COMPONENTS
 set( UCC_GUI_SOURCES
   inc/CpuCoreSelectionWidget.hpp
   resources/fluent.qrc
-    resources/legal.qrc
-    src/AboutPage.cpp inc/AboutPage.hpp
-    src/AppLogging.cpp inc/AppLogging.hpp
-  src/NotificationCenter.cpp inc/NotificationCenter.hpp
-  src/FluentEntrance.cpp inc/FluentEntrance.hpp
+  resources/legal.qrc
+  src/AboutPage.cpp
+  inc/AboutPage.hpp
+  src/AppLogging.cpp
+  inc/AppLogging.hpp
+  src/NotificationCenter.cpp
+  inc/NotificationCenter.hpp
+  src/FluentEntrance.cpp
+  inc/FluentEntrance.hpp
   src/FluentSidebar.cpp
   inc/FluentSidebar.hpp
   src/FluentTheme.cpp
@@ -49,8 +52,10 @@ set( UCC_GUI_SOURCES
   inc/DashboardTab.hpp
   src/HardwareTab.cpp
   inc/HardwareTab.hpp
-  src/PowerDevicesTab.cpp inc/PowerDevicesTab.hpp
-  src/LightbarTab.cpp inc/LightbarTab.hpp
+  src/PowerDevicesTab.cpp
+  inc/PowerDevicesTab.hpp
+  src/LightbarTab.cpp
+  inc/LightbarTab.hpp
   src/KeyboardTab.cpp
   src/ProfileManager.cpp
   inc/ProfileManager.hpp
@@ -72,6 +77,7 @@ set( UCC_GUI_SOURCES
 
 set( UCC_GUI_LIBRARIES
   ucc-desktop-support
+  ucc-window-activation
   Qt6::Core
   Qt6::Gui
   Qt6::Widgets
@@ -86,27 +92,20 @@ add_executable( ucc-gui
 
 target_include_directories( ucc-gui PRIVATE
   inc/
-  ${CMAKE_SOURCE_DIR}/libucc-dbus
 )
 
 target_link_libraries( ucc-gui PRIVATE
   ${UCC_GUI_LIBRARIES}
 )
 
-if(TARGET PkgConfig::UCC_XCB)
-  target_link_libraries(ucc-gui PRIVATE PkgConfig::UCC_XCB)
-  target_compile_definitions(ucc-gui PRIVATE UCC_HAS_X11_BLUR)
+if( TARGET PkgConfig::UCC_XCB )
+  target_link_libraries( ucc-gui PRIVATE PkgConfig::UCC_XCB )
+  target_compile_definitions( ucc-gui PRIVATE UCC_HAS_X11_BLUR )
 endif()
 
-if(UCC_PACKAGE_RUST_RUNTIME)
-  target_compile_definitions(ucc-gui PRIVATE UCC_PACKAGE_RUST_RUNTIME=1)
+if( UCC_PACKAGE_RUST_RUNTIME )
+  target_compile_definitions( ucc-gui PRIVATE UCC_PACKAGE_RUST_RUNTIME=1 )
 endif()
-
-target_compile_options( ucc-gui PRIVATE
-  -Wall
-  -Wextra
-  -Wpedantic
-)
 
 # Installation
 install( TARGETS ucc-gui
@@ -123,39 +122,36 @@ add_custom_target( run
   COMMENT "Running UCC GUI application..."
 )
 
-target_link_libraries(ucc-gui PRIVATE ucc-window-activation)
-
 if( BUILD_TESTS )
   find_package( Qt6 REQUIRED COMPONENTS Test )
-  set( UCC_GUI_TEST_SOURCES ${UCC_GUI_SOURCES} ${UCC_GUI_HEADERS} ${UCC_GUI_RESOURCES} )
+  enable_testing()
+  find_program( DBUS_RUN_SESSION_EXECUTABLE dbus-run-session )
+
+  function( ucc_gui_add_isolated_test target_name )
+    if( DBUS_RUN_SESSION_EXECUTABLE )
+      add_test( NAME ${target_name}
+        COMMAND ${DBUS_RUN_SESSION_EXECUTABLE} -- bash ${CMAKE_SOURCE_DIR}/tests/run_gui_audit_test.sh $<TARGET_FILE:${target_name}>
+      )
+    else()
+      add_test( NAME ${target_name} COMMAND $<TARGET_FILE:${target_name}> )
+      set_tests_properties( ${target_name} PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen;DBUS_SYSTEM_BUS_ADDRESS=unix:path=/nonexistent/ucc-test-system-bus;DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent/ucc-test-session-bus"
+      )
+    endif()
+  endfunction()
+
+  set( UCC_GUI_TEST_SOURCES ${UCC_GUI_SOURCES} )
   list( REMOVE_ITEM UCC_GUI_TEST_SOURCES src/main.cpp )
   list( APPEND UCC_GUI_TEST_SOURCES tests/test_gui_memory_lifetime.cpp )
   add_executable( test_gui_memory_lifetime ${UCC_GUI_TEST_SOURCES} )
   target_include_directories( test_gui_memory_lifetime PRIVATE
     inc/
-    ${CMAKE_SOURCE_DIR}/libucc-dbus
   )
   target_link_libraries( test_gui_memory_lifetime PRIVATE
     ${UCC_GUI_LIBRARIES}
     Qt6::Test
   )
-  target_compile_options( test_gui_memory_lifetime PRIVATE
-    -Wall
-    -Wextra
-    -Wpedantic
-  )
-  enable_testing()
-  find_program( DBUS_RUN_SESSION_EXECUTABLE dbus-run-session )
-  if( DBUS_RUN_SESSION_EXECUTABLE )
-    add_test( NAME test_gui_memory_lifetime
-      COMMAND ${DBUS_RUN_SESSION_EXECUTABLE} -- bash ${CMAKE_SOURCE_DIR}/tests/run_gui_audit_test.sh $<TARGET_FILE:test_gui_memory_lifetime>
-    )
-  else()
-    add_test( NAME test_gui_memory_lifetime COMMAND $<TARGET_FILE:test_gui_memory_lifetime> )
-    set_tests_properties( test_gui_memory_lifetime PROPERTIES
-      ENVIRONMENT "QT_QPA_PLATFORM=offscreen;DBUS_SYSTEM_BUS_ADDRESS=unix:path=/nonexistent/ucc-test-system-bus;DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent/ucc-test-session-bus"
-    )
-  endif()
+  ucc_gui_add_isolated_test( test_gui_memory_lifetime )
 
   add_executable( test_v1_gui_features
     tests/test_v1_gui_features.cpp
@@ -174,7 +170,6 @@ if( BUILD_TESTS )
   )
   target_include_directories( test_v1_gui_features PRIVATE
     inc/
-    ${CMAKE_SOURCE_DIR}/libucc-dbus
   )
   target_link_libraries( test_v1_gui_features PRIVATE
     ucc-desktop-support
@@ -185,19 +180,5 @@ if( BUILD_TESTS )
     Qt6::DBus
     Qt6::Test
   )
-  target_compile_options( test_v1_gui_features PRIVATE
-    -Wall
-    -Wextra
-    -Wpedantic
-  )
-  if( DBUS_RUN_SESSION_EXECUTABLE )
-    add_test( NAME test_v1_gui_features
-      COMMAND ${DBUS_RUN_SESSION_EXECUTABLE} -- bash ${CMAKE_SOURCE_DIR}/tests/run_gui_audit_test.sh $<TARGET_FILE:test_v1_gui_features>
-    )
-  else()
-    add_test( NAME test_v1_gui_features COMMAND $<TARGET_FILE:test_v1_gui_features> )
-    set_tests_properties( test_v1_gui_features PROPERTIES
-      ENVIRONMENT "QT_QPA_PLATFORM=offscreen;DBUS_SYSTEM_BUS_ADDRESS=unix:path=/nonexistent/ucc-test-system-bus;DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent/ucc-test-session-bus"
-    )
-  endif()
+  ucc_gui_add_isolated_test( test_v1_gui_features )
 endif()

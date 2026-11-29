@@ -94,13 +94,6 @@
 
 /* Profile */
 
-.ucc-active-profile {
-    font-size: 13px;
-    font-weight: bold;
-    color: #fff;
-    padding: 4px 0;
-}
-
 .ucc-profile-scroll {
     max-height: 400px;
 }
@@ -147,30 +140,6 @@
 .ucc-chooser-active .ucc-chooser-label {
     color: #fff;
     font-weight: bold;
-}
-
-.ucc-profile-list {
-    spacing: 2px;
-}
-
-.ucc-profile-btn {
-    padding: 5px 10px;
-    border-radius: 4px;
-    font-size: 12px;
-    color: #ddd;
-    background-color: rgba(255, 255, 255, 0.05);
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    text-align: left;
-}
-
-.ucc-profile-btn:hover {
-    background-color: rgba(255, 255, 255, 0.1);
-}
-
-.ucc-profile-btn:checked {
-    background-color: rgba(53, 132, 228, 0.3);
-    color: #fff;
-    border-color: rgba(53, 132, 228, 0.5);
 }
 
 /* Hardware toggles */

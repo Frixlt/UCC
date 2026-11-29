@@ -3,7 +3,13 @@
 use crate::client::CliClient;
 use crate::format::*;
 use crate::outln;
-use serde_json::json;
+use serde_json::{Map, Value};
+
+fn insert_opt<T: Into<Value>>(map: &mut Map<String, Value>, key: &str, val: Option<T>) {
+    if let Some(v) = val {
+        map.insert(key.to_string(), v.into());
+    }
+}
 
 pub async fn run_status(client: &CliClient, json_mode: bool) -> Result<(), i32> {
     let (sys_info, power_state, active_profile, power_policy, cpu, gpu, igpu, hw, wc, ch) = tokio::join!(
@@ -27,147 +33,94 @@ pub async fn run_status(client: &CliClient, json_mode: bool) -> Result<(), i32> 
         && cpu.frequency.is_none()
         && cpu.power.is_none()
         && cpu.fan_percent.is_none()
+        && cpu.fan_rpm.is_none()
         && gpu.temperature.is_none()
         && gpu.frequency.is_none()
         && gpu.power.is_none()
+        && gpu.fan_percent.is_none()
+        && gpu.fan_rpm.is_none()
         && igpu.temperature.is_none()
+        && igpu.frequency.is_none()
+        && igpu.power.is_none()
         && hw.display_brightness.is_none()
         && hw.webcam_enabled.is_none()
         && hw.fn_lock.is_none()
         && !wc.supported
         && !ch.available
     {
-        eprintln!("Error: Could not retrieve system status from uccd");
-        return Err(1);
+        return Err(err_json(
+            "Could not retrieve system status from uccd",
+            json_mode,
+            1,
+        ));
     }
 
     if json_mode {
-        let mut root = json!({
-            "connected": true,
-        });
+        let mut root = Map::new();
+        root.insert("connected".to_string(), Value::Bool(true));
+        insert_opt(&mut root, "powerState", power_state);
+        insert_opt(&mut root, "activeProfile", active_profile);
+        insert_opt(&mut root, "powerPolicy", power_policy);
 
-        if let Some(ref ps) = power_state {
-            root["powerState"] = json!(ps);
-        }
-        if let Some(ref prof) = active_profile {
-            root["activeProfile"] = prof.clone();
-        }
-        if let Some(ref pol) = power_policy {
-            root["powerPolicy"] = pol.clone();
-        }
+        let mut cpu_obj = Map::new();
+        insert_opt(&mut cpu_obj, "temperature", cpu.temperature);
+        insert_opt(&mut cpu_obj, "frequency", cpu.frequency);
+        insert_opt(&mut cpu_obj, "power", cpu.power);
+        insert_opt(&mut cpu_obj, "fanPercent", cpu.fan_percent);
+        insert_opt(&mut cpu_obj, "fanRPM", cpu.fan_rpm);
+        root.insert("cpu".to_string(), Value::Object(cpu_obj));
 
-        let mut cpu_obj = json!({});
-        if let Some(t) = cpu.temperature {
-            cpu_obj["temperature"] = json!(t);
-        }
-        if let Some(f) = cpu.frequency {
-            cpu_obj["frequency"] = json!(f);
-        }
-        if let Some(p) = cpu.power {
-            cpu_obj["power"] = json!(p);
-        }
-        if let Some(fp) = cpu.fan_percent {
-            cpu_obj["fanPercent"] = json!(fp);
-        }
-        if let Some(fr) = cpu.fan_rpm {
-            cpu_obj["fanRPM"] = json!(fr);
-        }
-        root["cpu"] = cpu_obj;
+        let mut gpu_obj = Map::new();
+        insert_opt(&mut gpu_obj, "temperature", gpu.temperature);
+        insert_opt(&mut gpu_obj, "frequency", gpu.frequency);
+        insert_opt(&mut gpu_obj, "power", gpu.power);
+        insert_opt(&mut gpu_obj, "fanPercent", gpu.fan_percent);
+        insert_opt(&mut gpu_obj, "fanRPM", gpu.fan_rpm);
+        root.insert("gpu".to_string(), Value::Object(gpu_obj));
 
-        let mut gpu_obj = json!({});
-        if let Some(t) = gpu.temperature {
-            gpu_obj["temperature"] = json!(t);
-        }
-        if let Some(f) = gpu.frequency {
-            gpu_obj["frequency"] = json!(f);
-        }
-        if let Some(p) = gpu.power {
-            gpu_obj["power"] = json!(p);
-        }
-        if let Some(fp) = gpu.fan_percent {
-            gpu_obj["fanPercent"] = json!(fp);
-        }
-        if let Some(fr) = gpu.fan_rpm {
-            gpu_obj["fanRPM"] = json!(fr);
-        }
-        root["gpu"] = gpu_obj;
+        let mut igpu_obj = Map::new();
+        insert_opt(&mut igpu_obj, "temperature", igpu.temperature);
+        insert_opt(&mut igpu_obj, "frequency", igpu.frequency);
+        insert_opt(&mut igpu_obj, "power", igpu.power);
+        root.insert("igpu".to_string(), Value::Object(igpu_obj));
 
-        let mut igpu_obj = json!({});
-        if let Some(t) = igpu.temperature {
-            igpu_obj["temperature"] = json!(t);
-        }
-        if let Some(f) = igpu.frequency {
-            igpu_obj["frequency"] = json!(f);
-        }
-        if let Some(p) = igpu.power {
-            igpu_obj["power"] = json!(p);
-        }
-        root["igpu"] = igpu_obj;
+        let mut hw_obj = Map::new();
+        insert_opt(&mut hw_obj, "displayBrightness", hw.display_brightness);
+        insert_opt(&mut hw_obj, "webcamEnabled", hw.webcam_enabled);
+        insert_opt(&mut hw_obj, "fnLock", hw.fn_lock);
+        root.insert("hardware".to_string(), Value::Object(hw_obj));
 
-        let mut hw_obj = json!({});
-        if let Some(b) = hw.display_brightness {
-            hw_obj["displayBrightness"] = json!(b);
-        }
-        if let Some(w) = hw.webcam_enabled {
-            hw_obj["webcamEnabled"] = json!(w);
-        }
-        if let Some(f) = hw.fn_lock {
-            hw_obj["fnLock"] = json!(f);
-        }
-        root["hardware"] = hw_obj;
-
-        let mut wc_obj = json!({
-            "connected": wc.connected,
-        });
+        let mut wc_obj = Map::new();
+        wc_obj.insert("connected".to_string(), Value::Bool(wc.connected));
         if wc.supported {
-            wc_obj["supported"] = json!(true);
-            if let Some(e) = wc.enabled {
-                wc_obj["enabled"] = json!(e);
-            }
-            if let Some(s) = wc.fan_speed {
-                wc_obj["fanSpeed"] = json!(s);
-            }
-            if let Some(p) = wc.pump_level {
-                wc_obj["pumpLevel"] = json!(p);
-            }
+            wc_obj.insert("supported".to_string(), Value::Bool(true));
+            insert_opt(&mut wc_obj, "enabled", wc.enabled);
+            insert_opt(&mut wc_obj, "fanSpeed", wc.fan_speed);
+            insert_opt(&mut wc_obj, "pumpLevel", wc.pump_level);
         }
-        root["waterCooler"] = wc_obj;
+        root.insert("waterCooler".to_string(), Value::Object(wc_obj));
 
         if ch.available {
-            let mut ch_obj = json!({});
-            if let Some(ref p) = ch.profile {
-                ch_obj["profile"] = json!(p);
-            }
-            if let Some(ref pr) = ch.priority {
-                ch_obj["priority"] = json!(pr);
-            }
-            if let Some(ref t) = ch.charge_type {
-                ch_obj["type"] = json!(t);
-            }
-            if let Some(s) = ch.start_threshold {
-                ch_obj["startThreshold"] = json!(s);
-            }
-            if let Some(e) = ch.end_threshold {
-                ch_obj["endThreshold"] = json!(e);
-            }
-            root["charging"] = ch_obj;
+            let mut ch_obj = Map::new();
+            insert_opt(&mut ch_obj, "profile", ch.profile);
+            insert_opt(&mut ch_obj, "priority", ch.priority);
+            insert_opt(&mut ch_obj, "type", ch.charge_type);
+            insert_opt(&mut ch_obj, "startThreshold", ch.start_threshold);
+            insert_opt(&mut ch_obj, "endThreshold", ch.end_threshold);
+            root.insert("charging".to_string(), Value::Object(ch_obj));
         }
 
-        print_json(&root)?;
-        return Ok(());
+        return print_json(&Value::Object(root));
     }
 
     outln!("=== UCC System Status ===")?;
     outln!()?;
 
     if let Some(ref doc) = sys_info {
-        let laptop = doc
-            .get("laptopModel")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let cpu_m = doc.get("cpuModel").and_then(|v| v.as_str()).unwrap_or("");
-        let dgpu_m = doc.get("dGpuModel").and_then(|v| v.as_str()).unwrap_or("");
-        let igpu_m = doc.get("iGpuModel").and_then(|v| v.as_str()).unwrap_or("");
+        let laptop = doc.get("laptopModel").and_then(Value::as_str).unwrap_or("");
+        let cpu_m = doc.get("cpuModel").and_then(Value::as_str).unwrap_or("");
+        let dgpu_m = doc.get("dGpuModel").and_then(Value::as_str).unwrap_or("");
+        let igpu_m = doc.get("iGpuModel").and_then(Value::as_str).unwrap_or("");
 
         if !laptop.is_empty() || !cpu_m.is_empty() || !dgpu_m.is_empty() || !igpu_m.is_empty() {
             outln!("--- System ---")?;
@@ -233,7 +186,7 @@ pub async fn run_status(client: &CliClient, json_mode: bool) -> Result<(), i32> 
         outln!()?;
         outln!("--- Water Cooler ---")?;
         print_val_bool("Enabled:", wc.enabled)?;
-        if wc.enabled.unwrap_or(false) {
+        if wc.connected || wc.enabled.unwrap_or(false) {
             print_val_opt("Fan speed:", wc.fan_speed, "%")?;
             print_val_opt("Pump level:", wc.pump_level, "")?;
         }

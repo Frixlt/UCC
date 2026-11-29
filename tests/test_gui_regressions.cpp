@@ -473,8 +473,9 @@ private slots:
     QCoreApplication::processEvents();
 
     // Drag the 60C point vertically by a non-round pixel delta.
+    // Match FanCurveEditorWidget::toWidget() margins (left=80, right=20, top=28, bottom=68).
     const QRect rect = cpuEditor->rect();
-    const QPoint start(rect.width() / 2, rect.height() / 2);
+    const QPoint start(80 + (rect.width() - 100) / 2, 28 + (rect.height() - 96) / 2);
     const QPoint dragged = start - QPoint(0, 17);
     QTest::mousePress(cpuEditor, Qt::LeftButton, Qt::NoModifier, start);
     sendMouseMove(*cpuEditor, dragged);
@@ -489,6 +490,7 @@ private slots:
     const QJsonArray cpuArr = payload["cpu"].toArray();
     QVERIFY(!cpuArr.isEmpty());
 
+    bool found60 = false;
     for (const QJsonValue &entry : cpuArr) {
       const QJsonObject pt = entry.toObject();
       const double speed = pt["speed"].toDouble();
@@ -497,7 +499,14 @@ private slots:
                qPrintable(QString("N02: ApplyFanProfiles serialized non-integer speed=%1").arg(speed, 0, 'g', 15)));
       QVERIFY2(std::floor(temp) == temp,
                qPrintable(QString("N02: ApplyFanProfiles serialized non-integer temp=%1").arg(temp, 0, 'g', 15)));
+      if (temp == 60.0) {
+        found60 = true;
+        QVERIFY2(speed != 50.0,
+                 qPrintable(QString("N02: expected dragged 60C point speed to change from 50, got %1")
+                                .arg(speed, 0, 'g', 15)));
+      }
     }
+    QVERIFY2(found60, "N02: expected 60C point in serialized cpu fan curve");
   }
 
   // N07: Single-zone keyboard (zones == 1) creates brightness slider without

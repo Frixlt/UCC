@@ -1,9 +1,8 @@
 //! Lightbar command implementation.
 
 use crate::cli::LightbarAction;
-use crate::client::{finish_write_rpc, with_rpc_timeout, with_write_rpc_timeout, CliClient};
-use crate::format::*;
-use crate::outln;
+use crate::client::{run_raw_json_query, CliClient};
+use crate::format::validate_json_payload_mode;
 
 pub async fn run_lightbar(
     client: &CliClient,
@@ -12,58 +11,37 @@ pub async fn run_lightbar(
 ) -> Result<(), i32> {
     match action {
         LightbarAction::Get => {
-            let raw = match with_rpc_timeout(client.proxy().get_lightbar_settings_json()).await {
-                Ok(s) => s,
-                Err(err) => {
-                    eprintln!("Error: Could not retrieve lightbar settings: {err}");
-                    return Err(1);
-                }
-            };
-            let val = parse_daemon_json(&raw, "lightbar settings")?;
-            if json_mode {
-                print_json(&val)?;
-            } else {
-                outln!("{}", raw)?;
-            }
-            Ok(())
+            run_raw_json_query(
+                client.proxy().get_lightbar_settings_json(),
+                "lightbar settings",
+                json_mode,
+            )
+            .await
         }
         LightbarAction::Status => {
-            let raw = match with_rpc_timeout(client.proxy().get_lightbar_status_json()).await {
-                Ok(s) => s,
-                Err(err) => {
-                    eprintln!("Error: Could not retrieve lightbar status: {err}");
-                    return Err(1);
-                }
-            };
-            let val = parse_daemon_json(&raw, "lightbar status")?;
-            if json_mode {
-                print_json(&val)?;
-            } else {
-                outln!("{}", raw)?;
-            }
-            Ok(())
+            run_raw_json_query(
+                client.proxy().get_lightbar_status_json(),
+                "lightbar status",
+                json_mode,
+            )
+            .await
         }
         LightbarAction::Set { json } => {
             client.ensure_writable(json_mode)?;
             validate_json_payload_mode(json, json_mode)?;
-            finish_write_rpc(
-                with_write_rpc_timeout(client.proxy().set_lightbar_settings_json(json)).await,
-                json_mode,
-            )
+            client
+                .run_write_rpc(client.proxy().set_lightbar_settings_json(json), json_mode)
+                .await
         }
         LightbarAction::Test => {
-            client.ensure_writable(json_mode)?;
-            finish_write_rpc(
-                with_write_rpc_timeout(client.proxy().trigger_lightbar_animation(true)).await,
-                json_mode,
-            )
+            client
+                .run_write_rpc(client.proxy().trigger_lightbar_animation(true), json_mode)
+                .await
         }
         LightbarAction::Notify => {
-            client.ensure_writable(json_mode)?;
-            finish_write_rpc(
-                with_write_rpc_timeout(client.proxy().trigger_lightbar_animation(false)).await,
-                json_mode,
-            )
+            client
+                .run_write_rpc(client.proxy().trigger_lightbar_animation(false), json_mode)
+                .await
         }
     }
 }
