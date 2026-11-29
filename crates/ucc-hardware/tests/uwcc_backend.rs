@@ -2457,3 +2457,48 @@ fn set_ctgp_and_db_readback_succeeds_when_live_0x0788_0x07d5_lag() {
     backend.set_dynamic_boost_watts(25).unwrap();
     assert_eq!(backend.read_dynamic_boost_watts().unwrap(), 25);
 }
+
+#[test]
+fn wmi_0x1a_fn_f2_dedup_fn_f4_webcam_both_states_and_osd_status_ignored() {
+    let transport = Arc::new(MockUwccTransport::chassis_0x1a_default());
+    // 1. Fn+F2 (Win-Lock) paired events: 0x0040 + 0x00A5, then 0x0041 + 0x00A5 -> only 2 KEY_PROG3 total.
+    for (ts, code) in [
+        (100, wmi_code::WIN_LOCK_DISABLE),
+        (300, wmi_code::WIN_LOCK_TOGGLE),
+        (500, wmi_code::WIN_LOCK_ENABLE),
+        (700, wmi_code::WIN_LOCK_TOGGLE),
+        // 2. Fn+F4 (0x00A4) -> KEY_F15
+        (900, wmi_code::FN_F4_HOTKEY),
+        // 3. Camera button both states (0x00CF and 0x00D0) -> KEY_CAMERA
+        (1100, wmi_code::WEBCAM_TOGGLE),
+        (1300, wmi_code::WEBCAM_OFF),
+        // 4. Status/OSD codes -> no uinput emission
+        (1500, wmi_code::OSD_CAPSLOCK),
+        (1600, wmi_code::OSD_NUMLOCK),
+        (1700, wmi_code::OSD_STATUS_C1),
+        (1800, wmi_code::OSD_STATUS_D1),
+    ] {
+        transport.push_event(UwccWmiEvent {
+            timestamp_ns: ts,
+            code,
+            payload: 0,
+        });
+    }
+
+    let backend = UwccBackend::new(Arc::clone(&transport) as _, None, None);
+    let emitter = MockUinputEmitter::new();
+    while let Some(raw_evt) = backend.poll_wmi_event().unwrap() {
+        let _ = emitter.handle_wmi_event(raw_evt).unwrap();
+    }
+
+    assert_eq!(
+        emitter.emitted_keys(),
+        vec![
+            linux_key::KEY_PROG3,
+            linux_key::KEY_PROG3,
+            linux_key::KEY_F15,
+            linux_key::KEY_CAMERA,
+            linux_key::KEY_CAMERA,
+        ]
+    );
+}

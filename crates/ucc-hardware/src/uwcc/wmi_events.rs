@@ -25,16 +25,22 @@ pub const UINPUT_DEVICE_PATH: &str = "/dev/uinput";
 /// Uniwill WMI hotkey and system EC event codes emitted by `/dev/uwcc`
 /// (synchronized with upstream Linux `drivers/platform/x86/uniwill/uniwill-wmi.h`).
 pub mod wmi_code {
+    /// EC OSD status: CapsLock state changed (`0x0001`, status-only, no uinput key).
+    pub const OSD_CAPSLOCK: u32 = 0x0001;
+    /// EC OSD status: NumLock state changed (`0x0002`, status-only, no uinput key).
+    pub const OSD_NUMLOCK: u32 = 0x0002;
     /// Upstream `uniwill-wmi.h`: `UNIWILL_OSD_TOUCHPAD_ON` (`0x0004`).
     pub const TOUCHPAD_TOGGLE_ON: u32 = 0x0004;
     /// Upstream `uniwill-wmi.h`: `UNIWILL_OSD_TOUCHPAD_OFF` (`0x0005`).
     pub const TOUCHPAD_TOGGLE_OFF: u32 = 0x0005;
     /// Backwards-compatible alias for `UNIWILL_OSD_TOUCHPAD_OFF` (`0x0005`).
     pub const TOUCHPAD_TOGGLE: u32 = TOUCHPAD_TOGGLE_OFF;
-    /// Upstream `uniwill-wmi.h`: `UNIWILL_OSD_SUPER_KEY_DISABLE` (`0x0040`).
+    /// Upstream `uniwill-wmi.h`: `UNIWILL_OSD_SUPER_KEY_DISABLE` (`0x0040`, paired with `0x00A5` on `Fn+F2`).
     pub const WIN_LOCK_DISABLE: u32 = 0x0040;
-    /// Upstream `uniwill-wmi.h`: `UNIWILL_OSD_SUPER_KEY_ENABLE` (`0x0041`).
+    /// Upstream `uniwill-wmi.h`: `UNIWILL_OSD_SUPER_KEY_ENABLE` (`0x0041`, paired with `0x00A5` on `Fn+F2`).
     pub const WIN_LOCK_ENABLE: u32 = 0x0041;
+    /// Live-verified Uniwill `0x1A` `Fn+F4` hotkey (`0x00A4`).
+    pub const FN_F4_HOTKEY: u32 = 0x00A4;
     /// Upstream `uniwill-wmi.h`: `UNIWILL_OSD_SUPER_KEY_STATE_CHANGED` (`0x00A5`).
     pub const WIN_LOCK_TOGGLE: u32 = 0x00A5;
     /// Upstream `uniwill-wmi.h`: `UNIWILL_OSD_FAN_BOOST_STATE_CHANGED` (`0x00A7`).
@@ -54,21 +60,32 @@ pub mod wmi_code {
     pub const FN_LOCK_TOGGLE: u32 = 0x00B8;
     /// System EC event: fan safety / emergency override (`0x00BB`).
     pub const EV_SAFETY: u32 = 0x00BB;
+    /// Background EC OSD/status notification (`0x00C1`, status-only, no uinput key).
+    pub const OSD_STATUS_C1: u32 = 0x00C1;
     /// System EC event: liquid cooler power level change (`0x00C2`, `0x07C7 bits 4:2`).
     pub const EV_HWOC: u32 = 0x00C2;
-    /// Upstream `uniwill-wmi.h`: `UNIWILL_OSD_WEBCAM_TOGGLE` (`0x00CF`, `Fn + Sc` on X6AR55xY).
+    /// Upstream `uniwill-wmi.h`: `UNIWILL_OSD_WEBCAM_TOGGLE` (`0x00CF`, webcam ON / toggle).
     pub const WEBCAM_TOGGLE: u32 = 0x00CF;
-    /// Live-verified X6AR55xY `Sc` key (`0x00D0`, paired with `Fn + Sc` = `0x00CF` webcam toggle).
-    pub const SCREEN_CAPTURE: u32 = 0x00D0;
+    /// Live-verified Uniwill `0x1A` camera key opposite state (`0x00D0`, webcam OFF).
+    pub const WEBCAM_OFF: u32 = 0x00D0;
+    /// Background EC OSD/status notification (`0x00D1`, status-only, no uinput key).
+    pub const OSD_STATUS_D1: u32 = 0x00D1;
 }
 
 /// Standard Linux `<linux/input-event-codes.h>` keycodes emitted via `/dev/uinput`.
 pub mod linux_key {
     pub const KEY_PROG1: u16 = 148;
     pub const KEY_PROG2: u16 = 149;
+    pub const KEY_SCREENLOCK: u16 = 152;
+    pub const KEY_F13: u16 = 183;
     pub const KEY_F14: u16 = 184;
     pub const KEY_F15: u16 = 185;
     pub const KEY_F16: u16 = 186;
+    pub const KEY_F17: u16 = 187;
+    pub const KEY_F18: u16 = 188;
+    pub const KEY_F19: u16 = 189;
+    pub const KEY_F20: u16 = 190;
+    pub const KEY_F21: u16 = 191;
     pub const KEY_PROG3: u16 = 202;
     pub const KEY_CAMERA: u16 = 212;
     pub const KEY_KBDILLUMDOWN: u16 = 229;
@@ -83,31 +100,33 @@ pub mod linux_key {
 pub enum UwccHotkeyEvent {
     FnLockToggle,
     WinLockToggle,
+    FnF4,
     TouchpadToggle,
     PerformanceModeCycle,
     KeyboardBrightnessUp,
     KeyboardBrightnessDown,
     WebcamToggle,
-    ScreenCapture,
     FanBoostToggle,
     Unknown(u32),
 }
 
 /// Translates a raw [`UwccWmiEvent`] into a semantic [`UwccHotkeyEvent`].
+///
+/// Note on `Fn+F2` (Win-Lock): Uniwill `0x1A` emits a paired status code (`0x0040`/`0x0041`)
+/// followed ~200 ms later by `0x00A5` (`WIN_LOCK_TOGGLE`). Only `0x00A5` maps to
+/// [`UwccHotkeyEvent::WinLockToggle`] so `KEY_PROG3` fires once per press rather than twice.
 pub fn translate_wmi_event(event: UwccWmiEvent) -> UwccHotkeyEvent {
     match event.code {
         wmi_code::FN_LOCK_TOGGLE => UwccHotkeyEvent::FnLockToggle,
-        wmi_code::WIN_LOCK_TOGGLE | wmi_code::WIN_LOCK_DISABLE | wmi_code::WIN_LOCK_ENABLE => {
-            UwccHotkeyEvent::WinLockToggle
-        }
+        wmi_code::WIN_LOCK_TOGGLE => UwccHotkeyEvent::WinLockToggle,
+        wmi_code::FN_F4_HOTKEY => UwccHotkeyEvent::FnF4,
         wmi_code::TOUCHPAD_TOGGLE_ON | wmi_code::TOUCHPAD_TOGGLE_OFF => {
             UwccHotkeyEvent::TouchpadToggle
         }
         wmi_code::PERF_MODE_CYCLE => UwccHotkeyEvent::PerformanceModeCycle,
         wmi_code::KBD_BRIGHTNESS_UP => UwccHotkeyEvent::KeyboardBrightnessUp,
         wmi_code::KBD_BRIGHTNESS_DOWN => UwccHotkeyEvent::KeyboardBrightnessDown,
-        wmi_code::WEBCAM_TOGGLE => UwccHotkeyEvent::WebcamToggle,
-        wmi_code::SCREEN_CAPTURE => UwccHotkeyEvent::ScreenCapture,
+        wmi_code::WEBCAM_TOGGLE | wmi_code::WEBCAM_OFF => UwccHotkeyEvent::WebcamToggle,
         wmi_code::FAN_BOOST_TOGGLE => UwccHotkeyEvent::FanBoostToggle,
         other => UwccHotkeyEvent::Unknown(other),
     }
@@ -118,12 +137,12 @@ pub fn hotkey_to_linux_keycode(event: UwccHotkeyEvent) -> Option<u16> {
     match event {
         UwccHotkeyEvent::FnLockToggle => Some(linux_key::KEY_FN_ESC),
         UwccHotkeyEvent::WinLockToggle => Some(linux_key::KEY_PROG3),
+        UwccHotkeyEvent::FnF4 => Some(linux_key::KEY_F15),
         UwccHotkeyEvent::TouchpadToggle => Some(linux_key::KEY_TOUCHPAD_TOGGLE),
         UwccHotkeyEvent::PerformanceModeCycle => Some(linux_key::KEY_PROG1),
         UwccHotkeyEvent::KeyboardBrightnessUp => Some(linux_key::KEY_KBDILLUMUP),
         UwccHotkeyEvent::KeyboardBrightnessDown => Some(linux_key::KEY_KBDILLUMDOWN),
         UwccHotkeyEvent::WebcamToggle => Some(linux_key::KEY_CAMERA),
-        UwccHotkeyEvent::ScreenCapture => Some(linux_key::KEY_F15),
         UwccHotkeyEvent::FanBoostToggle => Some(linux_key::KEY_PROG2),
         UwccHotkeyEvent::Unknown(_) => None,
     }
@@ -307,9 +326,16 @@ impl LinuxUinputEmitter {
         let supported_keys = [
             linux_key::KEY_PROG1,
             linux_key::KEY_PROG2,
+            linux_key::KEY_SCREENLOCK,
+            linux_key::KEY_F13,
             linux_key::KEY_F14,
             linux_key::KEY_F15,
             linux_key::KEY_F16,
+            linux_key::KEY_F17,
+            linux_key::KEY_F18,
+            linux_key::KEY_F19,
+            linux_key::KEY_F20,
+            linux_key::KEY_F21,
             linux_key::KEY_PROG3,
             linux_key::KEY_CAMERA,
             linux_key::KEY_KBDILLUMDOWN,
@@ -526,11 +552,14 @@ mod tests {
 
     #[test]
     fn wmi_codes_match_upstream_uniwill_wmi_h() {
+        assert_eq!(wmi_code::OSD_CAPSLOCK, 0x0001);
+        assert_eq!(wmi_code::OSD_NUMLOCK, 0x0002);
         assert_eq!(wmi_code::TOUCHPAD_TOGGLE_ON, 0x0004);
         assert_eq!(wmi_code::TOUCHPAD_TOGGLE_OFF, 0x0005);
         assert_eq!(wmi_code::TOUCHPAD_TOGGLE, 0x0005);
         assert_eq!(wmi_code::WIN_LOCK_DISABLE, 0x0040);
         assert_eq!(wmi_code::WIN_LOCK_ENABLE, 0x0041);
+        assert_eq!(wmi_code::FN_F4_HOTKEY, 0x00A4);
         assert_eq!(wmi_code::WIN_LOCK_TOGGLE, 0x00A5);
         assert_eq!(wmi_code::FAN_BOOST_TOGGLE, 0x00A7);
         assert_eq!(wmi_code::DC_ADAPTER_CHANGED, 0x00AB);
@@ -540,9 +569,22 @@ mod tests {
         assert_eq!(wmi_code::KBD_BRIGHTNESS_UP, 0x00B2);
         assert_eq!(wmi_code::FN_LOCK_TOGGLE, 0x00B8);
         assert_eq!(wmi_code::EV_SAFETY, 0x00BB);
+        assert_eq!(wmi_code::OSD_STATUS_C1, 0x00C1);
         assert_eq!(wmi_code::EV_HWOC, 0x00C2);
         assert_eq!(wmi_code::WEBCAM_TOGGLE, 0x00CF);
-        assert_eq!(wmi_code::SCREEN_CAPTURE, 0x00D0);
+        assert_eq!(wmi_code::WEBCAM_OFF, 0x00D0);
+        assert_eq!(wmi_code::OSD_STATUS_D1, 0x00D1);
+
+        assert_eq!(linux_key::KEY_SCREENLOCK, 152);
+        assert_eq!(linux_key::KEY_F13, 183);
+        assert_eq!(linux_key::KEY_F14, 184);
+        assert_eq!(linux_key::KEY_F15, 185);
+        assert_eq!(linux_key::KEY_F16, 186);
+        assert_eq!(linux_key::KEY_F17, 187);
+        assert_eq!(linux_key::KEY_F18, 188);
+        assert_eq!(linux_key::KEY_F19, 189);
+        assert_eq!(linux_key::KEY_F20, 190);
+        assert_eq!(linux_key::KEY_F21, 191);
 
         let evt = |code| UwccWmiEvent {
             timestamp_ns: 1,
@@ -558,16 +600,16 @@ mod tests {
             UwccHotkeyEvent::TouchpadToggle
         );
         assert_eq!(
-            translate_wmi_event(evt(wmi_code::WIN_LOCK_DISABLE)),
-            UwccHotkeyEvent::WinLockToggle
-        );
-        assert_eq!(
-            translate_wmi_event(evt(wmi_code::WIN_LOCK_ENABLE)),
-            UwccHotkeyEvent::WinLockToggle
-        );
-        assert_eq!(
             translate_wmi_event(evt(wmi_code::WIN_LOCK_TOGGLE)),
             UwccHotkeyEvent::WinLockToggle
+        );
+        assert_eq!(
+            translate_wmi_event(evt(wmi_code::FN_F4_HOTKEY)),
+            UwccHotkeyEvent::FnF4
+        );
+        assert_eq!(
+            hotkey_to_linux_keycode(UwccHotkeyEvent::FnF4),
+            Some(linux_key::KEY_F15)
         );
         assert_eq!(
             translate_wmi_event(evt(wmi_code::KBD_BRIGHTNESS_DOWN)),
@@ -578,24 +620,30 @@ mod tests {
             UwccHotkeyEvent::WebcamToggle
         );
         assert_eq!(
-            translate_wmi_event(evt(wmi_code::SCREEN_CAPTURE)),
-            UwccHotkeyEvent::ScreenCapture
+            translate_wmi_event(evt(wmi_code::WEBCAM_OFF)),
+            UwccHotkeyEvent::WebcamToggle
         );
         assert_eq!(
-            hotkey_to_linux_keycode(UwccHotkeyEvent::ScreenCapture),
-            Some(linux_key::KEY_F15)
+            hotkey_to_linux_keycode(UwccHotkeyEvent::WebcamToggle),
+            Some(linux_key::KEY_CAMERA)
         );
         assert_eq!(
             translate_wmi_event(evt(wmi_code::FAN_BOOST_TOGGLE)),
             UwccHotkeyEvent::FanBoostToggle
         );
 
-        // System EC events must not be mapped to uinput keycodes
+        // Status/OSD EC events (including Fn+F2 paired status codes 0x0040/0x0041) must not emit uinput keys
         for sys_code in [
+            wmi_code::OSD_CAPSLOCK,
+            wmi_code::OSD_NUMLOCK,
+            wmi_code::WIN_LOCK_DISABLE,
+            wmi_code::WIN_LOCK_ENABLE,
             wmi_code::DC_ADAPTER_CHANGED,
             wmi_code::BATTERY_ALERT,
             wmi_code::EV_SAFETY,
+            wmi_code::OSD_STATUS_C1,
             wmi_code::EV_HWOC,
+            wmi_code::OSD_STATUS_D1,
         ] {
             let translated = translate_wmi_event(evt(sys_code));
             assert_eq!(translated, UwccHotkeyEvent::Unknown(sys_code));
