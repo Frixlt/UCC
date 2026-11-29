@@ -396,7 +396,10 @@ impl LiveUccdBackend {
                         *self.lock_mutex(&self.lid_saved_keyboard_states) = deferred_states;
                     }
                     (ok, true)
-                } else if !has_nonzero_brightness && snap.1.is_some() {
+                } else if !(self.is_lid_closed() && blank_kb)
+                    && !has_nonzero_brightness
+                    && snap.1.is_some()
+                {
                     if !ctrl.is_available() {
                         let _ = ctrl.init();
                     }
@@ -413,7 +416,7 @@ impl LiveUccdBackend {
                     if ok {
                         *self.lock_mutex(&self.lid_saved_keyboard_states) = snap.1.clone();
                     }
-                    (ok, false)
+                    (ok, self.is_lid_closed() && blank_kb)
                 };
             self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
             (ok, blanked_under_lid)

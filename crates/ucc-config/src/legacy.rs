@@ -18,8 +18,25 @@ use crate::persistence::append_suffix;
 
 fn read_bounded_to_string(path: &Path) -> std::io::Result<String> {
     use std::io::Read as _;
-    let file = fs::File::open(path)?;
-    let meta_len = file.metadata()?.len();
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits());
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "Refusing to read non-regular legacy file {}",
+                path.display()
+            ),
+        ));
+    }
+    let meta_len = meta.len();
     if meta_len > MAX_LEGACY_SETTINGS_BYTES {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,

@@ -1070,7 +1070,13 @@ mod win32 {
                 )));
             }
             if bytes_read == 0 {
-                return Ok(None);
+                if pending.is_empty() {
+                    return Ok(None);
+                }
+                let tail = std::mem::take(pending);
+                let line = String::from_utf8(tail)
+                    .map_err(|e| NamedPipeError::InvalidFrame(e.to_string()))?;
+                return Ok(Some(line));
             }
             pending.extend_from_slice(&chunk[..bytes_read as usize]);
         }
@@ -1118,9 +1124,9 @@ mod win32 {
 
     impl Drop for Win32NamedPipeConnection {
         fn drop(&mut self) {
-            // SAFETY: Flushing and disconnecting an owned server pipe handle before close.
+            // SAFETY: Disconnecting an owned server pipe handle before close without blocking
+            // on a non-reading peer (`FlushFileBuffers` would block indefinitely on stalled clients).
             unsafe {
-                FlushFileBuffers(self.handle.as_raw());
                 DisconnectNamedPipe(self.handle.as_raw());
             }
         }

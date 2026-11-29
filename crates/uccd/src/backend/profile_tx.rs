@@ -1148,21 +1148,22 @@ impl LiveUccdBackend {
         if self.is_vendor_unsupported() {
             {
                 let _guard = self.lock_mutex(&self.hw_reconcile_lock);
-                if let Some(expected) = expected_stored_profile {
-                    let s = self.read_rw(&self.settings);
-                    match s.profiles.get(&expected.id) {
-                        None => return ApplyOutcome::Failed,
-                        Some(current) if current != expected => {
-                            return ApplyOutcome::StaleRevision;
-                        }
-                        Some(_) => {}
-                    }
-                }
                 if persist_state_updates.is_some()
                     || persist_profile_update.is_some()
                     || delete_profile_id.is_some()
                 {
+                    let mut stale_err = false;
                     let updated = self.update_settings(|s| {
+                        if let Some(expected) = expected_stored_profile {
+                            match s.profiles.get(&expected.id) {
+                                None => return None,
+                                Some(current) if current != expected => {
+                                    stale_err = true;
+                                    return None;
+                                }
+                                Some(_) => {}
+                            }
+                        }
                         if let Some((updated_prof, require_existing)) = persist_profile_update {
                             if is_builtin_profile_id(&updated_prof.id)
                                 || (require_existing && !s.profiles.contains_key(&updated_prof.id))
@@ -1202,7 +1203,21 @@ impl LiveUccdBackend {
                         Some(())
                     });
                     if updated.is_none() {
-                        return ApplyOutcome::Failed;
+                        return if stale_err {
+                            ApplyOutcome::StaleRevision
+                        } else {
+                            ApplyOutcome::Failed
+                        };
+                    }
+                } else if let Some(expected) = expected_stored_profile {
+                    let _cfg_guard = self.lock_mutex(&self.config_manager);
+                    let s = self.read_rw(&self.settings);
+                    match s.profiles.get(&expected.id) {
+                        None => return ApplyOutcome::Failed,
+                        Some(current) if current != expected => {
+                            return ApplyOutcome::StaleRevision;
+                        }
+                        Some(_) => {}
                     }
                 }
                 *self.write_rw(&self.active_profile) = committed_profile.clone();
@@ -1228,6 +1243,72 @@ impl LiveUccdBackend {
             .fetch_add(1, Ordering::SeqCst)
             .saturating_add(1);
         let _tx_guard = InFlightTxGuard::enter(self, tx_id);
+        let (has_start, has_end, has_type, has_prof, has_prio) = {
+            let s = self.read_rw(&self.settings);
+            let cfg_start = if self.has_persisted_config {
+                s.charge_start_threshold
+            } else {
+                None
+            };
+            let cfg_end = if self.has_persisted_config {
+                s.charge_end_threshold
+            } else {
+                None
+            };
+            let cfg_type = if self.has_persisted_config {
+                s.charge_type.as_deref()
+            } else {
+                None
+            };
+            let cfg_prof = if self.has_persisted_config {
+                s.charging_profile.as_deref()
+            } else {
+                None
+            };
+            let cfg_prio = if self.has_persisted_config {
+                s.charging_priority.as_deref()
+            } else {
+                None
+            };
+            (
+                committed_profile
+                    .charging
+                    .start_threshold
+                    .or(cfg_start)
+                    .is_some(),
+                committed_profile
+                    .charging
+                    .end_threshold
+                    .or(cfg_end)
+                    .is_some(),
+                committed_profile.charging.charge_type.is_some() || cfg_type.is_some(),
+                committed_profile
+                    .charging
+                    .charging_profile
+                    .as_deref()
+                    .or(cfg_prof)
+                    .is_some(),
+                committed_profile
+                    .charging
+                    .charging_priority
+                    .as_deref()
+                    .or(cfg_prio)
+                    .is_some(),
+            )
+        };
+        let _chg_start_guard = has_start.then(|| {
+            super::ChargingFieldInFlightGuard::enter(&self.charging_op_seq.start_threshold)
+        });
+        let _chg_end_guard = has_end
+            .then(|| super::ChargingFieldInFlightGuard::enter(&self.charging_op_seq.end_threshold));
+        let _chg_type_guard = has_type
+            .then(|| super::ChargingFieldInFlightGuard::enter(&self.charging_op_seq.charge_type));
+        let _chg_prof_guard = has_prof.then(|| {
+            super::ChargingFieldInFlightGuard::enter(&self.charging_op_seq.charging_profile)
+        });
+        let _chg_prio_guard = has_prio.then(|| {
+            super::ChargingFieldInFlightGuard::enter(&self.charging_op_seq.charging_priority)
+        });
         let start_epoch = self.profile_commit_epoch.load(Ordering::SeqCst);
 
         let mut undo = TxUndo::default();
@@ -1999,7 +2080,11 @@ impl LiveUccdBackend {
             if self.charging_write_seq.load(Ordering::SeqCst) != post_phase2_charging_seq {
                 match self.apply_charging_settings_checked(&committed_profile, None) {
                     Ok(rb) => {
-                        undo.charging_rb = Some(rb);
+                        if let Some(ref mut existing) = undo.charging_rb {
+                            existing.merge_from(rb);
+                        } else {
+                            undo.charging_rb = Some(rb);
+                        }
                         post_phase2_charging_seq = self.charging_write_seq.load(Ordering::SeqCst);
                     }
                     Err(()) => {
@@ -2467,6 +2552,17 @@ impl LiveUccdBackend {
             && (state_changed || effective_profile_changed);
         let effective_changed_for_side_effects =
             effective_changed && !defer_temp_transition_side_effects;
+        // Re-check whether physical power source, water cooler connection, or power policy
+        // changed while the slow profile apply loop ran so a slower reconcile cannot overwrite
+        // a newer state or emit stale signals (`V6-03`).
+        let snapshot_still_current = !profile_pending
+            || (self.detect_physical_power_source() == phys_src
+                && self.water_cooler_connected.load(Ordering::SeqCst) == wc_connected
+                && self.read_rw(&self.power_policy).revision() == policy_state_dec.revision);
+        if !snapshot_still_current {
+            return applied_profile_now;
+        }
+
         let state_changed_for_side_effects = state_changed && !defer_temp_transition_side_effects;
         let side_effect_mode = if defer_temp_transition_side_effects {
             prev_effective.unwrap_or(effective_mode)
@@ -2525,8 +2621,13 @@ impl LiveUccdBackend {
         }
 
         if let Some(policy_json) = policy_json_to_commit {
-            if self.read_rw(&self.power_policy).revision() == policy_state_dec.revision {
+            let policy_guard = self.read_rw(&self.power_policy);
+            if policy_guard.revision() == policy_state_dec.revision
+                && self.water_cooler_connected.load(Ordering::SeqCst) == wc_connected
+                && self.detect_physical_power_source() == phys_src
+            {
                 *self.lock_mutex(&self.last_policy_json) = Some(policy_json.clone());
+                drop(policy_guard);
                 if prev_policy_was_some {
                     self.emit_signal(DbusSignalEvent::PowerPolicyChanged { json: policy_json });
                 }

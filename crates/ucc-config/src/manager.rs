@@ -368,8 +368,24 @@ impl ConfigManager {
     pub fn load_from_path(path: &Path) -> Result<UccSettings, ConfigError> {
         use std::io::Read as _;
         let limit = MAX_CONFIG_FILE_BYTES as u64;
-        let file = fs::File::open(path)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits());
+        }
+        let file = opts.open(path)?;
         let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(ConfigError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "Refusing to read non-regular config file {}",
+                    path.display()
+                ),
+            )));
+        }
         if meta.len() > limit {
             return Err(ConfigError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,

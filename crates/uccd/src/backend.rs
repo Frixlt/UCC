@@ -1736,24 +1736,26 @@ impl LiveUccdBackend {
         if !has_nvml {
             return;
         }
-        let has_dgpu_bdf = snap
-            .and_then(|s| s.dgpu.as_ref())
-            .and_then(|d| d.bdf.as_ref())
-            .is_some()
+        let has_non_nvml_ctgp =
+            self.nvidia_ctgp_sysfs_path().is_some() || self.platform.read_ctgp_limits().is_some();
+        let has_dgpu_bdf = has_non_nvml_ctgp
+            || snap
+                .and_then(|s| s.dgpu.as_ref())
+                .and_then(|d| d.bdf.as_ref())
+                .is_some()
             || self
                 .read_rw(&self.latest_telemetry)
                 .as_ref()
                 .and_then(|s| s.dgpu.as_ref())
                 .and_then(|d| d.bdf.as_ref())
+                .is_some();
+        let has_baseline = has_non_nvml_ctgp
+            || self
+                .lock_mutex(&self.nvidia_default_power_limit_w)
                 .is_some()
-            || !self.sensor_data_collection.load(Ordering::SeqCst);
-        let has_baseline = self
-            .lock_mutex(&self.nvidia_default_power_limit_w)
-            .is_some()
             || snap.and_then(|s| s.dgpu.as_ref()).is_some_and(|d| {
                 d.default_power_limit_w.is_some() || d.max_power_limit_w.is_some()
-            })
-            || !self.sensor_data_collection.load(Ordering::SeqCst);
+            });
         if !(has_dgpu_bdf && has_baseline) {
             return;
         }

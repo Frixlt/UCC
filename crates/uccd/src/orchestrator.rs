@@ -1478,7 +1478,6 @@ async fn run_logind_monitor_loop(
     sync_lid_inhibitor(&login_proxy, &backend, &mut inhibitor_fd).await;
 
     let Ok(sleep_stream) = login_proxy.receive_signal("PrepareForSleep").await else {
-        let _ = stop_rx.changed().await;
         drop(inhibitor_fd);
         return;
     };

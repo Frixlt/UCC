@@ -948,13 +948,36 @@ impl UccdBackend for LiveUccdBackend {
             ctgp_supported: bool,
         }
         let settings = self.read_rw(&self.settings);
-        let wrapped = SettingsWithCaps {
-            settings: &settings,
-            hwp_dynamic_boost_supported: self.capabilities.device.hwp_dynamic_boost_supported,
-            water_cooler_supported: self.capabilities.device.water_cooler_supported,
-            ctgp_supported: self.capabilities.device.ctgp_supported,
+        let has_cap_collision = settings.extra.contains_key("hwpDynamicBoostSupported")
+            || settings.extra.contains_key("waterCoolerSupported")
+            || settings.extra.contains_key("ctgpSupported");
+        if !has_cap_collision {
+            let wrapped = SettingsWithCaps {
+                settings: &settings,
+                hwp_dynamic_boost_supported: self.capabilities.device.hwp_dynamic_boost_supported,
+                water_cooler_supported: self.capabilities.device.water_cooler_supported,
+                ctgp_supported: self.capabilities.device.ctgp_supported,
+            };
+            return serde_json::to_string_pretty(&wrapped).unwrap_or_else(|_| "{}".to_string());
+        }
+        let Ok(mut val) = serde_json::to_value(&*settings) else {
+            return "{}".to_string();
         };
-        serde_json::to_string_pretty(&wrapped).unwrap_or_else(|_| "{}".to_string())
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert(
+                "hwpDynamicBoostSupported".to_string(),
+                json!(self.capabilities.device.hwp_dynamic_boost_supported),
+            );
+            obj.insert(
+                "waterCoolerSupported".to_string(),
+                json!(self.capabilities.device.water_cooler_supported),
+            );
+            obj.insert(
+                "ctgpSupported".to_string(),
+                json!(self.capabilities.device.ctgp_supported),
+            );
+        }
+        serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".to_string())
     }
 
     fn set_state_map(&self, state: &str, profile_id: &str) -> bool {

@@ -72,9 +72,27 @@ pub struct OfflineImportOutput {
     pub pending: Value,
 }
 
+fn open_regular_nonblocking(path: &Path) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits());
+    }
+    let file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("Refusing to read non-regular file {}", path.display()),
+        ));
+    }
+    Ok(file)
+}
+
 fn read_json_file(path: &Path) -> Result<Value, ConfigError> {
     let limit = crate::persistence::MAX_CONFIG_FILE_BYTES as u64;
-    let file = File::open(path)?;
+    let file = open_regular_nonblocking(path)?;
     let meta_len = file.metadata()?.len();
     if meta_len > limit {
         return Err(ConfigError::Io(std::io::Error::new(
@@ -399,7 +417,7 @@ fn normalize_js_literal(raw: &str, allowed_keys: &[&str], convert_single_quotes:
 
 /// Reads named TCC fan presets from an ASAR package without executing any JavaScript.
 pub fn read_tcc_fan_presets(archive: &Path) -> Result<BTreeMap<String, TccFanPreset>, ConfigError> {
-    let mut file = File::open(archive)?;
+    let mut file = open_regular_nonblocking(archive)?;
     let mut prefix = [0_u8; 16];
     file.read_exact(&mut prefix)
         .map_err(|_| ConfigError::Validation("Truncated TCC archive".to_string()))?;
@@ -1746,7 +1764,45 @@ pub fn write_offline_import_bundle(
                 format!("Output directory already exists: {}", output_dir.display()),
             )));
         }
-        fs::rename(&staging_dir, output_dir)?;
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            use std::os::unix::io::AsRawFd;
+            let parent_dir = OpenOptions::new()
+                .read(true)
+                .custom_flags(
+                    (nix::fcntl::OFlag::O_DIRECTORY
+                        | nix::fcntl::OFlag::O_NOFOLLOW
+                        | nix::fcntl::OFlag::O_CLOEXEC)
+                        .bits(),
+                )
+                .open(parent)?;
+            let staging_name = staging_dir.file_name().ok_or_else(|| {
+                ConfigError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Invalid staging directory name",
+                ))
+            })?;
+            let target_name = output_dir.file_name().ok_or_else(|| {
+                ConfigError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Invalid output directory name",
+                ))
+            })?;
+            let fd = parent_dir.as_raw_fd();
+            nix::fcntl::renameat2(
+                Some(fd),
+                staging_name,
+                Some(fd),
+                target_name,
+                nix::fcntl::RenameFlags::RENAME_NOREPLACE,
+            )
+            .map_err(|e| ConfigError::Io(std::io::Error::from_raw_os_error(e as i32)))?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            fs::rename(&staging_dir, output_dir)?;
+        }
         Ok(())
     })();
 

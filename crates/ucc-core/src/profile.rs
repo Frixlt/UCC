@@ -311,7 +311,10 @@ fn is_empty_u32_slice(slice: &&[u32]) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 enum OdmProfileSerde {
-    Object { name: String },
+    Object {
+        #[serde(default)]
+        name: Option<String>,
+    },
     String(String),
 }
 
@@ -321,7 +324,7 @@ where
 {
     let opt = Option::<OdmProfileSerde>::deserialize(deserializer)?;
     match opt {
-        Some(OdmProfileSerde::Object { name }) => Ok(Some(name)),
+        Some(OdmProfileSerde::Object { name }) => Ok(name),
         Some(OdmProfileSerde::String(s)) => Ok(Some(s)),
         None => Ok(None),
     }

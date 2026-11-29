@@ -42,6 +42,38 @@ pub(crate) struct ChargingRollback {
     wrote_priority: bool,
 }
 
+impl ChargingRollback {
+    /// Merges a later Phase 3 rollback into an earlier Phase 2d rollback, preserving
+    /// original baseline values and `wrote_*` flags for fields already written earlier.
+    pub(crate) fn merge_from(&mut self, later: ChargingRollback) {
+        if self.bat_dir.is_none() {
+            self.bat_dir = later.bat_dir;
+        }
+        if !self.wrote_start && later.wrote_start {
+            self.wrote_start = true;
+            self.prev_start = later.prev_start;
+        }
+        if !self.wrote_end && later.wrote_end {
+            self.wrote_end = true;
+            self.prev_end = later.prev_end;
+        }
+        if !self.wrote_type && later.wrote_type {
+            self.wrote_type = true;
+            self.prev_type = later.prev_type;
+        }
+        if !self.wrote_profile && later.wrote_profile {
+            self.wrote_profile = true;
+            self.profile_path = later.profile_path;
+            self.prev_profile = later.prev_profile;
+        }
+        if !self.wrote_priority && later.wrote_priority {
+            self.wrote_priority = true;
+            self.priority_path = later.priority_path;
+            self.prev_priority = later.prev_priority;
+        }
+    }
+}
+
 impl LiveUccdBackend {
     pub(super) fn read_dmi_field(&self, field: &str) -> String {
         self.sysfs
@@ -144,8 +176,9 @@ impl LiveUccdBackend {
         let target_vendor = format!("{vendor:04x}");
         let target_device = format!("{device:04x}");
         let mut in_vendor = false;
-        let mut line = String::new();
-        while reader.read_line(&mut line).ok()? > 0 {
+        let mut buf = Vec::new();
+        while reader.read_until(b'\n', &mut buf).ok()? > 0 {
+            let line = String::from_utf8_lossy(&buf);
             let trimmed_line = line.trim_end_matches(['\r', '\n']);
             if !trimmed_line.is_empty() && !trimmed_line.starts_with('#') {
                 if trimmed_line.starts_with("C ") {
@@ -173,7 +206,7 @@ impl LiveUccdBackend {
                     }
                 }
             }
-            line.clear();
+            buf.clear();
         }
         None
     }
@@ -883,18 +916,21 @@ impl LiveUccdBackend {
         if self.shutdown_wait_expired.load(Ordering::SeqCst) || superseded() {
             return false;
         }
+        let committed = self.lock_mutex(&self.charging_commit_state).clone();
         let mut ok = true;
         if let Some(ref bat) = rb.bat_dir {
             let start_path = bat.join("charge_control_start_threshold");
             let end_path = bat.join("charge_control_end_threshold");
-            let prev_start_u8 = rb
-                .prev_start
-                .as_deref()
-                .and_then(|s| s.trim().parse::<u8>().ok());
-            let prev_end_u8 = rb
-                .prev_end
-                .as_deref()
-                .and_then(|s| s.trim().parse::<u8>().ok());
+            let prev_start_u8 = committed.start_threshold.or_else(|| {
+                rb.prev_start
+                    .as_deref()
+                    .and_then(|s| s.trim().parse::<u8>().ok())
+            });
+            let prev_end_u8 = committed.end_threshold.or_else(|| {
+                rb.prev_end
+                    .as_deref()
+                    .and_then(|s| s.trim().parse::<u8>().ok())
+            });
             let cur_end = self
                 .sysfs
                 .read(&end_path)
@@ -936,7 +972,8 @@ impl LiveUccdBackend {
             }
 
             if rb.wrote_type && !superseded() {
-                if let Some(ref prev_ct) = rb.prev_type {
+                if let Some(prev_ct) = committed.charge_type.as_deref().or(rb.prev_type.as_deref())
+                {
                     if !self.write_charging_token_checked(&bat.join("charge_type"), prev_ct, true) {
                         ok = false;
                     }
@@ -944,19 +981,22 @@ impl LiveUccdBackend {
             }
         }
         if rb.wrote_profile && !superseded() {
-            if let (Some(ref p), Some(ref prev)) = (&rb.profile_path, &rb.prev_profile) {
+            let prev_prof = committed
+                .charging_profile
+                .as_deref()
+                .or(rb.prev_profile.as_deref());
+            if let (Some(ref p), Some(prev)) = (&rb.profile_path, prev_prof) {
                 if !self.write_charging_token_checked(p, prev, true) {
                     ok = false;
                 }
             } else if rb.profile_path.is_none() {
-                if let Some(ref prev) = rb.prev_profile {
+                if let Some(prev) = prev_prof {
                     if self.shutdown_wait_expired.load(Ordering::SeqCst) {
                         ok = false;
                     } else {
                         self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
                         let rb_ok = self.platform.set_charging_profile(prev).is_ok()
-                            && self.platform.read_charging_profile().ok().as_deref()
-                                == Some(prev.as_str());
+                            && self.platform.read_charging_profile().ok().as_deref() == Some(prev);
                         self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
                         if !rb_ok {
                             ok = false;
@@ -966,7 +1006,11 @@ impl LiveUccdBackend {
             }
         }
         if rb.wrote_priority && !superseded() {
-            if let (Some(ref p), Some(ref prev)) = (&rb.priority_path, &rb.prev_priority) {
+            let prev_prio = committed
+                .charging_priority
+                .as_deref()
+                .or(rb.prev_priority.as_deref());
+            if let (Some(ref p), Some(prev)) = (&rb.priority_path, prev_prio) {
                 if !self.write_charging_token_checked(p, prev, true) {
                     ok = false;
                 }
@@ -1347,10 +1391,7 @@ impl LiveUccdBackend {
             } else {
                 (committed.end_threshold, committed.end_seq)
             };
-            if committed_seq < observed_seq
-                && (field_seq.in_flight.load(Ordering::SeqCst) > 1
-                    || self.in_flight_profile_txs.load(Ordering::SeqCst) > 0)
-            {
+            if committed_seq < observed_seq && (field_seq.in_flight.load(Ordering::SeqCst) > 1) {
                 // Winner `observed_seq` is still in flight and has not committed yet;
                 // do not overwrite its hardware write with a stale committed value.
                 return;
@@ -1393,10 +1434,7 @@ impl LiveUccdBackend {
                     (committed.charging_priority, committed.charging_priority_seq)
                 }
             };
-            if committed_seq < observed_seq
-                && (field_seq.in_flight.load(Ordering::SeqCst) > 1
-                    || self.in_flight_profile_txs.load(Ordering::SeqCst) > 0)
-            {
+            if committed_seq < observed_seq && (field_seq.in_flight.load(Ordering::SeqCst) > 1) {
                 // Winner `observed_seq` is still in flight; do not clobber it with stale state.
                 return;
             }
@@ -2209,10 +2247,7 @@ impl LiveUccdBackend {
                 let st = self.lock_mutex(&self.charging_commit_state);
                 (st.charging_profile.clone(), st.charging_profile_seq)
             };
-            if committed_seq < seq
-                && (field_seq.in_flight.load(Ordering::SeqCst) > 1
-                    || self.in_flight_profile_txs.load(Ordering::SeqCst) > 0)
-            {
+            if committed_seq < seq && (field_seq.in_flight.load(Ordering::SeqCst) > 1) {
                 return;
             }
             let target = committed
