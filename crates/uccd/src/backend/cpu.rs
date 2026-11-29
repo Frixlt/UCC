@@ -541,10 +541,26 @@ impl LiveUccdBackend {
                 let hw_max = self.read_u32_sysfs(&cpufreq.join("cpuinfo_max_freq"));
                 let min_path = cpufreq.join("scaling_min_freq");
                 let max_path = cpufreq.join("scaling_max_freq");
-                let cur_min = self.read_u32_sysfs(&min_path);
-                let cur_max = self.read_u32_sysfs(&max_path);
-                let has_min = cur_min.is_some();
-                let has_max = cur_max.is_some();
+                let (has_min, cur_min) = match self.sysfs.read(&min_path) {
+                    Ok(raw) => (true, raw.trim().parse::<u32>().ok()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (false, None),
+                    Err(e) => {
+                        return Err(format!(
+                            "Failed reading baseline {}: {e}",
+                            min_path.display()
+                        ));
+                    }
+                };
+                let (has_max, cur_max) = match self.sysfs.read(&max_path) {
+                    Ok(raw) => (true, raw.trim().parse::<u32>().ok()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (false, None),
+                    Err(e) => {
+                        return Err(format!(
+                            "Failed reading baseline {}: {e}",
+                            max_path.display()
+                        ));
+                    }
+                };
 
                 let clamp_hw = |val: u32| -> u32 {
                     let lo = hw_min.unwrap_or(val);

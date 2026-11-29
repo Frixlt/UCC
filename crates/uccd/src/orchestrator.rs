@@ -242,12 +242,19 @@ fn spawn_periodic_worker(
 }
 
 /// Coordinates active background workers and D-Bus lifetime for `uccd`.
+type WmiActionItem = (&'static str, String, ucc_hardware::UwccWmiEvent);
+type WmiActionQueue = Arc<(
+    Mutex<(std::collections::VecDeque<WmiActionItem>, bool)>,
+    Condvar,
+)>;
+
 pub struct DaemonRuntime {
     connection: zbus::Connection,
     bus_name: String,
     backend: Arc<LiveUccdBackend>,
     stop_tx: watch::Sender<bool>,
     worker_stop: Arc<(Mutex<bool>, Condvar)>,
+    wmi_action_queue: Option<WmiActionQueue>,
     tasks: Vec<JoinHandle<()>>,
     os_workers: Vec<(&'static str, std::thread::JoinHandle<()>)>,
 }
@@ -688,6 +695,7 @@ impl DaemonRuntime {
 
         let (stop_tx, stop_rx) = watch::channel(false);
         let worker_stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let mut wmi_action_queue: Option<WmiActionQueue> = None;
         let mut tasks = Vec::new();
         let mut os_workers: Vec<(&'static str, std::thread::JoinHandle<()>)> = Vec::new();
 
@@ -910,59 +918,76 @@ impl DaemonRuntime {
                 #[cfg(not(target_os = "linux"))]
                 let emitter: Option<Arc<dyn ucc_hardware::UinputEmitter>> = None;
 
-                // Dedicated bounded channel + worker for remapped WMI hotkey actions so heavy
-                // profile switching or EC writes never stall the 50ms WMI event poller.
-                let (action_tx, action_rx) = std::sync::mpsc::sync_channel::<(
-                    &'static str,
-                    String,
-                    ucc_hardware::UwccWmiEvent,
-                )>(16);
-                {
+                // Dedicated bounded Condvar queue + worker for remapped WMI hotkey actions so
+                // heavy profile switching or EC writes never stall the WMI poller, with zero idle
+                // wakeups and immediate shutdown wakeup even if the WMI poller is stalled.
+                const WMI_ACTION_QUEUE_CAP: usize = 16;
+                let action_queue: WmiActionQueue = Arc::new((
+                    Mutex::new((
+                        std::collections::VecDeque::with_capacity(WMI_ACTION_QUEUE_CAP),
+                        false,
+                    )),
+                    Condvar::new(),
+                ));
+                wmi_action_queue = Some(Arc::clone(&action_queue));
+                let action_worker_handle = {
                     let action_stop = Arc::clone(&worker_stop);
                     let action_backend = Arc::clone(&backend);
                     let action_emitter = emitter.clone();
+                    let action_q = Arc::clone(&action_queue);
                     match std::thread::Builder::new()
                         .name("uccd-worker-wmi-action".to_string())
                         .spawn(move || loop {
+                            let item = {
+                                let (lock, cvar) = &*action_q;
+                                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                                loop {
+                                    if guard.1
+                                        || *action_stop.0.lock().unwrap_or_else(|e| e.into_inner())
+                                        || action_backend.is_shutting_down()
+                                    {
+                                        break None;
+                                    }
+                                    if let Some(ev) = guard.0.pop_front() {
+                                        break Some(ev);
+                                    }
+                                    guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                                }
+                            };
+                            let Some((key_id, action, raw_evt)) = item else {
+                                break;
+                            };
                             if *action_stop.0.lock().unwrap_or_else(|e| e.into_inner())
                                 || action_backend.is_shutting_down()
                             {
                                 break;
                             }
-                            match action_rx.recv() {
-                                Ok((key_id, action, raw_evt)) => {
-                                    if *action_stop.0.lock().unwrap_or_else(|e| e.into_inner())
-                                        || action_backend.is_shutting_down()
-                                    {
-                                        break;
-                                    }
-                                    let Some(_op_guard) = action_backend.enter_worker_hw_op()
-                                    else {
-                                        break;
-                                    };
-                                    if let Err(payload) = std::panic::catch_unwind(
-                                        std::panic::AssertUnwindSafe(|| {
-                                            action_backend.handle_wmi_hotkey_action(
-                                                key_id,
-                                                &action,
-                                                raw_evt,
-                                                action_emitter.as_deref(),
-                                            );
-                                        }),
-                                    ) {
-                                        error!(
-                                            "WMI action worker panicked: {}",
-                                            format_panic_payload(payload)
-                                        );
-                                    }
-                                }
-                                Err(_) => break,
+                            let Some(_op_guard) = action_backend.enter_worker_hw_op() else {
+                                break;
+                            };
+                            if let Err(payload) =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    action_backend.handle_wmi_hotkey_action(
+                                        key_id,
+                                        &action,
+                                        raw_evt,
+                                        action_emitter.as_deref(),
+                                    );
+                                }))
+                            {
+                                error!(
+                                    "WMI action worker panicked: {}",
+                                    format_panic_payload(payload)
+                                );
                             }
                         }) {
-                        Ok(handle) => os_workers.push(("uccd-worker-wmi-action", handle)),
-                        Err(err) => warn!("Failed to spawn WMI action worker: {err}"),
+                        Ok(handle) => Some(handle),
+                        Err(err) => {
+                            warn!("Failed to spawn WMI action worker: {err}");
+                            None
+                        }
                     }
-                }
+                };
 
                 {
                     let wmi_stop = Arc::clone(&worker_stop);
@@ -1051,12 +1076,24 @@ impl DaemonRuntime {
                                                 {
                                                     continue;
                                                 }
-                                                if let Err(err) =
-                                                    action_tx.try_send((kid, action, evt))
-                                                {
+                                                let pushed = {
+                                                    let (lock, cvar) = &*action_queue;
+                                                    let mut guard = lock
+                                                        .lock()
+                                                        .unwrap_or_else(|e| e.into_inner());
+                                                    if !guard.1 && guard.0.len() < WMI_ACTION_QUEUE_CAP {
+                                                        guard.0.push_back((kid, action, evt));
+                                                        drop(guard);
+                                                        cvar.notify_one();
+                                                        true
+                                                    } else {
+                                                        false
+                                                    }
+                                                };
+                                                if !pushed {
                                                     warn!(
                                                         key_id = kid,
-                                                        "WMI hotkey action queue full or closed: {err}"
+                                                        "WMI hotkey action queue full or closed"
                                                     );
                                                 }
                                             } else if let Some(ref em) = wmi_emitter {
@@ -1095,10 +1132,19 @@ impl DaemonRuntime {
                                     }
                                 }
                             }
+                            let (lock, cvar) = &*action_queue;
+                            {
+                                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                                guard.1 = true;
+                            }
+                            cvar.notify_all();
                         }) {
                         Ok(handle) => os_workers.push(("uccd-worker-wmi", handle)),
                         Err(err) => warn!("Failed to spawn WMI poller worker: {err}"),
                     }
+                }
+                if let Some(handle) = action_worker_handle {
+                    os_workers.push(("uccd-worker-wmi-action", handle));
                 }
             }
 
@@ -1125,6 +1171,7 @@ impl DaemonRuntime {
             backend,
             stop_tx,
             worker_stop,
+            wmi_action_queue,
             tasks,
             os_workers,
         }))
@@ -1148,6 +1195,14 @@ impl DaemonRuntime {
             let mut stopped = self.worker_stop.0.lock().unwrap_or_else(|e| e.into_inner());
             *stopped = true;
             self.worker_stop.1.notify_all();
+        }
+        if let Some(ref action_q) = self.wmi_action_queue {
+            let (lock, cvar) = &**action_q;
+            {
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                guard.1 = true;
+            }
+            cvar.notify_all();
         }
         let _ = self.stop_tx.send(true);
 
