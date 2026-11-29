@@ -517,3 +517,91 @@ fn overview_and_dbus_toggles_persist_across_daemon_restart() {
         assert_eq!(settings_val["waterCoolerLed"]["off"].as_bool(), Some(true));
     }
 }
+
+#[test]
+fn full_wmi_hotkey_remapper_persists_validates_and_reverts_fn_f2_win_lock() {
+    use ucc_hardware::{MockUinputEmitter, UwccWmiEvent};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sysfs = Arc::new(MockSysfs::new());
+
+    // 1. Configure remappings and execute them.
+    {
+        let (backend, platform, _lighting) = build_backend(tmp.path(), Arc::clone(&sysfs));
+        backend.activate_hardware();
+
+        let defaults: Value = serde_json::from_str(&backend.get_hotkey_actions_json()).unwrap();
+        assert_eq!(defaults["fn_f2"].as_str(), Some("default"));
+        assert_eq!(defaults["fn_f4"].as_str(), Some("default"));
+        assert_eq!(defaults["camera"].as_str(), Some("default"));
+        assert_eq!(defaults["mode_button"].as_str(), Some("firmware"));
+
+        // Invalid key or action must be rejected.
+        assert!(!backend.set_hotkey_action("unknown_key".into(), "lock_screen".into()));
+        assert!(!backend.set_hotkey_action("fn_f2".into(), "exec_shell".into()));
+
+        // Map Fn+F2 -> lock_screen, Fn+F4 -> emit_key_f15, camera -> toggle_webcam, mode_button -> emit_key_f14.
+        assert!(backend.set_hotkey_action("fn_f2".into(), "lock_screen".into()));
+        assert!(backend.set_hotkey_action("fn_f4".into(), "emit_key_f15".into()));
+        assert!(backend.set_hotkey_action("camera".into(), "toggle_webcam".into()));
+        platform.clear_journal();
+        assert!(backend.set_hotkey_action("mode_button".into(), "emit_key_f14".into()));
+        assert!(platform
+            .journal()
+            .contains(&PlatformWrite::SetModeEnable(true)));
+        assert_eq!(backend.get_mode_button_action(), "emit_key_f14");
+
+        // Simulate EC toggling win_lock=true on Fn+F2 press -> lock_screen must revert win_lock=false and emit KEY_SCREENLOCK (152).
+        platform.set_mock_win_lock(true);
+        let uinput = MockUinputEmitter::new();
+        let fn_f2_evt = UwccWmiEvent {
+            timestamp_ns: 1,
+            code: 0x00A5,
+            payload: 0,
+        };
+        backend.handle_wmi_hotkey_action("fn_f2", "lock_screen", fn_f2_evt, Some(&uinput));
+        assert!(
+            !platform.read_win_lock().unwrap(),
+            "fn_f2 -> lock_screen must revert EC win_lock back to false"
+        );
+        assert_eq!(uinput.emitted_keys(), vec![152]);
+
+        // Fn+F4 -> emit_key_f15 (185)
+        let fn_f4_evt = UwccWmiEvent {
+            timestamp_ns: 2,
+            code: 0x00A4,
+            payload: 0,
+        };
+        backend.handle_wmi_hotkey_action("fn_f4", "emit_key_f15", fn_f4_evt, Some(&uinput));
+        assert_eq!(uinput.emitted_keys(), vec![152, 185]);
+
+        // Camera (0x00D0) -> toggle_webcam
+        assert!(backend.set_webcam(true));
+        let cam_evt = UwccWmiEvent {
+            timestamp_ns: 3,
+            code: 0x00D0,
+            payload: 0,
+        };
+        backend.handle_wmi_hotkey_action("camera", "toggle_webcam", cam_evt, Some(&uinput));
+        assert!(!backend.get_webcam_sw_status());
+    }
+
+    // 2. Restart daemon and verify all hotkeyActions persisted in settings.json.
+    {
+        let (backend, platform, _lighting) = build_backend(tmp.path(), Arc::clone(&sysfs));
+        backend.activate_hardware();
+        let restored: Value = serde_json::from_str(&backend.get_hotkey_actions_json()).unwrap();
+        assert_eq!(restored["fn_f2"].as_str(), Some("lock_screen"));
+        assert_eq!(restored["fn_f4"].as_str(), Some("emit_key_f15"));
+        assert_eq!(restored["camera"].as_str(), Some("toggle_webcam"));
+        assert_eq!(restored["mode_button"].as_str(), Some("emit_key_f14"));
+
+        // Reset mode_button back to default -> disables EC 0x0741 BIT(0).
+        platform.clear_journal();
+        assert!(backend.set_hotkey_action("mode_button".into(), "default".into()));
+        assert!(platform
+            .journal()
+            .contains(&PlatformWrite::SetModeEnable(false)));
+        assert_eq!(backend.get_mode_button_action(), "firmware");
+    }
+}

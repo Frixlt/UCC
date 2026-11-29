@@ -155,6 +155,7 @@ fn regression_experimental_settings_contract_and_validation() {
     for invalid in ["", "FIRMWARE", "reboot", "emit_key_f15", "firmware\n"] {
         let bad = ExperimentalSettings {
             mode_button_0x00b0_action: invalid.to_string(),
+            ..Default::default()
         };
         assert!(
             bad.validate().is_err(),

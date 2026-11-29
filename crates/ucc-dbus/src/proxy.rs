@@ -436,6 +436,12 @@ pub mod primary {
 
         #[zbus(name = "SetModeButtonAction")]
         fn set_mode_button_action(&self, action: &str) -> zbus::Result<bool>;
+
+        #[zbus(name = "GetHotkeyActionsJSON")]
+        fn get_hotkey_actions_json(&self) -> zbus::Result<String>;
+
+        #[zbus(name = "SetHotkeyAction")]
+        fn set_hotkey_action(&self, key: &str, action: &str) -> zbus::Result<bool>;
     }
 }
 
@@ -875,6 +881,12 @@ pub mod legacy {
 
         #[zbus(name = "SetModeButtonAction")]
         fn set_mode_button_action(&self, action: &str) -> zbus::Result<bool>;
+
+        #[zbus(name = "GetHotkeyActionsJSON")]
+        fn get_hotkey_actions_json(&self) -> zbus::Result<String>;
+
+        #[zbus(name = "SetHotkeyAction")]
+        fn set_hotkey_action(&self, key: &str, action: &str) -> zbus::Result<bool>;
     }
 }
 

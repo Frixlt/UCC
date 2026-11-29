@@ -862,12 +862,32 @@ impl LiveUccdBackend {
         }
     }
 
-    /// Synchronizes EC `0x0741 BIT(0)` (`AP_EXIST`) with `experimental.modeButton0x00b0Action`.
+    /// Returns the effective remapped action for `key_id` (`"default"` or `"firmware"` if unset).
+    pub fn hotkey_action_for(&self, key_id: &str) -> String {
+        let settings = self.read_rw(&self.settings);
+        if let Some(configured) = settings.experimental.hotkey_actions.get(key_id) {
+            if ucc_core::VALID_HOTKEY_ACTIONS.contains(&configured.as_str()) {
+                return configured.clone();
+            }
+        }
+        if key_id == "mode_button" {
+            let legacy = &settings.experimental.mode_button_0x00b0_action;
+            if is_valid_mode_button_action(legacy) {
+                return legacy.clone();
+            }
+            return "firmware".to_string();
+        }
+        "default".to_string()
+    }
+
+    /// Synchronizes EC `0x0741 BIT(0)` (`AP_EXIST`) with `experimental.modeButton0x00b0Action`
+    /// and `experimental.hotkeyActions["mode_button"]`.
     pub fn sync_mode_button_ec_enable(&self, force_write_disable: bool) {
         if ucc_config::is_read_only_preview() || self.is_vendor_unsupported() {
             return;
         }
-        let enable = self.mode_button_action() != "firmware";
+        let mode_act = self.hotkey_action_for("mode_button");
+        let enable = mode_act != "firmware" && mode_act != "default";
         if enable || force_write_disable {
             if let Err(err) = self.platform.set_mode_enable(enable) {
                 tracing::warn!("Failed to set EC mode-enable (0x0741 BIT(0)) to {enable}: {err}");
@@ -952,6 +972,118 @@ impl LiveUccdBackend {
             }
             other => {
                 tracing::warn!("Ignoring unknown 0x00B0 mode-button action '{other}'");
+            }
+        }
+    }
+
+    /// Executes a remapped WMI hotkey action off the 50ms WMI polling thread.
+    pub fn handle_wmi_hotkey_action(
+        &self,
+        key_id: &str,
+        action: &str,
+        raw_evt: ucc_hardware::UwccWmiEvent,
+        emitter: Option<&dyn ucc_hardware::UinputEmitter>,
+    ) {
+        use ucc_dbus::UccdBackend as _;
+        const LINUX_KEY_SCREENLOCK: u16 = 152;
+        const LINUX_KEY_CAMERA: u16 = 212;
+        const LINUX_KEY_F13: u16 = 183;
+
+        let revert_fn_f2_win_lock = || {
+            if key_id == "fn_f2" && !self.is_vendor_unsupported() && self.platform.is_available() {
+                if let Err(err) = self.platform.set_win_lock(false) {
+                    if !matches!(err, ucc_hardware::PlatformError::Unsupported(_)) {
+                        tracing::warn!("fn_f2 remap: failed reverting EC win_lock to false: {err}");
+                    }
+                }
+            }
+        };
+
+        match action {
+            "firmware" | "default" => {
+                if key_id == "mode_button" {
+                    return;
+                }
+                if let Some(em) = emitter {
+                    let hotkey = ucc_hardware::translate_wmi_event(raw_evt);
+                    if raw_evt.code == 0x00D0
+                        && matches!(hotkey, ucc_hardware::UwccHotkeyEvent::Unknown(_))
+                    {
+                        let _ = em.emit_key_click(LINUX_KEY_CAMERA);
+                    } else if let Err(err) = em.emit_hotkey(hotkey) {
+                        tracing::debug!(
+                            "Failed emitting default WMI uinput event 0x{:04x}: {}",
+                            raw_evt.code,
+                            err
+                        );
+                    }
+                }
+            }
+            "disabled" => {
+                revert_fn_f2_win_lock();
+            }
+            "lock_screen" => {
+                revert_fn_f2_win_lock();
+                if let Some(em) = emitter {
+                    if let Err(err) = em.emit_key_click(LINUX_KEY_SCREENLOCK) {
+                        tracing::warn!(
+                            key_id,
+                            "Failed emitting KEY_SCREENLOCK (152) for remapped WMI hotkey: {err}"
+                        );
+                    }
+                } else {
+                    tracing::warn!(
+                        key_id,
+                        "Cannot emit KEY_SCREENLOCK: /dev/uinput unavailable"
+                    );
+                }
+            }
+            "cycle_profiles" | "toggle_custom_max" => {
+                revert_fn_f2_win_lock();
+                self.handle_mode_button_action(action, emitter);
+            }
+            "toggle_webcam" => {
+                revert_fn_f2_win_lock();
+                let next = !self.get_webcam_sw_status();
+                if !self.set_webcam(next) {
+                    tracing::warn!(key_id, next, "WMI hotkey toggle_webcam failed");
+                }
+            }
+            "toggle_win_lock" => {
+                if key_id != "fn_f2"
+                    && !self.is_vendor_unsupported()
+                    && self.platform.is_available()
+                {
+                    let cur = self.platform.read_win_lock().unwrap_or(false);
+                    if let Err(err) = self.platform.set_win_lock(!cur) {
+                        tracing::warn!(key_id, "WMI hotkey toggle_win_lock failed: {err}");
+                    }
+                }
+            }
+            "emit_key_f13" | "emit_key_f14" | "emit_key_f15" | "emit_key_f16" | "emit_key_f17"
+            | "emit_key_f18" | "emit_key_f19" | "emit_key_f20" => {
+                revert_fn_f2_win_lock();
+                let offset = action
+                    .strip_prefix("emit_key_f")
+                    .and_then(|s| s.parse::<u16>().ok())
+                    .unwrap_or(14)
+                    .saturating_sub(13);
+                let keycode = LINUX_KEY_F13.saturating_add(offset);
+                if let Some(em) = emitter {
+                    if let Err(err) = em.emit_key_click(keycode) {
+                        tracing::warn!(
+                            key_id,
+                            action,
+                            keycode,
+                            "Failed emitting remapped F-key via uinput: {err}"
+                        );
+                    }
+                } else {
+                    tracing::warn!(key_id, action, "Cannot emit F-key: /dev/uinput unavailable");
+                }
+            }
+            other => {
+                tracing::warn!(key_id, action = other, "Ignoring unknown WMI hotkey action");
             }
         }
     }

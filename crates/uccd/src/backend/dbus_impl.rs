@@ -93,6 +93,13 @@ impl LiveUccdBackend {
         let persisted = self
             .update_settings(|s| {
                 s.experimental.mode_button_0x00b0_action = trimmed.to_string();
+                if trimmed == "firmware" {
+                    s.experimental.hotkey_actions.remove("mode_button");
+                } else {
+                    s.experimental
+                        .hotkey_actions
+                        .insert("mode_button".to_string(), trimmed.to_string());
+                }
                 Some(())
             })
             .is_some();
@@ -112,6 +119,104 @@ impl LiveUccdBackend {
             return false;
         }
         true
+    }
+
+    pub(super) fn get_hotkey_actions_json_impl(&self) -> String {
+        let settings = self.read_rw(&self.settings);
+        let mut map = serde_json::Map::new();
+        for &key in ucc_core::VALID_HOTKEY_IDS {
+            let val = if let Some(configured) = settings.experimental.hotkey_actions.get(key) {
+                if ucc_core::VALID_HOTKEY_ACTIONS.contains(&configured.as_str()) {
+                    configured.clone()
+                } else {
+                    "default".to_string()
+                }
+            } else if key == "mode_button" {
+                let legacy = &settings.experimental.mode_button_0x00b0_action;
+                if VALID_MODE_BUTTON_ACTIONS.contains(&legacy.as_str()) {
+                    legacy.clone()
+                } else {
+                    "firmware".to_string()
+                }
+            } else {
+                "default".to_string()
+            };
+            map.insert(key.to_string(), Value::String(val));
+        }
+        Value::Object(map).to_string()
+    }
+
+    pub(super) fn set_hotkey_action_impl(&self, key: &str, action: &str) -> bool {
+        let key_t = key.trim();
+        let act_t = action.trim();
+        if !ucc_core::VALID_HOTKEY_IDS.contains(&key_t)
+            || !ucc_core::VALID_HOTKEY_ACTIONS.contains(&act_t)
+        {
+            return false;
+        }
+        let Some(_op_guard) = self.enter_hardware_op() else {
+            return false;
+        };
+        if ucc_config::is_read_only_preview() || self.write_aborted_by_shutdown() {
+            return false;
+        }
+        if key_t == "mode_button" {
+            let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+            let prev_enable = {
+                let cur = self.hotkey_action_for("mode_button");
+                cur != "firmware" && cur != "default"
+            };
+            let next_enable = act_t != "firmware" && act_t != "default";
+            if !self.is_vendor_unsupported() && self.platform.is_available() {
+                match self.platform.set_mode_enable(next_enable) {
+                    Ok(()) | Err(ucc_hardware::PlatformError::Unsupported(_)) => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            action = act_t,
+                            next_enable,
+                            error = %err,
+                            "set_hotkey_action(mode_button): set_mode_enable failed"
+                        );
+                        return false;
+                    }
+                }
+            }
+            let persisted = self
+                .update_settings(|s| {
+                    if act_t == "default" || act_t == "firmware" {
+                        s.experimental.hotkey_actions.remove("mode_button");
+                        s.experimental.mode_button_0x00b0_action = "firmware".to_string();
+                    } else {
+                        s.experimental
+                            .hotkey_actions
+                            .insert("mode_button".to_string(), act_t.to_string());
+                        if VALID_MODE_BUTTON_ACTIONS.contains(&act_t) {
+                            s.experimental.mode_button_0x00b0_action = act_t.to_string();
+                        }
+                    }
+                    Some(())
+                })
+                .is_some();
+            if !persisted {
+                if !self.is_vendor_unsupported() && self.platform.is_available() {
+                    let _ = self.platform.set_mode_enable(prev_enable);
+                }
+                return false;
+            }
+            return true;
+        }
+
+        self.update_settings(|s| {
+            if act_t == "default" || act_t == "firmware" {
+                s.experimental.hotkey_actions.remove(key_t);
+            } else {
+                s.experimental
+                    .hotkey_actions
+                    .insert(key_t.to_string(), act_t.to_string());
+            }
+            Some(())
+        })
+        .is_some()
     }
 }
 
@@ -1483,6 +1588,14 @@ impl UccdBackend for LiveUccdBackend {
 
     fn set_mode_button_action(&self, action: String) -> bool {
         self.set_mode_button_action_impl(&action)
+    }
+
+    fn get_hotkey_actions_json(&self) -> String {
+        self.get_hotkey_actions_json_impl()
+    }
+
+    fn set_hotkey_action(&self, key: String, action: String) -> bool {
+        self.set_hotkey_action_impl(&key, &action)
     }
 
     fn on_client_disconnected(&self, sender: &str) {
