@@ -146,10 +146,13 @@ impl LiveUccdBackend {
             tracing::warn!("update_settings aborted by shutdown");
             return None;
         }
-        let current = self.read_rw(&self.settings).clone();
-        let mut candidate = current.clone();
+        let mut candidate = self.read_rw(&self.settings).clone();
         let outcome = mutate(&mut candidate)?;
-        if candidate != current {
+        let changed = {
+            let cur = self.read_rw(&self.settings);
+            candidate != *cur
+        };
+        if changed {
             if let Err(err) = mgr.save(&candidate) {
                 tracing::warn!("update_settings: ConfigManager::save failed: {err}");
                 return None;
@@ -207,7 +210,6 @@ impl LiveUccdBackend {
             return ProfileState::Ac;
         };
         let mut saw_ac = false;
-        let mut saw_usb = false;
         let mut known_supply = false;
         for entry in entries {
             let Ok(kind_raw) = sysfs.read(&entry.join("type")) else {
@@ -223,6 +225,9 @@ impl LiveUccdBackend {
                 || dir_name.starts_with("USB");
             let is_mains = kind == "Mains";
             known_supply |= is_usb || is_mains || kind == "Battery";
+            if !(is_usb || is_mains) {
+                continue;
+            }
 
             let online = sysfs
                 .read(&entry.join("online"))
@@ -231,12 +236,12 @@ impl LiveUccdBackend {
             if !online {
                 continue;
             }
-            saw_usb |= is_usb;
-            saw_ac |= is_mains;
+            if is_usb {
+                return ProfileState::TypeC;
+            }
+            saw_ac = true;
         }
-        if saw_usb {
-            ProfileState::TypeC
-        } else if saw_ac {
+        if saw_ac {
             ProfileState::Ac
         } else if known_supply {
             ProfileState::Bat
@@ -249,10 +254,21 @@ impl LiveUccdBackend {
         Self::detect_physical_power_source_for(&self.sysfs, &self.sys_root)
     }
 
-    pub(super) fn current_decision(&self) -> PolicyDecision {
-        let src = self.detect_physical_power_source();
+    pub(super) fn current_decision_state_for(
+        &self,
+        src: ProfileState,
+    ) -> ucc_core::PolicyStateDecision {
+        let wc = self.water_cooler_connected.load(Ordering::SeqCst);
+        self.read_rw(&self.power_policy).evaluate_state(src, wc)
+    }
+
+    pub(super) fn current_decision_for(&self, src: ProfileState) -> PolicyDecision {
         let wc = self.water_cooler_connected.load(Ordering::SeqCst);
         self.read_rw(&self.power_policy).evaluate(src, wc)
+    }
+
+    pub(super) fn current_decision(&self) -> PolicyDecision {
+        self.current_decision_for(self.detect_physical_power_source())
     }
 
     /// Parses either a flat `Vec<KeyboardBacklightState>` OR an object `{states, keyboardProfileId?, brightness?}` (`ISSUE-13`).
@@ -430,22 +446,41 @@ impl LiveUccdBackend {
         parse_lid_policy_from_json(&pd_val)
     }
 
+    fn resolve_lid_lighting_options(
+        &self,
+        kbd_override: Option<bool>,
+        wc_override: Option<bool>,
+    ) -> (bool, bool) {
+        if let (Some(kbd), Some(wc)) = (kbd_override, wc_override) {
+            return (kbd, wc);
+        }
+        let fallback = self.current_lid_source_policy();
+        (
+            kbd_override.unwrap_or(fallback.turn_off_keyboard_backlight_on_lid_close),
+            wc_override.unwrap_or(fallback.turn_off_water_cooler_led_on_lid_close),
+        )
+    }
+
     /// Returns `(turn_off_keyboard_backlight_on_lid_close, turn_off_water_cooler_led_on_lid_close)`
     /// checking per-profile `lid` overrides first and falling back to global `powerDevices.lid`.
     pub(super) fn effective_lid_lighting_policy_for(&self, profile: &UccProfile) -> (bool, bool) {
-        let fallback = self.current_lid_source_policy();
         let lid = profile.lid.as_ref();
-        (
-            lid.and_then(|l| l.turn_off_keyboard_backlight_on_lid_close)
-                .unwrap_or(fallback.turn_off_keyboard_backlight_on_lid_close),
-            lid.and_then(|l| l.turn_off_water_cooler_led_on_lid_close)
-                .unwrap_or(fallback.turn_off_water_cooler_led_on_lid_close),
+        self.resolve_lid_lighting_options(
+            lid.and_then(|l| l.turn_off_keyboard_backlight_on_lid_close),
+            lid.and_then(|l| l.turn_off_water_cooler_led_on_lid_close),
         )
     }
 
     pub(super) fn effective_lid_lighting_policy(&self) -> (bool, bool) {
-        let active = self.read_rw(&self.active_profile).clone();
-        self.effective_lid_lighting_policy_for(&active)
+        let (kbd_override, wc_override) = {
+            let active = self.read_rw(&self.active_profile);
+            let lid = active.lid.as_ref();
+            (
+                lid.and_then(|l| l.turn_off_keyboard_backlight_on_lid_close),
+                lid.and_then(|l| l.turn_off_water_cooler_led_on_lid_close),
+            )
+        };
+        self.resolve_lid_lighting_options(kbd_override, wc_override)
     }
 
     pub(super) fn is_water_cooler_connected_now(&self) -> bool {

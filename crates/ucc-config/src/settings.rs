@@ -420,6 +420,17 @@ impl UccSettings {
         serde_json::to_string(self)
     }
 
+    /// Zero-allocation case-insensitive string equality with an ASCII fast path.
+    #[inline]
+    fn eq_ignore_case(a: &str, b: &str) -> bool {
+        if a.is_ascii() && b.is_ascii() {
+            return a.eq_ignore_ascii_case(b);
+        }
+        a.chars()
+            .flat_map(char::to_lowercase)
+            .eq(b.chars().flat_map(char::to_lowercase))
+    }
+
     /// Resolves a profile by ID or human-readable name, supporting canonical
     /// IDs and common aliases.
     pub fn get_profile(&self, id_or_name: &str) -> Option<&UccProfile> {
@@ -428,28 +439,34 @@ impl UccSettings {
             return Some(p);
         }
 
-        let lower = id_or_name.trim().to_lowercase();
+        let trimmed = id_or_name.trim();
 
-        // Exact ID or Name match (case-insensitive)
-        if let Some(p) = self
-            .profiles
-            .values()
-            .find(|p| p.id.to_lowercase() == lower || p.name.to_lowercase() == lower)
-        {
+        // Exact ID or Name match (case-insensitive, zero-alloc)
+        if let Some(p) = self.profiles.values().find(|p| {
+            Self::eq_ignore_case(&p.id, trimmed) || Self::eq_ignore_case(&p.name, trimmed)
+        }) {
             return Some(p);
         }
 
         // Exact canonical alias matching (no broad substring matching that shadows custom names)
-        match lower.as_str() {
-            ALIAS_QUIET => self.profiles.get(PROFILE_ID_QUIET),
-            ALIAS_BALANCED | "office" => self.profiles.get(PROFILE_ID_OFFICE),
-            ALIAS_PERFORMANCE | "enthusiast" | "high performance" | "high_performance" => {
-                self.profiles.get(PROFILE_ID_HIGH_PERFORMANCE)
-            }
-            ALIAS_MAX_ENERGY_SAVE | "max energy save" => {
-                self.profiles.get(PROFILE_ID_MAX_ENERGY_SAVE)
-            }
-            _ => None,
+        if Self::eq_ignore_case(trimmed, ALIAS_QUIET) {
+            self.profiles.get(PROFILE_ID_QUIET)
+        } else if Self::eq_ignore_case(trimmed, ALIAS_BALANCED)
+            || Self::eq_ignore_case(trimmed, "office")
+        {
+            self.profiles.get(PROFILE_ID_OFFICE)
+        } else if Self::eq_ignore_case(trimmed, ALIAS_PERFORMANCE)
+            || Self::eq_ignore_case(trimmed, "enthusiast")
+            || Self::eq_ignore_case(trimmed, "high performance")
+            || Self::eq_ignore_case(trimmed, "high_performance")
+        {
+            self.profiles.get(PROFILE_ID_HIGH_PERFORMANCE)
+        } else if Self::eq_ignore_case(trimmed, ALIAS_MAX_ENERGY_SAVE)
+            || Self::eq_ignore_case(trimmed, "max energy save")
+        {
+            self.profiles.get(PROFILE_ID_MAX_ENERGY_SAVE)
+        } else {
+            None
         }
     }
 

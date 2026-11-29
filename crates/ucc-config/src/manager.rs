@@ -368,7 +368,8 @@ impl ConfigManager {
     pub fn load_from_path(path: &Path) -> Result<UccSettings, ConfigError> {
         use std::io::Read as _;
         let limit = MAX_CONFIG_FILE_BYTES as u64;
-        let meta = fs::metadata(path)?;
+        let file = fs::File::open(path)?;
+        let meta = file.metadata()?;
         if meta.len() > limit {
             return Err(ConfigError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -379,8 +380,7 @@ impl ConfigManager {
                 ),
             )));
         }
-        let file = fs::File::open(path)?;
-        let mut buf = Vec::new();
+        let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_CONFIG_FILE_BYTES));
         file.take(limit + 1).read_to_end(&mut buf)?;
         if buf.len() as u64 > limit {
             return Err(ConfigError::Io(std::io::Error::new(

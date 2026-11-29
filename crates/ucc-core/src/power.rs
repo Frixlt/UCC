@@ -227,6 +227,17 @@ pub struct AppPowerRequest {
     pub mode: String,
 }
 
+/// Zero-allocation evaluation decision produced by `PowerPolicy::evaluate_state`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PolicyStateDecision {
+    pub source: ProfileState,
+    pub effective: ProfileState,
+    pub profile_state: ProfileState,
+    pub manual_mode: ManualPowerMode,
+    pub water_cooler_connected: bool,
+    pub revision: u64,
+}
+
 /// Evaluation decision produced by `PowerPolicy`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolicyDecision {
@@ -352,30 +363,16 @@ impl PowerPolicy {
         }
     }
 
-    /// Evaluates current effective power mode and profile state given physical supply and cooler connection.
-    pub fn evaluate(&self, source: ProfileState, water_cooler_connected: bool) -> PolicyDecision {
+    /// Evaluates current effective power mode and profile state without allocating JSON payloads.
+    pub fn evaluate_state(
+        &self,
+        source: ProfileState,
+        water_cooler_connected: bool,
+    ) -> PolicyStateDecision {
         let mut effective = match source {
             ProfileState::Wc => ProfileState::Ac,
             other => other,
         };
-
-        let mut minimum_rank = 0u8;
-        let mut registered_apps = Vec::new();
-
-        for ((owner, name), req) in &self.requests {
-            registered_apps.push(serde_json::json!({
-                "owner": owner,
-                "name": name,
-                "reason": req.reason,
-                "force_mode": req.mode,
-            }));
-
-            if !req.mode.is_empty() {
-                if let Ok(m) = req.mode.parse::<PowerMode>() {
-                    minimum_rank = minimum_rank.max(m.rank());
-                }
-            }
-        }
 
         let manual_overridden = self.manual_mode != ManualPowerMode::Auto;
         match self.manual_mode {
@@ -389,6 +386,16 @@ impl PowerPolicy {
                 effective = ProfileState::Bat;
             }
             ManualPowerMode::Auto => {
+                let mut minimum_rank = 0u8;
+                for req in self.requests.values() {
+                    let rank = match req.mode.as_str() {
+                        "ac" => PowerMode::Ac.rank(),
+                        "type_c" => PowerMode::TypeC.rank(),
+                        "bat" => PowerMode::Bat.rank(),
+                        _ => 0,
+                    };
+                    minimum_rank = minimum_rank.max(rank);
+                }
                 if minimum_rank > effective.rank() {
                     effective = match minimum_rank {
                         3 => ProfileState::Ac,
@@ -399,26 +406,50 @@ impl PowerPolicy {
             }
         }
 
-        let selected = if !manual_overridden && water_cooler_connected {
+        let profile_state = if !manual_overridden && water_cooler_connected {
             ProfileState::Wc
         } else {
             effective
         };
 
+        PolicyStateDecision {
+            source,
+            effective,
+            profile_state,
+            manual_mode: self.manual_mode,
+            water_cooler_connected,
+            revision: self.revision,
+        }
+    }
+
+    /// Evaluates current effective power mode and profile state given physical supply and cooler connection.
+    pub fn evaluate(&self, source: ProfileState, water_cooler_connected: bool) -> PolicyDecision {
+        let state = self.evaluate_state(source, water_cooler_connected);
+        let mut registered_apps = Vec::with_capacity(self.requests.len());
+
+        for ((owner, name), req) in &self.requests {
+            registered_apps.push(serde_json::json!({
+                "owner": owner,
+                "name": name,
+                "reason": req.reason,
+                "force_mode": req.mode,
+            }));
+        }
+
         let status = serde_json::json!({
-            "real_power_source": source.mode_name(),
-            "current_mode": effective.mode_name(),
-            "manual_mode": self.manual_mode.as_str(),
-            "profile_state": selected.as_str(),
-            "water_cooler_connected": water_cooler_connected,
+            "real_power_source": state.source.mode_name(),
+            "current_mode": state.effective.mode_name(),
+            "manual_mode": state.manual_mode.as_str(),
+            "profile_state": state.profile_state.as_str(),
+            "water_cooler_connected": state.water_cooler_connected,
             "registered_apps": registered_apps,
-            "revision": self.revision,
+            "revision": state.revision,
         });
 
         PolicyDecision {
-            source,
-            effective,
-            profile_state: selected,
+            source: state.source,
+            effective: state.effective,
+            profile_state: state.profile_state,
             status,
         }
     }

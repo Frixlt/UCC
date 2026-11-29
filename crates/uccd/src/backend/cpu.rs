@@ -155,6 +155,9 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn capture_initial_cpu_defaults(&self) {
+        if self.lock_mutex(&self.initial_cpu_defaults).is_some() {
+            return;
+        }
         let all_cpus = self.discover_all_cpu_dirs();
         if all_cpus.is_empty() {
             return;
@@ -282,6 +285,9 @@ impl LiveUccdBackend {
             .sysfs
             .read(path)
             .map_err(|e| format!("Failed reading baseline {}: {e}", path.display()))?;
+        if prev.trim() == val.trim() {
+            return Ok(());
+        }
         if self.shutdown_wait_expired.load(Ordering::SeqCst) {
             return Err("Shutdown deadline expired".to_string());
         }
@@ -535,10 +541,10 @@ impl LiveUccdBackend {
                 let hw_max = self.read_u32_sysfs(&cpufreq.join("cpuinfo_max_freq"));
                 let min_path = cpufreq.join("scaling_min_freq");
                 let max_path = cpufreq.join("scaling_max_freq");
-                let has_min = self.sysfs.exists(&min_path);
-                let has_max = self.sysfs.exists(&max_path);
                 let cur_min = self.read_u32_sysfs(&min_path);
                 let cur_max = self.read_u32_sysfs(&max_path);
+                let has_min = cur_min.is_some();
+                let has_max = cur_max.is_some();
 
                 let clamp_hw = |val: u32| -> u32 {
                     let lo = hw_min.unwrap_or(val);
@@ -805,38 +811,48 @@ impl LiveUccdBackend {
                 (Some(t_min), _, _, Some(c_max)) if t_min > c_max => false,
                 _ => false,
             };
+            let min_matches = matches!((cur_min, target_min), (Some(c), Some(t)) if c == t);
+            let max_matches = matches!((cur_max, target_max), (Some(c), Some(t)) if c == t);
             if min_first {
-                if let Some(ref min_khz) = snap.min_freq_khz {
-                    if !self.write_sysfs_if_changed(&min_path, min_khz) {
-                        if self.shutdown_wait_expired.load(Ordering::SeqCst) {
-                            return false;
+                if !min_matches {
+                    if let Some(ref min_khz) = snap.min_freq_khz {
+                        if !self.write_sysfs_if_changed(&min_path, min_khz) {
+                            if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+                                return false;
+                            }
+                            all_ok = false;
                         }
-                        all_ok = false;
                     }
                 }
-                if let Some(ref max_khz) = snap.max_freq_khz {
-                    if !self.write_sysfs_if_changed(&max_path, max_khz) {
-                        if self.shutdown_wait_expired.load(Ordering::SeqCst) {
-                            return false;
+                if !max_matches {
+                    if let Some(ref max_khz) = snap.max_freq_khz {
+                        if !self.write_sysfs_if_changed(&max_path, max_khz) {
+                            if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+                                return false;
+                            }
+                            all_ok = false;
                         }
-                        all_ok = false;
                     }
                 }
             } else {
-                if let Some(ref max_khz) = snap.max_freq_khz {
-                    if !self.write_sysfs_if_changed(&max_path, max_khz) {
-                        if self.shutdown_wait_expired.load(Ordering::SeqCst) {
-                            return false;
+                if !max_matches {
+                    if let Some(ref max_khz) = snap.max_freq_khz {
+                        if !self.write_sysfs_if_changed(&max_path, max_khz) {
+                            if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+                                return false;
+                            }
+                            all_ok = false;
                         }
-                        all_ok = false;
                     }
                 }
-                if let Some(ref min_khz) = snap.min_freq_khz {
-                    if !self.write_sysfs_if_changed(&min_path, min_khz) {
-                        if self.shutdown_wait_expired.load(Ordering::SeqCst) {
-                            return false;
+                if !min_matches {
+                    if let Some(ref min_khz) = snap.min_freq_khz {
+                        if !self.write_sysfs_if_changed(&min_path, min_khz) {
+                            if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+                                return false;
+                            }
+                            all_ok = false;
                         }
-                        all_ok = false;
                     }
                 }
             }
@@ -921,10 +937,23 @@ impl LiveUccdBackend {
         let cpu = &overlaid.cpu;
 
         let all_cpus = self.discover_all_cpu_dirs();
+        let cpu_root = self.sys_root.join("sys/devices/system/cpu");
+        let online_set: Option<HashSet<u32>> = self
+            .sysfs
+            .read(&cpu_root.join("online"))
+            .ok()
+            .map(|raw| {
+                parse_cpu_range_list(&raw)
+                    .into_iter()
+                    .collect::<HashSet<u32>>()
+            })
+            .filter(|set| !set.is_empty());
         let mut drifted = false;
         for (id, dir) in &all_cpus {
             let online = if *id == 0 {
                 true
+            } else if let Some(ref set) = online_set {
+                set.contains(id)
             } else {
                 self.sysfs
                     .read(&dir.join("online"))
@@ -935,42 +964,50 @@ impl LiveUccdBackend {
                 continue;
             }
             let cpufreq = dir.join("cpufreq");
-            let (gov_ok, _, _, _) = self.check_cpu_support_for_dir(dir, cpu);
-            if gov_ok {
+            if !cpu.governor.is_empty() {
                 if let Ok(cur_gov) = self.sysfs.read(&cpufreq.join("scaling_governor")) {
                     if cur_gov.trim() != cpu.governor {
-                        drifted = true;
-                        break;
+                        let avail_path = cpufreq.join("scaling_available_governors");
+                        let gov_supported = match self.sysfs.read(&avail_path) {
+                            Ok(raw) => raw.split_whitespace().any(|g| g == cpu.governor),
+                            Err(_) => true,
+                        };
+                        if gov_supported {
+                            drifted = true;
+                            break;
+                        }
                     }
                 }
             }
-            let hw_min = self.read_u32_sysfs(&cpufreq.join("cpuinfo_min_freq"));
-            let hw_max = self.read_u32_sysfs(&cpufreq.join("cpuinfo_max_freq"));
-            let clamp_hw = |val: u32| -> u32 {
-                let lo = hw_min.unwrap_or(val);
-                let hi = hw_max.unwrap_or(val).max(lo);
-                val.clamp(lo, hi)
-            };
-            let mut expected_min = cpu.min_freq_khz.map(clamp_hw);
-            let expected_max = cpu.max_freq_khz.map(clamp_hw);
-            if let (Some(lo), Some(hi)) = (expected_min, expected_max) {
-                if lo > hi {
-                    expected_min = Some(hi);
-                }
-            }
-            if let Some(min_khz) = expected_min {
-                if let Some(cur) = self.read_u32_sysfs(&cpufreq.join("scaling_min_freq")) {
-                    if cur != min_khz {
-                        drifted = true;
-                        break;
+            if cpu.min_freq_khz.is_some() || cpu.max_freq_khz.is_some() {
+                let hw_min = self.read_u32_sysfs(&cpufreq.join("cpuinfo_min_freq"));
+                let hw_max = self.read_u32_sysfs(&cpufreq.join("cpuinfo_max_freq"));
+                let clamp_hw = |val: u32| -> u32 {
+                    let lo = hw_min.unwrap_or(val);
+                    let hi = hw_max.unwrap_or(val).max(lo);
+                    val.clamp(lo, hi)
+                };
+                let mut expected_min = cpu.min_freq_khz.map(clamp_hw);
+                let expected_max = cpu.max_freq_khz.map(clamp_hw);
+                if let (Some(lo), Some(hi)) = (expected_min, expected_max) {
+                    if lo > hi {
+                        expected_min = Some(hi);
                     }
                 }
-            }
-            if let Some(max_khz) = expected_max {
-                if let Some(cur) = self.read_u32_sysfs(&cpufreq.join("scaling_max_freq")) {
-                    if cur != max_khz {
-                        drifted = true;
-                        break;
+                if let Some(min_khz) = expected_min {
+                    if let Some(cur) = self.read_u32_sysfs(&cpufreq.join("scaling_min_freq")) {
+                        if cur != min_khz {
+                            drifted = true;
+                            break;
+                        }
+                    }
+                }
+                if let Some(max_khz) = expected_max {
+                    if let Some(cur) = self.read_u32_sysfs(&cpufreq.join("scaling_max_freq")) {
+                        if cur != max_khz {
+                            drifted = true;
+                            break;
+                        }
                     }
                 }
             }

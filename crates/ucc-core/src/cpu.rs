@@ -50,47 +50,49 @@ impl CpuLimits {
         Self::default()
     }
 
-    /// Validates all CPU limits:
-    /// - Frequency bounds: min <= max, within [100_000, 10_000_000] kHz.
-    /// - TDP bounds: 1..=500 W, monotonic non-decreasing order (PL1 <= PL2 <= PL3).
-    /// - Online cores: 1..=4096.
-    /// - Enabled cores: non-empty, <= 4096 cores, must contain mandatory core 0, no duplicate IDs.
-    pub fn validate(&self) -> Result<(), ValidationError> {
+    /// Zero-allocation validation helper shared by `CpuLimits::validate` and `ProfileCpu::validate`.
+    pub(crate) fn validate_parts(
+        min_freq_khz: Option<u32>,
+        max_freq_khz: Option<u32>,
+        tdp_values_w: &[u32],
+        online_cores: Option<u32>,
+        enabled_cores: Option<&[u32]>,
+    ) -> Result<(), ValidationError> {
         // Frequency limits validation
-        if let (Some(min), Some(max)) = (self.min_freq_khz, self.max_freq_khz) {
+        if let (Some(min), Some(max)) = (min_freq_khz, max_freq_khz) {
             if min > max {
                 return Err(ValidationError::InvalidFrequencyRange { min, max });
             }
         }
-        if let Some(min) = self.min_freq_khz {
+        if let Some(min) = min_freq_khz {
             if !(100_000..=10_000_000).contains(&min) {
                 return Err(ValidationError::InvalidFrequency(min));
             }
         }
-        if let Some(max) = self.max_freq_khz {
+        if let Some(max) = max_freq_khz {
             if !(100_000..=10_000_000).contains(&max) {
                 return Err(ValidationError::InvalidFrequency(max));
             }
         }
 
         // TDP limits validation
-        for &tdp in &self.tdp_values_w {
+        for &tdp in tdp_values_w {
             if tdp == 0 || tdp > 500 {
                 return Err(ValidationError::InvalidTdp(tdp));
             }
         }
-        for i in 1..self.tdp_values_w.len() {
-            if self.tdp_values_w[i] < self.tdp_values_w[i - 1] {
+        for i in 1..tdp_values_w.len() {
+            if tdp_values_w[i] < tdp_values_w[i - 1] {
                 return Err(ValidationError::NonMonotonicTdp {
                     index: i,
-                    prev: self.tdp_values_w[i - 1],
-                    curr: self.tdp_values_w[i],
+                    prev: tdp_values_w[i - 1],
+                    curr: tdp_values_w[i],
                 });
             }
         }
 
         // Online cores validation
-        if let Some(online) = self.online_cores {
+        if let Some(online) = online_cores {
             if online == 0 {
                 return Err(ValidationError::InvalidCoreSelection(
                     "online_cores must be > 0".to_string(),
@@ -104,7 +106,7 @@ impl CpuLimits {
         }
 
         // Enabled cores validation (matches test_cpu_selection.cpp baseline requirements)
-        if let Some(ref cores) = self.enabled_cores {
+        if let Some(cores) = enabled_cores {
             if cores.is_empty() {
                 return Err(ValidationError::InvalidCoreSelection(
                     "enabled_cores must not be empty".to_string(),
@@ -115,7 +117,8 @@ impl CpuLimits {
                     "enabled_cores exceeds maximum supported {MAX_SUPPORTED_CORES} cores"
                 )));
             }
-            let mut seen = BTreeSet::new();
+            let mut seen_low = [0u64; 8];
+            let mut seen_high: Option<BTreeSet<u32>> = None;
             for &core in cores {
                 if core > 1_048_575 {
                     return Err(ValidationError::InvalidCoreSelection(format!(
@@ -123,14 +126,24 @@ impl CpuLimits {
                         core
                     )));
                 }
-                if !seen.insert(core) {
+                if core < 512 {
+                    let word = (core / 64) as usize;
+                    let mask = 1u64 << (core % 64);
+                    if (seen_low[word] & mask) != 0 {
+                        return Err(ValidationError::InvalidCoreSelection(format!(
+                            "duplicate core ID {}",
+                            core
+                        )));
+                    }
+                    seen_low[word] |= mask;
+                } else if !seen_high.get_or_insert_with(BTreeSet::new).insert(core) {
                     return Err(ValidationError::InvalidCoreSelection(format!(
                         "duplicate core ID {}",
                         core
                     )));
                 }
             }
-            if !seen.contains(&0) {
+            if (seen_low[0] & 1) == 0 {
                 return Err(ValidationError::InvalidCoreSelection(
                     "core 0 is mandatory and cannot be disabled".to_string(),
                 ));
@@ -138,6 +151,21 @@ impl CpuLimits {
         }
 
         Ok(())
+    }
+
+    /// Validates all CPU limits:
+    /// - Frequency bounds: min <= max, within [100_000, 10_000_000] kHz.
+    /// - TDP bounds: 1..=500 W, monotonic non-decreasing order (PL1 <= PL2 <= PL3).
+    /// - Online cores: 1..=4096.
+    /// - Enabled cores: non-empty, <= 4096 cores, must contain mandatory core 0, no duplicate IDs.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        Self::validate_parts(
+            self.min_freq_khz,
+            self.max_freq_khz,
+            &self.tdp_values_w,
+            self.online_cores,
+            self.enabled_cores.as_deref(),
+        )
     }
 }
 
@@ -329,7 +357,13 @@ impl ProfileCpu {
                 "scalingMaxFrequency cannot set both concrete frequency and sentinel".to_string(),
             ));
         }
-        self.to_limits(tdp_values).validate()?;
+        CpuLimits::validate_parts(
+            self.min_freq_khz,
+            self.max_freq_khz,
+            tdp_values,
+            self.online_cores,
+            self.enabled_cores.as_deref(),
+        )?;
         for (field, sentinel) in [
             ("scalingMinFrequency", self.min_freq_sentinel),
             ("scalingMaxFrequency", self.max_freq_sentinel),

@@ -6,8 +6,8 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use zbus::fdo::DBusProxy;
 use zbus::zvariant::Value;
@@ -102,60 +102,113 @@ const MAX_TRACKED_AUTH_SENDERS: usize = 1024;
 const PER_SENDER_READ_WAIT_TIMEOUT: Duration = Duration::from_millis(100);
 const MAX_PER_SENDER_INTERACTIVE_AUTH: usize = 2;
 const UNIX_USER_LOOKUP_TIMEOUT: Duration = Duration::from_secs(4);
+const UNIX_USER_CACHE_TTL: Duration = Duration::from_secs(15);
 const MAX_CACHED_PROXY_CONNS: usize = 32;
 
-fn proxy_cache_key(conn: &zbus::Connection) -> Option<String> {
-    let unique = conn.unique_name()?.as_str();
-    Some(format!("{}:{unique}", conn.server_guid()))
+fn same_connection(a: &zbus::Connection, b: &zbus::Connection) -> bool {
+    a.server_guid() == b.server_guid() && a.unique_name() == b.unique_name()
 }
 
-async fn invalidate_dbus_proxy(conn: &zbus::Connection) {
-    if let Some(key) = proxy_cache_key(conn) {
-        dbus_proxy_cache().lock().await.remove(&key);
+fn invalidate_dbus_proxy(conn: &zbus::Connection) {
+    if conn.unique_name().is_none() {
+        return;
+    }
+    let mut cache = dbus_proxy_cache()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    cache.retain(|proxy| !same_connection(proxy.inner().connection(), conn));
+}
+
+fn invalidate_polkit_proxy(conn: &zbus::Connection) {
+    if conn.unique_name().is_none() {
+        return;
+    }
+    let mut cache = polkit_proxy_cache()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    cache.retain(|proxy| !same_connection(proxy.inner().connection(), conn));
+}
+
+fn dbus_proxy_cache() -> &'static RwLock<Vec<DBusProxy<'static>>> {
+    static CACHE: OnceLock<RwLock<Vec<DBusProxy<'static>>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(Vec::new()))
+}
+
+fn polkit_proxy_cache() -> &'static RwLock<Vec<PolicyKitAuthorityProxy<'static>>> {
+    static CACHE: OnceLock<RwLock<Vec<PolicyKitAuthorityProxy<'static>>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(Vec::new()))
+}
+
+type UnixUserCacheMap = HashMap<(String, String), (u32, Instant)>;
+
+fn unix_user_cache() -> &'static RwLock<UnixUserCacheMap> {
+    static CACHE: OnceLock<RwLock<UnixUserCacheMap>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn cached_unix_user(server_guid: &str, sender: &str) -> Option<u32> {
+    if !sender.starts_with(':') {
+        return None;
+    }
+    let key = (server_guid.to_string(), sender.to_string());
+    let now = Instant::now();
+    let cache = unix_user_cache().read().unwrap_or_else(|e| e.into_inner());
+    let (uid, cached_at) = cache.get(&key)?;
+    if now.saturating_duration_since(*cached_at) < UNIX_USER_CACHE_TTL {
+        Some(*uid)
+    } else {
+        None
     }
 }
 
-async fn invalidate_polkit_proxy(conn: &zbus::Connection) {
-    if let Some(key) = proxy_cache_key(conn) {
-        polkit_proxy_cache().lock().await.remove(&key);
+fn store_cached_unix_user(server_guid: &str, sender: &str, uid: u32) {
+    if !sender.starts_with(':') {
+        return;
     }
+    let now = Instant::now();
+    let key = (server_guid.to_string(), sender.to_string());
+    let mut cache = unix_user_cache().write().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= MAX_TRACKED_AUTH_SENDERS && !cache.contains_key(&key) {
+        cache.retain(|_, (_, ts)| now.saturating_duration_since(*ts) < UNIX_USER_CACHE_TTL);
+        if cache.len() >= MAX_TRACKED_AUTH_SENDERS {
+            cache.clear();
+        }
+    }
+    cache.insert(key, (uid, now));
 }
 
-fn dbus_proxy_cache() -> &'static tokio::sync::Mutex<HashMap<String, DBusProxy<'static>>> {
-    static CACHE: OnceLock<tokio::sync::Mutex<HashMap<String, DBusProxy<'static>>>> =
-        OnceLock::new();
-    CACHE.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
-}
-
-fn polkit_proxy_cache(
-) -> &'static tokio::sync::Mutex<HashMap<String, PolicyKitAuthorityProxy<'static>>> {
-    static CACHE: OnceLock<tokio::sync::Mutex<HashMap<String, PolicyKitAuthorityProxy<'static>>>> =
-        OnceLock::new();
-    CACHE.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
-}
-
-async fn get_or_create_dbus_proxy(conn: &zbus::Connection) -> zbus::Result<DBusProxy<'static>> {
-    let key = proxy_cache_key(conn);
-    if let Some(ref k) = key {
-        let cache = dbus_proxy_cache().lock().await;
-        if let Some(proxy) = cache.get(k) {
-            if proxy.inner().connection().server_guid() == conn.server_guid()
-                && proxy.inner().connection().unique_name() == conn.unique_name()
-            {
-                return Ok(proxy.clone());
-            }
+pub(crate) async fn get_or_create_dbus_proxy(
+    conn: &zbus::Connection,
+) -> zbus::Result<DBusProxy<'static>> {
+    let cacheable = conn.unique_name().is_some();
+    if cacheable {
+        let cache = dbus_proxy_cache().read().unwrap_or_else(|e| e.into_inner());
+        if let Some(proxy) = cache
+            .iter()
+            .find(|proxy| same_connection(proxy.inner().connection(), conn))
+        {
+            return Ok(proxy.clone());
         }
     }
     let proxy = DBusProxy::builder(conn)
         .cache_properties(zbus::proxy::CacheProperties::No)
         .build()
         .await?;
-    if let Some(k) = key {
-        let mut cache = dbus_proxy_cache().lock().await;
-        if cache.len() >= MAX_CACHED_PROXY_CONNS && !cache.contains_key(&k) {
-            cache.clear();
+    if cacheable {
+        let mut cache = dbus_proxy_cache()
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = cache
+            .iter_mut()
+            .find(|existing| same_connection(existing.inner().connection(), conn))
+        {
+            *slot = proxy.clone();
+        } else {
+            if cache.len() >= MAX_CACHED_PROXY_CONNS {
+                cache.clear();
+            }
+            cache.push(proxy.clone());
         }
-        cache.insert(k, proxy.clone());
     }
     Ok(proxy)
 }
@@ -163,27 +216,37 @@ async fn get_or_create_dbus_proxy(conn: &zbus::Connection) -> zbus::Result<DBusP
 async fn get_or_create_polkit_proxy(
     conn: &zbus::Connection,
 ) -> zbus::Result<PolicyKitAuthorityProxy<'static>> {
-    let key = proxy_cache_key(conn);
-    if let Some(ref k) = key {
-        let cache = polkit_proxy_cache().lock().await;
-        if let Some(proxy) = cache.get(k) {
-            if proxy.inner().connection().server_guid() == conn.server_guid()
-                && proxy.inner().connection().unique_name() == conn.unique_name()
-            {
-                return Ok(proxy.clone());
-            }
+    let cacheable = conn.unique_name().is_some();
+    if cacheable {
+        let cache = polkit_proxy_cache()
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(proxy) = cache
+            .iter()
+            .find(|proxy| same_connection(proxy.inner().connection(), conn))
+        {
+            return Ok(proxy.clone());
         }
     }
     let proxy = PolicyKitAuthorityProxy::builder(conn)
         .cache_properties(zbus::proxy::CacheProperties::No)
         .build()
         .await?;
-    if let Some(k) = key {
-        let mut cache = polkit_proxy_cache().lock().await;
-        if cache.len() >= MAX_CACHED_PROXY_CONNS && !cache.contains_key(&k) {
-            cache.clear();
+    if cacheable {
+        let mut cache = polkit_proxy_cache()
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = cache
+            .iter_mut()
+            .find(|existing| same_connection(existing.inner().connection(), conn))
+        {
+            *slot = proxy.clone();
+        } else {
+            if cache.len() >= MAX_CACHED_PROXY_CONNS {
+                cache.clear();
+            }
+            cache.push(proxy.clone());
         }
-        cache.insert(k, proxy.clone());
     }
     Ok(proxy)
 }
@@ -352,14 +415,17 @@ impl SenderAuthGuard {
             }
         };
 
-        let permit = match tokio::time::timeout(
-            PER_SENDER_READ_WAIT_TIMEOUT,
-            Arc::clone(&queue_slot.sem).acquire_owned(),
-        )
-        .await
-        {
-            Ok(Ok(permit)) => permit,
-            _ => return None,
+        let permit = match Arc::clone(&queue_slot.sem).try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => match tokio::time::timeout(
+                PER_SENDER_READ_WAIT_TIMEOUT,
+                Arc::clone(&queue_slot.sem).acquire_owned(),
+            )
+            .await
+            {
+                Ok(Ok(permit)) => permit,
+                _ => return None,
+            },
         };
         // Mark ownership transferred so SenderQueueSlot drops cleanly (freeing String + Arc)
         // while SenderAuthGuard::drop decrements `read_queued` alongside `_read_permit` (`TA-17`).
@@ -454,14 +520,17 @@ impl UidReadAuthGuard {
             }
         };
 
-        let permit = match tokio::time::timeout(
-            PER_SENDER_READ_WAIT_TIMEOUT,
-            Arc::clone(&queue_slot.sem).acquire_owned(),
-        )
-        .await
-        {
-            Ok(Ok(permit)) => permit,
-            _ => return None,
+        let permit = match Arc::clone(&queue_slot.sem).try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => match tokio::time::timeout(
+                PER_SENDER_READ_WAIT_TIMEOUT,
+                Arc::clone(&queue_slot.sem).acquire_owned(),
+            )
+            .await
+            {
+                Ok(Ok(permit)) => permit,
+                _ => return None,
+            },
         };
         queue_slot.transferred = true;
         drop(queue_slot);
@@ -545,34 +614,41 @@ impl PolkitAuthorizer {
             }
         };
 
-        let dbus_proxy = match get_or_create_dbus_proxy(conn).await {
-            Ok(p) => p,
-            Err(e) => {
-                tracing::warn!("Failed to connect to D-Bus daemon for auth: {e}");
-                return false;
-            }
-        };
+        let server_guid = conn.server_guid().to_string();
+        let uid = if let Some(cached_uid) = cached_unix_user(&server_guid, sender) {
+            cached_uid
+        } else {
+            let dbus_proxy = match get_or_create_dbus_proxy(conn).await {
+                Ok(p) => p,
+                Err(e) => {
+                    tracing::warn!("Failed to connect to D-Bus daemon for auth: {e}");
+                    return false;
+                }
+            };
 
-        let uid = match tokio::time::timeout(
-            UNIX_USER_LOOKUP_TIMEOUT,
-            dbus_proxy.get_connection_unix_user(bus_name),
-        )
-        .await
-        {
-            Ok(Ok(u)) => u,
-            Ok(Err(e)) => {
-                invalidate_dbus_proxy(conn).await;
-                tracing::warn!("Failed to query Unix UID for sender '{sender}': {e}");
-                return false;
-            }
-            Err(_) => {
-                invalidate_dbus_proxy(conn).await;
-                tracing::warn!(
-                    "Timed out querying Unix UID for sender '{sender}' after {:?}",
-                    UNIX_USER_LOOKUP_TIMEOUT
-                );
-                return false;
-            }
+            let uid = match tokio::time::timeout(
+                UNIX_USER_LOOKUP_TIMEOUT,
+                dbus_proxy.get_connection_unix_user(bus_name),
+            )
+            .await
+            {
+                Ok(Ok(u)) => u,
+                Ok(Err(e)) => {
+                    invalidate_dbus_proxy(conn);
+                    tracing::warn!("Failed to query Unix UID for sender '{sender}': {e}");
+                    return false;
+                }
+                Err(_) => {
+                    invalidate_dbus_proxy(conn);
+                    tracing::warn!(
+                        "Timed out querying Unix UID for sender '{sender}' after {:?}",
+                        UNIX_USER_LOOKUP_TIMEOUT
+                    );
+                    return false;
+                }
+            };
+            store_cached_unix_user(&server_guid, sender, uid);
+            uid
         };
 
         // Root is always authorized
@@ -584,7 +660,7 @@ impl PolkitAuthorizer {
         // D-Bus connections cannot multiply interactive Polkit prompts (`M-SEC-03`), while keeping
         // non-interactive `Read` quotas scoped per D-Bus connection (plus a per-UID ceiling so one
         // UID opening many connections cannot exhaust all global Read permits) (`t_sec_ipc03`).
-        let uid_key = format!("{}:uid:{uid}", conn.server_guid());
+        let uid_key = format!("{server_guid}:uid:{uid}");
         let _uid_read_guard = if action == AuthAction::Read {
             let Some(guard) = UidReadAuthGuard::acquire(&uid_key).await else {
                 tracing::warn!(
@@ -599,7 +675,7 @@ impl PolkitAuthorizer {
             None
         };
         let quota_key = match action {
-            AuthAction::Read => format!("{}:read:{sender}", conn.server_guid()),
+            AuthAction::Read => format!("{server_guid}:read:{sender}"),
             AuthAction::Control | AuthAction::ManageHardware => uid_key.clone(),
         };
         let Some(_sender_guard) = SenderAuthGuard::acquire(&quota_key, action).await else {
@@ -653,8 +729,9 @@ impl PolkitAuthorizer {
                     _ => return false,
                 }
             }
-            AuthAction::Read => {
-                match tokio::time::timeout(
+            AuthAction::Read => match Arc::clone(read_polkit_semaphore()).try_acquire_owned() {
+                Ok(permit) => permit,
+                Err(_) => match tokio::time::timeout(
                     Duration::from_secs(2),
                     Arc::clone(read_polkit_semaphore()).acquire_owned(),
                 )
@@ -662,8 +739,8 @@ impl PolkitAuthorizer {
                 {
                     Ok(Ok(permit)) => permit,
                     _ => return false,
-                }
-            }
+                },
+            },
         };
 
         // Check primary action
@@ -690,7 +767,7 @@ impl PolkitAuthorizer {
                 );
             }
             Ok(Err(e)) => {
-                invalidate_polkit_proxy(conn).await;
+                invalidate_polkit_proxy(conn);
                 tracing::warn!(
                     "Polkit primary check error for '{}': {e}",
                     action.action_id()
@@ -698,7 +775,7 @@ impl PolkitAuthorizer {
                 return false;
             }
             Err(_) => {
-                invalidate_polkit_proxy(conn).await;
+                invalidate_polkit_proxy(conn);
                 tracing::warn!(
                     "Polkit primary check timed out for '{}'",
                     action.action_id()
@@ -728,7 +805,7 @@ impl PolkitAuthorizer {
         {
             Ok(Ok((is_authorized, _, _))) => is_authorized,
             Ok(Err(e)) => {
-                invalidate_polkit_proxy(conn).await;
+                invalidate_polkit_proxy(conn);
                 tracing::warn!(
                     "Polkit fallback check error for '{}': {e}",
                     action.legacy_action_id()
@@ -736,7 +813,7 @@ impl PolkitAuthorizer {
                 false
             }
             Err(_) => {
-                invalidate_polkit_proxy(conn).await;
+                invalidate_polkit_proxy(conn);
                 tracing::warn!(
                     "Polkit fallback check timed out for '{}'",
                     action.legacy_action_id()

@@ -150,19 +150,30 @@ impl TemporaryFanCurves {
     }
 
     pub fn apply_to_profile(&self, base: &FanProfile, fan_index: usize) -> FanProfile {
-        let mut merged = base.clone();
-        if fan_index == 0 && !self.cpu.is_empty() {
-            merged.table_cpu = self.cpu.clone();
-        } else if fan_index > 0 && !self.gpu.is_empty() {
-            merged.table_gpu = self.gpu.clone();
+        FanProfile {
+            id: base.id.clone(),
+            name: base.name.clone(),
+            table_cpu: if fan_index == 0 && !self.cpu.is_empty() {
+                self.cpu.clone()
+            } else {
+                base.table_cpu.clone()
+            },
+            table_gpu: if fan_index > 0 && !self.gpu.is_empty() {
+                self.gpu.clone()
+            } else {
+                base.table_gpu.clone()
+            },
+            table_pump: if !self.pump.is_empty() {
+                self.pump.clone()
+            } else {
+                base.table_pump.clone()
+            },
+            table_water_cooler_fan: if !self.water_cooler_fan.is_empty() {
+                self.water_cooler_fan.clone()
+            } else {
+                base.table_water_cooler_fan.clone()
+            },
         }
-        if !self.water_cooler_fan.is_empty() {
-            merged.table_water_cooler_fan = self.water_cooler_fan.clone();
-        }
-        if !self.pump.is_empty() {
-            merged.table_pump = self.pump.clone();
-        }
-        merged
     }
 }
 

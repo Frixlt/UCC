@@ -104,12 +104,13 @@ mod unix_io {
     use nix::errno::Errno;
     use nix::fcntl::{openat, renameat, AtFlags, OFlag};
     use nix::sys::stat::{fchmod, fstatat, Mode, SFlag};
-    use nix::unistd::{close, faccessat, fsync, read, unlinkat, AccessFlags, UnlinkatFlags};
+    use nix::unistd::{
+        close, faccessat, fsync, linkat, read, unlinkat, AccessFlags, UnlinkatFlags,
+    };
     use std::ffi::{OsStr, OsString};
     use std::fs;
     use std::io::Write;
     use std::os::fd::{AsRawFd, RawFd};
-    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 
     /// RAII wrapper for a raw file descriptor closed on drop.
@@ -284,8 +285,19 @@ mod unix_io {
             )));
         }
 
-        let mut buf = Vec::new();
-        let mut chunk = [0_u8; 8192];
+        if st.st_size > MAX_CONFIG_FILE_BYTES as i64 {
+            return Err(ConfigError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "Configuration file {} exceeds maximum allowed size of {} bytes",
+                    display_path.display(),
+                    MAX_CONFIG_FILE_BYTES
+                ),
+            )));
+        }
+
+        let mut buf = Vec::with_capacity((st.st_size.max(0) as usize).min(MAX_CONFIG_FILE_BYTES));
+        let mut chunk = [0_u8; 32 * 1024];
         loop {
             match read(raw_fd.0, &mut chunk) {
                 Ok(0) => break,
@@ -310,16 +322,15 @@ mod unix_io {
     }
 
     /// Creates a uniquely-named temporary file in `dir_fd` via `openat`, writes `content`,
-    /// applies FD-based permissions (`fchmod`), syncs it, and atomically renames it over `dest_name`
-    /// via `renameat`.
-    pub(crate) fn write_temp_and_rename_in_dir(
+    /// applies FD-based permissions (`fchmod`) once, syncs it directly via `fsync`, and returns
+    /// an RAII guard for subsequent `renameat` (and optional `linkat`).
+    pub(crate) fn write_temp_in_dir(
         dir_fd: RawFd,
         temp_name: OsString,
-        dest_name: &OsStr,
         content: &[u8],
         mode: u32,
         context_dir: &Path,
-    ) -> Result<(), ConfigError> {
+    ) -> Result<TempFileGuard, ConfigError> {
         if content.len() > MAX_CONFIG_FILE_BYTES {
             return Err(ConfigError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -348,24 +359,50 @@ mod unix_io {
             )
         })?;
         let raw_fd = RawFdGuard(raw_fd);
-        let mut guard = TempFileGuard::new(dir_fd, temp_name);
+        let guard = TempFileGuard::new(dir_fd, temp_name);
 
         // Open a File handle referencing the exact opened inode via /proc/self/fd
-        // so we can use std::io::Write + flush + sync_all without any unsafe code.
+        // (required under `#![forbid(unsafe_code)]` since nix 0.29 `openat` returns
+        // `RawFd` while `nix::unistd::write` requires `AsFd`), then apply a single
+        // FD-based `fchmod` and `fsync` directly on `raw_fd.0`.
         {
             let mut temp_file = fs::OpenOptions::new()
                 .write(true)
                 .open(format!("/proc/self/fd/{}", raw_fd.0))?;
             temp_file.write_all(content)?;
-            temp_file.flush()?;
-            // Apply final clamped FD-based permissions (fchmod) before sync and rename.
-            temp_file.set_permissions(fs::Permissions::from_mode(mode))?;
             fchmod(raw_fd.0, Mode::from_bits_truncate(mode))
                 .map_err(|e| ConfigError::Io(std::io::Error::from(e)))?;
-            temp_file.sync_all()?;
+            fsync(raw_fd.0).map_err(|e| ConfigError::Io(std::io::Error::from(e)))?;
         }
         drop(raw_fd);
 
+        Ok(guard)
+    }
+
+    /// Creates a directory-anchored hard link to an existing temp file without following symlinks.
+    pub(crate) fn link_temp_in_dir(
+        dir_fd: RawFd,
+        src_name: &OsStr,
+        dst_name: OsString,
+    ) -> Result<TempFileGuard, Errno> {
+        linkat(
+            Some(dir_fd),
+            src_name,
+            Some(dir_fd),
+            dst_name.as_os_str(),
+            AtFlags::empty(),
+        )?;
+        Ok(TempFileGuard::new(dir_fd, dst_name))
+    }
+
+    /// Atomically renames a guarded temporary file over `dest_name` inside `dir_fd`
+    /// and disarms the cleanup guard on success.
+    pub(crate) fn rename_temp_in_dir(
+        dir_fd: RawFd,
+        guard: &mut TempFileGuard,
+        dest_name: &OsStr,
+        context_dir: &Path,
+    ) -> Result<(), ConfigError> {
         renameat(Some(dir_fd), guard.name(), Some(dir_fd), dest_name).map_err(|err| {
             map_errno(
                 err,
@@ -374,6 +411,21 @@ mod unix_io {
         })?;
         guard.disarm();
         Ok(())
+    }
+
+    /// Creates a uniquely-named temporary file in `dir_fd` via `openat`, writes `content`,
+    /// applies FD-based permissions (`fchmod`), syncs it, and atomically renames it over `dest_name`
+    /// via `renameat`.
+    pub(crate) fn write_temp_and_rename_in_dir(
+        dir_fd: RawFd,
+        temp_name: OsString,
+        dest_name: &OsStr,
+        content: &[u8],
+        mode: u32,
+        context_dir: &Path,
+    ) -> Result<(), ConfigError> {
+        let mut guard = write_temp_in_dir(dir_fd, temp_name, content, mode, context_dir)?;
+        rename_temp_in_dir(dir_fd, &mut guard, dest_name, context_dir)
     }
 
     pub(crate) fn sync_dir_logged(dir: &Dir, parent: &Path) {
@@ -559,13 +611,62 @@ pub fn write_atomic(target_path: impl AsRef<Path>, content: &[u8]) -> Result<(),
                 };
 
                 if target_is_valid {
-                    rotate_backup(&bak_name)?;
-                    if let Err(err) = rotate_backup(&backup_name) {
-                        tracing::warn!(
-                            path = %append_suffix(target_path, ".backup").display(),
-                            error = %err,
-                            "Failed to rotate legacy .backup copy"
-                        );
+                    let (b_pid, b_seq, b_nanos) = next_temp_id();
+                    let mut bak_tmp = OsString::from(".");
+                    bak_tmp.push(&bak_name);
+                    bak_tmp.push(format!(".bak.tmp.{b_pid}.{b_seq}.{b_nanos}"));
+
+                    let mut bak_guard = unix_io::write_temp_in_dir(
+                        dir_fd,
+                        bak_tmp,
+                        &target_bytes,
+                        target_mode,
+                        parent,
+                    )?;
+
+                    let (b2_pid, b2_seq, b2_nanos) = next_temp_id();
+                    let mut backup_tmp = OsString::from(".");
+                    backup_tmp.push(&backup_name);
+                    backup_tmp.push(format!(".bak.tmp.{b2_pid}.{b2_seq}.{b2_nanos}"));
+
+                    match unix_io::link_temp_in_dir(dir_fd, bak_guard.name(), backup_tmp) {
+                        Ok(mut backup_guard) => {
+                            unix_io::rename_temp_in_dir(dir_fd, &mut bak_guard, &bak_name, parent)?;
+                            if let Err(err) = unix_io::rename_temp_in_dir(
+                                dir_fd,
+                                &mut backup_guard,
+                                &backup_name,
+                                parent,
+                            ) {
+                                tracing::warn!(
+                                    path = %append_suffix(target_path, ".backup").display(),
+                                    error = %err,
+                                    "Failed to rotate legacy .backup copy"
+                                );
+                            }
+                        }
+                        Err(
+                            nix::errno::Errno::EXDEV
+                            | nix::errno::Errno::EPERM
+                            | nix::errno::Errno::EOPNOTSUPP,
+                        ) => {
+                            unix_io::rename_temp_in_dir(dir_fd, &mut bak_guard, &bak_name, parent)?;
+                            if let Err(err) = rotate_backup(&backup_name) {
+                                tracing::warn!(
+                                    path = %append_suffix(target_path, ".backup").display(),
+                                    error = %err,
+                                    "Failed to rotate legacy .backup copy"
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            unix_io::rename_temp_in_dir(dir_fd, &mut bak_guard, &bak_name, parent)?;
+                            tracing::warn!(
+                                path = %append_suffix(target_path, ".backup").display(),
+                                error = %std::io::Error::from(err),
+                                "Failed to rotate legacy .backup copy"
+                            );
+                        }
                     }
                 } else {
                     // Target is corrupted or domain-invalid: do NOT overwrite valid existing backups!

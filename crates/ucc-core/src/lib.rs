@@ -34,7 +34,8 @@ pub use fan::{
 };
 pub use led::{KeyboardBacklightState, LedSettings};
 pub use power::{
-    AppPowerRequest, ManualPowerMode, PolicyDecision, PowerMode, PowerPolicy, ProfileState,
+    AppPowerRequest, ManualPowerMode, PolicyDecision, PolicyStateDecision, PowerMode, PowerPolicy,
+    ProfileState,
 };
 pub use profile::{
     ProfileDisplay, ProfileFanControl, ProfileKeyboard, ProfileLidLighting, ProfileWebcam,

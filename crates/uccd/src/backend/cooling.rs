@@ -24,6 +24,7 @@ pub(super) const MAX_CUSTOM_FAN_PROFILES: usize = 64;
 const WC_CONNECT_DEBOUNCE: Duration = Duration::from_secs(3);
 const WC_DISCONNECT_DEBOUNCE: Duration = Duration::from_secs(10);
 const BLE_DISCOVER_TIMEOUT: Duration = Duration::from_secs(5);
+const BLE_CONN_CHECK_INTERVAL: Duration = Duration::from_secs(3);
 
 fn round_point_array_coords(points: &mut [Value]) -> bool {
     for pt in points.iter_mut() {
@@ -50,11 +51,7 @@ fn round_point_array_coords(points: &mut [Value]) -> bool {
     true
 }
 
-pub(super) fn normalize_and_parse_custom_fan_profile(
-    id: &str,
-    outer_name: &str,
-    raw: &Value,
-) -> Option<(FanProfile, Value)> {
+fn parse_custom_fan_profile_only(id: &str, outer_name: &str, raw: &Value) -> Option<FanProfile> {
     const ALLOWED_KEYS: &[&str] = &[
         "id",
         "name",
@@ -119,6 +116,15 @@ pub(super) fn normalize_and_parse_custom_fan_profile(
     }
     fp.id = id.to_string();
     fp.name = resolved_name;
+    Some(fp)
+}
+
+pub(super) fn normalize_and_parse_custom_fan_profile(
+    id: &str,
+    outer_name: &str,
+    raw: &Value,
+) -> Option<(FanProfile, Value)> {
+    let fp = parse_custom_fan_profile_only(id, outer_name, raw)?;
     let canonical_val = serde_json::to_value(&fp).ok()?;
     Some((fp, canonical_val))
 }
@@ -596,10 +602,10 @@ impl LiveUccdBackend {
         builtin_fan_profiles_cached().iter().any(|fp| {
             fp.id.eq_ignore_ascii_case(trimmed)
                 || fp.name.eq_ignore_ascii_case(trimmed)
-                || fp.id.strip_prefix("fan-").is_some_and(|short| {
-                    short.eq_ignore_ascii_case(trimmed)
-                        || format!("{short} [built-in]").eq_ignore_ascii_case(trimmed)
-                })
+                || fp
+                    .id
+                    .strip_prefix("fan-")
+                    .is_some_and(|short| short.eq_ignore_ascii_case(trimmed))
         })
     }
 
@@ -622,8 +628,7 @@ impl LiveUccdBackend {
                         }
                     }
                 }
-                if let Some((fp, _)) =
-                    normalize_and_parse_custom_fan_profile(&entry.id, &entry.name, &entry.json)
+                if let Some(fp) = parse_custom_fan_profile_only(&entry.id, &entry.name, &entry.json)
                 {
                     self.lock_mutex(&self.custom_fan_profile_cache).insert(
                         entry.id.clone(),
@@ -1639,6 +1644,7 @@ pub async fn run_water_cooler_ble_loop(
     let mut active_session: Option<BluezGattSession> = None;
     let mut connect_since: Option<Instant> = None;
     let mut disconnect_since: Option<Instant> = None;
+    let mut last_conn_check: Option<Instant> = None;
     let mut backoff_idx: usize = 0;
     let mut last_wc_enabled = backend.water_cooler_enabled.load(Ordering::SeqCst);
     let mut sig_rx = backend.subscribe_signals();
@@ -1656,10 +1662,14 @@ pub async fn run_water_cooler_ble_loop(
             };
             connect_since = None;
             disconnect_since = None;
+            last_conn_check = None;
             backoff_idx = 0;
-            backend
-                .lock_mutex(&backend.cooler_controller)
-                .on_disconnected();
+            {
+                let mut cooler = backend.lock_mutex(&backend.cooler_controller);
+                if had_session || cooler.state() != CoolerState::Disconnected {
+                    cooler.on_disconnected();
+                }
+            }
             let was_connected = backend.water_cooler_connected.swap(false, Ordering::SeqCst);
             if was_connected || had_session {
                 sync_wc_pwup_blocking(&backend, false).await;
@@ -1683,15 +1693,22 @@ pub async fn run_water_cooler_ble_loop(
         }
         let mut had_activity = false;
         if !wc_enabled {
-            if let Some(sess) = active_session.take() {
+            let had_session = if let Some(sess) = active_session.take() {
                 let _ = tokio::time::timeout(Duration::from_secs(3), sess.disconnect()).await;
                 had_activity = true;
-            }
+                true
+            } else {
+                false
+            };
             connect_since = None;
             disconnect_since = None;
-            backend
-                .lock_mutex(&backend.cooler_controller)
-                .on_disconnected();
+            last_conn_check = None;
+            {
+                let mut cooler = backend.lock_mutex(&backend.cooler_controller);
+                if had_session || cooler.state() != CoolerState::Disconnected {
+                    cooler.on_disconnected();
+                }
+            }
             if backend.water_cooler_connected.swap(false, Ordering::SeqCst) {
                 sync_wc_pwup_blocking(&backend, false).await;
                 backend.emit_signal(DbusSignalEvent::WaterCoolerStatusChanged {
@@ -1763,6 +1780,7 @@ pub async fn run_water_cooler_ble_loop(
                                 active_session = Some(sess);
                                 disconnect_since = None;
                                 connect_since.get_or_insert_with(Instant::now);
+                                last_conn_check = None;
                                 had_activity = true;
                                 {
                                     let mut cooler = backend.lock_mutex(&backend.cooler_controller);
@@ -1796,10 +1814,21 @@ pub async fn run_water_cooler_ble_loop(
             had_activity = true;
             let controller_connected =
                 backend.lock_mutex(&backend.cooler_controller).state() == CoolerState::Connected;
+            let confirmed_connected = backend.water_cooler_connected.load(Ordering::SeqCst);
+            let need_conn_check = !confirmed_connected
+                || last_conn_check.is_none_or(|t| t.elapsed() >= BLE_CONN_CHECK_INTERVAL);
             let session_connected = if controller_connected {
-                match active_session.as_ref() {
-                    Some(sess) => sess.is_connected().await,
-                    None => false,
+                if need_conn_check {
+                    let connected = match active_session.as_ref() {
+                        Some(sess) => sess.is_connected().await,
+                        None => false,
+                    };
+                    if connected {
+                        last_conn_check = Some(Instant::now());
+                    }
+                    connected
+                } else {
+                    true
                 }
             } else {
                 false
@@ -1817,6 +1846,7 @@ pub async fn run_water_cooler_ble_loop(
                     let _ = tokio::time::timeout(Duration::from_secs(3), sess.disconnect()).await;
                 }
                 connect_since = None;
+                last_conn_check = None;
                 disconnect_since.get_or_insert_with(Instant::now);
                 backend
                     .lock_mutex(&backend.cooler_controller)
@@ -1848,6 +1878,7 @@ pub async fn run_water_cooler_ble_loop(
                             failed = true;
                             break;
                         }
+                        last_conn_check = Some(Instant::now());
                     }
                 }
                 if failed {
@@ -1856,6 +1887,7 @@ pub async fn run_water_cooler_ble_loop(
                             tokio::time::timeout(Duration::from_secs(3), sess.disconnect()).await;
                     }
                     connect_since = None;
+                    last_conn_check = None;
                     disconnect_since.get_or_insert_with(Instant::now);
                     backend
                         .lock_mutex(&backend.cooler_controller)

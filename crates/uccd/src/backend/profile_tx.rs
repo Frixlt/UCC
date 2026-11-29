@@ -63,14 +63,45 @@ pub(super) struct TxUndo {
 }
 
 pub(super) fn is_builtin_profile_id(id: &str) -> bool {
-    [
-        default_quiet_profile().id,
-        default_office_profile().id,
-        default_high_performance_profile().id,
-        default_max_energy_save_profile().id,
-    ]
-    .iter()
-    .any(|builtin| builtin == id)
+    static BUILTIN_IDS: std::sync::OnceLock<[String; 4]> = std::sync::OnceLock::new();
+    let ids = BUILTIN_IDS.get_or_init(|| {
+        [
+            default_quiet_profile().id,
+            default_office_profile().id,
+            default_high_performance_profile().id,
+            default_max_energy_save_profile().id,
+        ]
+    });
+    ids.iter().any(|builtin| builtin == id)
+}
+
+fn policy_json_matches_meta(
+    prev_json: &str,
+    real_power_source: &str,
+    revision: u64,
+    wc_connected: bool,
+) -> bool {
+    let wc_suffix = if wc_connected {
+        ",\"water_cooler_connected\":true}"
+    } else {
+        ",\"water_cooler_connected\":false}"
+    };
+    let Some(before_wc) = prev_json.strip_suffix(wc_suffix) else {
+        return false;
+    };
+    let Some((prefix, rev_str)) = before_wc.rsplit_once(",\"revision\":") else {
+        return false;
+    };
+    if rev_str.parse::<u64>().ok() != Some(revision) {
+        return false;
+    }
+    let Some(before_apps) = prefix.split(",\"registered_apps\":").next() else {
+        return false;
+    };
+    before_apps
+        .rsplit_once(",\"real_power_source\":\"")
+        .and_then(|(_, rest)| rest.strip_suffix('"'))
+        == Some(real_power_source)
 }
 
 pub(super) fn is_builtin_profile_name(name: &str) -> bool {
@@ -2207,18 +2238,16 @@ impl LiveUccdBackend {
         self.lock_mutex(&self.lid_controller)
             .update_power_source(std::time::Instant::now(), ac_online);
 
-        let decision = self.current_decision();
-        let state_str = decision.profile_state.as_str().to_string();
-        let effective_mode = decision.effective;
-        let physical_fallback_mode = effective_mode.as_str().to_string();
-        let policy_json = decision.status.to_string();
+        let policy_state_dec = self.current_decision_state_for(phys_src);
+        let state_str = policy_state_dec.profile_state.as_str().to_string();
+        let effective_mode = policy_state_dec.effective;
         let pd_rev = self.power_devices.revision();
 
         let prev_state = self.lock_mutex(&self.last_power_state).clone();
         let state_changed = prev_state.as_deref() != Some(state_str.as_str());
         let prev_effective = *self.lock_mutex(&self.last_effective_mode);
         let effective_changed = prev_effective != Some(effective_mode);
-        let wc_uses_effective_fallback = decision.profile_state == ProfileState::Wc
+        let wc_uses_effective_fallback = policy_state_dec.profile_state == ProfileState::Wc
             && !self
                 .read_rw(&self.settings)
                 .state_map
@@ -2238,8 +2267,33 @@ impl LiveUccdBackend {
                     || effective_profile_changed
                     || prev_applied_state.as_deref() != Some(state_str.as_str())
             };
-        let prev_policy = self.lock_mutex(&self.last_policy_json).clone();
-        let policy_changed = prev_policy.as_deref() != Some(policy_json.as_str());
+        let wc_connected = self.water_cooler_connected.load(Ordering::SeqCst);
+        let (prev_policy_was_some, policy_json_to_commit) = {
+            let prev_guard = self.lock_mutex(&self.last_policy_json);
+            let prev_was_some = prev_guard.is_some();
+            let needs_serialize = state_changed
+                || effective_changed
+                || !prev_guard.as_deref().is_some_and(|prev| {
+                    policy_json_matches_meta(
+                        prev,
+                        phys_src.mode_name(),
+                        policy_state_dec.revision,
+                        wc_connected,
+                    )
+                });
+            if needs_serialize {
+                let prev_clone = prev_guard.clone();
+                drop(prev_guard);
+                let next_json = self.current_decision_for(phys_src).status.to_string();
+                if prev_clone.as_deref() != Some(next_json.as_str()) {
+                    (prev_was_some, Some(next_json))
+                } else {
+                    (prev_was_some, None)
+                }
+            } else {
+                (prev_was_some, None)
+            }
+        };
         let prev_pd_rev = *self.lock_mutex(&self.last_power_device_revision);
         let pd_changed = prev_pd_rev != Some(pd_rev);
         let cpu_overlay_pending =
@@ -2300,7 +2354,7 @@ impl LiveUccdBackend {
                 if self.shutting_down.load(Ordering::SeqCst) {
                     break;
                 }
-                let dec = self.current_decision();
+                let dec = self.current_decision_state_for(self.detect_physical_power_source());
                 let apply_state = dec.profile_state.as_str().to_string();
                 let phys_fallback = dec.effective.as_str().to_string();
                 let (target_profile, expected_stored) = {
@@ -2349,10 +2403,10 @@ impl LiveUccdBackend {
                 ) {
                     ApplyOutcome::Committed => {
                         *self.lock_mutex(&self.reconcile_backoff) = None;
-                        let decision_matches =
-                            self.current_decision().profile_state.as_str() == apply_state;
+                        let dec_now =
+                            self.current_decision_state_for(self.detect_physical_power_source());
+                        let decision_matches = dec_now.profile_state.as_str() == apply_state;
                         let stored_matches = {
-                            let dec_now = self.current_decision();
                             let phys_now = dec_now.effective.as_str();
                             let s = self.read_rw(&self.settings);
                             let cur_mapped = s.get_active_profile_for_mode_with_fallback(
@@ -2432,7 +2486,6 @@ impl LiveUccdBackend {
             return applied_profile_now;
         }
 
-        let _ = physical_fallback_mode;
         if force_apply || effective_changed_for_side_effects || pd_changed || cpu_overlay_pending {
             if force_apply || effective_changed_for_side_effects || pd_changed {
                 self.power_devices.apply(effective_mode.mode_name());
@@ -2460,9 +2513,9 @@ impl LiveUccdBackend {
             }
         }
 
-        if policy_changed {
+        if let Some(policy_json) = policy_json_to_commit {
             *self.lock_mutex(&self.last_policy_json) = Some(policy_json.clone());
-            if prev_policy.is_some() {
+            if prev_policy_was_some {
                 self.emit_signal(DbusSignalEvent::PowerPolicyChanged { json: policy_json });
             }
         }

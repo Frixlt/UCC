@@ -416,13 +416,8 @@ pub fn apply_wakeup_policy(
 
     let devices_root = sys_dir.join("devices");
     let mut stack: Vec<(PathBuf, usize)> = vec![(devices_root.clone(), 0)];
-    let mut visited: HashSet<PathBuf> = HashSet::new();
 
     while let Some((dir, depth)) = stack.pop() {
-        if !visited.insert(dir.clone()) {
-            continue;
-        }
-
         let pw_path = dir.join("power/wakeup");
         if let Ok(cur_raw) = sysfs.read(&pw_path) {
             let cur = cur_raw.trim();
@@ -447,8 +442,7 @@ pub fn apply_wakeup_policy(
             continue;
         }
 
-        if let Ok(mut children) = sysfs.read_dir(&dir) {
-            children.sort();
+        if let Ok(children) = sysfs.read_dir(&dir) {
             for child in children {
                 let Some(fname) = child.file_name().and_then(|n| n.to_str()) else {
                     continue;
@@ -471,7 +465,7 @@ pub fn apply_wakeup_policy(
 
     let acpi_wakeup = proc_dir.join("acpi/wakeup");
     if let Ok(content) = sysfs.read(&acpi_wakeup) {
-        let mut toggled = HashSet::new();
+        let mut toggled: HashSet<&str> = HashSet::new();
         for (idx, line) in content.lines().enumerate() {
             if idx == 0 && line.trim_start().starts_with("Device") {
                 continue;
@@ -492,7 +486,7 @@ pub fn apply_wakeup_policy(
             {
                 continue;
             }
-            if !toggled.insert(dev.to_string()) {
+            if !toggled.insert(dev) {
                 continue;
             }
             if sysfs.write(&acpi_wakeup, &format!("{dev}\n")).is_ok() {

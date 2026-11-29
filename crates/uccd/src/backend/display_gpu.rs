@@ -13,7 +13,9 @@ use ucc_hardware::{classify_manufacturer, dgpu_to_legacy_json, igpu_to_legacy_js
 
 const BACKLIGHT_RAMP_MAX_WAIT_MS: usize = 250;
 const BACKLIGHT_RAMP_POLL_STEP: Duration = Duration::from_millis(5);
+const BACKLIGHT_RAMP_MAX_STEP: Duration = Duration::from_millis(40);
 const PRIME_SELECT_TIMEOUT: Duration = Duration::from_secs(2);
+const EMPTY_DISPLAY_MODES_JSON: &str = r#"{"activeMode":{"refreshRates":[],"xResolution":0,"yResolution":0},"displayModes":[],"displayName":""}"#;
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum ChargingTokenKind {
@@ -370,7 +372,11 @@ impl LiveUccdBackend {
             }
         };
 
-        let latest = self.read_rw(&self.latest_telemetry).clone();
+        let latest = if pci_dgpu.is_empty() || pci_igpu.is_empty() {
+            self.read_rw(&self.latest_telemetry).clone()
+        } else {
+            None
+        };
         let dgpu_model = if !pci_dgpu.is_empty() {
             pci_dgpu
         } else {
@@ -608,6 +614,22 @@ impl LiveUccdBackend {
         if is_amdgpu {
             raw = (max_val - raw).clamp(0, max_val);
         }
+        let actual_path = dev.join("actual_brightness");
+        let mut has_actual = true;
+        if prev_raw
+            .as_deref()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            == Some(raw)
+        {
+            match self.sysfs.read(&actual_path) {
+                Ok(s) => {
+                    if s.trim().parse::<i32>().ok() == Some(raw) {
+                        return true;
+                    }
+                }
+                Err(_) => return true,
+            }
+        }
         if self
             .sysfs
             .write(&brightness_path, &raw.to_string())
@@ -615,15 +637,40 @@ impl LiveUccdBackend {
         {
             return false;
         }
+        let raw_to_percent = |v: i32| -> i32 {
+            let adjusted = if is_amdgpu {
+                (max_val - v).clamp(0, max_val)
+            } else {
+                v.clamp(0, max_val)
+            };
+            ((f64::from(adjusted) / f64::from(max_val)) * 100.0)
+                .round()
+                .clamp(0.0, 100.0) as i32
+        };
         let tol = ((100.0 / f64::from(max_val)).ceil() as i32).max(1);
         let deadline = Instant::now() + Duration::from_millis(BACKLIGHT_RAMP_MAX_WAIT_MS as u64);
+        let mut step = BACKLIGHT_RAMP_POLL_STEP;
         loop {
             if self.shutting_down.load(Ordering::SeqCst)
                 || self.shutdown_wait_expired.load(Ordering::SeqCst)
             {
                 break;
             }
-            let actual = self.read_backlight_percent(&dev, max_val, is_amdgpu);
+            let read_raw = if has_actual {
+                match self.sysfs.read(&actual_path) {
+                    Ok(s) => Some(s),
+                    Err(_) => {
+                        has_actual = false;
+                        self.sysfs.read(&brightness_path).ok()
+                    }
+                }
+            } else {
+                self.sysfs.read(&brightness_path).ok()
+            };
+            let actual = match read_raw.and_then(|s| s.trim().parse::<i32>().ok()) {
+                Some(v) if v >= 0 => raw_to_percent(v),
+                _ => -1,
+            };
             if self.shutting_down.load(Ordering::SeqCst)
                 || self.shutdown_wait_expired.load(Ordering::SeqCst)
             {
@@ -640,7 +687,8 @@ impl LiveUccdBackend {
                 break;
             }
             let remaining = deadline.saturating_duration_since(now);
-            std::thread::sleep(BACKLIGHT_RAMP_POLL_STEP.min(remaining));
+            std::thread::sleep(step.min(remaining));
+            step = (step * 2).min(BACKLIGHT_RAMP_MAX_STEP);
         }
         if !self.shutting_down.load(Ordering::SeqCst)
             && !self.shutdown_wait_expired.load(Ordering::SeqCst)
@@ -718,14 +766,14 @@ impl LiveUccdBackend {
         };
         entries.sort();
         for entry in entries {
-            let is_bat = self
-                .sysfs
-                .read(&entry.join("type"))
-                .is_ok_and(|t| t.trim() == "Battery")
-                || entry
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("BAT"));
+            let is_bat = entry
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("BAT"))
+                || self
+                    .sysfs
+                    .read(&entry.join("type"))
+                    .is_ok_and(|t| t.trim() == "Battery");
             if is_bat {
                 return Some(entry);
             }
@@ -956,86 +1004,89 @@ impl LiveUccdBackend {
             .map(|c| c.as_str().to_string())
             .or(cfg_type);
 
-        if let Some(bat) = self.discover_battery_dir() {
-            let start_path = bat.join("charge_control_start_threshold");
-            let end_path = bat.join("charge_control_end_threshold");
-            let ct_path = bat.join("charge_type");
-            let has_start = self.sysfs.exists(&start_path);
-            let has_end = self.sysfs.exists(&end_path);
-            let has_ct = self.sysfs.exists(&ct_path);
+        if start.is_some() || end.is_some() || target_ct.is_some() {
+            if let Some(bat) = self.discover_battery_dir() {
+                let start_path = bat.join("charge_control_start_threshold");
+                let end_path = bat.join("charge_control_end_threshold");
+                let ct_path = bat.join("charge_type");
+                let has_start = self.sysfs.exists(&start_path);
+                let has_end = self.sysfs.exists(&end_path);
+                let has_ct = self.sysfs.exists(&ct_path);
 
-            if (explicit_end && !has_end) || (explicit_start && !has_start) {
-                return Err(());
-            }
+                if (explicit_end && !has_end) || (explicit_start && !has_start) {
+                    return Err(());
+                }
 
-            rb.bat_dir = Some(bat.clone());
-            rb.prev_start = has_start
-                .then(|| self.sysfs.read(&start_path).ok())
-                .flatten();
-            rb.prev_end = has_end.then(|| self.sysfs.read(&end_path).ok()).flatten();
-            rb.prev_type = has_ct
-                .then(|| self.active_bracket_token(&ct_path))
-                .flatten();
+                rb.bat_dir = Some(bat.clone());
+                rb.prev_start = has_start
+                    .then(|| self.sysfs.read(&start_path).ok())
+                    .flatten();
+                rb.prev_end = has_end.then(|| self.sysfs.read(&end_path).ok()).flatten();
+                rb.prev_type = has_ct
+                    .then(|| self.active_bracket_token(&ct_path))
+                    .flatten();
 
-            let prev_start_u8 = rb
-                .prev_start
-                .as_deref()
-                .and_then(|s| s.trim().parse::<u8>().ok());
-            let prev_end_u8 = rb
-                .prev_end
-                .as_deref()
-                .and_then(|s| s.trim().parse::<u8>().ok());
+                let prev_start_u8 = rb
+                    .prev_start
+                    .as_deref()
+                    .and_then(|s| s.trim().parse::<u8>().ok());
+                let prev_end_u8 = rb
+                    .prev_end
+                    .as_deref()
+                    .and_then(|s| s.trim().parse::<u8>().ok());
 
-            // Refuse to write any node whose rollback baseline cannot be read (`DEEP-08`).
-            if (start.is_some() && has_start && prev_start_u8.is_none())
-                || (end.is_some() && has_end && prev_end_u8.is_none())
-                || (start.is_some() && has_end && prev_end_u8.is_none())
-                || (target_ct.is_some() && has_ct && rb.prev_type.is_none())
-            {
-                return Err(());
-            }
+                // Refuse to write any node whose rollback baseline cannot be read (`DEEP-08`).
+                if (start.is_some() && has_start && prev_start_u8.is_none())
+                    || (end.is_some() && has_end && prev_end_u8.is_none())
+                    || (start.is_some() && has_end && prev_end_u8.is_none())
+                    || (target_ct.is_some() && has_ct && rb.prev_type.is_none())
+                {
+                    return Err(());
+                }
 
-            let write_end_first = matches!((start, prev_end_u8), (Some(s), Some(ce)) if s >= ce);
+                let write_end_first =
+                    matches!((start, prev_end_u8), (Some(s), Some(ce)) if s >= ce);
 
-            let write_end_step = |rb: &mut ChargingRollback| -> Result<(), ()> {
-                if let Some(e) = end {
-                    if has_end {
-                        rb.wrote_end = true;
-                        if !self.write_charging_u8_checked(&end_path, e, false) {
-                            let _ = self.restore_charging_rollback(rb, start_epoch);
-                            return Err(());
+                let write_end_step = |rb: &mut ChargingRollback| -> Result<(), ()> {
+                    if let Some(e) = end {
+                        if has_end && prev_end_u8 != Some(e) {
+                            rb.wrote_end = true;
+                            if !self.write_charging_u8_checked(&end_path, e, false) {
+                                let _ = self.restore_charging_rollback(rb, start_epoch);
+                                return Err(());
+                            }
                         }
                     }
-                }
-                Ok(())
-            };
-            let write_start_step = |rb: &mut ChargingRollback| -> Result<(), ()> {
-                if let Some(s) = start {
-                    if has_start && end.is_none_or(|e| s < e) {
-                        rb.wrote_start = true;
-                        if !self.write_charging_u8_checked(&start_path, s, false) {
-                            let _ = self.restore_charging_rollback(rb, start_epoch);
-                            return Err(());
+                    Ok(())
+                };
+                let write_start_step = |rb: &mut ChargingRollback| -> Result<(), ()> {
+                    if let Some(s) = start {
+                        if has_start && end.is_none_or(|e| s < e) && prev_start_u8 != Some(s) {
+                            rb.wrote_start = true;
+                            if !self.write_charging_u8_checked(&start_path, s, false) {
+                                let _ = self.restore_charging_rollback(rb, start_epoch);
+                                return Err(());
+                            }
                         }
                     }
+                    Ok(())
+                };
+
+                if write_end_first {
+                    write_end_step(&mut rb)?;
+                    write_start_step(&mut rb)?;
+                } else {
+                    write_start_step(&mut rb)?;
+                    write_end_step(&mut rb)?;
                 }
-                Ok(())
-            };
 
-            if write_end_first {
-                write_end_step(&mut rb)?;
-                write_start_step(&mut rb)?;
-            } else {
-                write_start_step(&mut rb)?;
-                write_end_step(&mut rb)?;
-            }
-
-            if let Some(ct) = target_ct {
-                if has_ct {
-                    rb.wrote_type = true;
-                    if !self.write_charging_token_checked(&ct_path, &ct, false) {
-                        let _ = self.restore_charging_rollback(&rb, start_epoch);
-                        return Err(());
+                if let Some(ct) = target_ct {
+                    if has_ct && rb.prev_type.as_deref() != Some(ct.trim()) {
+                        rb.wrote_type = true;
+                        if !self.write_charging_token_checked(&ct_path, &ct, false) {
+                            let _ = self.restore_charging_rollback(&rb, start_epoch);
+                            return Err(());
+                        }
                     }
                 }
             }
@@ -1047,43 +1098,53 @@ impl LiveUccdBackend {
             .as_deref()
             .or(cfg_prof.as_deref())
         {
+            let desc = prof_desc.trim();
             if let Some((avail_path, cur_path)) = self.charging_profile_paths() {
                 let avail = self.read_whitespace_tokens(&avail_path);
-                if avail.iter().any(|p| p == prof_desc.trim()) {
+                if avail.iter().any(|p| p == desc) {
                     rb.profile_path = Some(cur_path.clone());
                     rb.prev_profile = self.active_bracket_token(&cur_path);
                     if rb.prev_profile.is_none() {
                         let _ = self.restore_charging_rollback(&rb, start_epoch);
                         return Err(());
                     }
-                    rb.wrote_profile = true;
-                    if !self.write_charging_token_checked(&cur_path, prof_desc, false) {
-                        let _ = self.restore_charging_rollback(&rb, start_epoch);
-                        return Err(());
+                    if rb.prev_profile.as_deref() != Some(desc) {
+                        rb.wrote_profile = true;
+                        if !self.write_charging_token_checked(&cur_path, desc, false) {
+                            let _ = self.restore_charging_rollback(&rb, start_epoch);
+                            return Err(());
+                        }
                     }
                 } else if explicit_prof {
                     let _ = self.restore_charging_rollback(&rb, start_epoch);
                     return Err(());
                 }
-            } else if !self.platform.charging_profiles_available().is_empty() {
+            } else {
                 let avail = self.platform.charging_profiles_available();
-                let desc = prof_desc.trim();
-                if avail.iter().any(|p| p == desc) {
-                    rb.prev_profile = self.platform.read_charging_profile().ok();
-                    if rb.prev_profile.is_none() {
-                        let _ = self.restore_charging_rollback(&rb, start_epoch);
-                        return Err(());
-                    }
-                    if self.write_aborted_by_shutdown() {
-                        let _ = self.restore_charging_rollback(&rb, start_epoch);
-                        return Err(());
-                    }
-                    rb.wrote_profile = true;
-                    self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
-                    let ok = self.platform.set_charging_profile(desc).is_ok()
-                        && self.platform.read_charging_profile().ok().as_deref() == Some(desc);
-                    self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
-                    if !ok {
+                if !avail.is_empty() {
+                    if avail.iter().any(|p| p == desc) {
+                        rb.prev_profile = self.platform.read_charging_profile().ok();
+                        if rb.prev_profile.is_none() {
+                            let _ = self.restore_charging_rollback(&rb, start_epoch);
+                            return Err(());
+                        }
+                        if rb.prev_profile.as_deref() != Some(desc) {
+                            if self.write_aborted_by_shutdown() {
+                                let _ = self.restore_charging_rollback(&rb, start_epoch);
+                                return Err(());
+                            }
+                            rb.wrote_profile = true;
+                            self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
+                            let ok = self.platform.set_charging_profile(desc).is_ok()
+                                && self.platform.read_charging_profile().ok().as_deref()
+                                    == Some(desc);
+                            self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
+                            if !ok {
+                                let _ = self.restore_charging_rollback(&rb, start_epoch);
+                                return Err(());
+                            }
+                        }
+                    } else if explicit_prof {
                         let _ = self.restore_charging_rollback(&rb, start_epoch);
                         return Err(());
                     }
@@ -1091,9 +1152,6 @@ impl LiveUccdBackend {
                     let _ = self.restore_charging_rollback(&rb, start_epoch);
                     return Err(());
                 }
-            } else if explicit_prof {
-                let _ = self.restore_charging_rollback(&rb, start_epoch);
-                return Err(());
             }
         }
         if let Some(prio_desc) = profile
@@ -1102,19 +1160,22 @@ impl LiveUccdBackend {
             .as_deref()
             .or(cfg_prio.as_deref())
         {
+            let desc = prio_desc.trim();
             if let Some((avail_path, cur_path)) = self.charging_priority_paths() {
                 let avail = self.read_whitespace_tokens(&avail_path);
-                if avail.iter().any(|p| p == prio_desc.trim()) {
+                if avail.iter().any(|p| p == desc) {
                     rb.priority_path = Some(cur_path.clone());
                     rb.prev_priority = self.active_bracket_token(&cur_path);
                     if rb.prev_priority.is_none() {
                         let _ = self.restore_charging_rollback(&rb, start_epoch);
                         return Err(());
                     }
-                    rb.wrote_priority = true;
-                    if !self.write_charging_token_checked(&cur_path, prio_desc, false) {
-                        let _ = self.restore_charging_rollback(&rb, start_epoch);
-                        return Err(());
+                    if rb.prev_priority.as_deref() != Some(desc) {
+                        rb.wrote_priority = true;
+                        if !self.write_charging_token_checked(&cur_path, desc, false) {
+                            let _ = self.restore_charging_rollback(&rb, start_epoch);
+                            return Err(());
+                        }
                     }
                 } else if explicit_prio {
                     let _ = self.restore_charging_rollback(&rb, start_epoch);
@@ -1404,48 +1465,36 @@ impl LiveUccdBackend {
 
     pub(super) fn get_display_modes_json_impl(&self) -> String {
         let drm_dir = self.sys_root.join("sys/class/drm");
-        let empty = || {
-            json!({
-                "displayName": "",
-                "activeMode": {
-                    "xResolution": 0,
-                    "yResolution": 0,
-                    "refreshRates": [],
-                },
-                "displayModes": [],
-            })
-            .to_string()
-        };
         let Ok(mut entries) = self.sysfs.read_dir(&drm_dir) else {
-            return empty();
+            return EMPTY_DISPLAY_MODES_JSON.to_string();
         };
         entries.sort();
 
-        let mut connected: Vec<(bool, String, PathBuf)> = Vec::new();
+        let mut candidates: Vec<(bool, String, PathBuf)> = Vec::new();
         for entry in entries {
             let Some(name) = entry.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            let Some((_, conn_name)) = name.split_once('-') else {
                 continue;
             };
             if !name.starts_with("card") {
                 continue;
             }
+            let Some((_, conn_name)) = name.split_once('-') else {
+                continue;
+            };
+            let is_internal = conn_name.starts_with("eDP")
+                || conn_name.starts_with("LVDS")
+                || conn_name.starts_with("DSI");
+            candidates.push((!is_internal, conn_name.to_string(), entry));
+        }
+        candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        for (_, display_name, entry) in candidates {
             let Ok(status) = self.sysfs.read(&entry.join("status")) else {
                 continue;
             };
             if status.trim() != "connected" {
                 continue;
             }
-            let is_internal = conn_name.starts_with("eDP")
-                || conn_name.starts_with("LVDS")
-                || conn_name.starts_with("DSI");
-            connected.push((!is_internal, conn_name.to_string(), entry));
-        }
-        connected.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-
-        for (_, display_name, entry) in connected {
             let Ok(modes_raw) = self.sysfs.read(&entry.join("modes")) else {
                 continue;
             };
@@ -1507,7 +1556,7 @@ impl LiveUccdBackend {
             })
             .to_string();
         }
-        empty()
+        EMPTY_DISPLAY_MODES_JSON.to_string()
     }
 
     pub(super) fn get_is_x11_impl(&self) -> bool {
@@ -1696,6 +1745,14 @@ impl LiveUccdBackend {
 
     pub(super) fn get_prime_state_impl(&self) -> String {
         const PRIME_STATE_CACHE_TTL: Duration = Duration::from_secs(10);
+        {
+            let cache = self.lock_mutex(&self.prime_state_cache);
+            if let Some((cached_at, ref val)) = *cache {
+                if cached_at.elapsed() < PRIME_STATE_CACHE_TTL {
+                    return val.clone();
+                }
+            }
+        }
         let prime_cmd = if self.sys_root == Path::new("/") {
             [
                 PathBuf::from("/usr/bin/prime-select"),
@@ -1713,14 +1770,6 @@ impl LiveUccdBackend {
             .find(|p| p.is_file())
         };
         if let Some(cmd) = prime_cmd {
-            {
-                let cache = self.lock_mutex(&self.prime_state_cache);
-                if let Some((cached_at, ref val)) = *cache {
-                    if cached_at.elapsed() < PRIME_STATE_CACHE_TTL {
-                        return val.clone();
-                    }
-                }
-            }
             if let Ok(mut child) = std::process::Command::new(cmd)
                 .arg("query")
                 .stdout(std::process::Stdio::piped())
@@ -1757,10 +1806,20 @@ impl LiveUccdBackend {
             }
         }
         let prime_file = self.sys_root.join("etc/prime-discrete");
-        if let Ok(raw) = self.sysfs.read(&prime_file) {
-            return Self::map_prime_token(&raw).unwrap_or_else(|| "-1".to_string());
+        let (result, should_cache) = if let Ok(raw) = self.sysfs.read(&prime_file) {
+            (
+                Self::map_prime_token(&raw).unwrap_or_else(|| "-1".to_string()),
+                // Keep non-root mock sysfs `/etc/prime-discrete` uncached so tests that mutate
+                // `etc/prime-discrete` between consecutive calls observe live changes.
+                self.sys_root == Path::new("/"),
+            )
+        } else {
+            ("-1".to_string(), true)
+        };
+        if should_cache {
+            *self.lock_mutex(&self.prime_state_cache) = Some((Instant::now(), result.clone()));
         }
-        "-1".to_string()
+        result
     }
 
     pub(super) fn get_driver_health_json_impl(&self) -> String {

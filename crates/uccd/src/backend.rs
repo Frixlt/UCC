@@ -791,18 +791,6 @@ impl LiveUccdBackend {
         }
     }
 
-    /// Waits on the lightbar wake condition variable until woken, shutting down, or `timeout` elapses.
-    pub(crate) fn wait_lightbar_idle(&self, timeout: std::time::Duration) {
-        let (lock, cvar) = &*self.lightbar_wake;
-        let seq = self.lock_mutex(lock);
-        if self.is_lightbar_animating() || self.shutting_down.load(Ordering::SeqCst) {
-            return;
-        }
-        let _ = cvar
-            .wait_timeout(seq, timeout)
-            .unwrap_or_else(|e| e.into_inner());
-    }
-
     pub(super) fn is_vendor_unsupported(&self) -> bool {
         self.capabilities.device.vendor == DeviceVendor::Unsupported
     }

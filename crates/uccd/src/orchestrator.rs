@@ -781,7 +781,9 @@ impl DaemonRuntime {
                 Arc::clone(&worker_stop),
                 Arc::clone(&backend),
                 |b| {
-                    b.poll_telemetry_once();
+                    if b.get_sensor_data_collection_status() {
+                        b.poll_telemetry_once();
+                    }
                 },
             ) {
                 os_workers.push(w);
@@ -836,7 +838,18 @@ impl DaemonRuntime {
                             let animating = lb_backend.is_lightbar_animating();
                             if !animating {
                                 anim_started = None;
-                                lb_backend.wait_lightbar_idle(Duration::from_secs(5));
+                                let (lock, cvar) = &*lb_backend.lightbar_wake;
+                                let mut seq = lock.lock().unwrap_or_else(|e| e.into_inner());
+                                loop {
+                                    if *stop.0.lock().unwrap_or_else(|e| e.into_inner())
+                                        || lb_backend.is_shutting_down()
+                                        || lb_backend.is_lightbar_animating()
+                                    {
+                                        break;
+                                    }
+                                    seq = cvar.wait(seq).unwrap_or_else(|e| e.into_inner());
+                                }
+                                drop(seq);
                                 next_tick = Instant::now();
                                 continue;
                             }
@@ -916,8 +929,13 @@ impl DaemonRuntime {
                             {
                                 break;
                             }
-                            match action_rx.recv_timeout(Duration::from_millis(200)) {
+                            match action_rx.recv() {
                                 Ok((key_id, action, raw_evt)) => {
+                                    if *action_stop.0.lock().unwrap_or_else(|e| e.into_inner())
+                                        || action_backend.is_shutting_down()
+                                    {
+                                        break;
+                                    }
                                     let Some(_op_guard) = action_backend.enter_worker_hw_op()
                                     else {
                                         break;
@@ -938,8 +956,7 @@ impl DaemonRuntime {
                                         );
                                     }
                                 }
-                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                                Err(_) => break,
                             }
                         }) {
                         Ok(handle) => os_workers.push(("uccd-worker-wmi-action", handle)),

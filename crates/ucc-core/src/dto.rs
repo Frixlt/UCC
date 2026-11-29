@@ -65,39 +65,37 @@ fn convert_u32_to_i32_checked(field: &str, value: u32) -> Result<i32, Validation
 }
 
 fn convert_fan_points(points: Vec<LegacyFanPointDto>) -> Result<Vec<FanPoint>, ValidationError> {
-    points
-        .into_iter()
-        .map(|p| {
-            if !(0..=100).contains(&p.speed) {
-                return match u8::try_from(p.speed) {
-                    Ok(speed) => Err(ValidationError::InvalidFanSpeed { speed }),
-                    Err(_) => Err(ValidationError::Custom(format!(
-                        "invalid fan point speed {} at {}°C (must be 0..=100)",
-                        p.speed, p.temp
-                    ))),
-                };
-            }
-            Ok(FanPoint::new(p.temp, p.speed as u8))
-        })
-        .collect()
+    let mut out = Vec::with_capacity(points.len());
+    for p in points {
+        if !(0..=100).contains(&p.speed) {
+            return match u8::try_from(p.speed) {
+                Ok(speed) => Err(ValidationError::InvalidFanSpeed { speed }),
+                Err(_) => Err(ValidationError::Custom(format!(
+                    "invalid fan point speed {} at {}°C (must be 0..=100)",
+                    p.speed, p.temp
+                ))),
+            };
+        }
+        out.push(FanPoint::new(p.temp, p.speed as u8));
+    }
+    Ok(out)
 }
 
 fn convert_pump_points(points: Vec<LegacyFanPointDto>) -> Result<Vec<PumpPoint>, ValidationError> {
-    points
-        .into_iter()
-        .map(|p| {
-            let speed = u8::try_from(p.speed).map_err(|_| {
-                ValidationError::Custom(format!(
-                    "invalid pump point speed {} at {}°C (must be 0..=3)",
-                    p.speed, p.temp
-                ))
-            })?;
-            if speed > 3 {
-                return Err(ValidationError::InvalidPumpSpeedLevel(speed));
-            }
-            Ok(PumpPoint::new(p.temp, speed))
-        })
-        .collect()
+    let mut out = Vec::with_capacity(points.len());
+    for p in points {
+        let speed = u8::try_from(p.speed).map_err(|_| {
+            ValidationError::Custom(format!(
+                "invalid pump point speed {} at {}°C (must be 0..=3)",
+                p.speed, p.temp
+            ))
+        })?;
+        if speed > 3 {
+            return Err(ValidationError::InvalidPumpSpeedLevel(speed));
+        }
+        out.push(PumpPoint::new(p.temp, speed));
+    }
+    Ok(out)
 }
 
 fn convert_charge_threshold(raw: Option<i32>) -> Result<Option<u8>, ValidationError> {
@@ -565,21 +563,21 @@ impl LegacyProfileDto {
                     )));
                 }
             };
-            let enabled_cores = c
-                .enabled_cores
-                .map(|cores| {
-                    cores
-                        .into_iter()
-                        .map(|x| {
-                            u32::try_from(x).map_err(|_| {
-                                ValidationError::InvalidCoreSelection(
-                                    "Negative core ID is not allowed in enabledCores".to_string(),
-                                )
-                            })
-                        })
-                        .collect::<Result<Vec<u32>, ValidationError>>()
-                })
-                .transpose()?;
+            let enabled_cores = match c.enabled_cores {
+                Some(cores) => {
+                    let mut out = Vec::with_capacity(cores.len());
+                    for x in cores {
+                        let core_id = u32::try_from(x).map_err(|_| {
+                            ValidationError::InvalidCoreSelection(
+                                "Negative core ID is not allowed in enabledCores".to_string(),
+                            )
+                        })?;
+                        out.push(core_id);
+                    }
+                    Some(out)
+                }
+                None => None,
+            };
             let (min_freq_khz, min_freq_sentinel) = match c.scaling_min_frequency {
                 None | Some(0) => (None, None),
                 Some(v) if v < 0 => (None, Some(v)),
@@ -660,33 +658,33 @@ impl LegacyProfileDto {
             ProfileFanControl::default()
         };
 
+        let (keyboard_profile_name, keyboard_profile_data) = match self.keyboard {
+            Some(k) => (
+                k.keyboard_profile_name.unwrap_or_default(),
+                k.keyboard_profile_data.unwrap_or_default(),
+            ),
+            None => (String::new(), String::new()),
+        };
         let keyboard = ProfileKeyboard {
-            keyboard_profile_name: self
-                .keyboard
-                .as_ref()
-                .and_then(|k| k.keyboard_profile_name.clone())
-                .unwrap_or_default(),
+            keyboard_profile_name,
             keyboard_profile_id: self.selected_keyboard_profile.clone().unwrap_or_default(),
-            keyboard_profile_data: self
-                .keyboard
-                .as_ref()
-                .and_then(|k| k.keyboard_profile_data.clone())
-                .unwrap_or_default(),
+            keyboard_profile_data,
             extra: std::collections::BTreeMap::new(),
         };
 
         let odm_power_limits = match self.odm_power_limits {
-            Some(l) => l
-                .tdp_values
-                .into_iter()
-                .map(|x| {
-                    u32::try_from(x).map_err(|_| {
+            Some(l) => {
+                let mut out = Vec::with_capacity(l.tdp_values.len());
+                for x in l.tdp_values {
+                    let tdp = u32::try_from(x).map_err(|_| {
                         ValidationError::Custom(format!(
                             "negative TDP value {x} is not allowed in odmPowerLimits"
                         ))
-                    })
-                })
-                .collect::<Result<Vec<u32>, ValidationError>>()?,
+                    })?;
+                    out.push(tdp);
+                }
+                out
+            }
             None => Vec::new(),
         };
 

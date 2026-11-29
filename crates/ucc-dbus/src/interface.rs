@@ -88,6 +88,9 @@ async fn acquire_lane_permit(
     label: &'static str,
     live_check: Option<(&zbus::Connection, Option<&str>)>,
 ) -> Result<OwnedSemaphorePermit, String> {
+    if let Ok(permit) = lanes.semaphore(lane).try_acquire_owned() {
+        return Ok(permit);
+    }
     let wait_start = Instant::now();
     let timeout = offload_queue_timeout();
     let permit = match tokio::time::timeout(timeout, lanes.semaphore(lane).acquire_owned()).await {
@@ -157,11 +160,7 @@ async fn sender_is_alive(conn: &zbus::Connection, sender: &str) -> bool {
     };
     matches!(
         tokio::time::timeout(Duration::from_secs(4), async {
-            let Ok(proxy) = zbus::fdo::DBusProxy::builder(conn)
-                .cache_properties(zbus::proxy::CacheProperties::No)
-                .build()
-                .await
-            else {
+            let Ok(proxy) = crate::auth::get_or_create_dbus_proxy(conn).await else {
                 return false;
             };
             matches!(proxy.name_has_owner(unique).await, Ok(true))
@@ -201,6 +200,7 @@ impl OffloadWorkerPool {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.queue.push_back(job);
         if st.idle_workers >= st.queue.len() {
+            drop(st);
             self.cvar.notify_one();
             return Ok(());
         }
@@ -218,10 +218,12 @@ impl OffloadWorkerPool {
                     st.queue.clear();
                     return Err(err);
                 }
+                drop(st);
                 self.cvar.notify_one();
             }
             return Ok(());
         }
+        drop(st);
         self.cvar.notify_one();
         Ok(())
     }
@@ -258,6 +260,7 @@ impl OffloadWorkerPool {
                         st.queue.clear();
                     }
                 } else if !st.queue.is_empty() {
+                    drop(st);
                     self.pool.cvar.notify_one();
                 }
             }

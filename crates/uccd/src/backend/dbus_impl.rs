@@ -2,7 +2,7 @@
 
 //! `UccdBackend` D-Bus trait implementation delegating cleanly to modular services inside `LiveUccdBackend`.
 
-use super::cooling::builtin_fan_profiles;
+use super::cooling::builtin_fan_profiles_cached;
 use super::profile_tx::{is_builtin_profile_id, TempProfileOp};
 use super::{unix_ms, ApplyOutcome, DbusSignalEvent, LiveUccdBackend};
 use serde_json::{json, Value};
@@ -296,8 +296,7 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_fan_data_cpu(&self) -> HashMap<String, OwnedValue> {
-        let cached = self.read_rw(&self.latest_fans).clone();
-        if let Some(tick) = cached {
+        let cached = self.read_rw(&self.latest_fans).as_ref().map(|tick| {
             let temp = tick.temps_c.first().copied().flatten().unwrap_or(-1);
             let speed = tick
                 .speeds_percent
@@ -306,10 +305,13 @@ impl UccdBackend for LiveUccdBackend {
                 .flatten()
                 .map(i32::from)
                 .unwrap_or(-1);
+            (tick.timestamp_ms, temp, speed)
+        });
+        if let Some((timestamp_ms, temp, speed)) = cached {
             let rpm = self
                 .latest_fan_rpm(0)
                 .or_else(|| self.platform.read_fan_rpm(0).ok());
-            return Self::fan_map_with_rpm(tick.timestamp_ms, temp, speed, rpm);
+            return Self::fan_map_with_rpm(timestamp_ms, temp, speed, rpm);
         }
         let temp = self.platform.read_fan_temp(0).unwrap_or(-1);
         let speed = self
@@ -322,8 +324,7 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_fan_data_gpu1(&self) -> HashMap<String, OwnedValue> {
-        let cached = self.read_rw(&self.latest_fans).clone();
-        if let Some(tick) = cached {
+        let cached = self.read_rw(&self.latest_fans).as_ref().map(|tick| {
             let temp = tick.temps_c.get(1).copied().flatten().unwrap_or(-1);
             let speed = tick
                 .speeds_percent
@@ -332,10 +333,13 @@ impl UccdBackend for LiveUccdBackend {
                 .flatten()
                 .map(i32::from)
                 .unwrap_or(-1);
+            (tick.timestamp_ms, temp, speed)
+        });
+        if let Some((timestamp_ms, temp, speed)) = cached {
             let rpm = self
                 .latest_fan_rpm(1)
                 .or_else(|| self.platform.read_fan_rpm(1).ok());
-            return Self::fan_map_with_rpm(tick.timestamp_ms, temp, speed, rpm);
+            return Self::fan_map_with_rpm(timestamp_ms, temp, speed, rpm);
         }
         let temp = self.platform.read_fan_temp(1).unwrap_or(-1);
         let speed = self
@@ -348,8 +352,7 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_fan_data_gpu2(&self) -> HashMap<String, OwnedValue> {
-        let cached = self.read_rw(&self.latest_fans).clone();
-        if let Some(tick) = cached {
+        let cached = self.read_rw(&self.latest_fans).as_ref().map(|tick| {
             let temp = tick.temps_c.get(2).copied().flatten().unwrap_or(-1);
             let speed = tick
                 .speeds_percent
@@ -358,10 +361,13 @@ impl UccdBackend for LiveUccdBackend {
                 .flatten()
                 .map(i32::from)
                 .unwrap_or(-1);
+            (tick.timestamp_ms, temp, speed)
+        });
+        if let Some((timestamp_ms, temp, speed)) = cached {
             let rpm = self
                 .latest_fan_rpm(2)
                 .or_else(|| self.platform.read_fan_rpm(2).ok());
-            return Self::fan_map_with_rpm(tick.timestamp_ms, temp, speed, rpm);
+            return Self::fan_map_with_rpm(timestamp_ms, temp, speed, rpm);
         }
         let temp = self.platform.read_fan_temp(2).unwrap_or(-1);
         let speed = self
@@ -509,7 +515,10 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_power_state(&self) -> String {
-        self.current_decision().profile_state.as_str().to_string()
+        self.current_decision_state_for(self.detect_physical_power_source())
+            .profile_state
+            .as_str()
+            .to_string()
     }
 
     fn get_power_policy_json(&self) -> String {
@@ -829,7 +838,7 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_fan_profile(&self, name: &str) -> String {
-        let builtins = builtin_fan_profiles();
+        let builtins = builtin_fan_profiles_cached();
         if let Some(fp) = builtins
             .iter()
             .find(|fp| fp.id == name)
@@ -846,8 +855,8 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn get_fan_profile_names(&self) -> String {
-        let entries: Vec<Value> = builtin_fan_profiles()
-            .into_iter()
+        let entries: Vec<Value> = builtin_fan_profiles_cached()
+            .iter()
             .map(|fp| json!({ "id": fp.id, "name": fp.name }))
             .collect();
         serde_json::to_string(&entries).unwrap_or_else(|_| "[]".to_string())
