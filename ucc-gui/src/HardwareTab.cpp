@@ -21,6 +21,7 @@
 #include "SystemMonitor.hpp"
 
 #include <QDBusConnection>
+#include <QDBusConnectionInterface>
 #include <QHBoxLayout>
 #include <QMainWindow>
 #include <QStatusBar>
@@ -92,25 +93,36 @@ void HardwareTab::connectSignals()
   m_serviceWatcher = new QDBusServiceWatcher(
       QStringLiteral( "com.uniwill.uccd" ),
       QDBusConnection::systemBus(),
-      QDBusServiceWatcher::WatchForRegistration | QDBusServiceWatcher::WatchForUnregistration,
+      QDBusServiceWatcher::WatchForRegistration
+        | QDBusServiceWatcher::WatchForUnregistration
+        | QDBusServiceWatcher::WatchForOwnerChange,
       this );
   connect( m_serviceWatcher, &QDBusServiceWatcher::serviceRegistered, this, [this]( const QString & ) {
+    m_daemonConnected = true;
     refreshCapabilities();
   } );
   connect( m_serviceWatcher, &QDBusServiceWatcher::serviceUnregistered, this, [this]( const QString & ) {
-    ++m_capsGeneration;
-    m_webcamSWAvailable = false;
-    m_fnLockSupported = false;
-    m_pendingBrightnessTarget.reset();
-    m_pendingWebcamTarget.reset();
-    m_pendingFnLockTarget.reset();
-    if ( m_webcamCheckBox )
-      m_webcamCheckBox->setEnabled( false );
-    if ( m_fnLockCheckBox )
-      m_fnLockCheckBox->setEnabled( false );
-    if ( m_displayBrightnessSlider )
-      m_displayBrightnessSlider->setEnabled( false );
+    handleDaemonDisconnected();
   } );
+  connect( m_serviceWatcher, &QDBusServiceWatcher::serviceOwnerChanged, this,
+           [this]( const QString &, const QString &oldOwner, const QString &newOwner ) {
+    if ( newOwner.isEmpty() )
+    {
+      handleDaemonDisconnected();
+    }
+    else if ( !oldOwner.isEmpty() && oldOwner != newOwner )
+    {
+      m_daemonConnected = true;
+      m_pendingBrightnessTarget.reset();
+      m_pendingWebcamTarget.reset();
+      m_pendingFnLockTarget.reset();
+      refreshCapabilities();
+    }
+  } );
+  if ( auto *busIface = QDBusConnection::systemBus().interface() )
+    m_daemonConnected = busIface->isServiceRegistered( QStringLiteral( "com.uniwill.uccd" ) ).value();
+  else
+    m_daemonConnected = false;
 }
 
 void HardwareTab::initializeFromMonitor()
@@ -129,13 +141,30 @@ void HardwareTab::initializeFromMonitor()
 
   m_webcamCheckBox->setChecked( m_systemMonitor->webcamEnabled() );
   m_fnLockCheckBox->setChecked( m_systemMonitor->fnLock() );
-  m_webcamCheckBox->setEnabled( m_webcamSWAvailable && !readOnlyPreview );
-  m_fnLockCheckBox->setEnabled( m_fnLockSupported && !readOnlyPreview );
-  m_displayBrightnessSlider->setEnabled( brightness >= 0 && !readOnlyPreview );
+  m_webcamCheckBox->setEnabled( m_daemonConnected && m_webcamSWAvailable && !readOnlyPreview );
+  m_fnLockCheckBox->setEnabled( m_daemonConnected && m_fnLockSupported && !readOnlyPreview );
+  m_displayBrightnessSlider->setEnabled( m_daemonConnected && brightness >= 0 && !readOnlyPreview );
 
   m_updatingFromMonitor = false;
 
   refreshCapabilities();
+}
+
+void HardwareTab::handleDaemonDisconnected()
+{
+  m_daemonConnected = false;
+  ++m_capsGeneration;
+  m_webcamSWAvailable = false;
+  m_fnLockSupported = false;
+  m_pendingBrightnessTarget.reset();
+  m_pendingWebcamTarget.reset();
+  m_pendingFnLockTarget.reset();
+  if ( m_webcamCheckBox )
+    m_webcamCheckBox->setEnabled( false );
+  if ( m_fnLockCheckBox )
+    m_fnLockCheckBox->setEnabled( false );
+  if ( m_displayBrightnessSlider )
+    m_displayBrightnessSlider->setEnabled( false );
 }
 
 void HardwareTab::refreshCapabilities()
@@ -146,7 +175,7 @@ void HardwareTab::refreshCapabilities()
       QStringLiteral( "GetFnLockSupported" ),
       QStringLiteral( "GetDisplayBrightness" ) },
     [this, gen]( const QVariantMap &caps ) {
-      if ( gen != m_capsGeneration )
+      if ( gen != m_capsGeneration || !m_daemonConnected )
         return;
       m_webcamSWAvailable = caps.value( QStringLiteral( "WebcamSWAvailable" ), false ).toBool();
       m_fnLockSupported = caps.value( QStringLiteral( "GetFnLockSupported" ), false ).toBool();
@@ -265,7 +294,7 @@ void HardwareTab::onDisplayBrightnessUpdated()
   }
 
   m_updatingFromMonitor = true;
-  m_displayBrightnessSlider->setEnabled( brightness >= 0 && !readOnlyPreview );
+  m_displayBrightnessSlider->setEnabled( m_daemonConnected && brightness >= 0 && !readOnlyPreview );
   if ( brightness >= 0 && m_displayBrightnessSlider->value() != brightness )
     m_displayBrightnessSlider->setValue( brightness );
   const QString labelText = brightness >= 0

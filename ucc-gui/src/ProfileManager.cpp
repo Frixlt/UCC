@@ -115,6 +115,8 @@ ProfileManager::ProfileManager( UccdClient *client, QObject *parent )
       loadCustomProfilesFromSettings();
       loadCustomKeyboardProfilesFromSettings();
       updateProfiles( true );
+      emit customFanProfilesChanged();
+      emit customKeyboardProfilesChanged();
     }
     emit connectedChanged();
   } );

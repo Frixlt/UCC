@@ -2,6 +2,7 @@
 
 use crate::cli::MonitorArgs;
 use crate::client::CliClient;
+use crate::format::err_json;
 use crate::outln;
 use serde_json::json;
 use std::fmt;
@@ -46,12 +47,14 @@ pub async fn run_monitor(
     json_mode: bool,
 ) -> Result<(), i32> {
     if args.count < 0 {
-        eprintln!("Error: --count must be >= 0 (0 = continuous)");
-        return Err(1);
+        return Err(err_json(
+            "--count must be >= 0 (0 = continuous)",
+            json_mode,
+            1,
+        ));
     }
     if args.interval < 1 {
-        eprintln!("Error: --interval must be >= 1");
-        return Err(1);
+        return Err(err_json("--interval must be >= 1", json_mode, 1));
     }
     let mut remaining = args.count;
     let interval = Duration::from_secs(args.interval);
@@ -65,10 +68,7 @@ pub async fn run_monitor(
 
         let (cpu, gpu) = match client.try_get_monitor_metrics().await {
             Ok(pair) => pair,
-            Err(err) => {
-                eprintln!("Error: {err}");
-                return Err(1);
-            }
+            Err(err) => return Err(err_json(&err, json_mode, 1)),
         };
 
         if json_mode {

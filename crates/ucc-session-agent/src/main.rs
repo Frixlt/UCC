@@ -1004,6 +1004,9 @@ async fn main() {
             if let Some(t) = state.refresh_task.take() {
                 t.abort();
             }
+            if let Some(t) = lightbar_task.take() {
+                t.abort();
+            }
             state.refresh_queued = false;
             state
                 .invalidate_pending_refresh(notif_proxy.as_ref(), true)

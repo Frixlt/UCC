@@ -153,6 +153,11 @@ void SystemMonitor::resetMetrics()
   }
   setText(m_waterCoolerFanSpeed, dash, &SystemMonitor::waterCoolerFanSpeedChanged);
   setText(m_waterCoolerPumpLevel, dash, &SystemMonitor::waterCoolerPumpLevelChanged);
+  setInt(m_displayBrightness, -1, &SystemMonitor::displayBrightnessChanged);
+  m_controlsAge.invalidate();
+  m_queuedBrightness = -1;
+  m_queuedWebcamEnabled.reset();
+  m_queuedFnLock.reset();
   if (anyChanged)
     emit metricsUpdated();
 }

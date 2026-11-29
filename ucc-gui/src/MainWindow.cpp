@@ -819,10 +819,9 @@ void MainWindow::connectFanControlTab()
   // FanControlTab toggle -> D-Bus + sync dashboard checkbox
   connect( m_fanControlTab, &FanControlTab::waterCoolerEnableChanged,
            m_dashboardTab, &DashboardTab::setWaterCoolerEnabled );
-  // DashboardTab toggle -> D-Bus call + sync fan tab checkbox
+  // DashboardTab toggle -> FanControlTab async handler (syncs back via waterCoolerEnableChanged)
   connect( m_dashboardTab, &DashboardTab::waterCoolerEnableChanged,
            this, [this]( bool enabled ) {
-             m_fanControlTab->setWaterCoolerEnabled( enabled );
              m_fanControlTab->sendWaterCoolerEnable( enabled );
            } );
   connect( m_fanControlTab, &FanControlTab::removeRequested,
@@ -1378,7 +1377,7 @@ void MainWindow::connectSignals()
       m_cpuCoresSlider->setValue(cpu["onlineCores"].toInt());
       onCpuCoresChanged(m_cpuCoresSlider->value());
     }
-    markChanged();m_cpuCoresSlider->setEnabled(m_profileManager->isCustomProfile(m_profileCombo->currentData().toString()) && !m_cpuCoreSelection->individual());
+    markChanged();m_cpuCoresSlider->setEnabled(m_profileManager->isCustomProfile(m_profileCombo->currentData().toString()) && !readOnlyPreview && !m_cpuCoreSelection->individual());
   });
   // Profile page connections
 
@@ -1704,12 +1703,21 @@ void MainWindow::populateGovernorCombo()
   if ( !m_governorCombo )
     return;
 
+  const QString previous = m_governorCombo->currentData().toString();
+  const QSignalBlocker blocker( m_governorCombo );
   m_governorCombo->clear();
 
   if ( auto governors = m_UccdClient->getAvailableCpuGovernors(); governors && !governors->empty() )
   {
     for ( const auto &gov : *governors )
       m_governorCombo->addItem( QString::fromStdString( gov ), QString::fromStdString( gov ) );
+  }
+
+  if ( !previous.isEmpty() )
+  {
+    const int idx = m_governorCombo->findData( previous );
+    if ( idx >= 0 )
+      m_governorCombo->setCurrentIndex( idx );
   }
 }
 
@@ -1718,12 +1726,21 @@ void MainWindow::populateEppCombo()
   if ( !m_eppCombo )
     return;
 
+  const QString previous = m_eppCombo->currentData().toString();
+  const QSignalBlocker blocker( m_eppCombo );
   m_eppCombo->clear();
 
   if ( auto epps = m_UccdClient->getAvailableEPPs(); epps && !epps->empty() )
   {
     for ( const auto &epp : *epps )
       m_eppCombo->addItem( QString::fromStdString( epp ), QString::fromStdString( epp ) );
+  }
+
+  if ( !previous.isEmpty() )
+  {
+    const int idx = m_eppCombo->findData( previous );
+    if ( idx >= 0 )
+      m_eppCombo->setCurrentIndex( idx );
   }
 }
 
@@ -2993,60 +3010,63 @@ void MainWindow::loadProfileDetails( const QString &profileId )
 
 void MainWindow::updateProfileEditingWidgets( bool isCustom )
 {
-  // Enable/disable editing widgets based on whether profile is custom
+  // Enable/disable editing widgets based on whether profile is custom and writable
+  const bool editable = isCustom && !readOnlyPreview;
 
   // Description edit
   if ( m_descriptionEdit ) {
-    m_descriptionEdit->setEnabled( isCustom );
-    m_descriptionEdit->setReadOnly( !isCustom );
+    m_descriptionEdit->setEnabled( editable );
+    m_descriptionEdit->setReadOnly( !editable );
   }
 
-  // Profile combo - allow renaming only for custom profiles
+  // Profile combo - allow renaming only for custom profiles outside read-only preview
   if ( m_profileCombo && m_profileCombo->lineEdit() ) {
-    m_profileCombo->lineEdit()->setReadOnly( !isCustom );
+    m_profileCombo->lineEdit()->setReadOnly( !editable );
   }
 
-  // Auto-activate buttons (always enabled for power state assignment)
-  if ( m_mainsButton ) m_mainsButton->setEnabled( true );
-  if ( m_batteryButton ) m_batteryButton->setEnabled( true );
+  // Auto-activate buttons (enabled for power state assignment outside read-only preview)
+  if ( m_mainsButton ) m_mainsButton->setEnabled( !readOnlyPreview );
+  if ( m_typeCButton ) m_typeCButton->setEnabled( !readOnlyPreview );
+  if ( m_batteryButton ) m_batteryButton->setEnabled( !readOnlyPreview );
+  if ( m_waterCoolerButton ) m_waterCoolerButton->setEnabled( !readOnlyPreview );
 
   // Display controls
-  if ( m_setBrightnessCheckBox ) m_setBrightnessCheckBox->setEnabled( isCustom );
-  if ( m_profileRefreshRate ) m_profileRefreshRate->setEnabled(isCustom);
-  if ( m_brightnessSlider ) m_brightnessSlider->setEnabled( isCustom );
+  if ( m_setBrightnessCheckBox ) m_setBrightnessCheckBox->setEnabled( editable );
+  if ( m_profileRefreshRate ) m_profileRefreshRate->setEnabled( editable );
+  if ( m_brightnessSlider ) m_brightnessSlider->setEnabled( editable );
 
   // Fan controls
-  if ( m_profileFanProfileCombo ) m_profileFanProfileCombo->setEnabled( isCustom );
-  if ( m_sameFanSpeedCheckBox ) m_sameFanSpeedCheckBox->setEnabled( isCustom );
-  if ( m_autoWaterControlCheckBox ) m_autoWaterControlCheckBox->setEnabled( isCustom );
+  if ( m_profileFanProfileCombo ) m_profileFanProfileCombo->setEnabled( editable );
+  if ( m_sameFanSpeedCheckBox ) m_sameFanSpeedCheckBox->setEnabled( editable );
+  if ( m_autoWaterControlCheckBox ) m_autoWaterControlCheckBox->setEnabled( editable );
 
   // CPU controls
-  if ( m_cpuCoresSlider ) m_cpuCoresSlider->setEnabled( isCustom && !m_cpuCoreSelection->individual() );
-  m_cpuCoreSelection->setEditable(isCustom);
-  if ( m_governorCombo ) m_governorCombo->setEnabled( isCustom );
-  if ( m_eppCombo ) m_eppCombo->setEnabled( isCustom );
-  if ( m_minFrequencySlider ) m_minFrequencySlider->setEnabled( isCustom );
-  if ( m_maxFrequencySlider ) m_maxFrequencySlider->setEnabled( isCustom );
-  if ( m_hwpDynamicBoostCheckBox ) m_hwpDynamicBoostCheckBox->setEnabled( isCustom );
-  if ( m_cpuMaxTempCheckBox ) m_cpuMaxTempCheckBox->setEnabled( isCustom && !readOnlyPreview && m_tccSupported );
+  if ( m_cpuCoresSlider ) m_cpuCoresSlider->setEnabled( editable && !m_cpuCoreSelection->individual() );
+  if ( m_cpuCoreSelection ) m_cpuCoreSelection->setEditable( editable );
+  if ( m_governorCombo ) m_governorCombo->setEnabled( editable );
+  if ( m_eppCombo ) m_eppCombo->setEnabled( editable );
+  if ( m_minFrequencySlider ) m_minFrequencySlider->setEnabled( editable );
+  if ( m_maxFrequencySlider ) m_maxFrequencySlider->setEnabled( editable );
+  if ( m_hwpDynamicBoostCheckBox ) m_hwpDynamicBoostCheckBox->setEnabled( editable );
+  if ( m_cpuMaxTempCheckBox ) m_cpuMaxTempCheckBox->setEnabled( editable && m_tccSupported );
   if ( m_cpuMaxTempSlider )
-    m_cpuMaxTempSlider->setEnabled( isCustom && !readOnlyPreview && m_tccSupported && m_cpuMaxTempCheckBox && m_cpuMaxTempCheckBox->isChecked() );
+    m_cpuMaxTempSlider->setEnabled( editable && m_tccSupported && m_cpuMaxTempCheckBox && m_cpuMaxTempCheckBox->isChecked() );
 
   // Keyboard profile and per-profile lid lighting
-  if ( m_profileKeyboardProfileCombo ) m_profileKeyboardProfileCombo->setEnabled( isCustom );
-  if ( m_profileLidOffKbd ) m_profileLidOffKbd->setEnabled( isCustom && !readOnlyPreview );
-  if ( m_profileLidOffWcLed ) m_profileLidOffWcLed->setEnabled( isCustom && !readOnlyPreview );
-  if ( m_profileLidCloseAction ) m_profileLidCloseAction->setEnabled( isCustom && !readOnlyPreview );
+  if ( m_profileKeyboardProfileCombo ) m_profileKeyboardProfileCombo->setEnabled( editable );
+  if ( m_profileLidOffKbd ) m_profileLidOffKbd->setEnabled( editable );
+  if ( m_profileLidOffWcLed ) m_profileLidOffWcLed->setEnabled( editable );
+  if ( m_profileLidCloseAction ) m_profileLidCloseAction->setEnabled( editable );
 
   // ODM Power controls
-  if ( m_odmPowerLimit1Slider ) m_odmPowerLimit1Slider->setEnabled( isCustom );
-  if ( m_odmPowerLimit2Slider ) m_odmPowerLimit2Slider->setEnabled( isCustom );
-  if ( m_odmPowerLimit3Slider ) m_odmPowerLimit3Slider->setEnabled( isCustom );
+  if ( m_odmPowerLimit1Slider ) m_odmPowerLimit1Slider->setEnabled( editable );
+  if ( m_odmPowerLimit2Slider ) m_odmPowerLimit2Slider->setEnabled( editable );
+  if ( m_odmPowerLimit3Slider ) m_odmPowerLimit3Slider->setEnabled( editable );
 
   // GPU Power (cTGP) slider
   int ctgpDefault = 0;
   int ctgpMax = 0;
-  if ( m_ctgpSlider ) m_ctgpSlider->setEnabled( isCustom && hasValidCtgpRange( ctgpDefault, ctgpMax ) );
+  if ( m_ctgpSlider ) m_ctgpSlider->setEnabled( editable && hasValidCtgpRange( ctgpDefault, ctgpMax ) );
   // Charging profile
 }
 
@@ -3243,7 +3263,7 @@ void MainWindow::fetchStartupCapabilities()
     {
       const bool isCustom = m_profileManager && !m_currentLoadedProfile.isEmpty()
                             && m_profileManager->isCustomProfile( m_currentLoadedProfile );
-      m_ctgpSlider->setEnabled( isCustom && ctgpValid );
+      m_ctgpSlider->setEnabled( isCustom && !readOnlyPreview && ctgpValid );
     }
     if ( m_ctgpSlider && ctgpValid && !m_currentLoadedProfile.isEmpty() )
     {
@@ -3421,6 +3441,8 @@ void MainWindow::updateButtonStates( void)
   // Delegate fan profile button states to FanControlTab
   if ( m_fanControlTab )
     m_fanControlTab->updateButtonStates( m_UccdClient && m_UccdClient->isConnected() );
+
+  updateKeyboardProfileButtonStates();
 }
 
 QString MainWindow::buildProfileJSON() const
@@ -3780,12 +3802,13 @@ void MainWindow::onRemoveProfileClicked()
   }
 
   // Confirm deletion
+  QPointer< MainWindow > self( this );
   QMessageBox::StandardButton reply = QMessageBox::question(
     this, "Remove Profile",
     QString("Are you sure you want to remove the profile '%1'?").arg(currentProfile),
     QMessageBox::Yes | QMessageBox::No
   );
-  if ( m_closing ) return;
+  if ( !self || m_closing ) return;
 
   if (reply == QMessageBox::Yes) {
     m_profileManager->deleteProfileAsync(currentProfileId, this,
@@ -3810,6 +3833,11 @@ void MainWindow::onProfileComboRenamed()
   if ( idx < 0 ) return;
 
   QString oldName = m_profileCombo->itemText( idx );
+  if ( readOnlyPreview ) {
+    m_profileCombo->setEditText( oldName );
+    return;
+  }
+
   QString newName = m_profileCombo->currentText().trimmed();
 
   if ( newName.isEmpty() || newName == oldName ) {
@@ -3944,12 +3972,13 @@ void MainWindow::onRemoveFanProfileClicked()
   }
 
   // Confirm deletion
+  QPointer< MainWindow > self( this );
   QMessageBox::StandardButton reply = QMessageBox::question(
     this, "Remove Fan Profile",
     confirmMessage,
     QMessageBox::Yes | QMessageBox::No
   );
-  if ( m_closing ) return;
+  if ( !self || m_closing ) return;
 
   if (reply == QMessageBox::Yes) {
     m_profileManager->deleteFanProfileAsync( fanProfileId, this,
@@ -4123,6 +4152,14 @@ void MainWindow::onUccdConnectionChanged( bool connected )
     updateConnectionStatusLabel();
   }
 
+  const bool keyboardEditable = connected && m_UccdClient && m_UccdClient->isConnected() && !readOnlyPreview;
+  if ( m_keyboardBrightnessSlider )
+    m_keyboardBrightnessSlider->setEnabled( keyboardEditable );
+  if ( m_keyboardColorButton )
+    m_keyboardColorButton->setEnabled( keyboardEditable );
+  if ( m_keyboardVisualizer )
+    m_keyboardVisualizer->setEnabled( keyboardEditable );
+
   if ( !connected )
   {
     ++m_muxGen;
@@ -4176,6 +4213,7 @@ void MainWindow::onUccdConnectionChanged( bool connected )
   reloadFanProfiles();
   populateGovernorCombo();
   populateEppCombo();
+  refreshKeyboardLightingState();
 
   // Refresh button/widget enabled states
   updateButtonStates();

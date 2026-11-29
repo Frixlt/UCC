@@ -133,7 +133,7 @@ pub fn ok_json(success: bool, json_mode: bool) -> Result<(), i32> {
         }
     } else {
         if json_mode {
-            let _ = write_stdout_line(r#"{"ok":false}"#);
+            let _ = write_stdout_line(r#"{"ok":false,"error":"Command rejected by daemon"}"#);
         }
         eprintln!("FAILED");
         Err(1)

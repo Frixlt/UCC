@@ -112,6 +112,7 @@ signals:
 private slots:
   // Water cooler hardware slots
   void onWaterCoolerEnableToggled( bool enabled );
+  void onConnectionStatusChanged( bool connected );
   void onConnected();
   void onDisconnected();
   void onPumpVoltageChanged( int index );

@@ -53,11 +53,13 @@ private:
     void connectSignals();
     void initializeFromMonitor();
     void refreshCapabilities();
+    void handleDaemonDisconnected();
     void reportControlError( const QString &message );
     void clearControlError();
 
     SystemMonitor *m_systemMonitor;
     QDBusServiceWatcher *m_serviceWatcher = nullptr;
+    bool m_daemonConnected = false;
     bool m_updatingFromMonitor = false;
     bool m_webcamSWAvailable = false;
     bool m_fnLockSupported = false;

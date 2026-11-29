@@ -140,8 +140,9 @@ void MainWindow::setupKeyboardBacklightPage( QTabWidget *targetTabs )
         m_keyboardBrightnessSlider = new QSlider( Qt::Horizontal );
         m_keyboardBrightnessSlider->setMinimum( 0 );
         m_keyboardBrightnessSlider->setMaximum( maxBrightness );
+        const bool keyboardEditable = m_UccdClient && m_UccdClient->isConnected() && !readOnlyPreview;
         m_keyboardBrightnessSlider->setValue( maxBrightness );
-        m_keyboardBrightnessSlider->setEnabled( !readOnlyPreview );
+        m_keyboardBrightnessSlider->setEnabled( keyboardEditable );
         m_keyboardBrightnessValueLabel = new QLabel( QString::number( maxBrightness ) );
         m_keyboardBrightnessValueLabel->setMinimumWidth( 40 );
 
@@ -156,7 +157,7 @@ void MainWindow::setupKeyboardBacklightPage( QTabWidget *targetTabs )
           m_keyboardColorLabel = new QLabel( "Color:" );
           m_keyboardColorLabel->setObjectName("muted");
           m_keyboardColorButton = new QPushButton( "Choose Color" );
-          m_keyboardColorButton->setEnabled( !readOnlyPreview );
+          m_keyboardColorButton->setEnabled( keyboardEditable );
           brightnessLayout->addWidget( m_keyboardColorLabel );
           brightnessLayout->addWidget( m_keyboardColorButton );
         }
@@ -174,7 +175,7 @@ void MainWindow::setupKeyboardBacklightPage( QTabWidget *targetTabs )
           }
           m_keyboardVisualizer = new KeyboardVisualizerWidget( zones, maxBrightness, keyboardWidget,
                                                                calibrated, caps["ledIds"].toArray() );
-          m_keyboardVisualizer->setEnabled( !readOnlyPreview );
+          m_keyboardVisualizer->setEnabled( keyboardEditable );
           lightingLayout->addWidget(m_keyboardVisualizer);
           m_keyboardVisualizer->setMinimumHeight(300);m_keyboardVisualizer->setMaximumHeight(380);
         }
@@ -240,9 +241,11 @@ void MainWindow::updateKeyboardProfileButtonStates()
   bool hasSelection = hasProfile || !m_keyboardProfileCombo->currentText().trimmed().isEmpty();
   bool canRemove = ( m_keyboardProfileCombo->count() > 1 ); // Keep at least one profile
 
-  m_copyKeyboardProfileButton->setEnabled( hasProfile && !readOnlyPreview );
-  m_saveKeyboardProfileButton->setEnabled( hasSelection && !readOnlyPreview );
-  m_removeKeyboardProfileButton->setEnabled( canRemove && !readOnlyPreview );
+  const bool canMutate = m_UccdClient && m_UccdClient->isConnected() && !readOnlyPreview;
+
+  m_copyKeyboardProfileButton->setEnabled( hasProfile && canMutate );
+  m_saveKeyboardProfileButton->setEnabled( hasSelection && canMutate );
+  m_removeKeyboardProfileButton->setEnabled( canRemove && canMutate );
 }
 
 void MainWindow::updateKeyboardAppearanceLabels()

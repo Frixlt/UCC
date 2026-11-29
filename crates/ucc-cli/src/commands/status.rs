@@ -43,8 +43,11 @@ pub async fn run_status(client: &CliClient, json_mode: bool) -> Result<(), i32> 
         && !wc.supported
         && !ch.available
     {
-        eprintln!("Error: Could not retrieve system status from uccd");
-        return Err(1);
+        return Err(err_json(
+            "Could not retrieve system status from uccd",
+            json_mode,
+            1,
+        ));
     }
 
     if json_mode {

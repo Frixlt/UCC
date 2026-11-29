@@ -12,7 +12,7 @@ async fn run_cpu_list_query(
     label: &str,
     json_mode: bool,
 ) -> Result<(), i32> {
-    let (_, val) = rpc_read_json(fut, label).await?;
+    let (_, val) = rpc_read_json(fut, label, json_mode).await?;
     if json_mode {
         print_json(&val)?;
     } else if val.is_array() {
@@ -48,21 +48,24 @@ pub async fn run_cpu(
                 (&cores_res, &govs_res, &epps_res, &limits_res)
             {
                 if cpu.temperature.is_none() && cpu.frequency.is_none() && cpu.power.is_none() {
-                    eprintln!("Error: Could not retrieve CPU status: {err}");
-                    return Err(1);
+                    return Err(err_json(
+                        &format!("Could not retrieve CPU status: {err}"),
+                        json_mode,
+                        1,
+                    ));
                 }
             }
             let cores = cores_res.ok().filter(|&c| c > 0);
             let govs_val = match govs_res {
-                Ok(raw) => parse_daemon_json(&raw, "CPU governors")?,
+                Ok(raw) => parse_daemon_json_mode(&raw, "CPU governors", json_mode)?,
                 Err(_) => Value::Array(Vec::new()),
             };
             let epps_val = match epps_res {
-                Ok(raw) => parse_daemon_json(&raw, "CPU EPPs")?,
+                Ok(raw) => parse_daemon_json_mode(&raw, "CPU EPPs", json_mode)?,
                 Err(_) => Value::Array(Vec::new()),
             };
             let limits_val = match limits_res {
-                Ok(raw) => parse_daemon_json(&raw, "CPU frequency limits")?,
+                Ok(raw) => parse_daemon_json_mode(&raw, "CPU frequency limits", json_mode)?,
                 Err(_) => Value::Object(serde_json::Map::new()),
             };
 

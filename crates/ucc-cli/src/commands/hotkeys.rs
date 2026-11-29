@@ -23,8 +23,12 @@ pub async fn run_hotkeys(
 ) -> Result<(), i32> {
     match action {
         HotkeysAction::List => {
-            let (raw, val) =
-                rpc_read_json(client.proxy().get_hotkey_actions_json(), "hotkey actions").await?;
+            let (raw, val) = rpc_read_json(
+                client.proxy().get_hotkey_actions_json(),
+                "hotkey actions",
+                json_mode,
+            )
+            .await?;
             if json_mode {
                 return print_json(&val);
             }

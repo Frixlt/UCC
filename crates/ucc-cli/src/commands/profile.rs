@@ -86,23 +86,29 @@ pub async fn run_profile(
             );
 
             if let (Err(e_def), Err(e_cust), Err(e_all)) = (&defaults_res, &customs_res, &all_res) {
-                eprintln!(
-                    "Error: Could not retrieve profiles (defaults: {e_def}; custom: {e_cust}; all: {e_all})"
-                );
-                return Err(1);
+                return Err(err_json(
+                    &format!(
+                        "Could not retrieve profiles (defaults: {e_def}; custom: {e_cust}; all: {e_all})"
+                    ),
+                    json_mode,
+                    1,
+                ));
             }
 
             let defaults_arr = match defaults_res {
-                Ok(s) => into_json_array(parse_daemon_json(&s, "default profiles")?),
+                Ok(s) => {
+                    into_json_array(parse_daemon_json_mode(&s, "default profiles", json_mode)?)
+                }
                 Err(_) => Vec::new(),
             };
             let mut customs_arr = match customs_res {
-                Ok(s) => into_json_array(parse_daemon_json(&s, "custom profiles")?),
+                Ok(s) => into_json_array(parse_daemon_json_mode(&s, "custom profiles", json_mode)?),
                 Err(_) => Vec::new(),
             };
 
             if let Ok(all_raw) = all_res {
-                let all_arr = into_json_array(parse_daemon_json(&all_raw, "profiles")?);
+                let all_arr =
+                    into_json_array(parse_daemon_json_mode(&all_raw, "profiles", json_mode)?);
                 if !all_arr.is_empty() {
                     let mut seen: HashSet<String> = defaults_arr
                         .iter()
@@ -179,18 +185,21 @@ pub async fn run_profile(
                 match found {
                     Some(p) => p,
                     None => {
-                        if let Some(err) = last_err {
-                            eprintln!("Error: Could not retrieve profile '{prof_id}': {err}");
+                        let msg = if let Some(err) = last_err {
+                            format!("Could not retrieve profile '{prof_id}': {err}")
                         } else {
-                            eprintln!("Error: Profile '{prof_id}' not found");
-                        }
-                        return Err(1);
+                            format!("Profile '{prof_id}' not found")
+                        };
+                        return Err(err_json(&msg, json_mode, 1));
                     }
                 }
             } else {
-                let (_, val) =
-                    rpc_read_json(client.proxy().get_active_profile_json(), "active profile")
-                        .await?;
+                let (_, val) = rpc_read_json(
+                    client.proxy().get_active_profile_json(),
+                    "active profile",
+                    json_mode,
+                )
+                .await?;
                 val
             };
 
@@ -209,13 +218,18 @@ pub async fn run_profile(
             let (raw, val) = rpc_read_json(
                 client.proxy().get_default_profiles_json(),
                 "default profiles",
+                json_mode,
             )
             .await?;
             print_profile_collection(&raw, &val, "Built-in profiles", None, json_mode)
         }
         ProfileAction::Customs => {
-            let (raw, val) =
-                rpc_read_json(client.proxy().get_custom_profiles_json(), "custom profiles").await?;
+            let (raw, val) = rpc_read_json(
+                client.proxy().get_custom_profiles_json(),
+                "custom profiles",
+                json_mode,
+            )
+            .await?;
             print_profile_collection(
                 &raw,
                 &val,

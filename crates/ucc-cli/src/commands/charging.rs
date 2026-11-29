@@ -1,7 +1,7 @@
 //! Charging command implementation.
 
 use crate::cli::ChargingAction;
-use crate::client::{unwrap_write_rpc, with_rpc_timeout, with_write_rpc_timeout, CliClient};
+use crate::client::{with_rpc_timeout, with_write_rpc_timeout, CliClient};
 use crate::format::*;
 use crate::outln;
 use serde_json::{json, Value};
@@ -31,13 +31,17 @@ pub async fn run_charging(
             );
 
             let profiles_avail_raw = profiles_res.map_err(|err| {
-                eprintln!("Error: Could not retrieve charging profiles: {err}");
-                1
+                err_json(
+                    &format!("Could not retrieve charging profiles: {err}"),
+                    json_mode,
+                    1,
+                )
             })?;
-            let profiles_val = parse_daemon_json(&profiles_avail_raw, "charging profiles")?;
+            let profiles_val =
+                parse_daemon_json_mode(&profiles_avail_raw, "charging profiles", json_mode)?;
 
             let priorities_val = match priorities_res {
-                Ok(raw) => parse_daemon_json(&raw, "charging priorities")?,
+                Ok(raw) => parse_daemon_json_mode(&raw, "charging priorities", json_mode)?,
                 Err(_) => Value::Array(Vec::new()),
             };
 
@@ -120,50 +124,80 @@ pub async fn run_charging(
             let prev_end = prev_end_res.ok().filter(|&v| v >= 0);
 
             if *end >= prev_end.unwrap_or(0) {
-                if !unwrap_write_rpc(
-                    with_write_rpc_timeout(client.proxy().set_charge_end_threshold(*end)).await,
-                ) {
-                    return Err(err_json("failed to set charge end threshold", json_mode, 1));
-                }
-                if !unwrap_write_rpc(
-                    with_write_rpc_timeout(client.proxy().set_charge_start_threshold(*start)).await,
-                ) {
-                    if let Some(prev) = prev_end {
-                        let rb =
-                            with_write_rpc_timeout(client.proxy().set_charge_end_threshold(prev))
-                                .await;
-                        report_rollback_result(rb, "end", prev);
+                match with_write_rpc_timeout(client.proxy().set_charge_end_threshold(*end)).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Err(err_json("failed to set charge end threshold", json_mode, 1));
                     }
-                    return Err(err_json(
-                        "failed to set charge start threshold, rolling back end threshold",
-                        json_mode,
-                        1,
-                    ));
+                    Err(err) => {
+                        return Err(err_json(
+                            &format!("failed to set charge end threshold: {err}"),
+                            json_mode,
+                            1,
+                        ));
+                    }
+                }
+                match with_write_rpc_timeout(client.proxy().set_charge_start_threshold(*start))
+                    .await
+                {
+                    Ok(true) => {}
+                    res => {
+                        if let Some(prev) = prev_end {
+                            let rb = with_write_rpc_timeout(
+                                client.proxy().set_charge_end_threshold(prev),
+                            )
+                            .await;
+                            report_rollback_result(rb, "end", prev);
+                        }
+                        let msg = match res {
+                            Err(err) => format!(
+                                "failed to set charge start threshold, rolling back end threshold: {err}"
+                            ),
+                            _ => "failed to set charge start threshold, rolling back end threshold"
+                                .to_string(),
+                        };
+                        return Err(err_json(&msg, json_mode, 1));
+                    }
                 }
             } else {
-                if !unwrap_write_rpc(
-                    with_write_rpc_timeout(client.proxy().set_charge_start_threshold(*start)).await,
-                ) {
-                    return Err(err_json(
-                        "failed to set charge start threshold",
-                        json_mode,
-                        1,
-                    ));
-                }
-                if !unwrap_write_rpc(
-                    with_write_rpc_timeout(client.proxy().set_charge_end_threshold(*end)).await,
-                ) {
-                    if let Some(prev) = prev_start {
-                        let rb =
-                            with_write_rpc_timeout(client.proxy().set_charge_start_threshold(prev))
-                                .await;
-                        report_rollback_result(rb, "start", prev);
+                match with_write_rpc_timeout(client.proxy().set_charge_start_threshold(*start))
+                    .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Err(err_json(
+                            "failed to set charge start threshold",
+                            json_mode,
+                            1,
+                        ));
                     }
-                    return Err(err_json(
-                        "failed to set charge end threshold, rolling back start threshold",
-                        json_mode,
-                        1,
-                    ));
+                    Err(err) => {
+                        return Err(err_json(
+                            &format!("failed to set charge start threshold: {err}"),
+                            json_mode,
+                            1,
+                        ));
+                    }
+                }
+                match with_write_rpc_timeout(client.proxy().set_charge_end_threshold(*end)).await {
+                    Ok(true) => {}
+                    res => {
+                        if let Some(prev) = prev_start {
+                            let rb = with_write_rpc_timeout(
+                                client.proxy().set_charge_start_threshold(prev),
+                            )
+                            .await;
+                            report_rollback_result(rb, "start", prev);
+                        }
+                        let msg = match res {
+                            Err(err) => format!(
+                                "failed to set charge end threshold, rolling back start threshold: {err}"
+                            ),
+                            _ => "failed to set charge end threshold, rolling back start threshold"
+                                .to_string(),
+                        };
+                        return Err(err_json(&msg, json_mode, 1));
+                    }
                 }
             }
             ok_json(true, json_mode)

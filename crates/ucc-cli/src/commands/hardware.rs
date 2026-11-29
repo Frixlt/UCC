@@ -20,12 +20,18 @@ pub async fn run_brightness(
             let b = match with_rpc_timeout(client.proxy().get_display_brightness()).await {
                 Ok(v) if v >= 0 => v,
                 Ok(_) => {
-                    eprintln!("Error: Display brightness is not supported on this hardware");
-                    return Err(1);
+                    return Err(err_json(
+                        "Display brightness is not supported on this hardware",
+                        json_mode,
+                        1,
+                    ));
                 }
                 Err(err) => {
-                    eprintln!("Error: Could not read display brightness: {err}");
-                    return Err(1);
+                    return Err(err_json(
+                        &format!("Could not read display brightness: {err}"),
+                        json_mode,
+                        1,
+                    ));
                 }
             };
             if json_mode {
@@ -52,8 +58,11 @@ pub async fn run_webcam(
             let status = with_rpc_timeout(client.proxy().get_webcam_sw_status())
                 .await
                 .map_err(|err| {
-                    eprintln!("Error: Could not read webcam status: {err}");
-                    1
+                    err_json(
+                        &format!("Could not read webcam status: {err}"),
+                        json_mode,
+                        1,
+                    )
                 })?;
             if json_mode {
                 outln!("{}", json!({ "webcamEnabled": status }))
@@ -81,8 +90,11 @@ pub async fn run_fnlock(
             let status = with_rpc_timeout(client.proxy().get_fn_lock_status())
                 .await
                 .map_err(|err| {
-                    eprintln!("Error: Could not read Fn Lock status: {err}");
-                    1
+                    err_json(
+                        &format!("Could not read Fn Lock status: {err}"),
+                        json_mode,
+                        1,
+                    )
                 })?;
             if json_mode {
                 outln!("{}", json!({ "fnLock": status }))

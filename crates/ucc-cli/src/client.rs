@@ -63,10 +63,10 @@ pub fn finish_write_rpc(res: zbus::Result<bool>, json_mode: bool) -> Result<(), 
 pub async fn rpc_read<T>(
     fut: impl Future<Output = zbus::Result<T>>,
     label: &str,
+    json_mode: bool,
 ) -> Result<T, i32> {
     with_rpc_timeout(fut).await.map_err(|err| {
-        eprintln!("Error: Could not retrieve {label}: {err}");
-        1
+        crate::format::err_json(&format!("Could not retrieve {label}: {err}"), json_mode, 1)
     })
 }
 
@@ -74,9 +74,10 @@ pub async fn rpc_read<T>(
 pub async fn rpc_read_json(
     fut: impl Future<Output = zbus::Result<String>>,
     label: &str,
+    json_mode: bool,
 ) -> Result<(String, Value), i32> {
-    let raw = rpc_read(fut, label).await?;
-    let val = crate::format::parse_daemon_json(&raw, label)?;
+    let raw = rpc_read(fut, label, json_mode).await?;
+    let val = crate::format::parse_daemon_json_mode(&raw, label, json_mode)?;
     Ok((raw, val))
 }
 
@@ -86,7 +87,7 @@ pub async fn run_raw_json_query(
     label: &str,
     json_mode: bool,
 ) -> Result<(), i32> {
-    let (raw, val) = rpc_read_json(fut, label).await?;
+    let (raw, val) = rpc_read_json(fut, label, json_mode).await?;
     if json_mode {
         crate::format::print_json(&val)
     } else {
@@ -339,24 +340,39 @@ impl CliClient {
         let use_session = service_env.is_some() || std::env::var("UCCD_DBUS_SESSION").is_ok();
         let service_name = service_env.unwrap_or_else(|| DBUS_SERVICE.to_string());
 
-        let conn = if use_session {
-            Connection::session().await
-        } else {
-            Connection::system().await
-        }
-        .map_err(|err| connect_err(&err))?;
+        let connect_timeout = Duration::from_secs(2);
+
+        let conn_fut = async {
+            if use_session {
+                Connection::session().await
+            } else {
+                Connection::system().await
+            }
+        };
+        let conn = match tokio::time::timeout(connect_timeout, conn_fut).await {
+            Ok(Ok(conn)) => conn,
+            Ok(Err(err)) => return Err(connect_err(&err)),
+            Err(_) => return Err(connect_err(&"D-Bus connection timed out")),
+        };
 
         // Check if service exists / is owned on the bus
-        let has_owner = conn
-            .call_method(
+        let has_owner_reply = match tokio::time::timeout(
+            connect_timeout,
+            conn.call_method(
                 Some("org.freedesktop.DBus"),
                 "/org/freedesktop/DBus",
                 Some("org.freedesktop.DBus"),
                 "NameHasOwner",
                 &(&service_name),
-            )
-            .await
-            .map_err(|err| connect_err(&err))?
+            ),
+        )
+        .await
+        {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(err)) => return Err(connect_err(&err)),
+            Err(_) => return Err(connect_err(&"D-Bus connection timed out")),
+        };
+        let has_owner = has_owner_reply
             .body()
             .deserialize::<bool>()
             .map_err(|err| connect_err(&err))?;
@@ -365,7 +381,7 @@ impl CliClient {
             return Err(crate::format::err_json(DAEMON_CONNECT_ERR, json_mode, 2));
         }
 
-        let proxy = UccdProxy::builder(&conn)
+        let proxy_builder = UccdProxy::builder(&conn)
             .destination(service_name)
             .map_err(|err| {
                 crate::format::err_json(&format!("Invalid D-Bus service name: {err}"), json_mode, 2)
@@ -381,10 +397,12 @@ impl CliClient {
                     json_mode,
                     2,
                 )
-            })?
-            .build()
-            .await
-            .map_err(|err| connect_err(&err))?;
+            })?;
+        let proxy = match tokio::time::timeout(connect_timeout, proxy_builder.build()).await {
+            Ok(Ok(proxy)) => proxy,
+            Ok(Err(err)) => return Err(connect_err(&err)),
+            Err(_) => return Err(connect_err(&"D-Bus connection timed out")),
+        };
 
         // Verify that the destination actually exposes UCC API and is responsive
         match tokio::time::timeout(Duration::from_secs(2), proxy.get_device_name()).await {
@@ -591,7 +609,7 @@ impl CliClient {
             with_rpc_timeout(self.proxy.get_fn_lock_status()),
         );
         HardwareMetrics {
-            display_brightness: brightness.ok(),
+            display_brightness: brightness.ok().filter(|&v| v >= 0),
             webcam_enabled: webcam.ok(),
             fn_lock: fn_lock.ok(),
         }

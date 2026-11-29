@@ -14,8 +14,11 @@ pub async fn run_cooler(
     match action {
         CoolerAction::Status => {
             let wc = client.try_get_water_cooler_metrics().await.map_err(|err| {
-                eprintln!("Error: Could not retrieve water cooler status: {err}");
-                1
+                err_json(
+                    &format!("Could not retrieve water cooler status: {err}"),
+                    json_mode,
+                    1,
+                )
             })?;
 
             if json_mode {

@@ -25,8 +25,11 @@ pub async fn run_gpu(client: &CliClient, json_mode: bool) -> Result<(), i32> {
             && igpu.frequency.is_none()
             && igpu.power.is_none()
         {
-            eprintln!("Error: Could not retrieve GPU status: {err}");
-            return Err(1);
+            return Err(err_json(
+                &format!("Could not retrieve GPU status: {err}"),
+                json_mode,
+                1,
+            ));
         }
     }
     let ctgp_avail = ctgp_avail_res.ok();

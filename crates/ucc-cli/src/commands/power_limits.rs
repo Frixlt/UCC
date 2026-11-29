@@ -6,8 +6,12 @@ use crate::outln;
 use serde_json::Value;
 
 pub async fn run_power_limits(client: &CliClient, json_mode: bool) -> Result<(), i32> {
-    let (_, val) =
-        rpc_read_json(client.proxy().odm_power_limits_json(), "ODM power limits").await?;
+    let (_, val) = rpc_read_json(
+        client.proxy().odm_power_limits_json(),
+        "ODM power limits",
+        json_mode,
+    )
+    .await?;
 
     if json_mode {
         return print_json(&val);

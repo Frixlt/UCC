@@ -14,7 +14,7 @@ pub async fn run_statemap(
     match action {
         StatemapAction::Get => {
             let (_, settings) =
-                rpc_read_json(client.proxy().get_settings_json(), "settings").await?;
+                rpc_read_json(client.proxy().get_settings_json(), "settings", json_mode).await?;
 
             if json_mode {
                 return print_json(&settings);

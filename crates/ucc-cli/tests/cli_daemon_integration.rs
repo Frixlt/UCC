@@ -310,14 +310,25 @@ async fn ta_18_fan_get_missing_profile_fails_in_text_and_json_modes() {
         );
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            stdout.trim().is_empty(),
-            "missing fan profile must not emit stdout, got: {stdout}"
-        );
-        assert!(
-            stderr.contains("nonexistent-profile") && stderr.contains("not found"),
-            "stderr must explain missing fan profile, got: {stderr}"
-        );
+        if extra_args.is_empty() {
+            assert!(
+                stdout.trim().is_empty(),
+                "missing fan profile must not emit stdout in text mode, got: {stdout}"
+            );
+            assert!(
+                stderr.contains("nonexistent-profile") && stderr.contains("not found"),
+                "stderr must explain missing fan profile, got: {stderr}"
+            );
+        } else {
+            let val: serde_json::Value = serde_json::from_str(stdout.trim())
+                .unwrap_or_else(|e| panic!("expected JSON error on stdout, got '{stdout}': {e}"));
+            assert_eq!(val.get("ok").and_then(|v| v.as_bool()), Some(false));
+            let err = val.get("error").and_then(|v| v.as_str()).unwrap_or("");
+            assert!(
+                err.contains("nonexistent-profile") && err.contains("not found"),
+                "JSON error must explain missing fan profile, got: {val}"
+            );
+        }
     }
 
     let valid = cli_command_on_bus(&daemon.address, &bus_name)

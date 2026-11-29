@@ -32,6 +32,7 @@ namespace ucc
 {
   class SystemMonitor;
   class ProfileManager;
+  class UccdClient;
 
 
   /**
@@ -92,6 +93,7 @@ private slots:
     void onDGpuClockOffsetsChanged();
     void onCpuLimitsChanged();
     void onDGpuLimitsChanged();
+    void onConnectionStatusChanged( bool connected );
 
   private:
     void setupUI();
@@ -103,6 +105,7 @@ private slots:
 
     SystemMonitor *m_systemMonitor;
     ProfileManager *m_profileManager;
+    UccdClient *m_uccdClient = nullptr;
     // DBus interface for water cooler status
     bool m_waterCoolerReadPending = false;
     QTimer *m_waterCoolerPollTimer = nullptr;

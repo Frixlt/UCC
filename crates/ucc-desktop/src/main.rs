@@ -723,12 +723,14 @@ async fn main() {
                                 }
                                 warn!("Lost connection to uccd; waiting to reconnect");
                             }
+                            write_tasks.abort_all();
                             conn_pair = None;
                         }
                     }
                 } else if connected {
                     connected = false;
                     fan_auto = true;
+                    write_tasks.abort_all();
                     if handle
                         .update(|tray| {
                             tray.set_daemon_connected(false);

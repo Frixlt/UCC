@@ -230,8 +230,8 @@ void LightbarTab::save() {
         if(gen!=m_generation) return;
         m_saving=false;
         const auto status=val ? QJsonDocument::fromJson(val->toString().toUtf8()).object() : QJsonObject();
-        applyStatusObject(status);
         if(ok) {
+          applyStatusObject(status);
           if(!status.isEmpty() && !status[QStringLiteral("ok")].toBool(true) && status[QStringLiteral("available")].toBool(true)) {
             const QString err=status[QStringLiteral("error")].toString();
             emit message(err.isEmpty() ? QStringLiteral("Lightbar settings could not be applied") : QStringLiteral("Lightbar error: %1").arg(err));
@@ -239,9 +239,12 @@ void LightbarTab::save() {
             emit message(QStringLiteral("Lightbar settings saved and applied"));
           }
         } else {
+          setControlsEnabled(m_available);
           const QString statusErr=status[QStringLiteral("error")].toString();
           const QString err=statusErr.isEmpty() ? errMsg : statusErr;
-          emit message(err.isEmpty() ? QStringLiteral("Lightbar settings could not be saved") : QStringLiteral("Lightbar settings could not be applied: %1").arg(err));
+          const QString text=err.isEmpty() ? QStringLiteral("Lightbar settings could not be saved") : QStringLiteral("Lightbar settings could not be applied: %1").arg(err);
+          setStatusText(text);
+          emit message(text);
         }
       });
     });
@@ -403,8 +406,8 @@ void LogoTab::save() {
         if(gen!=m_generation) return;
         m_saving=false;
         const auto status=val ? QJsonDocument::fromJson(val->toString().toUtf8()).object() : QJsonObject();
-        applyStatusObject(status);
         if(ok) {
+          applyStatusObject(status);
           if(!status.isEmpty() && !status[QStringLiteral("ok")].toBool(true) && status[QStringLiteral("hasLidLogo")].toBool(true)) {
             const QString err=status[QStringLiteral("error")].toString();
             emit message(err.isEmpty() ? QStringLiteral("Lid logo settings could not be applied") : QStringLiteral("Lid logo error: %1").arg(err));
@@ -412,9 +415,12 @@ void LogoTab::save() {
             emit message(QStringLiteral("Lid logo settings saved and applied"));
           }
         } else {
+          setControlsEnabled(true);
           const QString statusErr=status[QStringLiteral("error")].toString();
           const QString err=statusErr.isEmpty() ? errMsg : statusErr;
-          emit message(err.isEmpty() ? QStringLiteral("Lid logo settings could not be applied") : QStringLiteral("Lid logo error: %1").arg(err));
+          const QString text=err.isEmpty() ? QStringLiteral("Lid logo settings could not be applied") : QStringLiteral("Lid logo error: %1").arg(err);
+          setStatusText(text);
+          emit message(text);
         }
       });
     });

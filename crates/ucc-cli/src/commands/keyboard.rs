@@ -34,6 +34,7 @@ pub async fn run_keyboard(
             let (_, val) = rpc_read_json(
                 client.proxy().get_keyboard_backlight_capabilities_json(),
                 "keyboard backlight capabilities",
+                json_mode,
             )
             .await?;
 
@@ -78,6 +79,7 @@ pub async fn run_keyboard(
             let (_, val) = rpc_read_json(
                 client.proxy().get_keyboard_backlight_states_json(),
                 "keyboard backlight state",
+                json_mode,
             )
             .await?;
 
@@ -229,10 +231,13 @@ pub async fn run_keyboard(
                 with_rpc_timeout(client.proxy().get_custom_keyboard_profiles_json()),
             );
             let raw = raw_res.map_err(|err| {
-                eprintln!("Error: Could not retrieve keyboard profiles: {err}");
-                1
+                err_json(
+                    &format!("Could not retrieve keyboard profiles: {err}"),
+                    json_mode,
+                    1,
+                )
             })?;
-            let val = parse_daemon_json(&raw, "keyboard profiles")?;
+            let val = parse_daemon_json_mode(&raw, "keyboard profiles", json_mode)?;
 
             if json_mode {
                 return print_json(&val);

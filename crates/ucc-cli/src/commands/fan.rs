@@ -100,12 +100,15 @@ pub async fn run_fan(client: &CliClient, action: &FanAction, json_mode: bool) ->
             );
 
             let names_raw = names_res.map_err(|err| {
-                eprintln!("Error: Could not retrieve fan profiles: {err}");
-                1
+                err_json(
+                    &format!("Could not retrieve fan profiles: {err}"),
+                    json_mode,
+                    1,
+                )
             })?;
-            let names_val = parse_daemon_json(&names_raw, "fan profile names")?;
+            let names_val = parse_daemon_json_mode(&names_raw, "fan profile names", json_mode)?;
             let customs_val = match customs_res {
-                Ok(raw) => parse_daemon_json(&raw, "custom fan profiles")?,
+                Ok(raw) => parse_daemon_json_mode(&raw, "custom fan profiles", json_mode)?,
                 Err(_) => Value::Array(Vec::new()),
             };
 
@@ -145,7 +148,8 @@ pub async fn run_fan(client: &CliClient, action: &FanAction, json_mode: bool) ->
             if is_empty_fan_profile_payload(prof_json.as_deref()) {
                 match with_rpc_timeout(client.proxy().get_custom_fan_profiles_json()).await {
                     Ok(cust_raw) => {
-                        let val = parse_daemon_json(&cust_raw, "custom fan profiles")?;
+                        let val =
+                            parse_daemon_json_mode(&cust_raw, "custom fan profiles", json_mode)?;
                         if let Some((name, json)) = find_custom_fan_profile(&val, id) {
                             if let Some(n) = name {
                                 display_name = Cow::Owned(n);
@@ -166,21 +170,26 @@ pub async fn run_fan(client: &CliClient, action: &FanAction, json_mode: bool) ->
                     custom_err,
                     format!("Fan profile '{id}' not found"),
                 );
-                eprintln!("Error: {msg}");
-                return Err(1);
+                return Err(err_json(&msg, json_mode, 1));
             }
 
             let json_str = prof_json.unwrap_or_default();
             let val: Value = match serde_json::from_str(&json_str) {
                 Ok(v) => v,
                 Err(err) => {
-                    eprintln!("Error: Invalid fan profile JSON: {err}");
-                    return Err(1);
+                    return Err(err_json(
+                        &format!("Invalid fan profile JSON: {err}"),
+                        json_mode,
+                        1,
+                    ));
                 }
             };
             if val.as_object().is_some_and(|m| m.is_empty()) {
-                eprintln!("Error: Fan profile '{id}' not found");
-                return Err(1);
+                return Err(err_json(
+                    &format!("Fan profile '{id}' not found"),
+                    json_mode,
+                    1,
+                ));
             }
 
             if json_mode {
