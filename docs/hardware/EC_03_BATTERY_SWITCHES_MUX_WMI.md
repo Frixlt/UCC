@@ -122,7 +122,7 @@
 |---|---|---|---|
 | `MXDS(0)` | `0` (чтение) | `val & 0x0F` | Текущий активный владелец внутренней матрицы: `0` = Unknown, `1` = iGPU, `2` = dGPU. Вызов `MXDS` с ненулевым аргументом (живое переключение GPIO) в `uwcc-rs` запрещён для предотвращения гонок и чёрного экрана. |
 | `MXDM(0)` | `0` (чтение) | `val & 0x07` | Текущий сохранённый в BIOS режим загрузки MUX (см. коды `1..4` ниже). |
-| `MXDM(mode)` | `1..4` (запись) | `!= 0` (успех) | Сохраняет режим MUX в NVRAM BIOS через `SMI 0xB8` (применяется после перезагрузки): `1` = **Dynamic** (NVIDIA DDS / Advanced Optimus), `2` = **dGPU Only**, `3` = **iGPU Only**, `4` = **MSHybrid** (Optimus). |
+| `MXDM(mode)` | `1..4` (запись) | `!= 0` (успех) | Сохраняет режим MUX в NVRAM BIOS через `SMI 0xB8` (применяется после перезагрузки): `1` = **iGPU Only** (Integrated; `DPMF == 1` пропускает `PMSF()`), `2` = **dGPU Only** (Discrete), `3` = **MSHybrid** (Optimus / Hybrid), `4` = **Dynamic** (NVIDIA DDS / Advanced Optimus; `DPMF == 4` обрабатывает живое переключение `IGPU 1↔2`). |
 
 ---
 
