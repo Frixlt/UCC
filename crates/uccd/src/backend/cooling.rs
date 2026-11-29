@@ -503,6 +503,34 @@ fn rgb_state_from_mode(mode_val: i32) -> RgbState {
     }
 }
 
+/// Applies persisted `waterCoolerLed` preference from `settings.json` onto [`CoolerController`].
+pub(super) fn apply_saved_wc_led_preference(
+    cooler: &mut ucc_hardware::CoolerController,
+    val: &Value,
+) {
+    let Some(obj) = val.as_object() else {
+        return;
+    };
+    if obj.get("off").and_then(Value::as_bool) == Some(true) {
+        let _ = cooler.turn_off_led();
+        return;
+    }
+    let parse_channel = |key: &str| -> Option<u8> {
+        let v = obj.get(key)?.as_i64()?;
+        u8::try_from(v).ok()
+    };
+    if let (Some(r), Some(g), Some(b), Some(mode)) = (
+        parse_channel("red"),
+        parse_channel("green"),
+        parse_channel("blue"),
+        obj.get("ledMode").and_then(Value::as_i64),
+    ) {
+        if mode >= 0 {
+            cooler.seed_desired_rgb_if_unset(r, g, b, rgb_state_from_mode(mode as i32));
+        }
+    }
+}
+
 /// Parses device identity and optional saved LED RGB settings from `aquaris.json` (`M5.9`).
 pub fn load_saved_cooler_config(path: &Path) -> Option<SavedCoolerConfig> {
     let raw = std::fs::read_to_string(path).ok()?;
@@ -794,6 +822,18 @@ impl LiveUccdBackend {
             }
             active.clone()
         };
+        let _ = self.persist_active_profile_and_settings(
+            |_| {},
+            |prof| {
+                prof.fan.auto_control_wc = false;
+                if let Some(spd) = fan_speed {
+                    prof.fan.manual_fan_speed = Some(spd);
+                }
+                if let Some(code) = pump_voltage {
+                    prof.fan.manual_pump_voltage = Some(code);
+                }
+            },
+        );
         self.emit_profile_changed(&updated);
     }
 
@@ -955,22 +995,38 @@ impl LiveUccdBackend {
             return false;
         };
         let state = rgb_state_from_mode(mode_val);
-        if self.is_lid_closed() && self.effective_lid_lighting_policy().1 {
+        let persisted_mode = match mode_val {
+            0..=3 => mode_val,
+            _ => 0,
+        };
+        let ok = if self.is_lid_closed() && self.effective_lid_lighting_policy().1 {
             *self.lock_mutex(&self.lid_saved_wc_rgb) = Some(ucc_hardware::RgbTarget::Color {
                 red: r,
                 green: g,
                 blue: b,
                 state,
             });
-            return self
-                .lock_mutex(&self.cooler_controller)
+            self.lock_mutex(&self.cooler_controller)
                 .turn_off_led()
-                .is_ok();
+                .is_ok()
+        } else {
+            *self.lock_mutex(&self.lid_saved_wc_rgb) = None;
+            self.lock_mutex(&self.cooler_controller)
+                .set_rgb(r, g, b, state)
+                .is_ok()
+        };
+        if ok {
+            let _ = self.update_settings(|s| {
+                s.water_cooler_led = Some(serde_json::json!({
+                    "red": r,
+                    "green": g,
+                    "blue": b,
+                    "ledMode": persisted_mode,
+                }));
+                Some(())
+            });
         }
-        *self.lock_mutex(&self.lid_saved_wc_rgb) = None;
-        self.lock_mutex(&self.cooler_controller)
-            .set_rgb(r, g, b, state)
-            .is_ok()
+        ok
     }
 
     pub(super) fn turn_off_water_cooler_led_impl(&self) -> bool {
@@ -978,9 +1034,17 @@ impl LiveUccdBackend {
             return false;
         };
         *self.lock_mutex(&self.lid_saved_wc_rgb) = None;
-        self.lock_mutex(&self.cooler_controller)
+        let ok = self
+            .lock_mutex(&self.cooler_controller)
             .turn_off_led()
-            .is_ok()
+            .is_ok();
+        if ok {
+            let _ = self.update_settings(|s| {
+                s.water_cooler_led = Some(serde_json::json!({ "off": true }));
+                Some(())
+            });
+        }
+        ok
     }
 
     pub(super) fn turn_off_water_cooler_fan_impl(&self) -> bool {
@@ -1020,6 +1084,12 @@ impl LiveUccdBackend {
             active.fan.auto_control_wc = enabled;
             active.clone()
         };
+        let _ = self.persist_active_profile_and_settings(
+            |_| {},
+            |prof| {
+                prof.fan.auto_control_wc = enabled;
+            },
+        );
         let changed = {
             let mut ctrl = self.lock_mutex(&self.cooler_controller);
             let next_mode = if enabled {

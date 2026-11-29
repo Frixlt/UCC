@@ -2330,6 +2330,18 @@ impl LiveUccdBackend {
         applied_profile_now
     }
 
+    fn sync_saved_profile_wc_flag(&self, wc_on: bool) {
+        self.water_cooler_user_disabled
+            .store(!wc_on, Ordering::SeqCst);
+        if self.water_cooler_available.load(Ordering::SeqCst) {
+            self.water_cooler_enabled.store(wc_on, Ordering::SeqCst);
+        }
+        let _ = self.update_settings(|s| {
+            s.water_cooler_enabled = Some(wc_on);
+            Some(())
+        });
+    }
+
     pub(super) fn persist_or_reapply_custom_profile(
         &self,
         profile_json: &str,
@@ -2390,7 +2402,10 @@ impl LiveUccdBackend {
                         None,
                         TempProfileOp::Keep,
                     ) {
-                        ApplyOutcome::Committed => return true,
+                        ApplyOutcome::Committed => {
+                            self.sync_saved_profile_wc_flag(prof.fan.enable_water_cooler);
+                            return true;
+                        }
                         ApplyOutcome::SupersededReconciled => continue,
                         ApplyOutcome::StaleRevision | ApplyOutcome::Failed => return false,
                     }

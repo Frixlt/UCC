@@ -34,6 +34,7 @@ fn default_uniwill_caps() -> PlatformCapabilities {
             fans_off_available: true,
             fan_control: true,
             water_cooler_supported: true,
+            webcam_switch: true,
             ctgp_supported: true,
             hwp_dynamic_boost_supported: true,
             tdp_control: true,
@@ -420,4 +421,99 @@ fn mode_button_action_validates_persists_and_toggles_ec_mode_enable() {
     assert!(platform
         .journal()
         .contains(&PlatformWrite::SetModeEnable(false)));
+}
+
+#[test]
+fn overview_and_dbus_toggles_persist_across_daemon_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sysfs = Arc::new(MockSysfs::new());
+    let fn_lock_path = tmp.path().join("sys/devices/platform/uniwill/fn_lock");
+    sysfs.set_file(&fn_lock_path, "0");
+
+    // First daemon session: activate, then toggle Overview/D-Bus controls.
+    {
+        let (backend, _platform, _lighting) = build_backend(tmp.path(), Arc::clone(&sysfs));
+        backend.activate_hardware();
+
+        // 1. Water cooler toggle on Overview
+        assert!(backend.enable_water_cooler(true));
+        assert!(backend.is_water_cooler_enabled());
+
+        // 2. Water cooler manual mode, fan speed, pump voltage, LED color
+        assert!(backend.set_water_cooler_auto_control(false));
+        assert!(!backend.is_water_cooler_auto_control_enabled());
+        assert!(backend.set_water_cooler_fan_speed(75));
+        assert!(backend.set_water_cooler_pump_voltage(2));
+        assert!(backend.set_water_cooler_led_color(120, 40, 210, 1));
+
+        // 3. Webcam toggle
+        assert!(backend.set_webcam(false));
+
+        // 4. Fn-Lock toggle
+        backend.set_fn_lock_status(true).unwrap();
+        assert!(backend.get_fn_lock_status());
+
+        // 5. Telemetry & history toggles
+        backend.set_sensor_data_collection_status(false);
+        assert!(!backend.get_sensor_data_collection_status());
+        backend.set_dgpu_d0_metrics(false);
+        backend.set_monitor_history_horizon(1800);
+        assert_eq!(backend.get_monitor_history_horizon(), 1800);
+    }
+
+    // Simulate OS reboot resetting sysfs fn_lock back to 0 before daemon restart.
+    sysfs.set_file(&fn_lock_path, "0");
+
+    // Second daemon session: must restore every persisted toggle from settings.json.
+    {
+        let (backend, _platform, _lighting) = build_backend(tmp.path(), Arc::clone(&sysfs));
+        backend.activate_hardware();
+
+        assert!(
+            backend.is_water_cooler_enabled(),
+            "EnableWaterCooler(true) must survive uccd restart"
+        );
+        assert!(
+            !backend.is_water_cooler_auto_control_enabled(),
+            "SetWaterCoolerAutoControl(false) must survive uccd restart"
+        );
+        assert_eq!(backend.get_water_cooler_fan_speed(), 75);
+        assert_eq!(backend.get_water_cooler_pump_level(), 2);
+        assert!(
+            !backend.get_webcam_sw_status(),
+            "SetWebcam(false) must survive uccd restart"
+        );
+        assert!(
+            backend.get_fn_lock_status(),
+            "SetFnLockStatus(true) must be restored to sysfs on uccd restart"
+        );
+        assert!(
+            !backend.get_sensor_data_collection_status(),
+            "SetSensorDataCollectionStatus(false) must survive uccd restart"
+        );
+        assert_eq!(backend.get_monitor_history_horizon(), 1800);
+
+        let settings_val: Value = serde_json::from_str(&backend.get_settings_json()).unwrap();
+        assert_eq!(settings_val["waterCoolerEnabled"].as_bool(), Some(true));
+        assert_eq!(settings_val["dgpuD0Metrics"].as_bool(), Some(false));
+        assert_eq!(settings_val["waterCoolerLed"]["red"].as_i64(), Some(120));
+        assert_eq!(settings_val["waterCoolerLed"]["ledMode"].as_i64(), Some(1));
+
+        // Now explicitly disable water cooler and turn off LED, then verify across another restart.
+        assert!(backend.enable_water_cooler(false));
+        assert!(backend.turn_off_water_cooler_led());
+    }
+
+    // Third daemon session: disabled state must also survive restart.
+    {
+        let (backend, _platform, _lighting) = build_backend(tmp.path(), Arc::clone(&sysfs));
+        backend.activate_hardware();
+        assert!(
+            !backend.is_water_cooler_enabled(),
+            "EnableWaterCooler(false) must survive uccd restart"
+        );
+        let settings_val: Value = serde_json::from_str(&backend.get_settings_json()).unwrap();
+        assert_eq!(settings_val["waterCoolerEnabled"].as_bool(), Some(false));
+        assert_eq!(settings_val["waterCoolerLed"]["off"].as_bool(), Some(true));
+    }
 }

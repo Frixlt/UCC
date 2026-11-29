@@ -519,15 +519,22 @@ impl LiveUccdBackend {
         )));
 
         let history = Arc::new(MetricsHistoryStore::new());
+        if let Some(horizon_s) = settings.monitor_history_horizon_seconds {
+            history.set_horizon_seconds(horizon_s);
+        }
+        let initial_sensor_collection = settings.sensor_data_collection.unwrap_or(true);
+        let initial_dgpu_d0_metrics = settings.dgpu_d0_metrics.unwrap_or(true);
         let nvml = Arc::new(OnceLock::new());
         if let Some(ref existing_nvml) = deps.telemetry_config.nvml {
             let _ = nvml.set(Some(Arc::clone(existing_nvml)));
         }
-        let telemetry = Arc::new(Mutex::new(TelemetryCollector::new(
+        let mut telemetry_collector = TelemetryCollector::new(
             Arc::clone(&deps.sysfs),
             deps.telemetry_config,
             Arc::clone(&history),
-        )));
+        );
+        telemetry_collector.set_dgpu_d0_metrics(initial_dgpu_d0_metrics);
+        let telemetry = Arc::new(Mutex::new(telemetry_collector));
 
         let keyboard_ctrl = KeyboardBacklightController::new(Arc::clone(&deps.lighting_transport));
         let mut lightbar_ctrl = LightbarController::new(Arc::clone(&deps.lighting_transport));
@@ -549,9 +556,15 @@ impl LiveUccdBackend {
             .and_then(|id| settings.get_profile(id))
             .is_some_and(|p| p.fan.enable_water_cooler);
         let initial_wc_enabled = wc_supported
-            && (configured_initial_profile.fan.enable_water_cooler || power_wc_enables_wc);
+            && settings.water_cooler_enabled.unwrap_or(
+                configured_initial_profile.fan.enable_water_cooler || power_wc_enables_wc,
+            );
+        let initial_wc_user_disabled = settings.water_cooler_enabled == Some(false);
 
-        let cooler_ctrl = CoolerController::new();
+        let mut cooler_ctrl = CoolerController::new();
+        if let Some(ref led_val) = settings.water_cooler_led {
+            cooling::apply_saved_wc_led_preference(&mut cooler_ctrl, led_val);
+        }
         let (signal_tx, _) = broadcast::channel(256);
 
         Self {
@@ -579,7 +592,7 @@ impl LiveUccdBackend {
             fan_control_enabled: AtomicBool::new(fan_enabled),
             cooler_controller: Arc::new(Mutex::new(cooler_ctrl)),
             water_cooler_enabled: AtomicBool::new(initial_wc_enabled),
-            water_cooler_user_disabled: AtomicBool::new(false),
+            water_cooler_user_disabled: AtomicBool::new(initial_wc_user_disabled),
             water_cooler_available: AtomicBool::new(wc_supported),
             water_cooler_connected: AtomicBool::new(false),
             cooler_suspending: AtomicBool::new(false),
@@ -593,8 +606,8 @@ impl LiveUccdBackend {
             power_devices: deps.power_devices,
             power_policy: RwLock::new(power_policy),
             lid_controller: Mutex::new(LidController::new(deps.lid_policy)),
-            sensor_data_collection: AtomicBool::new(true),
-            dgpu_d0_metrics: AtomicBool::new(true),
+            sensor_data_collection: AtomicBool::new(initial_sensor_collection),
+            dgpu_d0_metrics: AtomicBool::new(initial_dgpu_d0_metrics),
             shutting_down: Arc::new(AtomicBool::new(false)),
             shutdown_wait_expired: AtomicBool::new(false),
             prime_degraded: AtomicBool::new(false),
@@ -1282,14 +1295,22 @@ impl LiveUccdBackend {
         }
         let prime_ms = prime_started.elapsed().as_millis();
 
-        let (kb_states, lb_val, pd_val) = {
+        let (kb_states, lb_val, pd_val, fn_lock_saved) = {
             let s = self.read_rw(&self.settings);
             (
                 s.keyboard_backlight_states.clone(),
                 s.lightbar.clone(),
                 s.power_devices.clone(),
+                s.fn_lock_enabled,
             )
         };
+        if let Some(fn_lock) = fn_lock_saved {
+            if let Some(path) = self.discover_fn_lock_path() {
+                if !self.shutting_down.load(Ordering::SeqCst) {
+                    let _ = self.sysfs.write(&path, if fn_lock { "1" } else { "0" });
+                }
+            }
+        }
 
         let kbd_started = Instant::now();
         {

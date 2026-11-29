@@ -261,7 +261,24 @@ impl UccdBackend for LiveUccdBackend {
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
-        self.set_webcam_internal(enabled)
+        if !self.set_webcam_internal(enabled) {
+            return false;
+        }
+        let updated = {
+            let mut active = self.write_rw(&self.active_profile);
+            active.webcam.use_status = true;
+            active.webcam.status = enabled;
+            active.clone()
+        };
+        let _ = self.persist_active_profile_and_settings(
+            |_| {},
+            |prof| {
+                prof.webcam.use_status = true;
+                prof.webcam.status = enabled;
+            },
+        );
+        self.emit_profile_changed(&updated);
+        true
     }
 
     fn get_display_brightness(&self) -> i32 {
@@ -1208,11 +1225,22 @@ impl UccdBackend for LiveUccdBackend {
         }
         self.sysfs
             .write(&path, if status { "1" } else { "0" })
-            .map_err(|e| format!("Failed to write Fn-Lock status: {e}"))
+            .map_err(|e| format!("Failed to write Fn-Lock status: {e}"))?;
+        let _ = self.update_settings(|s| {
+            s.fn_lock_enabled = Some(status);
+            Some(())
+        });
+        Ok(())
     }
 
     fn set_sensor_data_collection_status(&self, status: bool) {
         self.sensor_data_collection.store(status, Ordering::SeqCst);
+        if !ucc_config::is_read_only_preview() {
+            let _ = self.update_settings(|s| {
+                s.sensor_data_collection = Some(status);
+                Some(())
+            });
+        }
     }
 
     fn get_sensor_data_collection_status(&self) -> bool {
@@ -1222,6 +1250,12 @@ impl UccdBackend for LiveUccdBackend {
     fn set_dgpu_d0_metrics(&self, status: bool) {
         self.dgpu_d0_metrics.store(status, Ordering::SeqCst);
         self.lock_mutex(&self.telemetry).set_dgpu_d0_metrics(status);
+        if !ucc_config::is_read_only_preview() {
+            let _ = self.update_settings(|s| {
+                s.dgpu_d0_metrics = Some(status);
+                Some(())
+            });
+        }
     }
 
     fn get_nvidia_power_ctrl_default_power_limit(&self) -> i32 {
@@ -1343,7 +1377,20 @@ impl UccdBackend for LiveUccdBackend {
         self.water_cooler_user_disabled
             .store(!enable, Ordering::SeqCst);
         let prev = self.water_cooler_enabled.swap(enable, Ordering::SeqCst);
-        self.write_rw(&self.active_profile).fan.enable_water_cooler = enable;
+        let updated = {
+            let mut active = self.write_rw(&self.active_profile);
+            active.fan.enable_water_cooler = enable;
+            active.clone()
+        };
+        let _ = self.persist_active_profile_and_settings(
+            |s| {
+                s.water_cooler_enabled = Some(enable);
+            },
+            |prof| {
+                prof.fan.enable_water_cooler = enable;
+            },
+        );
+        self.emit_profile_changed(&updated);
         if prev != enable {
             self.emit_signal(DbusSignalEvent::WaterCoolerStatusChanged {
                 status: if enable { "enabled" } else { "disabled" }.to_string(),
@@ -1406,6 +1453,13 @@ impl UccdBackend for LiveUccdBackend {
 
     fn set_monitor_history_horizon(&self, seconds: i32) {
         self.history.set_horizon_seconds(seconds);
+        let clamped = self.history.horizon_seconds();
+        if !ucc_config::is_read_only_preview() {
+            let _ = self.update_settings(|s| {
+                s.monitor_history_horizon_seconds = Some(clamped);
+                Some(())
+            });
+        }
     }
 
     fn get_monitor_history_horizon(&self) -> i32 {
