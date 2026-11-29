@@ -63,6 +63,9 @@ namespace ucc
     static QString formatCpuLimitsSummary( int pl1W, int pl2W, int pl4W, int tccLimitC, const QString &pmscMode );
     static QString formatDGpuLimitsSummary( int ctgpW, int dynamicBoostW );
 
+  public slots:
+    void setWaterCoolerEnableBusy( bool busy );
+
   signals:
     void waterCoolerManualChanged(bool automatic, const QString &message);
     void waterCoolerEnableChanged( bool enabled );
@@ -108,9 +111,11 @@ private slots:
     UccdClient *m_uccdClient = nullptr;
     // DBus interface for water cooler status
     bool m_waterCoolerReadPending = false;
+    quint64 m_waterCoolerReadGen = 0;
     QTimer *m_waterCoolerPollTimer = nullptr;
 
     bool m_driverHealthPending = false;
+    quint64 m_driverHealthReadGen = 0;
     QTimer *m_driverHealthTimer = nullptr;
     QLabel *m_driverHealthBanner = nullptr;
 
@@ -153,6 +158,7 @@ private slots:
     quint64 m_wcFanWriteGen = 0;
     bool m_wcPumpWriteBusy = false;
     quint64 m_wcPumpWriteGen = 0;
+    bool m_wcEnableBusy = false;
     bool m_waterCoolerAutoControl = true;
     bool m_waterCoolerConnected = false;
     QGridLayout *m_waterCoolerGrid = nullptr;

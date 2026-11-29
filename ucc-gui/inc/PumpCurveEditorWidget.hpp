@@ -78,8 +78,11 @@ private:
     QRect m_rubberBandRect;
     QVector<double> m_dragStartTemps;
     double m_dragStartX = 0.0;
+    QSet<int> m_selectionBeforeBand;
 
     QRectF pointRect(const Point &pt) const;
+    void resetInteraction();
+    void dragTo(const QPointF& position);
     QPointF toWidget(const Point &pt) const;
     void sortPoints();
     void enforceOrdering();

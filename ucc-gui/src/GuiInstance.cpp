@@ -1,6 +1,7 @@
 #include "GuiInstance.hpp"
 #include "WindowActivation.hpp"
 #include <QDBusConnection>
+#include <QDBusConnectionInterface>
 #include <QDBusMessage>
 #include <QDBusError>
 #include <QDebug>
@@ -54,6 +55,26 @@ GuiInstance::Result GuiInstance::startOrActivate(bool startMinimized) {
       return Result::Primary;
     }
     bus.unregisterObject(path);
+    if (startMinimized) {
+      auto *iface = bus.interface();
+      if (!iface) {
+        qWarning() << "Could not check existing GUI instance: missing session bus interface";
+        return Result::Error;
+      }
+      const auto registered = iface->isServiceRegistered(QLatin1String(service));
+      if (!registered.isValid()) {
+        qWarning() << "Could not check existing GUI instance:" << registered.error().message();
+        return Result::Error;
+      }
+      if (registered.value()) {
+        return Result::ActivatedExisting;
+      }
+      if (attempt == 0) {
+        continue;
+      }
+      qWarning() << "Could not register or locate an existing GUI instance";
+      return Result::Error;
+    }
     auto request = QDBusMessage::createMethodCall(
       QLatin1String(service), QLatin1String(path), QLatin1String(interfaceName),
       token.isEmpty() ? QStringLiteral("Activate") : QStringLiteral("ActivateWithToken"));

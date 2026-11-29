@@ -104,11 +104,17 @@ where
     T: Into<OsString> + Clone,
 {
     let args_vec: Vec<OsString> = args.into_iter().map(Into::into).collect();
-    let json_requested = args_vec
-        .iter()
-        .skip(1)
-        .take_while(|a| *a != "--")
-        .any(|a| *a == "--json" || *a == "-j");
+    let json_requested = args_vec.iter().skip(1).take_while(|a| *a != "--").any(|a| {
+        a.to_str().is_some_and(|s| {
+            s == "--json"
+                || (s.starts_with('-')
+                    && !s.starts_with("--")
+                    && s[1..]
+                        .bytes()
+                        .take_while(|b| !matches!(b, b'n' | b'i'))
+                        .any(|b| b == b'j'))
+        })
+    });
 
     let cli = match Cli::try_parse_from(&args_vec) {
         Ok(c) => c,

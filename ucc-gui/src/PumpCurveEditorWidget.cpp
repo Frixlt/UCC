@@ -36,10 +36,7 @@ QString PumpCurveEditorWidget::levelLabel(int level) {
 }
 
 void PumpCurveEditorWidget::setPoints(const QVector<Point>& pts) {
-    m_draggedIndex = -1;
-    m_dragStartTemps.clear();
-    m_rubberBandActive = false;
-    m_rubberBandRect = QRect();
+    resetInteraction();
 
     m_points.clear();
     m_points.reserve(pts.size());
@@ -66,11 +63,16 @@ void PumpCurveEditorWidget::setPoints(const QVector<Point>& pts) {
     emit pointsChanged(m_points);
 }
 
-void PumpCurveEditorWidget::setEditable(bool editable) {
+void PumpCurveEditorWidget::resetInteraction() {
     m_draggedIndex = -1;
     m_dragStartTemps.clear();
     m_rubberBandActive = false;
     m_rubberBandRect = QRect();
+    m_selectionBeforeBand.clear();
+}
+
+void PumpCurveEditorWidget::setEditable(bool editable) {
+    resetInteraction();
     m_editable = editable;
     update();
 }
@@ -216,15 +218,15 @@ void PumpCurveEditorWidget::ensureGridCache(const QRectF &plotRect,
         gp.drawText(labelRect, Qt::AlignRight | Qt::AlignVCenter, levelLabel(lvl));
     }
 
-    // X grid/ticks/labels: 20-100 degC every 5 degC
-    for (int i = 0; i <= 16; ++i) {
-        double frac = i / 16.0;
+    // X grid/ticks/labels: 20-100 degC
+    const int tickStep = (logicalSize.width() - left - right) < 850 ? 10 : 5;
+    for (int temp = 20; temp <= 100; temp += tickStep) {
+        double frac = (temp - 20.0) / 80.0;
         qreal x = plotRect.left() + frac * plotRect.width();
         qreal xx = qRound(x) + 0.5;
         gp.setPen(gridColor);
         gp.drawLine(QPointF(xx, qRound(plotRect.top()) + 0.5),
                     QPointF(xx, qRound(plotRect.bottom()) + 0.5));
-        int temp = 20 + i * 5;
         gp.setPen(labelColor);
         QRectF labelRect(xx - 20, plotRect.bottom() + 12, 40, 20);
         gp.drawText(labelRect, Qt::AlignHCenter | Qt::AlignTop,
@@ -415,6 +417,7 @@ void PumpCurveEditorWidget::paintEvent(QPaintEvent*) {
 
 void PumpCurveEditorWidget::mousePressEvent(QMouseEvent* e) {
     if (!m_editable || e->button() != Qt::LeftButton) return;
+    resetInteraction();
     m_ctrlHeld = (e->modifiers() & Qt::ControlModifier);
 
     int hitIndex = -1;
@@ -431,6 +434,8 @@ void PumpCurveEditorWidget::mousePressEvent(QMouseEvent* e) {
                 m_selectedIndices.remove(hitIndex);
             else
                 m_selectedIndices.insert(hitIndex);
+            update();
+            return;
         } else {
             if (!m_selectedIndices.contains(hitIndex)) {
                 m_selectedIndices.clear();
@@ -449,6 +454,7 @@ void PumpCurveEditorWidget::mousePressEvent(QMouseEvent* e) {
     // Rubber band
     if (!m_ctrlHeld)
         m_selectedIndices.clear();
+    m_selectionBeforeBand = m_selectedIndices;
     m_rubberBandActive = true;
     m_rubberBandOrigin = e->pos();
     m_rubberBandRect = QRect();
@@ -460,8 +466,7 @@ void PumpCurveEditorWidget::mouseMoveEvent(QMouseEvent* e) {
 
     if (m_rubberBandActive) {
         m_rubberBandRect = QRect(m_rubberBandOrigin, e->pos()).normalized();
-        if (!m_ctrlHeld)
-            m_selectedIndices.clear();
+        m_selectedIndices = m_selectionBeforeBand;
         for (int i = 0; i < m_points.size(); ++i) {
             QPointF wp = toWidget(m_points[i]);
             if (m_rubberBandRect.contains(wp.toPoint()))
@@ -472,12 +477,17 @@ void PumpCurveEditorWidget::mouseMoveEvent(QMouseEvent* e) {
     }
 
     if (m_draggedIndex < 0) return;
+    dragTo(e->position());
+}
+
+void PumpCurveEditorWidget::dragTo(const QPointF& position) {
+    if (m_draggedIndex < 0 || m_dragStartTemps.size() != m_points.size()) return;
 
     // Drag horizontally (temperature only; levels are fixed 1..3)
     const int left = 80, right = 20;
     const double plotW = std::max(1.0, static_cast<double>(width() - left - right));
-    if (!std::isfinite(m_dragStartX) || m_dragStartTemps.size() != m_points.size()) return;
-    double deltaX = e->pos().x() - m_dragStartX;
+    if (!std::isfinite(position.x()) || !std::isfinite(m_dragStartX)) return;
+    double deltaX = position.x() - m_dragStartX;
     double deltaTemp = deltaX / plotW * 80.0;
 
     for (int i = 0; i < m_points.size(); ++i)
@@ -496,11 +506,11 @@ void PumpCurveEditorWidget::mouseMoveEvent(QMouseEvent* e) {
 
 void PumpCurveEditorWidget::mouseReleaseEvent(QMouseEvent* e) {
     if (e->button() != Qt::LeftButton) return;
+    if (m_draggedIndex >= 0) dragTo(e->position());
     if (m_rubberBandActive) {
         m_rubberBandActive = false;
         m_rubberBandRect = QRect();
         update();
     }
-    m_draggedIndex = -1;
-    m_dragStartTemps.clear();
+    resetInteraction();
 }

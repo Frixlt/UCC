@@ -141,6 +141,7 @@ fn is_running_as_root() -> bool {
 struct DaemonSnapshot {
     profile_ids: Vec<String>,
     profile_names: Vec<String>,
+    profiles_complete: bool,
     active_idx: Option<usize>,
     wc_supported: Option<bool>,
     wc_enabled: Option<bool>,
@@ -284,11 +285,15 @@ async fn fetch_snapshot(
     );
 
     let mut any_ok = false;
+    let mut default_ok = false;
+    let mut custom_ok = false;
+    let mut fallback_ok = false;
     let mut list = Vec::new();
     match default_res {
         None => return Err("shutdown requested".to_string()),
         Some(Ok(raw)) => {
             any_ok = true;
+            default_ok = true;
             parse_profiles_json(&raw, &mut list);
         }
         Some(Err(_)) => {}
@@ -297,6 +302,7 @@ async fn fetch_snapshot(
         None => return Err("shutdown requested".to_string()),
         Some(Ok(raw)) => {
             any_ok = true;
+            custom_ok = true;
             parse_profiles_json(&raw, &mut list);
         }
         Some(Err(_)) => {}
@@ -306,20 +312,24 @@ async fn fetch_snapshot(
             None => return Err("shutdown requested".to_string()),
             Some(Ok(raw)) => {
                 any_ok = true;
+                fallback_ok = true;
                 parse_profiles_json(&raw, &mut list);
             }
             Some(Err(_)) => {}
         }
     }
 
+    let mut settings_ok = false;
     let bound_ids = match settings_res {
         None => return Err("shutdown requested".to_string()),
         Some(Ok(raw)) => {
             any_ok = true;
+            settings_ok = true;
             parse_bound_profile_ids(&raw)
         }
         Some(Err(_)) => Vec::new(),
     };
+    let profiles_complete = ((default_ok && custom_ok) || fallback_ok) && settings_ok;
 
     let active_id = match active_res {
         None => return Err("shutdown requested".to_string()),
@@ -357,10 +367,9 @@ async fn fetch_snapshot(
     };
 
     let wc_supported = match (wc_supported_flag, wc_available_flag) {
-        (Some(s), Some(a)) => Some(s || a),
-        (Some(s), None) => Some(s),
-        (None, Some(a)) => Some(a),
-        (None, None) => None,
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), Some(false)) => Some(false),
+        _ => None,
     };
 
     let wc_enabled = match wc_enabled_res {
@@ -389,6 +398,7 @@ async fn fetch_snapshot(
     Ok(DaemonSnapshot {
         profile_ids,
         profile_names,
+        profiles_complete,
         active_idx,
         wc_supported,
         wc_enabled,
@@ -537,6 +547,9 @@ async fn main() {
                         continue;
                     }
                 };
+                if !connected {
+                    continue;
+                }
                 match outcome {
                     WriteRpcOutcome::SelectProfile { idx, id, res } => {
                         if !id.is_empty() {
@@ -620,7 +633,9 @@ async fn main() {
                     match fetch_snapshot(proxy, &shutdown_rx).await {
                         Ok(next) => {
                             let mut merged = next;
-                            if merged.profile_names.is_empty() && !state.profile_names.is_empty() {
+                            if (!merged.profiles_complete || merged.profile_names.is_empty())
+                                && !state.profile_names.is_empty()
+                            {
                                 merged.profile_ids = state.profile_ids.clone();
                                 merged.profile_names = state.profile_names.clone();
                                 merged.active_idx = state.active_idx;
@@ -723,14 +738,14 @@ async fn main() {
                                 }
                                 warn!("Lost connection to uccd; waiting to reconnect");
                             }
-                            write_tasks.abort_all();
+                            write_tasks.shutdown().await;
                             conn_pair = None;
                         }
                     }
                 } else if connected {
                     connected = false;
                     fan_auto = true;
-                    write_tasks.abort_all();
+                    write_tasks.shutdown().await;
                     if handle
                         .update(|tray| {
                             tray.set_daemon_connected(false);

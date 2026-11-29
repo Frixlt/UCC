@@ -25,7 +25,7 @@ pub async fn run_cooler(
                 let out = json!({
                     "supported": wc.supported,
                     "connected": wc.connected,
-                    "enabled": wc.enabled.unwrap_or(false),
+                    "enabled": if wc.supported { json!(wc.enabled) } else { json!(false) },
                     "fanSpeed": wc.fan_speed,
                     "pumpLevel": wc.pump_level,
                 });

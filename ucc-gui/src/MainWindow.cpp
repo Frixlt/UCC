@@ -819,6 +819,8 @@ void MainWindow::connectFanControlTab()
   // FanControlTab toggle -> D-Bus + sync dashboard checkbox
   connect( m_fanControlTab, &FanControlTab::waterCoolerEnableChanged,
            m_dashboardTab, &DashboardTab::setWaterCoolerEnabled );
+  connect( m_fanControlTab, &FanControlTab::waterCoolerEnableBusyChanged,
+           m_dashboardTab, &DashboardTab::setWaterCoolerEnableBusy );
   // DashboardTab toggle -> FanControlTab async handler (syncs back via waterCoolerEnableChanged)
   connect( m_dashboardTab, &DashboardTab::waterCoolerEnableChanged,
            this, [this]( bool enabled ) {
@@ -3185,6 +3187,7 @@ void MainWindow::applyTccCapabilities( bool supported, int minC, int maxC )
 
 void MainWindow::fetchStartupCapabilities()
 {
+  const quint64 gen = ++m_capabilitiesGen;
   m_cTGPAdjustmentSupported = false;
   m_nvidiaPowerCtrlAvailable = false;
   m_gpuDefaultPowerLimit = 0;
@@ -3217,8 +3220,8 @@ void MainWindow::fetchStartupCapabilities()
   refreshModeButtonAction();
   refreshMuxState();
 
-  readUccdBatch( this, capabilityMethods, [this]( const QVariantMap &values ) {
-    if ( m_closing )
+  readUccdBatch( this, capabilityMethods, [this, gen]( const QVariantMap &values ) {
+    if ( m_closing || gen != m_capabilitiesGen || !m_UccdClient || !m_UccdClient->isConnected() )
       return;
 
     if ( values.contains( QStringLiteral( "GetWaterCoolerSupported" ) )
@@ -3895,6 +3898,10 @@ void MainWindow::onKeyboardProfileComboRenamed()
   if ( idx < 0 ) return;
 
   QString oldName = m_keyboardProfileCombo->itemText( idx );
+  if ( readOnlyPreview || !m_UccdClient || !m_UccdClient->isConnected() ) {
+    m_keyboardProfileCombo->setEditText( oldName );
+    return;
+  }
   QString newName = m_keyboardProfileCombo->currentText().trimmed();
 
   if ( newName.isEmpty() || newName == oldName ) {
@@ -3992,7 +3999,14 @@ void MainWindow::onRemoveFanProfileClicked()
           if ( m_profileFanProfileCombo ) {
             int idx2 = m_profileFanProfileCombo->findData( fanProfileId );
             if ( idx2 == -1 ) idx2 = m_profileFanProfileCombo->findText( currentProfile );
-            if ( idx2 != -1 ) m_profileFanProfileCombo->removeItem( idx2 );
+            if ( idx2 != -1 ) {
+              if ( idx2 != m_profileFanProfileCombo->currentIndex() ) {
+                const QSignalBlocker blocker( m_profileFanProfileCombo );
+                m_profileFanProfileCombo->removeItem( idx2 );
+              } else {
+                m_profileFanProfileCombo->removeItem( idx2 );
+              }
+            }
           }
           statusBar()->showMessage( QString("Fan profile '%1' removed").arg(currentProfile) );
         } else {
@@ -4162,6 +4176,7 @@ void MainWindow::onUccdConnectionChanged( bool connected )
 
   if ( !connected )
   {
+    ++m_capabilitiesGen;
     ++m_muxGen;
     if ( m_muxBusy && m_muxBootModeCombo && !m_lastMuxBootMode.isEmpty() )
     {
@@ -4209,11 +4224,24 @@ void MainWindow::onUccdConnectionChanged( bool connected )
 
   updateCtgpVisibility();
 
+  if ( m_cpuCoresSlider && m_UccdClient )
+  {
+    const int nCores = m_UccdClient->getCpuCoreCount().value_or( 0 );
+    if ( nCores >= 1 )
+    {
+      const QSignalBlocker blocker( m_cpuCoresSlider );
+      m_cpuCoresSlider->setMaximum( nCores );
+    }
+  }
+
   // Repopulate driver-reported option lists
   reloadFanProfiles();
   populateGovernorCombo();
   populateEppCombo();
   refreshKeyboardLightingState();
+
+  if ( !m_currentLoadedProfile.isEmpty() && !m_profileChanged && !m_saveInProgress )
+    loadProfileDetails( m_currentLoadedProfile );
 
   // Refresh button/widget enabled states
   updateButtonStates();

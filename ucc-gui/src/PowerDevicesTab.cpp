@@ -230,7 +230,8 @@ void PowerDevicesTab::reload() {
 }
 
 void PowerDevicesTab::reloadAsync() {
-  if(!m_client) {
+  if(!m_client || !m_client->isConnected()) {
+    ++m_generation;
     m_available=false;
     setControlsEnabled(false);
     m_status->setText(QStringLiteral("Service unavailable"));
@@ -246,7 +247,7 @@ void PowerDevicesTab::reloadAsync() {
         ? QJsonDocument::fromJson(settingsIt.value().toString().toUtf8())
         : QJsonDocument();
       applySettingsDocument(document);
-      if(document.isObject()) {
+      if(m_available) {
         if(const auto statusIt=values.constFind(QStringLiteral("GetPowerDeviceStatusJSON")); statusIt!=values.constEnd())
           showStatus(statusIt.value().toString());
       }

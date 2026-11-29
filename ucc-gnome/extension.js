@@ -760,8 +760,9 @@ class UccIndicator extends PanelMenu.Button {
             const isActive = id === s.activeKeyboardProfileId;
             const row = this._makeChooserRow(name, isActive, async () => {
                 const generation = this._connectionGeneration;
+                const seq = (this._kbProfileReqSeq = (this._kbProfileReqSeq ?? 0) + 1);
                 const ok = await this._applyKeyboardProfile(id);
-                if (!ok || this._destroyed || generation !== this._connectionGeneration) return;
+                if (!ok || this._destroyed || generation !== this._connectionGeneration || seq !== this._kbProfileReqSeq) return;
                 s.activeKeyboardProfileId = id;
                 this._rebuildKeyboardProfileButtons();
             });

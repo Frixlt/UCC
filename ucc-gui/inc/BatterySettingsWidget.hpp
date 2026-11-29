@@ -39,7 +39,7 @@ public:
   }
   void reload(const QString& statusOverride={}) {
     const auto generation=++m_generation;
-    if(!m_client) {
+    if(!m_client || !m_client->isConnected()) {
       m_apply->setEnabled(false);
       setStatusText(statusOverride.isEmpty() ? QStringLiteral("Service unavailable") : statusOverride);
       return;

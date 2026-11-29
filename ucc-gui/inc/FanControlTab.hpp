@@ -108,6 +108,11 @@ signals:
   void wcFanPointsChanged( const QVector<FanCurveEditorWidget::Point> &points );
   void pumpPointsChanged( const QVector<PumpCurveEditorWidget::Point> &points );
   void waterCoolerEnableChanged( bool enabled );
+  void waterCoolerEnableBusyChanged( bool busy );
+
+protected:
+  void showEvent( QShowEvent *event ) override;
+  void hideEvent( QHideEvent *event ) override;
 
 private slots:
   // Water cooler hardware slots
@@ -162,11 +167,13 @@ private:
 
   bool m_autoControl = true;
   bool m_waterCoolerReadPending = false;
+  quint64 m_waterCoolerReadGen = 0;
   bool m_waterCoolerSupported = false;
   bool m_waterCoolerMode = false;
 
   bool m_wcEnableBusy = false;
   quint64 m_wcEnableGen = 0;
+  bool m_lastAppliedWcEnabled = WATER_COOLER_INITIAL_STATE;
   bool m_wcPumpBusy = false;
   quint64 m_wcPumpGen = 0;
   int m_lastAppliedPumpIndex = 0;

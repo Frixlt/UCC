@@ -11,6 +11,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QColorDialog>
+#include <QPointer>
 #include <QWheelEvent>
 namespace ucc {
 namespace {
@@ -60,8 +61,16 @@ LightbarTab::LightbarTab(UccdClient *client,QWidget *parent):QWidget(parent),m_c
     mode.custom=new QPushButton("Choose custom color");form->addRow(QString(),mode.custom);
     connect(mode.custom,&QPushButton::clicked,this,[this,i] {
       if(readOnlyPreview || m_saving) return;
-      auto &current=m_modes[static_cast<size_t>(i)];const auto picked=QColorDialog::getColor(current.rgb,this,"Lightbar color");
-      if(picked.isValid()) {current.rgb=picked;current.custom->setText("Custom: "+picked.name());current.color->setCurrentIndex(current.color->findData("custom"));}
+      const QPointer<LightbarTab> self(this);
+      const QColor initial=m_modes[static_cast<size_t>(i)].rgb;
+      const auto picked=QColorDialog::getColor(initial,this,"Lightbar color");
+      if(!self || self->m_saving) return;
+      if(picked.isValid()) {
+        auto &current=self->m_modes[static_cast<size_t>(i)];
+        current.rgb=picked;
+        current.custom->setText("Custom: "+picked.name());
+        current.color->setCurrentIndex(current.color->findData("custom"));
+      }
     });
     tabs->addTab(page,tabTitles[i]);
   }
@@ -216,16 +225,24 @@ void LightbarTab::save() {
   setStatusText(QStringLiteral("Saving lightbar settings..."));
   readUccdAsync(this,QStringLiteral("GetLightbarSettingsJSON"),{},[this,gen,localSettings](std::optional<QVariant> latestVal) {
     if(gen!=m_generation) return;
-    auto merged=localSettings;
-    if(latestVal) {
-      const auto latestDoc=QJsonDocument::fromJson(latestVal->toString().toUtf8());
-      if(latestDoc.isObject() && latestDoc.object().contains(QStringLiteral("lid_logo")))
-        merged[QStringLiteral("lid_logo")]=latestDoc.object().value(QStringLiteral("lid_logo"));
+    const auto latestDoc=latestVal
+      ? QJsonDocument::fromJson(latestVal->toString().toUtf8())
+      : QJsonDocument();
+    if(!latestVal || !latestDoc.isObject()) {
+      m_saving=false;
+      setControlsEnabled(m_available);
+      const QString text=QStringLiteral("Could not read current lightbar settings before saving");
+      setStatusText(text);
+      emit message(text);
+      return;
     }
-    m_settings=merged;
+    auto merged=localSettings;
+    if(latestDoc.object().contains(QStringLiteral("lid_logo")))
+      merged[QStringLiteral("lid_logo")]=latestDoc.object().value(QStringLiteral("lid_logo"));
     const auto payload=QJsonDocument(merged).toJson(QJsonDocument::Compact).toStdString();
-    m_client->setLightbarSettingsJSONAsync(payload,this,[this,gen](bool ok,const QString &errMsg) {
+    m_client->setLightbarSettingsJSONAsync(payload,this,[this,gen,merged](bool ok,const QString &errMsg) {
       if(gen!=m_generation) return;
+      if(ok) m_settings=merged;
       readUccdAsync(this,QStringLiteral("GetLightbarStatusJSON"),{},[this,gen,ok,errMsg](std::optional<QVariant> val) {
         if(gen!=m_generation) return;
         m_saving=false;
@@ -241,7 +258,7 @@ void LightbarTab::save() {
         } else {
           setControlsEnabled(m_available);
           const QString statusErr=status[QStringLiteral("error")].toString();
-          const QString err=statusErr.isEmpty() ? errMsg : statusErr;
+          const QString err=errMsg.isEmpty() ? statusErr : errMsg;
           const QString text=err.isEmpty() ? QStringLiteral("Lightbar settings could not be saved") : QStringLiteral("Lightbar settings could not be applied: %1").arg(err);
           setStatusText(text);
           emit message(text);
@@ -278,8 +295,14 @@ LogoTab::LogoTab(UccdClient *client,QWidget *parent):QWidget(parent),m_client(cl
   m_colorButton=new QPushButton("Color: #ffffff");m_colorButton->setObjectName("lidLogoColor");form->addRow("Color",m_colorButton);
   connect(m_colorButton,&QPushButton::clicked,this,[this] {
     if(readOnlyPreview || m_saving) return;
-    const auto picked=QColorDialog::getColor(m_rgb,this,"Lid logo color");
-    if(picked.isValid()) {m_rgb=picked;m_colorButton->setText("Color: "+picked.name());}
+    const QPointer<LogoTab> self(this);
+    const QColor initial=m_rgb;
+    const auto picked=QColorDialog::getColor(initial,this,"Lid logo color");
+    if(!self || self->m_saving) return;
+    if(picked.isValid()) {
+      self->m_rgb=picked;
+      self->m_colorButton->setText("Color: "+picked.name());
+    }
   });
   layout->addWidget(card);
 
@@ -392,16 +415,23 @@ void LogoTab::save() {
   setStatusText(QStringLiteral("Saving lid logo settings..."));
   readUccdAsync(this,QStringLiteral("GetLightbarSettingsJSON"),{},[this,gen,logo](std::optional<QVariant> latestVal) {
     if(gen!=m_generation) return;
-    auto merged=m_settings;
-    if(latestVal) {
-      const auto latestDoc=QJsonDocument::fromJson(latestVal->toString().toUtf8());
-      if(latestDoc.isObject() && latestDoc.object()[QStringLiteral("power_settings")].isObject()) merged=latestDoc.object();
+    const auto latestDoc=latestVal
+      ? QJsonDocument::fromJson(latestVal->toString().toUtf8())
+      : QJsonDocument();
+    if(!latestVal || !latestDoc.isObject() || !latestDoc.object()[QStringLiteral("power_settings")].isObject()) {
+      m_saving=false;
+      setControlsEnabled(true);
+      const QString text=QStringLiteral("Could not read current lightbar settings before saving");
+      setStatusText(text);
+      emit message(text);
+      return;
     }
+    auto merged=latestDoc.object();
     merged[QStringLiteral("lid_logo")]=logo;
-    m_settings=merged;
     const auto payload=QJsonDocument(merged).toJson(QJsonDocument::Compact).toStdString();
-    m_client->setLightbarSettingsJSONAsync(payload,this,[this,gen](bool ok,const QString &errMsg) {
+    m_client->setLightbarSettingsJSONAsync(payload,this,[this,gen,merged](bool ok,const QString &errMsg) {
       if(gen!=m_generation) return;
+      if(ok) m_settings=merged;
       readUccdAsync(this,QStringLiteral("GetLightbarStatusJSON"),{},[this,gen,ok,errMsg](std::optional<QVariant> val) {
         if(gen!=m_generation) return;
         m_saving=false;
@@ -417,7 +447,7 @@ void LogoTab::save() {
         } else {
           setControlsEnabled(true);
           const QString statusErr=status[QStringLiteral("error")].toString();
-          const QString err=statusErr.isEmpty() ? errMsg : statusErr;
+          const QString err=errMsg.isEmpty() ? statusErr : errMsg;
           const QString text=err.isEmpty() ? QStringLiteral("Lid logo settings could not be applied") : QStringLiteral("Lid logo error: %1").arg(err);
           setStatusText(text);
           emit message(text);

@@ -33,10 +33,15 @@ pub async fn run_status(client: &CliClient, json_mode: bool) -> Result<(), i32> 
         && cpu.frequency.is_none()
         && cpu.power.is_none()
         && cpu.fan_percent.is_none()
+        && cpu.fan_rpm.is_none()
         && gpu.temperature.is_none()
         && gpu.frequency.is_none()
         && gpu.power.is_none()
+        && gpu.fan_percent.is_none()
+        && gpu.fan_rpm.is_none()
         && igpu.temperature.is_none()
+        && igpu.frequency.is_none()
+        && igpu.power.is_none()
         && hw.display_brightness.is_none()
         && hw.webcam_enabled.is_none()
         && hw.fn_lock.is_none()
@@ -181,7 +186,7 @@ pub async fn run_status(client: &CliClient, json_mode: bool) -> Result<(), i32> 
         outln!()?;
         outln!("--- Water Cooler ---")?;
         print_val_bool("Enabled:", wc.enabled)?;
-        if wc.enabled.unwrap_or(false) {
+        if wc.connected || wc.enabled.unwrap_or(false) {
             print_val_opt("Fan speed:", wc.fan_speed, "%")?;
             print_val_opt("Pump level:", wc.pump_level, "")?;
         }

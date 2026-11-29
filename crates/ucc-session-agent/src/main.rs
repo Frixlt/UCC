@@ -842,14 +842,9 @@ async fn main() {
                 None
             };
             if sub_ok {
-                profile_stream = p_stream;
-                policy_stream = pol_stream;
-                dev_status_stream = dev_stream;
-                owner_stream = own_stream;
-                uccd_owner = owner_name;
-                true
+                Some((p_stream, pol_stream, dev_stream, own_stream, owner_name))
             } else {
-                false
+                None
             }
         }};
     }
@@ -861,43 +856,50 @@ async fn main() {
             return;
         }
         Some(Ok((conn, proxy))) => {
-            match hydrate_uccd_state(
-                &proxy,
-                &shutdown_rx,
-                &mut power_alert,
-                &mut lid_handler,
-                &mut state,
-            )
-            .await
-            {
-                None => {
+            if let Some((p_stream, pol_stream, dev_stream, own_stream, owner_name)) =
+                subscribe_uccd_streams!(conn, proxy, {
                     shutdown_task.abort();
                     return;
-                }
-                Some(hr) if hr.any_ok => {
-                    if subscribe_uccd_streams!(conn, proxy, {
+                })
+            {
+                match hydrate_uccd_state(
+                    &proxy,
+                    &shutdown_rx,
+                    &mut power_alert,
+                    &mut lid_handler,
+                    &mut state,
+                )
+                .await
+                {
+                    None => {
                         shutdown_task.abort();
                         return;
-                    }) {
+                    }
+                    Some(hr) if hr.any_ok => {
+                        profile_stream = p_stream;
+                        policy_stream = pol_stream;
+                        dev_status_stream = dev_stream;
+                        owner_stream = own_stream;
+                        uccd_owner = owner_name;
                         uccd_conn = Some((conn, proxy));
                         uccd_backoff.reset();
-                    } else {
+                    }
+                    Some(_) => {
                         let delay = uccd_backoff.next_delay();
                         warn!(
-                            "Failed to subscribe to uccd signals at startup; retrying in {:?}",
+                            "uccd D-Bus service unavailable at startup; retrying in {:?}",
                             delay
                         );
                         uccd_reconnect_at = Some(tokio::time::Instant::now() + delay);
                     }
                 }
-                Some(_) => {
-                    let delay = uccd_backoff.next_delay();
-                    warn!(
-                        "uccd D-Bus service unavailable at startup; retrying in {:?}",
-                        delay
-                    );
-                    uccd_reconnect_at = Some(tokio::time::Instant::now() + delay);
-                }
+            } else {
+                let delay = uccd_backoff.next_delay();
+                warn!(
+                    "Failed to subscribe to uccd signals at startup; retrying in {:?}",
+                    delay
+                );
+                uccd_reconnect_at = Some(tokio::time::Instant::now() + delay);
             }
         }
         Some(Err(())) => {
@@ -1034,46 +1036,56 @@ async fn main() {
                 match run_rpc_or_shutdown(&shutdown_rx, connect_uccd()).await {
                     None => break,
                     Some(Ok((conn, proxy))) => {
-                        match hydrate_uccd_state(
-                            &proxy,
-                            &shutdown_rx,
-                            &mut power_alert,
-                            &mut lid_handler,
-                            &mut state,
-                        )
-                        .await
+                        if let Some((p_stream, pol_stream, dev_stream, own_stream, owner_name)) =
+                            subscribe_uccd_streams!(conn, proxy, break)
                         {
-                            None => break,
-                            Some(hr) if hr.any_ok => {
-                                if hr.power_changed {
-                                    power_notice_deadline = Some(
-                                        tokio::time::Instant::now() + Duration::from_millis(800),
-                                    );
-                                }
-                                if hr.refresh_invalidated {
-                                    state
-                                        .invalidate_pending_refresh(notif_proxy.as_ref(), true)
-                                        .await;
-                                }
-                                if subscribe_uccd_streams!(conn, proxy, break) {
+                            match hydrate_uccd_state(
+                                &proxy,
+                                &shutdown_rx,
+                                &mut power_alert,
+                                &mut lid_handler,
+                                &mut state,
+                            )
+                            .await
+                            {
+                                None => break,
+                                Some(hr) if hr.any_ok => {
+                                    if hr.power_changed {
+                                        power_notice_deadline = Some(
+                                            tokio::time::Instant::now()
+                                                + Duration::from_millis(800),
+                                        );
+                                    }
+                                    if hr.refresh_invalidated {
+                                        state
+                                            .invalidate_pending_refresh(notif_proxy.as_ref(), true)
+                                            .await;
+                                    }
+                                    profile_stream = p_stream;
+                                    policy_stream = pol_stream;
+                                    dev_status_stream = dev_stream;
+                                    owner_stream = own_stream;
+                                    uccd_owner = owner_name;
                                     uccd_conn = Some((conn, proxy));
                                     uccd_backoff.reset();
                                     consecutive_rpc_errors = 0;
-                                    info!("Connected to uccd D-Bus service and subscribed to signal streams");
-                                    state.schedule_refresh_check(&comp_tx);
-                                } else {
-                                    let delay = uccd_backoff.next_delay();
-                                    warn!(
-                                        "Failed to subscribe to uccd signals on reconnect; retrying in {:?}",
-                                        delay
+                                    info!(
+                                        "Connected to uccd D-Bus service and subscribed to signal streams"
                                     );
+                                    state.schedule_refresh_check(&comp_tx);
+                                }
+                                Some(_) => {
+                                    let delay = uccd_backoff.next_delay();
                                     uccd_reconnect_at = Some(tokio::time::Instant::now() + delay);
                                 }
                             }
-                            Some(_) => {
-                                let delay = uccd_backoff.next_delay();
-                                uccd_reconnect_at = Some(tokio::time::Instant::now() + delay);
-                            }
+                        } else {
+                            let delay = uccd_backoff.next_delay();
+                            warn!(
+                                "Failed to subscribe to uccd signals on reconnect; retrying in {:?}",
+                                delay
+                            );
+                            uccd_reconnect_at = Some(tokio::time::Instant::now() + delay);
                         }
                     }
                     Some(Err(())) => {

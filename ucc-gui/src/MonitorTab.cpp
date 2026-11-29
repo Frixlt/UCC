@@ -449,7 +449,8 @@ void MonitorTab::setMonitoringActive( bool active )
     // initial render cost to m_windowSeconds worth of points.
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
     m_lastTimestamp = now - m_fetchTimer.interval() - static_cast< qint64 >( m_windowSeconds ) * 1000;
-    sampleAndUpdateCoreLoad();
+    if ( !m_client )
+      sampleAndUpdateCoreLoad();
     fetchData();
     m_fetchTimer.start();
     m_unifiedChartView->setFocus();  // Immediate key events (crosshair Ctrl)
@@ -751,7 +752,8 @@ void MonitorTab::setTimeWindow( int seconds )
       m_coreLoadGrid->clearLoads();
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
     m_lastTimestamp = now - m_fetchTimer.interval() - static_cast< qint64 >( m_windowSeconds ) * 1000;
-    sampleAndUpdateCoreLoad();
+    if ( !m_client )
+      sampleAndUpdateCoreLoad();
     fetchData();
     updateAxes();
   }
@@ -1897,6 +1899,9 @@ void MonitorTab::applyZoomRect( const QRect &viewportRect )
       std::min( bottomRight.x(), plotArea.right() ),
       std::min( bottomRight.y(), plotArea.bottom() ) );
 
+  if ( clampedBR.x() <= clampedTL.x() || clampedBR.y() <= clampedTL.y() )
+    return;
+
   const QPointF dataMin = m_unifiedChart->mapToValue( clampedTL );
   const QPointF dataMax = m_unifiedChart->mapToValue( clampedBR );
 
@@ -2459,7 +2464,8 @@ void MonitorTab::sampleAndUpdateCoreLoad()
       continue;
 
     quint64 total = 0;
-    for ( int col = 1; col < parts.size(); ++col )
+    const int maxCol = std::min< int >( static_cast< int >( parts.size() ), 9 );
+    for ( int col = 1; col < maxCol; ++col )
       total += parts[ col ].toULongLong();
     const quint64 idle = parts[ 4 ].toULongLong();
     const quint64 iowait = ( parts.size() > 5 ) ? parts[ 5 ].toULongLong() : 0ULL;

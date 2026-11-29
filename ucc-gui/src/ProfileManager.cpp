@@ -105,6 +105,8 @@ ProfileManager::ProfileManager( UccdClient *client, QObject *parent )
     ++m_activeProfileRequestSeq;
     ++m_profileMutationSeq;
     ++m_stateMapSeq;
+    ++m_customFanProfilesGen;
+    ++m_customKeyboardProfilesGen;
     m_connected = connected;
     if ( connected )
     {
@@ -114,9 +116,9 @@ ProfileManager::ProfileManager( UccdClient *client, QObject *parent )
       loadCustomFanProfilesFromSettings();
       loadCustomProfilesFromSettings();
       loadCustomKeyboardProfilesFromSettings();
-      updateProfiles( true );
       emit customFanProfilesChanged();
       emit customKeyboardProfilesChanged();
+      updateProfiles( true );
     }
     emit connectedChanged();
   } );
@@ -758,6 +760,7 @@ void ProfileManager::setBatchStateMapAsync( const std::map< QString, QString > &
     stdEntries[state.toStdString()] = profileId.toStdString();
 
   const quint64 stateSeq = ++m_stateMapSeq;
+  ++m_inFlightStateMapMutations;
   QPointer< ProfileManager > self( this );
   QPointer< QObject > ctxGuard( context );
   const bool hasCtx = ( context != nullptr );
@@ -765,8 +768,10 @@ void ProfileManager::setBatchStateMapAsync( const std::map< QString, QString > &
     [this, self, ctxGuard, hasCtx, stateSeq, entries, cb = std::move( callback )]( bool ok, const QString &err ) {
       if ( !self )
         return;
+      if ( m_inFlightStateMapMutations > 0 )
+        --m_inFlightStateMapMutations;
       auto reloadStateMapAndFinish = [this, self, ctxGuard, hasCtx, cb]( bool resultOk, const QString &resultErr ) {
-        const quint64 reloadSeq = m_stateMapSeq;
+        const quint64 reloadSeq = ++m_stateMapSeq;
         readUccdAsync( this, QStringLiteral( "GetSettingsJSON" ), {},
           [this, self, ctxGuard, hasCtx, reloadSeq, resultOk, resultErr, cb]( std::optional< QVariant > val ) {
             if ( !self )
@@ -789,7 +794,7 @@ void ProfileManager::setBatchStateMapAsync( const std::map< QString, QString > &
       if ( !ok )
       {
         emit error( err.isEmpty() ? QStringLiteral( "Failed to update power state assignments via uccd" ) : err );
-        if ( stateSeq != m_stateMapSeq )
+        if ( stateSeq != m_stateMapSeq || m_inFlightStateMapMutations > 0 )
         {
           reloadStateMapAndFinish( false, err );
           return;
@@ -798,11 +803,12 @@ void ProfileManager::setBatchStateMapAsync( const std::map< QString, QString > &
           cb( false, err );
         return;
       }
-      if ( stateSeq != m_stateMapSeq )
+      if ( stateSeq != m_stateMapSeq || m_inFlightStateMapMutations > 0 )
       {
         reloadStateMapAndFinish( true, QString() );
         return;
       }
+      ++m_stateMapSeq;
       for ( const auto &[state, profileId] : entries )
       {
         if ( profileId.isEmpty() )
@@ -869,6 +875,7 @@ void ProfileManager::loadCustomFanProfilesFromSettings()
   auto jsonOpt = m_client->getCustomFanProfiles();
   if ( !jsonOpt ) return;
 
+  ++m_customFanProfilesGen;
   parseNamedJsonArray(
     QByteArray::fromRawData( jsonOpt->data(), static_cast< qsizetype >( jsonOpt->size() ) ),
     m_customFanProfilesData, &m_customFanProfiles );
@@ -937,6 +944,7 @@ void ProfileManager::loadCustomKeyboardProfilesFromSettings()
 
   if ( auto jsonOpt = m_client->getCustomKeyboardProfiles() )
   {
+    ++m_customKeyboardProfilesGen;
     parseNamedJsonArray(
       QByteArray::fromRawData( jsonOpt->data(), static_cast< qsizetype >( jsonOpt->size() ) ),
       m_customKeyboardProfilesData, &m_customKeyboardProfiles );
@@ -1146,8 +1154,8 @@ void ProfileManager::reloadCustomFanProfilesAsync( std::function< void() > done 
       if ( gen == m_customFanProfilesGen && val )
       {
         parseNamedJsonArray( val->toString().toUtf8(), m_customFanProfilesData, &m_customFanProfiles );
+        emit customFanProfilesChanged();
       }
-      emit customFanProfilesChanged();
       if ( done ) done();
     } );
 }
@@ -1168,8 +1176,8 @@ void ProfileManager::reloadCustomKeyboardProfilesAsync( std::function< void() > 
       if ( gen == m_customKeyboardProfilesGen && val )
       {
         parseNamedJsonArray( val->toString().toUtf8(), m_customKeyboardProfilesData, &m_customKeyboardProfiles );
+        emit customKeyboardProfilesChanged();
       }
-      emit customKeyboardProfilesChanged();
       if ( done ) done();
     } );
 }

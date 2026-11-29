@@ -243,6 +243,7 @@ void MainWindow::updateKeyboardProfileButtonStates()
 
   const bool canMutate = m_UccdClient && m_UccdClient->isConnected() && !readOnlyPreview;
 
+  m_keyboardProfileCombo->setEnabled( canMutate );
   m_copyKeyboardProfileButton->setEnabled( hasProfile && canMutate );
   m_saveKeyboardProfileButton->setEnabled( hasSelection && canMutate );
   m_removeKeyboardProfileButton->setEnabled( canRemove && canMutate );
@@ -525,7 +526,7 @@ void MainWindow::onKeyboardProfileChanged(const QString& profileId)
 
   // Send the states to hardware, wrapped with the keyboard profile ID
   // so uccd can notify other clients about the profile selection change.
-  if ( !statesArray.isEmpty() && !readOnlyPreview )
+  if ( !statesArray.isEmpty() && !readOnlyPreview && m_UccdClient && m_UccdClient->isConnected() )
   {
     QJsonObject wrapper;
     wrapper[ "keyboardProfileId" ] = profileId;
