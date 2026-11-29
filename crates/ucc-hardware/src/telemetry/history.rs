@@ -3,6 +3,7 @@
 //! Wire format matches `uccd/inc/MetricsHistoryStore.hpp` for full D-Bus compatibility:
 //! per non-empty series: `u8 metric_id`, `u32 count`, `count * (i64 timestamp_ms, f64 value)`.
 
+use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 use std::collections::VecDeque;
 use std::sync::RwLock;
 use thiserror::Error;
@@ -115,6 +116,43 @@ struct HistoryInner {
     horizon_ms: i64,
 }
 
+struct SeriesSlice<'a> {
+    buf: &'a VecDeque<MetricDataPoint>,
+    start: usize,
+}
+
+impl Serialize for SeriesSlice<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let len = self.buf.len().saturating_sub(self.start);
+        let mut seq = serializer.serialize_seq(Some(len))?;
+        for pt in self.buf.iter().skip(self.start) {
+            seq.serialize_element(&[pt.timestamp_ms as f64, pt.value])?;
+        }
+        seq.end()
+    }
+}
+
+struct HistoryJsonView<'a> {
+    buffers: &'a [VecDeque<MetricDataPoint>; MetricId::COUNT],
+    starts: [usize; MetricId::COUNT],
+    non_empty_series: usize,
+}
+
+impl Serialize for HistoryJsonView<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(self.non_empty_series))?;
+        for id in MetricId::ALL {
+            let idx = id as usize;
+            let buf = &self.buffers[idx];
+            let start = self.starts[idx];
+            if start < buf.len() {
+                map.serialize_entry(id.name(), &SeriesSlice { buf, start })?;
+            }
+        }
+        map.end()
+    }
+}
+
 /// Thread-safe bounded history store for all 10 hardware metrics (`M7.6`).
 pub struct MetricsHistoryStore {
     inner: RwLock<HistoryInner>,
@@ -164,16 +202,15 @@ impl MetricsHistoryStore {
             / 1000) as i32
     }
 
-    /// Pushes a finite sample maintaining chronological order by `timestamp_ms`, and evicts
-    /// points older than `(newest_timestamp_ms - horizon_ms)` or exceeding [`MAX_POINTS_PER_SERIES`].
-    /// Non-finite values are silently dropped.
-    pub fn push(&self, id: MetricId, timestamp_ms: i64, value: f64) {
+    fn push_into_buf(
+        buf: &mut VecDeque<MetricDataPoint>,
+        horizon_ms: i64,
+        timestamp_ms: i64,
+        value: f64,
+    ) {
         if !value.is_finite() {
             return;
         }
-        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        let horizon_ms = inner.horizon_ms;
-        let buf = &mut inner.buffers[id as usize];
         let pt = MetricDataPoint {
             timestamp_ms,
             value,
@@ -207,43 +244,92 @@ impl MetricsHistoryStore {
         }
     }
 
+    /// Pushes a finite sample maintaining chronological order by `timestamp_ms`, and evicts
+    /// points older than `(newest_timestamp_ms - horizon_ms)` or exceeding [`MAX_POINTS_PER_SERIES`].
+    /// Non-finite values are silently dropped.
+    pub fn push(&self, id: MetricId, timestamp_ms: i64, value: f64) {
+        if !value.is_finite() {
+            return;
+        }
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let horizon_ms = inner.horizon_ms;
+        Self::push_into_buf(
+            &mut inner.buffers[id as usize],
+            horizon_ms,
+            timestamp_ms,
+            value,
+        );
+    }
+
+    /// Pushes a batch of `(MetricId, timestamp_ms, value)` samples under a single write lock,
+    /// maintaining chronological order and horizon/capacity eviction per series.
+    /// Non-finite values are silently dropped.
+    pub fn push_batch(&self, samples: &[(MetricId, i64, f64)]) {
+        if samples.is_empty() {
+            return;
+        }
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let horizon_ms = inner.horizon_ms;
+        for &(id, timestamp_ms, value) in samples {
+            Self::push_into_buf(
+                &mut inner.buffers[id as usize],
+                horizon_ms,
+                timestamp_ms,
+                value,
+            );
+        }
+    }
+
     /// Serializes points with `timestamp_ms >= since_ms` matching C++ `querySinceJSON`.
     pub fn query_since_json(&self, since_ms: i64) -> String {
         let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        let mut map = serde_json::Map::new();
+        let mut starts = [0usize; MetricId::COUNT];
+        let mut non_empty_series = 0usize;
         for id in MetricId::ALL {
-            let buf = &inner.buffers[id as usize];
-            if buf.is_empty() {
-                continue;
-            }
-            let points: Vec<[f64; 2]> = buf
-                .iter()
-                .filter(|pt| pt.timestamp_ms >= since_ms)
-                .map(|pt| [pt.timestamp_ms as f64, pt.value])
-                .collect();
-            if !points.is_empty() {
-                map.insert(id.name().to_string(), serde_json::json!(points));
+            let idx = id as usize;
+            let buf = &inner.buffers[idx];
+            let start = buf.partition_point(|pt| pt.timestamp_ms < since_ms);
+            starts[idx] = start;
+            if start < buf.len() {
+                non_empty_series += 1;
             }
         }
-        serde_json::Value::Object(map).to_string()
+        serde_json::to_string(&HistoryJsonView {
+            buffers: &inner.buffers,
+            starts,
+            non_empty_series,
+        })
+        .unwrap_or_else(|_| "{}".to_string())
     }
 
     /// Serializes points with `timestamp_ms >= since_ms` into C++ `MetricsHistoryStore` binary format.
     pub fn query_since_binary(&self, since_ms: i64) -> Vec<u8> {
         let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        let mut out = Vec::with_capacity(2048);
+        let mut slices = [(0usize, 0usize); MetricId::COUNT];
+        let mut total_bytes = 0usize;
 
         for id in MetricId::ALL {
-            let buf = &inner.buffers[id as usize];
+            let idx = id as usize;
+            let buf = &inner.buffers[idx];
             if buf.is_empty() {
                 continue;
             }
             let slice_start = buf.partition_point(|pt| pt.timestamp_ms < since_ms);
             let count = buf.len().saturating_sub(slice_start);
+            if count > 0 {
+                slices[idx] = (slice_start, count);
+                total_bytes += 5 + count * 16;
+            }
+        }
+
+        let mut out = Vec::with_capacity(total_bytes);
+        for id in MetricId::ALL {
+            let idx = id as usize;
+            let (slice_start, count) = slices[idx];
             if count == 0 {
                 continue;
             }
-
+            let buf = &inner.buffers[idx];
             out.push(id as u8);
             out.extend_from_slice(&(count as u32).to_ne_bytes());
             for pt in buf.iter().skip(slice_start) {
@@ -305,24 +391,19 @@ pub fn decode_history_binary(
         }
 
         let mut points = Vec::with_capacity(count);
-        for idx in 0..count {
-            let ts_bytes: [u8; 8] = bytes[offset..offset + 8].try_into().map_err(|_| {
-                HistoryCodecError::TruncatedPayload {
-                    metric_id: raw_id,
-                    expected_bytes,
-                    remaining_bytes: remaining,
-                }
-            })?;
-            let val_bytes: [u8; 8] = bytes[offset + 8..offset + 16].try_into().map_err(|_| {
-                HistoryCodecError::TruncatedPayload {
-                    metric_id: raw_id,
-                    expected_bytes,
-                    remaining_bytes: remaining,
-                }
-            })?;
-            let ts = i64::from_ne_bytes(ts_bytes);
-            let val = f64::from_ne_bytes(val_bytes);
-            offset += 16;
+        for (idx, chunk) in bytes[offset..offset + expected_bytes]
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .enumerate()
+        {
+            let ts = i64::from_ne_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+            let val = f64::from_ne_bytes([
+                chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14],
+                chunk[15],
+            ]);
             if !val.is_finite() {
                 return Err(HistoryCodecError::NonFiniteValue {
                     metric_id: raw_id,
@@ -334,6 +415,7 @@ pub fn decode_history_binary(
                 value: val,
             });
         }
+        offset += expected_bytes;
         series.push((metric_id, points));
     }
 

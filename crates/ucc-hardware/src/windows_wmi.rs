@@ -9,6 +9,7 @@
 use crate::detection::{DeviceCapabilities, DeviceVendor};
 use crate::platform::{PlatformBackend, PlatformBackendKind, PlatformCapabilities, PlatformError};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// WMI namespace hosting Windows built-in `wmiacpi.sys` ACPI WMI classes.
@@ -421,6 +422,8 @@ pub struct WindowsWmiEcBackend {
     transport: Arc<dyn WmiEcTransport>,
     limits: WmiPlatformLimits,
     caps: PlatformCapabilities,
+    /// Cached tri-state for EC `0x0727` `BIT(7)` (PL4D): `0` = unset, `1` = false, `2` = true.
+    pl4_doubled: AtomicU8,
 }
 
 impl WindowsWmiEcBackend {
@@ -446,6 +449,7 @@ impl WindowsWmiEcBackend {
             transport,
             limits,
             caps,
+            pl4_doubled: AtomicU8::new(0),
         }
     }
 
@@ -468,11 +472,25 @@ impl WindowsWmiEcBackend {
 
     fn rmw_ec_bits(&self, addr: u16, set_mask: u8, clear_mask: u8) -> Result<u8, PlatformError> {
         let prev = self.transport.read_ec_byte(addr)?;
-        let next = (prev | set_mask) & !clear_mask;
+        let next = (prev & !clear_mask) | set_mask;
         if next != prev {
             self.transport.write_ec_byte(addr, next)?;
         }
         Ok(prev)
+    }
+
+    fn is_pl4_doubled(&self) -> Result<bool, PlatformError> {
+        match self.pl4_doubled.load(Ordering::Acquire) {
+            1 => Ok(false),
+            2 => Ok(true),
+            _ => {
+                let raw = self.transport.read_ec_byte(ec_reg::CUSTOM_MODE_ENABLE)?;
+                let doubled = (raw & ec_reg::CUSTOM_MODE_PL4D_BIT) != 0;
+                self.pl4_doubled
+                    .store(if doubled { 2 } else { 1 }, Ordering::Release);
+                Ok(doubled)
+            }
+        }
     }
 
     fn decode_charge_end(raw: u8) -> u8 {
@@ -530,10 +548,6 @@ impl WindowsWmiEcBackend {
                 "Charge start threshold must be less than end threshold",
             ));
         }
-        let prev_start = self
-            .transport
-            .read_ec_byte(ec_reg::CHARGE_START_THRESHOLD)
-            .ok();
         let prev_end_raw = self
             .transport
             .read_ec_byte(ec_reg::CHARGE_END_THRESHOLD)
@@ -542,33 +556,54 @@ impl WindowsWmiEcBackend {
         let current_end =
             prev_end_raw.map_or(MAX_CHARGE_THRESHOLD_PERCENT, Self::decode_charge_end);
         let end_masked = end_percent & ec_reg::CHARGE_END_MASK;
+        let need_write_end = prev_end_raw != Some(end_masked);
         if start_percent >= current_end {
-            self.transport
-                .write_ec_byte(ec_reg::CHARGE_END_THRESHOLD, end_masked)?;
+            let wrote_end = if need_write_end {
+                self.transport
+                    .write_ec_byte(ec_reg::CHARGE_END_THRESHOLD, end_masked)?;
+                true
+            } else {
+                false
+            };
             if let Err(err) = self
                 .transport
                 .write_ec_byte(ec_reg::CHARGE_START_THRESHOLD, start_percent)
             {
-                if let Some(prev) = prev_end_masked {
-                    let _ = self
-                        .transport
-                        .write_ec_byte(ec_reg::CHARGE_END_THRESHOLD, prev);
+                if wrote_end {
+                    if let Some(prev) = prev_end_masked {
+                        let _ = self
+                            .transport
+                            .write_ec_byte(ec_reg::CHARGE_END_THRESHOLD, prev);
+                    }
                 }
                 return Err(err);
             }
         } else {
-            self.transport
-                .write_ec_byte(ec_reg::CHARGE_START_THRESHOLD, start_percent)?;
-            if let Err(err) = self
+            let prev_start = self
                 .transport
-                .write_ec_byte(ec_reg::CHARGE_END_THRESHOLD, end_masked)
-            {
-                if let Some(prev) = prev_start {
-                    let _ = self
-                        .transport
-                        .write_ec_byte(ec_reg::CHARGE_START_THRESHOLD, prev);
+                .read_ec_byte(ec_reg::CHARGE_START_THRESHOLD)
+                .ok();
+            let wrote_start = if prev_start != Some(start_percent) {
+                self.transport
+                    .write_ec_byte(ec_reg::CHARGE_START_THRESHOLD, start_percent)?;
+                true
+            } else {
+                false
+            };
+            if need_write_end {
+                if let Err(err) = self
+                    .transport
+                    .write_ec_byte(ec_reg::CHARGE_END_THRESHOLD, end_masked)
+                {
+                    if wrote_start {
+                        if let Some(prev) = prev_start {
+                            let _ = self
+                                .transport
+                                .write_ec_byte(ec_reg::CHARGE_START_THRESHOLD, prev);
+                        }
+                    }
+                    return Err(err);
                 }
-                return Err(err);
             }
         }
         Ok(())
@@ -634,13 +669,12 @@ impl WindowsWmiEcBackend {
 
     /// Enables or disables EC Fan Boost mode (`0x0751 BIT(6)`), preserving other bits.
     pub fn set_fan_boost(&self, enabled: bool) -> Result<(), PlatformError> {
-        let current = self.transport.read_ec_byte(ec_reg::FAN_BOOST)?;
-        let next = if enabled {
-            current | ec_reg::FAN_BOOST_BIT
+        if enabled {
+            self.rmw_ec_bits(ec_reg::FAN_BOOST, ec_reg::FAN_BOOST_BIT, 0)?;
         } else {
-            current & !ec_reg::FAN_BOOST_BIT
-        };
-        self.transport.write_ec_byte(ec_reg::FAN_BOOST, next)
+            self.rmw_ec_bits(ec_reg::FAN_BOOST, 0, ec_reg::FAN_BOOST_BIT)?;
+        }
+        Ok(())
     }
 
     /// Reads the dGPU cTGP offset in watts (`0x0744`).
@@ -652,17 +686,24 @@ impl WindowsWmiEcBackend {
     /// rolling back `0x0744` on failure.
     pub fn set_ctgp_offset_watts(&self, watts: u8) -> Result<(), PlatformError> {
         let prev_offset = self.transport.read_ec_byte(ec_reg::CTGP_OFFSET_WATTS).ok();
-        self.transport
-            .write_ec_byte(ec_reg::CTGP_OFFSET_WATTS, watts)?;
+        let wrote_offset = if prev_offset != Some(watts) {
+            self.transport
+                .write_ec_byte(ec_reg::CTGP_OFFSET_WATTS, watts)?;
+            true
+        } else {
+            false
+        };
         if let Err(err) = self.rmw_ec_bits(
             ec_reg::CTGP_DB_CTRL,
             ec_reg::CTGP_DB_GENERAL_ENABLE_BIT | ec_reg::CTGP_DB_CTGP_ENABLE_BIT,
             0,
         ) {
-            if let Some(prev) = prev_offset {
-                let _ = self
-                    .transport
-                    .write_ec_byte(ec_reg::CTGP_OFFSET_WATTS, prev);
+            if wrote_offset {
+                if let Some(prev) = prev_offset {
+                    let _ = self
+                        .transport
+                        .write_ec_byte(ec_reg::CTGP_OFFSET_WATTS, prev);
+                }
             }
             return Err(err);
         }
@@ -685,17 +726,29 @@ impl WindowsWmiEcBackend {
             .read_ec_byte(ec_reg::DYNAMIC_BOOST_WATTS)
             .ok();
 
-        self.transport
-            .write_ec_byte(ec_reg::DB_TPP_TARGET, tpp_target)?;
-        if let Err(err) = self
-            .transport
-            .write_ec_byte(ec_reg::DYNAMIC_BOOST_WATTS, watts)
-        {
-            if let Some(prev) = prev_tpp {
-                let _ = self.transport.write_ec_byte(ec_reg::DB_TPP_TARGET, prev);
+        let wrote_tpp = if prev_tpp != Some(tpp_target) {
+            self.transport
+                .write_ec_byte(ec_reg::DB_TPP_TARGET, tpp_target)?;
+            true
+        } else {
+            false
+        };
+        let wrote_db = if prev_db != Some(watts) {
+            if let Err(err) = self
+                .transport
+                .write_ec_byte(ec_reg::DYNAMIC_BOOST_WATTS, watts)
+            {
+                if wrote_tpp {
+                    if let Some(prev) = prev_tpp {
+                        let _ = self.transport.write_ec_byte(ec_reg::DB_TPP_TARGET, prev);
+                    }
+                }
+                return Err(err);
             }
-            return Err(err);
-        }
+            true
+        } else {
+            false
+        };
         let ctrl_res = if watts > 0 {
             self.rmw_ec_bits(
                 ec_reg::CTGP_DB_CTRL,
@@ -706,13 +759,17 @@ impl WindowsWmiEcBackend {
             self.rmw_ec_bits(ec_reg::CTGP_DB_CTRL, 0, ec_reg::CTGP_DB_DB_ENABLE_BIT)
         };
         if let Err(err) = ctrl_res {
-            if let Some(prev) = prev_db {
-                let _ = self
-                    .transport
-                    .write_ec_byte(ec_reg::DYNAMIC_BOOST_WATTS, prev);
+            if wrote_db {
+                if let Some(prev) = prev_db {
+                    let _ = self
+                        .transport
+                        .write_ec_byte(ec_reg::DYNAMIC_BOOST_WATTS, prev);
+                }
             }
-            if let Some(prev) = prev_tpp {
-                let _ = self.transport.write_ec_byte(ec_reg::DB_TPP_TARGET, prev);
+            if wrote_tpp {
+                if let Some(prev) = prev_tpp {
+                    let _ = self.transport.write_ec_byte(ec_reg::DB_TPP_TARGET, prev);
+                }
             }
             return Err(err);
         }
@@ -806,11 +863,11 @@ impl PlatformBackend for WindowsWmiEcBackend {
     fn read_tdp(&self, idx: usize) -> Result<i32, PlatformError> {
         let reg = Self::tdp_reg(idx)?;
         let raw = i32::from(self.transport.read_ec_byte(reg)?);
-        let pl4_doubled = idx == 2
-            && self
-                .transport
-                .read_ec_byte(ec_reg::CUSTOM_MODE_ENABLE)
-                .is_ok_and(|v| (v & ec_reg::CUSTOM_MODE_PL4D_BIT) != 0);
+        let pl4_doubled = if idx == 2 {
+            self.is_pl4_doubled()?
+        } else {
+            false
+        };
         Ok(if pl4_doubled { raw * 2 } else { raw })
     }
 
@@ -830,11 +887,11 @@ impl PlatformBackend for WindowsWmiEcBackend {
                 "TDP watts out of platform bounds",
             ));
         }
-        let pl4_doubled = idx == 2
-            && self
-                .transport
-                .read_ec_byte(ec_reg::CUSTOM_MODE_ENABLE)
-                .is_ok_and(|v| (v & ec_reg::CUSTOM_MODE_PL4D_BIT) != 0);
+        let pl4_doubled = if idx == 2 {
+            self.is_pl4_doubled()?
+        } else {
+            false
+        };
         let encoded = if pl4_doubled { watts / 2 } else { watts };
         let watts_u8 = u8::try_from(encoded).map_err(|_| {
             PlatformError::InvalidArgument("TDP watts exceeds 8-bit EC register range")

@@ -235,8 +235,9 @@ fn mock_sysfs_nested_dirs_missing_paths_and_write_journal() {
     assert!(sysfs.exists(&cpu0_gov));
     assert!(sysfs.exists(&cpu0_max));
     assert!(!sysfs.exists(&missing_file));
-    // Virtual parent directories are not file entries in MockSysfs::exists.
-    assert!(!sysfs.exists(&root));
+    // Implicit parent directories exist in MockSysfs::exists (matching RealSysfs::exists).
+    assert!(sysfs.exists(&root));
+    assert!(!sysfs.exists(&missing_dir));
 
     let root_entries: HashSet<PathBuf> = sysfs.read_dir(&root).unwrap().into_iter().collect();
     assert_eq!(root_entries, HashSet::from([cpu0.clone(), cpu1.clone()]));

@@ -128,6 +128,26 @@ impl FanController {
         self.sync_profiles();
     }
 
+    fn update_profile_and_temporary_curves(
+        &mut self,
+        profile: FanProfile,
+        temporary_curves: Option<TemporaryFanCurves>,
+    ) {
+        let mut changed = false;
+        if self.base_profile != profile {
+            self.base_profile = profile;
+            changed = true;
+        }
+        if self.temporary_curves != temporary_curves {
+            self.temporary_curves = temporary_curves;
+            changed = true;
+        }
+        if changed {
+            self.reset_write_failsafe();
+            self.sync_profiles();
+        }
+    }
+
     pub fn has_temporary_curves(&self) -> bool {
         self.temporary_curves.is_some()
     }
@@ -284,17 +304,16 @@ impl FanController {
             };
         };
 
-        let mut target_speeds: Vec<Option<u8>> = Vec::with_capacity(count);
-        for (temp, calc) in temps_c.iter().zip(calculated_speeds.iter()) {
+        for (temp, calc) in temps_c.iter().zip(calculated_speeds.iter_mut()) {
             if temp.is_none() {
                 // Unpopulated fan channel (never reported a valid sensor): skip manual writes.
-                target_speeds.push(None);
+                *calc = None;
             } else {
-                let target = match calc {
-                    Some(spd) if !self.same_speed => *spd,
+                let target = match *calc {
+                    Some(spd) if !self.same_speed => spd,
                     _ => highest_speed,
                 };
-                target_speeds.push(Some(target));
+                *calc = Some(target);
             }
         }
 
@@ -311,7 +330,7 @@ impl FanController {
                     timestamp_ms,
                     temps_c,
                     speeds_percent: vec![None; count],
-                    calculated_speeds: target_speeds,
+                    calculated_speeds,
                     fallback_auto: self.in_failsafe_auto,
                 };
             }
@@ -324,14 +343,14 @@ impl FanController {
 
         let mut speeds_percent = Vec::with_capacity(count);
         let mut any_write_failed = false;
-        for (i, &target_opt) in target_speeds.iter().enumerate() {
+        for (i, &target_opt) in calculated_speeds.iter().enumerate() {
             if is_cancelled() {
                 speeds_percent.resize(count, None);
                 return FanTickSnapshot {
                     timestamp_ms,
                     temps_c,
                     speeds_percent,
-                    calculated_speeds: target_speeds,
+                    calculated_speeds,
                     fallback_auto: false,
                 };
             }
@@ -358,11 +377,12 @@ impl FanController {
                 if !is_cancelled() && backend.set_fans_auto().is_ok() {
                     self.in_failsafe_auto = true;
                 }
+                speeds_percent.fill(None);
                 return FanTickSnapshot {
                     timestamp_ms,
                     temps_c,
-                    speeds_percent: vec![None; count],
-                    calculated_speeds: target_speeds,
+                    speeds_percent,
+                    calculated_speeds,
                     fallback_auto: self.in_failsafe_auto,
                 };
             }
@@ -374,7 +394,7 @@ impl FanController {
             timestamp_ms,
             temps_c,
             speeds_percent,
-            calculated_speeds: target_speeds,
+            calculated_speeds,
             fallback_auto: false,
         }
     }
@@ -391,7 +411,7 @@ impl FanController {
 }
 
 /// Runtime configuration passed to the background [`spawn_fan_worker`] loop (`M5.3` / `W1-09`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FanWorkerConfig {
     pub profile: FanProfile,
     pub fan_control_enabled: bool,
@@ -421,6 +441,9 @@ impl FanWorkerHandle {
     pub fn update_config(&self, config: FanWorkerConfig) {
         let (lock, cvar) = &*self.shared;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.config == config {
+            return;
+        }
         guard.config = config;
         guard.generation = guard.generation.wrapping_add(1);
         cvar.notify_all();
@@ -442,28 +465,30 @@ impl FanWorkerHandle {
             guard.stopped = true;
             cvar.notify_all();
         }
-        let mut restored = false;
-        let res = if let Some(handle) = self.join_handle.take() {
+        if let Some(handle) = self.join_handle.take() {
             match handle.await {
-                Ok(Ok(())) => {
-                    restored = true;
-                    Ok(())
+                Ok(res) => {
+                    // Worker's bounded restoration loop already ran to completion.
+                    self.shutdown_completed = true;
+                    res
                 }
-                Ok(Err(e)) => Err(e),
                 Err(_) => {
-                    let _io_guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
-                    if self.backend.set_fans_auto().is_ok() {
-                        restored = true;
-                    }
+                    let backend = Arc::clone(&self.backend);
+                    let io_lock = Arc::clone(&self.io_lock);
+                    let ran = tokio::task::spawn_blocking(move || {
+                        let _io_guard = io_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        let _ = backend.set_fans_auto();
+                    })
+                    .await
+                    .is_ok();
+                    self.shutdown_completed = ran;
                     Err(PlatformError::Unavailable)
                 }
             }
         } else {
-            restored = true;
+            self.shutdown_completed = true;
             Ok(())
-        };
-        self.shutdown_completed = restored;
-        res
+        }
     }
 }
 
@@ -534,25 +559,28 @@ pub fn spawn_fan_worker(
                 break;
             }
 
-            // Pick up any pending config update before ticking.
-            {
+            // Pick up any pending config update before ticking, dropping lock right after clone.
+            let pending_cfg = {
                 let (lock, _) = &*worker_shared;
                 let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                 if guard.generation != seen_generation {
                     seen_generation = guard.generation;
-                    let next_cfg = guard.config.clone();
-                    controller.set_same_speed(next_cfg.same_speed);
-                    if next_cfg.profile != current_cfg.profile {
-                        controller.set_profile(next_cfg.profile.clone());
-                    }
-                    if next_cfg.temporary_curves != current_cfg.temporary_curves {
-                        match &next_cfg.temporary_curves {
-                            Some(curves) => controller.apply_temporary_curves(curves.clone()),
-                            None => controller.clear_temporary_curves(),
-                        }
-                    }
-                    current_cfg = next_cfg;
+                    Some(guard.config.clone())
+                } else {
+                    None
                 }
+            };
+            if let Some(next_cfg) = pending_cfg {
+                controller.set_same_speed(next_cfg.same_speed);
+                if next_cfg.profile != current_cfg.profile
+                    || next_cfg.temporary_curves != current_cfg.temporary_curves
+                {
+                    controller.update_profile_and_temporary_curves(
+                        next_cfg.profile.clone(),
+                        next_cfg.temporary_curves.clone(),
+                    );
+                }
+                current_cfg = next_cfg;
             }
 
             let snap = {

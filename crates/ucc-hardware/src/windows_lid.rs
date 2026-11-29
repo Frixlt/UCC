@@ -411,8 +411,16 @@ impl WindowsLidMonitor {
 
     /// Parses and processes a raw `POWERBROADCAST_SETTING` binary buffer.
     pub fn handle_raw_broadcast(&self, raw: &[u8]) -> Option<LidSwitchState> {
-        let setting = PowerBroadcastSetting::parse(raw)?;
-        self.handle_power_broadcast(&setting.power_setting, &setting.data)
+        if raw.len() < 20 {
+            return None;
+        }
+        let data_length = u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]);
+        let end = 20usize.checked_add(data_length as usize)?;
+        if end > raw.len() {
+            return None;
+        }
+        let guid_bytes: &[u8; 16] = raw[0..16].try_into().ok()?;
+        self.handle_power_broadcast(guid_bytes, &raw[20..end])
     }
 
     /// Returns the most recently observed lid switch state, if any.
@@ -544,22 +552,30 @@ mod win32 {
             &self,
             handle: LidRegistrationHandle,
         ) -> Result<(), WindowsLidError> {
+            const ERROR_INVALID_HANDLE: u32 = 6;
             if handle.0 == 0 {
                 return Err(WindowsLidError::InvalidArgument(
                     "Notification handle must be non-zero",
                 ));
             }
-            let mut active = active_win32_handles()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if !active.remove(&handle.0) {
-                return Err(WindowsLidError::NotRegistered);
+            {
+                let mut active = active_win32_handles()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if !active.remove(&handle.0) {
+                    return Err(WindowsLidError::NotRegistered);
+                }
             }
             // SAFETY: `handle.0` was issued by `RegisterPowerSettingNotification` and removed from `active` under lock, preventing double-free and forged pointers.
             let ok = unsafe { UnregisterPowerSettingNotification(handle.0 as *mut c_void) };
             if ok == 0 {
-                active.insert(handle.0);
                 let code = unsafe { GetLastError() };
+                if code != ERROR_INVALID_HANDLE {
+                    active_win32_handles()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(handle.0);
+                }
                 return Err(WindowsLidError::Win32Error {
                     api: "UnregisterPowerSettingNotification",
                     code,

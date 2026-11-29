@@ -74,16 +74,23 @@ pub struct DiscoveredCooler {
     pub connected: bool,
 }
 
-fn normalize_non_empty(value: Option<&String>) -> Option<&str> {
-    value.map(|s| s.trim()).filter(|s| !s.is_empty())
-}
-
-fn normalize_mac(mac: &str) -> Option<String> {
-    let trimmed = mac.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    Some(trimmed.replace('-', ":").to_ascii_lowercase())
+fn mac_eq_normalized(a: &str, b: &str) -> bool {
+    let a = a.trim().as_bytes();
+    let b = b.trim().as_bytes();
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(&x, &y)| {
+            let nx = if x == b'-' {
+                b':'
+            } else {
+                x.to_ascii_lowercase()
+            };
+            let ny = if y == b'-' {
+                b':'
+            } else {
+                y.to_ascii_lowercase()
+            };
+            nx == ny
+        })
 }
 
 /// Selects the trusted LCT cooler from discovered BlueZ devices (`M5.5`).
@@ -95,39 +102,13 @@ pub fn select_cooler<'a>(
     devices: &'a [DiscoveredCooler],
     saved: Option<&SavedCoolerIdentity>,
 ) -> Option<&'a DiscoveredCooler> {
-    if devices.is_empty() {
-        return None;
-    }
-
-    if let Some(id) = saved {
-        let saved_addr = id.address.as_deref().and_then(normalize_mac);
-        let saved_name = normalize_non_empty(id.name.as_ref());
-
-        if let Some(ref target_addr) = saved_addr {
-            return devices.iter().find(|d| {
-                normalize_mac(&d.address)
-                    .as_deref()
-                    .is_some_and(|addr| addr == target_addr.as_str())
-            });
-        }
-
-        if let Some(target_name) = saved_name {
-            let name_matches: Vec<&DiscoveredCooler> = devices
-                .iter()
-                .filter(|d| d.name.trim().eq_ignore_ascii_case(target_name))
-                .collect();
-            if name_matches.len() == 1 {
-                return Some(name_matches[0]);
-            }
-            return None;
-        }
-    }
-
-    if devices.len() == 1 {
-        Some(&devices[0])
-    } else {
-        None
-    }
+    crate::cooler::select_cooler_by(
+        devices,
+        saved.and_then(|id| id.address.as_deref()),
+        saved.and_then(|id| id.name.as_deref()),
+        |d, target_addr| mac_eq_normalized(&d.address, target_addr),
+        |d| d.name.as_str(),
+    )
 }
 
 #[cfg(feature = "bluez")]
@@ -180,29 +161,35 @@ impl BluezCoolerClient {
     }
 
     async fn get_managed_objects(&self) -> Result<ManagedObjectsMap, CoolerError> {
-        let proxy = self
-            .build_uncached_proxy(
+        let reply = tokio::time::timeout(
+            BLUEZ_GATT_TIMEOUT,
+            self.conn.call_method(
+                Some(self.bus_name.as_str()),
                 "/",
-                "org.freedesktop.DBus.ObjectManager",
-                BLUEZ_GATT_TIMEOUT,
-            )
-            .await?;
+                Some("org.freedesktop.DBus.ObjectManager"),
+                "GetManagedObjects",
+                &(),
+            ),
+        )
+        .await
+        .map_err(|_| CoolerError::NotConnected)?
+        .map_err(|_| CoolerError::NotConnected)?;
 
-        tokio::time::timeout(BLUEZ_GATT_TIMEOUT, proxy.call("GetManagedObjects", &()))
-            .await
-            .map_err(|_| CoolerError::NotConnected)?
+        reply
+            .body()
+            .deserialize()
             .map_err(|_| CoolerError::NotConnected)
     }
 
-    fn extract_gatt_chars(objects: &ManagedObjectsMap) -> Vec<(String, String)> {
+    fn extract_gatt_chars(objects: &ManagedObjectsMap) -> Vec<(&str, &str)> {
         let mut chars = Vec::new();
         for (path, ifaces) in objects {
             if let Some(ch_props) = ifaces.get("org.bluez.GattCharacteristic1") {
                 if let Some(uuid) = ch_props
                     .get("UUID")
-                    .and_then(|v| String::try_from(v.clone()).ok())
+                    .and_then(|v| v.downcast_ref::<&str>().ok())
                 {
-                    chars.push((path.as_str().to_string(), uuid.to_ascii_lowercase()));
+                    chars.push((path.as_str(), uuid));
                 }
             }
         }
@@ -214,16 +201,34 @@ impl BluezCoolerClient {
         device_path: &str,
     ) -> Result<(Option<String>, Option<String>), CoolerError> {
         let objects = self.get_managed_objects().await?;
-        let chars = Self::extract_gatt_chars(&objects);
-        let dev_prefix = format!("{device_path}/");
-        let tx = chars
-            .iter()
-            .find(|(cp, uuid)| cp.starts_with(&dev_prefix) && uuid == NORDIC_UART_CHAR_TX)
-            .map(|(cp, _)| cp.clone());
-        let rx = chars
-            .iter()
-            .find(|(cp, uuid)| cp.starts_with(&dev_prefix) && uuid == NORDIC_UART_CHAR_RX)
-            .map(|(cp, _)| cp.clone());
+        let mut tx = None;
+        let mut rx = None;
+        for (path, ifaces) in &objects {
+            let cp = path.as_str();
+            if !cp
+                .strip_prefix(device_path)
+                .is_some_and(|rest| rest.starts_with('/'))
+            {
+                continue;
+            }
+            let Some(ch_props) = ifaces.get("org.bluez.GattCharacteristic1") else {
+                continue;
+            };
+            let Some(uuid) = ch_props
+                .get("UUID")
+                .and_then(|v| v.downcast_ref::<&str>().ok())
+            else {
+                continue;
+            };
+            if tx.is_none() && uuid.eq_ignore_ascii_case(NORDIC_UART_CHAR_TX) {
+                tx = Some(cp.to_string());
+            } else if rx.is_none() && uuid.eq_ignore_ascii_case(NORDIC_UART_CHAR_RX) {
+                rx = Some(cp.to_string());
+            }
+            if tx.is_some() && rx.is_some() {
+                break;
+            }
+        }
         Ok((tx, rx))
     }
 
@@ -241,38 +246,47 @@ impl BluezCoolerClient {
             };
             let name = dev_props
                 .get("Name")
-                .and_then(|v| String::try_from(v.clone()).ok())
+                .and_then(|v| v.downcast_ref::<&str>().ok())
                 .unwrap_or_default();
 
             // Strict name match prevents auto-connecting to non-cooler Nordic UART BLE peripherals
             // (e.g. watches, microcontrollers) per ISSUE-36.
-            let Some(model) = detect_lct_model(&name) else {
+            let Some(model) = detect_lct_model(name) else {
                 continue;
             };
 
             let address = dev_props
                 .get("Address")
-                .and_then(|v| String::try_from(v.clone()).ok())
-                .unwrap_or_default();
+                .and_then(|v| v.downcast_ref::<&str>().ok())
+                .unwrap_or_default()
+                .to_string();
             let connected = dev_props
                 .get("Connected")
-                .and_then(|v| bool::try_from(v.clone()).ok())
+                .and_then(|v| v.downcast_ref::<bool>().ok())
                 .unwrap_or(false);
 
-            let dev_prefix = format!("{}/", path.as_str());
+            let dev_path = path.as_str();
             let tx_char_path = chars_by_prefix
                 .iter()
-                .find(|(cp, uuid)| cp.starts_with(&dev_prefix) && uuid == NORDIC_UART_CHAR_TX)
-                .map(|(cp, _)| cp.clone());
+                .find(|(cp, uuid)| {
+                    cp.strip_prefix(dev_path)
+                        .is_some_and(|rest| rest.starts_with('/'))
+                        && uuid.eq_ignore_ascii_case(NORDIC_UART_CHAR_TX)
+                })
+                .map(|(cp, _)| (*cp).to_string());
             let rx_char_path = chars_by_prefix
                 .iter()
-                .find(|(cp, uuid)| cp.starts_with(&dev_prefix) && uuid == NORDIC_UART_CHAR_RX)
-                .map(|(cp, _)| cp.clone());
+                .find(|(cp, uuid)| {
+                    cp.strip_prefix(dev_path)
+                        .is_some_and(|rest| rest.starts_with('/'))
+                        && uuid.eq_ignore_ascii_case(NORDIC_UART_CHAR_RX)
+                })
+                .map(|(cp, _)| (*cp).to_string());
 
             coolers.push(DiscoveredCooler {
-                device_path: path.as_str().to_string(),
+                device_path: dev_path.to_string(),
                 address,
-                name,
+                name: name.to_string(),
                 model,
                 tx_char_path,
                 rx_char_path,
@@ -330,33 +344,28 @@ impl BluezCoolerClient {
 
         let deadline = tokio::time::Instant::now() + gatt_timeout;
         let (mut tx_opt, mut rx_opt) = (cooler.tx_char_path.clone(), cooler.rx_char_path.clone());
-        if tx_opt.is_none() {
-            loop {
-                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                if remaining.is_zero() {
-                    break;
-                }
-                match tokio::time::timeout(
-                    remaining,
-                    self.resolve_gatt_for_device(&cooler.device_path),
-                )
+        while tx_opt.is_none() || rx_opt.is_none() {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, self.resolve_gatt_for_device(&cooler.device_path))
                 .await
-                {
-                    Ok(Ok((tx, rx))) if tx.is_some() => {
-                        tx_opt = tx;
-                        rx_opt = rx_opt.or(rx);
+            {
+                Ok(Ok((tx, rx))) => {
+                    tx_opt = tx_opt.or(tx);
+                    rx_opt = rx_opt.or(rx);
+                    if tx_opt.is_some() && rx_opt.is_some() {
                         break;
                     }
-                    Ok(Ok(_)) => {}
-                    _ => break,
                 }
-                let remaining_sleep =
-                    deadline.saturating_duration_since(tokio::time::Instant::now());
-                if remaining_sleep.is_zero() {
-                    break;
-                }
-                tokio::time::sleep(GATT_POLL_INTERVAL.min(remaining_sleep)).await;
+                _ => break,
             }
+            let remaining_sleep = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining_sleep.is_zero() {
+                break;
+            }
+            tokio::time::sleep(GATT_POLL_INTERVAL.min(remaining_sleep)).await;
         }
 
         let Some(tx_path) = tx_opt else {
@@ -405,8 +414,13 @@ impl BluezCoolerClient {
         }
 
         let remaining_tx = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let tx_timeout = if remaining_tx.is_zero() && rx_opt.is_none() {
+            BLUEZ_GATT_TIMEOUT.min(gatt_timeout)
+        } else {
+            remaining_tx
+        };
         let tx_proxy = self
-            .build_uncached_proxy(&tx_path, "org.bluez.GattCharacteristic1", remaining_tx)
+            .build_uncached_proxy(&tx_path, "org.bluez.GattCharacteristic1", tx_timeout)
             .await
             .ok();
         let tx_proxy = match tx_proxy {
@@ -444,22 +458,23 @@ impl BluezCoolerClient {
             if !ifaces.contains_key("org.bluez.Adapter1") {
                 continue;
             }
-            if let Ok(adapter) = self
-                .build_uncached_proxy(path.as_str(), "org.bluez.Adapter1", BLUEZ_GATT_TIMEOUT)
-                .await
+            match tokio::time::timeout(
+                BLUEZ_GATT_TIMEOUT,
+                self.conn.call_method(
+                    Some(self.bus_name.as_str()),
+                    path.as_str(),
+                    Some("org.bluez.Adapter1"),
+                    "StartDiscovery",
+                    &(),
+                ),
+            )
+            .await
             {
-                match tokio::time::timeout(
-                    BLUEZ_GATT_TIMEOUT,
-                    adapter.call_method("StartDiscovery", &()),
-                )
-                .await
-                {
-                    Ok(Ok(_)) => started_any = true,
-                    Ok(Err(err)) if err.to_string().contains("InProgress") => {
-                        started_any = true;
-                    }
-                    _ => {}
+                Ok(Ok(_)) => started_any = true,
+                Ok(Err(err)) if err.to_string().contains("InProgress") => {
+                    started_any = true;
                 }
+                _ => {}
             }
         }
         if started_any {
@@ -478,16 +493,17 @@ impl BluezCoolerClient {
             if !ifaces.contains_key("org.bluez.Adapter1") {
                 continue;
             }
-            if let Ok(adapter) = self
-                .build_uncached_proxy(path.as_str(), "org.bluez.Adapter1", BLUEZ_GATT_TIMEOUT)
-                .await
-            {
-                let _ = tokio::time::timeout(
-                    BLUEZ_GATT_TIMEOUT,
-                    adapter.call_method("StopDiscovery", &()),
-                )
-                .await;
-            }
+            let _ = tokio::time::timeout(
+                BLUEZ_GATT_TIMEOUT,
+                self.conn.call_method(
+                    Some(self.bus_name.as_str()),
+                    path.as_str(),
+                    Some("org.bluez.Adapter1"),
+                    "StopDiscovery",
+                    &(),
+                ),
+            )
+            .await;
         }
     }
 
@@ -499,16 +515,17 @@ impl BluezCoolerClient {
             return false;
         }
         if let Ok(dev_obj) = OwnedObjectPath::try_from(device_path) {
-            if let Ok(adapter) = self
-                .build_uncached_proxy(adapter_path, "org.bluez.Adapter1", BLUEZ_GATT_TIMEOUT)
-                .await
-            {
-                let _ = tokio::time::timeout(
-                    BLUEZ_GATT_TIMEOUT,
-                    adapter.call_method("RemoveDevice", &(dev_obj,)),
-                )
-                .await;
-            }
+            let _ = tokio::time::timeout(
+                BLUEZ_GATT_TIMEOUT,
+                self.conn.call_method(
+                    Some(self.bus_name.as_str()),
+                    adapter_path,
+                    Some("org.bluez.Adapter1"),
+                    "RemoveDevice",
+                    &(dev_obj,),
+                ),
+            )
+            .await;
         }
         self.start_discovery().await.is_ok()
     }
@@ -563,7 +580,9 @@ impl BluezCoolerClient {
                         }
                         Err(_) => {
                             consecutive_failures = consecutive_failures.saturating_add(1);
-                            if consecutive_failures >= GATT_CACHE_PURGE_FAILURE_THRESHOLD {
+                            if consecutive_failures >= GATT_CACHE_PURGE_FAILURE_THRESHOLD
+                                && attempt + 1 < attempts
+                            {
                                 discovery_guard.active |=
                                     self.purge_device_cache(&chosen.device_path).await;
                                 consecutive_failures = 0;
@@ -625,7 +644,7 @@ impl BluezGattSession {
         tokio::time::timeout(
             BLUEZ_GATT_TIMEOUT,
             self.tx_proxy
-                .call_method("WriteValue", &(packet.to_vec(), opts)),
+                .call_method("WriteValue", &(&packet[..], opts)),
         )
         .await
         .map_err(|_| CoolerError::NotConnected)?
@@ -641,17 +660,20 @@ impl BluezGattSession {
         controller: &mut CoolerController,
         now: Instant,
     ) -> Result<usize, CoolerError> {
+        let mut check_now = now;
+        let Some(mut queued) = controller.peek_ready_at(check_now) else {
+            return Ok(0);
+        };
         if !self.is_connected().await {
             return Err(CoolerError::NotConnected);
         }
         let mut sent = 0usize;
-        let mut check_now = now;
-        while let Some(queued) = controller.peek_ready_at(check_now) {
+        loop {
             let pkt = queued.command.encode()?;
             match self.write_packet(pkt).await {
                 Ok(()) => {
                     let completed_at = Instant::now().max(check_now);
-                    controller.commit_sent_at(completed_at);
+                    controller.commit_sent_command_at(queued, completed_at);
                     check_now = completed_at;
                     sent += 1;
                 }
@@ -661,11 +683,18 @@ impl BluezGattSession {
                     return Err(err);
                 }
             }
+            match controller.peek_ready_at(check_now) {
+                Some(next) => queued = next,
+                None => break,
+            }
         }
         Ok(sent)
     }
 
     pub async fn disconnect(&self) -> Result<(), CoolerError> {
+        if self.disconnected.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
         if let Some(ref rx_proxy) = self.rx_proxy {
             let _ =
                 tokio::time::timeout(STOP_NOTIFY_TIMEOUT, rx_proxy.call_method("StopNotify", &()))
@@ -678,7 +707,6 @@ impl BluezGattSession {
         .await
         .map_err(|_| CoolerError::NotConnected)?
         .map_err(|_| CoolerError::NotConnected)?;
-        self.disconnected.store(true, Ordering::SeqCst);
         Ok(())
     }
 }
@@ -686,7 +714,7 @@ impl BluezGattSession {
 #[cfg(feature = "bluez")]
 impl Drop for BluezGattSession {
     fn drop(&mut self) {
-        if self.disconnected.swap(true, Ordering::SeqCst) {
+        if self.disconnected.swap(true, Ordering::AcqRel) {
             return;
         }
         if let Ok(handle) = tokio::runtime::Handle::try_current() {

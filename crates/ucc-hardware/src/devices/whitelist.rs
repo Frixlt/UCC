@@ -171,12 +171,12 @@ pub fn is_valid_value(device_type: &str, path: &str, value: &str) -> bool {
             let Ok(number) = value.parse::<u32>() else {
                 return false;
             };
-            if path == "/sys/module/snd_hda_intel/parameters/power_save" {
-                number <= 3600
-            } else if path == "/proc/sys/vm/dirty_writeback_centisecs" {
-                number <= 60000
-            } else {
-                number <= 1
+            match path {
+                "/sys/module/snd_hda_intel/parameters/power_save" => number <= 3600,
+                "/proc/sys/vm/dirty_writeback_centisecs" => number <= 60000,
+                "/proc/sys/kernel/nmi_watchdog"
+                | "/sys/devices/system/cpu/intel_pstate/no_turbo" => number <= 1,
+                _ => false,
             }
         }
         _ => false,
@@ -283,7 +283,8 @@ pub fn validate_settings_json(settings: &Value) -> Result<(), String> {
             return Err("Invalid device list".to_string());
         }
 
-        let mut paths = HashSet::new();
+        const MODE_VAL_KEYS: [&str; 3] = ["ac_val", "type_c_val", "bat_val"];
+        let mut paths: HashSet<&str> = HashSet::with_capacity(devices.len());
 
         for dev in devices {
             let dev_obj = dev.as_object().ok_or("Invalid device entry")?;
@@ -296,7 +297,14 @@ pub fn validate_settings_json(settings: &Value) -> Result<(), String> {
                 .and_then(|v| v.as_str())
                 .ok_or("Missing device path")?;
 
-            if !is_valid_path(dev_type, path) || !paths.insert(path.to_string()) {
+            let dedup_key = if dev_type == "service"
+                && (path == "nvidia-powerd" || path == "nvidia-powerd.service")
+            {
+                "nvidia-powerd.service"
+            } else {
+                path
+            };
+            if !is_valid_path(dev_type, path) || !paths.insert(dedup_key) {
                 return Err(format!("Invalid or duplicate device: {}", path));
             }
 
@@ -308,10 +316,9 @@ pub fn validate_settings_json(settings: &Value) -> Result<(), String> {
                 return Err("Invalid device name".to_string());
             }
 
-            for mode in VALID_MODES {
-                let key = format!("{}_val", mode);
+            for key in MODE_VAL_KEYS {
                 let val = dev_obj
-                    .get(&key)
+                    .get(key)
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| format!("Missing {}", key))?;
                 if !is_valid_value(dev_type, path, val) {

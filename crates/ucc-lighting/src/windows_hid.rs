@@ -47,6 +47,36 @@ impl WinHidDeviceRecord {
     }
 }
 
+fn frame_windows_report(
+    report: &[u8],
+    report_byte_length: usize,
+    kind: &str,
+    len_field: &str,
+) -> Result<Vec<u8>, LightingError> {
+    if report.is_empty() {
+        return Err(LightingError::InvalidConfig(format!(
+            "HID {kind} report must not be empty"
+        )));
+    }
+    if report_byte_length == 0 {
+        return Err(LightingError::InvalidConfig(format!(
+            "HID device reports {len_field} == 0"
+        )));
+    }
+    let needed = report.len().saturating_add(1);
+    if needed > report_byte_length {
+        return Err(LightingError::InvalidConfig(format!(
+            "HID {kind} report {} (+1 Report ID) exceeds {len_field} {}",
+            report.len(),
+            report_byte_length
+        )));
+    }
+    let mut framed = vec![0u8; report_byte_length];
+    framed[0] = 0x00;
+    framed[1..1 + report.len()].copy_from_slice(report);
+    Ok(framed)
+}
+
 /// Frames a HID feature report payload for Windows `HidD_SetFeature`.
 ///
 /// Windows `HidD_SetFeature` expects a buffer of exact length `FeatureReportByteLength` whose first
@@ -57,62 +87,24 @@ pub fn frame_windows_feature_report(
     report: &[u8],
     feature_report_byte_length: usize,
 ) -> Result<Vec<u8>, LightingError> {
-    if report.is_empty() {
-        return Err(LightingError::InvalidConfig(
-            "HID feature report must not be empty".to_string(),
-        ));
-    }
-    if feature_report_byte_length == 0 {
-        return Err(LightingError::InvalidConfig(
-            "HID device reports FeatureReportByteLength == 0".to_string(),
-        ));
-    }
-
-    let needed = report.len().saturating_add(1);
-    if needed > feature_report_byte_length {
-        return Err(LightingError::InvalidConfig(format!(
-            "HID feature report {} (+1 Report ID) exceeds FeatureReportByteLength {}",
-            report.len(),
-            feature_report_byte_length
-        )));
-    }
-    let mut framed = vec![0u8; feature_report_byte_length];
-    framed[0] = 0x00;
-    framed[1..1 + report.len()].copy_from_slice(report);
-    Ok(framed)
+    frame_windows_report(
+        report,
+        feature_report_byte_length,
+        "feature",
+        "FeatureReportByteLength",
+    )
 }
 
 /// Frames an unnumbered HID output report payload for Windows by always prepending Report ID `0x00`.
 ///
-/// Unlike [`frame_windows_feature_report`], this never treats a leading `0x00` payload byte as an
-/// already-prepended Report ID (required for ITE 8291r3 64-byte planar row buffers whose byte 0 is
-/// a `0x00` pad byte).
+/// Uses the same unconditional leading `0x00` Report ID framing as [`frame_windows_feature_report`]
+/// (required for ITE 8291r3 64-byte planar row buffers whose byte 0 is a `0x00` pad byte) and
+/// zero-pads to `report_byte_length`.
 pub fn frame_windows_output_report(
     report: &[u8],
     report_byte_length: usize,
 ) -> Result<Vec<u8>, LightingError> {
-    if report.is_empty() {
-        return Err(LightingError::InvalidConfig(
-            "HID output report must not be empty".to_string(),
-        ));
-    }
-    if report_byte_length == 0 {
-        return Err(LightingError::InvalidConfig(
-            "HID device reports report byte length == 0".to_string(),
-        ));
-    }
-    let needed = report.len().saturating_add(1);
-    if needed > report_byte_length {
-        return Err(LightingError::InvalidConfig(format!(
-            "HID output report {} (+1 Report ID) exceeds report byte length {}",
-            report.len(),
-            report_byte_length
-        )));
-    }
-    let mut framed = vec![0u8; report_byte_length];
-    framed[0] = 0x00;
-    framed[1..1 + report.len()].copy_from_slice(report);
-    Ok(framed)
+    frame_windows_report(report, report_byte_length, "output", "report byte length")
 }
 
 /// Strips the leading `0x00` Report ID byte from a `HidD_GetFeature` buffer and resizes
@@ -339,21 +331,26 @@ impl WindowsHidTransport {
             .clear();
     }
 
-    fn resolve_record(&self, path: &str) -> Result<WinHidDeviceRecord, LightingError> {
+    fn resolve_field<T: Copy>(
+        &self,
+        path: &str,
+        extract: impl Fn(&WinHidDeviceRecord) -> T,
+    ) -> Result<T, LightingError> {
         let key = path.to_ascii_lowercase();
-        if let Some(rec) = self
+        if let Some(val) = self
             .device_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&key)
-            .cloned()
+            .map(&extract)
         {
-            return Ok(rec);
+            return Ok(val);
         }
         let records = self.refresh_cache()?;
         records
-            .into_iter()
+            .iter()
             .find(|r| r.path.eq_ignore_ascii_case(path))
+            .map(extract)
             .ok_or(LightingError::Unavailable)
     }
 }
@@ -368,9 +365,9 @@ impl HidDeviceTransport for WindowsHidTransport {
     }
 
     fn send_feature_report(&self, path: &str, report: &[u8]) -> Result<(), LightingError> {
-        let rec = self.resolve_record(path)?;
-        let framed = frame_windows_feature_report(report, rec.feature_report_byte_length)?;
-        let res = self.sys.set_feature_report(&rec.path, &framed);
+        let feature_len = self.resolve_field(path, |r| r.feature_report_byte_length)?;
+        let framed = frame_windows_feature_report(report, feature_len)?;
+        let res = self.sys.set_feature_report(path, &framed);
         if res.is_err() {
             self.invalidate_cache();
         }
@@ -378,9 +375,9 @@ impl HidDeviceTransport for WindowsHidTransport {
     }
 
     fn send_output_report(&self, path: &str, report: &[u8]) -> Result<(), LightingError> {
-        let rec = self.resolve_record(path)?;
-        let framed = frame_windows_output_report(report, rec.output_report_byte_length)?;
-        let res = self.sys.set_output_report(&rec.path, &framed);
+        let output_len = self.resolve_field(path, |r| r.output_report_byte_length)?;
+        let framed = frame_windows_output_report(report, output_len)?;
+        let res = self.sys.set_output_report(path, &framed);
         if res.is_err() {
             self.invalidate_cache();
         }
@@ -388,15 +385,15 @@ impl HidDeviceTransport for WindowsHidTransport {
     }
 
     fn get_feature_report(&self, path: &str, len: usize) -> Result<Vec<u8>, LightingError> {
-        let rec = self.resolve_record(path)?;
-        if rec.feature_report_byte_length == 0 {
+        let feature_len = self.resolve_field(path, |r| r.feature_report_byte_length)?;
+        if feature_len == 0 {
             return Err(LightingError::InvalidConfig(
                 "HID device reports FeatureReportByteLength == 0".to_string(),
             ));
         }
-        let mut raw = vec![0u8; rec.feature_report_byte_length];
+        let mut raw = vec![0u8; feature_len];
         raw[0] = 0x00;
-        if let Err(err) = self.sys.get_feature_report(&rec.path, &mut raw) {
+        if let Err(err) = self.sys.get_feature_report(path, &mut raw) {
             self.invalidate_cache();
             return Err(err);
         }
@@ -404,21 +401,20 @@ impl HidDeviceTransport for WindowsHidTransport {
     }
 
     fn device_usage_page(&self, path: &str) -> Option<u16> {
-        self.resolve_record(path).ok().map(|r| r.usage_page)
+        self.resolve_field(path, |r| r.usage_page).ok()
     }
 
     fn device_usage(&self, path: &str) -> Option<u16> {
-        self.resolve_record(path).ok().map(|r| r.usage)
+        self.resolve_field(path, |r| r.usage).ok()
     }
 
     fn device_version_number(&self, path: &str) -> Option<u16> {
-        self.resolve_record(path).ok().map(|r| r.version_number)
+        self.resolve_field(path, |r| r.version_number).ok()
     }
 
     fn device_output_report_byte_length(&self, path: &str) -> Option<usize> {
-        self.resolve_record(path)
+        self.resolve_field(path, |r| r.output_report_byte_length)
             .ok()
-            .map(|r| r.output_report_byte_length)
     }
 
     fn device_interface_number(&self, _path: &str) -> Option<i32> {
@@ -435,8 +431,10 @@ mod win_hid_ffi {
     use super::{WinHidDeviceRecord, WinHidSysApi};
     use crate::transport::LightingError;
     use core::ffi::c_void;
+    use std::collections::BTreeMap;
     use std::mem::size_of;
     use std::ptr;
+    use std::sync::{Arc, Mutex};
 
     type Handle = *mut c_void;
     type HDevInfo = *mut c_void;
@@ -580,9 +578,14 @@ mod win_hid_ffi {
         fn CloseHandle(object: Handle) -> Bool;
     }
 
+    #[derive(Debug)]
     struct WinHandleGuard {
         handle: Handle,
     }
+
+    // SAFETY: Windows kernel file handles are thread-safe to transfer across threads;
+    // concurrent access is serialized by the enclosing `Mutex` in `LiveWinHidSysApi`.
+    unsafe impl Send for WinHandleGuard {}
 
     impl WinHandleGuard {
         fn open(path: &str, desired_access: u32) -> Result<Self, LightingError> {
@@ -684,13 +687,92 @@ mod win_hid_ffi {
         }
     }
 
+    type WinHandleSlot = Arc<Mutex<Option<WinHandleGuard>>>;
+
     /// Live Windows HID system API backed by `hid.dll`, `setupapi.dll`, and `kernel32.dll`.
     #[derive(Debug, Default)]
-    pub struct LiveWinHidSysApi;
+    pub struct LiveWinHidSysApi {
+        open_handles: Mutex<BTreeMap<String, WinHandleSlot>>,
+    }
 
     impl LiveWinHidSysApi {
         pub fn new() -> Self {
-            Self
+            Self::default()
+        }
+
+        fn evict_open_handle_slot(&self, key: &str, slot: &WinHandleSlot) {
+            let mut map = self.open_handles.lock().unwrap_or_else(|e| e.into_inner());
+            if map.get(key).is_some_and(|cur| {
+                Arc::ptr_eq(cur, slot) && cur.try_lock().is_ok_and(|g| g.is_none())
+            }) {
+                map.remove(key);
+            }
+        }
+
+        fn with_open_handle<T>(
+            &self,
+            path: &str,
+            mut op: impl FnMut(&WinHandleGuard) -> Result<T, LightingError>,
+        ) -> Result<T, LightingError> {
+            const MAX_OPEN_WIN_HANDLES: usize = 16;
+
+            let key = path.to_ascii_lowercase();
+            let slot = {
+                let mut map = self.open_handles.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(existing) = map.get(&key) {
+                    Arc::clone(existing)
+                } else {
+                    if map.len() >= MAX_OPEN_WIN_HANDLES {
+                        let empty_keys: Vec<String> = map
+                            .iter()
+                            .filter(|(_, v)| {
+                                Arc::strong_count(v) == 1 && v.try_lock().is_ok_and(|g| g.is_none())
+                            })
+                            .map(|(k, _)| k.clone())
+                            .collect();
+                        for k in empty_keys {
+                            map.remove(&k);
+                        }
+                        if map.len() >= MAX_OPEN_WIN_HANDLES {
+                            if let Some(evict_key) = map
+                                .iter()
+                                .find(|(_, v)| Arc::strong_count(v) == 1)
+                                .or_else(|| map.iter().next())
+                                .map(|(k, _)| k.clone())
+                            {
+                                map.remove(&evict_key);
+                            }
+                        }
+                    }
+                    let entry = Arc::new(Mutex::new(None));
+                    map.insert(key.clone(), Arc::clone(&entry));
+                    entry
+                }
+            };
+
+            let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_none() {
+                match WinHandleGuard::open(path, GENERIC_READ | GENERIC_WRITE) {
+                    Ok(handle) => *guard = Some(handle),
+                    Err(err) => {
+                        drop(guard);
+                        self.evict_open_handle_slot(&key, &slot);
+                        return Err(err);
+                    }
+                }
+            }
+            let Some(handle) = guard.as_ref() else {
+                drop(guard);
+                self.evict_open_handle_slot(&key, &slot);
+                return Err(LightingError::Unavailable);
+            };
+            let res = op(handle);
+            if res.is_err() {
+                *guard = None;
+                drop(guard);
+                self.evict_open_handle_slot(&key, &slot);
+            }
+            res
         }
 
         fn read_interface_path(
@@ -791,6 +873,10 @@ mod win_hid_ffi {
 
     impl WinHidSysApi for LiveWinHidSysApi {
         fn enumerate_hid_devices(&self) -> Result<Vec<WinHidDeviceRecord>, LightingError> {
+            self.open_handles
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
             let mut hid_guid = HidGuid::default();
             unsafe {
                 HidD_GetHidGuid(&mut hid_guid);
@@ -834,41 +920,46 @@ mod win_hid_ffi {
             let len = u32::try_from(report.len()).map_err(|_| {
                 LightingError::InvalidConfig("HID feature report length exceeds u32::MAX".into())
             })?;
-            let handle = WinHandleGuard::open(path, GENERIC_READ | GENERIC_WRITE)?;
-            let ok =
-                unsafe { HidD_SetFeature(handle.as_raw(), report.as_ptr() as *const c_void, len) };
-            if ok == 0 {
-                return Err(LightingError::Io(std::io::Error::last_os_error()));
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-            Ok(())
+            self.with_open_handle(path, |handle| {
+                let ok = unsafe {
+                    HidD_SetFeature(handle.as_raw(), report.as_ptr() as *const c_void, len)
+                };
+                if ok == 0 {
+                    return Err(LightingError::Io(std::io::Error::last_os_error()));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                Ok(())
+            })
         }
 
         fn set_output_report(&self, path: &str, report: &[u8]) -> Result<(), LightingError> {
             let len = u32::try_from(report.len()).map_err(|_| {
                 LightingError::InvalidConfig("HID output report length exceeds u32::MAX".into())
             })?;
-            let handle = WinHandleGuard::open(path, GENERIC_READ | GENERIC_WRITE)?;
-            let ok = unsafe {
-                HidD_SetOutputReport(handle.as_raw(), report.as_ptr() as *const c_void, len)
-            };
-            if ok == 0 {
-                return Err(LightingError::Io(std::io::Error::last_os_error()));
-            }
-            Ok(())
+            self.with_open_handle(path, |handle| {
+                let ok = unsafe {
+                    HidD_SetOutputReport(handle.as_raw(), report.as_ptr() as *const c_void, len)
+                };
+                if ok == 0 {
+                    return Err(LightingError::Io(std::io::Error::last_os_error()));
+                }
+                Ok(())
+            })
         }
 
         fn get_feature_report(&self, path: &str, buf: &mut [u8]) -> Result<(), LightingError> {
             let len = u32::try_from(buf.len()).map_err(|_| {
                 LightingError::InvalidConfig("HID feature report length exceeds u32::MAX".into())
             })?;
-            let handle = WinHandleGuard::open(path, GENERIC_READ | GENERIC_WRITE)?;
-            let ok =
-                unsafe { HidD_GetFeature(handle.as_raw(), buf.as_mut_ptr() as *mut c_void, len) };
-            if ok == 0 {
-                return Err(LightingError::Io(std::io::Error::last_os_error()));
-            }
-            Ok(())
+            self.with_open_handle(path, |handle| {
+                let ok = unsafe {
+                    HidD_GetFeature(handle.as_raw(), buf.as_mut_ptr() as *mut c_void, len)
+                };
+                if ok == 0 {
+                    return Err(LightingError::Io(std::io::Error::last_os_error()));
+                }
+                Ok(())
+            })
         }
     }
 }

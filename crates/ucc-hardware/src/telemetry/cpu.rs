@@ -1,7 +1,9 @@
 //! CPU frequency, package temperature, and RAPL energy/power telemetry (`M7.1`).
 
+use crate::cpu::parse_cpu_range_list;
 use crate::traits::Sysfs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Instant;
 
 /// Intel RAPL microjoule counter with wrap-around handling across `max_energy_range_uj`.
@@ -140,6 +142,7 @@ pub struct CpuTelemetrySnapshot {
 pub struct CpuTelemetryReader {
     sys_root: PathBuf,
     rapl: Option<RaplEnergyCounter>,
+    temp_input_path: Mutex<Option<PathBuf>>,
 }
 
 impl CpuTelemetryReader {
@@ -147,6 +150,7 @@ impl CpuTelemetryReader {
         Self {
             sys_root: sys_root.as_ref().to_path_buf(),
             rapl: None,
+            temp_input_path: Mutex::new(None),
         }
     }
 
@@ -182,13 +186,30 @@ impl CpuTelemetryReader {
     /// Reads average online core frequency in MHz across `cpufreq/scaling_cur_freq` (kHz -> MHz).
     pub fn read_average_freq_mhz(&self, sysfs: &dyn Sysfs) -> Option<u32> {
         let cpu_dir = self.path("sys/devices/system/cpu");
-        let Ok(mut entries) = sysfs.read_dir(&cpu_dir) else {
-            return None;
-        };
-        entries.sort();
-
         let mut sum_khz: u64 = 0;
         let mut count: u64 = 0;
+
+        if let Ok(online_raw) = sysfs.read(&cpu_dir.join("online")) {
+            let cpus = parse_cpu_range_list(&online_raw);
+            if !cpus.is_empty() {
+                for cpu_id in cpus {
+                    let freq_path = cpu_dir.join(format!("cpu{cpu_id}/cpufreq/scaling_cur_freq"));
+                    if let Ok(khz_str) = sysfs.read(&freq_path) {
+                        if let Ok(khz) = khz_str.trim().parse::<u64>() {
+                            if khz > 0 {
+                                sum_khz = sum_khz.saturating_add(khz);
+                                count += 1;
+                            }
+                        }
+                    }
+                }
+                return sum_khz.checked_div(count).map(|avg| (avg / 1000) as u32);
+            }
+        }
+
+        let Ok(entries) = sysfs.read_dir(&cpu_dir) else {
+            return None;
+        };
 
         for entry in entries {
             let Some(name) = entry.file_name().and_then(|n| n.to_str()) else {
@@ -220,6 +241,25 @@ impl CpuTelemetryReader {
 
     /// Reads CPU package temperature in Celsius from `coretemp`, `k10temp`, or `zenpower` hwmon nodes.
     pub fn read_package_temp_c(&self, sysfs: &dyn Sysfs) -> Option<f64> {
+        let cached = self
+            .temp_input_path
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(ref path) = cached {
+            if let Ok(milli_c) = sysfs.read(path) {
+                if let Ok(val) = milli_c.trim().parse::<i64>() {
+                    if val >= 0 {
+                        return Some(val as f64 / 1000.0);
+                    }
+                }
+            }
+            *self
+                .temp_input_path
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        }
+
         let hwmon_root = self.path("sys/class/hwmon");
         let Ok(mut entries) = sysfs.read_dir(&hwmon_root) else {
             return None;
@@ -234,9 +274,14 @@ impl CpuTelemetryReader {
             if !matches!(trimmed, "coretemp" | "k10temp" | "zenpower") {
                 continue;
             }
-            if let Ok(milli_c) = sysfs.read(&entry.join("temp1_input")) {
+            let temp_path = entry.join("temp1_input");
+            if let Ok(milli_c) = sysfs.read(&temp_path) {
                 if let Ok(val) = milli_c.trim().parse::<i64>() {
                     if val >= 0 {
+                        *self
+                            .temp_input_path
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(temp_path);
                         return Some(val as f64 / 1000.0);
                     }
                 }

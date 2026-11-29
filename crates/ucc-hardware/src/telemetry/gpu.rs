@@ -71,13 +71,19 @@ pub struct DGpuSnapshot {
 }
 
 impl DGpuSnapshot {
-    pub fn sleeping_nvidia(bdf: Option<String>, now: Instant) -> Self {
+    pub fn empty(
+        vendor: GpuVendor,
+        bdf: Option<String>,
+        is_sleeping: bool,
+        d0_metrics_usage: bool,
+        now: Instant,
+    ) -> Self {
         Self {
-            vendor: GpuVendor::Nvidia,
+            vendor,
             bdf,
-            is_sleeping: true,
+            is_sleeping,
             from_cache: false,
-            d0_metrics_usage: false,
+            d0_metrics_usage,
             temp_c: None,
             core_freq_mhz: None,
             max_core_freq_mhz: None,
@@ -99,6 +105,10 @@ impl DGpuSnapshot {
             core_voltage_mv: None,
             collected_at: now,
         }
+    }
+
+    pub fn sleeping_nvidia(bdf: Option<String>, now: Instant) -> Self {
+        Self::empty(GpuVendor::Nvidia, bdf, true, false, now)
     }
 }
 
@@ -142,14 +152,15 @@ fn read_intel_freq_pair(sysfs: &dyn Sysfs, act_path: &Path, cur_path: &Path) -> 
     // Intel xe/i915 drops `act_freq` to 0 during brief RC6 C-state idle windows while
     // `cur_freq` still reflects the requested active clock; fall back to `cur_freq` when > 0.
     let raw_act = read_i64(sysfs, act_path).filter(|&v| v >= 0);
-    let raw_cur = read_i64(sysfs, cur_path).filter(|&v| v > 0);
-    match (raw_act, raw_cur) {
-        (Some(v), _) if v > 0 => Some(v as f64),
-        (_, Some(cur)) => Some(cur as f64),
-        (Some(0), None) => Some(0.0),
-        (None, None) => None,
-        (Some(v), None) => Some(v as f64),
+    if let Some(v) = raw_act {
+        if v > 0 {
+            return Some(v as f64);
+        }
     }
+    if let Some(cur) = read_i64(sysfs, cur_path).filter(|&v| v > 0) {
+        return Some(cur as f64);
+    }
+    raw_act.map(|v| v as f64)
 }
 
 fn read_intel_freq_from_dirs(
@@ -502,12 +513,12 @@ pub fn nvidia_device_telemetry_due(sysfs: &dyn Sysfs, cycle: u32, dev_path: &Pat
     if status_trimmed != "active" {
         return false;
     }
-    let control = sysfs
+    if cycle.is_multiple_of(20) {
+        return true;
+    }
+    sysfs
         .read(&dev_path.join("power/control"))
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    control == "on" || cycle.is_multiple_of(20)
+        .is_ok_and(|c| c.trim() == "on")
 }
 
 /// Determines whether an NVIDIA NVML poll is permitted on `cycle` without breaking D3cold sleep (`M7.5`).

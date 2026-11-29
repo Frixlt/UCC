@@ -430,73 +430,23 @@ impl LinuxUinputEmitter {
         ]
     }
 
-    fn write_release_best_effort(writer: &mut impl Write, mut release_buf: &[u8]) {
+    fn write_events_retry(
+        writer: &mut impl Write,
+        mut buf: &[u8],
+    ) -> Result<usize, (usize, Option<std::io::Error>)> {
         const MAX_EAGAIN_RETRIES: u8 = 5;
         const MAX_EINTR_RETRIES: u8 = 16;
         let event_size = std::mem::size_of::<linux_uinput_abi::InputEvent>();
-        let mut eagain_retries = 0u8;
-        let mut eintr_retries = 0u8;
-        while !release_buf.is_empty() {
-            match writer.write(release_buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if n % event_size != 0 {
-                        break;
-                    }
-                    release_buf = &release_buf[n..];
-                    eagain_retries = 0;
-                    eintr_retries = 0;
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {
-                    eintr_retries += 1;
-                    if eintr_retries > MAX_EINTR_RETRIES {
-                        break;
-                    }
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                    eagain_retries += 1;
-                    if eagain_retries > MAX_EAGAIN_RETRIES {
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        error = %err,
-                        "Best-effort uinput key-up release write failed"
-                    );
-                    break;
-                }
-            }
-        }
-    }
-
-    fn write_batch_all(writer: &mut impl Write, full_buf: &[u8]) -> Result<(), PlatformError> {
-        const MAX_EAGAIN_RETRIES: u8 = 5;
-        const MAX_EINTR_RETRIES: u8 = 16;
-        let event_size = std::mem::size_of::<linux_uinput_abi::InputEvent>();
-        let key_down_len = 2 * event_size;
-        let mut buf = full_buf;
         let mut written = 0usize;
         let mut eagain_retries = 0u8;
         let mut eintr_retries = 0u8;
 
-        let fail = |writer: &mut _, written: usize| -> Result<(), PlatformError> {
-            // If at least the key-down event was emitted and the batch was not finished,
-            // attempt a best-effort key-up + SYN_REPORT so the key never gets stuck pressed.
-            if written >= event_size && written < full_buf.len() && full_buf.len() >= 4 * event_size
-            {
-                Self::write_release_best_effort(writer, &full_buf[key_down_len..4 * event_size]);
-            }
-            Err(PlatformError::Unavailable)
-        };
-
         while !buf.is_empty() {
             match writer.write(buf) {
-                Ok(0) => return fail(writer, written),
+                Ok(0) => return Err((written, None)),
                 Ok(n) => {
                     if n % event_size != 0 {
-                        return fail(writer, written);
+                        return Err((written, None));
                     }
                     written += n;
                     buf = &buf[n..];
@@ -506,21 +456,56 @@ impl LinuxUinputEmitter {
                 Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {
                     eintr_retries += 1;
                     if eintr_retries > MAX_EINTR_RETRIES {
-                        return fail(writer, written);
+                        return Err((written, Some(err)));
                     }
-                    continue;
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                     eagain_retries += 1;
                     if eagain_retries > MAX_EAGAIN_RETRIES {
-                        return fail(writer, written);
+                        return Err((written, Some(err)));
                     }
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
-                Err(_) => return fail(writer, written),
+                Err(err) => return Err((written, Some(err))),
             }
         }
-        Ok(())
+        Ok(written)
+    }
+
+    fn write_release_best_effort(writer: &mut impl Write, release_buf: &[u8]) {
+        if let Err((_, Some(err))) = Self::write_events_retry(writer, release_buf) {
+            if !matches!(
+                err.kind(),
+                std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+            ) {
+                tracing::warn!(
+                    error = %err,
+                    "Best-effort uinput key-up release write failed"
+                );
+            }
+        }
+    }
+
+    fn write_batch_all(writer: &mut impl Write, full_buf: &[u8]) -> Result<(), PlatformError> {
+        let event_size = std::mem::size_of::<linux_uinput_abi::InputEvent>();
+        let key_down_len = 2 * event_size;
+        match Self::write_events_retry(writer, full_buf) {
+            Ok(_) => Ok(()),
+            Err((written, _)) => {
+                // If at least the key-down event was emitted and the batch was not finished,
+                // attempt a best-effort key-up + SYN_REPORT so the key never gets stuck pressed.
+                if written >= event_size
+                    && written < full_buf.len()
+                    && full_buf.len() >= 4 * event_size
+                {
+                    Self::write_release_best_effort(
+                        writer,
+                        &full_buf[key_down_len..4 * event_size],
+                    );
+                }
+                Err(PlatformError::Unavailable)
+            }
+        }
     }
 }
 

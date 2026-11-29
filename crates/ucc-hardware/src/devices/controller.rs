@@ -1,30 +1,46 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use super::whitelist::{is_valid_mode, is_valid_path, validate_settings_json};
+use super::whitelist::{is_valid_path, validate_settings_json};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use ucc_core::UccProfile;
 
 pub type ProcessRunner = Arc<dyn Fn(&str, &[&str]) -> bool + Send + Sync>;
 
+fn mode_key(mode: &str) -> Option<&'static str> {
+    match mode {
+        "ac" => Some("ac_val"),
+        "type_c" => Some("type_c_val"),
+        "bat" => Some("bat_val"),
+        _ => None,
+    }
+}
+
 fn resolve_trusted_program(program: &str) -> Option<&'static str> {
+    static NVIDIA_SMI: OnceLock<Option<&'static str>> = OnceLock::new();
+    static SYSTEMCTL: OnceLock<Option<&'static str>> = OnceLock::new();
+    static IW: OnceLock<Option<&'static str>> = OnceLock::new();
+
     match program {
-        "nvidia-smi" | "/usr/bin/nvidia-smi" => Path::new("/usr/bin/nvidia-smi")
-            .exists()
-            .then_some("/usr/bin/nvidia-smi"),
-        "systemctl" | "/usr/bin/systemctl" | "/bin/systemctl" => {
+        "nvidia-smi" | "/usr/bin/nvidia-smi" => *NVIDIA_SMI.get_or_init(|| {
+            Path::new("/usr/bin/nvidia-smi")
+                .exists()
+                .then_some("/usr/bin/nvidia-smi")
+        }),
+        "systemctl" | "/usr/bin/systemctl" | "/bin/systemctl" => *SYSTEMCTL.get_or_init(|| {
             ["/usr/bin/systemctl", "/bin/systemctl"]
                 .into_iter()
                 .find(|p| Path::new(p).exists())
-        }
-        "iw" | "/usr/bin/iw" | "/usr/sbin/iw" | "/sbin/iw" => {
+        }),
+        "iw" | "/usr/bin/iw" | "/usr/sbin/iw" | "/sbin/iw" => *IW.get_or_init(|| {
             ["/usr/bin/iw", "/usr/sbin/iw", "/sbin/iw"]
                 .into_iter()
                 .find(|p| Path::new(p).exists())
-        }
+        }),
         _ => None,
     }
 }
@@ -34,11 +50,18 @@ pub fn default_process_runner() -> ProcessRunner {
         let Some(resolved) = resolve_trusted_program(program) else {
             return false;
         };
-        let mut child = match std::process::Command::new(resolved).args(args).spawn() {
+        let mut child = match std::process::Command::new(resolved)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
             Ok(c) => c,
             Err(_) => return false,
         };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut poll_ms = 1u64;
         loop {
             match child.try_wait() {
                 Ok(Some(status)) => return status.success(),
@@ -48,7 +71,12 @@ pub fn default_process_runner() -> ProcessRunner {
                         let _ = child.wait();
                         return false;
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    std::thread::sleep(std::time::Duration::from_millis(poll_ms));
+                    poll_ms = match poll_ms {
+                        1 => 2,
+                        2 => 5,
+                        _ => 20,
+                    };
                 }
                 Err(_) => return false,
             }
@@ -61,9 +89,11 @@ pub fn default_process_runner() -> ProcessRunner {
 pub struct PowerDeviceController {
     sys_path: PathBuf,
     proc_path: PathBuf,
+    sys_root: crate::SysfsRoot,
+    proc_root: crate::SysfsRoot,
     programs_path: PathBuf,
     runner: RwLock<ProcessRunner>,
-    settings: RwLock<Value>,
+    settings: RwLock<Arc<Value>>,
     status: RwLock<Value>,
     revision: AtomicU64,
 }
@@ -81,17 +111,32 @@ impl PowerDeviceController {
         runner: ProcessRunner,
         programs: impl Into<PathBuf>,
     ) -> Self {
+        let sys_path = sys.into();
+        let proc_path = proc.into();
+        let sys_root = if sys_path == Path::new("/sys") {
+            crate::SysfsRoot::production()
+        } else {
+            crate::SysfsRoot::custom(&sys_path)
+        };
+        let proc_root = if proc_path == Path::new("/proc") {
+            crate::SysfsRoot::production()
+        } else {
+            crate::SysfsRoot::custom(&proc_path)
+        };
+
         Self {
-            sys_path: sys.into(),
-            proc_path: proc.into(),
+            sys_path,
+            proc_path,
+            sys_root,
+            proc_root,
             programs_path: programs.into(),
             runner: RwLock::new(runner),
-            settings: RwLock::new(json!({
+            settings: RwLock::new(Arc::new(json!({
                 "enabled": false,
                 "keepNvidiaAwake": false,
                 "cpu": {},
                 "devices": []
-            })),
+            }))),
             status: RwLock::new(json!({
                 "mode": "ac",
                 "enabled": false,
@@ -114,17 +159,18 @@ impl PowerDeviceController {
         Self::validate(&settings)?;
         {
             let mut s = self.settings.write().unwrap_or_else(|e| e.into_inner());
-            *s = settings;
+            *s = Arc::new(settings);
         }
         self.revision.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
+    fn settings_snapshot(&self) -> Arc<Value> {
+        Arc::clone(&self.settings.read().unwrap_or_else(|e| e.into_inner()))
+    }
+
     pub fn settings(&self) -> Value {
-        self.settings
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        (*self.settings_snapshot()).clone()
     }
 
     pub fn status(&self) -> Value {
@@ -149,40 +195,31 @@ impl PowerDeviceController {
         }
     }
 
-    fn resolve_root_and_rel(&self, path: &str) -> Option<(crate::SysfsRoot, PathBuf)> {
+    fn resolve_root_and_rel(&self, path: &str) -> Option<(&crate::SysfsRoot, PathBuf)> {
         let p = Path::new(path);
         if let Ok(rest) = p.strip_prefix(&self.sys_path) {
             if self.sys_path == Path::new("/sys") {
-                return Some((crate::SysfsRoot::production(), self.sys_path.join(rest)));
+                return Some((&self.sys_root, self.sys_path.join(rest)));
             }
-            return Some((crate::SysfsRoot::custom(&self.sys_path), rest.to_path_buf()));
+            return Some((&self.sys_root, rest.to_path_buf()));
         }
         if let Ok(rest) = p.strip_prefix(&self.proc_path) {
             if self.proc_path == Path::new("/proc") {
-                return Some((crate::SysfsRoot::production(), self.proc_path.join(rest)));
+                return Some((&self.proc_root, self.proc_path.join(rest)));
             }
-            return Some((
-                crate::SysfsRoot::custom(&self.proc_path),
-                rest.to_path_buf(),
-            ));
+            return Some((&self.proc_root, rest.to_path_buf()));
         }
         if let Some(rest) = path.strip_prefix("/sys/") {
             if self.sys_path == Path::new("/sys") {
-                return Some((crate::SysfsRoot::production(), PathBuf::from(path)));
+                return Some((&self.sys_root, PathBuf::from(path)));
             }
-            return Some((
-                crate::SysfsRoot::custom(&self.sys_path),
-                PathBuf::from(rest),
-            ));
+            return Some((&self.sys_root, PathBuf::from(rest)));
         }
         if let Some(rest) = path.strip_prefix("/proc/") {
             if self.proc_path == Path::new("/proc") {
-                return Some((crate::SysfsRoot::production(), PathBuf::from(path)));
+                return Some((&self.proc_root, PathBuf::from(path)));
             }
-            return Some((
-                crate::SysfsRoot::custom(&self.proc_path),
-                PathBuf::from(rest),
-            ));
+            return Some((&self.proc_root, PathBuf::from(rest)));
         }
         None
     }
@@ -219,7 +256,7 @@ impl PowerDeviceController {
 
     /// Overlay mode-specific CPU governor, EPP, and noTurbo parameters onto a UccProfile.
     pub fn overlay_cpu(&self, profile: &mut UccProfile, mode: &str) {
-        let config = self.settings();
+        let config = self.settings_snapshot();
         if !config
             .get("enabled")
             .and_then(|v| v.as_bool())
@@ -244,14 +281,16 @@ impl PowerDeviceController {
             }
         }
 
-        if let Some(devices) = config.get("devices").and_then(|d| d.as_array()) {
-            for dev in devices {
-                if dev.get("path").and_then(|p| p.as_str())
-                    == Some("/sys/devices/system/cpu/intel_pstate/no_turbo")
-                {
-                    let key = format!("{}_val", mode);
-                    if let Some(val) = dev.get(&key).and_then(|v| v.as_str()) {
-                        profile.cpu.no_turbo = val == "1";
+        if let Some(key) = mode_key(mode) {
+            if let Some(devices) = config.get("devices").and_then(|d| d.as_array()) {
+                for dev in devices {
+                    if dev.get("path").and_then(|p| p.as_str())
+                        == Some("/sys/devices/system/cpu/intel_pstate/no_turbo")
+                    {
+                        if let Some(val) = dev.get(key).and_then(|v| v.as_str()) {
+                            profile.cpu.no_turbo = val == "1";
+                        }
+                        break;
                     }
                 }
             }
@@ -260,11 +299,11 @@ impl PowerDeviceController {
 
     /// Apply device, ASPM, Wi-Fi, and service policies for the given operational mode.
     pub fn apply(&self, mode: &str) {
-        if !is_valid_mode(mode) {
+        let Some(m_key) = mode_key(mode) else {
             return;
-        }
+        };
 
-        let config = self.settings();
+        let config = self.settings_snapshot();
         let enabled = config
             .get("enabled")
             .and_then(|v| v.as_bool())
@@ -293,9 +332,11 @@ impl PowerDeviceController {
                 .get("keepNvidiaAwake")
                 .and_then(|k| k.as_bool())
                 .unwrap_or(false);
+            let mut want_wake = false;
             let mut wake_nvidia = false;
             let mut manage_nvidia = false;
             let mut any_nvidia_active = false;
+            let mut nvidia_gpus: HashMap<&str, Option<bool>> = HashMap::new();
 
             if let Some(devices) = config.get("devices").and_then(|d| d.as_array()) {
                 for dev in devices {
@@ -314,14 +355,18 @@ impl PowerDeviceController {
                                     if rt_status == "active" {
                                         any_nvidia_active = true;
                                     }
-                                    let mode_key = format!("{}_val", mode);
-                                    let mode_val = dev
-                                        .get(&mode_key)
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("auto");
-                                    if keep_awake || mode_val == "on" {
-                                        wake_nvidia = self.write_file(path, "on") || wake_nvidia;
-                                    }
+                                    let mode_val =
+                                        dev.get(m_key).and_then(|v| v.as_str()).unwrap_or("auto");
+                                    let should_wake = keep_awake || mode_val == "on";
+                                    want_wake |= should_wake;
+                                    let wake_res = if should_wake {
+                                        let ok = self.write_file(path, "on");
+                                        wake_nvidia |= ok;
+                                        Some(ok)
+                                    } else {
+                                        None
+                                    };
+                                    nvidia_gpus.insert(path, wake_res);
                                 }
                             }
                         }
@@ -334,8 +379,8 @@ impl PowerDeviceController {
                 && (wake_nvidia || any_nvidia_active)
                 && self.proc_path.join("driver/nvidia/version").exists()
             {
-                result["nvidiaPersistenceEnabled"] = json!(wake_nvidia);
-                let pm_val = if wake_nvidia { "1" } else { "0" };
+                result["nvidiaPersistenceEnabled"] = json!(want_wake);
+                let pm_val = if want_wake { "1" } else { "0" };
                 let applied = self.run_command("nvidia-smi", &["-pm", pm_val]);
                 result["nvidiaPersistenceApplied"] = json!(applied);
             }
@@ -347,34 +392,29 @@ impl PowerDeviceController {
                 for dev in devices {
                     let dev_type = dev.get("type").and_then(|t| t.as_str()).unwrap_or_default();
                     let path = dev.get("path").and_then(|p| p.as_str()).unwrap_or_default();
-                    let mode_key = format!("{}_val", mode);
-                    let mut value = dev
-                        .get(&mode_key)
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("auto")
-                        .to_string();
+                    let mut value = dev.get(m_key).and_then(|v| v.as_str()).unwrap_or("auto");
 
                     let mut guarded = false;
 
                     let ok = if dev_type == "wifi" {
-                        self.run_command("iw", &["dev", path, "set", "power_save", &value])
+                        self.run_command("iw", &["dev", path, "set", "power_save", value])
                     } else if dev_type == "service" {
                         let action = if value == "active" { "start" } else { "stop" };
                         self.run_command("systemctl", &[action, "nvidia-powerd.service"])
-                    } else {
-                        if dev_type == "pci" && keep_awake {
-                            let p = Path::new(path);
-                            if let Some(parent) = p.parent().and_then(|p| p.parent()) {
-                                let vendor =
-                                    self.read_file(&parent.join("vendor").to_string_lossy());
-                                let class = self.read_file(&parent.join("class").to_string_lossy());
-                                if vendor == "0x10de" && class.starts_with("0x03") {
-                                    value = "on".to_string();
-                                    guarded = true;
-                                }
-                            }
+                    } else if let Some(&wake_res) =
+                        (dev_type == "pci").then(|| nvidia_gpus.get(path)).flatten()
+                    {
+                        if keep_awake {
+                            value = "on";
+                            guarded = true;
                         }
-                        self.write_file(path, &value)
+                        if let Some(ok) = wake_res {
+                            ok
+                        } else {
+                            self.write_file(path, value)
+                        }
+                    } else {
+                        self.write_file(path, value)
                     };
 
                     device_results.push(json!({
@@ -420,7 +460,15 @@ impl PowerDeviceController {
             }
         }
 
-        let mut append_device = |dev_type: &str, path: &str, name: &str, ac: &str, bat: &str| {
+        fn append_device(
+            existing: &mut HashSet<String>,
+            devices: &mut Vec<Value>,
+            dev_type: &str,
+            path: &str,
+            name: &str,
+            ac: &str,
+            bat: &str,
+        ) {
             if existing.insert(path.to_string()) {
                 devices.push(json!({
                     "type": dev_type,
@@ -431,7 +479,7 @@ impl PowerDeviceController {
                     "bat_val": bat
                 }));
             }
-        };
+        }
 
         // 1. Enumerate PCI and USB devices
         for bus in &["pci", "usb"] {
@@ -445,6 +493,10 @@ impl PowerDeviceController {
 
                     let id = entry.file_name().to_string_lossy().to_string();
                     let sysfs_path = format!("/sys/bus/{}/devices/{}/power/control", bus, id);
+
+                    if existing.contains(&sysfs_path) || !is_valid_path(bus, &sysfs_path) {
+                        continue;
+                    }
 
                     let name = if *bus == "usb" {
                         let mfg = fs::read_to_string(entry.path().join("manufacturer"))
@@ -477,15 +529,15 @@ impl PowerDeviceController {
                             || lower.contains("receiver")
                             || lower.contains("controller"));
 
-                    if is_valid_path(bus, &sysfs_path) {
-                        append_device(
-                            bus,
-                            &sysfs_path,
-                            &name,
-                            "on",
-                            if critical { "on" } else { "auto" },
-                        );
-                    }
+                    append_device(
+                        &mut existing,
+                        &mut devices,
+                        bus,
+                        &sysfs_path,
+                        &name,
+                        "on",
+                        if critical { "on" } else { "auto" },
+                    );
                 }
             }
         }
@@ -498,7 +550,15 @@ impl PowerDeviceController {
                     let iface = entry.file_name().to_string_lossy().to_string();
                     if is_valid_path("wifi", &iface) {
                         let name = format!("Wi-Fi power save ({})", iface);
-                        append_device("wifi", &iface, &name, "off", "on");
+                        append_device(
+                            &mut existing,
+                            &mut devices,
+                            "wifi",
+                            &iface,
+                            &name,
+                            "off",
+                            "on",
+                        );
                     }
                 }
             }
@@ -507,6 +567,8 @@ impl PowerDeviceController {
         // 3. Enumerate nvidia-powerd service
         if self.programs_path.join("nvidia-powerd").exists() {
             append_device(
+                &mut existing,
+                &mut devices,
                 "service",
                 "nvidia-powerd",
                 "NVIDIA Dynamic Boost",
@@ -540,7 +602,7 @@ impl PowerDeviceController {
 
         for (name, path, ac, bat) in system_tunables {
             if self.mapped_path(path).exists() {
-                append_device("sys", path, name, ac, bat);
+                append_device(&mut existing, &mut devices, "sys", path, name, ac, bat);
             }
         }
 

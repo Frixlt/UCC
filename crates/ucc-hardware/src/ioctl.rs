@@ -139,15 +139,7 @@ pub enum IoctlError {
 }
 
 /// Validate that an ioctl request belongs to the canonical Tuxedo IO read_i32 requests.
-fn is_valid_tuxedo_read_i32(request: u64) -> bool {
-    if request > u32::MAX as u64 {
-        return false;
-    }
-    let dir = (request >> 30) & 3;
-    let size = (request >> 16) & 0x3FFF;
-    if dir != IOC_READ as u64 || size != PTR_SIZE as u64 {
-        return false;
-    }
+const fn is_valid_tuxedo_read_i32(request: u64) -> bool {
     matches!(
         request,
         requests::R_HWCHECK_CL
@@ -181,15 +173,7 @@ fn is_valid_tuxedo_read_i32(request: u64) -> bool {
 }
 
 /// Validate that an ioctl request belongs to the canonical Tuxedo IO write_i32 requests.
-fn is_valid_tuxedo_write_i32(request: u64) -> bool {
-    if request > u32::MAX as u64 {
-        return false;
-    }
-    let dir = (request >> 30) & 3;
-    let size = (request >> 16) & 0x3FFF;
-    if dir != IOC_WRITE as u64 || size != PTR_SIZE as u64 {
-        return false;
-    }
+const fn is_valid_tuxedo_write_i32(request: u64) -> bool {
     matches!(
         request,
         requests::W_CL_FANSPEED
@@ -210,43 +194,28 @@ fn is_valid_tuxedo_write_i32(request: u64) -> bool {
 }
 
 /// Validate that an ioctl request belongs to the canonical Tuxedo IO call_none requests.
-fn is_valid_tuxedo_call_none(request: u64) -> bool {
-    if request > u32::MAX as u64 {
-        return false;
-    }
-    let dir = (request >> 30) & 3;
-    let size = (request >> 16) & 0x3FFF;
-    if dir != IOC_NONE as u64 || size != 0 {
-        return false;
-    }
+const fn is_valid_tuxedo_call_none(request: u64) -> bool {
     matches!(request, requests::W_UW_FANAUTO)
 }
 
 /// Validate that an ioctl request belongs to the canonical Tuxedo IO read_str requests.
-fn is_valid_tuxedo_read_str(request: u64) -> bool {
-    if request > u32::MAX as u64 {
-        return false;
-    }
-    let dir = (request >> 30) & 3;
-    let size = (request >> 16) & 0x3FFF;
-    if dir != IOC_READ as u64 || size != PTR_SIZE as u64 {
-        return false;
-    }
+const fn is_valid_tuxedo_read_str(request: u64) -> bool {
     matches!(
         request,
         requests::R_MOD_VERSION | requests::R_CL_HW_IF_STR | requests::R_UW_HW_IF_STR
     )
 }
 
-/// Retries a Unix syscall returning `c_int` (such as `libc::ioctl`) while it fails with `EINTR`.
+/// Retries a Unix syscall returning a signed integer (such as `c_int` or `ssize_t`) while it fails with `EINTR`.
 #[cfg(unix)]
-pub(crate) fn retry_eintr<F>(mut f: F) -> Result<libc::c_int, nix::Error>
+pub(crate) fn retry_eintr<T, F>(mut f: F) -> Result<T, nix::Error>
 where
-    F: FnMut() -> libc::c_int,
+    T: Copy + Default + PartialOrd,
+    F: FnMut() -> T,
 {
     loop {
         let ret = f();
-        if ret < 0 {
+        if ret < T::default() {
             let err = nix::Error::last();
             if err == nix::errno::Errno::EINTR {
                 continue;
@@ -259,21 +228,11 @@ where
 
 /// Retries a Unix syscall returning `ssize_t` (such as `libc::read`) while it fails with `EINTR`.
 #[cfg(unix)]
-pub(crate) fn retry_eintr_ssize<F>(mut f: F) -> Result<libc::ssize_t, nix::Error>
+pub(crate) fn retry_eintr_ssize<F>(f: F) -> Result<libc::ssize_t, nix::Error>
 where
     F: FnMut() -> libc::ssize_t,
 {
-    loop {
-        let ret = f();
-        if ret < 0 {
-            let err = nix::Error::last();
-            if err == nix::errno::Errno::EINTR {
-                continue;
-            }
-            return Err(err);
-        }
-        return Ok(ret);
-    }
+    retry_eintr(f)
 }
 
 /// Typed wrapper around a character device like `/dev/tuxedo_io`.
@@ -436,19 +395,20 @@ impl TuxedoIoDevice {
             ));
         }
 
-        let mut buffer = vec![0u8; max_len.max(1)];
+        let mut buf = [0u8; Self::CLEVO_IF_STR_BUFFER_LEN];
+        let slice = &mut buf[..required_len];
         retry_eintr(|| {
             libc::ioctl(
                 self.file.as_raw_fd(),
                 request as libc::Ioctl,
-                buffer.as_mut_ptr(),
+                slice.as_mut_ptr(),
             )
         })
         .map_err(|source| IoctlError::IoctlFailed {
             request,
             source: std::io::Error::from(source),
         })?;
-        let c_str = CStr::from_bytes_until_nul(&buffer).map_err(|_| {
+        let c_str = CStr::from_bytes_until_nul(&buf[..required_len]).map_err(|_| {
             IoctlError::PreconditionFailed("String from ioctl is missing NUL terminator")
         })?;
         Ok(c_str.to_str()?.to_string())
@@ -480,7 +440,6 @@ impl TuxedoIoDevice {
     /// Checks if this device instance is open and valid.
     #[cfg(unix)]
     pub fn is_available(&self) -> bool {
-        let _ = &self.file;
         self.file.as_raw_fd() >= 0
     }
 
@@ -673,7 +632,7 @@ pub fn set_uniwill_fan_speed(
             "Fan speed percentage cannot exceed 100",
         ));
     }
-    let raw = (200.0 * percent as f64 / 100.0).round() as i32;
+    let raw = 2 * i32::from(percent);
     let req = if fan_idx == 0 {
         requests::W_UW_FANSPEED
     } else {
@@ -711,25 +670,12 @@ pub fn set_uniwill_tdp(
     watts: i32,
     limits: Option<(i32, i32)>,
 ) -> Result<(), IoctlError> {
-    if !hw.is_available() {
-        return Err(IoctlError::DeviceUnavailable);
-    }
-    if index > 2 {
-        return Err(IoctlError::PreconditionFailed(
-            "Uniwill TDP index must be 0..=2 (PL1, PL2, PL4)",
-        ));
-    }
     let d_lim = read_uniwill_tdp_limits(hw, index)?;
-    if d_lim.0 <= 0 || d_lim.1 <= 0 || d_lim.0 > d_lim.1 {
-        return Err(IoctlError::PreconditionFailed(
-            "Hardware device reported invalid TDP limits",
-        ));
-    }
     let (min, max) = match limits {
         Some(lim) => (lim.0.max(d_lim.0), lim.1.min(d_lim.1)),
         None => d_lim,
     };
-    if min <= 0 || max <= 0 || min > max || !(min..=max).contains(&watts) {
+    if !(min..=max).contains(&watts) {
         return Err(IoctlError::PreconditionFailed(
             "TDP wattage is outside validated device hardware limits",
         ));
@@ -739,7 +685,7 @@ pub fn set_uniwill_tdp(
         0 => requests::W_UW_TDP0,
         1 => requests::W_UW_TDP1,
         2 => requests::W_UW_TDP2,
-        _ => unreachable!(),
+        _ => unreachable!("index validated by read_uniwill_tdp_limits"),
     };
     hw.write_i32(req, watts)
 }

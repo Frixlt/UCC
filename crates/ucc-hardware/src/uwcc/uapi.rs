@@ -354,6 +354,26 @@ impl UwccDevice {
 }
 
 #[cfg(unix)]
+impl UwccDevice {
+    /// Executes a `/dev/uwcc` pointer ioctl with `EINTR` retry and uniform error mapping.
+    ///
+    /// # Safety
+    /// `request` must match the kernel UAPI ioctl code expecting a valid `*mut T` payload.
+    unsafe fn ioctl_ptr<T>(&self, request: u64, arg: *mut T) -> Result<(), PlatformError> {
+        crate::ioctl::retry_eintr(|| unsafe {
+            libc::ioctl(self.file.as_raw_fd(), request as _, arg)
+        })
+        .map_err(|source| {
+            PlatformError::Ioctl(crate::ioctl::IoctlError::IoctlFailed {
+                request,
+                source: std::io::Error::from(source),
+            })
+        })?;
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
 impl UwccTransport for UwccDevice {
     fn is_available(&self) -> bool {
         self.file.as_raw_fd() >= 0
@@ -362,19 +382,7 @@ impl UwccTransport for UwccDevice {
     fn get_info(&self) -> Result<UwccInfo, PlatformError> {
         let mut info = UwccInfo::default();
         // SAFETY: `UWCC_IOC_GET_INFO` expects a valid `*mut UwccInfo` per `uapi/uwcc.h`.
-        crate::ioctl::retry_eintr(|| unsafe {
-            libc::ioctl(
-                self.file.as_raw_fd(),
-                UWCC_IOC_GET_INFO as _,
-                &mut info as *mut UwccInfo,
-            )
-        })
-        .map_err(|source| {
-            PlatformError::Ioctl(crate::ioctl::IoctlError::IoctlFailed {
-                request: UWCC_IOC_GET_INFO,
-                source: std::io::Error::from(source),
-            })
-        })?;
+        unsafe { self.ioctl_ptr(UWCC_IOC_GET_INFO, &mut info)? };
         Ok(info)
     }
 
@@ -385,38 +393,14 @@ impl UwccTransport for UwccDevice {
             _pad: 0,
         };
         // SAFETY: `UWCC_IOC_EC_READ` expects a valid `*mut UwccEcReg`.
-        crate::ioctl::retry_eintr(|| unsafe {
-            libc::ioctl(
-                self.file.as_raw_fd(),
-                UWCC_IOC_EC_READ as _,
-                &mut reg as *mut UwccEcReg,
-            )
-        })
-        .map_err(|source| {
-            PlatformError::Ioctl(crate::ioctl::IoctlError::IoctlFailed {
-                request: UWCC_IOC_EC_READ,
-                source: std::io::Error::from(source),
-            })
-        })?;
+        unsafe { self.ioctl_ptr(UWCC_IOC_EC_READ, &mut reg)? };
         Ok(reg.val)
     }
 
     fn ec_write(&self, addr: u16, val: u8) -> Result<(), PlatformError> {
         let mut reg = UwccEcReg { addr, val, _pad: 0 };
         // SAFETY: `UWCC_IOC_EC_WRITE` expects a valid `*mut UwccEcReg`.
-        crate::ioctl::retry_eintr(|| unsafe {
-            libc::ioctl(
-                self.file.as_raw_fd(),
-                UWCC_IOC_EC_WRITE as _,
-                &mut reg as *mut UwccEcReg,
-            )
-        })
-        .map_err(|source| {
-            PlatformError::Ioctl(crate::ioctl::IoctlError::IoctlFailed {
-                request: UWCC_IOC_EC_WRITE,
-                source: std::io::Error::from(source),
-            })
-        })?;
+        unsafe { self.ioctl_ptr(UWCC_IOC_EC_WRITE, &mut reg)? };
         Ok(())
     }
 
@@ -427,19 +411,7 @@ impl UwccTransport for UwccDevice {
             ));
         }
         // SAFETY: `UWCC_IOC_SMRW` expects a valid `*mut UwccSmrw`.
-        crate::ioctl::retry_eintr(|| unsafe {
-            libc::ioctl(
-                self.file.as_raw_fd(),
-                UWCC_IOC_SMRW as _,
-                &mut req as *mut UwccSmrw,
-            )
-        })
-        .map_err(|source| {
-            PlatformError::Ioctl(crate::ioctl::IoctlError::IoctlFailed {
-                request: UWCC_IOC_SMRW,
-                source: std::io::Error::from(source),
-            })
-        })?;
+        unsafe { self.ioctl_ptr(UWCC_IOC_SMRW, &mut req)? };
         Ok(req)
     }
 
@@ -454,19 +426,7 @@ impl UwccTransport for UwccDevice {
             level,
         };
         // SAFETY: `UWCC_IOC_PWUP` expects a valid `*mut UwccPwup`.
-        crate::ioctl::retry_eintr(|| unsafe {
-            libc::ioctl(
-                self.file.as_raw_fd(),
-                UWCC_IOC_PWUP as _,
-                &mut payload as *mut UwccPwup,
-            )
-        })
-        .map_err(|source| {
-            PlatformError::Ioctl(crate::ioctl::IoctlError::IoctlFailed {
-                request: UWCC_IOC_PWUP,
-                source: std::io::Error::from(source),
-            })
-        })?;
+        unsafe { self.ioctl_ptr(UWCC_IOC_PWUP, &mut payload)? };
         Ok(())
     }
 
@@ -482,38 +442,14 @@ impl UwccTransport for UwccDevice {
         }
         let mut req = UwccGpuPower { op, value };
         // SAFETY: `UWCC_IOC_GPU_POWER` expects a valid `*mut UwccGpuPower`.
-        crate::ioctl::retry_eintr(|| unsafe {
-            libc::ioctl(
-                self.file.as_raw_fd(),
-                UWCC_IOC_GPU_POWER as _,
-                &mut req as *mut UwccGpuPower,
-            )
-        })
-        .map_err(|source| {
-            PlatformError::Ioctl(crate::ioctl::IoctlError::IoctlFailed {
-                request: UWCC_IOC_GPU_POWER,
-                source: std::io::Error::from(source),
-            })
-        })?;
+        unsafe { self.ioctl_ptr(UWCC_IOC_GPU_POWER, &mut req)? };
         Ok(())
     }
 
     fn mux_get(&self) -> Result<UwccMuxState, PlatformError> {
         let mut state = UwccMuxState::default();
         // SAFETY: `UWCC_IOC_MUX_GET` expects a valid `*mut UwccMuxState`.
-        crate::ioctl::retry_eintr(|| unsafe {
-            libc::ioctl(
-                self.file.as_raw_fd(),
-                UWCC_IOC_MUX_GET as _,
-                &mut state as *mut UwccMuxState,
-            )
-        })
-        .map_err(|source| {
-            PlatformError::Ioctl(crate::ioctl::IoctlError::IoctlFailed {
-                request: UWCC_IOC_MUX_GET,
-                source: std::io::Error::from(source),
-            })
-        })?;
+        unsafe { self.ioctl_ptr(UWCC_IOC_MUX_GET, &mut state)? };
         Ok(state)
     }
 
@@ -528,19 +464,7 @@ impl UwccTransport for UwccDevice {
             boot_mode,
         };
         // SAFETY: `UWCC_IOC_MUX_SET` expects a valid `*mut UwccMuxState`.
-        crate::ioctl::retry_eintr(|| unsafe {
-            libc::ioctl(
-                self.file.as_raw_fd(),
-                UWCC_IOC_MUX_SET as _,
-                &mut req as *mut UwccMuxState,
-            )
-        })
-        .map_err(|source| {
-            PlatformError::Ioctl(crate::ioctl::IoctlError::IoctlFailed {
-                request: UWCC_IOC_MUX_SET,
-                source: std::io::Error::from(source),
-            })
-        })?;
+        unsafe { self.ioctl_ptr(UWCC_IOC_MUX_SET, &mut req)? };
         Ok(())
     }
 
@@ -609,6 +533,18 @@ impl UwccTransport for UwccDevice {
     }
 
     fn pwup(&self, _enable: bool, _level: u32) -> Result<(), PlatformError> {
+        Err(PlatformError::Unavailable)
+    }
+
+    fn set_gpu_power(&self, _op: u32, _value: u32) -> Result<(), PlatformError> {
+        Err(PlatformError::Unavailable)
+    }
+
+    fn mux_get(&self) -> Result<UwccMuxState, PlatformError> {
+        Err(PlatformError::Unavailable)
+    }
+
+    fn mux_set(&self, _boot_mode: u32) -> Result<(), PlatformError> {
         Err(PlatformError::Unavailable)
     }
 

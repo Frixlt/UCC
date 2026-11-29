@@ -661,7 +661,6 @@ enum PumpTransitionDir {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PendingPumpTransition {
     dir: PumpTransitionDir,
-    target: PumpVoltage,
     since: Instant,
 }
 
@@ -755,19 +754,15 @@ impl PumpStabilizer {
     ) -> PumpVoltage {
         let raw_target = from_core_pump_voltage(profile.get_pump_speed_for_temp(temp_c));
 
-        let Some(current) = self.current else {
-            self.filtered_temp = Some(temp_c as f64);
-            self.current = Some(raw_target);
-            self.pending = None;
-            return raw_target;
-        };
-
-        if force {
+        if force || self.current.is_none() {
             self.filtered_temp = Some(temp_c as f64);
             self.current = Some(raw_target);
             self.pending = None;
             return raw_target;
         }
+        let Some(current) = self.current else {
+            return raw_target;
+        };
 
         // Layer 1: Asymmetric EWMA temperature filter.
         let raw_f = temp_c as f64;
@@ -813,7 +808,6 @@ impl PumpStabilizer {
             };
             self.pending = Some(PendingPumpTransition {
                 dir: PumpTransitionDir::Up,
-                target: up_target,
                 since,
             });
             if now.saturating_duration_since(since) >= self.config.step_up_dwell {
@@ -886,11 +880,7 @@ impl PumpStabilizer {
             Some(p) if p.dir == dir => p.since,
             _ => now,
         };
-        self.pending = Some(PendingPumpTransition {
-            dir,
-            target: effective_target,
-            since,
-        });
+        self.pending = Some(PendingPumpTransition { dir, since });
 
         if now.saturating_duration_since(since) >= required_dwell {
             self.current = Some(effective_target);
@@ -1158,30 +1148,45 @@ impl CoolerController {
     /// Synchronizes manual fan/pump targets from the active profile (`M5.9`).
     ///
     /// Keeps `manual_fan`/`manual_pump` updated even while `Auto` mode is active, and
-    /// immediately purges & re-enqueues active targets when already in `Manual` mode.
+    /// enqueues only changed slot(s) when already in `Manual` mode without overheat override.
     pub fn apply_manual_profile_targets(
         &mut self,
         fan_speed: Option<u8>,
         pump_voltage_code: Option<i32>,
     ) {
+        let mut fan_changed = false;
+        let mut pump_changed = false;
+
         if let Some(spd) = fan_speed {
-            self.manual_fan = if spd == 0 {
+            let next_fan = if spd == 0 {
                 FanTarget::Off
             } else {
                 FanTarget::Speed(spd.min(100))
             };
+            if next_fan != self.manual_fan {
+                self.manual_fan = next_fan;
+                fan_changed = true;
+            }
         }
         if let Some(code) = pump_voltage_code {
             if let Ok(core_v) = ucc_core::PumpVoltage::from_discrete_code(code) {
                 let hw_v = from_core_pump_voltage(core_v);
                 if CoolerCommand::PumpVoltage(hw_v).validate().is_ok() {
-                    self.manual_pump = PumpTarget::Voltage(hw_v);
+                    let next_pump = PumpTarget::Voltage(hw_v);
+                    if next_pump != self.manual_pump {
+                        self.manual_pump = next_pump;
+                        pump_changed = true;
+                    }
                 }
             }
         }
-        if self.mode == CoolerMode::Manual {
-            self.queue.clear_fan_and_pump();
-            self.enqueue_active_fan_and_pump();
+        if self.mode == CoolerMode::Manual && !self.overheat_override {
+            if fan_changed {
+                let _ = Self::enqueue_fan_target(&mut self.queue, self.manual_fan);
+            }
+            if pump_changed {
+                let _ = Self::enqueue_pump_target(&mut self.queue, self.manual_pump);
+            }
         }
     }
 
@@ -1270,21 +1275,14 @@ impl CoolerController {
         if self.overheat_override && !matches!(cmd, CoolerCommand::FanSpeed(100)) {
             return Err(CoolerError::OverheatProtectionActive);
         }
-        let prev_mode = self.mode;
-        let prev_target = self.manual_fan;
-        if prev_mode != CoolerMode::Manual {
+        if self.mode != CoolerMode::Manual {
             self.queue.clear_fan_and_pump();
             self.mode = CoolerMode::Manual;
             let pump = self.desired_pump_target();
             let _ = Self::enqueue_pump_target(&mut self.queue, pump);
         }
         self.manual_fan = target;
-        if let Err(err) = self.queue.enqueue(cmd) {
-            self.manual_fan = prev_target;
-            self.mode = prev_mode;
-            return Err(err);
-        }
-        Ok(())
+        self.queue.enqueue(cmd)
     }
 
     fn apply_manual_pump_cmd(
@@ -1296,21 +1294,14 @@ impl CoolerController {
         if self.overheat_override && !matches!(cmd, CoolerCommand::PumpVoltage(PumpVoltage::V11)) {
             return Err(CoolerError::OverheatProtectionActive);
         }
-        let prev_mode = self.mode;
-        let prev_target = self.manual_pump;
-        if prev_mode != CoolerMode::Manual {
+        if self.mode != CoolerMode::Manual {
             self.queue.clear_fan_and_pump();
             self.mode = CoolerMode::Manual;
             let fan = self.desired_fan_target();
             let _ = Self::enqueue_fan_target(&mut self.queue, fan);
         }
         self.manual_pump = target;
-        if let Err(err) = self.queue.enqueue(cmd) {
-            self.manual_pump = prev_target;
-            self.mode = prev_mode;
-            return Err(err);
-        }
-        Ok(())
+        self.queue.enqueue(cmd)
     }
 
     pub fn set_rgb(
@@ -1434,8 +1425,12 @@ impl CoolerController {
     }
 
     #[cfg(feature = "bluez")]
-    pub(crate) fn commit_sent_at(&mut self, now: Instant) {
-        self.queue.commit_sent_at(now);
+    pub(crate) fn commit_sent_command_at(
+        &mut self,
+        expected: QueuedCoolerCommand,
+        now: Instant,
+    ) -> bool {
+        self.queue.commit_sent_command_at(expected, now)
     }
 
     #[cfg(feature = "bluez")]
@@ -1492,6 +1487,42 @@ impl CoolerController {
                 state,
             }),
         };
+    }
+}
+
+/// Shared 3-step LCT cooler selection used by both BlueZ and WinRT transports (`M5.5`):
+/// 1. Strictly pin to a saved non-empty MAC address (never falling back on mismatch),
+/// 2. Match a unique case-insensitive saved name when no MAC is saved, or
+/// 3. Select the sole discovered device when no saved identity is configured.
+pub(crate) fn select_cooler_by<'a, T>(
+    devices: &'a [T],
+    saved_address: Option<&str>,
+    saved_name: Option<&str>,
+    matches_address: impl Fn(&T, &str) -> bool,
+    device_name: impl Fn(&T) -> &str,
+) -> Option<&'a T> {
+    if devices.is_empty() {
+        return None;
+    }
+
+    if let Some(target_addr) = saved_address.map(str::trim).filter(|s| !s.is_empty()) {
+        return devices.iter().find(|d| matches_address(d, target_addr));
+    }
+
+    if let Some(target_name) = saved_name.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut matches = devices
+            .iter()
+            .filter(|d| device_name(d).trim().eq_ignore_ascii_case(target_name));
+        return match (matches.next(), matches.next()) {
+            (Some(only), None) => Some(only),
+            _ => None,
+        };
+    }
+
+    if devices.len() == 1 {
+        Some(&devices[0])
+    } else {
+        None
     }
 }
 

@@ -7,7 +7,6 @@
 //! rates safely via `DM_DISPLAYFREQUENCY` only (preserving active resolution and
 //! color depth), and reading/writing monitor brightness (`0..=100`).
 
-use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
@@ -256,17 +255,19 @@ impl WindowsDisplayController {
     ) -> Result<Vec<u32>, WindowsDisplayError> {
         let current = self.transport.current_mode(device_name)?;
         let modes = self.transport.enumerate_modes(device_name)?;
-        let mut rates = BTreeSet::new();
-        for mode in modes {
-            if mode.width == current.width
-                && mode.height == current.height
-                && mode.bits_per_pel == current.bits_per_pel
-                && mode.refresh_hz > 0
-            {
-                rates.insert(mode.refresh_hz);
-            }
-        }
-        Ok(rates.into_iter().collect())
+        let mut rates: Vec<u32> = modes
+            .into_iter()
+            .filter(|mode| {
+                mode.width == current.width
+                    && mode.height == current.height
+                    && mode.bits_per_pel == current.bits_per_pel
+                    && mode.refresh_hz > 0
+            })
+            .map(|mode| mode.refresh_hz)
+            .collect();
+        rates.sort_unstable();
+        rates.dedup();
+        Ok(rates)
     }
 
     /// Switches the display refresh rate to `target_hz` while preserving current resolution and color depth.
@@ -284,6 +285,9 @@ impl WindowsDisplayController {
         }
 
         let current = self.transport.current_mode(device_name)?;
+        if current.refresh_hz == target_hz {
+            return Ok(current);
+        }
         let modes = self.transport.enumerate_modes(device_name)?;
         let supported = modes.iter().any(|mode| {
             mode.width == current.width
@@ -714,7 +718,7 @@ mod win32 {
             }
             let span = max_b - min_b;
             let clamped = cur_b.clamp(min_b, max_b) - min_b;
-            Ok(((u64::from(clamped) * 100) / u64::from(span)).min(100) as u8)
+            Ok(((u64::from(clamped) * 100 + u64::from(span) / 2) / u64::from(span)).min(100) as u8)
         }
 
         fn write_brightness(&self, percent: u8) -> Result<(), WindowsDisplayError> {
@@ -744,7 +748,11 @@ mod win32 {
                 ));
             }
             let span = max_b - min_b;
-            let target = min_b.saturating_add(((u64::from(pct) * u64::from(span)) / 100) as u32);
+            let target =
+                min_b.saturating_add(((u64::from(pct) * u64::from(span) + 50) / 100) as u32);
+            if cur_b == target {
+                return Ok(());
+            }
             let set_ok = unsafe { SetMonitorBrightness(handle, target) };
             if set_ok == 0 {
                 return Err(WindowsDisplayError::Win32Error {

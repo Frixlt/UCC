@@ -159,6 +159,15 @@ pub fn parse_hid_report_descriptor_usage_pages(descriptor: &[u8]) -> Vec<u16> {
     pages
 }
 
+fn select_best_usage_page(pages: &[u16]) -> Option<u16> {
+    let best_vendor = pages
+        .iter()
+        .copied()
+        .filter(|&p| crate::hid_transport::usage_page_priority(p) > 0)
+        .max_by_key(|&p| crate::hid_transport::usage_page_priority(p));
+    best_vendor.or_else(|| pages.first().copied())
+}
+
 /// Parses the best lighting `Usage Page` across all collections in a raw USB HID report descriptor.
 ///
 /// Prefers valid vendor lighting usage pages ranked by `0xFF03 > 0xFF12 > 0xFF02 > other >= 0xFF00`
@@ -166,12 +175,7 @@ pub fn parse_hid_report_descriptor_usage_pages(descriptor: &[u8]) -> Vec<u16> {
 /// collection is present.
 pub fn parse_hid_report_descriptor_usage_page(descriptor: &[u8]) -> Option<u16> {
     let pages = parse_hid_report_descriptor_usage_pages(descriptor);
-    let best_vendor = pages
-        .iter()
-        .copied()
-        .filter(|&p| crate::hid_transport::usage_page_priority(p) > 0)
-        .max_by_key(|&p| crate::hid_transport::usage_page_priority(p));
-    best_vendor.or_else(|| pages.first().copied())
+    select_best_usage_page(&pages)
 }
 
 /// Reads and parses ALL HID report descriptor usage pages from sysfs
@@ -196,15 +200,8 @@ pub fn read_sysfs_hidraw_usage_pages(
 /// Reads and parses the best HID report descriptor usage page from sysfs
 /// (`{sysfs_hidraw_root}/{hidraw_name}/device/report_descriptor`).
 pub fn read_sysfs_hidraw_usage_page(sysfs_hidraw_root: &Path, hidraw_name: &str) -> Option<u16> {
-    if !is_valid_hidraw_name(hidraw_name) {
-        return None;
-    }
-    let desc_path = sysfs_hidraw_root
-        .join(hidraw_name)
-        .join("device")
-        .join("report_descriptor");
-    let bytes = fs::read(desc_path).ok()?;
-    parse_hid_report_descriptor_usage_page(&bytes)
+    let pages = read_sysfs_hidraw_usage_pages(sysfs_hidraw_root, hidraw_name)?;
+    select_best_usage_page(&pages)
 }
 
 /// Reads the USB `bcdDevice` hardware revision from sysfs for a Linux `hidraw` device.
@@ -645,9 +642,8 @@ impl HidDeviceTransport for HidrawDeviceTransport {
                 return Err(LightingError::Io(std::io::Error::last_os_error()));
             }
             let received = (ret as usize).min(len);
-            let mut out = vec![0u8; len];
-            out[..received].copy_from_slice(&buf[..received]);
-            Ok(out)
+            buf[received..].fill(0);
+            Ok(buf)
         })
     }
 

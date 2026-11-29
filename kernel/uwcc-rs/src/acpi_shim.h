@@ -36,13 +36,10 @@ struct uwcc_acpi_caps {
 extern bool uwcc_rs_is_ready(void);
 extern void uwcc_rs_on_wmi_event(u32 code, u32 payload);
 extern u64 uwcc_rs_wmi_open_cursor(void);
-extern bool uwcc_rs_wmi_peek(u64 read_seq, struct uwcc_wmi_event *out_event,
-			     u64 *out_next_seq, u64 *out_skipped);
-extern bool uwcc_rs_wmi_has_data_at(u64 read_seq);
+extern int uwcc_rs_wmi_peek(u64 read_seq, struct uwcc_wmi_event *out_event,
+			    u64 *out_next_seq, u64 *out_skipped);
+extern int uwcc_rs_wmi_poll_state(u64 read_seq);
 extern bool uwcc_rs_wmi_has_data_or_shutdown_at(u64 read_seq);
-extern bool uwcc_rs_wmi_pop(struct uwcc_wmi_event *out_event);
-extern bool uwcc_rs_wmi_has_data(void);
-extern bool uwcc_rs_wmi_has_data_or_shutdown(void);
 extern int uwcc_rs_ioctl_get_info(struct uwcc_info *out_info);
 extern int uwcc_rs_ioctl_ec_read(struct uwcc_ec_reg *reg);
 extern int uwcc_rs_ioctl_ec_write(const struct uwcc_ec_reg *reg,
@@ -64,7 +61,6 @@ void uwcc_misc_deregister(void);
 
 /* Serialized ACPI INOU0000 calls (protected by internal EC mutex) */
 int uwcc_acpi_ec_read(u16 addr, u8 *out_val);
-int uwcc_acpi_ec_write(u16 addr, u8 val);
 int uwcc_acpi_ec_rmw(u16 addr, u8 write_mask, u8 force_clear_mask, u8 val);
 int uwcc_acpi_smrw(u16 offset, u16 len, u8 *out_buf);
 int uwcc_acpi_pwup(u32 enable, u32 level);
@@ -80,7 +76,6 @@ void uwcc_hwmon_unregister(void);
 unsigned long uwcc_state_lock_irqsave(void);
 void uwcc_state_unlock_irqrestore(unsigned long flags);
 u64 uwcc_ktime_get_ns(void);
-void uwcc_wmi_wake_readers(void);
 void uwcc_wmi_wake_all(void);
 
 #endif /* __KERNEL__ */

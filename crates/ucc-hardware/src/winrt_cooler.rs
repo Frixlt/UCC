@@ -8,10 +8,7 @@
 //! voltage code `1` / `V12`) are tested deterministically on all platforms.
 
 use crate::bluez_cooler::{detect_lct_model, LctDeviceModel, SavedCoolerIdentity};
-use crate::cooler::{
-    BleTransport, CoolerError, CoolerPacketEncoder, PumpVoltage, CMD_FAN, CMD_PUMP,
-    NORDIC_UART_CHAR_RX, NORDIC_UART_CHAR_TX, NORDIC_UART_SERVICE_UUID,
-};
+use crate::cooler::{BleTransport, CoolerError, CoolerPacketEncoder};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -30,7 +27,14 @@ pub struct WinRtGuid {
 impl WinRtGuid {
     /// Formats this GUID as a canonical lowercase hyphenated RFC 4122 UUID string.
     pub fn to_uuid_string(&self) -> String {
-        format!(
+        self.to_string()
+    }
+}
+
+impl fmt::Display for WinRtGuid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
             "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
             self.data1,
             self.data2,
@@ -44,12 +48,6 @@ impl WinRtGuid {
             self.data4[6],
             self.data4[7],
         )
-    }
-}
-
-impl fmt::Display for WinRtGuid {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.to_uuid_string())
     }
 }
 
@@ -113,19 +111,19 @@ pub fn parse_ble_address_u64(mac: &str) -> Result<u64, WinRtBleError> {
         return Err(WinRtBleError::InvalidAddress(mac.to_string()));
     };
 
-    let parts: Vec<&str> = mac.split(sep).collect();
-    if parts.len() != 6 {
-        return Err(WinRtBleError::InvalidAddress(mac.to_string()));
-    }
-
     let mut addr: u64 = 0;
-    for part in parts {
-        if part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
+    let mut count = 0usize;
+    for part in mac.split(sep) {
+        if count >= 6 || part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(WinRtBleError::InvalidAddress(mac.to_string()));
         }
         let octet = u8::from_str_radix(part, 16)
             .map_err(|_| WinRtBleError::InvalidAddress(mac.to_string()))?;
         addr = (addr << 8) | u64::from(octet);
+        count += 1;
+    }
+    if count != 6 {
+        return Err(WinRtBleError::InvalidAddress(mac.to_string()));
     }
 
     Ok(addr)
@@ -154,39 +152,45 @@ pub fn parse_winrt_guid(uuid: &str) -> Result<WinRtGuid, WinRtBleError> {
         _ => return Err(WinRtBleError::InvalidGuid(uuid.to_string())),
     };
 
-    let parts: Vec<&str> = inner.split('-').collect();
-    if parts.len() != 5
-        || parts[0].len() != 8
-        || parts[1].len() != 4
-        || parts[2].len() != 4
-        || parts[3].len() != 4
-        || parts[4].len() != 12
+    let mut parts = inner.split('-');
+    let (Some(p0), Some(p1), Some(p2), Some(p3), Some(p4), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return Err(WinRtBleError::InvalidGuid(uuid.to_string()));
+    };
+
+    if p0.len() != 8
+        || p1.len() != 4
+        || p2.len() != 4
+        || p3.len() != 4
+        || p4.len() != 12
+        || ![p0, p1, p2, p3, p4]
+            .into_iter()
+            .all(|p| p.bytes().all(|b| b.is_ascii_hexdigit()))
     {
         return Err(WinRtBleError::InvalidGuid(uuid.to_string()));
     }
 
-    if !parts
-        .iter()
-        .all(|p| p.bytes().all(|b| b.is_ascii_hexdigit()))
-    {
-        return Err(WinRtBleError::InvalidGuid(uuid.to_string()));
-    }
-
-    let data1 = u32::from_str_radix(parts[0], 16)
-        .map_err(|_| WinRtBleError::InvalidGuid(uuid.to_string()))?;
-    let data2 = u16::from_str_radix(parts[1], 16)
-        .map_err(|_| WinRtBleError::InvalidGuid(uuid.to_string()))?;
-    let data3 = u16::from_str_radix(parts[2], 16)
-        .map_err(|_| WinRtBleError::InvalidGuid(uuid.to_string()))?;
+    let data1 =
+        u32::from_str_radix(p0, 16).map_err(|_| WinRtBleError::InvalidGuid(uuid.to_string()))?;
+    let data2 =
+        u16::from_str_radix(p1, 16).map_err(|_| WinRtBleError::InvalidGuid(uuid.to_string()))?;
+    let data3 =
+        u16::from_str_radix(p2, 16).map_err(|_| WinRtBleError::InvalidGuid(uuid.to_string()))?;
 
     let mut data4 = [0u8; 8];
     for (i, slot) in data4[..2].iter_mut().enumerate() {
-        let slice = &parts[3][i * 2..i * 2 + 2];
+        let slice = &p3[i * 2..i * 2 + 2];
         *slot = u8::from_str_radix(slice, 16)
             .map_err(|_| WinRtBleError::InvalidGuid(uuid.to_string()))?;
     }
     for (i, slot) in data4[2..].iter_mut().enumerate() {
-        let slice = &parts[4][i * 2..i * 2 + 2];
+        let slice = &p4[i * 2..i * 2 + 2];
         *slot = u8::from_str_radix(slice, 16)
             .map_err(|_| WinRtBleError::InvalidGuid(uuid.to_string()))?;
     }
@@ -199,12 +203,12 @@ pub fn parse_winrt_guid(uuid: &str) -> Result<WinRtGuid, WinRtBleError> {
     })
 }
 
-/// Resolves the canonical Nordic UART Service, TX, and RX [`WinRtGuid`] tuple from `cooler.rs` UUID constants.
+/// Resolves the canonical Nordic UART Service, TX, and RX [`WinRtGuid`] tuple.
 pub fn nordic_uart_guids() -> Result<(WinRtGuid, WinRtGuid, WinRtGuid), WinRtBleError> {
     Ok((
-        parse_winrt_guid(NORDIC_UART_SERVICE_UUID)?,
-        parse_winrt_guid(NORDIC_UART_CHAR_TX)?,
-        parse_winrt_guid(NORDIC_UART_CHAR_RX)?,
+        NORDIC_UART_SERVICE_GUID,
+        NORDIC_UART_TX_CHAR_GUID,
+        NORDIC_UART_RX_CHAR_GUID,
     ))
 }
 
@@ -213,22 +217,7 @@ pub fn nordic_uart_guids() -> Result<(WinRtGuid, WinRtGuid, WinRtGuid), WinRtBle
 /// Enforces packet framing (`0xFE`..`0xEF`, length 8) and hard invariant #4: pump voltage code
 /// `1` (`V12`) is forbidden and always rejected with [`CoolerError::V12Forbidden`].
 pub fn validate_cooler_tx_packet(packet: &[u8]) -> Result<(), CoolerError> {
-    CoolerPacketEncoder::validate_packet(packet)?;
-
-    if packet[1] == CMD_PUMP {
-        if packet[4] == PumpVoltage::V12 as u8 {
-            return Err(CoolerError::V12Forbidden);
-        }
-        if packet[2] != 0x00 {
-            let _ = PumpVoltage::try_from(packet[4])?;
-        }
-    }
-
-    if packet[1] == CMD_FAN && packet[2] != 0x00 && packet[3] > 100 {
-        return Err(CoolerError::InvalidFanSpeed(packet[3]));
-    }
-
-    Ok(())
+    CoolerPacketEncoder::validate_tx_packet(packet)
 }
 
 /// BLE peripheral metadata returned by WinRT advertisement / device discovery.
@@ -253,7 +242,7 @@ impl WinRtBleDeviceInfo {
 }
 
 /// Resolved WinRT GATT service and Nordic UART TX/RX characteristic handles for a connected device.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WinRtGattHandles {
     pub bluetooth_address: u64,
     pub service_handle: u32,
@@ -524,7 +513,6 @@ impl WinRtGattBridge for MockWinRtGattBridge {
 /// High-level WinRT BLE GATT cooler transport implementing [`BleTransport`].
 pub struct WinRtCoolerTransport {
     bridge: Arc<dyn WinRtGattBridge>,
-    lifecycle_lock: Mutex<()>,
     active_session: Mutex<Option<WinRtGattHandles>>,
 }
 
@@ -532,7 +520,6 @@ impl WinRtCoolerTransport {
     pub fn new(bridge: Arc<dyn WinRtGattBridge>) -> Self {
         Self {
             bridge,
-            lifecycle_lock: Mutex::new(()),
             active_session: Mutex::new(None),
         }
     }
@@ -554,25 +541,19 @@ impl WinRtCoolerTransport {
         &self,
         bluetooth_address: u64,
     ) -> Result<WinRtGattHandles, WinRtBleError> {
-        let _lifecycle = self
-            .lifecycle_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let (service_guid, tx_guid, rx_guid) = nordic_uart_guids()?;
-        if let Some(prev) = self
+        let mut session = self
             .active_session
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = session.take() {
             let _ = self.bridge.disconnect(prev.bluetooth_address);
         }
         self.bridge.connect(bluetooth_address)?;
         let handles = match self.bridge.resolve_gatt_service(
             bluetooth_address,
-            service_guid,
-            tx_guid,
-            rx_guid,
+            NORDIC_UART_SERVICE_GUID,
+            NORDIC_UART_TX_CHAR_GUID,
+            NORDIC_UART_RX_CHAR_GUID,
         ) {
             Ok(handles) => handles,
             Err(err) => {
@@ -580,16 +561,7 @@ impl WinRtCoolerTransport {
                 return Err(err);
             }
         };
-        let replaced = self
-            .active_session
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replace(handles.clone());
-        if let Some(prev) = replaced {
-            if prev.bluetooth_address != handles.bluetooth_address {
-                let _ = self.bridge.disconnect(prev.bluetooth_address);
-            }
-        }
+        *session = Some(handles);
         Ok(handles)
     }
 
@@ -617,16 +589,11 @@ impl WinRtCoolerTransport {
 
     /// Disconnects the currently active GATT session, if any.
     pub fn disconnect(&self) -> Result<(), WinRtBleError> {
-        let _lifecycle = self
-            .lifecycle_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let prev = self
+        let mut session = self
             .active_session
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        if let Some(handles) = prev {
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(handles) = session.take() {
             self.bridge.disconnect(handles.bluetooth_address)?;
         }
         Ok(())
@@ -634,10 +601,10 @@ impl WinRtCoolerTransport {
 
     /// Returns the active resolved GATT session handles, if connected.
     pub fn active_session(&self) -> Option<WinRtGattHandles> {
-        self.active_session
+        *self
+            .active_session
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone()
     }
 
     /// Validates and transmits an 8-byte LCT cooler frame over the Nordic UART TX characteristic.
@@ -645,19 +612,11 @@ impl WinRtCoolerTransport {
     /// Rejects malformed frames and enforces hard invariant #4 (forbidding pump code `1` / `V12`).
     pub fn write_uart(&self, packet: [u8; 8]) -> Result<(), CoolerError> {
         validate_cooler_tx_packet(&packet)?;
-        let _lifecycle = self
-            .lifecycle_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let handles = self
+        let session = self
             .active_session
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-            .ok_or(CoolerError::NotConnected)?;
-        if !self.bridge.is_connected(handles.bluetooth_address) {
-            return Err(CoolerError::NotConnected);
-        }
+            .unwrap_or_else(|e| e.into_inner());
+        let handles = (*session).ok_or(CoolerError::NotConnected)?;
         self.bridge
             .write_characteristic(handles.bluetooth_address, handles.tx_char_handle, &packet)
             .map_err(CoolerError::from)
@@ -666,11 +625,10 @@ impl WinRtCoolerTransport {
 
 impl BleTransport for WinRtCoolerTransport {
     fn is_connected(&self) -> bool {
-        let handles = self
+        let handles = *self
             .active_session
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+            .unwrap_or_else(|e| e.into_inner());
         match handles {
             Some(h) => self.bridge.is_connected(h.bluetooth_address),
             None => false,
@@ -686,40 +644,17 @@ fn select_winrt_cooler<'a>(
     devices: &'a [WinRtBleDeviceInfo],
     saved: Option<&SavedCoolerIdentity>,
 ) -> Option<&'a WinRtBleDeviceInfo> {
-    if devices.is_empty() {
-        return None;
-    }
-
-    if let Some(id) = saved {
-        let saved_addr = id
-            .address
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let saved_name = id.name.as_deref().map(str::trim).filter(|s| !s.is_empty());
-
-        if let Some(addr) = saved_addr {
-            let target = parse_ble_address_u64(addr).ok()?;
-            return devices.iter().find(|d| d.bluetooth_address == target);
-        }
-
-        if let Some(target_name) = saved_name {
-            let matches: Vec<&WinRtBleDeviceInfo> = devices
-                .iter()
-                .filter(|d| d.name.trim().eq_ignore_ascii_case(target_name))
-                .collect();
-            if matches.len() == 1 {
-                return Some(matches[0]);
-            }
-            return None;
-        }
-    }
-
-    if devices.len() == 1 {
-        Some(&devices[0])
-    } else {
-        None
-    }
+    crate::cooler::select_cooler_by(
+        devices,
+        saved.and_then(|id| id.address.as_deref()),
+        saved.and_then(|id| id.name.as_deref()),
+        |d, target_addr| {
+            parse_ble_address_u64(target_addr)
+                .ok()
+                .is_some_and(|target| d.bluetooth_address == target)
+        },
+        |d| d.name.as_str(),
+    )
 }
 
 impl Drop for WinRtCoolerTransport {

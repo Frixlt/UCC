@@ -267,7 +267,9 @@ fn probe_core_type_cpuid(id: u32) -> String {
 
         // Verify affinity was restored successfully
         let mut check: libc::cpu_set_t = std::mem::zeroed();
-        if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut check) != 0 {
+        if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut check) != 0
+            || !libc::CPU_EQUAL(&check, &original)
+        {
             return "unknown".to_string();
         }
 

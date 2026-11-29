@@ -53,9 +53,14 @@ fn v2_p2_09_sysfs_write_string_enforces_root_sys_proc_boundary() {
         .find("pub fn write_string")
         .expect("write_string must exist");
     let ws_body = &sysfs_src[ws_start..sysfs_src.len().min(ws_start + 2400)];
+    let vf_start = sysfs_src
+        .find("fn verify_fd_within_root")
+        .expect("verify_fd_within_root must exist");
+    let vf_body = &sysfs_src[vf_start..sysfs_src.len().min(vf_start + 1600)];
     assert!(
-        ws_body.contains("self.root_path == Path::new(\"/\")")
-            && ws_body.contains("!proc_link.starts_with(\"/sys\") && !proc_link.starts_with(\"/proc\")"),
+        ws_body.contains("self.verify_fd_within_root")
+            && vf_body.contains("self.is_production")
+            && vf_body.contains("!proc_link.starts_with(\"/sys\") && !proc_link.starts_with(\"/proc\")"),
         "V2-P2-09: write_string must enforce /sys and /proc descriptor check when root_path == \"/\""
     );
 }

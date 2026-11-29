@@ -10,6 +10,8 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 #[cfg(unix)]
 use std::os::unix::io::AsRawFd;
+#[cfg(target_os = "linux")]
+use std::os::unix::io::RawFd;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
@@ -48,6 +50,19 @@ impl SysfsError {
                 path: p,
                 source: err,
             },
+        }
+    }
+}
+
+impl From<SysfsError> for io::Error {
+    fn from(err: SysfsError) -> Self {
+        match err {
+            SysfsError::NotFound(_) => io::Error::new(io::ErrorKind::NotFound, err),
+            SysfsError::PermissionDenied(_) | SysfsError::UnsafePath(_) => {
+                io::Error::new(io::ErrorKind::PermissionDenied, err)
+            }
+            SysfsError::ParseError { .. } => io::Error::new(io::ErrorKind::InvalidData, err),
+            SysfsError::Io { source, .. } => source,
         }
     }
 }
@@ -139,6 +154,7 @@ impl SysfsWriteJournal {
 pub struct SysfsRoot {
     root_path: PathBuf,
     canonical_root: PathBuf,
+    is_production: bool,
     journal: SysfsWriteJournal,
 }
 
@@ -150,6 +166,7 @@ impl SysfsRoot {
         Self {
             root_path: root,
             canonical_root,
+            is_production: true,
             journal: SysfsWriteJournal::new(),
         }
     }
@@ -157,10 +174,12 @@ impl SysfsRoot {
     /// Creates a SysfsRoot rooted at a custom directory (test mode).
     pub fn custom(path: impl Into<PathBuf>) -> Self {
         let root_path = path.into();
+        let is_production = root_path == Path::new("/");
         let canonical_root = fs::canonicalize(&root_path).unwrap_or_else(|_| root_path.clone());
         Self {
             root_path,
             canonical_root,
+            is_production,
             journal: SysfsWriteJournal::new(),
         }
     }
@@ -173,6 +192,46 @@ impl SysfsRoot {
     /// Returns the write journal associated with this sysfs root.
     pub fn journal(&self) -> &SysfsWriteJournal {
         &self.journal
+    }
+
+    #[cfg(target_os = "linux")]
+    fn format_proc_fd_path(fd: RawFd, buf: &mut [u8; 32]) -> &Path {
+        let mut cursor = io::Cursor::new(&mut buf[..]);
+        let _ = write!(cursor, "/proc/self/fd/{fd}");
+        let len = cursor.position() as usize;
+        let s = std::str::from_utf8(&buf[..len]).unwrap_or("");
+        Path::new(s)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn verify_fd_within_root(&self, fd: RawFd) -> io::Result<()> {
+        if !self.is_production {
+            if let Ok(meta) = fs::symlink_metadata(&self.root_path) {
+                if meta.file_type().is_symlink() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "Root path is a symlink",
+                    ));
+                }
+            }
+        }
+        let mut buf = [0u8; 32];
+        let fd_path = Self::format_proc_fd_path(fd, &mut buf);
+        let proc_link = fs::read_link(fd_path)?;
+        if self.is_production {
+            if !proc_link.starts_with("/sys") && !proc_link.starts_with("/proc") {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Symlink escape outside /sys and /proc detected via descriptor",
+                ));
+            }
+        } else if !proc_link.starts_with(&self.canonical_root) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Symlink escape detected via descriptor target",
+            ));
+        }
+        Ok(())
     }
 
     /// Resolves and sanitizes a relative or absolute sysfs/procfs path inside this root.
@@ -188,7 +247,7 @@ impl SysfsRoot {
         }
 
         // If root is `/`, return the target path directly (preserving absolute paths)
-        if self.root_path == Path::new("/") {
+        if self.is_production {
             if !target.starts_with("/sys") && !target.starts_with("/proc") {
                 return Err(SysfsError::UnsafePath(target.to_path_buf()));
             }
@@ -242,34 +301,13 @@ impl SysfsRoot {
             let mut file = opts.open(&full_path)?;
 
             #[cfg(target_os = "linux")]
-            {
-                if let Ok(meta) = fs::symlink_metadata(&self.root_path) {
-                    if meta.file_type().is_symlink() {
-                        return Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            "Root path is a symlink",
-                        ));
-                    }
-                }
-                let proc_link = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
-                if self.root_path == Path::new("/") {
-                    if !proc_link.starts_with("/sys") && !proc_link.starts_with("/proc") {
-                        return Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            "Symlink escape outside /sys and /proc detected via descriptor",
-                        ));
-                    }
-                } else if !proc_link.starts_with(&self.canonical_root) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "Symlink escape detected via descriptor target",
-                    ));
-                }
-            }
+            self.verify_fd_within_root(file.as_raw_fd())?;
 
             let mut s = String::new();
             file.read_to_string(&mut s)?;
-            Ok(s.trim_end_matches(&['\r', '\n'][..]).to_string())
+            let trimmed_len = s.trim_end_matches(['\r', '\n']).len();
+            s.truncate(trimmed_len);
+            Ok(s)
         })();
         res.map_err(|e| SysfsError::from_io(e, full_path))
     }
@@ -285,32 +323,9 @@ impl SysfsRoot {
             let mut file = opts.open(&full_path)?;
 
             #[cfg(target_os = "linux")]
-            {
-                if let Ok(meta) = fs::symlink_metadata(&self.root_path) {
-                    if meta.file_type().is_symlink() {
-                        return Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            "Root path is a symlink",
-                        ));
-                    }
-                }
-                let proc_link = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
-                if self.root_path == Path::new("/") {
-                    if !proc_link.starts_with("/sys") && !proc_link.starts_with("/proc") {
-                        return Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            "Symlink escape outside /sys and /proc detected via descriptor",
-                        ));
-                    }
-                } else if !proc_link.starts_with(&self.canonical_root) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "Symlink escape detected via descriptor target",
-                    ));
-                }
-            }
+            self.verify_fd_within_root(file.as_raw_fd())?;
 
-            if self.root_path != Path::new("/") {
+            if !self.is_production {
                 // Regular files in custom test sandboxes need truncation when overwriting
                 // with a shorter payload; real /sys and /proc virtual files must not be truncated.
                 let _ = file.set_len(0);
@@ -342,12 +357,10 @@ impl SysfsRoot {
         let full_path = self.resolve(path.as_ref())?;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            use std::os::unix::io::AsRawFd;
             let mut opts = OpenOptions::new();
             opts.read(true);
             #[cfg(target_os = "linux")]
-            let flags = if self.root_path == Path::new("/") {
+            let flags = if self.is_production {
                 libc::O_DIRECTORY
             } else {
                 libc::O_DIRECTORY | libc::O_NOFOLLOW
@@ -360,24 +373,14 @@ impl SysfsRoot {
                 .map_err(|e| SysfsError::from_io(e, full_path.clone()))?;
             #[cfg(target_os = "linux")]
             {
-                if let Ok(meta) = fs::symlink_metadata(&self.root_path) {
-                    if meta.file_type().is_symlink() {
-                        return Err(SysfsError::PermissionDenied(self.root_path.clone()));
-                    }
-                }
-                let fd_path = format!("/proc/self/fd/{}", dir_file.as_raw_fd());
-                let proc_link = fs::read_link(&fd_path)
+                let fd = dir_file.as_raw_fd();
+                self.verify_fd_within_root(fd)
                     .map_err(|e| SysfsError::from_io(e, full_path.clone()))?;
-                if self.root_path == Path::new("/") {
-                    if !proc_link.starts_with("/sys") && !proc_link.starts_with("/proc") {
-                        return Err(SysfsError::UnsafePath(proc_link));
-                    }
-                } else if !proc_link.starts_with(&self.canonical_root) {
-                    return Err(SysfsError::UnsafePath(proc_link));
-                }
+                let mut buf = [0u8; 32];
+                let fd_path = Self::format_proc_fd_path(fd, &mut buf);
                 let mut entries = Vec::new();
                 for entry in
-                    fs::read_dir(&fd_path).map_err(|e| SysfsError::from_io(e, full_path.clone()))?
+                    fs::read_dir(fd_path).map_err(|e| SysfsError::from_io(e, full_path.clone()))?
                 {
                     let entry = entry.map_err(|e| SysfsError::from_io(e, full_path.clone()))?;
                     entries.push(full_path.join(entry.file_name()));

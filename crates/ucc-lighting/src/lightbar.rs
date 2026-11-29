@@ -220,6 +220,35 @@ impl Default for LightbarSettings {
     }
 }
 
+fn parse_u8_range(val: &Value, err_msg: &str) -> Result<u8, LightingError> {
+    let n = val
+        .as_i64()
+        .filter(|_| !val.is_boolean())
+        .ok_or_else(|| LightingError::InvalidConfig(err_msg.into()))?;
+    if !(0..=255).contains(&n) {
+        return Err(LightingError::InvalidConfig(err_msg.into()));
+    }
+    Ok(n as u8)
+}
+
+fn parse_rgb_array(
+    val: &Value,
+    arr_err_msg: &str,
+    ch_err_msg: &str,
+) -> Result<RgbColor, LightingError> {
+    let arr = val
+        .as_array()
+        .ok_or_else(|| LightingError::InvalidConfig(arr_err_msg.into()))?;
+    if arr.len() != 3 {
+        return Err(LightingError::InvalidConfig(arr_err_msg.into()));
+    }
+    Ok(RgbColor::new(
+        parse_u8_range(&arr[0], ch_err_msg)?,
+        parse_u8_range(&arr[1], ch_err_msg)?,
+        parse_u8_range(&arr[2], ch_err_msg)?,
+    ))
+}
+
 impl LightbarSettings {
     pub fn profile(&self, mode: LightbarPowerMode) -> &LightbarPowerProfile {
         match mode {
@@ -278,15 +307,7 @@ impl LightbarSettings {
                     })?;
                 }
                 if let Some(br) = prof_obj.get("brightness_val") {
-                    let b = br.as_i64().filter(|_| !br.is_boolean()).ok_or_else(|| {
-                        LightingError::InvalidConfig("Brightness must be 0..255".into())
-                    })?;
-                    if !(0..=255).contains(&b) {
-                        return Err(LightingError::InvalidConfig(
-                            "Brightness must be 0..255".into(),
-                        ));
-                    }
-                    target.brightness_val = b as u8;
+                    target.brightness_val = parse_u8_range(br, "Brightness must be 0..255")?;
                 }
                 if let Some(m) = prof_obj.get("mode") {
                     let s = m.as_str().ok_or_else(|| {
@@ -300,32 +321,11 @@ impl LightbarSettings {
                     if cm.as_str() == Some("Auto") {
                         target.color_mode = LightbarColorMode::Auto;
                     } else {
-                        let arr = cm.as_array().ok_or_else(|| {
-                            LightingError::InvalidConfig("Invalid lightbar color".into())
-                        })?;
-                        if arr.len() != 3 {
-                            return Err(LightingError::InvalidConfig(
-                                "Invalid lightbar color".into(),
-                            ));
-                        }
-                        let mut channels = [0u8; 3];
-                        for (idx, ch) in arr.iter().enumerate() {
-                            let val =
-                                ch.as_i64().filter(|_| !ch.is_boolean()).ok_or_else(|| {
-                                    LightingError::InvalidConfig("Invalid RGB channel".into())
-                                })?;
-                            if !(0..=255).contains(&val) {
-                                return Err(LightingError::InvalidConfig(
-                                    "Invalid RGB channel".into(),
-                                ));
-                            }
-                            channels[idx] = val as u8;
-                        }
-                        target.color_mode = LightbarColorMode::Fixed(RgbColor::new(
-                            channels[0],
-                            channels[1],
-                            channels[2],
-                        ));
+                        target.color_mode = LightbarColorMode::Fixed(parse_rgb_array(
+                            cm,
+                            "Invalid lightbar color",
+                            "Invalid RGB channel",
+                        )?);
                     }
                 }
             }
@@ -342,38 +342,14 @@ impl LightbarSettings {
                 })?;
             }
             if let Some(br) = logo_obj.get("brightness") {
-                let b = br.as_i64().filter(|_| !br.is_boolean()).ok_or_else(|| {
-                    LightingError::InvalidConfig("lid_logo brightness must be 0..255".into())
-                })?;
-                if !(0..=255).contains(&b) {
-                    return Err(LightingError::InvalidConfig(
-                        "lid_logo brightness must be 0..255".into(),
-                    ));
-                }
-                logo.brightness = b as u8;
+                logo.brightness = parse_u8_range(br, "lid_logo brightness must be 0..255")?;
             }
             if let Some(col) = logo_obj.get("color") {
-                let arr = col
-                    .as_array()
-                    .ok_or_else(|| LightingError::InvalidConfig("Invalid lid_logo color".into()))?;
-                if arr.len() != 3 {
-                    return Err(LightingError::InvalidConfig(
-                        "Invalid lid_logo color".into(),
-                    ));
-                }
-                let mut chs = [0u8; 3];
-                for (idx, ch) in arr.iter().enumerate() {
-                    let val = ch.as_i64().filter(|_| !ch.is_boolean()).ok_or_else(|| {
-                        LightingError::InvalidConfig("Invalid lid_logo RGB channel".into())
-                    })?;
-                    if !(0..=255).contains(&val) {
-                        return Err(LightingError::InvalidConfig(
-                            "Invalid lid_logo RGB channel".into(),
-                        ));
-                    }
-                    chs[idx] = val as u8;
-                }
-                logo.color = RgbColor::new(chs[0], chs[1], chs[2]);
+                logo.color = parse_rgb_array(
+                    col,
+                    "Invalid lid_logo color",
+                    "Invalid lid_logo RGB channel",
+                )?;
             }
             result.lid_logo = Some(logo);
         }
@@ -422,6 +398,7 @@ pub struct LightbarController {
     transport: Arc<dyn LightingTransport>,
     config: LightbarSettings,
     caps: Option<LightbarCapabilities>,
+    has_lid_logo: bool,
     power_mode: LightbarPowerMode,
     active_animation: LightbarAnimation,
     base_color: RgbColor,
@@ -444,6 +421,7 @@ impl LightbarController {
             transport,
             config: LightbarSettings::default(),
             caps: None,
+            has_lid_logo: false,
             power_mode: LightbarPowerMode::Ac,
             active_animation: LightbarAnimation::Pulse,
             base_color: RgbColor::WHITE,
@@ -463,9 +441,14 @@ impl LightbarController {
 
     pub fn discover(&mut self) {
         match self.transport.detect_lightbar() {
-            Ok(caps) => self.caps = caps,
+            Ok(caps) => {
+                self.has_lid_logo =
+                    caps.is_some() && self.transport.has_lid_logo().unwrap_or(false);
+                self.caps = caps;
+            }
             Err(e) => {
                 self.caps = None;
+                self.has_lid_logo = false;
                 self.last_ok = false;
                 self.last_error = e.to_string();
             }
@@ -498,7 +481,9 @@ impl LightbarController {
         self.last_written_brightness = None;
         self.consecutive_anim_errors = 0;
         self.config = normalized;
-        self.discover();
+        if self.caps.is_none() {
+            self.discover();
+        }
 
         if self.config.managed {
             self.apply_idle_result()?;
@@ -511,12 +496,13 @@ impl LightbarController {
         } else {
             self.last_ok = true;
             self.last_error.clear();
-            let has_logo = self.transport.has_lid_logo().unwrap_or(false);
             if was_managed {
-                if self.config.lid_logo.is_none() && had_lid_logo && has_logo {
+                if self.config.lid_logo.is_none() && had_lid_logo && self.has_lid_logo {
                     let _ = self.transport.write_lid_logo(false, RgbColor::BLACK, 0);
                 }
-                self.write_color_result(RgbColor::BLACK)?;
+                if self.caps.is_some() {
+                    self.write_color_result(RgbColor::BLACK)?;
+                }
             }
             self.apply_unmanaged_lid_logo_result()?;
         }
@@ -527,7 +513,7 @@ impl LightbarController {
         let Some(logo) = self.config.lid_logo else {
             return Ok(());
         };
-        if !self.transport.has_lid_logo().unwrap_or(false) {
+        if !self.has_lid_logo {
             return Ok(());
         }
         let on = logo.enabled && logo.brightness > 0;
@@ -578,10 +564,12 @@ impl LightbarController {
         self.consecutive_anim_errors = 0;
         if self.config.managed {
             self.config.managed = false;
-            if self.config.lid_logo.is_some() && self.transport.has_lid_logo().unwrap_or(false) {
+            if self.config.lid_logo.is_some() && self.has_lid_logo {
                 let _ = self.transport.write_lid_logo(false, RgbColor::BLACK, 0);
             }
-            return self.write_color_result(RgbColor::BLACK);
+            if self.caps.is_some() {
+                return self.write_color_result(RgbColor::BLACK);
+            }
         }
         Ok(())
     }
@@ -619,7 +607,7 @@ impl LightbarController {
             "animating": self.animating,
             "zones": zones,
             "maxBrightness": max_brightness,
-            "hasLidLogo": self.transport.has_lid_logo().unwrap_or(false),
+            "hasLidLogo": self.has_lid_logo,
             "ok": self.last_ok,
             "error": self.last_error,
         })
@@ -734,7 +722,7 @@ impl LightbarController {
             };
             self.write_color_result(final_color)?;
             if let Some(logo) = self.config.lid_logo {
-                if self.transport.has_lid_logo().unwrap_or(false) {
+                if self.has_lid_logo {
                     let shared_zone_logo = self
                         .caps
                         .as_ref()
@@ -837,7 +825,7 @@ impl LightbarController {
         } else {
             RgbColor::BLACK
         };
-        let has_logo = self.transport.has_lid_logo().unwrap_or(false);
+        let has_logo = self.has_lid_logo;
         let shared_zone_logo = self
             .caps
             .as_ref()
@@ -855,9 +843,17 @@ impl LightbarController {
                 self.last_written_brightness = None;
             }
         }
-        // Clear Flash/PulseOff idle color before restoring front lightbar brightness.
-        self.write_color_result(idle_color)?;
-        self.write_brightness_result(prof.brightness_val)?;
+        if prof.brightness_val == 0 {
+            self.write_brightness_result(0)?;
+        } else if idle_color == RgbColor::BLACK {
+            // Clear Flash/PulseOff or disabled idle color before restoring front lightbar brightness.
+            self.write_color_result(RgbColor::BLACK)?;
+            self.write_brightness_result(prof.brightness_val)?;
+        } else {
+            // Apply brightness before color so 048D:7001 does not flash at 100% default brightness.
+            self.write_brightness_result(prof.brightness_val)?;
+            self.write_color_result(idle_color)?;
+        }
         // Apply enabled lid logo (or disabled shared-zone 048D:7000 zone 5) AFTER front lightbar
         // so 048D:7000 zone 5 is not overwritten by write_lightbar_color.
         if let Some(logo) = self.config.lid_logo {

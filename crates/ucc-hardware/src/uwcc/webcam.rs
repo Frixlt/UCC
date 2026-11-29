@@ -92,7 +92,7 @@ impl UsbWebcamController {
     /// Discovers all parent USB devices under `/sys/bus/usb/devices` that expose at least one
     /// UVC video interface (`bInterfaceClass == "0e"`) and an `authorized` control attribute.
     pub fn discover_webcams(&self) -> Result<Vec<UsbWebcamDevice>, PlatformError> {
-        let gen_before = {
+        let (gen_before, prev_cached) = {
             let cache = self
                 .cached_devices
                 .lock()
@@ -102,7 +102,7 @@ impl UsbWebcamController {
                     return Ok(cache.devices.clone());
                 }
             }
-            cache.generation
+            (cache.generation, cache.devices.clone())
         };
 
         let entries = self.sysfs.read_dir(&self.usb_root).map_err(|source| {
@@ -121,8 +121,8 @@ impl UsbWebcamController {
             }
         })?;
 
-        let mut parent_devices: Vec<PathBuf> = Vec::new();
-        let mut uvc_parent_names: HashSet<String> = HashSet::new();
+        let mut parent_devices: Vec<&Path> = Vec::new();
+        let mut uvc_parent_names: HashSet<&str> = HashSet::new();
 
         for entry in &entries {
             let Some(name) = entry.file_name().and_then(|n| n.to_str()) else {
@@ -139,18 +139,18 @@ impl UsbWebcamController {
                 let class_path = entry.join("bInterfaceClass");
                 if let Ok(class_raw) = self.sysfs.read(&class_path) {
                     if class_raw.trim().eq_ignore_ascii_case(USB_CLASS_VIDEO) {
-                        uvc_parent_names.insert(parent_name.to_string());
+                        uvc_parent_names.insert(parent_name);
                     }
                 }
             } else {
-                parent_devices.push(entry.clone());
+                parent_devices.push(entry.as_path());
             }
         }
 
         parent_devices.sort();
 
         let mut webcams = Vec::new();
-        let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+        let mut seen_paths: HashSet<&Path> = HashSet::new();
         for dev_path in parent_devices {
             let Some(dev_name) = dev_path.file_name().and_then(|n| n.to_str()) else {
                 continue;
@@ -187,9 +187,9 @@ impl UsbWebcamController {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
 
-            seen_paths.insert(dev_path.clone());
+            seen_paths.insert(dev_path);
             webcams.push(UsbWebcamDevice {
-                device_path: dev_path,
+                device_path: dev_path.to_path_buf(),
                 vendor_id,
                 product_id,
                 product_name,
@@ -199,12 +199,8 @@ impl UsbWebcamController {
         // Retain previously discovered UVC parent devices while deauthorized (`authorized == "0"`),
         // because Linux `usb_deauthorize_device` unregisters `<parent>:<iface>` child entries from
         // sysfs while keeping `<parent>/authorized`, `idVendor`, and `idProduct`.
-        let mut cache = self
-            .cached_devices
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        for cached in &cache.devices {
-            if seen_paths.contains(&cached.device_path) {
+        for cached in prev_cached {
+            if seen_paths.contains(cached.device_path.as_path()) {
                 continue;
             }
             if cached.vendor_id.is_empty() || cached.product_id.is_empty() {
@@ -233,19 +229,19 @@ impl UsbWebcamController {
             {
                 continue;
             }
-            if let Some((ref expected_vid, ref expected_pid)) = self.vid_pid_filter {
-                if &current_vid != expected_vid || &current_pid != expected_pid {
-                    continue;
-                }
-            }
-            seen_paths.insert(cached.device_path.clone());
-            webcams.push(cached.clone());
+            webcams.push(cached);
         }
         webcams.sort_by(|a, b| a.device_path.cmp(&b.device_path));
-        if cache.generation == gen_before {
-            cache.devices = webcams.clone();
-            cache.last_scan = Some(Instant::now());
-            cache.generation = cache.generation.wrapping_add(1);
+        {
+            let mut cache = self
+                .cached_devices
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if cache.generation == gen_before {
+                cache.devices = webcams.clone();
+                cache.last_scan = Some(Instant::now());
+                cache.generation = cache.generation.wrapping_add(1);
+            }
         }
 
         Ok(webcams)

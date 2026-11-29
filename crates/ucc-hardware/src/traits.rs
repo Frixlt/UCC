@@ -9,7 +9,7 @@ use crate::nvml::NvmlError;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 // ============================================================================
@@ -351,25 +351,30 @@ impl Sysfs for ScopedSysfs {
     }
 }
 
-fn sysfs_root_and_target(
+fn production_sysfs_root() -> &'static crate::sysfs::SysfsRoot {
+    static PRODUCTION_ROOT: OnceLock<crate::sysfs::SysfsRoot> = OnceLock::new();
+    PRODUCTION_ROOT.get_or_init(crate::sysfs::SysfsRoot::production)
+}
+
+fn with_sysfs_root<T>(
     path: &Path,
-) -> Result<(crate::sysfs::SysfsRoot, PathBuf), std::io::Error> {
+    f: impl FnOnce(&crate::sysfs::SysfsRoot, &Path) -> Result<T, std::io::Error>,
+) -> Result<T, std::io::Error> {
     if path.starts_with("/sys") || path.starts_with("/proc") {
-        return Ok((crate::sysfs::SysfsRoot::production(), path.to_path_buf()));
+        return f(production_sysfs_root(), path);
     }
     #[cfg(any(test, debug_assertions))]
     {
         let temp_dir = std::env::temp_dir();
         let canon_temp = std::fs::canonicalize(&temp_dir).unwrap_or_else(|_| temp_dir.clone());
-        for base in [&canon_temp, &temp_dir] {
-            if let Ok(rel) = path.strip_prefix(base) {
-                if !rel.as_os_str().is_empty() {
-                    return Ok((
-                        crate::sysfs::SysfsRoot::custom(canon_temp.clone()),
-                        rel.to_path_buf(),
-                    ));
-                }
-            }
+        let rel = path
+            .strip_prefix(&canon_temp)
+            .ok()
+            .or_else(|| path.strip_prefix(&temp_dir).ok())
+            .filter(|rel| !rel.as_os_str().is_empty());
+        if let Some(rel) = rel {
+            let root = crate::sysfs::SysfsRoot::custom(canon_temp);
+            return f(&root, rel);
         }
     }
     Err(std::io::Error::new(
@@ -383,25 +388,26 @@ fn sysfs_root_and_target(
 
 impl Sysfs for RealSysfs {
     fn read(&self, path: &Path) -> Result<String, std::io::Error> {
-        let (root, target) = sysfs_root_and_target(path)?;
-        root.read_string(target).map_err(sysfs_error_to_io)
+        with_sysfs_root(path, |root, target| {
+            root.read_string(target).map_err(sysfs_error_to_io)
+        })
     }
 
     fn write(&self, path: &Path, content: &str) -> Result<(), std::io::Error> {
-        let (root, target) = sysfs_root_and_target(path)?;
-        root.write_string(target, content)
-            .map_err(sysfs_error_to_io)
+        with_sysfs_root(path, |root, target| {
+            root.write_string(target, content)
+                .map_err(sysfs_error_to_io)
+        })
     }
 
     fn exists(&self, path: &Path) -> bool {
-        sysfs_root_and_target(path)
-            .map(|(root, target)| root.exists(target))
-            .unwrap_or(false)
+        with_sysfs_root(path, |root, target| Ok(root.exists(target))).unwrap_or(false)
     }
 
     fn read_dir(&self, path: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
-        let (root, target) = sysfs_root_and_target(path)?;
-        root.read_dir(target).map_err(sysfs_error_to_io)
+        with_sysfs_root(path, |root, target| {
+            root.read_dir(target).map_err(sysfs_error_to_io)
+        })
     }
 }
 
@@ -548,10 +554,12 @@ impl Sysfs for MockSysfs {
     }
 
     fn exists(&self, path: &Path) -> bool {
-        self.files
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains_key(path)
+        let files = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        files.contains_key(path)
+            || files.keys().any(|k| {
+                k.strip_prefix(path)
+                    .is_ok_and(|rel| rel.components().next().is_some())
+            })
     }
 
     fn read_dir(&self, path: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
@@ -766,8 +774,7 @@ impl Clock for RealClock {
 /// Controllable mock clock for deterministic rate limiting and telemetry tests.
 #[derive(Debug)]
 pub struct MockClock {
-    now: Mutex<Instant>,
-    system_time: Mutex<SystemTime>,
+    state: Mutex<(Instant, SystemTime)>,
 }
 
 impl Default for MockClock {
@@ -779,34 +786,32 @@ impl Default for MockClock {
 impl MockClock {
     pub fn new() -> Self {
         Self {
-            now: Mutex::new(Instant::now()),
-            system_time: Mutex::new(SystemTime::now()),
+            state: Mutex::new((Instant::now(), SystemTime::now())),
         }
     }
 
     pub fn advance(&self, duration: Duration) {
-        let mut now = self.now.lock().unwrap_or_else(|e| e.into_inner());
-        *now += duration;
-        let mut sys = self.system_time.lock().unwrap_or_else(|e| e.into_inner());
-        *sys += duration;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.0 += duration;
+        state.1 += duration;
     }
 
     pub fn set_now(&self, instant: Instant) {
-        *self.now.lock().unwrap_or_else(|e| e.into_inner()) = instant;
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).0 = instant;
     }
 
     pub fn set_system_time(&self, time: SystemTime) {
-        *self.system_time.lock().unwrap_or_else(|e| e.into_inner()) = time;
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).1 = time;
     }
 }
 
 impl Clock for MockClock {
     fn now(&self) -> Instant {
-        *self.now.lock().unwrap_or_else(|e| e.into_inner())
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).0
     }
 
     fn system_time(&self) -> SystemTime {
-        *self.system_time.lock().unwrap_or_else(|e| e.into_inner())
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).1
     }
 }
 

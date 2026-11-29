@@ -163,14 +163,19 @@ pub enum WindowsPowerError {
 
 /// Maps a UCC EPP preference string to the standard Windows EPP percentage (`0..=100`).
 pub fn epp_str_to_percent(epp: &str) -> Result<u32, WindowsPowerError> {
-    match epp.trim().to_ascii_lowercase().as_str() {
-        "performance" => Ok(0),
-        "balance_performance" => Ok(33),
-        "balance_power" => Ok(66),
-        "power" => Ok(100),
-        _ => Err(WindowsPowerError::InvalidArgument(
+    let trimmed = epp.trim();
+    if trimmed.eq_ignore_ascii_case("performance") {
+        Ok(0)
+    } else if trimmed.eq_ignore_ascii_case("balance_performance") {
+        Ok(33)
+    } else if trimmed.eq_ignore_ascii_case("balance_power") {
+        Ok(66)
+    } else if trimmed.eq_ignore_ascii_case("power") {
+        Ok(100)
+    } else {
+        Err(WindowsPowerError::InvalidArgument(
             "EPP string must be one of performance, balance_performance, balance_power, power",
-        )),
+        ))
     }
 }
 
@@ -457,6 +462,39 @@ impl WindowsPowerController {
         epp_percent_to_str(percent)
     }
 
+    fn write_and_apply_setting(
+        &self,
+        source: WindowsPowerSource,
+        setting: PowerGuid,
+        value: u32,
+    ) -> Result<(), WindowsPowerError> {
+        let prev = self
+            .transport
+            .read_value_index(source, GUID_PROCESSOR_SETTINGS_SUBGROUP, setting)
+            .ok();
+        if prev == Some(value) {
+            return Ok(());
+        }
+        self.transport.write_value_index(
+            source,
+            GUID_PROCESSOR_SETTINGS_SUBGROUP,
+            setting,
+            value,
+        )?;
+        if let Err(err) = self.transport.apply_active_scheme() {
+            if let Some(old) = prev {
+                let _ = self.transport.write_value_index(
+                    source,
+                    GUID_PROCESSOR_SETTINGS_SUBGROUP,
+                    setting,
+                    old,
+                );
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
     /// Writes a validated Windows EPP percentage (`0..=100`) and re-applies the active scheme.
     pub fn set_epp_percent(
         &self,
@@ -468,32 +506,7 @@ impl WindowsPowerController {
                 "EPP percentage must be within 0..=100",
             ));
         }
-        let prev = self
-            .transport
-            .read_value_index(
-                source,
-                GUID_PROCESSOR_SETTINGS_SUBGROUP,
-                GUID_PROCESSOR_PERF_ENERGY_PREFERENCE,
-            )
-            .ok();
-        self.transport.write_value_index(
-            source,
-            GUID_PROCESSOR_SETTINGS_SUBGROUP,
-            GUID_PROCESSOR_PERF_ENERGY_PREFERENCE,
-            percent,
-        )?;
-        if let Err(err) = self.transport.apply_active_scheme() {
-            if let Some(old) = prev {
-                let _ = self.transport.write_value_index(
-                    source,
-                    GUID_PROCESSOR_SETTINGS_SUBGROUP,
-                    GUID_PROCESSOR_PERF_ENERGY_PREFERENCE,
-                    old,
-                );
-            }
-            return Err(err);
-        }
-        Ok(())
+        self.write_and_apply_setting(source, GUID_PROCESSOR_PERF_ENERGY_PREFERENCE, percent)
     }
 
     /// Writes a UCC EPP preference string (`performance`, `balance_performance`, `balance_power`, `power`).
@@ -567,92 +580,129 @@ impl WindowsPowerController {
                 GUID_PROCESSOR_THROTTLE_MAXIMUM,
             )
             .ok();
+        if prev_min == Some(min_percent) && prev_max == Some(max_percent) {
+            return Ok(());
+        }
         let current_max = prev_max.unwrap_or(100);
 
         let max_first = min_percent > current_max;
-        if max_first {
-            self.transport.write_value_index(
-                source,
-                GUID_PROCESSOR_SETTINGS_SUBGROUP,
-                GUID_PROCESSOR_THROTTLE_MAXIMUM,
-                max_percent,
-            )?;
-            if let Err(err) = self.transport.write_value_index(
-                source,
-                GUID_PROCESSOR_SETTINGS_SUBGROUP,
-                GUID_PROCESSOR_THROTTLE_MINIMUM,
-                min_percent,
-            ) {
-                if let Some(old_max) = prev_max {
-                    let _ = self.transport.write_value_index(
-                        source,
-                        GUID_PROCESSOR_SETTINGS_SUBGROUP,
-                        GUID_PROCESSOR_THROTTLE_MAXIMUM,
-                        old_max,
-                    );
+        let (wrote_min, wrote_max) = if max_first {
+            let wrote_max = if prev_max != Some(max_percent) {
+                self.transport.write_value_index(
+                    source,
+                    GUID_PROCESSOR_SETTINGS_SUBGROUP,
+                    GUID_PROCESSOR_THROTTLE_MAXIMUM,
+                    max_percent,
+                )?;
+                true
+            } else {
+                false
+            };
+            let wrote_min = if prev_min != Some(min_percent) {
+                if let Err(err) = self.transport.write_value_index(
+                    source,
+                    GUID_PROCESSOR_SETTINGS_SUBGROUP,
+                    GUID_PROCESSOR_THROTTLE_MINIMUM,
+                    min_percent,
+                ) {
+                    if wrote_max {
+                        if let Some(old_max) = prev_max {
+                            let _ = self.transport.write_value_index(
+                                source,
+                                GUID_PROCESSOR_SETTINGS_SUBGROUP,
+                                GUID_PROCESSOR_THROTTLE_MAXIMUM,
+                                old_max,
+                            );
+                        }
+                    }
+                    return Err(err);
                 }
-                return Err(err);
-            }
+                true
+            } else {
+                false
+            };
+            (wrote_min, wrote_max)
         } else {
-            self.transport.write_value_index(
-                source,
-                GUID_PROCESSOR_SETTINGS_SUBGROUP,
-                GUID_PROCESSOR_THROTTLE_MINIMUM,
-                min_percent,
-            )?;
-            if let Err(err) = self.transport.write_value_index(
-                source,
-                GUID_PROCESSOR_SETTINGS_SUBGROUP,
-                GUID_PROCESSOR_THROTTLE_MAXIMUM,
-                max_percent,
-            ) {
-                if let Some(old_min) = prev_min {
-                    let _ = self.transport.write_value_index(
-                        source,
-                        GUID_PROCESSOR_SETTINGS_SUBGROUP,
-                        GUID_PROCESSOR_THROTTLE_MINIMUM,
-                        old_min,
-                    );
+            let wrote_min = if prev_min != Some(min_percent) {
+                self.transport.write_value_index(
+                    source,
+                    GUID_PROCESSOR_SETTINGS_SUBGROUP,
+                    GUID_PROCESSOR_THROTTLE_MINIMUM,
+                    min_percent,
+                )?;
+                true
+            } else {
+                false
+            };
+            let wrote_max = if prev_max != Some(max_percent) {
+                if let Err(err) = self.transport.write_value_index(
+                    source,
+                    GUID_PROCESSOR_SETTINGS_SUBGROUP,
+                    GUID_PROCESSOR_THROTTLE_MAXIMUM,
+                    max_percent,
+                ) {
+                    if wrote_min {
+                        if let Some(old_min) = prev_min {
+                            let _ = self.transport.write_value_index(
+                                source,
+                                GUID_PROCESSOR_SETTINGS_SUBGROUP,
+                                GUID_PROCESSOR_THROTTLE_MINIMUM,
+                                old_min,
+                            );
+                        }
+                    }
+                    return Err(err);
                 }
-                return Err(err);
-            }
-        }
+                true
+            } else {
+                false
+            };
+            (wrote_min, wrote_max)
+        };
 
         if let Err(err) = self.transport.apply_active_scheme() {
             // Roll back in reverse write order so min never transiently exceeds max.
             if max_first {
-                if let Some(old_min) = prev_min {
-                    let _ = self.transport.write_value_index(
-                        source,
-                        GUID_PROCESSOR_SETTINGS_SUBGROUP,
-                        GUID_PROCESSOR_THROTTLE_MINIMUM,
-                        old_min,
-                    );
+                if wrote_min {
+                    if let Some(old_min) = prev_min {
+                        let _ = self.transport.write_value_index(
+                            source,
+                            GUID_PROCESSOR_SETTINGS_SUBGROUP,
+                            GUID_PROCESSOR_THROTTLE_MINIMUM,
+                            old_min,
+                        );
+                    }
                 }
-                if let Some(old_max) = prev_max {
-                    let _ = self.transport.write_value_index(
-                        source,
-                        GUID_PROCESSOR_SETTINGS_SUBGROUP,
-                        GUID_PROCESSOR_THROTTLE_MAXIMUM,
-                        old_max,
-                    );
+                if wrote_max {
+                    if let Some(old_max) = prev_max {
+                        let _ = self.transport.write_value_index(
+                            source,
+                            GUID_PROCESSOR_SETTINGS_SUBGROUP,
+                            GUID_PROCESSOR_THROTTLE_MAXIMUM,
+                            old_max,
+                        );
+                    }
                 }
             } else {
-                if let Some(old_max) = prev_max {
-                    let _ = self.transport.write_value_index(
-                        source,
-                        GUID_PROCESSOR_SETTINGS_SUBGROUP,
-                        GUID_PROCESSOR_THROTTLE_MAXIMUM,
-                        old_max,
-                    );
+                if wrote_max {
+                    if let Some(old_max) = prev_max {
+                        let _ = self.transport.write_value_index(
+                            source,
+                            GUID_PROCESSOR_SETTINGS_SUBGROUP,
+                            GUID_PROCESSOR_THROTTLE_MAXIMUM,
+                            old_max,
+                        );
+                    }
                 }
-                if let Some(old_min) = prev_min {
-                    let _ = self.transport.write_value_index(
-                        source,
-                        GUID_PROCESSOR_SETTINGS_SUBGROUP,
-                        GUID_PROCESSOR_THROTTLE_MINIMUM,
-                        old_min,
-                    );
+                if wrote_min {
+                    if let Some(old_min) = prev_min {
+                        let _ = self.transport.write_value_index(
+                            source,
+                            GUID_PROCESSOR_SETTINGS_SUBGROUP,
+                            GUID_PROCESSOR_THROTTLE_MINIMUM,
+                            old_min,
+                        );
+                    }
                 }
             }
             return Err(err);
@@ -678,32 +728,7 @@ impl WindowsPowerController {
         source: WindowsPowerSource,
         max_mhz: u32,
     ) -> Result<(), WindowsPowerError> {
-        let prev = self
-            .transport
-            .read_value_index(
-                source,
-                GUID_PROCESSOR_SETTINGS_SUBGROUP,
-                GUID_PROCESSOR_FREQUENCY_MAXIMUM,
-            )
-            .ok();
-        self.transport.write_value_index(
-            source,
-            GUID_PROCESSOR_SETTINGS_SUBGROUP,
-            GUID_PROCESSOR_FREQUENCY_MAXIMUM,
-            max_mhz,
-        )?;
-        if let Err(err) = self.transport.apply_active_scheme() {
-            if let Some(old) = prev {
-                let _ = self.transport.write_value_index(
-                    source,
-                    GUID_PROCESSOR_SETTINGS_SUBGROUP,
-                    GUID_PROCESSOR_FREQUENCY_MAXIMUM,
-                    old,
-                );
-            }
-            return Err(err);
-        }
-        Ok(())
+        self.write_and_apply_setting(source, GUID_PROCESSOR_FREQUENCY_MAXIMUM, max_mhz)
     }
 
     /// Reads the active processor performance boost mode for `source`.
@@ -727,32 +752,7 @@ impl WindowsPowerController {
         source: WindowsPowerSource,
         mode: BoostMode,
     ) -> Result<(), WindowsPowerError> {
-        let prev = self
-            .transport
-            .read_value_index(
-                source,
-                GUID_PROCESSOR_SETTINGS_SUBGROUP,
-                GUID_PROCESSOR_PERF_BOOST_MODE,
-            )
-            .ok();
-        self.transport.write_value_index(
-            source,
-            GUID_PROCESSOR_SETTINGS_SUBGROUP,
-            GUID_PROCESSOR_PERF_BOOST_MODE,
-            mode.as_raw(),
-        )?;
-        if let Err(err) = self.transport.apply_active_scheme() {
-            if let Some(old) = prev {
-                let _ = self.transport.write_value_index(
-                    source,
-                    GUID_PROCESSOR_SETTINGS_SUBGROUP,
-                    GUID_PROCESSOR_PERF_BOOST_MODE,
-                    old,
-                );
-            }
-            return Err(err);
-        }
-        Ok(())
+        self.write_and_apply_setting(source, GUID_PROCESSOR_PERF_BOOST_MODE, mode.as_raw())
     }
 
     /// Convenience toggle for processor turbo/boost (`true` = `Aggressive`, `false` = `Disabled`).
@@ -831,11 +831,14 @@ mod win32 {
         fn query() -> Result<Self, WindowsPowerError> {
             let mut scheme_ptr: *mut PowerGuid = ptr::null_mut();
             let code = unsafe { PowerGetActiveScheme(ptr::null(), &mut scheme_ptr) };
-            if code != ERROR_SUCCESS || scheme_ptr.is_null() {
+            if code != ERROR_SUCCESS {
                 return Err(WindowsPowerError::Win32Error {
                     api: "PowerGetActiveScheme",
                     code,
                 });
+            }
+            if scheme_ptr.is_null() {
+                return Err(WindowsPowerError::Unavailable);
             }
             Ok(Self { ptr: scheme_ptr })
         }

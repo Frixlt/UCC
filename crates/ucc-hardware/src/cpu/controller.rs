@@ -4,6 +4,7 @@ use crate::sysfs::{SysfsError, SysfsRoot};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 fn sysfs_error_to_io(err: SysfsError) -> std::io::Error {
     match err {
@@ -27,19 +28,11 @@ fn sysfs_error_to_io(err: SysfsError) -> std::io::Error {
     }
 }
 
-fn read_under(base: &Path, rel: &str) -> Result<String, SysfsError> {
+fn make_sysfs_root(base: &Path) -> Arc<SysfsRoot> {
     if base.starts_with("/sys") || base.starts_with("/proc") {
-        SysfsRoot::production().read_string(base.join(rel))
+        Arc::new(SysfsRoot::production())
     } else {
-        SysfsRoot::custom(base).read_string(rel)
-    }
-}
-
-fn write_under(base: &Path, rel: &str, data: &str) -> Result<(), SysfsError> {
-    if base.starts_with("/sys") || base.starts_with("/proc") {
-        SysfsRoot::production().write_string(base.join(rel), data)
-    } else {
-        SysfsRoot::custom(base).write_string(rel, data)
+        Arc::new(SysfsRoot::custom(base))
     }
 }
 
@@ -73,11 +66,17 @@ pub struct LogicalCpu {
     pub core_index: u32,
     pub cpu_path: PathBuf,
     pub cpufreq_path: PathBuf,
+    sysfs: Arc<SysfsRoot>,
 }
 
 impl LogicalCpu {
     pub fn new(base: impl Into<PathBuf>, index: u32) -> Self {
         let base_path = base.into();
+        let sysfs = make_sysfs_root(&base_path);
+        Self::with_sysfs(base_path, index, sysfs)
+    }
+
+    fn with_sysfs(base_path: PathBuf, index: u32, sysfs: Arc<SysfsRoot>) -> Self {
         let cpu_path = base_path.join(format!("cpu{}", index));
         let cpufreq_path = cpu_path.join("cpufreq");
         Self {
@@ -85,35 +84,38 @@ impl LogicalCpu {
             core_index: index,
             cpu_path,
             cpufreq_path,
+            sysfs,
+        }
+    }
+
+    fn resolve_for_sysfs<'a>(&self, full_path: &'a Path) -> &'a Path {
+        if self.sysfs.root_path() == Path::new("/") {
+            full_path
+        } else {
+            full_path.strip_prefix(&self.base_path).unwrap_or(full_path)
         }
     }
 
     fn read_cpu_node(&self, node: &str) -> Result<String, SysfsError> {
-        read_under(&self.base_path, &format!("cpu{}/{}", self.core_index, node))
+        let path = self.cpu_path.join(node);
+        self.sysfs.read_string(self.resolve_for_sysfs(&path))
     }
 
     fn write_cpu_node(&self, node: &str, data: &str) -> Result<(), SysfsError> {
-        write_under(
-            &self.base_path,
-            &format!("cpu{}/{}", self.core_index, node),
-            data,
-        )
+        let path = self.cpu_path.join(node);
+        self.sysfs.write_string(self.resolve_for_sysfs(&path), data)
     }
 
     fn read_cpufreq_node(&self, node: &str) -> Result<String, SysfsError> {
-        read_under(
-            &self.base_path,
-            &format!("cpu{}/cpufreq/{}", self.core_index, node),
-        )
+        let path = self.cpufreq_path.join(node);
+        self.sysfs.read_string(self.resolve_for_sysfs(&path))
     }
 
     fn write_cpufreq_node(&self, node: &str, data: &str) -> Result<(), std::io::Error> {
-        write_under(
-            &self.base_path,
-            &format!("cpu{}/cpufreq/{}", self.core_index, node),
-            data,
-        )
-        .map_err(sysfs_error_to_io)
+        let path = self.cpufreq_path.join(node);
+        self.sysfs
+            .write_string(self.resolve_for_sysfs(&path), data)
+            .map_err(sysfs_error_to_io)
     }
 
     fn read_cpufreq_u32(&self, node: &str) -> Option<u32> {
@@ -124,21 +126,28 @@ impl LogicalCpu {
             .ok()
     }
 
+    pub(crate) fn read_online_state(&self) -> (bool, Option<bool>) {
+        match self.read_cpu_node("online") {
+            Ok(content) => {
+                let online = match content.trim() {
+                    "1" | "true" => Some(true),
+                    "0" | "false" => Some(false),
+                    _ => None,
+                };
+                (true, online)
+            }
+            Err(SysfsError::NotFound(_)) => (false, Some(true)),
+            Err(_) => (true, None),
+        }
+    }
+
     /// Whether this core has an /online node (mandatory core 0 does not).
     pub fn is_online_controllable(&self) -> bool {
         !matches!(self.read_cpu_node("online"), Err(SysfsError::NotFound(_)))
     }
 
     pub fn read_online(&self) -> Option<bool> {
-        match self.read_cpu_node("online") {
-            Ok(content) => match content.trim() {
-                "1" | "true" => Some(true),
-                "0" | "false" => Some(false),
-                _ => None,
-            },
-            Err(SysfsError::NotFound(_)) => Some(true), // Non-hotpluggable core 0 is always online
-            Err(_) => None,
-        }
+        self.read_online_state().1
     }
 
     pub fn write_online(&self, online: bool) -> Result<(), std::io::Error> {
@@ -262,6 +271,7 @@ impl LogicalCpu {
 pub struct CpuController {
     pub root_path: PathBuf,
     pub cores: Vec<LogicalCpu>,
+    sysfs: Arc<SysfsRoot>,
 }
 
 impl Default for CpuController {
@@ -272,12 +282,31 @@ impl Default for CpuController {
 
 impl CpuController {
     pub fn new(root: impl Into<PathBuf>) -> Self {
+        let root_path = root.into();
+        let sysfs = make_sysfs_root(&root_path);
         let mut controller = Self {
-            root_path: root.into(),
+            root_path,
             cores: Vec::new(),
+            sysfs,
         };
         controller.refresh_available_cores();
         controller
+    }
+
+    fn read_rel(&self, rel: &str) -> Result<String, SysfsError> {
+        if self.sysfs.root_path() == Path::new("/") {
+            self.sysfs.read_string(self.root_path.join(rel))
+        } else {
+            self.sysfs.read_string(rel)
+        }
+    }
+
+    fn write_rel(&self, rel: &str, data: &str) -> Result<(), SysfsError> {
+        if self.sysfs.root_path() == Path::new("/") {
+            self.sysfs.write_string(self.root_path.join(rel), data)
+        } else {
+            self.sysfs.write_string(rel, data)
+        }
     }
 
     /// Return the first currently online logical core (if any).
@@ -289,10 +318,12 @@ impl CpuController {
     pub fn refresh_available_cores(&mut self) {
         self.cores.clear();
 
-        let possible = read_under(&self.root_path, "possible")
+        let possible = self
+            .read_rel("possible")
             .map(|s| parse_cpu_range_list(&s))
             .unwrap_or_default();
-        let present = read_under(&self.root_path, "present")
+        let present = self
+            .read_rel("present")
             .map(|s| parse_cpu_range_list(&s))
             .unwrap_or_default();
 
@@ -303,7 +334,11 @@ impl CpuController {
         to_add.sort_unstable();
 
         for id in to_add {
-            self.cores.push(LogicalCpu::new(&self.root_path, id));
+            self.cores.push(LogicalCpu::with_sysfs(
+                self.root_path.clone(),
+                id,
+                Arc::clone(&self.sysfs),
+            ));
         }
     }
 
@@ -347,18 +382,43 @@ impl CpuController {
     where
         W: FnMut(&LogicalCpu, bool) -> bool,
     {
-        self.validate_enabled_cores(selection)?;
+        if selection.is_empty() {
+            return Err("CPU selection is empty or contains duplicates".to_string());
+        }
 
-        let target_set: HashSet<u32> = selection.iter().copied().collect();
+        let mut target_set = HashSet::with_capacity(selection.len());
+        for &id in selection {
+            if !target_set.insert(id) {
+                return Err("CPU selection is empty or contains duplicates".to_string());
+            }
+        }
+
+        for &id in selection {
+            if !self.cores.iter().any(|c| c.core_index == id) {
+                return Err(format!("Unknown CPU {}", id));
+            }
+        }
+
+        // Read each core's (controllable, online) state once across validation and both passes.
+        let mut core_states: Vec<(&LogicalCpu, bool, Option<bool>)> =
+            Vec::with_capacity(self.cores.len());
+        for core in &self.cores {
+            let (controllable, online) = core.read_online_state();
+            if !controllable && !target_set.contains(&core.core_index) {
+                return Err(format!("CPU {} cannot be disabled", core.core_index));
+            }
+            core_states.push((core, controllable, online));
+        }
+
         let mut applied: Vec<(&LogicalCpu, bool)> = Vec::new();
 
         // Pass 1: Bring all requested CPUs online first
-        for core in &self.cores {
-            if !core.is_online_controllable() {
+        for &(core, controllable, online) in &core_states {
+            if !controllable {
                 continue;
             }
             if target_set.contains(&core.core_index) {
-                let currently_online = core.read_online().unwrap_or(false);
+                let currently_online = online.unwrap_or(false);
                 if !currently_online {
                     if !writer(core, true) {
                         for (prev_core, prev_online) in applied.into_iter().rev() {
@@ -372,12 +432,12 @@ impl CpuController {
         }
 
         // Pass 2: Disable unselected CPUs only after all requested CPUs are confirmed online
-        for core in &self.cores {
-            if !core.is_online_controllable() {
+        for &(core, controllable, online) in &core_states {
+            if !controllable {
                 continue;
             }
             if !target_set.contains(&core.core_index) {
-                let currently_online = core.read_online().unwrap_or(true);
+                let currently_online = online.unwrap_or(true);
                 if currently_online {
                     if !writer(core, false) {
                         for (prev_core, prev_online) in applied.into_iter().rev() {
@@ -411,12 +471,13 @@ impl CpuController {
         self.set_enabled_cores(&selection, |core, enable| core.write_online(enable).is_ok())
     }
 
-    /// Effective hardware maximum frequency for a core.
-    ///
-    /// If intel_pstate/no_turbo is enabled, maximum frequency is clamped to base_frequency.
-    pub fn effective_hardware_max_freq(&self, core: &LogicalCpu) -> Option<u32> {
+    pub(crate) fn effective_hardware_max_freq_with_no_turbo(
+        &self,
+        core: &LogicalCpu,
+        no_turbo: bool,
+    ) -> Option<u32> {
         let mut maximum = core.read_cpuinfo_max_freq()?;
-        if self.read_intel_pstate_no_turbo().unwrap_or(false) {
+        if no_turbo {
             if let Some(base) = core.read_base_frequency() {
                 if base > 0 {
                     maximum = maximum.min(base);
@@ -426,19 +487,27 @@ impl CpuController {
         Some(maximum)
     }
 
-    /// Compute the effective max scaling frequency that will be written to a core.
+    /// Effective hardware maximum frequency for a core.
     ///
-    /// Handles per-core clamping, no_turbo base frequency limits, and snaps to nearest available frequency.
-    pub fn compute_effective_max_freq(
+    /// If intel_pstate/no_turbo is enabled, maximum frequency is clamped to base_frequency.
+    pub fn effective_hardware_max_freq(&self, core: &LogicalCpu) -> Option<u32> {
+        let no_turbo = self.read_intel_pstate_no_turbo().unwrap_or(false);
+        self.effective_hardware_max_freq_with_no_turbo(core, no_turbo)
+    }
+
+    pub(crate) fn compute_effective_max_freq_cached(
         &self,
         core: &LogicalCpu,
         target_max: Option<i64>,
         acpi_fallback: bool,
+        no_turbo: bool,
+        scaling_min: Option<u32>,
+        scaling_max: Option<u32>,
     ) -> Option<u32> {
         let _ = core.read_cpuinfo_min_freq()?;
-        let _ = core.read_scaling_max_freq()?;
-        let core_max = self.effective_hardware_max_freq(core)?;
-        let mut scaling_min = core.read_scaling_min_freq()?;
+        let _ = scaling_max?;
+        let core_max = self.effective_hardware_max_freq_with_no_turbo(core, no_turbo)?;
+        let mut scaling_min = scaling_min?;
         scaling_min = scaling_min.min(core_max);
 
         let mut freq = match target_max {
@@ -458,12 +527,8 @@ impl CpuController {
 
         // Snap to closest available frequency >= scaling_min and <= core_max
         if let Some(avail) = core.read_scaling_available_frequencies() {
-            let filtered: Vec<u32> = avail
-                .into_iter()
-                .filter(|&f| f >= scaling_min && f <= core_max)
-                .collect();
-            if !filtered.is_empty() {
-                freq = find_closest_value(freq, &filtered);
+            if let Some(snapped) = find_closest_in_range(freq, &avail, scaling_min, core_max) {
+                freq = snapped;
             }
         }
 
@@ -472,16 +537,40 @@ impl CpuController {
         Some(freq)
     }
 
-    /// Compute the effective min scaling frequency that will be written to a core.
-    pub fn compute_effective_min_freq(
+    /// Compute the effective max scaling frequency that will be written to a core.
+    ///
+    /// Handles per-core clamping, no_turbo base frequency limits, and snaps to nearest available frequency.
+    pub fn compute_effective_max_freq(
+        &self,
+        core: &LogicalCpu,
+        target_max: Option<i64>,
+        acpi_fallback: bool,
+    ) -> Option<u32> {
+        let no_turbo = self.read_intel_pstate_no_turbo().unwrap_or(false);
+        let scaling_max = core.read_scaling_max_freq();
+        let scaling_min = core.read_scaling_min_freq();
+        self.compute_effective_max_freq_cached(
+            core,
+            target_max,
+            acpi_fallback,
+            no_turbo,
+            scaling_min,
+            scaling_max,
+        )
+    }
+
+    pub(crate) fn compute_effective_min_freq_cached(
         &self,
         core: &LogicalCpu,
         target_min: Option<i64>,
+        no_turbo: bool,
+        scaling_min: Option<u32>,
+        scaling_max: Option<u32>,
     ) -> Option<u32> {
-        let _ = core.read_scaling_min_freq()?;
+        let _ = scaling_min?;
         let core_min = core.read_cpuinfo_min_freq()?;
-        let core_max = self.effective_hardware_max_freq(core)?;
-        let mut scaling_max = core.read_scaling_max_freq()?;
+        let core_max = self.effective_hardware_max_freq_with_no_turbo(core, no_turbo)?;
+        let mut scaling_max = scaling_max?;
         scaling_max = scaling_max.min(core_max);
 
         if core_min > scaling_max {
@@ -496,12 +585,8 @@ impl CpuController {
 
         // Snap to closest available frequency between core_min and scaling_max
         if let Some(avail) = core.read_scaling_available_frequencies() {
-            let filtered: Vec<u32> = avail
-                .into_iter()
-                .filter(|&f| f >= core_min && f <= scaling_max)
-                .collect();
-            if !filtered.is_empty() {
-                freq = find_closest_value(freq, &filtered);
+            if let Some(snapped) = find_closest_in_range(freq, &avail, core_min, scaling_max) {
+                freq = snapped;
             }
         }
 
@@ -510,18 +595,37 @@ impl CpuController {
         Some(freq)
     }
 
+    /// Compute the effective min scaling frequency that will be written to a core.
+    pub fn compute_effective_min_freq(
+        &self,
+        core: &LogicalCpu,
+        target_min: Option<i64>,
+    ) -> Option<u32> {
+        let no_turbo = self.read_intel_pstate_no_turbo().unwrap_or(false);
+        let scaling_min = core.read_scaling_min_freq();
+        let scaling_max = core.read_scaling_max_freq();
+        self.compute_effective_min_freq_cached(core, target_min, no_turbo, scaling_min, scaling_max)
+    }
+
     /// Set maximum scaling frequency for all online cores, rolling back prior cores on partial failure.
     pub fn set_governor_scaling_max_frequency(
         &self,
         set_max_frequency: Option<i64>,
     ) -> Result<(), std::io::Error> {
+        let no_turbo = self.read_intel_pstate_no_turbo().unwrap_or(false);
         let mut scaling_driver_str: Option<String> = None;
         let mut acpi_fallback = false;
+        let mut first_online: Option<&LogicalCpu> = None;
+        let mut eligible_cores = 0usize;
         let mut applied: Vec<(&LogicalCpu, Option<u32>)> = Vec::new();
 
         for core in &self.cores {
             if !core.read_online().unwrap_or(false) {
                 continue;
+            }
+
+            if first_online.is_none() {
+                first_online = Some(core);
             }
 
             if scaling_driver_str.is_none() {
@@ -530,10 +634,20 @@ impl CpuController {
                     self.has_boost() && scaling_driver_str.as_deref() == Some("acpi-cpufreq");
             }
 
-            if let Some(effective) =
-                self.compute_effective_max_freq(core, set_max_frequency, acpi_fallback)
-            {
-                let prev = core.read_scaling_max_freq();
+            let prev = core.read_scaling_max_freq();
+            let scaling_min = core.read_scaling_min_freq();
+            if let Some(effective) = self.compute_effective_max_freq_cached(
+                core,
+                set_max_frequency,
+                acpi_fallback,
+                no_turbo,
+                scaling_min,
+                prev,
+            ) {
+                eligible_cores += 1;
+                if prev == Some(effective) {
+                    continue;
+                }
                 if let Err(err) = core.write_scaling_max_freq(effective) {
                     for (prev_core, prev_val) in applied.into_iter().rev() {
                         if let Some(val) = prev_val {
@@ -546,7 +660,7 @@ impl CpuController {
             }
         }
 
-        if set_max_frequency.is_some() && applied.is_empty() {
+        if set_max_frequency.is_some() && eligible_cores == 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 "No CPU cores have cpufreq frequency control nodes available",
@@ -554,15 +668,15 @@ impl CpuController {
         }
 
         // Handle boost for acpi-cpufreq
-        if let Some(first_core) = self.first_online_core() {
-            let max_frequency = first_core.read_cpuinfo_max_freq().unwrap_or(0);
-            let available_frequencies = first_core.read_scaling_available_frequencies();
-            let maximum_available = available_frequencies
-                .as_ref()
-                .and_then(|v| v.iter().copied().max())
-                .unwrap_or(max_frequency);
+        if acpi_fallback {
+            if let Some(first_core) = first_online {
+                let max_frequency = first_core.read_cpuinfo_max_freq().unwrap_or(0);
+                let available_frequencies = first_core.read_scaling_available_frequencies();
+                let maximum_available = available_frequencies
+                    .as_ref()
+                    .and_then(|v| v.iter().copied().max())
+                    .unwrap_or(max_frequency);
 
-            if self.has_boost() && scaling_driver_str.as_deref() == Some("acpi-cpufreq") {
                 let enable_boost = match set_max_frequency {
                     None => true,
                     Some(req) => req > maximum_available as i64,
@@ -578,14 +692,27 @@ impl CpuController {
         &self,
         set_min_frequency: Option<i64>,
     ) -> Result<(), std::io::Error> {
+        let no_turbo = self.read_intel_pstate_no_turbo().unwrap_or(false);
+        let mut eligible_cores = 0usize;
         let mut applied: Vec<(&LogicalCpu, Option<u32>)> = Vec::new();
         for core in &self.cores {
             if !core.read_online().unwrap_or(false) {
                 continue;
             }
 
-            if let Some(effective) = self.compute_effective_min_freq(core, set_min_frequency) {
-                let prev = core.read_scaling_min_freq();
+            let prev = core.read_scaling_min_freq();
+            let scaling_max = core.read_scaling_max_freq();
+            if let Some(effective) = self.compute_effective_min_freq_cached(
+                core,
+                set_min_frequency,
+                no_turbo,
+                prev,
+                scaling_max,
+            ) {
+                eligible_cores += 1;
+                if prev == Some(effective) {
+                    continue;
+                }
                 if let Err(err) = core.write_scaling_min_freq(effective) {
                     for (prev_core, prev_val) in applied.into_iter().rev() {
                         if let Some(val) = prev_val {
@@ -598,7 +725,7 @@ impl CpuController {
             }
         }
 
-        if set_min_frequency.is_some() && applied.is_empty() {
+        if set_min_frequency.is_some() && eligible_cores == 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 "No CPU cores have cpufreq frequency control nodes available",
@@ -619,6 +746,9 @@ impl CpuController {
             if let Some(avail) = core.read_scaling_available_governors() {
                 if avail.iter().any(|g| g == gov) {
                     let prev = core.read_scaling_governor();
+                    if prev.as_deref() == Some(gov) {
+                        continue;
+                    }
                     if let Err(err) = core.write_scaling_governor(gov) {
                         for (prev_core, prev_gov) in applied.into_iter().rev() {
                             if let Some(ref g) = prev_gov {
@@ -650,6 +780,9 @@ impl CpuController {
             if let Some(avail) = core.read_energy_performance_available_preferences() {
                 if avail.iter().any(|p| p == pref) {
                     let prev = core.read_energy_performance_preference();
+                    if prev.as_deref() == Some(pref) {
+                        continue;
+                    }
                     if let Err(err) = core.write_energy_performance_preference(pref) {
                         for (prev_core, prev_epp) in applied.into_iter().rev() {
                             if let Some(ref epp) = prev_epp {
@@ -666,7 +799,7 @@ impl CpuController {
     }
 
     pub fn read_intel_pstate_no_turbo(&self) -> Option<bool> {
-        let content = read_under(&self.root_path, "intel_pstate/no_turbo").ok()?;
+        let content = self.read_rel("intel_pstate/no_turbo").ok()?;
         match content.trim() {
             "1" | "true" => Some(true),
             "0" | "false" => Some(false),
@@ -675,16 +808,12 @@ impl CpuController {
     }
 
     pub fn write_intel_pstate_no_turbo(&self, val: bool) -> Result<(), std::io::Error> {
-        write_under(
-            &self.root_path,
-            "intel_pstate/no_turbo",
-            if val { "1" } else { "0" },
-        )
-        .map_err(sysfs_error_to_io)
+        self.write_rel("intel_pstate/no_turbo", if val { "1" } else { "0" })
+            .map_err(sysfs_error_to_io)
     }
 
     pub fn read_intel_hwp_dynamic_boost(&self) -> Option<bool> {
-        let content = read_under(&self.root_path, "intel_pstate/hwp_dynamic_boost").ok()?;
+        let content = self.read_rel("intel_pstate/hwp_dynamic_boost").ok()?;
         match content.trim() {
             "1" | "true" => Some(true),
             "0" | "false" => Some(false),
@@ -693,8 +822,7 @@ impl CpuController {
     }
 
     pub fn write_intel_hwp_dynamic_boost(&self, val: bool) -> Result<(), std::io::Error> {
-        write_under(
-            &self.root_path,
+        self.write_rel(
             "intel_pstate/hwp_dynamic_boost",
             if val { "1" } else { "0" },
         )
@@ -702,20 +830,29 @@ impl CpuController {
     }
 
     pub fn has_boost(&self) -> bool {
-        !matches!(
-            read_under(&self.root_path, "cpufreq/boost"),
-            Err(SysfsError::NotFound(_))
-        )
+        !matches!(self.read_rel("cpufreq/boost"), Err(SysfsError::NotFound(_)))
     }
 
     pub fn write_boost(&self, val: bool) -> Result<(), std::io::Error> {
-        write_under(
-            &self.root_path,
-            "cpufreq/boost",
-            if val { "1" } else { "0" },
-        )
-        .map_err(sysfs_error_to_io)
+        self.write_rel("cpufreq/boost", if val { "1" } else { "0" })
+            .map_err(sysfs_error_to_io)
     }
+}
+
+fn find_closest_in_range(target: u32, values: &[u32], min: u32, max: u32) -> Option<u32> {
+    let mut closest: Option<(u32, i64)> = None;
+    for &val in values {
+        if val < min || val > max {
+            continue;
+        }
+        let diff = (target as i64 - val as i64).abs();
+        match closest {
+            None => closest = Some((val, diff)),
+            Some((_, min_diff)) if diff < min_diff => closest = Some((val, diff)),
+            _ => {}
+        }
+    }
+    closest.map(|(val, _)| val)
 }
 
 /// Find closest value in a slice of frequencies.

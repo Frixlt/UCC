@@ -83,8 +83,12 @@ impl CpuWorker {
         }
 
         // 3. Reset frequency bounds on selected cores to avoid clamp conflicts
-        let _ = self.cpu_ctrl.set_governor_scaling_min_frequency(None);
-        let _ = self.cpu_ctrl.set_governor_scaling_max_frequency(None);
+        if cpu.min_freq_khz.is_some() {
+            let _ = self.cpu_ctrl.set_governor_scaling_min_frequency(None);
+        }
+        if cpu.max_freq_khz.is_some() {
+            let _ = self.cpu_ctrl.set_governor_scaling_max_frequency(None);
+        }
 
         // 4. Resolve and apply governor
         let desired_governor = if !cpu.governor.is_empty() {
@@ -145,27 +149,23 @@ impl CpuWorker {
                             if let Some(ref current_epp) =
                                 first_core.read_energy_performance_preference()
                             {
-                                if current_epp != epp
-                                    && !self.intel_pstate_performance_owns_epp(
+                                if current_epp != epp {
+                                    if self.intel_pstate_performance_owns_epp(
                                         first_core,
                                         epp,
                                         current_epp,
-                                    )
-                                {
-                                    self.no_epp_write_quirk = true;
-                                    warn!(
-                                        "CpuWorker: EPP write to sysfs rejected (requested '{}', got '{}'). Disabling EPP management",
-                                        epp, current_epp
-                                    );
-                                } else if self.intel_pstate_performance_owns_epp(
-                                    first_core,
-                                    epp,
-                                    current_epp,
-                                ) {
-                                    info!(
-                                        "CpuWorker: intel_pstate performance governor owns EPP; sysfs reports '{}'",
-                                        current_epp
-                                    );
+                                    ) {
+                                        info!(
+                                            "CpuWorker: intel_pstate performance governor owns EPP; sysfs reports '{}'",
+                                            current_epp
+                                        );
+                                    } else {
+                                        self.no_epp_write_quirk = true;
+                                        warn!(
+                                            "CpuWorker: EPP write to sysfs rejected (requested '{}', got '{}'). Disabling EPP management",
+                                            epp, current_epp
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -185,10 +185,22 @@ impl CpuWorker {
             .map_err(|e| format!("Failed to set scaling max frequency: {e}"))?;
 
         // 7. Ensure turbo settings remain applied after frequency bounds writes
-        let _ = self.cpu_ctrl.write_intel_pstate_no_turbo(cpu.no_turbo);
-        let _ = self
+        if self
             .cpu_ctrl
-            .write_intel_hwp_dynamic_boost(cpu.hwp_dynamic_boost);
+            .read_intel_pstate_no_turbo()
+            .is_some_and(|cur| cur != cpu.no_turbo)
+        {
+            let _ = self.cpu_ctrl.write_intel_pstate_no_turbo(cpu.no_turbo);
+        }
+        if self
+            .cpu_ctrl
+            .read_intel_hwp_dynamic_boost()
+            .is_some_and(|cur| cur != cpu.hwp_dynamic_boost)
+        {
+            let _ = self
+                .cpu_ctrl
+                .write_intel_hwp_dynamic_boost(cpu.hwp_dynamic_boost);
+        }
 
         Ok(())
     }
@@ -228,103 +240,122 @@ impl CpuWorker {
     pub fn validate_cpu_freq(&self, profile: &UccProfile) -> bool {
         let cpu = &profile.cpu;
 
-        if let Some(ref enabled) = cpu.enabled_cores {
-            let enabled_set: HashSet<u32> = enabled.iter().copied().collect();
-            for core in &self.cpu_ctrl.cores {
-                let is_online = core.read_online().unwrap_or(true);
-                let should_be_online = enabled_set.contains(&core.core_index);
-                if is_online != should_be_online {
-                    return false;
-                }
-            }
-        } else if !self.cpu_ctrl.cores.is_empty() {
-            let total = self.cpu_ctrl.cores.len() as u32;
-            let count = cpu.online_cores.unwrap_or(total).clamp(1, total);
-            for (i, core) in self.cpu_ctrl.cores.iter().enumerate() {
-                let is_online = core.read_online().unwrap_or(true);
-                let should_be_online = (i as u32) < count || !core.is_online_controllable();
-                if is_online != should_be_online {
-                    return false;
-                }
-            }
-        }
-
-        // Validate governor drift per C++ CpuWorker.hpp:482-494
-        let expected_governor = if !cpu.governor.is_empty() {
-            Some(cpu.governor.as_str())
-        } else {
-            self.system_default_governor.as_deref()
-        };
-        if let Some(gov) = expected_governor {
-            if self.is_governor_available(gov) {
-                for core in &self.cpu_ctrl.cores {
-                    if core.read_online().unwrap_or(false) {
-                        if let Some(cur_gov) = core.read_scaling_governor() {
-                            if cur_gov != gov {
-                                debug!(
-                                    "CpuWorker: Core {} scaling governor '{}' != expected '{}'",
-                                    core.core_index, cur_gov, gov
-                                );
-                                return false;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Validate EPP drift per C++ CpuWorker.hpp:496-512
-        if !self.no_epp_write_quirk
-            && !cpu.energy_performance_preference.is_empty()
-            && self.is_epp_available(&cpu.energy_performance_preference)
-        {
-            let epp = &cpu.energy_performance_preference;
-            for core in &self.cpu_ctrl.cores {
-                if core.read_online().unwrap_or(false) {
-                    if let Some(ref current_epp) = core.read_energy_performance_preference() {
-                        if current_epp != epp
-                            && !self.intel_pstate_performance_owns_epp(core, epp, current_epp)
-                        {
-                            debug!(
-                                "CpuWorker: Core {} EPP '{}' != expected '{}'",
-                                core.core_index, current_epp, epp
-                            );
-                            return false;
-                        }
-                    }
-                }
-            }
-        }
-
-        // Validate intel_pstate no_turbo drift per C++ CpuWorker.hpp:515-527
-        if let Some(cur_no_turbo) = self.cpu_ctrl.read_intel_pstate_no_turbo() {
-            if cur_no_turbo != cpu.no_turbo {
-                return false;
-            }
-        }
-
-        let acpi_fallback = self.cpu_ctrl.has_boost()
-            && self
-                .cpu_ctrl
-                .first_online_core()
-                .and_then(|c| c.read_scaling_driver())
-                .as_deref()
-                == Some("acpi-cpufreq");
-
         if self.cpu_ctrl.cores.is_empty()
             && (cpu.min_freq_khz.is_some() || cpu.max_freq_khz.is_some())
         {
             return false;
         }
 
-        for core in &self.cpu_ctrl.cores {
-            if core.read_online().unwrap_or(false) {
+        // Validate intel_pstate no_turbo drift once globally per C++ CpuWorker.hpp:515-527
+        let cur_no_turbo = self.cpu_ctrl.read_intel_pstate_no_turbo();
+        if let Some(nt) = cur_no_turbo {
+            if nt != cpu.no_turbo {
+                return false;
+            }
+        }
+        let no_turbo = cur_no_turbo.unwrap_or(false);
+
+        let enabled_set: Option<HashSet<u32>> = cpu
+            .enabled_cores
+            .as_ref()
+            .map(|e| e.iter().copied().collect());
+        let target_online_count = if enabled_set.is_none() && !self.cpu_ctrl.cores.is_empty() {
+            let total = self.cpu_ctrl.cores.len() as u32;
+            Some(cpu.online_cores.unwrap_or(total).clamp(1, total))
+        } else {
+            None
+        };
+
+        let desired_governor = if !cpu.governor.is_empty() {
+            Some(cpu.governor.as_str())
+        } else {
+            self.system_default_governor.as_deref()
+        };
+        let desired_epp =
+            if !self.no_epp_write_quirk && !cpu.energy_performance_preference.is_empty() {
+                Some(cpu.energy_performance_preference.as_str())
+            } else {
+                None
+            };
+
+        let mut gov_to_check: Option<Option<&str>> = None;
+        let mut epp_to_check: Option<Option<&str>> = None;
+        let mut acpi_fallback: Option<bool> = None;
+
+        for (i, core) in self.cpu_ctrl.cores.iter().enumerate() {
+            let online_opt = core.read_online();
+
+            if let Some(ref set) = enabled_set {
+                let is_online = online_opt.unwrap_or(true);
+                let should_be_online = set.contains(&core.core_index);
+                if is_online != should_be_online {
+                    return false;
+                }
+            } else if let Some(count) = target_online_count {
+                let is_online = online_opt.unwrap_or(true);
+                let should_be_online = (i as u32) < count || !core.is_online_controllable();
+                if is_online != should_be_online {
+                    return false;
+                }
+            }
+
+            if !online_opt.unwrap_or(false) {
+                continue;
+            }
+
+            // Validate governor drift per C++ CpuWorker.hpp:482-494
+            let resolved_gov = *gov_to_check.get_or_insert_with(|| {
+                desired_governor.filter(|&gov| {
+                    core.read_scaling_available_governors()
+                        .is_some_and(|govs| govs.iter().any(|g| g.as_str() == gov))
+                })
+            });
+            if let Some(gov) = resolved_gov {
+                if let Some(cur_gov) = core.read_scaling_governor() {
+                    if cur_gov != gov {
+                        debug!(
+                            "CpuWorker: Core {} scaling governor '{}' != expected '{}'",
+                            core.core_index, cur_gov, gov
+                        );
+                        return false;
+                    }
+                }
+            }
+
+            // Validate EPP drift per C++ CpuWorker.hpp:496-512
+            let resolved_epp = *epp_to_check.get_or_insert_with(|| {
+                desired_epp.filter(|&epp| {
+                    core.read_energy_performance_available_preferences()
+                        .is_some_and(|prefs| prefs.iter().any(|p| p.as_str() == epp))
+                })
+            });
+            if let Some(epp) = resolved_epp {
+                if let Some(ref current_epp) = core.read_energy_performance_preference() {
+                    if current_epp != epp
+                        && !self.intel_pstate_performance_owns_epp(core, epp, current_epp)
+                    {
+                        debug!(
+                            "CpuWorker: Core {} EPP '{}' != expected '{}'",
+                            core.core_index, current_epp, epp
+                        );
+                        return false;
+                    }
+                }
+            }
+
+            if cpu.min_freq_khz.is_some() || cpu.max_freq_khz.is_some() {
+                let scaling_min = core.read_scaling_min_freq();
+                let scaling_max = core.read_scaling_max_freq();
+
                 if let Some(req_min) = cpu.min_freq_khz {
-                    let current_min = core.read_scaling_min_freq();
-                    let expected_min = self
-                        .cpu_ctrl
-                        .compute_effective_min_freq(core, Some(req_min as i64));
-                    match (current_min, expected_min) {
+                    let expected_min = self.cpu_ctrl.compute_effective_min_freq_cached(
+                        core,
+                        Some(req_min as i64),
+                        no_turbo,
+                        scaling_min,
+                        scaling_max,
+                    );
+                    match (scaling_min, expected_min) {
                         (Some(cur), Some(exp)) if cur == exp => {}
                         _ => {
                             debug!(
@@ -337,13 +368,19 @@ impl CpuWorker {
                 }
 
                 if let Some(req_max) = cpu.max_freq_khz {
-                    let current_max = core.read_scaling_max_freq();
-                    let expected_max = self.cpu_ctrl.compute_effective_max_freq(
+                    let acpi_fb = *acpi_fallback.get_or_insert_with(|| {
+                        self.cpu_ctrl.has_boost()
+                            && core.read_scaling_driver().as_deref() == Some("acpi-cpufreq")
+                    });
+                    let expected_max = self.cpu_ctrl.compute_effective_max_freq_cached(
                         core,
                         Some(req_max as i64),
-                        acpi_fallback,
+                        acpi_fb,
+                        no_turbo,
+                        scaling_min,
+                        scaling_max,
                     );
-                    match (current_max, expected_max) {
+                    match (scaling_max, expected_max) {
                         (Some(cur), Some(exp)) if cur == exp => {}
                         _ => {
                             debug!(
@@ -376,7 +413,7 @@ impl CpuWorker {
             }
 
             self.validation_failure_count += 1;
-            if self.validation_failure_count >= MAX_REAPPLY_ATTEMPTS {
+            if self.validation_failure_count > MAX_REAPPLY_ATTEMPTS {
                 warn!(
                     "CpuWorker: CPU settings keep being reverted by another service. Giving up after {} attempts.",
                     MAX_REAPPLY_ATTEMPTS

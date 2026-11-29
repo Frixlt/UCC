@@ -8,9 +8,9 @@ use libloading::Library;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, c_uint, c_ulonglong, c_void, CStr, CString};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::Instant;
 use thiserror::Error;
 
@@ -98,6 +98,14 @@ impl GpuRuntimeStatus {
     }
 }
 
+fn is_valid_bdf_component(bdf: &str) -> bool {
+    if bdf.is_empty() || bdf.contains('/') || bdf.contains('\\') || bdf.contains('\0') {
+        return false;
+    }
+    let mut components = Path::new(bdf).components();
+    matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
+}
+
 /// Guard to inspect sysfs runtime PM state before calling NVML
 pub struct NvidiaPowerGuard {
     sysfs_pci_root: PathBuf,
@@ -116,6 +124,36 @@ impl NvidiaPowerGuard {
         }
     }
 
+    fn is_nvidia_display_device(path: &Path) -> bool {
+        let Ok(content) = fs::read_to_string(path.join("vendor")) else {
+            return false;
+        };
+        if !content.trim().eq_ignore_ascii_case(NVIDIA_PCI_VENDOR_ID) {
+            return false;
+        }
+        // Check PCI class to ensure this is a display/3D graphics device, not audio (0x0403xx)
+        let Ok(class_str) = fs::read_to_string(path.join("class")) else {
+            return false;
+        };
+        let c = class_str.trim();
+        // Base class 0x03 indicates Display controller (VGA 0x0300, 3D 0x0302, etc.)
+        c.starts_with("0x03") || c.starts_with("0X03") || c.starts_with("03")
+    }
+
+    /// Resolves a known PCI BDF in O(1) directly under `sysfs_pci_root` after validating path safety,
+    /// vendor ID, and display controller PCI class.
+    fn resolve_nvidia_device_by_bdf(&self, bdf: &str) -> Option<PathBuf> {
+        if !is_valid_bdf_component(bdf) {
+            return None;
+        }
+        let dev_path = self.sysfs_pci_root.join(bdf);
+        if Self::is_nvidia_display_device(&dev_path) {
+            Some(dev_path)
+        } else {
+            None
+        }
+    }
+
     /// Finds all NVIDIA PCI devices (vendor 0x10de) in the specified sysfs path
     pub fn find_nvidia_devices(&self) -> Result<Vec<PathBuf>, NvmlError> {
         let mut devices = Vec::new();
@@ -126,23 +164,8 @@ impl NvidiaPowerGuard {
         for entry in fs::read_dir(&self.sysfs_pci_root)? {
             let entry = entry?;
             let path = entry.path();
-            let vendor_path = path.join("vendor");
-            let class_path = path.join("class");
-            if vendor_path.exists() {
-                if let Ok(content) = fs::read_to_string(&vendor_path) {
-                    if content.trim().eq_ignore_ascii_case(NVIDIA_PCI_VENDOR_ID) {
-                        // Check PCI class to ensure this is a display/3D graphics device, not audio (0x0403xx)
-                        let Ok(class_str) = fs::read_to_string(&class_path) else {
-                            continue;
-                        };
-                        let c = class_str.trim().to_ascii_lowercase();
-                        // Base class 0x03 indicates Display controller (VGA 0x0300, 3D 0x0302, etc.)
-                        if !c.starts_with("0x03") && !c.starts_with("03") {
-                            continue;
-                        }
-                        devices.push(path);
-                    }
-                }
+            if Self::is_nvidia_display_device(&path) {
+                devices.push(path);
             }
         }
         devices.sort();
@@ -166,10 +189,6 @@ impl NvidiaPowerGuard {
     /// Checks the runtime PM status of an NVIDIA device
     pub fn get_runtime_status(&self, device_path: &Path) -> GpuRuntimeStatus {
         let status_path = device_path.join("power/runtime_status");
-        if !status_path.exists() {
-            return GpuRuntimeStatus::Unsupported;
-        }
-
         match fs::read_to_string(&status_path) {
             Ok(content) => match content.trim() {
                 "active" => GpuRuntimeStatus::Active,
@@ -177,6 +196,7 @@ impl NvidiaPowerGuard {
                 "unsupported" => GpuRuntimeStatus::Unsupported,
                 _ => GpuRuntimeStatus::Unknown,
             },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => GpuRuntimeStatus::Unsupported,
             Err(_) => GpuRuntimeStatus::Unknown,
         }
     }
@@ -256,6 +276,15 @@ impl Default for NvApiVoltage {
     }
 }
 
+#[derive(Debug, Clone)]
+struct StaticDeviceMetadata {
+    bdf: String,
+    name: Option<String>,
+    max_power_limit_mw: Option<u32>,
+    default_power_limit_mw: Option<u32>,
+    max_core_clock_mhz: Option<u32>,
+}
+
 struct NvApiState {
     library_path: Option<PathBuf>,
     attempted: bool,
@@ -265,6 +294,7 @@ struct NvApiState {
     fn_get_bus_id: Option<unsafe extern "C" fn(*mut c_void, *mut u32) -> i32>,
     fn_get_bus_slot_id: Option<unsafe extern "C" fn(*mut c_void, *mut u32) -> i32>,
     gpu_handles: Vec<usize>,
+    bus_slot_handles: HashMap<(u32, u32), Option<usize>>,
     unverified_bound_bdf: Option<String>,
     unverified_fallback_disabled: bool,
     verified_bus_slot_owner: HashMap<(u32, u32), String>,
@@ -318,11 +348,16 @@ impl NvApiState {
             fn_get_bus_id: None,
             fn_get_bus_slot_id: None,
             gpu_handles: Vec::new(),
+            bus_slot_handles: HashMap::new(),
             unverified_bound_bdf,
             unverified_fallback_disabled: initial_bdfs.len() > 1,
             verified_bus_slot_owner,
             conflicted_bus_slots,
         }
+    }
+
+    fn is_permanently_unavailable(&self) -> bool {
+        self.attempted && self._lib.is_none()
     }
 
     fn ensure_initialized(&mut self) {
@@ -403,6 +438,23 @@ impl NvApiState {
                 }
                 return;
             }
+            self.bus_slot_handles.clear();
+            if let (Some(fn_bus), Some(fn_slot)) = (fn_get_bus_id, fn_get_bus_slot_id) {
+                for &raw in &self.gpu_handles {
+                    let h = raw as *mut c_void;
+                    if h.is_null() {
+                        continue;
+                    }
+                    let mut bus: u32 = u32::MAX;
+                    let mut slot: u32 = u32::MAX;
+                    if fn_bus(h, &mut bus) == 0 && fn_slot(h, &mut slot) == 0 {
+                        self.bus_slot_handles
+                            .entry((bus, slot))
+                            .and_modify(|slot_entry| *slot_entry = None)
+                            .or_insert(Some(raw));
+                    }
+                }
+            }
             self.fn_unload = fn_unload;
             self.fn_get_voltage = Some(fn_voltage);
             self.fn_get_bus_id = fn_get_bus_id;
@@ -416,8 +468,9 @@ impl NvApiState {
         target_bdf: &str,
         current_bdfs: &[String],
     ) -> Option<*mut c_void> {
-        let fn_bus = self.fn_get_bus_id?;
-        let fn_slot = self.fn_get_bus_slot_id?;
+        if self.fn_get_bus_id.is_none() || self.fn_get_bus_slot_id.is_none() {
+            return None;
+        }
         let want_key = parse_bdf_bus_slot(target_bdf)?;
 
         let mut matching_sysfs_count = 0usize;
@@ -446,23 +499,10 @@ impl NvApiState {
                 .insert(want_key, target_bdf.to_string());
         }
 
-        let mut matched: Option<*mut c_void> = None;
-        for &raw in &self.gpu_handles {
-            let h = raw as *mut c_void;
-            if h.is_null() {
-                continue;
-            }
-            let mut bus: u32 = u32::MAX;
-            let mut slot: u32 = u32::MAX;
-            let ok = unsafe { fn_bus(h, &mut bus) == 0 && fn_slot(h, &mut slot) == 0 };
-            if ok && (bus, slot) == want_key {
-                if matched.is_some() {
-                    return None;
-                }
-                matched = Some(h);
-            }
-        }
-        matched
+        self.bus_slot_handles
+            .get(&want_key)
+            .and_then(|opt| *opt)
+            .map(|raw| raw as *mut c_void)
     }
 
     fn read_voltage_mv_for_bdf(
@@ -564,11 +604,13 @@ pub struct NvmlTelemetrySnapshot {
 #[allow(clippy::type_complexity)]
 pub struct NvmlWrapper {
     _lib: Library,
-    init_ok: Arc<AtomicBool>,
+    init_ok: AtomicBool,
     init_lock: Mutex<()>,
-    device_count: Arc<AtomicU32>,
+    device_count: AtomicU32,
     power_guard: NvidiaPowerGuard,
+    nvapi_available: AtomicBool,
     nvapi: Mutex<NvApiState>,
+    static_metadata: Mutex<Option<StaticDeviceMetadata>>,
 
     // Required function pointers
     fn_init: unsafe extern "C" fn() -> c_uint,
@@ -866,8 +908,9 @@ impl NvmlWrapper {
                 .ok()
                 .map(|s| *s);
 
-            let init_ok = Arc::new(AtomicBool::new(false));
-            let device_count = Arc::new(AtomicU32::new(0));
+            let init_ok = AtomicBool::new(false);
+            let device_count = AtomicU32::new(0);
+            let nvapi_available = AtomicBool::new(nvapi_path.is_some());
 
             // Strict D3cold guard: do NOT invoke native nvmlInit during construction
             // if all discrete GPUs are suspended, and only call nvmlDeviceGetCount when
@@ -894,7 +937,9 @@ impl NvmlWrapper {
                 init_lock: Mutex::new(()),
                 device_count,
                 power_guard,
+                nvapi_available,
                 nvapi: Mutex::new(NvApiState::new(nvapi_path, &initial_bdfs)),
+                static_metadata: Mutex::new(None),
                 fn_init,
                 fn_shutdown,
                 fn_device_get_count,
@@ -938,10 +983,9 @@ impl NvmlWrapper {
     }
 
     fn resolve_active_device_by_bdf(&self, bdf: &str) -> Result<PathBuf, NvmlError> {
-        let devices = self.power_guard.find_nvidia_devices()?;
-        let dev_path = devices
-            .into_iter()
-            .find(|d| d.file_name().and_then(|n| n.to_str()) == Some(bdf))
+        let dev_path = self
+            .power_guard
+            .resolve_nvidia_device_by_bdf(bdf)
             .ok_or(NvmlError::NoGpuFound)?;
         if !self.power_guard.get_runtime_status(&dev_path).is_awake() {
             return Err(NvmlError::GpuSuspended);
@@ -978,8 +1022,7 @@ impl NvmlWrapper {
         }
 
         if self.init_ok.load(Ordering::SeqCst)
-            && (self.device_count.load(Ordering::SeqCst) > 0
-                || (is_bdf_capable && !self.power_guard.are_all_dgpus_awake()))
+            && (is_bdf_capable || self.device_count.load(Ordering::SeqCst) > 0)
         {
             return Ok(());
         }
@@ -1036,8 +1079,11 @@ impl NvmlWrapper {
             let c_bdf = CString::new(bdf_str).map_err(|_| NvmlError::NoGpuFound)?;
             let mut handle: *mut c_void = std::ptr::null_mut();
             let ret = unsafe { fn_by_pci(c_bdf.as_ptr(), &mut handle) };
-            if ret != NVML_SUCCESS || handle.is_null() {
+            if ret != NVML_SUCCESS {
                 return Err(NvmlError::NvmlCall(ret));
+            }
+            if handle.is_null() {
+                return Err(NvmlError::NoGpuFound);
             }
             return Ok(handle);
         }
@@ -1057,12 +1103,11 @@ impl NvmlWrapper {
         unsafe {
             let mut handle: *mut c_void = std::ptr::null_mut();
             let ret = (self.fn_device_get_handle_by_index)(0, &mut handle);
-            if ret != NVML_SUCCESS || handle.is_null() {
-                return Err(if ret != NVML_SUCCESS {
-                    NvmlError::NvmlCall(ret)
-                } else {
-                    NvmlError::NoGpuFound
-                });
+            if ret != NVML_SUCCESS {
+                return Err(NvmlError::NvmlCall(ret));
+            }
+            if handle.is_null() {
+                return Err(NvmlError::NoGpuFound);
             }
             Ok(handle)
         }
@@ -1177,6 +1222,97 @@ impl NvmlWrapper {
         Err(NVML_ERROR_NOT_SUPPORTED)
     }
 
+    unsafe fn resolve_static_metadata(
+        &self,
+        handle: *mut c_void,
+        target_bdf: &str,
+        last_err: &mut Option<c_uint>,
+    ) -> StaticDeviceMetadata {
+        {
+            let cache = self
+                .static_metadata
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(ref meta) = *cache {
+                if meta.bdf == target_bdf {
+                    return meta.clone();
+                }
+            }
+        }
+
+        let mut name_buf = [0 as c_char; 256];
+        let name_ret = unsafe { (self.fn_device_get_name)(handle, name_buf.as_mut_ptr(), 256) };
+        name_buf[255] = 0;
+        let name = if name_ret == NVML_SUCCESS {
+            unsafe { CStr::from_ptr(name_buf.as_ptr()) }
+                .to_str()
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+        } else {
+            *last_err = Some(name_ret);
+            None
+        };
+
+        let mut min_mw: c_uint = 0;
+        let mut max_mw: c_uint = 0;
+        let constr_ret = unsafe {
+            (self.fn_device_get_power_management_limit_constraints)(
+                handle,
+                &mut min_mw,
+                &mut max_mw,
+            )
+        };
+        let max_power_limit_mw = if constr_ret == NVML_SUCCESS && max_mw > 0 {
+            Some(max_mw)
+        } else {
+            if constr_ret != NVML_SUCCESS {
+                *last_err = Some(constr_ret);
+            }
+            None
+        };
+
+        let default_power_limit_mw =
+            if let Some(get_def) = self.fn_device_get_power_management_default_limit {
+                let mut def_mw: c_uint = 0;
+                if unsafe { (get_def)(handle, &mut def_mw) } == NVML_SUCCESS && def_mw > 0 {
+                    Some(def_mw)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+        let max_core_clock_mhz = self.fn_device_get_max_clock_info.and_then(|f| {
+            let mut mhz: c_uint = 0;
+            (unsafe { f(handle, NVML_CLOCK_GRAPHICS, &mut mhz) } == NVML_SUCCESS).then_some(mhz)
+        });
+
+        let meta = StaticDeviceMetadata {
+            bdf: target_bdf.to_string(),
+            name,
+            max_power_limit_mw,
+            default_power_limit_mw,
+            max_core_clock_mhz,
+        };
+
+        let mut cache = self
+            .static_metadata
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if meta.name.is_some()
+            || meta.max_power_limit_mw.is_some()
+            || meta.default_power_limit_mw.is_some()
+            || meta.max_core_clock_mhz.is_some()
+        {
+            *cache = Some(meta.clone());
+        } else {
+            *cache = None;
+        }
+        meta
+    }
+
     fn read_telemetry_snapshot_for_handle(
         &self,
         handle: *mut c_void,
@@ -1185,19 +1321,11 @@ impl NvmlWrapper {
         unsafe {
             let mut last_err: Option<c_uint> = None;
 
-            let mut name_buf = [0 as c_char; 256];
-            let name_ret = (self.fn_device_get_name)(handle, name_buf.as_mut_ptr(), 256);
-            name_buf[255] = 0;
-            let name = if name_ret == NVML_SUCCESS {
-                CStr::from_ptr(name_buf.as_ptr())
-                    .to_str()
-                    .ok()
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_string())
-            } else {
-                last_err = Some(name_ret);
-                None
-            };
+            let static_meta = self.resolve_static_metadata(handle, target_bdf, &mut last_err);
+            let name = static_meta.name;
+            let max_power_limit_mw = static_meta.max_power_limit_mw;
+            let default_power_limit_mw = static_meta.default_power_limit_mw;
+            let max_core_clock_mhz = static_meta.max_core_clock_mhz;
 
             let mut temp: c_uint = 0;
             let temp_ret =
@@ -1227,34 +1355,6 @@ impl NvmlWrapper {
                 None
             };
 
-            let mut min_mw: c_uint = 0;
-            let mut max_mw: c_uint = 0;
-            let constr_ret = (self.fn_device_get_power_management_limit_constraints)(
-                handle,
-                &mut min_mw,
-                &mut max_mw,
-            );
-            let max_power_limit_mw = if constr_ret == NVML_SUCCESS && max_mw > 0 {
-                Some(max_mw)
-            } else {
-                if constr_ret != NVML_SUCCESS {
-                    last_err = Some(constr_ret);
-                }
-                None
-            };
-
-            let default_power_limit_mw =
-                if let Some(get_def) = self.fn_device_get_power_management_default_limit {
-                    let mut def_mw: c_uint = 0;
-                    if (get_def)(handle, &mut def_mw) == NVML_SUCCESS && def_mw > 0 {
-                        Some(def_mw)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-
             let mut util = NvmlUtilization::default();
             let util_ret = (self.fn_device_get_utilization_rates)(handle, &mut util);
             let utilization = if util_ret == NVML_SUCCESS {
@@ -1273,11 +1373,6 @@ impl NvmlWrapper {
             };
 
             let core_clock_mhz = self.fn_device_get_clock_info.and_then(|f| {
-                let mut mhz: c_uint = 0;
-                (f(handle, NVML_CLOCK_GRAPHICS, &mut mhz) == NVML_SUCCESS).then_some(mhz)
-            });
-
-            let max_core_clock_mhz = self.fn_device_get_max_clock_info.and_then(|f| {
                 let mut mhz: c_uint = 0;
                 (f(handle, NVML_CLOCK_GRAPHICS, &mut mhz) == NVML_SUCCESS).then_some(mhz)
             });
@@ -1340,23 +1435,29 @@ impl NvmlWrapper {
                     (None, None)
                 };
 
-            let current_devices = self.power_guard.find_nvidia_devices().unwrap_or_default();
-            let current_bdfs: Vec<String> = current_devices
-                .iter()
-                .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
-                .collect();
-            let all_nvidia_active = !current_devices.is_empty()
-                && current_devices
+            let core_voltage_mv = if self.nvapi_available.load(Ordering::Relaxed) {
+                let current_devices = self.power_guard.find_nvidia_devices().unwrap_or_default();
+                let current_bdfs: Vec<String> = current_devices
                     .iter()
-                    .any(|p| p.file_name().and_then(|n| n.to_str()) == Some(target_bdf))
-                && current_devices
-                    .iter()
-                    .all(|p| self.power_guard.get_runtime_status(p).is_awake());
-            let core_voltage_mv = if all_nvidia_active {
-                self.nvapi
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .read_voltage_mv_for_bdf(target_bdf, &current_bdfs)
+                    .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
+                    .collect();
+                let all_nvidia_active = !current_devices.is_empty()
+                    && current_devices
+                        .iter()
+                        .any(|p| p.file_name().and_then(|n| n.to_str()) == Some(target_bdf))
+                    && current_devices
+                        .iter()
+                        .all(|p| self.power_guard.get_runtime_status(p).is_awake());
+                if all_nvidia_active {
+                    let mut nvapi = self.nvapi.lock().unwrap_or_else(|e| e.into_inner());
+                    let voltage = nvapi.read_voltage_mv_for_bdf(target_bdf, &current_bdfs);
+                    if nvapi.is_permanently_unavailable() {
+                        self.nvapi_available.store(false, Ordering::Relaxed);
+                    }
+                    voltage
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -1519,6 +1620,7 @@ impl Drop for NvmlWrapper {
             }
             nvapi.fn_get_voltage = None;
             nvapi.gpu_handles.clear();
+            nvapi.bus_slot_handles.clear();
             nvapi._lib = None;
         }
         if self.init_ok.swap(false, Ordering::SeqCst) {

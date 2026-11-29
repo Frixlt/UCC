@@ -112,6 +112,7 @@ impl WmiRingBuffer {
     }
 
     /// Removes and returns the oldest event, or `None` if empty.
+    #[cfg(test)]
     pub(crate) fn pop(&mut self) -> Option<WmiEvent> {
         if self.len == 0 {
             return None;
@@ -125,6 +126,7 @@ impl WmiRingBuffer {
     }
 
     /// Returns `true` when no events are queued.
+    #[cfg(test)]
     #[inline]
     pub(crate) const fn is_empty(&self) -> bool {
         self.len == 0

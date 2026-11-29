@@ -221,20 +221,22 @@ impl KeyboardBacklightController {
         if !self.is_available() {
             let _ = self.init();
         }
-        let caps = self
-            .capabilities
-            .as_ref()
-            .filter(|c| c.zones > 0)
-            .ok_or(LightingError::Unavailable)?
-            .clone();
+        let (max_brightness, max_red) = {
+            let caps = self
+                .capabilities
+                .as_ref()
+                .filter(|c| c.zones > 0)
+                .ok_or(LightingError::Unavailable)?;
+            (caps.max_brightness, caps.max_red)
+        };
 
         let buffer_guard = BufferInputGuard::acquire(Arc::clone(&self.transport))?;
         let write_res = (|| -> Result<(), LightingError> {
             if let Some(brightness) = snapshot.brightness {
                 self.transport
-                    .write_keyboard_brightness(brightness.min(caps.max_brightness))?;
+                    .write_keyboard_brightness(brightness.min(max_brightness))?;
             }
-            if caps.max_red > 0 && !snapshot.colors.is_empty() {
+            if max_red > 0 && !snapshot.colors.is_empty() {
                 self.transport.write_keyboard_zones(&snapshot.colors)?;
             }
             Ok(())

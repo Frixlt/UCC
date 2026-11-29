@@ -3,6 +3,7 @@
 //! Pluggable hardware transport seam (`M6.7` / `ADR-05`) for keyboard & lightbar LEDs.
 
 use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
@@ -104,15 +105,54 @@ pub trait LightingTransport: Send + Sync {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
+struct KbdLedPaths {
+    brightness: PathBuf,
+    multi_intensity: PathBuf,
+    has_multi_intensity: bool,
+}
+
+impl KbdLedPaths {
+    fn from_dir(dir: &Path, sysfs: &dyn Sysfs) -> Self {
+        let brightness = dir.join("brightness");
+        let multi_intensity = dir.join("multi_intensity");
+        let has_multi_intensity = sysfs.exists(&multi_intensity);
+        Self {
+            brightness,
+            multi_intensity,
+            has_multi_intensity,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct LightbarLedPaths {
+    brightness: PathBuf,
+    multi_intensity: PathBuf,
+    zones: usize,
+}
+
+#[derive(Debug)]
 struct DiscoveredSysfsPaths {
-    kbd_led_paths: Vec<PathBuf>,
-    kbd_buffer_input: Option<PathBuf>,
+    kbd_led_paths: Arc<[KbdLedPaths]>,
+    kbd_buffer_input: Option<Arc<PathBuf>>,
     kbd_is_rgb: bool,
     last_kbd_brightness: Option<u32>,
-    lightbar_path: Option<PathBuf>,
-    lightbar_zones: usize,
+    lightbar: Option<Arc<LightbarLedPaths>>,
     last_lightbar_brightness: Option<u32>,
+}
+
+impl Default for DiscoveredSysfsPaths {
+    fn default() -> Self {
+        Self {
+            kbd_led_paths: Arc::from([]),
+            kbd_buffer_input: None,
+            kbd_is_rgb: false,
+            last_kbd_brightness: None,
+            lightbar: None,
+            last_lightbar_brightness: None,
+        }
+    }
 }
 
 /// Sysfs LED-class transport implementing C++ `KeyboardBacklightController` + `LightbarController` discovery.
@@ -164,7 +204,7 @@ impl SysfsLedTransport {
     fn check_white_backlight(
         &self,
         rel_base: &str,
-    ) -> Option<(Vec<PathBuf>, KeyboardCapabilities)> {
+    ) -> Option<(Arc<[KbdLedPaths]>, KeyboardCapabilities)> {
         let base = self.path_under_root(rel_base);
         let max_b = self.read_u32(&base.join("max_brightness"))?;
         let caps = KeyboardCapabilities {
@@ -175,7 +215,12 @@ impl SysfsLedTransport {
             max_blue: 0,
             led_ids: vec![0],
         };
-        Some((vec![base], caps))
+        let entry = KbdLedPaths {
+            brightness: base.join("brightness"),
+            multi_intensity: base.join("multi_intensity"),
+            has_multi_intensity: false,
+        };
+        Some((Arc::from([entry]), caps))
     }
 
     fn find_per_key_rgb_leds(&self) -> Vec<(PathBuf, u32)> {
@@ -266,13 +311,17 @@ impl LightingTransport for SysfsLedTransport {
         // 2. Per-key RGB drivers (HID / NB04)
         let per_key = self.find_per_key_rgb_leds();
         if !per_key.is_empty() {
-            let paths: Vec<PathBuf> = per_key.iter().map(|(p, _)| p.clone()).collect();
             let led_ids: Vec<u32> = per_key.iter().map(|(_, id)| *id).collect();
             let max_brightness = self
-                .read_u32(&paths[0].join("max_brightness"))
+                .read_u32(&per_key[0].0.join("max_brightness"))
                 .unwrap_or(255);
-            let buffer_path = paths[0].join("device/controls/buffer_input");
+            let buffer_path = per_key[0].0.join("device/controls/buffer_input");
             let has_buf = self.sysfs.exists(&buffer_path);
+            let paths: Arc<[KbdLedPaths]> = per_key
+                .iter()
+                .map(|(p, _)| KbdLedPaths::from_dir(p, self.sysfs.as_ref()))
+                .collect::<Vec<_>>()
+                .into();
 
             let caps = KeyboardCapabilities {
                 zones: paths.len(),
@@ -284,7 +333,7 @@ impl LightingTransport for SysfsLedTransport {
             };
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             cache.kbd_led_paths = paths;
-            cache.kbd_buffer_input = has_buf.then_some(buffer_path);
+            cache.kbd_buffer_input = has_buf.then(|| Arc::new(buffer_path));
             cache.kbd_is_rgb = true;
             cache.last_kbd_brightness = None;
             return Ok(Some(caps));
@@ -296,20 +345,20 @@ impl LightingTransport for SysfsLedTransport {
             "sys/devices/platform/tuxedo_keyboard/leds/rgb:kbd_backlight_1",
             "sys/devices/platform/tuxedo_keyboard/leds/rgb:kbd_backlight_2",
         ];
-        let mut zone_paths = Vec::new();
+        let mut zone_dirs = Vec::new();
         let mut led_ids = Vec::new();
         for (idx, rel) in candidates.iter().enumerate() {
             let p = self.path_under_root(rel);
             if self.sysfs.exists(&p.join("max_brightness")) {
                 let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
                 led_ids.push(Self::parse_zone_id(name, idx));
-                zone_paths.push(p);
+                zone_dirs.push(p);
             }
         }
 
-        if zone_paths.is_empty() {
+        if zone_dirs.is_empty() {
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            cache.kbd_led_paths.clear();
+            cache.kbd_led_paths = Arc::from([]);
             cache.kbd_buffer_input = None;
             cache.kbd_is_rgb = false;
             cache.last_kbd_brightness = None;
@@ -317,13 +366,18 @@ impl LightingTransport for SysfsLedTransport {
         }
 
         let max_brightness = self
-            .read_u32(&zone_paths[0].join("max_brightness"))
+            .read_u32(&zone_dirs[0].join("max_brightness"))
             .unwrap_or(255);
-        let buffer_path = zone_paths[0].join("device/controls/buffer_input");
+        let buffer_path = zone_dirs[0].join("device/controls/buffer_input");
         let has_buf = self.sysfs.exists(&buffer_path);
+        let paths: Arc<[KbdLedPaths]> = zone_dirs
+            .iter()
+            .map(|p| KbdLedPaths::from_dir(p, self.sysfs.as_ref()))
+            .collect::<Vec<_>>()
+            .into();
 
         let caps = KeyboardCapabilities {
-            zones: zone_paths.len(),
+            zones: paths.len(),
             max_brightness,
             max_red: 255,
             max_green: 255,
@@ -331,8 +385,8 @@ impl LightingTransport for SysfsLedTransport {
             led_ids,
         };
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        cache.kbd_led_paths = zone_paths;
-        cache.kbd_buffer_input = has_buf.then_some(buffer_path);
+        cache.kbd_led_paths = paths;
+        cache.kbd_buffer_input = has_buf.then(|| Arc::new(buffer_path));
         cache.kbd_is_rgb = true;
         cache.last_kbd_brightness = None;
         Ok(Some(caps))
@@ -346,40 +400,41 @@ impl LightingTransport for SysfsLedTransport {
             .kbd_buffer_input
             .clone();
         if let Some(path) = buffer_path {
-            if self.sysfs.exists(&path) {
-                self.sysfs.write(&path, if enabled { "1" } else { "0" })?;
-            }
+            self.sysfs
+                .write(path.as_ref(), if enabled { "1" } else { "0" })?;
         }
         Ok(())
     }
 
     fn read_keyboard_brightness(&self) -> Result<Option<u32>, LightingError> {
-        let paths = self
-            .cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .kbd_led_paths
-            .clone();
+        let paths = Arc::clone(
+            &self
+                .cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .kbd_led_paths,
+        );
         let Some(first) = paths.first() else {
             return Ok(None);
         };
-        let raw = self.sysfs.read(&first.join("brightness"))?;
+        let raw = self.sysfs.read(&first.brightness)?;
         Ok(raw.trim().parse::<u32>().ok())
     }
 
     fn write_keyboard_brightness(&self, brightness: u32) -> Result<(), LightingError> {
-        let paths = self
-            .cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .kbd_led_paths
-            .clone();
+        let paths = Arc::clone(
+            &self
+                .cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .kbd_led_paths,
+        );
         if paths.is_empty() {
             return Err(LightingError::Unavailable);
         }
         let val = brightness.to_string();
-        for p in paths {
-            self.sysfs.write(&p.join("brightness"), &val)?;
+        for p in paths.iter() {
+            self.sysfs.write(&p.brightness, &val)?;
         }
         self.cache
             .lock()
@@ -392,7 +447,7 @@ impl LightingTransport for SysfsLedTransport {
         let (paths, is_rgb, last_brightness) = {
             let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             (
-                cache.kbd_led_paths.clone(),
+                Arc::clone(&cache.kbd_led_paths),
                 cache.kbd_is_rgb,
                 cache.last_kbd_brightness,
             )
@@ -406,37 +461,39 @@ impl LightingTransport for SysfsLedTransport {
         let commit_brightness = last_brightness.or_else(|| {
             paths
                 .first()
-                .and_then(|first| self.read_u32(&first.join("brightness")))
+                .and_then(|first| self.read_u32(&first.brightness))
         });
         let commit_brightness_str = commit_brightness.map(|b| b.to_string());
+        let mut payload = String::with_capacity(12);
         for (p, color) in paths.iter().zip(colors.iter()) {
-            let mi_path = p.join("multi_intensity");
-            if !self.sysfs.exists(&mi_path) {
+            if !p.has_multi_intensity {
                 return Err(LightingError::Unavailable);
             }
-            let payload = format!("{} {} {}", color.r, color.g, color.b);
-            self.sysfs.write(&mi_path, &payload)?;
+            payload.clear();
+            let _ = write!(payload, "{} {} {}", color.r, color.g, color.b);
+            self.sysfs.write(&p.multi_intensity, &payload)?;
             // Linux led-class-multicolor drivers such as ite_8291 copy subled_info intensities
             // into row_data inside brightness_set; rewrite brightness after multi_intensity so
             // color updates take effect on buffer_input=0 flush without changing existing colors.
             if let Some(ref b_val) = commit_brightness_str {
-                self.sysfs.write(&p.join("brightness"), b_val)?;
+                self.sysfs.write(&p.brightness, b_val)?;
             }
         }
         Ok(())
     }
 
     fn read_keyboard_colors(&self) -> Result<Vec<RgbColor>, LightingError> {
-        let cached = self
-            .cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .kbd_led_paths
-            .clone();
+        let (cached, is_rgb) = {
+            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            (Arc::clone(&cache.kbd_led_paths), cache.kbd_is_rgb)
+        };
         if !cached.is_empty() {
+            if !is_rgb {
+                return Ok(Vec::new());
+            }
             let mut colors = Vec::new();
-            for p in cached {
-                if let Some(text) = self.read_trimmed(&p.join("multi_intensity")) {
+            for p in cached.iter() {
+                if let Some(text) = self.read_trimmed(&p.multi_intensity) {
                     colors.extend(Self::parse_rgb_triples(&text));
                 }
             }
@@ -473,8 +530,7 @@ impl LightingTransport for SysfsLedTransport {
         let leds_dir = self.path_under_root("sys/class/leds");
         let Ok(mut entries) = self.sysfs.read_dir(&leds_dir) else {
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            cache.lightbar_path = None;
-            cache.lightbar_zones = 0;
+            cache.lightbar = None;
             cache.last_lightbar_brightness = None;
             return Ok(None);
         };
@@ -502,7 +558,8 @@ impl LightingTransport for SysfsLedTransport {
             {
                 continue;
             }
-            if !self.sysfs.exists(&path.join("brightness")) {
+            let brightness_path = path.join("brightness");
+            if !self.sysfs.exists(&brightness_path) {
                 continue;
             }
             let Some(max_b) = self.read_u32(&path.join("max_brightness")) else {
@@ -511,7 +568,8 @@ impl LightingTransport for SysfsLedTransport {
             if max_b == 0 || max_b > 65535 {
                 continue;
             }
-            let Some(mi_text) = self.read_trimmed(&path.join("multi_intensity")) else {
+            let multi_intensity_path = path.join("multi_intensity");
+            let Some(mi_text) = self.read_trimmed(&multi_intensity_path) else {
                 continue;
             };
             let triples = Self::parse_rgb_triples(&mi_text);
@@ -520,8 +578,11 @@ impl LightingTransport for SysfsLedTransport {
             }
             let zones = triples.len();
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            cache.lightbar_path = Some(path);
-            cache.lightbar_zones = zones;
+            cache.lightbar = Some(Arc::new(LightbarLedPaths {
+                brightness: brightness_path,
+                multi_intensity: multi_intensity_path,
+                zones,
+            }));
             cache.last_lightbar_brightness = None;
             return Ok(Some(LightbarCapabilities {
                 zones,
@@ -530,22 +591,20 @@ impl LightingTransport for SysfsLedTransport {
         }
 
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        cache.lightbar_path = None;
-        cache.lightbar_zones = 0;
+        cache.lightbar = None;
         cache.last_lightbar_brightness = None;
         Ok(None)
     }
 
     fn write_lightbar_brightness(&self, brightness: u32) -> Result<(), LightingError> {
-        let path = self
+        let lb = self
             .cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .lightbar_path
+            .lightbar
             .clone()
             .ok_or(LightingError::Unavailable)?;
-        self.sysfs
-            .write(&path.join("brightness"), &brightness.to_string())?;
+        self.sysfs.write(&lb.brightness, &brightness.to_string())?;
         self.cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -554,30 +613,27 @@ impl LightingTransport for SysfsLedTransport {
     }
 
     fn write_lightbar_color(&self, rgb: RgbColor) -> Result<(), LightingError> {
-        let (path, zones, last_brightness) = {
+        let (lb, last_brightness) = {
             let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            (
-                cache.lightbar_path.clone(),
-                cache.lightbar_zones,
-                cache.last_lightbar_brightness,
-            )
+            (cache.lightbar.clone(), cache.last_lightbar_brightness)
         };
-        let path = path.ok_or(LightingError::Unavailable)?;
-        if zones == 0 {
+        let lb = lb.ok_or(LightingError::Unavailable)?;
+        if lb.zones == 0 {
             return Err(LightingError::Unavailable);
         }
-        let mut parts = Vec::with_capacity(zones);
-        let triplet = format!("{} {} {}", rgb.r, rgb.g, rgb.b);
-        for _ in 0..zones {
-            parts.push(triplet.as_str());
+        let mut payload = String::with_capacity(lb.zones.saturating_mul(12));
+        for i in 0..lb.zones {
+            if i > 0 {
+                payload.push(' ');
+            }
+            let _ = write!(payload, "{} {} {}", rgb.r, rgb.g, rgb.b);
         }
-        let payload = parts.join(" ");
-        self.sysfs.write(&path.join("multi_intensity"), &payload)?;
+        self.sysfs.write(&lb.multi_intensity, &payload)?;
         // Linux led-class-multicolor drivers (e.g. ite_8291_lb, tuxedo-keyboard) stage
         // multi_intensity in kernel memory and only flush to hardware on a brightness write.
-        let commit_brightness = last_brightness.or_else(|| self.read_u32(&path.join("brightness")));
+        let commit_brightness = last_brightness.or_else(|| self.read_u32(&lb.brightness));
         if let Some(b) = commit_brightness {
-            self.sysfs.write(&path.join("brightness"), &b.to_string())?;
+            self.sysfs.write(&lb.brightness, &b.to_string())?;
         }
         Ok(())
     }
@@ -588,15 +644,12 @@ impl LightingTransport for SysfsLedTransport {
                 "Lightbar zone colors cannot be empty".into(),
             ));
         }
-        let (path, zones, last_brightness) = {
+        let (lb, last_brightness) = {
             let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            (
-                cache.lightbar_path.clone(),
-                cache.lightbar_zones,
-                cache.last_lightbar_brightness,
-            )
+            (cache.lightbar.clone(), cache.last_lightbar_brightness)
         };
-        let path = path.ok_or(LightingError::Unavailable)?;
+        let lb = lb.ok_or(LightingError::Unavailable)?;
+        let zones = lb.zones;
         if zones == 0 {
             return Err(LightingError::Unavailable);
         }
@@ -608,7 +661,7 @@ impl LightingTransport for SysfsLedTransport {
         }
         let mut resolved = if zone_colors.len() < zones {
             let existing = self
-                .read_trimmed(&path.join("multi_intensity"))
+                .read_trimmed(&lb.multi_intensity)
                 .map(|t| Self::parse_rgb_triples(&t))
                 .unwrap_or_default();
             let mut buf = vec![RgbColor::BLACK; zones];
@@ -622,15 +675,17 @@ impl LightingTransport for SysfsLedTransport {
         for (dst, &src) in resolved.iter_mut().zip(zone_colors.iter()) {
             *dst = src;
         }
-        let payload = resolved
-            .iter()
-            .map(|c| format!("{} {} {}", c.r, c.g, c.b))
-            .collect::<Vec<_>>()
-            .join(" ");
-        self.sysfs.write(&path.join("multi_intensity"), &payload)?;
-        let commit_brightness = last_brightness.or_else(|| self.read_u32(&path.join("brightness")));
+        let mut payload = String::with_capacity(zones.saturating_mul(12));
+        for (i, c) in resolved.iter().enumerate() {
+            if i > 0 {
+                payload.push(' ');
+            }
+            let _ = write!(payload, "{} {} {}", c.r, c.g, c.b);
+        }
+        self.sysfs.write(&lb.multi_intensity, &payload)?;
+        let commit_brightness = last_brightness.or_else(|| self.read_u32(&lb.brightness));
         if let Some(b) = commit_brightness {
-            self.sysfs.write(&path.join("brightness"), &b.to_string())?;
+            self.sysfs.write(&lb.brightness, &b.to_string())?;
         }
         Ok(())
     }

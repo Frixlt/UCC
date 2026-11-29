@@ -368,14 +368,37 @@ pub struct TuxedoIoBackend<H: HardwareIo> {
     ioctl_perf_profiles_available: usize,
     platform_profile_path: Option<std::path::PathBuf>,
     sysfs_perf_profile_codes: Option<Vec<i32>>,
+    perf_profile_code_to_str: HashMap<i32, &'static str>,
     sysfs: Option<std::sync::Arc<dyn Sysfs>>,
     cached_perf_profile: std::sync::Mutex<Option<i32>>,
+}
+
+fn sysfs_err_to_io(err: crate::sysfs::SysfsError) -> std::io::Error {
+    match err {
+        crate::sysfs::SysfsError::NotFound(p) => std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("Sysfs node not found: {}", p.display()),
+        ),
+        crate::sysfs::SysfsError::PermissionDenied(p) => std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("Permission denied accessing sysfs node: {}", p.display()),
+        ),
+        crate::sysfs::SysfsError::UnsafePath(p) => std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("Unsafe sysfs path: {}", p.display()),
+        ),
+        crate::sysfs::SysfsError::ParseError { path, reason } => std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("Parse error on {}: {reason}", path.display()),
+        ),
+        crate::sysfs::SysfsError::Io { source, .. } => source,
+    }
 }
 
 fn detect_readable_platform_profile(
     device_id: Option<crate::detection::UniwillDeviceID>,
     sysfs: Option<&dyn Sysfs>,
-) -> Option<std::path::PathBuf> {
+) -> Option<(std::path::PathBuf, String)> {
     let sys = sysfs?;
     let mut candidates = vec![std::path::PathBuf::from(
         "/sys/bus/platform/devices/tuxedo_platform_profile/platform_profile",
@@ -385,9 +408,13 @@ fn detect_readable_platform_profile(
             "/sys/firmware/acpi/platform_profile",
         ));
     }
-    candidates
-        .into_iter()
-        .find(|p| sys.exists(p) && sys.read(p).is_ok())
+    candidates.into_iter().find_map(|p| {
+        if sys.exists(&p) {
+            sys.read(&p).ok().map(|raw| (p, raw))
+        } else {
+            None
+        }
+    })
 }
 
 fn map_platform_profile_str_to_code(vendor: DeviceVendor, raw: &str) -> Option<i32> {
@@ -410,92 +437,85 @@ fn map_platform_profile_str_to_code(vendor: DeviceVendor, raw: &str) -> Option<i
     }
 }
 
-fn map_perf_profile_code_to_str(
+fn perf_profile_candidates(
     vendor: DeviceVendor,
     profile_code: i32,
-    path: &std::path::Path,
-    sysfs: Option<&dyn Sysfs>,
-) -> Option<&'static str> {
-    let candidates: &[&'static str] = match vendor {
+) -> Option<&'static [&'static str]> {
+    match vendor {
         DeviceVendor::Uniwill => match profile_code {
-            1 => &["low-power", "quiet", "power_save"],
-            2 => &["balanced", "enthusiast", "office"],
-            3 => &["performance", "overboost"],
-            _ => return None,
+            1 => Some(&["low-power", "quiet", "power_save"]),
+            2 => Some(&["balanced", "enthusiast", "office"]),
+            3 => Some(&["performance", "overboost"]),
+            _ => None,
         },
         DeviceVendor::Clevo => match profile_code {
-            0 => &["quiet", "low-power"],
-            1 => &["power_saving", "powersave"],
-            2 => &["performance", "balanced"],
-            3 => &["entertainment", "overboost"],
-            _ => return None,
+            0 => Some(&["quiet", "low-power"]),
+            1 => Some(&["power_saving", "powersave"]),
+            2 => Some(&["performance", "balanced"]),
+            3 => Some(&["entertainment", "overboost"]),
+            _ => None,
         },
-        DeviceVendor::Unsupported => return None,
-    };
-
-    if let Some(choices_path) = path.parent().map(|p| p.join("platform_profile_choices")) {
-        let raw_choices = match sysfs {
-            Some(s) => s.read(&choices_path).ok(),
-            None => read_to_string_nofollow(&choices_path).ok(),
-        };
-        if let Some(raw) = raw_choices {
-            let tokens: Vec<&str> = raw.split_whitespace().collect();
-            if !tokens.is_empty() {
-                return candidates
-                    .iter()
-                    .copied()
-                    .find(|c| tokens.iter().any(|t| t.eq_ignore_ascii_case(c)));
-            }
-        }
+        DeviceVendor::Unsupported => None,
     }
-    candidates.first().copied()
 }
 
-fn count_platform_profile_choices(
+fn resolve_platform_profile_choices(
     vendor: DeviceVendor,
     path: &std::path::Path,
     sysfs: Option<&dyn Sysfs>,
-) -> Option<Vec<i32>> {
-    let choices_path = path.parent()?.join("platform_profile_choices");
-    let raw = match sysfs {
-        Some(s) => s.read(&choices_path).ok()?,
-        None => read_to_string_nofollow(&choices_path).ok()?,
+) -> (Option<Vec<i32>>, HashMap<i32, &'static str>) {
+    let valid_codes: &[i32] = match vendor {
+        DeviceVendor::Uniwill => &[1, 2, 3],
+        DeviceVendor::Clevo => &[0, 1, 2, 3],
+        DeviceVendor::Unsupported => &[],
     };
-    let mut codes: Vec<i32> = raw
-        .split_whitespace()
-        .filter_map(|token| map_platform_profile_str_to_code(vendor, token))
-        .collect();
-    codes.sort_unstable();
-    codes.dedup();
-    Some(codes)
-}
 
-fn read_to_string_nofollow(path: &std::path::Path) -> std::io::Result<String> {
-    use std::io::Read;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(nix::libc::O_NOFOLLOW);
-    }
-    let mut file = opts.open(path)?;
-    let mut buf = String::new();
-    file.read_to_string(&mut buf)?;
-    Ok(buf)
-}
+    let raw_choices = path
+        .parent()
+        .map(|p| p.join("platform_profile_choices"))
+        .and_then(|choices_path| match sysfs {
+            Some(s) => s.read(&choices_path).ok(),
+            None => crate::sysfs::SysfsRoot::production()
+                .read_string(&choices_path)
+                .ok(),
+        });
 
-fn write_nofollow(path: &std::path::Path, content: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(nix::libc::O_NOFOLLOW);
+    let mut code_to_str = HashMap::with_capacity(valid_codes.len());
+    if let Some(raw) = raw_choices {
+        let tokens: Vec<&str> = raw.split_whitespace().collect();
+        let mut codes: Vec<i32> = tokens
+            .iter()
+            .filter_map(|token| map_platform_profile_str_to_code(vendor, token))
+            .collect();
+        codes.sort_unstable();
+        codes.dedup();
+
+        for &code in valid_codes {
+            if let Some(candidates) = perf_profile_candidates(vendor, code) {
+                let resolved = if !tokens.is_empty() {
+                    candidates
+                        .iter()
+                        .copied()
+                        .find(|c| tokens.iter().any(|t| t.eq_ignore_ascii_case(c)))
+                } else {
+                    candidates.first().copied()
+                };
+                if let Some(s) = resolved {
+                    code_to_str.insert(code, s);
+                }
+            }
+        }
+        (Some(codes), code_to_str)
+    } else {
+        for &code in valid_codes {
+            if let Some(candidates) = perf_profile_candidates(vendor, code) {
+                if let Some(&first) = candidates.first() {
+                    code_to_str.insert(code, first);
+                }
+            }
+        }
+        (None, code_to_str)
     }
-    let mut file = opts.open(path)?;
-    file.write_all(content.as_bytes())
 }
 
 impl<H: HardwareIo> TuxedoIoBackend<H> {
@@ -517,12 +537,14 @@ impl<H: HardwareIo> TuxedoIoBackend<H> {
         owned_sysfs: Option<std::sync::Arc<dyn Sysfs>>,
     ) -> Self {
         let device = detect_device_capabilities(&hw, dmi, sysfs);
-        let platform_profile_path = detect_readable_platform_profile(device.device_id, sysfs);
-        let initial_perf_profile = platform_profile_path
-            .as_ref()
-            .zip(sysfs)
-            .and_then(|(path, sys)| sys.read(path).ok())
-            .and_then(|raw| map_platform_profile_str_to_code(device.vendor, &raw));
+        let (platform_profile_path, initial_perf_profile) =
+            match detect_readable_platform_profile(device.device_id, sysfs) {
+                Some((path, raw)) => (
+                    Some(path),
+                    map_platform_profile_str_to_code(device.vendor, &raw),
+                ),
+                None => (None, None),
+            };
         let backend = if device.vendor == DeviceVendor::Unsupported {
             PlatformBackendKind::Unsupported
         } else {
@@ -540,9 +562,11 @@ impl<H: HardwareIo> TuxedoIoBackend<H> {
                 .unwrap_or(0),
             DeviceVendor::Unsupported => 0,
         };
-        let sysfs_perf_profile_codes = platform_profile_path
-            .as_ref()
-            .and_then(|path| count_platform_profile_choices(device.vendor, path, sysfs));
+        let (sysfs_perf_profile_codes, perf_profile_code_to_str) =
+            match platform_profile_path.as_ref() {
+                Some(path) => resolve_platform_profile_choices(device.vendor, path, sysfs),
+                None => (None, HashMap::new()),
+            };
         let perf_profiles_available = match device.vendor {
             DeviceVendor::Uniwill if ioctl_perf_profiles_available < 2 => {
                 if platform_profile_path.is_some() {
@@ -568,6 +592,7 @@ impl<H: HardwareIo> TuxedoIoBackend<H> {
             ioctl_perf_profiles_available,
             platform_profile_path,
             sysfs_perf_profile_codes,
+            perf_profile_code_to_str,
             sysfs: owned_sysfs,
             cached_perf_profile: std::sync::Mutex::new(initial_perf_profile),
         }
@@ -718,7 +743,9 @@ impl<H: HardwareIo> PlatformBackend for TuxedoIoBackend<H> {
         };
         let raw_result = match self.sysfs {
             Some(ref sys) => sys.read(path),
-            None => read_to_string_nofollow(path),
+            None => crate::sysfs::SysfsRoot::production()
+                .read_string(path)
+                .map_err(sysfs_err_to_io),
         };
         match raw_result {
             Ok(raw) => {
@@ -794,15 +821,19 @@ impl<H: HardwareIo> PlatformBackend for TuxedoIoBackend<H> {
             let Some(path) = self.platform_profile_path.as_ref() else {
                 return SysfsFallbackOutcome::NotConfigured;
             };
-            let Some(profile_str) =
-                map_perf_profile_code_to_str(vendor, profile_code, path, self.sysfs.as_deref())
+            let Some(profile_str) = self.perf_profile_code_to_str.get(&profile_code).copied()
             else {
                 return SysfsFallbackOutcome::NotConfigured;
             };
+            if self.read_perf_profile().ok() == Some(profile_code) {
+                return SysfsFallbackOutcome::Written;
+            }
             let write_res = if let Some(ref sys) = self.sysfs {
                 sys.write(path, profile_str)
             } else {
-                write_nofollow(path, profile_str)
+                crate::sysfs::SysfsRoot::production()
+                    .write_string(path, profile_str)
+                    .map_err(sysfs_err_to_io)
             };
             match write_res {
                 Ok(()) => {

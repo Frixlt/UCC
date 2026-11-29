@@ -18,6 +18,7 @@ use core::cell::UnsafeCell;
 use core::ffi::c_ulong;
 use core::marker::PhantomData;
 use core::mem::size_of;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use kernel::prelude::*;
 
@@ -131,7 +132,6 @@ extern "C" {
     fn uwcc_state_lock_irqsave() -> c_ulong;
     fn uwcc_state_unlock_irqrestore(flags: c_ulong);
     fn uwcc_ktime_get_ns() -> u64;
-    fn uwcc_wmi_wake_readers();
     fn uwcc_wmi_wake_all();
 }
 
@@ -140,21 +140,12 @@ extern "C" {
 // ---------------------------------------------------------------------------
 
 struct DriverState {
-    ready: bool,
-    info: UwccInfo,
     ring: WmiRingBuffer,
 }
 
 impl DriverState {
     const fn new() -> Self {
         Self {
-            ready: false,
-            info: UwccInfo {
-                api_version: UWCC_API_VERSION,
-                project_id: 0,
-                ec_version: 0,
-                flags: 0,
-            },
             ring: WmiRingBuffer::new(),
         }
     }
@@ -166,7 +157,20 @@ struct StateCell(UnsafeCell<DriverState>);
 // which acquires and releases the IRQ-safe C spinlock `uwcc_state_lock`.
 unsafe impl Sync for StateCell {}
 
+struct InfoCell(UnsafeCell<UwccInfo>);
+
+// SAFETY: Written once during `UwccModule::init()` before `/dev/uwcc` is
+// registered and read-only thereafter (synchronized via `UWCC_READY`).
+unsafe impl Sync for InfoCell {}
+
+static UWCC_READY: AtomicBool = AtomicBool::new(false);
 static DRIVER_STATE: StateCell = StateCell(UnsafeCell::new(DriverState::new()));
+static DRIVER_INFO: InfoCell = InfoCell(UnsafeCell::new(UwccInfo {
+    api_version: UWCC_API_VERSION,
+    project_id: 0,
+    ec_version: 0,
+    flags: 0,
+}));
 
 struct StateGuard {
     flags: c_ulong,
@@ -209,7 +213,7 @@ fn c_ret_to_result(ret: i32) -> Result {
 /// Reports whether the driver is initialized and ready to serve `/dev/uwcc`.
 #[no_mangle]
 pub extern "C" fn uwcc_rs_is_ready() -> bool {
-    with_state(|s| s.ready)
+    UWCC_READY.load(Ordering::Acquire)
 }
 
 /// Callback invoked from `acpi_shim.c` upon receiving a Uniwill WMI event.
@@ -224,7 +228,7 @@ pub extern "C" fn uwcc_rs_on_wmi_event(code: u32, payload: u32) {
     };
 
     let pushed = with_state(|s| {
-        if !s.ready {
+        if !UWCC_READY.load(Ordering::Acquire) {
             return false;
         }
         let _ = s.ring.push(event);
@@ -233,7 +237,7 @@ pub extern "C" fn uwcc_rs_on_wmi_event(code: u32, payload: u32) {
 
     if pushed {
         // SAFETY: Wakes sleepers on the static waitqueue in acpi_shim.c.
-        unsafe { uwcc_wmi_wake_readers() };
+        unsafe { uwcc_wmi_wake_all() };
     }
 }
 
@@ -245,6 +249,9 @@ pub extern "C" fn uwcc_rs_wmi_open_cursor() -> u64 {
 
 /// Peeks the next unread WMI event for a reader at `read_seq` without mutating the ring.
 ///
+/// Returns `1` if an event was copied into `out_event`, `0` if the ring is empty and
+/// the driver is ready, or `-1` if the ring is empty and the driver is shutting down.
+///
 /// # Safety
 ///
 /// `out_event` and `out_next_seq` must be either null or valid, writable, properly aligned
@@ -255,13 +262,18 @@ pub unsafe extern "C" fn uwcc_rs_wmi_peek(
     out_event: *mut WmiEvent,
     out_next_seq: *mut u64,
     out_skipped: *mut u64,
-) -> bool {
+) -> i32 {
     if out_event.is_null() || out_next_seq.is_null() {
-        return false;
+        return 0;
     }
 
-    match with_state(|s| s.ring.peek_at(read_seq)) {
-        Some((ev, next_seq, skipped)) => {
+    let res = with_state(|s| match s.ring.peek_at(read_seq) {
+        Some(item) => Ok(item),
+        None => Err(UWCC_READY.load(Ordering::Acquire)),
+    });
+
+    match res {
+        Ok((ev, next_seq, skipped)) => {
             // SAFETY: Pointers were checked non-null and point to valid caller stack locals.
             unsafe {
                 *out_event = ev;
@@ -270,58 +282,39 @@ pub unsafe extern "C" fn uwcc_rs_wmi_peek(
                     *out_skipped = skipped;
                 }
             }
-            true
+            1
         }
-        None => false,
+        Err(true) => 0,
+        Err(false) => -1,
     }
 }
 
-/// Returns `true` if at least one unread WMI event is available at or after `read_seq`.
+/// Evaluates `/dev/uwcc` poll readiness at `read_seq` under a single lock acquisition.
+///
+/// Returns `1` if unread data is available, `-1` if empty and shutting down, or `0` otherwise.
 #[no_mangle]
-pub extern "C" fn uwcc_rs_wmi_has_data_at(read_seq: u64) -> bool {
-    with_state(|s| s.ring.has_data_at(read_seq))
+pub extern "C" fn uwcc_rs_wmi_poll_state(read_seq: u64) -> i32 {
+    with_state(|s| {
+        if s.ring.has_data_at(read_seq) {
+            1
+        } else if !UWCC_READY.load(Ordering::Acquire) {
+            -1
+        } else {
+            0
+        }
+    })
 }
 
 /// Waitqueue predicate for blocking `read()` on `/dev/uwcc` at per-fd cursor `read_seq`.
 #[no_mangle]
 pub extern "C" fn uwcc_rs_wmi_has_data_or_shutdown_at(read_seq: u64) -> bool {
-    with_state(|s| !s.ready || s.ring.has_data_at(read_seq))
-}
-
-/// Pops the oldest queued WMI event into `out_event` (retained for `acpi_shim.h` ABI).
-///
-/// # Safety
-///
-/// `out_event` must be either null or a valid, writable, properly aligned pointer to `WmiEvent`.
-#[no_mangle]
-pub unsafe extern "C" fn uwcc_rs_wmi_pop(out_event: *mut WmiEvent) -> bool {
-    if out_event.is_null() {
-        return false;
+    if !UWCC_READY.load(Ordering::Acquire) {
+        return true;
     }
-
-    match with_state(|s| s.ring.pop()) {
-        Some(ev) => {
-            // SAFETY: `out_event` is non-null and points to a valid `struct uwcc_wmi_event`.
-            unsafe { *out_event = ev };
-            true
-        }
-        None => false,
-    }
+    with_state(|s| !UWCC_READY.load(Ordering::Acquire) || s.ring.has_data_at(read_seq))
 }
 
-/// Returns `true` if at least one unread WMI event is queued.
-#[no_mangle]
-pub extern "C" fn uwcc_rs_wmi_has_data() -> bool {
-    with_state(|s| !s.ring.is_empty())
-}
-
-/// Waitqueue predicate for blocking `read()` on `/dev/uwcc`.
-#[no_mangle]
-pub extern "C" fn uwcc_rs_wmi_has_data_or_shutdown() -> bool {
-    with_state(|s| !s.ready || !s.ring.is_empty())
-}
-
-/// Handles `UWCC_IOC_GET_INFO`.
+/// Handles `UWCC_IOC_GET_INFO` lock-free (read-only after init).
 ///
 /// # Safety
 ///
@@ -331,22 +324,17 @@ pub unsafe extern "C" fn uwcc_rs_ioctl_get_info(out_info: *mut UwccInfo) -> i32 
     if out_info.is_null() {
         return ERRNO_EINVAL;
     }
-
-    let info = with_state(|s| {
-        if !s.ready {
-            return None;
-        }
-        Some(s.info)
-    });
-
-    match info {
-        Some(val) => {
-            // SAFETY: `out_info` is non-null and points to a valid `struct uwcc_info`.
-            unsafe { *out_info = val };
-            0
-        }
-        None => ERRNO_ENODEV,
+    if !UWCC_READY.load(Ordering::Acquire) {
+        return ERRNO_ENODEV;
     }
+
+    // SAFETY: `DRIVER_INFO` is written once during `UwccModule::init()` before
+    // `uwcc_misc_register()` exposes `/dev/uwcc` and is immutable thereafter.
+    // `out_info` is non-null and points to a valid `struct uwcc_info`.
+    unsafe {
+        *out_info = *DRIVER_INFO.0.get();
+    }
+    0
 }
 
 /// Validates and dispatches `UWCC_IOC_EC_READ`.
@@ -562,15 +550,15 @@ impl kernel::Module for UwccModule {
         // Neither hwmon nor /dev/uwcc is exposed yet.
         with_state(|s| {
             s.ring.clear();
-            s.ready = true;
+            UWCC_READY.store(true, Ordering::Release);
         });
 
         let mut caps = UwccAcpiCaps::default();
         // SAFETY: `caps` is a valid stack struct; initializes ACPI INOU0000 and WMI driver.
         let ret = unsafe { uwcc_acpi_init(&mut caps) };
         if let Err(err) = c_ret_to_result(ret) {
-            with_state(|s| {
-                s.ready = false;
+            with_state(|_s| {
+                UWCC_READY.store(false, Ordering::Release);
             });
             return Err(err);
         }
@@ -585,20 +573,22 @@ impl kernel::Module for UwccModule {
             pr_warn!("uwcc_rs: hwmon registration failed; continuing with /dev/uwcc only\n");
         }
 
-        with_state(|s| {
-            s.info = UwccInfo {
+        // SAFETY: `/dev/uwcc` is not yet registered; no concurrent `DRIVER_INFO` readers exist.
+        unsafe {
+            *DRIVER_INFO.0.get() = UwccInfo {
                 api_version: UWCC_API_VERSION,
                 project_id: caps.project_id,
                 ec_version: caps.ec_version,
                 flags,
             };
-        });
+        }
+        UWCC_READY.store(true, Ordering::Release);
 
         // SAFETY: State, WMI, and hwmon are fully initialized before exposing /dev/uwcc.
         let misc_ret = unsafe { uwcc_misc_register() };
         if let Err(err) = c_ret_to_result(misc_ret) {
-            with_state(|s| {
-                s.ready = false;
+            with_state(|_s| {
+                UWCC_READY.store(false, Ordering::Release);
             });
             // SAFETY: Wake blocked readers, then unregister hwmon and tear down WMI/ACPI handles.
             unsafe {
@@ -622,8 +612,8 @@ impl kernel::Module for UwccModule {
 
 impl Drop for UwccModule {
     fn drop(&mut self) {
-        with_state(|s| {
-            s.ready = false;
+        with_state(|_s| {
+            UWCC_READY.store(false, Ordering::Release);
         });
         // SAFETY: Wake blocked /dev/uwcc readers, then deregister /dev/uwcc,
         // unregister hwmon, and tear down WMI driver & ACPI handles.

@@ -99,6 +99,7 @@ enum uwcc_hwmon_cache_slot {
 struct uwcc_hwmon_cache_entry {
 	long value;
 	unsigned long last_jiffies;
+	int err;
 	bool valid;
 };
 
@@ -169,6 +170,15 @@ static int uwcc_ec_read_locked(u16 addr, u8 *out_val)
 	return -EIO;
 }
 
+static bool uwcc_ec_reg_affects_fan_cache(u16 addr)
+{
+	return addr == 0x0751U || addr == 0x0752U ||
+	       addr == 0x0786U || addr == 0x0787U ||
+	       addr == 0x07C5U || addr == 0x07C6U ||
+	       (addr >= 0x0F00U && addr <= 0x0F5FU) ||
+	       addr == 0x1804U || addr == 0x1809U;
+}
+
 static int uwcc_ec_write_locked(u16 addr, u8 val)
 {
 	union acpi_object args[2];
@@ -190,7 +200,12 @@ static int uwcc_ec_write_locked(u16 addr, u8 val)
 	for (attempt = 0; attempt < UWCC_EC_MAX_RETRIES; attempt++) {
 		status = acpi_evaluate_object(uwcc_acpi_handle, "ECRW", &params, NULL);
 		if (ACPI_SUCCESS(status)) {
-			memset(uwcc_hwmon_cache, 0, sizeof(uwcc_hwmon_cache));
+			if (uwcc_ec_reg_affects_fan_cache(addr)) {
+				unsigned int i;
+
+				for (i = UWCC_CACHE_FAN0; i <= UWCC_CACHE_PWM1; i++)
+					uwcc_hwmon_cache[i].valid = false;
+			}
 			return 0;
 		}
 		if (!uwcc_acpi_is_transient_error(status) ||
@@ -221,18 +236,6 @@ int uwcc_acpi_ec_read(u16 addr, u8 *out_val)
 	return ret;
 }
 
-int uwcc_acpi_ec_write(u16 addr, u8 val)
-{
-	int ret;
-
-	if (mutex_lock_interruptible(&uwcc_ec_lock))
-		return -ERESTARTSYS;
-	ret = uwcc_ec_write_locked(addr, val);
-	mutex_unlock(&uwcc_ec_lock);
-
-	return ret;
-}
-
 int uwcc_acpi_ec_rmw(u16 addr, u8 write_mask, u8 force_clear_mask, u8 val)
 {
 	u8 cur = 0;
@@ -245,9 +248,7 @@ int uwcc_acpi_ec_rmw(u16 addr, u8 write_mask, u8 force_clear_mask, u8 val)
 	if (mutex_lock_interruptible(&uwcc_ec_lock))
 		return -ERESTARTSYS;
 
-	if (write_mask == 0xFFU && force_clear_mask == 0U) {
-		ret = uwcc_ec_write_locked(addr, val);
-	} else if ((u8)(write_mask | force_clear_mask) == 0xFFU) {
+	if ((u8)(write_mask | force_clear_mask) == 0xFFU) {
 		next = (u8)((val & write_mask) & ~force_clear_mask);
 		ret = uwcc_ec_write_locked(addr, next);
 	} else {
@@ -264,6 +265,8 @@ int uwcc_acpi_ec_rmw(u16 addr, u8 write_mask, u8 force_clear_mask, u8 val)
 
 int uwcc_acpi_smrw(u16 offset, u16 len, u8 *out_buf)
 {
+	union acpi_object arg;
+	struct acpi_object_list params;
 	u16 pos;
 	int ret = 0;
 
@@ -288,26 +291,25 @@ int uwcc_acpi_smrw(u16 offset, u16 len, u8 *out_buf)
 	 *   buf[1] = 8-bit byte offset (REOF)
 	 *   buf[2..63] = 0
 	 * and returns a 32-bit integer (or buffer on alternate firmware).
+	 * 64-byte zero-padded input buffer (protected by uwcc_ec_lock) prevents AE_AML_BUFFER_LIMIT.
 	 */
+	memset(uwcc_smrw_req_buf, 0, sizeof(uwcc_smrw_req_buf));
+	uwcc_smrw_req_buf[0] = 0xBB;
+
+	arg.type = ACPI_TYPE_BUFFER;
+	arg.buffer.length = sizeof(uwcc_smrw_req_buf);
+	arg.buffer.pointer = uwcc_smrw_req_buf;
+
+	params.count = 1;
+	params.pointer = &arg;
+
 	for (pos = 0; pos < len; ) {
-		/* 64-byte zero-padded input buffer (protected by uwcc_ec_lock) prevents AE_AML_BUFFER_LIMIT */
-		union acpi_object arg;
-		struct acpi_object_list params;
 		struct acpi_buffer output = { ACPI_ALLOCATE_BUFFER, NULL };
 		union acpi_object *obj;
 		acpi_status status;
 		u16 cur_off = offset + pos;
 
-		memset(uwcc_smrw_req_buf, 0, sizeof(uwcc_smrw_req_buf));
-		uwcc_smrw_req_buf[0] = 0xBB;
 		uwcc_smrw_req_buf[1] = (u8)cur_off;
-
-		arg.type = ACPI_TYPE_BUFFER;
-		arg.buffer.length = sizeof(uwcc_smrw_req_buf);
-		arg.buffer.pointer = uwcc_smrw_req_buf;
-
-		params.count = 1;
-		params.pointer = &arg;
 
 		status = acpi_evaluate_object(uwcc_acpi_handle, "SMRW", &params, &output);
 		if (ACPI_FAILURE(status) || !output.pointer) {
@@ -387,15 +389,20 @@ int uwcc_acpi_gpu_power(u32 op, u32 value)
 	union acpi_object arg;
 	struct acpi_object_list params;
 	const char *method;
+	const bool *has_method;
 	acpi_status status;
 	int ret = 0;
 
 	if (op == UWCC_GPU_POWER_OP_BASE_TGP) {
 		if (value > UWCC_PWBT_MAX_WATTS)
 			return -EINVAL;
+		method = "PWBT";
+		has_method = &uwcc_has_pwbt;
 	} else if (op == UWCC_GPU_POWER_OP_DYNAMIC_BOOST) {
 		if (value > UWCC_PWDB_MAX_WATTS)
 			return -EINVAL;
+		method = "PWDB";
+		has_method = &uwcc_has_pwdb;
 	} else {
 		return -EINVAL;
 	}
@@ -403,26 +410,9 @@ int uwcc_acpi_gpu_power(u32 op, u32 value)
 	if (mutex_lock_interruptible(&uwcc_ec_lock))
 		return -ERESTARTSYS;
 
-	if (!uwcc_acpi_handle) {
+	if (!uwcc_acpi_handle || !*has_method) {
 		mutex_unlock(&uwcc_ec_lock);
 		return -ENODEV;
-	}
-
-	if (op == UWCC_GPU_POWER_OP_BASE_TGP) {
-		if (!uwcc_has_pwbt) {
-			mutex_unlock(&uwcc_ec_lock);
-			return -ENODEV;
-		}
-		method = "PWBT";
-	} else if (op == UWCC_GPU_POWER_OP_DYNAMIC_BOOST) {
-		if (!uwcc_has_pwdb) {
-			mutex_unlock(&uwcc_ec_lock);
-			return -ENODEV;
-		}
-		method = "PWDB";
-	} else {
-		mutex_unlock(&uwcc_ec_lock);
-		return -EINVAL;
 	}
 
 	arg.type = ACPI_TYPE_INTEGER;
@@ -588,8 +578,7 @@ static struct wmi_driver uwcc_wmi_driver = {
 
 struct uwcc_file_ctx {
 	struct mutex read_lock;
-	spinlock_t lock;
-	u64 read_seq;
+	atomic64_t read_seq;
 };
 
 static int uwcc_dev_open(struct inode *inode, struct file *filp)
@@ -604,8 +593,7 @@ static int uwcc_dev_open(struct inode *inode, struct file *filp)
 		return -ENOMEM;
 
 	mutex_init(&ctx->read_lock);
-	spin_lock_init(&ctx->lock);
-	ctx->read_seq = uwcc_rs_wmi_open_cursor();
+	atomic64_set(&ctx->read_seq, (s64)uwcc_rs_wmi_open_cursor());
 	filp->private_data = ctx;
 
 	return nonseekable_open(inode, filp);
@@ -760,23 +748,22 @@ static ssize_t uwcc_dev_read(struct file *filp, char __user *buf,
 		return -EINVAL;
 
 	for (;;) {
+		int peek_ret;
+
 		if (mutex_lock_interruptible(&ctx->read_lock))
 			return -ERESTARTSYS;
 
-		spin_lock(&ctx->lock);
-		cur_seq = ctx->read_seq;
-		spin_unlock(&ctx->lock);
+		cur_seq = (u64)atomic64_read(&ctx->read_seq);
 
-		if (uwcc_rs_wmi_peek(cur_seq, &ev, &next_seq, &skipped)) {
+		peek_ret = uwcc_rs_wmi_peek(cur_seq, &ev, &next_seq, &skipped);
+		if (peek_ret > 0) {
 			if (copy_to_user(buf, &ev, sizeof(ev))) {
 				mutex_unlock(&ctx->read_lock);
 				return -EFAULT;
 			}
 
-			spin_lock(&ctx->lock);
-			if (ctx->read_seq < next_seq)
-				ctx->read_seq = next_seq;
-			spin_unlock(&ctx->lock);
+			if (cur_seq < next_seq)
+				atomic64_set(&ctx->read_seq, (s64)next_seq);
 
 			mutex_unlock(&ctx->read_lock);
 
@@ -789,7 +776,7 @@ static ssize_t uwcc_dev_read(struct file *filp, char __user *buf,
 
 		mutex_unlock(&ctx->read_lock);
 
-		if (!uwcc_rs_is_ready())
+		if (peek_ret < 0)
 			return 0;
 
 		if (filp->f_flags & O_NONBLOCK)
@@ -807,19 +794,19 @@ static __poll_t uwcc_dev_poll(struct file *filp, struct poll_table_struct *wait)
 	struct uwcc_file_ctx *ctx = filp->private_data;
 	__poll_t mask = 0;
 	u64 cur_seq;
+	int state;
 
 	if (!ctx)
 		return EPOLLERR;
 
 	poll_wait(filp, &uwcc_wmi_wq, wait);
 
-	spin_lock(&ctx->lock);
-	cur_seq = ctx->read_seq;
-	spin_unlock(&ctx->lock);
+	cur_seq = (u64)atomic64_read(&ctx->read_seq);
 
-	if (uwcc_rs_wmi_has_data_at(cur_seq))
+	state = uwcc_rs_wmi_poll_state(cur_seq);
+	if (state > 0)
 		mask |= EPOLLIN | EPOLLRDNORM;
-	else if (!uwcc_rs_is_ready())
+	else if (state < 0)
 		mask |= EPOLLHUP;
 
 	return mask;
@@ -962,9 +949,11 @@ static int uwcc_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
 	entry = &uwcc_hwmon_cache[slot];
 	if (entry->valid &&
 	    time_before(jiffies, entry->last_jiffies + msecs_to_jiffies(UWCC_HWMON_CACHE_TTL_MS))) {
-		*val = entry->value;
+		ret = entry->err;
+		if (!ret)
+			*val = entry->value;
 		mutex_unlock(&uwcc_ec_lock);
-		return 0;
+		return ret;
 	}
 
 	switch (type) {
@@ -984,20 +973,20 @@ static int uwcc_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
 		u16 reg_lo = (channel == 0) ? UWCC_EC_REG_FAN1_RPM_LO : UWCC_EC_REG_FAN2_RPM_LO;
 		unsigned int tries;
 
-		ret = -EAGAIN;
-		for (tries = 0; tries < 3; tries++) {
-			ret = uwcc_ec_read_locked(reg_hi, &hi);
-			if (ret)
-				break;
-			ret = uwcc_ec_read_locked(reg_lo, &lo);
-			if (ret)
-				break;
-			ret = uwcc_ec_read_locked(reg_hi, &hi2);
-			if (ret)
-				break;
-			if (hi == hi2)
-				break;
-			ret = -EAGAIN;
+		ret = uwcc_ec_read_locked(reg_hi, &hi);
+		if (!ret) {
+			for (tries = 0; tries < 3; tries++) {
+				ret = uwcc_ec_read_locked(reg_lo, &lo);
+				if (ret)
+					break;
+				ret = uwcc_ec_read_locked(reg_hi, &hi2);
+				if (ret)
+					break;
+				if (hi == hi2)
+					break;
+				hi = hi2;
+				ret = -EAGAIN;
+			}
 		}
 		if (!ret) {
 			rpm = ((u16)hi << 8) | (u16)lo;
@@ -1025,11 +1014,13 @@ static int uwcc_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
 		break;
 	}
 
-	if (!ret) {
+	if (!ret || ret == -ENODATA) {
 		entry->value = computed;
+		entry->err = ret;
 		entry->last_jiffies = jiffies;
 		entry->valid = true;
-		*val = computed;
+		if (!ret)
+			*val = computed;
 	} else {
 		entry->valid = false;
 	}
@@ -1284,11 +1275,6 @@ void uwcc_state_unlock_irqrestore(unsigned long flags)
 u64 uwcc_ktime_get_ns(void)
 {
 	return ktime_get_ns();
-}
-
-void uwcc_wmi_wake_readers(void)
-{
-	wake_up_interruptible_all(&uwcc_wmi_wq);
 }
 
 void uwcc_wmi_wake_all(void)

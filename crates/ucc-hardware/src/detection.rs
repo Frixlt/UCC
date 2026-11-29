@@ -317,33 +317,55 @@ pub fn detect_vendor(hardware: &dyn HardwareIo) -> DeviceVendor {
     DeviceVendor::Unsupported
 }
 
+fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let needle_bytes = needle.as_bytes();
+    haystack
+        .as_bytes()
+        .windows(needle_bytes.len())
+        .any(|w| w.eq_ignore_ascii_case(needle_bytes))
+}
+
+fn starts_with_ascii_case_insensitive(haystack: &str, prefix: &str) -> bool {
+    haystack
+        .as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
 /// Classify the laptop brand from DMI vendor strings.
 pub fn classify_manufacturer(sys_vendor: &str, board_vendor: &str) -> LaptopManufacturer {
-    let contains_ci = |haystack: &str, needle: &str| -> bool {
-        haystack.to_lowercase().contains(&needle.to_lowercase())
-    };
-
-    if contains_ci(sys_vendor, "MECHREVO") || contains_ci(board_vendor, "MECHREVO") {
+    if contains_ascii_case_insensitive(sys_vendor, "MECHREVO")
+        || contains_ascii_case_insensitive(board_vendor, "MECHREVO")
+    {
         return LaptopManufacturer::Mechrevo;
     }
 
-    if contains_ci(sys_vendor, "TUXEDO") || contains_ci(board_vendor, "TUXEDO") {
+    if contains_ascii_case_insensitive(sys_vendor, "TUXEDO")
+        || contains_ascii_case_insensitive(board_vendor, "TUXEDO")
+    {
         return LaptopManufacturer::Tuxedo;
     }
 
-    if contains_ci(sys_vendor, "Schenker")
-        || contains_ci(board_vendor, "Schenker")
-        || contains_ci(sys_vendor, "XMG")
-        || contains_ci(board_vendor, "XMG")
+    if contains_ascii_case_insensitive(sys_vendor, "Schenker")
+        || contains_ascii_case_insensitive(board_vendor, "Schenker")
+        || contains_ascii_case_insensitive(sys_vendor, "XMG")
+        || contains_ascii_case_insensitive(board_vendor, "XMG")
     {
         return LaptopManufacturer::Xmg;
     }
 
-    if contains_ci(sys_vendor, "PCSpecialist") || contains_ci(board_vendor, "PCSpecialist") {
+    if contains_ascii_case_insensitive(sys_vendor, "PCSpecialist")
+        || contains_ascii_case_insensitive(board_vendor, "PCSpecialist")
+    {
         return LaptopManufacturer::PcSpecialist;
     }
 
-    if contains_ci(sys_vendor, "Uniwill") || contains_ci(board_vendor, "Uniwill") {
+    if contains_ascii_case_insensitive(sys_vendor, "Uniwill")
+        || contains_ascii_case_insensitive(board_vendor, "Uniwill")
+    {
         return LaptopManufacturer::Uniwill;
     }
 
@@ -446,7 +468,7 @@ impl DmiQuirks {
     /// Quirk: Detection of CPU models or DMI combinations where EPP write fails.
     pub fn has_no_epp_write_quirk(dmi: &DmiInfo, cpu_model: &str) -> bool {
         // Known quirk on specific AMD mobile architectures without CPPC v2 EPP
-        let is_amd = cpu_model.to_lowercase().contains("amd");
+        let is_amd = contains_ascii_case_insensitive(cpu_model, "amd");
         let is_known_epp_bug = dmi.board_name.contains("NO_EPP_SUPPORT");
         is_amd && is_known_epp_bug
     }
@@ -553,6 +575,16 @@ impl ChassisProfile {
     }
 }
 
+/// Exact 4-field DMI tuple for the MECHREVO `YAOSHI Series-X6AR55xY` alias.
+const MECHREVO_EXACT_TUPLE: DmiTuple = DmiTuple {
+    sys_vendor: Some("MECHREVO"),
+    board_vendor: None,
+    product_name: None,
+    product_sku: Some("0001"),
+    board_name: Some("YAOSHI Series-X6AR55xY"),
+    board_version: Some("Standard"),
+};
+
 /// Known MECHREVO Intel `X6AR5*` DMI `board_name` values (excluding the exact 4-field
 /// `YAOSHI Series-X6AR55xY` tuple which is gated strictly on all 4 DMI fields).
 const MECHREVO_INTEL_BOARD_NAMES: &[&str] = &[
@@ -603,14 +635,8 @@ pub fn disambiguate_chassis_profile(
     project_id: Option<u32>,
 ) -> ChassisProfile {
     let board = dmi.board_name.trim();
-    let board_upper = board.to_ascii_uppercase();
-    let is_intel_board = board.eq_ignore_ascii_case("YAOSHI Series-X6AR55xY")
-        || board.eq_ignore_ascii_case("X6AR55xY")
-        || board_upper.starts_with("X6AR5")
-        || board_upper.contains("-X6AR5")
-        || MECHREVO_INTEL_BOARD_NAMES
-            .iter()
-            .any(|name| board.eq_ignore_ascii_case(name));
+    let is_intel_board = starts_with_ascii_case_insensitive(board, "X6AR5")
+        || contains_ascii_case_insensitive(board, "-X6AR5");
     if is_intel_board {
         return if cpu_vendor == CpuVendor::Amd {
             ChassisProfile::generic(cpu_vendor)
@@ -619,11 +645,8 @@ pub fn disambiguate_chassis_profile(
         };
     }
 
-    let is_amd_board = MECHREVO_AMD_BOARD_NAMES
-        .iter()
-        .any(|name| board.eq_ignore_ascii_case(name))
-        || board_upper.starts_with("X6FR5")
-        || board_upper.contains("-X6FR5");
+    let is_amd_board = starts_with_ascii_case_insensitive(board, "X6FR5")
+        || contains_ascii_case_insensitive(board, "-X6FR5");
     if is_amd_board {
         return if cpu_vendor == CpuVendor::Intel {
             ChassisProfile::generic(cpu_vendor)
@@ -667,11 +690,7 @@ pub fn disambiguate_chassis_profile(
 
 /// Check whether the laptop is a whitelisted supported device matching baseline `Utils.hpp`.
 pub fn is_device_supported(dmi: &DmiInfo) -> bool {
-    if dmi.product_sku == "0001"
-        && dmi.sys_vendor == "MECHREVO"
-        && dmi.board_name == "YAOSHI Series-X6AR55xY"
-        && dmi.board_version == "Standard"
-    {
+    if DmiQuirks::exact_dmi_match(dmi, &MECHREVO_EXACT_TUPLE) {
         return true;
     }
 
@@ -731,11 +750,7 @@ pub fn identify_device(
     hardware: Option<&dyn HardwareIo>,
 ) -> Option<UniwillDeviceID> {
     // 1. Exact Mechrevo four-field alias
-    if dmi.sys_vendor == "MECHREVO"
-        && dmi.board_name == "YAOSHI Series-X6AR55xY"
-        && dmi.board_version == "Standard"
-        && dmi.product_sku == "0001"
-    {
+    if DmiQuirks::exact_dmi_match(dmi, &MECHREVO_EXACT_TUPLE) {
         return Some(UniwillDeviceID::STELLARIS16I07);
     }
 
