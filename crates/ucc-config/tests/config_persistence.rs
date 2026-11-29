@@ -11,6 +11,29 @@ use ucc_config::{
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
+struct EnvVarGuard {
+    key: &'static str,
+    prev: Option<std::ffi::OsString>,
+}
+
+impl EnvVarGuard {
+    fn set<V: AsRef<std::ffi::OsStr>>(key: &'static str, val: V) -> Self {
+        let prev = std::env::var_os(key);
+        std::env::set_var(key, val);
+        Self { key, prev }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        if let Some(ref prev) = self.prev {
+            std::env::set_var(self.key, prev);
+        } else {
+            std::env::remove_var(self.key);
+        }
+    }
+}
+
 fn get_fixture_path(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures")
@@ -33,7 +56,7 @@ fn create_unique_temp_dir(prefix: &str) -> PathBuf {
 
 #[test]
 fn test_config_manager_load_and_atomic_save_roundtrip() {
-    let _lock = ENV_LOCK.lock().unwrap();
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let temp_dir = create_unique_temp_dir("roundtrip");
     let config_file = temp_dir.join("settings.json");
 
@@ -65,7 +88,7 @@ fn test_config_manager_load_and_atomic_save_roundtrip() {
 
 #[test]
 fn test_atomic_write_creates_bak_file_with_previous_state() {
-    let _lock = ENV_LOCK.lock().unwrap();
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let temp_dir = create_unique_temp_dir("backup");
     let config_file = temp_dir.join("settings.json");
     let bak_file = temp_dir.join("settings.json.bak");
@@ -103,29 +126,29 @@ fn test_atomic_write_creates_bak_file_with_previous_state() {
 
 #[test]
 fn test_preview_mode_blocks_saving_via_env() {
-    let _lock = ENV_LOCK.lock().unwrap();
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let temp_dir = create_unique_temp_dir("preview_block");
     let config_file = temp_dir.join("settings.json");
-
-    // Activate read-only preview mode via environment variable
-    std::env::set_var(ENV_READ_ONLY_PREVIEW, "1");
-    assert!(is_read_only_preview());
 
     let mgr = ConfigManager::with_custom_path(&config_file);
     let settings = create_default_settings();
 
-    let result = mgr.save(&settings);
-    assert!(
-        matches!(result, Err(ConfigError::ReadOnlyPreview)),
-        "Saving in preview mode must return ConfigError::ReadOnlyPreview"
-    );
-    assert!(
-        !config_file.exists(),
-        "No configuration file may be created in preview mode"
-    );
+    // Activate read-only preview mode via environment variable (RAII-guarded)
+    {
+        let _preview_guard = EnvVarGuard::set(ENV_READ_ONLY_PREVIEW, "1");
+        assert!(is_read_only_preview());
 
-    // Deactivate preview mode
-    std::env::remove_var(ENV_READ_ONLY_PREVIEW);
+        let result = mgr.save(&settings);
+        assert!(
+            matches!(result, Err(ConfigError::ReadOnlyPreview)),
+            "Saving in preview mode must return ConfigError::ReadOnlyPreview"
+        );
+        assert!(
+            !config_file.exists(),
+            "No configuration file may be created in preview mode"
+        );
+    }
+
     assert!(!is_read_only_preview());
 
     // Should succeed once preview is disabled
@@ -232,7 +255,7 @@ fn test_load_personal_import_settings_fixture() {
 
 #[test]
 fn test_permission_denied_on_readonly_directory() {
-    let _lock = ENV_LOCK.lock().unwrap();
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let temp_dir = create_unique_temp_dir("perms");
     let readonly_dir = temp_dir.join("readonly_sub");
     fs::create_dir_all(&readonly_dir).expect("create readonly sub");
@@ -264,11 +287,23 @@ fn test_permission_denied_on_readonly_directory() {
 fn m2_5_legacy_settings_path_autosave_roundtrip_and_aquaris() {
     use ucc_config::legacy::SettingsManager;
 
-    let _lock = ENV_LOCK.lock().unwrap();
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let temp_dir = create_unique_temp_dir("m2_5_legacy");
-    let xdg_dir = temp_dir.join("xdg");
-    let ucc_dir = xdg_dir.join("ucc");
-    fs::create_dir_all(&ucc_dir).expect("create xdg ucc dir");
+
+    #[cfg(windows)]
+    let (ucc_dir, _env_guard) = {
+        let appdata_dir = temp_dir.join("appdata");
+        let dir = appdata_dir.join("ucc-rusted");
+        fs::create_dir_all(&dir).expect("create appdata ucc-rusted dir");
+        (dir, EnvVarGuard::set("APPDATA", &appdata_dir))
+    };
+    #[cfg(not(windows))]
+    let (ucc_dir, _env_guard) = {
+        let xdg_dir = temp_dir.join("xdg");
+        let dir = xdg_dir.join("ucc");
+        fs::create_dir_all(&dir).expect("create xdg ucc dir");
+        (dir, EnvVarGuard::set("XDG_CONFIG_HOME", &xdg_dir))
+    };
 
     let legacy_settings_path = ucc_dir.join("settings");
     let mut initial = create_default_settings();
@@ -276,9 +311,6 @@ fn m2_5_legacy_settings_path_autosave_roundtrip_and_aquaris() {
     initial.charge_end_threshold = Some(80);
     fs::write(&legacy_settings_path, initial.to_json_pretty().unwrap())
         .expect("write extensionless settings");
-
-    let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
-    std::env::set_var("XDG_CONFIG_HOME", &xdg_dir);
     let mgr = ConfigManager::with_custom_path(&legacy_settings_path);
     let resolved = ucc_config::user_config_path();
     assert_eq!(resolved.as_deref(), Some(legacy_settings_path.as_path()));
@@ -305,11 +337,7 @@ fn m2_5_legacy_settings_path_autosave_roundtrip_and_aquaris() {
         .expect("serialize TccSettings");
     assert!(serialized.contains("\"stationary\""));
 
-    if let Some(prev) = prev_xdg {
-        std::env::set_var("XDG_CONFIG_HOME", prev);
-    } else {
-        std::env::remove_var("XDG_CONFIG_HOME");
-    }
+    drop(_env_guard);
     let _ = fs::remove_dir_all(&temp_dir);
 }
 
@@ -317,7 +345,7 @@ fn m2_5_legacy_settings_path_autosave_roundtrip_and_aquaris() {
 fn write_atomic_sequential_and_backup_rotation_cross_platform() {
     use ucc_config::{cleanup_temp_files, write_atomic};
 
-    let _lock = ENV_LOCK.lock().unwrap();
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = tempfile::tempdir().expect("create tempdir");
     let nested = root
         .path()
