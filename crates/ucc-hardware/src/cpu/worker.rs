@@ -282,7 +282,7 @@ impl CpuWorker {
 
         let mut gov_to_check: Option<Option<&str>> = None;
         let mut epp_to_check: Option<Option<&str>> = None;
-        let mut cached_driver: Option<Option<String>> = None;
+        let mut cached_driver: Option<String> = None;
         let mut acpi_fallback: Option<bool> = None;
 
         for (i, core) in self.cpu_ctrl.cores.iter().enumerate() {
@@ -330,15 +330,17 @@ impl CpuWorker {
             if let Some(epp) = resolved_epp {
                 if let Some(ref current_epp) = core.read_energy_performance_preference() {
                     if current_epp != epp {
-                        let driver = cached_driver
-                            .get_or_insert_with(|| core.read_scaling_driver())
-                            .as_deref();
+                        if cached_driver.is_none() {
+                            if let Some(driver) = core.read_scaling_driver() {
+                                cached_driver = Some(driver);
+                            }
+                        }
                         if !self.intel_pstate_performance_owns_epp(
                             core,
                             epp,
                             current_epp,
                             cur_gov.as_deref(),
-                            Some(driver),
+                            Some(cached_driver.as_deref()),
                         ) {
                             debug!(
                                 "CpuWorker: Core {} EPP '{}' != expected '{}'",
@@ -375,12 +377,23 @@ impl CpuWorker {
                 }
 
                 if let Some(req_max) = cpu.max_freq_khz {
-                    let acpi_fb = *acpi_fallback.get_or_insert_with(|| {
-                        let driver = cached_driver
-                            .get_or_insert_with(|| core.read_scaling_driver())
-                            .as_deref();
-                        driver == Some("acpi-cpufreq") && self.cpu_ctrl.has_boost()
-                    });
+                    let acpi_fb = match acpi_fallback {
+                        Some(fb) => fb,
+                        None => {
+                            if cached_driver.is_none() {
+                                if let Some(driver) = core.read_scaling_driver() {
+                                    cached_driver = Some(driver);
+                                }
+                            }
+                            if let Some(driver) = cached_driver.as_deref() {
+                                let fb = driver == "acpi-cpufreq" && self.cpu_ctrl.has_boost();
+                                acpi_fallback = Some(fb);
+                                fb
+                            } else {
+                                false
+                            }
+                        }
+                    };
                     let expected_max = self.cpu_ctrl.compute_effective_max_freq_cached(
                         &snapshot,
                         Some(req_max as i64),

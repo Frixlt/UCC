@@ -458,21 +458,11 @@ impl LightingTransport for SysfsLedTransport {
         if !is_rgb {
             return Ok(());
         }
-        let commit_brightness = match last_brightness {
-            Some(b) => Some(b),
-            None => {
-                let read_b = paths
-                    .first()
-                    .and_then(|first| self.read_u32(&first.brightness));
-                if let Some(b) = read_b {
-                    self.cache
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .last_kbd_brightness = Some(b);
-                }
-                read_b
-            }
-        };
+        let commit_brightness = last_brightness.or_else(|| {
+            paths
+                .first()
+                .and_then(|first| self.read_u32(&first.brightness))
+        });
         let commit_brightness_str = commit_brightness.map(|b| b.to_string());
         let mut payload = String::with_capacity(12);
         for (p, color) in paths.iter().zip(colors.iter()) {
@@ -641,19 +631,7 @@ impl LightingTransport for SysfsLedTransport {
         self.sysfs.write(&lb.multi_intensity, &payload)?;
         // Linux led-class-multicolor drivers (e.g. ite_8291_lb, tuxedo-keyboard) stage
         // multi_intensity in kernel memory and only flush to hardware on a brightness write.
-        let commit_brightness = match last_brightness {
-            Some(b) => Some(b),
-            None => {
-                let read_b = self.read_u32(&lb.brightness);
-                if let Some(b) = read_b {
-                    self.cache
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .last_lightbar_brightness = Some(b);
-                }
-                read_b
-            }
-        };
+        let commit_brightness = last_brightness.or_else(|| self.read_u32(&lb.brightness));
         if let Some(b) = commit_brightness {
             self.sysfs.write(&lb.brightness, &b.to_string())?;
         }
@@ -709,19 +687,7 @@ impl LightingTransport for SysfsLedTransport {
             }
         }
         self.sysfs.write(&lb.multi_intensity, &payload)?;
-        let commit_brightness = match last_brightness {
-            Some(b) => Some(b),
-            None => {
-                let read_b = self.read_u32(&lb.brightness);
-                if let Some(b) = read_b {
-                    self.cache
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .last_lightbar_brightness = Some(b);
-                }
-                read_b
-            }
-        };
+        let commit_brightness = last_brightness.or_else(|| self.read_u32(&lb.brightness));
         if let Some(b) = commit_brightness {
             self.sysfs.write(&lb.brightness, &b.to_string())?;
         }

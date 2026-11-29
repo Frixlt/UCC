@@ -412,6 +412,7 @@ impl BluezCoolerClient {
                                 (tokio::time::Instant::now() + RX_RESOLVE_GRACE_WINDOW)
                                     .min(deadline),
                             );
+                            poll_interval = GATT_POLL_INTERVAL;
                         }
                     }
                 }
@@ -424,7 +425,7 @@ impl BluezCoolerClient {
             };
             let remaining_sleep =
                 effective_deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining_sleep.is_zero() {
+            if remaining_sleep.is_zero() || poll_interval >= remaining_sleep {
                 break;
             }
             tokio::time::sleep(poll_interval.min(remaining_sleep)).await;
@@ -704,8 +705,9 @@ impl BluezCoolerClient {
         }
 
         if discovery_guard.is_active() {
-            let adapters = std::mem::take(&mut discovery_guard.adapters);
-            self.stop_discovery_on_adapters(&adapters).await;
+            self.stop_discovery_on_adapters(&discovery_guard.adapters)
+                .await;
+            discovery_guard.adapters.clear();
         }
         result
     }

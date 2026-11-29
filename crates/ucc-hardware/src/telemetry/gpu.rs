@@ -324,6 +324,7 @@ pub(crate) struct IntelIGpuResolvedPaths {
     pub hwmon_temp_path: Option<PathBuf>,
     pub hwmon_power_path: Option<PathBuf>,
     pub hwmon_energy_path: Option<PathBuf>,
+    pub(crate) hwmon_dir_existed: bool,
     pub bdf: Option<String>,
     pub vendor_ok: bool,
 }
@@ -429,8 +430,10 @@ pub(crate) fn resolve_and_read_intel_igpu(
     let mut hwmon_temp_path = None;
     let mut hwmon_power_path = None;
     let mut hwmon_energy_path = None;
+    let mut hwmon_dir_existed = false;
 
     if let Ok(mut hwmons) = sysfs.read_dir(&card_dir.join("device/hwmon")) {
+        hwmon_dir_existed = true;
         hwmons.sort();
         for h in hwmons {
             if temp_c.is_none() {
@@ -485,6 +488,7 @@ pub(crate) fn resolve_and_read_intel_igpu(
         hwmon_temp_path,
         hwmon_power_path,
         hwmon_energy_path,
+        hwmon_dir_existed,
         bdf,
         vendor_ok,
     };
@@ -554,10 +558,7 @@ pub(crate) fn read_intel_igpu_cached(
         }
         val
     } else {
-        if cached.hwmon_temp_path.is_none()
-            && cached.hwmon_energy_path.is_none()
-            && sysfs.exists(&cached.card_dir.join("device/hwmon"))
-        {
+        if !cached.hwmon_dir_existed && sysfs.exists(&cached.card_dir.join("device/hwmon")) {
             had_error = true;
         }
         None

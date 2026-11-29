@@ -153,7 +153,7 @@ pub struct TelemetryCollector {
     cpu_reader: CpuTelemetryReader,
     intel_igpu_rapl: Option<RaplEnergyCounter>,
     intel_igpu_rapl_cache: HashMap<PathBuf, (Option<String>, Option<PathBuf>)>,
-    intel_card_cache: Option<IntelIGpuResolvedPaths>,
+    intel_card_cache: Option<(IntelIGpuResolvedPaths, u32)>,
     intel_prev_hwmon_energy: Option<(PathBuf, u64, Instant)>,
     igpu_discovery_cache: Option<CachedIGpuDiscovery>,
     dgpu_discovery_cache: Option<CachedDgpuDiscovery>,
@@ -427,15 +427,19 @@ impl TelemetryCollector {
         let cached_result = self
             .intel_card_cache
             .as_ref()
-            .filter(|c| c.card_dir.as_path() == card_path)
-            .map(|cached| read_intel_igpu_cached(self.sysfs.as_ref(), cached, now));
+            .filter(|(c, refreshed_at_cycle)| {
+                c.card_dir.as_path() == card_path
+                    && self.cycle_counter.wrapping_sub(*refreshed_at_cycle)
+                        < DISCOVERY_REFRESH_CYCLES
+            })
+            .map(|(cached, _)| read_intel_igpu_cached(self.sysfs.as_ref(), cached, now));
 
         let mut snap = match cached_result {
             Some((s, false)) => s,
             _ => {
                 let (fresh_snap, energy_uj, resolved) =
                     resolve_and_read_intel_igpu(self.sysfs.as_ref(), card_path, now);
-                self.intel_card_cache = Some(resolved);
+                self.intel_card_cache = Some((resolved, self.cycle_counter));
                 initial_energy_uj = energy_uj;
                 used_fresh_resolve = true;
                 fresh_snap
@@ -446,7 +450,7 @@ impl TelemetryCollector {
             let vendor_ok = self
                 .intel_card_cache
                 .as_ref()
-                .map(|c| c.vendor_ok)
+                .map(|(c, _)| c.vendor_ok)
                 .unwrap_or(true);
             let cpulist_key = self
                 .sysfs
@@ -506,7 +510,7 @@ impl TelemetryCollector {
                 let cached_energy = self
                     .intel_card_cache
                     .as_ref()
-                    .map(|cached| read_intel_igpu_energy_cached(self.sysfs.as_ref(), cached));
+                    .map(|(cached, _)| read_intel_igpu_energy_cached(self.sysfs.as_ref(), cached));
                 match cached_energy {
                     Some(Ok(val)) => val,
                     Some(Err(())) => {

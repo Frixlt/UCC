@@ -855,11 +855,16 @@ impl UniwillHidTransport {
         if let Some(mask) = state.cached_ite7000_zones {
             return mask;
         }
-        let mask = self
-            .probe_ite7000_topology_once(dev)
-            .unwrap_or(Ite7000ZoneMask::ALL);
-        state.cached_ite7000_zones = Some(mask);
-        mask
+        match self.probe_ite7000_topology_once(dev) {
+            Ok(mask) => {
+                state.cached_ite7000_zones = Some(mask);
+                mask
+            }
+            Err(_) => {
+                // Do not cache fallback topology on I/O failure so a subsequent call can re-probe.
+                Ite7000ZoneMask::ALL
+            }
+        }
     }
 
     fn send_lid_logo_color_for(

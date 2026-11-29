@@ -479,7 +479,7 @@ impl WinRtGattBridge for MockWinRtGattBridge {
 pub struct WinRtCoolerTransport {
     bridge: Arc<dyn WinRtGattBridge>,
     active_session: Mutex<Option<WinRtGattHandles>>,
-    connect_lock: Mutex<()>,
+    lifecycle_lock: std::sync::RwLock<()>,
 }
 
 impl WinRtCoolerTransport {
@@ -487,7 +487,7 @@ impl WinRtCoolerTransport {
         Self {
             bridge,
             active_session: Mutex::new(None),
-            connect_lock: Mutex::new(()),
+            lifecycle_lock: std::sync::RwLock::new(()),
         }
     }
 
@@ -508,7 +508,10 @@ impl WinRtCoolerTransport {
         &self,
         bluetooth_address: u64,
     ) -> Result<WinRtGattHandles, WinRtBleError> {
-        let _connect_guard = self.connect_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _lifecycle_guard = self
+            .lifecycle_lock
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         let prev = self
             .active_session
             .lock()
@@ -561,6 +564,10 @@ impl WinRtCoolerTransport {
 
     /// Disconnects the currently active GATT session, if any.
     pub fn disconnect(&self) -> Result<(), WinRtBleError> {
+        let _lifecycle_guard = self
+            .lifecycle_lock
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         let handles = self
             .active_session
             .lock()
@@ -585,6 +592,10 @@ impl WinRtCoolerTransport {
     /// Rejects malformed frames and enforces hard invariant #4 (forbidding pump code `1` / `V12`).
     pub fn write_uart(&self, packet: [u8; 8]) -> Result<(), CoolerError> {
         validate_cooler_tx_packet(&packet)?;
+        let _lifecycle_guard = self
+            .lifecycle_lock
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let handles = (*self
             .active_session
             .lock()

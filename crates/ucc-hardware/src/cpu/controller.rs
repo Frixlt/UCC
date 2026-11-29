@@ -664,9 +664,10 @@ impl CpuController {
             }
 
             if !driver_probed {
-                driver_probed = true;
-                acpi_fallback = core.read_scaling_driver().as_deref() == Some("acpi-cpufreq")
-                    && self.has_boost();
+                if let Some(driver) = core.read_scaling_driver() {
+                    driver_probed = true;
+                    acpi_fallback = driver == "acpi-cpufreq" && self.has_boost();
+                }
             }
 
             let prev = core.read_scaling_max_freq();
