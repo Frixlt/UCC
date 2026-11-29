@@ -23,13 +23,13 @@
 - Пользователь `root`: разрешено владение именами `com.uniwill.uccd` и `de.uniwill.uccd`, отправка вызовов и приём сообщений.
 - Контекст `default`:
   - разрешены `method_call` к `com.uniwill.uccd` и `de.uniwill.uccd` по интерфейсам `com.uniwill.uccd`, `de.uniwill.uccd`, `org.freedesktop.DBus.Introspectable`, `org.freedesktop.DBus.Properties`, `org.freedesktop.DBus.Peer`;
-  - разрешён приём `signal` от `com.uniwill.uccd` (интерфейсы `com.uniwill.uccd`, `de.uniwill.uccd`) и от `de.uniwill.uccd` (интерфейс `de.uniwill.uccd`).
+  - разрешён приём `signal` от `com.uniwill.uccd` и от `de.uniwill.uccd` по обоим интерфейсам (`com.uniwill.uccd`, `de.uniwill.uccd`).
 
 ---
 
 ## 2. Модель авторизации Polkit и ограничения нагрузки
 
-Авторизация всех 123 методов выполняется на стороне демона через `org.freedesktop.PolicyKit1.Authority` (`crates/ucc-dbus/src/auth.rs`, политика `uccd/com.uniwill.uccd.policy`).
+Авторизация всех 129 методов выполняется на стороне демона через `org.freedesktop.PolicyKit1.Authority` (`crates/ucc-dbus/src/auth.rs`, политика `uccd/com.uniwill.uccd.policy`).
 
 ### Действия Polkit (`AuthAction`)
 
@@ -45,12 +45,12 @@
 2. **Обход для `root`**: если `uid == 0`, проверка немедленно возвращает `true`.
 3. **Субъект Polkit**: используется `system-bus-name` с параметром `{"name": sender}` (защита от race condition PID reuse / CVE-2013-4288).
 4. **Legacy fallback**: если `PolicyKit1` возвращает ошибку отсутствующего действия (`Action` / `does not exist` / `NotFound`), выполняется повторная проверка с `de.uniwill.uccd.*`.
-5. **Динамическая эскалация для профилей (`Control | ManageHardware*`)**: методы `ApplyProfile`, `AddCustomProfile`, `SaveCustomProfile`, `UpdateCustomProfile` анализируют входной JSON (`profile_requires_manage_hardware`). Если в профиле задан непустой массив `odmPowerLimits` (или `odmPowerLimits.tdpValues`) либо установлено `fan.useControl == false`, требуется `com.uniwill.uccd.manage-hardware` вместо `com.uniwill.uccd.control`.
+5. **Динамическая эскалация для профилей (`Control | ManageHardware*`)**: методы `ApplyProfile`, `AddCustomProfile`, `SaveCustomProfile`, `UpdateCustomProfile` анализируют входной JSON (`profile_requires_manage_hardware`). Требуется `com.uniwill.uccd.manage-hardware` вместо `com.uniwill.uccd.control`, если JSON невалиден/превышает 256 KiB либо задаёт: непустой `odmPowerLimits` (`tdpValues`), `fan.useControl == false`, активные поля зарядки (`chargingProfile`, `chargingPriority`, `chargeStartThreshold`, `chargeEndThreshold`, `chargeType` или `charging.*`), ненулевой NVIDIA cTGP offset, ручное напряжение помпы (`fan.manualPumpVoltage >= 0`), `nvidiaDynamicBoostW` или `cpu.maxTempC`.
 6. **Лимит размера JSON**: все мутирующие методы, принимающие JSON-строки (отмечены `[256KB]` в таблицах), отклоняют полезную нагрузку размером более `MAX_DBUS_JSON_PAYLOAD_BYTES = 262144` байт (256 KiB).
 7. **Ограничения конкурентности Polkit**:
    - Глобальный семафор чтения: `MAX_CONCURRENT_READ_POLKIT = 32` (ожидание пермита до 2 с).
    - Глобальный семафор интерактивных проверок (`Control`/`ManageHardware`): `4` слота (ожидание пермита до 5 с).
-   - Лимиты на одного `sender`: `MAX_PER_SENDER_READ_AUTH = 8` активных чтений, `MAX_PER_SENDER_READ_QUEUED = 64` в очереди (таймаут ожидания 100 мс), `MAX_PER_SENDER_INTERACTIVE_AUTH = 2` одновременных интерактивных запроса.
+   - Лимиты на одного `sender` и на UID: `MAX_PER_SENDER_READ_AUTH = 8` активных чтений / `MAX_PER_SENDER_READ_QUEUED = 64` в очереди (таймаут 100 мс), `MAX_PER_UID_READ_AUTH = 16` / `MAX_PER_UID_READ_QUEUED = 128`, `MAX_PER_SENDER_INTERACTIVE_AUTH = 2` одновременных интерактивных запроса, `MAX_TRACKED_AUTH_SENDERS = 1024` (кэш UID: `15 с`, таймаут `4 с`).
 
 ### Изоляция очередей выполнения (`OffloadLane`)
 
@@ -73,13 +73,13 @@
 
 ---
 
-## 3. Методы D-Bus (всего 123)
+## 3. Методы D-Bus (всего 129)
 
 Обозначения в столбце **Polkit**:
 - `Read` = `com.uniwill.uccd.read`
 - `Control` = `com.uniwill.uccd.control`
 - `ManageHardware` = `com.uniwill.uccd.manage-hardware`
-- `Control | ManageHardware*` = `Control`, но эскалируется до `ManageHardware` при заданных `odmPowerLimits` или `fan.useControl == false`.
+- `Control | ManageHardware*` = `Control`, но эскалируется до `ManageHardware` при наличии `odmPowerLimits`, `fan.useControl == false`, полей зарядки, ненулевого cTGP offset, `fan.manualPumpVoltage >= 0`, `nvidiaDynamicBoostW` или `cpu.maxTempC`.
 
 ### 3.1. Система, информация об устройстве и диагностика (10 методов)
 

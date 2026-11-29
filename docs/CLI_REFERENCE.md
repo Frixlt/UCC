@@ -32,8 +32,9 @@ ucc-cli [GLOBAL_FLAGS] <COMMAND> [ARGS...]
 |---|---|
 | `UCCD_DBUS_SERVICE` | Переопределяет D-Bus имя сервиса (по умолчанию `com.uniwill.uccd`). Установка переменной автоматически переключает подключение на `session` bus. |
 | `UCCD_DBUS_SESSION` | При наличии (любое значение) переключает подключение на `session` bus вместо `system` bus. |
+| `UCC_READ_ONLY_PREVIEW` | При активации (`1`/`true`) блокирует все записывающие подкоманды до обращения к D-Bus с кодом выхода `1`. |
 
-- **Таймаут D-Bus RPC**: каждый вызов обёрнут в `DEFAULT_RPC_TIMEOUT = 1500 мс` (`with_rpc_timeout`). При превышении лимита возвращается ошибка `RPC call deadline exceeded`.
+- **Таймауты D-Bus RPC**: операции чтения ограничены `DEFAULT_RPC_TIMEOUT = 1500 мс` (`with_rpc_timeout`), операции записи — `WRITE_RPC_TIMEOUT = 35 с` (`with_write_rpc_timeout`, с запасом на интерактивную авторизацию Polkit). При превышении лимита возвращается ошибка `RPC call deadline exceeded`.
 - Команды `completions`, `man` и `version` выполняются локально и не требуют запущенного `uccd`.
 
 ---
@@ -210,7 +211,7 @@ ucc-cli gpu --json
 | Подкоманда | Аргументы | D-Bus метод | Описание |
 |---|---|---|---|
 | `status` | — | `GetPowerPolicyJSON` | Вывод JSON политики питания (при `--json` — с форматированием). |
-| `mode` | `<MODE>` | `SetManualPowerMode` | Установка ручного режима (`auto`, `ac`, `type_c`, `bat`). |
+| `mode` | `<MODE>` | `SetManualPowerMode` | Установка ручного режима (`auto`, `ac`, `type_c` / алиас `type-c`, `bat`). |
 
 ```bash
 ucc-cli power status --json
@@ -334,7 +335,22 @@ ucc-cli devices status --json
 ucc-cli devices scan
 ```
 
-### 2.18. `completions`, `man`, `version`
+### 2.18. `hotkeys` (алиас: `hotkey`)
+
+Переназначение 7 аппаратных WMI-клавиш (`mode_button`, `fn_f2`, `fn_f4`, `fn_f6`, `fn_f7`, `camera`, `fan_boost`).
+
+| Подкоманда | Алиасы | Аргументы | D-Bus метод | Описание |
+|---|---|---|---|---|
+| `list` | `ls`, `get`, `show` | — | `GetHotkeyActionsJSON` | Вывод текущих привязок всех 7 аппаратных клавиш (при `--json` — JSON-объект ключ → действие). |
+| `set` | — | `<KEY> <ACTION>` | `SetHotkeyAction` | Назначение действия: `default`, `firmware` (только для `mode_button`), `disabled`, `lock_screen`, `cycle_profiles`, `toggle_custom_max`, `toggle_webcam`, `toggle_win_lock`, `emit_key_f13`..`emit_key_f20`. |
+
+```bash
+ucc-cli hotkeys list --json
+ucc-cli hotkey set mode_button cycle_profiles
+ucc-cli hotkeys set fn_f4 emit_key_f13
+```
+
+### 2.19. `completions`, `man`, `version`
 
 | Подкоманда | Аргументы | Описание |
 |---|---|---|
@@ -425,7 +441,7 @@ ucc-desktop-tray [--preview] [-h|--help] [-V|--version]
 | `-V`, `--version` | Вывод версии и выход. |
 
 - **Singleton на сессионной шине**: `com.uniwill.UccDesktopTray` (в preview — `com.uniwill.UccDesktopTrayPreview`).
-- **Переменные окружения**: `UCC_PREVIEW` (`1`/`true`), `UCCD_DBUS_SERVICE`, `UCCD_DBUS_SESSION`, `XDG_ACTIVATION_TOKEN`.
+- **Переменные окружения**: `UCC_PREVIEW` (`1`/`true`), `UCCD_DBUS_SERVICE`, `UCCD_DBUS_SESSION`, `UCC_DBUS_TIMEOUT_MS`, `UCC_DBUS_WRITE_TIMEOUT_MS`, `XDG_ACTIVATION_TOKEN`.
 - **Защита**: отказывается запускаться от `root` (`exit 1`). При недоступности сессионной шины завершается с кодом `2`.
 
 ### 3.6. `ucc-session-agent` (`crates/ucc-session-agent/src/main.rs`)
@@ -436,7 +452,7 @@ ucc-desktop-tray [--preview] [-h|--help] [-V|--version]
 ucc-session-agent [-h|--help] [-V|--version]
 ```
 
-- **Блокировка единственного экземпляра**: `flock` на `$XDG_RUNTIME_DIR/ucc-session-agent.lock` (fallback `/tmp/ucc-session-agent.lock`).
+- **Блокировка единственного экземпляра**: `flock` на `$XDG_RUNTIME_DIR/ucc-session-agent.lock` (fallback `/tmp/ucc-session-agent-<euid>/ucc-session-agent.lock` в приватном каталоге с `O_NOFOLLOW | O_NONBLOCK` и правами `0600`).
 - **Переменные окружения**: `UCCD_DBUS_SERVICE`, `UCCD_DBUS_SESSION`, `UCC_LID_BUS_SESSION` (переключает подписку `login1`/`UPower` на сессионную шину для тестов).
 - **Коды возврата**: `0` — нормальное завершение (или уже запущен экземпляр / режим read-only preview), `2` — ошибка подключения к D-Bus `uccd`.
 
@@ -457,11 +473,11 @@ ucc-cli completions zsh | sudo tee /usr/share/zsh/site-functions/_ucc-cli >/dev/
 ucc-cli completions fish | sudo tee /usr/share/fish/vendor_completions.d/ucc-cli.fish >/dev/null
 ```
 
-Также поддерживаются цели `powershell` и `elvish` (`ucc-cli completions <shell>`). В репозитории присутствует статический скрипт `ucc-cli/ucc-cli.bash`.
+Также поддерживаются цели `powershell` и `elvish` (`ucc-cli completions <shell>`). Все скрипты автодополнения генерируются динамически бинарником `ucc-cli`.
 
 ### Man-страница (`ucc-cli.1`)
 
-Статическая man-страница расположена в `ucc-cli/ucc-cli.1` и устанавливается пакетами в `/usr/share/man/man1/ucc-cli.1`. Актуальную страницу также можно сгенерировать напрямую из определений `clap`:
+Актуальная man-страница генерируется напрямую из определений `clap` (и устанавливается пакетами в `/usr/share/man/man1/ucc-cli.1`):
 
 ```bash
 ucc-cli man > ucc-cli.1

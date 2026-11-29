@@ -17,8 +17,8 @@ This document covers building the `ucc-rusted` Rust workspace, the standalone `Q
 | CMake / Ninja | `cmake >= 3.20`, `ninja` | Configuring and building the Qt6 client |
 | Build Tools | `git`, `pkg-config` (`pkgconf`) | Resolving short git commit hash and system libraries |
 | Qt6 | `Qt6::Core`, `Qt6::DBus`, `Qt6::Gui`, `Qt6::Widgets`, `Qt6::Charts` | `ucc-gui` interface and telemetry charts |
-| System Libraries | `libxcb`, `systemd-libs`, `dbus`, `polkit`, `hicolor-icon-theme`, `nlohmann-json` | Optional X11 backdrop blur (`UCC_XCB`), D-Bus, Polkit, systemd integration |
-| Optional (Runtime) | `tuxedo-drivers`, `bluez`, `kscreen`, `qt6-wayland` | `/dev/tuxedo_io` interface, BLE water cooler, KDE refresh-rate offers, native Wayland |
+| System Libraries | `libxcb`, `systemd-libs`, `dbus`, `polkit`, `hicolor-icon-theme` | Optional X11 backdrop blur (`UCC_XCB`), D-Bus, Polkit, systemd integration |
+| Optional (Runtime) | `uwcc-dkms`, `tuxedo-drivers`, `bluez`, `kscreen`, `qt6-wayland` | Native Rust-for-Linux `/dev/uwcc` driver, legacy `/dev/tuxedo_io` interface, BLE water cooler, KDE refresh-rate offers, native Wayland |
 
 ### GUI Dependency Boundary (`M12.7` / `ADR-01`)
 

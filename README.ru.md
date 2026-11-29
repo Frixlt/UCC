@@ -2,15 +2,20 @@
 
 [English](README.md) | [Русский](README.ru.md)
 
-[![CI Build](https://img.shields.io/github/actions/workflow/status/Frixlt/UCC/build.yml?label=CI%20Build)](https://github.com/Frixlt/UCC/actions/workflows/build.yml)
-[![Nix Check](https://img.shields.io/github/actions/workflow/status/Frixlt/UCC/nix.yml?label=Nix%20Check)](https://github.com/Frixlt/UCC/actions/workflows/nix.yml)
-[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](COPYING)
+[![Версия: 1.0.0-rc1](https://img.shields.io/badge/version-1.0.0--rc1-brightgreen.svg)](CHANGELOG.md)
+[![CI Build](https://img.shields.io/github/actions/workflow/status/Frixlt/UCC/build.yml?branch=rust/migration&label=CI%20Build)](https://github.com/Frixlt/UCC/actions/workflows/build.yml)
+[![Windows L1/L2](https://img.shields.io/github/actions/workflow/status/Frixlt/UCC/windows-check.yml?branch=rust/migration&label=Windows%20L1%2FL2)](https://github.com/Frixlt/UCC/actions/workflows/windows-check.yml)
+[![Nix Check](https://img.shields.io/github/actions/workflow/status/Frixlt/UCC/nix.yml?branch=rust/migration&label=Nix%20Check)](https://github.com/Frixlt/UCC/actions/workflows/nix.yml)
+[![Лицензия: GPL-3.0-or-later | Kernel GPL-2.0-only](https://img.shields.io/badge/license-GPL--3.0--or--later%20%7C%20Kernel%20GPL--2.0--only-blue.svg)](COPYING)
+[![Драйвер ядра: uwcc-rs](https://img.shields.io/badge/kernel-uwcc--rs%20(Rust--for--Linux)-E95420.svg)](docs/UWCC_DRIVER.md)
 [![Rust MSRV 1.89+](https://img.shields.io/badge/Rust-1.89%2B-orange.svg)](Cargo.toml)
 [![GUI: C++20 / Qt6](https://img.shields.io/badge/GUI-C%2B%2B20%20%2F%20Qt6-41CD52.svg)](CMakeLists.txt)
-[![Platform: Linux x86_64](https://img.shields.io/badge/platform-Linux%20x86__64-lightgrey.svg)](PKGBUILD)
-[![D-Bus API: 123 methods | 7 signals](https://img.shields.io/badge/D--Bus%20API-123%20methods%20%7C%207%20signals-blueviolet.svg)](docs/DBUS_API.md)
+[![Платформа: Linux x86_64 | Windows L1/L2](https://img.shields.io/badge/platform-Linux%20x86__64%20%7C%20Windows%20L1%2FL2-lightgrey.svg)](docs/rust/WINDOWS_PORT.md)
+[![D-Bus API: 129 methods | 7 signals](https://img.shields.io/badge/D--Bus%20API-129%20methods%20%7C%207%20signals-blueviolet.svg)](docs/DBUS_API.md)
+[![Тесты: 1 081 Rust | 25 CTest](https://img.shields.io/badge/tests-1%20081%20Rust%20%7C%2025%20CTest-success.svg)](docs/TESTING.md)
+[![SPDX: 389/389](https://img.shields.io/badge/SPDX-389%2F389-informational.svg)](COPYING)
 
-**ucc-rusted** — набор системного управления для ноутбуков Uniwill, Clevo, Mechrevo и TUXEDO под Linux (`x86_64`), перенесённый с C++ на Rust из Uniwill Control Center (`UCC`). Фоновый демон, аппаратные бэкенды (ioctl, sysfs, procfs, BlueZ, NVML), контроллер подсветки, CLI, системный трей, сессионный агент и утилиты сна/восстановления реализованы на Rust (MSRV `1.89`, edition `2021`). Окно настроек (`ucc-gui`) является автономным D-Bus-клиентом на `C++20 / Qt6` без зависимостей `KF6` и `QML` согласно `ADR-01`.
+**ucc-rusted `1.0.0`** — набор системного управления для ноутбуков Uniwill, Clevo, Mechrevo и TUXEDO (Linux-first `x86_64`, плюс порт Windows уровня L1/L2 в CI), перенесённый с C++ на Rust из Uniwill Control Center (`UCC`). Workspace из 10 крейтов Rust (`MSRV 1.89`, edition `2021`) включает системный демон, аппаратные бэкенды (`/dev/uwcc`, `tuxedo-drivers`, sysfs, BlueZ, NVML), прямой USB HID-движок подсветки, CLI, SNI-трей, сессионный агент и утилиты сна/восстановления, а также встроенный драйвер ядра Rust-for-Linux (`kernel/uwcc-rs`, `GPL-2.0-only`). Окно настроек (`ucc-gui`) является автономным D-Bus-клиентом на `C++20 / Qt6` без зависимостей `KF6` и `QML` согласно `ADR-01`.
 
 ---
 
@@ -39,8 +44,8 @@
 | --- | --- | --- |
 | `ucc-core` | Библиотека | Доменные типы, профили, кривые вентиляторов, структуры телеметрии, типы ошибок |
 | `ucc-config` | Библиотека | Хранение `/etc/ucc/settings` (с резервным чтением `/etc/ucc/settings.json`) и `~/.config/ucc/settings.json`, атомарная запись с восстановлением из `.bak`, автономный импортёр |
-| `ucc-hardware` | Библиотека | Определение DMI/платформы, ioctl `tuxedo-drivers`, управление CPU/PCI/USB/ASPM/зарядкой через sysfs/procfs, NVML (`libloading`), BlueZ GATT |
-| `ucc-lighting` | Библиотека | Поклавишная RGB-подсветка клавиатуры, физическая калибровка LED Mechrevo, контроллер Lightbar и 5 анимаций уведомлений |
+| `ucc-hardware` | Библиотека | Определение DMI/платформы, ioctl `/dev/uwcc` (`uwcc-rs`) и `tuxedo-drivers`, `O_NOFOLLOW` sysfs/procfs (CPU/PCI/USB/ASPM/зарядка), NVML (`libloading`, защита `D3cold`), BlueZ GATT, абстракции Windows WMI/WinRT |
+| `ucc-lighting` | Библиотека | Поклавишная RGB-подсветка клавиатуры, физическая калибровка LED Mechrevo, контроллер Lightbar и 5 анимаций уведомлений, прямые транспорты USB `hidraw` и Windows HID (`048D:600B`, `CE00`, `7001`, `7000`) |
 | `ucc-dbus` | Библиотека | Интерфейс `zbus` 5.5 (`com.uniwill.uccd` + `de.uniwill.uccd`), клиентские прокси, авторизация Polkit |
 | `uccd` | Бинарники | `uccd`, `ucc-hardware`, `ucc-sleep`, `ucc-import-check` |
 | `ucc-cli` | Биб. + Бин. | `ucc-cli`, генерация автодополнений shell и man-страницы |
@@ -69,11 +74,23 @@
 | About | Версия и коммит сборки, версия Qt, ссылки на исходники, авторы, лицензии, журналы |
 | Driver Warning | Красный баннер на `Overview` при сбое проверки `uwcc_rs` / `tuxedo-drivers` |
 
-Генерация локальной галереи на изолированной шине D-Bus:
+### Скриншоты интерфейса (`screenshots/current/`)
 
-```bash
-cargo run -p xtask -- capture-gallery --build build --output artifacts/gallery
-```
+Сгенерированы из изолированной read-only preview-фикстуры (`1440×1000`):
+
+| Экран | Тёмная тема | Светлая тема |
+| --- | --- | --- |
+| Overview | ![Overview — Dark](screenshots/current/dark/overview.png) | ![Overview — Light](screenshots/current/light/overview.png) |
+| Profiles | ![Profiles — Dark](screenshots/current/dark/profiles.png) | ![Profiles — Light](screenshots/current/light/profiles.png) |
+| Cooler Settings | ![Cooler Settings — Dark](screenshots/current/dark/cooler-settings.png) | ![Cooler Settings — Light](screenshots/current/light/cooler-settings.png) |
+| Watercool Settings | ![Watercool Settings — Dark](screenshots/current/dark/watercool-settings.png) | ![Watercool Settings — Light](screenshots/current/light/watercool-settings.png) |
+| Monitor | ![Monitor — Dark](screenshots/current/dark/monitor.png) | ![Monitor — Light](screenshots/current/light/monitor.png) |
+| Lighting (Клавиатура / Lightbar / Логотип) | ![Lighting — Dark](screenshots/current/dark/lighting.png) | ![Lighting — Light](screenshots/current/light/lighting.png) |
+| Power & Devices | ![Power & Devices — Dark](screenshots/current/dark/power-devices.png) | ![Power & Devices — Light](screenshots/current/light/power-devices.png) |
+| Battery & Processes | ![Battery & Processes — Dark](screenshots/current/dark/battery-processes.png) | ![Battery & Processes — Light](screenshots/current/light/battery-processes.png) |
+| Experimental (Display MUX и горячие клавиши) | ![Experimental — Dark](screenshots/current/dark/experimental.png) | ![Experimental — Light](screenshots/current/light/experimental.png) |
+| About | ![About — Dark](screenshots/current/dark/about.png) | ![About — Light](screenshots/current/light/about.png) |
+| Driver Warning | ![Driver Warning — Dark](screenshots/current/dark/driver-warning.png) | ![Driver Warning — Light](screenshots/current/light/driver-warning.png) |
 
 ---
 
@@ -209,7 +226,7 @@ ucc-session-agent               # Запуск сессионного агент
 
 ## Проверка и тестирование
 
-Репозиторий включает **661 тест Rust** в **92 интеграционных наборах** (10 крейтов), а также **49–53 CTest-набора** (19 C++ unit-тестов, 14 Python-наборов, 3 теста сессионного агента, до 4 тестов GNOME Shell при наличии `gjs`/`node`, 11 GUI-тестов, 1 клиентский interop-тест и 1 автоматическая проверка `ldd` для `ucc-gui` (`scripts/check_gui_ldd.sh` / CTest `test_gui_ldd_invariants` — отсутствие `KF6`, `QML`/`Qt6Qml`/`Qt6Quick`, `Qt6Bluetooth` и `libucc-dbus.so` по `M12.7` / `ADR-01`)).
+Репозиторий включает **1 069 тестов Rust workspace** (`91` unit + `978` интеграционных в 119 целях по 10 крейтам, плюс **12** host-тестов `no_std` в `kernel/uwcc-rs/src/` = **1 081 тест Rust**), а также **25 целей CTest** (3 C++ unit-теста, 3 контрактных Python-теста, 4 теста GNOME Shell, 12 Qt6 GUI-тестов включая 5 шардов `test_gui_audit_*`, `libucc_dbus_async`, `test_rust_uccd_interop` и `test_gui_ldd_invariants` — отсутствие `KF6`, `QML`/`Qt6Qml`/`Qt6Quick`, `Qt6Bluetooth` и `libucc-dbus.so` по `M12.7` / `ADR-01`). В CI также выполняются `cargo-audit`, `cargo-deny`, строгий контроль SPDX (`389/389`), воспроизводимый `make dist` + CycloneDX SBOM и проверки Windows L1/L2 (`windows-check.yml`).
 
 ```bash
 export CARGO_TARGET_DIR=/tmp/ucc-cargo-target
@@ -253,12 +270,16 @@ dbus-run-session -- cargo test --workspace --locked --offline --no-fail-fast
 | --- | --- |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Архитектура системы, границы крейтов, модель сериализации команд, `ADR-01` / `ADR-03` |
 | [`docs/HARDWARE_MATRIX.md`](docs/HARDWARE_MATRIX.md) | Поддерживаемые шасси Uniwill/Clevo/Mechrevo/TUXEDO, проверки возможностей, калибровка LED |
-| [`docs/DBUS_API.md`](docs/DBUS_API.md) | Полный справочник `com.uniwill.uccd` / `de.uniwill.uccd` (123 метода, 7 сигналов, действия Polkit) |
+| [`docs/UWCC_DRIVER.md`](docs/UWCC_DRIVER.md) | Встроенный драйвер ядра `uwcc-rs` Rust-for-Linux (`/dev/uwcc`, `GPL-2.0-only`, `SMRW`, `PWUP`, `RamFan 1.5`, `hwmon`, DKMS) |
+| [`docs/rust/WINDOWS_PORT.md`](docs/rust/WINDOWS_PORT.md) | Архитектура порта Windows L1/L2 (`ADR-06`): Named Pipe IPC, `WindowsWmiEcBackend`, WinRT BLE, Windows HID, CI |
+| [`docs/DBUS_API.md`](docs/DBUS_API.md) | Полный справочник `com.uniwill.uccd` / `de.uniwill.uccd` (129 методов, 7 сигналов, действия Polkit) |
 | [`docs/CLI_REFERENCE.md`](docs/CLI_REFERENCE.md) | Подкоманды `ucc-cli`, флаги, схемы JSON-вывода, коды возврата |
 | [`docs/BUILDING.md`](docs/BUILDING.md) | Зависимости сборки, параметры CMake/Cargo, упаковка (Arch/DEB/RPM/Nix), режим предпросмотра |
-| [`docs/TESTING.md`](docs/TESTING.md) | Тесты workspace (661 Rust / 49–53 CTest), `ldd`-инварианты `ucc-gui`, D-Bus interop, фикстуры аудита GUI |
+| [`docs/TESTING.md`](docs/TESTING.md) | Тесты workspace (1 069+12 Rust / 25 CTest), `ldd`-инварианты `ucc-gui`, D-Bus interop, фикстуры аудита GUI |
 | [`docs/MIGRATION_AND_RECOVERY.md`](docs/MIGRATION_AND_RECOVERY.md) | Автономная миграция настроек, резервное копирование, откат, восстановление драйвера ядра |
-| [`docs/COMPARISON.md`](docs/COMPARISON.md) | Функциональное и архитектурное сравнение с upstream UCC Revorked (`eb98bfa`) |
+| [`docs/COMPARISON.md`](docs/COMPARISON.md) | Функциональное и архитектурное сравнение с `0.3.0`, upstream UCC Revorked (`eb98bfa`) и 6 утилитами |
+| [`docs/releases/1.0.0-rc1.ru.md`](docs/releases/1.0.0-rc1.ru.md) | Заметки о пре-релизе `v1.0.0-rc1` и сравнение `main (0.3.0)` vs `1.0.0-rc1` ([EN](docs/releases/1.0.0-rc1.md)) |
+| [`CHANGELOG.md`](CHANGELOG.md) | История релизов (`1.0.0-rc1`, `0.3.0`, upstream `0.2.0`) |
 | [`docs/AI_AGENT_GUIDE.md`](docs/AI_AGENT_GUIDE.md) | Навигация по кодовой базе, тестовые стенды и ограничения для автоматизированных агентов |
 | [`AGENTS.md`](AGENTS.md) | Правила коммитов, обязательные проверки Cargo, требования к фикстурам и привилегиям |
 
@@ -274,4 +295,4 @@ dbus-run-session -- cargo test --workspace --locked --offline --no-fail-fast
 
 Подробная история происхождения и список сторонних компонентов приведены в [`PROJECT_ORIGINS.md`](PROJECT_ORIGINS.md) и [`THIRD_PARTY.md`](THIRD_PARTY.md).
 
-Лицензия: **GPL-3.0-or-later**. Полный текст — [`COPYING`](COPYING).
+Автор / мейнтейнер: **frixit** `<05mba0622@gmail.com>`. Пользовательский стек и GUI распространяются под **GPL-3.0-or-later** ([`COPYING`](COPYING)); встроенный модуль ядра (`kernel/uwcc-rs/`) — под **GPL-2.0-only** (`WITH Linux-syscall-note` для UAPI-заголовков).

@@ -101,6 +101,20 @@
 
 ---
 
+## Сравнение `ucc-rusted 1.0.0-rc1` и `Frixit Control Center 0.3.0`
+
+Переход от `0.3.0` (гибридный форк C++/Qt6 + Python) к `1.0.0-rc1` (`ucc-rusted`) полностью переводит фоновый стек, автоматизацию и драйверный слой на Rust при сохранении совместимости D-Bus и пользовательских профилей:
+
+| Критерий | `Frixit Control Center 0.3.0` | `ucc-rusted 1.0.0-rc1` |
+| --- | --- | --- |
+| **Стек runtime** | C++20 / Qt6 (`uccd`, `ucc-cli`, `ucc-tray`, `ucc-session-agent`) + Python-скрипты в `contrib/` | 10-крейтовый Rust workspace (`MSRV 1.89`, edition `2021`): 8 Rust-бинарников + `xtask`; устаревшие Python-скрипты в `contrib/` удалены |
+| **GUI и системный трей** | Qt6 GUI + опциональный KDE Plasma-апплет (`ucc-tray`, KF6/QML) + дополнительный Qt-трей | Автономный C++20 `Qt6::Widgets` + `Qt6::Charts` GUI (0 зависимостей `KF6`/`QML`/`Qt6Bluetooth`/`libucc-dbus.so`, проверяется `test_gui_ldd_invariants`); Rust SNI-трей `ucc-desktop-tray` (`ksni`) |
+| **Драйвер ядра и подсветка** | Только `tuxedo-drivers-dkms` (`/dev/tuxedo_io`) + патч для Linux 7.3 / `ite_8291_lb` | Встроенный clean-room драйвер `uwcc-rs` (Rust-for-Linux 7.3+, `/dev/uwcc`, `GPL-2.0-only`, `SMRW`, `PWUP`, `RamFan 1.5`, `hwmon` без пробуждения D3cold, `KEY_F14`) + прямой `hidraw` для `048D:600B`/`CE00`/`7001`/`7000`; сохранена совместимость с `tuxedo-drivers` |
+| **Конфигурация, IPC и безопасность** | Файловая запись настроек, 121 D-Bus метод + Polkit `unix-process` | Атомарная запись `openat`/`renameat` с защитой от TOCTOU и симлинков, 129 D-Bus методов + 7 сигналов, Polkit `system-bus-name` с rate-limiting, `OffloadLanes`, `pidfd`, `cargo-audit`/`cargo-deny`, строгий SPDX (`389/389`) |
+| **Порт Windows** | Отсутствовал (только Linux) | Уровень L1/L2 (`docs/rust/WINDOWS_PORT.md`): контрактные тесты Named Pipe / WMI / WinRT BLE / Windows HID / SCM, `x86_64-pc-windows-gnu` cross-check и нативные `x86_64-pc-windows-msvc` clippy/тесты для `ucc-core`, `ucc-config`, `ucc-dbus` |
+| **Тестовое покрытие** | 38 CTest-целей | 1 069 Rust-тестов (119 интеграционных целей) + 12 `no_std`-тестов `uwcc-rs` + 25 CTest-целей (5 шардов GUI-аудита, `libucc_dbus_async`, `test_gui_rust_e2e`, `test_rust_uccd_interop`, `test_gui_ldd_invariants`) |
+| **Сборка и дистрибуция** | Arch `PKGBUILD` (`frixit-control-center`) | Arch `PKGBUILD` (`ucc-rusted` + `uwcc-dkms`), `debian/`, `ucc.spec`, `flake.nix`, воспроизводимый `make dist` с vendored-зависимостями, CycloneDX `SBOM.json` и `RELEASE_MANIFEST.json` |
+
 ## Текущие ограничения `ucc-rusted`
 
 Для объективной оценки границ применимости:

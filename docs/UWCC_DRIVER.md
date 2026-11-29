@@ -14,7 +14,7 @@
    - Модули `ring_buffer.rs` и `validation.rs` не зависят от `std` (`no_std`) и тестируются на хосте отдельно от дерева ядра.
 2. **Минимальный C FFI-шим (`kernel/uwcc-rs/src/acpi_shim.c`, `acpi_shim.h`)**:
    - регистрирует символьное устройство `/dev/uwcc` (`struct miscdevice`) с полным набором `struct file_operations` (`.open`, `.unlocked_ioctl`, `.compat_ioctl`, `.read`, `.poll`), делегируя валидацию, диспетчеризацию и работу с очередью событий в Rust;
-   - оборачивает вызовы Linux 7.3+, не имеющие стабильных безопасных Rust-обёрток в ядре: `acpi_evaluate_integer` / `acpi_evaluate_object` для устройства ACPI `INOU0000` (`ECRR`, `ECRW`, `SMRW`, `PWUP`), современный `struct wmi_driver` (`wmi_driver_register` / `wmi_driver_unregister`) и `hwmon_device_register_with_info`;
+   - оборачивает вызовы Linux 7.3+, не имеющие стабильных безопасных Rust-обёрток в ядре: `acpi_evaluate_integer` / `acpi_evaluate_object` для устройства ACPI `INOU0000` (`ECRR`, `ECRW`, `SMRW`, `PWUP`, `PWBT`, `PWDB`) и Display MUX (`MXDS`, `MXDM`), современный `struct wmi_driver` (`wmi_driver_register` / `wmi_driver_unregister`) и `hwmon_device_register_with_info`;
    - сериализует все обращения к EC через внутренний `mutex` (`uwcc_ec_lock`) и защищает состояние драйвера через `spinlock_t` (`uwcc_state_lock`).
 
 **Лицензия и clean-room:** все файлы в `kernel/uwcc-rs/` распространяются под лицензией `GPL-2.0-only` (UAPI-заголовок с `WITH Linux-syscall-note`). Реализация выполнена по открытой спецификации ACPI `INOU0000` и HID-протоколов ITE без проприетарных или OEM-компонентов.
@@ -32,17 +32,22 @@
 | Структура | Размер (байт) | Поля и назначение |
 |---|---|---|
 | `struct uwcc_ec_reg` | `4` | `__u16 addr; __u8 val; __u8 _pad;` — чтение/запись одного регистра EC (`_pad` обязан быть `0`) |
-| `struct uwcc_smrw` | `68` | `__u16 offset; __u16 len; __u8 data[64];` — чтение заводской таблицы пределов ACPI `SMRW` (`1 <= len <= 64`, `offset + len <= 0x0400`) |
-| `struct uwcc_pwup` | `8` | `__u32 enable; __u32 level;` — управление режимом повышенной мощности для СЖО (`enable in 0..=1`, `level in 0..=3`, при `enable == 0` требуется `level == 0`) |
+| `struct uwcc_smrw` | `68` | `__u16 offset; __u16 len; __u8 data[64];` — чтение заводской таблицы пределов ACPI `SMRW` (`1 <= len <= 64`, `offset + len <= 0x0100`) |
+| `struct uwcc_pwup` | `8` | `__u32 enable; __u32 level;` — управление режимом повышенной мощности для СЖО (`enable in 0..=1`, `level in 0..=7`, при `enable == 0` требуется `level == 0`) |
 | `struct uwcc_info` | `16` | `__u32 api_version; __u32 project_id; __u32 ec_version; __u32 flags;` — версия ABI, идентификатор шасси (например, `0x1A`), версия EC, битовая маска возможностей (`UWCC_FLAG_*`) |
 | `struct uwcc_wmi_event` | `16` | `__u64 timestamp_ns; __u32 code; __u32 payload;` — запись события WMI для `read()` (монотонное время `ktime_get_ns()`) |
+| `struct uwcc_gpu_power` | `8` | `__u32 op; __u32 value;` — лимиты мощности NVIDIA NPCF (`op = 1` `PWBT` `0..=300` Вт, `op = 2` `PWDB` `0..=100` Вт) |
+| `struct uwcc_mux_state` | `8` | `__u32 active_gpu; __u32 boot_mode;` — состояние и BIOS-режим Display MUX (`MXDS`/`MXDM`; для `MUX_SET` требуется `active_gpu == 0`, `boot_mode in 1..=4`) |
 
 Биты `uwcc_info.flags`:
 - `UWCC_FLAG_HAS_EC` (`1 << 0`) — доступен ACPI `INOU0000` (`ECRR`);
 - `UWCC_FLAG_HAS_SMRW` (`1 << 1`) — доступен метод `SMRW`;
 - `UWCC_FLAG_HAS_PWUP` (`1 << 2`) — доступен метод `PWUP`;
 - `UWCC_FLAG_HAS_WMI_EVENTS` (`1 << 3`) — зарегистрирован обработчик WMI-уведомлений;
-- `UWCC_FLAG_HAS_HWMON` (`1 << 4`) — зарегистрировано устройство `/sys/class/hwmon/hwmonX`.
+- `UWCC_FLAG_HAS_HWMON` (`1 << 4`) — зарегистрировано устройство `/sys/class/hwmon/hwmonX`;
+- `UWCC_FLAG_HAS_PWBT` (`1 << 5`) — доступен метод `PWBT` (NVIDIA Base TGP);
+- `UWCC_FLAG_HAS_PWDB` (`1 << 6`) — доступен метод `PWDB` (NVIDIA Dynamic Boost);
+- `UWCC_FLAG_HAS_MUX` (`1 << 7`) — обнаружено устройство Display MUX (`MXDS` и `MXDM`).
 
 ### 2.2. Команды `ioctl`
 
@@ -52,14 +57,17 @@
 | `UWCC_IOC_EC_READ` | `_IOWR('U', 0x02, struct uwcc_ec_reg)` | Чтение `/dev/uwcc` | Чтение 1 байта EC (`0x0400..=0x18FF`) через `ECRR` |
 | `UWCC_IOC_EC_WRITE` | `_IOW('U', 0x03, struct uwcc_ec_reg)` | `FMODE_WRITE` + `CAP_SYS_ADMIN` | Запись 1 байта EC через `ECRW` строго по белому списку разрешённых адресов |
 | `UWCC_IOC_SMRW` | `_IOWR('U', 0x04, struct uwcc_smrw)` | Чтение `/dev/uwcc` | Чтение до 64 байт таблицы заводских пределов `SMRW` |
-| `UWCC_IOC_PWUP` | `_IOW('U', 0x05, struct uwcc_pwup)` | `FMODE_WRITE` + `CAP_SYS_ADMIN` | Вызов метода `PWUP(enable, level)` |
+| `UWCC_IOC_PWUP` | `_IOW('U', 0x05, struct uwcc_pwup)` | `FMODE_WRITE` + `CAP_SYS_ADMIN` | Вызов метода `PWUP(enable, level)` (`level in 0..=7`) |
+| `UWCC_IOC_GPU_POWER` | `_IOW('U', 0x06, struct uwcc_gpu_power)` | `FMODE_WRITE` + `CAP_SYS_ADMIN` | Вызов `PWBT` (`0..=300` Вт) или `PWDB` (`0..=100` Вт) |
+| `UWCC_IOC_MUX_GET` | `_IOR('U', 0x07, struct uwcc_mux_state)` | Чтение `/dev/uwcc` | Чтение активного GPU (`MXDS(0)`) и BIOS-режима MUX (`MXDM(0)`) |
+| `UWCC_IOC_MUX_SET` | `_IOW('U', 0x08, struct uwcc_mux_state)` | `FMODE_WRITE` + `CAP_SYS_ADMIN` | Запись BIOS-режима MUX на следующую загрузку (`MXDM(1..=4)`) |
 
 ### 2.3. Белый список записи EC и обработка ошибок
 
 Перед передачей вызова в `acpi_shim.c` модуль `validation.rs` применяет fail-closed фильтрацию:
 
-- Разрешённые диапазоны записи: `0x0740..=0x0745` (TDP `PL1`/`PL2`/`PL4`, тепловые и энергетические лимиты; регистр `0x0748` `UWCC_EC_REG_PROJECT_ID` исключён), `0x0751..=0x075C` (режимы вентиляторов/производительности, зарядка, PWM), `0x0760..=0x0768` (`FN_LOCK`, `WIN_LOCK`, `USB_SLEEP_CHARGING`, пороги заряда `0x0765`/`0x0766`, питание Lightbar `0x0767`/`0x0768`), `0x0770..=0x078F` (дополнительные аппаратные переключатели EC), `0x0F00..=0x0F5F` (таблицы `RamFan 1.5` и флаги `CUME`/`UFME`), `0x1804` и `0x1809` (legacy-скважность вентиляторов).
-- Запись в датчики (`0x043E`, `0x044F`, `0x0464..=0x046C`) и регистр идентификации шасси (`0x0748`) отклоняется с `-EACCES`.
+- Разрешённые адреса записи: `0x0706`, `0x0708`, `0x0709` (активация Custom mode), `0x0726`/`0x0727` (`PMSC`/`CUME`), `0x0741` (`AP_OEM`), `0x0743..=0x0746` (`cTGP`/`DB`), `0x0748..=0x074B` (Lightbar AC и RGB), `0x074E` (`Fn Lock`), `0x0751`/`0x0752` (ручной режим вентиляторов/`Fan Boost`/`PERF_MODE`), `0x0767` (USB sleep charging / триггер), `0x0769..=0x076B` (RGB логотипа крышки), `0x0783..=0x0787` (`PL1`/`PL2`/`PL4`, `TCC`, `FAN_SWITCH_SPEED`), `0x078C` (commit логотипа крышки), `0x07A6` (режим батареи/тачпад), `0x07AB` (яркость логотипа), `0x07B9`/`0x07CC`/`0x07D0` (пороги и приоритет зарядки), `0x07C5..=0x07C7` (`OEM_BYTE5`/`AP_OEM_6`/статус СЖО), `0x07E2..=0x07E5` (Lightbar от батареи), `0x0F00..=0x0F5F` (таблицы `RamFan 1.5` и рукопожатие `0x0F5D..=0x0F5F`), `0x1804` и `0x1809` (legacy-скважность вентиляторов). Для 12 битовых регистров (`0x0726`, `0x0727`, `0x0741`, `0x0743`, `0x074E`, `0x07A6`, `0x07AB`, `0x07B9`, `0x07C5`, `0x07C6`, `0x07C7`, `0x07CC`) ядро применяет атомарный RMW по `ec_write_mask()`, а для `0x07B9 BIT(7)` и `0x07C5 BIT(4)` — принудительный сброс через `ec_write_clear_mask()`.
+- Запись в датчики (`0x043E`, `0x044F`, `0x0464`/`0x0465`, `0x046C`/`0x046D`), регистр идентификации шасси (`0x0740` `UWCC_EC_REG_PROJECT_ID`), read-only PWM/возможности/ROMID (`0x075B`/`0x075C`, `0x0765`/`0x0766`, `0x0768`, `0x0770..=0x077D`) и опасные регистры VRM/BIOS/OEM (`0x0753`, `0x0762`, `0x07A4`, `0x07A5`) отклоняется с `-EACCES`.
 - Адреса вне `0x0400..=0x18FF` и выход `SMRW` за пределы таблицы отклоняются с `-ERANGE`.
 - Отсутствие `FMODE_WRITE` или `CAP_SYS_ADMIN` для `EC_WRITE`/`PWUP` отклоняется с `-EPERM`.
 - Невалидная длина `SMRW` (`0` или `> 64`), ненулевой `_pad` или невалидные параметры `PWUP` отклоняются с `-EINVAL`.
@@ -77,7 +85,7 @@
 | Атрибут `hwmon` | Метка (`*_label`) | Регистры EC | Преобразование и единицы |
 |---|---|---|---|
 | `fan1_input` | `CPU Fan` | `0x0464` (MSB), `0x0465` (LSB) | `((u16)hi << 8) \| lo`, реальные RPM (`0xFFFF` -> `-ENODATA`) |
-| `fan2_input` | `GPU Fan` | `0x046C` (MSB), `0x046B` (LSB) | `((u16)hi << 8) \| lo`, реальные RPM (`0xFFFF` -> `-ENODATA`) |
+| `fan2_input` | `GPU Fan` | `0x046C` (MSB), `0x046D` (LSB) | `((u16)hi << 8) \| lo`, реальные RPM (`0xFFFF` -> `-ENODATA`) |
 | `pwm1` | — | `0x075B` | Шкала Uniwill `0..=200` -> стандартная `hwmon` `0..=255` (`(raw * 255 + 100) / 200`) |
 | `pwm2` | — | `0x075C` | Шкала Uniwill `0..=200` -> стандартная `hwmon` `0..=255` (`(raw * 255 + 100) / 200`) |
 | `temp1_input` | `CPU (EC)` | `0x043E` | `raw * 1000` м°C (`0` или `> 150` -> `-ENODATA`) |
@@ -104,7 +112,7 @@ sudo make KDIR=/lib/modules/$(uname -r)/build install
 
 ### 4.3. Установка через Arch Linux `PKGBUILD` (`uwcc-dkms`)
 
-Пакет `uwcc-dkms` конфликтует с `tuxedo-drivers-dkms`, устанавливает исходники DKMS в `/usr/src/uwcc-rs-1.0.0/`, правила udev в `/usr/lib/udev/rules.d/99-uwcc.rules` и blacklist модулей `tuxedo-drivers` в `/usr/lib/modprobe.d/uwcc-blacklist-tuxedo.conf`:
+Пакет `uwcc-dkms` конфликтует с `tuxedo-drivers`, `tuxedo-drivers-dkms`, `tuxedo-drivers-mechrevo-dkms` и `tuxedo-drivers-mechrevo-cachyos`, устанавливает исходники DKMS в `/usr/src/uwcc-rs-1.0.0/`, UAPI-заголовок в `/usr/include/uwcc/uwcc.h`, правила udev в `/usr/lib/udev/rules.d/99-uwcc.rules`, blacklist модулей `tuxedo-drivers` в `/usr/lib/modprobe.d/uwcc-blacklist-tuxedo.conf` и автозагрузку в `/usr/lib/modules-load.d/uwcc_rs.conf`:
 
 ```bash
 cd kernel/uwcc-rs/packaging/arch
@@ -165,7 +173,7 @@ sudo systemctl start uccd.service
 | 6 | Таблица `SMRW`, `PL1`/`PL2`/`PL4`, CPU `TCC` | `UWCC_IOC_SMRW` возвращает ненулевые заводские лимиты; запись `PL1`/`PL2`/`PL4` и `TCC` подтверждается чтением EC |
 | 7 | `RamFan 1.5` и аварийный возврат авто-режима | 16-точечные кривые (`0xF00–0xF5C`, `CUME`/`UFME`) и `Fan Boost` применяются; останов `uccd` и `ucc-hardware --fan-auto` возвращают firmware auto |
 | 8 | Внешняя СЖО `LCT22002` и `PWUP` | `UWCC_IOC_PWUP` переключает уровень мощности СЖО; `PumpVoltage::V12` (`1`) остаётся заблокированным |
-| 9 | Прямой `hidraw` подсветки (`048D:600B`, `7001`/`7000`) | Клавиатура сохраняет калибровку (`LCtrl=0`, `LShift=21`, `Enter=56`); работают Lightbar, логотип крышки, EC-выключатель `0x767`/`0x768` и 5 анимаций без `ite_8291*` |
+| 9 | Прямой `hidraw` подсветки (`048D:600B`/`CE00`, `7001`/`7000`) | Клавиатура сохраняет калибровку (`LCtrl=0`, `LShift=21`, `Enter=56`); работают Lightbar, логотип крышки, EC-выключатель `0x0748` и 5 анимаций без `ite_8291*` |
 | 10 | Зарядка, EC-переключатели и USB-камера | Применяются пороги/режимы заряда, Fn Lock, Win Lock, USB sleep charging и отключение комбинированной USB RGB+IR веб-камеры |
 | 11 | WMI-события (`read()`/`poll()`), крышка и sleep/resume | Нажатия Fn-клавиш доставляются в `/dev/uwcc` с монотонными метками; переходы suspend/resume не ломают EC/hwmon/BLE |
 | 12 | Чистый откат (`M14.8`) | Процедура из раздела 5 восстанавливает `tuxedo-drivers-dkms` + `TuxedoIoBackend` без остаточных конфликтов модулей |
