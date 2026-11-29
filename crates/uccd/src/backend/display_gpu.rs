@@ -415,11 +415,22 @@ impl LiveUccdBackend {
         });
         if let Some(obj) = payload.as_object_mut() {
             let tcc_offset_res = self.platform.read_tcc_offset();
-            obj.insert("tccSupported".to_string(), json!(tcc_offset_res.is_ok()));
-            obj.insert("tccMinC".to_string(), json!(80));
-            obj.insert("tccMaxC".to_string(), json!(105));
-            if let Ok(tcc_offset) = tcc_offset_res {
-                obj.insert("tccOffset".to_string(), json!(i32::from(tcc_offset)));
+            let tcc_supported = !matches!(
+                tcc_offset_res,
+                Err(ucc_hardware::PlatformError::Unsupported(_)
+                    | ucc_hardware::PlatformError::Unavailable)
+            );
+            obj.insert("tccSupported".to_string(), json!(tcc_supported));
+            if tcc_supported {
+                obj.insert("tccMinC".to_string(), json!(80));
+                obj.insert("tccMaxC".to_string(), json!(105));
+            }
+            if let Ok(off) = tcc_offset_res {
+                obj.insert("tccOffset".to_string(), json!(i32::from(off)));
+                obj.insert(
+                    "tccLimitC".to_string(),
+                    json!(i32::from(105u8.saturating_sub(off))),
+                );
             }
             let cached_rpms = self.read_rw(&self.latest_fan_rpms).clone();
             let rpms = if cached_rpms.is_empty() {
@@ -508,8 +519,8 @@ impl LiveUccdBackend {
         100
     }
 
-    /// Selects best backlight device using `DisplayBacklight.hpp` priority (DRM topology + `raw`>`platform`>`firmware`)
-    /// and reports whether `amdgpu_bl` inversion applies (`ISSUE-23`).
+    /// Selects best backlight device using `DisplayBacklight.hpp` priority (DRM topology + `raw`>`platform`>`firmware`).
+    /// Standard Linux `amdgpu_bl` is non-inverted, so `is_amdgpu` inversion is disabled.
     pub(super) fn discover_backlight_device(&self) -> Option<(PathBuf, i32, bool)> {
         let bl_dir = self.sys_root.join("sys/class/backlight");
         let Ok(mut entries) = self.sysfs.read_dir(&bl_dir) else {
@@ -538,10 +549,7 @@ impl LiveUccdBackend {
                 _ => 0,
             };
             let score = topo * 10 + type_bonus;
-            let is_amdgpu = entry
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("amdgpu_bl"));
+            let is_amdgpu = false;
 
             match best {
                 Some((best_score, _, _, _)) if score <= best_score => {}
@@ -608,21 +616,12 @@ impl LiveUccdBackend {
             return false;
         }
         let tol = ((100.0 / f64::from(max_val)).ceil() as i32).max(1);
-        let max_attempts =
-            (BACKLIGHT_RAMP_MAX_WAIT_MS / BACKLIGHT_RAMP_POLL_STEP.as_millis() as usize).max(1);
-        for attempt in 0..=max_attempts {
+        let deadline = Instant::now() + Duration::from_millis(BACKLIGHT_RAMP_MAX_WAIT_MS as u64);
+        loop {
             if self.shutting_down.load(Ordering::SeqCst)
                 || self.shutdown_wait_expired.load(Ordering::SeqCst)
             {
                 break;
-            }
-            if attempt > 0 {
-                std::thread::sleep(BACKLIGHT_RAMP_POLL_STEP);
-                if self.shutting_down.load(Ordering::SeqCst)
-                    || self.shutdown_wait_expired.load(Ordering::SeqCst)
-                {
-                    break;
-                }
             }
             let actual = self.read_backlight_percent(&dev, max_val, is_amdgpu);
             if self.shutting_down.load(Ordering::SeqCst)
@@ -636,6 +635,12 @@ impl LiveUccdBackend {
             if actual >= 0 && (actual - brightness).abs() <= tol {
                 return true;
             }
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            std::thread::sleep(BACKLIGHT_RAMP_POLL_STEP.min(remaining));
         }
         if !self.shutting_down.load(Ordering::SeqCst)
             && !self.shutdown_wait_expired.load(Ordering::SeqCst)
@@ -1243,6 +1248,9 @@ impl LiveUccdBackend {
         if !self.write_charging_u8_checked(path, target, false) {
             if self.charging_op_seq.load(Ordering::SeqCst) == my_seq {
                 let _ = self.write_charging_u8_checked(path, prev_hw, true);
+                if self.charging_op_seq.load(Ordering::SeqCst) != my_seq {
+                    self.reconcile_charging_u8_to_committed(path, is_start, prev_hw);
+                }
             } else {
                 self.reconcile_charging_u8_to_committed(path, is_start, prev_hw);
             }
@@ -1253,39 +1261,42 @@ impl LiveUccdBackend {
             return false;
         }
         if self
-            .update_settings(|s| {
-                if self.charging_op_seq.load(Ordering::SeqCst) != my_seq {
-                    return None;
-                }
-                if is_start {
-                    s.charge_start_threshold = Some(target);
-                } else {
-                    s.charge_end_threshold = Some(target);
-                }
-                Some(())
-            })
+            .update_settings_with_commit(
+                |s| {
+                    if self.charging_op_seq.load(Ordering::SeqCst) != my_seq {
+                        return None;
+                    }
+                    if is_start {
+                        s.charge_start_threshold = Some(target);
+                    } else {
+                        s.charge_end_threshold = Some(target);
+                    }
+                    Some(())
+                },
+                |_| {
+                    let mut committed = self.lock_mutex(&self.charging_commit_state);
+                    if self.charging_op_seq.load(Ordering::SeqCst) == my_seq {
+                        if is_start {
+                            committed.start_threshold = Some(target);
+                        } else {
+                            committed.end_threshold = Some(target);
+                        }
+                    }
+                },
+            )
             .is_none()
         {
             if self.charging_op_seq.load(Ordering::SeqCst) == my_seq {
                 let _ = self.write_charging_u8_checked(path, prev_hw, true);
+                if self.charging_op_seq.load(Ordering::SeqCst) != my_seq {
+                    self.reconcile_charging_u8_to_committed(path, is_start, prev_hw);
+                }
             } else {
                 self.reconcile_charging_u8_to_committed(path, is_start, prev_hw);
             }
             return false;
         }
-        let mut committed = self.lock_mutex(&self.charging_commit_state);
-        if self.charging_op_seq.load(Ordering::SeqCst) == my_seq {
-            if is_start {
-                committed.start_threshold = Some(target);
-            } else {
-                committed.end_threshold = Some(target);
-            }
-            true
-        } else {
-            drop(committed);
-            self.reconcile_charging_u8_to_committed(path, is_start, prev_hw);
-            false
-        }
+        true
     }
 
     pub(super) fn commit_direct_charging_token(
@@ -1302,6 +1313,9 @@ impl LiveUccdBackend {
         if !self.write_charging_token_checked(path, target, false) {
             if self.charging_op_seq.load(Ordering::SeqCst) == my_seq {
                 let _ = self.write_charging_token_checked(path, prev_hw, true);
+                if self.charging_op_seq.load(Ordering::SeqCst) != my_seq {
+                    self.reconcile_charging_token_to_committed(path, kind, prev_hw);
+                }
             } else {
                 self.reconcile_charging_token_to_committed(path, kind, prev_hw);
             }
@@ -1311,43 +1325,53 @@ impl LiveUccdBackend {
             self.reconcile_charging_token_to_committed(path, kind, prev_hw);
             return false;
         }
-        let owned = target.to_string();
         if self
-            .update_settings(|s| {
-                if self.charging_op_seq.load(Ordering::SeqCst) != my_seq {
-                    return None;
-                }
-                match kind {
-                    ChargingTokenKind::ChargeType => s.charge_type = Some(owned.clone()),
-                    ChargingTokenKind::ChargingProfile => s.charging_profile = Some(owned.clone()),
-                    ChargingTokenKind::ChargingPriority => {
-                        s.charging_priority = Some(owned.clone())
+            .update_settings_with_commit(
+                |s| {
+                    if self.charging_op_seq.load(Ordering::SeqCst) != my_seq {
+                        return None;
                     }
-                }
-                Some(())
-            })
+                    match kind {
+                        ChargingTokenKind::ChargeType => s.charge_type = Some(target.to_string()),
+                        ChargingTokenKind::ChargingProfile => {
+                            s.charging_profile = Some(target.to_string())
+                        }
+                        ChargingTokenKind::ChargingPriority => {
+                            s.charging_priority = Some(target.to_string())
+                        }
+                    }
+                    Some(())
+                },
+                |_| {
+                    let mut committed = self.lock_mutex(&self.charging_commit_state);
+                    if self.charging_op_seq.load(Ordering::SeqCst) == my_seq {
+                        match kind {
+                            ChargingTokenKind::ChargeType => {
+                                committed.charge_type = Some(target.to_string())
+                            }
+                            ChargingTokenKind::ChargingProfile => {
+                                committed.charging_profile = Some(target.to_string())
+                            }
+                            ChargingTokenKind::ChargingPriority => {
+                                committed.charging_priority = Some(target.to_string())
+                            }
+                        }
+                    }
+                },
+            )
             .is_none()
         {
             if self.charging_op_seq.load(Ordering::SeqCst) == my_seq {
                 let _ = self.write_charging_token_checked(path, prev_hw, true);
+                if self.charging_op_seq.load(Ordering::SeqCst) != my_seq {
+                    self.reconcile_charging_token_to_committed(path, kind, prev_hw);
+                }
             } else {
                 self.reconcile_charging_token_to_committed(path, kind, prev_hw);
             }
             return false;
         }
-        let mut committed = self.lock_mutex(&self.charging_commit_state);
-        if self.charging_op_seq.load(Ordering::SeqCst) == my_seq {
-            match kind {
-                ChargingTokenKind::ChargeType => committed.charge_type = Some(owned),
-                ChargingTokenKind::ChargingProfile => committed.charging_profile = Some(owned),
-                ChargingTokenKind::ChargingPriority => committed.charging_priority = Some(owned),
-            }
-            true
-        } else {
-            drop(committed);
-            self.reconcile_charging_token_to_committed(path, kind, prev_hw);
-            false
-        }
+        true
     }
 
     /// Best-effort charging wrapper used by shutdown restore (`ISSUE-08`, `ISSUE-24`).
@@ -1658,11 +1682,16 @@ impl LiveUccdBackend {
         if self.write_aborted_by_shutdown() {
             return false;
         }
-        let ok = self.platform.set_mux_boot_mode(parsed).is_ok();
-        if ok {
-            *self.lock_mutex(&self.prime_state_cache) = None;
+        match self.platform.set_mux_boot_mode(parsed) {
+            Ok(()) => {
+                *self.lock_mutex(&self.prime_state_cache) = None;
+                true
+            }
+            Err(err) => {
+                tracing::warn!(mode = %mode.trim(), error = %err, "Failed to set MUX boot mode");
+                false
+            }
         }
-        ok
     }
 
     pub(super) fn get_prime_state_impl(&self) -> String {
@@ -1980,29 +2009,24 @@ impl LiveUccdBackend {
             return false;
         }
         let persisted = self
-            .update_settings(|s| {
-                if self.charging_op_seq.load(Ordering::SeqCst) != my_seq {
-                    return None;
-                }
-                s.charging_profile = Some(desc.to_string());
-                Some(())
-            })
+            .update_settings_with_commit(
+                |s| {
+                    if self.charging_op_seq.load(Ordering::SeqCst) != my_seq {
+                        return None;
+                    }
+                    s.charging_profile = Some(desc.to_string());
+                    Some(())
+                },
+                |_| {
+                    let mut st = self.lock_mutex(&self.charging_commit_state);
+                    if self.charging_op_seq.load(Ordering::SeqCst) == my_seq {
+                        st.charging_profile = Some(desc.to_string());
+                    }
+                },
+            )
             .is_some();
         if !persisted {
             self.restore_platform_charging_or_reconcile(my_seq, prev_hw);
-            return false;
-        }
-        let committed = {
-            let mut st = self.lock_mutex(&self.charging_commit_state);
-            if self.charging_op_seq.load(Ordering::SeqCst) == my_seq {
-                st.charging_profile = Some(desc.to_string());
-                true
-            } else {
-                false
-            }
-        };
-        if !committed {
-            self.reconcile_platform_charging_profile(prev_hw);
             return false;
         }
         true
@@ -2029,73 +2053,141 @@ impl LiveUccdBackend {
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
+        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        let prev_hw_offset = self.read_ctgp_baseline();
+        let prev_mem_offset = *self.lock_mutex(&self.nvidia_power_offset);
+        let prev_profile_offset = self.read_rw(&self.active_profile).nvidia_ctgp_offset;
         if !self.set_nvidia_power_offset_internal(offset) {
             return false;
         }
         let applied_offset = self.lock_mutex(&self.nvidia_power_offset).unwrap_or(offset);
-        if (0..=1000).contains(&applied_offset) {
-            let updated = {
-                let mut active = self.write_rw(&self.active_profile);
-                active.nvidia_ctgp_offset = Some(applied_offset);
-                active.clone()
-            };
-            let _ = self.persist_active_profile_and_settings(
-                |_| {},
-                |prof| {
-                    prof.nvidia_ctgp_offset = Some(applied_offset);
-                },
-            );
-            self.emit_profile_changed(&updated);
+        let target_profile_offset = if (0..=1000).contains(&applied_offset) {
+            Some(applied_offset)
+        } else {
+            None
+        };
+        let updated = {
+            let mut active = self.write_rw(&self.active_profile);
+            active.nvidia_ctgp_offset = target_profile_offset;
+            active.clone()
+        };
+        let persisted = self.persist_active_profile_and_settings(
+            |_| {},
+            |prof| {
+                prof.nvidia_ctgp_offset = target_profile_offset;
+            },
+        );
+        if !persisted {
+            self.write_rw(&self.active_profile).nvidia_ctgp_offset = prev_profile_offset;
+            if self.restore_ctgp_baseline(prev_hw_offset, None) {
+                *self.lock_mutex(&self.nvidia_power_offset) = prev_mem_offset;
+            }
+            return false;
         }
+        drop(_reconcile_guard);
+        self.emit_profile_changed(&updated);
         true
     }
 
     pub(super) fn set_nvidia_power_offset_internal(&self, offset: i32) -> bool {
+        self.set_nvidia_power_offset_internal_checked(offset, false)
+    }
+
+    fn set_nvidia_power_offset_internal_checked(
+        &self,
+        offset: i32,
+        allow_during_shutdown_rollback: bool,
+    ) -> bool {
+        let aborted = || {
+            if allow_during_shutdown_rollback {
+                self.shutdown_wait_expired.load(Ordering::SeqCst)
+            } else {
+                self.write_aborted_by_shutdown()
+            }
+        };
         if ucc_config::is_read_only_preview()
-            || self.write_aborted_by_shutdown()
+            || aborted()
             || !self.capabilities.device.ctgp_supported
         {
             return false;
         }
-        if self.nvidia_ctgp_sysfs_path().is_none() {
-            if let Some((min_w, max_w)) = self.platform.read_ctgp_limits() {
-                if !(0..=1000).contains(&offset) || self.write_aborted_by_shutdown() {
-                    return false;
-                }
-                let target_w = min_w.saturating_add(offset).clamp(min_w, max_w);
-                let clamped_offset = target_w - min_w;
-                let prev_w = self.platform.read_ctgp_watts().ok();
-                self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
-                let res = self.platform.set_ctgp_watts(target_w);
-                self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
-                if res.is_ok() {
-                    let verified = match self.platform.read_ctgp_watts() {
-                        Ok(actual_w) => actual_w == target_w,
-                        Err(ucc_hardware::PlatformError::Unsupported(_)) => true,
-                        Err(_) => false,
-                    };
-                    if verified {
-                        *self.lock_mutex(&self.nvidia_power_offset) = Some(clamped_offset);
-                        return true;
-                    }
-                    if let Some(pw) = prev_w {
-                        if !self.shutdown_wait_expired.load(Ordering::SeqCst) {
-                            self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
-                            let _ = self.platform.set_ctgp_watts(pw);
-                            self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
-                        }
-                    }
-                }
-                tracing::warn!(
-                    offset,
-                    target_w,
-                    min_w,
-                    max_w,
-                    error = ?res.err(),
-                    "Platform cTGP write failed"
-                );
+
+        // Priority aligned with `read_ctgp_baseline`: sysfs -> platform -> NVML.
+        if let Some(ctgp_path) = self.nvidia_ctgp_sysfs_path() {
+            if !(-1000..=1000).contains(&offset) || aborted() {
                 return false;
             }
+            let prev_sysfs = self
+                .sysfs
+                .read(&ctgp_path)
+                .ok()
+                .and_then(|s| s.trim().parse::<i32>().ok());
+            self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
+            let w_res = self.sysfs.write(&ctgp_path, &offset.to_string());
+            self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
+            if w_res.is_ok() {
+                let readback_ok = self
+                    .sysfs
+                    .read(&ctgp_path)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<i32>().ok())
+                    == Some(offset);
+                if readback_ok {
+                    *self.lock_mutex(&self.nvidia_power_offset) = Some(offset);
+                    return true;
+                }
+                if let Some(prev) = prev_sysfs {
+                    if prev != offset && !self.shutdown_wait_expired.load(Ordering::SeqCst) {
+                        self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
+                        let _ = self.sysfs.write(&ctgp_path, &prev.to_string());
+                        self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            }
+            return false;
+        }
+
+        if let Some((min_w, max_w)) = self.platform.read_ctgp_limits() {
+            if min_w > max_w {
+                tracing::warn!(min_w, max_w, "Invalid platform cTGP limits (min_w > max_w)");
+                return false;
+            }
+            if !(0..=1000).contains(&offset) || aborted() {
+                return false;
+            }
+            let target_w = min_w.saturating_add(offset).clamp(min_w, max_w);
+            let clamped_offset = target_w - min_w;
+            let prev_w = self.platform.read_ctgp_watts().ok();
+            self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
+            let res = self.platform.set_ctgp_watts(target_w);
+            self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
+            if res.is_ok() {
+                let verified = match self.platform.read_ctgp_watts() {
+                    Ok(actual_w) => actual_w == target_w,
+                    Err(ucc_hardware::PlatformError::Unsupported(_)) => true,
+                    Err(_) => false,
+                };
+                if verified {
+                    *self.lock_mutex(&self.nvidia_power_offset) = Some(clamped_offset);
+                    return true;
+                }
+                if let Some(pw) = prev_w {
+                    if !self.shutdown_wait_expired.load(Ordering::SeqCst) {
+                        self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
+                        let _ = self.platform.set_ctgp_watts(pw);
+                        self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            }
+            tracing::warn!(
+                offset,
+                target_w,
+                min_w,
+                max_w,
+                error = ?res.err(),
+                "Platform cTGP write failed"
+            );
+            return false;
         }
 
         if let Some(nvml) = self.nvml_wrapper() {
@@ -2144,7 +2236,7 @@ impl LiveUccdBackend {
                         let Ok(target_mw) = u32::try_from(target_mw_i64) else {
                             return false;
                         };
-                        if self.write_aborted_by_shutdown() {
+                        if aborted() {
                             return false;
                         }
                         let prev_mw = nvml.get_power_limit_by_bdf(bdf).ok().flatten();
@@ -2164,40 +2256,13 @@ impl LiveUccdBackend {
                                 return true;
                             }
                             if let Some(pmw) = prev_mw {
-                                let _ = nvml.set_power_limit_by_bdf(bdf, pmw);
+                                if !self.shutdown_wait_expired.load(Ordering::SeqCst) {
+                                    self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
+                                    let _ = nvml.set_power_limit_by_bdf(bdf, pmw);
+                                    self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
+                                }
                             }
                         }
-                    }
-                }
-            }
-        }
-
-        if let Some(ctgp_path) = self.nvidia_ctgp_sysfs_path() {
-            if !(-1000..=1000).contains(&offset) || self.write_aborted_by_shutdown() {
-                return false;
-            }
-            let prev_sysfs = self
-                .sysfs
-                .read(&ctgp_path)
-                .ok()
-                .and_then(|s| s.trim().parse::<i32>().ok());
-            self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
-            let w_res = self.sysfs.write(&ctgp_path, &offset.to_string());
-            self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
-            if w_res.is_ok() {
-                let readback_ok = self
-                    .sysfs
-                    .read(&ctgp_path)
-                    .ok()
-                    .and_then(|s| s.trim().parse::<i32>().ok())
-                    == Some(offset);
-                if readback_ok {
-                    *self.lock_mutex(&self.nvidia_power_offset) = Some(offset);
-                    return true;
-                }
-                if let Some(prev) = prev_sysfs {
-                    if prev != offset {
-                        let _ = self.sysfs.write(&ctgp_path, &prev.to_string());
                     }
                 }
             }
@@ -2207,6 +2272,7 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn read_ctgp_baseline(&self) -> Option<i32> {
+        // Priority aligned with `set_nvidia_power_offset_internal`: sysfs -> platform -> NVML.
         if let Some(ctgp_path) = self.nvidia_ctgp_sysfs_path() {
             return self
                 .sysfs
@@ -2215,8 +2281,14 @@ impl LiveUccdBackend {
                 .and_then(|raw| raw.trim().parse::<i32>().ok());
         }
         if let Some((min_w, max_w)) = self.platform.read_ctgp_limits() {
-            if let Ok(cur_w) = self.platform.read_ctgp_watts() {
-                return Some((cur_w - min_w).clamp(0, (max_w - min_w).max(0)));
+            if min_w <= max_w {
+                if let Ok(cur_w) = self.platform.read_ctgp_watts() {
+                    return Some(
+                        cur_w
+                            .saturating_sub(min_w)
+                            .clamp(0, max_w.saturating_sub(min_w)),
+                    );
+                }
             }
             return *self.lock_mutex(&self.nvidia_power_offset);
         }
@@ -2262,7 +2334,7 @@ impl LiveUccdBackend {
         let Some(prev_offset) = prev else {
             return false;
         };
-        self.set_nvidia_power_offset_internal(prev_offset)
+        self.set_nvidia_power_offset_internal_checked(prev_offset, true)
     }
 
     pub(super) fn get_charge_start_available_thresholds_impl(&self) -> String {

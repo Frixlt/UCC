@@ -20,7 +20,7 @@ use crate::sleep_state::SleepStateStore;
 use cooling::{default_custom_fan_profiles, normalize_and_parse_custom_fan_profile};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
@@ -215,6 +215,7 @@ pub enum DbusSignalEvent {
     WaterCoolerStatusChanged {
         status: String,
     },
+    LockSessionsRequested,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -405,6 +406,9 @@ pub struct LiveUccdBackend {
     pub(super) in_flight_ops_wait: Arc<(Mutex<usize>, Condvar)>,
     pub(super) nvml: Arc<OnceLock<Option<Arc<NvmlWrapper>>>>,
     pub(super) nvml_init_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+    pub(super) nvml_ctgp_reapply_pending: Arc<AtomicBool>,
+    pub(super) nvml_ctgp_reapply_failures: AtomicU8,
+    pub(super) last_daemon_win_lock_ms: AtomicU64,
     pub(super) mode_button_custom_max_prev: Mutex<Option<String>>,
     pub(super) primed_read_only: AtomicBool,
     pub(super) nvidia_default_power_limit_w: Mutex<Option<(String, f64)>>,
@@ -433,6 +437,7 @@ pub struct LiveUccdBackend {
     pub(super) in_flight_kb_baselines: Mutex<Vec<(u64, lighting_power::KeyboardRollbackSnapshot)>>,
     pub(super) latest_committed_profile: Mutex<Option<CommittedProfileRecord>>,
     pub(super) hw_reconcile_lock: Mutex<()>,
+    reconcile_backoff: Mutex<Option<profile_tx::ReconcileFailureBackoff>>,
     pub(super) charging_commit_state: Mutex<ChargingCommittedState>,
     pub(super) disconnected_senders: Mutex<(HashSet<String>, VecDeque<String>)>,
     pub(super) cpu_policy_applied_rev: Mutex<Option<(u64, ProfileState)>>,
@@ -619,6 +624,9 @@ impl LiveUccdBackend {
             in_flight_ops_wait: Arc::new((Mutex::new(0), Condvar::new())),
             nvml,
             nvml_init_handle: Mutex::new(None),
+            nvml_ctgp_reapply_pending: Arc::new(AtomicBool::new(false)),
+            nvml_ctgp_reapply_failures: AtomicU8::new(0),
+            last_daemon_win_lock_ms: AtomicU64::new(0),
             mode_button_custom_max_prev: Mutex::new(None),
             primed_read_only: AtomicBool::new(false),
             nvidia_default_power_limit_w: Mutex::new(None),
@@ -647,6 +655,7 @@ impl LiveUccdBackend {
             in_flight_kb_baselines: Mutex::new(Vec::new()),
             latest_committed_profile: Mutex::new(None),
             hw_reconcile_lock: Mutex::new(()),
+            reconcile_backoff: Mutex::new(None),
             charging_commit_state: Mutex::new(ChargingCommittedState::default()),
             disconnected_senders: Mutex::new((HashSet::new(), VecDeque::new())),
             cpu_policy_applied_rev: Mutex::new(None),
@@ -721,6 +730,7 @@ impl LiveUccdBackend {
         let history_bg = Arc::clone(&backend.history);
         let sys_root_bg = backend.sys_root.clone();
         let shutting_down_bg = Arc::clone(&backend.shutting_down);
+        let nvml_ctgp_reapply_bg = Arc::clone(&backend.nvml_ctgp_reapply_pending);
         match std::thread::Builder::new()
             .name("uccd-nvml-init".to_string())
             .spawn(move || {
@@ -750,6 +760,8 @@ impl LiveUccdBackend {
                         history_bg,
                     );
                     tel.set_dgpu_d0_metrics(d0);
+                    drop(tel);
+                    nvml_ctgp_reapply_bg.store(true, Ordering::SeqCst);
                 }
             }) {
             Ok(handle) => {
@@ -855,7 +867,11 @@ impl LiveUccdBackend {
     /// Returns the configured experimental `0x00B0` mode-button action (`"firmware"` by default).
     pub fn mode_button_action(&self) -> String {
         let action = self.get_mode_button_action_impl();
-        if is_valid_mode_button_action(&action) {
+        if action == "default" {
+            "firmware".to_string()
+        } else if ucc_core::VALID_MODE_BUTTON_ACTIONS.contains(&action.as_str())
+            || ucc_core::VALID_HOTKEY_ACTIONS.contains(&action.as_str())
+        {
             action
         } else {
             "firmware".to_string()
@@ -890,7 +906,11 @@ impl LiveUccdBackend {
         let enable = mode_act != "firmware" && mode_act != "default";
         if enable || force_write_disable {
             if let Err(err) = self.platform.set_mode_enable(enable) {
-                tracing::warn!("Failed to set EC mode-enable (0x0741 BIT(0)) to {enable}: {err}");
+                if !matches!(err, ucc_hardware::PlatformError::Unsupported(_)) {
+                    tracing::warn!(
+                        "Failed to set EC mode-enable (0x0741 BIT(0)) to {enable}: {err}"
+                    );
+                }
             }
         }
     }
@@ -946,6 +966,7 @@ impl LiveUccdBackend {
                         tracing::warn!(
                             "0x00B0 toggle_custom_max failed to restore previous profile '{prev}'"
                         );
+                        *self.lock_mutex(&self.mode_button_custom_max_prev) = Some(prev);
                     }
                 } else {
                     let current_id = self.read_rw(&self.active_profile).id.clone();
@@ -976,6 +997,23 @@ impl LiveUccdBackend {
         }
     }
 
+    /// Records the current Unix timestamp (ms) of a daemon-initiated EC `set_win_lock` write
+    /// so `uccd-worker-wmi` can suppress EC echo events for 400ms.
+    pub(super) fn record_daemon_win_lock_write(&self) {
+        let now_ms = u64::try_from(unix_ms()).unwrap_or(0);
+        self.last_daemon_win_lock_ms.store(now_ms, Ordering::SeqCst);
+    }
+
+    /// Returns true if a daemon-initiated EC `set_win_lock` write occurred within `window_ms` ms.
+    pub fn is_recent_daemon_win_lock(&self, window_ms: u64) -> bool {
+        let last = self.last_daemon_win_lock_ms.load(Ordering::SeqCst);
+        if last == 0 {
+            return false;
+        }
+        let now_ms = u64::try_from(unix_ms()).unwrap_or(0);
+        now_ms.saturating_sub(last) < window_ms
+    }
+
     /// Executes a remapped WMI hotkey action off the 50ms WMI polling thread.
     pub fn handle_wmi_hotkey_action(
         &self,
@@ -985,13 +1023,24 @@ impl LiveUccdBackend {
         emitter: Option<&dyn ucc_hardware::UinputEmitter>,
     ) {
         use ucc_dbus::UccdBackend as _;
-        use ucc_hardware::uwcc::wmi_events::linux_key;
+        use ucc_hardware::uwcc::wmi_events::{linux_key, wmi_code};
 
         let revert_fn_f2_win_lock = || {
-            if key_id == "fn_f2" && !self.is_vendor_unsupported() && self.platform.is_available() {
-                if let Err(err) = self.platform.set_win_lock(false) {
-                    if !matches!(err, ucc_hardware::PlatformError::Unsupported(_)) {
-                        tracing::warn!("fn_f2 remap: failed reverting EC win_lock to false: {err}");
+            if key_id == "fn_f2"
+                && !ucc_config::is_read_only_preview()
+                && !self.write_aborted_by_shutdown()
+                && !self.is_vendor_unsupported()
+                && self.platform.is_available()
+            {
+                self.record_daemon_win_lock_write();
+                match self.platform.set_win_lock(false) {
+                    Ok(()) => self.record_daemon_win_lock_write(),
+                    Err(err) => {
+                        if !matches!(err, ucc_hardware::PlatformError::Unsupported(_)) {
+                            tracing::warn!(
+                                "fn_f2 remap: failed reverting EC win_lock to false: {err}"
+                            );
+                        }
                     }
                 }
             }
@@ -1003,7 +1052,15 @@ impl LiveUccdBackend {
                     return;
                 }
                 if let Some(em) = emitter {
-                    let hotkey = ucc_hardware::translate_wmi_event(raw_evt);
+                    let hotkey = if key_id == "fn_f2"
+                        && matches!(
+                            raw_evt.code,
+                            wmi_code::WIN_LOCK_DISABLE | wmi_code::WIN_LOCK_ENABLE
+                        ) {
+                        ucc_hardware::UwccHotkeyEvent::WinLockToggle
+                    } else {
+                        ucc_hardware::translate_wmi_event(raw_evt)
+                    };
                     if let Err(err) = em.emit_hotkey(hotkey) {
                         tracing::debug!(
                             "Failed emitting default WMI uinput event 0x{:04x}: {}",
@@ -1018,18 +1075,27 @@ impl LiveUccdBackend {
             }
             "lock_screen" => {
                 revert_fn_f2_win_lock();
-                if let Some(em) = emitter {
-                    if let Err(err) = em.emit_key_click(linux_key::KEY_SCREENLOCK) {
+                let emitted = match emitter {
+                    Some(em) => match em.emit_key_click(linux_key::KEY_SCREENLOCK) {
+                        Ok(()) => true,
+                        Err(err) => {
+                            tracing::warn!(
+                                key_id,
+                                "Failed emitting KEY_SCREENLOCK (152) for remapped WMI hotkey: {err}; falling back to logind LockSessions"
+                            );
+                            false
+                        }
+                    },
+                    None => {
                         tracing::warn!(
                             key_id,
-                            "Failed emitting KEY_SCREENLOCK (152) for remapped WMI hotkey: {err}"
+                            "Cannot emit KEY_SCREENLOCK: /dev/uinput unavailable; falling back to logind LockSessions"
                         );
+                        false
                     }
-                } else {
-                    tracing::warn!(
-                        key_id,
-                        "Cannot emit KEY_SCREENLOCK: /dev/uinput unavailable"
-                    );
+                };
+                if !emitted {
+                    self.emit_signal(DbusSignalEvent::LockSessionsRequested);
                 }
             }
             "cycle_profiles" | "toggle_custom_max" => {
@@ -1038,19 +1104,58 @@ impl LiveUccdBackend {
             }
             "toggle_webcam" => {
                 revert_fn_f2_win_lock();
-                let next = !self.get_webcam_sw_status();
-                if !self.set_webcam(next) {
-                    tracing::warn!(key_id, next, "WMI hotkey toggle_webcam failed");
+                if key_id == "camera" {
+                    let enabled = match raw_evt.code {
+                        wmi_code::WEBCAM_OFF => false,
+                        wmi_code::WEBCAM_TOGGLE => true,
+                        _ => self.get_webcam_sw_status(),
+                    };
+                    if !ucc_config::is_read_only_preview() && !self.write_aborted_by_shutdown() {
+                        let updated = {
+                            let mut active = self.write_rw(&self.active_profile);
+                            active.webcam.use_status = true;
+                            active.webcam.status = enabled;
+                            active.clone()
+                        };
+                        let _ = self.persist_active_profile_and_settings(
+                            |_| {},
+                            |prof| {
+                                prof.webcam.use_status = true;
+                                prof.webcam.status = enabled;
+                            },
+                        );
+                        self.emit_profile_changed(&updated);
+                    }
+                } else {
+                    let next = !self.get_webcam_sw_status();
+                    if !self.set_webcam(next) {
+                        tracing::warn!(key_id, next, "WMI hotkey toggle_webcam failed");
+                    }
                 }
             }
             "toggle_win_lock" => {
                 if key_id != "fn_f2"
+                    && !ucc_config::is_read_only_preview()
+                    && !self.write_aborted_by_shutdown()
                     && !self.is_vendor_unsupported()
                     && self.platform.is_available()
                 {
-                    let cur = self.platform.read_win_lock().unwrap_or(false);
-                    if let Err(err) = self.platform.set_win_lock(!cur) {
-                        tracing::warn!(key_id, "WMI hotkey toggle_win_lock failed: {err}");
+                    let cur = match self.platform.read_win_lock() {
+                        Ok(v) => v,
+                        Err(err) => {
+                            tracing::warn!(
+                                key_id,
+                                "WMI hotkey toggle_win_lock aborted: read_win_lock failed: {err}"
+                            );
+                            return;
+                        }
+                    };
+                    self.record_daemon_win_lock_write();
+                    match self.platform.set_win_lock(!cur) {
+                        Ok(()) => self.record_daemon_win_lock_write(),
+                        Err(err) => {
+                            tracing::warn!(key_id, "WMI hotkey toggle_win_lock failed: {err}");
+                        }
                     }
                 }
             }
@@ -1325,15 +1430,20 @@ impl LiveUccdBackend {
     /// Applies an already-validated [`SleepStateStore`] snapshot into RAM without deleting it (`FULL-27-01`).
     pub fn load_sleep_state_from(&self, store: &SleepStateStore) -> bool {
         if let Ok(Some(state)) = store.load() {
+            self.sleep_state_pending_clear.store(true, Ordering::SeqCst);
+            if !state.was_active {
+                return false;
+            }
             let _ = self
                 .write_rw(&self.power_policy)
                 .set_manual_mode(&state.manual_mode);
             if self.water_cooler_available.load(Ordering::SeqCst) {
                 self.water_cooler_enabled
                     .store(state.cooler_enabled, Ordering::SeqCst);
+                self.water_cooler_user_disabled
+                    .store(!state.cooler_enabled, Ordering::SeqCst);
             }
             self.lock_mutex(&self.lightbar_ctrl).skip_welcome();
-            self.sleep_state_pending_clear.store(true, Ordering::SeqCst);
             return true;
         }
         false
@@ -1421,22 +1531,15 @@ impl LiveUccdBackend {
         }
         let prime_ms = prime_started.elapsed().as_millis();
 
-        let (kb_states, lb_val, pd_val, fn_lock_saved) = {
+        let (kb_states, lb_val, pd_val) = {
             let s = self.read_rw(&self.settings);
             (
                 s.keyboard_backlight_states.clone(),
                 s.lightbar.clone(),
                 s.power_devices.clone(),
-                s.fn_lock_enabled,
             )
         };
-        if let Some(fn_lock) = fn_lock_saved {
-            if let Some(path) = self.discover_fn_lock_path() {
-                if !self.shutting_down.load(Ordering::SeqCst) {
-                    let _ = self.sysfs.write(&path, if fn_lock { "1" } else { "0" });
-                }
-            }
-        }
+        self.restore_fn_lock_from_settings();
 
         let kbd_started = Instant::now();
         {
@@ -1494,7 +1597,7 @@ impl LiveUccdBackend {
             let _ = self.tick_fans_once();
         }
         if !self.shutting_down.load(Ordering::SeqCst) {
-            self.sync_mode_button_ec_enable(false);
+            self.sync_mode_button_ec_enable(true);
             self.mark_startup_degraded(false);
             self.set_activation_pending(false);
         }
@@ -1565,6 +1668,73 @@ impl LiveUccdBackend {
         }
         self.record_nvidia_baseline_if_needed(&snap);
         *self.write_rw(&self.latest_telemetry) = Some(snap.clone());
+        if self.nvml_ctgp_reapply_pending.load(Ordering::SeqCst) {
+            if !self.capabilities.device.ctgp_supported {
+                self.nvml_ctgp_reapply_pending
+                    .store(false, Ordering::SeqCst);
+                self.nvml_ctgp_reapply_failures.store(0, Ordering::SeqCst);
+            } else if self.hardware_activated.load(Ordering::SeqCst)
+                && !self.hardware_activation_pending.load(Ordering::SeqCst)
+                && !self.write_aborted_by_shutdown()
+                && !ucc_config::is_read_only_preview()
+            {
+                let has_dgpu_bdf = snap.dgpu.as_ref().and_then(|d| d.bdf.as_ref()).is_some();
+                let has_nvml = self.nvml_wrapper().is_some();
+                let has_baseline = self
+                    .lock_mutex(&self.nvidia_default_power_limit_w)
+                    .is_some()
+                    || snap.dgpu.as_ref().is_some_and(|d| {
+                        d.default_power_limit_w.is_some() || d.max_power_limit_w.is_some()
+                    });
+                if has_dgpu_bdf && has_nvml && has_baseline {
+                    let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+                    if self.nvml_ctgp_reapply_pending.load(Ordering::SeqCst) {
+                        let desired_offset = self.read_rw(&self.active_profile).nvidia_ctgp_offset;
+                        let already_applied = self.lock_mutex(&self.nvidia_power_offset).is_some();
+                        match desired_offset {
+                            None => {
+                                self.nvml_ctgp_reapply_pending
+                                    .store(false, Ordering::SeqCst);
+                                self.nvml_ctgp_reapply_failures.store(0, Ordering::SeqCst);
+                            }
+                            Some(_) if already_applied => {
+                                self.nvml_ctgp_reapply_pending
+                                    .store(false, Ordering::SeqCst);
+                                self.nvml_ctgp_reapply_failures.store(0, Ordering::SeqCst);
+                            }
+                            Some(offset) => {
+                                if self.set_nvidia_power_offset_internal(offset) {
+                                    self.nvml_ctgp_reapply_pending
+                                        .store(false, Ordering::SeqCst);
+                                    self.nvml_ctgp_reapply_failures.store(0, Ordering::SeqCst);
+                                } else {
+                                    let failures = self
+                                        .nvml_ctgp_reapply_failures
+                                        .fetch_add(1, Ordering::SeqCst)
+                                        .saturating_add(1);
+                                    if failures >= 5 {
+                                        self.nvml_ctgp_reapply_pending
+                                            .store(false, Ordering::SeqCst);
+                                        tracing::warn!(
+                                            offset,
+                                            attempts = failures,
+                                            "Deferred NVML cTGP offset reapply failed after {} attempts; giving up",
+                                            failures
+                                        );
+                                    } else {
+                                        tracing::debug!(
+                                            offset,
+                                            attempt = failures,
+                                            "Deferred NVML cTGP offset reapply failed; will retry"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         snap
     }
 
@@ -1632,7 +1802,36 @@ impl LiveUccdBackend {
         if !self.is_lid_closed() {
             self.restore_lid_lighting();
         }
+        self.restore_fn_lock_from_settings();
         self.sync_mode_button_ec_enable(false);
+    }
+
+    /// Restores persisted `settings.fnLockEnabled` via sysfs when present, falling back to
+    /// `PlatformBackend::set_fn_lock`.
+    pub(super) fn restore_fn_lock_from_settings(&self) {
+        if ucc_config::is_read_only_preview()
+            || self.is_vendor_unsupported()
+            || self.write_aborted_by_shutdown()
+        {
+            return;
+        }
+        let Some(fn_lock) = self.read_rw(&self.settings).fn_lock_enabled else {
+            return;
+        };
+        if let Some(path) = self.discover_fn_lock_path() {
+            if let Err(err) = self.sysfs.write(&path, if fn_lock { "1" } else { "0" }) {
+                tracing::warn!(
+                    "Failed restoring fn_lock via sysfs ({}): {err}",
+                    path.display()
+                );
+            }
+        } else if self.platform.is_available() {
+            if let Err(err) = self.platform.set_fn_lock(fn_lock) {
+                if !matches!(err, ucc_hardware::PlatformError::Unsupported(_)) {
+                    tracing::warn!("Failed restoring fn_lock via platform backend: {err}");
+                }
+            }
+        }
     }
 
     pub fn config_recovered_at_startup(&self) -> bool {
@@ -1662,41 +1861,42 @@ impl LiveUccdBackend {
     pub fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
         self.fan_control_enabled.store(false, Ordering::SeqCst);
-        if ucc_config::is_read_only_preview() || self.is_vendor_unsupported() {
-            if let Some(handle) = self.take_nvml_init_handle() {
-                join_thread_with_deadline(
-                    "uccd-nvml-init",
-                    handle,
-                    Instant::now() + std::time::Duration::from_millis(500),
+        if !ucc_config::is_read_only_preview() && !self.is_vendor_unsupported() {
+            *self.lock_mutex(&self.temporary_fan_curves) = None;
+            if let Err(err) = self.platform.set_mode_enable(false) {
+                if !matches!(err, ucc_hardware::PlatformError::Unsupported(_)) {
+                    tracing::warn!(
+                        "Failed to disable EC mode-enable (0x0741 BIT(0)) during shutdown: {err}"
+                    );
+                }
+            }
+            let auto_res = {
+                let mut ctrl = self.lock_mutex(&self.fan_controller);
+                ctrl.clear_temporary_curves();
+                ctrl.restore_auto(self.platform.as_ref())
+                    .map_err(|e| e.to_string())
+            };
+            if let Err(err) = auto_res {
+                tracing::warn!(
+                    "Failed to restore fans to firmware auto control during shutdown: {err}"
                 );
             }
-            return;
+            if !self.shutdown_wait_expired.load(Ordering::SeqCst) {
+                let _ = self.restore_cpu_defaults();
+            }
+            self.lock_mutex(&self.cooler_controller).on_disconnected();
+            self.water_cooler_connected.store(false, Ordering::SeqCst);
+            self.sync_water_cooler_pwup(false);
+            if !self.shutdown_wait_expired.load(Ordering::SeqCst) {
+                let _ = self.lock_mutex(&self.lightbar_ctrl).shutdown();
+                self.lightbar_animating.store(false, Ordering::SeqCst);
+            }
         }
-        if !self.shutdown_wait_expired.load(Ordering::SeqCst) {
-            let _ = self.restore_cpu_defaults();
-        }
-        self.lock_mutex(&self.cooler_controller).on_disconnected();
-        self.water_cooler_connected.store(false, Ordering::SeqCst);
-        self.sync_water_cooler_pwup(false);
-        if !self.shutdown_wait_expired.load(Ordering::SeqCst) {
-            let _ = self.lock_mutex(&self.lightbar_ctrl).shutdown();
-            self.lightbar_animating.store(false, Ordering::SeqCst);
-        }
-        *self.lock_mutex(&self.temporary_fan_curves) = None;
-        if let Err(err) = self.platform.set_mode_enable(false) {
-            tracing::warn!(
-                "Failed to disable EC mode-enable (0x0741 BIT(0)) during shutdown: {err}"
-            );
-        }
-        let auto_res = {
-            let mut ctrl = self.lock_mutex(&self.fan_controller);
-            ctrl.clear_temporary_curves();
-            ctrl.restore_auto(self.platform.as_ref())
-                .map_err(|e| e.to_string())
-        };
-        if let Err(err) = auto_res {
-            tracing::warn!(
-                "Failed to restore fans to firmware auto control during shutdown: {err}"
+        if let Some(handle) = self.take_nvml_init_handle() {
+            join_thread_with_deadline(
+                "uccd-nvml-init",
+                handle,
+                Instant::now() + std::time::Duration::from_millis(500),
             );
         }
     }

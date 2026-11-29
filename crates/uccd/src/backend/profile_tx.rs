@@ -8,6 +8,7 @@ use super::{
 };
 use std::path::Path;
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 use tracing::{debug, warn};
 use ucc_config::{
     default_high_performance_profile, default_max_energy_save_profile, default_office_profile,
@@ -19,6 +20,17 @@ use ucc_lighting::LightbarPowerMode;
 
 const MAX_CUSTOM_PROFILES: usize = 64;
 const MAX_PROFILE_JSON_BYTES: usize = 1024 * 1024;
+const RECONCILE_FAIL_BASE_BACKOFF_MS: u64 = 1_000;
+const RECONCILE_FAIL_MAX_BACKOFF_MS: u64 = 30_000;
+
+pub(super) struct ReconcileFailureBackoff {
+    consecutive_failures: u32,
+    next_retry_at: Instant,
+    state_key: String,
+    effective_mode: ProfileState,
+    commit_epoch: u64,
+    failed_profile: UccProfile,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum TempProfileOp {
@@ -428,6 +440,7 @@ impl LiveUccdBackend {
 
         // Preserve explicit user disablement and runtime enablement across profile reconciles.
         if profile.fan.enable_water_cooler
+            && self.water_cooler_available.load(Ordering::SeqCst)
             && !self.water_cooler_user_disabled.load(Ordering::SeqCst)
         {
             self.water_cooler_enabled.store(true, Ordering::SeqCst);
@@ -1168,6 +1181,16 @@ impl LiveUccdBackend {
             return ApplyOutcome::Committed;
         }
 
+        let tx_id = self
+            .next_profile_tx_id
+            .fetch_add(1, Ordering::SeqCst)
+            .saturating_add(1);
+        let _tx_guard = InFlightTxGuard {
+            backend: self,
+            tx_id,
+        };
+        let start_epoch = self.profile_commit_epoch.load(Ordering::SeqCst);
+
         let mut undo = TxUndo::default();
 
         let target_odm_code = match profile.odm_profile_name {
@@ -1298,17 +1321,8 @@ impl LiveUccdBackend {
         .then(|| self.get_display_brightness_impl())
         .filter(|&b| b >= 0);
         undo.prev_webcam = (profile.webcam.use_status && self.webcam_sw_available_impl())
-            .then(|| self.platform.read_webcam().unwrap_or(false));
-
-        let tx_id = self
-            .next_profile_tx_id
-            .fetch_add(1, Ordering::SeqCst)
-            .saturating_add(1);
-        let _tx_guard = InFlightTxGuard {
-            backend: self,
-            tx_id,
-        };
-        let start_epoch = self.profile_commit_epoch.load(Ordering::SeqCst);
+            .then(|| self.platform.read_webcam().ok())
+            .flatten();
 
         if self.shutting_down.load(Ordering::SeqCst) {
             return ApplyOutcome::Failed;
@@ -1698,7 +1712,13 @@ impl LiveUccdBackend {
                     return self.abort_apply_on_shutdown(undo);
                 }
                 if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
-                    return self.reconcile_to_latest_committed(undo);
+                    if matches!(
+                        self.reconcile_to_latest_committed(undo),
+                        ApplyOutcome::Failed
+                    ) {
+                        warn!(profile_id = %profile.id, "reconcile_to_latest_committed failed after charging error");
+                    }
+                    return ApplyOutcome::Failed;
                 }
                 warn!(
                     profile_id = %profile.id,
@@ -1712,9 +1732,15 @@ impl LiveUccdBackend {
         }
         let post_phase2_charging_seq = self.charging_write_seq.load(Ordering::SeqCst);
 
-        undo.prev_ctgp = committed_profile
+        let prev_active_had_ctgp = self
+            .read_rw(&self.active_profile)
             .nvidia_ctgp_offset
-            .and_then(|_| self.read_ctgp_baseline());
+            .is_some();
+        let target_ctgp_offset = committed_profile
+            .nvidia_ctgp_offset
+            .or_else(|| prev_active_had_ctgp.then_some(0));
+
+        undo.prev_ctgp = target_ctgp_offset.and_then(|_| self.read_ctgp_baseline());
         undo.prev_kb = if Self::profile_has_keyboard(&committed_profile) {
             self.snapshot_keyboard_rollback()
         } else {
@@ -1728,8 +1754,8 @@ impl LiveUccdBackend {
             return self.reconcile_to_latest_committed(undo);
         }
 
-        // Phase 2e: NVIDIA cTGP
-        if let Some(offset) = committed_profile.nvidia_ctgp_offset {
+        // Phase 2e: NVIDIA cTGP (also reset to 0 when transitioning Some(X) -> None)
+        if let Some(offset) = target_ctgp_offset {
             if !self.is_vendor_unsupported()
                 && !ucc_config::is_read_only_preview()
                 && self.has_ctgp_controller()
@@ -1739,7 +1765,13 @@ impl LiveUccdBackend {
                         return self.abort_apply_on_shutdown(undo);
                     }
                     if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
-                        return self.reconcile_to_latest_committed(undo);
+                        if matches!(
+                            self.reconcile_to_latest_committed(undo),
+                            ApplyOutcome::Failed
+                        ) {
+                            warn!(profile_id = %profile.id, "reconcile_to_latest_committed failed after cTGP baseline error");
+                        }
+                        return ApplyOutcome::Failed;
                     }
                     warn!(
                         profile_id = %profile.id,
@@ -1760,7 +1792,13 @@ impl LiveUccdBackend {
                         return self.abort_apply_on_shutdown(undo);
                     }
                     if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
-                        return self.reconcile_to_latest_committed(undo);
+                        if matches!(
+                            self.reconcile_to_latest_committed(undo),
+                            ApplyOutcome::Failed
+                        ) {
+                            warn!(profile_id = %profile.id, "reconcile_to_latest_committed failed after cTGP error");
+                        }
+                        return ApplyOutcome::Failed;
                     }
                     warn!(
                         profile_id = %profile.id,
@@ -1808,7 +1846,13 @@ impl LiveUccdBackend {
                             return self.abort_apply_on_shutdown(undo);
                         }
                         if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
-                            return self.reconcile_to_latest_committed(undo);
+                            if matches!(
+                                self.reconcile_to_latest_committed(undo),
+                                ApplyOutcome::Failed
+                            ) {
+                                warn!(profile_id = %profile.id, "reconcile_to_latest_committed failed after Dynamic Boost error");
+                            }
+                            return ApplyOutcome::Failed;
                         }
                         warn!(
                             profile_id = %profile.id,
@@ -1842,11 +1886,14 @@ impl LiveUccdBackend {
                     undo.wrote_kb = applied && undo.prev_kb.is_some();
                 }
                 Err(()) => {
+                    undo.wrote_kb = undo.prev_kb.is_some();
+                    if self.shutting_down.load(Ordering::SeqCst) {
+                        return self.abort_apply_on_shutdown(undo);
+                    }
                     warn!(
                         profile_id = %profile.id,
                         "Profile apply failed: keyboard backlight hardware write error"
                     );
-                    undo.wrote_kb = undo.prev_kb.is_some();
                     if !self.rollback_tx(undo, Some(start_epoch)) {
                         warn!(profile_id = %profile.id, "Profile transaction rollback reported incomplete restoration");
                     }
@@ -1923,7 +1970,7 @@ impl LiveUccdBackend {
                 return ApplyOutcome::Failed;
             }
             if self.ctgp_write_seq.load(Ordering::SeqCst) != post_phase2_ctgp_seq {
-                let ctgp_ok = if let Some(offset) = committed_profile.nvidia_ctgp_offset {
+                let ctgp_ok = if let Some(offset) = target_ctgp_offset {
                     if !self.is_vendor_unsupported()
                         && !ucc_config::is_read_only_preview()
                         && self.has_ctgp_controller()
@@ -2047,8 +2094,8 @@ impl LiveUccdBackend {
                 }
             }
 
-            self.apply_fan_and_device_state_locked(&committed_profile, false);
             *self.write_rw(&self.active_profile) = committed_profile.clone();
+            self.apply_fan_and_device_state_locked(&committed_profile, false);
 
             // Atomically update `temp_profile_name` under `hw_reconcile_lock`.
             match &temp_profile_op {
@@ -2081,7 +2128,7 @@ impl LiveUccdBackend {
             } else {
                 self.snapshot_unmanaged_odm_baseline(tx_id)
             };
-            let hw_ctgp = if committed_profile.nvidia_ctgp_offset.is_some() {
+            let hw_ctgp = if target_ctgp_offset.is_some() {
                 let mut inflight = self.lock_mutex(&self.in_flight_ctgp_baselines);
                 inflight.retain(|(id, _)| *id == tx_id);
                 drop(inflight);
@@ -2169,48 +2216,82 @@ impl LiveUccdBackend {
 
         let prev_state = self.lock_mutex(&self.last_power_state).clone();
         let state_changed = prev_state.as_deref() != Some(state_str.as_str());
+        let prev_effective = *self.lock_mutex(&self.last_effective_mode);
+        let effective_changed = prev_effective != Some(effective_mode);
+        let wc_uses_effective_fallback = decision.profile_state == ProfileState::Wc
+            && !self
+                .read_rw(&self.settings)
+                .state_map
+                .get("power_wc")
+                .is_some_and(|id| !id.is_empty());
+        let effective_profile_changed = wc_uses_effective_fallback && effective_changed;
         let has_temp_profile = self.read_rw(&self.temp_profile_name).is_some();
         let prev_applied_state = self.lock_mutex(&self.last_applied_profile_state).clone();
         // Skip periodic 200ms state_map overwrite while a temporary profile override is active
         // and neither the power state changed nor a forced re-apply was requested.
-        let profile_pending = if has_temp_profile && !state_changed && !force_apply {
-            false
-        } else {
-            force_apply
-                || state_changed
-                || prev_applied_state.as_deref() != Some(state_str.as_str())
-        };
-        let prev_effective = *self.lock_mutex(&self.last_effective_mode);
-        let effective_changed = prev_effective != Some(effective_mode);
+        let profile_pending =
+            if has_temp_profile && !state_changed && !effective_profile_changed && !force_apply {
+                false
+            } else {
+                force_apply
+                    || state_changed
+                    || effective_profile_changed
+                    || prev_applied_state.as_deref() != Some(state_str.as_str())
+            };
         let prev_policy = self.lock_mutex(&self.last_policy_json).clone();
         let policy_changed = prev_policy.as_deref() != Some(policy_json.as_str());
         let prev_pd_rev = *self.lock_mutex(&self.last_power_device_revision);
         let pd_changed = prev_pd_rev != Some(pd_rev);
         let cpu_overlay_pending =
             *self.lock_mutex(&self.cpu_policy_applied_rev) != Some((pd_rev, effective_mode));
+        let already_backing_off_effective = self
+            .lock_mutex(&self.reconcile_backoff)
+            .as_ref()
+            .is_some_and(|e| e.effective_mode == effective_mode);
+        let effective_changed_for_side_effects =
+            effective_changed && !already_backing_off_effective;
 
-        if force_apply || effective_changed {
+        if force_apply || effective_changed_for_side_effects {
             let lb_mode = match effective_mode {
                 ProfileState::Ac | ProfileState::Wc => LightbarPowerMode::Ac,
                 ProfileState::TypeC => LightbarPowerMode::TypeC,
                 ProfileState::Bat => LightbarPowerMode::Bat,
             };
             self.lock_mutex(&self.lightbar_ctrl).set_power_mode(lb_mode);
+        }
+        if force_apply || effective_changed {
             *self.lock_mutex(&self.last_effective_mode) = Some(effective_mode);
         }
 
+        let already_backing_off_state = self
+            .lock_mutex(&self.reconcile_backoff)
+            .as_ref()
+            .is_some_and(|e| e.state_key == state_str);
+
         if state_changed {
             *self.lock_mutex(&self.last_power_state) = Some(state_str.clone());
-            if prev_state.is_some() {
+            if prev_state.is_some() && !already_backing_off_state {
                 self.emit_signal(DbusSignalEvent::PowerStateChanged {
                     state: state_str.clone(),
                 });
             }
         }
 
+        if prev_state.is_none() || force_apply {
+            *self.lock_mutex(&self.reconcile_backoff) = None;
+        } else if state_changed || effective_profile_changed {
+            let mut slot = self.lock_mutex(&self.reconcile_backoff);
+            if slot
+                .as_ref()
+                .is_some_and(|e| e.state_key != state_str || e.effective_mode != effective_mode)
+            {
+                *slot = None;
+            }
+        }
+
         let mut applied_profile_now = false;
         if profile_pending {
-            let temp_op = if state_changed || force_apply {
+            let temp_op = if state_changed || effective_profile_changed || force_apply {
                 TempProfileOp::Clear
             } else {
                 TempProfileOp::Keep
@@ -2239,9 +2320,27 @@ impl LiveUccdBackend {
                         }
                     }
                 };
+                if !force_apply {
+                    let now = Instant::now();
+                    let cur_epoch = self.profile_commit_epoch.load(Ordering::SeqCst);
+                    let mut slot = self.lock_mutex(&self.reconcile_backoff);
+                    if let Some(entry) = slot.as_ref() {
+                        if entry.state_key == apply_state
+                            && entry.effective_mode == dec.effective
+                            && entry.commit_epoch == cur_epoch
+                            && entry.failed_profile == target_profile
+                        {
+                            if now < entry.next_retry_at {
+                                break;
+                            }
+                        } else {
+                            *slot = None;
+                        }
+                    }
+                }
                 match self.apply_profile_internal(
                     &target_profile,
-                    prev_state.is_some() || state_changed,
+                    prev_state.is_some() || state_changed || effective_profile_changed,
                     None,
                     None,
                     None,
@@ -2249,6 +2348,7 @@ impl LiveUccdBackend {
                     temp_op.clone(),
                 ) {
                     ApplyOutcome::Committed => {
+                        *self.lock_mutex(&self.reconcile_backoff) = None;
                         let decision_matches =
                             self.current_decision().profile_state.as_str() == apply_state;
                         let stored_matches = {
@@ -2273,6 +2373,7 @@ impl LiveUccdBackend {
                         self.set_mode_reapply_pending(true);
                     }
                     ApplyOutcome::SupersededReconciled => {
+                        *self.lock_mutex(&self.reconcile_backoff) = None;
                         applied_profile_now = true;
                         break;
                     }
@@ -2283,8 +2384,46 @@ impl LiveUccdBackend {
                     ApplyOutcome::Failed => {
                         *self.lock_mutex(&self.last_applied_profile_state) = None;
                         self.set_mode_reapply_pending(true);
+                        let cur_epoch = self.profile_commit_epoch.load(Ordering::SeqCst);
+                        let mut slot = self.lock_mutex(&self.reconcile_backoff);
+                        let prev_failures = slot
+                            .as_ref()
+                            .filter(|e| {
+                                e.state_key == apply_state
+                                    && e.effective_mode == dec.effective
+                                    && e.commit_epoch == cur_epoch
+                                    && e.failed_profile == target_profile
+                            })
+                            .map_or(0, |e| e.consecutive_failures);
+                        let failures = prev_failures.saturating_add(1);
+                        let backoff_ms = if failures <= 1 {
+                            0
+                        } else {
+                            let shift = failures.saturating_sub(2).min(5);
+                            (RECONCILE_FAIL_BASE_BACKOFF_MS << shift)
+                                .min(RECONCILE_FAIL_MAX_BACKOFF_MS)
+                        };
+                        *slot = Some(ReconcileFailureBackoff {
+                            consecutive_failures: failures,
+                            next_retry_at: Instant::now() + Duration::from_millis(backoff_ms),
+                            state_key: apply_state,
+                            effective_mode: dec.effective,
+                            commit_epoch: cur_epoch,
+                            failed_profile: target_profile,
+                        });
                         break;
                     }
+                }
+            }
+            if !applied_profile_now
+                && has_temp_profile
+                && (state_changed || effective_profile_changed)
+            {
+                if state_changed {
+                    *self.lock_mutex(&self.last_power_state) = prev_state.clone();
+                }
+                if effective_changed {
+                    *self.lock_mutex(&self.last_effective_mode) = prev_effective;
                 }
             }
         }
@@ -2294,11 +2433,11 @@ impl LiveUccdBackend {
         }
 
         let _ = physical_fallback_mode;
-        if force_apply || effective_changed || pd_changed || cpu_overlay_pending {
-            if force_apply || effective_changed || pd_changed {
+        if force_apply || effective_changed_for_side_effects || pd_changed || cpu_overlay_pending {
+            if force_apply || effective_changed_for_side_effects || pd_changed {
                 self.power_devices.apply(effective_mode.mode_name());
                 *self.lock_mutex(&self.last_power_device_revision) = Some(pd_rev);
-                if prev_pd_rev.is_some() && (pd_changed || effective_changed) {
+                if prev_pd_rev.is_some() && (pd_changed || effective_changed_for_side_effects) {
                     self.emit_signal(DbusSignalEvent::PowerDeviceStatusChanged {
                         json: self.power_devices.status().to_string(),
                     });
@@ -2330,16 +2469,24 @@ impl LiveUccdBackend {
         applied_profile_now
     }
 
-    fn sync_saved_profile_wc_flag(&self, wc_on: bool) {
+    fn sync_saved_profile_wc_flag(&self, wc_on: bool, prev_enabled: bool) {
         self.water_cooler_user_disabled
             .store(!wc_on, Ordering::SeqCst);
-        if self.water_cooler_available.load(Ordering::SeqCst) {
+        let new_enabled = if self.water_cooler_available.load(Ordering::SeqCst) {
             self.water_cooler_enabled.store(wc_on, Ordering::SeqCst);
-        }
+            wc_on
+        } else {
+            self.water_cooler_enabled.load(Ordering::SeqCst)
+        };
         let _ = self.update_settings(|s| {
             s.water_cooler_enabled = Some(wc_on);
             Some(())
         });
+        if new_enabled != prev_enabled {
+            self.emit_signal(DbusSignalEvent::WaterCoolerStatusChanged {
+                status: if new_enabled { "enabled" } else { "disabled" }.to_string(),
+            });
+        }
     }
 
     pub(super) fn persist_or_reapply_custom_profile(
@@ -2393,6 +2540,12 @@ impl LiveUccdBackend {
                     return false;
                 };
                 if self.read_rw(&self.active_profile).id == prof.id {
+                    let prev_stored_wc = self
+                        .read_rw(&self.settings)
+                        .profiles
+                        .get(&prof.id)
+                        .map(|p| p.fan.enable_water_cooler);
+                    let prev_wc_enabled = self.water_cooler_enabled.load(Ordering::SeqCst);
                     match self.apply_profile_internal(
                         &prof,
                         true,
@@ -2403,7 +2556,12 @@ impl LiveUccdBackend {
                         TempProfileOp::Keep,
                     ) {
                         ApplyOutcome::Committed => {
-                            self.sync_saved_profile_wc_flag(prof.fan.enable_water_cooler);
+                            if prev_stored_wc != Some(prof.fan.enable_water_cooler) {
+                                self.sync_saved_profile_wc_flag(
+                                    prof.fan.enable_water_cooler,
+                                    prev_wc_enabled,
+                                );
+                            }
                             return true;
                         }
                         ApplyOutcome::SupersededReconciled => continue,

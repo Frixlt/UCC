@@ -575,14 +575,27 @@ fn full_wmi_hotkey_remapper_persists_validates_and_reverts_fn_f2_win_lock() {
         backend.handle_wmi_hotkey_action("fn_f4", "emit_key_f15", fn_f4_evt, Some(&uinput));
         assert_eq!(uinput.emitted_keys(), vec![152, 185]);
 
-        // Camera (0x00D0) -> toggle_webcam
+        // Camera (0x00D0 WEBCAM_OFF) -> toggle_webcam syncs profile without double-toggling EC hardware.
         assert!(backend.set_webcam(true));
+        platform.clear_journal();
         let cam_evt = UwccWmiEvent {
             timestamp_ns: 3,
             code: 0x00D0,
             payload: 0,
         };
         backend.handle_wmi_hotkey_action("camera", "toggle_webcam", cam_evt, Some(&uinput));
+        let active_after_cam: Value =
+            serde_json::from_str(&backend.get_active_profile_json()).unwrap();
+        assert_eq!(active_after_cam["webcam"]["status"].as_bool(), Some(false));
+        assert!(
+            !platform
+                .journal()
+                .iter()
+                .any(|w| matches!(w, PlatformWrite::SetWebcam(_))),
+            "camera 0x00D0 must not double-toggle EC webcam"
+        );
+        // Non-camera key (fn_f4) -> toggle_webcam toggles software webcam directly.
+        backend.handle_wmi_hotkey_action("fn_f4", "toggle_webcam", fn_f4_evt, Some(&uinput));
         assert!(!backend.get_webcam_sw_status());
     }
 
@@ -604,4 +617,339 @@ fn full_wmi_hotkey_remapper_persists_validates_and_reverts_fn_f2_win_lock() {
             .contains(&PlatformWrite::SetModeEnable(false)));
         assert_eq!(backend.get_mode_button_action(), "firmware");
     }
+}
+
+#[test]
+fn temp_profile_isolates_overview_toggles_from_persisted_profile() {
+    use ucc_core::UccProfile;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sysfs = Arc::new(MockSysfs::new());
+    let (backend, _platform, _lighting) = build_backend(tmp.path(), Arc::clone(&sysfs));
+    backend.activate_hardware();
+
+    let office_id = default_office_profile().id;
+    let quiet_id = default_quiet_profile().id;
+
+    // Persist baseline settings.json with AC mapped to Office.
+    assert!(backend.set_state_map("power_ac", &office_id));
+    let settings_path = tmp.path().join("settings.json");
+    let disk_before = ConfigManager::load_from_path(&settings_path).unwrap();
+    let before_quiet = disk_before
+        .profiles
+        .get(&quiet_id)
+        .expect("quiet profile must exist on disk")
+        .clone();
+    let before_office = disk_before
+        .profiles
+        .get(&office_id)
+        .expect("office profile must exist on disk")
+        .clone();
+
+    // Activate temporary profile (Quiet).
+    assert!(backend.set_temp_profile(&quiet_id));
+    let active: UccProfile = serde_json::from_str(&backend.get_active_profile_json()).unwrap();
+    assert_eq!(active.id, quiet_id);
+
+    // Toggle all four Overview switches while temp_profile is active.
+    let target_webcam = !before_quiet.webcam.status;
+    let target_wc_enabled = !before_quiet.fan.enable_water_cooler;
+    let target_wc_auto = !before_quiet.fan.auto_control_wc;
+    let target_ctgp_offset = 25;
+
+    assert!(backend.set_webcam(target_webcam));
+    assert!(backend.enable_water_cooler(target_wc_enabled));
+    assert!(backend.set_water_cooler_auto_control(target_wc_auto));
+    assert!(backend.set_nvidia_power_offset(target_ctgp_offset));
+
+    // In-memory active_profile must reflect every toggle immediately.
+    let active_after: UccProfile =
+        serde_json::from_str(&backend.get_active_profile_json()).unwrap();
+    assert_eq!(active_after.id, quiet_id);
+    assert!(active_after.webcam.use_status);
+    assert_eq!(active_after.webcam.status, target_webcam);
+    assert_eq!(active_after.fan.enable_water_cooler, target_wc_enabled);
+    assert_eq!(active_after.fan.auto_control_wc, target_wc_auto);
+    assert_eq!(active_after.nvidia_ctgp_offset, Some(target_ctgp_offset));
+
+    // Persisted settings.profiles[active_id] (and mapped AC profile) on disk must remain untouched.
+    let disk_after = ConfigManager::load_from_path(&settings_path).unwrap();
+    let after_quiet = disk_after
+        .profiles
+        .get(&quiet_id)
+        .expect("quiet profile must still exist on disk");
+    assert_eq!(
+        after_quiet.webcam.status, before_quiet.webcam.status,
+        "set_webcam during temp_profile must not mutate settings.profiles[active_id] on disk"
+    );
+    assert_eq!(
+        after_quiet.fan.enable_water_cooler, before_quiet.fan.enable_water_cooler,
+        "enable_water_cooler during temp_profile must not mutate settings.profiles[active_id] on disk"
+    );
+    assert_eq!(
+        after_quiet.fan.auto_control_wc, before_quiet.fan.auto_control_wc,
+        "set_water_cooler_auto_control during temp_profile must not mutate settings.profiles[active_id] on disk"
+    );
+    assert_eq!(
+        after_quiet.nvidia_ctgp_offset, before_quiet.nvidia_ctgp_offset,
+        "set_nvidia_power_offset during temp_profile must not mutate settings.profiles[active_id] on disk"
+    );
+    assert_eq!(
+        disk_after.profiles.get(&office_id),
+        Some(&before_office),
+        "Mapped non-temp profile on disk must also remain untouched"
+    );
+}
+
+#[test]
+fn nvidia_power_offset_persists_across_daemon_restart() {
+    use ucc_core::UccProfile;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sysfs = Arc::new(MockSysfs::new());
+    let ctgp_path = tmp
+        .path()
+        .join("sys/devices/platform/tuxedo_nvidia_power_ctrl/ctgp_offset");
+
+    // First daemon session: apply a valid positive offset (0..=1000).
+    {
+        let (backend, _platform, _lighting) = build_backend(tmp.path(), Arc::clone(&sysfs));
+        backend.activate_hardware();
+
+        assert!(backend.get_nvidia_power_ctrl_available());
+        assert!(backend.set_nvidia_power_offset(25));
+        assert_eq!(sysfs.read(&ctgp_path).unwrap().trim(), "25");
+
+        let active: UccProfile = serde_json::from_str(&backend.get_active_profile_json()).unwrap();
+        assert_eq!(active.nvidia_ctgp_offset, Some(25));
+
+        // Out-of-range offset (> 1000) must be rejected without mutating hardware or persisted offset.
+        assert!(!backend.set_nvidia_power_offset(1001));
+        assert_eq!(sysfs.read(&ctgp_path).unwrap().trim(), "25");
+    }
+
+    // Second daemon session: build_backend re-seeds sysfs ctgp_offset to "10" (simulating reboot),
+    // and activate_hardware() must restore the persisted offset (25) from settings.json.
+    {
+        let (backend, _platform, _lighting) = build_backend(tmp.path(), Arc::clone(&sysfs));
+        assert_eq!(sysfs.read(&ctgp_path).unwrap().trim(), "10");
+        backend.activate_hardware();
+
+        let active: UccProfile = serde_json::from_str(&backend.get_active_profile_json()).unwrap();
+        assert_eq!(
+            active.nvidia_ctgp_offset,
+            Some(25),
+            "Persisted nvidia_ctgp_offset must survive daemon restart"
+        );
+        assert_eq!(
+            sysfs.read(&ctgp_path).unwrap().trim(),
+            "25",
+            "activate_hardware() must re-apply persisted nvidia_ctgp_offset to sysfs"
+        );
+    }
+}
+
+#[test]
+fn apply_profile_accepts_tcc_105_and_rejects_tcc_106() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sysfs = Arc::new(MockSysfs::new());
+    let (backend, platform, _lighting) = build_backend(tmp.path(), Arc::clone(&sysfs));
+    backend.activate_hardware();
+
+    // TCC 105 C -> set_tcc_offset(0) must apply cleanly.
+    let mut prof_105 = default_office_profile();
+    prof_105.cpu.max_temp_c = Some(105);
+    platform.clear_journal();
+    assert!(
+        backend.apply_profile(&serde_json::to_string(&prof_105).unwrap()),
+        "apply_profile with cpu.max_temp_c = 105 C must succeed"
+    );
+    assert_eq!(
+        platform.read_tcc_offset().unwrap(),
+        0,
+        "105 C must write TCC offset 0"
+    );
+    assert!(platform.journal().contains(&PlatformWrite::SetTccOffset(0)));
+
+    // TCC 106 C -> must be rejected by apply_profile without altering hardware TCC offset.
+    let mut prof_106 = default_office_profile();
+    prof_106.cpu.max_temp_c = Some(106);
+    platform.clear_journal();
+    assert!(
+        !backend.apply_profile(&serde_json::to_string(&prof_106).unwrap()),
+        "apply_profile with cpu.max_temp_c = 106 C must be rejected"
+    );
+    assert_eq!(
+        platform.read_tcc_offset().unwrap(),
+        0,
+        "Rejected 106 C profile must not alter hardware TCC offset"
+    );
+}
+
+#[test]
+fn wmi_hotkey_edge_cases_disabled_toggle_win_lock_f13_to_f20_and_mode_button_lock_screen() {
+    use ucc_hardware::{MockUinputEmitter, UwccWmiEvent};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sysfs = Arc::new(MockSysfs::new());
+
+    let fn_f2_evt = UwccWmiEvent {
+        timestamp_ns: 10,
+        code: 0x00A5,
+        payload: 0,
+    };
+    let fn_f4_evt = UwccWmiEvent {
+        timestamp_ns: 11,
+        code: 0x00A4,
+        payload: 0,
+    };
+
+    {
+        let (backend, platform, _lighting) = build_backend(tmp.path(), Arc::clone(&sysfs));
+        backend.activate_hardware();
+
+        // 1. "disabled" on "fn_f2" reverts EC win_lock to false with zero uinput emissions.
+        platform.set_mock_win_lock(true);
+        platform.clear_journal();
+        let uinput = MockUinputEmitter::new();
+        backend.handle_wmi_hotkey_action("fn_f2", "disabled", fn_f2_evt, Some(&uinput));
+        assert!(
+            !platform.read_win_lock().unwrap(),
+            "disabled on fn_f2 must revert EC win_lock to false"
+        );
+        assert!(platform
+            .journal()
+            .contains(&PlatformWrite::SetWinLock(false)));
+        assert!(
+            uinput.emitted_keys().is_empty(),
+            "disabled on fn_f2 must emit zero uinput keys"
+        );
+
+        // 2. "toggle_win_lock" is a no-op on "fn_f2" and toggles EC win_lock on "fn_f4".
+        platform.set_mock_win_lock(true);
+        platform.clear_journal();
+        backend.handle_wmi_hotkey_action("fn_f2", "toggle_win_lock", fn_f2_evt, Some(&uinput));
+        assert!(
+            platform.read_win_lock().unwrap(),
+            "toggle_win_lock on fn_f2 must be a no-op"
+        );
+        assert!(
+            platform.journal().is_empty(),
+            "toggle_win_lock on fn_f2 must not issue EC writes"
+        );
+        assert!(uinput.emitted_keys().is_empty());
+
+        platform.clear_journal();
+        backend.handle_wmi_hotkey_action("fn_f4", "toggle_win_lock", fn_f4_evt, Some(&uinput));
+        assert!(
+            !platform.read_win_lock().unwrap(),
+            "toggle_win_lock on fn_f4 must toggle true -> false"
+        );
+        assert!(platform
+            .journal()
+            .contains(&PlatformWrite::SetWinLock(false)));
+
+        platform.clear_journal();
+        backend.handle_wmi_hotkey_action("fn_f4", "toggle_win_lock", fn_f4_evt, Some(&uinput));
+        assert!(
+            platform.read_win_lock().unwrap(),
+            "toggle_win_lock on fn_f4 must toggle false -> true"
+        );
+        assert!(platform
+            .journal()
+            .contains(&PlatformWrite::SetWinLock(true)));
+        assert!(uinput.emitted_keys().is_empty());
+
+        // 3. emit_key_f13..=emit_key_f20 emit Linux keycodes 183..=190.
+        let fkey_uinput = MockUinputEmitter::new();
+        for f_num in 13u16..=20u16 {
+            let action = format!("emit_key_f{f_num}");
+            backend.handle_wmi_hotkey_action("fn_f4", &action, fn_f4_evt, Some(&fkey_uinput));
+        }
+        assert_eq!(
+            fkey_uinput.emitted_keys(),
+            (183..=190).collect::<Vec<_>>(),
+            "emit_key_f13..=emit_key_f20 must emit keycodes 183..=190"
+        );
+
+        // 4. Setting mode_button to "lock_screen" stays consistent with get_mode_button_action().
+        platform.clear_journal();
+        assert!(backend.set_hotkey_action("mode_button".into(), "lock_screen".into()));
+        assert!(platform
+            .journal()
+            .contains(&PlatformWrite::SetModeEnable(true)));
+        let actions: Value = serde_json::from_str(&backend.get_hotkey_actions_json()).unwrap();
+        assert_eq!(actions["mode_button"].as_str(), Some("lock_screen"));
+        assert_eq!(
+            backend.get_mode_button_action(),
+            "lock_screen",
+            "get_mode_button_action() must reflect lock_screen set via set_hotkey_action"
+        );
+    }
+
+    // Verify mode_button -> lock_screen consistency survives daemon restart.
+    {
+        let (backend, _platform, _lighting) = build_backend(tmp.path(), Arc::clone(&sysfs));
+        backend.activate_hardware();
+        let actions: Value = serde_json::from_str(&backend.get_hotkey_actions_json()).unwrap();
+        assert_eq!(actions["mode_button"].as_str(), Some("lock_screen"));
+        assert_eq!(
+            backend.get_mode_button_action(),
+            "lock_screen",
+            "get_mode_button_action() must stay consistent with lock_screen after restart"
+        );
+    }
+}
+
+#[test]
+fn fn_f2_default_emits_key_prog3_for_win_lock_codes_and_lock_screen_falls_back_to_logind() {
+    use ucc_hardware::uwcc::wmi_events::{linux_key, wmi_code};
+    use ucc_hardware::{MockUinputEmitter, UwccWmiEvent};
+    use uccd::DbusSignalEvent;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sysfs = Arc::new(MockSysfs::new());
+    let (backend, platform, _lighting) = build_backend(tmp.path(), Arc::clone(&sysfs));
+    backend.activate_hardware();
+
+    // 1. fn_f2 in "default" mode must emit KEY_PROG3 (202) for both 0x0040 (WIN_LOCK_DISABLE)
+    //    and 0x0041 (WIN_LOCK_ENABLE).
+    let uinput = MockUinputEmitter::new();
+    let disable_evt = UwccWmiEvent {
+        timestamp_ns: 100,
+        code: wmi_code::WIN_LOCK_DISABLE,
+        payload: 0,
+    };
+    let enable_evt = UwccWmiEvent {
+        timestamp_ns: 200,
+        code: wmi_code::WIN_LOCK_ENABLE,
+        payload: 0,
+    };
+    backend.handle_wmi_hotkey_action("fn_f2", "default", disable_evt, Some(&uinput));
+    backend.handle_wmi_hotkey_action("fn_f2", "default", enable_evt, Some(&uinput));
+    assert_eq!(
+        uinput.emitted_keys(),
+        vec![linux_key::KEY_PROG3, linux_key::KEY_PROG3],
+        "fn_f2 default must emit KEY_PROG3 (202) for WIN_LOCK_DISABLE (0x0040) and WIN_LOCK_ENABLE (0x0041)"
+    );
+
+    // 2. fn_f2 -> lock_screen with uinput = None must revert EC win_lock and emit
+    //    DbusSignalEvent::LockSessionsRequested.
+    platform.set_mock_win_lock(true);
+    let mut rx = backend.subscribe_signals();
+    backend.handle_wmi_hotkey_action("fn_f2", "lock_screen", disable_evt, None);
+    assert!(
+        !platform.read_win_lock().unwrap(),
+        "fn_f2 -> lock_screen without uinput must still revert EC win_lock to false"
+    );
+    let mut saw_lock_sessions = false;
+    while let Ok(evt) = rx.try_recv() {
+        if matches!(evt, DbusSignalEvent::LockSessionsRequested) {
+            saw_lock_sessions = true;
+        }
+    }
+    assert!(
+        saw_lock_sessions,
+        "fn_f2 -> lock_screen with uinput = None must emit DbusSignalEvent::LockSessionsRequested"
+    );
 }

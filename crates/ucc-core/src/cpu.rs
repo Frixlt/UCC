@@ -319,6 +319,16 @@ impl ProfileCpu {
     }
 
     pub fn validate(&self, tdp_values: &[u32]) -> Result<(), ValidationError> {
+        if self.min_freq_khz.is_some() && self.min_freq_sentinel.is_some() {
+            return Err(ValidationError::Custom(
+                "scalingMinFrequency cannot set both concrete frequency and sentinel".to_string(),
+            ));
+        }
+        if self.max_freq_khz.is_some() && self.max_freq_sentinel.is_some() {
+            return Err(ValidationError::Custom(
+                "scalingMaxFrequency cannot set both concrete frequency and sentinel".to_string(),
+            ));
+        }
         self.to_limits(tdp_values).validate()?;
         for (field, sentinel) in [
             ("scalingMinFrequency", self.min_freq_sentinel),
@@ -345,5 +355,27 @@ impl ProfileCpu {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_cpu_rejects_simultaneous_freq_and_sentinel() {
+        let min_both = ProfileCpu {
+            min_freq_khz: Some(800_000),
+            min_freq_sentinel: Some(-1),
+            ..Default::default()
+        };
+        assert!(min_both.validate(&[]).is_err());
+
+        let max_both = ProfileCpu {
+            max_freq_khz: Some(3_200_000),
+            max_freq_sentinel: Some(-2),
+            ..Default::default()
+        };
+        assert!(max_both.validate(&[]).is_err());
     }
 }

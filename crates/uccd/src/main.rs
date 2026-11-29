@@ -8,6 +8,7 @@
 #![cfg_attr(not(windows), forbid(unsafe_code))]
 
 use nix::errno::Errno;
+use nix::fcntl::{Flock, FlockArg};
 use nix::libc;
 use nix::sys::signal::{kill, Signal};
 use nix::sys::stat::fstat;
@@ -120,7 +121,71 @@ fn verify_daemon_process(
     Ok(starttime)
 }
 
+fn candidate_pid_files(primary: &Path) -> Vec<PathBuf> {
+    let mut paths = vec![primary.to_path_buf()];
+    for fallback in [
+        PathBuf::from(RUNTIME_PID_FILE),
+        PathBuf::from(FALLBACK_SYSTEM_PID_FILE),
+    ] {
+        if !paths.contains(&fallback) {
+            paths.push(fallback);
+        }
+    }
+    if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") {
+        let runtime_path = PathBuf::from(runtime_dir);
+        if runtime_path.is_absolute() {
+            let p = runtime_path.join("uccd.pid");
+            if !paths.contains(&p) {
+                paths.push(p);
+            }
+        }
+    }
+    let user_run = PathBuf::from(format!("/run/user/{}/uccd.pid", geteuid().as_raw()));
+    if !paths.contains(&user_run) {
+        paths.push(user_run);
+    }
+    paths
+}
+
+fn resolve_existing_pid_file(primary: &Path) -> PathBuf {
+    if fs::symlink_metadata(primary).is_ok() {
+        return primary.to_path_buf();
+    }
+    for candidate in candidate_pid_files(primary).into_iter().skip(1) {
+        if fs::symlink_metadata(&candidate).is_ok() {
+            return candidate;
+        }
+    }
+    primary.to_path_buf()
+}
+
 fn remove_pid_file_if_same_inode(pid_path: &Path, expected_dev: u64, expected_ino: u64) {
+    let mut opts = OpenOptions::new();
+    opts.read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    let Ok(file) = opts.open(pid_path) else {
+        return;
+    };
+    let Ok(st) = fstat(file.as_raw_fd()) else {
+        return;
+    };
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG
+        || st.st_dev != expected_dev
+        || st.st_ino != expected_ino
+    {
+        return;
+    }
+    let mut file_for_lock = file;
+    let locked = loop {
+        match Flock::lock(file_for_lock, FlockArg::LockExclusiveNonblock) {
+            Ok(guard) => break guard,
+            Err((unlocked, Errno::EINTR)) => {
+                file_for_lock = unlocked;
+                continue;
+            }
+            Err(_) => return,
+        }
+    };
     if let Ok(meta) = fs::symlink_metadata(pid_path) {
         if !meta.file_type().is_symlink()
             && meta.dev() == expected_dev
@@ -129,9 +194,12 @@ fn remove_pid_file_if_same_inode(pid_path: &Path, expected_dev: u64, expected_in
             let _ = fs::remove_file(pid_path);
         }
     }
+    let _ = locked.unlock();
 }
 
 fn stop_daemon(pid_path: &Path) -> i32 {
+    let resolved_path = resolve_existing_pid_file(pid_path);
+    let pid_path = resolved_path.as_path();
     if let Ok(meta) = fs::symlink_metadata(pid_path) {
         if meta.file_type().is_symlink() {
             eprintln!(
@@ -265,6 +333,7 @@ fn print_version() {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
+    let prog = args.first().map(String::as_str).unwrap_or("uccd");
     let mut debug_mode = false;
     let mut stop_daemon_flag = false;
 
@@ -275,7 +344,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
             "-h" | "--help" => {
-                print_usage(&args[0]);
+                print_usage(prog);
                 return Ok(());
             }
             "--debug" => {
@@ -287,7 +356,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             other => {
                 eprintln!("Unknown argument: {other}");
-                print_usage(&args[0]);
+                print_usage(prog);
                 std::process::exit(1);
             }
         }

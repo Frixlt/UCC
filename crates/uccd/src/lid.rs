@@ -279,17 +279,50 @@ impl WakeupPolicy {
     }
 
     /// Validates and resolves a wakeup sysfs node strictly inside `<sys_dir>/devices/.../power/wakeup`
-    /// or `<proc_dir>/acpi/wakeup`, rejecting any `..` traversal or unexpected node names.
+    /// or `<proc_dir>/acpi/wakeup`, rejecting any `.`/`..` traversal, symlinks, or unexpected node names.
     pub fn resolve_wakeup_path(&self, raw_path: &str) -> Result<PathBuf, &'static str> {
         let p = Path::new(raw_path);
-        if p.components().any(|c| matches!(c, Component::ParentDir)) {
+        if p.components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+            || raw_path.split('/').any(|seg| seg == "." || seg == "..")
+        {
             return Err("Path traversal rejected in wakeup path");
         }
         let rel = p.strip_prefix("/").unwrap_or(p);
         let rel_str = rel.to_str().ok_or("Invalid UTF-8 in wakeup path")?;
-        if rel_str.starts_with("sys/devices/") && rel_str.ends_with("/power/wakeup") {
-            let after_sys = rel_str.strip_prefix("sys/").unwrap_or(rel_str);
-            return Ok(self.sys_dir.join(after_sys));
+        if let Some(after_devices) = rel_str.strip_prefix("sys/devices/") {
+            if after_devices.starts_with('/') || after_devices.split('/').any(|seg| seg.is_empty())
+            {
+                return Err("Invalid wakeup path");
+            }
+            if let Some(device_subpath) = after_devices.strip_suffix("/power/wakeup") {
+                if !device_subpath.is_empty()
+                    && !device_subpath.split('/').any(|seg| seg.is_empty())
+                {
+                    let devices_root = self.sys_dir.join("devices");
+                    let mut cur = devices_root.clone();
+                    if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+                        if meta.file_type().is_symlink() {
+                            return Err("Symlink rejected in wakeup path");
+                        }
+                    }
+                    for comp in Path::new(after_devices).components() {
+                        match comp {
+                            Component::Normal(seg) => cur.push(seg),
+                            _ => return Err("Invalid wakeup path"),
+                        }
+                        if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+                            if meta.file_type().is_symlink() {
+                                return Err("Symlink rejected in wakeup path");
+                            }
+                        }
+                    }
+                    if !cur.starts_with(&devices_root) || cur == devices_root {
+                        return Err("Invalid wakeup path");
+                    }
+                    return Ok(cur);
+                }
+            }
         }
         if rel_str == "proc/acpi/wakeup" {
             return Ok(self.proc_dir.join("acpi/wakeup"));
@@ -297,7 +330,7 @@ impl WakeupPolicy {
         Err("Wakeup path outside allowlisted sysfs/procfs nodes")
     }
 
-    /// Applies `"enabled"` or `"disabled"` to an allowlisted wakeup control node via [`Sysfs`].
+    /// Applies `"enabled"` or `"disabled"` to an allowlisted sysfs wakeup control node via [`Sysfs`].
     pub fn set_device_wakeup(
         &self,
         sysfs: &dyn Sysfs,
@@ -307,6 +340,12 @@ impl WakeupPolicy {
         let target = self
             .resolve_wakeup_path(raw_path)
             .map_err(|e| e.to_string())?;
+        if target == self.proc_dir.join("acpi/wakeup") {
+            return Err(
+                "proc/acpi/wakeup does not accept enabled/disabled; use apply_wakeup_policy"
+                    .to_string(),
+            );
+        }
         let val = if enabled { "enabled" } else { "disabled" };
         sysfs
             .write(&target, val)

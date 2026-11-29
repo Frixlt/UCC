@@ -29,12 +29,7 @@ pub const fn is_valid_pump_voltage_code(code: i32) -> bool {
 }
 
 /// Allowed actions for the experimental hardware mode button (`0x00B0`).
-pub const VALID_MODE_BUTTON_ACTIONS: &[&str] = &[
-    "firmware",
-    "cycle_profiles",
-    "toggle_custom_max",
-    "emit_key_f14",
-];
+pub use ucc_core::VALID_MODE_BUTTON_ACTIONS;
 
 /// Returns `true` when `action` is a valid hardware mode button action.
 pub fn is_valid_mode_button_action(action: &str) -> bool {
@@ -320,8 +315,11 @@ fn has_active_charging_value(v: &Value) -> bool {
 
 pub fn profile_requires_manage_hardware(profile_json: &str) -> bool {
     let Ok(val) = serde_json::from_str::<Value>(profile_json) else {
-        return false;
+        return true;
     };
+    if !val.is_object() {
+        return true;
+    }
     let has_custom_tdp = match val.get("odmPowerLimits") {
         Some(Value::Array(arr)) => !arr.is_empty(),
         Some(Value::Object(obj)) => obj
@@ -605,6 +603,18 @@ pub fn required_access_level(req: &IpcRequest) -> Option<IpcAccessLevel> {
     }
 }
 
+const MAX_ERROR_REFLECT_CHARS: usize = 64;
+
+fn truncate_error_value(s: &str) -> String {
+    let mut chars = s.chars();
+    let truncated: String = chars.by_ref().take(MAX_ERROR_REFLECT_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{truncated}...")
+    } else {
+        truncated
+    }
+}
+
 fn check_payload_size(req_id: u64, param_name: &str, payload: &str) -> Result<(), IpcResponse> {
     if payload.len() > MAX_IPC_FRAME_BYTES {
         let actual = payload.len();
@@ -653,7 +663,10 @@ pub fn dispatch_json_rpc_with_identity(
     let Some(required) = required_access_level(req) else {
         return IpcResponse::failure(
             req.id,
-            format!("authorization denied: unknown IPC method '{}'", req.method),
+            format!(
+                "authorization denied: unknown IPC method '{}'",
+                truncate_error_value(&req.method)
+            ),
         );
     };
 
@@ -750,6 +763,9 @@ fn dispatch_inner(
             let Some(mode) = str_param(p, "mode") else {
                 return IpcResponse::failure(req.id, "missing string param 'mode'");
             };
+            if let Err(resp) = check_payload_size(req.id, "mode", &mode) {
+                return resp;
+            }
             IpcResponse::success(req.id, json!(backend.set_mux_boot_mode(&mode)))
         }
         "GetFanProfileNames" => {
@@ -759,6 +775,9 @@ fn dispatch_inner(
             let Some(name) = str_param(p, "name") else {
                 return IpcResponse::failure(req.id, "missing string param 'name'");
             };
+            if let Err(resp) = check_payload_size(req.id, "name", &name) {
+                return resp;
+            }
             IpcResponse::success(req.id, json!(backend.get_fan_profile(&name)))
         }
         "GetFansMinSpeed" => IpcResponse::success(req.id, json!(backend.get_fans_min_speed())),
@@ -904,12 +923,18 @@ fn dispatch_inner(
             let Some(mode) = str_param(p, "mode").or_else(|| str_param(p, "mode_val")) else {
                 return IpcResponse::failure(req.id, "missing string param 'mode'");
             };
+            if let Err(resp) = check_payload_size(req.id, "mode", &mode) {
+                return resp;
+            }
             IpcResponse::success(req.id, json!(backend.set_manual_power_mode(&mode)))
         }
         "SetActiveProfile" => {
             let Some(id) = str_param(p, "id").or_else(|| str_param(p, "profile_id")) else {
                 return IpcResponse::failure(req.id, "missing string param 'id'");
             };
+            if let Err(resp) = check_payload_size(req.id, "id", &id) {
+                return resp;
+            }
             IpcResponse::success(req.id, json!(backend.set_active_profile(&id)))
         }
         "SetTempProfile" => {
@@ -918,6 +943,9 @@ fn dispatch_inner(
             else {
                 return IpcResponse::failure(req.id, "missing string param 'profileName'");
             };
+            if let Err(resp) = check_payload_size(req.id, "profileName", &profile_name) {
+                return resp;
+            }
             IpcResponse::success(req.id, json!(backend.set_temp_profile(&profile_name)))
         }
         "ApplyProfile" => {
@@ -969,6 +997,9 @@ fn dispatch_inner(
             else {
                 return IpcResponse::failure(req.id, "missing string param 'profileId'");
             };
+            if let Err(resp) = check_payload_size(req.id, "profileId", &profile_id) {
+                return resp;
+            }
             IpcResponse::success(req.id, json!(backend.delete_custom_profile(&profile_id)))
         }
         "SetDisplayBrightness" => {
@@ -987,6 +1018,9 @@ fn dispatch_inner(
             let Some(display) = str_param(p, "display") else {
                 return IpcResponse::failure(req.id, "missing string param 'display'");
             };
+            if let Err(resp) = check_payload_size(req.id, "display", &display) {
+                return resp;
+            }
             if display.trim().is_empty() {
                 return IpcResponse::failure(req.id, "param 'display' must not be empty");
             }
@@ -1013,9 +1047,15 @@ fn dispatch_inner(
             let Some(id) = str_param(p, "id") else {
                 return IpcResponse::failure(req.id, "missing string param 'id'");
             };
+            if let Err(resp) = check_payload_size(req.id, "id", &id) {
+                return resp;
+            }
             let Some(name) = str_param(p, "name") else {
                 return IpcResponse::failure(req.id, "missing string param 'name'");
             };
+            if let Err(resp) = check_payload_size(req.id, "name", &name) {
+                return resp;
+            }
             let Some(json_str) = str_param(p, "json") else {
                 return IpcResponse::failure(req.id, "missing string param 'json'");
             };
@@ -1031,15 +1071,24 @@ fn dispatch_inner(
             let Some(id) = str_param(p, "id") else {
                 return IpcResponse::failure(req.id, "missing string param 'id'");
             };
+            if let Err(resp) = check_payload_size(req.id, "id", &id) {
+                return resp;
+            }
             IpcResponse::success(req.id, json!(backend.delete_custom_fan_profile(&id)))
         }
         "SaveCustomKeyboardProfile" => {
             let Some(id) = str_param(p, "id") else {
                 return IpcResponse::failure(req.id, "missing string param 'id'");
             };
+            if let Err(resp) = check_payload_size(req.id, "id", &id) {
+                return resp;
+            }
             let Some(name) = str_param(p, "name") else {
                 return IpcResponse::failure(req.id, "missing string param 'name'");
             };
+            if let Err(resp) = check_payload_size(req.id, "name", &name) {
+                return resp;
+            }
             let Some(json_str) = str_param(p, "json") else {
                 return IpcResponse::failure(req.id, "missing string param 'json'");
             };
@@ -1055,6 +1104,9 @@ fn dispatch_inner(
             let Some(id) = str_param(p, "id") else {
                 return IpcResponse::failure(req.id, "missing string param 'id'");
             };
+            if let Err(resp) = check_payload_size(req.id, "id", &id) {
+                return resp;
+            }
             IpcResponse::success(req.id, json!(backend.delete_custom_keyboard_profile(&id)))
         }
         "SetWebcam" => {
@@ -1076,10 +1128,16 @@ fn dispatch_inner(
             let Some(state) = str_param(p, "state") else {
                 return IpcResponse::failure(req.id, "missing string param 'state'");
             };
+            if let Err(resp) = check_payload_size(req.id, "state", &state) {
+                return resp;
+            }
             let Some(profile_id) = str_param(p, "profileId").or_else(|| str_param(p, "profile_id"))
             else {
                 return IpcResponse::failure(req.id, "missing string param 'profileId'");
             };
+            if let Err(resp) = check_payload_size(req.id, "profileId", &profile_id) {
+                return resp;
+            }
             IpcResponse::success(req.id, json!(backend.set_state_map(&state, &profile_id)))
         }
         "SetBatchStateMap" => {
@@ -1134,6 +1192,9 @@ fn dispatch_inner(
             let Some(name) = str_param(p, "name") else {
                 return IpcResponse::failure(req.id, "missing string param 'name'");
             };
+            if let Err(resp) = check_payload_size(req.id, "name", &name) {
+                return resp;
+            }
             let Some(json_str) = str_param(p, "json") else {
                 return IpcResponse::failure(req.id, "missing string param 'json'");
             };
@@ -1188,12 +1249,21 @@ fn dispatch_inner(
             let Some(name) = str_param(p, "name") else {
                 return IpcResponse::failure(req.id, "missing string param 'name'");
             };
+            if let Err(resp) = check_payload_size(req.id, "name", &name) {
+                return resp;
+            }
             let Some(reason) = str_param(p, "reason") else {
                 return IpcResponse::failure(req.id, "missing string param 'reason'");
             };
+            if let Err(resp) = check_payload_size(req.id, "reason", &reason) {
+                return resp;
+            }
             let Some(mode) = str_param(p, "mode").or_else(|| str_param(p, "mode_val")) else {
                 return IpcResponse::failure(req.id, "missing string param 'mode'");
             };
+            if let Err(resp) = check_payload_size(req.id, "mode", &mode) {
+                return resp;
+            }
             IpcResponse::success(
                 req.id,
                 json!(backend.register_power_request_with_sender(
@@ -1208,6 +1278,9 @@ fn dispatch_inner(
             let Some(name) = str_param(p, "name") else {
                 return IpcResponse::failure(req.id, "missing string param 'name'");
             };
+            if let Err(resp) = check_payload_size(req.id, "name", &name) {
+                return resp;
+            }
             IpcResponse::success(
                 req.id,
                 json!(backend.unregister_power_request_with_sender(&caller.principal, &name)),
@@ -1315,6 +1388,9 @@ fn dispatch_inner(
             else {
                 return IpcResponse::failure(req.id, "missing string param 'profile'");
             };
+            if let Err(resp) = check_payload_size(req.id, "profile", &profile) {
+                return resp;
+            }
             IpcResponse::success(req.id, json!(backend.set_charging_profile(&profile)))
         }
         "SetChargingPriority" => {
@@ -1323,6 +1399,9 @@ fn dispatch_inner(
             else {
                 return IpcResponse::failure(req.id, "missing string param 'priority'");
             };
+            if let Err(resp) = check_payload_size(req.id, "priority", &priority) {
+                return resp;
+            }
             IpcResponse::success(req.id, json!(backend.set_charging_priority(&priority)))
         }
         "SetChargeStartThreshold" => {
@@ -1354,6 +1433,9 @@ fn dispatch_inner(
             else {
                 return IpcResponse::failure(req.id, "missing string param 'chargeType'");
             };
+            if let Err(resp) = check_payload_size(req.id, "chargeType", &charge_type) {
+                return resp;
+            }
             IpcResponse::success(req.id, json!(backend.set_charge_type(&charge_type)))
         }
         "SetNVIDIAPowerOffset" => {
@@ -1372,11 +1454,15 @@ fn dispatch_inner(
             let Some(action) = str_param(p, "action") else {
                 return IpcResponse::failure(req.id, "missing string param 'action'");
             };
+            if let Err(resp) = check_payload_size(req.id, "action", &action) {
+                return resp;
+            }
             if !is_valid_mode_button_action(&action) {
                 return IpcResponse::failure(
                     req.id,
                     format!(
-                        "invalid mode button action '{action}'; valid actions are: {}",
+                        "invalid mode button action '{}'; valid actions are: {}",
+                        truncate_error_value(&action),
                         VALID_MODE_BUTTON_ACTIONS.join(", ")
                     ),
                 );
@@ -1387,14 +1473,21 @@ fn dispatch_inner(
             let Some(key) = str_param(p, "key") else {
                 return IpcResponse::failure(req.id, "missing string param 'key'");
             };
+            if let Err(resp) = check_payload_size(req.id, "key", &key) {
+                return resp;
+            }
             let Some(action) = str_param(p, "action") else {
                 return IpcResponse::failure(req.id, "missing string param 'action'");
             };
+            if let Err(resp) = check_payload_size(req.id, "action", &action) {
+                return resp;
+            }
             if !is_valid_hotkey_id(&key) {
                 return IpcResponse::failure(
                     req.id,
                     format!(
-                        "invalid hotkey id '{key}'; valid ids are: {}",
+                        "invalid hotkey id '{}'; valid ids are: {}",
+                        truncate_error_value(&key),
                         VALID_HOTKEY_IDS.join(", ")
                     ),
                 );
@@ -1403,7 +1496,8 @@ fn dispatch_inner(
                 return IpcResponse::failure(
                     req.id,
                     format!(
-                        "invalid hotkey action '{action}'; valid actions are: {}",
+                        "invalid hotkey action '{}'; valid actions are: {}",
+                        truncate_error_value(&action),
                         VALID_HOTKEY_ACTIONS.join(", ")
                     ),
                 );
@@ -1435,6 +1529,9 @@ fn dispatch_inner(
             )
         }
 
-        other => IpcResponse::failure(req.id, format!("unknown IPC method '{other}'")),
+        other => IpcResponse::failure(
+            req.id,
+            format!("unknown IPC method '{}'", truncate_error_value(other)),
+        ),
     }
 }

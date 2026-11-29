@@ -522,11 +522,23 @@ pub fn write_atomic(target_path: impl AsRef<Path>, content: &[u8]) -> Result<(),
 
         // 4. Rotate backup of existing target file (both canonical .bak and legacy .backup)
         if existing_mode.is_some() {
-            if let Some(target_bytes) =
-                unix_io::read_bounded_in_dir(dir_fd, file_name, target_path)?
+            let existing_bytes = match unix_io::read_bounded_in_dir(dir_fd, file_name, target_path)
             {
-                let target_content = String::from_utf8_lossy(&target_bytes);
-                let target_is_valid = crate::manager::is_valid_settings_content(&target_content);
+                Ok(bytes) => bytes,
+                Err(ConfigError::Io(err)) if err.kind() == std::io::ErrorKind::InvalidData => {
+                    tracing::warn!(
+                        path = %target_path.display(),
+                        error = %err,
+                        "Existing target exceeds maximum config size; skipping backup rotation"
+                    );
+                    None
+                }
+                Err(err) => return Err(err),
+            };
+            if let Some(target_bytes) = existing_bytes {
+                let target_is_valid = std::str::from_utf8(&target_bytes)
+                    .map(crate::manager::is_valid_settings_content)
+                    .unwrap_or(false);
 
                 let bak_name = append_os_suffix(file_name, ".bak");
                 let backup_name = append_os_suffix(file_name, ".backup");
@@ -676,8 +688,9 @@ pub fn write_atomic(target_path: impl AsRef<Path>, content: &[u8]) -> Result<(),
                     .read_to_end(&mut target_bytes);
             }
             if target_bytes.len() <= MAX_CONFIG_FILE_BYTES {
-                let target_content = String::from_utf8_lossy(&target_bytes);
-                let target_is_valid = crate::manager::is_valid_settings_content(&target_content);
+                let target_is_valid = std::str::from_utf8(&target_bytes)
+                    .map(crate::manager::is_valid_settings_content)
+                    .unwrap_or(false);
                 let bak_path = append_suffix(target_path, ".bak");
                 let backup_path = append_suffix(target_path, ".backup");
                 if target_is_valid {
@@ -691,10 +704,26 @@ pub fn write_atomic(target_path: impl AsRef<Path>, content: &[u8]) -> Result<(),
                     }
                 } else {
                     let has_valid_backup = [&bak_path, &backup_path].iter().any(|p| {
-                        p.exists()
-                            && fs::read_to_string(p)
-                                .map(|s| crate::manager::is_valid_settings_content(&s))
-                                .unwrap_or(false)
+                        let Ok(meta) = fs::metadata(p) else {
+                            return false;
+                        };
+                        if meta.len() > MAX_CONFIG_FILE_BYTES as u64 {
+                            return false;
+                        }
+                        let Ok(f) = fs::File::open(p) else {
+                            return false;
+                        };
+                        let mut buf = Vec::new();
+                        if f.take((MAX_CONFIG_FILE_BYTES + 1) as u64)
+                            .read_to_end(&mut buf)
+                            .is_err()
+                            || buf.len() > MAX_CONFIG_FILE_BYTES
+                        {
+                            return false;
+                        }
+                        std::str::from_utf8(&buf)
+                            .map(crate::manager::is_valid_settings_content)
+                            .unwrap_or(false)
                     });
                     if !has_valid_backup {
                         let _ = rotate_backup(&target_bytes, &bak_path);
@@ -749,6 +778,16 @@ pub(crate) fn write_atomic_restore(
         // Reject symlink targets via fstatat(..., AT_SYMLINK_NOFOLLOW)
         let existing_mode = unix_io::stat_regular_in_dir(dir_fd, file_name, target_path)?;
         let is_root = is_root_euid();
+        if !is_root {
+            if let Some(m) = existing_mode {
+                if (m & 0o222) == 0 {
+                    return Err(ConfigError::PermissionDenied(format!(
+                        "Target file {} is read-only",
+                        target_path.display()
+                    )));
+                }
+            }
+        }
         let mode = unix_io::target_mode_from_stat(existing_mode.or(fallback_mode), is_root);
 
         let (pid, seq, nanos) = next_temp_id();
@@ -769,6 +808,12 @@ pub(crate) fn write_atomic_restore(
             if meta.file_type().is_symlink() {
                 return Err(ConfigError::PermissionDenied(format!(
                     "Refusing to restore backup over symlink target {}",
+                    target_path.display()
+                )));
+            }
+            if meta.permissions().readonly() {
+                return Err(ConfigError::PermissionDenied(format!(
+                    "Target file {} is read-only",
                     target_path.display()
                 )));
             }
@@ -840,6 +885,9 @@ fn is_pid_alive(pid: u32) -> bool {
 /// Skips symlinks, non-regular entries, and temporary files belonging to live PIDs.
 /// Returns the number of removed temporary files.
 pub fn cleanup_temp_files(dir: impl AsRef<Path>) -> Result<usize, std::io::Error> {
+    if is_read_only_preview() {
+        return Ok(0);
+    }
     let dir = dir.as_ref();
     let dir_meta = match fs::symlink_metadata(dir) {
         Ok(m) => m,
@@ -993,5 +1041,77 @@ mod tests {
         // Clean up env
         std::env::remove_var(ENV_READ_ONLY_PREVIEW);
         assert!(!is_read_only_preview());
+    }
+
+    #[test]
+    fn test_cleanup_temp_files_noop_in_preview_mode() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stale = dir.path().join(".settings.json.tmp.999999.0.1");
+        fs::write(&stale, b"stale").expect("write stale");
+
+        std::env::set_var(ENV_READ_ONLY_PREVIEW, "1");
+        let removed = cleanup_temp_files(dir.path()).expect("cleanup in preview mode");
+        std::env::remove_var(ENV_READ_ONLY_PREVIEW);
+
+        assert_eq!(removed, 0);
+        assert!(
+            stale.exists(),
+            "Stale temp file must remain in preview mode"
+        );
+    }
+
+    #[test]
+    fn test_non_utf8_target_does_not_overwrite_healthy_backup() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        std::env::remove_var(ENV_READ_ONLY_PREVIEW);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("settings.json");
+        let bak = dir.path().join("settings.json.bak");
+        let healthy = crate::settings::create_default_settings()
+            .to_json_pretty()
+            .expect("serialize");
+
+        fs::write(&bak, &healthy).expect("write healthy bak");
+        // Valid JSON wrapper with invalid UTF-8 bytes inside a string value
+        let mut corrupt = b"{\"keyboardLayout\":\"".to_vec();
+        corrupt.extend_from_slice(&[0xff, 0xfe]);
+        corrupt.extend_from_slice(b"\"}");
+        fs::write(&target, &corrupt).expect("write non-utf8 target");
+
+        write_atomic(&target, healthy.as_bytes()).expect("write_atomic");
+        assert_eq!(
+            fs::read_to_string(&bak).expect("read bak"),
+            healthy,
+            "Healthy backup must not be overwritten by non-UTF-8 target"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_write_atomic_restore_rejects_readonly_target_for_non_root() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = TEST_MUTEX.lock().unwrap();
+        std::env::remove_var(ENV_READ_ONLY_PREVIEW);
+
+        if is_root_euid() {
+            return;
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("settings.json");
+        let file = fs::File::create(&target).expect("create target");
+        file.set_permissions(fs::Permissions::from_mode(0o444))
+            .expect("chmod 0444");
+
+        let res = write_atomic_restore(&target, b"{\"restored\":true}", Some(0o600));
+        assert!(
+            matches!(res, Err(ConfigError::PermissionDenied(_))),
+            "Expected PermissionDenied for read-only target, got {res:?}"
+        );
+
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
     }
 }

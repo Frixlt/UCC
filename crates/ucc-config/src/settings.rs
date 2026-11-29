@@ -34,7 +34,9 @@ pub enum YCbCrWorkaroundEntry {
 /// Custom saved keyboard profile entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustomKeyboardProfile {
+    #[serde(default)]
     pub id: String,
+    #[serde(default)]
     pub name: String,
     #[serde(default)]
     pub json: serde_json::Value,
@@ -43,7 +45,9 @@ pub struct CustomKeyboardProfile {
 /// Custom saved fan curve profile entry (`customFanProfiles` in `settings.json`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CustomFanProfile {
+    #[serde(default)]
     pub id: String,
+    #[serde(default)]
     pub name: String,
     #[serde(default)]
     pub json: serde_json::Value,
@@ -227,7 +231,7 @@ pub struct UccSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sensor_data_collection: Option<bool>,
 
-    /// Persisted dGPU D0 telemetry polling toggle (`SetDgpuD0Metrics`).
+    /// Persisted dGPU D0 telemetry polling toggle (`SetDGpuD0Metrics`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dgpu_d0_metrics: Option<bool>,
 
@@ -309,8 +313,16 @@ impl<'de> serde::Deserialize<'de> for UccSettings {
                         }
                         "powerDevices" => power_devices = map.next_value()?,
                         "lightbar" => lightbar = map.next_value()?,
-                        "stateMap" => state_map = map.next_value()?,
-                        "profiles" => profiles = map.next_value()?,
+                        "stateMap" => {
+                            state_map = map
+                                .next_value::<Option<HashMap<String, String>>>()?
+                                .unwrap_or_default();
+                        }
+                        "profiles" => {
+                            profiles = map
+                                .next_value::<Option<HashMap<String, UccProfile>>>()?
+                                .unwrap_or_default();
+                        }
                         "chargingProfile" => charging_profile = map.next_value()?,
                         "chargingPriority" => charging_priority = map.next_value()?,
                         "chargeType" => charge_type = map.next_value()?,
@@ -734,5 +746,41 @@ mod tests {
                 .map(|p| p.id.as_str()),
             Some("frixit-ac")
         );
+    }
+
+    #[test]
+    fn test_custom_profiles_omitted_id_and_name_use_defaults_and_fallback_id() {
+        let json = r#"{
+            "customFanProfiles": {
+                "fan-key-1": { "json": { "curve": [30, 60] } }
+            },
+            "customKeyboardProfiles": {
+                "kb-key-1": { "json": { "color": "blue" } }
+            }
+        }"#;
+        let settings = UccSettings::from_json(json).expect("deserialize");
+        let fan = settings
+            .custom_fan_profiles
+            .as_ref()
+            .and_then(|m| m.get("fan-key-1"))
+            .expect("fan-key-1 present");
+        assert_eq!(fan.id, "fan-key-1");
+        assert_eq!(fan.name, "");
+
+        let kb = settings
+            .custom_keyboard_profiles
+            .as_ref()
+            .and_then(|m| m.get("kb-key-1"))
+            .expect("kb-key-1 present");
+        assert_eq!(kb.id, "");
+        assert_eq!(kb.name, "");
+    }
+
+    #[test]
+    fn test_null_state_map_and_profiles_deserialize_to_empty() {
+        let json = r#"{ "stateMap": null, "profiles": null }"#;
+        let settings = UccSettings::from_json(json).expect("deserialize with null maps");
+        assert!(settings.state_map.is_empty());
+        assert!(settings.profiles.is_empty());
     }
 }

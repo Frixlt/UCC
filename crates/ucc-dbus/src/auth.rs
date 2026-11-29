@@ -96,6 +96,9 @@ pub struct PolkitAuthorizer;
 const MAX_CONCURRENT_READ_POLKIT: usize = 32;
 const MAX_PER_SENDER_READ_AUTH: usize = 8;
 const MAX_PER_SENDER_READ_QUEUED: usize = 64;
+pub const MAX_PER_UID_READ_AUTH: usize = 16;
+const MAX_PER_UID_READ_QUEUED: usize = 128;
+const MAX_TRACKED_AUTH_SENDERS: usize = 1024;
 const PER_SENDER_READ_WAIT_TIMEOUT: Duration = Duration::from_millis(100);
 const MAX_PER_SENDER_INTERACTIVE_AUTH: usize = 2;
 const UNIX_USER_LOOKUP_TIMEOUT: Duration = Duration::from_secs(4);
@@ -202,8 +205,8 @@ fn read_polkit_semaphore() -> &'static Arc<Semaphore> {
 
 #[derive(Debug)]
 struct SenderAuthCounts {
-    read_sem: Arc<Semaphore>,
-    read_queued: usize,
+    uid_read_sem: Arc<Semaphore>,
+    uid_read_queued: usize,
     control: usize,
     manage_hardware: usize,
 }
@@ -211,16 +214,51 @@ struct SenderAuthCounts {
 impl Default for SenderAuthCounts {
     fn default() -> Self {
         Self {
-            read_sem: Arc::new(Semaphore::new(MAX_PER_SENDER_READ_AUTH)),
-            read_queued: 0,
+            uid_read_sem: Arc::new(Semaphore::new(MAX_PER_UID_READ_AUTH)),
+            uid_read_queued: 0,
             control: 0,
             manage_hardware: 0,
         }
     }
 }
 
+impl SenderAuthCounts {
+    fn is_empty(&self) -> bool {
+        self.uid_read_queued == 0 && self.control == 0 && self.manage_hardware == 0
+    }
+}
+
 fn sender_inflight_auth() -> &'static Mutex<HashMap<String, SenderAuthCounts>> {
     static MAP: OnceLock<Mutex<HashMap<String, SenderAuthCounts>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[derive(Debug)]
+struct SenderReadCounts {
+    read_sem: Arc<Semaphore>,
+    read_queued: usize,
+}
+
+impl Default for SenderReadCounts {
+    fn default() -> Self {
+        Self {
+            read_sem: Arc::new(Semaphore::new(MAX_PER_SENDER_READ_AUTH)),
+            read_queued: 0,
+        }
+    }
+}
+
+impl SenderReadCounts {
+    fn is_empty(&self) -> bool {
+        self.read_queued == 0
+    }
+}
+
+/// Isolated per-sender map for `:read:{sender}` entries so one unprivileged UID opening many
+/// D-Bus connections cannot exhaust `MAX_TRACKED_AUTH_SENDERS` for UID-keyed quotas
+/// (`Control`, `ManageHardware`, `UidReadAuthGuard`).
+fn sender_read_inflight_auth() -> &'static Mutex<HashMap<String, SenderReadCounts>> {
+    static MAP: OnceLock<Mutex<HashMap<String, SenderReadCounts>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -241,12 +279,12 @@ impl Drop for SenderQueueSlot {
         if self.transferred {
             return;
         }
-        let mut map = sender_inflight_auth()
+        let mut map = sender_read_inflight_auth()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = map.get_mut(&self.sender_key) {
             entry.read_queued = entry.read_queued.saturating_sub(1);
-            if entry.read_queued == 0 && entry.control == 0 && entry.manage_hardware == 0 {
+            if entry.is_empty() {
                 map.remove(&self.sender_key);
             }
         }
@@ -260,6 +298,9 @@ impl SenderAuthGuard {
                 let mut map = sender_inflight_auth()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
+                if !map.contains_key(uid_key) && map.len() >= MAX_TRACKED_AUTH_SENDERS {
+                    return None;
+                }
                 let entry = map.entry(uid_key.to_string()).or_default();
                 if entry.control >= MAX_PER_SENDER_INTERACTIVE_AUTH {
                     return None;
@@ -275,6 +316,9 @@ impl SenderAuthGuard {
                 let mut map = sender_inflight_auth()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
+                if !map.contains_key(uid_key) && map.len() >= MAX_TRACKED_AUTH_SENDERS {
+                    return None;
+                }
                 let entry = map.entry(uid_key.to_string()).or_default();
                 if entry.manage_hardware >= MAX_PER_SENDER_INTERACTIVE_AUTH {
                     return None;
@@ -290,9 +334,12 @@ impl SenderAuthGuard {
         }
 
         let mut queue_slot = {
-            let mut map = sender_inflight_auth()
+            let mut map = sender_read_inflight_auth()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            if !map.contains_key(uid_key) && map.len() >= MAX_TRACKED_AUTH_SENDERS {
+                return None;
+            }
             let entry = map.entry(uid_key.to_string()).or_default();
             if entry.read_queued >= MAX_PER_SENDER_READ_QUEUED {
                 return None;
@@ -328,6 +375,18 @@ impl SenderAuthGuard {
 
 impl Drop for SenderAuthGuard {
     fn drop(&mut self) {
+        if self.action == AuthAction::Read {
+            let mut map = sender_read_inflight_auth()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = map.get_mut(&self.sender) {
+                entry.read_queued = entry.read_queued.saturating_sub(1);
+                if entry.is_empty() {
+                    map.remove(&self.sender);
+                }
+            }
+            return;
+        }
         let mut map = sender_inflight_auth()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -337,10 +396,91 @@ impl Drop for SenderAuthGuard {
                 AuthAction::ManageHardware => {
                     entry.manage_hardware = entry.manage_hardware.saturating_sub(1)
                 }
-                AuthAction::Read => entry.read_queued = entry.read_queued.saturating_sub(1),
+                AuthAction::Read => {}
             }
-            if entry.read_queued == 0 && entry.control == 0 && entry.manage_hardware == 0 {
+            if entry.is_empty() {
                 map.remove(&self.sender);
+            }
+        }
+    }
+}
+
+struct UidReadQueueSlot {
+    uid_key: String,
+    sem: Arc<Semaphore>,
+    transferred: bool,
+}
+
+impl Drop for UidReadQueueSlot {
+    fn drop(&mut self) {
+        if self.transferred {
+            return;
+        }
+        let mut map = sender_inflight_auth()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get_mut(&self.uid_key) {
+            entry.uid_read_queued = entry.uid_read_queued.saturating_sub(1);
+            if entry.is_empty() {
+                map.remove(&self.uid_key);
+            }
+        }
+    }
+}
+
+pub struct UidReadAuthGuard {
+    uid_key: String,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl UidReadAuthGuard {
+    pub async fn acquire(uid_key: &str) -> Option<Self> {
+        let mut queue_slot = {
+            let mut map = sender_inflight_auth()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !map.contains_key(uid_key) && map.len() >= MAX_TRACKED_AUTH_SENDERS {
+                return None;
+            }
+            let entry = map.entry(uid_key.to_string()).or_default();
+            if entry.uid_read_queued >= MAX_PER_UID_READ_QUEUED {
+                return None;
+            }
+            entry.uid_read_queued += 1;
+            UidReadQueueSlot {
+                uid_key: uid_key.to_string(),
+                sem: Arc::clone(&entry.uid_read_sem),
+                transferred: false,
+            }
+        };
+
+        let permit = match tokio::time::timeout(
+            PER_SENDER_READ_WAIT_TIMEOUT,
+            Arc::clone(&queue_slot.sem).acquire_owned(),
+        )
+        .await
+        {
+            Ok(Ok(permit)) => permit,
+            _ => return None,
+        };
+        queue_slot.transferred = true;
+        drop(queue_slot);
+        Some(Self {
+            uid_key: uid_key.to_string(),
+            _permit: permit,
+        })
+    }
+}
+
+impl Drop for UidReadAuthGuard {
+    fn drop(&mut self) {
+        let mut map = sender_inflight_auth()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get_mut(&self.uid_key) {
+            entry.uid_read_queued = entry.uid_read_queued.saturating_sub(1);
+            if entry.is_empty() {
+                map.remove(&self.uid_key);
             }
         }
     }
@@ -399,7 +539,8 @@ impl PolkitAuthorizer {
         let bus_name = match zbus::names::BusName::try_from(sender) {
             Ok(name) => name,
             Err(e) => {
-                tracing::warn!("Invalid bus name '{sender}': {e}");
+                let truncated: String = sender.chars().take(64).collect();
+                tracing::warn!("Invalid bus name {:?}: {e}", truncated);
                 return false;
             }
         };
@@ -441,13 +582,25 @@ impl PolkitAuthorizer {
 
         // Key interactive quotas (`Control`, `ManageHardware`) by Unix UID so opening extra
         // D-Bus connections cannot multiply interactive Polkit prompts (`M-SEC-03`), while keeping
-        // non-interactive `Read` quotas scoped per D-Bus connection so one bursty client cannot
-        // starve other processes (`t_sec_ipc03`).
+        // non-interactive `Read` quotas scoped per D-Bus connection (plus a per-UID ceiling so one
+        // UID opening many connections cannot exhaust all global Read permits) (`t_sec_ipc03`).
+        let uid_key = format!("{}:uid:{uid}", conn.server_guid());
+        let _uid_read_guard = if action == AuthAction::Read {
+            let Some(guard) = UidReadAuthGuard::acquire(&uid_key).await else {
+                tracing::warn!(
+                    "Rejecting Polkit Read check for uid {} (sender '{}'): per-UID Read limit ({MAX_PER_UID_READ_AUTH}) exceeded",
+                    uid,
+                    sender
+                );
+                return false;
+            };
+            Some(guard)
+        } else {
+            None
+        };
         let quota_key = match action {
             AuthAction::Read => format!("{}:read:{sender}", conn.server_guid()),
-            AuthAction::Control | AuthAction::ManageHardware => {
-                format!("{}:uid:{uid}", conn.server_guid())
-            }
+            AuthAction::Control | AuthAction::ManageHardware => uid_key.clone(),
         };
         let Some(_sender_guard) = SenderAuthGuard::acquire(&quota_key, action).await else {
             tracing::warn!(
@@ -693,7 +846,7 @@ mod tests {
                 .await
                 .expect("read auth guard acquire must succeed");
             if iter == 0 {
-                let map = sender_inflight_auth().lock().unwrap();
+                let map = sender_read_inflight_auth().lock().unwrap();
                 let entry = map
                     .get(&sender_key)
                     .expect("active sender must have map entry");
@@ -703,7 +856,7 @@ mod tests {
             drop(guard);
         }
 
-        let map = sender_inflight_auth().lock().unwrap();
+        let map = sender_read_inflight_auth().lock().unwrap();
         assert!(
             !map.contains_key(&sender_key),
             "map entry must be removed after all guards drop"

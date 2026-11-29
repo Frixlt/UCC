@@ -323,7 +323,11 @@ fn n04_save_temporary_fan_profile_preserves_revert_target() {
     })
     .to_string();
 
-    assert!(backend.save_custom_fan_profile("fan-balanced", "Fan Balanced", &balanced_curve));
+    assert!(backend.save_custom_fan_profile(
+        "n04-fan-balanced",
+        "N04 Fan Balanced",
+        &balanced_curve
+    ));
     assert!(backend.save_custom_fan_profile(
         "audit-temporary-fan",
         "Audit Temporary Fan",
@@ -332,11 +336,14 @@ fn n04_save_temporary_fan_profile_preserves_revert_target() {
 
     // Apply a profile whose committed fan profile is `fan-balanced`.
     let mut base_profile = UccProfile::new("n04_base", "N04 Base");
-    base_profile.fan.fan_profile = "fan-balanced".to_string();
+    base_profile.fan.fan_profile = "n04-fan-balanced".to_string();
     assert!(backend.apply_profile(&serde_json::to_string(&base_profile).unwrap()));
 
     let before: Value = serde_json::from_str(&backend.get_active_profile_json()).unwrap();
-    assert_eq!(before["fan"]["fanProfile"].as_str(), Some("fan-balanced"));
+    assert_eq!(
+        before["fan"]["fanProfile"].as_str(),
+        Some("n04-fan-balanced")
+    );
 
     // Temporarily apply `audit-temporary-fan`, then save edits to `audit-temporary-fan`.
     let apply_temp = json!({
@@ -363,7 +370,7 @@ fn n04_save_temporary_fan_profile_preserves_revert_target() {
     let after: Value = serde_json::from_str(&backend.get_active_profile_json()).unwrap();
     assert_eq!(
         after["fan"]["fanProfile"].as_str(),
-        Some("fan-balanced"),
+        Some("n04-fan-balanced"),
         "N04: revert_fan_profiles must restore original fan profile 'fan-balanced', got {:?}",
         after["fan"]["fanProfile"]
     );

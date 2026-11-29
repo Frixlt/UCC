@@ -320,26 +320,36 @@ impl PowerPolicy {
             }
         }
 
-        self.requests.insert(
-            key,
-            AppPowerRequest {
-                reason: reason.to_string(),
-                mode: mode.to_string(),
-            },
-        );
+        let request = AppPowerRequest {
+            reason: reason.to_string(),
+            mode: mode.to_string(),
+        };
+        if self.requests.get(&key) != Some(&request) {
+            self.requests.insert(key, request);
+            self.revision = self.revision.wrapping_add(1);
+        }
         true
     }
 
     /// Unregisters an existing application request.
     pub fn unregister_request(&mut self, owner: &str, name: &str) -> bool {
-        self.requests
+        let removed = self
+            .requests
             .remove(&(owner.to_string(), name.to_string()))
-            .is_some()
+            .is_some();
+        if removed {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        removed
     }
 
     /// Removes all requests belonging to the given owner (e.g. when D-Bus client disconnects).
     pub fn remove_owner(&mut self, owner: &str) {
+        let before = self.requests.len();
         self.requests.retain(|k, _| k.0 != owner);
+        if self.requests.len() != before {
+            self.revision = self.revision.wrapping_add(1);
+        }
     }
 
     /// Evaluates current effective power mode and profile state given physical supply and cooler connection.
@@ -367,23 +377,19 @@ impl PowerPolicy {
             }
         }
 
-        let mut overridden = false;
+        let manual_overridden = self.manual_mode != ManualPowerMode::Auto;
         match self.manual_mode {
             ManualPowerMode::Ac => {
-                overridden = true;
                 effective = ProfileState::Ac;
             }
             ManualPowerMode::TypeC => {
-                overridden = true;
                 effective = ProfileState::TypeC;
             }
             ManualPowerMode::Bat => {
-                overridden = true;
                 effective = ProfileState::Bat;
             }
             ManualPowerMode::Auto => {
                 if minimum_rank > effective.rank() {
-                    overridden = true;
                     effective = match minimum_rank {
                         3 => ProfileState::Ac,
                         2 => ProfileState::TypeC,
@@ -393,7 +399,7 @@ impl PowerPolicy {
             }
         }
 
-        let selected = if !overridden && water_cooler_connected {
+        let selected = if !manual_overridden && water_cooler_connected {
             ProfileState::Wc
         } else {
             effective
@@ -415,5 +421,54 @@ impl PowerPolicy {
             profile_state: selected,
             status,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_mutations_increment_revision_and_app_elevation_preserves_wc() {
+        let mut policy = PowerPolicy::new();
+        assert_eq!(policy.revision(), 0);
+
+        // Registering a new request increments revision.
+        assert!(policy.register_request(":1.1", "game", "gaming", "type_c"));
+        assert_eq!(policy.revision(), 1);
+
+        // Identical re-registration does not mutate or bump revision.
+        assert!(policy.register_request(":1.1", "game", "gaming", "type_c"));
+        assert_eq!(policy.revision(), 1);
+
+        // Updating reason/mode mutates and bumps revision.
+        assert!(policy.register_request(":1.1", "game", "heavy", "ac"));
+        assert_eq!(policy.revision(), 2);
+
+        // App elevation in Auto mode elevates effective mode without suppressing ProfileState::Wc.
+        let decision = policy.evaluate(ProfileState::Bat, true);
+        assert_eq!(decision.effective, ProfileState::Ac);
+        assert_eq!(decision.profile_state, ProfileState::Wc);
+
+        // Manual override still suppresses ProfileState::Wc.
+        assert!(policy.set_manual_mode("type_c"));
+        assert_eq!(policy.revision(), 3);
+        let manual_decision = policy.evaluate(ProfileState::Bat, true);
+        assert_eq!(manual_decision.effective, ProfileState::TypeC);
+        assert_eq!(manual_decision.profile_state, ProfileState::TypeC);
+
+        // Unregistering existing request increments revision; missing does not.
+        assert!(policy.unregister_request(":1.1", "game"));
+        assert_eq!(policy.revision(), 4);
+        assert!(!policy.unregister_request(":1.1", "game"));
+        assert_eq!(policy.revision(), 4);
+
+        // remove_owner increments only when at least one entry is removed.
+        policy.remove_owner(":1.999");
+        assert_eq!(policy.revision(), 4);
+        assert!(policy.register_request(":1.2", "render", "video", "ac"));
+        assert_eq!(policy.revision(), 5);
+        policy.remove_owner(":1.2");
+        assert_eq!(policy.revision(), 6);
     }
 }

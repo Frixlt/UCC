@@ -94,15 +94,22 @@ mod pid_lock_unix {
                     ));
                 }
 
-                let locked = match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
-                    Ok(guard) => guard,
-                    Err((mut unlocked_file, _errno)) => {
-                        let mut existing_pid = String::new();
-                        let _ = unlocked_file.read_to_string(&mut existing_pid);
-                        return Err(format!(
-                            "Daemon is already running with PID {}",
-                            existing_pid.trim()
-                        ));
+                let mut file_for_lock = file;
+                let locked = loop {
+                    match Flock::lock(file_for_lock, FlockArg::LockExclusiveNonblock) {
+                        Ok(guard) => break guard,
+                        Err((unlocked_file, nix::errno::Errno::EINTR)) => {
+                            file_for_lock = unlocked_file;
+                            continue;
+                        }
+                        Err((unlocked_file, _errno)) => {
+                            let mut existing_pid = String::new();
+                            let _ = unlocked_file.take(64).read_to_string(&mut existing_pid);
+                            return Err(format!(
+                                "Daemon is already running with PID {}",
+                                existing_pid.trim()
+                            ));
+                        }
                     }
                 };
 

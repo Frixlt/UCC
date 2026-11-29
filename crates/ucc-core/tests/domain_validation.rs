@@ -401,7 +401,7 @@ fn test_power_policy_matrix_exhaustive() {
                     } else {
                         source
                     };
-                    let expected_profile_state = if !forced && !elevated && cooler {
+                    let expected_profile_state = if !forced && cooler {
                         ProfileState::Wc
                     } else {
                         expected_effective

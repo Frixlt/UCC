@@ -194,7 +194,7 @@ fn test_legacy_power_policy_status_dto_mapping() {
     assert_eq!(dto.real_power_source, "bat");
     assert_eq!(dto.current_mode, "ac");
     assert_eq!(dto.manual_mode, "auto");
-    assert_eq!(dto.profile_state, "power_ac"); // elevated by request, WC overridden
+    assert_eq!(dto.profile_state, "power_wc"); // elevated by request, WC preserved in auto mode
     assert!(dto.water_cooler_connected);
     assert_eq!(dto.registered_apps.len(), 1);
     assert_eq!(dto.registered_apps[0].owner, ":1.42");

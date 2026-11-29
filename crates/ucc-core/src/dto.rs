@@ -4,7 +4,8 @@ use crate::error::{CoreError, ValidationError};
 use crate::fan::{FanPoint, PumpPoint};
 use crate::power::PolicyDecision;
 use crate::profile::{
-    ProfileDisplay, ProfileFanControl, ProfileKeyboard, ProfileWebcam, UccProfile,
+    ProfileDisplay, ProfileFanControl, ProfileKeyboard, ProfileLidLighting, ProfileWebcam,
+    UccProfile,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -34,6 +35,12 @@ pub struct LegacyDisplayDto {
     pub y_resolution: i32,
     #[serde(default)]
     pub use_resolution: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "lidCloseAction"
+    )]
+    pub lid_close_action: Option<String>,
 }
 
 const fn default_hundred() -> i32 {
@@ -120,7 +127,7 @@ pub struct LegacyCpuDto {
     pub scaling_max_frequency: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub governor: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, alias = "epp", skip_serializing_if = "Option::is_none")]
     pub energy_performance_preference: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_turbo: Option<bool>,
@@ -227,6 +234,8 @@ pub struct LegacyProfileDto {
     pub odm_power_limits: Option<LegacyOdmPowerLimitsDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keyboard: Option<LegacyKeyboardDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lid: Option<ProfileLidLighting>,
     #[serde(
         default,
         rename = "selectedKeyboardProfile",
@@ -267,7 +276,7 @@ fn is_empty_pump_points(s: &&[PumpPoint]) -> bool {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct LegacyDisplayDtoRef {
+struct LegacyDisplayDtoRef<'a> {
     brightness: i32,
     use_brightness: bool,
     refresh_rate: i32,
@@ -275,6 +284,8 @@ struct LegacyDisplayDtoRef {
     x_resolution: i32,
     y_resolution: i32,
     use_resolution: bool,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "lidCloseAction")]
+    lid_close_action: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -356,7 +367,7 @@ struct LegacyProfileDtoRef<'a> {
     name: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     description: Option<&'a str>,
-    display: LegacyDisplayDtoRef,
+    display: LegacyDisplayDtoRef<'a>,
     cpu: LegacyCpuDtoRef<'a>,
     webcam: LegacyWebcamDtoRef,
     fan: LegacyFanDtoRef<'a>,
@@ -365,6 +376,8 @@ struct LegacyProfileDtoRef<'a> {
     #[serde(rename = "odmPowerLimits", skip_serializing_if = "Option::is_none")]
     odm_power_limits: Option<LegacyOdmPowerLimitsDtoRef<'a>>,
     keyboard: LegacyKeyboardDtoRef<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lid: Option<&'a ProfileLidLighting>,
     #[serde(
         rename = "selectedKeyboardProfile",
         skip_serializing_if = "Option::is_none"
@@ -399,6 +412,7 @@ impl<'a> LegacyProfileDtoRef<'a> {
             x_resolution: profile.display.x_resolution,
             y_resolution: profile.display.y_resolution,
             use_resolution: profile.display.use_resolution,
+            lid_close_action: profile.display.lid_close_action.as_deref(),
         };
 
         let online_cores = profile
@@ -503,6 +517,7 @@ impl<'a> LegacyProfileDtoRef<'a> {
             odm_profile,
             odm_power_limits,
             keyboard,
+            lid: profile.lid.as_ref(),
             selected_keyboard_profile: if profile.keyboard.keyboard_profile_id.is_empty() {
                 profile.selected_keyboard_profile.as_deref()
             } else {
@@ -532,7 +547,7 @@ impl LegacyProfileDto {
                 x_resolution: d.x_resolution,
                 y_resolution: d.y_resolution,
                 use_resolution: d.use_resolution,
-                lid_close_action: None,
+                lid_close_action: d.lid_close_action,
             }
         } else {
             ProfileDisplay::default()
@@ -704,7 +719,7 @@ impl LegacyProfileDto {
             webcam,
             fan,
             keyboard,
-            lid: None,
+            lid: self.lid,
             odm_profile_name: self.odm_profile.and_then(|o| o.name),
             odm_power_limits,
             nvidia_ctgp_offset: self.nvidia_ctgp_offset,
@@ -728,6 +743,7 @@ impl LegacyProfileDto {
             x_resolution: profile.display.x_resolution,
             y_resolution: profile.display.y_resolution,
             use_resolution: profile.display.use_resolution,
+            lid_close_action: profile.display.lid_close_action.clone(),
         });
 
         let cpu = Some(LegacyCpuDto {
@@ -866,6 +882,7 @@ impl LegacyProfileDto {
             odm_profile,
             odm_power_limits,
             keyboard,
+            lid: profile.lid.clone(),
             selected_keyboard_profile: if profile.keyboard.keyboard_profile_id.is_empty() {
                 profile.selected_keyboard_profile.clone()
             } else {
@@ -1019,4 +1036,37 @@ pub struct LegacyMetricDataDto {
 pub struct LegacyFanDataDto {
     pub speed: LegacyMetricDataDto,
     pub temp: LegacyMetricDataDto,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_dto_preserves_lid_close_action_and_lid_lighting() {
+        let mut profile = UccProfile::new("p1", "Profile 1");
+        profile.display.lid_close_action = Some("suspend".to_string());
+        profile.lid = Some(ProfileLidLighting {
+            turn_off_keyboard_backlight_on_lid_close: Some(true),
+            turn_off_water_cooler_led_on_lid_close: Some(false),
+        });
+
+        let owned = LegacyProfileDto::from_profile(&profile);
+        assert_eq!(
+            owned
+                .display
+                .as_ref()
+                .and_then(|d| d.lid_close_action.as_deref()),
+            Some("suspend")
+        );
+        assert_eq!(owned.lid, profile.lid);
+
+        let via_to_json = LegacyProfileDto::to_json(&profile).expect("to_json");
+        let via_owned_json = serde_json::to_string(&owned).expect("owned json");
+        assert_eq!(via_to_json, via_owned_json);
+
+        let parsed = LegacyProfileDto::parse_json(&via_to_json).expect("parse_json");
+        assert_eq!(parsed.display.lid_close_action.as_deref(), Some("suspend"));
+        assert_eq!(parsed.lid, profile.lid);
+    }
 }

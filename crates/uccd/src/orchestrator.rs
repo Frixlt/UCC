@@ -317,6 +317,7 @@ async fn dispatch_signal_event(connection: &zbus::Connection, event: &DbusSignal
                     )
                     .await;
                 }
+                DbusSignalEvent::LockSessionsRequested => {}
             }
         }
 
@@ -373,6 +374,7 @@ async fn dispatch_signal_event(connection: &zbus::Connection, event: &DbusSignal
                     )
                     .await;
                 }
+                DbusSignalEvent::LockSessionsRequested => {}
             }
         }
     }
@@ -468,12 +470,26 @@ impl DaemonRuntime {
             let (done_tx, done_rx) = tokio::sync::oneshot::channel();
             let backend_timeout = Arc::clone(&backend);
             let spawn_err_tx = handoff_guard.tx.clone();
+            let total_budget = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let headroom = if total_budget >= Duration::from_secs(3) {
+                Duration::from_millis(1500)
+            } else {
+                total_budget / 5
+            };
+            let drain_deadline = Instant::now() + total_budget.saturating_sub(headroom);
             match std::thread::Builder::new()
                 .name("uccd-startup-abort".to_string())
                 .spawn(move || {
                     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        backend.wait_in_flight_hw_ops();
-                        backend.shutdown();
+                        if !backend.wait_in_flight_hw_ops_until(drain_deadline) {
+                            backend.mark_shutdown_wait_expired();
+                            warn!(
+                                "Timed out draining in-flight hardware operations during startup abort; forcing EC handoff"
+                            );
+                            backend.emergency_ec_handoff();
+                        } else {
+                            backend.shutdown();
+                        }
                         backend.take_unrestored_cpu_defaults()
                     }));
                     match res {
@@ -495,6 +511,8 @@ impl DaemonRuntime {
                     }
                 }
                 Err(err) => {
+                    warn!("Failed to spawn startup-abort thread ({err}); executing minimal synchronous EC handoff");
+                    backend_timeout.emergency_ec_handoff();
                     let _ = spawn_err_tx.send(ShutdownOutcome::Failed(format!(
                         "failed to spawn startup-abort thread: {err}"
                     )));
@@ -643,9 +661,13 @@ impl DaemonRuntime {
                 match act_res {
                     Ok(Ok(())) => {}
                     Ok(Err(err)) => {
-                        unregister_uccd_paths(&connection).await;
-                        let _ = connection.release_name(bus_name.as_str()).await;
-                        backend.set_activation_pending(false);
+                        if backend.was_hardware_activated() {
+                            abort_startup(connection, bus_name, backend, true, true).await;
+                        } else {
+                            unregister_uccd_paths(&connection).await;
+                            let _ = connection.release_name(bus_name.as_str()).await;
+                            backend.set_activation_pending(false);
+                        }
                         return Err(zbus::Error::Failure(format!(
                             "Daemon hardware activation failed: {err}"
                         )));
@@ -934,8 +956,10 @@ impl DaemonRuntime {
                         .spawn(move || {
                             use ucc_hardware::uwcc::wmi_events::wmi_code;
                             const ERR_LOG_INTERVAL: Duration = Duration::from_secs(30);
+                            const WIN_LOCK_DEDUP_WINDOW: Duration = Duration::from_millis(400);
                             let mut last_err_log: Option<Instant> = None;
                             let mut suppressed_errs: u64 = 0;
+                            let mut last_win_lock_trigger: Option<Instant> = None;
 
                             'poll_loop: loop {
                                 {
@@ -959,23 +983,41 @@ impl DaemonRuntime {
                                 for _ in 0..16 {
                                     match wmi_backend.poll_uwcc_wmi_event() {
                                         Ok(Some(evt)) => {
-                                            // Ignore EC status/OSD notifications and Fn+F2 state-only codes
-                                            // (0x0040/0x0041 arrive ~200ms before 0x00A5 WIN_LOCK_TOGGLE on 0x1A).
+                                            // Ignore EC status/OSD notifications.
                                             if matches!(
                                                 evt.code,
                                                 wmi_code::OSD_CAPSLOCK
                                                     | wmi_code::OSD_NUMLOCK
                                                     | wmi_code::OSD_STATUS_C1
                                                     | wmi_code::OSD_STATUS_D1
-                                                    | wmi_code::WIN_LOCK_DISABLE
-                                                    | wmi_code::WIN_LOCK_ENABLE
                                             ) {
                                                 continue;
+                                            }
+                                            // Suppress daemon-induced win_lock EC echoes and deduplicate
+                                            // 0x0040/0x0041 + 0x00A5 pairs within a 400ms window so both
+                                            // 0x1A and older Uniwill chassis trigger fn_f2 exactly once.
+                                            if matches!(
+                                                evt.code,
+                                                wmi_code::WIN_LOCK_DISABLE
+                                                    | wmi_code::WIN_LOCK_ENABLE
+                                                    | wmi_code::WIN_LOCK_TOGGLE
+                                            ) {
+                                                if wmi_backend.is_recent_daemon_win_lock(400) {
+                                                    continue;
+                                                }
+                                                if last_win_lock_trigger.is_some_and(|t| {
+                                                    t.elapsed() < WIN_LOCK_DEDUP_WINDOW
+                                                }) {
+                                                    continue;
+                                                }
+                                                last_win_lock_trigger = Some(Instant::now());
                                             }
                                             let key_id: Option<&'static str> = match evt.code {
                                                 wmi_code::PERF_MODE_CYCLE => Some("mode_button"),
                                                 wmi_code::FAN_BOOST_TOGGLE => Some("fan_boost"),
-                                                wmi_code::WIN_LOCK_TOGGLE => Some("fn_f2"),
+                                                wmi_code::WIN_LOCK_DISABLE
+                                                | wmi_code::WIN_LOCK_ENABLE
+                                                | wmi_code::WIN_LOCK_TOGGLE => Some("fn_f2"),
                                                 wmi_code::FN_F4_HOTKEY => Some("fn_f4"),
                                                 wmi_code::KBD_BRIGHTNESS_DOWN => Some("fn_f6"),
                                                 wmi_code::KBD_BRIGHTNESS_UP => Some("fn_f7"),
@@ -1139,14 +1181,20 @@ impl DaemonRuntime {
         let backend_timeout = Arc::clone(&self.backend);
         let backend = self.backend;
         let os_workers = self.os_workers;
-        let join_deadline =
-            Instant::now() + deadline.saturating_duration_since(tokio::time::Instant::now());
+        let total_budget = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let join_deadline = Instant::now() + total_budget;
+        let headroom = if total_budget >= Duration::from_secs(3) {
+            Duration::from_millis(1500)
+        } else {
+            total_budget / 5
+        };
+        let drain_deadline = Instant::now() + total_budget.saturating_sub(headroom);
         let spawn_err_tx = handoff_guard.tx.clone();
         match std::thread::Builder::new()
             .name("uccd-shutdown".to_string())
             .spawn(move || {
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    if !backend.wait_in_flight_hw_ops_until(join_deadline) {
+                    if !backend.wait_in_flight_hw_ops_until(drain_deadline) {
                         backend.mark_shutdown_wait_expired();
                         warn!(
                             "Timed out draining in-flight hardware operations; forcing EC handoff"
@@ -1429,6 +1477,11 @@ async fn run_logind_monitor_loop(
                     )
                     | Err(broadcast::error::RecvError::Lagged(_)) => {
                         sync_lid_inhibitor(&login_proxy, &backend, &mut inhibitor_fd).await;
+                    }
+                    Ok(DbusSignalEvent::LockSessionsRequested) => {
+                        if let Err(err) = login_proxy.call::<_, _, ()>("LockSessions", &()).await {
+                            warn!("logind LockSessions fallback for WMI lock_screen failed: {err}");
+                        }
                     }
                     Ok(_) => {}
                     Err(broadcast::error::RecvError::Closed) => {

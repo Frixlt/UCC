@@ -5,7 +5,7 @@
 //! temperature safety overrides.
 
 use crate::error::ValidationError;
-use crate::fan::{FanPoint, FanProfile, PumpPoint};
+use crate::fan::{FanCurve, FanPoint, FanProfile, PumpPoint};
 use serde::{Deserialize, Serialize};
 
 /// Asymmetric Exponentially Weighted Moving Average filter for temperatures.
@@ -51,16 +51,16 @@ impl TemperatureFilter {
         }
     }
 
-    /// Checked constructor that rejects non-finite or out-of-range `(0.0..=1.0]` alphas.
+    /// Checked constructor that rejects non-finite or out-of-range `[1e-4..=1.0]` alphas.
     pub fn try_new(alpha_rising: f64, alpha_falling: f64) -> Result<Self, ValidationError> {
         if !alpha_rising.is_finite() || alpha_rising < Self::MIN_ALPHA || alpha_rising > 1.0 {
             return Err(ValidationError::Custom(format!(
-                "alpha_rising {alpha_rising} must be finite and within (0.0..=1.0]"
+                "alpha_rising {alpha_rising} must be finite and within [1e-4..=1.0]"
             )));
         }
         if !alpha_falling.is_finite() || alpha_falling < Self::MIN_ALPHA || alpha_falling > 1.0 {
             return Err(ValidationError::Custom(format!(
-                "alpha_falling {alpha_falling} must be finite and within (0.0..=1.0]"
+                "alpha_falling {alpha_falling} must be finite and within [1e-4..=1.0]"
             )));
         }
         Ok(Self {
@@ -133,6 +133,22 @@ pub struct TemporaryFanCurves {
 }
 
 impl TemporaryFanCurves {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if !self.cpu.is_empty() {
+            FanCurve::validate_slice(&self.cpu)?;
+        }
+        if !self.gpu.is_empty() {
+            FanCurve::validate_slice(&self.gpu)?;
+        }
+        if !self.water_cooler_fan.is_empty() {
+            FanCurve::validate_slice(&self.water_cooler_fan)?;
+        }
+        if !self.pump.is_empty() {
+            PumpPoint::validate_slice(&self.pump)?;
+        }
+        Ok(())
+    }
+
     pub fn apply_to_profile(&self, base: &FanProfile, fan_index: usize) -> FanProfile {
         let mut merged = base.clone();
         if fan_index == 0 && !self.cpu.is_empty() {
@@ -211,7 +227,22 @@ impl FanControlLogic {
     /// Feeds a raw temperature sample in degrees Celsius and returns the updated speed (`0..=100`).
     /// For empty/absent fan curves, prefer [`Self::report_temperature_checked`].
     pub fn report_temperature(&mut self, temperature_c: i32) -> u8 {
-        self.report_temperature_checked(temperature_c).unwrap_or(0)
+        match self.report_temperature_checked(temperature_c) {
+            Some(speed) => speed,
+            None => {
+                let effective_temp = self
+                    .last_effective_temp
+                    .unwrap_or_else(|| self.temp_filter.filtered_value());
+                let mut speed = Self::manage_critical_temperature(effective_temp, 0);
+                if speed < 80 {
+                    speed = self.apply_hw_fan_limitations(speed);
+                }
+                let speed = speed.clamp(0, 100) as u8;
+                self.smoothed_speed = Some(f64::from(speed));
+                self.latest_speed_percent = speed;
+                speed
+            }
+        }
     }
 
     /// Feeds a raw temperature sample and returns `Some(speed)` when the active curve defines at
@@ -308,5 +339,95 @@ impl FanControlLogic {
             speed = critical_speed;
         }
         Some(speed.clamp(0, 100) as u8)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_curve_enforces_critical_temp_in_unchecked_report() {
+        let mut logic = FanControlLogic::new(FanProfile::new("empty", "Empty"), FanLogicType::Cpu);
+        assert_eq!(logic.report_temperature_checked(95), None);
+        assert_eq!(logic.report_temperature(95), 100);
+        assert_eq!(logic.speed_percent(), 100);
+
+        let mut logic_crit =
+            FanControlLogic::new(FanProfile::new("empty", "Empty"), FanLogicType::Cpu);
+        assert_eq!(logic_crit.report_temperature_checked(85), None);
+        assert_eq!(logic_crit.report_temperature(85), 80);
+
+        let mut logic_cool =
+            FanControlLogic::new(FanProfile::new("empty", "Empty"), FanLogicType::Cpu);
+        assert_eq!(logic_cool.report_temperature_checked(60), None);
+        assert_eq!(logic_cool.report_temperature(60), 0);
+    }
+
+    #[test]
+    fn empty_curve_preserves_hysteresis_and_hw_limits() {
+        let mut logic = FanControlLogic::new(FanProfile::new("empty", "Empty"), FanLogicType::Cpu);
+        logic.set_fans_off_available(false);
+        logic.set_fans_min_speed_hw_limit(25);
+
+        // Hit critical threshold (85°C) -> override to 80% and sync EWMA state.
+        assert_eq!(logic.report_temperature(85), 80);
+        assert_eq!(logic.smoothed_speed, Some(80.0));
+
+        // Drop filtered temperature to 84°C (85.0 + 0.15 * (80 - 85) = 84.25 -> 84°C):
+        // 3°C hysteresis keeps effective_temp at 85°C, holding 80% instead of dropping.
+        assert_eq!(logic.report_temperature(80), 80);
+        assert_eq!(logic.filtered_temperature(), 84);
+        assert_eq!(logic.smoothed_speed, Some(80.0));
+
+        // Cool below hysteresis band (filtered <= 81°C -> effective <= 84°C):
+        // falls back to hardware minimum speed (25%) rather than 0% when fans_off_available == false.
+        let mut speed = 80;
+        for _ in 0..20 {
+            speed = logic.report_temperature(60);
+            if logic.filtered_temperature() <= 81 {
+                break;
+            }
+        }
+        assert!(logic.filtered_temperature() <= 81);
+        assert_eq!(speed, 25);
+        assert_eq!(logic.smoothed_speed, Some(25.0));
+    }
+
+    #[test]
+    fn temporary_fan_curves_validate_rejects_invalid_tables() {
+        assert!(TemporaryFanCurves::default().validate().is_ok());
+
+        let valid = TemporaryFanCurves {
+            cpu: vec![FanPoint::new(40, 20), FanPoint::new(80, 100)],
+            gpu: vec![FanPoint::new(40, 25), FanPoint::new(85, 100)],
+            water_cooler_fan: vec![FanPoint::new(35, 30), FanPoint::new(75, 90)],
+            pump: vec![PumpPoint::new(40, 1), PumpPoint::new(70, 3)],
+        };
+        assert!(valid.validate().is_ok());
+
+        let bad_cpu = TemporaryFanCurves {
+            cpu: vec![FanPoint::new(60, 50), FanPoint::new(50, 60)],
+            ..Default::default()
+        };
+        assert!(bad_cpu.validate().is_err());
+
+        let bad_pump = TemporaryFanCurves {
+            pump: vec![PumpPoint::new(40, 4)],
+            ..Default::default()
+        };
+        assert!(bad_pump.validate().is_err());
+    }
+
+    #[test]
+    fn temperature_filter_try_new_error_mentions_min_alpha_range() {
+        let err = TemperatureFilter::try_new(0.0, 0.5)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("[1e-4..=1.0]"), "unexpected error: {err}");
+        let err2 = TemperatureFilter::try_new(0.5, 1e-5)
+            .unwrap_err()
+            .to_string();
+        assert!(err2.contains("[1e-4..=1.0]"), "unexpected error: {err2}");
     }
 }

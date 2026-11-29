@@ -10,7 +10,7 @@ use nix::sys::stat::fstat;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
@@ -210,10 +210,20 @@ impl SleepStateStore {
                 }
             }
         }
-        let meta =
+        let mut meta =
             fs::symlink_metadata(dir).map_err(|_| "Unsafe sleep snapshot directory".to_string())?;
-        let bad_perms = (meta.mode() & 0o022) != 0;
-        if !meta.file_type().is_dir() || meta.uid() != self.owner_uid || bad_perms {
+        if !meta.file_type().is_dir() || meta.uid() != self.owner_uid || (meta.mode() & 0o022) != 0
+        {
+            return Err("Unsafe sleep snapshot directory".to_string());
+        }
+        if create && (meta.mode() & 0o077) != 0 {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+                .map_err(|_| "Unsafe sleep snapshot directory".to_string())?;
+            meta = fs::symlink_metadata(dir)
+                .map_err(|_| "Unsafe sleep snapshot directory".to_string())?;
+        }
+        if !meta.file_type().is_dir() || meta.uid() != self.owner_uid || (meta.mode() & 0o077) != 0
+        {
             return Err("Unsafe sleep snapshot directory".to_string());
         }
         Ok(())
