@@ -452,7 +452,7 @@ void FanCurveEditorWidget::paintEvent(QPaintEvent*) {
         QRectF dutyLabelRect(plotRect.left() - 40, cp.y() - 7, 38, 14);
         // Clear the entire tick-label area before showing the live value.
         // At 100% a narrow mask otherwise leaves the first digit of the tick.
-        p.fillRect(QRectF(0, cp.y() - 12, left - 2, 24), bgColor);
+        p.fillRect(QRectF(26, cp.y() - 12, left - 28, 24), bgColor);
         p.drawText(dutyLabelRect, Qt::AlignRight | Qt::AlignVCenter, dutyLabel);
     }
 

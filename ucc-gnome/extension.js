@@ -278,7 +278,11 @@ class UccIndicator extends PanelMenu.Button {
     }
 
     _selectTab(id) {
-        if (this._activeTab === id) return;
+        if (this._activeTab === id) {
+            const btn = this._tabButtons[id];
+            if (btn && !btn.checked) btn.checked = true;
+            return;
+        }
         this._activeTab = id;
         for (const [tid, btn] of Object.entries(this._tabButtons)) {
             btn.checked = (tid === id);

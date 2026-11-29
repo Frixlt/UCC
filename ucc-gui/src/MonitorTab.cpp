@@ -675,7 +675,10 @@ void MonitorTab::setupUI()
              this, &MonitorTab::updateStickyMarkPositions );
     connect( info.toggle, &QCheckBox::toggled, this, [this]( bool checked ) {
       if ( checked )
+      {
         commitSeries();
+        updateAxes();
+      }
     } );
   }
   if ( m_coreLoadCheckBox )

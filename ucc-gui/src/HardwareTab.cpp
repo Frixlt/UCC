@@ -183,7 +183,7 @@ void HardwareTab::reportControlError( const QString &message )
   {
     if ( m_statusLabel->text() != message )
       m_statusLabel->setText( message );
-    if ( !m_statusLabel->isVisible() )
+    if ( m_statusLabel->isHidden() )
       m_statusLabel->show();
   }
   if ( auto *mainWindow = qobject_cast< QMainWindow * >( window() ) )
@@ -195,7 +195,7 @@ void HardwareTab::reportControlError( const QString &message )
 
 void HardwareTab::clearControlError()
 {
-  if ( m_statusLabel && m_statusLabel->isVisible() )
+  if ( m_statusLabel && !m_statusLabel->isHidden() )
   {
     m_statusLabel->clear();
     m_statusLabel->hide();
