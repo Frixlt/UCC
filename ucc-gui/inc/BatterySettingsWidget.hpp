@@ -33,7 +33,7 @@ public:
     form->addRow(m_apply);m_status=new QLabel("Loading charging settings…");m_status->setWordWrap(true);form->addRow(m_status);
     m_form=form;
     connect(m_apply,&QPushButton::clicked,this,[this]{apply();});
-    if(m_client) connect(m_client,&UccdClient::connectionStatusChanged,this,[this](bool connected){if(connected) reload();else {m_apply->setEnabled(false);m_status->setText("Service unavailable");}});
+    if(m_client) connect(m_client,&UccdClient::connectionStatusChanged,this,[this](bool connected){if(connected) reload();else {++m_generation;m_apply->setEnabled(false);m_status->setText("Service unavailable");}});
     reload();
   }
   void reload(const QString& statusOverride={}) {
@@ -72,7 +72,7 @@ public:
         m_limit->setCurrentIndex(m_limit->findData(preset));
         const bool available=m_mode->count()>0 || m_priority->count()>0 || m_thresholds;
         m_mode->setEnabled(!readOnlyPreview);m_priority->setEnabled(!readOnlyPreview);m_limit->setEnabled(!readOnlyPreview);
-        m_apply->setEnabled(available && !readOnlyPreview && m_client!=nullptr);
+        m_apply->setEnabled(available && !readOnlyPreview && m_client && m_client->isConnected());
         if(!statusOverride.isEmpty()) m_status->setText(statusOverride);
         else m_status->setText(available ? "Global charging settings" : "Charging controls are not supported by this device.");
       });
@@ -121,36 +121,38 @@ private:
       m_status->setText("Charging settings saved.");
       return;
     }
-    struct ApplyChain {
+    struct ApplyChain : std::enable_shared_from_this<ApplyChain> {
+      QPointer<BatterySettingsWidget> self;
       QVector<PendingOp> ops;
+      quint64 generation=0;
       qsizetype index=0;
       bool allOk=true;
+      void runNext() {
+        if(!self || generation!=self->m_generation || !self->m_client || !self->m_client->isConnected()) return;
+        if(index>=ops.size()) {
+          if(allOk) {
+            self->reload(QStringLiteral("Charging settings saved."));
+          } else {
+            self->m_apply->setEnabled(!readOnlyPreview && self->m_client && self->m_client->isConnected());
+            self->m_status->setText("Some charging settings could not be saved. Reload the page to check the current state.");
+          }
+          return;
+        }
+        const auto current=index++;
+        auto keepAlive=shared_from_this();
+        ops[current].dispatch([keepAlive](bool ok,const QString&) {
+          keepAlive->allOk = keepAlive->allOk && ok;
+          keepAlive->runNext();
+        });
+      }
     };
     auto chain=std::make_shared<ApplyChain>();
+    chain->self=this;
     chain->ops=std::move(ops);
+    chain->generation=m_generation;
     m_apply->setEnabled(false);
     m_status->setText("Saving charging settings…");
-    QPointer<BatterySettingsWidget> self(this);
-    auto runNext=std::make_shared<std::function<void()>>();
-    *runNext=[self,chain,runNext]() {
-      if(!self) return;
-      if(chain->index>=chain->ops.size()) {
-        if(chain->allOk) {
-          self->reload(QStringLiteral("Charging settings saved."));
-        } else {
-          self->m_apply->setEnabled(!readOnlyPreview && self->m_client!=nullptr);
-          self->m_status->setText("Some charging settings could not be saved. Reload the page to check the current state.");
-        }
-        return;
-      }
-      const auto current=chain->index++;
-      chain->ops[current].dispatch([self,chain,runNext](bool ok,const QString&) {
-        if(!self) return;
-        chain->allOk = chain->allOk && ok;
-        (*runNext)();
-      });
-    };
-    (*runNext)();
+    chain->runNext();
   }
   UccdClient* m_client;
   QFormLayout* m_form;

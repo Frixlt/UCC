@@ -796,6 +796,10 @@ async fn main() {
                 uccd_backoff.next_delay()
             };
             uccd_reconnect_at = Some(tokio::time::Instant::now() + delay);
+            if let Some(t) = state.refresh_task.take() {
+                t.abort();
+            }
+            state.refresh_queued = false;
             state
                 .invalidate_pending_refresh(notif_proxy.as_ref(), true)
                 .await;
@@ -883,9 +887,7 @@ async fn main() {
                     }
                     Some(Some(new_owner)) => {
                         let new_name = new_owner.as_str();
-                        if uccd_owner.is_none() {
-                            uccd_owner = Some(new_name.to_string());
-                        } else if uccd_owner.as_deref() != Some(new_name) {
+                        if uccd_owner.as_deref() != Some(new_name) {
                             info!("uccd D-Bus owner changed to {new_name}; reconnecting and resubscribing");
                             disconnect_uccd!("uccd D-Bus owner changed", true);
                         }
@@ -896,11 +898,15 @@ async fn main() {
                 match ev {
                     CompositorEvent::RefreshConfig(cfg) => {
                         state.refresh_task = None;
-                        state
-                            .apply_compositor_config_for_refresh(cfg, notif_proxy.as_ref())
-                            .await;
-                        if std::mem::take(&mut state.refresh_queued) {
-                            state.schedule_refresh_check(&comp_tx);
+                        if uccd_conn.is_some() {
+                            state
+                                .apply_compositor_config_for_refresh(cfg, notif_proxy.as_ref())
+                                .await;
+                            if std::mem::take(&mut state.refresh_queued) {
+                                state.schedule_refresh_check(&comp_tx);
+                            }
+                        } else {
+                            state.refresh_queued = false;
                         }
                     }
                     CompositorEvent::LidConfig { closed, cfg } => {
@@ -1140,7 +1146,12 @@ async fn main() {
             } => {
                 match read_res {
                     Ok(0) | Err(_) => {
-                        monitor_started_at = None;
+                        if monitor_started_at
+                            .take()
+                            .is_some_and(|started| started.elapsed() >= Duration::from_secs(10))
+                        {
+                            monitor_backoff.reset();
+                        }
                         if let Some((mut child, _)) = monitor_state.take() {
                             if let Err(err) = child.kill().await {
                                 tracing::debug!("dbus-monitor kill during restart: {err}");

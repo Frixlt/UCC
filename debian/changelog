@@ -1,3 +1,9 @@
+ucc (1:1.0.0) unstable; urgency=medium
+
+  * Release v1.0.0.
+
+ -- Frixit <Frixlt@users.noreply.github.com>  Sat, 28 Nov 2026 23:34:54 +0000
+
 ucc (1:0.0.1) unstable; urgency=medium
 
   * Release v0.0.1.

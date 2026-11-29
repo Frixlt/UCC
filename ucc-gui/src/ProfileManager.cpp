@@ -59,6 +59,7 @@ ProfileManager::ProfileManager( UccdClient *client, QObject *parent )
   // Re-init when uccd appears or disappears
   connect( m_client, &UccdClient::connectionStatusChanged,
            this, [this]( bool connected ) {
+    ++m_activeProfileRequestSeq;
     const bool wasConnected = m_connected;
     m_connected = connected;
     if ( connected && !wasConnected )
@@ -420,8 +421,10 @@ void ProfileManager::saveProfileAsync( const QString &profileJSON,
             m_customProfiles.append( n );
         }
       }
+      ++m_customProfilesGen;
       emit customProfilesChanged();
       updateAllProfiles();
+      updateActiveProfileIndex();
       qDebug() << "Profile saved:" << profileName;
       if ( ( !hasCtx || ctxGuard ) && cb )
         cb( true, QString() );
@@ -506,6 +509,7 @@ void ProfileManager::onProfileChanged( const std::string &profileId,
                                        const std::string &keyboardProfileId,
                                        const std::string &fanProfileId )
 {
+  ++m_activeProfileRequestSeq;
   const QString qId = QString::fromStdString( profileId );
 
   if ( !qId.isEmpty() && m_activeProfileId != qId )
@@ -539,6 +543,7 @@ void ProfileManager::onProfileChanged( const std::string &profileId,
 
 void ProfileManager::onPowerStateChanged( const QString &state )
 {
+  ++m_activeProfileRequestSeq;
   qDebug() << "Power state changed:" << state;
 
   m_powerState = state;
@@ -1092,12 +1097,13 @@ void ProfileManager::reloadCustomProfilesAsync( std::function< void() > done )
     if ( done ) done();
     return;
   }
+  const quint64 gen = ++m_customProfilesGen;
   QPointer< ProfileManager > self( this );
   readUccdAsync( this, QStringLiteral( "GetCustomProfilesJSON" ), {},
-    [this, self, done = std::move( done )]( std::optional< QVariant > val ) {
+    [this, self, gen, done = std::move( done )]( std::optional< QVariant > val ) {
       if ( !self )
         return;
-      if ( val )
+      if ( gen == m_customProfilesGen && val )
       {
         QJsonDocument doc = QJsonDocument::fromJson( val->toString().toUtf8() );
         if ( doc.isArray() )
@@ -1107,12 +1113,17 @@ void ProfileManager::reloadCustomProfilesAsync( std::function< void() > done )
           for ( const auto &v : m_customProfilesData )
           {
             if ( v.isObject() )
-              m_customProfiles.append( v.toObject()["name"].toString() );
+            {
+              const QString n = v.toObject()["name"].toString();
+              if ( !n.isEmpty() )
+                m_customProfiles.append( n );
+            }
           }
           emit customProfilesChanged();
         }
+        updateAllProfiles();
+        updateActiveProfileIndex();
       }
-      updateAllProfiles();
       if ( done ) done();
     } );
 }
@@ -1124,12 +1135,13 @@ void ProfileManager::reloadCustomFanProfilesAsync( std::function< void() > done 
     if ( done ) done();
     return;
   }
+  const quint64 gen = ++m_customFanProfilesGen;
   QPointer< ProfileManager > self( this );
   readUccdAsync( this, QStringLiteral( "GetCustomFanProfilesJSON" ), {},
-    [this, self, done = std::move( done )]( std::optional< QVariant > val ) {
+    [this, self, gen, done = std::move( done )]( std::optional< QVariant > val ) {
       if ( !self )
         return;
-      if ( val )
+      if ( gen == m_customFanProfilesGen && val )
       {
         QJsonDocument doc = QJsonDocument::fromJson( val->toString().toUtf8() );
         if ( doc.isArray() )
@@ -1159,12 +1171,13 @@ void ProfileManager::reloadCustomKeyboardProfilesAsync( std::function< void() > 
     if ( done ) done();
     return;
   }
+  const quint64 gen = ++m_customKeyboardProfilesGen;
   QPointer< ProfileManager > self( this );
   readUccdAsync( this, QStringLiteral( "GetCustomKeyboardProfilesJSON" ), {},
-    [this, self, done = std::move( done )]( std::optional< QVariant > val ) {
+    [this, self, gen, done = std::move( done )]( std::optional< QVariant > val ) {
       if ( !self )
         return;
-      if ( val )
+      if ( gen == m_customKeyboardProfilesGen && val )
       {
         QJsonDocument doc = QJsonDocument::fromJson( val->toString().toUtf8() );
         if ( doc.isArray() )
@@ -1203,7 +1216,7 @@ void ProfileManager::createProfileFromDefaultAsync(
   const bool hasCtx = ( context != nullptr );
   readUccdAsync( this, QStringLiteral( "GetDefaultValuesProfileJSON" ), {},
     [this, self, ctxGuard, hasCtx, name, cb = std::move( callback )]( std::optional< QVariant > val ) mutable {
-      if ( !self )
+      if ( !self || ( hasCtx && !ctxGuard ) )
         return;
       if ( !val )
       {

@@ -3,7 +3,7 @@
 cmake_minimum_required( VERSION 3.20 )
 
 project( ucc
-  VERSION 0.0.1
+  VERSION 1.0.0
   DESCRIPTION "ucc-rusted - Rust system control suite and Qt6 GUI for Uniwill/Clevo/TUXEDO laptops"
   LANGUAGES CXX
 )

@@ -57,10 +57,10 @@ pub const UWCC_MUX_ACTIVE_IGPU: u32 = 1;
 pub const UWCC_MUX_ACTIVE_DGPU: u32 = 2;
 
 pub const UWCC_MUX_MODE_UNKNOWN: u32 = 0;
-pub const UWCC_MUX_MODE_DYNAMIC: u32 = 1;
+pub const UWCC_MUX_MODE_IGPU_ONLY: u32 = 1;
 pub const UWCC_MUX_MODE_DGPU_ONLY: u32 = 2;
-pub const UWCC_MUX_MODE_IGPU_ONLY: u32 = 3;
-pub const UWCC_MUX_MODE_MSHYBRID: u32 = 4;
+pub const UWCC_MUX_MODE_MSHYBRID: u32 = 3;
+pub const UWCC_MUX_MODE_DYNAMIC: u32 = 4;
 
 /// Ioctl sequence numbers matching `kernel/uwcc-rs/include/uapi/uwcc.h`.
 pub const UWCC_NR_GET_INFO: u8 = 0x01;
@@ -518,7 +518,7 @@ impl UwccTransport for UwccDevice {
     }
 
     fn mux_set(&self, boot_mode: u32) -> Result<(), PlatformError> {
-        if !(UWCC_MUX_MODE_DYNAMIC..=UWCC_MUX_MODE_MSHYBRID).contains(&boot_mode) {
+        if !(UWCC_MUX_MODE_IGPU_ONLY..=UWCC_MUX_MODE_DYNAMIC).contains(&boot_mode) {
             return Err(PlatformError::InvalidArgument(
                 "MUX boot mode must be 1..=4",
             ));
@@ -881,7 +881,7 @@ impl UwccTransport for MockUwccTransport {
         if !self.is_available() || self.fail_writes.load(Ordering::SeqCst) {
             return Err(PlatformError::Unavailable);
         }
-        if !(UWCC_MUX_MODE_DYNAMIC..=UWCC_MUX_MODE_MSHYBRID).contains(&boot_mode) {
+        if !(UWCC_MUX_MODE_IGPU_ONLY..=UWCC_MUX_MODE_DYNAMIC).contains(&boot_mode) {
             return Err(PlatformError::InvalidArgument(
                 "MUX boot mode must be 1..=4",
             ));

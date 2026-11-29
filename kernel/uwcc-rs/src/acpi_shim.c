@@ -485,7 +485,7 @@ int uwcc_acpi_mux_set(u32 boot_mode)
 	unsigned long long result = 0;
 	acpi_status status;
 
-	if (boot_mode < UWCC_MUX_MODE_DYNAMIC || boot_mode > UWCC_MUX_MODE_MSHYBRID)
+	if (boot_mode < UWCC_MUX_MODE_IGPU_ONLY || boot_mode > UWCC_MUX_MODE_DYNAMIC)
 		return -EINVAL;
 
 	if (mutex_lock_interruptible(&uwcc_ec_lock))

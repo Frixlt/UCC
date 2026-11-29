@@ -44,10 +44,10 @@
 #define UWCC_MUX_ACTIVE_DGPU    2U
 
 #define UWCC_MUX_MODE_UNKNOWN   0U
-#define UWCC_MUX_MODE_DYNAMIC   1U
+#define UWCC_MUX_MODE_IGPU_ONLY 1U
 #define UWCC_MUX_MODE_DGPU_ONLY 2U
-#define UWCC_MUX_MODE_IGPU_ONLY 3U
-#define UWCC_MUX_MODE_MSHYBRID  4U
+#define UWCC_MUX_MODE_MSHYBRID  3U
+#define UWCC_MUX_MODE_DYNAMIC   4U
 
 /**
  * struct uwcc_ec_reg - Single EC register read/write payload.

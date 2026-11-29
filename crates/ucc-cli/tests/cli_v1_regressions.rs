@@ -267,6 +267,7 @@ async fn dbus_rpc_errors_exit_nonzero_with_stderr_and_distinguish_from_unsupport
     // must exit non-zero and print a specific D-Bus error to stderr rather than
     // silently returning exit 1 with empty stderr or claiming "not supported" with exit 0.
     for args in [
+        &["status"][..],
         &["cooler", "status"][..],
         &["charging", "status"][..],
         &["keyboard", "info"][..],

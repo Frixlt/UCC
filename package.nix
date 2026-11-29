@@ -18,7 +18,7 @@
   makeWrapper,
   tuxedo-drivers ? null,
   src ? ./., # default to the source tree containing this file
-  version ? "0.0.1",
+  version ? "1.0.0",
 }:
 
 stdenv.mkDerivation {

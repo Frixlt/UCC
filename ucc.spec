@@ -2,7 +2,7 @@
 
 Name:           ucc
 Epoch:          1
-Version:        0.0.1
+Version:        1.0.0
 Release:        1%{?dist}
 Summary:        ucc-rusted - System control application suite for Uniwill/Clevo/TUXEDO laptops
 License:        GPL-3.0-or-later

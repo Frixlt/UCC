@@ -2348,3 +2348,157 @@ fn decode_inou0000_12byte_rejects_0xff_pl_sentinels() {
     let bad_pl1 = [0xFF, 160, 120, 20, 25, 25, 87, 115, 0xFF, 0xFF, 0xFF, 0xFF];
     assert!(SmrwPowerLimits::decode_inou0000_12byte(&bad_pl1).is_none());
 }
+
+#[test]
+fn chassis_0x1a_ramfan_manual_speed_sets_independent_cpu_gpu_and_boost_on_max() {
+    let transport = Arc::new(MockUwccTransport::chassis_0x1a_default());
+    // Match live MECHREVO X6AR55xY EC: 0x078E = 0xFC (RamFan 1.5 BIT(6) set),
+    // 0x0727 = 0xC0 (PL4D + CUME), 0x1804/0x1809 unmapped (0xFF).
+    transport.set_reg(uwcc_ec_reg::FAN_CTRL_CAPS, 0xFC);
+    transport.set_reg(uwcc_ec_reg::CUSTOM_MODE_ENABLE, 0xC0);
+    transport.set_reg(uwcc_ec_reg::CUSTOM_MODE_CTRL, 0x80);
+    transport.set_reg(uwcc_ec_reg::FAN_MANUAL_MODE, 0x80);
+    transport.set_reg(uwcc_ec_reg::CPU_FAN_DUTY_WRITE, 0xFF);
+    transport.set_reg(uwcc_ec_reg::GPU_FAN_DUTY_WRITE, 0xFF);
+
+    {
+        let backend = UwccBackend::new(Arc::clone(&transport) as _, None, None);
+
+        // CPU at 100%, GPU at 55%: RamFan 1.5 must latch with CPU=200, GPU=110,
+        // and the cooler GPU MUST NOT clear FAN_MODE_BOOST (0x0751 BIT(6))!
+        backend.set_fan_speed_percent(0, 100).unwrap();
+        backend.set_fan_speed_percent(1, 55).unwrap();
+
+        assert_eq!(
+            transport.get_reg(uwcc_ec_reg::CPU_FAN_DUTY_WRITE),
+            Some(0xFF)
+        );
+        assert_eq!(
+            transport.get_reg(uwcc_ec_reg::GPU_FAN_DUTY_WRITE),
+            Some(0xFF)
+        );
+        assert_eq!(transport.get_reg(0x0F20), Some(0x00));
+        assert_eq!(transport.get_reg(0x0F21), Some(200));
+        assert_eq!(transport.get_reg(0x0F50), Some(0x00));
+        assert_eq!(transport.get_reg(0x0F51), Some(110));
+        assert_eq!(
+            transport.get_reg(uwcc_ec_reg::AP_OEM_6).unwrap()
+                & uwcc_ec_reg::AP_OEM_6_UNIVERSAL_FAN_BIT,
+            uwcc_ec_reg::AP_OEM_6_UNIVERSAL_FAN_BIT,
+            "RamFan 1.5 latch (0x07C6 BIT(2)) must be armed on 0x1A"
+        );
+        assert_eq!(
+            transport.get_reg(uwcc_ec_reg::CUSTOM_MODE_ENABLE),
+            Some(0xC0),
+            "CUME BIT(6) and PL4D BIT(7) must remain intact"
+        );
+        assert_eq!(
+            transport.get_reg(uwcc_ec_reg::FAN_MANUAL_MODE),
+            Some(uwcc_ec_reg::FAN_MODE_USER_BIT | uwcc_ec_reg::FAN_MODE_BOOST_BIT),
+            "Cool GPU fan (55%) must NOT clear FAN_MODE_BOOST while CPU fan is at 100%"
+        );
+
+        // Drop CPU to 80% (max(80, 55) = 80 < 95): BOOST clears cleanly, RamFan holds 80%/55%.
+        backend.set_fan_speed_percent(0, 80).unwrap();
+        assert_eq!(transport.get_reg(0x0F21), Some(160));
+        assert_eq!(transport.get_reg(0x0F51), Some(110));
+        assert_eq!(
+            transport.get_reg(uwcc_ec_reg::FAN_MANUAL_MODE),
+            Some(uwcc_ec_reg::FAN_MODE_USER_BIT)
+        );
+
+        // Explicit Fan Boost must not be clobbered by subsequent low-percent fan ticks.
+        backend.set_fan_boost(true).unwrap();
+        backend.set_fan_speed_percent(0, 40).unwrap();
+        backend.set_fan_speed_percent(1, 40).unwrap();
+        assert_eq!(
+            transport.get_reg(uwcc_ec_reg::FAN_MANUAL_MODE).unwrap()
+                & uwcc_ec_reg::FAN_MODE_BOOST_BIT,
+            uwcc_ec_reg::FAN_MODE_BOOST_BIT
+        );
+
+        // set_fans_auto clears RamFan latch, UFME, BOOST, and preserves PL4D.
+        backend.set_fans_auto().unwrap();
+        assert_eq!(
+            transport.get_reg(uwcc_ec_reg::AP_OEM_6).unwrap()
+                & uwcc_ec_reg::AP_OEM_6_UNIVERSAL_FAN_BIT,
+            0
+        );
+        assert_eq!(
+            transport.get_reg(uwcc_ec_reg::FAN_MANUAL_MODE).unwrap()
+                & (uwcc_ec_reg::FAN_MODE_USER_BIT | uwcc_ec_reg::FAN_MODE_BOOST_BIT),
+            0
+        );
+        assert_eq!(
+            transport.get_reg(uwcc_ec_reg::CUSTOM_MODE_ENABLE).unwrap()
+                & uwcc_ec_reg::CUSTOM_MODE_PL4D_BIT,
+            uwcc_ec_reg::CUSTOM_MODE_PL4D_BIT
+        );
+    }
+}
+
+#[test]
+fn set_ctgp_and_db_readback_succeeds_when_live_0x0788_0x07d5_lag() {
+    let transport = Arc::new(MockUwccTransport::chassis_0x1a_default());
+    let mut smrw = [0u8; 64];
+    // base_tgp=80, ctgp_offset_max=70 (max=150), db_max=25
+    smrw[..12].copy_from_slice(&[210, 210, 210, 10, 70, 25, 87, 80, 0xFF, 0xFF, 0xFF, 0xFF]);
+    transport.set_smrw_table(0, smrw);
+    // Simulate EC live registers lagging behind at stale/idle values (e.g. GPU in P8).
+    transport.set_reg(uwcc_ec_reg::CTGP_LIVE_OFFSET, 15);
+    transport.set_reg(uwcc_ec_reg::DB_LIVE_WATTS, 5);
+
+    let backend = UwccBackend::new(Arc::clone(&transport) as _, None, None);
+    backend.set_ctgp_watts(150).unwrap();
+    assert_eq!(backend.read_ctgp_watts().unwrap(), 150);
+    backend.set_ctgp_watts(80).unwrap();
+    assert_eq!(backend.read_ctgp_watts().unwrap(), 80);
+
+    backend.set_dynamic_boost_watts(25).unwrap();
+    assert_eq!(backend.read_dynamic_boost_watts().unwrap(), 25);
+}
+
+#[test]
+fn wmi_0x1a_fn_f2_dedup_fn_f4_webcam_both_states_and_osd_status_ignored() {
+    let transport = Arc::new(MockUwccTransport::chassis_0x1a_default());
+    // 1. Fn+F2 (Win-Lock) paired events: 0x0040 + 0x00A5, then 0x0041 + 0x00A5 -> only 2 KEY_PROG3 total.
+    for (ts, code) in [
+        (100, wmi_code::WIN_LOCK_DISABLE),
+        (300, wmi_code::WIN_LOCK_TOGGLE),
+        (500, wmi_code::WIN_LOCK_ENABLE),
+        (700, wmi_code::WIN_LOCK_TOGGLE),
+        // 2. Fn+F4 (0x00A4) -> KEY_F15
+        (900, wmi_code::FN_F4_HOTKEY),
+        // 3. Camera button both states (0x00CF and 0x00D0) -> KEY_CAMERA
+        (1100, wmi_code::WEBCAM_TOGGLE),
+        (1300, wmi_code::WEBCAM_OFF),
+        // 4. Status/OSD codes -> no uinput emission
+        (1500, wmi_code::OSD_CAPSLOCK),
+        (1600, wmi_code::OSD_NUMLOCK),
+        (1700, wmi_code::OSD_STATUS_C1),
+        (1800, wmi_code::OSD_STATUS_D1),
+    ] {
+        transport.push_event(UwccWmiEvent {
+            timestamp_ns: ts,
+            code,
+            payload: 0,
+        });
+    }
+
+    let backend = UwccBackend::new(Arc::clone(&transport) as _, None, None);
+    let emitter = MockUinputEmitter::new();
+    while let Some(raw_evt) = backend.poll_wmi_event().unwrap() {
+        let _ = emitter.handle_wmi_event(raw_evt).unwrap();
+    }
+
+    assert_eq!(
+        emitter.emitted_keys(),
+        vec![
+            linux_key::KEY_PROG3,
+            linux_key::KEY_PROG3,
+            linux_key::KEY_F15,
+            linux_key::KEY_CAMERA,
+            linux_key::KEY_CAMERA,
+        ]
+    );
+}

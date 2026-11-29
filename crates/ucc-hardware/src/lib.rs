@@ -35,10 +35,12 @@ pub use bluez_cooler::{
 pub use cooler::{
     BleTransport, BleWriteLimiter, CoolerCommand, CoolerCommandQueue, CoolerController,
     CoolerError, CoolerMode, CoolerPacketEncoder, CoolerState, CoolerStateMachine, FanTarget,
-    MockBleTransport, PumpTarget, PumpVoltage, QueuedCoolerCommand, RgbState, RgbTarget,
-    BLE_WRITE_GAP, CMD_FAN, CMD_PUMP, CMD_RESET, CMD_RGB, FAST_RECONNECT_MAX_FAILURES,
-    KEEPALIVE_INTERVAL, KEEPALIVE_MISS_THRESHOLD, NORDIC_UART_CHAR_RX, NORDIC_UART_CHAR_TX,
-    NORDIC_UART_SERVICE_UUID,
+    MockBleTransport, PumpStabilizer, PumpStabilizerConfig, PumpTarget, PumpVoltage,
+    QueuedCoolerCommand, RgbState, RgbTarget, BLE_WRITE_GAP, CMD_FAN, CMD_PUMP, CMD_RESET, CMD_RGB,
+    FAST_RECONNECT_MAX_FAILURES, KEEPALIVE_INTERVAL, KEEPALIVE_MISS_THRESHOLD, NORDIC_UART_CHAR_RX,
+    NORDIC_UART_CHAR_TX, NORDIC_UART_SERVICE_UUID, PUMP_EMERGENCY_STEP_UP_TEMP_C,
+    PUMP_STEP_DOWN_DWELL, PUMP_STEP_DOWN_HYSTERESIS_C, PUMP_STEP_UP_DWELL, PUMP_STOP_DWELL,
+    PUMP_STOP_HYSTERESIS_C, PUMP_TEMP_ALPHA_DOWN, PUMP_TEMP_ALPHA_UP,
 };
 pub use detection::{
     build_laptop_model, classify_manufacturer, detect_device_capabilities, detect_vendor,

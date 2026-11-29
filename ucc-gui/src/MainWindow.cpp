@@ -223,6 +223,8 @@ MainWindow::~MainWindow()
     QObject::disconnect( m_profileManager.get(), nullptr, this, nullptr );
   if ( m_UccdClient )
     QObject::disconnect( m_UccdClient.get(), nullptr, this, nullptr );
+  if ( auto *sb = statusBar() )
+    QObject::disconnect( sb, nullptr, nullptr, nullptr );
   // Destroy central widget (and all tabs holding raw pointers to services)
   // BEFORE destroying the unique_ptr service objects.
   delete takeCentralWidget();
@@ -381,11 +383,13 @@ void MainWindow::setupUI()
   notificationBell->setFixedSize(36,34);notificationBell->setIconSize(QSize(22,22));notificationBell->setStyleSheet("padding: 5px;");
   auto *notifications=new NotificationCenter(notificationBell,this);
   headerRow->addWidget(notificationBell,0,Qt::AlignTop);
-  connect(statusBar(),&QStatusBar::messageChanged,notifications,[this,notifications,navigation](const QString &message){
-    const int row=navigation->currentRow();
+  QPointer<QListWidget> navGuard(navigation);
+  connect(statusBar(),&QStatusBar::messageChanged,notifications,[this,notifications,navGuard](const QString &message){
+    if(m_closing || !navGuard) return;
+    const int row=navGuard->currentRow();
     const QString section=(m_aboutNavButton && m_aboutNavButton->isChecked())
       ? QStringLiteral("About")
-      : (row>=0 && navigation->item(row) ? navigation->item(row)->text() : QStringLiteral("ucc-rusted"));
+      : (row>=0 && navGuard->item(row) ? navGuard->item(row)->text() : QStringLiteral("ucc-rusted"));
     notifications->addEvent(section,message);
     if(AppLogging::isEnabled() && !message.trimmed().isEmpty() && message!="Ready")
       qInfo().noquote()<<"[UI]"<<section<<message;
@@ -601,8 +605,7 @@ void MainWindow::setupUI()
   experimentalLayout->addWidget(m_experimentalOptionsCard);
 
   m_modeButtonCard = FluentTheme::createCard();
-  m_modeButtonCard->setProperty("role", "experimentalOptionsCard");
-  m_modeButtonCard->setObjectName("modeButtonCard");
+  m_modeButtonCard->setProperty("role", "modeButtonCard");
   auto *modeButtonLayout = new QVBoxLayout(m_modeButtonCard);
   modeButtonLayout->setContentsMargins(20, 18, 20, 18);
   modeButtonLayout->setSpacing(12);
@@ -1950,6 +1953,7 @@ void MainWindow::refreshModeButtonAction()
 {
   if ( !m_UccdClient || !m_modeButtonActionCombo || !m_modeButtonStatusLabel || m_modeButtonBusy )
     return;
+  const quint64 gen = ++m_modeButtonGen;
   if ( !m_UccdClient->isConnected() )
   {
     m_modeButtonSynced = false;
@@ -1958,8 +1962,8 @@ void MainWindow::refreshModeButtonAction()
     return;
   }
   m_UccdClient->getModeButtonActionAsync( this,
-    [this]( const std::optional< std::string > &action, const QString &error ) {
-      if ( m_closing || m_modeButtonBusy || !m_modeButtonActionCombo || !m_modeButtonStatusLabel )
+    [this, gen]( const std::optional< std::string > &action, const QString &error ) {
+      if ( m_closing || gen != m_modeButtonGen || m_modeButtonBusy || !m_modeButtonActionCombo || !m_modeButtonStatusLabel )
         return;
       if ( !action )
       {
@@ -1968,6 +1972,7 @@ void MainWindow::refreshModeButtonAction()
           error.isEmpty()
             ? QStringLiteral( "Mode button action unavailable from daemon." )
             : QStringLiteral( "Failed to read mode button action: %1" ).arg( error ) );
+        updateExperimentalLockState();
         return;
       }
       const QString actStr = QString::fromStdString( *action ).trimmed();
@@ -1987,6 +1992,7 @@ void MainWindow::refreshModeButtonAction()
         m_modeButtonStatusLabel->setText(
           QStringLiteral( "Unknown mode button action reported by daemon: %1" ).arg( actStr ) );
       }
+      updateExperimentalLockState();
     } );
 }
 
@@ -1997,6 +2003,7 @@ void MainWindow::applyModeButtonAction()
   const QString newAction = m_modeButtonActionCombo->currentData().toString();
   if ( newAction.isEmpty() || ( m_modeButtonSynced && newAction == m_lastModeButtonAction ) )
     return;
+  const quint64 gen = ++m_modeButtonGen;
   const QString previousAction = m_lastModeButtonAction;
   const QString labelText = m_modeButtonActionCombo->currentText();
   m_modeButtonBusy = true;
@@ -2005,8 +2012,8 @@ void MainWindow::applyModeButtonAction()
     m_modeButtonStatusLabel->setText( "Applying mode button action…" );
 
   m_UccdClient->setModeButtonActionAsync( newAction.toStdString(), this,
-    [this, newAction, previousAction, labelText]( bool ok, const QString &error ) {
-      if ( m_closing )
+    [this, gen, newAction, previousAction, labelText]( bool ok, const QString &error ) {
+      if ( m_closing || gen != m_modeButtonGen )
         return;
       m_modeButtonBusy = false;
       if ( ok )
@@ -2711,7 +2718,8 @@ void MainWindow::loadProfileDetails( const QString &profileId )
       const QSignalBlocker bSlider( m_cpuMaxTempSlider );
       m_cpuMaxTempSlider->setMinimum( m_tccMinC );
       m_cpuMaxTempSlider->setMaximum( m_tccMaxC );
-      if ( cpuObj.contains( "maxTempC" ) && cpuObj.value( "maxTempC" ).isDouble() )
+      if ( cpuObj.contains( "maxTempC" ) && cpuObj.value( "maxTempC" ).isDouble()
+           && qRound( cpuObj.value( "maxTempC" ).toDouble() ) > 0 )
       {
         const int clamped = std::clamp( qRound( cpuObj.value( "maxTempC" ).toDouble() ), m_tccMinC, m_tccMaxC );
         m_cpuMaxTempCheckBox->setChecked( true );
@@ -3084,7 +3092,8 @@ void MainWindow::applyTccCapabilities( bool supported, int minC, int maxC )
       const QJsonObject cpuObj =
         QJsonDocument::fromJson( m_profileManager->getProfileDetails( m_currentLoadedProfile ).toUtf8() )
           .object().value( "cpu" ).toObject();
-      if ( cpuObj.contains( "maxTempC" ) && cpuObj.value( "maxTempC" ).isDouble() )
+      if ( cpuObj.contains( "maxTempC" ) && cpuObj.value( "maxTempC" ).isDouble()
+           && qRound( cpuObj.value( "maxTempC" ).toDouble() ) > 0 )
       {
         const int clamped = std::clamp( qRound( cpuObj.value( "maxTempC" ).toDouble() ), m_tccMinC, m_tccMaxC );
         m_cpuMaxTempCheckBox->setChecked( true );
@@ -3482,6 +3491,9 @@ QString MainWindow::buildProfileJSON() const
   profileObj["odmPowerLimits"] = odmObj;
 
   // GPU Power (cTGP) - embed cTGP offset directly in the profile
+  const QJsonObject existingObj = m_profileManager
+    ? QJsonDocument::fromJson( m_profileManager->getProfileDetails( profileId ).toUtf8() ).object()
+    : QJsonObject();
   int ctgpDefaultPower = 0;
   int ctgpMaxPower = 0;
   if ( m_ctgpSlider && hasValidCtgpRange( ctgpDefaultPower, ctgpMaxPower ) )
@@ -3490,13 +3502,12 @@ QString MainWindow::buildProfileJSON() const
     int ctgpOffset = sliderValue - ctgpDefaultPower;
     profileObj["nvidiaCTGPOffset"] = ctgpOffset;
   }
-  else
+  else if ( existingObj.contains( "nvidiaCTGPOffset" ) )
   {
-    const QJsonObject existingObj =
-      QJsonDocument::fromJson( m_profileManager->getProfileDetails( profileId ).toUtf8() ).object();
-    if ( existingObj.contains( "nvidiaCTGPOffset" ) )
-      profileObj["nvidiaCTGPOffset"] = existingObj.value( "nvidiaCTGPOffset" );
+    profileObj["nvidiaCTGPOffset"] = existingObj.value( "nvidiaCTGPOffset" );
   }
+  if ( existingObj.contains( "nvidiaDynamicBoostW" ) )
+    profileObj["nvidiaDynamicBoostW"] = existingObj.value( "nvidiaDynamicBoostW" );
 
   // Keyboard - only store the profile reference, not the full state data
   // Full per-key states live in customKeyboardProfiles managed by uccd.
@@ -3651,9 +3662,8 @@ void MainWindow::onSaveClicked()
 
 void MainWindow::onSaveFanProfilesClicked()
 {
-  // Save fan profiles via DBus
+  // Save fan profiles via DBus (status message emitted upon async completion)
   saveFanPoints();
-  statusBar()->showMessage( "Fan profiles saved" );
 }
 
 void MainWindow::onAddProfileClicked()
@@ -4112,7 +4122,14 @@ void MainWindow::onUccdConnectionChanged( bool connected )
   }
 
   if ( !connected )
+  {
+    ++m_modeButtonGen;
+    m_modeButtonBusy = false;
+    m_modeButtonSynced = false;
+    updateExperimentalLockState();
+    updateButtonStates();
     return;
+  }
 
   // Re-query capabilities that are only set at startup
   fetchStartupCapabilities();
