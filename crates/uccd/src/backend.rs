@@ -985,9 +985,7 @@ impl LiveUccdBackend {
         emitter: Option<&dyn ucc_hardware::UinputEmitter>,
     ) {
         use ucc_dbus::UccdBackend as _;
-        const LINUX_KEY_SCREENLOCK: u16 = 152;
-        const LINUX_KEY_CAMERA: u16 = 212;
-        const LINUX_KEY_F13: u16 = 183;
+        use ucc_hardware::uwcc::wmi_events::linux_key;
 
         let revert_fn_f2_win_lock = || {
             if key_id == "fn_f2" && !self.is_vendor_unsupported() && self.platform.is_available() {
@@ -1006,11 +1004,7 @@ impl LiveUccdBackend {
                 }
                 if let Some(em) = emitter {
                     let hotkey = ucc_hardware::translate_wmi_event(raw_evt);
-                    if raw_evt.code == 0x00D0
-                        && matches!(hotkey, ucc_hardware::UwccHotkeyEvent::Unknown(_))
-                    {
-                        let _ = em.emit_key_click(LINUX_KEY_CAMERA);
-                    } else if let Err(err) = em.emit_hotkey(hotkey) {
+                    if let Err(err) = em.emit_hotkey(hotkey) {
                         tracing::debug!(
                             "Failed emitting default WMI uinput event 0x{:04x}: {}",
                             raw_evt.code,
@@ -1025,7 +1019,7 @@ impl LiveUccdBackend {
             "lock_screen" => {
                 revert_fn_f2_win_lock();
                 if let Some(em) = emitter {
-                    if let Err(err) = em.emit_key_click(LINUX_KEY_SCREENLOCK) {
+                    if let Err(err) = em.emit_key_click(linux_key::KEY_SCREENLOCK) {
                         tracing::warn!(
                             key_id,
                             "Failed emitting KEY_SCREENLOCK (152) for remapped WMI hotkey: {err}"
@@ -1068,7 +1062,7 @@ impl LiveUccdBackend {
                     .and_then(|s| s.parse::<u16>().ok())
                     .unwrap_or(14)
                     .saturating_sub(13);
-                let keycode = LINUX_KEY_F13.saturating_add(offset);
+                let keycode = linux_key::KEY_F13.saturating_add(offset);
                 if let Some(em) = emitter {
                     if let Err(err) = em.emit_key_click(keycode) {
                         tracing::warn!(

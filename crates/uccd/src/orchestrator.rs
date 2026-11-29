@@ -932,10 +932,9 @@ impl DaemonRuntime {
                     match std::thread::Builder::new()
                         .name("uccd-worker-wmi".to_string())
                         .spawn(move || {
+                            use ucc_hardware::uwcc::wmi_events::wmi_code;
                             const ERR_LOG_INTERVAL: Duration = Duration::from_secs(30);
-                            const FN_F2_DEDUP_WINDOW: Duration = Duration::from_millis(350);
                             let mut last_err_log: Option<Instant> = None;
-                            let mut last_fn_f2_at: Option<Instant> = None;
                             let mut suppressed_errs: u64 = 0;
 
                             'poll_loop: loop {
@@ -960,27 +959,29 @@ impl DaemonRuntime {
                                 for _ in 0..16 {
                                     match wmi_backend.poll_uwcc_wmi_event() {
                                         Ok(Some(evt)) => {
-                                            // Ignore EC status/OSD notifications (CapsLock/NumLock/background status).
-                                            if matches!(evt.code, 0x0001 | 0x0002 | 0x00C1 | 0x00D1) {
+                                            // Ignore EC status/OSD notifications and Fn+F2 state-only codes
+                                            // (0x0040/0x0041 arrive ~200ms before 0x00A5 WIN_LOCK_TOGGLE on 0x1A).
+                                            if matches!(
+                                                evt.code,
+                                                wmi_code::OSD_CAPSLOCK
+                                                    | wmi_code::OSD_NUMLOCK
+                                                    | wmi_code::OSD_STATUS_C1
+                                                    | wmi_code::OSD_STATUS_D1
+                                                    | wmi_code::WIN_LOCK_DISABLE
+                                                    | wmi_code::WIN_LOCK_ENABLE
+                                            ) {
                                                 continue;
                                             }
                                             let key_id: Option<&'static str> = match evt.code {
-                                                0x00B0 => Some("mode_button"),
-                                                0x00A7 => Some("fan_boost"),
-                                                0x0040 | 0x0041 | 0x00A5 => {
-                                                    let now = Instant::now();
-                                                    if last_fn_f2_at.is_some_and(|t| {
-                                                        now.duration_since(t) < FN_F2_DEDUP_WINDOW
-                                                    }) {
-                                                        continue;
-                                                    }
-                                                    last_fn_f2_at = Some(now);
-                                                    Some("fn_f2")
+                                                wmi_code::PERF_MODE_CYCLE => Some("mode_button"),
+                                                wmi_code::FAN_BOOST_TOGGLE => Some("fan_boost"),
+                                                wmi_code::WIN_LOCK_TOGGLE => Some("fn_f2"),
+                                                wmi_code::FN_F4_HOTKEY => Some("fn_f4"),
+                                                wmi_code::KBD_BRIGHTNESS_DOWN => Some("fn_f6"),
+                                                wmi_code::KBD_BRIGHTNESS_UP => Some("fn_f7"),
+                                                wmi_code::WEBCAM_TOGGLE | wmi_code::WEBCAM_OFF => {
+                                                    Some("camera")
                                                 }
-                                                0x00A4 => Some("fn_f4"),
-                                                0x00B1 => Some("fn_f6"),
-                                                0x00B2 => Some("fn_f7"),
-                                                0x00CF | 0x00D0 => Some("camera"),
                                                 _ => None,
                                             };
 
