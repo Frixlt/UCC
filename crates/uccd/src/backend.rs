@@ -265,6 +265,30 @@ pub(super) struct ChargingCommittedState {
     pub(super) charging_priority: Option<String>,
 }
 
+#[derive(Debug, Default)]
+pub(super) struct ChargingOpSeqs {
+    pub(super) start_threshold: AtomicU64,
+    pub(super) end_threshold: AtomicU64,
+    pub(super) charge_type: AtomicU64,
+    pub(super) charging_profile: AtomicU64,
+    pub(super) charging_priority: AtomicU64,
+}
+
+impl ChargingOpSeqs {
+    pub(super) fn bump_all(&self, delta: u64, order: Ordering) {
+        self.start_threshold.fetch_add(delta, order);
+        self.end_threshold.fetch_add(delta, order);
+        self.charge_type.fetch_add(delta, order);
+        self.charging_profile.fetch_add(delta, order);
+        self.charging_priority.fetch_add(delta, order);
+    }
+
+    pub(super) fn fetch_add(&self, delta: u64, order: Ordering) -> u64 {
+        self.bump_all(delta, order);
+        0
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct CommittedProfileRecord {
     pub(super) profile: UccProfile,
@@ -426,7 +450,7 @@ pub struct LiveUccdBackend {
     pub(super) tdp_write_seq: AtomicU64,
     pub(super) odm_write_seq: AtomicU64,
     pub(super) charging_write_seq: AtomicU64,
-    pub(super) charging_op_seq: AtomicU64,
+    pub(super) charging_op_seq: ChargingOpSeqs,
     pub(super) ctgp_write_seq: AtomicU64,
     pub(super) kb_write_seq: AtomicU64,
     pub(super) sleep_state_pending_clear: AtomicBool,
@@ -644,7 +668,7 @@ impl LiveUccdBackend {
             tdp_write_seq: AtomicU64::new(0),
             odm_write_seq: AtomicU64::new(0),
             charging_write_seq: AtomicU64::new(0),
-            charging_op_seq: AtomicU64::new(0),
+            charging_op_seq: ChargingOpSeqs::default(),
             ctgp_write_seq: AtomicU64::new(0),
             kb_write_seq: AtomicU64::new(0),
             sleep_state_pending_clear: AtomicBool::new(false),

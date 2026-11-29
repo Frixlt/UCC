@@ -2296,44 +2296,9 @@ impl LiveUccdBackend {
         };
         let prev_pd_rev = *self.lock_mutex(&self.last_power_device_revision);
         let pd_changed = prev_pd_rev != Some(pd_rev);
-        let cpu_overlay_pending =
-            *self.lock_mutex(&self.cpu_policy_applied_rev) != Some((pd_rev, effective_mode));
-        let already_backing_off_effective = self
-            .lock_mutex(&self.reconcile_backoff)
-            .as_ref()
-            .is_some_and(|e| e.effective_mode == effective_mode);
-        let effective_changed_for_side_effects =
-            effective_changed && !already_backing_off_effective;
-
-        if force_apply || effective_changed_for_side_effects {
-            let lb_mode = match effective_mode {
-                ProfileState::Ac | ProfileState::Wc => LightbarPowerMode::Ac,
-                ProfileState::TypeC => LightbarPowerMode::TypeC,
-                ProfileState::Bat => LightbarPowerMode::Bat,
-            };
-            self.lock_mutex(&self.lightbar_ctrl).set_power_mode(lb_mode);
-        }
-        if force_apply || effective_changed {
-            *self.lock_mutex(&self.last_effective_mode) = Some(effective_mode);
-        }
-
-        let already_backing_off_state = self
-            .lock_mutex(&self.reconcile_backoff)
-            .as_ref()
-            .is_some_and(|e| e.state_key == state_str);
-
-        if state_changed {
-            *self.lock_mutex(&self.last_power_state) = Some(state_str.clone());
-            if prev_state.is_some() && !already_backing_off_state {
-                self.emit_signal(DbusSignalEvent::PowerStateChanged {
-                    state: state_str.clone(),
-                });
-            }
-        }
-
         if prev_state.is_none() || force_apply {
             *self.lock_mutex(&self.reconcile_backoff) = None;
-        } else if state_changed || effective_profile_changed {
+        } else {
             let mut slot = self.lock_mutex(&self.reconcile_backoff);
             if slot
                 .as_ref()
@@ -2469,26 +2434,51 @@ impl LiveUccdBackend {
                     }
                 }
             }
-            if !applied_profile_now
-                && has_temp_profile
-                && (state_changed || effective_profile_changed)
-            {
-                if state_changed {
-                    *self.lock_mutex(&self.last_power_state) = prev_state.clone();
-                }
-                if effective_changed {
-                    *self.lock_mutex(&self.last_effective_mode) = prev_effective;
-                }
-            }
         }
 
         if self.shutting_down.load(Ordering::SeqCst) {
             return applied_profile_now;
         }
 
+        let defer_temp_transition_side_effects = profile_pending
+            && !applied_profile_now
+            && has_temp_profile
+            && (state_changed || effective_profile_changed);
+        let effective_changed_for_side_effects =
+            effective_changed && !defer_temp_transition_side_effects;
+        let state_changed_for_side_effects = state_changed && !defer_temp_transition_side_effects;
+        let side_effect_mode = if defer_temp_transition_side_effects {
+            prev_effective.unwrap_or(effective_mode)
+        } else {
+            effective_mode
+        };
+
+        if force_apply || effective_changed_for_side_effects {
+            let lb_mode = match side_effect_mode {
+                ProfileState::Ac | ProfileState::Wc => LightbarPowerMode::Ac,
+                ProfileState::TypeC => LightbarPowerMode::TypeC,
+                ProfileState::Bat => LightbarPowerMode::Bat,
+            };
+            self.lock_mutex(&self.lightbar_ctrl).set_power_mode(lb_mode);
+        }
+        if !defer_temp_transition_side_effects && (force_apply || effective_changed) {
+            *self.lock_mutex(&self.last_effective_mode) = Some(effective_mode);
+        }
+
+        if state_changed_for_side_effects {
+            *self.lock_mutex(&self.last_power_state) = Some(state_str.clone());
+            if prev_state.is_some() {
+                self.emit_signal(DbusSignalEvent::PowerStateChanged {
+                    state: state_str.clone(),
+                });
+            }
+        }
+
+        let cpu_overlay_pending =
+            *self.lock_mutex(&self.cpu_policy_applied_rev) != Some((pd_rev, side_effect_mode));
         if force_apply || effective_changed_for_side_effects || pd_changed || cpu_overlay_pending {
             if force_apply || effective_changed_for_side_effects || pd_changed {
-                self.power_devices.apply(effective_mode.mode_name());
+                self.power_devices.apply(side_effect_mode.mode_name());
                 *self.lock_mutex(&self.last_power_device_revision) = Some(pd_rev);
                 if prev_pd_rev.is_some() && (pd_changed || effective_changed_for_side_effects) {
                     self.emit_signal(DbusSignalEvent::PowerDeviceStatusChanged {
@@ -2504,7 +2494,7 @@ impl LiveUccdBackend {
                 match self.apply_cpu_settings(&current_active) {
                     Ok(res) if res.fully_applied => {
                         *self.lock_mutex(&self.cpu_policy_applied_rev) =
-                            Some((pd_rev, effective_mode));
+                            Some((pd_rev, side_effect_mode));
                     }
                     _ => {
                         *self.lock_mutex(&self.cpu_policy_applied_rev) = None;

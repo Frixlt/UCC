@@ -1601,7 +1601,7 @@ async fn sync_wc_power_and_targets(backend: &Arc<LiveUccdBackend>, replay_target
     let b = Arc::clone(backend);
     if let Err(err) = tokio::task::spawn_blocking(move || {
         if let Some(_g) = b.enter_worker_hw_op() {
-            if !replay_targets || !b.cooler_suspending.load(Ordering::SeqCst) {
+            if !b.cooler_suspending.load(Ordering::SeqCst) {
                 b.reconcile_power_state(false);
                 if replay_targets {
                     b.replay_active_cooler_profile();
