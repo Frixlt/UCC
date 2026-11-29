@@ -46,7 +46,7 @@ jobs:
             run-preview.sh \
             ucc.install \
             PKGBUILD; do
-            [ -f "$script" ] && bash -n "$script"
+            if [ -f "$script" ]; then bash -n "$script"; fi
           done
           if ! command -v shellcheck >/dev/null 2>&1; then
             sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck
