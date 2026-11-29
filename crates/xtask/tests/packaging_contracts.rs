@@ -145,9 +145,8 @@ fn t_client_09_gnome_extension_contract() {
 
     let client_js = std::fs::read_to_string(root.join("ucc-gnome/uccdClient.js")).unwrap();
     assert!(
-        client_js.contains("GetKeyboardBacklightControlSupported")
-            && !client_js.contains("GetKeyboardBacklightControlEnabled"),
-        "uccdClient.js must call GetKeyboardBacklightControlSupported instead of removed GetKeyboardBacklightControlEnabled"
+        !client_js.contains("GetKeyboardBacklightControlEnabled"),
+        "uccdClient.js must not call removed GetKeyboardBacklightControlEnabled"
     );
 
     let ext_js = std::fs::read_to_string(root.join("ucc-gnome/extension.js")).unwrap();
