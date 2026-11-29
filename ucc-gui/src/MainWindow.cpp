@@ -538,9 +538,13 @@ void MainWindow::setupUI()
   m_tabs->addTab(desktopScroll,"Battery & Processes");
   m_experimentalRisksAccepted = QSettings("UniwillControlCenter", "desktop")
       .value("experimentalRisksAcceptedPermanently", false).toBool();
-  m_experimentalPage = new QWidget;
-  m_experimentalPage->setObjectName("experimentalPage");
-  auto *experimentalLayout = new QVBoxLayout(m_experimentalPage);
+  auto *experimentalScroll = new QScrollArea;
+  experimentalScroll->setWidgetResizable(true);
+  experimentalScroll->setFrameShape(QFrame::NoFrame);
+  experimentalScroll->setObjectName("experimentalPage");
+  m_experimentalPage = experimentalScroll;
+  auto *experimentalContent = new QWidget;
+  auto *experimentalLayout = new QVBoxLayout(experimentalContent);
   experimentalLayout->setContentsMargins(0, 0, 0, 0);
   experimentalLayout->setSpacing(12);
 
@@ -681,6 +685,7 @@ void MainWindow::setupUI()
   experimentalLayout->addWidget(m_modeButtonCard);
   experimentalLayout->addStretch(1);
   updateExperimentalLockState();
+  experimentalScroll->setWidget(experimentalContent);
   m_tabs->addTab(m_experimentalPage, "Experimental");
   m_tabs->addTab(createAboutPage(this),"About");
   if(!m_waterCoolerSupported) {navigation->item(3)->setFlags(navigation->item(3)->flags() & ~Qt::ItemIsEnabled);navigation->item(3)->setToolTip("Water cooling is not supported by this device.");}
