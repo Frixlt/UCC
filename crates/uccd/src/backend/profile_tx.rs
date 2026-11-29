@@ -1146,55 +1146,55 @@ impl LiveUccdBackend {
         let committed_profile = self.resolve_profile_with_fan_preset(profile);
 
         if self.is_vendor_unsupported() {
-            if persist_state_updates.is_some()
-                || persist_profile_update.is_some()
-                || delete_profile_id.is_some()
-            {
-                let updated = self.update_settings(|s| {
-                    if let Some((updated_prof, require_existing)) = persist_profile_update {
-                        if is_builtin_profile_id(&updated_prof.id)
-                            || (require_existing && !s.profiles.contains_key(&updated_prof.id))
-                        {
-                            return None;
-                        }
-                        s.profiles
-                            .insert(updated_prof.id.clone(), updated_prof.clone());
-                    }
-                    if let Some(del_id) = delete_profile_id {
-                        if is_builtin_profile_id(del_id) || del_id == committed_profile.id {
-                            return None;
-                        }
-                        s.profiles.remove(del_id)?;
-                        let fallback_id = default_office_profile().id;
-                        for target in s.state_map.values_mut() {
-                            if target == del_id {
-                                *target = fallback_id.clone();
-                            }
-                        }
-                    }
-                    if let Some(updates) = persist_state_updates {
-                        if updates
-                            .iter()
-                            .any(|(_, pid)| !pid.is_empty() && !s.profiles.contains_key(pid))
-                        {
-                            return None;
-                        }
-                        for (k, pid) in updates {
-                            if pid.is_empty() {
-                                s.state_map.remove(k);
-                            } else {
-                                s.state_map.insert(k.clone(), pid.clone());
-                            }
-                        }
-                    }
-                    Some(())
-                });
-                if updated.is_none() {
-                    return ApplyOutcome::Failed;
-                }
-            }
             {
                 let _guard = self.lock_mutex(&self.hw_reconcile_lock);
+                if persist_state_updates.is_some()
+                    || persist_profile_update.is_some()
+                    || delete_profile_id.is_some()
+                {
+                    let updated = self.update_settings(|s| {
+                        if let Some((updated_prof, require_existing)) = persist_profile_update {
+                            if is_builtin_profile_id(&updated_prof.id)
+                                || (require_existing && !s.profiles.contains_key(&updated_prof.id))
+                            {
+                                return None;
+                            }
+                            s.profiles
+                                .insert(updated_prof.id.clone(), updated_prof.clone());
+                        }
+                        if let Some(del_id) = delete_profile_id {
+                            if is_builtin_profile_id(del_id) || del_id == committed_profile.id {
+                                return None;
+                            }
+                            s.profiles.remove(del_id)?;
+                            let fallback_id = default_office_profile().id;
+                            for target in s.state_map.values_mut() {
+                                if target == del_id {
+                                    *target = fallback_id.clone();
+                                }
+                            }
+                        }
+                        if let Some(updates) = persist_state_updates {
+                            if updates
+                                .iter()
+                                .any(|(_, pid)| !pid.is_empty() && !s.profiles.contains_key(pid))
+                            {
+                                return None;
+                            }
+                            for (k, pid) in updates {
+                                if pid.is_empty() {
+                                    s.state_map.remove(k);
+                                } else {
+                                    s.state_map.insert(k.clone(), pid.clone());
+                                }
+                            }
+                        }
+                        Some(())
+                    });
+                    if updated.is_none() {
+                        return ApplyOutcome::Failed;
+                    }
+                }
                 *self.write_rw(&self.active_profile) = committed_profile.clone();
                 match &temp_profile_op {
                     TempProfileOp::Keep => {}
@@ -1762,7 +1762,7 @@ impl LiveUccdBackend {
                 return ApplyOutcome::Failed;
             }
         }
-        let post_phase2_charging_seq = self.charging_write_seq.load(Ordering::SeqCst);
+        let mut post_phase2_charging_seq = self.charging_write_seq.load(Ordering::SeqCst);
 
         let prev_active_had_ctgp = self
             .read_rw(&self.active_profile)
@@ -1989,17 +1989,19 @@ impl LiveUccdBackend {
                     }
                 }
             }
-            if self.charging_write_seq.load(Ordering::SeqCst) != post_phase2_charging_seq
-                && self
+            if self.charging_write_seq.load(Ordering::SeqCst) != post_phase2_charging_seq {
+                if self
                     .apply_charging_settings_checked(&committed_profile, None)
                     .is_err()
-            {
-                warn!(
-                    profile_id = %profile.id,
-                    "Phase 3 charging re-verification failed; rolling back under hw_reconcile_lock"
-                );
-                let _ = self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard);
-                return ApplyOutcome::Failed;
+                {
+                    warn!(
+                        profile_id = %profile.id,
+                        "Phase 3 charging re-verification failed; rolling back under hw_reconcile_lock"
+                    );
+                    let _ = self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard);
+                    return ApplyOutcome::Failed;
+                }
+                post_phase2_charging_seq = self.charging_write_seq.load(Ordering::SeqCst);
             }
             if self.ctgp_write_seq.load(Ordering::SeqCst) != post_phase2_ctgp_seq {
                 let ctgp_ok = if let Some(offset) = target_ctgp_offset {

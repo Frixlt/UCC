@@ -490,16 +490,25 @@ pub fn write_atomic(target_path: impl AsRef<Path>, content: &[u8]) -> Result<(),
     let raw_target = target_path.as_ref();
     let target_path = match fs::symlink_metadata(raw_target) {
         Ok(meta) if meta.file_type().is_symlink() => {
+            let raw_parent = raw_target
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            if fs::symlink_metadata(raw_parent)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                return Err(ConfigError::PermissionDenied(format!(
+                    "Refusing to write through symlink parent directory {}",
+                    raw_parent.display()
+                )));
+            }
             let canonical = fs::canonicalize(raw_target).map_err(|_| {
                 ConfigError::PermissionDenied(format!(
                     "Refusing to write through broken symlink {}",
                     raw_target.display()
                 ))
             })?;
-            let raw_parent = raw_target
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
             let canon_parent = fs::canonicalize(raw_parent).map_err(|_| {
                 ConfigError::PermissionDenied(format!(
                     "Refusing to write through symlink with unresolvable parent {}",

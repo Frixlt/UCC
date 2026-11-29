@@ -383,12 +383,19 @@ impl LiveUccdBackend {
                             }]
                         })
                     };
-                    if let Some(ref states) = deferred_states {
+                    let ok = if let Some(ref states) = deferred_states {
+                        if !ctrl.is_available() {
+                            let _ = ctrl.init();
+                        }
                         let dark = Self::blanked_keyboard_states(states);
-                        let _ = ctrl.apply_states(&dark);
+                        ctrl.apply_states(&dark).is_ok()
+                    } else {
+                        true
+                    };
+                    if ok {
+                        *self.lock_mutex(&self.lid_saved_keyboard_states) = deferred_states;
                     }
-                    *self.lock_mutex(&self.lid_saved_keyboard_states) = deferred_states;
-                    (true, true)
+                    (ok, true)
                 } else {
                     let ok = ctrl.restore_hardware_state(&snap.0).is_ok();
                     if ok {

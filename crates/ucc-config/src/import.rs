@@ -1479,21 +1479,30 @@ pub fn convert_mechrevo_tcc(
         };
         let curves = require_object(curves_val, "Invalid fan curves object")?;
 
-        let min_fan = require_strict_int(
-            fan.get("minimumFanspeed")
-                .ok_or_else(|| ConfigError::Validation("Missing minimumFanspeed".to_string()))?,
-            "Invalid minimumFanspeed",
-        )?;
-        let max_fan = require_strict_int(
-            fan.get("maximumFanspeed")
-                .ok_or_else(|| ConfigError::Validation("Missing maximumFanspeed".to_string()))?,
-            "Invalid maximumFanspeed",
-        )?;
-        let off_fan = require_strict_int(
-            fan.get("offsetFanspeed")
-                .ok_or_else(|| ConfigError::Validation("Missing offsetFanspeed".to_string()))?,
-            "Invalid offsetFanspeed",
-        )?;
+        let (min_fan, max_fan, off_fan) = if fan_profile_name == "Custom" {
+            (0i64, 100i64, 0i64)
+        } else {
+            (
+                require_strict_int(
+                    fan.get("minimumFanspeed").ok_or_else(|| {
+                        ConfigError::Validation("Missing minimumFanspeed".to_string())
+                    })?,
+                    "Invalid minimumFanspeed",
+                )?,
+                require_strict_int(
+                    fan.get("maximumFanspeed").ok_or_else(|| {
+                        ConfigError::Validation("Missing maximumFanspeed".to_string())
+                    })?,
+                    "Invalid maximumFanspeed",
+                )?,
+                require_strict_int(
+                    fan.get("offsetFanspeed").ok_or_else(|| {
+                        ConfigError::Validation("Missing offsetFanspeed".to_string())
+                    })?,
+                    "Invalid offsetFanspeed",
+                )?,
+            )
+        };
 
         let mut new_fan = Map::new();
         if let Some(use_ctrl) = fan.get("useControl") {
@@ -1512,13 +1521,34 @@ pub fn convert_mechrevo_tcc(
                     .ok_or_else(|| ConfigError::Validation(format!("Missing {key}")))?,
                 "Invalid fan curve array",
             )?;
+            if entries.len() < 2 {
+                return Err(ConfigError::Validation(format!(
+                    "Fan curve {key} must contain at least 2 points"
+                )));
+            }
             let mut baked = Vec::with_capacity(entries.len());
+            let mut prev_temp: Option<i64> = None;
             for entry in entries {
                 let entry_obj = require_object(entry, "Invalid fan curve entry")?;
-                let temp = entry_obj
-                    .get("temp")
-                    .cloned()
-                    .ok_or_else(|| ConfigError::Validation("Missing temp".to_string()))?;
+                let temp = require_strict_int(
+                    entry_obj
+                        .get("temp")
+                        .ok_or_else(|| ConfigError::Validation("Missing temp".to_string()))?,
+                    "Invalid temp",
+                )?;
+                if !(0..=120).contains(&temp) {
+                    return Err(ConfigError::Validation(format!(
+                        "Fan curve {key} temperature {temp} out of range 0..=120"
+                    )));
+                }
+                if let Some(prev) = prev_temp {
+                    if temp <= prev {
+                        return Err(ConfigError::Validation(format!(
+                            "Fan curve {key} temperatures must be strictly increasing"
+                        )));
+                    }
+                }
+                prev_temp = Some(temp);
                 let speed = require_strict_int(
                     entry_obj
                         .get("speed")
@@ -1551,11 +1581,20 @@ pub fn convert_mechrevo_tcc(
         fan_json.insert("tableWaterCoolerFan".to_string(), wc_fan_table);
 
         p.insert("fan".to_string(), Value::Object(new_fan));
+        let fan_display_name = if fan_profile_name == "Custom" {
+            "Imported TCC Custom".to_string()
+        } else if off_fan > 0 {
+            format!("Imported TCC {fan_profile_name} +{off_fan}%")
+        } else if off_fan < 0 {
+            format!("Imported TCC {fan_profile_name} {off_fan}%")
+        } else {
+            format!("Imported TCC {fan_profile_name}")
+        };
         custom_fans.insert(
             fan_profile_id.clone(),
             json!({
                 "id": fan_profile_id,
-                "name": "Imported TCC Balanced +20%",
+                "name": fan_display_name,
                 "json": Value::Object(fan_json),
             }),
         );
@@ -1593,7 +1632,13 @@ pub fn convert_mechrevo_tcc(
         }
     }
 
-    Ok((Value::Object(result_map), aquaris))
+    let result_val = Value::Object(result_map);
+    serde_json::from_value::<crate::UccSettings>(result_val.clone()).map_err(|err| {
+        ConfigError::Validation(format!(
+            "Converted settings failed schema validation: {err}"
+        ))
+    })?;
+    Ok((result_val, aquaris))
 }
 
 /// Writes the offline import bundle into a brand-new `0o700` directory with `0o600` files.

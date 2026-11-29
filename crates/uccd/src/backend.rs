@@ -20,7 +20,7 @@ use crate::sleep_state::SleepStateStore;
 use cooling::{default_custom_fan_profiles, normalize_and_parse_custom_fan_profile};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
@@ -271,22 +271,35 @@ pub(super) struct ChargingCommittedState {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct ChargingOpSeqs {
-    pub(super) start_threshold: AtomicU64,
-    pub(super) end_threshold: AtomicU64,
-    pub(super) charge_type: AtomicU64,
-    pub(super) charging_profile: AtomicU64,
-    pub(super) charging_priority: AtomicU64,
+pub(super) struct ChargingFieldSeq {
+    pub(super) seq: AtomicU64,
+    pub(super) in_flight: AtomicUsize,
 }
 
-impl ChargingOpSeqs {
-    pub(super) fn bump_all(&self, delta: u64, order: Ordering) {
-        self.start_threshold.fetch_add(delta, order);
-        self.end_threshold.fetch_add(delta, order);
-        self.charge_type.fetch_add(delta, order);
-        self.charging_profile.fetch_add(delta, order);
-        self.charging_priority.fetch_add(delta, order);
+pub(super) struct ChargingFieldInFlightGuard<'a> {
+    field: &'a ChargingFieldSeq,
+}
+
+impl<'a> ChargingFieldInFlightGuard<'a> {
+    pub(super) fn enter(field: &'a ChargingFieldSeq) -> Self {
+        field.in_flight.fetch_add(1, Ordering::SeqCst);
+        Self { field }
     }
+}
+
+impl Drop for ChargingFieldInFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.field.in_flight.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[derive(Debug, Default)]
+pub(super) struct ChargingOpSeqs {
+    pub(super) start_threshold: ChargingFieldSeq,
+    pub(super) end_threshold: ChargingFieldSeq,
+    pub(super) charge_type: ChargingFieldSeq,
+    pub(super) charging_profile: ChargingFieldSeq,
+    pub(super) charging_priority: ChargingFieldSeq,
 }
 
 #[derive(Debug, Clone)]

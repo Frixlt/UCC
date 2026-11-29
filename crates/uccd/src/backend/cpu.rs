@@ -946,6 +946,7 @@ impl LiveUccdBackend {
         if self.cpu_reapply_attempts.load(Ordering::SeqCst) >= MAX_REAPPLY_ATTEMPTS {
             return;
         }
+        let start_epoch = self.profile_commit_epoch.load(Ordering::SeqCst);
         let active = self.read_rw(&self.active_profile).clone();
         let mode_name = self.current_decision().effective.mode_name();
         let mut overlaid = active.clone();
@@ -1030,6 +1031,10 @@ impl LiveUccdBackend {
         }
 
         if drifted {
+            let _guard = self.lock_mutex(&self.hw_reconcile_lock);
+            if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
+                return;
+            }
             let attempt = self.cpu_reapply_attempts.fetch_add(1, Ordering::SeqCst) + 1;
             if attempt <= MAX_REAPPLY_ATTEMPTS {
                 let _ = self.apply_cpu_settings_inner(&active, false);
