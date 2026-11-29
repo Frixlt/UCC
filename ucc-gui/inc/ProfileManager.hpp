@@ -136,7 +136,7 @@ signals:
   void error( const QString &message );
 
 private:
-  void updateProfiles();
+  void updateProfiles( bool forceRefresh = false );
   void onProfileChanged( const std::string &profileId,
                          const std::string &keyboardProfileId,
                          const std::string &fanProfileId );
@@ -183,6 +183,10 @@ private:
   QJsonArray m_customKeyboardProfilesData;
   QJsonObject m_stateMap;
   quint64 m_activeProfileRequestSeq = 0;
+  quint64 m_profileMutationSeq = 0;
+  int m_inFlightProfileMutations = 0;
+  int m_inFlightCustomProfilesReloads = 0;
+  quint64 m_stateMapSeq = 0;
   quint64 m_customProfilesGen = 0;
   quint64 m_customFanProfilesGen = 0;
   quint64 m_customKeyboardProfilesGen = 0;

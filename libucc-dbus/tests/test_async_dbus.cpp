@@ -5,83 +5,248 @@
 
 #include <QtTest/QtTest>
 #include <QCoreApplication>
+#include <QDBusConnection>
+#include <QDBusConnectionInterface>
+#include <QDBusContext>
+#include <QDBusError>
+#include <QDBusMessage>
+#include <QMetaObject>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QPointer>
 #include <QSignalSpy>
+#include <QThread>
+#include <QVariantMap>
+#include <atomic>
 #include <memory>
+
+class MockUccdObject : public QObject, protected QDBusContext
+{
+  Q_OBJECT
+  Q_CLASSINFO( "D-Bus Interface", "com.uniwill.uccd" )
+
+public:
+  explicit MockUccdObject( QObject *parent = nullptr )
+    : QObject( parent )
+  {
+  }
+
+  std::atomic< int > brightnessCalls{ 0 };
+  std::atomic< int > modeButtonGetCalls{ 0 };
+  std::atomic< int > fnLockCalls{ 0 };
+
+  void setActiveProfileJson( const QString &json )
+  {
+    QMutexLocker lock( &m_mutex );
+    m_activeProfileJson = json;
+  }
+
+  void setCpuPowerJson( const QString &json )
+  {
+    QMutexLocker lock( &m_mutex );
+    m_cpuPowerJson = json;
+  }
+
+  void setFanTemp( const QVariant &data, qint64 timestamp )
+  {
+    QMutexLocker lock( &m_mutex );
+    m_fanTempData = data;
+    m_fanTempTimestamp = timestamp;
+  }
+
+public slots:
+  QString GetModeButtonAction()
+  {
+    ++modeButtonGetCalls;
+    return QStringLiteral( "cycle_profiles" );
+  }
+
+  QString GetHotkeyActionsJSON()
+  {
+    return QStringLiteral( "{\"fn_f2\":\"lock_screen\"}" );
+  }
+
+  int GetWrongTypeString()
+  {
+    return 42;
+  }
+
+  int GetDisplayBrightness()
+  {
+    ++brightnessCalls;
+    return 75;
+  }
+
+  bool SetDisplayBrightness( int brightness )
+  {
+    return brightness >= 0 && brightness <= 100;
+  }
+
+  bool SetModeButtonAction( const QString &action )
+  {
+    return action != QLatin1String( "reject" );
+  }
+
+  void SetFnLockStatus( bool enabled )
+  {
+    Q_UNUSED( enabled )
+    ++fnLockCalls;
+  }
+
+  void SetMuxBootMode( const QString &mode )
+  {
+    Q_UNUSED( mode )
+  }
+
+  QString SetChargeType( const QString &type )
+  {
+    Q_UNUSED( type )
+    return QStringLiteral( "not-a-bool" );
+  }
+
+  QString GetActiveProfileJSON()
+  {
+    QMutexLocker lock( &m_mutex );
+    return m_activeProfileJson;
+  }
+
+  QString GetCpuPowerValuesJSON()
+  {
+    QMutexLocker lock( &m_mutex );
+    return m_cpuPowerJson;
+  }
+
+  QVariantMap GetFanDataCPU()
+  {
+    QMutexLocker lock( &m_mutex );
+    QVariantMap tempEntry;
+    tempEntry.insert( QStringLiteral( "data" ), m_fanTempData );
+    tempEntry.insert( QStringLiteral( "timestamp" ), m_fanTempTimestamp );
+    QVariantMap outer;
+    outer.insert( QStringLiteral( "temp" ), tempEntry );
+    return outer;
+  }
+
+private:
+  QMutex m_mutex;
+  QString m_activeProfileJson = QStringLiteral( "{\"nvidiaCTGPOffset\":15}" );
+  QString m_cpuPowerJson = QStringLiteral( "{\"powerDraw\":24.5}" );
+  QVariant m_fanTempData = 52;
+  qint64 m_fanTempTimestamp = 12345;
+};
+
+class MockUccdServer
+{
+public:
+  MockUccdServer() = default;
+  ~MockUccdServer() { stop(); }
+
+  bool start()
+  {
+    if ( m_running )
+      return true;
+    if ( !QDBusConnection::systemBus().isConnected() )
+      return false;
+
+    m_connName = QStringLiteral( "mock-uccd-server-%1" ).arg( ++s_counter );
+    m_thread = std::make_unique< QThread >();
+    m_thread->start();
+
+    bool ok = false;
+    QObject *dispatcher = new QObject();
+    dispatcher->moveToThread( m_thread.get() );
+    QMetaObject::invokeMethod(
+      dispatcher,
+      [this, dispatcher, &ok]() {
+        auto conn = QDBusConnection::connectToBus( QDBusConnection::SystemBus, m_connName );
+        if ( conn.isConnected() )
+        {
+          m_object = new MockUccdObject();
+          const bool objOk = conn.registerObject(
+            QStringLiteral( "/com/uniwill/uccd" ),
+            m_object,
+            QDBusConnection::ExportAllSlots );
+          const bool svcOk = objOk && conn.registerService( QStringLiteral( "com.uniwill.uccd" ) );
+          if ( svcOk )
+          {
+            ok = true;
+          }
+          else
+          {
+            conn.unregisterObject( QStringLiteral( "/com/uniwill/uccd" ) );
+            delete m_object;
+            m_object = nullptr;
+            QDBusConnection::disconnectFromBus( m_connName );
+          }
+        }
+        delete dispatcher;
+      },
+      Qt::BlockingQueuedConnection );
+
+    if ( !ok )
+    {
+      m_thread->quit();
+      m_thread->wait();
+      m_thread.reset();
+      return false;
+    }
+
+    m_running = true;
+    return true;
+  }
+
+  void stop()
+  {
+    if ( !m_running )
+      return;
+
+    QMetaObject::invokeMethod(
+      m_object,
+      [this]() {
+        QDBusConnection conn( m_connName );
+        if ( conn.isConnected() )
+        {
+          conn.unregisterService( QStringLiteral( "com.uniwill.uccd" ) );
+          conn.unregisterObject( QStringLiteral( "/com/uniwill/uccd" ) );
+        }
+        delete m_object;
+        m_object = nullptr;
+      },
+      Qt::BlockingQueuedConnection );
+
+    m_thread->quit();
+    m_thread->wait();
+    m_thread.reset();
+    QDBusConnection::disconnectFromBus( m_connName );
+    m_running = false;
+  }
+
+  MockUccdObject *object() const { return m_object; }
+
+private:
+  static inline int s_counter = 0;
+  QString m_connName;
+  std::unique_ptr< QThread > m_thread;
+  MockUccdObject *m_object = nullptr;
+  bool m_running = false;
+};
 
 class TestLibUccDbusAsync : public QObject
 {
   Q_OBJECT
 
 private slots:
-  void asyncReadNullConsumerInvokesCallbackAndCleansUpWatcher()
+  void offlineDaemonHandlesNullContextAndCallbacks()
   {
-    // Regression test: previously QObject::connect(..., consumer, ...) with
-    // consumer == nullptr failed silently, never invoking ready() and leaking
-    // the QDBusPendingCallWatcher.
-    bool called = false;
-    bool gotValue = true;
-    ucc::readUccdAsync(
-      nullptr,
-      QStringLiteral( "GetModeButtonAction" ),
-      {},
-      [&]( std::optional< QVariant > val ) {
-        called = true;
-        gotValue = val.has_value();
-      } );
-
-    QTRY_VERIFY_WITH_TIMEOUT( called, 3000 );
-    QVERIFY( !gotValue );
-  }
-
-  void asyncReadEmptyCallbackDoesNotThrow()
-  {
-    // Regression test: passing an empty std::function with consumer == nullptr
-    // or a valid consumer must not throw std::bad_function_call.
-    QObject consumer;
-    ucc::readUccdAsync( nullptr, QStringLiteral( "GetDisplayBrightness" ), {}, {} );
-    ucc::readUccdAsync( &consumer, QStringLiteral( "GetDisplayBrightness" ), {}, {} );
-    ucc::readUccdBatch( nullptr, {}, {} );
-    ucc::readUccdBatch( &consumer, {}, {} );
-    ucc::readUccdBatch( nullptr, { QStringLiteral( "GetDisplayBrightness" ) }, {} );
-    QTest::qWait( 100 );
-    QVERIFY( true );
-  }
-
-  void asyncReadDestroyedConsumerDiscardsReply()
-  {
-    bool called = false;
-    {
-      auto consumer = std::make_unique< QObject >();
-      ucc::readUccdAsync(
-        consumer.get(),
-        QStringLiteral( "GetDisplayBrightness" ),
-        {},
-        [&]( std::optional< QVariant > ) { called = true; } );
-    }
-    QTest::qWait( 150 );
-    QVERIFY( !called );
-  }
-
-  void asyncBatchNullConsumerCompletes()
-  {
-    bool called = false;
-    ucc::readUccdBatch(
-      nullptr,
-      { QStringLiteral( "GetDisplayBrightness" ), QStringLiteral( "GetModeButtonAction" ) },
-      [&]( const QVariantMap & ) { called = true; } );
-    QTRY_VERIFY_WITH_TIMEOUT( called, 3000 );
-  }
-
-  void modeButtonActionAsyncHandlesUnavailableDaemonAndNullContext()
-  {
+    // On an isolated bus without uccd registered, client must start disconnected.
     ucc::UccdClient client;
-    if ( client.isConnected() )
-      QSKIP( "uccd daemon is running on system bus; offline fallback test skipped" );
+    QVERIFY( !client.isConnected() );
 
     // Null context + empty callback must not crash.
     QCOMPARE( client.getModeButtonActionAsync( nullptr, {} ), nullptr );
     QCOMPARE( client.setModeButtonActionAsync( "firmware", nullptr, {} ), nullptr );
+    QCOMPARE( client.getHotkeyActionsJsonAsync( nullptr, {} ), nullptr );
+    QCOMPARE( client.setHotkeyActionAsync( "fn_f2", "lock_screen", nullptr, {} ), nullptr );
     client.setDisplayBrightnessAsync( 50, {}, nullptr );
     client.requestMonitoringSnapshot( false, {}, nullptr );
 
@@ -119,6 +284,22 @@ private slots:
     QVERIFY( !setOk );
     QVERIFY( !setErr.isEmpty() );
 
+    bool hotkeyGetCalled = false;
+    std::optional< std::string > gotJson = std::string( "sentinel" );
+    QString hotkeyGetErr;
+    QCOMPARE(
+      client.getHotkeyActionsJsonAsync(
+        nullptr,
+        [&]( const std::optional< std::string > &raw, const QString &err ) {
+          hotkeyGetCalled = true;
+          gotJson = raw;
+          hotkeyGetErr = err;
+        } ),
+      nullptr );
+    QVERIFY( hotkeyGetCalled );
+    QVERIFY( !gotJson.has_value() );
+    QVERIFY( !hotkeyGetErr.isEmpty() );
+
     bool brightCalled = false;
     bool brightOk = true;
     client.setDisplayBrightnessAsync(
@@ -132,45 +313,276 @@ private slots:
     QVERIFY( !brightOk );
   }
 
-  void hotkeyActionsAsyncHandlesUnavailableDaemonAndNullContext()
+  void asyncReadNullConsumerReceivesRealReplyOnIsolatedBus()
   {
+    if ( !QDBusConnection::systemBus().isConnected() )
+      QSKIP( "Isolated D-Bus daemon is not available" );
+
+    MockUccdServer server;
+    QVERIFY( server.start() );
+
+    bool called = false;
+    std::optional< QVariant > received;
+    ucc::readUccdAsync(
+      nullptr,
+      QStringLiteral( "GetModeButtonAction" ),
+      {},
+      [&]( std::optional< QVariant > val ) {
+        called = true;
+        received = std::move( val );
+      } );
+
+    QTRY_VERIFY_WITH_TIMEOUT( called, 3000 );
+    QVERIFY( received.has_value() );
+    QCOMPARE( received->toString(), QStringLiteral( "cycle_profiles" ) );
+    QCOMPARE( server.object()->modeButtonGetCalls.load(), 1 );
+  }
+
+  void asyncReadEmptyCallbackDispatchesWithoutThrowing()
+  {
+    if ( !QDBusConnection::systemBus().isConnected() )
+      QSKIP( "Isolated D-Bus daemon is not available" );
+
+    MockUccdServer server;
+    QVERIFY( server.start() );
+
+    QObject consumer;
+    ucc::readUccdAsync( nullptr, QStringLiteral( "GetDisplayBrightness" ), {}, {} );
+    ucc::readUccdAsync( &consumer, QStringLiteral( "GetDisplayBrightness" ), {}, {} );
+    ucc::readUccdBatch( nullptr, {}, {} );
+    ucc::readUccdBatch( &consumer, {}, {} );
+    ucc::readUccdBatch( nullptr, { QStringLiteral( "GetDisplayBrightness" ) }, {} );
+
+    QTRY_COMPARE_WITH_TIMEOUT( server.object()->brightnessCalls.load(), 3, 3000 );
+  }
+
+  void asyncReadDestroyedConsumerDiscardsRealReply()
+  {
+    if ( !QDBusConnection::systemBus().isConnected() )
+      QSKIP( "Isolated D-Bus daemon is not available" );
+
+    MockUccdServer server;
+    QVERIFY( server.start() );
+
+    bool called = false;
+    {
+      auto consumer = std::make_unique< QObject >();
+      ucc::readUccdAsync(
+        consumer.get(),
+        QStringLiteral( "GetDisplayBrightness" ),
+        {},
+        [&]( std::optional< QVariant > ) { called = true; } );
+    }
+
+    QTRY_COMPARE_WITH_TIMEOUT( server.object()->brightnessCalls.load(), 1, 3000 );
+    QCoreApplication::processEvents();
+    QVERIFY( !called );
+  }
+
+  void asyncBatchNullConsumerReturnsAllMockValues()
+  {
+    if ( !QDBusConnection::systemBus().isConnected() )
+      QSKIP( "Isolated D-Bus daemon is not available" );
+
+    MockUccdServer server;
+    QVERIFY( server.start() );
+
+    bool called = false;
+    QVariantMap result;
+    ucc::readUccdBatch(
+      nullptr,
+      { QStringLiteral( "GetDisplayBrightness" ), QStringLiteral( "GetModeButtonAction" ) },
+      [&]( const QVariantMap &values ) {
+        called = true;
+        result = values;
+      } );
+
+    QTRY_VERIFY_WITH_TIMEOUT( called, 3000 );
+    QCOMPARE( result.value( QStringLiteral( "GetDisplayBrightness" ) ).toInt(), 75 );
+    QCOMPARE( result.value( QStringLiteral( "GetModeButtonAction" ) ).toString(), QStringLiteral( "cycle_profiles" ) );
+  }
+
+  void lazyConnectToDaemonEmitsConnectionStatusChanged()
+  {
+    if ( !QDBusConnection::systemBus().isConnected() )
+      QSKIP( "Isolated D-Bus daemon is not available" );
+
     ucc::UccdClient client;
-    if ( client.isConnected() )
-      QSKIP( "System uccd daemon is running; disconnected contract test skipped" );
+    QVERIFY( !client.isConnected() );
 
-    bool getCalled = false;
-    std::optional< std::string > gotJson;
-    QString getErr;
-    QCOMPARE(
-      client.getHotkeyActionsJsonAsync(
-        nullptr,
-        [&]( const std::optional< std::string > &raw, const QString &err ) {
-          getCalled = true;
-          gotJson = raw;
-          getErr = err;
-        } ),
-      nullptr );
-    QVERIFY( getCalled );
-    QVERIFY( !gotJson.has_value() );
-    QVERIFY( !getErr.isEmpty() );
+    QSignalSpy spy( &client, &ucc::UccdClient::connectionStatusChanged );
 
-    bool setCalled = false;
-    bool setOk = true;
-    QString setErr;
-    QCOMPARE(
-      client.setHotkeyActionAsync(
-        "fn_f2",
-        "lock_screen",
+    MockUccdServer server;
+    QVERIFY( server.start() );
+
+    // Invoke before spinning the event loop so lazy connectToDaemon() performs
+    // the disconnected -> connected transition.
+    bool called = false;
+    std::optional< std::string > value;
+    QString error;
+    QPointer< QDBusPendingCallWatcher > watcher = client.getModeButtonActionAsync(
+      nullptr,
+      [&]( const std::optional< std::string > &val, const QString &err ) {
+        called = true;
+        value = val;
+        error = err;
+      } );
+    QVERIFY( watcher != nullptr );
+    QVERIFY( client.isConnected() );
+    QVERIFY( spy.count() >= 1 );
+    QCOMPARE( spy.first().at( 0 ).toBool(), true );
+
+    QTRY_VERIFY_WITH_TIMEOUT( called, 3000 );
+    QVERIFY( error.isEmpty() );
+    QCOMPARE( value, std::optional< std::string >( "cycle_profiles" ) );
+    QTRY_VERIFY_WITH_TIMEOUT( watcher.isNull(), 3000 );
+  }
+
+  void callBoolAsyncEnforcesAllowEmptyReplyAndTypeChecking()
+  {
+    if ( !QDBusConnection::systemBus().isConnected() )
+      QSKIP( "Isolated D-Bus daemon is not available" );
+
+    MockUccdServer server;
+    QVERIFY( server.start() );
+
+    ucc::UccdClient client;
+    QVERIFY( client.isConnected() );
+
+    // SetFnLockStatus returns void (empty reply) and opts into allowEmptyReply = true.
+    bool fnDone = false;
+    bool fnOk = false;
+    QString fnErr = QStringLiteral( "sentinel" );
+    QVERIFY(
+      client.setFnLockAsync(
+        true,
         nullptr,
         [&]( bool ok, const QString &err ) {
-          setCalled = true;
-          setOk = ok;
-          setErr = err;
-        } ),
-      nullptr );
-    QVERIFY( setCalled );
-    QVERIFY( !setOk );
-    QVERIFY( !setErr.isEmpty() );
+          fnDone = true;
+          fnOk = ok;
+          fnErr = err;
+        } ) != nullptr );
+    QTRY_VERIFY_WITH_TIMEOUT( fnDone, 3000 );
+    QVERIFY( fnOk );
+    QVERIFY( fnErr.isEmpty() );
+    QCOMPARE( server.object()->fnLockCalls.load(), 1 );
+
+    // Other bool methods returning an empty reply must fail with false.
+    bool emptyDone = false;
+    bool emptyOk = true;
+    QString emptyErr;
+    QVERIFY(
+      client.setMuxBootModeAsync(
+        "dgpu",
+        nullptr,
+        [&]( bool ok, const QString &err ) {
+          emptyDone = true;
+          emptyOk = ok;
+          emptyErr = err;
+        } ) != nullptr );
+    QTRY_VERIFY_WITH_TIMEOUT( emptyDone, 3000 );
+    QVERIFY( !emptyOk );
+    QVERIFY( !emptyErr.isEmpty() );
+
+    // Non-boolean reply must fail with false.
+    bool typeDone = false;
+    bool typeOk = true;
+    QString typeErr;
+    QVERIFY(
+      client.setChargeTypeAsync(
+        "Standard",
+        nullptr,
+        [&]( bool ok, const QString &err ) {
+          typeDone = true;
+          typeOk = ok;
+          typeErr = err;
+        } ) != nullptr );
+    QTRY_VERIFY_WITH_TIMEOUT( typeDone, 3000 );
+    QVERIFY( !typeOk );
+    QVERIFY( !typeErr.isEmpty() );
+  }
+
+  void callStringAsyncValidatesTypeAndErrors()
+  {
+    if ( !QDBusConnection::systemBus().isConnected() )
+      QSKIP( "Isolated D-Bus daemon is not available" );
+
+    MockUccdServer server;
+    QVERIFY( server.start() );
+
+    ucc::UccdClient client;
+    QVERIFY( client.isConnected() );
+
+    // Valid JSON string reply
+    bool jsonDone = false;
+    std::optional< std::string > jsonVal;
+    QString jsonErr;
+    QVERIFY(
+      client.getHotkeyActionsJsonAsync(
+        nullptr,
+        [&]( const std::optional< std::string > &val, const QString &err ) {
+          jsonDone = true;
+          jsonVal = val;
+          jsonErr = err;
+        } ) != nullptr );
+    QTRY_VERIFY_WITH_TIMEOUT( jsonDone, 3000 );
+    QVERIFY( jsonErr.isEmpty() );
+    QCOMPARE( jsonVal, std::optional< std::string >( "{\"fn_f2\":\"lock_screen\"}" ) );
+
+    // Non-string reply must return std::nullopt with an error message.
+    bool wrongTypeDone = false;
+    std::optional< std::string > wrongTypeVal = std::string( "sentinel" );
+    QString wrongTypeErr;
+    QVERIFY(
+      client.callStringAsync(
+        QStringLiteral( "GetWrongTypeString" ),
+        {},
+        nullptr,
+        [&]( const std::optional< std::string > &val, const QString &err ) {
+          wrongTypeDone = true;
+          wrongTypeVal = val;
+          wrongTypeErr = err;
+        } ) != nullptr );
+    QTRY_VERIFY_WITH_TIMEOUT( wrongTypeDone, 3000 );
+    QVERIFY( !wrongTypeVal.has_value() );
+    QVERIFY( !wrongTypeErr.isEmpty() );
+  }
+
+  void numericParsersRejectNullAndNonNumericValues()
+  {
+    if ( !QDBusConnection::systemBus().isConnected() )
+      QSKIP( "Isolated D-Bus daemon is not available" );
+
+    MockUccdServer server;
+    QVERIFY( server.start() );
+
+    ucc::UccdClient client;
+    QVERIFY( client.isConnected() );
+
+    // Valid values
+    QCOMPARE( client.getNVIDIAPowerOffset(), std::optional< int >( 15 ) );
+    QVERIFY( client.getCpuPower().has_value() );
+    QCOMPARE( *client.getCpuPower(), 24.5 );
+    QCOMPARE( client.getCpuTemperature(), std::optional< int >( 52 ) );
+
+    // Null / non-numeric values must return std::nullopt instead of 0 / 0.0
+    server.object()->setActiveProfileJson( QStringLiteral( "{\"nvidiaCTGPOffset\":null}" ) );
+    QCOMPARE( client.getNVIDIAPowerOffset(), std::nullopt );
+
+    server.object()->setActiveProfileJson( QStringLiteral( "{\"nvidiaCTGPOffset\":\"invalid\"}" ) );
+    QCOMPARE( client.getNVIDIAPowerOffset(), std::nullopt );
+
+    server.object()->setCpuPowerJson( QStringLiteral( "{\"powerDraw\":null}" ) );
+    QCOMPARE( client.getCpuPower(), std::nullopt );
+
+    server.object()->setCpuPowerJson( QStringLiteral( "{\"powerDraw\":\"n/a\"}" ) );
+    QCOMPARE( client.getCpuPower(), std::nullopt );
+
+    server.object()->setFanTemp( QStringLiteral( "not-a-number" ), 12345 );
+    QCOMPARE( client.getCpuTemperature(), std::nullopt );
+
+    server.object()->setFanTemp( QVariant( false ), 12345 );
+    QCOMPARE( client.getCpuTemperature(), std::nullopt );
   }
 };
 

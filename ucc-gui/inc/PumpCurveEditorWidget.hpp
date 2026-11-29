@@ -31,7 +31,7 @@ public:
 
     const QVector<Point>& points() const { return m_points; }
     void setPoints(const QVector<Point>& pts);
-    void setEditable(bool editable) { m_editable = editable; }
+    void setEditable(bool editable);
     bool isEditable() const { return m_editable; }
 
     /** Set a title string drawn at the top of the widget. */

@@ -12,7 +12,7 @@ public:
   enum class Result { Primary, ActivatedExisting, Error };
   explicit GuiInstance(QObject *parent = nullptr) : QObject(parent) {}
   ~GuiInstance() override;
-  Result startOrActivate();
+  Result startOrActivate(bool startMinimized = false);
   void setWindow(QWidget *window);
 public slots:
   void Activate();

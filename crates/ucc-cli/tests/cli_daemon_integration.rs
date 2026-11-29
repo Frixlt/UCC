@@ -1,6 +1,7 @@
-use std::process::Command;
+mod common;
+
+use common::{cli_command_on_bus, connect_on_bus, unique_service_name, PrivateDbusDaemon};
 use std::sync::Arc;
-use std::time::SystemTime;
 use ucc_dbus::{register_uccd_service, AllowAllAuthorizer, UccdBackend};
 
 struct CliTestBackend;
@@ -56,24 +57,10 @@ impl UccdBackend for CliTestBackend {
     }
 }
 
-async fn start_test_daemon() -> (String, zbus::connection::Connection) {
-    let unique_id = format!(
-        "{}_{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
-    let bus_name = format!("com.uniwill.uccd.cli_test_{unique_id}");
-
-    let server_conn = zbus::connection::Builder::session()
-        .expect("session builder")
-        .name(bus_name.as_str())
-        .expect("bus name")
-        .build()
-        .await
-        .expect("server connection");
+async fn start_test_daemon() -> (PrivateDbusDaemon, String, zbus::connection::Connection) {
+    let daemon = PrivateDbusDaemon::spawn();
+    let bus_name = unique_service_name("cli_test");
+    let server_conn = connect_on_bus(&daemon.address, &bus_name).await;
 
     register_uccd_service(
         &server_conn,
@@ -83,18 +70,16 @@ async fn start_test_daemon() -> (String, zbus::connection::Connection) {
     .await
     .expect("register_uccd_service");
 
-    (bus_name, server_conn)
+    (daemon, bus_name, server_conn)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_cli_status_human_and_json() {
-    let (bus_name, _server) = start_test_daemon().await;
-    let cli_bin = env!("CARGO_BIN_EXE_ucc-cli");
+    let (daemon, bus_name, _server) = start_test_daemon().await;
 
     // 1. Text status output
-    let output = Command::new(cli_bin)
+    let output = cli_command_on_bus(&daemon.address, &bus_name)
         .arg("status")
-        .env("UCCD_DBUS_SERVICE", &bus_name)
         .output()
         .expect("run ucc-cli status");
 
@@ -105,10 +90,9 @@ async fn test_cli_status_human_and_json() {
     assert!(stdout.contains("85 %"));
 
     // 2. JSON status output
-    let json_output = Command::new(cli_bin)
+    let json_output = cli_command_on_bus(&daemon.address, &bus_name)
         .arg("status")
         .arg("--json")
-        .env("UCCD_DBUS_SERVICE", &bus_name)
         .output()
         .expect("run ucc-cli status --json");
 
@@ -134,14 +118,12 @@ async fn test_cli_status_human_and_json() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_cli_profile_list_human_and_json() {
-    let (bus_name, _server) = start_test_daemon().await;
-    let cli_bin = env!("CARGO_BIN_EXE_ucc-cli");
+    let (daemon, bus_name, _server) = start_test_daemon().await;
 
     // 1. Text profile list output
-    let output = Command::new(cli_bin)
+    let output = cli_command_on_bus(&daemon.address, &bus_name)
         .arg("profile")
         .arg("list")
-        .env("UCCD_DBUS_SERVICE", &bus_name)
         .output()
         .expect("run ucc-cli profile list");
 
@@ -156,11 +138,10 @@ async fn test_cli_profile_list_human_and_json() {
     assert!(stdout.contains("Performance"));
 
     // 2. JSON profile list output
-    let json_output = Command::new(cli_bin)
+    let json_output = cli_command_on_bus(&daemon.address, &bus_name)
         .arg("profile")
         .arg("list")
         .arg("--json")
-        .env("UCCD_DBUS_SERVICE", &bus_name)
         .output()
         .expect("run ucc-cli profile list --json");
 
@@ -183,14 +164,12 @@ async fn test_cli_profile_list_human_and_json() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_cli_profile_get_human_and_json() {
-    let (bus_name, _server) = start_test_daemon().await;
-    let cli_bin = env!("CARGO_BIN_EXE_ucc-cli");
+    let (daemon, bus_name, _server) = start_test_daemon().await;
 
     // 1. Text profile get
-    let output = Command::new(cli_bin)
+    let output = cli_command_on_bus(&daemon.address, &bus_name)
         .arg("profile")
         .arg("get")
-        .env("UCCD_DBUS_SERVICE", &bus_name)
         .output()
         .expect("run ucc-cli profile get");
 
@@ -203,11 +182,10 @@ async fn test_cli_profile_get_human_and_json() {
     assert!(stdout.contains("office") || stdout.contains("Office"));
 
     // 2. JSON profile get
-    let json_output = Command::new(cli_bin)
+    let json_output = cli_command_on_bus(&daemon.address, &bus_name)
         .arg("profile")
         .arg("get")
         .arg("--json")
-        .env("UCCD_DBUS_SERVICE", &bus_name)
         .output()
         .expect("run ucc-cli profile get --json");
 
@@ -226,13 +204,11 @@ async fn test_cli_profile_get_human_and_json() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_cli_fan_human_and_json() {
-    let (bus_name, _server) = start_test_daemon().await;
-    let cli_bin = env!("CARGO_BIN_EXE_ucc-cli");
+    let (daemon, bus_name, _server) = start_test_daemon().await;
 
     // 1. Text fan output
-    let output = Command::new(cli_bin)
+    let output = cli_command_on_bus(&daemon.address, &bus_name)
         .arg("fan")
-        .env("UCCD_DBUS_SERVICE", &bus_name)
         .output()
         .expect("run ucc-cli fan");
 
@@ -242,10 +218,9 @@ async fn test_cli_fan_human_and_json() {
     assert!(stdout.contains("office"));
 
     // 2. JSON fan output
-    let json_output = Command::new(cli_bin)
+    let json_output = cli_command_on_bus(&daemon.address, &bus_name)
         .arg("fan")
         .arg("--json")
-        .env("UCCD_DBUS_SERVICE", &bus_name)
         .output()
         .expect("run ucc-cli fan --json");
 
@@ -260,12 +235,11 @@ async fn test_cli_fan_human_and_json() {
     assert!(json_val["builtin"].is_array() || json_val["availableFanProfiles"].is_array());
 
     // 3. JSON fan get profile output
-    let get_output = Command::new(cli_bin)
+    let get_output = cli_command_on_bus(&daemon.address, &bus_name)
         .arg("fan")
         .arg("get")
         .arg("office")
         .arg("--json")
-        .env("UCCD_DBUS_SERVICE", &bus_name)
         .output()
         .expect("run ucc-cli fan get office --json");
 
@@ -282,13 +256,11 @@ async fn test_cli_fan_human_and_json() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_cli_exit_codes_on_errors() {
-    let (bus_name, _server) = start_test_daemon().await;
-    let cli_bin = env!("CARGO_BIN_EXE_ucc-cli");
+    let (daemon, bus_name, _server) = start_test_daemon().await;
 
     // 1. Unknown command -> non-zero exit code
-    let unknown_cmd = Command::new(cli_bin)
+    let unknown_cmd = cli_command_on_bus(&daemon.address, &bus_name)
         .arg("nonexistent_command_xyz")
-        .env("UCCD_DBUS_SERVICE", &bus_name)
         .output()
         .expect("run unknown command");
 
@@ -298,10 +270,9 @@ async fn test_cli_exit_codes_on_errors() {
     );
 
     // 2. Unknown subcommand -> non-zero exit code
-    let unknown_sub = Command::new(cli_bin)
+    let unknown_sub = cli_command_on_bus(&daemon.address, &bus_name)
         .arg("profile")
         .arg("unsupported_subcmd")
-        .env("UCCD_DBUS_SERVICE", &bus_name)
         .output()
         .expect("run unknown subcommand");
 
@@ -311,7 +282,7 @@ async fn test_cli_exit_codes_on_errors() {
     );
 
     // 3. Daemon unavailable / unreachable service -> non-zero exit code
-    let offline_output = Command::new(cli_bin)
+    let offline_output = cli_command_on_bus(&daemon.address, &bus_name)
         .arg("status")
         .env("UCCD_DBUS_SERVICE", "com.uniwill.uccd.offline_daemon_xyz")
         .output()
@@ -325,17 +296,13 @@ async fn test_cli_exit_codes_on_errors() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ta_18_fan_get_missing_profile_fails_in_text_and_json_modes() {
-    let (bus_name, _server) = start_test_daemon().await;
-    let cli_bin = env!("CARGO_BIN_EXE_ucc-cli");
+    let (daemon, bus_name, _server) = start_test_daemon().await;
 
     for extra_args in [&[][..], &["--json"][..]] {
-        let mut cmd = Command::new(cli_bin);
+        let mut cmd = cli_command_on_bus(&daemon.address, &bus_name);
         cmd.args(["fan", "get", "nonexistent-profile"]);
         cmd.args(extra_args);
-        let out = cmd
-            .env("UCCD_DBUS_SERVICE", &bus_name)
-            .output()
-            .expect("run ucc-cli fan get missing");
+        let out = cmd.output().expect("run ucc-cli fan get missing");
 
         assert!(
             !out.status.success(),
@@ -353,9 +320,8 @@ async fn ta_18_fan_get_missing_profile_fails_in_text_and_json_modes() {
         );
     }
 
-    let valid = Command::new(cli_bin)
+    let valid = cli_command_on_bus(&daemon.address, &bus_name)
         .args(["fan", "get", "balanced", "--json"])
-        .env("UCCD_DBUS_SERVICE", &bus_name)
         .output()
         .expect("run ucc-cli fan get balanced --json");
     assert!(valid.status.success());

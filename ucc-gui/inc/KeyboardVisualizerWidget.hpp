@@ -110,8 +110,14 @@ private slots:
   void onKeyClicked();
   void onColorChanged( const QColor &color );
 
+protected:
+  void hideEvent( QHideEvent *event ) override;
+  void focusOutEvent( QFocusEvent *event ) override;
+  void changeEvent( QEvent *event ) override;
+
 private:
   bool eventFilter( QObject *object, QEvent *event ) override;
+  void releaseShiftGrab();
   void selectButton( QPushButton *button, bool toggle );
   void showSelectionColorDialog();
   void setupKeyboardLayout();
@@ -124,6 +130,7 @@ private:
   int m_maxBrightness = 255;
   bool m_calibratedLayout = false;
   bool m_shiftSelecting = false;
+  QPointer<QPushButton> m_mouseGrabButton;
   QJsonArray m_ledIds;
   std::vector< KeyboardKey > m_keys;
   QGridLayout *m_layout = nullptr;

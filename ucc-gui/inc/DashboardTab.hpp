@@ -141,6 +141,7 @@ private slots:
     QWidget *m_gpuNvmlMetricsWidget = nullptr;
     QFrame  *m_gpuPowerLimitsDivider = nullptr;
     QWidget *m_gpuPowerLimitsContainer = nullptr;
+    QWidget *m_cpuLimitsSpacer = nullptr;
     QWidget *m_cpuLimitsRow = nullptr;
     QLabel  *m_cpuLimitsLabel = nullptr;
     QLabel  *m_gpuPowerLimitsLabel = nullptr;
@@ -148,7 +149,12 @@ private slots:
     QComboBox *m_waterCoolerPumpSelector = nullptr;
     bool m_previewFanEdited = false;
     bool m_previewPumpEdited = false;
+    bool m_wcFanWriteBusy = false;
+    quint64 m_wcFanWriteGen = 0;
+    bool m_wcPumpWriteBusy = false;
+    quint64 m_wcPumpWriteGen = 0;
     bool m_waterCoolerAutoControl = true;
+    bool m_waterCoolerConnected = false;
     QGridLayout *m_waterCoolerGrid = nullptr;
     QLabel *m_waterCoolerHeader = nullptr;
     QWidget *m_waterCoolerCard = nullptr;

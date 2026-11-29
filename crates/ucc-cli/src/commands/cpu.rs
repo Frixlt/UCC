@@ -29,14 +29,18 @@ pub async fn run_cpu(
                 }
             }
             let cores = cores_res.ok().filter(|&c| c > 0);
-            let govs_raw = govs_res.unwrap_or_else(|_| "[]".to_string());
-            let epps_raw = epps_res.unwrap_or_else(|_| "[]".to_string());
-            let limits_raw = limits_res.unwrap_or_else(|_| "{}".to_string());
-
-            let govs_val: Value = serde_json::from_str(&govs_raw).unwrap_or(Value::Array(vec![]));
-            let epps_val: Value = serde_json::from_str(&epps_raw).unwrap_or(Value::Array(vec![]));
-            let limits_val: Value =
-                serde_json::from_str(&limits_raw).unwrap_or(Value::Object(serde_json::Map::new()));
+            let govs_val: Value = match govs_res {
+                Ok(raw) => parse_daemon_json(&raw, "CPU governors")?,
+                Err(_) => Value::Array(vec![]),
+            };
+            let epps_val: Value = match epps_res {
+                Ok(raw) => parse_daemon_json(&raw, "CPU EPPs")?,
+                Err(_) => Value::Array(vec![]),
+            };
+            let limits_val: Value = match limits_res {
+                Ok(raw) => parse_daemon_json(&raw, "CPU frequency limits")?,
+                Err(_) => Value::Object(serde_json::Map::new()),
+            };
 
             let min_mhz = limits_val
                 .get("min")
@@ -93,8 +97,12 @@ pub async fn run_cpu(
         }
         Some(CpuAction::Governor { name }) => {
             if let Some(ref _gov) = name {
-                eprintln!("Error: Setting CPU governor directly via D-Bus is unsupported; configure via profile");
-                Err(1)
+                client.ensure_writable(json_mode)?;
+                Err(err_json(
+                    "Setting CPU governor directly via D-Bus is unsupported; configure via profile",
+                    json_mode,
+                    1,
+                ))
             } else {
                 let govs_raw = with_rpc_timeout(client.proxy().get_available_governors())
                     .await
@@ -102,7 +110,7 @@ pub async fn run_cpu(
                         eprintln!("Error: Could not retrieve available CPU governors: {err}");
                         1
                     })?;
-                let val: Value = serde_json::from_str(&govs_raw).unwrap_or(Value::Array(vec![]));
+                let val = parse_daemon_json(&govs_raw, "CPU governors")?;
                 if json_mode {
                     print_json(&val)?;
                 } else if let Some(arr) = val.as_array() {
@@ -114,8 +122,12 @@ pub async fn run_cpu(
         }
         Some(CpuAction::Epp { preference }) => {
             if let Some(ref _epp) = preference {
-                eprintln!("Error: Setting CPU EPP directly via D-Bus is unsupported; configure via profile");
-                Err(1)
+                client.ensure_writable(json_mode)?;
+                Err(err_json(
+                    "Setting CPU EPP directly via D-Bus is unsupported; configure via profile",
+                    json_mode,
+                    1,
+                ))
             } else {
                 let epps_raw = with_rpc_timeout(client.proxy().get_available_epps())
                     .await
@@ -123,7 +135,7 @@ pub async fn run_cpu(
                         eprintln!("Error: Could not retrieve available CPU EPPs: {err}");
                         1
                     })?;
-                let val: Value = serde_json::from_str(&epps_raw).unwrap_or(Value::Array(vec![]));
+                let val = parse_daemon_json(&epps_raw, "CPU EPPs")?;
                 if json_mode {
                     print_json(&val)?;
                 } else if let Some(arr) = val.as_array() {
@@ -134,8 +146,12 @@ pub async fn run_cpu(
             }
         }
         Some(CpuAction::Frequency { min: _, max: _ }) => {
-            eprintln!("Error: Setting CPU frequency directly via D-Bus is unsupported; configure via profile");
-            Err(1)
+            client.ensure_writable(json_mode)?;
+            Err(err_json(
+                "Setting CPU frequency directly via D-Bus is unsupported; configure via profile",
+                json_mode,
+                1,
+            ))
         }
     }
 }

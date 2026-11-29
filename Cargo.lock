@@ -919,6 +919,7 @@ dependencies = [
  "clap_mangen",
  "serde_json",
  "tokio",
+ "ucc-config",
  "ucc-dbus",
  "zbus",
 ]

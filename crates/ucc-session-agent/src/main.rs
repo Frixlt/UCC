@@ -423,6 +423,15 @@ fn rpc_timeout_duration() -> Duration {
     Duration::from_secs(3)
 }
 
+fn write_rpc_timeout_duration() -> Duration {
+    if let Ok(raw) = std::env::var("UCC_DBUS_WRITE_TIMEOUT_MS") {
+        if let Ok(ms) = raw.trim().parse::<u64>() {
+            return Duration::from_millis(ms.max(50));
+        }
+    }
+    Duration::from_secs(35)
+}
+
 fn install_shutdown_watch() -> (watch::Receiver<bool>, tokio::task::JoinHandle<()>) {
     let (tx, rx) = watch::channel(false);
     // Register SIGTERM handler synchronously before spawning the background task
@@ -460,8 +469,9 @@ fn install_shutdown_watch() -> (watch::Receiver<bool>, tokio::task::JoinHandle<(
     (rx, task)
 }
 
-async fn run_rpc_or_shutdown<F, T, E>(
+async fn run_rpc_with_timeout_or_shutdown<F, T, E>(
     shutdown_rx: &watch::Receiver<bool>,
+    timeout: Duration,
     fut: F,
 ) -> Option<Result<T, ()>>
 where
@@ -474,9 +484,40 @@ where
     tokio::select! {
         biased;
         _ = stop_rx.wait_for(|&stop| stop) => None,
-        res = tokio::time::timeout(rpc_timeout_duration(), fut) => match res {
+        res = tokio::time::timeout(timeout, fut) => match res {
             Ok(Ok(v)) => Some(Ok(v)),
             _ => Some(Err(())),
+        }
+    }
+}
+
+async fn run_rpc_or_shutdown<F, T, E>(
+    shutdown_rx: &watch::Receiver<bool>,
+    fut: F,
+) -> Option<Result<T, ()>>
+where
+    F: std::future::Future<Output = Result<T, E>>,
+{
+    run_rpc_with_timeout_or_shutdown(shutdown_rx, rpc_timeout_duration(), fut).await
+}
+
+async fn run_future_or_shutdown<F, T>(
+    shutdown_rx: &watch::Receiver<bool>,
+    fut: F,
+) -> Option<Result<T, ()>>
+where
+    F: std::future::Future<Output = T>,
+{
+    if *shutdown_rx.borrow() {
+        return None;
+    }
+    let mut stop_rx = shutdown_rx.clone();
+    tokio::select! {
+        biased;
+        _ = stop_rx.wait_for(|&stop| stop) => None,
+        res = tokio::time::timeout(rpc_timeout_duration(), fut) => match res {
+            Ok(v) => Some(Ok(v)),
+            Err(_) => Some(Err(())),
         }
     }
 }
@@ -575,49 +616,124 @@ async fn main() {
         return;
     }
 
-    let session_conn = Connection::session().await.ok();
+    let session_conn = match run_rpc_or_shutdown(&shutdown_rx, Connection::session()).await {
+        None => {
+            shutdown_task.abort();
+            return;
+        }
+        Some(Ok(c)) => Some(c),
+        Some(Err(())) => None,
+    };
     let own_bus_name = session_conn
         .as_ref()
         .and_then(|c| c.unique_name().map(|n| n.as_str().to_string()));
     let notif_proxy = if let Some(ref sc) = session_conn {
-        NotificationsProxy::new(sc).await.ok()
+        match run_rpc_or_shutdown(&shutdown_rx, NotificationsProxy::new(sc)).await {
+            None => {
+                shutdown_task.abort();
+                return;
+            }
+            Some(Ok(p)) => Some(p),
+            Some(Err(())) => None,
+        }
     } else {
         None
     };
 
     let mut action_stream = match notif_proxy.as_ref() {
-        Some(np) => np.receive_action_invoked().await.ok(),
+        Some(np) => match run_rpc_or_shutdown(&shutdown_rx, np.receive_action_invoked()).await {
+            None => {
+                shutdown_task.abort();
+                return;
+            }
+            Some(Ok(s)) => Some(s),
+            Some(Err(())) => None,
+        },
         None => None,
     };
     let mut closed_stream = match notif_proxy.as_ref() {
-        Some(np) => np.receive_notification_closed().await.ok(),
+        Some(np) => match run_rpc_or_shutdown(&shutdown_rx, np.receive_notification_closed()).await
+        {
+            None => {
+                shutdown_task.abort();
+                return;
+            }
+            Some(Ok(s)) => Some(s),
+            Some(Err(())) => None,
+        },
         None => None,
     };
 
     let lid_conn = if std::env::var_os("UCC_LID_BUS_SESSION").is_some() {
         session_conn.clone()
     } else {
-        Connection::system().await.ok()
+        match run_rpc_or_shutdown(&shutdown_rx, Connection::system()).await {
+            None => {
+                shutdown_task.abort();
+                return;
+            }
+            Some(Ok(c)) => Some(c),
+            Some(Err(())) => None,
+        }
     };
     let login_proxy = match lid_conn.as_ref() {
-        Some(lc) => LoginManagerProxy::new(lc).await.ok(),
+        Some(lc) => match run_rpc_or_shutdown(&shutdown_rx, LoginManagerProxy::new(lc)).await {
+            None => {
+                shutdown_task.abort();
+                return;
+            }
+            Some(Ok(p)) => Some(p),
+            Some(Err(())) => None,
+        },
         None => None,
     };
     let upower_proxy = match lid_conn.as_ref() {
-        Some(lc) => UPowerProxy::new(lc).await.ok(),
+        Some(lc) => match run_rpc_or_shutdown(&shutdown_rx, UPowerProxy::new(lc)).await {
+            None => {
+                shutdown_task.abort();
+                return;
+            }
+            Some(Ok(p)) => Some(p),
+            Some(Err(())) => None,
+        },
         None => None,
     };
 
     let mut lid_closed_stream = match login_proxy.as_ref() {
-        Some(lp) => lp.receive_lid_closed_changed().await.into(),
+        Some(lp) => {
+            match run_future_or_shutdown(&shutdown_rx, lp.receive_lid_closed_changed()).await {
+                None => {
+                    shutdown_task.abort();
+                    return;
+                }
+                Some(Ok(s)) => Some(s),
+                Some(Err(())) => None,
+            }
+        }
         None => None,
     };
     let mut sleep_stream = match login_proxy.as_ref() {
-        Some(lp) => lp.receive_prepare_for_sleep().await.ok(),
+        Some(lp) => match run_rpc_or_shutdown(&shutdown_rx, lp.receive_prepare_for_sleep()).await {
+            None => {
+                shutdown_task.abort();
+                return;
+            }
+            Some(Ok(s)) => Some(s),
+            Some(Err(())) => None,
+        },
         None => None,
     };
     let mut upower_lid_stream = match upower_proxy.as_ref() {
-        Some(up) => up.receive_lid_is_closed_changed().await.into(),
+        Some(up) => {
+            match run_future_or_shutdown(&shutdown_rx, up.receive_lid_is_closed_changed()).await {
+                None => {
+                    shutdown_task.abort();
+                    return;
+                }
+                Some(Ok(s)) => Some(s),
+                Some(Err(())) => None,
+            }
+        }
         None => None,
     };
 
@@ -652,6 +768,103 @@ async fn main() {
     let mut uccd_reconnect_at: Option<tokio::time::Instant> = None;
     let mut consecutive_rpc_errors: u32 = 0;
 
+    macro_rules! subscribe_uccd_streams {
+        ($conn:expr, $proxy:expr, $on_shutdown:expr) => {{
+            let mut sub_ok = true;
+            let p_stream =
+                match run_rpc_or_shutdown(&shutdown_rx, $proxy.receive_profile_changed()).await {
+                    None => $on_shutdown,
+                    Some(Ok(s)) => Some(s),
+                    Some(Err(())) => {
+                        warn!("Failed or timed out subscribing to ProfileChanged");
+                        sub_ok = false;
+                        None
+                    }
+                };
+            let pol_stream = if sub_ok {
+                match run_rpc_or_shutdown(&shutdown_rx, $proxy.receive_power_policy_changed()).await
+                {
+                    None => $on_shutdown,
+                    Some(Ok(s)) => Some(s),
+                    Some(Err(())) => {
+                        warn!("Failed or timed out subscribing to PowerPolicyChanged");
+                        sub_ok = false;
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let dev_stream = if sub_ok {
+                match run_rpc_or_shutdown(
+                    &shutdown_rx,
+                    $proxy.receive_power_device_status_changed(),
+                )
+                .await
+                {
+                    None => $on_shutdown,
+                    Some(Ok(s)) => Some(s),
+                    Some(Err(())) => {
+                        warn!("Failed or timed out subscribing to PowerDeviceStatusChanged");
+                        sub_ok = false;
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let own_stream = if sub_ok {
+                match run_rpc_or_shutdown(&shutdown_rx, $proxy.inner().receive_owner_changed())
+                    .await
+                {
+                    None => $on_shutdown,
+                    Some(Ok(s)) => Some(s),
+                    Some(Err(())) => {
+                        warn!("Failed or timed out subscribing to uccd owner changes");
+                        sub_ok = false;
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let owner_name = if sub_ok {
+                match run_rpc_or_shutdown(&shutdown_rx, zbus::fdo::DBusProxy::new(&$conn)).await {
+                    None => $on_shutdown,
+                    Some(Ok(dbus_proxy)) => {
+                        let dest = $proxy.inner().destination().clone();
+                        match run_rpc_or_shutdown(&shutdown_rx, dbus_proxy.get_name_owner(dest))
+                            .await
+                        {
+                            None => $on_shutdown,
+                            Some(Ok(owner)) => Some(owner.as_str().to_string()),
+                            Some(Err(())) => {
+                                warn!("Failed or timed out resolving uccd D-Bus owner");
+                                None
+                            }
+                        }
+                    }
+                    Some(Err(())) => {
+                        warn!("Failed or timed out creating org.freedesktop.DBus proxy");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            if sub_ok {
+                profile_stream = p_stream;
+                policy_stream = pol_stream;
+                dev_status_stream = dev_stream;
+                owner_stream = own_stream;
+                uccd_owner = owner_name;
+                true
+            } else {
+                false
+            }
+        }};
+    }
+
     // Initial connection attempt (non-fatal: schedules reconnect on failure instead of exit(2)).
     match run_rpc_or_shutdown(&shutdown_rx, connect_uccd()).await {
         None => {
@@ -673,18 +886,20 @@ async fn main() {
                     return;
                 }
                 Some(hr) if hr.any_ok => {
-                    profile_stream = proxy.receive_profile_changed().await.ok();
-                    policy_stream = proxy.receive_power_policy_changed().await.ok();
-                    dev_status_stream = proxy.receive_power_device_status_changed().await.ok();
-                    owner_stream = proxy.inner().receive_owner_changed().await.ok();
-                    if let Ok(dbus_proxy) = zbus::fdo::DBusProxy::new(&conn).await {
-                        let dest = proxy.inner().destination().clone();
-                        if let Ok(owner) = dbus_proxy.get_name_owner(dest).await {
-                            uccd_owner = Some(owner.as_str().to_string());
-                        }
+                    if subscribe_uccd_streams!(conn, proxy, {
+                        shutdown_task.abort();
+                        return;
+                    }) {
+                        uccd_conn = Some((conn, proxy));
+                        uccd_backoff.reset();
+                    } else {
+                        let delay = uccd_backoff.next_delay();
+                        warn!(
+                            "Failed to subscribe to uccd signals at startup; retrying in {:?}",
+                            delay
+                        );
+                        uccd_reconnect_at = Some(tokio::time::Instant::now() + delay);
                     }
-                    uccd_conn = Some((conn, proxy));
-                    uccd_backoff.reset();
                 }
                 Some(_) => {
                     let delay = uccd_backoff.next_delay();
@@ -777,6 +992,7 @@ async fn main() {
         None
     };
     let mut buf = [0u8; 4096];
+    let mut lightbar_task: Option<tokio::task::JoinHandle<()>> = None;
 
     macro_rules! disconnect_uccd {
         ($reason:expr, $immediate:expr) => {{
@@ -847,23 +1063,20 @@ async fn main() {
                                         .invalidate_pending_refresh(notif_proxy.as_ref(), true)
                                         .await;
                                 }
-                                profile_stream = proxy.receive_profile_changed().await.ok();
-                                policy_stream = proxy.receive_power_policy_changed().await.ok();
-                                dev_status_stream =
-                                    proxy.receive_power_device_status_changed().await.ok();
-                                owner_stream = proxy.inner().receive_owner_changed().await.ok();
-                                uccd_owner = None;
-                                if let Ok(dbus_proxy) = zbus::fdo::DBusProxy::new(&conn).await {
-                                    let dest = proxy.inner().destination().clone();
-                                    if let Ok(owner) = dbus_proxy.get_name_owner(dest).await {
-                                        uccd_owner = Some(owner.as_str().to_string());
-                                    }
+                                if subscribe_uccd_streams!(conn, proxy, break) {
+                                    uccd_conn = Some((conn, proxy));
+                                    uccd_backoff.reset();
+                                    consecutive_rpc_errors = 0;
+                                    info!("Connected to uccd D-Bus service and subscribed to signal streams");
+                                    state.schedule_refresh_check(&comp_tx);
+                                } else {
+                                    let delay = uccd_backoff.next_delay();
+                                    warn!(
+                                        "Failed to subscribe to uccd signals on reconnect; retrying in {:?}",
+                                        delay
+                                    );
+                                    uccd_reconnect_at = Some(tokio::time::Instant::now() + delay);
                                 }
-                                uccd_conn = Some((conn, proxy));
-                                uccd_backoff.reset();
-                                consecutive_rpc_errors = 0;
-                                info!("Connected to uccd D-Bus service and subscribed to signal streams");
-                                state.schedule_refresh_check(&comp_tx);
                             }
                             Some(_) => {
                                 let delay = uccd_backoff.next_delay();
@@ -1110,15 +1323,23 @@ async fn main() {
                 }
             }
             prop = next_optional(&mut lid_closed_stream) => {
-                if let Ok(closed) = prop.get().await {
-                    login1_active = true;
-                    state.schedule_lid_check(closed, &comp_tx);
+                match run_rpc_or_shutdown(&shutdown_rx, prop.get()).await {
+                    None => break,
+                    Some(Ok(closed)) => {
+                        login1_active = true;
+                        state.schedule_lid_check(closed, &comp_tx);
+                    }
+                    Some(Err(())) => {}
                 }
             }
             prop = next_optional(&mut upower_lid_stream) => {
                 if !login1_active {
-                    if let Ok(closed) = prop.get().await {
-                        state.schedule_lid_check(closed, &comp_tx);
+                    match run_rpc_or_shutdown(&shutdown_rx, prop.get()).await {
+                        None => break,
+                        Some(Ok(closed)) => {
+                            state.schedule_lid_check(closed, &comp_tx);
+                        }
+                        Some(Err(())) => {}
                     }
                 }
             }
@@ -1184,15 +1405,31 @@ async fn main() {
                                 Some(Ok(s)) => serde_json::from_str::<Value>(&s).unwrap_or(Value::Null),
                                 Some(Err(())) => Value::Null,
                             };
-                            if lightbar_notify_enabled(&settings, &policy)
-                                && run_rpc_or_shutdown(
-                                    &shutdown_rx,
-                                    proxy.trigger_lightbar_animation(false),
-                                )
-                                .await
-                                .is_none()
-                            {
-                                break;
+                            if lightbar_notify_enabled(&settings, &policy) {
+                                if lightbar_task
+                                    .as_ref()
+                                    .is_some_and(|handle| !handle.is_finished())
+                                {
+                                    tracing::debug!(
+                                        "Coalescing lightbar notification trigger while previous RPC is in flight"
+                                    );
+                                } else {
+                                    let lightbar_proxy = proxy.clone();
+                                    let lightbar_shutdown = shutdown_rx.clone();
+                                    lightbar_task = Some(tokio::spawn(async move {
+                                        if matches!(
+                                            run_rpc_with_timeout_or_shutdown(
+                                                &lightbar_shutdown,
+                                                write_rpc_timeout_duration(),
+                                                lightbar_proxy.trigger_lightbar_animation(false),
+                                            )
+                                            .await,
+                                            Some(Err(()))
+                                        ) {
+                                            warn!("Failed or timed out triggering lightbar notification animation");
+                                        }
+                                    }));
+                                }
                             }
                         }
                     }
@@ -1222,6 +1459,14 @@ async fn main() {
         if let Err(err) = t.await {
             if !err.is_cancelled() {
                 warn!("Lid task failed during shutdown: {err}");
+            }
+        }
+    }
+    if let Some(t) = lightbar_task.take() {
+        t.abort();
+        if let Err(err) = t.await {
+            if !err.is_cancelled() {
+                warn!("Lightbar task failed during shutdown: {err}");
             }
         }
     }

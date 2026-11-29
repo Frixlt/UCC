@@ -5,65 +5,17 @@
 //! - N20: `monitor --json` must output `null` (not `0`) for unavailable GPU metrics
 //! - R24: CLI write/Polkit commands must allow >1500ms interactive Polkit authorization window
 
+mod common;
+
+use common::{run_cli_on_bus, unique_service_name, PrivateDbusDaemon};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use ucc_dbus::{register_uccd_service, AllowAllAuthorizer, UccdBackend};
 use zbus::connection::Builder;
 use zbus::zvariant::OwnedValue;
-
-struct PrivateDbusDaemon {
-    child: Child,
-    address: String,
-}
-
-impl PrivateDbusDaemon {
-    fn spawn() -> Self {
-        let mut child = Command::new("dbus-daemon")
-            .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("dbus-daemon must be installed to run CLI reproduction tests");
-        let stdout = child.stdout.take().expect("piped stdout");
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        reader
-            .read_line(&mut line)
-            .expect("failed reading dbus-daemon address");
-        let address = line.trim().to_string();
-        assert!(!address.is_empty(), "empty dbus-daemon address");
-        Self { child, address }
-    }
-}
-
-impl Drop for PrivateDbusDaemon {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-fn unique_service_name(tag: &str) -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    format!("org.test.uccd.repro_{tag}_{}_{}", std::process::id(), nanos)
-}
-
-fn run_cli_on_bus(address: &str, bus_name: &str, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_ucc-cli"))
-        .args(args)
-        .env("DBUS_SESSION_BUS_ADDRESS", address)
-        .env("UCCD_DBUS_SERVICE", bus_name)
-        .output()
-        .expect("failed to spawn ucc-cli binary")
-}
 
 struct ChargingRollbackMockBackend {
     prev_end: i32,

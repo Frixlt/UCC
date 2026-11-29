@@ -23,8 +23,9 @@ protected:
     const QString label=fontMetrics().elidedText(text(),Qt::ElideRight,textWidth);
     p.drawText(QRect(0,0,textWidth,height()),Qt::AlignVCenter|Qt::AlignLeft,label);
     const QRectF track(width()-46,(height()-22)/2.,42,22);
-    const QColor trackColor=en ? (chk ? c.accent : c.inset) : (chk ? c.border : c.disabled);
-    const QColor thumbColor=en ? (chk ? c.onAccent : c.text) : c.disabledText;
+    const QColor disabledCheckedTrack=FluentTheme::isDark() ? c.disabledText : c.disabledText.darker(125);
+    const QColor trackColor=en ? (chk ? c.accent : c.inset) : (chk ? disabledCheckedTrack : c.disabled);
+    const QColor thumbColor=en ? (chk ? c.onAccent : c.text) : (chk ? c.onAccent : c.disabledText);
     if (chk) {
       p.setPen(Qt::NoPen);
     } else {

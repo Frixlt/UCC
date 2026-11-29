@@ -29,7 +29,13 @@ pub async fn run_monitor(
         }
         first = false;
 
-        let (cpu, gpu) = tokio::join!(client.get_cpu_metrics(), client.get_gpu_metrics(),);
+        let (cpu, gpu) = match client.try_get_monitor_metrics().await {
+            Ok(pair) => pair,
+            Err(err) => {
+                eprintln!("Error: {err}");
+                return Err(1);
+            }
+        };
 
         if json_mode {
             let row = json!({

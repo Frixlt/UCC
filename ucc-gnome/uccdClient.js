@@ -197,8 +197,12 @@ export class UccdClient {
         if (!inner) return null;
         // Treat timestamp==0 as missing data (daemon not yet populated)
         if (inner.timestamp === 0 || inner.timestamp === 0n) return null;
+        if (inner.data === null || inner.data === undefined ||
+            typeof inner.data === 'boolean' || inner.data === '') {
+            return null;
+        }
         const v = Number(inner.data);
-        return v >= 0 ? v : null;
+        return Number.isFinite(v) && v >= 0 ? v : null;
     }
 
     /** Parse a JSON-returning D-Bus method and extract a numeric key. */

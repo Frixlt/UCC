@@ -244,6 +244,9 @@ private slots:
   void testModeButtonAsyncDisconnectedFailsCleanly()
   {
     ucc::UccdClient client;
+    QVERIFY2( !client.isConnected(),
+              "testModeButtonAsyncDisconnectedFailsCleanly must run on an isolated bus without a live uccd" );
+
     bool getCalled = false;
     std::optional< std::string > gotAction;
     QString gotErr;
@@ -252,13 +255,9 @@ private slots:
       gotAction = act;
       gotErr = err;
     } );
-    QCoreApplication::processEvents();
-    if ( !client.isConnected() )
-    {
-      QVERIFY( getCalled );
-      QVERIFY( !gotAction.has_value() );
-      QVERIFY( !gotErr.isEmpty() );
-    }
+    QTRY_VERIFY_WITH_TIMEOUT( getCalled, 3000 );
+    QVERIFY( !gotAction.has_value() );
+    QVERIFY( !gotErr.isEmpty() );
 
     bool setCalled = false;
     bool setOk = true;
@@ -266,12 +265,8 @@ private slots:
       setCalled = true;
       setOk = ok;
     } );
-    QCoreApplication::processEvents();
-    if ( !client.isConnected() )
-    {
-      QVERIFY( setCalled );
-      QVERIFY( !setOk );
-    }
+    QTRY_VERIFY_WITH_TIMEOUT( setCalled, 3000 );
+    QVERIFY( !setOk );
   }
 };
 

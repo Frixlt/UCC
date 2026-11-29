@@ -1,10 +1,9 @@
 //! Power command implementation.
 
 use crate::cli::PowerAction;
-use crate::client::{with_rpc_timeout, with_write_rpc_timeout, CliClient};
+use crate::client::{finish_write_rpc, with_rpc_timeout, with_write_rpc_timeout, CliClient};
 use crate::format::*;
 use crate::outln;
-use serde_json::Value;
 
 pub async fn run_power(
     client: &CliClient,
@@ -20,8 +19,8 @@ pub async fn run_power(
                     return Err(1);
                 }
             };
+            let val = parse_daemon_json(&raw, "power policy")?;
             if json_mode {
-                let val: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
                 print_json(&val)?;
             } else {
                 outln!("{}", raw)?;
@@ -29,10 +28,11 @@ pub async fn run_power(
             Ok(())
         }
         PowerAction::Mode { mode } => {
-            let res = crate::client::unwrap_write_rpc(
+            client.ensure_writable(json_mode)?;
+            finish_write_rpc(
                 with_write_rpc_timeout(client.proxy().set_manual_power_mode(mode.as_str())).await,
-            );
-            ok(res)
+                json_mode,
+            )
         }
     }
 }

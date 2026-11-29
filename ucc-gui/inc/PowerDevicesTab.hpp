@@ -22,6 +22,7 @@ public:
 signals:
   void message(const QString &text);
 private:
+  void setControlsEnabled(bool enabled);
   void reloadAsync();
   void applySettingsDocument(const QJsonDocument &document);
   void save();
@@ -38,5 +39,7 @@ private:
   QLineEdit *m_search = nullptr;
   QPushButton *m_save = nullptr,*m_scan = nullptr;
   quint64 m_generation = 0;
+  bool m_busy = false;
+  bool m_available = false;
 };
 }

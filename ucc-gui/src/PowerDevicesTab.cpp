@@ -124,6 +124,7 @@ PowerDevicesTab::PowerDevicesTab(UccdClient *client,QWidget *parent) : QWidget(p
       combo->setMinimumContentsLength(6);
       combo->setMinimumWidth(96);
       combo->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);
+      combo->setEnabled(!readOnlyPreview);
       m_cpuCombos[static_cast<size_t>(row)][static_cast<size_t>(col)]=combo;
       cpuGrid->addWidget(combo,row+1,col+1);
     }
@@ -171,6 +172,8 @@ PowerDevicesTab::PowerDevicesTab(UccdClient *client,QWidget *parent) : QWidget(p
   layout->addWidget(m_devices,1);
   m_status=new QLabel;m_status->setObjectName("powerDevicesStatus");m_status->setWordWrap(true);layout->addWidget(m_status);
 
+  setControlsEnabled(false);
+
   connect(m_search,&QLineEdit::textChanged,this,[this]{filter();});
   connect(m_showAdvancedPcie,&QCheckBox::toggled,this,[this]{filter();});
   connect(reloadButton,&QPushButton::clicked,this,&PowerDevicesTab::reloadAsync);
@@ -179,11 +182,42 @@ PowerDevicesTab::PowerDevicesTab(UccdClient *client,QWidget *parent) : QWidget(p
   if(m_client) {
     connect(m_client,&UccdClient::powerDeviceStatusChanged,this,&PowerDevicesTab::showStatus);
     connect(m_client,&UccdClient::connectionStatusChanged,this,[this](bool connected){
-      if(connected) reloadAsync();
-      else {++m_generation;m_save->setEnabled(false);m_scan->setEnabled(false);m_wakeOnlyLidKbd->setEnabled(false);m_status->setText("Service unavailable");}
+      if(connected) {
+        m_busy=false;
+        reloadAsync();
+      } else {
+        ++m_generation;
+        m_busy=false;
+        m_available=false;
+        setControlsEnabled(false);
+        m_status->setText("Service unavailable");
+      }
     });
   }
   reloadAsync();
+}
+
+void PowerDevicesTab::setControlsEnabled(bool enabled) {
+  const bool interactive=enabled && !readOnlyPreview && !m_busy && m_client && m_client->isConnected();
+  if(m_enabled) m_enabled->setEnabled(interactive);
+  if(m_nvidia) m_nvidia->setEnabled(interactive);
+  if(m_wakeOnlyLidKbd) m_wakeOnlyLidKbd->setEnabled(interactive);
+  if(m_save) m_save->setEnabled(interactive);
+  if(m_scan) m_scan->setEnabled(interactive);
+  for(int row=0;row<3;++row) {
+    for(int col=0;col<3;++col) {
+      if(auto *combo=m_cpuCombos[static_cast<size_t>(row)][static_cast<size_t>(col)])
+        combo->setEnabled(interactive);
+    }
+  }
+  if(m_devices) {
+    for(int row=0;row<m_devices->rowCount();++row) {
+      for(int col=1;col<=3;++col) {
+        if(auto *widget=m_devices->cellWidget(row,col))
+          widget->setEnabled(interactive);
+      }
+    }
+  }
 }
 
 void PowerDevicesTab::reload() {
@@ -192,10 +226,12 @@ void PowerDevicesTab::reload() {
 
 void PowerDevicesTab::reloadAsync() {
   if(!m_client) {
-    m_save->setEnabled(false);m_scan->setEnabled(false);m_wakeOnlyLidKbd->setEnabled(false);
+    m_available=false;
+    setControlsEnabled(false);
     m_status->setText("Service unavailable");
     return;
   }
+  if(m_busy) return;
   const auto gen=++m_generation;
   readUccdBatch(this,{QStringLiteral("GetPowerDeviceSettingsJSON"),QStringLiteral("GetPowerDeviceStatusJSON")},
     [this,gen](const QVariantMap &values){
@@ -211,9 +247,12 @@ void PowerDevicesTab::reloadAsync() {
 
 void PowerDevicesTab::applySettingsDocument(const QJsonDocument &document) {
   const bool available=document.isObject() && m_client && m_client->isConnected();
-  m_save->setEnabled(available && !readOnlyPreview);m_scan->setEnabled(available && !readOnlyPreview);
-  m_wakeOnlyLidKbd->setEnabled(available && !readOnlyPreview);
-  if(!available) {m_status->setText("Per-device controls require the updated UCC daemon.");return;}
+  m_available=available;
+  if(!available) {
+    setControlsEnabled(false);
+    m_status->setText("Per-device controls require the updated UCC daemon.");
+    return;
+  }
   m_settings=document.object();m_enabled->setChecked(m_settings["enabled"].toBool(false));
   m_nvidia->setChecked(m_settings["keepNvidiaAwake"].toBool(false));
   const auto lid=m_settings["lid"].toObject();
@@ -276,6 +315,7 @@ void PowerDevicesTab::applySettingsDocument(const QJsonDocument &document) {
     }
     m_devices->setItem(row,4,new QTableWidgetItem("—"));
   }
+  setControlsEnabled(true);
   filter();
 }
 
@@ -311,31 +351,49 @@ QJsonObject PowerDevicesTab::collect() const {
 }
 
 void PowerDevicesTab::save() {
-  if(readOnlyPreview || !m_client) return;
+  if(readOnlyPreview || m_busy || !m_client || !m_client->isConnected()) return;
   const auto json=QJsonDocument(collect()).toJson(QJsonDocument::Compact).toStdString();
-  m_save->setEnabled(false);
-  m_scan->setEnabled(false);
+  m_busy=true;
+  const auto gen=++m_generation;
+  setControlsEnabled(false);
   m_status->setText("Saving power policies...");
-  m_client->setPowerDeviceSettingsJSONAsync(json,this,[this](bool ok,const QString &) {
-    const bool canWrite=!readOnlyPreview && m_client && m_client->isConnected();
-    m_save->setEnabled(canWrite);
-    m_scan->setEnabled(canWrite);
-    if(ok) {emit message("Power policies saved; applying to the current mode");reloadAsync();}
-    else {emit message("Power policies could not be saved; check values and daemon logs");m_status->setText("Failed to save power policies");}
+  m_client->setPowerDeviceSettingsJSONAsync(json,this,[this,gen](bool ok,const QString &errMsg) {
+    if(gen!=m_generation) return;
+    m_busy=false;
+    setControlsEnabled(m_available);
+    if(ok) {
+      emit message("Power policies saved; applying to the current mode");
+      reloadAsync();
+    } else {
+      const QString detail=errMsg.isEmpty()
+        ? QStringLiteral("Power policies could not be saved; check values and daemon logs")
+        : QStringLiteral("Power policies could not be saved: %1").arg(errMsg);
+      emit message(detail);
+      m_status->setText(errMsg.isEmpty() ? QStringLiteral("Failed to save power policies") : QStringLiteral("Failed to save power policies: %1").arg(errMsg));
+    }
   });
 }
 
 void PowerDevicesTab::scan() {
-  if(readOnlyPreview || !m_client) return;
-  m_scan->setEnabled(false);
-  m_save->setEnabled(false);
+  if(readOnlyPreview || m_busy || !m_client || !m_client->isConnected()) return;
+  m_busy=true;
+  const auto gen=++m_generation;
+  setControlsEnabled(false);
   m_status->setText("Scanning hardware...");
-  m_client->scanPowerDevicesAsync(this,[this](bool ok,const QString &) {
-    const bool canWrite=!readOnlyPreview && m_client && m_client->isConnected();
-    m_scan->setEnabled(canWrite);
-    m_save->setEnabled(canWrite);
-    if(ok) {emit message("Hardware scan complete; existing per-mode settings preserved");reloadAsync();}
-    else {emit message("Hardware scan failed");m_status->setText("Hardware scan failed");}
+  m_client->scanPowerDevicesAsync(this,[this,gen](bool ok,const QString &errMsg) {
+    if(gen!=m_generation) return;
+    m_busy=false;
+    setControlsEnabled(m_available);
+    if(ok) {
+      emit message("Hardware scan complete; existing per-mode settings preserved");
+      reloadAsync();
+    } else {
+      const QString detail=errMsg.isEmpty()
+        ? QStringLiteral("Hardware scan failed")
+        : QStringLiteral("Hardware scan failed: %1").arg(errMsg);
+      emit message(detail);
+      m_status->setText(detail);
+    }
   });
 }
 

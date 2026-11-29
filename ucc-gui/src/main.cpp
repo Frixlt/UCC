@@ -17,6 +17,7 @@
 #include <QCoreApplication>
 #include <QMessageBox>
 #include <QTextStream>
+#include <QScopeGuard>
 #include <QTimer>
 #include <algorithm>
 #include <cerrno>
@@ -103,12 +104,20 @@ int main( int argc, char *argv[] )
     if(arguments.contains("--preferences-only")) return 0;
   } else if(arguments.contains("--preferences-only")) {QTextStream(stderr)<<"--preferences-only requires --import-preferences FILE"<<Qt::endl;return 1;}
 
+  const bool startMinimized = !arguments.contains("--show") &&
+      (arguments.contains("--minimized") || ucc::startMinimizedPreference());
+#ifdef UCC_PACKAGE_RUST_RUNTIME
+  if (startMinimized)
+    return 0;
+#endif
+
   ucc::GuiInstance instance;
-  const auto instanceResult = instance.startOrActivate();
+  const auto instanceResult = instance.startOrActivate(startMinimized);
   if (instanceResult != ucc::GuiInstance::Result::Primary)
     return instanceResult == ucc::GuiInstance::Result::ActivatedExisting ? 0 : 1;
 
   ucc::AppLogging::initialize();
+  const auto loggingGuard = qScopeGuard([] { ucc::AppLogging::shutdown(); });
   QObject::connect(&app,&QCoreApplication::aboutToQuit,&app,[] {ucc::AppLogging::shutdown();});
   ucc::FluentTheme::apply(app);
 
@@ -153,16 +162,19 @@ int main( int argc, char *argv[] )
   }
 
   ucc::MainWindow window;
+  if (startMinimized) {
+    auto *bus = QDBusConnection::sessionBus().interface();
+    if (bus && bus->isServiceRegistered("com.uniwill.UccDesktopTray").value()) {
+      window.show();
+      app.processEvents();
+      window.hide();
+    } else {
+      window.showMinimized();
+    }
+  } else {
+    window.show();
+  }
   instance.setWindow(&window);
-  if(!arguments.contains("--show") && (arguments.contains("--minimized") || ucc::startMinimizedPreference())) {
-#ifdef UCC_PACKAGE_RUST_RUNTIME
-    return 0;
-#else
-    auto *bus=QDBusConnection::sessionBus().interface();
-    if(bus && bus->isServiceRegistered("com.uniwill.UccDesktopTray").value()) {window.show();app.processEvents();window.hide();}
-    else window.showMinimized();
-#endif
-  } else window.show();
 
   return app.exec();
 }

@@ -1,7 +1,7 @@
 //! Profile command implementation.
 
 use crate::cli::ProfileAction;
-use crate::client::{with_rpc_timeout, with_write_rpc_timeout, CliClient};
+use crate::client::{finish_write_rpc, with_rpc_timeout, with_write_rpc_timeout, CliClient};
 use crate::format::*;
 use crate::outln;
 use serde_json::Value;
@@ -28,22 +28,24 @@ pub async fn run_profile(
                 return Err(1);
             }
 
-            let defaults_arr: Vec<Value> = defaults_res
-                .ok()
-                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                .and_then(|v| v.as_array().cloned())
-                .unwrap_or_default();
-            let mut customs_arr: Vec<Value> = customs_res
-                .ok()
-                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                .and_then(|v| v.as_array().cloned())
-                .unwrap_or_default();
+            let defaults_arr: Vec<Value> = match defaults_res {
+                Ok(s) => parse_daemon_json(&s, "default profiles")?
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default(),
+                Err(_) => Vec::new(),
+            };
+            let mut customs_arr: Vec<Value> = match customs_res {
+                Ok(s) => parse_daemon_json(&s, "custom profiles")?
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default(),
+                Err(_) => Vec::new(),
+            };
 
             if let Ok(all_raw) = all_res {
-                if let Some(all_arr) = serde_json::from_str::<Value>(&all_raw)
-                    .ok()
-                    .and_then(|v| v.as_array().cloned())
-                {
+                let all_val = parse_daemon_json(&all_raw, "profiles")?;
+                if let Some(all_arr) = all_val.as_array().cloned() {
                     let mut seen: std::collections::HashSet<String> = defaults_arr
                         .iter()
                         .chain(customs_arr.iter())
@@ -123,39 +125,45 @@ pub async fn run_profile(
         }
         ProfileAction::Get { id } => {
             let prof = if let Some(ref prof_id) = id {
-                let mut last_rpc_err: Option<String> = None;
-                let mut find_in = |raw: Result<String, zbus::Error>| -> Option<Value> {
+                let mut last_err: Option<String> = None;
+                let mut find_in = |raw: Result<String, zbus::Error>,
+                                   label: &str|
+                 -> Option<Value> {
                     match raw {
-                        Ok(s) => {
-                            let val: Value = serde_json::from_str(&s).ok()?;
-                            val.as_array()?
+                        Ok(s) => match serde_json::from_str::<Value>(&s) {
+                            Ok(val) => val
+                                .as_array()?
                                 .iter()
                                 .find(|item| {
                                     item.get("id").and_then(|s| s.as_str()) == Some(prof_id)
                                 })
-                                .cloned()
-                        }
+                                .cloned(),
+                            Err(err) => {
+                                last_err = Some(format!("Invalid {label} JSON from daemon: {err}"));
+                                None
+                            }
+                        },
                         Err(err) => {
-                            last_rpc_err = Some(err.to_string());
+                            last_err = Some(err.to_string());
                             None
                         }
                     }
                 };
                 let def_res = with_rpc_timeout(client.proxy().get_default_profiles_json()).await;
-                let mut found = find_in(def_res);
+                let mut found = find_in(def_res, "default profiles");
                 if found.is_none() {
                     let cust_res =
                         with_rpc_timeout(client.proxy().get_custom_profiles_json()).await;
-                    found = find_in(cust_res);
+                    found = find_in(cust_res, "custom profiles");
                 }
                 if found.is_none() {
                     let all_res = with_rpc_timeout(client.proxy().get_profiles_json()).await;
-                    found = find_in(all_res);
+                    found = find_in(all_res, "profiles");
                 }
                 match found {
                     Some(p) => p,
                     None => {
-                        if let Some(err) = last_rpc_err {
+                        if let Some(err) = last_err {
                             eprintln!("Error: Could not retrieve profile '{prof_id}': {err}");
                         } else {
                             eprintln!("Error: Profile '{prof_id}' not found");
@@ -170,10 +178,7 @@ pub async fn run_profile(
                         eprintln!("Error: Could not retrieve active profile: {err}");
                         1
                     })?;
-                serde_json::from_str::<Value>(&raw).map_err(|err| {
-                    eprintln!("Error: Invalid active profile JSON: {err}");
-                    1
-                })?
+                parse_daemon_json(&raw, "active profile")?
             };
 
             if json_mode {
@@ -184,10 +189,11 @@ pub async fn run_profile(
             Ok(())
         }
         ProfileAction::Set { id } => {
-            let res = crate::client::unwrap_write_rpc(
+            client.ensure_writable(json_mode)?;
+            finish_write_rpc(
                 with_write_rpc_timeout(client.proxy().set_active_profile(id)).await,
-            );
-            ok(res)
+                json_mode,
+            )
         }
         ProfileAction::Defaults => {
             let def_raw = with_rpc_timeout(client.proxy().get_default_profiles_json())
@@ -196,7 +202,7 @@ pub async fn run_profile(
                     eprintln!("Error: Could not retrieve default profiles: {err}");
                     1
                 })?;
-            let val: Value = serde_json::from_str(&def_raw).unwrap_or(Value::Array(vec![]));
+            let val = parse_daemon_json(&def_raw, "default profiles")?;
             if json_mode {
                 print_json(&val)?;
             } else if let Some(arr) = val.as_array() {
@@ -222,7 +228,7 @@ pub async fn run_profile(
                     eprintln!("Error: Could not retrieve custom profiles: {err}");
                     1
                 })?;
-            let val: Value = serde_json::from_str(&cust_raw).unwrap_or(Value::Array(vec![]));
+            let val = parse_daemon_json(&cust_raw, "custom profiles")?;
             if json_mode {
                 print_json(&val)?;
             } else if let Some(arr) = val.as_array() {
@@ -246,24 +252,27 @@ pub async fn run_profile(
             Ok(())
         }
         ProfileAction::Apply { json } => {
-            validate_json_payload(json)?;
-            let res = crate::client::unwrap_write_rpc(
+            client.ensure_writable(json_mode)?;
+            validate_json_payload_mode(json, json_mode)?;
+            finish_write_rpc(
                 with_write_rpc_timeout(client.proxy().apply_profile(json)).await,
-            );
-            ok(res)
+                json_mode,
+            )
         }
         ProfileAction::Save { json } => {
-            validate_json_payload(json)?;
-            let res = crate::client::unwrap_write_rpc(
+            client.ensure_writable(json_mode)?;
+            validate_json_payload_mode(json, json_mode)?;
+            finish_write_rpc(
                 with_write_rpc_timeout(client.proxy().save_custom_profile(json)).await,
-            );
-            ok(res)
+                json_mode,
+            )
         }
         ProfileAction::Delete { id } => {
-            let res = crate::client::unwrap_write_rpc(
+            client.ensure_writable(json_mode)?;
+            finish_write_rpc(
                 with_write_rpc_timeout(client.proxy().delete_custom_profile(id)).await,
-            );
-            ok(res)
+                json_mode,
+            )
         }
     }
 }

@@ -1,7 +1,7 @@
 //! Hardware toggle commands (brightness, webcam, fnlock).
 
 use crate::cli::{BrightnessAction, ToggleAction};
-use crate::client::{with_rpc_timeout, with_write_rpc_timeout, CliClient};
+use crate::client::{finish_write_rpc, with_rpc_timeout, with_write_rpc_timeout, CliClient};
 use crate::format::*;
 use crate::outln;
 use serde_json::json;
@@ -32,10 +32,11 @@ pub async fn run_brightness(
             Ok(())
         }
         BrightnessAction::Set { value } => {
-            let res = crate::client::unwrap_write_rpc(
+            client.ensure_writable(json_mode)?;
+            finish_write_rpc(
                 with_write_rpc_timeout(client.proxy().set_display_brightness(*value)).await,
-            );
-            ok(res)
+                json_mode,
+            )
         }
     }
 }
@@ -62,17 +63,17 @@ pub async fn run_webcam(
             Ok(())
         }
         ToggleAction::Set { value } => {
+            client.ensure_writable(json_mode)?;
             let enable = match parse_bool_arg(value) {
                 Some(b) => b,
                 None => {
-                    eprintln!("Error: expected on/off");
-                    return Err(1);
+                    return Err(err_json("expected on/off", json_mode, 1));
                 }
             };
-            let res = crate::client::unwrap_write_rpc(
+            finish_write_rpc(
                 with_write_rpc_timeout(client.proxy().set_webcam(enable)).await,
-            );
-            ok(res)
+                json_mode,
+            )
         }
     }
 }
@@ -99,19 +100,19 @@ pub async fn run_fnlock(
             Ok(())
         }
         ToggleAction::Set { value } => {
+            client.ensure_writable(json_mode)?;
             let enable = match parse_bool_arg(value) {
                 Some(b) => b,
                 None => {
-                    eprintln!("Error: expected on/off");
-                    return Err(1);
+                    return Err(err_json("expected on/off", json_mode, 1));
                 }
             };
-            let res = crate::client::unwrap_write_rpc(
+            finish_write_rpc(
                 with_write_rpc_timeout(client.proxy().set_fn_lock_status(enable))
                     .await
                     .map(|()| true),
-            );
-            ok(res)
+                json_mode,
+            )
         }
     }
 }

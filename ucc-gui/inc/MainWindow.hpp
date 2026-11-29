@@ -19,6 +19,7 @@
 #include <QCloseEvent>
 #include <QDBusPendingCallWatcher>
 #include <QPointer>
+#include <QSet>
 #include <QStatusBar>
 #include <QComboBox>
 #include <QLabel>
@@ -197,12 +198,15 @@ namespace ucc
     QLabel *m_modeButtonStatusLabel = nullptr;
     QString m_lastModeButtonAction = QStringLiteral( "firmware" );
     bool m_modeButtonBusy = false;
-    bool m_modeButtonSynced = false;
+    QSet< QString > m_syncedHotkeyKeys;
     quint64 m_modeButtonGen = 0;
     bool m_experimentalRisksAccepted = false;
     QPointer< QDialog > m_experimentalRiskDialog;
     bool m_experimentalPromptOpen = false;
     bool m_muxAvailable = false;
+    bool m_muxBusy = false;
+    quint64 m_muxGen = 0;
+    QString m_lastMuxBootMode;
     QPushButton *m_aboutNavButton = nullptr;
     FluentEntrance *m_entrance = nullptr;
 
@@ -243,6 +247,7 @@ namespace ucc
 
     // Fan control widgets (profile page)
     QCheckBox *m_sameFanSpeedCheckBox = nullptr;
+    QLabel *m_autoWaterControlLabel = nullptr;
     QCheckBox *m_autoWaterControlCheckBox = nullptr;
     QComboBox *m_profileFanProfileCombo = nullptr;
     QVector<FanPoint> m_cpuFanPoints;
@@ -306,6 +311,7 @@ namespace ucc
     bool m_profileChanged = false;
     QString m_currentLoadedProfile;
     QString m_currentFanProfile;
+    bool m_loadedFanProfileHasWaterCooler = false;
     bool m_loadedMainsAssignment = false;
     bool m_loadedBatteryAssignment = false;
     bool m_loadedWaterCoolerAssignment = false;

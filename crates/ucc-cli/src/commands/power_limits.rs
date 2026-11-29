@@ -3,7 +3,6 @@
 use crate::client::{with_rpc_timeout, CliClient};
 use crate::format::*;
 use crate::outln;
-use serde_json::Value;
 
 pub async fn run_power_limits(client: &CliClient, json_mode: bool) -> Result<(), i32> {
     let raw = with_rpc_timeout(client.proxy().odm_power_limits_json())
@@ -12,7 +11,7 @@ pub async fn run_power_limits(client: &CliClient, json_mode: bool) -> Result<(),
             eprintln!("Error: Could not retrieve ODM power limits: {err}");
             1
         })?;
-    let val: Value = serde_json::from_str(&raw).unwrap_or(Value::Array(vec![]));
+    let val = parse_daemon_json(&raw, "ODM power limits")?;
 
     if json_mode {
         print_json(&val)?;

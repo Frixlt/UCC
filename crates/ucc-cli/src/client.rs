@@ -43,6 +43,27 @@ pub fn unwrap_write_rpc(res: zbus::Result<bool>) -> bool {
     }
 }
 
+/// Complete a write D-Bus RPC, formatting both boolean rejections and transport errors.
+pub fn finish_write_rpc(res: zbus::Result<bool>, json_mode: bool) -> Result<(), i32> {
+    match res {
+        Ok(val) => crate::format::ok_json(val, json_mode),
+        Err(err) => Err(crate::format::err_json(
+            &format!("D-Bus call failed: {err}"),
+            json_mode,
+            1,
+        )),
+    }
+}
+
+/// Block write operations when `UCC_READ_ONLY_PREVIEW` is active.
+pub fn ensure_writable(json_mode: bool) -> Result<(), i32> {
+    if ucc_config::is_read_only_preview() {
+        let msg = "Write operations are disabled in read-only preview mode (UCC_READ_ONLY_PREVIEW)";
+        return Err(crate::format::err_json(msg, json_mode, 1));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct LocalAssignments {
     pub profile_states: HashMap<String, Vec<String>>,
@@ -246,6 +267,11 @@ impl CliClient {
     /// Connect to system D-Bus (or session bus if UCCD_DBUS_SERVICE is set) and create UccdProxy.
     /// Exits with code 2 if connection to daemon fails.
     pub async fn connect() -> Result<Self, i32> {
+        Self::connect_with_json(false).await
+    }
+
+    /// Connect to D-Bus, emitting `{"ok":false,"error":"..."}` on stdout when `json_mode` is true.
+    pub async fn connect_with_json(json_mode: bool) -> Result<Self, i32> {
         let service_name =
             std::env::var("UCCD_DBUS_SERVICE").unwrap_or_else(|_| DBUS_SERVICE.to_string());
         let use_session = std::env::var("UCCD_DBUS_SERVICE").is_ok()
@@ -254,16 +280,22 @@ impl CliClient {
             match Connection::session().await {
                 Ok(c) => c,
                 Err(err) => {
-                    eprintln!("{DAEMON_CONNECT_ERR}\nDetails: {err}");
-                    return Err(2);
+                    return Err(crate::format::err_json(
+                        &format!("{DAEMON_CONNECT_ERR}\nDetails: {err}"),
+                        json_mode,
+                        2,
+                    ));
                 }
             }
         } else {
             match Connection::system().await {
                 Ok(c) => c,
                 Err(err) => {
-                    eprintln!("{DAEMON_CONNECT_ERR}\nDetails: {err}");
-                    return Err(2);
+                    return Err(crate::format::err_json(
+                        &format!("{DAEMON_CONNECT_ERR}\nDetails: {err}"),
+                        json_mode,
+                        2,
+                    ));
                 }
             }
         };
@@ -282,44 +314,53 @@ impl CliClient {
             Ok(msg) => match msg.body().deserialize::<bool>() {
                 Ok(v) => v,
                 Err(err) => {
-                    eprintln!("{DAEMON_CONNECT_ERR}\nDetails: {err}");
-                    return Err(2);
+                    return Err(crate::format::err_json(
+                        &format!("{DAEMON_CONNECT_ERR}\nDetails: {err}"),
+                        json_mode,
+                        2,
+                    ));
                 }
             },
             Err(err) => {
-                eprintln!("{DAEMON_CONNECT_ERR}\nDetails: {err}");
-                return Err(2);
+                return Err(crate::format::err_json(
+                    &format!("{DAEMON_CONNECT_ERR}\nDetails: {err}"),
+                    json_mode,
+                    2,
+                ));
             }
         };
 
         if !has_owner {
-            eprintln!("{}", DAEMON_CONNECT_ERR);
-            return Err(2);
+            return Err(crate::format::err_json(DAEMON_CONNECT_ERR, json_mode, 2));
         }
 
         let proxy = match UccdProxy::builder(&conn)
             .destination(service_name)
             .map_err(|err| {
-                eprintln!("Error: Invalid D-Bus service name: {err}");
-                2
+                crate::format::err_json(&format!("Invalid D-Bus service name: {err}"), json_mode, 2)
             })?
             .path(DBUS_PATH)
             .map_err(|err| {
-                eprintln!("Error: Invalid D-Bus object path: {err}");
-                2
+                crate::format::err_json(&format!("Invalid D-Bus object path: {err}"), json_mode, 2)
             })?
             .interface(DBUS_INTERFACE)
             .map_err(|err| {
-                eprintln!("Error: Invalid D-Bus interface name: {err}");
-                2
+                crate::format::err_json(
+                    &format!("Invalid D-Bus interface name: {err}"),
+                    json_mode,
+                    2,
+                )
             })?
             .build()
             .await
         {
             Ok(p) => p,
             Err(err) => {
-                eprintln!("{DAEMON_CONNECT_ERR}\nDetails: {err}");
-                return Err(2);
+                return Err(crate::format::err_json(
+                    &format!("{DAEMON_CONNECT_ERR}\nDetails: {err}"),
+                    json_mode,
+                    2,
+                ));
             }
         };
 
@@ -330,12 +371,18 @@ impl CliClient {
         match api_check {
             Ok(Ok(_)) => {}
             Ok(Err(err)) => {
-                eprintln!("{DAEMON_CONNECT_ERR}\nDetails: {err}");
-                return Err(2);
+                return Err(crate::format::err_json(
+                    &format!("{DAEMON_CONNECT_ERR}\nDetails: {err}"),
+                    json_mode,
+                    2,
+                ));
             }
             Err(_) => {
-                eprintln!("{DAEMON_CONNECT_ERR}\nDetails: GetDeviceName timed out");
-                return Err(2);
+                return Err(crate::format::err_json(
+                    &format!("{DAEMON_CONNECT_ERR}\nDetails: GetDeviceName timed out"),
+                    json_mode,
+                    2,
+                ));
             }
         }
 
@@ -345,6 +392,11 @@ impl CliClient {
     /// Access the typed UccdProxy.
     pub fn proxy(&self) -> &UccdProxy<'static> {
         &self.proxy
+    }
+
+    /// Guard write operations against `UCC_READ_ONLY_PREVIEW`.
+    pub fn ensure_writable(&self, json_mode: bool) -> Result<(), i32> {
+        ensure_writable(json_mode)
     }
 
     pub async fn get_system_info_json(&self) -> Option<Value> {
@@ -383,11 +435,14 @@ impl CliClient {
         }
     }
 
-    pub async fn get_cpu_metrics(&self) -> CpuMetrics {
+    fn parse_cpu_metrics(
+        fan_res: Option<HashMap<String, zbus::zvariant::OwnedValue>>,
+        freq_res: Option<i32>,
+        pow_res: Option<String>,
+    ) -> CpuMetrics {
         let mut m = CpuMetrics::default();
 
-        // Temperature and fan speed from GetFanDataCPU or sensors
-        if let Ok(raw_fan) = with_rpc_timeout(self.proxy.get_fan_data_cpu()).await {
+        if let Some(raw_fan) = fan_res {
             if !fan_map_entry_is_stale(&raw_fan, "temp") {
                 if let Some(temp) = raw_fan.get("temp").and_then(extract_variant_i32) {
                     if temp >= 0 {
@@ -412,15 +467,13 @@ impl CliClient {
             }
         }
 
-        // Frequency
-        if let Ok(freq) = with_rpc_timeout(self.proxy.get_cpu_frequency_mhz()).await {
+        if let Some(freq) = freq_res {
             if freq > 0 {
                 m.frequency = Some(freq);
             }
         }
 
-        // Power from GetCpuPowerValuesJSON
-        if let Ok(raw_pow) = with_rpc_timeout(self.proxy.get_cpu_power_values_json()).await {
+        if let Some(raw_pow) = pow_res {
             if let Ok(val) = serde_json::from_str::<Value>(&raw_pow) {
                 if let Some(p) = val.get("powerDraw").and_then(|v| v.as_f64()) {
                     if p >= 0.0 {
@@ -433,11 +486,14 @@ impl CliClient {
         m
     }
 
-    pub async fn get_gpu_metrics(&self) -> GpuMetrics {
+    fn parse_gpu_metrics(
+        dgpu_res: Option<String>,
+        gpu1_map: Option<HashMap<String, zbus::zvariant::OwnedValue>>,
+        gpu2_map: Option<HashMap<String, zbus::zvariant::OwnedValue>>,
+    ) -> GpuMetrics {
         let mut m = GpuMetrics::default();
 
-        // Live dGPU data
-        if let Ok(raw) = with_rpc_timeout(self.proxy.get_dgpu_info_values_json()).await {
+        if let Some(raw) = dgpu_res {
             if let Ok(val) = serde_json::from_str::<Value>(&raw) {
                 if let Some(t) = val.get("temp").and_then(json_number_as_i32) {
                     if t >= 0 {
@@ -460,10 +516,6 @@ impl CliClient {
                 }
             }
         }
-
-        // Fan speeds (and optional real tachometer RPM) from GPU1 and GPU2
-        let gpu1_map = with_rpc_timeout(self.proxy.get_fan_data_gpu1()).await.ok();
-        let gpu2_map = with_rpc_timeout(self.proxy.get_fan_data_gpu2()).await.ok();
 
         let extract_fresh = |map: &Option<HashMap<String, zbus::zvariant::OwnedValue>>,
                              key: &str| {
@@ -513,6 +565,46 @@ impl CliClient {
         }
 
         m
+    }
+
+    pub async fn get_cpu_metrics(&self) -> CpuMetrics {
+        let (fan_res, freq_res, pow_res) = tokio::join!(
+            with_rpc_timeout(self.proxy.get_fan_data_cpu()),
+            with_rpc_timeout(self.proxy.get_cpu_frequency_mhz()),
+            with_rpc_timeout(self.proxy.get_cpu_power_values_json()),
+        );
+        Self::parse_cpu_metrics(fan_res.ok(), freq_res.ok(), pow_res.ok())
+    }
+
+    pub async fn get_gpu_metrics(&self) -> GpuMetrics {
+        let (dgpu_res, gpu1_res, gpu2_res) = tokio::join!(
+            with_rpc_timeout(self.proxy.get_dgpu_info_values_json()),
+            with_rpc_timeout(self.proxy.get_fan_data_gpu1()),
+            with_rpc_timeout(self.proxy.get_fan_data_gpu2()),
+        );
+        Self::parse_gpu_metrics(dgpu_res.ok(), gpu1_res.ok(), gpu2_res.ok())
+    }
+
+    /// Fetch CPU and GPU metrics for `monitor`, failing if every underlying D-Bus RPC errors.
+    pub async fn try_get_monitor_metrics(&self) -> Result<(CpuMetrics, GpuMetrics), String> {
+        let (fan_res, freq_res, pow_res, dgpu_res, gpu1_res, gpu2_res) = tokio::join!(
+            with_rpc_timeout(self.proxy.get_fan_data_cpu()),
+            with_rpc_timeout(self.proxy.get_cpu_frequency_mhz()),
+            with_rpc_timeout(self.proxy.get_cpu_power_values_json()),
+            with_rpc_timeout(self.proxy.get_dgpu_info_values_json()),
+            with_rpc_timeout(self.proxy.get_fan_data_gpu1()),
+            with_rpc_timeout(self.proxy.get_fan_data_gpu2()),
+        );
+
+        if let (Err(e_fan), Err(_), Err(_), Err(_), Err(_), Err(_)) = (
+            &fan_res, &freq_res, &pow_res, &dgpu_res, &gpu1_res, &gpu2_res,
+        ) {
+            return Err(format!("Could not retrieve telemetry from uccd: {e_fan}"));
+        }
+
+        let cpu = Self::parse_cpu_metrics(fan_res.ok(), freq_res.ok(), pow_res.ok());
+        let gpu = Self::parse_gpu_metrics(dgpu_res.ok(), gpu1_res.ok(), gpu2_res.ok());
+        Ok((cpu, gpu))
     }
 
     pub async fn get_igpu_metrics(&self) -> IGpuMetrics {

@@ -28,6 +28,8 @@
 #include <QListWidget>
 #include <QProgressBar>
 #include <QMessageBox>
+#include <QDBusServiceWatcher>
+#include <optional>
 
 namespace ucc
 {
@@ -59,11 +61,20 @@ private:
     void setupUI( QWidget *parent );
     void connectSignals();
     void initializeFromMonitor();
+    void refreshCapabilities();
+    void reportControlError( const QString &message );
+    void clearControlError();
 
     SystemMonitor *m_systemMonitor;
+    QDBusServiceWatcher *m_serviceWatcher = nullptr;
     bool m_updatingFromMonitor = false;
-    bool m_webcamSWAvailable = true;
-    bool m_fnLockSupported = true;
+    bool m_webcamSWAvailable = false;
+    bool m_fnLockSupported = false;
+    quint64 m_capsGeneration = 0;
+
+    std::optional< int > m_pendingBrightnessTarget;
+    std::optional< bool > m_pendingWebcamTarget;
+    std::optional< bool > m_pendingFnLockTarget;
 
     // Display controls
     QSlider *m_displayBrightnessSlider = nullptr;
@@ -72,6 +83,7 @@ private:
     // Quick controls
     QCheckBox *m_webcamCheckBox = nullptr;
     QCheckBox *m_fnLockCheckBox = nullptr;
+    QLabel *m_statusLabel = nullptr;
 };
 
 }

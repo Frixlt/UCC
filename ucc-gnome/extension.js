@@ -145,7 +145,7 @@ class UccIndicator extends PanelMenu.Button {
 
         // Build the popup UI
         this._buildPopup();
-        this.menu.connect('open-state-changed', (_menu, open) => {
+        this._menuOpenChangedId = this.menu.connect('open-state-changed', (_menu, open) => {
             if (open && !this._destroyed) {
                 this._pollMetrics();
                 this._pollSlowState();
@@ -166,6 +166,8 @@ class UccIndicator extends PanelMenu.Button {
                 this._loadProfiles();
                 this._pollMetrics();
                 this._pollSlowState();
+            } else {
+                this._resetDisconnectedMetrics();
             }
         });
 
@@ -484,10 +486,15 @@ class UccIndicator extends PanelMenu.Button {
             const app = Shell.AppSystem.get_default().lookup_app('ucc-gui.desktop');
             // Shell can focus an existing Wayland window using the user action.
             // The GUI also enforces one instance for other launch paths.
-            if (app)
+            if (app) {
                 app.activate();
-            else
-                GLib.spawn_command_line_async('/usr/bin/env ucc-gui');
+            } else {
+                try {
+                    GLib.spawn_command_line_async('/usr/bin/env ucc-gui');
+                } catch (e) {
+                    console.error('[UCC] Failed to launch ucc-gui:', e);
+                }
+            }
             this.menu.close();
         });
         box.add_child(openBtn);
@@ -820,7 +827,7 @@ class UccIndicator extends PanelMenu.Button {
             try { apply(values); }
             finally { this._updatingControls = false; }
         } catch (error) {
-            if (!this._destroyed) logError(error, '[UCC] Asynchronous refresh failed');
+            if (!this._destroyed) console.error('[UCC] Asynchronous refresh failed:', error);
         } finally {
             if (this._pendingReads.get(key) === token) this._pendingReads.delete(key);
         }
@@ -835,7 +842,7 @@ class UccIndicator extends PanelMenu.Button {
             if (supported === null) return;
             this._capabilitiesLoaded = true;
             if (!supported) {
-                log('[UCC] Device not supported — hiding indicator');
+                console.log('[UCC] Device not supported — hiding indicator');
                 this._stopTimers();
                 this.visible = false;
                 return;
@@ -1180,10 +1187,10 @@ class UccIndicator extends PanelMenu.Button {
         this._lCpuPower.valueLabel.text  = fmtF(s.cpuPower, 'W');
         this._lGpuPower.valueLabel.text  = fmtF(s.gpuPower, 'W');
         this._lCpuFan.valueLabel.text    = s.cpuFanRPM >= 0
-            ? `${s.cpuFanRPM} RPM (${s.cpuFanPct}%)`
+            ? (s.cpuFanPct >= 0 ? `${s.cpuFanRPM} RPM (${s.cpuFanPct}%)` : `${s.cpuFanRPM} RPM`)
             : (s.cpuFanPct >= 0 ? `${s.cpuFanPct}%` : '—');
         this._lGpuFan.valueLabel.text    = s.gpuFanRPM >= 0
-            ? `${s.gpuFanRPM} RPM (${s.gpuFanPct}%)`
+            ? (s.gpuFanPct >= 0 ? `${s.gpuFanRPM} RPM (${s.gpuFanPct}%)` : `${s.gpuFanRPM} RPM`)
             : (s.gpuFanPct >= 0 ? `${s.gpuFanPct}%` : '—');
 
         if (s.waterCoolerSupported) {
@@ -1214,6 +1221,22 @@ class UccIndicator extends PanelMenu.Button {
         if (this._gpuTitleLabel) {
             this._gpuTitleLabel.text = s.gpuModel || 'GPU';
         }
+    }
+
+    _resetDisconnectedMetrics() {
+        Object.assign(this._state, {
+            cpuTemp: -1, gpuTemp: -1,
+            cpuFreq: -1, gpuFreq: -1,
+            cpuPower: -1, gpuPower: -1,
+            cpuFanRPM: -1, gpuFanRPM: -1,
+            cpuFanPct: -1, gpuFanPct: -1,
+            wcFanSpeed: -1, wcPumpLevel: -1,
+            wcConnected: false,
+            powerState: '',
+        });
+        if (this._powerLabel) this._powerLabel.text = '';
+        this._updateDashboard();
+        this._updateWaterCoolerControlsEnabled();
     }
 
     // Lifecycle
@@ -1267,13 +1290,13 @@ class UccIndicator extends PanelMenu.Button {
                 this._uccrcReloadId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, () => {
                     this._uccrcReloadId = 0;
                     if (this._destroyed) return GLib.SOURCE_REMOVE;
-                    log('[UCC] uccrc changed, reloading profiles…');
+                    console.log('[UCC] uccrc changed, reloading profiles…');
                     this._loadProfiles();
                     return GLib.SOURCE_REMOVE;
                 });
             });
         } catch (e) {
-            logError(e, '[UCC] Failed to start uccrc monitor');
+            console.error('[UCC] Failed to start uccrc monitor:', e);
         }
     }
 
@@ -1296,9 +1319,22 @@ class UccIndicator extends PanelMenu.Button {
         this._destroyed = true;
         this._connectionGeneration++;
         this._pendingReads.clear();
+        if (this._menuOpenChangedId && this.menu) {
+            this.menu.disconnect(this._menuOpenChangedId);
+            this._menuOpenChangedId = 0;
+        }
         this._stopTimers();
         this._stopUccrcMonitor();
         this._client?.destroy();
+        const activeTab = this._contentBin?.get_child?.() ?? null;
+        if (this._tabs) {
+            for (const tab of Object.values(this._tabs)) {
+                if (tab && tab !== activeTab) {
+                    tab.destroy();
+                }
+            }
+            this._tabs = {};
+        }
         super.destroy();
     }
 });  // end GObject.registerClass

@@ -97,6 +97,19 @@ pub async fn next_optional_status<S: Stream + Unpin>(stream: &mut Option<S>) -> 
     }
 }
 
+pub fn escape_pango_markup(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 pub async fn send_notify(
     proxy: Option<&NotificationsProxy<'_>>,
     app_icon: &str,
@@ -106,6 +119,7 @@ pub async fn send_notify(
     expire_timeout: i32,
 ) -> Option<u32> {
     let proxy = proxy?;
+    let escaped_body = escape_pango_markup(body);
     match tokio::time::timeout(
         Duration::from_secs(3),
         proxy.notify(
@@ -113,7 +127,7 @@ pub async fn send_notify(
             0,
             app_icon,
             summary,
-            body,
+            &escaped_body,
             actions,
             HashMap::new(),
             expire_timeout,
@@ -178,23 +192,44 @@ async fn run_compositor_command(
         .stderr(Stdio::null())
         .kill_on_drop(true);
 
+    const MAX_COMPOSITOR_STDOUT_BYTES: u64 = 1024 * 1024;
+
+    struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+
+    impl<T> Drop for AbortOnDrop<T> {
+        fn drop(&mut self) {
+            if let Some(handle) = self.0.take() {
+                handle.abort();
+            }
+        }
+    }
+
     let mut child = cmd.spawn()?;
-    let stdout_task = child.stdout.take().map(|mut pipe| {
+    let mut stdout_task = AbortOnDrop(child.stdout.take().map(|pipe| {
         tokio::spawn(async move {
             let mut buf = Vec::new();
-            let _ = pipe.read_to_end(&mut buf).await;
+            let _ = pipe
+                .take(MAX_COMPOSITOR_STDOUT_BYTES)
+                .read_to_end(&mut buf)
+                .await;
             buf
         })
-    });
+    }));
 
     match tokio::time::timeout(compositor_cmd_timeout(), child.wait()).await {
         Ok(Ok(status)) => {
-            let stdout = if let Some(task) = stdout_task {
-                tokio::time::timeout(std::time::Duration::from_millis(200), task)
-                    .await
-                    .ok()
-                    .and_then(|r| r.ok())
-                    .unwrap_or_default()
+            let stdout = if let Some(task) = stdout_task.0.as_mut() {
+                match tokio::time::timeout(std::time::Duration::from_millis(200), task).await {
+                    Ok(Ok(buf)) => {
+                        stdout_task.0 = None;
+                        buf
+                    }
+                    Ok(Err(_)) => {
+                        stdout_task.0 = None;
+                        Vec::new()
+                    }
+                    Err(_) => Vec::new(),
+                }
             } else {
                 Vec::new()
             };
@@ -204,18 +239,10 @@ async fn run_compositor_command(
                 stderr: Vec::new(),
             })
         }
-        Ok(Err(err)) => {
-            if let Some(task) = stdout_task {
-                task.abort();
-            }
-            Err(err)
-        }
+        Ok(Err(err)) => Err(err),
         Err(_) => {
             let _ = child.kill().await;
             let _ = child.wait().await;
-            if let Some(task) = stdout_task {
-                task.abort();
-            }
             warn!(
                 "Compositor helper `{prog} {:?}` timed out after {:?} and was killed",
                 args,
