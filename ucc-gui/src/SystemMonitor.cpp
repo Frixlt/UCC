@@ -382,6 +382,7 @@ void SystemMonitor::setDisplayBrightness( int brightness )
   m_client->setDisplayBrightnessAsync(target, [this, self, target, generation](bool success) {
     if (!self || generation != m_controlWriteGen) return;
     m_brightnessPending = false;
+    ++m_brightnessRevision;
     if (success) m_displayBrightness = target;
     if (m_queuedBrightness >= 0 && m_queuedBrightness != target) {
       setDisplayBrightness(m_queuedBrightness);
@@ -406,6 +407,7 @@ void SystemMonitor::setWebcamEnabled( bool enabled )
     if ( !self || generation != m_controlWriteGen )
       return;
     m_webcamPending = false;
+    ++m_webcamRevision;
     if ( ok )
       m_webcamEnabled = target;
     if ( m_queuedWebcamEnabled.has_value() && *m_queuedWebcamEnabled != target )
@@ -434,6 +436,7 @@ void SystemMonitor::setFnLock( bool enabled )
     if ( !self || generation != m_controlWriteGen )
       return;
     m_fnLockPending = false;
+    ++m_fnLockRevision;
     if ( ok )
       m_fnLock = target;
     if ( m_queuedFnLock.has_value() && *m_queuedFnLock != target )

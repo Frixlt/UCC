@@ -71,7 +71,7 @@ void FanControlTab::hideEvent( QHideEvent *event )
 
 void FanControlTab::pollWaterCoolerStatus()
 {
-  if (!m_waterCoolerSupported || !isVisible() || (window() && window()->isMinimized()) || !isWaterCoolerEnabled() || m_waterCoolerReadPending) return;
+  if (!m_waterCoolerSupported || !isVisible() || (window() && window()->isMinimized()) || !isWaterCoolerEnabled() || (m_uccdClient && !m_uccdClient->isConnected()) || m_waterCoolerReadPending) return;
   m_waterCoolerReadPending = true;
   const quint64 gen = m_waterCoolerReadGen;
   readUccdBatch(this, {"GetWaterCoolerConnected", "GetWaterCoolerPumpLevel", "GetWaterCoolerFanSpeed"},
@@ -697,6 +697,7 @@ void FanControlTab::onConnectionStatusChanged( bool connected )
     ++m_waterCoolerReadGen;
     m_waterCoolerReadPending = false;
     m_isWcConnected = false;
+    if ( m_waterCoolerPollTimer ) m_waterCoolerPollTimer->stop();
 
     if ( m_waterCoolerEnableCheckBox ) m_waterCoolerEnableCheckBox->setEnabled( false );
     if ( m_pumpVoltageCombo )          m_pumpVoltageCombo->setEnabled( false );
@@ -1024,8 +1025,9 @@ void FanControlTab::updateWaterCoolerPolling()
   bool wcEnabled = m_waterCoolerSupported &&
                    ( m_waterCoolerEnableCheckBox ? m_waterCoolerEnableCheckBox->isChecked() : false );
 
+  const bool daemonAvailable = ( !m_uccdClient || m_uccdClient->isConnected() );
   if ( wcEnabled ) {
-    if ( isVisible() ) {
+    if ( isVisible() && daemonAvailable ) {
       if ( !m_waterCoolerPollTimer->isActive() )
         m_waterCoolerPollTimer->start( 2000 );
     } else {
