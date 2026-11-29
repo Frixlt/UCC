@@ -3,9 +3,9 @@
 [English](README.md) | [Русский](README.ru.md)
 
 [![Версия: 1.0.0-rc1](https://img.shields.io/badge/version-1.0.0--rc1-brightgreen.svg)](CHANGELOG.md)
-[![CI Build](https://img.shields.io/github/actions/workflow/status/Frixlt/UCC/build.yml?branch=rust/migration&label=CI%20Build)](https://github.com/Frixlt/UCC/actions/workflows/build.yml)
-[![Windows L1/L2](https://img.shields.io/github/actions/workflow/status/Frixlt/UCC/windows-check.yml?branch=rust/migration&label=Windows%20L1%2FL2)](https://github.com/Frixlt/UCC/actions/workflows/windows-check.yml)
-[![Nix Check](https://img.shields.io/github/actions/workflow/status/Frixlt/UCC/nix.yml?branch=rust/migration&label=Nix%20Check)](https://github.com/Frixlt/UCC/actions/workflows/nix.yml)
+[![CI Build](https://img.shields.io/github/actions/workflow/status/Frixlt/UCC/build.yml?branch=main&label=CI%20Build)](https://github.com/Frixlt/UCC/actions/workflows/build.yml)
+[![Windows L1/L2](https://img.shields.io/github/actions/workflow/status/Frixlt/UCC/windows-check.yml?branch=main&label=Windows%20L1%2FL2)](https://github.com/Frixlt/UCC/actions/workflows/windows-check.yml)
+[![Nix Check](https://img.shields.io/github/actions/workflow/status/Frixlt/UCC/nix.yml?branch=main&label=Nix%20Check)](https://github.com/Frixlt/UCC/actions/workflows/nix.yml)
 [![Лицензия: GPL-3.0-or-later | Kernel GPL-2.0-only](https://img.shields.io/badge/license-GPL--3.0--or--later%20%7C%20Kernel%20GPL--2.0--only-blue.svg)](COPYING)
 [![Драйвер ядра: uwcc-rs](https://img.shields.io/badge/kernel-uwcc--rs%20(Rust--for--Linux)-E95420.svg)](docs/UWCC_DRIVER.md)
 [![Rust MSRV 1.89+](https://img.shields.io/badge/Rust-1.89%2B-orange.svg)](Cargo.toml)
