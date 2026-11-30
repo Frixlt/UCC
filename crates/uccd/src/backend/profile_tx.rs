@@ -657,7 +657,7 @@ impl LiveUccdBackend {
                     self.lock_mutex(&self.latest_committed_profile)
                         .as_ref()
                         .and_then(|r| r.hw_ctgp)
-                        .or_else(|| *self.lock_mutex(&self.nvidia_power_offset))
+                        .or_else(|| *self.lock_mutex(&self.last_direct_ctgp_offset))
                         .or(undo.prev_ctgp)
                 } else {
                     undo.prev_ctgp
@@ -1906,7 +1906,8 @@ impl LiveUccdBackend {
             .or_else(|| prev_active_had_ctgp.then_some(0));
 
         undo.pre_ctgp_commit_seq = self.ctgp_commit_seq.load(Ordering::SeqCst);
-        undo.prev_ctgp = target_ctgp_offset.and_then(|_| self.read_ctgp_baseline());
+        undo.prev_ctgp =
+            target_ctgp_offset.and_then(|_| self.snapshot_unmanaged_ctgp_baseline(tx_id));
 
         if self.shutting_down.load(Ordering::SeqCst) {
             return self.abort_apply_on_shutdown(undo);
@@ -1925,7 +1926,7 @@ impl LiveUccdBackend {
                 for attempt in 0..4 {
                     if attempt > 0 {
                         undo.pre_ctgp_commit_seq = self.ctgp_commit_seq.load(Ordering::SeqCst);
-                        undo.prev_ctgp = self.read_ctgp_baseline();
+                        undo.prev_ctgp = self.snapshot_unmanaged_ctgp_baseline(tx_id);
                     }
                     let Some(base) = undo.prev_ctgp else {
                         break;

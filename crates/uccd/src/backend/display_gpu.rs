@@ -2355,10 +2355,9 @@ impl LiveUccdBackend {
         };
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
         let prev_hw_offset = self.snapshot_unmanaged_ctgp_baseline(0);
-        if !self.set_nvidia_power_offset_internal(offset) {
+        let Some(applied_offset) = self.set_nvidia_power_offset_internal_value(offset) else {
             return false;
-        }
-        let applied_offset = self.lock_mutex(&self.nvidia_power_offset).unwrap_or(offset);
+        };
         let target_profile_offset = if (0..=1000).contains(&applied_offset) {
             Some(applied_offset)
         } else {
@@ -2374,6 +2373,8 @@ impl LiveUccdBackend {
             let restored = self.restore_ctgp_baseline(prev_hw_offset, None);
             {
                 let mut baselines = self.lock_mutex(&self.in_flight_ctgp_baselines);
+                *self.lock_mutex(&self.last_direct_ctgp_offset) =
+                    if restored { prev_hw_offset } else { None };
                 self.ctgp_commit_seq.fetch_add(1, Ordering::SeqCst);
                 if restored {
                     if let Some(prev) = prev_hw_offset {
@@ -2403,6 +2404,7 @@ impl LiveUccdBackend {
         }
         {
             let mut baselines = self.lock_mutex(&self.in_flight_ctgp_baselines);
+            *self.lock_mutex(&self.last_direct_ctgp_offset) = Some(applied_offset);
             self.ctgp_commit_seq.fetch_add(1, Ordering::SeqCst);
             for (_, base) in baselines.iter_mut() {
                 *base = applied_offset;
@@ -2415,13 +2417,18 @@ impl LiveUccdBackend {
 
     pub(super) fn set_nvidia_power_offset_internal(&self, offset: i32) -> bool {
         self.set_nvidia_power_offset_internal_checked(offset, false)
+            .is_some()
+    }
+
+    fn set_nvidia_power_offset_internal_value(&self, offset: i32) -> Option<i32> {
+        self.set_nvidia_power_offset_internal_checked(offset, false)
     }
 
     fn set_nvidia_power_offset_internal_checked(
         &self,
         offset: i32,
         allow_during_shutdown_rollback: bool,
-    ) -> bool {
+    ) -> Option<i32> {
         let aborted = || {
             if allow_during_shutdown_rollback {
                 self.shutdown_wait_expired.load(Ordering::SeqCst)
@@ -2433,13 +2440,13 @@ impl LiveUccdBackend {
             || aborted()
             || !self.capabilities.device.ctgp_supported
         {
-            return false;
+            return None;
         }
 
         // Priority aligned with `read_ctgp_baseline`: sysfs -> platform -> NVML.
         if let Some(ctgp_path) = self.nvidia_ctgp_sysfs_path() {
             if !(-1000..=1000).contains(&offset) || aborted() {
-                return false;
+                return None;
             }
             let prev_sysfs = self
                 .sysfs
@@ -2458,7 +2465,7 @@ impl LiveUccdBackend {
                     == Some(offset);
                 if readback_ok {
                     *self.lock_mutex(&self.nvidia_power_offset) = Some(offset);
-                    return true;
+                    return Some(offset);
                 }
                 if let Some(prev) = prev_sysfs {
                     if prev != offset && !self.shutdown_wait_expired.load(Ordering::SeqCst) {
@@ -2468,16 +2475,16 @@ impl LiveUccdBackend {
                     }
                 }
             }
-            return false;
+            return None;
         }
 
         if let Some((min_w, max_w)) = self.platform.read_ctgp_limits() {
             if min_w > max_w {
                 tracing::warn!(min_w, max_w, "Invalid platform cTGP limits (min_w > max_w)");
-                return false;
+                return None;
             }
             if !(0..=1000).contains(&offset) || aborted() {
-                return false;
+                return None;
             }
             let target_w = min_w.saturating_add(offset).clamp(min_w, max_w);
             let clamped_offset = target_w - min_w;
@@ -2493,7 +2500,7 @@ impl LiveUccdBackend {
                 };
                 if verified {
                     *self.lock_mutex(&self.nvidia_power_offset) = Some(clamped_offset);
-                    return true;
+                    return Some(clamped_offset);
                 }
                 if let Some(pw) = prev_w {
                     if !self.shutdown_wait_expired.load(Ordering::SeqCst) {
@@ -2511,7 +2518,7 @@ impl LiveUccdBackend {
                 error = ?res.err(),
                 "Platform cTGP write failed"
             );
-            return false;
+            return None;
         }
 
         if let Some(nvml) = self.nvml_wrapper() {
@@ -2545,23 +2552,19 @@ impl LiveUccdBackend {
                     };
                     if let Some(base_w) = baseline_w {
                         if !base_w.is_finite() || base_w <= 0.0 {
-                            return false;
+                            return None;
                         }
                         let base_i64 = base_w.round() as i64;
-                        let Some(target_w) = base_i64.checked_add(i64::from(offset)) else {
-                            return false;
-                        };
+                        let target_w = base_i64.checked_add(i64::from(offset))?;
                         if target_w <= 0 {
-                            return false;
+                            return None;
                         }
-                        let Some(target_mw_i64) = target_w.checked_mul(1000) else {
-                            return false;
-                        };
+                        let target_mw_i64 = target_w.checked_mul(1000)?;
                         let Ok(target_mw) = u32::try_from(target_mw_i64) else {
-                            return false;
+                            return None;
                         };
                         if aborted() {
-                            return false;
+                            return None;
                         }
                         let prev_mw = nvml.get_power_limit_by_bdf(bdf).ok().flatten();
                         self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
@@ -2577,7 +2580,7 @@ impl LiveUccdBackend {
                             };
                             if verified {
                                 *self.lock_mutex(&self.nvidia_power_offset) = Some(offset);
-                                return true;
+                                return Some(offset);
                             }
                             if let Some(pmw) = prev_mw {
                                 if !self.shutdown_wait_expired.load(Ordering::SeqCst) {
@@ -2592,7 +2595,7 @@ impl LiveUccdBackend {
             }
         }
 
-        false
+        None
     }
 
     pub(super) fn read_ctgp_baseline(&self) -> Option<i32> {
@@ -2662,6 +2665,7 @@ impl LiveUccdBackend {
             return false;
         };
         self.set_nvidia_power_offset_internal_checked(prev_offset, true)
+            .is_some()
     }
 
     pub(super) fn get_charge_start_available_thresholds_impl(&self) -> String {

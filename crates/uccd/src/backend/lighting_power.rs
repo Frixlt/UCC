@@ -476,10 +476,14 @@ impl LiveUccdBackend {
             }
             // Capture rollback snapshot atomically under the same `keyboard_ctrl` lock
             // immediately before mutating hardware state (`REV4 P1-1`).
-            let captured_snap = ctrl.snapshot_hardware_state().map(|hw| {
-                let lid_saved = self.lock_mutex(&self.lid_saved_keyboard_states).clone();
-                (hw, lid_saved)
-            });
+            let captured_snap = in_flight_tx_id
+                .and_then(|tx_id| self.lookup_other_in_flight_kb(tx_id))
+                .or_else(|| {
+                    ctrl.snapshot_hardware_state().map(|hw| {
+                        let lid_saved = self.lock_mutex(&self.lid_saved_keyboard_states).clone();
+                        (hw, lid_saved)
+                    })
+                });
             if let (Some(tx_id), Some(ref snap)) = (in_flight_tx_id, &captured_snap) {
                 self.record_in_flight_kb_baseline(tx_id, snap);
             }

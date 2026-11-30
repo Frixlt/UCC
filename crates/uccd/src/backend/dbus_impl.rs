@@ -77,6 +77,9 @@ impl LiveUccdBackend {
             return false;
         }
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        if self.write_aborted_by_shutdown() {
+            return false;
+        }
         let prev_enable = {
             let cur = self.hotkey_action_for("mode_button");
             cur != "firmware" && cur != "default"
@@ -170,6 +173,9 @@ impl LiveUccdBackend {
         }
         if key_t == "mode_button" {
             let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+            if self.write_aborted_by_shutdown() {
+                return false;
+            }
             let prev_enable = {
                 let cur = self.hotkey_action_for("mode_button");
                 cur != "firmware" && cur != "default"
@@ -1502,6 +1508,9 @@ impl UccdBackend for LiveUccdBackend {
             return Err("Daemon shutting down".to_string());
         }
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        if self.write_aborted_by_shutdown() {
+            return Err("Daemon shutting down".to_string());
+        }
         let prev_val = self
             .sysfs
             .read(&path)
