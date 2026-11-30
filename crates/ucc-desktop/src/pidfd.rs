@@ -95,7 +95,8 @@ impl ProcessTerminator {
         if targets.is_empty() {
             return report;
         }
-        if unsafe { nix::libc::geteuid() } == 0 {
+        let euid = unsafe { nix::libc::geteuid() };
+        if euid == 0 {
             report
                 .errors
                 .push("Run process management as your desktop user".to_string());
@@ -108,6 +109,7 @@ impl ProcessTerminator {
             return report;
         }
 
+        let self_pid = i64::from(std::process::id());
         let mut seen = HashSet::with_capacity(targets.len());
         let mut open_targets = Vec::with_capacity(targets.len());
 
@@ -115,14 +117,16 @@ impl ProcessTerminator {
             if !seen.insert(target.pid) {
                 continue;
             }
-            let Some(before) = self.reader.process_identity(target.pid) else {
+            let Some(before_start_time) =
+                self.reader.process_start_time(target.pid, euid, self_pid)
+            else {
                 report.errors.push(format!(
                     "PID {} ended or no longer matches the selected GPU process",
                     target.pid
                 ));
                 continue;
             };
-            if before.start_time != target.start_time
+            if before_start_time != target.start_time
                 || !self.reader.holds_nvidia_device(target.pid)
             {
                 report.errors.push(format!(
@@ -141,13 +145,14 @@ impl ProcessTerminator {
             };
 
             // Re-verify identity AFTER opening pidfd so reused PIDs cannot be signaled.
-            let Some(after) = self.reader.process_identity(target.pid) else {
+            let Some(after_start_time) = self.reader.process_start_time(target.pid, euid, self_pid)
+            else {
                 report
                     .errors
                     .push(format!("PID {} changed before termination", target.pid));
                 continue;
             };
-            if after.start_time != before.start_time || !self.reader.holds_nvidia_device(target.pid)
+            if after_start_time != before_start_time || !self.reader.holds_nvidia_device(target.pid)
             {
                 report
                     .errors

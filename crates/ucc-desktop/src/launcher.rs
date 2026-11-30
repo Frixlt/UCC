@@ -2,6 +2,7 @@
 
 //! Locates and launches `ucc-gui` with optional `XDG_ACTIVATION_TOKEN` handoff.
 
+use std::collections::HashSet;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -13,15 +14,18 @@ fn is_executable_file(path: &Path) -> bool {
 }
 
 fn find_binary_named(env_var: &str, name: &str, fallbacks: &[&str]) -> Option<PathBuf> {
-    if let Ok(explicit) = std::env::var(env_var) {
+    if let Some(explicit) = std::env::var_os(env_var) {
         let p = PathBuf::from(explicit);
         if is_executable_file(&p) {
             return Some(p);
         }
     }
 
+    let mut seen_dirs = HashSet::new();
+
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
+            seen_dirs.insert(dir.to_path_buf());
             let sibling = dir.join(name);
             if is_executable_file(&sibling) {
                 return Some(sibling);
@@ -29,9 +33,9 @@ fn find_binary_named(env_var: &str, name: &str, fallbacks: &[&str]) -> Option<Pa
         }
     }
 
-    if let Ok(path_env) = std::env::var("PATH") {
+    if let Some(path_env) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_env) {
-            if !dir.is_absolute() {
+            if !dir.is_absolute() || !seen_dirs.insert(dir.clone()) {
                 continue;
             }
             let candidate = dir.join(name);
@@ -43,6 +47,11 @@ fn find_binary_named(env_var: &str, name: &str, fallbacks: &[&str]) -> Option<Pa
 
     for fallback in fallbacks {
         let p = Path::new(fallback);
+        if let Some(parent) = p.parent() {
+            if seen_dirs.contains(parent) && p.file_name().is_some_and(|f| f == name) {
+                continue;
+            }
+        }
         if is_executable_file(p) {
             return Some(p.to_path_buf());
         }

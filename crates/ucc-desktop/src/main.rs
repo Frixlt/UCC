@@ -2,8 +2,10 @@
 
 //! Desktop system tray (`StatusNotifierItem`) binary for Frixit Control Center.
 
-use serde_json::Value;
-use std::future::Future;
+use serde::Deserialize;
+use std::borrow::Cow;
+use std::future::{poll_fn, Future};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, watch, Semaphore};
@@ -15,6 +17,7 @@ use ucc_desktop::{
     activate_or_launch_gui, spawn_tray_bounded_with_quit, update_fan_auto,
     update_water_cooler_state, TrayAction,
 };
+use zbus::export::futures_core::Stream;
 use zbus::Connection;
 
 const TRAY_DBUS_SERVICE: &str = "com.uniwill.UccDesktopTray";
@@ -23,6 +26,8 @@ const ACTION_CHANNEL_CAPACITY: usize = 32;
 const MAX_CONCURRENT_READ_RPCS: usize = 6;
 const DEFAULT_READ_RPC_TIMEOUT: Duration = Duration::from_secs(12);
 const DEFAULT_WRITE_RPC_TIMEOUT: Duration = Duration::from_secs(45);
+const CONNECTED_REFRESH_PERIOD: Duration = Duration::from_secs(60);
+const DISCONNECTED_REFRESH_PERIOD: Duration = Duration::from_secs(5);
 const MAX_FAN_CURVES_JSON: &str = r#"{"cpu":[{"temp":20,"speed":100},{"temp":100,"speed":100}],"gpu":[{"temp":20,"speed":100},{"temp":100,"speed":100}],"waterCoolerFan":[{"temp":20,"speed":100},{"temp":100,"speed":100}]}"#;
 
 fn rpc_timeout_duration() -> Duration {
@@ -409,26 +414,98 @@ async fn connect_uccd() -> Result<(Connection, UccdProxy<'static>), String> {
     Ok((conn, proxy))
 }
 
+#[derive(Debug, Default, Clone)]
+struct SnapshotCache {
+    default_profiles: Option<Vec<(String, String)>>,
+    wc_supported: Option<bool>,
+}
+
+impl SnapshotCache {
+    fn clear(&mut self) {
+        self.default_profiles = None;
+        self.wc_supported = None;
+    }
+}
+
+enum CachedRpcResult<T> {
+    Skipped,
+    Live(Option<Result<T, RpcError>>),
+}
+
+#[derive(Deserialize)]
+struct ProfileSummaryWire<'a> {
+    #[serde(default, borrow)]
+    id: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    name: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct StateMapWire<'a> {
+    #[serde(default, borrow)]
+    power_ac: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    power_type_c: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    power_bat: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    power_wc: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct SettingsWire<'a> {
+    #[serde(default, rename = "stateMap", borrow)]
+    state_map: Option<StateMapWire<'a>>,
+    #[serde(default, borrow)]
+    power_ac: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    power_type_c: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    power_bat: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    power_wc: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct ActiveProfileIdWire<'a> {
+    #[serde(default, borrow)]
+    id: Option<Cow<'a, str>>,
+}
+
+fn make_refresh_interval(connected: bool) -> tokio::time::Interval {
+    let period = if connected {
+        CONNECTED_REFRESH_PERIOD
+    } else {
+        DISCONNECTED_REFRESH_PERIOD
+    };
+    let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    interval
+}
+
+async fn next_optional_stream<S: Stream + Unpin>(stream: &mut Option<S>) -> Option<S::Item> {
+    if let Some(ref mut inner) = stream {
+        match poll_fn(|cx| Pin::new(&mut *inner).poll_next(cx)).await {
+            Some(item) => Some(item),
+            None => {
+                *stream = None;
+                None
+            }
+        }
+    } else {
+        std::future::pending::<Option<S::Item>>().await
+    }
+}
+
 fn parse_profiles_json(raw: &str, out: &mut Vec<(String, String)>) {
-    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+    let Ok(items) = serde_json::from_str::<Vec<ProfileSummaryWire<'_>>>(raw) else {
         return;
     };
-    let Some(arr) = val.as_array() else {
-        return;
-    };
-    for item in arr {
-        let Some(id) = item
-            .get("id")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-        else {
+    for item in items {
+        let Some(id) = item.id.as_deref().filter(|s| !s.is_empty()) else {
             continue;
         };
-        let name = item
-            .get("name")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(id);
+        let name = item.name.as_deref().filter(|s| !s.is_empty()).unwrap_or(id);
         if !out.iter().any(|(existing_id, _)| existing_id == id) {
             out.push((id.to_string(), name.to_string()));
         }
@@ -436,26 +513,28 @@ fn parse_profiles_json(raw: &str, out: &mut Vec<(String, String)>) {
 }
 
 fn parse_bound_profile_ids(raw: &str) -> Vec<String> {
-    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+    let Ok(settings) = serde_json::from_str::<SettingsWire<'_>>(raw) else {
         return Vec::new();
     };
-    let obj = val
-        .get("stateMap")
-        .and_then(|v| v.as_object())
-        .or_else(|| val.as_object());
-    let Some(obj) = obj else {
-        return Vec::new();
+    let entries = if let Some(ref map) = settings.state_map {
+        [
+            map.power_ac.as_deref(),
+            map.power_type_c.as_deref(),
+            map.power_bat.as_deref(),
+            map.power_wc.as_deref(),
+        ]
+    } else {
+        [
+            settings.power_ac.as_deref(),
+            settings.power_type_c.as_deref(),
+            settings.power_bat.as_deref(),
+            settings.power_wc.as_deref(),
+        ]
     };
     let mut ids = Vec::new();
-    for key in ["power_ac", "power_type_c", "power_bat", "power_wc"] {
-        if let Some(id) = obj
-            .get(key)
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-        {
-            if !ids.iter().any(|existing| existing == id) {
-                ids.push(id.to_string());
-            }
+    for id in entries.into_iter().flatten().filter(|s| !s.is_empty()) {
+        if !ids.iter().any(|existing| existing == id) {
+            ids.push(id.to_string());
         }
     }
     ids
@@ -539,7 +618,13 @@ async fn fetch_snapshot(
     proxy: &UccdProxy<'_>,
     read_sem: &Semaphore,
     shutdown_rx: &watch::Receiver<bool>,
+    cache: &mut SnapshotCache,
 ) -> Result<DaemonSnapshot, SnapshotError> {
+    let need_default_profiles = cache.default_profiles.is_none();
+    let cached_wc_supported = cache.wc_supported;
+    let need_wc_supported = cached_wc_supported.is_none();
+    let skip_wc_status = cached_wc_supported == Some(false);
+
     let (
         default_res,
         custom_res,
@@ -550,14 +635,79 @@ async fn fetch_snapshot(
         wc_enabled_res,
         wc_connected_res,
     ) = tokio::join!(
-        run_read_rpc_raw_or_shutdown(read_sem, shutdown_rx, proxy.get_default_profiles_json()),
+        async {
+            if need_default_profiles {
+                CachedRpcResult::Live(
+                    run_read_rpc_raw_or_shutdown(
+                        read_sem,
+                        shutdown_rx,
+                        proxy.get_default_profiles_json(),
+                    )
+                    .await,
+                )
+            } else {
+                CachedRpcResult::Skipped
+            }
+        },
         run_read_rpc_raw_or_shutdown(read_sem, shutdown_rx, proxy.get_custom_profiles_json()),
         run_read_rpc_raw_or_shutdown(read_sem, shutdown_rx, proxy.get_settings_json()),
         run_read_rpc_raw_or_shutdown(read_sem, shutdown_rx, proxy.get_active_profile_json()),
-        run_read_rpc_raw_or_shutdown(read_sem, shutdown_rx, proxy.get_water_cooler_supported()),
-        run_read_rpc_raw_or_shutdown(read_sem, shutdown_rx, proxy.get_water_cooler_available()),
-        run_read_rpc_raw_or_shutdown(read_sem, shutdown_rx, proxy.is_water_cooler_enabled()),
-        run_read_rpc_raw_or_shutdown(read_sem, shutdown_rx, proxy.get_water_cooler_connected()),
+        async {
+            if need_wc_supported {
+                CachedRpcResult::Live(
+                    run_read_rpc_raw_or_shutdown(
+                        read_sem,
+                        shutdown_rx,
+                        proxy.get_water_cooler_supported(),
+                    )
+                    .await,
+                )
+            } else {
+                CachedRpcResult::Skipped
+            }
+        },
+        async {
+            if need_wc_supported {
+                CachedRpcResult::Live(
+                    run_read_rpc_raw_or_shutdown(
+                        read_sem,
+                        shutdown_rx,
+                        proxy.get_water_cooler_available(),
+                    )
+                    .await,
+                )
+            } else {
+                CachedRpcResult::Skipped
+            }
+        },
+        async {
+            if skip_wc_status {
+                CachedRpcResult::Skipped
+            } else {
+                CachedRpcResult::Live(
+                    run_read_rpc_raw_or_shutdown(
+                        read_sem,
+                        shutdown_rx,
+                        proxy.is_water_cooler_enabled(),
+                    )
+                    .await,
+                )
+            }
+        },
+        async {
+            if skip_wc_status {
+                CachedRpcResult::Skipped
+            } else {
+                CachedRpcResult::Live(
+                    run_read_rpc_raw_or_shutdown(
+                        read_sem,
+                        shutdown_rx,
+                        proxy.get_water_cooler_connected(),
+                    )
+                    .await,
+                )
+            }
+        },
     );
 
     let mut any_ok = false;
@@ -568,6 +718,7 @@ async fn fetch_snapshot(
     let mut custom_ok = false;
     let mut fallback_ok = false;
     let mut list = Vec::new();
+    let mut fetched_defaults: Option<Vec<(String, String)>> = None;
 
     let mut record_err = |err: RpcError| {
         if is_disconnect_error(&err) {
@@ -582,13 +733,24 @@ async fn fetch_snapshot(
     };
 
     match default_res {
-        None => return Err(SnapshotError::Shutdown),
-        Some(Ok(raw)) => {
+        CachedRpcResult::Skipped => {
+            if let Some(ref cached) = cache.default_profiles {
+                default_ok = true;
+                list.extend(cached.iter().cloned());
+            }
+        }
+        CachedRpcResult::Live(None) => return Err(SnapshotError::Shutdown),
+        CachedRpcResult::Live(Some(Ok(raw))) => {
             any_ok = true;
             default_ok = true;
-            parse_profiles_json(&raw, &mut list);
+            let mut parsed = Vec::new();
+            parse_profiles_json(&raw, &mut parsed);
+            list.extend(parsed.iter().cloned());
+            if !parsed.is_empty() {
+                fetched_defaults = Some(parsed);
+            }
         }
-        Some(Err(err)) => record_err(err),
+        CachedRpcResult::Live(Some(Err(err))) => record_err(err),
     }
     match custom_res {
         None => return Err(SnapshotError::Shutdown),
@@ -617,12 +779,9 @@ async fn fetch_snapshot(
         None => return Err(SnapshotError::Shutdown),
         Some(Ok(s)) => {
             any_ok = true;
-            serde_json::from_str::<Value>(&s).ok().and_then(|v| {
-                v.get("id")
-                    .and_then(|id| id.as_str())
-                    .filter(|id| !id.is_empty())
-                    .map(str::to_string)
-            })
+            serde_json::from_str::<ActiveProfileIdWire<'_>>(&s)
+                .ok()
+                .and_then(|v| v.id.filter(|id| !id.is_empty()).map(Cow::into_owned))
         }
         Some(Err(err)) => {
             record_err(err);
@@ -630,55 +789,63 @@ async fn fetch_snapshot(
         }
     };
 
-    let wc_supported_flag = match wc_supported_res {
-        None => return Err(SnapshotError::Shutdown),
-        Some(Ok(supported)) => {
-            any_ok = true;
-            Some(supported)
-        }
-        Some(Err(err)) => {
-            record_err(err);
-            None
-        }
-    };
+    let wc_supported = if let Some(cached) = cached_wc_supported {
+        Some(cached)
+    } else {
+        let wc_supported_flag = match wc_supported_res {
+            CachedRpcResult::Skipped => None,
+            CachedRpcResult::Live(None) => return Err(SnapshotError::Shutdown),
+            CachedRpcResult::Live(Some(Ok(supported))) => {
+                any_ok = true;
+                Some(supported)
+            }
+            CachedRpcResult::Live(Some(Err(err))) => {
+                record_err(err);
+                None
+            }
+        };
 
-    let wc_available_flag = match wc_available_res {
-        None => return Err(SnapshotError::Shutdown),
-        Some(Ok(available)) => {
-            any_ok = true;
-            Some(available)
-        }
-        Some(Err(err)) => {
-            record_err(err);
-            None
-        }
-    };
+        let wc_available_flag = match wc_available_res {
+            CachedRpcResult::Skipped => None,
+            CachedRpcResult::Live(None) => return Err(SnapshotError::Shutdown),
+            CachedRpcResult::Live(Some(Ok(available))) => {
+                any_ok = true;
+                Some(available)
+            }
+            CachedRpcResult::Live(Some(Err(err))) => {
+                record_err(err);
+                None
+            }
+        };
 
-    let wc_supported = match (wc_supported_flag, wc_available_flag) {
-        (Some(true), _) | (_, Some(true)) => Some(true),
-        (Some(false), Some(false)) => Some(false),
-        _ => None,
+        match (wc_supported_flag, wc_available_flag) {
+            (Some(true), _) | (_, Some(true)) => Some(true),
+            (Some(false), Some(false)) => Some(false),
+            _ => None,
+        }
     };
 
     let wc_enabled = match wc_enabled_res {
-        None => return Err(SnapshotError::Shutdown),
-        Some(Ok(enabled)) => {
+        CachedRpcResult::Skipped => Some(false),
+        CachedRpcResult::Live(None) => return Err(SnapshotError::Shutdown),
+        CachedRpcResult::Live(Some(Ok(enabled))) => {
             any_ok = true;
             Some(enabled)
         }
-        Some(Err(err)) => {
+        CachedRpcResult::Live(Some(Err(err))) => {
             record_err(err);
             None
         }
     };
 
     let wc_connected = match wc_connected_res {
-        None => return Err(SnapshotError::Shutdown),
-        Some(Ok(connected)) => {
+        CachedRpcResult::Skipped => Some(false),
+        CachedRpcResult::Live(None) => return Err(SnapshotError::Shutdown),
+        CachedRpcResult::Live(Some(Ok(connected))) => {
             any_ok = true;
             Some(connected)
         }
-        Some(Err(err)) => {
+        CachedRpcResult::Live(Some(Err(err))) => {
             record_err(err);
             None
         }
@@ -705,6 +872,13 @@ async fn fetch_snapshot(
 
     if is_unauthorized_empty_snapshot(list.is_empty(), active_id.as_deref()) {
         return Err(SnapshotError::Unauthorized);
+    }
+
+    if let Some(defaults) = fetched_defaults {
+        cache.default_profiles = Some(defaults);
+    }
+    if cache.wc_supported.is_none() {
+        cache.wc_supported = wc_supported;
     }
 
     let profiles_complete = ((default_ok && custom_ok) || fallback_ok) && settings_ok;
@@ -736,7 +910,7 @@ fn should_reset_fan_auto_on_snapshot(
     reconnected || profiles_changed || active_changed
 }
 
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--version" || a == "-V") {
@@ -796,6 +970,59 @@ async fn main() {
         }
     }
 
+    let mut profile_stream = None;
+    let mut wc_stream = None;
+    let mut owner_stream = None;
+    let mut uccd_owner: Option<String> = None;
+    let mut snapshot_cache = SnapshotCache::default();
+
+    macro_rules! subscribe_uccd_signals {
+        ($proxy:expr, $on_shutdown:expr) => {{
+            let (p_res, wc_res, own_res) = tokio::join!(
+                run_rpc_raw_with_timeout_or_shutdown(
+                    &shutdown_rx,
+                    rpc_timeout_duration(),
+                    $proxy.receive_profile_changed(),
+                ),
+                run_rpc_raw_with_timeout_or_shutdown(
+                    &shutdown_rx,
+                    rpc_timeout_duration(),
+                    $proxy.receive_water_cooler_status_changed(),
+                ),
+                run_rpc_raw_with_timeout_or_shutdown(
+                    &shutdown_rx,
+                    rpc_timeout_duration(),
+                    $proxy.inner().receive_owner_changed(),
+                ),
+            );
+            profile_stream = match p_res {
+                None => $on_shutdown,
+                Some(Ok(s)) => Some(s),
+                Some(Err(err)) => {
+                    warn!("Failed to subscribe to ProfileChanged signal: {err}");
+                    None
+                }
+            };
+            wc_stream = match wc_res {
+                None => $on_shutdown,
+                Some(Ok(s)) => Some(s),
+                Some(Err(err)) => {
+                    warn!("Failed to subscribe to WaterCoolerStatusChanged signal: {err}");
+                    None
+                }
+            };
+            owner_stream = match own_res {
+                None => $on_shutdown,
+                Some(Ok(s)) => Some(s),
+                Some(Err(err)) => {
+                    warn!("Failed to subscribe to uccd owner changes: {err}");
+                    None
+                }
+            };
+            uccd_owner = None;
+        }};
+    }
+
     let mut conn_rx = shutdown_rx.clone();
     let mut conn_pair = tokio::select! {
         biased;
@@ -804,10 +1031,13 @@ async fn main() {
             res.ok().and_then(Result::ok)
         }
     };
+    if let Some((_, ref proxy)) = conn_pair {
+        subscribe_uccd_signals!(proxy, return);
+    }
     let read_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_READ_RPCS));
     let (mut connected, mut state) = match conn_pair.as_ref() {
         Some((_, proxy)) => {
-            match fetch_snapshot(proxy, &read_sem, &shutdown_rx).await {
+            match fetch_snapshot(proxy, &read_sem, &shutdown_rx, &mut snapshot_cache).await {
                 Ok(snap) => (true, snap),
                 Err(SnapshotError::Shutdown) => return,
                 Err(SnapshotError::Unauthorized) => {
@@ -817,6 +1047,11 @@ async fn main() {
                 Err(SnapshotError::Disconnected(err)) => {
                     warn!("Initial uccd snapshot unavailable: {err}");
                     conn_pair = None;
+                    profile_stream = None;
+                    wc_stream = None;
+                    owner_stream = None;
+                    uccd_owner = None;
+                    snapshot_cache.clear();
                     (false, DaemonSnapshot::default())
                 }
                 Err(SnapshotError::Transient(err)) => {
@@ -855,11 +1090,128 @@ async fn main() {
         "ucc-desktop-tray registered StatusNotifierItem (preview={preview}, connected={connected})"
     );
 
-    let period = Duration::from_secs(5);
-    let mut refresh = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-    refresh.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut refresh = make_refresh_interval(connected);
     let mut fan_auto = true;
     let mut write_tasks = WriteTaskTracker::new();
+
+    macro_rules! mark_disconnected {
+        ($reason:expr) => {{
+            if connected {
+                connected = false;
+                fan_auto = true;
+                if handle
+                    .update(|tray| {
+                        tray.set_daemon_connected(false);
+                        tray.set_fan_auto(true);
+                    })
+                    .await
+                    .is_none()
+                {
+                    warn!("Tray handle closed while marking daemon disconnected");
+                }
+                warn!(
+                    "Lost connection to uccd ({}); waiting to reconnect",
+                    $reason
+                );
+            }
+            write_tasks.abort_all().await;
+            conn_pair = None;
+            profile_stream = None;
+            wc_stream = None;
+            owner_stream = None;
+            uccd_owner = None;
+            snapshot_cache.clear();
+            refresh = make_refresh_interval(false);
+        }};
+    }
+
+    macro_rules! refresh_from_proxy {
+        () => {{
+            if let Some((_, ref proxy)) = conn_pair {
+                match fetch_snapshot(proxy, &read_sem, &shutdown_rx, &mut snapshot_cache).await {
+                    Ok(next) => {
+                        let next = merge_snapshot(&state, next);
+                        let reconnected = !connected;
+                        let profiles_changed = (next.profile_names != state.profile_names
+                            || next.profile_ids != state.profile_ids)
+                            && !next.profile_names.is_empty();
+                        let active_changed = !profiles_changed
+                            && next.active_idx.is_some()
+                            && next.active_idx != state.active_idx;
+                        let wc_changed = next.wc_supported != state.wc_supported
+                            || next.wc_enabled != state.wc_enabled
+                            || next.wc_connected != state.wc_connected;
+                        let reset_fan_auto = should_reset_fan_auto_on_snapshot(
+                            reconnected,
+                            profiles_changed,
+                            active_changed,
+                        );
+
+                        if reconnected {
+                            connected = true;
+                            refresh = make_refresh_interval(true);
+                        }
+                        if reset_fan_auto {
+                            fan_auto = true;
+                        }
+
+                        if reconnected || profiles_changed || active_changed || wc_changed {
+                            let next_profiles =
+                                profiles_changed.then(|| next.profile_names.clone());
+                            let next_active_idx = next.active_idx.unwrap_or(0);
+                            let next_wc_supported = next.wc_supported.unwrap_or(false);
+                            let next_wc_enabled = next.wc_enabled.unwrap_or(false);
+                            let next_wc_connected = next.wc_connected.unwrap_or(false);
+                            if handle
+                                .update(move |tray| {
+                                    if reconnected {
+                                        tray.set_daemon_connected(true);
+                                    }
+                                    if let Some(profiles) = next_profiles {
+                                        tray.set_profiles(profiles, next_active_idx);
+                                    } else if active_changed {
+                                        tray.set_active_profile(next_active_idx);
+                                    }
+                                    if reset_fan_auto {
+                                        tray.set_fan_auto(true);
+                                    }
+                                    if wc_changed {
+                                        tray.set_water_cooler_supported(next_wc_supported);
+                                        tray.set_water_cooler_enabled(next_wc_enabled);
+                                        tray.set_water_cooler_connected(next_wc_connected);
+                                    }
+                                })
+                                .await
+                                .is_none()
+                            {
+                                warn!("Tray handle closed during atomic snapshot update");
+                            }
+                        }
+                        state = next;
+                    }
+                    Err(SnapshotError::Shutdown) => {
+                        break;
+                    }
+                    Err(SnapshotError::Unauthorized) => {
+                        warn!("uccd snapshot incomplete or unauthorized; preserving state");
+                    }
+                    Err(SnapshotError::Transient(err)) => {
+                        warn!(
+                            "Transient uccd snapshot error; keeping connection and in-flight writes: {err}"
+                        );
+                    }
+                    Err(SnapshotError::Disconnected(err)) => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                        mark_disconnected!(err);
+                    }
+                }
+            } else if connected {
+                mark_disconnected!("connection closed");
+            }
+        }};
+    }
 
     loop {
         if *shutdown_rx.borrow() {
@@ -975,6 +1327,39 @@ async fn main() {
                     }
                 }
             }
+            owner_evt = next_optional_stream(&mut owner_stream) => {
+                match owner_evt {
+                    None => {
+                        mark_disconnected!("uccd owner-change stream terminated");
+                    }
+                    Some(None) => {
+                        mark_disconnected!("uccd D-Bus owner disappeared");
+                    }
+                    Some(Some(new_owner)) => {
+                        let new_name = new_owner.as_str();
+                        if uccd_owner.is_none() {
+                            uccd_owner = Some(new_name.to_string());
+                        } else if uccd_owner.as_deref() != Some(new_name) {
+                            info!("uccd D-Bus owner changed to {new_name}; resetting connection");
+                            mark_disconnected!("uccd D-Bus owner changed");
+                        }
+                    }
+                }
+            }
+            sig_opt = next_optional_stream(&mut profile_stream) => {
+                if sig_opt.is_some() {
+                    refresh_from_proxy!();
+                } else {
+                    warn!("uccd ProfileChanged signal stream ended");
+                }
+            }
+            sig_opt = next_optional_stream(&mut wc_stream) => {
+                if sig_opt.is_some() {
+                    refresh_from_proxy!();
+                } else {
+                    warn!("uccd WaterCoolerStatusChanged signal stream ended");
+                }
+            }
             _ = refresh.tick() => {
                 if conn_pair.is_none() {
                     let mut inner_stop_rx = shutdown_rx.clone();
@@ -985,115 +1370,12 @@ async fn main() {
                             res.ok().and_then(Result::ok)
                         }
                     };
-                }
-                if let Some((_, ref proxy)) = conn_pair {
-                    match fetch_snapshot(proxy, &read_sem, &shutdown_rx).await {
-                        Ok(next) => {
-                            let next = merge_snapshot(&state, next);
-                            let reconnected = !connected;
-                            let profiles_changed = (next.profile_names != state.profile_names
-                                || next.profile_ids != state.profile_ids)
-                                && !next.profile_names.is_empty();
-                            let active_changed = !profiles_changed
-                                && next.active_idx.is_some()
-                                && next.active_idx != state.active_idx;
-                            let wc_changed = next.wc_supported != state.wc_supported
-                                || next.wc_enabled != state.wc_enabled
-                                || next.wc_connected != state.wc_connected;
-                            let reset_fan_auto = should_reset_fan_auto_on_snapshot(
-                                reconnected,
-                                profiles_changed,
-                                active_changed,
-                            );
-
-                            if reconnected {
-                                connected = true;
-                            }
-                            if reset_fan_auto {
-                                fan_auto = true;
-                            }
-
-                            if reconnected || profiles_changed || active_changed || wc_changed {
-                                let next_profiles =
-                                    profiles_changed.then(|| next.profile_names.clone());
-                                let next_active_idx = next.active_idx.unwrap_or(0);
-                                let next_wc_supported = next.wc_supported.unwrap_or(false);
-                                let next_wc_enabled = next.wc_enabled.unwrap_or(false);
-                                let next_wc_connected = next.wc_connected.unwrap_or(false);
-                                if handle
-                                    .update(move |tray| {
-                                        if reconnected {
-                                            tray.set_daemon_connected(true);
-                                        }
-                                        if let Some(profiles) = next_profiles {
-                                            tray.set_profiles(profiles, next_active_idx);
-                                        } else if active_changed {
-                                            tray.set_active_profile(next_active_idx);
-                                        }
-                                        if reset_fan_auto {
-                                            tray.set_fan_auto(true);
-                                        }
-                                        if wc_changed {
-                                            tray.set_water_cooler_supported(next_wc_supported);
-                                            tray.set_water_cooler_enabled(next_wc_enabled);
-                                            tray.set_water_cooler_connected(next_wc_connected);
-                                        }
-                                    })
-                                    .await
-                                    .is_none()
-                                {
-                                    warn!("Tray handle closed during atomic snapshot update");
-                                }
-                            }
-                            state = next;
-                        }
-                        Err(SnapshotError::Shutdown) => {
-                            break;
-                        }
-                        Err(SnapshotError::Unauthorized) => {
-                            warn!("uccd snapshot incomplete or unauthorized; preserving state");
-                        }
-                        Err(SnapshotError::Transient(err)) => {
-                            warn!("Transient uccd snapshot error; keeping connection and in-flight writes: {err}");
-                        }
-                        Err(SnapshotError::Disconnected(err)) => {
-                            if *shutdown_rx.borrow() {
-                                break;
-                            }
-                            if connected {
-                                connected = false;
-                                fan_auto = true;
-                                if handle
-                                    .update(|tray| {
-                                        tray.set_daemon_connected(false);
-                                        tray.set_fan_auto(true);
-                                    })
-                                    .await
-                                    .is_none()
-                                {
-                                    warn!("Tray handle closed while marking daemon disconnected");
-                                }
-                                warn!("Lost connection to uccd ({err}); waiting to reconnect");
-                            }
-                            write_tasks.abort_all().await;
-                            conn_pair = None;
-                        }
-                    }
-                } else if connected {
-                    connected = false;
-                    fan_auto = true;
-                    write_tasks.abort_all().await;
-                    if handle
-                        .update(|tray| {
-                            tray.set_daemon_connected(false);
-                            tray.set_fan_auto(true);
-                        })
-                        .await
-                        .is_none()
-                    {
-                        warn!("Tray handle closed while marking daemon disconnected");
+                    if let Some((_, ref proxy)) = conn_pair {
+                        snapshot_cache.clear();
+                        subscribe_uccd_signals!(proxy, break);
                     }
                 }
+                refresh_from_proxy!();
             }
             action = rx.recv() => {
                 let Some(action) = action else {
