@@ -25,8 +25,8 @@ use kernel::prelude::*;
 pub use ring_buffer::WmiEvent;
 use ring_buffer::WmiRingBuffer;
 use validation::{
-    ec_write_clear_mask, ec_write_mask, validate_ec_read, validate_ec_write, validate_gpu_power,
-    validate_mux_set, validate_pwup, validate_smrw,
+    ec_write_clear_mask, ec_write_mask, validate_ec_read, validate_ec_write,
+    validate_ec_write_value, validate_gpu_power, validate_mux_set, validate_pwup, validate_smrw,
 };
 
 // ---------------------------------------------------------------------------
@@ -394,6 +394,9 @@ pub unsafe extern "C" fn uwcc_rs_ioctl_ec_write(
     // SAFETY: `reg` is a valid kernel stack pointer copied from userspace by acpi_shim.c.
     let req = unsafe { &*reg };
     if let Err(err) = validate_ec_write(req.addr, req._pad, writable, sys_admin) {
+        return err.to_errno();
+    }
+    if let Err(err) = validate_ec_write_value(req.addr, req.val) {
         return err.to_errno();
     }
 

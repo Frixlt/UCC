@@ -188,7 +188,7 @@ static int uwcc_ec_read_locked(u16 addr, u8 *out_val)
 
 static bool uwcc_ec_reg_affects_fan_cache(u16 addr)
 {
-	return addr == 0x0751U || addr == 0x0752U ||
+	return addr == 0x0727U || addr == 0x0751U || addr == 0x0752U ||
 	       addr == 0x0786U || addr == 0x0787U ||
 	       addr == 0x07C5U || addr == 0x07C6U ||
 	       (addr >= 0x0F00U && addr <= 0x0F5FU) ||
@@ -691,9 +691,13 @@ int uwcc_acpi_mux_set(u32 boot_mode)
 	params.pointer = &arg;
 
 	status = acpi_evaluate_integer(uwcc_mux_handle, "MXDM", &params, &result);
-	if (ACPI_FAILURE(status) || result == 0ULL) {
+	if (ACPI_FAILURE(status)) {
 		mutex_unlock(&uwcc_ec_lock);
 		return -EIO;
+	}
+	if (result == 0ULL) {
+		mutex_unlock(&uwcc_ec_lock);
+		return -EOPNOTSUPP;
 	}
 
 	mutex_unlock(&uwcc_ec_lock);
@@ -859,13 +863,14 @@ static long uwcc_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 			return -EPERM;
 		if (copy_from_user(&reg, argp, sizeof(reg)))
 			return -EFAULT;
-		if (ctx && uwcc_ec_reg_affects_fan_cache(reg.addr) &&
+		ret = uwcc_rs_ioctl_ec_write(&reg, writable, sys_admin);
+		if (ret == 0 && ctx && uwcc_ec_reg_affects_fan_cache(reg.addr) &&
 		    atomic_read_acquire(&ctx->fan_touched) == 0) {
 			atomic_inc(&uwcc_fan_writers);
 			if (atomic_cmpxchg(&ctx->fan_touched, 0, 1) != 0)
 				atomic_dec(&uwcc_fan_writers);
 		}
-		return uwcc_rs_ioctl_ec_write(&reg, writable, sys_admin);
+		return ret;
 	}
 
 	case UWCC_IOC_SMRW: {
