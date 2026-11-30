@@ -1506,9 +1506,10 @@ impl PlatformBackend for UwccBackend {
         let res = self
             .ramfan
             .restore_firmware_auto_clearing(uwcc_ec_reg::FAN_MODE_USER_BIT);
+        self.explicit_fan_boost
+            .store(self.ramfan.is_fan_boost_enabled(), Ordering::Release);
         if res.is_ok() {
             *targets_guard = [None, None];
-            self.explicit_fan_boost.store(false, Ordering::Release);
         }
         res
     }

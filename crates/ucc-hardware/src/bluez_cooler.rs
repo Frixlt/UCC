@@ -150,20 +150,23 @@ impl DiscoveryGuard {
         }
     }
 
-    fn record_adapters(&mut self, paths: Vec<String>) {
-        if paths.is_empty() {
+    fn record_adapter(&mut self, path: String) {
+        if self.adapters.contains(&path) {
             return;
         }
         let mut counts = self
             .active_discoveries
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let count = counts.entry(path.clone()).or_insert(0);
+        *count = count.saturating_add(1);
+        self.adapters.push(path);
+    }
+
+    #[cfg(test)]
+    fn record_adapters(&mut self, paths: Vec<String>) {
         for path in paths {
-            if !self.adapters.contains(&path) {
-                let count = counts.entry(path.clone()).or_insert(0);
-                *count = count.saturating_add(1);
-                self.adapters.push(path);
-            }
+            self.record_adapter(path);
         }
     }
 
@@ -211,6 +214,107 @@ impl Drop for DiscoveryGuard {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
                     to_stop
+                        .into_iter()
+                        .filter(|path| counts.get(path).copied().unwrap_or(0) == 0)
+                        .collect()
+                };
+                if !still_inactive.is_empty() {
+                    client.stop_discovery_on_adapters(&still_inactive).await;
+                }
+            });
+        }
+    }
+}
+
+/// Cancellation-safe cleanup guard for `connect_cooler_with_timeout`.
+///
+/// Ensures that if the connect future is dropped after `Device1.Connect` (and optionally
+/// `GattCharacteristic1.StartNotify`) succeeds, a bounded cleanup task stops notifications
+/// and disconnects the single-connection LCT cooler.
+#[cfg(feature = "bluez")]
+struct ConnectCleanupGuard {
+    dev_proxy: Option<Proxy<'static>>,
+    rx_proxy: Option<Proxy<'static>>,
+    armed: bool,
+}
+
+#[cfg(feature = "bluez")]
+impl ConnectCleanupGuard {
+    fn new(dev_proxy: Proxy<'static>) -> Self {
+        Self {
+            dev_proxy: Some(dev_proxy),
+            rx_proxy: None,
+            armed: true,
+        }
+    }
+
+    fn set_rx_proxy(&mut self, rx_proxy: Proxy<'static>) {
+        self.rx_proxy = Some(rx_proxy);
+    }
+
+    fn clear_rx_proxy(&mut self) {
+        self.rx_proxy = None;
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+        self.rx_proxy = None;
+        self.dev_proxy = None;
+    }
+}
+
+#[cfg(feature = "bluez")]
+impl Drop for ConnectCleanupGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let Some(dev_proxy) = self.dev_proxy.take() else {
+            return;
+        };
+        let rx_proxy = self.rx_proxy.take();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                if let Some(rx) = rx_proxy {
+                    let _ = tokio::time::timeout(
+                        STOP_NOTIFY_TIMEOUT,
+                        rx.call_method("StopNotify", &()),
+                    )
+                    .await;
+                }
+                let _ = tokio::time::timeout(
+                    STOP_NOTIFY_TIMEOUT,
+                    dev_proxy.call_method("Disconnect", &()),
+                )
+                .await;
+            });
+        }
+    }
+}
+
+/// Cancellation-safe guard for stopping BlueZ discovery across multiple adapters.
+#[cfg(feature = "bluez")]
+struct PendingStopGuard {
+    client: BluezCoolerClient,
+    remaining: Vec<String>,
+}
+
+#[cfg(feature = "bluez")]
+impl Drop for PendingStopGuard {
+    fn drop(&mut self) {
+        if self.remaining.is_empty() {
+            return;
+        }
+        let remaining = std::mem::take(&mut self.remaining);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let client = self.client.clone();
+            handle.spawn(async move {
+                let still_inactive: Vec<String> = {
+                    let counts = client
+                        .active_discoveries
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    remaining
                         .into_iter()
                         .filter(|path| counts.get(path).copied().unwrap_or(0) == 0)
                         .collect()
@@ -474,6 +578,7 @@ impl BluezCoolerClient {
             }
             Ok(Err(_)) => return Err(CoolerError::NotConnected),
         }
+        let mut cleanup_guard = ConnectCleanupGuard::new(dev_proxy.clone());
 
         let deadline = tokio::time::Instant::now() + gatt_timeout;
         let (mut tx_opt, mut rx_opt) = (cooler.tx_char_path.clone(), cooler.rx_char_path.clone());
@@ -536,6 +641,7 @@ impl BluezCoolerClient {
                 dev_proxy.call_method("Disconnect", &()),
             )
             .await;
+            cleanup_guard.disarm();
             return Err(CoolerError::NotConnected);
         };
 
@@ -552,6 +658,7 @@ impl BluezCoolerClient {
                     dev_proxy.call_method("Disconnect", &()),
                 )
                 .await;
+                cleanup_guard.disarm();
                 return Err(CoolerError::NotConnected);
             };
             let remaining_notify = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -570,8 +677,10 @@ impl BluezCoolerClient {
                     dev_proxy.call_method("Disconnect", &()),
                 )
                 .await;
+                cleanup_guard.disarm();
                 return Err(CoolerError::NotConnected);
             }
+            cleanup_guard.set_rx_proxy(rx_proxy.clone());
             rx_proxy_opt = Some(rx_proxy);
         }
 
@@ -594,16 +703,19 @@ impl BluezCoolerClient {
                         rx_proxy.call_method("StopNotify", &()),
                     )
                     .await;
+                    cleanup_guard.clear_rx_proxy();
                 }
                 let _ = tokio::time::timeout(
                     STOP_NOTIFY_TIMEOUT,
                     dev_proxy.call_method("Disconnect", &()),
                 )
                 .await;
+                cleanup_guard.disarm();
                 return Err(CoolerError::NotConnected);
             }
         };
 
+        cleanup_guard.disarm();
         Ok(BluezGattSession {
             dev_proxy,
             tx_proxy,
@@ -612,7 +724,11 @@ impl BluezCoolerClient {
         })
     }
 
-    async fn start_discovery_on_adapters(&self, adapter_paths: &[String]) -> Vec<String> {
+    async fn start_discovery_on_adapters(
+        &self,
+        adapter_paths: &[String],
+        mut guard: Option<&mut DiscoveryGuard>,
+    ) -> Vec<String> {
         let mut started = Vec::new();
         for path in adapter_paths {
             match tokio::time::timeout(
@@ -627,8 +743,16 @@ impl BluezCoolerClient {
             )
             .await
             {
-                Ok(Ok(_)) => started.push(path.clone()),
+                Ok(Ok(_)) => {
+                    if let Some(g) = guard.as_deref_mut() {
+                        g.record_adapter(path.clone());
+                    }
+                    started.push(path.clone());
+                }
                 Ok(Err(err)) if err.to_string().contains("InProgress") => {
+                    if let Some(g) = guard.as_deref_mut() {
+                        g.record_adapter(path.clone());
+                    }
                     started.push(path.clone());
                 }
                 _ => {}
@@ -637,10 +761,15 @@ impl BluezCoolerClient {
         started
     }
 
-    async fn start_discovery_adapters(&self) -> Result<Vec<String>, CoolerError> {
+    async fn start_discovery_adapters(
+        &self,
+        guard: Option<&mut DiscoveryGuard>,
+    ) -> Result<Vec<String>, CoolerError> {
         let objects = self.get_managed_objects().await?;
         let adapter_paths = Self::extract_adapter_paths(&objects);
-        let started = self.start_discovery_on_adapters(&adapter_paths).await;
+        let started = self
+            .start_discovery_on_adapters(&adapter_paths, guard)
+            .await;
         if started.is_empty() {
             Err(CoolerError::NotConnected)
         } else {
@@ -650,7 +779,7 @@ impl BluezCoolerClient {
 
     /// Starts BlueZ LE/adapter discovery on any available `org.bluez.Adapter1` objects (`ISSUE-36`).
     pub async fn start_discovery(&self) -> Result<(), CoolerError> {
-        self.start_discovery_adapters().await.map(|_| ())
+        self.start_discovery_adapters(None).await.map(|_| ())
     }
 
     async fn stop_discovery_on_adapters(&self, adapter_paths: &[String]) {
@@ -678,12 +807,17 @@ impl BluezCoolerClient {
         self.stop_discovery_on_adapters(&adapter_paths).await;
     }
 
-    async fn purge_device_cache(&self, device_path: &str, adapter_paths: &[String]) -> Vec<String> {
+    async fn purge_device_cache(
+        &self,
+        device_path: &str,
+        adapter_paths: &[String],
+        guard: Option<&mut DiscoveryGuard>,
+    ) {
         let Some((adapter_path, _)) = device_path.rsplit_once('/') else {
-            return Vec::new();
+            return;
         };
         if adapter_path.is_empty() {
-            return Vec::new();
+            return;
         }
         if let Ok(dev_obj) = OwnedObjectPath::try_from(device_path) {
             let _ = tokio::time::timeout(
@@ -699,9 +833,9 @@ impl BluezCoolerClient {
             .await;
         }
         if adapter_paths.is_empty() {
-            self.start_discovery_adapters().await.unwrap_or_default()
+            let _ = self.start_discovery_adapters(guard).await;
         } else {
-            self.start_discovery_on_adapters(adapter_paths).await
+            let _ = self.start_discovery_on_adapters(adapter_paths, guard).await;
         }
     }
 
@@ -739,10 +873,12 @@ impl BluezCoolerClient {
                             if consecutive_failures >= GATT_CACHE_PURGE_FAILURE_THRESHOLD
                                 && attempt + 1 < attempts
                             {
-                                let started = self
-                                    .purge_device_cache(&chosen.device_path, &adapters)
-                                    .await;
-                                discovery_guard.record_adapters(started);
+                                self.purge_device_cache(
+                                    &chosen.device_path,
+                                    &adapters,
+                                    Some(&mut discovery_guard),
+                                )
+                                .await;
                                 consecutive_failures = 0;
                             }
                         }
@@ -750,12 +886,15 @@ impl BluezCoolerClient {
                 }
             }
             if !matched && !discovery_guard.is_active() && attempt + 1 < attempts {
-                let started = if adapters.is_empty() {
-                    self.start_discovery_adapters().await.unwrap_or_default()
+                if adapters.is_empty() {
+                    let _ = self
+                        .start_discovery_adapters(Some(&mut discovery_guard))
+                        .await;
                 } else {
-                    self.start_discovery_on_adapters(&adapters).await
-                };
-                discovery_guard.record_adapters(started);
+                    let _ = self
+                        .start_discovery_on_adapters(&adapters, Some(&mut discovery_guard))
+                        .await;
+                }
             }
             if attempt + 1 < attempts {
                 let shift = (attempt as u32).min(5);
@@ -766,9 +905,13 @@ impl BluezCoolerClient {
             }
         }
 
-        let adapters_to_stop = discovery_guard.take_adapters_to_stop();
-        if !adapters_to_stop.is_empty() {
-            self.stop_discovery_on_adapters(&adapters_to_stop).await;
+        let mut pending_stops = PendingStopGuard {
+            client: self.clone(),
+            remaining: discovery_guard.take_adapters_to_stop(),
+        };
+        while let Some(path) = pending_stops.remaining.last().cloned() {
+            self.stop_discovery_on_adapters(&[path]).await;
+            pending_stops.remaining.pop();
         }
         result
     }

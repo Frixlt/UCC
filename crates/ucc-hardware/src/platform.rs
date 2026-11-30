@@ -1438,9 +1438,12 @@ impl PlatformBackend for MockPlatformBackend {
 
     fn set_pwup(&self, enable: bool, level: u32) -> Result<(), PlatformError> {
         self.ensure_write_ready()?;
-        if level > crate::uwcc::uapi::UWCC_PWUP_MAX_LEVEL || (!enable && level != 0) {
+        if level > crate::uwcc::uapi::UWCC_PWUP_MAX_LEVEL
+            || (!enable && level != 0)
+            || (enable && level == 0)
+        {
             return Err(PlatformError::InvalidArgument(
-                "PWUP level must be 0..=7 (and 0 when disabled)",
+                "PWUP level must be 1..=7 when enabled (and 0 when disabled)",
             ));
         }
         self.journal

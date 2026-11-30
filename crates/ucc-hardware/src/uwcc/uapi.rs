@@ -416,9 +416,9 @@ impl UwccTransport for UwccDevice {
     }
 
     fn pwup(&self, enable: bool, level: u32) -> Result<(), PlatformError> {
-        if level > UWCC_PWUP_MAX_LEVEL || (!enable && level != 0) {
+        if level > UWCC_PWUP_MAX_LEVEL || (!enable && level != 0) || (enable && level == 0) {
             return Err(PlatformError::InvalidArgument(
-                "PWUP level must be 0..=7 (and 0 when disabled)",
+                "PWUP level must be 1..=7 when enabled (and 0 when disabled)",
             ));
         }
         let mut payload = UwccPwup {
@@ -774,9 +774,9 @@ impl UwccTransport for MockUwccTransport {
         if !self.is_available() || self.fail_writes.load(Ordering::SeqCst) {
             return Err(PlatformError::Unavailable);
         }
-        if level > UWCC_PWUP_MAX_LEVEL || (!enable && level != 0) {
+        if level > UWCC_PWUP_MAX_LEVEL || (!enable && level != 0) || (enable && level == 0) {
             return Err(PlatformError::InvalidArgument(
-                "PWUP level must be 0..=7 (and 0 when disabled)",
+                "PWUP level must be 1..=7 when enabled (and 0 when disabled)",
             ));
         }
         self.journal
@@ -852,7 +852,11 @@ mod tests {
     #[test]
     fn mock_uwcc_transport_pwup_validates_0_to_7() {
         let transport = MockUwccTransport::new();
-        for level in 0..=UWCC_PWUP_MAX_LEVEL {
+        assert!(matches!(
+            transport.pwup(true, 0),
+            Err(PlatformError::InvalidArgument(_))
+        ));
+        for level in 1..=UWCC_PWUP_MAX_LEVEL {
             transport
                 .pwup(true, level)
                 .unwrap_or_else(|e| panic!("level {level} should succeed: {e}"));
