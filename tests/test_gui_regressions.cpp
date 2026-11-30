@@ -711,8 +711,13 @@ private slots:
     // Even when built without -DUCC_READ_ONLY_PREVIEW, verify both the runtime
     // call and that PreviewMode.hpp explicitly allowlists WebcamSWAvailable.
     QVERIFY(ucc::mayDispatchUccdMethod(QStringLiteral("WebcamSWAvailable")));
+#ifdef UCC_REPO_SOURCE_DIR
+    QFile previewHeader(QString::fromUtf8(UCC_REPO_SOURCE_DIR) +
+                        QStringLiteral("/libucc-dbus/PreviewMode.hpp"));
+#else
     QFile previewHeader(QString::fromUtf8(__FILE__).section('/', 0, -3) +
                         QStringLiteral("/libucc-dbus/PreviewMode.hpp"));
+#endif
     if (previewHeader.open(QIODevice::ReadOnly)) {
       const QString content = QString::fromUtf8(previewHeader.readAll());
       QVERIFY2(content.contains(QStringLiteral("WebcamSWAvailable")),

@@ -500,6 +500,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn activate_gui_dbus_on_does_not_fallback_on_non_unknown_method_error() {
+        let _lock = ENV_LOCK.lock().await;
         let daemon = PrivateDbusDaemon::spawn();
         let calls = Arc::new(StdMutex::new(Vec::new()));
 
