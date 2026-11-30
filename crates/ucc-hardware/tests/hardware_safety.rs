@@ -243,17 +243,28 @@ fn t_hw_12_tuxedo_io_read_perf_profile_uses_injected_sysfs() {
     hw.set_i32_read(requests::R_HWCHECK_UW, 1);
     hw.set_i32_read(requests::R_UW_PROFS_AVAILABLE, 3);
 
-    let sysfs = MockSysfs::new();
+    let sysfs = Arc::new(MockSysfs::new());
     sysfs.set_file(
         "/sys/bus/platform/devices/tuxedo_platform_profile/platform_profile",
         "performance\n",
     );
 
-    let backend = TuxedoIoBackend::new(hw, None, Some(&sysfs));
+    let backend = TuxedoIoBackend::with_sysfs(hw, None, Arc::clone(&sysfs) as _);
     let perf = backend.read_perf_profile();
     assert!(
         matches!(perf, Ok(3)),
         "TuxedoIoBackend must read perf_profile via injected Sysfs, not host fs (got {perf:?})"
+    );
+
+    // Post-construction MockSysfs updates must be read directly without touching host /sys.
+    sysfs.set_file(
+        "/sys/bus/platform/devices/tuxedo_platform_profile/platform_profile",
+        "balanced\n",
+    );
+    let balanced = backend.read_perf_profile();
+    assert!(
+        matches!(balanced, Ok(2)),
+        "TuxedoIoBackend must observe post-construction MockSysfs updates (got {balanced:?})"
     );
 }
 
@@ -304,20 +315,71 @@ impl MockNonLctObjectManager {
 }
 
 #[cfg(feature = "bluez")]
+struct PrivateDbusSession {
+    child: std::process::Child,
+    address: String,
+}
+
+#[cfg(feature = "bluez")]
+impl PrivateDbusSession {
+    fn start() -> Self {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+
+        let mut child = Command::new("dbus-daemon")
+            .args(["--session", "--print-address=1", "--nofork"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("failed to spawn private dbus-daemon --session");
+
+        let stdout = child
+            .stdout
+            .take()
+            .expect("dbus-daemon stdout pipe missing");
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        reader
+            .read_line(&mut line)
+            .expect("failed to read address from private dbus-daemon");
+        let address = line.trim().to_string();
+        assert!(
+            !address.is_empty(),
+            "dbus-daemon --session --print-address returned empty address"
+        );
+        Self { child, address }
+    }
+
+    fn address(&self) -> &str {
+        &self.address
+    }
+}
+
+#[cfg(feature = "bluez")]
+impl Drop for PrivateDbusSession {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(feature = "bluez")]
 #[tokio::test]
 async fn t_hw_13_bluez_cooler_does_not_match_generic_nus_device_without_lct_name() {
     assert_eq!(detect_lct_model("Flipper-Zero"), None);
     assert_eq!(detect_lct_model("PineTime-NUS"), None);
 
+    let _dbus = PrivateDbusSession::start();
     let bus_name = "org.test.bluez.generic_nus_filter";
-    let server_conn = connection::Builder::session()
+    let server_conn = connection::Builder::address(_dbus.address())
         .unwrap()
         .name(bus_name)
         .unwrap()
         .build()
         .await
         .unwrap();
-    let client_conn = connection::Builder::session()
+    let client_conn = connection::Builder::address(_dbus.address())
         .unwrap()
         .build()
         .await

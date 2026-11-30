@@ -7,11 +7,23 @@ static NVML_AUDIT_MUTEX: Mutex<()> = Mutex::new(());
 
 fn compile_mock_nvml(dir: &Path) -> PathBuf {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let src = manifest_dir.join("../../stand-fixtures/nvml.c");
+    let src = manifest_dir
+        .join("../../stand-fixtures/nvml.c")
+        .canonicalize()
+        .expect("stand-fixtures/nvml.c must exist");
+    let wrapper = dir.join("nvml_with_flags_wrapper.c");
+    fs::write(
+        &wrapper,
+        format!(
+            "#include \"{}\"\nunsigned int nvmlInitWithFlags(unsigned int flags) {{ (void)flags; return nvmlInit_v2(); }}\n",
+            src.display()
+        ),
+    )
+    .expect("write wrapper");
     let so_path = dir.join("libnvidia-ml.so.1");
     let status = Command::new("cc")
         .args(["-shared", "-fPIC"])
-        .arg(&src)
+        .arg(&wrapper)
         .arg("-o")
         .arg(&so_path)
         .status()

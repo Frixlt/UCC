@@ -571,6 +571,7 @@ mod win_hid_ffi {
             report_buffer: *const c_void,
             report_buffer_length: u32,
         ) -> Boolean;
+        #[allow(dead_code)]
         fn HidD_SetOutputReport(
             hid_device_object: Handle,
             report_buffer: *const c_void,
@@ -620,6 +621,13 @@ mod win_hid_ffi {
             flags_and_attributes: u32,
             template_file: Handle,
         ) -> Handle;
+        fn WriteFile(
+            file: Handle,
+            buffer: *const c_void,
+            number_of_bytes_to_write: u32,
+            number_of_bytes_written: *mut u32,
+            overlapped: *mut c_void,
+        ) -> Bool;
         fn CloseHandle(object: Handle) -> Bool;
     }
 
@@ -921,11 +929,23 @@ mod win_hid_ffi {
                 LightingError::InvalidConfig("HID output report length exceeds u32::MAX".into())
             })?;
             self.with_open_handle(path, |handle| {
+                let mut written: u32 = 0;
                 let ok = unsafe {
-                    HidD_SetOutputReport(handle.as_raw(), report.as_ptr() as *const c_void, len)
+                    WriteFile(
+                        handle.as_raw(),
+                        report.as_ptr().cast::<c_void>(),
+                        len,
+                        &mut written,
+                        ptr::null_mut(),
+                    )
                 };
                 if ok == 0 {
                     return Err(LightingError::Io(std::io::Error::last_os_error()));
+                }
+                if written != len {
+                    return Err(LightingError::WriteFailed(format!(
+                        "HID WriteFile short write: wrote {written} of {len} bytes"
+                    )));
                 }
                 Ok(())
             })

@@ -15,6 +15,8 @@ use std::collections::HashMap;
 #[cfg(feature = "bluez")]
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "bluez")]
+use std::sync::{Arc, Mutex};
+#[cfg(feature = "bluez")]
 use std::time::{Duration, Instant};
 #[cfg(feature = "bluez")]
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
@@ -125,6 +127,100 @@ type ManagedObjectsMap = HashMap<OwnedObjectPath, HashMap<String, HashMap<String
 pub struct BluezCoolerClient {
     conn: Connection,
     bus_name: String,
+    active_discoveries: Arc<Mutex<HashMap<String, usize>>>,
+}
+
+#[cfg(feature = "bluez")]
+struct DiscoveryGuard {
+    client: BluezCoolerClient,
+    active_discoveries: Arc<Mutex<HashMap<String, usize>>>,
+    adapters: Vec<String>,
+}
+
+#[cfg(feature = "bluez")]
+impl DiscoveryGuard {
+    fn new(
+        client: BluezCoolerClient,
+        active_discoveries: Arc<Mutex<HashMap<String, usize>>>,
+    ) -> Self {
+        Self {
+            client,
+            active_discoveries,
+            adapters: Vec::new(),
+        }
+    }
+
+    fn record_adapters(&mut self, paths: Vec<String>) {
+        if paths.is_empty() {
+            return;
+        }
+        let mut counts = self
+            .active_discoveries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for path in paths {
+            if !self.adapters.contains(&path) {
+                let count = counts.entry(path.clone()).or_insert(0);
+                *count = count.saturating_add(1);
+                self.adapters.push(path);
+            }
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        !self.adapters.is_empty()
+    }
+
+    fn take_adapters_to_stop(&mut self) -> Vec<String> {
+        if self.adapters.is_empty() {
+            return Vec::new();
+        }
+        let adapters = std::mem::take(&mut self.adapters);
+        let mut counts = self
+            .active_discoveries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut to_stop = Vec::new();
+        for path in adapters {
+            if let Some(count) = counts.get_mut(&path) {
+                if *count <= 1 {
+                    counts.remove(&path);
+                    to_stop.push(path);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
+        to_stop
+    }
+}
+
+#[cfg(feature = "bluez")]
+impl Drop for DiscoveryGuard {
+    fn drop(&mut self) {
+        let to_stop = self.take_adapters_to_stop();
+        if to_stop.is_empty() {
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let client = self.client.clone();
+            handle.spawn(async move {
+                let still_inactive: Vec<String> = {
+                    let counts = client
+                        .active_discoveries
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    to_stop
+                        .into_iter()
+                        .filter(|path| counts.get(path).copied().unwrap_or(0) == 0)
+                        .collect()
+                };
+                if !still_inactive.is_empty() {
+                    client.stop_discovery_on_adapters(&still_inactive).await;
+                }
+            });
+        }
+    }
 }
 
 #[cfg(feature = "bluez")]
@@ -139,6 +235,7 @@ impl BluezCoolerClient {
         Self {
             conn,
             bus_name: bus_name.into(),
+            active_discoveries: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -619,46 +716,10 @@ impl BluezCoolerClient {
         max_attempts: usize,
         backoff: Duration,
     ) -> Result<(DiscoveredCooler, BluezGattSession), CoolerError> {
-        struct DiscoveryGuard {
-            client: BluezCoolerClient,
-            adapters: Vec<String>,
-        }
-
-        impl DiscoveryGuard {
-            fn record_adapters(&mut self, paths: Vec<String>) {
-                for path in paths {
-                    if !self.adapters.contains(&path) {
-                        self.adapters.push(path);
-                    }
-                }
-            }
-
-            fn is_active(&self) -> bool {
-                !self.adapters.is_empty()
-            }
-        }
-
-        impl Drop for DiscoveryGuard {
-            fn drop(&mut self) {
-                if self.adapters.is_empty() {
-                    return;
-                }
-                let adapters = std::mem::take(&mut self.adapters);
-                if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                    let client = self.client.clone();
-                    handle.spawn(async move {
-                        client.stop_discovery_on_adapters(&adapters).await;
-                    });
-                }
-            }
-        }
-
         let attempts = max_attempts.max(1);
         let mut consecutive_failures = 0u32;
-        let mut discovery_guard = DiscoveryGuard {
-            client: self.clone(),
-            adapters: Vec::new(),
-        };
+        let mut discovery_guard =
+            DiscoveryGuard::new(self.clone(), Arc::clone(&self.active_discoveries));
         let mut result = Err(CoolerError::NotConnected);
 
         for attempt in 0..attempts {
@@ -705,10 +766,9 @@ impl BluezCoolerClient {
             }
         }
 
-        if discovery_guard.is_active() {
-            self.stop_discovery_on_adapters(&discovery_guard.adapters)
-                .await;
-            discovery_guard.adapters.clear();
+        let adapters_to_stop = discovery_guard.take_adapters_to_stop();
+        if !adapters_to_stop.is_empty() {
+            self.stop_discovery_on_adapters(&adapters_to_stop).await;
         }
         result
     }
@@ -727,6 +787,9 @@ pub struct BluezGattSession {
 #[cfg(feature = "bluez")]
 impl BluezGattSession {
     pub async fn is_connected(&self) -> bool {
+        if self.disconnected.load(Ordering::Acquire) {
+            return false;
+        }
         matches!(
             tokio::time::timeout(
                 BLUEZ_GATT_TIMEOUT,
@@ -738,6 +801,9 @@ impl BluezGattSession {
     }
 
     pub async fn write_packet(&self, packet: [u8; 8]) -> Result<(), CoolerError> {
+        if self.disconnected.load(Ordering::Acquire) {
+            return Err(CoolerError::NotConnected);
+        }
         CoolerPacketEncoder::validate_tx_packet(&packet)?;
         let opts: HashMap<String, Value<'_>> = HashMap::new();
         tokio::time::timeout(
@@ -781,7 +847,7 @@ impl BluezGattSession {
     }
 
     pub async fn disconnect(&self) -> Result<(), CoolerError> {
-        if self.disconnected.load(Ordering::Acquire) {
+        if self.disconnected.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
         if let Some(ref rx_proxy) = self.rx_proxy {
@@ -796,34 +862,342 @@ impl BluezGattSession {
         .await
         .map_err(|_| CoolerError::NotConnected)?
         .map_err(|_| CoolerError::NotConnected)?;
-        self.disconnected.store(true, Ordering::Release);
         Ok(())
     }
 }
 
-#[cfg(feature = "bluez")]
-impl Drop for BluezGattSession {
-    fn drop(&mut self) {
-        if self.disconnected.swap(true, Ordering::AcqRel) {
-            return;
+#[cfg(all(test, feature = "bluez"))]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU32;
+    use zbus::interface;
+
+    struct TestDevice {
+        connected: Arc<AtomicBool>,
+        disconnect_calls: Arc<AtomicU32>,
+    }
+
+    #[interface(name = "org.bluez.Device1")]
+    impl TestDevice {
+        async fn disconnect(&self) -> zbus::fdo::Result<()> {
+            self.disconnect_calls.fetch_add(1, Ordering::SeqCst);
+            self.connected.store(false, Ordering::SeqCst);
+            Ok(())
         }
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let dev_proxy = self.dev_proxy.clone();
-            let rx_proxy = self.rx_proxy.clone();
-            handle.spawn(async move {
-                if let Some(rx) = rx_proxy {
-                    let _ = tokio::time::timeout(
-                        STOP_NOTIFY_TIMEOUT,
-                        rx.call_method("StopNotify", &()),
-                    )
-                    .await;
-                }
-                let _ = tokio::time::timeout(
-                    STOP_NOTIFY_TIMEOUT,
-                    dev_proxy.call_method("Disconnect", &()),
-                )
-                .await;
-            });
+
+        #[zbus(property)]
+        async fn connected(&self) -> bool {
+            self.connected.load(Ordering::SeqCst)
         }
+    }
+
+    struct TestTxChar {
+        write_calls: Arc<AtomicU32>,
+    }
+
+    #[interface(name = "org.bluez.GattCharacteristic1")]
+    impl TestTxChar {
+        async fn write_value(
+            &self,
+            _value: Vec<u8>,
+            _options: HashMap<String, Value<'_>>,
+        ) -> zbus::fdo::Result<()> {
+            self.write_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct TestRxChar {
+        stop_notify_calls: Arc<AtomicU32>,
+    }
+
+    #[interface(name = "org.bluez.GattCharacteristic1")]
+    impl TestRxChar {
+        async fn stop_notify(&self) -> zbus::fdo::Result<()> {
+            self.stop_notify_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct TestAdapter {
+        stop_discovery_calls: Arc<AtomicU32>,
+    }
+
+    #[interface(name = "org.bluez.Adapter1")]
+    impl TestAdapter {
+        async fn stop_discovery(&self) -> zbus::fdo::Result<()> {
+            self.stop_discovery_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct PrivateDbusDaemon {
+        child: std::process::Child,
+        _dir: tempfile::TempDir,
+        address: String,
+    }
+
+    impl PrivateDbusDaemon {
+        fn start() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let sock = dir.path().join("bus.sock");
+            let address = format!("unix:path={}", sock.display());
+            let child = std::process::Command::new("dbus-daemon")
+                .args(["--session", "--nofork", "--address", &address])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("dbus-daemon must be available to run BlueZ unit tests");
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while !sock.exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Self {
+                child,
+                _dir: dir,
+                address,
+            }
+        }
+    }
+
+    impl Drop for PrivateDbusDaemon {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    async fn test_bus_pair(bus_name: &str) -> (PrivateDbusDaemon, Connection, Connection) {
+        let daemon = PrivateDbusDaemon::start();
+        let server_conn = zbus::connection::Builder::address(daemon.address.as_str())
+            .unwrap()
+            .name(bus_name.to_string())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let client_conn = zbus::connection::Builder::address(daemon.address.as_str())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        (daemon, server_conn, client_conn)
+    }
+
+    async fn build_test_session(
+        client_conn: &Connection,
+        bus_name: &str,
+        dev_path: &str,
+        tx_path: &str,
+        rx_path: &str,
+    ) -> BluezGattSession {
+        let dev_proxy = zbus::proxy::Builder::<Proxy>::new(client_conn)
+            .destination(bus_name.to_string())
+            .unwrap()
+            .path(dev_path.to_string())
+            .unwrap()
+            .interface("org.bluez.Device1")
+            .unwrap()
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build()
+            .await
+            .unwrap();
+        let tx_proxy = zbus::proxy::Builder::<Proxy>::new(client_conn)
+            .destination(bus_name.to_string())
+            .unwrap()
+            .path(tx_path.to_string())
+            .unwrap()
+            .interface("org.bluez.GattCharacteristic1")
+            .unwrap()
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build()
+            .await
+            .unwrap();
+        let rx_proxy = zbus::proxy::Builder::<Proxy>::new(client_conn)
+            .destination(bus_name.to_string())
+            .unwrap()
+            .path(rx_path.to_string())
+            .unwrap()
+            .interface("org.bluez.GattCharacteristic1")
+            .unwrap()
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build()
+            .await
+            .unwrap();
+        BluezGattSession {
+            dev_proxy,
+            tx_proxy,
+            rx_proxy: Some(rx_proxy),
+            disconnected: AtomicBool::new(false),
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_session_is_disconnected_and_rejects_writes_after_disconnect() {
+        let bus_name = "org.test.bluez.stale_session";
+        let (_daemon, server_conn, client_conn) = test_bus_pair(bus_name).await;
+        let connected = Arc::new(AtomicBool::new(true));
+        let disconnect_calls = Arc::new(AtomicU32::new(0));
+        let write_calls = Arc::new(AtomicU32::new(0));
+        let stop_notify_calls = Arc::new(AtomicU32::new(0));
+
+        let dev_path = "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF";
+        let tx_path = "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF/service001/char002";
+        let rx_path = "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF/service001/char003";
+
+        server_conn
+            .object_server()
+            .at(
+                dev_path,
+                TestDevice {
+                    connected: Arc::clone(&connected),
+                    disconnect_calls: Arc::clone(&disconnect_calls),
+                },
+            )
+            .await
+            .unwrap();
+        server_conn
+            .object_server()
+            .at(
+                tx_path,
+                TestTxChar {
+                    write_calls: Arc::clone(&write_calls),
+                },
+            )
+            .await
+            .unwrap();
+        server_conn
+            .object_server()
+            .at(
+                rx_path,
+                TestRxChar {
+                    stop_notify_calls: Arc::clone(&stop_notify_calls),
+                },
+            )
+            .await
+            .unwrap();
+
+        let session = build_test_session(&client_conn, bus_name, dev_path, tx_path, rx_path).await;
+        assert!(session.is_connected().await);
+
+        session.disconnect().await.unwrap();
+        assert_eq!(disconnect_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(stop_notify_calls.load(Ordering::SeqCst), 1);
+
+        // Even if a newer session reconnects the same BlueZ device path, this stale handle
+        // must still report disconnected and reject writes.
+        connected.store(true, Ordering::SeqCst);
+        assert!(!session.is_connected().await);
+        let pkt = CoolerPacketEncoder::fan_speed(50).unwrap();
+        assert_eq!(
+            session.write_packet(pkt).await,
+            Err(CoolerError::NotConnected)
+        );
+        assert_eq!(write_calls.load(Ordering::SeqCst), 0);
+
+        // Repeat disconnect is an atomic no-op and does not kill the new connection.
+        session.disconnect().await.unwrap();
+        assert_eq!(disconnect_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(stop_notify_calls.load(Ordering::SeqCst), 1);
+        assert!(connected.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn dropping_session_does_not_spawn_detached_disconnect() {
+        let bus_name = "org.test.bluez.drop_session";
+        let (_daemon, server_conn, client_conn) = test_bus_pair(bus_name).await;
+        let connected = Arc::new(AtomicBool::new(true));
+        let disconnect_calls = Arc::new(AtomicU32::new(0));
+        let write_calls = Arc::new(AtomicU32::new(0));
+        let stop_notify_calls = Arc::new(AtomicU32::new(0));
+
+        let dev_path = "/org/bluez/hci0/dev_11_22_33_44_55_66";
+        let tx_path = "/org/bluez/hci0/dev_11_22_33_44_55_66/service001/char002";
+        let rx_path = "/org/bluez/hci0/dev_11_22_33_44_55_66/service001/char003";
+
+        server_conn
+            .object_server()
+            .at(
+                dev_path,
+                TestDevice {
+                    connected: Arc::clone(&connected),
+                    disconnect_calls: Arc::clone(&disconnect_calls),
+                },
+            )
+            .await
+            .unwrap();
+        server_conn
+            .object_server()
+            .at(
+                tx_path,
+                TestTxChar {
+                    write_calls: Arc::clone(&write_calls),
+                },
+            )
+            .await
+            .unwrap();
+        server_conn
+            .object_server()
+            .at(
+                rx_path,
+                TestRxChar {
+                    stop_notify_calls: Arc::clone(&stop_notify_calls),
+                },
+            )
+            .await
+            .unwrap();
+
+        let session = build_test_session(&client_conn, bus_name, dev_path, tx_path, rx_path).await;
+        drop(session);
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(disconnect_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(stop_notify_calls.load(Ordering::SeqCst), 0);
+        assert!(connected.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn discovery_guard_refcount_prevents_premature_stop_discovery() {
+        let bus_name = "org.test.bluez.discovery_refcount";
+        let (_daemon, server_conn, client_conn) = test_bus_pair(bus_name).await;
+        let stop_discovery_calls = Arc::new(AtomicU32::new(0));
+        let adapter_path = "/org/bluez/hci0";
+
+        server_conn
+            .object_server()
+            .at(
+                adapter_path,
+                TestAdapter {
+                    stop_discovery_calls: Arc::clone(&stop_discovery_calls),
+                },
+            )
+            .await
+            .unwrap();
+
+        let client = BluezCoolerClient::with_bus_name(client_conn, bus_name);
+        let mut guard1 =
+            DiscoveryGuard::new(client.clone(), Arc::clone(&client.active_discoveries));
+        let mut guard2 =
+            DiscoveryGuard::new(client.clone(), Arc::clone(&client.active_discoveries));
+
+        guard1.record_adapters(vec![adapter_path.to_string()]);
+        // Recording the same adapter twice on the same guard must not double-increment.
+        guard1.record_adapters(vec![adapter_path.to_string()]);
+        guard2.record_adapters(vec![adapter_path.to_string()]);
+
+        // Dropping the first guard transitions refcount 2 -> 1 and must NOT stop discovery.
+        drop(guard1);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(stop_discovery_calls.load(Ordering::SeqCst), 0);
+
+        // Dropping the last active guard transitions refcount 1 -> 0 and issues StopDiscovery once.
+        drop(guard2);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while stop_discovery_calls.load(Ordering::SeqCst) == 0
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(stop_discovery_calls.load(Ordering::SeqCst), 1);
     }
 }

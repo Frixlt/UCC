@@ -485,6 +485,10 @@ impl LightbarController {
             self.discover();
         }
 
+        if had_lid_logo && self.config.lid_logo.is_none() && self.has_lid_logo {
+            let _ = self.transport.write_lid_logo(false, RgbColor::BLACK, 0);
+        }
+
         if self.config.managed {
             self.apply_idle_result()?;
             if !self.welcome_done {
@@ -496,13 +500,8 @@ impl LightbarController {
         } else {
             self.last_ok = true;
             self.last_error.clear();
-            if was_managed {
-                if self.config.lid_logo.is_none() && had_lid_logo && self.has_lid_logo {
-                    let _ = self.transport.write_lid_logo(false, RgbColor::BLACK, 0);
-                }
-                if self.caps.is_some() {
-                    self.write_color_result(RgbColor::BLACK)?;
-                }
+            if was_managed && self.caps.is_some() {
+                self.write_color_result(RgbColor::BLACK)?;
             }
             self.apply_unmanaged_lid_logo_result()?;
         }
@@ -565,11 +564,11 @@ impl LightbarController {
         self.last_written_color = None;
         self.last_written_brightness = None;
         self.consecutive_anim_errors = 0;
+        if self.config.lid_logo.is_some() && self.has_lid_logo {
+            let _ = self.transport.write_lid_logo(false, RgbColor::BLACK, 0);
+        }
         if self.config.managed {
             self.config.managed = false;
-            if self.config.lid_logo.is_some() && self.has_lid_logo {
-                let _ = self.transport.write_lid_logo(false, RgbColor::BLACK, 0);
-            }
             if self.caps.is_some() {
                 return self.write_color_result(RgbColor::BLACK);
             }
@@ -933,5 +932,141 @@ impl LightbarController {
                 Err(e)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::KeyboardCapabilities;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct LidLogoRecordingTransport {
+        lid_logo_writes: Mutex<Vec<(bool, RgbColor, u8)>>,
+        color_writes: Mutex<Vec<RgbColor>>,
+    }
+
+    impl LidLogoRecordingTransport {
+        fn lid_logo_writes(&self) -> Vec<(bool, RgbColor, u8)> {
+            self.lid_logo_writes.lock().unwrap().clone()
+        }
+
+        fn clear(&self) {
+            self.lid_logo_writes.lock().unwrap().clear();
+            self.color_writes.lock().unwrap().clear();
+        }
+    }
+
+    impl LightingTransport for LidLogoRecordingTransport {
+        fn detect_keyboard(&self) -> Result<Option<KeyboardCapabilities>, LightingError> {
+            Ok(None)
+        }
+        fn set_keyboard_buffer_input(&self, _enabled: bool) -> Result<(), LightingError> {
+            Ok(())
+        }
+        fn write_keyboard_brightness(&self, _brightness: u32) -> Result<(), LightingError> {
+            Ok(())
+        }
+        fn write_keyboard_zones(&self, _colors: &[RgbColor]) -> Result<(), LightingError> {
+            Ok(())
+        }
+        fn read_keyboard_colors(&self) -> Result<Vec<RgbColor>, LightingError> {
+            Ok(Vec::new())
+        }
+        fn detect_lightbar(&self) -> Result<Option<LightbarCapabilities>, LightingError> {
+            Ok(Some(LightbarCapabilities {
+                zones: LIGHTBAR_FRONT_ZONES,
+                max_brightness: 255,
+            }))
+        }
+        fn write_lightbar_brightness(&self, _brightness: u32) -> Result<(), LightingError> {
+            Ok(())
+        }
+        fn write_lightbar_color(&self, rgb: RgbColor) -> Result<(), LightingError> {
+            self.color_writes.lock().unwrap().push(rgb);
+            Ok(())
+        }
+        fn has_lid_logo(&self) -> Result<bool, LightingError> {
+            Ok(true)
+        }
+        fn write_lid_logo(
+            &self,
+            enabled: bool,
+            rgb: RgbColor,
+            brightness: u8,
+        ) -> Result<(), LightingError> {
+            self.lid_logo_writes
+                .lock()
+                .unwrap()
+                .push((enabled, rgb, brightness));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn configure_turns_off_lid_logo_on_some_to_none_for_unmanaged_and_managed() {
+        let transport = Arc::new(LidLogoRecordingTransport::default());
+        let mut ctrl = LightbarController::new(transport.clone());
+
+        // 1. Unmanaged -> Unmanaged with lid_logo: Some -> None
+        ctrl.configure(&json!({
+            "managed": false,
+            "lid_logo": { "enabled": true, "brightness": 200, "color": [255, 0, 0] }
+        }))
+        .unwrap();
+        assert_eq!(
+            transport.lid_logo_writes(),
+            vec![(true, RgbColor::new(255, 0, 0), 200)]
+        );
+        transport.clear();
+
+        ctrl.configure(&json!({ "managed": false })).unwrap();
+        assert_eq!(
+            transport.lid_logo_writes(),
+            vec![(false, RgbColor::BLACK, 0)]
+        );
+        transport.clear();
+
+        // 2. Managed -> Managed with lid_logo: Some -> None
+        ctrl.configure(&json!({
+            "managed": true,
+            "lid_logo": { "enabled": true, "brightness": 180, "color": [0, 255, 0] }
+        }))
+        .unwrap();
+        assert_eq!(
+            transport.lid_logo_writes(),
+            vec![(true, RgbColor::new(0, 255, 0), 180)]
+        );
+        transport.clear();
+
+        ctrl.configure(&json!({ "managed": true })).unwrap();
+        assert_eq!(
+            transport.lid_logo_writes(),
+            vec![(false, RgbColor::BLACK, 0)]
+        );
+    }
+
+    #[test]
+    fn shutdown_turns_off_lid_logo_when_unmanaged() {
+        let transport = Arc::new(LidLogoRecordingTransport::default());
+        let mut ctrl = LightbarController::new(transport.clone());
+
+        ctrl.configure(&json!({
+            "managed": false,
+            "lid_logo": { "enabled": true, "brightness": 150, "color": [0, 0, 255] }
+        }))
+        .unwrap();
+        assert_eq!(
+            transport.lid_logo_writes(),
+            vec![(true, RgbColor::new(0, 0, 255), 150)]
+        );
+        transport.clear();
+
+        ctrl.shutdown().unwrap();
+        assert_eq!(
+            transport.lid_logo_writes(),
+            vec![(false, RgbColor::BLACK, 0)]
+        );
     }
 }

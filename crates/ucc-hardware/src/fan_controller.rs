@@ -282,7 +282,8 @@ impl FanController {
         let has_failed_sensor = temps_c
             .iter()
             .zip(self.seen_valid_sensor.iter())
-            .any(|(t, &seen)| seen && t.is_none());
+            .enumerate()
+            .any(|(i, (t, &seen))| (i == 0 || seen) && t.is_none());
         let has_missing_curve = temps_c
             .iter()
             .zip(calculated_speeds.iter())
@@ -367,6 +368,10 @@ impl FanController {
                 Err(_) => {
                     speeds_percent.push(None);
                     any_write_failed = true;
+                    if i == 0 {
+                        speeds_percent.resize(count, None);
+                        break;
+                    }
                 }
             }
         }
@@ -541,7 +546,7 @@ pub fn spawn_fan_worker(
     let worker_stop = Arc::clone(&stop_flag);
     let worker_io_lock = Arc::clone(&io_lock);
     let snapshot_ref = Arc::clone(&latest_snapshot);
-    let tick_interval = interval.max(Duration::from_millis(10));
+    let tick_interval = interval.clamp(Duration::from_millis(10), Duration::from_secs(3_600));
 
     let join_handle = tokio::task::spawn_blocking(move || {
         let mut controller = FanController::new(
@@ -656,5 +661,160 @@ pub fn spawn_fan_worker(
         latest_snapshot,
         join_handle: Some(join_handle),
         shutdown_completed: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::detection::DeviceCapabilities;
+    use crate::platform::{PlatformBackendKind, PlatformCapabilities};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use ucc_core::FanPoint;
+
+    struct ScriptedFanBackend {
+        temps: [Option<i32>; 2],
+        fail_write_fan0: bool,
+        writes: Mutex<Vec<(usize, u8)>>,
+        auto_calls: AtomicUsize,
+    }
+
+    impl ScriptedFanBackend {
+        fn new(temps: [Option<i32>; 2], fail_write_fan0: bool) -> Self {
+            Self {
+                temps,
+                fail_write_fan0,
+                writes: Mutex::new(Vec::new()),
+                auto_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl PlatformBackend for ScriptedFanBackend {
+        fn kind(&self) -> PlatformBackendKind {
+            PlatformBackendKind::Uwcc
+        }
+
+        fn is_available(&self) -> bool {
+            true
+        }
+
+        fn capabilities(&self) -> PlatformCapabilities {
+            PlatformCapabilities {
+                backend: PlatformBackendKind::Uwcc,
+                device: DeviceCapabilities {
+                    number_of_fans: 2,
+                    fans_min_speed: 20,
+                    fans_off_available: true,
+                    fan_control: true,
+                    ..DeviceCapabilities::default()
+                },
+                tdp_channels: 0,
+                perf_profiles_available: 0,
+            }
+        }
+
+        fn read_fan_temp(&self, fan_idx: usize) -> Result<i32, PlatformError> {
+            self.temps
+                .get(fan_idx)
+                .copied()
+                .flatten()
+                .ok_or(PlatformError::SensorUnavailable(fan_idx))
+        }
+
+        fn read_fan_speed_percent(&self, _fan_idx: usize) -> Result<u8, PlatformError> {
+            Err(PlatformError::Unavailable)
+        }
+
+        fn set_fan_speed_percent(&self, fan_idx: usize, percent: u8) -> Result<(), PlatformError> {
+            self.writes.lock().unwrap().push((fan_idx, percent));
+            if fan_idx == 0 && self.fail_write_fan0 {
+                return Err(PlatformError::Unavailable);
+            }
+            Ok(())
+        }
+
+        fn set_fans_auto(&self) -> Result<(), PlatformError> {
+            self.auto_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn read_tdp(&self, _index: usize) -> Result<i32, PlatformError> {
+            Err(PlatformError::Unsupported("unused"))
+        }
+
+        fn read_tdp_limits(&self, _index: usize) -> Result<(i32, i32), PlatformError> {
+            Err(PlatformError::Unsupported("unused"))
+        }
+
+        fn set_tdp(&self, _index: usize, _watts: i32) -> Result<(), PlatformError> {
+            Err(PlatformError::Unsupported("unused"))
+        }
+
+        fn set_perf_profile(&self, _profile_code: i32) -> Result<(), PlatformError> {
+            Err(PlatformError::Unsupported("unused"))
+        }
+
+        fn set_mode_enable(&self, _enable: bool) -> Result<(), PlatformError> {
+            Err(PlatformError::Unsupported("unused"))
+        }
+
+        fn set_mode(&self, _mode: i32) -> Result<(), PlatformError> {
+            Err(PlatformError::Unsupported("unused"))
+        }
+    }
+
+    fn test_profile() -> FanProfile {
+        FanProfile {
+            id: "test".to_string(),
+            name: "test".to_string(),
+            table_cpu: vec![
+                FanPoint::new(30, 20),
+                FanPoint::new(70, 80),
+                FanPoint::new(90, 100),
+            ],
+            table_gpu: vec![
+                FanPoint::new(30, 20),
+                FanPoint::new(70, 80),
+                FanPoint::new(90, 100),
+            ],
+            table_pump: Vec::new(),
+            table_water_cooler_fan: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn cold_start_missing_cpu_sensor_with_cold_gpu_triggers_auto_without_writing_gpu() {
+        let backend = ScriptedFanBackend::new([None, Some(35)], false);
+        let mut controller = FanController::new(&backend, test_profile(), false);
+
+        let snap = controller.tick(&backend, true, 1_000);
+
+        assert!(snap.fallback_auto);
+        assert_eq!(snap.temps_c, vec![None, Some(35)]);
+        assert_eq!(snap.speeds_percent, vec![None, None]);
+        assert_eq!(backend.auto_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            backend.writes.lock().unwrap().is_empty(),
+            "must never write fan 1 when CPU sensor 0 is None on cold start"
+        );
+    }
+
+    #[test]
+    fn cpu_fan_write_failure_aborts_secondary_fan_write_in_same_tick() {
+        let backend = ScriptedFanBackend::new([Some(70), Some(45)], true);
+        let mut controller = FanController::new(&backend, test_profile(), false);
+
+        let snap = controller.tick(&backend, true, 1_000);
+
+        assert!(!snap.fallback_auto);
+        assert_eq!(snap.speeds_percent, vec![None, None]);
+        let writes = backend.writes.lock().unwrap().clone();
+        assert_eq!(
+            writes.len(),
+            1,
+            "secondary fan 1 must not be written after primary CPU fan 0 write fails"
+        );
+        assert_eq!(writes[0].0, 0);
     }
 }

@@ -201,14 +201,16 @@ fn is_transient_io_error(err: &LightingError) -> bool {
         LightingError::Io(io_err) => {
             if matches!(
                 io_err.kind(),
-                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                std::io::ErrorKind::WouldBlock
+                    | std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::Interrupted
             ) {
                 return true;
             }
             #[cfg(unix)]
             if matches!(
                 io_err.raw_os_error(),
-                Some(code) if code == libc::EAGAIN || code == libc::ETIMEDOUT
+                Some(code) if code == libc::EAGAIN || code == libc::ETIMEDOUT || code == libc::EINTR
             ) {
                 return true;
             }
@@ -514,6 +516,7 @@ struct LightbarHidState {
     cached_dev: Option<Option<HidDeviceInfo>>,
     cached_brightness: Option<u32>,
     lightbar_7001_powered: bool,
+    lid_logo_active: bool,
     cached_ite7000_zones: Option<Ite7000ZoneMask>,
     last_ec_lightbar_power: Option<bool>,
 }
@@ -782,14 +785,14 @@ impl UniwillHidTransport {
     fn probe_ite7000_topology_once(
         &self,
         dev: &HidDeviceInfo,
-    ) -> Result<Ite7000ZoneMask, LightingError> {
+    ) -> Result<Option<Ite7000ZoneMask>, LightingError> {
         let probe = [0xA2, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
         self.hid.send_feature_report(&dev.path, &probe)?;
         let resp = self.hid.get_feature_report(&dev.path, 8)?;
         if resp.len() >= 2 && resp[0] == 0xA2 {
-            Ok(Ite7000ZoneMask::decode(resp[1]).unwrap_or(Ite7000ZoneMask::ALL))
+            Ok(Ite7000ZoneMask::decode(resp[1]))
         } else {
-            Ok(Ite7000ZoneMask::ALL)
+            Ok(None)
         }
     }
 
@@ -798,7 +801,7 @@ impl UniwillHidTransport {
         state: &mut LightbarHidState,
         dev: &HidDeviceInfo,
         allow_retry: bool,
-    ) -> Result<(HidDeviceInfo, Ite7000ZoneMask), LightingError> {
+    ) -> Result<(HidDeviceInfo, Option<Ite7000ZoneMask>), LightingError> {
         match self.probe_ite7000_topology_once(dev) {
             Ok(mask) => Ok((dev.clone(), mask)),
             Err(first_err) => {
@@ -836,9 +839,13 @@ impl UniwillHidTransport {
             return (dev.clone(), mask);
         }
         match self.probe_ite7000_topology(state, dev, allow_retry) {
-            Ok((active_dev, mask)) => {
+            Ok((active_dev, Some(mask))) => {
                 state.cached_ite7000_zones = Some(mask);
                 (active_dev, mask)
+            }
+            Ok((active_dev, None)) => {
+                // Do not cache fallback topology on invalid probe response so a subsequent call can re-probe.
+                (active_dev, Ite7000ZoneMask::ALL)
             }
             Err(_) => {
                 // Do not cache fallback topology on I/O failure so a subsequent call can re-probe.
@@ -856,12 +863,12 @@ impl UniwillHidTransport {
             return mask;
         }
         match self.probe_ite7000_topology_once(dev) {
-            Ok(mask) => {
+            Ok(Some(mask)) => {
                 state.cached_ite7000_zones = Some(mask);
                 mask
             }
-            Err(_) => {
-                // Do not cache fallback topology on I/O failure so a subsequent call can re-probe.
+            Ok(None) | Err(_) => {
+                // Do not cache fallback topology on invalid probe response or I/O failure so a subsequent call can re-probe.
                 Ite7000ZoneMask::ALL
             }
         }
@@ -947,6 +954,7 @@ impl UniwillHidTransport {
                     ];
                     self.hid.send_feature_report(&dev.path, &set_col)?;
                     self.hid.send_feature_report(&dev.path, &apply)?;
+                    state.lid_logo_active = true;
                 } else {
                     let stop_fx = [0x08, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
                     let off_logo = [
@@ -961,6 +969,10 @@ impl UniwillHidTransport {
                     ];
                     self.hid.send_feature_report(&dev.path, &stop_fx)?;
                     self.hid.send_feature_report(&dev.path, &off_logo)?;
+                    state.lid_logo_active = false;
+                    if state.cached_brightness == Some(0) {
+                        self.set_lightbar_ec_power_locked(state, false)?;
+                    }
                 }
                 return Ok(());
             }
@@ -968,6 +980,7 @@ impl UniwillHidTransport {
                 return Err(LightingError::Unavailable);
             }
             if enabled && brightness > 0 {
+                self.ensure_lightbar_ec_power_on(state)?;
                 let lb_level = Self::scale_lightbar_7001_brightness(u32::from(brightness));
                 let pwr_on = [0x1A, 0x03, 0x01, 0x04, 0x00, 0x00, 0x00, 0x01];
                 let set_col = [0x14, 0x03, 0x01, rgb.r, rgb.g, rgb.b, 0x00, 0x00];
@@ -978,6 +991,7 @@ impl UniwillHidTransport {
                 if let Some(ref hook) = self.ec_lid_logo_hook {
                     hook(true, rgb, brightness)?;
                 }
+                state.lid_logo_active = true;
             } else {
                 let reset = [0x12, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00];
                 let stop_fx = [0x08, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
@@ -991,6 +1005,10 @@ impl UniwillHidTransport {
                 state.lightbar_7001_powered = false;
                 if let Some(ref hook) = self.ec_lid_logo_hook {
                     hook(false, RgbColor::BLACK, 0)?;
+                }
+                state.lid_logo_active = false;
+                if state.cached_brightness == Some(0) {
+                    self.set_lightbar_ec_power_locked(state, false)?;
                 }
             }
             Ok(())
@@ -1226,6 +1244,7 @@ impl LightingTransport for UniwillHidTransport {
         let dev = self.find_device(&ITE_LIGHTBAR_PRODUCT_IDS)?;
         state.set_cached_dev(dev.clone(), self);
         let Some(dev) = dev else {
+            state.lid_logo_active = false;
             return Ok(None);
         };
         let zones = if dev.product_id == ITE_LIGHTBAR_PRODUCT_ID_5ZONE {
@@ -1260,7 +1279,9 @@ impl LightingTransport for UniwillHidTransport {
                     self.hid.send_feature_report(&dev.path, &clear_z2)?;
                     self.hid.send_feature_report(&dev.path, &pwr_off)?;
                     state.lightbar_7001_powered = false;
-                    self.set_lightbar_ec_power_locked(state, false)?;
+                    if !state.lid_logo_active {
+                        self.set_lightbar_ec_power_locked(state, false)?;
+                    }
                 }
             } else {
                 let level = Self::scale_keyboard_brightness(brightness);
@@ -1285,7 +1306,9 @@ impl LightingTransport for UniwillHidTransport {
                         let pkt = [0x08, 0x01, zone.color_flag(), 0x00, 0x00, 0x00, 0x00, 0x00];
                         self.hid.send_feature_report(&dev.path, &pkt)?;
                     }
-                    self.set_lightbar_ec_power_locked(state, false)?;
+                    if !state.lid_logo_active {
+                        self.set_lightbar_ec_power_locked(state, false)?;
+                    }
                 }
             }
             Ok(())
@@ -1419,5 +1442,145 @@ pub fn open_best_lighting_transport(prefer_hidraw: bool) -> Arc<dyn LightingTran
         let hidraw: Arc<dyn LightingTransport> = Arc::new(create_hidraw_lighting_transport());
         let sysfs: Arc<dyn LightingTransport> = Arc::new(SysfsLedTransport::default());
         select_best_lighting_transport(prefer_hidraw, hidraw, sysfs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eintr_and_interrupted_are_transient_io_errors() {
+        let interrupted = LightingError::Io(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "signal interrupted ioctl",
+        ));
+        assert!(is_transient_io_error(&interrupted));
+
+        #[cfg(unix)]
+        {
+            let eintr = LightingError::Io(std::io::Error::from_raw_os_error(libc::EINTR));
+            assert!(is_transient_io_error(&eintr));
+        }
+
+        let denied = LightingError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "permission denied",
+        ));
+        assert!(!is_transient_io_error(&denied));
+    }
+
+    #[test]
+    fn ite7001_lid_logo_powers_ec_rail_and_preserves_power_when_front_brightness_zero() {
+        let path = "/dev/hidraw7";
+        let mock = Arc::new(MockHidTransport::new(vec![HidDeviceInfo {
+            vendor_id: ITE_VENDOR_ID,
+            product_id: ITE_LIGHTBAR_PRODUCT_ID_4ZONE,
+            path: path.to_string(),
+        }]));
+        mock.set_device_usage_page(path, ITE_USAGE_PAGE_PER_KEY);
+
+        let power_events = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let power_events_cb = Arc::clone(&power_events);
+        let logo_events = Arc::new(Mutex::new(Vec::<(bool, RgbColor, u8)>::new()));
+        let logo_events_cb = Arc::clone(&logo_events);
+
+        let transport = UniwillHidTransport::new(mock)
+            .with_ec_lightbar_power_hook(Arc::new(move |on| {
+                power_events_cb.lock().unwrap().push(on);
+                Ok(())
+            }))
+            .with_ec_lid_logo_hook(Arc::new(move |on, rgb, br| {
+                logo_events_cb.lock().unwrap().push((on, rgb, br));
+                Ok(())
+            }));
+
+        // Enabling 048D:7001 lid logo must power on the 0x0748 EC rail.
+        transport
+            .write_lid_logo(true, RgbColor::new(10, 20, 30), 200)
+            .unwrap();
+        assert_eq!(*power_events.lock().unwrap(), vec![true]);
+        assert_eq!(
+            *logo_events.lock().unwrap(),
+            vec![(true, RgbColor::new(10, 20, 30), 200)]
+        );
+
+        // Setting front lightbar brightness to 0 while lid logo is active must NOT cut EC power.
+        transport.write_lightbar_brightness(0).unwrap();
+        assert_eq!(*power_events.lock().unwrap(), vec![true]);
+
+        // Re-detecting the device invalidates cache, but must preserve lid_logo_active.
+        assert!(transport.detect_lightbar().unwrap().is_some());
+        transport.write_lightbar_brightness(0).unwrap();
+        assert_eq!(*power_events.lock().unwrap(), vec![true]);
+
+        // Turning off the lid logo while cached_brightness == Some(0) must cut EC power.
+        transport.write_lid_logo(false, RgbColor::BLACK, 0).unwrap();
+        assert_eq!(*power_events.lock().unwrap(), vec![true, false]);
+    }
+
+    #[test]
+    fn ite7000_preserves_ec_rail_while_lid_logo_active_and_cuts_power_on_logo_off() {
+        let path = "/dev/hidraw8";
+        let mock = Arc::new(MockHidTransport::new(vec![HidDeviceInfo {
+            vendor_id: ITE_VENDOR_ID,
+            product_id: ITE_LIGHTBAR_PRODUCT_ID_5ZONE,
+            path: path.to_string(),
+        }]));
+        mock.set_device_usage_page(path, ITE_USAGE_PAGE_PER_KEY);
+        mock.set_feature_response(path, 0xA2, vec![0xA2, 0x04, 0, 0, 0, 0, 0, 0]);
+
+        let power_events = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let power_events_cb = Arc::clone(&power_events);
+
+        let transport =
+            UniwillHidTransport::new(mock).with_ec_lightbar_power_hook(Arc::new(move |on| {
+                power_events_cb.lock().unwrap().push(on);
+                Ok(())
+            }));
+
+        transport
+            .write_lid_logo(true, RgbColor::WHITE, 255)
+            .unwrap();
+        assert_eq!(*power_events.lock().unwrap(), vec![true]);
+
+        transport.write_lightbar_brightness(0).unwrap();
+        assert_eq!(*power_events.lock().unwrap(), vec![true]);
+
+        transport.write_lid_logo(false, RgbColor::BLACK, 0).unwrap();
+        assert_eq!(*power_events.lock().unwrap(), vec![true, false]);
+    }
+
+    #[test]
+    fn ite7000_invalid_probe_response_is_not_cached() {
+        let path = "/dev/hidraw9";
+        let mock = Arc::new(MockHidTransport::new(vec![HidDeviceInfo {
+            vendor_id: ITE_VENDOR_ID,
+            product_id: ITE_LIGHTBAR_PRODUCT_ID_5ZONE,
+            path: path.to_string(),
+        }]));
+        mock.set_device_usage_page(path, ITE_USAGE_PAGE_PER_KEY);
+        // Seed an invalid/unrecognized 0xA2 response (wrong header byte).
+        mock.set_feature_response(path, 0xA2, vec![0x00, 0x06, 0, 0, 0, 0, 0, 0]);
+
+        let transport = UniwillHidTransport::new(mock.clone());
+        let caps = transport.detect_lightbar().unwrap().unwrap();
+        // Falls back to ALL (3 zones) without caching.
+        assert_eq!(caps.zones, 3);
+
+        // Seed an unrecognized topology code (0xFF) and trigger ite7000_mask_once via write_lightbar_color.
+        mock.set_feature_response(path, 0xA2, vec![0xA2, 0xFF, 0, 0, 0, 0, 0, 0]);
+        transport
+            .write_lightbar_color(RgbColor::new(1, 2, 3))
+            .unwrap();
+
+        // Now provide a valid topology response (code 6 => Hinge + Base, no Logo).
+        // Because neither invalid probe was cached, has_lid_logo() must re-probe and observe false.
+        mock.set_feature_response(path, 0xA2, vec![0xA2, 0x06, 0, 0, 0, 0, 0, 0]);
+        assert!(!transport.has_lid_logo().unwrap());
+
+        // Once a valid response IS cached, changing the mock response should not alter cached mask.
+        mock.set_feature_response(path, 0xA2, vec![0xA2, 0x04, 0, 0, 0, 0, 0, 0]);
+        assert!(!transport.has_lid_logo().unwrap());
     }
 }

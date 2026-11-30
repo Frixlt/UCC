@@ -76,7 +76,7 @@ struct uwcc_smrw {
 /**
  * struct uwcc_pwup - Liquid-cooler power boost (ACPI PWUP) payload.
  * @enable: 0 to disable power boost, 1 to enable.
- * @level:  Boost level (0..=7; must be 0 when enable == 0).
+ * @level:  Boost level (1..=7 when enable == 1; must be 0 when enable == 0).
  */
 struct uwcc_pwup {
 	__u32 enable;

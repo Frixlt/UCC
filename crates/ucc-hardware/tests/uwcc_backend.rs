@@ -2832,3 +2832,190 @@ fn regression_webcam_toctou_ramfan_gpu_zero_verify_tcc_sentinels_and_pl4_fallbac
     assert!(no_smrw_backend.is_pl4_doubled());
     assert_eq!(no_smrw_backend.read_tdp_limits(2).unwrap(), (25, 500));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn c_uapi_header_structs_offsets_and_all_8_ioctls_match_rust_byte_for_byte() {
+    use std::mem::{offset_of, size_of};
+    use std::path::PathBuf;
+    use std::process::Command;
+    use ucc_hardware::{
+        UwccGpuPower, UwccMuxState, UWCC_IOC_GPU_POWER, UWCC_IOC_MUX_GET, UWCC_IOC_MUX_SET,
+    };
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let include_dir = manifest_dir
+        .join("../../kernel/uwcc-rs/include/uapi")
+        .canonicalize()
+        .expect("kernel/uwcc-rs/include/uapi directory must exist");
+    assert!(include_dir.join("uwcc.h").is_file());
+
+    let rust_sizes: &[(&str, usize)] = &[
+        ("SIZE_uwcc_ec_reg", size_of::<UwccEcReg>()),
+        ("SIZE_uwcc_smrw", size_of::<UwccSmrw>()),
+        ("SIZE_uwcc_pwup", size_of::<UwccPwup>()),
+        ("SIZE_uwcc_info", size_of::<UwccInfo>()),
+        ("SIZE_uwcc_wmi_event", size_of::<UwccWmiEvent>()),
+        ("SIZE_uwcc_gpu_power", size_of::<UwccGpuPower>()),
+        ("SIZE_uwcc_mux_state", size_of::<UwccMuxState>()),
+    ];
+
+    let rust_offsets: &[(&str, usize)] = &[
+        ("OFF_uwcc_ec_reg_addr", offset_of!(UwccEcReg, addr)),
+        ("OFF_uwcc_ec_reg_val", offset_of!(UwccEcReg, val)),
+        ("OFF_uwcc_ec_reg__pad", offset_of!(UwccEcReg, _pad)),
+        ("OFF_uwcc_smrw_offset", offset_of!(UwccSmrw, offset)),
+        ("OFF_uwcc_smrw_len", offset_of!(UwccSmrw, len)),
+        ("OFF_uwcc_smrw_data", offset_of!(UwccSmrw, data)),
+        ("OFF_uwcc_pwup_enable", offset_of!(UwccPwup, enable)),
+        ("OFF_uwcc_pwup_level", offset_of!(UwccPwup, level)),
+        (
+            "OFF_uwcc_info_api_version",
+            offset_of!(UwccInfo, api_version),
+        ),
+        ("OFF_uwcc_info_project_id", offset_of!(UwccInfo, project_id)),
+        ("OFF_uwcc_info_ec_version", offset_of!(UwccInfo, ec_version)),
+        ("OFF_uwcc_info_flags", offset_of!(UwccInfo, flags)),
+        (
+            "OFF_uwcc_wmi_event_timestamp_ns",
+            offset_of!(UwccWmiEvent, timestamp_ns),
+        ),
+        ("OFF_uwcc_wmi_event_code", offset_of!(UwccWmiEvent, code)),
+        (
+            "OFF_uwcc_wmi_event_payload",
+            offset_of!(UwccWmiEvent, payload),
+        ),
+        ("OFF_uwcc_gpu_power_op", offset_of!(UwccGpuPower, op)),
+        ("OFF_uwcc_gpu_power_value", offset_of!(UwccGpuPower, value)),
+        (
+            "OFF_uwcc_mux_state_active_gpu",
+            offset_of!(UwccMuxState, active_gpu),
+        ),
+        (
+            "OFF_uwcc_mux_state_boot_mode",
+            offset_of!(UwccMuxState, boot_mode),
+        ),
+    ];
+
+    let rust_ioctls: &[(&str, u64)] = &[
+        ("UWCC_IOC_GET_INFO", UWCC_IOC_GET_INFO),
+        ("UWCC_IOC_EC_READ", UWCC_IOC_EC_READ),
+        ("UWCC_IOC_EC_WRITE", UWCC_IOC_EC_WRITE),
+        ("UWCC_IOC_SMRW", UWCC_IOC_SMRW),
+        ("UWCC_IOC_PWUP", UWCC_IOC_PWUP),
+        ("UWCC_IOC_GPU_POWER", UWCC_IOC_GPU_POWER),
+        ("UWCC_IOC_MUX_GET", UWCC_IOC_MUX_GET),
+        ("UWCC_IOC_MUX_SET", UWCC_IOC_MUX_SET),
+    ];
+
+    let c_src = r#"
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include "uwcc.h"
+
+int main(void) {
+    printf("SIZE_uwcc_ec_reg=%zu\n", sizeof(struct uwcc_ec_reg));
+    printf("SIZE_uwcc_smrw=%zu\n", sizeof(struct uwcc_smrw));
+    printf("SIZE_uwcc_pwup=%zu\n", sizeof(struct uwcc_pwup));
+    printf("SIZE_uwcc_info=%zu\n", sizeof(struct uwcc_info));
+    printf("SIZE_uwcc_wmi_event=%zu\n", sizeof(struct uwcc_wmi_event));
+    printf("SIZE_uwcc_gpu_power=%zu\n", sizeof(struct uwcc_gpu_power));
+    printf("SIZE_uwcc_mux_state=%zu\n", sizeof(struct uwcc_mux_state));
+
+    printf("OFF_uwcc_ec_reg_addr=%zu\n", offsetof(struct uwcc_ec_reg, addr));
+    printf("OFF_uwcc_ec_reg_val=%zu\n", offsetof(struct uwcc_ec_reg, val));
+    printf("OFF_uwcc_ec_reg__pad=%zu\n", offsetof(struct uwcc_ec_reg, _pad));
+    printf("OFF_uwcc_smrw_offset=%zu\n", offsetof(struct uwcc_smrw, offset));
+    printf("OFF_uwcc_smrw_len=%zu\n", offsetof(struct uwcc_smrw, len));
+    printf("OFF_uwcc_smrw_data=%zu\n", offsetof(struct uwcc_smrw, data));
+    printf("OFF_uwcc_pwup_enable=%zu\n", offsetof(struct uwcc_pwup, enable));
+    printf("OFF_uwcc_pwup_level=%zu\n", offsetof(struct uwcc_pwup, level));
+    printf("OFF_uwcc_info_api_version=%zu\n", offsetof(struct uwcc_info, api_version));
+    printf("OFF_uwcc_info_project_id=%zu\n", offsetof(struct uwcc_info, project_id));
+    printf("OFF_uwcc_info_ec_version=%zu\n", offsetof(struct uwcc_info, ec_version));
+    printf("OFF_uwcc_info_flags=%zu\n", offsetof(struct uwcc_info, flags));
+    printf("OFF_uwcc_wmi_event_timestamp_ns=%zu\n", offsetof(struct uwcc_wmi_event, timestamp_ns));
+    printf("OFF_uwcc_wmi_event_code=%zu\n", offsetof(struct uwcc_wmi_event, code));
+    printf("OFF_uwcc_wmi_event_payload=%zu\n", offsetof(struct uwcc_wmi_event, payload));
+    printf("OFF_uwcc_gpu_power_op=%zu\n", offsetof(struct uwcc_gpu_power, op));
+    printf("OFF_uwcc_gpu_power_value=%zu\n", offsetof(struct uwcc_gpu_power, value));
+    printf("OFF_uwcc_mux_state_active_gpu=%zu\n", offsetof(struct uwcc_mux_state, active_gpu));
+    printf("OFF_uwcc_mux_state_boot_mode=%zu\n", offsetof(struct uwcc_mux_state, boot_mode));
+
+    printf("UWCC_IOC_GET_INFO=0x%llx\n", (unsigned long long)(uint32_t)UWCC_IOC_GET_INFO);
+    printf("UWCC_IOC_EC_READ=0x%llx\n", (unsigned long long)(uint32_t)UWCC_IOC_EC_READ);
+    printf("UWCC_IOC_EC_WRITE=0x%llx\n", (unsigned long long)(uint32_t)UWCC_IOC_EC_WRITE);
+    printf("UWCC_IOC_SMRW=0x%llx\n", (unsigned long long)(uint32_t)UWCC_IOC_SMRW);
+    printf("UWCC_IOC_PWUP=0x%llx\n", (unsigned long long)(uint32_t)UWCC_IOC_PWUP);
+    printf("UWCC_IOC_GPU_POWER=0x%llx\n", (unsigned long long)(uint32_t)UWCC_IOC_GPU_POWER);
+    printf("UWCC_IOC_MUX_GET=0x%llx\n", (unsigned long long)(uint32_t)UWCC_IOC_MUX_GET);
+    printf("UWCC_IOC_MUX_SET=0x%llx\n", (unsigned long long)(uint32_t)UWCC_IOC_MUX_SET);
+    return 0;
+}
+"#;
+
+    let tag = format!("ucc_uwcc_uapi_abi_{}", std::process::id());
+    let src_path = std::env::temp_dir().join(format!("{tag}.c"));
+    let bin_path = std::env::temp_dir().join(&tag);
+    std::fs::write(&src_path, c_src).unwrap();
+
+    struct Cleanup(PathBuf, PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+            let _ = std::fs::remove_file(&self.1);
+        }
+    }
+    let _cleanup = Cleanup(src_path.clone(), bin_path.clone());
+
+    let compile = Command::new("cc")
+        .arg("-std=c11")
+        .arg("-I")
+        .arg(&include_dir)
+        .arg(&src_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("C compiler (cc) must be available for UWCC UAPI ABI verification");
+    assert!(
+        compile.status.success(),
+        "C UAPI reference compile failed: {}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+
+    let run = Command::new(&bin_path)
+        .output()
+        .expect("Failed to execute C UWCC UAPI reference binary");
+    assert!(run.status.success());
+
+    let stdout = String::from_utf8(run.stdout).unwrap();
+    let mut parsed = std::collections::HashMap::new();
+    for line in stdout.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            parsed.insert(k.to_string(), v.to_string());
+        }
+    }
+
+    for (name, rust_val) in rust_sizes.iter().chain(rust_offsets.iter()) {
+        let c_val = parsed
+            .get(*name)
+            .unwrap_or_else(|| panic!("Missing {name} in C harness output"));
+        let rust_str = rust_val.to_string();
+        assert_eq!(
+            c_val, &rust_str,
+            "Layout mismatch for {name}: C={c_val} Rust={rust_str}"
+        );
+    }
+
+    for (name, rust_val) in rust_ioctls {
+        let c_hex = parsed
+            .get(*name)
+            .unwrap_or_else(|| panic!("Missing macro {name} in C harness output"));
+        let rust_hex = format!("0x{rust_val:x}");
+        assert_eq!(
+            c_hex, &rust_hex,
+            "Ioctl ABI mismatch for {name}: C={c_hex} Rust={rust_hex}"
+        );
+    }
+}

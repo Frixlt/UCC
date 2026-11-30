@@ -18,9 +18,26 @@ fn compile_extra_nvml(dir: &Path, with_bdf: bool) -> PathBuf {
     if with_bdf {
         cmd.arg("-DAUDIT_WITH_BDF");
     }
+    let compile_src = if with_bdf {
+        let wrapper = dir.join("nvml_with_flags_wrapper.c");
+        let canonical = src
+            .canonicalize()
+            .expect("extra-fixtures/nvml.c must exist");
+        fs::write(
+            &wrapper,
+            format!(
+                "#include \"{}\"\nunsigned int nvmlInitWithFlags(unsigned int flags) {{ (void)flags; return nvmlInit_v2(); }}\n",
+                canonical.display()
+            ),
+        )
+        .expect("write wrapper");
+        wrapper
+    } else {
+        src
+    };
     let status = cmd
         .args(["-shared", "-fPIC"])
-        .arg(&src)
+        .arg(&compile_src)
         .arg("-o")
         .arg(&so_path)
         .status()

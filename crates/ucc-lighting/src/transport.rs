@@ -241,9 +241,10 @@ impl SysfsLedTransport {
 
             for dev_entry in sorted_entries {
                 let leds_path = dev_entry.join("leds");
-                let Ok(led_entries) = self.sysfs.read_dir(&leds_path) else {
+                let Ok(mut led_entries) = self.sysfs.read_dir(&leds_path) else {
                     continue;
                 };
+                led_entries.sort();
 
                 let mut found: Vec<(PathBuf, u32)> = Vec::new();
                 for (fallback_idx, led_path) in led_entries.into_iter().enumerate() {
@@ -258,7 +259,7 @@ impl SysfsLedTransport {
                 }
 
                 if !found.is_empty() {
-                    found.sort_by_key(|(_, id)| *id);
+                    found.sort_by(|(pa, ida), (pb, idb)| ida.cmp(idb).then_with(|| pa.cmp(pb)));
                     return found;
                 }
             }
@@ -504,7 +505,8 @@ impl LightingTransport for SysfsLedTransport {
 
         let leds_dir = self.path_under_root("sys/class/leds");
         let mut colors = Vec::new();
-        if let Ok(entries) = self.sysfs.read_dir(&leds_dir) {
+        if let Ok(mut entries) = self.sysfs.read_dir(&leds_dir) {
+            entries.sort();
             let mut kbd_entries: Vec<(u32, PathBuf)> = entries
                 .into_iter()
                 .enumerate()
@@ -516,7 +518,7 @@ impl LightingTransport for SysfsLedTransport {
                     Some((Self::parse_zone_id(name, fallback_idx), entry))
                 })
                 .collect();
-            kbd_entries.sort_by_key(|(zone_id, _)| *zone_id);
+            kbd_entries.sort_by(|(ida, pa), (idb, pb)| ida.cmp(idb).then_with(|| pa.cmp(pb)));
             for (_, entry) in kbd_entries {
                 if let Some(text) = self.read_trimmed(&entry.join("multi_intensity")) {
                     colors.extend(Self::parse_rgb_triples(&text));
@@ -905,5 +907,113 @@ impl LightingTransport for MockLightingTransport {
             .unwrap_or_else(|e| e.into_inner())
             .push(LightingOp::WriteLightbarColor(rgb));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    struct CustomOrderSysfs {
+        files: BTreeMap<PathBuf, String>,
+        dirs: BTreeMap<PathBuf, Vec<PathBuf>>,
+    }
+
+    impl Sysfs for CustomOrderSysfs {
+        fn read(&self, path: &Path) -> Result<String, std::io::Error> {
+            self.files
+                .get(path)
+                .cloned()
+                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "missing"))
+        }
+
+        fn write(&self, _path: &Path, _content: &str) -> Result<(), std::io::Error> {
+            Ok(())
+        }
+
+        fn exists(&self, path: &Path) -> bool {
+            self.files.contains_key(path) || self.dirs.contains_key(path)
+        }
+
+        fn read_dir(&self, path: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
+            self.dirs
+                .get(path)
+                .cloned()
+                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "missing dir"))
+        }
+    }
+
+    fn build_sysfs(reverse_dir_order: bool) -> Arc<CustomOrderSysfs> {
+        let mut files = BTreeMap::new();
+        let mut dirs = BTreeMap::new();
+
+        let driver_dir = PathBuf::from("/sys/bus/hid/drivers/ite_8291");
+        let dev_dir = driver_dir.join("0003:048D:600B.0001");
+        let leds_dir = dev_dir.join("leds");
+        dirs.insert(driver_dir, vec![dev_dir.clone()]);
+
+        let mut led_names = vec![
+            ("rgb:kbd_backlight", "10 0 0"),
+            ("rgb:kbd_backlight_1", "0 20 0"),
+            ("rgb:kbd_backlight_2", "0 0 30"),
+            ("rgb:kbd_backlight_alpha", "40 40 40"),
+            ("rgb:kbd_backlight_beta", "50 50 50"),
+        ];
+        if reverse_dir_order {
+            led_names.reverse();
+        }
+
+        let mut per_key_entries = Vec::new();
+        let mut class_entries = Vec::new();
+        let class_leds_dir = PathBuf::from("/sys/class/leds");
+
+        for (name, color) in led_names {
+            let p = leds_dir.join(name);
+            files.insert(p.join("max_brightness"), "255".to_string());
+            files.insert(p.join("brightness"), "100".to_string());
+            files.insert(p.join("multi_intensity"), color.to_string());
+            per_key_entries.push(p);
+
+            let cp = class_leds_dir.join(name);
+            files.insert(cp.join("multi_intensity"), color.to_string());
+            class_entries.push(cp);
+        }
+
+        dirs.insert(leds_dir, per_key_entries);
+        dirs.insert(class_leds_dir, class_entries);
+
+        Arc::new(CustomOrderSysfs { files, dirs })
+    }
+
+    #[test]
+    fn sysfs_led_discovery_and_color_read_are_deterministic() {
+        let forward = SysfsLedTransport::new(build_sysfs(false), "/");
+        let reversed = SysfsLedTransport::new(build_sysfs(true), "/");
+
+        // Fallback /sys/class/leds read_keyboard_colors (before detect_keyboard) must match.
+        let colors_fwd = forward.read_keyboard_colors().unwrap();
+        let colors_rev = reversed.read_keyboard_colors().unwrap();
+        assert_eq!(colors_fwd, colors_rev);
+        assert_eq!(
+            colors_fwd,
+            vec![
+                RgbColor::new(10, 0, 0),
+                RgbColor::new(0, 20, 0),
+                RgbColor::new(0, 0, 30),
+                RgbColor::new(40, 40, 40),
+                RgbColor::new(50, 50, 50),
+            ]
+        );
+
+        // Per-key driver discovery must also produce identical led_ids and cached color order.
+        let caps_fwd = forward.detect_keyboard().unwrap().unwrap();
+        let caps_rev = reversed.detect_keyboard().unwrap().unwrap();
+        assert_eq!(caps_fwd, caps_rev);
+        assert_eq!(caps_fwd.led_ids, vec![0, 1, 2, 3, 4]);
+        assert_eq!(
+            forward.read_keyboard_colors().unwrap(),
+            reversed.read_keyboard_colors().unwrap()
+        );
     }
 }

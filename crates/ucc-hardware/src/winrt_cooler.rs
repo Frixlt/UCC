@@ -840,7 +840,10 @@ mod winrt_ffi {
         fn scan_devices(&self) -> Result<Vec<WinRtBleDeviceInfo>, WinRtBleError> {
             let _com = ComApartmentGuard::acquire()?;
             let _factory = Self::activate_ble_statics()?;
-            Ok(Vec::new())
+            Err(WinRtBleError::WinRtFailure {
+                hresult: E_NOTIMPL,
+                message: "Live WinRT BLE advertisement watcher scan is not implemented".to_string(),
+            })
         }
 
         fn connect(&self, bluetooth_address: u64) -> Result<(), WinRtBleError> {

@@ -2,7 +2,10 @@
 //! Unified telemetry collector, freshness tracking, and IPC sentinel boundary (`M7.3`–`M7.5`, `M7.7`).
 
 use crate::nvml::{NvmlError, NvmlWrapper, NVIDIA_PCI_VENDOR_ID};
-use crate::telemetry::cpu::{CpuTelemetryReader, CpuTelemetrySnapshot, RaplEnergyCounter};
+use crate::telemetry::cpu::{
+    read_boottime, suspend_gap_detected, CpuTelemetryReader, CpuTelemetrySnapshot,
+    RaplEnergyCounter,
+};
 use crate::telemetry::gpu::{
     find_intel_gpu_rapl_path_for_card, nvidia_device_telemetry_due_with_status, read_amd_gpu_hwmon,
     read_amd_igpu_sysfs, read_intel_igpu_cached, read_intel_igpu_energy_cached,
@@ -155,7 +158,7 @@ pub struct TelemetryCollector {
     intel_igpu_rapl: Option<RaplEnergyCounter>,
     intel_igpu_rapl_cache: HashMap<PathBuf, (Option<String>, Option<PathBuf>)>,
     intel_card_cache: Option<(IntelIGpuResolvedPaths, u32)>,
-    intel_prev_hwmon_energy: Option<(PathBuf, u64, Instant)>,
+    intel_prev_hwmon_energy: Option<(PathBuf, u64, Instant, Option<Duration>)>,
     igpu_discovery_cache: Option<CachedIGpuDiscovery>,
     dgpu_discovery_cache: Option<CachedDgpuDiscovery>,
     history: Arc<MetricsHistoryStore>,
@@ -198,6 +201,16 @@ impl TelemetryCollector {
 
     pub fn dgpu_d0_metrics(&self) -> bool {
         self.dgpu_d0_metrics
+    }
+
+    /// Resets CPU RAPL, Intel iGPU RAPL, and Intel iGPU hwmon energy baselines
+    /// so the next telemetry poll re-establishes them cleanly (e.g. after suspend/resume).
+    pub fn reset_energy_baselines(&mut self) {
+        self.cpu_reader.reset_rapl_baseline();
+        if let Some(ref mut rapl) = self.intel_igpu_rapl {
+            rapl.reset();
+        }
+        self.intel_prev_hwmon_energy = None;
     }
 
     /// Intel iGPU PCI device IDs ported verbatim from `uccd/inc/workers/HardwareMonitorWorker.hpp`.
@@ -523,24 +536,31 @@ impl TelemetryCollector {
             };
 
             if let Some(curr_uj) = energy_opt {
+                let curr_boottime = read_boottime();
                 let mut update_baseline = true;
-                if let Some((ref prev_card, prev_uj, prev_t)) = self.intel_prev_hwmon_energy {
+                if let Some((ref prev_card, prev_uj, prev_t, prev_bt)) =
+                    self.intel_prev_hwmon_energy
+                {
                     if prev_card.as_path() == card_path {
                         if now <= prev_t {
                             update_baseline = false;
                         } else {
-                            let dt = now.saturating_duration_since(prev_t).as_secs_f64();
-                            if dt > 0.0 && curr_uj >= prev_uj {
-                                let watts = (curr_uj - prev_uj) as f64 / 1_000_000.0 / dt;
-                                if watts.is_finite() && (0.0..=1000.0).contains(&watts) {
-                                    snap.power_w = Some(watts);
+                            let monotonic_dt = now.saturating_duration_since(prev_t);
+                            if !suspend_gap_detected(prev_bt, curr_boottime, monotonic_dt) {
+                                let dt = monotonic_dt.as_secs_f64();
+                                if dt > 0.0 && curr_uj >= prev_uj {
+                                    let watts = (curr_uj - prev_uj) as f64 / 1_000_000.0 / dt;
+                                    if watts.is_finite() && (0.0..=1000.0).contains(&watts) {
+                                        snap.power_w = Some(watts);
+                                    }
                                 }
                             }
                         }
                     }
                 }
                 if update_baseline {
-                    self.intel_prev_hwmon_energy = Some((card_path.to_path_buf(), curr_uj, now));
+                    self.intel_prev_hwmon_energy =
+                        Some((card_path.to_path_buf(), curr_uj, now, curr_boottime));
                 }
             } else {
                 self.intel_prev_hwmon_energy = None;
@@ -954,5 +974,132 @@ impl TelemetryCollector {
             igpu,
             dgpu,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::traits::MockSysfs;
+
+    #[test]
+    fn reset_energy_baselines_clears_cpu_rapl_and_intel_hwmon_baselines() {
+        let sysfs = Arc::new(MockSysfs::new());
+        let rapl_dir = PathBuf::from("/sys/class/powercap/intel-rapl:0");
+        sysfs.set_file(rapl_dir.join("name"), "package-0\n");
+        sysfs.set_file(rapl_dir.join("energy_uj"), "10000000\n");
+        sysfs.set_file(rapl_dir.join("max_energy_range_uj"), "262143328850\n");
+
+        let card_dir = PathBuf::from("/sys/class/drm/card0");
+        sysfs.set_file(card_dir.join("device/vendor"), "0x8086\n");
+        sysfs.set_file(card_dir.join("device/device"), "0x7d51\n");
+        sysfs.set_file(card_dir.join("device/hwmon/hwmon0/name"), "i915\n");
+        sysfs.set_file(
+            card_dir.join("device/hwmon/hwmon0/energy1_input"),
+            "5000000\n",
+        );
+
+        let config = TelemetryConfig {
+            sys_root: PathBuf::from("/"),
+            intel_card_path: Some(card_dir.clone()),
+            ..TelemetryConfig::default()
+        };
+        let history = Arc::new(MetricsHistoryStore::new());
+        let mut collector = TelemetryCollector::new(sysfs.clone(), config, history);
+
+        let t0 = Instant::now();
+        let s0 = collector.poll(t0, 1000);
+        assert!(s0.cpu.power_w.is_none());
+        assert!(s0.igpu.as_ref().and_then(|g| g.power_w).is_none());
+
+        // Advance 1s: +20W CPU, +5W iGPU.
+        sysfs.set_file(rapl_dir.join("energy_uj"), "30000000\n");
+        sysfs.set_file(
+            card_dir.join("device/hwmon/hwmon0/energy1_input"),
+            "10000000\n",
+        );
+        let t1 = t0 + Duration::from_secs(1);
+        let s1 = collector.poll(t1, 2000);
+        assert!((s1.cpu.power_w.unwrap() - 20.0).abs() < 1e-6);
+        assert!((s1.igpu.as_ref().unwrap().power_w.unwrap() - 5.0).abs() < 1e-6);
+
+        // Reset energy baselines (simulating suspend/resume hook).
+        collector.reset_energy_baselines();
+
+        // Huge jump right after reset must yield None instead of a spike.
+        sysfs.set_file(rapl_dir.join("energy_uj"), "530000000\n");
+        sysfs.set_file(
+            card_dir.join("device/hwmon/hwmon0/energy1_input"),
+            "210000000\n",
+        );
+        let t2 = t1 + Duration::from_secs(1);
+        let s2 = collector.poll(t2, 3000);
+        assert!(s2.cpu.power_w.is_none());
+        assert!(s2.igpu.as_ref().and_then(|g| g.power_w).is_none());
+
+        // Subsequent normal sample computes accurate deltas from the new baseline.
+        sysfs.set_file(rapl_dir.join("energy_uj"), "545000000\n");
+        sysfs.set_file(
+            card_dir.join("device/hwmon/hwmon0/energy1_input"),
+            "214000000\n",
+        );
+        let t3 = t2 + Duration::from_secs(1);
+        let s3 = collector.poll(t3, 4000);
+        assert!((s3.cpu.power_w.unwrap() - 15.0).abs() < 1e-6);
+        assert!((s3.igpu.as_ref().unwrap().power_w.unwrap() - 4.0).abs() < 1e-6);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn intel_hwmon_energy_resets_baseline_on_boottime_suspend_gap() {
+        let sysfs = Arc::new(MockSysfs::new());
+        let card_dir = PathBuf::from("/sys/class/drm/card0");
+        sysfs.set_file(card_dir.join("device/vendor"), "0x8086\n");
+        sysfs.set_file(card_dir.join("device/device"), "0x7d51\n");
+        sysfs.set_file(card_dir.join("device/hwmon/hwmon0/name"), "i915\n");
+        sysfs.set_file(
+            card_dir.join("device/hwmon/hwmon0/energy1_input"),
+            "5000000\n",
+        );
+
+        let config = TelemetryConfig {
+            sys_root: PathBuf::from("/"),
+            intel_card_path: Some(card_dir.clone()),
+            ..TelemetryConfig::default()
+        };
+        let history = Arc::new(MetricsHistoryStore::new());
+        let mut collector = TelemetryCollector::new(sysfs.clone(), config, history);
+
+        let t0 = Instant::now();
+        let curr_bt = read_boottime().expect("CLOCK_BOOTTIME available on Linux");
+        // Seed baseline with CLOCK_BOOTTIME 60s earlier than now while monotonic_dt will be 1s.
+        collector.intel_prev_hwmon_energy = Some((
+            card_dir.clone(),
+            5_000_000,
+            t0,
+            Some(curr_bt.saturating_sub(Duration::from_secs(60))),
+        ));
+
+        // Large energy delta across suspend gap must be suppressed and re-baselined.
+        sysfs.set_file(
+            card_dir.join("device/hwmon/hwmon0/energy1_input"),
+            "305000000\n",
+        );
+        let t1 = t0 + Duration::from_secs(1);
+        let s1 = collector.poll(t1, 2000);
+        assert!(
+            s1.igpu.as_ref().and_then(|g| g.power_w).is_none(),
+            "suspend gap must suppress hwmon power spike"
+        );
+
+        // Following normal sample (+6J over 1s) reports 6W from the reset baseline.
+        sysfs.set_file(
+            card_dir.join("device/hwmon/hwmon0/energy1_input"),
+            "311000000\n",
+        );
+        let t2 = t1 + Duration::from_secs(1);
+        let s2 = collector.poll(t2, 3000);
+        let watts = s2.igpu.as_ref().unwrap().power_w.unwrap();
+        assert!((watts - 6.0).abs() < 1e-6, "expected 6.0 W, got {watts}");
     }
 }

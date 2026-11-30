@@ -63,6 +63,75 @@ pub const GUID_PROCESSOR_PERF_BOOST_MODE: PowerGuid = PowerGuid::new(
     [0xA9, 0x60, 0x4F, 0x37, 0x49, 0xD4, 0x70, 0xC7],
 );
 
+/// Windows 11 hybrid CPU Class 1 (P-core) EPP (`{36687F9E-E3A5-4DBF-B1DC-15EB381C6864}`).
+pub const GUID_PROCESSOR_PERF_ENERGY_PREFERENCE1: PowerGuid = PowerGuid::new(
+    0x3668_7F9E,
+    0xE3A5,
+    0x4DBF,
+    [0xB1, 0xDC, 0x15, 0xEB, 0x38, 0x1C, 0x68, 0x64],
+);
+
+/// Windows 11 hybrid CPU Class 1 (P-core) minimum processor state (`{893DEE8E-2BEF-41E0-89C6-B55D0929964D}`).
+pub const GUID_PROCESSOR_THROTTLE_MINIMUM1: PowerGuid = PowerGuid::new(
+    0x893D_EE8E,
+    0x2BEF,
+    0x41E0,
+    [0x89, 0xC6, 0xB5, 0x5D, 0x09, 0x29, 0x96, 0x4D],
+);
+
+/// Windows 11 hybrid CPU Class 1 (P-core) maximum processor state (`{BC5038F7-23E0-4960-96DA-33ABAF5935ED}`).
+pub const GUID_PROCESSOR_THROTTLE_MAXIMUM1: PowerGuid = PowerGuid::new(
+    0xBC50_38F7,
+    0x23E0,
+    0x4960,
+    [0x96, 0xDA, 0x33, 0xAB, 0xAF, 0x59, 0x35, 0xED],
+);
+
+/// Windows 11 hybrid CPU Class 1 (P-core) maximum frequency in MHz (`{75B0AE3F-BCE0-45A7-8C89-C9611C25E101}`).
+pub const GUID_PROCESSOR_FREQUENCY_MAXIMUM1: PowerGuid = PowerGuid::new(
+    0x75B0_AE3F,
+    0xBCE0,
+    0x45A7,
+    [0x8C, 0x89, 0xC9, 0x61, 0x1C, 0x25, 0xE1, 0x01],
+);
+
+/// Windows 11 hybrid CPU Class 1 (P-core) boost mode (`{BE337238-0D82-4146-A960-4F3749D470C8}`).
+pub const GUID_PROCESSOR_PERF_BOOST_MODE1: PowerGuid = PowerGuid::new(
+    0xBE33_7238,
+    0x0D82,
+    0x4146,
+    [0xA9, 0x60, 0x4F, 0x37, 0x49, 0xD4, 0x70, 0xC8],
+);
+
+const WIN32_ERROR_FILE_NOT_FOUND: u32 = 2;
+
+fn class1_setting_guid(setting: PowerGuid) -> Option<PowerGuid> {
+    if setting == GUID_PROCESSOR_PERF_ENERGY_PREFERENCE {
+        Some(GUID_PROCESSOR_PERF_ENERGY_PREFERENCE1)
+    } else if setting == GUID_PROCESSOR_THROTTLE_MINIMUM {
+        Some(GUID_PROCESSOR_THROTTLE_MINIMUM1)
+    } else if setting == GUID_PROCESSOR_THROTTLE_MAXIMUM {
+        Some(GUID_PROCESSOR_THROTTLE_MAXIMUM1)
+    } else if setting == GUID_PROCESSOR_FREQUENCY_MAXIMUM {
+        Some(GUID_PROCESSOR_FREQUENCY_MAXIMUM1)
+    } else if setting == GUID_PROCESSOR_PERF_BOOST_MODE {
+        Some(GUID_PROCESSOR_PERF_BOOST_MODE1)
+    } else {
+        None
+    }
+}
+
+fn is_class1_absent_error(err: &WindowsPowerError) -> bool {
+    matches!(
+        err,
+        WindowsPowerError::Unsupported(_)
+            | WindowsPowerError::Win32Error {
+                code: WIN32_ERROR_FILE_NOT_FOUND,
+                ..
+            }
+    )
+}
+
 /// Active Windows power source selector (AC adapter vs. DC battery).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum WindowsPowerSource {
@@ -488,22 +557,89 @@ impl WindowsPowerController {
         setting: PowerGuid,
         value: u32,
     ) -> Result<(), WindowsPowerError> {
+        let class1 = class1_setting_guid(setting);
         self.transport.with_active_scheme(&mut |scheme| {
             let prev = scheme
                 .read_value_index(source, GUID_PROCESSOR_SETTINGS_SUBGROUP, setting)
                 .ok();
-            if prev == Some(value) {
+            let prev_c1 = match class1 {
+                Some(c1_guid) => {
+                    match scheme.read_value_index(source, GUID_PROCESSOR_SETTINGS_SUBGROUP, c1_guid)
+                    {
+                        Ok(v) => Some(v),
+                        Err(err) if is_class1_absent_error(&err) => None,
+                        Err(_) => None,
+                    }
+                }
+                None => None,
+            };
+            if prev == Some(value) && prev_c1.is_none_or(|v| v == value) {
                 return Ok(());
             }
-            scheme.write_value_index(source, GUID_PROCESSOR_SETTINGS_SUBGROUP, setting, value)?;
-            if let Err(err) = scheme.apply_scheme() {
-                if let Some(old) = prev {
-                    let _ = scheme.write_value_index(
+
+            let wrote_primary = if prev != Some(value) {
+                scheme.write_value_index(
+                    source,
+                    GUID_PROCESSOR_SETTINGS_SUBGROUP,
+                    setting,
+                    value,
+                )?;
+                true
+            } else {
+                false
+            };
+
+            let wrote_c1 = if let (Some(c1_guid), Some(old_c1)) = (class1, prev_c1) {
+                if old_c1 != value {
+                    match scheme.write_value_index(
                         source,
                         GUID_PROCESSOR_SETTINGS_SUBGROUP,
-                        setting,
-                        old,
-                    );
+                        c1_guid,
+                        value,
+                    ) {
+                        Ok(()) => true,
+                        Err(err) if is_class1_absent_error(&err) => false,
+                        Err(err) => {
+                            if wrote_primary {
+                                if let Some(old) = prev {
+                                    let _ = scheme.write_value_index(
+                                        source,
+                                        GUID_PROCESSOR_SETTINGS_SUBGROUP,
+                                        setting,
+                                        old,
+                                    );
+                                }
+                            }
+                            return Err(err);
+                        }
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            if let Err(err) = scheme.apply_scheme() {
+                if wrote_c1 {
+                    if let (Some(c1_guid), Some(old_c1)) = (class1, prev_c1) {
+                        let _ = scheme.write_value_index(
+                            source,
+                            GUID_PROCESSOR_SETTINGS_SUBGROUP,
+                            c1_guid,
+                            old_c1,
+                        );
+                    }
+                }
+                if wrote_primary {
+                    if let Some(old) = prev {
+                        let _ = scheme.write_value_index(
+                            source,
+                            GUID_PROCESSOR_SETTINGS_SUBGROUP,
+                            setting,
+                            old,
+                        );
+                    }
                 }
                 return Err(err);
             }
@@ -601,7 +737,29 @@ impl WindowsPowerController {
                     GUID_PROCESSOR_THROTTLE_MAXIMUM,
                 )
                 .ok();
-            if prev_min == Some(min_percent) && prev_max == Some(max_percent) {
+            let prev_min_c1 = match scheme.read_value_index(
+                source,
+                GUID_PROCESSOR_SETTINGS_SUBGROUP,
+                GUID_PROCESSOR_THROTTLE_MINIMUM1,
+            ) {
+                Ok(v) => Some(v),
+                Err(err) if is_class1_absent_error(&err) => None,
+                Err(_) => None,
+            };
+            let prev_max_c1 = match scheme.read_value_index(
+                source,
+                GUID_PROCESSOR_SETTINGS_SUBGROUP,
+                GUID_PROCESSOR_THROTTLE_MAXIMUM1,
+            ) {
+                Ok(v) => Some(v),
+                Err(err) if is_class1_absent_error(&err) => None,
+                Err(_) => None,
+            };
+            if prev_min == Some(min_percent)
+                && prev_max == Some(max_percent)
+                && prev_min_c1.is_none_or(|v| v == min_percent)
+                && prev_max_c1.is_none_or(|v| v == max_percent)
+            {
                 return Ok(());
             }
             let current_max = prev_max.unwrap_or(100);
@@ -619,56 +777,73 @@ impl WindowsPowerController {
                 ]
             };
 
-            let wrote1 = if p1 != Some(v1) {
-                scheme.write_value_index(source, GUID_PROCESSOR_SETTINGS_SUBGROUP, g1, v1)?;
-                true
+            let c1_max_first = min_percent > prev_max_c1.unwrap_or(100);
+            let [(c1_g1, c1_v1, c1_p1), (c1_g2, c1_v2, c1_p2)] = if c1_max_first {
+                [
+                    (GUID_PROCESSOR_THROTTLE_MAXIMUM1, max_percent, prev_max_c1),
+                    (GUID_PROCESSOR_THROTTLE_MINIMUM1, min_percent, prev_min_c1),
+                ]
             } else {
-                false
+                [
+                    (GUID_PROCESSOR_THROTTLE_MINIMUM1, min_percent, prev_min_c1),
+                    (GUID_PROCESSOR_THROTTLE_MAXIMUM1, max_percent, prev_max_c1),
+                ]
             };
 
-            let wrote2 = if p2 != Some(v2) {
+            let mut wrote: Vec<(PowerGuid, u32)> = Vec::with_capacity(4);
+            let rollback = |written: &[(PowerGuid, u32)]| {
+                // Roll back in reverse write order so min never transiently exceeds max.
+                for &(guid, old_val) in written.iter().rev() {
+                    let _ = scheme.write_value_index(
+                        source,
+                        GUID_PROCESSOR_SETTINGS_SUBGROUP,
+                        guid,
+                        old_val,
+                    );
+                }
+            };
+
+            if p1 != Some(v1) {
+                scheme.write_value_index(source, GUID_PROCESSOR_SETTINGS_SUBGROUP, g1, v1)?;
+                if let Some(old1) = p1 {
+                    wrote.push((g1, old1));
+                }
+            }
+
+            if p2 != Some(v2) {
                 if let Err(err) =
                     scheme.write_value_index(source, GUID_PROCESSOR_SETTINGS_SUBGROUP, g2, v2)
                 {
-                    if wrote1 {
-                        if let Some(old1) = p1 {
-                            let _ = scheme.write_value_index(
-                                source,
-                                GUID_PROCESSOR_SETTINGS_SUBGROUP,
-                                g1,
-                                old1,
-                            );
-                        }
-                    }
+                    rollback(&wrote);
                     return Err(err);
                 }
-                true
-            } else {
-                false
-            };
+                if let Some(old2) = p2 {
+                    wrote.push((g2, old2));
+                }
+            }
+
+            for (c1_guid, c1_val, c1_prev) in [(c1_g1, c1_v1, c1_p1), (c1_g2, c1_v2, c1_p2)] {
+                if let Some(old_c1) = c1_prev {
+                    if old_c1 != c1_val {
+                        match scheme.write_value_index(
+                            source,
+                            GUID_PROCESSOR_SETTINGS_SUBGROUP,
+                            c1_guid,
+                            c1_val,
+                        ) {
+                            Ok(()) => wrote.push((c1_guid, old_c1)),
+                            Err(err) if is_class1_absent_error(&err) => {}
+                            Err(err) => {
+                                rollback(&wrote);
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+            }
 
             if let Err(err) = scheme.apply_scheme() {
-                // Roll back in reverse write order so min never transiently exceeds max.
-                if wrote2 {
-                    if let Some(old2) = p2 {
-                        let _ = scheme.write_value_index(
-                            source,
-                            GUID_PROCESSOR_SETTINGS_SUBGROUP,
-                            g2,
-                            old2,
-                        );
-                    }
-                }
-                if wrote1 {
-                    if let Some(old1) = p1 {
-                        let _ = scheme.write_value_index(
-                            source,
-                            GUID_PROCESSOR_SETTINGS_SUBGROUP,
-                            g1,
-                            old1,
-                        );
-                    }
-                }
+                rollback(&wrote);
                 return Err(err);
             }
             Ok(())
@@ -943,3 +1118,151 @@ mod win32 {
 
 #[cfg(windows)]
 pub use win32::Win32PowerTransport;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_power_class1_hybrid_guids_mirror_writes_and_rollbacks() {
+        let transport = Arc::new(MockWindowsPowerTransport::new(true));
+        transport.seed_value(
+            WindowsPowerSource::Ac,
+            GUID_PROCESSOR_SETTINGS_SUBGROUP,
+            GUID_PROCESSOR_PERF_ENERGY_PREFERENCE1,
+            33,
+        );
+        transport.seed_value(
+            WindowsPowerSource::Ac,
+            GUID_PROCESSOR_SETTINGS_SUBGROUP,
+            GUID_PROCESSOR_THROTTLE_MINIMUM1,
+            5,
+        );
+        transport.seed_value(
+            WindowsPowerSource::Ac,
+            GUID_PROCESSOR_SETTINGS_SUBGROUP,
+            GUID_PROCESSOR_THROTTLE_MAXIMUM1,
+            100,
+        );
+        transport.seed_value(
+            WindowsPowerSource::Ac,
+            GUID_PROCESSOR_SETTINGS_SUBGROUP,
+            GUID_PROCESSOR_FREQUENCY_MAXIMUM1,
+            0,
+        );
+        transport.seed_value(
+            WindowsPowerSource::Ac,
+            GUID_PROCESSOR_SETTINGS_SUBGROUP,
+            GUID_PROCESSOR_PERF_BOOST_MODE1,
+            BoostMode::Aggressive.as_raw(),
+        );
+
+        let controller = WindowsPowerController::new(Arc::clone(&transport) as _);
+
+        controller
+            .set_epp_percent(WindowsPowerSource::Ac, 0)
+            .unwrap();
+        assert_eq!(
+            transport.get_value(
+                WindowsPowerSource::Ac,
+                GUID_PROCESSOR_SETTINGS_SUBGROUP,
+                GUID_PROCESSOR_PERF_ENERGY_PREFERENCE1
+            ),
+            Some(0)
+        );
+
+        controller
+            .set_throttle_bounds(WindowsPowerSource::Ac, 15, 85)
+            .unwrap();
+        assert_eq!(
+            transport.get_value(
+                WindowsPowerSource::Ac,
+                GUID_PROCESSOR_SETTINGS_SUBGROUP,
+                GUID_PROCESSOR_THROTTLE_MINIMUM1
+            ),
+            Some(15)
+        );
+        assert_eq!(
+            transport.get_value(
+                WindowsPowerSource::Ac,
+                GUID_PROCESSOR_SETTINGS_SUBGROUP,
+                GUID_PROCESSOR_THROTTLE_MAXIMUM1
+            ),
+            Some(85)
+        );
+
+        controller
+            .set_max_frequency_mhz(WindowsPowerSource::Ac, 4200)
+            .unwrap();
+        assert_eq!(
+            transport.get_value(
+                WindowsPowerSource::Ac,
+                GUID_PROCESSOR_SETTINGS_SUBGROUP,
+                GUID_PROCESSOR_FREQUENCY_MAXIMUM1
+            ),
+            Some(4200)
+        );
+
+        controller
+            .set_boost_mode(WindowsPowerSource::Ac, BoostMode::Disabled)
+            .unwrap();
+        assert_eq!(
+            transport.get_value(
+                WindowsPowerSource::Ac,
+                GUID_PROCESSOR_SETTINGS_SUBGROUP,
+                GUID_PROCESSOR_PERF_BOOST_MODE1
+            ),
+            Some(BoostMode::Disabled.as_raw())
+        );
+
+        // Verify rollback restores both Class 0 and Class 1 on apply failure.
+        struct FailApplyWrapper(Arc<MockWindowsPowerTransport>);
+        impl WindowsPowerTransport for FailApplyWrapper {
+            fn is_available(&self) -> bool {
+                self.0.is_available()
+            }
+            fn read_value_index(
+                &self,
+                source: WindowsPowerSource,
+                subgroup: PowerGuid,
+                setting: PowerGuid,
+            ) -> Result<u32, WindowsPowerError> {
+                self.0.read_value_index(source, subgroup, setting)
+            }
+            fn write_value_index(
+                &self,
+                source: WindowsPowerSource,
+                subgroup: PowerGuid,
+                setting: PowerGuid,
+                value: u32,
+            ) -> Result<(), WindowsPowerError> {
+                self.0.write_value_index(source, subgroup, setting, value)
+            }
+            fn apply_active_scheme(&self) -> Result<(), WindowsPowerError> {
+                Err(WindowsPowerError::Win32Error {
+                    api: "PowerSetActiveScheme",
+                    code: 5,
+                })
+            }
+        }
+        let failing =
+            WindowsPowerController::new(Arc::new(FailApplyWrapper(Arc::clone(&transport))));
+        assert!(failing.set_epp_percent(WindowsPowerSource::Ac, 50).is_err());
+        assert_eq!(
+            transport.get_value(
+                WindowsPowerSource::Ac,
+                GUID_PROCESSOR_SETTINGS_SUBGROUP,
+                GUID_PROCESSOR_PERF_ENERGY_PREFERENCE
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            transport.get_value(
+                WindowsPowerSource::Ac,
+                GUID_PROCESSOR_SETTINGS_SUBGROUP,
+                GUID_PROCESSOR_PERF_ENERGY_PREFERENCE1
+            ),
+            Some(0)
+        );
+    }
+}

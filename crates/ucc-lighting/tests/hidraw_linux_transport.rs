@@ -481,6 +481,7 @@ fn ite_lightbar_zones_lid_logo_and_ec_power_hook() {
         product_id: ITE_LIGHTBAR_PRODUCT_ID_5ZONE,
         path: "/dev/hidraw4".to_string(),
     }]));
+    mock_7000.set_feature_response("/dev/hidraw4", 0xA2, vec![0xA2, 0x04, 0, 0, 0, 0, 0, 0]);
     let transport_7000 =
         UniwillHidTransport::new(Arc::clone(&mock_7000) as _).with_ec_lightbar_power_hook(hook);
 
@@ -557,6 +558,7 @@ fn lightbar_controller_over_hid_preserves_all_5_animations_and_flash_stays_off()
         product_id: ITE_LIGHTBAR_PRODUCT_ID_5ZONE,
         path: "/dev/hidraw4".to_string(),
     }]));
+    mock_hid.set_feature_response("/dev/hidraw4", 0xA2, vec![0xA2, 0x04, 0, 0, 0, 0, 0, 0]);
     let ec_events: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
     let ec_cb = Arc::clone(&ec_events);
     let transport = Arc::new(

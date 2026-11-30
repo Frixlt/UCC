@@ -104,11 +104,23 @@ fn index_only_driver_rejects_multiple_gpus_even_when_all_active() {
 fn bdf_lookup_allows_explicit_target_when_another_gpu_is_suspended() {
     let _lock = NVML_REMEDIATION_MUTEX.lock().unwrap();
     let lib_dir = tempfile::tempdir().unwrap();
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extra-fixtures/nvml.c");
+    let src = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../extra-fixtures/nvml.c")
+        .canonicalize()
+        .unwrap();
+    let wrapper = lib_dir.path().join("nvml_with_flags_wrapper.c");
+    fs::write(
+        &wrapper,
+        format!(
+            "#include \"{}\"\nunsigned int nvmlInitWithFlags(unsigned int flags) {{ (void)flags; return nvmlInit_v2(); }}\n",
+            src.display()
+        ),
+    )
+    .unwrap();
     let so_path = lib_dir.path().join("libnvidia-ml.so.1");
     assert!(Command::new("cc")
         .args(["-shared", "-fPIC", "-DAUDIT_WITH_BDF"])
-        .arg(&src)
+        .arg(&wrapper)
         .arg("-o")
         .arg(&so_path)
         .status()
