@@ -136,6 +136,12 @@ pub(crate) const fn ec_write_mask(addr: u16) -> u8 {
         0x0743 => 0x07,
         // ONLY BIT(4) Fn Lock.
         0x074E => 0x10,
+        // ONLY BIT(7..4) (UFME/BOOST/HIGH/TBME); preserve BIT(3..0) against concurrent EC RMW.
+        0x0751 => 0xF0,
+        // ONLY BIT(4) USB Sleep Charging + BIT(0) WinLock trigger; preserve active EC trigger flags BIT(7,5,3,2,1).
+        0x0767 => 0x11,
+        // ONLY BIT(4) lid logo commit trigger; preserve BIT(7..5) level/mode and BIT(3..0) EC status flags.
+        0x078C => 0x10,
         // BIT(6) touchpad toggle + BIT(5..4) battery mode; preserve BIT(3) & BIT(1) OVERBOOST_DYN_TEMP_OFF.
         0x07A6 => 0x70,
         // BIT(7..5) lid logo brightness + BIT(0) logo exists; preserve BIT(4..1).
@@ -375,6 +381,9 @@ mod tests {
         assert_eq!(ec_write_mask(0x0741), 0x0D); // BIT(0,2,3); protects BIT(5) FAN_ABNORMAL
         assert_eq!(ec_write_mask(0x0743), 0x07); // ONLY BIT(2..0) cTGP/DB enable
         assert_eq!(ec_write_mask(0x074E), 0x10); // ONLY BIT(4) Fn Lock
+        assert_eq!(ec_write_mask(0x0751), 0xF0); // ONLY BIT(7..4) UFME/BOOST/HIGH/TBME; protects BIT(3..0)
+        assert_eq!(ec_write_mask(0x0767), 0x11); // ONLY BIT(4) USB sleep charge + BIT(0) WinLock; protects EC triggers
+        assert_eq!(ec_write_mask(0x078C), 0x10); // ONLY BIT(4) lid logo commit; protects BIT(7..5) & BIT(3..0)
         assert_eq!(ec_write_mask(0x07A6), 0x70); // BIT(6) touchpad + BIT(5..4) battery mode; protects BIT(3) & BIT(1)
         assert_eq!(ec_write_mask(0x07AB), 0xE1); // BIT(7..5) logo brightness + BIT(0) exists; protects BIT(4..1)
         assert_eq!(ec_write_mask(0x07B9), 0x7F); // Bits 6..0 writable; BIT(7) force-cleared
@@ -446,10 +455,41 @@ mod tests {
             0x12
         );
 
-        // All other allowlisted registers receive full 0xFF write mask.
+        // Verify RMW math preserves 0x0751 BIT(3..0) when updating UFME/BOOST/HIGH/TBME
+        assert_eq!(
+            apply_ec_rmw(
+                0x45,
+                ec_write_mask(0x0751),
+                ec_write_clear_mask(0x0751),
+                0x80
+            ),
+            0x85
+        );
+        // Verify RMW math preserves 0x0767 EC trigger flags (e.g. BIT(2)/BIT(5)) when toggling BIT(4) or BIT(0)
+        assert_eq!(
+            apply_ec_rmw(
+                0x24,
+                ec_write_mask(0x0767),
+                ec_write_clear_mask(0x0767),
+                0x11
+            ),
+            0x35
+        );
+        // Verify RMW math preserves 0x078C BIT(7..5) level/mode and BIT(3..0) flags on blind 0x10 commit
+        assert_eq!(
+            apply_ec_rmw(
+                0xA3,
+                ec_write_mask(0x078C),
+                ec_write_clear_mask(0x078C),
+                0x10
+            ),
+            0xB3
+        );
+
+        // All other allowlisted registers receive full 0xFF write mask (incl. 0x0786/0x0787 whose BIT(7) is enable).
         for addr in [
-            0x0706, 0x0746, 0x0748, 0x0751, 0x0752, 0x0767, 0x0783, 0x0787, 0x07D0, 0x07E2, 0x07E3,
-            0x07E4, 0x07E5, 0x0F00, 0x0F5F, 0x1804, 0x1809,
+            0x0706, 0x0746, 0x0748, 0x0752, 0x0783, 0x0786, 0x0787, 0x07D0, 0x07E2, 0x07E3, 0x07E4,
+            0x07E5, 0x0F00, 0x0F5F, 0x1804, 0x1809,
         ] {
             assert_eq!(
                 ec_write_mask(addr),

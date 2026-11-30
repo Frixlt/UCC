@@ -1996,13 +1996,19 @@ impl PlatformBackend for UwccBackend {
             self.transport.ec_write(uwcc_ec_reg::LOGO_B, scale(b))?;
             self.transport
                 .ec_write(uwcc_ec_reg::LOGO_BRIGHTNESS, preserved_low | br_bits)?;
-            self.transport
-                .ec_write(uwcc_ec_reg::LOGO_COMMIT, uwcc_ec_reg::LOGO_COMMIT_VAL)
+            let prev_commit = self.transport.ec_read(uwcc_ec_reg::LOGO_COMMIT)?;
+            self.transport.ec_write(
+                uwcc_ec_reg::LOGO_COMMIT,
+                prev_commit | uwcc_ec_reg::LOGO_COMMIT_VAL,
+            )
         } else {
             self.transport
                 .ec_write(uwcc_ec_reg::LOGO_BRIGHTNESS, preserved_low)?;
-            self.transport
-                .ec_write(uwcc_ec_reg::LOGO_COMMIT, uwcc_ec_reg::LOGO_COMMIT_VAL)
+            let prev_commit = self.transport.ec_read(uwcc_ec_reg::LOGO_COMMIT)?;
+            self.transport.ec_write(
+                uwcc_ec_reg::LOGO_COMMIT,
+                prev_commit | uwcc_ec_reg::LOGO_COMMIT_VAL,
+            )
         }
     }
 

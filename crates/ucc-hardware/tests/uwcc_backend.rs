@@ -1616,12 +1616,17 @@ fn uwcc_backend_charging_profile_rmw_ctgp_and_lid_logo_ec_sequence() {
     assert_eq!(transport.get_reg(0x07C5), Some(0x08));
     assert_eq!(transport.get_reg(0x078C), Some(0x10));
 
-    // When Whisper Mode BIT(6) is set in 0x07C5, lid logo MUST NOT clobber 0x07C5.
+    // When Whisper Mode BIT(6) is set in 0x07C5, lid logo MUST NOT clobber 0x07C5,
+    // and 0x078C commit MUST preserve EC level/status bits outside BIT(4).
     transport.set_reg(0x07C5, 0x48);
+    transport.set_reg(0x078C, 0xA3);
     platform.set_lid_logo_ec(true, 255, 0, 0, 255).unwrap();
     assert_eq!(transport.get_reg(0x07C5), Some(0x48));
+    assert_eq!(transport.get_reg(0x078C), Some(0xB3));
+    transport.set_reg(0x078C, 0x62);
     platform.set_lid_logo_ec(false, 0, 0, 0, 0).unwrap();
     assert_eq!(transport.get_reg(0x07C5), Some(0x48));
+    assert_eq!(transport.get_reg(0x078C), Some(0x72));
 
     // Hardware without LOGO_EXISTS_BIT rejects set_lid_logo_ec without forging bit 0.
     transport.set_reg(0x07AB, 0x00);
