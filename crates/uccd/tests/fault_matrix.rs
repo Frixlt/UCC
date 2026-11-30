@@ -311,7 +311,9 @@ async fn m8_7_case_4_dbus_client_disconnect_evicts_power_request_and_allows_reco
     runtime.shutdown(Duration::from_secs(1)).await;
 }
 
-struct SlowControlAuthorizer;
+struct SlowControlAuthorizer {
+    delayed: Arc<AtomicBool>,
+}
 
 impl Authorizer for SlowControlAuthorizer {
     fn check_auth<'a>(
@@ -320,8 +322,10 @@ impl Authorizer for SlowControlAuthorizer {
         _sender: Option<&'a str>,
         action: AuthAction,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+        let delayed = Arc::clone(&self.delayed);
         Box::pin(async move {
-            if action == AuthAction::Control {
+            if matches!(action, AuthAction::Control | AuthAction::ManageHardware) {
+                delayed.store(true, Ordering::SeqCst);
                 tokio::time::sleep(Duration::from_millis(350)).await;
             }
             true
@@ -336,11 +340,14 @@ async fn m8_7_case_5_slow_authorization_does_not_block_concurrent_read_rpcs() {
     let (backend, _) = build_backend_with_sysfs(root.path(), DeviceVendor::Uniwill, sysfs);
     let conn = zbus::Connection::session().await.unwrap();
     let bus_name = next_bus_name("slow_auth");
+    let delayed = Arc::new(AtomicBool::new(false));
     let runtime = DaemonRuntime::start_on_connection(
         conn.clone(),
         bus_name.clone(),
         backend,
-        Arc::new(SlowControlAuthorizer),
+        Arc::new(SlowControlAuthorizer {
+            delayed: Arc::clone(&delayed),
+        }),
         false,
     )
     .await
@@ -373,6 +380,10 @@ async fn m8_7_case_5_slow_authorization_does_not_block_concurrent_read_rpcs() {
         t0.elapsed()
     );
     assert!(slow_task.await.unwrap().unwrap());
+    assert!(
+        delayed.load(Ordering::SeqCst),
+        "slow auth branch must have executed"
+    );
     runtime.shutdown(Duration::from_secs(1)).await;
 }
 

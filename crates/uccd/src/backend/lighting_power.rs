@@ -823,53 +823,65 @@ impl LiveUccdBackend {
         }
 
         let passive_mode = self.is_vendor_unsupported();
-        let (prev_kb, blanked_under_lid, write_res, my_seq, my_settings_seq) = if passive_mode {
-            (None, false, Ok(()), None, None)
-        } else {
-            let (blank_kbd_on_lid_close, _) = self.effective_lid_lighting_policy();
-            let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
-            if !ctrl.is_available() {
-                if let Err(err) = ctrl.init() {
-                    tracing::warn!(
-                        "set_keyboard_backlight_states_json: keyboard init failed: {err}"
-                    );
+        let (prev_kb, post_kb, blanked_under_lid, write_res, my_seq, my_settings_seq) =
+            if passive_mode {
+                (None, None, false, Ok(()), None, None)
+            } else {
+                let (blank_kbd_on_lid_close, _) = self.effective_lid_lighting_policy();
+                let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
+                if !ctrl.is_available() {
+                    if let Err(err) = ctrl.init() {
+                        tracing::warn!(
+                            "set_keyboard_backlight_states_json: keyboard init failed: {err}"
+                        );
+                    }
                 }
-            }
-            let prev_kb = if ucc_config::is_read_only_preview() {
-                None
-            } else {
-                ctrl.snapshot_hardware_state().map(|hw| {
-                    let lid_saved = self.lock_mutex(&self.lid_saved_keyboard_states).clone();
-                    (hw, lid_saved)
-                })
-            };
-            let blanked_under_lid = self.is_lid_closed() && blank_kbd_on_lid_close;
-            self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
-            let write_res = if blanked_under_lid {
-                let dark = Self::blanked_keyboard_states(&states);
-                ctrl.apply_states(&dark)
-            } else {
-                ctrl.apply_states(&states)
-            };
-            let my_settings_seq = if write_res.is_ok() {
-                if blanked_under_lid {
-                    *self.lock_mutex(&self.lid_saved_keyboard_states) = Some(states.clone());
+                let prev_kb = if ucc_config::is_read_only_preview() {
+                    None
                 } else {
-                    *self.lock_mutex(&self.lid_saved_keyboard_states) = None;
-                }
-                Some(self.kb_settings_commit_seq.fetch_add(1, Ordering::SeqCst) + 1)
-            } else {
-                None
+                    ctrl.snapshot_hardware_state().map(|hw| {
+                        let lid_saved = self.lock_mutex(&self.lid_saved_keyboard_states).clone();
+                        (hw, lid_saved)
+                    })
+                };
+                let blanked_under_lid = self.is_lid_closed() && blank_kbd_on_lid_close;
+                self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
+                let write_res = if blanked_under_lid {
+                    let dark = Self::blanked_keyboard_states(&states);
+                    ctrl.apply_states(&dark)
+                } else {
+                    ctrl.apply_states(&states)
+                };
+                let (my_settings_seq, post_kb) = if write_res.is_ok() {
+                    let saved_lid = if blanked_under_lid {
+                        *self.lock_mutex(&self.lid_saved_keyboard_states) = Some(states.clone());
+                        Some(states.clone())
+                    } else {
+                        *self.lock_mutex(&self.lid_saved_keyboard_states) = None;
+                        None
+                    };
+                    let post_snap = if !ucc_config::is_read_only_preview() {
+                        ctrl.snapshot_hardware_state().map(|hw| (hw, saved_lid))
+                    } else {
+                        None
+                    };
+                    (
+                        Some(self.kb_settings_commit_seq.fetch_add(1, Ordering::SeqCst) + 1),
+                        post_snap,
+                    )
+                } else {
+                    (None, None)
+                };
+                let my_seq = self.kb_write_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                (
+                    prev_kb,
+                    post_kb,
+                    blanked_under_lid,
+                    write_res,
+                    Some(my_seq),
+                    my_settings_seq,
+                )
             };
-            let my_seq = self.kb_write_seq.fetch_add(1, Ordering::SeqCst) + 1;
-            (
-                prev_kb,
-                blanked_under_lid,
-                write_res,
-                Some(my_seq),
-                my_settings_seq,
-            )
-        };
         if let Err(err) = write_res {
             tracing::warn!(
                 "set_keyboard_backlight_states_json rejected: ctrl.apply_states failed: {err}"
@@ -935,10 +947,12 @@ impl LiveUccdBackend {
                 if let Some(ref updated) = updated_profile {
                     self.sync_latest_committed_profile(updated);
                 }
-                if let Some(snap) = self.snapshot_keyboard_rollback() {
+                if let Some(ref snap) = post_kb {
                     let mut latest = self.lock_mutex(&self.latest_committed_profile);
-                    if let Some(ref mut rec) = *latest {
-                        rec.hw_kb = Some(snap);
+                    if !is_superseded() {
+                        if let Some(ref mut rec) = *latest {
+                            rec.hw_kb = Some(snap.clone());
+                        }
                     }
                 }
             },
