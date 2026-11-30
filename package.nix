@@ -13,7 +13,7 @@
   pkg-config,
   libxcb-cursor,
   systemdMinimal,
-  makeWrapper,
+  makeBinaryWrapper,
   tuxedo-drivers ? null,
   src ? ./., # default to the source tree containing this file
   version ? "1.0.0-rc1",
@@ -74,7 +74,7 @@ stdenv.mkDerivation {
   src = filteredSrc;
 
   cargoDeps = rustPlatform.importCargoLock {
-    lockFile = "${src}/Cargo.lock";
+    lockFile = if lib.isPath src then src + "/Cargo.lock" else "${src}/Cargo.lock";
   };
 
   nativeBuildInputs = [
@@ -84,7 +84,7 @@ stdenv.mkDerivation {
     rustc
     rustPlatform.cargoSetupHook
     pkg-config
-    makeWrapper
+    makeBinaryWrapper
     kdePackages.wrapQtAppsHook
   ];
 
