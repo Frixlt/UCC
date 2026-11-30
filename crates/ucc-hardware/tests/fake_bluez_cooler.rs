@@ -8,6 +8,55 @@ use ucc_hardware::BluezCoolerClient;
 use zbus::zvariant::Value;
 use zbus::{connection, interface};
 
+/// Spawns an isolated `dbus-daemon --session --print-address` instance for the duration of a test
+/// so BlueZ D-Bus tests work without `dbus-run-session` and never touch the host session bus.
+struct PrivateDbusSession {
+    child: std::process::Child,
+    address: String,
+}
+
+impl PrivateDbusSession {
+    fn start() -> Self {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+
+        let mut child = Command::new("dbus-daemon")
+            .args(["--session", "--print-address=1", "--nofork"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("failed to spawn private dbus-daemon --session");
+
+        let stdout = child
+            .stdout
+            .take()
+            .expect("dbus-daemon stdout pipe missing");
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        reader
+            .read_line(&mut line)
+            .expect("failed to read address from private dbus-daemon");
+        let address = line.trim().to_string();
+        assert!(
+            !address.is_empty(),
+            "dbus-daemon --session --print-address returned empty address"
+        );
+        Self { child, address }
+    }
+
+    fn address(&self) -> &str {
+        &self.address
+    }
+}
+
+impl Drop for PrivateDbusSession {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 /// Mock implementation of BlueZ Device1 interface
 struct MockBluezDevice {
     connected: Arc<AtomicBool>,
@@ -117,9 +166,10 @@ async fn test_fake_bluez_gatt_service_and_characteristics() {
         hang_start_notify: false,
     };
 
-    // Connect to the session bus with a test service name
+    // Connect to a private D-Bus session daemon with a test service name
+    let _dbus = PrivateDbusSession::start();
     let bus_name = "org.test.bluez.watercooler";
-    let server_conn = connection::Builder::session()
+    let server_conn = connection::Builder::address(_dbus.address())
         .unwrap()
         .name(bus_name)
         .unwrap()
@@ -127,7 +177,7 @@ async fn test_fake_bluez_gatt_service_and_characteristics() {
         .await
         .unwrap();
 
-    let client_conn = connection::Builder::session()
+    let client_conn = connection::Builder::address(_dbus.address())
         .unwrap()
         .build()
         .await
@@ -259,7 +309,7 @@ impl MockObjectManager {
         let mut dev_ifaces = HashMap::new();
         dev_ifaces.insert("org.bluez.Device1".into(), dev_props);
         root.insert(
-            OwnedObjectPath::try_from("/org/bluez/hci0/dev_DE_C9_A0_A9_FC_84").unwrap(),
+            OwnedObjectPath::try_from("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01").unwrap(),
             dev_ifaces,
         );
 
@@ -277,7 +327,7 @@ impl MockObjectManager {
         let mut tx_ifaces = HashMap::new();
         tx_ifaces.insert("org.bluez.GattCharacteristic1".into(), tx_props);
         root.insert(
-            OwnedObjectPath::try_from("/org/bluez/hci0/dev_DE_C9_A0_A9_FC_84/service001/char002")
+            OwnedObjectPath::try_from("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01/service001/char002")
                 .unwrap(),
             tx_ifaces,
         );
@@ -292,7 +342,7 @@ impl MockObjectManager {
         let mut rx_ifaces = HashMap::new();
         rx_ifaces.insert("org.bluez.GattCharacteristic1".into(), rx_props);
         root.insert(
-            OwnedObjectPath::try_from("/org/bluez/hci0/dev_DE_C9_A0_A9_FC_84/service001/char003")
+            OwnedObjectPath::try_from("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01/service001/char003")
                 .unwrap(),
             rx_ifaces,
         );
@@ -308,8 +358,9 @@ async fn production_bluez_client_discovers_connects_and_drives_cooler_controller
     let written_packets = Arc::new(Mutex::new(Vec::new()));
     let notifying = Arc::new(AtomicBool::new(false));
 
+    let _dbus = PrivateDbusSession::start();
     let bus_name = "org.test.bluez.production.stand";
-    let server_conn = connection::Builder::session()
+    let server_conn = connection::Builder::address(_dbus.address())
         .unwrap()
         .name(bus_name)
         .unwrap()
@@ -317,7 +368,7 @@ async fn production_bluez_client_discovers_connects_and_drives_cooler_controller
         .await
         .unwrap();
 
-    let client_conn = connection::Builder::session()
+    let client_conn = connection::Builder::address(_dbus.address())
         .unwrap()
         .build()
         .await
@@ -329,7 +380,7 @@ async fn production_bluez_client_discovers_connects_and_drives_cooler_controller
             "/",
             MockObjectManager {
                 dev_name: "CoolingSystem LCT22002".into(),
-                address: "DE:C9:A0:A9:FC:84".into(),
+                address: "AA:BB:CC:DD:EE:01".into(),
                 connected: connected.clone(),
                 require_connected_for_gatt: false,
                 hang_when_connected: false,
@@ -340,7 +391,7 @@ async fn production_bluez_client_discovers_connects_and_drives_cooler_controller
     server_conn
         .object_server()
         .at(
-            "/org/bluez/hci0/dev_DE_C9_A0_A9_FC_84",
+            "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01",
             MockBluezDevice {
                 connected: connected.clone(),
                 connect_calls: connect_calls.clone(),
@@ -351,7 +402,7 @@ async fn production_bluez_client_discovers_connects_and_drives_cooler_controller
     server_conn
         .object_server()
         .at(
-            "/org/bluez/hci0/dev_DE_C9_A0_A9_FC_84/service001/char002",
+            "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01/service001/char002",
             MockTxCharacteristic {
                 written_packets: written_packets.clone(),
             },
@@ -361,7 +412,7 @@ async fn production_bluez_client_discovers_connects_and_drives_cooler_controller
     server_conn
         .object_server()
         .at(
-            "/org/bluez/hci0/dev_DE_C9_A0_A9_FC_84/service001/char003",
+            "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01/service001/char003",
             MockRxCharacteristic {
                 notifying: notifying.clone(),
                 hang_start_notify: false,
@@ -438,8 +489,9 @@ async fn connects_to_a_cooler_whose_gatt_appears_after_connect() {
     let written_packets = Arc::new(Mutex::new(Vec::new()));
     let notifying = Arc::new(AtomicBool::new(false));
 
+    let _dbus = PrivateDbusSession::start();
     let bus_name = "org.test.bluez.postconnect.stand";
-    let server_conn = connection::Builder::session()
+    let server_conn = connection::Builder::address(_dbus.address())
         .unwrap()
         .name(bus_name)
         .unwrap()
@@ -447,7 +499,7 @@ async fn connects_to_a_cooler_whose_gatt_appears_after_connect() {
         .await
         .unwrap();
 
-    let client_conn = connection::Builder::session()
+    let client_conn = connection::Builder::address(_dbus.address())
         .unwrap()
         .build()
         .await
@@ -459,7 +511,7 @@ async fn connects_to_a_cooler_whose_gatt_appears_after_connect() {
             "/",
             MockObjectManager {
                 dev_name: "CoolingSystem LCT22002".into(),
-                address: "DE:C9:A0:A9:FC:84".into(),
+                address: "AA:BB:CC:DD:EE:01".into(),
                 connected: connected.clone(),
                 require_connected_for_gatt: true,
                 hang_when_connected: false,
@@ -470,7 +522,7 @@ async fn connects_to_a_cooler_whose_gatt_appears_after_connect() {
     server_conn
         .object_server()
         .at(
-            "/org/bluez/hci0/dev_DE_C9_A0_A9_FC_84",
+            "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01",
             MockBluezDevice {
                 connected: connected.clone(),
                 connect_calls: connect_calls.clone(),
@@ -481,7 +533,7 @@ async fn connects_to_a_cooler_whose_gatt_appears_after_connect() {
     server_conn
         .object_server()
         .at(
-            "/org/bluez/hci0/dev_DE_C9_A0_A9_FC_84/service001/char002",
+            "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01/service001/char002",
             MockTxCharacteristic {
                 written_packets: written_packets.clone(),
             },
@@ -491,7 +543,7 @@ async fn connects_to_a_cooler_whose_gatt_appears_after_connect() {
     server_conn
         .object_server()
         .at(
-            "/org/bluez/hci0/dev_DE_C9_A0_A9_FC_84/service001/char003",
+            "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01/service001/char003",
             MockRxCharacteristic {
                 notifying: notifying.clone(),
                 hang_start_notify: false,
@@ -533,16 +585,17 @@ async fn connects_to_a_cooler_whose_gatt_appears_after_connect() {
 async fn gatt_resolution_timeout_includes_the_dbus_rpc() {
     let connected = Arc::new(AtomicBool::new(false));
     let connect_calls = Arc::new(AtomicU32::new(0));
+    let _dbus = PrivateDbusSession::start();
     let bus_name = "org.test.bluez.timeout.stand";
 
-    let server_conn = connection::Builder::session()
+    let server_conn = connection::Builder::address(_dbus.address())
         .unwrap()
         .name(bus_name)
         .unwrap()
         .build()
         .await
         .unwrap();
-    let client_conn = connection::Builder::session()
+    let client_conn = connection::Builder::address(_dbus.address())
         .unwrap()
         .build()
         .await
@@ -554,7 +607,7 @@ async fn gatt_resolution_timeout_includes_the_dbus_rpc() {
             "/",
             MockObjectManager {
                 dev_name: "CoolingSystem LCT22002".into(),
-                address: "DE:C9:A0:A9:FC:84".into(),
+                address: "AA:BB:CC:DD:EE:01".into(),
                 connected: connected.clone(),
                 require_connected_for_gatt: true,
                 hang_when_connected: true,
@@ -565,7 +618,7 @@ async fn gatt_resolution_timeout_includes_the_dbus_rpc() {
     server_conn
         .object_server()
         .at(
-            "/org/bluez/hci0/dev_DE_C9_A0_A9_FC_84",
+            "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01",
             MockBluezDevice {
                 connected: connected.clone(),
                 connect_calls: connect_calls.clone(),
@@ -596,16 +649,17 @@ async fn start_notify_timeout_obeys_gatt_deadline() {
     let connect_calls = Arc::new(AtomicU32::new(0));
     let written_packets = Arc::new(Mutex::new(Vec::new()));
     let notifying = Arc::new(AtomicBool::new(false));
+    let _dbus = PrivateDbusSession::start();
     let bus_name = "org.test.bluez.notify_timeout.stand";
 
-    let server_conn = connection::Builder::session()
+    let server_conn = connection::Builder::address(_dbus.address())
         .unwrap()
         .name(bus_name)
         .unwrap()
         .build()
         .await
         .unwrap();
-    let client_conn = connection::Builder::session()
+    let client_conn = connection::Builder::address(_dbus.address())
         .unwrap()
         .build()
         .await
@@ -617,7 +671,7 @@ async fn start_notify_timeout_obeys_gatt_deadline() {
             "/",
             MockObjectManager {
                 dev_name: "CoolingSystem LCT22002".into(),
-                address: "DE:C9:A0:A9:FC:84".into(),
+                address: "AA:BB:CC:DD:EE:01".into(),
                 connected: connected.clone(),
                 require_connected_for_gatt: false,
                 hang_when_connected: false,
@@ -628,7 +682,7 @@ async fn start_notify_timeout_obeys_gatt_deadline() {
     server_conn
         .object_server()
         .at(
-            "/org/bluez/hci0/dev_DE_C9_A0_A9_FC_84",
+            "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01",
             MockBluezDevice {
                 connected: connected.clone(),
                 connect_calls: connect_calls.clone(),
@@ -639,7 +693,7 @@ async fn start_notify_timeout_obeys_gatt_deadline() {
     server_conn
         .object_server()
         .at(
-            "/org/bluez/hci0/dev_DE_C9_A0_A9_FC_84/service001/char002",
+            "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01/service001/char002",
             MockTxCharacteristic {
                 written_packets: written_packets.clone(),
             },
@@ -649,7 +703,7 @@ async fn start_notify_timeout_obeys_gatt_deadline() {
     server_conn
         .object_server()
         .at(
-            "/org/bluez/hci0/dev_DE_C9_A0_A9_FC_84/service001/char003",
+            "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01/service001/char003",
             MockRxCharacteristic {
                 notifying: notifying.clone(),
                 hang_start_notify: true,

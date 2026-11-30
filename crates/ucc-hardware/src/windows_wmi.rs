@@ -9,9 +9,14 @@
 
 use crate::detection::{DeviceCapabilities, DeviceVendor};
 use crate::platform::{PlatformBackend, PlatformBackendKind, PlatformCapabilities, PlatformError};
+use crate::uwcc::ramfan::{
+    encode_fan_table, flags as ramfan_flags, reg as ramfan_reg, EncodedRamFanTable, RamFanCurve,
+    RamFanPoint, RAMFAN_MAX_TEMP_C, RAMFAN_POINTS,
+};
+use crate::uwcc::uwcc_ec_reg;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// WMI namespace hosting Windows built-in `wmiacpi.sys` ACPI WMI classes.
 pub const WMI_NAMESPACE: &str = r"root\WMI";
@@ -387,13 +392,37 @@ impl Default for WmiPlatformLimits {
     }
 }
 
+const PROJECT_ID_UNSET: u16 = u16::MAX;
+const CHASSIS_PROJECT_0X1A_BYTE: u8 = 0x1A;
+
+/// Snapshot of Uniwill `0x1A` Custom mode registers mutated during a critical section, used for
+/// deterministic reverse-order rollback on error.
+#[derive(Debug, Default, Clone, Copy)]
+struct CustomMode0x1aSnapshot {
+    prev_ap_oem: Option<u8>,
+    prev_ctrl: Option<u8>,
+    prev_cume: Option<u8>,
+    prev_0706: Option<u8>,
+    prev_fan_mode: Option<u8>,
+}
+
 /// [`PlatformBackend`] driven over [`WmiEcTransport`] (Windows driverless `wmiacpi.sys` path).
 pub struct WindowsWmiEcBackend {
     transport: Arc<dyn WmiEcTransport>,
     limits: WmiPlatformLimits,
     caps: PlatformCapabilities,
+    /// Serializes EC read-modify-write and multi-register read/write/rollback critical sections.
+    ec_lock: Mutex<()>,
     /// Cached tri-state for EC `0x0727` `BIT(7)` (PL4D): `0` = unset, `1` = false, `2` = true.
     pl4_doubled: AtomicU8,
+    /// Lazily cached EC `0x0740` project ID (`u16::MAX` = unset), populated under `ec_lock`.
+    project_id_cache: AtomicU16,
+    /// Lazily cached EC `0x078E BIT(6)` RamFan 1.5 capability (`0` = unset, `1` = false, `2` = true).
+    ramfan_supported_cache: AtomicU8,
+    /// Tracked manual fan targets `[cpu, gpu]` for Uniwill `0x1A` combined RamFan/boost control.
+    manual_fan_targets: Mutex<[Option<u8>; 2]>,
+    /// Tracks explicit `set_fan_boost(true)` state on Uniwill `0x1A`.
+    explicit_fan_boost: AtomicBool,
 }
 
 impl WindowsWmiEcBackend {
@@ -419,8 +448,17 @@ impl WindowsWmiEcBackend {
             transport,
             limits,
             caps,
+            ec_lock: Mutex::new(()),
             pl4_doubled: AtomicU8::new(0),
+            project_id_cache: AtomicU16::new(PROJECT_ID_UNSET),
+            ramfan_supported_cache: AtomicU8::new(0),
+            manual_fan_targets: Mutex::new([None, None]),
+            explicit_fan_boost: AtomicBool::new(false),
         }
+    }
+
+    fn lock_ec(&self) -> MutexGuard<'_, ()> {
+        self.ec_lock.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn fan_duty_reg(fan_idx: usize) -> Result<u16, PlatformError> {
@@ -431,11 +469,25 @@ impl WindowsWmiEcBackend {
         }
     }
 
+    fn fan_duty_read_reg_0x1a(fan_idx: usize) -> Result<u16, PlatformError> {
+        match fan_idx {
+            0 => Ok(uwcc_ec_reg::CPU_FAN_DUTY_READ),
+            1 => Ok(uwcc_ec_reg::GPU_FAN_DUTY_READ),
+            _ => Err(PlatformError::InvalidArgument("Invalid fan index")),
+        }
+    }
+
     fn tdp_reg(idx: usize) -> Result<u16, PlatformError> {
         crate::uniwill_ec::tdp_reg(idx)
     }
 
-    fn rmw_ec_bits(&self, addr: u16, set_mask: u8, clear_mask: u8) -> Result<u8, PlatformError> {
+    fn rmw_ec_bits_locked(
+        &self,
+        _guard: &MutexGuard<'_, ()>,
+        addr: u16,
+        set_mask: u8,
+        clear_mask: u8,
+    ) -> Result<u8, PlatformError> {
         crate::uniwill_ec::rmw_ec_byte(
             |a| self.transport.read_ec_byte(a),
             |a, v| self.transport.write_ec_byte(a, v),
@@ -443,6 +495,53 @@ impl WindowsWmiEcBackend {
             set_mask,
             clear_mask,
         )
+    }
+
+    #[allow(dead_code)]
+    fn rmw_ec_bits(&self, addr: u16, set_mask: u8, clear_mask: u8) -> Result<u8, PlatformError> {
+        let guard = self.lock_ec();
+        self.rmw_ec_bits_locked(&guard, addr, set_mask, clear_mask)
+    }
+
+    fn project_id_locked(&self, _guard: &MutexGuard<'_, ()>) -> Result<u8, PlatformError> {
+        let cached = self.project_id_cache.load(Ordering::Acquire);
+        if cached != PROJECT_ID_UNSET {
+            return Ok(cached as u8);
+        }
+        let val = self.transport.read_ec_byte(uwcc_ec_reg::PROJECT_ID)?;
+        self.project_id_cache
+            .store(u16::from(val), Ordering::Release);
+        Ok(val)
+    }
+
+    fn is_chassis_0x1a_locked(&self, guard: &MutexGuard<'_, ()>) -> Result<bool, PlatformError> {
+        Ok(self.project_id_locked(guard)? == CHASSIS_PROJECT_0X1A_BYTE)
+    }
+
+    fn is_chassis_0x1a(&self) -> Result<bool, PlatformError> {
+        let cached = self.project_id_cache.load(Ordering::Acquire);
+        if cached != PROJECT_ID_UNSET {
+            return Ok((cached as u8) == CHASSIS_PROJECT_0X1A_BYTE);
+        }
+        let guard = self.lock_ec();
+        self.is_chassis_0x1a_locked(&guard)
+    }
+
+    fn is_ramfan_supported_locked(
+        &self,
+        _guard: &MutexGuard<'_, ()>,
+    ) -> Result<bool, PlatformError> {
+        match self.ramfan_supported_cache.load(Ordering::Acquire) {
+            1 => Ok(false),
+            2 => Ok(true),
+            _ => {
+                let raw = self.transport.read_ec_byte(uwcc_ec_reg::FAN_CTRL_CAPS)?;
+                let supported = (raw & uwcc_ec_reg::FAN_CTRL_CAPS_RAMFAN15_BIT) != 0;
+                self.ramfan_supported_cache
+                    .store(if supported { 2 } else { 1 }, Ordering::Release);
+                Ok(supported)
+            }
+        }
     }
 
     fn is_pl4_doubled(&self) -> Result<bool, PlatformError> {
@@ -457,6 +556,222 @@ impl WindowsWmiEcBackend {
                 Ok(doubled)
             }
         }
+    }
+
+    fn rollback_custom_mode_0x1a_locked(
+        &self,
+        _guard: &MutexGuard<'_, ()>,
+        snapshot: &CustomMode0x1aSnapshot,
+        clear_boost_on_restore: bool,
+    ) {
+        if let Some(prev) = snapshot.prev_fan_mode {
+            let restored = if clear_boost_on_restore {
+                prev & !ec_reg::FAN_BOOST_BIT
+            } else {
+                prev
+            };
+            let _ = self
+                .transport
+                .write_ec_byte(ec_reg::FAN_MANUAL_MODE, restored);
+        }
+        if let Some(prev) = snapshot.prev_0706 {
+            let _ = self
+                .transport
+                .write_ec_byte(uwcc_ec_reg::CUSTOM_MODE_0706, prev);
+        }
+        if let Some(prev) = snapshot.prev_cume {
+            let _ = self
+                .transport
+                .write_ec_byte(ec_reg::CUSTOM_MODE_ENABLE, prev);
+        }
+        if let Some(prev) = snapshot.prev_ctrl {
+            let _ = self
+                .transport
+                .write_ec_byte(uwcc_ec_reg::CUSTOM_MODE_CTRL, prev);
+        }
+        if let Some(prev) = snapshot.prev_ap_oem {
+            let _ = self.transport.write_ec_byte(ec_reg::AP_OEM, prev);
+        }
+    }
+
+    /// Enables Uniwill `0x1A` Custom mode (`0x0741 BIT(0)`, `0x0726 BIT(7)`, `0x0727 BIT(6)`
+    /// preserving `BIT(7)` PL4D, `0x0706 = 0x41`, and optionally `0x0751` UFME with TBME/HIGH
+    /// cleared) under `ec_lock`, rolling back any partial mutations on error.
+    fn enable_custom_mode_0x1a_locked(
+        &self,
+        guard: &MutexGuard<'_, ()>,
+        latch_ufme: bool,
+    ) -> Result<CustomMode0x1aSnapshot, PlatformError> {
+        let mut snap = CustomMode0x1aSnapshot::default();
+        let res = (|| -> Result<(), PlatformError> {
+            let prev_ap_oem = self.transport.read_ec_byte(ec_reg::AP_OEM)?;
+            let next_ap_oem = prev_ap_oem | ec_reg::AP_OEM_ENABLE_MANUAL_CTRL_BIT;
+            if next_ap_oem != prev_ap_oem {
+                self.transport.write_ec_byte(ec_reg::AP_OEM, next_ap_oem)?;
+                snap.prev_ap_oem = Some(prev_ap_oem);
+            }
+
+            let prev_ctrl = self.transport.read_ec_byte(uwcc_ec_reg::CUSTOM_MODE_CTRL)?;
+            let next_ctrl = prev_ctrl | uwcc_ec_reg::CUSTOM_MODE_CTRL_BIT;
+            if next_ctrl != prev_ctrl {
+                self.transport
+                    .write_ec_byte(uwcc_ec_reg::CUSTOM_MODE_CTRL, next_ctrl)?;
+                snap.prev_ctrl = Some(prev_ctrl);
+            }
+
+            let prev_cume = self.transport.read_ec_byte(ec_reg::CUSTOM_MODE_ENABLE)?;
+            let next_cume = prev_cume | ec_reg::CUSTOM_MODE_CUME_BIT;
+            if next_cume != prev_cume {
+                self.transport
+                    .write_ec_byte(ec_reg::CUSTOM_MODE_ENABLE, next_cume)?;
+                snap.prev_cume = Some(prev_cume);
+            }
+
+            let prev_0706 = self.transport.read_ec_byte(uwcc_ec_reg::CUSTOM_MODE_0706)?;
+            if prev_0706 != uwcc_ec_reg::CUSTOM_MODE_0706_ACTIVE {
+                self.transport.write_ec_byte(
+                    uwcc_ec_reg::CUSTOM_MODE_0706,
+                    uwcc_ec_reg::CUSTOM_MODE_0706_ACTIVE,
+                )?;
+                snap.prev_0706 = Some(prev_0706);
+            }
+
+            if latch_ufme {
+                let prev_fan_mode = self.transport.read_ec_byte(ec_reg::FAN_MANUAL_MODE)?;
+                let next_fan_mode = (prev_fan_mode | ec_reg::FAN_MANUAL_MODE_BIT)
+                    & !(uwcc_ec_reg::FAN_MODE_TURBO_BIT | uwcc_ec_reg::FAN_MODE_HIGH_BIT);
+                if next_fan_mode != prev_fan_mode {
+                    self.transport
+                        .write_ec_byte(ec_reg::FAN_MANUAL_MODE, next_fan_mode)?;
+                    snap.prev_fan_mode = Some(prev_fan_mode);
+                }
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = res {
+            self.rollback_custom_mode_0x1a_locked(guard, &snap, false);
+            return Err(err);
+        }
+        Ok(snap)
+    }
+
+    fn disable_custom_mode_0x1a_locked(
+        &self,
+        guard: &MutexGuard<'_, ()>,
+    ) -> Result<(), PlatformError> {
+        self.rmw_ec_bits_locked(
+            guard,
+            ec_reg::CUSTOM_MODE_ENABLE,
+            0,
+            ec_reg::CUSTOM_MODE_CUME_BIT,
+        )?;
+        self.rmw_ec_bits_locked(
+            guard,
+            uwcc_ec_reg::CUSTOM_MODE_CTRL,
+            0,
+            uwcc_ec_reg::CUSTOM_MODE_CTRL_BIT,
+        )?;
+        Ok(())
+    }
+
+    fn write_ramfan_table_locked(
+        &self,
+        _guard: &MutexGuard<'_, ()>,
+        up_base: u16,
+        down_base: u16,
+        duty_base: u16,
+        table: &EncodedRamFanTable,
+    ) -> Result<(), PlatformError> {
+        for i in 0..RAMFAN_POINTS {
+            let offset = i as u16;
+            self.transport
+                .write_ec_byte(up_base + offset, table.up[i])?;
+            // Slot [0] of DownT (0x0F10 / 0x0F40) is reserved and must never be overwritten.
+            if i > 0 {
+                self.transport
+                    .write_ec_byte(down_base + offset, table.down[i])?;
+            }
+            self.transport
+                .write_ec_byte(duty_base + offset, table.duty[i])?;
+        }
+        Ok(())
+    }
+
+    fn apply_ramfan_curve_locked(
+        &self,
+        guard: &MutexGuard<'_, ()>,
+        curve: &RamFanCurve,
+    ) -> Result<(), PlatformError> {
+        curve.validate()?;
+        let cpu_table = encode_fan_table(&curve.cpu);
+        let gpu_table = encode_fan_table(&curve.gpu);
+
+        let write_result = (|| -> Result<(), PlatformError> {
+            // 1. Disarm RamFan 1.5 table latch (0x07C6 BIT(2)) while updating EC RAM.
+            self.rmw_ec_bits_locked(
+                guard,
+                ramfan_reg::AP_OEM_6,
+                0,
+                ramfan_flags::ENABLE_UNIVERSAL_FAN_CTRL,
+            )?;
+            // 2. Enable independent CPU/GPU split tables (0x07C5 BIT(7)).
+            self.rmw_ec_bits_locked(
+                guard,
+                ramfan_reg::UNIVERSAL_FAN_CTRL,
+                ramfan_flags::SPLIT_TABLES,
+                0,
+            )?;
+            // 3. Write CPU & GPU RamFan 1.5 tables (0x0F00..=0x0F5F, skipping DownT[0]).
+            self.write_ramfan_table_locked(
+                guard,
+                ramfan_reg::CPU_UP_BASE,
+                ramfan_reg::CPU_DOWN_BASE,
+                ramfan_reg::CPU_DUTY_BASE,
+                &cpu_table,
+            )?;
+            self.write_ramfan_table_locked(
+                guard,
+                ramfan_reg::GPU_UP_BASE,
+                ramfan_reg::GPU_DOWN_BASE,
+                ramfan_reg::GPU_DUTY_BASE,
+                &gpu_table,
+            )?;
+            // 4. Verify both CPU and GPU tables are populated before latching.
+            if self.transport.read_ec_byte(ramfan_reg::CPU_UP_BASE)? == 0
+                && self.transport.read_ec_byte(ramfan_reg::CPU_UP_BASE + 1)? == 0
+            {
+                return Err(PlatformError::InvalidArgument(
+                    "RamFan 1.5 verification failed: EC[0x0F00..=0x0F01] are zero",
+                ));
+            }
+            if self.transport.read_ec_byte(ramfan_reg::GPU_UP_BASE)? == 0
+                && self.transport.read_ec_byte(ramfan_reg::GPU_UP_BASE + 1)? == 0
+            {
+                return Err(PlatformError::InvalidArgument(
+                    "RamFan 1.5 verification failed: EC[0x0F30..=0x0F31] are zero",
+                ));
+            }
+            // 5. Latch custom table (0x07C6 BIT(2)) via masked RMW preserving BIT(6).
+            self.rmw_ec_bits_locked(
+                guard,
+                ramfan_reg::AP_OEM_6,
+                ramfan_flags::ENABLE_UNIVERSAL_FAN_CTRL,
+                0,
+            )?;
+            Ok(())
+        })();
+
+        if let Err(err) = write_result {
+            let _ = self.rmw_ec_bits_locked(
+                guard,
+                ramfan_reg::AP_OEM_6,
+                0,
+                ramfan_flags::ENABLE_UNIVERSAL_FAN_CTRL,
+            );
+            return Err(err);
+        }
+        Ok(())
     }
 
     fn decode_charge_end(raw: u8) -> u8 {
@@ -514,6 +829,7 @@ impl WindowsWmiEcBackend {
                 "Charge start threshold must be less than end threshold",
             ));
         }
+        let _ec_guard = self.lock_ec();
         let prev_end_raw = self
             .transport
             .read_ec_byte(ec_reg::CHARGE_END_THRESHOLD)
@@ -582,10 +898,11 @@ impl WindowsWmiEcBackend {
 
     /// Sets the Fn-Lock hardware switch state (`0x074E BIT(4)`), preserving other bits.
     pub fn set_fn_lock(&self, enabled: bool) -> Result<(), PlatformError> {
+        let guard = self.lock_ec();
         if enabled {
-            self.rmw_ec_bits(ec_reg::FN_LOCK, ec_reg::FN_LOCK_BIT, 0)?;
+            self.rmw_ec_bits_locked(&guard, ec_reg::FN_LOCK, ec_reg::FN_LOCK_BIT, 0)?;
         } else {
-            self.rmw_ec_bits(ec_reg::FN_LOCK, 0, ec_reg::FN_LOCK_BIT)?;
+            self.rmw_ec_bits_locked(&guard, ec_reg::FN_LOCK, 0, ec_reg::FN_LOCK_BIT)?;
         }
         Ok(())
     }
@@ -612,14 +929,17 @@ impl WindowsWmiEcBackend {
     /// Enables or disables the chassis lightbar power rail (`0x0748`), keeping `BIT(0)` set and
     /// toggling `BIT(2)` (`LIGHTBAR_S0_OFF`: `0` = on, `1` = off) while preserving other bits.
     pub fn set_lightbar_power(&self, enabled: bool) -> Result<(), PlatformError> {
+        let guard = self.lock_ec();
         if enabled {
-            self.rmw_ec_bits(
+            self.rmw_ec_bits_locked(
+                &guard,
                 ec_reg::LIGHTBAR_POWER,
                 ec_reg::LIGHTBAR_APP_EXISTS_BIT,
                 ec_reg::LIGHTBAR_S0_OFF_BIT,
             )?;
         } else {
-            self.rmw_ec_bits(
+            self.rmw_ec_bits_locked(
+                &guard,
                 ec_reg::LIGHTBAR_POWER,
                 ec_reg::LIGHTBAR_APP_EXISTS_BIT | ec_reg::LIGHTBAR_S0_OFF_BIT,
                 0,
@@ -635,11 +955,13 @@ impl WindowsWmiEcBackend {
 
     /// Enables or disables EC Fan Boost mode (`0x0751 BIT(6)`), preserving other bits.
     pub fn set_fan_boost(&self, enabled: bool) -> Result<(), PlatformError> {
+        let guard = self.lock_ec();
         if enabled {
-            self.rmw_ec_bits(ec_reg::FAN_BOOST, ec_reg::FAN_BOOST_BIT, 0)?;
+            self.rmw_ec_bits_locked(&guard, ec_reg::FAN_BOOST, ec_reg::FAN_BOOST_BIT, 0)?;
         } else {
-            self.rmw_ec_bits(ec_reg::FAN_BOOST, 0, ec_reg::FAN_BOOST_BIT)?;
+            self.rmw_ec_bits_locked(&guard, ec_reg::FAN_BOOST, 0, ec_reg::FAN_BOOST_BIT)?;
         }
+        self.explicit_fan_boost.store(enabled, Ordering::Release);
         Ok(())
     }
 
@@ -651,6 +973,7 @@ impl WindowsWmiEcBackend {
     /// Writes the dGPU cTGP offset in watts (`0x0744`) and latches `0x0743` (`BIT(0) | BIT(2)`),
     /// rolling back `0x0744` on failure.
     pub fn set_ctgp_offset_watts(&self, watts: u8) -> Result<(), PlatformError> {
+        let guard = self.lock_ec();
         let prev_offset = self.transport.read_ec_byte(ec_reg::CTGP_OFFSET_WATTS).ok();
         let wrote_offset = if prev_offset != Some(watts) {
             self.transport
@@ -659,7 +982,8 @@ impl WindowsWmiEcBackend {
         } else {
             false
         };
-        if let Err(err) = self.rmw_ec_bits(
+        if let Err(err) = self.rmw_ec_bits_locked(
+            &guard,
             ec_reg::CTGP_DB_CTRL,
             ec_reg::CTGP_DB_GENERAL_ENABLE_BIT | ec_reg::CTGP_DB_CTGP_ENABLE_BIT,
             0,
@@ -685,6 +1009,7 @@ impl WindowsWmiEcBackend {
     /// and latches `0x0743` (`BIT(0) | BIT(1)` when enabling, clearing `BIT(1)` when `0`),
     /// rolling back on error.
     pub fn set_dynamic_boost_watts(&self, watts: u8) -> Result<(), PlatformError> {
+        let guard = self.lock_ec();
         let tpp_target: u8 = if watts > 0 { 0xFF } else { 0x00 };
         let prev_tpp = self.transport.read_ec_byte(ec_reg::DB_TPP_TARGET).ok();
         let prev_db = self
@@ -716,13 +1041,19 @@ impl WindowsWmiEcBackend {
             false
         };
         let ctrl_res = if watts > 0 {
-            self.rmw_ec_bits(
+            self.rmw_ec_bits_locked(
+                &guard,
                 ec_reg::CTGP_DB_CTRL,
                 ec_reg::CTGP_DB_GENERAL_ENABLE_BIT | ec_reg::CTGP_DB_DB_ENABLE_BIT,
                 0,
             )
         } else {
-            self.rmw_ec_bits(ec_reg::CTGP_DB_CTRL, 0, ec_reg::CTGP_DB_DB_ENABLE_BIT)
+            self.rmw_ec_bits_locked(
+                &guard,
+                ec_reg::CTGP_DB_CTRL,
+                0,
+                ec_reg::CTGP_DB_DB_ENABLE_BIT,
+            )
         };
         if let Err(err) = ctrl_res {
             if wrote_db {
@@ -790,7 +1121,12 @@ impl PlatformBackend for WindowsWmiEcBackend {
     }
 
     fn read_fan_speed_percent(&self, fan_idx: usize) -> Result<u8, PlatformError> {
-        let reg = Self::fan_duty_reg(fan_idx)?;
+        let legacy_reg = Self::fan_duty_reg(fan_idx)?;
+        let reg = if self.is_chassis_0x1a()? {
+            Self::fan_duty_read_reg_0x1a(fan_idx)?
+        } else {
+            legacy_reg
+        };
         let raw = self.transport.read_ec_byte(reg)?;
         Ok(((u16::from(raw) * 100) / 200).min(100) as u8)
     }
@@ -802,9 +1138,121 @@ impl PlatformBackend for WindowsWmiEcBackend {
             ));
         }
         let reg = Self::fan_duty_reg(fan_idx)?;
+        let guard = self.lock_ec();
+        if self.is_chassis_0x1a_locked(&guard)? {
+            let mut targets_guard = self
+                .manual_fan_targets
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut next_targets = *targets_guard;
+            next_targets[fan_idx] = Some(percent);
+            // Fail-safe: default an unset peer fan to 100% so setting one fan never under-cools the other.
+            let cpu_target = next_targets[0].unwrap_or(100);
+            let gpu_target = next_targets[1].unwrap_or(100);
+            let max_explicit_target = next_targets.into_iter().flatten().max().unwrap_or(percent);
+            let explicit_boost = self.explicit_fan_boost.load(Ordering::Acquire);
+            let ramfan_supported = self.is_ramfan_supported_locked(&guard)?;
+
+            if ramfan_supported {
+                let cpu_off = [RamFanPoint::new(RAMFAN_MAX_TEMP_C, 100)];
+                let cpu_on = [RamFanPoint::new(1, 0), RamFanPoint::new(2, cpu_target)];
+                let gpu_off = [RamFanPoint::new(RAMFAN_MAX_TEMP_C, 100)];
+                let gpu_on = [RamFanPoint::new(1, 0), RamFanPoint::new(2, gpu_target)];
+                let cpu_points: &[RamFanPoint] = if cpu_target == 0 { &cpu_off } else { &cpu_on };
+                let gpu_points: &[RamFanPoint] = if gpu_target == 0 { &gpu_off } else { &gpu_on };
+                let curve = RamFanCurve::from_points(cpu_points, gpu_points)?;
+
+                let mut snap = self.enable_custom_mode_0x1a_locked(&guard, false)?;
+                let fan_mode_res = (|| -> Result<(), PlatformError> {
+                    let prev_fan_mode = self.transport.read_ec_byte(ec_reg::FAN_MANUAL_MODE)?;
+                    let mut next_fan_mode = (prev_fan_mode | ec_reg::FAN_MANUAL_MODE_BIT)
+                        & !(uwcc_ec_reg::FAN_MODE_TURBO_BIT | uwcc_ec_reg::FAN_MODE_HIGH_BIT);
+                    if explicit_boost || max_explicit_target >= 98 {
+                        next_fan_mode |= ec_reg::FAN_BOOST_BIT;
+                    } else if max_explicit_target < 95 {
+                        next_fan_mode &= !ec_reg::FAN_BOOST_BIT;
+                    }
+                    if next_fan_mode != prev_fan_mode {
+                        self.transport
+                            .write_ec_byte(ec_reg::FAN_MANUAL_MODE, next_fan_mode)?;
+                        snap.prev_fan_mode = Some(prev_fan_mode);
+                    }
+                    Ok(())
+                })();
+                if let Err(err) = fan_mode_res {
+                    self.rollback_custom_mode_0x1a_locked(&guard, &snap, false);
+                    return Err(err);
+                }
+
+                if let Err(err) = self.apply_ramfan_curve_locked(&guard, &curve) {
+                    self.rollback_custom_mode_0x1a_locked(&guard, &snap, false);
+                    return Err(err);
+                }
+
+                *targets_guard = next_targets;
+                return Ok(());
+            }
+
+            // 0x1A without RamFan 1.5: enable Custom mode, disarm 0x07C6 BIT(2), latch UFME + boost
+            // hysteresis, and write duty to legacy 0x1804/0x1809 with full rollback on error.
+            let mut snap = self.enable_custom_mode_0x1a_locked(&guard, false)?;
+            let mut prev_oem6: Option<u8> = None;
+            let legacy_0x1a_res = (|| -> Result<(), PlatformError> {
+                let cur_oem6 = self.transport.read_ec_byte(uwcc_ec_reg::AP_OEM_6)?;
+                let next_oem6 = cur_oem6 & !uwcc_ec_reg::AP_OEM_6_UNIVERSAL_FAN_BIT;
+                if next_oem6 != cur_oem6 {
+                    self.transport
+                        .write_ec_byte(uwcc_ec_reg::AP_OEM_6, next_oem6)?;
+                    prev_oem6 = Some(cur_oem6);
+                }
+
+                let prev_fan_mode = self.transport.read_ec_byte(ec_reg::FAN_MANUAL_MODE)?;
+                let mut next_fan_mode = (prev_fan_mode | ec_reg::FAN_MANUAL_MODE_BIT)
+                    & !(uwcc_ec_reg::FAN_MODE_TURBO_BIT | uwcc_ec_reg::FAN_MODE_HIGH_BIT);
+                if explicit_boost || max_explicit_target >= 98 {
+                    next_fan_mode |= ec_reg::FAN_BOOST_BIT;
+                } else if max_explicit_target < 95 {
+                    next_fan_mode &= !ec_reg::FAN_BOOST_BIT;
+                }
+                if next_fan_mode != prev_fan_mode {
+                    self.transport
+                        .write_ec_byte(ec_reg::FAN_MANUAL_MODE, next_fan_mode)?;
+                    snap.prev_fan_mode = Some(prev_fan_mode);
+                }
+
+                let cpu_duty = ((u16::from(cpu_target) * 200) / 100) as u8;
+                let gpu_duty = ((u16::from(gpu_target) * 200) / 100) as u8;
+                let prev_cpu_duty = self.transport.read_ec_byte(ec_reg::CPU_FAN_DUTY)?;
+                self.transport
+                    .write_ec_byte(ec_reg::CPU_FAN_DUTY, cpu_duty)?;
+                if let Err(err) = self.transport.write_ec_byte(ec_reg::GPU_FAN_DUTY, gpu_duty) {
+                    let _ = self
+                        .transport
+                        .write_ec_byte(ec_reg::CPU_FAN_DUTY, prev_cpu_duty);
+                    return Err(err);
+                }
+                Ok(())
+            })();
+
+            if let Err(err) = legacy_0x1a_res {
+                if let Some(v) = prev_oem6 {
+                    let _ = self.transport.write_ec_byte(uwcc_ec_reg::AP_OEM_6, v);
+                }
+                self.rollback_custom_mode_0x1a_locked(&guard, &snap, false);
+                return Err(err);
+            }
+
+            *targets_guard = next_targets;
+            return Ok(());
+        }
+
         let ec_duty = ((u16::from(percent) * 200) / 100) as u8;
-        let prev_mode =
-            self.rmw_ec_bits(ec_reg::FAN_MANUAL_MODE, ec_reg::FAN_MANUAL_MODE_BIT, 0)?;
+        let prev_mode = self.rmw_ec_bits_locked(
+            &guard,
+            ec_reg::FAN_MANUAL_MODE,
+            ec_reg::FAN_MANUAL_MODE_BIT,
+            0,
+        )?;
         let changed_mode = (prev_mode & ec_reg::FAN_MANUAL_MODE_BIT) == 0;
         if let Err(err) = self.transport.write_ec_byte(reg, ec_duty) {
             if changed_mode {
@@ -818,11 +1266,38 @@ impl PlatformBackend for WindowsWmiEcBackend {
     }
 
     fn set_fans_auto(&self) -> Result<(), PlatformError> {
-        self.rmw_ec_bits(
-            ec_reg::FAN_MANUAL_MODE,
-            0,
-            ec_reg::FAN_MANUAL_MODE_BIT | ec_reg::FAN_BOOST_BIT,
-        )?;
+        let guard = self.lock_ec();
+        let is_0x1a = self.is_chassis_0x1a_locked(&guard)?;
+        if is_0x1a {
+            self.rmw_ec_bits_locked(
+                &guard,
+                uwcc_ec_reg::AP_OEM_6,
+                0,
+                uwcc_ec_reg::AP_OEM_6_UNIVERSAL_FAN_BIT,
+            )?;
+            self.rmw_ec_bits_locked(
+                &guard,
+                ec_reg::FAN_MANUAL_MODE,
+                0,
+                ec_reg::FAN_MANUAL_MODE_BIT
+                    | ec_reg::FAN_BOOST_BIT
+                    | uwcc_ec_reg::FAN_MODE_HIGH_BIT
+                    | uwcc_ec_reg::FAN_MODE_TURBO_BIT,
+            )?;
+            self.disable_custom_mode_0x1a_locked(&guard)?;
+        } else {
+            self.rmw_ec_bits_locked(
+                &guard,
+                ec_reg::FAN_MANUAL_MODE,
+                0,
+                ec_reg::FAN_MANUAL_MODE_BIT | ec_reg::FAN_BOOST_BIT,
+            )?;
+        }
+        *self
+            .manual_fan_targets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = [None, None];
+        self.explicit_fan_boost.store(false, Ordering::Release);
         Ok(())
     }
 
@@ -853,6 +1328,7 @@ impl PlatformBackend for WindowsWmiEcBackend {
                 "TDP watts out of platform bounds",
             ));
         }
+        let guard = self.lock_ec();
         let pl4_doubled = if idx == 2 {
             self.is_pl4_doubled()?
         } else {
@@ -862,10 +1338,35 @@ impl PlatformBackend for WindowsWmiEcBackend {
         let watts_u8 = u8::try_from(encoded).map_err(|_| {
             PlatformError::InvalidArgument("TDP watts exceeds 8-bit EC register range")
         })?;
+        if self.is_chassis_0x1a_locked(&guard)? {
+            let snap = self.enable_custom_mode_0x1a_locked(&guard, true)?;
+            if let Err(err) = self.transport.write_ec_byte(reg, watts_u8) {
+                self.rollback_custom_mode_0x1a_locked(&guard, &snap, false);
+                return Err(err);
+            }
+            return Ok(());
+        }
         self.transport.write_ec_byte(reg, watts_u8)
     }
 
     fn read_perf_profile(&self) -> Result<i32, PlatformError> {
+        if self.is_chassis_0x1a()? {
+            let _guard = self.lock_ec();
+            let cume = (self.transport.read_ec_byte(ec_reg::CUSTOM_MODE_ENABLE)?
+                & ec_reg::CUSTOM_MODE_CUME_BIT)
+                != 0;
+            if cume {
+                return Ok(3);
+            }
+            let fan_ctrl = self.transport.read_ec_byte(ec_reg::FAN_MANUAL_MODE)?;
+            if (fan_ctrl & uwcc_ec_reg::FAN_MODE_TURBO_BIT) != 0 {
+                return Ok(3);
+            }
+            if (fan_ctrl & ec_reg::FAN_MANUAL_MODE_BIT) != 0 {
+                return Ok(1);
+            }
+            return Ok(2);
+        }
         Ok(i32::from(self.transport.read_ec_byte(ec_reg::PERF_MODE)?))
     }
 
@@ -875,14 +1376,111 @@ impl PlatformBackend for WindowsWmiEcBackend {
                 "Performance profile code out of range",
             ));
         }
+        let guard = self.lock_ec();
+        let mut targets_guard = self
+            .manual_fan_targets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.is_chassis_0x1a_locked(&guard)? {
+            match value {
+                1 | 2 => {
+                    let mut mutated: Vec<(u16, u8)> = Vec::with_capacity(4);
+                    let mut rmw_tracked =
+                        |addr: u16, set_bits: u8, clear_bits: u8| -> Result<(), PlatformError> {
+                            let prev = self.transport.read_ec_byte(addr)?;
+                            let next = (prev & !clear_bits) | set_bits;
+                            if next != prev {
+                                self.transport.write_ec_byte(addr, next)?;
+                                mutated.push((addr, prev));
+                            }
+                            Ok(())
+                        };
+
+                    let res = (|| -> Result<(), PlatformError> {
+                        rmw_tracked(
+                            uwcc_ec_reg::AP_OEM_6,
+                            0,
+                            uwcc_ec_reg::AP_OEM_6_UNIVERSAL_FAN_BIT,
+                        )?;
+                        if value == 1 {
+                            rmw_tracked(
+                                uwcc_ec_reg::CUSTOM_MODE_ENABLE,
+                                0,
+                                ec_reg::CUSTOM_MODE_CUME_BIT,
+                            )?;
+                            rmw_tracked(
+                                uwcc_ec_reg::CUSTOM_MODE_CTRL,
+                                0,
+                                uwcc_ec_reg::CUSTOM_MODE_CTRL_BIT,
+                            )?;
+                            rmw_tracked(
+                                ec_reg::FAN_MANUAL_MODE,
+                                ec_reg::FAN_MANUAL_MODE_BIT | uwcc_ec_reg::FAN_MODE_HIGH_BIT,
+                                uwcc_ec_reg::FAN_MODE_TURBO_BIT | ec_reg::FAN_BOOST_BIT,
+                            )?;
+                        } else {
+                            rmw_tracked(
+                                ec_reg::FAN_MANUAL_MODE,
+                                0,
+                                ec_reg::FAN_MANUAL_MODE_BIT
+                                    | ec_reg::FAN_BOOST_BIT
+                                    | uwcc_ec_reg::FAN_MODE_TURBO_BIT
+                                    | uwcc_ec_reg::FAN_MODE_HIGH_BIT,
+                            )?;
+                            rmw_tracked(
+                                uwcc_ec_reg::CUSTOM_MODE_ENABLE,
+                                0,
+                                ec_reg::CUSTOM_MODE_CUME_BIT,
+                            )?;
+                            rmw_tracked(
+                                uwcc_ec_reg::CUSTOM_MODE_CTRL,
+                                0,
+                                uwcc_ec_reg::CUSTOM_MODE_CTRL_BIT,
+                            )?;
+                        }
+                        Ok(())
+                    })();
+
+                    if let Err(err) = res {
+                        for (addr, prev) in mutated.into_iter().rev() {
+                            let _ = self.transport.write_ec_byte(addr, prev);
+                        }
+                        return Err(err);
+                    }
+                    *targets_guard = [None, None];
+                    self.explicit_fan_boost.store(false, Ordering::Release);
+                    return Ok(());
+                }
+                3 => {
+                    self.enable_custom_mode_0x1a_locked(&guard, true)?;
+                    return Ok(());
+                }
+                _ => {
+                    return Err(PlatformError::InvalidArgument(
+                        "Performance profile code out of range",
+                    ));
+                }
+            }
+        }
         self.transport.write_ec_byte(ec_reg::PERF_MODE, value as u8)
     }
 
     fn set_mode_enable(&self, value: bool) -> Result<(), PlatformError> {
+        let guard = self.lock_ec();
         if value {
-            self.rmw_ec_bits(ec_reg::AP_OEM, ec_reg::AP_OEM_ENABLE_MANUAL_CTRL_BIT, 0)?;
+            self.rmw_ec_bits_locked(
+                &guard,
+                ec_reg::AP_OEM,
+                ec_reg::AP_OEM_ENABLE_MANUAL_CTRL_BIT,
+                0,
+            )?;
         } else {
-            self.rmw_ec_bits(ec_reg::AP_OEM, 0, ec_reg::AP_OEM_ENABLE_MANUAL_CTRL_BIT)?;
+            self.rmw_ec_bits_locked(
+                &guard,
+                ec_reg::AP_OEM,
+                0,
+                ec_reg::AP_OEM_ENABLE_MANUAL_CTRL_BIT,
+            )?;
         }
         Ok(())
     }
@@ -891,6 +1489,11 @@ impl PlatformBackend for WindowsWmiEcBackend {
         if !(0..=255).contains(&value) {
             return Err(PlatformError::InvalidArgument(
                 "Mode value out of byte range",
+            ));
+        }
+        if self.is_chassis_0x1a()? {
+            return Err(PlatformError::Unsupported(
+                "Raw EC 0x0752 mode writes are unsupported on chassis 0x1A; use set_perf_profile",
             ));
         }
         self.transport.write_ec_byte(ec_reg::PERF_MODE, value as u8)
@@ -1308,11 +1911,21 @@ mod win32_wmi {
 
         /// Encodes a `u64` into a WMI `CIM_UINT64`-compatible `VT_BSTR` variant.
         fn from_wmi_u64(val: u64) -> Result<Self, PlatformError> {
-            let text = val.to_string();
-            let wide = to_wide_null(&text);
-            // SAFETY: `wide` is a valid NUL-terminated UTF-16 buffer; ownership of the
-            // resulting `BSTR` is transferred to `Variant` and released by `VariantClear`.
-            let bstr = unsafe { SysAllocString(wide.as_ptr()) };
+            // `u64::MAX` is 20 decimal digits plus NUL terminator.
+            let mut wide = [0u16; 21];
+            let mut idx = wide.len() - 1;
+            let mut n = val;
+            loop {
+                idx -= 1;
+                wide[idx] = u16::from(b'0' + (n % 10) as u8);
+                n /= 10;
+                if n == 0 {
+                    break;
+                }
+            }
+            // SAFETY: `&wide[idx..]` is a valid NUL-terminated UTF-16 buffer (`wide[20] == 0`);
+            // ownership of the resulting `BSTR` is transferred to `Variant` and released by `VariantClear`.
+            let bstr = unsafe { SysAllocString(wide[idx..].as_ptr()) };
             if bstr.is_null() {
                 return Err(PlatformError::Unavailable);
             }
@@ -1330,7 +1943,7 @@ mod win32_wmi {
             &mut self.0
         }
 
-        fn to_string_opt(&self) -> Option<String> {
+        fn bstr_u16_slice(&self) -> Option<&[u16]> {
             if self.0.vt != VT_BSTR {
                 return None;
             }
@@ -1347,18 +1960,33 @@ mod win32_wmi {
             }
             let len_u16 = (len_bytes / 2) as usize;
             // SAFETY: `ptr` is valid for `len_u16` UTF-16 code units per the BSTR ABI.
-            let slice = unsafe { std::slice::from_raw_parts(ptr, len_u16) };
-            Some(String::from_utf16_lossy(slice))
+            Some(unsafe { std::slice::from_raw_parts(ptr, len_u16) })
+        }
+
+        fn to_string_opt(&self) -> Option<String> {
+            self.bstr_u16_slice().map(String::from_utf16_lossy)
         }
 
         fn to_u64(&self) -> Result<u64, PlatformError> {
             match self.0.vt {
                 VT_UI8 | VT_I8 => Ok(self.0.data[0]),
                 VT_UI4 | VT_I4 => Ok(u64::from(self.0.data[0] as u32)),
-                VT_BSTR => self
-                    .to_string_opt()
-                    .and_then(|s| s.trim().parse::<u64>().ok())
-                    .ok_or(PlatformError::Unavailable),
+                VT_BSTR => (|| {
+                    let units = self.bstr_u16_slice()?;
+                    let is_ws = |&u: &u16| u <= 0x7F && (u as u8).is_ascii_whitespace();
+                    let start = units.iter().position(|u| !is_ws(u))?;
+                    let end = units.iter().rposition(|u| !is_ws(u))? + 1;
+                    let mut acc: u64 = 0;
+                    for &u in &units[start..end] {
+                        if !(u16::from(b'0')..=u16::from(b'9')).contains(&u) {
+                            return None;
+                        }
+                        let digit = u64::from(u - u16::from(b'0'));
+                        acc = acc.checked_mul(10)?.checked_add(digit)?;
+                    }
+                    Some(acc)
+                })()
+                .ok_or(PlatformError::Unavailable),
                 _ => Err(PlatformError::Unavailable),
             }
         }
@@ -1671,16 +2299,19 @@ mod win32_wmi {
     }
 
     enum WmiWorkerRequest {
-        CheckAvailable {
-            reply: mpsc::Sender<bool>,
-        },
-        ExecGetSetUlong {
-            arg: u64,
-            reply: mpsc::Sender<Result<u64, PlatformError>>,
-        },
+        CheckAvailable,
+        ExecGetSetUlong(u64),
     }
 
-    fn run_wmi_worker(rx: mpsc::Receiver<WmiWorkerRequest>) {
+    enum WmiWorkerReply {
+        Available(bool),
+        Ulong(Result<u64, PlatformError>),
+    }
+
+    fn run_wmi_worker(
+        rx: mpsc::Receiver<WmiWorkerRequest>,
+        reply_tx: mpsc::Sender<WmiWorkerReply>,
+    ) {
         let _com = match ComInitGuard::init() {
             Ok(guard) => guard,
             Err(_) => return,
@@ -1688,8 +2319,8 @@ mod win32_wmi {
         let mut session: Option<CachedWmiSession> = None;
 
         while let Ok(req) = rx.recv() {
-            match req {
-                WmiWorkerRequest::CheckAvailable { reply } => {
+            let reply = match req {
+                WmiWorkerRequest::CheckAvailable => {
                     let available = if session.is_some() {
                         true
                     } else {
@@ -1701,9 +2332,9 @@ mod win32_wmi {
                             Err(_) => false,
                         }
                     };
-                    let _ = reply.send(available);
+                    WmiWorkerReply::Available(available)
                 }
-                WmiWorkerRequest::ExecGetSetUlong { arg, reply } => {
+                WmiWorkerRequest::ExecGetSetUlong(arg) => {
                     let result = if let Some(active) = session.as_mut() {
                         match active.exec_get_set_ulong(arg) {
                             Ok(val) => Ok(val),
@@ -1728,8 +2359,11 @@ mod win32_wmi {
                             res
                         })
                     };
-                    let _ = reply.send(result);
+                    WmiWorkerReply::Ulong(result)
                 }
+            };
+            if reply_tx.send(reply).is_err() {
+                break;
             }
         }
 
@@ -1740,18 +2374,21 @@ mod win32_wmi {
     #[derive(Debug)]
     struct WmiWorkerHandle {
         tx: Option<mpsc::Sender<WmiWorkerRequest>>,
+        reply_rx: mpsc::Receiver<WmiWorkerReply>,
         join_handle: Option<thread::JoinHandle<()>>,
     }
 
     impl WmiWorkerHandle {
         fn spawn() -> Result<Self, PlatformError> {
             let (tx, rx) = mpsc::channel();
+            let (reply_tx, reply_rx) = mpsc::channel();
             let join_handle = thread::Builder::new()
                 .name("ucc-wmi-ec".to_string())
-                .spawn(move || run_wmi_worker(rx))
+                .spawn(move || run_wmi_worker(rx, reply_tx))
                 .map_err(|_| PlatformError::Unavailable)?;
             Ok(Self {
                 tx: Some(tx),
+                reply_rx,
                 join_handle: Some(join_handle),
             })
         }
@@ -1788,26 +2425,27 @@ mod win32_wmi {
             }
         }
 
-        fn send_request<T>(
-            &self,
-            make_req: impl FnOnce(mpsc::Sender<T>) -> WmiWorkerRequest,
-        ) -> Result<T, PlatformError> {
+        fn send_request(&self, req: WmiWorkerRequest) -> Result<WmiWorkerReply, PlatformError> {
             let mut guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
             if guard.is_none() {
                 *guard = Some(WmiWorkerHandle::spawn()?);
             }
-            let (reply_tx, reply_rx) = mpsc::channel();
             let send_res = guard
                 .as_ref()
                 .ok_or(PlatformError::Unavailable)?
                 .sender()?
-                .send(make_req(reply_tx));
+                .send(req);
             if send_res.is_err() {
                 // Worker exited (e.g., COM initialization failed); drop dead handle.
                 *guard = None;
                 return Err(PlatformError::Unavailable);
             }
-            match reply_rx.recv() {
+            let recv_res = guard
+                .as_ref()
+                .ok_or(PlatformError::Unavailable)?
+                .reply_rx
+                .recv();
+            match recv_res {
                 Ok(val) => Ok(val),
                 Err(_) => {
                     *guard = None;
@@ -1819,8 +2457,10 @@ mod win32_wmi {
 
     impl WmiEcTransport for Win32WmiEcTransport {
         fn is_available(&self) -> bool {
-            self.send_request(|reply| WmiWorkerRequest::CheckAvailable { reply })
-                .unwrap_or(false)
+            matches!(
+                self.send_request(WmiWorkerRequest::CheckAvailable),
+                Ok(WmiWorkerReply::Available(true))
+            )
         }
 
         fn read_ec_byte(&self, addr: u16) -> Result<u8, PlatformError> {
@@ -1839,10 +2479,211 @@ mod win32_wmi {
                     "Only AcpiTest_MULong::GetSetULong (method_id 0x04) is supported driverless",
                 ));
             }
-            self.send_request(|reply| WmiWorkerRequest::ExecGetSetUlong { arg, reply })?
+            match self.send_request(WmiWorkerRequest::ExecGetSetUlong(arg))? {
+                WmiWorkerReply::Ulong(res) => res,
+                WmiWorkerReply::Available(_) => Err(PlatformError::Unavailable),
+            }
         }
     }
 }
 
 #[cfg(windows)]
 pub use win32_wmi::Win32WmiEcTransport;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_wmi_0x1a_custom_mode_tdp_fan_ramfan_and_rollback() {
+        let transport = Arc::new(MockWmiEcTransport::new(true));
+        transport.set_reg(uwcc_ec_reg::PROJECT_ID, 0x1A);
+        transport.set_reg(
+            uwcc_ec_reg::FAN_CTRL_CAPS,
+            uwcc_ec_reg::FAN_CTRL_CAPS_RAMFAN15_BIT,
+        );
+        transport.set_reg(ec_reg::CUSTOM_MODE_ENABLE, ec_reg::CUSTOM_MODE_PL4D_BIT);
+        transport.set_reg(uwcc_ec_reg::CUSTOM_MODE_CTRL, 0x18);
+        transport.set_reg(uwcc_ec_reg::CUSTOM_MODE_0706, 0x40);
+        transport.set_reg(uwcc_ec_reg::AP_OEM_6, 0x40);
+        transport.set_reg(uwcc_ec_reg::CPU_FAN_DUTY_READ, 120);
+        transport.set_reg(uwcc_ec_reg::GPU_FAN_DUTY_READ, 80);
+
+        let backend =
+            WindowsWmiEcBackend::new(Arc::clone(&transport) as _, WmiPlatformLimits::default());
+
+        // Live duty readback uses 0x075B / 0x075C on 0x1A.
+        assert_eq!(backend.read_fan_speed_percent(0).unwrap(), 60);
+        assert_eq!(backend.read_fan_speed_percent(1).unwrap(), 40);
+
+        // Raw 0x0752 set_mode is rejected on 0x1A.
+        assert!(matches!(
+            backend.set_mode(2),
+            Err(PlatformError::Unsupported(_))
+        ));
+
+        // set_tdp enables 0x1A Custom mode and preserves PL4D (BIT(7)) and 0x0726 bits.
+        backend.set_tdp(0, 55).unwrap();
+        assert_eq!(transport.get_reg(ec_reg::PL1_WATTS), Some(55));
+        assert_eq!(
+            transport.get_reg(ec_reg::CUSTOM_MODE_ENABLE),
+            Some(ec_reg::CUSTOM_MODE_PL4D_BIT | ec_reg::CUSTOM_MODE_CUME_BIT)
+        );
+        assert_eq!(
+            transport.get_reg(uwcc_ec_reg::CUSTOM_MODE_CTRL),
+            Some(0x18 | uwcc_ec_reg::CUSTOM_MODE_CTRL_BIT)
+        );
+        assert_eq!(
+            transport.get_reg(uwcc_ec_reg::CUSTOM_MODE_0706),
+            Some(uwcc_ec_reg::CUSTOM_MODE_0706_ACTIVE)
+        );
+
+        // set_fan_speed_percent on 0x1A with RamFan 1.5 writes flat curve with unset peer fan = 100%
+        // and latches 0x07C6 BIT(2) while preserving BIT(6)=0x40.
+        backend.set_fan_speed_percent(0, 60).unwrap();
+        assert_eq!(
+            transport.get_reg(uwcc_ec_reg::AP_OEM_6),
+            Some(0x40 | uwcc_ec_reg::AP_OEM_6_UNIVERSAL_FAN_BIT)
+        );
+        assert_eq!(transport.get_reg(ramfan_reg::CPU_DUTY_BASE + 1), Some(120));
+        assert_eq!(transport.get_reg(ramfan_reg::GPU_DUTY_BASE + 1), Some(200));
+
+        // set_fans_auto clears 0x07C6 BIT(2), 0x0751 BIT(7)|BIT(6), and 0x1A Custom mode flags.
+        backend.set_fans_auto().unwrap();
+        assert_eq!(transport.get_reg(uwcc_ec_reg::AP_OEM_6), Some(0x40));
+        assert_eq!(transport.get_reg(ec_reg::FAN_MANUAL_MODE), Some(0x00));
+        assert_eq!(
+            transport.get_reg(ec_reg::CUSTOM_MODE_ENABLE),
+            Some(ec_reg::CUSTOM_MODE_PL4D_BIT)
+        );
+        assert_eq!(transport.get_reg(uwcc_ec_reg::CUSTOM_MODE_CTRL), Some(0x18));
+
+        // set_tdp failure rolls back 0x1A Custom mode flags cleanly.
+        transport.set_reg(uwcc_ec_reg::CUSTOM_MODE_0706, 0x40);
+        transport.set_fail_write_reg(Some(ec_reg::PL1_WATTS));
+        assert!(matches!(
+            backend.set_tdp(0, 65),
+            Err(PlatformError::Unavailable)
+        ));
+        assert_eq!(
+            transport.get_reg(ec_reg::CUSTOM_MODE_ENABLE),
+            Some(ec_reg::CUSTOM_MODE_PL4D_BIT)
+        );
+        assert_eq!(transport.get_reg(uwcc_ec_reg::CUSTOM_MODE_CTRL), Some(0x18));
+        assert_eq!(transport.get_reg(uwcc_ec_reg::CUSTOM_MODE_0706), Some(0x40));
+        transport.set_fail_write_reg(None);
+
+        // set_perf_profile(3) enables Custom; set_perf_profile(2) and (1) clear Custom + 0x07C6 BIT(2).
+        backend.set_perf_profile(3).unwrap();
+        assert_eq!(backend.read_perf_profile().unwrap(), 3);
+        backend.set_perf_profile(2).unwrap();
+        assert_eq!(backend.read_perf_profile().unwrap(), 2);
+        assert_eq!(transport.get_reg(uwcc_ec_reg::AP_OEM_6), Some(0x40));
+        assert_eq!(
+            transport.get_reg(ec_reg::CUSTOM_MODE_ENABLE),
+            Some(ec_reg::CUSTOM_MODE_PL4D_BIT)
+        );
+        backend.set_perf_profile(1).unwrap();
+        assert_eq!(backend.read_perf_profile().unwrap(), 1);
+    }
+
+    #[test]
+    fn windows_wmi_0x1a_legacy_dual_fan_rollback_perf_rollback_and_boost_preserve() {
+        // (a) Non-RamFan 0x1A: cold-start GPU write drives CPU_FAN_DUTY to 200 and rolls it back
+        //     on GPU_FAN_DUTY write failure.
+        let transport = Arc::new(MockWmiEcTransport::new(true));
+        transport.set_reg(uwcc_ec_reg::PROJECT_ID, 0x1A);
+        transport.set_reg(uwcc_ec_reg::FAN_CTRL_CAPS, 0x00);
+        transport.set_reg(ec_reg::CUSTOM_MODE_ENABLE, ec_reg::CUSTOM_MODE_PL4D_BIT);
+        transport.set_reg(uwcc_ec_reg::CUSTOM_MODE_CTRL, 0x18);
+        transport.set_reg(uwcc_ec_reg::CUSTOM_MODE_0706, 0x40);
+        transport.set_reg(ec_reg::CPU_FAN_DUTY, 80);
+        transport.set_reg(ec_reg::GPU_FAN_DUTY, 60);
+
+        let backend =
+            WindowsWmiEcBackend::new(Arc::clone(&transport) as _, WmiPlatformLimits::default());
+        transport.set_fail_write_reg(Some(ec_reg::GPU_FAN_DUTY));
+        assert!(matches!(
+            backend.set_fan_speed_percent(1, 50),
+            Err(PlatformError::Unavailable)
+        ));
+        assert_eq!(transport.get_reg(ec_reg::CPU_FAN_DUTY), Some(80));
+        assert_eq!(transport.get_reg(ec_reg::GPU_FAN_DUTY), Some(60));
+        transport.set_fail_write_reg(None);
+
+        backend.set_fan_speed_percent(1, 50).unwrap();
+        assert_eq!(transport.get_reg(ec_reg::CPU_FAN_DUTY), Some(200));
+        assert_eq!(transport.get_reg(ec_reg::GPU_FAN_DUTY), Some(100));
+
+        // (b) set_perf_profile(1) and (2) mid-sequence failures restore all mutated EC bytes.
+        transport.set_reg(
+            uwcc_ec_reg::AP_OEM_6,
+            0x40 | uwcc_ec_reg::AP_OEM_6_UNIVERSAL_FAN_BIT,
+        );
+        transport.set_reg(
+            ec_reg::CUSTOM_MODE_ENABLE,
+            ec_reg::CUSTOM_MODE_PL4D_BIT | ec_reg::CUSTOM_MODE_CUME_BIT,
+        );
+        transport.set_reg(
+            uwcc_ec_reg::CUSTOM_MODE_CTRL,
+            0x18 | uwcc_ec_reg::CUSTOM_MODE_CTRL_BIT,
+        );
+        transport.set_reg(ec_reg::FAN_MANUAL_MODE, ec_reg::FAN_MANUAL_MODE_BIT);
+
+        transport.set_fail_write_reg(Some(ec_reg::FAN_MANUAL_MODE));
+        assert!(backend.set_perf_profile(1).is_err());
+        assert_eq!(
+            transport.get_reg(uwcc_ec_reg::AP_OEM_6),
+            Some(0x40 | uwcc_ec_reg::AP_OEM_6_UNIVERSAL_FAN_BIT)
+        );
+        assert_eq!(
+            transport.get_reg(ec_reg::CUSTOM_MODE_ENABLE),
+            Some(ec_reg::CUSTOM_MODE_PL4D_BIT | ec_reg::CUSTOM_MODE_CUME_BIT)
+        );
+        assert_eq!(
+            transport.get_reg(uwcc_ec_reg::CUSTOM_MODE_CTRL),
+            Some(0x18 | uwcc_ec_reg::CUSTOM_MODE_CTRL_BIT)
+        );
+
+        transport.set_fail_write_reg(Some(uwcc_ec_reg::CUSTOM_MODE_CTRL));
+        assert!(backend.set_perf_profile(2).is_err());
+        assert_eq!(
+            transport.get_reg(uwcc_ec_reg::AP_OEM_6),
+            Some(0x40 | uwcc_ec_reg::AP_OEM_6_UNIVERSAL_FAN_BIT)
+        );
+        assert_eq!(
+            transport.get_reg(ec_reg::FAN_MANUAL_MODE),
+            Some(ec_reg::FAN_MANUAL_MODE_BIT)
+        );
+        assert_eq!(
+            transport.get_reg(ec_reg::CUSTOM_MODE_ENABLE),
+            Some(ec_reg::CUSTOM_MODE_PL4D_BIT | ec_reg::CUSTOM_MODE_CUME_BIT)
+        );
+        transport.set_fail_write_reg(None);
+
+        // (c) RamFan 1.5 apply_ramfan_curve_locked failure preserves explicit_fan_boost.
+        let ramfan_transport = Arc::new(MockWmiEcTransport::new(true));
+        ramfan_transport.set_reg(uwcc_ec_reg::PROJECT_ID, 0x1A);
+        ramfan_transport.set_reg(
+            uwcc_ec_reg::FAN_CTRL_CAPS,
+            uwcc_ec_reg::FAN_CTRL_CAPS_RAMFAN15_BIT,
+        );
+        ramfan_transport.set_reg(ec_reg::CUSTOM_MODE_ENABLE, ec_reg::CUSTOM_MODE_PL4D_BIT);
+        ramfan_transport.set_reg(uwcc_ec_reg::CUSTOM_MODE_CTRL, 0x18);
+        ramfan_transport.set_reg(uwcc_ec_reg::CUSTOM_MODE_0706, 0x40);
+        let ramfan_backend = WindowsWmiEcBackend::new(
+            Arc::clone(&ramfan_transport) as _,
+            WmiPlatformLimits::default(),
+        );
+        ramfan_backend.set_fan_boost(true).unwrap();
+        assert!(ramfan_backend.explicit_fan_boost.load(Ordering::Acquire));
+        ramfan_transport.set_fail_write_reg(Some(ramfan_reg::CPU_DUTY_BASE + 1));
+        assert!(ramfan_backend.set_fan_speed_percent(0, 60).is_err());
+        assert!(ramfan_backend.explicit_fan_boost.load(Ordering::Acquire));
+        assert_ne!(
+            ramfan_transport.get_reg(ec_reg::FAN_MANUAL_MODE).unwrap() & ec_reg::FAN_BOOST_BIT,
+            0
+        );
+        ramfan_transport.set_fail_write_reg(None);
+    }
+}

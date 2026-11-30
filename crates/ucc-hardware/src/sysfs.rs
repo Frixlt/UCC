@@ -6,8 +6,12 @@
 use nix::libc;
 use std::borrow::Cow;
 use std::collections::VecDeque;
+#[cfg(target_os = "linux")]
+use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
+#[cfg(target_os = "linux")]
+use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 #[cfg(unix)]
@@ -219,7 +223,31 @@ impl SysfsRoot {
         }
         let mut buf = [0u8; 32];
         let fd_path = Self::format_proc_fd_path(fd, &mut buf);
-        let proc_link = fs::read_link(fd_path)?;
+        let mut link_buf = [0u8; 512];
+        // SAFETY: `buf` is NUL-terminated (`format_proc_fd_path` writes at most 25 bytes into a
+        // zero-initialized 32-byte array) and `link_buf` is a valid writable 512-byte buffer.
+        let n = unsafe {
+            libc::readlink(
+                fd_path
+                    .as_os_str()
+                    .as_bytes()
+                    .as_ptr()
+                    .cast::<libc::c_char>(),
+                link_buf.as_mut_ptr().cast::<libc::c_char>(),
+                link_buf.len(),
+            )
+        };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let n = n as usize;
+        let fallback_link;
+        let proc_link: &Path = if n < link_buf.len() {
+            Path::new(OsStr::from_bytes(&link_buf[..n]))
+        } else {
+            fallback_link = fs::read_link(fd_path)?;
+            fallback_link.as_path()
+        };
         if self.is_production {
             if !proc_link.starts_with("/sys") && !proc_link.starts_with("/proc") {
                 return Err(io::Error::new(

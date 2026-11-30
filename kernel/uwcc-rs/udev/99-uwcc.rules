@@ -7,6 +7,9 @@ ACTION=="add|change", KERNEL=="uwcc", SUBSYSTEM=="misc", MODE="0660", GROUP="roo
 # ITE 8291r3 per-key RGB keyboard controller (048D:600B)
 ACTION=="add|change", SUBSYSTEM=="hidraw", SUBSYSTEMS=="usb", ATTRS{idVendor}=="048d", ATTRS{idProduct}=="600b", MODE="0660", GROUP="root"
 
+# ITE 8291r3 / 4-zone RGB keyboard controller (048D:CE00)
+ACTION=="add|change", SUBSYSTEM=="hidraw", SUBSYSTEMS=="usb", ATTRS{idVendor}=="048d", ATTRS{idProduct}=="ce00", MODE="0660", GROUP="root"
+
 # ITE front Lightbar controller, 4-zone (048D:7001)
 ACTION=="add|change", SUBSYSTEM=="hidraw", SUBSYSTEMS=="usb", ATTRS{idVendor}=="048d", ATTRS{idProduct}=="7001", MODE="0660", GROUP="root"
 

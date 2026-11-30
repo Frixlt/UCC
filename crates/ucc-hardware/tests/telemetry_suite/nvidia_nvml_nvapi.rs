@@ -2,9 +2,9 @@
 
 #![allow(unused_imports)]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use ucc_hardware::{
     decode_history_binary, dgpu_to_legacy_json, find_intel_gpu_rapl_path, igpu_to_legacy_json,
@@ -15,6 +15,288 @@ use ucc_hardware::{
 
 #[allow(unused_imports)]
 use super::common::*;
+
+fn write_cached_so(dst: &Path, bytes: &[u8]) {
+    std::fs::write(dst, bytes).expect("failed to write cached mock .so");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dst, std::fs::Permissions::from_mode(0o755))
+            .expect("failed to set executable permissions on mock .so");
+    }
+}
+
+static EXTRA_NVML_BDF_SO: OnceLock<Vec<u8>> = OnceLock::new();
+static EXTRA_NVML_BDF_FAIL_POWER_SO: OnceLock<Vec<u8>> = OnceLock::new();
+static EXT_NVML_SO: OnceLock<Vec<u8>> = OnceLock::new();
+static MOCK_NVAPI_NOBUS_SO: OnceLock<Vec<u8>> = OnceLock::new();
+static MOCK_NVAPI_BUS_SO: OnceLock<Vec<u8>> = OnceLock::new();
+static NVML_MEM_V2_ONLY_SO: OnceLock<Vec<u8>> = OnceLock::new();
+static NVML_MEM_BOTH_SO: OnceLock<Vec<u8>> = OnceLock::new();
+
+pub(super) fn compile_extra_nvml_bdf(dir: &Path, filename: &str) -> PathBuf {
+    let cached_bytes = EXTRA_NVML_BDF_SO.get_or_init(|| {
+        let cache_dir = tempfile::tempdir().unwrap();
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extra-fixtures/nvml.c");
+        let so_path = cache_dir.path().join("nvml.so");
+        assert!(Command::new("cc")
+            .args(["-shared", "-fPIC", "-DAUDIT_WITH_BDF"])
+            .arg(&src)
+            .arg("-o")
+            .arg(&so_path)
+            .status()
+            .unwrap()
+            .success());
+        std::fs::read(&so_path).expect("failed to read compiled mock .so")
+    });
+    let dst = dir.join(filename);
+    write_cached_so(&dst, cached_bytes);
+    dst
+}
+
+fn compile_extra_nvml_bdf_fail_power(dir: &Path) -> PathBuf {
+    let cached_bytes = EXTRA_NVML_BDF_FAIL_POWER_SO.get_or_init(|| {
+        let cache_dir = tempfile::tempdir().unwrap();
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extra-fixtures/nvml.c");
+        let text = std::fs::read_to_string(src)
+            .unwrap()
+            .replace("*out = 10000; return 0;", "(void)out; return 999;");
+        let c_path = cache_dir.path().join("nvml.c");
+        let so_path = cache_dir.path().join("nvml.so");
+        std::fs::write(&c_path, text).unwrap();
+        assert!(Command::new("cc")
+            .args(["-shared", "-fPIC", "-DAUDIT_WITH_BDF"])
+            .arg(&c_path)
+            .arg("-o")
+            .arg(&so_path)
+            .status()
+            .unwrap()
+            .success());
+        std::fs::read(&so_path).expect("failed to read compiled mock .so")
+    });
+    let dst = dir.join("nvml.so");
+    write_cached_so(&dst, cached_bytes);
+    dst
+}
+
+fn compile_ext_nvml(dir: &Path) -> PathBuf {
+    let cached_bytes = EXT_NVML_SO.get_or_init(|| {
+        let cache_dir = tempfile::tempdir().unwrap();
+        let ext_nvml_c = cache_dir.path().join("ext_nvml.c");
+        let ext_nvml_so = cache_dir.path().join("ext_nvml.so");
+        std::fs::write(
+            &ext_nvml_c,
+            r#"
+        #include <string.h>
+        #include <stdint.h>
+        typedef struct { unsigned version; unsigned type; unsigned pstate; int offset; int min_off; int max_off; } NvmlClockOffset;
+        unsigned nvmlInit_v2(void) { return 0; }
+        unsigned nvmlShutdown(void) { return 0; }
+        unsigned nvmlDeviceGetCount_v2(unsigned *out) { *out = 1; return 0; }
+        unsigned nvmlDeviceGetHandleByIndex_v2(unsigned i, void **out) { static int d; *out = &d; return 0; }
+        unsigned nvmlDeviceGetHandleByPciBusId_v2(const char *b, void **out) { static int d; *out = &d; return 0; }
+        unsigned nvmlDeviceGetName(void *d, char *out, unsigned n) { strcpy(out, "RTX Mock"); return 0; }
+        unsigned nvmlDeviceGetTemperature(void *d, unsigned s, unsigned *out) { *out = 61; return 0; }
+        unsigned nvmlDeviceGetPowerUsage(void *d, unsigned *out) { *out = 42500; return 0; }
+        unsigned nvmlDeviceGetEnforcedPowerLimit(void *d, unsigned *out) { *out = 115000; return 0; }
+        unsigned nvmlDeviceGetPowerManagementLimitConstraints(void *d, unsigned *mn, unsigned *mx) { *mn = 30000; *mx = 140000; return 0; }
+        unsigned nvmlDeviceSetPowerManagementLimit(void *d, unsigned l) { return 0; }
+        unsigned nvmlDeviceGetUtilizationRates(void *d, unsigned *out) { out[0] = 77; out[1] = 35; return 0; }
+        typedef struct { unsigned int version; unsigned long long total, reserved, free, used; } MemoryV2;
+        unsigned nvmlDeviceGetMemoryInfo_v2(void *d, MemoryV2 *out) {
+            if (out->version != (unsigned int)(sizeof(MemoryV2) | (2U << 24))) return 25;
+            out->total = 8589934592ULL; out->reserved = 0ULL; out->free = 4294967296ULL; out->used = 4294967296ULL;
+            return 0;
+        }
+        unsigned nvmlDeviceGetClockInfo(void *d, unsigned type, unsigned *out) { *out = (type == 0) ? 1950 : 10501; return 0; }
+        unsigned nvmlDeviceGetMaxClockInfo(void *d, unsigned type, unsigned *out) { *out = 2550; return 0; }
+        unsigned nvmlDeviceGetPerformanceState(void *d, unsigned *out) { *out = 0; return 0; }
+        unsigned nvmlDeviceGetCurrentClocksThrottleReasons(void *d, unsigned long long *out) { *out = 0x4ULL; return 0; }
+        unsigned nvmlDeviceGetEncoderUtilization(void *d, unsigned *u, unsigned *s) { *u = 12; *s = 1000; return 0; }
+        unsigned nvmlDeviceGetDecoderUtilization(void *d, unsigned *u, unsigned *s) { *u = 5; *s = 1000; return 0; }
+        unsigned nvmlDeviceGetClockOffsets(void *d, NvmlClockOffset *info) {
+            info->offset = (info->type == 0) ? 120 : 400;
+            return 0;
+        }
+        "#,
+        )
+        .unwrap();
+        assert!(Command::new("cc")
+            .args(["-shared", "-fPIC"])
+            .arg(&ext_nvml_c)
+            .arg("-o")
+            .arg(&ext_nvml_so)
+            .status()
+            .unwrap()
+            .success());
+        std::fs::read(&ext_nvml_so).expect("failed to read compiled mock .so")
+    });
+    let dst = dir.join("ext_nvml.so");
+    write_cached_so(&dst, cached_bytes);
+    dst
+}
+
+fn compile_mock_nvapi_nobus(dir: &Path, filename: &str) -> PathBuf {
+    let cached_bytes = MOCK_NVAPI_NOBUS_SO.get_or_init(|| {
+        let cache_dir = tempfile::tempdir().unwrap();
+        let nvapi_c = cache_dir.path().join("mock_nvapi.c");
+        let nvapi_so = cache_dir.path().join("mock_nvapi.so");
+        std::fs::write(
+            &nvapi_c,
+            r#"
+        #include <stdint.h>
+        typedef struct { uint32_t version; uint32_t flags; uint32_t pad[8]; uint32_t valueUv; uint32_t pad2[8]; } NvApiVoltage;
+        static int fake_gpu;
+        int32_t init_fn(void) { return 0; }
+        int32_t unload_fn(void) { return 0; }
+        int32_t enum_fn(void *handles[64], uint32_t *count) { handles[0] = &fake_gpu; *count = 1; return 0; }
+        int32_t volt_fn(void *h, NvApiVoltage *v) { v->valueUv = 925000; return 0; }
+        void *nvapi_QueryInterface(uint32_t id) {
+            if (id == 0x0150E828U) return (void*)init_fn;
+            if (id == 0xD22BDD7EU) return (void*)unload_fn;
+            if (id == 0xE5AC921FU) return (void*)enum_fn;
+            if (id == 0x465F9BCFU) return (void*)volt_fn;
+            return 0;
+        }
+        "#,
+        )
+        .unwrap();
+        assert!(Command::new("cc")
+            .args(["-shared", "-fPIC"])
+            .arg(&nvapi_c)
+            .arg("-o")
+            .arg(&nvapi_so)
+            .status()
+            .unwrap()
+            .success());
+        std::fs::read(&nvapi_so).expect("failed to read compiled mock .so")
+    });
+    let dst = dir.join(filename);
+    write_cached_so(&dst, cached_bytes);
+    dst
+}
+
+fn compile_mock_nvapi_bus(dir: &Path, filename: &str) -> PathBuf {
+    let cached_bytes = MOCK_NVAPI_BUS_SO.get_or_init(|| {
+        let cache_dir = tempfile::tempdir().unwrap();
+        let nvapi_c = cache_dir.path().join("nvapi_bus.c");
+        let nvapi_so = cache_dir.path().join("nvapi_bus.so");
+        std::fs::write(
+            &nvapi_c,
+            r#"
+        #include <stdint.h>
+        typedef struct { uint32_t version; uint32_t flags; uint32_t pad[8]; uint32_t valueUv; uint32_t pad2[8]; } NvApiVoltage;
+        static int fake_gpu;
+        int32_t init_fn(void) { return 0; }
+        int32_t unload_fn(void) { return 0; }
+        int32_t enum_fn(void *handles[64], uint32_t *count) { handles[0] = &fake_gpu; *count = 1; return 0; }
+        int32_t bus_fn(void *h, uint32_t *v) { *v = 1; return 0; }
+        int32_t slot_fn(void *h, uint32_t *v) { *v = 0; return 0; }
+        int32_t volt_fn(void *h, NvApiVoltage *v) { v->valueUv = 925000; return 0; }
+        void *nvapi_QueryInterface(uint32_t id) {
+            if (id == 0x0150E828U) return (void*)init_fn;
+            if (id == 0xD22BDD7EU) return (void*)unload_fn;
+            if (id == 0xE5AC921FU) return (void*)enum_fn;
+            if (id == 0x1BE0B8E5U) return (void*)bus_fn;
+            if (id == 0x2A0A350FU) return (void*)slot_fn;
+            if (id == 0x465F9BCFU) return (void*)volt_fn;
+            return 0;
+        }
+        "#,
+        )
+        .unwrap();
+        assert!(Command::new("cc")
+            .args(["-shared", "-fPIC"])
+            .arg(&nvapi_c)
+            .arg("-o")
+            .arg(&nvapi_so)
+            .status()
+            .unwrap()
+            .success());
+        std::fs::read(&nvapi_so).expect("failed to read compiled mock .so")
+    });
+    let dst = dir.join(filename);
+    write_cached_so(&dst, cached_bytes);
+    dst
+}
+
+fn compile_nvml_mem_v2_only(dir: &Path) -> PathBuf {
+    let cached_bytes = NVML_MEM_V2_ONLY_SO.get_or_init(|| {
+        let cache_dir = tempfile::tempdir().unwrap();
+        let base_src = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extra-fixtures/nvml.c"),
+        )
+        .unwrap();
+        let v2_only_c = cache_dir.path().join("v2_only.c");
+        let v2_only_so = cache_dir.path().join("v2_only.so");
+        std::fs::write(
+            &v2_only_c,
+            base_src.replace("nvmlDeviceGetMemoryInfo(", "unused_memory_v1(")
+                + r#"
+            typedef struct { unsigned int version; unsigned long long total, reserved, free, used; } MemoryV2;
+            unsigned nvmlDeviceGetMemoryInfo_v2(void *device, MemoryV2 *out) {
+                (void)device;
+                if (out->version != (unsigned int)(sizeof(MemoryV2) | (2U << 24))) return 25;
+                out->total = 8192ULL * 1024 * 1024;
+                out->reserved = 128ULL * 1024 * 1024;
+                out->free = 4096ULL * 1024 * 1024;
+                out->used = 3968ULL * 1024 * 1024;
+                return 0;
+            }
+            "#,
+        )
+        .unwrap();
+        assert!(Command::new("cc")
+            .args(["-shared", "-fPIC", "-DAUDIT_WITH_BDF"])
+            .arg(&v2_only_c)
+            .arg("-o")
+            .arg(&v2_only_so)
+            .status()
+            .unwrap()
+            .success());
+        std::fs::read(&v2_only_so).expect("failed to read compiled mock .so")
+    });
+    let dst = dir.join("v2_only.so");
+    write_cached_so(&dst, cached_bytes);
+    dst
+}
+
+fn compile_nvml_mem_both(dir: &Path) -> PathBuf {
+    let cached_bytes = NVML_MEM_BOTH_SO.get_or_init(|| {
+        let cache_dir = tempfile::tempdir().unwrap();
+        let base_src = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extra-fixtures/nvml.c"),
+        )
+        .unwrap();
+        let both_c = cache_dir.path().join("both.c");
+        let both_so = cache_dir.path().join("both.so");
+        std::fs::write(
+            &both_c,
+            base_src
+                + r#"
+            typedef struct { unsigned int version; unsigned long long total, reserved, free, used; } MemoryV2;
+            unsigned nvmlDeviceGetMemoryInfo_v2(void *device, MemoryV2 *out) {
+                (void)device;
+                if (out->version != (unsigned int)(sizeof(MemoryV2) | (2U << 24))) return 25;
+                return 3;
+            }
+            "#,
+        )
+        .unwrap();
+        assert!(Command::new("cc")
+            .args(["-shared", "-fPIC", "-DAUDIT_WITH_BDF"])
+            .arg(&both_c)
+            .arg("-o")
+            .arg(&both_so)
+            .status()
+            .unwrap()
+            .success());
+        std::fs::read(&both_so).expect("failed to read compiled mock .so")
+    });
+    let dst = dir.join("both.so");
+    write_cached_so(&dst, cached_bytes);
+    dst
+}
 
 #[test]
 fn nvidia_cadence_sleeping_isolation_and_no_gpu_machine_behavior() {
@@ -106,21 +388,7 @@ fn telemetry_collector_uses_option_nvml_snapshot_for_active_gpu() {
     std::fs::write(dev.join("power/runtime_status"), "active").unwrap();
     std::fs::write(dev.join("power/control"), "on").unwrap();
 
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extra-fixtures/nvml.c");
-    let text = std::fs::read_to_string(src)
-        .unwrap()
-        .replace("*out = 10000; return 0;", "(void)out; return 999;");
-    let c_path = tmp.path().join("nvml.c");
-    let so_path = tmp.path().join("nvml.so");
-    std::fs::write(&c_path, text).unwrap();
-    assert!(Command::new("cc")
-        .args(["-shared", "-fPIC", "-DAUDIT_WITH_BDF"])
-        .arg(&c_path)
-        .arg("-o")
-        .arg(&so_path)
-        .status()
-        .unwrap()
-        .success());
+    let so_path = compile_extra_nvml_bdf_fail_power(tmp.path());
 
     let nvml = Arc::new(
         NvmlWrapper::with_library_path(NvidiaPowerGuard::new(&pci_root), so_path).unwrap(),
@@ -154,16 +422,7 @@ fn cached_nvidia_snapshot_is_not_reused_for_a_different_bdf() {
     write_nvidia_pci_dev(&pci, "0000:01:00.0", "active", "auto");
     write_nvidia_pci_dev(&pci, "0000:02:00.0", "active", "auto");
 
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extra-fixtures/nvml.c");
-    let mock = tmp.path().join("nvml.so");
-    assert!(Command::new("cc")
-        .args(["-shared", "-fPIC", "-DAUDIT_WITH_BDF"])
-        .arg(src)
-        .arg("-o")
-        .arg(&mock)
-        .status()
-        .unwrap()
-        .success());
+    let mock = compile_extra_nvml_bdf(tmp.path(), "nvml.so");
     let nvml = NvmlWrapper::with_library_path(NvidiaPowerGuard::new(&pci), mock).unwrap();
     let mut collector = TelemetryCollector::new(
         Arc::new(ucc_hardware::RealSysfs),
@@ -215,85 +474,8 @@ fn legacy_dgpu_json_contract_and_extended_nvml_nvapi_metrics() {
     let pci = tmp.path().join("sys/bus/pci/devices");
     write_nvidia_pci_dev(&pci, "0000:01:00.0", "active", "on");
 
-    let ext_nvml_c = tmp.path().join("ext_nvml.c");
-    let ext_nvml_so = tmp.path().join("ext_nvml.so");
-    std::fs::write(
-        &ext_nvml_c,
-        r#"
-        #include <string.h>
-        #include <stdint.h>
-        typedef struct { unsigned version; unsigned type; unsigned pstate; int offset; int min_off; int max_off; } NvmlClockOffset;
-        unsigned nvmlInit_v2(void) { return 0; }
-        unsigned nvmlShutdown(void) { return 0; }
-        unsigned nvmlDeviceGetCount_v2(unsigned *out) { *out = 1; return 0; }
-        unsigned nvmlDeviceGetHandleByIndex_v2(unsigned i, void **out) { static int d; *out = &d; return 0; }
-        unsigned nvmlDeviceGetHandleByPciBusId_v2(const char *b, void **out) { static int d; *out = &d; return 0; }
-        unsigned nvmlDeviceGetName(void *d, char *out, unsigned n) { strcpy(out, "RTX Mock"); return 0; }
-        unsigned nvmlDeviceGetTemperature(void *d, unsigned s, unsigned *out) { *out = 61; return 0; }
-        unsigned nvmlDeviceGetPowerUsage(void *d, unsigned *out) { *out = 42500; return 0; }
-        unsigned nvmlDeviceGetEnforcedPowerLimit(void *d, unsigned *out) { *out = 115000; return 0; }
-        unsigned nvmlDeviceGetPowerManagementLimitConstraints(void *d, unsigned *mn, unsigned *mx) { *mn = 30000; *mx = 140000; return 0; }
-        unsigned nvmlDeviceSetPowerManagementLimit(void *d, unsigned l) { return 0; }
-        unsigned nvmlDeviceGetUtilizationRates(void *d, unsigned *out) { out[0] = 77; out[1] = 35; return 0; }
-        typedef struct { unsigned int version; unsigned long long total, reserved, free, used; } MemoryV2;
-        unsigned nvmlDeviceGetMemoryInfo_v2(void *d, MemoryV2 *out) {
-            if (out->version != (unsigned int)(sizeof(MemoryV2) | (2U << 24))) return 25;
-            out->total = 8589934592ULL; out->reserved = 0ULL; out->free = 4294967296ULL; out->used = 4294967296ULL;
-            return 0;
-        }
-        unsigned nvmlDeviceGetClockInfo(void *d, unsigned type, unsigned *out) { *out = (type == 0) ? 1950 : 10501; return 0; }
-        unsigned nvmlDeviceGetMaxClockInfo(void *d, unsigned type, unsigned *out) { *out = 2550; return 0; }
-        unsigned nvmlDeviceGetPerformanceState(void *d, unsigned *out) { *out = 0; return 0; }
-        unsigned nvmlDeviceGetCurrentClocksThrottleReasons(void *d, unsigned long long *out) { *out = 0x4ULL; return 0; }
-        unsigned nvmlDeviceGetEncoderUtilization(void *d, unsigned *u, unsigned *s) { *u = 12; *s = 1000; return 0; }
-        unsigned nvmlDeviceGetDecoderUtilization(void *d, unsigned *u, unsigned *s) { *u = 5; *s = 1000; return 0; }
-        unsigned nvmlDeviceGetClockOffsets(void *d, NvmlClockOffset *info) {
-            info->offset = (info->type == 0) ? 120 : 400;
-            return 0;
-        }
-        "#,
-    )
-    .unwrap();
-
-    let mock_nvapi_c = tmp.path().join("mock_nvapi.c");
-    let mock_nvapi_so = tmp.path().join("mock_nvapi.so");
-    std::fs::write(
-        &mock_nvapi_c,
-        r#"
-        #include <stdint.h>
-        typedef struct { uint32_t version; uint32_t flags; uint32_t pad[8]; uint32_t valueUv; uint32_t pad2[8]; } NvApiVoltage;
-        static int fake_gpu;
-        int32_t init_fn(void) { return 0; }
-        int32_t unload_fn(void) { return 0; }
-        int32_t enum_fn(void *handles[64], uint32_t *count) { handles[0] = &fake_gpu; *count = 1; return 0; }
-        int32_t volt_fn(void *h, NvApiVoltage *v) { v->valueUv = 925000; return 0; }
-        void *nvapi_QueryInterface(uint32_t id) {
-            if (id == 0x0150E828U) return (void*)init_fn;
-            if (id == 0xD22BDD7EU) return (void*)unload_fn;
-            if (id == 0xE5AC921FU) return (void*)enum_fn;
-            if (id == 0x465F9BCFU) return (void*)volt_fn;
-            return 0;
-        }
-        "#,
-    )
-    .unwrap();
-
-    assert!(Command::new("cc")
-        .args(["-shared", "-fPIC"])
-        .arg(&ext_nvml_c)
-        .arg("-o")
-        .arg(&ext_nvml_so)
-        .status()
-        .unwrap()
-        .success());
-    assert!(Command::new("cc")
-        .args(["-shared", "-fPIC"])
-        .arg(&mock_nvapi_c)
-        .arg("-o")
-        .arg(&mock_nvapi_so)
-        .status()
-        .unwrap()
-        .success());
+    let ext_nvml_so = compile_ext_nvml(tmp.path());
+    let mock_nvapi_so = compile_mock_nvapi_nobus(tmp.path(), "mock_nvapi.so");
 
     let nvml = unsafe {
         NvmlWrapper::with_library_paths(
@@ -344,43 +526,12 @@ fn legacy_dgpu_json_contract_and_extended_nvml_nvapi_metrics() {
 
 #[test]
 fn nvml_memory_abi_handles_v1_only_v2_only_and_both_symbols() {
-    let base_src = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extra-fixtures/nvml.c"),
-    )
-    .unwrap();
-
     // 1. v2-only validating NVIDIA MemoryV2 version macro
     let tmp = tempfile::tempdir().unwrap();
     let pci = tmp.path().join("pci");
     write_nvidia_pci_dev(&pci, "0000:01:00.0", "active", "on");
 
-    let v2_only_c = tmp.path().join("v2_only.c");
-    let v2_only_so = tmp.path().join("v2_only.so");
-    std::fs::write(
-        &v2_only_c,
-        base_src.replace("nvmlDeviceGetMemoryInfo(", "unused_memory_v1(")
-            + r#"
-            typedef struct { unsigned int version; unsigned long long total, reserved, free, used; } MemoryV2;
-            unsigned nvmlDeviceGetMemoryInfo_v2(void *device, MemoryV2 *out) {
-                (void)device;
-                if (out->version != (unsigned int)(sizeof(MemoryV2) | (2U << 24))) return 25;
-                out->total = 8192ULL * 1024 * 1024;
-                out->reserved = 128ULL * 1024 * 1024;
-                out->free = 4096ULL * 1024 * 1024;
-                out->used = 3968ULL * 1024 * 1024;
-                return 0;
-            }
-            "#,
-    )
-    .unwrap();
-    assert!(Command::new("cc")
-        .args(["-shared", "-fPIC", "-DAUDIT_WITH_BDF"])
-        .arg(&v2_only_c)
-        .arg("-o")
-        .arg(&v2_only_so)
-        .status()
-        .unwrap()
-        .success());
+    let v2_only_so = compile_nvml_mem_v2_only(tmp.path());
     let nvml_v2 = NvmlWrapper::with_library_path(NvidiaPowerGuard::new(&pci), v2_only_so).unwrap();
     let s_v2 = nvml_v2
         .get_telemetry_snapshot_by_bdf("0000:01:00.0")
@@ -389,29 +540,7 @@ fn nvml_memory_abi_handles_v1_only_v2_only_and_both_symbols() {
     assert_eq!(s_v2.memory.map(|m| m.used / (1024 * 1024)), Some(3968));
 
     // 2. both v1 & v2 present (v2 returns NOT_SUPPORTED -> falls back cleanly to v1)
-    let both_c = tmp.path().join("both.c");
-    let both_so = tmp.path().join("both.so");
-    std::fs::write(
-        &both_c,
-        base_src
-            + r#"
-            typedef struct { unsigned int version; unsigned long long total, reserved, free, used; } MemoryV2;
-            unsigned nvmlDeviceGetMemoryInfo_v2(void *device, MemoryV2 *out) {
-                (void)device;
-                if (out->version != (unsigned int)(sizeof(MemoryV2) | (2U << 24))) return 25;
-                return 3;
-            }
-            "#,
-    )
-    .unwrap();
-    assert!(Command::new("cc")
-        .args(["-shared", "-fPIC", "-DAUDIT_WITH_BDF"])
-        .arg(&both_c)
-        .arg("-o")
-        .arg(&both_so)
-        .status()
-        .unwrap()
-        .success());
+    let both_so = compile_nvml_mem_both(tmp.path());
     let nvml_both = NvmlWrapper::with_library_path(NvidiaPowerGuard::new(&pci), both_so).unwrap();
     let s_both = nvml_both
         .get_telemetry_snapshot_by_bdf("0000:01:00.0")
@@ -425,53 +554,8 @@ fn nvapi_voltage_binding_rejects_bdf_replacement_and_topology_drift() {
     let pci = tmp.path().join("sys/bus/pci/devices");
     write_nvidia_pci_dev(&pci, "0000:01:00.0", "active", "on");
 
-    let base_nvml = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extra-fixtures/nvml.c"),
-    )
-    .unwrap();
-    let nvml_c = tmp.path().join("nvml.c");
-    let nvml_so = tmp.path().join("nvml.so");
-    std::fs::write(&nvml_c, base_nvml).unwrap();
-
-    let nvapi_c = tmp.path().join("nvapi.c");
-    let nvapi_so = tmp.path().join("nvapi.so");
-    std::fs::write(
-        &nvapi_c,
-        r#"
-        #include <stdint.h>
-        typedef struct { uint32_t version; uint32_t flags; uint32_t pad[8]; uint32_t valueUv; uint32_t pad2[8]; } NvApiVoltage;
-        static int fake_gpu;
-        int32_t init_fn(void) { return 0; }
-        int32_t unload_fn(void) { return 0; }
-        int32_t enum_fn(void *handles[64], uint32_t *count) { handles[0] = &fake_gpu; *count = 1; return 0; }
-        int32_t volt_fn(void *h, NvApiVoltage *v) { v->valueUv = 925000; return 0; }
-        void *nvapi_QueryInterface(uint32_t id) {
-            if (id == 0x0150E828U) return (void*)init_fn;
-            if (id == 0xD22BDD7EU) return (void*)unload_fn;
-            if (id == 0xE5AC921FU) return (void*)enum_fn;
-            if (id == 0x465F9BCFU) return (void*)volt_fn;
-            return 0;
-        }
-        "#,
-    )
-    .unwrap();
-
-    assert!(Command::new("cc")
-        .args(["-shared", "-fPIC", "-DAUDIT_WITH_BDF"])
-        .arg(&nvml_c)
-        .arg("-o")
-        .arg(&nvml_so)
-        .status()
-        .unwrap()
-        .success());
-    assert!(Command::new("cc")
-        .args(["-shared", "-fPIC"])
-        .arg(&nvapi_c)
-        .arg("-o")
-        .arg(&nvapi_so)
-        .status()
-        .unwrap()
-        .success());
+    let nvml_so = compile_extra_nvml_bdf(tmp.path(), "nvml.so");
+    let nvapi_so = compile_mock_nvapi_nobus(tmp.path(), "nvapi.so");
 
     // 1. one -> one BDF replacement returns None
     let nvml = unsafe {
@@ -545,76 +629,9 @@ fn nvapi_voltage_binding_rejects_bdf_replacement_and_topology_drift() {
 #[test]
 fn nvapi_singleton_drift_before_first_sample_and_domain_collisions_fail_closed() {
     let tmp = tempfile::tempdir().unwrap();
-    let base_nvml = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extra-fixtures/nvml.c"),
-    )
-    .unwrap();
-    let nvml_c = tmp.path().join("nvml.c");
-    let nvml_so = tmp.path().join("nvml.so");
-    std::fs::write(&nvml_c, base_nvml).unwrap();
-
-    let nvapi_c = tmp.path().join("nvapi_bus.c");
-    let nvapi_so = tmp.path().join("nvapi_bus.so");
-    std::fs::write(
-        &nvapi_c,
-        r#"
-        #include <stdint.h>
-        typedef struct { uint32_t version; uint32_t flags; uint32_t pad[8]; uint32_t valueUv; uint32_t pad2[8]; } NvApiVoltage;
-        static int fake_gpu;
-        int32_t init_fn(void) { return 0; }
-        int32_t unload_fn(void) { return 0; }
-        int32_t enum_fn(void *handles[64], uint32_t *count) { handles[0] = &fake_gpu; *count = 1; return 0; }
-        int32_t bus_fn(void *h, uint32_t *v) { *v = 1; return 0; }
-        int32_t slot_fn(void *h, uint32_t *v) { *v = 0; return 0; }
-        int32_t volt_fn(void *h, NvApiVoltage *v) { v->valueUv = 925000; return 0; }
-        void *nvapi_QueryInterface(uint32_t id) {
-            if (id == 0x0150E828U) return (void*)init_fn;
-            if (id == 0xD22BDD7EU) return (void*)unload_fn;
-            if (id == 0xE5AC921FU) return (void*)enum_fn;
-            if (id == 0x1BE0B8E5U) return (void*)bus_fn;
-            if (id == 0x2A0A350FU) return (void*)slot_fn;
-            if (id == 0x465F9BCFU) return (void*)volt_fn;
-            return 0;
-        }
-        "#,
-    )
-    .unwrap();
-
-    let nvapi_nobus_c = tmp.path().join("nvapi_nobus.c");
-    let nvapi_nobus_so = tmp.path().join("nvapi_nobus.so");
-    std::fs::write(
-        &nvapi_nobus_c,
-        r#"
-        #include <stdint.h>
-        typedef struct { uint32_t version; uint32_t flags; uint32_t pad[8]; uint32_t valueUv; uint32_t pad2[8]; } NvApiVoltage;
-        static int fake_gpu;
-        int32_t init_fn(void) { return 0; }
-        int32_t unload_fn(void) { return 0; }
-        int32_t enum_fn(void *handles[64], uint32_t *count) { handles[0] = &fake_gpu; *count = 1; return 0; }
-        int32_t volt_fn(void *h, NvApiVoltage *v) { v->valueUv = 925000; return 0; }
-        void *nvapi_QueryInterface(uint32_t id) {
-            if (id == 0x0150E828U) return (void*)init_fn;
-            if (id == 0xD22BDD7EU) return (void*)unload_fn;
-            if (id == 0xE5AC921FU) return (void*)enum_fn;
-            if (id == 0x465F9BCFU) return (void*)volt_fn;
-            return 0;
-        }
-        "#,
-    )
-    .unwrap();
-
-    for (src, dst, bdf) in [
-        (&nvml_c, &nvml_so, true),
-        (&nvapi_c, &nvapi_so, false),
-        (&nvapi_nobus_c, &nvapi_nobus_so, false),
-    ] {
-        let mut cmd = Command::new("cc");
-        cmd.args(["-shared", "-fPIC"]);
-        if bdf {
-            cmd.arg("-DAUDIT_WITH_BDF");
-        }
-        assert!(cmd.arg(src).arg("-o").arg(dst).status().unwrap().success());
-    }
+    let nvml_so = compile_extra_nvml_bdf(tmp.path(), "nvml.so");
+    let nvapi_so = compile_mock_nvapi_bus(tmp.path(), "nvapi_bus.so");
+    let nvapi_nobus_so = compile_mock_nvapi_nobus(tmp.path(), "nvapi_nobus.so");
 
     // 1. Singleton drift BEFORE the very first sample -> None
     let pci_drift = tmp.path().join("pci_drift");

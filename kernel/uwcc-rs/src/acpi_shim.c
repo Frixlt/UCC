@@ -29,7 +29,6 @@
 #include <linux/minmax.h>
 #include <linux/fs.h>
 #include <linux/hwmon.h>
-#include <linux/jiffies.h>
 #include <linux/ktime.h>
 #include <linux/miscdevice.h>
 #include <linux/mod_devicetable.h>
@@ -38,9 +37,11 @@
 #include <linux/poll.h>
 #include <linux/printk.h>
 #include <linux/ratelimit.h>
+#include <linux/reboot.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
+#include <linux/suspend.h>
 #include <linux/uaccess.h>
 #include <linux/version.h>
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
@@ -85,6 +86,7 @@
 
 #define UWCC_EC_MAX_RETRIES     3U
 #define UWCC_HWMON_CACHE_TTL_MS 350U
+#define UWCC_FAN_SEQ_MAX_MS     50U
 
 enum uwcc_hwmon_cache_slot {
 	UWCC_CACHE_TEMP0 = 0,
@@ -98,17 +100,28 @@ enum uwcc_hwmon_cache_slot {
 
 struct uwcc_hwmon_cache_entry {
 	long value;
-	unsigned long last_jiffies;
+	ktime_t last_read;
 	int err;
 	bool valid;
 };
 
+struct uwcc_fan_rpm_seq {
+	ktime_t hi_time;
+	u8 hi;
+	u8 lo;
+	u8 stage; /* 0 = idle, 1 = saw hi, 2 = saw hi->lo */
+};
+
 static DEFINE_MUTEX(uwcc_ec_lock);
+static DEFINE_SPINLOCK(uwcc_cache_lock);
 static DEFINE_SPINLOCK(uwcc_state_lock);
 static DECLARE_WAIT_QUEUE_HEAD(uwcc_wmi_wq);
 
 /* Protected by uwcc_ec_lock */
 static u8 uwcc_smrw_req_buf[64];
+static struct uwcc_fan_rpm_seq uwcc_fan_rpm_seq[2];
+
+/* Protected by uwcc_cache_lock (lock ordering: uwcc_ec_lock -> uwcc_cache_lock) */
 static struct uwcc_hwmon_cache_entry uwcc_hwmon_cache[UWCC_CACHE_COUNT];
 
 static acpi_handle uwcc_acpi_handle;
@@ -125,6 +138,9 @@ static bool uwcc_wmi_registered;
 static atomic_t uwcc_wmi_bound = ATOMIC_INIT(0);
 #endif
 static bool uwcc_misc_registered;
+static bool uwcc_pm_notifier_registered;
+static bool uwcc_reboot_notifier_registered;
+static atomic_t uwcc_fan_writers = ATOMIC_INIT(0);
 static struct device *uwcc_hwmon_dev;
 
 /* --------------------------------------------------------------------------
@@ -203,8 +219,11 @@ static int uwcc_ec_write_locked(u16 addr, u8 val)
 			if (uwcc_ec_reg_affects_fan_cache(addr)) {
 				unsigned int i;
 
+				memset(uwcc_fan_rpm_seq, 0, sizeof(uwcc_fan_rpm_seq));
+				spin_lock(&uwcc_cache_lock);
 				for (i = UWCC_CACHE_FAN0; i <= UWCC_CACHE_PWM1; i++)
 					uwcc_hwmon_cache[i].valid = false;
+				spin_unlock(&uwcc_cache_lock);
 			}
 			return 0;
 		}
@@ -215,6 +234,122 @@ static int uwcc_ec_write_locked(u16 addr, u8 val)
 	}
 
 	return -EIO;
+}
+
+static bool uwcc_hwmon_cache_try_get(enum uwcc_hwmon_cache_slot slot,
+				     long *val, int *out_ret)
+{
+	struct uwcc_hwmon_cache_entry *entry;
+	bool hit = false;
+
+	spin_lock(&uwcc_cache_lock);
+	entry = &uwcc_hwmon_cache[slot];
+	if (entry->valid &&
+	    ktime_before(ktime_get_boottime(),
+			 ktime_add_ms(entry->last_read, UWCC_HWMON_CACHE_TTL_MS))) {
+		*out_ret = entry->err;
+		if (!entry->err)
+			*val = entry->value;
+		hit = true;
+	}
+	spin_unlock(&uwcc_cache_lock);
+
+	return hit;
+}
+
+static void uwcc_hwmon_cache_update_from_ec_byte(u16 addr, u8 raw)
+{
+	struct uwcc_hwmon_cache_entry *entry;
+	enum uwcc_hwmon_cache_slot slot;
+	ktime_t now;
+	long computed = 0;
+	int err = 0;
+
+	switch (addr) {
+	case UWCC_EC_REG_CPU_TEMP:
+		slot = UWCC_CACHE_TEMP0;
+		if (raw == 0 || raw > UWCC_EC_TEMP_MAX_VALID_C)
+			err = -ENODATA;
+		else
+			computed = (long)raw * 1000L;
+		break;
+
+	case UWCC_EC_REG_GPU_TEMP:
+		slot = UWCC_CACHE_TEMP1;
+		if (raw == 0 || raw > UWCC_EC_TEMP_MAX_VALID_C)
+			err = -ENODATA;
+		else
+			computed = (long)raw * 1000L;
+		break;
+
+	case UWCC_EC_REG_PWM1:
+		slot = UWCC_CACHE_PWM0;
+		if (raw > UWCC_EC_PWM_MAX_RAW)
+			raw = UWCC_EC_PWM_MAX_RAW;
+		/* Scale Uniwill 0..=200 duty cycle to standard Linux hwmon 0..=255 */
+		computed = ((long)raw * 255L + 100L) / (long)UWCC_EC_PWM_MAX_RAW;
+		break;
+
+	case UWCC_EC_REG_PWM2:
+		slot = UWCC_CACHE_PWM1;
+		if (raw > UWCC_EC_PWM_MAX_RAW)
+			raw = UWCC_EC_PWM_MAX_RAW;
+		/* Scale Uniwill 0..=200 duty cycle to standard Linux hwmon 0..=255 */
+		computed = ((long)raw * 255L + 100L) / (long)UWCC_EC_PWM_MAX_RAW;
+		break;
+
+	case UWCC_EC_REG_FAN1_RPM_HI:
+	case UWCC_EC_REG_FAN2_RPM_HI: {
+		unsigned int idx = (addr == UWCC_EC_REG_FAN1_RPM_HI) ? 0U : 1U;
+		struct uwcc_fan_rpm_seq *seq = &uwcc_fan_rpm_seq[idx];
+
+		now = ktime_get_boottime();
+		if (seq->stage == 2 &&
+		    raw == seq->hi &&
+		    ktime_before(now, ktime_add_ms(seq->hi_time, UWCC_FAN_SEQ_MAX_MS))) {
+			u16 rpm = ((u16)seq->hi << 8) | (u16)seq->lo;
+
+			seq->stage = 0;
+			slot = (idx == 0U) ? UWCC_CACHE_FAN0 : UWCC_CACHE_FAN1;
+			if (rpm == 0xFFFFU)
+				err = -ENODATA;
+			else
+				computed = (long)rpm;
+			break;
+		}
+		seq->hi = raw;
+		seq->hi_time = now;
+		seq->stage = 1;
+		return;
+	}
+
+	case UWCC_EC_REG_FAN1_RPM_LO:
+	case UWCC_EC_REG_FAN2_RPM_LO: {
+		unsigned int idx = (addr == UWCC_EC_REG_FAN1_RPM_LO) ? 0U : 1U;
+		struct uwcc_fan_rpm_seq *seq = &uwcc_fan_rpm_seq[idx];
+
+		if (seq->stage == 1 &&
+		    ktime_before(ktime_get_boottime(),
+				 ktime_add_ms(seq->hi_time, UWCC_FAN_SEQ_MAX_MS))) {
+			seq->lo = raw;
+			seq->stage = 2;
+		} else {
+			seq->stage = 0;
+		}
+		return;
+	}
+
+	default:
+		return;
+	}
+
+	spin_lock(&uwcc_cache_lock);
+	entry = &uwcc_hwmon_cache[slot];
+	entry->value = computed;
+	entry->err = err;
+	entry->last_read = ktime_get_boottime();
+	entry->valid = true;
+	spin_unlock(&uwcc_cache_lock);
 }
 
 /* --------------------------------------------------------------------------
@@ -231,12 +366,14 @@ int uwcc_acpi_ec_read(u16 addr, u8 *out_val)
 	if (mutex_lock_interruptible(&uwcc_ec_lock))
 		return -ERESTARTSYS;
 	ret = uwcc_ec_read_locked(addr, out_val);
+	if (!ret)
+		uwcc_hwmon_cache_update_from_ec_byte(addr, *out_val);
 	mutex_unlock(&uwcc_ec_lock);
 
 	return ret;
 }
 
-int uwcc_acpi_ec_rmw(u16 addr, u8 write_mask, u8 force_clear_mask, u8 val)
+static int uwcc_ec_rmw_locked(u16 addr, u8 write_mask, u8 force_clear_mask, u8 val)
 {
 	u8 cur = 0;
 	u8 next;
@@ -245,22 +382,75 @@ int uwcc_acpi_ec_rmw(u16 addr, u8 write_mask, u8 force_clear_mask, u8 val)
 	if (write_mask == 0U && force_clear_mask == 0U)
 		return -EACCES;
 
+	if ((u8)(write_mask | force_clear_mask) == 0xFFU) {
+		next = (u8)((val & write_mask) & ~force_clear_mask);
+		return uwcc_ec_write_locked(addr, next);
+	}
+
+	ret = uwcc_ec_read_locked(addr, &cur);
+	if (ret)
+		return ret;
+
+	next = (u8)(((cur & ~write_mask) | (val & write_mask)) & ~force_clear_mask);
+	return uwcc_ec_write_locked(addr, next);
+}
+
+int uwcc_acpi_ec_rmw(u16 addr, u8 write_mask, u8 force_clear_mask, u8 val)
+{
+	int ret;
+
+	if (write_mask == 0U && force_clear_mask == 0U)
+		return -EACCES;
+
 	if (mutex_lock_interruptible(&uwcc_ec_lock))
 		return -ERESTARTSYS;
 
-	if ((u8)(write_mask | force_clear_mask) == 0xFFU) {
-		next = (u8)((val & write_mask) & ~force_clear_mask);
-		ret = uwcc_ec_write_locked(addr, next);
-	} else {
-		ret = uwcc_ec_read_locked(addr, &cur);
-		if (!ret) {
-			next = (u8)(((cur & ~write_mask) | (val & write_mask)) & ~force_clear_mask);
-			ret = uwcc_ec_write_locked(addr, next);
-		}
-	}
+	ret = uwcc_ec_rmw_locked(addr, write_mask, force_clear_mask, val);
 
 	mutex_unlock(&uwcc_ec_lock);
 	return ret;
+}
+
+static int uwcc_acpi_restore_fan_auto_common(bool only_if_idle)
+{
+	int ret1, ret2;
+	unsigned int i;
+
+	mutex_lock(&uwcc_ec_lock);
+	if (only_if_idle && atomic_read(&uwcc_fan_writers) != 0) {
+		mutex_unlock(&uwcc_ec_lock);
+		return 0;
+	}
+	if (!uwcc_acpi_handle || !uwcc_has_ecrr || !uwcc_has_ecrw) {
+		mutex_unlock(&uwcc_ec_lock);
+		return -ENODEV;
+	}
+
+	/*
+	 * Clear 0x07C6 BIT(2) (mask 0x04) and 0x0751 BIT(7)|BIT(6) (mask 0xC0)
+	 * to hand fan control back to EC firmware automatic mode.
+	 */
+	ret1 = uwcc_ec_rmw_locked(0x07C6U, 0x04U, 0x04U, 0x00U);
+	ret2 = uwcc_ec_rmw_locked(0x0751U, 0xC0U, 0xC0U, 0x00U);
+
+	memset(uwcc_fan_rpm_seq, 0, sizeof(uwcc_fan_rpm_seq));
+	spin_lock(&uwcc_cache_lock);
+	for (i = UWCC_CACHE_FAN0; i <= UWCC_CACHE_PWM1; i++)
+		uwcc_hwmon_cache[i].valid = false;
+	spin_unlock(&uwcc_cache_lock);
+
+	mutex_unlock(&uwcc_ec_lock);
+	return ret1 ? ret1 : ret2;
+}
+
+int uwcc_acpi_restore_fan_auto(void)
+{
+	return uwcc_acpi_restore_fan_auto_common(false);
+}
+
+static int uwcc_acpi_restore_fan_auto_if_idle(void)
+{
+	return uwcc_acpi_restore_fan_auto_common(true);
 }
 
 int uwcc_acpi_smrw(u16 offset, u16 len, u8 *out_buf)
@@ -359,6 +549,8 @@ int uwcc_acpi_pwup(u32 enable, u32 level)
 	if (enable > 1U || level > UWCC_PWUP_MAX_LEVEL)
 		return -EINVAL;
 	if (enable == 0U && level != 0U)
+		return -EINVAL;
+	if (enable == 1U && level == 0U)
 		return -EINVAL;
 
 	if (mutex_lock_interruptible(&uwcc_ec_lock))
@@ -579,6 +771,7 @@ static struct wmi_driver uwcc_wmi_driver = {
 struct uwcc_file_ctx {
 	struct mutex read_lock;
 	atomic64_t read_seq;
+	atomic_t fan_touched;
 };
 
 static int uwcc_dev_open(struct inode *inode, struct file *filp)
@@ -594,6 +787,7 @@ static int uwcc_dev_open(struct inode *inode, struct file *filp)
 
 	mutex_init(&ctx->read_lock);
 	atomic64_set(&ctx->read_seq, (s64)uwcc_rs_wmi_open_cursor());
+	atomic_set(&ctx->fan_touched, 0);
 	filp->private_data = ctx;
 
 	return nonseekable_open(inode, filp);
@@ -606,6 +800,14 @@ static int uwcc_dev_release(struct inode *inode, struct file *filp)
 	(void)inode;
 
 	if (ctx) {
+		if (atomic_read(&ctx->fan_touched) &&
+		    atomic_dec_and_test(&uwcc_fan_writers)) {
+			int ret = uwcc_acpi_restore_fan_auto_if_idle();
+
+			if (ret && ret != -ENODEV)
+				pr_warn("uwcc_rs: failed to restore auto fan control on fd release (%d)\n",
+					ret);
+		}
 		mutex_destroy(&ctx->read_lock);
 		kfree(ctx);
 		filp->private_data = NULL;
@@ -646,6 +848,7 @@ static long uwcc_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 	}
 
 	case UWCC_IOC_EC_WRITE: {
+		struct uwcc_file_ctx *ctx = filp->private_data;
 		struct uwcc_ec_reg reg;
 		bool sys_admin;
 
@@ -656,6 +859,12 @@ static long uwcc_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 			return -EPERM;
 		if (copy_from_user(&reg, argp, sizeof(reg)))
 			return -EFAULT;
+		if (ctx && uwcc_ec_reg_affects_fan_cache(reg.addr) &&
+		    atomic_read_acquire(&ctx->fan_touched) == 0) {
+			atomic_inc(&uwcc_fan_writers);
+			if (atomic_cmpxchg(&ctx->fan_touched, 0, 1) != 0)
+				atomic_dec(&uwcc_fan_writers);
+		}
 		return uwcc_rs_ioctl_ec_write(&reg, writable, sys_admin);
 	}
 
@@ -943,15 +1152,13 @@ static int uwcc_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
 		return -EOPNOTSUPP;
 	}
 
+	if (uwcc_hwmon_cache_try_get(slot, val, &ret))
+		return ret;
+
 	if (mutex_lock_interruptible(&uwcc_ec_lock))
 		return -ERESTARTSYS;
 
-	entry = &uwcc_hwmon_cache[slot];
-	if (entry->valid &&
-	    time_before(jiffies, entry->last_jiffies + msecs_to_jiffies(UWCC_HWMON_CACHE_TTL_MS))) {
-		ret = entry->err;
-		if (!ret)
-			*val = entry->value;
+	if (uwcc_hwmon_cache_try_get(slot, val, &ret)) {
 		mutex_unlock(&uwcc_ec_lock);
 		return ret;
 	}
@@ -1014,16 +1221,20 @@ static int uwcc_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
 		break;
 	}
 
+	spin_lock(&uwcc_cache_lock);
+	entry = &uwcc_hwmon_cache[slot];
 	if (!ret || ret == -ENODATA) {
 		entry->value = computed;
 		entry->err = ret;
-		entry->last_jiffies = jiffies;
+		entry->last_read = ktime_get_boottime();
 		entry->valid = true;
-		if (!ret)
-			*val = computed;
 	} else {
 		entry->valid = false;
 	}
+	spin_unlock(&uwcc_cache_lock);
+
+	if (!ret)
+		*val = computed;
 
 	mutex_unlock(&uwcc_ec_lock);
 	return ret;
@@ -1145,24 +1356,94 @@ static acpi_status uwcc_find_mux_cb(acpi_handle handle, u32 level,
 	return AE_OK;
 }
 
+static int uwcc_pm_notify(struct notifier_block *nb, unsigned long action, void *data)
+{
+	int ret;
+	unsigned int i;
+
+	(void)nb;
+	(void)data;
+
+	switch (action) {
+	case PM_SUSPEND_PREPARE:
+	case PM_HIBERNATION_PREPARE:
+		ret = uwcc_acpi_restore_fan_auto();
+		if (ret && ret != -ENODEV)
+			pr_warn("uwcc_rs: failed to restore auto fan control before suspend (%d)\n",
+				ret);
+		break;
+	case PM_POST_SUSPEND:
+	case PM_POST_HIBERNATION:
+	case PM_POST_RESTORE:
+		mutex_lock(&uwcc_ec_lock);
+		memset(uwcc_fan_rpm_seq, 0, sizeof(uwcc_fan_rpm_seq));
+		spin_lock(&uwcc_cache_lock);
+		for (i = 0; i < UWCC_CACHE_COUNT; i++)
+			uwcc_hwmon_cache[i].valid = false;
+		spin_unlock(&uwcc_cache_lock);
+		mutex_unlock(&uwcc_ec_lock);
+		break;
+	default:
+		break;
+	}
+
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block uwcc_pm_notifier = {
+	.notifier_call = uwcc_pm_notify,
+};
+
+static int uwcc_reboot_notify(struct notifier_block *nb, unsigned long action, void *data)
+{
+	int ret;
+
+	(void)nb;
+	(void)data;
+
+	switch (action) {
+	case SYS_RESTART:
+	case SYS_HALT:
+	case SYS_POWER_OFF:
+		ret = uwcc_acpi_restore_fan_auto();
+		if (ret && ret != -ENODEV)
+			pr_warn("uwcc_rs: failed to restore auto fan control on shutdown/reboot (%d)\n",
+				ret);
+		break;
+	default:
+		break;
+	}
+
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block uwcc_reboot_notifier = {
+	.notifier_call = uwcc_reboot_notify,
+};
+
 int uwcc_acpi_init(struct uwcc_acpi_caps *out_caps)
 {
 	acpi_handle found = NULL;
 	acpi_status status;
 	u8 proj = 0, ver_hi = 0, ver_lo = 0;
 	u32 flags = 0;
+	int ret;
 
 	if (!out_caps)
 		return -EINVAL;
 
 	memset(out_caps, 0, sizeof(*out_caps));
+	atomic_set(&uwcc_fan_writers, 0);
 
 	status = acpi_get_devices(UWCC_ACPI_HID, uwcc_find_acpi_cb, &found, NULL);
 	if (ACPI_FAILURE(status) || !found)
 		return -ENODEV;
 
 	mutex_lock(&uwcc_ec_lock);
+	memset(uwcc_fan_rpm_seq, 0, sizeof(uwcc_fan_rpm_seq));
+	spin_lock(&uwcc_cache_lock);
 	memset(uwcc_hwmon_cache, 0, sizeof(uwcc_hwmon_cache));
+	spin_unlock(&uwcc_cache_lock);
 	uwcc_acpi_handle = found;
 	uwcc_has_ecrr = acpi_has_method(found, "ECRR");
 	uwcc_has_ecrw = acpi_has_method(found, "ECRW");
@@ -1223,12 +1504,61 @@ int uwcc_acpi_init(struct uwcc_acpi_caps *out_caps)
 	}
 #endif
 
+	ret = register_pm_notifier(&uwcc_pm_notifier);
+	if (ret)
+		goto err_unwind;
+	uwcc_pm_notifier_registered = true;
+
+	ret = register_reboot_notifier(&uwcc_reboot_notifier);
+	if (ret)
+		goto err_unwind_pm;
+	uwcc_reboot_notifier_registered = true;
+
 	out_caps->flags = flags;
 	return 0;
+
+err_unwind_pm:
+	unregister_pm_notifier(&uwcc_pm_notifier);
+	uwcc_pm_notifier_registered = false;
+err_unwind:
+#if IS_ENABLED(CONFIG_ACPI_WMI)
+	if (uwcc_wmi_registered) {
+		wmi_driver_unregister(&uwcc_wmi_driver);
+		uwcc_wmi_registered = false;
+		atomic_set(&uwcc_wmi_bound, 0);
+	}
+#endif
+	mutex_lock(&uwcc_ec_lock);
+	memset(uwcc_fan_rpm_seq, 0, sizeof(uwcc_fan_rpm_seq));
+	spin_lock(&uwcc_cache_lock);
+	memset(uwcc_hwmon_cache, 0, sizeof(uwcc_hwmon_cache));
+	spin_unlock(&uwcc_cache_lock);
+	uwcc_acpi_handle = NULL;
+	uwcc_has_ecrr = false;
+	uwcc_has_ecrw = false;
+	uwcc_has_smrw = false;
+	uwcc_has_pwup = false;
+	uwcc_has_pwbt = false;
+	uwcc_has_pwdb = false;
+	uwcc_mux_handle = NULL;
+	uwcc_has_mux = false;
+	mutex_unlock(&uwcc_ec_lock);
+	return ret;
 }
 
 void uwcc_acpi_exit(void)
 {
+	int ret;
+
+	if (uwcc_reboot_notifier_registered) {
+		unregister_reboot_notifier(&uwcc_reboot_notifier);
+		uwcc_reboot_notifier_registered = false;
+	}
+	if (uwcc_pm_notifier_registered) {
+		unregister_pm_notifier(&uwcc_pm_notifier);
+		uwcc_pm_notifier_registered = false;
+	}
+
 	uwcc_hwmon_unregister();
 
 #if IS_ENABLED(CONFIG_ACPI_WMI)
@@ -1239,8 +1569,15 @@ void uwcc_acpi_exit(void)
 	}
 #endif
 
+	ret = uwcc_acpi_restore_fan_auto();
+	if (ret && ret != -ENODEV)
+		pr_warn("uwcc_rs: failed to restore auto fan control on exit (%d)\n", ret);
+
 	mutex_lock(&uwcc_ec_lock);
+	memset(uwcc_fan_rpm_seq, 0, sizeof(uwcc_fan_rpm_seq));
+	spin_lock(&uwcc_cache_lock);
 	memset(uwcc_hwmon_cache, 0, sizeof(uwcc_hwmon_cache));
+	spin_unlock(&uwcc_cache_lock);
 	uwcc_acpi_handle = NULL;
 	uwcc_has_ecrr = false;
 	uwcc_has_ecrw = false;
@@ -1252,6 +1589,7 @@ void uwcc_acpi_exit(void)
 	uwcc_has_mux = false;
 	mutex_unlock(&uwcc_ec_lock);
 
+	atomic_set(&uwcc_fan_writers, 0);
 	wake_up_interruptible_all(&uwcc_wmi_wq);
 }
 

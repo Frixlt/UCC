@@ -99,16 +99,7 @@ fn reading_the_cache_does_not_create_a_fresh_history_point() {
     let pci = tmp.path().join("sys/bus/pci/devices");
     write_nvidia_pci_dev(&pci, "0000:01:00.0", "active", "auto");
 
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extra-fixtures/nvml.c");
-    let mock = tmp.path().join("nvml.so");
-    assert!(Command::new("cc")
-        .args(["-shared", "-fPIC", "-DAUDIT_WITH_BDF"])
-        .arg(src)
-        .arg("-o")
-        .arg(&mock)
-        .status()
-        .unwrap()
-        .success());
+    let mock = super::nvidia_nvml_nvapi::compile_extra_nvml_bdf(tmp.path(), "nvml.so");
     let nvml = NvmlWrapper::with_library_path(NvidiaPowerGuard::new(&pci), mock).unwrap();
     let mut collector = TelemetryCollector::new(
         Arc::new(ucc_hardware::RealSysfs),

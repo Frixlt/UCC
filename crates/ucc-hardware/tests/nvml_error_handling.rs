@@ -1,23 +1,44 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use libloading::Library;
 use std::process::Command;
-use std::{fs, path::Path, path::PathBuf, sync::Mutex};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+};
 use ucc_hardware::{NvidiaPowerGuard, NvmlWrapper};
 
+fn write_cached_so(dst: &Path, bytes: &[u8]) {
+    std::fs::write(dst, bytes).expect("failed to write cached mock .so");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dst, std::fs::Permissions::from_mode(0o755))
+            .expect("failed to set executable permissions on mock .so");
+    }
+}
+
 static NVML_TEST_MUTEX: Mutex<()> = Mutex::new(());
+static MOCK_NVML_SO: OnceLock<Vec<u8>> = OnceLock::new();
 
 fn compile_mock_nvml(dir: &Path) -> PathBuf {
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let src = manifest_dir.join("../../stand-fixtures/nvml.c");
+    let cached_bytes = MOCK_NVML_SO.get_or_init(|| {
+        let cache_dir = tempfile::tempdir().unwrap();
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let src = manifest_dir.join("../../stand-fixtures/nvml.c");
+        let so_path = cache_dir.path().join("libnvidia-ml.so.1");
+        let status = Command::new("cc")
+            .args(["-shared", "-fPIC"])
+            .arg(&src)
+            .arg("-o")
+            .arg(&so_path)
+            .status()
+            .expect("cc must be available to compile mock NVML library");
+        assert!(status.success(), "failed to compile mock NVML library");
+        std::fs::read(&so_path).expect("failed to read compiled mock .so")
+    });
     let so_path = dir.join("libnvidia-ml.so.1");
-    let status = Command::new("cc")
-        .args(["-shared", "-fPIC"])
-        .arg(&src)
-        .arg("-o")
-        .arg(&so_path)
-        .status()
-        .expect("cc must be available to compile mock NVML library");
-    assert!(status.success(), "failed to compile mock NVML library");
+    write_cached_so(&so_path, cached_bytes);
     so_path
 }
 

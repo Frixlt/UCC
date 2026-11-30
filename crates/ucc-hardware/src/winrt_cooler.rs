@@ -674,7 +674,7 @@ mod winrt_ffi {
 
     const BLUETOOTH_LE_DEVICE_CLASS: &str = "Windows.Devices.Bluetooth.BluetoothLEDevice";
 
-    #[link(name = "combase")]
+    #[link(name = "runtimeobject")]
     extern "system" {
         fn RoInitialize(init_type: i32) -> HResult;
         fn RoUninitialize();
@@ -840,7 +840,10 @@ mod winrt_ffi {
         fn scan_devices(&self) -> Result<Vec<WinRtBleDeviceInfo>, WinRtBleError> {
             let _com = ComApartmentGuard::acquire()?;
             let _factory = Self::activate_ble_statics()?;
-            Ok(Vec::new())
+            Err(WinRtBleError::WinRtFailure {
+                hresult: E_NOTIMPL,
+                message: "Live WinRT BLE advertisement watcher scan is not implemented".to_string(),
+            })
         }
 
         fn connect(&self, bluetooth_address: u64) -> Result<(), WinRtBleError> {

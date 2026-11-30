@@ -56,7 +56,6 @@ impl WmiRingBuffer {
     }
 
     /// Returns the next sequence number that will be assigned on `push()`.
-    #[cfg(test)]
     #[inline]
     pub(crate) const fn write_seq(&self) -> u64 {
         self.write_seq
@@ -354,5 +353,50 @@ mod tests {
         assert_eq!(skipped, expected_skipped);
         assert_eq!(ev_resync.code, 0x10 + expected_oldest as u32);
         assert_eq!(next_resync, expected_oldest + 1);
+    }
+
+    #[test]
+    fn open_at_tail_skips_historical_events_and_reads_only_new() {
+        let mut rb = WmiRingBuffer::new();
+
+        for i in 0..(WMI_RING_CAPACITY as u32 + 10) {
+            let _ = rb.push(WmiEvent {
+                timestamp_ns: (i as u64) * 50,
+                code: 0x100 + i,
+                payload: i,
+            });
+        }
+
+        let mut cursor = rb.write_seq();
+        assert!(!rb.has_data_at(cursor));
+        assert_eq!(rb.peek_at(cursor), None);
+
+        let ev1 = WmiEvent {
+            timestamp_ns: 90_000,
+            code: 0x501,
+            payload: 0x11,
+        };
+        let ev2 = WmiEvent {
+            timestamp_ns: 90_100,
+            code: 0x502,
+            payload: 0x22,
+        };
+        let _ = rb.push(ev1);
+        let _ = rb.push(ev2);
+
+        assert!(rb.has_data_at(cursor));
+        let (got1, next1, skipped1) = rb.peek_at(cursor).expect("first live event");
+        assert_eq!(got1, ev1);
+        assert_eq!(skipped1, 0);
+        cursor = next1;
+
+        let (got2, next2, skipped2) = rb.peek_at(cursor).expect("second live event");
+        assert_eq!(got2, ev2);
+        assert_eq!(skipped2, 0);
+        cursor = next2;
+
+        assert!(!rb.has_data_at(cursor));
+        assert_eq!(rb.peek_at(cursor), None);
+        assert_eq!(cursor, rb.write_seq());
     }
 }

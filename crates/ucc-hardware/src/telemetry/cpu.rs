@@ -5,23 +5,66 @@ use crate::cpu::parse_cpu_range_list;
 use crate::traits::Sysfs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+const SUSPEND_GAP_THRESHOLD: Duration = Duration::from_secs(1);
+
+/// Reads `CLOCK_BOOTTIME` on Linux (advances across suspend/S0ix unlike `CLOCK_MONOTONIC`).
+#[cfg(target_os = "linux")]
+pub(crate) fn read_boottime() -> Option<Duration> {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid mutable `libc::timespec` pointer for `clock_gettime`.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) };
+    if rc == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0 {
+        Some(Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32))
+    } else {
+        None
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn read_boottime() -> Option<Duration> {
+    None
+}
+
+/// Returns `true` when `CLOCK_BOOTTIME` advanced more than 1s beyond `CLOCK_MONOTONIC`,
+/// indicating a system suspend / S0ix sleep gap between consecutive energy samples.
+pub(crate) fn suspend_gap_detected(
+    prev_boottime: Option<Duration>,
+    curr_boottime: Option<Duration>,
+    monotonic_dt: Duration,
+) -> bool {
+    let (Some(prev_bt), Some(curr_bt)) = (prev_boottime, curr_boottime) else {
+        return false;
+    };
+    let boottime_dt = curr_bt.saturating_sub(prev_bt);
+    boottime_dt.saturating_sub(monotonic_dt) > SUSPEND_GAP_THRESHOLD
+}
 
 /// Intel RAPL microjoule counter with wrap-around handling across `max_energy_range_uj`.
 #[derive(Debug, Clone)]
 pub struct RaplEnergyCounter {
     domain_path: PathBuf,
+    energy_uj_path: PathBuf,
     prev_energy_uj: Option<u64>,
     prev_time: Option<Instant>,
+    prev_boottime: Option<Duration>,
     max_energy_range_uj: Option<u64>,
 }
 
 impl RaplEnergyCounter {
     pub fn new(domain_path: impl AsRef<Path>) -> Self {
+        let domain_path = domain_path.as_ref().to_path_buf();
+        let energy_uj_path = domain_path.join("energy_uj");
         Self {
-            domain_path: domain_path.as_ref().to_path_buf(),
+            domain_path,
+            energy_uj_path,
             prev_energy_uj: None,
             prev_time: None,
+            prev_boottime: None,
             max_energy_range_uj: None,
         }
     }
@@ -30,16 +73,30 @@ impl RaplEnergyCounter {
         &self.domain_path
     }
 
-    /// Clears cached RAPL baseline state (used on reset/unbind or sensor read failure).
+    pub(crate) fn energy_uj_path(&self) -> &Path {
+        &self.energy_uj_path
+    }
+
+    /// Clears cached RAPL baseline state (used on reset/unbind, resume, or sensor read failure).
     pub fn reset(&mut self) {
         self.prev_energy_uj = None;
         self.prev_time = None;
+        self.prev_boottime = None;
         self.max_energy_range_uj = None;
     }
 
     /// Reads `energy_uj` and returns average power in Watts since the previous sample (`None` on first sample).
     pub fn sample_power_watts(&mut self, sysfs: &dyn Sysfs, now: Instant) -> Option<f64> {
-        let Ok(energy_raw) = sysfs.read(&self.domain_path.join("energy_uj")) else {
+        self.sample_power_watts_with_boottime(sysfs, now, read_boottime())
+    }
+
+    pub(crate) fn sample_power_watts_with_boottime(
+        &mut self,
+        sysfs: &dyn Sysfs,
+        now: Instant,
+        boottime: Option<Duration>,
+    ) -> Option<f64> {
+        let Ok(energy_raw) = sysfs.read(&self.energy_uj_path) else {
             self.reset();
             return None;
         };
@@ -63,11 +120,16 @@ impl RaplEnergyCounter {
 
         let prev_e = self.prev_energy_uj.replace(curr);
         let prev_t = self.prev_time.replace(now);
+        let prev_bt = std::mem::replace(&mut self.prev_boottime, boottime);
 
         let (Some(prev), Some(t0)) = (prev_e, prev_t) else {
             return None;
         };
-        let dt_s = now.saturating_duration_since(t0).as_secs_f64();
+        let monotonic_dt = now.saturating_duration_since(t0);
+        if suspend_gap_detected(prev_bt, boottime, monotonic_dt) {
+            return None;
+        }
+        let dt_s = monotonic_dt.as_secs_f64();
         if dt_s <= 0.0 || !dt_s.is_finite() {
             return None;
         }
@@ -105,16 +167,26 @@ impl RaplEnergyCounter {
     /// Reads the highest configured RAPL power limit across constraints `0..=2` (`max_power_uw`,
     /// falling back to `power_limit_uw`), returning Watts.
     pub fn read_max_power_limit_watts(sysfs: &dyn Sysfs, domain_path: &Path) -> Option<f64> {
+        const MAX_POWER_FILES: &[&str; 3] = &[
+            "constraint_0_max_power_uw",
+            "constraint_1_max_power_uw",
+            "constraint_2_max_power_uw",
+        ];
+        const POWER_LIMIT_FILES: &[&str; 3] = &[
+            "constraint_0_power_limit_uw",
+            "constraint_1_power_limit_uw",
+            "constraint_2_power_limit_uw",
+        ];
         let mut best_uw: Option<u64> = None;
-        for idx in 0..=2 {
-            let max_node = domain_path.join(format!("constraint_{idx}_max_power_uw"));
-            let lim_node = domain_path.join(format!("constraint_{idx}_power_limit_uw"));
+        for (&max_file, &lim_file) in MAX_POWER_FILES.iter().zip(POWER_LIMIT_FILES.iter()) {
+            let max_node = domain_path.join(max_file);
             let val = sysfs
                 .read(&max_node)
                 .ok()
                 .and_then(|s| s.trim().parse::<u64>().ok())
                 .filter(|&uw| uw > 0)
                 .or_else(|| {
+                    let lim_node = domain_path.join(lim_file);
                     sysfs
                         .read(&lim_node)
                         .ok()
@@ -151,21 +223,38 @@ enum TempSensorCache {
 /// Discovers and samples CPU package temperature, scaling frequencies, and package RAPL power.
 pub struct CpuTelemetryReader {
     sys_root: PathBuf,
+    cpu_dir: PathBuf,
+    cpu_online_path: PathBuf,
     rapl: Option<RaplEnergyCounter>,
     rapl_absent_misses: Option<u32>,
+    max_power_limit_cache: Option<(Option<f64>, u32)>,
     temp_input_path: Mutex<TempSensorCache>,
     freq_paths_cache: Mutex<Option<(String, Vec<PathBuf>)>>,
 }
 
 impl CpuTelemetryReader {
     pub fn new(sys_root: impl AsRef<Path>) -> Self {
+        let sys_root = sys_root.as_ref().to_path_buf();
+        let cpu_dir = sys_root.join("sys/devices/system/cpu");
+        let cpu_online_path = cpu_dir.join("online");
         Self {
-            sys_root: sys_root.as_ref().to_path_buf(),
+            sys_root,
+            cpu_dir,
+            cpu_online_path,
             rapl: None,
             rapl_absent_misses: None,
+            max_power_limit_cache: None,
             temp_input_path: Mutex::new(TempSensorCache::Unprobed),
             freq_paths_cache: Mutex::new(None),
         }
+    }
+
+    /// Resets the cached package RAPL baseline so the next sample establishes a fresh baseline.
+    pub fn reset_rapl_baseline(&mut self) {
+        if let Some(ref mut rapl) = self.rapl {
+            rapl.reset();
+        }
+        self.max_power_limit_cache = None;
     }
 
     fn path(&self, rel: &str) -> PathBuf {
@@ -209,11 +298,10 @@ impl CpuTelemetryReader {
 
     /// Reads average online core frequency in MHz across `cpufreq/scaling_cur_freq` (kHz -> MHz).
     pub fn read_average_freq_mhz(&self, sysfs: &dyn Sysfs) -> Option<u32> {
-        let cpu_dir = self.path("sys/devices/system/cpu");
         let mut sum_khz: u64 = 0;
         let mut count: u64 = 0;
 
-        if let Ok(online_raw) = sysfs.read(&cpu_dir.join("online")) {
+        if let Ok(online_raw) = sysfs.read(&self.cpu_online_path) {
             let mut guard = self
                 .freq_paths_cache
                 .lock()
@@ -226,7 +314,10 @@ impl CpuTelemetryReader {
                 let cpus = parse_cpu_range_list(&online_raw);
                 let built: Vec<PathBuf> = cpus
                     .into_iter()
-                    .map(|cpu_id| cpu_dir.join(format!("cpu{cpu_id}/cpufreq/scaling_cur_freq")))
+                    .map(|cpu_id| {
+                        self.cpu_dir
+                            .join(format!("cpu{cpu_id}/cpufreq/scaling_cur_freq"))
+                    })
                     .collect();
                 *guard = Some((online_raw, built));
             }
@@ -247,7 +338,7 @@ impl CpuTelemetryReader {
             }
         }
 
-        let Ok(entries) = sysfs.read_dir(&cpu_dir) else {
+        let Ok(entries) = sysfs.read_dir(&self.cpu_dir) else {
             return None;
         };
 
@@ -364,8 +455,21 @@ impl CpuTelemetryReader {
         let (power_w, max_power_limit_w) = match self.rapl.as_mut() {
             Some(rapl) => {
                 let p = rapl.sample_power_watts(sysfs, now);
-                let lim = RaplEnergyCounter::read_max_power_limit_watts(sysfs, rapl.domain_path());
-                if p.is_none() && !sysfs.exists(&rapl.domain_path().join("energy_uj")) {
+                let lim = match self.max_power_limit_cache {
+                    Some((cached, age)) if age + 1 < SENSOR_RETRY_INTERVAL => {
+                        self.max_power_limit_cache = Some((cached, age + 1));
+                        cached
+                    }
+                    _ => {
+                        let fresh = RaplEnergyCounter::read_max_power_limit_watts(
+                            sysfs,
+                            rapl.domain_path(),
+                        );
+                        self.max_power_limit_cache = Some((fresh, 0));
+                        fresh
+                    }
+                };
+                if p.is_none() && !sysfs.exists(rapl.energy_uj_path()) {
                     clear_rapl = true;
                 }
                 (p, lim)
@@ -375,6 +479,7 @@ impl CpuTelemetryReader {
         if clear_rapl {
             self.rapl = None;
             self.rapl_absent_misses = None;
+            self.max_power_limit_cache = None;
         }
 
         CpuTelemetrySnapshot {
@@ -384,5 +489,89 @@ impl CpuTelemetryReader {
             max_power_limit_w,
             collected_at: now,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::traits::MockSysfs;
+
+    #[test]
+    fn suspend_gap_detected_checks_boottime_divergence() {
+        assert!(!suspend_gap_detected(
+            Some(Duration::from_secs(100)),
+            Some(Duration::from_secs(101)),
+            Duration::from_secs(1),
+        ));
+        assert!(!suspend_gap_detected(
+            Some(Duration::from_secs(100)),
+            Some(Duration::from_secs(102)),
+            Duration::from_secs(1),
+        ));
+        assert!(suspend_gap_detected(
+            Some(Duration::from_secs(100)),
+            Some(Duration::from_millis(102_001)),
+            Duration::from_secs(1),
+        ));
+        assert!(suspend_gap_detected(
+            Some(Duration::from_secs(100)),
+            Some(Duration::from_secs(160)),
+            Duration::from_secs(1),
+        ));
+        // Synthetic Instant advancing faster than real CLOCK_BOOTTIME must not false-trigger.
+        assert!(!suspend_gap_detected(
+            Some(Duration::from_secs(100)),
+            Some(Duration::from_millis(100_005)),
+            Duration::from_secs(2),
+        ));
+        assert!(!suspend_gap_detected(
+            None,
+            Some(Duration::from_secs(200)),
+            Duration::from_secs(1),
+        ));
+    }
+
+    #[test]
+    fn rapl_resets_baseline_on_suspend_gap_without_power_spike() {
+        let sysfs = MockSysfs::new();
+        let domain = PathBuf::from("/sys/class/powercap/intel-rapl:0");
+        sysfs.set_file(domain.join("energy_uj"), "10000000\n");
+        sysfs.set_file(domain.join("max_energy_range_uj"), "262143328850\n");
+
+        let mut counter = RaplEnergyCounter::new(&domain);
+        let t0 = Instant::now();
+
+        // First sample establishes baseline.
+        assert_eq!(
+            counter.sample_power_watts_with_boottime(&sysfs, t0, Some(Duration::from_secs(100))),
+            None
+        );
+
+        // Simulate 60s suspend/S0ix gap (boottime +61s, monotonic +1s) with 300J accumulated.
+        sysfs.set_file(domain.join("energy_uj"), "310000000\n");
+        let t1 = t0 + Duration::from_secs(1);
+        assert_eq!(
+            counter.sample_power_watts_with_boottime(&sysfs, t1, Some(Duration::from_secs(161))),
+            None,
+            "suspend gap must suppress bogus power spike and reset baseline"
+        );
+
+        // Next normal sample (1s later, +25J) computes 25W from the reset baseline.
+        sysfs.set_file(domain.join("energy_uj"), "335000000\n");
+        let t2 = t1 + Duration::from_secs(1);
+        let watts = counter
+            .sample_power_watts_with_boottime(&sysfs, t2, Some(Duration::from_secs(162)))
+            .expect("normal post-resume sample");
+        assert!((watts - 25.0).abs() < 1e-6, "expected 25.0 W, got {watts}");
+
+        // Explicit reset clears baseline so the next sample returns None.
+        counter.reset();
+        sysfs.set_file(domain.join("energy_uj"), "355000000\n");
+        let t3 = t2 + Duration::from_secs(1);
+        assert_eq!(
+            counter.sample_power_watts_with_boottime(&sysfs, t3, Some(Duration::from_secs(163))),
+            None
+        );
     }
 }
