@@ -106,9 +106,9 @@ fn counter(lib: &Library, symbol: &[u8]) -> u32 {
 
 #[test]
 fn index_only_driver_does_not_guess_reversed_order() {
-    let _lock = E16_TEST_MUTEX.lock().unwrap();
     let lib_dir = tempfile::tempdir().unwrap();
     let so_path = compile_extra_nvml(lib_dir.path(), false);
+    let _lock = E16_TEST_MUTEX.lock().unwrap();
     let lib = unsafe { Library::new(&so_path).unwrap() };
     assert!(unsafe { lib.get::<unsafe extern "C" fn() -> u32>(b"nvmlAuditBdfCalls") }.is_err());
     let dir = tempfile::tempdir().unwrap();
@@ -124,9 +124,9 @@ fn index_only_driver_does_not_guess_reversed_order() {
 
 #[test]
 fn bdf_lookup_failure_never_writes_to_an_unidentified_gpu() {
-    let _lock = E16_TEST_MUTEX.lock().unwrap();
     let lib_dir = tempfile::tempdir().unwrap();
     let so_path = compile_extra_nvml(lib_dir.path(), true);
+    let _lock = E16_TEST_MUTEX.lock().unwrap();
     let lib = unsafe { Library::new(&so_path).unwrap() };
     assert_eq!(counter(&lib, b"nvmlAuditBdfCalls"), 0);
     let dir = tempfile::tempdir().unwrap();
@@ -148,9 +148,9 @@ fn bdf_lookup_failure_never_writes_to_an_unidentified_gpu() {
 
 #[test]
 fn bdf_lookup_keeps_the_identity_checked_before_enumeration() {
-    let _lock = E16_TEST_MUTEX.lock().unwrap();
     let lib_dir = tempfile::tempdir().unwrap();
     let so_path = compile_extra_nvml(lib_dir.path(), true);
+    let _lock = E16_TEST_MUTEX.lock().unwrap();
     let lib = unsafe { Library::new(&so_path).unwrap() };
     assert_eq!(counter(&lib, b"nvmlAuditBdfCalls"), 0);
     let dir = tempfile::tempdir().unwrap();
@@ -175,10 +175,10 @@ fn bdf_lookup_keeps_the_identity_checked_before_enumeration() {
 
 #[test]
 fn root_replacement_cannot_authorize_an_external_file() {
-    let _lock = E16_TEST_MUTEX.lock().unwrap();
     if std::env::var_os("UCC_PRELOAD_CHILD").is_none() {
         let preload_dir = tempfile::tempdir().unwrap();
         let so_path = compile_open_ancestor(preload_dir.path());
+        let _lock = E16_TEST_MUTEX.lock().unwrap();
 
         let exe = std::env::current_exe().unwrap();
         let status = Command::new(exe)
@@ -197,6 +197,7 @@ fn root_replacement_cannot_authorize_an_external_file() {
         );
         return;
     }
+    let _lock = E16_TEST_MUTEX.lock().unwrap();
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("root");
@@ -322,9 +323,9 @@ unsigned int nvmlAuditCountCalls(void) { return count_calls; }
 
 #[test]
 fn index_only_init_hotplug_suspended_gpu_fails_closed_without_livelock() {
-    let _lock = E16_TEST_MUTEX.lock().unwrap();
     let lib_dir = tempfile::tempdir().unwrap();
     let so_path = compile_index_only_init_flags_hotplug_nvml(lib_dir.path());
+    let _lock = E16_TEST_MUTEX.lock().unwrap();
     let lib = unsafe { Library::new(&so_path).unwrap() };
     let dir = tempfile::tempdir().unwrap();
     let pci = dir.path().join("pci");
