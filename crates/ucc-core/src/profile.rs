@@ -401,7 +401,10 @@ where
     let opt = Option::<OdmProfileSerde>::deserialize(deserializer)?;
     match opt {
         Some(OdmProfileSerde::Object { name }) => Ok(name),
-        Some(OdmProfileSerde::String(s)) => Ok(Some(s)),
+        Some(OdmProfileSerde::String(s)) => {
+            let trimmed = s.trim();
+            Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
+        }
         None => Ok(None),
     }
 }

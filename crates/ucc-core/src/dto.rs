@@ -800,7 +800,9 @@ impl LegacyProfileDto {
             keyboard_profile_name,
             keyboard_profile_id: self
                 .selected_keyboard_profile
-                .clone()
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
                 .or(kbd_id)
                 .unwrap_or_default(),
             keyboard_profile_data,
