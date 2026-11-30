@@ -336,12 +336,23 @@ impl LiveUccdBackend {
             .or_else(|| self.platform.read_perf_profile().ok())
     }
 
-    pub(super) fn record_in_flight_ctgp_baseline(&self, tx_id: u64, prev_offset: i32) {
+    pub(super) fn record_in_flight_ctgp_baseline(
+        &self,
+        tx_id: u64,
+        prev_offset: i32,
+        expected_commit_seq: u64,
+    ) -> bool {
         let mut guard = self.lock_mutex(&self.in_flight_ctgp_baselines);
-        if !guard.iter().any(|(id, _)| *id == tx_id) {
+        if self.ctgp_commit_seq.load(Ordering::SeqCst) != expected_commit_seq {
+            return false;
+        }
+        if let Some((_, existing)) = guard.iter_mut().find(|(id, _)| *id == tx_id) {
+            *existing = prev_offset;
+        } else {
             guard.push((tx_id, prev_offset));
         }
         self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
+        true
     }
 
     pub(super) fn lookup_other_in_flight_ctgp(&self, tx_id: u64) -> Option<i32> {
@@ -1900,7 +1911,21 @@ impl LiveUccdBackend {
                 && !ucc_config::is_read_only_preview()
                 && self.has_ctgp_controller()
             {
-                let Some(base) = undo.prev_ctgp else {
+                let mut recorded_baseline = false;
+                for attempt in 0..4 {
+                    if attempt > 0 {
+                        undo.pre_ctgp_commit_seq = self.ctgp_commit_seq.load(Ordering::SeqCst);
+                        undo.prev_ctgp = self.read_ctgp_baseline();
+                    }
+                    let Some(base) = undo.prev_ctgp else {
+                        break;
+                    };
+                    if self.record_in_flight_ctgp_baseline(tx_id, base, undo.pre_ctgp_commit_seq) {
+                        recorded_baseline = true;
+                        break;
+                    }
+                }
+                if !recorded_baseline {
                     if self.shutting_down.load(Ordering::SeqCst) {
                         return self.abort_apply_on_shutdown(undo);
                     }
@@ -1916,14 +1941,13 @@ impl LiveUccdBackend {
                     warn!(
                         profile_id = %profile.id,
                         offset,
-                        "Profile apply failed: cTGP baseline unavailable"
+                        "Profile apply failed: cTGP baseline unavailable or contended"
                     );
                     if !self.rollback_tx(undo, Some(start_epoch)) {
                         warn!(profile_id = %profile.id, "Profile transaction rollback reported incomplete restoration");
                     }
                     return ApplyOutcome::Failed;
-                };
-                self.record_in_flight_ctgp_baseline(tx_id, base);
+                }
                 if self.set_nvidia_power_offset_internal(offset) {
                     undo.wrote_ctgp = true;
                 } else {

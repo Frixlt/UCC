@@ -2389,9 +2389,12 @@ impl LiveUccdBackend {
                 rec.hw_ctgp = Some(applied_offset);
             }
         }
-        self.ctgp_commit_seq.fetch_add(1, Ordering::SeqCst);
-        for (_, base) in self.lock_mutex(&self.in_flight_ctgp_baselines).iter_mut() {
-            *base = applied_offset;
+        {
+            let mut baselines = self.lock_mutex(&self.in_flight_ctgp_baselines);
+            self.ctgp_commit_seq.fetch_add(1, Ordering::SeqCst);
+            for (_, base) in baselines.iter_mut() {
+                *base = applied_offset;
+            }
         }
         drop(_reconcile_guard);
         self.emit_profile_changed(&updated);

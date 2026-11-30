@@ -954,11 +954,11 @@ impl LiveUccdBackend {
                 if let Some(ref updated) = updated_profile {
                     self.sync_latest_committed_profile(updated);
                 }
-                if let Some(ref snap) = post_kb {
+                if !passive_mode {
                     let mut latest = self.lock_mutex(&self.latest_committed_profile);
                     if !is_superseded() {
                         if let Some(ref mut rec) = *latest {
-                            rec.hw_kb = Some(snap.clone());
+                            rec.hw_kb = post_kb.clone();
                         }
                     }
                 }
@@ -970,7 +970,8 @@ impl LiveUccdBackend {
                     for (_, existing) in self.lock_mutex(&self.in_flight_kb_baselines).iter_mut() {
                         *existing = snap.clone();
                     }
-                } else {
+                } else if !passive_mode {
+                    *self.lock_mutex(&self.last_direct_kb_snapshot) = None;
                     self.lock_mutex(&self.in_flight_kb_baselines).clear();
                 }
                 self.kb_direct_commit_seq.fetch_add(1, Ordering::SeqCst);
@@ -981,7 +982,20 @@ impl LiveUccdBackend {
                     "set_keyboard_backlight_states_json rejected: update_settings returned None"
                 );
                 if let (Some(snap), Some(seq)) = (prev_kb, my_seq) {
-                    let _ = self.restore_keyboard_rollback_if_seq(snap, seq);
+                    if !self.restore_keyboard_rollback_if_seq(snap.clone(), seq) {
+                        for (_, existing) in
+                            self.lock_mutex(&self.in_flight_kb_baselines).iter_mut()
+                        {
+                            *existing = snap.clone();
+                        }
+                        {
+                            let mut last_snap = self.lock_mutex(&self.last_direct_kb_snapshot);
+                            if last_snap.is_none() {
+                                *last_snap = Some(snap);
+                            }
+                        }
+                        self.kb_direct_commit_seq.fetch_add(1, Ordering::SeqCst);
+                    }
                 }
                 return false;
             }

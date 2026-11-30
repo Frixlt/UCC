@@ -116,11 +116,15 @@ pub(crate) fn build_custom_backend_with_sysfs(
 
     let nvml_library = tmp.join("fixture_nvml.so");
     let nvml = nvml_library.is_file().then(|| {
+        // SAFETY: `nvml_library` is a test-compiled fixture shared library matching the NVML C ABI.
         Arc::new(
-            NvmlWrapper::with_library_path(
-                NvidiaPowerGuard::new(tmp.join("sys/bus/pci/devices")),
-                &nvml_library,
-            )
+            unsafe {
+                NvmlWrapper::with_library_paths(
+                    NvidiaPowerGuard::new(tmp.join("sys/bus/pci/devices")),
+                    &nvml_library,
+                    None,
+                )
+            }
             .unwrap(),
         )
     });
