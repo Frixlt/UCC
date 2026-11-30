@@ -935,6 +935,80 @@ fn deployment_rejects_path_traversal_and_symlinks_and_installs_private_package_c
         ],
         "pacman -U must install from the private 0700 backup copy, not the untrusted bundle"
     );
+
+    let expected_private_caps = backup.join("capabilities.json");
+    assert!(
+        expected_private_caps.is_file(),
+        "private capabilities.json copy must exist inside backup dir"
+    );
+    assert_eq!(fs::read(&expected_private_caps).unwrap(), b"{}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let caps_mode = fs::metadata(&expected_private_caps)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            caps_mode, 0o600,
+            "private capabilities.json copy must be mode 0600"
+        );
+    }
+    let import_check = install_runner
+        .calls()
+        .into_iter()
+        .find(|(prog, _, _)| prog == "/usr/lib/ucc/ucc-import-check")
+        .expect("ucc-import-check call recorded");
+    assert_eq!(
+        import_check.1,
+        vec![
+            "/etc/ucc/settings".to_string(),
+            expected_private_caps.display().to_string(),
+        ],
+        "ucc-import-check must read the private 0600 capabilities.json copy inside backup"
+    );
+
+    // Reject symlinked capabilities.json and deployment.json without invoking pacman -U.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let sym_caps_bundle = tmp.path().join("bundle-sym-caps");
+        fs::create_dir_all(&sym_caps_bundle).unwrap();
+        fs::write(sym_caps_bundle.join(pkg_name), pkg_bytes).unwrap();
+        let outside_caps = tmp.path().join("outside-caps.json");
+        fs::write(&outside_caps, b"{}").unwrap();
+        symlink(&outside_caps, sym_caps_bundle.join("capabilities.json")).unwrap();
+        fs::write(
+            sym_caps_bundle.join("deployment.json"),
+            serde_json::to_string_pretty(&json!({
+                "package": pkg_name,
+                "packageSha256": xtask::sha256_hex(pkg_bytes),
+                "inputs": [],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let sym_root = tmp.path().join("sysroot-sym-caps");
+        fs::create_dir_all(&sym_root).unwrap();
+        let sym_runner = RecordingRunner::default();
+        sym_runner.push_reply("pacman", CmdOutput::fail(1, "not installed"));
+        let mut sym_mgr = DeploymentManager::new(&sym_caps_bundle, &sym_root, &sym_runner);
+        let err = sym_mgr.install().unwrap_err();
+        assert!(err.contains("capabilities.json"), "got {err}");
+        assert!(!sym_runner
+            .calls()
+            .iter()
+            .any(|(p, a, _)| p == "pacman" && a.iter().any(|x| x == "-U")));
+
+        let sym_manifest_bundle = tmp.path().join("bundle-sym-manifest");
+        fs::create_dir_all(&sym_manifest_bundle).unwrap();
+        symlink(&outside_caps, sym_manifest_bundle.join("deployment.json")).unwrap();
+        let sym_manifest_runner = RecordingRunner::default();
+        let sym_manifest_mgr =
+            DeploymentManager::new(&sym_manifest_bundle, &sym_root, &sym_manifest_runner);
+        assert!(sym_manifest_mgr.verify_bundle().is_err());
+    }
 }
 
 #[test]

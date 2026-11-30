@@ -15,6 +15,10 @@ fn t_pkg_02_xtask_hygiene_and_pinned_toolchain() {
         !toolchain.contains("channel = \"stable\""),
         "rust-toolchain.toml must pin an exact Rust version rather than floating 'stable':\n{toolchain}"
     );
+    assert!(
+        toolchain.contains("profile = \"minimal\""),
+        "rust-toolchain.toml should use profile = \"minimal\" to skip downloading rust-docs"
+    );
 
     let xtask_src = std::fs::read_to_string(root.join("crates/xtask/src/main.rs")).unwrap();
     assert!(
@@ -85,6 +89,15 @@ fn t_pkg_04_packaging_manifests_consistent() {
         spec.contains("cargo") && spec.contains("ucc-hardware") && spec.contains("ucc-sleep"),
         "ucc.spec must build Rust components and package ucc-hardware/ucc-sleep helpers"
     );
+    assert!(
+        spec.contains("if [ -d /run/systemd/system ]; then") && !spec.contains("systemctl daemon-reload"),
+        "ucc.spec %post must guard dbus reload on /run/systemd/system and omit redundant manual daemon-reload"
+    );
+    let arch_install = std::fs::read_to_string(root.join("ucc.install")).unwrap();
+    assert!(
+        arch_install.contains("systemctl disable --no-reload"),
+        "ucc.install must pass --no-reload on intermediate systemctl disable calls"
+    );
 
     let nix = std::fs::read_to_string(root.join("package.nix")).unwrap();
     let sleep_svc = std::fs::read_to_string(root.join("uccd/uccd-sleep.service")).unwrap();
@@ -99,6 +112,21 @@ fn t_pkg_04_packaging_manifests_consistent() {
         !nix.contains("wrapProgram $out/bin/uccd") && !nix.contains("wrapProgram \"$out/bin/uccd\""),
         "package.nix must keep $out/bin/uccd unwrapped so /proc/<pid>/comm stays 'uccd' for uccd --stop"
     );
+    for required_nix in [
+        "--exclude xtask",
+        "uccd ucc-cli ucc-desktop-tray ucc-session-agent",
+        "ucc-hardware ucc-sleep ucc-import-check",
+        "ucc-cli.1",
+        "completions bash",
+        "docs/BUILDING.md",
+        "docs/COMPARISON.md",
+        "docs/TESTING.md",
+    ] {
+        assert!(
+            nix.contains(required_nix),
+            "package.nix missing required build/install contract: {required_nix}"
+        );
+    }
 
     let nixos_mod = std::fs::read_to_string(root.join("nix/nixos-module.nix")).unwrap();
     assert!(
@@ -178,9 +206,13 @@ fn t_pkg_08_systemd_units_and_hardware_helper_dmi_gate() {
         !nixos_mod.contains("systemd.user.units"),
         "nix/nixos-module.nix must not use non-existent systemd.user.units.<name>.source option"
     );
+    assert!(
+        !nixos_mod.contains("uccdToolsPath"),
+        "nix/nixos-module.nix must not pin unused legacy uccdToolsPath into uccd.service PATH"
+    );
     for user_unit in [
         "systemd.packages = [",
-        "ucc-user-units",
+        "pkgs.linkFarm \"ucc-user-units\"",
         "lib/systemd/user/ucc-desktop-tray.service",
         "lib/systemd/user/ucc-session-agent.service",
     ] {
@@ -505,6 +537,59 @@ fn t_pkg_09_gui_ldd_invariant_script_and_ci_wiring() {
         build_yml.contains("scripts/check_gui_ldd.sh"),
         ".github/workflows/build.yml must invoke scripts/check_gui_ldd.sh in CI"
     );
+    assert!(
+        script.contains("[[ \"$ldd_out\" =~ $pattern ]]") && script.contains("[ \"$rc\" -eq 2 ]"),
+        "scripts/check_gui_ldd.sh must use pure-Bash fail-closed regex matching"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::process::Command;
+        let ok = Command::new("bash")
+            .arg(&script_path)
+            .env(
+                "UCC_LDD_OUTPUT",
+                "\tlibQt6Widgets.so.6 => /usr/lib/libQt6Widgets.so.6\n\tlibc.so.6 => /usr/lib/libc.so.6\n",
+            )
+            .output()
+            .expect("run check_gui_ldd.sh clean");
+        assert!(ok.status.success(), "clean ldd output must exit 0");
+
+        let empty = Command::new("bash")
+            .arg(&script_path)
+            .env("UCC_LDD_OUTPUT", "   \n\t  ")
+            .output()
+            .expect("run check_gui_ldd.sh empty");
+        assert_eq!(
+            empty.status.code(),
+            Some(1),
+            "whitespace-only ldd output must exit 1"
+        );
+
+        for bad_line in [
+            "\tlibfoo.so.1 => not found",
+            "\tlibKF6WidgetsAddons.so.6 => /usr/lib/libKF6WidgetsAddons.so.6",
+            "\tlibQt6Qml.so.6 => /usr/lib/libQt6Qml.so.6",
+            "\tlibQt6Quick.so.6 => /usr/lib/libQt6Quick.so.6",
+            "\tlibQt6Bluetooth.so.6 => /usr/lib/libQt6Bluetooth.so.6",
+            "\tlibucc-dbus.so => /usr/lib/libucc-dbus.so",
+            "\tlibucc-dbus-preview.so => /usr/lib/libucc-dbus-preview.so",
+        ] {
+            let bad = Command::new("bash")
+                .arg(&script_path)
+                .env(
+                    "UCC_LDD_OUTPUT",
+                    format!("\tlibc.so.6 => /usr/lib/libc.so.6\n{bad_line}\n"),
+                )
+                .output()
+                .expect("run check_gui_ldd.sh bad");
+            assert_eq!(
+                bad.status.code(),
+                Some(1),
+                "forbidden ldd line must exit 1: {bad_line}"
+            );
+        }
+    }
 }
 
 #[test]

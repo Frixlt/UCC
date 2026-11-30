@@ -182,6 +182,17 @@ fn r17_release_workflow_verifies_git_tag_matches_manifest_version() {
         dist_block.contains("needs: [verify]") || dist_block.contains("needs: verify"),
         "R17: release.yml dist job must gate artifact upload on verify via needs: [verify]"
     );
+    assert!(
+        !workflow.contains("fetch-depth: 0"),
+        "release.yml should use default shallow checkout instead of full-history fetch-depth: 0"
+    );
+    let win_check =
+        fs::read_to_string(workspace_root().join(".github/workflows/windows-check.yml"))
+            .expect("read windows-check.yml");
+    assert!(
+        !win_check.contains("gcc-mingw-w64"),
+        "windows-check.yml should not install unused gcc-mingw-w64 for cargo check"
+    );
 }
 
 /// R23: `crates/xtask/tests/build_verification.rs` must verify `rust-version.workspace = true`
