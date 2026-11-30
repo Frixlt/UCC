@@ -148,7 +148,7 @@ private slots:
     // layout detection is active; must not trigger SIGABRT or hang.
     for ( int i = 0; i < 4; ++i )
     {
-      auto widget = std::make_unique< KeyboardVisualizerWidget >( 4, 255, nullptr, false );
+      auto widget = std::make_unique< KeyboardVisualizerWidget >( 126, 255, nullptr, false );
       QCoreApplication::processEvents();
     }
 
