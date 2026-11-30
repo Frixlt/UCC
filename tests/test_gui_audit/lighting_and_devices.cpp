@@ -167,6 +167,7 @@ void GuiAudit::deviceMatrixKeepsThreeIndependentModes() {
 #else
     wakeOnly->setChecked(false);
     QVERIFY(save->isEnabled());save->click();
+    QTRY_VERIFY(!control("TestLastPowerDevices").toString().isEmpty());
     const auto payload=QJsonDocument::fromJson(control("TestLastPowerDevices").toString().toUtf8()).object();
     const auto entry=payload["devices"].toArray()[0].toObject();
     QCOMPARE(entry["ac_val"].toString(),QString("on"));

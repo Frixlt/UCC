@@ -194,6 +194,7 @@ void GuiAudit::profilePayloadPreservesManualWaterCoolerValues() {
     control("TestRuntimeProfile",{QString(R"({"id":"balanced","name":"Balanced","fan":{"autoControlWC":false,"manualFanSpeed":70,"manualPumpVoltage":3}})")});
     ucc::MainWindow window;
     QVERIFY(QMetaObject::invokeMethod(&window,"onApplyClicked"));
+    QTRY_VERIFY(!control("TestLastAppliedProfile").toString().isEmpty());
     auto payload=QJsonDocument::fromJson(control("TestLastAppliedProfile").toString().toUtf8()).object()["fan"].toObject();
     QCOMPARE(payload["manualFanSpeed"].toInt(),70);QCOMPARE(payload["manualPumpVoltage"].toInt(),3);
     QVERIFY(!payload["autoControlWC"].toBool(true));

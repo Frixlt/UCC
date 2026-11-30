@@ -71,12 +71,13 @@ in
         "${cfg.package}/etc/xdg/autostart/ucc-session-agent.desktop";
     };
 
-    systemd.user.units = {
-      "ucc-desktop-tray.service".source =
-        "${cfg.package}/lib/systemd/user/ucc-desktop-tray.service";
-      "ucc-session-agent.service".source =
-        "${cfg.package}/lib/systemd/user/ucc-session-agent.service";
-    };
+    systemd.packages = [
+      (pkgs.runCommand "ucc-user-units" { } ''
+        mkdir -p "$out/lib/systemd/user"
+        ln -s "${cfg.package}/lib/systemd/user/ucc-desktop-tray.service"           "$out/lib/systemd/user/ucc-desktop-tray.service"
+        ln -s "${cfg.package}/lib/systemd/user/ucc-session-agent.service"           "$out/lib/systemd/user/ucc-session-agent.service"
+      '')
+    ];
 
     systemd.tmpfiles.rules = [
       "d /etc/ucc 0755 root root - -"

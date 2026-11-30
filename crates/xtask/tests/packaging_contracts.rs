@@ -174,13 +174,19 @@ fn t_pkg_08_systemd_units_and_hardware_helper_dmi_gate() {
             "nix/nixos-module.nix systemd.services.uccd-sleep missing synced directive: {required}"
         );
     }
+    assert!(
+        !nixos_mod.contains("systemd.user.units"),
+        "nix/nixos-module.nix must not use non-existent systemd.user.units.<name>.source option"
+    );
     for user_unit in [
-        "\"ucc-desktop-tray.service\".source",
-        "\"ucc-session-agent.service\".source",
+        "systemd.packages = [",
+        "ucc-user-units",
+        "lib/systemd/user/ucc-desktop-tray.service",
+        "lib/systemd/user/ucc-session-agent.service",
     ] {
         assert!(
             nixos_mod.contains(user_unit),
-            "nix/nixos-module.nix missing systemd.user.units entry: {user_unit}"
+            "nix/nixos-module.nix missing user unit packaging entry: {user_unit}"
         );
     }
 

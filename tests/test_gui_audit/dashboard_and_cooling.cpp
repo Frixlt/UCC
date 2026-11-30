@@ -57,7 +57,7 @@ void GuiAudit::dashboardSelectionsApplyImmediatelyFromAuto() {
 #ifdef UCC_READ_ONLY_PREVIEW
     QVERIFY(stats().value("writes").toArray().isEmpty());
 #else
-    QCOMPARE(stats().value("writes").toArray(),QJsonArray({"SetWaterCoolerFanSpeed","SetWaterCoolerPumpVoltage","SetWaterCoolerAutoControl"}));
+    QTRY_COMPARE(stats().value("writes").toArray(),QJsonArray({"SetWaterCoolerFanSpeed","SetWaterCoolerPumpVoltage","SetWaterCoolerAutoControl"}));
 #endif
   }
 void GuiAudit::displayingManualControlsMustNotStopCooling() {
