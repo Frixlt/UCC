@@ -550,3 +550,52 @@ fn windows_service_interrogate_clears_stale_exit_code_after_restart() {
     assert_eq!(st_running, ServiceState::Running);
     assert_eq!(lc.reporter().history().last().unwrap().win32_exit_code, 0);
 }
+
+#[test]
+fn on_system_resume_resets_telemetry_energy_baselines() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sysfs = Arc::new(MockSysfs::new());
+    let rapl_dir = tmp.path().join("sys/class/powercap/intel-rapl:0");
+    sysfs.set_file(rapl_dir.join("name"), "package-0\n");
+    sysfs.set_file(rapl_dir.join("energy_uj"), "10000000\n");
+    sysfs.set_file(rapl_dir.join("max_energy_range_uj"), "262143328850\n");
+
+    let (backend, _platform) =
+        build_test_backend_with(tmp.path(), default_uniwill_caps(), Arc::clone(&sysfs));
+
+    // Poll 0 seeds the initial RAPL baseline (power_w is None on first sample).
+    let s0 = backend.poll_telemetry_once();
+    assert!(s0.cpu.power_w.is_none());
+
+    // Poll 1 after a short interval produces a valid CPU power reading.
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    sysfs.set_file(rapl_dir.join("energy_uj"), "10500000\n");
+    let s1 = backend.poll_telemetry_once();
+    assert!(
+        s1.cpu.power_w.is_some(),
+        "pre-suspend telemetry poll must compute CPU RAPL power once baseline is seeded"
+    );
+
+    // Simulate suspend, a large counter jump during sleep, and resume via PrepareForSleep(false).
+    backend.on_system_suspend();
+    sysfs.set_file(rapl_dir.join("energy_uj"), "500000000\n");
+    backend.on_system_resume();
+
+    // First post-resume poll must re-baseline cleanly (None) instead of reporting a bogus spike.
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    let s2 = backend.poll_telemetry_once();
+    assert!(
+        s2.cpu.power_w.is_none(),
+        "first telemetry poll after on_system_resume() must reset RAPL baseline instead of spiking (got {:?})",
+        s2.cpu.power_w
+    );
+
+    // Subsequent poll re-establishes normal delta power reporting.
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    sysfs.set_file(rapl_dir.join("energy_uj"), "500500000\n");
+    let s3 = backend.poll_telemetry_once();
+    assert!(
+        s3.cpu.power_w.is_some(),
+        "second telemetry poll after on_system_resume() must resume normal CPU power reporting"
+    );
+}
