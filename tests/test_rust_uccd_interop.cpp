@@ -198,6 +198,8 @@ private:
         return false;
       }
     }
+    qWarning() << "Timed out waiting for mock D-Bus daemon READY; stdout=" << out
+               << "stderr=" << m_mockDaemon->readAllStandardError();
     return false;
   }
 

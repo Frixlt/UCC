@@ -12,10 +12,12 @@ void GuiAudit::themeCycleAndAutomaticScheme() {
     QCOMPARE(mode(),Mode::Dark);QVERIFY(isDark());
     QVERIFY(qApp->palette().color(QPalette::Base).lightness()<100);
     QTest::mouseClick(button,Qt::LeftButton);QCOMPARE(mode(),Mode::Auto);
+#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
     updateSystemScheme(Qt::ColorScheme::Dark);QVERIFY(isDark());
     updateSystemScheme(Qt::ColorScheme::Light);QVERIFY(!isDark());
     setMode(Mode::Dark,false);updateSystemScheme(Qt::ColorScheme::Light);QVERIFY(isDark());
     setMode(Mode::Auto,false);updateSystemScheme(Qt::ColorScheme::Unknown);QVERIFY(!isDark());
+#endif
     setMode(Mode::Light,false);
 #ifdef UCC_READ_ONLY_PREVIEW
     QVERIFY(!QFile::exists(QSettings("UniwillControlCenter","appearance").fileName()));

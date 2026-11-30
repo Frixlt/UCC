@@ -6,14 +6,10 @@ TEST_BIN="${1:?usage: run_rust_interop_test.sh <test-binary> <source-dir>}"
 SOURCE_DIR="${2:?usage: run_rust_interop_test.sh <test-binary> <source-dir>}"
 shift 2
 
-if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]]; then
-  echo "ERROR: DBUS_SESSION_BUS_ADDRESS is unset; run under dbus-run-session." >&2
-  exit 1
-fi
-if [[ "${UCC_ALLOW_LIVE_SESSION_BUS:-0}" != "1" && "${DBUS_SESSION_BUS_ADDRESS}" == *"/run/user/"* ]]; then
-  echo "ERROR: refusing to attach tests to live desktop session bus (${DBUS_SESSION_BUS_ADDRESS}); run under dbus-run-session." >&2
-  exit 1
-fi
+# shellcheck source=tests/lib_test_env.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib_test_env.sh"
+
+ucc_require_private_bus
 
 ORIG_HOME="${HOME:-}"
 if [[ -z "${CARGO_HOME:-}" && -n "$ORIG_HOME" ]]; then
@@ -26,24 +22,10 @@ if [[ -n "$ORIG_HOME" && -d "$ORIG_HOME/.cargo/bin" ]]; then
   export PATH="$ORIG_HOME/.cargo/bin:$PATH"
 fi
 
-test_home=$(mktemp -d)
-trap 'rm -rf "$test_home"' EXIT
-export HOME="$test_home" \
-  XDG_CONFIG_HOME="$test_home/.config" \
-  XDG_DATA_HOME="$test_home/.local/share" \
-  XDG_STATE_HOME="$test_home/.local/state" \
-  XDG_CACHE_HOME="$test_home/.cache"
-export DBUS_SYSTEM_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS"
-export GIO_USE_VFS=local
+ucc_setup_isolated_home
 
-TARGET_DIR="${CARGO_TARGET_DIR:-$SOURCE_DIR/target}"
-if [[ "${TARGET_DIR}" != /* ]]; then
-  TARGET_DIR="${SOURCE_DIR}/${TARGET_DIR}"
-fi
-TRIPLE_SUB=""
-if [[ -n "${CARGO_BUILD_TARGET:-}" ]]; then
-  TRIPLE_SUB="/${CARGO_BUILD_TARGET}"
-fi
+TARGET_DIR="$(ucc_resolve_cargo_target_dir "$SOURCE_DIR")"
+TRIPLE_SUB="$(ucc_cargo_triple_sub)"
 
 if [[ -n "${UCC_INTEROP_DAEMON_BIN:-}" ]]; then
   if [[ ! -x "$UCC_INTEROP_DAEMON_BIN" ]]; then
@@ -58,7 +40,11 @@ else
       mkdir -p "$TARGET_DIR"
       build_daemon() {
         if [[ ! -x "$DAEMON_BIN" ]]; then
-          (cd "$SOURCE_DIR" && cargo build --manifest-path "$SOURCE_DIR/Cargo.toml" --target-dir "$TARGET_DIR" -p uccd --example interop_daemon --locked --offline)
+          local cargo_args=(build --manifest-path "$SOURCE_DIR/Cargo.toml" --target-dir "$TARGET_DIR" -p uccd --example interop_daemon --locked)
+          if [[ "${UCC_CARGO_OFFLINE:-1}" == "1" ]]; then
+            cargo_args+=(--offline)
+          fi
+          (cd "$SOURCE_DIR" && cargo "${cargo_args[@]}")
         fi
       }
       if command -v flock >/dev/null 2>&1; then

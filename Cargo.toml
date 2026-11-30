@@ -39,3 +39,6 @@ ucc-config = { path = "crates/ucc-config" }
 ucc-hardware = { path = "crates/ucc-hardware" }
 ucc-dbus = { path = "crates/ucc-dbus" }
 ucc-lighting = { path = "crates/ucc-lighting" }
+
+[profile.release]
+lto = "thin"

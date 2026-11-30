@@ -19,7 +19,7 @@ BuildRequires:  rust >= 1.89
 BuildRequires:  gcc-c++
 BuildRequires:  qt6-qtbase-devel >= 6.0
 BuildRequires:  qt6-qtcharts-devel
-BuildRequires:  systemd-devel
+BuildRequires:  pkgconfig(xcb)
 BuildRequires:  systemd-rpm-macros
 
 Requires:       systemd
@@ -53,7 +53,8 @@ OFFLINE_FLAG=""
 if [ -d vendor ]; then
   OFFLINE_FLAG="--offline"
 fi
-cargo build --workspace --release --locked ${OFFLINE_FLAG} --bins --target-dir target/rpm
+RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=%{_builddir}=." \
+  cargo build --workspace --release --locked ${OFFLINE_FLAG} %{?_smp_build_ncpus:-j%{_smp_build_ncpus}} --bins --target-dir target/rpm
 %cmake \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_INSTALL_PREFIX=/usr \
@@ -109,8 +110,8 @@ systemctl daemon-reload > /dev/null 2>&1 || true
 /usr/lib/ucc/ucc-hardware
 /usr/lib/ucc/ucc-sleep
 /usr/lib/ucc/ucc-import-check
-%{_sysconfdir}/xdg/autostart/ucc-desktop-tray.desktop
-%{_sysconfdir}/xdg/autostart/ucc-session-agent.desktop
+%config(noreplace) %{_sysconfdir}/xdg/autostart/ucc-desktop-tray.desktop
+%config(noreplace) %{_sysconfdir}/xdg/autostart/ucc-session-agent.desktop
 %{_unitdir}/uccd.service
 %{_unitdir}/uccd-pre-sleep.service
 %{_unitdir}/uccd-sleep.service

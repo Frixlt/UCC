@@ -18,11 +18,51 @@
   version ? "1.0.0-rc1",
 }:
 
+let
+  filteredSrc =
+    if lib.isDerivation src then
+      src
+    else
+      lib.cleanSourceWith {
+        inherit src;
+        filter =
+          path: type:
+          let
+            rel = lib.removePrefix "${toString src}/" (toString path);
+          in
+          lib.cleanSourceFilter path type
+          && !(lib.elem rel [
+            ".github"
+            "AGENTS.md"
+            "CONTRIBUTING.md"
+            "Makefile"
+            "PKGBUILD"
+            "cliff.toml"
+            "contrib"
+            "debian"
+            "deny.toml"
+            "extra-fixtures"
+            "flake.lock"
+            "flake.nix"
+            "kernel"
+            "nix"
+            "package.nix"
+            "run-preview.sh"
+            "screenshots"
+            "scripts"
+            "stand-fixtures"
+            "tests"
+            "treefmt.nix"
+            "ucc.install"
+            "ucc.spec"
+          ]);
+      };
+in
 stdenv.mkDerivation {
   pname = "ucc";
   inherit version;
 
-  inherit src;
+  src = filteredSrc;
 
   cargoDeps = rustPlatform.importCargoLock {
     lockFile = "${src}/Cargo.lock";
@@ -43,7 +83,6 @@ stdenv.mkDerivation {
     kdePackages.qtcharts
     kdePackages.qtwayland
     libxcb-cursor
-    systemd
   ]
   ++ lib.optionals (tuxedo-drivers != null) [
     tuxedo-drivers

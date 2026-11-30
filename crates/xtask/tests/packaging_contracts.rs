@@ -75,6 +75,10 @@ fn t_pkg_04_packaging_manifests_consistent() {
         deb_rules.contains("cargo"),
         "debian/rules must build Rust workspace binaries"
     );
+    assert!(
+        !deb_rules.contains("dh_installsystemd --name=uccd"),
+        "debian/rules must pass unit filenames (uccd.service) rather than --name=uccd"
+    );
 
     let spec = std::fs::read_to_string(root.join("ucc.spec")).unwrap();
     assert!(
@@ -91,6 +95,10 @@ fn t_pkg_04_packaging_manifests_consistent() {
             "package.nix postFixup runs --replace-fail \"/usr/bin/systemctl\" on uccd-sleep.service where that string does not exist"
         );
     }
+    assert!(
+        !nix.contains("wrapProgram $out/bin/uccd") && !nix.contains("wrapProgram \"$out/bin/uccd\""),
+        "package.nix must keep $out/bin/uccd unwrapped so /proc/<pid>/comm stays 'uccd' for uccd --stop"
+    );
 
     let nixos_mod = std::fs::read_to_string(root.join("nix/nixos-module.nix")).unwrap();
     assert!(
@@ -132,6 +140,24 @@ fn t_pkg_08_systemd_units_and_hardware_helper_dmi_gate() {
                 .contains("ucc-hardware"),
         "Rust workspace must provide ucc-hardware binary (ISSUE-04)"
     );
+
+    let tray_svc =
+        std::fs::read_to_string(root.join("packaging/systemd/ucc-desktop-tray.service")).unwrap();
+    for directive in [
+        "PrivateTmp=yes",
+        "NoNewPrivileges=yes",
+        "LockPersonality=yes",
+        "RestrictNamespaces=yes",
+    ] {
+        let active_directive = tray_svc
+            .lines()
+            .map(str::trim)
+            .any(|line| !line.starts_with('#') && line == directive);
+        assert!(
+            !active_directive,
+            "ucc-desktop-tray.service must not enable {directive} (breaks child ucc-gui X11/pkexec/Flatpak)"
+        );
+    }
 }
 
 #[test]

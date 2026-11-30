@@ -18,9 +18,10 @@ ucc_preserve_settings() {
   local package_root="${1:-}"
   rm -f "$package_root/var/lib/ucc/package-upgrade/pending"
   if [ -f "$package_root/etc/ucc/settings" ] && [ ! -L "$package_root/etc/ucc/settings" ]; then
-    install -d -m 0700 "$package_root/var/lib/ucc/package-upgrade"
-    install -m 0600 "$package_root/etc/ucc/settings" "$package_root/var/lib/ucc/package-upgrade/settings"
-    touch "$package_root/var/lib/ucc/package-upgrade/pending"
+    if install -d -m 0700 "$package_root/var/lib/ucc/package-upgrade" &&
+        install -m 0600 "$package_root/etc/ucc/settings" "$package_root/var/lib/ucc/package-upgrade/settings"; then
+      touch "$package_root/var/lib/ucc/package-upgrade/pending"
+    fi
   fi
 }
 

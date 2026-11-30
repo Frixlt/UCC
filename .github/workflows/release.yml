@@ -12,7 +12,7 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
   verify-and-dist:
@@ -119,6 +119,7 @@ jobs:
 
       - name: Smoke-test offline build from unpacked vendored tarball
         run: |
+          (cd dist && sha256sum -c ./*.tar.gz.sha256)
           TMPDIR="$(mktemp -d)"
           tar -xzf dist/*.tar.gz -C "$TMPDIR"
           SRC_DIR="$(find "$TMPDIR" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
@@ -129,11 +130,17 @@ jobs:
         run: |
           cargo build --workspace --bins --release --locked
           cargo run -p xtask --locked -- dist dist/stage target/release
+          for f in dist/*.tar.gz dist/*.tar.gz.sha256 \
+                   dist/stage/share/doc/ucc/RELEASE_MANIFEST.json \
+                   dist/stage/share/doc/ucc/SBOM.json; do
+            test -s "$f"
+          done
 
       - name: Upload release source tarball, manifest, and SBOM artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: source-dist
+          if-no-files-found: error
           path: |
             dist/*.tar.gz
             dist/*.tar.gz.sha256

@@ -19,7 +19,7 @@ use ucc_config::{
     write_offline_import_bundle, OfflineUserData,
 };
 
-use crate::sha256_hex;
+use crate::sha256_reader;
 
 pub const OLD_UNITS: [&str; 3] = ["tccd-sleep.service", "tccd.service", "tuxedo-power.service"];
 pub const NEW_UNITS: [&str; 2] = ["uccd.service", "uccd-sleep.service"];
@@ -204,26 +204,36 @@ fn unique_temp_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
-fn copy_regular_file_atomic(src: &Path, dst: &Path) -> Result<(), String> {
-    let mut src_opts = fs::OpenOptions::new();
-    src_opts.read(true);
+fn open_regular_file_nofollow(
+    path: &Path,
+    open_ctx: &str,
+    non_regular_verb: &str,
+) -> Result<(fs::File, fs::Metadata), String> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        src_opts.custom_flags(o_nofollow_flag());
+        opts.custom_flags(o_nofollow_flag());
     }
-    let mut src_file = src_opts
-        .open(src)
-        .map_err(|e| format!("Failed opening {} for restore copy: {e}", src.display()))?;
-    let src_meta = src_file
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("Failed {open_ctx} {}: {e}", path.display()))?;
+    let meta = file
         .metadata()
-        .map_err(|e| format!("Failed inspecting opened {}: {e}", src.display()))?;
-    if !src_meta.is_file() {
+        .map_err(|e| format!("Failed inspecting opened {}: {e}", path.display()))?;
+    if !meta.is_file() {
         return Err(format!(
-            "Refusing to copy non-regular file {}",
-            src.display()
+            "Refusing to {non_regular_verb} non-regular file {}",
+            path.display()
         ));
     }
+    Ok((file, meta))
+}
+
+fn copy_regular_file_atomic(src: &Path, dst: &Path) -> Result<(), String> {
+    let (mut src_file, src_meta) =
+        open_regular_file_nofollow(src, "opening for restore copy", "copy")?;
     #[cfg(unix)]
     let mode = {
         use std::os::unix::fs::PermissionsExt;
@@ -398,52 +408,14 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
 }
 
 fn file_sha256(path: &Path) -> Result<String, String> {
-    use std::io::Read;
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(o_nofollow_flag());
-    }
-    let mut file = opts
-        .open(path)
-        .map_err(|e| format!("Failed to hash {}: {e}", path.display()))?;
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("Failed to inspect {}: {e}", path.display()))?;
-    if !meta.is_file() {
-        return Err(format!(
-            "Refusing to hash non-regular file {}",
-            path.display()
-        ));
-    }
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
-        .map_err(|e| format!("Failed to hash {}: {e}", path.display()))?;
-    Ok(sha256_hex(&bytes))
+    let (file, _) = open_regular_file_nofollow(path, "to hash", "hash")?;
+    let (_, digest) =
+        sha256_reader(file).map_err(|e| format!("Failed to hash {}: {e}", path.display()))?;
+    Ok(digest)
 }
 
 fn copy_private_regular_file(src: &Path, dst: &Path) -> Result<(), String> {
-    let mut src_opts = fs::OpenOptions::new();
-    src_opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        src_opts.custom_flags(o_nofollow_flag());
-    }
-    let mut src_file = src_opts
-        .open(src)
-        .map_err(|e| format!("Failed opening {} for private copy: {e}", src.display()))?;
-    let src_meta = src_file
-        .metadata()
-        .map_err(|e| format!("Failed inspecting opened {}: {e}", src.display()))?;
-    if !src_meta.is_file() {
-        return Err(format!(
-            "Refusing to copy non-regular file {}",
-            src.display()
-        ));
-    }
+    let (mut src_file, _) = open_regular_file_nofollow(src, "opening for private copy", "copy")?;
 
     let _ = fs::remove_file(dst);
     let mut dst_opts = fs::OpenOptions::new();
@@ -1079,9 +1051,11 @@ pub fn prepare_deployment(
     let package_str = package_path.display().to_string();
     let mut entries: Vec<String> = fs::read_dir(&stage)
         .map_err(|e| format!("Failed reading stage dir: {e}"))?
-        .filter_map(|e| e.ok())
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
+        .map(|res| {
+            res.map(|e| e.file_name().to_string_lossy().into_owned())
+                .map_err(|e| format!("Stage dir entry error: {e}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     entries.sort();
 
     let mut tar_args: Vec<String> = vec![
@@ -2323,10 +2297,31 @@ impl<'a> JsonScanner<'a> {
                             .ok_or("Invalid unicode escape in JSON string")?;
                         let code = u32::from_str_radix(hex, 16)
                             .map_err(|_| "Invalid hex unicode escape in JSON".to_string())?;
-                        if let Some(ch) = char::from_u32(code) {
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if self.bytes.get(self.pos + 5..self.pos + 7) != Some(b"\\u") {
+                                return Err("Unpaired UTF-16 high surrogate in JSON".to_string());
+                            }
+                            let low_hex = self
+                                .bytes
+                                .get(self.pos + 7..self.pos + 11)
+                                .and_then(|s| std::str::from_utf8(s).ok())
+                                .ok_or("Invalid unicode escape in JSON string")?;
+                            let low = u32::from_str_radix(low_hex, 16)
+                                .map_err(|_| "Invalid hex unicode escape in JSON".to_string())?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return Err("Invalid UTF-16 surrogate pair in JSON".to_string());
+                            }
+                            let combined = 0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
+                            if let Some(ch) = char::from_u32(combined) {
+                                decoded.push(ch);
+                            }
+                            self.pos += 10;
+                        } else if let Some(ch) = char::from_u32(code) {
                             decoded.push(ch);
+                            self.pos += 4;
+                        } else {
+                            return Err("Unpaired UTF-16 low surrogate in JSON".to_string());
                         }
-                        self.pos += 4;
                     }
                     _ => return Err("Invalid escape in JSON string".to_string()),
                 }
@@ -2335,6 +2330,25 @@ impl<'a> JsonScanner<'a> {
                 continue;
             }
             self.pos += 1;
+        }
+        Err("Unterminated JSON string".to_string())
+    }
+
+    fn skip_string(&mut self) -> Result<(), String> {
+        self.skip_ws();
+        if self.bytes.get(self.pos) != Some(&b'"') {
+            return Err("Expected JSON string".to_string());
+        }
+        self.pos += 1;
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b'"' => {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                b'\\' => self.pos += 2,
+                _ => self.pos += 1,
+            }
         }
         Err("Unterminated JSON string".to_string())
     }
@@ -2401,10 +2415,7 @@ impl<'a> JsonScanner<'a> {
                     }
                 }
             }
-            b'"' => {
-                self.parse_string()?;
-                Ok(())
-            }
+            b'"' => self.skip_string(),
             b't' => {
                 if self.bytes.get(self.pos..self.pos + 4) == Some(b"true") {
                     self.pos += 4;
@@ -2430,7 +2441,6 @@ impl<'a> JsonScanner<'a> {
                 }
             }
             b'-' | b'0'..=b'9' => {
-                let start = self.pos;
                 while self.pos < self.bytes.len()
                     && matches!(
                         self.bytes[self.pos],
@@ -2439,10 +2449,6 @@ impl<'a> JsonScanner<'a> {
                 {
                     self.pos += 1;
                 }
-                let num_str = std::str::from_utf8(&self.bytes[start..self.pos])
-                    .map_err(|_| "Invalid JSON number".to_string())?;
-                serde_json::from_str::<Value>(num_str)
-                    .map_err(|e| format!("Invalid JSON number {num_str}: {e}"))?;
                 Ok(())
             }
             other => Err(format!("Unexpected JSON byte: {other}")),
@@ -2450,9 +2456,9 @@ impl<'a> JsonScanner<'a> {
     }
 }
 
-/// Scans a JSON string and returns a sorted list of duplicate object key paths.
-pub fn find_duplicate_json_keys(input: &str) -> Result<Vec<String>, String> {
-    let _: Value = serde_json::from_str(input).map_err(|e| format!("Invalid JSON syntax: {e}"))?;
+fn parse_and_find_duplicate_json_keys(input: &str) -> Result<(Value, Vec<String>), String> {
+    let val: Value =
+        serde_json::from_str(input).map_err(|e| format!("Invalid JSON syntax: {e}"))?;
     let mut scanner = JsonScanner::new(input);
     let mut duplicates = Vec::new();
     scanner.scan_value("", &mut duplicates)?;
@@ -2460,17 +2466,20 @@ pub fn find_duplicate_json_keys(input: &str) -> Result<Vec<String>, String> {
     if scanner.pos != scanner.bytes.len() {
         return Err("Trailing characters after JSON document".to_string());
     }
-    Ok(duplicates)
+    Ok((val, duplicates))
+}
+
+/// Scans a JSON string and returns a list of duplicate object key paths.
+pub fn find_duplicate_json_keys(input: &str) -> Result<Vec<String>, String> {
+    parse_and_find_duplicate_json_keys(input).map(|(_, duplicates)| duplicates)
 }
 
 /// Verifies CycloneDX 1.5 SBOM structure and unique component PURLs.
 pub fn verify_cyclonedx_sbom_json(sbom_text: &str) -> Result<usize, String> {
-    let duplicates = find_duplicate_json_keys(sbom_text)?;
+    let (val, duplicates) = parse_and_find_duplicate_json_keys(sbom_text)?;
     if !duplicates.is_empty() {
         return Err(format!("Duplicate keys in SBOM JSON: {duplicates:?}"));
     }
-    let val: Value =
-        serde_json::from_str(sbom_text).map_err(|e| format!("Invalid SBOM JSON: {e}"))?;
     if val.get("bomFormat").and_then(Value::as_str) != Some("CycloneDX")
         || val.get("specVersion").and_then(Value::as_str) != Some("1.5")
     {
@@ -2492,13 +2501,13 @@ pub fn verify_cyclonedx_sbom_json(sbom_text: &str) -> Result<usize, String> {
     if components.is_empty() {
         return Err("SBOM components array must not be empty".to_string());
     }
-    let mut seen_purls = BTreeSet::new();
+    let mut seen_purls: BTreeSet<&str> = BTreeSet::new();
     for comp in components {
         let purl = comp
             .get("purl")
             .and_then(Value::as_str)
             .ok_or("SBOM component missing purl")?;
-        if !seen_purls.insert(purl.to_string()) {
+        if !seen_purls.insert(purl) {
             return Err(format!("Duplicate SBOM purl: {purl}"));
         }
     }

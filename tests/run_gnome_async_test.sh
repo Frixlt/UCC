@@ -4,18 +4,11 @@ set -euo pipefail
 
 GJS_BIN="${1:?usage: run_gnome_async_test.sh <gjs-binary>}"
 
-if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]]; then
-  echo "ERROR: DBUS_SESSION_BUS_ADDRESS is unset; run under dbus-run-session." >&2
-  exit 1
-fi
-if [[ "${UCC_ALLOW_LIVE_SESSION_BUS:-0}" != "1" && "${DBUS_SESSION_BUS_ADDRESS}" == *"/run/user/"* ]]; then
-  echo "ERROR: refusing to attach tests to live desktop session bus (${DBUS_SESSION_BUS_ADDRESS}); run under dbus-run-session." >&2
-  exit 1
-fi
+# shellcheck source=tests/lib_test_env.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib_test_env.sh"
 
 # dbus-run-session supplies a private bus; never contact the running daemon.
-export DBUS_SYSTEM_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS"
-export GIO_USE_VFS=local
+ucc_require_private_bus
 # GJS on some distributions misdecodes non-ASCII module filenames. Keep the
 # unmodified test and its relative import together under an ASCII temp path.
 fixture_root=$(mktemp -d /tmp/ucc-gjs-test.XXXXXX)

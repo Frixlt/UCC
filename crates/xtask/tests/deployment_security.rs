@@ -209,3 +209,48 @@ fn r23_build_verification_checks_all_workspace_members_including_session_agent()
         }
     }
 }
+
+/// CI MSRV job must override `rust-toolchain.toml` via `RUSTUP_TOOLCHAIN`,
+/// and all GitHub Actions `uses:` references across `.github/workflows/*.yml` must be SHA-pinned.
+#[test]
+fn ci_workflows_pin_actions_by_sha_and_enforce_real_msrv_toolchain() {
+    let workflows_dir = workspace_root().join(".github/workflows");
+    let build_yml = fs::read_to_string(workflows_dir.join("build.yml"))
+        .expect("read .github/workflows/build.yml");
+    assert!(
+        build_yml.contains("RUSTUP_TOOLCHAIN: \"1.89.0\""),
+        ".github/workflows/build.yml rust-msrv job must set RUSTUP_TOOLCHAIN to override rust-toolchain.toml"
+    );
+
+    for entry in fs::read_dir(&workflows_dir).expect("read .github/workflows") {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) != Some("yml") {
+            continue;
+        }
+        let content = fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        for (idx, line) in content.lines().enumerate() {
+            let trimmed = line.trim();
+            let Some(rest) = trimmed
+                .strip_prefix("uses:")
+                .or_else(|| trimmed.strip_prefix("- uses:"))
+            else {
+                continue;
+            };
+            let spec = rest.split_whitespace().next().unwrap_or("");
+            let Some((_, rev)) = spec.split_once('@') else {
+                panic!(
+                    "{}:{} uses entry missing '@<sha>': {trimmed}",
+                    path.display(),
+                    idx + 1
+                );
+            };
+            assert!(
+                rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit()),
+                "{}:{} action must be pinned to a 40-char commit SHA, got: {spec}",
+                path.display(),
+                idx + 1
+            );
+        }
+    }
+}

@@ -12,7 +12,6 @@ url='https://github.com/Frixlt/UCC'
 license=('GPL-3.0-or-later')
 depends=('qt6-base' 'qt6-charts' 'systemd-libs' 'dbus' 'polkit' 'hicolor-icon-theme' 'libxcb')
 makedepends=('cmake' 'ninja' 'git' 'pkgconf' 'rust')
-checkdepends=('python')
 optdepends=('uwcc-dkms: native Rust-for-Linux Uniwill EC/WMI/hwmon driver (/dev/uwcc)'
             'tuxedo-drivers: legacy TUXEDO hardware interface'
             'bluez: Bluetooth water cooler'
@@ -37,7 +36,7 @@ fi
 
 prepare() {
   local source_root=${UCC_SOURCE_DIR:-$srcdir/ucc-$_distver}
-  (cd "$source_root" || exit 1; cargo fetch --locked)
+  (cd "$source_root" || exit 1; cargo fetch --locked --target "$(rustc --print host-tuple)")
 }
 
 build() {
@@ -52,7 +51,7 @@ build() {
 
 check() {
   local source_root=${UCC_SOURCE_DIR:-$srcdir/ucc-$_distver}
-  (cd "$source_root" || exit 1; dbus-run-session -- cargo test --workspace --locked --offline --target-dir "$srcdir/rust")
+  (cd "$source_root" || exit 1; dbus-run-session -- cargo test --workspace --release --locked --offline --target-dir "$srcdir/rust")
   bash "$source_root/scripts/check_gui_ldd.sh" "$srcdir/build/bin/ucc-gui"
 }
 

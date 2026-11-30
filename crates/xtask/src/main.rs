@@ -5,7 +5,7 @@
 #![forbid(unsafe_code)]
 
 use clap_complete::Shell;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 #[cfg(unix)]
@@ -16,7 +16,7 @@ use xtask::maintenance::{
     SystemCommandRunner,
 };
 use xtask::release;
-use xtask::sha256_hex;
+use xtask::sha256_reader;
 
 fn repo_root() -> PathBuf {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -742,8 +742,8 @@ fn stage_release_metadata(root: &Path, dest: &Path) -> Result<(), Box<dyn std::e
     for (idx, (name, subdir)) in RUNTIME_BINARIES.iter().enumerate() {
         let filename = bin_filename(name);
         let rel = format!("{subdir}/{filename}");
-        let bytes = fs::read(dest.join(&rel))?;
-        let digest = sha256_hex(&bytes);
+        let file = fs::File::open(dest.join(&rel))?;
+        let (byte_len, digest) = sha256_reader(file)?;
         let comma = if idx + 1 < RUNTIME_BINARIES.len() {
             ","
         } else {
@@ -752,7 +752,7 @@ fn stage_release_metadata(root: &Path, dest: &Path) -> Result<(), Box<dyn std::e
         manifest.push_str(&format!(
             "    {{\"path\": \"{}\", \"bytes\": {}, \"sha256\": \"{}\"}}{comma}\n",
             json_escape(&rel),
-            bytes.len(),
+            byte_len,
             digest
         ));
     }
@@ -847,19 +847,16 @@ fn build_fixtures() -> Result<PathBuf, Box<dyn std::error::Error>> {
     fs::create_dir_all(extra_dir.join("bdf"))?;
 
     let stand_src = root.join("stand-fixtures");
-    run_cmd(
-        "cc",
-        [
+    let extra_src = root.join("extra-fixtures");
+    let jobs: [Vec<OsString>; 5] = [
+        vec![
             OsString::from("-shared"),
             OsString::from("-fPIC"),
             stand_src.join("nvml.c").into_os_string(),
             OsString::from("-o"),
             stand_dir.join("libnvidia-ml.so.1").into_os_string(),
         ],
-    )?;
-    run_cmd(
-        "cc",
-        [
+        vec![
             OsString::from("-shared"),
             OsString::from("-fPIC"),
             stand_src.join("open-swap.c").into_os_string(),
@@ -867,22 +864,14 @@ fn build_fixtures() -> Result<PathBuf, Box<dyn std::error::Error>> {
             OsString::from("-o"),
             stand_dir.join("open-swap.so").into_os_string(),
         ],
-    )?;
-
-    let extra_src = root.join("extra-fixtures");
-    run_cmd(
-        "cc",
-        [
+        vec![
             OsString::from("-shared"),
             OsString::from("-fPIC"),
             extra_src.join("nvml.c").into_os_string(),
             OsString::from("-o"),
             extra_dir.join("index/libnvidia-ml.so.1").into_os_string(),
         ],
-    )?;
-    run_cmd(
-        "cc",
-        [
+        vec![
             OsString::from("-DAUDIT_WITH_BDF"),
             OsString::from("-shared"),
             OsString::from("-fPIC"),
@@ -890,10 +879,7 @@ fn build_fixtures() -> Result<PathBuf, Box<dyn std::error::Error>> {
             OsString::from("-o"),
             extra_dir.join("bdf/libnvidia-ml.so.1").into_os_string(),
         ],
-    )?;
-    run_cmd(
-        "cc",
-        [
+        vec![
             OsString::from("-shared"),
             OsString::from("-fPIC"),
             extra_src.join("open-ancestor.c").into_os_string(),
@@ -901,23 +887,39 @@ fn build_fixtures() -> Result<PathBuf, Box<dyn std::error::Error>> {
             OsString::from("-o"),
             extra_dir.join("open-ancestor.so").into_os_string(),
         ],
-    )?;
+    ];
+    run_cmds_parallel("cc", jobs)?;
 
     Ok(base_dir)
 }
 
-fn run_cmd<I, S>(prog: &str, args: I) -> Result<(), Box<dyn std::error::Error>>
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<OsStr>,
-{
-    let collected: Vec<OsString> = args
-        .into_iter()
-        .map(|s| s.as_ref().to_os_string())
-        .collect();
-    let status = std::process::Command::new(prog).args(&collected).status()?;
-    if !status.success() {
-        return Err(format!("Command '{prog}' failed with status {status}").into());
+fn run_cmds_parallel<const N: usize>(
+    prog: &str,
+    jobs: [Vec<OsString>; N],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut children = Vec::with_capacity(N);
+    let mut first_err: Option<Box<dyn std::error::Error>> = None;
+    for args in jobs {
+        match std::process::Command::new(prog).args(&args).spawn() {
+            Ok(child) => children.push(child),
+            Err(err) => {
+                first_err = Some(err.into());
+                break;
+            }
+        }
+    }
+    for mut child in children {
+        match child.wait() {
+            Ok(status) if !status.success() && first_err.is_none() => {
+                first_err = Some(format!("Command '{prog}' failed with status {status}").into());
+            }
+            Ok(_) => {}
+            Err(err) if first_err.is_none() => first_err = Some(err.into()),
+            Err(_) => {}
+        }
+    }
+    if let Some(err) = first_err {
+        return Err(err);
     }
     Ok(())
 }
@@ -1511,6 +1513,7 @@ fn maybe_run_git_cliff(root: &Path, version: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use xtask::sha256_hex;
 
     #[test]
     fn validate_semver_accepts_and_rejects_correctly() {

@@ -475,7 +475,7 @@ fn desktop_transition_quiesce_activate_and_restore_follows_adr01() {
     runner.push_reply("systemctl", CmdOutput::ok("active\n")); // tuxedo-power.service active
     runner.push_reply("bash", CmdOutput::ok("")); // launch.sh
 
-    let mut transition = DesktopTransition::new(&state_dir, &home, &runner);
+    let mut transition = DesktopTransition::new(&state_dir, &home, &runner).without_user_unit_dir();
     transition.poll_interval = std::time::Duration::ZERO;
 
     let quiesced = transition.quiesce(&source).unwrap();
@@ -901,4 +901,187 @@ fn prepare_deployment_uses_offline_manifest_and_rust_import_check_fallback() {
     assert!(pkginfo.contains("depend = qt6-charts"));
     assert!(pkginfo.contains("depend = libxcb"));
     assert!(!pkginfo.contains("depend = qt6-connectivity"));
+}
+
+#[test]
+fn desktop_transition_activate_rolls_back_on_restart_failure_and_poll_timeout() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let source = tmp.path().join("old-tcc");
+    let unit_dir = tmp.path().join("usr/lib/systemd/user");
+    let prefs = tmp.path().join("desktop-preferences.json");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&source).unwrap();
+    fs::create_dir_all(&unit_dir).unwrap();
+    for unit in DESKTOP_ACTIVATE_UNITS {
+        fs::write(unit_dir.join(unit), "[Unit]\nDescription=Test\n").unwrap();
+    }
+    fs::write(&prefs, r#"{"theme":"auto","startMinimized":false}"#).unwrap();
+
+    let state_restart_fail = tmp.path().join("state-restart-fail");
+    let r1 = RecordingRunner::default();
+    r1.push_reply("systemctl", CmdOutput::ok("[]"));
+    r1.push_reply("systemctl", CmdOutput::ok("active\n"));
+    r1.push_reply("/usr/bin/ucc-gui", CmdOutput::ok(""));
+    r1.push_reply("systemctl", CmdOutput::ok(""));
+    r1.push_reply("systemctl", CmdOutput::ok(""));
+    r1.push_reply("systemctl", CmdOutput::fail(1, "restart boom"));
+
+    let mut t1 =
+        DesktopTransition::new(&state_restart_fail, &home, &r1).with_user_unit_dir(&unit_dir);
+    t1.poll_attempts = 1;
+    t1.poll_interval = std::time::Duration::ZERO;
+    t1.quiesce(&source).unwrap();
+    assert!(t1.activate(&prefs).is_err());
+
+    let c1 = r1.calls();
+    let first_unit = DESKTOP_ACTIVATE_UNITS[0];
+    assert!(
+        c1.iter()
+            .any(|(p, a, _)| p == "systemctl" && a == &["--user", "stop", first_unit]),
+        "failed restart must roll back with stop {first_unit}: {c1:?}"
+    );
+    assert!(
+        c1.iter()
+            .any(|(p, a, _)| p == "systemctl" && a == &["--user", "disable", first_unit]),
+        "failed restart must roll back with disable {first_unit}: {c1:?}"
+    );
+
+    let state_timeout = tmp.path().join("state-timeout");
+    let r2 = RecordingRunner::default();
+    r2.push_reply("systemctl", CmdOutput::ok("[]"));
+    r2.push_reply("systemctl", CmdOutput::ok("active\n"));
+    r2.push_reply("/usr/bin/ucc-gui", CmdOutput::ok(""));
+    r2.push_reply("systemctl", CmdOutput::ok(""));
+    for _ in DESKTOP_ACTIVATE_UNITS {
+        r2.push_reply("systemctl", CmdOutput::ok(""));
+        r2.push_reply("systemctl", CmdOutput::ok(""));
+    }
+    r2.push_reply("systemctl", CmdOutput::fail(3, "inactive"));
+
+    let mut t2 = DesktopTransition::new(&state_timeout, &home, &r2).with_user_unit_dir(&unit_dir);
+    t2.poll_attempts = 1;
+    t2.poll_interval = std::time::Duration::ZERO;
+    t2.quiesce(&source).unwrap();
+    let err = t2.activate(&prefs).unwrap_err();
+    assert!(
+        err.contains("failed to start"),
+        "expected poll timeout error, got: {err}"
+    );
+
+    let c2 = r2.calls();
+    for unit in DESKTOP_ACTIVATE_UNITS {
+        assert!(
+            c2.iter()
+                .any(|(p, a, _)| p == "systemctl" && a == &["--user", "stop", unit]),
+            "poll timeout must stop {unit}: {c2:?}"
+        );
+        assert!(
+            c2.iter()
+                .any(|(p, a, _)| p == "systemctl" && a == &["--user", "disable", unit]),
+            "poll timeout must disable {unit}: {c2:?}"
+        );
+    }
+}
+
+#[test]
+fn deployment_skips_absent_legacy_units_and_retries_partial_rollback_idempotently() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("sysroot");
+    fs::create_dir_all(root.join("etc")).unwrap();
+
+    let input_file = root.join("home/user/config.json");
+    fs::create_dir_all(input_file.parent().unwrap()).unwrap();
+    fs::write(&input_file, b"{\"ok\":true}").unwrap();
+
+    let bundle = tmp.path().join("bundle");
+    fs::create_dir_all(&bundle).unwrap();
+    let pkg_bytes = b"pkg-fresh-host";
+    let pkg_name = "ucc-rusted-1.0.0-1-x86_64.pkg.tar.zst";
+    fs::write(bundle.join(pkg_name), pkg_bytes).unwrap();
+    fs::write(bundle.join("capabilities.json"), b"{}").unwrap();
+    fs::write(
+        bundle.join("deployment.json"),
+        serde_json::to_string_pretty(&json!({
+            "package": pkg_name,
+            "packageSha256": sha256_hex(pkg_bytes),
+            "inputs": [{ "path": "/home/user/config.json", "sha256": sha256_hex(b"{\"ok\":true}") }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let runner = RecordingRunner::default();
+    runner.push_reply("pacman", CmdOutput::fail(1, "not installed"));
+    for _ in 0..5 {
+        runner.push_reply("systemctl", CmdOutput::ok("inactive\n"));
+        runner.push_reply("systemctl", CmdOutput::ok("not-found\n"));
+    }
+    runner.push_reply("pacman", CmdOutput::ok("installed"));
+    runner.push_reply("/usr/lib/ucc/ucc-import-check", CmdOutput::ok(""));
+    runner.push_reply("systemd-analyze", CmdOutput::ok(""));
+    for _ in 0..5 {
+        runner.push_reply("systemctl", CmdOutput::ok(""));
+    }
+    runner.push_reply("busctl", CmdOutput::ok("b true\n"));
+    runner.push_reply(
+        "ucc-cli",
+        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"Balanced"}"#),
+    );
+    runner.push_reply("systemctl", CmdOutput::ok("active\n"));
+    runner.push_reply(
+        "ucc-cli",
+        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"Balanced"}"#),
+    );
+    runner.push_reply("/usr/lib/ucc/ucc-sleep", CmdOutput::ok(""));
+    runner.push_reply("/usr/lib/ucc/ucc-sleep", CmdOutput::ok(""));
+    runner.push_reply("busctl", CmdOutput::ok("b true\n"));
+    runner.push_reply(
+        "ucc-cli",
+        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"Balanced"}"#),
+    );
+    runner.push_reply("systemctl", CmdOutput::ok("active\n"));
+    runner.push_reply(
+        "ucc-cli",
+        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"Balanced"}"#),
+    );
+
+    let mut mgr = DeploymentManager::new(&bundle, &root, &runner);
+    let backup = mgr.install().expect("fresh-host install succeeds");
+    assert!(
+        !runner.calls().iter().any(|(prog, args, _)| {
+            prog == "systemctl"
+                && matches!(args.first().map(String::as_str), Some("stop" | "disable"))
+        }),
+        "fresh-host install must not stop/disable absent legacy units"
+    );
+
+    fs::create_dir_all(backup.join("etc/ucc")).unwrap();
+    fs::write(backup.join("etc/ucc/settings"), b"{\"v\":1}").unwrap();
+    fs::create_dir_all(backup.join("retired-ucc-settings")).unwrap();
+    fs::write(backup.join("retired-ucc-settings/marker"), b"keep").unwrap();
+    fs::create_dir_all(root.join("etc/ucc")).unwrap();
+    fs::write(root.join("etc/ucc/settings"), b"{\"v\":2}").unwrap();
+
+    let rb_runner = RecordingRunner::default();
+    rb_runner.push_reply("pacman", CmdOutput::fail(1, "not installed"));
+    let mut rb_mgr = DeploymentManager::from_backup(&backup, &root, &rb_runner).unwrap();
+    rb_mgr
+        .rollback()
+        .expect("idempotent rollback retry succeeds");
+
+    assert!(!rb_runner
+        .calls()
+        .iter()
+        .any(|(prog, args, _)| prog == "pacman" && args.first().map(String::as_str) == Some("-R")));
+    assert_eq!(
+        fs::read(backup.join("retired-ucc-settings/marker")).unwrap(),
+        b"keep"
+    );
+    assert_eq!(
+        fs::read(root.join("etc/ucc/settings")).unwrap(),
+        b"{\"v\":1}"
+    );
+    assert!(!rb_mgr.state.as_ref().unwrap().package_installed);
+    assert_eq!(rb_mgr.state.as_ref().unwrap().phase, "rolled-back");
 }
