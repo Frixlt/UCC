@@ -58,6 +58,8 @@ fn run_check(settings_path: &str, caps_path: &str) -> Result<Value, String> {
         serde_json::to_string(&root).map_err(|e| format!("Failed encoding settings: {e}"))?;
     let parsed_settings = UccSettings::from_json(&root_str)
         .map_err(|e| format!("UCC settings parser rejected import: {e}"))?;
+    ucc_config::ConfigManager::validate_settings(&parsed_settings)
+        .map_err(|e| format!("UCC settings validation rejected import: {e}"))?;
 
     let power_devices = root
         .get("powerDevices")

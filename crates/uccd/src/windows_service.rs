@@ -291,6 +291,7 @@ impl<R: ServiceStatusReporter> ServiceLifecycle<R> {
         self.state = ServiceState::StartPending;
         self.checkpoint = 1;
         self.last_win32_exit_code = 0;
+        self.stop_requested.store(false, Ordering::SeqCst);
         Ok(())
     }
 
@@ -664,6 +665,10 @@ mod win32_scm {
 
             {
                 let mut guard = lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.is_stop_requested() {
+                    let _ = guard.force_mark_stopped(0);
+                    return;
+                }
                 if guard.begin_start().is_err() {
                     let _ = guard.force_mark_stopped(1);
                     return;

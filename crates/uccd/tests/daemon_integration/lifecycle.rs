@@ -186,8 +186,13 @@ fn m8_life_blocked_periodic_fan_reader_does_not_hold_tokio_runtime_open() {
         exited < Duration::from_millis(210),
         "budget=40 ms, shutdown returned={returned:?}, Tokio exited={exited:?}"
     );
-    // Give the detached shutdown thread time to complete cleanup before asserting SetFansAuto ran.
-    std::thread::sleep(Duration::from_millis(80));
+    // Wait for the detached shutdown thread to complete cleanup before asserting SetFansAuto ran.
+    let fan_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !platform.journal().contains(&PlatformWrite::SetFansAuto)
+        && std::time::Instant::now() < fan_deadline
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
     assert!(
         platform.journal().contains(&PlatformWrite::SetFansAuto),
         "detached shutdown did not restore auto fan control after blocked periodic tick exited"

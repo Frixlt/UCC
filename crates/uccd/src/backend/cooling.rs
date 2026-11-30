@@ -1871,6 +1871,7 @@ pub async fn run_water_cooler_ble_loop(
             match discover_res {
                 Ok(Ok(devices)) => {
                     if backend.cooler_suspending.load(Ordering::SeqCst)
+                        || !backend.water_cooler_enabled.load(Ordering::SeqCst)
                         || *stop_rx.borrow()
                         || backend.shutting_down.load(Ordering::SeqCst)
                     {
@@ -1896,6 +1897,7 @@ pub async fn run_water_cooler_ble_loop(
                         match connect_res {
                             Ok(Ok(sess)) => {
                                 if backend.cooler_suspending.load(Ordering::SeqCst)
+                                    || !backend.water_cooler_enabled.load(Ordering::SeqCst)
                                     || *stop_rx.borrow()
                                     || backend.shutting_down.load(Ordering::SeqCst)
                                 {
@@ -1965,6 +1967,7 @@ pub async fn run_water_cooler_ble_loop(
             };
 
             if backend.cooler_suspending.load(Ordering::SeqCst)
+                || !backend.water_cooler_enabled.load(Ordering::SeqCst)
                 || *stop_rx.borrow()
                 || backend.shutting_down.load(Ordering::SeqCst)
             {
@@ -1989,6 +1992,7 @@ pub async fn run_water_cooler_ble_loop(
                     {
                         sync_wc_pwup_blocking(&backend, true).await;
                         if backend.cooler_suspending.load(Ordering::SeqCst)
+                            || !backend.water_cooler_enabled.load(Ordering::SeqCst)
                             || *stop_rx.borrow()
                             || backend.shutting_down.load(Ordering::SeqCst)
                         {

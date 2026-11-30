@@ -463,7 +463,13 @@ async fn m8_review_power_state_profile_reconciliation_cpu_tdp_and_devices() {
 
     // Switching to battery reconciles active profile and lightbar mode
     set_battery_files(&sysfs, root.path());
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    let bat_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while active_profile_id(&proxy.get_active_profile_json().await.unwrap())
+        != default_quiet_profile().id
+        && std::time::Instant::now() < bat_deadline
+    {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
     assert_eq!(
         active_profile_id(&proxy.get_active_profile_json().await.unwrap()),
         default_quiet_profile().id
@@ -668,7 +674,12 @@ async fn m8_review_disconnected_client_power_request_is_evicted() {
 
     drop(app_client);
     app.close().await.unwrap();
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    let evict_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while client.get_power_state().await.unwrap() != "power_bat"
+        && std::time::Instant::now() < evict_deadline
+    {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
     assert_eq!(client.get_power_state().await.unwrap(), "power_bat");
     runtime.shutdown(Duration::from_secs(1)).await;
 }

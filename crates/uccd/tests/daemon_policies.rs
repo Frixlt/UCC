@@ -250,8 +250,13 @@ async fn n01_lid_close_on_battery_invokes_logind_suspend() {
     .await
     .unwrap();
 
-    // Allow logind monitor loop to acquire inhibitor and subscribe to LidClosed signals.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Wait for logind monitor loop to acquire inhibitor and subscribe to LidClosed signals.
+    let inhibit_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while inhibit_calls.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < inhibit_deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(30)).await;
 
     // Emit LidClosed = true on mock org.freedesktop.login1.Manager.
     lid_closed.store(true, Ordering::SeqCst);
@@ -268,7 +273,11 @@ async fn n01_lid_close_on_battery_invokes_logind_suspend() {
         .await
         .unwrap();
 
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let suspend_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while suspend_calls.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < suspend_deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     runtime.shutdown(Duration::from_secs(2)).await;
 
     assert!(

@@ -610,8 +610,7 @@ impl DaemonRuntime {
         tokio::select! {
             biased;
             _ = &mut shutdown_fut => {
-                unregister_uccd_paths(&connection).await;
-                abort_startup(connection, bus_name, backend, false, false).await;
+                abort_startup(connection, bus_name, backend, true, false).await;
                 return Ok(None);
             }
             req_res = connection.request_name_with_flags(bus_name.as_str(), flags) => {

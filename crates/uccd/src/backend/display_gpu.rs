@@ -2579,6 +2579,9 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn read_ctgp_baseline(&self) -> Option<i32> {
+        if !self.capabilities.device.ctgp_supported {
+            return None;
+        }
         // Priority aligned with `set_nvidia_power_offset_internal`: sysfs -> platform -> NVML.
         if let Some(ctgp_path) = self.nvidia_ctgp_sysfs_path() {
             return self

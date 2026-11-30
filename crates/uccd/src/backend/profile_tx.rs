@@ -2127,8 +2127,15 @@ impl LiveUccdBackend {
                     } else {
                         true
                     }
-                } else if let Some(base) = self.snapshot_unmanaged_ctgp_baseline(tx_id) {
-                    self.restore_ctgp_baseline(Some(base), Some(start_epoch))
+                } else if !self.is_vendor_unsupported()
+                    && !ucc_config::is_read_only_preview()
+                    && self.has_ctgp_controller()
+                {
+                    if let Some(base) = self.lookup_other_in_flight_ctgp(tx_id) {
+                        self.restore_ctgp_baseline(Some(base), Some(start_epoch))
+                    } else {
+                        true
+                    }
                 } else {
                     true
                 };
