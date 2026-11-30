@@ -829,15 +829,15 @@ impl NvmlWrapper {
 
     /// Loads NVML symbols from an explicit shared-library path without touching host `libnvidia-api.so.1`.
     ///
-    /// Kept with a safe signature solely for workspace integration test harness compatibility;
-    /// callers must ensure `library_path` is a trusted, ABI-compatible NVML library. Prefer
-    /// [`Self::with_library_paths`] for new test code.
+    /// # Safety
+    /// `library_path` must point to a trusted shared library whose exported NVML symbols match the
+    /// C ABI signatures resolved by this crate and whose native constructors (`DT_INIT`/`DllMain`)
+    /// are safe to execute.
     #[doc(hidden)]
-    pub fn with_library_path(
+    pub unsafe fn with_library_path(
         power_guard: NvidiaPowerGuard,
         library_path: impl AsRef<Path>,
     ) -> Result<Self, NvmlError> {
-        // SAFETY: Caller supplies a trusted NVML-compatible shared library path in integration tests.
         unsafe { Self::with_library_paths(power_guard, library_path, None) }
     }
 
@@ -2220,7 +2220,8 @@ unsigned int nvmlDeviceGetMemoryInfo(void *dev, nvmlMemory_t *mem) {{
             write_mock_gpu(&sysfs, "0000:02:00.0", "suspended");
 
             let wrapper =
-                NvmlWrapper::with_library_path(NvidiaPowerGuard::new(&sysfs), &so_path).unwrap();
+                unsafe { NvmlWrapper::with_library_path(NvidiaPowerGuard::new(&sysfs), &so_path) }
+                    .unwrap();
 
             let events_after_new = read_log_lines(&log_path);
             assert!(
@@ -2348,7 +2349,8 @@ unsigned int nvmlDeviceGetMemoryInfo(void *dev, nvmlMemory_t *mem) {{
             let sibling_status = write_mock_gpu(&sysfs, "0000:02:00.0", "suspended");
 
             let wrapper =
-                NvmlWrapper::with_library_path(NvidiaPowerGuard::new(&sysfs), &so_path).unwrap();
+                unsafe { NvmlWrapper::with_library_path(NvidiaPowerGuard::new(&sysfs), &so_path) }
+                    .unwrap();
 
             assert!(
                 read_log_lines(&log_path).is_empty(),
@@ -2530,7 +2532,8 @@ unsigned int nvmlDeviceGetMemoryInfo(void *dev, nvmlMemory_t *mem) {{
             let gpu_status = write_mock_gpu(&sysfs, "0000:01:00.0", "active");
 
             let wrapper =
-                NvmlWrapper::with_library_path(NvidiaPowerGuard::new(&sysfs), &so_path).unwrap();
+                unsafe { NvmlWrapper::with_library_path(NvidiaPowerGuard::new(&sysfs), &so_path) }
+                    .unwrap();
             assert_eq!(wrapper.device_count(), 1);
 
             // 1. Initial healthy snapshot populates static_metadata cache

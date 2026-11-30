@@ -58,7 +58,8 @@ fn another_active_gpu_does_not_allow_probing_suspended_target() {
     add_gpu(dir.path(), "0000:02:00.0", "active");
     add_gpu(dir.path(), "0000:03:00.0", "suspended");
     let wrapper =
-        NvmlWrapper::with_library_path(NvidiaPowerGuard::new(dir.path()), &so_path).unwrap();
+        unsafe { NvmlWrapper::with_library_path(NvidiaPowerGuard::new(dir.path()), &so_path) }
+            .unwrap();
     assert_eq!(wrapper.get_telemetry(0).unwrap().temperature_c, 42);
     let result = wrapper.get_telemetry(1).map(|t| t.temperature_c);
     assert!(matches!(result, Err(NvmlError::GpuSuspended)), "{result:?}");
@@ -72,7 +73,8 @@ fn transient_device_enumeration_failure_recovers() {
     let dir = tempfile::tempdir().unwrap();
     add_gpu(dir.path(), "0000:02:00.0", "active");
     std::env::set_var("UCC_AUDIT_FAIL_FIRST_NVML_COUNT", "1");
-    let wrapper = NvmlWrapper::with_library_path(NvidiaPowerGuard::new(dir.path()), &so_path);
+    let wrapper =
+        unsafe { NvmlWrapper::with_library_path(NvidiaPowerGuard::new(dir.path()), &so_path) };
     std::env::remove_var("UCC_AUDIT_FAIL_FIRST_NVML_COUNT");
     let wrapper = wrapper.unwrap();
     assert_eq!(

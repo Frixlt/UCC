@@ -99,7 +99,8 @@ fn index_only_driver_does_not_guess_reversed_order() {
     gpu(dir.path(), "0000:03:00.0", "suspended");
     std::env::set_var("UCC_E16_FIXTURE_FORWARD_ORDER", "1");
     let wrapper =
-        NvmlWrapper::with_library_path(NvidiaPowerGuard::new(dir.path()), &so_path).unwrap();
+        unsafe { NvmlWrapper::with_library_path(NvidiaPowerGuard::new(dir.path()), &so_path) }
+            .unwrap();
     let result = wrapper.get_telemetry(0).map(|sample| sample.temperature_c);
     std::env::remove_var("UCC_E16_FIXTURE_FORWARD_ORDER");
     assert_eq!(counter(&lib, b"nvmlAuditSleepingProbes"), 0, "{result:?}");
@@ -118,7 +119,8 @@ fn bdf_lookup_failure_never_writes_to_an_unidentified_gpu() {
     std::env::set_var("UCC_E16_FIXTURE_FORWARD_ORDER", "1");
     std::env::set_var("UCC_E16_FIXTURE_REFUSE_BDF", "1");
     let wrapper =
-        NvmlWrapper::with_library_path(NvidiaPowerGuard::new(dir.path()), &so_path).unwrap();
+        unsafe { NvmlWrapper::with_library_path(NvidiaPowerGuard::new(dir.path()), &so_path) }
+            .unwrap();
     let result = wrapper.set_power_limit(0, 45_000);
     std::env::remove_var("UCC_E16_FIXTURE_FORWARD_ORDER");
     std::env::remove_var("UCC_E16_FIXTURE_REFUSE_BDF");
@@ -142,7 +144,8 @@ fn bdf_lookup_keeps_the_identity_checked_before_enumeration() {
     let active = gpu(&pci, "0000:03:00.0", "suspended");
     let new_gpu = gpu(&incoming, "0000:02:00.0", "suspended");
     let target = pci.join("0000:02:00.0");
-    let wrapper = NvmlWrapper::with_library_path(NvidiaPowerGuard::new(&pci), &so_path).unwrap();
+    let wrapper =
+        unsafe { NvmlWrapper::with_library_path(NvidiaPowerGuard::new(&pci), &so_path) }.unwrap();
     fs::write(active.join("power/runtime_status"), "active").unwrap();
     std::env::set_var("UCC_E16_FIXTURE_HOTPLUG_FROM", &new_gpu);
     std::env::set_var("UCC_E16_FIXTURE_HOTPLUG_TO", &target);
@@ -316,7 +319,8 @@ fn index_only_init_hotplug_suspended_gpu_fails_closed_without_livelock() {
     let active = gpu(&pci, "0000:03:00.0", "suspended");
     let new_gpu = gpu(&incoming, "0000:02:00.0", "suspended");
     let target = pci.join("0000:02:00.0");
-    let wrapper = NvmlWrapper::with_library_path(NvidiaPowerGuard::new(&pci), &so_path).unwrap();
+    let wrapper =
+        unsafe { NvmlWrapper::with_library_path(NvidiaPowerGuard::new(&pci), &so_path) }.unwrap();
     fs::write(active.join("power/runtime_status"), "active").unwrap();
     std::env::set_var("UCC_R8_HOTPLUG_FROM", &new_gpu);
     std::env::set_var("UCC_R8_HOTPLUG_TO", &target);

@@ -100,7 +100,8 @@ fn reading_the_cache_does_not_create_a_fresh_history_point() {
     write_nvidia_pci_dev(&pci, "0000:01:00.0", "active", "auto");
 
     let mock = super::nvidia_nvml_nvapi::compile_extra_nvml_bdf(tmp.path(), "nvml.so");
-    let nvml = NvmlWrapper::with_library_path(NvidiaPowerGuard::new(&pci), mock).unwrap();
+    let nvml =
+        unsafe { NvmlWrapper::with_library_path(NvidiaPowerGuard::new(&pci), mock) }.unwrap();
     let mut collector = TelemetryCollector::new(
         Arc::new(ucc_hardware::RealSysfs),
         TelemetryConfig {
