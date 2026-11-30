@@ -1689,16 +1689,6 @@ impl UccdBackend for LiveUccdBackend {
             return false;
         }
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-        let prev_user_disabled = self
-            .water_cooler_user_disabled
-            .swap(!enable, Ordering::SeqCst);
-        let prev_enabled = self.water_cooler_enabled.swap(enable, Ordering::SeqCst);
-        let (prev_profile_enabled, updated) = {
-            let mut active = self.write_rw(&self.active_profile);
-            let prev = active.fan.enable_water_cooler;
-            active.fan.enable_water_cooler = enable;
-            (prev, active.clone())
-        };
         let persisted = self.persist_active_profile_and_settings(
             |s| {
                 s.water_cooler_enabled = Some(enable);
@@ -1708,13 +1698,17 @@ impl UccdBackend for LiveUccdBackend {
             },
         );
         if !persisted {
-            self.water_cooler_user_disabled
-                .store(prev_user_disabled, Ordering::SeqCst);
-            self.water_cooler_enabled
-                .store(prev_enabled, Ordering::SeqCst);
-            self.write_rw(&self.active_profile).fan.enable_water_cooler = prev_profile_enabled;
             return false;
         }
+        self.water_cooler_user_disabled
+            .store(!enable, Ordering::SeqCst);
+        let prev_enabled = self.water_cooler_enabled.swap(enable, Ordering::SeqCst);
+        let (prev_profile_enabled, updated) = {
+            let mut active = self.write_rw(&self.active_profile);
+            let prev = active.fan.enable_water_cooler;
+            active.fan.enable_water_cooler = enable;
+            (prev, active.clone())
+        };
         self.sync_latest_committed_profile(&updated);
         if prev_profile_enabled != enable {
             self.emit_profile_changed(&updated);

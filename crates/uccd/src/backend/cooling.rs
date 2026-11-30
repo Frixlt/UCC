@@ -2002,6 +2002,13 @@ pub async fn run_water_cooler_ble_loop(
                             status: "connected".to_string(),
                         });
                         sync_wc_power_and_targets(&backend, true).await;
+                        if backend.cooler_suspending.load(Ordering::SeqCst)
+                            || !backend.water_cooler_enabled.load(Ordering::SeqCst)
+                            || *stop_rx.borrow()
+                            || backend.shutting_down.load(Ordering::SeqCst)
+                        {
+                            continue;
+                        }
                     }
                 }
 

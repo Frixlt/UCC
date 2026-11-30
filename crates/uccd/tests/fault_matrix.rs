@@ -371,7 +371,14 @@ async fn m8_7_case_5_slow_authorization_does_not_block_concurrent_read_rpcs() {
         .unwrap();
 
     let slow_task = tokio::spawn(async move { ctrl_proxy.set_charge_end_threshold(75).await });
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    let wait_deadline = Instant::now() + Duration::from_secs(2);
+    while !delayed.load(Ordering::SeqCst) && Instant::now() < wait_deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        delayed.load(Ordering::SeqCst),
+        "slow auth branch must have entered before measuring concurrent read latency"
+    );
     let t0 = Instant::now();
     assert!(!read_proxy.get_device_name().await.unwrap().is_empty());
     assert!(

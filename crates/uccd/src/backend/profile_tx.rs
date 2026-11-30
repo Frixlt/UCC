@@ -2168,7 +2168,7 @@ impl LiveUccdBackend {
                             false
                         }
                     }
-                } else if let Some(ref kb) = self.snapshot_unmanaged_kb_baseline(tx_id) {
+                } else if let Some(ref kb) = self.lookup_other_in_flight_kb(tx_id) {
                     self.restore_keyboard_rollback(kb, Some(start_epoch))
                 } else {
                     true
