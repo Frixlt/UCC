@@ -7,9 +7,9 @@ mod notifications;
 
 use notifications::{
     close_notify, drm_root_from_env, format_refresh_prompt, internal_monitors_from_config,
-    next_optional, next_optional_status, parse_policy_source, parse_policy_source_value,
-    parse_requested_hz, query_compositor_config, run_commands, send_notify, LoginManagerProxy,
-    NotificationsProxy, UPowerProxy,
+    next_optional_status, parse_policy_source, parse_policy_source_value, parse_requested_hz,
+    query_compositor_config, run_commands, send_notify, LoginManagerProxy, NotificationsProxy,
+    UPowerProxy,
 };
 use serde_json::Value;
 use std::fs::OpenOptions;
@@ -56,6 +56,32 @@ impl ExponentialBackoff {
     fn reset(&mut self) {
         self.current = self.initial;
     }
+}
+
+fn parse_env_bool_value(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn resolve_uccd_dbus_target(
+    custom_service: Option<&str>,
+    session_flag: Option<&str>,
+) -> (String, bool) {
+    let trimmed_service = custom_service.map(str::trim).filter(|s| !s.is_empty());
+    let use_session = session_flag
+        .and_then(parse_env_bool_value)
+        .unwrap_or(trimmed_service.is_some());
+    let service_name = trimmed_service
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| DBUS_SERVICE.to_string());
+    (service_name, use_session)
+}
+
+fn use_session_bus_for_lid(flag: Option<&str>) -> bool {
+    flag.and_then(parse_env_bool_value).unwrap_or(false)
 }
 
 fn ensure_private_lock_dir(dir: &Path, euid: u32) -> io::Result<()> {
@@ -188,8 +214,9 @@ fn acquire_single_instance_lock() -> io::Result<Option<std::fs::File>> {
 
 async fn connect_uccd() -> Result<(Connection, UccdProxy<'static>), String> {
     let custom_service = std::env::var("UCCD_DBUS_SERVICE").ok();
-    let use_session = custom_service.is_some() || std::env::var_os("UCCD_DBUS_SESSION").is_some();
-    let service_name = custom_service.unwrap_or_else(|| DBUS_SERVICE.to_string());
+    let session_flag = std::env::var("UCCD_DBUS_SESSION").ok();
+    let (service_name, use_session) =
+        resolve_uccd_dbus_target(custom_service.as_deref(), session_flag.as_deref());
     let conn = if use_session {
         Connection::session().await
     } else {
@@ -235,8 +262,15 @@ fn lightbar_notify_enabled(settings: &Value, policy: &Value) -> bool {
 }
 
 enum CompositorEvent {
-    RefreshConfig(Option<Value>),
-    LidConfig { closed: bool, cfg: Option<Value> },
+    RefreshConfig {
+        generation: u64,
+        cfg: Option<Value>,
+    },
+    LidConfig {
+        generation: u64,
+        closed: bool,
+        cfg: Option<Value>,
+    },
 }
 
 struct SessionState {
@@ -247,8 +281,11 @@ struct SessionState {
     pending_refresh: Option<(u32, RefreshPlan)>,
     last_notified_refresh: Option<(String, String)>,
     refresh_task: Option<tokio::task::JoinHandle<()>>,
+    refresh_gen: u64,
     refresh_queued: bool,
     lid_task: Option<tokio::task::JoinHandle<()>>,
+    lid_gen: u64,
+    lid_cmd_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl SessionState {
@@ -274,11 +311,16 @@ impl SessionState {
             self.refresh_queued = true;
             return;
         }
+        self.refresh_gen = self.refresh_gen.wrapping_add(1);
+        let generation = self.refresh_gen;
         let backend = self.backend;
         let tx = comp_tx.clone();
         self.refresh_task = Some(tokio::spawn(async move {
             let cfg = query_compositor_config(backend).await;
-            if tx.send(CompositorEvent::RefreshConfig(cfg)).is_err() {
+            if tx
+                .send(CompositorEvent::RefreshConfig { generation, cfg })
+                .is_err()
+            {
                 tracing::debug!("Compositor event channel closed before RefreshConfig delivery");
             }
         }));
@@ -292,11 +334,20 @@ impl SessionState {
         if let Some(prev) = self.lid_task.take() {
             prev.abort();
         }
+        self.lid_gen = self.lid_gen.wrapping_add(1);
+        let generation = self.lid_gen;
         let backend = self.backend;
         let tx = comp_tx.clone();
         self.lid_task = Some(tokio::spawn(async move {
             let cfg = query_compositor_config(backend).await;
-            if tx.send(CompositorEvent::LidConfig { closed, cfg }).is_err() {
+            if tx
+                .send(CompositorEvent::LidConfig {
+                    generation,
+                    closed,
+                    cfg,
+                })
+                .is_err()
+            {
                 tracing::debug!("Compositor event channel closed before LidConfig delivery");
             }
         }));
@@ -368,9 +419,10 @@ impl SessionState {
         bg_tasks.spawn(async move {
             close_notify(notif.as_ref(), None, id).await;
 
+            let rpc_timeout = rpc_timeout_duration();
             let (prof_res, policy_res) = tokio::join!(
-                tokio::time::timeout(Duration::from_secs(3), proxy.get_active_profile_json()),
-                tokio::time::timeout(Duration::from_secs(3), proxy.get_power_policy_json()),
+                tokio::time::timeout(rpc_timeout, proxy.get_active_profile_json()),
+                tokio::time::timeout(rpc_timeout, proxy.get_power_policy_json()),
             );
             let Ok(Ok(prof_raw)) = prof_res else {
                 warn!("Aborting refresh apply: active profile re-query failed or timed out");
@@ -407,6 +459,13 @@ impl SessionState {
             }
             if let Some(cmd) = backend.command_name() {
                 let cmd_args = RefreshAdvisor::apply_command_args(backend, &fresh_plan);
+                if cmd_args.is_empty() {
+                    warn!(
+                        "Skipping refresh apply for {}@{}: command arguments rejected by validator",
+                        fresh_plan.output, fresh_plan.target_mode
+                    );
+                    return;
+                }
                 run_commands(vec![(cmd, cmd_args)]).await;
                 match query_compositor_config(backend).await {
                     Some(post_cfg) if RefreshAdvisor::applied(&post_cfg, &fresh_plan) => {}
@@ -426,7 +485,7 @@ fn rpc_timeout_duration() -> Duration {
             return Duration::from_millis(ms.max(50));
         }
     }
-    Duration::from_secs(3)
+    Duration::from_secs(12)
 }
 
 fn write_rpc_timeout_duration() -> Duration {
@@ -528,11 +587,37 @@ where
     }
 }
 
+async fn resolve_bus_name_owner(
+    conn: &Connection,
+    dest: zbus::names::BusName<'_>,
+    shutdown_rx: &watch::Receiver<bool>,
+) -> Option<Result<String, ()>> {
+    let dbus_proxy = match run_rpc_or_shutdown(
+        shutdown_rx,
+        zbus::fdo::DBusProxy::builder(conn)
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build(),
+    )
+    .await
+    {
+        None => return None,
+        Some(Ok(p)) => p,
+        Some(Err(())) => return Some(Err(())),
+    };
+    match run_rpc_or_shutdown(shutdown_rx, dbus_proxy.get_name_owner(dest)).await {
+        None => None,
+        Some(Ok(owner)) => Some(Ok(owner.as_str().to_string())),
+        Some(Err(())) => Some(Err(())),
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct HydrateResult {
     any_ok: bool,
     power_changed: bool,
     refresh_invalidated: bool,
+    profile_ok: bool,
+    dev_settings_ok: bool,
 }
 
 async fn hydrate_uccd_state(
@@ -575,6 +660,7 @@ async fn hydrate_uccd_state(
         None => return None,
         Some(Ok(dev_settings_raw)) => {
             result.any_ok = true;
+            result.dev_settings_ok = true;
             lid_handler.device_settings_changed(&dev_settings_raw);
         }
         Some(Err(())) => {}
@@ -583,6 +669,7 @@ async fn hydrate_uccd_state(
         None => return None,
         Some(Ok(prof_raw)) => {
             result.any_ok = true;
+            result.profile_ok = true;
             let new_hz = parse_requested_hz(&prof_raw);
             if new_hz != state.requested_hz {
                 state.requested_hz = new_hz;
@@ -634,7 +721,7 @@ async fn main() {
         return;
     }
 
-    let session_conn = match run_rpc_or_shutdown(&shutdown_rx, Connection::session()).await {
+    let mut session_conn = match run_rpc_or_shutdown(&shutdown_rx, Connection::session()).await {
         None => {
             shutdown_task.abort();
             return;
@@ -645,53 +732,10 @@ async fn main() {
     let own_bus_name = session_conn
         .as_ref()
         .and_then(|c| c.unique_name().map(|n| n.as_str().to_string()));
-    let notif_proxy = if let Some(ref sc) = session_conn {
-        match run_rpc_or_shutdown(
-            &shutdown_rx,
-            NotificationsProxy::builder(sc)
-                .cache_properties(zbus::proxy::CacheProperties::No)
-                .build(),
-        )
-        .await
-        {
-            None => {
-                shutdown_task.abort();
-                return;
-            }
-            Some(Ok(p)) => Some(p),
-            Some(Err(())) => None,
-        }
-    } else {
-        None
-    };
 
-    let (mut action_stream, mut closed_stream) = if let Some(np) = notif_proxy.as_ref() {
-        let (action_res, closed_res) = tokio::join!(
-            run_rpc_or_shutdown(&shutdown_rx, np.receive_action_invoked()),
-            run_rpc_or_shutdown(&shutdown_rx, np.receive_notification_closed()),
-        );
-        let action_stream = match action_res {
-            None => {
-                shutdown_task.abort();
-                return;
-            }
-            Some(Ok(s)) => Some(s),
-            Some(Err(())) => None,
-        };
-        let closed_stream = match closed_res {
-            None => {
-                shutdown_task.abort();
-                return;
-            }
-            Some(Ok(s)) => Some(s),
-            Some(Err(())) => None,
-        };
-        (action_stream, closed_stream)
-    } else {
-        (None, None)
-    };
-
-    let lid_conn = if std::env::var_os("UCC_LID_BUS_SESSION").is_some() {
+    let use_lid_session =
+        use_session_bus_for_lid(std::env::var("UCC_LID_BUS_SESSION").ok().as_deref());
+    let mut lid_conn = if use_lid_session {
         session_conn.clone()
     } else {
         match run_rpc_or_shutdown(&shutdown_rx, Connection::system()).await {
@@ -703,85 +747,12 @@ async fn main() {
             Some(Err(())) => None,
         }
     };
-    let (login_proxy, upower_proxy) = if let Some(lc) = lid_conn.as_ref() {
-        let (login_res, upower_res) = tokio::join!(
-            run_rpc_or_shutdown(&shutdown_rx, LoginManagerProxy::new(lc)),
-            run_rpc_or_shutdown(&shutdown_rx, UPowerProxy::new(lc)),
-        );
-        let login_proxy = match login_res {
-            None => {
-                shutdown_task.abort();
-                return;
-            }
-            Some(Ok(p)) => Some(p),
-            Some(Err(())) => None,
-        };
-        let upower_proxy = match upower_res {
-            None => {
-                shutdown_task.abort();
-                return;
-            }
-            Some(Ok(p)) => Some(p),
-            Some(Err(())) => None,
-        };
-        (login_proxy, upower_proxy)
-    } else {
-        (None, None)
-    };
-
-    let (lid_closed_res, sleep_res, upower_lid_res) = tokio::join!(
-        async {
-            match login_proxy.as_ref() {
-                Some(lp) => {
-                    run_future_or_shutdown(&shutdown_rx, lp.receive_lid_closed_changed()).await
-                }
-                None => Some(Err(())),
-            }
-        },
-        async {
-            match login_proxy.as_ref() {
-                Some(lp) => run_rpc_or_shutdown(&shutdown_rx, lp.receive_prepare_for_sleep()).await,
-                None => Some(Err(())),
-            }
-        },
-        async {
-            match upower_proxy.as_ref() {
-                Some(up) => {
-                    run_future_or_shutdown(&shutdown_rx, up.receive_lid_is_closed_changed()).await
-                }
-                None => Some(Err(())),
-            }
-        },
-    );
-    let mut lid_closed_stream = match lid_closed_res {
-        None => {
-            shutdown_task.abort();
-            return;
-        }
-        Some(Ok(s)) => Some(s),
-        Some(Err(())) => None,
-    };
-    let mut sleep_stream = match sleep_res {
-        None => {
-            shutdown_task.abort();
-            return;
-        }
-        Some(Ok(s)) => Some(s),
-        Some(Err(())) => None,
-    };
-    let mut upower_lid_stream = match upower_lid_res {
-        None => {
-            shutdown_task.abort();
-            return;
-        }
-        Some(Ok(s)) => Some(s),
-        Some(Err(())) => None,
-    };
 
     let backend = RefreshBackend::detect_from_env();
     let mut driver_alert = DriverAlertState::default();
     let mut power_alert = PowerSourceAlertState::default();
     let mut lid_handler = LidDisplayHandler::new(backend);
+    let mut lid_seeded = false;
     let mut parser = NotificationMonitorParser::new(own_bus_name);
 
     let (comp_tx, mut comp_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -793,10 +764,392 @@ async fn main() {
         pending_refresh: None,
         last_notified_refresh: None,
         refresh_task: None,
+        refresh_gen: 0,
         refresh_queued: false,
         lid_task: None,
+        lid_gen: 0,
+        lid_cmd_task: None,
     };
     let mut bg_tasks: JoinSet<()> = JoinSet::new();
+
+    // Notifications D-Bus service state + owner-change reconnect tracking.
+    let mut notif_proxy: Option<NotificationsProxy<'static>> = None;
+    let mut action_stream = None;
+    let mut closed_stream = None;
+    let mut notif_owner_stream = None;
+    let mut notif_owner: Option<String> = None;
+    let mut notif_backoff =
+        ExponentialBackoff::new(Duration::from_millis(250), Duration::from_secs(15));
+    let mut notif_reconnect_at: Option<tokio::time::Instant> = None;
+    let mut notif_connected_at: Option<Instant> = None;
+
+    macro_rules! connect_notifications {
+        ($on_shutdown:expr) => {{
+            if session_conn.is_none() {
+                match run_rpc_or_shutdown(&shutdown_rx, Connection::session()).await {
+                    None => $on_shutdown,
+                    Some(Ok(c)) => {
+                        session_conn = Some(c);
+                    }
+                    Some(Err(())) => {}
+                }
+            }
+            let mut connected = false;
+            if let Some(ref sc) = session_conn {
+                match run_rpc_or_shutdown(
+                    &shutdown_rx,
+                    NotificationsProxy::builder(sc)
+                        .cache_properties(zbus::proxy::CacheProperties::No)
+                        .build(),
+                )
+                .await
+                {
+                    None => $on_shutdown,
+                    Some(Ok(np)) => {
+                        match resolve_bus_name_owner(
+                            sc,
+                            np.inner().destination().clone(),
+                            &shutdown_rx,
+                        )
+                        .await
+                        {
+                            None => $on_shutdown,
+                            Some(Ok(owner_name)) => {
+                                let (action_res, closed_res, own_res) = tokio::join!(
+                                    run_rpc_or_shutdown(&shutdown_rx, np.receive_action_invoked()),
+                                    run_rpc_or_shutdown(
+                                        &shutdown_rx,
+                                        np.receive_notification_closed()
+                                    ),
+                                    run_rpc_or_shutdown(
+                                        &shutdown_rx,
+                                        np.inner().receive_owner_changed()
+                                    ),
+                                );
+                                let a_stream = match action_res {
+                                    None => $on_shutdown,
+                                    Some(Ok(s)) => Some(s),
+                                    Some(Err(())) => None,
+                                };
+                                let c_stream = match closed_res {
+                                    None => $on_shutdown,
+                                    Some(Ok(s)) => Some(s),
+                                    Some(Err(())) => None,
+                                };
+                                let o_stream = match own_res {
+                                    None => $on_shutdown,
+                                    Some(Ok(s)) => Some(s),
+                                    Some(Err(())) => None,
+                                };
+                                if a_stream.is_some() && c_stream.is_some() && o_stream.is_some() {
+                                    notif_proxy = Some(np);
+                                    action_stream = a_stream;
+                                    closed_stream = c_stream;
+                                    notif_owner_stream = o_stream;
+                                    notif_owner = Some(owner_name);
+                                    notif_connected_at = Some(Instant::now());
+                                    connected = true;
+                                }
+                            }
+                            Some(Err(())) => {}
+                        }
+                    }
+                    Some(Err(())) => {}
+                }
+            }
+            if !connected {
+                let delay = notif_backoff.next_delay();
+                notif_reconnect_at = Some(tokio::time::Instant::now() + delay);
+            }
+        }};
+    }
+
+    macro_rules! disconnect_notifications {
+        ($reason:expr) => {{
+            if notif_proxy.is_some() {
+                warn!("{}; scheduling notifications reconnect", $reason);
+            }
+            if notif_connected_at
+                .take()
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(5))
+            {
+                notif_backoff.reset();
+            }
+            notif_proxy = None;
+            action_stream = None;
+            closed_stream = None;
+            notif_owner_stream = None;
+            notif_owner = None;
+            driver_alert.reset_notifications();
+            state.pending_refresh = None;
+            state.last_notified_refresh = None;
+            let delay = notif_backoff.next_delay();
+            notif_reconnect_at = Some(tokio::time::Instant::now() + delay);
+        }};
+    }
+
+    // login1 and UPower D-Bus service states + owner-change reconnect tracking.
+    let mut login_proxy: Option<LoginManagerProxy<'static>> = None;
+    let mut lid_closed_stream = None;
+    let mut sleep_stream = None;
+    let mut login_owner_stream = None;
+    let mut login_owner: Option<String> = None;
+    let mut login1_active = false;
+    let mut login_backoff =
+        ExponentialBackoff::new(Duration::from_millis(250), Duration::from_secs(15));
+    let mut login_reconnect_at: Option<tokio::time::Instant> = None;
+    let mut login_connected_at: Option<Instant> = None;
+
+    let mut upower_proxy: Option<UPowerProxy<'static>> = None;
+    let mut upower_lid_stream = None;
+    let mut upower_owner_stream = None;
+    let mut upower_owner: Option<String> = None;
+    let mut upower_backoff =
+        ExponentialBackoff::new(Duration::from_millis(250), Duration::from_secs(15));
+    let mut upower_reconnect_at: Option<tokio::time::Instant> = None;
+    let mut upower_connected_at: Option<Instant> = None;
+
+    macro_rules! ensure_lid_conn {
+        ($on_shutdown:expr) => {{
+            if lid_conn.is_none() {
+                if use_lid_session {
+                    if session_conn.is_none() {
+                        match run_rpc_or_shutdown(&shutdown_rx, Connection::session()).await {
+                            None => $on_shutdown,
+                            Some(Ok(c)) => {
+                                session_conn = Some(c);
+                            }
+                            Some(Err(())) => {}
+                        }
+                    }
+                    lid_conn = session_conn.clone();
+                } else {
+                    match run_rpc_or_shutdown(&shutdown_rx, Connection::system()).await {
+                        None => $on_shutdown,
+                        Some(Ok(c)) => {
+                            lid_conn = Some(c);
+                        }
+                        Some(Err(())) => {}
+                    }
+                }
+            }
+        }};
+    }
+
+    macro_rules! connect_login1 {
+        ($on_shutdown:expr) => {{
+            ensure_lid_conn!($on_shutdown);
+            let mut connected = false;
+            if let Some(ref lc) = lid_conn {
+                match run_rpc_or_shutdown(&shutdown_rx, LoginManagerProxy::new(lc)).await {
+                    None => $on_shutdown,
+                    Some(Ok(lp)) => {
+                        match resolve_bus_name_owner(
+                            lc,
+                            lp.inner().destination().clone(),
+                            &shutdown_rx,
+                        )
+                        .await
+                        {
+                            None => $on_shutdown,
+                            Some(Ok(owner_name)) => {
+                                let (lid_res, slp_res, own_res) = tokio::join!(
+                                    run_future_or_shutdown(
+                                        &shutdown_rx,
+                                        lp.receive_lid_closed_changed()
+                                    ),
+                                    run_rpc_or_shutdown(
+                                        &shutdown_rx,
+                                        lp.receive_prepare_for_sleep()
+                                    ),
+                                    run_rpc_or_shutdown(
+                                        &shutdown_rx,
+                                        lp.inner().receive_owner_changed()
+                                    ),
+                                );
+                                let l_stream = match lid_res {
+                                    None => $on_shutdown,
+                                    Some(Ok(s)) => Some(s),
+                                    Some(Err(())) => None,
+                                };
+                                let s_stream = match slp_res {
+                                    None => $on_shutdown,
+                                    Some(Ok(s)) => Some(s),
+                                    Some(Err(())) => None,
+                                };
+                                let o_stream = match own_res {
+                                    None => $on_shutdown,
+                                    Some(Ok(s)) => Some(s),
+                                    Some(Err(())) => None,
+                                };
+                                if l_stream.is_some() && s_stream.is_some() && o_stream.is_some() {
+                                    match run_rpc_or_shutdown(&shutdown_rx, lp.lid_closed()).await {
+                                        None => $on_shutdown,
+                                        Some(Ok(closed)) => {
+                                            login1_active = true;
+                                            if !lid_seeded {
+                                                let _ =
+                                                    lid_handler.on_lid_state_changed(closed, &[]);
+                                                lid_seeded = true;
+                                            } else if closed != lid_handler.is_lid_closed() {
+                                                state.schedule_lid_check(closed, &comp_tx);
+                                            }
+                                        }
+                                        Some(Err(())) => {}
+                                    }
+                                    login_proxy = Some(lp);
+                                    lid_closed_stream = l_stream;
+                                    sleep_stream = s_stream;
+                                    login_owner_stream = o_stream;
+                                    login_owner = Some(owner_name);
+                                    login_connected_at = Some(Instant::now());
+                                    connected = true;
+                                }
+                            }
+                            Some(Err(())) => {}
+                        }
+                    }
+                    Some(Err(())) => {}
+                }
+            }
+            if !connected {
+                login1_active = false;
+                let delay = login_backoff.next_delay();
+                login_reconnect_at = Some(tokio::time::Instant::now() + delay);
+            }
+        }};
+    }
+
+    macro_rules! disconnect_login1 {
+        ($reason:expr) => {{
+            if login_proxy.is_some() {
+                warn!("{}; scheduling login1 reconnect", $reason);
+            }
+            if login_connected_at
+                .take()
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(5))
+            {
+                login_backoff.reset();
+            }
+            login1_active = false;
+            login_proxy = None;
+            lid_closed_stream = None;
+            sleep_stream = None;
+            login_owner_stream = None;
+            login_owner = None;
+            let delay = login_backoff.next_delay();
+            login_reconnect_at = Some(tokio::time::Instant::now() + delay);
+        }};
+    }
+
+    macro_rules! connect_upower {
+        ($on_shutdown:expr) => {{
+            ensure_lid_conn!($on_shutdown);
+            let mut connected = false;
+            if let Some(ref lc) = lid_conn {
+                match run_rpc_or_shutdown(&shutdown_rx, UPowerProxy::new(lc)).await {
+                    None => $on_shutdown,
+                    Some(Ok(up)) => {
+                        match resolve_bus_name_owner(
+                            lc,
+                            up.inner().destination().clone(),
+                            &shutdown_rx,
+                        )
+                        .await
+                        {
+                            None => $on_shutdown,
+                            Some(Ok(owner_name)) => {
+                                let (lid_res, own_res) = tokio::join!(
+                                    run_future_or_shutdown(
+                                        &shutdown_rx,
+                                        up.receive_lid_is_closed_changed()
+                                    ),
+                                    run_rpc_or_shutdown(
+                                        &shutdown_rx,
+                                        up.inner().receive_owner_changed()
+                                    ),
+                                );
+                                let l_stream = match lid_res {
+                                    None => $on_shutdown,
+                                    Some(Ok(s)) => Some(s),
+                                    Some(Err(())) => None,
+                                };
+                                let o_stream = match own_res {
+                                    None => $on_shutdown,
+                                    Some(Ok(s)) => Some(s),
+                                    Some(Err(())) => None,
+                                };
+                                if l_stream.is_some() && o_stream.is_some() {
+                                    if !login1_active {
+                                        match run_rpc_or_shutdown(&shutdown_rx, up.lid_is_closed())
+                                            .await
+                                        {
+                                            None => $on_shutdown,
+                                            Some(Ok(closed)) => {
+                                                if !lid_seeded {
+                                                    let _ = lid_handler
+                                                        .on_lid_state_changed(closed, &[]);
+                                                    lid_seeded = true;
+                                                } else if closed != lid_handler.is_lid_closed() {
+                                                    state.schedule_lid_check(closed, &comp_tx);
+                                                }
+                                            }
+                                            Some(Err(())) => {}
+                                        }
+                                    }
+                                    upower_proxy = Some(up);
+                                    upower_lid_stream = l_stream;
+                                    upower_owner_stream = o_stream;
+                                    upower_owner = Some(owner_name);
+                                    upower_connected_at = Some(Instant::now());
+                                    connected = true;
+                                }
+                            }
+                            Some(Err(())) => {}
+                        }
+                    }
+                    Some(Err(())) => {}
+                }
+            }
+            if !connected {
+                let delay = upower_backoff.next_delay();
+                upower_reconnect_at = Some(tokio::time::Instant::now() + delay);
+            }
+        }};
+    }
+
+    macro_rules! disconnect_upower {
+        ($reason:expr) => {{
+            if upower_proxy.is_some() {
+                warn!("{}; scheduling UPower reconnect", $reason);
+            }
+            if upower_connected_at
+                .take()
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(5))
+            {
+                upower_backoff.reset();
+            }
+            upower_proxy = None;
+            upower_lid_stream = None;
+            upower_owner_stream = None;
+            upower_owner = None;
+            let delay = upower_backoff.next_delay();
+            upower_reconnect_at = Some(tokio::time::Instant::now() + delay);
+        }};
+    }
+
+    connect_notifications!({
+        shutdown_task.abort();
+        return;
+    });
+    connect_login1!({
+        shutdown_task.abort();
+        return;
+    });
+    connect_upower!({
+        shutdown_task.abort();
+        return;
+    });
 
     let mut uccd_conn: Option<(Connection, UccdProxy<'static>)> = None;
     let mut profile_stream = None;
@@ -807,7 +1160,10 @@ async fn main() {
     let mut uccd_backoff =
         ExponentialBackoff::new(Duration::from_millis(250), Duration::from_secs(15));
     let mut uccd_reconnect_at: Option<tokio::time::Instant> = None;
+    let mut uccd_connected_at: Option<Instant> = None;
     let mut consecutive_rpc_errors: u32 = 0;
+    let mut profile_dirty = false;
+    let mut dev_settings_dirty = false;
 
     macro_rules! subscribe_uccd_streams {
         ($conn:expr, $proxy:expr, $on_shutdown:expr) => {{
@@ -855,30 +1211,18 @@ async fn main() {
                 }
             };
             let owner_name = if sub_ok {
-                match run_rpc_or_shutdown(
+                match resolve_bus_name_owner(
+                    &$conn,
+                    $proxy.inner().destination().clone(),
                     &shutdown_rx,
-                    zbus::fdo::DBusProxy::builder(&$conn)
-                        .cache_properties(zbus::proxy::CacheProperties::No)
-                        .build(),
                 )
                 .await
                 {
                     None => $on_shutdown,
-                    Some(Ok(dbus_proxy)) => {
-                        let dest = $proxy.inner().destination().clone();
-                        match run_rpc_or_shutdown(&shutdown_rx, dbus_proxy.get_name_owner(dest))
-                            .await
-                        {
-                            None => $on_shutdown,
-                            Some(Ok(owner)) => Some(owner.as_str().to_string()),
-                            Some(Err(())) => {
-                                warn!("Failed or timed out resolving uccd D-Bus owner");
-                                None
-                            }
-                        }
-                    }
+                    Some(Ok(owner)) => Some(owner),
                     Some(Err(())) => {
-                        warn!("Failed or timed out creating org.freedesktop.DBus proxy");
+                        warn!("Failed or timed out resolving uccd D-Bus owner");
+                        sub_ok = false;
                         None
                     }
                 }
@@ -926,6 +1270,9 @@ async fn main() {
                         owner_stream = own_stream;
                         uccd_owner = owner_name;
                         uccd_conn = Some((conn, proxy));
+                        uccd_connected_at = Some(Instant::now());
+                        profile_dirty = !hr.profile_ok;
+                        dev_settings_dirty = !hr.dev_settings_ok;
                         uccd_backoff.reset();
                     }
                     Some(_) => {
@@ -956,34 +1303,6 @@ async fn main() {
         }
     }
 
-    let mut login1_active = false;
-    if let Some(ref lp) = login_proxy {
-        match run_rpc_or_shutdown(&shutdown_rx, lp.lid_closed()).await {
-            None => {
-                shutdown_task.abort();
-                return;
-            }
-            Some(Ok(closed)) => {
-                login1_active = true;
-                let _ = lid_handler.on_lid_state_changed(closed, &[]);
-            }
-            Some(Err(())) => {}
-        }
-    }
-    if !login1_active {
-        if let Some(ref up) = upower_proxy {
-            match run_rpc_or_shutdown(&shutdown_rx, up.lid_is_closed()).await {
-                None => {
-                    shutdown_task.abort();
-                    return;
-                }
-                Some(Ok(closed)) => {
-                    let _ = lid_handler.on_lid_state_changed(closed, &[]);
-                }
-                Some(Err(())) => {}
-            }
-        }
-    }
     if uccd_conn.is_some() {
         state.schedule_refresh_check(&comp_tx);
     }
@@ -1033,9 +1352,15 @@ async fn main() {
     let mut lightbar_task: Option<tokio::task::JoinHandle<()>> = None;
 
     macro_rules! disconnect_uccd {
-        ($reason:expr, $immediate:expr) => {{
+        ($reason:expr) => {{
             if uccd_conn.is_some() {
                 warn!("{}; scheduling uccd reconnect", $reason);
+            }
+            if uccd_connected_at
+                .take()
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(5))
+            {
+                uccd_backoff.reset();
             }
             uccd_conn = None;
             profile_stream = None;
@@ -1044,15 +1369,14 @@ async fn main() {
             owner_stream = None;
             uccd_owner = None;
             consecutive_rpc_errors = 0;
-            let delay = if $immediate {
-                Duration::from_millis(50)
-            } else {
-                uccd_backoff.next_delay()
-            };
+            profile_dirty = false;
+            dev_settings_dirty = false;
+            let delay = uccd_backoff.next_delay();
             uccd_reconnect_at = Some(tokio::time::Instant::now() + delay);
             if let Some(t) = state.refresh_task.take() {
                 t.abort();
             }
+            state.refresh_gen = state.refresh_gen.wrapping_add(1);
             if let Some(t) = lightbar_task.take() {
                 t.abort();
             }
@@ -1118,7 +1442,9 @@ async fn main() {
                                     owner_stream = own_stream;
                                     uccd_owner = owner_name;
                                     uccd_conn = Some((conn, proxy));
-                                    uccd_backoff.reset();
+                                    uccd_connected_at = Some(Instant::now());
+                                    profile_dirty = !hr.profile_ok;
+                                    dev_settings_dirty = !hr.dev_settings_ok;
                                     state_tick.reset();
                                     consecutive_rpc_errors = 0;
                                     info!(
@@ -1146,26 +1472,118 @@ async fn main() {
                     }
                 }
             }
+            _ = async {
+                match notif_reconnect_at {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                notif_reconnect_at = None;
+                connect_notifications!(break);
+                if notif_proxy.is_some() && uccd_conn.is_some() {
+                    state.schedule_refresh_check(&comp_tx);
+                }
+            }
+            _ = async {
+                match login_reconnect_at {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                login_reconnect_at = None;
+                connect_login1!(break);
+            }
+            _ = async {
+                match upower_reconnect_at {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                upower_reconnect_at = None;
+                connect_upower!(break);
+            }
             owner_evt = next_optional_status(&mut owner_stream) => {
                 match owner_evt {
                     None => {
-                        disconnect_uccd!("uccd owner-change stream terminated", false);
+                        disconnect_uccd!("uccd owner-change stream terminated");
                     }
                     Some(None) => {
-                        disconnect_uccd!("uccd D-Bus owner disappeared", false);
+                        disconnect_uccd!("uccd D-Bus owner disappeared");
                     }
                     Some(Some(new_owner)) => {
                         let new_name = new_owner.as_str();
-                        if uccd_owner.as_deref() != Some(new_name) {
+                        if uccd_owner.is_none() {
+                            uccd_owner = Some(new_name.to_string());
+                        } else if uccd_owner.as_deref() != Some(new_name) {
                             info!("uccd D-Bus owner changed to {new_name}; reconnecting and resubscribing");
-                            disconnect_uccd!("uccd D-Bus owner changed", true);
+                            disconnect_uccd!("uccd D-Bus owner changed");
+                        }
+                    }
+                }
+            }
+            owner_evt = next_optional_status(&mut notif_owner_stream) => {
+                match owner_evt {
+                    None => {
+                        disconnect_notifications!("notifications owner-change stream terminated");
+                    }
+                    Some(None) => {
+                        disconnect_notifications!("org.freedesktop.Notifications owner disappeared");
+                    }
+                    Some(Some(new_owner)) => {
+                        let new_name = new_owner.as_str();
+                        if notif_owner.is_none() {
+                            notif_owner = Some(new_name.to_string());
+                        } else if notif_owner.as_deref() != Some(new_name) {
+                            info!("org.freedesktop.Notifications owner changed to {new_name}; reconnecting");
+                            disconnect_notifications!("org.freedesktop.Notifications owner changed");
+                        }
+                    }
+                }
+            }
+            owner_evt = next_optional_status(&mut login_owner_stream) => {
+                match owner_evt {
+                    None => {
+                        disconnect_login1!("login1 owner-change stream terminated");
+                    }
+                    Some(None) => {
+                        disconnect_login1!("org.freedesktop.login1 owner disappeared");
+                    }
+                    Some(Some(new_owner)) => {
+                        let new_name = new_owner.as_str();
+                        if login_owner.is_none() {
+                            login_owner = Some(new_name.to_string());
+                        } else if login_owner.as_deref() != Some(new_name) {
+                            info!("org.freedesktop.login1 owner changed to {new_name}; reconnecting");
+                            disconnect_login1!("org.freedesktop.login1 owner changed");
+                        }
+                    }
+                }
+            }
+            owner_evt = next_optional_status(&mut upower_owner_stream) => {
+                match owner_evt {
+                    None => {
+                        disconnect_upower!("UPower owner-change stream terminated");
+                    }
+                    Some(None) => {
+                        disconnect_upower!("org.freedesktop.UPower owner disappeared");
+                    }
+                    Some(Some(new_owner)) => {
+                        let new_name = new_owner.as_str();
+                        if upower_owner.is_none() {
+                            upower_owner = Some(new_name.to_string());
+                        } else if upower_owner.as_deref() != Some(new_name) {
+                            info!("org.freedesktop.UPower owner changed to {new_name}; reconnecting");
+                            disconnect_upower!("org.freedesktop.UPower owner changed");
                         }
                     }
                 }
             }
             Some(ev) = comp_rx.recv() => {
                 match ev {
-                    CompositorEvent::RefreshConfig(cfg) => {
+                    CompositorEvent::RefreshConfig { generation, cfg } => {
+                        if generation != state.refresh_gen {
+                            continue;
+                        }
                         state.refresh_task = None;
                         if uccd_conn.is_some() {
                             state
@@ -1182,13 +1600,22 @@ async fn main() {
                             state.refresh_queued = false;
                         }
                     }
-                    CompositorEvent::LidConfig { closed, cfg } => {
+                    CompositorEvent::LidConfig {
+                        generation,
+                        closed,
+                        cfg,
+                    } => {
+                        if generation != state.lid_gen {
+                            continue;
+                        }
                         state.lid_task = None;
                         let monitors = internal_monitors_from_config(cfg.as_ref());
                         let cmds = lid_handler.on_lid_state_changed(closed, &monitors);
                         if !cmds.is_empty() {
-                            while bg_tasks.try_join_next().is_some() {}
-                            bg_tasks.spawn(run_commands(cmds));
+                            if let Some(prev) = state.lid_cmd_task.take() {
+                                prev.abort();
+                            }
+                            state.lid_cmd_task = Some(tokio::spawn(run_commands(cmds)));
                         }
                     }
                 }
@@ -1197,6 +1624,11 @@ async fn main() {
                 let Some((_, ref proxy)) = uccd_conn else {
                     continue;
                 };
+                if uccd_connected_at
+                    .is_some_and(|t| t.elapsed() >= Duration::from_secs(5))
+                {
+                    uccd_backoff.reset();
+                }
                 let raw = match run_rpc_or_shutdown(&shutdown_rx, proxy.get_driver_health_json()).await {
                     None => break,
                     Some(Ok(r)) => {
@@ -1206,7 +1638,7 @@ async fn main() {
                     Some(Err(())) => {
                         consecutive_rpc_errors = consecutive_rpc_errors.saturating_add(1);
                         if consecutive_rpc_errors >= 2 {
-                            disconnect_uccd!("consecutive uccd RPC failures on health poll", false);
+                            disconnect_uccd!("consecutive uccd RPC failures on health poll");
                         }
                         continue;
                     }
@@ -1256,7 +1688,7 @@ async fn main() {
             }
             sig_opt = next_optional_status(&mut policy_stream) => {
                 let Some(sig) = sig_opt else {
-                    disconnect_uccd!("uccd PowerPolicyChanged stream ended", false);
+                    disconnect_uccd!("uccd PowerPolicyChanged stream ended");
                     continue;
                 };
                 if let Ok(args) = sig.args() {
@@ -1297,6 +1729,12 @@ async fn main() {
                 let Some((_, ref proxy)) = uccd_conn else {
                     continue;
                 };
+                let proxy = proxy.clone();
+                if uccd_connected_at
+                    .is_some_and(|t| t.elapsed() >= Duration::from_secs(5))
+                {
+                    uccd_backoff.reset();
+                }
                 let policy_raw = match run_rpc_or_shutdown(&shutdown_rx, proxy.get_power_policy_json()).await {
                     None => break,
                     Some(Ok(r)) => {
@@ -1306,7 +1744,7 @@ async fn main() {
                     Some(Err(())) => {
                         consecutive_rpc_errors = consecutive_rpc_errors.saturating_add(1);
                         if consecutive_rpc_errors >= 2 {
-                            disconnect_uccd!("consecutive uccd RPC failures on state poll", false);
+                            disconnect_uccd!("consecutive uccd RPC failures on state poll");
                         }
                         continue;
                     }
@@ -1342,6 +1780,37 @@ async fn main() {
                     state.policy_source.push_str("ac");
                     state.schedule_refresh_check(&comp_tx);
                 }
+                if profile_dirty {
+                    match run_rpc_or_shutdown(&shutdown_rx, proxy.get_active_profile_json()).await {
+                        None => break,
+                        Some(Ok(prof_raw)) => {
+                            profile_dirty = false;
+                            let new_hz = parse_requested_hz(&prof_raw);
+                            if new_hz != state.requested_hz {
+                                state.requested_hz = new_hz;
+                                state
+                                    .invalidate_pending_refresh(
+                                        notif_proxy.as_ref(),
+                                        Some(&shutdown_rx),
+                                        true,
+                                    )
+                                    .await;
+                                state.schedule_refresh_check(&comp_tx);
+                            }
+                        }
+                        Some(Err(())) => {}
+                    }
+                }
+                if dev_settings_dirty {
+                    match run_rpc_or_shutdown(&shutdown_rx, proxy.get_power_device_settings_json()).await {
+                        None => break,
+                        Some(Ok(settings_raw)) => {
+                            dev_settings_dirty = false;
+                            lid_handler.device_settings_changed(&settings_raw);
+                        }
+                        Some(Err(())) => {}
+                    }
+                }
             }
             _ = async {
                 match power_notice_deadline {
@@ -1366,7 +1835,7 @@ async fn main() {
             }
             sig_opt = next_optional_status(&mut profile_stream) => {
                 if sig_opt.is_none() {
-                    disconnect_uccd!("uccd ProfileChanged stream ended", false);
+                    disconnect_uccd!("uccd ProfileChanged stream ended");
                     continue;
                 }
                 state
@@ -1378,15 +1847,18 @@ async fn main() {
                 match run_rpc_or_shutdown(&shutdown_rx, proxy.get_active_profile_json()).await {
                     None => break,
                     Some(Ok(prof_raw)) => {
+                        profile_dirty = false;
                         state.requested_hz = parse_requested_hz(&prof_raw);
                         state.schedule_refresh_check(&comp_tx);
                     }
-                    Some(Err(())) => {}
+                    Some(Err(())) => {
+                        profile_dirty = true;
+                    }
                 }
             }
             sig_opt = next_optional_status(&mut dev_status_stream) => {
                 if sig_opt.is_none() {
-                    disconnect_uccd!("uccd PowerDeviceStatusChanged stream ended", false);
+                    disconnect_uccd!("uccd PowerDeviceStatusChanged stream ended");
                     continue;
                 }
                 let Some((_, ref proxy)) = uccd_conn else {
@@ -1395,12 +1867,19 @@ async fn main() {
                 match run_rpc_or_shutdown(&shutdown_rx, proxy.get_power_device_settings_json()).await {
                     None => break,
                     Some(Ok(settings_raw)) => {
+                        dev_settings_dirty = false;
                         lid_handler.device_settings_changed(&settings_raw);
                     }
-                    Some(Err(())) => {}
+                    Some(Err(())) => {
+                        dev_settings_dirty = true;
+                    }
                 }
             }
-            sig = next_optional(&mut action_stream) => {
+            sig_opt = next_optional_status(&mut action_stream) => {
+                let Some(sig) = sig_opt else {
+                    disconnect_notifications!("notifications ActionInvoked stream ended");
+                    continue;
+                };
                 if let Ok(args) = sig.args() {
                     if let Some((_, ref proxy)) = uccd_conn {
                         state.spawn_refresh_action(
@@ -1413,14 +1892,22 @@ async fn main() {
                     }
                 }
             }
-            sig = next_optional(&mut closed_stream) => {
+            sig_opt = next_optional_status(&mut closed_stream) => {
+                let Some(sig) = sig_opt else {
+                    disconnect_notifications!("notifications NotificationClosed stream ended");
+                    continue;
+                };
                 if let Ok(args) = sig.args() {
                     if state.pending_refresh.as_ref().is_some_and(|(id, _)| *id == args.id) {
                         state.pending_refresh = None;
                     }
                 }
             }
-            sig = next_optional(&mut sleep_stream) => {
+            sig_opt = next_optional_status(&mut sleep_stream) => {
+                let Some(sig) = sig_opt else {
+                    disconnect_login1!("login1 PrepareForSleep stream ended");
+                    continue;
+                };
                 if let Ok(args) = sig.args() {
                     state
                         .invalidate_pending_refresh(
@@ -1434,21 +1921,31 @@ async fn main() {
                     }
                 }
             }
-            prop = next_optional(&mut lid_closed_stream) => {
+            prop_opt = next_optional_status(&mut lid_closed_stream) => {
+                let Some(prop) = prop_opt else {
+                    disconnect_login1!("login1 LidClosed stream ended");
+                    continue;
+                };
                 match run_rpc_or_shutdown(&shutdown_rx, prop.get()).await {
                     None => break,
                     Some(Ok(closed)) => {
                         login1_active = true;
+                        lid_seeded = true;
                         state.schedule_lid_check(closed, &comp_tx);
                     }
                     Some(Err(())) => {}
                 }
             }
-            prop = next_optional(&mut upower_lid_stream) => {
+            prop_opt = next_optional_status(&mut upower_lid_stream) => {
+                let Some(prop) = prop_opt else {
+                    disconnect_upower!("UPower LidIsClosed stream ended");
+                    continue;
+                };
                 if !login1_active {
                     match run_rpc_or_shutdown(&shutdown_rx, prop.get()).await {
                         None => break,
                         Some(Ok(closed)) => {
+                            lid_seeded = true;
                             state.schedule_lid_check(closed, &comp_tx);
                         }
                         Some(Err(())) => {}
@@ -1486,12 +1983,12 @@ async fn main() {
                             monitor_backoff.reset();
                         }
                         if let Some((mut child, _)) = monitor_state.take() {
-                            if let Err(err) = child.kill().await {
-                                tracing::debug!("dbus-monitor kill during restart: {err}");
-                            }
-                            if let Err(err) = child.wait().await {
-                                tracing::debug!("dbus-monitor wait during restart: {err}");
-                            }
+                            let _ = child.start_kill();
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(200),
+                                child.wait(),
+                            )
+                            .await;
                         }
                         let delay = monitor_backoff.next_delay();
                         warn!("dbus-monitor exited; restarting in {:?}", delay);
@@ -1516,25 +2013,35 @@ async fn main() {
                                 );
                                 continue;
                             }
-                            let (settings_res, policy_res) = tokio::join!(
-                                run_rpc_or_shutdown(&shutdown_rx, proxy.get_lightbar_settings_json()),
-                                run_rpc_or_shutdown(&shutdown_rx, proxy.get_power_policy_json()),
-                            );
-                            let settings = match settings_res {
-                                None => break,
-                                Some(Ok(s)) => serde_json::from_str::<Value>(&s).unwrap_or(Value::Null),
-                                Some(Err(())) => Value::Null,
-                            };
-                            let policy = match policy_res {
-                                None => break,
-                                Some(Ok(s)) => serde_json::from_str::<Value>(&s).unwrap_or(Value::Null),
-                                Some(Err(())) => Value::Null,
-                            };
-                            if lightbar_notify_enabled(&settings, &policy) {
-                                let lightbar_proxy = proxy.clone();
-                                let lightbar_shutdown = shutdown_rx.clone();
-                                lightbar_task = Some(tokio::spawn(async move {
-                                    if matches!(
+                            let lightbar_proxy = proxy.clone();
+                            let lightbar_shutdown = shutdown_rx.clone();
+                            lightbar_task = Some(tokio::spawn(async move {
+                                let (settings_res, policy_res) = tokio::join!(
+                                    run_rpc_or_shutdown(
+                                        &lightbar_shutdown,
+                                        lightbar_proxy.get_lightbar_settings_json(),
+                                    ),
+                                    run_rpc_or_shutdown(
+                                        &lightbar_shutdown,
+                                        lightbar_proxy.get_power_policy_json(),
+                                    ),
+                                );
+                                let settings = match settings_res {
+                                    None => return,
+                                    Some(Ok(s)) => {
+                                        serde_json::from_str::<Value>(&s).unwrap_or(Value::Null)
+                                    }
+                                    Some(Err(())) => Value::Null,
+                                };
+                                let policy = match policy_res {
+                                    None => return,
+                                    Some(Ok(s)) => {
+                                        serde_json::from_str::<Value>(&s).unwrap_or(Value::Null)
+                                    }
+                                    Some(Err(())) => Value::Null,
+                                };
+                                if lightbar_notify_enabled(&settings, &policy)
+                                    && matches!(
                                         run_rpc_with_timeout_or_shutdown(
                                             &lightbar_shutdown,
                                             write_rpc_timeout_duration(),
@@ -1542,11 +2049,11 @@ async fn main() {
                                         )
                                         .await,
                                         Some(Err(()))
-                                    ) {
-                                        warn!("Failed or timed out triggering lightbar notification animation");
-                                    }
-                                }));
-                            }
+                                    )
+                                {
+                                    warn!("Failed or timed out triggering lightbar notification animation");
+                                }
+                            }));
                         }
                     }
                 }
@@ -1555,12 +2062,8 @@ async fn main() {
     }
 
     if let Some((mut child, _)) = monitor_state.take() {
-        if let Err(err) = child.kill().await {
-            tracing::debug!("Failed to kill dbus-monitor during shutdown: {err}");
-        }
-        if let Err(err) = child.wait().await {
-            tracing::debug!("Failed to reap dbus-monitor during shutdown: {err}");
-        }
+        let _ = child.start_kill();
+        let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
     }
     if let Some(t) = state.refresh_task.take() {
         t.abort();
@@ -1578,6 +2081,14 @@ async fn main() {
             }
         }
     }
+    if let Some(t) = state.lid_cmd_task.take() {
+        t.abort();
+        if let Err(err) = t.await {
+            if !err.is_cancelled() {
+                warn!("Lid command task failed during shutdown: {err}");
+            }
+        }
+    }
     if let Some(t) = lightbar_task.take() {
         t.abort();
         if let Err(err) = t.await {
@@ -1592,9 +2103,13 @@ async fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{acquire_single_instance_lock_in, ExponentialBackoff};
+    use super::{
+        acquire_single_instance_lock_in, parse_env_bool_value, resolve_uccd_dbus_target,
+        use_session_bus_for_lid, ExponentialBackoff,
+    };
     use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
+    use ucc_dbus::DBUS_SERVICE;
 
     #[test]
     fn single_instance_lock_uses_private_0700_dir_and_distinguishes_contention_vs_error() {
@@ -1653,5 +2168,51 @@ mod tests {
 
         backoff.reset();
         assert_eq!(backoff.next_delay(), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn env_bool_and_dbus_target_parsing_handles_explicit_flags_and_whitespace() {
+        assert_eq!(parse_env_bool_value("1"), Some(true));
+        assert_eq!(parse_env_bool_value("true"), Some(true));
+        assert_eq!(parse_env_bool_value("YES"), Some(true));
+        assert_eq!(parse_env_bool_value(" on "), Some(true));
+        assert_eq!(parse_env_bool_value("0"), Some(false));
+        assert_eq!(parse_env_bool_value("false"), Some(false));
+        assert_eq!(parse_env_bool_value("No"), Some(false));
+        assert_eq!(parse_env_bool_value("OFF"), Some(false));
+        assert_eq!(parse_env_bool_value(""), None);
+        assert_eq!(parse_env_bool_value("maybe"), None);
+
+        // Empty/whitespace custom service falls back to default system service.
+        assert_eq!(
+            resolve_uccd_dbus_target(Some("   "), None),
+            (DBUS_SERVICE.to_string(), false)
+        );
+        // Trimmed custom service defaults to session bus unless overridden.
+        assert_eq!(
+            resolve_uccd_dbus_target(Some(" org.test.uccd "), None),
+            ("org.test.uccd".to_string(), true)
+        );
+        // Explicit UCCD_DBUS_SESSION=0 overrides custom_service.is_some().
+        assert_eq!(
+            resolve_uccd_dbus_target(Some("org.test.uccd"), Some("0")),
+            ("org.test.uccd".to_string(), false)
+        );
+        assert_eq!(
+            resolve_uccd_dbus_target(Some("org.test.uccd"), Some("false")),
+            ("org.test.uccd".to_string(), false)
+        );
+        // Explicit UCCD_DBUS_SESSION=true enables session bus on default service.
+        assert_eq!(
+            resolve_uccd_dbus_target(None, Some("true")),
+            (DBUS_SERVICE.to_string(), true)
+        );
+
+        assert!(!use_session_bus_for_lid(None));
+        assert!(!use_session_bus_for_lid(Some("0")));
+        assert!(!use_session_bus_for_lid(Some("false")));
+        assert!(!use_session_bus_for_lid(Some("off")));
+        assert!(use_session_bus_for_lid(Some("1")));
+        assert!(use_session_bus_for_lid(Some("yes")));
     }
 }

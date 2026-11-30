@@ -10,4 +10,6 @@ pub mod refresh_advisor;
 pub use alerts::{DriverAlertAction, DriverAlertState, PowerSourceAlertState, PowerSourceNotice};
 pub use lid_handler::LidDisplayHandler;
 pub use notification_monitor::NotificationMonitorParser;
-pub use refresh_advisor::{RefreshAdvisor, RefreshBackend, RefreshPlan};
+pub use refresh_advisor::{
+    valid_kde_mode_id, valid_output_name, RefreshAdvisor, RefreshBackend, RefreshPlan,
+};
