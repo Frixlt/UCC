@@ -2027,6 +2027,7 @@ pub fn write_offline_import_bundle(
 
         #[cfg(unix)]
         {
+            let limit = crate::persistence::MAX_CONFIG_FILE_BYTES;
             let settings_fd = nix::fcntl::openat(
                 Some(staging_dir_fd.0),
                 "settings",
@@ -2039,15 +2040,32 @@ pub fn write_offline_import_bundle(
             )
             .map_err(|e| map_errno_perm(e, "Permission denied validating staged settings"))?;
             let settings_guard = RawFdGuard(settings_fd);
-            let mut settings_file = open_proc_fd(settings_guard.0, false)?;
-            let mut settings_text = String::new();
-            settings_file.read_to_string(&mut settings_text)?;
+            let settings_file = open_proc_fd(settings_guard.0, false)?;
+            let mut buf = Vec::new();
+            settings_file
+                .take((limit as u64) + 1)
+                .read_to_end(&mut buf)?;
+            if buf.len() > limit {
+                return Err(ConfigError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("Staged settings exceeds maximum allowed size of {limit} bytes"),
+                )));
+            }
+            let settings_text = String::from_utf8(buf).map_err(|e| {
+                ConfigError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+            })?;
             let parsed: crate::UccSettings = serde_json::from_str(&settings_text)?;
             crate::ConfigManager::validate_settings(&parsed)?;
         }
         #[cfg(not(unix))]
         {
-            let _ = crate::ConfigManager::load_from_path(&staging_dir.join("settings"))?;
+            let (buf, _) =
+                crate::persistence::read_bounded_nofollow(&staging_dir.join("settings"))?;
+            let settings_text = String::from_utf8(buf).map_err(|e| {
+                ConfigError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+            })?;
+            let parsed: crate::UccSettings = serde_json::from_str(&settings_text)?;
+            crate::ConfigManager::validate_settings(&parsed)?;
         }
 
         #[cfg(unix)]
