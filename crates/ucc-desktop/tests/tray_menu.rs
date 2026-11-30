@@ -133,3 +133,76 @@ fn quit_action_uses_dedicated_channel_and_is_not_dropped_under_backpressure() {
         "Quit must be delivered via dedicated watch channel even when bounded action queue is full"
     );
 }
+
+#[test]
+fn preview_mode_uses_preview_sni_id_and_disables_mutating_items() {
+    let (tx, mut rx) = mpsc::channel(8);
+    let (quit_tx, quit_rx) = watch::channel(false);
+    let mut tray = UccTray::new_bounded_with_quit(
+        vec!["Office".to_string(), "Gaming".to_string()],
+        0,
+        true,
+        tx,
+        quit_tx,
+    )
+    .with_preview(true)
+    .with_water_cooler_supported(true);
+
+    assert!(tray.is_preview());
+    assert_eq!(ksni::Tray::id(&tray), UccTray::TRAY_PREVIEW_ID);
+    assert_eq!(ksni::Tray::id(&tray), "ucc-rusted-preview");
+
+    let menu = ksni::Tray::menu(&tray);
+    let mut open_enabled = false;
+    let mut quit_enabled = false;
+    let mut radio_disabled = false;
+    let mut fan_disabled = false;
+    let mut wc_disabled = false;
+
+    for item in menu {
+        match item {
+            MenuItem::Standard(std_item) => {
+                if std_item.label == "Open Control Center" {
+                    open_enabled = std_item.enabled;
+                } else if std_item.label == "Quit" {
+                    quit_enabled = std_item.enabled;
+                    (std_item.activate)(&mut tray);
+                } else if std_item.label.starts_with("Fan:") {
+                    fan_disabled = !std_item.enabled;
+                    (std_item.activate)(&mut tray);
+                } else if std_item.label.starts_with("Water Cooler:") {
+                    wc_disabled = !std_item.enabled;
+                    (std_item.activate)(&mut tray);
+                }
+            }
+            MenuItem::RadioGroup(rg) => {
+                radio_disabled = rg.options.iter().all(|opt| !opt.enabled);
+                (rg.select)(&mut tray, 1);
+            }
+            _ => {}
+        }
+    }
+
+    assert!(
+        open_enabled,
+        "Open Control Center must remain enabled in preview mode"
+    );
+    assert!(quit_enabled, "Quit must remain enabled in preview mode");
+    assert!(
+        *quit_rx.borrow(),
+        "Quit must still trigger shutdown in preview mode"
+    );
+    assert!(
+        radio_disabled,
+        "profile radio options must be disabled in preview mode"
+    );
+    assert!(fan_disabled, "fan toggle must be disabled in preview mode");
+    assert!(
+        wc_disabled,
+        "water cooler toggle must be disabled in preview mode"
+    );
+    assert!(
+        rx.try_recv().is_err(),
+        "disabled mutating controls in preview mode must not enqueue TrayAction"
+    );
+}
