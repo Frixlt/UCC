@@ -1,12 +1,23 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::controller::{CoreFreqSnapshot, CpuController, LogicalCpu};
 use super::topology::CpuTopology;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use tracing::{debug, info, warn};
 use ucc_core::UccProfile;
 
 pub const MAX_REAPPLY_ATTEMPTS: u32 = 3;
+
+#[derive(Debug, Default)]
+struct CoreFreqCache(Mutex<HashMap<(u32, bool), CoreFreqSnapshot>>);
+
+impl Clone for CoreFreqCache {
+    fn clone(&self) -> Self {
+        let map = self.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        Self(Mutex::new(map))
+    }
+}
 
 /// Manages CPU profile application, periodic validation, and graceful restoration.
 #[derive(Debug, Clone)]
@@ -20,6 +31,7 @@ pub struct CpuWorker {
     pub reapply_gave_up: bool,
     warned_governors: HashSet<String>,
     warned_epps: HashSet<String>,
+    core_freq_cache: CoreFreqCache,
 }
 
 impl CpuWorker {
@@ -46,6 +58,7 @@ impl CpuWorker {
             reapply_gave_up: false,
             warned_governors: HashSet::new(),
             warned_epps: HashSet::new(),
+            core_freq_cache: CoreFreqCache::default(),
         }
     }
 
@@ -53,8 +66,17 @@ impl CpuWorker {
         &self.cpu_ctrl.root_path
     }
 
+    fn clear_core_freq_cache(&self) {
+        self.core_freq_cache
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
     /// Apply CPU settings from profile.
     pub fn apply_cpu_profile(&mut self, profile: &UccProfile) -> Result<(), String> {
+        self.clear_core_freq_cache();
         let cpu = &profile.cpu;
 
         // 1. Validate and configure online cores
@@ -209,6 +231,7 @@ impl CpuWorker {
 
     /// Reset all CPU settings back to unconstrained system defaults.
     pub fn set_cpu_default_config(&mut self) {
+        self.clear_core_freq_cache();
         let _ = self.cpu_ctrl.write_intel_pstate_no_turbo(false);
         let _ = self.cpu_ctrl.write_intel_hwp_dynamic_boost(false);
 
@@ -240,6 +263,14 @@ impl CpuWorker {
 
     /// Check if current hardware state matches active profile.
     pub fn validate_cpu_freq(&self, profile: &UccProfile) -> bool {
+        let ok = self.validate_cpu_freq_inner(profile);
+        if !ok {
+            self.clear_core_freq_cache();
+        }
+        ok
+    }
+
+    fn validate_cpu_freq_inner(&self, profile: &UccProfile) -> bool {
         let cpu = &profile.cpu;
 
         if self.cpu_ctrl.cores.is_empty()
@@ -355,11 +386,18 @@ impl CpuWorker {
             if cpu.min_freq_khz.is_some() || cpu.max_freq_khz.is_some() {
                 let scaling_min = core.read_scaling_min_freq();
                 let scaling_max = core.read_scaling_max_freq();
-                let snapshot = CoreFreqSnapshot::read(core, no_turbo);
+                let mut cache = self
+                    .core_freq_cache
+                    .0
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let snapshot = cache
+                    .entry((core.core_index, no_turbo))
+                    .or_insert_with(|| CoreFreqSnapshot::read(core, no_turbo));
 
                 if let Some(req_min) = cpu.min_freq_khz {
                     let expected_min = self.cpu_ctrl.compute_effective_min_freq_cached(
-                        &snapshot,
+                        snapshot,
                         Some(req_min as i64),
                         scaling_min,
                         scaling_max,
@@ -395,7 +433,7 @@ impl CpuWorker {
                         }
                     };
                     let expected_max = self.cpu_ctrl.compute_effective_max_freq_cached(
-                        &snapshot,
+                        snapshot,
                         Some(req_max as i64),
                         acpi_fb,
                         scaling_min,
@@ -456,6 +494,7 @@ impl CpuWorker {
     pub fn reapply_profile(&mut self, profile: &UccProfile) -> Result<(), String> {
         self.validation_failure_count = 0;
         self.reapply_gave_up = false;
+        self.clear_core_freq_cache();
         self.apply_cpu_profile(profile)
     }
 

@@ -4,24 +4,54 @@ use std::process::Command;
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Barrier, Mutex},
+    sync::{Arc, Barrier, Mutex, OnceLock},
 };
+use tempfile::TempDir;
 use ucc_hardware::{set_uniwill_tdp, MockHardwareIo, NvidiaPowerGuard, NvmlWrapper, SysfsRoot};
 
 static TEST_MUTEX: Mutex<()> = Mutex::new(());
+static STAND_NVML_SO: OnceLock<(TempDir, PathBuf)> = OnceLock::new();
+static OPEN_ANCESTOR_SO: OnceLock<(TempDir, PathBuf)> = OnceLock::new();
 
 fn compile_stand_nvml(dir: &Path) -> PathBuf {
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let src = manifest_dir.join("../../stand-fixtures/nvml.c");
+    let (_, cached_so) = STAND_NVML_SO.get_or_init(|| {
+        let cache_dir = tempfile::tempdir().unwrap();
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let src = manifest_dir.join("../../stand-fixtures/nvml.c");
+        let so_path = cache_dir.path().join("libnvidia-ml.so.1");
+        let status = Command::new("cc")
+            .args(["-shared", "-fPIC"])
+            .arg(&src)
+            .arg("-o")
+            .arg(&so_path)
+            .status()
+            .expect("cc must be available");
+        assert!(status.success(), "failed to compile stand-fixtures/nvml.c");
+        (cache_dir, so_path)
+    });
     let so_path = dir.join("libnvidia-ml.so.1");
-    let status = Command::new("cc")
-        .args(["-shared", "-fPIC"])
-        .arg(&src)
-        .arg("-o")
-        .arg(&so_path)
-        .status()
-        .expect("cc must be available");
-    assert!(status.success(), "failed to compile stand-fixtures/nvml.c");
+    fs::copy(cached_so, &so_path).expect("failed to copy cached stand-fixtures/nvml.c .so");
+    so_path
+}
+
+fn compile_open_ancestor(dir: &Path) -> PathBuf {
+    let (_, cached_so) = OPEN_ANCESTOR_SO.get_or_init(|| {
+        let cache_dir = tempfile::tempdir().unwrap();
+        let src =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extra-fixtures/open-ancestor.c");
+        let so_path = cache_dir.path().join("open-ancestor.so");
+        let cc_status = Command::new("cc")
+            .args(["-shared", "-fPIC"])
+            .arg(&src)
+            .args(["-ldl", "-o"])
+            .arg(&so_path)
+            .status()
+            .expect("cc must be available");
+        assert!(cc_status.success(), "failed to compile open-ancestor.c");
+        (cache_dir, so_path)
+    });
+    let so_path = dir.join("open-ancestor.so");
+    fs::copy(cached_so, &so_path).expect("failed to copy cached open-ancestor.so");
     so_path
 }
 
@@ -115,17 +145,7 @@ fn ancestor_replacement_cannot_truncate_an_external_file() {
     let _lock = TEST_MUTEX.lock().unwrap();
     if std::env::var_os("UCC_PRELOAD_CHILD").is_none() {
         let preload_dir = tempfile::tempdir().unwrap();
-        let src =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extra-fixtures/open-ancestor.c");
-        let so_path = preload_dir.path().join("open-ancestor.so");
-        let cc_status = Command::new("cc")
-            .args(["-shared", "-fPIC"])
-            .arg(&src)
-            .args(["-ldl", "-o"])
-            .arg(&so_path)
-            .status()
-            .expect("cc must be available");
-        assert!(cc_status.success(), "failed to compile open-ancestor.c");
+        let so_path = compile_open_ancestor(preload_dir.path());
 
         let exe = std::env::current_exe().unwrap();
         let status = Command::new(exe)

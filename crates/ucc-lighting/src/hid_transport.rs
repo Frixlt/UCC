@@ -626,12 +626,9 @@ impl UniwillHidTransport {
     /// Classifies an enumerated ITE keyboard HID device into per-key (126 LEDs) vs 4-zone (`0xFF12`).
     pub fn classify_keyboard_device(&self, dev: &HidDeviceInfo) -> IteKeyboardKind {
         if dev.product_id == ITE_KEYBOARD_PRODUCT_ID_CE00 {
-            let usage_page = self.hid.device_usage_page(&dev.path);
-            let version = self.hid.device_version_number(&dev.path);
-            let output_len = self.hid.device_output_report_byte_length(&dev.path);
-            if version == Some(0x0003)
-                || output_len == Some(65)
-                || usage_page == Some(ITE_USAGE_PAGE_PER_KEY)
+            if self.hid.device_usage_page(&dev.path) == Some(ITE_USAGE_PAGE_PER_KEY)
+                || self.hid.device_version_number(&dev.path) == Some(0x0003)
+                || self.hid.device_output_report_byte_length(&dev.path) == Some(65)
             {
                 return IteKeyboardKind::PerKey126;
             }
@@ -708,18 +705,26 @@ impl UniwillHidTransport {
                     return None;
                 }
                 let usage_page = self.hid.device_usage_page(&d.path);
-                let interface_number = self.hid.device_interface_number(&d.path);
-                let valid = if let Some(up) = usage_page {
-                    usage_page_priority(up) > 0
-                } else if let Some(iface) = interface_number {
-                    iface == 1
-                } else {
-                    !self.hid.requires_explicit_interface_metadata()
+                let up_prio = match usage_page {
+                    Some(up) => {
+                        let prio = usage_page_priority(up);
+                        if prio == 0 {
+                            return None;
+                        }
+                        prio
+                    }
+                    None => 0,
                 };
-                if !valid {
-                    return None;
+                let interface_number = self.hid.device_interface_number(&d.path);
+                if usage_page.is_none() {
+                    let valid = match interface_number {
+                        Some(iface) => iface == 1,
+                        None => !self.hid.requires_explicit_interface_metadata(),
+                    };
+                    if !valid {
+                        return None;
+                    }
                 }
-                let up_prio = usage_page.map(usage_page_priority).unwrap_or(0);
                 let prefer_usage_2 = u8::from(
                     d.product_id == ITE_LIGHTBAR_PRODUCT_ID_4ZONE
                         && self.hid.device_usage(&d.path) == Some(0x0002),

@@ -332,10 +332,31 @@ impl WinHidSysApi for MockWinHidSysApi {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct CachedHidMeta {
+    version_number: u16,
+    usage_page: u16,
+    usage: u16,
+    feature_report_byte_length: usize,
+    output_report_byte_length: usize,
+}
+
+impl From<&WinHidDeviceRecord> for CachedHidMeta {
+    fn from(rec: &WinHidDeviceRecord) -> Self {
+        Self {
+            version_number: rec.version_number,
+            usage_page: rec.usage_page,
+            usage: rec.usage,
+            feature_report_byte_length: rec.feature_report_byte_length,
+            output_report_byte_length: rec.output_report_byte_length,
+        }
+    }
+}
+
 /// Windows USB HID [`HidDeviceTransport`] backed by [`WinHidSysApi`].
 pub struct WindowsHidTransport {
     sys: Arc<dyn WinHidSysApi>,
-    device_cache: Mutex<BTreeMap<String, WinHidDeviceRecord>>,
+    device_cache: Mutex<BTreeMap<String, CachedHidMeta>>,
 }
 
 impl WindowsHidTransport {
@@ -352,7 +373,7 @@ impl WindowsHidTransport {
         cache.clear();
         for rec in &mut records {
             rec.path.make_ascii_lowercase();
-            cache.insert(rec.path.clone(), rec.clone());
+            cache.insert(rec.path.clone(), CachedHidMeta::from(&*rec));
         }
         Ok(records)
     }
@@ -367,7 +388,7 @@ impl WindowsHidTransport {
     fn resolve_field<T: Copy>(
         &self,
         path: &str,
-        extract: impl Fn(&WinHidDeviceRecord) -> T,
+        extract: impl Fn(CachedHidMeta) -> T,
     ) -> Result<T, LightingError> {
         if let Some(val) = {
             let cache = self.device_cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -380,6 +401,7 @@ impl WindowsHidTransport {
                         None
                     }
                 })
+                .copied()
                 .map(&extract)
         } {
             return Ok(val);
@@ -388,7 +410,7 @@ impl WindowsHidTransport {
         records
             .iter()
             .find(|r| r.path.eq_ignore_ascii_case(path))
-            .map(extract)
+            .map(|r| extract(CachedHidMeta::from(r)))
             .ok_or(LightingError::Unavailable)
     }
 }
@@ -398,7 +420,11 @@ impl HidDeviceTransport for WindowsHidTransport {
         let records = self.refresh_cache()?;
         Ok(records
             .into_iter()
-            .map(|r| r.to_hid_device_info())
+            .map(|r| HidDeviceInfo {
+                vendor_id: r.vendor_id,
+                product_id: r.product_id,
+                path: r.path,
+            })
             .collect())
     }
 
@@ -437,19 +463,31 @@ impl HidDeviceTransport for WindowsHidTransport {
     }
 
     fn get_feature_report(&self, path: &str, len: usize) -> Result<Vec<u8>, LightingError> {
+        const STACK_REPORT_CAP: usize = 65;
         let feature_len = self.resolve_field(path, |r| r.feature_report_byte_length)?;
         if feature_len == 0 {
             return Err(LightingError::InvalidConfig(
                 "HID device reports FeatureReportByteLength == 0".to_string(),
             ));
         }
-        let mut raw = vec![0u8; feature_len];
-        raw[0] = 0x00;
-        if let Err(err) = self.sys.get_feature_report(path, &mut raw) {
-            self.invalidate_cache();
-            return Err(err);
+        if feature_len <= STACK_REPORT_CAP {
+            let mut raw = [0u8; STACK_REPORT_CAP];
+            let buf = &mut raw[..feature_len];
+            buf[0] = 0x00;
+            if let Err(err) = self.sys.get_feature_report(path, buf) {
+                self.invalidate_cache();
+                return Err(err);
+            }
+            Ok(unframe_windows_feature_report(buf, len))
+        } else {
+            let mut raw = vec![0u8; feature_len];
+            raw[0] = 0x00;
+            if let Err(err) = self.sys.get_feature_report(path, &mut raw) {
+                self.invalidate_cache();
+                return Err(err);
+            }
+            Ok(unframe_windows_feature_report(&raw, len))
         }
-        Ok(unframe_windows_feature_report(&raw, len))
     }
 
     fn device_usage_page(&self, path: &str) -> Option<u16> {
@@ -641,11 +679,10 @@ mod win_hid_ffi {
     unsafe impl Send for WinHandleGuard {}
 
     impl WinHandleGuard {
-        fn open(path: &str, desired_access: u32) -> Result<Self, LightingError> {
-            let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        fn open_wide(wide_nul: &[u16], desired_access: u32) -> Result<Self, LightingError> {
             let handle = unsafe {
                 CreateFileW(
-                    wide.as_ptr(),
+                    wide_nul.as_ptr(),
                     desired_access,
                     FILE_SHARE_READ | FILE_SHARE_WRITE,
                     ptr::null(),
@@ -658,6 +695,22 @@ mod win_hid_ffi {
                 return Err(LightingError::Io(std::io::Error::last_os_error()));
             }
             Ok(Self { handle })
+        }
+
+        fn open(path: &str, desired_access: u32) -> Result<Self, LightingError> {
+            const STACK_WIDE_CAP: usize = 260;
+            let mut stack_buf = [0u16; STACK_WIDE_CAP];
+            let mut len = 0usize;
+            for unit in path.encode_utf16() {
+                if len + 1 >= STACK_WIDE_CAP {
+                    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+                    return Self::open_wide(&wide, desired_access);
+                }
+                stack_buf[len] = unit;
+                len += 1;
+            }
+            stack_buf[len] = 0;
+            Self::open_wide(&stack_buf[..=len], desired_access)
         }
 
         fn as_raw(&self) -> Handle {
@@ -768,10 +821,13 @@ mod win_hid_ffi {
             )
         }
 
-        fn read_interface_path(
+        fn read_interface_path_wide(
             dev_info: HDevInfo,
             iface_data: &SpDeviceInterfaceData,
-        ) -> Option<String> {
+            detail_buf: &mut Vec<u32>,
+            wide_buf: &mut Vec<u16>,
+        ) -> bool {
+            wide_buf.clear();
             let mut required_size: u32 = 0;
             unsafe {
                 let _ = SetupDiGetDeviceInterfaceDetailW(
@@ -785,31 +841,32 @@ mod win_hid_ffi {
             }
             let min_size = size_of::<u32>() as u32;
             if required_size <= min_size {
-                return None;
+                return false;
             }
 
             let required_bytes = required_size as usize;
-            let mut buf = vec![0u32; required_bytes.div_ceil(4)];
-            buf[0] = SP_DEVICE_INTERFACE_DETAIL_DATA_W_CB_SIZE;
+            let needed_words = required_bytes.div_ceil(4);
+            detail_buf.clear();
+            detail_buf.resize(needed_words, 0);
+            detail_buf[0] = SP_DEVICE_INTERFACE_DETAIL_DATA_W_CB_SIZE;
 
             let ok = unsafe {
                 SetupDiGetDeviceInterfaceDetailW(
                     dev_info,
                     iface_data,
-                    buf.as_mut_ptr().cast::<c_void>(),
+                    detail_buf.as_mut_ptr().cast::<c_void>(),
                     required_size,
                     ptr::null_mut(),
                     ptr::null_mut(),
                 )
             };
             if ok == 0 {
-                return None;
+                return false;
             }
 
             let byte_len = required_bytes.saturating_sub(4);
-            let mut wide = Vec::with_capacity(byte_len / 2);
             let mut remaining = byte_len;
-            'decode: for &word in buf.get(1..).unwrap_or(&[]) {
+            'decode: for &word in detail_buf.get(1..).unwrap_or(&[]) {
                 let bytes = word.to_ne_bytes();
                 for pair in bytes.chunks_exact(2) {
                     if remaining < 2 {
@@ -820,21 +877,19 @@ mod win_hid_ffi {
                     if code_unit == 0 {
                         break 'decode;
                     }
-                    wide.push(code_unit);
+                    wide_buf.push(code_unit);
                 }
             }
-            if wide.is_empty() {
-                None
-            } else {
-                let mut path = String::from_utf16_lossy(&wide);
-                path.make_ascii_lowercase();
-                Some(path)
+            if wide_buf.is_empty() {
+                return false;
             }
+            wide_buf.push(0);
+            true
         }
 
-        fn query_device_record(path: String) -> Option<WinHidDeviceRecord> {
+        fn query_device_record(wide_nul: &[u16]) -> Option<WinHidDeviceRecord> {
             // Opening with desired_access = 0 permits metadata queries even on exclusive devices.
-            let guard = WinHandleGuard::open(&path, 0).ok()?;
+            let guard = WinHandleGuard::open_wide(wide_nul, 0).ok()?;
             let mut attrs = HiddAttributes {
                 size: size_of::<HiddAttributes>() as u32,
                 vendor_id: 0,
@@ -852,6 +907,10 @@ mod win_hid_ffi {
             if caps_status != HIDP_STATUS_SUCCESS {
                 return None;
             }
+
+            let wide_no_nul = wide_nul.strip_suffix(&[0]).unwrap_or(wide_nul);
+            let mut path = String::from_utf16_lossy(wide_no_nul);
+            path.make_ascii_lowercase();
 
             Some(WinHidDeviceRecord {
                 path,
@@ -876,6 +935,8 @@ mod win_hid_ffi {
             let dev_info = DeviceInfoSetGuard::for_hid_class(&hid_guid)?;
 
             let mut records = Vec::new();
+            let mut detail_buf: Vec<u32> = Vec::new();
+            let mut wide_buf: Vec<u16> = Vec::new();
             let mut index: u32 = 0;
             loop {
                 let mut iface_data = SpDeviceInterfaceData {
@@ -898,8 +959,13 @@ mod win_hid_ffi {
                 }
                 index = index.saturating_add(1);
 
-                if let Some(path) = Self::read_interface_path(dev_info.as_raw(), &iface_data) {
-                    if let Some(rec) = Self::query_device_record(path) {
+                if Self::read_interface_path_wide(
+                    dev_info.as_raw(),
+                    &iface_data,
+                    &mut detail_buf,
+                    &mut wide_buf,
+                ) {
+                    if let Some(rec) = Self::query_device_record(&wide_buf) {
                         records.push(rec);
                     }
                 }

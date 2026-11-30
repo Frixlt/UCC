@@ -645,13 +645,15 @@ impl LightbarController {
     pub fn keyboard_changed(&mut self) {
         if self.config.managed
             && !self.animating
+            && self.current_profile().enabled
             && self.current_profile().color_mode == LightbarColorMode::Auto
             && !self.flash_off
         {
-            if self.last_written_color == Some(self.resolve_color()) {
+            let resolved = self.resolve_color();
+            if self.last_written_color == Some(resolved) {
                 return;
             }
-            self.apply_idle();
+            let _ = self.apply_idle_result_with_color(Some(resolved));
         }
     }
 
@@ -822,6 +824,13 @@ impl LightbarController {
     }
 
     fn apply_idle_result(&mut self) -> Result<(), LightingError> {
+        self.apply_idle_result_with_color(None)
+    }
+
+    fn apply_idle_result_with_color(
+        &mut self,
+        pre_resolved: Option<RgbColor>,
+    ) -> Result<(), LightingError> {
         let prof = self.current_profile().clone();
         self.flash_off = matches!(
             prof.mode,
@@ -840,7 +849,7 @@ impl LightbarController {
         }
 
         let idle_color = if prof.enabled && !self.flash_off {
-            self.resolve_color()
+            pre_resolved.unwrap_or_else(|| self.resolve_color())
         } else {
             RgbColor::BLACK
         };

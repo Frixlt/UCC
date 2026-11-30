@@ -7,10 +7,11 @@ use crate::telemetry::cpu::{
     RaplEnergyCounter,
 };
 use crate::telemetry::gpu::{
-    find_intel_gpu_rapl_path_for_card, nvidia_device_telemetry_due_with_status, read_amd_gpu_hwmon,
-    read_amd_igpu_sysfs, read_intel_igpu_cached, read_intel_igpu_energy_cached,
-    read_intel_igpu_energy_uj, read_pci_slot_name, resolve_and_read_intel_igpu, DGpuSnapshot,
-    GpuVendor, IGpuSnapshot, IntelIGpuResolvedPaths,
+    find_intel_gpu_rapl_path_for_card, nvidia_device_telemetry_due_with_paths,
+    read_amd_igpu_cached, read_intel_igpu_cached, read_intel_igpu_energy_cached,
+    read_intel_igpu_energy_uj, read_pci_slot_name, resolve_and_read_amd_igpu,
+    resolve_and_read_intel_igpu, AmdHwmonPaths, AmdIGpuResolvedPaths, DGpuSnapshot, GpuVendor,
+    IGpuSnapshot, IntelIGpuResolvedPaths,
 };
 use crate::telemetry::history::{MetricId, MetricsHistoryStore};
 use crate::traits::Sysfs;
@@ -144,9 +145,61 @@ struct CachedIGpuDiscovery {
 }
 
 #[derive(Debug, Clone)]
+struct CachedNvidiaDevice {
+    base: PathBuf,
+    bdf: String,
+    runtime_status_path: PathBuf,
+    power_control_path: PathBuf,
+}
+
+impl CachedNvidiaDevice {
+    fn new(base: PathBuf, bdf: String) -> Self {
+        let runtime_status_path = base.join("power/runtime_status");
+        let power_control_path = base.join("power/control");
+        Self {
+            base,
+            bdf,
+            runtime_status_path,
+            power_control_path,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CachedAmdDgpu {
+    pci_dir: PathBuf,
+    runtime_status_path: PathBuf,
+    power_control_path: PathBuf,
+    hwmon: Option<AmdHwmonPaths>,
+    bdf: Option<String>,
+}
+
+impl CachedAmdDgpu {
+    fn new(sysfs: &dyn Sysfs, pci_dir: PathBuf, hwmon_dir: Option<PathBuf>) -> Self {
+        let runtime_status_path = pci_dir.join("power/runtime_status");
+        let power_control_path = pci_dir.join("power/control");
+        let bdf = read_pci_slot_name(sysfs, &pci_dir.join("uevent")).or_else(|| {
+            pci_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|&name| name != "device")
+                .map(str::to_string)
+        });
+        let hwmon = hwmon_dir.map(AmdHwmonPaths::new);
+        Self {
+            pci_dir,
+            runtime_status_path,
+            power_control_path,
+            hwmon,
+            bdf,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 struct CachedDgpuDiscovery {
-    nvidia_devices: Vec<(PathBuf, String)>,
-    amd_dgpu: Option<(PathBuf, Option<PathBuf>)>,
+    nvidia_devices: Vec<CachedNvidiaDevice>,
+    amd_dgpu: Option<CachedAmdDgpu>,
     refreshed_at_cycle: u32,
 }
 
@@ -158,6 +211,8 @@ pub struct TelemetryCollector {
     intel_igpu_rapl: Option<RaplEnergyCounter>,
     intel_igpu_rapl_cache: HashMap<PathBuf, (Option<String>, Option<PathBuf>)>,
     intel_card_cache: Option<(IntelIGpuResolvedPaths, u32)>,
+    amd_igpu_cache: Option<(AmdIGpuResolvedPaths, u32)>,
+    configured_amd_dgpu: Option<(CachedAmdDgpu, u32)>,
     intel_prev_hwmon_energy: Option<(PathBuf, u64, Instant, Option<Duration>)>,
     igpu_discovery_cache: Option<CachedIGpuDiscovery>,
     dgpu_discovery_cache: Option<CachedDgpuDiscovery>,
@@ -182,6 +237,8 @@ impl TelemetryCollector {
             intel_igpu_rapl: None,
             intel_igpu_rapl_cache: HashMap::new(),
             intel_card_cache: None,
+            amd_igpu_cache: None,
+            configured_amd_dgpu: None,
             intel_prev_hwmon_energy: None,
             igpu_discovery_cache: None,
             dgpu_discovery_cache: None,
@@ -469,27 +526,30 @@ impl TelemetryCollector {
                 .as_ref()
                 .map(|(c, _)| c.vendor_ok)
                 .unwrap_or(true);
-            let cpulist_key = self
-                .sysfs
-                .read(&card_path.join("device/local_cpulist"))
-                .ok()
-                .map(|s| s.trim().to_string());
             if vendor_ok {
-                let resolved = match self.intel_igpu_rapl_cache.get(card_path) {
-                    Some((cached_cpulist, cached_domain)) if *cached_cpulist == cpulist_key => {
-                        cached_domain.clone()
-                    }
-                    _ => {
-                        let domain = find_intel_gpu_rapl_path_for_card(
-                            self.sysfs.as_ref(),
-                            &self.config.sys_root,
-                            card_path,
-                        );
-                        self.intel_igpu_rapl_cache
-                            .insert(card_path.to_path_buf(), (cpulist_key, domain.clone()));
-                        domain
-                    }
-                };
+                let cpulist_key = self
+                    .sysfs
+                    .read(&card_path.join("device/local_cpulist"))
+                    .ok()
+                    .map(|s| s.trim().to_string());
+                let cache_matches = self
+                    .intel_igpu_rapl_cache
+                    .get(card_path)
+                    .is_some_and(|(cached_cpulist, _)| *cached_cpulist == cpulist_key);
+                if !cache_matches {
+                    let domain = find_intel_gpu_rapl_path_for_card(
+                        self.sysfs.as_ref(),
+                        &self.config.sys_root,
+                        card_path,
+                    );
+                    self.intel_igpu_rapl_cache
+                        .insert(card_path.to_path_buf(), (cpulist_key, domain));
+                }
+                let resolved: Option<&PathBuf> = self
+                    .intel_igpu_rapl_cache
+                    .get(card_path)
+                    .and_then(|(_, cached_domain)| cached_domain.as_ref());
+                let mut clear_rapl = false;
                 match resolved {
                     Some(domain) => {
                         let needs_rebind = self
@@ -499,24 +559,21 @@ impl TelemetryCollector {
                         if needs_rebind {
                             self.intel_igpu_rapl = Some(RaplEnergyCounter::new(domain));
                         }
-                        let mut clear_rapl = false;
                         if let Some(ref mut rapl) = self.intel_igpu_rapl {
                             snap.power_w = rapl.sample_power_watts(self.sysfs.as_ref(), now);
-                            if snap.power_w.is_none()
-                                && !self.sysfs.exists(&rapl.domain_path().join("energy_uj"))
-                            {
+                            if snap.power_w.is_none() && !self.sysfs.exists(rapl.energy_uj_path()) {
                                 clear_rapl = true;
                             }
-                        }
-                        if clear_rapl {
-                            self.intel_igpu_rapl = None;
-                            self.intel_igpu_rapl_cache.remove(card_path);
-                            self.intel_card_cache = None;
                         }
                     }
                     None => {
                         self.intel_igpu_rapl = None;
                     }
+                }
+                if clear_rapl {
+                    self.intel_igpu_rapl = None;
+                    self.intel_igpu_rapl_cache.remove(card_path);
+                    self.intel_card_cache = None;
                 }
             }
         }
@@ -574,11 +631,21 @@ impl TelemetryCollector {
         snap
     }
 
+    fn poll_amd_igpu(&mut self, hwmon_dir: &Path, now: Instant) -> IGpuSnapshot {
+        if let Some((ref cached, refreshed_at_cycle)) = self.amd_igpu_cache {
+            if cached.hwmon.hwmon_dir.as_path() == hwmon_dir
+                && self.cycle_counter.wrapping_sub(refreshed_at_cycle) < DISCOVERY_REFRESH_CYCLES
+            {
+                return read_amd_igpu_cached(self.sysfs.as_ref(), cached, now);
+            }
+        }
+        let (snap, resolved) = resolve_and_read_amd_igpu(self.sysfs.as_ref(), hwmon_dir, now);
+        self.amd_igpu_cache = Some((resolved, self.cycle_counter));
+        snap
+    }
+
     /// Discovers both NVIDIA and AMD discrete GPUs under `/sys/bus/pci/devices` in a single pass.
-    #[allow(clippy::type_complexity)]
-    fn discover_dgpu_pci_devices(
-        &self,
-    ) -> (Vec<(PathBuf, String)>, Option<(PathBuf, Option<PathBuf>)>) {
+    fn discover_dgpu_pci_devices(&self) -> (Vec<CachedNvidiaDevice>, Option<CachedAmdDgpu>) {
         let pci_root = self.pci_root();
         let Ok(mut entries) = self.sysfs.read_dir(&pci_root) else {
             return (Vec::new(), None);
@@ -586,7 +653,7 @@ impl TelemetryCollector {
         entries.sort();
 
         let mut nvidia_devices = Vec::new();
-        let mut amd_dgpu: Option<(PathBuf, Option<PathBuf>)> = None;
+        let mut amd_dgpu: Option<CachedAmdDgpu> = None;
 
         for base in entries {
             let vendor_raw = self.sysfs.read(&base.join("vendor")).ok();
@@ -604,7 +671,7 @@ impl TelemetryCollector {
                         .and_then(|n| n.to_str())
                         .unwrap_or_default()
                         .to_string();
-                    nvidia_devices.push((base, bdf_str));
+                    nvidia_devices.push(CachedNvidiaDevice::new(base, bdf_str));
                     continue;
                 }
                 if Self::parse_pci_hex_u16(v_str) != Some(0x1002) {
@@ -657,7 +724,7 @@ impl TelemetryCollector {
                 hwmons.sort();
                 hwmon_path = hwmons.into_iter().next();
             }
-            amd_dgpu = Some((base, hwmon_path));
+            amd_dgpu = Some(CachedAmdDgpu::new(self.sysfs.as_ref(), base, hwmon_path));
         }
 
         (nvidia_devices, amd_dgpu)
@@ -682,28 +749,36 @@ impl TelemetryCollector {
     /// Returns `(nvidia_present, snapshot, is_new_hw_measurement)`.
     fn poll_nvidia_dgpu(&mut self, now: Instant) -> (bool, Option<DGpuSnapshot>, bool) {
         let mut retried = false;
-        let (nvidia_devices, active_devs, active_bdfs) = loop {
-            let devices = self
+        let (first_active, active_bdfs) = loop {
+            let devices: &[CachedNvidiaDevice] = self
                 .dgpu_discovery_cache
                 .as_ref()
-                .map(|c| c.nvidia_devices.clone())
-                .unwrap_or_default();
+                .map(|c| c.nvidia_devices.as_slice())
+                .unwrap_or(&[]);
 
-            let mut active_devs: Vec<(PathBuf, String, String)> = Vec::new();
-            let mut active_bdfs = HashSet::new();
+            let mut active_bdfs = if !self.nvidia_cache.is_empty() && devices.len() > 1 {
+                Some(HashSet::with_capacity(devices.len()))
+            } else {
+                None
+            };
+            let mut first_active: Option<(usize, String)> = None;
             let mut disappeared = false;
 
-            for (base, bdf_str) in &devices {
-                match self.sysfs.read(&base.join("power/runtime_status")) {
+            for (idx, dev) in devices.iter().enumerate() {
+                match self.sysfs.read(&dev.runtime_status_path) {
                     Ok(status) => {
-                        if matches!(status.trim(), "active" | "unsupported") && !bdf_str.is_empty()
+                        if matches!(status.trim(), "active" | "unsupported") && !dev.bdf.is_empty()
                         {
-                            active_bdfs.insert(bdf_str.clone());
-                            active_devs.push((base.clone(), bdf_str.clone(), status));
+                            if let Some(ref mut set) = active_bdfs {
+                                set.insert(dev.bdf.clone());
+                            }
+                            if first_active.is_none() {
+                                first_active = Some((idx, status));
+                            }
                         }
                     }
                     Err(_) => {
-                        if !self.sysfs.exists(base) {
+                        if !self.sysfs.exists(&dev.base) {
                             disappeared = true;
                             break;
                         }
@@ -717,19 +792,23 @@ impl TelemetryCollector {
                 continue;
             }
 
-            break (devices, active_devs, active_bdfs);
+            break (first_active, active_bdfs);
         };
 
-        self.nvidia_cache.retain(|bdf, _| active_bdfs.contains(bdf));
+        let devices: &[CachedNvidiaDevice] = self
+            .dgpu_discovery_cache
+            .as_ref()
+            .map(|c| c.nvidia_devices.as_slice())
+            .unwrap_or(&[]);
 
-        if nvidia_devices.is_empty() {
+        if devices.is_empty() {
             self.nvidia_cache.clear();
             return (false, None, false);
         }
 
-        let Some((dev_path, bdf_str, rt_status)) = active_devs.into_iter().next() else {
+        let Some((active_idx, rt_status)) = first_active else {
             self.nvidia_cache.clear();
-            let first_bdf = (!nvidia_devices[0].1.is_empty()).then(|| nvidia_devices[0].1.clone());
+            let first_bdf = (!devices[0].bdf.is_empty()).then(|| devices[0].bdf.clone());
             return (
                 true,
                 Some(DGpuSnapshot::sleeping_nvidia(first_bdf, now)),
@@ -737,13 +816,22 @@ impl TelemetryCollector {
             );
         };
 
+        let active_dev = &devices[active_idx];
+
+        if let Some(ref bdfs) = active_bdfs {
+            self.nvidia_cache.retain(|bdf, _| bdfs.contains(bdf));
+        } else if !self.nvidia_cache.is_empty() {
+            let active_bdf = active_dev.bdf.as_str();
+            self.nvidia_cache.retain(|bdf, _| bdf == active_bdf);
+        }
+
         if !self.dgpu_d0_metrics {
-            self.nvidia_cache.remove(&bdf_str);
+            self.nvidia_cache.remove(&active_dev.bdf);
             return (
                 true,
                 Some(DGpuSnapshot::empty(
                     GpuVendor::Nvidia,
-                    Some(bdf_str),
+                    Some(active_dev.bdf.clone()),
                     false,
                     false,
                     now,
@@ -757,7 +845,7 @@ impl TelemetryCollector {
                 true,
                 Some(DGpuSnapshot::empty(
                     GpuVendor::Nvidia,
-                    Some(bdf_str),
+                    Some(active_dev.bdf.clone()),
                     false,
                     true,
                     now,
@@ -766,13 +854,13 @@ impl TelemetryCollector {
             );
         };
 
-        if !nvidia_device_telemetry_due_with_status(
+        if !nvidia_device_telemetry_due_with_paths(
             self.sysfs.as_ref(),
             self.cycle_counter,
-            &dev_path,
+            &active_dev.power_control_path,
             &rt_status,
         ) {
-            if let Some(cached) = self.nvidia_cache.get(&bdf_str) {
+            if let Some(cached) = self.nvidia_cache.get(&active_dev.bdf) {
                 if now.saturating_duration_since(cached.collected_at)
                     <= self.config.dgpu_cache_max_age
                 {
@@ -781,29 +869,32 @@ impl TelemetryCollector {
                     return (true, Some(out), false);
                 }
             }
-            self.nvidia_cache.remove(&bdf_str);
+            self.nvidia_cache.remove(&active_dev.bdf);
             return (true, None, false);
         }
 
-        let snap = match nvml.get_telemetry_snapshot_by_bdf(&bdf_str) {
+        let snap = match nvml.get_telemetry_snapshot_by_bdf(&active_dev.bdf) {
             Ok(snap) => snap,
             Err(NvmlError::GpuSuspended) => {
-                self.nvidia_cache.remove(&bdf_str);
+                self.nvidia_cache.remove(&active_dev.bdf);
                 return (
                     true,
-                    Some(DGpuSnapshot::sleeping_nvidia(Some(bdf_str), now)),
+                    Some(DGpuSnapshot::sleeping_nvidia(
+                        Some(active_dev.bdf.clone()),
+                        now,
+                    )),
                     false,
                 );
             }
             Err(_) => {
-                self.nvidia_cache.remove(&bdf_str);
+                self.nvidia_cache.remove(&active_dev.bdf);
                 return (true, None, false);
             }
         };
 
         let sample = DGpuSnapshot {
             vendor: GpuVendor::Nvidia,
-            bdf: Some(bdf_str.clone()),
+            bdf: Some(active_dev.bdf.clone()),
             is_sleeping: false,
             from_cache: false,
             d0_metrics_usage: true,
@@ -828,7 +919,8 @@ impl TelemetryCollector {
             core_voltage_mv: snap.core_voltage_mv,
             collected_at: now,
         };
-        self.nvidia_cache.insert(bdf_str, sample.clone());
+        self.nvidia_cache
+            .insert(active_dev.bdf.clone(), sample.clone());
         (true, Some(sample), true)
     }
 
@@ -840,44 +932,54 @@ impl TelemetryCollector {
             return (nv, is_new);
         }
 
-        let (amd_pci_dir, amd_hwmon_opt) = if let Some(ref amd_hwmon) = self.config.amd_dgpu_hwmon {
-            (amd_hwmon.join("device"), Some(amd_hwmon.clone()))
-        } else {
-            let mut cached_amd = self
-                .dgpu_discovery_cache
-                .as_ref()
-                .and_then(|c| c.amd_dgpu.clone());
-            if let Some((ref pci, ref hwmon)) = cached_amd {
-                let vanished = !self.sysfs.exists(pci)
-                    || hwmon.as_ref().is_some_and(|h| !self.sysfs.exists(h));
-                if vanished {
-                    self.ensure_dgpu_discovery_cache(true);
-                    cached_amd = self
-                        .dgpu_discovery_cache
-                        .as_ref()
-                        .and_then(|c| c.amd_dgpu.clone());
-                }
+        let amd: &CachedAmdDgpu = if let Some(ref amd_hwmon) = self.config.amd_dgpu_hwmon {
+            let needs_init = self.configured_amd_dgpu.as_ref().is_none_or(|(_, cycle)| {
+                self.cycle_counter.wrapping_sub(*cycle) >= DISCOVERY_REFRESH_CYCLES
+            });
+            if needs_init {
+                let resolved = CachedAmdDgpu::new(
+                    self.sysfs.as_ref(),
+                    amd_hwmon.join("device"),
+                    Some(amd_hwmon.clone()),
+                );
+                self.configured_amd_dgpu = Some((resolved, self.cycle_counter));
             }
-            let Some((pci, hwmon)) = cached_amd else {
+            let Some((ref amd, _)) = self.configured_amd_dgpu else {
                 return (None, false);
             };
-            (pci, hwmon)
+            amd
+        } else {
+            let vanished = self
+                .dgpu_discovery_cache
+                .as_ref()
+                .and_then(|c| c.amd_dgpu.as_ref())
+                .is_some_and(|amd| {
+                    !self.sysfs.exists(&amd.pci_dir)
+                        || amd
+                            .hwmon
+                            .as_ref()
+                            .is_some_and(|h| !self.sysfs.exists(&h.hwmon_dir))
+                });
+            if vanished {
+                self.ensure_dgpu_discovery_cache(true);
+            }
+            let Some(amd) = self
+                .dgpu_discovery_cache
+                .as_ref()
+                .and_then(|c| c.amd_dgpu.as_ref())
+            else {
+                return (None, false);
+            };
+            amd
         };
 
         let rt_status = self
             .sysfs
-            .read(&amd_pci_dir.join("power/runtime_status"))
+            .read(&amd.runtime_status_path)
             .unwrap_or_default();
         // Fail-closed: only treat AMD dGPU as awake when runtime_status explicitly confirms active/unsupported.
         let is_sleeping = !matches!(rt_status.trim(), "active" | "unsupported");
-        let bdf =
-            read_pci_slot_name(self.sysfs.as_ref(), &amd_pci_dir.join("uevent")).or_else(|| {
-                amd_pci_dir
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .filter(|&name| name != "device")
-                    .map(str::to_string)
-            });
+        let bdf = amd.bdf.clone();
 
         if is_sleeping {
             self.amd_cache = None;
@@ -899,7 +1001,7 @@ impl TelemetryCollector {
         // do not continuously reset amdgpu's autosuspend timer and block D3cold entry.
         let auto_pm = self
             .sysfs
-            .read(&amd_pci_dir.join("power/control"))
+            .read(&amd.power_control_path)
             .is_ok_and(|c| c.trim() == "auto");
         let amd_due =
             rt_status.trim() == "unsupported" || !auto_pm || self.cycle_counter.is_multiple_of(20);
@@ -917,9 +1019,10 @@ impl TelemetryCollector {
             return (None, false);
         }
 
-        let (temp_c, power_w, core_freq_mhz) = amd_hwmon_opt
-            .as_deref()
-            .map(|hw| read_amd_gpu_hwmon(self.sysfs.as_ref(), hw))
+        let (temp_c, power_w, core_freq_mhz) = amd
+            .hwmon
+            .as_ref()
+            .map(|hw| hw.read(self.sysfs.as_ref()))
             .unwrap_or((None, None, None));
         let mut sample = DGpuSnapshot::empty(GpuVendor::Amd, bdf, false, true, now);
         sample.temp_c = temp_c;
@@ -950,14 +1053,12 @@ impl TelemetryCollector {
 
         let igpu = if let Some(card_path) = self.config.intel_card_path.clone() {
             Some(self.poll_intel_igpu(&card_path, now))
-        } else if let Some(ref hwmon) = self.config.amd_igpu_hwmon {
-            Some(read_amd_igpu_sysfs(self.sysfs.as_ref(), hwmon, now))
+        } else if let Some(hwmon) = self.config.amd_igpu_hwmon.clone() {
+            Some(self.poll_amd_igpu(&hwmon, now))
         } else {
             match self.get_or_discover_igpu() {
                 DiscoveredIGpu::Intel(card_path) => Some(self.poll_intel_igpu(&card_path, now)),
-                DiscoveredIGpu::Amd(hwmon) => {
-                    Some(read_amd_igpu_sysfs(self.sysfs.as_ref(), &hwmon, now))
-                }
+                DiscoveredIGpu::Amd(hwmon) => Some(self.poll_amd_igpu(&hwmon, now)),
                 DiscoveredIGpu::None => None,
             }
         };

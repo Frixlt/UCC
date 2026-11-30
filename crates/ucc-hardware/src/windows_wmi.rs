@@ -518,6 +518,15 @@ impl WindowsWmiEcBackend {
         Ok(self.project_id_locked(guard)? == CHASSIS_PROJECT_0X1A_BYTE)
     }
 
+    fn is_chassis_0x1a(&self) -> Result<bool, PlatformError> {
+        let cached = self.project_id_cache.load(Ordering::Acquire);
+        if cached != PROJECT_ID_UNSET {
+            return Ok((cached as u8) == CHASSIS_PROJECT_0X1A_BYTE);
+        }
+        let guard = self.lock_ec();
+        self.is_chassis_0x1a_locked(&guard)
+    }
+
     fn is_ramfan_supported_locked(
         &self,
         _guard: &MutexGuard<'_, ()>,
@@ -1113,8 +1122,7 @@ impl PlatformBackend for WindowsWmiEcBackend {
 
     fn read_fan_speed_percent(&self, fan_idx: usize) -> Result<u8, PlatformError> {
         let legacy_reg = Self::fan_duty_reg(fan_idx)?;
-        let guard = self.lock_ec();
-        let reg = if self.is_chassis_0x1a_locked(&guard)? {
+        let reg = if self.is_chassis_0x1a()? {
             Self::fan_duty_read_reg_0x1a(fan_idx)?
         } else {
             legacy_reg
@@ -1342,8 +1350,8 @@ impl PlatformBackend for WindowsWmiEcBackend {
     }
 
     fn read_perf_profile(&self) -> Result<i32, PlatformError> {
-        let guard = self.lock_ec();
-        if self.is_chassis_0x1a_locked(&guard)? {
+        if self.is_chassis_0x1a()? {
+            let _guard = self.lock_ec();
             let cume = (self.transport.read_ec_byte(ec_reg::CUSTOM_MODE_ENABLE)?
                 & ec_reg::CUSTOM_MODE_CUME_BIT)
                 != 0;
@@ -1483,8 +1491,7 @@ impl PlatformBackend for WindowsWmiEcBackend {
                 "Mode value out of byte range",
             ));
         }
-        let guard = self.lock_ec();
-        if self.is_chassis_0x1a_locked(&guard)? {
+        if self.is_chassis_0x1a()? {
             return Err(PlatformError::Unsupported(
                 "Raw EC 0x0752 mode writes are unsupported on chassis 0x1A; use set_perf_profile",
             ));
@@ -1904,11 +1911,21 @@ mod win32_wmi {
 
         /// Encodes a `u64` into a WMI `CIM_UINT64`-compatible `VT_BSTR` variant.
         fn from_wmi_u64(val: u64) -> Result<Self, PlatformError> {
-            let text = val.to_string();
-            let wide = to_wide_null(&text);
-            // SAFETY: `wide` is a valid NUL-terminated UTF-16 buffer; ownership of the
-            // resulting `BSTR` is transferred to `Variant` and released by `VariantClear`.
-            let bstr = unsafe { SysAllocString(wide.as_ptr()) };
+            // `u64::MAX` is 20 decimal digits plus NUL terminator.
+            let mut wide = [0u16; 21];
+            let mut idx = wide.len() - 1;
+            let mut n = val;
+            loop {
+                idx -= 1;
+                wide[idx] = u16::from(b'0' + (n % 10) as u8);
+                n /= 10;
+                if n == 0 {
+                    break;
+                }
+            }
+            // SAFETY: `&wide[idx..]` is a valid NUL-terminated UTF-16 buffer (`wide[20] == 0`);
+            // ownership of the resulting `BSTR` is transferred to `Variant` and released by `VariantClear`.
+            let bstr = unsafe { SysAllocString(wide[idx..].as_ptr()) };
             if bstr.is_null() {
                 return Err(PlatformError::Unavailable);
             }
@@ -1926,7 +1943,7 @@ mod win32_wmi {
             &mut self.0
         }
 
-        fn to_string_opt(&self) -> Option<String> {
+        fn bstr_u16_slice(&self) -> Option<&[u16]> {
             if self.0.vt != VT_BSTR {
                 return None;
             }
@@ -1943,18 +1960,33 @@ mod win32_wmi {
             }
             let len_u16 = (len_bytes / 2) as usize;
             // SAFETY: `ptr` is valid for `len_u16` UTF-16 code units per the BSTR ABI.
-            let slice = unsafe { std::slice::from_raw_parts(ptr, len_u16) };
-            Some(String::from_utf16_lossy(slice))
+            Some(unsafe { std::slice::from_raw_parts(ptr, len_u16) })
+        }
+
+        fn to_string_opt(&self) -> Option<String> {
+            self.bstr_u16_slice().map(String::from_utf16_lossy)
         }
 
         fn to_u64(&self) -> Result<u64, PlatformError> {
             match self.0.vt {
                 VT_UI8 | VT_I8 => Ok(self.0.data[0]),
                 VT_UI4 | VT_I4 => Ok(u64::from(self.0.data[0] as u32)),
-                VT_BSTR => self
-                    .to_string_opt()
-                    .and_then(|s| s.trim().parse::<u64>().ok())
-                    .ok_or(PlatformError::Unavailable),
+                VT_BSTR => (|| {
+                    let units = self.bstr_u16_slice()?;
+                    let is_ws = |&u: &u16| u <= 0x7F && (u as u8).is_ascii_whitespace();
+                    let start = units.iter().position(|u| !is_ws(u))?;
+                    let end = units.iter().rposition(|u| !is_ws(u))? + 1;
+                    let mut acc: u64 = 0;
+                    for &u in &units[start..end] {
+                        if !(u16::from(b'0')..=u16::from(b'9')).contains(&u) {
+                            return None;
+                        }
+                        let digit = u64::from(u - u16::from(b'0'));
+                        acc = acc.checked_mul(10)?.checked_add(digit)?;
+                    }
+                    Some(acc)
+                })()
+                .ok_or(PlatformError::Unavailable),
                 _ => Err(PlatformError::Unavailable),
             }
         }
@@ -2267,16 +2299,19 @@ mod win32_wmi {
     }
 
     enum WmiWorkerRequest {
-        CheckAvailable {
-            reply: mpsc::Sender<bool>,
-        },
-        ExecGetSetUlong {
-            arg: u64,
-            reply: mpsc::Sender<Result<u64, PlatformError>>,
-        },
+        CheckAvailable,
+        ExecGetSetUlong(u64),
     }
 
-    fn run_wmi_worker(rx: mpsc::Receiver<WmiWorkerRequest>) {
+    enum WmiWorkerReply {
+        Available(bool),
+        Ulong(Result<u64, PlatformError>),
+    }
+
+    fn run_wmi_worker(
+        rx: mpsc::Receiver<WmiWorkerRequest>,
+        reply_tx: mpsc::Sender<WmiWorkerReply>,
+    ) {
         let _com = match ComInitGuard::init() {
             Ok(guard) => guard,
             Err(_) => return,
@@ -2284,8 +2319,8 @@ mod win32_wmi {
         let mut session: Option<CachedWmiSession> = None;
 
         while let Ok(req) = rx.recv() {
-            match req {
-                WmiWorkerRequest::CheckAvailable { reply } => {
+            let reply = match req {
+                WmiWorkerRequest::CheckAvailable => {
                     let available = if session.is_some() {
                         true
                     } else {
@@ -2297,9 +2332,9 @@ mod win32_wmi {
                             Err(_) => false,
                         }
                     };
-                    let _ = reply.send(available);
+                    WmiWorkerReply::Available(available)
                 }
-                WmiWorkerRequest::ExecGetSetUlong { arg, reply } => {
+                WmiWorkerRequest::ExecGetSetUlong(arg) => {
                     let result = if let Some(active) = session.as_mut() {
                         match active.exec_get_set_ulong(arg) {
                             Ok(val) => Ok(val),
@@ -2324,8 +2359,11 @@ mod win32_wmi {
                             res
                         })
                     };
-                    let _ = reply.send(result);
+                    WmiWorkerReply::Ulong(result)
                 }
+            };
+            if reply_tx.send(reply).is_err() {
+                break;
             }
         }
 
@@ -2336,18 +2374,21 @@ mod win32_wmi {
     #[derive(Debug)]
     struct WmiWorkerHandle {
         tx: Option<mpsc::Sender<WmiWorkerRequest>>,
+        reply_rx: mpsc::Receiver<WmiWorkerReply>,
         join_handle: Option<thread::JoinHandle<()>>,
     }
 
     impl WmiWorkerHandle {
         fn spawn() -> Result<Self, PlatformError> {
             let (tx, rx) = mpsc::channel();
+            let (reply_tx, reply_rx) = mpsc::channel();
             let join_handle = thread::Builder::new()
                 .name("ucc-wmi-ec".to_string())
-                .spawn(move || run_wmi_worker(rx))
+                .spawn(move || run_wmi_worker(rx, reply_tx))
                 .map_err(|_| PlatformError::Unavailable)?;
             Ok(Self {
                 tx: Some(tx),
+                reply_rx,
                 join_handle: Some(join_handle),
             })
         }
@@ -2384,26 +2425,27 @@ mod win32_wmi {
             }
         }
 
-        fn send_request<T>(
-            &self,
-            make_req: impl FnOnce(mpsc::Sender<T>) -> WmiWorkerRequest,
-        ) -> Result<T, PlatformError> {
+        fn send_request(&self, req: WmiWorkerRequest) -> Result<WmiWorkerReply, PlatformError> {
             let mut guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
             if guard.is_none() {
                 *guard = Some(WmiWorkerHandle::spawn()?);
             }
-            let (reply_tx, reply_rx) = mpsc::channel();
             let send_res = guard
                 .as_ref()
                 .ok_or(PlatformError::Unavailable)?
                 .sender()?
-                .send(make_req(reply_tx));
+                .send(req);
             if send_res.is_err() {
                 // Worker exited (e.g., COM initialization failed); drop dead handle.
                 *guard = None;
                 return Err(PlatformError::Unavailable);
             }
-            match reply_rx.recv() {
+            let recv_res = guard
+                .as_ref()
+                .ok_or(PlatformError::Unavailable)?
+                .reply_rx
+                .recv();
+            match recv_res {
                 Ok(val) => Ok(val),
                 Err(_) => {
                     *guard = None;
@@ -2415,8 +2457,10 @@ mod win32_wmi {
 
     impl WmiEcTransport for Win32WmiEcTransport {
         fn is_available(&self) -> bool {
-            self.send_request(|reply| WmiWorkerRequest::CheckAvailable { reply })
-                .unwrap_or(false)
+            matches!(
+                self.send_request(WmiWorkerRequest::CheckAvailable),
+                Ok(WmiWorkerReply::Available(true))
+            )
         }
 
         fn read_ec_byte(&self, addr: u16) -> Result<u8, PlatformError> {
@@ -2435,7 +2479,10 @@ mod win32_wmi {
                     "Only AcpiTest_MULong::GetSetULong (method_id 0x04) is supported driverless",
                 ));
             }
-            self.send_request(|reply| WmiWorkerRequest::ExecGetSetUlong { arg, reply })?
+            match self.send_request(WmiWorkerRequest::ExecGetSetUlong(arg))? {
+                WmiWorkerReply::Ulong(res) => res,
+                WmiWorkerReply::Available(_) => Err(PlatformError::Unavailable),
+            }
         }
     }
 }

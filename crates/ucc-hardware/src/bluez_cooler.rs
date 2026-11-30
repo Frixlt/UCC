@@ -47,14 +47,23 @@ pub enum LctDeviceModel {
     Lct22002,
 }
 
+fn contains_ascii_ignore_case(haystack: &str, needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
 /// Maps a Bluetooth device advertised name to a supported [`LctDeviceModel`].
 pub fn detect_lct_model(name: &str) -> Option<LctDeviceModel> {
-    let lower = name.to_ascii_lowercase();
-    if lower.contains("lct22002") {
+    if contains_ascii_ignore_case(name, b"lct22002") {
         Some(LctDeviceModel::Lct22002)
-    } else if lower.contains("lct21001")
-        || lower.contains("coolingsystem")
-        || lower.contains("aquaris")
+    } else if contains_ascii_ignore_case(name, b"lct21001")
+        || contains_ascii_ignore_case(name, b"coolingsystem")
+        || contains_ascii_ignore_case(name, b"aquaris")
     {
         Some(LctDeviceModel::Lct21001)
     } else {
@@ -405,21 +414,6 @@ impl BluezCoolerClient {
             .map_err(|_| CoolerError::NotConnected)
     }
 
-    fn extract_gatt_chars(objects: &ManagedObjectsMap) -> Vec<(&str, &str)> {
-        let mut chars = Vec::new();
-        for (path, ifaces) in objects {
-            if let Some(ch_props) = ifaces.get("org.bluez.GattCharacteristic1") {
-                if let Some(uuid) = ch_props
-                    .get("UUID")
-                    .and_then(|v| v.downcast_ref::<&str>().ok())
-                {
-                    chars.push((path.as_str(), uuid));
-                }
-            }
-        }
-        chars
-    }
-
     fn extract_adapter_paths(objects: &ManagedObjectsMap) -> Vec<String> {
         objects
             .iter()
@@ -475,8 +469,6 @@ impl BluezCoolerClient {
     }
 
     fn parse_coolers_from_objects(objects: &ManagedObjectsMap) -> Vec<DiscoveredCooler> {
-        let chars_by_prefix = Self::extract_gatt_chars(objects);
-
         let mut coolers = Vec::new();
         for (path, ifaces) in objects {
             let Some(dev_props) = ifaces.get("org.bluez.Device1") else {
@@ -503,33 +495,50 @@ impl BluezCoolerClient {
                 .and_then(|v| v.downcast_ref::<bool>().ok())
                 .unwrap_or(false);
 
-            let dev_path = path.as_str();
-            let tx_char_path = chars_by_prefix
-                .iter()
-                .find(|(cp, uuid)| {
-                    cp.strip_prefix(dev_path)
-                        .is_some_and(|rest| rest.starts_with('/'))
-                        && uuid.eq_ignore_ascii_case(NORDIC_UART_CHAR_TX)
-                })
-                .map(|(cp, _)| (*cp).to_string());
-            let rx_char_path = chars_by_prefix
-                .iter()
-                .find(|(cp, uuid)| {
-                    cp.strip_prefix(dev_path)
-                        .is_some_and(|rest| rest.starts_with('/'))
-                        && uuid.eq_ignore_ascii_case(NORDIC_UART_CHAR_RX)
-                })
-                .map(|(cp, _)| (*cp).to_string());
-
             coolers.push(DiscoveredCooler {
-                device_path: dev_path.to_string(),
+                device_path: path.as_str().to_string(),
                 address,
                 name: name.to_string(),
                 model,
-                tx_char_path,
-                rx_char_path,
+                tx_char_path: None,
+                rx_char_path: None,
                 connected,
             });
+        }
+
+        if coolers.is_empty() {
+            return coolers;
+        }
+
+        for (path, ifaces) in objects {
+            let Some(ch_props) = ifaces.get("org.bluez.GattCharacteristic1") else {
+                continue;
+            };
+            let Some(uuid) = ch_props
+                .get("UUID")
+                .and_then(|v| v.downcast_ref::<&str>().ok())
+            else {
+                continue;
+            };
+            let is_tx = uuid.eq_ignore_ascii_case(NORDIC_UART_CHAR_TX);
+            let is_rx = !is_tx && uuid.eq_ignore_ascii_case(NORDIC_UART_CHAR_RX);
+            if !is_tx && !is_rx {
+                continue;
+            }
+            let cp = path.as_str();
+            for cooler in &mut coolers {
+                if cp
+                    .strip_prefix(cooler.device_path.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+                {
+                    if is_tx && cooler.tx_char_path.is_none() {
+                        cooler.tx_char_path = Some(cp.to_string());
+                    } else if is_rx && cooler.rx_char_path.is_none() {
+                        cooler.rx_char_path = Some(cp.to_string());
+                    }
+                    break;
+                }
+            }
         }
 
         coolers.sort_by(|a, b| a.device_path.cmp(&b.device_path));
@@ -921,16 +930,14 @@ impl BluezCoolerClient {
                     }
                 }
             }
-            if !matched && !discovery_guard.is_active() && attempt + 1 < attempts {
-                if adapters.is_empty() {
-                    let _ = self
-                        .start_discovery_adapters(Some(&mut discovery_guard))
-                        .await;
-                } else {
-                    let _ = self
-                        .start_discovery_on_adapters(&adapters, Some(&mut discovery_guard))
-                        .await;
-                }
+            if !matched
+                && !discovery_guard.is_active()
+                && attempt + 1 < attempts
+                && !adapters.is_empty()
+            {
+                let _ = self
+                    .start_discovery_on_adapters(&adapters, Some(&mut discovery_guard))
+                    .await;
             }
             if attempt + 1 < attempts {
                 let shift = (attempt as u32).min(5);

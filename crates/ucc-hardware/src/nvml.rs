@@ -9,6 +9,7 @@ use libloading::Library;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, c_uint, c_ulonglong, c_void, CStr, CString};
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, RwLock, RwLockReadGuard};
@@ -136,20 +137,46 @@ impl NvidiaPowerGuard {
         }
     }
 
-    fn is_nvidia_display_device(path: &Path) -> bool {
-        let Ok(content) = fs::read_to_string(path.join("vendor")) else {
-            return false;
-        };
-        if !content.trim().eq_ignore_ascii_case(NVIDIA_PCI_VENDOR_ID) {
+    fn read_sysfs_token<'a>(path: &Path, buf: &'a mut [u8; 64]) -> Option<&'a str> {
+        let mut file = fs::File::open(path).ok()?;
+        let mut n = 0;
+        while n < buf.len() {
+            match file.read(&mut buf[n..]) {
+                Ok(0) => break,
+                Ok(read) => n += read,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return None,
+            }
+        }
+        if n == buf.len() {
+            let content = fs::read_to_string(path).ok()?;
+            let trimmed = content.trim();
+            let bytes = trimmed.as_bytes();
+            if bytes.len() <= buf.len() {
+                buf[..bytes.len()].copy_from_slice(bytes);
+                return std::str::from_utf8(&buf[..bytes.len()]).ok();
+            }
+            return None;
+        }
+        std::str::from_utf8(&buf[..n]).ok().map(str::trim)
+    }
+
+    fn is_nvidia_display_device(path: &mut PathBuf) -> bool {
+        let mut buf = [0u8; 64];
+        path.push("vendor");
+        let is_nvidia_vendor = Self::read_sysfs_token(path, &mut buf)
+            .is_some_and(|v| v.eq_ignore_ascii_case(NVIDIA_PCI_VENDOR_ID));
+        path.pop();
+        if !is_nvidia_vendor {
             return false;
         }
+
         // Check PCI class to ensure this is a display/3D graphics device, not audio (0x0403xx)
-        let Ok(class_str) = fs::read_to_string(path.join("class")) else {
-            return false;
-        };
-        let c = class_str.trim();
-        // Base class 0x03 indicates Display controller (VGA 0x0300, 3D 0x0302, etc.)
-        c.starts_with("0x03") || c.starts_with("0X03") || c.starts_with("03")
+        path.push("class");
+        let is_display_class = Self::read_sysfs_token(path, &mut buf)
+            .is_some_and(|c| c.starts_with("0x03") || c.starts_with("0X03") || c.starts_with("03"));
+        path.pop();
+        is_display_class
     }
 
     /// Resolves a known PCI BDF in O(1) directly under `sysfs_pci_root` after validating path safety,
@@ -158,8 +185,8 @@ impl NvidiaPowerGuard {
         if !is_valid_bdf_component(bdf) {
             return None;
         }
-        let dev_path = self.sysfs_pci_root.join(bdf);
-        if Self::is_nvidia_display_device(&dev_path) {
+        let mut dev_path = self.sysfs_pci_root.join(bdf);
+        if Self::is_nvidia_display_device(&mut dev_path) {
             Some(dev_path)
         } else {
             None
@@ -175,8 +202,8 @@ impl NvidiaPowerGuard {
 
         for entry in fs::read_dir(&self.sysfs_pci_root)? {
             let entry = entry?;
-            let path = entry.path();
-            if Self::is_nvidia_display_device(&path) {
+            let mut path = entry.path();
+            if Self::is_nvidia_display_device(&mut path) {
                 devices.push(path);
             }
         }
@@ -198,47 +225,71 @@ impl NvidiaPowerGuard {
         }
     }
 
+    fn parse_runtime_status_token(token: Option<&str>) -> GpuRuntimeStatus {
+        match token {
+            Some("active") => GpuRuntimeStatus::Active,
+            Some("suspended") => GpuRuntimeStatus::Suspended,
+            Some("unsupported") => GpuRuntimeStatus::Unsupported,
+            _ => GpuRuntimeStatus::Unknown,
+        }
+    }
+
+    fn get_runtime_status_in_place(device_path: &mut PathBuf) -> GpuRuntimeStatus {
+        let mut buf = [0u8; 64];
+        device_path.push("power");
+        device_path.push("runtime_status");
+        let status =
+            Self::parse_runtime_status_token(Self::read_sysfs_token(device_path, &mut buf));
+        device_path.pop();
+        device_path.pop();
+        status
+    }
+
     /// Checks the runtime PM status of an NVIDIA device
     pub fn get_runtime_status(&self, device_path: &Path) -> GpuRuntimeStatus {
-        let status_path = device_path.join("power/runtime_status");
-        match fs::read_to_string(&status_path) {
-            Ok(content) => match content.trim() {
-                "active" => GpuRuntimeStatus::Active,
-                "suspended" => GpuRuntimeStatus::Suspended,
-                "unsupported" => GpuRuntimeStatus::Unsupported,
-                _ => GpuRuntimeStatus::Unknown,
-            },
-            Err(_) => GpuRuntimeStatus::Unknown,
-        }
+        let mut status_path = device_path.to_path_buf();
+        Self::get_runtime_status_in_place(&mut status_path)
     }
 
     /// Returns true only if at least one NVIDIA display/graphics device is active (awake).
     /// If all NVIDIA graphics devices are suspended or none exist, returns false.
     pub fn is_dgpu_awake(&self) -> bool {
-        match self.find_nvidia_devices() {
-            Ok(devices) => {
-                if devices.is_empty() {
-                    return false;
-                }
-                devices
-                    .iter()
-                    .any(|d| self.get_runtime_status(d).is_awake())
+        let Ok(entries) = fs::read_dir(&self.sysfs_pci_root) else {
+            return false;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return false;
+            };
+            let mut path = entry.path();
+            if Self::is_nvidia_display_device(&mut path)
+                && Self::get_runtime_status_in_place(&mut path).is_awake()
+            {
+                return true;
             }
-            Err(_) => false,
         }
+        false
     }
 
     /// Returns true only if at least one NVIDIA display/graphics device exists and ALL are awake.
     fn are_all_dgpus_awake(&self) -> bool {
-        match self.find_nvidia_devices() {
-            Ok(devices) => {
-                !devices.is_empty()
-                    && devices
-                        .iter()
-                        .all(|d| self.get_runtime_status(d).is_awake())
+        let Ok(entries) = fs::read_dir(&self.sysfs_pci_root) else {
+            return false;
+        };
+        let mut found_any = false;
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return false;
+            };
+            let mut path = entry.path();
+            if Self::is_nvidia_display_device(&mut path) {
+                found_any = true;
+                if !Self::get_runtime_status_in_place(&mut path).is_awake() {
+                    return false;
+                }
             }
-            Err(_) => false,
         }
+        found_any
     }
 }
 
@@ -367,7 +418,10 @@ impl NvApiState {
     }
 
     fn is_permanently_unavailable(&self) -> bool {
-        self.attempted && self._lib.is_none()
+        self.attempted
+            && (self._lib.is_none()
+                || ((self.fn_get_bus_id.is_none() || self.fn_get_bus_slot_id.is_none())
+                    && self.unverified_fallback_disabled))
     }
 
     fn reset_session(&mut self) {
@@ -494,7 +548,7 @@ impl NvApiState {
     fn find_handle_by_bdf(
         &mut self,
         target_bdf: &str,
-        current_bdfs: &[String],
+        current_bdfs: &[&str],
     ) -> Option<*mut c_void> {
         if self.fn_get_bus_id.is_none() || self.fn_get_bus_slot_id.is_none() {
             return None;
@@ -533,11 +587,7 @@ impl NvApiState {
             .map(|raw| raw as *mut c_void)
     }
 
-    fn read_voltage_mv_for_bdf(
-        &mut self,
-        target_bdf: &str,
-        current_bdfs: &[String],
-    ) -> Option<u32> {
+    fn read_voltage_mv_for_bdf(&mut self, target_bdf: &str, current_bdfs: &[&str]) -> Option<u32> {
         if current_bdfs.len() != 1 || current_bdfs[0] != target_bdf {
             self.unverified_fallback_disabled = true;
             self.unverified_bound_bdf = None;
@@ -637,6 +687,7 @@ pub struct NvmlWrapper {
     device_count: AtomicU32,
     power_guard: NvidiaPowerGuard,
     nvapi_available: AtomicBool,
+    memory_v2_unsupported: AtomicBool,
     nvapi: Mutex<NvApiState>,
     static_metadata: Mutex<HashMap<String, StaticDeviceMetadata>>,
 
@@ -891,10 +942,9 @@ impl NvmlWrapper {
                     *lib.get(b"nvmlDeviceGetMemoryInfo")?;
             }
 
-            let initial_bdfs: Vec<String> = power_guard
-                .find_nvidia_devices()
-                .unwrap_or_default()
-                .into_iter()
+            let devices = power_guard.find_nvidia_devices().unwrap_or_default();
+            let initial_bdfs: Vec<String> = devices
+                .iter()
                 .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
                 .collect();
 
@@ -949,12 +999,21 @@ impl NvmlWrapper {
             // if all discrete GPUs are suspended, prefer nvmlInitWithFlags(NVML_INIT_FLAG_NO_ATTACH)
             // so suspended sibling GPUs are never woken, and only call nvmlDeviceGetCount when
             // all discovered NVIDIA display devices are awake.
-            let all_awake = power_guard.are_all_dgpus_awake();
-            if all_awake
-                || (fn_init_with_flags.is_some()
-                    && fn_device_get_handle_by_pci_bus_id.is_some()
-                    && power_guard.is_dgpu_awake())
-            {
+            let can_partial_init =
+                fn_init_with_flags.is_some() && fn_device_get_handle_by_pci_bus_id.is_some();
+            let mut all_awake = !devices.is_empty();
+            let mut any_awake = false;
+            for mut dev in devices {
+                if NvidiaPowerGuard::get_runtime_status_in_place(&mut dev).is_awake() {
+                    any_awake = true;
+                } else {
+                    all_awake = false;
+                    if !can_partial_init {
+                        break;
+                    }
+                }
+            }
+            if all_awake || (can_partial_init && any_awake) {
                 let ret = match fn_init_with_flags {
                     Some(init_with_flags) => {
                         let flags_ret = init_with_flags(NVML_INIT_FLAG_NO_ATTACH);
@@ -985,6 +1044,7 @@ impl NvmlWrapper {
                 device_count,
                 power_guard,
                 nvapi_available,
+                memory_v2_unsupported: AtomicBool::new(false),
                 nvapi: Mutex::new(NvApiState::new(nvapi_path, &initial_bdfs)),
                 static_metadata: Mutex::new(HashMap::new()),
                 fn_init,
@@ -1020,29 +1080,34 @@ impl NvmlWrapper {
     }
 
     fn resolve_active_device_path(&self, sysfs_idx: u32) -> Result<PathBuf, NvmlError> {
-        let devices = self.power_guard.find_nvidia_devices()?;
-        let dev_path = devices
-            .get(sysfs_idx as usize)
-            .ok_or(NvmlError::NoGpuFound)?;
+        let mut devices = self.power_guard.find_nvidia_devices()?;
+        let idx = sysfs_idx as usize;
+        let dev_path = devices.get(idx).ok_or(NvmlError::NoGpuFound)?;
         if !self.power_guard.get_runtime_status(dev_path).is_awake() {
             return Err(NvmlError::GpuSuspended);
         }
-        Ok(dev_path.clone())
+        if self.fn_device_get_handle_by_pci_bus_id.is_none() {
+            self.check_index_only_single_device_from_list(&devices, dev_path)?;
+        }
+        Ok(devices.swap_remove(idx))
     }
 
     fn resolve_active_device_by_bdf(&self, bdf: &str) -> Result<PathBuf, NvmlError> {
-        let dev_path = self
+        let mut dev_path = self
             .power_guard
             .resolve_nvidia_device_by_bdf(bdf)
             .ok_or(NvmlError::NoGpuFound)?;
-        if !self.power_guard.get_runtime_status(&dev_path).is_awake() {
+        if !NvidiaPowerGuard::get_runtime_status_in_place(&mut dev_path).is_awake() {
             return Err(NvmlError::GpuSuspended);
         }
         Ok(dev_path)
     }
 
-    fn check_index_only_single_device(&self, dev_path: &Path) -> Result<(), NvmlError> {
-        let devices = self.power_guard.find_nvidia_devices()?;
+    fn check_index_only_single_device_from_list(
+        &self,
+        devices: &[PathBuf],
+        dev_path: &Path,
+    ) -> Result<(), NvmlError> {
         if devices.len() > 1 {
             let any_suspended = devices
                 .iter()
@@ -1059,11 +1124,17 @@ impl NvmlWrapper {
         Ok(())
     }
 
+    fn check_index_only_single_device(&self, dev_path: &Path) -> Result<(), NvmlError> {
+        let devices = self.power_guard.find_nvidia_devices()?;
+        self.check_index_only_single_device_from_list(&devices, dev_path)
+    }
+
     fn reset_nvml_session_locked(&self, _guard: &std::sync::RwLockWriteGuard<'_, ()>) {
         self.static_metadata
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        self.memory_v2_unsupported.store(false, Ordering::Release);
         self.device_count.store(0, Ordering::SeqCst);
         if self.init_ok.swap(false, Ordering::SeqCst) {
             unsafe {
@@ -1094,6 +1165,7 @@ impl NvmlWrapper {
     fn ensure_active_and_initialized_for_path(
         &self,
         dev_path: &Path,
+        mut index_only_verified: bool,
     ) -> Result<RwLockReadGuard<'_, ()>, NvmlError> {
         let is_bdf_capable = self.fn_device_get_handle_by_pci_bus_id.is_some();
 
@@ -1103,7 +1175,7 @@ impl NvmlWrapper {
                 if self.init_ok.load(Ordering::SeqCst)
                     && (is_bdf_capable || self.device_count.load(Ordering::SeqCst) > 0)
                 {
-                    if !is_bdf_capable {
+                    if !is_bdf_capable && !index_only_verified {
                         self.check_index_only_single_device(dev_path)?;
                     }
                     return Ok(read_guard);
@@ -1115,17 +1187,21 @@ impl NvmlWrapper {
             if !self.power_guard.get_runtime_status(dev_path).is_awake() {
                 return Err(NvmlError::GpuSuspended);
             }
-            if !is_bdf_capable {
+            if !is_bdf_capable && !index_only_verified {
                 self.check_index_only_single_device(dev_path)?;
+                index_only_verified = true;
             }
 
+            let mut all_awake: Option<bool> = None;
+
             if !self.init_ok.load(Ordering::SeqCst) {
-                let all_awake = self.power_guard.are_all_dgpus_awake();
                 let ret = match self.fn_init_with_flags {
                     Some(init_with_flags) => {
                         let flags_ret = unsafe { init_with_flags(NVML_INIT_FLAG_NO_ATTACH) };
                         if flags_ret == NVML_ERROR_NOT_SUPPORTED {
-                            if all_awake {
+                            let awake = *all_awake
+                                .get_or_insert_with(|| self.power_guard.are_all_dgpus_awake());
+                            if awake {
                                 unsafe { (self.fn_init)() }
                             } else {
                                 return Err(NvmlError::GpuSuspended);
@@ -1135,7 +1211,9 @@ impl NvmlWrapper {
                         }
                     }
                     None => {
-                        if all_awake {
+                        let awake = *all_awake
+                            .get_or_insert_with(|| self.power_guard.are_all_dgpus_awake());
+                        if awake {
                             unsafe { (self.fn_init)() }
                         } else {
                             return Err(NvmlError::GpuSuspended);
@@ -1149,7 +1227,7 @@ impl NvmlWrapper {
             }
 
             if self.device_count.load(Ordering::SeqCst) == 0
-                && self.power_guard.are_all_dgpus_awake()
+                && *all_awake.get_or_insert_with(|| self.power_guard.are_all_dgpus_awake())
             {
                 unsafe {
                     let mut count: c_uint = 0;
@@ -1184,9 +1262,19 @@ impl NvmlWrapper {
         if let Some(fn_by_pci) = self.fn_device_get_handle_by_pci_bus_id {
             let bdf_os = dev_path.file_name().ok_or(NvmlError::NoGpuFound)?;
             let bdf_str = bdf_os.to_str().ok_or(NvmlError::NoGpuFound)?;
-            let c_bdf = CString::new(bdf_str).map_err(|_| NvmlError::NoGpuFound)?;
+            let bdf_bytes = bdf_str.as_bytes();
+            if bdf_bytes.contains(&0) {
+                return Err(NvmlError::NoGpuFound);
+            }
             let mut handle: *mut c_void = std::ptr::null_mut();
-            let ret = unsafe { fn_by_pci(c_bdf.as_ptr(), &mut handle) };
+            let ret = if bdf_bytes.len() < 64 {
+                let mut stack_buf = [0u8; 64];
+                stack_buf[..bdf_bytes.len()].copy_from_slice(bdf_bytes);
+                unsafe { fn_by_pci(stack_buf.as_ptr().cast::<c_char>(), &mut handle) }
+            } else {
+                let c_bdf = CString::new(bdf_str).map_err(|_| NvmlError::NoGpuFound)?;
+                unsafe { fn_by_pci(c_bdf.as_ptr(), &mut handle) }
+            };
             if ret != NVML_SUCCESS {
                 if is_fatal_nvml_error(ret) {
                     return Err(self.handle_fatal_nvml_error(session_guard, ret));
@@ -1238,7 +1326,7 @@ impl NvmlWrapper {
             .and_then(|n| n.to_str())
             .ok_or(NvmlError::NoGpuFound)?
             .to_string();
-        let session_guard = self.ensure_active_and_initialized_for_path(&dev_path)?;
+        let session_guard = self.ensure_active_and_initialized_for_path(&dev_path, true)?;
         let (session_guard, handle) = self.get_device_handle_for_path(&dev_path, session_guard)?;
         Ok((session_guard, handle, bdf))
     }
@@ -1256,7 +1344,7 @@ impl NvmlWrapper {
         bdf: &str,
     ) -> Result<(RwLockReadGuard<'_, ()>, *mut c_void), NvmlError> {
         let dev_path = self.resolve_active_device_by_bdf(bdf)?;
-        let session_guard = self.ensure_active_and_initialized_for_path(&dev_path)?;
+        let session_guard = self.ensure_active_and_initialized_for_path(&dev_path, false)?;
         self.get_device_handle_for_path(&dev_path, session_guard)
     }
 
@@ -1284,14 +1372,14 @@ impl NvmlWrapper {
 
     /// Read telemetry for a GPU index, strictly respecting D3cold guard and pinned BDF identity.
     pub fn get_telemetry(&self, index: u32) -> Result<NvmlTelemetry, NvmlError> {
-        let (session_guard, handle) = self.resolve_pinned_handle_by_index(index)?;
-        self.read_telemetry_for_handle(session_guard, handle)
+        let (session_guard, handle, bdf) = self.resolve_pinned_handle_and_bdf_by_index(index)?;
+        self.read_telemetry_for_handle(session_guard, handle, &bdf)
     }
 
     /// Read telemetry for a specific PCI BDF (e.g. `"0000:02:00.0"`), strictly guarded.
     pub fn get_telemetry_by_bdf(&self, bdf: &str) -> Result<NvmlTelemetry, NvmlError> {
         let (session_guard, handle) = self.resolve_pinned_handle_by_bdf(bdf)?;
-        self.read_telemetry_for_handle(session_guard, handle)
+        self.read_telemetry_for_handle(session_guard, handle, bdf)
     }
 
     /// Read Option-typed telemetry for GPU `index` without turning getter errors into zero (`HW-08`).
@@ -1310,7 +1398,10 @@ impl NvmlWrapper {
     }
 
     unsafe fn read_memory_info(&self, handle: *mut c_void) -> Result<NvmlMemory, c_uint> {
-        if let Some(f2) = self.fn_device_get_memory_info_v2 {
+        if let Some(f2) = self
+            .fn_device_get_memory_info_v2
+            .filter(|_| !self.memory_v2_unsupported.load(Ordering::Acquire))
+        {
             let mut mem_v2 = NvmlMemoryV2 {
                 version: NVML_MEMORY_V2,
                 ..Default::default()
@@ -1325,6 +1416,9 @@ impl NvmlWrapper {
             }
             if is_fatal_nvml_error(ret2) {
                 return Err(ret2);
+            }
+            if ret2 == NVML_ERROR_NOT_SUPPORTED && self.fn_device_get_memory_info_v1.is_some() {
+                self.memory_v2_unsupported.store(true, Ordering::Release);
             }
             if let Some(f1) = self.fn_device_get_memory_info_v1 {
                 let mut mem_v1 = NvmlMemory::default();
@@ -1363,17 +1457,30 @@ impl NvmlWrapper {
             cache.get(target_bdf).cloned()
         };
 
-        if let Some(ref meta) = existing {
-            if meta.name.is_some()
-                && meta.max_power_limit_mw.is_some()
-                && meta.default_power_limit_mw.is_some()
-                && meta.max_core_clock_mhz.is_some()
+        let (
+            existing_name,
+            existing_max_power_limit_mw,
+            existing_default_power_limit_mw,
+            existing_max_core_clock_mhz,
+        ) = match existing {
+            Some(meta)
+                if meta.name.is_some()
+                    && meta.max_power_limit_mw.is_some()
+                    && meta.default_power_limit_mw.is_some()
+                    && meta.max_core_clock_mhz.is_some() =>
             {
-                return Ok(meta.clone());
+                return Ok(meta);
             }
-        }
+            Some(meta) => (
+                meta.name,
+                meta.max_power_limit_mw,
+                meta.default_power_limit_mw,
+                meta.max_core_clock_mhz,
+            ),
+            None => (None, None, None, None),
+        };
 
-        let name = if let Some(cached) = existing.as_ref().and_then(|m| m.name.clone()) {
+        let name = if let Some(cached) = existing_name {
             Some(cached)
         } else {
             let mut name_buf = [0 as c_char; 256];
@@ -1395,65 +1502,62 @@ impl NvmlWrapper {
             }
         };
 
-        let max_power_limit_mw =
-            if let Some(cached) = existing.as_ref().and_then(|m| m.max_power_limit_mw) {
-                Some(cached)
-            } else {
-                let mut min_mw: c_uint = 0;
-                let mut max_mw: c_uint = 0;
-                let constr_ret = unsafe {
-                    (self.fn_device_get_power_management_limit_constraints)(
-                        handle,
-                        &mut min_mw,
-                        &mut max_mw,
-                    )
-                };
-                if constr_ret == NVML_SUCCESS {
-                    Some((max_mw > 0).then_some(max_mw))
-                } else {
-                    if is_fatal_nvml_error(constr_ret) {
-                        return Err(constr_ret);
-                    }
-                    *last_err = Some(constr_ret);
-                    (constr_ret == NVML_ERROR_NOT_SUPPORTED).then_some(None)
-                }
+        let max_power_limit_mw = if let Some(cached) = existing_max_power_limit_mw {
+            Some(cached)
+        } else {
+            let mut min_mw: c_uint = 0;
+            let mut max_mw: c_uint = 0;
+            let constr_ret = unsafe {
+                (self.fn_device_get_power_management_limit_constraints)(
+                    handle,
+                    &mut min_mw,
+                    &mut max_mw,
+                )
             };
+            if constr_ret == NVML_SUCCESS {
+                Some((max_mw > 0).then_some(max_mw))
+            } else {
+                if is_fatal_nvml_error(constr_ret) {
+                    return Err(constr_ret);
+                }
+                *last_err = Some(constr_ret);
+                (constr_ret == NVML_ERROR_NOT_SUPPORTED).then_some(None)
+            }
+        };
 
-        let default_power_limit_mw =
-            if let Some(cached) = existing.as_ref().and_then(|m| m.default_power_limit_mw) {
-                Some(cached)
-            } else if let Some(get_def) = self.fn_device_get_power_management_default_limit {
-                let mut def_mw: c_uint = 0;
-                let def_ret = unsafe { (get_def)(handle, &mut def_mw) };
-                if def_ret == NVML_SUCCESS {
-                    Some((def_mw > 0).then_some(def_mw))
-                } else {
-                    if is_fatal_nvml_error(def_ret) {
-                        return Err(def_ret);
-                    }
-                    (def_ret == NVML_ERROR_NOT_SUPPORTED).then_some(None)
-                }
+        let default_power_limit_mw = if let Some(cached) = existing_default_power_limit_mw {
+            Some(cached)
+        } else if let Some(get_def) = self.fn_device_get_power_management_default_limit {
+            let mut def_mw: c_uint = 0;
+            let def_ret = unsafe { (get_def)(handle, &mut def_mw) };
+            if def_ret == NVML_SUCCESS {
+                Some((def_mw > 0).then_some(def_mw))
             } else {
-                Some(None)
-            };
+                if is_fatal_nvml_error(def_ret) {
+                    return Err(def_ret);
+                }
+                (def_ret == NVML_ERROR_NOT_SUPPORTED).then_some(None)
+            }
+        } else {
+            Some(None)
+        };
 
-        let max_core_clock_mhz =
-            if let Some(cached) = existing.as_ref().and_then(|m| m.max_core_clock_mhz) {
-                Some(cached)
-            } else if let Some(f) = self.fn_device_get_max_clock_info {
-                let mut mhz: c_uint = 0;
-                let clk_ret = unsafe { f(handle, NVML_CLOCK_GRAPHICS, &mut mhz) };
-                if clk_ret == NVML_SUCCESS {
-                    Some(Some(mhz))
-                } else {
-                    if is_fatal_nvml_error(clk_ret) {
-                        return Err(clk_ret);
-                    }
-                    (clk_ret == NVML_ERROR_NOT_SUPPORTED).then_some(None)
-                }
+        let max_core_clock_mhz = if let Some(cached) = existing_max_core_clock_mhz {
+            Some(cached)
+        } else if let Some(f) = self.fn_device_get_max_clock_info {
+            let mut mhz: c_uint = 0;
+            let clk_ret = unsafe { f(handle, NVML_CLOCK_GRAPHICS, &mut mhz) };
+            if clk_ret == NVML_SUCCESS {
+                Some(Some(mhz))
             } else {
-                Some(None)
-            };
+                if is_fatal_nvml_error(clk_ret) {
+                    return Err(clk_ret);
+                }
+                (clk_ret == NVML_ERROR_NOT_SUPPORTED).then_some(None)
+            }
+        } else {
+            Some(None)
+        };
 
         let meta = StaticDeviceMetadata {
             name,
@@ -1694,10 +1798,6 @@ impl NvmlWrapper {
 
             let core_voltage_mv = if self.nvapi_available.load(Ordering::Acquire) {
                 let current_devices = self.power_guard.find_nvidia_devices().unwrap_or_default();
-                let current_bdfs: Vec<String> = current_devices
-                    .iter()
-                    .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
-                    .collect();
                 let all_nvidia_active = !current_devices.is_empty()
                     && current_devices
                         .iter()
@@ -1706,6 +1806,10 @@ impl NvmlWrapper {
                         .iter()
                         .all(|p| self.power_guard.get_runtime_status(p).is_awake());
                 if all_nvidia_active {
+                    let current_bdfs: Vec<&str> = current_devices
+                        .iter()
+                        .filter_map(|p| p.file_name().and_then(|n| n.to_str()))
+                        .collect();
                     let mut nvapi = self.nvapi.lock().unwrap_or_else(|e| e.into_inner());
                     let voltage = nvapi.read_voltage_mv_for_bdf(target_bdf, &current_bdfs);
                     if nvapi.is_permanently_unavailable() {
@@ -1770,23 +1874,50 @@ impl NvmlWrapper {
         &'a self,
         session_guard: RwLockReadGuard<'a, ()>,
         handle: *mut c_void,
+        target_bdf: &str,
     ) -> Result<NvmlTelemetry, NvmlError> {
         unsafe {
-            let mut name_buf = [0 as c_char; 256];
-            let name_ret = (self.fn_device_get_name)(handle, name_buf.as_mut_ptr(), 256);
-            name_buf[255] = 0;
-            let name = if name_ret == NVML_SUCCESS {
-                CStr::from_ptr(name_buf.as_ptr())
-                    .to_str()
-                    .ok()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("NVIDIA GPU")
-                    .to_string()
+            let cached_name = {
+                let cache = self
+                    .static_metadata
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                cache.get(target_bdf).and_then(|meta| meta.name.clone())
+            };
+            let name = if let Some(opt_name) = cached_name {
+                opt_name.unwrap_or_else(|| "NVIDIA GPU".to_string())
             } else {
-                if is_fatal_nvml_error(name_ret) {
-                    return Err(self.handle_fatal_nvml_error(session_guard, name_ret));
+                let mut name_buf = [0 as c_char; 256];
+                let name_ret = (self.fn_device_get_name)(handle, name_buf.as_mut_ptr(), 256);
+                name_buf[255] = 0;
+                if name_ret == NVML_SUCCESS {
+                    let parsed = CStr::from_ptr(name_buf.as_ptr())
+                        .to_str()
+                        .ok()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    {
+                        let mut cache = self
+                            .static_metadata
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        cache.entry(target_bdf.to_string()).or_default().name =
+                            Some(parsed.clone());
+                    }
+                    parsed.unwrap_or_else(|| "NVIDIA GPU".to_string())
+                } else {
+                    if is_fatal_nvml_error(name_ret) {
+                        return Err(self.handle_fatal_nvml_error(session_guard, name_ret));
+                    }
+                    if name_ret == NVML_ERROR_NOT_SUPPORTED {
+                        let mut cache = self
+                            .static_metadata
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        cache.entry(target_bdf.to_string()).or_default().name = Some(None);
+                    }
+                    "NVIDIA GPU".to_string()
                 }
-                "NVIDIA GPU".to_string()
             };
 
             let mut temp: c_uint = 0;

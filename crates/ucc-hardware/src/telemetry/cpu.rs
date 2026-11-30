@@ -48,6 +48,7 @@ pub(crate) fn suspend_gap_detected(
 #[derive(Debug, Clone)]
 pub struct RaplEnergyCounter {
     domain_path: PathBuf,
+    energy_uj_path: PathBuf,
     prev_energy_uj: Option<u64>,
     prev_time: Option<Instant>,
     prev_boottime: Option<Duration>,
@@ -56,8 +57,11 @@ pub struct RaplEnergyCounter {
 
 impl RaplEnergyCounter {
     pub fn new(domain_path: impl AsRef<Path>) -> Self {
+        let domain_path = domain_path.as_ref().to_path_buf();
+        let energy_uj_path = domain_path.join("energy_uj");
         Self {
-            domain_path: domain_path.as_ref().to_path_buf(),
+            domain_path,
+            energy_uj_path,
             prev_energy_uj: None,
             prev_time: None,
             prev_boottime: None,
@@ -67,6 +71,10 @@ impl RaplEnergyCounter {
 
     pub fn domain_path(&self) -> &Path {
         &self.domain_path
+    }
+
+    pub(crate) fn energy_uj_path(&self) -> &Path {
+        &self.energy_uj_path
     }
 
     /// Clears cached RAPL baseline state (used on reset/unbind, resume, or sensor read failure).
@@ -88,7 +96,7 @@ impl RaplEnergyCounter {
         now: Instant,
         boottime: Option<Duration>,
     ) -> Option<f64> {
-        let Ok(energy_raw) = sysfs.read(&self.domain_path.join("energy_uj")) else {
+        let Ok(energy_raw) = sysfs.read(&self.energy_uj_path) else {
             self.reset();
             return None;
         };
@@ -159,16 +167,26 @@ impl RaplEnergyCounter {
     /// Reads the highest configured RAPL power limit across constraints `0..=2` (`max_power_uw`,
     /// falling back to `power_limit_uw`), returning Watts.
     pub fn read_max_power_limit_watts(sysfs: &dyn Sysfs, domain_path: &Path) -> Option<f64> {
+        const MAX_POWER_FILES: &[&str; 3] = &[
+            "constraint_0_max_power_uw",
+            "constraint_1_max_power_uw",
+            "constraint_2_max_power_uw",
+        ];
+        const POWER_LIMIT_FILES: &[&str; 3] = &[
+            "constraint_0_power_limit_uw",
+            "constraint_1_power_limit_uw",
+            "constraint_2_power_limit_uw",
+        ];
         let mut best_uw: Option<u64> = None;
-        for idx in 0..=2 {
-            let max_node = domain_path.join(format!("constraint_{idx}_max_power_uw"));
-            let lim_node = domain_path.join(format!("constraint_{idx}_power_limit_uw"));
+        for (&max_file, &lim_file) in MAX_POWER_FILES.iter().zip(POWER_LIMIT_FILES.iter()) {
+            let max_node = domain_path.join(max_file);
             let val = sysfs
                 .read(&max_node)
                 .ok()
                 .and_then(|s| s.trim().parse::<u64>().ok())
                 .filter(|&uw| uw > 0)
                 .or_else(|| {
+                    let lim_node = domain_path.join(lim_file);
                     sysfs
                         .read(&lim_node)
                         .ok()
@@ -205,18 +223,27 @@ enum TempSensorCache {
 /// Discovers and samples CPU package temperature, scaling frequencies, and package RAPL power.
 pub struct CpuTelemetryReader {
     sys_root: PathBuf,
+    cpu_dir: PathBuf,
+    cpu_online_path: PathBuf,
     rapl: Option<RaplEnergyCounter>,
     rapl_absent_misses: Option<u32>,
+    max_power_limit_cache: Option<(Option<f64>, u32)>,
     temp_input_path: Mutex<TempSensorCache>,
     freq_paths_cache: Mutex<Option<(String, Vec<PathBuf>)>>,
 }
 
 impl CpuTelemetryReader {
     pub fn new(sys_root: impl AsRef<Path>) -> Self {
+        let sys_root = sys_root.as_ref().to_path_buf();
+        let cpu_dir = sys_root.join("sys/devices/system/cpu");
+        let cpu_online_path = cpu_dir.join("online");
         Self {
-            sys_root: sys_root.as_ref().to_path_buf(),
+            sys_root,
+            cpu_dir,
+            cpu_online_path,
             rapl: None,
             rapl_absent_misses: None,
+            max_power_limit_cache: None,
             temp_input_path: Mutex::new(TempSensorCache::Unprobed),
             freq_paths_cache: Mutex::new(None),
         }
@@ -227,6 +254,7 @@ impl CpuTelemetryReader {
         if let Some(ref mut rapl) = self.rapl {
             rapl.reset();
         }
+        self.max_power_limit_cache = None;
     }
 
     fn path(&self, rel: &str) -> PathBuf {
@@ -270,11 +298,10 @@ impl CpuTelemetryReader {
 
     /// Reads average online core frequency in MHz across `cpufreq/scaling_cur_freq` (kHz -> MHz).
     pub fn read_average_freq_mhz(&self, sysfs: &dyn Sysfs) -> Option<u32> {
-        let cpu_dir = self.path("sys/devices/system/cpu");
         let mut sum_khz: u64 = 0;
         let mut count: u64 = 0;
 
-        if let Ok(online_raw) = sysfs.read(&cpu_dir.join("online")) {
+        if let Ok(online_raw) = sysfs.read(&self.cpu_online_path) {
             let mut guard = self
                 .freq_paths_cache
                 .lock()
@@ -287,7 +314,10 @@ impl CpuTelemetryReader {
                 let cpus = parse_cpu_range_list(&online_raw);
                 let built: Vec<PathBuf> = cpus
                     .into_iter()
-                    .map(|cpu_id| cpu_dir.join(format!("cpu{cpu_id}/cpufreq/scaling_cur_freq")))
+                    .map(|cpu_id| {
+                        self.cpu_dir
+                            .join(format!("cpu{cpu_id}/cpufreq/scaling_cur_freq"))
+                    })
                     .collect();
                 *guard = Some((online_raw, built));
             }
@@ -308,7 +338,7 @@ impl CpuTelemetryReader {
             }
         }
 
-        let Ok(entries) = sysfs.read_dir(&cpu_dir) else {
+        let Ok(entries) = sysfs.read_dir(&self.cpu_dir) else {
             return None;
         };
 
@@ -425,8 +455,21 @@ impl CpuTelemetryReader {
         let (power_w, max_power_limit_w) = match self.rapl.as_mut() {
             Some(rapl) => {
                 let p = rapl.sample_power_watts(sysfs, now);
-                let lim = RaplEnergyCounter::read_max_power_limit_watts(sysfs, rapl.domain_path());
-                if p.is_none() && !sysfs.exists(&rapl.domain_path().join("energy_uj")) {
+                let lim = match self.max_power_limit_cache {
+                    Some((cached, age)) if age + 1 < SENSOR_RETRY_INTERVAL => {
+                        self.max_power_limit_cache = Some((cached, age + 1));
+                        cached
+                    }
+                    _ => {
+                        let fresh = RaplEnergyCounter::read_max_power_limit_watts(
+                            sysfs,
+                            rapl.domain_path(),
+                        );
+                        self.max_power_limit_cache = Some((fresh, 0));
+                        fresh
+                    }
+                };
+                if p.is_none() && !sysfs.exists(rapl.energy_uj_path()) {
                     clear_rapl = true;
                 }
                 (p, lim)
@@ -436,6 +479,7 @@ impl CpuTelemetryReader {
         if clear_rapl {
             self.rapl = None;
             self.rapl_absent_misses = None;
+            self.max_power_limit_cache = None;
         }
 
         CpuTelemetrySnapshot {

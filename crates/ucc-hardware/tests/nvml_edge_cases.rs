@@ -4,45 +4,81 @@ use std::process::Command;
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Mutex, OnceLock},
 };
+use tempfile::TempDir;
 use ucc_hardware::{NvidiaPowerGuard, NvmlWrapper, SysfsRoot};
 
 static E16_TEST_MUTEX: Mutex<()> = Mutex::new(());
+static EXTRA_NVML_INDEX_SO: OnceLock<(TempDir, PathBuf)> = OnceLock::new();
+static EXTRA_NVML_BDF_SO: OnceLock<(TempDir, PathBuf)> = OnceLock::new();
+static OPEN_ANCESTOR_SO: OnceLock<(TempDir, PathBuf)> = OnceLock::new();
 
 fn compile_extra_nvml(dir: &Path, with_bdf: bool) -> PathBuf {
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let src = manifest_dir.join("../../extra-fixtures/nvml.c");
-    let so_path = dir.join("libnvidia-ml.so.1");
-    let mut cmd = Command::new("cc");
-    if with_bdf {
-        cmd.arg("-DAUDIT_WITH_BDF");
-    }
-    let compile_src = if with_bdf {
-        let wrapper = dir.join("nvml_with_flags_wrapper.c");
-        let canonical = src
-            .canonicalize()
-            .expect("extra-fixtures/nvml.c must exist");
-        fs::write(
-            &wrapper,
-            format!(
-                "#include \"{}\"\nunsigned int nvmlInitWithFlags(unsigned int flags) {{ (void)flags; return nvmlInit_v2(); }}\n",
-                canonical.display()
-            ),
-        )
-        .expect("write wrapper");
-        wrapper
+    let cache = if with_bdf {
+        &EXTRA_NVML_BDF_SO
     } else {
-        src
+        &EXTRA_NVML_INDEX_SO
     };
-    let status = cmd
-        .args(["-shared", "-fPIC"])
-        .arg(&compile_src)
-        .arg("-o")
-        .arg(&so_path)
-        .status()
-        .expect("cc must be available");
-    assert!(status.success(), "failed to compile extra-fixtures/nvml.c");
+    let (_, cached_so) = cache.get_or_init(|| {
+        let cache_dir = tempfile::tempdir().unwrap();
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let src = manifest_dir.join("../../extra-fixtures/nvml.c");
+        let so_path = cache_dir.path().join("libnvidia-ml.so.1");
+        let mut cmd = Command::new("cc");
+        if with_bdf {
+            cmd.arg("-DAUDIT_WITH_BDF");
+        }
+        let compile_src = if with_bdf {
+            let wrapper = cache_dir.path().join("nvml_with_flags_wrapper.c");
+            let canonical = src
+                .canonicalize()
+                .expect("extra-fixtures/nvml.c must exist");
+            fs::write(
+                &wrapper,
+                format!(
+                    "#include \"{}\"\nunsigned int nvmlInitWithFlags(unsigned int flags) {{ (void)flags; return nvmlInit_v2(); }}\n",
+                    canonical.display()
+                ),
+            )
+            .expect("write wrapper");
+            wrapper
+        } else {
+            src
+        };
+        let status = cmd
+            .args(["-shared", "-fPIC"])
+            .arg(&compile_src)
+            .arg("-o")
+            .arg(&so_path)
+            .status()
+            .expect("cc must be available");
+        assert!(status.success(), "failed to compile extra-fixtures/nvml.c");
+        (cache_dir, so_path)
+    });
+    let so_path = dir.join("libnvidia-ml.so.1");
+    fs::copy(cached_so, &so_path).expect("failed to copy cached extra-fixtures/nvml.c .so");
+    so_path
+}
+
+fn compile_open_ancestor(dir: &Path) -> PathBuf {
+    let (_, cached_so) = OPEN_ANCESTOR_SO.get_or_init(|| {
+        let cache_dir = tempfile::tempdir().unwrap();
+        let src =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extra-fixtures/open-ancestor.c");
+        let so_path = cache_dir.path().join("open-ancestor.so");
+        let cc_status = Command::new("cc")
+            .args(["-shared", "-fPIC"])
+            .arg(&src)
+            .args(["-ldl", "-o"])
+            .arg(&so_path)
+            .status()
+            .expect("cc must be available");
+        assert!(cc_status.success(), "failed to compile open-ancestor.c");
+        (cache_dir, so_path)
+    });
+    let so_path = dir.join("open-ancestor.so");
+    fs::copy(cached_so, &so_path).expect("failed to copy cached open-ancestor.so");
     so_path
 }
 
@@ -133,17 +169,7 @@ fn root_replacement_cannot_authorize_an_external_file() {
     let _lock = E16_TEST_MUTEX.lock().unwrap();
     if std::env::var_os("UCC_PRELOAD_CHILD").is_none() {
         let preload_dir = tempfile::tempdir().unwrap();
-        let src =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extra-fixtures/open-ancestor.c");
-        let so_path = preload_dir.path().join("open-ancestor.so");
-        let cc_status = Command::new("cc")
-            .args(["-shared", "-fPIC"])
-            .arg(&src)
-            .args(["-ldl", "-o"])
-            .arg(&so_path)
-            .status()
-            .expect("cc must be available");
-        assert!(cc_status.success(), "failed to compile open-ancestor.c");
+        let so_path = compile_open_ancestor(preload_dir.path());
 
         let exe = std::env::current_exe().unwrap();
         let status = Command::new(exe)
