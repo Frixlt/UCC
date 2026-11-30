@@ -13,6 +13,10 @@ unsigned nvmlInit_v2(void) {
     }
     return 0;
 }
+unsigned nvmlInitWithFlags(unsigned flags) {
+    (void)flags;
+    return nvmlInit_v2();
+}
 unsigned nvmlShutdown(void) { --init_refs; return 0; }
 unsigned nvmlAuditRefCount(void) { return init_refs; }
 unsigned nvmlAuditSleepingProbes(void) { return sleeping_probes; }

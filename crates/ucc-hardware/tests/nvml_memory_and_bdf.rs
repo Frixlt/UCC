@@ -85,23 +85,11 @@ fn compile_extra_nvml_index(dir: &Path) -> PathBuf {
 fn compile_extra_nvml_bdf_with_flags(dir: &Path) -> PathBuf {
     let cached_bytes = EXTRA_NVML_BDF_FLAGS_SO.get_or_init(|| {
         let cache_dir = tempfile::tempdir().unwrap();
-        let src = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../extra-fixtures/nvml.c")
-            .canonicalize()
-            .unwrap();
-        let wrapper = cache_dir.path().join("nvml_with_flags_wrapper.c");
-        fs::write(
-            &wrapper,
-            format!(
-                "#include \"{}\"\nunsigned int nvmlInitWithFlags(unsigned int flags) {{ (void)flags; return nvmlInit_v2(); }}\n",
-                src.display()
-            ),
-        )
-        .unwrap();
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extra-fixtures/nvml.c");
         let so_path = cache_dir.path().join("libnvidia-ml.so.1");
         assert!(Command::new("cc")
             .args(["-shared", "-fPIC", "-DAUDIT_WITH_BDF"])
-            .arg(&wrapper)
+            .arg(&src)
             .arg("-o")
             .arg(&so_path)
             .status()

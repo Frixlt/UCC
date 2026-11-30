@@ -24,23 +24,11 @@ fn compile_mock_nvml(dir: &Path) -> PathBuf {
     let cached_bytes = MOCK_NVML_SO.get_or_init(|| {
         let cache_dir = tempfile::tempdir().unwrap();
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let src = manifest_dir
-            .join("../../stand-fixtures/nvml.c")
-            .canonicalize()
-            .expect("stand-fixtures/nvml.c must exist");
-        let wrapper = cache_dir.path().join("nvml_with_flags_wrapper.c");
-        fs::write(
-            &wrapper,
-            format!(
-                "#include \"{}\"\nunsigned int nvmlInitWithFlags(unsigned int flags) {{ (void)flags; return nvmlInit_v2(); }}\n",
-                src.display()
-            ),
-        )
-        .expect("write wrapper");
+        let src = manifest_dir.join("../../stand-fixtures/nvml.c");
         let so_path = cache_dir.path().join("libnvidia-ml.so.1");
         let status = Command::new("cc")
             .args(["-shared", "-fPIC"])
-            .arg(&wrapper)
+            .arg(&src)
             .arg("-o")
             .arg(&so_path)
             .status()
