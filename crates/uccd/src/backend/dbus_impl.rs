@@ -447,6 +447,7 @@ impl UccdBackend for LiveUccdBackend {
             self.write_rw(&self.active_profile).webcam = prev_webcam;
             return false;
         }
+        self.sync_latest_committed_profile(&updated);
         if changed {
             self.emit_profile_changed(&updated);
         }
@@ -1527,6 +1528,9 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_sensor_data_collection_status(&self, status: bool) {
+        let Some(_op_guard) = self.enter_hardware_op() else {
+            return;
+        };
         if ucc_config::is_read_only_preview() || self.write_aborted_by_shutdown() {
             return;
         }
@@ -1546,6 +1550,9 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_dgpu_d0_metrics(&self, status: bool) {
+        let Some(_op_guard) = self.enter_hardware_op() else {
+            return;
+        };
         if ucc_config::is_read_only_preview() || self.write_aborted_by_shutdown() {
             return;
         }
@@ -1704,6 +1711,7 @@ impl UccdBackend for LiveUccdBackend {
             self.write_rw(&self.active_profile).fan.enable_water_cooler = prev_profile_enabled;
             return false;
         }
+        self.sync_latest_committed_profile(&updated);
         if prev_profile_enabled != enable {
             self.emit_profile_changed(&updated);
         }
@@ -1768,6 +1776,9 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_monitor_history_horizon(&self, seconds: i32) {
+        let Some(_op_guard) = self.enter_hardware_op() else {
+            return;
+        };
         if ucc_config::is_read_only_preview() || self.write_aborted_by_shutdown() {
             return;
         }

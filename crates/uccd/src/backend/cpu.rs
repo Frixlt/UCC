@@ -377,14 +377,26 @@ impl LiveUccdBackend {
         &self,
         profile: &UccProfile,
     ) -> Result<CpuApplyResult, String> {
-        self.apply_cpu_settings_inner(profile, true)
+        self.apply_cpu_settings_inner(profile, true, true)
+            .map_err(|(err, _)| err)
+    }
+
+    /// Applies CPU settings without performing unlocked internal rollback on failure;
+    /// returns `Err((msg, partial_rollback))` so `apply_profile_txn` can roll back under
+    /// `hw_reconcile_lock`.
+    pub(super) fn apply_cpu_settings_deferred_rollback(
+        &self,
+        profile: &UccProfile,
+    ) -> Result<CpuApplyResult, (String, Vec<(PathBuf, String)>)> {
+        self.apply_cpu_settings_inner(profile, true, false)
     }
 
     fn apply_cpu_settings_inner(
         &self,
         profile: &UccProfile,
         reset_reapply_attempts: bool,
-    ) -> Result<CpuApplyResult, String> {
+        rollback_internally_on_err: bool,
+    ) -> Result<CpuApplyResult, (String, Vec<(PathBuf, String)>)> {
         if self.is_vendor_unsupported() || ucc_config::is_read_only_preview() {
             return Ok(CpuApplyResult {
                 rollback: Vec::new(),
@@ -418,19 +430,28 @@ impl LiveUccdBackend {
         let all_ids: HashSet<u32> = all_cpus.iter().map(|(id, _)| *id).collect();
         let desired_online: HashSet<u32> = if let Some(ref sel) = cpu.enabled_cores {
             if sel.is_empty() || !sel.contains(&0) {
-                return Err("enabled_cores must be non-empty and include core 0".to_string());
+                return Err((
+                    "enabled_cores must be non-empty and include core 0".to_string(),
+                    Vec::new(),
+                ));
             }
             for id in sel {
                 if !all_ids.contains(id) {
-                    return Err(format!("Requested CPU core {id} does not exist"));
+                    return Err((
+                        format!("Requested CPU core {id} does not exist"),
+                        Vec::new(),
+                    ));
                 }
             }
             sel.iter().copied().collect()
         } else if let Some(count) = cpu.online_cores {
             if count == 0 || (count as usize) > all_cpus.len() {
-                return Err(format!(
-                    "online_cores ({count}) outside detected core count ({})",
-                    all_cpus.len()
+                return Err((
+                    format!(
+                        "online_cores ({count}) outside detected core count ({})",
+                        all_cpus.len()
+                    ),
+                    Vec::new(),
                 ));
             }
             all_cpus
@@ -658,19 +679,22 @@ impl LiveUccdBackend {
                 })
             }
             Err(err) => {
+                if !rollback_internally_on_err {
+                    return Err((err, rollback));
+                }
                 if self.shutdown_wait_expired.load(Ordering::SeqCst) {
-                    return Err(err);
+                    return Err((err, Vec::new()));
                 }
                 if !self.rollback_cpu_writes(rollback) {
                     if self.shutdown_wait_expired.load(Ordering::SeqCst) {
-                        return Err(err);
+                        return Err((err, Vec::new()));
                     }
                     self.sync_active_profile_from_hw_readback();
                     *self.lock_mutex(&self.last_applied_profile_state) = None;
                     *self.lock_mutex(&self.cpu_policy_applied_rev) = None;
                     self.set_mode_reapply_pending(true);
                 }
-                Err(err)
+                Err((err, Vec::new()))
             }
         }
     }
@@ -1098,7 +1122,7 @@ impl LiveUccdBackend {
             let attempt = self.cpu_reapply_attempts.fetch_add(1, Ordering::SeqCst) + 1;
             if attempt <= MAX_REAPPLY_ATTEMPTS {
                 let active = self.read_rw(&self.active_profile).clone();
-                let _ = self.apply_cpu_settings_inner(&active, false);
+                let _ = self.apply_cpu_settings_inner(&active, false, true);
             }
         }
     }

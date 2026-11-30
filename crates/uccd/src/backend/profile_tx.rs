@@ -438,13 +438,20 @@ impl LiveUccdBackend {
         &self,
         profile: &UccProfile,
         apply_display_webcam: bool,
-    ) {
+    ) -> bool {
+        let mut device_ok = true;
         if apply_display_webcam {
-            if profile.display.use_brightness && self.discover_backlight_device().is_some() {
-                let _ = self.set_display_brightness_internal(profile.display.brightness);
+            if profile.display.use_brightness
+                && self.discover_backlight_device().is_some()
+                && !self.set_display_brightness_internal(profile.display.brightness)
+            {
+                device_ok = false;
             }
-            if profile.webcam.use_status && self.webcam_sw_available_impl() {
-                let _ = self.set_webcam_internal(profile.webcam.status);
+            if profile.webcam.use_status
+                && self.webcam_sw_available_impl()
+                && !self.set_webcam_internal(profile.webcam.status)
+            {
+                device_ok = false;
             }
         }
 
@@ -489,6 +496,7 @@ impl LiveUccdBackend {
             });
             self.apply_active_cooler_targets_locked(&mut cooler, profile);
         }
+        device_ok
     }
 
     /// Reads current NVIDIA Dynamic Boost wattage via platform backend when supported.
@@ -1031,7 +1039,9 @@ impl LiveUccdBackend {
             }
         }
 
-        self.apply_fan_and_device_state_locked(&latest.profile, true);
+        if !self.apply_fan_and_device_state_locked(&latest.profile, true) {
+            repair_ok = false;
+        }
 
         if repair_ok {
             ApplyOutcome::SupersededReconciled
@@ -1425,19 +1435,32 @@ impl LiveUccdBackend {
         // concurrent update during Phases 1-3 remains pending for the reconciler.
         let phase1_effective = self.current_decision().effective;
         let phase1_pd_rev = self.power_devices.revision();
-        let Ok(cpu_res) = self.apply_cpu_settings(profile) else {
-            warn!(profile_id = %profile.id, "Profile apply failed: apply_cpu_settings error");
-            if !self.shutting_down.load(Ordering::SeqCst)
-                && !self.shutdown_wait_expired.load(Ordering::SeqCst)
-                && self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch
-                && matches!(
-                    self.reconcile_to_latest_committed(undo),
-                    ApplyOutcome::Failed
-                )
-            {
-                warn!(profile_id = %profile.id, "reconcile_to_latest_committed failed after CPU error");
+        let cpu_res = match self.apply_cpu_settings_deferred_rollback(profile) {
+            Ok(res) => res,
+            Err((err, partial_rb)) => {
+                undo.cpu_rollback = partial_rb;
+                warn!(
+                    profile_id = %profile.id,
+                    error = %err,
+                    "Profile apply failed: apply_cpu_settings error"
+                );
+                if self.shutting_down.load(Ordering::SeqCst) {
+                    return self.abort_apply_on_shutdown(undo);
+                }
+                if self.profile_commit_epoch.load(Ordering::SeqCst) != start_epoch {
+                    if matches!(
+                        self.reconcile_to_latest_committed(undo),
+                        ApplyOutcome::Failed
+                    ) {
+                        warn!(profile_id = %profile.id, "reconcile_to_latest_committed failed after CPU error");
+                    }
+                    return ApplyOutcome::Failed;
+                }
+                if !self.rollback_tx(undo, Some(start_epoch)) {
+                    warn!(profile_id = %profile.id, "Profile transaction rollback reported incomplete CPU restoration");
+                }
+                return ApplyOutcome::Failed;
             }
-            return ApplyOutcome::Failed;
         };
         undo.cpu_rollback = cpu_res.rollback;
 
@@ -1803,7 +1826,8 @@ impl LiveUccdBackend {
             Ok(rb) => {
                 undo.charging_rb = Some(rb);
             }
-            Err(()) => {
+            Err(partial_rb) => {
+                undo.charging_rb = Some(*partial_rb);
                 if self.shutting_down.load(Ordering::SeqCst) {
                     return self.abort_apply_on_shutdown(undo);
                 }
@@ -1978,11 +2002,19 @@ impl LiveUccdBackend {
                 self.record_in_flight_kb_baseline(tx_id, snap);
             }
             match self.apply_profile_keyboard(&committed_profile) {
-                Ok(applied) => {
-                    undo.wrote_kb = applied && undo.prev_kb.is_some();
+                Ok((applied, snap)) => {
+                    if let Some(s) = snap {
+                        self.record_in_flight_kb_baseline(tx_id, &s);
+                        undo.prev_kb = Some(s);
+                    }
+                    undo.wrote_kb = applied;
                 }
-                Err(()) => {
-                    undo.wrote_kb = undo.prev_kb.is_some();
+                Err(snap) => {
+                    if let Some(s) = snap {
+                        self.record_in_flight_kb_baseline(tx_id, &s);
+                        undo.prev_kb = Some(s);
+                    }
+                    undo.wrote_kb = true;
                     if self.shutting_down.load(Ordering::SeqCst) {
                         return self.abort_apply_on_shutdown(undo);
                     }
@@ -2063,7 +2095,12 @@ impl LiveUccdBackend {
                         }
                         post_phase2_charging_seq = self.charging_write_seq.load(Ordering::SeqCst);
                     }
-                    Err(()) => {
+                    Err(partial_rb) => {
+                        if let Some(ref mut existing) = undo.charging_rb {
+                            existing.merge_from(*partial_rb);
+                        } else {
+                            undo.charging_rb = Some(*partial_rb);
+                        }
                         warn!(
                             profile_id = %profile.id,
                             "Phase 3 charging re-verification failed; rolling back under hw_reconcile_lock"
@@ -2099,7 +2136,24 @@ impl LiveUccdBackend {
             }
             if self.kb_write_seq.load(Ordering::SeqCst) != post_phase2_kb_seq {
                 let kb_ok = if Self::profile_has_keyboard(&committed_profile) {
-                    self.apply_profile_keyboard(&committed_profile).is_ok()
+                    match self.apply_profile_keyboard(&committed_profile) {
+                        Ok((applied, snap)) => {
+                            if undo.prev_kb.is_none() {
+                                undo.prev_kb = snap;
+                            }
+                            if applied {
+                                undo.wrote_kb = true;
+                            }
+                            true
+                        }
+                        Err(snap) => {
+                            if undo.prev_kb.is_none() {
+                                undo.prev_kb = snap;
+                            }
+                            undo.wrote_kb = true;
+                            false
+                        }
+                    }
                 } else if let Some(ref kb) = self.snapshot_unmanaged_kb_baseline(tx_id) {
                     self.restore_keyboard_rollback(kb, Some(start_epoch))
                 } else {

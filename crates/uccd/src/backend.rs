@@ -865,6 +865,17 @@ impl LiveUccdBackend {
         self.capabilities.device.webcam_switch && self.platform.is_available()
     }
 
+    /// Synchronizes `latest_committed_profile` in-place when a direct setter commits a
+    /// field mutation onto the currently active profile, preventing stale rollback targets.
+    pub(super) fn sync_latest_committed_profile(&self, updated: &UccProfile) {
+        let mut latest = self.lock_mutex(&self.latest_committed_profile);
+        if let Some(ref mut rec) = *latest {
+            if rec.profile.id == updated.id {
+                rec.profile = updated.clone();
+            }
+        }
+    }
+
     pub(super) fn set_webcam_internal(&self, enabled: bool) -> bool {
         !self.shutdown_wait_expired.load(Ordering::SeqCst)
             && self.webcam_sw_available_impl()
@@ -1162,13 +1173,15 @@ impl LiveUccdBackend {
                             active.webcam.status = enabled;
                             active.clone()
                         };
-                        let _ = self.persist_active_profile_and_settings(
+                        if self.persist_active_profile_and_settings(
                             |_| {},
                             |prof| {
                                 prof.webcam.use_status = true;
                                 prof.webcam.status = enabled;
                             },
-                        );
+                        ) {
+                            self.sync_latest_committed_profile(&updated);
+                        }
                         self.emit_profile_changed(&updated);
                     }
                 } else {

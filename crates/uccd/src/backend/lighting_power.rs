@@ -426,9 +426,12 @@ impl LiveUccdBackend {
         ok
     }
 
-    pub(super) fn apply_profile_keyboard(&self, profile: &UccProfile) -> Result<bool, ()> {
+    pub(super) fn apply_profile_keyboard(
+        &self,
+        profile: &UccProfile,
+    ) -> Result<(bool, Option<KeyboardRollbackSnapshot>), Option<KeyboardRollbackSnapshot>> {
         if self.is_vendor_unsupported() || ucc_config::is_read_only_preview() {
-            return Ok(false);
+            return Ok((false, None));
         }
         let kb_id = profile
             .selected_keyboard_profile
@@ -437,7 +440,7 @@ impl LiveUccdBackend {
             .filter(|s| !s.is_empty())
             .unwrap_or(profile.keyboard.keyboard_profile_id.trim());
         if kb_id.is_empty() {
-            return Ok(false);
+            return Ok((false, None));
         }
         let saved_json = {
             let settings = self.read_rw(&self.settings);
@@ -448,20 +451,26 @@ impl LiveUccdBackend {
             })
         };
         let Some(val) = saved_json else {
-            return Ok(false);
+            return Ok((false, None));
         };
         let Some((states, _)) = Self::parse_keyboard_states_value(&val) else {
-            return Ok(false);
+            return Ok((false, None));
         };
         let (blank_kbd_on_lid_close, _) = self.effective_lid_lighting_policy_for(profile);
-        let (blanked_under_lid, hw_res) = {
+        let (captured_snap, blanked_under_lid, hw_res) = {
             let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
             if !ctrl.is_available() {
                 let _ = ctrl.init();
             }
             if !ctrl.is_available() {
-                return Ok(false);
+                return Ok((false, None));
             }
+            // Capture rollback snapshot atomically under the same `keyboard_ctrl` lock
+            // immediately before mutating hardware state (`REV4 P1-1`).
+            let captured_snap = ctrl.snapshot_hardware_state().map(|hw| {
+                let lid_saved = self.lock_mutex(&self.lid_saved_keyboard_states).clone();
+                (hw, lid_saved)
+            });
             let blanked_under_lid = self.is_lid_closed() && blank_kbd_on_lid_close;
             let target_states = if blanked_under_lid {
                 Self::blanked_keyboard_states(&states)
@@ -479,15 +488,15 @@ impl LiveUccdBackend {
                 }
             }
             self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
-            (blanked_under_lid, hw_res)
+            (captured_snap, blanked_under_lid, hw_res)
         };
         if hw_res.is_err() {
-            return Err(());
+            return Err(captured_snap);
         }
         if !blanked_under_lid {
             self.lock_mutex(&self.lightbar_ctrl).keyboard_changed();
         }
-        Ok(true)
+        Ok((true, captured_snap))
     }
 
     pub(super) fn current_lid_source_policy(&self) -> LidSourcePolicy {
@@ -921,6 +930,10 @@ impl LiveUccdBackend {
                         active.keyboard.keyboard_profile_id.clear();
                         updated_profile = Some(active.clone());
                     }
+                }
+                drop(active);
+                if let Some(ref updated) = updated_profile {
+                    self.sync_latest_committed_profile(updated);
                 }
             },
         ) {
