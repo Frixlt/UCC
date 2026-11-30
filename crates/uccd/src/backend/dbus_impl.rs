@@ -419,6 +419,9 @@ impl UccdBackend for LiveUccdBackend {
             return false;
         }
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        if self.write_aborted_by_shutdown() {
+            return false;
+        }
         let prev_hw = self.platform.read_webcam().ok();
         if !self.set_webcam_internal(enabled) {
             return false;
