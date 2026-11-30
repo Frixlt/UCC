@@ -162,7 +162,7 @@ jobs:
       - name: Build release binaries & stage manifest/SBOM
         run: |
           cargo build --workspace --bins --release --locked
-          cargo run -p xtask --locked -- dist dist/stage target/release
+          cargo run --release -p xtask --locked -- dist dist/stage target/release
           for f in dist/*.tar.gz dist/*.tar.gz.sha256 \
                    dist/stage/share/doc/ucc/RELEASE_MANIFEST.json \
                    dist/stage/share/doc/ucc/SBOM.json; do
