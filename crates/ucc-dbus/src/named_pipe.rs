@@ -688,6 +688,9 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
                     }
                 }
             }
+            if self.is_shutdown() {
+                self.transport.signal_shutdown();
+            }
         });
 
         if let Some(err) = accept_err {
@@ -1413,14 +1416,6 @@ mod win32 {
         caller: Mutex<Option<CallerIdentity>>,
         pending: Vec<u8>,
         io_timeout_ms: u32,
-    }
-
-    impl Drop for Win32NamedPipeConnection {
-        fn drop(&mut self) {
-            unsafe {
-                DisconnectNamedPipe(self.handle.as_raw());
-            }
-        }
     }
 
     impl NamedPipeConnection for Win32NamedPipeConnection {

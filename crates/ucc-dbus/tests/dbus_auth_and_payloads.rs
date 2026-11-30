@@ -212,6 +212,8 @@ impl UccdBackend for BlockingWebcamBackend {
         rt.block_on(async {
             if !self.released.load(Ordering::SeqCst) {
                 let notified = self.gate.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 if !self.released.load(Ordering::SeqCst) {
                     let _ = tokio::time::timeout(Duration::from_secs(3), notified).await;
                 }
