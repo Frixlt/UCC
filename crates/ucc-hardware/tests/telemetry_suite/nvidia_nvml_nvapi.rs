@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
-use tempfile::TempDir;
 use ucc_hardware::{
     decode_history_binary, dgpu_to_legacy_json, find_intel_gpu_rapl_path, igpu_to_legacy_json,
     nvidia_telemetry_due, read_amd_gpu_hwmon, read_intel_igpu_sysfs, CpuTelemetryReader, GpuVendor,
@@ -17,16 +16,26 @@ use ucc_hardware::{
 #[allow(unused_imports)]
 use super::common::*;
 
-static EXTRA_NVML_BDF_SO: OnceLock<(TempDir, PathBuf)> = OnceLock::new();
-static EXTRA_NVML_BDF_FAIL_POWER_SO: OnceLock<(TempDir, PathBuf)> = OnceLock::new();
-static EXT_NVML_SO: OnceLock<(TempDir, PathBuf)> = OnceLock::new();
-static MOCK_NVAPI_NOBUS_SO: OnceLock<(TempDir, PathBuf)> = OnceLock::new();
-static MOCK_NVAPI_BUS_SO: OnceLock<(TempDir, PathBuf)> = OnceLock::new();
-static NVML_MEM_V2_ONLY_SO: OnceLock<(TempDir, PathBuf)> = OnceLock::new();
-static NVML_MEM_BOTH_SO: OnceLock<(TempDir, PathBuf)> = OnceLock::new();
+fn write_cached_so(dst: &Path, bytes: &[u8]) {
+    std::fs::write(dst, bytes).expect("failed to write cached mock .so");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dst, std::fs::Permissions::from_mode(0o755))
+            .expect("failed to set executable permissions on mock .so");
+    }
+}
+
+static EXTRA_NVML_BDF_SO: OnceLock<Vec<u8>> = OnceLock::new();
+static EXTRA_NVML_BDF_FAIL_POWER_SO: OnceLock<Vec<u8>> = OnceLock::new();
+static EXT_NVML_SO: OnceLock<Vec<u8>> = OnceLock::new();
+static MOCK_NVAPI_NOBUS_SO: OnceLock<Vec<u8>> = OnceLock::new();
+static MOCK_NVAPI_BUS_SO: OnceLock<Vec<u8>> = OnceLock::new();
+static NVML_MEM_V2_ONLY_SO: OnceLock<Vec<u8>> = OnceLock::new();
+static NVML_MEM_BOTH_SO: OnceLock<Vec<u8>> = OnceLock::new();
 
 pub(super) fn compile_extra_nvml_bdf(dir: &Path, filename: &str) -> PathBuf {
-    let (_, cached_so) = EXTRA_NVML_BDF_SO.get_or_init(|| {
+    let cached_bytes = EXTRA_NVML_BDF_SO.get_or_init(|| {
         let cache_dir = tempfile::tempdir().unwrap();
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extra-fixtures/nvml.c");
         let so_path = cache_dir.path().join("nvml.so");
@@ -38,15 +47,15 @@ pub(super) fn compile_extra_nvml_bdf(dir: &Path, filename: &str) -> PathBuf {
             .status()
             .unwrap()
             .success());
-        (cache_dir, so_path)
+        std::fs::read(&so_path).expect("failed to read compiled mock .so")
     });
     let dst = dir.join(filename);
-    std::fs::copy(cached_so, &dst).unwrap();
+    write_cached_so(&dst, cached_bytes);
     dst
 }
 
 fn compile_extra_nvml_bdf_fail_power(dir: &Path) -> PathBuf {
-    let (_, cached_so) = EXTRA_NVML_BDF_FAIL_POWER_SO.get_or_init(|| {
+    let cached_bytes = EXTRA_NVML_BDF_FAIL_POWER_SO.get_or_init(|| {
         let cache_dir = tempfile::tempdir().unwrap();
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extra-fixtures/nvml.c");
         let text = std::fs::read_to_string(src)
@@ -63,15 +72,15 @@ fn compile_extra_nvml_bdf_fail_power(dir: &Path) -> PathBuf {
             .status()
             .unwrap()
             .success());
-        (cache_dir, so_path)
+        std::fs::read(&so_path).expect("failed to read compiled mock .so")
     });
     let dst = dir.join("nvml.so");
-    std::fs::copy(cached_so, &dst).unwrap();
+    write_cached_so(&dst, cached_bytes);
     dst
 }
 
 fn compile_ext_nvml(dir: &Path) -> PathBuf {
-    let (_, cached_so) = EXT_NVML_SO.get_or_init(|| {
+    let cached_bytes = EXT_NVML_SO.get_or_init(|| {
         let cache_dir = tempfile::tempdir().unwrap();
         let ext_nvml_c = cache_dir.path().join("ext_nvml.c");
         let ext_nvml_so = cache_dir.path().join("ext_nvml.so");
@@ -120,15 +129,15 @@ fn compile_ext_nvml(dir: &Path) -> PathBuf {
             .status()
             .unwrap()
             .success());
-        (cache_dir, ext_nvml_so)
+        std::fs::read(&ext_nvml_so).expect("failed to read compiled mock .so")
     });
     let dst = dir.join("ext_nvml.so");
-    std::fs::copy(cached_so, &dst).unwrap();
+    write_cached_so(&dst, cached_bytes);
     dst
 }
 
 fn compile_mock_nvapi_nobus(dir: &Path, filename: &str) -> PathBuf {
-    let (_, cached_so) = MOCK_NVAPI_NOBUS_SO.get_or_init(|| {
+    let cached_bytes = MOCK_NVAPI_NOBUS_SO.get_or_init(|| {
         let cache_dir = tempfile::tempdir().unwrap();
         let nvapi_c = cache_dir.path().join("mock_nvapi.c");
         let nvapi_so = cache_dir.path().join("mock_nvapi.so");
@@ -160,15 +169,15 @@ fn compile_mock_nvapi_nobus(dir: &Path, filename: &str) -> PathBuf {
             .status()
             .unwrap()
             .success());
-        (cache_dir, nvapi_so)
+        std::fs::read(&nvapi_so).expect("failed to read compiled mock .so")
     });
     let dst = dir.join(filename);
-    std::fs::copy(cached_so, &dst).unwrap();
+    write_cached_so(&dst, cached_bytes);
     dst
 }
 
 fn compile_mock_nvapi_bus(dir: &Path, filename: &str) -> PathBuf {
-    let (_, cached_so) = MOCK_NVAPI_BUS_SO.get_or_init(|| {
+    let cached_bytes = MOCK_NVAPI_BUS_SO.get_or_init(|| {
         let cache_dir = tempfile::tempdir().unwrap();
         let nvapi_c = cache_dir.path().join("nvapi_bus.c");
         let nvapi_so = cache_dir.path().join("nvapi_bus.so");
@@ -204,15 +213,15 @@ fn compile_mock_nvapi_bus(dir: &Path, filename: &str) -> PathBuf {
             .status()
             .unwrap()
             .success());
-        (cache_dir, nvapi_so)
+        std::fs::read(&nvapi_so).expect("failed to read compiled mock .so")
     });
     let dst = dir.join(filename);
-    std::fs::copy(cached_so, &dst).unwrap();
+    write_cached_so(&dst, cached_bytes);
     dst
 }
 
 fn compile_nvml_mem_v2_only(dir: &Path) -> PathBuf {
-    let (_, cached_so) = NVML_MEM_V2_ONLY_SO.get_or_init(|| {
+    let cached_bytes = NVML_MEM_V2_ONLY_SO.get_or_init(|| {
         let cache_dir = tempfile::tempdir().unwrap();
         let base_src = std::fs::read_to_string(
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extra-fixtures/nvml.c"),
@@ -245,15 +254,15 @@ fn compile_nvml_mem_v2_only(dir: &Path) -> PathBuf {
             .status()
             .unwrap()
             .success());
-        (cache_dir, v2_only_so)
+        std::fs::read(&v2_only_so).expect("failed to read compiled mock .so")
     });
     let dst = dir.join("v2_only.so");
-    std::fs::copy(cached_so, &dst).unwrap();
+    write_cached_so(&dst, cached_bytes);
     dst
 }
 
 fn compile_nvml_mem_both(dir: &Path) -> PathBuf {
-    let (_, cached_so) = NVML_MEM_BOTH_SO.get_or_init(|| {
+    let cached_bytes = NVML_MEM_BOTH_SO.get_or_init(|| {
         let cache_dir = tempfile::tempdir().unwrap();
         let base_src = std::fs::read_to_string(
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extra-fixtures/nvml.c"),
@@ -282,10 +291,10 @@ fn compile_nvml_mem_both(dir: &Path) -> PathBuf {
             .status()
             .unwrap()
             .success());
-        (cache_dir, both_so)
+        std::fs::read(&both_so).expect("failed to read compiled mock .so")
     });
     let dst = dir.join("both.so");
-    std::fs::copy(cached_so, &dst).unwrap();
+    write_cached_so(&dst, cached_bytes);
     dst
 }
 

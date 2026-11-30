@@ -3,13 +3,22 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
-use tempfile::TempDir;
 use ucc_hardware::nvml::{NvidiaPowerGuard, NvmlWrapper};
 
-static STAND_NVML_SO: OnceLock<(TempDir, PathBuf)> = OnceLock::new();
+fn write_cached_so(dst: &Path, bytes: &[u8]) {
+    std::fs::write(dst, bytes).expect("failed to write cached mock .so");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dst, std::fs::Permissions::from_mode(0o755))
+            .expect("failed to set executable permissions on mock .so");
+    }
+}
+
+static STAND_NVML_SO: OnceLock<Vec<u8>> = OnceLock::new();
 
 fn compile_stand_nvml(dir: &Path) -> PathBuf {
-    let (_, cached_so) = STAND_NVML_SO.get_or_init(|| {
+    let cached_bytes = STAND_NVML_SO.get_or_init(|| {
         let cache_dir = tempfile::tempdir().unwrap();
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../stand-fixtures/nvml.c");
         let so_path = cache_dir.path().join("libnvidia-ml.so.1");
@@ -21,10 +30,10 @@ fn compile_stand_nvml(dir: &Path) -> PathBuf {
             .status()
             .unwrap();
         assert!(status_cc.success());
-        (cache_dir, so_path)
+        std::fs::read(&so_path).expect("failed to read compiled mock .so")
     });
     let so_path = dir.join("libnvidia-ml.so.1");
-    fs::copy(cached_so, &so_path).unwrap();
+    write_cached_so(&so_path, cached_bytes);
     so_path
 }
 

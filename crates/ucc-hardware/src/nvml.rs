@@ -1226,22 +1226,24 @@ impl NvmlWrapper {
                 self.init_ok.store(true, Ordering::SeqCst);
             }
 
-            if self.device_count.load(Ordering::SeqCst) == 0
-                && *all_awake.get_or_insert_with(|| self.power_guard.are_all_dgpus_awake())
-            {
-                unsafe {
-                    let mut count: c_uint = 0;
-                    let count_ret = (self.fn_device_get_count)(&mut count);
-                    if count_ret == NVML_SUCCESS && count > 0 {
-                        self.device_count.store(count, Ordering::SeqCst);
-                    } else if count_ret != NVML_SUCCESS {
-                        if is_fatal_nvml_error(count_ret) {
-                            self.reset_nvml_session_locked(&write_guard);
+            if self.device_count.load(Ordering::SeqCst) == 0 {
+                if *all_awake.get_or_insert_with(|| self.power_guard.are_all_dgpus_awake()) {
+                    unsafe {
+                        let mut count: c_uint = 0;
+                        let count_ret = (self.fn_device_get_count)(&mut count);
+                        if count_ret == NVML_SUCCESS && count > 0 {
+                            self.device_count.store(count, Ordering::SeqCst);
+                        } else if count_ret != NVML_SUCCESS {
+                            if is_fatal_nvml_error(count_ret) {
+                                self.reset_nvml_session_locked(&write_guard);
+                            }
+                            return Err(NvmlError::NvmlCall(count_ret));
+                        } else {
+                            return Err(NvmlError::NoGpuFound);
                         }
-                        return Err(NvmlError::NvmlCall(count_ret));
-                    } else {
-                        return Err(NvmlError::NoGpuFound);
                     }
+                } else if !is_bdf_capable {
+                    return Err(NvmlError::GpuSuspended);
                 }
             }
             drop(write_guard);

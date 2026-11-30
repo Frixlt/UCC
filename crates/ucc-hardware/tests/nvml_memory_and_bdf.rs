@@ -6,20 +6,29 @@ use std::{
     process::Command,
     sync::{Mutex, OnceLock},
 };
-use tempfile::TempDir;
 use ucc_hardware::{NvidiaPowerGuard, NvmlError, NvmlWrapper};
 
+fn write_cached_so(dst: &Path, bytes: &[u8]) {
+    std::fs::write(dst, bytes).expect("failed to write cached mock .so");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dst, std::fs::Permissions::from_mode(0o755))
+            .expect("failed to set executable permissions on mock .so");
+    }
+}
+
 static NVML_REMEDIATION_MUTEX: Mutex<()> = Mutex::new(());
-static HOTPLUG_BDF_NVML_SO: OnceLock<(TempDir, PathBuf)> = OnceLock::new();
-static EXTRA_NVML_INDEX_SO: OnceLock<(TempDir, PathBuf)> = OnceLock::new();
-static EXTRA_NVML_BDF_FLAGS_SO: OnceLock<(TempDir, PathBuf)> = OnceLock::new();
-static INDEX_PROBES_NVML_SO: OnceLock<(TempDir, PathBuf)> = OnceLock::new();
-static FAILING_BDF_NVML_SO: OnceLock<(TempDir, PathBuf)> = OnceLock::new();
-static TOPOLOGY_CHANGE_NVML_SO: OnceLock<(TempDir, PathBuf)> = OnceLock::new();
-static POWER_FAIL_BDF_NVML_SO: OnceLock<(TempDir, PathBuf)> = OnceLock::new();
+static HOTPLUG_BDF_NVML_SO: OnceLock<Vec<u8>> = OnceLock::new();
+static EXTRA_NVML_INDEX_SO: OnceLock<Vec<u8>> = OnceLock::new();
+static EXTRA_NVML_BDF_FLAGS_SO: OnceLock<Vec<u8>> = OnceLock::new();
+static INDEX_PROBES_NVML_SO: OnceLock<Vec<u8>> = OnceLock::new();
+static FAILING_BDF_NVML_SO: OnceLock<Vec<u8>> = OnceLock::new();
+static TOPOLOGY_CHANGE_NVML_SO: OnceLock<Vec<u8>> = OnceLock::new();
+static POWER_FAIL_BDF_NVML_SO: OnceLock<Vec<u8>> = OnceLock::new();
 
 fn compile_hotplug_bdf_nvml(dir: &Path) -> PathBuf {
-    let (_, cached_so) = HOTPLUG_BDF_NVML_SO.get_or_init(|| {
+    let cached_bytes = HOTPLUG_BDF_NVML_SO.get_or_init(|| {
         let cache_dir = tempfile::tempdir().unwrap();
         let mock = cache_dir.path().join("driver.so");
         let source = cache_dir.path().join("driver.c");
@@ -46,15 +55,15 @@ fn compile_hotplug_bdf_nvml(dir: &Path) -> PathBuf {
             .status()
             .unwrap()
             .success());
-        (cache_dir, mock)
+        std::fs::read(&mock).expect("failed to read compiled mock .so")
     });
     let mock = dir.join("driver.so");
-    fs::copy(cached_so, &mock).unwrap();
+    write_cached_so(&mock, cached_bytes);
     mock
 }
 
 fn compile_extra_nvml_index(dir: &Path) -> PathBuf {
-    let (_, cached_so) = EXTRA_NVML_INDEX_SO.get_or_init(|| {
+    let cached_bytes = EXTRA_NVML_INDEX_SO.get_or_init(|| {
         let cache_dir = tempfile::tempdir().unwrap();
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extra-fixtures/nvml.c");
         let so_path = cache_dir.path().join("libnvidia-ml.so.1");
@@ -66,15 +75,15 @@ fn compile_extra_nvml_index(dir: &Path) -> PathBuf {
             .status()
             .unwrap()
             .success());
-        (cache_dir, so_path)
+        std::fs::read(&so_path).expect("failed to read compiled mock .so")
     });
     let so_path = dir.join("libnvidia-ml.so.1");
-    fs::copy(cached_so, &so_path).unwrap();
+    write_cached_so(&so_path, cached_bytes);
     so_path
 }
 
 fn compile_extra_nvml_bdf_with_flags(dir: &Path) -> PathBuf {
-    let (_, cached_so) = EXTRA_NVML_BDF_FLAGS_SO.get_or_init(|| {
+    let cached_bytes = EXTRA_NVML_BDF_FLAGS_SO.get_or_init(|| {
         let cache_dir = tempfile::tempdir().unwrap();
         let src = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../extra-fixtures/nvml.c")
@@ -98,15 +107,15 @@ fn compile_extra_nvml_bdf_with_flags(dir: &Path) -> PathBuf {
             .status()
             .unwrap()
             .success());
-        (cache_dir, so_path)
+        std::fs::read(&so_path).expect("failed to read compiled mock .so")
     });
     let so_path = dir.join("libnvidia-ml.so.1");
-    fs::copy(cached_so, &so_path).unwrap();
+    write_cached_so(&so_path, cached_bytes);
     so_path
 }
 
 fn compile_index_probes_nvml(dir: &Path) -> PathBuf {
-    let (_, cached_so) = INDEX_PROBES_NVML_SO.get_or_init(|| {
+    let cached_bytes = INDEX_PROBES_NVML_SO.get_or_init(|| {
         let cache_dir = tempfile::tempdir().unwrap();
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extra-fixtures/nvml.c");
         let modified = cache_dir.path().join("driver.c");
@@ -133,15 +142,15 @@ fn compile_index_probes_nvml(dir: &Path) -> PathBuf {
             .status()
             .unwrap()
             .success());
-        (cache_dir, mock)
+        std::fs::read(&mock).expect("failed to read compiled mock .so")
     });
     let mock = dir.join("fake.so");
-    fs::copy(cached_so, &mock).unwrap();
+    write_cached_so(&mock, cached_bytes);
     mock
 }
 
 fn compile_failing_bdf_nvml(dir: &Path) -> PathBuf {
-    let (_, cached_so) = FAILING_BDF_NVML_SO.get_or_init(|| {
+    let cached_bytes = FAILING_BDF_NVML_SO.get_or_init(|| {
         let cache_dir = tempfile::tempdir().unwrap();
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extra-fixtures/nvml.c");
         let modified = cache_dir.path().join("driver.c");
@@ -166,15 +175,15 @@ fn compile_failing_bdf_nvml(dir: &Path) -> PathBuf {
             .status()
             .unwrap()
             .success());
-        (cache_dir, library)
+        std::fs::read(&library).expect("failed to read compiled mock .so")
     });
     let library = dir.join("fake.so");
-    fs::copy(cached_so, &library).unwrap();
+    write_cached_so(&library, cached_bytes);
     library
 }
 
 fn compile_topology_change_nvml(dir: &Path) -> PathBuf {
-    let (_, cached_so) = TOPOLOGY_CHANGE_NVML_SO.get_or_init(|| {
+    let cached_bytes = TOPOLOGY_CHANGE_NVML_SO.get_or_init(|| {
         let cache_dir = tempfile::tempdir().unwrap();
         let template = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extra-fixtures/nvml.c");
         let src = cache_dir.path().join("mock.c");
@@ -196,15 +205,15 @@ fn compile_topology_change_nvml(dir: &Path) -> PathBuf {
             .status()
             .unwrap()
             .success());
-        (cache_dir, so)
+        std::fs::read(&so).expect("failed to read compiled mock .so")
     });
     let so = dir.join("mock.so");
-    fs::copy(cached_so, &so).unwrap();
+    write_cached_so(&so, cached_bytes);
     so
 }
 
 fn compile_power_fail_bdf_nvml(dir: &Path) -> PathBuf {
-    let (_, cached_so) = POWER_FAIL_BDF_NVML_SO.get_or_init(|| {
+    let cached_bytes = POWER_FAIL_BDF_NVML_SO.get_or_init(|| {
         let cache_dir = tempfile::tempdir().unwrap();
         let template = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extra-fixtures/nvml.c");
         let src = cache_dir.path().join("mock.c");
@@ -221,10 +230,10 @@ fn compile_power_fail_bdf_nvml(dir: &Path) -> PathBuf {
             .status()
             .unwrap()
             .success());
-        (cache_dir, so)
+        std::fs::read(&so).expect("failed to read compiled mock .so")
     });
     let so = dir.join("mock.so");
-    fs::copy(cached_so, &so).unwrap();
+    write_cached_so(&so, cached_bytes);
     so
 }
 

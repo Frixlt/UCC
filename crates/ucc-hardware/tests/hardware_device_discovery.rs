@@ -6,15 +6,24 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Barrier, Mutex, OnceLock},
 };
-use tempfile::TempDir;
 use ucc_hardware::{set_uniwill_tdp, MockHardwareIo, NvidiaPowerGuard, NvmlWrapper, SysfsRoot};
 
+fn write_cached_so(dst: &Path, bytes: &[u8]) {
+    std::fs::write(dst, bytes).expect("failed to write cached mock .so");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dst, std::fs::Permissions::from_mode(0o755))
+            .expect("failed to set executable permissions on mock .so");
+    }
+}
+
 static TEST_MUTEX: Mutex<()> = Mutex::new(());
-static STAND_NVML_SO: OnceLock<(TempDir, PathBuf)> = OnceLock::new();
-static OPEN_ANCESTOR_SO: OnceLock<(TempDir, PathBuf)> = OnceLock::new();
+static STAND_NVML_SO: OnceLock<Vec<u8>> = OnceLock::new();
+static OPEN_ANCESTOR_SO: OnceLock<Vec<u8>> = OnceLock::new();
 
 fn compile_stand_nvml(dir: &Path) -> PathBuf {
-    let (_, cached_so) = STAND_NVML_SO.get_or_init(|| {
+    let cached_bytes = STAND_NVML_SO.get_or_init(|| {
         let cache_dir = tempfile::tempdir().unwrap();
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         let src = manifest_dir.join("../../stand-fixtures/nvml.c");
@@ -27,15 +36,15 @@ fn compile_stand_nvml(dir: &Path) -> PathBuf {
             .status()
             .expect("cc must be available");
         assert!(status.success(), "failed to compile stand-fixtures/nvml.c");
-        (cache_dir, so_path)
+        std::fs::read(&so_path).expect("failed to read compiled mock .so")
     });
     let so_path = dir.join("libnvidia-ml.so.1");
-    fs::copy(cached_so, &so_path).expect("failed to copy cached stand-fixtures/nvml.c .so");
+    write_cached_so(&so_path, cached_bytes);
     so_path
 }
 
 fn compile_open_ancestor(dir: &Path) -> PathBuf {
-    let (_, cached_so) = OPEN_ANCESTOR_SO.get_or_init(|| {
+    let cached_bytes = OPEN_ANCESTOR_SO.get_or_init(|| {
         let cache_dir = tempfile::tempdir().unwrap();
         let src =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extra-fixtures/open-ancestor.c");
@@ -48,10 +57,10 @@ fn compile_open_ancestor(dir: &Path) -> PathBuf {
             .status()
             .expect("cc must be available");
         assert!(cc_status.success(), "failed to compile open-ancestor.c");
-        (cache_dir, so_path)
+        std::fs::read(&so_path).expect("failed to read compiled mock .so")
     });
     let so_path = dir.join("open-ancestor.so");
-    fs::copy(cached_so, &so_path).expect("failed to copy cached open-ancestor.so");
+    write_cached_so(&so_path, cached_bytes);
     so_path
 }
 
