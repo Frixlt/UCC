@@ -543,11 +543,25 @@ impl<B: UccdBackend> UccdInterface<B> {
         .await
     }
 
-    async fn offload_result<F>(&self, lane: OffloadLane, f: F) -> zbus::fdo::Result<()>
+    async fn offload_result<F>(
+        &self,
+        lane: OffloadLane,
+        conn: &zbus::Connection,
+        sender: Option<&str>,
+        f: F,
+    ) -> zbus::fdo::Result<()>
     where
         F: FnOnce(&B) + Send + 'static,
     {
-        offload_result_impl(&self.backend, &self.lanes, lane, "UccdInterface", None, f).await
+        offload_result_impl(
+            &self.backend,
+            &self.lanes,
+            lane,
+            "UccdInterface",
+            Some((conn, sender)),
+            f,
+        )
+        .await
     }
 
     async fn offload_fdo_result<F>(
@@ -665,7 +679,13 @@ impl<B: UccdBackend> UccdLegacyInterface<B> {
         .await
     }
 
-    async fn offload_result<F>(&self, lane: OffloadLane, f: F) -> zbus::fdo::Result<()>
+    async fn offload_result<F>(
+        &self,
+        lane: OffloadLane,
+        conn: &zbus::Connection,
+        sender: Option<&str>,
+        f: F,
+    ) -> zbus::fdo::Result<()>
     where
         F: FnOnce(&B) + Send + 'static,
     {
@@ -674,7 +694,7 @@ impl<B: UccdBackend> UccdLegacyInterface<B> {
             &self.lanes,
             lane,
             "UccdLegacyInterface",
-            None,
+            Some((conn, sender)),
             f,
         )
         .await
@@ -2917,7 +2937,7 @@ macro_rules! impl_uccd_methods {
                         "Polkit authorization denied".into(),
                     ));
                 }
-                self.offload_result(OffloadLane::Misc, move |b| {
+                self.offload_result(OffloadLane::Misc, conn, sender, move |b| {
                     b.set_sensor_data_collection_status(status)
                 })
                 .await?;
@@ -2958,7 +2978,7 @@ macro_rules! impl_uccd_methods {
                         "Polkit authorization denied".into(),
                     ));
                 }
-                self.offload_result(OffloadLane::PowerGpu, move |b| {
+                self.offload_result(OffloadLane::PowerGpu, conn, sender, move |b| {
                     b.set_dgpu_d0_metrics(status)
                 })
                 .await?;
@@ -3538,7 +3558,7 @@ macro_rules! impl_uccd_methods {
                         "monitor history horizon {seconds} out of range 1..=86400"
                     )));
                 }
-                self.offload_result(OffloadLane::Misc, move |b| {
+                self.offload_result(OffloadLane::Misc, conn, sender, move |b| {
                     b.set_monitor_history_horizon(seconds)
                 })
                 .await?;

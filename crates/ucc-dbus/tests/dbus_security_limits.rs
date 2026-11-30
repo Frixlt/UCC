@@ -19,6 +19,7 @@ use zbus::zvariant::OwnedValue;
 struct BlockingWebcamBackend {
     in_flight: AtomicUsize,
     max_in_flight: AtomicUsize,
+    released: std::sync::atomic::AtomicBool,
     gate: Arc<tokio::sync::Notify>,
 }
 
@@ -32,7 +33,12 @@ impl UccdBackend for BlockingWebcamBackend {
             .build()
             .unwrap();
         rt.block_on(async {
-            let _ = tokio::time::timeout(Duration::from_secs(3), self.gate.notified()).await;
+            if !self.released.load(Ordering::SeqCst) {
+                let notified = self.gate.notified();
+                if !self.released.load(Ordering::SeqCst) {
+                    let _ = tokio::time::timeout(Duration::from_secs(3), notified).await;
+                }
+            }
         });
         self.in_flight.fetch_sub(1, Ordering::SeqCst);
         true
@@ -44,6 +50,7 @@ async fn t_sec_04_offload_concurrency_is_bounded_under_slow_rpc_flood() {
     let backend = Arc::new(BlockingWebcamBackend {
         in_flight: AtomicUsize::new(0),
         max_in_flight: AtomicUsize::new(0),
+        released: std::sync::atomic::AtomicBool::new(false),
         gate: Arc::new(tokio::sync::Notify::new()),
     });
     let bus_name = format!("org.test.uccd.sec04_{}", std::process::id());
@@ -74,16 +81,22 @@ async fn t_sec_04_offload_concurrency_is_bounded_under_slow_rpc_flood() {
         handles.push(tokio::spawn(async move { p.set_webcam(true).await }));
     }
 
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while backend.max_in_flight.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
     let peak = backend.max_in_flight.load(Ordering::SeqCst);
+    backend.released.store(true, Ordering::SeqCst);
     backend.gate.notify_waiters();
     for h in handles {
         let _ = h.await;
     }
 
     assert!(
-        peak <= 16,
-        "offload_* spawned {peak} concurrent blocking OS threads on 40 RPCs; concurrency must be bounded (<= 16)"
+        (1..=16).contains(&peak),
+        "offload_* spawned {peak} concurrent blocking OS threads on 40 RPCs; concurrency must be bounded (1..=16)"
     );
 }
 

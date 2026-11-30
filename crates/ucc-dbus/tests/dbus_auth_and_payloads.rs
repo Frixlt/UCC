@@ -197,6 +197,7 @@ async fn r02_apply_profile_with_charging_fields_requires_manage_hardware() {
 struct BlockingWebcamBackend {
     in_flight: AtomicUsize,
     max_in_flight: AtomicUsize,
+    released: std::sync::atomic::AtomicBool,
     gate: Arc<tokio::sync::Notify>,
 }
 
@@ -209,7 +210,12 @@ impl UccdBackend for BlockingWebcamBackend {
             .build()
             .unwrap();
         rt.block_on(async {
-            let _ = tokio::time::timeout(Duration::from_secs(3), self.gate.notified()).await;
+            if !self.released.load(Ordering::SeqCst) {
+                let notified = self.gate.notified();
+                if !self.released.load(Ordering::SeqCst) {
+                    let _ = tokio::time::timeout(Duration::from_secs(3), notified).await;
+                }
+            }
         });
         self.in_flight.fetch_sub(1, Ordering::SeqCst);
         true
@@ -225,6 +231,7 @@ async fn r22_dbus_aliases_share_single_offload_lanes_budget() {
     let backend = Arc::new(BlockingWebcamBackend {
         in_flight: AtomicUsize::new(0),
         max_in_flight: AtomicUsize::new(0),
+        released: std::sync::atomic::AtomicBool::new(false),
         gate: Arc::new(tokio::sync::Notify::new()),
     });
     let bus_name = format!("org.test.uccd.r22_{}", std::process::id());
@@ -291,16 +298,21 @@ async fn r22_dbus_aliases_share_single_offload_lanes_budget() {
         handles.push(tokio::spawn(async move { p4.set_webcam(true).await }));
     }
 
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while backend.max_in_flight.load(Ordering::SeqCst) < 4 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
     let peak = backend.max_in_flight.load(Ordering::SeqCst);
+    backend.released.store(true, Ordering::SeqCst);
     backend.gate.notify_waiters();
     for h in handles {
         let _ = h.await;
     }
 
     assert!(
-        peak <= 4,
-        "R22: aliases across {DBUS_PATH} and {DBUS_PATH_ALT} spawned {peak} concurrent Display-lane ops; expected shared budget <= 4"
+        (1..=4).contains(&peak),
+        "R22: aliases across {DBUS_PATH} and {DBUS_PATH_ALT} spawned {peak} concurrent Display-lane ops; expected 1..=4"
     );
 }
 
