@@ -600,6 +600,7 @@ impl LiveUccdBackend {
                 self.lock_mutex(&self.latest_committed_profile)
                     .as_ref()
                     .and_then(|r| r.hw_kb.clone())
+                    .or_else(|| self.lock_mutex(&self.last_direct_kb_snapshot).clone())
             } else {
                 undo.prev_kb.clone()
             };
@@ -608,7 +609,7 @@ impl LiveUccdBackend {
                     warn!("Failed restoring keyboard state during rollback");
                     ok = false;
                 }
-            } else if !direct_kb_committed {
+            } else {
                 ok = false;
             }
         }

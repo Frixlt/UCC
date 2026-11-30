@@ -484,7 +484,9 @@ impl LiveUccdBackend {
             self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
             let hw_res = ctrl.apply_states(&target_states);
             if hw_res.is_ok() {
-                self.kb_settings_commit_seq.fetch_add(1, Ordering::SeqCst);
+                if in_flight_tx_id.is_none() {
+                    self.kb_settings_commit_seq.fetch_add(1, Ordering::SeqCst);
+                }
                 if blanked_under_lid {
                     *self.lock_mutex(&self.lid_saved_keyboard_states) = Some(states);
                 } else {
@@ -963,8 +965,15 @@ impl LiveUccdBackend {
             },
         ) {
             Some(KbSettingsOutcome::Committed) => {
+                if let Some(ref snap) = post_kb {
+                    *self.lock_mutex(&self.last_direct_kb_snapshot) = Some(snap.clone());
+                    for (_, existing) in self.lock_mutex(&self.in_flight_kb_baselines).iter_mut() {
+                        *existing = snap.clone();
+                    }
+                } else {
+                    self.lock_mutex(&self.in_flight_kb_baselines).clear();
+                }
                 self.kb_direct_commit_seq.fetch_add(1, Ordering::SeqCst);
-                self.lock_mutex(&self.in_flight_kb_baselines).clear();
             }
             Some(KbSettingsOutcome::Superseded) => return true,
             None => {
