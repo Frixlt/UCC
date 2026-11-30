@@ -494,7 +494,11 @@ pub fn read_sysfs_hidraw_interface_number(
         device_dir.join("bInterfaceNumber"),
     ];
     for iface_path in candidates {
-        if let Ok(raw) = std::fs::read_to_string(&iface_path) {
+        if let Some(raw) = crate::hidraw_linux::read_sysfs_attr_string_bounded(
+            &iface_path,
+            sysfs_hidraw_root,
+            crate::hidraw_linux::MAX_SYSFS_SHORT_ATTR_BYTES,
+        ) {
             if let Ok(iface_num) = i32::from_str_radix(raw.trim(), 16) {
                 return Some(iface_num);
             }

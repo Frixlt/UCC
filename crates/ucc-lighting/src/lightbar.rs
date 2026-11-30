@@ -399,6 +399,7 @@ pub struct LightbarController {
     config: LightbarSettings,
     caps: Option<LightbarCapabilities>,
     has_lid_logo: bool,
+    pending_lid_logo_off: bool,
     power_mode: LightbarPowerMode,
     active_animation: LightbarAnimation,
     base_color: RgbColor,
@@ -422,6 +423,7 @@ impl LightbarController {
             config: LightbarSettings::default(),
             caps: None,
             has_lid_logo: false,
+            pending_lid_logo_off: false,
             power_mode: LightbarPowerMode::Ac,
             active_animation: LightbarAnimation::Pulse,
             base_color: RgbColor::WHITE,
@@ -460,7 +462,23 @@ impl LightbarController {
     /// Returns `Err` if applying hardware state fails (`last_ok` becomes `false` with `last_error`),
     /// while preserving normalized configuration for retry via [`Self::apply_current`].
     pub fn restore_config_preserving_error(&mut self, prev: LightbarSettings) {
+        if prev.lid_logo.is_some() {
+            self.pending_lid_logo_off = false;
+        }
         self.config = prev;
+    }
+
+    fn flush_pending_lid_logo_off(&mut self) -> Result<(), LightingError> {
+        if !self.pending_lid_logo_off || !self.has_lid_logo {
+            return Ok(());
+        }
+        if let Err(e) = self.transport.write_lid_logo(false, RgbColor::BLACK, 0) {
+            self.last_ok = false;
+            self.last_error = e.to_string();
+            return Err(e);
+        }
+        self.pending_lid_logo_off = false;
+        Ok(())
     }
 
     /// Seeds persisted settings in memory without performing hardware I/O (used during daemon startup).
@@ -485,13 +503,12 @@ impl LightbarController {
             self.discover();
         }
 
-        if had_lid_logo && self.config.lid_logo.is_none() && self.has_lid_logo {
-            if let Err(e) = self.transport.write_lid_logo(false, RgbColor::BLACK, 0) {
-                self.last_ok = false;
-                self.last_error = e.to_string();
-                return Err(e);
-            }
+        if self.config.lid_logo.is_some() {
+            self.pending_lid_logo_off = false;
+        } else if had_lid_logo {
+            self.pending_lid_logo_off = true;
         }
+        self.flush_pending_lid_logo_off()?;
 
         if self.config.managed {
             self.apply_idle_result()?;
@@ -538,11 +555,13 @@ impl LightbarController {
         self.last_written_color = None;
         if self.config.managed {
             self.discover();
+            self.flush_pending_lid_logo_off()?;
             self.apply_idle_result()
         } else {
             if self.caps.is_none() {
                 self.discover();
             }
+            self.flush_pending_lid_logo_off()?;
             self.apply_unmanaged_lid_logo_result()
         }
     }
@@ -555,6 +574,7 @@ impl LightbarController {
         self.last_written_brightness = None;
         self.consecutive_anim_errors = 0;
         self.discover();
+        self.flush_pending_lid_logo_off()?;
         if self.config.managed {
             self.apply_idle_result()
         } else {
@@ -569,11 +589,14 @@ impl LightbarController {
         self.last_written_brightness = None;
         self.consecutive_anim_errors = 0;
         let mut logo_err = None;
-        if self.config.lid_logo.is_some() && self.has_lid_logo {
-            if let Err(e) = self.transport.write_lid_logo(false, RgbColor::BLACK, 0) {
-                self.last_ok = false;
-                self.last_error = e.to_string();
-                logo_err = Some(e);
+        if (self.config.lid_logo.is_some() || self.pending_lid_logo_off) && self.has_lid_logo {
+            match self.transport.write_lid_logo(false, RgbColor::BLACK, 0) {
+                Ok(()) => self.pending_lid_logo_off = false,
+                Err(e) => {
+                    self.last_ok = false;
+                    self.last_error = e.to_string();
+                    logo_err = Some(e);
+                }
             }
         }
         if self.config.managed {
@@ -1138,6 +1161,38 @@ mod tests {
         assert_eq!(
             *transport.color_writes.lock().unwrap(),
             vec![RgbColor::BLACK]
+        );
+    }
+
+    #[test]
+    fn pending_lid_logo_off_retries_on_apply_current_after_configure_failure() {
+        let transport = Arc::new(LidLogoRecordingTransport::default());
+        let mut ctrl = LightbarController::new(transport.clone());
+
+        ctrl.configure(&json!({
+            "managed": true,
+            "lid_logo": { "enabled": true, "brightness": 180, "color": [0, 255, 0] }
+        }))
+        .unwrap();
+        transport.clear();
+
+        // Removing lid_logo fails transiently; pending_lid_logo_off must stay armed.
+        transport
+            .fail_lid_logo
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(ctrl.configure(&json!({ "managed": true })).is_err());
+        assert!(ctrl.pending_lid_logo_off);
+
+        // Once hardware recovers, apply_current retries turning lid_logo off.
+        transport.clear();
+        transport
+            .fail_lid_logo
+            .store(false, std::sync::atomic::Ordering::Release);
+        ctrl.apply_current().unwrap();
+        assert!(!ctrl.pending_lid_logo_off);
+        assert_eq!(
+            *transport.lid_logo_writes.lock().unwrap(),
+            vec![(false, RgbColor::BLACK, 0)]
         );
     }
 }

@@ -221,13 +221,19 @@ impl KeyboardBacklightController {
         if !self.is_available() {
             let _ = self.init();
         }
-        let (max_brightness, max_red) = {
+        let (max_brightness, max_red, fallback_colors) = {
             let caps = self
                 .capabilities
                 .as_ref()
                 .filter(|c| c.zones > 0)
                 .ok_or(LightingError::Unavailable)?;
-            (caps.max_brightness, caps.max_red)
+            let fallback_colors =
+                if caps.max_red > 0 && snapshot.colors.is_empty() && !snapshot.states.is_empty() {
+                    Some(map_states_by_led_id(caps, &snapshot.states))
+                } else {
+                    None
+                };
+            (caps.max_brightness, caps.max_red, fallback_colors)
         };
 
         let buffer_guard = BufferInputGuard::acquire(Arc::clone(&self.transport))?;
@@ -236,8 +242,12 @@ impl KeyboardBacklightController {
                 self.transport
                     .write_keyboard_brightness(brightness.min(max_brightness))?;
             }
-            if max_red > 0 && !snapshot.colors.is_empty() {
-                self.transport.write_keyboard_zones(&snapshot.colors)?;
+            if max_red > 0 {
+                if !snapshot.colors.is_empty() {
+                    self.transport.write_keyboard_zones(&snapshot.colors)?;
+                } else if let Some(colors) = fallback_colors.as_deref() {
+                    self.transport.write_keyboard_zones(colors)?;
+                }
             }
             Ok(())
         })();
@@ -424,5 +434,104 @@ impl KeyboardBacklightController {
         }
         let states = self.current_states.clone();
         self.apply_states(&states)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::{LightbarCapabilities, LightingTransport};
+    use std::sync::Mutex;
+
+    struct FallbackSnapshotTransport {
+        zone_writes: Mutex<Vec<Vec<RgbColor>>>,
+        brightness_writes: Mutex<Vec<u32>>,
+    }
+
+    impl LightingTransport for FallbackSnapshotTransport {
+        fn detect_keyboard(&self) -> Result<Option<KeyboardCapabilities>, LightingError> {
+            Ok(Some(KeyboardCapabilities {
+                zones: 2,
+                max_brightness: 255,
+                max_red: 255,
+                max_green: 255,
+                max_blue: 255,
+                led_ids: vec![0, 1],
+            }))
+        }
+
+        fn read_keyboard_brightness(&self) -> Result<Option<u32>, LightingError> {
+            Ok(Some(120))
+        }
+
+        fn read_keyboard_colors(&self) -> Result<Vec<RgbColor>, LightingError> {
+            Err(LightingError::Io(std::io::Error::other(
+                "transient sysfs read failure",
+            )))
+        }
+
+        fn write_keyboard_brightness(&self, brightness: u32) -> Result<(), LightingError> {
+            self.brightness_writes.lock().unwrap().push(brightness);
+            Ok(())
+        }
+
+        fn write_keyboard_zones(&self, colors: &[RgbColor]) -> Result<(), LightingError> {
+            self.zone_writes.lock().unwrap().push(colors.to_vec());
+            Ok(())
+        }
+
+        fn set_keyboard_buffer_input(&self, _enabled: bool) -> Result<(), LightingError> {
+            Ok(())
+        }
+
+        fn detect_lightbar(&self) -> Result<Option<LightbarCapabilities>, LightingError> {
+            Ok(None)
+        }
+
+        fn write_lightbar_brightness(&self, _brightness: u32) -> Result<(), LightingError> {
+            Ok(())
+        }
+
+        fn write_lightbar_color(&self, _color: RgbColor) -> Result<(), LightingError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn restore_hardware_state_falls_back_to_snapshot_states_when_colors_empty() {
+        let transport = Arc::new(FallbackSnapshotTransport {
+            zone_writes: Mutex::new(Vec::new()),
+            brightness_writes: Mutex::new(Vec::new()),
+        });
+        let mut ctrl = KeyboardBacklightController::new(transport.clone());
+        ctrl.init().unwrap();
+        let initial = vec![
+            KeyboardBacklightState {
+                brightness: 120,
+                red: 10,
+                green: 20,
+                blue: 30,
+            },
+            KeyboardBacklightState {
+                brightness: 120,
+                red: 40,
+                green: 50,
+                blue: 60,
+            },
+        ];
+        ctrl.apply_states(&initial).unwrap();
+        transport.zone_writes.lock().unwrap().clear();
+
+        // Snapshot falls back to current_states when read_keyboard_colors() errors.
+        let snap = ctrl.snapshot_hardware_state().unwrap();
+        assert!(snap.colors.is_empty());
+        assert_eq!(snap.states.len(), 2);
+
+        // Restore must write colors derived from snapshot.states.
+        ctrl.restore_hardware_state(&snap).unwrap();
+        assert_eq!(
+            *transport.zone_writes.lock().unwrap(),
+            vec![vec![RgbColor::new(10, 20, 30), RgbColor::new(40, 50, 60)]]
+        );
     }
 }
