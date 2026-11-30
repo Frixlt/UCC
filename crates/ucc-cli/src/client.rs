@@ -639,33 +639,55 @@ impl CliClient {
         finish_write_rpc(with_write_rpc_timeout(fut).await, json_mode)
     }
 
+    async fn try_fetch_json(
+        &self,
+        fut: impl Future<Output = zbus::Result<String>>,
+    ) -> zbus::Result<Option<Value>> {
+        let raw = self.read_rpc(fut).await?;
+        Ok(serde_json::from_str(&raw).ok())
+    }
+
     async fn fetch_json_opt(
         &self,
         fut: impl Future<Output = zbus::Result<String>>,
     ) -> Option<Value> {
-        let raw = self.read_rpc(fut).await.ok()?;
-        serde_json::from_str(&raw).ok()
+        self.try_fetch_json(fut).await.ok().flatten()
+    }
+
+    pub async fn try_get_system_info_json(&self) -> zbus::Result<Option<Value>> {
+        self.try_fetch_json(self.proxy.get_system_info_json()).await
     }
 
     pub async fn get_system_info_json(&self) -> Option<Value> {
-        self.fetch_json_opt(self.proxy.get_system_info_json()).await
+        self.try_get_system_info_json().await.ok().flatten()
+    }
+
+    pub async fn try_get_power_state(&self) -> zbus::Result<Option<String>> {
+        self.read_rpc(self.proxy.get_power_state())
+            .await
+            .map(normalize_power_state)
     }
 
     pub async fn get_power_state(&self) -> Option<String> {
-        self.read_rpc(self.proxy.get_power_state())
+        self.try_get_power_state().await.ok().flatten()
+    }
+
+    pub async fn try_get_active_profile_json(&self) -> zbus::Result<Option<Value>> {
+        self.try_fetch_json(self.proxy.get_active_profile_json())
             .await
-            .ok()
-            .and_then(normalize_power_state)
     }
 
     pub async fn get_active_profile_json(&self) -> Option<Value> {
-        self.fetch_json_opt(self.proxy.get_active_profile_json())
+        self.try_get_active_profile_json().await.ok().flatten()
+    }
+
+    pub async fn try_get_power_policy_json(&self) -> zbus::Result<Option<Value>> {
+        self.try_fetch_json(self.proxy.get_power_policy_json())
             .await
     }
 
     pub async fn get_power_policy_json(&self) -> Option<Value> {
-        self.fetch_json_opt(self.proxy.get_power_policy_json())
-            .await
+        self.try_get_power_policy_json().await.ok().flatten()
     }
 
     pub async fn get_settings_json(&self) -> Option<Value> {
@@ -763,22 +785,74 @@ impl CliClient {
         m
     }
 
-    pub async fn get_cpu_metrics(&self) -> CpuMetrics {
+    pub async fn try_get_cpu_metrics(&self) -> (CpuMetrics, Vec<zbus::Error>) {
         let (fan_res, freq_res, pow_res) = tokio::join!(
             self.read_rpc(self.proxy.get_fan_data_cpu()),
             self.read_rpc(self.proxy.get_cpu_frequency_mhz()),
             self.read_rpc(self.proxy.get_cpu_power_values_json()),
         );
-        Self::parse_cpu_metrics(fan_res.ok(), freq_res.ok(), pow_res.ok())
+        let mut errs = Vec::new();
+        let fan = match fan_res {
+            Ok(v) => Some(v),
+            Err(e) => {
+                errs.push(e);
+                None
+            }
+        };
+        let freq = match freq_res {
+            Ok(v) => Some(v),
+            Err(e) => {
+                errs.push(e);
+                None
+            }
+        };
+        let pow = match pow_res {
+            Ok(v) => Some(v),
+            Err(e) => {
+                errs.push(e);
+                None
+            }
+        };
+        (Self::parse_cpu_metrics(fan, freq, pow), errs)
     }
 
-    pub async fn get_gpu_metrics(&self) -> GpuMetrics {
+    pub async fn get_cpu_metrics(&self) -> CpuMetrics {
+        self.try_get_cpu_metrics().await.0
+    }
+
+    pub async fn try_get_gpu_metrics(&self) -> (GpuMetrics, Vec<zbus::Error>) {
         let (dgpu_res, gpu1_res, gpu2_res) = tokio::join!(
             self.read_rpc(self.proxy.get_dgpu_info_values_json()),
             self.read_rpc(self.proxy.get_fan_data_gpu1()),
             self.read_rpc(self.proxy.get_fan_data_gpu2()),
         );
-        Self::parse_gpu_metrics(dgpu_res.ok(), gpu1_res.ok(), gpu2_res.ok())
+        let mut errs = Vec::new();
+        let dgpu = match dgpu_res {
+            Ok(v) => Some(v),
+            Err(e) => {
+                errs.push(e);
+                None
+            }
+        };
+        let gpu1 = match gpu1_res {
+            Ok(v) => Some(v),
+            Err(e) => {
+                errs.push(e);
+                None
+            }
+        };
+        let gpu2 = match gpu2_res {
+            Ok(v) => Some(v),
+            Err(e) => {
+                errs.push(e);
+                None
+            }
+        };
+        (Self::parse_gpu_metrics(dgpu, gpu1, gpu2), errs)
+    }
+
+    pub async fn get_gpu_metrics(&self) -> GpuMetrics {
+        self.try_get_gpu_metrics().await.0
     }
 
     /// Fetch CPU and GPU metrics for `monitor`, failing if every underlying D-Bus RPC errors.
@@ -808,29 +882,63 @@ impl CliClient {
         Ok((cpu, gpu))
     }
 
-    pub async fn get_igpu_metrics(&self) -> IGpuMetrics {
-        let Ok(raw) = self.read_rpc(self.proxy.get_igpu_info_values_json()).await else {
-            return IGpuMetrics::default();
-        };
+    pub async fn try_get_igpu_metrics(&self) -> zbus::Result<IGpuMetrics> {
+        let raw = self
+            .read_rpc(self.proxy.get_igpu_info_values_json())
+            .await?;
         let (temperature, frequency, power) = parse_gpu_telemetry_json(&raw);
-        IGpuMetrics {
+        Ok(IGpuMetrics {
             temperature,
             frequency,
             power,
-        }
+        })
     }
 
-    pub async fn get_hardware_metrics(&self) -> HardwareMetrics {
-        let (brightness, webcam, fn_lock) = tokio::join!(
+    pub async fn get_igpu_metrics(&self) -> IGpuMetrics {
+        self.try_get_igpu_metrics().await.unwrap_or_default()
+    }
+
+    pub async fn try_get_hardware_metrics(&self) -> (HardwareMetrics, Vec<zbus::Error>) {
+        let (brightness_res, webcam_res, fn_lock_res) = tokio::join!(
             self.read_rpc(self.proxy.get_display_brightness()),
             self.read_rpc(self.proxy.get_webcam_sw_status()),
             self.read_rpc(self.proxy.get_fn_lock_status()),
         );
-        HardwareMetrics {
-            display_brightness: brightness.ok().filter(|&v| v >= 0),
-            webcam_enabled: webcam.ok(),
-            fn_lock: fn_lock.ok(),
-        }
+        let mut errs = Vec::new();
+        let display_brightness = match brightness_res {
+            Ok(v) if v >= 0 => Some(v),
+            Ok(_) => None,
+            Err(e) => {
+                errs.push(e);
+                None
+            }
+        };
+        let webcam_enabled = match webcam_res {
+            Ok(v) => Some(v),
+            Err(e) => {
+                errs.push(e);
+                None
+            }
+        };
+        let fn_lock = match fn_lock_res {
+            Ok(v) => Some(v),
+            Err(e) => {
+                errs.push(e);
+                None
+            }
+        };
+        (
+            HardwareMetrics {
+                display_brightness,
+                webcam_enabled,
+                fn_lock,
+            },
+            errs,
+        )
+    }
+
+    pub async fn get_hardware_metrics(&self) -> HardwareMetrics {
+        self.try_get_hardware_metrics().await.0
     }
 
     /// Query water cooler metrics, propagating D-Bus RPC errors instead of treating them as unsupported.
@@ -877,14 +985,18 @@ impl CliClient {
             .unwrap_or_default()
     }
 
-    pub async fn get_charging_metrics(&self) -> ChargingMetrics {
-        let has_hw = self
+    pub async fn try_get_charging_metrics(&self) -> zbus::Result<ChargingMetrics> {
+        let raw = self
             .read_rpc(self.proxy.get_charging_profiles_available())
-            .await
+            .await?;
+        let has_hw = serde_json::from_str::<Value>(&raw)
             .ok()
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
             .is_some_and(|val| val.as_array().is_some_and(|a| !a.is_empty()));
-        self.get_charging_metrics_if_available(has_hw).await
+        Ok(self.get_charging_metrics_if_available(has_hw).await)
+    }
+
+    pub async fn get_charging_metrics(&self) -> ChargingMetrics {
+        self.try_get_charging_metrics().await.unwrap_or_default()
     }
 
     pub async fn get_charging_metrics_if_available(&self, has_hw: bool) -> ChargingMetrics {

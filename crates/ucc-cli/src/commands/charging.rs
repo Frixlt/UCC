@@ -3,7 +3,8 @@
 
 use crate::cli::ChargingAction;
 use crate::client::{
-    emit_rpc_error, format_access_denied_error, is_access_denied, with_write_rpc_timeout, CliClient,
+    emit_rpc_error, format_access_denied_error, is_access_denied, is_transport_error,
+    with_write_rpc_timeout, CliClient,
 };
 use crate::format::*;
 use crate::outln;
@@ -100,6 +101,13 @@ fn describe_second_write_err(res: &zbus::Result<bool>) -> Option<String> {
     }
 }
 
+fn second_write_exit_code(res: &zbus::Result<bool>) -> i32 {
+    match res {
+        Err(err) if is_transport_error(err) => 2,
+        _ => 1,
+    }
+}
+
 async fn write_start_then_end(
     client: &CliClient,
     start: i32,
@@ -133,7 +141,7 @@ async fn write_start_then_end(
             .await;
             let detail = describe_second_write_err(&res);
             let msg = format_threshold_rollback_error("end", "start", detail.as_deref(), rb_status);
-            Err(err_json(&msg, json_mode, 1))
+            Err(err_json(&msg, json_mode, second_write_exit_code(&res)))
         }
     }
 }
@@ -171,7 +179,7 @@ async fn write_end_then_start(
             .await;
             let detail = describe_second_write_err(&res);
             let msg = format_threshold_rollback_error("start", "end", detail.as_deref(), rb_status);
-            Err(err_json(&msg, json_mode, 1))
+            Err(err_json(&msg, json_mode, second_write_exit_code(&res)))
         }
     }
 }
@@ -293,6 +301,19 @@ pub async fn run_charging(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zbus::names::OwnedErrorName;
+
+    fn make_method_error(name: &str, detail: &str) -> zbus::Error {
+        let msg = zbus::Message::method_call("/com/uniwill/uccd", "SetChargeStartThreshold")
+            .unwrap()
+            .build(&())
+            .unwrap();
+        zbus::Error::MethodError(
+            OwnedErrorName::try_from(name).unwrap(),
+            Some(detail.to_string()),
+            msg,
+        )
+    }
 
     #[test]
     fn test_choose_threshold_write_order() {
@@ -346,5 +367,30 @@ mod tests {
         let failed = format_threshold_rollback_error("end", "start", None, RollbackStatus::Failed);
         assert!(failed.contains("failed to roll back start threshold"));
         assert!(!failed.contains("rolled back"));
+    }
+
+    #[test]
+    fn test_second_write_exit_code_and_description() {
+        let transport: zbus::Result<bool> = Err(make_method_error(
+            "org.freedesktop.DBus.Error.Disconnected",
+            "daemon disconnected",
+        ));
+        assert_eq!(second_write_exit_code(&transport), 2);
+
+        let denied: zbus::Result<bool> = Err(make_method_error(
+            "org.freedesktop.DBus.Error.AccessDenied",
+            "Polkit denied write",
+        ));
+        assert_eq!(second_write_exit_code(&denied), 1);
+        let denied_desc = describe_second_write_err(&denied).unwrap();
+        assert!(denied_desc.contains("Permission denied"));
+        assert!(denied_desc.contains("Polkit"));
+
+        let rejected: zbus::Result<bool> = Ok(false);
+        assert_eq!(second_write_exit_code(&rejected), 1);
+        assert_eq!(describe_second_write_err(&rejected), None);
+
+        let generic: zbus::Result<bool> = Err(zbus::Error::Failure("deadline exceeded".into()));
+        assert_eq!(second_write_exit_code(&generic), 1);
     }
 }

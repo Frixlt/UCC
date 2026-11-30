@@ -16,6 +16,7 @@ use common::{
     PrivateDbusDaemon,
 };
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use ucc_cli::client::{
     daemon_connect_error, parse_env_bool, resolve_dbus_target, DbusTarget, DEFAULT_RPC_TIMEOUT,
@@ -28,8 +29,10 @@ use ucc_cli::commands::charging::{
 use ucc_cli::commands::cpu::parse_daemon_json_array;
 use ucc_cli::commands::keyboard::resolve_keyboard_brightness;
 use ucc_dbus::{
-    register_uccd_service, AllowAllAuthorizer, DenyAllAuthorizer, UccdBackend, DBUS_SERVICE,
+    register_uccd_service, AllowAllAuthorizer, DenyAllAuthorizer, UccdBackend, DBUS_PATH,
+    DBUS_SERVICE,
 };
+use zbus::zvariant::OwnedValue;
 
 #[test]
 fn timeout_and_semaphore_constants_match_phase_a_bounds() {
@@ -395,5 +398,303 @@ async fn access_denied_vs_transport_exit_codes_empty_power_state_and_non_array_c
             "stderr for {args:?} must report expected JSON array, got: {}",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FaultMode {
+    AccessDenied,
+    ServiceUnknown,
+}
+
+struct MockFaultyUccd {
+    mode: FaultMode,
+    wc_ok_false: bool,
+    charging_fail_end: bool,
+}
+
+impl MockFaultyUccd {
+    fn fault(&self) -> zbus::fdo::Error {
+        match self.mode {
+            FaultMode::AccessDenied => {
+                zbus::fdo::Error::AccessDenied("Polkit denied action".to_string())
+            }
+            FaultMode::ServiceUnknown => {
+                zbus::fdo::Error::ServiceUnknown("uccd service vanished".to_string())
+            }
+        }
+    }
+}
+
+#[zbus::interface(name = "com.uniwill.uccd")]
+impl MockFaultyUccd {
+    #[zbus(name = "GetDeviceName")]
+    async fn get_device_name(&self) -> zbus::fdo::Result<String> {
+        Ok("MockLaptop".to_string())
+    }
+
+    #[zbus(name = "GetDisplayBrightness")]
+    async fn get_display_brightness(&self) -> zbus::fdo::Result<i32> {
+        Err(self.fault())
+    }
+
+    #[zbus(name = "GetWebcamSWStatus")]
+    async fn get_webcam_sw_status(&self) -> zbus::fdo::Result<bool> {
+        Err(self.fault())
+    }
+
+    #[zbus(name = "GetFnLockStatus")]
+    async fn get_fn_lock_status(&self) -> zbus::fdo::Result<bool> {
+        Err(self.fault())
+    }
+
+    #[zbus(name = "GetWaterCoolerSupported")]
+    async fn get_water_cooler_supported(&self) -> zbus::fdo::Result<bool> {
+        if self.wc_ok_false {
+            Ok(false)
+        } else {
+            Err(self.fault())
+        }
+    }
+
+    #[zbus(name = "GetFanProfileNames")]
+    async fn get_fan_profile_names(&self) -> zbus::fdo::Result<String> {
+        Err(self.fault())
+    }
+
+    #[zbus(name = "GetCustomFanProfilesJSON")]
+    async fn get_custom_fan_profiles_json(&self) -> zbus::fdo::Result<String> {
+        Err(self.fault())
+    }
+
+    #[zbus(name = "GetFanProfile")]
+    async fn get_fan_profile(&self, _name: &str) -> zbus::fdo::Result<String> {
+        Err(self.fault())
+    }
+
+    #[zbus(name = "GetDefaultProfilesJSON")]
+    async fn get_default_profiles_json(&self) -> zbus::fdo::Result<String> {
+        Err(self.fault())
+    }
+
+    #[zbus(name = "GetCustomProfilesJSON")]
+    async fn get_custom_profiles_json(&self) -> zbus::fdo::Result<String> {
+        Err(self.fault())
+    }
+
+    #[zbus(name = "GetProfilesJSON")]
+    async fn get_profiles_json(&self) -> zbus::fdo::Result<String> {
+        Err(self.fault())
+    }
+
+    #[zbus(name = "GetSettingsJSON")]
+    async fn get_settings_json(&self) -> zbus::fdo::Result<String> {
+        Err(self.fault())
+    }
+
+    #[zbus(name = "GetSystemInfoJSON")]
+    async fn get_system_info_json(&self) -> zbus::fdo::Result<String> {
+        Err(self.fault())
+    }
+
+    #[zbus(name = "GetPowerState")]
+    async fn get_power_state(&self) -> zbus::fdo::Result<String> {
+        Err(self.fault())
+    }
+
+    #[zbus(name = "GetActiveProfileJSON")]
+    async fn get_active_profile_json(&self) -> zbus::fdo::Result<String> {
+        Err(self.fault())
+    }
+
+    #[zbus(name = "GetPowerPolicyJSON")]
+    async fn get_power_policy_json(&self) -> zbus::fdo::Result<String> {
+        Err(self.fault())
+    }
+
+    #[zbus(name = "GetFanDataCPU")]
+    async fn get_fan_data_cpu(&self) -> zbus::fdo::Result<HashMap<String, OwnedValue>> {
+        Err(self.fault())
+    }
+
+    #[zbus(name = "GetCpuFrequencyMHz")]
+    async fn get_cpu_frequency_mhz(&self) -> zbus::fdo::Result<i32> {
+        Err(self.fault())
+    }
+
+    #[zbus(name = "GetCpuPowerValuesJSON")]
+    async fn get_cpu_power_values_json(&self) -> zbus::fdo::Result<String> {
+        Err(self.fault())
+    }
+
+    #[zbus(name = "GetDGpuInfoValuesJSON")]
+    async fn get_dgpu_info_values_json(&self) -> zbus::fdo::Result<String> {
+        Err(self.fault())
+    }
+
+    #[zbus(name = "GetFanDataGPU1")]
+    async fn get_fan_data_gpu1(&self) -> zbus::fdo::Result<HashMap<String, OwnedValue>> {
+        Err(self.fault())
+    }
+
+    #[zbus(name = "GetFanDataGPU2")]
+    async fn get_fan_data_gpu2(&self) -> zbus::fdo::Result<HashMap<String, OwnedValue>> {
+        Err(self.fault())
+    }
+
+    #[zbus(name = "GetIGpuInfoValuesJSON")]
+    async fn get_igpu_info_values_json(&self) -> zbus::fdo::Result<String> {
+        Err(self.fault())
+    }
+
+    #[zbus(name = "GetChargingProfilesAvailable")]
+    async fn get_charging_profiles_available(&self) -> zbus::fdo::Result<String> {
+        Err(self.fault())
+    }
+
+    #[zbus(name = "GetChargeStartThreshold")]
+    async fn get_charge_start_threshold(&self) -> zbus::fdo::Result<i32> {
+        Ok(40)
+    }
+
+    #[zbus(name = "GetChargeEndThreshold")]
+    async fn get_charge_end_threshold(&self) -> zbus::fdo::Result<i32> {
+        Ok(80)
+    }
+
+    #[zbus(name = "SetChargeStartThreshold")]
+    async fn set_charge_start_threshold(&self, _value: i32) -> zbus::fdo::Result<bool> {
+        if self.charging_fail_end {
+            Ok(true)
+        } else {
+            Err(self.fault())
+        }
+    }
+
+    #[zbus(name = "SetChargeEndThreshold")]
+    async fn set_charge_end_threshold(&self, _value: i32) -> zbus::fdo::Result<bool> {
+        if self.charging_fail_end {
+            Err(self.fault())
+        } else {
+            Ok(true)
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn round2_p2_access_denied_and_transport_exit_codes_across_commands() {
+    let daemon = PrivateDbusDaemon::spawn();
+
+    for (tag, mode, expected_code) in [
+        ("denied", FaultMode::AccessDenied, 1),
+        ("transport", FaultMode::ServiceUnknown, 2),
+    ] {
+        // 1. Standard faulty backend for hardware, cooler, fan, profile, and charging (end-then-start)
+        let svc = unique_service_name(&format!("r2_{tag}"));
+        let _conn = connect_on_bus(&daemon.address, &svc).await;
+        _conn
+            .object_server()
+            .at(
+                DBUS_PATH,
+                MockFaultyUccd {
+                    mode,
+                    wc_ok_false: false,
+                    charging_fail_end: false,
+                },
+            )
+            .await
+            .unwrap();
+
+        let cases: &[&[&str]] = &[
+            &["brightness", "get"],
+            &["webcam", "get"],
+            &["fnlock", "get"],
+            &["cooler", "status"],
+            &["fan", "list"],
+            &["fan", "get", "silent"],
+            &["fan", "set", "silent"],
+            &["profile", "list"],
+            &["profile", "get", "balanced"],
+            &["charging", "set-thresholds", "50", "90"],
+        ];
+
+        for args in cases {
+            let out = run_cli_on_bus_timeout(&daemon.address, &svc, "10s", args);
+            assert_eq!(
+                out.status.code(),
+                Some(expected_code),
+                "mode={tag} args={args:?} expected exit {expected_code}, got: {out:?}"
+            );
+            if matches!(mode, FaultMode::AccessDenied) {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert!(
+                    stderr.contains("Permission denied") && stderr.contains("Polkit"),
+                    "mode={tag} args={args:?} must report Polkit permission denied, got: {stderr}"
+                );
+            }
+        }
+
+        // 2. Charging start-then-end (lowering end threshold from 80 to 70 -> second write fails)
+        let ch_svc = unique_service_name(&format!("r2_ch_end_{tag}"));
+        let _ch_conn = connect_on_bus(&daemon.address, &ch_svc).await;
+        _ch_conn
+            .object_server()
+            .at(
+                DBUS_PATH,
+                MockFaultyUccd {
+                    mode,
+                    wc_ok_false: false,
+                    charging_fail_end: true,
+                },
+            )
+            .await
+            .unwrap();
+        let ch_out = run_cli_on_bus_timeout(
+            &daemon.address,
+            &ch_svc,
+            "10s",
+            &["charging", "set-thresholds", "30", "70"],
+        );
+        assert_eq!(
+            ch_out.status.code(),
+            Some(expected_code),
+            "charging start-then-end mode={tag} expected exit {expected_code}, got: {ch_out:?}"
+        );
+        if matches!(mode, FaultMode::AccessDenied) {
+            let stderr = String::from_utf8_lossy(&ch_out.stderr);
+            assert!(
+                stderr.contains("Permission denied") && stderr.contains("Polkit"),
+                "charging start-then-end must report Polkit permission denied, got: {stderr}"
+            );
+        }
+
+        // 3. Status with GetWaterCoolerSupported=Ok(false) while all other status RPCs fail
+        let st_svc = unique_service_name(&format!("r2_status_{tag}"));
+        let _st_conn = connect_on_bus(&daemon.address, &st_svc).await;
+        _st_conn
+            .object_server()
+            .at(
+                DBUS_PATH,
+                MockFaultyUccd {
+                    mode,
+                    wc_ok_false: true,
+                    charging_fail_end: false,
+                },
+            )
+            .await
+            .unwrap();
+        let st_out = run_cli_on_bus_timeout(&daemon.address, &st_svc, "10s", &["status"]);
+        assert_eq!(
+            st_out.status.code(),
+            Some(expected_code),
+            "status (wc_ok_false) mode={tag} expected exit {expected_code}, got: {st_out:?}"
+        );
+        if matches!(mode, FaultMode::AccessDenied) {
+            let stderr = String::from_utf8_lossy(&st_out.stderr);
+            assert!(
+                stderr.contains("Permission denied") && stderr.contains("Polkit"),
+                "status must report Polkit permission denied even when wc_ok_false, got: {stderr}"
+            );
+        }
     }
 }

@@ -2,7 +2,7 @@
 //! Fan command implementation.
 
 use crate::cli::FanAction;
-use crate::client::{with_rpc_timeout, CliClient, LocalAssignments};
+use crate::client::{emit_rpc_error, pick_primary_rpc_error, CliClient, LocalAssignments};
 use crate::format::*;
 use crate::outln;
 use serde_json::Value;
@@ -46,19 +46,29 @@ fn find_custom_fan_profile(val: &Value, id: &str) -> Option<(Option<String>, Opt
     None
 }
 
-fn format_fan_lookup_error(
+fn emit_fan_lookup_error(
     id: &str,
-    builtin_err: Option<String>,
-    custom_err: Option<String>,
-    not_found_msg: String,
-) -> String {
-    match (builtin_err, custom_err) {
-        (Some(b), Some(c)) => {
-            format!("Could not retrieve fan profile '{id}': {b} (custom fallback: {c})")
-        }
-        (Some(b), None) => format!("Could not retrieve fan profile '{id}': {b}"),
-        (None, Some(c)) => format!("Could not retrieve custom fan profiles for '{id}': {c}"),
-        (None, None) => not_found_msg,
+    builtin_err: Option<&zbus::Error>,
+    custom_err: Option<&zbus::Error>,
+    not_found_msg: &str,
+    json_mode: bool,
+) -> i32 {
+    let mut errs = Vec::new();
+    if let Some(e) = builtin_err {
+        errs.push(e);
+    }
+    if let Some(e) = custom_err {
+        errs.push(e);
+    }
+    if let Some(primary) = pick_primary_rpc_error(&errs) {
+        let context = if builtin_err.is_some() {
+            format!("Could not retrieve fan profile '{id}'")
+        } else {
+            format!("Could not retrieve custom fan profiles for '{id}'")
+        };
+        emit_rpc_error(primary, &context, json_mode)
+    } else {
+        err_json(not_found_msg, json_mode, 1)
     }
 }
 
@@ -102,17 +112,25 @@ pub async fn run_fan(client: &CliClient, action: &FanAction, json_mode: bool) ->
                         client.load_local_assignments().await
                     }
                 },
-                with_rpc_timeout(client.proxy().get_fan_profile_names()),
-                with_rpc_timeout(client.proxy().get_custom_fan_profiles_json()),
+                client.read_rpc(client.proxy().get_fan_profile_names()),
+                client.read_rpc(client.proxy().get_custom_fan_profiles_json()),
             );
 
-            let names_raw = names_res.map_err(|err| {
-                err_json(
-                    &format!("Could not retrieve fan profiles: {err}"),
-                    json_mode,
-                    1,
-                )
-            })?;
+            let names_raw = match names_res {
+                Ok(raw) => raw,
+                Err(e_names) => {
+                    let mut errs = vec![&e_names];
+                    if let Err(ref e_customs) = customs_res {
+                        errs.push(e_customs);
+                    }
+                    let primary = pick_primary_rpc_error(&errs).unwrap_or(&e_names);
+                    return Err(emit_rpc_error(
+                        primary,
+                        "Could not retrieve fan profiles",
+                        json_mode,
+                    ));
+                }
+            };
             let names_val = parse_daemon_json_mode(&names_raw, "fan profile names", json_mode)?;
             let customs_val = match customs_res {
                 Ok(raw) => parse_daemon_json_mode(&raw, "custom fan profiles", json_mode)?,
@@ -146,14 +164,19 @@ pub async fn run_fan(client: &CliClient, action: &FanAction, json_mode: bool) ->
             Ok(())
         }
         FanAction::Get { id } => {
-            let builtin_res = with_rpc_timeout(client.proxy().get_fan_profile(id)).await;
-            let builtin_err = builtin_res.as_ref().err().map(ToString::to_string);
-            let mut custom_err: Option<String> = None;
-            let mut prof_json = builtin_res.ok();
+            let (mut prof_json, builtin_err) =
+                match client.read_rpc(client.proxy().get_fan_profile(id)).await {
+                    Ok(raw) => (Some(raw), None),
+                    Err(err) => (None, Some(err)),
+                };
+            let mut custom_err: Option<zbus::Error> = None;
             let mut display_name = Cow::Borrowed(id.as_str());
 
             if is_empty_fan_profile_payload(prof_json.as_deref()) {
-                match with_rpc_timeout(client.proxy().get_custom_fan_profiles_json()).await {
+                match client
+                    .read_rpc(client.proxy().get_custom_fan_profiles_json())
+                    .await
+                {
                     Ok(cust_raw) => {
                         let val =
                             parse_daemon_json_mode(&cust_raw, "custom fan profiles", json_mode)?;
@@ -165,19 +188,19 @@ pub async fn run_fan(client: &CliClient, action: &FanAction, json_mode: bool) ->
                         }
                     }
                     Err(err) => {
-                        custom_err = Some(err.to_string());
+                        custom_err = Some(err);
                     }
                 }
             }
 
             if is_empty_fan_profile_payload(prof_json.as_deref()) {
-                let msg = format_fan_lookup_error(
+                return Err(emit_fan_lookup_error(
                     id,
-                    builtin_err,
-                    custom_err,
-                    format!("Fan profile '{id}' not found"),
-                );
-                return Err(err_json(&msg, json_mode, 1));
+                    builtin_err.as_ref(),
+                    custom_err.as_ref(),
+                    &format!("Fan profile '{id}' not found"),
+                    json_mode,
+                ));
             }
 
             let json_str = prof_json.unwrap_or_default();
@@ -221,12 +244,17 @@ pub async fn run_fan(client: &CliClient, action: &FanAction, json_mode: bool) ->
         FanAction::Set { id } => {
             client.ensure_writable(json_mode)?;
             // Find fan profile JSON and apply
-            let builtin_res = with_rpc_timeout(client.proxy().get_fan_profile(id)).await;
-            let builtin_err = builtin_res.as_ref().err().map(ToString::to_string);
-            let mut custom_err: Option<String> = None;
-            let mut found_json = builtin_res.ok();
+            let (mut found_json, builtin_err) =
+                match client.read_rpc(client.proxy().get_fan_profile(id)).await {
+                    Ok(raw) => (Some(raw), None),
+                    Err(err) => (None, Some(err)),
+                };
+            let mut custom_err: Option<zbus::Error> = None;
             if is_empty_fan_profile_payload(found_json.as_deref()) {
-                match with_rpc_timeout(client.proxy().get_custom_fan_profiles_json()).await {
+                match client
+                    .read_rpc(client.proxy().get_custom_fan_profiles_json())
+                    .await
+                {
                     Ok(cust_raw) => {
                         let val =
                             parse_daemon_json_mode(&cust_raw, "custom fan profiles", json_mode)?;
@@ -235,19 +263,19 @@ pub async fn run_fan(client: &CliClient, action: &FanAction, json_mode: bool) ->
                         }
                     }
                     Err(err) => {
-                        custom_err = Some(err.to_string());
+                        custom_err = Some(err);
                     }
                 }
             }
 
             if is_empty_fan_profile_payload(found_json.as_deref()) {
-                let msg = format_fan_lookup_error(
+                return Err(emit_fan_lookup_error(
                     id,
-                    builtin_err,
-                    custom_err,
-                    "Fan profile not found".to_string(),
-                );
-                return Err(err_json(&msg, json_mode, 1));
+                    builtin_err.as_ref(),
+                    custom_err.as_ref(),
+                    "Fan profile not found",
+                    json_mode,
+                ));
             }
             let profile_content = found_json.unwrap_or_default();
 
@@ -329,4 +357,68 @@ fn print_curve_table(label: &str, arr: &[Value]) -> Result<(), i32> {
         outln!("    {:<10} {}", temp, speed)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zbus::names::OwnedErrorName;
+
+    fn make_method_error(name: &str, detail: &str) -> zbus::Error {
+        let msg = zbus::Message::method_call("/com/uniwill/uccd", "GetFanProfile")
+            .unwrap()
+            .build(&())
+            .unwrap();
+        zbus::Error::MethodError(
+            OwnedErrorName::try_from(name).unwrap(),
+            Some(detail.to_string()),
+            msg,
+        )
+    }
+
+    #[test]
+    fn test_emit_fan_lookup_error_exit_codes() {
+        let denied = make_method_error(
+            "org.freedesktop.DBus.Error.AccessDenied",
+            "Polkit denied action com.uniwill.uccd.read",
+        );
+        let transport = make_method_error(
+            "org.freedesktop.DBus.Error.Disconnected",
+            "bus disconnected",
+        );
+        let generic = zbus::Error::Failure("timeout".to_string());
+
+        assert_eq!(
+            emit_fan_lookup_error("silent", None, None, "Fan profile not found", false),
+            1
+        );
+        assert_eq!(
+            emit_fan_lookup_error("silent", Some(&denied), None, "not found", false),
+            1
+        );
+        assert_eq!(
+            emit_fan_lookup_error("silent", Some(&transport), None, "not found", false),
+            2
+        );
+        assert_eq!(
+            emit_fan_lookup_error(
+                "silent",
+                Some(&generic),
+                Some(&transport),
+                "not found",
+                false
+            ),
+            2
+        );
+        assert_eq!(
+            emit_fan_lookup_error(
+                "silent",
+                Some(&transport),
+                Some(&denied),
+                "not found",
+                false
+            ),
+            1
+        );
+    }
 }
