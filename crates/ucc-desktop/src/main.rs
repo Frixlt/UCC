@@ -432,43 +432,263 @@ enum CachedRpcResult<T> {
     Live(Option<Result<T, RpcError>>),
 }
 
+fn deserialize_lossy_opt_cow<'de, D>(deserializer: D) -> Result<Option<Cow<'de, str>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct LossyOptCowVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for LossyOptCowVisitor {
+        type Value = Option<Cow<'de, str>>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("any JSON value (strings kept, other types ignored)")
+        }
+
+        fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E> {
+            Ok(Some(Cow::Borrowed(v)))
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(Some(Cow::Owned(v.to_owned())))
+        }
+
+        fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+            Ok(Some(Cow::Owned(v)))
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_i64<E>(self, _v: i64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_u64<E>(self, _v: u64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_f64<E>(self, _v: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            while map
+                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                .is_some()
+            {}
+            Ok(None)
+        }
+    }
+
+    deserializer.deserialize_any(LossyOptCowVisitor)
+}
+
+fn deserialize_lossy_opt_state_map<'de, D>(
+    deserializer: D,
+) -> Result<Option<StateMapWire<'de>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct LossyOptStateMapVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for LossyOptStateMapVisitor {
+        type Value = Option<StateMapWire<'de>>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a stateMap object or any ignored JSON value")
+        }
+
+        fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            StateMapWire::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Some)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_i64<E>(self, _v: i64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_u64<E>(self, _v: u64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_f64<E>(self, _v: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_str<E>(self, _v: &str) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_borrowed_str<E>(self, _v: &'de str) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_string<E>(self, _v: String) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+    }
+
+    deserializer.deserialize_any(LossyOptStateMapVisitor)
+}
+
 #[derive(Deserialize)]
 struct ProfileSummaryWire<'a> {
-    #[serde(default, borrow)]
+    #[serde(default, borrow, deserialize_with = "deserialize_lossy_opt_cow")]
     id: Option<Cow<'a, str>>,
-    #[serde(default, borrow)]
+    #[serde(default, borrow, deserialize_with = "deserialize_lossy_opt_cow")]
     name: Option<Cow<'a, str>>,
+}
+
+struct LossyProfileEntry<'a>(Option<ProfileSummaryWire<'a>>);
+
+impl<'de> Deserialize<'de> for LossyProfileEntry<'de> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct LossyProfileEntryVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for LossyProfileEntryVisitor {
+            type Value = LossyProfileEntry<'de>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a profile object or any ignored JSON entry")
+            }
+
+            fn visit_map<A>(self, map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                ProfileSummaryWire::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                    .map(|p| LossyProfileEntry(Some(p)))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(LossyProfileEntry(None))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(LossyProfileEntry(None))
+            }
+
+            fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E> {
+                Ok(LossyProfileEntry(None))
+            }
+
+            fn visit_i64<E>(self, _v: i64) -> Result<Self::Value, E> {
+                Ok(LossyProfileEntry(None))
+            }
+
+            fn visit_u64<E>(self, _v: u64) -> Result<Self::Value, E> {
+                Ok(LossyProfileEntry(None))
+            }
+
+            fn visit_f64<E>(self, _v: f64) -> Result<Self::Value, E> {
+                Ok(LossyProfileEntry(None))
+            }
+
+            fn visit_str<E>(self, _v: &str) -> Result<Self::Value, E> {
+                Ok(LossyProfileEntry(None))
+            }
+
+            fn visit_borrowed_str<E>(self, _v: &'de str) -> Result<Self::Value, E> {
+                Ok(LossyProfileEntry(None))
+            }
+
+            fn visit_string<E>(self, _v: String) -> Result<Self::Value, E> {
+                Ok(LossyProfileEntry(None))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(LossyProfileEntry(None))
+            }
+        }
+
+        deserializer.deserialize_any(LossyProfileEntryVisitor)
+    }
 }
 
 #[derive(Deserialize)]
 struct StateMapWire<'a> {
-    #[serde(default, borrow)]
+    #[serde(default, borrow, deserialize_with = "deserialize_lossy_opt_cow")]
     power_ac: Option<Cow<'a, str>>,
-    #[serde(default, borrow)]
+    #[serde(default, borrow, deserialize_with = "deserialize_lossy_opt_cow")]
     power_type_c: Option<Cow<'a, str>>,
-    #[serde(default, borrow)]
+    #[serde(default, borrow, deserialize_with = "deserialize_lossy_opt_cow")]
     power_bat: Option<Cow<'a, str>>,
-    #[serde(default, borrow)]
+    #[serde(default, borrow, deserialize_with = "deserialize_lossy_opt_cow")]
     power_wc: Option<Cow<'a, str>>,
 }
 
 #[derive(Deserialize)]
 struct SettingsWire<'a> {
-    #[serde(default, rename = "stateMap", borrow)]
+    #[serde(
+        default,
+        rename = "stateMap",
+        borrow,
+        deserialize_with = "deserialize_lossy_opt_state_map"
+    )]
     state_map: Option<StateMapWire<'a>>,
-    #[serde(default, borrow)]
+    #[serde(default, borrow, deserialize_with = "deserialize_lossy_opt_cow")]
     power_ac: Option<Cow<'a, str>>,
-    #[serde(default, borrow)]
+    #[serde(default, borrow, deserialize_with = "deserialize_lossy_opt_cow")]
     power_type_c: Option<Cow<'a, str>>,
-    #[serde(default, borrow)]
+    #[serde(default, borrow, deserialize_with = "deserialize_lossy_opt_cow")]
     power_bat: Option<Cow<'a, str>>,
-    #[serde(default, borrow)]
+    #[serde(default, borrow, deserialize_with = "deserialize_lossy_opt_cow")]
     power_wc: Option<Cow<'a, str>>,
 }
 
 #[derive(Deserialize)]
 struct ActiveProfileIdWire<'a> {
-    #[serde(default, borrow)]
+    #[serde(default, borrow, deserialize_with = "deserialize_lossy_opt_cow")]
     id: Option<Cow<'a, str>>,
 }
 
@@ -498,10 +718,10 @@ async fn next_optional_stream<S: Stream + Unpin>(stream: &mut Option<S>) -> Opti
 }
 
 fn parse_profiles_json(raw: &str, out: &mut Vec<(String, String)>) {
-    let Ok(items) = serde_json::from_str::<Vec<ProfileSummaryWire<'_>>>(raw) else {
+    let Ok(items) = serde_json::from_str::<Vec<LossyProfileEntry<'_>>>(raw) else {
         return;
     };
-    for item in items {
+    for item in items.into_iter().filter_map(|entry| entry.0) {
         let Some(id) = item.id.as_deref().filter(|s| !s.is_empty()) else {
             continue;
         };
@@ -973,53 +1193,89 @@ async fn main() {
     let mut profile_stream = None;
     let mut wc_stream = None;
     let mut owner_stream = None;
-    let mut uccd_owner: Option<String> = None;
     let mut snapshot_cache = SnapshotCache::default();
 
     macro_rules! subscribe_uccd_signals {
         ($proxy:expr, $on_shutdown:expr) => {{
-            let (p_res, wc_res, own_res) = tokio::join!(
-                run_rpc_raw_with_timeout_or_shutdown(
-                    &shutdown_rx,
-                    rpc_timeout_duration(),
-                    $proxy.receive_profile_changed(),
-                ),
-                run_rpc_raw_with_timeout_or_shutdown(
-                    &shutdown_rx,
-                    rpc_timeout_duration(),
-                    $proxy.receive_water_cooler_status_changed(),
-                ),
-                run_rpc_raw_with_timeout_or_shutdown(
-                    &shutdown_rx,
-                    rpc_timeout_duration(),
-                    $proxy.inner().receive_owner_changed(),
-                ),
-            );
-            profile_stream = match p_res {
-                None => $on_shutdown,
-                Some(Ok(s)) => Some(s),
-                Some(Err(err)) => {
-                    warn!("Failed to subscribe to ProfileChanged signal: {err}");
-                    None
+            let need_profile = profile_stream.is_none();
+            let need_wc = wc_stream.is_none();
+            let need_owner = owner_stream.is_none();
+            if need_profile || need_wc || need_owner {
+                let (p_res, wc_res, own_res) = tokio::join!(
+                    async {
+                        if need_profile {
+                            Some(
+                                run_rpc_raw_with_timeout_or_shutdown(
+                                    &shutdown_rx,
+                                    rpc_timeout_duration(),
+                                    $proxy.receive_profile_changed(),
+                                )
+                                .await,
+                            )
+                        } else {
+                            None
+                        }
+                    },
+                    async {
+                        if need_wc {
+                            Some(
+                                run_rpc_raw_with_timeout_or_shutdown(
+                                    &shutdown_rx,
+                                    rpc_timeout_duration(),
+                                    $proxy.receive_water_cooler_status_changed(),
+                                )
+                                .await,
+                            )
+                        } else {
+                            None
+                        }
+                    },
+                    async {
+                        if need_owner {
+                            Some(
+                                run_rpc_raw_with_timeout_or_shutdown(
+                                    &shutdown_rx,
+                                    rpc_timeout_duration(),
+                                    $proxy.inner().receive_owner_changed(),
+                                )
+                                .await,
+                            )
+                        } else {
+                            None
+                        }
+                    },
+                );
+                if let Some(res) = p_res {
+                    profile_stream = match res {
+                        None => $on_shutdown,
+                        Some(Ok(s)) => Some(s),
+                        Some(Err(err)) => {
+                            warn!("Failed to subscribe to ProfileChanged signal: {err}");
+                            None
+                        }
+                    };
                 }
-            };
-            wc_stream = match wc_res {
-                None => $on_shutdown,
-                Some(Ok(s)) => Some(s),
-                Some(Err(err)) => {
-                    warn!("Failed to subscribe to WaterCoolerStatusChanged signal: {err}");
-                    None
+                if let Some(res) = wc_res {
+                    wc_stream = match res {
+                        None => $on_shutdown,
+                        Some(Ok(s)) => Some(s),
+                        Some(Err(err)) => {
+                            warn!("Failed to subscribe to WaterCoolerStatusChanged signal: {err}");
+                            None
+                        }
+                    };
                 }
-            };
-            owner_stream = match own_res {
-                None => $on_shutdown,
-                Some(Ok(s)) => Some(s),
-                Some(Err(err)) => {
-                    warn!("Failed to subscribe to uccd owner changes: {err}");
-                    None
+                if let Some(res) = own_res {
+                    owner_stream = match res {
+                        None => $on_shutdown,
+                        Some(Ok(s)) => Some(s),
+                        Some(Err(err)) => {
+                            warn!("Failed to subscribe to uccd owner changes: {err}");
+                            None
+                        }
+                    };
                 }
-            };
-            uccd_owner = None;
+            }
         }};
     }
 
@@ -1050,7 +1306,6 @@ async fn main() {
                     profile_stream = None;
                     wc_stream = None;
                     owner_stream = None;
-                    uccd_owner = None;
                     snapshot_cache.clear();
                     (false, DaemonSnapshot::default())
                 }
@@ -1090,7 +1345,9 @@ async fn main() {
         "ucc-desktop-tray registered StatusNotifierItem (preview={preview}, connected={connected})"
     );
 
-    let mut refresh = make_refresh_interval(connected);
+    let mut slow_refresh =
+        connected && profile_stream.is_some() && wc_stream.is_some() && owner_stream.is_some();
+    let mut refresh = make_refresh_interval(slow_refresh);
     let mut fan_auto = true;
     let mut write_tasks = WriteTaskTracker::new();
 
@@ -1119,8 +1376,8 @@ async fn main() {
             profile_stream = None;
             wc_stream = None;
             owner_stream = None;
-            uccd_owner = None;
             snapshot_cache.clear();
+            slow_refresh = false;
             refresh = make_refresh_interval(false);
         }};
     }
@@ -1149,7 +1406,14 @@ async fn main() {
 
                         if reconnected {
                             connected = true;
-                            refresh = make_refresh_interval(true);
+                        }
+                        let want_slow = connected
+                            && profile_stream.is_some()
+                            && wc_stream.is_some()
+                            && owner_stream.is_some();
+                        if want_slow != slow_refresh {
+                            slow_refresh = want_slow;
+                            refresh = make_refresh_interval(slow_refresh);
                         }
                         if reset_fan_auto {
                             fan_auto = true;
@@ -1337,11 +1601,13 @@ async fn main() {
                     }
                     Some(Some(new_owner)) => {
                         let new_name = new_owner.as_str();
-                        if uccd_owner.is_none() {
-                            uccd_owner = Some(new_name.to_string());
-                        } else if uccd_owner.as_deref() != Some(new_name) {
+                        if connected {
                             info!("uccd D-Bus owner changed to {new_name}; resetting connection");
                             mark_disconnected!("uccd D-Bus owner changed");
+                        } else {
+                            info!("uccd D-Bus owner appeared ({new_name}); refreshing snapshot");
+                            snapshot_cache.clear();
+                            refresh_from_proxy!();
                         }
                     }
                 }
@@ -1350,14 +1616,14 @@ async fn main() {
                 if sig_opt.is_some() {
                     refresh_from_proxy!();
                 } else {
-                    warn!("uccd ProfileChanged signal stream ended");
+                    mark_disconnected!("uccd ProfileChanged signal stream ended");
                 }
             }
             sig_opt = next_optional_stream(&mut wc_stream) => {
                 if sig_opt.is_some() {
                     refresh_from_proxy!();
                 } else {
-                    warn!("uccd WaterCoolerStatusChanged signal stream ended");
+                    mark_disconnected!("uccd WaterCoolerStatusChanged signal stream ended");
                 }
             }
             _ = refresh.tick() => {
@@ -1372,6 +1638,10 @@ async fn main() {
                     };
                     if let Some((_, ref proxy)) = conn_pair {
                         snapshot_cache.clear();
+                        subscribe_uccd_signals!(proxy, break);
+                    }
+                } else if profile_stream.is_none() || wc_stream.is_none() || owner_stream.is_none() {
+                    if let Some((_, ref proxy)) = conn_pair {
                         subscribe_uccd_signals!(proxy, break);
                     }
                 }
@@ -1916,5 +2186,70 @@ mod tests {
             MAX_CONCURRENT_READ_RPCS
         );
         assert_eq!(sem.available_permits(), MAX_CONCURRENT_READ_RPCS);
+    }
+
+    #[test]
+    fn parse_profiles_json_tolerates_non_object_entries_and_non_string_fields() {
+        let raw = r#"[
+            null,
+            42,
+            "not-an-object",
+            ["nested"],
+            {"id": 123, "name": "NumericId"},
+            {"id": "", "name": "EmptyId"},
+            {"id": "p1", "name": 999},
+            {"id": "p2", "name": {"nested": true}},
+            {"id": "p3", "name": "Gaming"},
+            {"id": "p3", "name": "Duplicate"}
+        ]"#;
+        let mut out = Vec::new();
+        super::parse_profiles_json(raw, &mut out);
+        assert_eq!(
+            out,
+            vec![
+                ("p1".to_string(), "p1".to_string()),
+                ("p2".to_string(), "p2".to_string()),
+                ("p3".to_string(), "Gaming".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_bound_profile_ids_tolerates_non_object_statemap_and_non_string_fields() {
+        let non_obj_statemap = r#"{
+            "stateMap": 123,
+            "power_ac": "ac-prof",
+            "power_bat": 42,
+            "power_wc": null,
+            "power_type_c": "usbc-prof"
+        }"#;
+        assert_eq!(
+            parse_bound_profile_ids(non_obj_statemap),
+            vec!["ac-prof".to_string(), "usbc-prof".to_string()]
+        );
+
+        let mixed_statemap = r#"{
+            "stateMap": {
+                "power_ac": "ac-1",
+                "power_type_c": ["bad"],
+                "power_bat": true,
+                "power_wc": "wc-1"
+            }
+        }"#;
+        assert_eq!(
+            parse_bound_profile_ids(mixed_statemap),
+            vec!["ac-1".to_string(), "wc-1".to_string()]
+        );
+    }
+
+    #[test]
+    fn active_profile_id_wire_tolerates_non_string_id() {
+        let parsed: super::ActiveProfileIdWire<'_> =
+            serde_json::from_str(r#"{"id": 12345, "name": "Ignored"}"#).expect("lossy parse");
+        assert!(parsed.id.is_none());
+
+        let parsed_str: super::ActiveProfileIdWire<'_> =
+            serde_json::from_str(r#"{"id": "gaming"}"#).expect("valid parse");
+        assert_eq!(parsed_str.id.as_deref(), Some("gaming"));
     }
 }

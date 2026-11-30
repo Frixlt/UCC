@@ -233,8 +233,11 @@ impl SessionReader {
             if entry.is_null() {
                 break;
             }
-            // SAFETY: entry is non-null and d_name is NUL-terminated.
-            let name_ptr = unsafe { (*entry).d_name.as_ptr() };
+            // SAFETY: entry is non-null and d_name is NUL-terminated; use addr_of!
+            // to avoid creating an intermediate &[c_char; 256] reference over a
+            // variable-length dirent returned by readdir.
+            let name_ptr =
+                unsafe { std::ptr::addr_of!((*entry).d_name).cast::<nix::libc::c_char>() };
             let first = unsafe { *name_ptr } as u8;
             if first == b'.' {
                 let second = unsafe { *name_ptr.add(1) } as u8;
