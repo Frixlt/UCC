@@ -70,18 +70,55 @@ fn r15_debian_control_does_not_require_removed_policykit_1_only() {
     let control = fs::read_to_string(&control_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", control_path.display()));
 
-    let depends_start = control
-        .find("Depends:")
-        .expect("debian/control must contain Depends: field");
-    let depends_section = control[depends_start..]
-        .split("\nDescription:")
-        .next()
-        .unwrap_or(&control[depends_start..]);
+    let pkg_stanza = control
+        .split("\n\n")
+        .find(|stanza| stanza.lines().any(|line| line.trim() == "Package: ucc"))
+        .expect("debian/control must contain a `Package: ucc` binary stanza");
 
+    let mut depends_value = String::new();
+    let mut in_depends = false;
+    for line in pkg_stanza.lines() {
+        if let Some(rest) = line.strip_prefix("Depends:") {
+            in_depends = true;
+            depends_value.push_str(rest.trim());
+        } else if in_depends && (line.starts_with(' ') || line.starts_with('\t')) {
+            depends_value.push(' ');
+            depends_value.push_str(line.trim());
+        } else if in_depends {
+            break;
+        }
+    }
     assert!(
-        depends_section.contains("polkitd"),
-        "R15: debian/control Depends must include `polkitd` (e.g. `polkitd | policykit-1`) instead of removed bare `policykit-1`; got:\n{depends_section}"
+        !depends_value.is_empty(),
+        "R15: `Package: ucc` stanza in debian/control must declare a non-empty Depends: field"
     );
+
+    let dep_items: Vec<&str> = depends_value
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .collect();
+    let has_polkitd = dep_items.iter().any(|item| {
+        item.split('|')
+            .map(|alt| alt.split_whitespace().next().unwrap_or(""))
+            .any(|pkg| pkg == "polkitd")
+    });
+    assert!(
+        has_polkitd,
+        "R15: `Package: ucc` Depends must include `polkitd`, got: {depends_value}"
+    );
+    for item in &dep_items {
+        let alts: Vec<&str> = item
+            .split('|')
+            .map(|alt| alt.split_whitespace().next().unwrap_or(""))
+            .collect();
+        if alts.contains(&"policykit-1") {
+            assert!(
+                alts.contains(&"polkitd"),
+                "R15: `Package: ucc` Depends must not require bare `policykit-1` without `polkitd |`: {item}"
+            );
+        }
+    }
 }
 
 /// R16: `crates/xtask/src/maintenance.rs` must use `ucc-rusted` (not legacy `frixit-control-center`)

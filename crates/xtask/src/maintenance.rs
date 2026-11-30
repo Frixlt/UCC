@@ -1667,7 +1667,20 @@ impl<'a> DeploymentManager<'a> {
                         if err.kind() == io::ErrorKind::CrossesDevices
                             || err.raw_os_error() == Some(18)
                         {
-                            copy_dir_recursive(&settings_dir, &retired)?;
+                            let retired_tmp = backup.join(".retired-ucc-settings.tmp");
+                            if retired_tmp.exists() {
+                                fs::remove_dir_all(&retired_tmp).map_err(|e| {
+                                    format!("Failed clearing stale retired temp dir: {e}")
+                                })?;
+                            }
+                            if let Err(copy_err) = copy_dir_recursive(&settings_dir, &retired_tmp) {
+                                let _ = fs::remove_dir_all(&retired_tmp);
+                                return Err(copy_err);
+                            }
+                            fs::rename(&retired_tmp, &retired).map_err(|e| {
+                                let _ = fs::remove_dir_all(&retired_tmp);
+                                format!("Failed finalizing cross-device /etc/ucc backup: {e}")
+                            })?;
                             fs::remove_dir_all(&settings_dir).map_err(|e| {
                                 format!("Failed removing /etc/ucc after cross-device copy: {e}")
                             })?;

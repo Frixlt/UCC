@@ -18,7 +18,7 @@ jobs:
     name: Repo hygiene, shellcheck, SPDX & JSON validation
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Verify no ignored files are tracked in Git
         run: |
           TRACKED_IGNORED="$(git ls-files -ci --exclude-standard)"
@@ -96,13 +96,13 @@ jobs:
     name: Security & dependency audit (cargo-audit & cargo-deny)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@v1
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: "1.99.1"
       - name: Install cargo-audit and cargo-deny
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: cargo-audit,cargo-deny
       - name: Run cargo audit
@@ -114,13 +114,13 @@ jobs:
     name: uwcc-rs UAPI ABI (C11/C++20), no_std tests & packaging
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@v1
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: "1.99.1"
           components: rustfmt
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: uwcc-kernel-uapi
       - name: Verify C11 & C++20 UAPI ABI layout and ioctl definitions
@@ -183,15 +183,15 @@ jobs:
     name: rust fmt, clippy, tests & interop (1.99.1)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Install D-Bus runtime
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends dbus
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@v1
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: "1.99.1"
           components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: rust-primary-1.99.1
       - name: Check manifest version parity
@@ -210,7 +210,7 @@ jobs:
           cp target/debug/examples/interop_daemon ci-interop/interop_daemon
           cp target/debug/ucc-import-check ci-interop/ucc-import-check
       - name: Upload Rust test fixtures
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: interop-daemon
           path: ci-interop/
@@ -220,15 +220,22 @@ jobs:
   rust-msrv:
     name: rust MSRV tests (1.89.0)
     runs-on: ubuntu-24.04
+    env:
+      # Override repo rust-toolchain.toml so rustup actually runs Rust 1.89.0.
+      RUSTUP_TOOLCHAIN: "1.89.0"
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Install D-Bus runtime
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends dbus
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@v1
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: "1.89.0"
-      - uses: Swatinem/rust-cache@v2
+      - name: Verify active MSRV toolchain
+        run: |
+          rustc --version
+          rustc --version | grep -q '^rustc 1\.89\.0 '
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: rust-msrv-1.89.0
       - name: Workspace tests (MSRV)
@@ -268,17 +275,17 @@ jobs:
             libxcb1-dev \
             dbus gjs nodejs python3 fonts-dejavu-core
 
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
 
       - name: Restore ccache
-        uses: hendrikmuhs/ccache-action@v1.2
+        uses: hendrikmuhs/ccache-action@e91f31892a1d1b8c44424b1a94c0b7f52d337168 # v1.2
         with:
           key: cmake-${{ matrix.build_type }}
 
       - name: Download prebuilt interop_daemon
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: interop-daemon
           path: ci-interop
@@ -348,7 +355,7 @@ jobs:
 
       - name: Upload compile_commands.json
         if: matrix.build_type == 'RelWithDebInfo'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: compile-commands
           path: build/compile_commands.json
