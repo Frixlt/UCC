@@ -15,7 +15,7 @@ pub enum DriverAlertAction {
 #[derive(Debug, Default, Clone)]
 pub struct DriverAlertState {
     current_problem: String,
-    notified_problem: String,
+    notified: bool,
     generation: u64,
     active_id: u32,
     pending: bool,
@@ -25,7 +25,7 @@ impl DriverAlertState {
     /// Clears cached notification tracking after the desktop notification daemon restarts
     /// so stale notification IDs are never closed against the new daemon instance.
     pub fn reset_notifications(&mut self) {
-        self.notified_problem.clear();
+        self.notified = false;
         self.active_id = 0;
         self.pending = false;
         self.generation = self.generation.wrapping_add(1);
@@ -50,7 +50,7 @@ impl DriverAlertState {
         if problem != self.current_problem {
             self.current_problem.clear();
             self.current_problem.push_str(problem);
-            self.notified_problem.clear();
+            self.notified = false;
             self.generation = self.generation.wrapping_add(1);
             self.pending = false;
             if self.active_id != 0 {
@@ -59,7 +59,7 @@ impl DriverAlertState {
             }
         }
 
-        if problem.is_empty() || self.pending || self.notified_problem == problem {
+        if problem.is_empty() || self.pending || self.notified {
             let act = match close_id {
                 Some(id) => DriverAlertAction::Close(id),
                 None => DriverAlertAction::None,
@@ -90,7 +90,7 @@ impl DriverAlertState {
         self.pending = false;
         if let Some(id) = notification_id {
             self.active_id = id;
-            self.notified_problem = self.current_problem.clone();
+            self.notified = true;
         }
         None
     }

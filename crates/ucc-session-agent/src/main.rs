@@ -212,17 +212,24 @@ fn acquire_single_instance_lock() -> io::Result<Option<std::fs::File>> {
     acquire_single_instance_lock_in(xdg.as_deref(), &std::env::temp_dir())
 }
 
-async fn connect_uccd() -> Result<(Connection, UccdProxy<'static>), String> {
+async fn connect_uccd(
+    existing_conn: Option<&Connection>,
+) -> Result<(Connection, UccdProxy<'static>), String> {
     let custom_service = std::env::var("UCCD_DBUS_SERVICE").ok();
     let session_flag = std::env::var("UCCD_DBUS_SESSION").ok();
     let (service_name, use_session) =
         resolve_uccd_dbus_target(custom_service.as_deref(), session_flag.as_deref());
-    let conn = if use_session {
-        Connection::session().await
+    let conn = if let Some(existing) = existing_conn {
+        existing.clone()
+    } else if use_session {
+        Connection::session()
+            .await
+            .map_err(|e| format!("failed to connect to D-Bus: {e}"))?
     } else {
-        Connection::system().await
-    }
-    .map_err(|e| format!("failed to connect to D-Bus: {e}"))?;
+        Connection::system()
+            .await
+            .map_err(|e| format!("failed to connect to D-Bus: {e}"))?
+    };
 
     let proxy = UccdProxy::builder(&conn)
         .destination(service_name)
@@ -237,6 +244,66 @@ async fn connect_uccd() -> Result<(Connection, UccdProxy<'static>), String> {
         .map_err(|e| format!("failed to build uccd proxy: {e}"))?;
 
     Ok((conn, proxy))
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct LightbarNotifyConfig {
+    managed: bool,
+    silent_mode: bool,
+    ac_enabled: bool,
+    bat_enabled: bool,
+    type_c_enabled: bool,
+}
+
+impl LightbarNotifyConfig {
+    fn from_value(settings: &Value) -> Self {
+        let managed = settings
+            .get("managed")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let silent_mode = settings
+            .get("silent_mode")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let ps = settings.get("power_settings");
+        let mode_enabled = |mode: &str| {
+            ps.and_then(|p| p.get(mode))
+                .and_then(|m| m.get("enabled"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        };
+        Self {
+            managed,
+            silent_mode,
+            ac_enabled: mode_enabled("ac"),
+            bat_enabled: mode_enabled("bat"),
+            type_c_enabled: mode_enabled("type_c"),
+        }
+    }
+
+    fn from_json(raw: &str) -> Option<Self> {
+        let val = serde_json::from_str::<Value>(raw).ok()?;
+        Some(Self::from_value(&val))
+    }
+
+    fn enabled_for_mode(&self, mode: &str) -> bool {
+        if !self.managed || self.silent_mode {
+            return false;
+        }
+        match mode {
+            "ac" => self.ac_enabled,
+            "bat" => self.bat_enabled,
+            "type_c" => self.type_c_enabled,
+            _ => false,
+        }
+    }
+}
+
+fn parse_policy_mode_value(val: &Value) -> String {
+    val.get("current_mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string()
 }
 
 fn lightbar_notify_enabled(settings: &Value, policy: &Value) -> bool {
@@ -277,6 +344,8 @@ struct SessionState {
     backend: RefreshBackend,
     drm_root: PathBuf,
     policy_source: String,
+    policy_mode: Option<String>,
+    lightbar_notify: Option<LightbarNotifyConfig>,
     requested_hz: i32,
     pending_refresh: Option<(u32, RefreshPlan)>,
     last_notified_refresh: Option<(String, String)>,
@@ -307,6 +376,9 @@ impl SessionState {
         &mut self,
         comp_tx: &tokio::sync::mpsc::UnboundedSender<CompositorEvent>,
     ) {
+        if self.backend == RefreshBackend::Unsupported {
+            return;
+        }
         if self.refresh_task.is_some() {
             self.refresh_queued = true;
             return;
@@ -620,8 +692,10 @@ struct HydrateResult {
     any_ok: bool,
     power_changed: bool,
     refresh_invalidated: bool,
+    policy_ok: bool,
     profile_ok: bool,
     dev_settings_ok: bool,
+    lightbar_ok: bool,
 }
 
 async fn hydrate_uccd_state(
@@ -631,10 +705,11 @@ async fn hydrate_uccd_state(
     lid_handler: &mut LidDisplayHandler,
     state: &mut SessionState,
 ) -> Option<HydrateResult> {
-    let (policy_res, dev_settings_res, prof_res) = tokio::join!(
+    let (policy_res, dev_settings_res, prof_res, lightbar_res) = tokio::join!(
         run_rpc_or_shutdown(shutdown_rx, proxy.get_power_policy_json()),
         run_rpc_or_shutdown(shutdown_rx, proxy.get_power_device_settings_json()),
         run_rpc_or_shutdown(shutdown_rx, proxy.get_active_profile_json()),
+        run_rpc_or_shutdown(shutdown_rx, proxy.get_lightbar_settings_json()),
     );
     let mut result = HydrateResult::default();
     match policy_res {
@@ -642,6 +717,8 @@ async fn hydrate_uccd_state(
         Some(Ok(policy_raw)) => {
             result.any_ok = true;
             if let Ok(policy_val) = serde_json::from_str::<Value>(&policy_raw) {
+                result.policy_ok = true;
+                state.policy_mode = Some(parse_policy_mode_value(&policy_val));
                 if power_alert.on_policy_value(&policy_val) {
                     result.power_changed = true;
                 }
@@ -652,10 +729,13 @@ async fn hydrate_uccd_state(
                     state.policy_source.push_str(new_source);
                     result.refresh_invalidated = true;
                 }
-            } else if state.policy_source != "ac" {
-                state.policy_source.clear();
-                state.policy_source.push_str("ac");
-                result.refresh_invalidated = true;
+            } else {
+                state.policy_mode = None;
+                if state.policy_source != "ac" {
+                    state.policy_source.clear();
+                    state.policy_source.push_str("ac");
+                    result.refresh_invalidated = true;
+                }
             }
         }
         Some(Err(())) => {}
@@ -682,10 +762,23 @@ async fn hydrate_uccd_state(
         }
         Some(Err(())) => {}
     }
+    match lightbar_res {
+        None => return None,
+        Some(Ok(lightbar_raw)) => {
+            result.any_ok = true;
+            if let Some(cfg) = LightbarNotifyConfig::from_json(&lightbar_raw) {
+                result.lightbar_ok = true;
+                state.lightbar_notify = Some(cfg);
+            } else {
+                state.lightbar_notify = None;
+            }
+        }
+        Some(Err(())) => {}
+    }
     Some(result)
 }
 
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--version" || a == "-V") {
@@ -764,6 +857,8 @@ async fn main() {
         backend,
         drm_root: drm_root_from_env(),
         policy_source: "ac".to_string(),
+        policy_mode: None,
+        lightbar_notify: None,
         requested_hz: 0,
         pending_refresh: None,
         last_notified_refresh: None,
@@ -1198,10 +1293,16 @@ async fn main() {
         return;
     });
 
+    let uccd_use_session = resolve_uccd_dbus_target(
+        std::env::var("UCCD_DBUS_SERVICE").ok().as_deref(),
+        std::env::var("UCCD_DBUS_SESSION").ok().as_deref(),
+    )
+    .1;
     let mut uccd_conn: Option<(Connection, UccdProxy<'static>)> = None;
     let mut profile_stream = None;
     let mut policy_stream = None;
     let mut dev_status_stream = None;
+    let mut lightbar_stream = None;
     let mut owner_stream = None;
     let mut uccd_owner: Option<String> = None;
     let mut uccd_backoff =
@@ -1209,15 +1310,32 @@ async fn main() {
     let mut uccd_reconnect_at: Option<tokio::time::Instant> = None;
     let mut uccd_connected_at: Option<Instant> = None;
     let mut consecutive_rpc_errors: u32 = 0;
+    let mut policy_dirty = false;
     let mut profile_dirty = false;
     let mut dev_settings_dirty = false;
+    let mut lightbar_dirty = false;
+
+    macro_rules! drop_shared_uccd_conn {
+        () => {{
+            if uccd_use_session {
+                session_conn = None;
+                parser.set_own_bus_name(None);
+                if use_lid_session {
+                    lid_conn = None;
+                }
+            } else if !use_lid_session {
+                lid_conn = None;
+            }
+        }};
+    }
 
     macro_rules! subscribe_uccd_streams {
         ($conn:expr, $proxy:expr, $on_shutdown:expr) => {{
-            let (p_res, pol_res, dev_res, own_res) = tokio::join!(
+            let (p_res, pol_res, dev_res, lb_res, own_res) = tokio::join!(
                 run_rpc_or_shutdown(&shutdown_rx, $proxy.receive_profile_changed()),
                 run_rpc_or_shutdown(&shutdown_rx, $proxy.receive_power_policy_changed()),
                 run_rpc_or_shutdown(&shutdown_rx, $proxy.receive_power_device_status_changed()),
+                run_rpc_or_shutdown(&shutdown_rx, $proxy.receive_lightbar_settings_changed()),
                 run_rpc_or_shutdown(&shutdown_rx, $proxy.inner().receive_owner_changed()),
             );
             let mut sub_ok = true;
@@ -1248,6 +1366,15 @@ async fn main() {
                     None
                 }
             };
+            let lb_stream = match lb_res {
+                None => $on_shutdown,
+                Some(Ok(s)) => Some(s),
+                Some(Err(())) => {
+                    warn!("Failed or timed out subscribing to LightbarSettingsChanged");
+                    sub_ok = false;
+                    None
+                }
+            };
             let own_stream = match own_res {
                 None => $on_shutdown,
                 Some(Ok(s)) => Some(s),
@@ -1257,7 +1384,9 @@ async fn main() {
                     None
                 }
             };
-            let owner_name = if sub_ok {
+            if !sub_ok {
+                Err(true)
+            } else {
                 match resolve_bus_name_owner(
                     &$conn,
                     $proxy.inner().destination().clone(),
@@ -1266,81 +1395,106 @@ async fn main() {
                 .await
                 {
                     None => $on_shutdown,
-                    Some(Ok(owner)) => Some(owner),
+                    Some(Ok(owner)) => Ok((
+                        p_stream,
+                        pol_stream,
+                        dev_stream,
+                        lb_stream,
+                        own_stream,
+                        Some(owner),
+                    )),
                     Some(Err(())) => {
                         warn!("Failed or timed out resolving uccd D-Bus owner");
-                        sub_ok = false;
-                        None
+                        Err(false)
                     }
                 }
-            } else {
-                None
-            };
-            if sub_ok {
-                Some((p_stream, pol_stream, dev_stream, own_stream, owner_name))
-            } else {
-                None
             }
         }};
     }
 
     // Initial connection attempt (non-fatal: schedules reconnect on failure instead of exit(2)).
-    match run_rpc_or_shutdown(&shutdown_rx, connect_uccd()).await {
+    let initial_existing_uccd_conn = if uccd_use_session {
+        session_conn.as_ref()
+    } else if !use_lid_session {
+        lid_conn.as_ref()
+    } else {
+        None
+    };
+    let initial_connect_res =
+        run_rpc_or_shutdown(&shutdown_rx, connect_uccd(initial_existing_uccd_conn)).await;
+    match initial_connect_res {
         None => {
             shutdown_task.abort();
             return;
         }
         Some(Ok((conn, proxy))) => {
-            if let Some((p_stream, pol_stream, dev_stream, own_stream, owner_name)) =
-                subscribe_uccd_streams!(conn, proxy, {
-                    shutdown_task.abort();
-                    return;
-                })
-            {
-                match hydrate_uccd_state(
-                    &proxy,
-                    &shutdown_rx,
-                    &mut power_alert,
-                    &mut lid_handler,
-                    &mut state,
-                )
-                .await
-                {
-                    None => {
-                        shutdown_task.abort();
-                        return;
-                    }
-                    Some(hr) if hr.any_ok => {
-                        profile_stream = p_stream;
-                        policy_stream = pol_stream;
-                        dev_status_stream = dev_stream;
-                        owner_stream = own_stream;
-                        uccd_owner = owner_name;
-                        uccd_conn = Some((conn, proxy));
-                        uccd_connected_at = Some(Instant::now());
-                        profile_dirty = !hr.profile_ok;
-                        dev_settings_dirty = !hr.dev_settings_ok;
-                        uccd_backoff.reset();
-                    }
-                    Some(_) => {
-                        let delay = uccd_backoff.next_delay();
-                        warn!(
-                            "uccd D-Bus service unavailable at startup; retrying in {:?}",
-                            delay
-                        );
-                        uccd_reconnect_at = Some(tokio::time::Instant::now() + delay);
+            if uccd_use_session && session_conn.is_none() {
+                parser.set_own_bus_name(conn.unique_name().map(|n| n.as_str().to_string()));
+                session_conn = Some(conn.clone());
+                if use_lid_session {
+                    lid_conn = session_conn.clone();
+                }
+            } else if !uccd_use_session && !use_lid_session && lid_conn.is_none() {
+                lid_conn = Some(conn.clone());
+            }
+            match subscribe_uccd_streams!(conn, proxy, {
+                shutdown_task.abort();
+                return;
+            }) {
+                Ok((p_stream, pol_stream, dev_stream, lb_stream, own_stream, owner_name)) => {
+                    match hydrate_uccd_state(
+                        &proxy,
+                        &shutdown_rx,
+                        &mut power_alert,
+                        &mut lid_handler,
+                        &mut state,
+                    )
+                    .await
+                    {
+                        None => {
+                            shutdown_task.abort();
+                            return;
+                        }
+                        Some(hr) if hr.any_ok => {
+                            profile_stream = p_stream;
+                            policy_stream = pol_stream;
+                            dev_status_stream = dev_stream;
+                            lightbar_stream = lb_stream;
+                            owner_stream = own_stream;
+                            uccd_owner = owner_name;
+                            uccd_conn = Some((conn, proxy));
+                            uccd_connected_at = Some(Instant::now());
+                            policy_dirty = !hr.policy_ok;
+                            profile_dirty = !hr.profile_ok;
+                            dev_settings_dirty = !hr.dev_settings_ok;
+                            lightbar_dirty = !hr.lightbar_ok;
+                            uccd_backoff.reset();
+                        }
+                        Some(_) => {
+                            let delay = uccd_backoff.next_delay();
+                            warn!(
+                                "uccd D-Bus service unavailable at startup; retrying in {:?}",
+                                delay
+                            );
+                            uccd_reconnect_at = Some(tokio::time::Instant::now() + delay);
+                        }
                     }
                 }
-            } else {
-                let delay = uccd_backoff.next_delay();
-                warn!(
-                    "Failed to subscribe to uccd signals at startup; retrying in {:?}",
-                    delay
-                );
-                uccd_reconnect_at = Some(tokio::time::Instant::now() + delay);
+                Err(drop_conn) => {
+                    if drop_conn {
+                        drop_shared_uccd_conn!();
+                    }
+                    let delay = uccd_backoff.next_delay();
+                    warn!(
+                        "Failed to subscribe to uccd signals at startup; retrying in {:?}",
+                        delay
+                    );
+                    uccd_reconnect_at = Some(tokio::time::Instant::now() + delay);
+                }
             }
         }
         Some(Err(())) => {
+            drop_shared_uccd_conn!();
             let delay = uccd_backoff.next_delay();
             warn!(
                 "Failed to connect to uccd D-Bus service at startup; retrying in {:?}",
@@ -1399,7 +1553,7 @@ async fn main() {
     let mut lightbar_task: Option<tokio::task::JoinHandle<()>> = None;
 
     macro_rules! disconnect_uccd {
-        ($reason:expr) => {{
+        ($reason:expr, $drop_conn:expr) => {{
             if uccd_conn.is_some() {
                 warn!("{}; scheduling uccd reconnect", $reason);
             }
@@ -1413,11 +1567,19 @@ async fn main() {
             profile_stream = None;
             policy_stream = None;
             dev_status_stream = None;
+            lightbar_stream = None;
             owner_stream = None;
             uccd_owner = None;
             consecutive_rpc_errors = 0;
+            policy_dirty = false;
             profile_dirty = false;
             dev_settings_dirty = false;
+            lightbar_dirty = false;
+            state.policy_mode = None;
+            state.lightbar_notify = None;
+            if $drop_conn {
+                drop_shared_uccd_conn!();
+            }
             let delay = uccd_backoff.next_delay();
             uccd_reconnect_at = Some(tokio::time::Instant::now() + delay);
             if let Some(t) = state.refresh_task.take() {
@@ -1451,13 +1613,38 @@ async fn main() {
                 }
             } => {
                 uccd_reconnect_at = None;
-                match run_rpc_or_shutdown(&shutdown_rx, connect_uccd()).await {
+                let existing_uccd_conn = if uccd_use_session {
+                    session_conn.as_ref()
+                } else if !use_lid_session {
+                    lid_conn.as_ref()
+                } else {
+                    None
+                };
+                let connect_res =
+                    run_rpc_or_shutdown(&shutdown_rx, connect_uccd(existing_uccd_conn)).await;
+                match connect_res {
                     None => break,
                     Some(Ok((conn, proxy))) => {
-                        if let Some((p_stream, pol_stream, dev_stream, own_stream, owner_name)) =
-                            subscribe_uccd_streams!(conn, proxy, break)
-                        {
-                            match hydrate_uccd_state(
+                        if uccd_use_session && session_conn.is_none() {
+                            parser.set_own_bus_name(
+                                conn.unique_name().map(|n| n.as_str().to_string()),
+                            );
+                            session_conn = Some(conn.clone());
+                            if use_lid_session {
+                                lid_conn = session_conn.clone();
+                            }
+                        } else if !uccd_use_session && !use_lid_session && lid_conn.is_none() {
+                            lid_conn = Some(conn.clone());
+                        }
+                        match subscribe_uccd_streams!(conn, proxy, break) {
+                            Ok((
+                                p_stream,
+                                pol_stream,
+                                dev_stream,
+                                lb_stream,
+                                own_stream,
+                                owner_name,
+                            )) => match hydrate_uccd_state(
                                 &proxy,
                                 &shutdown_rx,
                                 &mut power_alert,
@@ -1486,12 +1673,15 @@ async fn main() {
                                     profile_stream = p_stream;
                                     policy_stream = pol_stream;
                                     dev_status_stream = dev_stream;
+                                    lightbar_stream = lb_stream;
                                     owner_stream = own_stream;
                                     uccd_owner = owner_name;
                                     uccd_conn = Some((conn, proxy));
                                     uccd_connected_at = Some(Instant::now());
+                                    policy_dirty = !hr.policy_ok;
                                     profile_dirty = !hr.profile_ok;
                                     dev_settings_dirty = !hr.dev_settings_ok;
+                                    lightbar_dirty = !hr.lightbar_ok;
                                     state_tick.reset();
                                     consecutive_rpc_errors = 0;
                                     info!(
@@ -1503,17 +1693,22 @@ async fn main() {
                                     let delay = uccd_backoff.next_delay();
                                     uccd_reconnect_at = Some(tokio::time::Instant::now() + delay);
                                 }
+                            },
+                            Err(drop_conn) => {
+                                if drop_conn {
+                                    drop_shared_uccd_conn!();
+                                }
+                                let delay = uccd_backoff.next_delay();
+                                warn!(
+                                    "Failed to subscribe to uccd signals on reconnect; retrying in {:?}",
+                                    delay
+                                );
+                                uccd_reconnect_at = Some(tokio::time::Instant::now() + delay);
                             }
-                        } else {
-                            let delay = uccd_backoff.next_delay();
-                            warn!(
-                                "Failed to subscribe to uccd signals on reconnect; retrying in {:?}",
-                                delay
-                            );
-                            uccd_reconnect_at = Some(tokio::time::Instant::now() + delay);
                         }
                     }
                     Some(Err(())) => {
+                        drop_shared_uccd_conn!();
                         let delay = uccd_backoff.next_delay();
                         uccd_reconnect_at = Some(tokio::time::Instant::now() + delay);
                     }
@@ -1552,10 +1747,10 @@ async fn main() {
             owner_evt = next_optional_status(&mut owner_stream) => {
                 match owner_evt {
                     None => {
-                        disconnect_uccd!("uccd owner-change stream terminated");
+                        disconnect_uccd!("uccd owner-change stream terminated", true);
                     }
                     Some(None) => {
-                        disconnect_uccd!("uccd D-Bus owner disappeared");
+                        disconnect_uccd!("uccd D-Bus owner disappeared", false);
                     }
                     Some(Some(new_owner)) => {
                         let new_name = new_owner.as_str();
@@ -1563,7 +1758,7 @@ async fn main() {
                             uccd_owner = Some(new_name.to_string());
                         } else if uccd_owner.as_deref() != Some(new_name) {
                             info!("uccd D-Bus owner changed to {new_name}; reconnecting and resubscribing");
-                            disconnect_uccd!("uccd D-Bus owner changed");
+                            disconnect_uccd!("uccd D-Bus owner changed", false);
                         }
                     }
                 }
@@ -1698,7 +1893,7 @@ async fn main() {
                     Some(Err(())) => {
                         consecutive_rpc_errors = consecutive_rpc_errors.saturating_add(1);
                         if consecutive_rpc_errors >= 2 {
-                            disconnect_uccd!("consecutive uccd RPC failures on health poll");
+                            disconnect_uccd!("consecutive uccd RPC failures on health poll", true);
                         }
                         continue;
                     }
@@ -1748,12 +1943,15 @@ async fn main() {
             }
             sig_opt = next_optional_status(&mut policy_stream) => {
                 let Some(sig) = sig_opt else {
-                    disconnect_uccd!("uccd PowerPolicyChanged stream ended");
+                    disconnect_uccd!("uccd PowerPolicyChanged stream ended", true);
                     continue;
                 };
                 if let Ok(args) = sig.args() {
                     let policy_raw = args.json;
+                    let mut source_changed = false;
                     if let Ok(policy_val) = serde_json::from_str::<Value>(&policy_raw) {
+                        policy_dirty = false;
+                        state.policy_mode = Some(parse_policy_mode_value(&policy_val));
                         if power_alert.on_policy_value(&policy_val) {
                             power_notice_deadline =
                                 Some(tokio::time::Instant::now() + Duration::from_millis(800));
@@ -1770,22 +1968,33 @@ async fn main() {
                                 .await;
                             state.policy_source.clear();
                             state.policy_source.push_str(new_source);
+                            source_changed = true;
                         }
-                    } else if state.policy_source != "ac" {
-                        state
-                            .invalidate_pending_refresh(
-                                notif_proxy.as_ref(),
-                                Some(&shutdown_rx),
-                                true,
-                            )
-                            .await;
-                        state.policy_source.clear();
-                        state.policy_source.push_str("ac");
+                    } else {
+                        state.policy_mode = None;
+                        policy_dirty = true;
+                        state_tick.reset();
+                        if state.policy_source != "ac" {
+                            state
+                                .invalidate_pending_refresh(
+                                    notif_proxy.as_ref(),
+                                    Some(&shutdown_rx),
+                                    true,
+                                )
+                                .await;
+                            state.policy_source.clear();
+                            state.policy_source.push_str("ac");
+                            source_changed = true;
+                        }
                     }
-                    state.schedule_refresh_check(&comp_tx);
+                    if source_changed {
+                        state.schedule_refresh_check(&comp_tx);
+                    }
                 }
             }
-            _ = state_tick.tick(), if uccd_conn.is_some() => {
+            _ = state_tick.tick(), if uccd_conn.is_some()
+                && (policy_dirty || profile_dirty || dev_settings_dirty || lightbar_dirty) =>
+            {
                 let Some((_, ref proxy)) = uccd_conn else {
                     continue;
                 };
@@ -1795,50 +2004,60 @@ async fn main() {
                 {
                     uccd_backoff.reset();
                 }
-                let policy_raw = match run_rpc_or_shutdown(&shutdown_rx, proxy.get_power_policy_json()).await {
-                    None => break,
-                    Some(Ok(r)) => {
-                        consecutive_rpc_errors = 0;
-                        r
-                    }
-                    Some(Err(())) => {
-                        consecutive_rpc_errors = consecutive_rpc_errors.saturating_add(1);
-                        if consecutive_rpc_errors >= 2 {
-                            disconnect_uccd!("consecutive uccd RPC failures on state poll");
+                if policy_dirty {
+                    match run_rpc_or_shutdown(&shutdown_rx, proxy.get_power_policy_json()).await {
+                        None => break,
+                        Some(Ok(policy_raw)) => {
+                            consecutive_rpc_errors = 0;
+                            if let Ok(policy_val) = serde_json::from_str::<Value>(&policy_raw) {
+                                policy_dirty = false;
+                                state.policy_mode = Some(parse_policy_mode_value(&policy_val));
+                                if power_alert.on_policy_value(&policy_val) {
+                                    power_notice_deadline = Some(
+                                        tokio::time::Instant::now() + Duration::from_millis(800),
+                                    );
+                                }
+                                lid_handler.policy_value_changed(&policy_val);
+                                let new_source = parse_policy_source_value(&policy_val);
+                                if new_source != state.policy_source {
+                                    state
+                                        .invalidate_pending_refresh(
+                                            notif_proxy.as_ref(),
+                                            Some(&shutdown_rx),
+                                            true,
+                                        )
+                                        .await;
+                                    state.policy_source.clear();
+                                    state.policy_source.push_str(new_source);
+                                    state.schedule_refresh_check(&comp_tx);
+                                }
+                            } else {
+                                state.policy_mode = None;
+                                if state.policy_source != "ac" {
+                                    state
+                                        .invalidate_pending_refresh(
+                                            notif_proxy.as_ref(),
+                                            Some(&shutdown_rx),
+                                            true,
+                                        )
+                                        .await;
+                                    state.policy_source.clear();
+                                    state.policy_source.push_str("ac");
+                                    state.schedule_refresh_check(&comp_tx);
+                                }
+                            }
                         }
-                        continue;
+                        Some(Err(())) => {
+                            consecutive_rpc_errors = consecutive_rpc_errors.saturating_add(1);
+                            if consecutive_rpc_errors >= 2 {
+                                disconnect_uccd!(
+                                    "consecutive uccd RPC failures on state poll",
+                                    true
+                                );
+                                continue;
+                            }
+                        }
                     }
-                };
-                if let Ok(policy_val) = serde_json::from_str::<Value>(&policy_raw) {
-                    if power_alert.on_policy_value(&policy_val) {
-                        power_notice_deadline =
-                            Some(tokio::time::Instant::now() + Duration::from_millis(800));
-                    }
-                    lid_handler.policy_value_changed(&policy_val);
-                    let new_source = parse_policy_source_value(&policy_val);
-                    if new_source != state.policy_source {
-                        state
-                            .invalidate_pending_refresh(
-                                notif_proxy.as_ref(),
-                                Some(&shutdown_rx),
-                                true,
-                            )
-                            .await;
-                        state.policy_source.clear();
-                        state.policy_source.push_str(new_source);
-                        state.schedule_refresh_check(&comp_tx);
-                    }
-                } else if state.policy_source != "ac" {
-                    state
-                        .invalidate_pending_refresh(
-                            notif_proxy.as_ref(),
-                            Some(&shutdown_rx),
-                            true,
-                        )
-                        .await;
-                    state.policy_source.clear();
-                    state.policy_source.push_str("ac");
-                    state.schedule_refresh_check(&comp_tx);
                 }
                 if profile_dirty {
                     match run_rpc_or_shutdown(&shutdown_rx, proxy.get_active_profile_json()).await {
@@ -1871,6 +2090,20 @@ async fn main() {
                         Some(Err(())) => {}
                     }
                 }
+                if lightbar_dirty {
+                    match run_rpc_or_shutdown(&shutdown_rx, proxy.get_lightbar_settings_json()).await {
+                        None => break,
+                        Some(Ok(lb_raw)) => {
+                            if let Some(cfg) = LightbarNotifyConfig::from_json(&lb_raw) {
+                                lightbar_dirty = false;
+                                state.lightbar_notify = Some(cfg);
+                            } else {
+                                state.lightbar_notify = None;
+                            }
+                        }
+                        Some(Err(())) => {}
+                    }
+                }
             }
             _ = async {
                 match power_notice_deadline {
@@ -1895,7 +2128,7 @@ async fn main() {
             }
             sig_opt = next_optional_status(&mut profile_stream) => {
                 if sig_opt.is_none() {
-                    disconnect_uccd!("uccd ProfileChanged stream ended");
+                    disconnect_uccd!("uccd ProfileChanged stream ended", true);
                     continue;
                 }
                 state
@@ -1913,12 +2146,13 @@ async fn main() {
                     }
                     Some(Err(())) => {
                         profile_dirty = true;
+                        state_tick.reset();
                     }
                 }
             }
             sig_opt = next_optional_status(&mut dev_status_stream) => {
                 if sig_opt.is_none() {
-                    disconnect_uccd!("uccd PowerDeviceStatusChanged stream ended");
+                    disconnect_uccd!("uccd PowerDeviceStatusChanged stream ended", true);
                     continue;
                 }
                 let Some((_, ref proxy)) = uccd_conn else {
@@ -1932,6 +2166,23 @@ async fn main() {
                     }
                     Some(Err(())) => {
                         dev_settings_dirty = true;
+                        state_tick.reset();
+                    }
+                }
+            }
+            sig_opt = next_optional_status(&mut lightbar_stream) => {
+                let Some(sig) = sig_opt else {
+                    disconnect_uccd!("uccd LightbarSettingsChanged stream ended", true);
+                    continue;
+                };
+                if let Ok(args) = sig.args() {
+                    if let Some(cfg) = LightbarNotifyConfig::from_json(&args.json) {
+                        state.lightbar_notify = Some(cfg);
+                        lightbar_dirty = false;
+                    } else {
+                        state.lightbar_notify = None;
+                        lightbar_dirty = true;
+                        state_tick.reset();
                     }
                 }
             }
@@ -2064,6 +2315,14 @@ async fn main() {
                             let Some((_, ref proxy)) = uccd_conn else {
                                 continue;
                             };
+                            let cached_decision =
+                                match (state.lightbar_notify, state.policy_mode.as_deref()) {
+                                    (Some(cfg), Some(mode)) => Some(cfg.enabled_for_mode(mode)),
+                                    _ => None,
+                                };
+                            if cached_decision == Some(false) {
+                                continue;
+                            }
                             if lightbar_task
                                 .as_ref()
                                 .is_some_and(|handle| !handle.is_finished())
@@ -2075,33 +2334,9 @@ async fn main() {
                             }
                             let lightbar_proxy = proxy.clone();
                             let lightbar_shutdown = shutdown_rx.clone();
-                            lightbar_task = Some(tokio::spawn(async move {
-                                let (settings_res, policy_res) = tokio::join!(
-                                    run_rpc_or_shutdown(
-                                        &lightbar_shutdown,
-                                        lightbar_proxy.get_lightbar_settings_json(),
-                                    ),
-                                    run_rpc_or_shutdown(
-                                        &lightbar_shutdown,
-                                        lightbar_proxy.get_power_policy_json(),
-                                    ),
-                                );
-                                let settings = match settings_res {
-                                    None => return,
-                                    Some(Ok(s)) => {
-                                        serde_json::from_str::<Value>(&s).unwrap_or(Value::Null)
-                                    }
-                                    Some(Err(())) => Value::Null,
-                                };
-                                let policy = match policy_res {
-                                    None => return,
-                                    Some(Ok(s)) => {
-                                        serde_json::from_str::<Value>(&s).unwrap_or(Value::Null)
-                                    }
-                                    Some(Err(())) => Value::Null,
-                                };
-                                if lightbar_notify_enabled(&settings, &policy)
-                                    && matches!(
+                            if cached_decision == Some(true) {
+                                lightbar_task = Some(tokio::spawn(async move {
+                                    if matches!(
                                         run_rpc_with_timeout_or_shutdown(
                                             &lightbar_shutdown,
                                             write_rpc_timeout_duration(),
@@ -2109,11 +2344,51 @@ async fn main() {
                                         )
                                         .await,
                                         Some(Err(()))
-                                    )
-                                {
-                                    warn!("Failed or timed out triggering lightbar notification animation");
-                                }
-                            }));
+                                    ) {
+                                        warn!("Failed or timed out triggering lightbar notification animation");
+                                    }
+                                }));
+                            } else {
+                                lightbar_task = Some(tokio::spawn(async move {
+                                    let (settings_res, policy_res) = tokio::join!(
+                                        run_rpc_or_shutdown(
+                                            &lightbar_shutdown,
+                                            lightbar_proxy.get_lightbar_settings_json(),
+                                        ),
+                                        run_rpc_or_shutdown(
+                                            &lightbar_shutdown,
+                                            lightbar_proxy.get_power_policy_json(),
+                                        ),
+                                    );
+                                    let settings = match settings_res {
+                                        None => return,
+                                        Some(Ok(s)) => {
+                                            serde_json::from_str::<Value>(&s).unwrap_or(Value::Null)
+                                        }
+                                        Some(Err(())) => Value::Null,
+                                    };
+                                    let policy = match policy_res {
+                                        None => return,
+                                        Some(Ok(s)) => {
+                                            serde_json::from_str::<Value>(&s).unwrap_or(Value::Null)
+                                        }
+                                        Some(Err(())) => Value::Null,
+                                    };
+                                    if lightbar_notify_enabled(&settings, &policy)
+                                        && matches!(
+                                            run_rpc_with_timeout_or_shutdown(
+                                                &lightbar_shutdown,
+                                                write_rpc_timeout_duration(),
+                                                lightbar_proxy.trigger_lightbar_animation(false),
+                                            )
+                                            .await,
+                                            Some(Err(()))
+                                        )
+                                    {
+                                        warn!("Failed or timed out triggering lightbar notification animation");
+                                    }
+                                }));
+                            }
                         }
                     }
                 }

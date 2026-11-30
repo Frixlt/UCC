@@ -130,11 +130,12 @@ fn nvidia_panel(name: &str, drm_root: &Path) -> bool {
 }
 
 pub fn hyprland_configuration(raw_json: &[u8]) -> Option<Value> {
-    let monitors: Value = serde_json::from_slice(raw_json).ok()?;
-    let arr = monitors.as_array()?;
-    let mut outputs = Vec::new();
+    let Value::Array(arr) = serde_json::from_slice::<Value>(raw_json).ok()? else {
+        return None;
+    };
+    let mut outputs = Vec::with_capacity(arr.len());
 
-    for m in arr {
+    for mut m in arr {
         if m.get("disabled").and_then(|v| v.as_bool()).unwrap_or(false) {
             continue;
         }
@@ -146,9 +147,10 @@ pub fn hyprland_configuration(raw_json: &[u8]) -> Option<Value> {
         let height = m.get("height").and_then(|v| v.as_i64()).unwrap_or(0);
         let cur_hz = m.get("refreshRate").and_then(|v| v.as_f64()).unwrap_or(0.0);
 
-        let mut modes = Vec::new();
-        let mut best_current: Option<(f64, String)> = None;
-        if let Some(avail) = m.get("availableModes").and_then(|v| v.as_array()) {
+        let avail = m.get("availableModes").and_then(|v| v.as_array());
+        let mut modes = Vec::with_capacity(avail.map_or(0, Vec::len));
+        let mut best_current: Option<(f64, usize)> = None;
+        if let Some(avail) = avail {
             for mode_str in avail.iter().filter_map(|v| v.as_str()) {
                 let Some(without_hz) = mode_str.strip_suffix("Hz") else {
                     continue;
@@ -177,7 +179,7 @@ pub fn hyprland_configuration(raw_json: &[u8]) -> Option<Value> {
                             .as_ref()
                             .is_none_or(|(best_diff, _)| diff < *best_diff)
                     {
-                        best_current = Some((diff, id.clone()));
+                        best_current = Some((diff, modes.len()));
                     }
                 }
                 modes.push(json!({
@@ -188,7 +190,10 @@ pub fn hyprland_configuration(raw_json: &[u8]) -> Option<Value> {
             }
         }
 
-        let current = best_current.map(|(_, id)| id).unwrap_or_default();
+        let current = best_current
+            .and_then(|(_, idx)| modes[idx].get("id").and_then(|v| v.as_str()))
+            .map(ToOwned::to_owned)
+            .unwrap_or_default();
         let dpms = m
             .get("dpmsStatus")
             .and_then(|v| v.as_bool())
@@ -211,11 +216,13 @@ pub fn hyprland_configuration(raw_json: &[u8]) -> Option<Value> {
             .and_then(|v| u8::try_from(v).ok())
             .filter(|&t| t <= 7);
 
+        let name_val = m
+            .as_object_mut()
+            .and_then(|obj| obj.remove("name"))
+            .unwrap_or(Value::Null);
+
         let mut out_obj = serde_json::Map::new();
-        out_obj.insert(
-            "name".to_string(),
-            m.get("name").cloned().unwrap_or(Value::Null),
-        );
+        out_obj.insert("name".to_string(), name_val);
         out_obj.insert("connected".to_string(), Value::Bool(true));
         out_obj.insert(
             "enabled".to_string(),
@@ -280,7 +287,20 @@ impl RefreshAdvisor {
             {
                 continue;
             }
-            let Some(current) = current_mode(output) else {
+            let Some(current_mode_id) = output
+                .get("currentModeId")
+                .and_then(|v| v.as_str())
+                .filter(|id| valid_mode_id(id))
+            else {
+                continue;
+            };
+            let Some(modes) = output.get("modes").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            let Some(current) = modes
+                .iter()
+                .find(|m| m.get("id").and_then(|v| v.as_str()) == Some(current_mode_id))
+            else {
                 continue;
             };
             let Some(size) = current.get("size").and_then(|v| v.as_object()) else {
@@ -317,10 +337,7 @@ impl RefreshAdvisor {
                 240.0
             };
 
-            let Some(modes) = output.get("modes").and_then(|v| v.as_array()) else {
-                continue;
-            };
-            let mut selected: Option<(&Value, f64)> = None;
+            let mut selected: Option<(&str, f64)> = None;
             for mode in modes {
                 let Some(m_size) = mode.get("size").and_then(|v| v.as_object()) else {
                     continue;
@@ -335,12 +352,21 @@ impl RefreshAdvisor {
                     .and_then(|v| v.as_i64())
                     .and_then(|v| i32::try_from(v).ok())
                     .unwrap_or(0);
-                let m_id = mode.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                if mw != w || mh != h {
+                    continue;
+                }
+                let Some(m_id) = mode
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .filter(|id| valid_mode_id(id))
+                else {
+                    continue;
+                };
                 let hz = mode
                     .get("refreshRate")
                     .and_then(|v| v.as_f64())
                     .unwrap_or(f64::NAN);
-                if mw != w || mh != h || !valid_mode_id(m_id) || !hz.is_finite() || hz <= 0.0 {
+                if !hz.is_finite() || hz <= 0.0 {
                     continue;
                 }
                 let matches_band = if requested_hz > 0 {
@@ -370,30 +396,16 @@ impl RefreshAdvisor {
                     }
                 };
                 if better {
-                    selected = Some((mode, hz));
+                    selected = Some((m_id, hz));
                 }
             }
 
-            let Some((sel_mode, best_hz)) = selected else {
+            let Some((target_mode_id, best_hz)) = selected else {
                 continue;
             };
             if (current_hz - best_hz).abs() < 2.0 {
                 continue;
             }
-            let Some(current_mode_id) = current
-                .get("id")
-                .and_then(|v| v.as_str())
-                .filter(|id| valid_mode_id(id))
-            else {
-                continue;
-            };
-            let Some(target_mode_id) = sel_mode
-                .get("id")
-                .and_then(|v| v.as_str())
-                .filter(|id| valid_mode_id(id))
-            else {
-                continue;
-            };
             let x = output
                 .get("x")
                 .and_then(|v| v.as_i64())
@@ -450,6 +462,7 @@ impl RefreshAdvisor {
                     .get("enabled")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false)
+                || output.get("currentModeId").and_then(|v| v.as_str()) != Some(&plan.target_mode)
             {
                 continue;
             }
@@ -513,21 +526,28 @@ impl RefreshAdvisor {
                 {
                     return Vec::new();
                 }
-                let pos = match (plan.x, plan.y) {
-                    (Some(x), Some(y)) => format!("{x}x{y}"),
-                    _ => "auto".to_string(),
-                };
-                let scale = match plan.scale {
-                    Some(s) if s.is_finite() && s > 0.0 => format!("{s}"),
-                    _ => "auto".to_string(),
-                };
-                let mut spec = format!(
-                    "{},{}x{}@{:.2},{},{}",
-                    plan.output, plan.width, plan.height, plan.target_hz, pos, scale
+                use std::fmt::Write;
+                let mut spec = String::with_capacity(plan.output.len() + 64);
+                let _ = write!(
+                    spec,
+                    "{},{}x{}@{:.2},",
+                    plan.output, plan.width, plan.height, plan.target_hz
                 );
+                match (plan.x, plan.y) {
+                    (Some(x), Some(y)) => {
+                        let _ = write!(spec, "{x}x{y},");
+                    }
+                    _ => spec.push_str("auto,"),
+                }
+                match plan.scale {
+                    Some(s) if s.is_finite() && s > 0.0 => {
+                        let _ = write!(spec, "{s}");
+                    }
+                    _ => spec.push_str("auto"),
+                }
                 if let Some(t) = plan.transform {
                     if t != 0 && t <= 7 {
-                        spec.push_str(&format!(",transform,{t}"));
+                        let _ = write!(spec, ",transform,{t}");
                     }
                 }
                 vec!["keyword".to_string(), "monitor".to_string(), spec]

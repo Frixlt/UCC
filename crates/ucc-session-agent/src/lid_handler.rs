@@ -89,56 +89,75 @@ impl LidDisplayHandler {
             return Vec::new();
         }
 
-        let valid_current: Vec<String> = internal_monitors
-            .iter()
-            .filter(|mon| is_internal_panel(mon) && valid_output_name(mon))
-            .cloned()
-            .collect();
-
-        let (enable, targets) = if closed {
-            let act = self.action_for_source_str(self.source);
-            if act != "screen_off" && act != "lock" {
-                self.disabled_monitors.clear();
-                return Vec::new();
-            }
-            self.disabled_monitors = valid_current.clone();
-            (false, valid_current)
-        } else {
-            let cached = std::mem::take(&mut self.disabled_monitors);
-            if cached.is_empty() {
-                return Vec::new();
-            }
-            let targets = if valid_current.is_empty() {
-                cached
-            } else {
-                valid_current
-            };
-            (true, targets)
-        };
-
-        let mut cmds = Vec::new();
-        for mon in targets {
-            match self.backend {
+        let backend = self.backend;
+        let build_cmd = |mon: &str, enable: bool| -> Option<(&'static str, Vec<String>)> {
+            match backend {
                 RefreshBackend::Hyprland => {
                     let dpms = if enable { "on" } else { "off" };
-                    cmds.push((
+                    Some((
                         "hyprctl",
                         vec![
                             "dispatch".to_string(),
                             "dpms".to_string(),
                             dpms.to_string(),
-                            mon,
+                            mon.to_string(),
                         ],
-                    ));
+                    ))
                 }
                 RefreshBackend::Kde => {
                     let state = if enable { "enable" } else { "disable" };
-                    cmds.push(("kscreen-doctor", vec![format!("output.{mon}.{state}")]));
+                    Some(("kscreen-doctor", vec![format!("output.{mon}.{state}")]))
                 }
-                RefreshBackend::Unsupported => {}
+                RefreshBackend::Unsupported => None,
             }
+        };
+
+        if closed {
+            let act = self.action_for_source_str(self.source);
+            if act != "screen_off" && act != "lock" {
+                self.disabled_monitors.clear();
+                return Vec::new();
+            }
+            self.disabled_monitors.clear();
+            self.disabled_monitors.extend(
+                internal_monitors
+                    .iter()
+                    .filter(|mon| is_internal_panel(mon) && valid_output_name(mon))
+                    .cloned(),
+            );
+            self.disabled_monitors
+                .iter()
+                .filter_map(|mon| build_cmd(mon, false))
+                .collect()
+        } else {
+            if self.disabled_monitors.is_empty() {
+                return Vec::new();
+            }
+            let cached = std::mem::take(&mut self.disabled_monitors);
+            let mut cmds: Vec<(&'static str, Vec<String>)> = internal_monitors
+                .iter()
+                .filter(|mon| is_internal_panel(mon) && valid_output_name(mon))
+                .filter_map(|mon| build_cmd(mon, true))
+                .collect();
+            if cmds.is_empty() {
+                cmds.extend(cached.into_iter().filter_map(|mon| match backend {
+                    RefreshBackend::Hyprland => Some((
+                        "hyprctl",
+                        vec![
+                            "dispatch".to_string(),
+                            "dpms".to_string(),
+                            "on".to_string(),
+                            mon,
+                        ],
+                    )),
+                    RefreshBackend::Kde => {
+                        Some(("kscreen-doctor", vec![format!("output.{mon}.enable")]))
+                    }
+                    RefreshBackend::Unsupported => None,
+                }));
+            }
+            cmds
         }
-        cmds
     }
 }
 

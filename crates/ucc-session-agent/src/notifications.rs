@@ -90,18 +90,24 @@ pub async fn next_optional_status<S: Stream + Unpin>(stream: &mut Option<S>) -> 
 }
 
 pub fn escape_pango_markup(input: &str) -> Cow<'_, str> {
-    if !input.bytes().any(|b| matches!(b, b'&' | b'<' | b'>')) {
+    let Some(first) = input.bytes().position(|b| matches!(b, b'&' | b'<' | b'>')) else {
         return Cow::Borrowed(input);
+    };
+    let mut out = String::with_capacity(input.len().saturating_add(16));
+    out.push_str(&input[..first]);
+    let mut last = first;
+    for (idx, &b) in input.as_bytes().iter().enumerate().skip(first) {
+        let escaped = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            _ => continue,
+        };
+        out.push_str(&input[last..idx]);
+        out.push_str(escaped);
+        last = idx + 1;
     }
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            _ => out.push(ch),
-        }
-    }
+    out.push_str(&input[last..]);
     Cow::Owned(out)
 }
 
@@ -216,53 +222,54 @@ async fn run_compositor_command(
 
     const MAX_COMPOSITOR_STDOUT_BYTES: u64 = 1024 * 1024;
 
-    struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+    let mut child = cmd.spawn()?;
+    let stdout_pipe = child.stdout.take();
+    let has_stdout = stdout_pipe.is_some();
+    let timeout = compositor_cmd_timeout();
 
-    impl<T> Drop for AbortOnDrop<T> {
-        fn drop(&mut self) {
-            if let Some(handle) = self.0.take() {
-                handle.abort();
+    let wait_and_read = async {
+        let read_fut = async move {
+            let mut buf = Vec::with_capacity(8192);
+            if let Some(pipe) = stdout_pipe {
+                let _ = pipe
+                    .take(MAX_COMPOSITOR_STDOUT_BYTES)
+                    .read_to_end(&mut buf)
+                    .await;
+            }
+            buf
+        };
+        tokio::pin!(read_fut);
+
+        let mut stdout = Vec::new();
+        let mut read_done = !has_stdout;
+        let status = loop {
+            tokio::select! {
+                res = child.wait() => {
+                    break res?;
+                }
+                buf = &mut read_fut, if !read_done => {
+                    stdout = buf;
+                    read_done = true;
+                }
+            }
+        };
+
+        if !read_done {
+            if let Ok(buf) = tokio::time::timeout(Duration::from_millis(200), &mut read_fut).await {
+                stdout = buf;
             }
         }
-    }
 
-    let mut child = cmd.spawn()?;
-    let mut stdout_task = AbortOnDrop(child.stdout.take().map(|pipe| {
-        tokio::spawn(async move {
-            let mut buf = Vec::new();
-            let _ = pipe
-                .take(MAX_COMPOSITOR_STDOUT_BYTES)
-                .read_to_end(&mut buf)
-                .await;
-            buf
+        Ok::<std::process::Output, std::io::Error>(std::process::Output {
+            status,
+            stdout,
+            stderr: Vec::new(),
         })
-    }));
+    };
 
-    let timeout = compositor_cmd_timeout();
-    match tokio::time::timeout(timeout, child.wait()).await {
-        Ok(Ok(status)) => {
-            let stdout = if let Some(task) = stdout_task.0.as_mut() {
-                match tokio::time::timeout(std::time::Duration::from_millis(200), task).await {
-                    Ok(Ok(buf)) => {
-                        stdout_task.0 = None;
-                        buf
-                    }
-                    Ok(Err(_)) => {
-                        stdout_task.0 = None;
-                        Vec::new()
-                    }
-                    Err(_) => Vec::new(),
-                }
-            } else {
-                Vec::new()
-            };
-            Ok(std::process::Output {
-                status,
-                stdout,
-                stderr: Vec::new(),
-            })
-        }
-        Ok(Err(err)) => Err(err),
+    let result = tokio::time::timeout(timeout, wait_and_read).await;
+    match result {
+        Ok(res) => res,
         Err(_) => {
             let _ = child.start_kill();
             let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
