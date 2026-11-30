@@ -79,7 +79,13 @@ fn open_regular_nonblocking(path: &Path) -> std::io::Result<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits());
+        opts.custom_flags(
+            (nix::fcntl::OFlag::O_NONBLOCK
+                | nix::fcntl::OFlag::O_NOFOLLOW
+                | nix::fcntl::OFlag::O_NOCTTY
+                | nix::fcntl::OFlag::O_CLOEXEC)
+                .bits(),
+        );
     }
     let file = opts.open(path)?;
     if !file.metadata()?.is_file() {
@@ -1701,6 +1707,10 @@ pub fn write_offline_import_bundle(
     use std::sync::atomic::{AtomicU64, Ordering};
     static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
 
+    if crate::persistence::is_read_only_preview() {
+        return Err(ConfigError::ReadOnlyPreview);
+    }
+
     if fs::symlink_metadata(output_dir).is_ok() {
         return Err(ConfigError::Io(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
@@ -1717,6 +1727,32 @@ pub fn write_offline_import_bundle(
         .and_then(|n| n.to_str())
         .filter(|n| !n.is_empty())
         .unwrap_or("import-bundle");
+
+    // Open and pin parent directory with O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC BEFORE
+    // creating any staging directory so symlink parent traversal is rejected up front.
+    #[cfg(unix)]
+    let parent_dir = {
+        use std::os::unix::fs::OpenOptionsExt;
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(
+                (nix::fcntl::OFlag::O_DIRECTORY
+                    | nix::fcntl::OFlag::O_NOFOLLOW
+                    | nix::fcntl::OFlag::O_CLOEXEC)
+                    .bits(),
+            )
+            .open(parent)
+            .map_err(|err| {
+                if err.raw_os_error() == Some(nix::errno::Errno::ELOOP as i32) {
+                    ConfigError::PermissionDenied(format!(
+                        "Refusing to write import bundle inside symlink parent {}",
+                        parent.display()
+                    ))
+                } else {
+                    ConfigError::Io(err)
+                }
+            })?
+    };
 
     let staging_dir = loop {
         let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -1759,6 +1795,23 @@ pub fn write_offline_import_bundle(
 
         let _ = crate::ConfigManager::load_from_path(&staging_dir.join("settings"))?;
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            if let Ok(staging_fd) = OpenOptions::new()
+                .read(true)
+                .custom_flags(
+                    (nix::fcntl::OFlag::O_DIRECTORY
+                        | nix::fcntl::OFlag::O_NOFOLLOW
+                        | nix::fcntl::OFlag::O_CLOEXEC)
+                        .bits(),
+                )
+                .open(&staging_dir)
+            {
+                staging_fd.sync_all()?;
+            }
+        }
+
         if fs::symlink_metadata(output_dir).is_ok() {
             return Err(ConfigError::Io(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
@@ -1767,17 +1820,7 @@ pub fn write_offline_import_bundle(
         }
         #[cfg(target_os = "linux")]
         {
-            use std::os::unix::fs::OpenOptionsExt;
             use std::os::unix::io::AsRawFd;
-            let parent_dir = OpenOptions::new()
-                .read(true)
-                .custom_flags(
-                    (nix::fcntl::OFlag::O_DIRECTORY
-                        | nix::fcntl::OFlag::O_NOFOLLOW
-                        | nix::fcntl::OFlag::O_CLOEXEC)
-                        .bits(),
-                )
-                .open(parent)?;
             let staging_name = staging_dir.file_name().ok_or_else(|| {
                 ConfigError::Io(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
@@ -1825,7 +1868,38 @@ pub fn write_offline_import_bundle(
                 }
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(all(unix, not(target_os = "linux")))]
+        {
+            use std::os::unix::io::AsRawFd;
+            let staging_name = staging_dir.file_name().ok_or_else(|| {
+                ConfigError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Invalid staging directory name",
+                ))
+            })?;
+            let target_name = output_dir.file_name().ok_or_else(|| {
+                ConfigError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Invalid output directory name",
+                ))
+            })?;
+            let fd = parent_dir.as_raw_fd();
+            if nix::sys::stat::fstatat(
+                Some(fd),
+                target_name,
+                nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
+            )
+            .is_ok()
+            {
+                return Err(ConfigError::Io(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!("Output directory already exists: {}", output_dir.display()),
+                )));
+            }
+            nix::fcntl::renameat(Some(fd), staging_name, Some(fd), target_name)
+                .map_err(|e| ConfigError::Io(std::io::Error::from_raw_os_error(e as i32)))?;
+        }
+        #[cfg(not(unix))]
         {
             fs::rename(&staging_dir, output_dir)?;
         }
@@ -1837,23 +1911,13 @@ pub fn write_offline_import_bundle(
         return Err(err);
     }
 
-    match fs::File::open(parent) {
-        Ok(dir) => {
-            if let Err(err) = dir.sync_all() {
-                tracing::warn!(
-                    path = %parent.display(),
-                    error = %err,
-                    "Failed to sync parent directory after writing offline import bundle"
-                );
-            }
-        }
-        Err(err) => {
-            tracing::warn!(
-                path = %parent.display(),
-                error = %err,
-                "Failed to open parent directory for sync after writing offline import bundle"
-            );
-        }
+    #[cfg(unix)]
+    if let Err(err) = parent_dir.sync_all() {
+        tracing::warn!(
+            path = %parent.display(),
+            error = %err,
+            "Failed to sync parent directory after writing offline import bundle"
+        );
     }
     Ok(())
 }
