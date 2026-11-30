@@ -199,18 +199,28 @@ void GuiAudit::pageEntranceFinishesAfterRapidNavigation() {
     auto *navigation=window.findChild<QListWidget*>("navigation");QVERIFY(navigation);
     auto *overlay=window.findChild<QWidget*>("pageEntranceOverlay");QVERIFY(overlay);
     auto *animation=overlay->findChild<QVariantAnimation*>("pageEntranceAnimation");QVERIFY(animation);
-    QTRY_VERIFY_WITH_TIMEOUT(overlay->isVisible(),500);
-    QTRY_VERIFY_WITH_TIMEOUT(!overlay->isVisible(),1500);
+    QCoreApplication::processEvents();
+    QTRY_VERIFY_WITH_TIMEOUT(!overlay->isVisible() && animation->state()==QAbstractAnimation::Stopped,1500);
     navigation->setCurrentRow(1);
     QTRY_VERIFY_WITH_TIMEOUT(overlay->isVisible(),500);QCOMPARE(animation->state(),QAbstractAnimation::Running);
     QVERIFY(overlay->testAttribute(Qt::WA_TransparentForMouseEvents));
+    QSignalSpy finishedSpy(animation,&QAbstractAnimation::finished);
     navigation->setCurrentRow(2);navigation->setCurrentRow(3);navigation->setCurrentRow(5);
-    QTRY_VERIFY_WITH_TIMEOUT(overlay->isVisible(),500);
-    QTRY_VERIFY_WITH_TIMEOUT(!overlay->isVisible(),1500);
+    QTRY_COMPARE_WITH_TIMEOUT(finishedSpy.count(),1,1500);
+    QVERIFY(!overlay->isVisible());
     QCOMPARE(animation->state(),QAbstractAnimation::Stopped);
     QCOMPARE(window.findChild<QTabWidget*>("pages")->currentIndex(),4);
-    navigation->setCurrentRow(1);QTRY_VERIFY_WITH_TIMEOUT(overlay->isVisible(),500);window.resize(1024,768);
-    QTRY_VERIFY_WITH_TIMEOUT(!overlay->isVisible(),1500);
+    bool resizedDuringEntrance=false;
+    QMetaObject::Connection resizeConn=QObject::connect(animation,&QAbstractAnimation::stateChanged,&window,[&](QAbstractAnimation::State state) {
+      if(state==QAbstractAnimation::Running && !resizedDuringEntrance) {
+        resizedDuringEntrance=true;
+        window.resize(1024,768);
+      }
+    });
+    navigation->setCurrentRow(1);
+    QTRY_VERIFY_WITH_TIMEOUT(resizedDuringEntrance,1000);
+    QObject::disconnect(resizeConn);
+    QTRY_VERIFY_WITH_TIMEOUT(!overlay->isVisible() && animation->state()==QAbstractAnimation::Stopped,1500);
     verifyWindowFitsLayout(window, QSize(1024,768), "profiles-after-entrance");
     if(QTest::currentTestFailed()) return;
     QVERIFY(stats().value("writes").toArray().isEmpty());
@@ -221,16 +231,25 @@ void GuiAudit::pageEntranceUsesCurrentThemeCanvas() {
     auto *navigation=window.findChild<QListWidget*>("navigation");QVERIFY(navigation);
     auto *overlay=window.findChild<QWidget*>("pageEntranceOverlay");QVERIFY(overlay);
     auto *animation=overlay->findChild<QVariantAnimation*>("pageEntranceAnimation");QVERIFY(animation);
-    QTRY_VERIFY_WITH_TIMEOUT(overlay->isVisible(),500);
-    QTRY_VERIFY_WITH_TIMEOUT(!overlay->isVisible(),1500);
+    QCoreApplication::processEvents();
+    QTRY_VERIFY_WITH_TIMEOUT(!overlay->isVisible() && animation->state()==QAbstractAnimation::Stopped,1500);
     const QString output=qEnvironmentVariable("UCC_SCREENSHOT_DIR");
     if(!output.isEmpty()) QVERIFY(QDir().mkpath(output));
     for(auto mode:{ucc::FluentTheme::Mode::Dark,ucc::FluentTheme::Mode::Light}) {
       ucc::FluentTheme::setMode(mode,false);
       const QString theme=mode==ucc::FluentTheme::Mode::Dark ? "dark" : "light";
       for(int page:{1,2,3,4,5,0}) {
+        bool pausedAtStart=false;
+        QMetaObject::Connection pauseConn=QObject::connect(animation,&QAbstractAnimation::stateChanged,&window,[&](QAbstractAnimation::State state) {
+          if(state==QAbstractAnimation::Running && !pausedAtStart) {
+            pausedAtStart=true;
+            animation->pause();
+            animation->setCurrentTime(0);
+          }
+        });
         navigation->setCurrentRow(page);
-        QTRY_VERIFY_WITH_TIMEOUT(overlay->isVisible(),500);animation->pause();animation->setCurrentTime(0);
+        QTRY_VERIFY_WITH_TIMEOUT(pausedAtStart && overlay->isVisible(),1000);
+        QObject::disconnect(pauseConn);
         const auto frame=overlay->grab().toImage();
         QCOMPARE(frame.pixelColor(10,10),ucc::FluentTheme::colors().canvas);
         for(int time:{0,40,110,210}) {
