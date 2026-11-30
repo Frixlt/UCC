@@ -996,7 +996,16 @@ pub fn write_atomic(target_path: impl AsRef<Path>, content: &[u8]) -> Result<(),
                 let bak_path = append_suffix(target_path, ".bak");
                 let backup_path = append_suffix(target_path, ".backup");
                 if target_is_valid {
-                    rotate_backup(&target_bytes, &bak_path)?;
+                    rotate_backup(&target_bytes, &bak_path).map_err(|e| {
+                        if e.kind() == std::io::ErrorKind::PermissionDenied {
+                            ConfigError::PermissionDenied(format!(
+                                "Permission denied rotating backup {}: {e}",
+                                bak_path.display()
+                            ))
+                        } else {
+                            ConfigError::Io(e)
+                        }
+                    })?;
                     if let Err(err) = rotate_backup(&target_bytes, &backup_path) {
                         tracing::warn!(
                             path = %backup_path.display(),

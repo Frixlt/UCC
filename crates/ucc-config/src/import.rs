@@ -6,7 +6,9 @@
 //! `FanControlBaseClass`, `FanControlLogic`, and `FanUtils` (GPL-3.0-or-later).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, OpenOptions};
+#[cfg(not(unix))]
+use std::fs;
+use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
@@ -506,7 +508,13 @@ fn normalize_js_literal(raw: &str, allowed_keys: &[&str], convert_single_quotes:
 
 /// Reads named TCC fan presets from an ASAR package without executing any JavaScript.
 pub fn read_tcc_fan_presets(archive: &Path) -> Result<BTreeMap<String, TccFanPreset>, ConfigError> {
-    let mut file = open_regular_nonblocking(archive)?;
+    let mut file = open_regular_nonblocking(archive).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::PermissionDenied {
+            ConfigError::PermissionDenied(err.to_string())
+        } else {
+            ConfigError::Io(err)
+        }
+    })?;
     let mut prefix = [0_u8; 16];
     file.read_exact(&mut prefix)
         .map_err(|_| ConfigError::Validation("Truncated TCC archive".to_string()))?;
@@ -1811,6 +1819,38 @@ pub fn write_offline_import_bundle(
     // Open and pin parent directory with O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC BEFORE
     // probing output_dir or creating any staging directory so symlink parent traversal
     // is rejected up front.
+    let map_io_perm = |err: std::io::Error, ctx: &str| -> ConfigError {
+        #[cfg(unix)]
+        let is_perm = err.kind() == std::io::ErrorKind::PermissionDenied
+            || matches!(
+                err.raw_os_error(),
+                Some(x)
+                    if x == nix::errno::Errno::EACCES as i32
+                        || x == nix::errno::Errno::EPERM as i32
+                        || x == nix::errno::Errno::ELOOP as i32
+                        || x == nix::errno::Errno::EROFS as i32
+            );
+        #[cfg(not(unix))]
+        let is_perm = err.kind() == std::io::ErrorKind::PermissionDenied;
+        if is_perm {
+            ConfigError::PermissionDenied(format!("{ctx}: {err}"))
+        } else {
+            ConfigError::Io(err)
+        }
+    };
+    #[cfg(unix)]
+    let map_errno_perm = |err: nix::errno::Errno, ctx: &str| -> ConfigError {
+        match err {
+            nix::errno::Errno::EACCES
+            | nix::errno::Errno::EPERM
+            | nix::errno::Errno::ELOOP
+            | nix::errno::Errno::EROFS => {
+                ConfigError::PermissionDenied(format!("{ctx}: {}", std::io::Error::from(err)))
+            }
+            other => ConfigError::Io(std::io::Error::from_raw_os_error(other as i32)),
+        }
+    };
+
     #[cfg(unix)]
     let parent_dir = {
         use std::os::unix::fs::OpenOptionsExt;
@@ -1835,7 +1875,10 @@ pub fn write_offline_import_bundle(
                         parent.display()
                     ))
                 } else {
-                    ConfigError::Io(err)
+                    map_io_perm(
+                        err,
+                        &format!("Permission denied opening parent {}", parent.display()),
+                    )
                 }
             })?
     };
@@ -1903,7 +1946,15 @@ pub fn write_offline_import_bundle(
         match created {
             Ok(()) => break (name, candidate),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(ConfigError::Io(err)),
+            Err(err) => {
+                return Err(map_io_perm(
+                    err,
+                    &format!(
+                        "Permission denied creating staging directory in {}",
+                        parent.display()
+                    ),
+                ))
+            }
         }
     };
 
@@ -1920,7 +1971,7 @@ pub fn write_offline_import_bundle(
                     | nix::fcntl::OFlag::O_CLOEXEC,
                 nix::sys::stat::Mode::empty(),
             )
-            .map_err(|e| ConfigError::Io(std::io::Error::from_raw_os_error(e as i32)))?;
+            .map_err(|e| map_errno_perm(e, "Permission denied opening staging directory"))?;
             RawFdGuard(fd)
         };
         #[cfg(not(unix))]
@@ -1946,7 +1997,9 @@ pub fn write_offline_import_bundle(
                         | nix::fcntl::OFlag::O_CLOEXEC,
                     nix::sys::stat::Mode::from_bits_truncate(0o600),
                 )
-                .map_err(|e| ConfigError::Io(std::io::Error::from_raw_os_error(e as i32)))?;
+                .map_err(|e| {
+                    map_errno_perm(e, &format!("Permission denied creating staged file {name}"))
+                })?;
                 let fd_guard = RawFdGuard(fd);
                 let mut file = open_proc_fd(fd_guard.0, true)?;
                 file.write_all(serialized.as_bytes())?;
@@ -1960,17 +2013,46 @@ pub fn write_offline_import_bundle(
                 let mut file = OpenOptions::new()
                     .write(true)
                     .create_new(true)
-                    .open(&path)?;
+                    .open(&path)
+                    .map_err(|e| {
+                        map_io_perm(
+                            e,
+                            &format!("Permission denied creating staged file {}", path.display()),
+                        )
+                    })?;
                 file.write_all(serialized.as_bytes())?;
                 file.sync_all()?;
             }
         }
 
-        let _ = crate::ConfigManager::load_from_path(&staging_dir.join("settings"))?;
+        #[cfg(unix)]
+        {
+            let settings_fd = nix::fcntl::openat(
+                Some(staging_dir_fd.0),
+                "settings",
+                nix::fcntl::OFlag::O_RDONLY
+                    | nix::fcntl::OFlag::O_NONBLOCK
+                    | nix::fcntl::OFlag::O_NOFOLLOW
+                    | nix::fcntl::OFlag::O_NOCTTY
+                    | nix::fcntl::OFlag::O_CLOEXEC,
+                nix::sys::stat::Mode::empty(),
+            )
+            .map_err(|e| map_errno_perm(e, "Permission denied validating staged settings"))?;
+            let settings_guard = RawFdGuard(settings_fd);
+            let mut settings_file = open_proc_fd(settings_guard.0, false)?;
+            let mut settings_text = String::new();
+            settings_file.read_to_string(&mut settings_text)?;
+            let parsed: crate::UccSettings = serde_json::from_str(&settings_text)?;
+            crate::ConfigManager::validate_settings(&parsed)?;
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = crate::ConfigManager::load_from_path(&staging_dir.join("settings"))?;
+        }
 
         #[cfg(unix)]
         nix::unistd::fsync(staging_dir_fd.0)
-            .map_err(|e| ConfigError::Io(std::io::Error::from(e)))?;
+            .map_err(|e| map_errno_perm(e, "Permission denied syncing staging directory"))?;
 
         #[cfg(not(unix))]
         if fs::symlink_metadata(output_dir).is_ok() {
@@ -2021,11 +2103,14 @@ pub fn write_offline_import_bundle(
                         )));
                     }
                     nix::fcntl::renameat(Some(fd), staging_name, Some(fd), target_name).map_err(
-                        |e| ConfigError::Io(std::io::Error::from_raw_os_error(e as i32)),
+                        |e| map_errno_perm(e, "Permission denied finalizing import bundle"),
                     )?;
                 }
                 Err(e) => {
-                    return Err(ConfigError::Io(std::io::Error::from_raw_os_error(e as i32)));
+                    return Err(map_errno_perm(
+                        e,
+                        "Permission denied finalizing import bundle",
+                    ));
                 }
             }
         }
@@ -2058,16 +2143,50 @@ pub fn write_offline_import_bundle(
                 )));
             }
             nix::fcntl::renameat(Some(fd), staging_name, Some(fd), target_name)
-                .map_err(|e| ConfigError::Io(std::io::Error::from_raw_os_error(e as i32)))?;
+                .map_err(|e| map_errno_perm(e, "Permission denied finalizing import bundle"))?;
         }
         #[cfg(not(unix))]
         {
-            fs::rename(&staging_dir, output_dir)?;
+            fs::rename(&staging_dir, output_dir)
+                .map_err(|e| map_io_perm(e, "Permission denied finalizing import bundle"))?;
         }
         Ok(())
     })();
 
     if let Err(err) = stage_result {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            if let Ok(sfd) = nix::fcntl::openat(
+                Some(parent_dir.as_raw_fd()),
+                staging_name_str.as_str(),
+                nix::fcntl::OFlag::O_RDONLY
+                    | nix::fcntl::OFlag::O_DIRECTORY
+                    | nix::fcntl::OFlag::O_NOFOLLOW
+                    | nix::fcntl::OFlag::O_CLOEXEC,
+                nix::sys::stat::Mode::empty(),
+            ) {
+                let sfd_guard = RawFdGuard(sfd);
+                for name in [
+                    "settings",
+                    "report.json",
+                    "pending.json",
+                    "desktop-preferences.json",
+                ] {
+                    let _ = nix::unistd::unlinkat(
+                        Some(sfd_guard.0),
+                        name,
+                        nix::unistd::UnlinkatFlags::NoRemoveDir,
+                    );
+                }
+            }
+            let _ = nix::unistd::unlinkat(
+                Some(parent_dir.as_raw_fd()),
+                staging_name_str.as_str(),
+                nix::unistd::UnlinkatFlags::RemoveDir,
+            );
+        }
+        #[cfg(not(unix))]
         let _ = fs::remove_dir_all(&staging_dir);
         return Err(err);
     }
