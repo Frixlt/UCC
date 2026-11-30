@@ -390,10 +390,16 @@ fn fan_profile_value_requires_manage_hardware(val: &Value) -> bool {
             {
                 return true;
             }
-            // When explicit WC fan curve is absent/empty, WC auto fan falls back to
-            // max(tableCPU, tableGPU); zero-speed points on either curve can stall the WC fan.
-            if fan_table_is_absent_or_empty(map.get("tableWaterCoolerFan"))
-                && fan_table_is_absent_or_empty(map.get("waterCoolerFan"))
+            // Match backend key precedence: `tableWaterCoolerFan` takes priority over
+            // alias `waterCoolerFan` when present (so `"tableWaterCoolerFan": []` with a
+            // non-empty `"waterCoolerFan"` still leaves the persisted WC fan curve empty
+            // and falls back to max(tableCPU, tableGPU)).
+            let wc_fan_absent_or_empty = if map.contains_key("tableWaterCoolerFan") {
+                fan_table_is_absent_or_empty(map.get("tableWaterCoolerFan"))
+            } else {
+                fan_table_is_absent_or_empty(map.get("waterCoolerFan"))
+            };
+            if wc_fan_absent_or_empty
                 && (map.get("tableCPU").is_some_and(wc_fan_table_has_zero_speed)
                     || map.get("cpu").is_some_and(wc_fan_table_has_zero_speed)
                     || map.get("tableGPU").is_some_and(wc_fan_table_has_zero_speed)

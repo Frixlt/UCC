@@ -1168,6 +1168,8 @@ mod win32 {
         } else {
             None
         };
+        let deadline =
+            overlapped.then(|| Instant::now() + Duration::from_millis(u64::from(timeout_ms)));
         loop {
             if let Some(pos) = pending.iter().position(|&b| b == b'\n') {
                 if pos > max_bytes {
@@ -1237,7 +1239,23 @@ mod win32 {
             } else {
                 let err = unsafe { GetLastError() };
                 if overlapped && err == ERROR_IO_PENDING {
-                    match wait_overlapped_io(handle, ov_raw, ev_raw, shutdown_event, timeout_ms) {
+                    let rem_ms = match deadline {
+                        Some(dl) => {
+                            let rem = dl.saturating_duration_since(Instant::now()).as_millis();
+                            if rem == 0 {
+                                unsafe {
+                                    CancelIoEx(handle, ov_raw);
+                                    let mut transferred: u32 = 0;
+                                    let _ =
+                                        GetOverlappedResult(handle, ov_raw, &mut transferred, 1);
+                                }
+                                return Err(NamedPipeError::Disconnected);
+                            }
+                            u32::try_from(rem).unwrap_or(u32::MAX - 1)
+                        }
+                        None => timeout_ms,
+                    };
+                    match wait_overlapped_io(handle, ov_raw, ev_raw, shutdown_event, rem_ms) {
                         OverlappedWait::Completed(n) => bytes_read = n,
                         OverlappedWait::Shutdown => return Ok(None),
                         OverlappedWait::TimedOut => return Err(NamedPipeError::Disconnected),
@@ -1297,7 +1315,14 @@ mod win32 {
         } else {
             None
         };
+        let deadline =
+            overlapped.then(|| Instant::now() + Duration::from_millis(u64::from(timeout_ms)));
         while offset < bytes.len() {
+            if let Some(dl) = deadline {
+                if Instant::now() >= dl {
+                    return Err(NamedPipeError::Disconnected);
+                }
+            }
             let remaining = &bytes[offset..];
             let to_write = u32::try_from(remaining.len()).unwrap_or(u32::MAX);
             let mut written: u32 = 0;
@@ -1339,7 +1364,23 @@ mod win32 {
             } else {
                 let err = unsafe { GetLastError() };
                 if overlapped && err == ERROR_IO_PENDING {
-                    match wait_overlapped_io(handle, ov_raw, ev_raw, shutdown_event, timeout_ms) {
+                    let rem_ms = match deadline {
+                        Some(dl) => {
+                            let rem = dl.saturating_duration_since(Instant::now()).as_millis();
+                            if rem == 0 {
+                                unsafe {
+                                    CancelIoEx(handle, ov_raw);
+                                    let mut transferred: u32 = 0;
+                                    let _ =
+                                        GetOverlappedResult(handle, ov_raw, &mut transferred, 1);
+                                }
+                                return Err(NamedPipeError::Disconnected);
+                            }
+                            u32::try_from(rem).unwrap_or(u32::MAX - 1)
+                        }
+                        None => timeout_ms,
+                    };
+                    match wait_overlapped_io(handle, ov_raw, ev_raw, shutdown_event, rem_ms) {
                         OverlappedWait::Completed(n) => written = n,
                         OverlappedWait::Shutdown
                         | OverlappedWait::TimedOut

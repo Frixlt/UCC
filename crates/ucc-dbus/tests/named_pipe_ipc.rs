@@ -495,6 +495,21 @@ fn profile_nvidia_ctgp_offset_and_manual_pump_voltage_require_manage_hardware() 
             "SetFanProfile",
             json!({ "name": "P", "json": r#"{"tableWaterCoolerFan":[{"temp":40,"speed":0}]}"# }),
         ),
+        (
+            211,
+            "SetFanProfileCPU",
+            json!({ "pointsJson": r#"[{"temp":40,"speed":0},{"temp":80,"speed":100}]"# }),
+        ),
+        (
+            212,
+            "SetFanProfileDGPU",
+            json!({ "pointsJson": r#"[{"temp":40,"speed":0},{"temp":80,"speed":100}]"# }),
+        ),
+        (
+            213,
+            "SaveCustomFanProfile",
+            json!({ "id": "p", "name": "P", "json": r#"{"tableWaterCoolerFan":[],"waterCoolerFan":[{"temp":40,"speed":50}],"tableCPU":[{"temp":40,"speed":0}]}"# }),
+        ),
     ] {
         let req = IpcRequest {
             id,
@@ -507,6 +522,31 @@ fn profile_nvidia_ctgp_offset_and_manual_pump_voltage_require_manage_hardware() 
             "{method} id={id} must require ManageHardware"
         );
     }
+
+    // HasTemporaryFanCurves must be Read-tier and dispatch cleanly via Named Pipe IPC
+    let has_temp_req = IpcRequest {
+        id: 214,
+        method: "HasTemporaryFanCurves".to_string(),
+        params: json!({}),
+    };
+    assert_eq!(
+        required_access_level(&has_temp_req),
+        Some(IpcAccessLevel::Read)
+    );
+    let has_temp_resp = dispatch_json_rpc_authorized(&backend, &has_temp_req, false);
+    assert!(has_temp_resp.ok);
+    assert_eq!(has_temp_resp.result, Some(json!(false)));
+
+    // Non-zero SetFanProfileCPU remains Control-tier
+    let safe_cpu_req = IpcRequest {
+        id: 215,
+        method: "SetFanProfileCPU".to_string(),
+        params: json!({ "pointsJson": r#"[{"temp":40,"speed":30},{"temp":80,"speed":100}]"# }),
+    };
+    assert_eq!(
+        required_access_level(&safe_cpu_req),
+        Some(IpcAccessLevel::Control)
+    );
 }
 
 #[test]
