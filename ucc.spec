@@ -84,10 +84,11 @@ mkdir -p %{buildroot}%{_sysconfdir}/ucc
 chmod 755 %{buildroot}%{_sysconfdir}/ucc
 
 %post
-systemctl reload dbus.service > /dev/null 2>&1 || true
+if [ -d /run/systemd/system ]; then
+  systemctl reload dbus.service > /dev/null 2>&1 || true
+fi
 %systemd_post uccd.service uccd-sleep.service
 %systemd_user_post ucc-desktop-tray.service ucc-session-agent.service
-systemctl daemon-reload > /dev/null 2>&1 || true
 
 %preun
 %systemd_preun uccd.service uccd-sleep.service

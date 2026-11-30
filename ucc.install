@@ -125,11 +125,11 @@ ucc_migrate_sleep_hook() {
   state=$(ucc_sleep_hook_state "${1:-}")
   case "$state" in
     enabled)
-      systemctl disable uccd-pre-sleep.service uccd-sleep.service 2>/dev/null || true
+      systemctl disable --no-reload uccd-pre-sleep.service uccd-sleep.service 2>/dev/null || true
       systemctl enable uccd-sleep.service 2>/dev/null || true
       ;;
     enabled-runtime)
-      systemctl disable --runtime uccd-pre-sleep.service uccd-sleep.service 2>/dev/null || true
+      systemctl disable --runtime --no-reload uccd-pre-sleep.service uccd-sleep.service 2>/dev/null || true
       systemctl enable --runtime uccd-sleep.service 2>/dev/null || true
       ;;
   esac
@@ -150,12 +150,10 @@ post_upgrade() {
 pre_remove() {
   if [ -d /run/systemd/system ]; then
     echo ":: Stopping uccd daemon..."
-    systemctl stop uccd-sleep.service 2>/dev/null || true
-    systemctl stop uccd.service 2>/dev/null || true
+    systemctl stop uccd-sleep.service uccd.service 2>/dev/null || true
 
     echo ":: Disabling uccd services..."
-    systemctl disable uccd.service 2>/dev/null || true
-    systemctl disable uccd-pre-sleep.service uccd-sleep.service 2>/dev/null || true
+    systemctl disable --no-reload uccd.service uccd-pre-sleep.service uccd-sleep.service 2>/dev/null || true
   fi
 }
 
