@@ -1041,8 +1041,7 @@ impl NvmlWrapper {
         Ok(())
     }
 
-    fn reset_nvml_session(&self) {
-        let _guard = self.session_lock.write().unwrap_or_else(|e| e.into_inner());
+    fn reset_nvml_session_locked(&self, _guard: &std::sync::RwLockWriteGuard<'_, ()>) {
         self.static_metadata
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1053,6 +1052,11 @@ impl NvmlWrapper {
                 let _ = (self.fn_shutdown)();
             }
         }
+    }
+
+    fn reset_nvml_session(&self) {
+        let guard = self.session_lock.write().unwrap_or_else(|e| e.into_inner());
+        self.reset_nvml_session_locked(&guard);
     }
 
     fn handle_fatal_nvml_error(
@@ -1132,8 +1136,7 @@ impl NvmlWrapper {
                         self.device_count.store(count, Ordering::SeqCst);
                     } else if count_ret != NVML_SUCCESS {
                         if is_fatal_nvml_error(count_ret) {
-                            drop(write_guard);
-                            self.reset_nvml_session();
+                            self.reset_nvml_session_locked(&write_guard);
                         }
                         return Err(NvmlError::NvmlCall(count_ret));
                     } else {

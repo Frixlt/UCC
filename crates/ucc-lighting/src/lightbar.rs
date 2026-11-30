@@ -486,7 +486,11 @@ impl LightbarController {
         }
 
         if had_lid_logo && self.config.lid_logo.is_none() && self.has_lid_logo {
-            let _ = self.transport.write_lid_logo(false, RgbColor::BLACK, 0);
+            if let Err(e) = self.transport.write_lid_logo(false, RgbColor::BLACK, 0) {
+                self.last_ok = false;
+                self.last_error = e.to_string();
+                return Err(e);
+            }
         }
 
         if self.config.managed {
@@ -564,14 +568,22 @@ impl LightbarController {
         self.last_written_color = None;
         self.last_written_brightness = None;
         self.consecutive_anim_errors = 0;
+        let mut logo_err = None;
         if self.config.lid_logo.is_some() && self.has_lid_logo {
-            let _ = self.transport.write_lid_logo(false, RgbColor::BLACK, 0);
+            if let Err(e) = self.transport.write_lid_logo(false, RgbColor::BLACK, 0) {
+                self.last_ok = false;
+                self.last_error = e.to_string();
+                logo_err = Some(e);
+            }
         }
         if self.config.managed {
             self.config.managed = false;
             if self.caps.is_some() {
-                return self.write_color_result(RgbColor::BLACK);
+                self.write_color_result(RgbColor::BLACK)?;
             }
+        }
+        if let Some(err) = logo_err {
+            return Err(err);
         }
         Ok(())
     }

@@ -1177,8 +1177,7 @@ impl PlatformBackend for WindowsWmiEcBackend {
                 }
 
                 if let Err(err) = self.apply_ramfan_curve_locked(&guard, &curve) {
-                    self.explicit_fan_boost.store(false, Ordering::Release);
-                    self.rollback_custom_mode_0x1a_locked(&guard, &snap, true);
+                    self.rollback_custom_mode_0x1a_locked(&guard, &snap, false);
                     return Err(err);
                 }
 
@@ -1213,8 +1212,17 @@ impl PlatformBackend for WindowsWmiEcBackend {
                     snap.prev_fan_mode = Some(prev_fan_mode);
                 }
 
-                let ec_duty = ((u16::from(percent) * 200) / 100) as u8;
-                self.transport.write_ec_byte(reg, ec_duty)?;
+                let cpu_duty = ((u16::from(cpu_target) * 200) / 100) as u8;
+                let gpu_duty = ((u16::from(gpu_target) * 200) / 100) as u8;
+                let prev_cpu_duty = self.transport.read_ec_byte(ec_reg::CPU_FAN_DUTY)?;
+                self.transport
+                    .write_ec_byte(ec_reg::CPU_FAN_DUTY, cpu_duty)?;
+                if let Err(err) = self.transport.write_ec_byte(ec_reg::GPU_FAN_DUTY, gpu_duty) {
+                    let _ = self
+                        .transport
+                        .write_ec_byte(ec_reg::CPU_FAN_DUTY, prev_cpu_duty);
+                    return Err(err);
+                }
                 Ok(())
             })();
 
@@ -1360,51 +1368,78 @@ impl PlatformBackend for WindowsWmiEcBackend {
                 "Performance profile code out of range",
             ));
         }
+        let mut targets_guard = self
+            .manual_fan_targets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let guard = self.lock_ec();
         if self.is_chassis_0x1a_locked(&guard)? {
             match value {
-                1 => {
-                    self.rmw_ec_bits_locked(
-                        &guard,
-                        uwcc_ec_reg::AP_OEM_6,
-                        0,
-                        uwcc_ec_reg::AP_OEM_6_UNIVERSAL_FAN_BIT,
-                    )?;
-                    self.disable_custom_mode_0x1a_locked(&guard)?;
-                    self.rmw_ec_bits_locked(
-                        &guard,
-                        ec_reg::FAN_MANUAL_MODE,
-                        ec_reg::FAN_MANUAL_MODE_BIT | uwcc_ec_reg::FAN_MODE_HIGH_BIT,
-                        uwcc_ec_reg::FAN_MODE_TURBO_BIT | ec_reg::FAN_BOOST_BIT,
-                    )?;
-                    *self
-                        .manual_fan_targets
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()) = [None, None];
-                    self.explicit_fan_boost.store(false, Ordering::Release);
-                    return Ok(());
-                }
-                2 => {
-                    self.rmw_ec_bits_locked(
-                        &guard,
-                        uwcc_ec_reg::AP_OEM_6,
-                        0,
-                        uwcc_ec_reg::AP_OEM_6_UNIVERSAL_FAN_BIT,
-                    )?;
-                    self.rmw_ec_bits_locked(
-                        &guard,
-                        ec_reg::FAN_MANUAL_MODE,
-                        0,
-                        ec_reg::FAN_MANUAL_MODE_BIT
-                            | ec_reg::FAN_BOOST_BIT
-                            | uwcc_ec_reg::FAN_MODE_TURBO_BIT
-                            | uwcc_ec_reg::FAN_MODE_HIGH_BIT,
-                    )?;
-                    self.disable_custom_mode_0x1a_locked(&guard)?;
-                    *self
-                        .manual_fan_targets
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner()) = [None, None];
+                1 | 2 => {
+                    let mut mutated: Vec<(u16, u8)> = Vec::with_capacity(4);
+                    let mut rmw_tracked =
+                        |addr: u16, set_bits: u8, clear_bits: u8| -> Result<(), PlatformError> {
+                            let prev = self.transport.read_ec_byte(addr)?;
+                            let next = (prev & !clear_bits) | set_bits;
+                            if next != prev {
+                                self.transport.write_ec_byte(addr, next)?;
+                                mutated.push((addr, prev));
+                            }
+                            Ok(())
+                        };
+
+                    let res = (|| -> Result<(), PlatformError> {
+                        rmw_tracked(
+                            uwcc_ec_reg::AP_OEM_6,
+                            0,
+                            uwcc_ec_reg::AP_OEM_6_UNIVERSAL_FAN_BIT,
+                        )?;
+                        if value == 1 {
+                            rmw_tracked(
+                                uwcc_ec_reg::CUSTOM_MODE_ENABLE,
+                                0,
+                                ec_reg::CUSTOM_MODE_CUME_BIT,
+                            )?;
+                            rmw_tracked(
+                                uwcc_ec_reg::CUSTOM_MODE_CTRL,
+                                0,
+                                uwcc_ec_reg::CUSTOM_MODE_CTRL_BIT,
+                            )?;
+                            rmw_tracked(
+                                ec_reg::FAN_MANUAL_MODE,
+                                ec_reg::FAN_MANUAL_MODE_BIT | uwcc_ec_reg::FAN_MODE_HIGH_BIT,
+                                uwcc_ec_reg::FAN_MODE_TURBO_BIT | ec_reg::FAN_BOOST_BIT,
+                            )?;
+                        } else {
+                            rmw_tracked(
+                                ec_reg::FAN_MANUAL_MODE,
+                                0,
+                                ec_reg::FAN_MANUAL_MODE_BIT
+                                    | ec_reg::FAN_BOOST_BIT
+                                    | uwcc_ec_reg::FAN_MODE_TURBO_BIT
+                                    | uwcc_ec_reg::FAN_MODE_HIGH_BIT,
+                            )?;
+                            rmw_tracked(
+                                uwcc_ec_reg::CUSTOM_MODE_ENABLE,
+                                0,
+                                ec_reg::CUSTOM_MODE_CUME_BIT,
+                            )?;
+                            rmw_tracked(
+                                uwcc_ec_reg::CUSTOM_MODE_CTRL,
+                                0,
+                                uwcc_ec_reg::CUSTOM_MODE_CTRL_BIT,
+                            )?;
+                        }
+                        Ok(())
+                    })();
+
+                    if let Err(err) = res {
+                        for (addr, prev) in mutated.into_iter().rev() {
+                            let _ = self.transport.write_ec_byte(addr, prev);
+                        }
+                        return Err(err);
+                    }
+                    *targets_guard = [None, None];
                     self.explicit_fan_boost.store(false, Ordering::Release);
                     return Ok(());
                 }

@@ -278,12 +278,16 @@ int uwcc_acpi_ec_rmw(u16 addr, u8 write_mask, u8 force_clear_mask, u8 val)
 	return ret;
 }
 
-int uwcc_acpi_restore_fan_auto(void)
+static int uwcc_acpi_restore_fan_auto_common(bool only_if_idle)
 {
 	int ret1, ret2;
 	unsigned int i;
 
 	mutex_lock(&uwcc_ec_lock);
+	if (only_if_idle && atomic_read(&uwcc_fan_writers) != 0) {
+		mutex_unlock(&uwcc_ec_lock);
+		return 0;
+	}
 	if (!uwcc_acpi_handle || !uwcc_has_ecrr || !uwcc_has_ecrw) {
 		mutex_unlock(&uwcc_ec_lock);
 		return -ENODEV;
@@ -301,6 +305,16 @@ int uwcc_acpi_restore_fan_auto(void)
 
 	mutex_unlock(&uwcc_ec_lock);
 	return ret1 ? ret1 : ret2;
+}
+
+int uwcc_acpi_restore_fan_auto(void)
+{
+	return uwcc_acpi_restore_fan_auto_common(false);
+}
+
+static int uwcc_acpi_restore_fan_auto_if_idle(void)
+{
+	return uwcc_acpi_restore_fan_auto_common(true);
 }
 
 int uwcc_acpi_smrw(u16 offset, u16 len, u8 *out_buf)
@@ -652,7 +666,7 @@ static int uwcc_dev_release(struct inode *inode, struct file *filp)
 	if (ctx) {
 		if (atomic_read(&ctx->fan_touched) &&
 		    atomic_dec_and_test(&uwcc_fan_writers)) {
-			int ret = uwcc_acpi_restore_fan_auto();
+			int ret = uwcc_acpi_restore_fan_auto_if_idle();
 
 			if (ret && ret != -ENODEV)
 				pr_warn("uwcc_rs: failed to restore auto fan control on fd release (%d)\n",
@@ -709,14 +723,11 @@ static long uwcc_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 			return -EPERM;
 		if (copy_from_user(&reg, argp, sizeof(reg)))
 			return -EFAULT;
-		ret = uwcc_rs_ioctl_ec_write(&reg, writable, sys_admin);
-		if (ret == 0 && ctx &&
-		    (uwcc_ec_reg_affects_fan_cache(reg.addr) ||
-		     reg.addr == 0x07C6U || reg.addr == 0x0751U)) {
+		if (ctx && uwcc_ec_reg_affects_fan_cache(reg.addr)) {
 			if (atomic_cmpxchg(&ctx->fan_touched, 0, 1) == 0)
 				atomic_inc(&uwcc_fan_writers);
 		}
-		return ret;
+		return uwcc_rs_ioctl_ec_write(&reg, writable, sys_admin);
 	}
 
 	case UWCC_IOC_SMRW: {

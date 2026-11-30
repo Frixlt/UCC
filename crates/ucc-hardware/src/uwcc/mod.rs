@@ -2144,9 +2144,28 @@ impl PlatformBackend for UwccBackend {
             .manual_fan_targets
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        self.ramfan.apply_curve(curve)?;
-        *targets_guard = [None, None];
-        Ok(())
+        let had_manual_targets = targets_guard.iter().any(Option::is_some);
+        let explicit_boost = self.explicit_fan_boost.load(Ordering::Acquire);
+        self.ramfan
+            .with_state_and_ec_lock(|ramfan_state, ec_guard| {
+                if let Err(err) =
+                    self.ramfan
+                        .apply_curve_with_ec_lock(ramfan_state, ec_guard, curve)
+                {
+                    self.explicit_fan_boost.store(false, Ordering::Release);
+                    return Err(err);
+                }
+                if had_manual_targets && !explicit_boost {
+                    self.rmw_ec_bits_locked(
+                        ec_guard,
+                        uwcc_ec_reg::FAN_MANUAL_MODE,
+                        0,
+                        uwcc_ec_reg::FAN_MODE_BOOST_BIT,
+                    )?;
+                }
+                *targets_guard = [None, None];
+                Ok(())
+            })
     }
 
     fn poll_wmi_event(&self) -> Result<Option<UwccWmiEvent>, PlatformError> {

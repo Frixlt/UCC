@@ -618,7 +618,7 @@ impl HidDeviceTransport for HidrawDeviceTransport {
                 )));
             }
             let received = (ret as usize).min(len);
-            buf[received..].fill(0);
+            buf.truncate(received);
             Ok(buf)
         })
     }
