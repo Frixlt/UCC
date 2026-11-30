@@ -512,11 +512,17 @@ async fn t_sec_ipc03_per_sender_read_load_bounded_without_starving_other_clients
         .await
         .unwrap();
 
+    let early_rejected = Arc::new(AtomicUsize::new(0));
     let mut handles = Vec::new();
     for _ in 0..16 {
         let p = abusive_proxy.clone();
+        let rej = Arc::clone(&early_rejected);
         handles.push(tokio::spawn(async move {
-            p.get_display_brightness().await.unwrap_or(-1) == 77
+            let ok = p.get_display_brightness().await.unwrap_or(-1) == 77;
+            if !ok {
+                rej.fetch_add(1, Ordering::SeqCst);
+            }
+            ok
         }));
     }
 
@@ -542,9 +548,12 @@ async fn t_sec_ipc03_per_sender_read_load_bounded_without_starving_other_clients
         "per-sender Polkit read admission allowed {peak} concurrent calls (expected 1..=8)"
     );
 
-    // Wait past PER_SENDER_READ_WAIT_TIMEOUT (100ms) while the first 8 abusive calls stay
-    // gated so the 8 excess queued calls time out and are rejected before releasing the gate.
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    // Wait deterministically (bounded < 1.5s, safely under MockScopedPolkitAuthority's 2s gate)
+    // until all 8 excess queued abusive calls have timed out and been rejected before releasing.
+    let rej_deadline = std::time::Instant::now() + Duration::from_millis(1500);
+    while early_rejected.load(Ordering::SeqCst) < 8 && std::time::Instant::now() < rej_deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 
     released.store(true, Ordering::SeqCst);
     gate.notify_waiters();
