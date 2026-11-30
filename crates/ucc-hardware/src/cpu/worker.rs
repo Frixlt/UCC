@@ -9,13 +9,21 @@ use ucc_core::UccProfile;
 
 pub const MAX_REAPPLY_ATTEMPTS: u32 = 3;
 
+const CORE_FREQ_CACHE_REFRESH_TICKS: u32 = 20;
+
+#[derive(Debug, Default, Clone)]
+struct CoreFreqCacheState {
+    ticks: u32,
+    entries: HashMap<(u32, bool), CoreFreqSnapshot>,
+}
+
 #[derive(Debug, Default)]
-struct CoreFreqCache(Mutex<HashMap<(u32, bool), CoreFreqSnapshot>>);
+struct CoreFreqCache(Mutex<CoreFreqCacheState>);
 
 impl Clone for CoreFreqCache {
     fn clone(&self) -> Self {
-        let map = self.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        Self(Mutex::new(map))
+        let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        Self(Mutex::new(guard.clone()))
     }
 }
 
@@ -67,11 +75,13 @@ impl CpuWorker {
     }
 
     fn clear_core_freq_cache(&self) {
-        self.core_freq_cache
+        let mut guard = self
+            .core_freq_cache
             .0
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+            .unwrap_or_else(|e| e.into_inner());
+        guard.ticks = 0;
+        guard.entries.clear();
     }
 
     /// Apply CPU settings from profile.
@@ -263,6 +273,18 @@ impl CpuWorker {
 
     /// Check if current hardware state matches active profile.
     pub fn validate_cpu_freq(&self, profile: &UccProfile) -> bool {
+        {
+            let mut guard = self
+                .core_freq_cache
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.ticks = guard.ticks.wrapping_add(1);
+            if guard.ticks >= CORE_FREQ_CACHE_REFRESH_TICKS {
+                guard.ticks = 0;
+                guard.entries.clear();
+            }
+        }
         let ok = self.validate_cpu_freq_inner(profile);
         if !ok {
             self.clear_core_freq_cache();
@@ -392,6 +414,7 @@ impl CpuWorker {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 let snapshot = cache
+                    .entries
                     .entry((core.core_index, no_turbo))
                     .or_insert_with(|| CoreFreqSnapshot::read(core, no_turbo));
 

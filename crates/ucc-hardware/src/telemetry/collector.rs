@@ -209,7 +209,7 @@ pub struct TelemetryCollector {
     config: TelemetryConfig,
     cpu_reader: CpuTelemetryReader,
     intel_igpu_rapl: Option<RaplEnergyCounter>,
-    intel_igpu_rapl_cache: HashMap<PathBuf, (Option<String>, Option<PathBuf>)>,
+    intel_igpu_rapl_cache: HashMap<PathBuf, (Option<String>, Option<PathBuf>, u32)>,
     intel_card_cache: Option<(IntelIGpuResolvedPaths, u32)>,
     amd_igpu_cache: Option<(AmdIGpuResolvedPaths, u32)>,
     configured_amd_dgpu: Option<(CachedAmdDgpu, u32)>,
@@ -532,23 +532,28 @@ impl TelemetryCollector {
                     .read(&card_path.join("device/local_cpulist"))
                     .ok()
                     .map(|s| s.trim().to_string());
-                let cache_matches = self
-                    .intel_igpu_rapl_cache
-                    .get(card_path)
-                    .is_some_and(|(cached_cpulist, _)| *cached_cpulist == cpulist_key);
+                let cache_matches = self.intel_igpu_rapl_cache.get(card_path).is_some_and(
+                    |(cached_cpulist, _, refreshed_at)| {
+                        *cached_cpulist == cpulist_key
+                            && self.cycle_counter.wrapping_sub(*refreshed_at)
+                                < DISCOVERY_REFRESH_CYCLES
+                    },
+                );
                 if !cache_matches {
                     let domain = find_intel_gpu_rapl_path_for_card(
                         self.sysfs.as_ref(),
                         &self.config.sys_root,
                         card_path,
                     );
-                    self.intel_igpu_rapl_cache
-                        .insert(card_path.to_path_buf(), (cpulist_key, domain));
+                    self.intel_igpu_rapl_cache.insert(
+                        card_path.to_path_buf(),
+                        (cpulist_key, domain, self.cycle_counter),
+                    );
                 }
                 let resolved: Option<&PathBuf> = self
                     .intel_igpu_rapl_cache
                     .get(card_path)
-                    .and_then(|(_, cached_domain)| cached_domain.as_ref());
+                    .and_then(|(_, cached_domain, _)| cached_domain.as_ref());
                 let mut clear_rapl = false;
                 match resolved {
                     Some(domain) => {
@@ -997,14 +1002,14 @@ impl TelemetryCollector {
             );
         }
 
-        // Respect runtime PM autosuspend cadence when power/control == "auto" so hwmon reads
-        // do not continuously reset amdgpu's autosuspend timer and block D3cold entry.
-        let auto_pm = self
-            .sysfs
-            .read(&amd.power_control_path)
-            .is_ok_and(|c| c.trim() == "auto");
-        let amd_due =
-            rt_status.trim() == "unsupported" || !auto_pm || self.cycle_counter.is_multiple_of(20);
+        // Respect runtime PM autosuspend cadence unless power/control is explicitly "on" or
+        // runtime PM is "unsupported" so hwmon reads fail closed and do not block D3cold entry.
+        let amd_due = rt_status.trim() == "unsupported"
+            || self.cycle_counter.is_multiple_of(20)
+            || self
+                .sysfs
+                .read(&amd.power_control_path)
+                .is_ok_and(|c| c.trim() == "on");
         if !amd_due {
             if let Some(ref cached) = self.amd_cache {
                 if now.saturating_duration_since(cached.collected_at)

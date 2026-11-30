@@ -176,8 +176,17 @@ fn t_hw_07_amd_dgpu_auto_discovery_and_d3cold_guard() {
         "must not read amdgpu hwmon while dGPU is suspended"
     );
 
+    // Missing power/control must fail closed on non-cadence cycles to avoid blocking D3cold.
     sysfs.set_file(dgpu.join("power/runtime_status"), "active\n");
-    let snap_active = collector.poll(t0 + Duration::from_secs(1), 2000);
+    let snap_fail_closed = collector.poll(t0 + Duration::from_secs(1), 2000);
+    assert!(
+        snap_fail_closed.dgpu.is_none(),
+        "missing power/control must fail closed on non-cadence cycles"
+    );
+
+    // Explicit power/control == "on" allows immediate active polling.
+    sysfs.set_file(dgpu.join("power/control"), "on\n");
+    let snap_active = collector.poll(t0 + Duration::from_secs(2), 3000);
     let dgpu_active = snap_active.dgpu.expect("active AMD dGPU snapshot");
     assert_eq!(dgpu_active.vendor, GpuVendor::Amd);
     assert!(!dgpu_active.is_sleeping);

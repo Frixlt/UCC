@@ -1048,18 +1048,22 @@ impl BluezGattSession {
         if self.disconnected.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
+        // Arm a disconnect cleanup guard before awaiting StopNotify so that if the
+        // caller cancels disconnect() mid-teardown, Device1.Disconnect is still issued.
+        let mut cleanup_guard = ConnectCleanupGuard::new(self.dev_proxy.clone());
         if let Some(ref rx_proxy) = self.rx_proxy {
             let _ =
                 tokio::time::timeout(STOP_NOTIFY_TIMEOUT, rx_proxy.call_method("StopNotify", &()))
                     .await;
         }
-        tokio::time::timeout(
+        let res = tokio::time::timeout(
             BLUEZ_GATT_TIMEOUT,
             self.dev_proxy.call_method("Disconnect", &()),
         )
-        .await
-        .map_err(|_| CoolerError::NotConnected)?
-        .map_err(|_| CoolerError::NotConnected)?;
+        .await;
+        cleanup_guard.disarm();
+        res.map_err(|_| CoolerError::NotConnected)?
+            .map_err(|_| CoolerError::NotConnected)?;
         Ok(())
     }
 }
