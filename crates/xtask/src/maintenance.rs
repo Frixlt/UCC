@@ -191,6 +191,12 @@ fn read_json_value(path: &Path) -> Result<Value, String> {
     serde_json::from_str(&content).map_err(|e| format!("Invalid JSON in {}: {e}", path.display()))
 }
 
+fn read_regular_json<T: serde::de::DeserializeOwned>(path: &Path, ctx: &str) -> Result<T, String> {
+    let (file, _) = open_regular_file_nofollow(path, ctx, "read")?;
+    serde_json::from_reader(io::BufReader::new(file))
+        .map_err(|e| format!("Invalid JSON in {}: {e}", path.display()))
+}
+
 fn unique_temp_path(path: &Path) -> PathBuf {
     static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
     let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -1309,10 +1315,8 @@ impl<'a> DeploymentManager<'a> {
         root: &Path,
         runner: &'a dyn CommandRunner,
     ) -> Result<Self, String> {
-        let state_text = fs::read_to_string(backup.join("state.json"))
-            .map_err(|e| format!("Failed reading backup state.json: {e}"))?;
-        let state: DeploymentState = serde_json::from_str(&state_text)
-            .map_err(|e| format!("Invalid backup state.json: {e}"))?;
+        let state: DeploymentState =
+            read_regular_json(&backup.join("state.json"), "reading backup state.json")?;
         if state.phase == "rolled-back" {
             return Err("This deployment was already rolled back".to_string());
         }
@@ -1374,7 +1378,10 @@ impl<'a> DeploymentManager<'a> {
     }
 
     fn verify_bundle_preflight(&self) -> Result<(Value, PathBuf, String), String> {
-        let manifest = read_json_value(&self.bundle.join("deployment.json"))?;
+        let manifest: Value = read_regular_json(
+            &self.bundle.join("deployment.json"),
+            "reading deployment.json",
+        )?;
         let name = manifest
             .get("package")
             .and_then(Value::as_str)
@@ -1485,11 +1492,14 @@ impl<'a> DeploymentManager<'a> {
         create_private_dir(&backup, "Failed creating backup")?;
 
         let private_package = backup.join(pkg_filename);
+        let private_caps = backup.join("capabilities.json");
         let stage_result: Result<(), String> = (|| {
             let copied_sha = copy_private_regular_file_with_sha256(&package, &private_package)?;
             if copied_sha != expected_pkg_sha {
                 return Err("Package checksum mismatch".to_string());
             }
+            copy_private_regular_file(&self.bundle.join("capabilities.json"), &private_caps)
+                .map_err(|e| format!("Failed staging capabilities.json: {e}"))?;
 
             for dir_abs in ["/etc/tcc", "/etc/ucc"] {
                 let source = self.path(dir_abs)?;
@@ -1583,7 +1593,7 @@ impl<'a> DeploymentManager<'a> {
             return Err(err);
         }
 
-        let install_res = self.perform_install_steps(&private_package);
+        let install_res = self.perform_install_steps(&private_package, &private_caps);
         if let Err(err) = install_res {
             if let Err(rb_err) = self.rollback() {
                 return Err(format!("{err}; ROLLBACK ERROR: {rb_err}"));
@@ -1594,7 +1604,7 @@ impl<'a> DeploymentManager<'a> {
         Ok(backup)
     }
 
-    fn perform_install_steps(&mut self, package: &Path) -> Result<(), String> {
+    fn perform_install_steps(&mut self, package: &Path, capabilities: &Path) -> Result<(), String> {
         let pkg_str = package.display().to_string();
         if let Some(state) = self.state.as_mut() {
             state.package_install_started = true;
@@ -1607,7 +1617,7 @@ impl<'a> DeploymentManager<'a> {
         }
         self.save()?;
 
-        let caps_str = self.bundle.join("capabilities.json").display().to_string();
+        let caps_str = capabilities.display().to_string();
         run_checked(
             self.runner,
             "/usr/lib/ucc/ucc-import-check",
@@ -1932,9 +1942,10 @@ impl<'a> DesktopTransition<'a> {
     }
 
     fn load(&self) -> Result<DesktopTransitionState, String> {
-        let text = fs::read_to_string(self.directory.join("state.json"))
-            .map_err(|e| format!("Failed reading transition state.json: {e}"))?;
-        serde_json::from_str(&text).map_err(|e| format!("Invalid transition state.json: {e}"))
+        read_regular_json(
+            &self.directory.join("state.json"),
+            "reading transition state.json",
+        )
     }
 
     pub fn quiesce(&self, source: &Path) -> Result<DesktopTransitionState, String> {
