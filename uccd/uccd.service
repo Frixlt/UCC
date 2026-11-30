@@ -38,7 +38,7 @@ ReadWritePaths=-/proc/sys/kernel/nmi_watchdog -/proc/sys/vm/dirty_writeback_cent
 ReadWritePaths=-/sys/module/snd_hda_intel/parameters/power_save -/sys/module/pcie_aspm/parameters/policy -/sys/firmware/acpi/platform_profile
 # Hardware controls use writable device sysfs (CPU, LEDs and charging).
 ProtectKernelTunables=no
-ReadOnlyPaths=/proc/sys /proc/sysrq-trigger /sys/firmware
+ReadOnlyPaths=-/proc/sys -/proc/sysrq-trigger -/sys/firmware
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
 ProtectControlGroups=yes

@@ -119,6 +119,8 @@ in
         RuntimeDirectory = "ucc";
         RuntimeDirectoryMode = "0700";
         RuntimeDirectoryPreserve = "yes";
+        ConfigurationDirectory = "ucc";
+        ConfigurationDirectoryMode = "0755";
         User = "root";
         StandardOutput = "journal";
         StandardError = "journal";
@@ -141,9 +143,9 @@ in
         # Hardware controls use writable device sysfs (CPU, LEDs and charging).
         ProtectKernelTunables = false;
         ReadOnlyPaths = [
-          "/proc/sys"
-          "/proc/sysrq-trigger"
-          "/sys/firmware"
+          "-/proc/sys"
+          "-/proc/sysrq-trigger"
+          "-/sys/firmware"
         ];
         ProtectKernelModules = true;
         ProtectKernelLogs = true;
@@ -197,6 +199,7 @@ in
         NoNewPrivileges = true;
         ProtectKernelModules = true;
         ProtectKernelLogs = true;
+        ProtectControlGroups = true;
         ProtectClock = true;
         ProtectHostname = true;
         RestrictNamespaces = true;
@@ -204,6 +207,12 @@ in
         RestrictRealtime = true;
         SystemCallArchitectures = "native";
         LockPersonality = true;
+        MemoryDenyWriteExecute = true;
+        ReadOnlyPaths = [
+          "-/proc/sys"
+          "-/proc/sysrq-trigger"
+          "-/sys/firmware"
+        ];
         ReadWritePaths = [
           "/run/ucc"
           "/sys/devices"

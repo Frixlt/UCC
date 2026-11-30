@@ -36,7 +36,7 @@ RestrictRealtime=yes
 SystemCallArchitectures=native
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
-ReadOnlyPaths=/proc/sys /proc/sysrq-trigger /sys/firmware
+ReadOnlyPaths=-/proc/sys -/proc/sysrq-trigger -/sys/firmware
 ReadWritePaths=/run/ucc /sys/devices
 
 [Install]
