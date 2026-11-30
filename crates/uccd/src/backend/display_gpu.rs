@@ -2390,6 +2390,7 @@ impl LiveUccdBackend {
             }
         }
         self.ctgp_commit_seq.fetch_add(1, Ordering::SeqCst);
+        self.lock_mutex(&self.in_flight_ctgp_baselines).clear();
         drop(_reconcile_guard);
         self.emit_profile_changed(&updated);
         true

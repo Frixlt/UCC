@@ -689,8 +689,9 @@ fn t_sec_01_uccd_main_refuses_silent_session_bus_and_tmp_pid() {
         .output()
         .expect("spawn uccd");
     assert!(
-        !out.status.success(),
-        "uccd --start must fail closed when system D-Bus is unreachable rather than falling back to session bus"
+        !out.status.success() && out.status.code() != Some(124),
+        "uccd --start must fail closed promptly (not hang until timeout exit 124) when system D-Bus is unreachable; status={:?}",
+        out.status
     );
 }
 

@@ -56,12 +56,12 @@ pub(super) struct TxUndo {
     pub(super) charging_rb: Option<super::display_gpu::ChargingRollback>,
     pub(super) prev_ctgp: Option<i32>,
     pub(super) wrote_ctgp: bool,
-    pub(super) post_ctgp_commit_seq: u64,
+    pub(super) pre_ctgp_commit_seq: u64,
     pub(super) prev_dynamic_boost_w: Option<u8>,
     pub(super) wrote_dynamic_boost: bool,
     pub(super) prev_kb: Option<super::lighting_power::KeyboardRollbackSnapshot>,
     pub(super) wrote_kb: bool,
-    pub(super) post_kb_settings_seq: u64,
+    pub(super) pre_kb_direct_commit_seq: u64,
 }
 
 pub(super) fn is_builtin_profile_id(id: &str) -> bool {
@@ -594,9 +594,9 @@ impl LiveUccdBackend {
             if self.shutdown_wait_expired.load(Ordering::SeqCst) {
                 return false;
             }
-            let target_kb = if self.kb_settings_commit_seq.load(Ordering::SeqCst)
-                != undo.post_kb_settings_seq
-            {
+            let direct_kb_committed =
+                self.kb_direct_commit_seq.load(Ordering::SeqCst) != undo.pre_kb_direct_commit_seq;
+            let target_kb = if direct_kb_committed {
                 self.lock_mutex(&self.latest_committed_profile)
                     .as_ref()
                     .and_then(|r| r.hw_kb.clone())
@@ -608,9 +608,7 @@ impl LiveUccdBackend {
                     warn!("Failed restoring keyboard state during rollback");
                     ok = false;
                 }
-            } else if self.kb_settings_commit_seq.load(Ordering::SeqCst)
-                == undo.post_kb_settings_seq
-            {
+            } else if !direct_kb_committed {
                 ok = false;
             }
         }
@@ -643,7 +641,7 @@ impl LiveUccdBackend {
                 return false;
             }
             let target_ctgp =
-                if self.ctgp_commit_seq.load(Ordering::SeqCst) != undo.post_ctgp_commit_seq {
+                if self.ctgp_commit_seq.load(Ordering::SeqCst) != undo.pre_ctgp_commit_seq {
                     self.lock_mutex(&self.latest_committed_profile)
                         .as_ref()
                         .and_then(|r| r.hw_ctgp)
@@ -1498,14 +1496,14 @@ impl LiveUccdBackend {
 
         // Phase 2: ODM + TDP with readback verification.
         let hw_odm_prev_present = undo.hw_odm_prev.is_some();
-        let odm_write_verified = |code: i32| -> bool {
+        let odm_write_verified = |code: i32, verify_readback: bool| -> bool {
             self.odm_write_seq.fetch_add(1, Ordering::SeqCst);
             let res = self.platform.set_perf_profile(code);
             self.odm_write_seq.fetch_add(1, Ordering::SeqCst);
             if res.is_err() {
                 return false;
             }
-            if hw_odm_prev_present {
+            if verify_readback {
                 return matches!(self.platform.read_perf_profile(), Ok(actual) if actual == code);
             }
             true
@@ -1564,7 +1562,7 @@ impl LiveUccdBackend {
                         self.record_in_flight_tdp_baseline(tx_id, i, w);
                     }
                 }
-                let odm_ok = odm_write_verified(code);
+                let odm_ok = odm_write_verified(code, hw_odm_prev_present);
                 undo.wrote_odm = odm_ok;
                 if undo.wrote_odm {
                     undo.tdps_written = undo.prev_tdps.len();
@@ -1653,7 +1651,7 @@ impl LiveUccdBackend {
                         self.record_in_flight_tdp_baseline(tx_id, i, w);
                     }
                 }
-                let odm_ok = odm_write_verified(code);
+                let odm_ok = odm_write_verified(code, hw_odm_prev_present);
                 undo.wrote_odm = true;
                 undo.tdps_written = undo.prev_tdps.len();
                 if self.shutting_down.load(Ordering::SeqCst) {
@@ -1885,6 +1883,7 @@ impl LiveUccdBackend {
             .nvidia_ctgp_offset
             .or_else(|| prev_active_had_ctgp.then_some(0));
 
+        undo.pre_ctgp_commit_seq = self.ctgp_commit_seq.load(Ordering::SeqCst);
         undo.prev_ctgp = target_ctgp_offset.and_then(|_| self.read_ctgp_baseline());
 
         if self.shutting_down.load(Ordering::SeqCst) {
@@ -1926,10 +1925,8 @@ impl LiveUccdBackend {
                 self.record_in_flight_ctgp_baseline(tx_id, base);
                 if self.set_nvidia_power_offset_internal(offset) {
                     undo.wrote_ctgp = true;
-                    undo.post_ctgp_commit_seq = self.ctgp_commit_seq.load(Ordering::SeqCst);
                 } else {
                     undo.wrote_ctgp = undo.prev_ctgp.is_some();
-                    undo.post_ctgp_commit_seq = self.ctgp_commit_seq.load(Ordering::SeqCst);
                     if self.shutting_down.load(Ordering::SeqCst) {
                         return self.abort_apply_on_shutdown(undo);
                     }
@@ -2020,20 +2017,19 @@ impl LiveUccdBackend {
 
         // Phase 2g: Keyboard backlight
         if Self::profile_has_keyboard(&committed_profile) {
+            undo.pre_kb_direct_commit_seq = self.kb_direct_commit_seq.load(Ordering::SeqCst);
             match self.apply_profile_keyboard(&committed_profile, Some(tx_id)) {
                 Ok((applied, snap)) => {
                     if let Some(s) = snap {
                         undo.prev_kb = Some(s);
                     }
                     undo.wrote_kb = applied;
-                    undo.post_kb_settings_seq = self.kb_settings_commit_seq.load(Ordering::SeqCst);
                 }
                 Err(snap) => {
                     if let Some(s) = snap {
                         undo.prev_kb = Some(s);
                     }
                     undo.wrote_kb = true;
-                    undo.post_kb_settings_seq = self.kb_settings_commit_seq.load(Ordering::SeqCst);
                     if self.shutting_down.load(Ordering::SeqCst) {
                         return self.abort_apply_on_shutdown(undo);
                     }
@@ -2077,7 +2073,7 @@ impl LiveUccdBackend {
                         true
                     } else {
                         rewrote_odm_in_phase3 = true;
-                        odm_write_verified(code)
+                        odm_write_verified(code, hw_odm_prev_present)
                     };
                     if !odm_ok {
                         warn!(
@@ -2096,7 +2092,7 @@ impl LiveUccdBackend {
                         true
                     } else {
                         rewrote_odm_in_phase3 = true;
-                        odm_write_verified(base_odm)
+                        odm_write_verified(base_odm, true)
                     };
                     if !odm_ok {
                         warn!(
@@ -2177,9 +2173,7 @@ impl LiveUccdBackend {
                         && !ucc_config::is_read_only_preview()
                         && self.has_ctgp_controller()
                     {
-                        let res = self.set_nvidia_power_offset_internal(offset);
-                        undo.post_ctgp_commit_seq = self.ctgp_commit_seq.load(Ordering::SeqCst);
-                        res
+                        self.set_nvidia_power_offset_internal(offset)
                     } else {
                         true
                     }
@@ -2214,8 +2208,6 @@ impl LiveUccdBackend {
                             if applied {
                                 undo.wrote_kb = true;
                             }
-                            undo.post_kb_settings_seq =
-                                self.kb_settings_commit_seq.load(Ordering::SeqCst);
                             true
                         }
                         Err(snap) => {
@@ -2223,8 +2215,6 @@ impl LiveUccdBackend {
                                 undo.prev_kb = snap;
                             }
                             undo.wrote_kb = true;
-                            undo.post_kb_settings_seq =
-                                self.kb_settings_commit_seq.load(Ordering::SeqCst);
                             false
                         }
                     }

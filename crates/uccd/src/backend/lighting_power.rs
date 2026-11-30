@@ -826,6 +826,7 @@ impl LiveUccdBackend {
             Superseded,
         }
 
+        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
         let passive_mode = self.is_vendor_unsupported();
         let (prev_kb, post_kb, blanked_under_lid, write_res, my_seq, my_settings_seq) =
             if passive_mode {
@@ -961,7 +962,10 @@ impl LiveUccdBackend {
                 }
             },
         ) {
-            Some(KbSettingsOutcome::Committed) => {}
+            Some(KbSettingsOutcome::Committed) => {
+                self.kb_direct_commit_seq.fetch_add(1, Ordering::SeqCst);
+                self.lock_mutex(&self.in_flight_kb_baselines).clear();
+            }
             Some(KbSettingsOutcome::Superseded) => return true,
             None => {
                 tracing::warn!(
@@ -973,6 +977,7 @@ impl LiveUccdBackend {
                 return false;
             }
         }
+        drop(_reconcile_guard);
 
         if !passive_mode && !blanked_under_lid && !is_superseded() {
             self.lock_mutex(&self.lightbar_ctrl).keyboard_changed();
