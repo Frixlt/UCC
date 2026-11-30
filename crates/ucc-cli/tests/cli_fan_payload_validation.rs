@@ -40,7 +40,11 @@ fn v2_p2_17_fan_set_uses_is_empty_fan_profile_payload() {
         "V2-P2-17: FanAction::Set must not compare raw Some(\"{{}}\") directly"
     );
     assert!(
-        set_body.matches("is_empty_fan_profile_payload(").count() >= 3,
-        "V2-P2-17: FanAction::Set must use is_empty_fan_profile_payload for builtin fallback, final check, and apply payload"
+        set_body.contains("parse_fan_profile_value("),
+        "V2-P2-17: FanAction::Set must validate empty/whitespace JSON objects via parse_fan_profile_value"
+    );
+    assert!(
+        set_body.contains("dst.is_empty()"),
+        "V2-P2-17: FanAction::Set must reject empty curve table maps before applying"
     );
 }

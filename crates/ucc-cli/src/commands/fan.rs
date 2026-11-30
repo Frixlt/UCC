@@ -31,19 +31,42 @@ pub fn is_empty_fan_profile_payload(raw: Option<&str>) -> bool {
         .is_some_and(|v| v.as_object().is_some_and(|m| m.is_empty()))
 }
 
-fn find_custom_fan_profile(val: &Value, id: &str) -> Option<(Option<String>, Option<String>)> {
-    let arr = val.as_array()?;
-    for item in arr {
-        if item.get("id").and_then(Value::as_str) == Some(id) {
-            let name = item.get("name").and_then(Value::as_str).map(str::to_string);
-            let json = item
-                .get("json")
-                .and_then(json_field_to_string)
-                .map(Cow::into_owned);
-            return Some((name, json));
-        }
+fn parse_fan_profile_value(raw: &str) -> Result<Option<Value>, serde_json::Error> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "{}" {
+        return Ok(None);
     }
-    None
+    match serde_json::from_str::<Value>(trimmed)? {
+        Value::Object(m) if m.is_empty() => Ok(None),
+        val => Ok(Some(val)),
+    }
+}
+
+type CustomFanProfileMatch = (Option<String>, Result<Option<Value>, serde_json::Error>);
+
+fn find_custom_fan_profile(val: Value, id: &str) -> Option<CustomFanProfileMatch> {
+    let Value::Array(arr) = val else {
+        return None;
+    };
+    let mut obj = arr.into_iter().find_map(|item| match item {
+        Value::Object(map) if map.get("id").and_then(Value::as_str) == Some(id) => Some(map),
+        _ => None,
+    })?;
+    let name = match obj.remove("name") {
+        Some(Value::String(s)) => Some(s),
+        _ => None,
+    };
+    let json = match obj.remove("json") {
+        Some(Value::Object(m)) => Ok(if m.is_empty() {
+            None
+        } else {
+            Some(Value::Object(m))
+        }),
+        Some(Value::Array(a)) => Ok(Some(Value::Array(a))),
+        Some(Value::String(s)) => parse_fan_profile_value(&s),
+        _ => Ok(None),
+    };
+    Some((name, json))
 }
 
 fn emit_fan_lookup_error(
@@ -164,15 +187,15 @@ pub async fn run_fan(client: &CliClient, action: &FanAction, json_mode: bool) ->
             Ok(())
         }
         FanAction::Get { id } => {
-            let (mut prof_json, builtin_err) =
+            let (mut prof_val, builtin_err) =
                 match client.read_rpc(client.proxy().get_fan_profile(id)).await {
-                    Ok(raw) => (Some(raw), None),
-                    Err(err) => (None, Some(err)),
+                    Ok(raw) => (parse_fan_profile_value(&raw), None),
+                    Err(err) => (Ok(None), Some(err)),
                 };
             let mut custom_err: Option<zbus::Error> = None;
             let mut display_name = Cow::Borrowed(id.as_str());
 
-            if is_empty_fan_profile_payload(prof_json.as_deref()) {
+            if matches!(prof_val, Ok(None)) {
                 match client
                     .read_rpc(client.proxy().get_custom_fan_profiles_json())
                     .await
@@ -180,11 +203,11 @@ pub async fn run_fan(client: &CliClient, action: &FanAction, json_mode: bool) ->
                     Ok(cust_raw) => {
                         let val =
                             parse_daemon_json_mode(&cust_raw, "custom fan profiles", json_mode)?;
-                        if let Some((name, json)) = find_custom_fan_profile(&val, id) {
+                        if let Some((name, json)) = find_custom_fan_profile(val, id) {
                             if let Some(n) = name {
                                 display_name = Cow::Owned(n);
                             }
-                            prof_json = json;
+                            prof_val = json;
                         }
                     }
                     Err(err) => {
@@ -193,19 +216,17 @@ pub async fn run_fan(client: &CliClient, action: &FanAction, json_mode: bool) ->
                 }
             }
 
-            if is_empty_fan_profile_payload(prof_json.as_deref()) {
-                return Err(emit_fan_lookup_error(
-                    id,
-                    builtin_err.as_ref(),
-                    custom_err.as_ref(),
-                    &format!("Fan profile '{id}' not found"),
-                    json_mode,
-                ));
-            }
-
-            let json_str = prof_json.unwrap_or_default();
-            let val: Value = match serde_json::from_str(&json_str) {
-                Ok(v) => v,
+            let val = match prof_val {
+                Ok(Some(v)) => v,
+                Ok(None) => {
+                    return Err(emit_fan_lookup_error(
+                        id,
+                        builtin_err.as_ref(),
+                        custom_err.as_ref(),
+                        &format!("Fan profile '{id}' not found"),
+                        json_mode,
+                    ));
+                }
                 Err(err) => {
                     return Err(err_json(
                         &format!("Invalid fan profile JSON: {err}"),
@@ -214,13 +235,6 @@ pub async fn run_fan(client: &CliClient, action: &FanAction, json_mode: bool) ->
                     ));
                 }
             };
-            if val.as_object().is_some_and(|m| m.is_empty()) {
-                return Err(err_json(
-                    &format!("Fan profile '{id}' not found"),
-                    json_mode,
-                    1,
-                ));
-            }
 
             if json_mode {
                 return print_json(&val);
@@ -244,13 +258,13 @@ pub async fn run_fan(client: &CliClient, action: &FanAction, json_mode: bool) ->
         FanAction::Set { id } => {
             client.ensure_writable(json_mode)?;
             // Find fan profile JSON and apply
-            let (mut found_json, builtin_err) =
+            let (mut found_val, builtin_err) =
                 match client.read_rpc(client.proxy().get_fan_profile(id)).await {
-                    Ok(raw) => (Some(raw), None),
-                    Err(err) => (None, Some(err)),
+                    Ok(raw) => (parse_fan_profile_value(&raw), None),
+                    Err(err) => (Ok(None), Some(err)),
                 };
             let mut custom_err: Option<zbus::Error> = None;
-            if is_empty_fan_profile_payload(found_json.as_deref()) {
+            if matches!(found_val, Ok(None)) {
                 match client
                     .read_rpc(client.proxy().get_custom_fan_profiles_json())
                     .await
@@ -258,8 +272,8 @@ pub async fn run_fan(client: &CliClient, action: &FanAction, json_mode: bool) ->
                     Ok(cust_raw) => {
                         let val =
                             parse_daemon_json_mode(&cust_raw, "custom fan profiles", json_mode)?;
-                        if let Some((_, json)) = find_custom_fan_profile(&val, id) {
-                            found_json = json;
+                        if let Some((_, json)) = find_custom_fan_profile(val, id) {
+                            found_val = json;
                         }
                     }
                     Err(err) => {
@@ -268,25 +282,23 @@ pub async fn run_fan(client: &CliClient, action: &FanAction, json_mode: bool) ->
                 }
             }
 
-            if is_empty_fan_profile_payload(found_json.as_deref()) {
-                return Err(emit_fan_lookup_error(
-                    id,
-                    builtin_err.as_ref(),
-                    custom_err.as_ref(),
-                    "Fan profile not found",
-                    json_mode,
-                ));
-            }
-            let profile_content = found_json.unwrap_or_default();
-
             // Remap keys: tableCPU->cpu, tableGPU->gpu, etc. per C++ baseline cmdFanSet
-            let mut src_map = match serde_json::from_str::<Value>(&profile_content) {
-                Ok(Value::Object(map)) => map,
-                Ok(_) => {
+            let mut src_map = match found_val {
+                Ok(Some(Value::Object(map))) => map,
+                Ok(Some(_)) => {
                     return Err(err_json(
                         "Invalid fan profile JSON: expected object",
                         json_mode,
                         1,
+                    ));
+                }
+                Ok(None) => {
+                    return Err(emit_fan_lookup_error(
+                        id,
+                        builtin_err.as_ref(),
+                        custom_err.as_ref(),
+                        "Fan profile not found",
+                        json_mode,
                     ));
                 }
                 Err(err) => {
@@ -310,12 +322,7 @@ pub async fn run_fan(client: &CliClient, action: &FanAction, json_mode: bool) ->
                 }
             }
 
-            let curves_json = if dst.is_empty() {
-                String::new()
-            } else {
-                serde_json::to_string(&dst).unwrap_or_default()
-            };
-            if dst.is_empty() || is_empty_fan_profile_payload(Some(&curves_json)) {
+            if dst.is_empty() {
                 return Err(err_json(
                     "Fan profile contains no fan curve tables",
                     json_mode,
