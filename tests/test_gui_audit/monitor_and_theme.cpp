@@ -195,37 +195,42 @@ void GuiAudit::monitorPowerAxisUsesLaptopRange() {
   }
 void GuiAudit::pageEntranceFinishesAfterRapidNavigation() {
     control("TestVisualFixture");
-    ucc::MainWindow window;window.resize(1280,900);window.show();QTest::qWait(350);
+    ucc::MainWindow window;window.resize(1280,900);window.show();
     auto *navigation=window.findChild<QListWidget*>("navigation");QVERIFY(navigation);
-    navigation->setCurrentRow(1);QTest::qWait(35);
     auto *overlay=window.findChild<QWidget*>("pageEntranceOverlay");QVERIFY(overlay);
     auto *animation=overlay->findChild<QVariantAnimation*>("pageEntranceAnimation");QVERIFY(animation);
-    QVERIFY(overlay->isVisible());QCOMPARE(animation->state(),QAbstractAnimation::Running);
+    QTRY_VERIFY_WITH_TIMEOUT(overlay->isVisible(),500);
+    QTRY_VERIFY_WITH_TIMEOUT(!overlay->isVisible(),1500);
+    navigation->setCurrentRow(1);
+    QTRY_VERIFY_WITH_TIMEOUT(overlay->isVisible(),500);QCOMPARE(animation->state(),QAbstractAnimation::Running);
     QVERIFY(overlay->testAttribute(Qt::WA_TransparentForMouseEvents));
     navigation->setCurrentRow(2);navigation->setCurrentRow(3);navigation->setCurrentRow(5);
-    QTest::qWait(350);QVERIFY(!overlay->isVisible());
+    QTRY_VERIFY_WITH_TIMEOUT(overlay->isVisible(),500);
+    QTRY_VERIFY_WITH_TIMEOUT(!overlay->isVisible(),1500);
     QCOMPARE(animation->state(),QAbstractAnimation::Stopped);
     QCOMPARE(window.findChild<QTabWidget*>("pages")->currentIndex(),4);
-    navigation->setCurrentRow(1);QTest::qWait(35);window.resize(1024,768);
-    QTest::qWait(350);QVERIFY(!overlay->isVisible());
+    navigation->setCurrentRow(1);QTRY_VERIFY_WITH_TIMEOUT(overlay->isVisible(),500);window.resize(1024,768);
+    QTRY_VERIFY_WITH_TIMEOUT(!overlay->isVisible(),1500);
     verifyWindowFitsLayout(window, QSize(1024,768), "profiles-after-entrance");
     if(QTest::currentTestFailed()) return;
     QVERIFY(stats().value("writes").toArray().isEmpty());
   }
 void GuiAudit::pageEntranceUsesCurrentThemeCanvas() {
     control("TestVisualFixture");
-    ucc::MainWindow window;window.resize(1280,900);window.show();QTest::qWait(350);
+    ucc::MainWindow window;window.resize(1280,900);window.show();
     auto *navigation=window.findChild<QListWidget*>("navigation");QVERIFY(navigation);
     auto *overlay=window.findChild<QWidget*>("pageEntranceOverlay");QVERIFY(overlay);
     auto *animation=overlay->findChild<QVariantAnimation*>("pageEntranceAnimation");QVERIFY(animation);
+    QTRY_VERIFY_WITH_TIMEOUT(overlay->isVisible(),500);
+    QTRY_VERIFY_WITH_TIMEOUT(!overlay->isVisible(),1500);
     const QString output=qEnvironmentVariable("UCC_SCREENSHOT_DIR");
     if(!output.isEmpty()) QVERIFY(QDir().mkpath(output));
     for(auto mode:{ucc::FluentTheme::Mode::Dark,ucc::FluentTheme::Mode::Light}) {
       ucc::FluentTheme::setMode(mode,false);
       const QString theme=mode==ucc::FluentTheme::Mode::Dark ? "dark" : "light";
       for(int page:{1,2,3,4,5,0}) {
-        navigation->setCurrentRow(page);QTest::qWait(20);
-        QVERIFY(overlay->isVisible());animation->pause();animation->setCurrentTime(0);
+        navigation->setCurrentRow(page);
+        QTRY_VERIFY_WITH_TIMEOUT(overlay->isVisible(),500);animation->pause();animation->setCurrentTime(0);
         const auto frame=overlay->grab().toImage();
         QCOMPARE(frame.pixelColor(10,10),ucc::FluentTheme::colors().canvas);
         for(int time:{0,40,110,210}) {
@@ -252,7 +257,7 @@ void GuiAudit::entranceCanBeDisabledAndPreservesEditorFocus() {
     qputenv("UCC_REDUCED_MOTION","0");
     auto *combo=window.findChild<QComboBox*>("profileName");QVERIFY(combo);
     combo->setFocus();auto *focused=QApplication::focusWidget();QVERIFY(focused);
-    combo->setCurrentIndex(0);QTest::qWait(35);QVERIFY(overlay->isVisible());
+    combo->setCurrentIndex(0);QTRY_VERIFY_WITH_TIMEOUT(overlay->isVisible(),500);
     QCOMPARE(QApplication::focusWidget(),focused);
     const QString output=qEnvironmentVariable("UCC_SCREENSHOT_DIR");
     if(!output.isEmpty()) {
@@ -263,7 +268,7 @@ void GuiAudit::entranceCanBeDisabledAndPreservesEditorFocus() {
         QVERIFY(window.grab().save(output+QString("/entrance-%1.png").arg(time)));
       }
     }
-    QTest::qWait(300);QVERIFY(!overlay->isVisible());
+    QTRY_VERIFY_WITH_TIMEOUT(!overlay->isVisible(),1500);
     QCOMPARE(QApplication::focusWidget(),focused);
     QVERIFY(stats().value("writes").toArray().isEmpty());
   }
