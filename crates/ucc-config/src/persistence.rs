@@ -710,6 +710,16 @@ pub fn write_atomic(target_path: impl AsRef<Path>, content: &[u8]) -> Result<(),
         _ => raw_target,
     };
 
+    let file_name = target_path
+        .file_name()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ConfigError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("Invalid config file path {}", target_path.display()),
+            ))
+        })?;
+
     let parent = target_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -757,16 +767,6 @@ pub fn write_atomic(target_path: impl AsRef<Path>, content: &[u8]) -> Result<(),
         // Open parent directory with O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
         let dir_handle = unix_io::open_dir_nofollow(parent)?;
         let dir_fd = dir_handle.as_raw_fd();
-
-        let file_name = target_path
-            .file_name()
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                ConfigError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("Invalid config file path {}", target_path.display()),
-                ))
-            })?;
 
         let is_root = is_root_euid();
 
@@ -952,15 +952,6 @@ pub fn write_atomic(target_path: impl AsRef<Path>, content: &[u8]) -> Result<(),
             }
         }
 
-        let file_name = target_path
-            .file_name()
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                ConfigError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("Invalid config file path {}", target_path.display()),
-                ))
-            })?;
         let (pid, seq, nanos) = next_temp_id();
         let mut temp_name = OsString::from(".");
         temp_name.push(file_name);

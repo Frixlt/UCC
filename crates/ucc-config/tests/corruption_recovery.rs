@@ -337,8 +337,11 @@ fn test_failure_when_main_is_corrupted_and_no_backup_exists() {
 // 3. Atomic Write Resilience & Temp File Cleanup Tests
 // ========================================================================
 
+#[cfg(unix)]
 #[test]
 fn test_atomic_write_preserves_target_on_failure() {
+    use std::os::unix::fs::PermissionsExt;
+
     let temp_dir = create_unique_temp_dir("atomic_resilience");
     let config_file = temp_dir.join("settings.json");
 
@@ -347,49 +350,44 @@ fn test_atomic_write_preserves_target_on_failure() {
     // 1. Initial valid write
     let initial_settings = create_default_settings();
     mgr.save(&initial_settings).expect("initial write");
-    #[cfg_attr(not(unix), allow(unused_variables))]
     let initial_content = fs::read_to_string(&config_file).expect("read initial");
 
     // 2. Make target file read-only to simulate write failure
-    #[cfg(unix)]
-    {
-        if nix::unistd::geteuid().is_root() {
-            let _ = fs::remove_dir_all(&temp_dir);
-            return;
-        }
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&config_file, fs::Permissions::from_mode(0o444)).expect("set readonly");
-
-        let mut modified = initial_settings.clone();
-        modified.charging_profile = Some("should_not_be_saved".to_string());
-
-        let res = mgr.save(&modified);
-        assert!(
-            res.is_err(),
-            "Write to read-only file must fail with permission error"
-        );
-
-        // 3. Restore permissions to verify contents
-        fs::set_permissions(&config_file, fs::Permissions::from_mode(0o644))
-            .expect("restore permissions");
-
-        let content_after_failure = fs::read_to_string(&config_file).expect("read after fail");
-        assert_eq!(
-            initial_content, content_after_failure,
-            "Target file must remain completely undamaged and unmodified after write failure"
-        );
-
-        // 4. Assert NO temporary files remain
-        let temp_files_count = fs::read_dir(&temp_dir)
-            .unwrap()
-            .filter_map(Result::ok)
-            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
-            .count();
-        assert_eq!(
-            temp_files_count, 0,
-            "Temporary file must be cleaned up on failure"
-        );
+    if nix::unistd::geteuid().is_root() {
+        let _ = fs::remove_dir_all(&temp_dir);
+        return;
     }
+    fs::set_permissions(&config_file, fs::Permissions::from_mode(0o444)).expect("set readonly");
+
+    let mut modified = initial_settings.clone();
+    modified.charging_profile = Some("should_not_be_saved".to_string());
+
+    let res = mgr.save(&modified);
+    assert!(
+        res.is_err(),
+        "Write to read-only file must fail with permission error"
+    );
+
+    // 3. Restore permissions to verify contents
+    fs::set_permissions(&config_file, fs::Permissions::from_mode(0o644))
+        .expect("restore permissions");
+
+    let content_after_failure = fs::read_to_string(&config_file).expect("read after fail");
+    assert_eq!(
+        initial_content, content_after_failure,
+        "Target file must remain completely undamaged and unmodified after write failure"
+    );
+
+    // 4. Assert NO temporary files remain
+    let temp_files_count = fs::read_dir(&temp_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+        .count();
+    assert_eq!(
+        temp_files_count, 0,
+        "Temporary file must be cleaned up on failure"
+    );
 
     let _ = fs::remove_dir_all(&temp_dir);
 }
