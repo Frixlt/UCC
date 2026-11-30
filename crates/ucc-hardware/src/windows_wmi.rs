@@ -1368,11 +1368,11 @@ impl PlatformBackend for WindowsWmiEcBackend {
                 "Performance profile code out of range",
             ));
         }
+        let guard = self.lock_ec();
         let mut targets_guard = self
             .manual_fan_targets
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let guard = self.lock_ec();
         if self.is_chassis_0x1a_locked(&guard)? {
             match value {
                 1 | 2 => {
@@ -2538,5 +2538,105 @@ mod tests {
         );
         backend.set_perf_profile(1).unwrap();
         assert_eq!(backend.read_perf_profile().unwrap(), 1);
+    }
+
+    #[test]
+    fn windows_wmi_0x1a_legacy_dual_fan_rollback_perf_rollback_and_boost_preserve() {
+        // (a) Non-RamFan 0x1A: cold-start GPU write drives CPU_FAN_DUTY to 200 and rolls it back
+        //     on GPU_FAN_DUTY write failure.
+        let transport = Arc::new(MockWmiEcTransport::new(true));
+        transport.set_reg(uwcc_ec_reg::PROJECT_ID, 0x1A);
+        transport.set_reg(uwcc_ec_reg::FAN_CTRL_CAPS, 0x00);
+        transport.set_reg(ec_reg::CUSTOM_MODE_ENABLE, ec_reg::CUSTOM_MODE_PL4D_BIT);
+        transport.set_reg(uwcc_ec_reg::CUSTOM_MODE_CTRL, 0x18);
+        transport.set_reg(uwcc_ec_reg::CUSTOM_MODE_0706, 0x40);
+        transport.set_reg(ec_reg::CPU_FAN_DUTY, 80);
+        transport.set_reg(ec_reg::GPU_FAN_DUTY, 60);
+
+        let backend =
+            WindowsWmiEcBackend::new(Arc::clone(&transport) as _, WmiPlatformLimits::default());
+        transport.set_fail_write_reg(Some(ec_reg::GPU_FAN_DUTY));
+        assert!(matches!(
+            backend.set_fan_speed_percent(1, 50),
+            Err(PlatformError::Unavailable)
+        ));
+        assert_eq!(transport.get_reg(ec_reg::CPU_FAN_DUTY), Some(80));
+        assert_eq!(transport.get_reg(ec_reg::GPU_FAN_DUTY), Some(60));
+        transport.set_fail_write_reg(None);
+
+        backend.set_fan_speed_percent(1, 50).unwrap();
+        assert_eq!(transport.get_reg(ec_reg::CPU_FAN_DUTY), Some(200));
+        assert_eq!(transport.get_reg(ec_reg::GPU_FAN_DUTY), Some(100));
+
+        // (b) set_perf_profile(1) and (2) mid-sequence failures restore all mutated EC bytes.
+        transport.set_reg(
+            uwcc_ec_reg::AP_OEM_6,
+            0x40 | uwcc_ec_reg::AP_OEM_6_UNIVERSAL_FAN_BIT,
+        );
+        transport.set_reg(
+            ec_reg::CUSTOM_MODE_ENABLE,
+            ec_reg::CUSTOM_MODE_PL4D_BIT | ec_reg::CUSTOM_MODE_CUME_BIT,
+        );
+        transport.set_reg(
+            uwcc_ec_reg::CUSTOM_MODE_CTRL,
+            0x18 | uwcc_ec_reg::CUSTOM_MODE_CTRL_BIT,
+        );
+        transport.set_reg(ec_reg::FAN_MANUAL_MODE, ec_reg::FAN_MANUAL_MODE_BIT);
+
+        transport.set_fail_write_reg(Some(ec_reg::FAN_MANUAL_MODE));
+        assert!(backend.set_perf_profile(1).is_err());
+        assert_eq!(
+            transport.get_reg(uwcc_ec_reg::AP_OEM_6),
+            Some(0x40 | uwcc_ec_reg::AP_OEM_6_UNIVERSAL_FAN_BIT)
+        );
+        assert_eq!(
+            transport.get_reg(ec_reg::CUSTOM_MODE_ENABLE),
+            Some(ec_reg::CUSTOM_MODE_PL4D_BIT | ec_reg::CUSTOM_MODE_CUME_BIT)
+        );
+        assert_eq!(
+            transport.get_reg(uwcc_ec_reg::CUSTOM_MODE_CTRL),
+            Some(0x18 | uwcc_ec_reg::CUSTOM_MODE_CTRL_BIT)
+        );
+
+        transport.set_fail_write_reg(Some(uwcc_ec_reg::CUSTOM_MODE_CTRL));
+        assert!(backend.set_perf_profile(2).is_err());
+        assert_eq!(
+            transport.get_reg(uwcc_ec_reg::AP_OEM_6),
+            Some(0x40 | uwcc_ec_reg::AP_OEM_6_UNIVERSAL_FAN_BIT)
+        );
+        assert_eq!(
+            transport.get_reg(ec_reg::FAN_MANUAL_MODE),
+            Some(ec_reg::FAN_MANUAL_MODE_BIT)
+        );
+        assert_eq!(
+            transport.get_reg(ec_reg::CUSTOM_MODE_ENABLE),
+            Some(ec_reg::CUSTOM_MODE_PL4D_BIT | ec_reg::CUSTOM_MODE_CUME_BIT)
+        );
+        transport.set_fail_write_reg(None);
+
+        // (c) RamFan 1.5 apply_ramfan_curve_locked failure preserves explicit_fan_boost.
+        let ramfan_transport = Arc::new(MockWmiEcTransport::new(true));
+        ramfan_transport.set_reg(uwcc_ec_reg::PROJECT_ID, 0x1A);
+        ramfan_transport.set_reg(
+            uwcc_ec_reg::FAN_CTRL_CAPS,
+            uwcc_ec_reg::FAN_CTRL_CAPS_RAMFAN15_BIT,
+        );
+        ramfan_transport.set_reg(ec_reg::CUSTOM_MODE_ENABLE, ec_reg::CUSTOM_MODE_PL4D_BIT);
+        ramfan_transport.set_reg(uwcc_ec_reg::CUSTOM_MODE_CTRL, 0x18);
+        ramfan_transport.set_reg(uwcc_ec_reg::CUSTOM_MODE_0706, 0x40);
+        let ramfan_backend = WindowsWmiEcBackend::new(
+            Arc::clone(&ramfan_transport) as _,
+            WmiPlatformLimits::default(),
+        );
+        ramfan_backend.set_fan_boost(true).unwrap();
+        assert!(ramfan_backend.explicit_fan_boost.load(Ordering::Acquire));
+        ramfan_transport.set_fail_write_reg(Some(ramfan_reg::CPU_DUTY_BASE + 1));
+        assert!(ramfan_backend.set_fan_speed_percent(0, 60).is_err());
+        assert!(ramfan_backend.explicit_fan_boost.load(Ordering::Acquire));
+        assert_ne!(
+            ramfan_transport.get_reg(ec_reg::FAN_MANUAL_MODE).unwrap() & ec_reg::FAN_BOOST_BIT,
+            0
+        );
+        ramfan_transport.set_fail_write_reg(None);
     }
 }

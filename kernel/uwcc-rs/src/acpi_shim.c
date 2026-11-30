@@ -723,9 +723,11 @@ static long uwcc_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 			return -EPERM;
 		if (copy_from_user(&reg, argp, sizeof(reg)))
 			return -EFAULT;
-		if (ctx && uwcc_ec_reg_affects_fan_cache(reg.addr)) {
-			if (atomic_cmpxchg(&ctx->fan_touched, 0, 1) == 0)
-				atomic_inc(&uwcc_fan_writers);
+		if (ctx && uwcc_ec_reg_affects_fan_cache(reg.addr) &&
+		    atomic_read_acquire(&ctx->fan_touched) == 0) {
+			atomic_inc(&uwcc_fan_writers);
+			if (atomic_cmpxchg(&ctx->fan_touched, 0, 1) != 0)
+				atomic_dec(&uwcc_fan_writers);
 		}
 		return uwcc_rs_ioctl_ec_write(&reg, writable, sys_admin);
 	}

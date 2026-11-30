@@ -957,6 +957,7 @@ mod tests {
     struct LidLogoRecordingTransport {
         lid_logo_writes: Mutex<Vec<(bool, RgbColor, u8)>>,
         color_writes: Mutex<Vec<RgbColor>>,
+        fail_lid_logo: std::sync::atomic::AtomicBool,
     }
 
     impl LidLogoRecordingTransport {
@@ -1012,6 +1013,14 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((enabled, rgb, brightness));
+            if self
+                .fail_lid_logo
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                return Err(LightingError::Io(std::io::Error::other(
+                    "injected lid logo write failure",
+                )));
+            }
             Ok(())
         }
     }
@@ -1079,6 +1088,47 @@ mod tests {
         assert_eq!(
             transport.lid_logo_writes(),
             vec![(false, RgbColor::BLACK, 0)]
+        );
+    }
+
+    #[test]
+    fn lid_logo_errors_propagate_on_configure_disable_and_managed_shutdown() {
+        let transport = Arc::new(LidLogoRecordingTransport::default());
+        let mut ctrl = LightbarController::new(transport.clone());
+
+        ctrl.configure(&json!({
+            "managed": true,
+            "lid_logo": { "enabled": true, "brightness": 180, "color": [0, 255, 0] }
+        }))
+        .unwrap();
+        transport.clear();
+
+        // (a) configure(Some -> None) propagates write_lid_logo error and updates last_ok/last_error.
+        transport
+            .fail_lid_logo
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(ctrl.configure(&json!({ "managed": true })).is_err());
+        assert!(!ctrl.last_ok);
+        assert!(ctrl.last_error.contains("injected lid logo write failure"));
+
+        // (b) shutdown on managed lightbar with lid_logo: Some(...) still writes BLACK to lightbar
+        //     before returning the lid_logo error.
+        transport
+            .fail_lid_logo
+            .store(false, std::sync::atomic::Ordering::Release);
+        ctrl.configure(&json!({
+            "managed": true,
+            "lid_logo": { "enabled": true, "brightness": 180, "color": [0, 255, 0] }
+        }))
+        .unwrap();
+        transport.clear();
+        transport
+            .fail_lid_logo
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(ctrl.shutdown().is_err());
+        assert_eq!(
+            *transport.color_writes.lock().unwrap(),
+            vec![RgbColor::BLACK]
         );
     }
 }

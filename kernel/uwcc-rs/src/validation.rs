@@ -239,7 +239,7 @@ pub(crate) const fn validate_pwup(
     if enable > 1 || level > UWCC_PWUP_MAX_LEVEL {
         return Err(ValidationError::InvalidArgument);
     }
-    if enable == 0 && level != 0 {
+    if (enable == 0 && level != 0) || (enable == 1 && level == 0) {
         return Err(ValidationError::InvalidArgument);
     }
     Ok(())
@@ -483,7 +483,11 @@ mod tests {
     #[test]
     fn pwup_bounds_and_permissions() {
         assert_eq!(validate_pwup(0, 0, true, true), Ok(()));
-        for level in 0..=7 {
+        assert_eq!(
+            validate_pwup(1, 0, true, true),
+            Err(ValidationError::InvalidArgument)
+        );
+        for level in 1..=7 {
             assert_eq!(
                 validate_pwup(1, level, true, true),
                 Ok(()),

@@ -240,6 +240,10 @@ pub(crate) struct RamFanState {
 }
 
 impl RamFanState {
+    pub(crate) fn is_fan_boost_enabled(&self) -> bool {
+        self.fan_boost
+    }
+
     pub(crate) fn clear_cached_state(&mut self, clear_custom: bool, clear_boost: bool) {
         if clear_custom {
             self.applied_tables = None;

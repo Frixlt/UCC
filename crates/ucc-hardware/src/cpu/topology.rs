@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+use crate::sysfs::{SysfsError, SysfsRoot};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Information about a single CPU core discovered from sysfs.
@@ -31,6 +31,8 @@ pub struct CpuInfo {
 #[derive(Debug, Clone)]
 pub struct CpuTopology {
     root_path: PathBuf,
+    sysfs: SysfsRoot,
+    is_production: bool,
     cache: HashMap<u32, CachedCoreInfo>,
 }
 
@@ -51,9 +53,26 @@ impl Default for CpuTopology {
 impl CpuTopology {
     /// Create a new CPU topology scanner rooted at the given sysfs directory.
     pub fn new(root: impl Into<PathBuf>) -> Self {
+        let root_path = root.into();
+        let is_production = root_path.starts_with("/sys") || root_path.starts_with("/proc");
+        let sysfs = if is_production {
+            SysfsRoot::production()
+        } else {
+            SysfsRoot::custom(&root_path)
+        };
         Self {
-            root_path: root.into(),
+            root_path,
+            sysfs,
+            is_production,
             cache: HashMap::new(),
+        }
+    }
+
+    fn read_node(&self, rel: &str) -> Result<String, SysfsError> {
+        if self.is_production {
+            self.sysfs.read_string(self.root_path.join(rel))
+        } else {
+            self.sysfs.read_string(rel)
         }
     }
 
@@ -73,11 +92,9 @@ impl CpuTopology {
             .unwrap_or_default();
 
         for id in present_ids {
-            let cpu_dir = self.root_path.join(format!("cpu{}", id));
-            let online_file = cpu_dir.join("online");
-            let (hotplug, online) = match fs::read_to_string(&online_file) {
+            let (hotplug, online) = match self.read_node(&format!("cpu{id}/online")) {
                 Ok(content) => (true, parse_bool_str(&content).unwrap_or(false)),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (false, true),
+                Err(SysfsError::NotFound(_)) => (false, true),
                 Err(_) => (true, false),
             };
 
@@ -88,14 +105,26 @@ impl CpuTopology {
                 None
             };
 
+            let core_id_val = if online {
+                self.read_node(&format!("cpu{id}/topology/core_id"))
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+            } else {
+                None
+            };
+            let siblings_val = if online {
+                self.read_node(&format!("cpu{id}/topology/thread_siblings_list"))
+                    .ok()
+                    .map(|s| s.trim().to_string())
+            } else {
+                None
+            };
+
             let cached = self.cache.entry(id).or_default();
 
             if online {
-                cached.physical_core =
-                    read_file_u32(&cpu_dir.join("topology/core_id")).unwrap_or(id);
-                cached.siblings = fs::read_to_string(cpu_dir.join("topology/thread_siblings_list"))
-                    .map(|s| s.trim().to_string())
-                    .unwrap_or_else(|_| id.to_string());
+                cached.physical_core = core_id_val.unwrap_or(id);
+                cached.siblings = siblings_val.unwrap_or_else(|| id.to_string());
                 if let Some(t) = probed_type {
                     cached.core_type = t;
                     cached.probed = true;
@@ -136,8 +165,7 @@ impl CpuTopology {
 
     /// Parse a comma-separated range list file like "present" or "possible".
     fn read_id_list(&self, filename: &str) -> Option<Vec<u32>> {
-        let path = self.root_path.join(filename);
-        let content = fs::read_to_string(path).ok()?;
+        let content = self.read_node(filename).ok()?;
         Some(parse_cpu_range_list(&content))
     }
 
@@ -173,11 +201,6 @@ fn parse_bool_str(content: &str) -> Option<bool> {
         "0" | "false" | "n" | "no" => Some(false),
         _ => None,
     }
-}
-
-fn read_file_u32(path: &Path) -> Option<u32> {
-    let content = fs::read_to_string(path).ok()?;
-    content.trim().parse::<u32>().ok()
 }
 
 /// Probes core type (P or E) using CPUID leaf 0x1A while preserving thread affinity.

@@ -2283,6 +2283,12 @@ unsigned int nvmlShutdown(void) {{
     return 0;
 }}
 unsigned int nvmlDeviceGetCount_v2(unsigned int *count) {{
+    log_event("get_count");
+    char mode[32];
+    read_mode(mode, sizeof(mode));
+    if (strcmp(mode, "lost_count") == 0) {{
+        return 15; // NVML_ERROR_GPU_IS_LOST
+    }}
     *count = 1;
     return 0;
 }}
@@ -2476,6 +2482,36 @@ unsigned int nvmlDeviceGetMemoryInfo(void *dev, nvmlMemory_t *mem) {{
                 mem_events.iter().any(|e| e == "shutdown"),
                 "expected session reset on fatal v2 memory error: {mem_events:?}"
             );
+
+            // 6. Verify fatal nvmlDeviceGetCount_v2 during ensure_session_initialized resets
+            //    session under write_guard and recovers cleanly once mode returns to ok.
+            fs::write(&log_path, "").unwrap();
+            fs::write(&mode_path, "lost_count").unwrap();
+            let err_cnt = wrapper
+                .get_telemetry_snapshot_by_bdf("0000:01:00.0")
+                .unwrap_err();
+            assert!(matches!(
+                err_cnt,
+                NvmlError::NvmlCall(code) if code == NVML_ERROR_GPU_IS_LOST
+            ));
+            let cnt_events = read_log_lines(&log_path);
+            assert!(
+                cnt_events.iter().any(|e| e == "get_count"),
+                "expected get_count call: {cnt_events:?}"
+            );
+            assert!(
+                cnt_events.iter().any(|e| e == "shutdown"),
+                "expected nvmlShutdown on fatal get_count error: {cnt_events:?}"
+            );
+            assert_eq!(wrapper.device_count(), 0);
+
+            fs::write(&log_path, "").unwrap();
+            fs::write(&mode_path, "ok").unwrap();
+            let snap3 = wrapper
+                .get_telemetry_snapshot_by_bdf("0000:01:00.0")
+                .unwrap();
+            assert_eq!(snap3.temperature_c, Some(48));
+            assert_eq!(wrapper.device_count(), 1);
         }
     }
 }

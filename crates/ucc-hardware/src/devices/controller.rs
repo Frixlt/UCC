@@ -2,7 +2,6 @@
 use super::whitelist::{is_valid_path, validate_settings_json};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -253,6 +252,11 @@ impl PowerDeviceController {
         None
     }
 
+    fn path_exists(&self, path: &str) -> bool {
+        self.resolve_root_and_rel(path)
+            .is_some_and(|(root, rel)| root.exists(rel))
+    }
+
     pub fn read_file(&self, path: &str) -> String {
         if let Some((root, rel)) = self.resolve_root_and_rel(path) {
             root.read_string(rel).unwrap_or_default()
@@ -410,7 +414,7 @@ impl PowerDeviceController {
             // Never invoke nvidia-smi -pm 0 while NVIDIA dGPU is already suspended in D3cold (`ISSUE-21`).
             if manage_nvidia
                 && (wake_nvidia || any_nvidia_active)
-                && self.proc_path.join("driver/nvidia/version").exists()
+                && self.path_exists("/proc/driver/nvidia/version")
             {
                 result["nvidiaPersistenceEnabled"] = json!(want_wake);
                 let pm_val = if want_wake { "1" } else { "0" };
@@ -516,28 +520,36 @@ impl PowerDeviceController {
 
         // 1. Enumerate PCI and USB devices
         for bus in &["pci", "usb"] {
-            let bus_dir = self.sys_path.join(format!("bus/{}/devices", bus));
-            if let Ok(entries) = fs::read_dir(bus_dir) {
-                for entry in entries.flatten() {
-                    let id = entry.file_name().to_string_lossy().to_string();
-                    let sysfs_path = format!("/sys/bus/{}/devices/{}/power/control", bus, id);
+            let bus_virtual = format!("/sys/bus/{}/devices", bus);
+            let entries = self
+                .resolve_root_and_rel(&bus_virtual)
+                .and_then(|(root, rel)| root.read_dir(rel).ok());
+            if let Some(entries) = entries {
+                for entry in entries {
+                    let Some(file_name) = entry.file_name() else {
+                        continue;
+                    };
+                    let id = file_name.to_string_lossy().to_string();
+                    let dev_prefix = format!("/sys/bus/{}/devices/{}", bus, id);
+                    let sysfs_path = format!("{}/power/control", dev_prefix);
 
                     if existing.contains(&sysfs_path) || !is_valid_path(bus, &sysfs_path) {
                         continue;
                     }
 
-                    let entry_path = entry.path();
-                    if !entry_path.join("power/control").exists() {
+                    if !self.path_exists(&sysfs_path) {
                         continue;
                     }
 
                     let name = if *bus == "usb" {
-                        let mfg = fs::read_to_string(entry_path.join("manufacturer"))
-                            .map(|s| s.trim().to_string())
-                            .unwrap_or_default();
-                        let prod = fs::read_to_string(entry_path.join("product"))
-                            .map(|s| s.trim().to_string())
-                            .unwrap_or_default();
+                        let mfg = self
+                            .read_file(&format!("{}/manufacturer", dev_prefix))
+                            .trim()
+                            .to_string();
+                        let prod = self
+                            .read_file(&format!("{}/product", dev_prefix))
+                            .trim()
+                            .to_string();
                         let combined = format!("{} {}", mfg, prod).trim().to_string();
                         if !combined.is_empty() {
                             combined
@@ -545,12 +557,14 @@ impl PowerDeviceController {
                             format!("usb {}", id)
                         }
                     } else {
-                        let vendor = fs::read_to_string(entry_path.join("vendor"))
-                            .map(|s| s.trim().to_string())
-                            .unwrap_or_default();
-                        let device = fs::read_to_string(entry_path.join("device"))
-                            .map(|s| s.trim().to_string())
-                            .unwrap_or_default();
+                        let vendor = self
+                            .read_file(&format!("{}/vendor", dev_prefix))
+                            .trim()
+                            .to_string();
+                        let device = self
+                            .read_file(&format!("{}/device", dev_prefix))
+                            .trim()
+                            .to_string();
                         format!("pci {} ({}:{})", id, vendor, device)
                     };
 
@@ -579,23 +593,28 @@ impl PowerDeviceController {
         }
 
         // 2. Enumerate Wi-Fi devices (validate against allowlist before inserting)
-        let net_dir = self.sys_path.join("class/net");
-        if let Ok(entries) = fs::read_dir(net_dir) {
-            for entry in entries.flatten() {
-                if entry.path().join("wireless").exists() {
-                    let iface = entry.file_name().to_string_lossy().to_string();
-                    if is_valid_path("wifi", &iface) {
-                        let name = format!("Wi-Fi power save ({})", iface);
-                        append_device(
-                            &mut existing,
-                            &mut devices,
-                            "wifi",
-                            &iface,
-                            &name,
-                            "off",
-                            "on",
-                        );
-                    }
+        let net_entries = self
+            .resolve_root_and_rel("/sys/class/net")
+            .and_then(|(root, rel)| root.read_dir(rel).ok());
+        if let Some(entries) = net_entries {
+            for entry in entries {
+                let Some(file_name) = entry.file_name() else {
+                    continue;
+                };
+                let iface = file_name.to_string_lossy().to_string();
+                if self.path_exists(&format!("/sys/class/net/{}/wireless", iface))
+                    && is_valid_path("wifi", &iface)
+                {
+                    let name = format!("Wi-Fi power save ({})", iface);
+                    append_device(
+                        &mut existing,
+                        &mut devices,
+                        "wifi",
+                        &iface,
+                        &name,
+                        "off",
+                        "on",
+                    );
                 }
             }
         }
@@ -640,7 +659,7 @@ impl PowerDeviceController {
         ];
 
         for (name, path, ac, bat) in system_tunables {
-            if self.mapped_path(path).exists() {
+            if self.path_exists(path) {
                 append_device(&mut existing, &mut devices, "sys", path, name, ac, bat);
             }
         }
@@ -653,6 +672,7 @@ impl PowerDeviceController {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::sync::atomic::AtomicUsize;
     use std::sync::Mutex;
     use std::time::Duration;

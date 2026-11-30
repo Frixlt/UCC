@@ -1255,7 +1255,8 @@ impl PlatformBackend for UwccBackend {
                     let rollback = |mutated_ctrl: bool,
                                     mutated_cume: bool,
                                     mutated_fan_mode: bool,
-                                    apply_curve_failed: bool| {
+                                    apply_curve_failed: bool,
+                                    boost_still_enabled: bool| {
                         // Clear UFME before CUME if 0x07C6 BIT(2) was disarmed so 0x1A never
                         // drops into 45 W Office mode or stays in unlatched manual fan mode.
                         let oem6_disarmed = apply_curve_failed
@@ -1269,7 +1270,7 @@ impl PlatformBackend for UwccBackend {
                                 | uwcc_ec_reg::FAN_MODE_HIGH_BIT
                                 | uwcc_ec_reg::FAN_MODE_BOOST_BIT;
                             let mut desired = prev_fan_mode & mode_mask;
-                            if apply_curve_failed {
+                            if apply_curve_failed && !boost_still_enabled {
                                 desired &= !uwcc_ec_reg::FAN_MODE_BOOST_BIT;
                             }
                             if oem6_disarmed
@@ -1337,7 +1338,13 @@ impl PlatformBackend for UwccBackend {
                     })();
 
                     if let Err(err) = mode_res {
-                        rollback(mutated_ctrl, mutated_cume, mutated_fan_mode, false);
+                        rollback(
+                            mutated_ctrl,
+                            mutated_cume,
+                            mutated_fan_mode,
+                            false,
+                            ramfan_state.is_fan_boost_enabled(),
+                        );
                         return Err(err);
                     }
 
@@ -1345,8 +1352,16 @@ impl PlatformBackend for UwccBackend {
                         self.ramfan
                             .apply_curve_with_ec_lock(ramfan_state, ec_guard, &curve)
                     {
-                        self.explicit_fan_boost.store(false, Ordering::Release);
-                        rollback(mutated_ctrl, mutated_cume, mutated_fan_mode, true);
+                        let boost_still_enabled = ramfan_state.is_fan_boost_enabled();
+                        self.explicit_fan_boost
+                            .store(boost_still_enabled, Ordering::Release);
+                        rollback(
+                            mutated_ctrl,
+                            mutated_cume,
+                            mutated_fan_mode,
+                            true,
+                            boost_still_enabled,
+                        );
                         return Err(err);
                     }
 
@@ -2152,7 +2167,8 @@ impl PlatformBackend for UwccBackend {
                     self.ramfan
                         .apply_curve_with_ec_lock(ramfan_state, ec_guard, curve)
                 {
-                    self.explicit_fan_boost.store(false, Ordering::Release);
+                    self.explicit_fan_boost
+                        .store(ramfan_state.is_fan_boost_enabled(), Ordering::Release);
                     return Err(err);
                 }
                 if had_manual_targets && !explicit_boost {
@@ -2512,5 +2528,73 @@ mod tests {
         let curve = RamFanCurve::balanced_default();
         backend.apply_ramfan_curve(&curve).unwrap();
         assert_eq!(*backend.manual_fan_targets.lock().unwrap(), [None, None]);
+    }
+
+    #[test]
+    fn apply_ramfan_curve_boost_bit_and_error_sync() {
+        let transport = Arc::new(MockUwccTransport::chassis_0x1a_default());
+        transport.set_reg(
+            uwcc_ec_reg::FAN_CTRL_CAPS,
+            uwcc_ec_reg::FAN_CTRL_CAPS_RAMFAN15_BIT,
+        );
+        transport.set_reg(uwcc_ec_reg::CUSTOM_MODE_ENABLE, 0xC0);
+        transport.set_reg(uwcc_ec_reg::CUSTOM_MODE_CTRL, 0x80);
+        transport.set_reg(uwcc_ec_reg::FAN_MANUAL_MODE, 0x80);
+        transport.set_reg(uwcc_ec_reg::AP_OEM_6, 0x00);
+
+        let backend = UwccBackend::new(Arc::clone(&transport) as _, None, None);
+
+        // (a) 100% manual fan sets FAN_MODE_BOOST_BIT implicitly; applying a RamFan curve
+        //     without explicit boost clears FAN_MODE_BOOST_BIT.
+        backend.set_fan_speed_percent(0, 100).unwrap();
+        assert_ne!(
+            transport.get_reg(uwcc_ec_reg::FAN_MANUAL_MODE).unwrap()
+                & uwcc_ec_reg::FAN_MODE_BOOST_BIT,
+            0
+        );
+        let curve = RamFanCurve::balanced_default();
+        backend.apply_ramfan_curve(&curve).unwrap();
+        assert_eq!(
+            transport.get_reg(uwcc_ec_reg::FAN_MANUAL_MODE).unwrap()
+                & uwcc_ec_reg::FAN_MODE_BOOST_BIT,
+            0
+        );
+
+        // (b) Explicit fan boost is preserved across apply_ramfan_curve and across pre-write
+        //     validation errors (which never touch hardware boost).
+        backend.set_fan_boost(true).unwrap();
+        assert!(backend.explicit_fan_boost.load(Ordering::Acquire));
+        backend.apply_ramfan_curve(&curve).unwrap();
+        assert_ne!(
+            transport.get_reg(uwcc_ec_reg::FAN_MANUAL_MODE).unwrap()
+                & uwcc_ec_reg::FAN_MODE_BOOST_BIT,
+            0
+        );
+        let mut invalid_curve = curve.clone();
+        invalid_curve.cpu[0].temp_c = 100;
+        invalid_curve.cpu[1].temp_c = 50;
+        assert!(backend.apply_ramfan_curve(&invalid_curve).is_err());
+        assert!(backend.explicit_fan_boost.load(Ordering::Acquire));
+        assert!(backend.ramfan.is_fan_boost_enabled());
+
+        // (c) Mid-write EC failure triggers restore_firmware_auto and clears explicit_fan_boost.
+        let fail_transport = Arc::new(FailOnRegTransport::new(
+            MockUwccTransport::chassis_0x1a_default(),
+            ramfan::reg::CPU_DUTY_BASE + 1,
+        ));
+        fail_transport.inner.set_reg(
+            uwcc_ec_reg::FAN_CTRL_CAPS,
+            uwcc_ec_reg::FAN_CTRL_CAPS_RAMFAN15_BIT,
+        );
+        fail_transport
+            .inner
+            .set_reg(uwcc_ec_reg::FAN_MANUAL_MODE, 0x80);
+        fail_transport.inner.set_reg(uwcc_ec_reg::AP_OEM_6, 0x00);
+        let fail_backend = UwccBackend::new(Arc::clone(&fail_transport) as _, None, None);
+        fail_backend.set_fan_boost(true).unwrap();
+        assert!(fail_backend.explicit_fan_boost.load(Ordering::Acquire));
+        assert!(fail_backend.apply_ramfan_curve(&curve).is_err());
+        assert!(!fail_backend.explicit_fan_boost.load(Ordering::Acquire));
+        assert!(!fail_backend.ramfan.is_fan_boost_enabled());
     }
 }
