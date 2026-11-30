@@ -542,6 +542,10 @@ async fn t_sec_ipc03_per_sender_read_load_bounded_without_starving_other_clients
         "per-sender Polkit read admission allowed {peak} concurrent calls (expected 1..=8)"
     );
 
+    // Wait past PER_SENDER_READ_WAIT_TIMEOUT (100ms) while the first 8 abusive calls stay
+    // gated so the 8 excess queued calls time out and are rejected before releasing the gate.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
     released.store(true, Ordering::SeqCst);
     gate.notify_waiters();
     let mut allowed = 0usize;

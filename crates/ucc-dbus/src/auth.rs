@@ -701,6 +701,15 @@ impl PolkitAuthorizer {
             AuthAction::Read => format!("{server_guid}:read:{sender}"),
             AuthAction::Control | AuthAction::ManageHardware => uid_key.clone(),
         };
+        let Some(_sender_guard) = SenderAuthGuard::acquire(&quota_key, action).await else {
+            tracing::warn!(
+                "Rejecting Polkit check for uid {} (sender '{}'): concurrent {:?} limit exceeded",
+                uid,
+                sender,
+                action
+            );
+            return false;
+        };
         let _uid_read_guard = if action == AuthAction::Read {
             let Some(guard) = UidReadAuthGuard::acquire(&uid_key).await else {
                 tracing::warn!(
@@ -713,15 +722,6 @@ impl PolkitAuthorizer {
             Some(guard)
         } else {
             None
-        };
-        let Some(_sender_guard) = SenderAuthGuard::acquire(&quota_key, action).await else {
-            tracing::warn!(
-                "Rejecting Polkit check for uid {} (sender '{}'): concurrent {:?} limit exceeded",
-                uid,
-                sender,
-                action
-            );
-            return false;
         };
 
         let authority = match get_or_create_polkit_proxy(conn).await {
