@@ -738,11 +738,11 @@ fn uwcc_backend_dispatches_npcf_pwbt_pwdb_for_175w_nvidia_unlock_and_mux_switch(
     let journal = transport.journal();
     assert!(journal.contains(&UwccTransportWrite::GpuPower {
         op: UWCC_GPU_POWER_OP_BASE_TGP,
-        value: 150,
+        value: 95 * 8,
     }));
     assert!(journal.contains(&UwccTransportWrite::GpuPower {
         op: UWCC_GPU_POWER_OP_DYNAMIC_BOOST,
-        value: 25,
+        value: 25 * 8,
     }));
 
     // Verify hardware MUX read (MXDS/MXDM) and reboot-safe BIOS boot mode update (MXDM).
@@ -1007,10 +1007,10 @@ fn uwcc_backend_ctgp_and_db_respect_pwbt_pwdb_flags_and_fail_writes() {
     let backend = UwccBackend::new(Arc::clone(&transport) as _, None, None);
     transport.clear_journal();
 
-    // base_tgp_w = 55 -> offset = 120 - 55 = 65
-    backend.set_ctgp(120).unwrap();
+    // base_tgp_w = 150 -> offset = 165 - 150 = 15
+    backend.set_ctgp(165).unwrap();
     backend.set_dynamic_boost(20).unwrap();
-    assert_eq!(transport.get_reg(uwcc_ec_reg::CTGP_WATTS), Some(65));
+    assert_eq!(transport.get_reg(uwcc_ec_reg::CTGP_WATTS), Some(15));
     assert_eq!(transport.get_reg(uwcc_ec_reg::DB_TPP_TARGET), Some(0xFF));
     assert_eq!(
         transport.get_reg(uwcc_ec_reg::DYNAMIC_BOOST_WATTS),
@@ -1037,12 +1037,12 @@ fn uwcc_backend_ctgp_and_db_respect_pwbt_pwdb_flags_and_fail_writes() {
 
     let pwbt_backend = UwccBackend::new(Arc::clone(&pwbt_only) as _, None, None);
     pwbt_only.clear_journal();
-    pwbt_backend.set_ctgp(130).unwrap();
+    pwbt_backend.set_ctgp(170).unwrap();
     pwbt_backend.set_dynamic_boost(15).unwrap();
     let pwbt_journal = pwbt_only.journal();
     assert!(pwbt_journal.contains(&UwccTransportWrite::GpuPower {
         op: UWCC_GPU_POWER_OP_BASE_TGP,
-        value: 130,
+        value: 20 * 8,
     }));
     assert!(!pwbt_journal.iter().any(|w| matches!(
         w,
@@ -1060,12 +1060,12 @@ fn uwcc_backend_ctgp_and_db_respect_pwbt_pwdb_flags_and_fail_writes() {
 
     let pwdb_backend = UwccBackend::new(Arc::clone(&pwdb_only) as _, None, None);
     pwdb_only.clear_journal();
-    pwdb_backend.set_ctgp(125).unwrap();
+    pwdb_backend.set_ctgp(160).unwrap();
     pwdb_backend.set_dynamic_boost(25).unwrap();
     let pwdb_journal = pwdb_only.journal();
     assert!(pwdb_journal.contains(&UwccTransportWrite::GpuPower {
         op: UWCC_GPU_POWER_OP_DYNAMIC_BOOST,
-        value: 25,
+        value: 25 * 8,
     }));
     assert!(!pwdb_journal.iter().any(|w| matches!(
         w,
@@ -1082,7 +1082,7 @@ fn uwcc_backend_ctgp_and_db_respect_pwbt_pwdb_flags_and_fail_writes() {
     fail_transport.set_fail_writes(true);
 
     assert!(matches!(
-        fail_backend.set_ctgp(120),
+        fail_backend.set_ctgp(160),
         Err(PlatformError::Unavailable)
     ));
     assert!(matches!(
@@ -1552,14 +1552,14 @@ fn uwcc_backend_charging_profile_rmw_ctgp_and_lid_logo_ec_sequence() {
     let backend = UwccBackend::new(Arc::clone(&transport) as Arc<dyn UwccTransport>, None, None);
     let platform: &dyn PlatformBackend = &backend;
 
-    // Offset 0 in 0x0788 is VALID and returns base_tgp_w (55W)!
+    // Offset 0 in 0x0788 is VALID and returns base_tgp_w (150W)!
     assert!(platform.read_ctgp_limits().is_some());
-    assert_eq!(platform.read_ctgp_watts().unwrap(), 55);
-    platform.set_ctgp_watts(150).unwrap();
-    assert_eq!(transport.get_reg(uwcc_ec_reg::CTGP_WATTS), Some(95));
-    // Live 0x0788 readback returns base_tgp_w + EC[0x0788].
-    transport.set_reg(uwcc_ec_reg::CTGP_LIVE_OFFSET, 95);
     assert_eq!(platform.read_ctgp_watts().unwrap(), 150);
+    platform.set_ctgp_watts(170).unwrap();
+    assert_eq!(transport.get_reg(uwcc_ec_reg::CTGP_WATTS), Some(20));
+    // Live 0x0788 readback returns base_tgp_w + EC[0x0788].
+    transport.set_reg(uwcc_ec_reg::CTGP_LIVE_OFFSET, 20);
+    assert_eq!(platform.read_ctgp_watts().unwrap(), 170);
 
     // Charging profile RMW uses mask 0x30 (0x00/0x10/0x20), strictly preserving BIT(3) touchpad LED (0x08)!
     assert_eq!(
@@ -2647,7 +2647,7 @@ fn set_ctgp_and_db_readback_succeeds_when_live_0x0788_0x07d5_lag() {
     let rb_tx = Arc::new(FailGpuPowerTransport(rb_inner));
     let rb_backend = UwccBackend::new(Arc::clone(&rb_tx) as _, None, None);
 
-    assert!(rb_backend.set_ctgp_watts(140).is_err());
+    assert!(rb_backend.set_ctgp_watts(165).is_err());
     assert_eq!(rb_tx.0.get_reg(uwcc_ec_reg::CTGP_WATTS), Some(10));
     assert_eq!(rb_tx.0.get_reg(uwcc_ec_reg::CTGP_DB_CTRL), Some(0x01));
 
@@ -3023,4 +3023,57 @@ int main(void) {
             "Ioctl ABI mismatch for {name}: C={c_hex} Rust={rust_hex}"
         );
     }
+}
+
+#[test]
+fn regression_0x07e8_ac_shadow_eeprom_0x07b9_skip_and_x6ar55xy_profile() {
+    use ucc_hardware::{ChassisProfile, PlatformBackend, UwccBackend, UwccTransportWrite};
+
+    // 1. ChassisProfile::intel_x6ar55xy() reflects boardview X6AR5XXX V1.1 + VBIOS 98.03.5E.00.5C.
+    let profile = ChassisProfile::intel_x6ar55xy();
+    assert!(!profile.supports_dds);
+    assert!(!profile.has_ec_webcam_switch);
+    assert!(!profile.has_ec_lightbar_power_reg);
+    assert!(!profile.has_charge_start_reg);
+    assert_eq!(profile.fan_channel_count, 2);
+    assert_eq!(profile.gpu_base_tgp_w, 150);
+    assert_eq!(profile.gpu_max_tgp_w, 175);
+    assert_eq!(profile.gpu_max_temp_c, 89);
+
+    // 2. Enabling Custom mode latches 0x07E8 BIT(5) (AC-replug CUME shadow) preserving other bits,
+    //    and switching to Balanced profile clears BIT(5) while preserving unrelated bits.
+    let transport = Arc::new(MockUwccTransport::chassis_0x1a_default());
+    transport.set_reg(uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW, 0x85);
+    let backend = UwccBackend::new(Arc::clone(&transport) as _, None, None);
+    backend.set_tdp(0, 120).unwrap();
+    assert_eq!(
+        transport.get_reg(uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW),
+        Some(0xA5)
+    );
+    backend.set_perf_profile(2).unwrap();
+    assert_eq!(
+        transport.get_reg(uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW),
+        Some(0x85)
+    );
+
+    // 3. set_charge_thresholds skips writing 0x07B9 when end threshold is already equal
+    //    (prevents wearing external I2C EEPROM 0xA0:0xF3 on repeated polling writes).
+    transport.set_reg(uwcc_ec_reg::CHARGE_LIMIT_DOWN, 75);
+    transport.set_reg(uwcc_ec_reg::CHARGE_CTRL, 0x80 | 80); // BIT(7) reached + 80%
+    transport.clear_journal();
+    backend.set_charge_thresholds(75, 80).unwrap();
+    let writes_07b9 = transport
+        .journal()
+        .iter()
+        .filter(|w| {
+            matches!(
+                w,
+                UwccTransportWrite::EcWrite { addr, .. } if *addr == uwcc_ec_reg::CHARGE_CTRL
+            )
+        })
+        .count();
+    assert_eq!(
+        writes_07b9, 0,
+        "unchanged end threshold must not rewrite 0x07B9 EEPROM"
+    );
 }

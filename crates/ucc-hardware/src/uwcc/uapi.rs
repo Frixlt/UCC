@@ -432,8 +432,8 @@ impl UwccTransport for UwccDevice {
 
     fn set_gpu_power(&self, op: u32, value: u32) -> Result<(), PlatformError> {
         match op {
-            UWCC_GPU_POWER_OP_BASE_TGP if value <= 300 => {}
-            UWCC_GPU_POWER_OP_DYNAMIC_BOOST if value <= 100 => {}
+            UWCC_GPU_POWER_OP_BASE_TGP if value <= 2400 => {}
+            UWCC_GPU_POWER_OP_DYNAMIC_BOOST if value <= 800 => {}
             _ => {
                 return Err(PlatformError::InvalidArgument(
                     "Invalid NVIDIA NPCF GPU power operation or watt bound",
@@ -791,8 +791,8 @@ impl UwccTransport for MockUwccTransport {
             return Err(PlatformError::Unavailable);
         }
         match op {
-            UWCC_GPU_POWER_OP_BASE_TGP if value <= 300 => {}
-            UWCC_GPU_POWER_OP_DYNAMIC_BOOST if value <= 100 => {}
+            UWCC_GPU_POWER_OP_BASE_TGP if value <= 2400 => {}
+            UWCC_GPU_POWER_OP_DYNAMIC_BOOST if value <= 800 => {}
             _ => {
                 return Err(PlatformError::InvalidArgument(
                     "Invalid NVIDIA NPCF GPU power operation or watt bound",

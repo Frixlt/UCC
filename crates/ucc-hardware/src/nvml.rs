@@ -1445,6 +1445,27 @@ impl NvmlWrapper {
         Err(NVML_ERROR_NOT_SUPPORTED)
     }
 
+    /// Clears all cached per-BDF static NVML metadata (power limits, default TGP, max clocks).
+    ///
+    /// Call after EC profile transitions, `PWUP` changes, system resume, or VBIOS/power-table reloads
+    /// so subsequent telemetry reads re-query live NVML limits.
+    pub fn invalidate_static_metadata_cache(&self) {
+        let mut cache = self
+            .static_metadata
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.clear();
+    }
+
+    /// Clears cached static NVML metadata for a single PCI BDF (e.g. `"0000:01:00.0"`).
+    pub fn invalidate_static_metadata_for_bdf(&self, bdf: &str) {
+        let mut cache = self
+            .static_metadata
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.remove(bdf);
+    }
+
     unsafe fn resolve_static_metadata(
         &self,
         handle: *mut c_void,

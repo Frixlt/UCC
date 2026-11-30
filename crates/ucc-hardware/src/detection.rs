@@ -541,6 +541,24 @@ pub struct ChassisProfile {
     pub cume_capable: bool,
     /// Whether battery protection uses `0x07A6` charge modes rather than `0x07B9` percentage limits.
     pub uses_charge_modes: bool,
+    /// Whether the board/VBIOS supports NVIDIA Advanced Optimus / DDS (`MXDM(4)`).
+    /// Confirmed `false` on `X6AR55xY` (`U27 pin A3 = STRAP5_DDS#`, VBIOS `98.03.5E.00.5C`).
+    pub supports_dds: bool,
+    /// Whether the EC exposes a physical webcam kill-switch GPIO (`0x0761`).
+    /// Confirmed `false` on `X6AR55xY` (no CAM/CCD GPIO on `U27`).
+    pub has_ec_webcam_switch: bool,
+    /// Whether the EC uses legacy `0x0748` (`LIGHTBAR_AC_CTRL`) instead of `0x0769..=0x076B`/`0x078C`.
+    pub has_ec_lightbar_power_reg: bool,
+    /// Whether the EC implements lower charge threshold register `0x07D0` (`CHARGE_LIMIT_DOWN`).
+    pub has_charge_start_reg: bool,
+    /// Number of physical PWM/tachometer fan channels wired to the EC.
+    pub fan_channel_count: u8,
+    /// Factory notebook base TGP (W) for the reference dGPU VBIOS (`0` if unspecified).
+    pub gpu_base_tgp_w: u16,
+    /// Factory maximum dGPU power limit including Dynamic Boost (W, `0` if unspecified).
+    pub gpu_max_tgp_w: u16,
+    /// Factory maximum dGPU operating temperature (°C, `0` if unspecified).
+    pub gpu_max_temp_c: u8,
 }
 
 impl ChassisProfile {
@@ -551,6 +569,14 @@ impl ChassisProfile {
             requires_0x07c6_rmw: true,
             cume_capable: true,
             uses_charge_modes: true,
+            supports_dds: false,
+            has_ec_webcam_switch: false,
+            has_ec_lightbar_power_reg: false,
+            has_charge_start_reg: false,
+            fan_channel_count: 2,
+            gpu_base_tgp_w: 150,
+            gpu_max_tgp_w: 175,
+            gpu_max_temp_c: 89,
         }
     }
 
@@ -561,6 +587,14 @@ impl ChassisProfile {
             requires_0x07c6_rmw: true,
             cume_capable: true,
             uses_charge_modes: true,
+            supports_dds: true,
+            has_ec_webcam_switch: true,
+            has_ec_lightbar_power_reg: true,
+            has_charge_start_reg: true,
+            fan_channel_count: 2,
+            gpu_base_tgp_w: 0,
+            gpu_max_tgp_w: 0,
+            gpu_max_temp_c: 0,
         }
     }
 
@@ -571,6 +605,14 @@ impl ChassisProfile {
             requires_0x07c6_rmw: true,
             cume_capable: false,
             uses_charge_modes: false,
+            supports_dds: true,
+            has_ec_webcam_switch: true,
+            has_ec_lightbar_power_reg: true,
+            has_charge_start_reg: true,
+            fan_channel_count: 2,
+            gpu_base_tgp_w: 0,
+            gpu_max_tgp_w: 0,
+            gpu_max_temp_c: 0,
         }
     }
 }
