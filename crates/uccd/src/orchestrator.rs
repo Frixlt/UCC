@@ -925,16 +925,37 @@ impl DaemonRuntime {
 
             if backend.platform_backend_name() == "uwcc" {
                 #[cfg(target_os = "linux")]
-                let emitter: Option<Arc<dyn ucc_hardware::UinputEmitter>> =
-                    match ucc_hardware::LinuxUinputEmitter::open_default() {
-                        Ok(em) => Some(Arc::new(em)),
-                        Err(err) => {
+                let emitter: Option<Arc<dyn ucc_hardware::UinputEmitter>> = tokio::select! {
+                    biased;
+                    _ = &mut shutdown_fut => None,
+                    res = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        run_detached_blocking_value(
+                            "uccd-uinput-open",
+                            ucc_hardware::LinuxUinputEmitter::open_default,
+                        ),
+                    ) => match res {
+                        Ok(Ok(Ok(em))) => Some(Arc::new(em)),
+                        Ok(Ok(Err(err))) => {
                             warn!(
                                 "WMI->uinput relay unavailable (/dev/uinput): {err}; continuing /dev/uwcc WMI polling without uinput"
                             );
                             None
                         }
-                    };
+                        Ok(Err(err)) => {
+                            warn!(
+                                "WMI->uinput relay opener failed ({err}); continuing /dev/uwcc WMI polling without uinput"
+                            );
+                            None
+                        }
+                        Err(_) => {
+                            warn!(
+                                "WMI->uinput relay open timed out; continuing /dev/uwcc WMI polling without uinput"
+                            );
+                            None
+                        }
+                    }
+                };
                 #[cfg(not(target_os = "linux"))]
                 let emitter: Option<Arc<dyn ucc_hardware::UinputEmitter>> = None;
 

@@ -128,8 +128,11 @@ async fn default_backend_does_not_report_a_successful_noop_write() {
         .await
         .unwrap();
     let proxy = UccdProxy::new(&client).await.unwrap();
-    let result = proxy.set_display_brightness(37).await;
-    if matches!(result, Ok(true)) {
+    let wrote = proxy
+        .set_display_brightness(37)
+        .await
+        .expect("SetDisplayBrightness RPC must succeed");
+    if wrote {
         assert_eq!(
             proxy.get_display_brightness().await.unwrap(),
             37,

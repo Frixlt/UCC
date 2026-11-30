@@ -588,7 +588,14 @@ impl UccdBackend for LiveUccdBackend {
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
+        if self.is_vendor_unsupported() || self.write_aborted_by_shutdown() {
+            return false;
+        }
         let mut lb = self.lock_mutex(&self.lightbar_ctrl);
+        if self.write_aborted_by_shutdown() {
+            self.lightbar_animating.store(false, Ordering::SeqCst);
+            return false;
+        }
         let started = lb.trigger(force);
         self.set_lightbar_animating(lb.is_animating());
         started
@@ -1561,6 +1568,7 @@ impl UccdBackend for LiveUccdBackend {
             },
             || {
                 self.sensor_data_collection.store(status, Ordering::SeqCst);
+                self.lock_mutex(&self.telemetry).reset_energy_baselines();
             },
         );
     }

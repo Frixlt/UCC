@@ -1002,6 +1002,10 @@ impl LiveUccdBackend {
             }
         }
 
+        if self.write_aborted_by_shutdown() {
+            return ApplyOutcome::Failed;
+        }
+
         // Reconcile charging: always restore any charging fields dirtied by the aborted tx
         // before re-applying `latest.profile`, so unmanaged fields cannot leak on hardware
         // when `latest` manages a different subset of charging fields.
@@ -1066,6 +1070,10 @@ impl LiveUccdBackend {
             }
         }
 
+        if self.write_aborted_by_shutdown() {
+            return ApplyOutcome::Failed;
+        }
+
         // Reconcile Keyboard (no swallowed errors)
         if Self::profile_has_keyboard(&latest.profile) {
             if self.apply_profile_keyboard(&latest.profile, None).is_err() {
@@ -1091,6 +1099,10 @@ impl LiveUccdBackend {
             } else {
                 repair_ok = false;
             }
+        }
+
+        if self.write_aborted_by_shutdown() {
+            return ApplyOutcome::Failed;
         }
 
         if !self.apply_fan_and_device_state_locked(&latest.profile, true) {
@@ -2361,6 +2373,10 @@ impl LiveUccdBackend {
                 }
             }
 
+            if self.write_aborted_by_shutdown() {
+                return self.abort_apply_on_shutdown_locked(&mut undo, &guard);
+            }
+
             *self.write_rw(&self.active_profile) = committed_profile.clone();
             self.apply_fan_and_device_state_locked(&committed_profile, false);
 
@@ -2717,7 +2733,12 @@ impl LiveUccdBackend {
                 ProfileState::TypeC => LightbarPowerMode::TypeC,
                 ProfileState::Bat => LightbarPowerMode::Bat,
             };
-            self.lock_mutex(&self.lightbar_ctrl).set_power_mode(lb_mode);
+            let mut lb = self.lock_mutex(&self.lightbar_ctrl);
+            if self.write_aborted_by_shutdown() {
+                self.lightbar_animating.store(false, Ordering::SeqCst);
+            } else {
+                lb.set_power_mode(lb_mode);
+            }
         }
         if !defer_temp_transition_side_effects && (force_apply || effective_changed) {
             *self.lock_mutex(&self.last_effective_mode) = Some(effective_mode);
@@ -2735,7 +2756,9 @@ impl LiveUccdBackend {
         let cpu_overlay_pending =
             *self.lock_mutex(&self.cpu_policy_applied_rev) != Some((pd_rev, side_effect_mode));
         if force_apply || effective_changed_for_side_effects || pd_changed || cpu_overlay_pending {
-            if force_apply || effective_changed_for_side_effects || pd_changed {
+            if (force_apply || effective_changed_for_side_effects || pd_changed)
+                && !self.write_aborted_by_shutdown()
+            {
                 self.power_devices.apply(side_effect_mode.mode_name());
                 *self.lock_mutex(&self.last_power_device_revision) = Some(pd_rev);
                 if prev_pd_rev.is_some() && (pd_changed || effective_changed_for_side_effects) {
@@ -2982,6 +3005,9 @@ impl LiveUccdBackend {
                             && self.platform.is_available()
                         {
                             let _guard = self.lock_mutex(&self.hw_reconcile_lock);
+                            if self.write_aborted_by_shutdown() {
+                                return true;
+                            }
                             if self.read_rw(&self.active_profile).id == fallback_profile.id {
                                 let init_tdps = self.lock_mutex(&self.initial_tdp_defaults).clone();
                                 let channels = prev_active
@@ -2990,6 +3016,9 @@ impl LiveUccdBackend {
                                     .min(self.capabilities.tdp_channels);
                                 let mut updated_any = false;
                                 for idx in 0..channels {
+                                    if self.write_aborted_by_shutdown() {
+                                        return true;
+                                    }
                                     let fallback_w = init_tdps
                                         .as_ref()
                                         .and_then(|v| v.get(idx).copied().flatten())

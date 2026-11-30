@@ -807,8 +807,13 @@ async fn ta_04_startup_state_and_no_silent_rejection_during_activation() {
     // Simulate active startup window while a caller mutates a setting: must wait & succeed instead of silent false.
     backend.set_activation_pending(true);
     let b_setter = Arc::clone(&backend);
-    let setter = tokio::task::spawn_blocking(move || b_setter.set_water_cooler_fan_speed(42));
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let setter = tokio::task::spawn_blocking(move || {
+        let _ = entered_tx.send(());
+        b_setter.set_water_cooler_fan_speed(42)
+    });
+    entered_rx.await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
     backend.set_activation_pending(false);
     assert!(
         setter.await.unwrap(),

@@ -314,13 +314,27 @@ fn t_daemon_10_unsupported_vendor_runs_passive_mode_zero_writes() {
 
 #[test]
 fn t_daemon_11_read_rpcs_avoid_unwrap_lock_poison_panics() {
-    let backend_src =
-        std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/backend.rs"))
-            .unwrap();
-    let unwrap_count = backend_src.matches(".unwrap()").count();
+    let src_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = vec![src_dir.join("backend.rs")];
+    let backend_dir = src_dir.join("backend");
+    for entry in std::fs::read_dir(&backend_dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            files.push(path);
+        }
+    }
+    assert!(
+        files.len() >= 2,
+        "expected src/backend.rs and src/backend/*.rs modules to be scanned"
+    );
+    let mut unwrap_count = 0usize;
+    for path in &files {
+        let src = std::fs::read_to_string(path).unwrap();
+        unwrap_count += src.matches(".unwrap()").count();
+    }
     assert!(
         unwrap_count <= 5,
-        "crates/uccd/src/backend.rs still has {unwrap_count} raw .unwrap() calls on locks/state that cause cascading panics after worker unwind (ISSUE-19)"
+        "crates/uccd/src/backend{{.rs,/*.rs}} still has {unwrap_count} raw .unwrap() calls on locks/state that cause cascading panics after worker unwind (ISSUE-19)"
     );
 }
 

@@ -162,12 +162,14 @@ impl MockLogindManager {
 
     async fn inhibit(
         &self,
-        _what: String,
+        what: String,
         _who: String,
         _why: String,
         _mode: String,
     ) -> zbus::fdo::Result<OwnedFd> {
-        self.inhibit_calls.fetch_add(1, Ordering::SeqCst);
+        if what == "handle-lid-switch" {
+            self.inhibit_calls.fetch_add(1, Ordering::SeqCst);
+        }
         let file = std::fs::File::open("/dev/null")
             .map_err(|e| zbus::fdo::Error::Failed(format!("open /dev/null failed: {e}")))?;
         Ok(OwnedFd::from(std::os::fd::OwnedFd::from(file)))
@@ -256,7 +258,6 @@ async fn n01_lid_close_on_battery_invokes_logind_suspend() {
     {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    tokio::time::sleep(Duration::from_millis(30)).await;
 
     // Emit LidClosed = true on mock org.freedesktop.login1.Manager.
     lid_closed.store(true, Ordering::SeqCst);

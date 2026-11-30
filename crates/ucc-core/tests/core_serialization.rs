@@ -14,13 +14,13 @@ fn legacy_profile_rejects_negative_core_ids() {
 #[test]
 fn legacy_profile_never_shifts_tdp_slot_by_filtering_entries() {
     let doc = r#"{"id":"p","name":"P","odmPowerLimits":{"tdpValues":[45,0,80]}}"#;
-    if let Ok(profile) = LegacyProfileDto::parse_json(doc) {
-        assert_eq!(
-            profile.odm_power_limits,
-            [45, 0, 80],
-            "PL4 silently moved into PL2"
-        );
-    }
+    assert!(
+        matches!(
+            LegacyProfileDto::parse_json(doc),
+            Err(ucc_core::CoreError::Validation(ValidationError::InvalidTdp(0)))
+        ),
+        "zero TDP entry must fail validation rather than being filtered out or rejected for another reason"
+    );
 }
 
 #[test]

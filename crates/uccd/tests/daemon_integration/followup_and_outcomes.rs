@@ -575,14 +575,24 @@ async fn m8_outcomes_stale_revision_rollback_does_not_overwrite_winner() {
     release.send(()).unwrap();
     handoff_wait_gate(rollback_entered).await;
     let winner_id = winner.id.clone();
+    let winner_conn = session_conn().await;
     let winner_task = tokio::spawn(async move {
-        let c = session_conn().await;
-        uccd_proxy(&c, name)
+        uccd_proxy(&winner_conn, name)
             .await
             .set_active_profile(&winner_id)
             .await
     });
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Deterministically wait until `winner_task` has entered Phase 2 and written TDP 62
+    // before releasing the stale rollback (eliminates fixed-sleep flake under load).
+    let winner_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while platform.read_tdp(0).ok() != Some(62) && std::time::Instant::now() < winner_deadline {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert_eq!(
+        platform.read_tdp(0).ok(),
+        Some(62),
+        "winner_task did not enter Phase 2 before rollback release"
+    );
     release_rollback.send(()).unwrap();
     assert!(winner_task.await.unwrap().unwrap());
     assert_eq!(platform.read_tdp(0).unwrap(), 62);

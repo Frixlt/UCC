@@ -207,7 +207,7 @@ fn run_check(settings_path: &str, caps_path: &str) -> Result<Value, String> {
                             .ok_or_else(|| {
                                 format!("Invalid speed in customFanProfiles.{id}.{curve_key}")
                             })?;
-                        if !(0..=150).contains(&temp) || !(0..=max_speed).contains(&speed) {
+                        if !(-20..=150).contains(&temp) || !(0..=max_speed).contains(&speed) {
                             return Err(format!(
                                 "Out-of-range fan point ({temp}, {speed}) in customFanProfiles.{id}.{curve_key}"
                             ));

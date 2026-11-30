@@ -1642,6 +1642,10 @@ impl LiveUccdBackend {
         let lightbar_started = Instant::now();
         if let Some(ref lb_cfg) = lb_val {
             let mut lb = self.lock_mutex(&self.lightbar_ctrl);
+            if self.write_aborted_by_shutdown() {
+                self.lightbar_animating.store(false, Ordering::SeqCst);
+                return;
+            }
             let _ = lb.configure(lb_cfg);
             self.set_lightbar_animating(lb.is_animating());
         }
@@ -1930,11 +1934,26 @@ impl LiveUccdBackend {
             && !self.write_aborted_by_shutdown()
         {
             let mut lb = self.lock_mutex(&self.lightbar_ctrl);
-            let _ = lb.on_resume();
-            self.set_lightbar_animating(lb.is_animating());
+            if self.write_aborted_by_shutdown() {
+                self.lightbar_animating.store(false, Ordering::SeqCst);
+            } else {
+                let _ = lb.on_resume();
+                self.set_lightbar_animating(lb.is_animating());
+            }
         }
         if !self.is_lid_closed() {
             self.restore_lid_lighting();
+            if !ucc_config::is_read_only_preview()
+                && !self.is_vendor_unsupported()
+                && !self.write_aborted_by_shutdown()
+            {
+                let mut kb = self.lock_mutex(&self.keyboard_ctrl);
+                if !self.write_aborted_by_shutdown() && !self.is_lid_closed() {
+                    self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
+                    let _ = kb.on_resume();
+                    self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
+                }
+            }
         }
         self.restore_fn_lock_from_settings();
         self.sync_mode_button_ec_enable(false);
