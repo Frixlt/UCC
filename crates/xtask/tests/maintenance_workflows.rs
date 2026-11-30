@@ -1145,4 +1145,49 @@ fn deployment_and_desktop_restore_reject_fifo_without_blocking() {
         err.contains("non-regular"),
         "expected non-regular file rejection for FIFO, got: {err}"
     );
+
+    // Exercise DesktopTransition::restore() directly, which enters copy_regular_file_atomic() ->
+    // open_regular_file_nofollow() without a prior symlink_metadata().is_file() check and
+    // relies on O_NONBLOCK to avoid blocking indefinitely on a FIFO.
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let state_dir = tmp.path().join("nested/state");
+    let rel = ".config/autostart/control-center.desktop";
+    let state_fifo = state_dir.join("files").join(rel);
+    fs::create_dir_all(state_fifo.parent().unwrap()).unwrap();
+    let fifo_status = Command::new("mkfifo")
+        .arg(&state_fifo)
+        .status()
+        .expect("mkfifo should be available on unix");
+    assert!(fifo_status.success(), "mkfifo for restore state failed");
+    fs::write(
+        state_dir.join("state.json"),
+        serde_json::to_string_pretty(&json!({
+            "phase": "quiesced",
+            "source": tmp.path().display().to_string(),
+            "oldUnits": [],
+            "files": { rel: true }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let (tx2, rx2) = mpsc::channel();
+    let state_dir_clone = state_dir.clone();
+    let home_clone = home.clone();
+    std::thread::spawn(move || {
+        let runner = RecordingRunner::default();
+        let transition =
+            DesktopTransition::new(&state_dir_clone, &home_clone, &runner).without_user_unit_dir();
+        let _ = tx2.send(transition.restore());
+    });
+
+    let restore_err = rx2
+        .recv_timeout(Duration::from_secs(2))
+        .expect("DesktopTransition::restore blocked on FIFO (O_NONBLOCK regression)")
+        .expect_err("FIFO in restore state must be rejected");
+    assert!(
+        restore_err.contains("non-regular"),
+        "expected non-regular file rejection from restore(), got: {restore_err}"
+    );
 }

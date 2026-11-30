@@ -174,20 +174,26 @@ fn t_pkg_08_systemd_units_and_hardware_helper_dmi_gate() {
 
     let tray_svc =
         std::fs::read_to_string(root.join("packaging/systemd/ucc-desktop-tray.service")).unwrap();
-    for directive in [
-        "PrivateTmp=yes",
-        "NoNewPrivileges=yes",
-        "LockPersonality=yes",
-        "RestrictNamespaces=yes",
-    ] {
-        let active_directive = tray_svc
-            .lines()
-            .map(str::trim)
-            .any(|line| !line.starts_with('#') && line == directive);
-        assert!(
-            !active_directive,
-            "ucc-desktop-tray.service must not enable {directive} (breaks child ucc-gui X11/pkexec/Flatpak)"
-        );
+    let forbidden_keys = [
+        "PrivateTmp",
+        "NoNewPrivileges",
+        "LockPersonality",
+        "RestrictNamespaces",
+    ];
+    for line in tray_svc.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some((key, val)) = line.split_once('=') {
+            let key = key.trim();
+            if forbidden_keys.contains(&key) {
+                let norm = val.trim().to_ascii_lowercase();
+                assert!(
+                    matches!(norm.as_str(), "no" | "false" | "0" | "off"),
+                    "ucc-desktop-tray.service must not enable {key}={val} (breaks child ucc-gui X11/pkexec/Flatpak)"
+                );
+            }
+        }
     }
 }
 

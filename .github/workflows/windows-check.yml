@@ -77,6 +77,7 @@ jobs:
       # Restricted to currently Windows-clean crates; ucc-hardware (and ucc-lighting/uccd
       # via ucc-hardware) still has unconditional Unix modules in crates/ucc-hardware/src/lib.rs.
       - name: Clippy on Windows MSVC
+        shell: bash
         run: cargo clippy -p ucc-core -p ucc-config -p ucc-dbus --all-targets --target x86_64-pc-windows-msvc --locked -- -D warnings
       - name: Test portable crates on Windows MSVC
         run: cargo test -p ucc-core -p ucc-config -p ucc-dbus --target x86_64-pc-windows-msvc --locked --no-fail-fast

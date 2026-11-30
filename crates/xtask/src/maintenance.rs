@@ -453,6 +453,10 @@ impl<R: io::Read, W: io::Write> io::Read for TeeReader<R, W> {
 }
 
 fn create_private_dir(path: &Path, ctx: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("{ctx} parent {}: {e}", parent.display()))?;
+    }
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
