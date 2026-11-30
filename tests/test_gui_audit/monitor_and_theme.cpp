@@ -201,8 +201,13 @@ void GuiAudit::pageEntranceFinishesAfterRapidNavigation() {
     auto *animation=overlay->findChild<QVariantAnimation*>("pageEntranceAnimation");QVERIFY(animation);
     QCoreApplication::processEvents();
     QTRY_VERIFY_WITH_TIMEOUT(!overlay->isVisible() && animation->state()==QAbstractAnimation::Stopped,1500);
+    bool startedVisible=false;
+    QMetaObject::Connection startConn=QObject::connect(animation,&QAbstractAnimation::stateChanged,&window,[&](QAbstractAnimation::State state) {
+      if(state==QAbstractAnimation::Running && overlay->isVisible()) startedVisible=true;
+    });
     navigation->setCurrentRow(1);
-    QTRY_VERIFY_WITH_TIMEOUT(overlay->isVisible(),500);QCOMPARE(animation->state(),QAbstractAnimation::Running);
+    QTRY_VERIFY_WITH_TIMEOUT(startedVisible,1000);
+    QObject::disconnect(startConn);
     QVERIFY(overlay->testAttribute(Qt::WA_TransparentForMouseEvents));
     QSignalSpy finishedSpy(animation,&QAbstractAnimation::finished);
     navigation->setCurrentRow(2);navigation->setCurrentRow(3);navigation->setCurrentRow(5);
@@ -276,12 +281,22 @@ void GuiAudit::entranceCanBeDisabledAndPreservesEditorFocus() {
     qputenv("UCC_REDUCED_MOTION","0");
     auto *combo=window.findChild<QComboBox*>("profileName");QVERIFY(combo);
     combo->setFocus();auto *focused=QApplication::focusWidget();QVERIFY(focused);
-    combo->setCurrentIndex(0);QTRY_VERIFY_WITH_TIMEOUT(overlay->isVisible(),500);
-    QCOMPARE(QApplication::focusWidget(),focused);
+    auto *animation=overlay->findChild<QVariantAnimation*>("pageEntranceAnimation");QVERIFY(animation);
+    bool startedVisible=false;
+    bool focusPreservedOnStart=false;
+    QMetaObject::Connection startConn=QObject::connect(animation,&QAbstractAnimation::stateChanged,&window,[&](QAbstractAnimation::State state) {
+      if(state==QAbstractAnimation::Running && !startedVisible) {
+        startedVisible=overlay->isVisible();
+        focusPreservedOnStart=(QApplication::focusWidget()==focused);
+      }
+    });
+    combo->setCurrentIndex(0);
+    QTRY_VERIFY_WITH_TIMEOUT(startedVisible,1000);
+    QObject::disconnect(startConn);
+    QVERIFY(focusPreservedOnStart);
     const QString output=qEnvironmentVariable("UCC_SCREENSHOT_DIR");
     if(!output.isEmpty()) {
       QVERIFY(QDir().mkpath(output));
-      auto *animation=overlay->findChild<QVariantAnimation*>("pageEntranceAnimation");QVERIFY(animation);
       for(int time:{40,110,210}) {
         animation->setCurrentTime(time);
         QVERIFY(window.grab().save(output+QString("/entrance-%1.png").arg(time)));

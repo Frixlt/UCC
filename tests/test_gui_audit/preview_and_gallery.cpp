@@ -5,7 +5,7 @@ void GuiAudit::aboutLoggingPreferenceAndFolderAction() {
     control("TestVisualFixture");ucc::MainWindow window;window.resize(1024,768);window.show();
     auto *aboutBtn=window.findChild<QPushButton*>("aboutNavigation");QVERIFY(aboutBtn);
     QTest::mouseClick(aboutBtn,Qt::LeftButton);
-    auto *page=window.findChild<QScrollArea*>("aboutPage");QVERIFY(page);page->verticalScrollBar()->setValue(page->verticalScrollBar()->maximum());QTest::qWait(300);
+    auto *page=window.findChild<QScrollArea*>("aboutPage");QVERIFY(page);page->verticalScrollBar()->setValue(page->verticalScrollBar()->maximum());QCoreApplication::processEvents();
     auto *toggle=page->findChild<QCheckBox*>("saveApplicationLogs");auto *open=page->findChild<QPushButton*>("openLogsDirectory");QVERIFY(toggle);QVERIFY(open);
     QCOMPARE(toggle->parentWidget()->objectName(),QString("card"));
     QCOMPARE(page->findChild<QLabel*>("logsDirectoryPath")->font().pixelSize(),12);
@@ -29,7 +29,7 @@ void GuiAudit::aboutLoggingPreferenceAndFolderAction() {
 void GuiAudit::aboutBuildCreditsAndBundledLicense() {
     control("TestVisualFixture");ucc::MainWindow window;window.resize(1024,768);window.show();
     auto *aboutBtn=window.findChild<QPushButton*>("aboutNavigation");QVERIFY(aboutBtn);
-    QCOMPARE(aboutBtn->text(),QString("About"));QTest::mouseClick(aboutBtn,Qt::LeftButton);QTest::qWait(300);
+    QCOMPARE(aboutBtn->text(),QString("About"));QTest::mouseClick(aboutBtn,Qt::LeftButton);QCoreApplication::processEvents();
     auto *page=window.findChild<QScrollArea*>("aboutPage");QVERIFY(page);
     QCOMPARE(window.findChild<QLabel*>("aboutMark")->text(),QString("ucc-rs"));
     QCOMPARE(window.findChild<QLabel*>("aboutVersion")->text(),QString(UCC_VERSION));
