@@ -564,6 +564,7 @@ impl BluezCoolerClient {
             )
             .await?;
 
+        let mut cleanup_guard = ConnectCleanupGuard::new(dev_proxy.clone());
         match tokio::time::timeout(BLUEZ_CONNECT_TIMEOUT, dev_proxy.call_method("Connect", &()))
             .await
         {
@@ -574,11 +575,14 @@ impl BluezCoolerClient {
                     dev_proxy.call_method("Disconnect", &()),
                 )
                 .await;
+                cleanup_guard.disarm();
                 return Err(CoolerError::NotConnected);
             }
-            Ok(Err(_)) => return Err(CoolerError::NotConnected),
+            Ok(Err(_)) => {
+                cleanup_guard.disarm();
+                return Err(CoolerError::NotConnected);
+            }
         }
-        let mut cleanup_guard = ConnectCleanupGuard::new(dev_proxy.clone());
 
         let deadline = tokio::time::Instant::now() + gatt_timeout;
         let (mut tx_opt, mut rx_opt) = (cooler.tx_char_path.clone(), cooler.rx_char_path.clone());

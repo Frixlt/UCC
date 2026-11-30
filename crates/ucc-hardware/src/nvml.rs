@@ -370,6 +370,24 @@ impl NvApiState {
         self.attempted && self._lib.is_none()
     }
 
+    fn reset_session(&mut self) {
+        if self._lib.is_some() {
+            if let Some(unload) = self.fn_unload.take() {
+                unsafe {
+                    let _ = unload();
+                }
+            }
+        }
+        self.fn_unload = None;
+        self.fn_get_voltage = None;
+        self.fn_get_bus_id = None;
+        self.fn_get_bus_slot_id = None;
+        self.gpu_handles.clear();
+        self.bus_slot_handles.clear();
+        self._lib = None;
+        self.attempted = false;
+    }
+
     fn ensure_initialized(&mut self) {
         if self._lib.is_some() && !self.gpu_handles.is_empty() {
             return;
@@ -1052,6 +1070,10 @@ impl NvmlWrapper {
                 let _ = (self.fn_shutdown)();
             }
         }
+        self.nvapi
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset_session();
     }
 
     fn reset_nvml_session(&self) {
