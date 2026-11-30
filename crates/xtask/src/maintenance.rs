@@ -418,8 +418,16 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
             {
                 let target = fs::read_link(&src_path)
                     .map_err(|e| format!("read_link failed on {}: {e}", src_path.display()))?;
-                std::os::unix::fs::symlink(&target, &dst_path)
-                    .map_err(|e| format!("symlink failed on {}: {e}", dst_path.display()))?;
+                let tmp = unique_temp_path(&dst_path);
+                std::os::unix::fs::symlink(&target, &tmp)
+                    .map_err(|e| format!("symlink failed on {}: {e}", tmp.display()))?;
+                if let Err(e) = fs::rename(&tmp, &dst_path) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(format!(
+                        "symlink replace failed on {}: {e}",
+                        dst_path.display()
+                    ));
+                }
             }
         } else if meta.is_dir() {
             copy_dir_recursive(&src_path, &dst_path)?;
@@ -471,7 +479,33 @@ fn create_private_dir(path: &Path, ctx: &str) -> Result<(), String> {
 }
 
 fn copy_private_regular_file(src: &Path, dst: &Path) -> Result<(), String> {
-    copy_private_regular_file_with_sha256(src, dst).map(|_| ())
+    let (mut src_file, _) = open_regular_file_nofollow(src, "opening for private copy", "copy")?;
+    let tmp = unique_temp_path(dst);
+    let mut dst_opts = fs::OpenOptions::new();
+    dst_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        dst_opts.mode(0o600).custom_flags(o_nofollow_flag());
+    }
+    let mut dst_file = dst_opts
+        .open(&tmp)
+        .map_err(|e| format!("Failed creating private copy {}: {e}", tmp.display()))?;
+    if let Err(e) = io::copy(&mut src_file, &mut dst_file).and_then(|_| dst_file.sync_all()) {
+        drop(dst_file);
+        let _ = fs::remove_file(&tmp);
+        return Err(format!(
+            "Failed copying {} to {}: {e}",
+            src.display(),
+            dst.display()
+        ));
+    }
+    drop(dst_file);
+    if let Err(e) = fs::rename(&tmp, dst) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Failed replacing {}: {e}", dst.display()));
+    }
+    Ok(())
 }
 
 fn copy_private_regular_file_with_sha256(src: &Path, dst: &Path) -> Result<String, String> {
@@ -1158,9 +1192,9 @@ pub fn prepare_deployment(
     let qip = run_checked(runner, "pacman", &["-Qip", &package_str], &[])?;
     write_private_file(&bundle.join("package-info.txt"), &qip.stdout, 0o600)?;
 
-    fs::copy(&args.normal_tests, bundle.join("normal-tests.xml"))
+    copy_private_regular_file(&args.normal_tests, &bundle.join("normal-tests.xml"))
         .map_err(|e| format!("Copy normal-tests.xml failed: {e}"))?;
-    fs::copy(&args.preview_tests, bundle.join("preview-tests.xml"))
+    copy_private_regular_file(&args.preview_tests, &bundle.join("preview-tests.xml"))
         .map_err(|e| format!("Copy preview-tests.xml failed: {e}"))?;
 
     let manifest = json!({
@@ -1327,7 +1361,7 @@ impl<'a> DeploymentManager<'a> {
         write_private_file(&target, &content, 0o600)
     }
 
-    pub fn verify_bundle(&self) -> Result<(Value, PathBuf), String> {
+    fn verify_bundle_preflight(&self) -> Result<(Value, PathBuf, String), String> {
         let manifest = read_json_value(&self.bundle.join("deployment.json"))?;
         let name = manifest
             .get("package")
@@ -1344,11 +1378,9 @@ impl<'a> DeploymentManager<'a> {
         let expected_sha = manifest
             .get("packageSha256")
             .and_then(Value::as_str)
-            .ok_or("Missing packageSha256 in deployment.json")?;
-        if meta.file_type().is_symlink()
-            || !meta.is_file()
-            || file_sha256(&package)? != expected_sha
-        {
+            .ok_or("Missing packageSha256 in deployment.json")?
+            .to_string();
+        if meta.file_type().is_symlink() || !meta.is_file() {
             return Err("Package checksum mismatch".to_string());
         }
 
@@ -1361,7 +1393,7 @@ impl<'a> DeploymentManager<'a> {
                 .get("path")
                 .and_then(Value::as_str)
                 .ok_or("Missing input path")?;
-            let expected = item
+            let _expected = item
                 .get("sha256")
                 .and_then(Value::as_str)
                 .ok_or("Missing input sha256")?;
@@ -1373,11 +1405,12 @@ impl<'a> DeploymentManager<'a> {
                     "Refusing symlink or non-regular input file: {path_str}"
                 ));
             }
-            if file_sha256(&resolved_input)? != expected {
-                return Err(format!("Source configuration changed: {path_str}"));
-            }
         }
 
+        Ok((manifest, package, expected_sha))
+    }
+
+    fn verify_host_clean_for_first_install(&self) -> Result<(), String> {
         if run_unchecked(self.runner, "pacman", &["-Q", PACKAGE_NAME])?.status == 0 {
             return Err(
                 "This first-install tool refuses to overwrite an installed UCC package".to_string(),
@@ -1389,119 +1422,142 @@ impl<'a> DeploymentManager<'a> {
                     .to_string(),
             );
         }
+        Ok(())
+    }
 
+    pub fn verify_bundle(&self) -> Result<(Value, PathBuf), String> {
+        let (manifest, package, expected_sha) = self.verify_bundle_preflight()?;
+        if file_sha256(&package)? != expected_sha {
+            return Err("Package checksum mismatch".to_string());
+        }
+        if let Some(inputs) = manifest.get("inputs").and_then(Value::as_array) {
+            for item in inputs {
+                let path_str = item
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .ok_or("Missing input path")?;
+                let expected = item
+                    .get("sha256")
+                    .and_then(Value::as_str)
+                    .ok_or("Missing input sha256")?;
+                let resolved_input = self.path(path_str)?;
+                if file_sha256(&resolved_input)? != expected {
+                    return Err(format!("Source configuration changed: {path_str}"));
+                }
+            }
+        }
+        self.verify_host_clean_for_first_install()?;
         Ok((manifest, package))
     }
 
     pub fn install(&mut self) -> Result<PathBuf, String> {
-        let (manifest, package) = self.verify_bundle()?;
-        let expected_pkg_sha = manifest
-            .get("packageSha256")
-            .and_then(Value::as_str)
-            .ok_or("Missing packageSha256 in deployment.json")?;
+        let (manifest, package, expected_pkg_sha) = self.verify_bundle_preflight()?;
+        self.verify_host_clean_for_first_install()?;
         let pkg_filename = package.file_name().ok_or("Invalid package filename")?;
         let stamp = format_utc_stamp(unix_secs_now());
         let short_hash: String = expected_pkg_sha.chars().take(8).collect();
         let deployments_root = self.path("/var/lib/ucc/deployments")?;
-        fs::create_dir_all(&deployments_root).map_err(|e| {
-            format!(
-                "Failed creating deployments root {}: {e}",
-                deployments_root.display()
-            )
-        })?;
         let backup = deployments_root.join(format!("{stamp}-{short_hash}"));
         create_private_dir(&backup, "Failed creating backup")?;
-        self.backup = Some(backup.clone());
 
         let private_package = backup.join(pkg_filename);
-        let copied_sha = copy_private_regular_file_with_sha256(&package, &private_package)?;
-        if copied_sha != expected_pkg_sha {
-            let _ = fs::remove_file(&private_package);
-            return Err("Copied package checksum mismatch".to_string());
-        }
-
-        let mut units = BTreeMap::new();
-        for unit in OLD_UNITS.iter().chain(NEW_UNITS.iter()) {
-            let active = run_unchecked(self.runner, "systemctl", &["is-active", unit])?
-                .stdout
-                .trim()
-                .to_string();
-            let enabled = run_unchecked(self.runner, "systemctl", &["is-enabled", unit])?
-                .stdout
-                .trim()
-                .to_string();
-            units.insert((*unit).to_string(), UnitSnapshot { active, enabled });
-        }
-
-        self.state = Some(DeploymentState {
-            phase: "prepared".to_string(),
-            package: PACKAGE_NAME.to_string(),
-            manifest: manifest.clone(),
-            package_installed: false,
-            package_install_started: false,
-            services_touched: false,
-            units,
-        });
-
-        for dir_abs in ["/etc/tcc", "/etc/ucc"] {
-            let source = self.path(dir_abs)?;
-            if source.is_dir() {
-                copy_dir_recursive(&source, &backup.join(dir_abs.trim_start_matches('/')))?;
+        let stage_result: Result<(), String> = (|| {
+            let copied_sha = copy_private_regular_file_with_sha256(&package, &private_package)?;
+            if copied_sha != expected_pkg_sha {
+                return Err("Package checksum mismatch".to_string());
             }
-        }
-        if let Some(inputs) = manifest.get("inputs").and_then(Value::as_array) {
-            let backup_inputs_root = backup.join("inputs");
-            fs::create_dir_all(&backup_inputs_root)
-                .map_err(|e| format!("mkdir backup inputs failed: {e}"))?;
-            set_dir_mode(&backup_inputs_root, 0o700)?;
-            let canonical_inputs_root = fs::canonicalize(&backup_inputs_root).map_err(|e| {
-                format!(
-                    "Failed resolving backup inputs dir {}: {e}",
-                    backup_inputs_root.display()
-                )
-            })?;
-            for item in inputs {
-                if let Some(p) = item.get("path").and_then(Value::as_str) {
-                    let rel = Self::sanitize_root_relative_path(p)?;
-                    let src = self.path(p)?;
-                    let src_meta = fs::symlink_metadata(&src)
-                        .map_err(|e| format!("Stat failed for {}: {e}", src.display()))?;
-                    if src_meta.file_type().is_symlink() || !src_meta.is_file() {
-                        return Err(format!(
-                            "Refusing to back up non-regular or symlink input: {p}"
-                        ));
-                    }
-                    let dst = backup_inputs_root.join(&rel);
-                    let mut cur = canonical_inputs_root.clone();
-                    for comp in rel.components() {
-                        cur.push(comp);
-                        if let Ok(meta) = fs::symlink_metadata(&cur) {
-                            if meta.file_type().is_symlink() {
+
+            for dir_abs in ["/etc/tcc", "/etc/ucc"] {
+                let source = self.path(dir_abs)?;
+                if source.is_dir() {
+                    copy_dir_recursive(&source, &backup.join(dir_abs.trim_start_matches('/')))?;
+                }
+            }
+            if let Some(inputs) = manifest.get("inputs").and_then(Value::as_array) {
+                let backup_inputs_root = backup.join("inputs");
+                create_private_dir(&backup_inputs_root, "mkdir backup inputs failed")?;
+                let canonical_inputs_root = fs::canonicalize(&backup_inputs_root).map_err(|e| {
+                    format!(
+                        "Failed resolving backup inputs dir {}: {e}",
+                        backup_inputs_root.display()
+                    )
+                })?;
+                for item in inputs {
+                    if let Some(p) = item.get("path").and_then(Value::as_str) {
+                        let expected_sha = item
+                            .get("sha256")
+                            .and_then(Value::as_str)
+                            .ok_or("Missing input sha256")?;
+                        let rel = Self::sanitize_root_relative_path(p)?;
+                        let src = self.path(p)?;
+                        let dst = backup_inputs_root.join(&rel);
+                        let mut cur = canonical_inputs_root.clone();
+                        for comp in rel.components() {
+                            cur.push(comp);
+                            if let Ok(meta) = fs::symlink_metadata(&cur) {
+                                if meta.file_type().is_symlink() {
+                                    return Err(format!(
+                                        "Refusing to write backup through symlink: {}",
+                                        cur.display()
+                                    ));
+                                }
+                            }
+                        }
+                        if let Some(parent) = dst.parent() {
+                            fs::create_dir_all(parent)
+                                .map_err(|e| format!("mkdir backup input failed: {e}"))?;
+                            let canonical_parent = fs::canonicalize(parent).map_err(|e| {
+                                format!("Failed resolving backup parent {}: {e}", parent.display())
+                            })?;
+                            if !canonical_parent.starts_with(&canonical_inputs_root) {
                                 return Err(format!(
-                                    "Refusing to write backup through symlink: {}",
-                                    cur.display()
+                                    "Backup input destination escapes backup/inputs: {p}"
                                 ));
                             }
                         }
-                    }
-                    if let Some(parent) = dst.parent() {
-                        fs::create_dir_all(parent)
-                            .map_err(|e| format!("mkdir backup input failed: {e}"))?;
-                        let canonical_parent = fs::canonicalize(parent).map_err(|e| {
-                            format!("Failed resolving backup parent {}: {e}", parent.display())
-                        })?;
-                        if !canonical_parent.starts_with(&canonical_inputs_root) {
-                            return Err(format!(
-                                "Backup input destination escapes backup/inputs: {p}"
-                            ));
+                        let actual_sha = copy_private_regular_file_with_sha256(&src, &dst)
+                            .map_err(|e| {
+                                format!("Backup copy failed for {}: {e}", src.display())
+                            })?;
+                        if actual_sha != expected_sha {
+                            return Err(format!("Source configuration changed: {p}"));
                         }
                     }
-                    copy_private_regular_file(&src, &dst)
-                        .map_err(|e| format!("Backup copy failed for {}: {e}", src.display()))?;
                 }
             }
+
+            let mut units = BTreeMap::new();
+            for unit in OLD_UNITS.iter().chain(NEW_UNITS.iter()) {
+                let active = run_unchecked(self.runner, "systemctl", &["is-active", unit])?
+                    .stdout
+                    .trim()
+                    .to_string();
+                let enabled = run_unchecked(self.runner, "systemctl", &["is-enabled", unit])?
+                    .stdout
+                    .trim()
+                    .to_string();
+                units.insert((*unit).to_string(), UnitSnapshot { active, enabled });
+            }
+
+            self.backup = Some(backup.clone());
+            self.state = Some(DeploymentState {
+                phase: "prepared".to_string(),
+                package: PACKAGE_NAME.to_string(),
+                manifest: manifest.clone(),
+                package_installed: false,
+                package_install_started: false,
+                services_touched: false,
+                units,
+            });
+            self.save()
+        })();
+
+        if let Err(err) = stage_result {
+            let _ = fs::remove_dir_all(&backup);
+            self.backup = None;
+            self.state = None;
+            return Err(err);
         }
-        self.save()?;
 
         let install_res = self.perform_install_steps(&private_package);
         if let Err(err) = install_res {
@@ -2272,6 +2328,7 @@ pub struct ParserCheckReport {
 }
 
 struct JsonScanner<'a> {
+    input: &'a str,
     bytes: &'a [u8],
     pos: usize,
 }
@@ -2279,6 +2336,7 @@ struct JsonScanner<'a> {
 impl<'a> JsonScanner<'a> {
     fn new(input: &'a str) -> Self {
         Self {
+            input,
             bytes: input.as_bytes(),
             pos: 0,
         }
@@ -2292,42 +2350,45 @@ impl<'a> JsonScanner<'a> {
         }
     }
 
-    fn parse_string(&mut self) -> Result<String, String> {
+    fn parse_string(&mut self) -> Result<std::borrow::Cow<'a, str>, String> {
         self.skip_ws();
         if self.bytes.get(self.pos) != Some(&b'"') {
             return Err("Expected JSON string".to_string());
         }
         self.pos += 1;
         let start = self.pos;
-        let mut decoded = String::new();
+        let mut decoded: Option<String> = None;
         let mut raw_from = start;
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
             if b == b'"' {
-                let tail = std::str::from_utf8(&self.bytes[raw_from..self.pos])
-                    .map_err(|_| "Invalid UTF-8 in JSON string".to_string())?;
-                decoded.push_str(tail);
+                let tail = &self.input[raw_from..self.pos];
                 self.pos += 1;
-                return Ok(decoded);
+                return Ok(match decoded {
+                    None => std::borrow::Cow::Borrowed(tail),
+                    Some(mut s) => {
+                        s.push_str(tail);
+                        std::borrow::Cow::Owned(s)
+                    }
+                });
             }
             if b == b'\\' {
-                let chunk = std::str::from_utf8(&self.bytes[raw_from..self.pos])
-                    .map_err(|_| "Invalid UTF-8 in JSON string".to_string())?;
-                decoded.push_str(chunk);
+                let buf = decoded.get_or_insert_with(String::new);
+                buf.push_str(&self.input[raw_from..self.pos]);
                 self.pos += 1;
                 let esc = *self
                     .bytes
                     .get(self.pos)
                     .ok_or("Unterminated escape in JSON string")?;
                 match esc {
-                    b'"' => decoded.push('"'),
-                    b'\\' => decoded.push('\\'),
-                    b'/' => decoded.push('/'),
-                    b'b' => decoded.push('\x08'),
-                    b'f' => decoded.push('\x0c'),
-                    b'n' => decoded.push('\n'),
-                    b'r' => decoded.push('\r'),
-                    b't' => decoded.push('\t'),
+                    b'"' => buf.push('"'),
+                    b'\\' => buf.push('\\'),
+                    b'/' => buf.push('/'),
+                    b'b' => buf.push('\x08'),
+                    b'f' => buf.push('\x0c'),
+                    b'n' => buf.push('\n'),
+                    b'r' => buf.push('\r'),
+                    b't' => buf.push('\t'),
                     b'u' => {
                         let hex = self
                             .bytes
@@ -2352,11 +2413,11 @@ impl<'a> JsonScanner<'a> {
                             }
                             let combined = 0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
                             if let Some(ch) = char::from_u32(combined) {
-                                decoded.push(ch);
+                                buf.push(ch);
                             }
                             self.pos += 10;
                         } else if let Some(ch) = char::from_u32(code) {
-                            decoded.push(ch);
+                            buf.push(ch);
                             self.pos += 4;
                         } else {
                             return Err("Unpaired UTF-16 low surrogate in JSON".to_string());
@@ -2392,34 +2453,47 @@ impl<'a> JsonScanner<'a> {
         Err("Unterminated JSON string".to_string())
     }
 
-    fn scan_value(&mut self, path: &str, duplicates: &mut Vec<String>) -> Result<(), String> {
+    fn scan_value(
+        &mut self,
+        path: &mut String,
+        duplicates: &mut Vec<String>,
+    ) -> Result<(), String> {
         self.skip_ws();
         let b = *self.bytes.get(self.pos).ok_or("Unexpected end of JSON")?;
         match b {
             b'{' => {
                 self.pos += 1;
                 self.skip_ws();
-                let mut seen = BTreeSet::new();
+                let mut seen: std::collections::HashSet<std::borrow::Cow<'a, str>> =
+                    std::collections::HashSet::new();
                 if self.bytes.get(self.pos) == Some(&b'}') {
                     self.pos += 1;
                     return Ok(());
                 }
+                let saved_len = path.len();
                 loop {
                     let key = self.parse_string()?;
-                    let child_path = if path.is_empty() {
-                        key.clone()
-                    } else {
-                        format!("{path}.{key}")
-                    };
-                    if !seen.insert(key) {
-                        duplicates.push(child_path.clone());
-                    }
+                    let is_dup = !seen.insert(key.clone());
                     self.skip_ws();
                     if self.bytes.get(self.pos) != Some(&b':') {
                         return Err("Expected ':' in JSON object".to_string());
                     }
                     self.pos += 1;
-                    self.scan_value(&child_path, duplicates)?;
+                    self.skip_ws();
+                    let next = self.bytes.get(self.pos).copied();
+                    let is_container = matches!(next, Some(b'{' | b'['));
+                    if is_dup || is_container {
+                        if !path.is_empty() {
+                            path.push('.');
+                        }
+                        path.push_str(&key);
+                        if is_dup {
+                            duplicates.push(path.clone());
+                        }
+                    }
+                    let res = self.scan_value(path, duplicates);
+                    path.truncate(saved_len);
+                    res?;
                     self.skip_ws();
                     match self.bytes.get(self.pos) {
                         Some(&b',') => self.pos += 1,
@@ -2438,10 +2512,17 @@ impl<'a> JsonScanner<'a> {
                     self.pos += 1;
                     return Ok(());
                 }
+                let saved_len = path.len();
                 let mut idx = 0_usize;
                 loop {
-                    let child_path = format!("{path}[{idx}]");
-                    self.scan_value(&child_path, duplicates)?;
+                    self.skip_ws();
+                    if matches!(self.bytes.get(self.pos), Some(b'{' | b'[')) {
+                        use std::fmt::Write as _;
+                        let _ = write!(path, "[{idx}]");
+                    }
+                    let res = self.scan_value(path, duplicates);
+                    path.truncate(saved_len);
+                    res?;
                     idx += 1;
                     self.skip_ws();
                     match self.bytes.get(self.pos) {
@@ -2498,7 +2579,8 @@ impl<'a> JsonScanner<'a> {
 fn scan_duplicate_json_keys(input: &str) -> Result<Vec<String>, String> {
     let mut scanner = JsonScanner::new(input);
     let mut duplicates = Vec::new();
-    scanner.scan_value("", &mut duplicates)?;
+    let mut path_buf = String::new();
+    scanner.scan_value(&mut path_buf, &mut duplicates)?;
     scanner.skip_ws();
     if scanner.pos != scanner.bytes.len() {
         return Err("Trailing characters after JSON document".to_string());

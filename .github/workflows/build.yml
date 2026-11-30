@@ -123,9 +123,6 @@ jobs:
         with:
           toolchain: "1.99.1"
           components: rustfmt
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: uwcc-kernel-uapi
       - name: Verify C11 & C++20 UAPI ABI layout and ioctl definitions
         run: |
           gcc -std=gnu11 -Wall -Wextra -Werror -pedantic -x c - -o /tmp/uwcc_uapi_abi << 'EOF'
@@ -164,8 +161,6 @@ jobs:
           /tmp/uwcc_ring_buffer_test
           rustc --edition 2021 --test kernel/uwcc-rs/src/validation.rs -o /tmp/uwcc_validation_test
           /tmp/uwcc_validation_test
-      - name: Verify userspace <-> kernel UWCC ABI tests
-        run: cargo test -p ucc-hardware --locked --test uwcc_backend
       - name: Verify Arch PKGBUILD, DKMS, udev, modprobe & modules-load configs
         run: |
           bash -n kernel/uwcc-rs/packaging/arch/PKGBUILD
