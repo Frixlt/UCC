@@ -16,14 +16,6 @@ let
   # libnvidia-ml.so.1 is loaded via dlopen() at runtime; NixOS exposes it under
   # /run/opengl-driver/lib which is always set up when nvidia drivers are enabled.
   nvidiaLibPath = lib.optionalString hasNvidia "/run/opengl-driver/lib";
-  uccdToolsPath = lib.makeBinPath [
-    pkgs.coreutils
-    pkgs.gawk
-    pkgs.gnugrep
-    pkgs.procps
-    pkgs.util-linux
-    pkgs.which
-  ];
 in
 {
   options.services.uccd = {
@@ -72,11 +64,16 @@ in
     };
 
     systemd.packages = [
-      (pkgs.runCommand "ucc-user-units" { } ''
-        mkdir -p "$out/lib/systemd/user"
-        ln -s "${cfg.package}/lib/systemd/user/ucc-desktop-tray.service"           "$out/lib/systemd/user/ucc-desktop-tray.service"
-        ln -s "${cfg.package}/lib/systemd/user/ucc-session-agent.service"           "$out/lib/systemd/user/ucc-session-agent.service"
-      '')
+      (pkgs.linkFarm "ucc-user-units" [
+        {
+          name = "lib/systemd/user/ucc-desktop-tray.service";
+          path = "${cfg.package}/lib/systemd/user/ucc-desktop-tray.service";
+        }
+        {
+          name = "lib/systemd/user/ucc-session-agent.service";
+          path = "${cfg.package}/lib/systemd/user/ucc-session-agent.service";
+        }
+      ])
     ];
 
     systemd.tmpfiles.rules = [
@@ -115,7 +112,7 @@ in
           "${cfg.package}/bin/uccd --start" + lib.optionalString (cfg.extraArgs != [ ]) " ${extraArgsString}";
         ExecStopPost = "-${cfg.package}/lib/ucc/ucc-hardware --fan-auto";
         Environment = [
-          "PATH=/run/wrappers/bin:/run/current-system/sw/bin:${uccdToolsPath}${nvidiaBinPath}"
+          "PATH=/run/wrappers/bin:/run/current-system/sw/bin${nvidiaBinPath}"
         ]
         ++ lib.optionals hasNvidia [
           "LD_LIBRARY_PATH=${nvidiaLibPath}"

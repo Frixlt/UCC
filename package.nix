@@ -32,6 +32,14 @@ let
             rel = lib.removePrefix "${toString src}/" (toString path);
           in
           lib.cleanSourceFilter path type
+          && (
+            !(lib.hasPrefix "docs/" rel)
+            || lib.elem rel [
+              "docs/BUILDING.md"
+              "docs/COMPARISON.md"
+              "docs/TESTING.md"
+            ]
+          )
           && !(lib.elem rel [
             ".github"
             "AGENTS.md"
@@ -116,11 +124,16 @@ stdenv.mkDerivation {
 
   postBuild = ''
     (cd "$rustSourceRoot" &&
-      cargo build --workspace --bins --release --locked --offline -j "$NIX_BUILD_CORES" --target-dir "$NIX_BUILD_TOP/rust-target")
+      cargo build --workspace --exclude xtask --bins --release --locked --offline -j "$NIX_BUILD_CORES" --target-dir "$NIX_BUILD_TOP/rust-target")
   '';
 
   postInstall = ''
-    "$NIX_BUILD_TOP/rust-target/release/xtask" install-runtime "$out" "$NIX_BUILD_TOP/rust-target/release"
+    for bin in uccd ucc-cli ucc-desktop-tray ucc-session-agent; do
+      install -Dm755 "$NIX_BUILD_TOP/rust-target/release/$bin" "$out/bin/$bin"
+    done
+    for helper in ucc-hardware ucc-sleep ucc-import-check; do
+      install -Dm755 "$NIX_BUILD_TOP/rust-target/release/$helper" "$out/lib/ucc/$helper"
+    done
   '';
 
   dontWrapQtApps = true;
