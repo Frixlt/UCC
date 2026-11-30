@@ -46,25 +46,31 @@ fn system_config_json_path() -> PathBuf {
     }
 }
 
+/// Returns `true` if a filesystem entry exists at `p` without following symlinks,
+/// so dangling symlinks are still detected and passed to the no-follow loader/writer.
+fn entry_exists(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok()
+}
+
 #[cfg(not(windows))]
 fn resolve_user_config_in_base(base: &Path) -> PathBuf {
     let path = base.join(USER_CONFIG_REL_PATH);
-    if path.exists() {
+    if entry_exists(&path) {
         return path;
     }
     let json_path = base.join(USER_CONFIG_JSON_REL_PATH);
-    if json_path.exists() {
+    if entry_exists(&json_path) {
         return json_path;
     }
     if ConfigManager::backup_paths(&path)
         .iter()
-        .any(|b| b.exists())
+        .any(|b| entry_exists(b))
     {
         return path;
     }
     if ConfigManager::backup_paths(&json_path)
         .iter()
-        .any(|b| b.exists())
+        .any(|b| entry_exists(b))
     {
         return json_path;
     }
@@ -79,22 +85,22 @@ pub fn user_config_path() -> Option<PathBuf> {
     {
         let user_dir = crate::platform_paths::default_user_config_dir();
         let json_path = user_dir.join("settings.json");
-        if json_path.exists() {
+        if entry_exists(&json_path) {
             return Some(json_path);
         }
         let plain_path = user_dir.join("settings");
-        if plain_path.exists() {
+        if entry_exists(&plain_path) {
             return Some(plain_path);
         }
         if ConfigManager::backup_paths(&json_path)
             .iter()
-            .any(|b| b.exists())
+            .any(|b| entry_exists(b))
         {
             return Some(json_path);
         }
         if ConfigManager::backup_paths(&plain_path)
             .iter()
-            .any(|b| b.exists())
+            .any(|b| entry_exists(b))
         {
             return Some(plain_path);
         }
@@ -157,16 +163,16 @@ impl ConfigManager {
     /// (`/etc/ucc/settings`) and the `.json` path (`/etc/ucc/settings.json`), preventing
     /// root read/write path splits when `/etc/ucc/settings.json` is the active file on disk.
     pub(crate) fn resolve_system_write_path(sys_path: &Path, sys_json: &Path) -> PathBuf {
-        if sys_path.exists() {
+        if entry_exists(sys_path) {
             return sys_path.to_path_buf();
         }
-        if sys_json.exists() {
+        if entry_exists(sys_json) {
             return sys_json.to_path_buf();
         }
-        if Self::backup_paths(sys_path).iter().any(|b| b.exists()) {
+        if Self::backup_paths(sys_path).iter().any(|b| entry_exists(b)) {
             return sys_path.to_path_buf();
         }
-        if Self::backup_paths(sys_json).iter().any(|b| b.exists()) {
+        if Self::backup_paths(sys_json).iter().any(|b| entry_exists(b)) {
             return sys_json.to_path_buf();
         }
         sys_path.to_path_buf()
@@ -180,7 +186,7 @@ impl ConfigManager {
     /// 4. None (indicating default settings should be generated).
     pub fn resolve_read_path(&self) -> Option<PathBuf> {
         if let Some(ref p) = self.custom_path {
-            if p.exists() || Self::backup_paths(p).iter().any(|b| b.exists()) {
+            if entry_exists(p) || Self::backup_paths(p).iter().any(|b| entry_exists(b)) {
                 return Some(p.clone());
             }
             return None;
@@ -193,7 +199,11 @@ impl ConfigManager {
 
         if !is_root {
             if let Some(user_path) = user_config_path() {
-                if user_path.exists() || Self::backup_paths(&user_path).iter().any(|b| b.exists()) {
+                if entry_exists(&user_path)
+                    || Self::backup_paths(&user_path)
+                        .iter()
+                        .any(|b| entry_exists(b))
+                {
                     return Some(user_path);
                 }
             }
@@ -201,16 +211,22 @@ impl ConfigManager {
 
         let sys_path = system_config_path();
         let sys_json = system_config_json_path();
-        if sys_path.exists() {
+        if entry_exists(&sys_path) {
             return Some(sys_path);
         }
-        if sys_json.exists() {
+        if entry_exists(&sys_json) {
             return Some(sys_json);
         }
-        if Self::backup_paths(&sys_path).iter().any(|b| b.exists()) {
+        if Self::backup_paths(&sys_path)
+            .iter()
+            .any(|b| entry_exists(b))
+        {
             return Some(sys_path);
         }
-        if Self::backup_paths(&sys_json).iter().any(|b| b.exists()) {
+        if Self::backup_paths(&sys_json)
+            .iter()
+            .any(|b| entry_exists(b))
+        {
             return Some(sys_json);
         }
 

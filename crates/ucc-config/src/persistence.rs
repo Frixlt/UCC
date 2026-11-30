@@ -715,19 +715,36 @@ pub fn write_atomic(target_path: impl AsRef<Path>, content: &[u8]) -> Result<(),
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
 
-    // 2. Ensure parent directory exists
-    if !parent.exists() {
-        fs::create_dir_all(parent).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::PermissionDenied {
-                ConfigError::PermissionDenied(format!(
-                    "Cannot create configuration directory {}: {}",
-                    parent.display(),
-                    e
-                ))
-            } else {
-                ConfigError::Io(e)
-            }
-        })?;
+    // 2. Ensure parent directory exists (rejecting live or dangling symlink parents)
+    match fs::symlink_metadata(parent) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(ConfigError::PermissionDenied(format!(
+                "Refusing to write inside symlink parent directory {}",
+                parent.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(parent).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::PermissionDenied {
+                    ConfigError::PermissionDenied(format!(
+                        "Cannot create configuration directory {}: {}",
+                        parent.display(),
+                        e
+                    ))
+                } else {
+                    ConfigError::Io(e)
+                }
+            })?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Err(ConfigError::PermissionDenied(format!(
+                "Cannot inspect configuration directory {}: {}",
+                parent.display(),
+                e
+            )));
+        }
+        Err(e) => return Err(ConfigError::Io(e)),
     }
 
     #[cfg(unix)]
