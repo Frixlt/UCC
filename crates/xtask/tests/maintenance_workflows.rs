@@ -386,6 +386,16 @@ fn deployment_install_rollback_and_checksum_verification() {
     let backup = mgr.install().expect("install succeeds");
     assert_eq!(mgr.state.as_ref().unwrap().phase, "installed");
     assert!(backup.join("etc/tcc/settings").is_file());
+    let backed_up_input = backup.join("inputs/home/user/config.json");
+    assert_eq!(fs::read(&backed_up_input).unwrap(), br#"{"ok":true}"#);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&backed_up_input).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
 
     // Now test explicit rollback from backup directory.
     let rb_runner = RecordingRunner::default();
@@ -435,7 +445,8 @@ fn deployment_install_rollback_and_checksum_verification() {
     assert!(err.contains("manual power mode"), "got {err}");
     assert_eq!(auto_rb_mgr.state.as_ref().unwrap().phase, "rolled-back");
 
-    // 3) Tampered source config fails verification before touching system.
+    // 3) Tampered source config fails both verify_bundle() and single-pass install()
+    //    without leaving an orphan backup or running pacman -U / systemctl.
     fs::write(&input_file, b"tampered").unwrap();
     let tamper_runner = RecordingRunner::default();
     let tamper_mgr = DeploymentManager::new(&bundle, &root, &tamper_runner);
@@ -443,6 +454,96 @@ fn deployment_install_rollback_and_checksum_verification() {
         .verify_bundle()
         .unwrap_err()
         .contains("Source configuration changed"));
+
+    let tamper_install_root = tmp.path().join("sysroot-tamper-input");
+    fs::create_dir_all(tamper_install_root.join("home/user")).unwrap();
+    fs::write(
+        tamper_install_root.join("home/user/config.json"),
+        b"tampered",
+    )
+    .unwrap();
+    let tamper_install_runner = RecordingRunner::default();
+    tamper_install_runner.push_reply("pacman", CmdOutput::fail(1, "not installed"));
+    let mut tamper_install_mgr =
+        DeploymentManager::new(&bundle, &tamper_install_root, &tamper_install_runner);
+    let err = tamper_install_mgr.install().unwrap_err();
+    assert!(err.contains("Source configuration changed"), "got {err}");
+    assert!(tamper_install_mgr.state.is_none());
+    assert!(tamper_install_mgr.backup.is_none());
+    let tamper_deployments = tamper_install_root.join("var/lib/ucc/deployments");
+    if tamper_deployments.is_dir() {
+        assert_eq!(fs::read_dir(&tamper_deployments).unwrap().count(), 0);
+    }
+    let calls = tamper_install_runner.calls.borrow();
+    assert!(!calls
+        .iter()
+        .any(|(c, a, _)| c == "pacman" && a.iter().any(|x| x == "-U")));
+    assert!(!calls.iter().any(|(c, _, _)| c == "systemctl"));
+    drop(calls);
+
+    // 4) Path-traversal packageSha256 is rejected before creating backup dirs.
+    let bad_sha_bundle = tmp.path().join("bundle-bad-sha");
+    fs::create_dir_all(&bad_sha_bundle).unwrap();
+    fs::write(
+        bad_sha_bundle.join("ucc-rusted-1.0.0-1-x86_64.pkg.tar.zst"),
+        b"fake-pkg-bytes",
+    )
+    .unwrap();
+    fs::write(
+        bad_sha_bundle.join("deployment.json"),
+        serde_json::to_string(&serde_json::json!({
+            "package": "ucc-rusted-1.0.0-1-x86_64.pkg.tar.zst",
+            "packageSha256": "/../../escaped",
+            "inputs": [],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let bad_sha_root = tmp.path().join("sysroot-bad-sha");
+    fs::create_dir_all(&bad_sha_root).unwrap();
+    let bad_sha_runner = RecordingRunner::default();
+    let mut bad_sha_mgr = DeploymentManager::new(&bad_sha_bundle, &bad_sha_root, &bad_sha_runner);
+    let err = bad_sha_mgr.install().unwrap_err();
+    assert!(err.contains("Invalid packageSha256"), "got {err}");
+    assert!(!bad_sha_root.join("var/lib/ucc/escaped").exists());
+    assert!(!bad_sha_root.join("var/lib/ucc/deployments").exists());
+
+    // 5) Tampered package bytes fail single-pass install() and clean up backup dir.
+    let bad_pkg_bundle = tmp.path().join("bundle-bad-pkg");
+    fs::create_dir_all(&bad_pkg_bundle).unwrap();
+    fs::write(
+        bad_pkg_bundle.join("ucc-rusted-1.0.0-1-x86_64.pkg.tar.zst"),
+        b"corrupted-pkg",
+    )
+    .unwrap();
+    fs::write(
+        bad_pkg_bundle.join("deployment.json"),
+        serde_json::to_string(&serde_json::json!({
+            "package": "ucc-rusted-1.0.0-1-x86_64.pkg.tar.zst",
+            "packageSha256": "0".repeat(64),
+            "inputs": [],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let bad_pkg_root = tmp.path().join("sysroot-bad-pkg");
+    fs::create_dir_all(&bad_pkg_root).unwrap();
+    let bad_pkg_runner = RecordingRunner::default();
+    bad_pkg_runner.push_reply("pacman", CmdOutput::fail(1, "not installed"));
+    let mut bad_pkg_mgr = DeploymentManager::new(&bad_pkg_bundle, &bad_pkg_root, &bad_pkg_runner);
+    let err = bad_pkg_mgr.install().unwrap_err();
+    assert!(err.contains("Package checksum mismatch"), "got {err}");
+    assert!(bad_pkg_mgr.state.is_none());
+    assert!(bad_pkg_mgr.backup.is_none());
+    let bad_pkg_deployments = bad_pkg_root.join("var/lib/ucc/deployments");
+    if bad_pkg_deployments.is_dir() {
+        assert_eq!(fs::read_dir(&bad_pkg_deployments).unwrap().count(), 0);
+    }
+    let bad_pkg_calls = bad_pkg_runner.calls.borrow();
+    assert!(!bad_pkg_calls
+        .iter()
+        .any(|(c, a, _)| c == "pacman" && a.iter().any(|x| x == "-U")));
+    assert!(!bad_pkg_calls.iter().any(|(c, _, _)| c == "systemctl"));
 }
 
 #[test]
@@ -589,13 +690,33 @@ fn capture_gallery_verifies_all_pages_and_writes_manifest() {
 
 #[test]
 fn parser_check_rejects_duplicate_json_keys_and_passes_on_repo() {
-    assert!(!find_duplicate_json_keys(r#"{"a": 1, "a": 2}"#)
-        .unwrap()
-        .is_empty());
-    assert!(
-        !find_duplicate_json_keys(r#"{"nested": [{"x": 1, "x": 2}]}"#)
-            .unwrap()
-            .is_empty()
+    assert_eq!(
+        find_duplicate_json_keys(r#"{"a": 1, "a": 2}"#).unwrap(),
+        vec!["a"]
+    );
+    assert_eq!(
+        find_duplicate_json_keys(r#"{"nested": [{"x": 1, "x": 2}]}"#).unwrap(),
+        vec!["nested[0].x"]
+    );
+    assert_eq!(
+        find_duplicate_json_keys(r#"{"first": {"k": 1}, "dup": 1, "dup": 2}"#).unwrap(),
+        vec!["dup"]
+    );
+    assert_eq!(
+        find_duplicate_json_keys(r#"{"a": [[{"x": 1, "x": 2}]]}"#).unwrap(),
+        vec!["a[0][0].x"]
+    );
+    assert_eq!(
+        find_duplicate_json_keys(r#"{"a": 1, "\u0061": 2}"#).unwrap(),
+        vec!["a"]
+    );
+    assert_eq!(
+        find_duplicate_json_keys(r#"{"\uD83D\uDE00": 1, "😀": 2}"#).unwrap(),
+        vec!["😀"]
+    );
+    assert_eq!(
+        find_duplicate_json_keys(r#"{"a": "x\"y\\", "a": "z"}"#).unwrap(),
+        vec!["a"]
     );
     assert!(
         find_duplicate_json_keys(r#"{"a": {"x": 1}, "b": {"x": 2}}"#)

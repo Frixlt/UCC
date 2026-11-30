@@ -75,6 +75,7 @@ void GuiAudit::individualCpuSelectionSavesIdsAndPreservesKernelLockedCpu() {
     QVERIFY(c8->text().contains("E"));QVERIFY(c8->isChecked());QVERIFY(!c9->isChecked());
 #ifndef UCC_READ_ONLY_PREVIEW
     c8->setChecked(false);c9->setChecked(true);window.findChild<QPushButton*>("saveProfile")->click();
+    QTRY_VERIFY(!control("TestLastSavedProfile").toString().isEmpty());
     auto saved=QJsonDocument::fromJson(control("TestLastSavedProfile").toString().toUtf8()).object()["cpu"].toObject();
     QCOMPARE(saved["enabledCores"].toArray(),QJsonArray({0,9,10}));QCOMPARE(saved["onlineCores"].toInt(),3);
     window.findChild<QPushButton*>("selectECpus")->click();
@@ -97,10 +98,10 @@ void GuiAudit::individualCpuSelectionSavesIdsAndPreservesKernelLockedCpu() {
       QTest::qWait(100);QDir().mkpath(output);QVERIFY(window.grab().save(output+"/cpu-selection.png"));
     }
 #ifndef UCC_READ_ONLY_PREVIEW
+    QTRY_VERIFY(window.findChild<QPushButton*>("saveProfile")->isEnabled());
     mode->setCurrentIndex(0);window.findChild<QPushButton*>("saveProfile")->click();
     QTRY_VERIFY(selectionWidget->height()<150);
-    saved=QJsonDocument::fromJson(control("TestLastSavedProfile").toString().toUtf8()).object()["cpu"].toObject();
-    QVERIFY(!saved.contains("enabledCores"));
+    QTRY_VERIFY(!QJsonDocument::fromJson(control("TestLastSavedProfile").toString().toUtf8()).object()["cpu"].toObject().contains("enabledCores"));
 #else
     QVERIFY(!mode->isEnabled());
 #endif

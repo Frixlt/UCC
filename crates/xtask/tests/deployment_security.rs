@@ -153,13 +153,34 @@ fn r17_release_workflow_verifies_git_tag_matches_manifest_version() {
     let workflow = fs::read_to_string(&workflow_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", workflow_path.display()));
 
-    let references_tag = workflow.contains("GITHUB_REF_NAME")
-        || workflow.contains("github.ref_name")
-        || workflow.contains("--tag")
-        || workflow.contains("EXPECTED_VERSION");
+    let verify_pos = workflow
+        .find("\n  verify:\n")
+        .expect("R17: release.yml must define a verify job");
+    let dist_pos = workflow
+        .find("\n  dist:\n")
+        .expect("R17: release.yml must define a dist job");
+    let verify_block = &workflow[verify_pos..dist_pos];
+    let dist_block = &workflow[dist_pos..];
+
+    let checks_tag = |block: &str| {
+        block.contains("GITHUB_REF_NAME")
+            || block.contains("github.ref_name")
+            || block.contains("--tag")
+            || block.contains("EXPECTED_VERSION")
+    };
     assert!(
-        references_tag,
-        "R17: .github/workflows/release.yml must validate the git tag against Cargo.toml manifest version"
+        checks_tag(verify_block),
+        "R17: release.yml verify job must validate the git tag against Cargo.toml manifest version"
+    );
+    assert!(
+        dist_block.contains("needs: [verify]")
+            || dist_block.contains("needs: verify")
+            || checks_tag(dist_block),
+        "R17: release.yml dist job must depend on verify or validate the git tag itself"
+    );
+    assert!(
+        dist_block.contains("needs: [verify]") || dist_block.contains("needs: verify"),
+        "R17: release.yml dist job must gate artifact upload on verify via needs: [verify]"
     );
 }
 

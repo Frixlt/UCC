@@ -41,7 +41,8 @@ prepare() {
 
 build() {
   local source_root=${UCC_SOURCE_DIR:-$srcdir/ucc-$_distver}
-  (cd "$source_root" || exit 1; cargo build --workspace --bins --release --locked --offline --target-dir "$srcdir/rust")
+  local rustflags="${RUSTFLAGS:-} --remap-path-prefix=${source_root}=. --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
+  (cd "$source_root" || exit 1; RUSTFLAGS="$rustflags" cargo build --workspace --bins --release --locked --offline --target-dir "$srcdir/rust")
   cmake -S "$source_root" -B "$srcdir/build" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_INSTALL_LIBDIR=lib \
     -DBUILD_GUI=ON -DBUILD_CLI=OFF -DBUILD_DESKTOP_TRAY=OFF -DBUILD_SESSION_AGENT=OFF \
@@ -51,7 +52,8 @@ build() {
 
 check() {
   local source_root=${UCC_SOURCE_DIR:-$srcdir/ucc-$_distver}
-  (cd "$source_root" || exit 1; dbus-run-session -- cargo test --workspace --release --locked --offline --target-dir "$srcdir/rust")
+  local rustflags="${RUSTFLAGS:-} --remap-path-prefix=${source_root}=. --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
+  (cd "$source_root" || exit 1; RUSTFLAGS="$rustflags" dbus-run-session -- cargo test --workspace --release --locked --offline --target-dir "$srcdir/rust")
   bash "$source_root/scripts/check_gui_ldd.sh" "$srcdir/build/bin/ucc-gui"
 }
 

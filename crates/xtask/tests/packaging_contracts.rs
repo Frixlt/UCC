@@ -140,16 +140,47 @@ fn t_pkg_08_systemd_units_and_hardware_helper_dmi_gate() {
     );
 
     let nixos_mod = std::fs::read_to_string(root.join("nix/nixos-module.nix")).unwrap();
+    let uccd_idx = nixos_mod
+        .find("systemd.services.uccd = {")
+        .expect("nix/nixos-module.nix missing systemd.services.uccd");
+    let sleep_idx = nixos_mod
+        .find("systemd.services.uccd-sleep =")
+        .expect("nix/nixos-module.nix missing systemd.services.uccd-sleep");
+    let nix_uccd = &nixos_mod[uccd_idx..sleep_idx];
+    let nix_sleep = &nixos_mod[sleep_idx..];
+
     for required in [
         "ConfigurationDirectory = \"ucc\";",
+        "\"-/proc/sys\"",
+        "\"-/proc/sysrq-trigger\"",
+        "\"-/sys/firmware\"",
+        "\"AF_UNIX\"",
+        "\"AF_NETLINK\"",
+    ] {
+        assert!(
+            nix_uccd.contains(required),
+            "nix/nixos-module.nix systemd.services.uccd missing synced directive: {required}"
+        );
+    }
+    for required in [
+        "after = [ \"dbus.service\" ];",
         "\"-/proc/sys\"",
         "\"-/proc/sysrq-trigger\"",
         "\"-/sys/firmware\"",
         "RestrictAddressFamilies = [ \"AF_UNIX\" ];",
     ] {
         assert!(
-            nixos_mod.contains(required),
-            "nix/nixos-module.nix missing synced hardening directive: {required}"
+            nix_sleep.contains(required),
+            "nix/nixos-module.nix systemd.services.uccd-sleep missing synced directive: {required}"
+        );
+    }
+    for user_unit in [
+        "\"ucc-desktop-tray.service\".source",
+        "\"ucc-session-agent.service\".source",
+    ] {
+        assert!(
+            nixos_mod.contains(user_unit),
+            "nix/nixos-module.nix missing systemd.user.units entry: {user_unit}"
         );
     }
 

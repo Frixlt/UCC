@@ -541,7 +541,12 @@ private slots:
     }
 
     stopDaemon();
-    const auto cleanupMockDaemon = qScopeGuard([this] { stopMockDaemon(); });
+    const auto cleanupMockDaemon = qScopeGuard([this] {
+      stopMockDaemon();
+      if (!startDaemon()) {
+        qWarning("Failed to restart Rust interop daemon after mock system info test");
+      }
+    });
 
     QVERIFY2(startMockDaemon(), "Mock D-Bus daemon failed to start");
     ucc::UccdClient mockClient;

@@ -752,11 +752,16 @@ private slots:
     QVERIFY2(!removeBtn->isEnabled(),
              "N31: Remove button must be disabled for built-in fan-balanced profile");
 
-    // Custom profile when connected: Remove must be enabled.
+    // Custom profile when connected: Remove is enabled in writable builds, disabled in preview.
     combo->setCurrentIndex(customIdx);
     tab.updateButtonStates(true);
+#ifdef UCC_READ_ONLY_PREVIEW
+    QVERIFY2(!removeBtn->isEnabled(),
+             "Remove button must remain disabled in read-only preview builds");
+#else
     QVERIFY2(removeBtn->isEnabled(),
              "Remove button should be enabled for connected custom fan profile");
+#endif
 
     // Custom profile when disconnected: Remove must be disabled.
     tab.updateButtonStates(false);

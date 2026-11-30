@@ -59,7 +59,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: rust-primary-1.99.1
+          shared-key: rust-primary-1.99.1
           save-if: "false"
 
       - name: Verify version parity across all manifests
@@ -124,6 +124,7 @@ jobs:
 
   dist:
     name: Build vendored archive, release binaries & SBOM
+    needs: [verify]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:

@@ -949,8 +949,20 @@ pub fn prepare_deployment(
         return Err("Prepare the bundle as the desktop user".to_string());
     }
 
-    let normal_summary = verify_junit_report(&args.normal_tests, args.allow_gui_audit_failure)?;
-    let preview_summary = verify_junit_report(&args.preview_tests, args.allow_gui_audit_failure)?;
+    let normal_tests_path = fs::canonicalize(&args.normal_tests).map_err(|e| {
+        format!(
+            "Failed resolving normal-tests path {}: {e}",
+            args.normal_tests.display()
+        )
+    })?;
+    let preview_tests_path = fs::canonicalize(&args.preview_tests).map_err(|e| {
+        format!(
+            "Failed resolving preview-tests path {}: {e}",
+            args.preview_tests.display()
+        )
+    })?;
+    let normal_summary = verify_junit_report(&normal_tests_path, args.allow_gui_audit_failure)?;
+    let preview_summary = verify_junit_report(&preview_tests_path, args.allow_gui_audit_failure)?;
 
     let cache_text = fs::read_to_string(args.build_dir.join("CMakeCache.txt"))
         .map_err(|e| format!("Failed reading CMakeCache.txt: {e}"))?;
@@ -1192,9 +1204,9 @@ pub fn prepare_deployment(
     let qip = run_checked(runner, "pacman", &["-Qip", &package_str], &[])?;
     write_private_file(&bundle.join("package-info.txt"), &qip.stdout, 0o600)?;
 
-    copy_private_regular_file(&args.normal_tests, &bundle.join("normal-tests.xml"))
+    copy_private_regular_file(&normal_tests_path, &bundle.join("normal-tests.xml"))
         .map_err(|e| format!("Copy normal-tests.xml failed: {e}"))?;
-    copy_private_regular_file(&args.preview_tests, &bundle.join("preview-tests.xml"))
+    copy_private_regular_file(&preview_tests_path, &bundle.join("preview-tests.xml"))
         .map_err(|e| format!("Copy preview-tests.xml failed: {e}"))?;
 
     let manifest = json!({
@@ -1375,11 +1387,20 @@ impl<'a> DeploymentManager<'a> {
         let package = self.bundle.join(name);
         let meta = fs::symlink_metadata(&package)
             .map_err(|e| format!("Missing package {}: {e}", package.display()))?;
+        let is_hex64 = |digest: &str| {
+            digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        };
         let expected_sha = manifest
             .get("packageSha256")
             .and_then(Value::as_str)
             .ok_or("Missing packageSha256 in deployment.json")?
             .to_string();
+        if !is_hex64(&expected_sha) {
+            return Err("Invalid packageSha256 in deployment.json".to_string());
+        }
         if meta.file_type().is_symlink() || !meta.is_file() {
             return Err("Package checksum mismatch".to_string());
         }
@@ -1393,10 +1414,13 @@ impl<'a> DeploymentManager<'a> {
                 .get("path")
                 .and_then(Value::as_str)
                 .ok_or("Missing input path")?;
-            let _expected = item
+            let expected_input_sha = item
                 .get("sha256")
                 .and_then(Value::as_str)
                 .ok_or("Missing input sha256")?;
+            if !is_hex64(expected_input_sha) {
+                return Err(format!("Invalid input sha256 for {path_str}"));
+            }
             let resolved_input = self.path(path_str)?;
             let input_meta = fs::symlink_metadata(&resolved_input)
                 .map_err(|e| format!("Missing source configuration {path_str}: {e}"))?;
