@@ -214,7 +214,7 @@ fn open_regular_file_nofollow(
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(o_nofollow_flag());
+        opts.custom_flags(o_nofollow_flag() | o_nonblock_flag());
     }
     let file = opts
         .open(path)
@@ -351,6 +351,35 @@ const fn o_nofollow_flag() -> i32 {
     ))]
     {
         0x0100
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        0
+    }
+}
+
+#[cfg(unix)]
+const fn o_nonblock_flag() -> i32 {
+    #[cfg(target_os = "linux")]
+    {
+        0o4000
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0004
     }
     #[cfg(not(any(
         target_os = "linux",
@@ -1983,32 +2012,24 @@ impl<'a> DesktopTransition<'a> {
                 stop_out.stderr.trim()
             );
         }
-        if let Some(dir) = &self.user_unit_dir {
-            let installed: Vec<&str> = DESKTOP_ACTIVATE_UNITS
-                .iter()
-                .copied()
-                .filter(|unit| dir.join(unit).is_file())
-                .collect();
-            if !installed.is_empty() {
-                let mut disable_args: Vec<&str> = vec!["--user", "disable"];
-                disable_args.extend(installed);
-                let disable_out = run_unchecked(self.runner, "systemctl", &disable_args)?;
-                if disable_out.status != 0 && !disable_out.stderr.trim().is_empty() {
-                    eprintln!(
-                        "warning: systemctl --user disable exited with {}: {}",
-                        disable_out.status,
-                        disable_out.stderr.trim()
-                    );
-                }
-                let reload_out =
-                    run_unchecked(self.runner, "systemctl", &["--user", "daemon-reload"])?;
-                if reload_out.status != 0 && !reload_out.stderr.trim().is_empty() {
-                    eprintln!(
-                        "warning: systemctl --user daemon-reload exited with {}: {}",
-                        reload_out.status,
-                        reload_out.stderr.trim()
-                    );
-                }
+        if self.user_unit_dir.is_some() && !DESKTOP_ACTIVATE_UNITS.is_empty() {
+            let mut disable_args: Vec<&str> = vec!["--user", "disable"];
+            disable_args.extend(DESKTOP_ACTIVATE_UNITS);
+            let disable_out = run_unchecked(self.runner, "systemctl", &disable_args)?;
+            if disable_out.status != 0 && !disable_out.stderr.trim().is_empty() {
+                eprintln!(
+                    "warning: systemctl --user disable exited with {}: {}",
+                    disable_out.status,
+                    disable_out.stderr.trim()
+                );
+            }
+            let reload_out = run_unchecked(self.runner, "systemctl", &["--user", "daemon-reload"])?;
+            if reload_out.status != 0 && !reload_out.stderr.trim().is_empty() {
+                eprintln!(
+                    "warning: systemctl --user daemon-reload exited with {}: {}",
+                    reload_out.status,
+                    reload_out.stderr.trim()
+                );
             }
         }
 
