@@ -862,9 +862,11 @@ impl LiveUccdBackend {
             let prev_kb = if ucc_config::is_read_only_preview() {
                 None
             } else {
-                ctrl.snapshot_hardware_state().map(|hw| {
-                    let lid_saved = self.lock_mutex(&self.lid_saved_keyboard_states).clone();
-                    (hw, lid_saved)
+                self.lookup_other_in_flight_kb(0).or_else(|| {
+                    ctrl.snapshot_hardware_state().map(|hw| {
+                        let lid_saved = self.lock_mutex(&self.lid_saved_keyboard_states).clone();
+                        (hw, lid_saved)
+                    })
                 })
             };
             let blanked_under_lid = self.is_lid_closed() && blank_kbd_on_lid_close;

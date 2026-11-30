@@ -41,12 +41,12 @@ pub use windows_service::{
 
 #[cfg(unix)]
 mod pid_lock_unix {
-    use nix::fcntl::{AtFlags, Flock, FlockArg};
+    use nix::fcntl::{openat, AtFlags, Flock, FlockArg, OFlag};
     use nix::libc;
     use nix::sys::stat::{fchmod, fstat, fstatat, Mode};
-    use nix::unistd::{geteuid, unlinkat, UnlinkatFlags};
+    use nix::unistd::{close, geteuid, unlinkat, UnlinkatFlags};
     use std::ffi::OsString;
-    use std::fs::{self, File, OpenOptions};
+    use std::fs::{File, OpenOptions};
     use std::io::{Read, Seek, SeekFrom, Write};
     use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::AsRawFd;
@@ -86,21 +86,29 @@ mod pid_lock_unix {
                 })?;
 
             for _ in 0..MAX_ATTEMPTS {
-                if let Ok(meta) = fs::symlink_metadata(path) {
-                    if meta.file_type().is_symlink() {
-                        return Err(format!("PID file {} is a symlink", path.display()));
+                let raw_fd = openat(
+                    Some(dir_file.as_raw_fd()),
+                    file_name.as_os_str(),
+                    OFlag::O_RDWR
+                        | OFlag::O_CREAT
+                        | OFlag::O_NOFOLLOW
+                        | OFlag::O_CLOEXEC
+                        | OFlag::O_NONBLOCK,
+                    Mode::from_bits_truncate(0o600),
+                )
+                .map_err(|e| {
+                    if e == nix::errno::Errno::ELOOP {
+                        format!("PID file {} is a symlink", path.display())
+                    } else {
+                        format!("Failed to open/create PID file {}: {e}", path.display())
                     }
-                }
-
-                let mut opts = OpenOptions::new();
-                opts.read(true)
+                })?;
+                let open_res = OpenOptions::new()
+                    .read(true)
                     .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .mode(0o600)
-                    .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
-
-                let file = opts.open(path).map_err(|e| {
+                    .open(format!("/proc/self/fd/{raw_fd}"));
+                let _ = close(raw_fd);
+                let file = open_res.map_err(|e| {
                     format!("Failed to open/create PID file {}: {e}", path.display())
                 })?;
 

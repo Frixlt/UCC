@@ -963,7 +963,14 @@ impl LiveUccdBackend {
     /// Synchronizes EC `0x0741 BIT(0)` (`AP_EXIST`) with `experimental.modeButton0x00b0Action`
     /// and `experimental.hotkeyActions["mode_button"]`.
     pub fn sync_mode_button_ec_enable(&self, force_write_disable: bool) {
-        if ucc_config::is_read_only_preview() || self.is_vendor_unsupported() {
+        if ucc_config::is_read_only_preview()
+            || self.is_vendor_unsupported()
+            || self.write_aborted_by_shutdown()
+        {
+            return;
+        }
+        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        if self.write_aborted_by_shutdown() {
             return;
         }
         let mode_act = self.hotkey_action_for("mode_button");
@@ -1916,6 +1923,9 @@ impl LiveUccdBackend {
         if self.water_cooler_enabled.load(Ordering::SeqCst) {
             self.replay_active_cooler_profile();
         }
+        if !ucc_config::is_read_only_preview()
+            && !self.is_vendor_unsupported()
+            && !self.write_aborted_by_shutdown()
         {
             let mut lb = self.lock_mutex(&self.lightbar_ctrl);
             let _ = lb.on_resume();
@@ -1935,6 +1945,10 @@ impl LiveUccdBackend {
             || self.is_vendor_unsupported()
             || self.write_aborted_by_shutdown()
         {
+            return;
+        }
+        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        if self.write_aborted_by_shutdown() {
             return;
         }
         let Some(fn_lock) = self.read_rw(&self.settings).fn_lock_enabled else {

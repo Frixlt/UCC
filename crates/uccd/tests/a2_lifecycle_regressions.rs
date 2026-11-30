@@ -576,9 +576,10 @@ fn on_system_resume_resets_telemetry_energy_baselines() {
         "pre-suspend telemetry poll must compute CPU RAPL power once baseline is seeded"
     );
 
-    // Simulate suspend, a large counter jump during sleep, and resume via PrepareForSleep(false).
+    // Simulate suspend, a plausible (+5 J => ~200 W over 25 ms, well below the 1000 W cap)
+    // counter jump during sleep so a missing reset produces Some(...) instead of being masked.
     backend.on_system_suspend();
-    sysfs.set_file(rapl_dir.join("energy_uj"), "500000000\n");
+    sysfs.set_file(rapl_dir.join("energy_uj"), "15500000\n");
     backend.on_system_resume();
 
     // First post-resume poll must re-baseline cleanly (None) instead of reporting a bogus spike.
@@ -592,7 +593,7 @@ fn on_system_resume_resets_telemetry_energy_baselines() {
 
     // Subsequent poll re-establishes normal delta power reporting.
     std::thread::sleep(std::time::Duration::from_millis(25));
-    sysfs.set_file(rapl_dir.join("energy_uj"), "500500000\n");
+    sysfs.set_file(rapl_dir.join("energy_uj"), "16000000\n");
     let s3 = backend.poll_telemetry_once();
     assert!(
         s3.cpu.power_w.is_some(),

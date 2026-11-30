@@ -867,7 +867,12 @@ impl LiveUccdBackend {
                 let active_prof = self.read_rw(&self.active_profile).clone();
                 let fan_profile = self.effective_fan_profile_for_ucc_profile(&active_prof);
                 let mut cooler = self.lock_mutex(&self.cooler_controller);
-                let _ = cooler.apply_profile_temperature(&fan_profile, max_temp);
+                if !self.shutting_down.load(Ordering::SeqCst)
+                    && !self.cooler_suspending.load(Ordering::SeqCst)
+                    && self.water_cooler_enabled.load(Ordering::SeqCst)
+                {
+                    let _ = cooler.apply_profile_temperature(&fan_profile, max_temp);
+                }
             }
         }
 
@@ -2027,14 +2032,30 @@ pub async fn run_water_cooler_ble_loop(
 
                 let packets = backend.drain_cooler_commands();
                 let mut failed = false;
+                let mut aborted = false;
                 if let Some(ref sess) = active_session {
                     for pkt in packets {
                         if let Some(prev_done) = last_ble_write_done {
                             let wait =
                                 ucc_hardware::BLE_WRITE_GAP.saturating_sub(prev_done.elapsed());
                             if !wait.is_zero() {
-                                tokio::time::sleep(wait).await;
+                                tokio::select! {
+                                    biased;
+                                    _ = stop_rx.changed() => {
+                                        aborted = true;
+                                        break;
+                                    }
+                                    _ = tokio::time::sleep(wait) => {}
+                                }
                             }
+                        }
+                        if backend.cooler_suspending.load(Ordering::SeqCst)
+                            || !backend.water_cooler_enabled.load(Ordering::SeqCst)
+                            || *stop_rx.borrow()
+                            || backend.shutting_down.load(Ordering::SeqCst)
+                        {
+                            aborted = true;
+                            break;
                         }
                         if sess.write_packet(pkt).await.is_err() {
                             failed = true;
@@ -2044,6 +2065,9 @@ pub async fn run_water_cooler_ble_loop(
                         last_ble_write_done = Some(done_at);
                         last_conn_check = Some(done_at);
                     }
+                }
+                if aborted {
+                    continue;
                 }
                 if failed {
                     if let Some(sess) = active_session.take() {

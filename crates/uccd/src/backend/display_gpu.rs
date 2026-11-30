@@ -2354,8 +2354,7 @@ impl LiveUccdBackend {
             return false;
         };
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-        let prev_hw_offset = self.read_ctgp_baseline();
-        let prev_mem_offset = *self.lock_mutex(&self.nvidia_power_offset);
+        let prev_hw_offset = self.snapshot_unmanaged_ctgp_baseline(0);
         if !self.set_nvidia_power_offset_internal(offset) {
             return false;
         }
@@ -2373,9 +2372,6 @@ impl LiveUccdBackend {
         );
         if !persisted {
             let restored = self.restore_ctgp_baseline(prev_hw_offset, None);
-            if restored {
-                *self.lock_mutex(&self.nvidia_power_offset) = prev_mem_offset.or(prev_hw_offset);
-            }
             {
                 let mut baselines = self.lock_mutex(&self.in_flight_ctgp_baselines);
                 self.ctgp_commit_seq.fetch_add(1, Ordering::SeqCst);

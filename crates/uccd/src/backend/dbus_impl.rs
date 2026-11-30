@@ -1056,6 +1056,8 @@ impl UccdBackend for LiveUccdBackend {
         for _ in 0..3 {
             let mut updates: Vec<(String, String)> = Vec::with_capacity(map.len());
             let mut resolved_profiles: Vec<(String, UccProfile)> = Vec::with_capacity(map.len());
+            let mut seen_keys: std::collections::HashSet<String> =
+                std::collections::HashSet::with_capacity(map.len());
             {
                 let s = self.read_rw(&self.settings);
                 for (k, v) in &map {
@@ -1063,6 +1065,9 @@ impl UccdBackend for LiveUccdBackend {
                         return false;
                     };
                     let key = st.as_str().to_string();
+                    if !seen_keys.insert(key.clone()) {
+                        return false;
+                    }
                     if v.trim().is_empty() {
                         updates.push((key, String::new()));
                         continue;
