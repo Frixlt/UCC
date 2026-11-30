@@ -11,7 +11,7 @@ let
   extraArgsString = lib.concatStringsSep " " (map lib.escapeShellArg cfg.extraArgs);
   videoDrivers = config.services.xserver.videoDrivers or [ ];
   nvidiaPackage = lib.attrByPath [ "hardware" "nvidia" "package" ] null config;
-  hasNvidia = nvidiaPackage != null && lib.elem "nvidia" videoDrivers;
+  hasNvidia = lib.elem "nvidia" videoDrivers && nvidiaPackage != null;
   nvidiaBinPath = lib.optionalString hasNvidia ":${lib.makeBinPath [ nvidiaPackage ]}";
   # libnvidia-ml.so.1 is loaded via dlopen() at runtime; NixOS exposes it under
   # /run/opengl-driver/lib which is always set up when nvidia drivers are enabled.
