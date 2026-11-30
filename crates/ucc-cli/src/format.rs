@@ -11,7 +11,7 @@ fn handle_stdout_io(res: io::Result<()>) -> Result<(), i32> {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Err(0),
         Err(e) => {
-            eprintln!("Error writing to stdout: {e}");
+            write_stderr_line(&format!("Error writing to stdout: {e}"));
             Err(1)
         }
     }
@@ -24,6 +24,12 @@ pub fn write_line_to<W: Write>(out: &mut W, line: &str) -> io::Result<bool> {
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(false),
         Err(e) => Err(e),
     }
+}
+
+/// Write a single line to stderr without panicking on `BrokenPipe` (SIGPIPE).
+pub fn write_stderr_line(line: &str) {
+    let mut err = io::stderr().lock();
+    let _ = write_line_to(&mut err, line);
 }
 
 /// Write raw bytes to stdout without panicking on `BrokenPipe` (SIGPIPE).
@@ -117,9 +123,9 @@ pub fn err_json(msg: &str, json_mode: bool, code: i32) -> i32 {
         let _ = write_stdout_line(&payload.to_string());
     }
     if msg.starts_with("Error:") || msg.starts_with("error:") {
-        eprintln!("{msg}");
+        write_stderr_line(msg);
     } else {
-        eprintln!("Error: {msg}");
+        write_stderr_line(&format!("Error: {msg}"));
     }
     code
 }
@@ -136,7 +142,7 @@ pub fn ok_json(success: bool, json_mode: bool) -> Result<(), i32> {
         if json_mode {
             let _ = write_stdout_line(r#"{"ok":false,"error":"Command rejected by daemon"}"#);
         }
-        eprintln!("FAILED");
+        write_stderr_line("FAILED");
         Err(1)
     }
 }

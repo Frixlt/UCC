@@ -69,7 +69,7 @@ pub async fn run_monitor(
 
         let (cpu, gpu) = match client.try_get_monitor_metrics().await {
             Ok(pair) => pair,
-            Err(err) => return Err(err_json(&err, json_mode, 1)),
+            Err((code, msg)) => return Err(err_json(&msg, json_mode, code)),
         };
 
         if json_mode {

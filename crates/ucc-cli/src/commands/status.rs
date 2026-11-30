@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Status command implementation.
 
-use crate::client::CliClient;
+use crate::client::{emit_rpc_error, CliClient, WaterCoolerMetrics};
 use crate::format::*;
 use crate::outln;
 use serde_json::{Map, Value};
@@ -13,7 +13,7 @@ fn insert_opt<T: Into<Value>>(map: &mut Map<String, Value>, key: &str, val: Opti
 }
 
 pub async fn run_status(client: &CliClient, json_mode: bool) -> Result<(), i32> {
-    let (sys_info, power_state, active_profile, power_policy, cpu, gpu, igpu, hw, wc, ch) = tokio::join!(
+    let (sys_info, power_state, active_profile, power_policy, cpu, gpu, igpu, hw, wc_res, ch) = tokio::join!(
         async {
             if json_mode {
                 None
@@ -34,9 +34,14 @@ pub async fn run_status(client: &CliClient, json_mode: bool) -> Result<(), i32> 
         client.get_gpu_metrics(),
         client.get_igpu_metrics(),
         client.get_hardware_metrics(),
-        client.get_water_cooler_metrics(),
+        client.try_get_water_cooler_metrics(),
         client.get_charging_metrics(),
     );
+
+    let (wc, wc_err) = match wc_res {
+        Ok(w) => (w, None),
+        Err(err) => (WaterCoolerMetrics::default(), Some(err)),
+    };
 
     if sys_info.is_none()
         && power_state.is_none()
@@ -61,6 +66,13 @@ pub async fn run_status(client: &CliClient, json_mode: bool) -> Result<(), i32> 
         && !wc.supported
         && !ch.available
     {
+        if let Some(ref err) = wc_err {
+            return Err(emit_rpc_error(
+                err,
+                "Could not retrieve system status from uccd",
+                json_mode,
+            ));
+        }
         return Err(err_json(
             "Could not retrieve system status from uccd",
             json_mode,

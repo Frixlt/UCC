@@ -2,19 +2,176 @@
 //! Charging command implementation.
 
 use crate::cli::ChargingAction;
-use crate::client::{with_rpc_timeout, with_write_rpc_timeout, CliClient};
+use crate::client::{
+    emit_rpc_error, format_access_denied_error, is_access_denied, with_write_rpc_timeout, CliClient,
+};
 use crate::format::*;
 use crate::outln;
 use serde_json::{json, Value};
+use std::future::Future;
 
-fn report_rollback_result(res: zbus::Result<bool>, label: &str, prev: i32) {
-    match res {
-        Ok(true) => {}
+/// Ordering strategy when updating both charge start and end thresholds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThresholdWriteOrder {
+    /// Write `end` threshold first, then `start` threshold.
+    EndThenStart,
+    /// Write `start` threshold first, then `end` threshold.
+    StartThenEnd,
+}
+
+/// Choose the initial write order for `(start, end)` given optional previous thresholds.
+///
+/// Writes `start` first whenever the new `end` is lower than the previous `end` or
+/// less than or equal to the previous `start` (which would otherwise violate `start < end`
+/// during the intermediate write).
+pub fn choose_threshold_write_order(
+    prev_start: Option<i32>,
+    prev_end: Option<i32>,
+    end: i32,
+) -> ThresholdWriteOrder {
+    if prev_end.is_some_and(|pe| end < pe) || prev_start.is_some_and(|ps| end <= ps) {
+        ThresholdWriteOrder::StartThenEnd
+    } else {
+        ThresholdWriteOrder::EndThenStart
+    }
+}
+
+/// Outcome of attempting to roll back the first threshold write after the second write fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RollbackStatus {
+    /// No rollback was performed (no valid previous threshold was available to restore).
+    NotNeeded,
+    /// The previous threshold was restored successfully.
+    Succeeded,
+    /// Restoring the previous threshold failed or was rejected by the daemon.
+    Failed,
+}
+
+/// Format an accurate error message reflecting the second-write failure and rollback outcome.
+pub fn format_threshold_rollback_error(
+    failed_label: &str,
+    rollback_label: &str,
+    write_err: Option<&str>,
+    rollback: RollbackStatus,
+) -> String {
+    let rb_note = match rollback {
+        RollbackStatus::NotNeeded => {
+            format!("rollback not performed: no previous {rollback_label} threshold available")
+        }
+        RollbackStatus::Succeeded => format!("rolled back {rollback_label} threshold"),
+        RollbackStatus::Failed => format!("failed to roll back {rollback_label} threshold"),
+    };
+    match write_err {
+        Some(err) => format!("failed to set charge {failed_label} threshold ({rb_note}): {err}"),
+        None => format!("failed to set charge {failed_label} threshold ({rb_note})"),
+    }
+}
+
+async fn attempt_rollback<F, Fut>(prev: Option<i32>, label: &str, write_fn: F) -> RollbackStatus
+where
+    F: FnOnce(i32) -> Fut,
+    Fut: Future<Output = zbus::Result<bool>>,
+{
+    let Some(prev_val) = prev else {
+        return RollbackStatus::NotNeeded;
+    };
+    match with_write_rpc_timeout(write_fn(prev_val)).await {
+        Ok(true) => RollbackStatus::Succeeded,
         Ok(false) => {
-            eprintln!("Error: failed to roll back {label} threshold to {prev} (daemon rejected)");
+            write_stderr_line(&format!(
+                "Error: failed to roll back {label} threshold to {prev_val} (daemon rejected)"
+            ));
+            RollbackStatus::Failed
         }
         Err(err) => {
-            eprintln!("Error: failed to roll back {label} threshold to {prev}: {err}");
+            write_stderr_line(&format!(
+                "Error: failed to roll back {label} threshold to {prev_val}: {err}"
+            ));
+            RollbackStatus::Failed
+        }
+    }
+}
+
+fn describe_second_write_err(res: &zbus::Result<bool>) -> Option<String> {
+    match res {
+        Err(err) if is_access_denied(err) => Some(format_access_denied_error(err)),
+        Err(err) => Some(err.to_string()),
+        Ok(_) => None,
+    }
+}
+
+async fn write_start_then_end(
+    client: &CliClient,
+    start: i32,
+    end: i32,
+    prev_start: Option<i32>,
+    json_mode: bool,
+) -> Result<(), i32> {
+    match with_write_rpc_timeout(client.proxy().set_charge_start_threshold(start)).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(err_json(
+                "failed to set charge start threshold",
+                json_mode,
+                1,
+            ));
+        }
+        Err(err) => {
+            return Err(emit_rpc_error(
+                &err,
+                "failed to set charge start threshold",
+                json_mode,
+            ));
+        }
+    }
+    match with_write_rpc_timeout(client.proxy().set_charge_end_threshold(end)).await {
+        Ok(true) => ok_json(true, json_mode),
+        res => {
+            let rb_status = attempt_rollback(prev_start, "start", |prev| {
+                client.proxy().set_charge_start_threshold(prev)
+            })
+            .await;
+            let detail = describe_second_write_err(&res);
+            let msg = format_threshold_rollback_error("end", "start", detail.as_deref(), rb_status);
+            Err(err_json(&msg, json_mode, 1))
+        }
+    }
+}
+
+async fn write_end_then_start(
+    client: &CliClient,
+    start: i32,
+    end: i32,
+    prev_start: Option<i32>,
+    prev_end: Option<i32>,
+    json_mode: bool,
+) -> Result<(), i32> {
+    match with_write_rpc_timeout(client.proxy().set_charge_end_threshold(end)).await {
+        Ok(true) => {}
+        Ok(false) => {
+            if prev_start.is_none() && prev_end.is_none() {
+                return write_start_then_end(client, start, end, None, json_mode).await;
+            }
+            return Err(err_json("failed to set charge end threshold", json_mode, 1));
+        }
+        Err(err) => {
+            return Err(emit_rpc_error(
+                &err,
+                "failed to set charge end threshold",
+                json_mode,
+            ));
+        }
+    }
+    match with_write_rpc_timeout(client.proxy().set_charge_start_threshold(start)).await {
+        Ok(true) => ok_json(true, json_mode),
+        res => {
+            let rb_status = attempt_rollback(prev_end, "end", |prev| {
+                client.proxy().set_charge_end_threshold(prev)
+            })
+            .await;
+            let detail = describe_second_write_err(&res);
+            let msg = format_threshold_rollback_error("start", "end", detail.as_deref(), rb_status);
+            Err(err_json(&msg, json_mode, 1))
         }
     }
 }
@@ -27,16 +184,12 @@ pub async fn run_charging(
     match action {
         ChargingAction::Status => {
             let (profiles_res, priorities_res) = tokio::join!(
-                with_rpc_timeout(client.proxy().get_charging_profiles_available()),
-                with_rpc_timeout(client.proxy().get_charging_priorities_available()),
+                client.read_rpc(client.proxy().get_charging_profiles_available()),
+                client.read_rpc(client.proxy().get_charging_priorities_available()),
             );
 
             let profiles_avail_raw = profiles_res.map_err(|err| {
-                err_json(
-                    &format!("Could not retrieve charging profiles: {err}"),
-                    json_mode,
-                    1,
-                )
+                emit_rpc_error(&err, "Could not retrieve charging profiles", json_mode)
             })?;
             let profiles_val =
                 parse_daemon_json_mode(&profiles_avail_raw, "charging profiles", json_mode)?;
@@ -118,90 +271,80 @@ pub async fn run_charging(
                 ));
             }
             let (prev_start_res, prev_end_res) = tokio::join!(
-                with_rpc_timeout(client.proxy().get_charge_start_threshold()),
-                with_rpc_timeout(client.proxy().get_charge_end_threshold()),
+                client.read_rpc(client.proxy().get_charge_start_threshold()),
+                client.read_rpc(client.proxy().get_charge_end_threshold()),
             );
             let prev_start = prev_start_res.ok().filter(|&v| v >= 0);
             let prev_end = prev_end_res.ok().filter(|&v| v >= 0);
 
-            if *end >= prev_end.unwrap_or(0) {
-                match with_write_rpc_timeout(client.proxy().set_charge_end_threshold(*end)).await {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        return Err(err_json("failed to set charge end threshold", json_mode, 1));
-                    }
-                    Err(err) => {
-                        return Err(err_json(
-                            &format!("failed to set charge end threshold: {err}"),
-                            json_mode,
-                            1,
-                        ));
-                    }
+            match choose_threshold_write_order(prev_start, prev_end, *end) {
+                ThresholdWriteOrder::EndThenStart => {
+                    write_end_then_start(client, *start, *end, prev_start, prev_end, json_mode)
+                        .await
                 }
-                match with_write_rpc_timeout(client.proxy().set_charge_start_threshold(*start))
-                    .await
-                {
-                    Ok(true) => {}
-                    res => {
-                        if let Some(prev) = prev_end {
-                            let rb = with_write_rpc_timeout(
-                                client.proxy().set_charge_end_threshold(prev),
-                            )
-                            .await;
-                            report_rollback_result(rb, "end", prev);
-                        }
-                        let msg = match res {
-                            Err(err) => format!(
-                                "failed to set charge start threshold, rolling back end threshold: {err}"
-                            ),
-                            _ => "failed to set charge start threshold, rolling back end threshold"
-                                .to_string(),
-                        };
-                        return Err(err_json(&msg, json_mode, 1));
-                    }
-                }
-            } else {
-                match with_write_rpc_timeout(client.proxy().set_charge_start_threshold(*start))
-                    .await
-                {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        return Err(err_json(
-                            "failed to set charge start threshold",
-                            json_mode,
-                            1,
-                        ));
-                    }
-                    Err(err) => {
-                        return Err(err_json(
-                            &format!("failed to set charge start threshold: {err}"),
-                            json_mode,
-                            1,
-                        ));
-                    }
-                }
-                match with_write_rpc_timeout(client.proxy().set_charge_end_threshold(*end)).await {
-                    Ok(true) => {}
-                    res => {
-                        if let Some(prev) = prev_start {
-                            let rb = with_write_rpc_timeout(
-                                client.proxy().set_charge_start_threshold(prev),
-                            )
-                            .await;
-                            report_rollback_result(rb, "start", prev);
-                        }
-                        let msg = match res {
-                            Err(err) => format!(
-                                "failed to set charge end threshold, rolling back start threshold: {err}"
-                            ),
-                            _ => "failed to set charge end threshold, rolling back start threshold"
-                                .to_string(),
-                        };
-                        return Err(err_json(&msg, json_mode, 1));
-                    }
+                ThresholdWriteOrder::StartThenEnd => {
+                    write_start_then_end(client, *start, *end, prev_start, json_mode).await
                 }
             }
-            ok_json(true, json_mode)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_choose_threshold_write_order() {
+        // Lowering end threshold -> start first
+        assert_eq!(
+            choose_threshold_write_order(Some(40), Some(80), 70),
+            ThresholdWriteOrder::StartThenEnd
+        );
+        // Raising end threshold -> end first
+        assert_eq!(
+            choose_threshold_write_order(Some(40), Some(80), 90),
+            ThresholdWriteOrder::EndThenStart
+        );
+        // prev_end is None, but new end <= prev_start -> must write start first
+        assert_eq!(
+            choose_threshold_write_order(Some(60), None, 50),
+            ThresholdWriteOrder::StartThenEnd
+        );
+        assert_eq!(
+            choose_threshold_write_order(Some(60), None, 60),
+            ThresholdWriteOrder::StartThenEnd
+        );
+        // prev_end is None and new end > prev_start -> end first
+        assert_eq!(
+            choose_threshold_write_order(Some(40), None, 80),
+            ThresholdWriteOrder::EndThenStart
+        );
+        // Both None -> tries end first (with runtime fallback to start-then-end on Ok(false))
+        assert_eq!(
+            choose_threshold_write_order(None, None, 80),
+            ThresholdWriteOrder::EndThenStart
+        );
+    }
+
+    #[test]
+    fn test_format_threshold_rollback_error_statuses() {
+        let not_needed =
+            format_threshold_rollback_error("start", "end", None, RollbackStatus::NotNeeded);
+        assert!(not_needed.contains("rollback not performed"));
+        assert!(!not_needed.contains("rolled back"));
+
+        let succeeded = format_threshold_rollback_error(
+            "start",
+            "end",
+            Some("timeout"),
+            RollbackStatus::Succeeded,
+        );
+        assert!(succeeded.contains("rolled back end threshold"));
+        assert!(succeeded.contains("timeout"));
+
+        let failed = format_threshold_rollback_error("end", "start", None, RollbackStatus::Failed);
+        assert!(failed.contains("failed to roll back start threshold"));
+        assert!(!failed.contains("rolled back"));
     }
 }
