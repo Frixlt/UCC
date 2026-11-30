@@ -254,37 +254,35 @@ fn test_load_personal_import_settings_fixture() {
     assert!(settings.profiles.contains_key("frixit-bat"));
 }
 
+#[cfg(unix)]
 #[test]
 fn test_permission_denied_on_readonly_directory() {
+    use std::os::unix::fs::PermissionsExt;
+
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let temp_dir = create_unique_temp_dir("perms");
     let readonly_dir = temp_dir.join("readonly_sub");
     fs::create_dir_all(&readonly_dir).expect("create readonly sub");
 
-    #[cfg(unix)]
-    {
-        if nix::unistd::geteuid().is_root() {
-            let _ = fs::remove_dir_all(&temp_dir);
-            return;
-        }
-        use std::os::unix::fs::PermissionsExt;
-        // Strip write permission from directory
-        fs::set_permissions(&readonly_dir, fs::Permissions::from_mode(0o555)).expect("chmod 555");
-
-        let target_file = readonly_dir.join("forbidden.json");
-        let mgr = ConfigManager::with_custom_path(&target_file);
-        let settings = create_default_settings();
-
-        let res = mgr.save(&settings);
-        assert!(
-            matches!(res, Err(ConfigError::PermissionDenied(_))),
-            "Write to read-only directory must fail with ConfigError::PermissionDenied"
-        );
-
-        // Restore permissions for cleanup
-        let _ = fs::set_permissions(&readonly_dir, fs::Permissions::from_mode(0o755));
+    if nix::unistd::geteuid().is_root() {
+        let _ = fs::remove_dir_all(&temp_dir);
+        return;
     }
+    // Strip write permission from directory
+    fs::set_permissions(&readonly_dir, fs::Permissions::from_mode(0o555)).expect("chmod 555");
 
+    let target_file = readonly_dir.join("forbidden.json");
+    let mgr = ConfigManager::with_custom_path(&target_file);
+    let settings = create_default_settings();
+
+    let res = mgr.save(&settings);
+    assert!(
+        matches!(res, Err(ConfigError::PermissionDenied(_))),
+        "Write to read-only directory must fail with ConfigError::PermissionDenied"
+    );
+
+    // Restore permissions for cleanup
+    let _ = fs::set_permissions(&readonly_dir, fs::Permissions::from_mode(0o755));
     let _ = fs::remove_dir_all(&temp_dir);
 }
 

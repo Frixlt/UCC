@@ -697,7 +697,7 @@ pub fn write_atomic(target_path: impl AsRef<Path>, content: &[u8]) -> Result<(),
                     raw_target.display()
                 ))
             })?;
-            if !canonical.starts_with(&canon_parent) {
+            if !canonical.starts_with(&canon_parent) || canonical == canon_parent {
                 return Err(ConfigError::PermissionDenied(format!(
                     "Refusing to write through symlink {} escaping directory {}",
                     raw_target.display(),
@@ -761,7 +761,12 @@ pub fn write_atomic(target_path: impl AsRef<Path>, content: &[u8]) -> Result<(),
         let file_name = target_path
             .file_name()
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| OsStr::new("settings.json"));
+            .ok_or_else(|| {
+                ConfigError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("Invalid config file path {}", target_path.display()),
+                ))
+            })?;
 
         let is_root = is_root_euid();
 
@@ -950,7 +955,12 @@ pub fn write_atomic(target_path: impl AsRef<Path>, content: &[u8]) -> Result<(),
         let file_name = target_path
             .file_name()
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| OsStr::new("settings.json"));
+            .ok_or_else(|| {
+                ConfigError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("Invalid config file path {}", target_path.display()),
+                ))
+            })?;
         let (pid, seq, nanos) = next_temp_id();
         let mut temp_name = OsString::from(".");
         temp_name.push(file_name);
@@ -1112,7 +1122,12 @@ pub(crate) fn write_atomic_restore(
     let file_name = target_path
         .file_name()
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| OsStr::new("settings.json"));
+        .ok_or_else(|| {
+            ConfigError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("Invalid config file path {}", target_path.display()),
+            ))
+        })?;
 
     #[cfg(unix)]
     {
