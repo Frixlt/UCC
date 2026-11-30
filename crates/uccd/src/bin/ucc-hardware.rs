@@ -39,18 +39,22 @@ fn run() -> i32 {
     }
 
     if args[1] == "--fan-auto" {
+        if ucc_config::is_read_only_preview() {
+            println!("Firmware fan control restore: SKIPPED (UCC_READ_ONLY_PREVIEW)");
+            return 0;
+        }
         if let Err(err) = backend.set_pwup(false, 0) {
-            tracing::warn!("Failed to disable PWUP during --fan-auto: {err}");
+            eprintln!("ucc-hardware: failed to disable PWUP during --fan-auto: {err}");
         }
         if let Err(err) = backend.set_mode_enable(false) {
-            tracing::warn!(
-                "Failed to disable EC mode-enable (0x0741 BIT(0)) during --fan-auto: {err}"
+            eprintln!(
+                "ucc-hardware: failed to disable EC mode-enable (0x0741 BIT(0)) during --fan-auto: {err}"
             );
         }
         let ok = match backend.set_fans_auto() {
             Ok(()) => true,
             Err(err) => {
-                tracing::warn!("Failed to restore firmware fan auto control: {err}");
+                eprintln!("ucc-hardware: failed to restore firmware fan auto control: {err}");
                 false
             }
         };
@@ -61,7 +65,7 @@ fn run() -> i32 {
         return if ok { 0 } else { 1 };
     }
 
-    let fan_count = backend.capabilities().device.number_of_fans.max(2);
+    let fan_count = backend.capabilities().device.number_of_fans.max(1);
     let mut ok = true;
     for fan in 0..fan_count {
         let speed = match backend.read_fan_speed_percent(fan) {

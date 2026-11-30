@@ -479,8 +479,11 @@ pub struct LiveUccdBackend {
     pub(super) charging_write_seq: AtomicU64,
     pub(super) charging_op_seq: ChargingOpSeqs,
     pub(super) ctgp_write_seq: AtomicU64,
+    pub(super) ctgp_commit_seq: AtomicU64,
     pub(super) kb_write_seq: AtomicU64,
     pub(super) kb_settings_commit_seq: AtomicU64,
+    pub(super) kb_direct_commit_seq: AtomicU64,
+    pub(super) last_direct_kb_snapshot: Mutex<Option<lighting_power::KeyboardRollbackSnapshot>>,
     pub(super) lightbar_commit_seq: AtomicU64,
     pub(super) in_flight_profile_txs: AtomicUsize,
     pub(super) sleep_state_pending_clear: AtomicBool,
@@ -700,8 +703,11 @@ impl LiveUccdBackend {
             charging_write_seq: AtomicU64::new(0),
             charging_op_seq: ChargingOpSeqs::default(),
             ctgp_write_seq: AtomicU64::new(0),
+            ctgp_commit_seq: AtomicU64::new(0),
             kb_write_seq: AtomicU64::new(0),
             kb_settings_commit_seq: AtomicU64::new(0),
+            kb_direct_commit_seq: AtomicU64::new(0),
+            last_direct_kb_snapshot: Mutex::new(None),
             lightbar_commit_seq: AtomicU64::new(0),
             in_flight_profile_txs: AtomicUsize::new(0),
             sleep_state_pending_clear: AtomicBool::new(false),
@@ -863,6 +869,17 @@ impl LiveUccdBackend {
 
     pub(super) fn webcam_sw_available_impl(&self) -> bool {
         self.capabilities.device.webcam_switch && self.platform.is_available()
+    }
+
+    /// Synchronizes `latest_committed_profile` in-place when a direct setter commits a
+    /// field mutation onto the currently active profile, preventing stale rollback targets.
+    pub(super) fn sync_latest_committed_profile(&self, updated: &UccProfile) {
+        let mut latest = self.lock_mutex(&self.latest_committed_profile);
+        if let Some(ref mut rec) = *latest {
+            if rec.profile.id == updated.id {
+                rec.profile = updated.clone();
+            }
+        }
     }
 
     pub(super) fn set_webcam_internal(&self, enabled: bool) -> bool {
@@ -1156,20 +1173,24 @@ impl LiveUccdBackend {
                         _ => self.get_webcam_sw_status(),
                     };
                     if !ucc_config::is_read_only_preview() && !self.write_aborted_by_shutdown() {
-                        let updated = {
-                            let mut active = self.write_rw(&self.active_profile);
-                            active.webcam.use_status = true;
-                            active.webcam.status = enabled;
-                            active.clone()
-                        };
-                        let _ = self.persist_active_profile_and_settings(
+                        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+                        if self.persist_active_profile_and_settings(
                             |_| {},
                             |prof| {
                                 prof.webcam.use_status = true;
                                 prof.webcam.status = enabled;
                             },
-                        );
-                        self.emit_profile_changed(&updated);
+                        ) {
+                            let updated = {
+                                let mut active = self.write_rw(&self.active_profile);
+                                active.webcam.use_status = true;
+                                active.webcam.status = enabled;
+                                active.clone()
+                            };
+                            self.sync_latest_committed_profile(&updated);
+                            drop(_reconcile_guard);
+                            self.emit_profile_changed(&updated);
+                        }
                     }
                 } else {
                     let next = !self.get_webcam_sw_status();

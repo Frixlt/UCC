@@ -250,8 +250,13 @@ async fn n01_lid_close_on_battery_invokes_logind_suspend() {
     .await
     .unwrap();
 
-    // Allow logind monitor loop to acquire inhibitor and subscribe to LidClosed signals.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Wait for logind monitor loop to acquire inhibitor and subscribe to LidClosed signals.
+    let inhibit_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while inhibit_calls.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < inhibit_deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(30)).await;
 
     // Emit LidClosed = true on mock org.freedesktop.login1.Manager.
     lid_closed.store(true, Ordering::SeqCst);
@@ -268,7 +273,11 @@ async fn n01_lid_close_on_battery_invokes_logind_suspend() {
         .await
         .unwrap();
 
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let suspend_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while suspend_calls.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < suspend_deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     runtime.shutdown(Duration::from_secs(2)).await;
 
     assert!(
@@ -620,7 +629,15 @@ async fn r03_get_prime_state_does_not_block_tokio_async_worker() {
     let bin_dir = tmp.path().join("usr/bin");
     std::fs::create_dir_all(&bin_dir).unwrap();
     let prime_bin = bin_dir.join("prime-select");
-    std::fs::write(&prime_bin, "#!/bin/sh\nsleep 0.8\necho nvidia\n").unwrap();
+    let entered_marker = tmp.path().join("prime_select_entered");
+    std::fs::write(
+        &prime_bin,
+        format!(
+            "#!/bin/sh\n: > '{}'\nsleep 0.8\necho nvidia\n",
+            entered_marker.display()
+        ),
+    )
+    .unwrap();
     std::fs::set_permissions(&prime_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let backend = build_backend(tmp.path(), true);
@@ -657,8 +674,15 @@ async fn r03_get_prime_state_does_not_block_tokio_async_worker() {
     let prime_proxy = proxy.clone();
     let prime_task = tokio::spawn(async move { prime_proxy.get_prime_state().await });
 
-    // Give the server a moment to enter `GetPrimeState`.
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    // Wait deterministically for the fake `prime-select` subprocess to start sleeping.
+    let wait_deadline = Instant::now() + Duration::from_secs(2);
+    while !entered_marker.exists() && Instant::now() < wait_deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        entered_marker.exists(),
+        "R03: fake prime-select did not start within 2s"
+    );
 
     let probe_start = Instant::now();
     let power_state = proxy.get_power_state().await.unwrap();

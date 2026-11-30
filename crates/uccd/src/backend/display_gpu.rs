@@ -1030,8 +1030,8 @@ impl LiveUccdBackend {
     pub(super) fn apply_charging_settings_checked(
         &self,
         profile: &UccProfile,
-        start_epoch: Option<u64>,
-    ) -> Result<ChargingRollback, ()> {
+        _start_epoch: Option<u64>,
+    ) -> Result<ChargingRollback, Box<ChargingRollback>> {
         let mut rb = ChargingRollback::default();
         if self.is_vendor_unsupported() || ucc_config::is_read_only_preview() {
             return Ok(rb);
@@ -1060,7 +1060,7 @@ impl LiveUccdBackend {
 
         if let (Some(s), Some(e)) = (start, end) {
             if s >= e && (explicit_start || explicit_end) {
-                return Err(());
+                return Err(Box::new(rb));
             }
         }
 
@@ -1112,7 +1112,7 @@ impl LiveUccdBackend {
                 let has_ct = self.sysfs.exists(&ct_path);
 
                 if (explicit_end && !has_end) || (explicit_start && !has_start) {
-                    return Err(());
+                    return Err(Box::new(rb));
                 }
 
                 rb.bat_dir = Some(bat.clone());
@@ -1139,7 +1139,7 @@ impl LiveUccdBackend {
                     || (start.is_some() && has_end && prev_end_u8.is_none())
                     || (target_ct.is_some() && has_ct && rb.prev_type.is_none())
                 {
-                    return Err(());
+                    return Err(Box::new(rb));
                 }
 
                 let write_end_first =
@@ -1150,7 +1150,6 @@ impl LiveUccdBackend {
                         if has_end && prev_end_u8 != Some(e) {
                             rb.wrote_end = true;
                             if !self.write_charging_u8_checked(&end_path, e, false) {
-                                let _ = self.restore_charging_rollback(rb, start_epoch);
                                 return Err(());
                             }
                         }
@@ -1162,7 +1161,6 @@ impl LiveUccdBackend {
                         if has_start && end.is_none_or(|e| s < e) && prev_start_u8 != Some(s) {
                             rb.wrote_start = true;
                             if !self.write_charging_u8_checked(&start_path, s, false) {
-                                let _ = self.restore_charging_rollback(rb, start_epoch);
                                 return Err(());
                             }
                         }
@@ -1170,20 +1168,20 @@ impl LiveUccdBackend {
                     Ok(())
                 };
 
-                if write_end_first {
-                    write_end_step(&mut rb)?;
-                    write_start_step(&mut rb)?;
+                let threshold_res = if write_end_first {
+                    write_end_step(&mut rb).and_then(|()| write_start_step(&mut rb))
                 } else {
-                    write_start_step(&mut rb)?;
-                    write_end_step(&mut rb)?;
+                    write_start_step(&mut rb).and_then(|()| write_end_step(&mut rb))
+                };
+                if threshold_res.is_err() {
+                    return Err(Box::new(rb));
                 }
 
                 if let Some(ct) = target_ct {
                     if has_ct && rb.prev_type.as_deref() != Some(ct.trim()) {
                         rb.wrote_type = true;
                         if !self.write_charging_token_checked(&ct_path, &ct, false) {
-                            let _ = self.restore_charging_rollback(&rb, start_epoch);
-                            return Err(());
+                            return Err(Box::new(rb));
                         }
                     }
                 }
@@ -1203,19 +1201,16 @@ impl LiveUccdBackend {
                     rb.profile_path = Some(cur_path.clone());
                     rb.prev_profile = self.active_bracket_token(&cur_path);
                     if rb.prev_profile.is_none() {
-                        let _ = self.restore_charging_rollback(&rb, start_epoch);
-                        return Err(());
+                        return Err(Box::new(rb));
                     }
                     if rb.prev_profile.as_deref() != Some(desc) {
                         rb.wrote_profile = true;
                         if !self.write_charging_token_checked(&cur_path, desc, false) {
-                            let _ = self.restore_charging_rollback(&rb, start_epoch);
-                            return Err(());
+                            return Err(Box::new(rb));
                         }
                     }
                 } else if explicit_prof {
-                    let _ = self.restore_charging_rollback(&rb, start_epoch);
-                    return Err(());
+                    return Err(Box::new(rb));
                 }
             } else {
                 let avail = self.platform.charging_profiles_available();
@@ -1223,13 +1218,11 @@ impl LiveUccdBackend {
                     if avail.iter().any(|p| p == desc) {
                         rb.prev_profile = self.platform.read_charging_profile().ok();
                         if rb.prev_profile.is_none() {
-                            let _ = self.restore_charging_rollback(&rb, start_epoch);
-                            return Err(());
+                            return Err(Box::new(rb));
                         }
                         if rb.prev_profile.as_deref() != Some(desc) {
                             if self.write_aborted_by_shutdown() {
-                                let _ = self.restore_charging_rollback(&rb, start_epoch);
-                                return Err(());
+                                return Err(Box::new(rb));
                             }
                             rb.wrote_profile = true;
                             self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
@@ -1238,17 +1231,14 @@ impl LiveUccdBackend {
                                     == Some(desc);
                             self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
                             if !ok {
-                                let _ = self.restore_charging_rollback(&rb, start_epoch);
-                                return Err(());
+                                return Err(Box::new(rb));
                             }
                         }
                     } else if explicit_prof {
-                        let _ = self.restore_charging_rollback(&rb, start_epoch);
-                        return Err(());
+                        return Err(Box::new(rb));
                     }
                 } else if explicit_prof {
-                    let _ = self.restore_charging_rollback(&rb, start_epoch);
-                    return Err(());
+                    return Err(Box::new(rb));
                 }
             }
         }
@@ -1265,23 +1255,19 @@ impl LiveUccdBackend {
                     rb.priority_path = Some(cur_path.clone());
                     rb.prev_priority = self.active_bracket_token(&cur_path);
                     if rb.prev_priority.is_none() {
-                        let _ = self.restore_charging_rollback(&rb, start_epoch);
-                        return Err(());
+                        return Err(Box::new(rb));
                     }
                     if rb.prev_priority.as_deref() != Some(desc) {
                         rb.wrote_priority = true;
                         if !self.write_charging_token_checked(&cur_path, desc, false) {
-                            let _ = self.restore_charging_rollback(&rb, start_epoch);
-                            return Err(());
+                            return Err(Box::new(rb));
                         }
                     }
                 } else if explicit_prio {
-                    let _ = self.restore_charging_rollback(&rb, start_epoch);
-                    return Err(());
+                    return Err(Box::new(rb));
                 }
             } else if explicit_prio {
-                let _ = self.restore_charging_rollback(&rb, start_epoch);
-                return Err(());
+                return Err(Box::new(rb));
             }
         }
 
@@ -2370,7 +2356,6 @@ impl LiveUccdBackend {
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
         let prev_hw_offset = self.read_ctgp_baseline();
         let prev_mem_offset = *self.lock_mutex(&self.nvidia_power_offset);
-        let prev_profile_offset = self.read_rw(&self.active_profile).nvidia_ctgp_offset;
         if !self.set_nvidia_power_offset_internal(offset) {
             return false;
         }
@@ -2380,11 +2365,6 @@ impl LiveUccdBackend {
         } else {
             None
         };
-        let updated = {
-            let mut active = self.write_rw(&self.active_profile);
-            active.nvidia_ctgp_offset = target_profile_offset;
-            active.clone()
-        };
         let persisted = self.persist_active_profile_and_settings(
             |_| {},
             |prof| {
@@ -2392,11 +2372,29 @@ impl LiveUccdBackend {
             },
         );
         if !persisted {
-            self.write_rw(&self.active_profile).nvidia_ctgp_offset = prev_profile_offset;
             if self.restore_ctgp_baseline(prev_hw_offset, None) {
                 *self.lock_mutex(&self.nvidia_power_offset) = prev_mem_offset;
             }
             return false;
+        }
+        let updated = {
+            let mut active = self.write_rw(&self.active_profile);
+            active.nvidia_ctgp_offset = target_profile_offset;
+            active.clone()
+        };
+        self.sync_latest_committed_profile(&updated);
+        {
+            let mut latest = self.lock_mutex(&self.latest_committed_profile);
+            if let Some(ref mut rec) = *latest {
+                rec.hw_ctgp = Some(applied_offset);
+            }
+        }
+        {
+            let mut baselines = self.lock_mutex(&self.in_flight_ctgp_baselines);
+            self.ctgp_commit_seq.fetch_add(1, Ordering::SeqCst);
+            for (_, base) in baselines.iter_mut() {
+                *base = applied_offset;
+            }
         }
         drop(_reconcile_guard);
         self.emit_profile_changed(&updated);
@@ -2586,6 +2584,9 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn read_ctgp_baseline(&self) -> Option<i32> {
+        if !self.capabilities.device.ctgp_supported {
+            return None;
+        }
         // Priority aligned with `set_nvidia_power_offset_internal`: sysfs -> platform -> NVML.
         if let Some(ctgp_path) = self.nvidia_ctgp_sysfs_path() {
             return self

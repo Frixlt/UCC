@@ -58,6 +58,8 @@ fn run_check(settings_path: &str, caps_path: &str) -> Result<Value, String> {
         serde_json::to_string(&root).map_err(|e| format!("Failed encoding settings: {e}"))?;
     let parsed_settings = UccSettings::from_json(&root_str)
         .map_err(|e| format!("UCC settings parser rejected import: {e}"))?;
+    ucc_config::ConfigManager::validate_settings(&parsed_settings)
+        .map_err(|e| format!("UCC settings validation rejected import: {e}"))?;
 
     let power_devices = root
         .get("powerDevices")
@@ -138,13 +140,25 @@ fn run_check(settings_path: &str, caps_path: &str) -> Result<Value, String> {
 
     if let Some(custom_kbd) = parsed_settings.custom_keyboard_profiles.as_ref() {
         for (id, entry) in custom_kbd {
-            if let Some(arr) = entry.json.get("states").and_then(|v| v.as_array()) {
-                for st in arr {
-                    let obj = st.as_object().ok_or_else(|| {
-                        format!("Invalid state entry in customKeyboardProfiles.{id}")
-                    })?;
-                    validate_state_entry(obj)?;
-                }
+            let Some(states_val) = entry.json.get("states") else {
+                return Err(format!(
+                    "Missing 'states' array in customKeyboardProfiles.{id}"
+                ));
+            };
+            let arr = states_val.as_array().ok_or_else(|| {
+                format!("Invalid 'states' (expected array) in customKeyboardProfiles.{id}")
+            })?;
+            if arr.len() as u64 != zones {
+                return Err(format!(
+                    "Keyboard zone count mismatch in customKeyboardProfiles.{id}: got {}, expected {zones}",
+                    arr.len()
+                ));
+            }
+            for st in arr {
+                let obj = st
+                    .as_object()
+                    .ok_or_else(|| format!("Invalid state entry in customKeyboardProfiles.{id}"))?;
+                validate_state_entry(obj)?;
             }
         }
     }
@@ -159,27 +173,34 @@ fn run_check(settings_path: &str, caps_path: &str) -> Result<Value, String> {
 
     if let Some(custom_fans) = parsed_settings.custom_fan_profiles.as_ref() {
         for (id, fan_entry) in custom_fans {
-            if let Some(obj) = fan_entry.json.as_object() {
-                for curve_key in ["tableCPU", "tableGPU", "tablePump", "tableWaterCoolerFan"] {
-                    if let Some(points) = obj.get(curve_key).and_then(|v| v.as_array()) {
-                        for pt in points {
-                            let temp = pt
-                                .get("temp")
-                                .and_then(parse_rounded_curve_coord)
-                                .ok_or_else(|| {
-                                    format!("Invalid temp in customFanProfiles.{id}.{curve_key}")
-                                })?;
-                            let speed = pt
-                                .get("speed")
-                                .and_then(parse_rounded_curve_coord)
-                                .ok_or_else(|| {
-                                    format!("Invalid speed in customFanProfiles.{id}.{curve_key}")
-                                })?;
-                            if !(0..=150).contains(&temp) || !(0..=100).contains(&speed) {
-                                return Err(format!(
-                                    "Out-of-range fan point ({temp}, {speed}) in customFanProfiles.{id}.{curve_key}"
-                                ));
-                            }
+            let obj = fan_entry.json.as_object().ok_or_else(|| {
+                format!("Invalid customFanProfiles.{id}.json (expected JSON object)")
+            })?;
+            for curve_key in ["tableCPU", "tableGPU", "tablePump", "tableWaterCoolerFan"] {
+                if let Some(raw_curve) = obj.get(curve_key) {
+                    if raw_curve.is_null() {
+                        continue;
+                    }
+                    let points = raw_curve.as_array().ok_or_else(|| {
+                        format!("Invalid {curve_key} (expected array) in customFanProfiles.{id}")
+                    })?;
+                    for pt in points {
+                        let temp = pt
+                            .get("temp")
+                            .and_then(parse_rounded_curve_coord)
+                            .ok_or_else(|| {
+                                format!("Invalid temp in customFanProfiles.{id}.{curve_key}")
+                            })?;
+                        let speed = pt
+                            .get("speed")
+                            .and_then(parse_rounded_curve_coord)
+                            .ok_or_else(|| {
+                                format!("Invalid speed in customFanProfiles.{id}.{curve_key}")
+                            })?;
+                        if !(0..=150).contains(&temp) || !(0..=100).contains(&speed) {
+                            return Err(format!(
+                                "Out-of-range fan point ({temp}, {speed}) in customFanProfiles.{id}.{curve_key}"
+                            ));
                         }
                     }
                 }
@@ -195,12 +216,14 @@ fn run_check(settings_path: &str, caps_path: &str) -> Result<Value, String> {
         if let Some(ref kb_id) = prof.selected_keyboard_profile {
             let kb_trimmed = kb_id.trim();
             if !kb_trimmed.is_empty() && !kb_trimmed.starts_with("__") {
-                if let Some(custom_kbd) = parsed_settings.custom_keyboard_profiles.as_ref() {
-                    if !custom_kbd.contains_key(kb_trimmed) {
-                        return Err(format!(
-                            "Profile {id} references unknown selectedKeyboardProfile: {kb_trimmed}"
-                        ));
-                    }
+                let exists = parsed_settings
+                    .custom_keyboard_profiles
+                    .as_ref()
+                    .is_some_and(|custom_kbd| custom_kbd.contains_key(kb_trimmed));
+                if !exists {
+                    return Err(format!(
+                        "Profile {id} references unknown selectedKeyboardProfile: {kb_trimmed}"
+                    ));
                 }
             }
         }

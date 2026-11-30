@@ -160,11 +160,12 @@ fn format_panic_payload(payload: Box<dyn std::any::Any + Send>) -> String {
         .unwrap_or_else(|| "panic payload".to_string())
 }
 
-async fn run_detached_blocking<F>(thread_name: &'static str, f: F) -> Result<(), String>
+async fn run_detached_blocking_value<F, T>(thread_name: &'static str, f: F) -> Result<T, String>
 where
-    F: FnOnce() + Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
 {
-    let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<T, String>>();
     std::thread::Builder::new()
         .name(thread_name.to_string())
         .spawn(move || {
@@ -177,6 +178,13 @@ where
         Ok(res) => res,
         Err(_) => Err(format!("{thread_name} channel closed unexpectedly")),
     }
+}
+
+async fn run_detached_blocking<F>(thread_name: &'static str, f: F) -> Result<(), String>
+where
+    F: FnOnce() + Send + 'static,
+{
+    run_detached_blocking_value(thread_name, f).await
 }
 
 fn startup_prime_timeout() -> Duration {
@@ -602,8 +610,7 @@ impl DaemonRuntime {
         tokio::select! {
             biased;
             _ = &mut shutdown_fut => {
-                unregister_uccd_paths(&connection).await;
-                abort_startup(connection, bus_name, backend, false, false).await;
+                abort_startup(connection, bus_name, backend, true, false).await;
                 return Ok(None);
             }
             req_res = connection.request_name_with_flags(bus_name.as_str(), flags) => {
@@ -648,6 +655,11 @@ impl DaemonRuntime {
             }
         };
 
+        // Store inherited CPU defaults in RAM immediately (no sysfs writes yet) so any
+        // pre-activation cancellation or thread-spawn failure still preserves/hands them off.
+        let has_inherited_cpu_defaults = inherited_cpu_defaults.is_some();
+        backend.store_inherited_cpu_defaults(&inherited_cpu_defaults);
+
         let activate_timeout = startup_activate_timeout();
         let activate_backend = Arc::clone(&backend);
         tokio::select! {
@@ -659,6 +671,9 @@ impl DaemonRuntime {
             act_res = tokio::time::timeout(
                 activate_timeout,
                 run_detached_blocking("uccd-activate", move || {
+                    let Some(_op_guard) = activate_backend.enter_worker_hw_op() else {
+                        return;
+                    };
                     let _ = activate_backend.load_sleep_state_read_only();
                     activate_backend.seed_inherited_cpu_defaults(inherited_cpu_defaults);
                     activate_backend.activate_hardware();
@@ -670,7 +685,7 @@ impl DaemonRuntime {
                 match act_res {
                     Ok(Ok(())) => {}
                     Ok(Err(err)) => {
-                        if backend.was_hardware_activated() {
+                        if backend.was_hardware_activated() || has_inherited_cpu_defaults {
                             abort_startup(connection, bus_name, backend, true, true).await;
                         } else {
                             unregister_uccd_paths(&connection).await;
@@ -742,11 +757,14 @@ impl DaemonRuntime {
                                         return;
                                     }
                                     let b_run = Arc::clone(&b_disc);
-                                    let _ = tokio::task::spawn_blocking(move || {
-                                        if let Some(_g) = b_run.enter_worker_hw_op() {
-                                            b_run.reconcile_power_state(false);
-                                        }
-                                    })
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_secs(4),
+                                        run_detached_blocking("uccd-disc-rec", move || {
+                                            if let Some(_g) = b_run.enter_worker_hw_op() {
+                                                b_run.reconcile_power_state(false);
+                                            }
+                                        }),
+                                    )
                                     .await;
                                 }
                             }
@@ -1410,20 +1428,26 @@ async fn handle_lid_change(
     backend: &Arc<LiveUccdBackend>,
     closed: bool,
     holds_inhibitor: bool,
+    stop_rx: &mut watch::Receiver<bool>,
 ) {
     let b = Arc::clone(backend);
-    let action = tokio::task::spawn_blocking(move || {
-        let _g = b.enter_worker_hw_op()?;
-        let transitioned = b.on_lid_state_changed(closed);
-        if transitioned && closed && holds_inhibitor {
-            Some(b.evaluate_lid_close_action())
-        } else {
-            None
-        }
-    })
-    .await
-    .ok()
-    .flatten();
+    let hw_fut = tokio::time::timeout(
+        Duration::from_secs(4),
+        run_detached_blocking_value("uccd-lid-hw", move || {
+            let _g = b.enter_worker_hw_op()?;
+            let transitioned = b.on_lid_state_changed(closed);
+            if transitioned && closed && holds_inhibitor {
+                Some(b.evaluate_lid_close_action())
+            } else {
+                None
+            }
+        }),
+    );
+    let action = tokio::select! {
+        biased;
+        _ = stop_rx.changed() => return,
+        res = hw_fut => res.ok().and_then(|r| r.ok()).flatten(),
+    };
 
     let Some(action) = action else {
         return;
@@ -1460,15 +1484,35 @@ async fn run_logind_monitor_loop(
     backend: Arc<LiveUccdBackend>,
     stop_rx: &mut watch::Receiver<bool>,
 ) {
+    let mut backoff = Duration::from_secs(1);
+    while !*stop_rx.borrow() {
+        let exited_on_stop = run_logind_monitor_session(&connection, &backend, stop_rx).await;
+        if exited_on_stop || *stop_rx.borrow() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            _ = stop_rx.changed() => break,
+            _ = tokio::time::sleep(backoff) => {}
+        }
+        backoff = (backoff * 2).min(Duration::from_secs(30));
+    }
+}
+
+async fn run_logind_monitor_session(
+    connection: &zbus::Connection,
+    backend: &Arc<LiveUccdBackend>,
+    stop_rx: &mut watch::Receiver<bool>,
+) -> bool {
     let Ok(login_proxy) = zbus::Proxy::new(
-        &connection,
+        connection,
         "org.freedesktop.login1",
         "/org/freedesktop/login1",
         "org.freedesktop.login1.Manager",
     )
     .await
     else {
-        return;
+        return false;
     };
 
     if let Ok(closed) = login_proxy.get_property::<bool>("LidClosed").await {
@@ -1479,13 +1523,13 @@ async fn run_logind_monitor_loop(
     let mut inhibitor_fd: Option<zbus::zvariant::OwnedFd> = None;
 
     let Ok(sleep_stream) = login_proxy.receive_signal("PrepareForSleep").await else {
-        return;
+        return false;
     };
     let mut sleep_inhibitor_fd = acquire_sleep_delay_inhibitor(&login_proxy).await;
     let mut sleep_stream = std::pin::pin!(sleep_stream);
 
     let mut login_props_stream = match zbus::Proxy::new(
-        &connection,
+        connection,
         "org.freedesktop.login1",
         "/org/freedesktop/login1",
         "org.freedesktop.DBus.Properties",
@@ -1501,7 +1545,7 @@ async fn run_logind_monitor_loop(
     };
 
     let mut upower_props_stream = match zbus::Proxy::new(
-        &connection,
+        connection,
         "org.freedesktop.UPower",
         "/org/freedesktop/UPower",
         "org.freedesktop.DBus.Properties",
@@ -1516,38 +1560,101 @@ async fn run_logind_monitor_loop(
         Err(_) => None,
     };
 
+    let mut login_noc_stream = match zbus::fdo::DBusProxy::new(connection).await {
+        Ok(p) => p
+            .receive_name_owner_changed_with_args(&[(0, "org.freedesktop.login1")])
+            .await
+            .ok()
+            .map(Box::pin),
+        Err(_) => None,
+    };
+
     if login_props_stream.is_some() || upower_props_stream.is_some() {
-        sync_lid_inhibitor(&login_proxy, &backend, &mut inhibitor_fd).await;
+        sync_lid_inhibitor(&login_proxy, backend, &mut inhibitor_fd).await;
     }
 
+    let mut exited_on_stop = false;
     loop {
+        if *stop_rx.borrow() {
+            exited_on_stop = true;
+            break;
+        }
         tokio::select! {
             biased;
-            _ = stop_rx.changed() => break,
+            _ = stop_rx.changed() => {
+                exited_on_stop = true;
+                break;
+            }
             maybe_sig = std::future::poll_fn(|cx| sleep_stream.as_mut().poll_next(cx)) => {
                 let Some(msg) = maybe_sig else { break; };
                 if let Ok((sleeping,)) = msg.body().deserialize::<(bool,)>() {
-                    let b = Arc::clone(&backend);
+                    let b = Arc::clone(backend);
                     if sleeping {
-                        let _ = tokio::task::spawn_blocking(move || {
-                            if let Some(_g) = b.enter_worker_hw_op() {
-                                b.on_system_suspend();
+                        let prep = tokio::time::timeout(
+                            Duration::from_secs(4),
+                            run_detached_blocking("uccd-suspend-hw", move || {
+                                if let Some(_g) = b.enter_worker_hw_op() {
+                                    b.on_system_suspend();
+                                }
+                            }),
+                        );
+                        tokio::select! {
+                            biased;
+                            _ = stop_rx.changed() => {
+                                sleep_inhibitor_fd = None;
+                                exited_on_stop = true;
+                                break;
                             }
-                        })
-                        .await;
-                        // Release delay inhibitor only after suspend prep completes.
+                            _ = prep => {}
+                        }
                         sleep_inhibitor_fd = None;
                     } else {
-                        let _ = tokio::task::spawn_blocking(move || {
-                            if let Some(_g) = b.enter_worker_hw_op() {
-                                b.on_system_resume();
-                                b.reconcile_power_state(true);
+                        let resume = tokio::time::timeout(
+                            Duration::from_secs(4),
+                            run_detached_blocking("uccd-resume-hw", move || {
+                                if let Some(_g) = b.enter_worker_hw_op() {
+                                    b.on_system_resume();
+                                    b.reconcile_power_state(true);
+                                }
+                            }),
+                        );
+                        tokio::select! {
+                            biased;
+                            _ = stop_rx.changed() => {
+                                exited_on_stop = true;
+                                break;
                             }
-                        })
-                        .await;
+                            _ = resume => {}
+                        }
                         if sleep_inhibitor_fd.is_none() {
                             sleep_inhibitor_fd =
                                 acquire_sleep_delay_inhibitor(&login_proxy).await;
+                        }
+                    }
+                }
+            }
+            maybe_noc = async {
+                match login_noc_stream.as_mut() {
+                    Some(stream) => std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let Some(msg) = maybe_noc else {
+                    login_noc_stream = None;
+                    continue;
+                };
+                if let Ok(args) = msg.args() {
+                    if args.new_owner.as_ref().is_some_and(|o| !o.is_empty()) {
+                        // Drop stale inhibitor FDs from the previous logind instance before
+                        // re-acquiring so sync_lid_inhibitor does not keep a dead FD.
+                        drop(sleep_inhibitor_fd.take());
+                        inhibitor_fd = None;
+                        if let Ok(closed) = login_proxy.get_property::<bool>("LidClosed").await {
+                            backend.seed_initial_lid_state(closed);
+                        }
+                        sleep_inhibitor_fd = acquire_sleep_delay_inhibitor(&login_proxy).await;
+                        if login_props_stream.is_some() || upower_props_stream.is_some() {
+                            sync_lid_inhibitor(&login_proxy, backend, &mut inhibitor_fd).await;
                         }
                     }
                 }
@@ -1560,7 +1667,7 @@ async fn run_logind_monitor_loop(
                     )
                     | Err(broadcast::error::RecvError::Lagged(_)) => {
                         if login_props_stream.is_some() || upower_props_stream.is_some() {
-                            sync_lid_inhibitor(&login_proxy, &backend, &mut inhibitor_fd).await;
+                            sync_lid_inhibitor(&login_proxy, backend, &mut inhibitor_fd).await;
                         } else {
                             inhibitor_fd = None;
                         }
@@ -1585,7 +1692,7 @@ async fn run_logind_monitor_loop(
                     continue;
                 };
                 if let Some(closed) = extract_lid_closed_change(&msg, "org.freedesktop.login1.Manager", "LidClosed") {
-                    handle_lid_change(&login_proxy, &backend, closed, inhibitor_fd.is_some()).await;
+                    handle_lid_change(&login_proxy, backend, closed, inhibitor_fd.is_some(), stop_rx).await;
                 }
             }
             maybe_msg = next_signal_opt(upower_props_stream.as_mut()) => {
@@ -1597,11 +1704,12 @@ async fn run_logind_monitor_loop(
                     continue;
                 };
                 if let Some(closed) = extract_lid_closed_change(&msg, "org.freedesktop.UPower", "LidIsClosed") {
-                    handle_lid_change(&login_proxy, &backend, closed, inhibitor_fd.is_some()).await;
+                    handle_lid_change(&login_proxy, backend, closed, inhibitor_fd.is_some(), stop_rx).await;
                 }
             }
         }
     }
     drop(sleep_inhibitor_fd);
     drop(inhibitor_fd);
+    exited_on_stop
 }

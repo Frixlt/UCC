@@ -19,6 +19,7 @@ use zbus::zvariant::OwnedValue;
 struct BlockingWebcamBackend {
     in_flight: AtomicUsize,
     max_in_flight: AtomicUsize,
+    released: std::sync::atomic::AtomicBool,
     gate: Arc<tokio::sync::Notify>,
 }
 
@@ -32,7 +33,14 @@ impl UccdBackend for BlockingWebcamBackend {
             .build()
             .unwrap();
         rt.block_on(async {
-            let _ = tokio::time::timeout(Duration::from_secs(3), self.gate.notified()).await;
+            if !self.released.load(Ordering::SeqCst) {
+                let notified = self.gate.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if !self.released.load(Ordering::SeqCst) {
+                    let _ = tokio::time::timeout(Duration::from_secs(3), notified).await;
+                }
+            }
         });
         self.in_flight.fetch_sub(1, Ordering::SeqCst);
         true
@@ -44,6 +52,7 @@ async fn t_sec_04_offload_concurrency_is_bounded_under_slow_rpc_flood() {
     let backend = Arc::new(BlockingWebcamBackend {
         in_flight: AtomicUsize::new(0),
         max_in_flight: AtomicUsize::new(0),
+        released: std::sync::atomic::AtomicBool::new(false),
         gate: Arc::new(tokio::sync::Notify::new()),
     });
     let bus_name = format!("org.test.uccd.sec04_{}", std::process::id());
@@ -74,16 +83,22 @@ async fn t_sec_04_offload_concurrency_is_bounded_under_slow_rpc_flood() {
         handles.push(tokio::spawn(async move { p.set_webcam(true).await }));
     }
 
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while backend.max_in_flight.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
     let peak = backend.max_in_flight.load(Ordering::SeqCst);
+    backend.released.store(true, Ordering::SeqCst);
     backend.gate.notify_waiters();
     for h in handles {
         let _ = h.await;
     }
 
     assert!(
-        peak <= 16,
-        "offload_* spawned {peak} concurrent blocking OS threads on 40 RPCs; concurrency must be bounded (<= 16)"
+        (1..=16).contains(&peak),
+        "offload_* spawned {peak} concurrent blocking OS threads on 40 RPCs; concurrency must be bounded (1..=16)"
     );
 }
 
@@ -380,6 +395,7 @@ impl UccdBackend for ReadEnabledBackend {
 
 struct MockScopedPolkitAuthority {
     gated_sender: String,
+    released: Arc<std::sync::atomic::AtomicBool>,
     gate: Arc<tokio::sync::Notify>,
     in_flight_for_gated: Arc<AtomicUsize>,
     max_in_flight_for_gated: Arc<AtomicUsize>,
@@ -404,7 +420,14 @@ impl MockScopedPolkitAuthority {
             let cur = self.in_flight_for_gated.fetch_add(1, Ordering::SeqCst) + 1;
             self.max_in_flight_for_gated
                 .fetch_max(cur, Ordering::SeqCst);
-            let _ = tokio::time::timeout(Duration::from_secs(2), self.gate.notified()).await;
+            if !self.released.load(Ordering::SeqCst) {
+                let notified = self.gate.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if !self.released.load(Ordering::SeqCst) {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), notified).await;
+                }
+            }
             self.in_flight_for_gated.fetch_sub(1, Ordering::SeqCst);
         } else {
             self.innocent_calls.fetch_add(1, Ordering::SeqCst);
@@ -431,6 +454,7 @@ async fn t_sec_ipc03_per_sender_read_load_bounded_without_starving_other_clients
         .await
         .unwrap();
 
+    let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let gate = Arc::new(tokio::sync::Notify::new());
     let in_flight_for_gated = Arc::new(AtomicUsize::new(0));
     let max_in_flight_for_gated = Arc::new(AtomicUsize::new(0));
@@ -444,6 +468,7 @@ async fn t_sec_ipc03_per_sender_read_load_bounded_without_starving_other_clients
             "/org/freedesktop/PolicyKit1/Authority",
             MockScopedPolkitAuthority {
                 gated_sender: abusive_sender,
+                released: Arc::clone(&released),
                 gate: Arc::clone(&gate),
                 in_flight_for_gated: Arc::clone(&in_flight_for_gated),
                 max_in_flight_for_gated: Arc::clone(&max_in_flight_for_gated),
@@ -487,15 +512,25 @@ async fn t_sec_ipc03_per_sender_read_load_bounded_without_starving_other_clients
         .await
         .unwrap();
 
+    let early_rejected = Arc::new(AtomicUsize::new(0));
     let mut handles = Vec::new();
     for _ in 0..16 {
         let p = abusive_proxy.clone();
+        let rej = Arc::clone(&early_rejected);
         handles.push(tokio::spawn(async move {
-            p.get_display_brightness().await.unwrap_or(-1) == 77
+            let ok = p.get_display_brightness().await.unwrap_or(-1) == 77;
+            if !ok {
+                rej.fetch_add(1, Ordering::SeqCst);
+            }
+            ok
         }));
     }
 
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    let sat_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while in_flight_for_gated.load(Ordering::SeqCst) < 8 && std::time::Instant::now() < sat_deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 
     let innocent_val = tokio::time::timeout(
         Duration::from_millis(750),
@@ -509,10 +544,18 @@ async fn t_sec_ipc03_per_sender_read_load_bounded_without_starving_other_clients
 
     let peak = max_in_flight_for_gated.load(Ordering::SeqCst);
     assert!(
-        peak <= 8,
-        "per-sender Polkit read admission allowed {peak} concurrent calls (expected <= 8)"
+        (1..=8).contains(&peak),
+        "per-sender Polkit read admission allowed {peak} concurrent calls (expected 1..=8)"
     );
 
+    // Wait deterministically (bounded < 1.5s, safely under MockScopedPolkitAuthority's 2s gate)
+    // until all 8 excess queued abusive calls have timed out and been rejected before releasing.
+    let rej_deadline = std::time::Instant::now() + Duration::from_millis(1500);
+    while early_rejected.load(Ordering::SeqCst) < 8 && std::time::Instant::now() < rej_deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    released.store(true, Ordering::SeqCst);
     gate.notify_waiters();
     let mut allowed = 0usize;
     let mut rejected = 0usize;
@@ -698,6 +741,7 @@ async fn t_sec_ipc03_oversized_json_payloads_rejected_before_auth_and_backend() 
 
 struct LaneIsolationBackend {
     charging_in_flight: AtomicUsize,
+    released: std::sync::atomic::AtomicBool,
     charging_gate: Arc<tokio::sync::Notify>,
     display_calls: AtomicUsize,
     lighting_calls: AtomicUsize,
@@ -711,8 +755,14 @@ impl UccdBackend for LaneIsolationBackend {
             .build()
             .unwrap();
         rt.block_on(async {
-            let _ =
-                tokio::time::timeout(Duration::from_secs(3), self.charging_gate.notified()).await;
+            if !self.released.load(Ordering::SeqCst) {
+                let notified = self.charging_gate.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if !self.released.load(Ordering::SeqCst) {
+                    let _ = tokio::time::timeout(Duration::from_secs(3), notified).await;
+                }
+            }
         });
         self.charging_in_flight.fetch_sub(1, Ordering::SeqCst);
         true
@@ -734,6 +784,7 @@ async fn offload_lane_isolation_across_independent_lanes() {
     let daemon = PrivateDbusDaemon::spawn();
     let backend = Arc::new(LaneIsolationBackend {
         charging_in_flight: AtomicUsize::new(0),
+        released: std::sync::atomic::AtomicBool::new(false),
         charging_gate: Arc::new(tokio::sync::Notify::new()),
         display_calls: AtomicUsize::new(0),
         lighting_calls: AtomicUsize::new(0),
@@ -812,6 +863,7 @@ async fn offload_lane_isolation_across_independent_lanes() {
     );
 
     // Release blocked Charging lane workers cleanly.
+    backend.released.store(true, Ordering::SeqCst);
     backend.charging_gate.notify_waiters();
     for handle in charging_handles {
         let _ = handle.await;

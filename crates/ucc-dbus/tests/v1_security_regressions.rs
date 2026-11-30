@@ -523,13 +523,17 @@ async fn p0_dbus_read_rpc_does_not_block_tokio_executor() {
         .unwrap();
 
     // Run slow Read RPC and a fast Tokio timer concurrently on a single-threaded runtime.
+    let t0 = std::time::Instant::now();
     let rpc_fut = proxy.get_system_info_json();
     let timer_fut = async {
         tokio::time::sleep(Duration::from_millis(20)).await;
-        true
+        t0.elapsed()
     };
-    let (res, timer_ok) = tokio::join!(rpc_fut, timer_fut);
-    assert!(timer_ok);
+    let (res, timer_elapsed) = tokio::join!(rpc_fut, timer_fut);
+    assert!(
+        timer_elapsed < Duration::from_millis(90),
+        "Tokio current_thread executor was blocked by Read RPC (timer woke after {timer_elapsed:?})"
+    );
     assert!(entered.load(Ordering::SeqCst));
     assert_eq!(res.unwrap(), r#"{"slow":true}"#);
 }

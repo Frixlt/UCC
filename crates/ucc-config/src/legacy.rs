@@ -5,62 +5,22 @@
 //! startup profile resolution, and round-trip parsing compatible with legacy C++ UCC.
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 use ucc_core::{ProfileState, UccProfile};
 
 pub const DEFAULT_SETTINGS_FILE: &str = "/etc/ucc/settings";
 
-/// Maximum size in bytes (16 MiB) allowed when reading legacy settings or backup files.
-const MAX_LEGACY_SETTINGS_BYTES: u64 = crate::persistence::MAX_CONFIG_FILE_BYTES as u64;
-
 use crate::error::ConfigError;
 use crate::persistence::append_suffix;
 
 fn read_bounded_to_string(path: &Path) -> std::io::Result<String> {
-    use std::io::Read as _;
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits());
-    }
-    let file = opts.open(path)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!(
-                "Refusing to read non-regular legacy file {}",
-                path.display()
-            ),
-        ));
-    }
-    let meta_len = meta.len();
-    if meta_len > MAX_LEGACY_SETTINGS_BYTES {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!(
-                "Legacy settings file {} exceeds maximum allowed size of {} bytes",
-                path.display(),
-                MAX_LEGACY_SETTINGS_BYTES
-            ),
-        ));
-    }
-    let mut buf = Vec::with_capacity(meta_len.min(MAX_LEGACY_SETTINGS_BYTES) as usize);
-    file.take(MAX_LEGACY_SETTINGS_BYTES + 1)
-        .read_to_end(&mut buf)?;
-    if buf.len() as u64 > MAX_LEGACY_SETTINGS_BYTES {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!(
-                "Legacy settings file {} exceeds maximum allowed size of {} bytes",
-                path.display(),
-                MAX_LEGACY_SETTINGS_BYTES
-            ),
-        ));
-    }
+    let (buf, _) = crate::persistence::read_bounded_nofollow(path).map_err(|err| match err {
+        ConfigError::Io(io_err) => io_err,
+        ConfigError::PermissionDenied(msg) => {
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, msg)
+        }
+        other => std::io::Error::new(std::io::ErrorKind::InvalidData, other.to_string()),
+    })?;
     String::from_utf8(buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
@@ -417,15 +377,19 @@ impl SettingsManager {
         crate::persistence::write_atomic(&self.settings_file, json.as_bytes())
     }
 
-    /// Reads settings from disk (bounded to 16 MiB), falling back to `.bak`/`.backup`
-    /// if the primary file is corrupted or oversized.
+    /// Reads settings from disk (bounded to 8 MiB), falling back to `.bak`/`.backup`
+    /// if the primary file is missing, corrupted, or oversized.
     pub fn read_settings(&self) -> Result<TccSettings, ConfigError> {
-        if self.settings_file.exists() {
-            if let Ok(content) = read_bounded_to_string(&self.settings_file) {
-                if let Some(settings) = self.parse_settings_json(&content) {
-                    return Ok(settings);
+        match crate::persistence::read_bounded_nofollow(&self.settings_file) {
+            Ok((buf, _)) => {
+                if let Ok(content) = String::from_utf8(buf) {
+                    if let Some(settings) = self.parse_settings_json(&content) {
+                        return Ok(settings);
+                    }
                 }
             }
+            Err(err @ ConfigError::PermissionDenied(_)) => return Err(err),
+            Err(_) => {}
         }
 
         // Fallback to .bak or .backup
@@ -437,11 +401,9 @@ impl SettingsManager {
         ];
 
         for backup_file in &candidate_backups {
-            if backup_file.exists() {
-                if let Ok(content) = read_bounded_to_string(backup_file) {
-                    if let Some(settings) = self.parse_settings_json(&content) {
-                        return Ok(settings);
-                    }
+            if let Ok(content) = read_bounded_to_string(backup_file) {
+                if let Some(settings) = self.parse_settings_json(&content) {
+                    return Ok(settings);
                 }
             }
         }

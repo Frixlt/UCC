@@ -30,6 +30,7 @@ impl FanPoint {
 /// A continuous piecewise-linear fan curve defined by a sequence of points.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct FanCurve {
+    #[serde(default, deserialize_with = "crate::profile::deserialize_null_default")]
     pub points: Vec<FanPoint>,
 }
 
@@ -281,15 +282,31 @@ pub fn get_pump_speed_for_temp(table: &[PumpPoint], temp: i32) -> PumpVoltage {
 pub struct FanProfile {
     pub id: String,
     pub name: String,
-    #[serde(rename = "tableCPU", default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        rename = "tableCPU",
+        default,
+        deserialize_with = "crate::profile::deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub table_cpu: Vec<FanPoint>,
-    #[serde(rename = "tableGPU", default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        rename = "tableGPU",
+        default,
+        deserialize_with = "crate::profile::deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub table_gpu: Vec<FanPoint>,
-    #[serde(rename = "tablePump", default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        rename = "tablePump",
+        default,
+        deserialize_with = "crate::profile::deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub table_pump: Vec<PumpPoint>,
     #[serde(
         rename = "tableWaterCoolerFan",
         default,
+        deserialize_with = "crate::profile::deserialize_null_default",
         skip_serializing_if = "Vec::is_empty"
     )]
     pub table_water_cooler_fan: Vec<FanPoint>,

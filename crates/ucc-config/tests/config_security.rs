@@ -187,6 +187,16 @@ fn t_cfg_06_cleanup_temp_files_removes_restore_temp_orphans() {
     let dir = unique_temp_dir("cleanup_restore");
     let orphan = dir.join(".settings.json.tmp_restore.999999901.5678");
     fs::write(&orphan, "stale").unwrap();
+    #[cfg(not(unix))]
+    {
+        let stale = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&orphan)
+            .unwrap()
+            .set_modified(stale)
+            .unwrap();
+    }
 
     let _ = cleanup_temp_files(&dir);
 
@@ -217,4 +227,50 @@ fn t_sec_02_resolve_read_path_checks_euid_before_user_config() {
         euid_pos < user_pos,
         "resolve_read_path must check geteuid() before reading user_config_path"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn t_sec_08_dangling_symlink_parent_and_target_return_permission_denied() {
+    use std::os::unix::fs::symlink;
+    use ucc_config::{write_atomic, ConfigError, ConfigManager};
+
+    let dir = std::env::temp_dir().join(format!(
+        "ucc_sec_dangling_symlink_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+
+    // 1. Dangling symlink parent in write_atomic must return PermissionDenied (not Io(AlreadyExists)).
+    let dangling_parent = dir.join("dangling_parent");
+    symlink(dir.join("nonexistent_dir"), &dangling_parent).unwrap();
+    let write_err = write_atomic(dangling_parent.join("settings.json"), b"{}")
+        .expect_err("write_atomic must reject dangling symlink parent");
+    assert!(
+        matches!(write_err, ConfigError::PermissionDenied(_)),
+        "expected PermissionDenied for dangling symlink parent, got {write_err:?}"
+    );
+
+    // 2. Dangling symlink target in ConfigManager::load must return PermissionDenied (not default settings).
+    let dangling_target = dir.join("dangling_settings.json");
+    symlink(dir.join("nonexistent_settings.json"), &dangling_target).unwrap();
+    let mgr = ConfigManager::with_custom_path(&dangling_target);
+    assert_eq!(
+        mgr.resolve_read_path().as_deref(),
+        Some(dangling_target.as_path()),
+        "resolve_read_path must detect dangling symlink entry"
+    );
+    let load_err = mgr
+        .load()
+        .expect_err("ConfigManager::load must reject dangling symlink target");
+    assert!(
+        matches!(load_err, ConfigError::PermissionDenied(_)),
+        "expected PermissionDenied for dangling symlink target, got {load_err:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
 }

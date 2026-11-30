@@ -164,6 +164,7 @@ async fn test_contract_fans_and_sensors_group() {
 
     let rev_ok = proxy.revert_fan_profiles().await.unwrap();
     assert!(rev_ok);
+    assert!(!proxy.has_temporary_fan_curves().await.unwrap());
 
     assert_eq!(proxy.get_fans_min_speed().await.unwrap(), 0);
     assert!(proxy.get_fans_off_available().await.unwrap());

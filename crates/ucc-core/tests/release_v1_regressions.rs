@@ -590,3 +590,115 @@ fn regression_fan_control_empty_curve_thermal_safety_override() {
         }
     }
 }
+
+#[test]
+fn regression_legacy_null_defaults_and_dto_parity() {
+    let profile_json = r#"{
+        "id": "null-compat",
+        "name": "Null Compat",
+        "description": null,
+        "display": {
+            "brightness": null,
+            "useBrightness": null,
+            "refreshRate": null,
+            "useRefRate": null,
+            "xResolution": null,
+            "yResolution": null,
+            "useResolution": null
+        },
+        "webcam": { "status": null, "useStatus": null },
+        "fan": {
+            "useControl": null,
+            "fanProfile": null,
+            "sameSpeed": null,
+            "autoControlWC": null,
+            "manualFanSpeed": null,
+            "manualPumpVoltage": null,
+            "enableWaterCooler": null,
+            "tableCPU": null,
+            "tableGPU": null,
+            "tablePump": null,
+            "tableWaterCoolerFan": null
+        },
+        "odmProfile": "balanced",
+        "odmPowerLimits": [35, 45],
+        "keyboard": {
+            "keyboardProfileName": null,
+            "keyboardProfileId": "kbd-1",
+            "keyboardProfileData": null,
+            "customKey": 7
+        },
+        "charging": {
+            "chargeType": " Standard ",
+            "startThreshold": 40,
+            "endThreshold": 80
+        },
+        "customTop": "keep-me"
+    }"#;
+
+    let from_profile: ucc_core::UccProfile =
+        serde_json::from_str(profile_json).expect("UccProfile must accept null defaults");
+    assert_eq!(from_profile.display.brightness, 100);
+    assert_eq!(from_profile.display.refresh_rate, -1);
+    assert!(from_profile.webcam.status);
+    assert!(from_profile.fan.use_control);
+    assert_eq!(from_profile.fan.fan_profile, "fan-balanced");
+    assert_eq!(
+        from_profile.charging.charge_type,
+        Some(ucc_core::ChargeType::Standard)
+    );
+
+    let from_dto = ucc_core::LegacyProfileDto::parse_json(profile_json)
+        .expect("LegacyProfileDto must accept null defaults, bare odmProfile/odmPowerLimits, nested charging");
+    assert_eq!(from_dto.display.brightness, 100);
+    assert_eq!(from_dto.display.refresh_rate, -1);
+    assert!(from_dto.webcam.status);
+    assert!(from_dto.fan.use_control);
+    assert_eq!(from_dto.fan.fan_profile, "fan-balanced");
+    assert_eq!(from_dto.odm_profile_name.as_deref(), Some("balanced"));
+    assert_eq!(from_dto.odm_power_limits, vec![35, 45]);
+    assert_eq!(from_dto.keyboard.keyboard_profile_id, "kbd-1");
+    assert_eq!(
+        from_dto.keyboard.extra.get("customKey"),
+        Some(&serde_json::json!(7))
+    );
+    assert_eq!(
+        from_dto.extra.get("customTop"),
+        Some(&serde_json::json!("keep-me"))
+    );
+    assert_eq!(
+        from_dto.charging.charge_type,
+        Some(ucc_core::ChargeType::Standard)
+    );
+    assert_eq!(from_dto.charging.start_threshold, Some(40));
+    assert_eq!(from_dto.charging.end_threshold, Some(80));
+
+    let fan_profile: ucc_core::FanProfile = serde_json::from_str(
+        r#"{"id":"f1","name":"F1","tableCPU":null,"tableGPU":null,"tablePump":null,"tableWaterCoolerFan":null}"#,
+    )
+    .expect("FanProfile must accept null tables");
+    assert!(fan_profile.table_cpu.is_empty());
+
+    let curve: ucc_core::FanCurve =
+        serde_json::from_str(r#"{"points":null}"#).expect("FanCurve must accept null points");
+    assert!(curve.points.is_empty());
+
+    let exp: ucc_core::ExperimentalSettings =
+        serde_json::from_str(r#"{"modeButton0x00b0Action":null,"hotkeyActions":null}"#)
+            .expect("ExperimentalSettings must accept null fields");
+    assert_eq!(exp.mode_button_0x00b0_action, "firmware");
+    assert!(exp.hotkey_actions.is_empty());
+
+    let legacy_settings: ucc_core::LegacySettingsDto = serde_json::from_str(
+        r#"{"fahrenheit":null,"stateMap":null,"profiles":null,"customKeyboardProfiles":null,"customFanProfiles":null,"cpuSettingsEnabled":null,"fanControlEnabled":null,"keyboardBacklightControlSupported":null,"keyboardLayout":null,"experimental":null}"#,
+    )
+    .expect("LegacySettingsDto must accept null fields");
+    assert!(legacy_settings.cpu_settings_enabled);
+    assert!(legacy_settings.fan_control_enabled);
+    assert!(legacy_settings.keyboard_backlight_control_supported);
+    assert_eq!(legacy_settings.keyboard_layout, "auto");
+    assert_eq!(
+        legacy_settings.experimental.mode_button_0x00b0_action,
+        "firmware"
+    );
+}

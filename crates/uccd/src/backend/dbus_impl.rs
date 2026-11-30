@@ -417,14 +417,6 @@ impl UccdBackend for LiveUccdBackend {
         if !self.set_webcam_internal(enabled) {
             return false;
         }
-        let (prev_webcam, changed, updated) = {
-            let mut active = self.write_rw(&self.active_profile);
-            let prev = active.webcam.clone();
-            active.webcam.use_status = true;
-            active.webcam.status = enabled;
-            let changed = active.webcam != prev;
-            (prev, changed, active.clone())
-        };
         let persisted = self.persist_active_profile_and_settings(
             |_| {},
             |prof| {
@@ -444,9 +436,17 @@ impl UccdBackend for LiveUccdBackend {
                     }
                 }
             }
-            self.write_rw(&self.active_profile).webcam = prev_webcam;
             return false;
         }
+        let (changed, updated) = {
+            let mut active = self.write_rw(&self.active_profile);
+            let prev = active.webcam.clone();
+            active.webcam.use_status = true;
+            active.webcam.status = enabled;
+            let changed = active.webcam != prev;
+            (changed, active.clone())
+        };
+        self.sync_latest_committed_profile(&updated);
         if changed {
             self.emit_profile_changed(&updated);
         }
@@ -828,6 +828,10 @@ impl UccdBackend for LiveUccdBackend {
 
     fn revert_fan_profiles(&self) -> bool {
         self.revert_fan_profiles_impl()
+    }
+
+    fn has_temporary_fan_curves(&self) -> bool {
+        self.has_temporary_fan_curves_impl()
     }
 
     fn get_default_profiles_json(&self) -> String {
@@ -1527,6 +1531,9 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_sensor_data_collection_status(&self, status: bool) {
+        let Some(_op_guard) = self.enter_hardware_op() else {
+            return;
+        };
         if ucc_config::is_read_only_preview() || self.write_aborted_by_shutdown() {
             return;
         }
@@ -1546,6 +1553,9 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_dgpu_d0_metrics(&self, status: bool) {
+        let Some(_op_guard) = self.enter_hardware_op() else {
+            return;
+        };
         if ucc_config::is_read_only_preview() || self.write_aborted_by_shutdown() {
             return;
         }
@@ -1678,16 +1688,6 @@ impl UccdBackend for LiveUccdBackend {
             return false;
         }
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-        let prev_user_disabled = self
-            .water_cooler_user_disabled
-            .swap(!enable, Ordering::SeqCst);
-        let prev_enabled = self.water_cooler_enabled.swap(enable, Ordering::SeqCst);
-        let (prev_profile_enabled, updated) = {
-            let mut active = self.write_rw(&self.active_profile);
-            let prev = active.fan.enable_water_cooler;
-            active.fan.enable_water_cooler = enable;
-            (prev, active.clone())
-        };
         let persisted = self.persist_active_profile_and_settings(
             |s| {
                 s.water_cooler_enabled = Some(enable);
@@ -1697,13 +1697,18 @@ impl UccdBackend for LiveUccdBackend {
             },
         );
         if !persisted {
-            self.water_cooler_user_disabled
-                .store(prev_user_disabled, Ordering::SeqCst);
-            self.water_cooler_enabled
-                .store(prev_enabled, Ordering::SeqCst);
-            self.write_rw(&self.active_profile).fan.enable_water_cooler = prev_profile_enabled;
             return false;
         }
+        self.water_cooler_user_disabled
+            .store(!enable, Ordering::SeqCst);
+        let prev_enabled = self.water_cooler_enabled.swap(enable, Ordering::SeqCst);
+        let (prev_profile_enabled, updated) = {
+            let mut active = self.write_rw(&self.active_profile);
+            let prev = active.fan.enable_water_cooler;
+            active.fan.enable_water_cooler = enable;
+            (prev, active.clone())
+        };
+        self.sync_latest_committed_profile(&updated);
         if prev_profile_enabled != enable {
             self.emit_profile_changed(&updated);
         }
@@ -1768,6 +1773,9 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_monitor_history_horizon(&self, seconds: i32) {
+        let Some(_op_guard) = self.enter_hardware_op() else {
+            return;
+        };
         if ucc_config::is_read_only_preview() || self.write_aborted_by_shutdown() {
             return;
         }

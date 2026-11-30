@@ -160,9 +160,23 @@ fn resolve_existing_pid_file(primary: &Path) -> PathBuf {
 }
 
 fn remove_pid_file_if_same_inode(pid_path: &Path, expected_dev: u64, expected_ino: u64) {
+    let parent = pid_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let Some(file_name) = pid_path.file_name() else {
+        return;
+    };
+    let Ok(dir_file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(parent)
+    else {
+        return;
+    };
     let mut opts = OpenOptions::new();
     opts.read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
     let Ok(file) = opts.open(pid_path) else {
         return;
     };
@@ -186,12 +200,21 @@ fn remove_pid_file_if_same_inode(pid_path: &Path, expected_dev: u64, expected_in
             Err(_) => return,
         }
     };
-    if let Ok(meta) = fs::symlink_metadata(pid_path) {
-        if !meta.file_type().is_symlink()
-            && meta.dev() == expected_dev
-            && meta.ino() == expected_ino
+    let dir_fd = dir_file.as_raw_fd();
+    if let Ok(dir_st) = nix::sys::stat::fstatat(
+        Some(dir_fd),
+        file_name,
+        nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
+    ) {
+        if (dir_st.st_mode & libc::S_IFMT) == libc::S_IFREG
+            && dir_st.st_dev == expected_dev
+            && dir_st.st_ino == expected_ino
         {
-            let _ = fs::remove_file(pid_path);
+            let _ = nix::unistd::unlinkat(
+                Some(dir_fd),
+                file_name,
+                nix::unistd::UnlinkatFlags::NoRemoveDir,
+            );
         }
     }
     let _ = locked.unlock();
@@ -212,9 +235,9 @@ fn stop_daemon(pid_path: &Path) -> i32 {
 
     let mut opts = OpenOptions::new();
     opts.read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
 
-    let Ok(mut file) = opts.open(pid_path) else {
+    let Ok(file) = opts.open(pid_path) else {
         eprintln!(
             "PID file not found ({}). Daemon may not be running.",
             pid_path.display()
@@ -237,7 +260,7 @@ fn stop_daemon(pid_path: &Path) -> i32 {
     };
 
     let mut pid_str = String::new();
-    if file.read_to_string(&mut pid_str).is_err() {
+    if file.take(64).read_to_string(&mut pid_str).is_err() {
         eprintln!("Failed to read PID file");
         return 1;
     }
@@ -417,7 +440,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .max_blocking_threads(4)
         .enable_all()
         .build()?;
-    rt.block_on(run_daemon())
+    let res = rt.block_on(run_daemon());
+    rt.shutdown_timeout(Duration::from_millis(500));
+    res
 }
 
 async fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
@@ -473,6 +498,7 @@ async fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
     let authorizer: Arc<dyn ucc_dbus::Authorizer> = Arc::new(PolkitAuthorizer::new());
 
     let mut shutdown_wait = early_stop_rx.clone();
+    let conn_watch = connection.clone();
     let runtime = match DaemonRuntime::start_on_connection_cancellable(
         connection,
         "com.uniwill.uccd",
@@ -496,8 +522,41 @@ async fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let mut run_stop_rx = early_stop_rx;
-    let _ = run_stop_rx.wait_for(|&stopped| stopped).await;
-    let _ = signal_watcher.await;
+    let dbus_lost = async {
+        use zbus::export::futures_core::Stream;
+        let dbus_proxy = match zbus::fdo::DBusProxy::new(&conn_watch).await {
+            Ok(proxy) => proxy,
+            Err(err) => {
+                warn!(error = %err, "Failed to create D-Bus proxy for NameLost watch; initiating shutdown");
+                return;
+            }
+        };
+        let lost_stream = match dbus_proxy.receive_name_lost().await {
+            Ok(stream) => stream,
+            Err(err) => {
+                warn!(error = %err, "Failed to subscribe to D-Bus NameLost signal; initiating shutdown");
+                return;
+            }
+        };
+        let mut lost_stream = std::pin::pin!(lost_stream);
+        while let Some(sig) = std::future::poll_fn(|cx| lost_stream.as_mut().poll_next(cx)).await {
+            if let Ok(args) = sig.args() {
+                if args.name.as_str() == "com.uniwill.uccd" {
+                    warn!("Lost D-Bus name com.uniwill.uccd; initiating shutdown");
+                    return;
+                }
+            }
+        }
+        warn!("D-Bus NameLost signal stream closed unexpectedly; initiating shutdown");
+    };
+    tokio::select! {
+        _ = run_stop_rx.wait_for(|&stopped| stopped) => {
+            let _ = signal_watcher.await;
+        }
+        _ = dbus_lost => {
+            signal_watcher.abort();
+        }
+    }
 
     runtime.shutdown(Duration::from_secs(5)).await;
     info!("uccd daemon stopped");

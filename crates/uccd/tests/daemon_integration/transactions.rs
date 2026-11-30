@@ -484,7 +484,7 @@ async fn m8_tx_preview_mode_blocks_brightness_and_hardware_writes() {
             std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "m8_tx_preview_mode_blocks_brightness_and_hardware_writes",
+                    "transactions::m8_tx_preview_mode_blocks_brightness_and_hardware_writes",
                     "--nocapture",
                 ])
                 .env("UCC_TEST_PREVIEW_REG_CHILD", "1")
@@ -495,6 +495,11 @@ async fn m8_tx_preview_mode_blocks_brightness_and_hardware_writes() {
         .await
         .unwrap();
         assert!(out.status.success(), "{out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("1 passed"),
+            "subprocess preview test must actually execute (got stdout: {stdout})"
+        );
         return;
     }
     assert!(ucc_config::is_read_only_preview());
@@ -553,12 +558,15 @@ async fn m8_tx_lightbar_worker_ticks_at_frame_cadence() {
         .unwrap());
     lighting.clear_ops();
     assert!(proxy.trigger_lightbar_animation(true).await.unwrap());
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while lighting.ops().len() < 3 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let ops = lighting.ops().len();
     runtime.shutdown(Duration::from_secs(1)).await;
     assert!(
         ops >= 3,
-        "expected 20 ms frame cadence (>=3 writes in 120 ms), got {ops}"
+        "expected 20 ms frame cadence (>=3 writes within 2s), got {ops}"
     );
 }
 

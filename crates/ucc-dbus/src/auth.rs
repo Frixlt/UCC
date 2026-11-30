@@ -846,16 +846,20 @@ impl PolkitAuthorizer {
             }
             Err(_) => {
                 primary_guard.active = false;
-                invalidate_polkit_proxy(conn);
                 tracing::warn!(
                     "Polkit primary check timed out for '{}'",
                     action.action_id()
                 );
-                let _ = tokio::time::timeout(
+                if let Ok(Err(e)) = tokio::time::timeout(
                     Duration::from_secs(2),
                     authority.cancel_check_authorization(&primary_guard.cancel_id),
                 )
-                .await;
+                .await
+                {
+                    if !matches!(e, zbus::Error::MethodError(..)) {
+                        invalidate_polkit_proxy(conn);
+                    }
+                }
                 return false;
             }
         }
@@ -895,16 +899,20 @@ impl PolkitAuthorizer {
             }
             Err(_) => {
                 fallback_guard.active = false;
-                invalidate_polkit_proxy(conn);
                 tracing::warn!(
                     "Polkit fallback check timed out for '{}'",
                     action.legacy_action_id()
                 );
-                let _ = tokio::time::timeout(
+                if let Ok(Err(e)) = tokio::time::timeout(
                     Duration::from_secs(2),
                     authority.cancel_check_authorization(&fallback_guard.cancel_id),
                 )
-                .await;
+                .await
+                {
+                    if !matches!(e, zbus::Error::MethodError(..)) {
+                        invalidate_polkit_proxy(conn);
+                    }
+                }
                 false
             }
         }

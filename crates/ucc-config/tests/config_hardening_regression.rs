@@ -602,3 +602,46 @@ fn settings_json_allows_null_maps_and_backfills_missing_custom_fan_profile_id() 
     assert!(!settings.extra.contains_key("profiles"));
     assert!(!settings.extra.contains_key("customFanProfiles"));
 }
+
+#[cfg(unix)]
+#[test]
+fn load_and_recovery_reject_symlink_targets_with_permission_denied() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let real_file = dir.path().join("real.json");
+    let healthy = create_default_settings().to_json_pretty().expect("json");
+    std::fs::write(&real_file, &healthy).expect("write real");
+
+    let link_file = dir.path().join("settings.json");
+    symlink(&real_file, &link_file).expect("symlink");
+
+    assert!(
+        matches!(
+            ConfigManager::load_from_path(&link_file),
+            Err(ucc_config::ConfigError::PermissionDenied(_))
+        ),
+        "load_from_path must reject symlink target with PermissionDenied"
+    );
+
+    // Even when a valid .bak exists, load_with_recovery must not silently bypass PermissionDenied.
+    let bak = dir.path().join("settings.json.bak");
+    std::fs::write(&bak, &healthy).expect("write bak");
+    assert!(
+        matches!(
+            ConfigManager::load_with_recovery(&link_file),
+            Err(ucc_config::ConfigError::PermissionDenied(_))
+        ),
+        "load_with_recovery must propagate PermissionDenied on symlink primary"
+    );
+
+    // Also verify symlink backup is not followed during restore_from_backup.
+    let target2 = dir.path().join("target2.json");
+    std::fs::write(&target2, "{corrupt").expect("write corrupt");
+    let bak2 = dir.path().join("target2.json.bak");
+    symlink(&real_file, &bak2).expect("symlink bak");
+    assert!(
+        ConfigManager::restore_from_backup(&target2).is_err(),
+        "restore_from_backup must not follow symlink backup"
+    );
+}

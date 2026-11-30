@@ -118,16 +118,16 @@ fn restore_platform_safe_sleep_state(settings_choice: Option<&str>) {
         return;
     }
     if let Err(err) = backend.set_pwup(false, 0) {
-        tracing::warn!("Failed to disable PWUP during sleep transition: {err}");
+        eprintln!("ucc-sleep: warning: failed to disable PWUP during sleep transition: {err}");
     }
     if let Err(err) = backend.set_mode_enable(false) {
-        tracing::warn!(
-            "Failed to disable EC mode-enable (0x0741 BIT(0)) during sleep transition: {err}"
+        eprintln!(
+            "ucc-sleep: warning: failed to disable EC mode-enable (0x0741 BIT(0)) during sleep transition: {err}"
         );
     }
     if let Err(err) = backend.set_fans_auto() {
-        tracing::warn!(
-            "Failed to restore firmware fan auto control during sleep transition: {err}"
+        eprintln!(
+            "ucc-sleep: warning: failed to restore firmware fan auto control during sleep transition: {err}"
         );
     }
 }
@@ -258,6 +258,8 @@ fn run() -> Result<(), String> {
                 Ok(())
             }
             Err(err) => {
+                eprintln!("ucc-sleep: clearing unreadable/corrupted sleep snapshot: {err}");
+                let _ = store.clear();
                 restore_if_inactive();
                 Err(err)
             }

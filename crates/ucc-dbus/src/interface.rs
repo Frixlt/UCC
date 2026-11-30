@@ -4,6 +4,7 @@
 use crate::auth::{AuthAction, Authorizer, PolkitAuthorizer};
 use crate::backend::{DefaultUccdBackend, UccdBackend};
 use crate::ipc::{
+    fan_points_require_manage_hardware, fan_profile_requires_manage_hardware,
     is_valid_hotkey_action, is_valid_hotkey_id, is_valid_mode_button_action,
     is_valid_pump_voltage_code, validate_and_classify_profile_json, FORBIDDEN_PUMP_VOLTAGE_CODE,
 };
@@ -119,7 +120,7 @@ fn payload_within_limit(method: &str, payload: &str) -> bool {
     if payload.len() <= MAX_DBUS_JSON_PAYLOAD_BYTES {
         return true;
     }
-    tracing::warn!(
+    tracing::debug!(
         "Rejecting oversized D-Bus JSON payload on {method}: {} bytes (limit {MAX_DBUS_JSON_PAYLOAD_BYTES})",
         payload.len()
     );
@@ -130,7 +131,7 @@ fn identifier_within_limit(method: &str, param: &str, value: &str) -> bool {
     if value.len() <= MAX_DBUS_IDENTIFIER_BYTES {
         return true;
     }
-    tracing::warn!(
+    tracing::debug!(
         "Rejecting oversized D-Bus identifier '{param}' on {method}: {} bytes (limit {MAX_DBUS_IDENTIFIER_BYTES})",
         value.len()
     );
@@ -542,11 +543,25 @@ impl<B: UccdBackend> UccdInterface<B> {
         .await
     }
 
-    async fn offload_result<F>(&self, lane: OffloadLane, f: F) -> zbus::fdo::Result<()>
+    async fn offload_result<F>(
+        &self,
+        lane: OffloadLane,
+        conn: &zbus::Connection,
+        sender: Option<&str>,
+        f: F,
+    ) -> zbus::fdo::Result<()>
     where
         F: FnOnce(&B) + Send + 'static,
     {
-        offload_result_impl(&self.backend, &self.lanes, lane, "UccdInterface", None, f).await
+        offload_result_impl(
+            &self.backend,
+            &self.lanes,
+            lane,
+            "UccdInterface",
+            Some((conn, sender)),
+            f,
+        )
+        .await
     }
 
     async fn offload_fdo_result<F>(
@@ -664,7 +679,13 @@ impl<B: UccdBackend> UccdLegacyInterface<B> {
         .await
     }
 
-    async fn offload_result<F>(&self, lane: OffloadLane, f: F) -> zbus::fdo::Result<()>
+    async fn offload_result<F>(
+        &self,
+        lane: OffloadLane,
+        conn: &zbus::Connection,
+        sender: Option<&str>,
+        f: F,
+    ) -> zbus::fdo::Result<()>
     where
         F: FnOnce(&B) + Send + 'static,
     {
@@ -673,7 +694,7 @@ impl<B: UccdBackend> UccdLegacyInterface<B> {
             &self.lanes,
             lane,
             "UccdLegacyInterface",
-            None,
+            Some((conn, sender)),
             f,
         )
         .await
@@ -1062,7 +1083,7 @@ macro_rules! impl_uccd_methods {
                 brightness: i32,
             ) -> bool {
                 if !(0..=100).contains(&brightness) {
-                    tracing::warn!("Rejecting out-of-range brightness {brightness} on D-Bus");
+                    tracing::debug!("Rejecting out-of-range brightness {brightness} on D-Bus");
                     return false;
                 }
                 let sender = header.sender().map(|s| s.as_str());
@@ -1096,7 +1117,7 @@ macro_rules! impl_uccd_methods {
                 }
                 if display.trim().is_empty() || !(1..=1000).contains(&refresh_rate) {
                     let disp_name = sanitize_log_arg(display);
-                    tracing::warn!(
+                    tracing::debug!(
                         "Rejecting invalid display/refresh_rate ({disp_name:?}, {refresh_rate}) on D-Bus"
                     );
                     return false;
@@ -1695,7 +1716,7 @@ macro_rules! impl_uccd_methods {
                 let requires_manage_hw = match validate_and_classify_profile_json(profile_json) {
                     Ok((_, requires_manage_hw)) => requires_manage_hw,
                     Err(err) => {
-                        tracing::warn!(
+                        tracing::debug!(
                             "Rejecting invalid profile JSON on ApplyProfile: {:?}",
                             sanitize_log_arg(&err)
                         );
@@ -1767,11 +1788,12 @@ macro_rules! impl_uccd_methods {
                     return false;
                 }
                 let sender = header.sender().map(|s| s.as_str());
-                if !self
-                    .authorizer
-                    .check_auth(conn, sender, AuthAction::Control)
-                    .await
-                {
+                let action = if fan_points_require_manage_hardware(points_json) {
+                    AuthAction::ManageHardware
+                } else {
+                    AuthAction::Control
+                };
+                if !self.authorizer.check_auth(conn, sender, action).await {
                     return false;
                 }
                 let points_json = points_json.to_owned();
@@ -1796,11 +1818,12 @@ macro_rules! impl_uccd_methods {
                     return false;
                 }
                 let sender = header.sender().map(|s| s.as_str());
-                if !self
-                    .authorizer
-                    .check_auth(conn, sender, AuthAction::Control)
-                    .await
-                {
+                let action = if fan_points_require_manage_hardware(points_json) {
+                    AuthAction::ManageHardware
+                } else {
+                    AuthAction::Control
+                };
+                if !self.authorizer.check_auth(conn, sender, action).await {
                     return false;
                 }
                 let points_json = points_json.to_owned();
@@ -1825,11 +1848,12 @@ macro_rules! impl_uccd_methods {
                     return false;
                 }
                 let sender = header.sender().map(|s| s.as_str());
-                if !self
-                    .authorizer
-                    .check_auth(conn, sender, AuthAction::Control)
-                    .await
-                {
+                let action = if fan_profile_requires_manage_hardware(fan_profiles_json) {
+                    AuthAction::ManageHardware
+                } else {
+                    AuthAction::Control
+                };
+                if !self.authorizer.check_auth(conn, sender, action).await {
                     return false;
                 }
                 let fan_profiles_json = fan_profiles_json.to_owned();
@@ -1864,6 +1888,26 @@ macro_rules! impl_uccd_methods {
                     || false,
                     |b| b.revert_fan_profiles(),
                 )
+                .await
+            }
+
+            #[zbus(name = "HasTemporaryFanCurves")]
+            pub async fn has_temporary_fan_curves(
+                &self,
+                #[zbus(header)] header: zbus::message::Header<'_>,
+                #[zbus(connection)] conn: &zbus::Connection,
+            ) -> bool {
+                let sender = header.sender().map(|s| s.as_str());
+                if !self
+                    .authorizer
+                    .check_auth(conn, sender, AuthAction::Read)
+                    .await
+                {
+                    return false;
+                }
+                self.offload_or(OffloadLane::Read, || false, |b| {
+                    b.has_temporary_fan_curves()
+                })
                 .await
             }
 
@@ -1931,7 +1975,7 @@ macro_rules! impl_uccd_methods {
                 let requires_manage_hw = match validate_and_classify_profile_json(profile_json) {
                     Ok((_, requires_manage_hw)) => requires_manage_hw,
                     Err(err) => {
-                        tracing::warn!(
+                        tracing::debug!(
                             "Rejecting invalid profile JSON on AddCustomProfile: {:?}",
                             sanitize_log_arg(&err)
                         );
@@ -1971,7 +2015,7 @@ macro_rules! impl_uccd_methods {
                 let requires_manage_hw = match validate_and_classify_profile_json(profile_json) {
                     Ok((_, requires_manage_hw)) => requires_manage_hw,
                     Err(err) => {
-                        tracing::warn!(
+                        tracing::debug!(
                             "Rejecting invalid profile JSON on SaveCustomProfile: {:?}",
                             sanitize_log_arg(&err)
                         );
@@ -2040,7 +2084,7 @@ macro_rules! impl_uccd_methods {
                 let requires_manage_hw = match validate_and_classify_profile_json(profile_json) {
                     Ok((_, requires_manage_hw)) => requires_manage_hw,
                     Err(err) => {
-                        tracing::warn!(
+                        tracing::debug!(
                             "Rejecting invalid profile JSON on UpdateCustomProfile: {:?}",
                             sanitize_log_arg(&err)
                         );
@@ -2120,11 +2164,12 @@ macro_rules! impl_uccd_methods {
                     return false;
                 }
                 let sender = header.sender().map(|s| s.as_str());
-                if !self
-                    .authorizer
-                    .check_auth(conn, sender, AuthAction::Control)
-                    .await
-                {
+                let action = if fan_profile_requires_manage_hardware(json) {
+                    AuthAction::ManageHardware
+                } else {
+                    AuthAction::Control
+                };
+                if !self.authorizer.check_auth(conn, sender, action).await {
                     return false;
                 }
                 let name = name.to_owned();
@@ -2433,11 +2478,12 @@ macro_rules! impl_uccd_methods {
                     return false;
                 }
                 let sender = header.sender().map(|s| s.as_str());
-                if !self
-                    .authorizer
-                    .check_auth(conn, sender, AuthAction::Control)
-                    .await
-                {
+                let action = if fan_profile_requires_manage_hardware(json) {
+                    AuthAction::ManageHardware
+                } else {
+                    AuthAction::Control
+                };
+                if !self.authorizer.check_auth(conn, sender, action).await {
                     return false;
                 }
                 let id = id.to_owned();
@@ -2718,7 +2764,7 @@ macro_rules! impl_uccd_methods {
                 value: i32,
             ) -> bool {
                 if !(0..=100).contains(&value) {
-                    tracing::warn!("Rejecting out-of-range charge start threshold {value} on D-Bus");
+                    tracing::debug!("Rejecting out-of-range charge start threshold {value} on D-Bus");
                     return false;
                 }
                 let sender = header.sender().map(|s| s.as_str());
@@ -2747,7 +2793,7 @@ macro_rules! impl_uccd_methods {
                 value: i32,
             ) -> bool {
                 if !(0..=100).contains(&value) {
-                    tracing::warn!("Rejecting out-of-range charge end threshold {value} on D-Bus");
+                    tracing::debug!("Rejecting out-of-range charge end threshold {value} on D-Bus");
                     return false;
                 }
                 let sender = header.sender().map(|s| s.as_str());
@@ -2891,7 +2937,7 @@ macro_rules! impl_uccd_methods {
                         "Polkit authorization denied".into(),
                     ));
                 }
-                self.offload_result(OffloadLane::Misc, move |b| {
+                self.offload_result(OffloadLane::Misc, conn, sender, move |b| {
                     b.set_sensor_data_collection_status(status)
                 })
                 .await?;
@@ -2932,7 +2978,7 @@ macro_rules! impl_uccd_methods {
                         "Polkit authorization denied".into(),
                     ));
                 }
-                self.offload_result(OffloadLane::PowerGpu, move |b| {
+                self.offload_result(OffloadLane::PowerGpu, conn, sender, move |b| {
                     b.set_dgpu_d0_metrics(status)
                 })
                 .await?;
@@ -2998,7 +3044,7 @@ macro_rules! impl_uccd_methods {
                 offset: i32,
             ) -> bool {
                 if !(-1000..=1000).contains(&offset) {
-                    tracing::warn!("Rejecting out-of-range NVIDIA power offset {offset} on D-Bus");
+                    tracing::debug!("Rejecting out-of-range NVIDIA power offset {offset} on D-Bus");
                     return false;
                 }
                 let sender = header.sender().map(|s| s.as_str());
@@ -3163,11 +3209,12 @@ macro_rules! impl_uccd_methods {
                 enable: bool,
             ) -> bool {
                 let sender = header.sender().map(|s| s.as_str());
-                if !self
-                    .authorizer
-                    .check_auth(conn, sender, AuthAction::Control)
-                    .await
-                {
+                let action = if enable {
+                    AuthAction::Control
+                } else {
+                    AuthAction::ManageHardware
+                };
+                if !self.authorizer.check_auth(conn, sender, action).await {
                     return false;
                 }
                 self.offload_or_checked(
@@ -3205,17 +3252,18 @@ macro_rules! impl_uccd_methods {
                 duty_cycle_percent: i32,
             ) -> bool {
                 if !(0..=100).contains(&duty_cycle_percent) {
-                    tracing::warn!(
+                    tracing::debug!(
                         "Rejecting out-of-range water cooler fan speed {duty_cycle_percent} on D-Bus"
                     );
                     return false;
                 }
                 let sender = header.sender().map(|s| s.as_str());
-                if !self
-                    .authorizer
-                    .check_auth(conn, sender, AuthAction::Control)
-                    .await
-                {
+                let action = if duty_cycle_percent == 0 {
+                    AuthAction::ManageHardware
+                } else {
+                    AuthAction::Control
+                };
+                if !self.authorizer.check_auth(conn, sender, action).await {
                     return false;
                 }
                 self.offload_or_checked(
@@ -3236,14 +3284,14 @@ macro_rules! impl_uccd_methods {
                 voltage: i32,
             ) -> bool {
                 if voltage == FORBIDDEN_PUMP_VOLTAGE_CODE {
-                    tracing::warn!(
+                    tracing::debug!(
                         "Rejecting forbidden water cooler pump voltage code {} (V12) on D-Bus",
                         voltage
                     );
                     return false;
                 }
                 if !is_valid_pump_voltage_code(voltage) {
-                    tracing::warn!(
+                    tracing::debug!(
                         "Rejecting invalid water cooler pump voltage code {} on D-Bus",
                         voltage
                     );
@@ -3282,7 +3330,7 @@ macro_rules! impl_uccd_methods {
                     || !(0..=255).contains(&blue)
                     || !(0..=10).contains(&mode_val)
                 {
-                    tracing::warn!(
+                    tracing::debug!(
                         "Rejecting out-of-range water cooler LED params ({red}, {green}, {blue}, {mode_val}) on D-Bus"
                     );
                     return false;
@@ -3495,11 +3543,6 @@ macro_rules! impl_uccd_methods {
                 #[zbus(connection)] conn: &zbus::Connection,
                 seconds: i32,
             ) -> zbus::fdo::Result<()> {
-                if !(1..=86_400).contains(&seconds) {
-                    return Err(zbus::fdo::Error::InvalidArgs(format!(
-                        "monitor history horizon {seconds} out of range 1..=86400"
-                    )));
-                }
                 let sender = header.sender().map(|s| s.as_str());
                 if !self
                     .authorizer
@@ -3510,7 +3553,12 @@ macro_rules! impl_uccd_methods {
                         "Polkit authorization denied".into(),
                     ));
                 }
-                self.offload_result(OffloadLane::Misc, move |b| {
+                if !(1..=86_400).contains(&seconds) {
+                    return Err(zbus::fdo::Error::InvalidArgs(format!(
+                        "monitor history horizon {seconds} out of range 1..=86400"
+                    )));
+                }
+                self.offload_result(OffloadLane::Misc, conn, sender, move |b| {
                     b.set_monitor_history_horizon(seconds)
                 })
                 .await?;
@@ -3582,7 +3630,7 @@ macro_rules! impl_uccd_methods {
                     return false;
                 }
                 if !is_valid_mode_button_action(action) {
-                    tracing::warn!(
+                    tracing::debug!(
                         "Rejecting invalid mode button action {:?} on D-Bus",
                         sanitize_log_arg(action)
                     );
@@ -3641,7 +3689,7 @@ macro_rules! impl_uccd_methods {
                     return false;
                 }
                 if !is_valid_hotkey_id(key) || !is_valid_hotkey_action(action) {
-                    tracing::warn!(
+                    tracing::debug!(
                         "Rejecting invalid hotkey mapping {:?} -> {:?} on D-Bus",
                         sanitize_log_arg(key),
                         sanitize_log_arg(action)

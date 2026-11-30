@@ -176,6 +176,9 @@ pub trait UccdBackend: Send + Sync + 'static {
     fn revert_fan_profiles(&self) -> bool {
         true
     }
+    fn has_temporary_fan_curves(&self) -> bool {
+        false
+    }
     fn get_default_profiles_json(&self) -> String {
         "[]".to_string()
     }
