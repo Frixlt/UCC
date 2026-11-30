@@ -469,7 +469,7 @@ impl LightbarController {
     }
 
     fn flush_pending_lid_logo_off(&mut self) -> Result<(), LightingError> {
-        if !self.pending_lid_logo_off || !self.has_lid_logo {
+        if !self.pending_lid_logo_off || !self.has_lid_logo || self.config.lid_logo.is_some() {
             return Ok(());
         }
         if let Err(e) = self.transport.write_lid_logo(false, RgbColor::BLACK, 0) {
@@ -478,6 +478,8 @@ impl LightbarController {
             return Err(e);
         }
         self.pending_lid_logo_off = false;
+        self.last_ok = true;
+        self.last_error.clear();
         Ok(())
     }
 
@@ -503,9 +505,7 @@ impl LightbarController {
             self.discover();
         }
 
-        if self.config.lid_logo.is_some() {
-            self.pending_lid_logo_off = false;
-        } else if had_lid_logo {
+        if self.config.lid_logo.is_none() && had_lid_logo {
             self.pending_lid_logo_off = true;
         }
         self.flush_pending_lid_logo_off()?;
@@ -544,6 +544,7 @@ impl LightbarController {
             self.last_error = e.to_string();
             return Err(e);
         }
+        self.pending_lid_logo_off = false;
         self.last_ok = true;
         self.last_error.clear();
         Ok(())
@@ -926,6 +927,7 @@ impl LightbarController {
                         return Err(e);
                     }
                 }
+                self.pending_lid_logo_off = false;
             }
         }
         Ok(())
@@ -1190,6 +1192,86 @@ mod tests {
             .store(false, std::sync::atomic::Ordering::Release);
         ctrl.apply_current().unwrap();
         assert!(!ctrl.pending_lid_logo_off);
+        assert_eq!(
+            *transport.lid_logo_writes.lock().unwrap(),
+            vec![(false, RgbColor::BLACK, 0)]
+        );
+    }
+
+    #[test]
+    fn pending_lid_logo_off_clears_stale_error_in_unmanaged_mode_on_retry() {
+        let transport = Arc::new(LidLogoRecordingTransport::default());
+        let mut ctrl = LightbarController::new(transport.clone());
+
+        ctrl.configure(&json!({
+            "managed": false,
+            "lid_logo": { "enabled": true, "brightness": 180, "color": [0, 255, 0] }
+        }))
+        .unwrap();
+        transport.clear();
+
+        // Removing lid_logo in unmanaged mode fails transiently.
+        transport
+            .fail_lid_logo
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(ctrl.configure(&json!({ "managed": false })).is_err());
+        assert!(ctrl.pending_lid_logo_off);
+        assert_eq!(ctrl.status_json()["ok"], json!(false));
+
+        // Successful retry via apply_current clears both pending_lid_logo_off and stale error.
+        transport.clear();
+        transport
+            .fail_lid_logo
+            .store(false, std::sync::atomic::Ordering::Release);
+        ctrl.apply_current().unwrap();
+        assert!(!ctrl.pending_lid_logo_off);
+        assert_eq!(ctrl.status_json()["ok"], json!(true));
+        assert_eq!(ctrl.status_json()["error"], json!(""));
+        assert_eq!(
+            *transport.lid_logo_writes.lock().unwrap(),
+            vec![(false, RgbColor::BLACK, 0)]
+        );
+    }
+
+    #[test]
+    fn pending_lid_logo_off_survives_failed_re_enable_configure_and_rollback() {
+        let transport = Arc::new(LidLogoRecordingTransport::default());
+        let mut ctrl = LightbarController::new(transport.clone());
+
+        ctrl.configure(&json!({
+            "managed": false,
+            "lid_logo": { "enabled": true, "brightness": 180, "color": [0, 255, 0] }
+        }))
+        .unwrap();
+        transport.clear();
+
+        // Step 1: Some -> None fails transiently, arming pending_lid_logo_off.
+        transport
+            .fail_lid_logo
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(ctrl.configure(&json!({ "managed": false })).is_err());
+        assert!(ctrl.pending_lid_logo_off);
+        let prev = ctrl.settings().clone();
+        assert!(prev.lid_logo.is_none());
+
+        // Step 2: Re-enabling lid_logo also fails on hardware I/O; caller rolls back to prev (None).
+        assert!(ctrl
+            .configure(&json!({
+                "managed": false,
+                "lid_logo": { "enabled": true, "brightness": 120, "color": [255, 0, 0] }
+            }))
+            .is_err());
+        ctrl.restore_config_preserving_error(prev);
+        assert!(ctrl.pending_lid_logo_off);
+
+        // Step 3: Hardware recovers; apply_current must still flush lid_logo off.
+        transport.clear();
+        transport
+            .fail_lid_logo
+            .store(false, std::sync::atomic::Ordering::Release);
+        ctrl.apply_current().unwrap();
+        assert!(!ctrl.pending_lid_logo_off);
+        assert_eq!(ctrl.status_json()["ok"], json!(true));
         assert_eq!(
             *transport.lid_logo_writes.lock().unwrap(),
             vec![(false, RgbColor::BLACK, 0)]
