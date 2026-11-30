@@ -6,7 +6,9 @@
 //! unexpected crashes, or symlink TOCTOU races.
 
 use crate::error::ConfigError;
-use std::ffi::{OsStr, OsString};
+#[cfg(unix)]
+use std::ffi::OsStr;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
