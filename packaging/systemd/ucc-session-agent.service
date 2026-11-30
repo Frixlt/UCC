@@ -16,6 +16,10 @@ RestartSec=3s
 NoNewPrivileges=yes
 LockPersonality=yes
 RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
 
 [Install]
 WantedBy=graphical-session.target

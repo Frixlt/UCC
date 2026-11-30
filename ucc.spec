@@ -53,10 +53,10 @@ OFFLINE_FLAG=""
 if [ -d vendor ]; then
   OFFLINE_FLAG="--offline"
 fi
-RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=%{_builddir}=." \
+RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=%{_builddir}=. --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo" \
   cargo build --workspace --release --locked ${OFFLINE_FLAG} %{?_smp_build_ncpus:-j%{_smp_build_ncpus}} --bins --target-dir target/rpm
 %cmake \
-  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_BUILD_TYPE=RelWithDebInfo \
   -DCMAKE_INSTALL_PREFIX=/usr \
   -DCMAKE_INSTALL_LIBDIR=%{_libdir} \
   -DCMAKE_INSTALL_RPATH="" \

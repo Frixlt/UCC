@@ -2,7 +2,7 @@
 Description=Uniwill Control Center Daemon
 Documentation=man:uccd(8)
 Wants=systemd-modules-load.service
-After=dbus.service systemd-modules-load.service systemd-udev-trigger.service bluetooth.service
+After=dbus.service systemd-modules-load.service systemd-udev-trigger.service
 StartLimitIntervalSec=60s
 StartLimitBurst=5
 Requires=dbus.service
@@ -51,6 +51,7 @@ SystemCallArchitectures=native
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 CapabilityBoundingSet=CAP_SYS_RAWIO CAP_NET_ADMIN CAP_SYS_ADMIN
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
 
 [Install]
 WantedBy=multi-user.target

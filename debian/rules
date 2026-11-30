@@ -8,7 +8,7 @@ CARGO_JOBS_FLAGS :=
 ifneq (,$(filter parallel=%,$(DEB_BUILD_OPTIONS)))
   CARGO_JOBS_FLAGS := -j $(patsubst parallel=%,%,$(filter parallel=%,$(DEB_BUILD_OPTIONS)))
 endif
-export RUSTFLAGS := $(RUSTFLAGS) --remap-path-prefix=$(CURDIR)=.
+export RUSTFLAGS := $(RUSTFLAGS) --remap-path-prefix=$(CURDIR)=. --remap-path-prefix=$(or $(CARGO_HOME),$(HOME)/.cargo)=/cargo
 
 %:
 	dh $@ -Scmake

@@ -83,7 +83,6 @@ in
         "dbus.service"
         "systemd-modules-load.service"
         "systemd-udev-trigger.service"
-        "bluetooth.service"
       ];
       requires = [ "dbus.service" ];
       conflicts = [
@@ -163,6 +162,10 @@ in
           "CAP_NET_ADMIN"
           "CAP_SYS_ADMIN"
         ];
+        RestrictAddressFamilies = [
+          "AF_UNIX"
+          "AF_NETLINK"
+        ];
       };
     };
 
@@ -217,6 +220,11 @@ in
           "/run/ucc"
           "/sys/devices"
         ];
+        CapabilityBoundingSet = [
+          "CAP_SYS_RAWIO"
+          "CAP_SYS_ADMIN"
+        ];
+        RestrictAddressFamilies = [ "AF_UNIX" ];
       };
     };
   };

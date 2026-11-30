@@ -116,11 +116,42 @@ fn t_pkg_08_systemd_units_and_hardware_helper_dmi_gate() {
         "uccd.service ExecStopPost must use '-' prefix so unsupported laptops don't mark unit failed"
     );
 
+    assert!(
+        uccd_svc.contains("ReadOnlyPaths=-/proc/sys -/proc/sysrq-trigger -/sys/firmware"),
+        "uccd.service ReadOnlyPaths must prefix paths with '-' to ignore ENOENT on minimal kernels"
+    );
+    assert!(
+        uccd_svc.contains("RestrictAddressFamilies=AF_UNIX AF_NETLINK"),
+        "uccd.service must restrict address families to AF_UNIX AF_NETLINK"
+    );
+
     let sleep_svc = std::fs::read_to_string(root.join("uccd/uccd-sleep.service")).unwrap();
     assert!(
         sleep_svc.contains("After=dbus.service"),
         "uccd-sleep.service must order After=dbus.service"
     );
+    assert!(
+        sleep_svc.contains("ReadOnlyPaths=-/proc/sys -/proc/sysrq-trigger -/sys/firmware"),
+        "uccd-sleep.service ReadOnlyPaths must prefix paths with '-' to ignore ENOENT"
+    );
+    assert!(
+        sleep_svc.contains("RestrictAddressFamilies=AF_UNIX"),
+        "uccd-sleep.service must restrict address families to AF_UNIX"
+    );
+
+    let nixos_mod = std::fs::read_to_string(root.join("nix/nixos-module.nix")).unwrap();
+    for required in [
+        "ConfigurationDirectory = \"ucc\";",
+        "\"-/proc/sys\"",
+        "\"-/proc/sysrq-trigger\"",
+        "\"-/sys/firmware\"",
+        "RestrictAddressFamilies = [ \"AF_UNIX\" ];",
+    ] {
+        assert!(
+            nixos_mod.contains(required),
+            "nix/nixos-module.nix missing synced hardening directive: {required}"
+        );
+    }
 
     // Legacy C++ hardware-helper is removed in M13.7; Rust ucc-hardware must not restrict --fan-auto to one personal laptop DMI
     assert!(

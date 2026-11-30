@@ -424,13 +424,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
         } else if meta.is_dir() {
             copy_dir_recursive(&src_path, &dst_path)?;
         } else if meta.is_file() {
-            fs::copy(&src_path, &dst_path).map_err(|e| {
-                format!(
-                    "Copy failed from {} to {}: {e}",
-                    src_path.display(),
-                    dst_path.display()
-                )
-            })?;
+            copy_regular_file_atomic(&src_path, &dst_path)?;
         }
     }
     Ok(())
@@ -443,10 +437,43 @@ fn file_sha256(path: &Path) -> Result<String, String> {
     Ok(digest)
 }
 
-fn copy_private_regular_file(src: &Path, dst: &Path) -> Result<(), String> {
-    let (mut src_file, _) = open_regular_file_nofollow(src, "opening for private copy", "copy")?;
+struct TeeReader<R, W> {
+    reader: R,
+    writer: W,
+}
 
-    let _ = fs::remove_file(dst);
+impl<R: io::Read, W: io::Write> io::Read for TeeReader<R, W> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.reader.read(buf)?;
+        if n > 0 {
+            self.writer.write_all(&buf[..n])?;
+        }
+        Ok(n)
+    }
+}
+
+fn create_private_dir(path: &Path, ctx: &str) -> Result<(), String> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(path)
+        .map_err(|e| format!("{ctx} {}: {e}", path.display()))?;
+    set_dir_mode(path, 0o700)?;
+    Ok(())
+}
+
+fn copy_private_regular_file(src: &Path, dst: &Path) -> Result<(), String> {
+    copy_private_regular_file_with_sha256(src, dst).map(|_| ())
+}
+
+fn copy_private_regular_file_with_sha256(src: &Path, dst: &Path) -> Result<String, String> {
+    let (src_file, _) = open_regular_file_nofollow(src, "opening for private copy", "copy")?;
+
+    let tmp = unique_temp_path(dst);
     let mut dst_opts = fs::OpenOptions::new();
     dst_opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -455,17 +482,33 @@ fn copy_private_regular_file(src: &Path, dst: &Path) -> Result<(), String> {
         dst_opts.mode(0o600).custom_flags(o_nofollow_flag());
     }
     let mut dst_file = dst_opts
-        .open(dst)
-        .map_err(|e| format!("Failed creating private copy {}: {e}", dst.display()))?;
-    if let Err(e) = io::copy(&mut src_file, &mut dst_file).and_then(|_| dst_file.sync_all()) {
-        let _ = fs::remove_file(dst);
-        return Err(format!(
-            "Failed copying {} to {}: {e}",
-            src.display(),
-            dst.display()
-        ));
+        .open(&tmp)
+        .map_err(|e| format!("Failed creating private copy {}: {e}", tmp.display()))?;
+    let tee = TeeReader {
+        reader: src_file,
+        writer: &mut dst_file,
+    };
+    let digest = match sha256_reader(tee).and_then(|(_, d)| {
+        dst_file.sync_all()?;
+        Ok(d)
+    }) {
+        Ok(d) => d,
+        Err(e) => {
+            drop(dst_file);
+            let _ = fs::remove_file(&tmp);
+            return Err(format!(
+                "Failed copying {} to {}: {e}",
+                src.display(),
+                dst.display()
+            ));
+        }
+    };
+    drop(dst_file);
+    if let Err(e) = fs::rename(&tmp, dst) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Failed replacing {}: {e}", dst.display()));
     }
-    Ok(())
+    Ok(digest)
 }
 
 #[cfg(unix)]
@@ -826,21 +869,23 @@ fn discover_sysfs_keyboard(sysfs_leds: &Path) -> Result<(Value, i64), String> {
     Ok((capabilities, brightness))
 }
 
-fn dir_files_total_size(root: &Path) -> u64 {
+fn dir_files_total_size(root: &Path) -> Result<u64, String> {
     let mut total = 0_u64;
-    if let Ok(entries) = fs::read_dir(root) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if let Ok(meta) = fs::symlink_metadata(&path) {
-                if meta.is_dir() {
-                    total += dir_files_total_size(&path);
-                } else if meta.is_file() {
-                    total += meta.len();
-                }
-            }
+    let entries = fs::read_dir(root)
+        .map_err(|e| format!("Failed reading staged dir {}: {e}", root.display()))?;
+    for entry in entries {
+        let entry =
+            entry.map_err(|e| format!("Failed reading staged entry in {}: {e}", root.display()))?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| format!("Failed inspecting staged {}: {e}", path.display()))?;
+        if meta.is_dir() {
+            total = total.saturating_add(dir_files_total_size(&path)?);
+        } else if meta.is_file() {
+            total = total.saturating_add(meta.len());
         }
     }
-    total
+    Ok(total)
 }
 
 fn parse_cmake_version(cmake_lists: &str) -> Result<String, String> {
@@ -883,13 +928,7 @@ pub fn prepare_deployment(
         }
     }
 
-    fs::create_dir(&args.output_dir).map_err(|e| {
-        format!(
-            "Failed creating private bundle dir {}: {e}",
-            args.output_dir.display()
-        )
-    })?;
-    set_dir_mode(&args.output_dir, 0o700)?;
+    create_private_dir(&args.output_dir, "Failed creating private bundle dir")?;
     let bundle = fs::canonicalize(&args.output_dir)
         .map_err(|e| format!("Failed resolving bundle path: {e}"))?;
 
@@ -901,8 +940,7 @@ pub fn prepare_deployment(
     )?;
 
     let snapshot = bundle.join("source");
-    fs::create_dir(&snapshot).map_err(|e| format!("mkdir source failed: {e}"))?;
-    set_dir_mode(&snapshot, 0o700)?;
+    create_private_dir(&snapshot, "mkdir source failed")?;
 
     let data_origins: Vec<PathBuf> = ["config", "keyboard_colors", "lightbar", "gui_settings"]
         .into_iter()
@@ -911,12 +949,10 @@ pub fn prepare_deployment(
     let tcc_origins = [args.tcc_dir.join("settings"), args.tcc_dir.join("profiles")];
 
     let snap_data = snapshot.join("Data");
-    fs::create_dir(&snap_data).map_err(|e| format!("mkdir Data failed: {e}"))?;
-    set_dir_mode(&snap_data, 0o700)?;
+    create_private_dir(&snap_data, "mkdir Data failed")?;
 
     let snap_tcc = snapshot.join("tcc");
-    fs::create_dir(&snap_tcc).map_err(|e| format!("mkdir tcc failed: {e}"))?;
-    set_dir_mode(&snap_tcc, 0o700)?;
+    create_private_dir(&snap_tcc, "mkdir tcc failed")?;
 
     let snap_asar = snapshot.join("app.asar");
 
@@ -924,10 +960,10 @@ pub fn prepare_deployment(
     let mut copy_and_fingerprint = |origin: &Path, snap_dst: &Path| -> Result<(), String> {
         let resolved = fs::canonicalize(origin)
             .map_err(|e| format!("Failed resolving {}: {e}", origin.display()))?;
-        copy_private_regular_file(&resolved, snap_dst)?;
+        let digest = copy_private_regular_file_with_sha256(&resolved, snap_dst)?;
         fingerprints.push(json!({
             "path": resolved.display().to_string(),
-            "sha256": file_sha256(snap_dst)?,
+            "sha256": digest,
         }));
         Ok(())
     };
@@ -1051,7 +1087,7 @@ pub fn prepare_deployment(
         "pkgdesc = Frixit Control Center fork with original personal configuration".to_string(),
         format!("builddate = {}", unix_secs_now()),
         "packager = Local Frixit build".to_string(),
-        format!("size = {}", dir_files_total_size(&stage)),
+        format!("size = {}", dir_files_total_size(&stage)?),
         "arch = x86_64".to_string(),
         "license = GPL-3.0-or-later".to_string(),
         "backup = etc/ucc/settings".to_string(),
@@ -1362,35 +1398,20 @@ impl<'a> DeploymentManager<'a> {
         let pkg_filename = package.file_name().ok_or("Invalid package filename")?;
         let stamp = format_utc_stamp(unix_secs_now());
         let short_hash: String = expected_pkg_sha.chars().take(8).collect();
-        let backup = self
-            .path("/var/lib/ucc/deployments")?
-            .join(format!("{stamp}-{short_hash}"));
-        fs::create_dir_all(&backup)
-            .map_err(|e| format!("Failed creating backup {}: {e}", backup.display()))?;
-        set_dir_mode(&backup, 0o700)?;
+        let deployments_root = self.path("/var/lib/ucc/deployments")?;
+        fs::create_dir_all(&deployments_root).map_err(|e| {
+            format!(
+                "Failed creating deployments root {}: {e}",
+                deployments_root.display()
+            )
+        })?;
+        let backup = deployments_root.join(format!("{stamp}-{short_hash}"));
+        create_private_dir(&backup, "Failed creating backup")?;
         self.backup = Some(backup.clone());
 
         let private_package = backup.join(pkg_filename);
-        copy_private_regular_file(&package, &private_package)?;
-
-        let private_meta = fs::symlink_metadata(&private_package).map_err(|e| {
-            let _ = fs::remove_file(&private_package);
-            format!(
-                "Failed inspecting copied package {}: {e}",
-                private_package.display()
-            )
-        })?;
-        let copied_sha = match file_sha256(&private_package) {
-            Ok(sha) => sha,
-            Err(e) => {
-                let _ = fs::remove_file(&private_package);
-                return Err(e);
-            }
-        };
-        if private_meta.file_type().is_symlink()
-            || !private_meta.is_file()
-            || copied_sha != expected_pkg_sha
-        {
+        let copied_sha = copy_private_regular_file_with_sha256(&package, &private_package)?;
+        if copied_sha != expected_pkg_sha {
             let _ = fs::remove_file(&private_package);
             return Err("Copied package checksum mismatch".to_string());
         }
@@ -1833,13 +1854,7 @@ impl<'a> DesktopTransition<'a> {
     }
 
     pub fn quiesce(&self, source: &Path) -> Result<DesktopTransitionState, String> {
-        fs::create_dir(&self.directory).map_err(|e| {
-            format!(
-                "Failed creating state dir {}: {e}",
-                self.directory.display()
-            )
-        })?;
-        set_dir_mode(&self.directory, 0o700)?;
+        create_private_dir(&self.directory, "Failed creating state dir")?;
 
         let resolved_source = fs::canonicalize(source)
             .unwrap_or_else(|_| source.to_path_buf())
@@ -1857,8 +1872,7 @@ impl<'a> DesktopTransition<'a> {
                     fs::create_dir_all(parent)
                         .map_err(|e| format!("mkdir backup dir failed: {e}"))?;
                 }
-                fs::copy(&origin, &target)
-                    .map_err(|e| format!("Copy {} failed: {e}", origin.display()))?;
+                copy_regular_file_atomic(&origin, &target)?;
             }
         }
 
@@ -2477,9 +2491,7 @@ impl<'a> JsonScanner<'a> {
     }
 }
 
-fn parse_and_find_duplicate_json_keys(input: &str) -> Result<(Value, Vec<String>), String> {
-    let val: Value =
-        serde_json::from_str(input).map_err(|e| format!("Invalid JSON syntax: {e}"))?;
+fn scan_duplicate_json_keys(input: &str) -> Result<Vec<String>, String> {
     let mut scanner = JsonScanner::new(input);
     let mut duplicates = Vec::new();
     scanner.scan_value("", &mut duplicates)?;
@@ -2487,47 +2499,71 @@ fn parse_and_find_duplicate_json_keys(input: &str) -> Result<(Value, Vec<String>
     if scanner.pos != scanner.bytes.len() {
         return Err("Trailing characters after JSON document".to_string());
     }
-    Ok((val, duplicates))
+    Ok(duplicates)
 }
 
 /// Scans a JSON string and returns a list of duplicate object key paths.
 pub fn find_duplicate_json_keys(input: &str) -> Result<Vec<String>, String> {
-    parse_and_find_duplicate_json_keys(input).map(|(_, duplicates)| duplicates)
+    serde_json::from_str::<serde::de::IgnoredAny>(input)
+        .map_err(|e| format!("Invalid JSON syntax: {e}"))?;
+    scan_duplicate_json_keys(input)
 }
 
 /// Verifies CycloneDX 1.5 SBOM structure and unique component PURLs.
 pub fn verify_cyclonedx_sbom_json(sbom_text: &str) -> Result<usize, String> {
-    let (val, duplicates) = parse_and_find_duplicate_json_keys(sbom_text)?;
+    #[derive(Deserialize)]
+    struct SbomComponent<'a> {
+        #[serde(borrow)]
+        purl: Option<std::borrow::Cow<'a, str>>,
+    }
+    #[derive(Deserialize)]
+    struct SbomMetaComponent<'a> {
+        #[serde(borrow)]
+        name: Option<std::borrow::Cow<'a, str>>,
+    }
+    #[derive(Deserialize)]
+    struct SbomMetadata<'a> {
+        #[serde(borrow)]
+        component: Option<SbomMetaComponent<'a>>,
+    }
+    #[derive(Deserialize)]
+    struct SbomDoc<'a> {
+        #[serde(rename = "bomFormat", borrow)]
+        bom_format: Option<std::borrow::Cow<'a, str>>,
+        #[serde(rename = "specVersion", borrow)]
+        spec_version: Option<std::borrow::Cow<'a, str>>,
+        #[serde(borrow)]
+        metadata: Option<SbomMetadata<'a>>,
+        #[serde(borrow)]
+        components: Option<Vec<SbomComponent<'a>>>,
+    }
+
+    let doc: SbomDoc<'_> =
+        serde_json::from_str(sbom_text).map_err(|e| format!("Invalid JSON syntax: {e}"))?;
+    let duplicates = scan_duplicate_json_keys(sbom_text)?;
     if !duplicates.is_empty() {
         return Err(format!("Duplicate keys in SBOM JSON: {duplicates:?}"));
     }
-    if val.get("bomFormat").and_then(Value::as_str) != Some("CycloneDX")
-        || val.get("specVersion").and_then(Value::as_str) != Some("1.5")
+    if doc.bom_format.as_deref() != Some("CycloneDX") || doc.spec_version.as_deref() != Some("1.5")
     {
         return Err("SBOM missing CycloneDX 1.5 header".to_string());
     }
-    if val
-        .get("metadata")
-        .and_then(|m| m.get("component"))
-        .and_then(|c| c.get("name"))
-        .and_then(Value::as_str)
+    if doc
+        .metadata
+        .as_ref()
+        .and_then(|m| m.component.as_ref())
+        .and_then(|c| c.name.as_deref())
         != Some("ucc-rusted")
     {
         return Err("SBOM metadata.component.name must be ucc-rusted".to_string());
     }
-    let components = val
-        .get("components")
-        .and_then(Value::as_array)
-        .ok_or("SBOM missing components array")?;
+    let components = doc.components.ok_or("SBOM missing components array")?;
     if components.is_empty() {
         return Err("SBOM components array must not be empty".to_string());
     }
     let mut seen_purls: BTreeSet<&str> = BTreeSet::new();
-    for comp in components {
-        let purl = comp
-            .get("purl")
-            .and_then(Value::as_str)
-            .ok_or("SBOM component missing purl")?;
+    for comp in &components {
+        let purl = comp.purl.as_deref().ok_or("SBOM component missing purl")?;
         if !seen_purls.insert(purl) {
             return Err(format!("Duplicate SBOM purl: {purl}"));
         }

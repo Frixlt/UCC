@@ -2,6 +2,7 @@
 {
   lib,
   cmake,
+  ninja,
   dbus,
   iw,
   kdePackages,
@@ -11,7 +12,7 @@
   rustPlatform,
   pkg-config,
   libxcb-cursor,
-  systemd,
+  systemdMinimal,
   makeWrapper,
   tuxedo-drivers ? null,
   src ? ./., # default to the source tree containing this file
@@ -70,6 +71,7 @@ stdenv.mkDerivation {
 
   nativeBuildInputs = [
     cmake
+    ninja
     cargo
     rustc
     rustPlatform.cargoSetupHook
@@ -103,18 +105,18 @@ stdenv.mkDerivation {
     # NixOS does not populate /usr/bin; bake store/system paths into trusted
     # executable allowlists so ucc-sleep and PowerDeviceController work in release builds.
     substituteInPlace crates/uccd/src/sleep_state.rs \
-      --replace-fail '"/usr/bin/systemctl"' '"${systemd}/bin/systemctl"'
+      --replace-fail '"/usr/bin/systemctl"' '"${systemdMinimal}/bin/systemctl"'
     substituteInPlace crates/ucc-hardware/src/devices/controller.rs \
       --replace-fail 'Path::new("/usr/bin/nvidia-smi")' 'Path::new("/run/current-system/sw/bin/nvidia-smi")' \
       --replace-fail '.then_some("/usr/bin/nvidia-smi")' '.then_some("/run/current-system/sw/bin/nvidia-smi")' \
-      --replace-fail '["/usr/bin/systemctl", "/bin/systemctl"]' '["${systemd}/bin/systemctl", "/usr/bin/systemctl", "/bin/systemctl"]' \
+      --replace-fail '["/usr/bin/systemctl", "/bin/systemctl"]' '["${systemdMinimal}/bin/systemctl", "/usr/bin/systemctl", "/bin/systemctl"]' \
       --replace-fail '["/usr/bin/iw", "/usr/sbin/iw", "/sbin/iw"]' '["${iw}/bin/iw", "/usr/bin/iw", "/usr/sbin/iw", "/sbin/iw"]' \
       --replace-fail 'Self::new("/sys", "/proc", default_process_runner(), "/usr/bin")' 'Self::new("/sys", "/proc", default_process_runner(), "/run/current-system/sw/bin")'
   '';
 
   postBuild = ''
     (cd "$rustSourceRoot" &&
-      cargo build --workspace --bins --release --locked --offline --target-dir "$NIX_BUILD_TOP/rust-target")
+      cargo build --workspace --bins --release --locked --offline -j "$NIX_BUILD_CORES" --target-dir "$NIX_BUILD_TOP/rust-target")
   '';
 
   postInstall = ''

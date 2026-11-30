@@ -739,11 +739,29 @@ fn stage_release_metadata(root: &Path, dest: &Path) -> Result<(), Box<dyn std::e
         json_escape(&version),
         json_escape(&commit)
     );
-    for (idx, (name, subdir)) in RUNTIME_BINARIES.iter().enumerate() {
-        let filename = bin_filename(name);
-        let rel = format!("{subdir}/{filename}");
-        let file = fs::File::open(dest.join(&rel))?;
-        let (byte_len, digest) = sha256_reader(file)?;
+    let hashed: Vec<io::Result<(String, u64, String)>> = std::thread::scope(|s| {
+        let handles: Vec<_> = RUNTIME_BINARIES
+            .iter()
+            .map(|(name, subdir)| {
+                s.spawn(move || -> io::Result<(String, u64, String)> {
+                    let filename = bin_filename(name);
+                    let rel = format!("{subdir}/{filename}");
+                    let file = fs::File::open(dest.join(&rel))?;
+                    let (byte_len, digest) = sha256_reader(file)?;
+                    Ok((rel, byte_len, digest))
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err(io::Error::other("sha256 worker panicked")))
+            })
+            .collect()
+    });
+    for (idx, entry) in hashed.into_iter().enumerate() {
+        let (rel, byte_len, digest) = entry?;
         let comma = if idx + 1 < RUNTIME_BINARIES.len() {
             ","
         } else {

@@ -425,7 +425,12 @@ fn deployment_install_rollback_and_checksum_verification() {
         CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":null}"#),
     );
 
-    let mut auto_rb_mgr = DeploymentManager::new(&bundle, &root, &fail_runner);
+    let auto_rb_root = tmp.path().join("sysroot-auto-rb");
+    fs::create_dir_all(auto_rb_root.join("etc/tcc")).unwrap();
+    fs::write(auto_rb_root.join("etc/tcc/settings"), b"old-tcc").unwrap();
+    fs::create_dir_all(auto_rb_root.join("home/user")).unwrap();
+    fs::copy(&input_file, auto_rb_root.join("home/user/config.json")).unwrap();
+    let mut auto_rb_mgr = DeploymentManager::new(&bundle, &auto_rb_root, &fail_runner);
     let err = auto_rb_mgr.install().unwrap_err();
     assert!(err.contains("manual power mode"), "got {err}");
     assert_eq!(auto_rb_mgr.state.as_ref().unwrap().phase, "rolled-back");
@@ -1084,4 +1089,60 @@ fn deployment_skips_absent_legacy_units_and_retries_partial_rollback_idempotentl
     );
     assert!(!rb_mgr.state.as_ref().unwrap().package_installed);
     assert_eq!(rb_mgr.state.as_ref().unwrap().phase, "rolled-back");
+}
+
+#[cfg(unix)]
+#[test]
+fn deployment_and_desktop_restore_reject_fifo_without_blocking() {
+    use std::process::Command;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let tmp = TempDir::new().unwrap();
+    let sysroot = tmp.path().join("sysroot");
+    fs::create_dir_all(sysroot.join("home/user")).unwrap();
+    let fifo_path = sysroot.join("home/user/evil.fifo");
+    let status = Command::new("mkfifo")
+        .arg(&fifo_path)
+        .status()
+        .expect("mkfifo should be available on unix");
+    assert!(status.success(), "mkfifo failed");
+
+    let bundle = tmp.path().join("bundle");
+    fs::create_dir_all(&bundle).unwrap();
+    let pkg_path = bundle.join("ucc-rusted-1.0.0-1-x86_64.pkg.tar.zst");
+    fs::write(&pkg_path, b"pkg-bytes").unwrap();
+    let pkg_sha = xtask::sha256_hex(b"pkg-bytes");
+    fs::write(
+        bundle.join("deployment.json"),
+        serde_json::to_string_pretty(&json!({
+            "package": "ucc-rusted-1.0.0-1-x86_64.pkg.tar.zst",
+            "packageSha256": pkg_sha,
+            "inputs": [{
+                "path": "/home/user/evil.fifo",
+                "sha256": "0".repeat(64),
+            }],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let (tx, rx) = mpsc::channel();
+    let bundle_clone = bundle.clone();
+    let sysroot_clone = sysroot.clone();
+    std::thread::spawn(move || {
+        let runner = RecordingRunner::default();
+        let mgr = DeploymentManager::new(&bundle_clone, &sysroot_clone, &runner);
+        let res = mgr.verify_bundle();
+        let _ = tx.send(res);
+    });
+
+    let err = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("verify_bundle blocked on FIFO (O_NONBLOCK regression)")
+        .expect_err("FIFO input must be rejected");
+    assert!(
+        err.contains("non-regular"),
+        "expected non-regular file rejection for FIFO, got: {err}"
+    );
 }

@@ -38,6 +38,8 @@ LockPersonality=yes
 MemoryDenyWriteExecute=yes
 ReadOnlyPaths=-/proc/sys -/proc/sysrq-trigger -/sys/firmware
 ReadWritePaths=/run/ucc /sys/devices
+CapabilityBoundingSet=CAP_SYS_RAWIO CAP_SYS_ADMIN
+RestrictAddressFamilies=AF_UNIX
 
 [Install]
 RequiredBy=sleep.target
