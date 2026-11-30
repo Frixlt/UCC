@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! GPU command implementation.
 
-use crate::client::{with_rpc_timeout, CliClient};
+use crate::client::{emit_rpc_error, pick_primary_rpc_error, CliClient};
 use crate::format::*;
 use crate::outln;
 use serde_json::json;
@@ -10,13 +10,14 @@ pub async fn run_gpu(client: &CliClient, json_mode: bool) -> Result<(), i32> {
     let (gpu, igpu, ctgp_avail_res, ctgp_max_res, ctgp_def_res, active_prof) = tokio::join!(
         client.get_gpu_metrics(),
         client.get_igpu_metrics(),
-        with_rpc_timeout(client.proxy().get_nvidia_power_ctrl_available()),
-        with_rpc_timeout(client.proxy().get_nvidia_power_ctrl_max_power_limit()),
-        with_rpc_timeout(client.proxy().get_nvidia_power_ctrl_default_power_limit()),
+        client.read_rpc(client.proxy().get_nvidia_power_ctrl_available()),
+        client.read_rpc(client.proxy().get_nvidia_power_ctrl_max_power_limit()),
+        client.read_rpc(client.proxy().get_nvidia_power_ctrl_default_power_limit()),
         client.get_active_profile_json(),
     );
 
-    if let (Err(err), Err(_), Err(_)) = (&ctgp_avail_res, &ctgp_max_res, &ctgp_def_res) {
+    if let (Err(e_avail), Err(e_max), Err(e_def)) = (&ctgp_avail_res, &ctgp_max_res, &ctgp_def_res)
+    {
         if active_prof.is_none()
             && gpu.temperature.is_none()
             && gpu.frequency.is_none()
@@ -27,10 +28,11 @@ pub async fn run_gpu(client: &CliClient, json_mode: bool) -> Result<(), i32> {
             && igpu.frequency.is_none()
             && igpu.power.is_none()
         {
-            return Err(err_json(
-                &format!("Could not retrieve GPU status: {err}"),
+            let primary = pick_primary_rpc_error(&[e_avail, e_max, e_def]).unwrap_or(e_avail);
+            return Err(emit_rpc_error(
+                primary,
+                "Could not retrieve GPU status",
                 json_mode,
-                1,
             ));
         }
     }

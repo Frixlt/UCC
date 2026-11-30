@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use ksni::{MenuItem, Tray};
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -11,6 +12,30 @@ use ucc_desktop::{
     GUI_DBUS_SERVICE,
 };
 use zbus::connection::Builder;
+
+static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct EnvVarGuard {
+    key: &'static str,
+    prev: Option<OsString>,
+}
+
+impl EnvVarGuard {
+    fn set(key: &'static str, value: &str) -> Self {
+        let prev = std::env::var_os(key);
+        std::env::set_var(key, value);
+        Self { key, prev }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        match &self.prev {
+            Some(v) => std::env::set_var(self.key, v),
+            None => std::env::remove_var(self.key),
+        }
+    }
+}
 
 struct PrivateDbusDaemon {
     child: Child,
@@ -254,13 +279,19 @@ async fn t_m1_5_activate_with_token_reaches_main_gui_service() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t_m9_8_tray_spawns_and_updates_without_status_notifier_watcher() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let daemon = PrivateDbusDaemon::spawn();
+    let _bus_guard = EnvVarGuard::set("DBUS_SESSION_BUS_ADDRESS", &daemon.address);
+
     let (tx, _rx) = mpsc::channel(4);
     let handle = spawn_tray_bounded(vec!["Office".into(), "Gaming".into()], 0, tx)
         .await
         .expect("tray must stay alive even when StatusNotifierWatcher is absent");
     update_daemon_connected(&handle, false).await;
     update_active_profile(&handle, 1).await;
-    handle.shutdown().await;
+    tokio::time::timeout(std::time::Duration::from_secs(2), handle.shutdown())
+        .await
+        .expect("tray shutdown should complete within timeout");
 }

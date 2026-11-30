@@ -5,16 +5,193 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::fmt::Display;
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Semaphore;
 use ucc_dbus::{UccdProxy, DBUS_INTERFACE, DBUS_PATH, DBUS_SERVICE};
+use zbus::names::BusName;
 use zbus::zvariant::{OwnedValue, Value as ZValue};
 use zbus::Connection;
 
-pub const DAEMON_CONNECT_ERR: &str =
-    "Error: Cannot connect to uccd daemon (com.uniwill.uccd on system bus).\nMake sure uccd is running: systemctl status uccd";
+pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(12);
+pub const WRITE_RPC_TIMEOUT: Duration = Duration::from_secs(45);
 
-pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_millis(1500);
-pub const WRITE_RPC_TIMEOUT: Duration = Duration::from_secs(35);
+/// Maximum number of concurrent read RPCs issued by a single `CliClient`.
+/// Kept strictly below the daemon's `MAX_PER_SENDER_READ_AUTH = 8` limit so
+/// multi-call commands such as `ucc-cli status` do not trip read auth throttling.
+pub const MAX_CONCURRENT_READ_RPCS: usize = 6;
+
+/// Parse an explicit boolean environment variable (`1`/`true`/`yes`/`on` vs `0`/`false`/`no`/`off`).
+/// Unrecognized or empty values return `None`.
+pub fn parse_env_bool(val: &str) -> Option<bool> {
+    let trimmed = val.trim();
+    if trimmed.eq_ignore_ascii_case("1")
+        || trimmed.eq_ignore_ascii_case("true")
+        || trimmed.eq_ignore_ascii_case("yes")
+        || trimmed.eq_ignore_ascii_case("on")
+    {
+        Some(true)
+    } else if trimmed.eq_ignore_ascii_case("0")
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("no")
+        || trimmed.eq_ignore_ascii_case("off")
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Resolved D-Bus service name and bus selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DbusTarget {
+    pub service_name: String,
+    pub use_session: bool,
+}
+
+/// Resolve D-Bus service name and bus from optional `UCCD_DBUS_SERVICE` and `UCCD_DBUS_SESSION` values.
+///
+/// - `UCCD_DBUS_SERVICE` is trimmed and empty values are ignored (falling back to `DBUS_SERVICE`).
+/// - An explicit `UCCD_DBUS_SESSION` boolean (`1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off`)
+///   overrides the default `custom_service.is_some()` bus selection.
+pub fn resolve_dbus_target(service_env: Option<&str>, session_env: Option<&str>) -> DbusTarget {
+    let custom_service = service_env
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let session_override = session_env.and_then(parse_env_bool);
+    let use_session = session_override.unwrap_or(custom_service.is_some());
+    let service_name = custom_service.unwrap_or_else(|| DBUS_SERVICE.to_string());
+    DbusTarget {
+        service_name,
+        use_session,
+    }
+}
+
+/// Format a D-Bus daemon connection error message referencing the actual service name and bus.
+pub fn daemon_connect_error(service_name: &str, use_session: bool) -> String {
+    let bus_name = if use_session { "session" } else { "system" };
+    if use_session {
+        format!(
+            "Error: Cannot connect to uccd daemon ({service_name} on {bus_name} bus).\nMake sure the daemon is running on the {bus_name} bus."
+        )
+    } else {
+        format!(
+            "Error: Cannot connect to uccd daemon ({service_name} on {bus_name} bus).\nMake sure uccd is running: systemctl status uccd"
+        )
+    }
+}
+
+/// Returns `true` if `err` is a D-Bus or Polkit `AccessDenied` authorization error.
+pub fn is_access_denied(err: &zbus::Error) -> bool {
+    match err {
+        zbus::Error::MethodError(name, _, _) => {
+            let s = name.as_str();
+            s == "org.freedesktop.DBus.Error.AccessDenied"
+                || s == "org.freedesktop.PolicyKit1.Error.NotAuthorized"
+                || s.ends_with(".AccessDenied")
+        }
+        zbus::Error::FDO(fdo) => matches!(**fdo, zbus::fdo::Error::AccessDenied(_)),
+        _ => false,
+    }
+}
+
+/// Returns `true` if `err` represents a D-Bus transport or connection failure.
+pub fn is_transport_error(err: &zbus::Error) -> bool {
+    match err {
+        zbus::Error::InputOutput(_) | zbus::Error::Address(_) | zbus::Error::Handshake(_) => true,
+        zbus::Error::MethodError(name, _, _) => matches!(
+            name.as_str(),
+            "org.freedesktop.DBus.Error.ServiceUnknown"
+                | "org.freedesktop.DBus.Error.NameHasNoOwner"
+                | "org.freedesktop.DBus.Error.Disconnected"
+        ),
+        zbus::Error::FDO(fdo) => matches!(
+            **fdo,
+            zbus::fdo::Error::ServiceUnknown(_)
+                | zbus::fdo::Error::NameHasNoOwner(_)
+                | zbus::fdo::Error::Disconnected(_)
+        ),
+        _ => false,
+    }
+}
+
+/// Format a distinct Polkit/D-Bus permission denied error message.
+pub fn format_access_denied_error(err: &zbus::Error) -> String {
+    match err {
+        zbus::Error::MethodError(_, Some(detail), _) if !detail.trim().is_empty() => format!(
+            "Permission denied (Polkit/D-Bus authorization failed): {}",
+            detail.trim()
+        ),
+        zbus::Error::FDO(fdo) => {
+            format!("Permission denied (Polkit/D-Bus authorization failed): {fdo}")
+        }
+        _ => format!("Permission denied (Polkit/D-Bus authorization failed): {err}"),
+    }
+}
+
+/// Classify a connection-phase `zbus::Error`:
+/// - `AccessDenied` -> exit code `1` with a distinct permission/Polkit error message.
+/// - Transport/connect errors -> exit code `2` with the dynamic daemon connect error.
+pub fn classify_connect_error(
+    err: &zbus::Error,
+    service_name: &str,
+    use_session: bool,
+) -> (i32, String) {
+    if is_access_denied(err) {
+        (1, format_access_denied_error(err))
+    } else {
+        (
+            2,
+            format!(
+                "{}\nDetails: {err}",
+                daemon_connect_error(service_name, use_session)
+            ),
+        )
+    }
+}
+
+/// Classify a post-connect RPC error into `(exit_code, message)`:
+/// - `AccessDenied` -> `(1, permission/Polkit error message)`
+/// - Transport/disconnect errors -> `(2, "{context}: {err}")`
+/// - Other RPC errors -> `(1, "{context}: {err}")`
+pub fn classify_rpc_error(err: &zbus::Error, context: &str) -> (i32, String) {
+    if is_access_denied(err) {
+        (1, format_access_denied_error(err))
+    } else if is_transport_error(err) {
+        (2, format!("{context}: {err}"))
+    } else {
+        (1, format!("{context}: {err}"))
+    }
+}
+
+/// Emit a formatted RPC error and return its exit code.
+pub fn emit_rpc_error(err: &zbus::Error, context: &str, json_mode: bool) -> i32 {
+    let (code, msg) = classify_rpc_error(err, context);
+    crate::format::err_json(&msg, json_mode, code)
+}
+
+/// Select the most informative error from a slice of concurrent RPC errors,
+/// preferring `AccessDenied`, then transport errors, then the first error.
+pub fn pick_primary_rpc_error<'a>(errs: &[&'a zbus::Error]) -> Option<&'a zbus::Error> {
+    errs.iter()
+        .copied()
+        .find(|e| is_access_denied(e))
+        .or_else(|| errs.iter().copied().find(|e| is_transport_error(e)))
+        .or_else(|| errs.first().copied())
+}
+
+/// Normalize a raw power state string from D-Bus, treating empty or whitespace-only values as `None`.
+pub fn normalize_power_state(raw: String) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else if trimmed.len() == raw.len() {
+        Some(raw)
+    } else {
+        Some(trimmed.to_string())
+    }
+}
 
 async fn with_timeout<T>(
     timeout: Duration,
@@ -38,15 +215,11 @@ pub async fn with_write_rpc_timeout<T>(
     with_timeout(WRITE_RPC_TIMEOUT, fut).await
 }
 
-/// Complete a write D-Bus RPC, formatting both boolean rejections and transport errors.
+/// Complete a write D-Bus RPC, formatting both boolean rejections and transport/permission errors.
 pub fn finish_write_rpc(res: zbus::Result<bool>, json_mode: bool) -> Result<(), i32> {
     match res {
         Ok(val) => crate::format::ok_json(val, json_mode),
-        Err(err) => Err(crate::format::err_json(
-            &format!("D-Bus call failed: {err}"),
-            json_mode,
-            1,
-        )),
+        Err(err) => Err(emit_rpc_error(&err, "D-Bus call failed", json_mode)),
     }
 }
 
@@ -56,9 +229,9 @@ pub async fn rpc_read<T>(
     label: &str,
     json_mode: bool,
 ) -> Result<T, i32> {
-    with_rpc_timeout(fut).await.map_err(|err| {
-        crate::format::err_json(&format!("Could not retrieve {label}: {err}"), json_mode, 1)
-    })
+    with_rpc_timeout(fut)
+        .await
+        .map_err(|err| emit_rpc_error(&err, &format!("Could not retrieve {label}"), json_mode))
 }
 
 /// Execute a read RPC returning JSON, validating and returning both raw text and parsed value.
@@ -314,22 +487,40 @@ fn attach_sub_assignments(
 pub struct CliClient {
     _conn: Connection,
     proxy: UccdProxy<'static>,
+    read_sem: Arc<Semaphore>,
 }
 
 impl CliClient {
     /// Connect to D-Bus, emitting `{"ok":false,"error":"..."}` on stdout when `json_mode` is true.
     pub async fn connect_with_json(json_mode: bool) -> Result<Self, i32> {
+        let service_env = std::env::var("UCCD_DBUS_SERVICE").ok();
+        let session_env = std::env::var("UCCD_DBUS_SESSION").ok();
+        let DbusTarget {
+            service_name,
+            use_session,
+        } = resolve_dbus_target(service_env.as_deref(), session_env.as_deref());
+
+        // Validate the service name before connecting or calling NameHasOwner.
+        if let Err(err) = BusName::try_from(service_name.as_str()) {
+            return Err(crate::format::err_json(
+                &format!("Invalid D-Bus service name '{service_name}': {err}"),
+                json_mode,
+                2,
+            ));
+        }
+
+        let base_connect_err = daemon_connect_error(&service_name, use_session);
         let connect_err = |details: &dyn Display| {
             crate::format::err_json(
-                &format!("{DAEMON_CONNECT_ERR}\nDetails: {details}"),
+                &format!("{base_connect_err}\nDetails: {details}"),
                 json_mode,
                 2,
             )
         };
-
-        let service_env = std::env::var("UCCD_DBUS_SERVICE").ok();
-        let use_session = service_env.is_some() || std::env::var("UCCD_DBUS_SESSION").is_ok();
-        let service_name = service_env.unwrap_or_else(|| DBUS_SERVICE.to_string());
+        let connect_zbus_err = |err: &zbus::Error| {
+            let (code, msg) = classify_connect_error(err, &service_name, use_session);
+            crate::format::err_json(&msg, json_mode, code)
+        };
 
         let connect_timeout = Duration::from_secs(2);
 
@@ -342,7 +533,7 @@ impl CliClient {
         };
         let conn = match tokio::time::timeout(connect_timeout, conn_fut).await {
             Ok(Ok(conn)) => conn,
-            Ok(Err(err)) => return Err(connect_err(&err)),
+            Ok(Err(err)) => return Err(connect_zbus_err(&err)),
             Err(_) => return Err(connect_err(&"D-Bus connection timed out")),
         };
 
@@ -360,7 +551,7 @@ impl CliClient {
         .await
         {
             Ok(Ok(reply)) => reply,
-            Ok(Err(err)) => return Err(connect_err(&err)),
+            Ok(Err(err)) => return Err(connect_zbus_err(&err)),
             Err(_) => return Err(connect_err(&"D-Bus connection timed out")),
         };
         let has_owner = has_owner_reply
@@ -369,13 +560,17 @@ impl CliClient {
             .map_err(|err| connect_err(&err))?;
 
         if !has_owner {
-            return Err(crate::format::err_json(DAEMON_CONNECT_ERR, json_mode, 2));
+            return Err(crate::format::err_json(&base_connect_err, json_mode, 2));
         }
 
         let proxy_builder = UccdProxy::builder(&conn)
-            .destination(service_name)
+            .destination(service_name.clone())
             .map_err(|err| {
-                crate::format::err_json(&format!("Invalid D-Bus service name: {err}"), json_mode, 2)
+                crate::format::err_json(
+                    &format!("Invalid D-Bus service name '{service_name}': {err}"),
+                    json_mode,
+                    2,
+                )
             })?
             .path(DBUS_PATH)
             .map_err(|err| {
@@ -392,23 +587,41 @@ impl CliClient {
             .cache_properties(zbus::proxy::CacheProperties::No);
         let proxy = match tokio::time::timeout(connect_timeout, proxy_builder.build()).await {
             Ok(Ok(proxy)) => proxy,
-            Ok(Err(err)) => return Err(connect_err(&err)),
+            Ok(Err(err)) => return Err(connect_zbus_err(&err)),
             Err(_) => return Err(connect_err(&"D-Bus connection timed out")),
         };
 
         // Verify that the destination actually exposes UCC API and is responsive
-        match tokio::time::timeout(Duration::from_secs(2), proxy.get_device_name()).await {
+        match tokio::time::timeout(DEFAULT_RPC_TIMEOUT, proxy.get_device_name()).await {
             Ok(Ok(_)) => {}
-            Ok(Err(err)) => return Err(connect_err(&err)),
+            Ok(Err(err)) => return Err(connect_zbus_err(&err)),
             Err(_) => return Err(connect_err(&"GetDeviceName timed out")),
         }
 
-        Ok(Self { _conn: conn, proxy })
+        Ok(Self {
+            _conn: conn,
+            proxy,
+            read_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_READ_RPCS)),
+        })
     }
 
     /// Access the typed UccdProxy.
     pub fn proxy(&self) -> &UccdProxy<'static> {
         &self.proxy
+    }
+
+    /// Access the read concurrency semaphore bounding parallel read RPCs.
+    pub fn read_semaphore(&self) -> &Arc<Semaphore> {
+        &self.read_sem
+    }
+
+    /// Execute a read RPC bounded by `read_sem` and `DEFAULT_RPC_TIMEOUT`.
+    pub async fn read_rpc<T>(&self, fut: impl Future<Output = zbus::Result<T>>) -> zbus::Result<T> {
+        let _permit =
+            self.read_sem.acquire().await.map_err(|_| {
+                zbus::Error::Failure("read concurrency semaphore closed".to_string())
+            })?;
+        with_rpc_timeout(fut).await
     }
 
     /// Guard write operations against `UCC_READ_ONLY_PREVIEW`.
@@ -426,29 +639,59 @@ impl CliClient {
         finish_write_rpc(with_write_rpc_timeout(fut).await, json_mode)
     }
 
-    async fn fetch_json_opt(fut: impl Future<Output = zbus::Result<String>>) -> Option<Value> {
-        let raw = with_rpc_timeout(fut).await.ok()?;
-        serde_json::from_str(&raw).ok()
+    async fn try_fetch_json(
+        &self,
+        fut: impl Future<Output = zbus::Result<String>>,
+    ) -> zbus::Result<Option<Value>> {
+        let raw = self.read_rpc(fut).await?;
+        Ok(serde_json::from_str(&raw).ok())
+    }
+
+    async fn fetch_json_opt(
+        &self,
+        fut: impl Future<Output = zbus::Result<String>>,
+    ) -> Option<Value> {
+        self.try_fetch_json(fut).await.ok().flatten()
+    }
+
+    pub async fn try_get_system_info_json(&self) -> zbus::Result<Option<Value>> {
+        self.try_fetch_json(self.proxy.get_system_info_json()).await
     }
 
     pub async fn get_system_info_json(&self) -> Option<Value> {
-        Self::fetch_json_opt(self.proxy.get_system_info_json()).await
+        self.try_get_system_info_json().await.ok().flatten()
+    }
+
+    pub async fn try_get_power_state(&self) -> zbus::Result<Option<String>> {
+        self.read_rpc(self.proxy.get_power_state())
+            .await
+            .map(normalize_power_state)
     }
 
     pub async fn get_power_state(&self) -> Option<String> {
-        with_rpc_timeout(self.proxy.get_power_state()).await.ok()
+        self.try_get_power_state().await.ok().flatten()
+    }
+
+    pub async fn try_get_active_profile_json(&self) -> zbus::Result<Option<Value>> {
+        self.try_fetch_json(self.proxy.get_active_profile_json())
+            .await
     }
 
     pub async fn get_active_profile_json(&self) -> Option<Value> {
-        Self::fetch_json_opt(self.proxy.get_active_profile_json()).await
+        self.try_get_active_profile_json().await.ok().flatten()
+    }
+
+    pub async fn try_get_power_policy_json(&self) -> zbus::Result<Option<Value>> {
+        self.try_fetch_json(self.proxy.get_power_policy_json())
+            .await
     }
 
     pub async fn get_power_policy_json(&self) -> Option<Value> {
-        Self::fetch_json_opt(self.proxy.get_power_policy_json()).await
+        self.try_get_power_policy_json().await.ok().flatten()
     }
 
     pub async fn get_settings_json(&self) -> Option<Value> {
-        Self::fetch_json_opt(self.proxy.get_settings_json()).await
+        self.fetch_json_opt(self.proxy.get_settings_json()).await
     }
 
     fn parse_cpu_metrics(
@@ -542,39 +785,96 @@ impl CliClient {
         m
     }
 
-    pub async fn get_cpu_metrics(&self) -> CpuMetrics {
+    pub async fn try_get_cpu_metrics(&self) -> (CpuMetrics, Vec<zbus::Error>) {
         let (fan_res, freq_res, pow_res) = tokio::join!(
-            with_rpc_timeout(self.proxy.get_fan_data_cpu()),
-            with_rpc_timeout(self.proxy.get_cpu_frequency_mhz()),
-            with_rpc_timeout(self.proxy.get_cpu_power_values_json()),
+            self.read_rpc(self.proxy.get_fan_data_cpu()),
+            self.read_rpc(self.proxy.get_cpu_frequency_mhz()),
+            self.read_rpc(self.proxy.get_cpu_power_values_json()),
         );
-        Self::parse_cpu_metrics(fan_res.ok(), freq_res.ok(), pow_res.ok())
+        let mut errs = Vec::new();
+        let fan = match fan_res {
+            Ok(v) => Some(v),
+            Err(e) => {
+                errs.push(e);
+                None
+            }
+        };
+        let freq = match freq_res {
+            Ok(v) => Some(v),
+            Err(e) => {
+                errs.push(e);
+                None
+            }
+        };
+        let pow = match pow_res {
+            Ok(v) => Some(v),
+            Err(e) => {
+                errs.push(e);
+                None
+            }
+        };
+        (Self::parse_cpu_metrics(fan, freq, pow), errs)
+    }
+
+    pub async fn get_cpu_metrics(&self) -> CpuMetrics {
+        self.try_get_cpu_metrics().await.0
+    }
+
+    pub async fn try_get_gpu_metrics(&self) -> (GpuMetrics, Vec<zbus::Error>) {
+        let (dgpu_res, gpu1_res, gpu2_res) = tokio::join!(
+            self.read_rpc(self.proxy.get_dgpu_info_values_json()),
+            self.read_rpc(self.proxy.get_fan_data_gpu1()),
+            self.read_rpc(self.proxy.get_fan_data_gpu2()),
+        );
+        let mut errs = Vec::new();
+        let dgpu = match dgpu_res {
+            Ok(v) => Some(v),
+            Err(e) => {
+                errs.push(e);
+                None
+            }
+        };
+        let gpu1 = match gpu1_res {
+            Ok(v) => Some(v),
+            Err(e) => {
+                errs.push(e);
+                None
+            }
+        };
+        let gpu2 = match gpu2_res {
+            Ok(v) => Some(v),
+            Err(e) => {
+                errs.push(e);
+                None
+            }
+        };
+        (Self::parse_gpu_metrics(dgpu, gpu1, gpu2), errs)
     }
 
     pub async fn get_gpu_metrics(&self) -> GpuMetrics {
-        let (dgpu_res, gpu1_res, gpu2_res) = tokio::join!(
-            with_rpc_timeout(self.proxy.get_dgpu_info_values_json()),
-            with_rpc_timeout(self.proxy.get_fan_data_gpu1()),
-            with_rpc_timeout(self.proxy.get_fan_data_gpu2()),
-        );
-        Self::parse_gpu_metrics(dgpu_res.ok(), gpu1_res.ok(), gpu2_res.ok())
+        self.try_get_gpu_metrics().await.0
     }
 
     /// Fetch CPU and GPU metrics for `monitor`, failing if every underlying D-Bus RPC errors.
-    pub async fn try_get_monitor_metrics(&self) -> Result<(CpuMetrics, GpuMetrics), String> {
+    pub async fn try_get_monitor_metrics(&self) -> Result<(CpuMetrics, GpuMetrics), (i32, String)> {
         let (fan_res, freq_res, pow_res, dgpu_res, gpu1_res, gpu2_res) = tokio::join!(
-            with_rpc_timeout(self.proxy.get_fan_data_cpu()),
-            with_rpc_timeout(self.proxy.get_cpu_frequency_mhz()),
-            with_rpc_timeout(self.proxy.get_cpu_power_values_json()),
-            with_rpc_timeout(self.proxy.get_dgpu_info_values_json()),
-            with_rpc_timeout(self.proxy.get_fan_data_gpu1()),
-            with_rpc_timeout(self.proxy.get_fan_data_gpu2()),
+            self.read_rpc(self.proxy.get_fan_data_cpu()),
+            self.read_rpc(self.proxy.get_cpu_frequency_mhz()),
+            self.read_rpc(self.proxy.get_cpu_power_values_json()),
+            self.read_rpc(self.proxy.get_dgpu_info_values_json()),
+            self.read_rpc(self.proxy.get_fan_data_gpu1()),
+            self.read_rpc(self.proxy.get_fan_data_gpu2()),
         );
 
-        if let (Err(e_fan), Err(_), Err(_), Err(_), Err(_), Err(_)) = (
+        if let (Err(e_fan), Err(e_freq), Err(e_pow), Err(e_dgpu), Err(e_g1), Err(e_g2)) = (
             &fan_res, &freq_res, &pow_res, &dgpu_res, &gpu1_res, &gpu2_res,
         ) {
-            return Err(format!("Could not retrieve telemetry from uccd: {e_fan}"));
+            let primary = pick_primary_rpc_error(&[e_fan, e_freq, e_pow, e_dgpu, e_g1, e_g2])
+                .unwrap_or(e_fan);
+            return Err(classify_rpc_error(
+                primary,
+                "Could not retrieve telemetry from uccd",
+            ));
         }
 
         let cpu = Self::parse_cpu_metrics(fan_res.ok(), freq_res.ok(), pow_res.ok());
@@ -582,49 +882,85 @@ impl CliClient {
         Ok((cpu, gpu))
     }
 
-    pub async fn get_igpu_metrics(&self) -> IGpuMetrics {
-        let Ok(raw) = with_rpc_timeout(self.proxy.get_igpu_info_values_json()).await else {
-            return IGpuMetrics::default();
-        };
+    pub async fn try_get_igpu_metrics(&self) -> zbus::Result<IGpuMetrics> {
+        let raw = self
+            .read_rpc(self.proxy.get_igpu_info_values_json())
+            .await?;
         let (temperature, frequency, power) = parse_gpu_telemetry_json(&raw);
-        IGpuMetrics {
+        Ok(IGpuMetrics {
             temperature,
             frequency,
             power,
-        }
+        })
+    }
+
+    pub async fn get_igpu_metrics(&self) -> IGpuMetrics {
+        self.try_get_igpu_metrics().await.unwrap_or_default()
+    }
+
+    pub async fn try_get_hardware_metrics(&self) -> (HardwareMetrics, Vec<zbus::Error>) {
+        let (brightness_res, webcam_res, fn_lock_res) = tokio::join!(
+            self.read_rpc(self.proxy.get_display_brightness()),
+            self.read_rpc(self.proxy.get_webcam_sw_status()),
+            self.read_rpc(self.proxy.get_fn_lock_status()),
+        );
+        let mut errs = Vec::new();
+        let display_brightness = match brightness_res {
+            Ok(v) if v >= 0 => Some(v),
+            Ok(_) => None,
+            Err(e) => {
+                errs.push(e);
+                None
+            }
+        };
+        let webcam_enabled = match webcam_res {
+            Ok(v) => Some(v),
+            Err(e) => {
+                errs.push(e);
+                None
+            }
+        };
+        let fn_lock = match fn_lock_res {
+            Ok(v) => Some(v),
+            Err(e) => {
+                errs.push(e);
+                None
+            }
+        };
+        (
+            HardwareMetrics {
+                display_brightness,
+                webcam_enabled,
+                fn_lock,
+            },
+            errs,
+        )
     }
 
     pub async fn get_hardware_metrics(&self) -> HardwareMetrics {
-        let (brightness, webcam, fn_lock) = tokio::join!(
-            with_rpc_timeout(self.proxy.get_display_brightness()),
-            with_rpc_timeout(self.proxy.get_webcam_sw_status()),
-            with_rpc_timeout(self.proxy.get_fn_lock_status()),
-        );
-        HardwareMetrics {
-            display_brightness: brightness.ok().filter(|&v| v >= 0),
-            webcam_enabled: webcam.ok(),
-            fn_lock: fn_lock.ok(),
-        }
+        self.try_get_hardware_metrics().await.0
     }
 
     /// Query water cooler metrics, propagating D-Bus RPC errors instead of treating them as unsupported.
     pub async fn try_get_water_cooler_metrics(&self) -> zbus::Result<WaterCoolerMetrics> {
-        let supported = with_rpc_timeout(self.proxy.get_water_cooler_supported()).await?;
+        let supported = self
+            .read_rpc(self.proxy.get_water_cooler_supported())
+            .await?;
         if !supported {
             return Ok(WaterCoolerMetrics::default());
         }
 
         let (connected_res, enabled_res) = tokio::join!(
-            with_rpc_timeout(self.proxy.get_water_cooler_connected()),
-            with_rpc_timeout(self.proxy.is_water_cooler_enabled()),
+            self.read_rpc(self.proxy.get_water_cooler_connected()),
+            self.read_rpc(self.proxy.is_water_cooler_enabled()),
         );
         let connected = connected_res?;
         let enabled = enabled_res.ok();
 
         let (fan_speed, pump_level) = if connected {
             let (fan_res, pump_res) = tokio::join!(
-                with_rpc_timeout(self.proxy.get_water_cooler_fan_speed()),
-                with_rpc_timeout(self.proxy.get_water_cooler_pump_level()),
+                self.read_rpc(self.proxy.get_water_cooler_fan_speed()),
+                self.read_rpc(self.proxy.get_water_cooler_pump_level()),
             );
             (
                 fan_res.ok().filter(|&v| v >= 0),
@@ -649,13 +985,18 @@ impl CliClient {
             .unwrap_or_default()
     }
 
-    pub async fn get_charging_metrics(&self) -> ChargingMetrics {
-        let has_hw = with_rpc_timeout(self.proxy.get_charging_profiles_available())
-            .await
+    pub async fn try_get_charging_metrics(&self) -> zbus::Result<ChargingMetrics> {
+        let raw = self
+            .read_rpc(self.proxy.get_charging_profiles_available())
+            .await?;
+        let has_hw = serde_json::from_str::<Value>(&raw)
             .ok()
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
             .is_some_and(|val| val.as_array().is_some_and(|a| !a.is_empty()));
-        self.get_charging_metrics_if_available(has_hw).await
+        Ok(self.get_charging_metrics_if_available(has_hw).await)
+    }
+
+    pub async fn get_charging_metrics(&self) -> ChargingMetrics {
+        self.try_get_charging_metrics().await.unwrap_or_default()
     }
 
     pub async fn get_charging_metrics_if_available(&self, has_hw: bool) -> ChargingMetrics {
@@ -664,10 +1005,10 @@ impl CliClient {
         }
 
         let (profile_res, priority_res, charge_type_res, end_avail_res) = tokio::join!(
-            with_rpc_timeout(self.proxy.get_current_charging_profile()),
-            with_rpc_timeout(self.proxy.get_current_charging_priority()),
-            with_rpc_timeout(self.proxy.get_charge_type()),
-            with_rpc_timeout(self.proxy.get_charge_end_available_thresholds()),
+            self.read_rpc(self.proxy.get_current_charging_profile()),
+            self.read_rpc(self.proxy.get_current_charging_priority()),
+            self.read_rpc(self.proxy.get_charge_type()),
+            self.read_rpc(self.proxy.get_charge_end_available_thresholds()),
         );
 
         let profile = profile_res.ok().filter(|s| !s.is_empty());
@@ -683,8 +1024,8 @@ impl CliClient {
 
         let (start_threshold, end_threshold) = if has_thresholds {
             let (start_res, end_res) = tokio::join!(
-                with_rpc_timeout(self.proxy.get_charge_start_threshold()),
-                with_rpc_timeout(self.proxy.get_charge_end_threshold()),
+                self.read_rpc(self.proxy.get_charge_start_threshold()),
+                self.read_rpc(self.proxy.get_charge_end_threshold()),
             );
             (
                 start_res.ok().filter(|&v| v >= 0),
@@ -762,7 +1103,168 @@ impl CliClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zbus::names::OwnedErrorName;
     use zbus::zvariant::{OwnedValue, Value};
+
+    #[test]
+    fn test_rpc_timeout_and_semaphore_bounds() {
+        assert_eq!(DEFAULT_RPC_TIMEOUT, Duration::from_secs(12));
+        assert_eq!(WRITE_RPC_TIMEOUT, Duration::from_secs(45));
+        assert_eq!(MAX_CONCURRENT_READ_RPCS, 6);
+        const {
+            assert!(MAX_CONCURRENT_READ_RPCS <= 8);
+        }
+
+        let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_READ_RPCS));
+        assert_eq!(sem.available_permits(), 6);
+        let mut permits = Vec::new();
+        for _ in 0..MAX_CONCURRENT_READ_RPCS {
+            permits.push(sem.try_acquire().expect("permit available"));
+        }
+        assert!(sem.try_acquire().is_err(), "7th permit must block");
+        drop(permits);
+        assert_eq!(sem.available_permits(), 6);
+    }
+
+    #[test]
+    fn test_parse_env_bool_and_resolve_dbus_target() {
+        for truthy in ["1", "true", "TRUE", "yes", "Yes", "on", " ON "] {
+            assert_eq!(parse_env_bool(truthy), Some(true), "truthy: {truthy}");
+        }
+        for falsy in ["0", "false", "FALSE", "no", "No", "off", " OFF "] {
+            assert_eq!(parse_env_bool(falsy), Some(false), "falsy: {falsy}");
+        }
+        for invalid in ["", "   ", "maybe", "2"] {
+            assert_eq!(parse_env_bool(invalid), None, "invalid: {invalid}");
+        }
+
+        // Default: system bus with default service
+        assert_eq!(
+            resolve_dbus_target(None, None),
+            DbusTarget {
+                service_name: DBUS_SERVICE.to_string(),
+                use_session: false,
+            }
+        );
+
+        // Blank/whitespace service env is trimmed/ignored
+        assert_eq!(
+            resolve_dbus_target(Some("   "), None),
+            DbusTarget {
+                service_name: DBUS_SERVICE.to_string(),
+                use_session: false,
+            }
+        );
+
+        // Custom service defaults to session bus when UCCD_DBUS_SESSION is unset
+        assert_eq!(
+            resolve_dbus_target(Some("  org.test.uccd  "), None),
+            DbusTarget {
+                service_name: "org.test.uccd".to_string(),
+                use_session: true,
+            }
+        );
+
+        // Explicit UCCD_DBUS_SESSION=0 overrides custom_service.is_some()
+        assert_eq!(
+            resolve_dbus_target(Some("org.test.uccd"), Some("0")),
+            DbusTarget {
+                service_name: "org.test.uccd".to_string(),
+                use_session: false,
+            }
+        );
+        assert_eq!(
+            resolve_dbus_target(Some("org.test.uccd"), Some("false")),
+            DbusTarget {
+                service_name: "org.test.uccd".to_string(),
+                use_session: false,
+            }
+        );
+
+        // Explicit UCCD_DBUS_SESSION=1 forces session bus with default service
+        assert_eq!(
+            resolve_dbus_target(None, Some("yes")),
+            DbusTarget {
+                service_name: DBUS_SERVICE.to_string(),
+                use_session: true,
+            }
+        );
+
+        // Unrecognized UCCD_DBUS_SESSION does not accidentally enable session bus
+        assert_eq!(
+            resolve_dbus_target(None, Some("")),
+            DbusTarget {
+                service_name: DBUS_SERVICE.to_string(),
+                use_session: false,
+            }
+        );
+    }
+
+    #[test]
+    fn test_daemon_connect_error_is_dynamic() {
+        let sys_err = daemon_connect_error("com.uniwill.uccd", false);
+        assert!(sys_err.contains("com.uniwill.uccd on system bus"));
+        assert!(sys_err.contains("systemctl status uccd"));
+
+        let sess_err = daemon_connect_error("org.example.custom", true);
+        assert!(sess_err.contains("org.example.custom on session bus"));
+        assert!(!sess_err.contains("com.uniwill.uccd"));
+        assert!(!sess_err.contains("system bus"));
+    }
+
+    #[test]
+    fn test_access_denied_vs_transport_error_classification() {
+        let dummy_msg = zbus::Message::method_call("/com/uniwill/uccd", "GetDeviceName")
+            .unwrap()
+            .build(&())
+            .unwrap();
+
+        let denied = zbus::Error::MethodError(
+            OwnedErrorName::try_from("org.freedesktop.DBus.Error.AccessDenied").unwrap(),
+            Some("Polkit denied action com.uniwill.uccd.read".to_string()),
+            dummy_msg.clone(),
+        );
+        assert!(is_access_denied(&denied));
+        assert!(!is_transport_error(&denied));
+
+        let (conn_code, conn_msg) = classify_connect_error(&denied, "com.uniwill.uccd", false);
+        assert_eq!(conn_code, 1);
+        assert!(conn_msg.contains("Permission denied"));
+        assert!(conn_msg.contains("Polkit"));
+
+        let (rpc_code, rpc_msg) = classify_rpc_error(&denied, "Could not retrieve CPU status");
+        assert_eq!(rpc_code, 1);
+        assert!(rpc_msg.contains("Permission denied"));
+
+        let transport = zbus::Error::MethodError(
+            OwnedErrorName::try_from("org.freedesktop.DBus.Error.ServiceUnknown").unwrap(),
+            Some("The name com.uniwill.uccd was not provided".to_string()),
+            dummy_msg,
+        );
+        assert!(!is_access_denied(&transport));
+        assert!(is_transport_error(&transport));
+
+        let (t_conn_code, t_conn_msg) = classify_connect_error(&transport, "org.test.uccd", true);
+        assert_eq!(t_conn_code, 2);
+        assert!(t_conn_msg.contains("org.test.uccd on session bus"));
+
+        let (t_rpc_code, _) = classify_rpc_error(&transport, "Could not retrieve CPU status");
+        assert_eq!(t_rpc_code, 2);
+    }
+
+    #[test]
+    fn test_normalize_power_state_filters_empty() {
+        assert_eq!(normalize_power_state(String::new()), None);
+        assert_eq!(normalize_power_state("   ".to_string()), None);
+        assert_eq!(
+            normalize_power_state("power_ac".to_string()),
+            Some("power_ac".to_string())
+        );
+        assert_eq!(
+            normalize_power_state(" power_bat ".to_string()),
+            Some("power_bat".to_string())
+        );
+    }
 
     #[test]
     fn test_json_number_as_i32_parses_int_and_float() {

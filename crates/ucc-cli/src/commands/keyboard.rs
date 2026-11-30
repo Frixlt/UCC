@@ -2,7 +2,7 @@
 //! Keyboard command implementation.
 
 use crate::cli::KeyboardAction;
-use crate::client::{rpc_read_json, with_rpc_timeout, CliClient, LocalAssignments};
+use crate::client::{emit_rpc_error, rpc_read_json, CliClient, LocalAssignments};
 use crate::format::*;
 use crate::outln;
 use serde_json::{json, Value};
@@ -22,6 +22,43 @@ pub fn parse_clamped_keyboard_zones(cap_val: &Value) -> usize {
         usize::try_from(z.clamp(1, MAX_KEYBOARD_ZONES as u64)).unwrap_or(MAX_KEYBOARD_ZONES)
     } else {
         1
+    }
+}
+
+/// Parse `maxBrightness` from keyboard backlight capabilities JSON (defaults to `255` if absent).
+pub fn parse_keyboard_max_brightness(cap_val: &Value) -> i32 {
+    let Some(v) = cap_val.get("maxBrightness") else {
+        return 255;
+    };
+    if let Some(n) = v.as_i64() {
+        i32::try_from(n.clamp(0, 255)).unwrap_or(0)
+    } else if let Some(n) = v.as_u64() {
+        i32::try_from(n.min(255)).unwrap_or(255)
+    } else {
+        255
+    }
+}
+
+/// Resolve and validate the target brightness for `keyboard color` against `cap_val["maxBrightness"]`.
+///
+/// - Defaults `maxBrightness` to `255` when absent.
+/// - Rejects `maxBrightness == 0` as unsupported.
+/// - Rejects explicit brightness values `< 0` or `> max_brightness`.
+/// - Defaults omitted brightness to `128.min(max_brightness)`.
+pub fn resolve_keyboard_brightness(cap_val: &Value, requested: Option<i32>) -> Result<i32, String> {
+    let max_brightness = parse_keyboard_max_brightness(cap_val);
+    if max_brightness == 0 {
+        return Err(
+            "Keyboard backlight brightness is not supported on this hardware (maxBrightness is 0)"
+                .to_string(),
+        );
+    }
+    match requested {
+        Some(b) if b < 0 || b > max_brightness => Err(format!(
+            "Brightness {b} exceeds supported range (0..={max_brightness})"
+        )),
+        Some(b) => Ok(b),
+        None => Ok(128_i32.min(max_brightness)),
     }
 }
 
@@ -192,20 +229,21 @@ pub async fn run_keyboard(
             brightness,
         } => {
             client.ensure_writable(json_mode)?;
-            let info_raw =
-                with_rpc_timeout(client.proxy().get_keyboard_backlight_capabilities_json())
-                    .await
-                    .map_err(|err| {
-                        err_json(
-                            &format!("Could not retrieve keyboard backlight capabilities: {err}"),
-                            json_mode,
-                            1,
-                        )
-                    })?;
+            let info_raw = client
+                .read_rpc(client.proxy().get_keyboard_backlight_capabilities_json())
+                .await
+                .map_err(|err| {
+                    emit_rpc_error(
+                        &err,
+                        "Could not retrieve keyboard backlight capabilities",
+                        json_mode,
+                    )
+                })?;
             let cap_val =
                 parse_daemon_json_mode(&info_raw, "keyboard backlight capabilities", json_mode)?;
             let zones = parse_clamped_keyboard_zones(&cap_val);
-            let br = brightness.unwrap_or(128);
+            let br = resolve_keyboard_brightness(&cap_val, *brightness)
+                .map_err(|msg| err_json(&msg, json_mode, 1))?;
 
             let zone = json!({
                 "mode": 0,
@@ -235,14 +273,10 @@ pub async fn run_keyboard(
                         client.load_local_assignments().await
                     }
                 },
-                with_rpc_timeout(client.proxy().get_custom_keyboard_profiles_json()),
+                client.read_rpc(client.proxy().get_custom_keyboard_profiles_json()),
             );
             let raw = raw_res.map_err(|err| {
-                err_json(
-                    &format!("Could not retrieve keyboard profiles: {err}"),
-                    json_mode,
-                    1,
-                )
+                emit_rpc_error(&err, "Could not retrieve keyboard profiles", json_mode)
             })?;
             let val = parse_daemon_json_mode(&raw, "keyboard profiles", json_mode)?;
 
@@ -270,14 +304,11 @@ pub async fn run_keyboard(
         }
         KeyboardAction::Activate { id } => {
             client.ensure_writable(json_mode)?;
-            let raw = with_rpc_timeout(client.proxy().get_custom_keyboard_profiles_json())
+            let raw = client
+                .read_rpc(client.proxy().get_custom_keyboard_profiles_json())
                 .await
                 .map_err(|err| {
-                    err_json(
-                        &format!("Could not retrieve keyboard profiles: {err}"),
-                        json_mode,
-                        1,
-                    )
+                    emit_rpc_error(&err, "Could not retrieve keyboard profiles", json_mode)
                 })?;
             let val = parse_daemon_json_mode(&raw, "keyboard profiles", json_mode)?;
             if let Some(arr) = val.as_array() {
@@ -301,5 +332,36 @@ pub async fn run_keyboard(
             }
             Err(err_json("Keyboard profile not found", json_mode, 1))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_and_resolve_keyboard_max_brightness() {
+        // Absent maxBrightness defaults to 255
+        assert_eq!(parse_keyboard_max_brightness(&json!({})), 255);
+        assert_eq!(resolve_keyboard_brightness(&json!({}), None), Ok(128));
+        assert_eq!(resolve_keyboard_brightness(&json!({}), Some(255)), Ok(255));
+
+        // maxBrightness == 0 (or negative) is rejected as unsupported
+        assert!(resolve_keyboard_brightness(&json!({"maxBrightness": 0}), None).is_err());
+        assert!(resolve_keyboard_brightness(&json!({"maxBrightness": 0}), Some(0)).is_err());
+        assert!(resolve_keyboard_brightness(&json!({"maxBrightness": -1}), None).is_err());
+
+        // Hardware with maxBrightness < 128 clamps omitted brightness to maxBrightness
+        let cap_100 = json!({"maxBrightness": 100});
+        assert_eq!(resolve_keyboard_brightness(&cap_100, None), Ok(100));
+        assert_eq!(resolve_keyboard_brightness(&cap_100, Some(100)), Ok(100));
+        assert_eq!(resolve_keyboard_brightness(&cap_100, Some(0)), Ok(0));
+        assert!(resolve_keyboard_brightness(&cap_100, Some(101)).is_err());
+        assert!(resolve_keyboard_brightness(&cap_100, Some(-1)).is_err());
+
+        // Hardware with maxBrightness == 50
+        let cap_50 = json!({"maxBrightness": 50});
+        assert_eq!(resolve_keyboard_brightness(&cap_50, None), Ok(50));
+        assert!(resolve_keyboard_brightness(&cap_50, Some(51)).is_err());
     }
 }

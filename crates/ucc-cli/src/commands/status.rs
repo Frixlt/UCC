@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Status command implementation.
 
-use crate::client::CliClient;
+use crate::client::{
+    emit_rpc_error, pick_primary_rpc_error, ChargingMetrics, CliClient, IGpuMetrics,
+    WaterCoolerMetrics,
+};
 use crate::format::*;
 use crate::outln;
 use serde_json::{Map, Value};
@@ -12,31 +15,109 @@ fn insert_opt<T: Into<Value>>(map: &mut Map<String, Value>, key: &str, val: Opti
     }
 }
 
+fn emit_status_empty_error(rpc_errs: &[zbus::Error], json_mode: bool) -> i32 {
+    let err_refs: Vec<&zbus::Error> = rpc_errs.iter().collect();
+    if let Some(primary) = pick_primary_rpc_error(&err_refs) {
+        emit_rpc_error(
+            primary,
+            "Could not retrieve system status from uccd",
+            json_mode,
+        )
+    } else {
+        err_json("Could not retrieve system status from uccd", json_mode, 1)
+    }
+}
+
 pub async fn run_status(client: &CliClient, json_mode: bool) -> Result<(), i32> {
-    let (sys_info, power_state, active_profile, power_policy, cpu, gpu, igpu, hw, wc, ch) = tokio::join!(
+    let (
+        sys_info_res,
+        power_state_res,
+        active_profile_res,
+        power_policy_res,
+        (cpu, cpu_errs),
+        (gpu, gpu_errs),
+        igpu_res,
+        (hw, hw_errs),
+        wc_res,
+        ch_res,
+    ) = tokio::join!(
         async {
             if json_mode {
-                None
+                Ok(None)
             } else {
-                client.get_system_info_json().await
+                client.try_get_system_info_json().await
             }
         },
-        client.get_power_state(),
-        client.get_active_profile_json(),
+        client.try_get_power_state(),
+        client.try_get_active_profile_json(),
         async {
             if json_mode {
-                client.get_power_policy_json().await
+                client.try_get_power_policy_json().await
             } else {
-                None
+                Ok(None)
             }
         },
-        client.get_cpu_metrics(),
-        client.get_gpu_metrics(),
-        client.get_igpu_metrics(),
-        client.get_hardware_metrics(),
-        client.get_water_cooler_metrics(),
-        client.get_charging_metrics(),
+        client.try_get_cpu_metrics(),
+        client.try_get_gpu_metrics(),
+        client.try_get_igpu_metrics(),
+        client.try_get_hardware_metrics(),
+        client.try_get_water_cooler_metrics(),
+        client.try_get_charging_metrics(),
     );
+
+    let mut rpc_errs: Vec<zbus::Error> = Vec::new();
+    let sys_info = match sys_info_res {
+        Ok(v) => v,
+        Err(e) => {
+            rpc_errs.push(e);
+            None
+        }
+    };
+    let power_state = match power_state_res {
+        Ok(v) => v,
+        Err(e) => {
+            rpc_errs.push(e);
+            None
+        }
+    };
+    let active_profile = match active_profile_res {
+        Ok(v) => v,
+        Err(e) => {
+            rpc_errs.push(e);
+            None
+        }
+    };
+    let power_policy = match power_policy_res {
+        Ok(v) => v,
+        Err(e) => {
+            rpc_errs.push(e);
+            None
+        }
+    };
+    rpc_errs.extend(cpu_errs);
+    rpc_errs.extend(gpu_errs);
+    let igpu = match igpu_res {
+        Ok(v) => v,
+        Err(e) => {
+            rpc_errs.push(e);
+            IGpuMetrics::default()
+        }
+    };
+    rpc_errs.extend(hw_errs);
+    let wc = match wc_res {
+        Ok(w) => w,
+        Err(e) => {
+            rpc_errs.push(e);
+            WaterCoolerMetrics::default()
+        }
+    };
+    let ch = match ch_res {
+        Ok(c) => c,
+        Err(e) => {
+            rpc_errs.push(e);
+            ChargingMetrics::default()
+        }
+    };
 
     if sys_info.is_none()
         && power_state.is_none()
@@ -61,11 +142,7 @@ pub async fn run_status(client: &CliClient, json_mode: bool) -> Result<(), i32> 
         && !wc.supported
         && !ch.available
     {
-        return Err(err_json(
-            "Could not retrieve system status from uccd",
-            json_mode,
-            1,
-        ));
+        return Err(emit_status_empty_error(&rpc_errs, json_mode));
     }
 
     if json_mode {
@@ -227,4 +304,50 @@ pub async fn run_status(client: &CliClient, json_mode: bool) -> Result<(), i32> 
 
     outln!()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zbus::names::OwnedErrorName;
+
+    fn make_method_error(name: &str, detail: &str) -> zbus::Error {
+        let msg = zbus::Message::method_call("/com/uniwill/uccd", "GetPowerState")
+            .unwrap()
+            .build(&())
+            .unwrap();
+        zbus::Error::MethodError(
+            OwnedErrorName::try_from(name).unwrap(),
+            Some(detail.to_string()),
+            msg,
+        )
+    }
+
+    #[test]
+    fn test_emit_status_empty_error_prefers_access_denied_then_transport() {
+        let generic = zbus::Error::Failure("timeout".to_string());
+        let transport =
+            make_method_error("org.freedesktop.DBus.Error.ServiceUnknown", "daemon exited");
+        let denied = make_method_error(
+            "org.freedesktop.DBus.Error.AccessDenied",
+            "Polkit denied action com.uniwill.uccd.read",
+        );
+
+        assert_eq!(emit_status_empty_error(&[], false), 1);
+        assert_eq!(emit_status_empty_error(&[generic], false), 1);
+        assert_eq!(
+            emit_status_empty_error(&[zbus::Error::Failure("timeout".into()), transport], false),
+            2
+        );
+        assert_eq!(
+            emit_status_empty_error(
+                &[
+                    make_method_error("org.freedesktop.DBus.Error.ServiceUnknown", "gone"),
+                    denied,
+                ],
+                false,
+            ),
+            1
+        );
+    }
 }

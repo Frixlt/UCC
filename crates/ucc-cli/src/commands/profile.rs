@@ -2,7 +2,9 @@
 //! Profile command implementation.
 
 use crate::cli::ProfileAction;
-use crate::client::{rpc_read_json, with_rpc_timeout, CliClient, LocalAssignments};
+use crate::client::{
+    emit_rpc_error, pick_primary_rpc_error, rpc_read_json, CliClient, LocalAssignments,
+};
 use crate::format::*;
 use crate::outln;
 use serde_json::Value;
@@ -22,6 +24,58 @@ fn profile_dedup_key(p: &Value) -> &str {
         profile_name(p)
     } else {
         id
+    }
+}
+
+fn resolve_profile_lookup(
+    prof_id: &str,
+    sources: [(&str, zbus::Result<String>); 3],
+    json_mode: bool,
+) -> Result<Value, i32> {
+    let mut rpc_errs: Vec<zbus::Error> = Vec::new();
+    let mut parse_err: Option<String> = None;
+
+    for (label, raw) in sources {
+        match raw {
+            Ok(s) => match serde_json::from_str::<Value>(&s) {
+                Ok(Value::Array(arr)) => {
+                    if let Some(item) = arr
+                        .into_iter()
+                        .find(|item| item.get("id").and_then(Value::as_str) == Some(prof_id))
+                    {
+                        return Ok(item);
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    parse_err = Some(format!("Invalid {label} JSON from daemon: {err}"));
+                }
+            },
+            Err(err) => {
+                rpc_errs.push(err);
+            }
+        }
+    }
+
+    let err_refs: Vec<&zbus::Error> = rpc_errs.iter().collect();
+    if let Some(primary) = pick_primary_rpc_error(&err_refs) {
+        Err(emit_rpc_error(
+            primary,
+            &format!("Could not retrieve profile '{prof_id}'"),
+            json_mode,
+        ))
+    } else if let Some(err) = parse_err {
+        Err(err_json(
+            &format!("Could not retrieve profile '{prof_id}': {err}"),
+            json_mode,
+            1,
+        ))
+    } else {
+        Err(err_json(
+            &format!("Profile '{prof_id}' not found"),
+            json_mode,
+            1,
+        ))
     }
 }
 
@@ -86,19 +140,18 @@ pub async fn run_profile(
                         client.load_local_assignments().await
                     }
                 },
-                with_rpc_timeout(client.proxy().get_default_profiles_json()),
-                with_rpc_timeout(client.proxy().get_custom_profiles_json()),
-                with_rpc_timeout(client.proxy().get_profiles_json()),
+                client.read_rpc(client.proxy().get_default_profiles_json()),
+                client.read_rpc(client.proxy().get_custom_profiles_json()),
+                client.read_rpc(client.proxy().get_profiles_json()),
                 client.get_active_profile_json(),
             );
 
             if let (Err(e_def), Err(e_cust), Err(e_all)) = (&defaults_res, &customs_res, &all_res) {
-                return Err(err_json(
-                    &format!(
-                        "Could not retrieve profiles (defaults: {e_def}; custom: {e_cust}; all: {e_all})"
-                    ),
+                let primary = pick_primary_rpc_error(&[e_def, e_cust, e_all]).unwrap_or(e_def);
+                return Err(emit_rpc_error(
+                    primary,
+                    "Could not retrieve profiles",
                     json_mode,
-                    1,
                 ));
             }
 
@@ -157,46 +210,20 @@ pub async fn run_profile(
         }
         ProfileAction::Get { id } => {
             let prof = if let Some(ref prof_id) = id {
-                let mut last_err: Option<String> = None;
-                let mut find_in = |raw: Result<String, zbus::Error>,
-                                   label: &str|
-                 -> Option<Value> {
-                    match raw {
-                        Ok(s) => match serde_json::from_str::<Value>(&s) {
-                            Ok(Value::Array(arr)) => arr.into_iter().find(|item| {
-                                item.get("id").and_then(Value::as_str) == Some(prof_id.as_str())
-                            }),
-                            Ok(_) => None,
-                            Err(err) => {
-                                last_err = Some(format!("Invalid {label} JSON from daemon: {err}"));
-                                None
-                            }
-                        },
-                        Err(err) => {
-                            last_err = Some(err.to_string());
-                            None
-                        }
-                    }
-                };
                 let (def_res, cust_res, all_res) = tokio::join!(
-                    with_rpc_timeout(client.proxy().get_default_profiles_json()),
-                    with_rpc_timeout(client.proxy().get_custom_profiles_json()),
-                    with_rpc_timeout(client.proxy().get_profiles_json()),
+                    client.read_rpc(client.proxy().get_default_profiles_json()),
+                    client.read_rpc(client.proxy().get_custom_profiles_json()),
+                    client.read_rpc(client.proxy().get_profiles_json()),
                 );
-                let found = find_in(def_res, "default profiles")
-                    .or_else(|| find_in(cust_res, "custom profiles"))
-                    .or_else(|| find_in(all_res, "profiles"));
-                match found {
-                    Some(p) => p,
-                    None => {
-                        let msg = if let Some(err) = last_err {
-                            format!("Could not retrieve profile '{prof_id}': {err}")
-                        } else {
-                            format!("Profile '{prof_id}' not found")
-                        };
-                        return Err(err_json(&msg, json_mode, 1));
-                    }
-                }
+                resolve_profile_lookup(
+                    prof_id,
+                    [
+                        ("default profiles", def_res),
+                        ("custom profiles", cust_res),
+                        ("profiles", all_res),
+                    ],
+                    json_mode,
+                )?
             } else {
                 let (_, val) = rpc_read_json(
                     client.proxy().get_active_profile_json(),
@@ -337,4 +364,98 @@ pub fn print_profile_summary(obj: &Value, show_header: bool) -> Result<(), i32> 
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zbus::names::OwnedErrorName;
+
+    fn make_method_error(name: &str, detail: &str) -> zbus::Error {
+        let msg = zbus::Message::method_call("/com/uniwill/uccd", "GetProfilesJSON")
+            .unwrap()
+            .build(&())
+            .unwrap();
+        zbus::Error::MethodError(
+            OwnedErrorName::try_from(name).unwrap(),
+            Some(detail.to_string()),
+            msg,
+        )
+    }
+
+    #[test]
+    fn test_resolve_profile_lookup_errors_and_parse_fallback() {
+        let denied = make_method_error(
+            "org.freedesktop.DBus.Error.AccessDenied",
+            "Polkit denied action com.uniwill.uccd.read",
+        );
+        let transport = make_method_error(
+            "org.freedesktop.DBus.Error.ServiceUnknown",
+            "service vanished",
+        );
+
+        // Transport error -> exit code 2
+        assert_eq!(
+            resolve_profile_lookup(
+                "missing",
+                [
+                    ("default profiles", Ok("[]".to_string())),
+                    ("custom profiles", Err(transport)),
+                    ("profiles", Ok("[]".to_string())),
+                ],
+                false,
+            ),
+            Err(2)
+        );
+
+        // AccessDenied wins over transport -> exit code 1
+        assert_eq!(
+            resolve_profile_lookup(
+                "missing",
+                [
+                    (
+                        "default profiles",
+                        Err(make_method_error(
+                            "org.freedesktop.DBus.Error.ServiceUnknown",
+                            "gone"
+                        ))
+                    ),
+                    ("custom profiles", Err(denied)),
+                    ("profiles", Ok("[]".to_string())),
+                ],
+                false,
+            ),
+            Err(1)
+        );
+
+        // RPCs succeeded, invalid JSON -> exit code 1
+        assert_eq!(
+            resolve_profile_lookup(
+                "missing",
+                [
+                    ("default profiles", Ok("not-json".to_string())),
+                    ("custom profiles", Ok("[]".to_string())),
+                    ("profiles", Ok("[]".to_string())),
+                ],
+                false,
+            ),
+            Err(1)
+        );
+
+        // Matching profile returned even when another source fails
+        let found = resolve_profile_lookup(
+            "balanced",
+            [
+                ("default profiles", Err(zbus::Error::Failure("err".into()))),
+                (
+                    "custom profiles",
+                    Ok(r#"[{"id":"balanced","name":"Balanced"}]"#.to_string()),
+                ),
+                ("profiles", Ok("[]".to_string())),
+            ],
+            false,
+        );
+        assert!(found.is_ok());
+        assert_eq!(found.unwrap()["name"], "Balanced");
+    }
 }

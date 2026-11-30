@@ -232,7 +232,7 @@ async fn full_27_06_refresh_advisor_and_lid_dpms_dispatch() {
     let read_log = || std::fs::read_to_string(&cmd_log).unwrap_or_default();
     assert!(
         poll_until(Duration::from_secs(4), || {
-            read_log().contains("keyword monitor eDP-1,2560x1600@60,auto,auto")
+            read_log().contains("keyword monitor eDP-1,2560x1600@60.00,auto,auto")
         })
         .await,
         "expected ActionInvoked('apply') to invoke hyprctl keyword monitor, log={}",
@@ -400,7 +400,7 @@ async fn recheck_04_stale_refresh_offer_invalidated_after_profile_power_sleep_an
     );
     tokio::time::sleep(Duration::from_millis(250)).await;
     assert!(
-        !read_log().contains("keyword monitor eDP-1,2560x1600@60,auto,auto"),
+        !read_log().contains("keyword monitor eDP-1,2560x1600@60.00,auto,auto"),
         "raced 60Hz notification applied against live 240Hz profile: {}",
         read_log()
     );
@@ -464,7 +464,7 @@ async fn recheck_04_stale_refresh_offer_invalidated_after_profile_power_sleep_an
         .unwrap();
     tokio::time::sleep(Duration::from_millis(250)).await;
     assert!(
-        !read_log().contains("keyword monitor eDP-1,2560x1600@60,auto,auto"),
+        !read_log().contains("keyword monitor eDP-1,2560x1600@60.00,auto,auto"),
         "stale 60Hz notification applied after ProfileChanged to 240Hz: {}",
         read_log()
     );
@@ -521,7 +521,7 @@ async fn recheck_04_stale_refresh_offer_invalidated_after_profile_power_sleep_an
         .unwrap();
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert!(
-        !read_log().contains("keyword monitor eDP-1,2560x1600@60,auto,auto"),
+        !read_log().contains("keyword monitor eDP-1,2560x1600@60.00,auto,auto"),
         "invalidated offer after PrepareForSleep(true) must not apply: {}",
         read_log()
     );

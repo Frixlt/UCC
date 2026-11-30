@@ -367,11 +367,11 @@ async fn t_cli_07_rpc_deadline_applies_to_non_status_subcommands() {
         .await
         .unwrap();
 
-    let out = run_cli(&daemon, &bus_name, &["profile", "list"]);
+    let out = run_cli_on_bus_timeout(&daemon.address, &bus_name, "20s", &["profile", "list"]);
     assert_ne!(
         out.status.code(),
         Some(124),
-        "non-status RPC hung past 5s without CLI timeout deadline"
+        "non-status RPC hung past 20s without CLI timeout deadline"
     );
 }
 

@@ -56,12 +56,14 @@ pub struct UccTray {
     water_cooler_enabled: Arc<AtomicBool>,
     water_cooler_connected: Arc<AtomicBool>,
     daemon_connected: Arc<AtomicBool>,
+    preview: bool,
     action_tx: ActionSender,
     quit_tx: Option<watch::Sender<bool>>,
 }
 
 impl UccTray {
     pub const TRAY_ID: &'static str = "ucc-rusted";
+    pub const TRAY_PREVIEW_ID: &'static str = "ucc-rusted-preview";
 
     pub fn new(
         profiles: Vec<String>,
@@ -127,9 +129,19 @@ impl UccTray {
             water_cooler_enabled: Arc::new(AtomicBool::new(false)),
             water_cooler_connected: Arc::new(AtomicBool::new(false)),
             daemon_connected: Arc::new(AtomicBool::new(daemon_connected)),
+            preview: false,
             action_tx,
             quit_tx,
         }
+    }
+
+    pub fn with_preview(mut self, preview: bool) -> Self {
+        self.preview = preview;
+        self
+    }
+
+    pub fn is_preview(&self) -> bool {
+        self.preview
     }
 
     pub fn with_water_cooler_supported(self, supported: bool) -> Self {
@@ -198,7 +210,11 @@ impl UccTray {
 
 impl Tray for UccTray {
     fn id(&self) -> String {
-        Self::TRAY_ID.to_string()
+        if self.preview {
+            Self::TRAY_PREVIEW_ID.to_string()
+        } else {
+            Self::TRAY_ID.to_string()
+        }
     }
 
     fn title(&self) -> String {
@@ -267,6 +283,7 @@ impl Tray for UccTray {
         };
         let fan_auto = self.fan_auto.load(Ordering::SeqCst);
         let daemon_connected = self.daemon_connected.load(Ordering::SeqCst);
+        let controls_enabled = daemon_connected && !self.preview;
         let profile_options = if self.profiles.is_empty() {
             vec![RadioItem {
                 label: "Default".to_string(),
@@ -278,7 +295,7 @@ impl Tray for UccTray {
                 .iter()
                 .map(|name| RadioItem {
                     label: name.clone(),
-                    enabled: daemon_connected,
+                    enabled: controls_enabled,
                     ..Default::default()
                 })
                 .collect()
@@ -303,7 +320,10 @@ impl Tray for UccTray {
             MenuItem::RadioGroup(RadioGroup {
                 selected: current_profile,
                 select: Box::new(|this: &mut Self, idx: usize| {
-                    if this.daemon_connected.load(Ordering::SeqCst) && idx < this.profiles.len() {
+                    if !this.preview
+                        && this.daemon_connected.load(Ordering::SeqCst)
+                        && idx < this.profiles.len()
+                    {
                         this.action_tx.send_action(TrayAction::SelectProfile(idx));
                     }
                 }),
@@ -316,9 +336,9 @@ impl Tray for UccTray {
                 } else {
                     "Fan: Max".into()
                 },
-                enabled: daemon_connected,
+                enabled: controls_enabled,
                 activate: Box::new(|this: &mut Self| {
-                    if this.daemon_connected.load(Ordering::SeqCst) {
+                    if !this.preview && this.daemon_connected.load(Ordering::SeqCst) {
                         this.action_tx.send_action(TrayAction::ToggleFanAuto);
                     }
                 }),
@@ -326,10 +346,11 @@ impl Tray for UccTray {
             }),
             MenuItem::Standard(StandardItem {
                 label: wc_label.into(),
-                enabled: daemon_connected && wc_supported,
+                enabled: controls_enabled && wc_supported,
                 visible: wc_supported,
                 activate: Box::new(|this: &mut Self| {
-                    if this.daemon_connected.load(Ordering::SeqCst)
+                    if !this.preview
+                        && this.daemon_connected.load(Ordering::SeqCst)
                         && this.water_cooler_supported.load(Ordering::SeqCst)
                     {
                         this.action_tx.send_action(TrayAction::ToggleWaterCooler);
@@ -373,6 +394,7 @@ pub async fn spawn_tray_bounded_with_quit(
     wc_supported: bool,
     wc_enabled: bool,
     wc_connected: bool,
+    preview: bool,
     action_tx: mpsc::Sender<TrayAction>,
     quit_tx: watch::Sender<bool>,
 ) -> Result<ksni::Handle<UccTray>, ksni::Error> {
@@ -383,6 +405,7 @@ pub async fn spawn_tray_bounded_with_quit(
         action_tx,
         quit_tx,
     )
+    .with_preview(preview)
     .with_water_cooler_supported(wc_supported)
     .with_water_cooler_state(wc_enabled, wc_connected);
     tray.assume_sni_available(true).spawn().await

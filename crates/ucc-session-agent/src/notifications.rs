@@ -14,7 +14,9 @@ use std::time::Duration;
 use tokio::process::Command;
 use tokio::sync::watch;
 use tracing::warn;
-use ucc_session_agent::refresh_advisor::{hyprland_configuration, is_internal_panel};
+use ucc_session_agent::refresh_advisor::{
+    hyprland_configuration, is_internal_panel, valid_output_name,
+};
 use ucc_session_agent::{RefreshBackend, RefreshPlan};
 use zbus::export::futures_core::Stream;
 use zbus::zvariant::Value as ZValue;
@@ -70,18 +72,6 @@ pub trait UPower {
     fn lid_is_closed(&self) -> zbus::Result<bool>;
 }
 
-pub async fn next_optional<S: Stream + Unpin>(stream: &mut Option<S>) -> S::Item {
-    loop {
-        if let Some(ref mut inner) = stream {
-            if let Some(item) = poll_fn(|cx| Pin::new(&mut *inner).poll_next(cx)).await {
-                return item;
-            }
-            *stream = None;
-        }
-        std::future::pending::<()>().await;
-    }
-}
-
 /// Polls an optional stream and surfaces `None` once when an active stream terminates
 /// (instead of silently parking forever on `pending()`), allowing callers to reconnect
 /// and resubscribe.
@@ -100,18 +90,24 @@ pub async fn next_optional_status<S: Stream + Unpin>(stream: &mut Option<S>) -> 
 }
 
 pub fn escape_pango_markup(input: &str) -> Cow<'_, str> {
-    if !input.bytes().any(|b| matches!(b, b'&' | b'<' | b'>')) {
+    let Some(first) = input.bytes().position(|b| matches!(b, b'&' | b'<' | b'>')) else {
         return Cow::Borrowed(input);
+    };
+    let mut out = String::with_capacity(input.len().saturating_add(16));
+    out.push_str(&input[..first]);
+    let mut last = first;
+    for (idx, &b) in input.as_bytes().iter().enumerate().skip(first) {
+        let escaped = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            _ => continue,
+        };
+        out.push_str(&input[last..idx]);
+        out.push_str(escaped);
+        last = idx + 1;
     }
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            _ => out.push(ch),
-        }
-    }
+    out.push_str(&input[last..]);
     Cow::Owned(out)
 }
 
@@ -226,56 +222,57 @@ async fn run_compositor_command(
 
     const MAX_COMPOSITOR_STDOUT_BYTES: u64 = 1024 * 1024;
 
-    struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+    let mut child = cmd.spawn()?;
+    let stdout_pipe = child.stdout.take();
+    let has_stdout = stdout_pipe.is_some();
+    let timeout = compositor_cmd_timeout();
 
-    impl<T> Drop for AbortOnDrop<T> {
-        fn drop(&mut self) {
-            if let Some(handle) = self.0.take() {
-                handle.abort();
+    let wait_and_read = async {
+        let read_fut = async move {
+            let mut buf = Vec::with_capacity(8192);
+            if let Some(pipe) = stdout_pipe {
+                let _ = pipe
+                    .take(MAX_COMPOSITOR_STDOUT_BYTES)
+                    .read_to_end(&mut buf)
+                    .await;
+            }
+            buf
+        };
+        tokio::pin!(read_fut);
+
+        let mut stdout = Vec::new();
+        let mut read_done = !has_stdout;
+        let status = loop {
+            tokio::select! {
+                res = child.wait() => {
+                    break res?;
+                }
+                buf = &mut read_fut, if !read_done => {
+                    stdout = buf;
+                    read_done = true;
+                }
+            }
+        };
+
+        if !read_done {
+            if let Ok(buf) = tokio::time::timeout(Duration::from_millis(200), &mut read_fut).await {
+                stdout = buf;
             }
         }
-    }
 
-    let mut child = cmd.spawn()?;
-    let mut stdout_task = AbortOnDrop(child.stdout.take().map(|pipe| {
-        tokio::spawn(async move {
-            let mut buf = Vec::new();
-            let _ = pipe
-                .take(MAX_COMPOSITOR_STDOUT_BYTES)
-                .read_to_end(&mut buf)
-                .await;
-            buf
+        Ok::<std::process::Output, std::io::Error>(std::process::Output {
+            status,
+            stdout,
+            stderr: Vec::new(),
         })
-    }));
+    };
 
-    let timeout = compositor_cmd_timeout();
-    match tokio::time::timeout(timeout, child.wait()).await {
-        Ok(Ok(status)) => {
-            let stdout = if let Some(task) = stdout_task.0.as_mut() {
-                match tokio::time::timeout(std::time::Duration::from_millis(200), task).await {
-                    Ok(Ok(buf)) => {
-                        stdout_task.0 = None;
-                        buf
-                    }
-                    Ok(Err(_)) => {
-                        stdout_task.0 = None;
-                        Vec::new()
-                    }
-                    Err(_) => Vec::new(),
-                }
-            } else {
-                Vec::new()
-            };
-            Ok(std::process::Output {
-                status,
-                stdout,
-                stderr: Vec::new(),
-            })
-        }
-        Ok(Err(err)) => Err(err),
+    let result = tokio::time::timeout(timeout, wait_and_read).await;
+    match result {
+        Ok(res) => res,
         Err(_) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
             warn!(
                 "Compositor helper `{prog} {:?}` timed out after {:?} and was killed",
                 args, timeout
@@ -321,7 +318,7 @@ pub fn internal_monitors_from_config(cfg: Option<&Value>) -> Vec<String> {
                 continue;
             }
             if let Some(name) = out.get("name").and_then(|v| v.as_str()) {
-                if is_internal_panel(name) {
+                if is_internal_panel(name) && valid_output_name(name) {
                     monitors.push(name.to_string());
                 }
             }
@@ -332,9 +329,9 @@ pub fn internal_monitors_from_config(cfg: Option<&Value>) -> Vec<String> {
 
 pub fn parse_policy_source_value(val: &Value) -> &str {
     val.get("effective_source")
-        .or_else(|| val.get("real_power_source"))
-        .or_else(|| val.get("current_mode"))
-        .and_then(|v| v.as_str())
+        .and_then(Value::as_str)
+        .or_else(|| val.get("real_power_source").and_then(Value::as_str))
+        .or_else(|| val.get("current_mode").and_then(Value::as_str))
         .unwrap_or("ac")
 }
 
@@ -354,15 +351,26 @@ pub fn parse_requested_hz(profile_json: &str) -> i32 {
     };
     let use_ref = disp
         .get("useRefRate")
-        .or_else(|| disp.get("useRefreshRate"))
-        .and_then(|v| v.as_bool())
+        .and_then(Value::as_bool)
+        .or_else(|| disp.get("useRefreshRate").and_then(Value::as_bool))
         .unwrap_or(false);
     if !use_ref {
         return 0;
     }
-    disp.get("refreshRate")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(0) as i32
+    let Some(rate_val) = disp.get("refreshRate") else {
+        return 0;
+    };
+    let hz = if let Some(n) = rate_val.as_i64() {
+        i32::try_from(n).ok()
+    } else {
+        rate_val
+            .as_f64()
+            .filter(|f| f.is_finite())
+            .map(|f| f.round())
+            .filter(|&f| (1.0..=1000.0).contains(&f))
+            .map(|f| f as i32)
+    };
+    hz.filter(|&v| (1..=1000).contains(&v)).unwrap_or(0)
 }
 
 pub fn format_refresh_prompt(plan: &RefreshPlan) -> String {
@@ -390,5 +398,60 @@ pub async fn run_commands(cmds: Vec<(&'static str, Vec<String>)>) {
                 warn!("Failed to execute {prog} {:?}: {err}", args);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parse_policy_source_value_falls_back_past_json_null() {
+        let v = json!({
+            "effective_source": null,
+            "real_power_source": "bat",
+            "current_mode": "ac"
+        });
+        assert_eq!(parse_policy_source_value(&v), "bat");
+
+        let v2 = json!({
+            "effective_source": null,
+            "real_power_source": null,
+            "current_mode": "type_c"
+        });
+        assert_eq!(parse_policy_source_value(&v2), "type_c");
+    }
+
+    #[test]
+    fn parse_requested_hz_falls_back_past_null_and_bounds_values() {
+        let null_primary =
+            r#"{"display":{"useRefRate":null,"useRefreshRate":true,"refreshRate":144}}"#;
+        assert_eq!(parse_requested_hz(null_primary), 144);
+
+        let float_hz = r#"{"display":{"useRefRate":true,"refreshRate":143.98}}"#;
+        assert_eq!(parse_requested_hz(float_hz), 144);
+
+        let out_of_range_high = r#"{"display":{"useRefRate":true,"refreshRate":1001}}"#;
+        assert_eq!(parse_requested_hz(out_of_range_high), 0);
+
+        let out_of_range_huge = r#"{"display":{"useRefRate":true,"refreshRate":999999999999}}"#;
+        assert_eq!(parse_requested_hz(out_of_range_huge), 0);
+
+        let negative = r#"{"display":{"useRefRate":true,"refreshRate":-60}}"#;
+        assert_eq!(parse_requested_hz(negative), 0);
+    }
+
+    #[test]
+    fn internal_monitors_from_config_filters_invalid_names() {
+        let cfg = json!({
+            "outputs": [
+                { "name": "eDP-1.enable", "connected": true },
+                { "name": "-eDP-1", "connected": true },
+                { "name": "eDP-1", "connected": true },
+                { "name": "HDMI-A-1", "connected": true }
+            ]
+        });
+        assert_eq!(internal_monitors_from_config(Some(&cfg)), vec!["eDP-1"]);
     }
 }
