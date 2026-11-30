@@ -51,11 +51,16 @@ impl FanController {
         let mut fan_count = caps.device.number_of_fans;
 
         // Match C++ FanControlWorker fallback when fan count query yields 0 but fan 0 sensor responds.
+        let mut probed_valid = [false; 2];
         if fan_count == 0 && backend.is_available() {
             if let Ok(temp) = backend.read_fan_temp(0) {
                 if (0..=150).contains(&temp) {
+                    probed_valid[0] = true;
                     fan_count = match backend.read_fan_temp(1) {
-                        Ok(t1) if (0..=150).contains(&t1) => 2,
+                        Ok(t1) if (0..=150).contains(&t1) => {
+                            probed_valid[1] = true;
+                            2
+                        }
                         _ => 1,
                     };
                 }
@@ -75,9 +80,14 @@ impl FanController {
             fan_logics.push(logic);
         }
 
+        let mut seen_valid_sensor = vec![false; fan_logics.len()];
+        for (dst, &probed) in seen_valid_sensor.iter_mut().zip(probed_valid.iter()) {
+            *dst = probed;
+        }
+
         Self {
             base_profile: profile,
-            seen_valid_sensor: vec![false; fan_logics.len()],
+            seen_valid_sensor,
             fan_logics,
             same_speed,
             temporary_curves: None,
@@ -673,7 +683,8 @@ mod tests {
     use ucc_core::FanPoint;
 
     struct ScriptedFanBackend {
-        temps: [Option<i32>; 2],
+        number_of_fans: usize,
+        temps: Mutex<[Option<i32>; 2]>,
         fail_write_fan0: bool,
         writes: Mutex<Vec<(usize, u8)>>,
         auto_calls: AtomicUsize,
@@ -681,12 +692,25 @@ mod tests {
 
     impl ScriptedFanBackend {
         fn new(temps: [Option<i32>; 2], fail_write_fan0: bool) -> Self {
+            Self::with_fan_count(2, temps, fail_write_fan0)
+        }
+
+        fn with_fan_count(
+            number_of_fans: usize,
+            temps: [Option<i32>; 2],
+            fail_write_fan0: bool,
+        ) -> Self {
             Self {
-                temps,
+                number_of_fans,
+                temps: Mutex::new(temps),
                 fail_write_fan0,
                 writes: Mutex::new(Vec::new()),
                 auto_calls: AtomicUsize::new(0),
             }
+        }
+
+        fn set_temps(&self, temps: [Option<i32>; 2]) {
+            *self.temps.lock().unwrap() = temps;
         }
     }
 
@@ -703,7 +727,7 @@ mod tests {
             PlatformCapabilities {
                 backend: PlatformBackendKind::Uwcc,
                 device: DeviceCapabilities {
-                    number_of_fans: 2,
+                    number_of_fans: self.number_of_fans,
                     fans_min_speed: 20,
                     fans_off_available: true,
                     fan_control: true,
@@ -716,6 +740,8 @@ mod tests {
 
         fn read_fan_temp(&self, fan_idx: usize) -> Result<i32, PlatformError> {
             self.temps
+                .lock()
+                .unwrap()
                 .get(fan_idx)
                 .copied()
                 .flatten()
@@ -816,5 +842,27 @@ mod tests {
             "secondary fan 1 must not be written after primary CPU fan 0 write fails"
         );
         assert_eq!(writes[0].0, 0);
+    }
+
+    #[test]
+    fn probed_secondary_fan_loss_on_first_tick_triggers_failsafe_auto() {
+        let backend = ScriptedFanBackend::with_fan_count(0, [Some(55), Some(50)], false);
+        let mut controller = FanController::new(&backend, test_profile(), false);
+        assert_eq!(controller.fan_count(), 2);
+
+        backend.set_temps([Some(55), None]);
+        let snap = controller.tick(&backend, true, 1_000);
+
+        assert!(
+            snap.fallback_auto,
+            "probed secondary fan sensor failure on first tick must trigger fail-safe auto"
+        );
+        assert_eq!(snap.temps_c, vec![Some(55), None]);
+        assert_eq!(snap.speeds_percent, vec![None, None]);
+        assert_eq!(backend.auto_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            backend.writes.lock().unwrap().is_empty(),
+            "must not write manual PWM to fan 0 when probed fan 1 sensor fails on first tick"
+        );
     }
 }
