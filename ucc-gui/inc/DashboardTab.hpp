@@ -28,6 +28,8 @@
 #include <QComboBox>
 #include <QJsonObject>
 
+class TestV1GuiFeatures;
+
 namespace ucc
 {
   class SystemMonitor;
@@ -41,6 +43,7 @@ namespace ucc
   class DashboardTab : public QWidget
   {
     Q_OBJECT
+    friend class ::TestV1GuiFeatures;
 
   public:
     explicit DashboardTab( SystemMonitor *systemMonitor, ProfileManager *profileManager, bool waterCoolerSupported,
