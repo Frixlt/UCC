@@ -488,13 +488,17 @@ fn rpc_timeout_duration() -> Duration {
     Duration::from_secs(12)
 }
 
-fn write_rpc_timeout_duration() -> Duration {
-    if let Ok(raw) = std::env::var("UCC_DBUS_WRITE_TIMEOUT_MS") {
+fn parse_write_rpc_timeout_duration(raw: Option<&str>) -> Duration {
+    if let Some(raw) = raw {
         if let Ok(ms) = raw.trim().parse::<u64>() {
             return Duration::from_millis(ms.max(50));
         }
     }
-    Duration::from_secs(35)
+    Duration::from_secs(45)
+}
+
+fn write_rpc_timeout_duration() -> Duration {
+    parse_write_rpc_timeout_duration(std::env::var("UCC_DBUS_WRITE_TIMEOUT_MS").ok().as_deref())
 }
 
 fn install_shutdown_watch() -> (watch::Receiver<bool>, tokio::task::JoinHandle<()>) {
@@ -789,12 +793,14 @@ async fn main() {
                 match run_rpc_or_shutdown(&shutdown_rx, Connection::session()).await {
                     None => $on_shutdown,
                     Some(Ok(c)) => {
+                        parser.set_own_bus_name(c.unique_name().map(|n| n.as_str().to_string()));
                         session_conn = Some(c);
                     }
                     Some(Err(())) => {}
                 }
             }
             let mut connected = false;
+            let mut drop_conn = false;
             if let Some(ref sc) = session_conn {
                 match run_rpc_or_shutdown(
                     &shutdown_rx,
@@ -806,42 +812,36 @@ async fn main() {
                 {
                     None => $on_shutdown,
                     Some(Ok(np)) => {
-                        match resolve_bus_name_owner(
-                            sc,
-                            np.inner().destination().clone(),
-                            &shutdown_rx,
-                        )
-                        .await
-                        {
+                        let (action_res, closed_res, own_res) = tokio::join!(
+                            run_rpc_or_shutdown(&shutdown_rx, np.receive_action_invoked()),
+                            run_rpc_or_shutdown(&shutdown_rx, np.receive_notification_closed()),
+                            run_rpc_or_shutdown(&shutdown_rx, np.inner().receive_owner_changed()),
+                        );
+                        let a_stream = match action_res {
                             None => $on_shutdown,
-                            Some(Ok(owner_name)) => {
-                                let (action_res, closed_res, own_res) = tokio::join!(
-                                    run_rpc_or_shutdown(&shutdown_rx, np.receive_action_invoked()),
-                                    run_rpc_or_shutdown(
-                                        &shutdown_rx,
-                                        np.receive_notification_closed()
-                                    ),
-                                    run_rpc_or_shutdown(
-                                        &shutdown_rx,
-                                        np.inner().receive_owner_changed()
-                                    ),
-                                );
-                                let a_stream = match action_res {
-                                    None => $on_shutdown,
-                                    Some(Ok(s)) => Some(s),
-                                    Some(Err(())) => None,
-                                };
-                                let c_stream = match closed_res {
-                                    None => $on_shutdown,
-                                    Some(Ok(s)) => Some(s),
-                                    Some(Err(())) => None,
-                                };
-                                let o_stream = match own_res {
-                                    None => $on_shutdown,
-                                    Some(Ok(s)) => Some(s),
-                                    Some(Err(())) => None,
-                                };
-                                if a_stream.is_some() && c_stream.is_some() && o_stream.is_some() {
+                            Some(Ok(s)) => Some(s),
+                            Some(Err(())) => None,
+                        };
+                        let c_stream = match closed_res {
+                            None => $on_shutdown,
+                            Some(Ok(s)) => Some(s),
+                            Some(Err(())) => None,
+                        };
+                        let o_stream = match own_res {
+                            None => $on_shutdown,
+                            Some(Ok(s)) => Some(s),
+                            Some(Err(())) => None,
+                        };
+                        if a_stream.is_some() && c_stream.is_some() && o_stream.is_some() {
+                            match resolve_bus_name_owner(
+                                sc,
+                                np.inner().destination().clone(),
+                                &shutdown_rx,
+                            )
+                            .await
+                            {
+                                None => $on_shutdown,
+                                Some(Ok(owner_name)) => {
                                     notif_proxy = Some(np);
                                     action_stream = a_stream;
                                     closed_stream = c_stream;
@@ -850,14 +850,25 @@ async fn main() {
                                     notif_connected_at = Some(Instant::now());
                                     connected = true;
                                 }
+                                Some(Err(())) => {}
                             }
-                            Some(Err(())) => {}
+                        } else {
+                            drop_conn = true;
                         }
                     }
-                    Some(Err(())) => {}
+                    Some(Err(())) => {
+                        drop_conn = true;
+                    }
                 }
             }
             if !connected {
+                if drop_conn {
+                    session_conn = None;
+                    parser.set_own_bus_name(None);
+                    if use_lid_session {
+                        lid_conn = None;
+                    }
+                }
                 let delay = notif_backoff.next_delay();
                 notif_reconnect_at = Some(tokio::time::Instant::now() + delay);
             }
@@ -865,7 +876,7 @@ async fn main() {
     }
 
     macro_rules! disconnect_notifications {
-        ($reason:expr) => {{
+        ($reason:expr, $drop_conn:expr) => {{
             if notif_proxy.is_some() {
                 warn!("{}; scheduling notifications reconnect", $reason);
             }
@@ -880,6 +891,13 @@ async fn main() {
             closed_stream = None;
             notif_owner_stream = None;
             notif_owner = None;
+            if $drop_conn {
+                session_conn = None;
+                parser.set_own_bus_name(None);
+                if use_lid_session {
+                    lid_conn = None;
+                }
+            }
             driver_alert.reset_notifications();
             state.pending_refresh = None;
             state.last_notified_refresh = None;
@@ -917,6 +935,9 @@ async fn main() {
                         match run_rpc_or_shutdown(&shutdown_rx, Connection::session()).await {
                             None => $on_shutdown,
                             Some(Ok(c)) => {
+                                parser.set_own_bus_name(
+                                    c.unique_name().map(|n| n.as_str().to_string()),
+                                );
                                 session_conn = Some(c);
                             }
                             Some(Err(())) => {}
@@ -940,49 +961,41 @@ async fn main() {
         ($on_shutdown:expr) => {{
             ensure_lid_conn!($on_shutdown);
             let mut connected = false;
+            let mut drop_conn = false;
             if let Some(ref lc) = lid_conn {
                 match run_rpc_or_shutdown(&shutdown_rx, LoginManagerProxy::new(lc)).await {
                     None => $on_shutdown,
                     Some(Ok(lp)) => {
-                        match resolve_bus_name_owner(
-                            lc,
-                            lp.inner().destination().clone(),
-                            &shutdown_rx,
-                        )
-                        .await
-                        {
+                        let (lid_res, slp_res, own_res) = tokio::join!(
+                            run_future_or_shutdown(&shutdown_rx, lp.receive_lid_closed_changed()),
+                            run_rpc_or_shutdown(&shutdown_rx, lp.receive_prepare_for_sleep()),
+                            run_rpc_or_shutdown(&shutdown_rx, lp.inner().receive_owner_changed()),
+                        );
+                        let l_stream = match lid_res {
                             None => $on_shutdown,
-                            Some(Ok(owner_name)) => {
-                                let (lid_res, slp_res, own_res) = tokio::join!(
-                                    run_future_or_shutdown(
-                                        &shutdown_rx,
-                                        lp.receive_lid_closed_changed()
-                                    ),
-                                    run_rpc_or_shutdown(
-                                        &shutdown_rx,
-                                        lp.receive_prepare_for_sleep()
-                                    ),
-                                    run_rpc_or_shutdown(
-                                        &shutdown_rx,
-                                        lp.inner().receive_owner_changed()
-                                    ),
-                                );
-                                let l_stream = match lid_res {
-                                    None => $on_shutdown,
-                                    Some(Ok(s)) => Some(s),
-                                    Some(Err(())) => None,
-                                };
-                                let s_stream = match slp_res {
-                                    None => $on_shutdown,
-                                    Some(Ok(s)) => Some(s),
-                                    Some(Err(())) => None,
-                                };
-                                let o_stream = match own_res {
-                                    None => $on_shutdown,
-                                    Some(Ok(s)) => Some(s),
-                                    Some(Err(())) => None,
-                                };
-                                if l_stream.is_some() && s_stream.is_some() && o_stream.is_some() {
+                            Some(Ok(s)) => Some(s),
+                            Some(Err(())) => None,
+                        };
+                        let s_stream = match slp_res {
+                            None => $on_shutdown,
+                            Some(Ok(s)) => Some(s),
+                            Some(Err(())) => None,
+                        };
+                        let o_stream = match own_res {
+                            None => $on_shutdown,
+                            Some(Ok(s)) => Some(s),
+                            Some(Err(())) => None,
+                        };
+                        if l_stream.is_some() && s_stream.is_some() && o_stream.is_some() {
+                            match resolve_bus_name_owner(
+                                lc,
+                                lp.inner().destination().clone(),
+                                &shutdown_rx,
+                            )
+                            .await
+                            {
+                                None => $on_shutdown,
+                                Some(Ok(owner_name)) => {
                                     match run_rpc_or_shutdown(&shutdown_rx, lp.lid_closed()).await {
                                         None => $on_shutdown,
                                         Some(Ok(closed)) => {
@@ -1005,14 +1018,25 @@ async fn main() {
                                     login_connected_at = Some(Instant::now());
                                     connected = true;
                                 }
+                                Some(Err(())) => {}
                             }
-                            Some(Err(())) => {}
+                        } else {
+                            drop_conn = true;
                         }
                     }
-                    Some(Err(())) => {}
+                    Some(Err(())) => {
+                        drop_conn = true;
+                    }
                 }
             }
             if !connected {
+                if drop_conn {
+                    lid_conn = None;
+                    if use_lid_session {
+                        session_conn = None;
+                        parser.set_own_bus_name(None);
+                    }
+                }
                 login1_active = false;
                 let delay = login_backoff.next_delay();
                 login_reconnect_at = Some(tokio::time::Instant::now() + delay);
@@ -1021,7 +1045,7 @@ async fn main() {
     }
 
     macro_rules! disconnect_login1 {
-        ($reason:expr) => {{
+        ($reason:expr, $drop_conn:expr) => {{
             if login_proxy.is_some() {
                 warn!("{}; scheduling login1 reconnect", $reason);
             }
@@ -1037,6 +1061,13 @@ async fn main() {
             sleep_stream = None;
             login_owner_stream = None;
             login_owner = None;
+            if $drop_conn {
+                lid_conn = None;
+                if use_lid_session {
+                    session_conn = None;
+                    parser.set_own_bus_name(None);
+                }
+            }
             let delay = login_backoff.next_delay();
             login_reconnect_at = Some(tokio::time::Instant::now() + delay);
         }};
@@ -1046,40 +1077,38 @@ async fn main() {
         ($on_shutdown:expr) => {{
             ensure_lid_conn!($on_shutdown);
             let mut connected = false;
+            let mut drop_conn = false;
             if let Some(ref lc) = lid_conn {
                 match run_rpc_or_shutdown(&shutdown_rx, UPowerProxy::new(lc)).await {
                     None => $on_shutdown,
                     Some(Ok(up)) => {
-                        match resolve_bus_name_owner(
-                            lc,
-                            up.inner().destination().clone(),
-                            &shutdown_rx,
-                        )
-                        .await
-                        {
+                        let (lid_res, own_res) = tokio::join!(
+                            run_future_or_shutdown(
+                                &shutdown_rx,
+                                up.receive_lid_is_closed_changed()
+                            ),
+                            run_rpc_or_shutdown(&shutdown_rx, up.inner().receive_owner_changed()),
+                        );
+                        let l_stream = match lid_res {
                             None => $on_shutdown,
-                            Some(Ok(owner_name)) => {
-                                let (lid_res, own_res) = tokio::join!(
-                                    run_future_or_shutdown(
-                                        &shutdown_rx,
-                                        up.receive_lid_is_closed_changed()
-                                    ),
-                                    run_rpc_or_shutdown(
-                                        &shutdown_rx,
-                                        up.inner().receive_owner_changed()
-                                    ),
-                                );
-                                let l_stream = match lid_res {
-                                    None => $on_shutdown,
-                                    Some(Ok(s)) => Some(s),
-                                    Some(Err(())) => None,
-                                };
-                                let o_stream = match own_res {
-                                    None => $on_shutdown,
-                                    Some(Ok(s)) => Some(s),
-                                    Some(Err(())) => None,
-                                };
-                                if l_stream.is_some() && o_stream.is_some() {
+                            Some(Ok(s)) => Some(s),
+                            Some(Err(())) => None,
+                        };
+                        let o_stream = match own_res {
+                            None => $on_shutdown,
+                            Some(Ok(s)) => Some(s),
+                            Some(Err(())) => None,
+                        };
+                        if l_stream.is_some() && o_stream.is_some() {
+                            match resolve_bus_name_owner(
+                                lc,
+                                up.inner().destination().clone(),
+                                &shutdown_rx,
+                            )
+                            .await
+                            {
+                                None => $on_shutdown,
+                                Some(Ok(owner_name)) => {
                                     if !login1_active {
                                         match run_rpc_or_shutdown(&shutdown_rx, up.lid_is_closed())
                                             .await
@@ -1104,14 +1133,25 @@ async fn main() {
                                     upower_connected_at = Some(Instant::now());
                                     connected = true;
                                 }
+                                Some(Err(())) => {}
                             }
-                            Some(Err(())) => {}
+                        } else {
+                            drop_conn = true;
                         }
                     }
-                    Some(Err(())) => {}
+                    Some(Err(())) => {
+                        drop_conn = true;
+                    }
                 }
             }
             if !connected {
+                if drop_conn {
+                    lid_conn = None;
+                    if use_lid_session {
+                        session_conn = None;
+                        parser.set_own_bus_name(None);
+                    }
+                }
                 let delay = upower_backoff.next_delay();
                 upower_reconnect_at = Some(tokio::time::Instant::now() + delay);
             }
@@ -1119,7 +1159,7 @@ async fn main() {
     }
 
     macro_rules! disconnect_upower {
-        ($reason:expr) => {{
+        ($reason:expr, $drop_conn:expr) => {{
             if upower_proxy.is_some() {
                 warn!("{}; scheduling UPower reconnect", $reason);
             }
@@ -1133,6 +1173,13 @@ async fn main() {
             upower_lid_stream = None;
             upower_owner_stream = None;
             upower_owner = None;
+            if $drop_conn {
+                lid_conn = None;
+                if use_lid_session {
+                    session_conn = None;
+                    parser.set_own_bus_name(None);
+                }
+            }
             let delay = upower_backoff.next_delay();
             upower_reconnect_at = Some(tokio::time::Instant::now() + delay);
         }};
@@ -1524,10 +1571,16 @@ async fn main() {
             owner_evt = next_optional_status(&mut notif_owner_stream) => {
                 match owner_evt {
                     None => {
-                        disconnect_notifications!("notifications owner-change stream terminated");
+                        disconnect_notifications!(
+                            "notifications owner-change stream terminated",
+                            true
+                        );
                     }
                     Some(None) => {
-                        disconnect_notifications!("org.freedesktop.Notifications owner disappeared");
+                        disconnect_notifications!(
+                            "org.freedesktop.Notifications owner disappeared",
+                            false
+                        );
                     }
                     Some(Some(new_owner)) => {
                         let new_name = new_owner.as_str();
@@ -1535,7 +1588,10 @@ async fn main() {
                             notif_owner = Some(new_name.to_string());
                         } else if notif_owner.as_deref() != Some(new_name) {
                             info!("org.freedesktop.Notifications owner changed to {new_name}; reconnecting");
-                            disconnect_notifications!("org.freedesktop.Notifications owner changed");
+                            disconnect_notifications!(
+                                "org.freedesktop.Notifications owner changed",
+                                false
+                            );
                         }
                     }
                 }
@@ -1543,10 +1599,10 @@ async fn main() {
             owner_evt = next_optional_status(&mut login_owner_stream) => {
                 match owner_evt {
                     None => {
-                        disconnect_login1!("login1 owner-change stream terminated");
+                        disconnect_login1!("login1 owner-change stream terminated", true);
                     }
                     Some(None) => {
-                        disconnect_login1!("org.freedesktop.login1 owner disappeared");
+                        disconnect_login1!("org.freedesktop.login1 owner disappeared", false);
                     }
                     Some(Some(new_owner)) => {
                         let new_name = new_owner.as_str();
@@ -1554,7 +1610,7 @@ async fn main() {
                             login_owner = Some(new_name.to_string());
                         } else if login_owner.as_deref() != Some(new_name) {
                             info!("org.freedesktop.login1 owner changed to {new_name}; reconnecting");
-                            disconnect_login1!("org.freedesktop.login1 owner changed");
+                            disconnect_login1!("org.freedesktop.login1 owner changed", false);
                         }
                     }
                 }
@@ -1562,10 +1618,10 @@ async fn main() {
             owner_evt = next_optional_status(&mut upower_owner_stream) => {
                 match owner_evt {
                     None => {
-                        disconnect_upower!("UPower owner-change stream terminated");
+                        disconnect_upower!("UPower owner-change stream terminated", true);
                     }
                     Some(None) => {
-                        disconnect_upower!("org.freedesktop.UPower owner disappeared");
+                        disconnect_upower!("org.freedesktop.UPower owner disappeared", false);
                     }
                     Some(Some(new_owner)) => {
                         let new_name = new_owner.as_str();
@@ -1573,7 +1629,7 @@ async fn main() {
                             upower_owner = Some(new_name.to_string());
                         } else if upower_owner.as_deref() != Some(new_name) {
                             info!("org.freedesktop.UPower owner changed to {new_name}; reconnecting");
-                            disconnect_upower!("org.freedesktop.UPower owner changed");
+                            disconnect_upower!("org.freedesktop.UPower owner changed", false);
                         }
                     }
                 }
@@ -1612,10 +1668,14 @@ async fn main() {
                         let monitors = internal_monitors_from_config(cfg.as_ref());
                         let cmds = lid_handler.on_lid_state_changed(closed, &monitors);
                         if !cmds.is_empty() {
-                            if let Some(prev) = state.lid_cmd_task.take() {
-                                prev.abort();
-                            }
-                            state.lid_cmd_task = Some(tokio::spawn(run_commands(cmds)));
+                            let prev = state.lid_cmd_task.take();
+                            state.lid_cmd_task = Some(tokio::spawn(async move {
+                                if let Some(prev) = prev {
+                                    prev.abort();
+                                    let _ = prev.await;
+                                }
+                                run_commands(cmds).await;
+                            }));
                         }
                     }
                 }
@@ -1795,8 +1855,8 @@ async fn main() {
                                         true,
                                     )
                                     .await;
-                                state.schedule_refresh_check(&comp_tx);
                             }
+                            state.schedule_refresh_check(&comp_tx);
                         }
                         Some(Err(())) => {}
                     }
@@ -1877,7 +1937,7 @@ async fn main() {
             }
             sig_opt = next_optional_status(&mut action_stream) => {
                 let Some(sig) = sig_opt else {
-                    disconnect_notifications!("notifications ActionInvoked stream ended");
+                    disconnect_notifications!("notifications ActionInvoked stream ended", true);
                     continue;
                 };
                 if let Ok(args) = sig.args() {
@@ -1894,7 +1954,7 @@ async fn main() {
             }
             sig_opt = next_optional_status(&mut closed_stream) => {
                 let Some(sig) = sig_opt else {
-                    disconnect_notifications!("notifications NotificationClosed stream ended");
+                    disconnect_notifications!("notifications NotificationClosed stream ended", true);
                     continue;
                 };
                 if let Ok(args) = sig.args() {
@@ -1905,7 +1965,7 @@ async fn main() {
             }
             sig_opt = next_optional_status(&mut sleep_stream) => {
                 let Some(sig) = sig_opt else {
-                    disconnect_login1!("login1 PrepareForSleep stream ended");
+                    disconnect_login1!("login1 PrepareForSleep stream ended", true);
                     continue;
                 };
                 if let Ok(args) = sig.args() {
@@ -1923,7 +1983,7 @@ async fn main() {
             }
             prop_opt = next_optional_status(&mut lid_closed_stream) => {
                 let Some(prop) = prop_opt else {
-                    disconnect_login1!("login1 LidClosed stream ended");
+                    disconnect_login1!("login1 LidClosed stream ended", true);
                     continue;
                 };
                 match run_rpc_or_shutdown(&shutdown_rx, prop.get()).await {
@@ -1938,7 +1998,7 @@ async fn main() {
             }
             prop_opt = next_optional_status(&mut upower_lid_stream) => {
                 let Some(prop) = prop_opt else {
-                    disconnect_upower!("UPower LidIsClosed stream ended");
+                    disconnect_upower!("UPower LidIsClosed stream ended", true);
                     continue;
                 };
                 if !login1_active {
@@ -2104,8 +2164,8 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        acquire_single_instance_lock_in, parse_env_bool_value, resolve_uccd_dbus_target,
-        use_session_bus_for_lid, ExponentialBackoff,
+        acquire_single_instance_lock_in, parse_env_bool_value, parse_write_rpc_timeout_duration,
+        resolve_uccd_dbus_target, use_session_bus_for_lid, ExponentialBackoff,
     };
     use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
@@ -2214,5 +2274,25 @@ mod tests {
         assert!(!use_session_bus_for_lid(Some("off")));
         assert!(use_session_bus_for_lid(Some("1")));
         assert!(use_session_bus_for_lid(Some("yes")));
+    }
+
+    #[test]
+    fn write_rpc_timeout_duration_defaults_to_45s_and_honors_override() {
+        assert_eq!(
+            parse_write_rpc_timeout_duration(None),
+            Duration::from_secs(45)
+        );
+        assert_eq!(
+            parse_write_rpc_timeout_duration(Some("not-a-number")),
+            Duration::from_secs(45)
+        );
+        assert_eq!(
+            parse_write_rpc_timeout_duration(Some(" 60000 ")),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            parse_write_rpc_timeout_duration(Some("10")),
+            Duration::from_millis(50)
+        );
     }
 }

@@ -39,6 +39,10 @@ impl NotificationMonitorParser {
         }
     }
 
+    pub fn set_own_bus_name(&mut self, own_bus_name: Option<String>) {
+        self.own_bus_name = own_bus_name;
+    }
+
     pub fn is_notify_header(line: &str) -> bool {
         let trimmed = line.trim();
         trimmed.starts_with("method call ")
@@ -209,6 +213,32 @@ mod tests {
                 t0 + Duration::from_millis(200)
             ),
             0
+        );
+    }
+
+    #[test]
+    fn set_own_bus_name_updates_self_sender_filter() {
+        let mut parser = NotificationMonitorParser::new(Some(":1.77".to_string()));
+        let t0 = Instant::now();
+
+        let from_old = b"method call time=1.0 sender=:1.77 -> destination=:1.5 serial=1 path=/org/freedesktop/Notifications; interface=org.freedesktop.Notifications; member=Notify\n   string \"Other\"\n";
+        let from_new = b"method call time=1.1 sender=:1.99 -> destination=:1.5 serial=2 path=/org/freedesktop/Notifications; interface=org.freedesktop.Notifications; member=Notify\n   string \"Other\"\n";
+
+        assert_eq!(parser.feed_bytes(from_old, t0), 0);
+        assert_eq!(
+            parser.feed_bytes(from_new, t0 + Duration::from_millis(200)),
+            1
+        );
+
+        // After session bus reconnect with new unique_name, filter switches to :1.99
+        parser.set_own_bus_name(Some(":1.99".to_string()));
+        assert_eq!(
+            parser.feed_bytes(from_new, t0 + Duration::from_millis(400)),
+            0
+        );
+        assert_eq!(
+            parser.feed_bytes(from_old, t0 + Duration::from_millis(600)),
+            1
         );
     }
 }

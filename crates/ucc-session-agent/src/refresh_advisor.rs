@@ -430,6 +430,13 @@ impl RefreshAdvisor {
     }
 
     pub fn applied(configuration: &Value, plan: &RefreshPlan) -> bool {
+        if plan.width <= 0
+            || plan.height <= 0
+            || !plan.target_hz.is_finite()
+            || plan.target_hz <= 0.0
+        {
+            return false;
+        }
         let Some(outputs) = configuration.get("outputs").and_then(|v| v.as_array()) else {
             return false;
         };
@@ -452,12 +459,29 @@ impl RefreshAdvisor {
             let Some(size) = mode.get("size").and_then(|v| v.as_object()) else {
                 continue;
             };
-            let w = size.get("width").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-            let h = size.get("height").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-            let hz = mode
+            let Some(w) = size
+                .get("width")
+                .and_then(|v| v.as_i64())
+                .and_then(|v| i32::try_from(v).ok())
+                .filter(|&v| v > 0)
+            else {
+                continue;
+            };
+            let Some(h) = size
+                .get("height")
+                .and_then(|v| v.as_i64())
+                .and_then(|v| i32::try_from(v).ok())
+                .filter(|&v| v > 0)
+            else {
+                continue;
+            };
+            let Some(hz) = mode
                 .get("refreshRate")
                 .and_then(|v| v.as_f64())
-                .unwrap_or(0.0);
+                .filter(|v| v.is_finite() && *v > 0.0)
+            else {
+                continue;
+            };
             if mode.get("id").and_then(|v| v.as_str()) == Some(&plan.target_mode)
                 && w == plan.width
                 && h == plan.height
@@ -798,5 +822,121 @@ mod tests {
             RefreshBackend::detect_from_values(None, None, None),
             RefreshBackend::Unsupported
         );
+    }
+
+    #[test]
+    fn applied_rejects_truncating_dimensions_and_invalid_refresh_rates() {
+        let base_plan = RefreshPlan {
+            output: "eDP-1".to_string(),
+            current_mode: "240hz".to_string(),
+            target_mode: "60hz".to_string(),
+            width: 2560,
+            height: 1600,
+            current_hz: 240.0,
+            target_hz: 60.0,
+            x: None,
+            y: None,
+            scale: None,
+            transform: None,
+        };
+        let cfg_with_mode = |mode: Value| {
+            json!({
+                "outputs": [{
+                    "name": "eDP-1",
+                    "connected": true,
+                    "enabled": true,
+                    "currentModeId": "60hz",
+                    "modes": [mode]
+                }]
+            })
+        };
+
+        // Sanity check: valid matching mode returns true
+        let valid_cfg = cfg_with_mode(json!({
+            "id": "60hz",
+            "refreshRate": 60.0,
+            "size": { "width": 2560, "height": 1600 }
+        }));
+        assert!(RefreshAdvisor::applied(&valid_cfg, &base_plan));
+
+        // 64-bit width that would truncate to 2560 via `as i32` must be rejected
+        let truncating_width_cfg = cfg_with_mode(json!({
+            "id": "60hz",
+            "refreshRate": 60.0,
+            "size": { "width": (1i64 << 32) + 2560, "height": 1600 }
+        }));
+        assert!(!RefreshAdvisor::applied(&truncating_width_cfg, &base_plan));
+
+        // 64-bit height that would truncate to 1600 via `as i32` must be rejected
+        let truncating_height_cfg = cfg_with_mode(json!({
+            "id": "60hz",
+            "refreshRate": 60.0,
+            "size": { "width": 2560, "height": (1i64 << 32) + 1600 }
+        }));
+        assert!(!RefreshAdvisor::applied(&truncating_height_cfg, &base_plan));
+
+        // Non-positive or missing mode dimensions must be rejected
+        let zero_dim_cfg = cfg_with_mode(json!({
+            "id": "60hz",
+            "refreshRate": 60.0,
+            "size": { "width": 0, "height": 1600 }
+        }));
+        assert!(!RefreshAdvisor::applied(&zero_dim_cfg, &base_plan));
+
+        let neg_dim_cfg = cfg_with_mode(json!({
+            "id": "60hz",
+            "refreshRate": 60.0,
+            "size": { "width": 2560, "height": -1600 }
+        }));
+        assert!(!RefreshAdvisor::applied(&neg_dim_cfg, &base_plan));
+
+        let missing_dim_cfg = cfg_with_mode(json!({
+            "id": "60hz",
+            "refreshRate": 60.0,
+            "size": { "width": 2560 }
+        }));
+        assert!(!RefreshAdvisor::applied(&missing_dim_cfg, &base_plan));
+
+        // Missing or non-positive mode refreshRate must be rejected
+        let missing_hz_cfg = cfg_with_mode(json!({
+            "id": "60hz",
+            "size": { "width": 2560, "height": 1600 }
+        }));
+        assert!(!RefreshAdvisor::applied(&missing_hz_cfg, &base_plan));
+
+        let zero_hz_cfg = cfg_with_mode(json!({
+            "id": "60hz",
+            "refreshRate": 0.0,
+            "size": { "width": 2560, "height": 1600 }
+        }));
+        assert!(!RefreshAdvisor::applied(&zero_hz_cfg, &base_plan));
+
+        let neg_hz_cfg = cfg_with_mode(json!({
+            "id": "60hz",
+            "refreshRate": -60.0,
+            "size": { "width": 2560, "height": 1600 }
+        }));
+        assert!(!RefreshAdvisor::applied(&neg_hz_cfg, &base_plan));
+
+        // Non-positive dimensions or non-positive/non-finite target_hz on plan must be rejected
+        let mut zero_plan = base_plan.clone();
+        zero_plan.width = 0;
+        assert!(!RefreshAdvisor::applied(&zero_dim_cfg, &zero_plan));
+
+        let mut neg_plan_h = base_plan.clone();
+        neg_plan_h.height = -1600;
+        assert!(!RefreshAdvisor::applied(&neg_dim_cfg, &neg_plan_h));
+
+        let mut zero_plan_hz = base_plan.clone();
+        zero_plan_hz.target_hz = 0.0;
+        assert!(!RefreshAdvisor::applied(&zero_hz_cfg, &zero_plan_hz));
+
+        let mut nan_plan_hz = base_plan.clone();
+        nan_plan_hz.target_hz = f64::NAN;
+        assert!(!RefreshAdvisor::applied(&valid_cfg, &nan_plan_hz));
+
+        let mut inf_plan_hz = base_plan;
+        inf_plan_hz.target_hz = f64::INFINITY;
+        assert!(!RefreshAdvisor::applied(&valid_cfg, &inf_plan_hz));
     }
 }
