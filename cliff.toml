@@ -34,6 +34,8 @@ commit_parsers = [
   { message = "^chore\\(release\\)", skip = true },
   { message = "^chore: release", skip = true },
   { message = "^chore", group = "Maintenance" },
+  { message = "^Merge ", skip = true },
+  { message = ".*", group = "Other" },
 ]
 filter_commits = false
 topo_order = false

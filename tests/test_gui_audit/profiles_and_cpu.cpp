@@ -75,6 +75,7 @@ void GuiAudit::individualCpuSelectionSavesIdsAndPreservesKernelLockedCpu() {
     QVERIFY(c8->text().contains("E"));QVERIFY(c8->isChecked());QVERIFY(!c9->isChecked());
 #ifndef UCC_READ_ONLY_PREVIEW
     c8->setChecked(false);c9->setChecked(true);window.findChild<QPushButton*>("saveProfile")->click();
+    QTRY_VERIFY(!control("TestLastSavedProfile").toString().isEmpty());
     auto saved=QJsonDocument::fromJson(control("TestLastSavedProfile").toString().toUtf8()).object()["cpu"].toObject();
     QCOMPARE(saved["enabledCores"].toArray(),QJsonArray({0,9,10}));QCOMPARE(saved["onlineCores"].toInt(),3);
     window.findChild<QPushButton*>("selectECpus")->click();
@@ -97,10 +98,10 @@ void GuiAudit::individualCpuSelectionSavesIdsAndPreservesKernelLockedCpu() {
       QTest::qWait(100);QDir().mkpath(output);QVERIFY(window.grab().save(output+"/cpu-selection.png"));
     }
 #ifndef UCC_READ_ONLY_PREVIEW
+    QTRY_VERIFY(window.findChild<QPushButton*>("saveProfile")->isEnabled());
     mode->setCurrentIndex(0);window.findChild<QPushButton*>("saveProfile")->click();
     QTRY_VERIFY(selectionWidget->height()<150);
-    saved=QJsonDocument::fromJson(control("TestLastSavedProfile").toString().toUtf8()).object()["cpu"].toObject();
-    QVERIFY(!saved.contains("enabledCores"));
+    QTRY_VERIFY(!QJsonDocument::fromJson(control("TestLastSavedProfile").toString().toUtf8()).object()["cpu"].toObject().contains("enabledCores"));
 #else
     QVERIFY(!mode->isEnabled());
 #endif
@@ -109,7 +110,7 @@ void GuiAudit::profilesUseOneCompactSelector() {
     control("TestVisualFixture");
     ucc::MainWindow window;window.resize(1024,768);window.show();
     auto *navigation=window.findChild<QListWidget*>("navigation");QVERIFY(navigation);
-    navigation->setCurrentRow(1);QTest::qWait(350);
+    navigation->setCurrentRow(1);QCoreApplication::processEvents();
     auto *combo=window.findChild<QComboBox*>("profileName");QVERIFY(combo);
     QVERIFY(!window.findChild<QListWidget*>("profileList"));
     QCOMPARE(combo->count(),3);QVERIFY(combo->isVisible());
@@ -193,6 +194,7 @@ void GuiAudit::profilePayloadPreservesManualWaterCoolerValues() {
     control("TestRuntimeProfile",{QString(R"({"id":"balanced","name":"Balanced","fan":{"autoControlWC":false,"manualFanSpeed":70,"manualPumpVoltage":3}})")});
     ucc::MainWindow window;
     QVERIFY(QMetaObject::invokeMethod(&window,"onApplyClicked"));
+    QTRY_VERIFY(!control("TestLastAppliedProfile").toString().isEmpty());
     auto payload=QJsonDocument::fromJson(control("TestLastAppliedProfile").toString().toUtf8()).object()["fan"].toObject();
     QCOMPARE(payload["manualFanSpeed"].toInt(),70);QCOMPARE(payload["manualPumpVoltage"].toInt(),3);
     QVERIFY(!payload["autoControlWC"].toBool(true));
@@ -272,7 +274,7 @@ void GuiAudit::asyncApplyAllowsImmediateWindowCloseWithoutLateWaterCooler() {
     ucc::MainWindow window;window.resize(1280,900);window.show();
     auto *nav=window.findChild<QListWidget*>("navigation");nav->setCurrentRow(1);
     auto *names=window.findChild<QComboBox*>("profileName");QVERIFY(names && names->count()>0);
-    control("TestDelayApply",{800});
+    control("TestDelayApply",{350});
     QElapsedTimer timer;timer.start();
     QVERIFY(QMetaObject::invokeMethod(&window,"onApplyClicked",Qt::DirectConnection));
     QTest::qWait(40);
@@ -280,7 +282,8 @@ void GuiAudit::asyncApplyAllowsImmediateWindowCloseWithoutLateWaterCooler() {
     window.close();
     QCoreApplication::processEvents();
     QVERIFY2(timer.elapsed()-t0<250,"closeEvent must not block waiting on slow ApplyProfile");
-    QTest::qWait(900);
+    QTRY_VERIFY_WITH_TIMEOUT(stats()["writes"].toArray().contains("ApplyProfile"),1500);
+    QCoreApplication::processEvents();
     QVERIFY2(!stats()["writes"].toArray().contains("EnableWaterCooler"),"Closed MainWindow must not dispatch late EnableWaterCooler after ApplyProfile finishes");
   }
 void GuiAudit::rejectedProfileSelectionKeepsPreviousActiveProfile() {

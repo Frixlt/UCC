@@ -12,37 +12,15 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
-  verify-and-dist:
-    name: Verify versions, security audit, workspace tests, kernel UAPI & vendored archive
+  verify:
+    name: Verify versions, security audit, workspace tests & kernel UAPI
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-
-      - name: Install D-Bus runtime
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends dbus shellcheck
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@v1
-        with:
-          toolchain: "1.99.1"
-          components: clippy, rustfmt
-
-      - name: Install cargo-audit and cargo-deny
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-audit,cargo-deny
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: release-staging-1.99.1
-
-      - name: Verify version parity across all manifests
-        run: cargo run -p xtask --locked -- check-versions
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Verify release tag matches manifest version
         if: github.ref_type == 'tag'
@@ -54,13 +32,41 @@ jobs:
             exit 1
           fi
 
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.99.1"
+          components: clippy, rustfmt
+
+      - name: Verify Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Install D-Bus runtime and shellcheck
+        run: |
+          pkgs=()
+          command -v dbus-run-session >/dev/null 2>&1 || pkgs+=(dbus)
+          command -v shellcheck >/dev/null 2>&1 || pkgs+=(shellcheck)
+          if [ "${#pkgs[@]}" -gt 0 ]; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
+          fi
+
+      - name: Install cargo-audit and cargo-deny
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: cargo-audit,cargo-deny
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: rust-primary-1.99.1
+          save-if: "false"
+
+      - name: Verify version parity across all manifests
+        run: cargo run -p xtask --locked -- check-versions
+
       - name: Run cargo audit & cargo deny check
         run: |
           cargo audit
           cargo deny --locked check
-
-      - name: Verify Rust formatting
-        run: cargo fmt --all -- --check
 
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -114,11 +120,39 @@ jobs:
           test -s kernel/uwcc-rs/modules-load/uwcc_rs.conf
           grep -qx 'uwcc_rs' kernel/uwcc-rs/modules-load/uwcc_rs.conf
 
+  dist:
+    name: Build vendored archive, release binaries & SBOM
+    needs: [verify]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Verify release tag matches manifest version
+        if: github.ref_type == 'tag'
+        run: |
+          EXPECTED_VERSION="${GITHUB_REF_NAME#v}"
+          ACTUAL_VERSION="$(awk '/^\[workspace\.package\]/{f=1;next} /^\[/{f=0} f && /^version *=/{gsub(/.*version *= *"|".*/,""); print; exit}' Cargo.toml)"
+          if [ "$EXPECTED_VERSION" != "$ACTUAL_VERSION" ]; then
+            echo "Release tag ${GITHUB_REF_NAME} (${EXPECTED_VERSION}) does not match Cargo.toml version (${ACTUAL_VERSION})" >&2
+            exit 1
+          fi
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.99.1"
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: release-dist-1.99.1
+
       - name: Build vendored release source archive
         run: make dist
 
       - name: Smoke-test offline build from unpacked vendored tarball
         run: |
+          (cd dist && sha256sum -c ./*.tar.gz.sha256)
           TMPDIR="$(mktemp -d)"
           tar -xzf dist/*.tar.gz -C "$TMPDIR"
           SRC_DIR="$(find "$TMPDIR" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
@@ -128,12 +162,18 @@ jobs:
       - name: Build release binaries & stage manifest/SBOM
         run: |
           cargo build --workspace --bins --release --locked
-          cargo run -p xtask --locked -- dist dist/stage target/release
+          cargo run --release -p xtask --locked -- dist dist/stage target/release
+          for f in dist/*.tar.gz dist/*.tar.gz.sha256 \
+                   dist/stage/share/doc/ucc/RELEASE_MANIFEST.json \
+                   dist/stage/share/doc/ucc/SBOM.json; do
+            test -s "$f"
+          done
 
       - name: Upload release source tarball, manifest, and SBOM artifacts
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: source-dist
+          if-no-files-found: error
           path: |
             dist/*.tar.gz
             dist/*.tar.gz.sha256

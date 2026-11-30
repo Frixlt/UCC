@@ -5,12 +5,18 @@
 targets = [
     "x86_64-unknown-linux-gnu",
     "aarch64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+    "x86_64-pc-windows-gnu",
 ]
 all-features = true
 
 [advisories]
 yanked = "deny"
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2026-0370", reason = "zvariant is pulled in transitively by zbus 5.x; informational unmaintained advisory pending zbus 6 migration" },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names is pulled in transitively by zbus 5.x; informational unmaintained advisory pending zbus 6 migration" },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive is pulled in transitively by zbus 5.x; informational unmaintained advisory pending zbus 6 migration" },
+]
 
 [licenses]
 confidence-threshold = 0.8

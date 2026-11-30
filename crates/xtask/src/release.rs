@@ -2,7 +2,7 @@
 
 //! Release helpers for `xtask release`, including PKGBUILD `sha256sums` automation.
 
-use crate::sha256_hex;
+use crate::sha256_reader;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -106,7 +106,10 @@ pub fn validate_sha256_hex(digest: &str) -> Result<String, String> {
 
 /// Computes the lowercase SHA-256 hex digest of a regular, non-empty file.
 pub fn compute_file_sha256(path: &Path) -> Result<String, String> {
-    let meta = fs::metadata(path)
+    let file = fs::File::open(path)
+        .map_err(|e| format!("Cannot access release tarball '{}': {e}", path.display()))?;
+    let meta = file
+        .metadata()
         .map_err(|e| format!("Cannot access release tarball '{}': {e}", path.display()))?;
     if !meta.is_file() {
         return Err(format!(
@@ -120,9 +123,15 @@ pub fn compute_file_sha256(path: &Path) -> Result<String, String> {
             path.display()
         ));
     }
-    let bytes = fs::read(path)
+    let (bytes_read, digest) = sha256_reader(file)
         .map_err(|e| format!("Cannot read release tarball '{}': {e}", path.display()))?;
-    Ok(sha256_hex(&bytes))
+    if bytes_read == 0 {
+        return Err(format!(
+            "Release tarball '{}' is empty (0 bytes)",
+            path.display()
+        ));
+    }
+    Ok(digest)
 }
 
 /// Resolves a [`ReleaseChecksumSource`] into a validated lowercase 64-character SHA-256 hex digest.
@@ -245,6 +254,7 @@ pub fn update_pkgbuild_sha256(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sha256_hex;
 
     const SAMPLE_HASH_A: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     const SAMPLE_HASH_B: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";

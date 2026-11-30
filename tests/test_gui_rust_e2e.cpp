@@ -47,6 +47,7 @@ private:
     m_daemon->setProcessEnvironment(env);
     m_daemon->start(m_daemonBin, {});
     if (!m_daemon->waitForStarted(5000)) {
+      qWarning() << "Failed to start interop_daemon:" << m_daemon->errorString();
       return false;
     }
     QElapsedTimer timer;
@@ -60,9 +61,14 @@ private:
         }
       }
       if (m_daemon->state() == QProcess::NotRunning) {
+        qWarning() << "interop_daemon exited early (code" << m_daemon->exitCode()
+                   << "): stdout=" << out
+                   << "stderr=" << m_daemon->readAllStandardError();
         return false;
       }
     }
+    qWarning() << "Timed out waiting for interop_daemon READY; stdout=" << out
+               << "stderr=" << m_daemon->readAllStandardError();
     return false;
   }
 

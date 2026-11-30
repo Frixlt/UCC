@@ -105,6 +105,16 @@ if(DBUS_RUN_SESSION_EXECUTABLE AND BUILD_GUI)
     ${CMAKE_SOURCE_DIR}/ucc-gui/src/HardwareTab.cpp ${CMAKE_SOURCE_DIR}/ucc-gui/inc/HardwareTab.hpp
     ${CMAKE_SOURCE_DIR}/ucc-gui/src/AssignKeyZones.cpp ${CMAKE_SOURCE_DIR}/ucc-gui/src/DetectLayout.cpp)
 
+  if(TARGET ucc-desktop-support OR TARGET ucc-desktop-tray-support)
+    add_library(ucc_gui_test_objects OBJECT ${UCC_GUI_AUDIT_SOURCES})
+    target_include_directories(ucc_gui_test_objects PRIVATE ${CMAKE_SOURCE_DIR}/ucc-gui/inc ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/libucc-dbus)
+    target_link_libraries(ucc_gui_test_objects PRIVATE ucc-desktop-support ucc-dbus Qt6::Widgets Qt6::Charts ucc-window-activation)
+    if(TARGET PkgConfig::UCC_XCB)
+      target_link_libraries(ucc_gui_test_objects PRIVATE PkgConfig::UCC_XCB)
+      target_compile_definitions(ucc_gui_test_objects PRIVATE UCC_HAS_X11_BLUR)
+    endif()
+  endif()
+
   if(TARGET ucc-desktop-tray-support)
     add_executable(test_gui_audit
       test_gui_audit/AuditDaemon.hpp
@@ -114,14 +124,9 @@ if(DBUS_RUN_SESSION_EXECUTABLE AND BUILD_GUI)
       test_gui_audit/dashboard_and_cooling.cpp
       test_gui_audit/lighting_and_devices.cpp
       test_gui_audit/monitor_and_theme.cpp
-      test_gui_audit/preview_and_gallery.cpp
-      ${UCC_GUI_AUDIT_SOURCES})
+      test_gui_audit/preview_and_gallery.cpp)
     target_include_directories(test_gui_audit PRIVATE ${CMAKE_SOURCE_DIR}/ucc-gui/inc ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/libucc-dbus)
-    target_link_libraries(test_gui_audit PRIVATE ucc-desktop-tray-support ucc-dbus Qt6::Widgets Qt6::Charts Qt6::Test ucc-window-activation)
-    if(TARGET PkgConfig::UCC_XCB)
-      target_link_libraries(test_gui_audit PRIVATE PkgConfig::UCC_XCB)
-      target_compile_definitions(test_gui_audit PRIVATE UCC_HAS_X11_BLUR)
-    endif()
+    target_link_libraries(test_gui_audit PRIVATE ucc_gui_test_objects ucc-desktop-tray-support ucc-dbus Qt6::Widgets Qt6::Charts Qt6::Test ucc-window-activation)
     add_dependencies(test_gui_audit ucc-gui)
     add_test(NAME test_gui_audit_profiles_cpu COMMAND ${DBUS_RUN_SESSION_EXECUTABLE} -- bash ${CMAKE_CURRENT_SOURCE_DIR}/run_gui_audit_test.sh $<TARGET_FILE:test_gui_audit>
       desktopPreferenceImportDoesNotContactTheDaemon
@@ -181,13 +186,9 @@ if(DBUS_RUN_SESSION_EXECUTABLE AND BUILD_GUI)
       previewMustBlockEveryWritePath
       aboutTabStaysPinnedToSidebarBottom)
 
-    add_executable(test_gui_regressions test_gui_regressions.cpp ${UCC_GUI_AUDIT_SOURCES})
+    add_executable(test_gui_regressions test_gui_regressions.cpp)
     target_include_directories(test_gui_regressions PRIVATE ${CMAKE_SOURCE_DIR}/ucc-gui/inc ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/libucc-dbus)
-    target_link_libraries(test_gui_regressions PRIVATE ucc-desktop-tray-support ucc-dbus Qt6::Widgets Qt6::Charts Qt6::Test ucc-window-activation)
-    if(TARGET PkgConfig::UCC_XCB)
-      target_link_libraries(test_gui_regressions PRIVATE PkgConfig::UCC_XCB)
-      target_compile_definitions(test_gui_regressions PRIVATE UCC_HAS_X11_BLUR)
-    endif()
+    target_link_libraries(test_gui_regressions PRIVATE ucc_gui_test_objects ucc-desktop-tray-support ucc-dbus Qt6::Widgets Qt6::Charts Qt6::Test ucc-window-activation)
     if(UCC_READ_ONLY_PREVIEW)
       add_test(
         NAME test_gui_regressions
@@ -225,13 +226,9 @@ if(DBUS_RUN_SESSION_EXECUTABLE AND BUILD_GUI)
   set_tests_properties(test_gui_instance PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
   if(TARGET ucc-desktop-support)
-    add_executable(test_gui_rust_e2e test_gui_rust_e2e.cpp ${UCC_GUI_AUDIT_SOURCES})
+    add_executable(test_gui_rust_e2e test_gui_rust_e2e.cpp)
     target_include_directories(test_gui_rust_e2e PRIVATE ${CMAKE_SOURCE_DIR}/ucc-gui/inc ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/libucc-dbus)
-    target_link_libraries(test_gui_rust_e2e PRIVATE ucc-desktop-support ucc-dbus Qt6::Widgets Qt6::Charts Qt6::Test ucc-window-activation)
-    if(TARGET PkgConfig::UCC_XCB)
-      target_link_libraries(test_gui_rust_e2e PRIVATE PkgConfig::UCC_XCB)
-      target_compile_definitions(test_gui_rust_e2e PRIVATE UCC_HAS_X11_BLUR)
-    endif()
+    target_link_libraries(test_gui_rust_e2e PRIVATE ucc_gui_test_objects ucc-desktop-support ucc-dbus Qt6::Widgets Qt6::Charts Qt6::Test ucc-window-activation)
     if(NOT UCC_READ_ONLY_PREVIEW)
       add_test(
         NAME test_gui_rust_e2e

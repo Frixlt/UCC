@@ -8,7 +8,16 @@ void GuiAudit::initTestCase() {
     client=std::make_unique<ucc::UccdClient>();
     profiles=std::make_unique<ucc::ProfileManager>();
   }
-void GuiAudit::init() { control("TestReset"); ucc::FluentTheme::setMode(ucc::FluentTheme::Mode::Light,false); }
+void GuiAudit::init() {
+    if (daemon.state() != QProcess::Running) {
+      daemon.start(QCoreApplication::applicationFilePath(), {"--serve"});
+      QVERIFY(daemon.waitForStarted());
+      QVERIFY(daemon.waitForReadyRead());
+      QCOMPARE(daemon.readAllStandardOutput().trimmed(), QByteArray("READY"));
+    }
+    control("TestReset");
+    ucc::FluentTheme::setMode(ucc::FluentTheme::Mode::Light, false);
+  }
 void GuiAudit::cleanupTestCase() { profiles.reset();client.reset();if(daemon.state()!=QProcess::NotRunning){daemon.terminate();daemon.waitForFinished();} }
 int main(int argc,char **argv) {
   QApplication app(argc,argv);

@@ -19,7 +19,7 @@ use ucc_config::{
     write_offline_import_bundle, OfflineUserData,
 };
 
-use crate::sha256_hex;
+use crate::sha256_reader;
 
 pub const OLD_UNITS: [&str; 3] = ["tccd-sleep.service", "tccd.service", "tuxedo-power.service"];
 pub const NEW_UNITS: [&str; 2] = ["uccd.service", "uccd-sleep.service"];
@@ -191,6 +191,12 @@ fn read_json_value(path: &Path) -> Result<Value, String> {
     serde_json::from_str(&content).map_err(|e| format!("Invalid JSON in {}: {e}", path.display()))
 }
 
+fn read_regular_json<T: serde::de::DeserializeOwned>(path: &Path, ctx: &str) -> Result<T, String> {
+    let (file, _) = open_regular_file_nofollow(path, ctx, "read")?;
+    serde_json::from_reader(io::BufReader::new(file))
+        .map_err(|e| format!("Invalid JSON in {}: {e}", path.display()))
+}
+
 fn unique_temp_path(path: &Path) -> PathBuf {
     static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
     let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -204,26 +210,36 @@ fn unique_temp_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
-fn copy_regular_file_atomic(src: &Path, dst: &Path) -> Result<(), String> {
-    let mut src_opts = fs::OpenOptions::new();
-    src_opts.read(true);
+fn open_regular_file_nofollow(
+    path: &Path,
+    open_ctx: &str,
+    non_regular_verb: &str,
+) -> Result<(fs::File, fs::Metadata), String> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        src_opts.custom_flags(o_nofollow_flag());
+        opts.custom_flags(o_nofollow_flag() | o_nonblock_flag());
     }
-    let mut src_file = src_opts
-        .open(src)
-        .map_err(|e| format!("Failed opening {} for restore copy: {e}", src.display()))?;
-    let src_meta = src_file
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("Failed {open_ctx} {}: {e}", path.display()))?;
+    let meta = file
         .metadata()
-        .map_err(|e| format!("Failed inspecting opened {}: {e}", src.display()))?;
-    if !src_meta.is_file() {
+        .map_err(|e| format!("Failed inspecting opened {}: {e}", path.display()))?;
+    if !meta.is_file() {
         return Err(format!(
-            "Refusing to copy non-regular file {}",
-            src.display()
+            "Refusing to {non_regular_verb} non-regular file {}",
+            path.display()
         ));
     }
+    Ok((file, meta))
+}
+
+fn copy_regular_file_atomic(src: &Path, dst: &Path) -> Result<(), String> {
+    let (mut src_file, src_meta) =
+        open_regular_file_nofollow(src, "opening for restore copy", "copy")?;
     #[cfg(unix)]
     let mode = {
         use std::os::unix::fs::PermissionsExt;
@@ -355,6 +371,35 @@ const fn o_nofollow_flag() -> i32 {
     }
 }
 
+#[cfg(unix)]
+const fn o_nonblock_flag() -> i32 {
+    #[cfg(target_os = "linux")]
+    {
+        0o4000
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0004
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        0
+    }
+}
+
 fn set_dir_mode(path: &Path, mode: u32) -> Result<(), String> {
     #[cfg(unix)]
     {
@@ -379,73 +424,69 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
             {
                 let target = fs::read_link(&src_path)
                     .map_err(|e| format!("read_link failed on {}: {e}", src_path.display()))?;
-                std::os::unix::fs::symlink(&target, &dst_path)
-                    .map_err(|e| format!("symlink failed on {}: {e}", dst_path.display()))?;
+                let tmp = unique_temp_path(&dst_path);
+                std::os::unix::fs::symlink(&target, &tmp)
+                    .map_err(|e| format!("symlink failed on {}: {e}", tmp.display()))?;
+                if let Err(e) = fs::rename(&tmp, &dst_path) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(format!(
+                        "symlink replace failed on {}: {e}",
+                        dst_path.display()
+                    ));
+                }
             }
         } else if meta.is_dir() {
             copy_dir_recursive(&src_path, &dst_path)?;
         } else if meta.is_file() {
-            fs::copy(&src_path, &dst_path).map_err(|e| {
-                format!(
-                    "Copy failed from {} to {}: {e}",
-                    src_path.display(),
-                    dst_path.display()
-                )
-            })?;
+            copy_regular_file_atomic(&src_path, &dst_path)?;
         }
     }
     Ok(())
 }
 
 fn file_sha256(path: &Path) -> Result<String, String> {
-    use std::io::Read;
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true);
+    let (file, _) = open_regular_file_nofollow(path, "to hash", "hash")?;
+    let (_, digest) =
+        sha256_reader(file).map_err(|e| format!("Failed to hash {}: {e}", path.display()))?;
+    Ok(digest)
+}
+
+struct TeeReader<R, W> {
+    reader: R,
+    writer: W,
+}
+
+impl<R: io::Read, W: io::Write> io::Read for TeeReader<R, W> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.reader.read(buf)?;
+        if n > 0 {
+            self.writer.write_all(&buf[..n])?;
+        }
+        Ok(n)
+    }
+}
+
+fn create_private_dir(path: &Path, ctx: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("{ctx} parent {}: {e}", parent.display()))?;
+    }
+    let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(o_nofollow_flag());
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
     }
-    let mut file = opts
-        .open(path)
-        .map_err(|e| format!("Failed to hash {}: {e}", path.display()))?;
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("Failed to inspect {}: {e}", path.display()))?;
-    if !meta.is_file() {
-        return Err(format!(
-            "Refusing to hash non-regular file {}",
-            path.display()
-        ));
-    }
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
-        .map_err(|e| format!("Failed to hash {}: {e}", path.display()))?;
-    Ok(sha256_hex(&bytes))
+    builder
+        .create(path)
+        .map_err(|e| format!("{ctx} {}: {e}", path.display()))?;
+    set_dir_mode(path, 0o700)?;
+    Ok(())
 }
 
 fn copy_private_regular_file(src: &Path, dst: &Path) -> Result<(), String> {
-    let mut src_opts = fs::OpenOptions::new();
-    src_opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        src_opts.custom_flags(o_nofollow_flag());
-    }
-    let mut src_file = src_opts
-        .open(src)
-        .map_err(|e| format!("Failed opening {} for private copy: {e}", src.display()))?;
-    let src_meta = src_file
-        .metadata()
-        .map_err(|e| format!("Failed inspecting opened {}: {e}", src.display()))?;
-    if !src_meta.is_file() {
-        return Err(format!(
-            "Refusing to copy non-regular file {}",
-            src.display()
-        ));
-    }
-
-    let _ = fs::remove_file(dst);
+    let (mut src_file, _) = open_regular_file_nofollow(src, "opening for private copy", "copy")?;
+    let tmp = unique_temp_path(dst);
     let mut dst_opts = fs::OpenOptions::new();
     dst_opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -454,17 +495,64 @@ fn copy_private_regular_file(src: &Path, dst: &Path) -> Result<(), String> {
         dst_opts.mode(0o600).custom_flags(o_nofollow_flag());
     }
     let mut dst_file = dst_opts
-        .open(dst)
-        .map_err(|e| format!("Failed creating private copy {}: {e}", dst.display()))?;
+        .open(&tmp)
+        .map_err(|e| format!("Failed creating private copy {}: {e}", tmp.display()))?;
     if let Err(e) = io::copy(&mut src_file, &mut dst_file).and_then(|_| dst_file.sync_all()) {
-        let _ = fs::remove_file(dst);
+        drop(dst_file);
+        let _ = fs::remove_file(&tmp);
         return Err(format!(
             "Failed copying {} to {}: {e}",
             src.display(),
             dst.display()
         ));
     }
+    drop(dst_file);
+    if let Err(e) = fs::rename(&tmp, dst) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Failed replacing {}: {e}", dst.display()));
+    }
     Ok(())
+}
+
+fn copy_private_regular_file_with_sha256(src: &Path, dst: &Path) -> Result<String, String> {
+    let (src_file, _) = open_regular_file_nofollow(src, "opening for private copy", "copy")?;
+
+    let tmp = unique_temp_path(dst);
+    let mut dst_opts = fs::OpenOptions::new();
+    dst_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        dst_opts.mode(0o600).custom_flags(o_nofollow_flag());
+    }
+    let mut dst_file = dst_opts
+        .open(&tmp)
+        .map_err(|e| format!("Failed creating private copy {}: {e}", tmp.display()))?;
+    let tee = TeeReader {
+        reader: src_file,
+        writer: &mut dst_file,
+    };
+    let digest = match sha256_reader(tee).and_then(|(_, d)| {
+        dst_file.sync_all()?;
+        Ok(d)
+    }) {
+        Ok(d) => d,
+        Err(e) => {
+            drop(dst_file);
+            let _ = fs::remove_file(&tmp);
+            return Err(format!(
+                "Failed copying {} to {}: {e}",
+                src.display(),
+                dst.display()
+            ));
+        }
+    };
+    drop(dst_file);
+    if let Err(e) = fs::rename(&tmp, dst) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Failed replacing {}: {e}", dst.display()));
+    }
+    Ok(digest)
 }
 
 #[cfg(unix)]
@@ -750,7 +838,11 @@ pub fn verify_junit_report(
     let summary = parse_junit_xml(path)?;
     let ok = summary.total > 0
         && (summary.failed_names.is_empty()
-            || (allow_gui_audit_failure && summary.failed_names == ["test_gui_audit"]));
+            || (allow_gui_audit_failure
+                && summary
+                    .failed_names
+                    .iter()
+                    .all(|name| name == "test_gui_audit" || name.starts_with("test_gui_audit_"))));
     if !ok {
         return Err(format!(
             "Missing or failing test results: {}",
@@ -821,21 +913,23 @@ fn discover_sysfs_keyboard(sysfs_leds: &Path) -> Result<(Value, i64), String> {
     Ok((capabilities, brightness))
 }
 
-fn dir_files_total_size(root: &Path) -> u64 {
+fn dir_files_total_size(root: &Path) -> Result<u64, String> {
     let mut total = 0_u64;
-    if let Ok(entries) = fs::read_dir(root) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if let Ok(meta) = fs::symlink_metadata(&path) {
-                if meta.is_dir() {
-                    total += dir_files_total_size(&path);
-                } else if meta.is_file() {
-                    total += meta.len();
-                }
-            }
+    let entries = fs::read_dir(root)
+        .map_err(|e| format!("Failed reading staged dir {}: {e}", root.display()))?;
+    for entry in entries {
+        let entry =
+            entry.map_err(|e| format!("Failed reading staged entry in {}: {e}", root.display()))?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| format!("Failed inspecting staged {}: {e}", path.display()))?;
+        if meta.is_dir() {
+            total = total.saturating_add(dir_files_total_size(&path)?);
+        } else if meta.is_file() {
+            total = total.saturating_add(meta.len());
         }
     }
-    total
+    Ok(total)
 }
 
 fn parse_cmake_version(cmake_lists: &str) -> Result<String, String> {
@@ -861,8 +955,20 @@ pub fn prepare_deployment(
         return Err("Prepare the bundle as the desktop user".to_string());
     }
 
-    let normal_summary = verify_junit_report(&args.normal_tests, args.allow_gui_audit_failure)?;
-    let preview_summary = verify_junit_report(&args.preview_tests, args.allow_gui_audit_failure)?;
+    let normal_tests_path = fs::canonicalize(&args.normal_tests).map_err(|e| {
+        format!(
+            "Failed resolving normal-tests path {}: {e}",
+            args.normal_tests.display()
+        )
+    })?;
+    let preview_tests_path = fs::canonicalize(&args.preview_tests).map_err(|e| {
+        format!(
+            "Failed resolving preview-tests path {}: {e}",
+            args.preview_tests.display()
+        )
+    })?;
+    let normal_summary = verify_junit_report(&normal_tests_path, args.allow_gui_audit_failure)?;
+    let preview_summary = verify_junit_report(&preview_tests_path, args.allow_gui_audit_failure)?;
 
     let cache_text = fs::read_to_string(args.build_dir.join("CMakeCache.txt"))
         .map_err(|e| format!("Failed reading CMakeCache.txt: {e}"))?;
@@ -871,22 +977,14 @@ pub fn prepare_deployment(
         "UCC_READ_ONLY_PREVIEW:BOOL=OFF",
         "CMAKE_INSTALL_PREFIX:PATH=/usr",
         "BUILD_GUI:BOOL=ON",
-        "BUILD_CLI:BOOL=ON",
-        "BUILD_DESKTOP_TRAY:BOOL=ON",
-        "BUILD_SESSION_AGENT:BOOL=ON",
+        "UCC_PACKAGE_RUST_RUNTIME:BOOL=ON",
     ] {
         if !cache_lines.contains(&required) {
             return Err(format!("Unsuitable installation build: {required}"));
         }
     }
 
-    fs::create_dir(&args.output_dir).map_err(|e| {
-        format!(
-            "Failed creating private bundle dir {}: {e}",
-            args.output_dir.display()
-        )
-    })?;
-    set_dir_mode(&args.output_dir, 0o700)?;
+    create_private_dir(&args.output_dir, "Failed creating private bundle dir")?;
     let bundle = fs::canonicalize(&args.output_dir)
         .map_err(|e| format!("Failed resolving bundle path: {e}"))?;
 
@@ -898,8 +996,7 @@ pub fn prepare_deployment(
     )?;
 
     let snapshot = bundle.join("source");
-    fs::create_dir(&snapshot).map_err(|e| format!("mkdir source failed: {e}"))?;
-    set_dir_mode(&snapshot, 0o700)?;
+    create_private_dir(&snapshot, "mkdir source failed")?;
 
     let data_origins: Vec<PathBuf> = ["config", "keyboard_colors", "lightbar", "gui_settings"]
         .into_iter()
@@ -907,39 +1004,32 @@ pub fn prepare_deployment(
         .collect();
     let tcc_origins = [args.tcc_dir.join("settings"), args.tcc_dir.join("profiles")];
 
-    let mut fingerprints = Vec::new();
-    for origin in data_origins
-        .iter()
-        .chain(tcc_origins.iter())
-        .chain(std::iter::once(&args.tcc_archive))
-    {
-        let resolved = fs::canonicalize(origin)
-            .map_err(|e| format!("Failed resolving {}: {e}", origin.display()))?;
-        fingerprints.push(json!({
-            "path": resolved.display().to_string(),
-            "sha256": file_sha256(&resolved)?,
-        }));
-    }
-
     let snap_data = snapshot.join("Data");
-    fs::create_dir(&snap_data).map_err(|e| format!("mkdir Data failed: {e}"))?;
-    set_dir_mode(&snap_data, 0o700)?;
-    for origin in &data_origins {
-        fs::copy(origin, snap_data.join(origin.file_name().unwrap()))
-            .map_err(|e| format!("Copy {} failed: {e}", origin.display()))?;
-    }
+    create_private_dir(&snap_data, "mkdir Data failed")?;
 
     let snap_tcc = snapshot.join("tcc");
-    fs::create_dir(&snap_tcc).map_err(|e| format!("mkdir tcc failed: {e}"))?;
-    set_dir_mode(&snap_tcc, 0o700)?;
-    for origin in &tcc_origins {
-        fs::copy(origin, snap_tcc.join(origin.file_name().unwrap()))
-            .map_err(|e| format!("Copy {} failed: {e}", origin.display()))?;
-    }
+    create_private_dir(&snap_tcc, "mkdir tcc failed")?;
 
     let snap_asar = snapshot.join("app.asar");
-    fs::copy(&args.tcc_archive, &snap_asar)
-        .map_err(|e| format!("Copy {} failed: {e}", args.tcc_archive.display()))?;
+
+    let mut fingerprints = Vec::new();
+    let mut copy_and_fingerprint = |origin: &Path, snap_dst: &Path| -> Result<(), String> {
+        let resolved = fs::canonicalize(origin)
+            .map_err(|e| format!("Failed resolving {}: {e}", origin.display()))?;
+        let digest = copy_private_regular_file_with_sha256(&resolved, snap_dst)?;
+        fingerprints.push(json!({
+            "path": resolved.display().to_string(),
+            "sha256": digest,
+        }));
+        Ok(())
+    };
+    for origin in &data_origins {
+        copy_and_fingerprint(origin, &snap_data.join(origin.file_name().unwrap()))?;
+    }
+    for origin in &tcc_origins {
+        copy_and_fingerprint(origin, &snap_tcc.join(origin.file_name().unwrap()))?;
+    }
+    copy_and_fingerprint(&args.tcc_archive, &snap_asar)?;
 
     let import_dir = bundle.join("import");
     let report = run_import_offline(&ImportOfflineArgs {
@@ -1053,7 +1143,7 @@ pub fn prepare_deployment(
         "pkgdesc = Frixit Control Center fork with original personal configuration".to_string(),
         format!("builddate = {}", unix_secs_now()),
         "packager = Local Frixit build".to_string(),
-        format!("size = {}", dir_files_total_size(&stage)),
+        format!("size = {}", dir_files_total_size(&stage)?),
         "arch = x86_64".to_string(),
         "license = GPL-3.0-or-later".to_string(),
         "backup = etc/ucc/settings".to_string(),
@@ -1082,9 +1172,11 @@ pub fn prepare_deployment(
     let package_str = package_path.display().to_string();
     let mut entries: Vec<String> = fs::read_dir(&stage)
         .map_err(|e| format!("Failed reading stage dir: {e}"))?
-        .filter_map(|e| e.ok())
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
+        .map(|res| {
+            res.map(|e| e.file_name().to_string_lossy().into_owned())
+                .map_err(|e| format!("Stage dir entry error: {e}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     entries.sort();
 
     let mut tar_args: Vec<String> = vec![
@@ -1118,9 +1210,9 @@ pub fn prepare_deployment(
     let qip = run_checked(runner, "pacman", &["-Qip", &package_str], &[])?;
     write_private_file(&bundle.join("package-info.txt"), &qip.stdout, 0o600)?;
 
-    fs::copy(&args.normal_tests, bundle.join("normal-tests.xml"))
+    copy_private_regular_file(&normal_tests_path, &bundle.join("normal-tests.xml"))
         .map_err(|e| format!("Copy normal-tests.xml failed: {e}"))?;
-    fs::copy(&args.preview_tests, bundle.join("preview-tests.xml"))
+    copy_private_regular_file(&preview_tests_path, &bundle.join("preview-tests.xml"))
         .map_err(|e| format!("Copy preview-tests.xml failed: {e}"))?;
 
     let manifest = json!({
@@ -1223,10 +1315,8 @@ impl<'a> DeploymentManager<'a> {
         root: &Path,
         runner: &'a dyn CommandRunner,
     ) -> Result<Self, String> {
-        let state_text = fs::read_to_string(backup.join("state.json"))
-            .map_err(|e| format!("Failed reading backup state.json: {e}"))?;
-        let state: DeploymentState = serde_json::from_str(&state_text)
-            .map_err(|e| format!("Invalid backup state.json: {e}"))?;
+        let state: DeploymentState =
+            read_regular_json(&backup.join("state.json"), "reading backup state.json")?;
         if state.phase == "rolled-back" {
             return Err("This deployment was already rolled back".to_string());
         }
@@ -1287,8 +1377,11 @@ impl<'a> DeploymentManager<'a> {
         write_private_file(&target, &content, 0o600)
     }
 
-    pub fn verify_bundle(&self) -> Result<(Value, PathBuf), String> {
-        let manifest = read_json_value(&self.bundle.join("deployment.json"))?;
+    fn verify_bundle_preflight(&self) -> Result<(Value, PathBuf, String), String> {
+        let manifest: Value = read_regular_json(
+            &self.bundle.join("deployment.json"),
+            "reading deployment.json",
+        )?;
         let name = manifest
             .get("package")
             .and_then(Value::as_str)
@@ -1301,14 +1394,21 @@ impl<'a> DeploymentManager<'a> {
         let package = self.bundle.join(name);
         let meta = fs::symlink_metadata(&package)
             .map_err(|e| format!("Missing package {}: {e}", package.display()))?;
+        let is_hex64 = |digest: &str| {
+            digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        };
         let expected_sha = manifest
             .get("packageSha256")
             .and_then(Value::as_str)
-            .ok_or("Missing packageSha256 in deployment.json")?;
-        if meta.file_type().is_symlink()
-            || !meta.is_file()
-            || file_sha256(&package)? != expected_sha
-        {
+            .ok_or("Missing packageSha256 in deployment.json")?
+            .to_string();
+        if !is_hex64(&expected_sha) {
+            return Err("Invalid packageSha256 in deployment.json".to_string());
+        }
+        if meta.file_type().is_symlink() || !meta.is_file() {
             return Err("Package checksum mismatch".to_string());
         }
 
@@ -1321,10 +1421,13 @@ impl<'a> DeploymentManager<'a> {
                 .get("path")
                 .and_then(Value::as_str)
                 .ok_or("Missing input path")?;
-            let expected = item
+            let expected_input_sha = item
                 .get("sha256")
                 .and_then(Value::as_str)
                 .ok_or("Missing input sha256")?;
+            if !is_hex64(expected_input_sha) {
+                return Err(format!("Invalid input sha256 for {path_str}"));
+            }
             let resolved_input = self.path(path_str)?;
             let input_meta = fs::symlink_metadata(&resolved_input)
                 .map_err(|e| format!("Missing source configuration {path_str}: {e}"))?;
@@ -1333,11 +1436,12 @@ impl<'a> DeploymentManager<'a> {
                     "Refusing symlink or non-regular input file: {path_str}"
                 ));
             }
-            if file_sha256(&resolved_input)? != expected {
-                return Err(format!("Source configuration changed: {path_str}"));
-            }
         }
 
+        Ok((manifest, package, expected_sha))
+    }
+
+    fn verify_host_clean_for_first_install(&self) -> Result<(), String> {
         if run_unchecked(self.runner, "pacman", &["-Q", PACKAGE_NAME])?.status == 0 {
             return Err(
                 "This first-install tool refuses to overwrite an installed UCC package".to_string(),
@@ -1349,136 +1453,147 @@ impl<'a> DeploymentManager<'a> {
                     .to_string(),
             );
         }
+        Ok(())
+    }
 
+    pub fn verify_bundle(&self) -> Result<(Value, PathBuf), String> {
+        let (manifest, package, expected_sha) = self.verify_bundle_preflight()?;
+        if file_sha256(&package)? != expected_sha {
+            return Err("Package checksum mismatch".to_string());
+        }
+        if let Some(inputs) = manifest.get("inputs").and_then(Value::as_array) {
+            for item in inputs {
+                let path_str = item
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .ok_or("Missing input path")?;
+                let expected = item
+                    .get("sha256")
+                    .and_then(Value::as_str)
+                    .ok_or("Missing input sha256")?;
+                let resolved_input = self.path(path_str)?;
+                if file_sha256(&resolved_input)? != expected {
+                    return Err(format!("Source configuration changed: {path_str}"));
+                }
+            }
+        }
+        self.verify_host_clean_for_first_install()?;
         Ok((manifest, package))
     }
 
     pub fn install(&mut self) -> Result<PathBuf, String> {
-        let (manifest, package) = self.verify_bundle()?;
-        let expected_pkg_sha = manifest
-            .get("packageSha256")
-            .and_then(Value::as_str)
-            .ok_or("Missing packageSha256 in deployment.json")?;
+        let (manifest, package, expected_pkg_sha) = self.verify_bundle_preflight()?;
+        self.verify_host_clean_for_first_install()?;
         let pkg_filename = package.file_name().ok_or("Invalid package filename")?;
         let stamp = format_utc_stamp(unix_secs_now());
         let short_hash: String = expected_pkg_sha.chars().take(8).collect();
-        let backup = self
-            .path("/var/lib/ucc/deployments")?
-            .join(format!("{stamp}-{short_hash}"));
-        fs::create_dir_all(&backup)
-            .map_err(|e| format!("Failed creating backup {}: {e}", backup.display()))?;
-        set_dir_mode(&backup, 0o700)?;
-        self.backup = Some(backup.clone());
+        let deployments_root = self.path("/var/lib/ucc/deployments")?;
+        let backup = deployments_root.join(format!("{stamp}-{short_hash}"));
+        create_private_dir(&backup, "Failed creating backup")?;
 
         let private_package = backup.join(pkg_filename);
-        copy_private_regular_file(&package, &private_package)?;
-
-        let private_meta = fs::symlink_metadata(&private_package).map_err(|e| {
-            let _ = fs::remove_file(&private_package);
-            format!(
-                "Failed inspecting copied package {}: {e}",
-                private_package.display()
-            )
-        })?;
-        let copied_sha = match file_sha256(&private_package) {
-            Ok(sha) => sha,
-            Err(e) => {
-                let _ = fs::remove_file(&private_package);
-                return Err(e);
+        let private_caps = backup.join("capabilities.json");
+        let stage_result: Result<(), String> = (|| {
+            let copied_sha = copy_private_regular_file_with_sha256(&package, &private_package)?;
+            if copied_sha != expected_pkg_sha {
+                return Err("Package checksum mismatch".to_string());
             }
-        };
-        if private_meta.file_type().is_symlink()
-            || !private_meta.is_file()
-            || copied_sha != expected_pkg_sha
-        {
-            let _ = fs::remove_file(&private_package);
-            return Err("Copied package checksum mismatch".to_string());
-        }
+            copy_private_regular_file(&self.bundle.join("capabilities.json"), &private_caps)
+                .map_err(|e| format!("Failed staging capabilities.json: {e}"))?;
 
-        let mut units = BTreeMap::new();
-        for unit in OLD_UNITS.iter().chain(NEW_UNITS.iter()) {
-            let active = run_unchecked(self.runner, "systemctl", &["is-active", unit])?
-                .stdout
-                .trim()
-                .to_string();
-            let enabled = run_unchecked(self.runner, "systemctl", &["is-enabled", unit])?
-                .stdout
-                .trim()
-                .to_string();
-            units.insert((*unit).to_string(), UnitSnapshot { active, enabled });
-        }
-
-        self.state = Some(DeploymentState {
-            phase: "prepared".to_string(),
-            package: PACKAGE_NAME.to_string(),
-            manifest: manifest.clone(),
-            package_installed: false,
-            package_install_started: false,
-            services_touched: false,
-            units,
-        });
-
-        for dir_abs in ["/etc/tcc", "/etc/ucc"] {
-            let source = self.path(dir_abs)?;
-            if source.is_dir() {
-                copy_dir_recursive(&source, &backup.join(dir_abs.trim_start_matches('/')))?;
+            for dir_abs in ["/etc/tcc", "/etc/ucc"] {
+                let source = self.path(dir_abs)?;
+                if source.is_dir() {
+                    copy_dir_recursive(&source, &backup.join(dir_abs.trim_start_matches('/')))?;
+                }
             }
-        }
-        if let Some(inputs) = manifest.get("inputs").and_then(Value::as_array) {
-            let backup_inputs_root = backup.join("inputs");
-            fs::create_dir_all(&backup_inputs_root)
-                .map_err(|e| format!("mkdir backup inputs failed: {e}"))?;
-            set_dir_mode(&backup_inputs_root, 0o700)?;
-            let canonical_inputs_root = fs::canonicalize(&backup_inputs_root).map_err(|e| {
-                format!(
-                    "Failed resolving backup inputs dir {}: {e}",
-                    backup_inputs_root.display()
-                )
-            })?;
-            for item in inputs {
-                if let Some(p) = item.get("path").and_then(Value::as_str) {
-                    let rel = Self::sanitize_root_relative_path(p)?;
-                    let src = self.path(p)?;
-                    let src_meta = fs::symlink_metadata(&src)
-                        .map_err(|e| format!("Stat failed for {}: {e}", src.display()))?;
-                    if src_meta.file_type().is_symlink() || !src_meta.is_file() {
-                        return Err(format!(
-                            "Refusing to back up non-regular or symlink input: {p}"
-                        ));
-                    }
-                    let dst = backup_inputs_root.join(&rel);
-                    let mut cur = canonical_inputs_root.clone();
-                    for comp in rel.components() {
-                        cur.push(comp);
-                        if let Ok(meta) = fs::symlink_metadata(&cur) {
-                            if meta.file_type().is_symlink() {
+            if let Some(inputs) = manifest.get("inputs").and_then(Value::as_array) {
+                let backup_inputs_root = backup.join("inputs");
+                create_private_dir(&backup_inputs_root, "mkdir backup inputs failed")?;
+                let canonical_inputs_root = fs::canonicalize(&backup_inputs_root).map_err(|e| {
+                    format!(
+                        "Failed resolving backup inputs dir {}: {e}",
+                        backup_inputs_root.display()
+                    )
+                })?;
+                for item in inputs {
+                    if let Some(p) = item.get("path").and_then(Value::as_str) {
+                        let expected_sha = item
+                            .get("sha256")
+                            .and_then(Value::as_str)
+                            .ok_or("Missing input sha256")?;
+                        let rel = Self::sanitize_root_relative_path(p)?;
+                        let src = self.path(p)?;
+                        let dst = backup_inputs_root.join(&rel);
+                        let mut cur = canonical_inputs_root.clone();
+                        for comp in rel.components() {
+                            cur.push(comp);
+                            if let Ok(meta) = fs::symlink_metadata(&cur) {
+                                if meta.file_type().is_symlink() {
+                                    return Err(format!(
+                                        "Refusing to write backup through symlink: {}",
+                                        cur.display()
+                                    ));
+                                }
+                            }
+                        }
+                        if let Some(parent) = dst.parent() {
+                            fs::create_dir_all(parent)
+                                .map_err(|e| format!("mkdir backup input failed: {e}"))?;
+                            let canonical_parent = fs::canonicalize(parent).map_err(|e| {
+                                format!("Failed resolving backup parent {}: {e}", parent.display())
+                            })?;
+                            if !canonical_parent.starts_with(&canonical_inputs_root) {
                                 return Err(format!(
-                                    "Refusing to write backup through symlink: {}",
-                                    cur.display()
+                                    "Backup input destination escapes backup/inputs: {p}"
                                 ));
                             }
                         }
-                    }
-                    if let Some(parent) = dst.parent() {
-                        fs::create_dir_all(parent)
-                            .map_err(|e| format!("mkdir backup input failed: {e}"))?;
-                        let canonical_parent = fs::canonicalize(parent).map_err(|e| {
-                            format!("Failed resolving backup parent {}: {e}", parent.display())
-                        })?;
-                        if !canonical_parent.starts_with(&canonical_inputs_root) {
-                            return Err(format!(
-                                "Backup input destination escapes backup/inputs: {p}"
-                            ));
+                        let actual_sha = copy_private_regular_file_with_sha256(&src, &dst)
+                            .map_err(|e| {
+                                format!("Backup copy failed for {}: {e}", src.display())
+                            })?;
+                        if actual_sha != expected_sha {
+                            return Err(format!("Source configuration changed: {p}"));
                         }
                     }
-                    copy_private_regular_file(&src, &dst)
-                        .map_err(|e| format!("Backup copy failed for {}: {e}", src.display()))?;
                 }
             }
-        }
-        self.save()?;
 
-        let install_res = self.perform_install_steps(&private_package);
+            let mut units = BTreeMap::new();
+            for unit in OLD_UNITS.iter().chain(NEW_UNITS.iter()) {
+                let active = run_unchecked(self.runner, "systemctl", &["is-active", unit])?
+                    .stdout
+                    .trim()
+                    .to_string();
+                let enabled = run_unchecked(self.runner, "systemctl", &["is-enabled", unit])?
+                    .stdout
+                    .trim()
+                    .to_string();
+                units.insert((*unit).to_string(), UnitSnapshot { active, enabled });
+            }
+
+            self.backup = Some(backup.clone());
+            self.state = Some(DeploymentState {
+                phase: "prepared".to_string(),
+                package: PACKAGE_NAME.to_string(),
+                manifest: manifest.clone(),
+                package_installed: false,
+                package_install_started: false,
+                services_touched: false,
+                units,
+            });
+            self.save()
+        })();
+
+        if let Err(err) = stage_result {
+            let _ = fs::remove_dir_all(&backup);
+            self.backup = None;
+            self.state = None;
+            return Err(err);
+        }
+
+        let install_res = self.perform_install_steps(&private_package, &private_caps);
         if let Err(err) = install_res {
             if let Err(rb_err) = self.rollback() {
                 return Err(format!("{err}; ROLLBACK ERROR: {rb_err}"));
@@ -1489,7 +1604,7 @@ impl<'a> DeploymentManager<'a> {
         Ok(backup)
     }
 
-    fn perform_install_steps(&mut self, package: &Path) -> Result<(), String> {
+    fn perform_install_steps(&mut self, package: &Path, capabilities: &Path) -> Result<(), String> {
         let pkg_str = package.display().to_string();
         if let Some(state) = self.state.as_mut() {
             state.package_install_started = true;
@@ -1502,7 +1617,7 @@ impl<'a> DeploymentManager<'a> {
         }
         self.save()?;
 
-        let caps_str = self.bundle.join("capabilities.json").display().to_string();
+        let caps_str = capabilities.display().to_string();
         run_checked(
             self.runner,
             "/usr/lib/ucc/ucc-import-check",
@@ -1521,20 +1636,40 @@ impl<'a> DeploymentManager<'a> {
         }
         self.save()?;
 
+        let present_old_units: Vec<&str> = OLD_UNITS
+            .iter()
+            .copied()
+            .filter(|unit| {
+                self.state
+                    .as_ref()
+                    .and_then(|st| st.units.get(*unit))
+                    .is_none_or(|snap| {
+                        snap.active == "active"
+                            || (!snap.enabled.is_empty() && snap.enabled != "not-found")
+                    })
+            })
+            .collect();
         // Stop the old sleep hook first: its ExecStop may start tccd.
-        run_checked(self.runner, "systemctl", &["stop", OLD_UNITS[0]], &[])?;
-        run_checked(
-            self.runner,
-            "systemctl",
-            &["stop", OLD_UNITS[1], OLD_UNITS[2]],
-            &[],
-        )?;
-        run_checked(
-            self.runner,
-            "systemctl",
-            &["disable", OLD_UNITS[0], OLD_UNITS[1], OLD_UNITS[2]],
-            &[],
-        )?;
+        if present_old_units.contains(&OLD_UNITS[0]) {
+            run_checked(self.runner, "systemctl", &["stop", OLD_UNITS[0]], &[])?;
+        }
+        let other_old: Vec<&str> = present_old_units
+            .iter()
+            .copied()
+            .filter(|u| *u != OLD_UNITS[0])
+            .collect();
+        if !other_old.is_empty() {
+            let mut stop_args = Vec::with_capacity(other_old.len() + 1);
+            stop_args.push("stop");
+            stop_args.extend(other_old.iter().copied());
+            run_checked(self.runner, "systemctl", &stop_args, &[])?;
+        }
+        if !present_old_units.is_empty() {
+            let mut disable_args = Vec::with_capacity(present_old_units.len() + 1);
+            disable_args.push("disable");
+            disable_args.extend(present_old_units.iter().copied());
+            run_checked(self.runner, "systemctl", &disable_args, &[])?;
+        }
         run_checked(
             self.runner,
             "systemctl",
@@ -1634,21 +1769,55 @@ impl<'a> DeploymentManager<'a> {
         }
 
         if state.package_installed {
-            run_checked(
-                self.runner,
-                "pacman",
-                &["-R", "--noconfirm", PACKAGE_NAME],
-                &[],
-            )?;
+            if run_unchecked(self.runner, "pacman", &["-Q", PACKAGE_NAME])?.status == 0 {
+                run_checked(
+                    self.runner,
+                    "pacman",
+                    &["-R", "--noconfirm", PACKAGE_NAME],
+                    &[],
+                )?;
+            }
             let settings_dir = self.path("/etc/ucc")?;
             if settings_dir.exists() {
-                fs::rename(&settings_dir, backup.join("retired-ucc-settings"))
-                    .map_err(|e| format!("Failed retiring /etc/ucc during rollback: {e}"))?;
+                let retired = backup.join("retired-ucc-settings");
+                if !retired.exists() {
+                    if let Err(err) = fs::rename(&settings_dir, &retired) {
+                        if err.kind() == io::ErrorKind::CrossesDevices
+                            || err.raw_os_error() == Some(18)
+                        {
+                            let retired_tmp = backup.join(".retired-ucc-settings.tmp");
+                            if retired_tmp.exists() {
+                                fs::remove_dir_all(&retired_tmp).map_err(|e| {
+                                    format!("Failed clearing stale retired temp dir: {e}")
+                                })?;
+                            }
+                            if let Err(copy_err) = copy_dir_recursive(&settings_dir, &retired_tmp) {
+                                let _ = fs::remove_dir_all(&retired_tmp);
+                                return Err(copy_err);
+                            }
+                            fs::rename(&retired_tmp, &retired).map_err(|e| {
+                                let _ = fs::remove_dir_all(&retired_tmp);
+                                format!("Failed finalizing cross-device /etc/ucc backup: {e}")
+                            })?;
+                            fs::remove_dir_all(&settings_dir).map_err(|e| {
+                                format!("Failed removing /etc/ucc after cross-device copy: {e}")
+                            })?;
+                        } else {
+                            return Err(format!("Failed retiring /etc/ucc during rollback: {err}"));
+                        }
+                    }
+                } else {
+                    fs::remove_dir_all(&settings_dir)
+                        .map_err(|e| format!("Failed removing /etc/ucc on rollback retry: {e}"))?;
+                }
             }
             let previous = backup.join("etc/ucc");
             if previous.exists() {
                 copy_dir_recursive(&previous, &settings_dir)?;
             }
+            state.package_installed = false;
+            self.state = Some(state.clone());
+            self.save()?;
         }
 
         if state.services_touched {
@@ -1773,19 +1942,14 @@ impl<'a> DesktopTransition<'a> {
     }
 
     fn load(&self) -> Result<DesktopTransitionState, String> {
-        let text = fs::read_to_string(self.directory.join("state.json"))
-            .map_err(|e| format!("Failed reading transition state.json: {e}"))?;
-        serde_json::from_str(&text).map_err(|e| format!("Invalid transition state.json: {e}"))
+        read_regular_json(
+            &self.directory.join("state.json"),
+            "reading transition state.json",
+        )
     }
 
     pub fn quiesce(&self, source: &Path) -> Result<DesktopTransitionState, String> {
-        fs::create_dir(&self.directory).map_err(|e| {
-            format!(
-                "Failed creating state dir {}: {e}",
-                self.directory.display()
-            )
-        })?;
-        set_dir_mode(&self.directory, 0o700)?;
+        create_private_dir(&self.directory, "Failed creating state dir")?;
 
         let resolved_source = fs::canonicalize(source)
             .unwrap_or_else(|_| source.to_path_buf())
@@ -1803,8 +1967,7 @@ impl<'a> DesktopTransition<'a> {
                     fs::create_dir_all(parent)
                         .map_err(|e| format!("mkdir backup dir failed: {e}"))?;
                 }
-                fs::copy(&origin, &target)
-                    .map_err(|e| format!("Copy {} failed: {e}", origin.display()))?;
+                copy_regular_file_atomic(&origin, &target)?;
             }
         }
 
@@ -1869,6 +2032,23 @@ impl<'a> DesktopTransition<'a> {
         )?;
         run_checked(self.runner, "systemctl", &["--user", "daemon-reload"], &[])?;
 
+        let rollback_started = |units: &[(&str, bool)]| {
+            for (prev_unit, was_packaged) in units.iter().rev() {
+                if let Err(stop_err) =
+                    run_unchecked(self.runner, "systemctl", &["--user", "stop", prev_unit])
+                {
+                    eprintln!("warning: rollback stop {prev_unit} failed: {stop_err}");
+                }
+                if *was_packaged {
+                    if let Err(dis_err) =
+                        run_unchecked(self.runner, "systemctl", &["--user", "disable", prev_unit])
+                    {
+                        eprintln!("warning: rollback disable {prev_unit} failed: {dis_err}");
+                    }
+                }
+            }
+        };
+
         let mut started_units: Vec<(&str, bool)> = Vec::with_capacity(DESKTOP_ACTIVATE_UNITS.len());
         for unit in DESKTOP_ACTIVATE_UNITS {
             let has_packaged_unit = self
@@ -1876,41 +2056,33 @@ impl<'a> DesktopTransition<'a> {
                 .as_ref()
                 .is_some_and(|dir| dir.join(unit).is_file());
             let step_result = if has_packaged_unit {
-                run_checked(self.runner, "systemctl", &["--user", "enable", unit], &[]).and_then(
-                    |_| run_checked(self.runner, "systemctl", &["--user", "restart", unit], &[]),
-                )
+                match run_checked(self.runner, "systemctl", &["--user", "enable", unit], &[]) {
+                    Ok(_) => {
+                        started_units.push((unit, true));
+                        run_checked(self.runner, "systemctl", &["--user", "restart", unit], &[])
+                    }
+                    Err(e) => Err(e),
+                }
             } else {
                 let unit_flag = format!("--unit={unit}");
                 let bin_name = unit.strip_suffix(".service").unwrap_or(unit);
                 let bin_path = format!("/usr/bin/{bin_name}");
-                run_checked(
+                let res = run_checked(
                     self.runner,
                     "systemd-run",
                     &["--user", "--collect", &unit_flag, &bin_path],
                     &[],
-                )
+                );
+                if res.is_ok() {
+                    started_units.push((unit, false));
+                }
+                res
             };
             if let Err(err) = step_result {
-                // Roll back any units started earlier in this activation attempt.
-                for (prev_unit, was_packaged) in started_units.iter().rev() {
-                    if let Err(stop_err) =
-                        run_unchecked(self.runner, "systemctl", &["--user", "stop", prev_unit])
-                    {
-                        eprintln!("warning: rollback stop {prev_unit} failed: {stop_err}");
-                    }
-                    if *was_packaged {
-                        if let Err(dis_err) = run_unchecked(
-                            self.runner,
-                            "systemctl",
-                            &["--user", "disable", prev_unit],
-                        ) {
-                            eprintln!("warning: rollback disable {prev_unit} failed: {dis_err}");
-                        }
-                    }
-                }
+                // Roll back any units enabled or started in this activation attempt.
+                rollback_started(&started_units);
                 return Err(err);
             }
-            started_units.push((unit, has_packaged_unit));
         }
 
         for attempt in 0..self.poll_attempts {
@@ -1933,6 +2105,7 @@ impl<'a> DesktopTransition<'a> {
             }
         }
 
+        rollback_started(&started_units);
         Err("One or more UCC desktop clients failed to start".to_string())
     }
 
@@ -1948,32 +2121,24 @@ impl<'a> DesktopTransition<'a> {
                 stop_out.stderr.trim()
             );
         }
-        if let Some(dir) = &self.user_unit_dir {
-            let installed: Vec<&str> = DESKTOP_ACTIVATE_UNITS
-                .iter()
-                .copied()
-                .filter(|unit| dir.join(unit).is_file())
-                .collect();
-            if !installed.is_empty() {
-                let mut disable_args: Vec<&str> = vec!["--user", "disable"];
-                disable_args.extend(installed);
-                let disable_out = run_unchecked(self.runner, "systemctl", &disable_args)?;
-                if disable_out.status != 0 && !disable_out.stderr.trim().is_empty() {
-                    eprintln!(
-                        "warning: systemctl --user disable exited with {}: {}",
-                        disable_out.status,
-                        disable_out.stderr.trim()
-                    );
-                }
-                let reload_out =
-                    run_unchecked(self.runner, "systemctl", &["--user", "daemon-reload"])?;
-                if reload_out.status != 0 && !reload_out.stderr.trim().is_empty() {
-                    eprintln!(
-                        "warning: systemctl --user daemon-reload exited with {}: {}",
-                        reload_out.status,
-                        reload_out.stderr.trim()
-                    );
-                }
+        if self.user_unit_dir.is_some() && !DESKTOP_ACTIVATE_UNITS.is_empty() {
+            let mut disable_args: Vec<&str> = vec!["--user", "disable"];
+            disable_args.extend(DESKTOP_ACTIVATE_UNITS);
+            let disable_out = run_unchecked(self.runner, "systemctl", &disable_args)?;
+            if disable_out.status != 0 && !disable_out.stderr.trim().is_empty() {
+                eprintln!(
+                    "warning: systemctl --user disable exited with {}: {}",
+                    disable_out.status,
+                    disable_out.stderr.trim()
+                );
+            }
+            let reload_out = run_unchecked(self.runner, "systemctl", &["--user", "daemon-reload"])?;
+            if reload_out.status != 0 && !reload_out.stderr.trim().is_empty() {
+                eprintln!(
+                    "warning: systemctl --user daemon-reload exited with {}: {}",
+                    reload_out.status,
+                    reload_out.stderr.trim()
+                );
             }
         }
 
@@ -2198,6 +2363,7 @@ pub struct ParserCheckReport {
 }
 
 struct JsonScanner<'a> {
+    input: &'a str,
     bytes: &'a [u8],
     pos: usize,
 }
@@ -2205,6 +2371,7 @@ struct JsonScanner<'a> {
 impl<'a> JsonScanner<'a> {
     fn new(input: &'a str) -> Self {
         Self {
+            input,
             bytes: input.as_bytes(),
             pos: 0,
         }
@@ -2218,42 +2385,45 @@ impl<'a> JsonScanner<'a> {
         }
     }
 
-    fn parse_string(&mut self) -> Result<String, String> {
+    fn parse_string(&mut self) -> Result<std::borrow::Cow<'a, str>, String> {
         self.skip_ws();
         if self.bytes.get(self.pos) != Some(&b'"') {
             return Err("Expected JSON string".to_string());
         }
         self.pos += 1;
         let start = self.pos;
-        let mut decoded = String::new();
+        let mut decoded: Option<String> = None;
         let mut raw_from = start;
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
             if b == b'"' {
-                let tail = std::str::from_utf8(&self.bytes[raw_from..self.pos])
-                    .map_err(|_| "Invalid UTF-8 in JSON string".to_string())?;
-                decoded.push_str(tail);
+                let tail = &self.input[raw_from..self.pos];
                 self.pos += 1;
-                return Ok(decoded);
+                return Ok(match decoded {
+                    None => std::borrow::Cow::Borrowed(tail),
+                    Some(mut s) => {
+                        s.push_str(tail);
+                        std::borrow::Cow::Owned(s)
+                    }
+                });
             }
             if b == b'\\' {
-                let chunk = std::str::from_utf8(&self.bytes[raw_from..self.pos])
-                    .map_err(|_| "Invalid UTF-8 in JSON string".to_string())?;
-                decoded.push_str(chunk);
+                let buf = decoded.get_or_insert_with(String::new);
+                buf.push_str(&self.input[raw_from..self.pos]);
                 self.pos += 1;
                 let esc = *self
                     .bytes
                     .get(self.pos)
                     .ok_or("Unterminated escape in JSON string")?;
                 match esc {
-                    b'"' => decoded.push('"'),
-                    b'\\' => decoded.push('\\'),
-                    b'/' => decoded.push('/'),
-                    b'b' => decoded.push('\x08'),
-                    b'f' => decoded.push('\x0c'),
-                    b'n' => decoded.push('\n'),
-                    b'r' => decoded.push('\r'),
-                    b't' => decoded.push('\t'),
+                    b'"' => buf.push('"'),
+                    b'\\' => buf.push('\\'),
+                    b'/' => buf.push('/'),
+                    b'b' => buf.push('\x08'),
+                    b'f' => buf.push('\x0c'),
+                    b'n' => buf.push('\n'),
+                    b'r' => buf.push('\r'),
+                    b't' => buf.push('\t'),
                     b'u' => {
                         let hex = self
                             .bytes
@@ -2262,10 +2432,31 @@ impl<'a> JsonScanner<'a> {
                             .ok_or("Invalid unicode escape in JSON string")?;
                         let code = u32::from_str_radix(hex, 16)
                             .map_err(|_| "Invalid hex unicode escape in JSON".to_string())?;
-                        if let Some(ch) = char::from_u32(code) {
-                            decoded.push(ch);
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if self.bytes.get(self.pos + 5..self.pos + 7) != Some(b"\\u") {
+                                return Err("Unpaired UTF-16 high surrogate in JSON".to_string());
+                            }
+                            let low_hex = self
+                                .bytes
+                                .get(self.pos + 7..self.pos + 11)
+                                .and_then(|s| std::str::from_utf8(s).ok())
+                                .ok_or("Invalid unicode escape in JSON string")?;
+                            let low = u32::from_str_radix(low_hex, 16)
+                                .map_err(|_| "Invalid hex unicode escape in JSON".to_string())?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return Err("Invalid UTF-16 surrogate pair in JSON".to_string());
+                            }
+                            let combined = 0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
+                            if let Some(ch) = char::from_u32(combined) {
+                                buf.push(ch);
+                            }
+                            self.pos += 10;
+                        } else if let Some(ch) = char::from_u32(code) {
+                            buf.push(ch);
+                            self.pos += 4;
+                        } else {
+                            return Err("Unpaired UTF-16 low surrogate in JSON".to_string());
                         }
-                        self.pos += 4;
                     }
                     _ => return Err("Invalid escape in JSON string".to_string()),
                 }
@@ -2278,34 +2469,66 @@ impl<'a> JsonScanner<'a> {
         Err("Unterminated JSON string".to_string())
     }
 
-    fn scan_value(&mut self, path: &str, duplicates: &mut Vec<String>) -> Result<(), String> {
+    fn skip_string(&mut self) -> Result<(), String> {
+        self.skip_ws();
+        if self.bytes.get(self.pos) != Some(&b'"') {
+            return Err("Expected JSON string".to_string());
+        }
+        self.pos += 1;
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b'"' => {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                b'\\' => self.pos += 2,
+                _ => self.pos += 1,
+            }
+        }
+        Err("Unterminated JSON string".to_string())
+    }
+
+    fn scan_value(
+        &mut self,
+        path: &mut String,
+        duplicates: &mut Vec<String>,
+    ) -> Result<(), String> {
         self.skip_ws();
         let b = *self.bytes.get(self.pos).ok_or("Unexpected end of JSON")?;
         match b {
             b'{' => {
                 self.pos += 1;
                 self.skip_ws();
-                let mut seen = BTreeSet::new();
+                let mut seen: std::collections::HashSet<std::borrow::Cow<'a, str>> =
+                    std::collections::HashSet::new();
                 if self.bytes.get(self.pos) == Some(&b'}') {
                     self.pos += 1;
                     return Ok(());
                 }
+                let saved_len = path.len();
                 loop {
                     let key = self.parse_string()?;
-                    let child_path = if path.is_empty() {
-                        key.clone()
-                    } else {
-                        format!("{path}.{key}")
-                    };
-                    if !seen.insert(key) {
-                        duplicates.push(child_path.clone());
-                    }
+                    let is_dup = !seen.insert(key.clone());
                     self.skip_ws();
                     if self.bytes.get(self.pos) != Some(&b':') {
                         return Err("Expected ':' in JSON object".to_string());
                     }
                     self.pos += 1;
-                    self.scan_value(&child_path, duplicates)?;
+                    self.skip_ws();
+                    let next = self.bytes.get(self.pos).copied();
+                    let is_container = matches!(next, Some(b'{' | b'['));
+                    if is_dup || is_container {
+                        if !path.is_empty() {
+                            path.push('.');
+                        }
+                        path.push_str(&key);
+                        if is_dup {
+                            duplicates.push(path.clone());
+                        }
+                    }
+                    let res = self.scan_value(path, duplicates);
+                    path.truncate(saved_len);
+                    res?;
                     self.skip_ws();
                     match self.bytes.get(self.pos) {
                         Some(&b',') => self.pos += 1,
@@ -2324,10 +2547,17 @@ impl<'a> JsonScanner<'a> {
                     self.pos += 1;
                     return Ok(());
                 }
+                let saved_len = path.len();
                 let mut idx = 0_usize;
                 loop {
-                    let child_path = format!("{path}[{idx}]");
-                    self.scan_value(&child_path, duplicates)?;
+                    self.skip_ws();
+                    if matches!(self.bytes.get(self.pos), Some(b'{' | b'[')) {
+                        use std::fmt::Write as _;
+                        let _ = write!(path, "[{idx}]");
+                    }
+                    let res = self.scan_value(path, duplicates);
+                    path.truncate(saved_len);
+                    res?;
                     idx += 1;
                     self.skip_ws();
                     match self.bytes.get(self.pos) {
@@ -2340,10 +2570,7 @@ impl<'a> JsonScanner<'a> {
                     }
                 }
             }
-            b'"' => {
-                self.parse_string()?;
-                Ok(())
-            }
+            b'"' => self.skip_string(),
             b't' => {
                 if self.bytes.get(self.pos..self.pos + 4) == Some(b"true") {
                     self.pos += 4;
@@ -2369,7 +2596,6 @@ impl<'a> JsonScanner<'a> {
                 }
             }
             b'-' | b'0'..=b'9' => {
-                let start = self.pos;
                 while self.pos < self.bytes.len()
                     && matches!(
                         self.bytes[self.pos],
@@ -2378,10 +2604,6 @@ impl<'a> JsonScanner<'a> {
                 {
                     self.pos += 1;
                 }
-                let num_str = std::str::from_utf8(&self.bytes[start..self.pos])
-                    .map_err(|_| "Invalid JSON number".to_string())?;
-                serde_json::from_str::<Value>(num_str)
-                    .map_err(|e| format!("Invalid JSON number {num_str}: {e}"))?;
                 Ok(())
             }
             other => Err(format!("Unexpected JSON byte: {other}")),
@@ -2389,12 +2611,11 @@ impl<'a> JsonScanner<'a> {
     }
 }
 
-/// Scans a JSON string and returns a sorted list of duplicate object key paths.
-pub fn find_duplicate_json_keys(input: &str) -> Result<Vec<String>, String> {
-    let _: Value = serde_json::from_str(input).map_err(|e| format!("Invalid JSON syntax: {e}"))?;
+fn scan_duplicate_json_keys(input: &str) -> Result<Vec<String>, String> {
     let mut scanner = JsonScanner::new(input);
     let mut duplicates = Vec::new();
-    scanner.scan_value("", &mut duplicates)?;
+    let mut path_buf = String::new();
+    scanner.scan_value(&mut path_buf, &mut duplicates)?;
     scanner.skip_ws();
     if scanner.pos != scanner.bytes.len() {
         return Err("Trailing characters after JSON document".to_string());
@@ -2402,42 +2623,69 @@ pub fn find_duplicate_json_keys(input: &str) -> Result<Vec<String>, String> {
     Ok(duplicates)
 }
 
+/// Scans a JSON string and returns a list of duplicate object key paths.
+pub fn find_duplicate_json_keys(input: &str) -> Result<Vec<String>, String> {
+    serde_json::from_str::<serde::de::IgnoredAny>(input)
+        .map_err(|e| format!("Invalid JSON syntax: {e}"))?;
+    scan_duplicate_json_keys(input)
+}
+
 /// Verifies CycloneDX 1.5 SBOM structure and unique component PURLs.
 pub fn verify_cyclonedx_sbom_json(sbom_text: &str) -> Result<usize, String> {
-    let duplicates = find_duplicate_json_keys(sbom_text)?;
+    #[derive(Deserialize)]
+    struct SbomComponent<'a> {
+        #[serde(borrow)]
+        purl: Option<std::borrow::Cow<'a, str>>,
+    }
+    #[derive(Deserialize)]
+    struct SbomMetaComponent<'a> {
+        #[serde(borrow)]
+        name: Option<std::borrow::Cow<'a, str>>,
+    }
+    #[derive(Deserialize)]
+    struct SbomMetadata<'a> {
+        #[serde(borrow)]
+        component: Option<SbomMetaComponent<'a>>,
+    }
+    #[derive(Deserialize)]
+    struct SbomDoc<'a> {
+        #[serde(rename = "bomFormat", borrow)]
+        bom_format: Option<std::borrow::Cow<'a, str>>,
+        #[serde(rename = "specVersion", borrow)]
+        spec_version: Option<std::borrow::Cow<'a, str>>,
+        #[serde(borrow)]
+        metadata: Option<SbomMetadata<'a>>,
+        #[serde(borrow)]
+        components: Option<Vec<SbomComponent<'a>>>,
+    }
+
+    let doc: SbomDoc<'_> =
+        serde_json::from_str(sbom_text).map_err(|e| format!("Invalid JSON syntax: {e}"))?;
+    let duplicates = scan_duplicate_json_keys(sbom_text)?;
     if !duplicates.is_empty() {
         return Err(format!("Duplicate keys in SBOM JSON: {duplicates:?}"));
     }
-    let val: Value =
-        serde_json::from_str(sbom_text).map_err(|e| format!("Invalid SBOM JSON: {e}"))?;
-    if val.get("bomFormat").and_then(Value::as_str) != Some("CycloneDX")
-        || val.get("specVersion").and_then(Value::as_str) != Some("1.5")
+    if doc.bom_format.as_deref() != Some("CycloneDX") || doc.spec_version.as_deref() != Some("1.5")
     {
         return Err("SBOM missing CycloneDX 1.5 header".to_string());
     }
-    if val
-        .get("metadata")
-        .and_then(|m| m.get("component"))
-        .and_then(|c| c.get("name"))
-        .and_then(Value::as_str)
+    if doc
+        .metadata
+        .as_ref()
+        .and_then(|m| m.component.as_ref())
+        .and_then(|c| c.name.as_deref())
         != Some("ucc-rusted")
     {
         return Err("SBOM metadata.component.name must be ucc-rusted".to_string());
     }
-    let components = val
-        .get("components")
-        .and_then(Value::as_array)
-        .ok_or("SBOM missing components array")?;
+    let components = doc.components.ok_or("SBOM missing components array")?;
     if components.is_empty() {
         return Err("SBOM components array must not be empty".to_string());
     }
-    let mut seen_purls = BTreeSet::new();
-    for comp in components {
-        let purl = comp
-            .get("purl")
-            .and_then(Value::as_str)
-            .ok_or("SBOM component missing purl")?;
-        if !seen_purls.insert(purl.to_string()) {
+    let mut seen_purls: BTreeSet<&str> = BTreeSet::new();
+    for comp in &components {
+        let purl = comp.purl.as_deref().ok_or("SBOM component missing purl")?;
+        if !seen_purls.insert(purl) {
             return Err(format!("Duplicate SBOM purl: {purl}"));
         }
     }

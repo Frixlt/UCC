@@ -17,8 +17,9 @@ jobs:
   docs-hygiene:
     name: Repo hygiene, shellcheck, SPDX & JSON validation
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Verify no ignored files are tracked in Git
         run: |
           TRACKED_IGNORED="$(git ls-files -ci --exclude-standard)"
@@ -95,14 +96,15 @@ jobs:
   security-audit:
     name: Security & dependency audit (cargo-audit & cargo-deny)
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@v1
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: "1.99.1"
       - name: Install cargo-audit and cargo-deny
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: cargo-audit,cargo-deny
       - name: Run cargo audit
@@ -113,16 +115,14 @@ jobs:
   uwcc-kernel-uapi:
     name: uwcc-rs UAPI ABI (C11/C++20), no_std tests & packaging
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@v1
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: "1.99.1"
           components: rustfmt
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: uwcc-kernel-uapi
       - name: Verify C11 & C++20 UAPI ABI layout and ioctl definitions
         run: |
           gcc -std=gnu11 -Wall -Wextra -Werror -pedantic -x c - -o /tmp/uwcc_uapi_abi << 'EOF'
@@ -161,8 +161,6 @@ jobs:
           /tmp/uwcc_ring_buffer_test
           rustc --edition 2021 --test kernel/uwcc-rs/src/validation.rs -o /tmp/uwcc_validation_test
           /tmp/uwcc_validation_test
-      - name: Verify userspace <-> kernel UWCC ABI tests
-        run: cargo test -p ucc-hardware --locked --test uwcc_backend
       - name: Verify Arch PKGBUILD, DKMS, udev, modprobe & modules-load configs
         run: |
           bash -n kernel/uwcc-rs/packaging/arch/PKGBUILD
@@ -180,37 +178,54 @@ jobs:
           grep -qx 'uwcc_rs' kernel/uwcc-rs/modules-load/uwcc_rs.conf
 
   rust-primary:
-    name: rust fmt, clippy, tests & interop (1.99.1)
+    name: rust fmt, clippy & tests (1.99.1)
     runs-on: ubuntu-24.04
+    timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Install D-Bus runtime
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends dbus
+        run: |
+          if ! command -v dbus-run-session >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends dbus
+          fi
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@v1
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: "1.99.1"
           components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: rust-primary-1.99.1
-      - name: Check manifest version parity
-        run: cargo run -p xtask --locked -- check-versions
       - name: Format check
         run: cargo fmt --all -- --check
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: rust-primary-1.99.1
+      - name: Check manifest version parity
+        run: cargo run -p xtask --locked -- check-versions
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Workspace tests
         run: dbus-run-session -- sh -c 'cargo test --workspace --locked --no-fail-fast'
+
+  rust-interop-fixtures:
+    name: rust interop test fixtures (1.99.1)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.99.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: rust-interop-fixtures-1.99.1
       - name: Build interop_daemon & ucc-import-check test fixtures
         run: |
-          cargo build -p uccd --example interop_daemon --locked
-          cargo build -p uccd --bin ucc-import-check --locked
+          cargo build -p uccd --example interop_daemon --bin ucc-import-check --locked
           mkdir -p ci-interop
           cp target/debug/examples/interop_daemon ci-interop/interop_daemon
           cp target/debug/ucc-import-check ci-interop/ucc-import-check
       - name: Upload Rust test fixtures
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: interop-daemon
           path: ci-interop/
@@ -220,15 +235,26 @@ jobs:
   rust-msrv:
     name: rust MSRV tests (1.89.0)
     runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      # Override repo rust-toolchain.toml so rustup actually runs Rust 1.89.0.
+      RUSTUP_TOOLCHAIN: "1.89.0"
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Install D-Bus runtime
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends dbus
+        run: |
+          if ! command -v dbus-run-session >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends dbus
+          fi
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@v1
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: "1.89.0"
-      - uses: Swatinem/rust-cache@v2
+      - name: Verify active MSRV toolchain
+        run: |
+          rustc --version
+          rustc --version | grep -q '^rustc 1\.89\.0 '
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: rust-msrv-1.89.0
       - name: Workspace tests (MSRV)
@@ -236,14 +262,17 @@ jobs:
 
   build:
     name: cmake (${{ matrix.build_type }})
-    needs: [rust-primary]
+    needs: [rust-interop-fixtures]
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     container:
       image: invent-registry.kde.org/neon/docker-images/plasma:unstable
       options: --user root
     env:
       XDG_RUNTIME_DIR: /tmp/ucc-ci-runtime
       CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_NOHASHDIR: "true"
     strategy:
       fail-fast: false
       matrix:
@@ -268,17 +297,15 @@ jobs:
             libxcb1-dev \
             dbus gjs nodejs python3 fonts-dejavu-core
 
-      - uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Restore ccache
-        uses: hendrikmuhs/ccache-action@v1.2
+        uses: hendrikmuhs/ccache-action@e91f31892a1d1b8c44424b1a94c0b7f52d337168 # v1.2
         with:
           key: cmake-${{ matrix.build_type }}
 
       - name: Download prebuilt interop_daemon
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: interop-daemon
           path: ci-interop
@@ -325,11 +352,9 @@ jobs:
             -DUCC_WERROR=ON \
             -DUCC_PACKAGE_RUST_RUNTIME=ON \
             -DBUILD_TESTS=ON
-          runuser -u ucc-ci -- cmake --build build-rust-runtime --parallel "$(nproc)"
+          runuser -u ucc-ci -- cmake --build build-rust-runtime --parallel "$(nproc)" --target ucc-gui test_gui_instance
           runuser -u ucc-ci -- bash scripts/check_gui_ldd.sh build-rust-runtime/bin/ucc-gui
-          runuser -u ucc-ci -- env UCC_INTEROP_DAEMON_BIN="$GITHUB_WORKSPACE/ci-interop/interop_daemon" \
-            UCC_IMPORT_CHECK_BIN="$GITHUB_WORKSPACE/ci-interop/ucc-import-check" \
-            ctest --test-dir build-rust-runtime --output-on-failure --parallel "$(nproc)"
+          runuser -u ucc-ci -- ctest --test-dir build-rust-runtime -R "^(test_gui_instance|test_gui_ldd_invariants)$" --output-on-failure
 
       - name: Verify read-only preview build (UCC_READ_ONLY_PREVIEW=ON)
         if: matrix.build_type == 'RelWithDebInfo'
@@ -348,7 +373,7 @@ jobs:
 
       - name: Upload compile_commands.json
         if: matrix.build_type == 'RelWithDebInfo'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: compile-commands
           path: build/compile_commands.json

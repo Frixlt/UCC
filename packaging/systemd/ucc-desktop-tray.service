@@ -11,10 +11,13 @@ Type=simple
 ExecStart=/usr/bin/ucc-desktop-tray
 Restart=on-failure
 RestartSec=3s
-NoNewPrivileges=yes
-PrivateTmp=yes
-LockPersonality=yes
-RestrictNamespaces=yes
+# PrivateTmp=yes is intentionally omitted: isolating /tmp hides /tmp/.X11-unix/X*
+# for spawned ucc-gui on X11/XWayland and fails without unprivileged user namespaces.
+# NoNewPrivileges=yes, LockPersonality=yes, and RestrictNamespaces=yes are
+# intentionally omitted: under `systemd --user`, seccomp-based directives implicitly
+# enable PR_SET_NO_NEW_PRIVS=1, which is inherited by child ucc-gui processes
+# (breaking pkexec / polkit-agent-helper-1) and RestrictNamespaces=yes breaks
+# sandboxed browsers/Flatpaks opened via QDesktopServices::openUrl().
 
 [Install]
 WantedBy=graphical-session.target

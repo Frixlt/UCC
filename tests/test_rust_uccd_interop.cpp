@@ -198,6 +198,8 @@ private:
         return false;
       }
     }
+    qWarning() << "Timed out waiting for mock D-Bus daemon READY; stdout=" << out
+               << "stderr=" << m_mockDaemon->readAllStandardError();
     return false;
   }
 
@@ -257,6 +259,13 @@ private slots:
     QVERIFY2(QFileInfo::exists(m_daemonBin) && QFileInfo(m_daemonBin).isExecutable(),
              "UCC_INTEROP_DAEMON_BIN must point to an executable binary");
     QVERIFY2(startDaemon(), "Rust interop_daemon failed to start");
+  }
+
+  void init()
+  {
+    if (!m_daemon || m_daemon->state() != QProcess::Running) {
+      QVERIFY2(startDaemon(), "Rust interop_daemon failed to restart");
+    }
   }
 
   void cleanupTestCase()
@@ -497,12 +506,7 @@ private slots:
     }
 
     stopDaemon();
-    const auto restoreRustDaemon = qScopeGuard([this] {
-      stopMockDaemon();
-      if (!startDaemon()) {
-        qWarning() << "Failed to restart Rust interop_daemon after mock RPM test";
-      }
-    });
+    const auto restoreRustDaemon = qScopeGuard([this] { stopMockDaemon(); });
 
     QVERIFY2(startMockDaemon(), "Mock D-Bus daemon failed to start");
     ucc::UccdClient mockClient;
@@ -539,12 +543,7 @@ private slots:
     }
 
     stopDaemon();
-    const auto restoreRustDaemon = qScopeGuard([this] {
-      stopMockDaemon();
-      if (!startDaemon()) {
-        qWarning() << "Failed to restart Rust interop_daemon after mock sysinfo test";
-      }
-    });
+    const auto cleanupMockDaemon = qScopeGuard([this] { stopMockDaemon(); });
 
     QVERIFY2(startMockDaemon(), "Mock D-Bus daemon failed to start");
     ucc::UccdClient mockClient;

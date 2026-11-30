@@ -6,6 +6,11 @@ TEST_BIN="${1:?usage: run_rust_interop_test.sh <test-binary> <source-dir>}"
 SOURCE_DIR="${2:?usage: run_rust_interop_test.sh <test-binary> <source-dir>}"
 shift 2
 
+# shellcheck source=tests/lib_test_env.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib_test_env.sh"
+
+ucc_require_private_bus
+
 ORIG_HOME="${HOME:-}"
 if [[ -z "${CARGO_HOME:-}" && -n "$ORIG_HOME" ]]; then
   export CARGO_HOME="$ORIG_HOME/.cargo"
@@ -17,28 +22,49 @@ if [[ -n "$ORIG_HOME" && -d "$ORIG_HOME/.cargo/bin" ]]; then
   export PATH="$ORIG_HOME/.cargo/bin:$PATH"
 fi
 
-test_home=$(mktemp -d)
-trap 'rm -rf "$test_home"' EXIT
-export HOME="$test_home" \
-  XDG_CONFIG_HOME="$test_home/.config" \
-  XDG_DATA_HOME="$test_home/.local/share" \
-  XDG_STATE_HOME="$test_home/.local/state" \
-  XDG_CACHE_HOME="$test_home/.cache"
-export DBUS_SYSTEM_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS"
-export GIO_USE_VFS=local
+ucc_setup_isolated_home
 
-TARGET_DIR="${CARGO_TARGET_DIR:-$SOURCE_DIR/target}"
-DAEMON_BIN="${UCC_INTEROP_DAEMON_BIN:-$TARGET_DIR/debug/examples/interop_daemon}"
-if [[ ! -x "$DAEMON_BIN" ]]; then
-  if command -v cargo >/dev/null 2>&1; then
-    if ! cargo build --manifest-path "$SOURCE_DIR/Cargo.toml" -p uccd --example interop_daemon --locked --offline; then
-      echo "Offline cargo build of interop_daemon failed (possibly an empty CARGO_HOME cache)." >&2
-      echo "Provide a prebuilt binary via UCC_INTEROP_DAEMON_BIN=/path/to/interop_daemon or pre-populate Cargo cache." >&2
+TARGET_DIR="$(ucc_resolve_cargo_target_dir "$SOURCE_DIR")"
+TRIPLE_SUB="$(ucc_cargo_triple_sub)"
+
+if [[ -n "${UCC_INTEROP_DAEMON_BIN:-}" ]]; then
+  if [[ ! -x "$UCC_INTEROP_DAEMON_BIN" ]]; then
+    echo "ERROR: UCC_INTEROP_DAEMON_BIN is set to '$UCC_INTEROP_DAEMON_BIN', which is not an executable file." >&2
+    exit 1
+  fi
+  DAEMON_BIN="$UCC_INTEROP_DAEMON_BIN"
+else
+  DAEMON_BIN="$TARGET_DIR${TRIPLE_SUB}/debug/examples/interop_daemon"
+  if [[ ! -x "$DAEMON_BIN" ]]; then
+    if command -v cargo >/dev/null 2>&1; then
+      mkdir -p "$TARGET_DIR"
+      build_daemon() {
+        if [[ ! -x "$DAEMON_BIN" ]]; then
+          local cargo_args=(build --manifest-path "$SOURCE_DIR/Cargo.toml" --target-dir "$TARGET_DIR" -p uccd --example interop_daemon --locked)
+          if [[ "${UCC_CARGO_OFFLINE:-1}" == "1" ]]; then
+            cargo_args+=(--offline)
+          fi
+          (cd "$SOURCE_DIR" && cargo "${cargo_args[@]}")
+        fi
+      }
+      if command -v flock >/dev/null 2>&1; then
+        if ! (
+          flock -x 9
+          build_daemon
+        ) 9>"$TARGET_DIR/.ucc-cargo-build.lock"; then
+          echo "Offline cargo build of interop_daemon failed (possibly an empty CARGO_HOME cache)." >&2
+          echo "Provide a prebuilt binary via UCC_INTEROP_DAEMON_BIN=/path/to/interop_daemon or pre-populate Cargo cache." >&2
+          exit 1
+        fi
+      elif ! build_daemon; then
+        echo "Offline cargo build of interop_daemon failed (possibly an empty CARGO_HOME cache)." >&2
+        echo "Provide a prebuilt binary via UCC_INTEROP_DAEMON_BIN=/path/to/interop_daemon or pre-populate Cargo cache." >&2
+        exit 1
+      fi
+    else
+      echo "Cargo not found and no prebuilt UCC_INTEROP_DAEMON_BIN provided." >&2
       exit 1
     fi
-  else
-    echo "Cargo not found and no prebuilt UCC_INTEROP_DAEMON_BIN provided." >&2
-    exit 1
   fi
 fi
 

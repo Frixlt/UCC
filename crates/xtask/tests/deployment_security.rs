@@ -51,10 +51,13 @@ fn r14_version_is_monotonic_above_0_3_0_for_same_pkgname_packages() {
         .expect("debian/changelog header must contain ')'");
     let raw_version = &first_line[start + 1..start + 1 + end];
 
-    let has_epoch = raw_version.contains(':');
-    let parsed = parse_semver_triple(raw_version);
+    let (epoch, version_part) = match raw_version.split_once(':') {
+        Some((ep, rest)) => (ep.parse::<u64>().unwrap_or(0), rest),
+        None => (0, raw_version),
+    };
+    let parsed = parse_semver_triple(version_part);
     assert!(
-        has_epoch || parsed > (0, 3, 0),
+        epoch > 0 || parsed > (0, 3, 0),
         "R14: debian/changelog top version '{raw_version}' is not monotonic above previous 0.3.0 for same-pkgname package `ucc`"
     );
 }
@@ -67,18 +70,55 @@ fn r15_debian_control_does_not_require_removed_policykit_1_only() {
     let control = fs::read_to_string(&control_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", control_path.display()));
 
-    let depends_start = control
-        .find("Depends:")
-        .expect("debian/control must contain Depends: field");
-    let depends_section = control[depends_start..]
-        .split("\nDescription:")
-        .next()
-        .unwrap_or(&control[depends_start..]);
+    let pkg_stanza = control
+        .split("\n\n")
+        .find(|stanza| stanza.lines().any(|line| line.trim() == "Package: ucc"))
+        .expect("debian/control must contain a `Package: ucc` binary stanza");
 
+    let mut depends_value = String::new();
+    let mut in_depends = false;
+    for line in pkg_stanza.lines() {
+        if let Some(rest) = line.strip_prefix("Depends:") {
+            in_depends = true;
+            depends_value.push_str(rest.trim());
+        } else if in_depends && (line.starts_with(' ') || line.starts_with('\t')) {
+            depends_value.push(' ');
+            depends_value.push_str(line.trim());
+        } else if in_depends {
+            break;
+        }
+    }
     assert!(
-        depends_section.contains("polkitd"),
-        "R15: debian/control Depends must include `polkitd` (e.g. `polkitd | policykit-1`) instead of removed bare `policykit-1`; got:\n{depends_section}"
+        !depends_value.is_empty(),
+        "R15: `Package: ucc` stanza in debian/control must declare a non-empty Depends: field"
     );
+
+    let dep_items: Vec<&str> = depends_value
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .collect();
+    let has_polkitd = dep_items.iter().any(|item| {
+        item.split('|')
+            .map(|alt| alt.split_whitespace().next().unwrap_or(""))
+            .any(|pkg| pkg == "polkitd")
+    });
+    assert!(
+        has_polkitd,
+        "R15: `Package: ucc` Depends must include `polkitd`, got: {depends_value}"
+    );
+    for item in &dep_items {
+        let alts: Vec<&str> = item
+            .split('|')
+            .map(|alt| alt.split_whitespace().next().unwrap_or(""))
+            .collect();
+        if alts.contains(&"policykit-1") {
+            assert!(
+                alts.contains(&"polkitd"),
+                "R15: `Package: ucc` Depends must not require bare `policykit-1` without `polkitd |`: {item}"
+            );
+        }
+    }
 }
 
 /// R16: `crates/xtask/src/maintenance.rs` must use `ucc-rusted` (not legacy `frixit-control-center`)
@@ -113,13 +153,45 @@ fn r17_release_workflow_verifies_git_tag_matches_manifest_version() {
     let workflow = fs::read_to_string(&workflow_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", workflow_path.display()));
 
-    let references_tag = workflow.contains("GITHUB_REF_NAME")
-        || workflow.contains("github.ref_name")
-        || workflow.contains("--tag")
-        || workflow.contains("EXPECTED_VERSION");
+    let verify_pos = workflow
+        .find("\n  verify:\n")
+        .expect("R17: release.yml must define a verify job");
+    let dist_pos = workflow
+        .find("\n  dist:\n")
+        .expect("R17: release.yml must define a dist job");
+    let verify_block = &workflow[verify_pos..dist_pos];
+    let dist_block = &workflow[dist_pos..];
+
+    let checks_tag = |block: &str| {
+        block.contains("GITHUB_REF_NAME")
+            || block.contains("github.ref_name")
+            || block.contains("--tag")
+            || block.contains("EXPECTED_VERSION")
+    };
     assert!(
-        references_tag,
-        "R17: .github/workflows/release.yml must validate the git tag against Cargo.toml manifest version"
+        checks_tag(verify_block),
+        "R17: release.yml verify job must validate the git tag against Cargo.toml manifest version"
+    );
+    assert!(
+        dist_block.contains("needs: [verify]")
+            || dist_block.contains("needs: verify")
+            || checks_tag(dist_block),
+        "R17: release.yml dist job must depend on verify or validate the git tag itself"
+    );
+    assert!(
+        dist_block.contains("needs: [verify]") || dist_block.contains("needs: verify"),
+        "R17: release.yml dist job must gate artifact upload on verify via needs: [verify]"
+    );
+    assert!(
+        !workflow.contains("fetch-depth: 0"),
+        "release.yml should use default shallow checkout instead of full-history fetch-depth: 0"
+    );
+    let win_check =
+        fs::read_to_string(workspace_root().join(".github/workflows/windows-check.yml"))
+            .expect("read windows-check.yml");
+    assert!(
+        !win_check.contains("gcc-mingw-w64"),
+        "windows-check.yml should not install unused gcc-mingw-w64 for cargo check"
     );
 }
 
@@ -165,6 +237,51 @@ fn r23_build_verification_checks_all_workspace_members_including_session_agent()
             assert!(
                 bv_src.contains(&quoted),
                 "R23: crates/xtask/tests/build_verification.rs omits workspace member {quoted}"
+            );
+        }
+    }
+}
+
+/// CI MSRV job must override `rust-toolchain.toml` via `RUSTUP_TOOLCHAIN`,
+/// and all GitHub Actions `uses:` references across `.github/workflows/*.yml` must be SHA-pinned.
+#[test]
+fn ci_workflows_pin_actions_by_sha_and_enforce_real_msrv_toolchain() {
+    let workflows_dir = workspace_root().join(".github/workflows");
+    let build_yml = fs::read_to_string(workflows_dir.join("build.yml"))
+        .expect("read .github/workflows/build.yml");
+    assert!(
+        build_yml.contains("RUSTUP_TOOLCHAIN: \"1.89.0\""),
+        ".github/workflows/build.yml rust-msrv job must set RUSTUP_TOOLCHAIN to override rust-toolchain.toml"
+    );
+
+    for entry in fs::read_dir(&workflows_dir).expect("read .github/workflows") {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) != Some("yml") {
+            continue;
+        }
+        let content = fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        for (idx, line) in content.lines().enumerate() {
+            let trimmed = line.trim();
+            let Some(rest) = trimmed
+                .strip_prefix("uses:")
+                .or_else(|| trimmed.strip_prefix("- uses:"))
+            else {
+                continue;
+            };
+            let spec = rest.split_whitespace().next().unwrap_or("");
+            let Some((_, rev)) = spec.split_once('@') else {
+                panic!(
+                    "{}:{} uses entry missing '@<sha>': {trimmed}",
+                    path.display(),
+                    idx + 1
+                );
+            };
+            assert!(
+                rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit()),
+                "{}:{} action must be pinned to a 40-char commit SHA, got: {spec}",
+                path.display(),
+                idx + 1
             );
         }
     }

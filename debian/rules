@@ -3,9 +3,19 @@
 
 export DEB_BUILD_MAINT_OPTIONS = hardening=+all
 RUST_TARGET_DIR = $(CURDIR)/target/deb
+CARGO_OFFLINE_FLAGS := $(if $(wildcard $(CURDIR)/vendor),--offline,)
+CARGO_JOBS_FLAGS :=
+ifneq (,$(filter parallel=%,$(DEB_BUILD_OPTIONS)))
+  CARGO_JOBS_FLAGS := -j $(patsubst parallel=%,%,$(filter parallel=%,$(DEB_BUILD_OPTIONS)))
+endif
+export RUSTFLAGS := $(RUSTFLAGS) --remap-path-prefix=$(CURDIR)=. --remap-path-prefix=$(or $(CARGO_HOME),$(HOME)/.cargo)=/cargo
 
 %:
 	dh $@ -Scmake
+
+override_dh_auto_clean:
+	dh_auto_clean
+	rm -rf "$(RUST_TARGET_DIR)"
 
 override_dh_auto_configure:
 	dh_auto_configure -- \
@@ -18,7 +28,7 @@ override_dh_auto_configure:
 
 override_dh_auto_build:
 	dh_auto_build
-	cargo build --workspace --release --locked --offline --bins --target-dir "$(RUST_TARGET_DIR)"
+	cargo build --workspace --release --locked $(CARGO_OFFLINE_FLAGS) $(CARGO_JOBS_FLAGS) --bins --target-dir "$(RUST_TARGET_DIR)"
 
 override_dh_auto_install:
 	dh_auto_install --destdir=$(CURDIR)/debian/tmp
@@ -28,8 +38,8 @@ override_dh_auto_install:
 	chmod 755 debian/tmp/etc/ucc
 
 override_dh_installsystemd:
-	dh_installsystemd --name=uccd
-	dh_installsystemd --no-start --name=uccd-sleep
+	dh_installsystemd uccd.service
+	dh_installsystemd --no-start uccd-sleep.service
 
 override_dh_installsystemduser:
 	dh_installsystemduser --no-enable --no-start
