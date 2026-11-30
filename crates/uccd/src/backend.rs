@@ -481,6 +481,7 @@ pub struct LiveUccdBackend {
     pub(super) ctgp_write_seq: AtomicU64,
     pub(super) ctgp_commit_seq: AtomicU64,
     pub(super) kb_write_seq: AtomicU64,
+    pub(super) kb_hw_writer_seq: AtomicU64,
     pub(super) kb_settings_commit_seq: AtomicU64,
     pub(super) kb_direct_commit_seq: AtomicU64,
     pub(super) last_direct_kb_snapshot: Mutex<Option<lighting_power::KeyboardRollbackSnapshot>>,
@@ -705,6 +706,7 @@ impl LiveUccdBackend {
             ctgp_write_seq: AtomicU64::new(0),
             ctgp_commit_seq: AtomicU64::new(0),
             kb_write_seq: AtomicU64::new(0),
+            kb_hw_writer_seq: AtomicU64::new(0),
             kb_settings_commit_seq: AtomicU64::new(0),
             kb_direct_commit_seq: AtomicU64::new(0),
             last_direct_kb_snapshot: Mutex::new(None),
@@ -1907,6 +1909,7 @@ impl LiveUccdBackend {
     /// Restores lightbar idle state and experimental mode-button intercept on resume from sleep
     /// without repeating welcome animation (`ISSUE-04`).
     pub fn on_system_resume(&self) {
+        self.lock_mutex(&self.telemetry).reset_energy_baselines();
         self.cooler_suspending.store(false, Ordering::SeqCst);
         self.lock_mutex(&self.cooler_controller)
             .on_prepare_for_sleep(false);

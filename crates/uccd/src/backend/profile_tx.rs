@@ -1064,7 +1064,17 @@ impl LiveUccdBackend {
                 repair_ok = false;
             }
         } else if undo.wrote_kb {
-            if let Some(prev) = latest.hw_kb.as_ref().or(undo.prev_kb.as_ref()) {
+            let direct_kb_committed =
+                self.kb_direct_commit_seq.load(Ordering::SeqCst) != undo.pre_kb_direct_commit_seq;
+            let kb_target = if direct_kb_committed {
+                latest
+                    .hw_kb
+                    .clone()
+                    .or_else(|| self.lock_mutex(&self.last_direct_kb_snapshot).clone())
+            } else {
+                latest.hw_kb.clone().or_else(|| undo.prev_kb.clone())
+            };
+            if let Some(ref prev) = kb_target {
                 if !self.restore_keyboard_rollback(prev, None) {
                     warn!("reconcile: restore_keyboard_rollback failed");
                     repair_ok = false;

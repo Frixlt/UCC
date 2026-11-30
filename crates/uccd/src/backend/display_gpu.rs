@@ -2372,8 +2372,24 @@ impl LiveUccdBackend {
             },
         );
         if !persisted {
-            if self.restore_ctgp_baseline(prev_hw_offset, None) {
-                *self.lock_mutex(&self.nvidia_power_offset) = prev_mem_offset;
+            let restored = self.restore_ctgp_baseline(prev_hw_offset, None);
+            if restored {
+                *self.lock_mutex(&self.nvidia_power_offset) = prev_mem_offset.or(prev_hw_offset);
+            }
+            {
+                let mut baselines = self.lock_mutex(&self.in_flight_ctgp_baselines);
+                self.ctgp_commit_seq.fetch_add(1, Ordering::SeqCst);
+                if restored {
+                    if let Some(prev) = prev_hw_offset {
+                        for (_, base) in baselines.iter_mut() {
+                            *base = prev;
+                        }
+                    } else {
+                        baselines.clear();
+                    }
+                } else {
+                    baselines.clear();
+                }
             }
             return false;
         }
