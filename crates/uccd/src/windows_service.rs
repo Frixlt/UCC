@@ -290,6 +290,7 @@ impl<R: ServiceStatusReporter> ServiceLifecycle<R> {
         self.reporter.report_status(&report)?;
         self.state = ServiceState::StartPending;
         self.checkpoint = 1;
+        self.last_win32_exit_code = 0;
         Ok(())
     }
 
@@ -430,7 +431,11 @@ impl<R: ServiceStatusReporter> ServiceLifecycle<R> {
                     state: self.state,
                     checkpoint: self.checkpoint,
                     wait_hint_ms,
-                    win32_exit_code: self.last_win32_exit_code,
+                    win32_exit_code: if self.state == ServiceState::Stopped {
+                        self.last_win32_exit_code
+                    } else {
+                        0
+                    },
                     accepted_controls: self.accepted_controls_for_state(self.state),
                 };
                 self.reporter.report_status(&report)?;

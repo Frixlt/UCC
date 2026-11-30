@@ -2385,6 +2385,12 @@ impl LiveUccdBackend {
             return false;
         }
         self.sync_latest_committed_profile(&updated);
+        {
+            let mut latest = self.lock_mutex(&self.latest_committed_profile);
+            if let Some(ref mut rec) = *latest {
+                rec.hw_ctgp = Some(applied_offset);
+            }
+        }
         drop(_reconcile_guard);
         self.emit_profile_changed(&updated);
         true

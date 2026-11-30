@@ -375,7 +375,9 @@ impl LiveUccdBackend {
         prev_kb: &super::lighting_power::KeyboardRollbackSnapshot,
     ) {
         let mut guard = self.lock_mutex(&self.in_flight_kb_baselines);
-        if !guard.iter().any(|(id, _)| *id == tx_id) {
+        if let Some((_, existing)) = guard.iter_mut().find(|(id, _)| *id == tx_id) {
+            *existing = prev_kb.clone();
+        } else {
             guard.push((tx_id, prev_kb.clone()));
         }
         self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
@@ -2049,6 +2051,7 @@ impl LiveUccdBackend {
                 return self.reconcile_to_latest_committed_locked(&mut undo, &guard);
             }
 
+            let mut rewrote_odm_in_phase3 = false;
             if let Some(code) = target_odm_code {
                 if self.odm_write_seq.load(Ordering::SeqCst) != post_phase2_odm_seq {
                     let odm_ok = if hw_odm_prev_present
@@ -2056,6 +2059,7 @@ impl LiveUccdBackend {
                     {
                         true
                     } else {
+                        rewrote_odm_in_phase3 = true;
                         odm_write_verified(code)
                     };
                     if !odm_ok {
@@ -2069,7 +2073,10 @@ impl LiveUccdBackend {
                     }
                 }
             }
-            if has_tdps && self.tdp_write_seq.load(Ordering::SeqCst) != post_phase2_tdp_seq {
+            if has_tdps
+                && (rewrote_odm_in_phase3
+                    || self.tdp_write_seq.load(Ordering::SeqCst) != post_phase2_tdp_seq)
+            {
                 for (idx, &target_w) in target_tdps.iter().enumerate() {
                     if !matches!(self.platform.read_tdp(idx), Ok(actual) if actual == target_w)
                         && !self.write_tdp_verified(idx, target_w)
@@ -2769,11 +2776,11 @@ impl LiveUccdBackend {
                         TempProfileOp::Keep,
                     ) {
                         ApplyOutcome::Committed => {
-                            if prev_stored_wc != Some(prof.fan.enable_water_cooler) {
-                                self.sync_saved_profile_wc_flag(
-                                    prof.fan.enable_water_cooler,
-                                    prev_wc_enabled,
-                                );
+                            // Only allow false -> true water-cooler enablement here; disabling
+                            // an active water cooler must go through EnableWaterCooler(false)
+                            // under ManageHardware privilege.
+                            if prof.fan.enable_water_cooler && prev_stored_wc != Some(true) {
+                                self.sync_saved_profile_wc_flag(true, prev_wc_enabled);
                             }
                             return true;
                         }

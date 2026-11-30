@@ -514,3 +514,39 @@ fn wakeup_policy_rejects_double_slash_curdir_and_parentdir_traversal() {
     );
     assert_eq!(sysfs.read(&valid_node).unwrap().trim(), "enabled");
 }
+
+#[test]
+fn windows_service_interrogate_clears_stale_exit_code_after_restart() {
+    use uccd::windows_service::{
+        MockServiceStatusReporter, ServiceControl, ServiceLifecycle, ServiceState,
+        WindowsServiceConfig,
+    };
+
+    let mut lc = ServiceLifecycle::new(
+        WindowsServiceConfig::default(),
+        MockServiceStatusReporter::new(),
+    );
+    lc.begin_start().unwrap();
+    lc.mark_running().unwrap();
+    lc.begin_stop().unwrap();
+    lc.mark_stopped(1067).unwrap();
+
+    // Stopped state preserves non-zero exit code on Interrogate
+    let st_stopped = lc.handle_control(ServiceControl::Interrogate).unwrap();
+    assert_eq!(st_stopped, ServiceState::Stopped);
+    assert_eq!(
+        lc.reporter().history().last().unwrap().win32_exit_code,
+        1067
+    );
+
+    // Restarting resets last_win32_exit_code to 0 so Interrogate never leaks stale failure code
+    lc.begin_start().unwrap();
+    let st_starting = lc.handle_control(ServiceControl::Interrogate).unwrap();
+    assert_eq!(st_starting, ServiceState::StartPending);
+    assert_eq!(lc.reporter().history().last().unwrap().win32_exit_code, 0);
+
+    lc.mark_running().unwrap();
+    let st_running = lc.handle_control(ServiceControl::Interrogate).unwrap();
+    assert_eq!(st_running, ServiceState::Running);
+    assert_eq!(lc.reporter().history().last().unwrap().win32_exit_code, 0);
+}

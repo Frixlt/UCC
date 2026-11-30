@@ -524,24 +524,30 @@ async fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
     let mut run_stop_rx = early_stop_rx;
     let dbus_lost = async {
         use zbus::export::futures_core::Stream;
-        if let Ok(dbus_proxy) = zbus::fdo::DBusProxy::new(&conn_watch).await {
-            if let Ok(lost_stream) = dbus_proxy.receive_name_lost().await {
-                let mut lost_stream = std::pin::pin!(lost_stream);
-                while let Some(sig) =
-                    std::future::poll_fn(|cx| lost_stream.as_mut().poll_next(cx)).await
-                {
-                    if let Ok(args) = sig.args() {
-                        if args.name.as_str() == "com.uniwill.uccd" {
-                            warn!("Lost D-Bus name com.uniwill.uccd; initiating shutdown");
-                            return;
-                        }
-                    }
-                }
-                warn!("D-Bus NameLost signal stream closed unexpectedly; initiating shutdown");
+        let dbus_proxy = match zbus::fdo::DBusProxy::new(&conn_watch).await {
+            Ok(proxy) => proxy,
+            Err(err) => {
+                warn!(error = %err, "Failed to create D-Bus proxy for NameLost watch; initiating shutdown");
                 return;
             }
+        };
+        let lost_stream = match dbus_proxy.receive_name_lost().await {
+            Ok(stream) => stream,
+            Err(err) => {
+                warn!(error = %err, "Failed to subscribe to D-Bus NameLost signal; initiating shutdown");
+                return;
+            }
+        };
+        let mut lost_stream = std::pin::pin!(lost_stream);
+        while let Some(sig) = std::future::poll_fn(|cx| lost_stream.as_mut().poll_next(cx)).await {
+            if let Ok(args) = sig.args() {
+                if args.name.as_str() == "com.uniwill.uccd" {
+                    warn!("Lost D-Bus name com.uniwill.uccd; initiating shutdown");
+                    return;
+                }
+            }
         }
-        std::future::pending::<()>().await;
+        warn!("D-Bus NameLost signal stream closed unexpectedly; initiating shutdown");
     };
     tokio::select! {
         _ = run_stop_rx.wait_for(|&stopped| stopped) => {

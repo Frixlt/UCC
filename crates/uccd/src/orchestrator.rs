@@ -1568,6 +1568,10 @@ async fn run_logind_monitor_session(
 
     let mut exited_on_stop = false;
     loop {
+        if *stop_rx.borrow() {
+            exited_on_stop = true;
+            break;
+        }
         tokio::select! {
             biased;
             _ = stop_rx.changed() => {
@@ -1634,6 +1638,10 @@ async fn run_logind_monitor_session(
                 };
                 if let Ok(args) = msg.args() {
                     if args.new_owner.as_ref().is_some_and(|o| !o.is_empty()) {
+                        // Drop stale inhibitor FDs from the previous logind instance before
+                        // re-acquiring so sync_lid_inhibitor does not keep a dead FD.
+                        drop(sleep_inhibitor_fd.take());
+                        inhibitor_fd = None;
                         if let Ok(closed) = login_proxy.get_property::<bool>("LidClosed").await {
                             backend.seed_initial_lid_state(closed);
                         }

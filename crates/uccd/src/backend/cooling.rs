@@ -868,11 +868,18 @@ impl LiveUccdBackend {
         tick
     }
 
-    fn mark_wc_manual_targets_and_emit_locked(
+    /// Persists manual WC target fields to `active_profile` and settings BEFORE mutating
+    /// `cooler_controller` so failed saves never enqueue unpersisted BLE packets, and rolls back
+    /// `active_profile` + settings if the controller rejects the command (e.g. overheat override).
+    fn persist_and_apply_wc_manual_locked<F>(
         &self,
         fan_speed: Option<u8>,
         pump_voltage: Option<i32>,
-    ) -> bool {
+        apply_ctrl: F,
+    ) -> bool
+    where
+        F: FnOnce(&mut ucc_hardware::CoolerController) -> bool,
+    {
         let (prev_fan, was_auto, updated) = {
             let mut active = self.write_rw(&self.active_profile);
             let prev = active.fan.clone();
@@ -898,18 +905,24 @@ impl LiveUccdBackend {
                 }
             },
         ) {
-            let reverted = {
-                let mut active = self.write_rw(&self.active_profile);
-                active.fan = prev_fan;
-                active.clone()
-            };
+            self.write_rw(&self.active_profile).fan = prev_fan;
+            return false;
+        }
+        let ok = {
             let mut ctrl = self.lock_mutex(&self.cooler_controller);
-            ctrl.set_mode(if reverted.fan.auto_control_wc {
-                CoolerMode::Auto
-            } else {
-                CoolerMode::Manual
-            });
-            self.apply_active_cooler_targets_locked(&mut ctrl, &reverted);
+            apply_ctrl(&mut ctrl)
+        };
+        if !ok {
+            let prev_for_persist = prev_fan.clone();
+            self.write_rw(&self.active_profile).fan = prev_fan;
+            let _ = self.persist_active_profile_and_settings(
+                |_| {},
+                |prof| {
+                    prof.fan.auto_control_wc = prev_for_persist.auto_control_wc;
+                    prof.fan.manual_fan_speed = prev_for_persist.manual_fan_speed;
+                    prof.fan.manual_pump_voltage = prev_for_persist.manual_pump_voltage;
+                },
+            );
             return false;
         }
         self.sync_latest_committed_profile(&updated);
@@ -923,11 +936,12 @@ impl LiveUccdBackend {
     }
 
     fn current_wc_control_temp_c(&self) -> i32 {
-        let (has_tick, tick_temp) = {
+        let (has_tick, fallback_auto, tick_temp) = {
             let latest = self.read_rw(&self.latest_fans);
             match latest.as_ref() {
                 Some(tick) => (
                     true,
+                    tick.fallback_auto,
                     tick.temps_c
                         .iter()
                         .flatten()
@@ -935,9 +949,12 @@ impl LiveUccdBackend {
                         .filter(|t| *t >= 1)
                         .max(),
                 ),
-                None => (false, None),
+                None => (false, false, None),
             }
         };
+        if fallback_auto && self.fan_control_enabled.load(Ordering::SeqCst) {
+            return 0;
+        }
         if let Some(temp) = tick_temp {
             return temp;
         }
@@ -1053,14 +1070,9 @@ impl LiveUccdBackend {
             return false;
         };
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-        let ok = {
-            let mut ctrl = self.lock_mutex(&self.cooler_controller);
+        self.persist_and_apply_wc_manual_locked(Some(pct), None, |ctrl| {
             ctrl.set_manual_fan_speed(pct).is_ok()
-        };
-        if ok {
-            return self.mark_wc_manual_targets_and_emit_locked(Some(pct), None);
-        }
-        false
+        })
     }
 
     pub(super) fn set_water_cooler_pump_voltage_impl(&self, voltage: i32) -> bool {
@@ -1078,14 +1090,9 @@ impl LiveUccdBackend {
             ucc_core::PumpVoltage::Off => PumpVoltage::Off,
         };
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-        let ok = {
-            let mut ctrl = self.lock_mutex(&self.cooler_controller);
+        self.persist_and_apply_wc_manual_locked(None, Some(voltage), |ctrl| {
             ctrl.set_manual_pump_voltage(hw_v).is_ok()
-        };
-        if ok {
-            return self.mark_wc_manual_targets_and_emit_locked(None, Some(voltage));
-        }
-        false
+        })
     }
 
     pub(super) fn set_water_cooler_led_color_impl(
@@ -1192,14 +1199,9 @@ impl LiveUccdBackend {
             return false;
         };
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-        let ok = {
-            let mut ctrl = self.lock_mutex(&self.cooler_controller);
+        self.persist_and_apply_wc_manual_locked(Some(0), None, |ctrl| {
             ctrl.turn_off_manual_fan().is_ok()
-        };
-        if ok {
-            return self.mark_wc_manual_targets_and_emit_locked(Some(0), None);
-        }
-        false
+        })
     }
 
     pub(super) fn turn_off_water_cooler_pump_impl(&self) -> bool {
@@ -1207,14 +1209,9 @@ impl LiveUccdBackend {
             return false;
         };
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-        let ok = {
-            let mut ctrl = self.lock_mutex(&self.cooler_controller);
+        self.persist_and_apply_wc_manual_locked(None, Some(4), |ctrl| {
             ctrl.turn_off_manual_pump().is_ok()
-        };
-        if ok {
-            return self.mark_wc_manual_targets_and_emit_locked(None, Some(4));
-        }
-        false
+        })
     }
 
     pub(super) fn set_water_cooler_auto_control_impl(&self, enabled: bool) -> bool {
@@ -1272,6 +1269,7 @@ impl LiveUccdBackend {
         {
             return false;
         }
+        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
         let active = self.read_rw(&self.active_profile).clone();
         let fallback = self.fan_profile_from_ucc_profile(&active);
         let mut temp_curves = self.lock_mutex(&self.temporary_fan_curves);
@@ -1288,7 +1286,6 @@ impl LiveUccdBackend {
             pump: existing.pump,
         };
         *temp_curves = Some(curves.clone());
-        drop(temp_curves);
         self.lock_mutex(&self.fan_controller)
             .apply_temporary_curves(curves);
         true
@@ -1307,6 +1304,7 @@ impl LiveUccdBackend {
         {
             return false;
         }
+        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
         let active = self.read_rw(&self.active_profile).clone();
         let fallback = self.fan_profile_from_ucc_profile(&active);
         let mut temp_curves = self.lock_mutex(&self.temporary_fan_curves);
@@ -1323,7 +1321,6 @@ impl LiveUccdBackend {
             pump: existing.pump,
         };
         *temp_curves = Some(curves.clone());
-        drop(temp_curves);
         self.lock_mutex(&self.fan_controller)
             .apply_temporary_curves(curves);
         true
@@ -1467,6 +1464,10 @@ impl LiveUccdBackend {
         true
     }
 
+    pub(super) fn has_temporary_fan_curves_impl(&self) -> bool {
+        self.lock_mutex(&self.fan_controller).has_temporary_curves()
+    }
+
     pub(super) fn revert_fan_profiles_impl(&self) -> bool {
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
@@ -1576,51 +1577,64 @@ impl LiveUccdBackend {
             return false;
         }
 
-        let has_temporary_override = self
-            .lock_mutex(&self.temporary_saved_fan_profile_id)
-            .is_some();
-        if has_temporary_override {
-            let matches_active = {
-                let active = self.read_rw(&self.active_profile);
-                let key = active.fan.fan_profile.trim();
-                key.eq_ignore_ascii_case(id) || key.eq_ignore_ascii_case(&fp.name)
-            };
-            if matches_active {
-                let curves = TemporaryFanCurves {
-                    cpu: fp.table_cpu.clone(),
-                    gpu: fp.table_gpu.clone(),
-                    water_cooler_fan: fp.table_water_cooler_fan.clone(),
-                    pump: fp.table_pump.clone(),
+        let should_tick = {
+            let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+            let has_temporary_override = self
+                .lock_mutex(&self.temporary_saved_fan_profile_id)
+                .is_some();
+            if has_temporary_override {
+                let matches_active = {
+                    let active = self.read_rw(&self.active_profile);
+                    let key = active.fan.fan_profile.trim();
+                    key.eq_ignore_ascii_case(id) || key.eq_ignore_ascii_case(&fp.name)
                 };
-                *self.lock_mutex(&self.temporary_fan_curves) = Some(curves.clone());
-                self.lock_mutex(&self.fan_controller)
-                    .apply_temporary_curves(curves);
-                let _ = self.tick_fans_once();
-            }
-            return true;
-        }
-
-        let updated_active = {
-            let mut active = self.write_rw(&self.active_profile);
-            let key = active.fan.fan_profile.trim();
-            if key.eq_ignore_ascii_case(id) || key.eq_ignore_ascii_case(&fp.name) {
-                Self::apply_fan_tables_to_profile(&mut active, &fp, true);
-                Some(active.clone())
+                if matches_active {
+                    let curves = TemporaryFanCurves {
+                        cpu: fp.table_cpu.clone(),
+                        gpu: fp.table_gpu.clone(),
+                        water_cooler_fan: fp.table_water_cooler_fan.clone(),
+                        pump: fp.table_pump.clone(),
+                    };
+                    let mut temp_guard = self.lock_mutex(&self.temporary_fan_curves);
+                    *temp_guard = Some(curves.clone());
+                    self.lock_mutex(&self.fan_controller)
+                        .apply_temporary_curves(curves);
+                    true
+                } else {
+                    false
+                }
             } else {
-                None
+                let updated_active = {
+                    let mut active = self.write_rw(&self.active_profile);
+                    let key = active.fan.fan_profile.trim();
+                    if key.eq_ignore_ascii_case(id) || key.eq_ignore_ascii_case(&fp.name) {
+                        Self::apply_fan_tables_to_profile(&mut active, &fp, true);
+                        Some(active.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(updated) = updated_active {
+                    self.sync_latest_committed_profile(&updated);
+                    {
+                        let mut temp_guard = self.lock_mutex(&self.temporary_fan_curves);
+                        *temp_guard = None;
+                        self.lock_mutex(&self.fan_controller)
+                            .clear_temporary_curves();
+                    }
+                    let resolved = self.fan_profile_from_ucc_profile(&updated);
+                    self.lock_mutex(&self.fan_controller).set_profile(resolved);
+                    if self.water_cooler_enabled.load(Ordering::SeqCst) {
+                        self.replay_active_cooler_profile();
+                    }
+                    self.emit_profile_changed(&updated);
+                    true
+                } else {
+                    false
+                }
             }
         };
-        if let Some(updated) = updated_active {
-            self.sync_latest_committed_profile(&updated);
-            *self.lock_mutex(&self.temporary_fan_curves) = None;
-            self.lock_mutex(&self.fan_controller)
-                .clear_temporary_curves();
-            let resolved = self.fan_profile_from_ucc_profile(&updated);
-            self.lock_mutex(&self.fan_controller).set_profile(resolved);
-            if self.water_cooler_enabled.load(Ordering::SeqCst) {
-                self.replay_active_cooler_profile();
-            }
-            self.emit_profile_changed(&updated);
+        if should_tick {
             let _ = self.tick_fans_once();
         }
         true
@@ -1757,6 +1771,7 @@ pub async fn run_water_cooler_ble_loop(
     let mut connect_since: Option<Instant> = None;
     let mut disconnect_since: Option<Instant> = None;
     let mut last_conn_check: Option<Instant> = None;
+    let mut last_ble_write_done: Option<Instant> = None;
     let mut backoff_idx: usize = 0;
     let mut last_wc_enabled = backend.water_cooler_enabled.load(Ordering::SeqCst);
     let mut sig_rx = backend.subscribe_signals();
@@ -1775,6 +1790,7 @@ pub async fn run_water_cooler_ble_loop(
             connect_since = None;
             disconnect_since = None;
             last_conn_check = None;
+            last_ble_write_done = None;
             backoff_idx = 0;
             {
                 let mut cooler = backend.lock_mutex(&backend.cooler_controller);
@@ -1815,6 +1831,7 @@ pub async fn run_water_cooler_ble_loop(
             connect_since = None;
             disconnect_since = None;
             last_conn_check = None;
+            last_ble_write_done = None;
             {
                 let mut cooler = backend.lock_mutex(&backend.cooler_controller);
                 if had_session || cooler.state() != CoolerState::Disconnected {
@@ -1893,6 +1910,7 @@ pub async fn run_water_cooler_ble_loop(
                                 disconnect_since = None;
                                 connect_since.get_or_insert_with(Instant::now);
                                 last_conn_check = None;
+                                last_ble_write_done = None;
                                 had_activity = true;
                                 {
                                     let mut cooler = backend.lock_mutex(&backend.cooler_controller);
@@ -1959,6 +1977,7 @@ pub async fn run_water_cooler_ble_loop(
                 }
                 connect_since = None;
                 last_conn_check = None;
+                last_ble_write_done = None;
                 disconnect_since.get_or_insert_with(Instant::now);
                 backend
                     .lock_mutex(&backend.cooler_controller)
@@ -1985,15 +2004,21 @@ pub async fn run_water_cooler_ble_loop(
                 let packets = backend.drain_cooler_commands();
                 let mut failed = false;
                 if let Some(ref sess) = active_session {
-                    for (idx, pkt) in packets.into_iter().enumerate() {
-                        if idx > 0 {
-                            tokio::time::sleep(ucc_hardware::BLE_WRITE_GAP).await;
+                    for pkt in packets {
+                        if let Some(prev_done) = last_ble_write_done {
+                            let wait =
+                                ucc_hardware::BLE_WRITE_GAP.saturating_sub(prev_done.elapsed());
+                            if !wait.is_zero() {
+                                tokio::time::sleep(wait).await;
+                            }
                         }
                         if sess.write_packet(pkt).await.is_err() {
                             failed = true;
                             break;
                         }
-                        last_conn_check = Some(Instant::now());
+                        let done_at = Instant::now();
+                        last_ble_write_done = Some(done_at);
+                        last_conn_check = Some(done_at);
                     }
                 }
                 if failed {
@@ -2003,6 +2028,7 @@ pub async fn run_water_cooler_ble_loop(
                     }
                     connect_since = None;
                     last_conn_check = None;
+                    last_ble_write_done = None;
                     disconnect_since.get_or_insert_with(Instant::now);
                     backend
                         .lock_mutex(&backend.cooler_controller)
@@ -2031,7 +2057,11 @@ pub async fn run_water_cooler_ble_loop(
             if active_session.is_some() {
                 let cooler = backend.lock_mutex(&backend.cooler_controller);
                 if cooler.pending_len() > 0 {
-                    cooler.next_flush_delay_at(Instant::now()).min(base)
+                    let flush_delay = cooler.next_flush_delay_at(Instant::now());
+                    let gap_delay = last_ble_write_done
+                        .map(|t| ucc_hardware::BLE_WRITE_GAP.saturating_sub(t.elapsed()))
+                        .unwrap_or(Duration::ZERO);
+                    flush_delay.max(gap_delay).min(base)
                 } else {
                     base
                 }

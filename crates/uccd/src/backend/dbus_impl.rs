@@ -831,6 +831,10 @@ impl UccdBackend for LiveUccdBackend {
         self.revert_fan_profiles_impl()
     }
 
+    fn has_temporary_fan_curves(&self) -> bool {
+        self.has_temporary_fan_curves_impl()
+    }
+
     fn get_default_profiles_json(&self) -> String {
         static CACHED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
         CACHED
