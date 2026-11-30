@@ -6,10 +6,10 @@ use zbus::{connection::Builder, fdo::IntrospectableProxy};
 
 #[tokio::test]
 async fn export_introspection() {
-    let name = "com.uniwill.uccd.v4_audit";
+    let name = format!("com.uniwill.uccd.v4_audit_{}", std::process::id());
     let conn = Builder::session()
         .unwrap()
-        .name(name)
+        .name(name.as_str())
         .unwrap()
         .build()
         .await
@@ -25,7 +25,7 @@ async fn export_introspection() {
     let mut xmls = Vec::new();
     for path in ["/com/uniwill/uccd", "/de/uniwill/uccd"] {
         let proxy = IntrospectableProxy::builder(&client)
-            .destination(name)
+            .destination(name.as_str())
             .unwrap()
             .path(path)
             .unwrap()
