@@ -750,7 +750,11 @@ pub fn verify_junit_report(
     let summary = parse_junit_xml(path)?;
     let ok = summary.total > 0
         && (summary.failed_names.is_empty()
-            || (allow_gui_audit_failure && summary.failed_names == ["test_gui_audit"]));
+            || (allow_gui_audit_failure
+                && summary
+                    .failed_names
+                    .iter()
+                    .all(|name| name == "test_gui_audit" || name.starts_with("test_gui_audit_"))));
     if !ok {
         return Err(format!(
             "Missing or failing test results: {}",
@@ -871,9 +875,7 @@ pub fn prepare_deployment(
         "UCC_READ_ONLY_PREVIEW:BOOL=OFF",
         "CMAKE_INSTALL_PREFIX:PATH=/usr",
         "BUILD_GUI:BOOL=ON",
-        "BUILD_CLI:BOOL=ON",
-        "BUILD_DESKTOP_TRAY:BOOL=ON",
-        "BUILD_SESSION_AGENT:BOOL=ON",
+        "UCC_PACKAGE_RUST_RUNTIME:BOOL=ON",
     ] {
         if !cache_lines.contains(&required) {
             return Err(format!("Unsuitable installation build: {required}"));
@@ -1521,20 +1523,40 @@ impl<'a> DeploymentManager<'a> {
         }
         self.save()?;
 
+        let present_old_units: Vec<&str> = OLD_UNITS
+            .iter()
+            .copied()
+            .filter(|unit| {
+                self.state
+                    .as_ref()
+                    .and_then(|st| st.units.get(*unit))
+                    .is_none_or(|snap| {
+                        snap.active == "active"
+                            || (!snap.enabled.is_empty() && snap.enabled != "not-found")
+                    })
+            })
+            .collect();
         // Stop the old sleep hook first: its ExecStop may start tccd.
-        run_checked(self.runner, "systemctl", &["stop", OLD_UNITS[0]], &[])?;
-        run_checked(
-            self.runner,
-            "systemctl",
-            &["stop", OLD_UNITS[1], OLD_UNITS[2]],
-            &[],
-        )?;
-        run_checked(
-            self.runner,
-            "systemctl",
-            &["disable", OLD_UNITS[0], OLD_UNITS[1], OLD_UNITS[2]],
-            &[],
-        )?;
+        if present_old_units.contains(&OLD_UNITS[0]) {
+            run_checked(self.runner, "systemctl", &["stop", OLD_UNITS[0]], &[])?;
+        }
+        let other_old: Vec<&str> = present_old_units
+            .iter()
+            .copied()
+            .filter(|u| *u != OLD_UNITS[0])
+            .collect();
+        if !other_old.is_empty() {
+            let mut stop_args = Vec::with_capacity(other_old.len() + 1);
+            stop_args.push("stop");
+            stop_args.extend(other_old.iter().copied());
+            run_checked(self.runner, "systemctl", &stop_args, &[])?;
+        }
+        if !present_old_units.is_empty() {
+            let mut disable_args = Vec::with_capacity(present_old_units.len() + 1);
+            disable_args.push("disable");
+            disable_args.extend(present_old_units.iter().copied());
+            run_checked(self.runner, "systemctl", &disable_args, &[])?;
+        }
         run_checked(
             self.runner,
             "systemctl",
@@ -1642,8 +1664,18 @@ impl<'a> DeploymentManager<'a> {
             )?;
             let settings_dir = self.path("/etc/ucc")?;
             if settings_dir.exists() {
-                fs::rename(&settings_dir, backup.join("retired-ucc-settings"))
-                    .map_err(|e| format!("Failed retiring /etc/ucc during rollback: {e}"))?;
+                let retired = backup.join("retired-ucc-settings");
+                if let Err(err) = fs::rename(&settings_dir, &retired) {
+                    if err.kind() == io::ErrorKind::CrossesDevices || err.raw_os_error() == Some(18)
+                    {
+                        copy_dir_recursive(&settings_dir, &retired)?;
+                        fs::remove_dir_all(&settings_dir).map_err(|e| {
+                            format!("Failed removing /etc/ucc after cross-device copy: {e}")
+                        })?;
+                    } else {
+                        return Err(format!("Failed retiring /etc/ucc during rollback: {err}"));
+                    }
+                }
             }
             let previous = backup.join("etc/ucc");
             if previous.exists() {

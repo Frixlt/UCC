@@ -6,6 +6,15 @@ TEST_BIN="${1:?usage: run_rust_interop_test.sh <test-binary> <source-dir>}"
 SOURCE_DIR="${2:?usage: run_rust_interop_test.sh <test-binary> <source-dir>}"
 shift 2
 
+if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]]; then
+  echo "ERROR: DBUS_SESSION_BUS_ADDRESS is unset; run under dbus-run-session." >&2
+  exit 1
+fi
+if [[ "${UCC_ALLOW_LIVE_SESSION_BUS:-0}" != "1" && "${DBUS_SESSION_BUS_ADDRESS}" == *"/run/user/"* ]]; then
+  echo "ERROR: refusing to attach tests to live desktop session bus (${DBUS_SESSION_BUS_ADDRESS}); run under dbus-run-session." >&2
+  exit 1
+fi
+
 ORIG_HOME="${HOME:-}"
 if [[ -z "${CARGO_HOME:-}" && -n "$ORIG_HOME" ]]; then
   export CARGO_HOME="$ORIG_HOME/.cargo"
@@ -28,10 +37,32 @@ export DBUS_SYSTEM_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS"
 export GIO_USE_VFS=local
 
 TARGET_DIR="${CARGO_TARGET_DIR:-$SOURCE_DIR/target}"
-DAEMON_BIN="${UCC_INTEROP_DAEMON_BIN:-$TARGET_DIR/debug/examples/interop_daemon}"
+if [[ "${TARGET_DIR}" != /* ]]; then
+  TARGET_DIR="${SOURCE_DIR}/${TARGET_DIR}"
+fi
+TRIPLE_SUB=""
+if [[ -n "${CARGO_BUILD_TARGET:-}" ]]; then
+  TRIPLE_SUB="/${CARGO_BUILD_TARGET}"
+fi
+DAEMON_BIN="${UCC_INTEROP_DAEMON_BIN:-$TARGET_DIR${TRIPLE_SUB}/debug/examples/interop_daemon}"
 if [[ ! -x "$DAEMON_BIN" ]]; then
   if command -v cargo >/dev/null 2>&1; then
-    if ! cargo build --manifest-path "$SOURCE_DIR/Cargo.toml" -p uccd --example interop_daemon --locked --offline; then
+    mkdir -p "$TARGET_DIR"
+    build_daemon() {
+      if [[ ! -x "$DAEMON_BIN" ]]; then
+        cargo build --manifest-path "$SOURCE_DIR/Cargo.toml" -p uccd --example interop_daemon --locked --offline
+      fi
+    }
+    if command -v flock >/dev/null 2>&1; then
+      if ! (
+        flock -x 9
+        build_daemon
+      ) 9>"$TARGET_DIR/.ucc-cargo-build.lock"; then
+        echo "Offline cargo build of interop_daemon failed (possibly an empty CARGO_HOME cache)." >&2
+        echo "Provide a prebuilt binary via UCC_INTEROP_DAEMON_BIN=/path/to/interop_daemon or pre-populate Cargo cache." >&2
+        exit 1
+      fi
+    elif ! build_daemon; then
       echo "Offline cargo build of interop_daemon failed (possibly an empty CARGO_HOME cache)." >&2
       echo "Provide a prebuilt binary via UCC_INTEROP_DAEMON_BIN=/path/to/interop_daemon or pre-populate Cargo cache." >&2
       exit 1

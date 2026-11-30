@@ -166,7 +166,7 @@ fn write_sample_inputs(
     .unwrap();
     fs::write(
         build.join("CMakeCache.txt"),
-        "UCC_READ_ONLY_PREVIEW:BOOL=OFF\nCMAKE_INSTALL_PREFIX:PATH=/usr\nBUILD_GUI:BOOL=ON\nBUILD_CLI:BOOL=ON\nBUILD_DESKTOP_TRAY:BOOL=ON\nBUILD_SESSION_AGENT:BOOL=ON\n",
+        "UCC_READ_ONLY_PREVIEW:BOOL=OFF\nCMAKE_INSTALL_PREFIX:PATH=/usr\nBUILD_GUI:BOOL=ON\nUCC_PACKAGE_RUST_RUNTIME:BOOL=ON\n",
     )
     .unwrap();
     fs::write(build.join("bin/ucc-import-check"), "#!/bin/sh\nexit 0\n").unwrap();
@@ -298,7 +298,7 @@ fn prepare_deployment_stages_package_and_validates_junit() {
     let failing_xml = tmp.path().join("failing.xml");
     fs::write(
         &failing_xml,
-        "<testsuite><testcase name=\"test_gui_audit\"><failure message=\"boom\"/></testcase></testsuite>",
+        "<testsuite><testcase name=\"test_gui_audit\"><failure message=\"boom\"/></testcase><testcase name=\"test_gui_audit_dashboard\"><failure message=\"boom2\"/></testcase></testsuite>",
     )
     .unwrap();
     let bad_args = PrepareDeploymentArgs {

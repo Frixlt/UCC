@@ -22,6 +22,8 @@ BuildRequires:  systemd-devel
 BuildRequires:  systemd-rpm-macros
 
 Requires:       systemd
+Requires:       dbus
+Requires:       hicolor-icon-theme
 Requires:       qt6-qtbase >= 6.0
 Requires:       qt6-qtcharts
 Requires:       polkit
@@ -46,7 +48,11 @@ CPU power management, and water cooler control for supported systems.
 %autosetup -n ucc-%{dist_version}
 
 %build
-cargo build --workspace --release --locked --offline --bins --target-dir target/rpm
+OFFLINE_FLAG=""
+if [ -d vendor ]; then
+  OFFLINE_FLAG="--offline"
+fi
+cargo build --workspace --release --locked ${OFFLINE_FLAG} --bins --target-dir target/rpm
 %cmake \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_INSTALL_PREFIX=/usr \
@@ -76,18 +82,22 @@ mkdir -p %{buildroot}%{_sysconfdir}/ucc
 chmod 755 %{buildroot}%{_sysconfdir}/ucc
 
 %post
+systemctl reload dbus.service > /dev/null 2>&1 || true
 %systemd_post uccd.service uccd-sleep.service
+%systemd_user_post ucc-desktop-tray.service ucc-session-agent.service
 systemctl daemon-reload > /dev/null 2>&1 || true
 
 %preun
 %systemd_preun uccd.service uccd-sleep.service
+%systemd_user_preun ucc-desktop-tray.service ucc-session-agent.service
 
 %postun
 %systemd_postun_with_restart uccd.service
 %systemd_postun uccd-sleep.service
+%systemd_user_postun ucc-desktop-tray.service ucc-session-agent.service
 
 %files
-%license LICENSE
+%license LICENSE COPYING
 %{_docdir}/ucc/
 %{_bindir}/uccd
 %{_bindir}/ucc-gui

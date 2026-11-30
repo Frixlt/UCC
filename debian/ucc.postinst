@@ -1,0 +1,11 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+set -e
+
+if [ "$1" = "configure" ] && [ -d /run/systemd/system ]; then
+    # Reload D-Bus policy before dh_installsystemd starts uccd.service so
+    # /usr/share/dbus-1/system.d/com.uniwill.uccd.conf is active immediately.
+    systemctl reload dbus.service >/dev/null 2>&1 || true
+fi
+
+#DEBHELPER#

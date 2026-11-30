@@ -95,7 +95,7 @@ else
     echo "ERROR: ldd command not found: $ldd_cmd" >&2
     exit 2
   fi
-  ldd_out="$("$ldd_cmd" -- "$bin")"
+  ldd_out="$(LC_ALL=C LANG=C "$ldd_cmd" -- "$bin")"
 fi
 
 if [ -z "$(printf '%s' "$ldd_out" | tr -d '[:space:]')" ]; then

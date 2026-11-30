@@ -11,8 +11,10 @@ Type=simple
 ExecStart=/usr/bin/ucc-desktop-tray
 Restart=on-failure
 RestartSec=3s
-NoNewPrivileges=yes
-PrivateTmp=yes
+# PrivateTmp=yes is intentionally omitted: isolating /tmp hides /tmp/.X11-unix/X*
+# for spawned ucc-gui on X11/XWayland and fails without unprivileged user namespaces.
+# NoNewPrivileges=yes is intentionally omitted: it is inherited by child ucc-gui
+# processes and blocks setuid polkit helpers (pkexec / polkit-agent-helper-1).
 LockPersonality=yes
 RestrictNamespaces=yes
 

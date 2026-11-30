@@ -23,12 +23,22 @@ resolve_bin() {
     if [[ -n "${CARGO_BUILD_TARGET:-}" ]]; then
         triple_sub="/${CARGO_BUILD_TARGET}"
     fi
-    if [[ -x "${target_dir}${triple_sub}/debug/ucc-import-check" ]]; then
-        printf '%s\n' "${target_dir}${triple_sub}/debug/ucc-import-check"
+    local dbg="${target_dir}${triple_sub}/debug/ucc-import-check"
+    local rel="${target_dir}${triple_sub}/release/ucc-import-check"
+    if [[ -x "${rel}" && -x "${dbg}" ]]; then
+        if [[ "${rel}" -nt "${dbg}" ]]; then
+            printf '%s\n' "${rel}"
+        else
+            printf '%s\n' "${dbg}"
+        fi
         return 0
     fi
-    if [[ -x "${target_dir}${triple_sub}/release/ucc-import-check" ]]; then
-        printf '%s\n' "${target_dir}${triple_sub}/release/ucc-import-check"
+    if [[ -x "${rel}" ]]; then
+        printf '%s\n' "${rel}"
+        return 0
+    fi
+    if [[ -x "${dbg}" ]]; then
+        printf '%s\n' "${dbg}"
         return 0
     fi
     return 1
@@ -48,11 +58,25 @@ else
             echo "Hint: pre-build 'cargo build -p uccd --bin ucc-import-check' or pass UCC_IMPORT_CHECK_BIN=/path/to/ucc-import-check." >&2
             exit 1
         fi
+        target_dir="${CARGO_TARGET_DIR:-${SOURCE_DIR}/target}"
+        if [[ "${target_dir}" != /* ]]; then
+            target_dir="${SOURCE_DIR}/${target_dir}"
+        fi
+        mkdir -p "${target_dir}"
         cargo_args=(build --manifest-path "${SOURCE_DIR}/Cargo.toml" -p uccd --bin ucc-import-check --locked)
-        if [[ "${UCC_CARGO_OFFLINE:-0}" == "1" ]]; then
+        if [[ "${UCC_CARGO_OFFLINE:-1}" == "1" ]]; then
             cargo_args+=(--offline)
         fi
-        (cd "${SOURCE_DIR}" && cargo "${cargo_args[@]}")
+        if command -v flock >/dev/null 2>&1; then
+            (
+                flock -x 9
+                if ! resolve_bin >/dev/null; then
+                    (cd "${SOURCE_DIR}" && cargo "${cargo_args[@]}")
+                fi
+            ) 9>"${target_dir}/.ucc-cargo-build.lock"
+        else
+            (cd "${SOURCE_DIR}" && cargo "${cargo_args[@]}")
+        fi
         BIN="$(resolve_bin)"
     fi
 fi

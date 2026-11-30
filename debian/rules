@@ -3,6 +3,7 @@
 
 export DEB_BUILD_MAINT_OPTIONS = hardening=+all
 RUST_TARGET_DIR = $(CURDIR)/target/deb
+CARGO_OFFLINE_FLAGS := $(if $(wildcard $(CURDIR)/vendor),--offline,)
 
 %:
 	dh $@ -Scmake
@@ -18,7 +19,7 @@ override_dh_auto_configure:
 
 override_dh_auto_build:
 	dh_auto_build
-	cargo build --workspace --release --locked --offline --bins --target-dir "$(RUST_TARGET_DIR)"
+	cargo build --workspace --release --locked $(CARGO_OFFLINE_FLAGS) --bins --target-dir "$(RUST_TARGET_DIR)"
 
 override_dh_auto_install:
 	dh_auto_install --destdir=$(CURDIR)/debian/tmp
