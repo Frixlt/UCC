@@ -270,7 +270,11 @@ mod tests {
     impl TempDirGuard {
         fn new(prefix: &str) -> Self {
             let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()));
+            let base = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(Path::to_path_buf))
+                .unwrap_or_else(std::env::temp_dir);
+            let path = base.join(format!("{prefix}-{}-{seq}", std::process::id()));
             std::fs::create_dir_all(&path).expect("failed to create temp test dir");
             Self { path }
         }
@@ -364,6 +368,18 @@ mod tests {
             Err(zbus::fdo::Error::Failed(
                 "simulated non-UnknownMethod failure".to_string(),
             ))
+        }
+    }
+
+    #[test]
+    fn temp_dir_guard_uses_executable_base_dir() {
+        let tmp = TempDirGuard::new("ucc-exec-base");
+        assert!(tmp.path().is_dir());
+        if let Some(exe_dir) = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+        {
+            assert_eq!(tmp.path().parent(), Some(exe_dir.as_path()));
         }
     }
 

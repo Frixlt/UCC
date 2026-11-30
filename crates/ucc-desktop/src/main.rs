@@ -4,8 +4,9 @@
 
 use serde_json::Value;
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::MissedTickBehavior;
 use tracing::{info, warn};
@@ -19,6 +20,7 @@ use zbus::Connection;
 const TRAY_DBUS_SERVICE: &str = "com.uniwill.UccDesktopTray";
 const TRAY_PREVIEW_DBUS_SERVICE: &str = "com.uniwill.UccDesktopTrayPreview";
 const ACTION_CHANNEL_CAPACITY: usize = 32;
+const MAX_CONCURRENT_READ_RPCS: usize = 6;
 const DEFAULT_READ_RPC_TIMEOUT: Duration = Duration::from_secs(12);
 const DEFAULT_WRITE_RPC_TIMEOUT: Duration = Duration::from_secs(45);
 const MAX_FAN_CURVES_JSON: &str = r#"{"cpu":[{"temp":20,"speed":100},{"temp":100,"speed":100}],"gpu":[{"temp":20,"speed":100},{"temp":100,"speed":100}],"waterCoolerFan":[{"temp":20,"speed":100},{"temp":100,"speed":100}]}"#;
@@ -53,6 +55,10 @@ fn parse_env_bool(raw: &str) -> Option<bool> {
         "0" | "false" | "no" | "off" => Some(false),
         _ => None,
     }
+}
+
+fn parse_preview_env(preview_env: Option<&str>) -> bool {
+    preview_env.and_then(parse_env_bool).unwrap_or(false)
 }
 
 fn resolve_uccd_dbus_target(
@@ -133,6 +139,22 @@ fn is_disconnect_error(err: &RpcError) -> bool {
     }
 }
 
+fn is_access_denied(err: &RpcError) -> bool {
+    match err {
+        RpcError::Timeout => false,
+        RpcError::Dbus(zbus::Error::MethodError(name, _, _)) => {
+            let s = name.as_str();
+            s == "org.freedesktop.DBus.Error.AccessDenied"
+                || s == "org.freedesktop.PolicyKit1.Error.NotAuthorized"
+                || s.ends_with(".AccessDenied")
+        }
+        RpcError::Dbus(zbus::Error::FDO(fdo)) => {
+            matches!(**fdo, zbus::fdo::Error::AccessDenied(_))
+        }
+        RpcError::Dbus(_) => false,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SnapshotError {
     Shutdown,
@@ -164,14 +186,40 @@ where
     }
 }
 
-async fn run_rpc_raw_or_shutdown<F, T>(
+async fn run_read_rpc_raw_with_timeout_or_shutdown<F, T>(
+    read_sem: &Semaphore,
+    shutdown_rx: &watch::Receiver<bool>,
+    timeout: Duration,
+    fut: F,
+) -> Option<Result<T, RpcError>>
+where
+    F: Future<Output = Result<T, zbus::Error>>,
+{
+    if *shutdown_rx.borrow() {
+        return None;
+    }
+    let mut stop_rx = shutdown_rx.clone();
+    let _permit = tokio::select! {
+        biased;
+        _ = stop_rx.wait_for(|&stop| stop) => return None,
+        res = read_sem.acquire() => match res {
+            Ok(permit) => permit,
+            Err(_) => return None,
+        }
+    };
+    run_rpc_raw_with_timeout_or_shutdown(shutdown_rx, timeout, fut).await
+}
+
+async fn run_read_rpc_raw_or_shutdown<F, T>(
+    read_sem: &Semaphore,
     shutdown_rx: &watch::Receiver<bool>,
     fut: F,
 ) -> Option<Result<T, RpcError>>
 where
     F: Future<Output = Result<T, zbus::Error>>,
 {
-    run_rpc_raw_with_timeout_or_shutdown(shutdown_rx, rpc_timeout_duration(), fut).await
+    run_read_rpc_raw_with_timeout_or_shutdown(read_sem, shutdown_rx, rpc_timeout_duration(), fut)
+        .await
 }
 
 async fn run_rpc_with_timeout_or_shutdown<F, T>(
@@ -187,14 +235,17 @@ where
         .map(|res| res.map_err(|e| e.to_string()))
 }
 
-async fn run_rpc_or_shutdown<F, T>(
+async fn run_read_rpc_or_shutdown<F, T>(
+    read_sem: &Semaphore,
     shutdown_rx: &watch::Receiver<bool>,
     fut: F,
 ) -> Option<Result<T, String>>
 where
     F: Future<Output = Result<T, zbus::Error>>,
 {
-    run_rpc_with_timeout_or_shutdown(shutdown_rx, rpc_timeout_duration(), fut).await
+    run_read_rpc_raw_or_shutdown(read_sem, shutdown_rx, fut)
+        .await
+        .map(|res| res.map_err(|e| e.to_string()))
 }
 
 async fn run_write_rpc_or_shutdown<F, T>(
@@ -468,8 +519,25 @@ fn merge_snapshot(prev: &DaemonSnapshot, mut next: DaemonSnapshot) -> DaemonSnap
     next
 }
 
+fn classify_all_failed_snapshot(
+    saw_disconnect_err: bool,
+    saw_access_denied: bool,
+    first_err: Option<String>,
+) -> SnapshotError {
+    if saw_access_denied {
+        return SnapshotError::Unauthorized;
+    }
+    let msg = first_err.unwrap_or_else(|| "uccd D-Bus service unavailable".to_string());
+    if saw_disconnect_err {
+        SnapshotError::Disconnected(msg)
+    } else {
+        SnapshotError::Transient(msg)
+    }
+}
+
 async fn fetch_snapshot(
     proxy: &UccdProxy<'_>,
+    read_sem: &Semaphore,
     shutdown_rx: &watch::Receiver<bool>,
 ) -> Result<DaemonSnapshot, SnapshotError> {
     let (
@@ -482,18 +550,19 @@ async fn fetch_snapshot(
         wc_enabled_res,
         wc_connected_res,
     ) = tokio::join!(
-        run_rpc_raw_or_shutdown(shutdown_rx, proxy.get_default_profiles_json()),
-        run_rpc_raw_or_shutdown(shutdown_rx, proxy.get_custom_profiles_json()),
-        run_rpc_raw_or_shutdown(shutdown_rx, proxy.get_settings_json()),
-        run_rpc_raw_or_shutdown(shutdown_rx, proxy.get_active_profile_json()),
-        run_rpc_raw_or_shutdown(shutdown_rx, proxy.get_water_cooler_supported()),
-        run_rpc_raw_or_shutdown(shutdown_rx, proxy.get_water_cooler_available()),
-        run_rpc_raw_or_shutdown(shutdown_rx, proxy.is_water_cooler_enabled()),
-        run_rpc_raw_or_shutdown(shutdown_rx, proxy.get_water_cooler_connected()),
+        run_read_rpc_raw_or_shutdown(read_sem, shutdown_rx, proxy.get_default_profiles_json()),
+        run_read_rpc_raw_or_shutdown(read_sem, shutdown_rx, proxy.get_custom_profiles_json()),
+        run_read_rpc_raw_or_shutdown(read_sem, shutdown_rx, proxy.get_settings_json()),
+        run_read_rpc_raw_or_shutdown(read_sem, shutdown_rx, proxy.get_active_profile_json()),
+        run_read_rpc_raw_or_shutdown(read_sem, shutdown_rx, proxy.get_water_cooler_supported()),
+        run_read_rpc_raw_or_shutdown(read_sem, shutdown_rx, proxy.get_water_cooler_available()),
+        run_read_rpc_raw_or_shutdown(read_sem, shutdown_rx, proxy.is_water_cooler_enabled()),
+        run_read_rpc_raw_or_shutdown(read_sem, shutdown_rx, proxy.get_water_cooler_connected()),
     );
 
     let mut any_ok = false;
     let mut saw_disconnect_err = false;
+    let mut saw_access_denied = false;
     let mut first_err: Option<String> = None;
     let mut default_ok = false;
     let mut custom_ok = false;
@@ -503,6 +572,9 @@ async fn fetch_snapshot(
     let mut record_err = |err: RpcError| {
         if is_disconnect_error(&err) {
             saw_disconnect_err = true;
+        }
+        if is_access_denied(&err) {
+            saw_access_denied = true;
         }
         if first_err.is_none() {
             first_err = Some(err.to_string());
@@ -613,7 +685,7 @@ async fn fetch_snapshot(
     };
 
     if list.is_empty() && any_ok {
-        match run_rpc_raw_or_shutdown(shutdown_rx, proxy.get_profiles_json()).await {
+        match run_read_rpc_raw_or_shutdown(read_sem, shutdown_rx, proxy.get_profiles_json()).await {
             None => return Err(SnapshotError::Shutdown),
             Some(Ok(raw)) => {
                 fallback_ok = true;
@@ -624,12 +696,11 @@ async fn fetch_snapshot(
     }
 
     if !any_ok {
-        let msg = first_err.unwrap_or_else(|| "uccd D-Bus service unavailable".to_string());
-        return if saw_disconnect_err {
-            Err(SnapshotError::Disconnected(msg))
-        } else {
-            Err(SnapshotError::Transient(msg))
-        };
+        return Err(classify_all_failed_snapshot(
+            saw_disconnect_err,
+            saw_access_denied,
+            first_err,
+        ));
     }
 
     if is_unauthorized_empty_snapshot(list.is_empty(), active_id.as_deref()) {
@@ -691,7 +762,7 @@ async fn main() {
 
     let preview = ucc_config::is_read_only_preview()
         || args.iter().any(|a| a == "--preview")
-        || std::env::var("UCC_PREVIEW").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        || parse_preview_env(std::env::var("UCC_PREVIEW").ok().as_deref());
     let singleton_name = if preview {
         TRAY_PREVIEW_DBUS_SERVICE
     } else {
@@ -733,9 +804,10 @@ async fn main() {
             res.ok().and_then(Result::ok)
         }
     };
+    let read_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_READ_RPCS));
     let (mut connected, mut state) = match conn_pair.as_ref() {
         Some((_, proxy)) => {
-            match fetch_snapshot(proxy, &shutdown_rx).await {
+            match fetch_snapshot(proxy, &read_sem, &shutdown_rx).await {
                 Ok(snap) => (true, snap),
                 Err(SnapshotError::Shutdown) => return,
                 Err(SnapshotError::Unauthorized) => {
@@ -915,7 +987,7 @@ async fn main() {
                     };
                 }
                 if let Some((_, ref proxy)) = conn_pair {
-                    match fetch_snapshot(proxy, &shutdown_rx).await {
+                    match fetch_snapshot(proxy, &read_sem, &shutdown_rx).await {
                         Ok(next) => {
                             let next = merge_snapshot(&state, next);
                             let reconnected = !connected;
@@ -1119,6 +1191,7 @@ async fn main() {
                         };
                         let target = next_wc_toggle_target(&state);
                         let task_proxy = proxy.clone();
+                        let task_read_sem = Arc::clone(&read_sem);
                         let task_shutdown = shutdown_rx.clone();
                         let fallback_connected = state.wc_connected.unwrap_or(false);
                         write_tasks.spawn_category(WriteCategory::WaterCooler, async move {
@@ -1129,11 +1202,13 @@ async fn main() {
                             .await;
                             let readback = if matches!(res, Some(Ok(true))) {
                                 let (enabled_res, conn_res) = tokio::join!(
-                                    run_rpc_or_shutdown(
+                                    run_read_rpc_or_shutdown(
+                                        &task_read_sem,
                                         &task_shutdown,
                                         task_proxy.is_water_cooler_enabled(),
                                     ),
-                                    run_rpc_or_shutdown(
+                                    run_read_rpc_or_shutdown(
+                                        &task_read_sem,
                                         &task_shutdown,
                                         task_proxy.get_water_cooler_connected(),
                                     ),
@@ -1200,14 +1275,20 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        filter_profiles_to_bound, is_disconnect_error, is_unauthorized_empty_snapshot,
-        merge_snapshot, next_wc_toggle_target, parse_bound_profile_ids, parse_env_bool,
-        resolve_uccd_dbus_target, should_reset_fan_auto_on_snapshot, DaemonSnapshot, RpcError,
-        WriteCategory, WriteRpcOutcome, WriteTaskTracker, DEFAULT_READ_RPC_TIMEOUT,
-        DEFAULT_WRITE_RPC_TIMEOUT, MAX_FAN_CURVES_JSON,
+        classify_all_failed_snapshot, filter_profiles_to_bound, is_access_denied,
+        is_disconnect_error, is_unauthorized_empty_snapshot, merge_snapshot, next_wc_toggle_target,
+        parse_bound_profile_ids, parse_env_bool, parse_preview_env, resolve_uccd_dbus_target,
+        run_read_rpc_raw_with_timeout_or_shutdown, should_reset_fan_auto_on_snapshot,
+        DaemonSnapshot, RpcError, SnapshotError, WriteCategory, WriteRpcOutcome, WriteTaskTracker,
+        DEFAULT_READ_RPC_TIMEOUT, DEFAULT_WRITE_RPC_TIMEOUT, MAX_CONCURRENT_READ_RPCS,
+        MAX_FAN_CURVES_JSON,
     };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
     use std::time::Duration;
+    use tokio::sync::{watch, Semaphore};
     use ucc_dbus::DBUS_SERVICE;
+    use zbus::names::OwnedErrorName;
 
     #[test]
     fn filters_tray_profiles_to_bound_state_map_entries_and_active_profile() {
@@ -1411,5 +1492,147 @@ mod tests {
             }
         }
         assert!(saw_profile);
+    }
+
+    #[test]
+    fn access_denied_classification_covers_dbus_polkit_suffix_and_fdo_variants() {
+        let dummy_msg = zbus::Message::method_call("/com/uniwill/uccd", "GetSettingsJSON")
+            .unwrap()
+            .build(&())
+            .unwrap();
+
+        for name in [
+            "org.freedesktop.DBus.Error.AccessDenied",
+            "org.freedesktop.PolicyKit1.Error.NotAuthorized",
+            "com.uniwill.uccd.Error.AccessDenied",
+        ] {
+            let err = RpcError::Dbus(zbus::Error::MethodError(
+                OwnedErrorName::try_from(name).unwrap(),
+                Some("denied".to_string()),
+                dummy_msg.clone(),
+            ));
+            assert!(is_access_denied(&err), "expected access denied for {name}");
+        }
+
+        let fdo_denied = RpcError::Dbus(zbus::Error::FDO(Box::new(
+            zbus::fdo::Error::AccessDenied("Polkit denied".to_string()),
+        )));
+        assert!(is_access_denied(&fdo_denied));
+
+        assert!(!is_access_denied(&RpcError::Timeout));
+        assert!(!is_access_denied(&RpcError::Dbus(zbus::Error::Failure(
+            "transient".to_string()
+        ))));
+        let svc_unknown = RpcError::Dbus(zbus::Error::MethodError(
+            OwnedErrorName::try_from("org.freedesktop.DBus.Error.ServiceUnknown").unwrap(),
+            None,
+            dummy_msg,
+        ));
+        assert!(!is_access_denied(&svc_unknown));
+        let fdo_failed = RpcError::Dbus(zbus::Error::FDO(Box::new(zbus::fdo::Error::Failed(
+            "generic".to_string(),
+        ))));
+        assert!(!is_access_denied(&fdo_failed));
+
+        assert_eq!(
+            classify_all_failed_snapshot(false, true, Some("AccessDenied".to_string())),
+            SnapshotError::Unauthorized
+        );
+        assert_eq!(
+            classify_all_failed_snapshot(true, false, Some("ServiceUnknown".to_string())),
+            SnapshotError::Disconnected("ServiceUnknown".to_string())
+        );
+        assert_eq!(
+            classify_all_failed_snapshot(false, false, Some("timeout".to_string())),
+            SnapshotError::Transient("timeout".to_string())
+        );
+    }
+
+    #[test]
+    fn preview_env_parsing_uses_parse_env_bool_consistently() {
+        for truthy in ["1", " 1 ", "true", "TRUE", "yes", "Yes", "on", " ON "] {
+            assert!(
+                parse_preview_env(Some(truthy)),
+                "expected UCC_PREVIEW={truthy:?} to enable preview"
+            );
+        }
+        for falsy in [
+            "0", "false", "FALSE", "no", "off", " OFF ", "", "   ", "maybe",
+        ] {
+            assert!(
+                !parse_preview_env(Some(falsy)),
+                "expected UCC_PREVIEW={falsy:?} not to enable preview"
+            );
+        }
+        assert!(!parse_preview_env(None));
+    }
+
+    #[tokio::test]
+    async fn read_rpc_semaphore_bounds_concurrency_below_daemon_limit() {
+        assert_eq!(MAX_CONCURRENT_READ_RPCS, 6);
+        const {
+            assert!(MAX_CONCURRENT_READ_RPCS < 8);
+        }
+
+        let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_READ_RPCS));
+        assert_eq!(sem.available_permits(), 6);
+        let mut permits = Vec::new();
+        for _ in 0..MAX_CONCURRENT_READ_RPCS {
+            permits.push(sem.try_acquire().expect("permit available"));
+        }
+        assert!(sem.try_acquire().is_err(), "7th permit must block");
+        drop(permits);
+        assert_eq!(sem.available_permits(), 6);
+
+        let (_tx, shutdown_rx) = watch::channel(false);
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+
+        let make_call = |id: usize| {
+            let sem = Arc::clone(&sem);
+            let shutdown_rx = shutdown_rx.clone();
+            let in_flight = Arc::clone(&in_flight);
+            let max_in_flight = Arc::clone(&max_in_flight);
+            async move {
+                run_read_rpc_raw_with_timeout_or_shutdown(
+                    &sem,
+                    &shutdown_rx,
+                    Duration::from_secs(2),
+                    async move {
+                        let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_in_flight.fetch_max(cur, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        in_flight.fetch_sub(1, Ordering::SeqCst);
+                        Ok(id)
+                    },
+                )
+                .await
+            }
+        };
+
+        let results = tokio::join!(
+            make_call(0),
+            make_call(1),
+            make_call(2),
+            make_call(3),
+            make_call(4),
+            make_call(5),
+            make_call(6),
+            make_call(7),
+        );
+        let vals = [
+            results.0, results.1, results.2, results.3, results.4, results.5, results.6, results.7,
+        ];
+        for (idx, res) in vals.into_iter().enumerate() {
+            assert!(matches!(res, Some(Ok(v)) if v == idx));
+        }
+        assert_eq!(in_flight.load(Ordering::SeqCst), 0);
+        assert!(
+            max_in_flight.load(Ordering::SeqCst) <= MAX_CONCURRENT_READ_RPCS,
+            "observed {} concurrent reads, limit is {}",
+            max_in_flight.load(Ordering::SeqCst),
+            MAX_CONCURRENT_READ_RPCS
+        );
+        assert_eq!(sem.available_permits(), MAX_CONCURRENT_READ_RPCS);
     }
 }
