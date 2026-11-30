@@ -263,6 +263,10 @@ fn test_permission_denied_on_readonly_directory() {
 
     #[cfg(unix)]
     {
+        if nix::unistd::geteuid().is_root() {
+            let _ = fs::remove_dir_all(&temp_dir);
+            return;
+        }
         use std::os::unix::fs::PermissionsExt;
         // Strip write permission from directory
         fs::set_permissions(&readonly_dir, fs::Permissions::from_mode(0o555)).expect("chmod 555");
@@ -437,6 +441,18 @@ fn write_atomic_sequential_and_backup_rotation_cross_platform() {
     let orphan_restore = nested.join(".настройки settings.json.tmp_restore.999999902.999999");
     fs::write(&orphan_tmp, b"stale tmp").expect("write orphan tmp");
     fs::write(&orphan_restore, b"stale restore").expect("write orphan restore");
+    #[cfg(not(unix))]
+    {
+        let stale = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+        for p in [&orphan_tmp, &orphan_restore] {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(stale)
+                .unwrap();
+        }
+    }
 
     let removed = cleanup_temp_files(&nested).expect("cleanup temp files");
     assert_eq!(removed, 2);

@@ -73,56 +73,138 @@ pub struct OfflineImportOutput {
     pub pending: Value,
 }
 
-fn open_regular_nonblocking(path: &Path) -> std::io::Result<File> {
+#[cfg(unix)]
+struct RawFdGuard(std::os::unix::io::RawFd);
+
+#[cfg(unix)]
+impl Drop for RawFdGuard {
+    fn drop(&mut self) {
+        let _ = nix::unistd::close(self.0);
+    }
+}
+
+#[cfg(unix)]
+fn open_proc_fd(raw_fd: std::os::unix::io::RawFd, write: bool) -> std::io::Result<File> {
     let mut opts = OpenOptions::new();
-    opts.read(true);
+    if write {
+        opts.write(true);
+    } else {
+        opts.read(true);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        match opts.open(format!("/proc/self/fd/{raw_fd}")) {
+            Ok(f) => Ok(f),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                opts.open(format!("/dev/fd/{raw_fd}"))
+            }
+            Err(err) => Err(err),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        opts.open(format!("/dev/fd/{raw_fd}"))
+    }
+}
+
+fn open_regular_nonblocking(path: &Path) -> std::io::Result<File> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(
-            (nix::fcntl::OFlag::O_NONBLOCK
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let file_name = path.file_name().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("Path has no file name: {}", path.display()),
+            )
+        })?;
+        let parent_fd = nix::fcntl::open(
+            parent,
+            nix::fcntl::OFlag::O_RDONLY
+                | nix::fcntl::OFlag::O_DIRECTORY
+                | nix::fcntl::OFlag::O_NOFOLLOW
+                | nix::fcntl::OFlag::O_CLOEXEC,
+            nix::sys::stat::Mode::empty(),
+        )
+        .map_err(|e| match e {
+            nix::errno::Errno::ELOOP | nix::errno::Errno::ENOTDIR => std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "Refusing to traverse symlink or non-directory parent {}",
+                    parent.display()
+                ),
+            ),
+            other => std::io::Error::from_raw_os_error(other as i32),
+        })?;
+        let parent_guard = RawFdGuard(parent_fd);
+        let fd = nix::fcntl::openat(
+            Some(parent_guard.0),
+            file_name,
+            nix::fcntl::OFlag::O_RDONLY
+                | nix::fcntl::OFlag::O_NONBLOCK
                 | nix::fcntl::OFlag::O_NOFOLLOW
                 | nix::fcntl::OFlag::O_NOCTTY
-                | nix::fcntl::OFlag::O_CLOEXEC)
-                .bits(),
-        );
+                | nix::fcntl::OFlag::O_CLOEXEC,
+            nix::sys::stat::Mode::empty(),
+        )
+        .map_err(|e| match e {
+            nix::errno::Errno::ELOOP => std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("Refusing to read symlink {}", path.display()),
+            ),
+            other => std::io::Error::from_raw_os_error(other as i32),
+        })?;
+        let fd_guard = RawFdGuard(fd);
+        let st = nix::sys::stat::fstat(fd_guard.0)
+            .map_err(|e| std::io::Error::from_raw_os_error(e as i32))?;
+        let ftype = nix::sys::stat::SFlag::from_bits_truncate(st.st_mode);
+        if ftype != nix::sys::stat::SFlag::S_IFREG {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("Refusing to read non-regular file {}", path.display()),
+            ));
+        }
+        open_proc_fd(fd_guard.0, false)
     }
-    let file = opts.open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("Refusing to read non-regular file {}", path.display()),
-        ));
+    #[cfg(not(unix))]
+    {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let pmeta = fs::symlink_metadata(parent)?;
+            if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "Refusing to traverse symlink or non-directory parent {}",
+                        parent.display()
+                    ),
+                ));
+            }
+        }
+        let lmeta = fs::symlink_metadata(path)?;
+        if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "Refusing to read symlink or non-regular file {}",
+                    path.display()
+                ),
+            ));
+        }
+        let file = OpenOptions::new().read(true).open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("Refusing to read non-regular file {}", path.display()),
+            ));
+        }
+        Ok(file)
     }
-    Ok(file)
 }
 
 fn read_json_file(path: &Path) -> Result<Value, ConfigError> {
-    let limit = crate::persistence::MAX_CONFIG_FILE_BYTES as u64;
-    let file = open_regular_nonblocking(path)?;
-    let meta_len = file.metadata()?.len();
-    if meta_len > limit {
-        return Err(ConfigError::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!(
-                "JSON file {} exceeds maximum allowed size of {} bytes",
-                path.display(),
-                limit
-            ),
-        )));
-    }
-    let mut buf = Vec::with_capacity(meta_len.min(limit) as usize);
-    file.take(limit + 1).read_to_end(&mut buf)?;
-    if buf.len() as u64 > limit {
-        return Err(ConfigError::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!(
-                "JSON file {} exceeds maximum allowed size of {} bytes",
-                path.display(),
-                limit
-            ),
-        )));
-    }
+    let (buf, _) = crate::persistence::read_bounded_nofollow(path)?;
     let text = String::from_utf8(buf)
         .map_err(|e| ConfigError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
     Ok(serde_json::from_str(&text)?)
@@ -1711,25 +1793,24 @@ pub fn write_offline_import_bundle(
         return Err(ConfigError::ReadOnlyPreview);
     }
 
-    if fs::symlink_metadata(output_dir).is_ok() {
-        return Err(ConfigError::Io(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            format!("Output directory already exists: {}", output_dir.display()),
-        )));
-    }
-
     let parent = output_dir
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let base_name = output_dir
-        .file_name()
-        .and_then(|n| n.to_str())
+    let target_name = output_dir.file_name().ok_or_else(|| {
+        ConfigError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Invalid output directory name",
+        ))
+    })?;
+    let base_name = target_name
+        .to_str()
         .filter(|n| !n.is_empty())
         .unwrap_or("import-bundle");
 
     // Open and pin parent directory with O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC BEFORE
-    // creating any staging directory so symlink parent traversal is rejected up front.
+    // probing output_dir or creating any staging directory so symlink parent traversal
+    // is rejected up front.
     #[cfg(unix)]
     let parent_dir = {
         use std::os::unix::fs::OpenOptionsExt;
@@ -1743,9 +1824,14 @@ pub fn write_offline_import_bundle(
             )
             .open(parent)
             .map_err(|err| {
-                if err.raw_os_error() == Some(nix::errno::Errno::ELOOP as i32) {
+                if matches!(
+                    err.raw_os_error(),
+                    Some(x)
+                        if x == nix::errno::Errno::ELOOP as i32
+                            || x == nix::errno::Errno::ENOTDIR as i32
+                ) {
                     ConfigError::PermissionDenied(format!(
-                        "Refusing to write import bundle inside symlink parent {}",
+                        "Refusing to write import bundle inside symlink or non-directory parent {}",
                         parent.display()
                     ))
                 } else {
@@ -1754,64 +1840,139 @@ pub fn write_offline_import_bundle(
             })?
     };
 
-    let staging_dir = loop {
+    #[cfg(not(unix))]
+    {
+        let pmeta = fs::symlink_metadata(parent).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::PermissionDenied {
+                ConfigError::PermissionDenied(format!(
+                    "Permission denied inspecting parent {}: {err}",
+                    parent.display()
+                ))
+            } else {
+                ConfigError::Io(err)
+            }
+        })?;
+        if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
+            return Err(ConfigError::PermissionDenied(format!(
+                "Refusing to write import bundle inside symlink or non-directory parent {}",
+                parent.display()
+            )));
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        if nix::sys::stat::fstatat(
+            Some(parent_dir.as_raw_fd()),
+            target_name,
+            nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
+        )
+        .is_ok()
+        {
+            return Err(ConfigError::Io(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("Output directory already exists: {}", output_dir.display()),
+            )));
+        }
+    }
+    #[cfg(not(unix))]
+    if fs::symlink_metadata(output_dir).is_ok() {
+        return Err(ConfigError::Io(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("Output directory already exists: {}", output_dir.display()),
+        )));
+    }
+
+    let (staging_name_str, staging_dir) = loop {
         let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
-        let candidate = parent.join(format!(".{base_name}.staging-{}-{seq}", std::process::id()));
+        let name = format!(".{base_name}.staging-{}-{seq}", std::process::id());
+        let candidate = parent.join(&name);
         #[cfg(unix)]
         let created = {
-            use std::os::unix::fs::DirBuilderExt;
-            fs::DirBuilder::new().mode(0o700).create(&candidate)
+            use std::os::unix::io::AsRawFd;
+            nix::sys::stat::mkdirat(
+                Some(parent_dir.as_raw_fd()),
+                name.as_str(),
+                nix::sys::stat::Mode::from_bits_truncate(0o700),
+            )
+            .map_err(|e| std::io::Error::from_raw_os_error(e as i32))
         };
         #[cfg(not(unix))]
         let created = fs::create_dir(&candidate);
         match created {
-            Ok(()) => break candidate,
+            Ok(()) => break (name, candidate),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(ConfigError::Io(err)),
         }
     };
 
     let stage_result: Result<(), ConfigError> = (|| {
+        #[cfg(unix)]
+        let staging_dir_fd = {
+            use std::os::unix::io::AsRawFd;
+            let fd = nix::fcntl::openat(
+                Some(parent_dir.as_raw_fd()),
+                staging_name_str.as_str(),
+                nix::fcntl::OFlag::O_RDONLY
+                    | nix::fcntl::OFlag::O_DIRECTORY
+                    | nix::fcntl::OFlag::O_NOFOLLOW
+                    | nix::fcntl::OFlag::O_CLOEXEC,
+                nix::sys::stat::Mode::empty(),
+            )
+            .map_err(|e| ConfigError::Io(std::io::Error::from_raw_os_error(e as i32)))?;
+            RawFdGuard(fd)
+        };
+        #[cfg(not(unix))]
+        let _ = &staging_name_str;
+
         for (name, value) in [
             ("settings", &output.settings),
             ("report.json", &output.report),
             ("pending.json", &output.pending),
             ("desktop-preferences.json", preferences),
         ] {
-            let path = staging_dir.join(name);
-            let mut opts = OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            let mut file = opts.open(&path)?;
             let mut serialized = serde_json::to_string_pretty(value)?;
             serialized.push('\n');
-            file.write_all(serialized.as_bytes())?;
-            file.sync_all()?;
+            #[cfg(unix)]
+            {
+                let fd = nix::fcntl::openat(
+                    Some(staging_dir_fd.0),
+                    name,
+                    nix::fcntl::OFlag::O_WRONLY
+                        | nix::fcntl::OFlag::O_CREAT
+                        | nix::fcntl::OFlag::O_EXCL
+                        | nix::fcntl::OFlag::O_NOFOLLOW
+                        | nix::fcntl::OFlag::O_CLOEXEC,
+                    nix::sys::stat::Mode::from_bits_truncate(0o600),
+                )
+                .map_err(|e| ConfigError::Io(std::io::Error::from_raw_os_error(e as i32)))?;
+                let fd_guard = RawFdGuard(fd);
+                let mut file = open_proc_fd(fd_guard.0, true)?;
+                file.write_all(serialized.as_bytes())?;
+                file.flush()?;
+                nix::unistd::fsync(fd_guard.0)
+                    .map_err(|e| ConfigError::Io(std::io::Error::from(e)))?;
+            }
+            #[cfg(not(unix))]
+            {
+                let path = staging_dir.join(name);
+                let mut file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)?;
+                file.write_all(serialized.as_bytes())?;
+                file.sync_all()?;
+            }
         }
 
         let _ = crate::ConfigManager::load_from_path(&staging_dir.join("settings"))?;
 
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            if let Ok(staging_fd) = OpenOptions::new()
-                .read(true)
-                .custom_flags(
-                    (nix::fcntl::OFlag::O_DIRECTORY
-                        | nix::fcntl::OFlag::O_NOFOLLOW
-                        | nix::fcntl::OFlag::O_CLOEXEC)
-                        .bits(),
-                )
-                .open(&staging_dir)
-            {
-                staging_fd.sync_all()?;
-            }
-        }
+        nix::unistd::fsync(staging_dir_fd.0)
+            .map_err(|e| ConfigError::Io(std::io::Error::from(e)))?;
 
+        #[cfg(not(unix))]
         if fs::symlink_metadata(output_dir).is_ok() {
             return Err(ConfigError::Io(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,

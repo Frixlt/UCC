@@ -187,6 +187,16 @@ fn t_cfg_06_cleanup_temp_files_removes_restore_temp_orphans() {
     let dir = unique_temp_dir("cleanup_restore");
     let orphan = dir.join(".settings.json.tmp_restore.999999901.5678");
     fs::write(&orphan, "stale").unwrap();
+    #[cfg(not(unix))]
+    {
+        let stale = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&orphan)
+            .unwrap()
+            .set_modified(stale)
+            .unwrap();
+    }
 
     let _ = cleanup_temp_files(&dir);
 

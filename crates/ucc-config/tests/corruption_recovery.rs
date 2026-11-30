@@ -353,6 +353,10 @@ fn test_atomic_write_preserves_target_on_failure() {
     // 2. Make target file read-only to simulate write failure
     #[cfg(unix)]
     {
+        if nix::unistd::geteuid().is_root() {
+            let _ = fs::remove_dir_all(&temp_dir);
+            return;
+        }
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&config_file, fs::Permissions::from_mode(0o444)).expect("set readonly");
 
@@ -410,6 +414,18 @@ fn test_cleanup_stale_temp_files() {
     assert!(stale_tmp1.exists());
     assert!(stale_tmp2.exists());
     assert!(stale_tmp3.exists());
+    #[cfg(not(unix))]
+    {
+        let stale = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+        for p in [&stale_tmp1, &stale_tmp2, &stale_tmp3] {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(stale)
+                .unwrap();
+        }
+    }
 
     let cleaned = cleanup_temp_files(&temp_dir).expect("cleanup stale temp files");
     assert_eq!(cleaned, 3, "Must clean up exactly 3 orphan temp files");

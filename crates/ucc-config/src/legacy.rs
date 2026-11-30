@@ -377,15 +377,19 @@ impl SettingsManager {
         crate::persistence::write_atomic(&self.settings_file, json.as_bytes())
     }
 
-    /// Reads settings from disk (bounded to 16 MiB), falling back to `.bak`/`.backup`
-    /// if the primary file is corrupted or oversized.
+    /// Reads settings from disk (bounded to 8 MiB), falling back to `.bak`/`.backup`
+    /// if the primary file is missing, corrupted, or oversized.
     pub fn read_settings(&self) -> Result<TccSettings, ConfigError> {
-        if self.settings_file.exists() {
-            if let Ok(content) = read_bounded_to_string(&self.settings_file) {
-                if let Some(settings) = self.parse_settings_json(&content) {
-                    return Ok(settings);
+        match crate::persistence::read_bounded_nofollow(&self.settings_file) {
+            Ok((buf, _)) => {
+                if let Ok(content) = String::from_utf8(buf) {
+                    if let Some(settings) = self.parse_settings_json(&content) {
+                        return Ok(settings);
+                    }
                 }
             }
+            Err(err @ ConfigError::PermissionDenied(_)) => return Err(err),
+            Err(_) => {}
         }
 
         // Fallback to .bak or .backup
@@ -397,11 +401,9 @@ impl SettingsManager {
         ];
 
         for backup_file in &candidate_backups {
-            if backup_file.exists() {
-                if let Ok(content) = read_bounded_to_string(backup_file) {
-                    if let Some(settings) = self.parse_settings_json(&content) {
-                        return Ok(settings);
-                    }
+            if let Ok(content) = read_bounded_to_string(backup_file) {
+                if let Some(settings) = self.parse_settings_json(&content) {
+                    return Ok(settings);
                 }
             }
         }

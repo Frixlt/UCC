@@ -571,6 +571,13 @@ pub(crate) fn read_bounded_nofollow(path: &Path) -> Result<(Vec<u8>, Option<u32>
     #[cfg(not(unix))]
     {
         use std::io::Read as _;
+        let map_io_err = |e: std::io::Error, ctx: &str| -> ConfigError {
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                ConfigError::PermissionDenied(format!("{ctx}: {e}"))
+            } else {
+                ConfigError::Io(e)
+            }
+        };
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             if let Ok(pmeta) = fs::symlink_metadata(parent) {
                 if pmeta.file_type().is_symlink() {
@@ -581,14 +588,20 @@ pub(crate) fn read_bounded_nofollow(path: &Path) -> Result<(Vec<u8>, Option<u32>
                 }
             }
         }
-        let lmeta = fs::symlink_metadata(path)?;
+        let lmeta = fs::symlink_metadata(path).map_err(|e| {
+            map_io_err(
+                e,
+                &format!("Permission denied inspecting {}", path.display()),
+            )
+        })?;
         if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
             return Err(ConfigError::PermissionDenied(format!(
                 "Refusing to read symlink or non-regular file {}",
                 path.display()
             )));
         }
-        let file = fs::File::open(path)?;
+        let file = fs::File::open(path)
+            .map_err(|e| map_io_err(e, &format!("Permission denied opening {}", path.display())))?;
         let meta = file.metadata()?;
         if !meta.is_file() {
             return Err(ConfigError::PermissionDenied(format!(
@@ -1030,7 +1043,16 @@ pub fn write_atomic(target_path: impl AsRef<Path>, content: &[u8]) -> Result<(),
             }
         }
 
-        fs::rename(temp_guard.path(), target_path)?;
+        fs::rename(temp_guard.path(), target_path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                ConfigError::PermissionDenied(format!(
+                    "Permission denied replacing {}: {e}",
+                    target_path.display()
+                ))
+            } else {
+                ConfigError::Io(e)
+            }
+        })?;
         temp_guard.disarm();
         Ok(())
     }
@@ -1129,17 +1151,34 @@ pub(crate) fn write_atomic_restore(
         temp_name.push(file_name);
         temp_name.push(format!(".tmp_restore.{pid}.{seq}.{nanos}"));
         let temp_path = parent.join(temp_name);
+        let map_io_err = |e: std::io::Error, ctx: &str| -> ConfigError {
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                ConfigError::PermissionDenied(format!("{ctx}: {e}"))
+            } else {
+                ConfigError::Io(e)
+            }
+        };
         let mut guard = {
             let mut opts = fs::OpenOptions::new();
             opts.write(true).create_new(true);
-            let mut temp_file = opts.open(&temp_path)?;
+            let mut temp_file = opts.open(&temp_path).map_err(|e| {
+                map_io_err(
+                    e,
+                    &format!("Permission denied creating {}", temp_path.display()),
+                )
+            })?;
             let guard = TempFileGuard::new(temp_path.clone());
             temp_file.write_all(content)?;
             temp_file.flush()?;
             temp_file.sync_all()?;
             guard
         };
-        fs::rename(guard.path(), target_path)?;
+        fs::rename(guard.path(), target_path).map_err(|e| {
+            map_io_err(
+                e,
+                &format!("Permission denied replacing {}", target_path.display()),
+            )
+        })?;
         guard.disarm();
         Ok(())
     }
