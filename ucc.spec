@@ -13,6 +13,7 @@ Source0:        https://github.com/Frixlt/UCC/releases/download/v%{dist_version}
 Provides:       ucc-rusted = %{epoch}:%{version}-%{release}
 
 BuildRequires:  cmake >= 3.20
+BuildRequires:  make
 BuildRequires:  cargo >= 1.89
 BuildRequires:  rust >= 1.89
 BuildRequires:  gcc-c++
@@ -63,7 +64,7 @@ cargo build --workspace --release --locked ${OFFLINE_FLAG} --bins --target-dir t
   -DBUILD_GNOME=ON \
   -DBUILD_CLI=OFF \
   -DUCC_PACKAGE_RUST_RUNTIME=ON
-%cmake_build -j
+%cmake_build
 
 %install
 %cmake_install
@@ -104,6 +105,7 @@ systemctl daemon-reload > /dev/null 2>&1 || true
 %{_bindir}/ucc-cli
 %{_bindir}/ucc-desktop-tray
 %{_bindir}/ucc-session-agent
+%dir /usr/lib/ucc
 /usr/lib/ucc/ucc-hardware
 /usr/lib/ucc/ucc-sleep
 /usr/lib/ucc/ucc-import-check
@@ -140,6 +142,7 @@ systemctl daemon-reload > /dev/null 2>&1 || true
 %{_datadir}/zsh/site-functions/_ucc-cli
 %{_datadir}/fish/vendor_completions.d/ucc-cli.fish
 # GNOME Shell extension
+%dir %{_datadir}/gnome-shell/extensions/ucc@uniwill.com
 %{_datadir}/gnome-shell/extensions/ucc@uniwill.com/metadata.json
 %{_datadir}/gnome-shell/extensions/ucc@uniwill.com/extension.js
 %{_datadir}/gnome-shell/extensions/ucc@uniwill.com/uccdClient.js

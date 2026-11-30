@@ -51,10 +51,13 @@ fn r14_version_is_monotonic_above_0_3_0_for_same_pkgname_packages() {
         .expect("debian/changelog header must contain ')'");
     let raw_version = &first_line[start + 1..start + 1 + end];
 
-    let has_epoch = raw_version.contains(':');
-    let parsed = parse_semver_triple(raw_version);
+    let (epoch, version_part) = match raw_version.split_once(':') {
+        Some((ep, rest)) => (ep.parse::<u64>().unwrap_or(0), rest),
+        None => (0, raw_version),
+    };
+    let parsed = parse_semver_triple(version_part);
     assert!(
-        has_epoch || parsed > (0, 3, 0),
+        epoch > 0 || parsed > (0, 3, 0),
         "R14: debian/changelog top version '{raw_version}' is not monotonic above previous 0.3.0 for same-pkgname package `ucc`"
     );
 }

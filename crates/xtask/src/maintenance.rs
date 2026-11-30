@@ -909,39 +909,34 @@ pub fn prepare_deployment(
         .collect();
     let tcc_origins = [args.tcc_dir.join("settings"), args.tcc_dir.join("profiles")];
 
-    let mut fingerprints = Vec::new();
-    for origin in data_origins
-        .iter()
-        .chain(tcc_origins.iter())
-        .chain(std::iter::once(&args.tcc_archive))
-    {
-        let resolved = fs::canonicalize(origin)
-            .map_err(|e| format!("Failed resolving {}: {e}", origin.display()))?;
-        fingerprints.push(json!({
-            "path": resolved.display().to_string(),
-            "sha256": file_sha256(&resolved)?,
-        }));
-    }
-
     let snap_data = snapshot.join("Data");
     fs::create_dir(&snap_data).map_err(|e| format!("mkdir Data failed: {e}"))?;
     set_dir_mode(&snap_data, 0o700)?;
-    for origin in &data_origins {
-        fs::copy(origin, snap_data.join(origin.file_name().unwrap()))
-            .map_err(|e| format!("Copy {} failed: {e}", origin.display()))?;
-    }
 
     let snap_tcc = snapshot.join("tcc");
     fs::create_dir(&snap_tcc).map_err(|e| format!("mkdir tcc failed: {e}"))?;
     set_dir_mode(&snap_tcc, 0o700)?;
-    for origin in &tcc_origins {
-        fs::copy(origin, snap_tcc.join(origin.file_name().unwrap()))
-            .map_err(|e| format!("Copy {} failed: {e}", origin.display()))?;
-    }
 
     let snap_asar = snapshot.join("app.asar");
-    fs::copy(&args.tcc_archive, &snap_asar)
-        .map_err(|e| format!("Copy {} failed: {e}", args.tcc_archive.display()))?;
+
+    let mut fingerprints = Vec::new();
+    let mut copy_and_fingerprint = |origin: &Path, snap_dst: &Path| -> Result<(), String> {
+        let resolved = fs::canonicalize(origin)
+            .map_err(|e| format!("Failed resolving {}: {e}", origin.display()))?;
+        copy_private_regular_file(&resolved, snap_dst)?;
+        fingerprints.push(json!({
+            "path": resolved.display().to_string(),
+            "sha256": file_sha256(snap_dst)?,
+        }));
+        Ok(())
+    };
+    for origin in &data_origins {
+        copy_and_fingerprint(origin, &snap_data.join(origin.file_name().unwrap()))?;
+    }
+    for origin in &tcc_origins {
+        copy_and_fingerprint(origin, &snap_tcc.join(origin.file_name().unwrap()))?;
+    }
+    copy_and_fingerprint(&args.tcc_archive, &snap_asar)?;
 
     let import_dir = bundle.join("import");
     let report = run_import_offline(&ImportOfflineArgs {
@@ -1656,31 +1651,42 @@ impl<'a> DeploymentManager<'a> {
         }
 
         if state.package_installed {
-            run_checked(
-                self.runner,
-                "pacman",
-                &["-R", "--noconfirm", PACKAGE_NAME],
-                &[],
-            )?;
+            if run_unchecked(self.runner, "pacman", &["-Q", PACKAGE_NAME])?.status == 0 {
+                run_checked(
+                    self.runner,
+                    "pacman",
+                    &["-R", "--noconfirm", PACKAGE_NAME],
+                    &[],
+                )?;
+            }
             let settings_dir = self.path("/etc/ucc")?;
             if settings_dir.exists() {
                 let retired = backup.join("retired-ucc-settings");
-                if let Err(err) = fs::rename(&settings_dir, &retired) {
-                    if err.kind() == io::ErrorKind::CrossesDevices || err.raw_os_error() == Some(18)
-                    {
-                        copy_dir_recursive(&settings_dir, &retired)?;
-                        fs::remove_dir_all(&settings_dir).map_err(|e| {
-                            format!("Failed removing /etc/ucc after cross-device copy: {e}")
-                        })?;
-                    } else {
-                        return Err(format!("Failed retiring /etc/ucc during rollback: {err}"));
+                if !retired.exists() {
+                    if let Err(err) = fs::rename(&settings_dir, &retired) {
+                        if err.kind() == io::ErrorKind::CrossesDevices
+                            || err.raw_os_error() == Some(18)
+                        {
+                            copy_dir_recursive(&settings_dir, &retired)?;
+                            fs::remove_dir_all(&settings_dir).map_err(|e| {
+                                format!("Failed removing /etc/ucc after cross-device copy: {e}")
+                            })?;
+                        } else {
+                            return Err(format!("Failed retiring /etc/ucc during rollback: {err}"));
+                        }
                     }
+                } else {
+                    fs::remove_dir_all(&settings_dir)
+                        .map_err(|e| format!("Failed removing /etc/ucc on rollback retry: {e}"))?;
                 }
             }
             let previous = backup.join("etc/ucc");
             if previous.exists() {
                 copy_dir_recursive(&previous, &settings_dir)?;
             }
+            state.package_installed = false;
+            self.state = Some(state.clone());
+            self.save()?;
         }
 
         if state.services_touched {
@@ -1901,6 +1907,23 @@ impl<'a> DesktopTransition<'a> {
         )?;
         run_checked(self.runner, "systemctl", &["--user", "daemon-reload"], &[])?;
 
+        let rollback_started = |units: &[(&str, bool)]| {
+            for (prev_unit, was_packaged) in units.iter().rev() {
+                if let Err(stop_err) =
+                    run_unchecked(self.runner, "systemctl", &["--user", "stop", prev_unit])
+                {
+                    eprintln!("warning: rollback stop {prev_unit} failed: {stop_err}");
+                }
+                if *was_packaged {
+                    if let Err(dis_err) =
+                        run_unchecked(self.runner, "systemctl", &["--user", "disable", prev_unit])
+                    {
+                        eprintln!("warning: rollback disable {prev_unit} failed: {dis_err}");
+                    }
+                }
+            }
+        };
+
         let mut started_units: Vec<(&str, bool)> = Vec::with_capacity(DESKTOP_ACTIVATE_UNITS.len());
         for unit in DESKTOP_ACTIVATE_UNITS {
             let has_packaged_unit = self
@@ -1908,41 +1931,33 @@ impl<'a> DesktopTransition<'a> {
                 .as_ref()
                 .is_some_and(|dir| dir.join(unit).is_file());
             let step_result = if has_packaged_unit {
-                run_checked(self.runner, "systemctl", &["--user", "enable", unit], &[]).and_then(
-                    |_| run_checked(self.runner, "systemctl", &["--user", "restart", unit], &[]),
-                )
+                match run_checked(self.runner, "systemctl", &["--user", "enable", unit], &[]) {
+                    Ok(_) => {
+                        started_units.push((unit, true));
+                        run_checked(self.runner, "systemctl", &["--user", "restart", unit], &[])
+                    }
+                    Err(e) => Err(e),
+                }
             } else {
                 let unit_flag = format!("--unit={unit}");
                 let bin_name = unit.strip_suffix(".service").unwrap_or(unit);
                 let bin_path = format!("/usr/bin/{bin_name}");
-                run_checked(
+                let res = run_checked(
                     self.runner,
                     "systemd-run",
                     &["--user", "--collect", &unit_flag, &bin_path],
                     &[],
-                )
+                );
+                if res.is_ok() {
+                    started_units.push((unit, false));
+                }
+                res
             };
             if let Err(err) = step_result {
-                // Roll back any units started earlier in this activation attempt.
-                for (prev_unit, was_packaged) in started_units.iter().rev() {
-                    if let Err(stop_err) =
-                        run_unchecked(self.runner, "systemctl", &["--user", "stop", prev_unit])
-                    {
-                        eprintln!("warning: rollback stop {prev_unit} failed: {stop_err}");
-                    }
-                    if *was_packaged {
-                        if let Err(dis_err) = run_unchecked(
-                            self.runner,
-                            "systemctl",
-                            &["--user", "disable", prev_unit],
-                        ) {
-                            eprintln!("warning: rollback disable {prev_unit} failed: {dis_err}");
-                        }
-                    }
-                }
+                // Roll back any units enabled or started in this activation attempt.
+                rollback_started(&started_units);
                 return Err(err);
             }
-            started_units.push((unit, has_packaged_unit));
         }
 
         for attempt in 0..self.poll_attempts {
@@ -1965,6 +1980,7 @@ impl<'a> DesktopTransition<'a> {
             }
         }
 
+        rollback_started(&started_units);
         Err("One or more UCC desktop clients failed to start".to_string())
     }
 

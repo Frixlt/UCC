@@ -26,46 +26,51 @@
     in
     {
       overlays.default = overlay;
-      nixosModules.uccd = import ./nix/nixos-module.nix { inherit overlay; };
+      nixosModules.uccd = ./nix/nixos-module.nix;
       nixosModules.default = self.nixosModules.uccd;
     }
-    // flake-utils.lib.eachDefaultSystem (
-      system:
-      let
-        pkgs = import nixpkgs {
-          inherit system;
-          overlays = [ overlay ];
-        };
+    // flake-utils.lib.eachSystem
+      [
+        "x86_64-linux"
+        "aarch64-linux"
+      ]
+      (
+        system:
+        let
+          pkgs = import nixpkgs {
+            inherit system;
+            overlays = [ overlay ];
+          };
 
-        treefmtEval = treefmt-nix.lib.evalModule pkgs ./treefmt.nix;
-      in
-      {
-        packages.ucc = pkgs.ucc;
-        packages.default = pkgs.ucc;
+          treefmtEval = treefmt-nix.lib.evalModule pkgs ./treefmt.nix;
+        in
+        {
+          packages.ucc = pkgs.ucc;
+          packages.default = pkgs.ucc;
 
-        # `nix fmt`
-        formatter = treefmtEval.config.build.wrapper;
+          # `nix fmt`
+          formatter = treefmtEval.config.build.wrapper;
 
-        # `nix flake check`
-        checks = {
-          inherit (pkgs) ucc;
-          formatting = treefmtEval.config.build.check self;
-        };
+          # `nix flake check`
+          checks = {
+            inherit (pkgs) ucc;
+            formatting = treefmtEval.config.build.check self;
+          };
 
-        devShells.default = pkgs.mkShell {
-          inputsFrom = [ pkgs.ucc ];
+          devShells.default = pkgs.mkShell {
+            inputsFrom = [ pkgs.ucc ];
 
-          packages = with pkgs; [
-            cmake
-            pkg-config
+            packages = with pkgs; [
+              cmake
+              pkg-config
 
-            # Nix lint + format toolbox — matches what CI runs
-            deadnix
-            nixfmt
-            statix
-            treefmtEval.config.build.wrapper
-          ];
-        };
-      }
-    );
+              # Nix lint + format toolbox — matches what CI runs
+              deadnix
+              nixfmt
+              statix
+              treefmtEval.config.build.wrapper
+            ];
+          };
+        }
+      );
 }

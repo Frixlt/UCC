@@ -329,7 +329,13 @@ fn stage_dist_assets(dest: &Path) -> Result<(), Box<dyn std::error::Error>> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(err.into()),
     }
-    std::os::unix::fs::symlink("uccd-sleep.service", sleep_alias)?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("uccd-sleep.service", &sleep_alias)?;
+    #[cfg(not(unix))]
+    fs::copy(
+        dest.join("lib/systemd/system/uccd-sleep.service"),
+        &sleep_alias,
+    )?;
     maintenance::install_user_systemd_units(&root, dest).map_err(io::Error::other)?;
     stage_release_metadata(&root, dest)?;
     Ok(())
@@ -832,9 +838,7 @@ fn build_fixtures() -> Result<PathBuf, Box<dyn std::error::Error>> {
     let base_dir = std::env::var_os("UCC_FIXTURES_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            std::env::temp_dir().join(format!("ucc-fixtures-{}", std::process::id()))
-        });
+        .unwrap_or_else(|| cargo_target_dir().join("fixtures"));
 
     let stand_dir = base_dir.join("stand");
     let extra_dir = base_dir.join("extra");
@@ -1465,17 +1469,22 @@ pub fn bump_versions_in_root(
     dry_run: bool,
 ) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
     validate_semver(new_version)?;
-    let mut updated = Vec::with_capacity(VERSIONED_MANIFESTS.len());
+    let mut planned = Vec::with_capacity(VERSIONED_MANIFESTS.len());
     for (rel, kind) in VERSIONED_MANIFESTS {
         let path = root.join(rel);
         let original = fs::read_to_string(&path)?;
         let rewritten = rewrite_manifest_version(kind, &original, new_version)?;
-        if !dry_run && rewritten != original {
-            fs::write(&path, rewritten)?;
-        }
-        updated.push(path);
+        let changed = rewritten != original;
+        planned.push((path, rewritten, changed));
     }
-    Ok(updated)
+    if !dry_run {
+        for (path, rewritten, changed) in &planned {
+            if *changed {
+                fs::write(path, rewritten)?;
+            }
+        }
+    }
+    Ok(planned.into_iter().map(|(path, _, _)| path).collect())
 }
 
 fn maybe_run_git_cliff(root: &Path, version: &str) {

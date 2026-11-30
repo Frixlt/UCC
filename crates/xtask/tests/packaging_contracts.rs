@@ -193,6 +193,7 @@ fn t_client_01_cpp_libucc_dbus_bool_methods_use_call_method_bool() {
 #[test]
 fn dist_stages_all_runtime_binaries_from_cargo_target_dir() {
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
 
@@ -211,9 +212,10 @@ fn dist_stages_all_runtime_binaries_from_cargo_target_dir() {
         ("ucc-import-check", "lib/ucc"),
     ];
     let create_executable = |name: &str| {
-        let file = bins.join(name);
+        let file = bins.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
         fs::write(&file, name).unwrap();
-        fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
     };
     let run = || {
         Command::new(env!("CARGO_BIN_EXE_xtask"))
@@ -239,8 +241,11 @@ fn dist_stages_all_runtime_binaries_from_cargo_target_dir() {
         String::from_utf8_lossy(&complete.stderr)
     );
     for (name, subdir) in expected {
-        let file = dest.join(subdir).join(name);
+        let file = dest
+            .join(subdir)
+            .join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
         assert_eq!(fs::read_to_string(&file).unwrap(), name);
+        #[cfg(unix)]
         assert_ne!(file.metadata().unwrap().permissions().mode() & 0o111, 0);
     }
     assert!(dest.join("share/man/man1/ucc-cli.1").is_file());
@@ -251,10 +256,15 @@ fn dist_stages_all_runtime_binaries_from_cargo_target_dir() {
         "dist must stage non-empty share/man/man8/uccd.8"
     );
     assert!(dest.join("lib/systemd/system/uccd.service").is_file());
+    #[cfg(unix)]
     assert_eq!(
         fs::read_link(dest.join("lib/systemd/system/uccd-pre-sleep.service")).unwrap(),
         PathBuf::from("uccd-sleep.service")
     );
+    #[cfg(not(unix))]
+    assert!(dest
+        .join("lib/systemd/system/uccd-pre-sleep.service")
+        .is_file());
 }
 
 #[test]
@@ -430,6 +440,8 @@ fn check_versions_cli_and_kernel_dkms_packaging_contracts() {
         "ucc.spec",
         "package.nix",
         "debian/changelog",
+        "kernel/uwcc-rs/dkms.conf",
+        "kernel/uwcc-rs/packaging/arch/PKGBUILD",
     ] {
         let expected_line = format!("{manifest}: {workspace_version}");
         assert!(

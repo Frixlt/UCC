@@ -44,32 +44,41 @@ TRIPLE_SUB=""
 if [[ -n "${CARGO_BUILD_TARGET:-}" ]]; then
   TRIPLE_SUB="/${CARGO_BUILD_TARGET}"
 fi
-DAEMON_BIN="${UCC_INTEROP_DAEMON_BIN:-$TARGET_DIR${TRIPLE_SUB}/debug/examples/interop_daemon}"
-if [[ ! -x "$DAEMON_BIN" ]]; then
-  if command -v cargo >/dev/null 2>&1; then
-    mkdir -p "$TARGET_DIR"
-    build_daemon() {
-      if [[ ! -x "$DAEMON_BIN" ]]; then
-        cargo build --manifest-path "$SOURCE_DIR/Cargo.toml" -p uccd --example interop_daemon --locked --offline
-      fi
-    }
-    if command -v flock >/dev/null 2>&1; then
-      if ! (
-        flock -x 9
-        build_daemon
-      ) 9>"$TARGET_DIR/.ucc-cargo-build.lock"; then
+
+if [[ -n "${UCC_INTEROP_DAEMON_BIN:-}" ]]; then
+  if [[ ! -x "$UCC_INTEROP_DAEMON_BIN" ]]; then
+    echo "ERROR: UCC_INTEROP_DAEMON_BIN is set to '$UCC_INTEROP_DAEMON_BIN', which is not an executable file." >&2
+    exit 1
+  fi
+  DAEMON_BIN="$UCC_INTEROP_DAEMON_BIN"
+else
+  DAEMON_BIN="$TARGET_DIR${TRIPLE_SUB}/debug/examples/interop_daemon"
+  if [[ ! -x "$DAEMON_BIN" ]]; then
+    if command -v cargo >/dev/null 2>&1; then
+      mkdir -p "$TARGET_DIR"
+      build_daemon() {
+        if [[ ! -x "$DAEMON_BIN" ]]; then
+          (cd "$SOURCE_DIR" && cargo build --manifest-path "$SOURCE_DIR/Cargo.toml" --target-dir "$TARGET_DIR" -p uccd --example interop_daemon --locked --offline)
+        fi
+      }
+      if command -v flock >/dev/null 2>&1; then
+        if ! (
+          flock -x 9
+          build_daemon
+        ) 9>"$TARGET_DIR/.ucc-cargo-build.lock"; then
+          echo "Offline cargo build of interop_daemon failed (possibly an empty CARGO_HOME cache)." >&2
+          echo "Provide a prebuilt binary via UCC_INTEROP_DAEMON_BIN=/path/to/interop_daemon or pre-populate Cargo cache." >&2
+          exit 1
+        fi
+      elif ! build_daemon; then
         echo "Offline cargo build of interop_daemon failed (possibly an empty CARGO_HOME cache)." >&2
         echo "Provide a prebuilt binary via UCC_INTEROP_DAEMON_BIN=/path/to/interop_daemon or pre-populate Cargo cache." >&2
         exit 1
       fi
-    elif ! build_daemon; then
-      echo "Offline cargo build of interop_daemon failed (possibly an empty CARGO_HOME cache)." >&2
-      echo "Provide a prebuilt binary via UCC_INTEROP_DAEMON_BIN=/path/to/interop_daemon or pre-populate Cargo cache." >&2
+    else
+      echo "Cargo not found and no prebuilt UCC_INTEROP_DAEMON_BIN provided." >&2
       exit 1
     fi
-  else
-    echo "Cargo not found and no prebuilt UCC_INTEROP_DAEMON_BIN provided." >&2
-    exit 1
   fi
 fi
 

@@ -13,10 +13,10 @@ use std::process::Command;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use xtask::maintenance::{
-    capture_gallery, find_duplicate_json_keys, prepare_deployment, run_parser_check,
-    verify_cyclonedx_sbom_json, verify_gallery_output, CaptureGalleryArgs, CmdOutput,
-    CommandRunner, DeploymentManager, DesktopTransition, PrepareDeploymentArgs,
-    DESKTOP_ACTIVATE_UNITS, DESKTOP_STOP_UNITS, GALLERY_PAGES,
+    capture_gallery, find_duplicate_json_keys, prepare_deployment, verify_cyclonedx_sbom_json,
+    verify_gallery_output, CaptureGalleryArgs, CmdOutput, CommandRunner, DeploymentManager,
+    DesktopTransition, PrepareDeploymentArgs, DESKTOP_ACTIVATE_UNITS, DESKTOP_STOP_UNITS,
+    GALLERY_PAGES,
 };
 use xtask::sha256_hex;
 
@@ -356,7 +356,7 @@ fn deployment_install_rollback_and_checksum_verification() {
     runner.push_reply("pacman", CmdOutput::ok("installed")); // -U
     runner.push_reply("/usr/lib/ucc/ucc-import-check", CmdOutput::ok(""));
     runner.push_reply("systemd-analyze", CmdOutput::ok(""));
-    for _ in 0..7 {
+    for _ in 0..8 {
         runner.push_reply("systemctl", CmdOutput::ok(""));
     }
     runner.push_reply("busctl", CmdOutput::ok("b true\n"));
@@ -405,7 +405,7 @@ fn deployment_install_rollback_and_checksum_verification() {
     fail_runner.push_reply("pacman", CmdOutput::ok("installed"));
     fail_runner.push_reply("/usr/lib/ucc/ucc-import-check", CmdOutput::ok(""));
     fail_runner.push_reply("systemd-analyze", CmdOutput::ok(""));
-    for _ in 0..7 {
+    for _ in 0..8 {
         fail_runner.push_reply("systemctl", CmdOutput::ok(""));
     }
     fail_runner.push_reply("busctl", CmdOutput::ok("b true\n"));
@@ -607,11 +607,22 @@ fn parser_check_rejects_duplicate_json_keys_and_passes_on_repo() {
         .parent()
         .unwrap()
         .to_path_buf();
-    let sbom = r#"{"bomFormat":"CycloneDX","specVersion":"1.5","metadata":{"component":{"name":"ucc-rusted"}},"components":[{"purl":"pkg:cargo/ucc-core@0.0.1"}]}"#;
-    let report = run_parser_check(&repo_root, 6, sbom).unwrap();
-    assert_eq!(report.versions_matched, 6);
-    assert_eq!(report.json_files_checked, 11);
-    assert!(report.importer_self_test);
+    let _ = &repo_root;
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .arg("parser-check")
+        .output()
+        .expect("run xtask parser-check");
+    assert!(
+        out.status.success(),
+        "xtask parser-check failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("valid parser-check JSON");
+    assert_eq!(report["versions_matched"].as_u64(), Some(8));
+    assert_eq!(report["json_files_checked"].as_u64(), Some(11));
+    assert!(report["sbom_components"].as_u64().unwrap_or(0) > 0);
+    assert_eq!(report["importer_self_test"].as_bool(), Some(true));
 }
 
 #[test]
@@ -735,7 +746,7 @@ fn deployment_rejects_path_traversal_and_symlinks_and_installs_private_package_c
     install_runner.push_reply("pacman", CmdOutput::ok("installed")); // -U
     install_runner.push_reply("/usr/lib/ucc/ucc-import-check", CmdOutput::ok(""));
     install_runner.push_reply("systemd-analyze", CmdOutput::ok(""));
-    for _ in 0..7 {
+    for _ in 0..8 {
         install_runner.push_reply("systemctl", CmdOutput::ok(""));
     }
     install_runner.push_reply("busctl", CmdOutput::ok("b true\n"));
@@ -864,8 +875,9 @@ fn prepare_deployment_uses_offline_manifest_and_rust_import_check_fallback() {
         .iter()
         .find(|(prog, _, _)| prog.ends_with("ucc-import-check"))
         .expect("ucc-import-check call recorded");
-    assert!(
-        !import_call.0.contains("/build/bin/ucc-import-check"),
+    assert_ne!(
+        Path::new(&import_call.0),
+        args.build_dir.join("bin/ucc-import-check"),
         "expected Rust ucc-import-check fallback, got: {}",
         import_call.0
     );

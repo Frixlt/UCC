@@ -1,8 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 {
-  overlay ? null,
-}:
-{
   config,
   lib,
   pkgs,
@@ -42,7 +39,7 @@ in
     extraArgs = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
-      example = [ "--verbose" ];
+      example = [ "--debug" ];
       description = "Extra arguments passed to `uccd --start`.";
     };
 
@@ -54,8 +51,6 @@ in
   };
 
   config = lib.mkIf cfg.enable {
-    nixpkgs.overlays = lib.mkIf (overlay != null) [ overlay ];
-
     # Add the package to the system profile so desktop clients and CLI tools are on PATH.
     environment.systemPackages = [ cfg.package ];
 
@@ -83,9 +78,12 @@ in
     systemd.services.uccd = {
       description = "Uniwill Control Center Daemon";
       documentation = [ "man:uccd(8)" ];
+      wants = [ "systemd-modules-load.service" ];
       after = [
         "dbus.service"
         "systemd-modules-load.service"
+        "systemd-udev-trigger.service"
+        "bluetooth.service"
       ];
       requires = [ "dbus.service" ];
       conflicts = [
@@ -98,10 +96,14 @@ in
       ];
       wantedBy = [ "multi-user.target" ];
 
+      unitConfig = {
+        StartLimitIntervalSec = "60s";
+        StartLimitBurst = 5;
+      };
+
       serviceConfig = {
         Type = "dbus";
         BusName = "com.uniwill.uccd";
-        ExecStartPre = "-${cfg.package}/bin/uccd --stop";
         ExecStart =
           "${cfg.package}/bin/uccd --start" + lib.optionalString (cfg.extraArgs != [ ]) " ${extraArgsString}";
         ExecStopPost = "-${cfg.package}/lib/ucc/ucc-hardware --fan-auto";
@@ -128,7 +130,7 @@ in
         NoNewPrivileges = true;
         ReadWritePaths = [
           "/etc/ucc"
-          "/run"
+          "/run/ucc"
           "/sys/devices"
           "-/proc/sys/kernel/nmi_watchdog"
           "-/proc/sys/vm/dirty_writeback_centisecs"
@@ -144,8 +146,14 @@ in
           "/sys/firmware"
         ];
         ProtectKernelModules = true;
+        ProtectKernelLogs = true;
         ProtectControlGroups = true;
+        ProtectClock = true;
+        ProtectHostname = true;
         RestrictNamespaces = true;
+        RestrictSUIDSGID = true;
+        RestrictRealtime = true;
+        SystemCallArchitectures = "native";
         LockPersonality = true;
         MemoryDenyWriteExecute = true;
         CapabilityBoundingSet = [
@@ -158,6 +166,7 @@ in
 
     systemd.services.uccd-sleep = lib.mkIf cfg.enableSleepHandler {
       description = "Preserve UCCD runtime settings across system sleep";
+      documentation = [ "man:uccd(8)" ];
       after = [ "dbus.service" ];
       before = [
         "sleep.target"
@@ -175,7 +184,6 @@ in
         RemainAfterExit = true;
         ExecStart = "${cfg.package}/lib/ucc/ucc-sleep prepare";
         ExecStopPost = "${cfg.package}/lib/ucc/ucc-sleep resume";
-        Environment = [ "UCC_SYSTEMCTL=${config.systemd.package}/bin/systemctl" ];
         TimeoutStartSec = "60s";
         TimeoutStopSec = "30s";
         RuntimeDirectory = "ucc";
@@ -188,7 +196,13 @@ in
         PrivateTmp = true;
         NoNewPrivileges = true;
         ProtectKernelModules = true;
+        ProtectKernelLogs = true;
+        ProtectClock = true;
+        ProtectHostname = true;
         RestrictNamespaces = true;
+        RestrictSUIDSGID = true;
+        RestrictRealtime = true;
+        SystemCallArchitectures = "native";
         LockPersonality = true;
         ReadWritePaths = [
           "/run/ucc"
