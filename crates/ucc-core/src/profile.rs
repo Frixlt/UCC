@@ -15,19 +15,31 @@ const NVIDIA_DYNAMIC_BOOST_MAX_W: u8 = 25;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProfileDisplay {
-    #[serde(default = "default_brightness")]
+    #[serde(
+        default = "default_brightness",
+        deserialize_with = "deserialize_null_brightness"
+    )]
     pub brightness: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub use_brightness: bool,
-    #[serde(default = "default_neg_one")]
+    #[serde(
+        default = "default_neg_one",
+        deserialize_with = "deserialize_null_neg_one"
+    )]
     pub refresh_rate: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub use_ref_rate: bool,
-    #[serde(default = "default_neg_one")]
+    #[serde(
+        default = "default_neg_one",
+        deserialize_with = "deserialize_null_neg_one"
+    )]
     pub x_resolution: i32,
-    #[serde(default = "default_neg_one")]
+    #[serde(
+        default = "default_neg_one",
+        deserialize_with = "deserialize_null_neg_one"
+    )]
     pub y_resolution: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub use_resolution: bool,
     #[serde(
         default,
@@ -80,9 +92,9 @@ impl ProfileDisplay {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProfileWebcam {
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", deserialize_with = "deserialize_null_true")]
     pub status: bool,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", deserialize_with = "deserialize_null_true")]
     pub use_status: bool,
 }
 
@@ -162,13 +174,20 @@ mod manual_pump_voltage_serde {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProfileFanControl {
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", deserialize_with = "deserialize_null_true")]
     pub use_control: bool,
-    #[serde(default = "default_fan_profile")]
+    #[serde(
+        default = "default_fan_profile",
+        deserialize_with = "deserialize_null_fan_profile"
+    )]
     pub fan_profile: String,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", deserialize_with = "deserialize_null_true")]
     pub same_speed: bool,
-    #[serde(rename = "autoControlWC", default = "default_true")]
+    #[serde(
+        rename = "autoControlWC",
+        default = "default_true",
+        deserialize_with = "deserialize_null_true"
+    )]
     pub auto_control_wc: bool,
     #[serde(
         default,
@@ -184,15 +203,31 @@ pub struct ProfileFanControl {
         serialize_with = "manual_pump_voltage_serde::serialize"
     )]
     pub manual_pump_voltage: Option<i32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub enable_water_cooler: bool,
-    #[serde(rename = "tableCPU", default)]
+    #[serde(
+        rename = "tableCPU",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub table_cpu: Vec<FanPoint>,
-    #[serde(rename = "tableGPU", default)]
+    #[serde(
+        rename = "tableGPU",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub table_gpu: Vec<FanPoint>,
-    #[serde(rename = "tablePump", default)]
+    #[serde(
+        rename = "tablePump",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub table_pump: Vec<PumpPoint>,
-    #[serde(rename = "tableWaterCoolerFan", default)]
+    #[serde(
+        rename = "tableWaterCoolerFan",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub table_water_cooler_fan: Vec<FanPoint>,
 }
 
@@ -243,12 +278,40 @@ impl ProfileFanControl {
     }
 }
 
-fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+pub(crate) fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Default + Deserialize<'de>,
 {
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+pub(crate) fn deserialize_null_brightness<'de, D>(deserializer: D) -> Result<i32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<i32>::deserialize(deserializer)?.unwrap_or_else(default_brightness))
+}
+
+pub(crate) fn deserialize_null_neg_one<'de, D>(deserializer: D) -> Result<i32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<i32>::deserialize(deserializer)?.unwrap_or_else(default_neg_one))
+}
+
+pub(crate) fn deserialize_null_true<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or_else(default_true))
+}
+
+pub(crate) fn deserialize_null_fan_profile<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_else(default_fan_profile))
 }
 
 /// Keyboard backlight references within a profile.
@@ -285,7 +348,11 @@ pub struct ProfileLidLighting {
 #[serde(untagged)]
 enum OdmPowerLimitsSerde {
     Object {
-        #[serde(rename = "tdpValues", default)]
+        #[serde(
+            rename = "tdpValues",
+            default,
+            deserialize_with = "deserialize_null_default"
+        )]
         tdp_values: Vec<u32>,
     },
     Array(Vec<u32>),

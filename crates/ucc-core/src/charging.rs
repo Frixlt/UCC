@@ -39,10 +39,11 @@ where
             d.deserialize_str(self)
         }
         fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Self::Value, E> {
-            if s.trim().is_empty() {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
                 Ok(None)
             } else {
-                ChargeType::deserialize(s.into_deserializer()).map(Some)
+                ChargeType::deserialize(trimmed.into_deserializer()).map(Some)
             }
         }
     }

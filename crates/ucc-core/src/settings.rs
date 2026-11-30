@@ -48,16 +48,28 @@ pub fn default_mode_btn() -> String {
     "firmware".to_string()
 }
 
+fn deserialize_null_mode_btn<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_else(default_mode_btn))
+}
+
 /// Experimental feature toggles stored under `experimental` in `settings.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExperimentalSettings {
-    #[serde(rename = "modeButton0x00b0Action", default = "default_mode_btn")]
+    #[serde(
+        rename = "modeButton0x00b0Action",
+        default = "default_mode_btn",
+        deserialize_with = "deserialize_null_mode_btn"
+    )]
     pub mode_button_0x00b0_action: String,
 
     /// Per-hotkey remapping table (`VALID_HOTKEY_IDS` -> `VALID_HOTKEY_ACTIONS`).
     #[serde(
         rename = "hotkeyActions",
         default,
+        deserialize_with = "crate::profile::deserialize_null_default",
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub hotkey_actions: BTreeMap<String, String>,

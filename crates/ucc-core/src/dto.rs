@@ -22,19 +22,31 @@ pub struct LegacyFanPointDto {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LegacyDisplayDto {
-    #[serde(default = "default_hundred")]
+    #[serde(
+        default = "default_hundred",
+        deserialize_with = "crate::profile::deserialize_null_brightness"
+    )]
     pub brightness: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::profile::deserialize_null_default")]
     pub use_brightness: bool,
-    #[serde(default = "default_neg_one")]
+    #[serde(
+        default = "default_neg_one",
+        deserialize_with = "crate::profile::deserialize_null_neg_one"
+    )]
     pub refresh_rate: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::profile::deserialize_null_default")]
     pub use_ref_rate: bool,
-    #[serde(default = "default_neg_one")]
+    #[serde(
+        default = "default_neg_one",
+        deserialize_with = "crate::profile::deserialize_null_neg_one"
+    )]
     pub x_resolution: i32,
-    #[serde(default = "default_neg_one")]
+    #[serde(
+        default = "default_neg_one",
+        deserialize_with = "crate::profile::deserialize_null_neg_one"
+    )]
     pub y_resolution: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::profile::deserialize_null_default")]
     pub use_resolution: bool,
     #[serde(
         default,
@@ -140,9 +152,15 @@ pub struct LegacyCpuDto {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LegacyWebcamDto {
-    #[serde(default = "default_true")]
+    #[serde(
+        default = "default_true",
+        deserialize_with = "crate::profile::deserialize_null_true"
+    )]
     pub status: bool,
-    #[serde(default = "default_true")]
+    #[serde(
+        default = "default_true",
+        deserialize_with = "crate::profile::deserialize_null_true"
+    )]
     pub use_status: bool,
 }
 
@@ -150,42 +168,81 @@ pub struct LegacyWebcamDto {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LegacyFanDto {
-    #[serde(default = "default_true")]
+    #[serde(
+        default = "default_true",
+        deserialize_with = "crate::profile::deserialize_null_true"
+    )]
     pub use_control: bool,
-    #[serde(default = "default_fan_profile")]
+    #[serde(
+        default = "default_fan_profile",
+        deserialize_with = "crate::profile::deserialize_null_fan_profile"
+    )]
     pub fan_profile: String,
-    #[serde(default = "default_true")]
+    #[serde(
+        default = "default_true",
+        deserialize_with = "crate::profile::deserialize_null_true"
+    )]
     pub same_speed: bool,
-    #[serde(rename = "autoControlWC", default = "default_true")]
+    #[serde(
+        rename = "autoControlWC",
+        default = "default_true",
+        deserialize_with = "crate::profile::deserialize_null_true"
+    )]
     pub auto_control_wc: bool,
-    #[serde(default = "default_neg_one")]
+    #[serde(
+        default = "default_neg_one",
+        deserialize_with = "crate::profile::deserialize_null_neg_one"
+    )]
     pub manual_fan_speed: i32,
-    #[serde(default = "default_neg_one")]
+    #[serde(
+        default = "default_neg_one",
+        deserialize_with = "crate::profile::deserialize_null_neg_one"
+    )]
     pub manual_pump_voltage: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::profile::deserialize_null_default")]
     pub enable_water_cooler: bool,
-    #[serde(rename = "tableCPU", default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        rename = "tableCPU",
+        default,
+        deserialize_with = "crate::profile::deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub table_cpu: Vec<LegacyFanPointDto>,
-    #[serde(rename = "tableGPU", default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        rename = "tableGPU",
+        default,
+        deserialize_with = "crate::profile::deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub table_gpu: Vec<LegacyFanPointDto>,
-    #[serde(rename = "tablePump", default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        rename = "tablePump",
+        default,
+        deserialize_with = "crate::profile::deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub table_pump: Vec<LegacyFanPointDto>,
     #[serde(
         rename = "tableWaterCoolerFan",
         default,
+        deserialize_with = "crate::profile::deserialize_null_default",
         skip_serializing_if = "Vec::is_empty"
     )]
     pub table_water_cooler_fan: Vec<LegacyFanPointDto>,
 }
 
 /// Legacy wire DTO for keyboard backlight references.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct LegacyKeyboardDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keyboard_profile_data: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keyboard_profile_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyboard_profile_id: Option<String>,
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 /// Legacy wire DTO for ODM profile.
@@ -199,8 +256,57 @@ pub struct LegacyOdmProfileDto {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct LegacyOdmPowerLimitsDto {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::profile::deserialize_null_default")]
     pub tdp_values: Vec<i32>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum LegacyOdmProfileInput {
+    Object(LegacyOdmProfileDto),
+    String(String),
+}
+
+fn deserialize_legacy_odm_profile<'de, D>(
+    deserializer: D,
+) -> Result<Option<LegacyOdmProfileDto>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<LegacyOdmProfileInput>::deserialize(deserializer)?;
+    Ok(opt.map(|v| match v {
+        LegacyOdmProfileInput::Object(dto) => dto,
+        LegacyOdmProfileInput::String(s) => {
+            let trimmed = s.trim();
+            LegacyOdmProfileDto {
+                name: if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                },
+            }
+        }
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum LegacyOdmPowerLimitsInput {
+    Object(LegacyOdmPowerLimitsDto),
+    Array(Vec<i32>),
+}
+
+fn deserialize_legacy_odm_power_limits<'de, D>(
+    deserializer: D,
+) -> Result<Option<LegacyOdmPowerLimitsDto>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<LegacyOdmPowerLimitsInput>::deserialize(deserializer)?;
+    Ok(opt.map(|v| match v {
+        LegacyOdmPowerLimitsInput::Object(dto) => dto,
+        LegacyOdmPowerLimitsInput::Array(tdp_values) => LegacyOdmPowerLimitsDto { tdp_values },
+    }))
 }
 
 /// Legacy wire DTO for complete profile representation across D-Bus and JSON files.
@@ -222,12 +328,14 @@ pub struct LegacyProfileDto {
     #[serde(
         default,
         rename = "odmProfile",
+        deserialize_with = "deserialize_legacy_odm_profile",
         skip_serializing_if = "Option::is_none"
     )]
     pub odm_profile: Option<LegacyOdmProfileDto>,
     #[serde(
         default,
         rename = "odmPowerLimits",
+        deserialize_with = "deserialize_legacy_odm_power_limits",
         skip_serializing_if = "Option::is_none"
     )]
     pub odm_power_limits: Option<LegacyOdmPowerLimitsDto>,
@@ -263,6 +371,10 @@ pub struct LegacyProfileDto {
     pub charge_start_threshold: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub charge_end_threshold: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charging: Option<ChargingPolicy>,
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 fn is_empty_fan_points(s: &&[FanPoint]) -> bool {
@@ -348,6 +460,10 @@ struct LegacyKeyboardDtoRef<'a> {
     keyboard_profile_data: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     keyboard_profile_name: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    keyboard_profile_id: Option<&'a str>,
+    #[serde(flatten, skip_serializing_if = "BTreeMap::is_empty")]
+    extra: &'a BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -401,6 +517,8 @@ struct LegacyProfileDtoRef<'a> {
     charge_start_threshold: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     charge_end_threshold: Option<i32>,
+    #[serde(flatten, skip_serializing_if = "BTreeMap::is_empty")]
+    extra: &'a BTreeMap<String, serde_json::Value>,
 }
 
 impl<'a> LegacyProfileDtoRef<'a> {
@@ -488,6 +606,12 @@ impl<'a> LegacyProfileDtoRef<'a> {
             } else {
                 Some(&profile.keyboard.keyboard_profile_name)
             },
+            keyboard_profile_id: if profile.keyboard.keyboard_profile_id.is_empty() {
+                None
+            } else {
+                Some(&profile.keyboard.keyboard_profile_id)
+            },
+            extra: &profile.keyboard.extra,
         };
 
         let odm_profile = profile
@@ -531,6 +655,7 @@ impl<'a> LegacyProfileDtoRef<'a> {
             charge_type: profile.charging.charge_type.map(ChargeType::as_str),
             charge_start_threshold: profile.charging.start_threshold.map(i32::from),
             charge_end_threshold: profile.charging.end_threshold.map(i32::from),
+            extra: &profile.extra,
         })
     }
 }
@@ -661,18 +786,25 @@ impl LegacyProfileDto {
             ProfileFanControl::default()
         };
 
-        let (keyboard_profile_name, keyboard_profile_data) = match self.keyboard {
+        let (keyboard_profile_name, keyboard_profile_data, kbd_id, kbd_extra) = match self.keyboard
+        {
             Some(k) => (
                 k.keyboard_profile_name.unwrap_or_default(),
                 k.keyboard_profile_data.unwrap_or_default(),
+                k.keyboard_profile_id,
+                k.extra,
             ),
-            None => (String::new(), String::new()),
+            None => (String::new(), String::new(), None, BTreeMap::new()),
         };
         let keyboard = ProfileKeyboard {
             keyboard_profile_name,
-            keyboard_profile_id: self.selected_keyboard_profile.clone().unwrap_or_default(),
+            keyboard_profile_id: self
+                .selected_keyboard_profile
+                .clone()
+                .or(kbd_id)
+                .unwrap_or_default(),
             keyboard_profile_data,
-            extra: std::collections::BTreeMap::new(),
+            extra: kbd_extra,
         };
 
         let odm_power_limits = match self.odm_power_limits {
@@ -703,13 +835,22 @@ impl LegacyProfileDto {
         let start_threshold = convert_charge_threshold(self.charge_start_threshold)?;
         let end_threshold = convert_charge_threshold(self.charge_end_threshold)?;
 
-        let charging = ChargingPolicy {
-            charging_profile: self.charging_profile,
-            charging_priority: self.charging_priority,
-            charge_type,
-            start_threshold,
-            end_threshold,
-        };
+        let mut charging = self.charging.unwrap_or_default();
+        if self.charging_profile.is_some() {
+            charging.charging_profile = self.charging_profile;
+        }
+        if self.charging_priority.is_some() {
+            charging.charging_priority = self.charging_priority;
+        }
+        if charge_type.is_some() {
+            charging.charge_type = charge_type;
+        }
+        if start_threshold.is_some() {
+            charging.start_threshold = start_threshold;
+        }
+        if end_threshold.is_some() {
+            charging.end_threshold = end_threshold;
+        }
 
         let profile = UccProfile {
             id: self.id,
@@ -727,7 +868,7 @@ impl LegacyProfileDto {
             nvidia_dynamic_boost_w: self.nvidia_dynamic_boost_w,
             selected_keyboard_profile: self.selected_keyboard_profile,
             charging,
-            extra: std::collections::BTreeMap::new(),
+            extra: self.extra,
         };
 
         profile.validate()?;
@@ -845,6 +986,12 @@ impl LegacyProfileDto {
             } else {
                 Some(profile.keyboard.keyboard_profile_name.clone())
             },
+            keyboard_profile_id: if profile.keyboard.keyboard_profile_id.is_empty() {
+                None
+            } else {
+                Some(profile.keyboard.keyboard_profile_id.clone())
+            },
+            extra: profile.keyboard.extra.clone(),
         });
 
         let odm_profile = profile
@@ -896,6 +1043,8 @@ impl LegacyProfileDto {
             charge_type,
             charge_start_threshold: profile.charging.start_threshold.map(i32::from),
             charge_end_threshold: profile.charging.end_threshold.map(i32::from),
+            charging: None,
+            extra: profile.extra.clone(),
         }
     }
 
@@ -915,28 +1064,44 @@ impl LegacyProfileDto {
 }
 
 /// Legacy wire DTO for `/etc/ucc/settings.json` and `GetSettingsJSON()`.
+fn deserialize_null_auto<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_else(default_auto))
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LegacySettingsDto {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::profile::deserialize_null_default")]
     pub fahrenheit: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::profile::deserialize_null_default")]
     pub state_map: BTreeMap<String, String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::profile::deserialize_null_default")]
     pub profiles: BTreeMap<String, serde_json::Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::profile::deserialize_null_default")]
     pub custom_keyboard_profiles: BTreeMap<String, serde_json::Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::profile::deserialize_null_default")]
     pub custom_fan_profiles: BTreeMap<String, serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shutdown_time: Option<String>,
-    #[serde(default = "default_true")]
+    #[serde(
+        default = "default_true",
+        deserialize_with = "crate::profile::deserialize_null_true"
+    )]
     pub cpu_settings_enabled: bool,
-    #[serde(default = "default_true")]
+    #[serde(
+        default = "default_true",
+        deserialize_with = "crate::profile::deserialize_null_true"
+    )]
     pub fan_control_enabled: bool,
-    #[serde(default = "default_true")]
+    #[serde(
+        default = "default_true",
+        deserialize_with = "crate::profile::deserialize_null_true"
+    )]
     pub keyboard_backlight_control_supported: bool,
-    #[serde(default = "default_auto")]
+    #[serde(default = "default_auto", deserialize_with = "deserialize_null_auto")]
     pub keyboard_layout: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keyboard_backlight_states: Option<serde_json::Value>,
@@ -964,7 +1129,7 @@ pub struct LegacySettingsDto {
     pub charge_start_threshold: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub charge_end_threshold: Option<i32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::profile::deserialize_null_default")]
     pub experimental: crate::ExperimentalSettings,
 }
 
