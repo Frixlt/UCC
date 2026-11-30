@@ -8,6 +8,7 @@
 #   - no shared libucc-dbus.so (must be linked statically per ADR-01)
 
 set -euo pipefail
+export LC_ALL=C LANG=C
 
 usage() {
   cat <<'EOF'
@@ -75,7 +76,7 @@ elif [ -n "${UCC_LDD_OUTPUT_FILE:-}" ]; then
     echo "ERROR: UCC_LDD_OUTPUT_FILE does not exist: $UCC_LDD_OUTPUT_FILE" >&2
     exit 2
   fi
-  ldd_out="$(cat -- "$UCC_LDD_OUTPUT_FILE")"
+  ldd_out="$(<"$UCC_LDD_OUTPUT_FILE")"
 else
   if [ -z "$bin" ]; then
     echo "ERROR: missing path to ucc-gui binary" >&2
@@ -95,10 +96,10 @@ else
     echo "ERROR: ldd command not found: $ldd_cmd" >&2
     exit 2
   fi
-  ldd_out="$(LC_ALL=C LANG=C "$ldd_cmd" -- "$bin")"
+  ldd_out="$("$ldd_cmd" -- "$bin")"
 fi
 
-if [ -z "$(printf '%s' "$ldd_out" | tr -d '[:space:]')" ]; then
+if [[ "$ldd_out" != *[^[:space:]]* ]]; then
   echo "ERROR: empty ldd output for $target_label" >&2
   exit 1
 fi
@@ -108,10 +109,23 @@ violations=0
 check_forbidden() {
   local label="$1"
   local pattern="$2"
-  local matches=""
-  if matches="$(printf '%s\n' "$ldd_out" | grep -E -- "$pattern" || true)" && [ -n "$matches" ]; then
+  local rc=0
+  local line=""
+  set +e
+  [[ "$ldd_out" =~ $pattern ]]
+  rc=$?
+  set -e
+  if [ "$rc" -eq 2 ]; then
+    echo "ERROR: invalid regex for [$label]: $pattern" >&2
+    exit 2
+  fi
+  if [ "$rc" -eq 0 ]; then
     echo "FAIL [$label]: forbidden ldd dependency detected in $target_label:" >&2
-    printf '%s\n' "$matches" | sed 's/^/  /' >&2
+    while IFS= read -r line || [ -n "$line" ]; do
+      if [[ "$line" =~ $pattern ]]; then
+        printf '  %s\n' "$line" >&2
+      fi
+    done <<< "$ldd_out"
     violations=$((violations + 1))
   fi
 }
