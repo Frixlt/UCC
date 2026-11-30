@@ -429,6 +429,7 @@ impl LiveUccdBackend {
     pub(super) fn apply_profile_keyboard(
         &self,
         profile: &UccProfile,
+        in_flight_tx_id: Option<u64>,
     ) -> Result<(bool, Option<KeyboardRollbackSnapshot>), Option<KeyboardRollbackSnapshot>> {
         if self.is_vendor_unsupported() || ucc_config::is_read_only_preview() {
             return Ok((false, None));
@@ -471,6 +472,9 @@ impl LiveUccdBackend {
                 let lid_saved = self.lock_mutex(&self.lid_saved_keyboard_states).clone();
                 (hw, lid_saved)
             });
+            if let (Some(tx_id), Some(ref snap)) = (in_flight_tx_id, &captured_snap) {
+                self.record_in_flight_kb_baseline(tx_id, snap);
+            }
             let blanked_under_lid = self.is_lid_closed() && blank_kbd_on_lid_close;
             let target_states = if blanked_under_lid {
                 Self::blanked_keyboard_states(&states)

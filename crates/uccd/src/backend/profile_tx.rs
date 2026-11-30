@@ -1026,7 +1026,7 @@ impl LiveUccdBackend {
 
         // Reconcile Keyboard (no swallowed errors)
         if Self::profile_has_keyboard(&latest.profile) {
-            if self.apply_profile_keyboard(&latest.profile).is_err() {
+            if self.apply_profile_keyboard(&latest.profile, None).is_err() {
                 warn!("reconcile: apply_profile_keyboard failed");
                 repair_ok = false;
             }
@@ -1863,11 +1863,6 @@ impl LiveUccdBackend {
             .or_else(|| prev_active_had_ctgp.then_some(0));
 
         undo.prev_ctgp = target_ctgp_offset.and_then(|_| self.read_ctgp_baseline());
-        undo.prev_kb = if Self::profile_has_keyboard(&committed_profile) {
-            self.snapshot_keyboard_rollback()
-        } else {
-            None
-        };
 
         if self.shutting_down.load(Ordering::SeqCst) {
             return self.abort_apply_on_shutdown(undo);
@@ -2000,20 +1995,15 @@ impl LiveUccdBackend {
 
         // Phase 2g: Keyboard backlight
         if Self::profile_has_keyboard(&committed_profile) {
-            if let Some(ref snap) = undo.prev_kb {
-                self.record_in_flight_kb_baseline(tx_id, snap);
-            }
-            match self.apply_profile_keyboard(&committed_profile) {
+            match self.apply_profile_keyboard(&committed_profile, Some(tx_id)) {
                 Ok((applied, snap)) => {
                     if let Some(s) = snap {
-                        self.record_in_flight_kb_baseline(tx_id, &s);
                         undo.prev_kb = Some(s);
                     }
                     undo.wrote_kb = applied;
                 }
                 Err(snap) => {
                     if let Some(s) = snap {
-                        self.record_in_flight_kb_baseline(tx_id, &s);
                         undo.prev_kb = Some(s);
                     }
                     undo.wrote_kb = true;
@@ -2150,7 +2140,7 @@ impl LiveUccdBackend {
             }
             if self.kb_write_seq.load(Ordering::SeqCst) != post_phase2_kb_seq {
                 let kb_ok = if Self::profile_has_keyboard(&committed_profile) {
-                    match self.apply_profile_keyboard(&committed_profile) {
+                    match self.apply_profile_keyboard(&committed_profile, None) {
                         Ok((applied, snap)) => {
                             if undo.prev_kb.is_none() {
                                 undo.prev_kb = snap;
@@ -2697,19 +2687,24 @@ impl LiveUccdBackend {
     }
 
     fn sync_saved_profile_wc_flag(&self, wc_on: bool, prev_enabled: bool) {
-        self.water_cooler_user_disabled
-            .store(!wc_on, Ordering::SeqCst);
-        let new_enabled = if self.water_cooler_available.load(Ordering::SeqCst) {
-            self.water_cooler_enabled.store(wc_on, Ordering::SeqCst);
-            wc_on
-        } else {
-            self.water_cooler_enabled.load(Ordering::SeqCst)
-        };
-        let _ = self.update_settings(|s| {
-            s.water_cooler_enabled = Some(wc_on);
-            Some(())
-        });
-        if new_enabled != prev_enabled {
+        let mut new_enabled = prev_enabled;
+        let committed = self.update_settings_with_commit(
+            |s| {
+                s.water_cooler_enabled = Some(wc_on);
+                Some(())
+            },
+            || {
+                self.water_cooler_user_disabled
+                    .store(!wc_on, Ordering::SeqCst);
+                new_enabled = if self.water_cooler_available.load(Ordering::SeqCst) {
+                    self.water_cooler_enabled.store(wc_on, Ordering::SeqCst);
+                    wc_on
+                } else {
+                    self.water_cooler_enabled.load(Ordering::SeqCst)
+                };
+            },
+        );
+        if committed.is_some() && new_enabled != prev_enabled {
             self.emit_signal(DbusSignalEvent::WaterCoolerStatusChanged {
                 status: if new_enabled { "enabled" } else { "disabled" }.to_string(),
             });
