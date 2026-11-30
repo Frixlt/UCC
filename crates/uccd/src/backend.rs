@@ -1168,13 +1168,6 @@ impl LiveUccdBackend {
                     };
                     if !ucc_config::is_read_only_preview() && !self.write_aborted_by_shutdown() {
                         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-                        let (prev_webcam, updated) = {
-                            let mut active = self.write_rw(&self.active_profile);
-                            let prev = active.webcam.clone();
-                            active.webcam.use_status = true;
-                            active.webcam.status = enabled;
-                            (prev, active.clone())
-                        };
                         if self.persist_active_profile_and_settings(
                             |_| {},
                             |prof| {
@@ -1182,11 +1175,15 @@ impl LiveUccdBackend {
                                 prof.webcam.status = enabled;
                             },
                         ) {
+                            let updated = {
+                                let mut active = self.write_rw(&self.active_profile);
+                                active.webcam.use_status = true;
+                                active.webcam.status = enabled;
+                                active.clone()
+                            };
                             self.sync_latest_committed_profile(&updated);
                             drop(_reconcile_guard);
                             self.emit_profile_changed(&updated);
-                        } else {
-                            self.write_rw(&self.active_profile).webcam = prev_webcam;
                         }
                     }
                 } else {

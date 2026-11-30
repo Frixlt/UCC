@@ -417,14 +417,6 @@ impl UccdBackend for LiveUccdBackend {
         if !self.set_webcam_internal(enabled) {
             return false;
         }
-        let (prev_webcam, changed, updated) = {
-            let mut active = self.write_rw(&self.active_profile);
-            let prev = active.webcam.clone();
-            active.webcam.use_status = true;
-            active.webcam.status = enabled;
-            let changed = active.webcam != prev;
-            (prev, changed, active.clone())
-        };
         let persisted = self.persist_active_profile_and_settings(
             |_| {},
             |prof| {
@@ -444,9 +436,16 @@ impl UccdBackend for LiveUccdBackend {
                     }
                 }
             }
-            self.write_rw(&self.active_profile).webcam = prev_webcam;
             return false;
         }
+        let (changed, updated) = {
+            let mut active = self.write_rw(&self.active_profile);
+            let prev = active.webcam.clone();
+            active.webcam.use_status = true;
+            active.webcam.status = enabled;
+            let changed = active.webcam != prev;
+            (changed, active.clone())
+        };
         self.sync_latest_committed_profile(&updated);
         if changed {
             self.emit_profile_changed(&updated);

@@ -655,6 +655,11 @@ impl DaemonRuntime {
             }
         };
 
+        // Store inherited CPU defaults in RAM immediately (no sysfs writes yet) so any
+        // pre-activation cancellation or thread-spawn failure still preserves/hands them off.
+        let has_inherited_cpu_defaults = inherited_cpu_defaults.is_some();
+        backend.store_inherited_cpu_defaults(&inherited_cpu_defaults);
+
         let activate_timeout = startup_activate_timeout();
         let activate_backend = Arc::clone(&backend);
         tokio::select! {
@@ -666,6 +671,9 @@ impl DaemonRuntime {
             act_res = tokio::time::timeout(
                 activate_timeout,
                 run_detached_blocking("uccd-activate", move || {
+                    let Some(_op_guard) = activate_backend.enter_worker_hw_op() else {
+                        return;
+                    };
                     let _ = activate_backend.load_sleep_state_read_only();
                     activate_backend.seed_inherited_cpu_defaults(inherited_cpu_defaults);
                     activate_backend.activate_hardware();
@@ -677,7 +685,7 @@ impl DaemonRuntime {
                 match act_res {
                     Ok(Ok(())) => {}
                     Ok(Err(err)) => {
-                        if backend.was_hardware_activated() {
+                        if backend.was_hardware_activated() || has_inherited_cpu_defaults {
                             abort_startup(connection, bus_name, backend, true, true).await;
                         } else {
                             unregister_uccd_paths(&connection).await;

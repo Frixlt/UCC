@@ -950,6 +950,16 @@ impl LiveUccdBackend {
         self.lock_mutex(&self.initial_cpu_defaults).take()
     }
 
+    pub(crate) fn store_inherited_cpu_defaults(&self, defaults: &Option<CpuDefaultsSnapshot>) {
+        let Some(snapshot) = defaults.as_ref() else {
+            return;
+        };
+        let mut slot = self.lock_mutex(&self.initial_cpu_defaults);
+        if slot.is_none() {
+            *slot = Some(snapshot.clone());
+        }
+    }
+
     pub(crate) fn seed_inherited_cpu_defaults(&self, defaults: Option<CpuDefaultsSnapshot>) {
         let Some(snapshot) = defaults else {
             return;

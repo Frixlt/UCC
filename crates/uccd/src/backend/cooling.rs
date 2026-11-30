@@ -818,8 +818,24 @@ impl LiveUccdBackend {
         }
         let enabled = self.fan_control_enabled.load(Ordering::SeqCst);
         let mut ctrl = self.lock_mutex(&self.fan_controller);
+        if self.shutting_down.load(Ordering::SeqCst)
+            || self.cooler_suspending.load(Ordering::SeqCst)
+        {
+            drop(ctrl);
+            return self
+                .read_rw(&self.latest_fans)
+                .clone()
+                .unwrap_or_else(|| FanTickSnapshot {
+                    timestamp_ms: ts,
+                    temps_c: Vec::new(),
+                    speeds_percent: Vec::new(),
+                    calculated_speeds: Vec::new(),
+                    fallback_auto: true,
+                });
+        }
         let tick = ctrl.tick_cancellable(self.platform.as_ref(), enabled, ts, || {
             self.shutting_down.load(Ordering::SeqCst)
+                || self.cooler_suspending.load(Ordering::SeqCst)
         });
         drop(ctrl);
 
@@ -880,18 +896,9 @@ impl LiveUccdBackend {
     where
         F: FnOnce(&mut ucc_hardware::CoolerController) -> bool,
     {
-        let (prev_fan, was_auto, updated) = {
-            let mut active = self.write_rw(&self.active_profile);
-            let prev = active.fan.clone();
-            let was_auto = active.fan.auto_control_wc;
-            active.fan.auto_control_wc = false;
-            if let Some(spd) = fan_speed {
-                active.fan.manual_fan_speed = Some(spd);
-            }
-            if let Some(code) = pump_voltage {
-                active.fan.manual_pump_voltage = Some(code);
-            }
-            (prev, was_auto, active.clone())
+        let (prev_fan, was_auto) = {
+            let active = self.read_rw(&self.active_profile);
+            (active.fan.clone(), active.fan.auto_control_wc)
         };
         if !self.persist_active_profile_and_settings(
             |_| {},
@@ -905,7 +912,6 @@ impl LiveUccdBackend {
                 }
             },
         ) {
-            self.write_rw(&self.active_profile).fan = prev_fan;
             return false;
         }
         let ok = {
@@ -913,18 +919,27 @@ impl LiveUccdBackend {
             apply_ctrl(&mut ctrl)
         };
         if !ok {
-            let prev_for_persist = prev_fan.clone();
-            self.write_rw(&self.active_profile).fan = prev_fan;
             let _ = self.persist_active_profile_and_settings(
                 |_| {},
                 |prof| {
-                    prof.fan.auto_control_wc = prev_for_persist.auto_control_wc;
-                    prof.fan.manual_fan_speed = prev_for_persist.manual_fan_speed;
-                    prof.fan.manual_pump_voltage = prev_for_persist.manual_pump_voltage;
+                    prof.fan.auto_control_wc = prev_fan.auto_control_wc;
+                    prof.fan.manual_fan_speed = prev_fan.manual_fan_speed;
+                    prof.fan.manual_pump_voltage = prev_fan.manual_pump_voltage;
                 },
             );
             return false;
         }
+        let updated = {
+            let mut active = self.write_rw(&self.active_profile);
+            active.fan.auto_control_wc = false;
+            if let Some(spd) = fan_speed {
+                active.fan.manual_fan_speed = Some(spd);
+            }
+            if let Some(code) = pump_voltage {
+                active.fan.manual_pump_voltage = Some(code);
+            }
+            active.clone()
+        };
         self.sync_latest_committed_profile(&updated);
         self.emit_profile_changed(&updated);
         if was_auto {
@@ -1219,21 +1234,19 @@ impl LiveUccdBackend {
             return false;
         };
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-        let (prev_auto, updated) = {
-            let mut active = self.write_rw(&self.active_profile);
-            let prev = active.fan.auto_control_wc;
-            active.fan.auto_control_wc = enabled;
-            (prev, active.clone())
-        };
         if !self.persist_active_profile_and_settings(
             |_| {},
             |prof| {
                 prof.fan.auto_control_wc = enabled;
             },
         ) {
-            self.write_rw(&self.active_profile).fan.auto_control_wc = prev_auto;
             return false;
         }
+        let updated = {
+            let mut active = self.write_rw(&self.active_profile);
+            active.fan.auto_control_wc = enabled;
+            active.clone()
+        };
         self.sync_latest_committed_profile(&updated);
         let changed = {
             let mut ctrl = self.lock_mutex(&self.cooler_controller);
