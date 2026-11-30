@@ -1070,10 +1070,10 @@ impl NvmlWrapper {
                 let _ = (self.fn_shutdown)();
             }
         }
-        self.nvapi
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .reset_session();
+        let mut nvapi = self.nvapi.lock().unwrap_or_else(|e| e.into_inner());
+        nvapi.reset_session();
+        self.nvapi_available
+            .store(nvapi.library_path.is_some(), Ordering::Release);
     }
 
     fn reset_nvml_session(&self) {
@@ -1692,7 +1692,7 @@ impl NvmlWrapper {
 
             drop(session_guard);
 
-            let core_voltage_mv = if self.nvapi_available.load(Ordering::Relaxed) {
+            let core_voltage_mv = if self.nvapi_available.load(Ordering::Acquire) {
                 let current_devices = self.power_guard.find_nvidia_devices().unwrap_or_default();
                 let current_bdfs: Vec<String> = current_devices
                     .iter()
@@ -1709,7 +1709,7 @@ impl NvmlWrapper {
                     let mut nvapi = self.nvapi.lock().unwrap_or_else(|e| e.into_inner());
                     let voltage = nvapi.read_voltage_mv_for_bdf(target_bdf, &current_bdfs);
                     if nvapi.is_permanently_unavailable() {
-                        self.nvapi_available.store(false, Ordering::Relaxed);
+                        self.nvapi_available.store(false, Ordering::Release);
                     }
                     voltage
                 } else {

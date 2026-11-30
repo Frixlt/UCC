@@ -304,11 +304,26 @@ impl WindowsLidMonitor {
 
     /// Unregisters the active lid switch notification handle if registered.
     pub fn unregister(&self) -> Result<(), WindowsLidError> {
+        const ERROR_INVALID_HANDLE: u32 = 6;
         let mut guard = self.handle.lock().unwrap_or_else(|e| e.into_inner());
         let handle = (*guard).ok_or(WindowsLidError::NotRegistered)?;
-        self.transport.unregister_lid_notification(handle)?;
-        *guard = None;
-        Ok(())
+        match self.transport.unregister_lid_notification(handle) {
+            Ok(()) => {
+                *guard = None;
+                Ok(())
+            }
+            Err(err @ WindowsLidError::NotRegistered)
+            | Err(
+                err @ WindowsLidError::Win32Error {
+                    code: ERROR_INVALID_HANDLE,
+                    ..
+                },
+            ) => {
+                *guard = None;
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Returns `true` while a notification handle is actively registered.
@@ -590,3 +605,64 @@ mod win32 {
 
 #[cfg(windows)]
 pub use win32::{Win32LidNotificationGuard, Win32LidTransport};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    struct DeadHandleTransport {
+        fail_code: AtomicU32,
+    }
+
+    impl WindowsLidTransport for DeadHandleTransport {
+        fn is_available(&self) -> bool {
+            true
+        }
+
+        fn register_lid_notification(
+            &self,
+            _recipient_handle: usize,
+            _flags: u32,
+        ) -> Result<LidRegistrationHandle, WindowsLidError> {
+            Ok(LidRegistrationHandle(0x1234))
+        }
+
+        fn unregister_lid_notification(
+            &self,
+            _handle: LidRegistrationHandle,
+        ) -> Result<(), WindowsLidError> {
+            let code = self.fail_code.load(Ordering::SeqCst);
+            if code == 0 {
+                Err(WindowsLidError::NotRegistered)
+            } else {
+                Err(WindowsLidError::Win32Error {
+                    api: "UnregisterPowerSettingNotification",
+                    code,
+                })
+            }
+        }
+    }
+
+    #[test]
+    fn unregister_clears_handle_on_invalid_handle_or_not_registered() {
+        let transport = Arc::new(DeadHandleTransport {
+            fail_code: AtomicU32::new(6),
+        });
+        let monitor = WindowsLidMonitor::new(transport.clone());
+        monitor
+            .register(0x1000, DEVICE_NOTIFY_WINDOW_HANDLE)
+            .expect("initial register");
+        let err = monitor.unregister().unwrap_err();
+        assert!(matches!(err, WindowsLidError::Win32Error { code: 6, .. }));
+        assert!(!monitor.is_registered());
+
+        // Re-registration must succeed instead of being wedged with AlreadyRegistered.
+        monitor
+            .register(0x2000, DEVICE_NOTIFY_WINDOW_HANDLE)
+            .expect("re-register after ERROR_INVALID_HANDLE");
+        transport.fail_code.store(0, Ordering::SeqCst);
+        assert_eq!(monitor.unregister(), Err(WindowsLidError::NotRegistered));
+        assert!(!monitor.is_registered());
+    }
+}

@@ -150,9 +150,9 @@ impl DiscoveryGuard {
         }
     }
 
-    fn record_adapter(&mut self, path: String) {
+    fn record_adapter(&mut self, path: String) -> bool {
         if self.adapters.contains(&path) {
-            return;
+            return false;
         }
         let mut counts = self
             .active_discoveries
@@ -161,6 +161,24 @@ impl DiscoveryGuard {
         let count = counts.entry(path.clone()).or_insert(0);
         *count = count.saturating_add(1);
         self.adapters.push(path);
+        true
+    }
+
+    fn unrecord_adapter(&mut self, path: &str) {
+        if let Some(idx) = self.adapters.iter().position(|p| p == path) {
+            self.adapters.swap_remove(idx);
+            let mut counts = self
+                .active_discoveries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(count) = counts.get_mut(path) {
+                if *count <= 1 {
+                    counts.remove(path);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
     }
 
     #[cfg(test)]
@@ -735,6 +753,11 @@ impl BluezCoolerClient {
     ) -> Vec<String> {
         let mut started = Vec::new();
         for path in adapter_paths {
+            // Arm the discovery guard BEFORE awaiting StartDiscovery so cancellation or
+            // timeout after BlueZ begins scanning still issues StopDiscovery on cleanup.
+            let newly_recorded = guard
+                .as_deref_mut()
+                .is_some_and(|g| g.record_adapter(path.clone()));
             match tokio::time::timeout(
                 BLUEZ_GATT_TIMEOUT,
                 self.conn.call_method(
@@ -748,18 +771,21 @@ impl BluezCoolerClient {
             .await
             {
                 Ok(Ok(_)) => {
-                    if let Some(g) = guard.as_deref_mut() {
-                        g.record_adapter(path.clone());
-                    }
                     started.push(path.clone());
                 }
                 Ok(Err(err)) if err.to_string().contains("InProgress") => {
-                    if let Some(g) = guard.as_deref_mut() {
-                        g.record_adapter(path.clone());
-                    }
                     started.push(path.clone());
                 }
-                _ => {}
+                Ok(Err(_)) => {
+                    if newly_recorded {
+                        if let Some(g) = guard.as_deref_mut() {
+                            g.unrecord_adapter(path);
+                        }
+                    }
+                }
+                Err(_) => {
+                    // Timeout: BlueZ may have started scanning; keep adapter armed in guard.
+                }
             }
         }
         started
@@ -858,6 +884,7 @@ impl BluezCoolerClient {
         let mut consecutive_failures = 0u32;
         let mut discovery_guard =
             DiscoveryGuard::new(self.clone(), Arc::clone(&self.active_discoveries));
+        let mut session_cleanup: Option<ConnectCleanupGuard> = None;
         let mut result = Err(CoolerError::NotConnected);
 
         for attempt in 0..attempts {
@@ -869,6 +896,11 @@ impl BluezCoolerClient {
                     matched = true;
                     match self.connect_cooler(&chosen).await {
                         Ok(session) => {
+                            let mut guard = ConnectCleanupGuard::new(session.dev_proxy.clone());
+                            if let Some(ref rx) = session.rx_proxy {
+                                guard.set_rx_proxy(rx.clone());
+                            }
+                            session_cleanup = Some(guard);
                             result = Ok((chosen, session));
                             break;
                         }
@@ -914,8 +946,20 @@ impl BluezCoolerClient {
             remaining: discovery_guard.take_adapters_to_stop(),
         };
         while let Some(path) = pending_stops.remaining.last().cloned() {
-            self.stop_discovery_on_adapters(&[path]).await;
+            let still_inactive = {
+                let counts = self
+                    .active_discoveries
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                counts.get(&path).copied().unwrap_or(0) == 0
+            };
+            if still_inactive {
+                self.stop_discovery_on_adapters(&[path]).await;
+            }
             pending_stops.remaining.pop();
+        }
+        if let Some(mut guard) = session_cleanup {
+            guard.disarm();
         }
         result
     }

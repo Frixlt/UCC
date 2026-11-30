@@ -164,6 +164,7 @@ pub struct TelemetryCollector {
     history: Arc<MetricsHistoryStore>,
     cycle_counter: u32,
     nvidia_cache: HashMap<String, DGpuSnapshot>,
+    amd_cache: Option<DGpuSnapshot>,
     dgpu_d0_metrics: bool,
 }
 
@@ -187,6 +188,7 @@ impl TelemetryCollector {
             history,
             cycle_counter: 0,
             nvidia_cache: HashMap::new(),
+            amd_cache: None,
             dgpu_d0_metrics: true,
         }
     }
@@ -196,6 +198,7 @@ impl TelemetryCollector {
         self.dgpu_d0_metrics = enabled;
         if !enabled {
             self.nvidia_cache.clear();
+            self.amd_cache = None;
         }
     }
 
@@ -865,7 +868,8 @@ impl TelemetryCollector {
             .sysfs
             .read(&amd_pci_dir.join("power/runtime_status"))
             .unwrap_or_default();
-        let is_sleeping = matches!(rt_status.trim(), "suspended" | "suspending");
+        // Fail-closed: only treat AMD dGPU as awake when runtime_status explicitly confirms active/unsupported.
+        let is_sleeping = !matches!(rt_status.trim(), "active" | "unsupported");
         let bdf =
             read_pci_slot_name(self.sysfs.as_ref(), &amd_pci_dir.join("uevent")).or_else(|| {
                 amd_pci_dir
@@ -876,6 +880,7 @@ impl TelemetryCollector {
             });
 
         if is_sleeping {
+            self.amd_cache = None;
             return (
                 Some(DGpuSnapshot::empty(GpuVendor::Amd, bdf, true, false, now)),
                 false,
@@ -883,10 +888,33 @@ impl TelemetryCollector {
         }
 
         if !self.dgpu_d0_metrics {
+            self.amd_cache = None;
             return (
                 Some(DGpuSnapshot::empty(GpuVendor::Amd, bdf, false, false, now)),
                 false,
             );
+        }
+
+        // Respect runtime PM autosuspend cadence when power/control == "auto" so hwmon reads
+        // do not continuously reset amdgpu's autosuspend timer and block D3cold entry.
+        let auto_pm = self
+            .sysfs
+            .read(&amd_pci_dir.join("power/control"))
+            .is_ok_and(|c| c.trim() == "auto");
+        let amd_due =
+            rt_status.trim() == "unsupported" || !auto_pm || self.cycle_counter.is_multiple_of(20);
+        if !amd_due {
+            if let Some(ref cached) = self.amd_cache {
+                if now.saturating_duration_since(cached.collected_at)
+                    <= self.config.dgpu_cache_max_age
+                {
+                    let mut out = cached.clone();
+                    out.from_cache = true;
+                    return (Some(out), false);
+                }
+            }
+            self.amd_cache = None;
+            return (None, false);
         }
 
         let (temp_c, power_w, core_freq_mhz) = amd_hwmon_opt
@@ -897,6 +925,7 @@ impl TelemetryCollector {
         sample.temp_c = temp_c;
         sample.power_w = power_w;
         sample.core_freq_mhz = core_freq_mhz;
+        self.amd_cache = Some(sample.clone());
         (Some(sample), true)
     }
 
@@ -1101,5 +1130,113 @@ mod tests {
         let s2 = collector.poll(t2, 3000);
         let watts = s2.igpu.as_ref().unwrap().power_w.unwrap();
         assert!((watts - 6.0).abs() < 1e-6, "expected 6.0 W, got {watts}");
+    }
+
+    #[test]
+    fn amd_dgpu_runtime_status_is_fail_closed_and_respects_auto_cadence() {
+        let sysfs = Arc::new(MockSysfs::default());
+        let hwmon_dir = PathBuf::from("/sys/class/hwmon/hwmon4");
+        let pci_dir = hwmon_dir.join("device");
+        sysfs.set_file(
+            pci_dir.join("vendor"),
+            "0x1002
+",
+        );
+        sysfs.set_file(
+            pci_dir.join("class"),
+            "0x030000
+",
+        );
+        sysfs.set_file(
+            pci_dir.join("boot_vga"),
+            "0
+",
+        );
+        sysfs.set_file(
+            pci_dir.join("uevent"),
+            "PCI_SLOT_NAME=0000:03:00.0
+",
+        );
+        sysfs.set_file(
+            hwmon_dir.join("temp1_input"),
+            "54000
+",
+        );
+        sysfs.set_file(
+            hwmon_dir.join("power1_average"),
+            "18000000
+",
+        );
+        sysfs.set_file(
+            hwmon_dir.join("freq1_input"),
+            "1200000000
+",
+        );
+
+        let config = TelemetryConfig {
+            sys_root: PathBuf::from("/"),
+            amd_dgpu_hwmon: Some(hwmon_dir.clone()),
+            ..TelemetryConfig::default()
+        };
+        let history = Arc::new(MetricsHistoryStore::new());
+        let mut collector = TelemetryCollector::new(sysfs.clone(), config, history);
+
+        let t0 = Instant::now();
+        // Missing power/runtime_status must fail closed as sleeping (never read hwmon).
+        let s_missing = collector.poll(t0, 1000);
+        let d0 = s_missing.dgpu.expect("amd snapshot");
+        assert!(d0.is_sleeping, "missing runtime_status must fail closed");
+        assert!(d0.temp_c.is_none());
+
+        // Unknown/transitional state ("resuming") must also fail closed.
+        sysfs.set_file(
+            pci_dir.join("power/runtime_status"),
+            "resuming
+",
+        );
+        let s_resuming = collector.poll(t0 + Duration::from_secs(1), 2000);
+        let d1 = s_resuming.dgpu.expect("amd snapshot");
+        assert!(d1.is_sleeping, "resuming runtime_status must fail closed");
+        assert!(d1.temp_c.is_none());
+
+        // Active with power/control=auto: cycle 0 polls live, cycle 1 serves cache without re-reading hwmon.
+        sysfs.set_file(
+            pci_dir.join("power/runtime_status"),
+            "active
+",
+        );
+        sysfs.set_file(
+            pci_dir.join("power/control"),
+            "auto
+",
+        );
+        collector.cycle_counter = 0;
+        let s_live = collector.poll(t0 + Duration::from_secs(2), 3000);
+        let d_live = s_live.dgpu.expect("live amd snapshot");
+        assert!(!d_live.is_sleeping);
+        assert!(!d_live.from_cache);
+        assert_eq!(d_live.temp_c, Some(54.0));
+
+        // Update hwmon temperature; on cycle 1 with control=auto it must NOT poll hwmon (serves cache).
+        sysfs.set_file(
+            hwmon_dir.join("temp1_input"),
+            "77000
+",
+        );
+        let s_cached = collector.poll(t0 + Duration::from_secs(3), 4000);
+        let d_cached = s_cached.dgpu.expect("cached amd snapshot");
+        assert!(d_cached.from_cache);
+        assert_eq!(d_cached.temp_c, Some(54.0));
+
+        // With power/control=on, every cycle polls live.
+        sysfs.set_file(
+            pci_dir.join("power/control"),
+            "on
+",
+        );
+        let s_on = collector.poll(t0 + Duration::from_secs(4), 5000);
+        let d_on = s_on.dgpu.expect("live amd snapshot with control=on");
+        assert!(!d_on.from_cache);
+        assert_eq!(d_on.temp_c, Some(77.0));
     }
 }
