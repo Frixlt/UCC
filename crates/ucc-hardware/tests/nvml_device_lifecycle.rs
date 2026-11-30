@@ -50,7 +50,8 @@ fn gpu_telemetry_recovers_after_device_wakes() {
     let status = device.join("power/runtime_status");
     fs::write(&status, "suspended").unwrap();
     let wrapper =
-        NvmlWrapper::with_library_path(NvidiaPowerGuard::new(dir.path()), &so_path).unwrap();
+        unsafe { NvmlWrapper::with_library_path(NvidiaPowerGuard::new(dir.path()), &so_path) }
+            .unwrap();
     fs::write(&status, "active").unwrap();
     let temp = wrapper
         .get_telemetry(0)

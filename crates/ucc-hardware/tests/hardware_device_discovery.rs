@@ -91,7 +91,8 @@ fn nvml_index_order_is_not_an_environment_override() {
     assert!(std::env::var_os("UCC_AUDIT_REVERSED_NVML_INDEX").is_none());
     std::env::set_var("UCC_E1_FIXTURE_REVERSED_ORDER", "1");
     let wrapper =
-        NvmlWrapper::with_library_path(NvidiaPowerGuard::new(dir.path()), &so_path).unwrap();
+        unsafe { NvmlWrapper::with_library_path(NvidiaPowerGuard::new(dir.path()), &so_path) }
+            .unwrap();
     let _ = wrapper.get_telemetry(0);
     std::env::remove_var("UCC_E1_FIXTURE_REVERSED_ORDER");
     assert_eq!(unsafe { count() }, 0, "handle requested for suspended BDF");
@@ -110,7 +111,8 @@ fn concurrent_first_queries_leave_no_nvml_initialization_reference() {
     let dir = tempfile::tempdir().unwrap();
     let status = gpu(dir.path(), "0000:02:00.0", "suspended");
     let wrapper = Arc::new(
-        NvmlWrapper::with_library_path(NvidiaPowerGuard::new(dir.path()), &so_path).unwrap(),
+        unsafe { NvmlWrapper::with_library_path(NvidiaPowerGuard::new(dir.path()), &so_path) }
+            .unwrap(),
     );
     fs::write(status, "active").unwrap();
     std::env::set_var("UCC_E1_FIXTURE_SLOW_INIT", "1");

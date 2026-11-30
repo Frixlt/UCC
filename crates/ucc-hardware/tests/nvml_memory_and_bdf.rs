@@ -245,7 +245,8 @@ fn hotplug_does_not_change_the_selected_active_pci_device() {
     let orig = gpu(&pci, "0000:03:00.0", "suspended");
     let incoming = gpu(&tmp.path().join("incoming"), "0000:02:00.0", "active");
     let target = pci.join("0000:02:00.0");
-    let wrapper = NvmlWrapper::with_library_path(NvidiaPowerGuard::new(&pci), &mock).unwrap();
+    let wrapper =
+        unsafe { NvmlWrapper::with_library_path(NvidiaPowerGuard::new(&pci), &mock) }.unwrap();
     fs::write(orig.join("power/runtime_status"), "active").unwrap();
     std::env::set_var("UCC_E16_FIXTURE_HOTPLUG_FROM", incoming);
     std::env::set_var("UCC_E16_FIXTURE_HOTPLUG_TO", &target);
@@ -274,7 +275,8 @@ fn index_only_driver_rejects_multiple_gpus_even_when_all_active() {
     gpu(dir.path(), "0000:03:00.0", "active");
 
     let wrapper =
-        NvmlWrapper::with_library_path(NvidiaPowerGuard::new(dir.path()), &so_path).unwrap();
+        unsafe { NvmlWrapper::with_library_path(NvidiaPowerGuard::new(dir.path()), &so_path) }
+            .unwrap();
     let tel_res = wrapper.get_telemetry(0).map(|t| t.temperature_c);
     let set_res = wrapper.set_power_limit(0, 40_000);
     assert!(
@@ -298,7 +300,8 @@ fn bdf_lookup_allows_explicit_target_when_another_gpu_is_suspended() {
     gpu(dir.path(), "0000:03:00.0", "active");
 
     let wrapper =
-        NvmlWrapper::with_library_path(NvidiaPowerGuard::new(dir.path()), &so_path).unwrap();
+        unsafe { NvmlWrapper::with_library_path(NvidiaPowerGuard::new(dir.path()), &so_path) }
+            .unwrap();
     assert!(matches!(
         wrapper.get_telemetry_by_bdf("0000:02:00.0").err(),
         Some(NvmlError::GpuSuspended)
@@ -328,7 +331,8 @@ fn index_only_driver_requires_an_unambiguous_singleton_in_both_views() {
     fs::write(device.join("power/runtime_status"), "active").unwrap();
 
     let lib = unsafe { Library::new(&mock).unwrap() };
-    let nvml = NvmlWrapper::with_library_path(NvidiaPowerGuard::new(&pci), &mock).unwrap();
+    let nvml =
+        unsafe { NvmlWrapper::with_library_path(NvidiaPowerGuard::new(&pci), &mock) }.unwrap();
     let result = nvml.get_telemetry_by_bdf("0000:03:00.0");
     assert_eq!(nvml.device_count(), 2);
     let index_probes = unsafe {
@@ -350,7 +354,8 @@ fn bdf_fixture_with_failures(dir: &Path, library: PathBuf) -> (NvmlWrapper, Libr
     fs::write(device.join("class"), "0x030000").unwrap();
     fs::write(device.join("power/runtime_status"), "active").unwrap();
     let lib = unsafe { Library::new(&library).unwrap() };
-    let nvml = NvmlWrapper::with_library_path(NvidiaPowerGuard::new(&pci), library).unwrap();
+    let nvml =
+        unsafe { NvmlWrapper::with_library_path(NvidiaPowerGuard::new(&pci), library) }.unwrap();
     (nvml, lib)
 }
 
@@ -400,7 +405,7 @@ fn index_only_rechecks_count_after_driver_topology_changes() {
     fs::write(dev.join("power/runtime_status"), "active").unwrap();
 
     let lib = unsafe { Library::new(&so).unwrap() };
-    let nvml = NvmlWrapper::with_library_path(NvidiaPowerGuard::new(pci), so).unwrap();
+    let nvml = unsafe { NvmlWrapper::with_library_path(NvidiaPowerGuard::new(pci), so) }.unwrap();
     assert_eq!(nvml.device_count(), 1);
     unsafe { lib.get::<extern "C" fn()>(b"mock_add_device").unwrap()() };
     let sample = nvml.get_telemetry_by_bdf("0000:03:00.0");
@@ -424,7 +429,7 @@ fn power_sensor_failure_does_not_produce_a_zero_sample() {
     fs::write(dev.join("class"), "0x030000").unwrap();
     fs::write(dev.join("power/runtime_status"), "active").unwrap();
 
-    let nvml = NvmlWrapper::with_library_path(NvidiaPowerGuard::new(pci), so).unwrap();
+    let nvml = unsafe { NvmlWrapper::with_library_path(NvidiaPowerGuard::new(pci), so) }.unwrap();
     let value = nvml
         .get_telemetry_by_bdf("0000:03:00.0")
         .map(|s| s.power_usage_mw);

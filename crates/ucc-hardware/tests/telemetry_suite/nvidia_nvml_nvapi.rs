@@ -391,7 +391,8 @@ fn telemetry_collector_uses_option_nvml_snapshot_for_active_gpu() {
     let so_path = compile_extra_nvml_bdf_fail_power(tmp.path());
 
     let nvml = Arc::new(
-        NvmlWrapper::with_library_path(NvidiaPowerGuard::new(&pci_root), so_path).unwrap(),
+        unsafe { NvmlWrapper::with_library_path(NvidiaPowerGuard::new(&pci_root), so_path) }
+            .unwrap(),
     );
     let history = Arc::new(MetricsHistoryStore::new());
     let mut collector = TelemetryCollector::new(
@@ -423,7 +424,8 @@ fn cached_nvidia_snapshot_is_not_reused_for_a_different_bdf() {
     write_nvidia_pci_dev(&pci, "0000:02:00.0", "active", "auto");
 
     let mock = compile_extra_nvml_bdf(tmp.path(), "nvml.so");
-    let nvml = NvmlWrapper::with_library_path(NvidiaPowerGuard::new(&pci), mock).unwrap();
+    let nvml =
+        unsafe { NvmlWrapper::with_library_path(NvidiaPowerGuard::new(&pci), mock) }.unwrap();
     let mut collector = TelemetryCollector::new(
         Arc::new(ucc_hardware::RealSysfs),
         TelemetryConfig {
@@ -532,7 +534,8 @@ fn nvml_memory_abi_handles_v1_only_v2_only_and_both_symbols() {
     write_nvidia_pci_dev(&pci, "0000:01:00.0", "active", "on");
 
     let v2_only_so = compile_nvml_mem_v2_only(tmp.path());
-    let nvml_v2 = NvmlWrapper::with_library_path(NvidiaPowerGuard::new(&pci), v2_only_so).unwrap();
+    let nvml_v2 =
+        unsafe { NvmlWrapper::with_library_path(NvidiaPowerGuard::new(&pci), v2_only_so) }.unwrap();
     let s_v2 = nvml_v2
         .get_telemetry_snapshot_by_bdf("0000:01:00.0")
         .unwrap();
@@ -541,7 +544,8 @@ fn nvml_memory_abi_handles_v1_only_v2_only_and_both_symbols() {
 
     // 2. both v1 & v2 present (v2 returns NOT_SUPPORTED -> falls back cleanly to v1)
     let both_so = compile_nvml_mem_both(tmp.path());
-    let nvml_both = NvmlWrapper::with_library_path(NvidiaPowerGuard::new(&pci), both_so).unwrap();
+    let nvml_both =
+        unsafe { NvmlWrapper::with_library_path(NvidiaPowerGuard::new(&pci), both_so) }.unwrap();
     let s_both = nvml_both
         .get_telemetry_snapshot_by_bdf("0000:01:00.0")
         .unwrap();

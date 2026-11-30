@@ -64,7 +64,8 @@ fn startup_retry_does_not_leak_nvml_init_reference() {
     gpu(dir.path(), "0000:02:00.0", "active");
     std::env::set_var("UCC_AUDIT_FAIL_FIRST_NVML_COUNT", "1");
     let wrapper =
-        NvmlWrapper::with_library_path(NvidiaPowerGuard::new(dir.path()), &so_path).unwrap();
+        unsafe { NvmlWrapper::with_library_path(NvidiaPowerGuard::new(dir.path()), &so_path) }
+            .unwrap();
     std::env::remove_var("UCC_AUDIT_FAIL_FIRST_NVML_COUNT");
     assert_eq!(wrapper.get_telemetry(0).unwrap().temperature_c, 42);
     drop(wrapper);
@@ -90,7 +91,8 @@ fn gpu_guard_does_not_assume_nvml_enumeration_matches_sorted_bdf() {
     gpu(dir.path(), "0000:03:00.0", "suspended");
     std::env::set_var("UCC_AUDIT_REVERSED_NVML_INDEX", "1");
     let wrapper =
-        NvmlWrapper::with_library_path(NvidiaPowerGuard::new(dir.path()), &so_path).unwrap();
+        unsafe { NvmlWrapper::with_library_path(NvidiaPowerGuard::new(dir.path()), &so_path) }
+            .unwrap();
     let _ = wrapper.get_telemetry(0);
     std::env::remove_var("UCC_AUDIT_REVERSED_NVML_INDEX");
     assert_eq!(
