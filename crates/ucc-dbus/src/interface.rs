@@ -4,8 +4,9 @@
 use crate::auth::{AuthAction, Authorizer, PolkitAuthorizer};
 use crate::backend::{DefaultUccdBackend, UccdBackend};
 use crate::ipc::{
-    is_valid_hotkey_action, is_valid_hotkey_id, is_valid_mode_button_action,
-    is_valid_pump_voltage_code, validate_and_classify_profile_json, FORBIDDEN_PUMP_VOLTAGE_CODE,
+    fan_profile_requires_manage_hardware, is_valid_hotkey_action, is_valid_hotkey_id,
+    is_valid_mode_button_action, is_valid_pump_voltage_code, validate_and_classify_profile_json,
+    FORBIDDEN_PUMP_VOLTAGE_CODE,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -1695,7 +1696,7 @@ macro_rules! impl_uccd_methods {
                 let requires_manage_hw = match validate_and_classify_profile_json(profile_json) {
                     Ok((_, requires_manage_hw)) => requires_manage_hw,
                     Err(err) => {
-                        tracing::warn!(
+                        tracing::debug!(
                             "Rejecting invalid profile JSON on ApplyProfile: {:?}",
                             sanitize_log_arg(&err)
                         );
@@ -1825,11 +1826,12 @@ macro_rules! impl_uccd_methods {
                     return false;
                 }
                 let sender = header.sender().map(|s| s.as_str());
-                if !self
-                    .authorizer
-                    .check_auth(conn, sender, AuthAction::Control)
-                    .await
-                {
+                let action = if fan_profile_requires_manage_hardware(fan_profiles_json) {
+                    AuthAction::ManageHardware
+                } else {
+                    AuthAction::Control
+                };
+                if !self.authorizer.check_auth(conn, sender, action).await {
                     return false;
                 }
                 let fan_profiles_json = fan_profiles_json.to_owned();
@@ -1931,7 +1933,7 @@ macro_rules! impl_uccd_methods {
                 let requires_manage_hw = match validate_and_classify_profile_json(profile_json) {
                     Ok((_, requires_manage_hw)) => requires_manage_hw,
                     Err(err) => {
-                        tracing::warn!(
+                        tracing::debug!(
                             "Rejecting invalid profile JSON on AddCustomProfile: {:?}",
                             sanitize_log_arg(&err)
                         );
@@ -1971,7 +1973,7 @@ macro_rules! impl_uccd_methods {
                 let requires_manage_hw = match validate_and_classify_profile_json(profile_json) {
                     Ok((_, requires_manage_hw)) => requires_manage_hw,
                     Err(err) => {
-                        tracing::warn!(
+                        tracing::debug!(
                             "Rejecting invalid profile JSON on SaveCustomProfile: {:?}",
                             sanitize_log_arg(&err)
                         );
@@ -2040,7 +2042,7 @@ macro_rules! impl_uccd_methods {
                 let requires_manage_hw = match validate_and_classify_profile_json(profile_json) {
                     Ok((_, requires_manage_hw)) => requires_manage_hw,
                     Err(err) => {
-                        tracing::warn!(
+                        tracing::debug!(
                             "Rejecting invalid profile JSON on UpdateCustomProfile: {:?}",
                             sanitize_log_arg(&err)
                         );
@@ -2120,11 +2122,12 @@ macro_rules! impl_uccd_methods {
                     return false;
                 }
                 let sender = header.sender().map(|s| s.as_str());
-                if !self
-                    .authorizer
-                    .check_auth(conn, sender, AuthAction::Control)
-                    .await
-                {
+                let action = if fan_profile_requires_manage_hardware(json) {
+                    AuthAction::ManageHardware
+                } else {
+                    AuthAction::Control
+                };
+                if !self.authorizer.check_auth(conn, sender, action).await {
                     return false;
                 }
                 let name = name.to_owned();
@@ -2433,11 +2436,12 @@ macro_rules! impl_uccd_methods {
                     return false;
                 }
                 let sender = header.sender().map(|s| s.as_str());
-                if !self
-                    .authorizer
-                    .check_auth(conn, sender, AuthAction::Control)
-                    .await
-                {
+                let action = if fan_profile_requires_manage_hardware(json) {
+                    AuthAction::ManageHardware
+                } else {
+                    AuthAction::Control
+                };
+                if !self.authorizer.check_auth(conn, sender, action).await {
                     return false;
                 }
                 let id = id.to_owned();
@@ -3163,11 +3167,12 @@ macro_rules! impl_uccd_methods {
                 enable: bool,
             ) -> bool {
                 let sender = header.sender().map(|s| s.as_str());
-                if !self
-                    .authorizer
-                    .check_auth(conn, sender, AuthAction::Control)
-                    .await
-                {
+                let action = if enable {
+                    AuthAction::Control
+                } else {
+                    AuthAction::ManageHardware
+                };
+                if !self.authorizer.check_auth(conn, sender, action).await {
                     return false;
                 }
                 self.offload_or_checked(
@@ -3205,17 +3210,18 @@ macro_rules! impl_uccd_methods {
                 duty_cycle_percent: i32,
             ) -> bool {
                 if !(0..=100).contains(&duty_cycle_percent) {
-                    tracing::warn!(
+                    tracing::debug!(
                         "Rejecting out-of-range water cooler fan speed {duty_cycle_percent} on D-Bus"
                     );
                     return false;
                 }
                 let sender = header.sender().map(|s| s.as_str());
-                if !self
-                    .authorizer
-                    .check_auth(conn, sender, AuthAction::Control)
-                    .await
-                {
+                let action = if duty_cycle_percent == 0 {
+                    AuthAction::ManageHardware
+                } else {
+                    AuthAction::Control
+                };
+                if !self.authorizer.check_auth(conn, sender, action).await {
                     return false;
                 }
                 self.offload_or_checked(
@@ -3495,11 +3501,6 @@ macro_rules! impl_uccd_methods {
                 #[zbus(connection)] conn: &zbus::Connection,
                 seconds: i32,
             ) -> zbus::fdo::Result<()> {
-                if !(1..=86_400).contains(&seconds) {
-                    return Err(zbus::fdo::Error::InvalidArgs(format!(
-                        "monitor history horizon {seconds} out of range 1..=86400"
-                    )));
-                }
                 let sender = header.sender().map(|s| s.as_str());
                 if !self
                     .authorizer
@@ -3509,6 +3510,11 @@ macro_rules! impl_uccd_methods {
                     return Err(zbus::fdo::Error::AccessDenied(
                         "Polkit authorization denied".into(),
                     ));
+                }
+                if !(1..=86_400).contains(&seconds) {
+                    return Err(zbus::fdo::Error::InvalidArgs(format!(
+                        "monitor history horizon {seconds} out of range 1..=86400"
+                    )));
                 }
                 self.offload_result(OffloadLane::Misc, move |b| {
                     b.set_monitor_history_horizon(seconds)

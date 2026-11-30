@@ -438,8 +438,8 @@ fn profile_nvidia_ctgp_offset_and_manual_pump_voltage_require_manage_hardware() 
         .unwrap_or("")
         .contains("authorization denied"));
 
-    // Zero cTGP offset and null manualPumpVoltage remain Control-tier.
-    let benign_req = IpcRequest {
+    // Explicit cTGP offset (including 0, which actively resets GPU cTGP) requires ManageHardware.
+    let zero_ctgp_req = IpcRequest {
         id: 202,
         method: "ApplyProfile".to_string(),
         params: json!({
@@ -447,9 +447,66 @@ fn profile_nvidia_ctgp_offset_and_manual_pump_voltage_require_manage_hardware() 
         }),
     };
     assert_eq!(
+        required_access_level(&zero_ctgp_req),
+        Some(IpcAccessLevel::ManageHardware)
+    );
+
+    // Null cTGP offset and null manualPumpVoltage remain Control-tier.
+    let benign_req = IpcRequest {
+        id: 203,
+        method: "ApplyProfile".to_string(),
+        params: json!({
+            "profileJson": r#"{"nvidiaCTGPOffset":null,"fan":{"manualPumpVoltage":null}}"#
+        }),
+    };
+    assert_eq!(
         required_access_level(&benign_req),
         Some(IpcAccessLevel::Control)
     );
+
+    // Zero manualFanSpeed, non-empty tablePump, zero-speed tableWaterCoolerFan,
+    // SetWaterCoolerFanSpeed(0), EnableWaterCooler(false), and fan profile pump/zero-fan curves
+    // all require ManageHardware.
+    for (id, method, params) in [
+        (
+            204,
+            "ApplyProfile",
+            json!({ "profileJson": r#"{"fan":{"manualFanSpeed":0}}"# }),
+        ),
+        (
+            205,
+            "ApplyProfile",
+            json!({ "profileJson": r#"{"fan":{"tablePump":[{"temp":40,"speed":2}]}}"# }),
+        ),
+        (
+            206,
+            "ApplyProfile",
+            json!({ "profileJson": r#"{"fan":{"tableWaterCoolerFan":[{"temp":40,"speed":0}]}}"# }),
+        ),
+        (207, "SetWaterCoolerFanSpeed", json!({ "speed": 0 })),
+        (208, "EnableWaterCooler", json!({ "enable": false })),
+        (
+            209,
+            "SaveCustomFanProfile",
+            json!({ "id": "p", "name": "P", "json": r#"{"tablePump":[{"temp":40,"speed":2}]}"# }),
+        ),
+        (
+            210,
+            "SetFanProfile",
+            json!({ "name": "P", "json": r#"{"tableWaterCoolerFan":[{"temp":40,"speed":0}]}"# }),
+        ),
+    ] {
+        let req = IpcRequest {
+            id,
+            method: method.to_string(),
+            params,
+        };
+        assert_eq!(
+            required_access_level(&req),
+            Some(IpcAccessLevel::ManageHardware),
+            "{method} id={id} must require ManageHardware"
+        );
+    }
 }
 
 #[test]

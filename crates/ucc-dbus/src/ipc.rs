@@ -311,6 +311,82 @@ fn has_active_charging_value(v: &Value) -> bool {
     }
 }
 
+/// Maximum byte length for short IPC identifiers such as display names.
+const MAX_IPC_IDENTIFIER_BYTES: usize = 64;
+
+/// Returns `true` if a water-cooler fan table value is malformed or contains any point
+/// whose speed is `<= 0` (including floats that round to `<= 0`).
+fn wc_fan_table_has_zero_speed(val: &Value) -> bool {
+    match val {
+        Value::Null => false,
+        Value::Array(arr) => arr.iter().any(|pt| {
+            let Some(speed) = pt.get("speed") else {
+                return true;
+            };
+            match speed {
+                Value::Number(n) => {
+                    if let Some(i) = n.as_i64() {
+                        i <= 0
+                    } else if let Some(u) = n.as_u64() {
+                        u == 0
+                    } else if let Some(f) = n.as_f64() {
+                        !f.is_finite() || f.round() <= 0.0
+                    } else {
+                        true
+                    }
+                }
+                _ => true,
+            }
+        }),
+        _ => true,
+    }
+}
+
+/// Returns `true` if a pump table value is non-null and either non-array or non-empty.
+fn wc_pump_table_non_empty(val: &Value) -> bool {
+    match val {
+        Value::Null => false,
+        Value::Array(arr) => !arr.is_empty(),
+        _ => true,
+    }
+}
+
+fn fan_profile_value_requires_manage_hardware(val: &Value) -> bool {
+    match val {
+        Value::Object(map) => {
+            if map.get("tablePump").is_some_and(wc_pump_table_non_empty)
+                || map.get("pump").is_some_and(wc_pump_table_non_empty)
+                || map
+                    .get("tableWaterCoolerFan")
+                    .is_some_and(wc_fan_table_has_zero_speed)
+                || map
+                    .get("waterCoolerFan")
+                    .is_some_and(wc_fan_table_has_zero_speed)
+            {
+                return true;
+            }
+            map.values().any(|v| match v {
+                Value::Object(_) => fan_profile_value_requires_manage_hardware(v),
+                _ => false,
+            })
+        }
+        Value::Array(arr) => arr.iter().any(fan_profile_value_requires_manage_hardware),
+        _ => true,
+    }
+}
+
+/// Classifies whether a fan profile JSON payload (for `ApplyFanProfiles`, `SetFanProfile`,
+/// or `SaveCustomFanProfile`) requires `ManageHardware` privilege. Fail-closed on invalid JSON.
+pub fn fan_profile_requires_manage_hardware(fan_json: &str) -> bool {
+    if fan_json.len() > MAX_IPC_FRAME_BYTES {
+        return true;
+    }
+    let Ok(val) = serde_json::from_str::<Value>(fan_json) else {
+        return true;
+    };
+    fan_profile_value_requires_manage_hardware(&val)
+}
+
 fn profile_value_requires_manage_hardware(val: &Value) -> bool {
     if !val.is_object() {
         return true;
@@ -328,6 +404,22 @@ fn profile_value_requires_manage_hardware(val: &Value) -> bool {
         .and_then(|f| f.get("useControl"))
         .and_then(|v| v.as_bool())
         == Some(false);
+    let has_zero_manual_fan_speed = val
+        .get("fan")
+        .and_then(|f| f.get("manualFanSpeed"))
+        .is_some_and(|v| match v {
+            Value::Null => false,
+            Value::Number(n) => n.as_i64().is_none_or(|s| s == 0),
+            _ => true,
+        });
+    let has_wc_pump_table = val
+        .get("fan")
+        .and_then(|f| f.get("tablePump"))
+        .is_some_and(wc_pump_table_non_empty);
+    let has_zero_wc_fan_table = val
+        .get("fan")
+        .and_then(|f| f.get("tableWaterCoolerFan"))
+        .is_some_and(wc_fan_table_has_zero_speed);
     let has_top_charging = [
         "chargingProfile",
         "chargingPriority",
@@ -354,22 +446,15 @@ fn profile_value_requires_manage_hardware(val: &Value) -> bool {
     let has_custom_ctgp = val
         .get("nvidiaPowerCTRLProfile")
         .and_then(|n| n.get("cTGPOffset"))
-        .and_then(|v| v.as_i64())
-        .is_some_and(|offset| offset != 0)
-        || val
-            .get("ctgpOffset")
-            .and_then(|v| v.as_i64())
-            .is_some_and(|offset| offset != 0)
-        || val
-            .get("nvidiaCTGPOffset")
-            .and_then(|v| v.as_i64())
-            .is_some_and(|offset| offset != 0);
+        .is_some_and(|v| !v.is_null())
+        || val.get("ctgpOffset").is_some_and(|v| !v.is_null())
+        || val.get("nvidiaCTGPOffset").is_some_and(|v| !v.is_null());
     let has_manual_pump_voltage = val
         .get("fan")
         .and_then(|f| f.get("manualPumpVoltage"))
         .is_some_and(|v| match v {
             Value::Null => false,
-            Value::Number(n) => n.as_i64().is_none_or(|code| code >= 0),
+            Value::Number(n) => n.as_i64().is_none_or(|code| code != -1),
             _ => true,
         });
 
@@ -381,6 +466,9 @@ fn profile_value_requires_manage_hardware(val: &Value) -> bool {
 
     has_custom_tdp
         || disables_fan_control
+        || has_zero_manual_fan_speed
+        || has_wc_pump_table
+        || has_zero_wc_fan_table
         || has_top_charging
         || has_nested_charging
         || has_custom_ctgp
@@ -450,18 +538,29 @@ pub fn validate_and_classify_profile_json(
             profile_json.len()
         ));
     }
-    let raw: Value =
-        serde_json::from_str(profile_json).map_err(|e| format!("invalid profile JSON: {e}"))?;
+    let raw: Value = serde_json::from_str(profile_json).map_err(|e| {
+        format!(
+            "invalid profile JSON: {}",
+            truncate_error_value(&e.to_string())
+        )
+    })?;
     if !raw.is_object() {
         return Err("invalid profile JSON: expected JSON object".to_string());
     }
     validate_raw_profile_pump_voltage(&raw)?;
     let requires_manage_hw = profile_value_requires_manage_hardware(&raw);
-    let profile: ucc_core::UccProfile =
-        serde_json::from_value(raw).map_err(|e| format!("invalid UccProfile schema: {e}"))?;
-    profile
-        .validate()
-        .map_err(|e| format!("invalid UccProfile: {e}"))?;
+    let profile: ucc_core::UccProfile = serde_json::from_value(raw).map_err(|e| {
+        format!(
+            "invalid UccProfile schema: {}",
+            truncate_error_value(&e.to_string())
+        )
+    })?;
+    profile.validate().map_err(|e| {
+        format!(
+            "invalid UccProfile: {}",
+            truncate_error_value(&e.to_string())
+        )
+    })?;
     Ok((profile, requires_manage_hw))
 }
 
@@ -511,10 +610,7 @@ pub fn required_access_level(req: &IpcRequest) -> Option<IpcAccessLevel> {
         | "SetBatchStateMap"
         | "SetFanProfileCPU"
         | "SetFanProfileDGPU"
-        | "ApplyFanProfiles"
         | "RevertFanProfiles"
-        | "SetFanProfile"
-        | "SaveCustomFanProfile"
         | "DeleteCustomFanProfile"
         | "SetKeyboardBacklightStatesJSON"
         | "SaveCustomKeyboardProfile"
@@ -525,14 +621,40 @@ pub fn required_access_level(req: &IpcRequest) -> Option<IpcAccessLevel> {
         | "ScanPowerDevices"
         | "RegisterPowerRequest"
         | "UnregisterPowerRequest"
-        | "EnableWaterCooler"
-        | "SetWaterCoolerFanSpeed"
         | "SetWaterCoolerLEDColor"
         | "TurnOffWaterCoolerLED"
         | "SetWaterCoolerAutoControl"
         | "SetSensorDataCollectionStatus"
         | "SetDGpuD0Metrics"
         | "SetMonitorHistoryHorizon" => Some(IpcAccessLevel::Control),
+
+        "ApplyFanProfiles" => {
+            let fan_json = str_param(&req.params, "fanProfilesJson")
+                .or_else(|| str_param(&req.params, "fan_profiles_json"))
+                .or_else(|| str_param(&req.params, "json"));
+            match fan_json {
+                Some(s) if !fan_profile_requires_manage_hardware(s) => {
+                    Some(IpcAccessLevel::Control)
+                }
+                _ => Some(IpcAccessLevel::ManageHardware),
+            }
+        }
+        "SetFanProfile" | "SaveCustomFanProfile" => match str_param(&req.params, "json") {
+            Some(s) if !fan_profile_requires_manage_hardware(s) => Some(IpcAccessLevel::Control),
+            _ => Some(IpcAccessLevel::ManageHardware),
+        },
+        "EnableWaterCooler" => match bool_param(&req.params, "enable") {
+            Some(true) => Some(IpcAccessLevel::Control),
+            _ => Some(IpcAccessLevel::ManageHardware),
+        },
+        "SetWaterCoolerFanSpeed" => {
+            match i32_param(&req.params, "speed")
+                .or_else(|| i32_param(&req.params, "duty_cycle_percent"))
+            {
+                Some(speed) if (1..=100).contains(&speed) => Some(IpcAccessLevel::Control),
+                _ => Some(IpcAccessLevel::ManageHardware),
+            }
+        }
 
         "GetDeviceName"
         | "UccdVersion"
@@ -674,6 +796,49 @@ pub fn dispatch_json_rpc_with_identity(
         );
     }
 
+    // Single-pass parse/classify/validate for profile mutation RPCs to avoid double JSON parsing.
+    let prevalidated_profile = matches!(
+        req.method.as_str(),
+        "ApplyProfile" | "AddCustomProfile" | "SaveCustomProfile" | "UpdateCustomProfile"
+    );
+    if prevalidated_profile {
+        if let Some(profile_json) =
+            str_param(&req.params, "profileJson").or_else(|| str_param(&req.params, "profile_json"))
+        {
+            match validate_and_classify_profile_json(profile_json) {
+                Ok((_, requires_manage_hw)) => {
+                    let required = if requires_manage_hw {
+                        IpcAccessLevel::ManageHardware
+                    } else {
+                        IpcAccessLevel::Control
+                    };
+                    if !caller.allows(required) {
+                        return IpcResponse::failure(
+                            req.id,
+                            format!(
+                                "authorization denied: method '{}' requires privileged ManageHardware access",
+                                req.method
+                            ),
+                        );
+                    }
+                    return dispatch_inner(backend, req, caller, true);
+                }
+                Err(err) => {
+                    if !caller.allows(IpcAccessLevel::ManageHardware) {
+                        return IpcResponse::failure(
+                            req.id,
+                            format!(
+                                "authorization denied: method '{}' requires privileged ManageHardware access",
+                                req.method
+                            ),
+                        );
+                    }
+                    return IpcResponse::failure(req.id, err);
+                }
+            }
+        }
+    }
+
     let Some(required) = required_access_level(req) else {
         return IpcResponse::failure(
             req.id,
@@ -694,13 +859,14 @@ pub fn dispatch_json_rpc_with_identity(
         );
     }
 
-    dispatch_inner(backend, req, caller)
+    dispatch_inner(backend, req, caller, false)
 }
 
 fn dispatch_inner(
     backend: &dyn UccdBackend,
     req: &IpcRequest,
     caller: &CallerIdentity,
+    profile_prevalidated: bool,
 ) -> IpcResponse {
     let p = &req.params;
     match req.method.as_str() {
@@ -1009,8 +1175,10 @@ fn dispatch_inner(
             else {
                 return IpcResponse::failure(req.id, "missing string param 'profileJson'");
             };
-            if let Err(err) = validate_profile_json(profile_json) {
-                return IpcResponse::failure(req.id, err);
+            if !profile_prevalidated {
+                if let Err(err) = validate_profile_json(profile_json) {
+                    return IpcResponse::failure(req.id, err);
+                }
             }
             IpcResponse::success(req.id, Value::Bool(backend.apply_profile(profile_json)))
         }
@@ -1020,8 +1188,10 @@ fn dispatch_inner(
             else {
                 return IpcResponse::failure(req.id, "missing string param 'profileJson'");
             };
-            if let Err(err) = validate_profile_json(profile_json) {
-                return IpcResponse::failure(req.id, err);
+            if !profile_prevalidated {
+                if let Err(err) = validate_profile_json(profile_json) {
+                    return IpcResponse::failure(req.id, err);
+                }
             }
             IpcResponse::success(
                 req.id,
@@ -1034,8 +1204,10 @@ fn dispatch_inner(
             else {
                 return IpcResponse::failure(req.id, "missing string param 'profileJson'");
             };
-            if let Err(err) = validate_profile_json(profile_json) {
-                return IpcResponse::failure(req.id, err);
+            if !profile_prevalidated {
+                if let Err(err) = validate_profile_json(profile_json) {
+                    return IpcResponse::failure(req.id, err);
+                }
             }
             IpcResponse::success(
                 req.id,
@@ -1048,8 +1220,10 @@ fn dispatch_inner(
             else {
                 return IpcResponse::failure(req.id, "missing string param 'profileJson'");
             };
-            if let Err(err) = validate_profile_json(profile_json) {
-                return IpcResponse::failure(req.id, err);
+            if !profile_prevalidated {
+                if let Err(err) = validate_profile_json(profile_json) {
+                    return IpcResponse::failure(req.id, err);
+                }
             }
             IpcResponse::success(
                 req.id,
@@ -1088,8 +1262,13 @@ fn dispatch_inner(
             let Some(display) = str_param(p, "display") else {
                 return IpcResponse::failure(req.id, "missing string param 'display'");
             };
-            if let Err(resp) = check_payload_size(req.id, "display", display) {
-                return resp;
+            if display.len() > MAX_IPC_IDENTIFIER_BYTES {
+                return IpcResponse::failure(
+                    req.id,
+                    format!(
+                        "param 'display' exceeds max length of {MAX_IPC_IDENTIFIER_BYTES} bytes"
+                    ),
+                );
             }
             if display.trim().is_empty() {
                 return IpcResponse::failure(req.id, "param 'display' must not be empty");
@@ -1194,7 +1373,7 @@ fn dispatch_inner(
             };
             match backend.set_fn_lock_status(status) {
                 Ok(()) => IpcResponse::success(req.id, Value::Bool(true)),
-                Err(err) => IpcResponse::failure(req.id, err),
+                Err(err) => IpcResponse::failure(req.id, truncate_error_value(&err)),
             }
         }
         "SetStateMap" => {
