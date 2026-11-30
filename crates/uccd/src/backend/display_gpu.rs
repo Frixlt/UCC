@@ -2356,7 +2356,6 @@ impl LiveUccdBackend {
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
         let prev_hw_offset = self.read_ctgp_baseline();
         let prev_mem_offset = *self.lock_mutex(&self.nvidia_power_offset);
-        let prev_profile_offset = self.read_rw(&self.active_profile).nvidia_ctgp_offset;
         if !self.set_nvidia_power_offset_internal(offset) {
             return false;
         }
@@ -2366,11 +2365,6 @@ impl LiveUccdBackend {
         } else {
             None
         };
-        let updated = {
-            let mut active = self.write_rw(&self.active_profile);
-            active.nvidia_ctgp_offset = target_profile_offset;
-            active.clone()
-        };
         let persisted = self.persist_active_profile_and_settings(
             |_| {},
             |prof| {
@@ -2378,12 +2372,16 @@ impl LiveUccdBackend {
             },
         );
         if !persisted {
-            self.write_rw(&self.active_profile).nvidia_ctgp_offset = prev_profile_offset;
             if self.restore_ctgp_baseline(prev_hw_offset, None) {
                 *self.lock_mutex(&self.nvidia_power_offset) = prev_mem_offset;
             }
             return false;
         }
+        let updated = {
+            let mut active = self.write_rw(&self.active_profile);
+            active.nvidia_ctgp_offset = target_profile_offset;
+            active.clone()
+        };
         self.sync_latest_committed_profile(&updated);
         {
             let mut latest = self.lock_mutex(&self.latest_committed_profile);
@@ -2391,6 +2389,7 @@ impl LiveUccdBackend {
                 rec.hw_ctgp = Some(applied_offset);
             }
         }
+        self.ctgp_commit_seq.fetch_add(1, Ordering::SeqCst);
         drop(_reconcile_guard);
         self.emit_profile_changed(&updated);
         true

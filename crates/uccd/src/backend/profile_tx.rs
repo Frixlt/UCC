@@ -56,10 +56,12 @@ pub(super) struct TxUndo {
     pub(super) charging_rb: Option<super::display_gpu::ChargingRollback>,
     pub(super) prev_ctgp: Option<i32>,
     pub(super) wrote_ctgp: bool,
+    pub(super) post_ctgp_commit_seq: u64,
     pub(super) prev_dynamic_boost_w: Option<u8>,
     pub(super) wrote_dynamic_boost: bool,
     pub(super) prev_kb: Option<super::lighting_power::KeyboardRollbackSnapshot>,
     pub(super) wrote_kb: bool,
+    pub(super) post_kb_settings_seq: u64,
 }
 
 pub(super) fn is_builtin_profile_id(id: &str) -> bool {
@@ -592,12 +594,23 @@ impl LiveUccdBackend {
             if self.shutdown_wait_expired.load(Ordering::SeqCst) {
                 return false;
             }
-            if let Some(ref snap) = undo.prev_kb {
+            let target_kb = if self.kb_settings_commit_seq.load(Ordering::SeqCst)
+                != undo.post_kb_settings_seq
+            {
+                self.lock_mutex(&self.latest_committed_profile)
+                    .as_ref()
+                    .and_then(|r| r.hw_kb.clone())
+            } else {
+                undo.prev_kb.clone()
+            };
+            if let Some(ref snap) = target_kb {
                 if !self.restore_keyboard_rollback(snap, start_epoch) {
                     warn!("Failed restoring keyboard state during rollback");
                     ok = false;
                 }
-            } else {
+            } else if self.kb_settings_commit_seq.load(Ordering::SeqCst)
+                == undo.post_kb_settings_seq
+            {
                 ok = false;
             }
         }
@@ -629,7 +642,17 @@ impl LiveUccdBackend {
             if self.shutdown_wait_expired.load(Ordering::SeqCst) {
                 return false;
             }
-            if !self.restore_ctgp_baseline(undo.prev_ctgp, start_epoch) {
+            let target_ctgp =
+                if self.ctgp_commit_seq.load(Ordering::SeqCst) != undo.post_ctgp_commit_seq {
+                    self.lock_mutex(&self.latest_committed_profile)
+                        .as_ref()
+                        .and_then(|r| r.hw_ctgp)
+                        .or_else(|| *self.lock_mutex(&self.nvidia_power_offset))
+                        .or(undo.prev_ctgp)
+                } else {
+                    undo.prev_ctgp
+                };
+            if !self.restore_ctgp_baseline(target_ctgp, start_epoch) {
                 warn!("Failed restoring cTGP baseline during rollback");
                 ok = false;
             }
@@ -1903,8 +1926,10 @@ impl LiveUccdBackend {
                 self.record_in_flight_ctgp_baseline(tx_id, base);
                 if self.set_nvidia_power_offset_internal(offset) {
                     undo.wrote_ctgp = true;
+                    undo.post_ctgp_commit_seq = self.ctgp_commit_seq.load(Ordering::SeqCst);
                 } else {
                     undo.wrote_ctgp = undo.prev_ctgp.is_some();
+                    undo.post_ctgp_commit_seq = self.ctgp_commit_seq.load(Ordering::SeqCst);
                     if self.shutting_down.load(Ordering::SeqCst) {
                         return self.abort_apply_on_shutdown(undo);
                     }
@@ -2001,12 +2026,14 @@ impl LiveUccdBackend {
                         undo.prev_kb = Some(s);
                     }
                     undo.wrote_kb = applied;
+                    undo.post_kb_settings_seq = self.kb_settings_commit_seq.load(Ordering::SeqCst);
                 }
                 Err(snap) => {
                     if let Some(s) = snap {
                         undo.prev_kb = Some(s);
                     }
                     undo.wrote_kb = true;
+                    undo.post_kb_settings_seq = self.kb_settings_commit_seq.load(Ordering::SeqCst);
                     if self.shutting_down.load(Ordering::SeqCst) {
                         return self.abort_apply_on_shutdown(undo);
                     }
@@ -2062,23 +2089,60 @@ impl LiveUccdBackend {
                         return ApplyOutcome::Failed;
                     }
                 }
-            }
-            if has_tdps
-                && (rewrote_odm_in_phase3
-                    || self.tdp_write_seq.load(Ordering::SeqCst) != post_phase2_tdp_seq)
-            {
-                for (idx, &target_w) in target_tdps.iter().enumerate() {
-                    if !matches!(self.platform.read_tdp(idx), Ok(actual) if actual == target_w)
-                        && !self.write_tdp_verified(idx, target_w)
+            } else if self.odm_write_seq.load(Ordering::SeqCst) != post_phase2_odm_seq {
+                if let Some(base_odm) = self.lookup_other_in_flight_odm(tx_id) {
+                    let odm_ok = if matches!(self.platform.read_perf_profile(), Ok(actual) if actual == base_odm)
                     {
+                        true
+                    } else {
+                        rewrote_odm_in_phase3 = true;
+                        odm_write_verified(base_odm)
+                    };
+                    if !odm_ok {
                         warn!(
                             profile_id = %profile.id,
-                            channel = idx,
-                            target_w,
-                            "Phase 3 TDP re-verification failed; rolling back under hw_reconcile_lock"
+                            base_odm,
+                            "Phase 3 unmanaged ODM baseline restore failed; rolling back under hw_reconcile_lock"
                         );
                         let _ = self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard);
                         return ApplyOutcome::Failed;
+                    }
+                }
+            }
+            if rewrote_odm_in_phase3
+                || self.tdp_write_seq.load(Ordering::SeqCst) != post_phase2_tdp_seq
+            {
+                if has_tdps {
+                    for (idx, &target_w) in target_tdps.iter().enumerate() {
+                        if !matches!(self.platform.read_tdp(idx), Ok(actual) if actual == target_w)
+                            && !self.write_tdp_verified(idx, target_w)
+                        {
+                            warn!(
+                                profile_id = %profile.id,
+                                channel = idx,
+                                target_w,
+                                "Phase 3 TDP re-verification failed; rolling back under hw_reconcile_lock"
+                            );
+                            let _ = self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard);
+                            return ApplyOutcome::Failed;
+                        }
+                    }
+                }
+                let managed_tdp_len = if has_tdps { target_tdps.len() } else { 0 };
+                for idx in managed_tdp_len..self.capabilities.tdp_channels {
+                    if let Some(base_w) = self.lookup_other_in_flight_tdp(tx_id, idx) {
+                        if !matches!(self.platform.read_tdp(idx), Ok(actual) if actual == base_w)
+                            && !self.write_tdp_verified(idx, base_w)
+                        {
+                            warn!(
+                                profile_id = %profile.id,
+                                channel = idx,
+                                base_w,
+                                "Phase 3 unmanaged TDP baseline restore failed; rolling back under hw_reconcile_lock"
+                            );
+                            let _ = self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard);
+                            return ApplyOutcome::Failed;
+                        }
                     }
                 }
             }
@@ -2113,7 +2177,9 @@ impl LiveUccdBackend {
                         && !ucc_config::is_read_only_preview()
                         && self.has_ctgp_controller()
                     {
-                        self.set_nvidia_power_offset_internal(offset)
+                        let res = self.set_nvidia_power_offset_internal(offset);
+                        undo.post_ctgp_commit_seq = self.ctgp_commit_seq.load(Ordering::SeqCst);
+                        res
                     } else {
                         true
                     }
@@ -2148,6 +2214,8 @@ impl LiveUccdBackend {
                             if applied {
                                 undo.wrote_kb = true;
                             }
+                            undo.post_kb_settings_seq =
+                                self.kb_settings_commit_seq.load(Ordering::SeqCst);
                             true
                         }
                         Err(snap) => {
@@ -2155,6 +2223,8 @@ impl LiveUccdBackend {
                                 undo.prev_kb = snap;
                             }
                             undo.wrote_kb = true;
+                            undo.post_kb_settings_seq =
+                                self.kb_settings_commit_seq.load(Ordering::SeqCst);
                             false
                         }
                     }
