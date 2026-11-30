@@ -126,11 +126,11 @@ ucc_migrate_sleep_hook() {
   case "$state" in
     enabled)
       systemctl disable --no-reload uccd-pre-sleep.service uccd-sleep.service 2>/dev/null || true
-      systemctl enable uccd-sleep.service 2>/dev/null || true
+      systemctl enable --no-reload uccd-sleep.service 2>/dev/null || true
       ;;
     enabled-runtime)
       systemctl disable --runtime --no-reload uccd-pre-sleep.service uccd-sleep.service 2>/dev/null || true
-      systemctl enable --runtime uccd-sleep.service 2>/dev/null || true
+      systemctl enable --runtime --no-reload uccd-sleep.service 2>/dev/null || true
       ;;
   esac
 }
@@ -138,10 +138,10 @@ ucc_migrate_sleep_hook() {
 post_upgrade() {
   ucc_restore_settings
   if [ -d /run/systemd/system ]; then
-    systemctl daemon-reload 2>/dev/null || true
-    systemctl reload dbus.service 2>/dev/null || true
     # Replace old suspend-target links while preserving disabled or runtime-only hooks.
     ucc_migrate_sleep_hook
+    systemctl daemon-reload 2>/dev/null || true
+    systemctl reload dbus.service 2>/dev/null || true
   fi
 
   echo ":: Restart uccd and desktop clients when ready to use the upgraded version."
