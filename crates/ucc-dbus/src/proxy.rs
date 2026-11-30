@@ -193,6 +193,9 @@ pub mod primary {
         #[zbus(name = "RevertFanProfiles")]
         fn revert_fan_profiles(&self) -> zbus::Result<bool>;
 
+        #[zbus(name = "HasTemporaryFanCurves")]
+        fn has_temporary_fan_curves(&self) -> zbus::Result<bool>;
+
         #[zbus(name = "GetDefaultProfilesJSON")]
         fn get_default_profiles_json(&self) -> zbus::Result<String>;
 
@@ -637,6 +640,9 @@ pub mod legacy {
 
         #[zbus(name = "RevertFanProfiles")]
         fn revert_fan_profiles(&self) -> zbus::Result<bool>;
+
+        #[zbus(name = "HasTemporaryFanCurves")]
+        fn has_temporary_fan_curves(&self) -> zbus::Result<bool>;
 
         #[zbus(name = "GetDefaultProfilesJSON")]
         fn get_default_profiles_json(&self) -> zbus::Result<String>;

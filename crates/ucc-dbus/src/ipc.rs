@@ -351,6 +351,31 @@ fn wc_pump_table_non_empty(val: &Value) -> bool {
     }
 }
 
+fn fan_table_is_absent_or_empty(val: Option<&Value>) -> bool {
+    match val {
+        None | Some(Value::Null) => true,
+        Some(Value::Array(arr)) => arr.is_empty(),
+        _ => false,
+    }
+}
+
+/// Classifies whether a `SetFanProfileCPU` / `SetFanProfileDGPU` points JSON array
+/// requires `ManageHardware` privilege (zero-speed points can drive the water-cooler
+/// fan to 0% via `max(tableCPU, tableGPU)` fallback when `tableWaterCoolerFan` is empty).
+/// Fail-closed on oversized, malformed, or non-array payloads.
+pub fn fan_points_require_manage_hardware(points_json: &str) -> bool {
+    if points_json.len() > MAX_IPC_FRAME_BYTES {
+        return true;
+    }
+    let Ok(val) = serde_json::from_str::<Value>(points_json) else {
+        return true;
+    };
+    match val {
+        Value::Array(_) => wc_fan_table_has_zero_speed(&val),
+        _ => true,
+    }
+}
+
 fn fan_profile_value_requires_manage_hardware(val: &Value) -> bool {
     match val {
         Value::Object(map) => {
@@ -362,6 +387,17 @@ fn fan_profile_value_requires_manage_hardware(val: &Value) -> bool {
                 || map
                     .get("waterCoolerFan")
                     .is_some_and(wc_fan_table_has_zero_speed)
+            {
+                return true;
+            }
+            // When explicit WC fan curve is absent/empty, WC auto fan falls back to
+            // max(tableCPU, tableGPU); zero-speed points on either curve can stall the WC fan.
+            if fan_table_is_absent_or_empty(map.get("tableWaterCoolerFan"))
+                && fan_table_is_absent_or_empty(map.get("waterCoolerFan"))
+                && (map.get("tableCPU").is_some_and(wc_fan_table_has_zero_speed)
+                    || map.get("cpu").is_some_and(wc_fan_table_has_zero_speed)
+                    || map.get("tableGPU").is_some_and(wc_fan_table_has_zero_speed)
+                    || map.get("gpu").is_some_and(wc_fan_table_has_zero_speed))
             {
                 return true;
             }
@@ -391,35 +427,52 @@ fn profile_value_requires_manage_hardware(val: &Value) -> bool {
     if !val.is_object() {
         return true;
     }
+    // Fail closed if any privileged sub-section has a non-null, non-expected JSON type.
+    for section in ["fan", "charging", "cpu", "nvidiaPowerCTRLProfile"] {
+        if let Some(v) = val.get(section) {
+            if !v.is_null() && !v.is_object() {
+                return true;
+            }
+        }
+    }
     let has_custom_tdp = match val.get("odmPowerLimits") {
+        None | Some(Value::Null) => false,
         Some(Value::Array(arr)) => !arr.is_empty(),
-        Some(Value::Object(obj)) => obj
-            .get("tdpValues")
-            .and_then(|v| v.as_array())
-            .is_some_and(|arr| !arr.is_empty()),
-        _ => false,
+        Some(Value::Object(obj)) => match obj.get("tdpValues") {
+            None | Some(Value::Null) => false,
+            Some(Value::Array(arr)) => !arr.is_empty(),
+            _ => true,
+        },
+        _ => true,
     };
-    let disables_fan_control = val
-        .get("fan")
+    let fan = val.get("fan").and_then(|f| f.as_object());
+    let disables_fan_control = fan
         .and_then(|f| f.get("useControl"))
-        .and_then(|v| v.as_bool())
-        == Some(false);
-    let has_zero_manual_fan_speed = val
-        .get("fan")
-        .and_then(|f| f.get("manualFanSpeed"))
         .is_some_and(|v| match v {
             Value::Null => false,
-            Value::Number(n) => n.as_i64().is_none_or(|s| s == 0),
+            Value::Bool(b) => !b,
             _ => true,
         });
-    let has_wc_pump_table = val
-        .get("fan")
+    let invalid_wc_enable_flag = fan
+        .and_then(|f| f.get("enableWaterCooler"))
+        .is_some_and(|v| !v.is_null() && !v.is_boolean());
+    let has_zero_manual_fan_speed =
+        fan.and_then(|f| f.get("manualFanSpeed"))
+            .is_some_and(|v| match v {
+                Value::Null => false,
+                Value::Number(n) => n.as_i64().is_none_or(|s| s == 0),
+                _ => true,
+            });
+    let has_wc_pump_table = fan
         .and_then(|f| f.get("tablePump"))
         .is_some_and(wc_pump_table_non_empty);
-    let has_zero_wc_fan_table = val
-        .get("fan")
-        .and_then(|f| f.get("tableWaterCoolerFan"))
-        .is_some_and(wc_fan_table_has_zero_speed);
+    let has_zero_wc_fan_table = fan.is_some_and(|f| {
+        f.get("tableWaterCoolerFan")
+            .is_some_and(wc_fan_table_has_zero_speed)
+            || (fan_table_is_absent_or_empty(f.get("tableWaterCoolerFan"))
+                && (f.get("tableCPU").is_some_and(wc_fan_table_has_zero_speed)
+                    || f.get("tableGPU").is_some_and(wc_fan_table_has_zero_speed)))
+    });
     let has_top_charging = [
         "chargingProfile",
         "chargingPriority",
@@ -449,8 +502,7 @@ fn profile_value_requires_manage_hardware(val: &Value) -> bool {
         .is_some_and(|v| !v.is_null())
         || val.get("ctgpOffset").is_some_and(|v| !v.is_null())
         || val.get("nvidiaCTGPOffset").is_some_and(|v| !v.is_null());
-    let has_manual_pump_voltage = val
-        .get("fan")
+    let has_manual_pump_voltage = fan
         .and_then(|f| f.get("manualPumpVoltage"))
         .is_some_and(|v| match v {
             Value::Null => false,
@@ -466,6 +518,7 @@ fn profile_value_requires_manage_hardware(val: &Value) -> bool {
 
     has_custom_tdp
         || disables_fan_control
+        || invalid_wc_enable_flag
         || has_zero_manual_fan_speed
         || has_wc_pump_table
         || has_zero_wc_fan_table
@@ -587,14 +640,25 @@ pub fn required_access_level(req: &IpcRequest) -> Option<IpcAccessLevel> {
         | "SetHotkeyAction" => Some(IpcAccessLevel::ManageHardware),
 
         "ApplyProfile" | "AddCustomProfile" | "SaveCustomProfile" | "UpdateCustomProfile" => {
-            if let Some(profile_json) = str_param(&req.params, "profileJson")
+            match str_param(&req.params, "profileJson")
                 .or_else(|| str_param(&req.params, "profile_json"))
             {
-                if profile_requires_manage_hardware(profile_json) {
-                    return Some(IpcAccessLevel::ManageHardware);
+                Some(profile_json) if !profile_requires_manage_hardware(profile_json) => {
+                    Some(IpcAccessLevel::Control)
                 }
+                _ => Some(IpcAccessLevel::ManageHardware),
             }
-            Some(IpcAccessLevel::Control)
+        }
+
+        "SetFanProfileCPU" | "SetFanProfileDGPU" => {
+            match str_param(&req.params, "pointsJson")
+                .or_else(|| str_param(&req.params, "points_json"))
+            {
+                Some(points_json) if !fan_points_require_manage_hardware(points_json) => {
+                    Some(IpcAccessLevel::Control)
+                }
+                _ => Some(IpcAccessLevel::ManageHardware),
+            }
         }
 
         "SetManualPowerMode"
@@ -608,8 +672,6 @@ pub fn required_access_level(req: &IpcRequest) -> Option<IpcAccessLevel> {
         | "SetFnLockStatus"
         | "SetStateMap"
         | "SetBatchStateMap"
-        | "SetFanProfileCPU"
-        | "SetFanProfileDGPU"
         | "RevertFanProfiles"
         | "DeleteCustomFanProfile"
         | "SetKeyboardBacklightStatesJSON"
@@ -630,8 +692,7 @@ pub fn required_access_level(req: &IpcRequest) -> Option<IpcAccessLevel> {
 
         "ApplyFanProfiles" => {
             let fan_json = str_param(&req.params, "fanProfilesJson")
-                .or_else(|| str_param(&req.params, "fan_profiles_json"))
-                .or_else(|| str_param(&req.params, "json"));
+                .or_else(|| str_param(&req.params, "fan_profiles_json"));
             match fan_json {
                 Some(s) if !fan_profile_requires_manage_hardware(s) => {
                     Some(IpcAccessLevel::Control)
@@ -690,6 +751,7 @@ pub fn required_access_level(req: &IpcRequest) -> Option<IpcAccessLevel> {
         | "GetFanProfile"
         | "GetFansMinSpeed"
         | "GetFansOffAvailable"
+        | "HasTemporaryFanCurves"
         | "GetChargingProfilesAvailable"
         | "GetCurrentChargingProfile"
         | "GetChargingPrioritiesAvailable"
@@ -1453,6 +1515,9 @@ fn dispatch_inner(
         }
         "RevertFanProfiles" => {
             IpcResponse::success(req.id, Value::Bool(backend.revert_fan_profiles()))
+        }
+        "HasTemporaryFanCurves" => {
+            IpcResponse::success(req.id, Value::Bool(backend.has_temporary_fan_curves()))
         }
         "SetFanProfile" => {
             let Some(name) = str_param(p, "name") else {

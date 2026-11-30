@@ -246,6 +246,9 @@ pub trait NamedPipeConnection: Send {
 
     /// Writes one newline-delimited UTF-8 response frame.
     fn write_frame(&mut self, frame: &str) -> Result<(), NamedPipeError>;
+
+    /// Configures an upper bound on per-I/O wait duration for the next read/write call.
+    fn set_io_timeout(&mut self, _timeout: Duration) {}
 }
 
 /// Platform-abstracted Named Pipe server transport.
@@ -261,6 +264,17 @@ pub trait NamedPipeTransport: Send + Sync {
     /// Accepts the next client connection, or returns `Ok(None)` when no further connections
     /// are pending (e.g. mock queue drained or shutdown).
     fn accept(&self) -> Result<Option<Self::Connection>, NamedPipeError>;
+
+    /// Accepts the next client connection while cooperatively observing an external `shutdown` flag.
+    fn accept_with_shutdown(
+        &self,
+        shutdown: &AtomicBool,
+    ) -> Result<Option<Self::Connection>, NamedPipeError> {
+        if shutdown.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        self.accept()
+    }
 
     /// Wakes any blocked `accept()` or connection I/O wait when server shutdown begins.
     fn signal_shutdown(&self) {}
@@ -545,13 +559,15 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
         let started_at = Instant::now();
 
         while !self.is_shutdown() {
-            if started_at.elapsed() >= self.connection_timeout {
+            let remaining = self.connection_timeout.saturating_sub(started_at.elapsed());
+            if remaining.is_zero() {
                 tracing::warn!(
                     "Closing Named Pipe connection after reaching timeout {:?}",
                     self.connection_timeout
                 );
                 break;
             }
+            conn.set_io_timeout(remaining);
             match conn.read_frame(self.max_frame_bytes) {
                 Ok(None) => break,
                 Ok(Some(raw_frame)) => {
@@ -617,7 +633,7 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
 
         std::thread::scope(|scope| {
             while !self.is_shutdown() {
-                let conn = match self.transport.accept() {
+                let conn = match self.transport.accept_with_shutdown(&self.shutdown) {
                     Ok(Some(c)) => c,
                     Ok(None) => break,
                     Err(err) => {
@@ -788,11 +804,11 @@ mod win32 {
         ) -> u32;
         fn GetOverlappedResult(
             h_file: *mut c_void,
-            lp_overlapped: *const Overlapped,
+            lp_overlapped: *mut Overlapped,
             lp_number_of_bytes_transferred: *mut u32,
             b_wait: i32,
         ) -> i32;
-        fn CancelIoEx(h_file: *mut c_void, lp_overlapped: *const Overlapped) -> i32;
+        fn CancelIoEx(h_file: *mut c_void, lp_overlapped: *mut Overlapped) -> i32;
         fn WaitNamedPipeW(lp_named_pipe_name: *const u16, n_time_out: u32) -> i32;
     }
 
@@ -843,9 +859,11 @@ mod win32 {
         Error(u32),
     }
 
+    const ACCEPT_POLL_INTERVAL_MS: u32 = 250;
+
     fn wait_overlapped_io(
         handle: *mut c_void,
-        ov: &Overlapped,
+        ov: *mut Overlapped,
         io_event: *mut c_void,
         shutdown_event: Option<*mut c_void>,
         timeout_ms: u32,
@@ -859,6 +877,7 @@ mod win32 {
         };
         // SAFETY: `handles[..count]` are valid kernel event handles.
         let wait_res = unsafe { WaitForMultipleObjects(count, handles.as_ptr(), 0, timeout_ms) };
+        let wait_err = unsafe { GetLastError() };
         if wait_res == WAIT_OBJECT_0 {
             let mut transferred: u32 = 0;
             // SAFETY: `ov` is the pending OVERLAPPED structure for `handle`.
@@ -885,8 +904,7 @@ mod win32 {
         } else if wait_res == WAIT_TIMEOUT {
             OverlappedWait::TimedOut
         } else {
-            let err = unsafe { GetLastError() };
-            OverlappedWait::Error(err)
+            OverlappedWait::Error(wait_err)
         }
     }
 
@@ -1143,24 +1161,33 @@ mod win32 {
         max_bytes: usize,
         overlapped: bool,
         shutdown_event: Option<*mut c_void>,
+        timeout_ms: u32,
     ) -> Result<Option<String>, NamedPipeError> {
-        let mut scan_from = 0usize;
+        let io_event = if overlapped {
+            Some(create_manual_reset_event()?)
+        } else {
+            None
+        };
         loop {
-            if let Some(rel) = pending[scan_from..].iter().position(|&b| b == b'\n') {
-                let pos = scan_from + rel;
-                let line_bytes: Vec<u8> = pending.drain(..=pos).collect();
-                if line_bytes.len() > max_bytes {
+            if let Some(pos) = pending.iter().position(|&b| b == b'\n') {
+                if pos > max_bytes {
+                    pending.clear();
                     return Err(NamedPipeError::FrameTooLarge {
-                        actual: line_bytes.len(),
+                        actual: pos,
                         max: max_bytes,
                     });
+                }
+                let mut line_bytes: Vec<u8> = pending.drain(..=pos).collect();
+                if line_bytes.ends_with(b"\n") {
+                    line_bytes.pop();
+                }
+                if line_bytes.ends_with(b"\r") {
+                    line_bytes.pop();
                 }
                 let line = String::from_utf8(line_bytes)
                     .map_err(|e| NamedPipeError::InvalidFrame(e.to_string()))?;
                 return Ok(Some(line));
             }
-
-            scan_from = pending.len();
             if pending.len() > max_bytes {
                 let actual = pending.len();
                 pending.clear();
@@ -1172,35 +1199,45 @@ mod win32 {
 
             let mut chunk = [0u8; 4096];
             let mut bytes_read: u32 = 0;
-            let io_event = create_manual_reset_event()?;
-            unsafe {
-                ResetEvent(io_event.as_raw());
+            let ev_raw = io_event
+                .as_ref()
+                .map(|e| e.as_raw())
+                .unwrap_or(ptr::null_mut());
+            if let Some(ref ev) = io_event {
+                unsafe {
+                    ResetEvent(ev.as_raw());
+                }
             }
-            let mut ov = Overlapped::with_event(io_event.as_raw());
-            let ov_ptr = if overlapped {
-                (&mut ov as *mut Overlapped).cast::<c_void>()
+            let mut ov = Overlapped::with_event(ev_raw);
+            let ov_raw: *mut Overlapped = &mut ov;
+            let (read_out_ptr, ov_ptr) = if overlapped {
+                (ptr::null_mut(), ov_raw.cast::<c_void>())
             } else {
-                ptr::null_mut()
+                (&mut bytes_read as *mut u32, ptr::null_mut())
             };
             let ok = unsafe {
                 ReadFile(
                     handle,
                     chunk.as_mut_ptr().cast::<c_void>(),
                     chunk.len() as u32,
-                    &mut bytes_read,
+                    read_out_ptr,
                     ov_ptr,
                 )
             };
-            if ok == 0 {
+            if ok != 0 {
+                if overlapped {
+                    let got = unsafe { GetOverlappedResult(handle, ov_raw, &mut bytes_read, 0) };
+                    if got == 0 {
+                        let err = unsafe { GetLastError() };
+                        return Err(NamedPipeError::Io(format!(
+                            "GetOverlappedResult after synchronous ReadFile failed (Win32 error {err})"
+                        )));
+                    }
+                }
+            } else {
                 let err = unsafe { GetLastError() };
                 if overlapped && err == ERROR_IO_PENDING {
-                    match wait_overlapped_io(
-                        handle,
-                        &ov,
-                        io_event.as_raw(),
-                        shutdown_event,
-                        SERVER_IO_TIMEOUT_MS,
-                    ) {
+                    match wait_overlapped_io(handle, ov_raw, ev_raw, shutdown_event, timeout_ms) {
                         OverlappedWait::Completed(n) => bytes_read = n,
                         OverlappedWait::Shutdown => return Ok(None),
                         OverlappedWait::TimedOut => return Err(NamedPipeError::Disconnected),
@@ -1251,6 +1288,7 @@ mod win32 {
         frame: &str,
         overlapped: bool,
         shutdown_event: Option<*mut c_void>,
+        timeout_ms: u32,
     ) -> Result<(), NamedPipeError> {
         let bytes = frame.as_bytes();
         let mut offset = 0usize;
@@ -1263,45 +1301,45 @@ mod win32 {
             let remaining = &bytes[offset..];
             let to_write = u32::try_from(remaining.len()).unwrap_or(u32::MAX);
             let mut written: u32 = 0;
-            let mut ov = Overlapped::with_event(
-                io_event
-                    .as_ref()
-                    .map(|e| e.as_raw())
-                    .unwrap_or(ptr::null_mut()),
-            );
+            let ev_raw = io_event
+                .as_ref()
+                .map(|e| e.as_raw())
+                .unwrap_or(ptr::null_mut());
             if let Some(ref ev) = io_event {
                 unsafe {
                     ResetEvent(ev.as_raw());
                 }
             }
-            let ov_ptr = if overlapped {
-                (&mut ov as *mut Overlapped).cast::<c_void>()
+            let mut ov = Overlapped::with_event(ev_raw);
+            let ov_raw: *mut Overlapped = &mut ov;
+            let (written_out_ptr, ov_ptr) = if overlapped {
+                (ptr::null_mut(), ov_raw.cast::<c_void>())
             } else {
-                ptr::null_mut()
+                (&mut written as *mut u32, ptr::null_mut())
             };
             let ok = unsafe {
                 WriteFile(
                     handle,
                     remaining.as_ptr().cast::<c_void>(),
                     to_write,
-                    &mut written,
+                    written_out_ptr,
                     ov_ptr,
                 )
             };
-            if ok == 0 {
+            if ok != 0 {
+                if overlapped {
+                    let got = unsafe { GetOverlappedResult(handle, ov_raw, &mut written, 0) };
+                    if got == 0 {
+                        let err = unsafe { GetLastError() };
+                        return Err(NamedPipeError::Io(format!(
+                            "GetOverlappedResult after synchronous WriteFile failed (Win32 error {err})"
+                        )));
+                    }
+                }
+            } else {
                 let err = unsafe { GetLastError() };
                 if overlapped && err == ERROR_IO_PENDING {
-                    let ev_raw = io_event
-                        .as_ref()
-                        .map(|e| e.as_raw())
-                        .unwrap_or(ptr::null_mut());
-                    match wait_overlapped_io(
-                        handle,
-                        &ov,
-                        ev_raw,
-                        shutdown_event,
-                        SERVER_IO_TIMEOUT_MS,
-                    ) {
+                    match wait_overlapped_io(handle, ov_raw, ev_raw, shutdown_event, timeout_ms) {
                         OverlappedWait::Completed(n) => written = n,
                         OverlappedWait::Shutdown
                         | OverlappedWait::TimedOut
@@ -1322,9 +1360,6 @@ mod win32 {
                     )));
                 }
             }
-            if written == 0 {
-                return Err(NamedPipeError::Disconnected);
-            }
             offset += written as usize;
         }
         Ok(())
@@ -1336,6 +1371,7 @@ mod win32 {
         shutdown_event: Arc<Win32Handle>,
         caller: Mutex<Option<CallerIdentity>>,
         pending: Vec<u8>,
+        io_timeout_ms: u32,
     }
 
     impl Drop for Win32NamedPipeConnection {
@@ -1364,6 +1400,7 @@ mod win32 {
                 max_bytes,
                 true,
                 Some(self.shutdown_event.as_raw()),
+                self.io_timeout_ms,
             )?;
             if frame.is_some() {
                 let mut cached = self.caller.lock().unwrap_or_else(|e| e.into_inner());
@@ -1381,7 +1418,13 @@ mod win32 {
                 frame,
                 true,
                 Some(self.shutdown_event.as_raw()),
+                self.io_timeout_ms,
             )
+        }
+
+        fn set_io_timeout(&mut self, timeout: Duration) {
+            let ms = u32::try_from(timeout.as_millis().max(1)).unwrap_or(u32::MAX - 1);
+            self.io_timeout_ms = ms.min(SERVER_IO_TIMEOUT_MS);
         }
     }
 
@@ -1467,24 +1510,15 @@ mod win32 {
         }
     }
 
-    impl NamedPipeTransport for Win32NamedPipeTransport {
-        type Connection = Win32NamedPipeConnection;
-
-        fn pipe_path(&self) -> &str {
-            &self.pipe_path
-        }
-
-        fn acl_policy(&self) -> &PipeAclPolicy {
-            &self.acl_policy
-        }
-
-        fn signal_shutdown(&self) {
-            unsafe {
-                SetEvent(self.shutdown_event.as_raw());
+    impl Win32NamedPipeTransport {
+        fn accept_inner(
+            &self,
+            shutdown: Option<&AtomicBool>,
+        ) -> Result<Option<Win32NamedPipeConnection>, NamedPipeError> {
+            if shutdown.is_some_and(|s| s.load(Ordering::SeqCst)) {
+                self.signal_shutdown();
+                return Ok(None);
             }
-        }
-
-        fn accept(&self) -> Result<Option<Self::Connection>, NamedPipeError> {
             let handle = {
                 let mut slot = self.next_handle.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(existing) = slot.take() {
@@ -1500,17 +1534,23 @@ mod win32 {
             };
 
             let io_event = create_manual_reset_event()?;
+            let poll_ms = if shutdown.is_some() {
+                ACCEPT_POLL_INTERVAL_MS
+            } else {
+                INFINITE_WAIT_MS
+            };
             loop {
+                if shutdown.is_some_and(|s| s.load(Ordering::SeqCst)) {
+                    self.signal_shutdown();
+                    return Ok(None);
+                }
                 unsafe {
                     ResetEvent(io_event.as_raw());
                 }
                 let mut ov = Overlapped::with_event(io_event.as_raw());
-                let connected = unsafe {
-                    ConnectNamedPipe(
-                        handle.as_raw(),
-                        (&mut ov as *mut Overlapped).cast::<c_void>(),
-                    )
-                };
+                let ov_raw: *mut Overlapped = &mut ov;
+                let connected =
+                    unsafe { ConnectNamedPipe(handle.as_raw(), ov_raw.cast::<c_void>()) };
                 if connected != 0 {
                     break;
                 }
@@ -1521,10 +1561,10 @@ mod win32 {
                 if err == ERROR_IO_PENDING {
                     match wait_overlapped_io(
                         handle.as_raw(),
-                        &ov,
+                        ov_raw,
                         io_event.as_raw(),
                         Some(self.shutdown_event.as_raw()),
-                        INFINITE_WAIT_MS,
+                        poll_ms,
                     ) {
                         OverlappedWait::Completed(_) => break,
                         OverlappedWait::Shutdown => return Ok(None),
@@ -1534,7 +1574,13 @@ mod win32 {
                             }
                             continue;
                         }
-                        OverlappedWait::TimedOut => continue,
+                        OverlappedWait::TimedOut => {
+                            if shutdown.is_some_and(|s| s.load(Ordering::SeqCst)) {
+                                self.signal_shutdown();
+                                return Ok(None);
+                            }
+                            continue;
+                        }
                         OverlappedWait::Error(e) => {
                             if let Ok(replacement) = self.create_pipe_instance(false) {
                                 let mut slot =
@@ -1577,7 +1623,37 @@ mod win32 {
                 shutdown_event: Arc::clone(&self.shutdown_event),
                 caller: Mutex::new(None),
                 pending: Vec::new(),
+                io_timeout_ms: SERVER_IO_TIMEOUT_MS,
             }))
+        }
+    }
+
+    impl NamedPipeTransport for Win32NamedPipeTransport {
+        type Connection = Win32NamedPipeConnection;
+
+        fn pipe_path(&self) -> &str {
+            &self.pipe_path
+        }
+
+        fn acl_policy(&self) -> &PipeAclPolicy {
+            &self.acl_policy
+        }
+
+        fn signal_shutdown(&self) {
+            unsafe {
+                SetEvent(self.shutdown_event.as_raw());
+            }
+        }
+
+        fn accept(&self) -> Result<Option<Self::Connection>, NamedPipeError> {
+            self.accept_inner(None)
+        }
+
+        fn accept_with_shutdown(
+            &self,
+            shutdown: &AtomicBool,
+        ) -> Result<Option<Self::Connection>, NamedPipeError> {
+            self.accept_inner(Some(shutdown))
         }
     }
 
@@ -1629,13 +1705,20 @@ mod win32 {
         pub fn call(&mut self, req: &IpcRequest) -> Result<IpcResponse, NamedPipeError> {
             let wire =
                 encode_frame(req).map_err(|e| NamedPipeError::InvalidFrame(e.to_string()))?;
-            write_all_and_flush(self.handle.as_raw(), &wire, false, None)?;
+            write_all_and_flush(
+                self.handle.as_raw(),
+                &wire,
+                false,
+                None,
+                SERVER_IO_TIMEOUT_MS,
+            )?;
             let Some(raw_resp) = read_framed_line(
                 self.handle.as_raw(),
                 &mut self.pending,
                 MAX_IPC_FRAME_BYTES,
                 false,
                 None,
+                SERVER_IO_TIMEOUT_MS,
             )?
             else {
                 return Err(NamedPipeError::Disconnected);

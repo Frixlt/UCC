@@ -4,9 +4,9 @@
 use crate::auth::{AuthAction, Authorizer, PolkitAuthorizer};
 use crate::backend::{DefaultUccdBackend, UccdBackend};
 use crate::ipc::{
-    fan_profile_requires_manage_hardware, is_valid_hotkey_action, is_valid_hotkey_id,
-    is_valid_mode_button_action, is_valid_pump_voltage_code, validate_and_classify_profile_json,
-    FORBIDDEN_PUMP_VOLTAGE_CODE,
+    fan_points_require_manage_hardware, fan_profile_requires_manage_hardware,
+    is_valid_hotkey_action, is_valid_hotkey_id, is_valid_mode_button_action,
+    is_valid_pump_voltage_code, validate_and_classify_profile_json, FORBIDDEN_PUMP_VOLTAGE_CODE,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -120,7 +120,7 @@ fn payload_within_limit(method: &str, payload: &str) -> bool {
     if payload.len() <= MAX_DBUS_JSON_PAYLOAD_BYTES {
         return true;
     }
-    tracing::warn!(
+    tracing::debug!(
         "Rejecting oversized D-Bus JSON payload on {method}: {} bytes (limit {MAX_DBUS_JSON_PAYLOAD_BYTES})",
         payload.len()
     );
@@ -131,7 +131,7 @@ fn identifier_within_limit(method: &str, param: &str, value: &str) -> bool {
     if value.len() <= MAX_DBUS_IDENTIFIER_BYTES {
         return true;
     }
-    tracing::warn!(
+    tracing::debug!(
         "Rejecting oversized D-Bus identifier '{param}' on {method}: {} bytes (limit {MAX_DBUS_IDENTIFIER_BYTES})",
         value.len()
     );
@@ -1063,7 +1063,7 @@ macro_rules! impl_uccd_methods {
                 brightness: i32,
             ) -> bool {
                 if !(0..=100).contains(&brightness) {
-                    tracing::warn!("Rejecting out-of-range brightness {brightness} on D-Bus");
+                    tracing::debug!("Rejecting out-of-range brightness {brightness} on D-Bus");
                     return false;
                 }
                 let sender = header.sender().map(|s| s.as_str());
@@ -1097,7 +1097,7 @@ macro_rules! impl_uccd_methods {
                 }
                 if display.trim().is_empty() || !(1..=1000).contains(&refresh_rate) {
                     let disp_name = sanitize_log_arg(display);
-                    tracing::warn!(
+                    tracing::debug!(
                         "Rejecting invalid display/refresh_rate ({disp_name:?}, {refresh_rate}) on D-Bus"
                     );
                     return false;
@@ -1768,11 +1768,12 @@ macro_rules! impl_uccd_methods {
                     return false;
                 }
                 let sender = header.sender().map(|s| s.as_str());
-                if !self
-                    .authorizer
-                    .check_auth(conn, sender, AuthAction::Control)
-                    .await
-                {
+                let action = if fan_points_require_manage_hardware(points_json) {
+                    AuthAction::ManageHardware
+                } else {
+                    AuthAction::Control
+                };
+                if !self.authorizer.check_auth(conn, sender, action).await {
                     return false;
                 }
                 let points_json = points_json.to_owned();
@@ -1797,11 +1798,12 @@ macro_rules! impl_uccd_methods {
                     return false;
                 }
                 let sender = header.sender().map(|s| s.as_str());
-                if !self
-                    .authorizer
-                    .check_auth(conn, sender, AuthAction::Control)
-                    .await
-                {
+                let action = if fan_points_require_manage_hardware(points_json) {
+                    AuthAction::ManageHardware
+                } else {
+                    AuthAction::Control
+                };
+                if !self.authorizer.check_auth(conn, sender, action).await {
                     return false;
                 }
                 let points_json = points_json.to_owned();
@@ -1866,6 +1868,26 @@ macro_rules! impl_uccd_methods {
                     || false,
                     |b| b.revert_fan_profiles(),
                 )
+                .await
+            }
+
+            #[zbus(name = "HasTemporaryFanCurves")]
+            pub async fn has_temporary_fan_curves(
+                &self,
+                #[zbus(header)] header: zbus::message::Header<'_>,
+                #[zbus(connection)] conn: &zbus::Connection,
+            ) -> bool {
+                let sender = header.sender().map(|s| s.as_str());
+                if !self
+                    .authorizer
+                    .check_auth(conn, sender, AuthAction::Read)
+                    .await
+                {
+                    return false;
+                }
+                self.offload_or(OffloadLane::Read, || false, |b| {
+                    b.has_temporary_fan_curves()
+                })
                 .await
             }
 
@@ -2722,7 +2744,7 @@ macro_rules! impl_uccd_methods {
                 value: i32,
             ) -> bool {
                 if !(0..=100).contains(&value) {
-                    tracing::warn!("Rejecting out-of-range charge start threshold {value} on D-Bus");
+                    tracing::debug!("Rejecting out-of-range charge start threshold {value} on D-Bus");
                     return false;
                 }
                 let sender = header.sender().map(|s| s.as_str());
@@ -2751,7 +2773,7 @@ macro_rules! impl_uccd_methods {
                 value: i32,
             ) -> bool {
                 if !(0..=100).contains(&value) {
-                    tracing::warn!("Rejecting out-of-range charge end threshold {value} on D-Bus");
+                    tracing::debug!("Rejecting out-of-range charge end threshold {value} on D-Bus");
                     return false;
                 }
                 let sender = header.sender().map(|s| s.as_str());
@@ -3002,7 +3024,7 @@ macro_rules! impl_uccd_methods {
                 offset: i32,
             ) -> bool {
                 if !(-1000..=1000).contains(&offset) {
-                    tracing::warn!("Rejecting out-of-range NVIDIA power offset {offset} on D-Bus");
+                    tracing::debug!("Rejecting out-of-range NVIDIA power offset {offset} on D-Bus");
                     return false;
                 }
                 let sender = header.sender().map(|s| s.as_str());
@@ -3242,14 +3264,14 @@ macro_rules! impl_uccd_methods {
                 voltage: i32,
             ) -> bool {
                 if voltage == FORBIDDEN_PUMP_VOLTAGE_CODE {
-                    tracing::warn!(
+                    tracing::debug!(
                         "Rejecting forbidden water cooler pump voltage code {} (V12) on D-Bus",
                         voltage
                     );
                     return false;
                 }
                 if !is_valid_pump_voltage_code(voltage) {
-                    tracing::warn!(
+                    tracing::debug!(
                         "Rejecting invalid water cooler pump voltage code {} on D-Bus",
                         voltage
                     );
@@ -3288,7 +3310,7 @@ macro_rules! impl_uccd_methods {
                     || !(0..=255).contains(&blue)
                     || !(0..=10).contains(&mode_val)
                 {
-                    tracing::warn!(
+                    tracing::debug!(
                         "Rejecting out-of-range water cooler LED params ({red}, {green}, {blue}, {mode_val}) on D-Bus"
                     );
                     return false;
@@ -3588,7 +3610,7 @@ macro_rules! impl_uccd_methods {
                     return false;
                 }
                 if !is_valid_mode_button_action(action) {
-                    tracing::warn!(
+                    tracing::debug!(
                         "Rejecting invalid mode button action {:?} on D-Bus",
                         sanitize_log_arg(action)
                     );
@@ -3647,7 +3669,7 @@ macro_rules! impl_uccd_methods {
                     return false;
                 }
                 if !is_valid_hotkey_id(key) || !is_valid_hotkey_action(action) {
-                    tracing::warn!(
+                    tracing::debug!(
                         "Rejecting invalid hotkey mapping {:?} -> {:?} on D-Bus",
                         sanitize_log_arg(key),
                         sanitize_log_arg(action)
