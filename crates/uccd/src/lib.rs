@@ -103,39 +103,52 @@ mod pid_lock_unix {
                         format!("Failed to open/create PID file {}: {e}", path.display())
                     }
                 })?;
-                let open_res = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(format!("/proc/self/fd/{raw_fd}"));
-                let _ = close(raw_fd);
-                let file = open_res.map_err(|e| {
-                    format!("Failed to open/create PID file {}: {e}", path.display())
-                })?;
-
-                let mut st = fstat(file.as_raw_fd())
-                    .map_err(|e| format!("Failed to stat PID file {}: {e}", path.display()))?;
+                let mut st = match fstat(raw_fd) {
+                    Ok(st) => st,
+                    Err(e) => {
+                        let _ = close(raw_fd);
+                        return Err(format!("Failed to stat PID file {}: {e}", path.display()));
+                    }
+                };
                 if (st.st_mode & libc::S_IFMT) != libc::S_IFREG || st.st_uid != current_uid {
+                    let _ = close(raw_fd);
                     return Err(format!(
                         "PID file {} is not a regular file owned by current UID",
                         path.display()
                     ));
                 }
                 if (st.st_mode & 0o077) != 0 {
-                    fchmod(file.as_raw_fd(), Mode::from_bits_truncate(0o600)).map_err(|e| {
-                        format!(
+                    if let Err(e) = fchmod(raw_fd, Mode::from_bits_truncate(0o600)) {
+                        let _ = close(raw_fd);
+                        return Err(format!(
                             "Failed to restrict permissions on PID file {}: {e}",
                             path.display()
-                        )
-                    })?;
-                    st = fstat(file.as_raw_fd())
-                        .map_err(|e| format!("Failed to stat PID file {}: {e}", path.display()))?;
+                        ));
+                    }
+                    st = match fstat(raw_fd) {
+                        Ok(st) => st,
+                        Err(e) => {
+                            let _ = close(raw_fd);
+                            return Err(format!("Failed to stat PID file {}: {e}", path.display()));
+                        }
+                    };
                     if (st.st_mode & 0o077) != 0 {
+                        let _ = close(raw_fd);
                         return Err(format!(
                             "PID file {} has unsafe permissions",
                             path.display()
                         ));
                     }
                 }
+                let open_res = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(format!("/proc/self/fd/{raw_fd}"));
+                let _ = close(raw_fd);
+                let file = open_res.map_err(|e| {
+                    format!("Failed to open/create PID file {}: {e}", path.display())
+                })?;
 
                 let mut file_for_lock = file;
                 let locked = loop {

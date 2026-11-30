@@ -1024,7 +1024,16 @@ impl LiveUccdBackend {
                 repair_ok = false;
             }
         } else if undo.wrote_ctgp {
-            if let Some(prev) = latest.hw_ctgp.or(undo.prev_ctgp) {
+            let target_ctgp =
+                if self.ctgp_commit_seq.load(Ordering::SeqCst) != undo.pre_ctgp_commit_seq {
+                    latest
+                        .hw_ctgp
+                        .or_else(|| *self.lock_mutex(&self.last_direct_ctgp_offset))
+                        .or(undo.prev_ctgp)
+                } else {
+                    latest.hw_ctgp.or(undo.prev_ctgp)
+                };
+            if let Some(prev) = target_ctgp {
                 if !self.restore_ctgp_baseline(Some(prev), None) {
                     warn!(prev, "reconcile: restore_ctgp_baseline failed");
                     repair_ok = false;

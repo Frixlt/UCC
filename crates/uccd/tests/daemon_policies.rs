@@ -519,26 +519,39 @@ fn r08_pidlock_and_stop_daemon_fail_closed_on_unreadable_comm() {
     let drop_start = drop_source
         .find("impl Drop for PidLock")
         .expect("impl Drop for PidLock must exist in crates/uccd/src/{main,lib}.rs");
-    let drop_section = &drop_source[drop_start..drop_source.len().min(drop_start + 500)];
-    if let (Some(unlock_pos), Some(remove_pos)) = (
-        drop_section.find("LOCK_UN"),
-        drop_section.find("remove_file"),
-    ) {
-        assert!(
-            remove_pos < unlock_pos,
-            "R08: PidLock::drop must unlink PID file before releasing flock(LOCK_UN)"
-        );
-    }
+    let drop_section = &drop_source[drop_start..drop_source.len().min(drop_start + 1200)];
+    let unlink_pos = drop_section
+        .find("unlinkat")
+        .or_else(|| drop_section.find("remove_file"))
+        .expect("R08: PidLock::drop must unlink the PID file");
+    let unlock_pos = drop_section
+        .find(".unlock()")
+        .or_else(|| drop_section.find("LOCK_UN"))
+        .expect("R08: PidLock::drop must release the advisory lock");
+    assert!(
+        unlink_pos < unlock_pos,
+        "R08: PidLock::drop must unlink PID file before releasing lock"
+    );
 
-    // Check stop_daemon: reading `/proc/{pid}/comm` must fail closed (return non-zero on Err),
-    // never silently fall through via `if let Ok(comm) = fs::read_to_string(...)`.
+    // Check stop_daemon & verify_daemon_process: reading `/proc/{pid}/comm` must fail closed
+    // (return Err on unreadable comm), never silently fall through via `if let Ok(comm)`.
     let stop_start = source
         .find("fn stop_daemon")
         .expect("fn stop_daemon must exist in crates/uccd/src/main.rs");
     let stop_section = &source[stop_start..];
     assert!(
-        !stop_section.contains("if let Ok(comm) = fs::read_to_string(format!(\"/proc/{pid}/comm\"))"),
-        "R08: stop_daemon must fail closed when /proc/{{pid}}/comm is unreadable instead of using `if let Ok(comm)`"
+        stop_section.contains("verify_daemon_process"),
+        "R08: stop_daemon must delegate PID verification to verify_daemon_process"
+    );
+    let verify_start = source
+        .find("fn verify_daemon_process")
+        .expect("fn verify_daemon_process must exist in crates/uccd/src/main.rs");
+    let verify_section = &source[verify_start..stop_start];
+    assert!(
+        verify_section.contains("/proc/{pid}/comm")
+            && !verify_section.contains("if let Ok(comm)")
+            && !stop_section.contains("if let Ok(comm)"),
+        "R08: verify_daemon_process/stop_daemon must fail closed when /proc/{{pid}}/comm is unreadable"
     );
 }
 

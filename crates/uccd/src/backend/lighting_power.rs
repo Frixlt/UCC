@@ -842,6 +842,9 @@ impl LiveUccdBackend {
         }
 
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        if self.write_aborted_by_shutdown() {
+            return false;
+        }
         let passive_mode = self.is_vendor_unsupported();
         let (
             prev_kb,
@@ -1148,6 +1151,9 @@ impl LiveUccdBackend {
         let normalized_json = normalized_cfg.to_json();
         let (cfg_res, actual_json, prev_cfg, my_seq) = {
             let mut lb = self.lock_mutex(&self.lightbar_ctrl);
+            if self.write_aborted_by_shutdown() {
+                return false;
+            }
             let prev_cfg = lb.settings().clone();
             let res = lb.configure(&val);
             if let Err(ref err) = res {
