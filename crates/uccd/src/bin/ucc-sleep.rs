@@ -258,6 +258,8 @@ fn run() -> Result<(), String> {
                 Ok(())
             }
             Err(err) => {
+                eprintln!("ucc-sleep: clearing unreadable/corrupted sleep snapshot: {err}");
+                let _ = store.clear();
                 restore_if_inactive();
                 Err(err)
             }

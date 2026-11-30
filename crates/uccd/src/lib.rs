@@ -41,21 +41,23 @@ pub use windows_service::{
 
 #[cfg(unix)]
 mod pid_lock_unix {
-    use nix::fcntl::{Flock, FlockArg};
+    use nix::fcntl::{AtFlags, Flock, FlockArg};
     use nix::libc;
-    use nix::sys::stat::fstat;
-    use nix::unistd::geteuid;
+    use nix::sys::stat::{fchmod, fstat, fstatat, Mode};
+    use nix::unistd::{geteuid, unlinkat, UnlinkatFlags};
+    use std::ffi::OsString;
     use std::fs::{self, File, OpenOptions};
     use std::io::{Read, Seek, SeekFrom, Write};
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::AsRawFd;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
 
-    /// Exclusive advisory-locked PID file that verifies `(dev, ino)` before unlinking on drop
-    /// so a replaced lockfile belonging to another daemon instance is never removed.
+    /// Exclusive advisory-locked PID file that verifies `(dev, ino)` via directory FD before
+    /// unlinking on drop so a replaced lockfile belonging to another daemon instance is never removed.
     pub struct PidLock {
         lock: Option<Flock<File>>,
-        path: PathBuf,
+        dir_file: File,
+        file_name: OsString,
         dev: u64,
         ino: u64,
     }
@@ -64,9 +66,26 @@ mod pid_lock_unix {
         pub fn acquire(path: &Path) -> Result<Self, String> {
             const MAX_ATTEMPTS: usize = 5;
             let current_uid = geteuid().as_raw();
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let file_name = path
+                .file_name()
+                .ok_or_else(|| format!("Invalid PID file path {}", path.display()))?
+                .to_os_string();
+            let dir_file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(parent)
+                .map_err(|e| {
+                    format!(
+                        "Failed to open PID parent directory {}: {e}",
+                        parent.display()
+                    )
+                })?;
 
             for _ in 0..MAX_ATTEMPTS {
-                // Refuse to follow symlinks to protect external files.
                 if let Ok(meta) = fs::symlink_metadata(path) {
                     if meta.file_type().is_symlink() {
                         return Err(format!("PID file {} is a symlink", path.display()));
@@ -79,19 +98,35 @@ mod pid_lock_unix {
                     .create(true)
                     .truncate(false)
                     .mode(0o600)
-                    .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
 
                 let file = opts.open(path).map_err(|e| {
                     format!("Failed to open/create PID file {}: {e}", path.display())
                 })?;
 
-                let st = fstat(file.as_raw_fd())
+                let mut st = fstat(file.as_raw_fd())
                     .map_err(|e| format!("Failed to stat PID file {}: {e}", path.display()))?;
                 if (st.st_mode & libc::S_IFMT) != libc::S_IFREG || st.st_uid != current_uid {
                     return Err(format!(
                         "PID file {} is not a regular file owned by current UID",
                         path.display()
                     ));
+                }
+                if (st.st_mode & 0o077) != 0 {
+                    fchmod(file.as_raw_fd(), Mode::from_bits_truncate(0o600)).map_err(|e| {
+                        format!(
+                            "Failed to restrict permissions on PID file {}: {e}",
+                            path.display()
+                        )
+                    })?;
+                    st = fstat(file.as_raw_fd())
+                        .map_err(|e| format!("Failed to stat PID file {}: {e}", path.display()))?;
+                    if (st.st_mode & 0o077) != 0 {
+                        return Err(format!(
+                            "PID file {} has unsafe permissions",
+                            path.display()
+                        ));
+                    }
                 }
 
                 let mut file_for_lock = file;
@@ -102,7 +137,7 @@ mod pid_lock_unix {
                             file_for_lock = unlocked_file;
                             continue;
                         }
-                        Err((unlocked_file, _errno)) => {
+                        Err((unlocked_file, nix::errno::Errno::EWOULDBLOCK)) => {
                             let mut existing_pid = String::new();
                             let _ = unlocked_file.take(64).read_to_string(&mut existing_pid);
                             return Err(format!(
@@ -110,26 +145,36 @@ mod pid_lock_unix {
                                 existing_pid.trim()
                             ));
                         }
+                        Err((_, errno)) => {
+                            return Err(format!(
+                                "Failed to lock PID file {}: {errno}",
+                                path.display()
+                            ));
+                        }
                     }
                 };
 
-                // Verify locked inode still matches the directory entry at `path` (`V2-P2-01`).
-                match fs::symlink_metadata(path) {
-                    Ok(meta)
-                        if !meta.file_type().is_symlink()
-                            && meta.dev() == st.st_dev
-                            && meta.ino() == st.st_ino =>
+                match fstatat(
+                    Some(dir_file.as_raw_fd()),
+                    file_name.as_os_str(),
+                    AtFlags::AT_SYMLINK_NOFOLLOW,
+                ) {
+                    Ok(dir_st)
+                        if (dir_st.st_mode & libc::S_IFMT) == libc::S_IFREG
+                            && dir_st.st_dev == st.st_dev
+                            && dir_st.st_ino == st.st_ino =>
                     {
                         let mut pid_lock = Self {
                             lock: Some(locked),
-                            path: path.to_path_buf(),
+                            dir_file,
+                            file_name,
                             dev: st.st_dev,
                             ino: st.st_ino,
                         };
                         pid_lock.write_pid()?;
                         return Ok(pid_lock);
                     }
-                    Ok(meta) if meta.file_type().is_symlink() => {
+                    Ok(dir_st) if (dir_st.st_mode & libc::S_IFMT) == libc::S_IFLNK => {
                         let _ = locked.unlock();
                         return Err(format!("PID file {} is a symlink", path.display()));
                     }
@@ -165,12 +210,21 @@ mod pid_lock_unix {
 
     impl Drop for PidLock {
         fn drop(&mut self) {
-            if let Ok(meta) = fs::symlink_metadata(&self.path) {
-                if !meta.file_type().is_symlink()
-                    && meta.dev() == self.dev
-                    && meta.ino() == self.ino
+            let dir_fd = self.dir_file.as_raw_fd();
+            if let Ok(st) = fstatat(
+                Some(dir_fd),
+                self.file_name.as_os_str(),
+                AtFlags::AT_SYMLINK_NOFOLLOW,
+            ) {
+                if (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+                    && st.st_dev == self.dev
+                    && st.st_ino == self.ino
                 {
-                    let _ = fs::remove_file(&self.path);
+                    let _ = unlinkat(
+                        Some(dir_fd),
+                        self.file_name.as_os_str(),
+                        UnlinkatFlags::NoRemoveDir,
+                    );
                 }
             }
             if let Some(lock) = self.lock.take() {

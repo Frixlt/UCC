@@ -404,12 +404,12 @@ pub fn is_allowed_wakeup_device(device_dir: &Path, devices_root: &Path, sysfs: &
 }
 
 fn reject_if_symlink(path: &Path) -> Result<(), &'static str> {
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return Err("Symlink rejected in wakeup path");
-        }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err("Symlink rejected in wakeup path"),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err("Failed to inspect wakeup path metadata"),
     }
-    Ok(())
 }
 
 /// Applies the wakeup policy across `sys_dir/devices` (`.../power/wakeup`) and `proc_dir/acpi/wakeup`.
