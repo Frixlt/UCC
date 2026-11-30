@@ -160,6 +160,19 @@ fn is_access_denied(err: &RpcError) -> bool {
     }
 }
 
+fn is_unknown_method(err: &RpcError) -> bool {
+    match err {
+        RpcError::Timeout => false,
+        RpcError::Dbus(zbus::Error::MethodError(name, _, _)) => {
+            name.as_str() == "org.freedesktop.DBus.Error.UnknownMethod"
+        }
+        RpcError::Dbus(zbus::Error::FDO(fdo)) => {
+            matches!(**fdo, zbus::fdo::Error::UnknownMethod(_))
+        }
+        RpcError::Dbus(_) => false,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SnapshotError {
     Shutdown,
@@ -281,6 +294,7 @@ struct DaemonSnapshot {
     wc_supported: Option<bool>,
     wc_enabled: Option<bool>,
     wc_connected: Option<bool>,
+    fan_auto: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -418,12 +432,14 @@ async fn connect_uccd() -> Result<(Connection, UccdProxy<'static>), String> {
 struct SnapshotCache {
     default_profiles: Option<Vec<(String, String)>>,
     wc_supported: Option<bool>,
+    has_temp_fan_curves_unsupported: bool,
 }
 
 impl SnapshotCache {
     fn clear(&mut self) {
         self.default_profiles = None;
         self.wc_supported = None;
+        self.has_temp_fan_curves_unsupported = false;
     }
 }
 
@@ -844,6 +860,7 @@ async fn fetch_snapshot(
     let cached_wc_supported = cache.wc_supported;
     let need_wc_supported = cached_wc_supported.is_none();
     let skip_wc_status = cached_wc_supported == Some(false);
+    let skip_temp_fan_curves = cache.has_temp_fan_curves_unsupported;
 
     let (
         default_res,
@@ -854,6 +871,7 @@ async fn fetch_snapshot(
         wc_available_res,
         wc_enabled_res,
         wc_connected_res,
+        temp_fan_curves_res,
     ) = tokio::join!(
         async {
             if need_default_profiles {
@@ -923,6 +941,20 @@ async fn fetch_snapshot(
                         read_sem,
                         shutdown_rx,
                         proxy.get_water_cooler_connected(),
+                    )
+                    .await,
+                )
+            }
+        },
+        async {
+            if skip_temp_fan_curves {
+                CachedRpcResult::Skipped
+            } else {
+                CachedRpcResult::Live(
+                    run_read_rpc_raw_or_shutdown(
+                        read_sem,
+                        shutdown_rx,
+                        proxy.has_temporary_fan_curves(),
                     )
                     .await,
                 )
@@ -1071,6 +1103,23 @@ async fn fetch_snapshot(
         }
     };
 
+    let fan_auto = match temp_fan_curves_res {
+        CachedRpcResult::Skipped => None,
+        CachedRpcResult::Live(None) => return Err(SnapshotError::Shutdown),
+        CachedRpcResult::Live(Some(Ok(has_temp))) => {
+            any_ok = true;
+            Some(!has_temp)
+        }
+        CachedRpcResult::Live(Some(Err(err))) => {
+            if is_unknown_method(&err) {
+                cache.has_temp_fan_curves_unsupported = true;
+            } else {
+                record_err(err);
+            }
+            None
+        }
+    };
+
     if list.is_empty() && any_ok {
         match run_read_rpc_raw_or_shutdown(read_sem, shutdown_rx, proxy.get_profiles_json()).await {
             None => return Err(SnapshotError::Shutdown),
@@ -1119,6 +1168,7 @@ async fn fetch_snapshot(
         wc_supported,
         wc_enabled,
         wc_connected,
+        fan_auto,
     })
 }
 
@@ -1128,6 +1178,22 @@ fn should_reset_fan_auto_on_snapshot(
     active_changed: bool,
 ) -> bool {
     reconnected || profiles_changed || active_changed
+}
+
+fn resolve_fan_auto_on_snapshot(
+    current_fan_auto: bool,
+    snapshot_fan_auto: Option<bool>,
+    reconnected: bool,
+    profiles_changed: bool,
+    active_changed: bool,
+) -> bool {
+    if let Some(live_fan_auto) = snapshot_fan_auto {
+        live_fan_auto
+    } else if should_reset_fan_auto_on_snapshot(reconnected, profiles_changed, active_changed) {
+        true
+    } else {
+        current_fan_auto
+    }
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -1348,7 +1414,18 @@ async fn main() {
     let mut slow_refresh =
         connected && profile_stream.is_some() && wc_stream.is_some() && owner_stream.is_some();
     let mut refresh = make_refresh_interval(slow_refresh);
-    let mut fan_auto = true;
+    let mut fan_auto = state.fan_auto.unwrap_or(true);
+    if connected
+        && !fan_auto
+        && handle
+            .update(|tray| {
+                tray.set_fan_auto(false);
+            })
+            .await
+            .is_none()
+    {
+        warn!("Tray handle closed while applying initial live fan_auto state");
+    }
     let mut write_tasks = WriteTaskTracker::new();
 
     macro_rules! mark_disconnected {
@@ -1398,11 +1475,14 @@ async fn main() {
                         let wc_changed = next.wc_supported != state.wc_supported
                             || next.wc_enabled != state.wc_enabled
                             || next.wc_connected != state.wc_connected;
-                        let reset_fan_auto = should_reset_fan_auto_on_snapshot(
+                        let next_fan_auto = resolve_fan_auto_on_snapshot(
+                            fan_auto,
+                            next.fan_auto,
                             reconnected,
                             profiles_changed,
                             active_changed,
                         );
+                        let fan_auto_changed = next_fan_auto != fan_auto;
 
                         if reconnected {
                             connected = true;
@@ -1415,11 +1495,14 @@ async fn main() {
                             slow_refresh = want_slow;
                             refresh = make_refresh_interval(slow_refresh);
                         }
-                        if reset_fan_auto {
-                            fan_auto = true;
-                        }
+                        fan_auto = next_fan_auto;
 
-                        if reconnected || profiles_changed || active_changed || wc_changed {
+                        if reconnected
+                            || profiles_changed
+                            || active_changed
+                            || wc_changed
+                            || fan_auto_changed
+                        {
                             let next_profiles =
                                 profiles_changed.then(|| next.profile_names.clone());
                             let next_active_idx = next.active_idx.unwrap_or(0);
@@ -1436,8 +1519,8 @@ async fn main() {
                                     } else if active_changed {
                                         tray.set_active_profile(next_active_idx);
                                     }
-                                    if reset_fan_auto {
-                                        tray.set_fan_auto(true);
+                                    if reconnected || fan_auto_changed {
+                                        tray.set_fan_auto(next_fan_auto);
                                     }
                                     if wc_changed {
                                         tray.set_water_cooler_supported(next_wc_supported);
@@ -1994,6 +2077,7 @@ mod tests {
             wc_supported: Some(true),
             wc_enabled: Some(false),
             wc_connected: Some(false),
+            fan_auto: None,
         };
         let partial = DaemonSnapshot {
             profile_ids: vec![],
@@ -2004,6 +2088,7 @@ mod tests {
             wc_supported: None,
             wc_enabled: None,
             wc_connected: None,
+            fan_auto: None,
         };
         let merged = merge_snapshot(&prev, partial);
         assert_eq!(merged.profile_ids, prev.profile_ids);
@@ -2251,5 +2336,285 @@ mod tests {
         let parsed_str: super::ActiveProfileIdWire<'_> =
             serde_json::from_str(r#"{"id": "gaming"}"#).expect("valid parse");
         assert_eq!(parsed_str.id.as_deref(), Some("gaming"));
+    }
+
+    #[test]
+    fn resolve_fan_auto_on_snapshot_prefers_live_value_and_falls_back_for_legacy_daemon() {
+        // Live daemon reporting temporary fan curves active (fan_auto = Some(false))
+        // must override the reconnect reset to true.
+        assert!(!super::resolve_fan_auto_on_snapshot(
+            true,
+            Some(false),
+            true,
+            false,
+            false
+        ));
+        assert!(super::resolve_fan_auto_on_snapshot(
+            false,
+            Some(true),
+            true,
+            false,
+            false
+        ));
+        // Live daemon change while connected propagates immediately.
+        assert!(!super::resolve_fan_auto_on_snapshot(
+            true,
+            Some(false),
+            false,
+            false,
+            false
+        ));
+        // Legacy daemon without HasTemporaryFanCurves (None) falls back to resetting
+        // fan_auto to true on reconnect/profile change and preserves current state otherwise.
+        assert!(super::resolve_fan_auto_on_snapshot(
+            false, None, true, false, false
+        ));
+        assert!(super::resolve_fan_auto_on_snapshot(
+            false, None, false, true, false
+        ));
+        assert!(!super::resolve_fan_auto_on_snapshot(
+            false, None, false, false, false
+        ));
+    }
+
+    #[test]
+    fn unknown_method_classification_detects_dbus_and_fdo_variants() {
+        let method_err = RpcError::Dbus(zbus::Error::MethodError(
+            zbus::names::OwnedErrorName::try_from("org.freedesktop.DBus.Error.UnknownMethod")
+                .expect("valid error name"),
+            Some("No such method".to_string()),
+            zbus::message::Message::method_call("/", "Test")
+                .unwrap()
+                .build(&())
+                .unwrap(),
+        ));
+        assert!(super::is_unknown_method(&method_err));
+        assert!(super::is_unknown_method(&RpcError::Dbus(zbus::Error::FDO(
+            Box::new(zbus::fdo::Error::UnknownMethod("missing".to_string()))
+        ))));
+        assert!(!super::is_unknown_method(&RpcError::Timeout));
+        assert!(!super::is_unknown_method(&RpcError::Dbus(
+            zbus::Error::FDO(Box::new(zbus::fdo::Error::AccessDenied(
+                "denied".to_string()
+            )))
+        )));
+    }
+
+    #[tokio::test]
+    async fn fetch_snapshot_reads_live_has_temporary_fan_curves_and_handles_legacy_fallback() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Child, Command, Stdio};
+        use std::sync::atomic::AtomicBool;
+
+        struct PrivateBus {
+            child: Child,
+            address: String,
+        }
+        impl Drop for PrivateBus {
+            fn drop(&mut self) {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+        }
+
+        let mut child = Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("dbus-daemon must be installed");
+        let stdout = child.stdout.take().expect("stdout");
+        let mut line = String::new();
+        BufReader::new(stdout)
+            .read_line(&mut line)
+            .expect("read dbus address");
+        let bus = PrivateBus {
+            child,
+            address: line.trim().to_string(),
+        };
+
+        struct MockModernUccd {
+            temp_curves: Arc<AtomicBool>,
+        }
+
+        #[zbus::interface(name = "com.uniwill.uccd")]
+        impl MockModernUccd {
+            #[zbus(name = "GetDefaultProfilesJSON")]
+            fn get_default_profiles_json(&self) -> String {
+                r#"[{"id":"balanced","name":"Balanced"}]"#.to_string()
+            }
+            #[zbus(name = "GetCustomProfilesJSON")]
+            fn get_custom_profiles_json(&self) -> String {
+                "[]".to_string()
+            }
+            #[zbus(name = "GetSettingsJSON")]
+            fn get_settings_json(&self) -> String {
+                r#"{"stateMap":{"power_ac":"balanced"}}"#.to_string()
+            }
+            #[zbus(name = "GetActiveProfileJSON")]
+            fn get_active_profile_json(&self) -> String {
+                r#"{"id":"balanced","name":"Balanced"}"#.to_string()
+            }
+            #[zbus(name = "GetWaterCoolerSupported")]
+            fn get_water_cooler_supported(&self) -> bool {
+                false
+            }
+            #[zbus(name = "GetWaterCoolerAvailable")]
+            fn get_water_cooler_available(&self) -> bool {
+                false
+            }
+            #[zbus(name = "IsWaterCoolerEnabled")]
+            fn is_water_cooler_enabled(&self) -> bool {
+                false
+            }
+            #[zbus(name = "GetWaterCoolerConnected")]
+            fn get_water_cooler_connected(&self) -> bool {
+                false
+            }
+            #[zbus(name = "HasTemporaryFanCurves")]
+            fn has_temporary_fan_curves(&self) -> bool {
+                self.temp_curves.load(Ordering::SeqCst)
+            }
+        }
+
+        struct MockLegacyUccd;
+
+        #[zbus::interface(name = "com.uniwill.uccd")]
+        impl MockLegacyUccd {
+            #[zbus(name = "GetDefaultProfilesJSON")]
+            fn get_default_profiles_json(&self) -> String {
+                r#"[{"id":"balanced","name":"Balanced"}]"#.to_string()
+            }
+            #[zbus(name = "GetCustomProfilesJSON")]
+            fn get_custom_profiles_json(&self) -> String {
+                "[]".to_string()
+            }
+            #[zbus(name = "GetSettingsJSON")]
+            fn get_settings_json(&self) -> String {
+                r#"{"stateMap":{"power_ac":"balanced"}}"#.to_string()
+            }
+            #[zbus(name = "GetActiveProfileJSON")]
+            fn get_active_profile_json(&self) -> String {
+                r#"{"id":"balanced","name":"Balanced"}"#.to_string()
+            }
+            #[zbus(name = "GetWaterCoolerSupported")]
+            fn get_water_cooler_supported(&self) -> bool {
+                false
+            }
+            #[zbus(name = "GetWaterCoolerAvailable")]
+            fn get_water_cooler_available(&self) -> bool {
+                false
+            }
+            #[zbus(name = "IsWaterCoolerEnabled")]
+            fn is_water_cooler_enabled(&self) -> bool {
+                false
+            }
+            #[zbus(name = "GetWaterCoolerConnected")]
+            fn get_water_cooler_connected(&self) -> bool {
+                false
+            }
+        }
+
+        let temp_curves = Arc::new(AtomicBool::new(true));
+        let _modern_srv = zbus::connection::Builder::address(bus.address.as_str())
+            .unwrap()
+            .name("com.uniwill.uccd.TestModern")
+            .unwrap()
+            .serve_at(
+                super::DBUS_PATH,
+                MockModernUccd {
+                    temp_curves: Arc::clone(&temp_curves),
+                },
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+
+        let _legacy_srv = zbus::connection::Builder::address(bus.address.as_str())
+            .unwrap()
+            .name("com.uniwill.uccd.TestLegacy")
+            .unwrap()
+            .serve_at(super::DBUS_PATH, MockLegacyUccd)
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+
+        let client_conn = zbus::connection::Builder::address(bus.address.as_str())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+
+        let modern_proxy = super::UccdProxy::builder(&client_conn)
+            .destination("com.uniwill.uccd.TestModern")
+            .unwrap()
+            .path(super::DBUS_PATH)
+            .unwrap()
+            .interface(super::DBUS_INTERFACE)
+            .unwrap()
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build()
+            .await
+            .unwrap();
+
+        let sem = Semaphore::new(MAX_CONCURRENT_READ_RPCS);
+        let (_tx, shutdown_rx) = watch::channel(false);
+        let mut cache = super::SnapshotCache::default();
+
+        // 1. Reconnect while temporary curves are active -> live fan_auto == Some(false)
+        let snap1 = super::fetch_snapshot(&modern_proxy, &sem, &shutdown_rx, &mut cache)
+            .await
+            .expect("modern snapshot with temporary curves");
+        assert_eq!(snap1.fan_auto, Some(false));
+        assert!(!cache.has_temp_fan_curves_unsupported);
+        assert!(!super::resolve_fan_auto_on_snapshot(
+            true,
+            snap1.fan_auto,
+            true,
+            false,
+            false
+        ));
+
+        // 2. Revert temporary curves -> live fan_auto == Some(true)
+        temp_curves.store(false, Ordering::SeqCst);
+        let snap2 = super::fetch_snapshot(&modern_proxy, &sem, &shutdown_rx, &mut cache)
+            .await
+            .expect("modern snapshot after revert");
+        assert_eq!(snap2.fan_auto, Some(true));
+        assert!(super::resolve_fan_auto_on_snapshot(
+            false,
+            snap2.fan_auto,
+            true,
+            false,
+            false
+        ));
+
+        // 3. Legacy daemon without HasTemporaryFanCurves -> graceful UnknownMethod fallback
+        let legacy_proxy = super::UccdProxy::builder(&client_conn)
+            .destination("com.uniwill.uccd.TestLegacy")
+            .unwrap()
+            .path(super::DBUS_PATH)
+            .unwrap()
+            .interface(super::DBUS_INTERFACE)
+            .unwrap()
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build()
+            .await
+            .unwrap();
+        cache.clear();
+        let legacy_snap = super::fetch_snapshot(&legacy_proxy, &sem, &shutdown_rx, &mut cache)
+            .await
+            .expect("legacy snapshot without HasTemporaryFanCurves");
+        assert_eq!(legacy_snap.fan_auto, None);
+        assert!(cache.has_temp_fan_curves_unsupported);
+        assert!(super::resolve_fan_auto_on_snapshot(
+            false,
+            legacy_snap.fan_auto,
+            true,
+            false,
+            false
+        ));
     }
 }
