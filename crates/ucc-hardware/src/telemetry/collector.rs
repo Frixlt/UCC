@@ -218,8 +218,8 @@ pub struct TelemetryCollector {
     dgpu_discovery_cache: Option<CachedDgpuDiscovery>,
     history: Arc<MetricsHistoryStore>,
     cycle_counter: u32,
-    nvidia_cache: HashMap<String, DGpuSnapshot>,
-    amd_cache: Option<DGpuSnapshot>,
+    nvidia_cache: HashMap<String, (DGpuSnapshot, Option<Duration>)>,
+    amd_cache: Option<(DGpuSnapshot, Option<Duration>)>,
     dgpu_d0_metrics: bool,
 }
 
@@ -263,14 +263,38 @@ impl TelemetryCollector {
         self.dgpu_d0_metrics
     }
 
-    /// Resets CPU RAPL, Intel iGPU RAPL, and Intel iGPU hwmon energy baselines
-    /// so the next telemetry poll re-establishes them cleanly (e.g. after suspend/resume).
+    /// Resets CPU RAPL, Intel iGPU RAPL, Intel iGPU hwmon energy baselines, and cached dGPU
+    /// telemetry so the next poll re-establishes them cleanly (e.g. after suspend/resume).
     pub fn reset_energy_baselines(&mut self) {
         self.cpu_reader.reset_rapl_baseline();
         if let Some(ref mut rapl) = self.intel_igpu_rapl {
             rapl.reset();
         }
         self.intel_prev_hwmon_energy = None;
+        self.nvidia_cache.clear();
+        self.amd_cache = None;
+    }
+
+    fn dgpu_cache_is_fresh(
+        &self,
+        cached_at: Instant,
+        cached_boottime: Option<Duration>,
+        now: Instant,
+        curr_boottime: Option<Duration>,
+    ) -> bool {
+        let monotonic_age = now.saturating_duration_since(cached_at);
+        if monotonic_age > self.config.dgpu_cache_max_age {
+            return false;
+        }
+        if suspend_gap_detected(cached_boottime, curr_boottime, monotonic_age) {
+            return false;
+        }
+        if let (Some(prev_bt), Some(curr_bt)) = (cached_boottime, curr_boottime) {
+            if curr_bt.saturating_sub(prev_bt) > self.config.dgpu_cache_max_age {
+                return false;
+            }
+        }
+        true
     }
 
     /// Intel iGPU PCI device IDs ported verbatim from `uccd/inc/workers/HardwareMonitorWorker.hpp`.
@@ -865,10 +889,9 @@ impl TelemetryCollector {
             &active_dev.power_control_path,
             &rt_status,
         ) {
-            if let Some(cached) = self.nvidia_cache.get(&active_dev.bdf) {
-                if now.saturating_duration_since(cached.collected_at)
-                    <= self.config.dgpu_cache_max_age
-                {
+            let curr_boottime = read_boottime();
+            if let Some((cached, cached_bt)) = self.nvidia_cache.get(&active_dev.bdf) {
+                if self.dgpu_cache_is_fresh(cached.collected_at, *cached_bt, now, curr_boottime) {
                     let mut out = cached.clone();
                     out.from_cache = true;
                     return (true, Some(out), false);
@@ -925,7 +948,7 @@ impl TelemetryCollector {
             collected_at: now,
         };
         self.nvidia_cache
-            .insert(active_dev.bdf.clone(), sample.clone());
+            .insert(active_dev.bdf.clone(), (sample.clone(), read_boottime()));
         (true, Some(sample), true)
     }
 
@@ -934,6 +957,7 @@ impl TelemetryCollector {
 
         let (nv_present, nv, is_new) = self.poll_nvidia_dgpu(now);
         if nv_present {
+            self.amd_cache = None;
             return (nv, is_new);
         }
 
@@ -973,6 +997,7 @@ impl TelemetryCollector {
                 .as_ref()
                 .and_then(|c| c.amd_dgpu.as_ref())
             else {
+                self.amd_cache = None;
                 return (None, false);
             };
             amd
@@ -1011,9 +1036,10 @@ impl TelemetryCollector {
                 .read(&amd.power_control_path)
                 .is_ok_and(|c| c.trim() == "on");
         if !amd_due {
-            if let Some(ref cached) = self.amd_cache {
-                if now.saturating_duration_since(cached.collected_at)
-                    <= self.config.dgpu_cache_max_age
+            let curr_boottime = read_boottime();
+            if let Some((ref cached, cached_bt)) = self.amd_cache {
+                if cached.bdf == bdf
+                    && self.dgpu_cache_is_fresh(cached.collected_at, cached_bt, now, curr_boottime)
                 {
                     let mut out = cached.clone();
                     out.from_cache = true;
@@ -1033,7 +1059,7 @@ impl TelemetryCollector {
         sample.temp_c = temp_c;
         sample.power_w = power_w;
         sample.core_freq_mhz = core_freq_mhz;
-        self.amd_cache = Some(sample.clone());
+        self.amd_cache = Some((sample.clone(), read_boottime()));
         (Some(sample), true)
     }
 
@@ -1344,5 +1370,124 @@ mod tests {
         let d_on = s_on.dgpu.expect("live amd snapshot with control=on");
         assert!(!d_on.from_cache);
         assert_eq!(d_on.temp_c, Some(77.0));
+    }
+
+    #[test]
+    fn amd_dgpu_cache_cleared_on_unplug_and_rejects_mismatched_bdf() {
+        let sysfs = Arc::new(MockSysfs::default());
+        let pci_dir = PathBuf::from("/sys/bus/pci/devices/0000:03:00.0");
+        let hwmon_dir = pci_dir.join("hwmon/hwmon3");
+        sysfs.set_file(pci_dir.join("vendor"), "0x1002\n");
+        sysfs.set_file(pci_dir.join("device"), "0x7480\n");
+        sysfs.set_file(pci_dir.join("class"), "0x030000\n");
+        sysfs.set_file(pci_dir.join("power/runtime_status"), "active\n");
+        sysfs.set_file(pci_dir.join("power/control"), "auto\n");
+        sysfs.set_file(hwmon_dir.join("name"), "amdgpu\n");
+        sysfs.set_file(hwmon_dir.join("temp1_input"), "61000\n");
+
+        let history = Arc::new(MetricsHistoryStore::new());
+        let mut collector = TelemetryCollector::new(
+            sysfs.clone(),
+            TelemetryConfig {
+                sys_root: PathBuf::from("/"),
+                ..TelemetryConfig::default()
+            },
+            history,
+        );
+
+        let t0 = Instant::now();
+        let live = collector.poll(t0, 1000).dgpu.expect("initial amd sample");
+        assert!(!live.from_cache);
+        assert_eq!(live.bdf.as_deref(), Some("0000:03:00.0"));
+        assert_eq!(live.temp_c, Some(61.0));
+        assert!(collector.amd_cache.is_some());
+
+        // Simulate hot-unplug of AMD dGPU: cache must be cleared on discovery miss.
+        sysfs.remove_file(pci_dir.join("vendor"));
+        sysfs.remove_file(pci_dir.join("device"));
+        sysfs.remove_file(pci_dir.join("class"));
+        sysfs.remove_file(pci_dir.join("power/runtime_status"));
+        sysfs.remove_file(pci_dir.join("power/control"));
+        sysfs.remove_file(hwmon_dir.join("name"));
+        sysfs.remove_file(hwmon_dir.join("temp1_input"));
+        let unplugged = collector.poll(t0 + Duration::from_secs(1), 2000);
+        assert!(unplugged.dgpu.is_none());
+        assert!(
+            collector.amd_cache.is_none(),
+            "amd_cache must be cleared when AMD dGPU disappears"
+        );
+
+        // Even if amd_cache holds a stale entry from a different BDF, cache hit must reject it.
+        let pci_dir2 = PathBuf::from("/sys/bus/pci/devices/0000:04:00.0");
+        let hwmon_dir2 = pci_dir2.join("hwmon/hwmon4");
+        sysfs.set_file(pci_dir2.join("vendor"), "0x1002\n");
+        sysfs.set_file(pci_dir2.join("device"), "0x7480\n");
+        sysfs.set_file(pci_dir2.join("class"), "0x030000\n");
+        sysfs.set_file(pci_dir2.join("power/runtime_status"), "active\n");
+        sysfs.set_file(pci_dir2.join("power/control"), "auto\n");
+        sysfs.set_file(hwmon_dir2.join("name"), "amdgpu\n");
+        sysfs.set_file(hwmon_dir2.join("temp1_input"), "48000\n");
+        collector.dgpu_discovery_cache = None;
+        collector.amd_cache = Some((live, read_boottime()));
+        collector.cycle_counter = 1; // non-due cycle
+        let mismatched = collector.poll(t0 + Duration::from_secs(2), 3000);
+        assert!(
+            mismatched.dgpu.is_none(),
+            "cached AMD sample with old BDF must not be served for new BDF"
+        );
+        assert!(collector.amd_cache.is_none());
+    }
+
+    #[test]
+    fn dgpu_cache_invalidates_across_boottime_suspend_gap_and_reset_baselines() {
+        let sysfs = Arc::new(MockSysfs::default());
+        let pci_dir = PathBuf::from("/sys/bus/pci/devices/0000:03:00.0");
+        let hwmon_dir = pci_dir.join("hwmon/hwmon3");
+        sysfs.set_file(pci_dir.join("vendor"), "0x1002\n");
+        sysfs.set_file(pci_dir.join("device"), "0x7480\n");
+        sysfs.set_file(pci_dir.join("class"), "0x030000\n");
+        sysfs.set_file(pci_dir.join("power/runtime_status"), "active\n");
+        sysfs.set_file(pci_dir.join("power/control"), "auto\n");
+        sysfs.set_file(hwmon_dir.join("name"), "amdgpu\n");
+        sysfs.set_file(hwmon_dir.join("temp1_input"), "55000\n");
+
+        let history = Arc::new(MetricsHistoryStore::new());
+        let mut collector = TelemetryCollector::new(
+            sysfs,
+            TelemetryConfig {
+                sys_root: PathBuf::from("/"),
+                ..TelemetryConfig::default()
+            },
+            history,
+        );
+
+        let t0 = Instant::now();
+        let live = collector.poll(t0, 1000).dgpu.expect("initial amd sample");
+        assert!(!live.from_cache);
+
+        // Simulate a 10-minute suspend gap via CLOCK_BOOTTIME divergence while monotonic delta is 1s.
+        if let Some(curr_bt) = read_boottime() {
+            let pre_suspend_bt = curr_bt.saturating_sub(Duration::from_secs(600));
+            if let Some((_, ref mut bt)) = collector.amd_cache {
+                *bt = Some(pre_suspend_bt);
+            }
+            let post_resume = collector.poll(t0 + Duration::from_secs(1), 2000);
+            assert!(
+                post_resume.dgpu.is_none(),
+                "pre-suspend cached dGPU snapshot must be invalidated on boottime suspend gap"
+            );
+            assert!(collector.amd_cache.is_none());
+        }
+
+        // Direct resume hook (reset_energy_baselines) must also drop cached dGPU snapshots.
+        collector.cycle_counter = 0;
+        assert!(collector
+            .poll(t0 + Duration::from_secs(2), 3000)
+            .dgpu
+            .is_some());
+        assert!(collector.amd_cache.is_some());
+        collector.reset_energy_baselines();
+        assert!(collector.amd_cache.is_none());
+        assert!(collector.nvidia_cache.is_empty());
     }
 }
