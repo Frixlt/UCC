@@ -594,6 +594,16 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
                     };
                     let wire = encode_frame(&resp)
                         .map_err(|e| NamedPipeError::InvalidFrame(e.to_string()))?;
+                    let write_remaining =
+                        self.connection_timeout.saturating_sub(started_at.elapsed());
+                    if write_remaining.is_zero() {
+                        tracing::warn!(
+                            "Closing Named Pipe connection after reaching timeout {:?} before writing response",
+                            self.connection_timeout
+                        );
+                        break;
+                    }
+                    conn.set_io_timeout(write_remaining);
                     match conn.write_frame(&wire) {
                         Ok(()) => {}
                         Err(NamedPipeError::Disconnected) => break,
@@ -610,7 +620,12 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
                     );
                     let wire = encode_frame(&resp)
                         .map_err(|e| NamedPipeError::InvalidFrame(e.to_string()))?;
-                    let _ = conn.write_frame(&wire);
+                    let write_remaining =
+                        self.connection_timeout.saturating_sub(started_at.elapsed());
+                    if !write_remaining.is_zero() {
+                        conn.set_io_timeout(write_remaining);
+                        let _ = conn.write_frame(&wire);
+                    }
                     break;
                 }
                 Err(NamedPipeError::Disconnected) => break,
