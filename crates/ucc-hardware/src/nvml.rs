@@ -1869,10 +1869,12 @@ impl NvmlWrapper {
                 && current_pstate.is_none()
                 && core_voltage_mv.is_none()
             {
-                self.static_metadata
+                let mut cache = self
+                    .static_metadata
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(target_bdf);
+                    .unwrap_or_else(|e| e.into_inner());
+                self.static_metadata_epoch.fetch_add(1, Ordering::AcqRel);
+                cache.remove(target_bdf);
                 return Err(NvmlError::NvmlCall(
                     last_err.unwrap_or(NVML_ERROR_NOT_SUPPORTED),
                 ));
@@ -1909,12 +1911,15 @@ impl NvmlWrapper {
         target_bdf: &str,
     ) -> Result<NvmlTelemetry, NvmlError> {
         unsafe {
-            let cached_name = {
+            let (cached_name, epoch) = {
                 let cache = self
                     .static_metadata
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                cache.get(target_bdf).and_then(|meta| meta.name.clone())
+                (
+                    cache.get(target_bdf).and_then(|meta| meta.name.clone()),
+                    self.static_metadata_epoch.load(Ordering::Acquire),
+                )
             };
             let name = if let Some(opt_name) = cached_name {
                 opt_name.unwrap_or_else(|| "NVIDIA GPU".to_string())
@@ -1933,8 +1938,10 @@ impl NvmlWrapper {
                             .static_metadata
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
-                        cache.entry(target_bdf.to_string()).or_default().name =
-                            Some(parsed.clone());
+                        if self.static_metadata_epoch.load(Ordering::Acquire) == epoch {
+                            cache.entry(target_bdf.to_string()).or_default().name =
+                                Some(parsed.clone());
+                        }
                     }
                     parsed.unwrap_or_else(|| "NVIDIA GPU".to_string())
                 } else {
@@ -1946,7 +1953,9 @@ impl NvmlWrapper {
                             .static_metadata
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
-                        cache.entry(target_bdf.to_string()).or_default().name = Some(None);
+                        if self.static_metadata_epoch.load(Ordering::Acquire) == epoch {
+                            cache.entry(target_bdf.to_string()).or_default().name = Some(None);
+                        }
                     }
                     "NVIDIA GPU".to_string()
                 }

@@ -165,7 +165,7 @@ fn encode_active_duty(percent: u8) -> u8 {
 /// - `up[0..active]` populated (`up[15]` always `0xFF`), unused `up` padded with `0xFF`;
 /// - deterministic 4 °C hysteresis in `down[1..=active]` (`down[0]` is never written to EC),
 ///   unused `down` padded with `0xFF`;
-/// - active `duty[1..active]` rounded even (`>= 2`), unused `duty[active..16]` padded with
+/// - active `duty[1..active]` `0x00` or rounded even (`>= 2`), unused `duty[active..16]` padded with
 ///   the last active duty.
 pub fn encode_fan_table(points: &[RamFanPoint; RAMFAN_POINTS]) -> EncodedRamFanTable {
     let mut active = RAMFAN_POINTS;
@@ -231,6 +231,11 @@ fn validate_curve_points(points: &[RamFanPoint; RAMFAN_POINTS]) -> Result<(), Pl
                 ));
             }
         }
+    }
+    if points.iter().all(|p| p.duty_percent == 0) {
+        return Err(PlatformError::InvalidArgument(
+            "RamFan 1.5 curve must include at least one non-zero duty point",
+        ));
     }
     Ok(())
 }

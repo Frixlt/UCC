@@ -970,7 +970,7 @@ impl WindowsWmiEcBackend {
         self.transport.read_ec_byte(ec_reg::CTGP_OFFSET_WATTS)
     }
 
-    /// Writes the dGPU cTGP offset in watts (`0x0744`) and latches `0x0743` (`BIT(0) | BIT(2)`),
+    /// Writes the dGPU cTGP offset in watts (`0x0744`) and latches `0x0743` (`BIT(2)` only),
     /// rolling back `0x0744` on failure.
     pub fn set_ctgp_offset_watts(&self, watts: u8) -> Result<(), PlatformError> {
         let guard = self.lock_ec();
@@ -1114,7 +1114,7 @@ impl PlatformBackend for WindowsWmiEcBackend {
             _ => return Err(PlatformError::InvalidArgument("Invalid fan index")),
         };
         let c = i32::from(self.transport.read_ec_byte(reg)?);
-        if c == 0 {
+        if c == 0 || c > 150 {
             return Err(PlatformError::SensorUnavailable(fan_idx));
         }
         Ok(c)
