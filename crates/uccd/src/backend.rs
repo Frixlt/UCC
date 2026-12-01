@@ -327,6 +327,16 @@ pub(super) struct CommittedProfileRecord {
     pub(super) hw_brightness: Option<i32>,
     pub(super) hw_webcam: Option<bool>,
     pub(super) hw_dynamic_boost: Option<u8>,
+    pub(super) charging_op_seqs: CommittedChargingOpSeqs,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct CommittedChargingOpSeqs {
+    pub(super) start: u64,
+    pub(super) end: u64,
+    pub(super) charge_type: u64,
+    pub(super) profile: u64,
+    pub(super) priority: u64,
 }
 
 pub(super) struct InFlightTxGuard<'a> {
@@ -383,6 +393,33 @@ impl Drop for InFlightTxGuard<'_> {
             .lock_mutex(&self.backend.in_flight_dynamic_boost_baselines);
         dbs.retain(|(id, _)| *id != self.tx_id);
         drop(dbs);
+        let charging_key = self.tx_id | (1u64 << 63);
+        let removed_charging = {
+            let mut ch = self
+                .backend
+                .lock_mutex(&self.backend.in_flight_charging_baselines);
+            let before = ch.start_threshold.len()
+                + ch.end_threshold.len()
+                + ch.charge_type.len()
+                + ch.charging_profile.len()
+                + ch.charging_priority.len();
+            ch.start_threshold.retain(|(k, _)| *k != charging_key);
+            ch.end_threshold.retain(|(k, _)| *k != charging_key);
+            ch.charge_type.retain(|(k, _)| *k != charging_key);
+            ch.charging_profile.retain(|(k, _)| *k != charging_key);
+            ch.charging_priority.retain(|(k, _)| *k != charging_key);
+            let after = ch.start_threshold.len()
+                + ch.end_threshold.len()
+                + ch.charge_type.len()
+                + ch.charging_profile.len()
+                + ch.charging_priority.len();
+            after < before
+        };
+        if removed_charging {
+            self.backend
+                .charging_write_seq
+                .fetch_add(1, Ordering::SeqCst);
+        }
         self.backend.tdp_write_seq.fetch_add(1, Ordering::SeqCst);
         self.backend.odm_write_seq.fetch_add(1, Ordering::SeqCst);
         self.backend.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
@@ -507,6 +544,7 @@ pub struct LiveUccdBackend {
     pub(super) mode_button_custom_max_prev: Mutex<Option<String>>,
     pub(super) primed_read_only: AtomicBool,
     pub(super) nvidia_default_power_limit_w: Mutex<Option<(String, f64)>>,
+    pub(super) nvml_power_cache_epoch: AtomicU64,
     pub(super) nvidia_power_offset: Mutex<Option<i32>>,
     pub(super) mode_reapply_pending: AtomicBool,
     pub(super) initial_cpu_defaults: Mutex<Option<CpuDefaultsSnapshot>>,
@@ -784,6 +822,7 @@ impl LiveUccdBackend {
             mode_button_custom_max_prev: Mutex::new(None),
             primed_read_only: AtomicBool::new(false),
             nvidia_default_power_limit_w: Mutex::new(None),
+            nvml_power_cache_epoch: AtomicU64::new(0),
             nvidia_power_offset: Mutex::new(None),
             mode_reapply_pending: AtomicBool::new(false),
             initial_cpu_defaults: Mutex::new(None),
@@ -1228,10 +1267,12 @@ impl LiveUccdBackend {
     /// Clears cached NVML power baseline metadata so subsequent telemetry reads re-query live
     /// GPU power limits after profile switches, `PWUP` transitions, or system resume.
     pub(super) fn invalidate_nvml_power_caches(&self) {
-        *self.lock_mutex(&self.nvidia_default_power_limit_w) = None;
         if let Some(Some(nvml)) = self.nvml.get() {
             nvml.invalidate_static_metadata_cache();
         }
+        let mut baseline = self.lock_mutex(&self.nvidia_default_power_limit_w);
+        self.nvml_power_cache_epoch.fetch_add(1, Ordering::AcqRel);
+        *baseline = None;
     }
 
     /// Restores persisted `usbSleepCharging` (`0x0767 BIT(4)`) via `PlatformBackend::set_usb_sleep_charging`.
@@ -2037,15 +2078,26 @@ impl LiveUccdBackend {
 
         let now = Instant::now();
         let ts = unix_ms();
+        let cache_epoch = self.nvml_power_cache_epoch.load(Ordering::Acquire);
         let mut collector = self.lock_mutex(&self.telemetry);
-        let snap = collector.poll(now, ts);
+        let mut snap = collector.poll(now, ts);
         drop(collector);
         if self.shutting_down.load(Ordering::SeqCst) {
             return snap;
         }
-        self.record_nvidia_baseline_if_needed(&snap);
+        self.record_nvidia_baseline_if_needed(&snap, cache_epoch);
+        let cache_valid = self.nvml_power_cache_epoch.load(Ordering::Acquire) == cache_epoch;
+        if !cache_valid {
+            if let Some(dgpu) = snap.dgpu.as_mut() {
+                dgpu.default_power_limit_w = None;
+                dgpu.max_power_limit_w = None;
+                dgpu.enforced_power_limit_w = None;
+            }
+        }
         *self.write_rw(&self.latest_telemetry) = Some(snap.clone());
-        self.reapply_nvml_ctgp_if_pending(Some(&snap));
+        if cache_valid {
+            self.reapply_nvml_ctgp_if_pending(Some(&snap));
+        }
         snap
     }
 
@@ -2168,7 +2220,11 @@ impl LiveUccdBackend {
         }
     }
 
-    pub(super) fn record_nvidia_baseline_if_needed(&self, snap: &TelemetrySnapshot) {
+    pub(super) fn record_nvidia_baseline_if_needed(
+        &self,
+        snap: &TelemetrySnapshot,
+        cache_epoch: u64,
+    ) {
         if let Some(ref dgpu) = snap.dgpu {
             let immutable_base = dgpu
                 .default_power_limit_w
@@ -2176,6 +2232,9 @@ impl LiveUccdBackend {
                 .or(dgpu.enforced_power_limit_w);
             if let (Some(ref bdf), Some(base_w)) = (&dgpu.bdf, immutable_base) {
                 let mut baseline = self.lock_mutex(&self.nvidia_default_power_limit_w);
+                if self.nvml_power_cache_epoch.load(Ordering::Acquire) != cache_epoch {
+                    return;
+                }
                 if baseline
                     .as_ref()
                     .is_none_or(|(stored_bdf, _)| stored_bdf != bdf)

@@ -1298,7 +1298,8 @@ impl UccdBackend for LiveUccdBackend {
             if !avail.iter().any(|p| p == desc) {
                 return false;
             }
-            let Ok(prev_hw) = self.platform.read_charging_profile() else {
+            let (inflight_prof, live_prof) = self.snapshot_platform_charging_profile_baseline(None);
+            let Some(prev_hw) = inflight_prof.or(live_prof) else {
                 return false;
             };
             return self.commit_platform_charging_profile(desc, &prev_hw);
@@ -1307,7 +1308,12 @@ impl UccdBackend for LiveUccdBackend {
         if !avail.iter().any(|p| p == desc) {
             return false;
         }
-        let Some(prev_hw) = self.active_bracket_token(&current_path) else {
+        let (inflight_prof, live_prof) = self.snapshot_charging_token_baseline(
+            &current_path,
+            super::display_gpu::ChargingTokenKind::ChargingProfile,
+            None,
+        );
+        let Some(prev_hw) = inflight_prof.or(live_prof) else {
             return false;
         };
         self.commit_direct_charging_token(
@@ -1351,7 +1357,12 @@ impl UccdBackend for LiveUccdBackend {
         if !avail.iter().any(|p| p == desc) {
             return false;
         }
-        let Some(prev_hw) = self.active_bracket_token(&current_path) else {
+        let (inflight_prio, live_prio) = self.snapshot_charging_token_baseline(
+            &current_path,
+            super::display_gpu::ChargingTokenKind::ChargingPriority,
+            None,
+        );
+        let Some(prev_hw) = inflight_prio.or(live_prio) else {
             return false;
         };
         self.commit_direct_charging_token(
@@ -1415,10 +1426,9 @@ impl UccdBackend for LiveUccdBackend {
         if end >= 0 && value >= end {
             return false;
         }
-        let Some(prev_hw) = self
-            .sysfs
-            .read(&path)
-            .ok()
+        let (inflight_start, live_start) = self.snapshot_charging_u8_baseline(&path, true, None);
+        let Some(prev_hw) = inflight_start
+            .or(live_start)
             .and_then(|s| s.trim().parse::<u8>().ok())
         else {
             return false;
@@ -1449,10 +1459,9 @@ impl UccdBackend for LiveUccdBackend {
         if start >= 0 && value <= start {
             return false;
         }
-        let Some(prev_hw) = self
-            .sysfs
-            .read(&path)
-            .ok()
+        let (inflight_end, live_end) = self.snapshot_charging_u8_baseline(&path, false, None);
+        let Some(prev_hw) = inflight_end
+            .or(live_end)
             .and_then(|s| s.trim().parse::<u8>().ok())
         else {
             return false;
@@ -1485,7 +1494,12 @@ impl UccdBackend for LiveUccdBackend {
         if !self.sysfs.exists(&path) {
             return false;
         }
-        let Some(prev_hw) = self.active_bracket_token(&path) else {
+        let (inflight_ct, live_ct) = self.snapshot_charging_token_baseline(
+            &path,
+            super::display_gpu::ChargingTokenKind::ChargeType,
+            None,
+        );
+        let Some(prev_hw) = inflight_ct.or(live_ct) else {
             return false;
         };
         self.commit_direct_charging_token(

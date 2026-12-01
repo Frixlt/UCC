@@ -405,6 +405,42 @@ impl ConfigManager {
                 "Invalid experimental settings: {err}"
             )));
         }
+        const RESERVED_SETTINGS_KEYS: &[&str] = &[
+            "keyboardLayout",
+            "keyboardBacklightStates",
+            "customKeyboardProfiles",
+            "customFanProfiles",
+            "powerDevices",
+            "lightbar",
+            "stateMap",
+            "profiles",
+            "chargingProfile",
+            "chargingPriority",
+            "chargeType",
+            "chargeStartThreshold",
+            "chargeEndThreshold",
+            "shutdownTime",
+            "fahrenheit",
+            "cpuSettingsEnabled",
+            "fanControlEnabled",
+            "keyboardBacklightControlSupported",
+            "ycbcr420Workaround",
+            "platformBackend",
+            "waterCoolerEnabled",
+            "waterCoolerLed",
+            "fnLockEnabled",
+            "sensorDataCollection",
+            "dgpuD0Metrics",
+            "monitorHistoryHorizonSeconds",
+            "experimental",
+        ];
+        for reserved in RESERVED_SETTINGS_KEYS {
+            if settings.extra.contains_key(*reserved) {
+                return Err(ConfigError::Validation(format!(
+                    "settings.extra must not shadow known key '{reserved}'"
+                )));
+            }
+        }
         for (state_key, profile_id) in &settings.state_map {
             if !matches!(
                 state_key.as_str(),

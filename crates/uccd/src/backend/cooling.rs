@@ -23,7 +23,7 @@ pub(super) const AQUARIS_CONFIG_PATH: &str = "/etc/ucc/aquaris.json";
 pub(super) const MAX_CUSTOM_FAN_PROFILES: usize = 64;
 const WC_CONNECT_DEBOUNCE: Duration = Duration::from_secs(3);
 const WC_DISCONNECT_DEBOUNCE: Duration = Duration::from_secs(10);
-const BLE_DISCOVER_TIMEOUT: Duration = Duration::from_secs(5);
+const BLE_DISCOVER_CONNECT_TIMEOUT: Duration = Duration::from_secs(45);
 const BLE_CONN_CHECK_INTERVAL: Duration = Duration::from_secs(3);
 
 fn round_point_array_coords(points: &mut [Value]) -> bool {
@@ -1715,18 +1715,40 @@ impl LiveUccdBackend {
         }
         let _cooler_guard = self.lock_mutex(&self.cooler_controller);
         if enabled
-            && (self.write_aborted_by_shutdown() || self.cooler_suspending.load(Ordering::SeqCst))
+            && (self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || !self.water_cooler_connected.load(Ordering::SeqCst))
         {
             return;
         }
-        match self.platform.set_pwup(enabled, u32::from(enabled)) {
+        let level = if enabled {
+            match self.platform.read_pwup_level() {
+                Ok(raw) if raw > 0 => raw.min(ucc_hardware::uwcc::uapi::UWCC_PWUP_MAX_LEVEL),
+                Ok(_) | Err(ucc_hardware::PlatformError::Unsupported(_)) => 1,
+                Err(err) => {
+                    debug!(
+                        "Failed to read EC PWUP level (0x07C7 BIT(4..2)), falling back to level 1: {err}"
+                    );
+                    1
+                }
+            }
+        } else {
+            0
+        };
+        match self.platform.set_pwup(enabled, level) {
             Ok(()) => {
                 self.invalidate_nvml_power_caches();
-                debug!(enabled, "Updated platform PWUP state for water cooler");
+                debug!(
+                    enabled,
+                    level, "Updated platform PWUP state for water cooler"
+                );
             }
             Err(ucc_hardware::PlatformError::Unsupported(_)) => {}
             Err(err) => {
-                warn!(enabled, "Failed to update platform PWUP state: {err}");
+                warn!(
+                    enabled,
+                    level, "Failed to update platform PWUP state: {err}"
+                );
             }
         }
     }
@@ -1915,8 +1937,8 @@ pub async fn run_water_cooler_ble_loop(
                     continue;
                 }
                 res = tokio::time::timeout(
-                    BLE_DISCOVER_TIMEOUT + Duration::from_secs(10),
-                    client.discover_and_connect(saved.as_ref(), 1, Duration::from_millis(250)),
+                    BLE_DISCOVER_CONNECT_TIMEOUT,
+                    client.discover_and_connect(saved.as_ref(), 4, Duration::from_millis(250)),
                 ) => res,
             };
             match connect_res {
@@ -1951,7 +1973,10 @@ pub async fn run_water_cooler_ble_loop(
                     connect_since = None;
                 }
                 Err(_) => {
-                    warn!("BLE water cooler discover_and_connect timed out after 15s");
+                    warn!(
+                        "BLE water cooler discover_and_connect timed out after {}s",
+                        BLE_DISCOVER_CONNECT_TIMEOUT.as_secs()
+                    );
                     connect_since = None;
                 }
             }

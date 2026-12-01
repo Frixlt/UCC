@@ -291,4 +291,31 @@ fn m8_6_corpus_rejects_corrupt_brightness_curves_leds_and_unsafe_devices() {
     let p_str = dir.path().join("str_pump.json");
     std::fs::write(&p_str, serde_json::to_string(&str_curve).unwrap()).unwrap();
     assert!(!run_import_check(&p_str, &caps_path).status.success());
+
+    // 8. Rejects empty customFanProfiles ID, unknown fan profile key, and unknown curve point key.
+    let mut empty_id = baseline_ucc_v03_settings();
+    let mut valid_fan = empty_id["customFanProfiles"]["custom-fan"].clone();
+    valid_fan["id"] = json!("   ");
+    empty_id["customFanProfiles"]
+        .as_object_mut()
+        .unwrap()
+        .insert("   ".to_string(), valid_fan);
+    let p_empty_id = dir.path().join("empty_fan_id.json");
+    std::fs::write(&p_empty_id, serde_json::to_string(&empty_id).unwrap()).unwrap();
+    assert!(!run_import_check(&p_empty_id, &caps_path).status.success());
+
+    let mut unknown_fan_key = baseline_ucc_v03_settings();
+    unknown_fan_key["customFanProfiles"]["custom-fan"]["json"]["unexpectedKey"] = json!(true);
+    let p_unk_fan = dir.path().join("unknown_fan_key.json");
+    std::fs::write(&p_unk_fan, serde_json::to_string(&unknown_fan_key).unwrap()).unwrap();
+    assert!(!run_import_check(&p_unk_fan, &caps_path).status.success());
+
+    let mut unknown_pt_key = baseline_ucc_v03_settings();
+    unknown_pt_key["customFanProfiles"]["custom-fan"]["json"]["tableCPU"] = json!([
+        { "temp": 40, "speed": 30, "extra": 1 },
+        { "temp": 80, "speed": 90 }
+    ]);
+    let p_unk_pt = dir.path().join("unknown_pt_key.json");
+    std::fs::write(&p_unk_pt, serde_json::to_string(&unknown_pt_key).unwrap()).unwrap();
+    assert!(!run_import_check(&p_unk_pt, &caps_path).status.success());
 }

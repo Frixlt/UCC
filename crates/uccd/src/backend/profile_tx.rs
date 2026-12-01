@@ -269,7 +269,13 @@ impl LiveUccdBackend {
     pub(super) fn record_in_flight_tdp_baseline(&self, tx_id: u64, idx: usize, prev_w: i32) {
         let mut guard = self.lock_mutex(&self.in_flight_tdp_baselines);
         if !guard.iter().any(|(id, ch, _)| *id == tx_id && *ch == idx) {
-            guard.push((tx_id, idx, prev_w));
+            let effective = guard
+                .iter()
+                .filter(|(_, ch, _)| *ch == idx)
+                .min_by_key(|(id, _, _)| *id)
+                .map(|(_, _, w)| *w)
+                .unwrap_or(prev_w);
+            guard.push((tx_id, idx, effective));
         }
         self.tdp_write_seq.fetch_add(1, Ordering::SeqCst);
     }
@@ -277,9 +283,62 @@ impl LiveUccdBackend {
     pub(super) fn record_in_flight_odm_baseline(&self, tx_id: u64, prev_code: i32) {
         let mut guard = self.lock_mutex(&self.in_flight_odm_baselines);
         if !guard.iter().any(|(id, _)| *id == tx_id) {
-            guard.push((tx_id, prev_code));
+            let effective = guard
+                .iter()
+                .min_by_key(|(id, _)| *id)
+                .map(|(_, v)| *v)
+                .unwrap_or(prev_code);
+            guard.push((tx_id, effective));
         }
         self.odm_write_seq.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn read_pre_tx_odm_baseline(&self, tx_id: u64) -> Result<Option<i32>, PlatformError> {
+        for _ in 0..4 {
+            let seq_before = self.odm_write_seq.load(Ordering::SeqCst);
+            if let Some(code) = self.lookup_other_in_flight_odm(tx_id) {
+                return Ok(Some(code));
+            }
+            let live = match self.platform.read_perf_profile() {
+                Ok(cur) => Ok(Some(cur)),
+                Err(PlatformError::Unavailable) => Ok(None),
+                Err(err) => Err(err),
+            };
+            if let Some(code) = self.lookup_other_in_flight_odm(tx_id) {
+                return Ok(Some(code));
+            }
+            if self.odm_write_seq.load(Ordering::SeqCst) == seq_before {
+                return live;
+            }
+        }
+        if let Some(code) = self.lookup_other_in_flight_odm(tx_id) {
+            return Ok(Some(code));
+        }
+        match self.platform.read_perf_profile() {
+            Ok(cur) => Ok(Some(cur)),
+            Err(PlatformError::Unavailable) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn read_pre_tx_tdp_baseline(&self, tx_id: u64, idx: usize) -> Result<i32, PlatformError> {
+        for _ in 0..4 {
+            let seq_before = self.tdp_write_seq.load(Ordering::SeqCst);
+            if let Some(w) = self.lookup_other_in_flight_tdp(tx_id, idx) {
+                return Ok(w);
+            }
+            let live = self.platform.read_tdp(idx);
+            if let Some(w) = self.lookup_other_in_flight_tdp(tx_id, idx) {
+                return Ok(w);
+            }
+            if self.tdp_write_seq.load(Ordering::SeqCst) == seq_before {
+                return live;
+            }
+        }
+        if let Some(w) = self.lookup_other_in_flight_tdp(tx_id, idx) {
+            return Ok(w);
+        }
+        self.platform.read_tdp(idx)
     }
 
     pub(super) fn lookup_other_in_flight_tdp(&self, tx_id: u64, idx: usize) -> Option<i32> {
@@ -547,6 +606,7 @@ impl LiveUccdBackend {
             let effective = inflight.first().map(|(_, v)| *v).unwrap_or(baseline);
             inflight.push((tx_id, effective));
         }
+        self.tcc_write_seq.fetch_add(1, Ordering::SeqCst);
     }
 
     fn lookup_other_in_flight_tcc(&self, tx_id: u64) -> Option<u8> {
@@ -557,6 +617,19 @@ impl LiveUccdBackend {
     }
 
     fn snapshot_unmanaged_tcc_baseline(&self, tx_id: u64) -> Option<u8> {
+        for _ in 0..4 {
+            let seq_before = self.tcc_write_seq.load(Ordering::SeqCst);
+            if let Some(v) = self.lookup_other_in_flight_tcc(tx_id) {
+                return Some(v);
+            }
+            let live = self.platform.read_tcc_offset().ok();
+            if let Some(v) = self.lookup_other_in_flight_tcc(tx_id) {
+                return Some(v);
+            }
+            if self.tcc_write_seq.load(Ordering::SeqCst) == seq_before {
+                return live;
+            }
+        }
         self.lookup_other_in_flight_tcc(tx_id)
             .or_else(|| self.platform.read_tcc_offset().ok())
     }
@@ -567,6 +640,7 @@ impl LiveUccdBackend {
             let effective = inflight.first().map(|(_, v)| *v).unwrap_or(baseline);
             inflight.push((tx_id, effective));
         }
+        self.brightness_write_seq.fetch_add(1, Ordering::SeqCst);
     }
 
     fn lookup_other_in_flight_brightness(&self, tx_id: u64) -> Option<i32> {
@@ -577,6 +651,22 @@ impl LiveUccdBackend {
     }
 
     fn snapshot_unmanaged_brightness_baseline(&self, tx_id: u64) -> Option<i32> {
+        for _ in 0..4 {
+            let seq_before = self.brightness_write_seq.load(Ordering::SeqCst);
+            if let Some(v) = self.lookup_other_in_flight_brightness(tx_id) {
+                return Some(v);
+            }
+            let live = self
+                .discover_backlight_device()
+                .map(|_| self.get_display_brightness_impl())
+                .filter(|&b| b >= 0);
+            if let Some(v) = self.lookup_other_in_flight_brightness(tx_id) {
+                return Some(v);
+            }
+            if self.brightness_write_seq.load(Ordering::SeqCst) == seq_before {
+                return live;
+            }
+        }
         self.lookup_other_in_flight_brightness(tx_id).or_else(|| {
             self.discover_backlight_device()
                 .map(|_| self.get_display_brightness_impl())
@@ -590,6 +680,7 @@ impl LiveUccdBackend {
             let effective = inflight.first().map(|(_, v)| *v).unwrap_or(baseline);
             inflight.push((tx_id, effective));
         }
+        self.webcam_write_seq.fetch_add(1, Ordering::SeqCst);
     }
 
     fn lookup_other_in_flight_webcam(&self, tx_id: u64) -> Option<bool> {
@@ -600,6 +691,22 @@ impl LiveUccdBackend {
     }
 
     fn snapshot_unmanaged_webcam_baseline(&self, tx_id: u64) -> Option<bool> {
+        for _ in 0..4 {
+            let seq_before = self.webcam_write_seq.load(Ordering::SeqCst);
+            if let Some(v) = self.lookup_other_in_flight_webcam(tx_id) {
+                return Some(v);
+            }
+            let live = self
+                .webcam_sw_available_impl()
+                .then(|| self.platform.read_webcam().ok())
+                .flatten();
+            if let Some(v) = self.lookup_other_in_flight_webcam(tx_id) {
+                return Some(v);
+            }
+            if self.webcam_write_seq.load(Ordering::SeqCst) == seq_before {
+                return live;
+            }
+        }
         self.lookup_other_in_flight_webcam(tx_id).or_else(|| {
             self.webcam_sw_available_impl()
                 .then(|| self.platform.read_webcam().ok())
@@ -613,6 +720,7 @@ impl LiveUccdBackend {
             let effective = inflight.first().map(|(_, v)| *v).unwrap_or(baseline);
             inflight.push((tx_id, effective));
         }
+        self.dynamic_boost_write_seq.fetch_add(1, Ordering::SeqCst);
     }
 
     fn lookup_other_in_flight_dynamic_boost(&self, tx_id: u64) -> Option<u8> {
@@ -623,6 +731,19 @@ impl LiveUccdBackend {
     }
 
     fn snapshot_unmanaged_dynamic_boost_baseline(&self, tx_id: u64) -> Option<u8> {
+        for _ in 0..4 {
+            let seq_before = self.dynamic_boost_write_seq.load(Ordering::SeqCst);
+            if let Some(v) = self.lookup_other_in_flight_dynamic_boost(tx_id) {
+                return Some(v);
+            }
+            let live = self.read_platform_dynamic_boost().ok();
+            if let Some(v) = self.lookup_other_in_flight_dynamic_boost(tx_id) {
+                return Some(v);
+            }
+            if self.dynamic_boost_write_seq.load(Ordering::SeqCst) == seq_before {
+                return live;
+            }
+        }
         self.lookup_other_in_flight_dynamic_boost(tx_id)
             .or_else(|| self.read_platform_dynamic_boost().ok())
     }
@@ -1130,8 +1251,18 @@ impl LiveUccdBackend {
                 repair_ok = false;
             }
         }
+        let skip = {
+            let committed = self.lock_mutex(&self.charging_commit_state);
+            super::display_gpu::ChargingSkipMask {
+                start: committed.start_seq > latest.charging_op_seqs.start,
+                end: committed.end_seq > latest.charging_op_seqs.end,
+                charge_type: committed.charge_type_seq > latest.charging_op_seqs.charge_type,
+                profile: committed.charging_profile_seq > latest.charging_op_seqs.profile,
+                priority: committed.charging_priority_seq > latest.charging_op_seqs.priority,
+            }
+        };
         if self
-            .apply_charging_settings_checked(&latest.profile, None)
+            .apply_charging_settings_checked(&latest.profile, None, None, skip)
             .is_err()
         {
             repair_ok = false;
@@ -1494,9 +1625,8 @@ impl LiveUccdBackend {
                     );
                     return ApplyOutcome::Failed;
                 };
-                undo.hw_odm_prev = match self.platform.read_perf_profile() {
-                    Ok(cur) => Some(cur),
-                    Err(PlatformError::Unavailable) => None,
+                undo.hw_odm_prev = match self.read_pre_tx_odm_baseline(tx_id) {
+                    Ok(cur) => cur,
                     Err(err) => {
                         warn!(
                             profile_id = %profile.id,
@@ -1554,7 +1684,7 @@ impl LiveUccdBackend {
                     );
                     return ApplyOutcome::Failed;
                 }
-                let Ok(cur_w) = self.platform.read_tdp(idx) else {
+                let Ok(cur_w) = self.read_pre_tx_tdp_baseline(tx_id, idx) else {
                     warn!(
                         profile_id = %profile.id,
                         channel = idx,
@@ -1567,7 +1697,7 @@ impl LiveUccdBackend {
             }
             if target_odm_code.is_some() {
                 for idx in profile.odm_power_limits.len()..self.capabilities.tdp_channels {
-                    let Ok(cur_w) = self.platform.read_tdp(idx) else {
+                    let Ok(cur_w) = self.read_pre_tx_tdp_baseline(tx_id, idx) else {
                         return ApplyOutcome::Failed;
                     };
                     undo.prev_tdps.push(Some(cur_w));
@@ -1578,7 +1708,7 @@ impl LiveUccdBackend {
             && self.capabilities.tdp_channels > 0
         {
             for idx in 0..self.capabilities.tdp_channels {
-                let Ok(cur_w) = self.platform.read_tdp(idx) else {
+                let Ok(cur_w) = self.read_pre_tx_tdp_baseline(tx_id, idx) else {
                     return ApplyOutcome::Failed;
                 };
                 undo.prev_tdps.push(Some(cur_w));
@@ -1586,40 +1716,22 @@ impl LiveUccdBackend {
         }
 
         if committed_profile.cpu.max_temp_c.is_some() && self.platform.is_available() {
-            undo.prev_tcc_offset = self.lookup_other_in_flight_tcc(tx_id).or_else(|| {
-                match self.platform.read_tcc_offset() {
-                    Ok(v) => Some(v),
-                    Err(PlatformError::Unsupported(_)) => None,
-                    Err(err) => {
-                        warn!(
-                            profile_id = %profile.id,
-                            error = %err,
-                            "Could not read pre-tx TCC offset"
-                        );
-                        None
-                    }
-                }
-            });
+            undo.prev_tcc_offset = self.snapshot_unmanaged_tcc_baseline(tx_id);
         }
 
         if committed_profile.nvidia_dynamic_boost_w.is_some() {
-            undo.prev_dynamic_boost_w = self
-                .lookup_other_in_flight_dynamic_boost(tx_id)
-                .or_else(|| self.read_platform_dynamic_boost().ok());
+            undo.prev_dynamic_boost_w = self.snapshot_unmanaged_dynamic_boost_baseline(tx_id);
         }
 
-        undo.prev_brightness = (profile.display.use_brightness
-            && self.discover_backlight_device().is_some())
-        .then(|| {
-            self.lookup_other_in_flight_brightness(tx_id)
-                .unwrap_or_else(|| self.get_display_brightness_impl())
-        })
-        .filter(|&b| b >= 0);
-        undo.prev_webcam = (profile.webcam.use_status && self.webcam_sw_available_impl())
-            .then(|| {
-                self.lookup_other_in_flight_webcam(tx_id)
-                    .or_else(|| self.platform.read_webcam().ok())
-            })
+        undo.prev_brightness = profile
+            .display
+            .use_brightness
+            .then(|| self.snapshot_unmanaged_brightness_baseline(tx_id))
+            .flatten();
+        undo.prev_webcam = profile
+            .webcam
+            .use_status
+            .then(|| self.snapshot_unmanaged_webcam_baseline(tx_id))
             .flatten();
 
         if self.shutting_down.load(Ordering::SeqCst) {
@@ -2038,7 +2150,12 @@ impl LiveUccdBackend {
         let post_phase2_webcam_seq = self.webcam_write_seq.load(Ordering::SeqCst);
 
         // Phase 2d: Charging settings
-        match self.apply_charging_settings_checked(&committed_profile, Some(start_epoch)) {
+        match self.apply_charging_settings_checked(
+            &committed_profile,
+            Some(start_epoch),
+            Some(tx_id),
+            super::display_gpu::ChargingSkipMask::default(),
+        ) {
             Ok(rb) => {
                 undo.charging_rb = Some(rb);
             }
@@ -2066,7 +2183,7 @@ impl LiveUccdBackend {
                 return ApplyOutcome::Failed;
             }
         }
-        let mut post_phase2_charging_seq = self.charging_write_seq.load(Ordering::SeqCst);
+        let post_phase2_charging_seq = self.charging_write_seq.load(Ordering::SeqCst);
 
         let prev_active_had_ctgp = self
             .read_rw(&self.active_profile)
@@ -2276,6 +2393,7 @@ impl LiveUccdBackend {
                 return self.reconcile_to_latest_committed_locked(&mut undo, &guard);
             }
 
+            let has_other_in_flight_tx = self.in_flight_profile_txs.load(Ordering::SeqCst) > 1;
             let mut rewrote_odm_in_phase3 = false;
             if let Some(code) = target_odm_code {
                 if self.odm_write_seq.load(Ordering::SeqCst) != post_phase2_odm_seq {
@@ -2297,7 +2415,9 @@ impl LiveUccdBackend {
                         return ApplyOutcome::Failed;
                     }
                 }
-            } else if self.odm_write_seq.load(Ordering::SeqCst) != post_phase2_odm_seq {
+            } else if has_other_in_flight_tx
+                || self.odm_write_seq.load(Ordering::SeqCst) != post_phase2_odm_seq
+            {
                 if let Some(base_odm) = self.lookup_other_in_flight_odm(tx_id) {
                     let odm_ok = if matches!(self.platform.read_perf_profile(), Ok(actual) if actual == base_odm)
                     {
@@ -2317,26 +2437,28 @@ impl LiveUccdBackend {
                     }
                 }
             }
-            if rewrote_odm_in_phase3
-                || self.tdp_write_seq.load(Ordering::SeqCst) != post_phase2_tdp_seq
-            {
-                if has_tdps {
-                    for (idx, &target_w) in target_tdps.iter().enumerate() {
-                        if !matches!(self.platform.read_tdp(idx), Ok(actual) if actual == target_w)
-                            && !self.write_tdp_verified(idx, target_w)
-                        {
-                            warn!(
-                                profile_id = %profile.id,
-                                channel = idx,
-                                target_w,
-                                "Phase 3 TDP re-verification failed; rolling back under hw_reconcile_lock"
-                            );
-                            let _ = self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard);
-                            return ApplyOutcome::Failed;
-                        }
+            let tdp_dirty = rewrote_odm_in_phase3
+                || self.tdp_write_seq.load(Ordering::SeqCst) != post_phase2_tdp_seq;
+            let managed_tdp_len = if has_tdps { target_tdps.len() } else { 0 };
+            if tdp_dirty && has_tdps {
+                for (idx, &target_w) in target_tdps.iter().enumerate() {
+                    if !matches!(self.platform.read_tdp(idx), Ok(actual) if actual == target_w)
+                        && !self.write_tdp_verified(idx, target_w)
+                    {
+                        warn!(
+                            profile_id = %profile.id,
+                            channel = idx,
+                            target_w,
+                            "Phase 3 TDP re-verification failed; rolling back under hw_reconcile_lock"
+                        );
+                        let _ = self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard);
+                        return ApplyOutcome::Failed;
                     }
                 }
-                let managed_tdp_len = if has_tdps { target_tdps.len() } else { 0 };
+            }
+            if (tdp_dirty || has_other_in_flight_tx)
+                && managed_tdp_len < self.capabilities.tdp_channels
+            {
                 for idx in managed_tdp_len..self.capabilities.tdp_channels {
                     if let Some(base_w) = self.lookup_other_in_flight_tdp(tx_id, idx) {
                         if !matches!(self.platform.read_tdp(idx), Ok(actual) if actual == base_w)
@@ -2355,14 +2477,26 @@ impl LiveUccdBackend {
                 }
             }
             if self.charging_write_seq.load(Ordering::SeqCst) != post_phase2_charging_seq {
-                match self.apply_charging_settings_checked(&committed_profile, None) {
+                match self.apply_charging_settings_checked(
+                    &committed_profile,
+                    None,
+                    Some(tx_id),
+                    super::display_gpu::ChargingSkipMask::default(),
+                ) {
                     Ok(rb) => {
                         if let Some(ref mut existing) = undo.charging_rb {
                             existing.merge_from(rb);
                         } else {
                             undo.charging_rb = Some(rb);
                         }
-                        post_phase2_charging_seq = self.charging_write_seq.load(Ordering::SeqCst);
+                        if !self.restore_unmanaged_charging_baselines(&committed_profile, tx_id) {
+                            warn!(
+                                profile_id = %profile.id,
+                                "Phase 3 unmanaged charging baseline restore failed; rolling back under hw_reconcile_lock"
+                            );
+                            let _ = self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard);
+                            return ApplyOutcome::Failed;
+                        }
                     }
                     Err(partial_rb) => {
                         if let Some(ref mut existing) = undo.charging_rb {
@@ -2378,8 +2512,19 @@ impl LiveUccdBackend {
                         return ApplyOutcome::Failed;
                     }
                 }
+            } else if has_other_in_flight_tx
+                && !self.restore_unmanaged_charging_baselines(&committed_profile, tx_id)
+            {
+                warn!(
+                    profile_id = %profile.id,
+                    "Phase 3 unmanaged charging baseline restore failed; rolling back under hw_reconcile_lock"
+                );
+                let _ = self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard);
+                return ApplyOutcome::Failed;
             }
-            if self.ctgp_write_seq.load(Ordering::SeqCst) != post_phase2_ctgp_seq {
+            if self.ctgp_write_seq.load(Ordering::SeqCst) != post_phase2_ctgp_seq
+                || (has_other_in_flight_tx && target_ctgp_offset.is_none())
+            {
                 let ctgp_ok = if let Some(offset) = target_ctgp_offset {
                     if !self.is_vendor_unsupported()
                         && !ucc_config::is_read_only_preview()
@@ -2410,7 +2555,9 @@ impl LiveUccdBackend {
                     return ApplyOutcome::Failed;
                 }
             }
-            if self.kb_write_seq.load(Ordering::SeqCst) != post_phase2_kb_seq {
+            if self.kb_write_seq.load(Ordering::SeqCst) != post_phase2_kb_seq
+                || (has_other_in_flight_tx && !Self::profile_has_keyboard(&committed_profile))
+            {
                 let kb_ok = if Self::profile_has_keyboard(&committed_profile) {
                     match self.apply_profile_keyboard(&committed_profile, None) {
                         Ok((applied, snap)) => {
@@ -2470,7 +2617,8 @@ impl LiveUccdBackend {
                     }
                 }
             }
-            if self.tcc_write_seq.load(Ordering::SeqCst) != post_phase2_tcc_seq
+            if (self.tcc_write_seq.load(Ordering::SeqCst) != post_phase2_tcc_seq
+                || (has_other_in_flight_tx && committed_profile.cpu.max_temp_c.is_none()))
                 && self.platform.is_available()
             {
                 if let Some(max_temp_c) = committed_profile.cpu.max_temp_c {
@@ -2507,7 +2655,8 @@ impl LiveUccdBackend {
                     }
                 }
             }
-            if self.brightness_write_seq.load(Ordering::SeqCst) != post_phase2_brightness_seq
+            if (self.brightness_write_seq.load(Ordering::SeqCst) != post_phase2_brightness_seq
+                || (has_other_in_flight_tx && !profile.display.use_brightness))
                 && self.discover_backlight_device().is_some()
             {
                 if profile.display.use_brightness {
@@ -2537,7 +2686,8 @@ impl LiveUccdBackend {
                     }
                 }
             }
-            if self.webcam_write_seq.load(Ordering::SeqCst) != post_phase2_webcam_seq
+            if (self.webcam_write_seq.load(Ordering::SeqCst) != post_phase2_webcam_seq
+                || (has_other_in_flight_tx && !profile.webcam.use_status))
                 && self.webcam_sw_available_impl()
             {
                 if profile.webcam.use_status {
@@ -2563,7 +2713,9 @@ impl LiveUccdBackend {
                     }
                 }
             }
-            if self.dynamic_boost_write_seq.load(Ordering::SeqCst) != post_phase2_dynamic_boost_seq
+            if (self.dynamic_boost_write_seq.load(Ordering::SeqCst)
+                != post_phase2_dynamic_boost_seq
+                || (has_other_in_flight_tx && committed_profile.nvidia_dynamic_boost_w.is_none()))
                 && !self.is_vendor_unsupported()
                 && !ucc_config::is_read_only_preview()
             {
@@ -2788,14 +2940,18 @@ impl LiveUccdBackend {
                 hw_brightness,
                 hw_webcam,
                 hw_dynamic_boost,
+                charging_op_seqs: undo
+                    .charging_rb
+                    .as_ref()
+                    .map(super::display_gpu::ChargingRollback::committed_op_seqs)
+                    .unwrap_or_default(),
             });
+            self.prune_managed_in_flight_charging_baselines(&committed_profile, tx_id);
             self.invalidate_nvml_power_caches();
-            if self.charging_write_seq.load(Ordering::SeqCst) == post_phase2_charging_seq {
-                self.record_committed_charging_for_profile(
-                    &committed_profile,
-                    post_phase2_charging_seq,
-                );
-            }
+            self.record_committed_charging_for_profile(
+                &committed_profile,
+                undo.charging_rb.as_ref(),
+            );
             let decision = self.current_decision();
             *self.lock_mutex(&self.cpu_policy_applied_rev) = if cpu_fully_applied {
                 Some((phase1_pd_rev, phase1_effective))
@@ -2938,15 +3094,20 @@ impl LiveUccdBackend {
                 let apply_state = dec.profile_state.as_str().to_string();
                 let phys_fallback = dec.effective.as_str().to_string();
                 let (target_profile, expected_stored) = {
-                    let s = self.read_rw(&self.settings);
-                    match s.get_active_profile_for_mode_with_fallback(
-                        &apply_state,
-                        Some(&phys_fallback),
-                    ) {
-                        Some(p) => (p.clone(), Some(p.clone())),
+                    let matched = {
+                        let s = self.read_rw(&self.settings);
+                        s.get_active_profile_for_mode_with_fallback(
+                            &apply_state,
+                            Some(&phys_fallback),
+                        )
+                        .cloned()
+                    };
+                    match matched {
+                        Some(p) => (p.clone(), Some(p)),
                         None => {
                             let cur = self.read_rw(&self.active_profile).clone();
-                            if s.profiles.contains_key(&cur.id) {
+                            let known = self.read_rw(&self.settings).profiles.contains_key(&cur.id);
+                            if known {
                                 (cur, None)
                             } else {
                                 (default_high_performance_profile(), None)
