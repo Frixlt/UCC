@@ -1,27 +1,27 @@
 {
-  "commit_sha": "0000000000000000000000000000000000000000",
-  "commit_timestamp": 0,
-  "run_id": "bootstrap",
-  "run_number": 0,
+  "commit_sha": "e382fc30766e2419607fbd1f590bd4fa4c2bdcd8",
+  "commit_timestamp": 1796119243,
+  "run_id": "46622276992",
+  "run_number": 69,
   "rust": {
-    "passed": 1192,
+    "passed": 1194,
     "failed": 0,
     "ignored": 0,
     "suites": 151
   },
   "ctest": {
-    "passed": 25,
+    "passed": 27,
     "failed": 0,
     "skipped": 0,
-    "total": 25
+    "total": 27
   },
   "dbus": {
     "methods": 130,
     "signals": 7
   },
   "spdx": {
-    "covered": 394,
-    "total": 394,
+    "covered": 401,
+    "total": 401,
     "percent": 100.0
   }
 }
