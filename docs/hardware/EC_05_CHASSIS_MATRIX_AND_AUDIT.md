@@ -183,7 +183,7 @@ EC автоматически сбрасывает или перезаписыв
    * **Исправлено:** `UWCC_EC_REG_EC_VER_HI/LO` читают `0x0454` (major) и `0x047D` (minor).
 
 7. **[Исправлено — с оговоркой по dGPU-гейту] Протокол `cTGP`/`Dynamic Boost` (`0x0743..=0x0746`) и разбор `b[4]`/`b[7]` в `decode_inou0000_12byte()` (`crates/ucc-hardware/src/uwcc/mod.rs`, L406–444, L624–759)**
-   * **Исправлено:** `base_tgp_w = data[7]`, `ctgp_offset_max_w = data[4]`, `set_ctgp` пишет смещение в `0x0744` + `0x0743 BIT(0)|BIT(2)`, `set_dynamic_boost` пишет `0xFF`/`0` в `0x0745`, ватты в `0x0746` и RMW `0x0743`.
+   * **Исправлено:** `base_tgp_w = data[7]`, `ctgp_offset_max_w = data[4]`, `set_ctgp` пишет смещение в `0x0744` + `0x0743 BIT(2)`, `set_dynamic_boost` пишет `0xFF`/`0` в `0x0745`, ватты в `0x0746` и RMW `0x0743`.
    * **Остаётся (P1):** `ctgp_supported: has_ec` (`mod.rs:571`) не проверяет наличие dGPU (`0x07D2`/`0x0456 BIT(7)`).
 
 8. **[Частично исправлено — не подключено к `UwccBackend`] Дизамбигуация `0x0740 = 0x1A` (Intel `X6AR55xY` vs AMD `X6FR5xxY`) в `crates/ucc-hardware/src/detection.rs` (L447–647) и `uwcc/mod.rs` (L519–594, L838–840)**

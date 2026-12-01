@@ -1531,14 +1531,21 @@ impl PlatformBackend for WindowsWmiEcBackend {
         WindowsWmiEcBackend::set_fan_boost(self, enabled)
     }
 
-    fn read_ctgp_watts(&self) -> Result<i32, PlatformError> {
-        self.read_ctgp_offset_watts().map(i32::from)
+    fn read_pwup_level(&self) -> Result<u32, PlatformError> {
+        let raw = self.transport.read_ec_byte(0x07C7)?;
+        Ok(u32::from((raw >> 2) & 0x07))
     }
 
-    fn set_ctgp_watts(&self, watts: i32) -> Result<(), PlatformError> {
-        let watts_u8 = u8::try_from(watts)
-            .map_err(|_| PlatformError::InvalidArgument("cTGP wattage out of u8 range"))?;
-        self.set_ctgp_offset_watts(watts_u8)
+    fn read_ctgp_watts(&self) -> Result<i32, PlatformError> {
+        Err(PlatformError::Unsupported(
+            "Absolute cTGP requires SMRW base_tgp_w; use read_ctgp_offset_watts",
+        ))
+    }
+
+    fn set_ctgp_watts(&self, _watts: i32) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported(
+            "Absolute cTGP requires SMRW base_tgp_w; use set_ctgp_offset_watts",
+        ))
     }
 
     fn read_dynamic_boost_watts(&self) -> Result<i32, PlatformError> {
