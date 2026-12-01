@@ -1133,6 +1133,8 @@ pub struct LegacySettingsDto {
     pub charge_end_threshold: Option<i32>,
     #[serde(default, deserialize_with = "crate::profile::deserialize_null_default")]
     pub experimental: crate::ExperimentalSettings,
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 impl Default for LegacySettingsDto {
@@ -1158,6 +1160,7 @@ impl Default for LegacySettingsDto {
             charge_start_threshold: None,
             charge_end_threshold: None,
             experimental: crate::ExperimentalSettings::default(),
+            extra: BTreeMap::new(),
         }
     }
 }

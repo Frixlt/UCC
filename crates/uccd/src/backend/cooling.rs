@@ -15,7 +15,7 @@ use tracing::{debug, warn};
 use ucc_core::{FanCurve, FanPoint, FanProfile, PumpPoint, TemporaryFanCurves, UccProfile};
 use ucc_hardware::cooler::{FanTarget, PumpTarget, PumpVoltage, RgbState};
 use ucc_hardware::{
-    select_cooler, BluezCoolerClient, BluezGattSession, CoolerMode, CoolerState, FanTickSnapshot,
+    BluezCoolerClient, BluezGattSession, CoolerMode, CoolerState, FanTickSnapshot,
     MockBleTransport, SavedCoolerIdentity,
 };
 
@@ -854,7 +854,12 @@ impl LiveUccdBackend {
 
         if self.water_cooler_enabled.load(Ordering::SeqCst) {
             let primary_cpu_unreadable = self.capabilities.device.number_of_fans > 0
-                && tick.temps_c.first().copied().flatten().is_none();
+                && tick
+                    .temps_c
+                    .first()
+                    .copied()
+                    .flatten()
+                    .is_none_or(|t| !(1..=150).contains(&t));
             let max_temp = if (enabled && tick.fallback_auto) || primary_cpu_unreadable {
                 Some(0)
             } else {
@@ -965,7 +970,12 @@ impl LiveUccdBackend {
                     true,
                     tick.fallback_auto,
                     self.capabilities.device.number_of_fans > 0
-                        && tick.temps_c.first().copied().flatten().is_none(),
+                        && tick
+                            .temps_c
+                            .first()
+                            .copied()
+                            .flatten()
+                            .is_none_or(|t| !(1..=150).contains(&t)),
                     tick.temps_c
                         .iter()
                         .flatten()
@@ -1703,6 +1713,12 @@ impl LiveUccdBackend {
         if ucc_config::is_read_only_preview() || self.is_vendor_unsupported() {
             return;
         }
+        let _cooler_guard = self.lock_mutex(&self.cooler_controller);
+        if enabled
+            && (self.write_aborted_by_shutdown() || self.cooler_suspending.load(Ordering::SeqCst))
+        {
+            return;
+        }
         match self.platform.set_pwup(enabled, u32::from(enabled)) {
             Ok(()) => {
                 self.invalidate_nvml_power_caches();
@@ -1887,7 +1903,7 @@ pub async fn run_water_cooler_ble_loop(
                 warn!("load_saved_cooler_identity blocking task failed: {err}");
                 None
             });
-            let discover_res = tokio::select! {
+            let connect_res = tokio::select! {
                 biased;
                 changed = stop_rx.changed() => {
                     if changed.is_err()
@@ -1898,79 +1914,44 @@ pub async fn run_water_cooler_ble_loop(
                     }
                     continue;
                 }
-                res = tokio::time::timeout(BLE_DISCOVER_TIMEOUT, client.discover_coolers()) => res,
+                res = tokio::time::timeout(
+                    BLE_DISCOVER_TIMEOUT + Duration::from_secs(10),
+                    client.discover_and_connect(saved.as_ref(), 1, Duration::from_millis(250)),
+                ) => res,
             };
-            match discover_res {
-                Ok(Ok(devices)) => {
+            match connect_res {
+                Ok(Ok((chosen, sess))) => {
                     if backend.cooler_suspending.load(Ordering::SeqCst)
                         || !backend.water_cooler_enabled.load(Ordering::SeqCst)
                         || *stop_rx.borrow()
                         || backend.shutting_down.load(Ordering::SeqCst)
                     {
+                        let _ =
+                            tokio::time::timeout(Duration::from_secs(3), sess.disconnect()).await;
                         continue;
                     }
-                    if let Some(chosen) = select_cooler(&devices, saved.as_ref()) {
-                        let connect_res = tokio::select! {
-                            biased;
-                            changed = stop_rx.changed() => {
-                                if changed.is_err()
-                                    || *stop_rx.borrow()
-                                    || backend.shutting_down.load(Ordering::SeqCst)
-                                {
-                                    break;
-                                }
-                                continue;
-                            }
-                            res = tokio::time::timeout(
-                                Duration::from_secs(10),
-                                client.connect_cooler(chosen),
-                            ) => res,
-                        };
-                        match connect_res {
-                            Ok(Ok(sess)) => {
-                                if backend.cooler_suspending.load(Ordering::SeqCst)
-                                    || !backend.water_cooler_enabled.load(Ordering::SeqCst)
-                                    || *stop_rx.borrow()
-                                    || backend.shutting_down.load(Ordering::SeqCst)
-                                {
-                                    let _ = tokio::time::timeout(
-                                        Duration::from_secs(3),
-                                        sess.disconnect(),
-                                    )
-                                    .await;
-                                    continue;
-                                }
-                                active_session = Some(sess);
-                                disconnect_since = None;
-                                connect_since.get_or_insert_with(Instant::now);
-                                last_conn_check = None;
-                                last_ble_write_done = None;
-                                had_activity = true;
-                                {
-                                    let mut cooler = backend.lock_mutex(&backend.cooler_controller);
-                                    backend.apply_lid_blank_to_wc_if_closed_locked(&mut cooler);
-                                    cooler.on_connected();
-                                }
-                                debug!("Connected to BLE water cooler {}", chosen.name);
-                            }
-                            Ok(Err(e)) => warn!("BLE water cooler connect failed: {e}"),
-                            Err(_) => {
-                                warn!(
-                                    "BLE water cooler connect timed out after 10s for {}",
-                                    chosen.name
-                                );
-                                connect_since = None;
-                            }
-                        }
-                    } else {
-                        connect_since = None;
+                    active_session = Some(sess);
+                    disconnect_since = None;
+                    connect_since.get_or_insert_with(Instant::now);
+                    last_conn_check = None;
+                    last_ble_write_done = None;
+                    had_activity = true;
+                    {
+                        let mut cooler = backend.lock_mutex(&backend.cooler_controller);
+                        backend.apply_lid_blank_to_wc_if_closed_locked(&mut cooler);
+                        cooler.on_connected();
                     }
+                    debug!("Connected to BLE water cooler {}", chosen.name);
                 }
-                Ok(Err(_)) => {
+                Ok(Err(ucc_hardware::CoolerError::NotConnected)) => {
+                    connect_since = None;
+                }
+                Ok(Err(e)) => {
+                    warn!("BLE water cooler discover_and_connect failed: {e}");
                     connect_since = None;
                 }
                 Err(_) => {
-                    warn!("BLE water cooler discovery timed out after 5s");
+                    warn!("BLE water cooler discover_and_connect timed out after 15s");
                     connect_since = None;
                 }
             }

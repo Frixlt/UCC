@@ -724,3 +724,52 @@ fn regression_experimental_settings_preserves_unknown_v1_1_extra_fields() {
     assert_eq!(rt["v11ManualPwmLeaseSecs"], 30);
     assert_eq!(rt["v11StorageDrainThreshold"], 60);
 }
+
+#[test]
+fn regression_extra_maps_reject_shadowing_known_keys_and_legacy_settings_dto_preserves_extra() {
+    for reserved in ["modeButton0x00b0Action", "hotkeyActions"] {
+        let mut exp = ExperimentalSettings::default();
+        exp.extra
+            .insert(reserved.to_string(), json!("shadowed_value"));
+        assert!(
+            exp.validate().is_err(),
+            "ExperimentalSettings::validate must reject reserved extra key '{reserved}'"
+        );
+    }
+
+    for reserved in ["id", "fan", "nvidiaDynamicBoostW", "chargeStartThreshold"] {
+        let mut prof = UccProfile::new("p1", "P1");
+        prof.extra.insert(reserved.to_string(), json!(1));
+        assert!(
+            prof.validate().is_err(),
+            "UccProfile::validate must reject reserved extra key '{reserved}'"
+        );
+    }
+
+    for reserved in [
+        "keyboardProfileName",
+        "keyboardProfileId",
+        "keyboardProfileData",
+    ] {
+        let mut prof = UccProfile::new("p1", "P1");
+        prof.keyboard.extra.insert(reserved.to_string(), json!("x"));
+        assert!(
+            prof.validate().is_err(),
+            "UccProfile::validate must reject reserved keyboard.extra key '{reserved}'"
+        );
+    }
+
+    let raw_settings = json!({
+        "platformBackend": "uwcc",
+        "waterCoolerEnabled": true,
+        "fnLockEnabled": true,
+        "futureV11Flag": "keep-me"
+    });
+    let dto: ucc_core::LegacySettingsDto =
+        serde_json::from_value(raw_settings).expect("deserialize LegacySettingsDto with extra");
+    let rt = serde_json::to_value(&dto).expect("serialize LegacySettingsDto with extra");
+    assert_eq!(rt["platformBackend"], "uwcc");
+    assert_eq!(rt["waterCoolerEnabled"], true);
+    assert_eq!(rt["fnLockEnabled"], true);
+    assert_eq!(rt["futureV11Flag"], "keep-me");
+}

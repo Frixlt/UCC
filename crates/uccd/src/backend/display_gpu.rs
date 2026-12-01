@@ -778,7 +778,9 @@ impl LiveUccdBackend {
         }
         if !allow_during_shutdown_rollback && !self.shutdown_wait_expired.load(Ordering::SeqCst) {
             if let Some(prev) = prev_raw {
+                self.brightness_write_seq.fetch_add(1, Ordering::SeqCst);
                 let _ = self.sysfs.write(&brightness_path, prev.trim());
+                self.brightness_write_seq.fetch_add(1, Ordering::SeqCst);
             }
         }
         false
@@ -1103,36 +1105,51 @@ impl LiveUccdBackend {
             }
         }
 
-        if start.is_some() {
+        let _start_in_flight = start.is_some().then(|| {
+            let guard = ChargingFieldInFlightGuard::enter(&self.charging_op_seq.start_threshold);
             self.charging_op_seq
                 .start_threshold
                 .seq
                 .fetch_add(1, Ordering::SeqCst);
-        }
-        if end.is_some() {
+            guard
+        });
+        let _end_in_flight = end.is_some().then(|| {
+            let guard = ChargingFieldInFlightGuard::enter(&self.charging_op_seq.end_threshold);
             self.charging_op_seq
                 .end_threshold
                 .seq
                 .fetch_add(1, Ordering::SeqCst);
-        }
-        if profile.charging.charge_type.is_some() || cfg_type.is_some() {
-            self.charging_op_seq
-                .charge_type
-                .seq
-                .fetch_add(1, Ordering::SeqCst);
-        }
-        if profile.charging.charging_profile.is_some() || cfg_prof.is_some() {
-            self.charging_op_seq
-                .charging_profile
-                .seq
-                .fetch_add(1, Ordering::SeqCst);
-        }
-        if profile.charging.charging_priority.is_some() || cfg_prio.is_some() {
-            self.charging_op_seq
-                .charging_priority
-                .seq
-                .fetch_add(1, Ordering::SeqCst);
-        }
+            guard
+        });
+        let _type_in_flight =
+            (profile.charging.charge_type.is_some() || cfg_type.is_some()).then(|| {
+                let guard = ChargingFieldInFlightGuard::enter(&self.charging_op_seq.charge_type);
+                self.charging_op_seq
+                    .charge_type
+                    .seq
+                    .fetch_add(1, Ordering::SeqCst);
+                guard
+            });
+        let _prof_in_flight = (profile.charging.charging_profile.is_some() || cfg_prof.is_some())
+            .then(|| {
+                let guard =
+                    ChargingFieldInFlightGuard::enter(&self.charging_op_seq.charging_profile);
+                self.charging_op_seq
+                    .charging_profile
+                    .seq
+                    .fetch_add(1, Ordering::SeqCst);
+                guard
+            });
+        let _prio_in_flight = (profile.charging.charging_priority.is_some() || cfg_prio.is_some())
+            .then(|| {
+                let guard =
+                    ChargingFieldInFlightGuard::enter(&self.charging_op_seq.charging_priority);
+                self.charging_op_seq
+                    .charging_priority
+                    .seq
+                    .fetch_add(1, Ordering::SeqCst);
+                guard
+            });
 
         let target_ct = profile
             .charging
@@ -1170,6 +1187,9 @@ impl LiveUccdBackend {
                         b.charge_type.first().map(|(_, v)| v.clone()),
                     )
                 };
+                let has_inflight_start = inflight_start.is_some();
+                let has_inflight_end = inflight_end.is_some();
+                let has_inflight_type = inflight_type.is_some();
                 rb.prev_start = inflight_start.or_else(|| live_start_raw.clone());
                 rb.prev_end = inflight_end.or_else(|| live_end_raw.clone());
                 rb.prev_type = inflight_type.or_else(|| live_type.clone());
@@ -1195,7 +1215,7 @@ impl LiveUccdBackend {
 
                 let write_end_step = |rb: &mut ChargingRollback| -> Result<(), ()> {
                     if let Some(e) = end {
-                        if has_end && prev_end_u8 != Some(e) {
+                        if has_end && (has_inflight_end || prev_end_u8 != Some(e)) {
                             rb.wrote_end = true;
                             if !self.write_charging_u8_checked(&end_path, e, false) {
                                 return Err(());
@@ -1206,7 +1226,10 @@ impl LiveUccdBackend {
                 };
                 let write_start_step = |rb: &mut ChargingRollback| -> Result<(), ()> {
                     if let Some(s) = start {
-                        if has_start && end.is_none_or(|e| s < e) && prev_start_u8 != Some(s) {
+                        if has_start
+                            && end.is_none_or(|e| s < e)
+                            && (has_inflight_start || prev_start_u8 != Some(s))
+                        {
                             rb.wrote_start = true;
                             if !self.write_charging_u8_checked(&start_path, s, false) {
                                 return Err(());
@@ -1226,7 +1249,7 @@ impl LiveUccdBackend {
                 }
 
                 if let Some(ct) = target_ct {
-                    if has_ct && live_type.as_deref() != Some(ct.trim()) {
+                    if has_ct && (has_inflight_type || live_type.as_deref() != Some(ct.trim())) {
                         rb.wrote_type = true;
                         if !self.write_charging_token_checked(&ct_path, &ct, false) {
                             return Err(Box::new(rb));
@@ -1253,11 +1276,12 @@ impl LiveUccdBackend {
                         .charging_profile
                         .first()
                         .map(|(_, v)| v.clone());
+                    let has_inflight_prof = inflight_prof.is_some();
                     rb.prev_profile = inflight_prof.or_else(|| live_prof.clone());
                     if live_prof.is_none() || rb.prev_profile.is_none() {
                         return Err(Box::new(rb));
                     }
-                    if live_prof.as_deref() != Some(desc) {
+                    if has_inflight_prof || live_prof.as_deref() != Some(desc) {
                         rb.wrote_profile = true;
                         if !self.write_charging_token_checked(&cur_path, desc, false) {
                             return Err(Box::new(rb));
@@ -1276,11 +1300,12 @@ impl LiveUccdBackend {
                             .charging_profile
                             .first()
                             .map(|(_, v)| v.clone());
+                        let has_inflight_prof = inflight_prof.is_some();
                         rb.prev_profile = inflight_prof.or_else(|| live_prof.clone());
                         if live_prof.is_none() || rb.prev_profile.is_none() {
                             return Err(Box::new(rb));
                         }
-                        if live_prof.as_deref() != Some(desc) {
+                        if has_inflight_prof || live_prof.as_deref() != Some(desc) {
                             if self.write_aborted_by_shutdown() {
                                 return Err(Box::new(rb));
                             }
@@ -1319,11 +1344,12 @@ impl LiveUccdBackend {
                         .charging_priority
                         .first()
                         .map(|(_, v)| v.clone());
+                    let has_inflight_prio = inflight_prio.is_some();
                     rb.prev_priority = inflight_prio.or_else(|| live_prio.clone());
                     if live_prio.is_none() || rb.prev_priority.is_none() {
                         return Err(Box::new(rb));
                     }
-                    if live_prio.as_deref() != Some(desc) {
+                    if has_inflight_prio || live_prio.as_deref() != Some(desc) {
                         rb.wrote_priority = true;
                         if !self.write_charging_token_checked(&cur_path, desc, false) {
                             return Err(Box::new(rb));
@@ -2064,6 +2090,7 @@ impl LiveUccdBackend {
                 "bootMode": mux.boot_mode.as_str(),
                 "supportsDds": supports_dds,
                 "writable": writable,
+                "firmwareManaged": false,
                 "supportedModes": supported_modes,
             })
             .to_string(),
@@ -2071,6 +2098,7 @@ impl LiveUccdBackend {
                 "available": false,
                 "supportsDds": supports_dds,
                 "writable": false,
+                "firmwareManaged": false,
                 "supportedModes": [],
             })
             .to_string(),
@@ -2078,7 +2106,10 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn set_mux_boot_mode_impl(&self, mode: &str) -> bool {
-        if ucc_config::is_read_only_preview() || self.write_aborted_by_shutdown() {
+        if ucc_config::is_read_only_preview()
+            || self.is_vendor_unsupported()
+            || self.write_aborted_by_shutdown()
+        {
             return false;
         }
         let parsed = match mode.trim().to_ascii_lowercase().as_str() {

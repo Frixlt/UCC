@@ -112,6 +112,13 @@ impl ExperimentalSettings {
                 )));
             }
         }
+        for reserved in ["modeButton0x00b0Action", "hotkeyActions"] {
+            if self.extra.contains_key(reserved) {
+                return Err(ValidationError::Custom(format!(
+                    "experimental.extra must not shadow known key '{reserved}'"
+                )));
+            }
+        }
         Ok(())
     }
 }

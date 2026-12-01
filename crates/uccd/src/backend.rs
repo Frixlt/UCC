@@ -323,6 +323,10 @@ pub(super) struct CommittedProfileRecord {
     pub(super) hw_odm: Option<i32>,
     pub(super) hw_ctgp: Option<i32>,
     pub(super) hw_kb: Option<lighting_power::KeyboardRollbackSnapshot>,
+    pub(super) hw_tcc: Option<u8>,
+    pub(super) hw_brightness: Option<i32>,
+    pub(super) hw_webcam: Option<bool>,
+    pub(super) hw_dynamic_boost: Option<u8>,
 }
 
 pub(super) struct InFlightTxGuard<'a> {
@@ -359,10 +363,38 @@ impl Drop for InFlightTxGuard<'_> {
             .lock_mutex(&self.backend.in_flight_kb_baselines);
         kbs.retain(|(id, _)| *id != self.tx_id);
         drop(kbs);
+        let mut tccs = self
+            .backend
+            .lock_mutex(&self.backend.in_flight_tcc_baselines);
+        tccs.retain(|(id, _)| *id != self.tx_id);
+        drop(tccs);
+        let mut brs = self
+            .backend
+            .lock_mutex(&self.backend.in_flight_brightness_baselines);
+        brs.retain(|(id, _)| *id != self.tx_id);
+        drop(brs);
+        let mut wcs = self
+            .backend
+            .lock_mutex(&self.backend.in_flight_webcam_baselines);
+        wcs.retain(|(id, _)| *id != self.tx_id);
+        drop(wcs);
+        let mut dbs = self
+            .backend
+            .lock_mutex(&self.backend.in_flight_dynamic_boost_baselines);
+        dbs.retain(|(id, _)| *id != self.tx_id);
+        drop(dbs);
         self.backend.tdp_write_seq.fetch_add(1, Ordering::SeqCst);
         self.backend.odm_write_seq.fetch_add(1, Ordering::SeqCst);
         self.backend.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
         self.backend.kb_write_seq.fetch_add(1, Ordering::SeqCst);
+        self.backend.tcc_write_seq.fetch_add(1, Ordering::SeqCst);
+        self.backend
+            .brightness_write_seq
+            .fetch_add(1, Ordering::SeqCst);
+        self.backend.webcam_write_seq.fetch_add(1, Ordering::SeqCst);
+        self.backend
+            .dynamic_boost_write_seq
+            .fetch_add(1, Ordering::SeqCst);
         self.backend
             .in_flight_profile_txs
             .fetch_sub(1, Ordering::SeqCst);
@@ -512,6 +544,10 @@ pub struct LiveUccdBackend {
     pub(super) in_flight_odm_baselines: Mutex<Vec<(u64, i32)>>,
     pub(super) in_flight_ctgp_baselines: Mutex<Vec<(u64, i32)>>,
     pub(super) in_flight_kb_baselines: Mutex<Vec<(u64, lighting_power::KeyboardRollbackSnapshot)>>,
+    pub(super) in_flight_tcc_baselines: Mutex<Vec<(u64, u8)>>,
+    pub(super) in_flight_brightness_baselines: Mutex<Vec<(u64, i32)>>,
+    pub(super) in_flight_webcam_baselines: Mutex<Vec<(u64, bool)>>,
+    pub(super) in_flight_dynamic_boost_baselines: Mutex<Vec<(u64, u8)>>,
     pub(super) latest_committed_profile: Mutex<Option<CommittedProfileRecord>>,
     pub(super) hw_reconcile_lock: Mutex<()>,
     reconcile_backoff: Mutex<Option<profile_tx::ReconcileFailureBackoff>>,
@@ -537,12 +573,45 @@ impl LiveUccdBackend {
         preloaded: Option<(UccSettings, bool, bool)>,
     ) -> Self {
         let capabilities = deps.platform.capabilities();
-        let chassis_dmi = DmiInfo::read_from_sysfs(deps.sysfs.as_ref());
-        let chassis_cpu_vendor = ucc_hardware::CpuVendor::read_from_sysfs(deps.sysfs.as_ref());
+        let chassis_dmi = if deps.sys_root == Path::new("/") {
+            DmiInfo::read_from_sysfs(deps.sysfs.as_ref())
+        } else {
+            let mut dmi = DmiInfo::read_from_sysfs(deps.sysfs.as_ref());
+            let scoped_board = deps.sys_root.join("sys/class/dmi/id/board_name");
+            if let Ok(board) = deps.sysfs.read(&scoped_board) {
+                let trimmed = board.trim();
+                if !trimmed.is_empty() {
+                    dmi.board_name = trimmed.to_string();
+                }
+            }
+            let scoped_product = deps.sys_root.join("sys/class/dmi/id/product_name");
+            if let Ok(product) = deps.sysfs.read(&scoped_product) {
+                let trimmed = product.trim();
+                if !trimmed.is_empty() {
+                    dmi.product_name = trimmed.to_string();
+                }
+            }
+            dmi
+        };
+        let chassis_cpu_vendor = if deps.sys_root == Path::new("/") {
+            ucc_hardware::CpuVendor::read_from_sysfs(deps.sysfs.as_ref())
+        } else {
+            deps.sysfs
+                .read(&deps.sys_root.join("proc/cpuinfo"))
+                .ok()
+                .and_then(|raw| {
+                    raw.lines().find_map(|line| {
+                        line.strip_prefix("vendor_id")
+                            .and_then(|r| r.split_once(':'))
+                            .map(|(_, v)| ucc_hardware::CpuVendor::from_str_hint(v))
+                            .filter(|v| *v != ucc_hardware::CpuVendor::Unknown)
+                    })
+                })
+                .unwrap_or_else(|| ucc_hardware::CpuVendor::read_from_sysfs(deps.sysfs.as_ref()))
+        };
         let mux_supports_dds =
             ucc_hardware::disambiguate_chassis_profile(&chassis_dmi, chassis_cpu_vendor, None)
-                .family
-                != ucc_hardware::ChassisFamily::IntelX6AR55xY;
+                .supports_dds;
         let (mut settings, recovered, has_persisted_config) = match preloaded {
             Some(cfg) => cfg,
             None => {
@@ -752,6 +821,10 @@ impl LiveUccdBackend {
             in_flight_odm_baselines: Mutex::new(Vec::new()),
             in_flight_ctgp_baselines: Mutex::new(Vec::new()),
             in_flight_kb_baselines: Mutex::new(Vec::new()),
+            in_flight_tcc_baselines: Mutex::new(Vec::new()),
+            in_flight_brightness_baselines: Mutex::new(Vec::new()),
+            in_flight_webcam_baselines: Mutex::new(Vec::new()),
+            in_flight_dynamic_boost_baselines: Mutex::new(Vec::new()),
             latest_committed_profile: Mutex::new(None),
             hw_reconcile_lock: Mutex::new(()),
             reconcile_backoff: Mutex::new(None),
@@ -1094,6 +1167,10 @@ impl LiveUccdBackend {
             }
             "sync_fn_lock_from_ec" => {
                 if !self.is_vendor_unsupported() {
+                    let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+                    if self.write_aborted_by_shutdown() {
+                        return;
+                    }
                     let live_fn_lock = self
                         .discover_fn_lock_path()
                         .and_then(|p| self.sysfs.read(&p).ok())
@@ -1152,7 +1229,7 @@ impl LiveUccdBackend {
     /// GPU power limits after profile switches, `PWUP` transitions, or system resume.
     pub(super) fn invalidate_nvml_power_caches(&self) {
         *self.lock_mutex(&self.nvidia_default_power_limit_w) = None;
-        if let Some(nvml) = self.nvml_wrapper() {
+        if let Some(Some(nvml)) = self.nvml.get() {
             nvml.invalidate_static_metadata_cache();
         }
     }
@@ -1319,18 +1396,15 @@ impl LiveUccdBackend {
             }
         };
 
-        let sync_fan_boost = || {
-            if key_id == "fan_boost" {
-                self.sync_fan_state_from_ec();
-            }
-        };
+        if key_id == "fan_boost" {
+            self.sync_fan_state_from_ec();
+        }
 
         match action {
             "firmware" | "default" => {
                 if key_id == "mode_button" {
                     return;
                 }
-                sync_fan_boost();
                 if let Some(em) = emitter {
                     let hotkey = if key_id == "fn_f2"
                         && matches!(
@@ -1352,7 +1426,6 @@ impl LiveUccdBackend {
             }
             "disabled" => {
                 revert_fn_f2_win_lock();
-                sync_fan_boost();
             }
             "lock_screen" => {
                 revert_fn_f2_win_lock();
