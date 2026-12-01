@@ -1267,14 +1267,12 @@ impl LiveUccdBackend {
     /// Clears cached NVML power baseline metadata so subsequent telemetry reads re-query live
     /// GPU power limits after profile switches, `PWUP` transitions, or system resume.
     pub(super) fn invalidate_nvml_power_caches(&self) {
-        {
-            let mut baseline = self.lock_mutex(&self.nvidia_default_power_limit_w);
-            self.nvml_power_cache_epoch.fetch_add(1, Ordering::AcqRel);
-            *baseline = None;
-        }
         if let Some(Some(nvml)) = self.nvml.get() {
             nvml.invalidate_static_metadata_cache();
         }
+        let mut baseline = self.lock_mutex(&self.nvidia_default_power_limit_w);
+        self.nvml_power_cache_epoch.fetch_add(1, Ordering::AcqRel);
+        *baseline = None;
     }
 
     /// Restores persisted `usbSleepCharging` (`0x0767 BIT(4)`) via `PlatformBackend::set_usb_sleep_charging`.
@@ -2082,14 +2080,24 @@ impl LiveUccdBackend {
         let ts = unix_ms();
         let cache_epoch = self.nvml_power_cache_epoch.load(Ordering::Acquire);
         let mut collector = self.lock_mutex(&self.telemetry);
-        let snap = collector.poll(now, ts);
+        let mut snap = collector.poll(now, ts);
         drop(collector);
         if self.shutting_down.load(Ordering::SeqCst) {
             return snap;
         }
         self.record_nvidia_baseline_if_needed(&snap, cache_epoch);
+        let cache_valid = self.nvml_power_cache_epoch.load(Ordering::Acquire) == cache_epoch;
+        if !cache_valid {
+            if let Some(dgpu) = snap.dgpu.as_mut() {
+                dgpu.default_power_limit_w = None;
+                dgpu.max_power_limit_w = None;
+                dgpu.enforced_power_limit_w = None;
+            }
+        }
         *self.write_rw(&self.latest_telemetry) = Some(snap.clone());
-        self.reapply_nvml_ctgp_if_pending(Some(&snap));
+        if cache_valid {
+            self.reapply_nvml_ctgp_if_pending(Some(&snap));
+        }
         snap
     }
 

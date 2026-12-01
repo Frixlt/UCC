@@ -1251,27 +1251,18 @@ impl LiveUccdBackend {
                 repair_ok = false;
             }
         }
-        let mut reconcile_charging_profile = latest.profile.clone();
-        {
+        let skip = {
             let committed = self.lock_mutex(&self.charging_commit_state);
-            if committed.start_seq > latest.charging_op_seqs.start {
-                reconcile_charging_profile.charging.start_threshold = None;
+            super::display_gpu::ChargingSkipMask {
+                start: committed.start_seq > latest.charging_op_seqs.start,
+                end: committed.end_seq > latest.charging_op_seqs.end,
+                charge_type: committed.charge_type_seq > latest.charging_op_seqs.charge_type,
+                profile: committed.charging_profile_seq > latest.charging_op_seqs.profile,
+                priority: committed.charging_priority_seq > latest.charging_op_seqs.priority,
             }
-            if committed.end_seq > latest.charging_op_seqs.end {
-                reconcile_charging_profile.charging.end_threshold = None;
-            }
-            if committed.charge_type_seq > latest.charging_op_seqs.charge_type {
-                reconcile_charging_profile.charging.charge_type = None;
-            }
-            if committed.charging_profile_seq > latest.charging_op_seqs.profile {
-                reconcile_charging_profile.charging.charging_profile = None;
-            }
-            if committed.charging_priority_seq > latest.charging_op_seqs.priority {
-                reconcile_charging_profile.charging.charging_priority = None;
-            }
-        }
+        };
         if self
-            .apply_charging_settings_checked(&reconcile_charging_profile, None, None)
+            .apply_charging_settings_checked(&latest.profile, None, None, skip)
             .is_err()
         {
             repair_ok = false;
@@ -2163,6 +2154,7 @@ impl LiveUccdBackend {
             &committed_profile,
             Some(start_epoch),
             Some(tx_id),
+            super::display_gpu::ChargingSkipMask::default(),
         ) {
             Ok(rb) => {
                 undo.charging_rb = Some(rb);
@@ -2401,6 +2393,7 @@ impl LiveUccdBackend {
                 return self.reconcile_to_latest_committed_locked(&mut undo, &guard);
             }
 
+            let has_other_in_flight_tx = self.in_flight_profile_txs.load(Ordering::SeqCst) > 1;
             let mut rewrote_odm_in_phase3 = false;
             if let Some(code) = target_odm_code {
                 if self.odm_write_seq.load(Ordering::SeqCst) != post_phase2_odm_seq {
@@ -2422,7 +2415,9 @@ impl LiveUccdBackend {
                         return ApplyOutcome::Failed;
                     }
                 }
-            } else if self.odm_write_seq.load(Ordering::SeqCst) != post_phase2_odm_seq {
+            } else if has_other_in_flight_tx
+                || self.odm_write_seq.load(Ordering::SeqCst) != post_phase2_odm_seq
+            {
                 if let Some(base_odm) = self.lookup_other_in_flight_odm(tx_id) {
                     let odm_ok = if matches!(self.platform.read_perf_profile(), Ok(actual) if actual == base_odm)
                     {
@@ -2442,26 +2437,28 @@ impl LiveUccdBackend {
                     }
                 }
             }
-            if rewrote_odm_in_phase3
-                || self.tdp_write_seq.load(Ordering::SeqCst) != post_phase2_tdp_seq
-            {
-                if has_tdps {
-                    for (idx, &target_w) in target_tdps.iter().enumerate() {
-                        if !matches!(self.platform.read_tdp(idx), Ok(actual) if actual == target_w)
-                            && !self.write_tdp_verified(idx, target_w)
-                        {
-                            warn!(
-                                profile_id = %profile.id,
-                                channel = idx,
-                                target_w,
-                                "Phase 3 TDP re-verification failed; rolling back under hw_reconcile_lock"
-                            );
-                            let _ = self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard);
-                            return ApplyOutcome::Failed;
-                        }
+            let tdp_dirty = rewrote_odm_in_phase3
+                || self.tdp_write_seq.load(Ordering::SeqCst) != post_phase2_tdp_seq;
+            let managed_tdp_len = if has_tdps { target_tdps.len() } else { 0 };
+            if tdp_dirty && has_tdps {
+                for (idx, &target_w) in target_tdps.iter().enumerate() {
+                    if !matches!(self.platform.read_tdp(idx), Ok(actual) if actual == target_w)
+                        && !self.write_tdp_verified(idx, target_w)
+                    {
+                        warn!(
+                            profile_id = %profile.id,
+                            channel = idx,
+                            target_w,
+                            "Phase 3 TDP re-verification failed; rolling back under hw_reconcile_lock"
+                        );
+                        let _ = self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard);
+                        return ApplyOutcome::Failed;
                     }
                 }
-                let managed_tdp_len = if has_tdps { target_tdps.len() } else { 0 };
+            }
+            if (tdp_dirty || has_other_in_flight_tx)
+                && managed_tdp_len < self.capabilities.tdp_channels
+            {
                 for idx in managed_tdp_len..self.capabilities.tdp_channels {
                     if let Some(base_w) = self.lookup_other_in_flight_tdp(tx_id, idx) {
                         if !matches!(self.platform.read_tdp(idx), Ok(actual) if actual == base_w)
@@ -2480,7 +2477,12 @@ impl LiveUccdBackend {
                 }
             }
             if self.charging_write_seq.load(Ordering::SeqCst) != post_phase2_charging_seq {
-                match self.apply_charging_settings_checked(&committed_profile, None, Some(tx_id)) {
+                match self.apply_charging_settings_checked(
+                    &committed_profile,
+                    None,
+                    Some(tx_id),
+                    super::display_gpu::ChargingSkipMask::default(),
+                ) {
                     Ok(rb) => {
                         if let Some(ref mut existing) = undo.charging_rb {
                             existing.merge_from(rb);
@@ -2510,8 +2512,19 @@ impl LiveUccdBackend {
                         return ApplyOutcome::Failed;
                     }
                 }
+            } else if has_other_in_flight_tx
+                && !self.restore_unmanaged_charging_baselines(&committed_profile, tx_id)
+            {
+                warn!(
+                    profile_id = %profile.id,
+                    "Phase 3 unmanaged charging baseline restore failed; rolling back under hw_reconcile_lock"
+                );
+                let _ = self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard);
+                return ApplyOutcome::Failed;
             }
-            if self.ctgp_write_seq.load(Ordering::SeqCst) != post_phase2_ctgp_seq {
+            if self.ctgp_write_seq.load(Ordering::SeqCst) != post_phase2_ctgp_seq
+                || (has_other_in_flight_tx && target_ctgp_offset.is_none())
+            {
                 let ctgp_ok = if let Some(offset) = target_ctgp_offset {
                     if !self.is_vendor_unsupported()
                         && !ucc_config::is_read_only_preview()
@@ -2542,7 +2555,9 @@ impl LiveUccdBackend {
                     return ApplyOutcome::Failed;
                 }
             }
-            if self.kb_write_seq.load(Ordering::SeqCst) != post_phase2_kb_seq {
+            if self.kb_write_seq.load(Ordering::SeqCst) != post_phase2_kb_seq
+                || (has_other_in_flight_tx && !Self::profile_has_keyboard(&committed_profile))
+            {
                 let kb_ok = if Self::profile_has_keyboard(&committed_profile) {
                     match self.apply_profile_keyboard(&committed_profile, None) {
                         Ok((applied, snap)) => {
@@ -2602,7 +2617,8 @@ impl LiveUccdBackend {
                     }
                 }
             }
-            if self.tcc_write_seq.load(Ordering::SeqCst) != post_phase2_tcc_seq
+            if (self.tcc_write_seq.load(Ordering::SeqCst) != post_phase2_tcc_seq
+                || (has_other_in_flight_tx && committed_profile.cpu.max_temp_c.is_none()))
                 && self.platform.is_available()
             {
                 if let Some(max_temp_c) = committed_profile.cpu.max_temp_c {
@@ -2639,7 +2655,8 @@ impl LiveUccdBackend {
                     }
                 }
             }
-            if self.brightness_write_seq.load(Ordering::SeqCst) != post_phase2_brightness_seq
+            if (self.brightness_write_seq.load(Ordering::SeqCst) != post_phase2_brightness_seq
+                || (has_other_in_flight_tx && !profile.display.use_brightness))
                 && self.discover_backlight_device().is_some()
             {
                 if profile.display.use_brightness {
@@ -2669,7 +2686,8 @@ impl LiveUccdBackend {
                     }
                 }
             }
-            if self.webcam_write_seq.load(Ordering::SeqCst) != post_phase2_webcam_seq
+            if (self.webcam_write_seq.load(Ordering::SeqCst) != post_phase2_webcam_seq
+                || (has_other_in_flight_tx && !profile.webcam.use_status))
                 && self.webcam_sw_available_impl()
             {
                 if profile.webcam.use_status {
@@ -2695,7 +2713,9 @@ impl LiveUccdBackend {
                     }
                 }
             }
-            if self.dynamic_boost_write_seq.load(Ordering::SeqCst) != post_phase2_dynamic_boost_seq
+            if (self.dynamic_boost_write_seq.load(Ordering::SeqCst)
+                != post_phase2_dynamic_boost_seq
+                || (has_other_in_flight_tx && committed_profile.nvidia_dynamic_boost_w.is_none()))
                 && !self.is_vendor_unsupported()
                 && !ucc_config::is_read_only_preview()
             {

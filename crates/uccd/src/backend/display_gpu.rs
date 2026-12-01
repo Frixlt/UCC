@@ -138,6 +138,15 @@ impl ChargingRollback {
     }
 }
 
+#[derive(Default, Clone, Copy)]
+pub(super) struct ChargingSkipMask {
+    pub(super) start: bool,
+    pub(super) end: bool,
+    pub(super) charge_type: bool,
+    pub(super) profile: bool,
+    pub(super) priority: bool,
+}
+
 impl LiveUccdBackend {
     pub(super) fn read_dmi_field(&self, field: &str) -> String {
         self.sysfs
@@ -1097,6 +1106,7 @@ impl LiveUccdBackend {
         profile: &UccProfile,
         _start_epoch: Option<u64>,
         tx_id: Option<u64>,
+        skip: ChargingSkipMask,
     ) -> Result<ChargingRollback, Box<ChargingRollback>> {
         let tx_baseline_key = tx_id.map(|id| id | (1u64 << 63));
         let mut rb = ChargingRollback::default();
@@ -1117,13 +1127,49 @@ impl LiveUccdBackend {
                 (None, None, None, None, None)
             }
         };
-        let explicit_start = profile.charging.start_threshold.is_some();
-        let explicit_end = profile.charging.end_threshold.is_some();
-        let explicit_prof = profile.charging.charging_profile.is_some();
-        let explicit_prio = profile.charging.charging_priority.is_some();
+        let explicit_start = !skip.start && profile.charging.start_threshold.is_some();
+        let explicit_end = !skip.end && profile.charging.end_threshold.is_some();
+        let explicit_prof = !skip.profile && profile.charging.charging_profile.is_some();
+        let explicit_prio = !skip.priority && profile.charging.charging_priority.is_some();
 
-        let start = profile.charging.start_threshold.or(cfg_start);
-        let end = profile.charging.end_threshold.or(cfg_end);
+        let start = if skip.start {
+            None
+        } else {
+            profile.charging.start_threshold.or(cfg_start)
+        };
+        let end = if skip.end {
+            None
+        } else {
+            profile.charging.end_threshold.or(cfg_end)
+        };
+        let target_ct = if skip.charge_type {
+            None
+        } else {
+            profile
+                .charging
+                .charge_type
+                .as_ref()
+                .map(|c| c.as_str().to_string())
+                .or(cfg_type)
+        };
+        let target_prof = if skip.profile {
+            None
+        } else {
+            profile
+                .charging
+                .charging_profile
+                .as_deref()
+                .or(cfg_prof.as_deref())
+        };
+        let target_prio = if skip.priority {
+            None
+        } else {
+            profile
+                .charging
+                .charging_priority
+                .as_deref()
+                .or(cfg_prio.as_deref())
+        };
 
         if let (Some(s), Some(e)) = (start, end) {
             if s >= e && (explicit_start || explicit_end) {
@@ -1153,51 +1199,39 @@ impl LiveUccdBackend {
             );
             guard
         });
-        let _type_in_flight =
-            (profile.charging.charge_type.is_some() || cfg_type.is_some()).then(|| {
-                let guard = ChargingFieldInFlightGuard::enter(&self.charging_op_seq.charge_type);
-                rb.type_op_seq = Some(
-                    self.charging_op_seq
-                        .charge_type
-                        .seq
-                        .fetch_add(1, Ordering::SeqCst)
-                        + 1,
-                );
-                guard
-            });
-        let _prof_in_flight = (profile.charging.charging_profile.is_some() || cfg_prof.is_some())
-            .then(|| {
-                let guard =
-                    ChargingFieldInFlightGuard::enter(&self.charging_op_seq.charging_profile);
-                rb.profile_op_seq = Some(
-                    self.charging_op_seq
-                        .charging_profile
-                        .seq
-                        .fetch_add(1, Ordering::SeqCst)
-                        + 1,
-                );
-                guard
-            });
-        let _prio_in_flight = (profile.charging.charging_priority.is_some() || cfg_prio.is_some())
-            .then(|| {
-                let guard =
-                    ChargingFieldInFlightGuard::enter(&self.charging_op_seq.charging_priority);
-                rb.priority_op_seq = Some(
-                    self.charging_op_seq
-                        .charging_priority
-                        .seq
-                        .fetch_add(1, Ordering::SeqCst)
-                        + 1,
-                );
-                guard
-            });
-
-        let target_ct = profile
-            .charging
-            .charge_type
-            .as_ref()
-            .map(|c| c.as_str().to_string())
-            .or(cfg_type);
+        let _type_in_flight = target_ct.is_some().then(|| {
+            let guard = ChargingFieldInFlightGuard::enter(&self.charging_op_seq.charge_type);
+            rb.type_op_seq = Some(
+                self.charging_op_seq
+                    .charge_type
+                    .seq
+                    .fetch_add(1, Ordering::SeqCst)
+                    + 1,
+            );
+            guard
+        });
+        let _prof_in_flight = target_prof.is_some().then(|| {
+            let guard = ChargingFieldInFlightGuard::enter(&self.charging_op_seq.charging_profile);
+            rb.profile_op_seq = Some(
+                self.charging_op_seq
+                    .charging_profile
+                    .seq
+                    .fetch_add(1, Ordering::SeqCst)
+                    + 1,
+            );
+            guard
+        });
+        let _prio_in_flight = target_prio.is_some().then(|| {
+            let guard = ChargingFieldInFlightGuard::enter(&self.charging_op_seq.charging_priority);
+            rb.priority_op_seq = Some(
+                self.charging_op_seq
+                    .charging_priority
+                    .seq
+                    .fetch_add(1, Ordering::SeqCst)
+                    + 1,
+            );
+            guard
+        });
 
         if start.is_some() || end.is_some() || target_ct.is_some() {
             if let Some(bat) = self.discover_battery_dir() {
@@ -1345,12 +1379,7 @@ impl LiveUccdBackend {
             }
         }
 
-        if let Some(prof_desc) = profile
-            .charging
-            .charging_profile
-            .as_deref()
-            .or(cfg_prof.as_deref())
-        {
+        if let Some(prof_desc) = target_prof {
             let desc = prof_desc.trim();
             if let Some((avail_path, cur_path)) = self.charging_profile_paths() {
                 let avail = self.read_whitespace_tokens(&avail_path);
@@ -1436,12 +1465,7 @@ impl LiveUccdBackend {
                 }
             }
         }
-        if let Some(prio_desc) = profile
-            .charging
-            .charging_priority
-            .as_deref()
-            .or(cfg_prio.as_deref())
-        {
+        if let Some(prio_desc) = target_prio {
             let desc = prio_desc.trim();
             if let Some((avail_path, cur_path)) = self.charging_priority_paths() {
                 let avail = self.read_whitespace_tokens(&avail_path);
@@ -2034,7 +2058,9 @@ impl LiveUccdBackend {
             }
             .unwrap_or(prev_hw)
         };
-        if !self.write_charging_u8_checked(path, target, false) {
+        let write_ok = self.write_charging_u8_checked(path, target, false);
+        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        if !write_ok {
             if field_seq.seq.load(Ordering::SeqCst) == my_seq {
                 let _ = self.write_charging_u8_checked(path, restore_target(), true);
                 if field_seq.seq.load(Ordering::SeqCst) != my_seq {
@@ -2133,7 +2159,9 @@ impl LiveUccdBackend {
             }
             .unwrap_or_else(|| prev_hw.to_string())
         };
-        if !self.write_charging_token_checked(path, target, false) {
+        let write_ok = self.write_charging_token_checked(path, target, false);
+        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        if !write_ok {
             if field_seq.seq.load(Ordering::SeqCst) == my_seq {
                 let _ = self.write_charging_token_checked(path, &restore_target(), true);
                 if field_seq.seq.load(Ordering::SeqCst) != my_seq {
@@ -2215,7 +2243,8 @@ impl LiveUccdBackend {
 
     /// Best-effort charging wrapper used by shutdown restore (`ISSUE-08`, `ISSUE-24`).
     pub(super) fn apply_charging_settings_for_profile(&self, profile: &UccProfile) {
-        let _ = self.apply_charging_settings_checked(profile, None, None);
+        let _ =
+            self.apply_charging_settings_checked(profile, None, None, ChargingSkipMask::default());
     }
 
     pub(super) fn parse_drm_mode_line(line: &str) -> Option<(i32, i32, Option<i32>)> {
@@ -2907,6 +2936,7 @@ impl LiveUccdBackend {
         let write_ok = self.platform.set_charging_profile(desc).is_ok()
             && self.platform.read_charging_profile().ok().as_deref() == Some(desc);
         self.charging_write_seq.fetch_add(1, Ordering::SeqCst);
+        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
         let expected_post_write_seq = pre_write_seq.wrapping_add(2);
         if !write_ok || field_seq.seq.load(Ordering::SeqCst) != my_seq {
             self.restore_platform_charging_or_reconcile(my_seq, prev_hw);
