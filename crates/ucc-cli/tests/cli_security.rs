@@ -279,8 +279,10 @@ async fn t_cli_04_profile_get_fields_and_ac_tags() {
         "profile get must extract energyPerformancePreference and odmPowerLimits.tdpValues:\n{stdout}"
     );
     assert!(
-        !stdout.contains("50%"),
-        "profile get must not report 50% active brightness when useBrightness is false:\n{stdout}"
+        !stdout.contains("50 %")
+            && !stdout.contains("50%")
+            && !stdout.contains("Display brightness:"),
+        "profile get must not report active brightness when useBrightness is false:\n{stdout}"
     );
 
     let out_list = run_cli(&daemon, &bus_name, &["profile", "list"]);

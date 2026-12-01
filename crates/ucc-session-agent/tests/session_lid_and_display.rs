@@ -71,23 +71,125 @@ fn r12_lid_handler_and_detector_handle_dsi_consistently_without_fake_edp1() {
     );
 }
 
-/// R10: When the initial `spawn_monitor()` returns `None` at agent startup, `main.rs` must
-/// schedule `restart_at = Some(...)` so `dbus-monitor` is retried once available.
-#[test]
-fn r10_initial_dbus_monitor_spawn_failure_schedules_restart() {
-    let main_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/main.rs");
-    let main_src = std::fs::read_to_string(&main_path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", main_path.display()));
+/// R10: When the initial `spawn_monitor()` returns `None` at agent startup (e.g. `dbus-monitor`
+/// not yet present on `PATH`), `ucc-session-agent` must schedule a retry and spawn `dbus-monitor`
+/// once it becomes available.
+#[tokio::test]
+async fn r10_initial_dbus_monitor_spawn_failure_schedules_restart() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Child, Command as StdCommand, Stdio};
 
-    let spawn_init = main_src
-        .find("let mut monitor_state = spawn_monitor();")
-        .expect("main.rs must initialize monitor_state via spawn_monitor()");
-    let init_window = &main_src[spawn_init..main_src.len().min(spawn_init + 260)];
+    struct ChildGuard(Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    struct PidGuard(PathBuf);
+    impl Drop for PidGuard {
+        fn drop(&mut self) {
+            if let Ok(text) = std::fs::read_to_string(&self.0) {
+                if let Ok(raw) = text.trim().parse::<i32>() {
+                    if raw > 1 {
+                        let _ = nix::sys::signal::kill(
+                            nix::unistd::Pid::from_raw(raw),
+                            nix::sys::signal::Signal::SIGKILL,
+                        );
+                    }
+                }
+            }
+        }
+    }
 
+    let tmp = tempfile::tempdir().unwrap();
+    let runtime_dir = tmp.path().join("runtime");
+    let drm_dir = tmp.path().join("drm");
+    let bin_dir = tmp.path().join("bin");
+    let monitor_pid_file = tmp.path().join("dbus-monitor.pid");
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+    std::fs::create_dir_all(&drm_dir).unwrap();
+    std::fs::create_dir_all(&bin_dir).unwrap();
+
+    let mut dbus = StdCommand::new("dbus-daemon")
+        .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn private dbus-daemon");
+    let mut bus_addr = String::new();
+    BufReader::new(dbus.stdout.take().unwrap())
+        .read_line(&mut bus_addr)
+        .unwrap();
+    let bus_addr = bus_addr.trim().to_string();
+    let _dbus_guard = ChildGuard(dbus);
+    let _monitor_guard = PidGuard(monitor_pid_file.clone());
+
+    // Start agent with PATH pointing only to an empty directory so initial spawn_monitor() fails.
+    let mut agent = tokio::process::Command::new(env!("CARGO_BIN_EXE_ucc-session-agent"))
+        .env("DBUS_SESSION_BUS_ADDRESS", &bus_addr)
+        .env("UCCD_DBUS_SERVICE", "org.test.uccd.session.r10.absent")
+        .env("UCC_LID_BUS_SESSION", "1")
+        .env("UCC_DRM_ROOT", &drm_dir)
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .env("PATH", &bin_dir)
+        .env_remove("HYPRLAND_INSTANCE_SIGNATURE")
+        .env_remove("KDE_SESSION_VERSION")
+        .env_remove("XDG_CURRENT_DESKTOP")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn ucc-session-agent");
+
+    // Wait until the agent is running (singleton lock created) and initial spawn_monitor() failed.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !runtime_dir.join("ucc-session-agent.lock").exists() {
+        assert!(
+            Instant::now() < deadline,
+            "agent never acquired singleton lock"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Atomically install a stub dbus-monitor into bin_dir so the scheduled retry can spawn it.
+    let stub_tmp = bin_dir.join("dbus-monitor.tmp");
+    let stub = bin_dir.join("dbus-monitor");
+    let pid_tmp = format!("{}.tmp", monitor_pid_file.display());
+    std::fs::write(
+        &stub_tmp,
+        format!(
+            "#!/bin/sh\nPATH=/usr/bin:/bin\nprintf '%s\\n' \"$$\" > \"{pid_tmp}\" && mv -f \"{pid_tmp}\" \"{}\"\nexec sleep 30\n",
+            monitor_pid_file.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&stub_tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::rename(&stub_tmp, &stub).unwrap();
+
+    // Retry backoff starts at 1s; stub dbus-monitor must be spawned within 4s.
+    let retry_deadline = Instant::now() + Duration::from_secs(4);
+    let mut spawned_pid = None;
+    while Instant::now() < retry_deadline {
+        if let Ok(raw) = std::fs::read_to_string(&monitor_pid_file) {
+            if let Ok(pid) = raw.trim().parse::<i32>() {
+                spawned_pid = Some(pid);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
     assert!(
-        !init_window.contains("let mut restart_at: Option<tokio::time::Instant> = None;"),
-        "R10: main.rs unconditionally sets restart_at = None after initial spawn_monitor(), never retrying when initial spawn returns None"
+        spawned_pid.is_some(),
+        "R10: ucc-session-agent never retried spawning dbus-monitor after initial spawn failure"
     );
+
+    let pid = nix::unistd::Pid::from_raw(agent.id().unwrap() as i32);
+    let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM);
+    let _ = tokio::time::timeout(Duration::from_secs(2), agent.wait()).await;
 }
 
 #[test]

@@ -515,7 +515,6 @@ void DashboardTab::updateWaterCoolerStatus()
   const bool wcEnabled = m_waterCoolerEnableCheckBox ? m_waterCoolerEnableCheckBox->isChecked() : false;
   if ( !wcEnabled )
   {
-    ++m_waterCoolerEnableGen;
     ++m_waterCoolerReadGen;
     m_waterCoolerReadPending = false;
     m_waterCoolerConnected = false;
@@ -1027,6 +1026,10 @@ void DashboardTab::onConnectionStatusChanged( bool connected )
       m_waterCoolerPumpSelector->setEnabled( true );
   }
   const bool daemonAvailable = ( !m_uccdClient || m_uccdClient->isConnected() );
+  ++m_waterCoolerReadGen;
+  m_waterCoolerReadPending = false;
+  ++m_driverHealthReadGen;
+  m_driverHealthPending = false;
   if ( daemonAvailable && isVisible() && m_driverHealthTimer && !m_driverHealthTimer->isActive() )
     m_driverHealthTimer->start( 5000 );
   refreshDriverHealth();

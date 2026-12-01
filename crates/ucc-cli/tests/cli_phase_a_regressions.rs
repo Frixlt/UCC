@@ -794,44 +794,14 @@ async fn end_only_charging_set_thresholds_skips_start_threshold_and_status_repor
         }
     }
 
-    let tmp_dir = std::env::temp_dir().join(format!("ucc-cli-endonly-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    std::fs::create_dir_all(&tmp_dir).unwrap();
-    let sock = tmp_dir.join("bus");
-    let cfg = tmp_dir.join("bus.conf");
-    std::fs::write(
-        &cfg,
-        format!(
-            "<!DOCTYPE busconfig PUBLIC \"-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN\" \
-             \"http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd\">\
-             <busconfig><type>session</type><listen>unix:path={}</listen>\
-             <policy context=\"default\"><allow send_destination=\"*\" eavesdrop=\"true\"/>\
-             <allow eavesdrop=\"true\"/><allow own=\"*\"/></policy></busconfig>",
-            sock.display()
-        ),
-    )
-    .unwrap();
-    let mut dbus = std::process::Command::new("dbus-daemon")
-        .arg(format!("--config-file={}", cfg.display()))
-        .arg("--nofork")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    let addr = format!("unix:path={}", sock.display());
-    for _ in 0..50 {
-        if sock.exists() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-
+    let daemon = PrivateDbusDaemon::spawn();
+    let addr = daemon.address.clone();
     let end_thr = Arc::new(AtomicI32::new(100));
     let start_writes = Arc::new(AtomicUsize::new(0));
-    let svc = "org.test.uccd.cli.endonly";
+    let svc = common::unique_service_name("endonly");
     let _conn = zbus::connection::Builder::address(addr.as_str())
         .unwrap()
-        .name(svc)
+        .name(svc.as_str())
         .unwrap()
         .serve_at(
             "/com/uniwill/uccd",
@@ -852,7 +822,7 @@ async fn end_only_charging_set_thresholds_skips_start_threshold_and_status_repor
             .args(["charging", "set-thresholds", s, e])
             .env("DBUS_SESSION_BUS_ADDRESS", &addr)
             .env("UCCD_DBUS_SESSION", "1")
-            .env("UCCD_DBUS_SERVICE", svc)
+            .env("UCCD_DBUS_SERVICE", &svc)
             .output()
             .await
             .unwrap();
@@ -871,7 +841,7 @@ async fn end_only_charging_set_thresholds_skips_start_threshold_and_status_repor
         .args(["--json", "charging", "status"])
         .env("DBUS_SESSION_BUS_ADDRESS", &addr)
         .env("UCCD_DBUS_SESSION", "1")
-        .env("UCCD_DBUS_SERVICE", svc)
+        .env("UCCD_DBUS_SERVICE", &svc)
         .output()
         .await
         .unwrap();
@@ -879,8 +849,4 @@ async fn end_only_charging_set_thresholds_skips_start_threshold_and_status_repor
     let parsed: serde_json::Value = serde_json::from_slice(&status_out.stdout).unwrap();
     assert_eq!(parsed["available"], serde_json::json!(true));
     assert_eq!(parsed["endThreshold"], serde_json::json!(90));
-
-    let _ = dbus.kill();
-    let _ = dbus.wait();
-    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

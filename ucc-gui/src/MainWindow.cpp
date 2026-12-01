@@ -3036,7 +3036,14 @@ void MainWindow::loadProfileDetails( const QString &profileId )
   onODMPowerLimit1Changed( m_odmPowerLimit1Slider->value() );
   onODMPowerLimit2Changed( m_odmPowerLimit2Slider->value() );
   onODMPowerLimit3Changed( m_odmPowerLimit3Slider->value() );
-  // Trigger fan profile change if one was loaded (loads fan curve data for display only)
+  // Trigger fan profile change if one was loaded (loads fan curve data for display only).
+  // If the system profile's fan profile was filtered out (e.g., air-only profile in Watercool mode),
+  // fall back to the active FanControlTab combo entry so editors stay in sync after reloadFanProfiles(false).
+  if ( loadedFanProfile.isEmpty() && m_fanControlTab && m_fanControlTab->fanProfileCombo() &&
+       m_fanControlTab->fanProfileCombo()->count() > 0 )
+  {
+    loadedFanProfile = m_fanControlTab->fanProfileCombo()->currentData().toString();
+  }
   if ( !loadedFanProfile.isEmpty() )
   {
     onFanProfileChanged( loadedFanProfile );
