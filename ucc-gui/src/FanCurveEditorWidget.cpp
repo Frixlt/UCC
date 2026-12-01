@@ -63,6 +63,20 @@ void FanCurveEditorWidget::setEditable(bool editable) {
     update();
 }
 
+void FanCurveEditorWidget::setMinNonZeroDuty(double minDuty) {
+    if (!std::isfinite(minDuty)) return;
+    m_minNonZeroDuty = std::clamp(minDuty, 0.0, 100.0);
+}
+
+double FanCurveEditorWidget::snapDutyToMinNonZero(double duty, double minNonZeroDuty) {
+    if (!std::isfinite(duty)) return 0.0;
+    double rounded = std::round(std::clamp(duty, 0.0, 100.0));
+    if (minNonZeroDuty > 0.0 && rounded > 0.0 && rounded < minNonZeroDuty) {
+        return (rounded < minNonZeroDuty * 0.5) ? 0.0 : minNonZeroDuty;
+    }
+    return rounded;
+}
+
 double FanCurveEditorWidget::minimumTemperature() const {
     if (m_points.isEmpty() || !std::isfinite(m_points.first().temp))
         return 20.0;
@@ -571,7 +585,7 @@ void FanCurveEditorWidget::dragTo(const QPointF& position) {
     for (int idx : m_selectedIndices) {
         if (idx < 0 || idx >= m_points.size()) continue;
         double newDuty = m_dragStartDuties[idx] + deltaDuty;
-        newDuty = std::round(std::clamp(newDuty, 0.0, 100.0));
+        newDuty = snapDutyToMinNonZero(newDuty, m_minNonZeroDuty);
         m_points[idx].duty = newDuty;
     }
 

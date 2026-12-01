@@ -7,6 +7,7 @@
 #include <QDBusInterface>
 #include <QElapsedTimer>
 #include <QFrame>
+#include <QJsonObject>
 #include <QLabel>
 #include <QPointer>
 #include <QPushButton>
@@ -22,6 +23,7 @@
 #include "DashboardTab.hpp"
 #include "DetectLayout.hpp"
 #include "FanControlTab.hpp"
+#include "FanCurveEditorWidget.hpp"
 #include "FluentTheme.hpp"
 #include "KeyboardVisualizerWidget.hpp"
 #include "MainWindow.hpp"
@@ -259,6 +261,144 @@ private slots:
     tab.setWaterCoolerSupported( false );
     QVERIFY( !subTabs->isTabVisible( 1 ) );
     QVERIFY( !pollTimer->isActive() );
+  }
+
+  void testFanCurveEditorMinNonZeroDuty()
+  {
+    // Pure snapping math: 0% stays 0%, (0, 12.5%) snaps to 0% (zero-RPM), [12.5%, 25%) snaps to 25%, >=25% unchanged.
+    QCOMPARE( FanCurveEditorWidget::snapDutyToMinNonZero( 0.0, 25.0 ), 0.0 );
+    QCOMPARE( FanCurveEditorWidget::snapDutyToMinNonZero( 1.0, 25.0 ), 0.0 );
+    QCOMPARE( FanCurveEditorWidget::snapDutyToMinNonZero( 12.0, 25.0 ), 0.0 );
+    QCOMPARE( FanCurveEditorWidget::snapDutyToMinNonZero( 13.0, 25.0 ), 25.0 );
+    QCOMPARE( FanCurveEditorWidget::snapDutyToMinNonZero( 20.0, 25.0 ), 25.0 );
+    QCOMPARE( FanCurveEditorWidget::snapDutyToMinNonZero( 24.0, 25.0 ), 25.0 );
+    QCOMPARE( FanCurveEditorWidget::snapDutyToMinNonZero( 25.0, 25.0 ), 25.0 );
+    QCOMPARE( FanCurveEditorWidget::snapDutyToMinNonZero( 63.0, 25.0 ), 63.0 );
+    // Default (0.0) preserves 20% for standalone widgets.
+    QCOMPARE( FanCurveEditorWidget::snapDutyToMinNonZero( 20.0, 0.0 ), 20.0 );
+
+    // FanControlTab must configure 25% minimum non-zero duty on both CPU and GPU editors.
+    ProfileManager pm( nullptr );
+    FanControlTab tab( nullptr, &pm, false );
+    const auto editors = tab.findChildren< FanCurveEditorWidget * >();
+    int ecEditorsChecked = 0;
+    for ( FanCurveEditorWidget *ed : editors )
+    {
+      if ( ed->title() == QStringLiteral( "CPU Fan Curve" ) || ed->title() == QStringLiteral( "GPU Fan Curve" ) )
+      {
+        QCOMPARE( ed->minNonZeroDuty(), 25.0 );
+        ++ecEditorsChecked;
+      }
+    }
+    QCOMPARE( ecEditorsChecked, 2 );
+  }
+
+  void testBatterySettingsEndOnlyAndChargingProfileLabels()
+  {
+    BatterySettingsWidget widget( nullptr );
+    auto *modeCombo = widget.findChild< QComboBox * >( QStringLiteral( "globalChargingProfile" ) );
+    auto *limitCombo = widget.findChild< QComboBox * >( QStringLiteral( "globalChargeLimit" ) );
+    QVERIFY( modeCombo != nullptr );
+    QVERIFY( limitCombo != nullptr );
+
+    // X6AR55xY-style device: no start thresholds (0x07D0 absent), end thresholds present, 0x07A6 profiles present.
+    QVariantMap x6Data;
+    x6Data.insert( QStringLiteral( "GetChargingProfilesAvailable" ),
+                   QStringLiteral( R"(["high_capacity","balanced","stationary"])" ) );
+    x6Data.insert( QStringLiteral( "GetCurrentChargingProfile" ), QStringLiteral( "balanced" ) );
+    x6Data.insert( QStringLiteral( "GetChargingPrioritiesAvailable" ), QStringLiteral( "[]" ) );
+    x6Data.insert( QStringLiteral( "GetChargeStartAvailableThresholds" ), QStringLiteral( "[]" ) );
+    x6Data.insert( QStringLiteral( "GetChargeEndAvailableThresholds" ), QStringLiteral( "[80,90,100]" ) );
+    x6Data.insert( QStringLiteral( "GetChargeType" ), QStringLiteral( "Custom" ) );
+    x6Data.insert( QStringLiteral( "GetChargeStartThreshold" ), -1 );
+    x6Data.insert( QStringLiteral( "GetChargeEndThreshold" ), 80 );
+
+    widget.applyLoadedData( x6Data );
+
+    QCOMPARE( modeCombo->count(), 3 );
+    QCOMPARE( modeCombo->itemText( modeCombo->findData( QStringLiteral( "high_capacity" ) ) ),
+              QStringLiteral( "High Capacity (100%)" ) );
+    QCOMPARE( modeCombo->itemText( modeCombo->findData( QStringLiteral( "balanced" ) ) ),
+              QStringLiteral( "Balanced (~90%)" ) );
+    QCOMPARE( modeCombo->itemText( modeCombo->findData( QStringLiteral( "stationary" ) ) ),
+              QStringLiteral( "Stationary (~80%)" ) );
+    QCOMPARE( modeCombo->currentData().toString(), QStringLiteral( "balanced" ) );
+
+    // End-only labels must NOT display a start threshold range.
+    QCOMPARE( limitCombo->itemText( limitCombo->findData( QStringLiteral( "reduced" ) ) ),
+              QStringLiteral( "Reduced (90%)" ) );
+    QCOMPARE( limitCombo->itemText( limitCombo->findData( QStringLiteral( "stationary" ) ) ),
+              QStringLiteral( "Stationary (80%)" ) );
+    QCOMPARE( limitCombo->currentData().toString(), QStringLiteral( "stationary" ) );
+
+    // Device with both start and end thresholds retains start–end range labels.
+    QVariantMap dualData = x6Data;
+    dualData.insert( QStringLiteral( "GetChargeStartAvailableThresholds" ), QStringLiteral( "[40,60]" ) );
+    dualData.insert( QStringLiteral( "GetChargeStartThreshold" ), 60 );
+    dualData.insert( QStringLiteral( "GetChargeEndThreshold" ), 90 );
+    widget.applyLoadedData( dualData );
+    QCOMPARE( limitCombo->itemText( limitCombo->findData( QStringLiteral( "reduced" ) ) ),
+              QStringLiteral( "Reduced (60–90%)" ) );
+    QCOMPARE( limitCombo->itemText( limitCombo->findData( QStringLiteral( "stationary" ) ) ),
+              QStringLiteral( "Stationary (40–80%)" ) );
+    QCOMPARE( limitCombo->currentData().toString(), QStringLiteral( "reduced" ) );
+  }
+
+  void testMainWindowMuxDdsAndReadOnlyGating()
+  {
+    MainWindow win;
+    QVERIFY( win.m_muxBootModeCombo != nullptr );
+    QVERIFY( win.m_muxApplyButton != nullptr );
+    QVERIFY( win.m_muxStatusLabel != nullptr );
+    win.m_experimentalRisksAccepted = true;
+
+    // 1. Non-DDS X6AR55xY: supportsDds == false hides "dynamic"; writable == false makes controls read-only.
+    QJsonObject nonDdsRo;
+    nonDdsRo.insert( QStringLiteral( "available" ), true );
+    nonDdsRo.insert( QStringLiteral( "activeGpu" ), QStringLiteral( "dgpu" ) );
+    nonDdsRo.insert( QStringLiteral( "bootMode" ), QStringLiteral( "dgpu_only" ) );
+    nonDdsRo.insert( QStringLiteral( "supportsDds" ), false );
+    nonDdsRo.insert( QStringLiteral( "writable" ), false );
+    win.applyMuxStateJson( nonDdsRo );
+
+    QVERIFY( !win.m_muxSupportsDds );
+    QVERIFY( !win.m_muxWritable );
+    QCOMPARE( win.m_muxBootModeCombo->findData( QStringLiteral( "dynamic" ) ), -1 );
+    QCOMPARE( win.m_muxBootModeCombo->currentData().toString(), QStringLiteral( "dgpu_only" ) );
+    QVERIFY( !win.m_muxBootModeCombo->isEnabled() );
+    QVERIFY( !win.m_muxApplyButton->isEnabled() );
+    QVERIFY( win.m_muxStatusLabel->text().contains( QStringLiteral( "read-only" ), Qt::CaseInsensitive ) );
+
+    // 2. FirmwareManaged controlMode also forces read-only even if writable is omitted.
+    QJsonObject fwManaged;
+    fwManaged.insert( QStringLiteral( "available" ), true );
+    fwManaged.insert( QStringLiteral( "activeGpu" ), QStringLiteral( "igpu" ) );
+    fwManaged.insert( QStringLiteral( "bootMode" ), QStringLiteral( "mshybrid" ) );
+    fwManaged.insert( QStringLiteral( "supportsDds" ), true );
+    fwManaged.insert( QStringLiteral( "controlMode" ), QStringLiteral( "FirmwareManaged" ) );
+    win.applyMuxStateJson( fwManaged );
+
+    QVERIFY( win.m_muxSupportsDds );
+    QVERIFY( !win.m_muxWritable );
+    QCOMPARE( win.m_muxBootModeCombo->findData( QStringLiteral( "dynamic" ) ), 0 );
+    QVERIFY( !win.m_muxBootModeCombo->isEnabled() );
+    QVERIFY( !win.m_muxApplyButton->isEnabled() );
+    QVERIFY( win.m_muxStatusLabel->text().contains( QStringLiteral( "read-only" ), Qt::CaseInsensitive ) );
+
+    // 3. Writable DDS system restores "dynamic" and clears read-only label.
+    QJsonObject ddsRw;
+    ddsRw.insert( QStringLiteral( "available" ), true );
+    ddsRw.insert( QStringLiteral( "activeGpu" ), QStringLiteral( "dgpu" ) );
+    ddsRw.insert( QStringLiteral( "bootMode" ), QStringLiteral( "dynamic" ) );
+    ddsRw.insert( QStringLiteral( "supportsDds" ), true );
+    ddsRw.insert( QStringLiteral( "writable" ), true );
+    win.applyMuxStateJson( ddsRw );
+
+    QVERIFY( win.m_muxSupportsDds );
+    QVERIFY( win.m_muxWritable );
+    QCOMPARE( win.m_muxBootModeCombo->findData( QStringLiteral( "dynamic" ) ), 0 );
+    QCOMPARE( win.m_muxBootModeCombo->currentData().toString(), QStringLiteral( "dynamic" ) );
+    QVERIFY( !win.m_muxStatusLabel->text().contains( QStringLiteral( "read-only" ), Qt::CaseInsensitive ) );
   }
 };
 
