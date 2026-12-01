@@ -541,8 +541,7 @@ impl LiveUccdBackend {
         let chassis_cpu_vendor = ucc_hardware::CpuVendor::read_from_sysfs(deps.sysfs.as_ref());
         let mux_supports_dds =
             ucc_hardware::disambiguate_chassis_profile(&chassis_dmi, chassis_cpu_vendor, None)
-                .family
-                != ucc_hardware::ChassisFamily::IntelX6AR55xY;
+                .supports_dds;
         let (mut settings, recovered, has_persisted_config) = match preloaded {
             Some(cfg) => cfg,
             None => {
@@ -1152,8 +1151,9 @@ impl LiveUccdBackend {
     /// GPU power limits after profile switches, `PWUP` transitions, or system resume.
     pub(super) fn invalidate_nvml_power_caches(&self) {
         *self.lock_mutex(&self.nvidia_default_power_limit_w) = None;
-        // NOTE: Once `origin/hardening/v1.0-agent1` (`NvmlWrapper::invalidate_static_metadata_cache`)
-        // is merged into `hardening/v1.0-ga`, also invoke `nvml.invalidate_static_metadata_cache()` here.
+        if let Some(Some(nvml)) = self.nvml.get() {
+            nvml.invalidate_static_metadata_cache();
+        }
     }
 
     /// Restores persisted `usbSleepCharging` (`0x0767 BIT(4)`) via `PlatformBackend::set_usb_sleep_charging`.
