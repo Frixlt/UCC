@@ -1715,7 +1715,9 @@ impl LiveUccdBackend {
         }
         let _cooler_guard = self.lock_mutex(&self.cooler_controller);
         if enabled
-            && (self.write_aborted_by_shutdown() || self.cooler_suspending.load(Ordering::SeqCst))
+            && (self.write_aborted_by_shutdown()
+                || self.cooler_suspending.load(Ordering::SeqCst)
+                || !self.water_cooler_connected.load(Ordering::SeqCst))
         {
             return;
         }
@@ -1936,7 +1938,7 @@ pub async fn run_water_cooler_ble_loop(
                 }
                 res = tokio::time::timeout(
                     BLE_DISCOVER_TIMEOUT + Duration::from_secs(10),
-                    client.discover_and_connect(saved.as_ref(), 1, Duration::from_millis(250)),
+                    client.discover_and_connect(saved.as_ref(), 4, Duration::from_millis(250)),
                 ) => res,
             };
             match connect_res {

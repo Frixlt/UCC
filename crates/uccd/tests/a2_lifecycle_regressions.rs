@@ -635,6 +635,7 @@ fn mux_state_json_exposes_dds_capabilities_and_rejects_dynamic_on_non_dds_x6ar55
     assert_eq!(mux_json["available"], true);
     assert_eq!(mux_json["supportsDds"], false);
     assert_eq!(mux_json["writable"], true);
+    assert_eq!(mux_json["firmwareManaged"], false);
     let modes: Vec<&str> = mux_json["supportedModes"]
         .as_array()
         .expect("supportedModes array")
@@ -744,8 +745,14 @@ fn mux_state_json_supports_dds_on_amd_and_reports_unavailable_cleanly() {
     let tmp_amd = tempfile::tempdir().unwrap();
     let cfg_amd = tmp_amd.path().join("settings.json");
     let sysfs_amd = Arc::new(MockSysfs::new());
-    sysfs_amd.set_file(Path::new("/sys/class/dmi/id/board_name"), "X6FR5xxY\n");
-    sysfs_amd.set_file(Path::new("/proc/cpuinfo"), "vendor_id\t: AuthenticAMD\n");
+    sysfs_amd.set_file(
+        tmp_amd.path().join("sys/class/dmi/id/board_name"),
+        "X6FR5xxY\n",
+    );
+    sysfs_amd.set_file(
+        tmp_amd.path().join("proc/cpuinfo"),
+        "vendor_id\t: AuthenticAMD\n",
+    );
     let transport_amd = Arc::new(ucc_hardware::MockUwccTransport::chassis_0x1a_default());
     let platform_amd: Arc<dyn PlatformBackend> = Arc::new(ucc_hardware::UwccBackend::new(
         transport_amd,
@@ -771,6 +778,7 @@ fn mux_state_json_supports_dds_on_amd_and_reports_unavailable_cleanly() {
     assert_eq!(mux_amd["available"], true);
     assert_eq!(mux_amd["supportsDds"], true);
     assert_eq!(mux_amd["writable"], true);
+    assert_eq!(mux_amd["firmwareManaged"], false);
     let amd_modes: Vec<&str> = mux_amd["supportedModes"]
         .as_array()
         .expect("supportedModes")
@@ -787,7 +795,33 @@ fn mux_state_json_supports_dds_on_amd_and_reports_unavailable_cleanly() {
         serde_json::from_str(&backend_nomux.get_mux_state_json()).expect("valid no-mux JSON");
     assert_eq!(mux_none["available"], false);
     assert_eq!(mux_none["writable"], false);
+    assert_eq!(mux_none["firmwareManaged"], false);
     assert_eq!(mux_none["supportedModes"], serde_json::json!([]));
+
+    // 3. Unsupported vendor backend rejects MUX writes even if transport reports MUX available.
+    let tmp_unsup = tempfile::tempdir().unwrap();
+    let cfg_unsup = tmp_unsup.path().join("settings.json");
+    let platform_unsup = Arc::new(MockPlatformBackend::new(
+        ucc_hardware::PlatformCapabilities::default(),
+    ));
+    let backend_unsup = LiveUccdBackend::new(UccdDependencies {
+        device_name: "UnsupportedDevice".into(),
+        platform: platform_unsup,
+        sysfs: Arc::new(MockSysfs::new()),
+        lighting_transport: Arc::new(MockLightingTransport::default()),
+        config_manager: ConfigManager::with_custom_path(cfg_unsup),
+        sys_root: tmp_unsup.path().to_path_buf(),
+        telemetry_config: TelemetryConfig {
+            sys_root: tmp_unsup.path().to_path_buf(),
+            ..Default::default()
+        },
+        power_devices: PowerDeviceController::default(),
+        lid_policy: LidPolicyConfig::default(),
+    });
+    assert!(
+        !backend_unsup.set_mux_boot_mode("dgpu_only"),
+        "unsupported vendor backend must reject MUX boot mode writes"
+    );
 }
 
 #[test]
@@ -909,9 +943,11 @@ fn in_flight_charging_baseline_prevents_uncommitted_direct_write_leak_and_phase3
 
     struct GatedChargingSysfs {
         inner: Arc<MockSysfs>,
-        gate_write_val: String,
-        entered_tx: Mutex<Option<mpsc::Sender<()>>>,
-        release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+        direct_entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+        direct_release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+        profile_phase2d_tx: Mutex<Option<mpsc::Sender<()>>>,
+        profile_phase2d_release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+        end_writes: std::sync::atomic::AtomicUsize,
     }
 
     impl ucc_hardware::Sysfs for GatedChargingSysfs {
@@ -926,13 +962,29 @@ fn in_flight_charging_baseline_prevents_uncommitted_direct_write_leak_and_phase3
                 }
             }
             if path.file_name().and_then(|n| n.to_str()) == Some("charge_control_end_threshold")
-                && value.trim() == self.gate_write_val
+                && value.trim() == "80"
             {
-                if let Some(tx) = self.entered_tx.lock().unwrap().take() {
-                    let _ = tx.send(());
-                }
-                if let Some(rx) = self.release_rx.lock().unwrap().take() {
-                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                let nth = self
+                    .end_writes
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if nth == 0 {
+                    // Direct setter A pauses right after writing uncommitted 80.
+                    if let Some(tx) = self.direct_entered_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.direct_release_rx.lock().unwrap().take() {
+                        let _ = rx.recv_timeout(Duration::from_secs(5));
+                    }
+                } else if nth == 1 {
+                    // Profile apply Phase 2d wrote 80 even though sysfs already read 80
+                    // (proving has_inflight_end prevented skipping); pause before Phase 3 so
+                    // we can dirty brightness via direct setter.
+                    if let Some(tx) = self.profile_phase2d_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.profile_phase2d_release_rx.lock().unwrap().take() {
+                        let _ = rx.recv_timeout(Duration::from_secs(5));
+                    }
                 }
             }
             res
@@ -957,13 +1009,17 @@ fn in_flight_charging_baseline_prevents_uncommitted_direct_write_leak_and_phase3
     inner_sysfs.set_file(bl_dir.join("brightness"), "50\n");
     inner_sysfs.set_file(bl_dir.join("actual_brightness"), "50\n");
 
-    let (entered_tx, entered_rx) = mpsc::channel();
-    let (release_tx, release_rx) = mpsc::channel();
+    let (direct_entered_tx, direct_entered_rx) = mpsc::channel();
+    let (direct_release_tx, direct_release_rx) = mpsc::channel();
+    let (p2d_tx, p2d_rx) = mpsc::channel();
+    let (p2d_release_tx, p2d_release_rx) = mpsc::channel();
     let gated_sysfs = Arc::new(GatedChargingSysfs {
         inner: Arc::clone(&inner_sysfs),
-        gate_write_val: "80".to_string(),
-        entered_tx: Mutex::new(Some(entered_tx)),
-        release_rx: Mutex::new(Some(release_rx)),
+        direct_entered_tx: Mutex::new(Some(direct_entered_tx)),
+        direct_release_rx: Mutex::new(Some(direct_release_rx)),
+        profile_phase2d_tx: Mutex::new(Some(p2d_tx)),
+        profile_phase2d_release_rx: Mutex::new(Some(p2d_release_rx)),
+        end_writes: std::sync::atomic::AtomicUsize::new(0),
     });
 
     let platform = Arc::new(MockPlatformBackend::uniwill_default());
@@ -986,37 +1042,55 @@ fn in_flight_charging_baseline_prevents_uncommitted_direct_write_leak_and_phase3
     // Thread A: direct charging write to 80, paused right after mutating sysfs (uncommitted).
     let b_a = Arc::clone(&backend);
     let handle_a = std::thread::spawn(move || b_a.set_charge_end_threshold(80));
-    entered_rx
+    direct_entered_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("direct write A must hit sysfs gate");
 
-    // While A holds sysfs at uncommitted 80, run a profile apply that mutates brightness + webcam
-    // and charging (90), and concurrently dirty brightness via direct setter before Phase 3.
+    // Profile P targets the SAME charging value (80) as uncommitted A (exercising has_inflight_end
+    // no-skip) plus brightness 75 and webcam true.
     let mut prof = ucc_config::default_high_performance_profile();
     prof.id = "p_phase3".to_string();
     prof.name = "Phase3".to_string();
-    prof.charging.end_threshold = Some(90);
+    prof.charging.end_threshold = Some(80);
     prof.display.use_brightness = true;
     prof.display.brightness = 75;
     prof.webcam.use_status = true;
     prof.webcam.status = true;
     let prof_json = serde_json::to_string(&prof).expect("serialize");
 
-    // Trigger profile apply (will succeed and supersede direct write A), then release A.
     let b_p = Arc::clone(&backend);
     let handle_p = std::thread::spawn(move || b_p.apply_profile(&prof_json));
-    let _ = release_tx.send(());
+    // Wait until Profile P finishes Phase 2c (brightness=75) and enters Phase 2d (end_threshold=80).
+    p2d_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("profile P must execute Phase 2d write under has_inflight_end");
 
-    let _ = handle_a.join().expect("join A");
-    assert!(handle_p.join().expect("join profile"));
-    assert_eq!(
-        inner_sysfs.read(&end_path).unwrap().trim(),
-        "90",
-        "winning profile charging threshold (90) must not be clobbered by superseded direct setter A"
-    );
+    // Dirty brightness via direct setter between Phase 2c and Phase 3 commit.
+    assert!(backend.set_display_brightness(30));
     assert_eq!(
         inner_sysfs.read(&bl_dir.join("brightness")).unwrap().trim(),
-        "75"
+        "30"
+    );
+
+    // Let Profile P finish Phase 3 (re-applying dirty brightness back to 75 and committing 80).
+    let _ = p2d_release_tx.send(());
+    assert!(handle_p.join().expect("join profile"));
+    assert_eq!(
+        inner_sysfs.read(&bl_dir.join("brightness")).unwrap().trim(),
+        "75",
+        "Phase 3 must re-apply brightness after concurrent direct write dirtied it"
+    );
+
+    // Now release Thread A; it must observe supersession and return false without clobbering 80.
+    let _ = direct_release_tx.send(());
+    assert!(
+        !handle_a.join().expect("join A"),
+        "superseded direct charging setter A must return false"
+    );
+    assert_eq!(
+        inner_sysfs.read(&end_path).unwrap().trim(),
+        "80",
+        "winning profile charging threshold (80) must remain intact after superseded setter A exits"
     );
 }
 

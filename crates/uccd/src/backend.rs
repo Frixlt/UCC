@@ -383,6 +383,19 @@ impl Drop for InFlightTxGuard<'_> {
             .lock_mutex(&self.backend.in_flight_dynamic_boost_baselines);
         dbs.retain(|(id, _)| *id != self.tx_id);
         drop(dbs);
+        let charging_key = self.tx_id | (1u64 << 63);
+        let mut ch = self
+            .backend
+            .lock_mutex(&self.backend.in_flight_charging_baselines);
+        ch.start_threshold.retain(|(k, _)| *k != charging_key);
+        ch.end_threshold.retain(|(k, _)| *k != charging_key);
+        ch.charge_type.retain(|(k, _)| *k != charging_key);
+        ch.charging_profile.retain(|(k, _)| *k != charging_key);
+        ch.charging_priority.retain(|(k, _)| *k != charging_key);
+        drop(ch);
+        self.backend
+            .charging_write_seq
+            .fetch_add(1, Ordering::SeqCst);
         self.backend.tdp_write_seq.fetch_add(1, Ordering::SeqCst);
         self.backend.odm_write_seq.fetch_add(1, Ordering::SeqCst);
         self.backend.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);

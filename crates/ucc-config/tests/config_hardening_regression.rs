@@ -645,3 +645,24 @@ fn load_and_recovery_reject_symlink_targets_with_permission_denied() {
         "restore_from_backup must not follow symlink backup"
     );
 }
+
+#[test]
+fn validate_settings_rejects_extra_shadowing_known_settings_keys() {
+    for reserved in [
+        "platformBackend",
+        "experimental",
+        "stateMap",
+        "chargeEndThreshold",
+    ] {
+        let mut settings = ucc_config::create_default_settings();
+        settings
+            .extra
+            .insert(reserved.to_string(), serde_json::json!("shadow"));
+        let err = ConfigManager::validate_settings(&settings)
+            .expect_err("settings.extra shadowing known key must be rejected");
+        assert!(
+            err.to_string().contains(reserved),
+            "error should mention {reserved}, got: {err}"
+        );
+    }
+}
