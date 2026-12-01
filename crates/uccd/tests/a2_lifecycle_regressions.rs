@@ -1019,3 +1019,63 @@ fn in_flight_charging_baseline_prevents_uncommitted_direct_write_leak_and_phase3
         "75"
     );
 }
+
+#[test]
+fn sync_water_cooler_pwup_uses_ec_read_pwup_level_and_clears_on_disconnect() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("settings.json");
+    let platform = Arc::new(MockPlatformBackend::uniwill_default());
+    // Seed EC-published PWUP level (e.g. 0x07C7 BIT(4..2) == 5).
+    platform.set_pwup(true, 5).expect("seed mock pwup level");
+    platform.clear_journal();
+
+    let backend = LiveUccdBackend::new(UccdDependencies {
+        device_name: "TestPwupLevel".into(),
+        platform: Arc::clone(&platform) as Arc<dyn PlatformBackend>,
+        sysfs: Arc::new(MockSysfs::new()),
+        lighting_transport: Arc::new(MockLightingTransport::default()),
+        config_manager: ConfigManager::with_custom_path(cfg_path),
+        sys_root: tmp.path().to_path_buf(),
+        telemetry_config: TelemetryConfig {
+            sys_root: tmp.path().to_path_buf(),
+            ..Default::default()
+        },
+        power_devices: PowerDeviceController::default(),
+        lid_policy: LidPolicyConfig::default(),
+    });
+    backend.activate_hardware();
+    platform.clear_journal();
+
+    backend.set_cooler_connected_state(true);
+    let journal = platform.journal();
+    assert!(
+        journal.contains(&ucc_hardware::PlatformWrite::SetPwup {
+            enable: true,
+            level: 5,
+        }),
+        "expected SetPwup(true, 5) from read_pwup_level(), got {journal:?}"
+    );
+
+    platform.clear_journal();
+    backend.set_cooler_connected_state(false);
+    let journal = platform.journal();
+    assert!(
+        journal.contains(&ucc_hardware::PlatformWrite::SetPwup {
+            enable: false,
+            level: 0,
+        }),
+        "expected SetPwup(false, 0) on disconnect, got {journal:?}"
+    );
+
+    // Reconnecting after disconnect (mock pwup_level == 0) must fall back to level 1 (never 0).
+    platform.clear_journal();
+    backend.set_cooler_connected_state(true);
+    let journal = platform.journal();
+    assert!(
+        journal.contains(&ucc_hardware::PlatformWrite::SetPwup {
+            enable: true,
+            level: 1,
+        }),
+        "expected SetPwup(true, 1) fallback when read_pwup_level() returns 0, got {journal:?}"
+    );
+}

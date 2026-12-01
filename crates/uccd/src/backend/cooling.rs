@@ -1719,14 +1719,34 @@ impl LiveUccdBackend {
         {
             return;
         }
-        match self.platform.set_pwup(enabled, u32::from(enabled)) {
+        let level = if enabled {
+            match self.platform.read_pwup_level() {
+                Ok(raw) if raw > 0 => raw.min(ucc_hardware::uwcc::uapi::UWCC_PWUP_MAX_LEVEL),
+                Ok(_) | Err(ucc_hardware::PlatformError::Unsupported(_)) => 1,
+                Err(err) => {
+                    debug!(
+                        "Failed to read EC PWUP level (0x07C7 BIT(4..2)), falling back to level 1: {err}"
+                    );
+                    1
+                }
+            }
+        } else {
+            0
+        };
+        match self.platform.set_pwup(enabled, level) {
             Ok(()) => {
                 self.invalidate_nvml_power_caches();
-                debug!(enabled, "Updated platform PWUP state for water cooler");
+                debug!(
+                    enabled,
+                    level, "Updated platform PWUP state for water cooler"
+                );
             }
             Err(ucc_hardware::PlatformError::Unsupported(_)) => {}
             Err(err) => {
-                warn!(enabled, "Failed to update platform PWUP state: {err}");
+                warn!(
+                    enabled,
+                    level, "Failed to update platform PWUP state: {err}"
+                );
             }
         }
     }
