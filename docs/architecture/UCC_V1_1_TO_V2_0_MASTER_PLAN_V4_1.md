@@ -62,6 +62,8 @@ pub enum WriteState {
     OutcomeUnknown,       // Timeout / потеря ответа / обрыв связи — возможна частичная мутация!
     CompensationPending,  // Запрошен условный откат
     Compensated,          // Откат подтверждён
+    CompensationUnknown,  // Timeout / потеря ответа при самом откате — исход компенсации неизвестен
+    CompensationFailed,   // Явный отказ компенсации
 }
 
 pub struct JournalEntry {
@@ -74,7 +76,7 @@ pub struct JournalEntry {
 }
 ```
 
-- **Правило отката:** при ошибке/timeout записи в состоянии `Dispatched` переходят в `OutcomeUnknown`. `start_rollback()` обязан компенсировать **и `ConfirmedApplied`, и `OutcomeUnknown`** (либо перевести домен в `Degraded { mode_reapply_pending: true }` при отказе компенсации), проверяя `expected_resource_rev` (условная компенсация, чтобы старый rollback не перезаписал новое действие пользователя).
+- **Правило отката и read-before-compensate:** при ошибке/timeout записи в состоянии `Dispatched` переходят в `OutcomeUnknown`. `start_rollback()` обязан компенсировать **и `ConfirmedApplied`, и `OutcomeUnknown`**, причём (а) проверять `expected_resource_rev` (защита от софтовых гонок) **и** (б) **перечитывать фактическое значение регистра EC перед записью `baseline_value`**, чтобы не затереть автономную термальную реакцию самого EC. Неудача или timeout самой компенсации переводит запись в `CompensationFailed` / `CompensationUnknown`, а домен — в `Degraded { mode_reapply_pending: true }`.
 
 ### 2.2. Формальные контракты `ExecutionPorts` (`P0-05`)
 
@@ -88,10 +90,16 @@ pub enum DispatchReject {
     RuntimeShuttingDown,
 }
 
+pub enum OpDeadline {
+    Awake(AwakeDeadline),       // По умолчанию для EC/пользовательских операций (не тикает в S3)
+    Boot(BootDeadline),         // Для таймеров, переживающих сон (heartbeat, EC power-domain)
+    Calendar(CalendarDeadline), // Для настенных расписаний / lease-истечений
+}
+
 pub struct OpReceipt {
     pub op_id: OpId,              // Глобально монотонный ID операции
     pub owner_generation: u64,    // Fencing token владельца
-    pub deadline: BootDeadline,   // Типизированный дедлайн (P1-01)
+    pub deadline: OpDeadline,     // Явная ось дедлайна (P1-01)
 }
 
 pub trait CommandPort: Send + Sync {
@@ -103,14 +111,15 @@ pub trait CommandPort: Send + Sync {
 }
 ```
 
+- **Правило осей дедлайнов и `PrepareForSleep`:** EC-записи и интерактивные операции используют `OpDeadline::Awake` (не протухают из-за сна S3); при `PrepareForSleep` все `NotStarted` операции отменяются (`Cancelled`), активные `InFlight` дренируются до таймаута `Suspending`, и только не завершившиеся до сна переходят в `OutcomeUnknown` (исключая массовый ложный `OutcomeUnknown` на `Resume`).
 - **Обязательные инварианты `ExecutionPorts`:** повторная проверка авторизации (`reauthorization`) непосредственно перед аппаратным исполнением; проверка `resource_rev` + `owner_generation`; запрет передачи владения новому исполнителю, пока старый способен совершить запись (`fencing`); детерминированная обработка поздних ответов (`LateCompletion` после timeout); независимая реакция Safety Plane (`kernel/uwcc-rs` dead-man!) при отказе управляющего runtime.
 
 ### 2.3. Отказобезопасность вне `uccd`: Kernel Dead-Man Switch (`kernel/uwcc-rs`, M16.1)
 
 - В `kernel/uwcc-rs/src/acpi_shim.c` (`.open = uwcc_dev_open` L777, `.release = uwcc_dev_release` L796) и `uwcc_rs.rs` вводится kernel-level dead-man switch:
-  1. При входе в ручной режим вентиляторов драйвер фиксирует владельца `filp` и взводит `delayed_work` (`T_deadman = 15 s`, настраивается `5..30 s`).
-  2. При `SIGKILL`/OOM/падении `uccd` ядро гарантированно вызывает `uwcc_dev_release` и **самостоятельно выполняет EC-триаду возврата вентиляторов в `auto`** под `uwcc_ec_lock`.
-  3. При зависании `uccd` без закрытия `fd` истечение heartbeat (`UWCC_IOC_HEARTBEAT`) запускает ту же триаду возврата в `auto` и переводит сессию в `DEADMAN_TRIPPED`.
+  1. При входе в ручной режим вентиляторов драйвер фиксирует владельца `filp` и взводит `delayed_work` (`T_deadman = 15 s`, настраивается `5..30 s`). Все открытия `/dev/uwcc` в userspace обязаны выставлять **`O_CLOEXEC`** (чтобы наследование `fd` через `fork`/`exec` не удерживало `filp` открытым).
+  2. При закрытии последней ссылки на `filp` (штатный выход, `SIGKILL`/OOM без унаследованных дескрипторов) ядро вызывает `uwcc_dev_release`; если же `fd` унаследован живым потомком, страхующим контуром срабатывает heartbeat-таймаут (`T_deadman`), что обязательно проверяется отдельным тестом `Crash-Sweep` («убить родителя при живом потомке с открытым `fd`»).
+  3. **Защита от deadlock на `uwcc_ec_lock` (`DEFINE_MUTEX`):** `delayed_work` и `uwcc_dev_release` **не блокируются безусловно** на `mutex_lock(&uwcc_ec_lock)`: используется `mutex_trylock(&uwcc_ec_lock)` с ограниченным повтором/backoff и жёстким ограничением времени удержания лока в `ioctl`; при неуспехе захвата (зависший ACPI-вызов в `D-state`) выставляется атомарный флаг `DEADMAN_TRIPPED` (блокирующий дальнейшие записи) и выполняется аварийная ре-попытка/эскалация по освобождению шины (с честной фиксацией предела гарантий при неразблокируемом `D-state` внутри ACPICA).
 - На Windows (`ADR-06`): отдельный легковесный watchdog в JobObject; для ручного режима вентиляторов действует жёсткое правило fail-closed — **либо аппаратно подтверждённый на HIL таймаут автовозврата EC, либо явный запрет ручного режима вентиляторов на Windows до появления kernel-драйвера / GA** (без недоказанных обещаний «аппаратного failsafe»).
 
 ### 2.4. Причинность Multi-Rate Simulation и независимый EC Power Domain (`P0-02`)
@@ -131,7 +140,7 @@ sequenceDiagram
 - **Устранение ошибки причинности:** EC возвращает список **событий актуаторов с точными временными метками** (`TimestampedActuatorEvent { boot_ns, change }`). Physical Plant разбивает шаг интегрирования по каждой метке — изменение PWM на 9-й мс никогда не применяется задним числом к интервалу `0..9 мс`.
 - **Независимый `EcPowerDomain`:** состояние питания EC (`Active`, `LowPowerTick`, `Off`) отделено от состояния CPU хоста (`S0`, `S0ix` с `DRIPS`-пробуждениями, `S3`, `S4` с сохранением/восстановлением памяти процессов, `S5`, `G3`). В `S0ix`/`S3` EC продолжает автономно исполняться по `BootClock`.
 - **Нормальное завершение кванта:** исчерпание бюджета инструкций всегда возвращает `StepOutcome::QuantumExhausted` (никогда `Poisoned` / watchdog reset!).
-- **Типизированная шина и численная семантика (`P1-02`):** `BusAddress { space: AddressSpace::{Code, InternalData, ExternalData, Sfr, Mmio, Linear}, offset: u32 }`. Для кросс-архитектурного детерминизма Mode A (`x86_64` / `aarch64`) фиксируется не только формат сериализации, но и численная семантика интегратора (фиксированный порядок суммирования, `f64` без FMA-контракции `-C target-feature=-fma` или единый детерминированный fixed-point/IEEE-754 профиль).
+- **Типизированная шина и численная семантика (`P1-02`):** `BusAddress { space: AddressSpace::{Code, InternalData, ExternalData, Sfr, Mmio, Linear}, offset: u32 }`. Для кросс-архитектурного bit-exact детерминизма Mode A (`x86_64` / `aarch64`) фиксируются: (а) фиксированный порядок суммирования; (б) вычисление трансцендентных функций (`exp`, `pow`, `ln`) исключительно через закреплённую версию pure-Rust крейта `libm` (или fixed-point профиль) вместо системной `glibc`/`musl` `libm`, дающей расхождение в младших битах между архитектурами; (в) явные параметры итерационного решателя Backward Euler (`abs_tol = 1e-9`, `rel_tol = 1e-9`, `max_iters = 32`).
 
 ### 2.5. Единый канонический `WorldSnapshot` (`P0-04`)
 
@@ -148,7 +157,7 @@ sequenceDiagram
 | `session_state` | Активные `Lease`, `owner_generation`, идентификаторы клиентов/сессий |
 | `oracle_state` | Незавершённые проверки временных инвариантов (`Bounded Response` окна) |
 
-- **Правило снятия снимка посреди транзакции:** `SnapshotBuilder` делает снимок на границе микрошага планировщика, сохраняя все `Dispatched` effects в `execution_state`; при `restore()` создаётся **новый экземпляр `SimRuntime`** (без отката монотонных часов назад).
+- **Правило снятия снимка посреди транзакции:** `SnapshotBuilder` делает снимок на границе микрошага планировщика, сохраняя все `Dispatched` effects в `execution_state`; при `restore()` создаётся **новый экземпляр `SimRuntime`**, в котором **`SimClock` (все 3 виртуальные оси) восстанавливается точно из секции `scheduler_state` снапшота** для bit-exact воспроизведения Mode A; запрет отката назад относится исключительно к реальным монотонным часам хоста.
 - **Хэширование:** `SHA-256` (`sha2`) — единственный стандарт для криптографической целостности снапшотов, профилей и прошивок (разнобой с `BLAKE3` устранён).
 
 ### 2.6. Единый Clean-Room `HardwareSpec` → Codegen, строгий `Trusted E6 Registry` (`P0-03`) и 4-сторонний Oracle
@@ -167,7 +176,7 @@ sequenceDiagram
    }
    ```
    - **Подпись, обновление и отзыв:** `SHA-256` проверяет только целостность; `Trusted E6 Registry` (`specs/e6-registry.toml`) подписывается **Ed25519** (с ротацией `key_id`), распространяется в подписанном бандле обновлений с **монотонным `registry_epoch` (anti-rollback)** и списком отзывов `revocations.json` (без ложных обещаний «мгновенного отзыва» в оффлайн-бинарнике без доставки обновления).
-3. **4-сторонний независимый Safety Oracle и 5-исходный `Verdict`:** `ProductionUcc` × `HardwareSpec (Behavioral)` × `IndependentSafetyContract` (отдельный источник по даташитам/физическим пределам) × `HilEvidence`. Оракул сохраняет результат **по каждому инварианту отдельно** (`P1-06`), не теряя детали при агрегации в `Verdict::{Pass, Fail, Inconclusive, Unsupported, InfrastructureError}`.
+3. **4-сторонний независимый Safety Oracle и 5-исходный `Verdict`:** `ProductionUcc` × `HardwareSpec (Behavioral)` × `IndependentSafetyContract` × `HilEvidence`. Для реальной эпистемической независимости `IndependentSafetyContract` живёт в отдельном крейте без зависимости от `HardwareSpec` и `validation.rs`, выводится исключительно из даташитов и физических пределов (термопотолок, запрет `V12`, `CTR = 200`, `PWUP ≤ 7`, запретная зона I2C `0x0F60..0x0FA0`), а CI-линтер проверяет отсутствие импортов/копирования констант из `HardwareSpec`. Оракул сохраняет результат **по каждому инварианту отдельно** (`P1-06`), не теряя детали при агрегации в `Verdict::{Pass, Fail, Inconclusive, Unsupported, InfrastructureError}`.
 
 ---
 
@@ -189,14 +198,14 @@ sequenceDiagram
   - `Mode A (Deterministic Replay)`: единственное место с побитовым детерминизмом (`WorldSnapshot`).
   - `Mode B (Concurrent Replay)`: семантическое воспроизведение и `restart-and-replay` от контрольной точки (не обещает bit-exact планирования OS-потоков!).
   - `Mode C (Hardware Trace Replay / RecordReplayBackend)`: **opt-in** кольцевой «чёрный ящик» в production `uccd` (`≤ 256 KiB`, `0` оверхеда при отключении, privacy-скраббинг), явная обработка неполных трасс и переполнения буфера (`TraceGap`), безопасная валидация при импорте недоверенных файлов.
-  - **`Version Differential Runner`**: сравнивает старый многопоточный `v1.0` и новый `M16` через **реальные адаптеры Mode B** (без иллюзии запуска `v1.0` в Mode A).
+  - **`Version Differential Runner`**: сравнивает старый многопоточный `v1.0` и новый `M16` через **реальные адаптеры Mode B** (без иллюзии запуска `v1.0` в Mode A) по явному отношению эквивалентности: сравниваются (а) установившееся итоговое состояние EC/sysfs/D-Bus после окна стабилизации `Δt ≤ 500 ms`, (б) множество пройденных safety-инвариантов и (в) итоговые проекции state-сигналов D-Bus (без требования побитового совпадения промежуточного порядка конкурирующих событий).
 - **5-уровневая OS-виртуализация и границы доверия (`P1-07..09`):**
-  1. `Trait Injection` (Mode A) → 2. `Isolated ABI` (полноценная эмуляция обнаружения через `sysfs`/`udev` и Windows `PnP`, без фейкового `readlink` и без `AllowAllAuthorizer`) → 3. `Full OS VM` (Linux KVM / Windows VM) → 4. `Driver-in-VM` (реальный `kernel/uwcc-rs`, виртуальный ACPI/WMI `INOU0000` AML + IRQ/event injection через опциональный QEMU/QTest адаптер) → 5. **Независимый HIL Gate** (обязательный для физического **D3cold, Slint GPU/compositor, охлаждения и Windows**).
+  1. `Trait Injection` (Mode A) → 2. `Isolated ABI` (полноценная эмуляция обнаружения через `sysfs`/`udev` и Windows `PnP`, без фейкового `readlink` и без `AllowAllAuthorizer`) → 3. `Full OS VM` (Linux KVM / Windows VM) → 4. `Driver-in-VM` (реальный `kernel/uwcc-rs` + двухконтурный `INOU0000` AML: clean-room open-source ASL/AML-стаб в `tools/` для Public CI и реальный вендорский DSDT только локально через `UCC_LOCAL_DSDT`, без коммита в Git + IRQ/event injection через опциональный QEMU/QTest адаптер) → 5. **Независимый HIL Gate** (обязательный для физического **D3cold, Slint GPU/compositor, охлаждения и Windows**).
   - Неотключаемая OS-песочница (`Bubblewrap`/namespaces/`seccomp`, Windows `AppContainer`/`JobObject`) на весь firmware-пайплайн (`Extractor`, `Analyzer` с закреплёнными версиями Ghidra/JDK/`iasl`, `ISA VM Worker`), ограничение доверия к управляющему IPC самого стенда (`P1-11`), и раздельный **`Model Coverage`** (`P1-12`: покрытие симулятора vs firmware vs UCC vs подтверждённых аппаратных возможностей).
 - **Staged Rollout, Threat Model и Timeboxes (закрытие критериев 10/10):**
-  - *Поэтапная раскатка и Halt-сигнал:* каждый минорный/мажорный релиз проходит `Pre-release (rc)` → `Canary (7 дней)` → `GA`; релиз немедленно останавливается (halt) при любом P0/термальном инциденте, росте `HardwareHealth::Poisoned`/`OutcomeUnknown` в opt-in `SimTrace`/Black-Box отчётах или красном `HIL Gate`.
+  - *Поэтапная раскатка и Halt-сигнал:* каждый минорный/мажорный релиз проходит `Pre-release (rc)` → `Canary (≥ 7 дней)` → `GA`. Чтобы избежать «слепой тишины» при малом числе opt-in участников, добавляются: (а) пассивный локальный счётчик `OutcomeUnknown`/`Poisoned` в журнале с явным баннером/кнопкой «Сообщить о проблеме» в GUI/CLI, и (б) критерий минимальной выборки (минимум подтверждённых активных установок/дней + прохождение локального HIL-чеклиста) до промоушена в GA. Halt-сигнал: любой P0/термальный инцидент, воспроизведённый `Poisoned`/`OutcomeUnknown` или красный `HIL Gate`.
   - *Явная модель угроз (Threat Model) стенда и плагинов:* (1) недоверенный дамп прошивки (`ucc-fw-ingest`/Ghidra/`iasl` строго в неотключаемой OS-песочнице без сети); (2) недоверенный плагин M17 (нет доступа к системному/сессионному D-Bus и Named Pipe, только подписанный манифест); (3) локальный непривилегированный процесс на хосте (Polkit/SDDL + `O_NOFOLLOW` + per-UID квоты); (4) скомпрометированный IPC-клиент стенда (`P1-11`: лимит размера/глубины JSON, запрет доступа к файловой системе хоста).
-  - *Бюджеты времени (ориентиры):* Phase 0a — `1–2 недели`, Phase 0b (Feasibility Spike) — жёсткий timebox `5 дней` (Go/No-Go), Phase 1 — `2–3 недели`, Phase 2–3 — `4–6 недель`.
+  - *Бюджеты времени (реалистичные ориентиры):* Phase 0a — `3–4 недели` (отдельно Kernel Dead-Man Switch с `O_CLOEXEC`/`trylock`-тестами и поэтапный рефактор `Clock`: сначала инвентаризация ~277 вызовов `Instant::now()` с выделением state-влияющих точек от логов), Phase 0b (Feasibility Spike) — жёсткий timebox `5 дней` (Go/No-Go), Phase 1 — `2–3 недели`, Phase 2–3 — `4–6 недель`.
 - **Дисциплина объёма:** ровно **2 версионируемые схемы** (`HardwareSpec v1` + `SimTrace v1`), один CLI **`ucc-stand`** в `tools/Cargo.toml` (MSRV инструментов независим от `1.89` и учитывает требования Slint ≥ 1.92 уже к `v1.2.0`), **Ratatui TUI** + опциональный Slint Stand GUI / реальный `ucc-gui` (с полным отказом от дублирования логики), kill-критерий ≥ 1 пойманный реальный баг на фазу, `cargo-vet` + подписанные релизы.
 
 ---
@@ -207,7 +216,7 @@ sequenceDiagram
 
 ### Реестр ADR (`ADR-01`..`ADR-18`)
 
-*(Файлы `ADR-01`..`ADR-06` уже лежат в `docs/rust/execution/decisions/`; отдельные файлы `ADR-07`..`ADR-18` материализуются на старте M16.0 из канонического реестра ниже.)*
+*(Файлы `ADR-01`..`ADR-06` уже лежат в `docs/rust/execution/decisions/`; **`ADR-15` и `ADR-16`** материализуются в **Phase 0a до написания кода** Dead-Man Switch и `Clock`, а остальные `ADR-07`..`ADR-14`, `ADR-17`..`ADR-18` — на старте M16.0.)*
 
 - `ADR-01`..`ADR-06`: приняты (`v1.0`: Qt6 [переходный], акторы, Rust SNI tray, D3cold, `uwcc-rs`, Windows L1–L6).
 - `ADR-07`..`ADR-13`: `M16` (`ucc-contracts`, `UccdFacade`, `StateStore`, `ProfileTxEngine`, `LeaseManager`, `HardwareArbiter`, Zone 1/2 M17–M19).
@@ -221,7 +230,7 @@ sequenceDiagram
 
 | Фаза | Релиз | Содержание (канонический порядок) | Kill-критерий выхода |
 | --- | --- | --- | --- |
-| **Phase 0a** | `v1.1.0-pre.1` | **Core Safety & Pre-M16 (`1–2 нед.`):** (1) **Kernel Dead-Man Switch** в `kernel/uwcc-rs`; (2) рефактор `Clock` (замена `std::time::Instant` на `AwakeInstant`/`BootInstant`/`CalendarTimestamp`); (3) создание `tools/Cargo.toml` с `proptest` + `stateright` на `ProfileTxEngine`/`LeaseManager` и `specs/`; (4) 1 реальный `Controller` M16 в Mode A. | Dead-man возвращает EC в `auto` при `SIGKILL`; `Clock` сериализуем; `stateright`/`proptest` зелёные; 1 контроллер работает в Mode A. |
+| **Phase 0a** | `v1.1.0-pre.1` | **Core Safety & Pre-M16 (`3–4 нед.`):** (1) материализация `ADR-15`/`ADR-16`; (2) **Kernel Dead-Man Switch** в `kernel/uwcc-rs` (`O_CLOEXEC`, `mutex_trylock` + тест унаследованного `fd`); (3) инвентаризация `Instant::now()` (state vs логи) и рефактор `Clock` на `Awake`/`Boot`/`Calendar`; (4) `tools/Cargo.toml` (`proptest` + `stateright` на `ProfileTxEngine`/`LeaseManager`) и `specs/`; (5) 1 реальный `Controller` M16 в Mode A. | `ADR-15`/`ADR-16` в репо; Dead-man возвращает EC в `auto` при `SIGKILL` и при унаследованном `fd`; state-критичный `Clock` сериализуем; `stateright`/`proptest` зелёные; 1 контроллер работает в Mode A. |
 | **Phase 0b** | `v1.1.0-pre.2` | **Feasibility Spike (жёсткий timebox `5 дней`):** (1) прототип `IT5571` (clean-room 8051 тест-образ + локальный `N133MRO62`); (2) модель `Inou0000AcpiBridge`; (3) проверка Linux/Windows isolation и MSRV/сборки Slint (`ADR-14`). | Зафиксирован письменный Go/No-Go и бюджет по `IT5571` и Slint MSRV (при No-Go тяжёлые контуры отсекаются без блокировки M16). |
 | **Phase 1** | `v1.1.0` | **Simulation Foundation:** `tools/Cargo.toml`, формальные `ExecutionPorts`, `SimRuntime` (3-осевое время, multi-rate causality, `WorldSnapshot`), `FaultEngine`, **корпус `bug-reintroduction` (≥ 15 дефектов `v1.0`)**, `stateright` для `ProfileTxEngine` (`WriteState`) и `LeaseManager`. | Стенд ловит `100%` включённых исторических багов (0 ложных `Pass`). |
 | **Phase 2** | `v1.1.3` | **SSOT & Behavioral Digital Twin:** единый `HardwareSpec` → `ucc-spec-gen` (`X6AR55xY`), `IndependentSafetyContract`, `INOU0000` AML bridge, Tier 0/1 EC (независимый `EcPowerDomain`), **Adversarial Plant Envelope** (4 величины), 4-сторонний Oracle + 5-исходный `Verdict`, опциональный `ucc-stand calibrate`. | CI блокирует преднамеренное расхождение `validation.rs` с `IndependentSafetyContract`; ≥ 1 найденный/подтверждённый баг. |
