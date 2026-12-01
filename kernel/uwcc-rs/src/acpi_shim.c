@@ -776,6 +776,7 @@ static struct wmi_driver uwcc_wmi_driver = {
 
 struct uwcc_file_ctx {
 	struct mutex read_lock;
+	struct mutex fan_lock;
 	atomic64_t read_seq;
 	atomic_t fan_touched;
 };
@@ -792,6 +793,7 @@ static int uwcc_dev_open(struct inode *inode, struct file *filp)
 		return -ENOMEM;
 
 	mutex_init(&ctx->read_lock);
+	mutex_init(&ctx->fan_lock);
 	atomic64_set(&ctx->read_seq, (s64)uwcc_rs_wmi_open_cursor());
 	atomic_set(&ctx->fan_touched, 0);
 	filp->private_data = ctx;
@@ -814,6 +816,7 @@ static int uwcc_dev_release(struct inode *inode, struct file *filp)
 				pr_warn("uwcc_rs: failed to restore auto fan control on fd release (%d)\n",
 					ret);
 		}
+		mutex_destroy(&ctx->fan_lock);
 		mutex_destroy(&ctx->read_lock);
 		kfree(ctx);
 		filp->private_data = NULL;
@@ -865,28 +868,29 @@ static long uwcc_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 			return -EPERM;
 		if (copy_from_user(&reg, argp, sizeof(reg)))
 			return -EFAULT;
-		bool claimed_fan_writer = false;
-
 		/*
-		 * Claim fan_writers BEFORE the EC write so a concurrent close() on
-		 * another fd cannot observe uwcc_fan_writers == 0 and clobber our
-		 * write with restore_fan_auto(); roll back cleanly if the write fails.
+		 * Serialize first fan-register claim per fd with ctx->fan_lock so
+		 * concurrent ioctl() calls on the same fd cannot race on fan_touched
+		 * rollback, and uwcc_fan_writers is already > 0 before the EC write.
 		 */
 		if (ctx && uwcc_ec_reg_affects_fan_cache(reg.addr) &&
 		    atomic_read_acquire(&ctx->fan_touched) == 0) {
-			atomic_inc(&uwcc_fan_writers);
-			if (atomic_cmpxchg(&ctx->fan_touched, 0, 1) == 0)
-				claimed_fan_writer = true;
-			else
-				atomic_dec(&uwcc_fan_writers);
+			if (mutex_lock_interruptible(&ctx->fan_lock))
+				return -ERESTARTSYS;
+			if (atomic_read(&ctx->fan_touched) == 0) {
+				atomic_inc(&uwcc_fan_writers);
+				ret = uwcc_rs_ioctl_ec_write(&reg, writable, sys_admin);
+				if (ret == 0) {
+					atomic_set_release(&ctx->fan_touched, 1);
+				} else if (atomic_dec_and_test(&uwcc_fan_writers)) {
+					uwcc_acpi_restore_fan_auto_if_idle();
+				}
+				mutex_unlock(&ctx->fan_lock);
+				return ret;
+			}
+			mutex_unlock(&ctx->fan_lock);
 		}
-		ret = uwcc_rs_ioctl_ec_write(&reg, writable, sys_admin);
-		if (ret != 0 && claimed_fan_writer) {
-			atomic_set(&ctx->fan_touched, 0);
-			if (atomic_dec_and_test(&uwcc_fan_writers))
-				uwcc_acpi_restore_fan_auto_if_idle();
-		}
-		return ret;
+		return uwcc_rs_ioctl_ec_write(&reg, writable, sys_admin);
 	}
 
 	case UWCC_IOC_SMRW: {

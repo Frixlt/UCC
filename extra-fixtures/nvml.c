@@ -17,7 +17,7 @@ unsigned nvmlInitWithFlags(unsigned flags) {
     (void)flags;
     return nvmlInit_v2();
 }
-unsigned nvmlShutdown(void) { if (init_refs > 0) --init_refs; return 0; }
+unsigned nvmlShutdown(void) { unsigned cur = atomic_load(&init_refs); while (cur > 0 && !atomic_compare_exchange_weak(&init_refs, &cur, cur - 1)) {} return 0; }
 unsigned nvmlAuditRefCount(void) { return init_refs; }
 unsigned nvmlAuditSleepingProbes(void) { return sleeping_probes; }
 unsigned nvmlDeviceGetCount_v2(unsigned *out) {

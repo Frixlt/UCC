@@ -1030,7 +1030,7 @@ fn uwcc_backend_ctgp_and_db_respect_pwbt_pwdb_flags_and_fail_writes() {
         .iter()
         .any(|w| matches!(w, UwccTransportWrite::GpuPower { .. })));
 
-    // Only UWCC_FLAG_HAS_PWBT enabled: cTGP dispatches BASE_TGP, DB does not dispatch DYNAMIC_BOOST
+    // Legacy module (UWCC_FLAG_HAS_PWBT without EIGHTH_WATTS): dispatches whole watts (20)
     let pwbt_only = Arc::new(MockUwccTransport::chassis_0x1a_default());
     let mut pwbt_info = pwbt_only.get_info().unwrap();
     pwbt_info.flags = UWCC_FLAG_HAS_EC | UWCC_FLAG_HAS_PWBT;
@@ -1043,7 +1043,7 @@ fn uwcc_backend_ctgp_and_db_respect_pwbt_pwdb_flags_and_fail_writes() {
     let pwbt_journal = pwbt_only.journal();
     assert!(pwbt_journal.contains(&UwccTransportWrite::GpuPower {
         op: UWCC_GPU_POWER_OP_BASE_TGP,
-        value: 20 * 8,
+        value: 20,
     }));
     assert!(!pwbt_journal.iter().any(|w| matches!(
         w,
@@ -1056,7 +1056,8 @@ fn uwcc_backend_ctgp_and_db_respect_pwbt_pwdb_flags_and_fail_writes() {
     // Only UWCC_FLAG_HAS_PWDB enabled: DB dispatches DYNAMIC_BOOST, cTGP does not dispatch BASE_TGP
     let pwdb_only = Arc::new(MockUwccTransport::chassis_0x1a_default());
     let mut pwdb_info = pwdb_only.get_info().unwrap();
-    pwdb_info.flags = UWCC_FLAG_HAS_EC | UWCC_FLAG_HAS_PWDB;
+    pwdb_info.flags =
+        UWCC_FLAG_HAS_EC | UWCC_FLAG_HAS_PWDB | ucc_hardware::UWCC_FLAG_GPU_POWER_EIGHTH_WATTS;
     pwdb_only.set_info(pwdb_info);
 
     let pwdb_backend = UwccBackend::new(Arc::clone(&pwdb_only) as _, None, None);

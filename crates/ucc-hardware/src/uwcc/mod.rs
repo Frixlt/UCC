@@ -23,12 +23,12 @@ pub use ramfan::{
 pub use uapi::{
     MockUwccTransport, UwccDevice, UwccEcReg, UwccGpuPower, UwccInfo, UwccMuxState, UwccPwup,
     UwccSmrw, UwccTransport, UwccTransportWrite, UwccWmiEvent, UWCC_API_VERSION, UWCC_DEVICE_PATH,
-    UWCC_FLAG_HAS_EC, UWCC_FLAG_HAS_HWMON, UWCC_FLAG_HAS_MUX, UWCC_FLAG_HAS_PWBT,
-    UWCC_FLAG_HAS_PWDB, UWCC_FLAG_HAS_PWUP, UWCC_FLAG_HAS_SMRW, UWCC_FLAG_HAS_WMI_EVENTS,
-    UWCC_GPU_POWER_OP_BASE_TGP, UWCC_GPU_POWER_OP_DYNAMIC_BOOST, UWCC_IOC_EC_READ,
-    UWCC_IOC_EC_WRITE, UWCC_IOC_GET_INFO, UWCC_IOC_GPU_POWER, UWCC_IOC_MUX_GET, UWCC_IOC_MUX_SET,
-    UWCC_IOC_PWUP, UWCC_IOC_SMRW, UWCC_MAGIC, UWCC_MUX_ACTIVE_DGPU, UWCC_MUX_ACTIVE_IGPU,
-    UWCC_MUX_ACTIVE_UNKNOWN, UWCC_MUX_MODE_DGPU_ONLY, UWCC_MUX_MODE_DYNAMIC,
+    UWCC_FLAG_GPU_POWER_EIGHTH_WATTS, UWCC_FLAG_HAS_EC, UWCC_FLAG_HAS_HWMON, UWCC_FLAG_HAS_MUX,
+    UWCC_FLAG_HAS_PWBT, UWCC_FLAG_HAS_PWDB, UWCC_FLAG_HAS_PWUP, UWCC_FLAG_HAS_SMRW,
+    UWCC_FLAG_HAS_WMI_EVENTS, UWCC_GPU_POWER_OP_BASE_TGP, UWCC_GPU_POWER_OP_DYNAMIC_BOOST,
+    UWCC_IOC_EC_READ, UWCC_IOC_EC_WRITE, UWCC_IOC_GET_INFO, UWCC_IOC_GPU_POWER, UWCC_IOC_MUX_GET,
+    UWCC_IOC_MUX_SET, UWCC_IOC_PWUP, UWCC_IOC_SMRW, UWCC_MAGIC, UWCC_MUX_ACTIVE_DGPU,
+    UWCC_MUX_ACTIVE_IGPU, UWCC_MUX_ACTIVE_UNKNOWN, UWCC_MUX_MODE_DGPU_ONLY, UWCC_MUX_MODE_DYNAMIC,
     UWCC_MUX_MODE_IGPU_ONLY, UWCC_MUX_MODE_MSHYBRID, UWCC_MUX_MODE_UNKNOWN, UWCC_NR_EC_READ,
     UWCC_NR_EC_WRITE, UWCC_NR_GET_INFO, UWCC_NR_GPU_POWER, UWCC_NR_MUX_GET, UWCC_NR_MUX_SET,
     UWCC_NR_PWUP, UWCC_NR_SMRW, UWCC_SMRW_MAX_LEN, UWCC_WMI_RING_CAPACITY,
@@ -611,7 +611,7 @@ impl UwccBackend {
     }
 
     /// Sets GPU cTGP wattage after enforcing `SMRW` bounds:
-    /// writes offset `(watts - base_tgp_w)` to `0x0744`, latches `0x0743` (`BIT(0) | BIT(2)`),
+    /// writes offset `(watts - base_tgp_w)` to `0x0744`, latches `0x0743` (`BIT(2)` only),
     /// and notifies `PWBT` when advertised.
     pub fn set_ctgp(&self, watts: i32) -> Result<(), PlatformError> {
         self.require_ec()?;
@@ -664,11 +664,16 @@ impl UwccBackend {
         }
 
         if (self.info.flags & UWCC_FLAG_HAS_PWBT) != 0 {
-            // OEM DSDT PWBT(Arg0) forwards Arg0 directly to NPCF.ACBT (cTGP offset in 1/8 W).
-            let pwbt_eighth_watts = u32::from(offset_raw) * 8;
+            // New uwcc-rs kernels advertise UWCC_FLAG_GPU_POWER_EIGHTH_WATTS (1/8 W units for
+            // NPCF.ACBT); older v1 modules without the flag expect whole watts.
+            let pwbt_val = if (self.info.flags & UWCC_FLAG_GPU_POWER_EIGHTH_WATTS) != 0 {
+                u32::from(offset_raw) * 8
+            } else {
+                u32::from(offset_raw)
+            };
             if let Err(err) = self
                 .transport
-                .set_gpu_power(UWCC_GPU_POWER_OP_BASE_TGP, pwbt_eighth_watts)
+                .set_gpu_power(UWCC_GPU_POWER_OP_BASE_TGP, pwbt_val)
             {
                 rollback(mutated_offset, mutated_ctrl);
                 return Err(err);
@@ -687,7 +692,7 @@ impl UwccBackend {
 
     /// Sets GPU Dynamic Boost wattage after enforcing `SMRW` bounds:
     /// writes `0xFF`/`0x00` to `0x0745` (`DB_TPP_TARGET`), `watts` to `0x0746` (`DB_MAX_TGP`),
-    /// RMW `0x0743` (`BIT(1)` and `BIT(0)` when enabling), and notifies `PWDB` when advertised.
+    /// RMW `0x0743` (`BIT(0)` apply trigger with `BIT(1)` set when enabling or cleared when 0), and notifies `PWDB` when advertised.
     pub fn set_dynamic_boost(&self, watts: i32) -> Result<(), PlatformError> {
         self.require_ec()?;
         if !(self.smrw_limits.dynamic_boost_min_w..=self.smrw_limits.dynamic_boost_max_w)
@@ -765,11 +770,16 @@ impl UwccBackend {
         }
 
         if (self.info.flags & UWCC_FLAG_HAS_PWDB) != 0 {
-            // OEM DSDT PWDB(Arg0) forwards Arg0 directly to NPCF.AMAT (Dynamic Boost in 1/8 W).
-            let pwdb_eighth_watts = u32::from(raw) * 8;
+            // New uwcc-rs kernels advertise UWCC_FLAG_GPU_POWER_EIGHTH_WATTS (1/8 W units for
+            // NPCF.AMAT); older v1 modules without the flag expect whole watts.
+            let pwdb_val = if (self.info.flags & UWCC_FLAG_GPU_POWER_EIGHTH_WATTS) != 0 {
+                u32::from(raw) * 8
+            } else {
+                u32::from(raw)
+            };
             if let Err(err) = self
                 .transport
-                .set_gpu_power(UWCC_GPU_POWER_OP_DYNAMIC_BOOST, pwdb_eighth_watts)
+                .set_gpu_power(UWCC_GPU_POWER_OP_DYNAMIC_BOOST, pwdb_val)
             {
                 rollback(mutated_tpp, mutated_db, mutated_ctrl);
                 return Err(err);
@@ -1034,14 +1044,16 @@ impl Drop for UwccBackend {
                 .clear_cached_state(latch_res.is_ok(), fan_clear_res.is_ok());
             // 2. On 0x1A, clear CUME (0x0727 BIT(6), preserving PL4D BIT(7)) and 0x0726 BIT(7)
             //    only if UFME was cleared above, avoiding a drop into 45 W Office mode.
-            if fan_clear_res.is_ok() && self.is_chassis_0x1a() {
-                let _ = self.disable_custom_mode_0x1a();
-            }
+            let custom_clear_ok = if fan_clear_res.is_ok() && self.is_chassis_0x1a() {
+                self.disable_custom_mode_0x1a().is_ok()
+            } else {
+                fan_clear_res.is_ok()
+            };
             // 3. Clear TCC override (0x0786 = 0x00) on exit so CPU TjMax returns to stock.
             let _ = self.transport.ec_write(uwcc_ec_reg::TCC_OFFSET_C, 0x00);
-            // 4. Release AP_EXIST (0x0741 BIT(0)) only when fan/UFME teardown succeeded so we
+            // 4. Release AP_EXIST (0x0741 BIT(0)) only when fan/CUME teardown succeeded so we
             //    never leave EC stuck in CUME=1/UFME=1 with AP_EXIST=0.
-            if fan_clear_res.is_ok() {
+            if custom_clear_ok {
                 let _ = self.rmw_ec_bits(
                     uwcc_ec_reg::AP_OEM,
                     0,
@@ -1355,7 +1367,15 @@ impl PlatformBackend for UwccBackend {
                         }
                         let mut next_fan_mode = (prev_fan_mode | uwcc_ec_reg::FAN_MODE_USER_BIT)
                             & !(uwcc_ec_reg::FAN_MODE_TURBO_BIT | uwcc_ec_reg::FAN_MODE_HIGH_BIT);
-                        if explicit_boost || max_target >= 98 {
+                        let effective_explicit_boost = if explicit_boost
+                            && (prev_fan_mode & uwcc_ec_reg::FAN_MODE_BOOST_BIT) == 0
+                        {
+                            self.explicit_fan_boost.store(false, Ordering::Release);
+                            false
+                        } else {
+                            explicit_boost
+                        };
+                        if effective_explicit_boost || max_target >= 98 {
                             next_fan_mode |= uwcc_ec_reg::FAN_MODE_BOOST_BIT;
                         } else if max_target < 95 {
                             next_fan_mode &= !uwcc_ec_reg::FAN_MODE_BOOST_BIT;
@@ -1481,7 +1501,14 @@ impl PlatformBackend for UwccBackend {
                 // Office/Turbo bits must be cleared.
                 if self.is_chassis_0x1a() {
                     next &= !(uwcc_ec_reg::FAN_MODE_TURBO_BIT | uwcc_ec_reg::FAN_MODE_HIGH_BIT);
-                    if explicit_boost || max_target >= 98 {
+                    let effective_explicit_boost =
+                        if explicit_boost && (prev & uwcc_ec_reg::FAN_MODE_BOOST_BIT) == 0 {
+                            self.explicit_fan_boost.store(false, Ordering::Release);
+                            false
+                        } else {
+                            explicit_boost
+                        };
+                    if effective_explicit_boost || max_target >= 98 {
                         next |= uwcc_ec_reg::FAN_MODE_BOOST_BIT;
                     } else if max_target < 95 {
                         next &= !uwcc_ec_reg::FAN_MODE_BOOST_BIT;
@@ -2018,7 +2045,7 @@ impl PlatformBackend for UwccBackend {
             ));
         }
         let preserved_low = (prev_ab & 0x1F) | uwcc_ec_reg::LOGO_EXISTS_BIT;
-        let enable_logo = enabled && brightness > 0;
+        let enable_logo = enabled && brightness > 0 && (r != 0 || g != 0 || b != 0);
         // Guard 0x07C5 BIT(5) so we never clobber Whisper Mode BIT(6) or other flags.
         let oem5 = self.transport.ec_read(uwcc_ec_reg::OEM_BYTE5)?;
         if (oem5 & uwcc_ec_reg::OEM_BYTE5_WHISPER_REQ_BIT) == 0 {
@@ -2031,7 +2058,7 @@ impl PlatformBackend for UwccBackend {
                 self.transport.ec_write(uwcc_ec_reg::OEM_BYTE5, next_oem5)?;
             }
         }
-        if enable_logo && (r != 0 || g != 0 || b != 0) {
+        if enable_logo {
             let scale = |v: u8| -> u8 { ((u16::from(v) * 50 + 127) / 255) as u8 };
             let (mut sr, mut sg, mut sb) = (scale(r), scale(g), scale(b));
             // EC treats (0, 0, 0) in 0x0769..=0x076B as "reload default from 0x076C..=0x076E";
@@ -2233,6 +2260,7 @@ impl PlatformBackend for UwccBackend {
                 "RamFan 1.5 curves unsupported on this EC",
             ));
         }
+        curve.validate()?;
         let mut targets_guard = self
             .manual_fan_targets
             .lock()
