@@ -984,9 +984,11 @@ async fn fetch_snapshot(
         }
     };
 
+    let mut used_cached_defaults = false;
     match default_res {
         CachedRpcResult::Skipped => {
             if let Some(ref cached) = cache.default_profiles {
+                used_cached_defaults = true;
                 default_ok = true;
                 list.extend(cached.iter().cloned());
             }
@@ -1004,6 +1006,7 @@ async fn fetch_snapshot(
         }
         CachedRpcResult::Live(Some(Err(err))) => record_err(err),
     }
+    let len_before_custom = list.len();
     match custom_res {
         None => return Err(SnapshotError::Shutdown),
         Some(Ok(raw)) => {
@@ -1013,6 +1016,7 @@ async fn fetch_snapshot(
         }
         Some(Err(err)) => record_err(err),
     }
+    let live_custom_empty = list.len() == len_before_custom;
     let mut settings_ok = false;
     let bound_ids = match settings_res {
         None => return Err(SnapshotError::Shutdown),
@@ -1137,6 +1141,30 @@ async fn fetch_snapshot(
             saw_access_denied,
             first_err,
         ));
+    }
+
+    // When default_profiles came from cache and all live profile/settings/active reads
+    // returned empty, probe GetDefaultProfilesJSON live so Polkit-denied empty snapshots
+    // (e.g. screen lock / VT switch) cannot hide behind cached defaults and clobber tray state.
+    if used_cached_defaults && active_id.is_none() && live_custom_empty && bound_ids.is_empty() {
+        match run_read_rpc_raw_or_shutdown(read_sem, shutdown_rx, proxy.get_default_profiles_json())
+            .await
+        {
+            None => return Err(SnapshotError::Shutdown),
+            Some(Ok(raw)) => {
+                let mut probe = Vec::new();
+                parse_profiles_json(&raw, &mut probe);
+                if probe.is_empty() {
+                    return Err(SnapshotError::Unauthorized);
+                }
+            }
+            Some(Err(err)) => {
+                record_err(err);
+                if saw_access_denied {
+                    return Err(SnapshotError::Unauthorized);
+                }
+            }
+        }
     }
 
     if is_unauthorized_empty_snapshot(list.is_empty(), active_id.as_deref()) {
@@ -2616,5 +2644,142 @@ mod tests {
             false,
             false
         ));
+    }
+
+    #[tokio::test]
+    async fn cached_default_profiles_do_not_mask_polkit_denied_empty_snapshot() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Child, Command, Stdio};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        struct BusGuard(Child);
+        impl Drop for BusGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        struct LockableUccd {
+            locked: Arc<AtomicBool>,
+        }
+
+        #[zbus::interface(name = "com.uniwill.uccd")]
+        impl LockableUccd {
+            #[zbus(name = "GetDefaultProfilesJSON")]
+            fn get_default_profiles_json(&self) -> String {
+                if self.locked.load(Ordering::SeqCst) {
+                    "[]".to_string()
+                } else {
+                    r#"[{"id":"default-bal","name":"Balanced"}]"#.to_string()
+                }
+            }
+            #[zbus(name = "GetCustomProfilesJSON")]
+            fn get_custom_profiles_json(&self) -> String {
+                if self.locked.load(Ordering::SeqCst) {
+                    "[]".to_string()
+                } else {
+                    r#"[{"id":"custom-1","name":"Custom Work"}]"#.to_string()
+                }
+            }
+            #[zbus(name = "GetSettingsJSON")]
+            fn get_settings_json(&self) -> String {
+                if self.locked.load(Ordering::SeqCst) {
+                    "{}".to_string()
+                } else {
+                    r#"{"stateMap":{"power_ac":"custom-1"}}"#.to_string()
+                }
+            }
+            #[zbus(name = "GetActiveProfileJSON")]
+            fn get_active_profile_json(&self) -> String {
+                if self.locked.load(Ordering::SeqCst) {
+                    "{}".to_string()
+                } else {
+                    r#"{"id":"custom-1","name":"Custom Work"}"#.to_string()
+                }
+            }
+            #[zbus(name = "IsWaterCoolerSupported")]
+            fn is_water_cooler_supported(&self) -> bool {
+                false
+            }
+            #[zbus(name = "GetWaterCoolerAvailable")]
+            fn get_water_cooler_available(&self) -> bool {
+                false
+            }
+            #[zbus(name = "HasTemporaryFanCurves")]
+            fn has_temporary_fan_curves(&self) -> bool {
+                false
+            }
+        }
+
+        let mut dbus = Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn dbus-daemon");
+        let mut line = String::new();
+        BufReader::new(dbus.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let addr = line.trim().to_string();
+        let _bus_guard = BusGuard(dbus);
+
+        let locked = Arc::new(AtomicBool::new(false));
+        let svc = "com.uniwill.uccd.TestPolkitCache";
+        let _srv = zbus::connection::Builder::address(addr.as_str())
+            .unwrap()
+            .name(svc)
+            .unwrap()
+            .serve_at(
+                super::DBUS_PATH,
+                LockableUccd {
+                    locked: Arc::clone(&locked),
+                },
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+
+        let client_conn = zbus::connection::Builder::address(addr.as_str())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let proxy = super::UccdProxy::builder(&client_conn)
+            .destination(svc)
+            .unwrap()
+            .path(super::DBUS_PATH)
+            .unwrap()
+            .interface(super::DBUS_INTERFACE)
+            .unwrap()
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build()
+            .await
+            .unwrap();
+
+        let sem = Semaphore::new(MAX_CONCURRENT_READ_RPCS);
+        let (_tx, shutdown_rx) = watch::channel(false);
+        let mut cache = super::SnapshotCache::default();
+
+        // 1. Authorized snapshot populates cache.default_profiles.
+        let snap1 = super::fetch_snapshot(&proxy, &sem, &shutdown_rx, &mut cache)
+            .await
+            .expect("authorized snapshot");
+        assert!(cache.default_profiles.is_some());
+        assert_eq!(snap1.active_id.as_deref(), Some("custom-1"));
+
+        // 2. Session locks -> Polkit denies AuthAction::Read, daemon returns empty payloads.
+        // Cached default_profiles must NOT mask SnapshotError::Unauthorized.
+        locked.store(true, Ordering::SeqCst);
+        let err = super::fetch_snapshot(&proxy, &sem, &shutdown_rx, &mut cache)
+            .await
+            .expect_err("Polkit-denied empty snapshot must return Unauthorized");
+        assert!(
+            matches!(err, super::SnapshotError::Unauthorized),
+            "expected SnapshotError::Unauthorized, got {err:?}"
+        );
     }
 }

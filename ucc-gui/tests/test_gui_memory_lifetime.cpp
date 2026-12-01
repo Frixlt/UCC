@@ -290,7 +290,7 @@ private slots:
     standalone.setMinNonZeroDuty( 25.0 );
     standalone.setPoints( { { 20.0, 0.0 }, { 50.0, 50.0 }, { 100.0, 100.0 } } );
     standalone.show();
-    QVERIFY( QTest::qWaitForWindowExposed( &standalone ) || true );
+    QCoreApplication::processEvents();
     // Point 1 (50C, 50%) maps to (192.5, 130.0) in 400x300 (margins L80 R20 T28 B68, plotH=204).
     // Drag down into [12.5%, 25%) (y=191 -> ~20.1%) -> must snap to 25.0%.
     const QPoint startPos( 193, 130 );

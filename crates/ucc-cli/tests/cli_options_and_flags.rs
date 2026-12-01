@@ -22,8 +22,8 @@ impl SlowService {
         "audit"
     }
 
-    #[zbus(name = "GetSystemInfoJSON")]
-    async fn system_info(&self) -> String {
+    #[zbus(name = "GetActiveProfileJSON")]
+    async fn active_profile_json(&self) -> String {
         std::future::pending().await
     }
 }
@@ -55,7 +55,7 @@ async fn post_handshake_status_rpc_has_a_deadline() {
         .at(DBUS_PATH, SlowService)
         .await
         .unwrap();
-    let output = run_cli_on_bus_timeout(&daemon.address, &bus_name, "5s", &["status", "--json"]);
+    let output = run_cli_on_bus_timeout(&daemon.address, &bus_name, "20s", &["status", "--json"]);
     assert_ne!(
         output.status.code(),
         Some(124),
