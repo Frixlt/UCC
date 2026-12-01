@@ -156,8 +156,8 @@ struct NvmlPowerMizerMode {
 
 | Function | Range |
 |----------|-------|
-| `nvmlDeviceSetGpcClkVfOffset` | [-1000, +1000] mV offset |
-| `nvmlDeviceSetMemClkVfOffset` | [-2000, +6000] mV offset |
+| `nvmlDeviceSetGpcClkVfOffset` | [-1000, +1000] MHz offset |
+| `nvmlDeviceSetMemClkVfOffset` | [-2000, +6000] MHz offset |
 | `nvmlDeviceGetGpcClkVfOffset` | Returns current GPU clock VF offset |
 | `nvmlDeviceGetMemClkVfOffset` | Returns current memory clock VF offset |
 
@@ -268,14 +268,14 @@ struct NvApiVoltage {
 |----------|-------|
 | **ID** | 0x65FE3AAD |
 | **Version** | 2 |
-| **Struct Size** | 176 bytes |
+| **Struct Size** | 168 bytes |
 
 **Struct Layout:**
 ```c
 struct NvApiThermals {
-    uint32_t version;       // = (176 & 0xFFFF) | (2 << 16)
-    int32_t  mask;          // Bitmask of requested sensors
-    int32_t  values[40];    // Raw thermal values (divide by 256 for °C)
+    uint32_t version;       // = (168 & 0xFFFF) | (2 << 16) = 0x000200A8
+    int32_t  mask;          // Bitmask of requested sensors (offset 0x04)
+    int32_t  values[40];    // 32B reserved (indices 0-7) + 32 sensors (indices 8-39, divide by 256 for °C); total 168B
 };
 ```
 
@@ -486,7 +486,7 @@ Formula: `(ver << 24) | (size & 0x00FFFFFF)`
 ```
 0x00030108 = AllClockFrequencies  (sz=264,  ver=3)
 0x0001004C = Voltage              (sz=76,   ver=1)
-0x000200B0 = Thermals             (sz=176,  ver=2)
+0x000200A8 = Thermals             (sz=168,  ver=2)
 0x00010048 = ClientPowerTopology  (sz=72,   ver=1)
 0x00010550 = PerfPoliciesStatus   (sz=1360, ver=1)
 0x00010058 = Unknown_0D258BB5     (sz=88,   ver=1)

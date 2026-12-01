@@ -45,7 +45,7 @@ dbus-run-session -- cargo test --locked \
 
 In CI (`.github/workflows/build.yml`), workspace tests run on both the pinned toolchain (`1.99.1`) and MSRV (`1.89.0`) with `--locked --no-fail-fast`.
 
-### Rust Workspace Inventory (10 Crates, 117 Integration Targets)
+### Rust Workspace Inventory (10 Crates, 121 Integration Targets)
 
 All 10 workspace members declared in `Cargo.toml` are exercised by `dbus-run-session -- cargo test --workspace --locked`:
 
@@ -53,15 +53,15 @@ All 10 workspace members declared in `Cargo.toml` are exercised by `dbus-run-ses
 | --- | ---: | --- |
 | `ucc-core` | 12 | `core_charging_and_fans`, `core_display_and_thresholds`, `core_edge_cases`, `core_profile_invariants`, `core_serialization`, `core_validation_rules`, `cpu_and_cooling_properties`, `domain_validation`, `dto_mapping`, `power_policy_properties`, `property_invariants`, `release_v1_regressions` |
 | `ucc-config` | 17 | `config_and_import_fuzz_corpus`, `config_atomic_writes`, `config_backup_and_defaults`, `config_edge_cases`, `config_file_permissions`, `config_hardening_regression`, `config_persistence`, `config_policy_parsing`, `config_schema_migration`, `config_security`, `config_thresholds_and_restore`, `config_validation`, `corruption_recovery`, `offline_import`, `platform_backend_settings`, `settings_manager_tests`, `windows_platform_paths` |
-| `ucc-hardware` | 35 | `cooler_protocol`, `cooler_stress_tests`, `cooling_engine`, `cpu_topology_and_control`, `fake_bluez_cooler`, `fan_ewma_and_cpu_properties`, `hardware_backends`, `hardware_device_discovery`, `hardware_driver_contracts`, `hardware_fan_and_cooler`, `hardware_ioctl_bounds`, `hardware_platform_profile`, `hardware_probe_matrix`, `hardware_safety`, `hardware_sysfs_guards`, `hardware_traits`, `ioctl_abi`, `ioctl_preconditions`, `metrics_and_ble_fuzz_corpus`, `metrics_codec_and_ble_properties`, `nvml_device_lifecycle`, `nvml_edge_cases`, `nvml_error_handling`, `nvml_guard`, `nvml_memory_and_bdf`, `nvml_telemetry_abi`, `platform_backend`, `power_devices_and_tunables`, `sysfs_failure_matrix`, `sysfs_path_containment`, `telemetry_suite`, `uwcc_backend`, `vendor_detection`, `windows_power_display_lid`, `windows_wmi_backend`, `winrt_ble_cooler` |
-| `ucc-dbus` | 9 | `auth_tests`, `dbus_auth_and_payloads`, `dbus_introspection_parity`, `dbus_method_dispatch`, `dbus_security_limits`, `dbus_skeleton`, `ipc_framing`, `named_pipe_ipc`, `v1_security_regressions` |
-| `uccd` | 10 | `a2_backend_regressions`, `a2_lifecycle_regressions`, `daemon_concurrency_and_faults`, `daemon_lid_and_reconcile`, `daemon_policies`, `daemon_security`, `fault_matrix`, `import_check_corpus`, `uwcc_backend_integration`, `windows_service_lifecycle` |
+| `ucc-hardware` | 36 | `cooler_protocol`, `cooler_stress_tests`, `cooling_engine`, `cpu_topology_and_control`, `fake_bluez_cooler`, `fan_ewma_and_cpu_properties`, `hardware_backends`, `hardware_device_discovery`, `hardware_driver_contracts`, `hardware_fan_and_cooler`, `hardware_ioctl_bounds`, `hardware_platform_profile`, `hardware_probe_matrix`, `hardware_safety`, `hardware_sysfs_guards`, `hardware_traits`, `ioctl_abi`, `ioctl_preconditions`, `metrics_and_ble_fuzz_corpus`, `metrics_codec_and_ble_properties`, `nvml_device_lifecycle`, `nvml_edge_cases`, `nvml_error_handling`, `nvml_guard`, `nvml_memory_and_bdf`, `nvml_telemetry_abi`, `platform_backend`, `power_devices_and_tunables`, `sysfs_failure_matrix`, `sysfs_path_containment`, `telemetry_suite`, `uwcc_backend`, `vendor_detection`, `windows_power_display_lid`, `windows_wmi_backend`, `winrt_ble_cooler` |
+| `ucc-dbus` | 10 | `auth_tests`, `contract_tests`, `dbus_auth_and_payloads`, `dbus_introspection_parity`, `dbus_method_dispatch`, `dbus_security_limits`, `dbus_skeleton`, `ipc_framing`, `named_pipe_ipc`, `v1_security_regressions` |
+| `uccd` | 11 | `a2_backend_regressions`, `a2_lifecycle_regressions`, `daemon_concurrency_and_faults`, `daemon_integration`, `daemon_lid_and_reconcile`, `daemon_policies`, `daemon_security`, `fault_matrix`, `import_check_corpus`, `uwcc_backend_integration`, `windows_service_lifecycle` |
 | `ucc-cli` | 10 | `cli_daemon_integration`, `cli_error_handling`, `cli_fan_and_dbus`, `cli_fan_payload_validation`, `cli_hotkeys_json_readonly`, `cli_options_and_flags`, `cli_phase_a_regressions`, `cli_security`, `cli_tests`, `cli_v1_regressions` |
 | `ucc-desktop` | 8 | `pidfd_terminator`, `tray_actions`, `tray_lifecycle_and_timeouts`, `tray_menu`, `tray_reconnect`, `tray_security`, `tray_state_sync`, `window_activation` |
-| `ucc-session-agent` | 3 | `session_alerts_state`, `session_lid_and_display`, `session_refresh_and_timeouts` |
+| `ucc-session-agent` | 4 | `session_agent_integration`, `session_alerts_state`, `session_lid_and_display`, `session_refresh_and_timeouts` |
 | `ucc-lighting` | 9 | `hid_transport`, `hidraw_linux_transport`, `lighting_device_controls`, `lighting_hidraw_interface`, `lighting_protocol`, `lighting_safety`, `lighting_tests`, `phase1_lighting_fixes`, `windows_hid_transport` |
 | `xtask` | 4 | `build_verification`, `deployment_security`, `maintenance_workflows`, `packaging_contracts` |
-| **Total** | **117** | **10 workspace crates (unit + integration suites)** |
+| **Total** | **121** | **10 workspace crates (unit + integration suites)** |
 
 ---
 
@@ -182,13 +182,15 @@ UCC_IMPORT_CHECK_BIN="${CARGO_TARGET_DIR:-target}/debug/ucc-import-check" \
 
 #### Normal Suite Breakdown (`tests/CMakeLists.txt`)
 
-`tests/CMakeLists.txt` registers **18** base CTest entries without optional JS runtimes (including `test_gui_ldd_invariants`), up to **22** when both `gjs` and `node` are installed (`19` with `gjs` only, `21` with `node` only):
+`tests/CMakeLists.txt` registers **20** base CTest entries without optional JS runtimes (including `test_gui_ldd_invariants`), up to **24** when both `gjs` and `node` are installed (`21` with `gjs` only, `23` with `node` only); together with `libucc-dbus` (`libucc_dbus_async`) and `ucc-gui` (`test_gui_memory_lifetime`, `test_v1_gui_features`), the full CMake build registers **27** CTest targets:
 
 - **2 `ucc-desktop-support` C++ unit tests**: `test_session_telemetry`, `test_process_terminator`.
-- **3 Python CTest suites**:
+- **5 Python CTest suites**:
   - `test_import_check` (invoked via `tests/run_import_check_test.sh`, exercising `tests/test_import_check.py` against `ucc-import-check`);
   - `test_sleep_install` (`tests/test_sleep_install.py`);
-  - `test_contrib_packaging` (`tests/test_contrib_packaging.py`).
+  - `test_contrib_packaging` (`tests/test_contrib_packaging.py`);
+  - `test_badge_stats` (`tests/test_badge_stats.py`);
+  - `test_arch_docs` (`tests/test_arch_docs.py`).
 - **4 optional GNOME Shell tests**:
   - 1 GJS test (when `gjs` and `dbus-run-session` are installed): `test_gnome_async` (`tests/test_gnome_async.js` via `tests/run_gnome_async_test.sh`);
   - 3 Node.js tests (when `node` is installed): `test_gnome_launch` (`tests/test_gnome_launch.cjs`), `test_gnome_refresh` (`tests/test_gnome_refresh.cjs`), `test_gnome_extension_contracts` (`tests/test_gnome_extension_contracts.cjs`).
@@ -333,7 +335,7 @@ CI (`docs-hygiene`) additionally validates all JSON files under `docs/rust/` plu
 
 ## 5. CI Workflow Structure
 
-Both GitHub Actions workflows trigger on `push` to `main`, `rust/migration`, `feat/**`, and `fix/**`, on `pull_request`, and via `workflow_dispatch`, with `permissions: contents: read` and per-ref concurrency cancellation.
+The repository ships **6** GitHub Actions workflows (pinning all **12** unique actions across **56** `uses:` entries to 40-char commit SHAs with explicit `permissions: contents: read` and per-ref concurrency cancellation): `build.yml` and `windows-check.yml` (detailed below, triggering on `push` to `main`, `rust/migration`, `feat/**`, and `fix/**`, on `pull_request`, and via `workflow_dispatch`), plus `coverage.yml` (Codecov via `cargo-llvm-cov`), `nix.yml` (Nix flake checks), `release.yml` (tag-driven release staging gated on `needs: [verify]`), and `scorecard.yml` (OpenSSF Scorecard).
 
 ### `.github/workflows/build.yml` (`Build & Test (KDE Neon)`)
 

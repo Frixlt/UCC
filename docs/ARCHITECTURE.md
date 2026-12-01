@@ -1,4 +1,4 @@
-# Архитектурная спецификация `ucc-rusted` (`hardening/v1.0-ga`, commit `d15fe00`)
+# Архитектурная спецификация `ucc-rusted` (`hardening/v1.0-ga`, commit `d21f5fa`)
 
 Документ фиксирует процессную топологию, граф зависимостей workspace (10 Rust-крейтов + ядерный драйвер `kernel/uwcc-rs` + переходный C++20/Qt6 GUI `ucc-gui`), модель конкурентности, авторизацию D-Bus/Polkit, транзакционный движок профилей, конечный автомат сна/пробуждения, платформенные швы (`ADR-01`–`ADR-06`), журнал аудита `hardening/v1.0-ga` и закреплённый архитектурный план развития `v1.1 → v2.0` (`ADR-07`–`ADR-18`).
 
@@ -85,7 +85,7 @@
 
 ## 2. Граф зависимостей workspace, `kernel/uwcc-rs` и `ucc-gui`
 
-Корневой `Cargo.toml` (`version = "1.0.0-rc1"`, Rust edition `2021`, MSRV `rust-version = "1.89"`, `resolver = "2"`, CI toolchain `1.99.1` в `rust-toolchain.toml`, `GPL-3.0-or-later`) объединяет 10 Rust-крейтов (`268` `.rs` файлов, `159 506` LOC, `1 185` автотестов на коммите `d15fe00`). Рядом с workspace в репозитории находятся ядерный модуль `kernel/uwcc-rs` (`6` файлов `.rs`/`.c`/`.h`, `3 519` LOC, `13` `no_std`-тестов) и автономный C++20/Qt6 клиент `ucc-gui` + `libucc-dbus` (`56` C/C++ файлов, `23 735` LOC).
+Корневой `Cargo.toml` (`version = "1.0.0-rc1"`, Rust edition `2021`, MSRV `rust-version = "1.89"`, `resolver = "2"`, CI toolchain `1.99.1` в `rust-toolchain.toml`, `GPL-3.0-or-later`) объединяет 10 Rust-крейтов (`274` `.rs` файлов, `164 514` LOC, `1 196` автотестов на коммите `d21f5fa`). Рядом с workspace в репозитории находятся ядерный модуль `kernel/uwcc-rs` (`6` файлов `.rs`/`.c`/`.h`, `3 665` LOC, `13` `no_std`-тестов) и автономный C++20/Qt6 клиент `ucc-gui` + `libucc-dbus` (`56` C/C++ файлов, `24 088` LOC).
 
 ```text
                              +------------+
@@ -135,7 +135,7 @@
 +-----------------------------------------------------------------------+
 ```
 
-### Матрица зависимостей 10 крейтов workspace (`d15fe00`)
+### Матрица зависимостей 10 крейтов workspace (`d21f5fa`)
 
 | Крейт | Внутренние зависимости workspace | Ключевые внешние зависимости | Поставляемые бинарники / назначение |
 |---|---|---|---|
@@ -159,7 +159,7 @@
 Демон запускает единый многопоточный `tokio` runtime (`#[tokio::main]`), изолируя весь блокирующий аппаратный I/O (`/dev/tuxedo_io`, `/dev/uwcc`, `sysfs`, NVML `dlopen`, `ioctl`, внешние утилиты `iw`/`systemctl`) от async-потоков `tokio`:
 
 1. **Async-задачи Tokio** (`crates/uccd/src/orchestrator.rs`):
-   - **D-Bus object server**: обслуживает одновременно `/com/uniwill/uccd` и `/de/uniwill/uccd` (оба пути регистрируют интерфейсы `com.uniwill.uccd` и `de.uniwill.uccd`, 7 сигналов `#[zbus(signal)]`).
+   - **D-Bus object server**: обслуживает одновременно `/com/uniwill/uccd` и `/de/uniwill/uccd` (оба пути регистрируют интерфейсы `com.uniwill.uccd` и `de.uniwill.uccd`, 130 методов и 7 сигналов `#[zbus(signal)]`).
    - **D-Bus Signal Dispatcher**: читает `broadcast::Receiver<DbusSignalEvent>` и транслирует сигналы на оба пути и оба интерфейса (`ProfileChanged`, `ModeReapplyPendingChanged`, `PowerStateChanged`, `PowerPolicyChanged`, `PowerDeviceStatusChanged`, `LightbarSettingsChanged`, `WaterCoolerStatusChanged`).
    - **Client Eviction (`NameOwnerChanged`)**: отслеживает отключение клиентов (`name.starts_with(':') && name == old_owner && new_owner.is_empty()`), сбрасывает временные power-запросы отключившегося клиента и выносит `reconcile_power_state(false)` в отдельный OS-поток `uccd-disconnect`.
    - **BLE Water Cooler Actor (`run_water_cooler_ble_loop`)**: асинхронный цикл BlueZ GATT с генерационной очередью команд `CoolerCommandQueue`, жёстким интервалом `BLE_WRITE_GAP = 80 ms` и keepalive `10 s`.
@@ -226,7 +226,7 @@ D-Bus Caller (:1.xxx)
 
 ---
 
-## 4. Транзакционный движок профилей (`crates/uccd/src/backend/profile_tx.rs`)
+## 4. Транзакционный движок профилей (`crates/uccd/src/backend/{profile_tx,profile_rollback,profile_readback}.rs`)
 
 Применение профиля (`apply_profile_txn`) реализовано как трёхфазная транзакция с оптимистическим версионированием (seqlock / epoch) и детерминированным откатом:
 
@@ -236,19 +236,19 @@ D-Bus Caller (:1.xxx)
 |---|---|---|---|
 | **Pre-flight** | Проверка `shutting_down`, `shutdown_wait_expired`, `is_read_only_preview()`, `profile.validate()`. Снимок `start_epoch = profile_commit_epoch.load(SeqCst)`. Запись baseline-снимков в `in_flight_*_baselines` под RAII `InFlightTxGuard`. | Если `vendor == Unsupported`, обновляет настройки/память и возвращает `ApplyOutcome::Committed` без аппаратных записей. | Возврат `ApplyOutcome::Failed` до мутации оборудования. |
 | **Phase 1: CPU** | Обратимые записи в `/sys/devices/system/cpu`: `online`, `intel_pstate/no_turbo`, `hwp_dynamic_boost`, `scaling_governor`, `energy_performance_preference`, `scaling_min_freq`/`scaling_max_freq`. Сбор журнала `cpu_rollback: Vec<(PathBuf, String)>`. | Проверка `profile_commit_epoch != start_epoch` и `shutdown_wait_expired`. | При ошибке — `rollback_cpu_writes`; при вытеснении новой транзакцией — `reconcile_to_latest_committed`. |
-| **Phase 2: Hardware (ODM, TDP, Charging, cTGP, Keyboard)** | Запись ODM perf profile (`resolve_odm_profile_code`, для 2-профильных Uniwill clamp до `<= 1`), запись TDP с проверкой readback (`write_tdp_verified`), порогов/типа/профиля/приоритета зарядки, NVIDIA cTGP offset, подсветки клавиатуры. Перед каждой записью инкрементируются атомарные счётчики `tdp_write_seq`, `odm_write_seq`, `ctgp_write_seq`, `kb_write_seq` (seqlock-снимки unmanaged baseline). | Проверка `profile_commit_epoch != start_epoch` и `shutting_down` после каждого аппаратного шага. | Откат выполненных шагов (`rollback_hardware` / `restore_device_writes` / `restore_ctgp_and_kb_writes`). Если транзакция вытеснена, выполняется `reconcile_to_latest_committed`. |
-| **Phase 3: Atomic Commit** | Захват `hw_reconcile_lock`. Финальная проверка `profile_commit_epoch == start_epoch`. Применение вентиляторов и PowerDevices (`apply_fan_and_device_state_locked`), атомарное сохранение настроек/кастомных профилей (`MAX_CUSTOM_PROFILES = 64`, `MAX_PROFILE_JSON_BYTES = 1 MiB`), обновление `CommittedProfileRecord`, инкремент `profile_commit_epoch`, публикация `DbusSignalEvent::ProfileChanged`. | Если за время Phase 1–2 эпоха изменилась — отказ от коммита и передача `SupersededUndo` в `reconcile_to_latest_committed`. | Возврат `ApplyOutcome::SupersededReconciled` или откат с `ApplyOutcome::Failed`. |
+| **Phase 2: Hardware (ODM, TDP, Charging, cTGP, Keyboard)** | Запись ODM perf profile (`resolve_odm_profile_code` в `profile_readback.rs`, для 2-профильных Uniwill clamp до `<= 2`), запись TDP с проверкой readback (`write_tdp_verified`), порогов/типа/профиля/приоритета зарядки, NVIDIA cTGP offset, подсветки клавиатуры. Перед каждой записью инкрементируются атомарные счётчики `tdp_write_seq`, `odm_write_seq`, `ctgp_write_seq`, `kb_write_seq` (seqlock-снимки unmanaged baseline). | Проверка `profile_commit_epoch != start_epoch` и `shutting_down` после каждого аппаратного шага. | Откат выполненных шагов через `rollback_tx` / `rollback_tx_locked` (`profile_rollback.rs`, включая `restore_device_writes`, `restore_ctgp_baseline` в `nvml_cache.rs` и `restore_keyboard_rollback` в `lighting_power.rs`). Если транзакция вытеснена, выполняется `reconcile_to_latest_committed` / `reconcile_to_latest_committed_locked`. |
+| **Phase 3: Atomic Commit** | Захват `hw_reconcile_lock`. Финальная проверка `profile_commit_epoch == start_epoch`. Применение вентиляторов и PowerDevices (`apply_fan_and_device_state_locked`), атомарное сохранение настроек/кастомных профилей (`MAX_CUSTOM_PROFILES = 64`, `MAX_PROFILE_JSON_BYTES = 1 MiB`), обновление `CommittedProfileRecord`, инкремент `profile_commit_epoch`, публикация `DbusSignalEvent::ProfileChanged`. | Если за время Phase 1–2 эпоха изменилась — отказ от коммита и передача `TxUndo` (`profile_rollback.rs`) в `reconcile_to_latest_committed` / `reconcile_to_latest_committed_locked`. | Возврат `ApplyOutcome::SupersededReconciled` или откат с `ApplyOutcome::Failed`. |
 
 ### 4.2. Семантика отката, Reconcile и Shutdown Deadline
 
 - **Seqlock / In-flight Baselines**: параллельные транзакции регистрируют исходные значения оборудования в `in_flight_{tdp,odm,ctgp,kb}_baselines` с монотонно растущим `tx_id`. При снятии baseline функция `snapshot_unmanaged_*_baseline` повторяет чтение до 4 раз, проверяя совпадение `*_write_seq` до и после чтения и отсутствие записи от другой активной транзакции.
-- **Неполный откат**: если `rollback_hardware` не смог восстановить часть параметров, под `hw_reconcile_lock` вызывается `sync_active_profile_from_hw_readback()`, синхронизирующий `active_profile` с фактически подтверждённым состоянием железа.
+- **Неполный откат**: если `rollback_tx` / `rollback_tx_locked` (`crates/uccd/src/backend/profile_rollback.rs`) не смог восстановить часть параметров, под `hw_reconcile_lock` вызывается `sync_active_profile_from_hw_readback()` (`crates/uccd/src/backend/profile_readback.rs`), синхронизирующий `active_profile` с фактически подтверждённым состоянием железа.
 - **Ограниченное завершение (`DaemonRuntime::shutdown`)**:
   1. Устанавливается `begin_shutdown()`, останавливаются `worker_stop` (Condvar) и `stop_tx` (watch), прерываются async-задачи Tokio (бюджет `5 ms`).
   2. Регистрируется `ShutdownHandoffGuard` в глобальном реестре `IN_FLIGHT_SHUTDOWNS` до освобождения имени на шине.
   3. Немедленно снимаются D-Bus объекты (`/com/uniwill/uccd`, `/de/uniwill/uccd`) и освобождается `com.uniwill.uccd`.
   4. В отсоединённом OS-потоке `uccd-shutdown` вызываются `wait_in_flight_hw_ops()`, `backend.shutdown()` (возврат вентиляторов в авто-режим, восстановление CPU defaults) и передача невосстановленных CPU defaults преемнику (`ShutdownOutcome::Completed(Option<CpuDefaultsSnapshot>)`).
-  5. Основной поток ждёт не дольше `timeout = 5 s` (`uccd/src/main.rs`); при истечении дедлайна выставляется `shutdown_wait_expired = true`, что немедленно прерывает любые оставшиеся циклы записи/отката (`abort_apply_on_shutdown`), а `systemd` дополнительно запускает `ExecStopPost=-/usr/lib/ucc/ucc-hardware --fan-auto` (`TimeoutStopSec=10s`).
+  5. Основной поток ждёт не дольше `timeout = 5 s` (`crates/uccd/src/main.rs`); при истечении дедлайна выставляется `shutdown_wait_expired = true`, что немедленно прерывает любые оставшиеся циклы записи/отката (`abort_apply_on_shutdown`), а `systemd` дополнительно запускает `ExecStopPost=-/usr/lib/ucc/ucc-hardware --fan-auto` (`TimeoutStopSec=10s`).
 
 ---
 
@@ -328,11 +328,11 @@ D-Bus Caller (:1.xxx)
 
 Выявленные дефекты (совместно с историческим корпусом `findings.json`) служат входной базой для регрессионного корпуса `bug-reintroduction` в симуляционном стенде.
 
-### 7.2. Закреплённый Master Plan v4.1 (`v1.1 → v2.0.0 GA`)
+### 7.2. Закреплённый Master Plan v4.3 (`v1.1 → v2.0.0 GA`)
 
-Единым источником истины по дальнейшему развитию архитектуры является `docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md` (Code-Verified Baseline v4.3 от коммита `9164703`, реестр `ADR-01`–`ADR-18`):
+Единым источником истины по дальнейшему развитию архитектуры является `docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md` (Code-Verified Baseline v4.3 от коммита `d21f5fa`, реестр `ADR-01`–`ADR-18`):
 
-- **4 пререквизита до M16.1 (Phase 0 / `v1.1.0-pre`)**: детерминированный `Clock` (3 оси: `AwakeInstant`, `BootInstant`, `CalendarTimestamp`), обобщённый `HardwareArbiter<E>` + чистые `Controller` FSM с формальными `ExecutionPorts` и `WriteState`, модель AML/ACPI-слоя `INOU0000`, а также `xtask baseline-check` для `d15fe00`.
+- **4 пререквизита до M16.1 (Phase 0 / `v1.1.0-pre`)**: детерминированный `Clock` (3 оси: `AwakeInstant`, `BootInstant`, `CalendarTimestamp`), обобщённый `HardwareArbiter<E>` + чистые `Controller` FSM с формальными `ExecutionPorts` и `WriteState`, модель AML/ACPI-слоя `INOU0000`, а также `xtask baseline-check` для `d21f5fa`.
 - **Отказобезопасность вне `uccd` (`ADR-16`)**: Kernel Dead-Man Switch в `kernel/uwcc-rs/src/acpi_shim.c` (`uwcc_dev_open`/`uwcc_dev_release` + heartbeat `UWCC_IOC_HEARTBEAT`), возвращающий вентиляторы в `auto` при падении или зависании демона.
 - **Simulation Stand GA + M16 GA (`v1.2.0 GA`, Phase 1–6, `ADR-07`–`ADR-13`, `ADR-15`–`ADR-18`)**: отдельный `tools/Cargo.toml` (`0` накладных расходов в production-бинарниках), единый clean-room `HardwareSpec` → `ucc-spec-gen`, 4-сторонний Safety Oracle, `Adversarial Plant Envelope`, Tier 2 `IT5571`, 5-уровневая OS-виртуализация (`Driver-in-VM` + независимый HIL Gate), 3 режима Replay, `Input Data Plane` до 8000 Hz.
 - **Продуктовая эволюция `v1.3 → v2.0.0 GA`**: M17 плагины/SDK (`ucc-extension-host`, 4 рантайма), M18 `Device Broker` + бинды/макросы, M19 `Automation Engine`, Windows GA (SCM/MSI), и обязательная миграция GUI на **Rust/Slint (`ADR-14`) с полным удалением Qt6** из конечной поставки `v2.0.0 GA`.

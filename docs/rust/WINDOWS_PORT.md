@@ -1,4 +1,4 @@
-# Windows Port Engineering Notes (`M15.1`–`M15.5`, `d15fe00`)
+# Windows Port Engineering Notes (`M15.1`–`M15.5`, `d21f5fa`)
 
 Reference architecture: [`ADR-06: Cross-Platform Linux-First & Windows Architecture`](./execution/decisions/ADR-06-windows-port-architecture.md).
 
@@ -11,7 +11,7 @@ Reference architecture: [`ADR-06: Cross-Platform Linux-First & Windows Architect
   - Unix: `/etc/ucc/settings.json`, `$XDG_CONFIG_HOME/ucc` (fallback `$HOME/.config/ucc`, then `/var/lib/ucc/user-config`), `/run/ucc/sleep-state.json`.
   - Windows: `%ProgramData%\ucc-rusted\settings.json`, `%APPDATA%\ucc-rusted` (fallback `%USERPROFILE%\AppData\Roaming\ucc-rusted`, then `%ProgramData%\ucc-rusted`), `%ProgramData%\ucc-rusted\run\sleep-state.json`.
 
-| Milestone | Scope | Primary Crates / Surfaces | Status (`d15fe00`) |
+| Milestone | Scope | Primary Crates / Surfaces | Status (`d21f5fa`) |
 |---|---|---|---|
 | `M15.1` | Named Pipe IPC, SDDL ACL/SID security boundary, Windows SCM service wrapper, platform paths | `ucc-dbus`, `ucc-config`, `uccd` | Implemented + CI tested (`ucc-config`, `ucc-dbus`); `uccd` contract-tested |
 | `M15.2` | Driverless ACPI WMI EC backend (`root\WMI` `AcpiTest_MULong`) & EV/WHQL boundary | `ucc-hardware` | Implemented + Linux contract-tested |
@@ -97,7 +97,7 @@ Driverless WMI is the default Windows path; any feature requiring `SMRW`, `PWUP`
 
 ## 4. `M15.3` — Telemetry, Power Management, Display, and Lid Events
 
-- **NVIDIA Telemetry (`ucc-hardware::nvml`):** Dynamic `libloading` resolution loads `nvml.dll` on Windows (mirroring `libnvidia-ml.so.1` on Unix) with no compile-time CUDA/NVML SDK dependency, using a trusted-first search order (`<SystemRoot>\System32\nvml.dll`, `<ProgramFiles>\NVIDIA Corporation\NVSMI\nvml.dll`, then `nvml.dll` fallback). Telemetry polling respects GPU idle/sleep states to avoid unnecessary dGPU wakeups.
+- **NVIDIA Telemetry (`ucc-hardware::nvml`):** Dynamic `libloading` resolution loads `nvml.dll` on Windows (mirroring `libnvidia-ml.so.1` on Unix) with no compile-time CUDA/NVML SDK dependency, restricting lookup strictly to trusted absolute paths (`<SystemRoot>\System32\nvml.dll` and `<ProgramFiles>\NVIDIA Corporation\NVSMI\nvml.dll`); loading bare `"nvml.dll"` is explicitly forbidden (no relative fallback) to prevent DLL search-order hijacking when `uccd` runs as `LocalSystem`. Telemetry polling respects GPU idle/sleep states to avoid unnecessary dGPU wakeups.
 - **CPU Power Management (Windows Power Management API / `powrprof.dll`):** Maps profile CPU tuning onto `GUID_PROCESSOR_SETTINGS_SUBGROUP` (`54533251-82be-4824-96c1-47b60b740d00`) settings:
   - Energy Performance Preference (EPP): `GUID_PROCESSOR_PERF_ENERGY_PREFERENCE` (`36687f9e-e3a5-4dbf-b1dc-15eb381c6863`, `0..=100`);
   - Minimum / Maximum processor state (throttle): `GUID_PROCESSOR_THROTTLE_MINIMUM` (`893dee8e-2bef-41e0-89c6-b55d0929964c`) and `GUID_PROCESSOR_THROTTLE_MAXIMUM` (`bc5038f7-23e0-4960-96da-33abaf5935ec`);
@@ -120,15 +120,15 @@ Driverless WMI is the default Windows path; any feature requiring `SMRW`, `PWUP`
   - CCCD: `00002902-0000-1000-8000-00805f9b34fb`
 - **Protocol invariants:** 8-byte framed packets (`0xFE ... 0xEF`), `80 ms` minimum inter-write gap (`BLE_WRITE_GAP`), `10 s` keepalive (`KEEPALIVE_INTERVAL`).
 - **Pump code `1` (`V12`) prohibition:** Pump voltage code `1` is rejected across all layers (API, protocol encoder, and WinRT transport). Valid manual pump codes are `0` (`11V`), `2` (`7V`), `3` (`8V`), and `4` (`Off`).
-- **`LiveWinRtGattBridge` status (`d15fe00`):** Uses direct `combase.dll` FFI (`RoGetActivationFactory` for `BluetoothLEDevice`, RAII `ComApartmentGuard` / `HStringGuard` / `ComUnknownGuard`, zero external crates) to validate WinRT activation factory availability; live async GATT operations (`scan_devices`, `connect`, `write_characteristic`) currently return `E_NOTIMPL` pending async WinRT dispatcher integration.
+- **`LiveWinRtGattBridge` status (`d21f5fa`):** Uses direct `combase.dll` FFI (`RoGetActivationFactory` for `BluetoothLEDevice`, RAII `ComApartmentGuard` / `HStringGuard` / `ComUnknownGuard`, zero external crates) to validate WinRT activation factory availability; live async GATT operations (`scan_devices`, `connect`, `write_characteristic`) currently return `E_NOTIMPL` pending async WinRT dispatcher integration.
 
 ### Direct USB HID Lighting (`ucc-lighting::hid_transport`, `ucc-lighting::windows_hid`)
 
 - `UniwillHidTransport` sits atop the portable `HidDeviceTransport` trait, backed by `/dev/hidraw*` on Linux and `ucc-lighting::windows_hid` (`WindowsHidTransport` / `WinHidSysApi` / `LiveWinHidSysApi`) using `HidD_SetFeature` / `HidD_GetFeature` over direct `hid.dll` / `setupapi.dll` / `kernel32.dll` FFI on Windows.
 - **Supported ITE controllers (`VID 0x048D`):**
-  - `048D:600B` — Per-key RGB keyboard (126 zones, calibrated layout mapping, hardware brightness scaled `0..=50` via report `0x08 0x02 0x01 0x05 <level>`, zone updates chunked into `<= 64`-byte feature reports with up to 16 RGB zones per `0x14` frame).
-  - `048D:7001` (4-zone front Lightbar) and `048D:7000` (5-zone Lightbar + lid logo LED) — brightness via `0x08 0x01 <level>` and per-zone color via `0x14 <zone> <r> <g> <b>`.
-- **Interface disambiguation:** Composite ITE HID devices expose multiple top-level collections (keyboard input vs vendor lighting). `UniwillHidTransport` selects the vendor lighting collection by requiring HID `usage_page >= 0xFF00` (falling back to USB `bInterfaceNumber == 1` when usage page metadata is unavailable).
+  - `048D:600B` — Per-key RGB keyboard (126 zones, 6 rows × 21 columns, calibrated layout mapping): hardware brightness scaled `0..=50` via `0x08 0x02 0x33 0x00 <level> 0x00 0x00 0x00` (off/reset via `0x08 0x01 0x00 ...`); per-key updates select each row via 8-byte feature report `0x16 0x00 <row> ...` followed by a 64-byte planar output report (`[0x00, B[0..21], G[0..21], R[0..21]]`) and commit with `0x08 0x02 0x33 0x00 <level>`.
+  - `048D:7001` (4-zone front Lightbar + optional Zone 3 lid logo) and `048D:7000` (Lightbar + lid logo LED, topology probed via `0xA2`) — per-zone color via `0x14 <zone_flag> <slot> <r> <g> <b> 0x00 0x00`; brightness/apply via `0x08 <ctrl> 0x01 0x01 <level> 0x01 0x00 0x00` where `<ctrl>` is `0x21` (Hinge), `0x22` (Base/front Lightbar), or `0x23` (Lid logo) (`0..=100` on `7001`, `0..=50` on `7000`); `0x08 0x01 <zone_flag> 0x00 ...` is off/reset.
+- **Interface disambiguation:** Composite ITE HID devices expose multiple top-level collections (keyboard input vs vendor lighting). `UniwillHidTransport` and `WindowsHidTransport` select the vendor lighting collection by requiring HID `usage_page >= 0xFF00` while explicitly excluding `usage_page == 0xFF89` (`ITE_USAGE_PAGE_EXCLUDED_FF89`, non-LED vendor collection on `048D:600B` `MI_00`; priority `0xFF03 > 0xFF12 > 0xFF02 > other >= 0xFF00`), falling back to USB `bInterfaceNumber == 1` when usage page metadata is unavailable.
 
 ## 6. `M15.5` — Windows Tray, Standalone Qt6 GUI, and CI Coverage
 

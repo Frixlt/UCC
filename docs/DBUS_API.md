@@ -145,8 +145,8 @@
 | 42 | `GetCTGPAdjustmentSupported` | `() -> (b)` | `() -> bool` | `Read` | `Read` | Аппаратная поддержка регулировки cTGP. |
 | 43 | `GetHwpDynamicBoostSupported` | `() -> (b)` | `() -> bool` | `Read` | `Read` | Поддержка Intel HWP Dynamic Boost. |
 | 44 | `GetMonitorDataSince` | `(x) -> (ay)` | `(since_timestamp_ms: i64) -> Vec<u8>` | `Read` | `Read` | Бинарная выгрузка 10 временных рядов телеметрии с момента `since_timestamp_ms` (Unix мс). |
-| 45 | `SetMonitorHistoryHorizon` | `(i) -> ()` | `(seconds: i32) -> zbus::fdo::Result<()>` | `Control` | `Misc` | Устанавливает горизонт хранения истории мониторинга (`1..=86400` с; вне диапазона возвращает `InvalidArgs`). |
-| 46 | `GetMonitorHistoryHorizon` | `() -> (i)` | `() -> i32` | `Read` | `Read` | Возвращает текущий горизонт хранения истории мониторинга в секундах (по умолчанию `60`). |
+| 45 | `SetMonitorHistoryHorizon` | `(i) -> ()` | `(seconds: i32) -> zbus::fdo::Result<()>` | `Control` | `Misc` | Устанавливает горизонт хранения истории мониторинга (D-Bus принимает `1..=86400` с и возвращает `InvalidArgs` вне диапазона; в `uccd` значение клампится в `60..=7200` с). |
+| 46 | `GetMonitorHistoryHorizon` | `() -> (i)` | `() -> i32` | `Read` | `Read` | Возвращает текущий горизонт хранения истории мониторинга в секундах (live-дефолт в `uccd` — `1800`; заглушка трейта `UccdBackend` — `60`). |
 
 ### 3.4. Профили производительности, настройки и StateMap (18 методов)
 

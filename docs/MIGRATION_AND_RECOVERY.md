@@ -2,7 +2,7 @@
 
 [Сборка и упаковка](BUILDING.md) · [Проверки и тестирование](TESTING.md)
 
-Документ описывает подготовку резервных копий перед обновлением, переход с `frixit-control-center` / C++ UCC и TUXEDO Control Center (TCC) на `ucc-rusted` (`v1.0.0-rc1`, ветка `hardening/v1.0-ga`, коммит `d15fe00`), механизмы атомарной записи и восстановления повреждённой конфигурации, аварийный сброс оборудования и полный откат к прежнему пакету.
+Документ описывает подготовку резервных копий перед обновлением, переход с `frixit-control-center` / C++ UCC и TUXEDO Control Center (TCC) на `ucc-rusted` (`v1.0.0-rc1`, ветка `hardening/v1.0-ga`, коммит `d21f5fa`), механизмы атомарной записи и восстановления повреждённой конфигурации, аварийный сброс оборудования и полный откат к прежнему пакету.
 
 ## 1. Предмиграционный чек-лист резервного копирования
 
@@ -59,7 +59,7 @@ sudo chmod 0600 "$BACKUP_DIR/systemd-state.txt"
    sudo systemctl disable --now tccd.service tuxedo-power.service 2>/dev/null || true
    ```
 2. Установите новый пакет:
-   - **Arch Linux:** `PKGBUILD` объявляет `provides=("uniwill-control-center=$pkgver" "frixit-control-center=$pkgver")`, `conflicts=('uniwill-control-center' 'uniwill-control-center-mechrevo' 'frixit-control-center')`, `replaces=('frixit-control-center')`.
+   - **Arch Linux:** `PKGBUILD` объявляет `provides=("uniwill-control-center=$epoch:$pkgver" "frixit-control-center=$epoch:$pkgver")`, `conflicts=('uniwill-control-center' 'uniwill-control-center-mechrevo' 'frixit-control-center')`, `replaces=('frixit-control-center')`.
      ```bash
      sudo pacman -U ./ucc-rusted-*.pkg.tar.zst
      ```
