@@ -5,7 +5,7 @@
 Второй релиз-кандидат `ucc-rusted` (`hardening/v1.0-ga`): аппаратный аудит EC
 N133MRO62, раунды hardening 13–27, декомпозиция бэкенда `uccd` на **11 доменных
 модулей**, пост-GA волны аудита клиентов и GUI, автоматизация CI/безопасности и
-Master Plan v4.3 с проверкой `K-1`. Подтверждённые метрики: **`1 196` Rust-тестов
+ARB-аудированный Master Plan v4.4 (`C01–C13`, `74` требования, `FINAL_ROADMAP.md`) с валидатором `K-1` (`design`/`release-gate`). Подтверждённые метрики: **`1 196` Rust-тестов
 + `27` целей CTest** (+ `13` `no_std` тестов ядра), **`130` методов D-Bus + `7`
 сигналов**, **`401/401` SPDX**, **0 новых внешних Cargo-зависимостей** (`MSRV
 1.89`, `edition = "2021"`). Подробные заметки о релизе:
@@ -18,7 +18,7 @@ Master Plan v4.3 с проверкой `K-1`. Подтверждённые ме�
 - **Qt6 GUI, CLI, трей и сессионный агент (`ucc-gui`, `ucc-cli`, `ucc-desktop`, `ucc-session-agent`):**
   - Гейтинг Display MUX (`DDS`/read-only/`supportedModes`), адаптация контролов зарядки/веб-камеры для `X6AR55xY`, минимум `25%` для ненулевых точек кривой вентилятора, синхронизация `HasTemporaryFanCurves` в трее и закрытие волн `REV-1/2`, 10-reviewer и Wave 1–2 `AUDIT-1..10`.
 - **CI, безопасность, бейджи и архитектура:**
-  - Динамические бейджи **Shields.io** (`scripts/badge_stats.py`, orphan-ветка `badges`), **OpenSSF Scorecard** (`scorecard.yml`), **Codecov** (`coverage.yml`), версионно-независимый **Master Plan v4.3** (`docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md`) и CI-валидатор **`K-1`** (`scripts/check_arch_docs.py`).
+  - Динамические бейджи **Shields.io** (`scripts/badge_stats.py`, orphan-ветка `badges`), **OpenSSF Scorecard** (`scorecard.yml`), **Codecov** (`coverage.yml`), ARB-аудированный **Master Plan v4.4** + нормативный пакет (`ARCHITECTURE_CONTRACTS.md`, `FINAL_ROADMAP.md`, `REQUIREMENTS_TRACEABILITY.toml`, `CONSISTENCY_AUDIT_REGISTRY.md`) и усиленный CI-валидатор **`K-1`** (`scripts/check_arch_docs.py` с разделением `design` / `release-gate`).
 
 ## 1.0.0-rc1 — 2026-11-30
 

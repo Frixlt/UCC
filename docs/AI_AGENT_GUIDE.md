@@ -37,7 +37,7 @@
 ### 1.4 Журналы аудита `hardening/v1.0-ga` и Roadmap `v1.1 → v2.0`
 
 - **Журналы аудита `hardening/v1.0-ga`**: `docs/hardening/v1.0-agent1.md`, `docs/hardening/v1.0-agent2.md`, `docs/hardening/v1.0-agent3.md`, `docs/hardening/v1.0-agent4.md` — содержат верифицированные исправления и находки предрелизного харденинга `v1.0.0 GA`.
-- **Код-верифицированный Master Plan v4.3 (`v1.1 → v2.0.0 GA`)**: `docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md` — канонический план развития (пререквизиты P1–P4, контракты `WriteState`/`ExecutionPorts`/Kernel Dead-Man Switch, Simulation Stand `v1.2.0 GA` в отдельном `tools/Cargo.toml` без влияния на production-бинарники, реестр `ADR-01`–`ADR-18`, миграция на Rust/Slint GUI к `v2.0.0 GA`).
+- **ARB Audit-Aligned Master Plan v4.4 (`v1.1 → v2.0.0 GA`)**: `docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md` (подчинён нормативным `ARCHITECTURE_CONTRACTS.md`, `FINAL_ROADMAP.md` и `REQUIREMENTS_TRACEABILITY.toml`) — канонический план развития (пререквизиты P1–P4, контракты `WriteState`/`ExecutionPorts`/Kernel Dead-Man Switch, Simulation Stand `v1.2.0 GA` в отдельном `tools/Cargo.toml` без влияния на production-бинарники, реестр `ADR-01`–`ADR-18`, миграция на Rust/Slint GUI к `v2.0.0 GA`).
 
 ---
 
