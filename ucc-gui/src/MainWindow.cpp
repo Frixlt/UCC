@@ -1990,14 +1990,36 @@ void MainWindow::applyMuxStateJson( const QJsonObject &obj )
                                                                       : QStringLiteral( "Unknown" ) );
 
   const QSignalBlocker blocked( m_muxBootModeCombo );
-  const int dynIdx = m_muxBootModeCombo->findData( QStringLiteral( "dynamic" ) );
-  if ( !m_muxSupportsDds && dynIdx >= 0 )
+  QSet< QString > advertisedModes;
+  bool hasAdvertisedModes = false;
+  if ( obj[QStringLiteral( "supportedModes" )].isArray() )
   {
-    m_muxBootModeCombo->removeItem( dynIdx );
+    const QJsonArray modesArr = obj[QStringLiteral( "supportedModes" )].toArray();
+    for ( const QJsonValue &v : modesArr )
+    {
+      const QString m = v.toString().trimmed().toLower();
+      if ( !m.isEmpty() )
+      {
+        advertisedModes.insert( m );
+        hasAdvertisedModes = true;
+      }
+    }
   }
-  else if ( m_muxSupportsDds && dynIdx < 0 )
+  const struct { const char *key; const char *label; } kAllMuxModes[] = {
+    { "dynamic",   "Dynamic (Advanced Optimus)" },
+    { "dgpu_only", "dGPU Only (Discrete)" },
+    { "igpu_only", "iGPU Only (Integrated)" },
+    { "mshybrid",  "MSHybrid (Optimus)" },
+  };
+  m_muxBootModeCombo->clear();
+  for ( const auto &entry : kAllMuxModes )
   {
-    m_muxBootModeCombo->insertItem( 0, QStringLiteral( "Dynamic (Advanced Optimus)" ), QStringLiteral( "dynamic" ) );
+    const QString key = QString::fromLatin1( entry.key );
+    if ( key == QLatin1String( "dynamic" ) && !m_muxSupportsDds )
+      continue;
+    if ( hasAdvertisedModes && !advertisedModes.contains( key ) )
+      continue;
+    m_muxBootModeCombo->addItem( QString::fromLatin1( entry.label ), key );
   }
 
   const int idx = m_muxBootModeCombo->findData( bootMode );
@@ -2005,6 +2027,10 @@ void MainWindow::applyMuxStateJson( const QJsonObject &obj )
   {
     m_muxBootModeCombo->setCurrentIndex( idx );
     m_lastMuxBootMode = bootMode;
+  }
+  else
+  {
+    m_lastMuxBootMode.clear();
   }
   const QString modeText = idx >= 0 ? m_muxBootModeCombo->itemText( idx ) : bootMode;
   m_muxStatusLabel->setText( m_muxWritable

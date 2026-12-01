@@ -133,30 +133,19 @@ impl LidDisplayHandler {
             if self.disabled_monitors.is_empty() {
                 return Vec::new();
             }
-            let cached = std::mem::take(&mut self.disabled_monitors);
-            let mut cmds: Vec<(&'static str, Vec<String>)> = internal_monitors
+            let mut targets = std::mem::take(&mut self.disabled_monitors);
+            for mon in internal_monitors
                 .iter()
                 .filter(|mon| is_internal_panel(mon) && valid_output_name(mon))
-                .filter_map(|mon| build_cmd(mon, true))
-                .collect();
-            if cmds.is_empty() {
-                cmds.extend(cached.into_iter().filter_map(|mon| match backend {
-                    RefreshBackend::Hyprland => Some((
-                        "hyprctl",
-                        vec![
-                            "dispatch".to_string(),
-                            "dpms".to_string(),
-                            "on".to_string(),
-                            mon,
-                        ],
-                    )),
-                    RefreshBackend::Kde => {
-                        Some(("kscreen-doctor", vec![format!("output.{mon}.enable")]))
-                    }
-                    RefreshBackend::Unsupported => None,
-                }));
+            {
+                if !targets.iter().any(|existing| existing == mon) {
+                    targets.push(mon.clone());
+                }
             }
-            cmds
+            targets
+                .into_iter()
+                .filter_map(|mon| build_cmd(&mon, true))
+                .collect()
         }
     }
 }
@@ -206,6 +195,41 @@ mod tests {
         // Cache was cleared; a subsequent close with empty monitors and reopen does nothing.
         assert!(handler.on_lid_state_changed(true, &[]).is_empty());
         assert!(handler.on_lid_state_changed(false, &[]).is_empty());
+    }
+
+    #[test]
+    fn reopen_reenables_union_of_cached_and_reported_internal_panels() {
+        let mut handler = LidDisplayHandler::new(RefreshBackend::Hyprland);
+        let both = ["eDP-1".to_string(), "DSI-1".to_string()];
+        assert!(handler.on_lid_state_changed(false, &both).is_empty());
+        let close_cmds = handler.on_lid_state_changed(true, &both);
+        assert_eq!(close_cmds.len(), 2);
+
+        // Compositor omits disabled DSI-1 on reopen while still reporting eDP-1.
+        let open_cmds = handler.on_lid_state_changed(false, &["eDP-1".to_string()]);
+        assert_eq!(
+            open_cmds,
+            vec![
+                (
+                    "hyprctl",
+                    vec![
+                        "dispatch".into(),
+                        "dpms".into(),
+                        "on".into(),
+                        "eDP-1".into()
+                    ]
+                ),
+                (
+                    "hyprctl",
+                    vec![
+                        "dispatch".into(),
+                        "dpms".into(),
+                        "on".into(),
+                        "DSI-1".into()
+                    ]
+                ),
+            ]
+        );
     }
 
     #[test]

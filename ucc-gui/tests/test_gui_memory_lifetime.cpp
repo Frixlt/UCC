@@ -7,6 +7,7 @@
 #include <QDBusInterface>
 #include <QElapsedTimer>
 #include <QFrame>
+#include <QJsonArray>
 #include <QJsonObject>
 #include <QLabel>
 #include <QPointer>
@@ -399,6 +400,24 @@ private slots:
     QCOMPARE( win.m_muxBootModeCombo->findData( QStringLiteral( "dynamic" ) ), 0 );
     QCOMPARE( win.m_muxBootModeCombo->currentData().toString(), QStringLiteral( "dynamic" ) );
     QVERIFY( !win.m_muxStatusLabel->text().contains( QStringLiteral( "read-only" ), Qt::CaseInsensitive ) );
+
+    // 4. Daemon supportedModes array filters combo entries and unknown bootMode clears m_lastMuxBootMode.
+    QJsonObject subsetModes;
+    subsetModes.insert( QStringLiteral( "available" ), true );
+    subsetModes.insert( QStringLiteral( "activeGpu" ), QStringLiteral( "dgpu" ) );
+    subsetModes.insert( QStringLiteral( "bootMode" ), QStringLiteral( "unknown" ) );
+    subsetModes.insert( QStringLiteral( "supportsDds" ), false );
+    subsetModes.insert( QStringLiteral( "writable" ), true );
+    subsetModes.insert( QStringLiteral( "supportedModes" ),
+                        QJsonArray{ QStringLiteral( "dgpu_only" ), QStringLiteral( "mshybrid" ) } );
+    win.applyMuxStateJson( subsetModes );
+
+    QCOMPARE( win.m_muxBootModeCombo->count(), 2 );
+    QCOMPARE( win.m_muxBootModeCombo->findData( QStringLiteral( "dynamic" ) ), -1 );
+    QCOMPARE( win.m_muxBootModeCombo->findData( QStringLiteral( "igpu_only" ) ), -1 );
+    QVERIFY( win.m_muxBootModeCombo->findData( QStringLiteral( "dgpu_only" ) ) >= 0 );
+    QVERIFY( win.m_muxBootModeCombo->findData( QStringLiteral( "mshybrid" ) ) >= 0 );
+    QVERIFY( win.m_lastMuxBootMode.isEmpty() );
   }
 };
 
