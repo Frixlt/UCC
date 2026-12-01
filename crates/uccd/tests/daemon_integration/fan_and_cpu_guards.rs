@@ -131,7 +131,7 @@ async fn m8_recheck_bus_readiness_waits_for_the_initial_telemetry() {
             Arc::new(wrapper)
         },
     );
-    let name = "org.test.uccd.edge.start";
+    let name = unique_bus_name("org.test.uccd.edge.start");
     let task = tokio::spawn(start_runtime(backend, name, false));
     tokio::task::spawn_blocking(move || entered.recv_timeout(Duration::from_secs(3)))
         .await
@@ -182,7 +182,11 @@ fn m8_recheck_runtime_shutdown_deadline_also_caps_tokio_runtime_exit() {
         .enable_all()
         .build()
         .unwrap();
-    let runtime = tokio_runtime.block_on(start_runtime(backend, "org.test.uccd.edge.exit", false));
+    let runtime = tokio_runtime.block_on(start_runtime(
+        backend,
+        unique_bus_name("org.test.uccd.edge.exit"),
+        false,
+    ));
     let started = Instant::now();
     tokio_runtime.block_on(runtime.shutdown(Duration::from_millis(25)));
     let returned = started.elapsed();
@@ -207,7 +211,7 @@ async fn m8_recheck_shutdown_unexports_api_and_releases_the_name_even_after_time
             Arc::new(wrapper)
         },
     );
-    let name = "org.test.uccd.edge.shutdown_name";
+    let name = unique_bus_name("org.test.uccd.edge.shutdown_name");
     let runtime = start_runtime(backend, name, false).await;
     let connection_for_other_services = runtime.connection().clone();
     let unique = connection_for_other_services
@@ -241,7 +245,7 @@ async fn m8_recheck_invalid_second_tdp_write_cannot_leave_first_channel_changed(
             Arc::new(wrapper)
         },
     );
-    let name = "org.test.uccd.edge.tdp_readback";
+    let name = unique_bus_name("org.test.uccd.edge.tdp_readback");
     let runtime = start_runtime(backend, name, false).await;
     let observer = session_conn().await;
     let proxy = uccd_proxy(&observer, name).await;
@@ -280,7 +284,7 @@ async fn m8_recheck_cpu_io_failure_rolls_back_tdp_and_earlier_cpu_writes() {
         },
         |p| p,
     );
-    let name = "org.test.uccd.edge.cpu_fault";
+    let name = unique_bus_name("org.test.uccd.edge.cpu_fault");
     let runtime = start_runtime(backend, name, false).await;
     for (i, power) in [60, 85, 105].into_iter().enumerate() {
         platform.set_tdp_value(i, power);
@@ -330,7 +334,12 @@ async fn m8_recheck_shutdown_restores_each_cpu_policy_to_its_own_startup_state()
         },
         |p| p,
     );
-    let runtime = start_runtime(backend, "org.test.uccd.edge.restore_cpu", false).await;
+    let runtime = start_runtime(
+        backend,
+        unique_bus_name("org.test.uccd.edge.restore_cpu"),
+        false,
+    )
+    .await;
     runtime.shutdown(Duration::from_secs(1)).await;
     assert_eq!(sysfs.get_file(&gov0).as_deref(), Some("powersave"));
     assert_eq!(sysfs.get_file(&gov1).as_deref(), Some("schedutil"));
@@ -351,7 +360,7 @@ async fn m8_recheck_battery_profile_is_retried_after_a_transient_apply_error() {
         .save(&settings)
         .unwrap();
     let (backend, platform, sysfs, _) = build_test_backend(root.path());
-    let name = "org.test.uccd.edge.profile_retry";
+    let name = unique_bus_name("org.test.uccd.edge.profile_retry");
     let runtime = start_runtime(backend.clone(), name, false).await;
     let observer = session_conn().await;
     let proxy = uccd_proxy(&observer, name).await;
@@ -377,7 +386,7 @@ async fn m8_recheck_saving_active_profile_fails_without_changing_live_profile_if
     let root = tempfile::tempdir().unwrap();
     std::fs::create_dir(root.path().join("settings.json")).unwrap();
     let (backend, _, _, _) = build_test_backend(root.path());
-    let name = "org.test.uccd.edge.activate_persist";
+    let name = unique_bus_name("org.test.uccd.edge.activate_persist");
     let runtime = start_runtime(backend, name, false).await;
     let observer = session_conn().await;
     let proxy = uccd_proxy(&observer, name).await;
@@ -410,7 +419,7 @@ async fn m8_recheck_charging_threshold_failure_does_not_leave_hardware_changed()
         },
         |p| p,
     );
-    let name = "org.test.uccd.edge.charge_store";
+    let name = unique_bus_name("org.test.uccd.edge.charge_store");
     let runtime = start_runtime(backend, name, false).await;
     let observer = session_conn().await;
     let proxy = uccd_proxy(&observer, name).await;
@@ -443,7 +452,7 @@ async fn m8_recheck_changing_power_device_cpu_policy_reapplies_the_current_profi
         },
         |p| p,
     );
-    let name = "org.test.uccd.edge.cpu_overlay";
+    let name = unique_bus_name("org.test.uccd.edge.cpu_overlay");
     let runtime = start_runtime(backend.clone(), name, false).await;
     let observer = session_conn().await;
     let proxy = uccd_proxy(&observer, name).await;
@@ -473,10 +482,10 @@ async fn m8_recheck_releasing_a_well_known_name_keeps_power_requests_for_the_con
         },
         |p| p,
     );
-    let name = "org.test.uccd.edge.app_name";
+    let name = unique_bus_name("org.test.uccd.edge.app_name");
     let runtime = start_runtime(backend, name, false).await;
     let app = session_conn().await;
-    let ephemeral_name = "org.test.uccd.edge.client";
+    let ephemeral_name = unique_bus_name("org.test.uccd.edge.client");
     app.request_name(ephemeral_name).await.unwrap();
     let proxy = uccd_proxy(&app, name).await;
     assert!(proxy
@@ -547,7 +556,7 @@ async fn m8_recheck_intel_igpu_discovery_does_not_pick_the_first_intel_discrete_
         },
         |p| p,
     );
-    let name = "org.test.uccd.edge.igpu";
+    let name = unique_bus_name("org.test.uccd.edge.igpu");
     let runtime = start_runtime(backend, name, false).await;
     let observer = session_conn().await;
     let proxy = uccd_proxy(&observer, name).await;
@@ -630,7 +639,7 @@ async fn m8_recheck_supported_nvidia_offset_reaches_the_hardware_controller() {
         },
         |p| p,
     );
-    let name = "org.test.uccd.edge.ctgp";
+    let name = unique_bus_name("org.test.uccd.edge.ctgp");
     let runtime = start_runtime(backend, name, false).await;
     let observer = session_conn().await;
     let proxy = uccd_proxy(&observer, name).await;
@@ -697,7 +706,7 @@ async fn m8_recheck_explicit_cpu_core_selection_is_applied_by_the_live_daemon() 
     let root = tempfile::tempdir().unwrap();
     let (backend, _, sysfs, _) = build_test_backend(root.path());
     let cpu1 = root.path().join("sys/devices/system/cpu/cpu1/online");
-    let name = "org.test.uccd.edge.cpu_selection";
+    let name = unique_bus_name("org.test.uccd.edge.cpu_selection");
     let runtime = start_runtime(backend, name, false).await;
     let observer = session_conn().await;
     let proxy = uccd_proxy(&observer, name).await;
@@ -726,7 +735,7 @@ async fn m8_recheck_explicit_cpu_core_selection_is_applied_by_the_live_daemon() 
 async fn m8_recheck_fan_profile_saved_with_outer_name_remains_usable_after_restart() {
     let root = tempfile::tempdir().unwrap();
     let (backend, _, _, _) = build_test_backend(root.path());
-    let name = "org.test.uccd.edge.fan_save";
+    let name = unique_bus_name("org.test.uccd.edge.fan_save");
     let id = "fan-outer-name";
     let payload = json!({
         "id": id,
@@ -775,7 +784,7 @@ async fn m8_recheck_webcam_status_delegates_to_platform_backend() {
             p
         },
     );
-    let name = "org.test.uccd.edge.webcam";
+    let name = unique_bus_name("org.test.uccd.edge.webcam");
     let runtime = start_runtime(backend, name, false).await;
     let observer = session_conn().await;
     let proxy = uccd_proxy(&observer, name).await;

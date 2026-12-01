@@ -73,6 +73,10 @@ pub struct ExperimentalSettings {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub hotkey_actions: BTreeMap<String, String>,
+
+    /// Forward-compatible preservation of unknown v1.1+ experimental settings across downgrades.
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 impl Default for ExperimentalSettings {
@@ -80,6 +84,7 @@ impl Default for ExperimentalSettings {
         Self {
             mode_button_0x00b0_action: default_mode_btn(),
             hotkey_actions: BTreeMap::new(),
+            extra: BTreeMap::new(),
         }
     }
 }

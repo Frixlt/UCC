@@ -846,9 +846,26 @@ fn fuzz_domain2_mechrevo_tcc_and_aquaris_import() {
                 fan.insert("offsetFanspeed".to_string(), json!(i64::MAX));
             }
         }
+        // Non-monotonic extreme speeds (100% -> 0%) must fail domain validation rather than passing silently.
         reg_curves["tableCPU"] = json!([
             { "temp": 0, "speed": i64::MAX },
             { "temp": 100, "speed": i64::MIN }
+        ]);
+        assert!(
+            convert_mechrevo_tcc(
+                &base_settings,
+                &reg_profiles,
+                &base_user,
+                &reg_curves,
+                &base_hw,
+            )
+            .is_err(),
+            "non-monotonic saturated curve must be rejected by domain validation"
+        );
+        // Monotonic extreme speeds (i64::MIN -> i64::MAX) must saturate cleanly to [0, 100] without overflow.
+        reg_curves["tableCPU"] = json!([
+            { "temp": 0, "speed": i64::MIN },
+            { "temp": 100, "speed": i64::MAX }
         ]);
         let (out_settings, _) = convert_mechrevo_tcc(
             &base_settings,
@@ -857,7 +874,7 @@ fn fuzz_domain2_mechrevo_tcc_and_aquaris_import() {
             &reg_curves,
             &base_hw,
         )
-        .expect("extreme i64 speed/offset must saturate cleanly");
+        .expect("monotonic extreme i64 speed/offset must saturate cleanly");
         if let Some(profs) = out_settings.get("profiles").and_then(Value::as_object) {
             for prof in profs.values() {
                 for key in ["tableCPU", "tableGPU"] {

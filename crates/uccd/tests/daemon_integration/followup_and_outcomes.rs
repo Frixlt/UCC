@@ -143,7 +143,7 @@ async fn followup_01_brightness_verify_failure_does_not_start_rollback_after_dea
         },
     }));
 
-    let name = "org.test.uccd.reg.followup_01";
+    let name = unique_bus_name("org.test.uccd.reg.followup_01");
     let runtime = start_runtime(backend, name, false).await;
     let conn = session_conn().await;
     let proxy = uccd_proxy(&conn, name).await;
@@ -203,7 +203,7 @@ async fn followup_02_failed_odm_without_readback_does_not_leave_a_different_mode
         },
     );
     let ctl = rx.recv().unwrap();
-    let name = "org.test.uccd.reg.followup_02";
+    let name = unique_bus_name("org.test.uccd.reg.followup_02");
     let runtime = start_runtime(backend, name, false).await;
     let conn = session_conn().await;
     let proxy = uccd_proxy(&conn, name).await;
@@ -248,7 +248,7 @@ async fn followup_03_successful_edit_is_persisted_if_an_activation_supersedes_it
             Arc::new(w)
         },
     );
-    let name = "org.test.uccd.reg.followup_03";
+    let name = unique_bus_name("org.test.uccd.reg.followup_03");
     let runtime = start_runtime(backend, name, false).await;
     let conn = session_conn().await;
     let proxy = uccd_proxy(&conn, name).await;
@@ -292,7 +292,7 @@ async fn followup_04_concurrent_edit_and_activation_agree_on_the_active_profile_
             Arc::new(w)
         },
     );
-    let name = "org.test.uccd.reg.followup_04";
+    let name = unique_bus_name("org.test.uccd.reg.followup_04");
     let runtime = start_runtime(backend, name, false).await;
     let conn = session_conn().await;
     let proxy = uccd_proxy(&conn, name).await;
@@ -337,7 +337,7 @@ async fn followup_05_drm_resolution_only_data_does_not_claim_refresh_rate_or_act
         },
         |p| p,
     );
-    let name = "org.test.uccd.reg.followup_05";
+    let name = unique_bus_name("org.test.uccd.reg.followup_05");
     let runtime = start_runtime(backend, name, false).await;
     let conn = session_conn().await;
     let proxy = uccd_proxy(&conn, name).await;
@@ -376,7 +376,7 @@ async fn followup_06_configured_ycbcr_workaround_uses_driver_debugfs_node() {
         },
         |p| p,
     );
-    let name = "org.test.uccd.reg.followup_06";
+    let name = unique_bus_name("org.test.uccd.reg.followup_06");
     let runtime = start_runtime(backend, name, false).await;
     let conn = session_conn().await;
     let proxy = uccd_proxy(&conn, name).await;
@@ -419,7 +419,7 @@ async fn followup_07_second_integrated_pci_gpu_does_not_fill_discrete_slot() {
         },
         |p| p,
     );
-    let name = "org.test.uccd.reg.followup_07";
+    let name = unique_bus_name("org.test.uccd.reg.followup_07");
     let runtime = start_runtime(backend, name, false).await;
     let conn = session_conn().await;
     let proxy = uccd_proxy(&conn, name).await;
@@ -449,7 +449,7 @@ async fn m8_outcomes_odm_read_error_after_preflight_restores_baseline() {
         },
     );
     let ctl = rx.recv().unwrap();
-    let name = "org.test.uccd.reg.outcomes_odm_disappeared";
+    let name = unique_bus_name("org.test.uccd.reg.outcomes_odm_disappeared");
     let runtime = start_runtime(backend, name, false).await;
     let conn = session_conn().await;
     let proxy = uccd_proxy(&conn, name).await;
@@ -487,7 +487,7 @@ async fn m8_outcomes_failed_reapply_of_superseded_edit_does_not_persist() {
             Arc::new(w)
         },
     );
-    let name = "org.test.uccd.reg.outcomes_failed_reapply";
+    let name = unique_bus_name("org.test.uccd.reg.outcomes_failed_reapply");
     let runtime = start_runtime(backend, name, false).await;
     let conn = session_conn().await;
     let proxy = uccd_proxy(&conn, name).await;
@@ -554,7 +554,7 @@ async fn m8_outcomes_stale_revision_rollback_does_not_overwrite_winner() {
         },
     );
     let ctl = rx.recv().unwrap();
-    let name = "org.test.uccd.reg.outcomes_stale_undo";
+    let name = unique_bus_name("org.test.uccd.reg.outcomes_stale_undo");
     let runtime = start_runtime(backend, name, false).await;
     let conn = session_conn().await;
     let proxy = uccd_proxy(&conn, name).await;
@@ -575,14 +575,24 @@ async fn m8_outcomes_stale_revision_rollback_does_not_overwrite_winner() {
     release.send(()).unwrap();
     handoff_wait_gate(rollback_entered).await;
     let winner_id = winner.id.clone();
+    let winner_conn = session_conn().await;
     let winner_task = tokio::spawn(async move {
-        let c = session_conn().await;
-        uccd_proxy(&c, name)
+        uccd_proxy(&winner_conn, name)
             .await
             .set_active_profile(&winner_id)
             .await
     });
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Deterministically wait until `winner_task` has entered Phase 2 and written TDP 62
+    // before releasing the stale rollback (eliminates fixed-sleep flake under load).
+    let winner_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while platform.read_tdp(0).ok() != Some(62) && std::time::Instant::now() < winner_deadline {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert_eq!(
+        platform.read_tdp(0).ok(),
+        Some(62),
+        "winner_task did not enter Phase 2 before rollback release"
+    );
     release_rollback.send(()).unwrap();
     assert!(winner_task.await.unwrap().unwrap());
     assert_eq!(platform.read_tdp(0).unwrap(), 62);
@@ -699,7 +709,7 @@ async fn m8_outcomes_no_new_cpu_restore_write_after_shutdown_deadline() {
             ac_unplug_debounce: Duration::from_secs(3),
         },
     }));
-    let name = "org.test.uccd.reg.outcomes_shutdown_cpu";
+    let name = unique_bus_name("org.test.uccd.reg.outcomes_shutdown_cpu");
     let runtime = start_runtime(backend, name, false).await;
     sysfs.set_file(&nt, "1");
     *ctl.read_gate.lock().unwrap() = Some((started, wait));
@@ -747,7 +757,7 @@ async fn m8_outcomes_power_worker_reapplies_edited_battery_profile() {
             Arc::new(w)
         },
     );
-    let name = "org.test.uccd.reg.outcomes_worker_revision";
+    let name = unique_bus_name("org.test.uccd.reg.outcomes_worker_revision");
     let runtime = start_runtime(backend.clone(), name, false).await;
     let conn = session_conn().await;
     let proxy = uccd_proxy(&conn, name).await;
@@ -791,7 +801,7 @@ async fn failed_cpu_restore_is_carried_to_the_next_daemon() {
         .unwrap();
     let (first, _, sysfs, _) =
         build_custom_backend(root.path(), true, |s| s.set_file(&no_turbo, "0"), |p| p);
-    let name = "org.test.uccd.reg.failed_cpu_cleanup_handoff";
+    let name = unique_bus_name("org.test.uccd.reg.failed_cpu_cleanup_handoff");
     let runtime = start_runtime(first, name, false).await;
     sysfs.set_file(&no_turbo, "1");
     sysfs.set_write_error(&no_turbo);

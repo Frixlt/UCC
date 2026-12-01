@@ -43,6 +43,26 @@ pub fn has_ite_sysfs_leds(sysfs: &dyn Sysfs, sys_root: &Path) -> bool {
     has_kbd || has_lb
 }
 
+/// Selected lighting transport family (`M14` / `ADR-05`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LightingTransportKind {
+    Hidraw,
+    Sysfs,
+}
+
+/// Returns which lighting transport family will be selected for the given platform and sysfs tree.
+pub fn lighting_transport_kind_for(
+    backend_kind: PlatformBackendKind,
+    sysfs: &dyn Sysfs,
+    sys_root: &Path,
+) -> LightingTransportKind {
+    if backend_kind == PlatformBackendKind::Uwcc || !has_ite_sysfs_leds(sysfs, sys_root) {
+        LightingTransportKind::Hidraw
+    } else {
+        LightingTransportKind::Sysfs
+    }
+}
+
 /// Selects the lighting transport for keyboard backlight and front lightbar (`M14` / `ADR-05`).
 ///
 /// Prefers direct USB `hidraw` ([`UniwillHidTransport`] + [`HidrawDeviceTransport`]) when
@@ -53,12 +73,11 @@ pub fn select_lighting_transport(
     sysfs: &dyn Sysfs,
     sys_root: &Path,
 ) -> Arc<dyn LightingTransport> {
-    if backend_kind == PlatformBackendKind::Uwcc || !has_ite_sysfs_leds(sysfs, sys_root) {
-        Arc::new(UniwillHidTransport::new(Arc::new(
+    match lighting_transport_kind_for(backend_kind, sysfs, sys_root) {
+        LightingTransportKind::Hidraw => Arc::new(UniwillHidTransport::new(Arc::new(
             HidrawDeviceTransport::new(),
-        )))
-    } else {
-        Arc::new(SysfsLedTransport::default())
+        ))),
+        LightingTransportKind::Sysfs => Arc::new(SysfsLedTransport::default()),
     }
 }
 
@@ -69,7 +88,9 @@ pub fn select_lighting_transport_with_platform(
     sysfs: &dyn Sysfs,
     sys_root: &Path,
 ) -> Arc<dyn LightingTransport> {
-    if platform.kind() == PlatformBackendKind::Uwcc || !has_ite_sysfs_leds(sysfs, sys_root) {
+    if lighting_transport_kind_for(platform.kind(), sysfs, sys_root)
+        == LightingTransportKind::Hidraw
+    {
         let transport = UniwillHidTransport::new(Arc::new(HidrawDeviceTransport::new()));
         if platform.kind() == PlatformBackendKind::Uwcc {
             let platform_ref = Arc::clone(platform);
@@ -360,13 +381,19 @@ impl LiveUccdBackend {
         let blank_kb = self.effective_lid_lighting_policy().0;
         let (ok, blanked_under_lid) = {
             let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
-            if expected_seq.is_some_and(|seq| self.kb_hw_writer_seq.load(Ordering::SeqCst) != seq) {
+            if self.shutdown_wait_expired.load(Ordering::SeqCst)
+                || expected_seq
+                    .is_some_and(|seq| self.kb_hw_writer_seq.load(Ordering::SeqCst) != seq)
+            {
                 return false;
             }
             self.apply_keyboard_rollback_locked(&mut ctrl, snap, blank_kb)
         };
         if ok && !blanked_under_lid {
-            self.lock_mutex(&self.lightbar_ctrl).keyboard_changed();
+            let mut lb = self.lock_mutex(&self.lightbar_ctrl);
+            if !self.write_aborted_by_shutdown() {
+                lb.keyboard_changed();
+            }
         }
         ok
     }
@@ -468,6 +495,9 @@ impl LiveUccdBackend {
         let (blank_kbd_on_lid_close, _) = self.effective_lid_lighting_policy_for(profile);
         let (captured_snap, blanked_under_lid, hw_res) = {
             let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
+            if self.write_aborted_by_shutdown() {
+                return Ok((false, None));
+            }
             if !ctrl.is_available() {
                 let _ = ctrl.init();
             }
@@ -476,10 +506,14 @@ impl LiveUccdBackend {
             }
             // Capture rollback snapshot atomically under the same `keyboard_ctrl` lock
             // immediately before mutating hardware state (`REV4 P1-1`).
-            let captured_snap = ctrl.snapshot_hardware_state().map(|hw| {
-                let lid_saved = self.lock_mutex(&self.lid_saved_keyboard_states).clone();
-                (hw, lid_saved)
-            });
+            let captured_snap = in_flight_tx_id
+                .and_then(|tx_id| self.lookup_other_in_flight_kb(tx_id))
+                .or_else(|| {
+                    ctrl.snapshot_hardware_state().map(|hw| {
+                        let lid_saved = self.lock_mutex(&self.lid_saved_keyboard_states).clone();
+                        (hw, lid_saved)
+                    })
+                });
             if let (Some(tx_id), Some(ref snap)) = (in_flight_tx_id, &captured_snap) {
                 self.record_in_flight_kb_baseline(tx_id, snap);
             }
@@ -509,7 +543,10 @@ impl LiveUccdBackend {
             return Err(captured_snap);
         }
         if !blanked_under_lid {
-            self.lock_mutex(&self.lightbar_ctrl).keyboard_changed();
+            let mut lb = self.lock_mutex(&self.lightbar_ctrl);
+            if !self.write_aborted_by_shutdown() {
+                lb.keyboard_changed();
+            }
         }
         Ok((true, captured_snap))
     }
@@ -612,7 +649,7 @@ impl LiveUccdBackend {
             self.effective_lid_lighting_policy();
         if blank_kbd_on_lid_close {
             let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
-            if self.is_lid_closed() {
+            if !self.write_aborted_by_shutdown() && self.is_lid_closed() {
                 if !ctrl.is_available() {
                     let _ = ctrl.init();
                 }
@@ -648,7 +685,7 @@ impl LiveUccdBackend {
 
         if blank_wc_led_on_lid_close && self.is_water_cooler_connected_now() {
             let mut cooler = self.lock_mutex(&self.cooler_controller);
-            if self.is_lid_closed() {
+            if !self.write_aborted_by_shutdown() && self.is_lid_closed() {
                 let current_rgb = cooler.desired_rgb_target();
                 if current_rgb != RgbTarget::Off {
                     if let Err(err) = cooler.turn_off_led() {
@@ -741,7 +778,7 @@ impl LiveUccdBackend {
         }
         {
             let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
-            if !self.is_lid_closed() {
+            if !self.write_aborted_by_shutdown() && !self.is_lid_closed() {
                 let saved_kbd = self.lock_mutex(&self.lid_saved_keyboard_states).clone();
                 if let Some(states) = saved_kbd {
                     if !ctrl.is_available() {
@@ -768,7 +805,7 @@ impl LiveUccdBackend {
         }
         {
             let mut cooler = self.lock_mutex(&self.cooler_controller);
-            if !self.is_lid_closed() {
+            if !self.write_aborted_by_shutdown() && !self.is_lid_closed() {
                 let saved_wc = self.lock_mutex(&self.lid_saved_wc_rgb).take();
                 if let Some(saved_wc_rgb) = saved_wc {
                     match saved_wc_rgb {
@@ -838,6 +875,9 @@ impl LiveUccdBackend {
         }
 
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        if self.write_aborted_by_shutdown() {
+            return false;
+        }
         let passive_mode = self.is_vendor_unsupported();
         let (
             prev_kb,
@@ -852,6 +892,9 @@ impl LiveUccdBackend {
         } else {
             let (blank_kbd_on_lid_close, _) = self.effective_lid_lighting_policy();
             let mut ctrl = self.lock_mutex(&self.keyboard_ctrl);
+            if self.write_aborted_by_shutdown() {
+                return false;
+            }
             if !ctrl.is_available() {
                 if let Err(err) = ctrl.init() {
                     tracing::warn!(
@@ -862,9 +905,11 @@ impl LiveUccdBackend {
             let prev_kb = if ucc_config::is_read_only_preview() {
                 None
             } else {
-                ctrl.snapshot_hardware_state().map(|hw| {
-                    let lid_saved = self.lock_mutex(&self.lid_saved_keyboard_states).clone();
-                    (hw, lid_saved)
+                self.lookup_other_in_flight_kb(0).or_else(|| {
+                    ctrl.snapshot_hardware_state().map(|hw| {
+                        let lid_saved = self.lock_mutex(&self.lid_saved_keyboard_states).clone();
+                        (hw, lid_saved)
+                    })
                 })
             };
             let blanked_under_lid = self.is_lid_closed() && blank_kbd_on_lid_close;
@@ -935,7 +980,10 @@ impl LiveUccdBackend {
                 "set_keyboard_backlight_states_json rejected: ctrl.apply_states failed: {err}"
             );
             if rb_notify_lightbar {
-                self.lock_mutex(&self.lightbar_ctrl).keyboard_changed();
+                let mut lb = self.lock_mutex(&self.lightbar_ctrl);
+                if !self.write_aborted_by_shutdown() {
+                    lb.keyboard_changed();
+                }
             }
             return false;
         }
@@ -1039,7 +1087,10 @@ impl LiveUccdBackend {
         drop(_reconcile_guard);
 
         if !passive_mode && !blanked_under_lid && !is_superseded() {
-            self.lock_mutex(&self.lightbar_ctrl).keyboard_changed();
+            let mut lb = self.lock_mutex(&self.lightbar_ctrl);
+            if !self.write_aborted_by_shutdown() {
+                lb.keyboard_changed();
+            }
         }
         if let Some(updated) = updated_profile {
             self.emit_profile_changed(&updated);
@@ -1142,6 +1193,9 @@ impl LiveUccdBackend {
         let normalized_json = normalized_cfg.to_json();
         let (cfg_res, actual_json, prev_cfg, my_seq) = {
             let mut lb = self.lock_mutex(&self.lightbar_ctrl);
+            if self.write_aborted_by_shutdown() {
+                return false;
+            }
             let prev_cfg = lb.settings().clone();
             let res = lb.configure(&val);
             if let Err(ref err) = res {
@@ -1187,7 +1241,9 @@ impl LiveUccdBackend {
             {
                 let persisted_json = self.read_rw(&self.settings).lightbar.clone();
                 let mut lb = self.lock_mutex(&self.lightbar_ctrl);
-                if self.lightbar_commit_seq.load(Ordering::SeqCst) == my_seq {
+                if self.write_aborted_by_shutdown() {
+                    self.lightbar_animating.store(false, Ordering::SeqCst);
+                } else if self.lightbar_commit_seq.load(Ordering::SeqCst) == my_seq {
                     let rollback_json = persisted_json.unwrap_or_else(|| prev_cfg.to_json());
                     let _ = lb.configure(&rollback_json);
                     self.set_lightbar_animating(lb.is_animating());
@@ -1214,6 +1270,11 @@ impl LiveUccdBackend {
             return;
         }
         let mut lb = self.lock_mutex(&self.lightbar_ctrl);
+        if self.write_aborted_by_shutdown() {
+            self.lightbar_animating.store(false, Ordering::SeqCst);
+            *started_at = None;
+            return;
+        }
         if lb.is_animating() {
             lb.tick_now();
             let still = lb.is_animating();
@@ -1253,12 +1314,17 @@ impl LiveUccdBackend {
     /// Evicts any power requests owned by a departed D-Bus connection (`M8-REVIEW-19`).
     pub fn on_dbus_client_disconnected(&self, owner: &str) {
         if self.record_dbus_client_disconnected(owner) {
-            self.reconcile_power_state(false);
+            if let Some(_op_guard) = self.enter_worker_hw_op() {
+                self.reconcile_power_state(false);
+            }
         }
     }
 
     pub(super) fn apply_wakeup_policy_from_settings(&self, pd_val: &Value) {
-        if self.is_vendor_unsupported() || ucc_config::is_read_only_preview() {
+        if self.is_vendor_unsupported()
+            || ucc_config::is_read_only_preview()
+            || self.write_aborted_by_shutdown()
+        {
             return;
         }
         if let Some(wake_only) = pd_val
@@ -1314,7 +1380,7 @@ impl LiveUccdBackend {
             return false;
         }
         let effective_mode = self.current_decision().effective;
-        if !self.is_vendor_unsupported() {
+        if !self.is_vendor_unsupported() && !self.write_aborted_by_shutdown() {
             self.power_devices.apply(effective_mode.mode_name());
             self.apply_wakeup_policy_from_settings(&val);
         }

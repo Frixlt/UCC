@@ -212,13 +212,34 @@ async fn test_dbus_introspection_contains_all_122_methods_and_7_signals() {
     );
 
     // Verify de.uniwill.uccd interface exists
-    assert!(
-        xml.contains("interface name=\"de.uniwill.uccd\""),
-        "Missing de.uniwill.uccd interface in introspection"
-    );
+    fn extract_interface_block<'a>(xml: &'a str, iface: &str) -> &'a str {
+        let start_tag = format!("<interface name=\"{iface}\">");
+        let start = xml
+            .find(&start_tag)
+            .unwrap_or_else(|| panic!("Missing {iface} interface in introspection XML"));
+        let rest = &xml[start..];
+        let end = rest
+            .find("</interface>")
+            .unwrap_or_else(|| panic!("Unterminated {iface} interface block in introspection XML"));
+        &rest[..end + "</interface>".len()]
+    }
 
-    // Verify all 7 signals are in com.uniwill.uccd
-    let signals = [
+    fn extract_tag_names(block: &str, tag: &str) -> std::collections::BTreeSet<String> {
+        let needle = format!("<{tag} name=\"");
+        let mut names = std::collections::BTreeSet::new();
+        let mut rest = block;
+        while let Some(idx) = rest.find(&needle) {
+            rest = &rest[idx + needle.len()..];
+            let end = rest
+                .find('"')
+                .unwrap_or_else(|| panic!("Unterminated {tag} name attribute"));
+            names.insert(rest[..end].to_string());
+            rest = &rest[end + 1..];
+        }
+        names
+    }
+
+    let expected_signals: std::collections::BTreeSet<String> = [
         "ProfileChanged",
         "ModeReapplyPendingChanged",
         "PowerStateChanged",
@@ -226,28 +247,50 @@ async fn test_dbus_introspection_contains_all_122_methods_and_7_signals() {
         "PowerDeviceStatusChanged",
         "LightbarSettingsChanged",
         "WaterCoolerStatusChanged",
-    ];
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
 
-    for sig in signals {
-        assert!(
-            xml.contains(&format!("signal name=\"{sig}\"")),
-            "Missing signal '{sig}' in introspection XML"
-        );
-    }
-
-    // Verify all 122 methods from dbus-status.json are in introspection XML
+    // Verify all 122 baseline methods from dbus-status.json + 8 post-baseline methods = 130 total
     let json_bytes = include_bytes!("../../../../docs/rust/execution/dbus-status.json");
     let json: serde_json::Value =
         serde_json::from_slice(json_bytes).expect("Failed to parse dbus-status.json");
-    let methods = json["methods"]
+    let mut expected_methods: std::collections::BTreeSet<String> = json["methods"]
         .as_array()
-        .expect("methods field is not an array");
+        .expect("methods field is not an array")
+        .iter()
+        .map(|m| m["name"].as_str().expect("name must be string").to_string())
+        .collect();
+    for extra in [
+        "GetHotkeyActionsJSON",
+        "GetModeButtonAction",
+        "GetMuxStateJSON",
+        "HasTemporaryFanCurves",
+        "SetHotkeyAction",
+        "SetModeButtonAction",
+        "SetMuxBootMode",
+        "SetWebcam",
+    ] {
+        expected_methods.insert(extra.to_string());
+    }
+    assert_eq!(
+        expected_methods.len(),
+        130,
+        "expected exactly 130 D-Bus methods"
+    );
 
-    for m in methods {
-        let m_name = m["name"].as_str().expect("name must be string");
-        assert!(
-            xml.contains(&format!("method name=\"{m_name}\"")),
-            "Missing method '{m_name}' in introspection XML"
+    for iface in ["com.uniwill.uccd", "de.uniwill.uccd"] {
+        let block = extract_interface_block(&xml, iface);
+        let actual_signals = extract_tag_names(block, "signal");
+        assert_eq!(
+            actual_signals, expected_signals,
+            "{iface} introspection signals mismatch"
+        );
+        let actual_methods = extract_tag_names(block, "method");
+        assert_eq!(
+            actual_methods, expected_methods,
+            "{iface} introspection methods mismatch"
         );
     }
 }

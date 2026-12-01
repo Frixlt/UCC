@@ -176,7 +176,16 @@ fn run_check(settings_path: &str, caps_path: &str) -> Result<Value, String> {
             let obj = fan_entry.json.as_object().ok_or_else(|| {
                 format!("Invalid customFanProfiles.{id}.json (expected JSON object)")
             })?;
-            for curve_key in ["tableCPU", "tableGPU", "tablePump", "tableWaterCoolerFan"] {
+            for (curve_key, max_speed) in [
+                ("tableCPU", 100i64),
+                ("cpu", 100i64),
+                ("tableGPU", 100i64),
+                ("gpu", 100i64),
+                ("tablePump", 3i64),
+                ("pump", 3i64),
+                ("tableWaterCoolerFan", 100i64),
+                ("waterCoolerFan", 100i64),
+            ] {
                 if let Some(raw_curve) = obj.get(curve_key) {
                     if raw_curve.is_null() {
                         continue;
@@ -184,6 +193,7 @@ fn run_check(settings_path: &str, caps_path: &str) -> Result<Value, String> {
                     let points = raw_curve.as_array().ok_or_else(|| {
                         format!("Invalid {curve_key} (expected array) in customFanProfiles.{id}")
                     })?;
+                    let mut prev: Option<(i64, i64)> = None;
                     for pt in points {
                         let temp = pt
                             .get("temp")
@@ -197,11 +207,19 @@ fn run_check(settings_path: &str, caps_path: &str) -> Result<Value, String> {
                             .ok_or_else(|| {
                                 format!("Invalid speed in customFanProfiles.{id}.{curve_key}")
                             })?;
-                        if !(0..=150).contains(&temp) || !(0..=100).contains(&speed) {
+                        if !(-20..=150).contains(&temp) || !(0..=max_speed).contains(&speed) {
                             return Err(format!(
                                 "Out-of-range fan point ({temp}, {speed}) in customFanProfiles.{id}.{curve_key}"
                             ));
                         }
+                        if let Some((prev_temp, prev_speed)) = prev {
+                            if temp <= prev_temp || speed < prev_speed {
+                                return Err(format!(
+                                    "Non-monotonic curve point ({temp}, {speed}) after ({prev_temp}, {prev_speed}) in customFanProfiles.{id}.{curve_key}"
+                                ));
+                            }
+                        }
+                        prev = Some((temp, speed));
                     }
                 }
             }

@@ -150,7 +150,7 @@ async fn m8_commit_superseded_write_restores_channel_unmanaged_by_newer_profile(
             Arc::new(wrapper)
         },
     );
-    let name = "org.test.uccd.commit_reg.omitted";
+    let name = unique_bus_name("org.test.uccd.commit_reg.omitted");
     let runtime = start_runtime(backend, name, false).await;
     platform.set_tdp_value(0, 65);
     let older = tokio::spawn(async move {
@@ -194,7 +194,7 @@ async fn m8_commit_failed_rollback_syncs_active_readback() {
         },
     );
     let platform_control = rx.recv().unwrap();
-    let name = "org.test.uccd.commit_reg.rollback";
+    let name = unique_bus_name("org.test.uccd.commit_reg.rollback");
     let runtime = start_runtime(backend, name, false).await;
     let conn = session_conn().await;
     let proxy = uccd_proxy(&conn, name).await;
@@ -237,9 +237,9 @@ async fn m8_commit_ordinary_apply_rejects_clamped_or_unavailable_readback() {
             },
         );
         let name = if hide_readback {
-            "org.test.uccd.commit_reg.missing_readback"
+            unique_bus_name("org.test.uccd.commit_reg.missing_readback")
         } else {
-            "org.test.uccd.commit_reg.clamp"
+            unique_bus_name("org.test.uccd.commit_reg.clamp")
         };
         let runtime = start_runtime(backend, name, false).await;
         let conn = session_conn().await;
@@ -277,7 +277,7 @@ async fn m8_commit_startup_does_not_claim_unapplied_profile_and_recovers_later()
         .save(&config)
         .unwrap();
     let (backend, platform, _, _) = build_custom_backend(root.path(), true, |_| {}, |p| p);
-    let name = "org.test.uccd.commit_reg.unapplied_start";
+    let name = unique_bus_name("org.test.uccd.commit_reg.unapplied_start");
     let runtime = start_runtime(backend.clone(), name, false).await;
     let conn = session_conn().await;
     let proxy = uccd_proxy(&conn, name).await;
@@ -322,7 +322,7 @@ async fn m8_commit_successor_captures_cpu_defaults_only_after_predecessor_restor
             Arc::new(wrapper)
         },
     );
-    let name = "org.test.uccd.commit_reg.cpu_handoff";
+    let name = unique_bus_name("org.test.uccd.commit_reg.cpu_handoff");
     let old = start_runtime(old, name, false).await;
     let request = tokio::spawn(async move {
         let conn = session_conn().await;
@@ -359,7 +359,7 @@ async fn m8_commit_failed_batch_and_single_state_map_do_not_persist_changes() {
     let settings = root.path().join("settings.json");
     let initial = ConfigManager::load_from_path(&settings).unwrap().state_map;
     let (backend, _, _, _) = build_custom_backend(root.path(), true, |_| {}, |p| p);
-    let name = "org.test.uccd.commit_reg.state_map";
+    let name = unique_bus_name("org.test.uccd.commit_reg.state_map");
     let runtime = start_runtime(backend, name, false).await;
     let conn = session_conn().await;
     let proxy = uccd_proxy(&conn, name).await;

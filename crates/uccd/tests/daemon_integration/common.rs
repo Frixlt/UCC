@@ -168,6 +168,13 @@ pub(crate) fn build_test_backend(
     build_custom_backend(tmp, true, |_| {}, |p| p)
 }
 
+static BUS_NAME_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub(crate) fn unique_bus_name(base: &str) -> &'static str {
+    let seq = BUS_NAME_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Box::leak(format!("{base}.p{}.n{seq}", std::process::id()).into_boxed_str())
+}
+
 pub(crate) async fn session_conn() -> zbus::Connection {
     zbus::connection::Builder::session()
         .unwrap()

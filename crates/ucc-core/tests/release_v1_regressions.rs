@@ -702,3 +702,25 @@ fn regression_legacy_null_defaults_and_dto_parity() {
         "firmware"
     );
 }
+
+#[test]
+fn regression_experimental_settings_preserves_unknown_v1_1_extra_fields() {
+    let raw = json!({
+        "modeButton0x00b0Action": "cycle_profiles",
+        "v11ManualPwmLeaseSecs": 30,
+        "v11StorageDrainThreshold": 60
+    });
+    let parsed: ExperimentalSettings = serde_json::from_value(raw).expect("parse with extra");
+    assert_eq!(parsed.mode_button_0x00b0_action, "cycle_profiles");
+    assert_eq!(parsed.extra.get("v11ManualPwmLeaseSecs"), Some(&json!(30)));
+    assert_eq!(
+        parsed.extra.get("v11StorageDrainThreshold"),
+        Some(&json!(60))
+    );
+    assert!(parsed.validate().is_ok());
+
+    let rt = serde_json::to_value(&parsed).expect("serialize with extra");
+    assert_eq!(rt["modeButton0x00b0Action"], "cycle_profiles");
+    assert_eq!(rt["v11ManualPwmLeaseSecs"], 30);
+    assert_eq!(rt["v11StorageDrainThreshold"], 60);
+}

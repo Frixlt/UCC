@@ -44,7 +44,7 @@ async fn daemon_exposes_live_telemetry_fans_lighting_and_restores_auto_on_shutdo
     let tmp = tempfile::tempdir().unwrap();
     let (backend, platform, _sysfs, _lighting) = build_test_backend(tmp.path());
 
-    let bus_name = "org.test.uccd.m8.live";
+    let bus_name = unique_bus_name("org.test.uccd.m8.live");
     let server_conn = session_conn().await;
     let client_conn = session_conn().await;
 
@@ -271,9 +271,9 @@ async fn m8_review_exclusive_ownership_never_writes_hardware() {
         let root = tempfile::tempdir().unwrap();
         let (backend, platform, _, _) = build_test_backend(root.path());
         let name = if replaceable {
-            "org.test.uccd.integ.owner_repl"
+            unique_bus_name("org.test.uccd.integ.owner_repl")
         } else {
-            "org.test.uccd.integ.owner_strict"
+            unique_bus_name("org.test.uccd.integ.owner_strict")
         };
         let owner = session_conn().await;
         if replaceable {
@@ -354,7 +354,12 @@ async fn m8_review_shutdown_budget_covers_slow_firmware_auto() {
     let root = tempfile::tempdir().unwrap();
     let (backend, _, _, _) =
         build_custom_backend(root.path(), true, |_| {}, |p| Arc::new(SlowAutoPlatform(p)));
-    let runtime = start_runtime(backend, "org.test.uccd.integ.deadline", false).await;
+    let runtime = start_runtime(
+        backend,
+        unique_bus_name("org.test.uccd.integ.deadline"),
+        false,
+    )
+    .await;
     let started = Instant::now();
     runtime.shutdown(Duration::from_millis(20)).await;
     assert!(
@@ -375,9 +380,10 @@ async fn m8_review_power_state_profile_reconciliation_cpu_tdp_and_devices() {
         |sysfs| set_battery_files(sysfs, bat_root.path()),
         |p| p,
     );
-    let bat_rt = start_runtime(bat_backend, "org.test.uccd.integ.bat_init", false).await;
+    let bat_name = unique_bus_name("org.test.uccd.integ.bat_init");
+    let bat_rt = start_runtime(bat_backend, bat_name, false).await;
     let conn = session_conn().await;
-    let bat_proxy = uccd_proxy(&conn, "org.test.uccd.integ.bat_init").await;
+    let bat_proxy = uccd_proxy(&conn, bat_name).await;
     assert_eq!(bat_proxy.get_power_state().await.unwrap(), "power_bat");
     assert_eq!(
         active_profile_id(&bat_proxy.get_active_profile_json().await.unwrap()),
@@ -414,7 +420,7 @@ async fn m8_review_power_state_profile_reconciliation_cpu_tdp_and_devices() {
         |p| p,
     );
 
-    let name = "org.test.uccd.integ.power_cpu_tdp";
+    let name = unique_bus_name("org.test.uccd.integ.power_cpu_tdp");
     let rt = start_runtime(backend, name, true).await;
     let proxy = uccd_proxy(&conn, name).await;
 
@@ -487,7 +493,7 @@ async fn m8_review_persistence_statemap_fan_profiles_signals_and_hardware_probin
     let unwritable = tempfile::tempdir().unwrap();
     std::fs::create_dir(unwritable.path().join("settings.json")).unwrap();
     let (u_backend, _, _, _) = build_test_backend(unwritable.path());
-    let u_name = "org.test.uccd.integ.unwritable";
+    let u_name = unique_bus_name("org.test.uccd.integ.unwritable");
     let u_rt = start_runtime(u_backend, u_name, false).await;
     let conn = session_conn().await;
     let u_proxy = uccd_proxy(&conn, u_name).await;
@@ -517,7 +523,7 @@ async fn m8_review_persistence_statemap_fan_profiles_signals_and_hardware_probin
         },
         |p| p,
     );
-    let name = "org.test.uccd.integ.misc";
+    let name = unique_bus_name("org.test.uccd.integ.misc");
     let rt = start_runtime(backend, name, true).await;
     let proxy = uccd_proxy(&conn, name).await;
 
@@ -658,7 +664,7 @@ async fn m8_review_disconnected_client_power_request_is_evicted() {
         |sysfs| set_battery_files(sysfs, root.path()),
         |p| p,
     );
-    let name = "org.test.uccd.integ.noc";
+    let name = unique_bus_name("org.test.uccd.integ.noc");
     let runtime = start_runtime(backend, name, true).await;
     let observer = session_conn().await;
     let client = uccd_proxy(&observer, name).await;

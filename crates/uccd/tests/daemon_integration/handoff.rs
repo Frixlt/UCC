@@ -137,7 +137,7 @@ async fn m8_handoff_two_successful_dbus_profile_switches_leave_latest_hardware_a
             Arc::new(wrapper)
         },
     );
-    let name = "org.test.uccd.handoff.profile_race";
+    let name = unique_bus_name("org.test.uccd.handoff.profile_race");
     let runtime = start_runtime(backend, name, false).await;
     let first = tokio::spawn(async move {
         let conn = session_conn().await;
@@ -187,7 +187,7 @@ fn m8_handoff_offloaded_hardware_rpc_does_not_write_subsequent_tdp_or_hold_up_ru
             Arc::new(wrapper)
         },
     );
-    let name = "org.test.uccd.handoff.pending_shutdown";
+    let name = unique_bus_name("org.test.uccd.handoff.pending_shutdown");
     let tokio_runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(3)
         .enable_all()
@@ -228,7 +228,7 @@ fn m8_handoff_offloaded_hardware_rpc_does_not_write_subsequent_tdp_or_hold_up_ru
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn m8_handoff_published_daemon_does_not_acknowledge_a_profile_it_loses_during_activation() {
     let root = tempfile::tempdir().unwrap();
-    let name = "org.test.uccd.handoff.mutations";
+    let name = unique_bus_name("org.test.uccd.handoff.mutations");
     let (started, entered) = std::sync::mpsc::channel();
     let (release, wait) = std::sync::mpsc::channel();
     let (old, platform, _, _) = build_custom_backend(
@@ -269,7 +269,7 @@ async fn m8_handoff_published_daemon_does_not_acknowledge_a_profile_it_loses_dur
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn m8_handoff_predecessor_cannot_write_fan_auto_after_successor_handoff_timeout() {
     let root = tempfile::tempdir().unwrap();
-    let name = "org.test.uccd.handoff.timeout";
+    let name = unique_bus_name("org.test.uccd.handoff.timeout");
     let (started, entered) = std::sync::mpsc::channel();
     let (release, wait) = std::sync::mpsc::channel();
     let (old, platform, _, _) = build_custom_backend(
@@ -315,7 +315,7 @@ async fn m8_handoff_odm_write_is_not_left_applied_when_tdp_fails_on_a_backend_wi
         },
     );
     let control = control_rx.recv().unwrap();
-    let name = "org.test.uccd.handoff.odm_readback";
+    let name = unique_bus_name("org.test.uccd.handoff.odm_readback");
     let runtime = start_runtime(backend, name, false).await;
     let conn = session_conn().await;
     let proxy = uccd_proxy(&conn, name).await;
@@ -405,7 +405,7 @@ async fn m8_handoff_nvidia_hardware_default_and_offset_survive_daemon_restart() 
         )
         .0
     };
-    let name = "org.test.uccd.handoff.ctgp_restart";
+    let name = unique_bus_name("org.test.uccd.handoff.ctgp_restart");
     let runtime = start_runtime(build(), name, false).await;
     let conn = session_conn().await;
     let proxy = uccd_proxy(&conn, name).await;
@@ -435,6 +435,7 @@ async fn m8_handoff_nvidia_hardware_default_and_offset_survive_daemon_restart() 
 type HandoffAuthGate = (
     tokio::sync::oneshot::Sender<()>,
     tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
 );
 struct HandoffDelayedControl(std::sync::Mutex<Option<HandoffAuthGate>>);
 
@@ -451,9 +452,11 @@ impl ucc_dbus::Authorizer for HandoffDelayedControl {
             None
         };
         Box::pin(async move {
-            if let Some((entered, resume)) = gate {
+            if let Some((entered, resume, done)) = gate {
                 let _ = entered.send(());
-                return resume.await.is_ok();
+                let allowed = resume.await.is_ok();
+                let _ = done.send(());
+                return allowed;
             }
             true
         })
@@ -463,7 +466,7 @@ impl ucc_dbus::Authorizer for HandoffDelayedControl {
 #[tokio::test]
 async fn m8_handoff_power_request_cannot_be_installed_after_its_sender_disconnected_during_auth() {
     let root = tempfile::tempdir().unwrap();
-    let name = "org.test.uccd.handoff.auth_disconnect";
+    let name = unique_bus_name("org.test.uccd.handoff.auth_disconnect");
     let (backend, _, sysfs, _) = build_test_backend(root.path());
     sysfs.set_file(root.path().join("sys/class/power_supply/AC/online"), "0");
     sysfs.set_file(
@@ -472,12 +475,15 @@ async fn m8_handoff_power_request_cannot_be_installed_after_its_sender_disconnec
     );
     let (started, entered) = tokio::sync::oneshot::channel();
     let (release, wait) = tokio::sync::oneshot::channel();
+    let (auth_done_tx, auth_done_rx) = tokio::sync::oneshot::channel();
     let runtime = DaemonRuntime::start_on_connection(
         session_conn().await,
         name,
-        backend,
+        Arc::clone(&backend),
         Arc::new(HandoffDelayedControl(std::sync::Mutex::new(Some((
-            started, wait,
+            started,
+            wait,
+            auth_done_tx,
         ))))),
         false,
     )
@@ -517,13 +523,25 @@ async fn m8_handoff_power_request_cannot_be_installed_after_its_sender_disconnec
     .unwrap();
     tokio::time::sleep(Duration::from_millis(150)).await;
     let _ = release.send(());
+    tokio::time::timeout(Duration::from_secs(2), auth_done_rx)
+        .await
+        .unwrap()
+        .unwrap();
     let _ = tokio::time::timeout(Duration::from_secs(1), request).await;
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    // Barrier round-trip on the same D-Bus server + bounded shutdown drain of all in-flight ops
+    // guarantees the resumed server handler has completely finished before asserting final state.
+    let _ = observer_api.unregister_power_request("sync-barrier").await;
     let decision = observer_api.get_power_policy_json().await.unwrap();
     let state = observer_api.get_power_state().await.unwrap();
     runtime.shutdown(Duration::from_secs(1)).await;
+    let post_shutdown_state = backend.get_power_state();
+    let post_shutdown_decision = backend.get_power_policy_json();
     assert_eq!(
         state, "power_bat",
         "request from disconnected {app_id} applied: {decision}"
+    );
+    assert_eq!(
+        post_shutdown_state, "power_bat",
+        "request from disconnected {app_id} applied after shutdown drain: {post_shutdown_decision}"
     );
 }

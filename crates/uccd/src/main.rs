@@ -494,7 +494,18 @@ async fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
         let _ = early_stop_tx.send(true);
     });
 
-    let backend = Arc::new(LiveUccdBackend::new_production());
+    let mut init_stop_rx = early_stop_rx.clone();
+    let mut backend_task = tokio::task::spawn_blocking(LiveUccdBackend::new_production);
+    let backend = tokio::select! {
+        biased;
+        _ = init_stop_rx.wait_for(|&stopped| stopped) => {
+            info!("uccd daemon stopped during backend initialization");
+            return Ok(());
+        }
+        res = &mut backend_task => {
+            Arc::new(res.map_err(|e| format!("Backend initialization task failed: {e}"))?)
+        }
+    };
     let authorizer: Arc<dyn ucc_dbus::Authorizer> = Arc::new(PolkitAuthorizer::new());
 
     let mut shutdown_wait = early_stop_rx.clone();

@@ -77,6 +77,9 @@ impl LiveUccdBackend {
             return false;
         }
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        if self.write_aborted_by_shutdown() {
+            return false;
+        }
         let prev_enable = {
             let cur = self.hotkey_action_for("mode_button");
             cur != "firmware" && cur != "default"
@@ -170,6 +173,9 @@ impl LiveUccdBackend {
         }
         if key_t == "mode_button" {
             let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+            if self.write_aborted_by_shutdown() {
+                return false;
+            }
             let prev_enable = {
                 let cur = self.hotkey_action_for("mode_button");
                 cur != "firmware" && cur != "default"
@@ -413,6 +419,9 @@ impl UccdBackend for LiveUccdBackend {
             return false;
         }
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        if self.write_aborted_by_shutdown() {
+            return false;
+        }
         let prev_hw = self.platform.read_webcam().ok();
         if !self.set_webcam_internal(enabled) {
             return false;
@@ -427,7 +436,10 @@ impl UccdBackend for LiveUccdBackend {
         if !persisted {
             if !self.shutdown_wait_expired.load(Ordering::SeqCst) {
                 if let Some(prev_enabled) = prev_hw {
-                    if let Err(err) = self.platform.set_webcam(prev_enabled) {
+                    self.webcam_write_seq.fetch_add(1, Ordering::SeqCst);
+                    let rb_res = self.platform.set_webcam(prev_enabled);
+                    self.webcam_write_seq.fetch_add(1, Ordering::SeqCst);
+                    if let Err(err) = rb_res {
                         tracing::warn!(
                             prev_enabled,
                             error = %err,
@@ -579,7 +591,14 @@ impl UccdBackend for LiveUccdBackend {
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
+        if self.is_vendor_unsupported() || self.write_aborted_by_shutdown() {
+            return false;
+        }
         let mut lb = self.lock_mutex(&self.lightbar_ctrl);
+        if self.write_aborted_by_shutdown() {
+            self.lightbar_animating.store(false, Ordering::SeqCst);
+            return false;
+        }
         let started = lb.trigger(force);
         self.set_lightbar_animating(lb.is_animating());
         started
@@ -1056,6 +1075,8 @@ impl UccdBackend for LiveUccdBackend {
         for _ in 0..3 {
             let mut updates: Vec<(String, String)> = Vec::with_capacity(map.len());
             let mut resolved_profiles: Vec<(String, UccProfile)> = Vec::with_capacity(map.len());
+            let mut seen_keys: std::collections::HashSet<String> =
+                std::collections::HashSet::with_capacity(map.len());
             {
                 let s = self.read_rw(&self.settings);
                 for (k, v) in &map {
@@ -1063,6 +1084,9 @@ impl UccdBackend for LiveUccdBackend {
                         return false;
                     };
                     let key = st.as_str().to_string();
+                    if !seen_keys.insert(key.clone()) {
+                        return false;
+                    }
                     if v.trim().is_empty() {
                         updates.push((key, String::new()));
                         continue;
@@ -1497,6 +1521,9 @@ impl UccdBackend for LiveUccdBackend {
             return Err("Daemon shutting down".to_string());
         }
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        if self.write_aborted_by_shutdown() {
+            return Err("Daemon shutting down".to_string());
+        }
         let prev_val = self
             .sysfs
             .read(&path)
@@ -1544,6 +1571,7 @@ impl UccdBackend for LiveUccdBackend {
             },
             || {
                 self.sensor_data_collection.store(status, Ordering::SeqCst);
+                self.lock_mutex(&self.telemetry).reset_energy_baselines();
             },
         );
     }

@@ -2,7 +2,6 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
 use ucc_dbus::*;
 use zbus::zvariant::OwnedValue;
 
@@ -428,15 +427,9 @@ pub(crate) async fn setup_contract_test_stand(
     zbus::connection::Connection,
     UccdProxy<'static>,
 ) {
-    let unique_suffix = format!(
-        "{}_{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    );
-    let bus_name = format!("com.uniwill.uccd.contract_{unique_suffix}");
+    static CONTRACT_BUS_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = CONTRACT_BUS_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let bus_name = format!("com.uniwill.uccd.contract_{}_{seq}", std::process::id());
 
     let server_conn = zbus::connection::Builder::session()
         .expect("session builder")
