@@ -3,7 +3,8 @@
 > **Принцип 10/10 одной фразой:** каждое утверждение о безопасности описано **один раз**, проверяется **независимо**, доказанно ловит **реальные баги**, наблюдаемо **в поле** и обходится **дешевле**, чем баги, от которых оно защищает. Архитектурные решения подтверждаются прототипами и тестами, а не декларациями.
 
 - **Статус документа:** **Final Locked Baseline (v4.1)** — объединяет все 6 пробелов и 4 пререквизита `@Frixit` + все 15 финальных технических правок ревью (`P0-01..05`, `P1-01..12`, согласованность `11..15`, отдельный `v2.0.0 GA Final DoD`). Глобальная переработка архитектуры завершена; следующий шаг — **Phase 0 и код**.
-- **Закреплённый baseline репозитория:** [Frixlt/UCC (hardening/v1.0-ga)](https://github.com/Frixlt/UCC/tree/hardening/v1.0-ga), коммит **`d15fe002e18ea4f1e6e11134d789e0154620206e`** (`d15fe00`, `2026-11-30 20:07:47 +0000`).
+- **Закреплённый baseline репозитория:** [Frixlt/UCC (hardening/v1.0-ga)](https://github.com/Frixlt/UCC/tree/hardening/v1.0-ga), обновлённый срез **`9164703`** (поверх исходного замера `d15fe00`: 130 D-Bus методов + 7 сигналов, 1 194+ Rust-тестов + 25 CTest, 399/399 SPDX, динамические Shields.io бейджи, OpenSSF Scorecard и Codecov).
+- **Что из подготовки к M16 уже выполнено в `hardening/v1.0-ga` (`9164703`):** монолитные `display_gpu.rs` и `profile_tx.rs` декомпозированы на **11 доменных модулей** в `crates/uccd/src/backend/` (~13 980 LOC), кэш NVML сведён в единый `NvmlPowerCache` (`nvml_cache.rs`). Остаются не начатыми (открывают Phase 0): замена `std::time::Instant` в `Clock`, создание `tools/Cargo.toml` (`proptest`/`stateright`), `specs/`, `HardwareArbiter<E>` и `Kernel Dead-Man Switch` — подробная архитектура M16 описана в [`M16_ARCHITECTURE_PLAN_V1_1.md`](./M16_ARCHITECTURE_PLAN_V1_1.md).
 - **Жёсткие требования владельца:**
   1. **Полный Simulation Stand к `UCC v1.2.0 GA`** (включая `IT5571` Tier 2 по результатам Phase 0, автоматический анализ прошивок, физическую модель, Linux/Windows E2E, Replay, Fault Injection и 8000 Hz Input Data Plane).
   2. **Весь утверждённый функционал UCC к `v2.0.0 GA`** (M16–M19, Windows GA, 4 рантайма плагинов, SDK, периферия, бинды, автоматизация).
@@ -17,7 +18,7 @@
 | Компонент (`d15fe00`) | Файлы | LOC | Автотесты (`#[test]` / C++) | Примечание |
 | --- | ---: | ---: | ---: | --- |
 | `crates/ucc-hardware` | 74 `.rs` | 47 915 | 331 | `Clock` использует `std::time::Instant` (Пререквизит P1) |
-| `crates/uccd` | 40 `.rs` | 34 983 | 230 | Монолитный оркестратор до M16 |
+| `crates/uccd` | 40+ `.rs` | 34 983+ | 230+ | Начата декомпозиция: 11 доменных модулей в `backend/` (~13 980 LOC) + `NvmlPowerCache` (`9164703`); переход на `StateStore`/`HardwareArbiter` — в M16 |
 | `crates/ucc-dbus` | 20 `.rs` | 15 209 | 68 | D-Bus + Windows Named Pipe framing |
 | `crates/ucc-config` | 26 `.rs` | 12 140 | 147 | `settings.json`, бэкапы, миграции |
 | `crates/ucc-lighting` | 17 `.rs` | 10 825 | 80 | HID `048D:600B/CE00/7001/7000` |
@@ -110,7 +111,7 @@ pub trait CommandPort: Send + Sync {
   1. При входе в ручной режим вентиляторов драйвер фиксирует владельца `filp` и взводит `delayed_work` (`T_deadman = 15 s`, настраивается `5..30 s`).
   2. При `SIGKILL`/OOM/падении `uccd` ядро гарантированно вызывает `uwcc_dev_release` и **самостоятельно выполняет EC-триаду возврата вентиляторов в `auto`** под `uwcc_ec_lock`.
   3. При зависании `uccd` без закрытия `fd` истечение heartbeat (`UWCC_IOC_HEARTBEAT`) запускает ту же триаду возврата в `auto` и переводит сессию в `DEADMAN_TRIPPED`.
-- На Windows (`ADR-06`): отдельный легковесный watchdog в JobObject + аппаратный EC failsafe (с честной фиксацией разницы гарантий без собственного kernel-драйвера).
+- На Windows (`ADR-06`): отдельный легковесный watchdog в JobObject; для ручного режима вентиляторов действует жёсткое правило fail-closed — **либо аппаратно подтверждённый на HIL таймаут автовозврата EC, либо явный запрет ручного режима вентиляторов на Windows до появления kernel-драйвера / GA** (без недоказанных обещаний «аппаратного failsafe»).
 
 ### 2.4. Причинность Multi-Rate Simulation и независимый EC Power Domain (`P0-02`)
 
@@ -182,7 +183,7 @@ sequenceDiagram
   - *Уровень 2 — с появлением `HardwareArbiter` (M16):* `loom` строго точечно на изолированные примитивы синхронизации (bounded queues, `P0` preemption, `Ownership` fencing), без запуска на всём `uccd`.
   - *Уровень 3 — отдельный nightly/weekly workflow:* `cargo-fuzz` (регулярные 5–10-минутные прогоны парсеров `ucc-config`, `ucc-dbus`, `validation.rs`, `ucc-fw-ingest`) и `cargo-mutants` по правилу **baseline → ratchet** (сначала фактический замер на `validation.rs`, `ProfileTxEngine`, `ucc-config`; новые PR не снижают % убитых мутантов; целевой порог `≥ 85%` только на safety-критичных модулях, а не на всём workspace).
 - **Двухконтурный гейт Tier 2 `IT5571` (без проприетарных бинарников в Git):**
-  - *Public CI Gate (100% воспроизводимо в GitHub Actions):* минимальный clean-room open-source тестовый образ 8051/IT5571 (50–100 байт исходников в `tools/`), имитирующий XRAM `0x0740`/`0x0751`/`0x07C5`, RamFan `0x0F00..0x0F5F`, запретную зону I2C `0x0F60..0x0FA0`, watchdog возврата в `auto` и `INOU0000` — на каждом PR проверяет CPU-ядро 8051, `BusAddress`, `QuantumExhausted`, `EcPowerDomain` и `Inou0000AcpiBridge`.
+  - *Public CI Gate (100% воспроизводимо в GitHub Actions):* минимальный clean-room open-source тестовый образ 8051/IT5571 (порядка 50–150 строк ассемблера / `≤ 1 KiB` скомпилированного кода в `tools/`, достаточный для reset-vector, XRAM-обработчика, watchdog и `INOU0000`), имитирующий XRAM `0x0740`/`0x0751`/`0x07C5`, RamFan `0x0F00..0x0F5F`, запретную зону I2C `0x0F60..0x0FA0`, watchdog возврата в `auto` и `INOU0000` — на каждом PR проверяет CPU-ядро 8051, `BusAddress`, `QuantumExhausted`, `EcPowerDomain` и `Inou0000AcpiBridge`.
   - *Local / HIL Release Gate (реальный дамп `N133MRO62`):* бинарник передаётся только локально через `UCC_LOCAL_EC_ROM=/path/to/N133MRO62_ec_it5571_128k.bin` (никогда не коммитится), сверяет Tier 1 ↔ Tier 2 (`N133MRO62`) ↔ HIL и публикует только подписанный JSON-отчёт в `Trusted E6 Registry`.
 - **Честные гарантии 3 видов Replay (`P1-03..05`, `P1-10..11`):**
   - `Mode A (Deterministic Replay)`: единственное место с побитовым детерминизмом (`WorldSnapshot`).
@@ -192,6 +193,10 @@ sequenceDiagram
 - **5-уровневая OS-виртуализация и границы доверия (`P1-07..09`):**
   1. `Trait Injection` (Mode A) → 2. `Isolated ABI` (полноценная эмуляция обнаружения через `sysfs`/`udev` и Windows `PnP`, без фейкового `readlink` и без `AllowAllAuthorizer`) → 3. `Full OS VM` (Linux KVM / Windows VM) → 4. `Driver-in-VM` (реальный `kernel/uwcc-rs`, виртуальный ACPI/WMI `INOU0000` AML + IRQ/event injection через опциональный QEMU/QTest адаптер) → 5. **Независимый HIL Gate** (обязательный для физического **D3cold, Slint GPU/compositor, охлаждения и Windows**).
   - Неотключаемая OS-песочница (`Bubblewrap`/namespaces/`seccomp`, Windows `AppContainer`/`JobObject`) на весь firmware-пайплайн (`Extractor`, `Analyzer` с закреплёнными версиями Ghidra/JDK/`iasl`, `ISA VM Worker`), ограничение доверия к управляющему IPC самого стенда (`P1-11`), и раздельный **`Model Coverage`** (`P1-12`: покрытие симулятора vs firmware vs UCC vs подтверждённых аппаратных возможностей).
+- **Staged Rollout, Threat Model и Timeboxes (закрытие критериев 10/10):**
+  - *Поэтапная раскатка и Halt-сигнал:* каждый минорный/мажорный релиз проходит `Pre-release (rc)` → `Canary (7 дней)` → `GA`; релиз немедленно останавливается (halt) при любом P0/термальном инциденте, росте `HardwareHealth::Poisoned`/`OutcomeUnknown` в opt-in `SimTrace`/Black-Box отчётах или красном `HIL Gate`.
+  - *Явная модель угроз (Threat Model) стенда и плагинов:* (1) недоверенный дамп прошивки (`ucc-fw-ingest`/Ghidra/`iasl` строго в неотключаемой OS-песочнице без сети); (2) недоверенный плагин M17 (нет доступа к системному/сессионному D-Bus и Named Pipe, только подписанный манифест); (3) локальный непривилегированный процесс на хосте (Polkit/SDDL + `O_NOFOLLOW` + per-UID квоты); (4) скомпрометированный IPC-клиент стенда (`P1-11`: лимит размера/глубины JSON, запрет доступа к файловой системе хоста).
+  - *Бюджеты времени (ориентиры):* Phase 0a — `1–2 недели`, Phase 0b (Feasibility Spike) — жёсткий timebox `5 дней` (Go/No-Go), Phase 1 — `2–3 недели`, Phase 2–3 — `4–6 недель`.
 - **Дисциплина объёма:** ровно **2 версионируемые схемы** (`HardwareSpec v1` + `SimTrace v1`), один CLI **`ucc-stand`** в `tools/Cargo.toml` (MSRV инструментов независим от `1.89` и учитывает требования Slint ≥ 1.92 уже к `v1.2.0`), **Ratatui TUI** + опциональный Slint Stand GUI / реальный `ucc-gui` (с полным отказом от дублирования логики), kill-критерий ≥ 1 пойманный реальный баг на фазу, `cargo-vet` + подписанные релизы.
 
 ---
@@ -201,6 +206,8 @@ sequenceDiagram
 *Единственный источник истины по фазам и версиям (все расхождения между прежними частями v3.0 полностью устранены).*
 
 ### Реестр ADR (`ADR-01`..`ADR-18`)
+
+*(Файлы `ADR-01`..`ADR-06` уже лежат в `docs/rust/execution/decisions/`; отдельные файлы `ADR-07`..`ADR-18` материализуются на старте M16.0 из канонического реестра ниже.)*
 
 - `ADR-01`..`ADR-06`: приняты (`v1.0`: Qt6 [переходный], акторы, Rust SNI tray, D3cold, `uwcc-rs`, Windows L1–L6).
 - `ADR-07`..`ADR-13`: `M16` (`ucc-contracts`, `UccdFacade`, `StateStore`, `ProfileTxEngine`, `LeaseManager`, `HardwareArbiter`, Zone 1/2 M17–M19).
@@ -214,14 +221,15 @@ sequenceDiagram
 
 | Фаза | Релиз | Содержание (канонический порядок) | Kill-критерий выхода |
 | --- | --- | --- | --- |
-| **Phase 0** | `v1.1.0-pre` | **ROI-старт & Feasibility:** (1) **Kernel Dead-Man Switch** в `kernel/uwcc-rs`; (2) 4 пререквизита (`Clock`, `HardwareArbiter<E>`, `INOU0000`, `d15fe00`); (3) прототип `IT5571` (реальный локальный дамп `N133MRO62`); (4) 1 реальный `Controller` M16 в Mode A; (5) проверка Linux/Windows isolation и MSRV/сборки Slint. | Dead-man возвращает EC в `auto` при `SIGKILL`; зафиксированы Go/No-Go и бюджет `IT5571`; 1 контроллер работает в Mode A. |
+| **Phase 0a** | `v1.1.0-pre.1` | **Core Safety & Pre-M16 (`1–2 нед.`):** (1) **Kernel Dead-Man Switch** в `kernel/uwcc-rs`; (2) рефактор `Clock` (замена `std::time::Instant` на `AwakeInstant`/`BootInstant`/`CalendarTimestamp`); (3) создание `tools/Cargo.toml` с `proptest` + `stateright` на `ProfileTxEngine`/`LeaseManager` и `specs/`; (4) 1 реальный `Controller` M16 в Mode A. | Dead-man возвращает EC в `auto` при `SIGKILL`; `Clock` сериализуем; `stateright`/`proptest` зелёные; 1 контроллер работает в Mode A. |
+| **Phase 0b** | `v1.1.0-pre.2` | **Feasibility Spike (жёсткий timebox `5 дней`):** (1) прототип `IT5571` (clean-room 8051 тест-образ + локальный `N133MRO62`); (2) модель `Inou0000AcpiBridge`; (3) проверка Linux/Windows isolation и MSRV/сборки Slint (`ADR-14`). | Зафиксирован письменный Go/No-Go и бюджет по `IT5571` и Slint MSRV (при No-Go тяжёлые контуры отсекаются без блокировки M16). |
 | **Phase 1** | `v1.1.0` | **Simulation Foundation:** `tools/Cargo.toml`, формальные `ExecutionPorts`, `SimRuntime` (3-осевое время, multi-rate causality, `WorldSnapshot`), `FaultEngine`, **корпус `bug-reintroduction` (≥ 15 дефектов `v1.0`)**, `stateright` для `ProfileTxEngine` (`WriteState`) и `LeaseManager`. | Стенд ловит `100%` включённых исторических багов (0 ложных `Pass`). |
 | **Phase 2** | `v1.1.3` | **SSOT & Behavioral Digital Twin:** единый `HardwareSpec` → `ucc-spec-gen` (`X6AR55xY`), `IndependentSafetyContract`, `INOU0000` AML bridge, Tier 0/1 EC (независимый `EcPowerDomain`), **Adversarial Plant Envelope** (4 величины), 4-сторонний Oracle + 5-исходный `Verdict`, опциональный `ucc-stand calibrate`. | CI блокирует преднамеренное расхождение `validation.rs` с `IndependentSafetyContract`; ≥ 1 найденный/подтверждённый баг. |
 | **Phase 3** | `v1.1.6` | **Full-Stack M16 & OS Isolation:** полная интеграция ядра **M16**, **`TxJournal` `SIGKILL` Crash-Sweep**, 5-уровневая OS-виртуализация (`Isolated ABI` `udev`/`PnP`, Linux KVM + `Driver-in-VM` с реальным `uwcc-rs`, Windows VM + AppContainer), реальные `Polkit`/SDDL, переносимые Qt6/CLI E2E. | 0 утечек на хост; Crash-Sweep зелёный на 100% точек обрыва; `Driver-in-VM` подтверждает dead-man. |
 | **Phase 4** | `v1.1.9` | **Firmware Intelligence & Tier 2:** `ucc-fw-ingest`/`analyze`/`verify` (закреплённые Ghidra/JDK/`iasl`, `cargo-fuzz`, неотключаемая песочница), поатрибутный Evidence Graph `E0..E6` + подписанный `Trusted E6 Registry` (anti-rollback), **Tier 2 `IT5571`** (`BusAddress`, `QuantumExhausted`, Public CI clean-room 8051 образ + Local/HIL `UCC_LOCAL_EC_ROM`), дифференциальная проверка Tier 1/2/HIL. | Пайплайн воспроизводит аудит `N133` vs `N118` (`0x0751`/`PWBT`/`0x0787`); Public CI проходит clean-room 8051 тест-образ, Local/HIL Gate исполняет `UCC_LOCAL_EC_ROM` (`N133MRO62`). |
 | **Phase 5** | `v1.2.0-rc` | **Complete Stand:** **Input Data Plane до 8000 Hz** (планшет `pressure`/`tilt`/`proximity`/`abs`, мыши), 3 вида Replay + opt-in **Black-Box Ring Buffer** (`SimTrace` + privacy-скраббинг), **`Version Differential Runner`** (`v1.0 ↔ M16` в Mode B), мульти-шасси матрица, `Ratatui` TUI (+ Slint Stand GUI при прохождении MSRV-гейта), `Model Coverage`. | `Version Differential Runner` подтверждает 0 незапланированных регрессий `v1.0 ↔ M16`; Input Data Plane стабилен на 8000 Hz. |
 | **Phase 6** | **`v1.2.0 GA`** | **Simulation Stand GA + M16 GA:** независимый **HIL Gate** (D3cold, охлаждение, Windows, `X6AR55xY`), security review, `cargo-vet` + подпись релизов, реальные CI-бенчмарки (`ucc-stand bench`), обратимые миграции `v1.0 ↔ v1.2`, закрытие **`v1.2.0 GA` DoD**. | **100% `v1.2.0` Stand DoD**; 0 открытых P0/P1. |
-| **Post-1.2** | `v1.3 → v1.5` | `v1.3`: M17 `ucc-extension-host` (4 рантайма плагинов, подписанные пакеты, SDK) + **Slint GUI Alpha (`ADR-14`)**; `v1.4`: M18 Device Broker, Input Data Plane (8000 Hz), бинды/макросы + **Slint GUI Beta**; `v1.5`: M19 Automation Engine (leases/антициклы), ARM/RISC-V EC + **Windows GA (SCM/MSI)**. | Все подсистемы `v1.3–v1.5` верифицируются на стенде `v1.2.0` + независимом HIL Gate. |
+| **Post-1.2 *(Directional, не Locked)*** | `v1.3 → v1.5` | `v1.3`: M17 `ucc-extension-host` (4 рантайма плагинов, подписанные пакеты, SDK) + **Slint GUI Alpha (`ADR-14`)**; `v1.4`: M18 Device Broker, Input Data Plane (8000 Hz), бинды/макросы + **Slint GUI Beta**; `v1.5`: M19 Automation Engine (leases/антициклы), ARM/RISC-V EC + **Windows GA (SCM/MSI)**. | Все подсистемы `v1.3–v1.5` верифицируются на стенде `v1.2.0` + независимом HIL Gate. |
 | **Final** | **`v2.0.0 GA`** | **UCC v2.0.0 GA:** полный переход на **Rust/Slint GUI с удалением Qt6 из конечной поставки**, Windows GA, плагины/SDK, периферия, бинды, автоматизация, мульти-вендорное железо, подтверждённые бюджеты производительности. | **100% `v2.0.0 GA` Final DoD** (§5.2). |
 
 ---
