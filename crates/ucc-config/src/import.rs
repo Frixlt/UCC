@@ -1417,6 +1417,10 @@ pub fn convert_mechrevo_tcc(
             u8::MAX
         )));
     }
+    serde_json::from_value::<Vec<ucc_core::KeyboardBacklightState>>(Value::Array(states.clone()))
+        .map_err(|err| {
+        ConfigError::Validation(format!("Invalid keyboardBacklightStates entries: {err}"))
+    })?;
 
     result_map.insert(
         "customKeyboardProfiles".to_string(),

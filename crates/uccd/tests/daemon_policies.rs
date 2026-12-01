@@ -747,8 +747,9 @@ fn p0_02_lighting_power_lid_and_restore_no_abba_deadlock() {
         "P0-02: restore_lid_lighting must drop lid_saved_keyboard_states MutexGuard before locking keyboard_ctrl"
     );
     assert!(
-        !lp_src.contains("= self.lock_mutex(&self.lid_saved_wc_rgb).take()")
-            || !lp_src.contains("if let Some(RgbTarget::Color"),
+        !lp_src
+            .lines()
+            .any(|line| line.contains("if let Some(") && line.contains("lid_saved_wc_rgb")),
         "P0-02: restore_lid_lighting must drop lid_saved_wc_rgb MutexGuard before locking cooler_controller"
     );
 
@@ -767,6 +768,8 @@ fn p0_02_lighting_power_lid_and_restore_no_abba_deadlock() {
     assert!(backend.set_keyboard_backlight_states_json(
         &json!([{"brightness": 180, "red": 255, "green": 128, "blue": 64}]).to_string(),
     ));
+    backend.set_cooler_connected_state(true);
+    assert!(backend.set_water_cooler_led_color(255, 128, 64, 0));
 
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let b_worker = Arc::clone(&backend);
