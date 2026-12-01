@@ -43,6 +43,26 @@ pub fn has_ite_sysfs_leds(sysfs: &dyn Sysfs, sys_root: &Path) -> bool {
     has_kbd || has_lb
 }
 
+/// Selected lighting transport family (`M14` / `ADR-05`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LightingTransportKind {
+    Hidraw,
+    Sysfs,
+}
+
+/// Returns which lighting transport family will be selected for the given platform and sysfs tree.
+pub fn lighting_transport_kind_for(
+    backend_kind: PlatformBackendKind,
+    sysfs: &dyn Sysfs,
+    sys_root: &Path,
+) -> LightingTransportKind {
+    if backend_kind == PlatformBackendKind::Uwcc || !has_ite_sysfs_leds(sysfs, sys_root) {
+        LightingTransportKind::Hidraw
+    } else {
+        LightingTransportKind::Sysfs
+    }
+}
+
 /// Selects the lighting transport for keyboard backlight and front lightbar (`M14` / `ADR-05`).
 ///
 /// Prefers direct USB `hidraw` ([`UniwillHidTransport`] + [`HidrawDeviceTransport`]) when
@@ -53,12 +73,11 @@ pub fn select_lighting_transport(
     sysfs: &dyn Sysfs,
     sys_root: &Path,
 ) -> Arc<dyn LightingTransport> {
-    if backend_kind == PlatformBackendKind::Uwcc || !has_ite_sysfs_leds(sysfs, sys_root) {
-        Arc::new(UniwillHidTransport::new(Arc::new(
+    match lighting_transport_kind_for(backend_kind, sysfs, sys_root) {
+        LightingTransportKind::Hidraw => Arc::new(UniwillHidTransport::new(Arc::new(
             HidrawDeviceTransport::new(),
-        )))
-    } else {
-        Arc::new(SysfsLedTransport::default())
+        ))),
+        LightingTransportKind::Sysfs => Arc::new(SysfsLedTransport::default()),
     }
 }
 
@@ -69,7 +88,9 @@ pub fn select_lighting_transport_with_platform(
     sysfs: &dyn Sysfs,
     sys_root: &Path,
 ) -> Arc<dyn LightingTransport> {
-    if platform.kind() == PlatformBackendKind::Uwcc || !has_ite_sysfs_leds(sysfs, sys_root) {
+    if lighting_transport_kind_for(platform.kind(), sysfs, sys_root)
+        == LightingTransportKind::Hidraw
+    {
         let transport = UniwillHidTransport::new(Arc::new(HidrawDeviceTransport::new()));
         if platform.kind() == PlatformBackendKind::Uwcc {
             let platform_ref = Arc::clone(platform);
@@ -959,7 +980,10 @@ impl LiveUccdBackend {
                 "set_keyboard_backlight_states_json rejected: ctrl.apply_states failed: {err}"
             );
             if rb_notify_lightbar {
-                self.lock_mutex(&self.lightbar_ctrl).keyboard_changed();
+                let mut lb = self.lock_mutex(&self.lightbar_ctrl);
+                if !self.write_aborted_by_shutdown() {
+                    lb.keyboard_changed();
+                }
             }
             return false;
         }
@@ -1063,7 +1087,10 @@ impl LiveUccdBackend {
         drop(_reconcile_guard);
 
         if !passive_mode && !blanked_under_lid && !is_superseded() {
-            self.lock_mutex(&self.lightbar_ctrl).keyboard_changed();
+            let mut lb = self.lock_mutex(&self.lightbar_ctrl);
+            if !self.write_aborted_by_shutdown() {
+                lb.keyboard_changed();
+            }
         }
         if let Some(updated) = updated_profile {
             self.emit_profile_changed(&updated);

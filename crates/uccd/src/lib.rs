@@ -13,11 +13,11 @@ pub mod sleep_state;
 pub mod windows_service;
 
 pub use backend::{
-    build_default_custom_fan_catalog, has_ite_sysfs_leds, parse_platform_backend_choice,
-    resolve_platform_backend_choice, select_lighting_transport,
+    build_default_custom_fan_catalog, has_ite_sysfs_leds, lighting_transport_kind_for,
+    parse_platform_backend_choice, resolve_platform_backend_choice, select_lighting_transport,
     select_lighting_transport_with_platform, select_platform_backend,
-    select_platform_backend_with_openers, DbusSignalEvent, LiveUccdBackend, UccdDependencies,
-    ENV_PLATFORM_BACKEND,
+    select_platform_backend_with_openers, DbusSignalEvent, LightingTransportKind, LiveUccdBackend,
+    UccdDependencies, ENV_PLATFORM_BACKEND,
 };
 pub use lid::{
     apply_wakeup_policy, is_allowed_wakeup_device, parse_lid_policy_from_json, LidAction,

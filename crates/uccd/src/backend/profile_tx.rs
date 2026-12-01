@@ -470,17 +470,24 @@ impl LiveUccdBackend {
             }
         }
 
+        if self.write_aborted_by_shutdown() {
+            return false;
+        }
+
         let fan_enabled = self
             .read_rw(&self.settings)
             .fan_control_enabled
             .unwrap_or(profile.fan.use_control)
             && profile.fan.use_control;
-        self.fan_control_enabled
-            .store(fan_enabled, Ordering::SeqCst);
         {
+            let mut fc = self.lock_mutex(&self.fan_controller);
+            if self.write_aborted_by_shutdown() {
+                return false;
+            }
+            self.fan_control_enabled
+                .store(fan_enabled, Ordering::SeqCst);
             *self.lock_mutex(&self.temporary_fan_curves) = None;
             *self.lock_mutex(&self.temporary_saved_fan_profile_id) = None;
-            let mut fc = self.lock_mutex(&self.fan_controller);
             fc.clear_temporary_curves();
             fc.set_same_speed(profile.fan.same_speed);
             fc.set_profile(self.fan_profile_from_ucc_profile(profile));
@@ -489,6 +496,10 @@ impl LiveUccdBackend {
                     warn!("Failed restoring auto fan control for non-controlled profile: {e}");
                 }
             }
+        }
+
+        if self.write_aborted_by_shutdown() {
+            return false;
         }
 
         // Preserve explicit user disablement and runtime enablement across profile reconciles.
@@ -500,6 +511,9 @@ impl LiveUccdBackend {
         }
         {
             let mut cooler = self.lock_mutex(&self.cooler_controller);
+            if self.write_aborted_by_shutdown() {
+                return false;
+            }
             cooler.apply_manual_profile_targets(
                 profile.fan.manual_fan_speed,
                 profile.fan.manual_pump_voltage,
@@ -1045,6 +1059,10 @@ impl LiveUccdBackend {
             } else {
                 repair_ok = false;
             }
+        }
+
+        if self.write_aborted_by_shutdown() {
+            return ApplyOutcome::Failed;
         }
 
         // Reconcile NVIDIA Dynamic Boost

@@ -12,7 +12,8 @@ mod profile_tx;
 
 pub use cooling::{build_default_custom_fan_catalog, run_water_cooler_ble_loop};
 pub use lighting_power::{
-    has_ite_sysfs_leds, select_lighting_transport, select_lighting_transport_with_platform,
+    has_ite_sysfs_leds, lighting_transport_kind_for, select_lighting_transport,
+    select_lighting_transport_with_platform, LightingTransportKind,
 };
 
 use crate::lid::{LidController, LidPolicyConfig};

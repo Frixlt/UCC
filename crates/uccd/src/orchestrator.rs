@@ -927,7 +927,21 @@ impl DaemonRuntime {
                 #[cfg(target_os = "linux")]
                 let emitter: Option<Arc<dyn ucc_hardware::UinputEmitter>> = tokio::select! {
                     biased;
-                    _ = &mut shutdown_fut => None,
+                    _ = &mut shutdown_fut => {
+                        Self {
+                            connection,
+                            bus_name,
+                            backend,
+                            stop_tx,
+                            worker_stop,
+                            wmi_action_queue,
+                            tasks,
+                            os_workers,
+                        }
+                        .shutdown(Duration::from_secs(5))
+                        .await;
+                        return Ok(None);
+                    }
                     res = tokio::time::timeout(
                         Duration::from_secs(2),
                         run_detached_blocking_value(
