@@ -146,8 +146,9 @@ pub(crate) const fn ec_write_mask(addr: u16) -> u8 {
         0x0767 => 0x11,
         // ONLY BIT(4) lid logo commit trigger; preserve BIT(7..5) level/mode and BIT(3..0) EC status flags.
         0x078C => 0x10,
-        // BIT(6) touchpad toggle + BIT(5..4) battery mode; preserve BIT(3) & BIT(1) OVERBOOST_DYN_TEMP_OFF.
-        0x07A6 => 0x70,
+        // ONLY BIT(5..4) battery charging profile (0x00/0x10/0x20); preserve BIT(6) EC inhibit,
+        // BIT(3), BIT(1), and BIT(0) SCI 0xB0 trigger on N133MRO62.
+        0x07A6 => 0x30,
         // BIT(7..5) lid logo brightness + BIT(0) logo exists; preserve BIT(4..1).
         0x07AB => 0xE1,
         // Allow bits 6..0 (charge threshold); BIT(7) CHARGE_CTRL_REACHED is force-cleared to 0.
@@ -232,6 +233,10 @@ pub(crate) const fn validate_ec_write(
 /// Rejects raw duty values `> 200` on direct IT5571 `DCR2`/`DCR7` (`0x1804`/`0x1809`, `CTR = 200`).
 pub(crate) const fn validate_ec_write_value(addr: u16, val: u8) -> Result<(), ValidationError> {
     match addr {
+        0x07A6 if (val & 0x30) == 0x30 => Err(ValidationError::InvalidArgument),
+        0x07B9 if (val & 0x7F) != 0 && ((val & 0x7F) < 20 || (val & 0x7F) > 100) => {
+            Err(ValidationError::InvalidArgument)
+        }
         0x1804 | 0x1809 if val > UWCC_FAN_DUTY_MAX_RAW => Err(ValidationError::InvalidArgument),
         _ => Ok(()),
     }
@@ -345,7 +350,8 @@ mod tests {
             0x0706, 0x0708, 0x0709, 0x0726, 0x0727, 0x0741, 0x0743, 0x0744, 0x0745, 0x0746, 0x0748,
             0x0749, 0x074A, 0x074B, 0x074E, 0x0751, 0x0752, 0x0767, 0x0769, 0x076A, 0x076B, 0x0783,
             0x0784, 0x0785, 0x0786, 0x0787, 0x078C, 0x07A6, 0x07AB, 0x07B9, 0x07C5, 0x07C6, 0x07C7,
-            0x07CC, 0x07D0, 0x07E2, 0x07E3, 0x07E4, 0x07E5, 0x0F00, 0x0F5C, 0x0F5F, 0x1804, 0x1809,
+            0x07CC, 0x07D0, 0x07E2, 0x07E3, 0x07E4, 0x07E5, 0x07E8, 0x0F00, 0x0F5C, 0x0F5F, 0x1804,
+            0x1809,
         ] {
             assert_eq!(
                 validate_ec_write(addr, 0, true, true),
@@ -354,8 +360,13 @@ mod tests {
             );
         }
 
-        // Dangerous removed registers must be strictly rejected.
-        for addr in [0x0753, 0x0762, 0x07A4, 0x07A5] {
+        // Dangerous removed registers and N133MRO62 forbidden zones (EC flash/reset magic,
+        // Keil overlay, I2C TX/RX buffer, direct PWM without watchdog) must be strictly rejected.
+        for addr in [
+            0x0753, 0x0759, 0x075A, 0x0762, 0x077E, 0x077F, 0x0780, 0x0781, 0x07A4, 0x07A5,
+            0x07C3, 0x07F4, 0x07F5, 0x07F6, 0x07F8, 0x07FD, 0x07FE, 0x07FF, 0x0800, 0x09E9,
+            0x0AFF, 0x0DFF, 0x0F60, 0x0F80, 0x0FA0,
+        ] {
             assert_eq!(
                 validate_ec_write(addr, 0, true, true),
                 Err(ValidationError::ReadOnlyOrForbidden),
@@ -400,7 +411,7 @@ mod tests {
         assert_eq!(ec_write_mask(0x0751), 0xF0); // ONLY BIT(7..4) UFME/BOOST/HIGH/TBME; protects BIT(3..0)
         assert_eq!(ec_write_mask(0x0767), 0x11); // ONLY BIT(4) USB sleep charge + BIT(0) WinLock; protects EC triggers
         assert_eq!(ec_write_mask(0x078C), 0x10); // ONLY BIT(4) lid logo commit; protects BIT(7..5) & BIT(3..0)
-        assert_eq!(ec_write_mask(0x07A6), 0x70); // BIT(6) touchpad + BIT(5..4) battery mode; protects BIT(3) & BIT(1)
+        assert_eq!(ec_write_mask(0x07A6), 0x30); // ONLY BIT(5..4) battery mode; protects BIT(6) inhibit & BIT(0) SCI 0xB0
         assert_eq!(ec_write_mask(0x07AB), 0xE1); // BIT(7..5) logo brightness + BIT(0) exists; protects BIT(4..1)
         assert_eq!(ec_write_mask(0x07B9), 0x7F); // Bits 6..0 writable; BIT(7) force-cleared
         assert_eq!(ec_write_mask(0x07C5), 0xE0); // ONLY BIT(7..5); BIT(4) force-cleared, BIT(3..0) preserved
@@ -521,6 +532,26 @@ mod tests {
         );
         assert_eq!(
             validate_ec_write_value(0x1809, 255),
+            Err(ValidationError::InvalidArgument)
+        );
+        // 0x07A6: 0x00/0x10/0x20 valid, 0x30 invalid
+        assert_eq!(validate_ec_write_value(0x07A6, 0x00), Ok(()));
+        assert_eq!(validate_ec_write_value(0x07A6, 0x10), Ok(()));
+        assert_eq!(validate_ec_write_value(0x07A6, 0x20), Ok(()));
+        assert_eq!(
+            validate_ec_write_value(0x07A6, 0x30),
+            Err(ValidationError::InvalidArgument)
+        );
+        // 0x07B9: 0 (off) or 20..=100 valid; 1..19 and 101..127 invalid
+        assert_eq!(validate_ec_write_value(0x07B9, 0), Ok(()));
+        assert_eq!(validate_ec_write_value(0x07B9, 80), Ok(()));
+        assert_eq!(validate_ec_write_value(0x07B9, 100), Ok(()));
+        assert_eq!(
+            validate_ec_write_value(0x07B9, 10),
+            Err(ValidationError::InvalidArgument)
+        );
+        assert_eq!(
+            validate_ec_write_value(0x07B9, 120),
             Err(ValidationError::InvalidArgument)
         );
         assert_eq!(validate_ec_write_value(0x0745, 255), Ok(()));

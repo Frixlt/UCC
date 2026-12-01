@@ -46,6 +46,7 @@ pub const UWCC_FLAG_HAS_HWMON: u32 = 1 << 4;
 pub const UWCC_FLAG_HAS_PWBT: u32 = 1 << 5;
 pub const UWCC_FLAG_HAS_PWDB: u32 = 1 << 6;
 pub const UWCC_FLAG_HAS_MUX: u32 = 1 << 7;
+pub const UWCC_FLAG_GPU_POWER_EIGHTH_WATTS: u32 = 1 << 8;
 
 /// Operations for `UWCC_IOC_GPU_POWER` (NVIDIA NPCF `PWBT` / `PWDB`).
 pub const UWCC_GPU_POWER_OP_BASE_TGP: u32 = 1;
@@ -599,7 +600,8 @@ impl MockUwccTransport {
                     | UWCC_FLAG_HAS_HWMON
                     | UWCC_FLAG_HAS_PWBT
                     | UWCC_FLAG_HAS_PWDB
-                    | UWCC_FLAG_HAS_MUX,
+                    | UWCC_FLAG_HAS_MUX
+                    | UWCC_FLAG_GPU_POWER_EIGHTH_WATTS,
             }),
             regs: Mutex::new(BTreeMap::new()),
             smrw_table: Mutex::new(BTreeMap::new()),

@@ -322,7 +322,7 @@ fn extended_controls_charge_thresholds_switches_boost_and_ctgp() {
     // cTGP offset & Dynamic Boost (with 0x0743 ctrl latch and 0x0745 TPP target).
     backend.set_ctgp_offset_watts(15).unwrap();
     assert_eq!(transport.get_reg(ec_reg::CTGP_OFFSET_WATTS), Some(15));
-    assert_eq!(transport.get_reg(0x0743).unwrap_or(0) & 0x05, 0x05);
+    assert_eq!(transport.get_reg(0x0743).unwrap_or(0) & 0x05, 0x04);
     assert_eq!(backend.read_ctgp_offset_watts().unwrap(), 15);
 
     backend.set_dynamic_boost_watts(25).unwrap();
@@ -334,7 +334,7 @@ fn extended_controls_charge_thresholds_switches_boost_and_ctgp() {
     backend.set_dynamic_boost_watts(0).unwrap();
     assert_eq!(transport.get_reg(ec_reg::DYNAMIC_BOOST_WATTS), Some(0));
     assert_eq!(transport.get_reg(0x0745), Some(0x00));
-    assert_eq!(transport.get_reg(0x0743).unwrap_or(0) & 0x02, 0x00);
+    assert_eq!(transport.get_reg(0x0743).unwrap_or(0) & 0x03, 0x01);
     assert_eq!(backend.read_dynamic_boost_watts().unwrap(), 0);
 }
 
