@@ -3,12 +3,17 @@
 //! Modular daemon backend orchestrating hardware controllers, telemetry, lighting, config,
 //! power policy, and cooling into [`ucc_dbus::UccdBackend`].
 
+mod charging;
 mod cooling;
 mod cpu;
 mod dbus_impl;
-mod display_gpu;
+mod display_mux;
 mod lighting_power;
+mod nvml_cache;
+mod profile_readback;
+mod profile_rollback;
 mod profile_tx;
+mod system_info;
 
 pub use cooling::{build_default_custom_fan_catalog, run_water_cooler_ble_loop};
 pub use lighting_power::{
@@ -543,9 +548,7 @@ pub struct LiveUccdBackend {
     pub(super) last_daemon_win_lock_ms: AtomicU64,
     pub(super) mode_button_custom_max_prev: Mutex<Option<String>>,
     pub(super) primed_read_only: AtomicBool,
-    pub(super) nvidia_default_power_limit_w: Mutex<Option<(String, f64)>>,
-    pub(super) nvml_power_cache_epoch: AtomicU64,
-    pub(super) nvidia_power_offset: Mutex<Option<i32>>,
+    nvml_power_cache: Mutex<nvml_cache::NvmlPowerCache>,
     pub(super) mode_reapply_pending: AtomicBool,
     pub(super) initial_cpu_defaults: Mutex<Option<CpuDefaultsSnapshot>>,
     pub(super) initial_tdp_defaults: Mutex<Option<Vec<Option<i32>>>>,
@@ -821,9 +824,7 @@ impl LiveUccdBackend {
             last_daemon_win_lock_ms: AtomicU64::new(0),
             mode_button_custom_max_prev: Mutex::new(None),
             primed_read_only: AtomicBool::new(false),
-            nvidia_default_power_limit_w: Mutex::new(None),
-            nvml_power_cache_epoch: AtomicU64::new(0),
-            nvidia_power_offset: Mutex::new(None),
+            nvml_power_cache: Mutex::new(nvml_cache::NvmlPowerCache::default()),
             mode_reapply_pending: AtomicBool::new(false),
             initial_cpu_defaults: Mutex::new(None),
             initial_tdp_defaults: Mutex::new(None),
@@ -1261,46 +1262,6 @@ impl LiveUccdBackend {
             other => {
                 tracing::debug!(kind = other, "Ignoring unknown WMI system event");
             }
-        }
-    }
-
-    /// Clears cached NVML power baseline metadata so subsequent telemetry reads re-query live
-    /// GPU power limits after profile switches, `PWUP` transitions, or system resume.
-    pub(super) fn invalidate_nvml_power_caches(&self) {
-        if let Some(Some(nvml)) = self.nvml.get() {
-            nvml.invalidate_static_metadata_cache();
-        }
-        {
-            let mut baseline = self.lock_mutex(&self.nvidia_default_power_limit_w);
-            self.nvml_power_cache_epoch.fetch_add(1, Ordering::AcqRel);
-            *baseline = None;
-        }
-        let mut latest = self.write_rw(&self.latest_telemetry);
-        if let Some(ref mut snap) = *latest {
-            if let Some(ref mut dgpu) = snap.dgpu {
-                dgpu.default_power_limit_w = None;
-                dgpu.max_power_limit_w = None;
-                dgpu.enforced_power_limit_w = None;
-            }
-        }
-    }
-
-    /// Re-polls telemetry once (D3cold-safe) when a preceding `invalidate_nvml_power_caches()`
-    /// cleared cached dGPU power limits on an awake GPU, so callers immediately see fresh limits.
-    pub fn refresh_nvml_power_telemetry_if_cleared(&self) {
-        if !self.sensor_data_collection.load(Ordering::SeqCst)
-            || self.write_aborted_by_shutdown()
-            || self.nvml.get().and_then(|o| o.as_ref()).is_none()
-        {
-            return;
-        }
-        let needs_refresh = self
-            .read_rw(&self.latest_telemetry)
-            .as_ref()
-            .and_then(|s| s.dgpu.as_ref())
-            .is_some_and(|d| d.bdf.is_some() && d.default_power_limit_w.is_none());
-        if needs_refresh {
-            let _ = self.poll_telemetry_once();
         }
     }
 
@@ -2108,7 +2069,7 @@ impl LiveUccdBackend {
 
         let now = Instant::now();
         let ts = unix_ms();
-        let cache_epoch = self.nvml_power_cache_epoch.load(Ordering::Acquire);
+        let cache_epoch = self.lock_mutex(&self.nvml_power_cache).cache_epoch;
         let mut collector = self.lock_mutex(&self.telemetry);
         let mut snap = collector.poll(now, ts);
         drop(collector);
@@ -2118,7 +2079,7 @@ impl LiveUccdBackend {
         self.record_nvidia_baseline_if_needed(&snap, cache_epoch);
         let cache_valid = {
             let mut latest = self.write_rw(&self.latest_telemetry);
-            let valid = self.nvml_power_cache_epoch.load(Ordering::Acquire) == cache_epoch;
+            let valid = self.lock_mutex(&self.nvml_power_cache).cache_epoch == cache_epoch;
             if !valid {
                 if let Some(dgpu) = snap.dgpu.as_mut() {
                     dgpu.default_power_limit_w = None;
@@ -2133,150 +2094,6 @@ impl LiveUccdBackend {
             self.reapply_nvml_ctgp_if_pending(Some(&snap));
         }
         snap
-    }
-
-    pub(super) fn reapply_nvml_ctgp_if_pending(&self, snap: Option<&TelemetrySnapshot>) {
-        if !self.nvml_ctgp_reapply_pending.load(Ordering::SeqCst) {
-            return;
-        }
-        if !self.capabilities.device.ctgp_supported {
-            self.nvml_ctgp_reapply_pending
-                .store(false, Ordering::SeqCst);
-            self.nvml_ctgp_reapply_failures.store(0, Ordering::SeqCst);
-            return;
-        }
-        if !self.hardware_activated.load(Ordering::SeqCst)
-            || self.hardware_activation_pending.load(Ordering::SeqCst)
-            || self.write_aborted_by_shutdown()
-            || ucc_config::is_read_only_preview()
-        {
-            return;
-        }
-        let has_nvml = self.nvml_wrapper().is_some();
-        if !has_nvml {
-            return;
-        }
-        // Fast-path: if the active profile needs no cTGP offset or it is already applied,
-        // clear the pending flag immediately without probing sysfs/EC every 200ms (`U6-OPT1`).
-        if self.in_flight_profile_txs.load(Ordering::SeqCst) > 0 {
-            return;
-        }
-        let desired_fast = self.read_rw(&self.active_profile).nvidia_ctgp_offset;
-        let no_work_needed = match desired_fast {
-            None => true,
-            Some(offset) => *self.lock_mutex(&self.nvidia_power_offset) == Some(offset),
-        };
-        if no_work_needed {
-            let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-            if self.in_flight_profile_txs.load(Ordering::SeqCst) > 0 {
-                return;
-            }
-            let desired_locked = self.read_rw(&self.active_profile).nvidia_ctgp_offset;
-            let done_locked = match desired_locked {
-                None => true,
-                Some(offset) => *self.lock_mutex(&self.nvidia_power_offset) == Some(offset),
-            };
-            if done_locked {
-                self.nvml_ctgp_reapply_pending
-                    .store(false, Ordering::SeqCst);
-                self.nvml_ctgp_reapply_failures.store(0, Ordering::SeqCst);
-                return;
-            }
-        }
-        let has_dgpu_bdf = snap
-            .and_then(|s| s.dgpu.as_ref())
-            .and_then(|d| d.bdf.as_ref())
-            .is_some()
-            || self
-                .read_rw(&self.latest_telemetry)
-                .as_ref()
-                .and_then(|s| s.dgpu.as_ref())
-                .and_then(|d| d.bdf.as_ref())
-                .is_some();
-        let has_baseline = self
-            .lock_mutex(&self.nvidia_default_power_limit_w)
-            .is_some()
-            || snap.and_then(|s| s.dgpu.as_ref()).is_some_and(|d| {
-                d.default_power_limit_w.is_some() || d.max_power_limit_w.is_some()
-            });
-        if !(has_dgpu_bdf && has_baseline)
-            && self.nvidia_ctgp_sysfs_path().is_none()
-            && self.platform.read_ctgp_limits().is_none()
-        {
-            return;
-        }
-        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-        if !self.nvml_ctgp_reapply_pending.load(Ordering::SeqCst)
-            || self.in_flight_profile_txs.load(Ordering::SeqCst) > 0
-        {
-            return;
-        }
-        let desired_offset = self.read_rw(&self.active_profile).nvidia_ctgp_offset;
-        match desired_offset {
-            None => {
-                self.nvml_ctgp_reapply_pending
-                    .store(false, Ordering::SeqCst);
-                self.nvml_ctgp_reapply_failures.store(0, Ordering::SeqCst);
-            }
-            Some(offset) if *self.lock_mutex(&self.nvidia_power_offset) == Some(offset) => {
-                self.nvml_ctgp_reapply_pending
-                    .store(false, Ordering::SeqCst);
-                self.nvml_ctgp_reapply_failures.store(0, Ordering::SeqCst);
-            }
-            Some(offset) => {
-                if self.set_nvidia_power_offset_internal(offset) {
-                    self.nvml_ctgp_reapply_pending
-                        .store(false, Ordering::SeqCst);
-                    self.nvml_ctgp_reapply_failures.store(0, Ordering::SeqCst);
-                } else {
-                    let failures = self
-                        .nvml_ctgp_reapply_failures
-                        .fetch_add(1, Ordering::SeqCst)
-                        .saturating_add(1);
-                    if failures >= 5 {
-                        self.nvml_ctgp_reapply_pending
-                            .store(false, Ordering::SeqCst);
-                        tracing::warn!(
-                            offset,
-                            attempts = failures,
-                            "Deferred NVML cTGP offset reapply failed after {} attempts; giving up",
-                            failures
-                        );
-                    } else {
-                        tracing::debug!(
-                            offset,
-                            attempt = failures,
-                            "Deferred NVML cTGP offset reapply failed; will retry"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    pub(super) fn record_nvidia_baseline_if_needed(
-        &self,
-        snap: &TelemetrySnapshot,
-        cache_epoch: u64,
-    ) {
-        if let Some(ref dgpu) = snap.dgpu {
-            let immutable_base = dgpu
-                .default_power_limit_w
-                .or(dgpu.max_power_limit_w)
-                .or(dgpu.enforced_power_limit_w);
-            if let (Some(ref bdf), Some(base_w)) = (&dgpu.bdf, immutable_base) {
-                let mut baseline = self.lock_mutex(&self.nvidia_default_power_limit_w);
-                if self.nvml_power_cache_epoch.load(Ordering::Acquire) != cache_epoch {
-                    return;
-                }
-                if baseline
-                    .as_ref()
-                    .is_none_or(|(stored_bdf, _)| stored_bdf != bdf)
-                {
-                    *baseline = Some((bdf.clone(), base_w));
-                }
-            }
-        }
     }
 
     /// Tears down transient BLE cooler state and hands EC control cleanly back to firmware

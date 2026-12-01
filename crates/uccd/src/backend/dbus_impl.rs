@@ -3,7 +3,8 @@
 //! `UccdBackend` D-Bus trait implementation delegating cleanly to modular services inside `LiveUccdBackend`.
 
 use super::cooling::builtin_fan_profiles_cached;
-use super::profile_tx::{is_builtin_profile_id, TempProfileOp};
+use super::profile_readback::is_builtin_profile_id;
+use super::profile_tx::TempProfileOp;
 use super::{unix_ms, ApplyOutcome, DbusSignalEvent, LiveUccdBackend};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -1345,7 +1346,7 @@ impl UccdBackend for LiveUccdBackend {
         }
         let (inflight_prof, live_prof) = self.snapshot_charging_token_baseline(
             &current_path,
-            super::display_gpu::ChargingTokenKind::ChargingProfile,
+            super::charging::ChargingTokenKind::ChargingProfile,
             None,
         );
         let Some(prev_hw) = inflight_prof.or(live_prof) else {
@@ -1353,7 +1354,7 @@ impl UccdBackend for LiveUccdBackend {
         };
         self.commit_direct_charging_token(
             &current_path,
-            super::display_gpu::ChargingTokenKind::ChargingProfile,
+            super::charging::ChargingTokenKind::ChargingProfile,
             desc,
             &prev_hw,
         )
@@ -1394,7 +1395,7 @@ impl UccdBackend for LiveUccdBackend {
         }
         let (inflight_prio, live_prio) = self.snapshot_charging_token_baseline(
             &current_path,
-            super::display_gpu::ChargingTokenKind::ChargingPriority,
+            super::charging::ChargingTokenKind::ChargingPriority,
             None,
         );
         let Some(prev_hw) = inflight_prio.or(live_prio) else {
@@ -1402,7 +1403,7 @@ impl UccdBackend for LiveUccdBackend {
         };
         self.commit_direct_charging_token(
             &current_path,
-            super::display_gpu::ChargingTokenKind::ChargingPriority,
+            super::charging::ChargingTokenKind::ChargingPriority,
             desc,
             &prev_hw,
         )
@@ -1531,7 +1532,7 @@ impl UccdBackend for LiveUccdBackend {
         }
         let (inflight_ct, live_ct) = self.snapshot_charging_token_baseline(
             &path,
-            super::display_gpu::ChargingTokenKind::ChargeType,
+            super::charging::ChargingTokenKind::ChargeType,
             None,
         );
         let Some(prev_hw) = inflight_ct.or(live_ct) else {
@@ -1539,7 +1540,7 @@ impl UccdBackend for LiveUccdBackend {
         };
         self.commit_direct_charging_token(
             &path,
-            super::display_gpu::ChargingTokenKind::ChargeType,
+            super::charging::ChargingTokenKind::ChargeType,
             trimmed,
             &prev_hw,
         )
@@ -1654,7 +1655,10 @@ impl UccdBackend for LiveUccdBackend {
                 return min_w;
             }
         }
-        if let Some((_, base_w)) = *self.lock_mutex(&self.nvidia_default_power_limit_w) {
+        if let Some((_, base_w)) = self
+            .lock_mutex(&self.nvml_power_cache)
+            .default_power_limit_w
+        {
             if base_w.is_finite() && base_w > 0.0 {
                 return base_w.round() as i32;
             }

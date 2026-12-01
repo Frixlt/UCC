@@ -1,0 +1,1051 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Profile transaction undo state, in-flight hardware baseline tracking, rollback, and commit reconciliation (`ISSUE-01`, `ISSUE-08`, `ISSUE-24`).
+
+use super::{ApplyOutcome, LiveUccdBackend};
+use std::sync::atomic::Ordering;
+use tracing::warn;
+use ucc_hardware::PlatformError;
+
+#[derive(Default)]
+pub(super) struct TxUndo {
+    pub(super) cpu_rollback: Vec<(std::path::PathBuf, String)>,
+    pub(super) hw_odm_prev: Option<i32>,
+    pub(super) wrote_odm: bool,
+    pub(super) prev_tdps: Vec<Option<i32>>,
+    pub(super) tdps_written: usize,
+    pub(super) prev_tcc_offset: Option<u8>,
+    pub(super) wrote_tcc: bool,
+    pub(super) prev_brightness: Option<i32>,
+    pub(super) wrote_brightness: bool,
+    pub(super) prev_webcam: Option<bool>,
+    pub(super) wrote_webcam: bool,
+    pub(super) charging_rb: Option<super::charging::ChargingRollback>,
+    pub(super) prev_ctgp: Option<i32>,
+    pub(super) wrote_ctgp: bool,
+    pub(super) pre_ctgp_commit_seq: u64,
+    pub(super) prev_dynamic_boost_w: Option<u8>,
+    pub(super) wrote_dynamic_boost: bool,
+    pub(super) prev_kb: Option<super::lighting_power::KeyboardRollbackSnapshot>,
+    pub(super) wrote_kb: bool,
+    pub(super) pre_kb_direct_commit_seq: u64,
+}
+
+impl LiveUccdBackend {
+    pub(super) fn record_in_flight_tdp_baseline(&self, tx_id: u64, idx: usize, prev_w: i32) {
+        let mut guard = self.lock_mutex(&self.in_flight_tdp_baselines);
+        if !guard.iter().any(|(id, ch, _)| *id == tx_id && *ch == idx) {
+            let effective = guard
+                .iter()
+                .filter(|(_, ch, _)| *ch == idx)
+                .min_by_key(|(id, _, _)| *id)
+                .map(|(_, _, w)| *w)
+                .unwrap_or(prev_w);
+            guard.push((tx_id, idx, effective));
+        }
+        self.tdp_write_seq.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(super) fn record_in_flight_odm_baseline(&self, tx_id: u64, prev_code: i32) {
+        let mut guard = self.lock_mutex(&self.in_flight_odm_baselines);
+        if !guard.iter().any(|(id, _)| *id == tx_id) {
+            let effective = guard
+                .iter()
+                .min_by_key(|(id, _)| *id)
+                .map(|(_, v)| *v)
+                .unwrap_or(prev_code);
+            guard.push((tx_id, effective));
+        }
+        self.odm_write_seq.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(super) fn read_pre_tx_odm_baseline(
+        &self,
+        tx_id: u64,
+    ) -> Result<Option<i32>, PlatformError> {
+        for _ in 0..4 {
+            let seq_before = self.odm_write_seq.load(Ordering::SeqCst);
+            if let Some(code) = self.lookup_other_in_flight_odm(tx_id) {
+                return Ok(Some(code));
+            }
+            let live = match self.platform.read_perf_profile() {
+                Ok(cur) => Ok(Some(cur)),
+                Err(PlatformError::Unavailable) => Ok(None),
+                Err(err) => Err(err),
+            };
+            if let Some(code) = self.lookup_other_in_flight_odm(tx_id) {
+                return Ok(Some(code));
+            }
+            if self.odm_write_seq.load(Ordering::SeqCst) == seq_before {
+                return live;
+            }
+        }
+        if let Some(code) = self.lookup_other_in_flight_odm(tx_id) {
+            return Ok(Some(code));
+        }
+        match self.platform.read_perf_profile() {
+            Ok(cur) => Ok(Some(cur)),
+            Err(PlatformError::Unavailable) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    pub(super) fn read_pre_tx_tdp_baseline(
+        &self,
+        tx_id: u64,
+        idx: usize,
+    ) -> Result<i32, PlatformError> {
+        for _ in 0..4 {
+            let seq_before = self.tdp_write_seq.load(Ordering::SeqCst);
+            if let Some(w) = self.lookup_other_in_flight_tdp(tx_id, idx) {
+                return Ok(w);
+            }
+            let live = self.platform.read_tdp(idx);
+            if let Some(w) = self.lookup_other_in_flight_tdp(tx_id, idx) {
+                return Ok(w);
+            }
+            if self.tdp_write_seq.load(Ordering::SeqCst) == seq_before {
+                return live;
+            }
+        }
+        if let Some(w) = self.lookup_other_in_flight_tdp(tx_id, idx) {
+            return Ok(w);
+        }
+        self.platform.read_tdp(idx)
+    }
+
+    pub(super) fn lookup_other_in_flight_tdp(&self, tx_id: u64, idx: usize) -> Option<i32> {
+        let guard = self.lock_mutex(&self.in_flight_tdp_baselines);
+        guard
+            .iter()
+            .filter(|(id, ch, _)| *id != tx_id && *ch == idx)
+            .min_by_key(|(id, _, _)| *id)
+            .map(|(_, _, w)| *w)
+    }
+
+    pub(super) fn snapshot_unmanaged_tdp_baseline(&self, tx_id: u64, idx: usize) -> Option<i32> {
+        for _ in 0..4 {
+            let seq_before = self.tdp_write_seq.load(Ordering::SeqCst);
+            if let Some(w) = self.lookup_other_in_flight_tdp(tx_id, idx) {
+                return Some(w);
+            }
+            let live = self.platform.read_tdp(idx).ok();
+            if let Some(w) = self.lookup_other_in_flight_tdp(tx_id, idx) {
+                return Some(w);
+            }
+            if self.tdp_write_seq.load(Ordering::SeqCst) == seq_before {
+                return live;
+            }
+        }
+        self.lookup_other_in_flight_tdp(tx_id, idx)
+            .or_else(|| self.platform.read_tdp(idx).ok())
+    }
+
+    pub(super) fn lookup_other_in_flight_odm(&self, tx_id: u64) -> Option<i32> {
+        let guard = self.lock_mutex(&self.in_flight_odm_baselines);
+        guard
+            .iter()
+            .filter(|(id, _)| *id != tx_id)
+            .min_by_key(|(id, _)| *id)
+            .map(|(_, c)| *c)
+    }
+
+    pub(super) fn snapshot_unmanaged_odm_baseline(&self, tx_id: u64) -> Option<i32> {
+        for _ in 0..4 {
+            let seq_before = self.odm_write_seq.load(Ordering::SeqCst);
+            if let Some(code) = self.lookup_other_in_flight_odm(tx_id) {
+                return Some(code);
+            }
+            let live = self.platform.read_perf_profile().ok();
+            if let Some(code) = self.lookup_other_in_flight_odm(tx_id) {
+                return Some(code);
+            }
+            if self.odm_write_seq.load(Ordering::SeqCst) == seq_before {
+                return live;
+            }
+        }
+        self.lookup_other_in_flight_odm(tx_id)
+            .or_else(|| self.platform.read_perf_profile().ok())
+    }
+
+    pub(super) fn record_in_flight_ctgp_baseline(
+        &self,
+        tx_id: u64,
+        prev_offset: i32,
+        expected_commit_seq: u64,
+    ) -> bool {
+        let mut guard = self.lock_mutex(&self.in_flight_ctgp_baselines);
+        if self.ctgp_commit_seq.load(Ordering::SeqCst) != expected_commit_seq {
+            return false;
+        }
+        if let Some((_, existing)) = guard.iter_mut().find(|(id, _)| *id == tx_id) {
+            *existing = prev_offset;
+        } else {
+            guard.push((tx_id, prev_offset));
+        }
+        self.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+
+    pub(super) fn lookup_other_in_flight_ctgp(&self, tx_id: u64) -> Option<i32> {
+        let guard = self.lock_mutex(&self.in_flight_ctgp_baselines);
+        guard
+            .iter()
+            .filter(|(id, _)| *id != tx_id)
+            .min_by_key(|(id, _)| *id)
+            .map(|(_, offset)| *offset)
+    }
+
+    pub(super) fn snapshot_unmanaged_ctgp_baseline(&self, tx_id: u64) -> Option<i32> {
+        for _ in 0..4 {
+            let seq_before = self.ctgp_write_seq.load(Ordering::SeqCst);
+            if let Some(offset) = self.lookup_other_in_flight_ctgp(tx_id) {
+                return Some(offset);
+            }
+            let live = self.read_ctgp_baseline();
+            if let Some(offset) = self.lookup_other_in_flight_ctgp(tx_id) {
+                return Some(offset);
+            }
+            if self.ctgp_write_seq.load(Ordering::SeqCst) == seq_before {
+                return live;
+            }
+        }
+        self.lookup_other_in_flight_ctgp(tx_id)
+            .or_else(|| self.read_ctgp_baseline())
+    }
+
+    pub(super) fn record_in_flight_kb_baseline(
+        &self,
+        tx_id: u64,
+        prev_kb: &super::lighting_power::KeyboardRollbackSnapshot,
+    ) {
+        let mut guard = self.lock_mutex(&self.in_flight_kb_baselines);
+        if let Some((_, existing)) = guard.iter_mut().find(|(id, _)| *id == tx_id) {
+            *existing = prev_kb.clone();
+        } else {
+            guard.push((tx_id, prev_kb.clone()));
+        }
+        self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(super) fn lookup_other_in_flight_kb(
+        &self,
+        tx_id: u64,
+    ) -> Option<super::lighting_power::KeyboardRollbackSnapshot> {
+        let guard = self.lock_mutex(&self.in_flight_kb_baselines);
+        guard
+            .iter()
+            .filter(|(id, _)| *id != tx_id)
+            .min_by_key(|(id, _)| *id)
+            .map(|(_, snap)| snap.clone())
+    }
+
+    pub(super) fn snapshot_unmanaged_kb_baseline(
+        &self,
+        tx_id: u64,
+    ) -> Option<super::lighting_power::KeyboardRollbackSnapshot> {
+        for _ in 0..4 {
+            let seq_before = self.kb_write_seq.load(Ordering::SeqCst);
+            if let Some(snap) = self.lookup_other_in_flight_kb(tx_id) {
+                return Some(snap);
+            }
+            let live = self.snapshot_keyboard_rollback();
+            if let Some(snap) = self.lookup_other_in_flight_kb(tx_id) {
+                return Some(snap);
+            }
+            if self.kb_write_seq.load(Ordering::SeqCst) == seq_before {
+                return live;
+            }
+        }
+        self.lookup_other_in_flight_kb(tx_id)
+            .or_else(|| self.snapshot_keyboard_rollback())
+    }
+
+    pub(super) fn write_tdp_verified(&self, idx: usize, target_w: i32) -> bool {
+        self.tdp_write_seq.fetch_add(1, Ordering::SeqCst);
+        let res = self.platform.set_tdp(idx, target_w);
+        self.tdp_write_seq.fetch_add(1, Ordering::SeqCst);
+        res.is_ok() && matches!(self.platform.read_tdp(idx), Ok(actual) if actual == target_w)
+    }
+
+    /// Reads current NVIDIA Dynamic Boost wattage via platform backend when supported.
+    pub(super) fn read_platform_dynamic_boost(&self) -> Result<u8, PlatformError> {
+        let watts = self.platform.read_dynamic_boost_watts()?;
+        u8::try_from(watts).map_err(|_| {
+            PlatformError::InvalidArgument("NVIDIA Dynamic Boost wattage out of range")
+        })
+    }
+
+    pub(super) fn record_in_flight_tcc_baseline(&self, tx_id: u64, baseline: u8) {
+        let mut inflight = self.lock_mutex(&self.in_flight_tcc_baselines);
+        if !inflight.iter().any(|(id, _)| *id == tx_id) {
+            let effective = inflight.first().map(|(_, v)| *v).unwrap_or(baseline);
+            inflight.push((tx_id, effective));
+        }
+        self.tcc_write_seq.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(super) fn lookup_other_in_flight_tcc(&self, tx_id: u64) -> Option<u8> {
+        self.lock_mutex(&self.in_flight_tcc_baselines)
+            .iter()
+            .find(|(id, _)| *id != tx_id)
+            .map(|(_, v)| *v)
+    }
+
+    pub(super) fn snapshot_unmanaged_tcc_baseline(&self, tx_id: u64) -> Option<u8> {
+        for _ in 0..4 {
+            let seq_before = self.tcc_write_seq.load(Ordering::SeqCst);
+            if let Some(v) = self.lookup_other_in_flight_tcc(tx_id) {
+                return Some(v);
+            }
+            let live = self.platform.read_tcc_offset().ok();
+            if let Some(v) = self.lookup_other_in_flight_tcc(tx_id) {
+                return Some(v);
+            }
+            if self.tcc_write_seq.load(Ordering::SeqCst) == seq_before {
+                return live;
+            }
+        }
+        self.lookup_other_in_flight_tcc(tx_id)
+            .or_else(|| self.platform.read_tcc_offset().ok())
+    }
+
+    pub(super) fn record_in_flight_brightness_baseline(&self, tx_id: u64, baseline: i32) {
+        let mut inflight = self.lock_mutex(&self.in_flight_brightness_baselines);
+        if !inflight.iter().any(|(id, _)| *id == tx_id) {
+            let effective = inflight.first().map(|(_, v)| *v).unwrap_or(baseline);
+            inflight.push((tx_id, effective));
+        }
+        self.brightness_write_seq.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(super) fn lookup_other_in_flight_brightness(&self, tx_id: u64) -> Option<i32> {
+        self.lock_mutex(&self.in_flight_brightness_baselines)
+            .iter()
+            .find(|(id, _)| *id != tx_id)
+            .map(|(_, v)| *v)
+    }
+
+    pub(super) fn snapshot_unmanaged_brightness_baseline(&self, tx_id: u64) -> Option<i32> {
+        for _ in 0..4 {
+            let seq_before = self.brightness_write_seq.load(Ordering::SeqCst);
+            if let Some(v) = self.lookup_other_in_flight_brightness(tx_id) {
+                return Some(v);
+            }
+            let live = self
+                .discover_backlight_device()
+                .map(|_| self.get_display_brightness_impl())
+                .filter(|&b| b >= 0);
+            if let Some(v) = self.lookup_other_in_flight_brightness(tx_id) {
+                return Some(v);
+            }
+            if self.brightness_write_seq.load(Ordering::SeqCst) == seq_before {
+                return live;
+            }
+        }
+        self.lookup_other_in_flight_brightness(tx_id).or_else(|| {
+            self.discover_backlight_device()
+                .map(|_| self.get_display_brightness_impl())
+                .filter(|&b| b >= 0)
+        })
+    }
+
+    pub(super) fn record_in_flight_webcam_baseline(&self, tx_id: u64, baseline: bool) {
+        let mut inflight = self.lock_mutex(&self.in_flight_webcam_baselines);
+        if !inflight.iter().any(|(id, _)| *id == tx_id) {
+            let effective = inflight.first().map(|(_, v)| *v).unwrap_or(baseline);
+            inflight.push((tx_id, effective));
+        }
+        self.webcam_write_seq.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(super) fn lookup_other_in_flight_webcam(&self, tx_id: u64) -> Option<bool> {
+        self.lock_mutex(&self.in_flight_webcam_baselines)
+            .iter()
+            .find(|(id, _)| *id != tx_id)
+            .map(|(_, v)| *v)
+    }
+
+    pub(super) fn snapshot_unmanaged_webcam_baseline(&self, tx_id: u64) -> Option<bool> {
+        for _ in 0..4 {
+            let seq_before = self.webcam_write_seq.load(Ordering::SeqCst);
+            if let Some(v) = self.lookup_other_in_flight_webcam(tx_id) {
+                return Some(v);
+            }
+            let live = self
+                .webcam_sw_available_impl()
+                .then(|| self.platform.read_webcam().ok())
+                .flatten();
+            if let Some(v) = self.lookup_other_in_flight_webcam(tx_id) {
+                return Some(v);
+            }
+            if self.webcam_write_seq.load(Ordering::SeqCst) == seq_before {
+                return live;
+            }
+        }
+        self.lookup_other_in_flight_webcam(tx_id).or_else(|| {
+            self.webcam_sw_available_impl()
+                .then(|| self.platform.read_webcam().ok())
+                .flatten()
+        })
+    }
+
+    pub(super) fn record_in_flight_dynamic_boost_baseline(&self, tx_id: u64, baseline: u8) {
+        let mut inflight = self.lock_mutex(&self.in_flight_dynamic_boost_baselines);
+        if !inflight.iter().any(|(id, _)| *id == tx_id) {
+            let effective = inflight.first().map(|(_, v)| *v).unwrap_or(baseline);
+            inflight.push((tx_id, effective));
+        }
+        self.dynamic_boost_write_seq.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(super) fn lookup_other_in_flight_dynamic_boost(&self, tx_id: u64) -> Option<u8> {
+        self.lock_mutex(&self.in_flight_dynamic_boost_baselines)
+            .iter()
+            .find(|(id, _)| *id != tx_id)
+            .map(|(_, v)| *v)
+    }
+
+    pub(super) fn snapshot_unmanaged_dynamic_boost_baseline(&self, tx_id: u64) -> Option<u8> {
+        for _ in 0..4 {
+            let seq_before = self.dynamic_boost_write_seq.load(Ordering::SeqCst);
+            if let Some(v) = self.lookup_other_in_flight_dynamic_boost(tx_id) {
+                return Some(v);
+            }
+            let live = self.read_platform_dynamic_boost().ok();
+            if let Some(v) = self.lookup_other_in_flight_dynamic_boost(tx_id) {
+                return Some(v);
+            }
+            if self.dynamic_boost_write_seq.load(Ordering::SeqCst) == seq_before {
+                return live;
+            }
+        }
+        self.lookup_other_in_flight_dynamic_boost(tx_id)
+            .or_else(|| self.read_platform_dynamic_boost().ok())
+    }
+
+    /// Applies CPU TCC offset while advancing `tcc_write_seq` for Phase 3 dirty detection.
+    pub(super) fn set_tcc_offset_tracked(&self, offset: u8) -> Result<(), PlatformError> {
+        self.tcc_write_seq.fetch_add(1, Ordering::SeqCst);
+        let res = self.platform.set_tcc_offset(offset);
+        self.tcc_write_seq.fetch_add(1, Ordering::SeqCst);
+        res
+    }
+
+    /// Applies NVIDIA Dynamic Boost wattage (`0..=25` W) via platform backend when supported.
+    pub(super) fn apply_platform_dynamic_boost(&self, watts: u8) -> Result<(), PlatformError> {
+        if watts > 25 {
+            return Err(PlatformError::InvalidArgument(
+                "NVIDIA Dynamic Boost must be 0..=25 W",
+            ));
+        }
+        self.dynamic_boost_write_seq.fetch_add(1, Ordering::SeqCst);
+        let res = self.platform.set_dynamic_boost_watts(i32::from(watts));
+        self.dynamic_boost_write_seq.fetch_add(1, Ordering::SeqCst);
+        res
+    }
+
+    pub(super) fn restore_device_writes(
+        &self,
+        prev_brightness: Option<i32>,
+        wrote_brightness: bool,
+        prev_webcam: Option<bool>,
+        wrote_webcam: bool,
+        start_epoch: Option<u64>,
+    ) -> bool {
+        let superseded =
+            || start_epoch.is_some_and(|e| self.profile_commit_epoch.load(Ordering::SeqCst) != e);
+        let mut ok = true;
+        if wrote_webcam {
+            if self.shutdown_wait_expired.load(Ordering::SeqCst) || superseded() {
+                return false;
+            }
+            if let Some(prev) = prev_webcam {
+                if !self.set_webcam_internal(prev) {
+                    warn!(prev, "Failed restoring webcam state during rollback");
+                    ok = false;
+                }
+            } else {
+                ok = false;
+            }
+        }
+        if wrote_brightness {
+            if self.shutdown_wait_expired.load(Ordering::SeqCst) || superseded() {
+                return false;
+            }
+            if let Some(prev) = prev_brightness {
+                if !self.set_display_brightness_internal_checked(prev, true) {
+                    warn!(prev, "Failed restoring display brightness during rollback");
+                    ok = false;
+                }
+            } else {
+                ok = false;
+            }
+        }
+        ok
+    }
+
+    /// Rolls back all hardware mutations recorded in `TxUndo` while holding `hw_reconcile_lock`.
+    #[must_use]
+    pub(super) fn rollback_tx(&self, mut undo: TxUndo, start_epoch: Option<u64>) -> bool {
+        let guard = self.lock_mutex(&self.hw_reconcile_lock);
+        self.rollback_tx_locked(&mut undo, start_epoch, &guard)
+    }
+
+    #[must_use]
+    pub(super) fn rollback_tx_locked(
+        &self,
+        undo: &mut TxUndo,
+        start_epoch: Option<u64>,
+        guard: &std::sync::MutexGuard<'_, ()>,
+    ) -> bool {
+        let superseded =
+            || start_epoch.is_some_and(|e| self.profile_commit_epoch.load(Ordering::SeqCst) != e);
+        if superseded() {
+            if matches!(
+                self.reconcile_to_latest_committed_locked(undo, guard),
+                ApplyOutcome::Failed
+            ) {
+                warn!("Superseded rollback reconciliation to latest committed profile failed");
+            }
+            return false;
+        }
+
+        let mut ok = true;
+
+        // 1. Keyboard
+        if undo.wrote_kb {
+            if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+                return false;
+            }
+            let direct_kb_committed =
+                self.kb_direct_commit_seq.load(Ordering::SeqCst) != undo.pre_kb_direct_commit_seq;
+            let target_kb = if direct_kb_committed {
+                self.lock_mutex(&self.latest_committed_profile)
+                    .as_ref()
+                    .and_then(|r| r.hw_kb.clone())
+                    .or_else(|| self.lock_mutex(&self.last_direct_kb_snapshot).clone())
+            } else {
+                undo.prev_kb.clone()
+            };
+            if let Some(ref snap) = target_kb {
+                if !self.restore_keyboard_rollback(snap, start_epoch) {
+                    warn!("Failed restoring keyboard state during rollback");
+                    ok = false;
+                }
+            } else {
+                ok = false;
+            }
+        }
+
+        // 2. NVIDIA Dynamic Boost
+        if undo.wrote_dynamic_boost {
+            if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+                return false;
+            }
+            if let Some(prev_db) = undo.prev_dynamic_boost_w {
+                match self.apply_platform_dynamic_boost(prev_db) {
+                    Ok(()) | Err(PlatformError::Unsupported(_)) => {}
+                    Err(err) => {
+                        warn!(
+                            prev_db,
+                            error = %err,
+                            "Failed restoring NVIDIA Dynamic Boost during rollback"
+                        );
+                        ok = false;
+                    }
+                }
+            } else {
+                ok = false;
+            }
+        }
+
+        // 3. cTGP
+        if undo.wrote_ctgp {
+            if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+                return false;
+            }
+            let target_ctgp =
+                if self.ctgp_commit_seq.load(Ordering::SeqCst) != undo.pre_ctgp_commit_seq {
+                    self.lock_mutex(&self.latest_committed_profile)
+                        .as_ref()
+                        .and_then(|r| r.hw_ctgp)
+                        .or_else(|| *self.lock_mutex(&self.last_direct_ctgp_offset))
+                        .or(undo.prev_ctgp)
+                } else {
+                    undo.prev_ctgp
+                };
+            if !self.restore_ctgp_baseline(target_ctgp, start_epoch) {
+                warn!("Failed restoring cTGP baseline during rollback");
+                ok = false;
+            }
+        }
+
+        // 4. Charging
+        if let Some(ref rb) = undo.charging_rb {
+            if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+                return false;
+            }
+            if !self.restore_charging_rollback(rb, start_epoch) {
+                warn!("Failed restoring charging settings during rollback");
+                ok = false;
+            }
+        }
+
+        // 5. Webcam & Display brightness
+        if !self.restore_device_writes(
+            undo.prev_brightness,
+            undo.wrote_brightness,
+            undo.prev_webcam,
+            undo.wrote_webcam,
+            start_epoch,
+        ) {
+            ok = false;
+        }
+
+        // 6. CPU TCC offset
+        if undo.wrote_tcc {
+            if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+                return false;
+            }
+            if let Some(prev_tcc) = undo.prev_tcc_offset {
+                match self.set_tcc_offset_tracked(prev_tcc) {
+                    Ok(()) | Err(PlatformError::Unsupported(_)) => {}
+                    Err(err) => {
+                        warn!(
+                            prev_tcc,
+                            error = %err,
+                            "Failed restoring CPU TCC offset during rollback"
+                        );
+                        ok = false;
+                    }
+                }
+            } else {
+                ok = false;
+            }
+        }
+
+        // 7. ODM performance profile
+        let tdp_count = if undo.wrote_odm {
+            undo.prev_tdps.len()
+        } else {
+            undo.tdps_written.min(undo.prev_tdps.len())
+        };
+        if undo.wrote_odm {
+            if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+                return false;
+            }
+            if let Some(code) = undo.hw_odm_prev {
+                self.odm_write_seq.fetch_add(1, Ordering::SeqCst);
+                let res = self.platform.set_perf_profile(code);
+                self.odm_write_seq.fetch_add(1, Ordering::SeqCst);
+                if res.is_err() {
+                    ok = false;
+                } else if let Ok(actual) = self.platform.read_perf_profile() {
+                    if actual != code {
+                        ok = false;
+                    }
+                }
+            } else {
+                ok = false;
+            }
+        }
+
+        // 8. TDPs (reverse channel order)
+        for rb_idx in (0..tdp_count).rev() {
+            if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+                return false;
+            }
+            let Some(prev_w) = undo.prev_tdps.get(rb_idx).copied().flatten() else {
+                ok = false;
+                continue;
+            };
+            self.tdp_write_seq.fetch_add(1, Ordering::SeqCst);
+            let set_res = self.platform.set_tdp(rb_idx, prev_w);
+            self.tdp_write_seq.fetch_add(1, Ordering::SeqCst);
+            if set_res.is_err() {
+                ok = false;
+            } else {
+                match self.platform.read_tdp(rb_idx) {
+                    Ok(actual) if actual == prev_w => {}
+                    _ => ok = false,
+                }
+            }
+        }
+
+        // 9. CPU sysfs writes
+        if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+            return false;
+        }
+        let cpu_rb = std::mem::take(&mut undo.cpu_rollback);
+        if !self.rollback_cpu_writes(cpu_rb) {
+            ok = false;
+        }
+        if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+            return false;
+        }
+        if !ok {
+            warn!("Hardware rollback incomplete; syncing active profile from confirmed hardware readback");
+            self.sync_active_profile_from_hw_readback();
+            *self.lock_mutex(&self.last_applied_profile_state) = None;
+            *self.lock_mutex(&self.cpu_policy_applied_rev) = None;
+            self.set_mode_reapply_pending(true);
+        }
+        ok
+    }
+
+    pub(super) fn abort_apply_on_shutdown(&self, mut undo: TxUndo) -> ApplyOutcome {
+        if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+            return ApplyOutcome::Failed;
+        }
+        let guard = self.lock_mutex(&self.hw_reconcile_lock);
+        self.abort_apply_on_shutdown_locked(&mut undo, &guard)
+    }
+
+    pub(super) fn abort_apply_on_shutdown_locked(
+        &self,
+        undo: &mut TxUndo,
+        guard: &std::sync::MutexGuard<'_, ()>,
+    ) -> ApplyOutcome {
+        if self.shutdown_wait_expired.load(Ordering::SeqCst) {
+            return ApplyOutcome::Failed;
+        }
+        if !self.rollback_tx_locked(undo, None, guard) {
+            warn!("Shutdown rollback during profile apply was incomplete");
+        }
+        ApplyOutcome::Failed
+    }
+
+    pub(super) fn reconcile_to_latest_committed(&self, mut undo: TxUndo) -> ApplyOutcome {
+        if self.shutting_down.load(Ordering::SeqCst)
+            || self.shutdown_wait_expired.load(Ordering::SeqCst)
+        {
+            return ApplyOutcome::Failed;
+        }
+        let guard = self.lock_mutex(&self.hw_reconcile_lock);
+        self.reconcile_to_latest_committed_locked(&mut undo, &guard)
+    }
+
+    pub(super) fn reconcile_to_latest_committed_locked(
+        &self,
+        undo: &mut TxUndo,
+        _guard: &std::sync::MutexGuard<'_, ()>,
+    ) -> ApplyOutcome {
+        if self.shutting_down.load(Ordering::SeqCst)
+            || self.shutdown_wait_expired.load(Ordering::SeqCst)
+        {
+            return ApplyOutcome::Failed;
+        }
+        let latest = self.lock_mutex(&self.latest_committed_profile).clone();
+        let Some(latest) = latest else {
+            return ApplyOutcome::Failed;
+        };
+
+        let mut repair_ok = true;
+
+        let cpu_rb = std::mem::take(&mut undo.cpu_rollback);
+        if !self.rollback_cpu_writes(cpu_rb) {
+            repair_ok = false;
+        }
+        if self.shutting_down.load(Ordering::SeqCst)
+            || self.shutdown_wait_expired.load(Ordering::SeqCst)
+        {
+            return ApplyOutcome::Failed;
+        }
+        if self.apply_cpu_settings(&latest.profile).is_err() {
+            repair_ok = false;
+        }
+        if self.shutting_down.load(Ordering::SeqCst)
+            || self.shutdown_wait_expired.load(Ordering::SeqCst)
+        {
+            return ApplyOutcome::Failed;
+        }
+
+        // Reconcile ODM profile BEFORE restoring/applying TDP channels, because EC
+        // `set_perf_profile()` resets TDP channels to ODM firmware defaults.
+        let mut wrote_odm_here = false;
+        if let Some(ref odm_name) = latest.profile.odm_profile_name {
+            if self.platform.is_available() && self.capabilities.perf_profiles_available > 0 {
+                if let Some(code) = self.resolve_odm_profile_code(odm_name) {
+                    self.odm_write_seq.fetch_add(1, Ordering::SeqCst);
+                    let res = self.platform.set_perf_profile(code);
+                    self.odm_write_seq.fetch_add(1, Ordering::SeqCst);
+                    if res.is_err() {
+                        repair_ok = false;
+                    } else {
+                        wrote_odm_here = true;
+                        if let Ok(actual) = self.platform.read_perf_profile() {
+                            if actual != code {
+                                repair_ok = false;
+                            }
+                        }
+                    }
+                } else {
+                    repair_ok = false;
+                }
+            }
+        } else if undo.wrote_odm {
+            if let Some(code) = latest.hw_odm.or(undo.hw_odm_prev) {
+                self.odm_write_seq.fetch_add(1, Ordering::SeqCst);
+                let res = self.platform.set_perf_profile(code);
+                self.odm_write_seq.fetch_add(1, Ordering::SeqCst);
+                if res.is_err() {
+                    repair_ok = false;
+                } else {
+                    wrote_odm_here = true;
+                    if let Ok(actual) = self.platform.read_perf_profile() {
+                        if actual != code {
+                            repair_ok = false;
+                        }
+                    }
+                }
+            } else {
+                repair_ok = false;
+            }
+        }
+        if self.shutting_down.load(Ordering::SeqCst)
+            || self.shutdown_wait_expired.load(Ordering::SeqCst)
+        {
+            return ApplyOutcome::Failed;
+        }
+
+        let undo_tdp_count = if undo.wrote_odm {
+            undo.prev_tdps.len()
+        } else {
+            undo.tdps_written.min(undo.prev_tdps.len())
+        };
+        if self.platform.is_available() && self.capabilities.tdp_channels > 0 {
+            for (idx, &watts) in latest.profile.odm_power_limits.iter().enumerate() {
+                if self.shutting_down.load(Ordering::SeqCst)
+                    || self.shutdown_wait_expired.load(Ordering::SeqCst)
+                {
+                    return ApplyOutcome::Failed;
+                }
+                let Ok(w_i32) = i32::try_from(watts) else {
+                    repair_ok = false;
+                    continue;
+                };
+                if !self.write_tdp_verified(idx, w_i32) {
+                    repair_ok = false;
+                }
+            }
+
+            let unmanaged_tdp_count = if wrote_odm_here {
+                self.capabilities.tdp_channels.max(undo_tdp_count)
+            } else {
+                undo_tdp_count
+            };
+            for idx in latest.profile.odm_power_limits.len()..unmanaged_tdp_count {
+                if self.shutting_down.load(Ordering::SeqCst)
+                    || self.shutdown_wait_expired.load(Ordering::SeqCst)
+                {
+                    return ApplyOutcome::Failed;
+                }
+                let expected = latest
+                    .hw_tdps
+                    .get(idx)
+                    .copied()
+                    .flatten()
+                    .or_else(|| undo.prev_tdps.get(idx).copied().flatten());
+                match expected {
+                    Some(w) => {
+                        if !self.write_tdp_verified(idx, w) {
+                            repair_ok = false;
+                        }
+                    }
+                    None if idx < undo_tdp_count => repair_ok = false,
+                    None => {}
+                }
+            }
+        }
+
+        if self.shutting_down.load(Ordering::SeqCst)
+            || self.shutdown_wait_expired.load(Ordering::SeqCst)
+        {
+            return ApplyOutcome::Failed;
+        }
+
+        // Reconcile TCC offset
+        if self.platform.is_available() {
+            if let Some(max_temp_c) = latest.profile.cpu.max_temp_c {
+                if (80..=105).contains(&max_temp_c) {
+                    let offset = 105u8.saturating_sub(max_temp_c);
+                    match self.set_tcc_offset_tracked(offset) {
+                        Ok(()) | Err(PlatformError::Unsupported(_)) => {}
+                        Err(err) => {
+                            warn!(offset, error = %err, "reconcile: set_tcc_offset failed");
+                            repair_ok = false;
+                        }
+                    }
+                } else {
+                    repair_ok = false;
+                }
+            } else if undo.wrote_tcc {
+                if let Some(prev_tcc) = latest.hw_tcc.or(undo.prev_tcc_offset) {
+                    match self.set_tcc_offset_tracked(prev_tcc) {
+                        Ok(()) | Err(PlatformError::Unsupported(_)) => {}
+                        Err(err) => {
+                            warn!(prev_tcc, error = %err, "reconcile: restore tcc_offset failed");
+                            repair_ok = false;
+                        }
+                    }
+                } else {
+                    repair_ok = false;
+                }
+            }
+        }
+
+        // Reconcile display brightness & webcam if overwritten and unmanaged by latest
+        if undo.wrote_webcam && !latest.profile.webcam.use_status {
+            if let Some(prev) = latest.hw_webcam.or(undo.prev_webcam) {
+                if !self.set_webcam_internal(prev) {
+                    repair_ok = false;
+                }
+            } else {
+                repair_ok = false;
+            }
+        }
+        if undo.wrote_brightness && !latest.profile.display.use_brightness {
+            if let Some(prev) = latest.hw_brightness.or(undo.prev_brightness) {
+                if !self.set_display_brightness_internal(prev) {
+                    repair_ok = false;
+                }
+            } else {
+                repair_ok = false;
+            }
+        }
+
+        if self.write_aborted_by_shutdown() {
+            return ApplyOutcome::Failed;
+        }
+
+        // Reconcile charging: always restore any charging fields dirtied by the aborted tx
+        // before re-applying `latest.profile`, so unmanaged fields cannot leak on hardware
+        // when `latest` manages a different subset of charging fields.
+        if let Some(ref rb) = undo.charging_rb {
+            if !self.restore_charging_rollback(rb, None) {
+                repair_ok = false;
+            }
+        }
+        let skip = {
+            let committed = self.lock_mutex(&self.charging_commit_state);
+            super::charging::ChargingSkipMask {
+                start: committed.start_seq > latest.charging_op_seqs.start,
+                end: committed.end_seq > latest.charging_op_seqs.end,
+                charge_type: committed.charge_type_seq > latest.charging_op_seqs.charge_type,
+                profile: committed.charging_profile_seq > latest.charging_op_seqs.profile,
+                priority: committed.charging_priority_seq > latest.charging_op_seqs.priority,
+            }
+        };
+        if self
+            .apply_charging_settings_checked(&latest.profile, None, None, skip)
+            .is_err()
+        {
+            repair_ok = false;
+        }
+
+        // Reconcile cTGP (no swallowed errors)
+        if let Some(offset) = latest.profile.nvidia_ctgp_offset {
+            if self.has_ctgp_controller() && !self.set_nvidia_power_offset_internal(offset) {
+                warn!(offset, "reconcile: set_nvidia_power_offset_internal failed");
+                repair_ok = false;
+            }
+        } else if undo.wrote_ctgp {
+            let target_ctgp =
+                if self.ctgp_commit_seq.load(Ordering::SeqCst) != undo.pre_ctgp_commit_seq {
+                    latest
+                        .hw_ctgp
+                        .or_else(|| *self.lock_mutex(&self.last_direct_ctgp_offset))
+                        .or(undo.prev_ctgp)
+                } else {
+                    latest.hw_ctgp.or(undo.prev_ctgp)
+                };
+            if let Some(prev) = target_ctgp {
+                if !self.restore_ctgp_baseline(Some(prev), None) {
+                    warn!(prev, "reconcile: restore_ctgp_baseline failed");
+                    repair_ok = false;
+                }
+            } else {
+                repair_ok = false;
+            }
+        }
+
+        if self.write_aborted_by_shutdown() {
+            return ApplyOutcome::Failed;
+        }
+
+        // Reconcile NVIDIA Dynamic Boost
+        if let Some(watts) = latest.profile.nvidia_dynamic_boost_w {
+            match self.apply_platform_dynamic_boost(watts) {
+                Ok(()) | Err(PlatformError::Unsupported(_)) => {}
+                Err(err) => {
+                    warn!(watts, error = %err, "reconcile: apply_platform_dynamic_boost failed");
+                    repair_ok = false;
+                }
+            }
+        } else if undo.wrote_dynamic_boost {
+            if let Some(prev_db) = latest.hw_dynamic_boost.or(undo.prev_dynamic_boost_w) {
+                match self.apply_platform_dynamic_boost(prev_db) {
+                    Ok(()) | Err(PlatformError::Unsupported(_)) => {}
+                    Err(err) => {
+                        warn!(prev_db, error = %err, "reconcile: restore dynamic boost failed");
+                        repair_ok = false;
+                    }
+                }
+            } else {
+                repair_ok = false;
+            }
+        }
+
+        if self.write_aborted_by_shutdown() {
+            return ApplyOutcome::Failed;
+        }
+
+        // Reconcile Keyboard (no swallowed errors)
+        if Self::profile_has_keyboard(&latest.profile) {
+            if self.apply_profile_keyboard(&latest.profile, None).is_err() {
+                warn!("reconcile: apply_profile_keyboard failed");
+                repair_ok = false;
+            }
+        } else if undo.wrote_kb {
+            let direct_kb_committed =
+                self.kb_direct_commit_seq.load(Ordering::SeqCst) != undo.pre_kb_direct_commit_seq;
+            let kb_target = if direct_kb_committed {
+                latest
+                    .hw_kb
+                    .clone()
+                    .or_else(|| self.lock_mutex(&self.last_direct_kb_snapshot).clone())
+            } else {
+                latest.hw_kb.clone().or_else(|| undo.prev_kb.clone())
+            };
+            if let Some(ref prev) = kb_target {
+                if !self.restore_keyboard_rollback(prev, None) {
+                    warn!("reconcile: restore_keyboard_rollback failed");
+                    repair_ok = false;
+                }
+            } else {
+                repair_ok = false;
+            }
+        }
+
+        if self.write_aborted_by_shutdown() {
+            return ApplyOutcome::Failed;
+        }
+
+        if !self.apply_fan_and_device_state_locked(&latest.profile, true) {
+            repair_ok = false;
+        }
+
+        if repair_ok {
+            ApplyOutcome::SupersededReconciled
+        } else {
+            if !self.shutdown_wait_expired.load(Ordering::SeqCst) {
+                self.sync_active_profile_from_hw_readback();
+            }
+            *self.lock_mutex(&self.last_applied_profile_state) = None;
+            *self.lock_mutex(&self.cpu_policy_applied_rev) = None;
+            self.set_mode_reapply_pending(true);
+            ApplyOutcome::Failed
+        }
+    }
+}
