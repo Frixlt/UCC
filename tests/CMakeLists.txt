@@ -49,6 +49,7 @@ add_test(
 )
 add_test(NAME test_sleep_install COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_sleep_install.py)
 add_test(NAME test_contrib_packaging COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_contrib_packaging.py)
+add_test(NAME test_badge_stats COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_badge_stats.py)
 
 # ---------- GNOME Shell extension tests ----------
 

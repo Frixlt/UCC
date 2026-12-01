@@ -1,0 +1,480 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Extract canonical CI statistics and generate Shields.io Endpoint Badge JSON."""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import asdict, dataclass
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+RUST_SUMMARY_RE = re.compile(
+    r"test result:\s+(ok|FAILED)\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored"
+)
+DBUS_SIGNAL_RE = re.compile(r"#\[zbus\(signal\)\]")
+DBUS_METHOD_RE = re.compile(r'#\[zbus\(name\s*=\s*"([^"]+)"\)\]')
+
+SPDX_SOURCE_EXTS = {
+    ".rs",
+    ".c",
+    ".h",
+    ".cpp",
+    ".hpp",
+    ".sh",
+    ".py",
+    ".js",
+    ".cjs",
+    ".nix",
+    ".cmake",
+}
+SPDX_EXCLUDED_PREFIXES = ("uccd/3rdparty/", "target/", "docs/")
+
+EXIT_STALE = 2
+
+
+@dataclass(frozen=True)
+class RustTestStats:
+    passed: int
+    failed: int
+    ignored: int
+    suites: int
+
+
+@dataclass(frozen=True)
+class CTestStats:
+    passed: int
+    failed: int
+    skipped: int
+    total: int
+
+
+@dataclass(frozen=True)
+class DbusApiStats:
+    methods: int
+    signals: int
+
+
+@dataclass(frozen=True)
+class SpdxStats:
+    covered: int
+    total: int
+    missing: tuple[str, ...]
+
+    @property
+    def percent(self) -> float:
+        if self.total == 0:
+            return 0.0
+        return (100.0 * self.covered) / self.total
+
+    @property
+    def formatted_percent(self) -> str:
+        if self.total > 0 and self.covered == self.total:
+            return "100%"
+        return f"{self.percent:.1f}%"
+
+
+def strip_ansi(text: str) -> str:
+    return ANSI_RE.sub("", text)
+
+
+def parse_rust_test_log(text: str, *, require_passing: bool = True) -> RustTestStats:
+    """Sum passed, failed, and ignored counts from `cargo test` output."""
+    cleaned = strip_ansi(text)
+    matches = RUST_SUMMARY_RE.findall(cleaned)
+    if not matches:
+        raise ValueError("No Rust `test result:` summary lines found in log.")
+
+    passed = sum(int(m[1]) for m in matches)
+    failed = sum(int(m[2]) for m in matches)
+    ignored = sum(int(m[3]) for m in matches)
+    any_status_failed = any(m[0] != "ok" for m in matches)
+
+    if require_passing:
+        if any_status_failed or failed > 0:
+            raise ValueError(
+                f"Rust test run reported failures (passed={passed}, failed={failed}, ignored={ignored})."
+            )
+        if passed <= 0:
+            raise ValueError("Rust test run reported 0 passed tests.")
+
+    return RustTestStats(
+        passed=passed,
+        failed=failed,
+        ignored=ignored,
+        suites=len(matches),
+    )
+
+
+def parse_ctest_junit(xml_text: str, *, require_passing: bool = True) -> CTestStats:
+    """Parse CTest `--output-junit` XML and count passed, failed, and skipped cases."""
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError as exc:
+        raise ValueError(f"Invalid CTest JUnit XML: {exc}") from exc
+
+    if root.tag == "testsuite":
+        suites = [root]
+    elif root.tag == "testsuites":
+        suites = list(root.findall("testsuite"))
+    else:
+        raise ValueError(f"Unexpected JUnit XML root element: <{root.tag}>")
+
+    testcases = [tc for suite in suites for tc in suite.findall("testcase")]
+    if not testcases:
+        raise ValueError("No <testcase> elements found in CTest JUnit XML.")
+
+    passed = 0
+    failed = 0
+    skipped = 0
+
+    for tc in testcases:
+        status = (tc.attrib.get("status") or "").strip().lower()
+        has_failure = tc.find("failure") is not None or tc.find("error") is not None
+        has_skipped = tc.find("skipped") is not None
+
+        if has_failure or status in {"fail", "failed", "error"}:
+            failed += 1
+        elif has_skipped or status in {"notrun", "disabled", "skipped"}:
+            skipped += 1
+        else:
+            passed += 1
+
+    total = passed + failed + skipped
+
+    if require_passing:
+        if failed > 0:
+            raise ValueError(
+                f"CTest run reported failures (passed={passed}, failed={failed}, skipped={skipped})."
+            )
+        if passed <= 0:
+            raise ValueError("CTest run reported 0 passed tests.")
+
+    return CTestStats(passed=passed, failed=failed, skipped=skipped, total=total)
+
+
+def parse_dbus_interface(text: str) -> DbusApiStats:
+    """Count production D-Bus methods and signals from `crates/ucc-dbus/src/interface.rs`."""
+    prod_text = text.split("#[cfg(test)]", 1)[0]
+    non_comment_lines = [
+        line for line in prod_text.splitlines() if not line.lstrip().startswith("//")
+    ]
+    cleaned = "\n".join(non_comment_lines)
+
+    signals = len(DBUS_SIGNAL_RE.findall(cleaned))
+    method_names = DBUS_METHOD_RE.findall(cleaned)
+    unique_methods = set(method_names)
+
+    if len(method_names) != len(unique_methods):
+        raise ValueError(
+            f"Duplicate D-Bus method names detected ({len(method_names)} total vs {len(unique_methods)} unique)."
+        )
+    if not method_names or signals <= 0:
+        raise ValueError(
+            f"Unexpected D-Bus API counts (methods={len(method_names)}, signals={signals})."
+        )
+
+    return DbusApiStats(methods=len(method_names), signals=signals)
+
+
+def scan_spdx_coverage(repo_root: Path, *, require_full: bool = True) -> SpdxStats:
+    """Scan Git-tracked source files for `SPDX-License-Identifier:` headers."""
+    tracked_raw = subprocess.check_output(
+        ["git", "-C", str(repo_root), "ls-files", "-z"],
+        text=True,
+    )
+    tracked = [rel for rel in tracked_raw.split("\0") if rel]
+
+    checked = 0
+    missing: list[str] = []
+
+    for rel in sorted(tracked):
+        if rel.startswith(SPDX_EXCLUDED_PREFIXES):
+            continue
+        path = repo_root / rel
+        if not path.is_file():
+            continue
+        if path.suffix in SPDX_SOURCE_EXTS or path.name == "CMakeLists.txt":
+            checked += 1
+            head = "\n".join(
+                path.read_text(encoding="utf-8", errors="replace").splitlines()[:10]
+            )
+            if "SPDX-License-Identifier:" not in head:
+                missing.append(rel)
+
+    if checked == 0:
+        raise ValueError("No eligible source files found for SPDX scan.")
+
+    covered = checked - len(missing)
+    if require_full and missing:
+        raise ValueError(
+            f"SPDX-License-Identifier missing in {len(missing)}/{checked} source files: {', '.join(missing[:5])}"
+        )
+
+    return SpdxStats(covered=covered, total=checked, missing=tuple(missing))
+
+
+def build_tests_badge(rust: RustTestStats, ctest: CTestStats) -> dict[str, object]:
+    color = "brightgreen" if (rust.failed == 0 and ctest.failed == 0) else "red"
+    return {
+        "schemaVersion": 1,
+        "label": "tests",
+        "message": f"{rust.passed} Rust · {ctest.passed} CTest",
+        "color": color,
+    }
+
+
+def build_dbus_badge(dbus: DbusApiStats) -> dict[str, object]:
+    return {
+        "schemaVersion": 1,
+        "label": "D-Bus API",
+        "message": f"{dbus.methods} methods · {dbus.signals} signals",
+        "color": "blueviolet",
+    }
+
+
+def build_spdx_badge(spdx: SpdxStats) -> dict[str, object]:
+    if spdx.total > 0 and spdx.covered == spdx.total:
+        color = "brightgreen"
+    elif spdx.percent >= 95.0:
+        color = "yellow"
+    else:
+        color = "red"
+    return {
+        "schemaVersion": 1,
+        "label": "SPDX",
+        "message": spdx.formatted_percent,
+        "color": color,
+    }
+
+
+def is_stale_publish(
+    existing_meta: dict[str, object] | None,
+    *,
+    commit_timestamp: int,
+    commit_sha: str,
+    run_number: int,
+    existing_is_descendant: bool = False,
+) -> tuple[bool, str]:
+    """Return `(is_stale, reason)` to prevent older CI runs from overwriting newer badges."""
+    if not existing_meta:
+        return False, "no existing badge metadata"
+
+    prev_sha = str(existing_meta.get("commit_sha") or "")
+    prev_ts = int(existing_meta.get("commit_timestamp") or 0)
+    prev_run = int(existing_meta.get("run_number") or 0)
+
+    if prev_sha and prev_sha != commit_sha and existing_is_descendant:
+        return True, f"existing commit {prev_sha[:12]} is a descendant of {commit_sha[:12]}"
+
+    if commit_timestamp < prev_ts:
+        return (
+            True,
+            f"commit timestamp {commit_timestamp} is older than published {prev_ts}",
+        )
+
+    if commit_timestamp == prev_ts and prev_sha == commit_sha and run_number < prev_run:
+        return (
+            True,
+            f"run_number {run_number} is older than published {prev_run} for {commit_sha[:12]}",
+        )
+
+    return False, "candidate run is current"
+
+
+def _write_json(path: Path, payload: dict[str, object]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def cmd_parse_rust(args: argparse.Namespace) -> int:
+    stats = parse_rust_test_log(
+        Path(args.log).read_text(encoding="utf-8", errors="replace"),
+        require_passing=not args.allow_failures,
+    )
+    payload = asdict(stats)
+    if args.out:
+        _write_json(Path(args.out), payload)
+    print(json.dumps(payload))
+    return 0
+
+
+def cmd_parse_ctest(args: argparse.Namespace) -> int:
+    stats = parse_ctest_junit(
+        Path(args.junit).read_text(encoding="utf-8", errors="replace"),
+        require_passing=not args.allow_failures,
+    )
+    payload = asdict(stats)
+    if args.out:
+        _write_json(Path(args.out), payload)
+    print(json.dumps(payload))
+    return 0
+
+
+def cmd_scan_repo(args: argparse.Namespace) -> int:
+    repo_root = Path(args.repo_root).resolve()
+    interface_path = repo_root / "crates/ucc-dbus/src/interface.rs"
+    dbus = parse_dbus_interface(interface_path.read_text(encoding="utf-8"))
+    spdx = scan_spdx_coverage(repo_root, require_full=not args.allow_missing_spdx)
+    payload = {
+        "dbus": asdict(dbus),
+        "spdx": {
+            "covered": spdx.covered,
+            "total": spdx.total,
+            "percent": round(spdx.percent, 2),
+            "formatted_percent": spdx.formatted_percent,
+            "missing_count": len(spdx.missing),
+        },
+    }
+    if args.out:
+        _write_json(Path(args.out), payload)
+    print(json.dumps(payload))
+    return 0
+
+
+def cmd_check_freshness(args: argparse.Namespace) -> int:
+    meta_path = Path(args.existing_meta)
+    existing_meta = None
+    if meta_path.is_file():
+        existing_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+
+    existing_is_descendant = False
+    if existing_meta and args.repo_root:
+        prev_sha = str(existing_meta.get("commit_sha") or "")
+        if prev_sha and prev_sha != args.commit_sha:
+            proc = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(Path(args.repo_root).resolve()),
+                    "merge-base",
+                    "--is-ancestor",
+                    args.commit_sha,
+                    prev_sha,
+                ],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            existing_is_descendant = proc.returncode == 0
+
+    stale, reason = is_stale_publish(
+        existing_meta,
+        commit_timestamp=args.commit_timestamp,
+        commit_sha=args.commit_sha,
+        run_number=args.run_number,
+        existing_is_descendant=existing_is_descendant,
+    )
+    print(f"freshness: stale={stale} ({reason})")
+    return EXIT_STALE if stale else 0
+
+
+def cmd_generate(args: argparse.Namespace) -> int:
+    rust_raw = json.loads(Path(args.rust_stats).read_text(encoding="utf-8"))
+    ctest_raw = json.loads(Path(args.ctest_stats).read_text(encoding="utf-8"))
+    repo_raw = json.loads(Path(args.repo_stats).read_text(encoding="utf-8"))
+
+    rust = RustTestStats(**rust_raw)
+    ctest = CTestStats(**ctest_raw)
+    dbus = DbusApiStats(**repo_raw["dbus"])
+    spdx = SpdxStats(
+        covered=int(repo_raw["spdx"]["covered"]),
+        total=int(repo_raw["spdx"]["total"]),
+        missing=(),
+    )
+
+    if rust.failed > 0 or rust.passed <= 0:
+        raise ValueError(f"Refusing to publish failing/empty Rust stats: {rust}")
+    if ctest.failed > 0 or ctest.passed <= 0:
+        raise ValueError(f"Refusing to publish failing/empty CTest stats: {ctest}")
+
+    out_dir = Path(args.out_dir)
+    _write_json(out_dir / "tests.json", build_tests_badge(rust, ctest))
+    _write_json(out_dir / "dbus.json", build_dbus_badge(dbus))
+    _write_json(out_dir / "spdx.json", build_spdx_badge(spdx))
+    _write_json(
+        out_dir / "meta.json",
+        {
+            "commit_sha": args.commit_sha,
+            "commit_timestamp": args.commit_timestamp,
+            "run_id": args.run_id,
+            "run_number": args.run_number,
+            "rust": asdict(rust),
+            "ctest": asdict(ctest),
+            "dbus": asdict(dbus),
+            "spdx": {
+                "covered": spdx.covered,
+                "total": spdx.total,
+                "percent": round(spdx.percent, 2),
+            },
+        },
+    )
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Parse CI test/repo stats and emit Shields.io Endpoint Badge JSON."
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_rust = sub.add_parser("parse-rust", help="Parse cargo test stdout/stderr log.")
+    p_rust.add_argument("--log", required=True)
+    p_rust.add_argument("--out")
+    p_rust.add_argument("--allow-failures", action="store_true")
+    p_rust.set_defaults(func=cmd_parse_rust)
+
+    p_ctest = sub.add_parser("parse-ctest", help="Parse CTest JUnit XML report.")
+    p_ctest.add_argument("--junit", required=True)
+    p_ctest.add_argument("--out")
+    p_ctest.add_argument("--allow-failures", action="store_true")
+    p_ctest.set_defaults(func=cmd_parse_ctest)
+
+    p_repo = sub.add_parser("scan-repo", help="Count D-Bus API and SPDX coverage.")
+    p_repo.add_argument("--repo-root", default=".")
+    p_repo.add_argument("--out")
+    p_repo.add_argument("--allow-missing-spdx", action="store_true")
+    p_repo.set_defaults(func=cmd_scan_repo)
+
+    p_fresh = sub.add_parser(
+        "check-freshness",
+        help="Exit 0 if safe to publish, or 2 if candidate run is stale.",
+    )
+    p_fresh.add_argument("--existing-meta", required=True)
+    p_fresh.add_argument("--commit-sha", required=True)
+    p_fresh.add_argument("--commit-timestamp", required=True, type=int)
+    p_fresh.add_argument("--run-number", required=True, type=int)
+    p_fresh.add_argument("--repo-root")
+    p_fresh.set_defaults(func=cmd_check_freshness)
+
+    p_gen = sub.add_parser("generate", help="Generate tests.json, dbus.json, spdx.json, meta.json.")
+    p_gen.add_argument("--rust-stats", required=True)
+    p_gen.add_argument("--ctest-stats", required=True)
+    p_gen.add_argument("--repo-stats", required=True)
+    p_gen.add_argument("--out-dir", required=True)
+    p_gen.add_argument("--commit-sha", required=True)
+    p_gen.add_argument("--commit-timestamp", required=True, type=int)
+    p_gen.add_argument("--run-id", required=True)
+    p_gen.add_argument("--run-number", required=True, type=int)
+    p_gen.set_defaults(func=cmd_generate)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return int(args.func(args))
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

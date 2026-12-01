@@ -529,6 +529,39 @@ async fn recheck_04_stale_refresh_offer_invalidated_after_profile_power_sleep_an
     let _ = agent.kill().await;
 }
 
+struct PidFileGuard(std::path::PathBuf);
+
+impl Drop for PidFileGuard {
+    fn drop(&mut self) {
+        if let Ok(contents) = std::fs::read_to_string(&self.0) {
+            for line in contents.lines() {
+                if let Ok(raw_pid) = line.trim().parse::<i32>() {
+                    if raw_pid > 1 {
+                        let _ = nix::sys::signal::kill(
+                            nix::unistd::Pid::from_raw(raw_pid),
+                            nix::sys::signal::Signal::SIGKILL,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn write_dbus_monitor_stub(bin_dir: &std::path::Path, pid_file: &std::path::Path) {
+    let stub = bin_dir.join("dbus-monitor");
+    let tmp_pid = format!("{}.tmp", pid_file.display());
+    std::fs::write(
+        &stub,
+        format!(
+            "#!/bin/sh\nPATH=/usr/bin:/bin\nprintf '%s\\n' \"$$\" > \"{tmp_pid}\" && mv -f \"{tmp_pid}\" \"{}\"\nexec sleep 30\n",
+            pid_file.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 #[tokio::test]
 async fn deep_04_hung_hyprctl_does_not_delay_driver_health_notification_and_is_reaped() {
     let (bus_dir, bus_addr, mut _dbus_child) = spawn_isolated_dbus().await;
@@ -536,6 +569,7 @@ async fn deep_04_hung_hyprctl_does_not_delay_driver_health_notification_and_is_r
     let drm_dir = bus_dir.path().join("drm");
     let bin_dir = bus_dir.path().join("bin");
     let pid_file = bus_dir.path().join("hyprctl.pid");
+    let _hypr_pid_guard = PidFileGuard(pid_file.clone());
     std::fs::create_dir_all(&runtime_dir).unwrap();
     std::fs::create_dir_all(&drm_dir).unwrap();
     std::fs::create_dir_all(&bin_dir).unwrap();
@@ -654,8 +688,13 @@ async fn sigterm_exits_cleanly_with_status_zero_and_drops_monitor() {
     let (bus_dir, bus_addr, mut _dbus_child) = spawn_isolated_dbus().await;
     let runtime_dir = bus_dir.path().join("runtime");
     let drm_dir = bus_dir.path().join("drm");
+    let bin_dir = bus_dir.path().join("bin");
+    let monitor_pid_file = bus_dir.path().join("dbus-monitor.pid");
+    let _monitor_guard = PidFileGuard(monitor_pid_file.clone());
     std::fs::create_dir_all(&runtime_dir).unwrap();
     std::fs::create_dir_all(&drm_dir).unwrap();
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    write_dbus_monitor_stub(&bin_dir, &monitor_pid_file);
 
     let uccd_state = Arc::new(FakeUccdState::new("ac", 60, false));
     let svc_name = "org.test.uccd.session.sigterm";
@@ -669,6 +708,8 @@ async fn sigterm_exits_cleanly_with_status_zero_and_drops_monitor() {
         .await
         .unwrap();
 
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let test_path = format!("{}:{orig_path}", bin_dir.display());
     let exe = env!("CARGO_BIN_EXE_ucc-session-agent");
     let mut agent = Command::new(exe)
         .env("DBUS_SESSION_BUS_ADDRESS", &bus_addr)
@@ -676,6 +717,10 @@ async fn sigterm_exits_cleanly_with_status_zero_and_drops_monitor() {
         .env("UCC_LID_BUS_SESSION", "1")
         .env("UCC_DRM_ROOT", &drm_dir)
         .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .env("PATH", test_path)
+        .env_remove("HYPRLAND_INSTANCE_SIGNATURE")
+        .env_remove("KDE_SESSION_VERSION")
+        .env_remove("XDG_CURRENT_DESKTOP")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -684,13 +729,24 @@ async fn sigterm_exits_cleanly_with_status_zero_and_drops_monitor() {
         .unwrap();
 
     assert!(
-        poll_until(Duration::from_secs(2), || {
-            runtime_dir.join("ucc-session-agent.lock").exists()
+        poll_until(Duration::from_secs(3), || {
+            std::fs::read_to_string(&monitor_pid_file)
+                .ok()
+                .and_then(|s| s.trim().parse::<i32>().ok())
+                .is_some()
         })
         .await,
-        "ucc-session-agent never acquired its singleton lock"
+        "ucc-session-agent never spawned stub dbus-monitor"
     );
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    let monitor_pid: i32 = std::fs::read_to_string(&monitor_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        std::path::Path::new(&format!("/proc/{monitor_pid}")).exists(),
+        "stub dbus-monitor pid={monitor_pid} should be running before SIGTERM"
+    );
 
     let pid = nix::unistd::Pid::from_raw(agent.id().unwrap() as i32);
     nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
@@ -704,6 +760,13 @@ async fn sigterm_exits_cleanly_with_status_zero_and_drops_monitor() {
         Some(0),
         "SIGTERM should exit cleanly with status 0, got {status:?}"
     );
+    assert!(
+        poll_until(Duration::from_secs(2), || {
+            !std::path::Path::new(&format!("/proc/{monitor_pid}")).exists()
+        })
+        .await,
+        "stub dbus-monitor pid={monitor_pid} was not reaped after SIGTERM"
+    );
 }
 
 #[tokio::test]
@@ -711,8 +774,13 @@ async fn ta_14_sigterm_during_hung_driver_health_exits_promptly_and_reaps_monito
     let (bus_dir, bus_addr, mut _dbus_child) = spawn_isolated_dbus().await;
     let runtime_dir = bus_dir.path().join("runtime");
     let drm_dir = bus_dir.path().join("drm");
+    let bin_dir = bus_dir.path().join("bin");
+    let monitor_pid_file = bus_dir.path().join("dbus-monitor.pid");
+    let _monitor_guard = PidFileGuard(monitor_pid_file.clone());
     std::fs::create_dir_all(&runtime_dir).unwrap();
     std::fs::create_dir_all(&drm_dir).unwrap();
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    write_dbus_monitor_stub(&bin_dir, &monitor_pid_file);
 
     let entered_health = Arc::new(std::sync::atomic::AtomicBool::new(false));
     struct HungHealthUccd(Arc<std::sync::atomic::AtomicBool>);
@@ -752,6 +820,8 @@ async fn ta_14_sigterm_during_hung_driver_health_exits_promptly_and_reaps_monito
         .await
         .unwrap();
 
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let test_path = format!("{}:{orig_path}", bin_dir.display());
     let mut agent = Command::new(env!("CARGO_BIN_EXE_ucc-session-agent"))
         .env("DBUS_SESSION_BUS_ADDRESS", &bus_addr)
         .env("UCCD_DBUS_SERVICE", svc_name)
@@ -760,6 +830,7 @@ async fn ta_14_sigterm_during_hung_driver_health_exits_promptly_and_reaps_monito
         .env("UCC_HEALTH_POLL_MS", "50")
         .env("UCC_DBUS_TIMEOUT_MS", "5000")
         .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .env("PATH", test_path)
         .env_remove("HYPRLAND_INSTANCE_SIGNATURE")
         .env_remove("KDE_SESSION_VERSION")
         .env_remove("XDG_CURRENT_DESKTOP")
@@ -770,14 +841,23 @@ async fn ta_14_sigterm_during_hung_driver_health_exits_promptly_and_reaps_monito
         .spawn()
         .unwrap();
 
-    // Synchronize deterministically until agent enters hung GetDriverHealthJSON poll
+    // Synchronize deterministically until agent both spawns dbus-monitor and enters hung GetDriverHealthJSON
     assert!(
         poll_until(Duration::from_secs(3), || {
             entered_health.load(std::sync::atomic::Ordering::SeqCst)
+                && std::fs::read_to_string(&monitor_pid_file)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<i32>().ok())
+                    .is_some()
         })
         .await,
-        "ucc-session-agent never entered GetDriverHealthJSON before SIGTERM"
+        "ucc-session-agent never entered GetDriverHealthJSON with running dbus-monitor before SIGTERM"
     );
+    let monitor_pid: i32 = std::fs::read_to_string(&monitor_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
     let pid = nix::unistd::Pid::from_raw(agent.id().unwrap() as i32);
     nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
 
@@ -786,6 +866,13 @@ async fn ta_14_sigterm_during_hung_driver_health_exits_promptly_and_reaps_monito
         .expect("TA-14: ucc-session-agent must exit within 1s on SIGTERM despite hung GetDriverHealthJSON")
         .unwrap();
     assert_eq!(status.code(), Some(0));
+    assert!(
+        poll_until(Duration::from_secs(2), || {
+            !std::path::Path::new(&format!("/proc/{monitor_pid}")).exists()
+        })
+        .await,
+        "TA-14: stub dbus-monitor pid={monitor_pid} was not reaped after SIGTERM"
+    );
 }
 
 #[tokio::test]

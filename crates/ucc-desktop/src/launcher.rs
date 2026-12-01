@@ -465,11 +465,15 @@ mod tests {
         let tmp = TempDirGuard::new("ucc-tokio-spawn-test");
         let marker = tmp.path().join("spawned.txt");
         let fake_bin = tmp.path().join("fake-gui");
+        let marker_tmp = tmp.path().join("spawned.tmp");
+        let pid_file = tmp.path().join("child.pid");
         std::fs::write(
             &fake_bin,
             format!(
-                "#!/bin/sh\nprintf '%s|%s|%s' \"$*\" \"${{XDG_ACTIVATION_TOKEN:-}}\" \"${{DESKTOP_STARTUP_ID:-}}\" > \"{}\"\n",
-                marker.display()
+                "#!/bin/sh\nprintf '%s' \"$$\" > \"{pid}\"\nprintf '%s|%s|%s' \"$*\" \"${{XDG_ACTIVATION_TOKEN:-}}\" \"${{DESKTOP_STARTUP_ID:-}}\" > \"{tmp}\" && mv \"{tmp}\" \"{dst}\"\n",
+                pid = pid_file.display(),
+                tmp = marker_tmp.display(),
+                dst = marker.display(),
             ),
         )
         .unwrap();
@@ -487,6 +491,25 @@ mod tests {
         }
         let contents = std::fs::read_to_string(&marker).unwrap_or_default();
         assert_eq!(contents, "--show|tok-123|");
+
+        // Verify spawned child is reaped (no zombie left in /proc/<pid>/stat).
+        let child_pid: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let reap_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while tokio::time::Instant::now() < reap_deadline {
+            let proc_stat = format!("/proc/{child_pid}/stat");
+            if !std::path::Path::new(&proc_stat).exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            !std::path::Path::new(&format!("/proc/{child_pid}/stat")).exists(),
+            "spawned GUI child {child_pid} must be reaped without lingering as a zombie"
+        );
 
         let _ = std::fs::remove_file(&marker);
         spawn_gui_binary_tokio(&handle, &fake_bin, None).unwrap();

@@ -289,12 +289,13 @@ private slots:
     dashboard.show();
     QCoreApplication::processEvents();
 
-    // Showing with initial disabled state advances both counters and sets status to Disabled.
+    // Showing with initial disabled state advances readGen and sets status to Disabled,
+    // without advancing enableGen so an in-flight startup IsWaterCoolerEnabled reply is not discarded.
     QVERIFY( dashboard.m_waterCoolerEnableCheckBox != nullptr );
     QVERIFY( !dashboard.m_waterCoolerEnableCheckBox->isChecked() );
     const quint64 enableGenAfterShow = dashboard.m_waterCoolerEnableGen;
     const quint64 readGenAfterShow = dashboard.m_waterCoolerReadGen;
-    QVERIFY( enableGenAfterShow >= quint64( 1 ) );
+    QCOMPARE( enableGenAfterShow, quint64( 0 ) );
     QVERIFY( readGenAfterShow >= quint64( 1 ) );
     QCOMPARE( dashboard.m_waterCoolerStatusLabel->text(), QStringLiteral( "Disabled" ) );
 

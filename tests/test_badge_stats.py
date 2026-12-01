@@ -1,0 +1,303 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Regression tests for scripts/badge_stats.py."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+
+import badge_stats  # noqa: E402
+
+
+class RustLogParserTests(unittest.TestCase):
+    def test_sums_multiple_suites_and_tracks_ignored(self) -> None:
+        log = """
+running 42 tests
+test result: ok. 40 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.12s
+
+running 100 tests
+\x1b[32mtest result: ok. 99 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.05s\x1b[0m
+
+Doc-tests ucc_core
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.40s
+"""
+        stats = badge_stats.parse_rust_test_log(log)
+        self.assertEqual(stats.passed, 142)
+        self.assertEqual(stats.failed, 0)
+        self.assertEqual(stats.ignored, 3)
+        self.assertEqual(stats.suites, 3)
+
+    def test_rejects_failed_suite_by_default(self) -> None:
+        log = """
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
+"""
+        with self.assertRaises(ValueError):
+            badge_stats.parse_rust_test_log(log)
+
+        stats = badge_stats.parse_rust_test_log(log, require_passing=False)
+        self.assertEqual(stats.passed, 14)
+        self.assertEqual(stats.failed, 1)
+
+    def test_rejects_empty_or_zero_passed_log(self) -> None:
+        with self.assertRaises(ValueError):
+            badge_stats.parse_rust_test_log("compiling ucc-core v1.0.0-rc1\n")
+
+        with self.assertRaises(ValueError):
+            badge_stats.parse_rust_test_log(
+                "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n"
+            )
+
+
+class CTestJunitParserTests(unittest.TestCase):
+    def test_parses_single_testsuite_with_skipped(self) -> None:
+        xml = """<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="(empty)" tests="4" failures="0" disabled="1" skipped="1" time="3.2">
+  <testcase name="test_a" classname="test_a" time="0.1" status="run"/>
+  <testcase name="test_b" classname="test_b" time="0.2" status="run"/>
+  <testcase name="test_c" classname="test_c" time="0.0" status="notrun"><skipped/></testcase>
+  <testcase name="test_d" classname="test_d" time="0.0" status="disabled"/>
+</testsuite>
+"""
+        stats = badge_stats.parse_ctest_junit(xml)
+        self.assertEqual(stats.passed, 2)
+        self.assertEqual(stats.failed, 0)
+        self.assertEqual(stats.skipped, 2)
+        self.assertEqual(stats.total, 4)
+
+    def test_parses_testsuites_wrapper_and_detects_failure(self) -> None:
+        xml = """<?xml version="1.0" encoding="UTF-8"?>
+<testsuites>
+  <testsuite name="suite1" tests="2" failures="1">
+    <testcase name="t1" status="run"/>
+    <testcase name="t2" status="fail"><failure message="boom"/></testcase>
+  </testsuite>
+</testsuites>
+"""
+        with self.assertRaises(ValueError):
+            badge_stats.parse_ctest_junit(xml)
+
+        stats = badge_stats.parse_ctest_junit(xml, require_passing=False)
+        self.assertEqual(stats.passed, 1)
+        self.assertEqual(stats.failed, 1)
+        self.assertEqual(stats.skipped, 0)
+
+    def test_rejects_invalid_or_empty_junit(self) -> None:
+        with self.assertRaises(ValueError):
+            badge_stats.parse_ctest_junit("<not-xml")
+        with self.assertRaises(ValueError):
+            badge_stats.parse_ctest_junit("<testsuite name='empty' tests='0'/>")
+
+
+class DbusAndSpdxTests(unittest.TestCase):
+    def test_dbus_parser_excludes_tests_and_comments(self) -> None:
+        sample = """
+            // #[zbus(signal)]
+            // #[zbus(name = "CommentedOut")]
+            #[zbus(signal)]
+            async fn profile_changed();
+            #[zbus(name = "GetDeviceName")]
+            async fn get_device_name(&self) -> String { String::new() }
+            #[zbus(name = "HasTemporaryFanCurves")]
+            async fn has_temp(&self) -> bool { false }
+
+            #[cfg(test)]
+            mod tests {
+                // #[zbus(name = "FakeTestMethod")]
+                #[zbus(name = "FakeTestMethod")]
+                fn fake() {}
+            }
+        """
+        stats = badge_stats.parse_dbus_interface(sample)
+        self.assertEqual(stats.methods, 2)
+        self.assertEqual(stats.signals, 1)
+
+    def test_live_repo_dbus_and_spdx(self) -> None:
+        interface_text = (REPO_ROOT / "crates/ucc-dbus/src/interface.rs").read_text(encoding="utf-8")
+        dbus = badge_stats.parse_dbus_interface(interface_text)
+        self.assertGreaterEqual(dbus.methods, 130)
+        self.assertGreaterEqual(dbus.signals, 7)
+
+        if (REPO_ROOT / ".git").exists():
+            spdx = badge_stats.scan_spdx_coverage(REPO_ROOT, require_full=True)
+            self.assertGreater(spdx.total, 300)
+            self.assertEqual(spdx.covered, spdx.total)
+            self.assertEqual(spdx.formatted_percent, "100%")
+
+
+class BadgeGenerationAndFreshnessTests(unittest.TestCase):
+    def test_endpoint_badge_formats(self) -> None:
+        tests_badge = badge_stats.build_tests_badge(
+            badge_stats.RustTestStats(passed=1194, failed=0, ignored=3, suites=18),
+            badge_stats.CTestStats(passed=25, failed=0, skipped=0, total=25),
+        )
+        self.assertEqual(
+            tests_badge,
+            {
+                "schemaVersion": 1,
+                "label": "tests",
+                "message": "1194 Rust · 25 CTest",
+                "color": "brightgreen",
+            },
+        )
+
+        dbus_badge = badge_stats.build_dbus_badge(
+            badge_stats.DbusApiStats(methods=130, signals=7)
+        )
+        self.assertEqual(
+            dbus_badge,
+            {
+                "schemaVersion": 1,
+                "label": "D-Bus API",
+                "message": "130 methods · 7 signals",
+                "color": "blueviolet",
+            },
+        )
+
+        spdx_badge = badge_stats.build_spdx_badge(
+            badge_stats.SpdxStats(covered=392, total=392, missing=())
+        )
+        self.assertEqual(
+            spdx_badge,
+            {
+                "schemaVersion": 1,
+                "label": "SPDX",
+                "message": "100%",
+                "color": "brightgreen",
+            },
+        )
+
+    def test_staleness_guard_blocks_older_runs_and_commits(self) -> None:
+        existing = {
+            "commit_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "commit_timestamp": 1700000200,
+            "run_number": 50,
+        }
+
+        stale, _ = badge_stats.is_stale_publish(
+            existing,
+            commit_timestamp=1700000100,
+            commit_sha="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            run_number=51,
+        )
+        self.assertTrue(stale)
+
+        stale_same_commit_old_run, _ = badge_stats.is_stale_publish(
+            existing,
+            commit_timestamp=1700000200,
+            commit_sha="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            run_number=49,
+        )
+        self.assertTrue(stale_same_commit_old_run)
+
+        stale_ancestor, _ = badge_stats.is_stale_publish(
+            existing,
+            commit_timestamp=1700000200,
+            commit_sha="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            run_number=55,
+            existing_is_descendant=True,
+        )
+        self.assertTrue(stale_ancestor)
+
+        fresh, _ = badge_stats.is_stale_publish(
+            existing,
+            commit_timestamp=1700000300,
+            commit_sha="cccccccccccccccccccccccccccccccccccccccc",
+            run_number=51,
+        )
+        self.assertFalse(fresh)
+
+    def test_cli_end_to_end_generate_and_freshness(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            rust_log = tmp_dir / "rust.log"
+            rust_log.write_text(
+                "test result: ok. 1194 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out\n",
+                encoding="utf-8",
+            )
+            ctest_xml = tmp_dir / "ctest.xml"
+            cases = "\n".join(
+                f'  <testcase name="t{i}" status="run"/>' for i in range(25)
+            )
+            ctest_xml.write_text(
+                f'<testsuite name="ucc" tests="25" failures="0">\n{cases}\n</testsuite>\n',
+                encoding="utf-8",
+            )
+
+            rust_json = tmp_dir / "rust.json"
+            ctest_json = tmp_dir / "ctest.json"
+            repo_json = tmp_dir / "repo.json"
+            out_dir = tmp_dir / "badges"
+
+            self.assertEqual(
+                badge_stats.main(["parse-rust", "--log", str(rust_log), "--out", str(rust_json)]),
+                0,
+            )
+            self.assertEqual(
+                badge_stats.main(
+                    ["parse-ctest", "--junit", str(ctest_xml), "--out", str(ctest_json)]
+                ),
+                0,
+            )
+            self.assertEqual(
+                badge_stats.main(
+                    ["scan-repo", "--repo-root", str(REPO_ROOT), "--out", str(repo_json)]
+                ),
+                0,
+            )
+            self.assertEqual(
+                badge_stats.main(
+                    [
+                        "generate",
+                        "--rust-stats",
+                        str(rust_json),
+                        "--ctest-stats",
+                        str(ctest_json),
+                        "--repo-stats",
+                        str(repo_json),
+                        "--out-dir",
+                        str(out_dir),
+                        "--commit-sha",
+                        "1111111111111111111111111111111111111111",
+                        "--commit-timestamp",
+                        "1700000500",
+                        "--run-id",
+                        "999",
+                        "--run-number",
+                        "12",
+                    ]
+                ),
+                0,
+            )
+
+            tests_payload = json.loads((out_dir / "tests.json").read_text(encoding="utf-8"))
+            self.assertEqual(tests_payload["message"], "1194 Rust · 25 CTest")
+
+            # Stale candidate returns exit code 2
+            self.assertEqual(
+                badge_stats.main(
+                    [
+                        "check-freshness",
+                        "--existing-meta",
+                        str(out_dir / "meta.json"),
+                        "--commit-sha",
+                        "0000000000000000000000000000000000000000",
+                        "--commit-timestamp",
+                        "1700000400",
+                        "--run-number",
+                        "13",
+                    ]
+                ),
+                badge_stats.EXIT_STALE,
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

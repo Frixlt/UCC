@@ -2,18 +2,18 @@
 
 [English](README.md) | [Русский](README.ru.md)
 
+[![Release](https://img.shields.io/github/v/release/Frixlt/UCC?include_prereleases&label=release)](https://github.com/Frixlt/UCC/releases)
+[![Downloads](https://img.shields.io/github/downloads/Frixlt/UCC/total?label=downloads)](https://github.com/Frixlt/UCC/releases)
+[![Stars](https://img.shields.io/github/stars/Frixlt/UCC?style=flat&label=stars)](https://github.com/Frixlt/UCC/stargazers)
 [![Версия: 1.0.0-rc1](https://img.shields.io/badge/version-1.0.0--rc1-brightgreen.svg)](CHANGELOG.md)
 [![CI Build](https://img.shields.io/github/actions/workflow/status/Frixlt/UCC/build.yml?branch=main&label=CI%20Build)](https://github.com/Frixlt/UCC/actions/workflows/build.yml)
+[![Release Staging](https://img.shields.io/github/actions/workflow/status/Frixlt/UCC/release.yml?label=Release%20Staging)](https://github.com/Frixlt/UCC/actions/workflows/release.yml)
 [![Windows L1/L2](https://img.shields.io/github/actions/workflow/status/Frixlt/UCC/windows-check.yml?branch=main&label=Windows%20L1%2FL2)](https://github.com/Frixlt/UCC/actions/workflows/windows-check.yml)
 [![Nix Check](https://img.shields.io/github/actions/workflow/status/Frixlt/UCC/nix.yml?branch=main&label=Nix%20Check)](https://github.com/Frixlt/UCC/actions/workflows/nix.yml)
+[![Tests](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2FFrixlt%2FUCC%2Fbadges%2Ftests.json)](https://github.com/Frixlt/UCC/actions/workflows/build.yml)
+[![D-Bus API](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2FFrixlt%2FUCC%2Fbadges%2Fdbus.json)](docs/DBUS_API.md)
+[![SPDX](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2FFrixlt%2FUCC%2Fbadges%2Fspdx.json)](COPYING)
 [![Лицензия: GPL-3.0-or-later | Kernel GPL-2.0-only](https://img.shields.io/badge/license-GPL--3.0--or--later%20%7C%20Kernel%20GPL--2.0--only-blue.svg)](COPYING)
-[![Драйвер ядра: uwcc-rs](https://img.shields.io/badge/kernel-uwcc--rs%20(Rust--for--Linux)-E95420.svg)](docs/UWCC_DRIVER.md)
-[![Rust MSRV 1.89 | CI 1.99.1](https://img.shields.io/badge/Rust-MSRV%201.89%20%7C%20CI%201.99.1-orange.svg)](rust-toolchain.toml)
-[![GUI: C++20 / Qt6](https://img.shields.io/badge/GUI-C%2B%2B20%20%2F%20Qt6-41CD52.svg)](CMakeLists.txt)
-[![Платформа: Linux x86_64 | Windows L1/L2](https://img.shields.io/badge/platform-Linux%20x86__64%20%7C%20Windows%20L1%2FL2-lightgrey.svg)](docs/rust/WINDOWS_PORT.md)
-[![D-Bus API: 130 methods | 7 signals](https://img.shields.io/badge/D--Bus%20API-130%20methods%20%7C%207%20signals-blueviolet.svg)](docs/DBUS_API.md)
-[![Тесты: 1 079+ Rust | 25 CTest](https://img.shields.io/badge/tests-1%20079%2B%20Rust%20%7C%2025%20CTest-success.svg)](docs/TESTING.md)
-[![SPDX: 389/389](https://img.shields.io/badge/SPDX-389%2F389-informational.svg)](COPYING)
 
 **ucc-rusted `1.0.0-rc1`** — набор системного управления для ноутбуков Uniwill, Clevo, Mechrevo и TUXEDO (Linux-first `x86_64`, плюс порт Windows уровня L1/L2 в CI), перенесённый с C++ на Rust из Uniwill Control Center (`UCC`). Workspace из **10 крейтов Rust** (`MSRV 1.89`, закреплённый CI toolchain `1.99.1` в [`rust-toolchain.toml`](rust-toolchain.toml), edition `2021`) включает системный демон, аппаратные бэкенды (`/dev/uwcc`, `tuxedo-drivers`, sysfs, BlueZ, NVML), прямой USB HID-движок подсветки, CLI, SNI-трей, сессионный агент и утилиты сна/восстановления, а также встроенный драйвер ядра Rust-for-Linux (`kernel/uwcc-rs`, `GPL-2.0-only`). Окно настроек (`ucc-gui`) является автономным D-Bus-клиентом на `C++20 / Qt6` без зависимостей `KF6` и `QML` согласно `ADR-01`.
 
@@ -247,6 +247,20 @@ ucc-session-agent               # Запуск сессионного агент
 ```bash
 ./run-preview.sh
 ```
+
+---
+
+## Качество и безопасность
+
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/Frixlt/UCC/badge)](https://scorecard.dev/viewer/?uri=github.com/Frixlt/UCC)
+[![Codecov](https://codecov.io/gh/Frixlt/UCC/graph/badge.svg)](https://codecov.io/gh/Frixlt/UCC)
+[![Драйвер ядра: uwcc-rs](https://img.shields.io/badge/kernel-uwcc--rs%20(Rust--for--Linux)-E95420.svg)](docs/UWCC_DRIVER.md)
+[![Rust MSRV 1.89 | CI 1.99.1](https://img.shields.io/badge/Rust-MSRV%201.89%20%7C%20CI%201.99.1-orange.svg)](rust-toolchain.toml)
+[![GUI: C++20 / Qt6](https://img.shields.io/badge/GUI-C%2B%2B20%20%2F%20Qt6-41CD52.svg)](CMakeLists.txt)
+[![Платформа: Linux x86_64 | Windows L1/L2](https://img.shields.io/badge/platform-Linux%20x86__64%20%7C%20Windows%20L1%2FL2-lightgrey.svg)](docs/rust/WINDOWS_PORT.md)
+
+- **Автоматические метрики CI**: бейджи `Tests`, `D-Bus API` и `SPDX` в шапке обновляются автоматически из `.github/workflows/build.yml` (`scripts/badge_stats.py`) по каноническому прогону `rust-primary`, основному отчёту CTest JUnit XML (`RelWithDebInfo`), интерфейсу `crates/ucc-dbus/src/interface.rs` и проверке SPDX — с публикацией JSON в отдельную ветку `badges` только после успешных проверок `main`.
+- **Цепочка поставок и покрытие кода**: все GitHub Actions закреплены по 40-символьному SHA; OpenSSF Scorecard (`.github/workflows/scorecard.yml`) загружает SARIF-отчёты в GitHub Security, Codecov (`.github/workflows/coverage.yml`) отслеживает покрытие Rust workspace через `cargo-llvm-cov`, `cargo-audit` и `cargo-deny` ([`deny.toml`](deny.toml)) проверяют уязвимости и лицензии для Linux и Windows, а `make dist` генерирует CycloneDX SBOM.
 
 ---
 

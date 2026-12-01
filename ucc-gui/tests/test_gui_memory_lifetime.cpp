@@ -290,16 +290,27 @@ private slots:
     standalone.setMinNonZeroDuty( 25.0 );
     standalone.setPoints( { { 20.0, 0.0 }, { 50.0, 50.0 }, { 100.0, 100.0 } } );
     standalone.show();
-    QVERIFY( QTest::qWaitForWindowExposed( &standalone ) || true );
-    // Drag middle point (50C, 50%) down into [12.5%, 25%) -> snaps to 25%.
-    const QPoint startPos( 200, 150 );
+    QCoreApplication::processEvents();
+    // Point 1 (50C, 50%) maps to (192.5, 130.0) in 400x300 (margins L80 R20 T28 B68, plotH=204).
+    // Drag down into [12.5%, 25%) (y=191 -> ~20.1%) -> must snap to 25.0%.
+    const QPoint startPos( 193, 130 );
+    const QPoint snap25Pos( 193, 191 );
     QTest::mousePress( &standalone, Qt::LeftButton, Qt::NoModifier, startPos );
-    QMouseEvent moveMid( QEvent::MouseMove, QPointF( 200, 215 ), QPointF( 200, 215 ),
-                         Qt::NoButton, Qt::LeftButton, Qt::NoModifier );
-    QCoreApplication::sendEvent( &standalone, &moveMid );
-    QTest::mouseRelease( &standalone, Qt::LeftButton, Qt::NoModifier, QPoint( 200, 215 ) );
-    const double midDuty = standalone.points().at( 1 ).duty;
-    QVERIFY2( midDuty == 0.0 || midDuty >= 25.0, "Interactive drag must never land in (0%, 25%)" );
+    QMouseEvent moveSnap25( QEvent::MouseMove, QPointF( snap25Pos ), QPointF( snap25Pos ),
+                            Qt::NoButton, Qt::LeftButton, Qt::NoModifier );
+    QCoreApplication::sendEvent( &standalone, &moveSnap25 );
+    QTest::mouseRelease( &standalone, Qt::LeftButton, Qt::NoModifier, snap25Pos );
+    QCOMPARE( standalone.points().at( 1 ).duty, 25.0 );
+
+    // Drag further down below 12.5% (from y=181 [25%] to y=215 [~8.3%]) -> must snap to 0.0%.
+    const QPoint pos25( 193, 181 );
+    const QPoint snap0Pos( 193, 215 );
+    QTest::mousePress( &standalone, Qt::LeftButton, Qt::NoModifier, pos25 );
+    QMouseEvent moveSnap0( QEvent::MouseMove, QPointF( snap0Pos ), QPointF( snap0Pos ),
+                           Qt::NoButton, Qt::LeftButton, Qt::NoModifier );
+    QCoreApplication::sendEvent( &standalone, &moveSnap0 );
+    QTest::mouseRelease( &standalone, Qt::LeftButton, Qt::NoModifier, snap0Pos );
+    QCOMPARE( standalone.points().at( 1 ).duty, 0.0 );
 
     // FanControlTab must configure 25% minimum non-zero duty on CPU/GPU editors and keep 0% on WC fan editor.
     ProfileManager pm( nullptr );
