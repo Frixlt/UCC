@@ -4,8 +4,8 @@ Scoped rules loaded when editing `crates/uccd/` or `crates/ucc-dbus/`.
 
 ## Module Map
 - `src/orchestrator.rs`: Tokio runtime startup, `Type=dbus` bus acquisition, signal dispatch, bounded shutdown deadline (`run_detached_blocking`).
-- `src/backend/profile_tx.rs`: 3-phase profile transaction engine (seqlock + reconcile + rollback).
-- `src/backend/{cooling,cpu,display_gpu,lighting_power,dbus_impl}.rs`: domain handlers.
+- `src/backend/{profile_tx,profile_rollback,profile_readback}.rs`: 3-phase profile transaction engine, rollback/reconcile, and HW readback.
+- `src/backend/{charging,cooling,cpu,display_mux,lighting_power,nvml_cache,system_info,dbus_impl}.rs`: domain handlers.
 - `src/sleep_state.rs` + `src/bin/ucc-sleep.rs`: `/run/ucc/sleep-state.json` (`0600`, `O_NOFOLLOW`).
 - `src/bin/{ucc-hardware,ucc-import-check}.rs`: oneshot emergency fan reset & offline config validator.
 

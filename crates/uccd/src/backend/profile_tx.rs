@@ -2,7 +2,6 @@
 
 //! Profile transaction engine, power reconciliation, and custom profile CRUD (`ISSUE-01`, `ISSUE-08`, `ISSUE-13`, `ISSUE-24`, `ISSUE-34`, `ISSUE-35`).
 
-use super::profile_readback::policy_json_matches_meta;
 use super::profile_rollback::TxUndo;
 use super::{
     unix_ms, ApplyOutcome, CommittedProfileRecord, DbusSignalEvent, InFlightTxGuard,
@@ -37,7 +36,35 @@ pub(super) enum TempProfileOp {
     Set(String),
 }
 
-/// Unified transactional undo log covering all hardware writes in `apply_profile_txn`.
+fn policy_json_matches_meta(
+    prev_json: &str,
+    real_power_source: &str,
+    revision: u64,
+    wc_connected: bool,
+) -> bool {
+    let wc_suffix = if wc_connected {
+        ",\"water_cooler_connected\":true}"
+    } else {
+        ",\"water_cooler_connected\":false}"
+    };
+    let Some(before_wc) = prev_json.strip_suffix(wc_suffix) else {
+        return false;
+    };
+    let Some((prefix, rev_str)) = before_wc.rsplit_once(",\"revision\":") else {
+        return false;
+    };
+    if rev_str.parse::<u64>().ok() != Some(revision) {
+        return false;
+    }
+    let Some(before_apps) = prefix.split(",\"registered_apps\":").next() else {
+        return false;
+    };
+    before_apps
+        .rsplit_once(",\"real_power_source\":\"")
+        .and_then(|(_, rest)| rest.strip_suffix('"'))
+        == Some(real_power_source)
+}
+
 impl LiveUccdBackend {
     pub(super) fn apply_fan_and_device_state_locked(
         &self,
@@ -1708,7 +1735,7 @@ impl LiveUccdBackend {
                     .unwrap_or_default(),
             });
             self.prune_managed_in_flight_charging_baselines(&committed_profile, tx_id);
-            if undo.wrote_odm {
+            if undo.wrote_odm || rewrote_odm_in_phase3 {
                 self.invalidate_nvml_power_caches();
             }
             self.record_committed_charging_for_profile(

@@ -13,6 +13,7 @@ pub(super) type KeyboardRollbackSnapshot = (
     Option<Vec<ucc_core::KeyboardBacklightState>>,
 );
 use std::path::Path;
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use ucc_config::UccSettings;
@@ -122,6 +123,22 @@ pub fn select_lighting_transport_with_platform(
 }
 
 impl LiveUccdBackend {
+    pub(super) fn discover_fn_lock_path(&self) -> Option<PathBuf> {
+        let base = self.sys_root.join("sys/devices/platform");
+        for rel in [
+            "tuxedo_keyboard/fn_lock",
+            "uniwill/fn_lock",
+            "clevo_acpi/fn_lock",
+            "clevo_xsm_wmi/fn_lock",
+        ] {
+            let p = base.join(rel);
+            if self.sysfs.exists(&p) {
+                return Some(p);
+            }
+        }
+        None
+    }
+
     pub(super) fn lock_mutex<'a, T>(
         &self,
         m: &'a std::sync::Mutex<T>,

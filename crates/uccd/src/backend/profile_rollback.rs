@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 use tracing::warn;
 use ucc_hardware::PlatformError;
 
+/// Unified transactional undo log covering all hardware writes in `apply_profile_txn`.
 #[derive(Default)]
 pub(super) struct TxUndo {
     pub(super) cpu_rollback: Vec<(std::path::PathBuf, String)>,

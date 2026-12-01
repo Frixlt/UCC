@@ -16,11 +16,11 @@ const PRIME_SELECT_TIMEOUT: Duration = Duration::from_secs(2);
 const EMPTY_DISPLAY_MODES_JSON: &str = r#"{"activeMode":{"refreshRates":[],"xResolution":0,"yResolution":0},"displayModes":[],"displayName":""}"#;
 
 impl LiveUccdBackend {
-    pub(super) fn is_backlight_internal_connector(name: &str) -> bool {
+    fn is_backlight_internal_connector(name: &str) -> bool {
         name.contains("-eDP-") || name.contains("-LVDS-") || name.contains("-DSI-")
     }
 
-    pub(super) fn backlight_connector_score(&self, dir: &Path) -> i32 {
+    fn backlight_connector_score(&self, dir: &Path) -> i32 {
         let status = self.sysfs.read(&dir.join("status")).unwrap_or_default();
         let enabled = self.sysfs.read(&dir.join("enabled")).unwrap_or_default();
         if status.trim() == "disconnected" || enabled.trim() == "disabled" {
@@ -36,7 +36,7 @@ impl LiveUccdBackend {
         }
     }
 
-    pub(super) fn backlight_topology_score(&self, entry: &Path) -> i32 {
+    fn backlight_topology_score(&self, entry: &Path) -> i32 {
         let canonical = std::fs::canonicalize(entry).unwrap_or_else(|_| entry.to_path_buf());
         let mut cursor = canonical.as_path();
         loop {
@@ -265,23 +265,7 @@ impl LiveUccdBackend {
         false
     }
 
-    pub(super) fn discover_fn_lock_path(&self) -> Option<PathBuf> {
-        let base = self.sys_root.join("sys/devices/platform");
-        for rel in [
-            "tuxedo_keyboard/fn_lock",
-            "uniwill/fn_lock",
-            "clevo_acpi/fn_lock",
-            "clevo_xsm_wmi/fn_lock",
-        ] {
-            let p = base.join(rel);
-            if self.sysfs.exists(&p) {
-                return Some(p);
-            }
-        }
-        None
-    }
-
-    pub(super) fn parse_drm_mode_line(line: &str) -> Option<(i32, i32, Option<i32>)> {
+    fn parse_drm_mode_line(line: &str) -> Option<(i32, i32, Option<i32>)> {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             return None;
@@ -450,11 +434,11 @@ impl LiveUccdBackend {
         std::env::var_os("WAYLAND_DISPLAY").is_none() && std::env::var_os("DISPLAY").is_some()
     }
 
-    pub(super) fn is_safe_drm_port(port: &str) -> bool {
+    fn is_safe_drm_port(port: &str) -> bool {
         !port.is_empty() && !port.contains("..") && !port.contains('/') && !port.contains('\\')
     }
 
-    pub(super) fn configured_ycbcr_targets(&self) -> Vec<(i32, String)> {
+    fn configured_ycbcr_targets(&self) -> Vec<(i32, String)> {
         let ycbcr = self.read_rw(&self.settings).ycbcr420_workaround.clone();
         let Some(entries) = ycbcr else {
             return Vec::new();
@@ -530,7 +514,7 @@ impl LiveUccdBackend {
             .any(|entry| self.sysfs.exists(&entry.join("force_yuv420_output")))
     }
 
-    pub(super) fn map_prime_token(token: &str) -> Option<String> {
+    fn map_prime_token(token: &str) -> Option<String> {
         let trimmed = token.trim();
         if trimmed.is_empty() {
             return None;

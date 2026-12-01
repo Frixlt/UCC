@@ -559,7 +559,7 @@ fn t_daemon_17_backlight_pwm_ramp_lag_does_not_rollback_profile_switch() {
 fn t_daemon_18_two_profile_uniwill_clamps_overboost_startup_default() {
     let tmp = tempfile::tempdir().unwrap();
     let mut caps = default_uniwill_caps();
-    caps.perf_profiles_available = 2; // only indices 0, 1 exist; "overboost" is index 2!
+    caps.perf_profiles_available = 2; // only 1-based wire codes 1..=2 exist; "overboost" is code 3!
     let (backend, platform, _, _) = build_backend_with_caps(tmp.path(), caps, |_| {}, |_| {});
 
     backend.activate_hardware();
@@ -572,8 +572,8 @@ fn t_daemon_18_two_profile_uniwill_clamps_overboost_startup_default() {
         })
         .collect();
     assert!(
-        !odm_writes.is_empty() && odm_writes.iter().all(|&idx| idx < 2),
-        "2-profile Uniwill must clamp startup 'overboost' default to valid index (< 2); writes={odm_writes:?}"
+        !odm_writes.is_empty() && odm_writes.iter().all(|&code| (1..=2).contains(&code)),
+        "2-profile Uniwill must clamp startup 'overboost' default to valid 1-based wire code (1..=2); writes={odm_writes:?}"
     );
 }
 

@@ -9,18 +9,15 @@ use std::sync::atomic::Ordering;
 use ucc_hardware::{classify_manufacturer, dgpu_to_legacy_json, igpu_to_legacy_json};
 
 impl LiveUccdBackend {
-    pub(super) fn read_dmi_field(&self, field: &str) -> String {
+    fn read_dmi_field(&self, field: &str) -> String {
         self.sysfs
             .read(&self.sys_root.join("sys/class/dmi/id").join(field))
             .map(|s| s.trim().to_string())
             .unwrap_or_default()
     }
 
-    pub(super) fn read_cpu_model(&self) -> String {
-        let raw = self
-            .sysfs
-            .read(&self.sys_root.join("proc/cpuinfo"))
-            .or_else(|_| std::fs::read_to_string("/proc/cpuinfo"));
+    fn read_cpu_model(&self) -> String {
+        let raw = self.sysfs.read(&self.sys_root.join("proc/cpuinfo"));
         let Ok(raw) = raw else {
             return String::new();
         };
@@ -34,7 +31,7 @@ impl LiveUccdBackend {
         String::new()
     }
 
-    pub(super) fn parse_pci_hex(raw: &str) -> Option<u32> {
+    fn parse_pci_hex(raw: &str) -> Option<u32> {
         let trimmed = raw.trim();
         let hex = trimmed
             .strip_prefix("0x")
@@ -43,7 +40,7 @@ impl LiveUccdBackend {
         u32::from_str_radix(hex, 16).ok()
     }
 
-    pub(super) fn decode_pci_name(raw: &str, vendor: u32) -> String {
+    fn decode_pci_name(raw: &str, vendor: u32) -> String {
         let base = if let Some(start) = raw.find('[') {
             if let Some(end_rel) = raw[start + 1..].find(']') {
                 let bracketed = raw[start + 1..start + 1 + end_rel].trim();
@@ -69,7 +66,7 @@ impl LiveUccdBackend {
         .to_string()
     }
 
-    pub(super) fn lookup_pci_ids_in_text(text: &str, vendor: u32, device: u32) -> Option<String> {
+    fn lookup_pci_ids_in_text(text: &str, vendor: u32, device: u32) -> Option<String> {
         let target_vendor = format!("{vendor:04x}");
         let target_device = format!("{device:04x}");
         let mut in_vendor = false;
@@ -104,9 +101,13 @@ impl LiveUccdBackend {
     }
 
     fn lookup_pci_ids_in_file(path: &str, vendor: u32, device: u32) -> Option<String> {
-        use std::io::BufRead as _;
+        use std::io::{BufRead as _, Read as _};
+        const MAX_PCI_IDS_BYTES: u64 = 4 * 1024 * 1024;
         let file = std::fs::File::open(path).ok()?;
-        let mut reader = std::io::BufReader::new(file);
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        let mut reader = std::io::BufReader::new(file.take(MAX_PCI_IDS_BYTES));
         let target_vendor = format!("{vendor:04x}");
         let target_device = format!("{device:04x}");
         let mut in_vendor = false;
@@ -145,7 +146,7 @@ impl LiveUccdBackend {
         None
     }
 
-    pub(super) fn lookup_pci_ids(&self, vendor: u32, device: u32) -> Option<String> {
+    fn lookup_pci_ids(&self, vendor: u32, device: u32) -> Option<String> {
         if self.sys_root != Path::new("/") {
             for rel in [
                 "usr/share/hwdata/pci.ids",
@@ -159,6 +160,7 @@ impl LiveUccdBackend {
                     }
                 }
             }
+            return None;
         }
         for host in [
             "/usr/share/hwdata/pci.ids",
@@ -172,7 +174,7 @@ impl LiveUccdBackend {
         None
     }
 
-    pub(super) fn read_pci_gpu_product_name(&self, dev_dir: &Path) -> Option<String> {
+    fn read_pci_gpu_product_name(&self, dev_dir: &Path) -> Option<String> {
         if let Ok(raw) = self.sysfs.read(&dev_dir.join("product_name")) {
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
@@ -199,7 +201,7 @@ impl LiveUccdBackend {
         None
     }
 
-    pub(super) fn read_nvidia_gpu_information_model(&self, bdf: &str) -> Option<String> {
+    fn read_nvidia_gpu_information_model(&self, bdf: &str) -> Option<String> {
         let info_path = self
             .sys_root
             .join("proc/driver/nvidia/gpus")
@@ -217,7 +219,7 @@ impl LiveUccdBackend {
         None
     }
 
-    pub(super) fn detect_pci_gpus(&self) -> (String, String) {
+    fn detect_pci_gpus(&self) -> (String, String) {
         let pci_dir = self.sys_root.join("sys/bus/pci/devices");
         let Ok(mut entries) = self.sysfs.read_dir(&pci_dir) else {
             return (String::new(), String::new());
@@ -541,14 +543,12 @@ impl LiveUccdBackend {
             }
         }
 
-        static KERNEL_RELEASE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-        let kernel = KERNEL_RELEASE
-            .get_or_init(|| {
-                std::fs::read_to_string("/proc/sys/kernel/osrelease")
-                    .map(|s| s.trim().to_string())
-                    .unwrap_or_default()
-            })
-            .as_str();
+        let kernel_owned = self
+            .sysfs
+            .read(&self.sys_root.join("proc/sys/kernel/osrelease"))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let kernel = kernel_owned.as_str();
         let healthy = issues.is_empty();
         let message = if healthy {
             String::new()
@@ -572,23 +572,22 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn get_dgpu_info_values_json_impl(&self) -> String {
-        let mut val = if self.sensor_data_collection.load(Ordering::SeqCst) {
-            if let Some(ref snap) = *self.read_rw(&self.latest_telemetry) {
-                if let Some(ref dgpu) = snap.dgpu {
-                    dgpu_to_legacy_json(dgpu)
-                } else {
-                    json!({
-                        "vendor": "unknown",
-                        "temp": -1.0,
-                        "coreFrequency": -1.0,
-                        "maxCoreFrequency": -1.0,
-                        "powerDraw": -1.0,
-                        "perfLimitReason": "",
-                        "grClockOffsetMHz": -999,
-                    })
-                }
+        if !self.sensor_data_collection.load(Ordering::SeqCst) {
+            return json!({
+                "vendor": "unknown",
+                "temp": -1.0,
+                "coreFrequency": -1.0,
+                "maxCoreFrequency": -1.0,
+                "powerDraw": -1.0,
+                "perfLimitReason": "",
+                "grClockOffsetMHz": -999,
+            })
+            .to_string();
+        }
+        let mut val = if let Some(ref snap) = *self.read_rw(&self.latest_telemetry) {
+            if let Some(ref dgpu) = snap.dgpu {
+                dgpu_to_legacy_json(dgpu)
             } else {
-                // Return neutral unknown values rather than fabricating vendor = "nvidia" (`t_hw_07`, `ISSUE-21`).
                 json!({
                     "vendor": "unknown",
                     "temp": -1.0,
@@ -600,6 +599,7 @@ impl LiveUccdBackend {
                 })
             }
         } else {
+            // Return neutral unknown values rather than fabricating vendor = "nvidia" (`t_hw_07`, `ISSUE-21`).
             json!({
                 "vendor": "unknown",
                 "temp": -1.0,

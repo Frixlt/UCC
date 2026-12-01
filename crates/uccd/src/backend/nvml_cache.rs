@@ -22,11 +22,8 @@ impl LiveUccdBackend {
         if let Some(Some(nvml)) = self.nvml.get() {
             nvml.invalidate_static_metadata_cache();
         }
-        {
-            let mut cache = self.lock_mutex(&self.nvml_power_cache);
-            cache.cache_epoch = cache.cache_epoch.wrapping_add(1);
-            cache.default_power_limit_w = None;
-        }
+        // Acquire `latest_telemetry` before `nvml_power_cache` (matching `poll_telemetry_once`
+        // lock DAG) so snapshot clearing and epoch/baseline invalidation are atomic.
         let mut latest = self.write_rw(&self.latest_telemetry);
         if let Some(ref mut snap) = *latest {
             if let Some(ref mut dgpu) = snap.dgpu {
@@ -35,6 +32,17 @@ impl LiveUccdBackend {
                 dgpu.enforced_power_limit_w = None;
             }
         }
+        let mut cache = self.lock_mutex(&self.nvml_power_cache);
+        cache.cache_epoch = cache.cache_epoch.wrapping_add(1);
+        cache.default_power_limit_w = None;
+    }
+
+    /// Returns the cached NVIDIA default power limit (watts) if populated.
+    pub(super) fn cached_nvidia_default_power_limit_w(&self) -> Option<f64> {
+        self.lock_mutex(&self.nvml_power_cache)
+            .default_power_limit_w
+            .as_ref()
+            .map(|(_, base_w)| *base_w)
     }
 
     /// Re-polls telemetry once (D3cold-safe) when a preceding `invalidate_nvml_power_caches()`
@@ -413,10 +421,11 @@ impl LiveUccdBackend {
         }
 
         if let Some(nvml) = self.nvml_wrapper() {
-            let dgpu = self
-                .read_rw(&self.latest_telemetry)
-                .as_ref()
-                .and_then(|s| s.dgpu.clone());
+            let (dgpu, epoch_before) = {
+                let latest = self.read_rw(&self.latest_telemetry);
+                let epoch = self.lock_mutex(&self.nvml_power_cache).cache_epoch;
+                (latest.as_ref().and_then(|s| s.dgpu.clone()), epoch)
+            };
             if let Some(dgpu) = dgpu {
                 if let Some(ref bdf) = dgpu.bdf {
                     let immutable_base = dgpu
@@ -425,6 +434,9 @@ impl LiveUccdBackend {
                         .or(dgpu.enforced_power_limit_w);
                     let baseline_w = {
                         let mut cache = self.lock_mutex(&self.nvml_power_cache);
+                        if cache.cache_epoch != epoch_before {
+                            return None;
+                        }
                         if let Some((ref stored_bdf, val)) = cache.default_power_limit_w {
                             if stored_bdf == bdf {
                                 Some(val)

@@ -1655,10 +1655,7 @@ impl UccdBackend for LiveUccdBackend {
                 return min_w;
             }
         }
-        if let Some((_, base_w)) = self
-            .lock_mutex(&self.nvml_power_cache)
-            .default_power_limit_w
-        {
+        if let Some(base_w) = self.cached_nvidia_default_power_limit_w() {
             if base_w.is_finite() && base_w > 0.0 {
                 return base_w.round() as i32;
             }
