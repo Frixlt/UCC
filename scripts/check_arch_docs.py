@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Automated consistency checker (K-1) for architecture docs vs live codebase."""
+"""Automated consistency checker (K-1) & release evidence gate for UCC architecture docs."""
 
 from __future__ import annotations
 
@@ -20,6 +20,9 @@ M16_REL = "docs/architecture/M16_ARCHITECTURE_PLAN_V1_1.md"
 MIGRATION_REL = "docs/rust/MIGRATION_PLAN.md"
 AGENTS_REL = "AGENTS.md"
 TRACEABILITY_REL = "docs/architecture/REQUIREMENTS_TRACEABILITY.toml"
+CONTRACTS_REL = "docs/architecture/ARCHITECTURE_CONTRACTS.md"
+ROADMAP_REL = "docs/architecture/FINAL_ROADMAP.md"
+AUDIT_REGISTRY_REL = "docs/architecture/CONSISTENCY_AUDIT_REGISTRY.md"
 OLD_PLAN_NAME = "UCC_V1_1_TO_V2_0_MASTER_PLAN_V4_1.md"
 
 MANDATORY_FILES = (
@@ -28,12 +31,96 @@ MANDATORY_FILES = (
     MIGRATION_REL,
     AGENTS_REL,
     TRACEABILITY_REL,
+    CONTRACTS_REL,
+    ROADMAP_REL,
+    AUDIT_REGISTRY_REL,
     "docs/architecture/TARGET_ARCHITECTURE.md",
-    "docs/architecture/ARCHITECTURE_CONTRACTS.md",
-    "docs/architecture/FINAL_ROADMAP.md",
     "docs/architecture/FEASIBILITY_AND_PROOF_MATRIX.md",
     "docs/architecture/TECHNOLOGY_DECISIONS.md",
 )
+
+# Locked baseline of all 74 approved mandatory requirement IDs (ARB v4.4).
+# Removing or silently renaming any ID MUST fail K-1.
+APPROVED_REQUIREMENT_IDS: frozenset[str] = frozenset(
+    {
+        "M16.ARBITER",
+        "M16.CLI",
+        "M16.CORE",
+        "M16.IPC",
+        "M16.LEASES",
+        "M16.LINUX-DEADMAN",
+        "M16.MIGRATE",
+        "M16.PORTS",
+        "M16.STATE",
+        "M16.TRANS",
+        "M16.WIN-PREVIEW-SAFETY",
+        "STAND.ANALYZE",
+        "STAND.CAL",
+        "STAND.CANARY",
+        "STAND.COVERAGE",
+        "STAND.DIFF",
+        "STAND.DRIVER",
+        "STAND.ENVELOPE",
+        "STAND.EVIDENCE",
+        "STAND.FAULTS",
+        "STAND.GRAPH",
+        "STAND.GUI",
+        "STAND.INGEST",
+        "STAND.INPUT",
+        "STAND.INTEGRATION",
+        "STAND.ISOLATION",
+        "STAND.LINUX",
+        "STAND.MODE-A",
+        "STAND.MODE-B",
+        "STAND.MODE-C",
+        "STAND.ORACLE",
+        "STAND.PERIPH",
+        "STAND.PLANT",
+        "STAND.PM",
+        "STAND.REPLAY",
+        "STAND.SNAPSHOT",
+        "STAND.SPEC",
+        "STAND.TIER0",
+        "STAND.TIER1",
+        "STAND.TIER2",
+        "STAND.TIME-TRAVEL",
+        "STAND.TOOLS",
+        "STAND.TRACE",
+        "STAND.TRUSTED-E6",
+        "STAND.TUI",
+        "STAND.VERIFY",
+        "STAND.WINDOWS",
+        "V2.AUTOMATION",
+        "V2.BINDING",
+        "V2.D3COLD",
+        "V2.GUI.EDITORS",
+        "V2.GUI.PLUGIN",
+        "V2.GUI.RUST",
+        "V2.GUI.UX",
+        "V2.HARDWARE",
+        "V2.INPUT",
+        "V2.MIGRATE",
+        "V2.PERF",
+        "V2.PERIPHERALS",
+        "V2.PLUGIN.BROKER",
+        "V2.PLUGIN.DECL",
+        "V2.PLUGIN.EXTERNAL",
+        "V2.PLUGIN.HOST",
+        "V2.PLUGIN.NATIVE",
+        "V2.PLUGIN.PACKAGES",
+        "V2.PLUGIN.WASM",
+        "V2.RELEASE",
+        "V2.SDK",
+        "V2.SDK.DOGFOOD",
+        "V2.TABLET",
+        "V2.WIN.FAN",
+        "V2.WIN.HW",
+        "V2.WIN.PACKAGE",
+        "V2.WINDOWS.L6",
+    }
+)
+
+RELEASE_ORDER = {"1.2.0": 1, "2.0.0": 2}
 
 # Declared lifecycle / ownership / hardware-health / persistence states used in
 # non-WriteState transitions across the Master Plan.
@@ -67,13 +154,46 @@ DECLARED_AUX_STATES = {
     "PartiallyApplied",
     "Unknown",
     "Active",
+    "Tripped",
+    "AutoVerified",
+    "ManualArmed",
 }
 
-FORBIDDEN_PRUNING_PHRASES = (
+FORBIDDEN_CONTRADICTION_PHRASES = (
     "Матрица усечения `Phase 0b No-Go",
     "Удаляется из §5.1",
     "остаются полностью нетронутыми ровно",
+    "UWCC_HB_CLAIM",
+    "floor(T)",
+    "Уровень B (базовый, работает на всех бэкендах)",
+    "автоматическим fallback на сериализованный read-before-compensate",
 )
+
+# Evidence strings that are planning docs or placeholders, NOT verifiable release evidence.
+FAKE_OR_DOC_ONLY_EVIDENCE_MARKERS = (
+    "FINAL_ROADMAP.md",
+    "UCC_V1_1_TO_V2_0_MASTER_PLAN.md",
+    "ARCHITECTURE_CONTRACTS.md",
+    "FEASIBILITY_AND_PROOF_MATRIX.md",
+    "TARGET_ARCHITECTURE.md",
+    "TECHNOLOGY_DECISIONS.md",
+    "TODO",
+    "TBD",
+    "placeholder",
+    "fake",
+    "dummy",
+    "N/A",
+)
+
+HEX_SHA_RE = re.compile(r"\b[0-9a-f]{40}\b|sha256:[0-9a-f]{64}", flags=re.IGNORECASE)
+
+
+def parse_contract_ids(contracts_text: str) -> set[str]:
+    return set(re.findall(r"^##\s+(C\d{2})\b", contracts_text, flags=re.MULTILINE))
+
+
+def parse_roadmap_gates(roadmap_text: str) -> set[str]:
+    return set(re.findall(r"^##\s+(G-[A-Z0-9-]+)\s*$", roadmap_text, flags=re.MULTILINE))
 
 
 def parse_writestate_variants(plan_text: str) -> set[str]:
@@ -106,7 +226,6 @@ def check_transition_closure(plan_text: str, declared_writestate: set[str]) -> l
             continue
 
         is_explicit_transition = bool(re.search(r"\bTransition\s*:", line))
-        # Also inspect bullet lines inside the WriteState transition list
         is_writestate_line = any(
             re.search(rf"\b{re.escape(v)}\b", line) for v in declared_writestate
         ) and bool(re.search(r"(?:→|->)\s*`?[A-Z][A-Za-z0-9_]*", line))
@@ -114,7 +233,6 @@ def check_transition_closure(plan_text: str, declared_writestate: set[str]) -> l
         if not (is_explicit_transition or is_writestate_line):
             continue
 
-        # Strip markdown backticks and parenthetical prose comments before scanning edges
         cleaned = re.sub(r"\([^)]*\)", " ", line)
         cleaned = cleaned.replace("`", "")
 
@@ -130,7 +248,6 @@ def check_transition_closure(plan_text: str, declared_writestate: set[str]) -> l
                         f"Undeclared state `{state}` referenced in transition at line {lineno}: {line}"
                     )
 
-        # Also catch `{A, B} → C | D` patterns
         for m in re.finditer(
             r"\{([A-Za-z0-9_,\s]+)\}\s*(?:→|->)\s*([A-Z][A-Za-z0-9_]*(?:\s*\|\s*[A-Z][A-Za-z0-9_]*)*)",
             cleaned,
@@ -173,10 +290,10 @@ def check_dod_arithmetic(plan_text: str) -> list[str]:
             f"§5.1 DoD sum mismatch: declared {declared_total}, sum of groups {group_counts} = {sum(group_counts)}."
         )
 
-    for phrase in FORBIDDEN_PRUNING_PHRASES:
+    for phrase in FORBIDDEN_CONTRADICTION_PHRASES:
         if phrase in plan_text:
             errors.append(
-                f"Forbidden No-Go scope-pruning loophole detected in Master Plan (`{phrase}`); use BLOCKED gate policy (A01-01)."
+                f"Forbidden contradictory phrase detected in Master Plan (`{phrase}`)."
             )
 
     if "BLOCKED" not in plan_text:
@@ -185,18 +302,18 @@ def check_dod_arithmetic(plan_text: str) -> list[str]:
     return errors
 
 
-def check_traceability_toml(toml_path: Path) -> list[str]:
+def check_traceability_graph(
+    toml_data: dict,
+    valid_contracts: set[str],
+    valid_gates: set[str],
+) -> list[str]:
+    """Validate 74 locked requirement IDs, contract/gate/dependency refs, DAG, and release order."""
     errors: list[str] = []
-    try:
-        data = tomllib.loads(toml_path.read_text(encoding="utf-8"))
-    except Exception as exc:  # noqa: BLE001
-        return [f"Failed to parse {TRACEABILITY_REL}: {exc}"]
+    reqs = toml_data.get("requirement")
+    if not isinstance(reqs, list):
+        return [f"{TRACEABILITY_REL}: `requirement` must be a list of tables."]
 
-    reqs = data.get("requirement")
-    if not isinstance(reqs, list) or len(reqs) < 70:
-        return [f"{TRACEABILITY_REL}: expected >= 70 requirement entries, found {len(reqs) if isinstance(reqs, list) else 'invalid'}."]
-
-    seen_ids: set[str] = set()
+    by_id: dict[str, dict] = {}
     for idx, req in enumerate(reqs, start=1):
         if not isinstance(req, dict):
             errors.append(f"{TRACEABILITY_REL}: requirement #{idx} is not a table.")
@@ -204,22 +321,159 @@ def check_traceability_toml(toml_path: Path) -> list[str]:
         req_id = req.get("id")
         if not req_id or not isinstance(req_id, str):
             errors.append(f"{TRACEABILITY_REL}: requirement #{idx} missing string `id`.")
-        elif req_id in seen_ids:
+            continue
+        if req_id in by_id:
             errors.append(f"{TRACEABILITY_REL}: duplicate requirement id `{req_id}`.")
-        else:
-            seen_ids.add(req_id)
+            continue
+        by_id[req_id] = req
 
-        for field in ("release", "gate", "invariants", "acceptance_tests"):
-            if not req.get(field):
-                errors.append(f"{TRACEABILITY_REL}: requirement `{req_id or idx}` missing `{field}`.")
+    # 1. Preserve all 74 approved mandatory requirement IDs
+    missing_approved = sorted(APPROVED_REQUIREMENT_IDS - set(by_id.keys()))
+    if missing_approved:
+        errors.append(
+            f"{TRACEABILITY_REL}: mandatory approved requirement ID(s) removed: {', '.join(missing_approved)}"
+        )
+
+    # 2. Check fields, contract refs, gate refs, dependency existence & cross-release ordering
+    for req_id, req in by_id.items():
+        release = req.get("release")
+        if release not in RELEASE_ORDER:
+            errors.append(f"{TRACEABILITY_REL}: `{req_id}` has unsupported release `{release}`.")
+
+        gate = req.get("gate")
+        if not gate or gate not in valid_gates:
+            errors.append(
+                f"{TRACEABILITY_REL}: `{req_id}` references unknown gate `{gate}` (not in {ROADMAP_REL})."
+            )
+
+        invariants = req.get("invariants")
+        if not isinstance(invariants, list) or not invariants:
+            errors.append(f"{TRACEABILITY_REL}: `{req_id}` missing non-empty `invariants`.")
+        else:
+            for inv in invariants:
+                if inv not in valid_contracts:
+                    errors.append(
+                        f"{TRACEABILITY_REL}: `{req_id}` references unknown contract `{inv}` (not in {CONTRACTS_REL})."
+                    )
+
+        if not req.get("acceptance_tests"):
+            errors.append(f"{TRACEABILITY_REL}: `{req_id}` missing `acceptance_tests`.")
+
+        deps = req.get("dependencies", [])
+        if not isinstance(deps, list):
+            errors.append(f"{TRACEABILITY_REL}: `{req_id}` `dependencies` must be a list.")
+            continue
+        for dep in deps:
+            if dep not in by_id:
+                errors.append(
+                    f"{TRACEABILITY_REL}: `{req_id}` depends on unknown requirement `{dep}`."
+                )
+            elif (
+                release in RELEASE_ORDER
+                and by_id[dep].get("release") in RELEASE_ORDER
+                and RELEASE_ORDER[by_id[dep]["release"]] > RELEASE_ORDER[release]
+            ):
+                errors.append(
+                    f"{TRACEABILITY_REL}: invalid cross-release dependency `{req_id}` ({release}) -> `{dep}` ({by_id[dep]['release']})."
+                )
+
+    # 3. Check DAG (zero dependency cycles)
+    WHITE, GRAY, BLACK = 0, 1, 2
+    color = {rid: WHITE for rid in by_id}
+
+    def dfs(node: str, stack: list[str]) -> None:
+        color[node] = GRAY
+        for dep in by_id[node].get("dependencies", []):
+            if dep not in by_id:
+                continue
+            if color[dep] == GRAY:
+                cycle = " -> ".join(stack[stack.index(dep) :] + [dep])
+                errors.append(f"{TRACEABILITY_REL}: dependency cycle detected: {cycle}")
+            elif color[dep] == WHITE:
+                dfs(dep, stack + [dep])
+        color[node] = BLACK
+
+    for rid in sorted(by_id.keys()):
+        if color[rid] == WHITE:
+            dfs(rid, [rid])
 
     return errors
 
 
-def check_repo_consistency(repo_root: Path) -> list[str]:
+def check_doc_gate_references(doc_path: Path, valid_gates: set[str], label: str) -> list[str]:
+    """Verify every G-* gate ID mentioned in a document exists in FINAL_ROADMAP.md."""
+    errors: list[str] = []
+    found = sorted(set(re.findall(r"\bG-[A-Z0-9-]+\b", doc_path.read_text(encoding="utf-8"))))
+    unknown = [g for g in found if g not in valid_gates]
+    if unknown:
+        errors.append(
+            f"{label}: references undefined gate ID(s) not present in {ROADMAP_REL}: {', '.join(unknown)}"
+        )
+    return errors
+
+
+def check_release_evidence_gate(toml_data: dict, target_release: str) -> list[str]:
+    """Real release promotion gate: blocks open/required/missing/fake/doc-only evidence."""
+    if target_release not in RELEASE_ORDER:
+        return [f"Unsupported target release `{target_release}` (expected one of {sorted(RELEASE_ORDER)})."]
+
+    target_rank = RELEASE_ORDER[target_release]
+    errors: list[str] = []
+    reqs = toml_data.get("requirement", [])
+
+    for req in reqs:
+        req_id = req.get("id", "<unknown>")
+        rel = req.get("release")
+        if rel not in RELEASE_ORDER or RELEASE_ORDER[rel] > target_rank:
+            continue
+
+        status = req.get("status")
+        ev_status = req.get("evidence_status")
+        if status != "verified":
+            errors.append(
+                f"BLOCKED [{target_release}] `{req_id}`: status is `{status}` (must be `verified`)."
+            )
+        if ev_status != "verified":
+            errors.append(
+                f"BLOCKED [{target_release}] `{req_id}`: evidence_status is `{ev_status}` (must be `verified`)."
+            )
+
+        evidence = req.get("evidence")
+        if not isinstance(evidence, list) or not evidence:
+            errors.append(f"BLOCKED [{target_release}] `{req_id}`: missing evidence entries.")
+            continue
+
+        has_verifiable_digest = False
+        for item in evidence:
+            if not isinstance(item, str) or not item.strip():
+                errors.append(f"BLOCKED [{target_release}] `{req_id}`: empty evidence entry.")
+                continue
+            for marker in FAKE_OR_DOC_ONLY_EVIDENCE_MARKERS:
+                if marker.lower() in item.lower():
+                    errors.append(
+                        f"BLOCKED [{target_release}] `{req_id}`: fake or doc-only evidence rejected (`{item}`)."
+                    )
+                    break
+            if HEX_SHA_RE.search(item):
+                has_verifiable_digest = True
+
+        if not has_verifiable_digest:
+            errors.append(
+                f"BLOCKED [{target_release}] `{req_id}`: evidence lacks a verifiable 40-char commit SHA or sha256 digest."
+            )
+
+    return errors
+
+
+def check_repo_consistency(
+    repo_root: Path,
+    *,
+    mode: str = "design",
+    target_release: str | None = None,
+) -> list[str]:
     errors: list[str] = []
 
-    # 0. Mandatory architecture & migration files MUST exist (closes K-1 false-green #1)
+    # 0. Mandatory architecture & migration files MUST exist
     missing_files = [rel for rel in MANDATORY_FILES if not (repo_root / rel).is_file()]
     if missing_files:
         for rel in missing_files:
@@ -230,7 +484,7 @@ def check_repo_consistency(repo_root: Path) -> list[str]:
     plan_text = plan_path.read_text(encoding="utf-8")
     errors.extend(check_dod_arithmetic(plan_text))
 
-    # 1. Check WriteState completeness & transition closure (closes K-1 false-green #2)
+    # 1. Check WriteState completeness & transition closure
     try:
         variants = parse_writestate_variants(plan_text)
     except ValueError as exc:
@@ -257,10 +511,29 @@ def check_repo_consistency(repo_root: Path) -> list[str]:
     if variants:
         errors.extend(check_transition_closure(plan_text, variants))
 
-    # 2. Validate REQUIREMENTS_TRACEABILITY.toml
-    errors.extend(check_traceability_toml(repo_root / TRACEABILITY_REL))
+    # 2. Parse authoritative contracts (C01..C13) & roadmap gates (G-*)
+    valid_contracts = parse_contract_ids((repo_root / CONTRACTS_REL).read_text(encoding="utf-8"))
+    valid_gates = parse_roadmap_gates((repo_root / ROADMAP_REL).read_text(encoding="utf-8"))
+    if len(valid_contracts) < 13:
+        errors.append(f"{CONTRACTS_REL}: expected >= 13 contracts (C01..C13), found {len(valid_contracts)}.")
+    if len(valid_gates) < 20:
+        errors.append(f"{ROADMAP_REL}: expected >= 20 gate headings, found {len(valid_gates)}.")
 
-    # 3. Check live D-Bus method/signal parity across Master Plan, M16 plan, and Migration Plan
+    # 3. Validate REQUIREMENTS_TRACEABILITY.toml graph
+    try:
+        toml_data = tomllib.loads((repo_root / TRACEABILITY_REL).read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"Failed to parse {TRACEABILITY_REL}: {exc}")
+        toml_data = {}
+
+    if toml_data:
+        errors.extend(check_traceability_graph(toml_data, valid_contracts, valid_gates))
+
+    # 4. Verify all gate IDs referenced in Master Plan & Migration Plan exist in FINAL_ROADMAP.md
+    errors.extend(check_doc_gate_references(plan_path, valid_gates, PLAN_REL))
+    errors.extend(check_doc_gate_references(repo_root / MIGRATION_REL, valid_gates, MIGRATION_REL))
+
+    # 5. Check live D-Bus method/signal parity across Master Plan, M16 plan, and Migration Plan
     dbus = badge_stats.parse_dbus_interface(
         (repo_root / "crates/ucc-dbus/src/interface.rs").read_text(encoding="utf-8")
     )
@@ -276,7 +549,7 @@ def check_repo_consistency(repo_root: Path) -> list[str]:
     if expected_dbus not in migration_text:
         errors.append(f"{MIGRATION_REL} missing exact live D-Bus count `{expected_dbus}`.")
 
-    # 4. Check 8 manifests parity in AGENTS.md, Master Plan & Migration Plan
+    # 6. Check 8 manifests parity in AGENTS.md, Master Plan & Migration Plan
     agents_text = (repo_root / AGENTS_REL).read_text(encoding="utf-8")
     if "syncs all 6 manifests" in agents_text:
         errors.append("AGENTS.md still claims `syncs all 6 manifests` (actual: 8 manifests).")
@@ -287,7 +560,7 @@ def check_repo_consistency(repo_root: Path) -> list[str]:
     if "8 версионируемых манифестов" not in migration_text and "8 манифестов" not in migration_text:
         errors.append(f"{MIGRATION_REL} missing `8 манифестов` reference.")
 
-    # 5. Check zero stale references to old versioned filename
+    # 7. Check zero stale references to old versioned filename
     if (repo_root / "docs/architecture" / OLD_PLAN_NAME).exists():
         errors.append(f"Old versioned plan file still exists: docs/architecture/{OLD_PLAN_NAME}")
 
@@ -303,19 +576,47 @@ def check_repo_consistency(repo_root: Path) -> list[str]:
         if path.is_file() and OLD_PLAN_NAME in path.read_text(encoding="utf-8"):
             errors.append(f"Stale reference to `{OLD_PLAN_NAME}` in {path.relative_to(repo_root)}")
 
+    # 8. Optional release evidence promotion gate (strictly separated from design check)
+    if mode == "release-gate":
+        if not target_release:
+            errors.append("`--target-release` is required when `--mode release-gate` is selected.")
+        elif toml_data:
+            errors.extend(check_release_evidence_gate(toml_data, target_release))
+
     return errors
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Verify architecture docs consistency (K-1).")
+    parser = argparse.ArgumentParser(
+        description="Verify architecture docs consistency (K-1 design check) or real release evidence gate."
+    )
     parser.add_argument("--repo-root", default=".")
+    parser.add_argument(
+        "--mode",
+        choices=("design", "release-gate"),
+        default="design",
+        help="Check mode: `design` verifies architectural consistency; `release-gate` enforces signed/SHA release evidence.",
+    )
+    parser.add_argument(
+        "--target-release",
+        choices=tuple(sorted(RELEASE_ORDER.keys())),
+        default=None,
+        help="Target release for `--mode release-gate` (e.g. 1.2.0 or 2.0.0).",
+    )
     args = parser.parse_args(argv)
-    errors = check_repo_consistency(Path(args.repo_root).resolve())
+    errors = check_repo_consistency(
+        Path(args.repo_root).resolve(),
+        mode=args.mode,
+        target_release=args.target_release,
+    )
     if errors:
         for err in errors:
             print(f"error: {err}", file=sys.stderr)
         return 1
-    print("Architecture docs consistency check (K-1): OK")
+    if args.mode == "release-gate":
+        print(f"Release evidence gate ({args.target_release}): PASS")
+    else:
+        print("Architecture docs consistency check (K-1 design): OK")
     return 0
 
 
