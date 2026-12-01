@@ -29,7 +29,7 @@
 
 ## Статус hardening `v1.0.0-rc1` (подготовка к GA)
 
-Ветка подготовки `v1.0.0-rc1` к GA прошла четырёхпоточный аудит безопасности, надёжности, упаковки и производительности (см. журналы аудита в [`docs/hardening/`](docs/hardening/) и долгосрочный план развития в [`docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN_V4_1.md`](docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN_V4_1.md)):
+Ветка подготовки `v1.0.0-rc1` к GA прошла четырёхпоточный аудит безопасности, надёжности, упаковки и производительности (см. журналы аудита в [`docs/hardening/`](docs/hardening/) и долгосрочный план развития в [`docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md`](docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md)):
 
 - **Суммарный итог аудита**: закрыто **351** замечание (**19 `P0` / 113 `P1` / 219 `P2`**) при **0** новых Cargo-зависимостях и полной обратной совместимости схемы `settings.json` (`v1`) и исходного D-Bus API.
   - [Agent 1 — Kernel, Hardware, Cooling, Water Cooler, Lighting](docs/hardening/v1.0-agent1.md): 83 закрытых дефекта (`10 P0 / 21 P1 / 52 P2`), 9 волн оптимизаций Phase B, **`10/10 VERIFIED CLEAN`**.
@@ -314,7 +314,7 @@ dbus-run-session -- cargo test --workspace --locked --offline --no-fail-fast
 | Документ | Содержание |
 | --- | --- |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Архитектура системы, границы крейтов, модель сериализации команд, `ADR-01` / `ADR-03` |
-| [`docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN_V4_1.md`](docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN_V4_1.md) | Архитектурный мастер-план развития `v1.1` → `v2.0` |
+| [`docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md`](docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md) | Архитектурный мастер-план развития `v1.1` → `v2.0` |
 | [`docs/hardening/`](docs/hardening/) | Журналы аудита hardening `v1.0.0 GA` ([Agent 1](docs/hardening/v1.0-agent1.md), [Agent 2](docs/hardening/v1.0-agent2.md), [Agent 3](docs/hardening/v1.0-agent3.md), [Agent 4](docs/hardening/v1.0-agent4.md)) |
 | [`docs/HARDWARE_MATRIX.md`](docs/HARDWARE_MATRIX.md) | Поддерживаемые шасси Uniwill/Clevo/Mechrevo/TUXEDO, проверки возможностей, калибровка LED |
 | [`docs/UWCC_DRIVER.md`](docs/UWCC_DRIVER.md) | Встроенный драйвер ядра `uwcc-rs` Rust-for-Linux (`/dev/uwcc`, `GPL-2.0-only`, `SMRW`, `PWUP`, `RamFan 1.5`, `hwmon`, DKMS) |

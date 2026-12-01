@@ -1,6 +1,6 @@
 # AGENTS.md (`ucc-rusted`)
 
-Hybrid Linux laptop control center (`hardening/v1.0-ga`, baseline commit `d15fe00`): 10 Rust crates (`crates/`, MSRV `1.89`, CI toolchain `1.99.1` in `rust-toolchain.toml`, Edition `2021`) + Linux kernel driver `kernel/uwcc-rs` (`no_std` Rust + `acpi_shim.c`) + transitional standalone C++20/Qt6 GUI (`ucc-gui/`, migrating to Rust/Slint per `ADR-14` by `v2.0.0 GA`). License: `GPL-3.0-or-later`.
+Hybrid Linux laptop control center (`hardening/v1.0-ga`, baseline commit `9164703`): 10 Rust crates (`crates/`, MSRV `1.89`, CI toolchain `1.99.1` in `rust-toolchain.toml`, Edition `2021`) + Linux kernel driver `kernel/uwcc-rs` (`no_std` Rust + `acpi_shim.c`) + transitional standalone C++20/Qt6 GUI (`ucc-gui/`, migrating to Rust/Slint per `ADR-14` by `v2.0.0 GA`). License: `GPL-3.0-or-later`.
 
 ## 1. Task → File Map (jump directly, avoid repo-wide scans)
 
@@ -18,7 +18,7 @@ Hybrid Linux laptop control center (`hardening/v1.0-ga`, baseline commit `d15fe0
 | Transitional C++20 Qt6 GUI & D-Bus client | `ucc-gui/src/`, `libucc-dbus/` |
 | Packaging / versions / CI / xtask | `crates/xtask/src/{main,maintenance}.rs`, `PKGBUILD`, `CMakeLists.txt`, `debian/`, `ucc.spec`, `package.nix`, `.github/workflows/` |
 | `hardening/v1.0-ga` audit logs | `docs/hardening/v1.0-agent{1,2,3,4}.md` |
-| Locked v1.1 → v2.0 roadmap (`ADR-07`–`ADR-18`) | `docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN_V4_1.md` |
+| Locked v1.1 → v2.0 roadmap (`ADR-07`–`ADR-18`) | `docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md` |
 
 ## 2. Do Not Read / Do Not Edit (saves context tokens)
 
@@ -51,7 +51,7 @@ dbus-run-session -- cargo test -q --workspace --locked --offline --no-fail-fast
 cargo run -q -p xtask --locked --offline -- check-versions
 ```
 
-- **Version bumps:** exclusively via `cargo run -p xtask --locked --offline -- release <X.Y.Z> [--dry-run]` (syncs all 6 manifests).
+- **Version bumps:** exclusively via `cargo run -p xtask --locked --offline -- release <X.Y.Z> [--dry-run]` (syncs all 8 manifests).
 - **Root commands:** use `pkexec` in agent tool calls; write `sudo` in user-facing docs.
 - **Commits:** Conventional Commits (`<type>(<scope>): <summary>`). Never run `git push` or `git reset --hard` without explicit user approval.
 - **Docs style:** strict engineering prose only; zero marketing fluff or first-person "наш"/"our".
@@ -64,5 +64,5 @@ cargo run -q -p xtask --locked --offline -- check-versions
 - C++20 Qt6 GUI & `interop_daemon` CTest: `ucc-gui/AGENTS.md`
 - Deep onboarding & adding D-Bus methods: `docs/AI_AGENT_GUIDE.md`, `docs/ARCHITECTURE.md`
 - `hardening/v1.0-ga` audit logs: `docs/hardening/v1.0-agent{1,2,3,4}.md`
-- Locked v1.1 → v2.0 Master Plan & Simulation Stand (`ADR-07`–`ADR-18`): `docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN_V4_1.md`
+- Locked v1.1 → v2.0 Master Plan & Simulation Stand (`ADR-07`–`ADR-18`): `docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md`
 - Architectural decisions: `docs/rust/execution/decisions/ADR-01..ADR-06`

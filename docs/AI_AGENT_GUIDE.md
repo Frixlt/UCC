@@ -31,13 +31,13 @@
 
 ### 1.3 Переходный C++20 / Qt6 клиент и вспомогательные каталоги
 
-- **Активный (переходный) GUI**: `ucc-gui/` (`src/MainWindow.cpp`, `src/ProfileManager.cpp`, `src/DashboardTab.cpp`, `src/PowerDevicesTab.cpp`, `src/LightbarTab.cpp`, `src/KeyboardTab.cpp`, `src/FanControlTab.cpp`, `src/HardwareTab.cpp`, `src/SystemMonitor.cpp`) + статически линкуемая обёртка `libucc-dbus/` (`UccdClient.hpp`, `UccdClient.cpp`, `AsyncRead.hpp`, `DbusConstants.hpp`). При сборке с `-DUCC_PACKAGE_RUST_RUNTIME=ON -DBUILD_TRAY=OFF` в бинарнике `ucc-gui` допустимы только `Qt6::{Core, Gui, Widgets, DBus, Charts}`. Согласно `ADR-14` (`docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN_V4_1.md`), Qt6 GUI подлежит замене на Rust/Slint с полным удалением Qt6 к `v2.0.0 GA`.
+- **Активный (переходный) GUI**: `ucc-gui/` (`src/MainWindow.cpp`, `src/ProfileManager.cpp`, `src/DashboardTab.cpp`, `src/PowerDevicesTab.cpp`, `src/LightbarTab.cpp`, `src/KeyboardTab.cpp`, `src/FanControlTab.cpp`, `src/HardwareTab.cpp`, `src/SystemMonitor.cpp`) + статически линкуемая обёртка `libucc-dbus/` (`UccdClient.hpp`, `UccdClient.cpp`, `AsyncRead.hpp`, `DbusConstants.hpp`). При сборке с `-DUCC_PACKAGE_RUST_RUNTIME=ON -DBUILD_TRAY=OFF` в бинарнике `ucc-gui` допустимы только `Qt6::{Core, Gui, Widgets, DBus, Charts}`. Согласно `ADR-14` (`docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md`), Qt6 GUI подлежит замене на Rust/Slint с полным удалением Qt6 к `v2.0.0 GA`.
 - **Системные конфиги и опциональные адаптеры**: `uccd/` хранит `com.uniwill.uccd.{conf,policy,service}`, `uccd.service`, `uccd-sleep.service`, `uccd.8` и `3rdparty/`; `ucc-session/` и `ucc-gnome/` содержат вспомогательные файлы сессии и опциональный GJS-адаптер.
 
 ### 1.4 Журналы аудита `hardening/v1.0-ga` и Roadmap `v1.1 → v2.0`
 
 - **Журналы аудита `hardening/v1.0-ga`**: `docs/hardening/v1.0-agent1.md`, `docs/hardening/v1.0-agent2.md`, `docs/hardening/v1.0-agent3.md`, `docs/hardening/v1.0-agent4.md` — содержат верифицированные исправления и находки предрелизного харденинга `v1.0.0 GA`.
-- **Закреплённый Master Plan v4.1 (`v1.1 → v2.0.0 GA`)**: `docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN_V4_1.md` — канонический план развития (пререквизиты P1–P4, контракты `WriteState`/`ExecutionPorts`/Kernel Dead-Man Switch, Simulation Stand `v1.2.0 GA` в отдельном `tools/Cargo.toml` без влияния на production-бинарники, реестр `ADR-01`–`ADR-18`, миграция на Rust/Slint GUI к `v2.0.0 GA`).
+- **Код-верифицированный Master Plan v4.3 (`v1.1 → v2.0.0 GA`)**: `docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md` — канонический план развития (пререквизиты P1–P4, контракты `WriteState`/`ExecutionPorts`/Kernel Dead-Man Switch, Simulation Stand `v1.2.0 GA` в отдельном `tools/Cargo.toml` без влияния на production-бинарники, реестр `ADR-01`–`ADR-18`, миграция на Rust/Slint GUI к `v2.0.0 GA`).
 
 ---
 

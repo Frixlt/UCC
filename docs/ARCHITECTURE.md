@@ -330,7 +330,7 @@ D-Bus Caller (:1.xxx)
 
 ### 7.2. Закреплённый Master Plan v4.1 (`v1.1 → v2.0.0 GA`)
 
-Единым источником истины по дальнейшему развитию архитектуры является `docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN_V4_1.md` (Final Locked Baseline от коммита `d15fe00`, реестр `ADR-01`–`ADR-18`):
+Единым источником истины по дальнейшему развитию архитектуры является `docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md` (Code-Verified Baseline v4.3 от коммита `9164703`, реестр `ADR-01`–`ADR-18`):
 
 - **4 пререквизита до M16.1 (Phase 0 / `v1.1.0-pre`)**: детерминированный `Clock` (3 оси: `AwakeInstant`, `BootInstant`, `CalendarTimestamp`), обобщённый `HardwareArbiter<E>` + чистые `Controller` FSM с формальными `ExecutionPorts` и `WriteState`, модель AML/ACPI-слоя `INOU0000`, а также `xtask baseline-check` для `d15fe00`.
 - **Отказобезопасность вне `uccd` (`ADR-16`)**: Kernel Dead-Man Switch в `kernel/uwcc-rs/src/acpi_shim.c` (`uwcc_dev_open`/`uwcc_dev_release` + heartbeat `UWCC_IOC_HEARTBEAT`), возвращающий вентиляторы в `auto` при падении или зависании демона.

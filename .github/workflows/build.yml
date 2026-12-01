@@ -94,6 +94,10 @@ jobs:
           EOF
       - name: Run badge statistics parser regression tests
         run: python3 tests/test_badge_stats.py -v
+      - name: Run architecture docs consistency check (K-1) & regression tests
+        run: |
+          python3 scripts/check_arch_docs.py --repo-root .
+          python3 tests/test_arch_docs.py -v
       - name: Collect canonical D-Bus API & SPDX badge statistics
         run: python3 scripts/badge_stats.py scan-repo --repo-root . --out repo-stats.json
       - name: Upload repo badge statistics

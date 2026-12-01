@@ -1,7 +1,7 @@
 # UCC-Rusted — Единый план миграции (Single Source of Truth)
 
 > **Статус:** Цикл миграции (`M0`–`M15`, релиз-кандидат `v1.0.0-rc1`) и стабилизация **`hardening/v1.0-ga`** (коммит `d15fe00`) **завершены** в коде и CI.
-> Дальнейшее развитие (`v1.1` → `v2.0`) планируется в мастер-плане [`docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN_V4_1.md`](../architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN_V4_1.md).
+> Дальнейшее развитие (`v1.1` → `v2.0`) планируется в мастер-плане [`docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md`](../architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md).
 > Технические спецификации смежных треков: [`docs/UWCC_DRIVER.md`](../UWCC_DRIVER.md) (`M14`), [`docs/rust/WINDOWS_PORT.md`](WINDOWS_PORT.md) (`M15`), runbook перехода и отката: [`docs/MIGRATION_AND_RECOVERY.md`](../MIGRATION_AND_RECOVERY.md), журнал аудита hardening: [`docs/hardening/`](../hardening/), архитектурные решения: [`docs/rust/execution/decisions/ADR-01..06.md`](execution/decisions/).
 
 ---
@@ -37,7 +37,7 @@
 | **M12** | Упаковка и CI/CD | **Done** | `xtask dist`, `xtask check-versions` (8 манифестов синхронизированы на `1.0.0-rc1`), Arch `PKGBUILD`, `debian/`, `ucc.spec`, `package.nix`/`flake.nix`, Linux/Windows/Nix/Release CI и SBOM готовы. |
 | **M13** | Финальный cutover, документация и удаление legacy C++ | **Done (`hardening/v1.0-ga`)** | Legacy C++ runtime (`uccd/src/hardware-helper.cpp`, legacy C++ сервисы, `contrib/` Python-скрипты) удалён; ребрендинг `ucc-rusted`, заметки `v1.0.0-rc1` и аудит `hardening/v1.0-ga` (`d15fe00`) завершены. |
 | **M14** | Собственный Rust-драйвер ядра `uwcc-rs` (ADR-05) | **Done (Code/CI)** | `kernel/uwcc-rs/` (`ECRR`/`ECRW`/`SMRW`/`PWUP`/`PWBT`/`PWDB`, MUX `PS8461E`, `UwccBackend`, `RamFan 1.5`, `hwmon`, USB webcam, `HidrawDeviceTransport`, DKMS/Arch/udev/modprobe и CI UAPI/`no_std`) готовы и закалены в `hardening/v1.0-ga`. |
-| **M15** | Порт на Windows 11 (ADR-06) | **L1/L2 Done; Post-v1.0** | `platform_paths`, Named Pipe JSON-RPC с SDDL `0x0012019b`, SCM service (`ServiceLifecycle`), `WindowsWmiEcBackend`, `nvml.dll`/Power/Display/Lid, WinRT BLE seam, `WindowsHidTransport` и `windows-check.yml` (`ucc-core`, `ucc-config`, `ucc-dbus`) в коде; полная сборка Windows и инсталлятор перенесены в [`UCC_V1_1_TO_V2_0_MASTER_PLAN_V4_1.md`](../architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN_V4_1.md). |
+| **M15** | Порт на Windows 11 (ADR-06) | **L1/L2 Done; Post-v1.0** | `platform_paths`, Named Pipe JSON-RPC с SDDL `0x0012019b`, SCM service (`ServiceLifecycle`), `WindowsWmiEcBackend`, `nvml.dll`/Power/Display/Lid, WinRT BLE seam, `WindowsHidTransport` и `windows-check.yml` (`ucc-core`, `ucc-config`, `ucc-dbus`) в коде; полная сборка Windows и инсталлятор перенесены в [`UCC_V1_1_TO_V2_0_MASTER_PLAN.md`](../architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md). |
 
 ---
 
@@ -69,7 +69,7 @@
 
 ### Пост-релизные задачи и дорожная карта `v1.1` → `v2.0`
 
-Все задачи развития после `v1.0 GA` (включая расширение Windows-порта до полной нативной сборки и инсталлятора, живую аппаратную приёмку на новых шасси и дальнейшие архитектурные этапы) перенесены в единый мастер-план [`docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN_V4_1.md`](../architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN_V4_1.md):
+Все задачи развития после `v1.0 GA` (включая расширение Windows-порта до полной нативной сборки и инсталлятора, живую аппаратную приёмку на новых шасси и дальнейшие архитектурные этапы) перенесены в единый мастер-план [`docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md`](../architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md):
 - [ ] Живая системная и аппаратная приёмка Linux-релиза (clean install / `post_upgrade` / downgrade drill, 24–72 ч soak-тест, `uwcc-dkms` install/rollback на целевом железе).
 - [ ] Завершение Windows-порта (`M15` post-v1.0): Unix-гейтинг `nix` и Linux-модулей в `crates/ucc-hardware/src/lib.rs`, `uccd` и `ucc-desktop`, живой WinRT BLE dispatcher, нативный Windows-трей (`Shell_NotifyIconW`), Named Pipe клиент в `ucc-gui` и инсталлятор MSI/WiX/winget.
 - [ ] Отложено на сообщество (`Deferred`): X11 session refresh adapter (`M9.5`).
