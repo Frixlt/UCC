@@ -1,0 +1,1115 @@
+schema_version = 1
+integration_sha = "e46bfb7584cc36dfe7ff68ba95b027bc1222b181"
+owner_scope = "Обязательные требования v1.2.0 GA и v2.0.0 GA. No-Go сохраняет требование и блокирует GA."
+decision = "proposed_for_ratification"
+
+[[requirement]]
+id = "M16.CORE"
+requirement = "Выделить production reducers и фасад M16 без переноса скрытого глобального владельца."
+adr = ["ADR-07"]
+component = "ucc-daemon-core"
+release = "1.2.0"
+dependencies = []
+invariants = ["C01","C02","C04"]
+acceptance_tests = ["M16.CORE-AC01 · Все мутации идут через один typed admission; DI использует те же reducers в Mode A и B."]
+verification_method = "contract regression + isolated native integration"
+evidence = ["FINAL_ROADMAP.md#g-process","https://github.com/Frixlt/UCC/blob/d21f5fa0bea5839b1c2a73b650f8a546dffa6625/docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md#L268-L275"]
+evidence_status = "required"
+status = "open"
+gate = "G-PROCESS"
+
+[[requirement]]
+id = "M16.STATE"
+requirement = "Раздельные Desired, Applied и Observed, domain revisions, startup priming и read-your-writes."
+adr = ["ADR-08"]
+component = "StateStore"
+release = "1.2.0"
+dependencies = []
+invariants = ["C05"]
+acceptance_tests = ["M16.STATE-AC01 · Одновременные чтения не видят half commit; receipt согласован с published revision."]
+verification_method = "contract regression + isolated native integration"
+evidence = ["FINAL_ROADMAP.md#g-process","https://github.com/Frixlt/UCC/blob/d21f5fa0bea5839b1c2a73b650f8a546dffa6625/docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md#L268-L275"]
+evidence_status = "required"
+status = "open"
+gate = "G-PROCESS"
+
+[[requirement]]
+id = "M16.PORTS"
+requirement = "Ввести три времени, deadlines, cancellation, reauth и late completions."
+adr = ["ADR-15a"]
+component = "ExecutionPorts"
+release = "1.2.0"
+dependencies = []
+invariants = ["C01","C04","C08"]
+acceptance_tests = ["M16.PORTS-AC01 · Проверены suspend/reboot/clock rollback и каждый late/duplicate исход."]
+verification_method = "contract regression + isolated native integration"
+evidence = ["FINAL_ROADMAP.md#g-process","https://github.com/Frixlt/UCC/blob/d21f5fa0bea5839b1c2a73b650f8a546dffa6625/docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md#L268-L275"]
+evidence_status = "required"
+status = "open"
+gate = "G-PROCESS"
+
+[[requirement]]
+id = "M16.ARBITER"
+requirement = "Арбитраж физических доменов, независимый P0 и 5 уровней P0–P4."
+adr = ["ADR-09"]
+component = "HardwareArbiter"
+release = "1.2.0"
+dependencies = ["M16.PORTS"]
+invariants = ["C01","C02","C03"]
+acceptance_tests = ["M16.ARBITER-AC01 · Таблица переходов проверена, общий физический ресурс не имеет двух писателей."]
+verification_method = "bounded model + driver/HIL"
+evidence = ["FINAL_ROADMAP.md#g-fence","https://github.com/Frixlt/UCC/blob/d21f5fa0bea5839b1c2a73b650f8a546dffa6625/docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md#L268-L275"]
+evidence_status = "required"
+status = "open"
+gate = "G-FENCE"
+
+[[requirement]]
+id = "M16.TRANS"
+requirement = "Saga, durable intent/outcome, условная компенсация, reconciliation."
+adr = ["ADR-10"]
+component = "ProfileTxEngine"
+release = "1.2.0"
+dependencies = ["M16.ARBITER"]
+invariants = ["C04","C05"]
+acceptance_tests = ["M16.TRANS-AC01 · Crash на всех границах, ENOSPC и неизвестная компенсация сохраняют fence."]
+verification_method = "contract regression + isolated native integration"
+evidence = ["FINAL_ROADMAP.md#g-journal","https://github.com/Frixlt/UCC/blob/d21f5fa0bea5839b1c2a73b650f8a546dffa6625/docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md#L268-L275"]
+evidence_status = "required"
+status = "open"
+gate = "G-JOURNAL"
+
+[[requirement]]
+id = "M16.LEASES"
+requirement = "SessionBound и ExplicitOrProfileBound leases с квотами и приоритетами."
+adr = ["ADR-11"]
+component = "LeaseManager"
+release = "1.2.0"
+dependencies = []
+invariants = ["C02","C06","C12"]
+acceptance_tests = ["M16.LEASES-AC01 · Двухсессионный logout/priority/reconnect тест не восстанавливает старый lease."]
+verification_method = "contract regression + isolated native integration"
+evidence = ["FINAL_ROADMAP.md#g-process","https://github.com/Frixlt/UCC/blob/d21f5fa0bea5839b1c2a73b650f8a546dffa6625/docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md#L268-L275"]
+evidence_status = "required"
+status = "open"
+gate = "G-PROCESS"
+
+[[requirement]]
+id = "M16.IPC"
+requirement = "Сохранить текущие 130 методов и 7 сигналов двух Linux имён; добавить четыре M16 метода."
+adr = ["ADR-12"]
+component = "ucc-contracts"
+release = "1.2.0"
+dependencies = []
+invariants = ["C06"]
+acceptance_tests = ["M16.IPC-AC01 · Machine-readable golden signatures и native client совместимость для обоих имён."]
+verification_method = "contract regression + isolated native integration"
+evidence = ["FINAL_ROADMAP.md#g-process","https://github.com/Frixlt/UCC/blob/d21f5fa0bea5839b1c2a73b650f8a546dffa6625/docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md#L268-L275"]
+evidence_status = "required"
+status = "open"
+gate = "G-PROCESS"
+
+[[requirement]]
+id = "M16.LINUX-DEADMAN"
+requirement = "Kernel Dead-Man, Claim и heartbeat, PM и protected UAPI."
+adr = ["ADR-16"]
+component = "uwcc-rs"
+release = "1.2.0"
+dependencies = ["M16.ARBITER"]
+invariants = ["C01","C03"]
+acceptance_tests = ["M16.LINUX-DEADMAN-AC01 · Manual и возврат auto доказаны при kill/stall/suspend с legacy upgrade matrix."]
+verification_method = "Linux kernel + physical HIL"
+evidence = ["FINAL_ROADMAP.md#g-linux-fan","https://github.com/Frixlt/UCC/blob/d21f5fa0bea5839b1c2a73b650f8a546dffa6625/docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md#L268-L275"]
+evidence_status = "required"
+status = "open"
+gate = "G-LINUX-FAN"
+
+[[requirement]]
+id = "M16.WIN-PREVIEW-SAFETY"
+requirement = "До Windows GA аппаратный backend защищает manual capability по подтверждённому fail-safe."
+adr = ["ADR-16"]
+component = "Windows backend"
+release = "1.2.0"
+dependencies = ["M16.IPC"]
+invariants = ["C01","C03"]
+acceptance_tests = ["M16.WIN-PREVIEW-SAFETY-AC01 · Без автономной защиты API и capability объявляют отказ, E2E Windows работает на fixture."]
+verification_method = "native Windows guest"
+evidence = ["FINAL_ROADMAP.md#g-win-vm","https://github.com/Frixlt/UCC/blob/d21f5fa0bea5839b1c2a73b650f8a546dffa6625/docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md#L268-L275"]
+evidence_status = "required"
+status = "open"
+gate = "G-WIN-VM"
+
+[[requirement]]
+id = "M16.MIGRATE"
+requirement = "Обратимая миграция v1.0 ↔ v1.2 с явным downgrade."
+adr = ["ADR-17"]
+component = "ucc-config"
+release = "1.2.0"
+dependencies = ["M16.ARBITER"]
+invariants = ["C05"]
+acceptance_tests = ["M16.MIGRATE-AC01 · Установка и откат при torn journal не запускают старого writer со stale права."]
+verification_method = "contract regression + isolated native integration"
+evidence = ["FINAL_ROADMAP.md#g-journal","https://github.com/Frixlt/UCC/blob/d21f5fa0bea5839b1c2a73b650f8a546dffa6625/docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md#L268-L275"]
+evidence_status = "required"
+status = "open"
+gate = "G-JOURNAL"
+
+[[requirement]]
+id = "M16.CLI"
+requirement = "Сохранить ucc-cli run для Steam, profile set --for, export/import между Linux/Win11, reset/safe-mode, doctor и bugreport."
+adr = ["ADR-12"]
+component = "ucc-cli"
+release = "1.2.0"
+dependencies = []
+invariants = ["C06","C05"]
+acceptance_tests = ["M16.CLI-AC01 · Game process lifetime, Linux/Windows config roundtrip и redacted bugreport."]
+verification_method = "contract regression + isolated native integration"
+evidence = ["FINAL_ROADMAP.md#g-process","https://github.com/Frixlt/UCC/blob/d21f5fa0bea5839b1c2a73b650f8a546dffa6625/docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md#L268-L275"]
+evidence_status = "required"
+status = "open"
+gate = "G-PROCESS"
+
+[[requirement]]
+id = "STAND.MODE-A"
+requirement = "Детерминированный Mode A с multirate scheduler, stable tie-break, RNG и boot time."
+adr = ["ADR-15b"]
+component = "SimRuntime"
+release = "1.2.0"
+dependencies = ["M16.PORTS"]
+invariants = ["C08","C09"]
+acceptance_tests = ["STAND.MODE-A-AC01 · Byte identical golden for x86_64/aarch64, bounds и Zeno case."]
+verification_method = "contract regression + isolated native integration"
+evidence = ["FINAL_ROADMAP.md#g-num","https://github.com/Frixlt/UCC/blob/d21f5fa0bea5839b1c2a73b650f8a546dffa6625/docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md#L268-L275"]
+evidence_status = "required"
+status = "open"
+gate = "G-NUM"
+
+[[requirement]]
+id = "STAND.MODE-B"
+requirement = "Реальный конкурентный Mode B, настоящие threads/processes и IPC."
+adr = ["ADR-15b"]
+component = "Native runner"
+release = "1.2.0"
+dependencies = []
+invariants = ["C01","C06","C11"]
+acceptance_tests = ["STAND.MODE-B-AC01 · SIGKILL, starvation/liveness, real process interleavings и positive witness."]
+verification_method = "contract regression + isolated native integration"
+evidence = ["FINAL_ROADMAP.md#g-process","https://github.com/Frixlt/UCC/blob/d21f5fa0bea5839b1c2a73b650f8a546dffa6625/docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md#L268-L275"]
+evidence_status = "required"
+status = "open"
+gate = "G-PROCESS"
+
+[[requirement]]
+id = "STAND.MODE-C"
+requirement = "Hardware-in-the-Loop Mode C, подписанные результаты и применимость SKU."
+adr = ["ADR-18"]
+component = "HIL Runner"
+release = "1.2.0"
+dependencies = ["STAND.ORACLE"]
+invariants = ["C03","C10","C11","C13"]
+acceptance_tests = ["STAND.MODE-C-AC01 · Independent instruments, verified fixtures и комбинированные отказные тесты на обеих ОС."]
+verification_method = "HIL"
+evidence = ["FINAL_ROADMAP.md#g-hil","https://github.com/Frixlt/UCC/blob/d21f5fa0bea5839b1c2a73b650f8a546dffa6625/docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md#L268-L275"]
+evidence_status = "required"
+status = "open"
+gate = "G-HIL"
+
+[[requirement]]
+id = "STAND.TIER0"
+requirement = "Tier 0 scripted EC и faultable bus."
+adr = ["ADR-15b"]
+component = "Scripted EC"
+release = "1.2.0"
+dependencies = ["STAND.MODE-A"]
+invariants = ["C08","C11"]
+acceptance_tests = ["STAND.TIER0-AC01 · Positive action, unknown effect, reproducible scripted trace."]
+verification_method = "contract regression + isolated native integration"
+evidence = ["FINAL_ROADMAP.md#g-sim","https://github.com/Frixlt/UCC/blob/d21f5fa0bea5839b1c2a73b650f8a546dffa6625/docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md#L268-L275"]
+evidence_status = "required"
+status = "open"
+gate = "G-SIM"
+
+[[requirement]]
+id = "STAND.TIER1"
+requirement = "Tier 1 поведенческая EC модель с видимыми clocks и MMIO semantics."
+adr = ["ADR-18"]
+component = "SoC behavioral model"
+release = "1.2.0"
+dependencies = ["STAND.MODE-A"]
+invariants = ["C08","C10","C11"]
+acceptance_tests = ["STAND.TIER1-AC01 · Independent corpus отличает Tier 1 от DUT-generated predicates, drift reported."]
+verification_method = "contract regression + isolated native integration"
+evidence = ["FINAL_ROADMAP.md#g-sim","https://github.com/Frixlt/UCC/blob/d21f5fa0bea5839b1c2a73b650f8a546dffa6625/docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md#L268-L275"]
+evidence_status = "required"
+status = "open"
+gate = "G-SIM"
+
+[[requirement]]
+id = "STAND.TIER2"
+requirement = "Tier 2 реально исполняет целевой OEM IT5571 image."
+adr = ["ADR-18"]
+component = "IT5571 ISA/SoC/board VM"
+release = "1.2.0"
+dependencies = ["STAND.TIER1"]
+invariants = ["C08","C09","C10"]
+acceptance_tests = ["STAND.TIER2-AC01 · Exact digest reaches OEM boot milestones and matches HIL under bounded I/O uncertainty."]
+verification_method = "OEM image / HIL differential"
+evidence = ["FINAL_ROADMAP.md#g-it5571","https://github.com/Frixlt/UCC/blob/d21f5fa0bea5839b1c2a73b650f8a546dffa6625/docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md#L268-L275"]
+evidence_status = "required"
+status = "open"
+gate = "G-IT5571"
+
+[[requirement]]
+id = "STAND.INGEST"
+requirement = "Изолированное получение OEM input с identity, digest и provenance, без распространения образа."
+adr = ["ADR-18"]
+component = "Firmware Ingest"
+release = "1.2.0"
+dependencies = []
+invariants = ["C07","C10"]
+acceptance_tests = ["STAND.INGEST-AC01 · Bounded parsers, sandbox audit и provenance связывают source с tuple."]
+verification_method = "repository + hardware evidence review"
+evidence = ["FINAL_ROADMAP.md#g-e6","https://github.com/Frixlt/UCC/blob/d21f5fa0bea5839b1c2a73b650f8a546dffa6625/docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md#L268-L275"]
+evidence_status = "required"
+status = "open"
+gate = "G-E6"
+
+[[requirement]]
+id = "STAND.ANALYZE"
+requirement = "Анализ CFG/banks/MMIO с явными unknowns."
+adr = ["ADR-18"]
+component = "Firmware Analyze"
+release = "1.2.0"
+dependencies = ["STAND.INGEST"]
+invariants = ["C07","C10"]
+acceptance_tests = ["STAND.ANALYZE-AC01 · Corpus с indirect/interrupt paths и unknown critical effects блокирует promotion."]
+verification_method = "repository + hardware evidence review"
+evidence = ["FINAL_ROADMAP.md#g-e6","https://github.com/Frixlt/UCC/blob/d21f5fa0bea5839b1c2a73b650f8a546dffa6625/docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md#L268-L275"]
+evidence_status = "required"
+status = "open"
+gate = "G-E6"
+
+[[requirement]]
+id = "STAND.VERIFY"
+requirement = "Verify сопоставляет статические утверждения, runtime и независимые наблюдения."
+adr = ["ADR-18"]
+component = "Firmware Verify"
+release = "1.2.0"
+dependencies = ["STAND.INGEST"]
+invariants = ["C10","C11"]
+acceptance_tests = ["STAND.VERIFY-AC01 · Неполный источник не повышает confidence; независимый holdout."]
+verification_method = "repository + hardware evidence review"
+evidence = ["FINAL_ROADMAP.md#g-e6","https://github.com/Frixlt/UCC/blob/d21f5fa0bea5839b1c2a73b650f8a546dffa6625/docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md#L268-L275"]
+evidence_status = "required"
+status = "open"
+gate = "G-E6"
+
+[[requirement]]
+id = "STAND.SPEC"
+requirement = "Версионированный HardwareSpec и проверяемый codegen."
+adr = ["ADR-18"]
+component = "HardwareSpec and Codegen"
+release = "1.2.0"
+dependencies = ["STAND.INGEST"]
+invariants = ["C10","C11"]
+acceptance_tests = ["STAND.SPEC-AC01 · Deterministic zero-diff generation, unknown critical blocks write."]
+verification_method = "repository + hardware evidence review"
+evidence = ["FINAL_ROADMAP.md#g-e6","https://github.com/Frixlt/UCC/blob/d21f5fa0bea5839b1c2a73b650f8a546dffa6625/docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md#L268-L275"]
+evidence_status = "required"
+status = "open"
+gate = "G-E6"
+
+[[requirement]]
+id = "STAND.EVIDENCE"
+requirement = "E0–E6 provenance, tuple и аппаратная применимость на capability."
+adr = ["ADR-18"]
+component = "Evidence Graph"
+release = "1.2.0"
+dependencies = ["STAND.INGEST"]
+invariants = ["C10"]
+acceptance_tests = ["STAND.EVIDENCE-AC01 · Две аппаратные ревизии без compatible proofs дают разную гранулярность допуска."]
+verification_method = "repository + hardware evidence review"
+evidence = ["FINAL_ROADMAP.md#g-e6","https://github.com/Frixlt/UCC/blob/d21f5fa0bea5839b1c2a73b650f8a546dffa6625/docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md#L268-L275"]
+evidence_status = "required"
+status = "open"
+gate = "G-E6"
+
+[[requirement]]
+id = "STAND.TRUSTED-E6"
+requirement = "Подписанный registry, key rotation/revocation и защита rollback."
+adr = ["ADR-18"]
+component = "Trusted E6 Registry"
+release = "1.2.0"
+dependencies = ["STAND.INGEST"]
+invariants = ["C06","C10"]
+acceptance_tests = ["STAND.TRUSTED-E6-AC01 · Stale/expired/revoked snapshots и downgrade cold boot tests."]
+verification_method = "repository + hardware evidence review"
+evidence = ["FINAL_ROADMAP.md#g-e6","https://github.com/Frixlt/UCC/blob/d21f5fa0bea5839b1c2a73b650f8a546dffa6625/docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md#L268-L275"]
+evidence_status = "required"
+status = "open"
+gate = "G-E6"
+
+[[requirement]]
+id = "STAND.PLANT"
+requirement = "Двусторонняя модель CPU/GPU thermal, батареи, PD, вентиляторов, СЖО, сенсоров и ambient."
+adr = ["ADR-15b"]
+component = "Physical Plant"
+release = "1.2.0"
+dependencies = ["STAND.MODE-A"]
+invariants = ["C08","C11"]
+acceptance_tests = ["STAND.PLANT-AC01 · Energy balance, convergence, causal holds и независимые HIL curves."]
+verification_method = "numerical + calibration / HIL"
+evidence = ["FINAL_ROADMAP.md#g-plant","https://github.com/Frixlt/UCC/blob/d21f5fa0bea5839b1c2a73b650f8a546dffa6625/docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md#L268-L275"]
+evidence_status = "required"
+status = "open"
+gate = "G-PLANT"
+
+[[requirement]]
+id = "STAND.CAL"
+requirement = "Инструмент калибровки, параметрическая идентифицируемость и независимый holdout."
+adr = ["ADR-18"]
+component = "Stand calibration"
+release = "1.2.0"
+dependencies = ["STAND.MODE-A"]
+invariants = ["C08","C11"]
+acceptance_tests = ["STAND.CAL-AC01 · Отчёт повторяет оценку на train; пороги применимы и соблюдены на holdout."]
+verification_method = "numerical + calibration / HIL"
+evidence = ["FINAL_ROADMAP.md#g-plant","https://github.com/Frixlt/UCC/blob/d21f5fa0bea5839b1c2a73b650f8a546dffa6625/docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md#L268-L275"]
+evidence_status = "required"
+status = "open"
+gate = "G-PLANT"
+
+[[requirement]]
+id = "STAND.ENVELOPE"
+requirement = "Uncertainty propagation, деградация охлаждения, correlated sensor failures и envelope."
+adr = ["ADR-18"]
+component = "Adversarial Plant Envelope"
+release = "1.2.0"
+dependencies = ["STAND.MODE-A"]
+invariants = ["C08","C11"]
+acceptance_tests = ["STAND.ENVELOPE-AC01 · Граница applicability и unsafe regimes помечены в trace; OOD даёт Inconclusive."]
+verification_method = "numerical + calibration / HIL"
+evidence = ["FINAL_ROADMAP.md#g-plant","https://github.com/Frixlt/UCC/blob/d21f5fa0bea5839b1c2a73b650f8a546dffa6625/docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md#L268-L275"]
+evidence_status = "required"
+status = "open"
+gate = "G-PLANT"
+
+[[requirement]]
+id = "STAND.ORACLE"
+requirement = "Независимый safety oracle, пять verdict с source lineage."
+adr = ["ADR-18"]
+component = "Independent Safety Oracle"
+release = "1.2.0"
+dependencies = ["STAND.TIER0"]
+invariants = ["C03","C10","C11"]
+acceptance_tests = ["STAND.ORACLE-AC01 · Independent seeded regresses, null-execution, critical gaps и missing witness не дают Pass."]
+verification_method = "contract regression + isolated native integration"
+evidence = ["FINAL_ROADMAP.md#g-oracle","https://github.com/Frixlt/UCC/blob/d21f5fa0bea5839b1c2a73b650f8a546dffa6625/docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md#L268-L275"]
+evidence_status = "required"
+status = "open"
+gate = "G-ORACLE"
+
+[[requirement]]
+id = "STAND.FAULTS"
+requirement = "Fault Injection, исторический bug corpus и combined faults."
+adr = ["ADR-18"]
+component = "Fault Injection"
+release = "1.2.0"
+dependencies = ["STAND.TIER0"]
+invariants = ["C04","C05","C11"]
+acceptance_tests = ["STAND.FAULTS-AC01 · До/после эффекта, ack, persist и loss покрыты; каждая критичная инъекция наблюдается."]
+verification_method = "contract regression + isolated native integration"
+evidence = ["FINAL_ROADMAP.md#g-oracle","https://github.com/Frixlt/UCC/blob/d21f5fa0bea5839b1c2a73b650f8a546dffa6625/docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md#L268-L275"]
+evidence_status = "required"
+status = "open"
+gate = "G-ORACLE"
+
+[[requirement]]
+id = "STAND.REPLAY"
+requirement = "Record/Replay: deterministic A, causal B и observational C."
+adr = ["ADR-15b"]
+component = "Record/Replay"
+release = "1.2.0"
+dependencies = ["M16.PORTS"]
+invariants = ["C08","C09","C11"]
+acceptance_tests = ["STAND.REPLAY-AC01 · Roundtrip и missing trace marker, verified lineage на каждом виде replay."]
+verification_method = "contract regression + isolated native integration"
+evidence = ["FINAL_ROADMAP.md#g-num","https://github.com/Frixlt/UCC/blob/d21f5fa0bea5839b1c2a73b650f8a546dffa6625/docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md#L268-L275"]
+evidence_status = "required"
+status = "open"
+gate = "G-NUM"
+
+[[requirement]]
+id = "STAND.SNAPSHOT"
+requirement = "Checkpoint сохраняет causal/durable frontier и versioned format."
+adr = ["ADR-15b"]
+component = "WorldSnapshot"
+release = "1.2.0"
+dependencies = ["M16.PORTS"]
+invariants = ["C08","C09"]
+acceptance_tests = ["STAND.SNAPSHOT-AC01 · Restored replay digest равен прямому прогону с pending virtual effects."]
+verification_method = "contract regression + isolated native integration"
+evidence = ["FINAL_ROADMAP.md#g-num","https://github.com/Frixlt/UCC/blob/d21f5fa0bea5839b1c2a73b650f8a546dffa6625/docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md#L268-L275"]
+evidence_status = "required"
+status = "open"
+gate = "G-NUM"
+
+[[requirement]]
+id = "STAND.TIME-TRAVEL"
+requirement = "Time Travel и branching в Mode A."
+adr = ["ADR-15b"]
+component = "Time Travel"
+release = "1.2.0"
+dependencies = ["M16.PORTS"]
+invariants = ["C08","C09"]
+acceptance_tests = ["STAND.TIME-TRAVEL-AC01 · Seek/branch с отличным lineage, контроль устаревших events и seeds."]
+verification_method = "contract regression + isolated native integration"
+evidence = ["FINAL_ROADMAP.md#g-num","https://github.com/Frixlt/UCC/blob/d21f5fa0bea5839b1c2a73b650f8a546dffa6625/docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md#L268-L275"]
+evidence_status = "required"
+status = "open"
+gate = "G-NUM"
+
+[[requirement]]
+id = "STAND.TRACE"
+requirement = "Версионированный SimTrace, opt-in ≤256 KiB Black-Box, TraceGap."
+adr = ["ADR-18"]
+component = "SimTrace Black-Box"
+release = "1.2.0"
+dependencies = ["STAND.MODE-A"]
+invariants = ["C07","C09","C11"]
+acceptance_tests = ["STAND.TRACE-AC01 · Ограничение памяти и private данные; переполнение отмечено в trace."]
+verification_method = "contract regression + isolated native integration"
+evidence = ["FINAL_ROADMAP.md#g-sim","https://github.com/Frixlt/UCC/blob/d21f5fa0bea5839b1c2a73b650f8a546dffa6625/docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md#L268-L275"]
+evidence_status = "required"
+status = "open"
+gate = "G-SIM"
+
+[[requirement]]
+id = "STAND.DIFF"
+requirement = "Сравнить baseline и M16 с нормализацией исходов и независимым правилом."
+adr = ["ADR-18"]
+component = "Version Differential Runner"
+release = "1.2.0"
+dependencies = ["STAND.TIER0"]
+invariants = ["C09","C11"]
+acceptance_tests = ["STAND.DIFF-AC01 · Положительный witness и drift cohort, известный баг исправляется через scoped allowlist."]
+verification_method = "contract regression + isolated native integration"
+evidence = ["FINAL_ROADMAP.md#g-oracle","https://github.com/Frixlt/UCC/blob/d21f5fa0bea5839b1c2a73b650f8a546dffa6625/docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md#L268-L275"]
+evidence_status = "required"
+status = "open"
+gate = "G-ORACLE"
+
+[[requirement]]
+id = "STAND.COVERAGE"
+requirement = "Coverage по EC tiers, причинным переходам, safety и численной модели."
+adr = ["ADR-18"]
+component = "Model Coverage"
+release = "1.2.0"
+dependencies = ["STAND.TIER0"]
+invariants = ["C08","C11"]
+acceptance_tests = ["STAND.COVERAGE-AC01 · Unknown, infeasible и missing coverage различаются, mutation проверяет смысл."]
+verification_method = "contract regression + isolated native integration"
+evidence = ["FINAL_ROADMAP.md#g-oracle","https://github.com/Frixlt/UCC/blob/d21f5fa0bea5839b1c2a73b650f8a546dffa6625/docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md#L268-L275"]
+evidence_status = "required"
+status = "open"
+gate = "G-ORACLE"
+
+[[requirement]]
+id = "STAND.LINUX"
+requirement = "Linux full-stack E2E: настоящий IPC, service PM и policy."
+adr = ["ADR-18"]
+component = "Linux full-stack guest"
+release = "1.2.0"
+dependencies = ["M16.LINUX-DEADMAN"]
+invariants = ["C06","C07","C11"]
+acceptance_tests = ["STAND.LINUX-AC01 · Private bus, реальные Polkit/session users, driver fixture end to end."]
+verification_method = "actual driver-in-VM"
+evidence = ["FINAL_ROADMAP.md#g-linux-vm","https://github.com/Frixlt/UCC/blob/d21f5fa0bea5839b1c2a73b650f8a546dffa6625/docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md#L268-L275"]
+evidence_status = "required"
+status = "open"
+gate = "G-LINUX-VM"
+
+[[requirement]]
+id = "STAND.WINDOWS"
+requirement = "Windows full-stack E2E: настоящий SCM, native Pipe, sessions и UI/CLI."
+adr = ["ADR-06"]
+component = "Windows full-stack guest"
+release = "1.2.0"
+dependencies = ["M16.IPC"]
+invariants = ["C03","C06","C07","C11"]
+acceptance_tests = ["STAND.WINDOWS-AC01 · Start/stop/restart, logon/lock/S0ix fixture и native service auth."]
+verification_method = "native Windows guest"
+evidence = ["FINAL_ROADMAP.md#g-win-vm","https://github.com/Frixlt/UCC/blob/d21f5fa0bea5839b1c2a73b650f8a546dffa6625/docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md#L268-L275"]
+evidence_status = "required"
+status = "open"
+gate = "G-WIN-VM"
+
+[[requirement]]
+id = "STAND.DRIVER"
+requirement = "Запустить настоящий uwcc-rs и C shim в гостевом kernel через virtual EC/AML."
+adr = ["ADR-16"]
+component = "Driver-in-VM"
+release = "1.2.0"
+dependencies = ["M16.LINUX-DEADMAN"]
+invariants = ["C01","C03","C07","C11"]
+acceptance_tests = ["STAND.DRIVER-AC01 · Guest module реально probes, handles ioctl, WMI and PM with independent observations."]
+verification_method = "actual driver-in-VM"
+evidence = ["FINAL_ROADMAP.md#g-linux-vm","https://github.com/Frixlt/UCC/blob/d21f5fa0bea5839b1c2a73b650f8a546dffa6625/docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md#L268-L275"]
+evidence_status = "required"
+status = "open"
+gate = "G-LINUX-VM"
+
+[[requirement]]
+id = "STAND.ISOLATION"
+requirement = "Поддержать Trait, Isolated ABI, Full OS VM, Driver-in-VM и HIL."
+adr = ["ADR-18"]
+component = "OS virtualization"
+release = "1.2.0"
+dependencies = ["M16.LINUX-DEADMAN"]
+invariants = ["C07","C11"]
+acceptance_tests = ["STAND.ISOLATION-AC01 · Доказательства различают уровни; fixture tools не имеют host devices; no implicit fallback."]
+verification_method = "actual driver-in-VM"
+evidence = ["FINAL_ROADMAP.md#g-linux-vm","https://github.com/Frixlt/UCC/blob/d21f5fa0bea5839b1c2a73b650f8a546dffa6625/docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md#L268-L275"]
+evidence_status = "required"
+status = "open"
+gate = "G-LINUX-VM"
+
+[[requirement]]
+id = "STAND.PM"
+requirement = "Различать S0, S0ix, S3, S4, S5, G3 с применимостью платформы."
+adr = ["ADR-16"]
+component = "OS power models"
+release = "1.2.0"
+dependencies = ["STAND.ORACLE"]
+invariants = ["C02","C03","C11"]
+acceptance_tests = ["STAND.PM-AC01 · Native or HIL witnesses каждой поддерживаемой пары, неизвестное маркируется."]
+verification_method = "HIL"
+evidence = ["FINAL_ROADMAP.md#g-hil","https://github.com/Frixlt/UCC/blob/d21f5fa0bea5839b1c2a73b650f8a546dffa6625/docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md#L268-L275"]
+evidence_status = "required"
+status = "open"
+gate = "G-HIL"
+
+[[requirement]]
+id = "STAND.PERIPH"
+requirement = "Виртуальная HID/input/BLE периферия с воспроизводимыми faults."
+adr = ["ADR-18"]
+component = "Virtual peripheral"
+release = "1.2.0"
+dependencies = ["M16.ARBITER"]
+invariants = ["C07","C11","C12"]
+acceptance_tests = ["STAND.PERIPH-AC01 · Plug/unplug, overflow и reconnect отражаются независимо на обеих ОС."]
+verification_method = "native workload + HIL"
+evidence = ["FINAL_ROADMAP.md#g-input","https://github.com/Frixlt/UCC/blob/d21f5fa0bea5839b1c2a73b650f8a546dffa6625/docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md#L268-L275"]
+evidence_status = "required"
+status = "open"
+gate = "G-INPUT"
+
+[[requirement]]
+id = "STAND.INPUT"
+requirement = "Обработка входа до 8000 Hz в стенде."
+adr = ["ADR-13"]
+component = "Input Data Plane"
+release = "1.2.0"
+dependencies = ["M16.ARBITER"]
+invariants = ["C12"]
+acceptance_tests = ["STAND.INPUT-AC01 · 600 s заданной нагрузки с seq, tail latency, loss, release recovery и P0 измерением."]
+verification_method = "native workload + HIL"
+evidence = ["FINAL_ROADMAP.md#g-input","https://github.com/Frixlt/UCC/blob/d21f5fa0bea5839b1c2a73b650f8a546dffa6625/docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md#L268-L275"]
+evidence_status = "required"
+status = "open"
+gate = "G-INPUT"
+
+[[requirement]]
+id = "STAND.GUI"
+requirement = "Интерактивный графический Rust UI стенда, visual state, playback и controls."
+adr = ["ADR-14"]
+component = "Stand Rust graphical GUI"
+release = "1.2.0"
+dependencies = ["M16.IPC"]
+invariants = ["C07","C09","C13"]
+acceptance_tests = ["STAND.GUI-AC01 · GUI запускает Mode A и B fixture, seek and inspect; no direct host device I/O."]
+verification_method = "contract regression + isolated native integration"
+evidence = ["FINAL_ROADMAP.md#g-gui","https://github.com/Frixlt/UCC/blob/d21f5fa0bea5839b1c2a73b650f8a546dffa6625/docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md#L268-L275"]
+evidence_status = "required"
+status = "open"
+gate = "G-GUI"
+
+[[requirement]]
+id = "STAND.TUI"
+requirement = "Интерактивный TUI стенда."
+adr = ["ADR-14"]
+component = "Stand TUI"
+release = "1.2.0"
+dependencies = ["M16.IPC"]
+invariants = ["C07","C09"]
+acceptance_tests = ["STAND.TUI-AC01 · Start/pause/replay и корректное восстановление terminal при отказе."]
+verification_method = "contract regression + isolated native integration"
+evidence = ["FINAL_ROADMAP.md#g-gui","https://github.com/Frixlt/UCC/blob/d21f5fa0bea5839b1c2a73b650f8a546dffa6625/docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md#L268-L275"]
+evidence_status = "required"
+status = "open"
+gate = "G-GUI"
+
+[[requirement]]
+id = "STAND.INTEGRATION"
+requirement = "Полная интеграция стенда с production core M16."
+adr = ["ADR-07"]
+component = "Stand and M16"
+release = "1.2.0"
+dependencies = ["STAND.MODE-A"]
+invariants = ["C01","C06","C08","C11"]
+acceptance_tests = ["STAND.INTEGRATION-AC01 · Reference scenarios use identical production reducer artifact/contract."]
+verification_method = "contract regression + isolated native integration"
+evidence = ["FINAL_ROADMAP.md#g-sim","https://github.com/Frixlt/UCC/blob/d21f5fa0bea5839b1c2a73b650f8a546dffa6625/docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md#L268-L275"]
+evidence_status = "required"
+status = "open"
+gate = "G-SIM"
+
+[[requirement]]
+id = "STAND.GRAPH"
+requirement = "Исключить sim-only зависимости из production graph."
+adr = ["ADR-18"]
+component = "Cargo workspaces"
+release = "1.2.0"
+dependencies = []
+invariants = ["C07","C13"]
+acceptance_tests = ["STAND.GRAPH-AC01 · Root lock и runtime link graph production без tools crates."]
+verification_method = "reproducibility / native packages"
+evidence = ["FINAL_ROADMAP.md#g-release","https://github.com/Frixlt/UCC/blob/d21f5fa0bea5839b1c2a73b650f8a546dffa6625/docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md#L268-L275"]
+evidence_status = "required"
+status = "open"
+gate = "G-RELEASE"
+
+[[requirement]]
+id = "STAND.TOOLS"
+requirement = "Property/model/loom, fuzz и meaningful mutation вне root, архпроверки и baseline."
+adr = ["ADR-18"]
+component = "CI and test evidence"
+release = "1.2.0"
+dependencies = []
+invariants = ["C11","C13"]
+acceptance_tests = ["STAND.TOOLS-AC01 · Positive coverage, seeded cases, actual required exact SHA jobs with scoped performance baseline."]
+verification_method = "reproducibility / native packages"
+evidence = ["FINAL_ROADMAP.md#g-release","https://github.com/Frixlt/UCC/blob/d21f5fa0bea5839b1c2a73b650f8a546dffa6625/docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md#L268-L275"]
+evidence_status = "required"
+status = "open"
+gate = "G-RELEASE"
+
+[[requirement]]
+id = "STAND.CANARY"
+requirement = "Canary opt-in и восстановление, cargo-vet, подпись, no missing HIL."
+adr = ["ADR-18"]
+component = "Release promotion"
+release = "1.2.0"
+dependencies = []
+invariants = ["C05","C10","C13"]
+acceptance_tests = ["STAND.CANARY-AC01 · 7 суток в предусмотренном cohort; artifact digest привязан к принятому evidence."]
+verification_method = "reproducibility / native packages"
+evidence = ["FINAL_ROADMAP.md#g-release","https://github.com/Frixlt/UCC/blob/d21f5fa0bea5839b1c2a73b650f8a546dffa6625/docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md#L268-L275"]
+evidence_status = "required"
+status = "open"
+gate = "G-RELEASE"
+
+[[requirement]]
+id = "V2.GUI.RUST"
+requirement = "Полная production GUI на Rust, вывод C++/Qt6."
+adr = ["ADR-14"]
+component = "ucc-gui"
+release = "2.0.0"
+dependencies = ["M16.IPC"]
+invariants = ["C06","C13"]
+acceptance_tests = ["V2.GUI.RUST-AC01 · Фактические пакеты пяти платформ проходят runtime link и parity checks."]
+verification_method = "contract regression + isolated native integration"
+evidence = ["FINAL_ROADMAP.md#g-gui","https://github.com/Frixlt/UCC/blob/4972b93a3c67debe75393bc3bcd5ae9774e0f749/docs/architecture/ROADMAP_V1_TO_V2.md#L197-L204"]
+evidence_status = "required"
+status = "open"
+gate = "G-GUI"
+
+[[requirement]]
+id = "V2.GUI.EDITORS"
+requirement = "Сохранить 10 страниц, RGB клавиатуру 1:1, fan/pump editors, графики, read-only preview."
+adr = ["ADR-14"]
+component = "Rust GUI"
+release = "2.0.0"
+dependencies = ["M16.IPC"]
+invariants = ["C06","C13"]
+acceptance_tests = ["V2.GUI.EDITORS-AC01 · 1.0–2.0x и led полностью совпадают; Min-Max-Last и gaps сохраняются, hidden redraw stopped."]
+verification_method = "contract regression + isolated native integration"
+evidence = ["FINAL_ROADMAP.md#g-gui","https://github.com/Frixlt/UCC/blob/4972b93a3c67debe75393bc3bcd5ae9774e0f749/docs/architecture/ROADMAP_V1_TO_V2.md#L197-L204"]
+evidence_status = "required"
+status = "open"
+gate = "G-GUI"
+
+[[requirement]]
+id = "V2.GUI.UX"
+requirement = "RU/EN, Light/Dark/Auto, accessibility, IME, multi-monitor, hotplug и resync."
+adr = ["ADR-14"]
+component = "Rust GUI"
+release = "2.0.0"
+dependencies = ["M16.IPC"]
+invariants = ["C06","C13"]
+acceptance_tests = ["V2.GUI.UX-AC01 · Двенадцать исторических acceptance критериев на Wayland/X11/Win11 и импорт Qt settings."]
+verification_method = "contract regression + isolated native integration"
+evidence = ["FINAL_ROADMAP.md#g-gui","https://github.com/Frixlt/UCC/blob/4972b93a3c67debe75393bc3bcd5ae9774e0f749/docs/architecture/ROADMAP_V1_TO_V2.md#L197-L204"]
+evidence_status = "required"
+status = "open"
+gate = "G-GUI"
+
+[[requirement]]
+id = "V2.GUI.PLUGIN"
+requirement = "Declarative extensions и Plugin Manager с атрибуцией, квотами, управлением доверия и quarantine."
+adr = ["ADR-13"]
+component = "Declarative GUI and manager"
+release = "2.0.0"
+dependencies = ["M16.IPC"]
+invariants = ["C06","C07","C13"]
+acceptance_tests = ["V2.GUI.PLUGIN-AC01 · Valid schema render, denied action cannot reach hardware and manager can revoke."]
+verification_method = "contract regression + isolated native integration"
+evidence = ["FINAL_ROADMAP.md#g-plugin","https://github.com/Frixlt/UCC/blob/4972b93a3c67debe75393bc3bcd5ae9774e0f749/docs/architecture/ROADMAP_V1_TO_V2.md#L197-L204"]
+evidence_status = "required"
+status = "open"
+gate = "G-PLUGIN"
+
+[[requirement]]
+id = "V2.WINDOWS.L6"
+requirement = "Полноценный Windows GA L6 с SCM/Named Pipe, tray, session agent и Modern Standby."
+adr = ["ADR-06"]
+component = "Windows Service and adapters"
+release = "2.0.0"
+dependencies = ["STAND.WINDOWS","V2.WIN.FAN"]
+invariants = ["C02","C03","C06","C13"]
+acceptance_tests = ["V2.WINDOWS.L6-AC01 · Все 10 критериев Windows L6: install/upgrade/repair/uninstall; fan/CPU/GPU; WMI/HID; MSHybrid/dGPU-only; S0ix; BLE; failure safety; OEM Control Center conflict; UAC; signing."]
+verification_method = "Windows L6 HIL"
+evidence = ["FINAL_ROADMAP.md#g-win-l6","https://github.com/Frixlt/UCC/blob/4972b93a3c67debe75393bc3bcd5ae9774e0f749/docs/architecture/ROADMAP_V1_TO_V2.md#L197-L204"]
+evidence_status = "required"
+status = "open"
+gate = "G-WIN-L6"
+
+[[requirement]]
+id = "V2.WIN.FAN"
+requirement = "Ручное управление вентиляторами с безопасным аппаратным возвратом."
+adr = ["ADR-16"]
+component = "Windows fan control"
+release = "2.0.0"
+dependencies = ["STAND.WINDOWS"]
+invariants = ["C01","C03","C04"]
+acceptance_tests = ["V2.WIN.FAN-AC01 · Native HIL kill/hang/standby на qualified tuple с independent tach/thermal."]
+verification_method = "Windows physical HIL"
+evidence = ["FINAL_ROADMAP.md#g-win-fan","https://github.com/Frixlt/UCC/blob/4972b93a3c67debe75393bc3bcd5ae9774e0f749/docs/architecture/ROADMAP_V1_TO_V2.md#L197-L204"]
+evidence_status = "required"
+status = "open"
+gate = "G-WIN-FAN"
+
+[[requirement]]
+id = "V2.WIN.HW"
+requirement = "Полная аппаратная поддержка Windows: WMI/HID, display/power, BLE СЖО и NVML/NvAPI."
+adr = ["ADR-06"]
+component = "Windows WMI, HID, VHF, BLE"
+release = "2.0.0"
+dependencies = ["STAND.WINDOWS","V2.WIN.FAN"]
+invariants = ["C01","C03","C06","C12"]
+acceptance_tests = ["V2.WIN.HW-AC01 · Открытые матричные прогоны cold/heat, S0ix, MUX, OEM conflict, BLE drop и pump failsafe."]
+verification_method = "Windows L6 HIL"
+evidence = ["FINAL_ROADMAP.md#g-win-l6","https://github.com/Frixlt/UCC/blob/4972b93a3c67debe75393bc3bcd5ae9774e0f749/docs/architecture/ROADMAP_V1_TO_V2.md#L197-L204"]
+evidence_status = "required"
+status = "open"
+gate = "G-WIN-L6"
+
+[[requirement]]
+id = "V2.WIN.PACKAGE"
+requirement = "Authenticode MSI/EXE/scripts, upgrade/repair/uninstall, ZIP migration и winget."
+adr = ["ADR-17"]
+component = "WiX/MSI/winget"
+release = "2.0.0"
+dependencies = []
+invariants = ["C05","C06","C13"]
+acceptance_tests = ["V2.WIN.PACKAGE-AC01 · Verify trusted timestamp and files; missing dependencies/ACL survive no destructive upgrade."]
+verification_method = "reproducibility / native packages"
+evidence = ["FINAL_ROADMAP.md#g-release","https://github.com/Frixlt/UCC/blob/4972b93a3c67debe75393bc3bcd5ae9774e0f749/docs/architecture/ROADMAP_V1_TO_V2.md#L197-L204"]
+evidence_status = "required"
+status = "open"
+gate = "G-RELEASE"
+
+[[requirement]]
+id = "V2.PLUGIN.HOST"
+requirement = "Plugin Host, resource quotas и crash quarantine."
+adr = ["ADR-13"]
+component = "Plugin Host"
+release = "2.0.0"
+dependencies = ["M16.IPC"]
+invariants = ["C06","C07"]
+acceptance_tests = ["V2.PLUGIN.HOST-AC01 · Isolation matrix Linux/Windows, out-of-budget process does not stall safety."]
+verification_method = "contract regression + isolated native integration"
+evidence = ["FINAL_ROADMAP.md#g-plugin","https://github.com/Frixlt/UCC/blob/4972b93a3c67debe75393bc3bcd5ae9774e0f749/docs/architecture/ROADMAP_V1_TO_V2.md#L197-L204"]
+evidence_status = "required"
+status = "open"
+gate = "G-PLUGIN"
+
+[[requirement]]
+id = "V2.PLUGIN.NATIVE"
+requirement = "Sandboxed NativeProcess runtime."
+adr = ["ADR-13"]
+component = "NativeProcess"
+release = "2.0.0"
+dependencies = ["M16.IPC"]
+invariants = ["C06","C07"]
+acceptance_tests = ["V2.PLUGIN.NATIVE-AC01 · Native permissions before execution, descendant stop and device revoke."]
+verification_method = "contract regression + isolated native integration"
+evidence = ["FINAL_ROADMAP.md#g-plugin","https://github.com/Frixlt/UCC/blob/4972b93a3c67debe75393bc3bcd5ae9774e0f749/docs/architecture/ROADMAP_V1_TO_V2.md#L197-L204"]
+evidence_status = "required"
+status = "open"
+gate = "G-PLUGIN"
+
+[[requirement]]
+id = "V2.PLUGIN.EXTERNAL"
+requirement = "ExternalService runtime с scoped remote principal."
+adr = ["ADR-13"]
+component = "ExternalService"
+release = "2.0.0"
+dependencies = ["M16.IPC"]
+invariants = ["C06","C07"]
+acceptance_tests = ["V2.PLUGIN.EXTERNAL-AC01 · Reconnect/revoke и explicit entitlement, no ambient privileges."]
+verification_method = "contract regression + isolated native integration"
+evidence = ["FINAL_ROADMAP.md#g-plugin","https://github.com/Frixlt/UCC/blob/4972b93a3c67debe75393bc3bcd5ae9774e0f749/docs/architecture/ROADMAP_V1_TO_V2.md#L197-L204"]
+evidence_status = "required"
+status = "open"
+gate = "G-PLUGIN"
+
+[[requirement]]
+id = "V2.PLUGIN.DECL"
+requirement = "Declarative runtime с bounded schema и execution."
+adr = ["ADR-13"]
+component = "Declarative runtime"
+release = "2.0.0"
+dependencies = ["M16.IPC"]
+invariants = ["C06","C07"]
+acceptance_tests = ["V2.PLUGIN.DECL-AC01 · Bounded parser/evaluator, positive authorized action and forbidden one."]
+verification_method = "contract regression + isolated native integration"
+evidence = ["FINAL_ROADMAP.md#g-plugin","https://github.com/Frixlt/UCC/blob/4972b93a3c67debe75393bc3bcd5ae9774e0f749/docs/architecture/ROADMAP_V1_TO_V2.md#L197-L204"]
+evidence_status = "required"
+status = "open"
+gate = "G-PLUGIN"
+
+[[requirement]]
+id = "V2.PLUGIN.WASM"
+requirement = "WasmRuntime с WIT, WASIp2, limits, validated toolchain и local AOT."
+adr = ["ADR-13"]
+component = "WasmRuntime"
+release = "2.0.0"
+dependencies = ["V2.PLUGIN.HOST"]
+invariants = ["C06","C07"]
+acceptance_tests = ["V2.PLUGIN.WASM-AC01 · Native platform prototype with outbound denied by default, hard host timeouts, safe cache/revoke."]
+verification_method = "native sandbox and runtime prototype"
+evidence = ["FINAL_ROADMAP.md#g-wasm","https://github.com/Frixlt/UCC/blob/4972b93a3c67debe75393bc3bcd5ae9774e0f749/docs/architecture/ROADMAP_V1_TO_V2.md#L197-L204"]
+evidence_status = "required"
+status = "open"
+gate = "G-WASM"
+
+[[requirement]]
+id = "V2.PLUGIN.PACKAGES"
+requirement = "Подписанные .uccpkg, трёхуровневый Trust Store, anti-rollback и revocation."
+adr = ["ADR-13"]
+component = "Trust Store and .uccpkg"
+release = "2.0.0"
+dependencies = ["M16.IPC"]
+invariants = ["C07","C10"]
+acceptance_tests = ["V2.PLUGIN.PACKAGES-AC01 · Trust roles, threshold rotation, package activation and offline update negatives."]
+verification_method = "contract regression + isolated native integration"
+evidence = ["FINAL_ROADMAP.md#g-plugin","https://github.com/Frixlt/UCC/blob/4972b93a3c67debe75393bc3bcd5ae9774e0f749/docs/architecture/ROADMAP_V1_TO_V2.md#L197-L204"]
+evidence_status = "required"
+status = "open"
+gate = "G-PLUGIN"
+
+[[requirement]]
+id = "V2.PLUGIN.BROKER"
+requirement = "Device Broker и direct handle для сертифицированных классов."
+adr = ["ADR-13"]
+component = "Device Broker"
+release = "2.0.0"
+dependencies = ["M16.IPC"]
+invariants = ["C01","C06","C07","C12"]
+acceptance_tests = ["V2.PLUGIN.BROKER-AC01 · Lease/drain across crash/sessions; raw handles deny unless confined; broker 8 kHz positive witness."]
+verification_method = "contract regression + isolated native integration"
+evidence = ["FINAL_ROADMAP.md#g-plugin","https://github.com/Frixlt/UCC/blob/4972b93a3c67debe75393bc3bcd5ae9774e0f749/docs/architecture/ROADMAP_V1_TO_V2.md#L197-L204"]
+evidence_status = "required"
+status = "open"
+gate = "G-PLUGIN"
+
+[[requirement]]
+id = "V2.SDK"
+requirement = "Стабильный SDK v2 на crates.io, WIT bundle и versioned wire."
+adr = ["ADR-12"]
+component = "ucc-plugin-sdk and APIs"
+release = "2.0.0"
+dependencies = ["M16.IPC"]
+invariants = ["C06","C07"]
+acceptance_tests = ["V2.SDK-AC01 · 4 независимых examples и harness на release SDK; migration old client and negotiated incompat."]
+verification_method = "contract regression + isolated native integration"
+evidence = ["FINAL_ROADMAP.md#g-plugin","https://github.com/Frixlt/UCC/blob/4972b93a3c67debe75393bc3bcd5ae9774e0f749/docs/architecture/ROADMAP_V1_TO_V2.md#L197-L204"]
+evidence_status = "required"
+status = "open"
+gate = "G-PLUGIN"
+
+[[requirement]]
+id = "V2.SDK.DOGFOOD"
+requirement = "Четыре reference plugins, template, test harness, CLI validate/list/status/logs/quarantine, OSD и 72h совместное HIL."
+adr = ["ADR-13"]
+component = "Reference plugins"
+release = "2.0.0"
+dependencies = ["STAND.ORACLE"]
+invariants = ["C07","C12","C13"]
+acceptance_tests = ["V2.SDK.DOGFOOD-AC01 · Dock, macropad, highfreq pointer и game-mode WASM интегрированы на release artefact."]
+verification_method = "HIL"
+evidence = ["FINAL_ROADMAP.md#g-hil","https://github.com/Frixlt/UCC/blob/4972b93a3c67debe75393bc3bcd5ae9774e0f749/docs/architecture/ROADMAP_V1_TO_V2.md#L197-L204"]
+evidence_status = "required"
+status = "open"
+gate = "G-HIL"
+
+[[requirement]]
+id = "V2.PERIPHERALS"
+requirement = "Полноценные Universal Input providers и виртуальные/физические устройства."
+adr = ["ADR-13"]
+component = "Universal peripheral providers"
+release = "2.0.0"
+dependencies = ["M16.ARBITER"]
+invariants = ["C07","C12"]
+acceptance_tests = ["V2.PERIPHERALS-AC01 · Input/output, reconnect, conflicting providers и safe acquisition matrix."]
+verification_method = "native workload + HIL"
+evidence = ["FINAL_ROADMAP.md#g-input","https://github.com/Frixlt/UCC/blob/4972b93a3c67debe75393bc3bcd5ae9774e0f749/docs/architecture/ROADMAP_V1_TO_V2.md#L197-L204"]
+evidence_status = "required"
+status = "open"
+gate = "G-INPUT"
+
+[[requirement]]
+id = "V2.TABLET"
+requirement = "Поддержать архитектуру графических планшетов и PenSample absolute/pressure/tilt/proximity/tool."
+adr = ["ADR-13"]
+component = "Tablet architecture"
+release = "2.0.0"
+dependencies = ["M16.ARBITER"]
+invariants = ["C07","C12"]
+acceptance_tests = ["V2.TABLET-AC01 · Corpus с pen/tool switch и coordinate/multi-monitor resync, VHF/uinput review."]
+verification_method = "native workload + HIL"
+evidence = ["FINAL_ROADMAP.md#g-input","https://github.com/Frixlt/UCC/blob/4972b93a3c67debe75393bc3bcd5ae9774e0f749/docs/architecture/ROADMAP_V1_TO_V2.md#L197-L204"]
+evidence_status = "required"
+status = "open"
+gate = "G-INPUT"
+
+[[requirement]]
+id = "V2.INPUT"
+requirement = "Безопасный высокочастотный ввод 100–8000 Hz, устойчивый к потере release, отдельный ограниченный канал WMI hotkey 0x00B0."
+adr = ["ADR-13"]
+component = "Input high frequency"
+release = "2.0.0"
+dependencies = ["M16.ARBITER"]
+invariants = ["C06","C07","C12"]
+acceptance_tests = ["V2.INPUT-AC01 · Lock race, overflow, reconnect и dependent release reset при одновременном P0."]
+verification_method = "native workload + HIL"
+evidence = ["FINAL_ROADMAP.md#g-input","https://github.com/Frixlt/UCC/blob/4972b93a3c67debe75393bc3bcd5ae9774e0f749/docs/architecture/ROADMAP_V1_TO_V2.md#L197-L204"]
+evidence_status = "required"
+status = "open"
+gate = "G-INPUT"
+
+[[requirement]]
+id = "V2.BINDING"
+requirement = "Chords, layers, hold/release, focus profiles и безопасные макросы."
+adr = ["ADR-13"]
+component = "Binding Engine"
+release = "2.0.0"
+dependencies = ["M16.ARBITER"]
+invariants = ["C06","C12"]
+acceptance_tests = ["V2.BINDING-AC01 · Order and dedup, rightful session emitter, rules remain bounded."]
+verification_method = "native workload + HIL"
+evidence = ["FINAL_ROADMAP.md#g-input","https://github.com/Frixlt/UCC/blob/4972b93a3c67debe75393bc3bcd5ae9774e0f749/docs/architecture/ROADMAP_V1_TO_V2.md#L197-L204"]
+evidence_status = "required"
+status = "open"
+gate = "G-INPUT"
+
+[[requirement]]
+id = "V2.AUTOMATION"
+requirement = "M19 Automation: leases, guards, dwell, hysteresis, cause/explain, dry-run, шаблоны, приоритет пользователя и триггеры AC/BAT, battery, lid, external-monitor, fullscreen, allowlisted process."
+adr = ["ADR-13"]
+component = "Automation Engine"
+release = "2.0.0"
+dependencies = ["M16.ARBITER"]
+invariants = ["C01","C04","C06","C12"]
+acceptance_tests = ["V2.AUTOMATION-AC01 · Power and user feedback loops bounded across root IDs and rollback; verified preview."]
+verification_method = "native workload + HIL"
+evidence = ["FINAL_ROADMAP.md#g-input","https://github.com/Frixlt/UCC/blob/4972b93a3c67debe75393bc3bcd5ae9774e0f749/docs/architecture/ROADMAP_V1_TO_V2.md#L197-L204"]
+evidence_status = "required"
+status = "open"
+gate = "G-INPUT"
+
+[[requirement]]
+id = "V2.HARDWARE"
+requirement = "Полноценное подтверждённое аппаратное управление: cooling/TCC, CPU/GPU power/cTGP/PWUP, dGPU/MUX, battery thresholds, lightbar/RGB, displays, BLE cooler/pump, USB-C PD и аппаратные hotkeys."
+adr = ["ADR-05"]
+component = "Production platform support"
+release = "2.0.0"
+dependencies = ["STAND.ORACLE"]
+invariants = ["C01","C03","C10"]
+acceptance_tests = ["V2.HARDWARE-AC01 · Signed board capability table, independent critical tests and calibration across reviewed tuple."]
+verification_method = "HIL"
+evidence = ["FINAL_ROADMAP.md#g-hil","https://github.com/Frixlt/UCC/blob/4972b93a3c67debe75393bc3bcd5ae9774e0f749/docs/architecture/ROADMAP_V1_TO_V2.md#L197-L204"]
+evidence_status = "required"
+status = "open"
+gate = "G-HIL"
+
+[[requirement]]
+id = "V2.D3COLD"
+requirement = "Отсутствуют инициированные UCC dGPU wakeups в подтверждённых hybrid configs."
+adr = ["ADR-04"]
+component = "Telemetry and GUI"
+release = "2.0.0"
+dependencies = ["V2.GUI.RUST"]
+invariants = ["C08","C13"]
+acceptance_tests = ["V2.D3COLD-AC01 · Rail/runtime/ETW attributed traces with baseline and known-wakeup positive control."]
+verification_method = "causal HIL"
+evidence = ["FINAL_ROADMAP.md#g-d3cold","https://github.com/Frixlt/UCC/blob/4972b93a3c67debe75393bc3bcd5ae9774e0f749/docs/architecture/ROADMAP_V1_TO_V2.md#L197-L204"]
+evidence_status = "required"
+status = "open"
+gate = "G-D3COLD"
+
+[[requirement]]
+id = "V2.PERF"
+requirement = "Энергоэффективность, event-driven idle (0 Hz parkable workers, 0.2% CPU исторический бюджет при reference workload), CPU/RSS/PSS, latency и release baseline."
+adr = ["ADR-07"]
+component = "All runtime binaries"
+release = "2.0.0"
+dependencies = ["V2.GUI.RUST"]
+invariants = ["C02","C12","C13"]
+acceptance_tests = ["V2.PERF-AC01 · Frozen workload and stats; check no unnecessary periodic wakeups and hidden GUI process."]
+verification_method = "contract regression + isolated native integration"
+evidence = ["FINAL_ROADMAP.md#g-perf","https://github.com/Frixlt/UCC/blob/4972b93a3c67debe75393bc3bcd5ae9774e0f749/docs/architecture/ROADMAP_V1_TO_V2.md#L197-L204"]
+evidence_status = "required"
+status = "open"
+gate = "G-PERF"
+
+[[requirement]]
+id = "V2.MIGRATE"
+requirement = "Транзакционный schema v2 и ContractVersion 2.0, guarded removal legacy IPC and restore path."
+adr = ["ADR-17"]
+component = "Config Schema 2 and Contract 2"
+release = "2.0.0"
+dependencies = []
+invariants = ["C05","C06","C10"]
+acceptance_tests = ["V2.MIGRATE-AC01 · Upgrade+downgrade compatible artifacts with recoverable intents and retained revocation floors."]
+verification_method = "reproducibility / native packages"
+evidence = ["FINAL_ROADMAP.md#g-release","https://github.com/Frixlt/UCC/blob/4972b93a3c67debe75393bc3bcd5ae9774e0f749/docs/architecture/ROADMAP_V1_TO_V2.md#L197-L204"]
+evidence_status = "required"
+status = "open"
+gate = "G-RELEASE"
+
+[[requirement]]
+id = "V2.RELEASE"
+requirement = "Подписанные воспроизводимые поставки, platform-specific SBOM и provenance, Canary."
+adr = ["ADR-17"]
+component = "Arch Debian RPM NixOS Windows"
+release = "2.0.0"
+dependencies = []
+invariants = ["C05","C10","C13"]
+acceptance_tests = ["V2.RELEASE-AC01 · Verify exact artifact SHA runtime BOM, offline vendor, install/rollback on all promised packages."]
+verification_method = "reproducibility / native packages"
+evidence = ["FINAL_ROADMAP.md#g-release","https://github.com/Frixlt/UCC/blob/4972b93a3c67debe75393bc3bcd5ae9774e0f749/docs/architecture/ROADMAP_V1_TO_V2.md#L197-L204"]
+evidence_status = "required"
+status = "open"
+gate = "G-RELEASE"
+

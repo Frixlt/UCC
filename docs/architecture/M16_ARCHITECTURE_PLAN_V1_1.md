@@ -1,5 +1,8 @@
 # M16 — Architecture Hardening & Extensibility Foundation (`UCC-Revorked v1.1.0`)
 
+> **Статус документа (`A01-02`):** **Historical / Superseded where conflicting.** Первоначальная спецификация M16 (`v1.1.0`) сохранена для исторического контекста и детализации декомпозиции `uccd`. Нормативными источниками истины для `v1.1 → v2.0` являются [`REQUIREMENTS_TRACEABILITY.toml`](./REQUIREMENTS_TRACEABILITY.toml), [`ARCHITECTURE_CONTRACTS.md`](./ARCHITECTURE_CONTRACTS.md), [`FINAL_ROADMAP.md`](./FINAL_ROADMAP.md), [`TARGET_ARCHITECTURE.md`](./TARGET_ARCHITECTURE.md) и [`UCC_V1_1_TO_V2_0_MASTER_PLAN.md`](./UCC_V1_1_TO_V2_0_MASTER_PLAN.md).
+
+
 **Базовый срез репозитория:** `rust/migration` @ `07ef0c6` (10 крейтов, 6 принятых ADR, Linux Rust CI & Windows CI GREEN; включает доработки Агента 1 по `ucc-hardware`: `nix`/`libc` в Unix deps, опциональный `zbus`).  
 **Статус документа:** Финальная прагматичная спецификация `v1.1.0` (утверждена после `AR1–AR10`, `FR1–FR10`, согласования всех 4 агентов и повторного независимого аудита). Приоритет — надёжность управления физическим оборудованием без избыточных абстракций. Рабочий код `v1.0.0` не изменяется до стабилизации релиза; будущие плагины, периферия, бинды и автоматизация в M16 **не реализуются**.  
 **Продолжение серии ADR:** `ADR-07` — `ADR-13` (существующие `ADR-01` — `ADR-06` расположены в `docs/rust/execution/decisions/`).
