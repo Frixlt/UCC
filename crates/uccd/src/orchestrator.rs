@@ -1492,11 +1492,38 @@ fn extract_lid_closed_change(
     bool::try_from(val).ok()
 }
 
+const LOGIND_DBUS_CALL_TIMEOUT: Duration = Duration::from_secs(3);
+
+enum DbusCallOutcome<T> {
+    Stopped,
+    TimedOut,
+    Done(T),
+}
+
+async fn await_dbus_or_stop<F, T>(stop_rx: &mut watch::Receiver<bool>, fut: F) -> DbusCallOutcome<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    if *stop_rx.borrow() {
+        return DbusCallOutcome::Stopped;
+    }
+    tokio::select! {
+        biased;
+        _ = stop_rx.changed() => DbusCallOutcome::Stopped,
+        res = tokio::time::timeout(LOGIND_DBUS_CALL_TIMEOUT, fut) => match res {
+            Ok(val) => DbusCallOutcome::Done(val),
+            Err(_) => DbusCallOutcome::TimedOut,
+        }
+    }
+}
+
 async fn acquire_sleep_delay_inhibitor(
     login_proxy: &zbus::Proxy<'_>,
-) -> Option<zbus::zvariant::OwnedFd> {
-    match login_proxy
-        .call::<_, _, zbus::zvariant::OwnedFd>(
+    stop_rx: &mut watch::Receiver<bool>,
+) -> Option<Option<zbus::zvariant::OwnedFd>> {
+    match await_dbus_or_stop(
+        stop_rx,
+        login_proxy.call::<_, _, zbus::zvariant::OwnedFd>(
             "Inhibit",
             &(
                 "sleep",
@@ -1504,13 +1531,19 @@ async fn acquire_sleep_delay_inhibitor(
                 "Saving hardware state before system suspend",
                 "delay",
             ),
-        )
-        .await
+        ),
+    )
+    .await
     {
-        Ok(fd) => Some(fd),
-        Err(err) => {
+        DbusCallOutcome::Stopped => None,
+        DbusCallOutcome::TimedOut => {
+            warn!("Timed out acquiring logind sleep delay inhibitor");
+            Some(None)
+        }
+        DbusCallOutcome::Done(Ok(fd)) => Some(Some(fd)),
+        DbusCallOutcome::Done(Err(err)) => {
             warn!("Failed to acquire logind sleep delay inhibitor: {err}");
-            None
+            Some(None)
         }
     }
 }
@@ -1519,11 +1552,13 @@ async fn sync_lid_inhibitor(
     login_proxy: &zbus::Proxy<'_>,
     backend: &Arc<LiveUccdBackend>,
     inhibitor_fd: &mut Option<zbus::zvariant::OwnedFd>,
-) {
+    stop_rx: &mut watch::Receiver<bool>,
+) -> bool {
     let want_inhibit = backend.should_inhibit_lid_switch();
     if want_inhibit && inhibitor_fd.is_none() {
-        match login_proxy
-            .call::<_, _, zbus::zvariant::OwnedFd>(
+        match await_dbus_or_stop(
+            stop_rx,
+            login_proxy.call::<_, _, zbus::zvariant::OwnedFd>(
                 "Inhibit",
                 &(
                     "handle-lid-switch",
@@ -1531,15 +1566,23 @@ async fn sync_lid_inhibitor(
                     "Managing configured lid-switch power policy",
                     "block",
                 ),
-            )
-            .await
+            ),
+        )
+        .await
         {
-            Ok(fd) => *inhibitor_fd = Some(fd),
-            Err(err) => warn!("Failed to acquire logind handle-lid-switch inhibitor: {err}"),
+            DbusCallOutcome::Stopped => return true,
+            DbusCallOutcome::TimedOut => {
+                warn!("Timed out acquiring logind handle-lid-switch inhibitor");
+            }
+            DbusCallOutcome::Done(Ok(fd)) => *inhibitor_fd = Some(fd),
+            DbusCallOutcome::Done(Err(err)) => {
+                warn!("Failed to acquire logind handle-lid-switch inhibitor: {err}");
+            }
         }
     } else if !want_inhibit && inhibitor_fd.is_some() {
         *inhibitor_fd = None;
     }
+    false
 }
 
 async fn handle_lid_change(
@@ -1573,23 +1616,50 @@ async fn handle_lid_change(
     };
     match action {
         crate::lid::LidSourceAction::Suspend => {
-            if let Err(err) = login_proxy.call::<_, _, ()>("Suspend", &(false,)).await {
-                warn!("logind Suspend on lid close failed: {err}");
+            match await_dbus_or_stop(stop_rx, login_proxy.call::<_, _, ()>("Suspend", &(false,)))
+                .await
+            {
+                DbusCallOutcome::Done(Err(err)) => {
+                    warn!("logind Suspend on lid close failed: {err}")
+                }
+                DbusCallOutcome::TimedOut => warn!("logind Suspend on lid close timed out"),
+                _ => {}
             }
         }
         crate::lid::LidSourceAction::Hibernate => {
-            if let Err(err) = login_proxy.call::<_, _, ()>("Hibernate", &(false,)).await {
-                warn!("logind Hibernate on lid close failed: {err}");
+            match await_dbus_or_stop(
+                stop_rx,
+                login_proxy.call::<_, _, ()>("Hibernate", &(false,)),
+            )
+            .await
+            {
+                DbusCallOutcome::Done(Err(err)) => {
+                    warn!("logind Hibernate on lid close failed: {err}")
+                }
+                DbusCallOutcome::TimedOut => warn!("logind Hibernate on lid close timed out"),
+                _ => {}
             }
         }
         crate::lid::LidSourceAction::PowerOff => {
-            if let Err(err) = login_proxy.call::<_, _, ()>("PowerOff", &(false,)).await {
-                warn!("logind PowerOff on lid close failed: {err}");
+            match await_dbus_or_stop(stop_rx, login_proxy.call::<_, _, ()>("PowerOff", &(false,)))
+                .await
+            {
+                DbusCallOutcome::Done(Err(err)) => {
+                    warn!("logind PowerOff on lid close failed: {err}")
+                }
+                DbusCallOutcome::TimedOut => warn!("logind PowerOff on lid close timed out"),
+                _ => {}
             }
         }
         crate::lid::LidSourceAction::Lock => {
-            if let Err(err) = login_proxy.call::<_, _, ()>("LockSessions", &()).await {
-                warn!("logind LockSessions on lid close failed: {err}");
+            match await_dbus_or_stop(stop_rx, login_proxy.call::<_, _, ()>("LockSessions", &()))
+                .await
+            {
+                DbusCallOutcome::Done(Err(err)) => {
+                    warn!("logind LockSessions on lid close failed: {err}")
+                }
+                DbusCallOutcome::TimedOut => warn!("logind LockSessions on lid close timed out"),
+                _ => {}
             }
         }
         crate::lid::LidSourceAction::Ignore | crate::lid::LidSourceAction::ScreenOff => {}
@@ -1605,9 +1675,13 @@ async fn run_logind_monitor_loop(
 ) {
     let mut backoff = Duration::from_secs(1);
     while !*stop_rx.borrow() {
+        let session_started = Instant::now();
         let exited_on_stop = run_logind_monitor_session(&connection, &backend, stop_rx).await;
         if exited_on_stop || *stop_rx.borrow() {
             break;
+        }
+        if session_started.elapsed() >= Duration::from_secs(30) {
+            backoff = Duration::from_secs(1);
         }
         tokio::select! {
             biased;
@@ -1623,73 +1697,107 @@ async fn run_logind_monitor_session(
     backend: &Arc<LiveUccdBackend>,
     stop_rx: &mut watch::Receiver<bool>,
 ) -> bool {
-    let Ok(login_proxy) = zbus::Proxy::new(
-        connection,
-        "org.freedesktop.login1",
-        "/org/freedesktop/login1",
-        "org.freedesktop.login1.Manager",
+    let login_proxy = match await_dbus_or_stop(
+        stop_rx,
+        zbus::Proxy::new(
+            connection,
+            "org.freedesktop.login1",
+            "/org/freedesktop/login1",
+            "org.freedesktop.login1.Manager",
+        ),
     )
     .await
-    else {
-        return false;
+    {
+        DbusCallOutcome::Stopped => return true,
+        DbusCallOutcome::Done(Ok(p)) => p,
+        DbusCallOutcome::TimedOut | DbusCallOutcome::Done(Err(_)) => return false,
     };
 
-    if let Ok(closed) = login_proxy.get_property::<bool>("LidClosed").await {
-        backend.seed_initial_lid_state(closed);
+    match await_dbus_or_stop(stop_rx, login_proxy.get_property::<bool>("LidClosed")).await {
+        DbusCallOutcome::Stopped => return true,
+        DbusCallOutcome::Done(Ok(closed)) => backend.seed_initial_lid_state(closed),
+        DbusCallOutcome::TimedOut | DbusCallOutcome::Done(Err(_)) => {}
     }
 
     let mut sig_rx = Some(backend.subscribe_signals());
     let mut inhibitor_fd: Option<zbus::zvariant::OwnedFd> = None;
 
-    let Ok(sleep_stream) = login_proxy.receive_signal("PrepareForSleep").await else {
-        return false;
+    let sleep_stream =
+        match await_dbus_or_stop(stop_rx, login_proxy.receive_signal("PrepareForSleep")).await {
+            DbusCallOutcome::Stopped => return true,
+            DbusCallOutcome::Done(Ok(s)) => s,
+            DbusCallOutcome::TimedOut | DbusCallOutcome::Done(Err(_)) => return false,
+        };
+    let Some(mut sleep_inhibitor_fd) = acquire_sleep_delay_inhibitor(&login_proxy, stop_rx).await
+    else {
+        return true;
     };
-    let mut sleep_inhibitor_fd = acquire_sleep_delay_inhibitor(&login_proxy).await;
     let mut sleep_stream = std::pin::pin!(sleep_stream);
 
-    let mut login_props_stream = match zbus::Proxy::new(
-        connection,
-        "org.freedesktop.login1",
-        "/org/freedesktop/login1",
-        "org.freedesktop.DBus.Properties",
+    let mut login_props_stream = match await_dbus_or_stop(
+        stop_rx,
+        zbus::Proxy::new(
+            connection,
+            "org.freedesktop.login1",
+            "/org/freedesktop/login1",
+            "org.freedesktop.DBus.Properties",
+        ),
     )
     .await
     {
-        Ok(p) => p
-            .receive_signal("PropertiesChanged")
-            .await
-            .ok()
-            .map(Box::pin),
-        Err(_) => None,
+        DbusCallOutcome::Stopped => return true,
+        DbusCallOutcome::Done(Ok(p)) => {
+            match await_dbus_or_stop(stop_rx, p.receive_signal("PropertiesChanged")).await {
+                DbusCallOutcome::Stopped => return true,
+                DbusCallOutcome::Done(Ok(s)) => Some(Box::pin(s)),
+                DbusCallOutcome::TimedOut | DbusCallOutcome::Done(Err(_)) => None,
+            }
+        }
+        DbusCallOutcome::TimedOut | DbusCallOutcome::Done(Err(_)) => None,
     };
 
-    let mut upower_props_stream = match zbus::Proxy::new(
-        connection,
-        "org.freedesktop.UPower",
-        "/org/freedesktop/UPower",
-        "org.freedesktop.DBus.Properties",
+    let mut upower_props_stream = match await_dbus_or_stop(
+        stop_rx,
+        zbus::Proxy::new(
+            connection,
+            "org.freedesktop.UPower",
+            "/org/freedesktop/UPower",
+            "org.freedesktop.DBus.Properties",
+        ),
     )
     .await
     {
-        Ok(p) => p
-            .receive_signal("PropertiesChanged")
-            .await
-            .ok()
-            .map(Box::pin),
-        Err(_) => None,
+        DbusCallOutcome::Stopped => return true,
+        DbusCallOutcome::Done(Ok(p)) => {
+            match await_dbus_or_stop(stop_rx, p.receive_signal("PropertiesChanged")).await {
+                DbusCallOutcome::Stopped => return true,
+                DbusCallOutcome::Done(Ok(s)) => Some(Box::pin(s)),
+                DbusCallOutcome::TimedOut | DbusCallOutcome::Done(Err(_)) => None,
+            }
+        }
+        DbusCallOutcome::TimedOut | DbusCallOutcome::Done(Err(_)) => None,
     };
 
-    let mut login_noc_stream = match zbus::fdo::DBusProxy::new(connection).await {
-        Ok(p) => p
-            .receive_name_owner_changed_with_args(&[(0, "org.freedesktop.login1")])
+    let mut login_noc_stream =
+        match await_dbus_or_stop(stop_rx, zbus::fdo::DBusProxy::new(connection)).await {
+            DbusCallOutcome::Stopped => return true,
+            DbusCallOutcome::Done(Ok(p)) => match await_dbus_or_stop(
+                stop_rx,
+                p.receive_name_owner_changed_with_args(&[(0, "org.freedesktop.login1")]),
+            )
             .await
-            .ok()
-            .map(Box::pin),
-        Err(_) => None,
-    };
+            {
+                DbusCallOutcome::Stopped => return true,
+                DbusCallOutcome::Done(Ok(s)) => Some(Box::pin(s)),
+                DbusCallOutcome::TimedOut | DbusCallOutcome::Done(Err(_)) => None,
+            },
+            DbusCallOutcome::TimedOut | DbusCallOutcome::Done(Err(_)) => None,
+        };
 
-    if login_props_stream.is_some() || upower_props_stream.is_some() {
-        sync_lid_inhibitor(&login_proxy, backend, &mut inhibitor_fd).await;
+    if (login_props_stream.is_some() || upower_props_stream.is_some())
+        && sync_lid_inhibitor(&login_proxy, backend, &mut inhibitor_fd, stop_rx).await
+    {
+        return true;
     }
 
     let mut exited_on_stop = false;
@@ -1733,6 +1841,7 @@ async fn run_logind_monitor_session(
                             run_detached_blocking("uccd-resume-hw", move || {
                                 if let Some(_g) = b.enter_worker_hw_op() {
                                     b.on_system_resume();
+                                    b.refresh_nvml_power_telemetry_if_cleared();
                                     b.reconcile_power_state(true);
                                 }
                             }),
@@ -1746,8 +1855,13 @@ async fn run_logind_monitor_session(
                             _ = resume => {}
                         }
                         if sleep_inhibitor_fd.is_none() {
-                            sleep_inhibitor_fd =
-                                acquire_sleep_delay_inhibitor(&login_proxy).await;
+                            match acquire_sleep_delay_inhibitor(&login_proxy, stop_rx).await {
+                                Some(fd) => sleep_inhibitor_fd = fd,
+                                None => {
+                                    exited_on_stop = true;
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
@@ -1768,12 +1882,39 @@ async fn run_logind_monitor_session(
                         // re-acquiring so sync_lid_inhibitor does not keep a dead FD.
                         drop(sleep_inhibitor_fd.take());
                         inhibitor_fd = None;
-                        if let Ok(closed) = login_proxy.get_property::<bool>("LidClosed").await {
-                            backend.seed_initial_lid_state(closed);
+                        match await_dbus_or_stop(
+                            stop_rx,
+                            login_proxy.get_property::<bool>("LidClosed"),
+                        )
+                        .await
+                        {
+                            DbusCallOutcome::Stopped => {
+                                exited_on_stop = true;
+                                break;
+                            }
+                            DbusCallOutcome::Done(Ok(closed)) => {
+                                backend.seed_initial_lid_state(closed);
+                            }
+                            DbusCallOutcome::TimedOut | DbusCallOutcome::Done(Err(_)) => {}
                         }
-                        sleep_inhibitor_fd = acquire_sleep_delay_inhibitor(&login_proxy).await;
-                        if login_props_stream.is_some() || upower_props_stream.is_some() {
-                            sync_lid_inhibitor(&login_proxy, backend, &mut inhibitor_fd).await;
+                        match acquire_sleep_delay_inhibitor(&login_proxy, stop_rx).await {
+                            Some(fd) => sleep_inhibitor_fd = fd,
+                            None => {
+                                exited_on_stop = true;
+                                break;
+                            }
+                        }
+                        if (login_props_stream.is_some() || upower_props_stream.is_some())
+                            && sync_lid_inhibitor(
+                                &login_proxy,
+                                backend,
+                                &mut inhibitor_fd,
+                                stop_rx,
+                            )
+                            .await
+                        {
+                            exited_on_stop = true;
+                            break;
                         }
                     }
                 }
@@ -1786,14 +1927,39 @@ async fn run_logind_monitor_session(
                     )
                     | Err(broadcast::error::RecvError::Lagged(_)) => {
                         if login_props_stream.is_some() || upower_props_stream.is_some() {
-                            sync_lid_inhibitor(&login_proxy, backend, &mut inhibitor_fd).await;
+                            if sync_lid_inhibitor(
+                                &login_proxy,
+                                backend,
+                                &mut inhibitor_fd,
+                                stop_rx,
+                            )
+                            .await
+                            {
+                                exited_on_stop = true;
+                                break;
+                            }
                         } else {
                             inhibitor_fd = None;
                         }
                     }
                     Ok(DbusSignalEvent::LockSessionsRequested) => {
-                        if let Err(err) = login_proxy.call::<_, _, ()>("LockSessions", &()).await {
-                            warn!("logind LockSessions fallback for WMI lock_screen failed: {err}");
+                        match await_dbus_or_stop(
+                            stop_rx,
+                            login_proxy.call::<_, _, ()>("LockSessions", &()),
+                        )
+                        .await
+                        {
+                            DbusCallOutcome::Stopped => {
+                                exited_on_stop = true;
+                                break;
+                            }
+                            DbusCallOutcome::TimedOut => {
+                                warn!("logind LockSessions fallback for WMI lock_screen timed out");
+                            }
+                            DbusCallOutcome::Done(Err(err)) => {
+                                warn!("logind LockSessions fallback for WMI lock_screen failed: {err}");
+                            }
+                            DbusCallOutcome::Done(Ok(())) => {}
                         }
                     }
                     Ok(_) => {}

@@ -21,6 +21,11 @@ fn run() -> i32 {
         return 2;
     }
 
+    if args[1] == "--fan-auto" && ucc_config::is_read_only_preview() {
+        println!("Firmware fan control restore: SKIPPED (UCC_READ_ONLY_PREVIEW)");
+        return 0;
+    }
+
     let sysfs: Arc<dyn Sysfs> = Arc::new(RealSysfs);
     let dmi = DmiInfo::read_from_sysfs(sysfs.as_ref());
     let settings_choice = ConfigManager::new()
@@ -39,10 +44,6 @@ fn run() -> i32 {
     }
 
     if args[1] == "--fan-auto" {
-        if ucc_config::is_read_only_preview() {
-            println!("Firmware fan control restore: SKIPPED (UCC_READ_ONLY_PREVIEW)");
-            return 0;
-        }
         if let Err(err) = backend.set_pwup(false, 0) {
             eprintln!("ucc-hardware: failed to disable PWUP during --fan-auto: {err}");
         }
@@ -87,6 +88,9 @@ fn run() -> i32 {
             Err(_) => println!("fan={fan} EC-duty={speed} temp={temp}"),
         }
     }
+    // Oneshot read-only --audit must not execute `UwccBackend::drop` EC teardown writes,
+    // which would clobber a running `uccd` daemon's active EC state on exit.
+    std::mem::forget(backend);
     if ok {
         0
     } else {

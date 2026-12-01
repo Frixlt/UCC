@@ -419,6 +419,74 @@ fn fan_profile_value_requires_manage_hardware(val: &Value) -> bool {
 
 /// Classifies whether a fan profile JSON payload (for `ApplyFanProfiles`, `SetFanProfile`,
 /// or `SaveCustomFanProfile`) requires `ManageHardware` privilege. Fail-closed on invalid JSON.
+fn pump_table_value_is_valid(val: &Value) -> Result<(), String> {
+    match val {
+        Value::Null => Ok(()),
+        Value::Array(arr) => {
+            for point in arr {
+                let Some(obj) = point.as_object() else {
+                    return Err("invalid pump curve point".to_string());
+                };
+                if let Some(speed_val) = obj.get("speed") {
+                    if let Some(u) = speed_val.as_u64() {
+                        if u > 3 {
+                            return Err("PumpVoltage::V12 (pump speed > 3) is strictly forbidden"
+                                .to_string());
+                        }
+                    } else if let Some(f) = speed_val.as_f64() {
+                        if !f.is_finite() || f < 0.0 || f.round() > 3.0 {
+                            return Err("PumpVoltage::V12 (pump speed > 3) is strictly forbidden"
+                                .to_string());
+                        }
+                    } else {
+                        return Err("invalid pump speed value".to_string());
+                    }
+                }
+            }
+            Ok(())
+        }
+        _ => Err("invalid pump curve table".to_string()),
+    }
+}
+
+fn validate_fan_profile_pump_value(val: &Value) -> Result<(), String> {
+    match val {
+        Value::Object(map) => {
+            if let Some(v) = map.get("tablePump") {
+                pump_table_value_is_valid(v)?;
+            }
+            if let Some(v) = map.get("pump") {
+                pump_table_value_is_valid(v)?;
+            }
+            for v in map.values() {
+                if v.is_object() {
+                    validate_fan_profile_pump_value(v)?;
+                }
+            }
+            Ok(())
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                validate_fan_profile_pump_value(item)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Rejects forbidden `PumpVoltage::V12` (`speed > 3`) or malformed pump tables at the IPC/D-Bus
+/// boundary for `ApplyFanProfiles`, `SetFanProfile`, and `SaveCustomFanProfile`.
+pub fn validate_fan_profile_pump_table(fan_json: &str) -> Result<(), String> {
+    if fan_json.len() > MAX_IPC_FRAME_BYTES {
+        return Err("fan profile payload exceeds maximum size".to_string());
+    }
+    let Ok(val) = serde_json::from_str::<Value>(fan_json) else {
+        return Ok(());
+    };
+    validate_fan_profile_pump_value(&val)
+}
+
 pub fn fan_profile_requires_manage_hardware(fan_json: &str) -> bool {
     if fan_json.len() > MAX_IPC_FRAME_BYTES {
         return true;
@@ -1379,6 +1447,9 @@ fn dispatch_inner(
             if let Err(resp) = check_payload_size(req.id, "json", json_str) {
                 return resp;
             }
+            if let Err(err) = validate_fan_profile_pump_table(json_str) {
+                return IpcResponse::failure(req.id, err);
+            }
             IpcResponse::success(
                 req.id,
                 Value::Bool(backend.save_custom_fan_profile(id, name, json_str)),
@@ -1514,6 +1585,9 @@ fn dispatch_inner(
             if let Err(resp) = check_payload_size(req.id, "fanProfilesJson", fan_profiles_json) {
                 return resp;
             }
+            if let Err(err) = validate_fan_profile_pump_table(fan_profiles_json) {
+                return IpcResponse::failure(req.id, err);
+            }
             IpcResponse::success(
                 req.id,
                 Value::Bool(backend.apply_fan_profiles(fan_profiles_json)),
@@ -1537,6 +1611,9 @@ fn dispatch_inner(
             };
             if let Err(resp) = check_payload_size(req.id, "json", json_str) {
                 return resp;
+            }
+            if let Err(err) = validate_fan_profile_pump_table(json_str) {
+                return IpcResponse::failure(req.id, err);
             }
             IpcResponse::success(req.id, Value::Bool(backend.set_fan_profile(name, json_str)))
         }

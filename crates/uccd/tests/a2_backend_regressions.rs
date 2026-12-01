@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Regression tests for Agent 2.4 (`uccd/src/backend/{profile_tx,cooling,lighting_power,display_gpu,dbus_impl}.rs`):
+//! Regression tests for Agent 2.4 (`uccd/src/backend/{profile_tx,profile_rollback,profile_readback,charging,cooling,display_mux,lighting_power,nvml_cache,system_info,dbus_impl}.rs`):
 //! - `temp_profile_name` survives 200ms `reconcile_power_state(false)`, resets on `set_temp_profile("")`,
 //!   and clears on `apply_profile()`.
 //! - Unified `TxUndo` rolls back `TCC`, `charging`, `cTGP`, and `keyboard` on transaction failure.
