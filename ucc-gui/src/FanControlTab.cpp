@@ -1035,6 +1035,8 @@ void FanControlTab::updateWaterCoolerPolling()
       m_waterCoolerPollTimer->stop();
     }
   } else {
+    ++m_waterCoolerReadGen;
+    m_waterCoolerReadPending = false;
     m_waterCoolerPollTimer->stop();
     onDisconnected();
   }

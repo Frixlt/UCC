@@ -986,12 +986,24 @@ impl CliClient {
     }
 
     pub async fn try_get_charging_metrics(&self) -> zbus::Result<ChargingMetrics> {
-        let raw = self
-            .read_rpc(self.proxy.get_charging_profiles_available())
-            .await?;
-        let has_hw = serde_json::from_str::<Value>(&raw)
+        let (profiles_res, priorities_res, end_avail_res) = tokio::join!(
+            self.read_rpc(self.proxy.get_charging_profiles_available()),
+            self.read_rpc(self.proxy.get_charging_priorities_available()),
+            self.read_rpc(self.proxy.get_charge_end_available_thresholds()),
+        );
+        let raw = profiles_res?;
+        let has_profiles = serde_json::from_str::<Value>(&raw)
             .ok()
             .is_some_and(|val| val.as_array().is_some_and(|a| !a.is_empty()));
+        let has_priorities = priorities_res
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .is_some_and(|val| val.as_array().is_some_and(|a| !a.is_empty()));
+        let has_end_thresholds = end_avail_res
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .is_some_and(|val| val.as_array().is_some_and(|a| !a.is_empty()));
+        let has_hw = has_profiles || has_priorities || has_end_thresholds;
         Ok(self.get_charging_metrics_if_available(has_hw).await)
     }
 

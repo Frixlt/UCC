@@ -191,9 +191,10 @@ pub async fn run_charging(
 ) -> Result<(), i32> {
     match action {
         ChargingAction::Status => {
-            let (profiles_res, priorities_res) = tokio::join!(
+            let (profiles_res, priorities_res, end_avail_res) = tokio::join!(
                 client.read_rpc(client.proxy().get_charging_profiles_available()),
                 client.read_rpc(client.proxy().get_charging_priorities_available()),
+                client.read_rpc(client.proxy().get_charge_end_available_thresholds()),
             );
 
             let profiles_avail_raw = profiles_res.map_err(|err| {
@@ -207,7 +208,16 @@ pub async fn run_charging(
                 Err(_) => Value::Array(Vec::new()),
             };
 
-            let has_hw = profiles_val.as_array().is_some_and(|a| !a.is_empty());
+            let end_avail_val = match end_avail_res {
+                Ok(raw) => {
+                    serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| Value::Array(Vec::new()))
+                }
+                Err(_) => Value::Array(Vec::new()),
+            };
+
+            let has_hw = profiles_val.as_array().is_some_and(|a| !a.is_empty())
+                || priorities_val.as_array().is_some_and(|a| !a.is_empty())
+                || end_avail_val.as_array().is_some_and(|a| !a.is_empty());
             let ch = client.get_charging_metrics_if_available(has_hw).await;
 
             if json_mode {
@@ -224,18 +234,20 @@ pub async fn run_charging(
                 return print_json(&out);
             }
 
-            let profiles_list = join_json_str_array(&profiles_val);
-            if profiles_list.is_empty() {
+            if !has_hw {
                 return outln!("Charging control: not available on this hardware");
             }
 
+            let profiles_list = join_json_str_array(&profiles_val);
             let priorities_list = join_json_str_array(&priorities_val);
 
             outln!("=== Charging ===")?;
             if let Some(ref p) = ch.profile {
                 outln!("  {:<24} {}", "Charging profile:", p)?;
             }
-            outln!("  {:<24} {}", "Available profiles:", profiles_list)?;
+            if !profiles_list.is_empty() {
+                outln!("  {:<24} {}", "Available profiles:", profiles_list)?;
+            }
 
             if let Some(ref pr) = ch.priority {
                 outln!("  {:<24} {}", "Charging priority:", pr)?;
@@ -278,10 +290,26 @@ pub async fn run_charging(
                     1,
                 ));
             }
-            let (prev_start_res, prev_end_res) = tokio::join!(
+            let (prev_start_res, prev_end_res, start_avail_res, end_avail_res) = tokio::join!(
                 client.read_rpc(client.proxy().get_charge_start_threshold()),
                 client.read_rpc(client.proxy().get_charge_end_threshold()),
+                client.read_rpc(client.proxy().get_charge_start_available_thresholds()),
+                client.read_rpc(client.proxy().get_charge_end_available_thresholds()),
             );
+            let start_avail_empty = start_avail_res
+                .ok()
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .is_some_and(|v| v.as_array().is_some_and(|a| a.is_empty()));
+            let end_avail_nonempty = end_avail_res
+                .ok()
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .is_some_and(|v| v.as_array().is_some_and(|a| !a.is_empty()));
+            if start_avail_empty && end_avail_nonempty {
+                return client
+                    .run_write_rpc(client.proxy().set_charge_end_threshold(*end), json_mode)
+                    .await;
+            }
+
             let prev_start = prev_start_res.ok().filter(|&v| v >= 0);
             let prev_end = prev_end_res.ok().filter(|&v| v >= 0);
 

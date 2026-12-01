@@ -698,3 +698,189 @@ async fn round2_p2_access_denied_and_transport_exit_codes_across_commands() {
         }
     }
 }
+
+#[test]
+fn offline_toggle_and_charging_threshold_args_exit_1_before_dbus() {
+    let exe = env!("CARGO_BIN_EXE_ucc-cli");
+    for args in [
+        &["webcam", "set", "bogus"][..],
+        &["fnlock", "set", "maybe"][..],
+        &["charging", "set-thresholds", "80", "40"][..],
+        &["charging", "set-thresholds", "50", "50"][..],
+    ] {
+        let out = std::process::Command::new(exe)
+            .args(args)
+            .env(
+                "DBUS_SYSTEM_BUS_ADDRESS",
+                "unix:path=/nonexistent/ucc-test-bus",
+            )
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                "unix:path=/nonexistent/ucc-test-bus",
+            )
+            .output()
+            .expect("spawn ucc-cli");
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "expected exit code 1 (arg validation) for {args:?}, got {:?} stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[tokio::test]
+async fn end_only_charging_set_thresholds_skips_start_threshold_and_status_reports_thresholds() {
+    use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct EndOnlyChargingUccd {
+        end_thr: Arc<AtomicI32>,
+        start_writes: Arc<AtomicUsize>,
+    }
+
+    #[zbus::interface(name = "com.uniwill.uccd")]
+    impl EndOnlyChargingUccd {
+        #[zbus(name = "GetDeviceName")]
+        async fn get_device_name(&self) -> String {
+            "X6AR55xY".to_string()
+        }
+        #[zbus(name = "GetChargingProfilesAvailable")]
+        async fn get_charging_profiles_available(&self) -> String {
+            "[]".to_string()
+        }
+        #[zbus(name = "GetChargingPrioritiesAvailable")]
+        async fn get_charging_priorities_available(&self) -> String {
+            "[]".to_string()
+        }
+        #[zbus(name = "GetCurrentChargingProfile")]
+        async fn get_current_charging_profile(&self) -> String {
+            String::new()
+        }
+        #[zbus(name = "GetCurrentChargingPriority")]
+        async fn get_current_charging_priority(&self) -> String {
+            String::new()
+        }
+        #[zbus(name = "GetChargeType")]
+        async fn get_charge_type(&self) -> String {
+            String::new()
+        }
+        #[zbus(name = "GetChargeStartAvailableThresholds")]
+        async fn get_charge_start_available_thresholds(&self) -> String {
+            "[]".to_string()
+        }
+        #[zbus(name = "GetChargeEndAvailableThresholds")]
+        async fn get_charge_end_available_thresholds(&self) -> String {
+            "[80,90,100]".to_string()
+        }
+        #[zbus(name = "GetChargeStartThreshold")]
+        async fn get_charge_start_threshold(&self) -> i32 {
+            -1
+        }
+        #[zbus(name = "GetChargeEndThreshold")]
+        async fn get_charge_end_threshold(&self) -> i32 {
+            self.end_thr.load(Ordering::SeqCst)
+        }
+        #[zbus(name = "SetChargeStartThreshold")]
+        async fn set_charge_start_threshold(&self, _val: i32) -> bool {
+            self.start_writes.fetch_add(1, Ordering::SeqCst);
+            false
+        }
+        #[zbus(name = "SetChargeEndThreshold")]
+        async fn set_charge_end_threshold(&self, val: i32) -> bool {
+            self.end_thr.store(val, Ordering::SeqCst);
+            true
+        }
+    }
+
+    let tmp_dir = std::env::temp_dir().join(format!("ucc-cli-endonly-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let sock = tmp_dir.join("bus");
+    let cfg = tmp_dir.join("bus.conf");
+    std::fs::write(
+        &cfg,
+        format!(
+            "<!DOCTYPE busconfig PUBLIC \"-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN\" \
+             \"http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd\">\
+             <busconfig><type>session</type><listen>unix:path={}</listen>\
+             <policy context=\"default\"><allow send_destination=\"*\" eavesdrop=\"true\"/>\
+             <allow eavesdrop=\"true\"/><allow own=\"*\"/></policy></busconfig>",
+            sock.display()
+        ),
+    )
+    .unwrap();
+    let mut dbus = std::process::Command::new("dbus-daemon")
+        .arg(format!("--config-file={}", cfg.display()))
+        .arg("--nofork")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let addr = format!("unix:path={}", sock.display());
+    for _ in 0..50 {
+        if sock.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    let end_thr = Arc::new(AtomicI32::new(100));
+    let start_writes = Arc::new(AtomicUsize::new(0));
+    let svc = "org.test.uccd.cli.endonly";
+    let _conn = zbus::connection::Builder::address(addr.as_str())
+        .unwrap()
+        .name(svc)
+        .unwrap()
+        .serve_at(
+            "/com/uniwill/uccd",
+            EndOnlyChargingUccd {
+                end_thr: Arc::clone(&end_thr),
+                start_writes: Arc::clone(&start_writes),
+            },
+        )
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+
+    // Lowering end (100 -> 80) and raising end (80 -> 90) must both succeed without calling SetChargeStartThreshold.
+    let exe = env!("CARGO_BIN_EXE_ucc-cli");
+    for (s, e, expected) in [("40", "80", 80), ("60", "90", 90)] {
+        let out = tokio::process::Command::new(exe)
+            .args(["charging", "set-thresholds", s, e])
+            .env("DBUS_SESSION_BUS_ADDRESS", &addr)
+            .env("UCCD_DBUS_SESSION", "1")
+            .env("UCCD_DBUS_SERVICE", svc)
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "set-thresholds {s} {e} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(end_thr.load(Ordering::SeqCst), expected);
+    }
+    assert_eq!(start_writes.load(Ordering::SeqCst), 0);
+
+    // charging status --json must report available=true and endThreshold=90 even with empty charging profiles.
+    let status_out = tokio::process::Command::new(exe)
+        .args(["--json", "charging", "status"])
+        .env("DBUS_SESSION_BUS_ADDRESS", &addr)
+        .env("UCCD_DBUS_SESSION", "1")
+        .env("UCCD_DBUS_SERVICE", svc)
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(status_out.status.code(), Some(0));
+    let parsed: serde_json::Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    assert_eq!(parsed["available"], serde_json::json!(true));
+    assert_eq!(parsed["endThreshold"], serde_json::json!(90));
+
+    let _ = dbus.kill();
+    let _ = dbus.wait();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

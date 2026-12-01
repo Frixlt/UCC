@@ -539,6 +539,7 @@ pub enum ToggleAction {
     /// Set switch state (on/off, true/false, 1/0)
     Set {
         /// Desired state
+        #[arg(value_parser = parse_toggle_arg)]
         value: String,
     },
 }
@@ -717,4 +718,11 @@ pub fn generate_manpage(out: &mut dyn Write) -> std::io::Result<()> {
     let cmd = Cli::command();
     let man = clap_mangen::Man::new(cmd);
     man.render(out)
+}
+
+fn parse_toggle_arg(raw: &str) -> Result<String, String> {
+    crate::format::parse_bool_arg(raw).ok_or_else(|| {
+        format!("invalid toggle value '{raw}' (expected on/off, true/false, 1/0)")
+    })?;
+    Ok(raw.to_string())
 }

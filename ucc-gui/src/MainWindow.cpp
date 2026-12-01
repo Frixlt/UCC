@@ -1579,8 +1579,9 @@ void MainWindow::connectSignals()
              if (tabIdx >= 0)
                m_fanControlTab->fanProfileCombo()->setCurrentIndex(tabIdx);
              m_fanControlTab->fanProfileCombo()->blockSignals(false);
-             // Load the fan curves for the new profile
-             onFanProfileChanged(fpId);
+             // Load the fan curves only when the profile is visible in the active FanControlTab view
+             if (tabIdx >= 0)
+               onFanProfileChanged(fpId);
            } );
 
   if ( m_sameFanSpeedCheckBox )
@@ -2524,12 +2525,13 @@ void MainWindow::updateKeyboardEditorFromProfile( const QString &keyboardProfile
 
 void MainWindow::updateFanEditorFromProfile( const QString &fanProfileId )
 {
-  if ( m_fanControlTab )
-    selectComboByData( m_fanControlTab->fanProfileCombo(), fanProfileId );
+  const bool selectedInTab = m_fanControlTab
+      && selectComboByData( m_fanControlTab->fanProfileCombo(), fanProfileId );
   selectComboByData( m_profileFanProfileCombo, fanProfileId );
 
-  // Load fan curve data into editors without writing to hardware
-  onFanProfileChanged( fanProfileId );
+  // Load fan curve data into editors only when the profile is selected in FanControlTab
+  if ( selectedInTab )
+    onFanProfileChanged( fanProfileId );
 }
 
 void MainWindow::onMaxFrequencyChanged( int value )
@@ -2689,8 +2691,10 @@ void MainWindow::loadProfileDetails( const QString &profileId )
         m_profileFanProfileCombo->setCurrentIndex( idx );
         const int tabIdx = m_fanControlTab->fanProfileCombo()->findData( fanProfileRef );
         if ( tabIdx >= 0 )
+        {
           m_fanControlTab->fanProfileCombo()->setCurrentIndex( tabIdx );
-        loadedFanProfile = m_profileFanProfileCombo->itemData( idx ).toString();
+          loadedFanProfile = m_profileFanProfileCombo->itemData( idx ).toString();
+        }
       }
       else
       {
@@ -2795,10 +2799,13 @@ void MainWindow::loadProfileDetails( const QString &profileId )
           m_minFrequencySlider->setMaximum( m_cpuMaxFreqKHz );
           m_maxFrequencySlider->setMinimum( m_cpuMinFreqKHz );
           m_maxFrequencySlider->setMaximum( m_cpuMaxFreqKHz );
-          if ( reqMinKHz >= 0 )
-            m_minFrequencySlider->setValue( reqMinKHz );
-          if ( reqMaxKHz >= 0 )
-            m_maxFrequencySlider->setValue( reqMaxKHz );
+          if ( !m_profileChanged )
+          {
+            if ( reqMinKHz >= 0 )
+              m_minFrequencySlider->setValue( reqMinKHz );
+            if ( reqMaxKHz >= 0 )
+              m_maxFrequencySlider->setValue( reqMaxKHz );
+          }
           if ( m_minFrequencyValue )
             m_minFrequencyValue->setText( formatFreqGHz( m_minFrequencySlider->value() ) );
           if ( m_maxFrequencyValue )
@@ -2987,7 +2994,7 @@ void MainWindow::loadProfileDetails( const QString &profileId )
         if ( pdLid.contains( "turnOffWaterCoolerLedOnLidClose" ) )
           m_cachedDefaultLidOffWcLed = pdLid.value( "turnOffWaterCoolerLedOnLidClose" ).toBool( false );
         m_lidDefaultsLoaded = true;
-        if ( loadGen != m_profileLoadGen )
+        if ( loadGen != m_profileLoadGen || m_profileChanged )
           return;
         if ( m_profileLidOffKbd && !hasKbdOverride )
         {
