@@ -177,6 +177,7 @@ impl LiveUccdBackend {
                 tracing::warn!("update_settings: ConfigManager::save failed: {err}");
                 return None;
             }
+            self.has_persisted_config.store(true, Ordering::Release);
             *self.write_rw(&self.settings) = candidate;
         }
         on_commit();

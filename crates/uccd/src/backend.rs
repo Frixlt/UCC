@@ -419,7 +419,7 @@ pub struct LiveUccdBackend {
     pub(super) config_manager: Mutex<ConfigManager>,
     pub(super) settings: RwLock<UccSettings>,
     pub(super) config_recovered: AtomicBool,
-    pub(super) has_persisted_config: bool,
+    pub(super) has_persisted_config: AtomicBool,
     pub(super) active_profile: RwLock<UccProfile>,
     pub(super) temp_profile_name: RwLock<Option<String>>,
     pub(super) custom_fan_profiles: RwLock<BTreeMap<String, FanProfile>>,
@@ -665,7 +665,7 @@ impl LiveUccdBackend {
             config_manager: Mutex::new(deps.config_manager),
             settings: RwLock::new(settings),
             config_recovered: AtomicBool::new(recovered),
-            has_persisted_config,
+            has_persisted_config: AtomicBool::new(has_persisted_config),
             active_profile: RwLock::new(active_profile),
             temp_profile_name: RwLock::new(None),
             custom_fan_profiles: RwLock::new(custom_fan_map),
@@ -1152,8 +1152,9 @@ impl LiveUccdBackend {
     /// GPU power limits after profile switches, `PWUP` transitions, or system resume.
     pub(super) fn invalidate_nvml_power_caches(&self) {
         *self.lock_mutex(&self.nvidia_default_power_limit_w) = None;
-        // NOTE: Once `origin/hardening/v1.0-agent1` (`NvmlWrapper::invalidate_static_metadata_cache`)
-        // is merged into `hardening/v1.0-ga`, also invoke `nvml.invalidate_static_metadata_cache()` here.
+        if let Some(nvml) = self.nvml_wrapper() {
+            nvml.invalidate_static_metadata_cache();
+        }
     }
 
     /// Restores persisted `usbSleepCharging` (`0x0767 BIT(4)`) via `PlatformBackend::set_usb_sleep_charging`.

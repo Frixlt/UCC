@@ -1327,27 +1327,27 @@ impl LiveUccdBackend {
         let _tx_guard = InFlightTxGuard::enter(self, tx_id);
         let (has_start, has_end, has_type, has_prof, has_prio) = {
             let s = self.read_rw(&self.settings);
-            let cfg_start = if self.has_persisted_config {
+            let cfg_start = if self.has_persisted_config.load(Ordering::Acquire) {
                 s.charge_start_threshold
             } else {
                 None
             };
-            let cfg_end = if self.has_persisted_config {
+            let cfg_end = if self.has_persisted_config.load(Ordering::Acquire) {
                 s.charge_end_threshold
             } else {
                 None
             };
-            let cfg_type = if self.has_persisted_config {
+            let cfg_type = if self.has_persisted_config.load(Ordering::Acquire) {
                 s.charge_type.as_deref()
             } else {
                 None
             };
-            let cfg_prof = if self.has_persisted_config {
+            let cfg_prof = if self.has_persisted_config.load(Ordering::Acquire) {
                 s.charging_profile.as_deref()
             } else {
                 None
             };
-            let cfg_prio = if self.has_persisted_config {
+            let cfg_prio = if self.has_persisted_config.load(Ordering::Acquire) {
                 s.charging_priority.as_deref()
             } else {
                 None

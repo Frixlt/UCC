@@ -1077,7 +1077,7 @@ impl LiveUccdBackend {
         }
         let (cfg_start, cfg_end, cfg_type, cfg_prof, cfg_prio) = {
             let s = self.read_rw(&self.settings);
-            if self.has_persisted_config {
+            if self.has_persisted_config.load(Ordering::Acquire) {
                 (
                     s.charge_start_threshold,
                     s.charge_end_threshold,
@@ -1347,7 +1347,7 @@ impl LiveUccdBackend {
     ) {
         let (cfg_start, cfg_end, cfg_type, cfg_prof, cfg_prio) = {
             let s = self.read_rw(&self.settings);
-            if self.has_persisted_config {
+            if self.has_persisted_config.load(Ordering::Acquire) {
                 (
                     s.charge_start_threshold,
                     s.charge_end_threshold,

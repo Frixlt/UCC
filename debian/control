@@ -19,6 +19,8 @@ Package: ucc
 Architecture: any
 Section: utils
 Depends: ${shlibs:Depends}, ${misc:Depends},
+         dbus,
+         hicolor-icon-theme,
          systemd,
          qt6-qpa-plugins,
          polkitd | policykit-1

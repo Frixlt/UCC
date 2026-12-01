@@ -188,7 +188,7 @@ if(DBUS_RUN_SESSION_EXECUTABLE AND BUILD_GUI)
 
     add_executable(test_gui_regressions test_gui_regressions.cpp)
     target_include_directories(test_gui_regressions PRIVATE ${CMAKE_SOURCE_DIR}/ucc-gui/inc ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/libucc-dbus)
-    target_compile_definitions(test_gui_regressions PRIVATE UCC_REPO_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\")
+    target_compile_definitions(test_gui_regressions PRIVATE "UCC_REPO_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"")
     target_link_libraries(test_gui_regressions PRIVATE ucc_gui_test_objects ucc-desktop-tray-support ucc-dbus Qt6::Widgets Qt6::Charts Qt6::Test ucc-window-activation)
     if(UCC_READ_ONLY_PREVIEW)
       add_test(

@@ -17,7 +17,7 @@
 | Возврат в авто-режим | Сброс `CUME`/`UFME` и ручного флага EC (`0x0727`/`0x0751`) + teardown драйвера | `W_UW_FANAUTO` (`_IO`) | `W_CL_FANAUTO` с битовой маской `0x0F` (`bit 0..3`) | Запись `0` в EC-регистр `0x0751` (`FAN_MANUAL_MODE`) | Запись в журнал |
 | Температуры вентиляторов | EC `0x043E` (CPU), `0x044F` (GPU) через `ECRR` / нативный `hwmon` (`D3cold`-safe) | `R_UW_FAN_TEMP` / `R_UW_FAN_TEMP2` (`0..=150 °C`) | Из битов `R_CL_FANINFO1..3` | EC `0x043E` (CPU), `0x044F` (GPU); `0` -> `SensorUnavailable` | Настраивается |
 | Лимиты скорости вентиляторов | Таблица `SMRW` + `ChassisProfile` (`RamFan 1.5` / `CUME`) | `R_UW_FANS_MIN_SPEED`, `R_UW_FANS_OFF_AVAILABLE` | Через `FanControlLogic` | `WmiPlatformLimits` (default: `fans_min_speed = 20`, `fans_off_available = true`) | Настраивается |
-| TDP-каналы (`0..=2`: PL1, PL2, PL4) | EC `0x0783`/`0x0784`/`0x0785` + заводские пределы `SMRW` + `PWUP`/`PWBT`/`PWDB` | `R_UW_TDP0..2`, `R_UW_TDP0..2_MIN/MAX`, `W_UW_TDP0..2` (канал `>= 3` отклоняется fail-closed) | Не поддерживаются (`tdp_channels = 0`) | EC `0x0740` (PL1), `0x0741` (PL2), `0x0742` (PL4); default bounds `[(15,90), (20,120), (25,140)]` | Настраивается / нет |
+| TDP-каналы (`0..=2`: PL1, PL2, PL4) | EC `0x0783`/`0x0784`/`0x0785` + заводские пределы `SMRW` + `PWUP`/`PWBT`/`PWDB` | `R_UW_TDP0..2`, `R_UW_TDP0..2_MIN/MAX`, `W_UW_TDP0..2` (канал `>= 3` отклоняется fail-closed) | Не поддерживаются (`tdp_channels = 0`) | EC `0x0783` (PL1), `0x0784` (PL2), `0x0785` (PL4, с учётом `0x0727 BIT(7)` `×2`); default bounds `[(15,90), (20,120), (25,140)]` | Настраивается / нет |
 | ODM-профили производительности | EC `0x0752` (`PERF_MODE`) + Custom mode (`0x0706`/`0x0726`/`0x0727`) | `1` = `power_save`/`powersave`/`quiet`; `2` = `enthusiast`/`balanced`/`office`; `3` = `overboost`/`performance`/`high_performance` (при `R_UW_PROFS_AVAILABLE == 2` код зажимается до `<= 1` в `profile_tx.rs`) | `0` = `quiet`/`silent`; `1` = `power_saving`/`powersave`; `2` = `performance`/`balanced`; `3` = `entertainment`/`overboost` | EC `0x0752` (`PERF_MODE`), диапазон `1..=perf_profiles_available` (default `3`) | Настраивается / нет |
 | Переключатель веб-камеры | USB-отключение UVC (в т.ч. комбинированной RGB+IR) | Нет ioctl в `tuxedo_io` | `R_CL_WEBCAM_SW` / `W_CL_WEBCAM_SW` | Не реализован (`Unsupported`) | Опционально |
 | Бренды DMI (`LaptopManufacturer`) | `MECHREVO`, `TUXEDO`, `XMG`, `PCSpecialist`, `Uniwill` (36 моделей `UniwillDeviceID`) | `TUXEDO`, `XMG`, `PCSpecialist`, `Uniwill`, `MECHREVO` (36 моделей `UniwillDeviceID`) | Clevo OEM | Uniwill `INOU0000` | — |
@@ -64,8 +64,8 @@
 | Константа `ec_reg` | Адрес EC | Назначение |
 |---|---|---|
 | `CPU_TEMP_C` / `GPU_TEMP_C` | `0x043E` / `0x044F` | Температура CPU / GPU (°C) |
-| `PL1_WATTS` / `PL2_WATTS` / `PL4_WATTS` | `0x0740` / `0x0741` / `0x0742` | Лимиты TDP (Вт) |
-| `FAN_MANUAL_MODE` | `0x0751` | `1` = ручное управление вентиляторами, `0` = авто-режим EC |
+| `PL1_WATTS` / `PL2_WATTS` / `PL4_WATTS` | `0x0783` / `0x0784` / `0x0785` | Лимиты TDP (Вт; `PL4` масштабируется `×2` при `0x0727 BIT(7)`) |
+| `FAN_MANUAL_MODE` | `0x0751` | RMW `BIT(7)` (`0x80`): `1` = ручное управление вентиляторами (`UFME`), `0` = авто-режим EC |
 | `PERF_MODE` | `0x0752` | Код профиля производительности (`1..=3`) |
 | `CPU_FAN_DUTY` / `GPU_FAN_DUTY` | `0x1804` / `0x1809` | Скважность вентиляторов (`0..=200`) |
 

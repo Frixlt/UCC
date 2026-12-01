@@ -115,10 +115,8 @@ stdenv.mkDerivation {
     substituteInPlace crates/uccd/src/sleep_state.rs \
       --replace-fail '"/usr/bin/systemctl"' '"${systemdMinimal}/bin/systemctl"'
     substituteInPlace crates/ucc-hardware/src/devices/controller.rs \
-      --replace-fail 'Path::new("/usr/bin/nvidia-smi")' 'Path::new("/run/current-system/sw/bin/nvidia-smi")' \
-      --replace-fail '.then_some("/usr/bin/nvidia-smi")' '.then_some("/run/current-system/sw/bin/nvidia-smi")' \
-      --replace-fail '["/usr/bin/systemctl", "/bin/systemctl"]' '["${systemdMinimal}/bin/systemctl", "/usr/bin/systemctl", "/bin/systemctl"]' \
-      --replace-fail '["/usr/bin/iw", "/usr/sbin/iw", "/sbin/iw"]' '["${iw}/bin/iw", "/usr/bin/iw", "/usr/sbin/iw", "/sbin/iw"]' \
+      --replace-fail '"/bin/systemctl",' '"/bin/systemctl", "${systemdMinimal}/bin/systemctl",' \
+      --replace-fail '"/sbin/iw",' '"/sbin/iw", "${iw}/bin/iw",' \
       --replace-fail 'Self::new("/sys", "/proc", default_process_runner(), "/usr/bin")' 'Self::new("/sys", "/proc", default_process_runner(), "/run/current-system/sw/bin")'
   '';
 

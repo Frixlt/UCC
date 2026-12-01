@@ -16,6 +16,8 @@ on:
       - 'Cargo.toml'
       - 'crates/**/Cargo.toml'
       - 'Cargo.lock'
+      - 'crates/ucc-hardware/src/devices/controller.rs'
+      - 'crates/uccd/src/sleep_state.rs'
       - 'tests/CMakeLists.txt'
       - 'CMakeLists.txt'
   pull_request:
@@ -29,6 +31,8 @@ on:
       - 'Cargo.toml'
       - 'crates/**/Cargo.toml'
       - 'Cargo.lock'
+      - 'crates/ucc-hardware/src/devices/controller.rs'
+      - 'crates/uccd/src/sleep_state.rs'
       - 'tests/CMakeLists.txt'
       - 'CMakeLists.txt'
   workflow_dispatch:
