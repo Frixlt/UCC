@@ -8,33 +8,45 @@
 ucc-cli [GLOBAL_FLAGS] <COMMAND> [ARGS...]
 ```
 
-Запуск без аргументов выводит справку (`arg_required_else_help = true`) и завершается с кодом `1`.
+Запуск без аргументов выводит справку (`arg_required_else_help = true`) и завершается с кодом `1`. Запуск только с `--json` / `-j` без подкоманды выводит `{"ok":false,"error":"No subcommand provided"}` в `stdout` (и сообщение в `stderr`) с кодом `1`.
 
 ### Глобальные флаги
 
 | Флаг | Короткий | Алиас | Описание |
 |---|---|---|---|
-| `--json` | `-j` | — | Вывод структурированного JSON вместо текстовых таблиц (действует глобально до и после подкоманды). |
+| `--json` | `-j` | — | Вывод структурированного JSON вместо текстовых таблиц (действует глобально до и после подкоманды; распознаётся также до разбора аргументов, чтобы ошибки валидации и парсинга выводились в формате `{"ok":false,"error":"..."}`). |
 | `--version` | `-v` | `-V` | Вывод версии `ucc-cli` и завершение с кодом `0`. |
 | `--help` | `-h` | — | Вывод справки по CLI или подкоманде и завершение с кодом `0`. |
 
+В режиме `--json`:
+- успешные записывающие команды возвращают `{"ok":true}` (в текстовом режиме — `OK` в `stdout`);
+- отклонение операции демоном возвращает `{"ok":false,"error":"Command rejected by daemon"}` в `stdout` и `FAILED` в `stderr` (код `1`);
+- любые ошибки (валидации, Polkit/D-Bus `AccessDenied`, транспорта D-Bus, таймауты, `UCC_READ_ONLY_PREVIEW`) выводят `{"ok":false,"error":"..."}` в `stdout` и текст ошибки в `stderr`.
+
 ### Коды возврата (Exit Codes)
 
-| Код | Значение |
-|---|---|
-| `0` | Успешное выполнение команды (включая `--help`, `--version`, `completions`, `man`, `version`). |
-| `1` | Ошибка разбора аргументов, невалидные параметры, отклонение операции демоном (`FAILED`) или ошибка RPC-вызова. |
-| `2` | Невозможность подключиться к шине D-Bus либо сервис `com.uniwill.uccd` (или указанный в `UCCD_DBUS_SERVICE`) не имеет владельца на шине. |
+| Код | Категория | Значение |
+|---|---|---|
+| `0` | Успех | Успешное выполнение команды (включая `--help`, `--version`, `completions`, `man`, `version`), а также штатное завершение при `BrokenPipe` (`SIGPIPE`) на `stdout`. |
+| `1` | Валидация / Polkit (`AccessDenied`) / ошибка выполнения | Ошибка разбора аргументов `clap` или локальной валидации (невалидный JSON, выход за диапазон, запрещённый код помпы `1`, недопустимый enum клавиши/действия, `start >= end` и т.п.); отказ авторизации Polkit / D-Bus `AccessDenied` (`org.freedesktop.DBus.Error.AccessDenied`, `org.freedesktop.PolicyKit1.Error.NotAuthorized`, `*.AccessDenied` — как на этапе подключения/проверки `GetDeviceName`, так и при RPC-вызове, с сообщением `Permission denied (Polkit/D-Bus authorization failed): ...`); блокировка записи при активной `UCC_READ_ONLY_PREVIEW`; отклонение операции демоном (`FAILED`); невалидный JSON от демона; прочие нетранспортные ошибки RPC (включая `RPC call deadline exceeded`). |
+| `2` | Транспорт / подключение D-Bus | Невозможность подключиться к шине D-Bus, невалидное имя сервиса, таймаут подключения (`2 с`) или проверки `GetDeviceName`, отсутствие владельца сервиса `com.uniwill.uccd` (или `UCCD_DBUS_SERVICE`) на шине (`NameHasOwner == false`), либо транспортная ошибка / разрыв соединения во время RPC (`InputOutput`, `Address`, `Handshake`, `org.freedesktop.DBus.Error.ServiceUnknown`, `org.freedesktop.DBus.Error.NameHasNoOwner`, `org.freedesktop.DBus.Error.Disconnected`). |
 
-### Переменные окружения и RPC-таймаут
+При параллельном выполнении нескольких RPC-запросов (например, `status`, `monitor`, `cpu`, `gpu`, `profile`, `fan`) ошибки приоритизируются в порядке: `AccessDenied` (код `1`) → транспортная ошибка D-Bus (код `2`) → первая прочая ошибка (код `1`).
+
+### Переменные окружения и RPC-таймауты
 
 | Переменная | Назначение |
 |---|---|
-| `UCCD_DBUS_SERVICE` | Переопределяет D-Bus имя сервиса (по умолчанию `com.uniwill.uccd`). Установка переменной автоматически переключает подключение на `session` bus. |
-| `UCCD_DBUS_SESSION` | При наличии (любое значение) переключает подключение на `session` bus вместо `system` bus. |
-| `UCC_READ_ONLY_PREVIEW` | При активации (`1`/`true`) блокирует все записывающие подкоманды до обращения к D-Bus с кодом выхода `1`. |
+| `UCCD_DBUS_SERVICE` | Переопределяет D-Bus имя сервиса (по умолчанию `com.uniwill.uccd`; пустые/пробельные значения игнорируются). Если `UCCD_DBUS_SESSION` не задана явно, установка `UCCD_DBUS_SERVICE` по умолчанию переключает подключение на `session` bus. |
+| `UCCD_DBUS_SESSION` | Явный булев переключатель шины: `1`/`true`/`yes`/`on` — `session` bus, `0`/`false`/`no`/`off` — `system` bus (без учёта регистра; пустые или нераспознанные значения игнорируются). Имеет приоритет над автоматическим выбором `session` bus при заданном `UCCD_DBUS_SERVICE`. |
+| `UCC_READ_ONLY_PREVIEW` | При активации (`1`/`true`) блокирует все записывающие подкоманды (включая `cpu governor <NAME>`, `cpu epp <PREFERENCE>`, `cpu frequency <MIN> <MAX>`) до обращения к D-Bus с кодом выхода `1`. |
 
-- **Таймауты D-Bus RPC**: операции чтения ограничены `DEFAULT_RPC_TIMEOUT = 1500 мс` (`with_rpc_timeout`), операции записи — `WRITE_RPC_TIMEOUT = 35 с` (`with_write_rpc_timeout`, с запасом на интерактивную авторизацию Polkit). При превышении лимита возвращается ошибка `RPC call deadline exceeded`.
+- **Таймауты и параллелизм D-Bus RPC**:
+  - этап подключения к шине, `NameHasOwner` и сборка прокси: `2 с`;
+  - операции чтения и первичная проверка `GetDeviceName`: `DEFAULT_RPC_TIMEOUT = 12 с` (`with_rpc_timeout`);
+  - операции записи: `WRITE_RPC_TIMEOUT = 45 с` (`with_write_rpc_timeout`, с запасом на интерактивную авторизацию Polkit);
+  - ограничение параллельных чтений одного клиента: `MAX_CONCURRENT_READ_RPCS = 6` (строго ниже лимита демона `MAX_PER_SENDER_READ_AUTH = 8`).
+  - при превышении таймаута RPC возвращается ошибка `RPC call deadline exceeded` (код выхода `1`).
 - Команды `completions`, `man` и `version` выполняются локально и не требуют запущенного `uccd`.
 
 ---
@@ -50,7 +62,7 @@ ucc-cli status
 ucc-cli status --json
 ```
 
-Схема вывода `--json`:
+Схема вывода `--json` (недоступные опциональные поля опускаются; `waterCooler.supported`/`enabled`/`fanSpeed`/`pumpLevel` включаются только при поддержке СЖО; секция `charging` включается только при доступности управления зарядкой):
 
 ```json
 {
@@ -74,7 +86,7 @@ ucc-cli status --json
 | Флаг | Короткий | По умолчанию | Описание |
 |---|---|---|---|
 | `--count <N>` | `-n` | `0` | Количество итераций (`0` — бесконечно; значения `< 0` отклоняются с кодом `1`). |
-| `--interval <SEC>` | `-i` | `2` | Интервал опроса в секундах (минимум `1`). |
+| `--interval <SEC>` | `-i` | `2` | Интервал опроса в секундах (минимум `1`; значения `< 1` отклоняются с кодом `1`). |
 
 ```bash
 ucc-cli monitor
@@ -82,7 +94,7 @@ ucc-cli mon -n 10 -i 1
 ucc-cli monitor -n 5 --json
 ```
 
-Схема каждой строки (NDJSON) при `--json`:
+Схема каждой строки (NDJSON) при `--json` (недоступные метрики имеют значение `null`):
 
 ```json
 {"cpu":{"fanPercent":35,"frequency":3200,"power":24.5,"temperature":55},"gpu":{"fanPercent":30,"frequency":1350,"power":18.2,"temperature":48}}
@@ -99,8 +111,8 @@ ucc-cli monitor -n 5 --json
 | `set` | `activate` | `<ID>` | `SetActiveProfile` | Активация профиля по `ID`. |
 | `defaults` | `default` | — | `GetDefaultProfilesJSON` | Список встроенных профилей. |
 | `customs` | `custom` | — | `GetCustomProfilesJSON` | Список пользовательских профилей. |
-| `apply` | — | `<JSON>` | `ApplyProfile` | Применение профиля напрямую из JSON-строки. |
-| `save` | `create` | `<JSON>` | `SaveCustomProfile` | Сохранение пользовательского профиля из JSON-строки. |
+| `apply` | — | `<JSON>` | `ApplyProfile` | Применение профиля напрямую из JSON-строки (JSON валидируется локально до обращения к D-Bus). |
+| `save` | `create` | `<JSON>` | `SaveCustomProfile` | Сохранение пользовательского профиля из JSON-строки (JSON валидируется локально до обращения к D-Bus). |
 | `delete` | `del`, `rm` | `<ID>` | `DeleteCustomProfile` | Удаление пользовательского профиля по `ID`. |
 
 Схема `--json` для `profile list`: `{"builtin": [...], "custom": [...], "active": {...}}`. Для `get` — объект `UccProfile`; для `defaults`/`customs` — JSON-массив `UccProfile[]`.
@@ -114,12 +126,12 @@ ucc-cli profile delete custom-gaming
 
 ### 2.4. `statemap` (алиас: `state-map`)
 
-Просмотр настроек и привязка профилей к состояниям питания (`power_ac`, `power_bat`, `power_type_c`, `power_wc`). Без подкоманды выполняется `statemap get`.
+Просмотр настроек и привязка профилей к состояниям питания (`power_ac`, `power_bat`, `power_wc`, `power_type_c`). Без подкоманды выполняется `statemap get`.
 
 | Подкоманда | Алиасы | Аргументы | D-Bus метод | Описание |
 |---|---|---|---|---|
 | `get` | `show` | — | `GetSettingsJSON` | Вывод таблицы `stateMap` и флагов подсистем. При `--json` — полный объект `GetSettingsJSON`. |
-| `set` | — | `<STATE> <PROFILE_ID>` | `SetStateMap` | Привязка состояния питания к `PROFILE_ID`. |
+| `set` | — | `<STATE> <PROFILE_ID>` | `SetStateMap` | Привязка состояния питания (`power_ac`, `power_bat`, `power_wc`, `power_type_c`) к `PROFILE_ID`. |
 
 ```bash
 ucc-cli statemap get --json
@@ -134,8 +146,8 @@ ucc-cli state-map set power_bat __quiet__
 |---|---|---|---|---|
 | `list` | `ls` | — | `GetFanProfileNames`, `GetCustomFanProfilesJSON` | Список встроенных и пользовательских профилей вентиляторов. При `--json`: `{"builtin": [...], "custom": [...]}`. |
 | `get` | `show` | `<ID>` | `GetFanProfile` / `GetCustomFanProfilesJSON` | Таблицы кривых (`tableCPU`, `tableGPU`, `tablePump`, `tableWaterCoolerFan`). При `--json` — объект кривых. |
-| `set` | `activate` | `<ID>` | `ApplyFanProfiles` | Загружает профиль по `ID`, преобразует ключи `tableCPU->cpu`, `tableGPU->gpu`, `tablePump->pump`, `tableWaterCoolerFan->waterCoolerFan` и применяет. |
-| `apply` | — | `<JSON>` | `ApplyFanProfiles` | Прямое применение JSON с таблицами кривых. |
+| `set` | `activate` | `<ID>` | `ApplyFanProfiles` | Загружает профиль по `ID`, преобразует ключи `tableCPU->cpu`, `tableGPU->gpu`, `tablePump->pump`, `tableWaterCoolerFan->waterCoolerFan`, добавляет `"fanProfileId"` и применяет. |
+| `apply` | — | `<JSON>` | `ApplyFanProfiles` | Прямое применение JSON с таблицами кривых (JSON валидируется локально до обращения к D-Bus). |
 | `revert` | — | — | `RevertFanProfiles` | Возврат кривых вентиляторов к значениям по умолчанию активного профиля. |
 
 ```bash
@@ -155,8 +167,8 @@ ucc-cli fan revert
 | `enable` | `on` | — | `EnableWaterCooler(true)` | Включение подключения СЖО. |
 | `disable` | `off` | — | `EnableWaterCooler(false)` | Отключение СЖО. |
 | `fan` | — | `<PERCENT>` (`0..=100`) | `SetWaterCoolerFanSpeed` | Скорость вентилятора СЖО в %. |
-| `pump` | — | `<CODE>` | `SetWaterCoolerPumpVoltage` | Код напряжения помпы: `0`=11V High, `2`=7V Low, `3`=8V Med, `4`=Off. Код `1` (12V) и прочие отклоняются локально с кодом `1`. |
-| `led` | — | `<R> <G> <B> <MODE>` | `SetWaterCoolerLEDColor` | Цвет RGB (`0..=255`) и режим (`0`=static, `1`=breathing и др.). |
+| `pump` | — | `<CODE>` | `SetWaterCoolerPumpVoltage` | Код напряжения помпы: `0`=11V High, `2`=7V Low, `3`=8V Med, `4`=Off. Код `1` (12V) и любые прочие значения отклоняются локально с кодом `1`. |
+| `led` | — | `<R> <G> <B> <MODE>` (`0..=255`) | `SetWaterCoolerLEDColor` | Цвет RGB (`0..=255`) и режим (`0..=255`; `0`=static, `1`=breathing и др.). |
 | `led-off` | `led_off` | — | `TurnOffWaterCoolerLED` | Выключение LED СЖО. |
 
 ```bash
@@ -175,9 +187,9 @@ ucc-cli cooler led-off
 | Подкоманда | Аргументы | D-Bus метод | Описание |
 |---|---|---|---|
 | `status` | — | `GetCpuCoreCount`, `GetFanDataCPU`, `GetCpuFrequencyMHz`, `GetCpuPowerValuesJSON`, `GetAvailableGovernors`, `GetAvailableEPPs`, `GetCpuFrequencyLimitsJSON` | Полная сводка CPU. При `--json`: `{"coreCount", "temperature", "frequency", "power", "availableGovernors", "availableEPPs", "minFrequencyMHz", "maxFrequencyMHz"}`. |
-| `governor` | `[NAME]` | `GetAvailableGovernors` | Без аргумента — выводит список доступных governors (JSON-массив при `--json`). С аргументом возвращает код `1` (настройка выполняется через профиль). |
-| `epp` | `[PREFERENCE]` | `GetAvailableEPPs` | Без аргумента — выводит список доступных EPP (JSON-массив при `--json`). С аргументом возвращает код `1` (настройка выполняется через профиль). |
-| `frequency` | `<MIN> <MAX>` | — | Возвращает код `1`: прямая установка частот через D-Bus не поддерживается, выполняется через профиль. |
+| `governor` | `[NAME]` | `GetAvailableGovernors` | Без аргумента — выводит список доступных governors (JSON-массив при `--json`). С аргументом возвращает код `1` (прямая запись через D-Bus не поддерживается, настройка выполняется через профиль). |
+| `epp` | `[PREFERENCE]` | `GetAvailableEPPs` | Без аргумента — выводит список доступных EPP (JSON-массив при `--json`). С аргументом возвращает код `1` (прямая запись через D-Bus не поддерживается, настройка выполняется через профиль). |
+| `frequency` | `<MIN> <MAX>` (`>= 0`, МГц) | — | Возвращает код `1`: прямая установка частот через D-Bus не поддерживается, выполняется через профиль. |
 
 ```bash
 ucc-cli cpu status --json
@@ -234,10 +246,10 @@ ucc-cli odm --json
 
 | Подкоманда | Алиасы | Аргументы | D-Bus метод | Описание |
 |---|---|---|---|---|
-| `status` | — | — | `GetCurrentChargingProfile`, `GetChargingProfilesAvailable`, `GetCurrentChargingPriority`, `GetChargingPrioritiesAvailable`, `GetChargeType`, `GetChargeStartThreshold`, `GetChargeEndThreshold` | Текущее состояние зарядки. При `--json`: `{"available", "profile", "priority", "type", "startThreshold", "endThreshold", "availableProfiles", "availablePriorities"}`. |
+| `status` | — | — | `GetCurrentChargingProfile`, `GetChargingProfilesAvailable`, `GetCurrentChargingPriority`, `GetChargingPrioritiesAvailable`, `GetChargeType`, `GetChargeStartThreshold`, `GetChargeEndThreshold`, `GetChargeEndAvailableThresholds` | Текущее состояние зарядки. При `--json`: `{"available", "profile", "priority", "type", "startThreshold", "endThreshold", "availableProfiles", "availablePriorities"}`. |
 | `set-profile` | `set_profile` | `<PROFILE>` | `SetChargingProfile` | Установка профиля зарядки. |
 | `set-priority` | `set_priority` | `<PRIORITY>` | `SetChargingPriority` | Установка приоритета зарядки. |
-| `set-thresholds` | `set_thresholds` | `<START> <END>` | `SetChargeStartThreshold`, `SetChargeEndThreshold` | Установка порогов (`0 <= start < end <= 100`). Применяет в безопасном порядке относительно предыдущего `end` и откатывает первый порог при ошибке второго. Требует Polkit `manage-hardware`. |
+| `set-thresholds` | `set_thresholds` | `<START> <END>` | `SetChargeStartThreshold`, `SetChargeEndThreshold` | Установка порогов (`start` в `0..=100`, `end` в `1..=100`, `start < end`). Применяет пороги в безопасном порядке относительно предыдущих `start`/`end` (с fallback, если предыдущие пороги недоступны) и откатывает первый порог при ошибке второго. Требует Polkit `manage-hardware`. |
 
 ```bash
 ucc-cli charging status --json
@@ -252,9 +264,9 @@ ucc-cli charging set-thresholds 40 80
 | Подкоманда | Алиасы | Аргументы | D-Bus метод | Описание |
 |---|---|---|---|---|
 | `info` | `caps` | — | `GetKeyboardBacklightCapabilitiesJSON` | Возможности подсветки (зоны, максимумы каналов, режимы). При `--json` — объект capabilities. |
-| `get` | `show` | — | `GetKeyboardBacklightStatesJSON` | Текущее состояние зон (единый цвет или таблица по зонам). При `--json` — сырой JSON состояний. |
-| `set` | — | `<JSON>` | `SetKeyboardBacklightStatesJSON` | Применение конфигурации подсветки из JSON. |
-| `color` | — | `<R> <G> <B> [BRIGHTNESS]` | `GetKeyboardBacklightCapabilitiesJSON`, `SetKeyboardBacklightStatesJSON` | Установка статического цвета (`mode: 0`) на все зоны; `BRIGHTNESS` по умолчанию `128` (`0..=255`). |
+| `get` | `show` | — | `GetKeyboardBacklightStatesJSON` | Текущее состояние зон (единый цвет или таблица по зонам). При `--json` — JSON состояний. |
+| `set` | — | `<JSON>` | `SetKeyboardBacklightStatesJSON` | Применение конфигурации подсветки из JSON (JSON валидируется локально до обращения к D-Bus). |
+| `color` | — | `<R> <G> <B> [BRIGHTNESS]` | `GetKeyboardBacklightCapabilitiesJSON`, `SetKeyboardBacklightStatesJSON` | Установка статического цвета (`mode: 0`, `R/G/B` в `0..=255`) на все зоны (число зон ограничивается `1..=256`); `BRIGHTNESS` проверяется по `0..=maxBrightness` из capabilities (по умолчанию `min(128, maxBrightness)`; при `maxBrightness == 0` отклоняется с кодом `1`). |
 | `profiles` | `profile-list`, `ls` | — | `GetCustomKeyboardProfilesJSON` | Список пользовательских профилей подсветки с тегами привязок `[AC, ...]`. |
 | `activate` | `use` | `<ID>` | `GetCustomKeyboardProfilesJSON`, `SetKeyboardBacklightStatesJSON` | Активация сохранённого профиля по `id` или `name`. |
 
@@ -273,7 +285,7 @@ ucc-cli keyboard activate night-amber
 |---|---|---|---|
 | `get` | — | `GetLightbarSettingsJSON` | Чтение конфигурации Lightbar. |
 | `status` | — | `GetLightbarStatusJSON` | Чтение текущего состояния Lightbar. |
-| `set` | `<JSON>` | `SetLightbarSettingsJSON` | Применение настроек Lightbar из JSON. |
+| `set` | `<JSON>` | `SetLightbarSettingsJSON` | Применение настроек Lightbar из JSON (JSON валидируется локально до обращения к D-Bus). |
 | `test` | — | `TriggerLightbarAnimation(true)` | Принудительный запуск тестовой анимации. |
 | `notify` | — | `TriggerLightbarAnimation(false)` | Запуск анимации уведомления (с учётом `managed`/`silent_mode`). |
 
@@ -285,10 +297,10 @@ ucc-cli lightbar test
 
 ### 2.14. `brightness` (алиас: `br`)
 
-| Подкоманда | Аргументы | D-Bus метод | Вывод `--json` |
+| Подкоманда | Аргументы | D-Bus метод | Вывод (текст / `--json`) |
 |---|---|---|---|
-| `get` | — | `GetDisplayBrightness` | `{"brightness": 80}` |
-| `set` | `<VALUE>` (`0..=100`) | `SetDisplayBrightness` | `OK` / `FAILED` |
+| `get` | — | `GetDisplayBrightness` | `<VALUE>` / `{"brightness": 80}` (если яркость не поддерживается, возвращает код `1`). |
+| `set` | `<VALUE>` (`0..=100`) | `SetDisplayBrightness` | `OK` / `FAILED` (в `--json`: `{"ok":true}` / `{"ok":false,"error":"..."}`). |
 
 ```bash
 ucc-cli br get --json
@@ -297,10 +309,10 @@ ucc-cli brightness set 75
 
 ### 2.15. `webcam`
 
-| Подкоманда | Аргументы | D-Bus метод | Вывод `--json` |
+| Подкоманда | Аргументы | D-Bus метод | Вывод (текст / `--json`) |
 |---|---|---|---|
-| `get` | — | `GetWebcamSWStatus` | `{"webcamEnabled": true}` |
-| `set` | `<VALUE>` (`on`/`off`, `true`/`false`, `1`/`0`, `yes`/`no`, `enable`/`enabled`, `disable`/`disabled`) | `SetWebcam` | `OK` / `FAILED` |
+| `get` | — | `GetWebcamSWStatus` | `enabled`/`disabled` / `{"webcamEnabled": true}`. |
+| `set` | `<VALUE>` (`on`/`off`, `true`/`false`, `1`/`0`, `yes`/`no`, `enable`/`enabled`, `disable`/`disabled`) | `SetWebcam` | `OK` / `FAILED` (в `--json`: `{"ok":true}` / `{"ok":false,"error":"..."}`). |
 
 ```bash
 ucc-cli webcam get --json
@@ -309,10 +321,10 @@ ucc-cli webcam set off
 
 ### 2.16. `fnlock` (алиас: `fn-lock`)
 
-| Подкоманда | Аргументы | D-Bus метод | Вывод `--json` |
+| Подкоманда | Аргументы | D-Bus метод | Вывод (текст / `--json`) |
 |---|---|---|---|
-| `get` | — | `GetFnLockStatus` | `{"fnLock": false}` |
-| `set` | `<VALUE>` (`on`/`off`, `true`/`false`, `1`/`0`, `yes`/`no`, `enable`/`enabled`, `disable`/`disabled`) | `SetFnLockStatus` | `OK` / `FAILED` |
+| `get` | — | `GetFnLockStatus` | `on`/`off` / `{"fnLock": false}`. |
+| `set` | `<VALUE>` (`on`/`off`, `true`/`false`, `1`/`0`, `yes`/`no`, `enable`/`enabled`, `disable`/`disabled`) | `SetFnLockStatus` | `OK` / `FAILED` (в `--json`: `{"ok":true}` / `{"ok":false,"error":"..."}`). |
 
 ```bash
 ucc-cli fnlock get --json
@@ -328,7 +340,7 @@ ucc-cli fn-lock set on
 | `get` | — | `GetPowerDeviceSettingsJSON` | Чтение настроек устройств питания. |
 | `status` | — | `GetPowerDeviceStatusJSON` | Чтение текущего статуса устройств питания. |
 | `scan` | — | `ScanPowerDevices` | Запуск сканирования sysfs-устройств. |
-| `set` | `<JSON>` | `SetPowerDeviceSettingsJSON` | Запись настроек устройств питания из JSON. |
+| `set` | `<JSON>` | `SetPowerDeviceSettingsJSON` | Запись настроек устройств питания из JSON (JSON валидируется локально до обращения к D-Bus). |
 
 ```bash
 ucc-cli devices status --json
@@ -337,12 +349,24 @@ ucc-cli devices scan
 
 ### 2.18. `hotkeys` (алиас: `hotkey`)
 
-Переназначение 7 аппаратных WMI-клавиш (`mode_button`, `fn_f2`, `fn_f4`, `fn_f6`, `fn_f7`, `camera`, `fan_boost`).
+Переназначение 7 аппаратных WMI-клавиш.
 
 | Подкоманда | Алиасы | Аргументы | D-Bus метод | Описание |
 |---|---|---|---|---|
 | `list` | `ls`, `get`, `show` | — | `GetHotkeyActionsJSON` | Вывод текущих привязок всех 7 аппаратных клавиш (при `--json` — JSON-объект ключ → действие). |
-| `set` | — | `<KEY> <ACTION>` | `SetHotkeyAction` | Назначение действия: `default`, `firmware` (только для `mode_button`), `disabled`, `lock_screen`, `cycle_profiles`, `toggle_custom_max`, `toggle_webcam`, `toggle_win_lock`, `emit_key_f13`..`emit_key_f20`. |
+| `set` | — | `<KEY> <ACTION>` | `SetHotkeyAction` | Назначение действия для указанной клавиши (оба аргумента проверяются локально через `ValueEnum`). |
+
+Допустимые значения `<KEY>` (`HotkeyKeyArg`):
+- `mode_button` — Performance Mode (`0x00B0`)
+- `fn_f2` — Fn+F2 (Win-Lock)
+- `fn_f4` — Fn+F4 (`0x00A4`)
+- `fn_f6` — Fn+F6 (Kbd Brightness -)
+- `fn_f7` — Fn+F7 (Kbd Brightness +)
+- `camera` — Camera (`Sc` / `0x00CF`)
+- `fan_boost` — Fan Boost (`0x00A7`)
+
+Допустимые значения `<ACTION>` (`HotkeyActionArg`):
+- `default`, `firmware` (допустимо только для `mode_button`; для остальных клавиш отклоняется локально с кодом `1`), `disabled`, `lock_screen`, `cycle_profiles`, `toggle_custom_max`, `toggle_webcam`, `toggle_win_lock`, `emit_key_f13`, `emit_key_f14`, `emit_key_f15`, `emit_key_f16`, `emit_key_f17`, `emit_key_f18`, `emit_key_f19`, `emit_key_f20`.
 
 ```bash
 ucc-cli hotkeys list --json
@@ -352,11 +376,13 @@ ucc-cli hotkeys set fn_f4 emit_key_f13
 
 ### 2.19. `completions`, `man`, `version`
 
+Локальные подкоманды (не требуют запущенного `uccd` и подключения к D-Bus):
+
 | Подкоманда | Аргументы | Описание |
 |---|---|---|
 | `completions` | `<SHELL>` (`bash`, `zsh`, `fish`, `powershell`, `elvish`) | Генерация скрипта автодополнения в `stdout` через `clap_complete`. |
 | `man` | — | Генерация man-страницы в формате groff в `stdout` через `clap_mangen`. |
-| `version` | — | Вывод `ucc-cli <CARGO_PKG_VERSION>` в `stdout`. |
+| `version` | — | Вывод `ucc-cli <CARGO_PKG_VERSION>` в `stdout` (при `--json`: `{"version":"<CARGO_PKG_VERSION>"}`). |
 
 ---
 

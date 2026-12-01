@@ -1,4 +1,4 @@
-# Windows Port Engineering Notes (`M15.1`–`M15.5`)
+# Windows Port Engineering Notes (`M15.1`–`M15.5`, `d15fe00`)
 
 Reference architecture: [`ADR-06: Cross-Platform Linux-First & Windows Architecture`](./execution/decisions/ADR-06-windows-port-architecture.md).
 
@@ -6,68 +6,91 @@ Reference architecture: [`ADR-06: Cross-Platform Linux-First & Windows Architect
 
 `ucc-rusted` keeps Linux (`#[cfg(unix)]`) as a first-class target while isolating OS-specific boundaries behind portable traits so Windows 10/11 builds reuse the single-source domain logic in `ucc-core`, `ucc-config`, fan/cooler controllers, and JSON-RPC dispatch semantics.
 
-- **Linux-only subsystems gated under `#[cfg(unix)]`:** `tuxedo_io` ioctls, Polkit authorization, `systemd` unit/sleep hooks, Linux `sysfs` ASPM/cpufreq/governor writes, BlueZ D-Bus GATT, `ksni` SNI tray, and XDG autostart/session notification snoopers.
+- **Linux-only subsystems gated under `#[cfg(unix)]`:** `tuxedo_io` / `uwcc` ioctls, Polkit authorization, `systemd` unit/sleep hooks, Linux `sysfs` ASPM/cpufreq/governor writes, BlueZ D-Bus GATT, `ksni` SNI tray, and XDG autostart/session notification snoopers.
 - **Cross-platform path resolution (`ucc-config::platform_paths`):**
   - Unix: `/etc/ucc/settings.json`, `$XDG_CONFIG_HOME/ucc` (fallback `$HOME/.config/ucc`, then `/var/lib/ucc/user-config`), `/run/ucc/sleep-state.json`.
   - Windows: `%ProgramData%\ucc-rusted\settings.json`, `%APPDATA%\ucc-rusted` (fallback `%USERPROFILE%\AppData\Roaming\ucc-rusted`, then `%ProgramData%\ucc-rusted`), `%ProgramData%\ucc-rusted\run\sleep-state.json`.
 
-| Milestone | Scope | Primary Crates / Surfaces |
-|---|---|---|
-| `M15.1` | Named Pipe IPC, ACL/SID security boundary, Windows SCM service wrapper, platform paths | `ucc-dbus`, `ucc-config`, `uccd` |
-| `M15.2` | Driverless ACPI WMI EC backend (`root\WMI` `AcpiTest_MULong`) & EV/WHQL boundary | `ucc-hardware` |
-| `M15.3` | `nvml.dll` resolution, Windows Power Management GUIDs, display refresh/brightness, lid events | `ucc-hardware`, `uccd` |
-| `M15.4` | WinRT BLE GATT cooler transport & Windows USB HID lighting transport | `ucc-hardware`, `ucc-lighting` |
-| `M15.5` | Windows tray (`Shell_NotifyIconW`), standalone `Qt6::Widgets` GUI build, CI & contract tests | `ucc-desktop`, `ucc-gui`, `.github/workflows/windows-check.yml` |
+| Milestone | Scope | Primary Crates / Surfaces | Status (`d15fe00`) |
+|---|---|---|---|
+| `M15.1` | Named Pipe IPC, SDDL ACL/SID security boundary, Windows SCM service wrapper, platform paths | `ucc-dbus`, `ucc-config`, `uccd` | Implemented + CI tested (`ucc-config`, `ucc-dbus`); `uccd` contract-tested |
+| `M15.2` | Driverless ACPI WMI EC backend (`root\WMI` `AcpiTest_MULong`) & EV/WHQL boundary | `ucc-hardware` | Implemented + Linux contract-tested |
+| `M15.3` | `nvml.dll` resolution, Windows Power Management GUIDs, display refresh/brightness, lid events | `ucc-hardware`, `uccd` | Implemented + Linux contract-tested |
+| `M15.4` | WinRT BLE GATT cooler transport seam & Windows USB HID lighting transport | `ucc-hardware`, `ucc-lighting` | Seam + contract tests done; live WinRT async GATT methods return `E_NOTIMPL` |
+| `M15.5` | Windows tray (`Shell_NotifyIconW`), standalone `Qt6::Widgets` GUI build, CI & contract tests | `ucc-desktop`, `ucc-gui`, `.github/workflows/windows-check.yml` | CI active for `ucc-core`/`ucc-config`/`ucc-dbus`; tray/GUI pipe client post-RC1 |
 
 ## 2. `M15.1` — Named Pipe IPC & Windows Service Wrapper
 
-### Transport & Framing (`ucc-dbus::ipc`)
+### Transport, Framing & Worker Pool (`ucc-dbus::ipc`, `ucc-dbus::named_pipe`)
 
 - **Endpoint:** `\\.\pipe\ucc-rusted` (`WINDOWS_NAMED_PIPE_PATH`), mirroring `com.uniwill.uccd` on Linux D-Bus (`IpcTransportKind::NamedPipe` vs `IpcTransportKind::Dbus`).
-- **Wire format:** Newline-delimited UTF-8 JSON-RPC frames (`IpcRequest { id, method, params }` / `IpcResponse { id, ok, result, error }`) encoded/decoded via `encode_frame` / `decode_frame` and routed through `dispatch_json_rpc(&dyn UccdBackend, &IpcRequest)`.
+- **Wire format:** Newline-delimited UTF-8 JSON-RPC frames (`IpcRequest { id, method, params }` / `IpcResponse { id, ok, result, error }`) encoded/decoded via `encode_frame` / `decode_frame_bounded` and routed through `dispatch_json_rpc_with_identity(&dyn UccdBackend, &IpcRequest, &CallerIdentity)`.
 - **Payload cap:** Enforces the 256 KiB frame limit (`MAX_IPC_FRAME_BYTES`, `262_144` bytes, mirroring `MAX_DBUS_JSON_PAYLOAD_BYTES`) before JSON parsing to match Linux D-Bus DoS bounds.
+- **Bounded concurrency & cleanup:** `NamedPipeServer` serves connections in a bounded worker pool (`DEFAULT_MAX_PIPE_WORKERS = 16`, `DEFAULT_WORKER_ACQUIRE_TIMEOUT = 5 s`, `DEFAULT_CONNECTION_TIMEOUT = 300 s`), requires fail-closed `caller_identity()` resolution, and uses `ClientDisconnectGuard` to guarantee `backend.on_client_disconnected(&principal)` on EOF, timeout, or error (preventing `RegisterPowerRequest` leaks).
 
 ### Security Boundary (SDDL ACL & Remote Rejection)
 
-- **Pipe creation flags:** Must set `PIPE_REJECT_REMOTE_CLIENTS` so SMB/network clients cannot connect to `\\.\pipe\ucc-rusted`.
-- **SDDL ACL:** Grants access exclusively to:
-  - `SY` (`LocalSystem`) — full control for the `uccd` service process;
-  - `BA` (`Built-in Administrators`) — administrative control;
-  - `IU` (`Interactive Users`) — local desktop CLI/GUI/tray sessions.
-- Non-interactive network/anonymous/guest SIDs (`AN`, `WD`, `NU`) are denied. Privileged hardware operations mirror the Linux Polkit `ManageHardware` boundary using client token/elevation checks.
+- **Pipe creation & client flags (`Win32NamedPipeTransport` / `Win32NamedPipeClient`):**
+  - Server creates the pipe with `PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE` and `PIPE_REJECT_REMOTE_CLIENTS` so SMB/network clients cannot connect and no rogue process can squat the pipe name.
+  - Clients connect with `PIPE_CLIENT_ACCESS = 0x0012_019b` and `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION_FLAG`.
+- **Hardened SDDL DACL (`WINDOWS_PIPE_SDDL`):**
+  ```text
+  D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0012019b;;;IU)
+  ```
+  - `D:P` — Protected DACL (blocks inherited ACEs).
+  - `(A;;GA;;;SY)` — `LocalSystem`: Generic All (`uccd` service process).
+  - `(A;;GA;;;BA)` — `Built-in Administrators`: Generic All.
+  - `(A;;0x0012019b;;;IU)` — `Interactive Users`: Read/Write data & attributes **only**. Explicitly avoids `GRGW` / `GW` (`GENERIC_WRITE`), because `GENERIC_WRITE` on a named pipe includes `FILE_CREATE_PIPE_INSTANCE`, which would allow a non-privileged interactive user to create additional pipe instances and hijack client connections.
+- **Policy enforcement (`PipeAclPolicy::parse_and_validate`):**
+  - Requires `D:P` and allow ACEs for `SY`, `BA`, and `IU`.
+  - Rejects allow ACEs for any other SID (`WD` / Everyone, `AN` / Anonymous, `NU` / Network, `AU` / Authenticated Users, `BG` / Built-in Guests) with `PipeAclError::ForbiddenAllowSid`.
+  - Restricts `IU` rights strictly to `0X0012019B` or `GR` (rejecting `GRGW`, `GW`, `GA`, `WD`, `WO` with `PipeAclError::ExcessiveInteractiveRights`).
+  - Privileged hardware operations mirror the Linux Polkit `ManageHardware` boundary via caller token/SID verification (`SY` or `BA`).
 
-### `uccd` Windows Service Control Manager (SCM) Wrapper
+### `uccd` Windows Service Control Manager (SCM) Wrapper (`crates/uccd/src/windows_service.rs`)
 
-- `uccd` runs as a Windows service via `uccd::windows_service` (direct `advapi32` SCM FFI) on `#[cfg(windows)]` in place of `systemd` (`sd_notify` / `Type=notify`).
-- Service lifecycle transitions (`StartPending` → `Running` → `StopPending` → `Stopped`, plus `Shutdown` / `PowerEvent` suspend-resume hooks) coordinate clean backend shutdown and return EC fans to firmware automatic control (`set_fans_auto()`) on service stop or fault recovery.
+- **Service identity & hints:** `WINDOWS_SERVICE_NAME = "uccd"`, `WINDOWS_SERVICE_DISPLAY_NAME = "UCC Daemon (ucc-rusted)"`, `DEFAULT_STARTUP_HINT_MS = 5_000`, `DEFAULT_SHUTDOWN_HINT_MS = 5_000`.
+- **Direct `advapi32` FFI (`#[cfg(windows)]`):** `run_windows_service` connects via `StartServiceCtrlDispatcherW` (`SERVICE_WIN32_OWN_PROCESS`), registers `RegisterServiceCtrlHandlerExW`, and reports state transitions via `SetServiceStatus` with zero external crates.
+- **Deterministic state machine (`ServiceLifecycle<R: ServiceStatusReporter>`):**
+  - Enforces valid SCM transitions: `Stopped → StartPending → Running → StopPending → Stopped` (with `StartPending → StopPending → Stopped` or `StartPending → Stopped` allowed on startup abort/failure, plus a `#[cfg(windows)]` `force_mark_stopped` best-effort fallback on process exit so SCM always receives `SERVICE_STOPPED`).
+  - `dwControlsAccepted` advertises `SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN` (plus `SERVICE_ACCEPT_POWEREVENT` when `accepts_power_events` is enabled) **only** in `ServiceState::Running`, and `0` in `Stopped`, `StartPending`, and `StopPending`.
+  - `Win32ServiceStatusReporter` uses a late-bound `Arc<AtomicUsize>` status handle so `ActiveServiceSlot.lifecycle` is published *before* `RegisterServiceCtrlHandlerExW` returns, eliminating races if SCM delivers a control callback immediately.
+  - `SERVICE_CONTROL_POWEREVENT` (`PowerEventKind`) decodes `PBT_APMSUSPEND` (`0x0004`), `PBT_APMRESUMESUSPEND` (`0x0007`), `PBT_APMPOWERSTATUSCHANGE` (`0x000A`), and `PBT_APMRESUMEAUTOMATIC` (`0x0012`) into a bounded 256-entry history.
+  - `SERVICE_CONTROL_INTERROGATE` re-reports the current state, checkpoint, wait hint, and accepted controls; unknown controls return `ERROR_CALL_NOT_IMPLEMENTED`.
+  - Clean shutdown returns EC fans to firmware automatic control (`set_fans_auto()`).
 
 ## 3. `M15.2` — Driverless ACPI WMI EC Backend & EV/WHQL Boundary
 
-### `WindowsWmiEcBackend` (`ucc-hardware::windows_wmi`)
+### `WindowsWmiEcBackend` (`crates/ucc-hardware/src/windows_wmi.rs`)
 
-`WindowsWmiEcBackend` implements `PlatformBackend` (`PlatformBackendKind::WindowsWmi`) over the abstract `WmiEcTransport` trait targeting Windows' built-in `wmiacpi.sys` WMI class `AcpiTest_MULong` under namespace `root\WMI` (ACPI device `INOU0000`).
+`WindowsWmiEcBackend` implements `PlatformBackend` (`PlatformBackendKind::WindowsWmi`) over the portable `WmiEcTransport` trait targeting Windows' built-in `wmiacpi.sys` WMI class `AcpiTest_MULong` (`GetSetULong`, method ID `0x04`) under namespace `root\WMI` (ACPI device `INOU0000`). The 64-bit `GetSetULong` argument packs `bits 0..15 = addr`, `bits 16..23 = val` (for writes), and `bit 24 = 1` for reads (`WMI_EC_READ_FLAG`) vs `0` for writes.
 
-Mapped Uniwill EC registers (`ec_reg`):
+Canonical Uniwill EC registers (`ec_reg`, shared with `uniwill_ec::reg` and `WINDOWS_WMI_CAPABILITY_MATRIX`):
 
-| Register | Purpose | Notes |
+| Register | Feature / Purpose | Notes |
 |---|---|---|
-| `0x0751` | `FAN_MANUAL_MODE` | `1` enables manual fan duty; `0` restores firmware auto |
+| `0x0751` | `FanControl` / `FanBoost` | Manual fan mode; `BIT(6)` controls Fan Boost |
 | `0x1804` / `0x1809` | `CPU_FAN_DUTY` / `GPU_FAN_DUTY` | Scaled `0..=200` for `0..=100%` |
-| `0x043E` / `0x044F` | `CPU_TEMP_C` / `GPU_TEMP_C` | `0` treated as `SensorUnavailable` |
-| `0x0752` | `PERF_MODE` | Platform performance profile index |
-| `0x0740` / `0x0741` / `0x0742` | `PL1_WATTS` / `PL2_WATTS` / `PL4_WATTS` | Bounded against `WmiPlatformLimits` before write |
+| `0x043E` / `0x044F` | `TempSensors` (CPU / GPU) | `0` treated as `SensorUnavailable` |
+| `0x0752` | `PerfProfile` | Platform performance profile index |
+| `0x0783` / `0x0784` / `0x0785` | `TdpPl1Pl2Pl4` (`PL1` / `PL2` / `PL4`) | Bounded against platform limits before write |
+| `0x0744` / `0x0746` | `CtgpDynamicBoost` | `0x0744` (cTGP), `0x0746` (Dynamic Boost) |
+| `0x07D0` / `0x07B9` | `ChargeThresholds` | `0x07D0` (start), `0x07B9` (end), `20..=100%` |
+| `0x074E` | `FnLock` | Fn-Lock toggle |
+| `0x0761` | `WebcamSwitch` | Hardware webcam switch |
+| `0x0748` | `LightbarPower` | EC lightbar power control |
 
 ### Capability Matrix: Driverless (`wmiacpi.sys`) vs EV/WHQL KMDF (`UWACPIDriver.sys`)
 
-| Capability | Driverless (`root\WMI` `AcpiTest_MULong` / `wmiacpi.sys`) | Signed KMDF (`UWACPIDriver.sys`, EV/WHQL) |
+| Capability | Driverless (`root\WMI:AcpiTest_MULong::GetSetULong`) | Signed KMDF (`UWACPIDriver.sys`, EV/WHQL) |
 |---|---|---|
 | Performance modes (`0x0752`) | Supported | Supported |
-| Manual fan duty & Fan Boost (`0x0751`, `0x1804`, `0x1809`, `0x0753`) | Supported | Supported |
+| Manual fan duty & Fan Boost (`0x0751`, `0x1804`, `0x1809`) | Supported | Supported |
 | EC CPU/GPU temperatures (`0x043E`, `0x044F`) | Supported | Supported |
-| TDP limits `PL1`/`PL2`/`PL4` (`0x0740`–`0x0742`) | Supported (within EC register bounds) | Supported |
-| Battery charge thresholds, Fn/Win Lock, Lightbar EC power (`0x0780`, `ec_reg::LIGHTBAR_POWER`) | Supported where firmware exposes EC R/W via `AcpiTest_MULong` | Supported |
-| Extended OEM ACPI `SMRW` (firmware limit table / TCC / OEM reads) | Not exposed via `AcpiTest_MULong` | Required (`SMRW` ioctl/ACPI method) |
-| Extended OEM ACPI `PWUP` (water-cooler / OEM power-up control) | Not exposed via `AcpiTest_MULong` | Required (`PWUP` ioctl/ACPI method) |
+| TDP limits `PL1`/`PL2`/`PL4` (`0x0783`–`0x0785`) & cTGP/Dynamic Boost (`0x0744`, `0x0746`) | Supported (within EC register bounds) | Supported |
+| Battery charge thresholds (`0x07D0`, `0x07B9`), Fn Lock (`0x074E`), Webcam (`0x0761`), Lightbar power (`0x0748`) | Supported where firmware exposes EC R/W via `AcpiTest_MULong` | Supported |
+| Extended OEM ACPI `SMRW` (factory limits table) | Not exposed via `AcpiTest_MULong` | Required (`SMRW` ioctl/ACPI method) |
+| Extended OEM ACPI `PWUP` (liquid-cooler power boost) | Not exposed via `AcpiTest_MULong` | Required (`PWUP` ioctl/ACPI method) |
 | Direct raw EC I/O port access (`0x62`/`0x66`) outside WMI | Unavailable (blocked by Windows kernel) | Required (EV code-signing + WHQL attestation) |
 
 Driverless WMI is the default Windows path; any feature requiring `SMRW`, `PWUP`, or raw port I/O explicitly degrades to unavailable unless an EV/WHQL-signed KMDF driver is present.
@@ -87,16 +110,17 @@ Driverless WMI is the default Windows path; any feature requiring `SMRW`, `PWUP`
 
 ## 5. `M15.4` — Peripheral Transports (WinRT BLE & Windows HID)
 
-### Water Cooler BLE GATT (WinRT)
+### Water Cooler BLE GATT (`crates/ucc-hardware/src/winrt_cooler.rs`)
 
-- Replaces Linux BlueZ (`ucc-hardware::bluez_cooler`) with WinRT `Windows.Devices.Bluetooth.GenericAttributeProfile` over the shared LCT protocol state machine (`ucc-hardware::cooler`).
-- **Nordic UART Service (NUS) UUIDs:**
-  - Service: `6e400001-b5a3-f393-e0a9-e50e24dcca9e`
-  - TX (write): `6e400002-b5a3-f393-e0a9-e50e24dcca9e`
-  - RX (notify): `6e400003-b5a3-f393-e0a9-e50e24dcca9e`
+- Replaces Linux BlueZ (`ucc-hardware::bluez_cooler`) under `#[cfg(windows)]` behind the portable `WinRtGattBridge` trait (with `MockWinRtGattBridge` for deterministic cross-platform testing of discovery, MAC `u64` parsing/formatting, `WinRtGuid` parsing, GATT service resolution, and packet validation) over the shared LCT protocol state machine (`ucc-hardware::cooler`).
+- **Nordic UART Service (NUS) WinRT GUIDs:**
+  - Service: `6e400001-b5a3-f393-e0a9-e50e24dcca9e` (`NORDIC_UART_SERVICE_GUID`)
+  - TX (write): `6e400002-b5a3-f393-e0a9-e50e24dcca9e` (`NORDIC_UART_TX_CHAR_GUID`)
+  - RX (notify): `6e400003-b5a3-f393-e0a9-e50e24dcca9e` (`NORDIC_UART_RX_CHAR_GUID`)
   - CCCD: `00002902-0000-1000-8000-00805f9b34fb`
 - **Protocol invariants:** 8-byte framed packets (`0xFE ... 0xEF`), `80 ms` minimum inter-write gap (`BLE_WRITE_GAP`), `10 s` keepalive (`KEEPALIVE_INTERVAL`).
 - **Pump code `1` (`V12`) prohibition:** Pump voltage code `1` is rejected across all layers (API, protocol encoder, and WinRT transport). Valid manual pump codes are `0` (`11V`), `2` (`7V`), `3` (`8V`), and `4` (`Off`).
+- **`LiveWinRtGattBridge` status (`d15fe00`):** Uses direct `combase.dll` FFI (`RoGetActivationFactory` for `BluetoothLEDevice`, RAII `ComApartmentGuard` / `HStringGuard` / `ComUnknownGuard`, zero external crates) to validate WinRT activation factory availability; live async GATT operations (`scan_devices`, `connect`, `write_characteristic`) currently return `E_NOTIMPL` pending async WinRT dispatcher integration.
 
 ### Direct USB HID Lighting (`ucc-lighting::hid_transport`, `ucc-lighting::windows_hid`)
 
@@ -106,12 +130,12 @@ Driverless WMI is the default Windows path; any feature requiring `SMRW`, `PWUP`
   - `048D:7001` (4-zone front Lightbar) and `048D:7000` (5-zone Lightbar + lid logo LED) — brightness via `0x08 0x01 <level>` and per-zone color via `0x14 <zone> <r> <g> <b>`.
 - **Interface disambiguation:** Composite ITE HID devices expose multiple top-level collections (keyboard input vs vendor lighting). `UniwillHidTransport` selects the vendor lighting collection by requiring HID `usage_page >= 0xFF00` (falling back to USB `bInterfaceNumber == 1` when usage page metadata is unavailable).
 
-## 6. `M15.5` — Windows Tray, Standalone Qt6 GUI, and Verification Commands
+## 6. `M15.5` — Windows Tray, Standalone Qt6 GUI, and CI Coverage
 
 ### Tray & Standalone `Qt6::Widgets` GUI
 
-- **System tray (`ucc-desktop`):** On Windows, native tray integration uses `Shell_NotifyIconW` (or `tray-icon` wrapping `Shell_NotifyIconW`) with left-click window activation and right-click context menu for profile switching, power mode, and quit, replacing Linux `ksni` (StatusNotifierItem).
-- **Standalone `Qt6::Widgets` GUI (`ucc-gui`):** Per `ADR-01` and `ADR-03`, `ucc-gui` has zero `KF6`, `Plasma`, `QML`, or `Qt6Bluetooth` dependencies. Windows builds target `Qt6::{Core,Gui,Widgets,Charts}` with Named Pipe JSON-RPC transport replacing Linux `Qt6::DBus`:
+- **System tray (`ucc-desktop`):** Planned Windows native tray integration uses `Shell_NotifyIconW` with left-click window activation and right-click context menu for profile switching, power mode, and quit, replacing Linux `ksni` (StatusNotifierItem).
+- **Standalone `Qt6::Widgets` GUI (`ucc-gui`):** Per `ADR-01` and `ADR-03`, `ucc-gui` has zero `KF6`, `Plasma`, `QML`, or `Qt6Bluetooth` dependencies. Windows builds target `Qt6::{Core,Gui,Widgets,Charts}` with Named Pipe JSON-RPC transport replacing Linux `Qt6::DBus` (planned post-RC1):
   - **MSVC (recommended for native Qt6 binaries):**
     ```powershell
     cmake -S . -B build-win-msvc -G Ninja `
@@ -129,28 +153,35 @@ Driverless WMI is the default Windows path; any feature requiring `SMRW`, `PWUP`
     cmake --build build-win-mingw --parallel
     ```
 
-### Exact CI & Local Verification Commands
+### Exact CI Coverage (`.github/workflows/windows-check.yml`) & Local Commands
 
-Workflow definition: [`.github/workflows/windows-check.yml`](../../.github/workflows/windows-check.yml).
+Workflow definition: [`.github/workflows/windows-check.yml`](../../.github/workflows/windows-check.yml) (pinned Rust toolchain `1.99.1`; triggers on `push` to `main`, `rust/migration`, `feat/**`, `fix/**`, on `pull_request`, and on `workflow_dispatch`).
+
+| CI Job | Runner | Trigger | Scope & Commands |
+|---|---|---|---|
+| `linux-contract-tests` | `ubuntu-24.04` | `workflow_dispatch` only | `--locked` contract tests for `ucc-dbus`, `ucc-hardware`, `ucc-lighting`, `ucc-config`, `uccd` |
+| `windows-gnu-cross-check` | `ubuntu-24.04` | `push`, `pull_request`, `workflow_dispatch` | `cargo check -p ucc-core -p ucc-config -p ucc-dbus --target x86_64-pc-windows-gnu --locked` |
+| `windows-msvc-check` | `windows-2022` | `push`, `pull_request`, `workflow_dispatch` | `cargo clippy ... --all-targets -- -D warnings` and `cargo test ... --no-fail-fast` for `ucc-core`, `ucc-config`, `ucc-dbus` |
 
 1. **Linux contract tests for Windows protocol seams:**
    ```bash
-   cargo test -p ucc-dbus --test named_pipe_ipc --test ipc_framing
-   cargo test -p ucc-hardware --test windows_wmi_backend --test windows_power_display_lid --test winrt_ble_cooler
-   cargo test -p ucc-lighting --test windows_hid_transport --test hid_transport
-   cargo test -p ucc-config --test windows_platform_paths
-   cargo test -p uccd --test windows_service_lifecycle
+   cargo test -p ucc-dbus --locked --test named_pipe_ipc --test ipc_framing
+   cargo test -p ucc-hardware --locked --test windows_wmi_backend --test windows_power_display_lid --test winrt_ble_cooler
+   cargo test -p ucc-lighting --locked --test windows_hid_transport --test hid_transport
+   cargo test -p ucc-config --locked --test windows_platform_paths
+   cargo test -p uccd --locked --test windows_service_lifecycle
    ```
 
 2. **Linux-hosted Windows GNU cross-compilation check:**
    ```bash
    rustup target add x86_64-pc-windows-gnu
-   cargo check -p ucc-core -p ucc-config -p ucc-dbus --target x86_64-pc-windows-gnu
+   cargo check -p ucc-core -p ucc-config -p ucc-dbus --target x86_64-pc-windows-gnu --locked
    ```
 
-3. **Native Windows MSVC check:**
+3. **Native Windows MSVC clippy & tests:**
    ```powershell
-   cargo check -p ucc-core -p ucc-config -p ucc-dbus --target x86_64-pc-windows-msvc
+   cargo clippy -p ucc-core -p ucc-config -p ucc-dbus --all-targets --target x86_64-pc-windows-msvc --locked -- -D warnings
+   cargo test -p ucc-core -p ucc-config -p ucc-dbus --target x86_64-pc-windows-msvc --locked --no-fail-fast
    ```
 
-Note: `ucc-hardware` and `ucc-lighting` Windows target checks await Unix-gating of the `nix` dependency in `crates/ucc-hardware/Cargo.toml` (owned by the parallel Linux M14 track).
+Note: `windows-gnu-cross-check` and `windows-msvc-check` are currently scoped to the Windows-clean crates (`ucc-core`, `ucc-config`, `ucc-dbus`) because `crates/ucc-hardware/src/lib.rs` still contains unconditional Unix modules (which also blocks Windows target compilation for `ucc-lighting` and `uccd`).

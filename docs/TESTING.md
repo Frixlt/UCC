@@ -2,126 +2,235 @@
 
 [Building and Packaging](BUILDING.md) · [Migration and Recovery](MIGRATION_AND_RECOVERY.md)
 
-This document covers the Rust workspace checks, C++/Qt6 CTest suites (normal and read-only preview), automated `ucc-gui` `ldd` linkage verification (`M12.7` / `ADR-01`), isolated test harnesses (`dbus-run-session`, `LD_PRELOAD` fixtures, mock BlueZ, Wayland/Hyprland), and the hardware acceptance checklist.
+This document covers the Rust workspace verification suite, `uwcc-rs` kernel `no_std` unit tests and C11/C++20 UAPI ABI checks, C++/Qt6 CTest suites (normal, standalone Rust runtime, and read-only preview), automated `ucc-gui` `ldd` linkage verification (`M12.7` / `ADR-01`), packaging and repository hygiene checks, GitHub Actions CI workflows, isolated test harnesses, and the hardware acceptance checklist.
 
 ---
 
 ## 1. Rust Workspace Verification
 
-Run all commands from the repository root. Use an out-of-tree `CARGO_TARGET_DIR` (for example `/tmp/ucc-cargo-target`) to keep the working tree clean, and append `--locked --offline` in offline environments.
+Run all commands from the repository root. Use an out-of-tree `CARGO_TARGET_DIR` to keep the working tree clean, and append `--offline` in offline environments.
+
+> **Executable `TMPDIR` requirement on `noexec` `/tmp` hosts:** Several integration tests in `ucc-hardware` compile and load or execute temporary C/C++ fixtures and mock shared libraries (such as mock `libnvidia-ml.so.1` for NVML tests, `uwcc.h` UAPI probes, and `LD_PRELOAD` shims for `sysfs_path_containment`). If `/tmp` is mounted `noexec`, `dlopen()` or executing binaries from `/tmp` fails with `EACCES`. Point `TMPDIR` (and `CARGO_TARGET_DIR`) to a directory on an executable filesystem before running `cargo test` or CTest:
+>
+> ```bash
+> export TMPDIR="${XDG_CACHE_HOME:-$HOME/.cache}/ucc-tmp"
+> export CARGO_TARGET_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/ucc-cargo-target"
+> mkdir -p "$TMPDIR" "$CARGO_TARGET_DIR"
+> ```
 
 ### Full Lint, Formatting, Version Parity, and Test Gate
 
 ```bash
-export CARGO_TARGET_DIR=/tmp/ucc-cargo-target
-
-# 1. Version parity across all 6 manifests, JSON metadata validity, CycloneDX SBOM, and importer invariants
-cargo run -p xtask -- check-versions
-cargo run -p xtask -- parser-check
+# 1. Version parity across all manifests and strict parser checks
+cargo run -p xtask --locked -- check-versions
+cargo run -p xtask --locked -- parser-check
 
 # 2. Formatting check
 cargo fmt --all -- --check
 
 # 3. Static analysis with Clippy (all targets, warnings denied)
-cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --all-targets --locked -- -D warnings
 
 # 4. Full workspace unit and integration test suite on an isolated D-Bus session bus
-dbus-run-session -- cargo test --workspace --locked --offline --no-fail-fast
+dbus-run-session -- cargo test --workspace --locked --no-fail-fast
 ```
 
-Targeted run for the core daemon, client, and tooling crates (useful during focused iteration; add `-p ucc-hardware -p ucc-lighting` for all 10 crates):
+Targeted run for the core daemon, client, and tooling crates (add `-p ucc-hardware -p ucc-lighting` to cover all 10 workspace crates):
 
 ```bash
-CARGO_TARGET_DIR=/tmp/ucc-cargo-target \
-  dbus-run-session -- cargo test \
+dbus-run-session -- cargo test --locked \
   -p uccd -p ucc-core -p ucc-config -p ucc-dbus \
   -p ucc-cli -p ucc-desktop -p ucc-session-agent -p xtask
 ```
 
-In CI (`.github/workflows/build.yml`), Rust checks run on a toolchain matrix of MSRV `1.89.0` and pinned `1.99.1` with `--locked --no-fail-fast`.
+In CI (`.github/workflows/build.yml`), workspace tests run on both the pinned toolchain (`1.99.1`) and MSRV (`1.89.0`) with `--locked --no-fail-fast`.
 
-### Rust Crate Test Inventory (10 Crates, 119 Integration Targets, 1,067 Workspace Tests + 12 Kernel `no_std` Tests)
+### Rust Workspace Inventory (10 Crates, 117 Integration Targets)
 
-Counts reflect the live `v1.0.0-rc1` tree (`91` unit + `976` integration = `1,067` workspace tests across 10 crates, plus `12` host `no_std` unit tests in `kernel/uwcc-rs/src/{ring_buffer,validation}.rs` = `1,079` total Rust tests; see [`docs/releases/1.0.0-rc1.md`](releases/1.0.0-rc1.md) for the full breakdown). Historical mid-migration breakdown below:
+All 10 workspace members declared in `Cargo.toml` are exercised by `dbus-run-session -- cargo test --workspace --locked`:
 
-| Crate | Unit | Integration | Total | Integration Suites (`crates/<crate>/tests/`) |
-| --- | ---: | ---: | ---: | --- |
-| `ucc-core` | 0 | 50 | 50 | 8: `core_charging_and_fans`, `core_display_and_thresholds`, `core_profile_invariants`, `core_serialization`, `core_validation_rules`, `domain_validation`, `dto_mapping`, `property_invariants` |
-| `ucc-config` | 12 | 82 | 94 | 13: `config_atomic_writes`, `config_backup_and_defaults`, `config_edge_cases`, `config_file_permissions`, `config_persistence`, `config_policy_parsing`, `config_schema_migration`, `config_security`, `config_thresholds_and_restore`, `config_validation`, `corruption_recovery`, `offline_import`, `settings_manager_tests` |
-| `ucc-hardware` | 0 | 171 | 171 | 30: `cooler_protocol`, `cooler_stress_tests`, `cooling_engine`, `cpu_topology_and_control`, `fake_bluez_cooler`, `hardware_backends`, `hardware_device_discovery`, `hardware_driver_contracts`, `hardware_fan_and_cooler`, `hardware_ioctl_bounds`, `hardware_platform_profile`, `hardware_probe_matrix`, `hardware_safety`, `hardware_sysfs_guards`, `hardware_traits`, `ioctl_abi`, `ioctl_preconditions`, `nvml_device_lifecycle`, `nvml_edge_cases`, `nvml_error_handling`, `nvml_guard`, `nvml_memory_and_bdf`, `nvml_telemetry_abi`, `platform_backend`, `power_devices_and_tunables`, `sysfs_failure_matrix`, `sysfs_path_containment`, `telemetry_suite`, `vendor_detection`, `windows_wmi_backend` |
-| `ucc-dbus` | 2 | 35 | 37 | 8: `auth_tests`, `contract_tests`, `dbus_auth_and_payloads`, `dbus_introspection_parity`, `dbus_method_dispatch`, `dbus_security_limits`, `dbus_skeleton`, `ipc_framing` |
-| `uccd` | 0 | 171 | 171 | 6: `daemon_integration`, `daemon_lid_and_reconcile`, `daemon_policies`, `daemon_security`, `fault_matrix`, `import_check_corpus` |
-| `ucc-cli` | 2 | 38 | 40 | 7: `cli_daemon_integration`, `cli_error_handling`, `cli_fan_and_dbus`, `cli_fan_payload_validation`, `cli_options_and_flags`, `cli_security`, `cli_tests` |
-| `ucc-desktop` | 7 | 18 | 25 | 7: `tray_actions`, `tray_lifecycle_and_timeouts`, `tray_menu`, `tray_reconnect`, `tray_security`, `tray_state_sync`, `window_activation` |
-| `ucc-session-agent` | 6 | 12 | 18 | 3: `session_agent_integration`, `session_lid_and_display`, `session_refresh_and_timeouts` |
-| `ucc-lighting` | 0 | 25 | 25 | 6: `hid_transport`, `lighting_device_controls`, `lighting_hidraw_interface`, `lighting_protocol`, `lighting_safety`, `lighting_tests` |
-| `xtask` | 5 | 25 | 30 | 4: `build_verification`, `deployment_security`, `maintenance_workflows`, `packaging_contracts` |
-| **Total** | **34** | **627** | **661** | **92 integration test targets** |
+| Crate | Integration Targets | Integration Suites (`crates/<crate>/tests/`) |
+| --- | ---: | --- |
+| `ucc-core` | 12 | `core_charging_and_fans`, `core_display_and_thresholds`, `core_edge_cases`, `core_profile_invariants`, `core_serialization`, `core_validation_rules`, `cpu_and_cooling_properties`, `domain_validation`, `dto_mapping`, `power_policy_properties`, `property_invariants`, `release_v1_regressions` |
+| `ucc-config` | 17 | `config_and_import_fuzz_corpus`, `config_atomic_writes`, `config_backup_and_defaults`, `config_edge_cases`, `config_file_permissions`, `config_hardening_regression`, `config_persistence`, `config_policy_parsing`, `config_schema_migration`, `config_security`, `config_thresholds_and_restore`, `config_validation`, `corruption_recovery`, `offline_import`, `platform_backend_settings`, `settings_manager_tests`, `windows_platform_paths` |
+| `ucc-hardware` | 35 | `cooler_protocol`, `cooler_stress_tests`, `cooling_engine`, `cpu_topology_and_control`, `fake_bluez_cooler`, `fan_ewma_and_cpu_properties`, `hardware_backends`, `hardware_device_discovery`, `hardware_driver_contracts`, `hardware_fan_and_cooler`, `hardware_ioctl_bounds`, `hardware_platform_profile`, `hardware_probe_matrix`, `hardware_safety`, `hardware_sysfs_guards`, `hardware_traits`, `ioctl_abi`, `ioctl_preconditions`, `metrics_and_ble_fuzz_corpus`, `metrics_codec_and_ble_properties`, `nvml_device_lifecycle`, `nvml_edge_cases`, `nvml_error_handling`, `nvml_guard`, `nvml_memory_and_bdf`, `nvml_telemetry_abi`, `platform_backend`, `power_devices_and_tunables`, `sysfs_failure_matrix`, `sysfs_path_containment`, `telemetry_suite`, `uwcc_backend`, `vendor_detection`, `windows_power_display_lid`, `windows_wmi_backend`, `winrt_ble_cooler` |
+| `ucc-dbus` | 9 | `auth_tests`, `dbus_auth_and_payloads`, `dbus_introspection_parity`, `dbus_method_dispatch`, `dbus_security_limits`, `dbus_skeleton`, `ipc_framing`, `named_pipe_ipc`, `v1_security_regressions` |
+| `uccd` | 10 | `a2_backend_regressions`, `a2_lifecycle_regressions`, `daemon_concurrency_and_faults`, `daemon_lid_and_reconcile`, `daemon_policies`, `daemon_security`, `fault_matrix`, `import_check_corpus`, `uwcc_backend_integration`, `windows_service_lifecycle` |
+| `ucc-cli` | 10 | `cli_daemon_integration`, `cli_error_handling`, `cli_fan_and_dbus`, `cli_fan_payload_validation`, `cli_hotkeys_json_readonly`, `cli_options_and_flags`, `cli_phase_a_regressions`, `cli_security`, `cli_tests`, `cli_v1_regressions` |
+| `ucc-desktop` | 8 | `pidfd_terminator`, `tray_actions`, `tray_lifecycle_and_timeouts`, `tray_menu`, `tray_reconnect`, `tray_security`, `tray_state_sync`, `window_activation` |
+| `ucc-session-agent` | 3 | `session_alerts_state`, `session_lid_and_display`, `session_refresh_and_timeouts` |
+| `ucc-lighting` | 9 | `hid_transport`, `hidraw_linux_transport`, `lighting_device_controls`, `lighting_hidraw_interface`, `lighting_protocol`, `lighting_safety`, `lighting_tests`, `phase1_lighting_fixes`, `windows_hid_transport` |
+| `xtask` | 4 | `build_verification`, `deployment_security`, `maintenance_workflows`, `packaging_contracts` |
+| **Total** | **117** | **10 workspace crates (unit + integration suites)** |
 
 ---
 
-## 2. C++ / Qt6 CTest, Python, and GNOME Suites
+## 2. Kernel `uwcc-rs` `no_std` Unit Tests & UAPI ABI Checks
 
-All CMake test builds compile with `-DCMAKE_CXX_FLAGS="-D_GLIBCXX_ASSERTIONS"` to catch STL bounds violations, and use out-of-tree build directories under `/tmp/`.
+The out-of-tree `uwcc-rs` Rust kernel driver (`kernel/uwcc-rs/`) is verified outside Cargo via standalone `rustc` test harnesses, `rustfmt`, C11/C++20 UAPI ABI checks, and packaging checks (matching the `uwcc-kernel-uapi` CI job).
 
-### Pre-Building `interop_daemon`
+### Host `no_std` Unit Tests (13 Tests)
 
-Cross-language tests `test_rust_uccd_interop` and `test_gui_rust_e2e` launch the Rust daemon example binary `interop_daemon`:
+Compile and run the `ring_buffer` (6 tests) and `validation` (7 tests) modules directly with `rustc` (place outputs in an executable `$TMPDIR` on `noexec` `/tmp` systems):
 
 ```bash
-CARGO_TARGET_DIR=/tmp/ucc-cargo-target \
-  cargo build -p uccd --example interop_daemon --locked --offline
+OUT_DIR="${TMPDIR:-/tmp}"
+
+# Format check
+rustfmt --edition 2021 --check \
+  kernel/uwcc-rs/src/uwcc_rs.rs \
+  kernel/uwcc-rs/src/ring_buffer.rs \
+  kernel/uwcc-rs/src/validation.rs
+
+# Run no_std unit tests
+rustc --edition 2021 --test kernel/uwcc-rs/src/ring_buffer.rs -o "$OUT_DIR/uwcc_ring_buffer_test"
+"$OUT_DIR/uwcc_ring_buffer_test"
+
+rustc --edition 2021 --test kernel/uwcc-rs/src/validation.rs -o "$OUT_DIR/uwcc_validation_test"
+"$OUT_DIR/uwcc_validation_test"
 ```
 
-Pass the compiled binary path through `UCC_INTEROP_DAEMON_BIN` (defaults to `target/debug/examples/interop_daemon` when unset).
+### C11 and C++20 UAPI ABI Layout Checks
+
+Verify `kernel/uwcc-rs/include/uapi/uwcc.h` compiles cleanly under strict C11 and C++20 and preserves exact ioctl struct sizes (`uwcc_ec_reg` = 4, `uwcc_smrw` = 68, `uwcc_pwup` = 8, `uwcc_info` = 16, `uwcc_wmi_event` = 16, `uwcc_gpu_power` = 8, `uwcc_mux_state` = 8):
+
+```bash
+OUT_DIR="${TMPDIR:-/tmp}"
+
+gcc -std=gnu11 -Wall -Wextra -Werror -pedantic -x c - -o "$OUT_DIR/uwcc_uapi_abi" << 'EOF'
+#include <stddef.h>
+#include <stdint.h>
+#include <sys/ioctl.h>
+#include "kernel/uwcc-rs/include/uapi/uwcc.h"
+_Static_assert(sizeof(struct uwcc_ec_reg) == 4, "uwcc_ec_reg");
+_Static_assert(sizeof(struct uwcc_smrw) == 68, "uwcc_smrw");
+_Static_assert(sizeof(struct uwcc_pwup) == 8, "uwcc_pwup");
+_Static_assert(sizeof(struct uwcc_info) == 16, "uwcc_info");
+_Static_assert(sizeof(struct uwcc_wmi_event) == 16, "uwcc_wmi_event");
+_Static_assert(sizeof(struct uwcc_gpu_power) == 8, "uwcc_gpu_power");
+_Static_assert(sizeof(struct uwcc_mux_state) == 8, "uwcc_mux_state");
+int main(void) { return 0; }
+EOF
+"$OUT_DIR/uwcc_uapi_abi"
+
+g++ -std=c++20 -Wall -Wextra -Werror -fsyntax-only -x c++ - << 'EOF'
+#include <cstddef>
+#include <cstdint>
+#include <sys/ioctl.h>
+#include "kernel/uwcc-rs/include/uapi/uwcc.h"
+static_assert(sizeof(uwcc_ec_reg) == 4);
+static_assert(sizeof(uwcc_smrw) == 68);
+static_assert(sizeof(uwcc_pwup) == 8);
+static_assert(sizeof(uwcc_info) == 16);
+static_assert(sizeof(uwcc_wmi_event) == 16);
+static_assert(sizeof(uwcc_gpu_power) == 8);
+static_assert(sizeof(uwcc_mux_state) == 8);
+EOF
+```
+
+### Kernel DKMS, Arch PKGBUILD, udev, and Module Config Checks
+
+```bash
+bash -n kernel/uwcc-rs/packaging/arch/PKGBUILD
+bash -n kernel/uwcc-rs/packaging/arch/uwcc-dkms.install
+bash -n kernel/uwcc-rs/dkms.conf
+shellcheck -s bash -S warning kernel/uwcc-rs/packaging/arch/uwcc-dkms.install
+shellcheck -s bash -S warning -e SC2034,SC2154 kernel/uwcc-rs/packaging/arch/PKGBUILD
+test -s kernel/uwcc-rs/udev/99-uwcc.rules
+test -s kernel/uwcc-rs/modprobe/uwcc-blacklist-tuxedo.conf
+grep -qx 'uwcc_rs' kernel/uwcc-rs/modules-load/uwcc_rs.conf
+```
+
+---
+
+## 3. C++ / Qt6 CTest, Python, and GNOME Suites
+
+All CMake test builds compile with `-DCMAKE_CXX_FLAGS="-D_GLIBCXX_ASSERTIONS"` (and `-DUCC_WERROR=ON` in CI) to catch STL bounds violations and warnings. Use an executable out-of-tree build directory (avoid `/tmp` if mounted `noexec`). Note that `BUILD_TRAY` defaults to `OFF` and is deprecated/ignored per `ADR-03` (legacy Plasma C++ tray was removed in favor of Rust `ucc-desktop-tray`).
+
+### Pre-Building Rust Interop & Importer Fixtures
+
+Cross-language tests `test_rust_uccd_interop` and `test_gui_rust_e2e` launch the Rust daemon example `interop_daemon`, and `test_import_check` invokes `ucc-import-check`:
+
+```bash
+cargo build -p uccd --example interop_daemon --bin ucc-import-check --locked
+```
+
+Pass the compiled binaries through `UCC_INTEROP_DAEMON_BIN` (defaults to `target/debug/examples/interop_daemon`) and `UCC_IMPORT_CHECK_BIN` (defaults to building/locating `target/debug/ucc-import-check`).
 
 ### Normal Suite (`-DUCC_READ_ONLY_PREVIEW=OFF`)
 
-Standalone Rust-runtime configuration (`-DBUILD_TRAY=OFF`):
-
 ```bash
-cmake -S . -B /tmp/ucc-build-normal -G Ninja \
+BUILD_DIR="${TMPDIR:-/tmp}/ucc-build-normal"
+
+cmake -S . -B "$BUILD_DIR" -G Ninja \
   -DCMAKE_BUILD_TYPE=RelWithDebInfo \
   -DCMAKE_CXX_FLAGS="-D_GLIBCXX_ASSERTIONS" \
-  -DUCC_PACKAGE_RUST_RUNTIME=ON \
-  -DUCC_READ_ONLY_PREVIEW=OFF \
-  -DBUILD_TRAY=OFF \
+  -DUCC_WERROR=ON \
+  -DBUILD_GUI=ON \
+  -DBUILD_GNOME=ON \
   -DBUILD_TESTS=ON
-cmake --build /tmp/ucc-build-normal --parallel 2
+cmake --build "$BUILD_DIR" --parallel "$(nproc)"
 
 # Automated ldd linkage invariant check for ucc-gui (M12.7 / ADR-01)
-bash scripts/check_gui_ldd.sh /tmp/ucc-build-normal/bin/ucc-gui
+bash scripts/check_gui_ldd.sh "$BUILD_DIR/bin/ucc-gui"
 
 # Full CTest run
-UCC_INTEROP_DAEMON_BIN=/tmp/ucc-cargo-target/debug/examples/interop_daemon \
-  ctest --test-dir /tmp/ucc-build-normal --output-on-failure --parallel 2
+UCC_INTEROP_DAEMON_BIN="${CARGO_TARGET_DIR:-target}/debug/examples/interop_daemon" \
+UCC_IMPORT_CHECK_BIN="${CARGO_TARGET_DIR:-target}/debug/ucc-import-check" \
+  ctest --test-dir "$BUILD_DIR" --output-on-failure --parallel "$(nproc)"
 ```
 
 #### Normal Suite Breakdown (`tests/CMakeLists.txt`)
 
-`tests/CMakeLists.txt` registers **49** base CTest entries without optional JS runtimes (including `test_gui_ldd_invariants`), up to **53** when both `gjs` and `node` are installed (`50` with `gjs` only, `52` with `node` only):
+`tests/CMakeLists.txt` registers **18** base CTest entries without optional JS runtimes (including `test_gui_ldd_invariants`), up to **22** when both `gjs` and `node` are installed (`19` with `gjs` only, `21` with `node` only):
 
-- **19 C++ unit tests**: `test_session_telemetry`, `test_process_terminator`, `test_state_utils`, `test_sleep_state`, `test_lightbar`, `test_driver_health`, `test_notification_monitor`, `test_power_policy`, `test_cpu_selection`, `test_power_devices`, `test_lid_wakeup`, `test_gpu_sysfs`, `test_display_backlight`, `test_keyboard_controller`, `test_fan_profile`, `test_profile_manager`, `test_settings_manager`, `test_metrics_history`, `test_aquaris_selection`.
-- **14 Python CTest suites**: `test_deployment`, `test_prepare_deployment`, `test_desktop_transition`, `test_import_check`, `test_sleep_install`, `test_tcc_import`, `test_controlcenter_migration`, `test_control_authorization`, `test_watercooler_override`, `test_device_identification`, `test_bluetooth_retry`, `test_bluetooth_startup`, `test_display_identity`, `test_contrib_packaging`.
-  - Note: `tests/` contains **15** `test_*.py` files in total. The 15th file, `tests/test_ite8291_brightness.py`, is a standalone kernel-driver callback harness invoked manually against a patched `tuxedo-drivers` source tree (`python3 tests/test_ite8291_brightness.py /path/to/tuxedo-drivers`).
-- **3 session-agent D-Bus tests**: `test_driver_alert`, `test_refresh_advisor_modes`, `test_refresh_advisor_lifecycle`.
-- **4 GNOME Shell tests**:
-  - 1 GJS test (when `gjs` is installed): `test_gnome_async` (`tests/test_gnome_async.js` via `tests/run_gnome_async_test.sh`);
+- **2 `ucc-desktop-support` C++ unit tests**: `test_session_telemetry`, `test_process_terminator`.
+- **3 Python CTest suites**:
+  - `test_import_check` (invoked via `tests/run_import_check_test.sh`, exercising `tests/test_import_check.py` against `ucc-import-check`);
+  - `test_sleep_install` (`tests/test_sleep_install.py`);
+  - `test_contrib_packaging` (`tests/test_contrib_packaging.py`).
+- **4 optional GNOME Shell tests**:
+  - 1 GJS test (when `gjs` and `dbus-run-session` are installed): `test_gnome_async` (`tests/test_gnome_async.js` via `tests/run_gnome_async_test.sh`);
   - 3 Node.js tests (when `node` is installed): `test_gnome_launch` (`tests/test_gnome_launch.cjs`), `test_gnome_refresh` (`tests/test_gnome_refresh.cjs`), `test_gnome_extension_contracts` (`tests/test_gnome_extension_contracts.cjs`).
-- **11 GUI tests**: `test_fan_curve_editor`, 5 shards of `test_gui_audit` (52 slots total: `test_gui_audit_profiles_cpu` [16], `test_gui_audit_dashboard_cooling` [7], `test_gui_audit_lighting_devices` [8], `test_gui_audit_monitor_theme` [12], `test_gui_audit_preview_gallery` [9]), `test_gui_regressions` (14 regression slots), `test_gui_instance`, `test_gui_rust_e2e`, `test_system_monitor`, `test_app_logging`.
-- **1 C++/Rust D-Bus client interop test**: `test_rust_uccd_interop`.
-- **1 GUI `ldd` linkage invariant test**: `test_gui_ldd_invariants` (invokes `scripts/check_gui_ldd.sh`).
+- **11 Qt6 GUI tests** (when `BUILD_GUI=ON` and `dbus-run-session` is installed):
+  - `test_fan_curve_editor` (`QT_QPA_PLATFORM=offscreen`);
+  - 5 shards of `test_gui_audit` (52 slots total: `test_gui_audit_profiles_cpu` [16], `test_gui_audit_dashboard_cooling` [7], `test_gui_audit_lighting_devices` [8], `test_gui_audit_monitor_theme` [12], `test_gui_audit_preview_gallery` [9]);
+  - `test_gui_regressions` (19 regression slots in normal builds; compiled with `-DUCC_REPO_SOURCE_DIR="${CMAKE_SOURCE_DIR}"` so `n26_preview_mode_allows_readonly_webcam_sw_available` can reliably locate `libucc-dbus/PreviewMode.hpp` even in out-of-tree or `ccache` builds where `__FILE__` may be rewritten);
+  - `test_gui_instance` (`QT_QPA_PLATFORM=offscreen`);
+  - `test_gui_rust_e2e` (excluded when `UCC_READ_ONLY_PREVIEW=ON`);
+  - `test_system_monitor` (excluded when `UCC_READ_ONLY_PREVIEW=ON`);
+  - `test_app_logging`.
+- **1 GUI `ldd` linkage invariant test**: `test_gui_ldd_invariants` (invokes `scripts/check_gui_ldd.sh $<TARGET_FILE:ucc-gui>`).
+- **1 C++/Rust D-Bus client interop test**: `test_rust_uccd_interop` (excluded when `UCC_READ_ONLY_PREVIEW=ON`).
+
+### Standalone Packaged Rust Runtime Verification (`-DUCC_PACKAGE_RUST_RUNTIME=ON`)
+
+CI also validates the standalone packaged Rust runtime build separately:
+
+```bash
+BUILD_RUST_RT="${TMPDIR:-/tmp}/ucc-build-rust-runtime"
+
+cmake -S . -B "$BUILD_RUST_RT" -G Ninja \
+  -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+  -DCMAKE_CXX_FLAGS="-D_GLIBCXX_ASSERTIONS" \
+  -DUCC_WERROR=ON \
+  -DUCC_PACKAGE_RUST_RUNTIME=ON \
+  -DBUILD_TESTS=ON
+cmake --build "$BUILD_RUST_RT" --parallel "$(nproc)" --target ucc-gui test_gui_instance
+bash scripts/check_gui_ldd.sh "$BUILD_RUST_RT/bin/ucc-gui"
+ctest --test-dir "$BUILD_RUST_RT" -R "^(test_gui_instance|test_gui_ldd_invariants)$" --output-on-failure
+```
 
 ### Automated `ucc-gui` `ldd` Invariant Check (`M12.7` / `ADR-01`)
 
-Per `M12.7` and `ADR-01`, the standalone `ucc-gui` binary built with `-DUCC_PACKAGE_RUST_RUNTIME=ON -DBUILD_TRAY=OFF` must link only against `Qt6::{Core,Gui,Widgets,DBus,Charts}` and statically linked `libucc-dbus`. Automated verification runs through `scripts/check_gui_ldd.sh` and CTest target `test_gui_ldd_invariants`:
+Per `M12.7` and `ADR-01`, the standalone `ucc-gui` binary must link only against `Qt6::{Core,Gui,Widgets,DBus,Charts}` and statically linked `libucc-dbus`. Automated verification runs through `scripts/check_gui_ldd.sh` and CTest target `test_gui_ldd_invariants`:
 
 ```bash
 # Direct script invocation
-bash scripts/check_gui_ldd.sh /tmp/ucc-build-normal/bin/ucc-gui
+bash scripts/check_gui_ldd.sh "$BUILD_DIR/bin/ucc-gui"
 
 # Via CTest
-ctest --test-dir /tmp/ucc-build-normal -R "^test_gui_ldd_invariants$" --output-on-failure
+ctest --test-dir "$BUILD_DIR" -R "^test_gui_ldd_invariants$" --output-on-failure
 ```
 
 The check fails if `ldd` reports any missing (`not found`) shared object or any link to forbidden libraries:
@@ -134,29 +243,32 @@ The check fails if `ldd` reports any missing (`not found`) shared object or any 
 Equivalent manual shell check:
 
 ```bash
-! ldd /tmp/ucc-build-normal/bin/ucc-gui | grep -qE 'not found|KF6|Qt6Qml|Qt6Quick|Qt6Bluetooth|libucc-dbus'
+! ldd "$BUILD_DIR/bin/ucc-gui" | grep -qE 'not found|KF6|Qt6Qml|Qt6Quick|Qt6Bluetooth|libucc-dbus'
 ```
 
 ### Read-Only Preview Suite (`-DUCC_READ_ONLY_PREVIEW=ON`)
 
 ```bash
-cmake -S . -B /tmp/ucc-build-preview -G Ninja \
+BUILD_PREVIEW="${TMPDIR:-/tmp}/ucc-build-preview"
+
+cmake -S . -B "$BUILD_PREVIEW" -G Ninja \
   -DCMAKE_BUILD_TYPE=RelWithDebInfo \
   -DCMAKE_CXX_FLAGS="-D_GLIBCXX_ASSERTIONS" \
+  -DUCC_WERROR=ON \
   -DUCC_READ_ONLY_PREVIEW=ON \
   -DUCC_PACKAGE_RUST_RUNTIME=ON \
-  -DBUILD_TRAY=OFF \
   -DBUILD_TESTS=ON
-cmake --build /tmp/ucc-build-preview --parallel 2 \
+cmake --build "$BUILD_PREVIEW" --parallel "$(nproc)" \
   --target test_gui_audit test_gui_regressions test_gui_instance test_app_logging ucc-gui
 
-# Targeted 4-test preview gate (matches CI)
-ctest --test-dir /tmp/ucc-build-preview \
+# Automated ldd check + targeted 4-test preview gate (matches CI)
+bash scripts/check_gui_ldd.sh "$BUILD_PREVIEW/bin/ucc-gui"
+ctest --test-dir "$BUILD_PREVIEW" \
   -R "^(test_gui_audit_preview_gallery|test_gui_instance|test_app_logging|test_gui_ldd_invariants)$" \
   --output-on-failure
 
 # Optional: preview-safe 8-slot regression subset
-ctest --test-dir /tmp/ucc-build-preview \
+ctest --test-dir "$BUILD_PREVIEW" \
   -R "^test_gui_regressions$" \
   --output-on-failure
 ```
@@ -164,7 +276,7 @@ ctest --test-dir /tmp/ucc-build-preview \
 Under `-DUCC_READ_ONLY_PREVIEW=ON`:
 - `test_gui_audit_preview_gallery` verifies write blocking (`previewMustBlockEveryWritePath`, `previewMustNotSaveLocalMonitorPreferences`), `test_gui_instance` verifies single-instance isolation, `test_app_logging` verifies preview logging, and `test_gui_ldd_invariants` verifies `ucc-gui` `ldd` invariants.
 - `test_gui_regressions` runs a preview-safe 8-slot subset (`n12_mainwindow_ctor_avoids_sync_dbus_capability_calls`, `n13_keyboard_visualizer_avoids_blocking_detect_layout_in_ctor`, `n26_preview_mode_allows_readonly_webcam_sw_available`, `n31_fan_control_tab_disables_remove_for_builtin_profile`, `n28_sysfs_node_is_available_does_not_terminate_on_eacces`, `p0_14_monitor_tab_sticky_mark_click_no_sync_self_delete_uaf`, `p0_15_hardware_tab_accepts_null_parent_without_crash`, `m_gui_05_read_json_int_preserves_negative_gpu_clock_offsets`).
-- `test_gui_rust_e2e`, `test_system_monitor`, and `test_rust_uccd_interop` are excluded from CTest in preview builds.
+- Write-expecting targets (`test_gui_rust_e2e`, `test_system_monitor`, `test_rust_uccd_interop`) are gated out under `if(NOT UCC_READ_ONLY_PREVIEW)` (enforced by `test_n32_preview_ctest_separates_write_expecting_targets` in `tests/test_contrib_packaging.py`).
 
 ### Cross-Language Interop Tests (`test_rust_uccd_interop` and `test_gui_rust_e2e`)
 
@@ -175,7 +287,77 @@ Both suites execute via `dbus-run-session -- bash tests/run_rust_interop_test.sh
 
 ---
 
-## 3. Isolated Test Harnesses
+## 4. Packaging, Security & Repository Hygiene Checks
+
+### Packaging & Contract Suite (`tests/test_contrib_packaging.py`)
+
+Run standalone with `unittest` (or via CTest target `test_contrib_packaging`):
+
+```bash
+python3 -m unittest tests/test_contrib_packaging.py
+```
+
+This 11-test suite verifies:
+- `R18` / `R19`: `sysfs_path_containment.rs` never silently skips when the `LD_PRELOAD` shim is inactive, and `tests/run_rust_interop_test.sh` preserves original `HOME/.cargo/bin` and `rust-toolchain.toml` selection;
+- `N22` / `M-EXT-10`: legacy `ucc-tray/` remains removed and `BUILD_TRAY` defaults to `OFF` per `ADR-03`;
+- `N32`: write-expecting CTest targets (`test_gui_rust_e2e`, `test_system_monitor`, `test_rust_uccd_interop`) are gated under `if(NOT UCC_READ_ONLY_PREVIEW)`;
+- `M-PKG-06`: all `.github/workflows/*.{yml,yaml}` files declare explicit `permissions:` and never use unpinned `@main`/`@master` actions;
+- `M12.7`: `scripts/check_gui_ldd.sh` CLI behavior, clean/forbidden `ldd` detection, CMake wiring without `KF6WindowSystem`/`KF6StatusNotifierItem` leakage, and `build.yml` coverage across all three GUI builds;
+- `M13`: packaging manifests (`PKGBUILD`, `debian/control`, `ucc.spec`, `package.nix`, `flake.nix`) stay free of `KF6`, `QML`, `Qt6Bluetooth`, `Plasma`/`Breeze`, and retired `extra-cmake-modules`.
+
+### Manifest Version Parity, Dependency Audit & Shell Hygiene
+
+```bash
+# 1. Version parity across manifests
+cargo run -p xtask --locked -- check-versions
+
+# 2. Supply-chain & vulnerability checks
+cargo audit
+cargo deny --locked check
+
+# 3. Shell syntax & shellcheck
+for script in scripts/*.sh tests/*.sh contrib/package-rust-vendor.sh run-preview.sh ucc.install PKGBUILD; do
+  [ -f "$script" ] && bash -n "$script"
+done
+shellcheck -S warning scripts/*.sh contrib/package-rust-vendor.sh tests/*.sh run-preview.sh
+shellcheck -s bash -S warning ucc.install
+shellcheck -s bash -S warning PKGBUILD
+
+# 4. Tracked-ignored files check (must produce empty output)
+test -z "$(git ls-files -ci --exclude-standard)"
+```
+
+CI (`docs-hygiene`) additionally validates all JSON files under `docs/rust/` plus `ucc-gnome/metadata.json`, and checks that all tracked source files (excluding `uccd/3rdparty/`, `target/`, and `docs/`) include an `SPDX-License-Identifier:` header within the first 10 lines.
+
+---
+
+## 5. CI Workflow Structure
+
+Both GitHub Actions workflows trigger on `push` to `main`, `rust/migration`, `feat/**`, and `fix/**`, on `pull_request`, and via `workflow_dispatch`, with `permissions: contents: read` and per-ref concurrency cancellation.
+
+### `.github/workflows/build.yml` (`Build & Test (KDE Neon)`)
+
+| Job | Runner / Toolchain | Scope |
+| --- | --- | --- |
+| `docs-hygiene` | `ubuntu-24.04` | Tracked-ignored file check, JSON validation (`docs/rust/**/*.json`, `ucc-gnome/metadata.json`), `bash -n` & `shellcheck` across scripts/`PKGBUILD`/`ucc.install`, and `SPDX-License-Identifier` header check. |
+| `security-audit` | `ubuntu-24.04`, Rust `1.99.1` | `cargo audit` and `cargo deny --locked check`. |
+| `uwcc-kernel-uapi` | `ubuntu-24.04`, Rust `1.99.1` | C11 (`gnu11`) and C++20 `uwcc.h` UAPI ABI layout assertions, `rustfmt --edition 2021 --check` on `kernel/uwcc-rs/src/*.rs`, `rustc --test` on `ring_buffer.rs` and `validation.rs`, and Arch `PKGBUILD`/DKMS/udev/modprobe/`modules-load` checks. |
+| `rust-primary` | `ubuntu-24.04`, Rust `1.99.1` | `cargo fmt --all -- --check`, `cargo run -p xtask --locked -- check-versions`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and `dbus-run-session -- sh -c 'cargo test --workspace --locked --no-fail-fast'`. |
+| `rust-interop-fixtures` | `ubuntu-24.04`, Rust `1.99.1` | Builds `interop_daemon` and `ucc-import-check` (`--locked`) and uploads them as the `interop-daemon` artifact for the CMake job. |
+| `rust-msrv` | `ubuntu-24.04`, Rust `1.89.0` (`RUSTUP_TOOLCHAIN=1.89.0`) | Verifies `rustc 1.89.0` is active and runs `dbus-run-session -- sh -c 'cargo test --workspace --locked --no-fail-fast'`. |
+| `build` | KDE Neon `plasma:unstable` container (`needs: [rust-interop-fixtures]`), matrix `Debug` & `RelWithDebInfo` | Builds and tests as unprivileged `ucc-ci` with `-DUCC_WERROR=ON -DCMAKE_CXX_FLAGS="-D_GLIBCXX_ASSERTIONS" -DBUILD_GUI=ON -DBUILD_GNOME=ON -DBUILD_TESTS=ON`, runs `scripts/check_gui_ldd.sh` and full CTest (with `UCC_INTEROP_DAEMON_BIN` & `UCC_IMPORT_CHECK_BIN`). On `RelWithDebInfo`, additionally verifies standalone `-DUCC_PACKAGE_RUST_RUNTIME=ON` and `-DUCC_READ_ONLY_PREVIEW=ON` builds and uploads `compile_commands.json`. |
+
+### `.github/workflows/windows-check.yml` (`Windows Port & Cross-Platform Check`)
+
+| Job | Runner / Trigger / Toolchain | Scope |
+| --- | --- | --- |
+| `linux-contract-tests` | `ubuntu-24.04`, `workflow_dispatch` only, Rust `1.99.1` | Runs Windows-seam contract tests on Linux: `ucc-dbus` (`named_pipe_ipc`, `ipc_framing`), `ucc-hardware` (`windows_wmi_backend`, `windows_power_display_lid`, `winrt_ble_cooler`), `ucc-lighting` (`windows_hid_transport`, `hid_transport`), `ucc-config` (`windows_platform_paths`), and `uccd` (`windows_service_lifecycle`). |
+| `windows-gnu-cross-check` | `ubuntu-24.04`, Rust `1.99.1` | Cross-checks portable crates (`ucc-core`, `ucc-config`, `ucc-dbus`) for `x86_64-pc-windows-gnu` with `--locked`. |
+| `windows-msvc-check` | `windows-2022`, Rust `1.99.1` | Native `cargo clippy --all-targets ... -- -D warnings` and `cargo test ... --no-fail-fast` for `ucc-core`, `ucc-config`, and `ucc-dbus` on `x86_64-pc-windows-msvc`. |
+
+---
+
+## 6. Isolated Test Harnesses
 
 ### Private System D-Bus
 
@@ -185,14 +367,14 @@ Both suites execute via `dbus-run-session -- bash tests/run_rust_interop_test.sh
 dbus-run-session -- bash tests/run_private_system_bus.sh <command>
 ```
 
-Environment variables set: `DBUS_SYSTEM_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS"` and `GIO_USE_VFS=local`. The wrapper `tests/run_rust_interop_test.sh` additionally creates isolated temporary `HOME` and `XDG_{CONFIG,DATA,STATE,CACHE}_HOME` directories, invokes `<test-binary>` as a child process (without `exec`) propagating extra arguments and exit code, and guarantees cleanup via `trap ... EXIT`.
+Environment variables set: `DBUS_SYSTEM_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS"` and `GIO_USE_VFS=local`. The wrapper `tests/run_rust_interop_test.sh` additionally creates isolated temporary `HOME` and `XDG_{CONFIG,DATA,STATE,CACHE}_HOME` directories while preserving access to the caller's Cargo/rustup toolchain, invokes `<test-binary>` as a child process (without `exec`) propagating extra arguments and exit code, and guarantees cleanup via `trap ... EXIT`.
 
 ### `LD_PRELOAD` C Fixtures (`stand-fixtures/`, `extra-fixtures/`)
 
-Compile all 6 shared fixture libraries with:
+Compile all shared fixture libraries into an executable directory with:
 
 ```bash
-UCC_FIXTURES_DIR=/tmp/ucc-fixtures cargo run -p xtask -- build-fixtures
+UCC_FIXTURES_DIR="${TMPDIR:-/tmp}/ucc-fixtures" cargo run -p xtask --locked -- build-fixtures
 ```
 
 | Source | Artifact | Purpose & Control Environment Variables |
@@ -208,8 +390,7 @@ UCC_FIXTURES_DIR=/tmp/ucc-fixtures cargo run -p xtask -- build-fixtures
 `crates/ucc-hardware/tests/fake_bluez_cooler.rs` registers mock `org.bluez.Device1` (`name = "LCT21001-TEST"`, Nordic UART Service UUID) and `org.bluez.GattCharacteristic1` (TX/RX) objects on a private D-Bus session bus, testing the full `BluezCoolerClient` connect, LCT protocol exchange, and retry lifecycle without a physical Bluetooth adapter:
 
 ```bash
-CARGO_TARGET_DIR=/tmp/ucc-cargo-target \
-  dbus-run-session -- cargo test -p ucc-hardware --test fake_bluez_cooler --locked --offline
+dbus-run-session -- cargo test -p ucc-hardware --test fake_bluez_cooler --locked
 ```
 
 ### Non-Root Hyprland / Wayland Verification
@@ -217,15 +398,12 @@ CARGO_TARGET_DIR=/tmp/ucc-cargo-target \
 User-session clients (`ucc-gui`, `ucc-desktop-tray`, `ucc-session-agent`) run strictly as an unprivileged user:
 
 - In headless environments (CI, SSH), `QT_QPA_PLATFORM=offscreen` is set automatically for `test_fan_curve_editor`, `test_gui_instance`, and inside `tests/run_gui_audit_test.sh`.
-- Hyprland 0.55+ refresh-rate logic (`hyprctl` mode updates preserving resolution, scale, position, and color profile) and `org.freedesktop.Notifications` integration are verified without root or a live compositor via:
-  ```bash
-  ctest --test-dir /tmp/ucc-build-normal -R "^test_refresh_advisor_(modes|lifecycle)$" --output-on-failure
-  ```
+- Hyprland refresh-rate logic (`hyprctl` mode updates preserving resolution, scale, position, and color profile) and `org.freedesktop.Notifications` integration are verified without root or a live compositor via `ucc-session-agent` integration tests (`dbus-run-session -- cargo test -p ucc-session-agent --locked`).
 - On a live Wayland session, verify: window focus activation from tray click (`XDG_ACTIVATION_TOKEN`), single-instance lock for `ucc-session-agent`, power-source transition notifications (AC / Battery / USB-C), and display refresh-rate switching only after explicit confirmation or profile change.
 
 ---
 
-## 4. Hardware Acceptance Checklist
+## 7. Hardware Acceptance Checklist
 
 ### A. Non-Destructive Checks
 
@@ -233,7 +411,7 @@ Run before any writes to hardware registers:
 
 1. Kernel driver node and daemon status:
    ```bash
-   ls -l /dev/tuxedo_io
+   ls -l /dev/tuxedo_io /dev/uwcc 2>/dev/null || true
    systemctl status uccd.service --no-pager
    ```
 2. Read-only EC fan sensor audit:

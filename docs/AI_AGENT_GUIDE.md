@@ -1,32 +1,43 @@
 # Руководство по кодовой базе `ucc-rusted` для AI-агентов
 
-Документ дополняет корневой `AGENTS.md` и описывает архитектуру крейтов, точки входа, процедуру расширения D-Bus API, шаблоны изолированного тестирования без доступа к железу хоста и известные технические ограничения рантайма.
+Документ дополняет корневой `AGENTS.md` и описывает актуальную структуру репозитория (`hardening/v1.0-ga`, commit `d15fe00`), 10 Rust-крейтов, ядерный драйвер `kernel/uwcc-rs`, процедуру расширения D-Bus API, шаблоны изолированного тестирования без доступа к железу хоста, известные технические ограничения рантайма и закреплённый план `v1.1 → v2.0`.
 
 ---
 
-## 1. Карта крейтов и ключевые точки входа
+## 1. Карта крейтов и ключевые точки входа (`d15fe00`)
 
-Проект разделён на 10 Rust-крейтов в корневом `Cargo.toml` (`edition = "2021"`, `rust-version = "1.89"`, `GPL-3.0-or-later`) и автономный C++20/Qt6 клиент `ucc-gui` (`ADR-01`).
+Проект разделён на 10 Rust-крейтов в корневом `Cargo.toml` (`version = "1.0.0-rc1"`, `edition = "2021"`, MSRV `rust-version = "1.89"`, CI toolchain `1.99.1` в `rust-toolchain.toml`, `GPL-3.0-or-later`), ядерный драйвер `kernel/uwcc-rs` (`no_std` Rust + C ACPI shim) и переходный автономный C++20/Qt6 клиент `ucc-gui` (`ADR-01`, запланирован к замене на Rust/Slint по `ADR-14` к `v2.0.0 GA`).
 
 ### 1.1 Rust Workspace (`crates/`)
 
 | Крейт | Ключевые файлы и точки входа | Ответственность |
 | --- | --- | --- |
-| `crates/ucc-core` | `src/lib.rs`, `src/dto.rs`, `src/profile.rs`, `src/fan.rs`, `src/cooling.rs`, `src/cpu.rs`, `src/power.rs`, `src/charging.rs`, `src/led.rs`, `src/error.rs` | Чистые доменные модели, сериализация/десериализация DTO (совместимые с JSON-контрактом D-Bus), валидация профилей, кривых вентиляторов и помпы (`PumpVoltage`), расчёт политик питания. Зависимости от ОС и I/O отсутствуют. |
-| `crates/ucc-config` | `src/manager.rs`, `src/persistence.rs`, `src/settings.rs`, `src/defaults.rs`, `src/import.rs`, `src/legacy.rs`, `src/platform_paths.rs` | Атомарное чтение/запись настроек (`O_NOFOLLOW` + запись во временный файл + `rename`), миграция и offline-импорт старых профилей TCC/UCC, разрешение путей для Unix (`/etc/ucc`, `~/.config/ucc`, `/run/ucc`) и Windows (`ADR-06`). |
-| `crates/ucc-hardware` | `src/platform.rs`, `src/ioctl.rs`, `src/sysfs.rs`, `src/nvml.rs`, `src/fan_controller.rs`, `src/cooler.rs`, `src/bluez_cooler.rs`, `src/cpu/`, `src/devices/`, `src/telemetry/`, `src/windows_wmi.rs` | Абстракция `PlatformBackend` (`ADR-05`), бэкенд `TuxedoIoBackend` (`/dev/tuxedo_io`), заготовка `WindowsWmiEcBackend` (`ADR-06`), песочница `SysfsRoot` + `SysfsWriteJournal`, управление CPU/PCI/USB/Wi-Fi устройствами, контроллеры внутренних вентиляторов и BLE-СЖО LCT (`BlueZ GATT`), динамическая обёртка NVML (`libloading`) с защитой от пробуждения D3cold (`ADR-04`), сборщик телеметрии и история. |
-| `crates/ucc-lighting` | `src/transport.rs`, `src/hid_transport.rs`, `src/keyboard.rs`, `src/lightbar.rs` | Абстракция `LightingTransport` (`SysfsLedTransport` поверх `ite_8291`/`ite_8291_lb` и общий `UniwillHidTransport` для `048D:600B`, `048D:7001`/`048D:7000` по `ADR-05`/`ADR-06`), физическая калибровка клавиатуры (`Enter=56`, `LShift=21`, `LCtrl=0`), 5 анимаций передней полосы Lightbar. |
-| `crates/ucc-dbus` | `src/lib.rs`, `src/interface.rs`, `src/backend.rs`, `src/auth.rs`, `src/proxy.rs`, `src/ipc.rs` | Контракт D-Bus (`com.uniwill.uccd` и алиас `de.uniwill.uccd`, пути `/com/uniwill/uccd` и `/de/uniwill/uccd`), 129 методов и 7 сигналов через макрос `impl_uccd_methods!`, трейт `UccdBackend`, `PolkitAuthorizer`, очереди `OffloadLanes`, клиентские прокси `UccdProxy`/`UccdLegacyProxy`, транспортно-независимый JSON-RPC (`ipc.rs`). |
+| `crates/ucc-core` | `src/lib.rs`, `src/dto.rs`, `src/profile.rs`, `src/fan.rs`, `src/cooling.rs`, `src/cpu.rs`, `src/power.rs`, `src/charging.rs`, `src/led.rs`, `src/error.rs` | `#![forbid(unsafe_code)]`. Чистые доменные модели, сериализация/десериализация DTO (совместимые с JSON-контрактом D-Bus), валидация профилей, кривых вентиляторов и помпы (`PumpVoltage`), расчёт политик питания. Зависимости от ОС и I/O отсутствуют. |
+| `crates/ucc-config` | `src/manager.rs`, `src/persistence.rs`, `src/settings.rs`, `src/defaults.rs`, `src/import.rs`, `src/legacy.rs`, `src/platform_paths.rs` | Атомарное чтение/запись настроек (`O_NOFOLLOW` + запись во временный файл + `rename`), бэкапы, миграция и offline-импорт старых профилей TCC/UCC, разрешение путей для Unix (`/etc/ucc`, `~/.config/ucc`, `/run/ucc`) и Windows (`ADR-06`). |
+| `crates/ucc-hardware` | `src/platform.rs`, `src/ioctl.rs`, `src/sysfs.rs`, `src/nvml.rs`, `src/fan_controller.rs`, `src/cooler.rs`, `src/bluez_cooler.rs`, `src/cpu/`, `src/devices/`, `src/telemetry/`, `src/windows_wmi.rs` | Абстракция `PlatformBackend` (`ADR-05`), бэкенд `TuxedoIoBackend` (`/dev/tuxedo_io`), `WindowsWmiEcBackend` (`ADR-06`), песочница `SysfsRoot` + `SysfsWriteJournal`, управление CPU/PCI/USB/Wi-Fi устройствами, контроллеры внутренних вентиляторов и BLE-СЖО LCT (`BlueZ GATT`), динамическая обёртка NVML (`libloading`) с защитой от пробуждения D3cold (`ADR-04`), сборщик телеметрии и история. Примечание: в `d15fe00` `Clock` использует `std::time::Instant` (Пререквизит P1 плана `v1.1 → v2.0`). |
+| `crates/ucc-lighting` | `src/transport.rs`, `src/hid_transport.rs`, `src/keyboard.rs`, `src/lightbar.rs` | Абстракция `LightingTransport` (`SysfsLedTransport` поверх `ite_8291`/`ite_8291_lb` и общий `UniwillHidTransport` для `048D:600B/CE00/7001/7000` по `ADR-05`/`ADR-06`), физическая калибровка клавиатуры (`Enter=56`, `LShift=21`, `LCtrl=0`), 5 анимаций передней полосы Lightbar. |
+| `crates/ucc-dbus` | `src/lib.rs`, `src/interface.rs`, `src/backend.rs`, `src/auth.rs`, `src/proxy.rs`, `src/ipc.rs` | Контракт D-Bus (`com.uniwill.uccd` и алиас `de.uniwill.uccd`, пути `/com/uniwill/uccd` и `/de/uniwill/uccd`), 129 методов и 7 сигналов через макрос `define_uccd_interface!`, трейт `UccdBackend`, `PolkitAuthorizer`, очереди `OffloadLanes`, клиентские прокси `UccdProxy`/`UccdLegacyProxy`, транспортно-независимый JSON-RPC + Windows Named Pipe framing (`ipc.rs`). |
 | `crates/uccd` | `src/main.rs`, `src/orchestrator.rs`, `src/backend.rs`, `src/backend/{dbus_impl,cooling,cpu,display_gpu,lighting_power,profile_tx}.rs`, `src/lid.rs`, `src/sleep_state.rs`, `src/bin/{ucc-hardware,ucc-import-check,ucc-sleep}.rs` | Корневой системный демон (Tokio, single-writer actor model по `ADR-02`), связывание `UccdBackend` с аппаратными контроллерами, транзакции применения профилей (`profile_tx.rs`), восстановление после сна (`ucc-sleep`, `sleep_state.rs`), вспомогательные бинарники `ucc-hardware` и `ucc-import-check`, тестовый `examples/interop_daemon.rs`. |
 | `crates/ucc-cli` | `src/main.rs`, `src/cli.rs`, `src/client.rs`, `src/format.rs`, `src/commands/*.rs` | CLI-клиент `ucc-cli` поверх `UccdProxy`: подкоманды `status`, `monitor`, `profile`, `statemap`, `fan`, `keyboard`, `cooler`, `charging`, `cpu`, `gpu`, `power-limits`, `brightness`, `webcam`, `fnlock`, `lightbar`, `devices`, `power`, `hotkeys`, `completions`, `man`, `version` (автодополнения для bash/zsh/fish/powershell/elvish и man-страница). |
 | `crates/ucc-desktop` | `src/main.rs`, `src/tray.rs`, `src/launcher.rs`, `src/telemetry.rs`, `src/pidfd.rs` | Автономный системный трей `ucc-desktop-tray` на протоколе SNI (`ksni`/`zbus`, `ADR-03`), чтение батареи и процессов GPU, безопасное завершение пользовательских процессов через `pidfd` (защита от PID reuse), запуск/активация `ucc-gui` с передачей `xdg-activation-v1` токена. |
 | `crates/ucc-session-agent` | `src/main.rs`, `src/alerts.rs`, `src/lid_handler.rs`, `src/notification_monitor.rs`, `src/notifications.rs`, `src/refresh_advisor.rs` | Пользовательский агент сессии: пересылка событий уведомлений без передачи текста уведомления, предупреждения `DriverHealth`, обработка крышки, предложения смены частоты экрана KScreen/композитора. |
-| `crates/xtask` | `src/main.rs`, `src/lib.rs`, `src/maintenance.rs` | Сборочные и релизные задачи: `check-versions`, `release`, `dist` (CycloneDX 1.5 SBOM + `RELEASE_MANIFEST.json`), `install-runtime`, `import-offline`, `maintenance`, `capture-gallery`, `parser-check`. |
+| `crates/xtask` | `src/main.rs`, `src/lib.rs`, `src/maintenance.rs` | Сборочные, CI и релизные задачи: `check-versions`, `release`, `dist` (CycloneDX 1.5 SBOM + `RELEASE_MANIFEST.json`), `install-runtime`, `import-offline`, `maintenance`, `capture-gallery`, `parser-check`. |
 
-### 1.2 Активный C++20 / Qt6 клиент и legacy-каталоги
+### 1.2 Ядерный драйвер `kernel/uwcc-rs`
 
-- **Активный GUI**: `ucc-gui/` (`src/MainWindow.cpp`, `src/ProfileManager.cpp`, `src/DashboardTab.cpp`, `src/PowerDevicesTab.cpp`, `src/LightbarTab.cpp`, `src/KeyboardTab.cpp`, `src/FanControlTab.cpp`, `src/HardwareTab.cpp`, `src/SystemMonitor.cpp`) + статически линкуемая обёртка `libucc-dbus/` (`UccdClient.hpp`, `UccdClient.cpp`, `AsyncRead.hpp`, `DbusConstants.hpp`). При сборке с `-DUCC_PACKAGE_RUST_RUNTIME=ON -DBUILD_TRAY=OFF` в бинарнике `ucc-gui` допустимы только `Qt6::{Core, Gui, Widgets, DBus, Charts}`.
-- **Legacy C++ (вывод из активной сборки в `M13.7+`)**: `uccd/` (кроме `uccd/com.uniwill.uccd.policy` и unit-файлов до их переноса), `ucc-cli/`, `ucc-tray/` (KDE Plasma апплет на KF6/QML), `ucc-session/`, опциональный GJS-адаптер `ucc-gnome/`.
+- **Каталог**: `kernel/uwcc-rs/` (`Kbuild`, `Makefile`, `dkms.conf`, `include/`, `modprobe/`, `modules-load/`, `udev/`, `packaging/`).
+- **Исходный код (`kernel/uwcc-rs/src/`)**: `uwcc_rs.rs`, `validation.rs` (валидация регистров/операций, `13` `no_std`-тестов), `ring_buffer.rs`, `acpi_shim.c` (`INOU0000` ACPI shim, `uwcc_dev_open`/`uwcc_dev_release`), `acpi_shim.h`.
+- **Документация**: `docs/UWCC_DRIVER.md`. В Phase 0 / M16.1 (`ADR-16`) в `kernel/uwcc-rs` добавляется Kernel Dead-Man Switch для возврата вентиляторов в `auto` при падении или зависании `uccd`.
+
+### 1.3 Переходный C++20 / Qt6 клиент и вспомогательные каталоги
+
+- **Активный (переходный) GUI**: `ucc-gui/` (`src/MainWindow.cpp`, `src/ProfileManager.cpp`, `src/DashboardTab.cpp`, `src/PowerDevicesTab.cpp`, `src/LightbarTab.cpp`, `src/KeyboardTab.cpp`, `src/FanControlTab.cpp`, `src/HardwareTab.cpp`, `src/SystemMonitor.cpp`) + статически линкуемая обёртка `libucc-dbus/` (`UccdClient.hpp`, `UccdClient.cpp`, `AsyncRead.hpp`, `DbusConstants.hpp`). При сборке с `-DUCC_PACKAGE_RUST_RUNTIME=ON -DBUILD_TRAY=OFF` в бинарнике `ucc-gui` допустимы только `Qt6::{Core, Gui, Widgets, DBus, Charts}`. Согласно `ADR-14` (`docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN_V4_1.md`), Qt6 GUI подлежит замене на Rust/Slint с полным удалением Qt6 к `v2.0.0 GA`.
+- **Системные конфиги и опциональные адаптеры**: `uccd/` хранит `com.uniwill.uccd.{conf,policy,service}`, `uccd.service`, `uccd-sleep.service`, `uccd.8` и `3rdparty/`; `ucc-session/` и `ucc-gnome/` содержат вспомогательные файлы сессии и опциональный GJS-адаптер.
+
+### 1.4 Журналы аудита `hardening/v1.0-ga` и Roadmap `v1.1 → v2.0`
+
+- **Журналы аудита `hardening/v1.0-ga`**: `docs/hardening/v1.0-agent1.md`, `docs/hardening/v1.0-agent2.md`, `docs/hardening/v1.0-agent3.md`, `docs/hardening/v1.0-agent4.md` — содержат верифицированные исправления и находки предрелизного харденинга `v1.0.0 GA`.
+- **Закреплённый Master Plan v4.1 (`v1.1 → v2.0.0 GA`)**: `docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN_V4_1.md` — канонический план развития (пререквизиты P1–P4, контракты `WriteState`/`ExecutionPorts`/Kernel Dead-Man Switch, Simulation Stand `v1.2.0 GA` в отдельном `tools/Cargo.toml` без влияния на production-бинарники, реестр `ADR-01`–`ADR-18`, миграция на Rust/Slint GUI к `v2.0.0 GA`).
 
 ---
 
@@ -90,7 +101,7 @@
 - Проверяйте защиту от path traversal (`..`) и симлинков (`SysfsError::UnsafePath` / `O_NOFOLLOW`).
 
 ### 3.2 Аппаратные ioctl и `PlatformBackend`
-- Не открывайте `/dev/tuxedo_io` в тестах. Подставляйте mock-реализацию трейта `PlatformBackend` (`crates/ucc-hardware/src/platform.rs`) или `LightingTransport` (`crates/ucc-lighting/src/transport.rs`).
+- Не открывайте `/dev/tuxedo_io` или `/dev/uwcc` в тестах. Подставляйте mock-реализацию трейта `PlatformBackend` (`crates/ucc-hardware/src/platform.rs`) или `LightingTransport` (`crates/ucc-lighting/src/transport.rs`).
 - Для проверки D3cold-защиты NVML (`crates/ucc-hardware/src/nvml.rs`) создайте фиктивный PCI-каталог с `power/runtime_status = "suspended"` и убедитесь, что возвращается `NvmlError::GpuSuspended` без попытки вызова `libnvidia-ml.so.1`.
 
 ### 3.3 BLE-СЖО (LCT21001 / LCT22002)
@@ -138,7 +149,7 @@
 - `Misc`: 8 слотов
 
 Таймаут ожидания слота по умолчанию — `500 ms` (переопределяется переменной `UCC_OFFLOAD_QUEUE_TIMEOUT_MS`, минимум `10 ms`). Если запрос ждал в очереди более `25 ms`, вызывается `sender_is_alive` для отсечения уже отключившихся клиентов.
-- **Правило**: любые синхронные операции (sysfs, ioctl, файловая запись конфигов, блокирующие вызовы драйверов) должны исполняться через `OffloadLanes` (сейчас используется `std::thread::Builder::new().spawn` на ограниченном семафоре; миграция на общий пул воркеров и объединение 4 экземпляров `OffloadLanes` — открытый долг `R22`), а не напрямую на async worker-потоках Tokio. Не ставьте взаимозависимые операции на одну и ту же линию без учёта лимита слотов.
+- **Правило**: любые синхронные операции (sysfs, ioctl, файловая запись конфигов, блокирующие вызовы драйверов) должны исполняться через `OffloadLanes`, а не напрямую на async worker-потоках Tokio. Не ставьте взаимозависимые операции на одну и ту же линию без учёта лимита слотов.
 
 ### 4.3 `ENV_LOCK` в параллельных тестах
 `cargo test` запускает тесты внутри одного бинарника параллельно в разных потоках. Вызовы `std::env::set_var` / `std::env::remove_var` глобальны для процесса и приводят к гонкам (а также небезопасны при параллельном чтении окружения).
