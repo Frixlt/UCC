@@ -2,6 +2,7 @@
 
 **Целевая верифицированная платформа:** MECHREVO YAOSHI Series-X6AR55xY (`project_id = 0x1A` = `13 << 1` = `IDY_7Y`), Intel Core Ultra 9 275HX (Arrow Lake-HX) + NVIDIA GeForce RTX 5080 Laptop GPU (150 W base / 175 W max TGP).  
 **Источники и сверка:**
+- Полное дизассемблирование `N133MRO62_ec_it5571_128k.bin` (`ECVER = 0x86`), `ITE8850-PD`, VBIOS `98.03.5E.00.5C` и boardview `X6AR5XXX V1.1.cad` (`U27`) — см. [`ec_register_reference_n133mro62.md`](./ec_register_reference_n133mro62.md).
 - Живые замеры через `/dev/uwcc` (`uwcc-rs`) на `YAOSHI Series-X6AR55xY` (2026-11-28).
 - Официальный драйвер ядра Linux: [`drivers/platform/x86/uniwill/uniwill-acpi.c`](https://raw.githubusercontent.com/torvalds/linux/master/drivers/platform/x86/uniwill/uniwill-acpi.c).
 - Спецификация и профили [`open-uniwill-cc`](https://github.com/aspidovss/open-uniwill-cc/blob/main/docs/EC/Registers.ru.md) и [`Platforms.ru.md`](https://github.com/aspidovss/open-uniwill-cc/blob/main/docs/EC/Platforms.ru.md).
@@ -81,7 +82,8 @@
 **Методы ACPI (`INOU0000`):**
 - `SMRW({0xBB, key})` — заводская таблица пределов Smart APC (12 байт на `INOU0000`).
 - `PWUP(level)` — уровень мощности при СЖО (`0..=7`, управляет базовым лимитом NVIDIA `NPCF`: `150 W → 175 W`).
-- `PWBT` / `PWDB` — прямое управление базовым TGP и Dynamic Boost через `NPCF`.
+- `PWBT` / `PWDB` — прямое управление `NPCF.ACBT` (cTGP offset) и `NPCF.AMAT` (Dynamic Boost) **строго в единицах `1/8 Вт`** (исправлено в `hardening/v1.0-agent1`, `f3fb588`/`9bc2a23`).
+- `0x07E8 BIT(5)` (`mask 0x20`) — AC-тень `CUME` (удерживает Custom при переподключении БП).
 - `MXDS` / `MXDM` — чтение активного владельца панели (`MXDS(0)`: `1` = `iGPU`, `2` = `dGPU`) и переключение режима MUX при загрузке (`MXDM(1..=4)`: `1` = `igpu_only`, `2` = `dgpu_only`, `3` = `mshybrid`, `4` = `dynamic` / NVIDIA DDS).
 
 ---
@@ -96,7 +98,7 @@
 | `0x075B` / `0x075C` | R | Текущая скважность CPU / GPU (`0..=200`, делить на 2 для %). |
 | `0x1804` / `0x1809` | W | Запись ручной скважности CPU / GPU (`0..=200`). |
 | `0x0759` / `0x075A` | ⚠ Опасно | Фиксированная скважность (`BIT(7)` = вкл, `BIT(0..6)` = %). Обходит кривую и температурную защиту EC. **В UCC не использовать.** |
-| `0x0787` | R/W | Скорость переключения вентиляторов (`BIT(7)` = вкл, `BIT(0..6)` = время × 100 мс). |
+| `0x0787` | R/W | Аппаратный делитель slew-rate (`BIT(7)` = вкл, `BIT(6:0)` = `N`, шаг `±0.5% PWM`, сток `N = 3`, тихий `4..6`). |
 | `0x0F00..=0x0F5F` | R/W | Таблица **RamFan 1.5**: CPU Up `0xF00..0xF0F`, CPU Down `0xF10..0xF1F`, CPU Duty `0xF20..0xF2F`, GPU Up `0xF30..0xF3F`, GPU Down `0xF40..0xF4F`, GPU Duty `0xF50..0xF5F` (16 слотов, 10 активных, паддинг `255`/`200`). |
 | `0x07C5` / `0x07C6` | R/W | `0x07C5` `BIT(7)` (`SPLIT_TABLES`) — независимые таблицы вентиляторов (`BIT(5)` — флаг логотипа); `0x07C6` `BIT(2)` (`ENABLE_UNIVERSAL_FAN_CTRL`) — защёлка пользовательской кривой RamFan. |
 
@@ -105,14 +107,14 @@
 ## 6. Батарея, переключатели, СЖО и подсветка
 
 ### Батарея (взаимоисключающие механизмы)
-- **Пороги заряда:** `0x07B9` (`BIT(0..6)` = верхний порог %, `0` = 100%, `BIT(7)` = `CHARGE_CTRL_REACHED` — не перезаписывать!), `0x07D0` (нижний порог `1..=95%`).
+- **Пороги заряда:** `0x07B9` (`BIT(6:0)` = верхний порог %, сохраняется в I2C EEPROM `0xA0:0xF3` — пропускать запись при неизменном значении; `BIT(7)` = RO `CHARGE_CTRL_REACHED`). Регистр `0x07D0` на `N133MRO62` неактивен (0 обращений). Поячейковые напряжения 4S-АКБ: `0x053A..0x0541` (мВ).
 - **Режимы защиты (`X6AR55xY`):** `0x07A6` (`mask 0x38` / `BIT(4..5)`): `0x08` = High Capacity, `0x18` = Balanced, `0x28` = Stationary.
 - **Телеметрия батареи (R):** `0x0402..0x0403` (design mAh), `0x0404..0x0405` (full charge mAh), `0x0436..0x0437` (remaining mAh), `0x0438..0x0439` (mV), `0x04A2..0x04A3` (temp `0.1 K`), `0x04AB` (SoC %).
 
 ### Переключатели
 - `0x074E` `BIT(4)` — Fn Lock (R/W).
 - `0x0767` (триггер) / `0x0768` (статус): `BIT(0)` Win Lock, `BIT(1)` Lightbar, `BIT(2)` Fan Boost, `BIT(4)` USB Sleep Charging, `BIT(5)` RGB Apply Color.
-- `0x07A6` `BIT(3)` — индикатор тачпада, `BIT(6)` — переключатель тачпада выключен.
+- `0x07A6` (`N133MRO62`): `BIT(5:4)` — профиль тока зарядки (`0x00`/`0x10`/`0x20`); `BIT(6)` — флаг ингибита (не тачпад!), тачпад на `N133MRO62` — `0x0767 BIT(3)` / статус `0x045B.0` (`0x0768.1`).
 
 ### Водяное охлаждение (СЖО)
 - `0x07A4` `BIT(7)` — поддержка СЖО; `0x07C8` `BIT(5)` — публикация целей EC.
@@ -121,7 +123,7 @@
 
 ### Подсветка (ITE HID + EC persistence)
 - **Клавиатура и передняя полоса:** ITE HID (`048D:600B` клавиатура, `048D:CE00` 4-зонная `0xFF12` / per-key `rev 0.03`, `048D:7001` 4-зонная полоса + Zone 3 логотип, `048D:7000` 1–3 зоны `hinge`/`base`/`logo` по опросу `0xA2`).
-- **AC-флаг полосы:** `0x0748` `BIT(0)` (`LIGHTBAR_APP_EXISTS`).
+- **Lightbar (`N133MRO62`, `CNLB1`):** `0x0748..0x074B` и `0x07E2..0x07E5` неактивны (0 обращений); 3 аналоговых PWM-канала `LB_RED/GREEN/BLUE_PWM` (`U27` N5/N6/M7) управляются через `0x0769..=0x076B`, `0x07AB`, `0x078C` (RMW `0x10`), `0x07C5[2:0]` (дыхание), `0x0767.7` (Rainbow) и `0x076F` (fade).
 - **Логотип крышки (`X6AR55xY`):** физический свет меняется HID-командой Zone 3, а EC хранит состояние для восстановления после сна/перезагрузки: `0x0769..=0x076B` (`R/G/B` `0..=50`), `0x07AB` (`0x01` off / `0x21` 25% / `0x41` 50% / `0x61` 75% / `0x81` 100%, `BIT(0)` = logo exists), `0x078C = 0x10` (commit), `0x07C5` `BIT(5)`.
 
 ---
