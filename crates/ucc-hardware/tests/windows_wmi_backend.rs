@@ -336,6 +336,18 @@ fn extended_controls_charge_thresholds_switches_boost_and_ctgp() {
     assert_eq!(transport.get_reg(0x0745), Some(0x00));
     assert_eq!(transport.get_reg(0x0743).unwrap_or(0) & 0x03, 0x01);
     assert_eq!(backend.read_dynamic_boost_watts().unwrap(), 0);
+
+    // read_pwup_level decodes 0x07C7 BIT(4..2) (0..=7); absolute PlatformBackend cTGP fails closed.
+    transport.set_reg(0x07C7, 4 << 2);
+    assert_eq!(PlatformBackend::read_pwup_level(&backend).unwrap(), 4);
+    assert!(matches!(
+        PlatformBackend::read_ctgp_watts(&backend),
+        Err(PlatformError::Unsupported(_))
+    ));
+    assert!(matches!(
+        PlatformBackend::set_ctgp_watts(&backend, 150),
+        Err(PlatformError::Unsupported(_))
+    ));
 }
 
 #[test]

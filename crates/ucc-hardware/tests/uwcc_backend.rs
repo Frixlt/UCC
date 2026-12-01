@@ -213,6 +213,12 @@ fn uwcc_backend_tcc_offset_0x0786_0x0463_and_pwup() {
         Err(PlatformError::InvalidArgument(_))
     ));
 
+    // read_pwup_level decodes 0x07C7 BIT(4..2) (0..=7).
+    transport.set_reg(uwcc_ec_reg::LC_STATUS, (5 << 2) | 0x02);
+    assert_eq!(backend.read_pwup_level().unwrap(), 5);
+    transport.set_reg(uwcc_ec_reg::LC_STATUS, 0xFF);
+    assert_eq!(backend.read_pwup_level().unwrap(), 7);
+
     backend.set_pwup(true, 2).unwrap();
     backend.set_pwup(true, 5).unwrap();
     backend.set_pwup(false, 0).unwrap();
