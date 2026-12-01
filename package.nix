@@ -125,26 +125,25 @@ stdenv.mkDerivation {
       cargo build --workspace --exclude xtask --bins --release --locked --offline -j "$NIX_BUILD_CORES" --target-dir "$NIX_BUILD_TOP/rust-target")
   '';
 
-  postInstall =
-    ''
-      for bin in uccd ucc-cli ucc-desktop-tray ucc-session-agent; do
-        install -Dm755 "$NIX_BUILD_TOP/rust-target/release/$bin" "$out/bin/$bin"
-      done
-      for helper in ucc-hardware ucc-sleep ucc-import-check; do
-        install -Dm755 "$NIX_BUILD_TOP/rust-target/release/$helper" "$out/lib/ucc/$helper"
-      done
-    ''
-    + lib.optionalString (stdenv.buildPlatform.canExecute stdenv.hostPlatform) ''
-      install -d \
-        "$out/share/man/man1" \
-        "$out/share/bash-completion/completions" \
-        "$out/share/zsh/site-functions" \
-        "$out/share/fish/vendor_completions.d"
-      "$out/bin/ucc-cli" man > "$out/share/man/man1/ucc-cli.1"
-      "$out/bin/ucc-cli" completions bash > "$out/share/bash-completion/completions/ucc-cli"
-      "$out/bin/ucc-cli" completions zsh > "$out/share/zsh/site-functions/_ucc-cli"
-      "$out/bin/ucc-cli" completions fish > "$out/share/fish/vendor_completions.d/ucc-cli.fish"
-    '';
+  postInstall = ''
+    for bin in uccd ucc-cli ucc-desktop-tray ucc-session-agent; do
+      install -Dm755 "$NIX_BUILD_TOP/rust-target/release/$bin" "$out/bin/$bin"
+    done
+    for helper in ucc-hardware ucc-sleep ucc-import-check; do
+      install -Dm755 "$NIX_BUILD_TOP/rust-target/release/$helper" "$out/lib/ucc/$helper"
+    done
+  ''
+  + lib.optionalString (stdenv.buildPlatform.canExecute stdenv.hostPlatform) ''
+    install -d \
+      "$out/share/man/man1" \
+      "$out/share/bash-completion/completions" \
+      "$out/share/zsh/site-functions" \
+      "$out/share/fish/vendor_completions.d"
+    "$out/bin/ucc-cli" man > "$out/share/man/man1/ucc-cli.1"
+    "$out/bin/ucc-cli" completions bash > "$out/share/bash-completion/completions/ucc-cli"
+    "$out/bin/ucc-cli" completions zsh > "$out/share/zsh/site-functions/_ucc-cli"
+    "$out/bin/ucc-cli" completions fish > "$out/share/fish/vendor_completions.d/ucc-cli.fish"
+  '';
 
   dontWrapQtApps = true;
   postFixup = ''
