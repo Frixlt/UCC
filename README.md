@@ -234,13 +234,15 @@ Inspect `ucc-gui` against an isolated fixture without touching `/etc/ucc` or liv
 
 ## Quality & Security
 
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/Frixlt/UCC/badge)](https://scorecard.dev/viewer/?uri=github.com/Frixlt/UCC)
+[![Codecov](https://codecov.io/gh/Frixlt/UCC/graph/badge.svg)](https://codecov.io/gh/Frixlt/UCC)
 [![Kernel: uwcc-rs](https://img.shields.io/badge/kernel-uwcc--rs%20(Rust--for--Linux)-E95420.svg)](docs/UWCC_DRIVER.md)
 [![Rust MSRV 1.89 | CI 1.99.1](https://img.shields.io/badge/Rust-MSRV%201.89%20%7C%20CI%201.99.1-orange.svg)](rust-toolchain.toml)
 [![GUI: C++20 / Qt6](https://img.shields.io/badge/GUI-C%2B%2B20%20%2F%20Qt6-41CD52.svg)](CMakeLists.txt)
 [![Platform: Linux x86_64 | Windows L1/L2](https://img.shields.io/badge/platform-Linux%20x86__64%20%7C%20Windows%20L1%2FL2-lightgrey.svg)](docs/rust/WINDOWS_PORT.md)
 
 - **Automated CI Metrics**: The `Tests`, `D-Bus API`, and `SPDX` badges in the header are generated automatically by `.github/workflows/build.yml` (`scripts/badge_stats.py`) from the canonical `rust-primary` workspace test run, the primary `RelWithDebInfo` CTest JUnit XML report, `crates/ucc-dbus/src/interface.rs`, and the repository SPDX audit, and published to the orphan `badges` branch only after all checks on `main` succeed.
-- **Supply Chain & Hardening**: All GitHub Actions are 40-character SHA-pinned, `cargo-audit` and `cargo-deny` ([`deny.toml`](deny.toml)) enforce advisory and license compliance across Linux and Windows targets, and `make dist` emits a CycloneDX SBOM. Planned additions: OpenSSF Scorecard and Codecov coverage reporting.
+- **Supply Chain & Coverage**: All GitHub Actions are 40-character SHA-pinned; OpenSSF Scorecard (`.github/workflows/scorecard.yml`) uploads SARIF results to GitHub Security, Codecov (`.github/workflows/coverage.yml`) tracks Rust workspace line coverage via `cargo-llvm-cov`, `cargo-audit` and `cargo-deny` ([`deny.toml`](deny.toml)) enforce advisory and license compliance across Linux and Windows targets, and `make dist` emits a CycloneDX SBOM.
 
 ---
 
