@@ -23,7 +23,7 @@ pub(super) const AQUARIS_CONFIG_PATH: &str = "/etc/ucc/aquaris.json";
 pub(super) const MAX_CUSTOM_FAN_PROFILES: usize = 64;
 const WC_CONNECT_DEBOUNCE: Duration = Duration::from_secs(3);
 const WC_DISCONNECT_DEBOUNCE: Duration = Duration::from_secs(10);
-const BLE_DISCOVER_TIMEOUT: Duration = Duration::from_secs(5);
+const BLE_DISCOVER_CONNECT_TIMEOUT: Duration = Duration::from_secs(45);
 const BLE_CONN_CHECK_INTERVAL: Duration = Duration::from_secs(3);
 
 fn round_point_array_coords(points: &mut [Value]) -> bool {
@@ -1937,7 +1937,7 @@ pub async fn run_water_cooler_ble_loop(
                     continue;
                 }
                 res = tokio::time::timeout(
-                    BLE_DISCOVER_TIMEOUT + Duration::from_secs(10),
+                    BLE_DISCOVER_CONNECT_TIMEOUT,
                     client.discover_and_connect(saved.as_ref(), 4, Duration::from_millis(250)),
                 ) => res,
             };

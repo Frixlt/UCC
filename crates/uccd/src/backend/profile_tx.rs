@@ -2172,7 +2172,7 @@ impl LiveUccdBackend {
                 return ApplyOutcome::Failed;
             }
         }
-        let mut post_phase2_charging_seq = self.charging_write_seq.load(Ordering::SeqCst);
+        let post_phase2_charging_seq = self.charging_write_seq.load(Ordering::SeqCst);
 
         let prev_active_had_ctgp = self
             .read_rw(&self.active_profile)
@@ -2461,14 +2461,21 @@ impl LiveUccdBackend {
                 }
             }
             if self.charging_write_seq.load(Ordering::SeqCst) != post_phase2_charging_seq {
-                match self.apply_charging_settings_checked(&committed_profile, None, None) {
+                match self.apply_charging_settings_checked(&committed_profile, None, Some(tx_id)) {
                     Ok(rb) => {
                         if let Some(ref mut existing) = undo.charging_rb {
                             existing.merge_from(rb);
                         } else {
                             undo.charging_rb = Some(rb);
                         }
-                        post_phase2_charging_seq = self.charging_write_seq.load(Ordering::SeqCst);
+                        if !self.restore_unmanaged_charging_baselines(&committed_profile, tx_id) {
+                            warn!(
+                                profile_id = %profile.id,
+                                "Phase 3 unmanaged charging baseline restore failed; rolling back under hw_reconcile_lock"
+                            );
+                            let _ = self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard);
+                            return ApplyOutcome::Failed;
+                        }
                     }
                     Err(partial_rb) => {
                         if let Some(ref mut existing) = undo.charging_rb {
@@ -2895,13 +2902,12 @@ impl LiveUccdBackend {
                 hw_webcam,
                 hw_dynamic_boost,
             });
+            self.prune_managed_in_flight_charging_baselines(&committed_profile, tx_id);
             self.invalidate_nvml_power_caches();
-            if self.charging_write_seq.load(Ordering::SeqCst) == post_phase2_charging_seq {
-                self.record_committed_charging_for_profile(
-                    &committed_profile,
-                    post_phase2_charging_seq,
-                );
-            }
+            self.record_committed_charging_for_profile(
+                &committed_profile,
+                undo.charging_rb.as_ref(),
+            );
             let decision = self.current_decision();
             *self.lock_mutex(&self.cpu_policy_applied_rev) = if cpu_fully_applied {
                 Some((phase1_pd_rev, phase1_effective))

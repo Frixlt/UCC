@@ -798,15 +798,90 @@ fn mux_state_json_supports_dds_on_amd_and_reports_unavailable_cleanly() {
     assert_eq!(mux_none["firmwareManaged"], false);
     assert_eq!(mux_none["supportedModes"], serde_json::json!([]));
 
-    // 3. Unsupported vendor backend rejects MUX writes even if transport reports MUX available.
+    // 3. Unsupported vendor backend rejects MUX writes and reports writable: false even when
+    // the underlying transport reports MUX available.
+    struct UnsupportedMuxPlatform {
+        inner: MockPlatformBackend,
+        set_calls: std::sync::atomic::AtomicUsize,
+    }
+    impl PlatformBackend for UnsupportedMuxPlatform {
+        fn kind(&self) -> ucc_hardware::PlatformBackendKind {
+            self.inner.kind()
+        }
+        fn capabilities(&self) -> ucc_hardware::PlatformCapabilities {
+            ucc_hardware::PlatformCapabilities::default()
+        }
+        fn is_available(&self) -> bool {
+            true
+        }
+        fn read_mux_state(&self) -> Result<ucc_hardware::MuxState, ucc_hardware::PlatformError> {
+            Ok(ucc_hardware::MuxState {
+                active_gpu: ucc_hardware::MuxActiveGpu::Igpu,
+                boot_mode: ucc_hardware::MuxBootMode::MsHybrid,
+            })
+        }
+        fn set_mux_boot_mode(
+            &self,
+            _mode: ucc_hardware::MuxBootMode,
+        ) -> Result<(), ucc_hardware::PlatformError> {
+            self.set_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        fn read_fan_speed_percent(
+            &self,
+            fan_index: usize,
+        ) -> Result<u8, ucc_hardware::PlatformError> {
+            self.inner.read_fan_speed_percent(fan_index)
+        }
+        fn set_fan_speed_percent(
+            &self,
+            fan_index: usize,
+            percent: u8,
+        ) -> Result<(), ucc_hardware::PlatformError> {
+            self.inner.set_fan_speed_percent(fan_index, percent)
+        }
+        fn set_fans_auto(&self) -> Result<(), ucc_hardware::PlatformError> {
+            self.inner.set_fans_auto()
+        }
+        fn read_fan_temp(&self, fan_index: usize) -> Result<i32, ucc_hardware::PlatformError> {
+            self.inner.read_fan_temp(fan_index)
+        }
+        fn set_mode_enable(&self, enable: bool) -> Result<(), ucc_hardware::PlatformError> {
+            self.inner.set_mode_enable(enable)
+        }
+        fn set_mode(&self, mode: i32) -> Result<(), ucc_hardware::PlatformError> {
+            self.inner.set_mode(mode)
+        }
+        fn set_perf_profile(&self, code: i32) -> Result<(), ucc_hardware::PlatformError> {
+            self.inner.set_perf_profile(code)
+        }
+        fn read_perf_profile(&self) -> Result<i32, ucc_hardware::PlatformError> {
+            self.inner.read_perf_profile()
+        }
+        fn read_tdp_limits(
+            &self,
+            channel: usize,
+        ) -> Result<(i32, i32), ucc_hardware::PlatformError> {
+            self.inner.read_tdp_limits(channel)
+        }
+        fn read_tdp(&self, channel: usize) -> Result<i32, ucc_hardware::PlatformError> {
+            self.inner.read_tdp(channel)
+        }
+        fn set_tdp(&self, channel: usize, watts: i32) -> Result<(), ucc_hardware::PlatformError> {
+            self.inner.set_tdp(channel, watts)
+        }
+    }
+
     let tmp_unsup = tempfile::tempdir().unwrap();
     let cfg_unsup = tmp_unsup.path().join("settings.json");
-    let platform_unsup = Arc::new(MockPlatformBackend::new(
-        ucc_hardware::PlatformCapabilities::default(),
-    ));
+    let platform_unsup = Arc::new(UnsupportedMuxPlatform {
+        inner: MockPlatformBackend::new(ucc_hardware::PlatformCapabilities::default()),
+        set_calls: std::sync::atomic::AtomicUsize::new(0),
+    });
     let backend_unsup = LiveUccdBackend::new(UccdDependencies {
         device_name: "UnsupportedDevice".into(),
-        platform: platform_unsup,
+        platform: Arc::clone(&platform_unsup) as Arc<dyn PlatformBackend>,
         sysfs: Arc::new(MockSysfs::new()),
         lighting_transport: Arc::new(MockLightingTransport::default()),
         config_manager: ConfigManager::with_custom_path(cfg_unsup),
@@ -818,9 +893,20 @@ fn mux_state_json_supports_dds_on_amd_and_reports_unavailable_cleanly() {
         power_devices: PowerDeviceController::default(),
         lid_policy: LidPolicyConfig::default(),
     });
+    let mux_unsup: serde_json::Value =
+        serde_json::from_str(&backend_unsup.get_mux_state_json()).expect("valid unsup mux JSON");
+    assert_eq!(mux_unsup["available"], true);
+    assert_eq!(mux_unsup["writable"], false);
     assert!(
         !backend_unsup.set_mux_boot_mode("dgpu_only"),
         "unsupported vendor backend must reject MUX boot mode writes"
+    );
+    assert_eq!(
+        platform_unsup
+            .set_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "set_mux_boot_mode must not reach platform backend when vendor is unsupported"
     );
 }
 
