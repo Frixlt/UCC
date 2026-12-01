@@ -21,8 +21,12 @@
 #define UWCC_SMRW_TABLE_LIMIT   0x0100U
 #define UWCC_WMI_RING_CAPACITY  64U
 #define UWCC_PWUP_MAX_LEVEL     7U
-#define UWCC_PWBT_MAX_WATTS     300U
-#define UWCC_PWDB_MAX_WATTS     100U
+/*
+ * OEM DSDT PWBT/PWDB forward Arg0 directly into NPCF.ACBT / NPCF.AMAT in 1/8 W
+ * units (e.g. 25 W = 200 = 0xC8). Upper bounds represent 300 W and 100 W * 8.
+ */
+#define UWCC_PWBT_MAX_WATTS     2400U
+#define UWCC_PWDB_MAX_WATTS     800U
 
 /* Capability flags reported in struct uwcc_info.flags */
 #define UWCC_FLAG_HAS_EC         (1U << 0)

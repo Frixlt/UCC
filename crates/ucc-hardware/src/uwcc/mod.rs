@@ -188,6 +188,10 @@ pub mod uwcc_ec_reg {
     /// Always modify via RMW to preserve protection bits (`BIT(3..6)`).
     pub const CUSTOM_MODE_CTRL: u16 = 0x0726;
     pub const CUSTOM_MODE_CTRL_BIT: u8 = 1 << 7;
+    /// Uniwill `0x1A` AC-replug shadow of `CUME` (`0x07E8 BIT(5) = 0x20`).
+    /// Setting this alongside `0x0727 BIT(6)` prevents AC reconnect from dropping Custom mode.
+    pub const CUSTOM_MODE_AC_SHADOW: u16 = 0x07E8;
+    pub const CUSTOM_MODE_AC_SHADOW_BIT: u8 = 1 << 5;
 
     /// `0x0751` (`EC_ADDR_MANUAL_FAN_CTRL`) `0x1A`-specific mode bits (`BIT(4)` = `TBME`, `BIT(5)` = `HIGH`).
     pub const FAN_MODE_TURBO_BIT: u8 = 1 << 4;
@@ -322,8 +326,8 @@ impl SmrwPowerLimits {
             pl2_max_w: 225,
             pl4_min_w: 25,
             pl4_max_w: 255,
-            base_tgp_w: 55,
-            ctgp_min_w: 55,
+            base_tgp_w: 150,
+            ctgp_min_w: 150,
             ctgp_max_w: 175,
             dynamic_boost_min_w: 0,
             dynamic_boost_max_w: 25,
@@ -662,9 +666,11 @@ impl UwccBackend {
         }
 
         if (self.info.flags & UWCC_FLAG_HAS_PWBT) != 0 {
+            // OEM DSDT PWBT(Arg0) forwards Arg0 directly to NPCF.ACBT (cTGP offset in 1/8 W).
+            let pwbt_eighth_watts = u32::from(offset_raw) * 8;
             if let Err(err) = self
                 .transport
-                .set_gpu_power(UWCC_GPU_POWER_OP_BASE_TGP, watts as u32)
+                .set_gpu_power(UWCC_GPU_POWER_OP_BASE_TGP, pwbt_eighth_watts)
             {
                 rollback(mutated_offset, mutated_ctrl);
                 return Err(err);
@@ -760,9 +766,11 @@ impl UwccBackend {
         }
 
         if (self.info.flags & UWCC_FLAG_HAS_PWDB) != 0 {
+            // OEM DSDT PWDB(Arg0) forwards Arg0 directly to NPCF.AMAT (Dynamic Boost in 1/8 W).
+            let pwdb_eighth_watts = u32::from(raw) * 8;
             if let Err(err) = self
                 .transport
-                .set_gpu_power(UWCC_GPU_POWER_OP_DYNAMIC_BOOST, u32::from(raw))
+                .set_gpu_power(UWCC_GPU_POWER_OP_DYNAMIC_BOOST, pwdb_eighth_watts)
             {
                 rollback(mutated_tpp, mutated_db, mutated_ctrl);
                 return Err(err);
@@ -905,6 +913,20 @@ impl UwccBackend {
                     .ec_write(uwcc_ec_reg::CUSTOM_MODE_ENABLE, next_cume)?;
                 mutated.push((uwcc_ec_reg::CUSTOM_MODE_ENABLE, prev_cume));
             }
+            // Best-effort latch AC-replug CUME shadow (0x07E8 BIT(5)) so AC reconnect preserves Custom mode.
+            if let Ok(prev_shadow) = self.transport.ec_read(uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW) {
+                let next_shadow = prev_shadow | uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW_BIT;
+                if next_shadow != prev_shadow {
+                    if let Err(err) = self
+                        .transport
+                        .ec_write(uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW, next_shadow)
+                    {
+                        tracing::debug!(%err, "Optional EC 0x07E8 AC-shadow latch skipped");
+                    } else {
+                        mutated.push((uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW, prev_shadow));
+                    }
+                }
+            }
             // 3. Best-effort latch CUSTOM_MODE (0x0706 = 0x41) when kernel allowlist permits it.
             if !self.custom_mode_0706_unsupported.load(Ordering::Relaxed) {
                 if let Err(err) = self.transport.ec_write(
@@ -970,6 +992,12 @@ impl UwccBackend {
             0,
             uwcc_ec_reg::CUSTOM_MODE_CUME_BIT,
         )?;
+        let _ = self.rmw_ec_bits_locked(
+            ec_guard,
+            uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW,
+            0,
+            uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW_BIT,
+        );
         self.rmw_ec_bits_locked(
             ec_guard,
             uwcc_ec_reg::CUSTOM_MODE_CTRL,
@@ -1700,6 +1728,18 @@ impl PlatformBackend for UwccBackend {
                                 return Err(err);
                             }
 
+                            if let Ok(prev_shadow) =
+                                self.transport.ec_read(uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW)
+                            {
+                                let next_shadow =
+                                    prev_shadow & !uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW_BIT;
+                                if next_shadow != prev_shadow {
+                                    let _ = self
+                                        .transport
+                                        .ec_write(uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW, next_shadow);
+                                }
+                            }
+
                             *targets_guard = [None, None];
                             self.explicit_fan_boost.store(false, Ordering::Release);
                             ramfan_state.clear_cached_state(true, true);
@@ -1996,13 +2036,19 @@ impl PlatformBackend for UwccBackend {
             self.transport.ec_write(uwcc_ec_reg::LOGO_B, scale(b))?;
             self.transport
                 .ec_write(uwcc_ec_reg::LOGO_BRIGHTNESS, preserved_low | br_bits)?;
-            self.transport
-                .ec_write(uwcc_ec_reg::LOGO_COMMIT, uwcc_ec_reg::LOGO_COMMIT_VAL)
+            let prev_commit = self.transport.ec_read(uwcc_ec_reg::LOGO_COMMIT)?;
+            self.transport.ec_write(
+                uwcc_ec_reg::LOGO_COMMIT,
+                prev_commit | uwcc_ec_reg::LOGO_COMMIT_VAL,
+            )
         } else {
             self.transport
                 .ec_write(uwcc_ec_reg::LOGO_BRIGHTNESS, preserved_low)?;
-            self.transport
-                .ec_write(uwcc_ec_reg::LOGO_COMMIT, uwcc_ec_reg::LOGO_COMMIT_VAL)
+            let prev_commit = self.transport.ec_read(uwcc_ec_reg::LOGO_COMMIT)?;
+            self.transport.ec_write(
+                uwcc_ec_reg::LOGO_COMMIT,
+                prev_commit | uwcc_ec_reg::LOGO_COMMIT_VAL,
+            )
         }
     }
 
@@ -2129,7 +2175,12 @@ impl PlatformBackend for UwccBackend {
             mutated_start = true;
         }
         // NEVER write back BIT(7) (CHARGE_CTRL_REACHED); write literal 100 (0x64) for 100%.
+        // Skip unchanged writes to avoid wearing the external I2C EEPROM (0xA0:0xF3).
         let end_raw = end & uwcc_ec_reg::CHARGE_CTRL_MASK;
+        let prev_end = self.transport.ec_read(uwcc_ec_reg::CHARGE_CTRL).ok();
+        if prev_end.map(|v| v & uwcc_ec_reg::CHARGE_CTRL_MASK) == Some(end_raw) {
+            return Ok(());
+        }
         if let Err(err) = self.transport.ec_write(uwcc_ec_reg::CHARGE_CTRL, end_raw) {
             if mutated_start {
                 if let Some(prev) = prev_start {
