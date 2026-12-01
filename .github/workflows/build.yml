@@ -92,6 +92,17 @@ jobs:
                   print(f"  - {rel}")
               sys.exit(1)
           EOF
+      - name: Run badge statistics parser regression tests
+        run: python3 tests/test_badge_stats.py -v
+      - name: Collect canonical D-Bus API & SPDX badge statistics
+        run: python3 scripts/badge_stats.py scan-repo --repo-root . --out repo-stats.json
+      - name: Upload repo badge statistics
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: badge-stats-repo
+          path: repo-stats.json
+          if-no-files-found: error
+          retention-days: 7
 
   security-audit:
     name: Security & dependency audit (cargo-audit & cargo-deny)
@@ -203,7 +214,19 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Workspace tests
-        run: dbus-run-session -- sh -c 'cargo test --workspace --locked --no-fail-fast'
+        shell: bash
+        run: |
+          set -o pipefail
+          dbus-run-session -- cargo test --workspace --locked --no-fail-fast 2>&1 | tee rust-tests.log
+      - name: Parse canonical Rust test statistics
+        run: python3 scripts/badge_stats.py parse-rust --log rust-tests.log --out rust-test-stats.json
+      - name: Upload Rust test statistics
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: badge-stats-rust
+          path: rust-test-stats.json
+          if-no-files-found: error
+          retention-days: 7
 
   rust-interop-fixtures:
     name: rust interop test fixtures (1.99.1)
@@ -340,7 +363,20 @@ jobs:
         run: |
           runuser -u ucc-ci -- env UCC_INTEROP_DAEMON_BIN="$GITHUB_WORKSPACE/ci-interop/interop_daemon" \
             UCC_IMPORT_CHECK_BIN="$GITHUB_WORKSPACE/ci-interop/ucc-import-check" \
-            ctest --output-on-failure --parallel "$(nproc)"
+            ctest --output-on-failure --output-junit ctest-results.xml --parallel "$(nproc)"
+
+      - name: Parse canonical CTest statistics (RelWithDebInfo)
+        if: matrix.build_type == 'RelWithDebInfo'
+        run: python3 scripts/badge_stats.py parse-ctest --junit build/ctest-results.xml --out ctest-stats.json
+
+      - name: Upload CTest statistics
+        if: matrix.build_type == 'RelWithDebInfo'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: badge-stats-ctest
+          path: ctest-stats.json
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Verify standalone packaged Rust runtime build (UCC_PACKAGE_RUST_RUNTIME=ON)
         if: matrix.build_type == 'RelWithDebInfo'
@@ -379,3 +415,92 @@ jobs:
           path: build/compile_commands.json
           if-no-files-found: warn
           retention-days: 7
+
+  publish-badges:
+    name: Publish dynamic Shields.io badges
+    needs:
+      - docs-hygiene
+      - security-audit
+      - uwcc-kernel-uapi
+      - rust-primary
+      - rust-interop-fixtures
+      - rust-msrv
+      - build
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: publish-badges-main
+      cancel-in-progress: false
+    steps:
+      - name: Checkout repository history for staleness verification
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+
+      - name: Download canonical Rust test statistics
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: badge-stats-rust
+          path: badge-inputs
+
+      - name: Download canonical CTest statistics
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: badge-stats-ctest
+          path: badge-inputs
+
+      - name: Download canonical repo statistics
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: badge-stats-repo
+          path: badge-inputs
+
+      - name: Generate and publish Shields.io JSON badges to orphan badges branch
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          COMMIT_TS="$(git show -s --format=%ct "$GITHUB_SHA")"
+          BADGES_DIR="$RUNNER_TEMP/badges-branch"
+          rm -rf "$BADGES_DIR"
+          mkdir -p "$BADGES_DIR"
+
+          git -C "$BADGES_DIR" init -b badges
+          git -C "$BADGES_DIR" config user.name "github-actions[bot]"
+          git -C "$BADGES_DIR" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "$BADGES_DIR" remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+
+          AUTH_HEADER="$(git config --get http.https://github.com/.extraheader || true)"
+          if [ -n "$AUTH_HEADER" ]; then
+            git -C "$BADGES_DIR" config http.https://github.com/.extraheader "$AUTH_HEADER"
+          fi
+
+          if git -C "$BADGES_DIR" fetch --depth=1 origin badges 2>/dev/null; then
+            git -C "$BADGES_DIR" checkout -B badges FETCH_HEAD
+          fi
+
+          set +e
+          python3 scripts/badge_stats.py check-freshness             --existing-meta "$BADGES_DIR/meta.json"             --commit-sha "$GITHUB_SHA"             --commit-timestamp "$COMMIT_TS"             --run-number "$GITHUB_RUN_NUMBER"             --repo-root "$GITHUB_WORKSPACE"
+          FRESH_RC=$?
+          set -e
+
+          if [ "$FRESH_RC" -eq 2 ]; then
+            echo "::notice::Skipping badge publish because existing badges are newer than ${GITHUB_SHA}."
+            exit 0
+          elif [ "$FRESH_RC" -ne 0 ]; then
+            exit "$FRESH_RC"
+          fi
+
+          python3 scripts/badge_stats.py generate             --rust-stats badge-inputs/rust-test-stats.json             --ctest-stats badge-inputs/ctest-stats.json             --repo-stats badge-inputs/repo-stats.json             --out-dir "$BADGES_DIR"             --commit-sha "$GITHUB_SHA"             --commit-timestamp "$COMMIT_TS"             --run-id "$GITHUB_RUN_ID"             --run-number "$GITHUB_RUN_NUMBER"
+
+          git -C "$BADGES_DIR" add tests.json dbus.json spdx.json meta.json
+          if git -C "$BADGES_DIR" diff --cached --quiet; then
+            echo "Badge JSON files unchanged; nothing to push."
+            exit 0
+          fi
+
+          git -C "$BADGES_DIR" commit -m "chore(badges): update CI metrics for ${GITHUB_SHA:0:12}"
+          git -C "$BADGES_DIR" push origin HEAD:refs/heads/badges
