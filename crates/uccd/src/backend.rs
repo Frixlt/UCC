@@ -307,6 +307,15 @@ pub(super) struct ChargingOpSeqs {
     pub(super) charging_priority: ChargingFieldSeq,
 }
 
+#[derive(Debug, Default)]
+pub(super) struct InFlightChargingBaselines {
+    pub(super) start_threshold: Vec<(u64, u8)>,
+    pub(super) end_threshold: Vec<(u64, u8)>,
+    pub(super) charge_type: Vec<(u64, String)>,
+    pub(super) charging_profile: Vec<(u64, String)>,
+    pub(super) charging_priority: Vec<(u64, String)>,
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct CommittedProfileRecord {
     pub(super) profile: UccProfile,
@@ -476,10 +485,16 @@ pub struct LiveUccdBackend {
     pub(super) profile_commit_epoch: AtomicU64,
     pub(super) next_profile_tx_id: AtomicU64,
     pub(super) next_custom_profile_seq: AtomicU64,
+    pub(super) cpu_write_seq: AtomicU64,
+    pub(super) tcc_write_seq: AtomicU64,
+    pub(super) brightness_write_seq: AtomicU64,
+    pub(super) webcam_write_seq: AtomicU64,
+    pub(super) dynamic_boost_write_seq: AtomicU64,
     pub(super) tdp_write_seq: AtomicU64,
     pub(super) odm_write_seq: AtomicU64,
     pub(super) charging_write_seq: AtomicU64,
     pub(super) charging_op_seq: ChargingOpSeqs,
+    pub(super) in_flight_charging_baselines: Mutex<InFlightChargingBaselines>,
     pub(super) ctgp_write_seq: AtomicU64,
     pub(super) ctgp_commit_seq: AtomicU64,
     pub(super) last_direct_ctgp_offset: Mutex<Option<i32>>,
@@ -703,10 +718,16 @@ impl LiveUccdBackend {
             profile_commit_epoch: AtomicU64::new(0),
             next_profile_tx_id: AtomicU64::new(0),
             next_custom_profile_seq: AtomicU64::new(0),
+            cpu_write_seq: AtomicU64::new(0),
+            tcc_write_seq: AtomicU64::new(0),
+            brightness_write_seq: AtomicU64::new(0),
+            webcam_write_seq: AtomicU64::new(0),
+            dynamic_boost_write_seq: AtomicU64::new(0),
             tdp_write_seq: AtomicU64::new(0),
             odm_write_seq: AtomicU64::new(0),
             charging_write_seq: AtomicU64::new(0),
             charging_op_seq: ChargingOpSeqs::default(),
+            in_flight_charging_baselines: Mutex::new(InFlightChargingBaselines::default()),
             ctgp_write_seq: AtomicU64::new(0),
             ctgp_commit_seq: AtomicU64::new(0),
             last_direct_ctgp_offset: Mutex::new(None),
@@ -890,9 +911,13 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn set_webcam_internal(&self, enabled: bool) -> bool {
-        !self.shutdown_wait_expired.load(Ordering::SeqCst)
-            && self.webcam_sw_available_impl()
-            && self.platform.set_webcam(enabled).is_ok()
+        if self.shutdown_wait_expired.load(Ordering::SeqCst) || !self.webcam_sw_available_impl() {
+            return false;
+        }
+        self.webcam_write_seq.fetch_add(1, Ordering::SeqCst);
+        let ok = self.platform.set_webcam(enabled).is_ok();
+        self.webcam_write_seq.fetch_add(1, Ordering::SeqCst);
+        ok
     }
 
     pub(super) fn nested_sample_value(ts_ms: i64, data: i32) -> OwnedValue {
@@ -1230,6 +1255,9 @@ impl LiveUccdBackend {
                             return;
                         }
                     };
+                    if self.write_aborted_by_shutdown() {
+                        return;
+                    }
                     self.record_daemon_win_lock_write();
                     match self.platform.set_win_lock(!cur) {
                         Ok(()) => self.record_daemon_win_lock_write(),

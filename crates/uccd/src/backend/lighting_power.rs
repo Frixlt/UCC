@@ -1314,7 +1314,9 @@ impl LiveUccdBackend {
     /// Evicts any power requests owned by a departed D-Bus connection (`M8-REVIEW-19`).
     pub fn on_dbus_client_disconnected(&self, owner: &str) {
         if self.record_dbus_client_disconnected(owner) {
-            self.reconcile_power_state(false);
+            if let Some(_op_guard) = self.enter_worker_hw_op() {
+                self.reconcile_power_state(false);
+            }
         }
     }
 

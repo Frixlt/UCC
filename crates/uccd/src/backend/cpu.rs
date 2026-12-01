@@ -341,7 +341,10 @@ impl LiveUccdBackend {
             if self.shutdown_wait_expired.load(Ordering::SeqCst) {
                 return false;
             }
-            if let Err(e) = self.sysfs.write(&path, &prev) {
+            self.cpu_write_seq.fetch_add(1, Ordering::SeqCst);
+            let write_res = self.sysfs.write(&path, &prev);
+            self.cpu_write_seq.fetch_add(1, Ordering::SeqCst);
+            if let Err(e) = write_res {
                 let is_ebusy = e.kind() == std::io::ErrorKind::ResourceBusy
                     || e.raw_os_error() == Some(nix::libc::EBUSY);
                 let gov_is_performance = is_epp
@@ -467,6 +470,7 @@ impl LiveUccdBackend {
         let cpu_root = self.sys_root.join("sys/devices/system/cpu");
         let mut rollback: Vec<(PathBuf, String)> = Vec::new();
         let mut fully_applied = true;
+        self.cpu_write_seq.fetch_add(1, Ordering::SeqCst);
         let res = (|| -> Result<(), String> {
             // 1. Bring desired cores online first so cpufreq nodes are accessible.
             for (id, dir) in &all_cpus {
@@ -667,6 +671,7 @@ impl LiveUccdBackend {
 
             Ok(())
         })();
+        self.cpu_write_seq.fetch_add(1, Ordering::SeqCst);
 
         match res {
             Ok(()) => {

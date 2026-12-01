@@ -541,6 +541,14 @@ impl LiveUccdBackend {
         })
     }
 
+    /// Applies CPU TCC offset while advancing `tcc_write_seq` for Phase 3 dirty detection.
+    fn set_tcc_offset_tracked(&self, offset: u8) -> Result<(), PlatformError> {
+        self.tcc_write_seq.fetch_add(1, Ordering::SeqCst);
+        let res = self.platform.set_tcc_offset(offset);
+        self.tcc_write_seq.fetch_add(1, Ordering::SeqCst);
+        res
+    }
+
     /// Applies NVIDIA Dynamic Boost wattage (`0..=25` W) via platform backend when supported.
     pub(super) fn apply_platform_dynamic_boost(&self, watts: u8) -> Result<(), PlatformError> {
         if watts > 25 {
@@ -548,7 +556,10 @@ impl LiveUccdBackend {
                 "NVIDIA Dynamic Boost must be 0..=25 W",
             ));
         }
-        self.platform.set_dynamic_boost_watts(i32::from(watts))
+        self.dynamic_boost_write_seq.fetch_add(1, Ordering::SeqCst);
+        let res = self.platform.set_dynamic_boost_watts(i32::from(watts));
+        self.dynamic_boost_write_seq.fetch_add(1, Ordering::SeqCst);
+        res
     }
 
     pub(super) fn restore_device_writes(
@@ -715,7 +726,7 @@ impl LiveUccdBackend {
                 return false;
             }
             if let Some(prev_tcc) = undo.prev_tcc_offset {
-                match self.platform.set_tcc_offset(prev_tcc) {
+                match self.set_tcc_offset_tracked(prev_tcc) {
                     Ok(()) | Err(PlatformError::Unsupported(_)) => {}
                     Err(err) => {
                         warn!(
@@ -976,7 +987,7 @@ impl LiveUccdBackend {
             if let Some(max_temp_c) = latest.profile.cpu.max_temp_c {
                 if (80..=105).contains(&max_temp_c) {
                     let offset = 105u8.saturating_sub(max_temp_c);
-                    match self.platform.set_tcc_offset(offset) {
+                    match self.set_tcc_offset_tracked(offset) {
                         Ok(()) | Err(PlatformError::Unsupported(_)) => {}
                         Err(err) => {
                             warn!(offset, error = %err, "reconcile: set_tcc_offset failed");
@@ -988,7 +999,7 @@ impl LiveUccdBackend {
                 }
             } else if undo.wrote_tcc {
                 if let Some(prev_tcc) = undo.prev_tcc_offset {
-                    match self.platform.set_tcc_offset(prev_tcc) {
+                    match self.set_tcc_offset_tracked(prev_tcc) {
                         Ok(()) | Err(PlatformError::Unsupported(_)) => {}
                         Err(err) => {
                             warn!(prev_tcc, error = %err, "reconcile: restore tcc_offset failed");
@@ -1552,6 +1563,7 @@ impl LiveUccdBackend {
             }
         };
         undo.cpu_rollback = cpu_res.rollback;
+        let post_phase1_cpu_seq = self.cpu_write_seq.load(Ordering::SeqCst);
 
         if self.shutting_down.load(Ordering::SeqCst) {
             return self.abort_apply_on_shutdown(undo);
@@ -1817,7 +1829,7 @@ impl LiveUccdBackend {
         if let Some(max_temp_c) = committed_profile.cpu.max_temp_c {
             if self.platform.is_available() {
                 let offset = 105u8.saturating_sub(max_temp_c);
-                match self.platform.set_tcc_offset(offset) {
+                match self.set_tcc_offset_tracked(offset) {
                     Ok(()) => {
                         undo.wrote_tcc = true;
                         debug!(
@@ -1864,6 +1876,8 @@ impl LiveUccdBackend {
             }
         }
 
+        let post_phase2_tcc_seq = self.tcc_write_seq.load(Ordering::SeqCst);
+
         if self.shutting_down.load(Ordering::SeqCst) {
             return self.abort_apply_on_shutdown(undo);
         }
@@ -1909,6 +1923,8 @@ impl LiveUccdBackend {
             }
             undo.wrote_webcam = true;
         }
+        let post_phase2_brightness_seq = self.brightness_write_seq.load(Ordering::SeqCst);
+        let post_phase2_webcam_seq = self.webcam_write_seq.load(Ordering::SeqCst);
 
         // Phase 2d: Charging settings
         match self.apply_charging_settings_checked(&committed_profile, Some(start_epoch)) {
@@ -2087,6 +2103,8 @@ impl LiveUccdBackend {
                 }
             }
         }
+
+        let post_phase2_dynamic_boost_seq = self.dynamic_boost_write_seq.load(Ordering::SeqCst);
 
         if self.shutting_down.load(Ordering::SeqCst) {
             return self.abort_apply_on_shutdown(undo);
@@ -2312,6 +2330,113 @@ impl LiveUccdBackend {
                     return ApplyOutcome::Failed;
                 }
             }
+            if self.cpu_write_seq.load(Ordering::SeqCst) != post_phase1_cpu_seq {
+                match self.apply_cpu_settings_deferred_rollback(profile) {
+                    Ok(res) => {
+                        for (path, prev) in res.rollback {
+                            if !undo.cpu_rollback.iter().any(|(p, _)| p == &path) {
+                                undo.cpu_rollback.push((path, prev));
+                            }
+                        }
+                    }
+                    Err((err, partial_rb)) => {
+                        for (path, prev) in partial_rb {
+                            if !undo.cpu_rollback.iter().any(|(p, _)| p == &path) {
+                                undo.cpu_rollback.push((path, prev));
+                            }
+                        }
+                        warn!(
+                            profile_id = %profile.id,
+                            error = %err,
+                            "Phase 3 CPU re-verification failed; rolling back under hw_reconcile_lock"
+                        );
+                        let _ = self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard);
+                        return ApplyOutcome::Failed;
+                    }
+                }
+            }
+            if self.tcc_write_seq.load(Ordering::SeqCst) != post_phase2_tcc_seq {
+                if let Some(max_temp_c) = committed_profile.cpu.max_temp_c {
+                    if self.platform.is_available() {
+                        let offset = 105u8.saturating_sub(max_temp_c);
+                        match self.set_tcc_offset_tracked(offset) {
+                            Ok(()) => {
+                                undo.wrote_tcc = true;
+                            }
+                            Err(PlatformError::Unsupported(_)) => {}
+                            Err(err) => {
+                                warn!(
+                                    profile_id = %profile.id,
+                                    offset,
+                                    error = %err,
+                                    "Phase 3 TCC offset re-verification failed; rolling back under hw_reconcile_lock"
+                                );
+                                let _ =
+                                    self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard);
+                                return ApplyOutcome::Failed;
+                            }
+                        }
+                    }
+                }
+            }
+            if self.brightness_write_seq.load(Ordering::SeqCst) != post_phase2_brightness_seq
+                && profile.display.use_brightness
+                && self.discover_backlight_device().is_some()
+            {
+                if !self.set_display_brightness_internal(profile.display.brightness) {
+                    warn!(
+                        profile_id = %profile.id,
+                        brightness = profile.display.brightness,
+                        "Phase 3 display brightness re-verification failed; rolling back under hw_reconcile_lock"
+                    );
+                    let _ = self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard);
+                    return ApplyOutcome::Failed;
+                }
+                undo.wrote_brightness = true;
+            }
+            if self.webcam_write_seq.load(Ordering::SeqCst) != post_phase2_webcam_seq
+                && profile.webcam.use_status
+                && self.webcam_sw_available_impl()
+            {
+                if !self.set_webcam_internal(profile.webcam.status) {
+                    warn!(
+                        profile_id = %profile.id,
+                        status = profile.webcam.status,
+                        "Phase 3 webcam re-verification failed; rolling back under hw_reconcile_lock"
+                    );
+                    let _ = self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard);
+                    return ApplyOutcome::Failed;
+                }
+                undo.wrote_webcam = true;
+            }
+            if self.dynamic_boost_write_seq.load(Ordering::SeqCst) != post_phase2_dynamic_boost_seq
+            {
+                if let Some(watts) = committed_profile.nvidia_dynamic_boost_w {
+                    if !self.is_vendor_unsupported() && !ucc_config::is_read_only_preview() {
+                        match self.apply_platform_dynamic_boost(watts) {
+                            Ok(()) => {
+                                undo.wrote_dynamic_boost = true;
+                            }
+                            Err(PlatformError::Unsupported(_)) => {}
+                            Err(err) => {
+                                warn!(
+                                    profile_id = %profile.id,
+                                    watts,
+                                    error = %err,
+                                    "Phase 3 NVIDIA Dynamic Boost re-verification failed; rolling back under hw_reconcile_lock"
+                                );
+                                let _ =
+                                    self.rollback_tx_locked(&mut undo, Some(start_epoch), &guard);
+                                return ApplyOutcome::Failed;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if self.write_aborted_by_shutdown() {
+                return self.abort_apply_on_shutdown_locked(&mut undo, &guard);
+            }
 
             if persist_state_updates.is_some()
                 || persist_profile_update.is_some()
@@ -2394,10 +2519,6 @@ impl LiveUccdBackend {
                         ApplyOutcome::Failed
                     };
                 }
-            }
-
-            if self.write_aborted_by_shutdown() {
-                return self.abort_apply_on_shutdown_locked(&mut undo, &guard);
             }
 
             *self.write_rw(&self.active_profile) = committed_profile.clone();

@@ -436,7 +436,10 @@ impl UccdBackend for LiveUccdBackend {
         if !persisted {
             if !self.shutdown_wait_expired.load(Ordering::SeqCst) {
                 if let Some(prev_enabled) = prev_hw {
-                    if let Err(err) = self.platform.set_webcam(prev_enabled) {
+                    self.webcam_write_seq.fetch_add(1, Ordering::SeqCst);
+                    let rb_res = self.platform.set_webcam(prev_enabled);
+                    self.webcam_write_seq.fetch_add(1, Ordering::SeqCst);
+                    if let Err(err) = rb_res {
                         tracing::warn!(
                             prev_enabled,
                             error = %err,
