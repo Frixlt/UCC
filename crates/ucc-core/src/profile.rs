@@ -688,6 +688,46 @@ impl UccProfile {
                 )));
             }
         }
+        const RESERVED_PROFILE_KEYS: &[&str] = &[
+            "id",
+            "name",
+            "description",
+            "display",
+            "cpu",
+            "webcam",
+            "fan",
+            "keyboard",
+            "lid",
+            "odmProfile",
+            "odmPowerLimits",
+            "nvidiaCTGPOffset",
+            "nvidiaDynamicBoostW",
+            "selectedKeyboardProfile",
+            "charging",
+            "chargingProfile",
+            "chargingPriority",
+            "chargeType",
+            "chargeStartThreshold",
+            "chargeEndThreshold",
+        ];
+        for reserved in RESERVED_PROFILE_KEYS {
+            if self.extra.contains_key(*reserved) {
+                return Err(ValidationError::Custom(format!(
+                    "profile.extra must not shadow known key '{reserved}'"
+                )));
+            }
+        }
+        for reserved in [
+            "keyboardProfileName",
+            "keyboardProfileId",
+            "keyboardProfileData",
+        ] {
+            if self.keyboard.extra.contains_key(reserved) {
+                return Err(ValidationError::Custom(format!(
+                    "profile.keyboard.extra must not shadow known key '{reserved}'"
+                )));
+            }
+        }
         self.display.validate()?;
         self.cpu.validate(&self.odm_power_limits)?;
         self.fan.validate()?;

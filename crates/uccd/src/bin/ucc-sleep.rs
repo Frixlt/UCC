@@ -247,7 +247,13 @@ fn run() -> Result<(), String> {
             }
         };
         match store.load() {
-            Ok(Some(state)) if state.was_active => ops.start_daemon(),
+            Ok(Some(state)) if state.was_active => {
+                let res = ops.start_daemon();
+                if res.is_err() {
+                    restore_if_inactive();
+                }
+                res
+            }
             Ok(Some(_)) => {
                 let res = store.clear();
                 restore_if_inactive();

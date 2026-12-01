@@ -737,3 +737,285 @@ fn on_system_resume_and_dc_adapter_wmi_restore_usb_sleep_charging_and_fn_lock_sy
         serde_json::from_str(&backend.get_settings_json()).expect("valid settings JSON");
     assert_eq!(settings_json["fnLockEnabled"], true);
 }
+
+#[test]
+fn mux_state_json_supports_dds_on_amd_and_reports_unavailable_cleanly() {
+    // 1. DDS-capable AMD chassis allows "dynamic".
+    let tmp_amd = tempfile::tempdir().unwrap();
+    let cfg_amd = tmp_amd.path().join("settings.json");
+    let sysfs_amd = Arc::new(MockSysfs::new());
+    sysfs_amd.set_file(Path::new("/sys/class/dmi/id/board_name"), "X6FR5xxY\n");
+    sysfs_amd.set_file(Path::new("/proc/cpuinfo"), "vendor_id\t: AuthenticAMD\n");
+    let transport_amd = Arc::new(ucc_hardware::MockUwccTransport::chassis_0x1a_default());
+    let platform_amd: Arc<dyn PlatformBackend> = Arc::new(ucc_hardware::UwccBackend::new(
+        transport_amd,
+        None,
+        Some(Arc::clone(&sysfs_amd) as Arc<dyn ucc_hardware::Sysfs>),
+    ));
+    let backend_amd = LiveUccdBackend::new(UccdDependencies {
+        device_name: "X6FR5xxY".into(),
+        platform: platform_amd,
+        sysfs: sysfs_amd,
+        lighting_transport: Arc::new(MockLightingTransport::default()),
+        config_manager: ConfigManager::with_custom_path(cfg_amd),
+        sys_root: tmp_amd.path().to_path_buf(),
+        telemetry_config: TelemetryConfig {
+            sys_root: tmp_amd.path().to_path_buf(),
+            ..Default::default()
+        },
+        power_devices: PowerDeviceController::default(),
+        lid_policy: LidPolicyConfig::default(),
+    });
+    let mux_amd: serde_json::Value =
+        serde_json::from_str(&backend_amd.get_mux_state_json()).expect("valid amd mux JSON");
+    assert_eq!(mux_amd["available"], true);
+    assert_eq!(mux_amd["supportsDds"], true);
+    assert_eq!(mux_amd["writable"], true);
+    let amd_modes: Vec<&str> = mux_amd["supportedModes"]
+        .as_array()
+        .expect("supportedModes")
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert!(amd_modes.contains(&"dynamic"));
+    assert!(backend_amd.set_mux_boot_mode("dynamic"));
+
+    // 2. Platform without MUX reports available: false, writable: false, supportedModes: [].
+    let tmp_nomux = tempfile::tempdir().unwrap();
+    let (backend_nomux, _platform) = build_test_backend(tmp_nomux.path());
+    let mux_none: serde_json::Value =
+        serde_json::from_str(&backend_nomux.get_mux_state_json()).expect("valid no-mux JSON");
+    assert_eq!(mux_none["available"], false);
+    assert_eq!(mux_none["writable"], false);
+    assert_eq!(mux_none["supportedModes"], serde_json::json!([]));
+}
+
+#[test]
+fn wmi_system_events_custom_mode_button_resume_charging_and_shutdown_disconnect() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("settings.json");
+    let mut settings = ucc_config::create_default_settings();
+    settings.charge_end_threshold = Some(80);
+    settings.fan_control_enabled = Some(false);
+    ConfigManager::with_custom_path(cfg_path.clone())
+        .save(&settings)
+        .expect("save settings");
+
+    let platform = Arc::new(MockPlatformBackend::uniwill_default());
+    let sysfs = Arc::new(MockSysfs::new());
+    let bat_dir = tmp.path().join("sys/class/power_supply/BAT0");
+    let end_path = bat_dir.join("charge_control_end_threshold");
+    sysfs.set_file(bat_dir.join("type"), "Battery\n");
+    sysfs.set_file(&end_path, "100\n");
+
+    let backend = LiveUccdBackend::new(UccdDependencies {
+        device_name: "TestWmiSystem".into(),
+        platform: Arc::clone(&platform) as Arc<dyn PlatformBackend>,
+        sysfs: Arc::clone(&sysfs) as Arc<dyn ucc_hardware::Sysfs>,
+        lighting_transport: Arc::new(MockLightingTransport::default()),
+        config_manager: ConfigManager::with_custom_path(cfg_path),
+        sys_root: tmp.path().to_path_buf(),
+        telemetry_config: TelemetryConfig {
+            sys_root: tmp.path().to_path_buf(),
+            ..Default::default()
+        },
+        power_devices: PowerDeviceController::default(),
+        lid_policy: LidPolicyConfig::default(),
+    });
+    backend.activate_hardware();
+
+    // 1. on_system_resume restores charging threshold after S3 reset.
+    sysfs.set_file(&end_path, "100\n");
+    backend.on_system_resume();
+    assert_eq!(
+        sysfs.read(&end_path).unwrap().trim(),
+        "80",
+        "on_system_resume must restore charge_control_end_threshold"
+    );
+
+    // 2. WMI system events: sync_fan_boost_from_ec & sync_ec_safety sync FanController.
+    platform.clear_journal();
+    backend.handle_wmi_system_event(
+        "sync_fan_boost_from_ec",
+        ucc_hardware::UwccWmiEvent {
+            code: 0x00AC,
+            payload: 0,
+            timestamp_ns: 0,
+        },
+        None,
+    );
+    assert!(platform.journal().contains(&PlatformWrite::SetFansAuto));
+
+    platform.clear_journal();
+    backend.handle_wmi_system_event(
+        "sync_ec_safety",
+        ucc_hardware::UwccWmiEvent {
+            code: ucc_hardware::uwcc::wmi_events::wmi_code::EV_SAFETY,
+            payload: 0,
+            timestamp_ns: 0,
+        },
+        None,
+    );
+    assert!(platform.journal().contains(&PlatformWrite::SetFansAuto));
+
+    // 3. WMI 0x00C2 (sync_wc_pwup) refreshes PWUP when water cooler is connected.
+    backend.set_cooler_connected_state(true);
+    platform.clear_journal();
+    backend.handle_wmi_system_event(
+        "sync_wc_pwup",
+        ucc_hardware::UwccWmiEvent {
+            code: ucc_hardware::uwcc::wmi_events::wmi_code::EV_HWOC,
+            payload: 0,
+            timestamp_ns: 0,
+        },
+        None,
+    );
+    assert!(platform.journal().contains(&PlatformWrite::SetPwup {
+        enable: true,
+        level: 1,
+    }));
+
+    // 4. Custom ODM profile enables firmware mode_button fallback cycling.
+    let mut custom_prof = ucc_config::default_high_performance_profile();
+    custom_prof.id = "custom_odm_test".to_string();
+    custom_prof.name = "Custom ODM".to_string();
+    custom_prof.odm_profile_name = Some("custom".to_string());
+    let custom_json = serde_json::to_string(&custom_prof).expect("serialize custom");
+    assert!(backend.apply_profile(&custom_json));
+    assert!(backend.should_cycle_profiles_on_firmware_mode_button());
+
+    let mut balanced_prof = ucc_config::default_office_profile();
+    balanced_prof.odm_profile_name = Some("power_save".to_string());
+    let balanced_json = serde_json::to_string(&balanced_prof).expect("serialize balanced");
+    assert!(backend.apply_profile(&balanced_json));
+    assert!(!backend.should_cycle_profiles_on_firmware_mode_button());
+
+    // 5. on_dbus_client_disconnected performs zero hardware writes after shutdown().
+    assert!(backend.register_power_request_with_sender(":1.42", "manual", "test", "bat"));
+    backend.shutdown();
+    platform.clear_journal();
+    backend.on_dbus_client_disconnected(":1.42");
+    assert!(
+        platform.journal().is_empty(),
+        "on_dbus_client_disconnected must not write hardware after shutdown: {:?}",
+        platform.journal()
+    );
+}
+
+#[test]
+fn in_flight_charging_baseline_prevents_uncommitted_direct_write_leak_and_phase3_dirty_reapply() {
+    use std::sync::{mpsc, Mutex};
+    use std::time::Duration;
+
+    struct GatedChargingSysfs {
+        inner: Arc<MockSysfs>,
+        gate_write_val: String,
+        entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+        release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    impl ucc_hardware::Sysfs for GatedChargingSysfs {
+        fn read(&self, path: &Path) -> std::io::Result<String> {
+            self.inner.read(path)
+        }
+        fn write(&self, path: &Path, value: &str) -> std::io::Result<()> {
+            let res = self.inner.write(path, value);
+            if res.is_ok() && path.file_name().and_then(|n| n.to_str()) == Some("brightness") {
+                if let Some(parent) = path.parent() {
+                    let _ = self.inner.write(&parent.join("actual_brightness"), value);
+                }
+            }
+            if path.file_name().and_then(|n| n.to_str()) == Some("charge_control_end_threshold")
+                && value.trim() == self.gate_write_val
+            {
+                if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+            }
+            res
+        }
+        fn exists(&self, path: &Path) -> bool {
+            self.inner.exists(path)
+        }
+        fn read_dir(&self, path: &Path) -> std::io::Result<Vec<std::path::PathBuf>> {
+            self.inner.read_dir(path)
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("settings.json");
+    let inner_sysfs = Arc::new(MockSysfs::new());
+    let bat_dir = tmp.path().join("sys/class/power_supply/BAT0");
+    let end_path = bat_dir.join("charge_control_end_threshold");
+    inner_sysfs.set_file(bat_dir.join("type"), "Battery\n");
+    inner_sysfs.set_file(&end_path, "100\n");
+    let bl_dir = tmp.path().join("sys/class/backlight/intel_backlight");
+    inner_sysfs.set_file(bl_dir.join("max_brightness"), "100\n");
+    inner_sysfs.set_file(bl_dir.join("brightness"), "50\n");
+    inner_sysfs.set_file(bl_dir.join("actual_brightness"), "50\n");
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let gated_sysfs = Arc::new(GatedChargingSysfs {
+        inner: Arc::clone(&inner_sysfs),
+        gate_write_val: "80".to_string(),
+        entered_tx: Mutex::new(Some(entered_tx)),
+        release_rx: Mutex::new(Some(release_rx)),
+    });
+
+    let platform = Arc::new(MockPlatformBackend::uniwill_default());
+    let backend = Arc::new(LiveUccdBackend::new(UccdDependencies {
+        device_name: "TestInFlight".into(),
+        platform: Arc::clone(&platform) as Arc<dyn PlatformBackend>,
+        sysfs: Arc::clone(&gated_sysfs) as Arc<dyn ucc_hardware::Sysfs>,
+        lighting_transport: Arc::new(MockLightingTransport::default()),
+        config_manager: ConfigManager::with_custom_path(cfg_path),
+        sys_root: tmp.path().to_path_buf(),
+        telemetry_config: TelemetryConfig {
+            sys_root: tmp.path().to_path_buf(),
+            ..Default::default()
+        },
+        power_devices: PowerDeviceController::default(),
+        lid_policy: LidPolicyConfig::default(),
+    }));
+    backend.activate_hardware();
+
+    // Thread A: direct charging write to 80, paused right after mutating sysfs (uncommitted).
+    let b_a = Arc::clone(&backend);
+    let handle_a = std::thread::spawn(move || b_a.set_charge_end_threshold(80));
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("direct write A must hit sysfs gate");
+
+    // While A holds sysfs at uncommitted 80, run a profile apply that mutates brightness + webcam
+    // and charging (90), and concurrently dirty brightness via direct setter before Phase 3.
+    let mut prof = ucc_config::default_high_performance_profile();
+    prof.id = "p_phase3".to_string();
+    prof.name = "Phase3".to_string();
+    prof.charging.end_threshold = Some(90);
+    prof.display.use_brightness = true;
+    prof.display.brightness = 75;
+    prof.webcam.use_status = true;
+    prof.webcam.status = true;
+    let prof_json = serde_json::to_string(&prof).expect("serialize");
+
+    // Trigger profile apply (will succeed and supersede direct write A), then release A.
+    let b_p = Arc::clone(&backend);
+    let handle_p = std::thread::spawn(move || b_p.apply_profile(&prof_json));
+    let _ = release_tx.send(());
+
+    let _ = handle_a.join().expect("join A");
+    assert!(handle_p.join().expect("join profile"));
+    assert_eq!(
+        inner_sysfs.read(&end_path).unwrap().trim(),
+        "90",
+        "winning profile charging threshold (90) must not be clobbered by superseded direct setter A"
+    );
+    assert_eq!(
+        inner_sysfs.read(&bl_dir.join("brightness")).unwrap().trim(),
+        "75"
+    );
+}

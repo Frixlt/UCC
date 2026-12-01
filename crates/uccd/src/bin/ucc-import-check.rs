@@ -172,10 +172,32 @@ fn run_check(settings_path: &str, caps_path: &str) -> Result<Value, String> {
     }
 
     if let Some(custom_fans) = parsed_settings.custom_fan_profiles.as_ref() {
+        const ALLOWED_FAN_KEYS: &[&str] = &[
+            "id",
+            "name",
+            "tableCPU",
+            "cpu",
+            "tableGPU",
+            "gpu",
+            "tableWaterCoolerFan",
+            "waterCoolerFan",
+            "tablePump",
+            "pump",
+        ];
         for (id, fan_entry) in custom_fans {
+            if id.trim().is_empty() {
+                return Err("Invalid customFanProfiles entry: id must not be empty".to_string());
+            }
             let obj = fan_entry.json.as_object().ok_or_else(|| {
                 format!("Invalid customFanProfiles.{id}.json (expected JSON object)")
             })?;
+            for key in obj.keys() {
+                if !ALLOWED_FAN_KEYS.contains(&key.as_str()) {
+                    return Err(format!(
+                        "Unknown key '{key}' in customFanProfiles.{id}.json"
+                    ));
+                }
+            }
             for (curve_key, max_speed) in [
                 ("tableCPU", 100i64),
                 ("cpu", 100i64),
@@ -195,6 +217,16 @@ fn run_check(settings_path: &str, caps_path: &str) -> Result<Value, String> {
                     })?;
                     let mut prev: Option<(i64, i64)> = None;
                     for pt in points {
+                        let pt_obj = pt.as_object().ok_or_else(|| {
+                            format!("Invalid point (expected object) in customFanProfiles.{id}.{curve_key}")
+                        })?;
+                        for pt_key in pt_obj.keys() {
+                            if pt_key != "temp" && pt_key != "speed" {
+                                return Err(format!(
+                                    "Unknown key '{pt_key}' in customFanProfiles.{id}.{curve_key} point"
+                                ));
+                            }
+                        }
                         let temp = pt
                             .get("temp")
                             .and_then(parse_rounded_curve_coord)
