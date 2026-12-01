@@ -13,6 +13,7 @@
 [![Tests](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2FFrixlt%2FUCC%2Fbadges%2Ftests.json)](https://github.com/Frixlt/UCC/actions/workflows/build.yml)
 [![D-Bus API](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2FFrixlt%2FUCC%2Fbadges%2Fdbus.json)](docs/DBUS_API.md)
 [![SPDX](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2FFrixlt%2FUCC%2Fbadges%2Fspdx.json)](COPYING)
+[![OpenSSF Best Practices](https://www.bestpractices.dev/projects/17366/badge)](https://www.bestpractices.dev/projects/17366)
 [![Лицензия: GPL-3.0-or-later | Kernel GPL-2.0-only](https://img.shields.io/badge/license-GPL--3.0--or--later%20%7C%20Kernel%20GPL--2.0--only-blue.svg)](COPYING)
 
 **ucc-rusted `1.0.0`** — набор системного управления для ноутбуков Uniwill, Clevo, Mechrevo и TUXEDO (Linux-first `x86_64`, плюс порт Windows уровня L1/L2 в CI), перенесённый с C++ на Rust из Uniwill Control Center (`UCC`). Workspace из **10 крейтов Rust** (`MSRV 1.89`, закреплённый CI toolchain `1.99.1` в [`rust-toolchain.toml`](rust-toolchain.toml), edition `2021`) включает системный демон, аппаратные бэкенды (`/dev/uwcc`, `tuxedo-drivers`, sysfs, BlueZ, NVML), прямой USB HID-движок подсветки, CLI, SNI-трей, сессионный агент и утилиты сна/восстановления, а также встроенный драйвер ядра Rust-for-Linux (`kernel/uwcc-rs`, `GPL-2.0-only`). Окно настроек (`ucc-gui`) является автономным D-Bus-клиентом на `C++20 / Qt6` без зависимостей `KF6` и `QML` согласно `ADR-01`.
