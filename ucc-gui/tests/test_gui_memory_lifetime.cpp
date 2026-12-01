@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <limits>
 #include <QtTest/QtTest>
 #include <QApplication>
 #include <QCheckBox>
@@ -7,6 +8,7 @@
 #include <QDBusInterface>
 #include <QElapsedTimer>
 #include <QFrame>
+#include <QJsonArray>
 #include <QJsonObject>
 #include <QLabel>
 #include <QPointer>
@@ -274,10 +276,32 @@ private slots:
     QCOMPARE( FanCurveEditorWidget::snapDutyToMinNonZero( 24.0, 25.0 ), 25.0 );
     QCOMPARE( FanCurveEditorWidget::snapDutyToMinNonZero( 25.0, 25.0 ), 25.0 );
     QCOMPARE( FanCurveEditorWidget::snapDutyToMinNonZero( 63.0, 25.0 ), 63.0 );
+    // Fractional midpoint boundaries and NaN guard.
+    QCOMPARE( FanCurveEditorWidget::snapDutyToMinNonZero( 12.4, 25.0 ), 0.0 );
+    QCOMPARE( FanCurveEditorWidget::snapDutyToMinNonZero( 12.5, 25.0 ), 25.0 );
+    QCOMPARE( FanCurveEditorWidget::snapDutyToMinNonZero( std::numeric_limits< double >::quiet_NaN(), 25.0 ), 0.0 );
     // Default (0.0) preserves 20% for standalone widgets.
     QCOMPARE( FanCurveEditorWidget::snapDutyToMinNonZero( 20.0, 0.0 ), 20.0 );
 
-    // FanControlTab must configure 25% minimum non-zero duty on both CPU and GPU editors.
+    // Interactive drag test with setMinNonZeroDuty(25.0).
+    FanCurveEditorWidget standalone;
+    QCOMPARE( standalone.minNonZeroDuty(), 0.0 );
+    standalone.resize( 400, 300 );
+    standalone.setMinNonZeroDuty( 25.0 );
+    standalone.setPoints( { { 20.0, 0.0 }, { 50.0, 50.0 }, { 100.0, 100.0 } } );
+    standalone.show();
+    QVERIFY( QTest::qWaitForWindowExposed( &standalone ) || true );
+    // Drag middle point (50C, 50%) down into [12.5%, 25%) -> snaps to 25%.
+    const QPoint startPos( 200, 150 );
+    QTest::mousePress( &standalone, Qt::LeftButton, Qt::NoModifier, startPos );
+    QMouseEvent moveMid( QEvent::MouseMove, QPointF( 200, 215 ), QPointF( 200, 215 ),
+                         Qt::NoButton, Qt::LeftButton, Qt::NoModifier );
+    QCoreApplication::sendEvent( &standalone, &moveMid );
+    QTest::mouseRelease( &standalone, Qt::LeftButton, Qt::NoModifier, QPoint( 200, 215 ) );
+    const double midDuty = standalone.points().at( 1 ).duty;
+    QVERIFY2( midDuty == 0.0 || midDuty >= 25.0, "Interactive drag must never land in (0%, 25%)" );
+
+    // FanControlTab must configure 25% minimum non-zero duty on CPU/GPU editors and keep 0% on WC fan editor.
     ProfileManager pm( nullptr );
     FanControlTab tab( nullptr, &pm, false );
     const auto editors = tab.findChildren< FanCurveEditorWidget * >();
@@ -288,6 +312,10 @@ private slots:
       {
         QCOMPARE( ed->minNonZeroDuty(), 25.0 );
         ++ecEditorsChecked;
+      }
+      else
+      {
+        QCOMPARE( ed->minNonZeroDuty(), 0.0 );
       }
     }
     QCOMPARE( ecEditorsChecked, 2 );
@@ -342,6 +370,16 @@ private slots:
     QCOMPARE( limitCombo->itemText( limitCombo->findData( QStringLiteral( "stationary" ) ) ),
               QStringLiteral( "Stationary (40–80%)" ) );
     QCOMPARE( limitCombo->currentData().toString(), QStringLiteral( "reduced" ) );
+
+    // End-only device without sysfs charge_type (GetChargeType == "") resolves active preset directly from end.
+    QVariantMap noTypeData = x6Data;
+    noTypeData.insert( QStringLiteral( "GetChargeType" ), QString() );
+    noTypeData.insert( QStringLiteral( "GetChargeEndThreshold" ), 80 );
+    widget.applyLoadedData( noTypeData );
+    QCOMPARE( limitCombo->currentData().toString(), QStringLiteral( "stationary" ) );
+    noTypeData.insert( QStringLiteral( "GetChargeEndThreshold" ), 100 );
+    widget.applyLoadedData( noTypeData );
+    QCOMPARE( limitCombo->currentData().toString(), QStringLiteral( "full" ) );
   }
 
   void testMainWindowMuxDdsAndReadOnlyGating()
@@ -399,6 +437,24 @@ private slots:
     QCOMPARE( win.m_muxBootModeCombo->findData( QStringLiteral( "dynamic" ) ), 0 );
     QCOMPARE( win.m_muxBootModeCombo->currentData().toString(), QStringLiteral( "dynamic" ) );
     QVERIFY( !win.m_muxStatusLabel->text().contains( QStringLiteral( "read-only" ), Qt::CaseInsensitive ) );
+
+    // 4. Daemon supportedModes array filters combo entries and unknown bootMode clears m_lastMuxBootMode.
+    QJsonObject subsetModes;
+    subsetModes.insert( QStringLiteral( "available" ), true );
+    subsetModes.insert( QStringLiteral( "activeGpu" ), QStringLiteral( "dgpu" ) );
+    subsetModes.insert( QStringLiteral( "bootMode" ), QStringLiteral( "unknown" ) );
+    subsetModes.insert( QStringLiteral( "supportsDds" ), false );
+    subsetModes.insert( QStringLiteral( "writable" ), true );
+    subsetModes.insert( QStringLiteral( "supportedModes" ),
+                        QJsonArray{ QStringLiteral( "dgpu_only" ), QStringLiteral( "mshybrid" ) } );
+    win.applyMuxStateJson( subsetModes );
+
+    QCOMPARE( win.m_muxBootModeCombo->count(), 2 );
+    QCOMPARE( win.m_muxBootModeCombo->findData( QStringLiteral( "dynamic" ) ), -1 );
+    QCOMPARE( win.m_muxBootModeCombo->findData( QStringLiteral( "igpu_only" ) ), -1 );
+    QVERIFY( win.m_muxBootModeCombo->findData( QStringLiteral( "dgpu_only" ) ) >= 0 );
+    QVERIFY( win.m_muxBootModeCombo->findData( QStringLiteral( "mshybrid" ) ) >= 0 );
+    QVERIFY( win.m_lastMuxBootMode.isEmpty() );
   }
 };
 

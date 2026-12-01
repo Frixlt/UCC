@@ -84,61 +84,124 @@ fn use_session_bus_for_lid(flag: Option<&str>) -> bool {
     flag.and_then(parse_env_bool_value).unwrap_or(false)
 }
 
-fn ensure_private_lock_dir(dir: &Path, euid: u32) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+#[cfg(unix)]
+fn open_verified_private_lock_dir(dir: &Path, euid: u32) -> io::Result<std::os::fd::OwnedFd> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::DirBuilderExt;
 
-        let mut builder = std::fs::DirBuilder::new();
-        builder.mode(0o700);
-        match builder.create(dir) {
-            Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(err) => return Err(err),
-        }
+    let mut builder = std::fs::DirBuilder::new();
+    builder.mode(0o700);
+    match builder.create(dir) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(err),
+    }
 
-        let meta = std::fs::symlink_metadata(dir)?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
+    let c_dir = CString::new(dir.as_os_str().as_bytes()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "lock directory path contains interior NUL byte",
+        )
+    })?;
+    // SAFETY: `c_dir` is a valid NUL-terminated C string; returned fd is checked for >= 0
+    // before transferring ownership to `OwnedFd`.
+    let raw_fd = unsafe {
+        nix::libc::open(
+            c_dir.as_ptr(),
+            nix::libc::O_RDONLY
+                | nix::libc::O_DIRECTORY
+                | nix::libc::O_NOFOLLOW
+                | nix::libc::O_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(nix::libc::ELOOP)
+            || err.raw_os_error() == Some(nix::libc::ENOTDIR)
+        {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!("lock directory {} is not a real directory", dir.display()),
             ));
         }
-        if meta.uid() != euid {
+        return Err(err);
+    }
+    // SAFETY: `raw_fd >= 0` is a freshly opened owned file descriptor.
+    let dir_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+    let mut st: nix::libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `dir_fd` is open and `st` is a valid writable `stat` buffer.
+    if unsafe { nix::libc::fstat(dir_fd.as_raw_fd(), &mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if (st.st_mode & nix::libc::S_IFMT) != nix::libc::S_IFDIR {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("lock directory {} is not a real directory", dir.display()),
+        ));
+    }
+    if st.st_uid != euid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "lock directory {} is owned by uid {}, expected {}",
+                dir.display(),
+                st.st_uid,
+                euid
+            ),
+        ));
+    }
+    if (st.st_mode & 0o077) != 0 {
+        // SAFETY: `dir_fd` is an open directory fd verified to be owned by `euid`.
+        if unsafe { nix::libc::fchmod(dir_fd.as_raw_fd(), 0o700) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut refreshed: nix::libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `dir_fd` is open and `refreshed` is a valid writable `stat` buffer.
+        if unsafe { nix::libc::fstat(dir_fd.as_raw_fd(), &mut refreshed) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if (refreshed.st_mode & nix::libc::S_IFMT) != nix::libc::S_IFDIR
+            || refreshed.st_uid != euid
+            || (refreshed.st_mode & 0o077) != 0
+        {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!(
-                    "lock directory {} is owned by uid {}, expected {}",
-                    dir.display(),
-                    meta.uid(),
-                    euid
+                    "lock directory {} failed 0700 permission verification",
+                    dir.display()
                 ),
             ));
         }
-        if (meta.permissions().mode() & 0o077) != 0 {
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-            let refreshed = std::fs::symlink_metadata(dir)?;
-            if refreshed.file_type().is_symlink()
-                || !refreshed.is_dir()
-                || refreshed.uid() != euid
-                || (refreshed.permissions().mode() & 0o077) != 0
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!(
-                        "lock directory {} failed 0700 permission verification",
-                        dir.display()
-                    ),
-                ));
-            }
-        }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = euid;
-        std::fs::create_dir_all(dir)?;
+    Ok(dir_fd)
+}
+
+#[cfg(unix)]
+fn open_lock_file_at(dir_fd: &std::os::fd::OwnedFd) -> io::Result<std::fs::File> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    const LOCK_NAME: &[u8] = b"ucc-session-agent.lock\0";
+    // SAFETY: `dir_fd` is an open directory fd and `LOCK_NAME` is a valid NUL-terminated
+    // single-component filename; returned fd is checked for >= 0 before wrapping in `File`.
+    let raw_fd = unsafe {
+        nix::libc::openat(
+            dir_fd.as_raw_fd(),
+            LOCK_NAME.as_ptr().cast::<nix::libc::c_char>(),
+            nix::libc::O_CREAT
+                | nix::libc::O_WRONLY
+                | nix::libc::O_NOFOLLOW
+                | nix::libc::O_NONBLOCK
+                | nix::libc::O_CLOEXEC,
+            0o600 as nix::libc::c_uint,
+        )
+    };
+    if raw_fd < 0 {
+        return Err(io::Error::last_os_error());
     }
-    Ok(())
+    // SAFETY: `raw_fd >= 0` is a freshly opened owned file descriptor.
+    Ok(unsafe { std::fs::File::from_raw_fd(raw_fd) })
 }
 
 fn acquire_single_instance_lock_in(
@@ -150,24 +213,40 @@ fn acquire_single_instance_lock_in(
     #[cfg(not(unix))]
     let euid = 0u32;
 
-    let lock_path = match xdg_runtime_dir.filter(|p| !p.as_os_str().is_empty()) {
-        Some(dir) => dir.join("ucc-session-agent.lock"),
+    let (lock_path, file) = match xdg_runtime_dir.filter(|p| !p.as_os_str().is_empty()) {
+        Some(dir) => {
+            let path = dir.join("ucc-session-agent.lock");
+            let mut opts = OpenOptions::new();
+            opts.create(true).write(true).truncate(false);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600)
+                    .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+            }
+            let f = opts.open(&path)?;
+            (path, f)
+        }
         None => {
             let private_dir = fallback_root.join(format!("ucc-session-agent-{euid}"));
-            ensure_private_lock_dir(&private_dir, euid)?;
-            private_dir.join("ucc-session-agent.lock")
+            let path = private_dir.join("ucc-session-agent.lock");
+            #[cfg(unix)]
+            let f = {
+                let dir_fd = open_verified_private_lock_dir(&private_dir, euid)?;
+                open_lock_file_at(&dir_fd)?
+            };
+            #[cfg(not(unix))]
+            let f = {
+                std::fs::create_dir_all(&private_dir)?;
+                OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(false)
+                    .open(&path)?
+            };
+            (path, f)
         }
     };
-
-    let mut opts = OpenOptions::new();
-    opts.create(true).write(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600)
-            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
-    }
-    let file = opts.open(&lock_path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(io::Error::new(
@@ -1898,47 +1977,55 @@ async fn main() {
                         continue;
                     }
                 };
-                if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                    let (gen, action) = driver_alert.evaluate(&val);
-                    match action {
-                        DriverAlertAction::Notify(msg) => {
-                            warn!("UCC driver health alert: {msg}");
-                            let id = send_notify(
-                                notif_proxy.as_ref(),
-                                Some(&shutdown_rx),
-                                "dialog-warning",
-                                "UCC Driver Alert",
-                                &msg,
-                                &[],
-                                0,
-                            )
-                            .await;
-                            if let Some(stale) = driver_alert.on_notify_finished(gen, id) {
-                                close_notify(notif_proxy.as_ref(), Some(&shutdown_rx), stale).await;
-                            }
-                        }
-                        DriverAlertAction::Replace { close_id, problem } => {
-                            warn!("UCC driver health alert: {problem}");
-                            close_notify(notif_proxy.as_ref(), Some(&shutdown_rx), close_id).await;
-                            let id = send_notify(
-                                notif_proxy.as_ref(),
-                                Some(&shutdown_rx),
-                                "dialog-warning",
-                                "UCC Driver Alert",
-                                &problem,
-                                &[],
-                                0,
-                            )
-                            .await;
-                            if let Some(stale) = driver_alert.on_notify_finished(gen, id) {
-                                close_notify(notif_proxy.as_ref(), Some(&shutdown_rx), stale).await;
-                            }
-                        }
-                        DriverAlertAction::Close(id) => {
-                            close_notify(notif_proxy.as_ref(), Some(&shutdown_rx), id).await;
-                        }
-                        DriverAlertAction::None => {}
+                let val = match serde_json::from_str::<Value>(&raw) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        warn!("Malformed driver health JSON from uccd: {err}");
+                        serde_json::json!({
+                            "healthy": false,
+                            "message": "Malformed driver health payload from uccd"
+                        })
                     }
+                };
+                let (gen, action) = driver_alert.evaluate(&val);
+                match action {
+                    DriverAlertAction::Notify(msg) => {
+                        warn!("UCC driver health alert: {msg}");
+                        let id = send_notify(
+                            notif_proxy.as_ref(),
+                            Some(&shutdown_rx),
+                            "dialog-warning",
+                            "UCC Driver Alert",
+                            &msg,
+                            &[],
+                            0,
+                        )
+                        .await;
+                        if let Some(stale) = driver_alert.on_notify_finished(gen, id) {
+                            close_notify(notif_proxy.as_ref(), Some(&shutdown_rx), stale).await;
+                        }
+                    }
+                    DriverAlertAction::Replace { close_id, problem } => {
+                        warn!("UCC driver health alert: {problem}");
+                        close_notify(notif_proxy.as_ref(), Some(&shutdown_rx), close_id).await;
+                        let id = send_notify(
+                            notif_proxy.as_ref(),
+                            Some(&shutdown_rx),
+                            "dialog-warning",
+                            "UCC Driver Alert",
+                            &problem,
+                            &[],
+                            0,
+                        )
+                        .await;
+                        if let Some(stale) = driver_alert.on_notify_finished(gen, id) {
+                            close_notify(notif_proxy.as_ref(), Some(&shutdown_rx), stale).await;
+                        }
+                    }
+                    DriverAlertAction::Close(id) => {
+                        close_notify(notif_proxy.as_ref(), Some(&shutdown_rx), id).await;
+                    }
+                    DriverAlertAction::None => {}
                 }
             }
             sig_opt = next_optional_status(&mut policy_stream) => {
@@ -2004,11 +2091,52 @@ async fn main() {
                 {
                     uccd_backoff.reset();
                 }
-                if policy_dirty {
-                    match run_rpc_or_shutdown(&shutdown_rx, proxy.get_power_policy_json()).await {
-                        None => break,
-                        Some(Ok(policy_raw)) => {
-                            consecutive_rpc_errors = 0;
+                let policy_fut = async {
+                    if policy_dirty {
+                        Some(run_rpc_or_shutdown(&shutdown_rx, proxy.get_power_policy_json()).await)
+                    } else {
+                        None
+                    }
+                };
+                let profile_fut = async {
+                    if profile_dirty {
+                        Some(run_rpc_or_shutdown(&shutdown_rx, proxy.get_active_profile_json()).await)
+                    } else {
+                        None
+                    }
+                };
+                let dev_fut = async {
+                    if dev_settings_dirty {
+                        Some(run_rpc_or_shutdown(&shutdown_rx, proxy.get_power_device_settings_json()).await)
+                    } else {
+                        None
+                    }
+                };
+                let lb_fut = async {
+                    if lightbar_dirty {
+                        Some(run_rpc_or_shutdown(&shutdown_rx, proxy.get_lightbar_settings_json()).await)
+                    } else {
+                        None
+                    }
+                };
+                let (policy_res, profile_res, dev_res, lb_res) =
+                    tokio::join!(policy_fut, profile_fut, dev_fut, lb_fut);
+
+                if matches!(policy_res, Some(None))
+                    || matches!(profile_res, Some(None))
+                    || matches!(dev_res, Some(None))
+                    || matches!(lb_res, Some(None))
+                {
+                    break;
+                }
+
+                let mut any_ok = false;
+                let mut any_err = false;
+
+                if let Some(Some(res)) = policy_res {
+                    match res {
+                        Ok(policy_raw) => {
+                            any_ok = true;
                             if let Ok(policy_val) = serde_json::from_str::<Value>(&policy_raw) {
                                 policy_dirty = false;
                                 state.policy_mode = Some(parse_policy_mode_value(&policy_val));
@@ -2047,22 +2175,13 @@ async fn main() {
                                 }
                             }
                         }
-                        Some(Err(())) => {
-                            consecutive_rpc_errors = consecutive_rpc_errors.saturating_add(1);
-                            if consecutive_rpc_errors >= 2 {
-                                disconnect_uccd!(
-                                    "consecutive uccd RPC failures on state poll",
-                                    true
-                                );
-                                continue;
-                            }
-                        }
+                        Err(()) => any_err = true,
                     }
                 }
-                if profile_dirty {
-                    match run_rpc_or_shutdown(&shutdown_rx, proxy.get_active_profile_json()).await {
-                        None => break,
-                        Some(Ok(prof_raw)) => {
+                if let Some(Some(res)) = profile_res {
+                    match res {
+                        Ok(prof_raw) => {
+                            any_ok = true;
                             profile_dirty = false;
                             let new_hz = parse_requested_hz(&prof_raw);
                             if new_hz != state.requested_hz {
@@ -2077,23 +2196,23 @@ async fn main() {
                             }
                             state.schedule_refresh_check(&comp_tx);
                         }
-                        Some(Err(())) => {}
+                        Err(()) => any_err = true,
                     }
                 }
-                if dev_settings_dirty {
-                    match run_rpc_or_shutdown(&shutdown_rx, proxy.get_power_device_settings_json()).await {
-                        None => break,
-                        Some(Ok(settings_raw)) => {
+                if let Some(Some(res)) = dev_res {
+                    match res {
+                        Ok(settings_raw) => {
+                            any_ok = true;
                             dev_settings_dirty = false;
                             lid_handler.device_settings_changed(&settings_raw);
                         }
-                        Some(Err(())) => {}
+                        Err(()) => any_err = true,
                     }
                 }
-                if lightbar_dirty {
-                    match run_rpc_or_shutdown(&shutdown_rx, proxy.get_lightbar_settings_json()).await {
-                        None => break,
-                        Some(Ok(lb_raw)) => {
+                if let Some(Some(res)) = lb_res {
+                    match res {
+                        Ok(lb_raw) => {
+                            any_ok = true;
                             if let Some(cfg) = LightbarNotifyConfig::from_json(&lb_raw) {
                                 lightbar_dirty = false;
                                 state.lightbar_notify = Some(cfg);
@@ -2101,7 +2220,20 @@ async fn main() {
                                 state.lightbar_notify = None;
                             }
                         }
-                        Some(Err(())) => {}
+                        Err(()) => any_err = true,
+                    }
+                }
+
+                if any_ok {
+                    consecutive_rpc_errors = 0;
+                } else if any_err {
+                    consecutive_rpc_errors = consecutive_rpc_errors.saturating_add(1);
+                    if consecutive_rpc_errors >= 2 {
+                        disconnect_uccd!(
+                            "consecutive uccd RPC failures on state poll",
+                            true
+                        );
+                        continue;
                     }
                 }
             }

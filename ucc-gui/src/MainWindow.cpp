@@ -1579,8 +1579,9 @@ void MainWindow::connectSignals()
              if (tabIdx >= 0)
                m_fanControlTab->fanProfileCombo()->setCurrentIndex(tabIdx);
              m_fanControlTab->fanProfileCombo()->blockSignals(false);
-             // Load the fan curves for the new profile
-             onFanProfileChanged(fpId);
+             // Load the fan curves only when the profile is visible in the active FanControlTab view
+             if (tabIdx >= 0)
+               onFanProfileChanged(fpId);
            } );
 
   if ( m_sameFanSpeedCheckBox )
@@ -1990,14 +1991,36 @@ void MainWindow::applyMuxStateJson( const QJsonObject &obj )
                                                                       : QStringLiteral( "Unknown" ) );
 
   const QSignalBlocker blocked( m_muxBootModeCombo );
-  const int dynIdx = m_muxBootModeCombo->findData( QStringLiteral( "dynamic" ) );
-  if ( !m_muxSupportsDds && dynIdx >= 0 )
+  QSet< QString > advertisedModes;
+  bool hasAdvertisedModes = false;
+  if ( obj[QStringLiteral( "supportedModes" )].isArray() )
   {
-    m_muxBootModeCombo->removeItem( dynIdx );
+    const QJsonArray modesArr = obj[QStringLiteral( "supportedModes" )].toArray();
+    for ( const QJsonValue &v : modesArr )
+    {
+      const QString m = v.toString().trimmed().toLower();
+      if ( !m.isEmpty() )
+      {
+        advertisedModes.insert( m );
+        hasAdvertisedModes = true;
+      }
+    }
   }
-  else if ( m_muxSupportsDds && dynIdx < 0 )
+  const struct { const char *key; const char *label; } kAllMuxModes[] = {
+    { "dynamic",   "Dynamic (Advanced Optimus)" },
+    { "dgpu_only", "dGPU Only (Discrete)" },
+    { "igpu_only", "iGPU Only (Integrated)" },
+    { "mshybrid",  "MSHybrid (Optimus)" },
+  };
+  m_muxBootModeCombo->clear();
+  for ( const auto &entry : kAllMuxModes )
   {
-    m_muxBootModeCombo->insertItem( 0, QStringLiteral( "Dynamic (Advanced Optimus)" ), QStringLiteral( "dynamic" ) );
+    const QString key = QString::fromLatin1( entry.key );
+    if ( key == QLatin1String( "dynamic" ) && !m_muxSupportsDds )
+      continue;
+    if ( hasAdvertisedModes && !advertisedModes.contains( key ) )
+      continue;
+    m_muxBootModeCombo->addItem( QString::fromLatin1( entry.label ), key );
   }
 
   const int idx = m_muxBootModeCombo->findData( bootMode );
@@ -2005,6 +2028,10 @@ void MainWindow::applyMuxStateJson( const QJsonObject &obj )
   {
     m_muxBootModeCombo->setCurrentIndex( idx );
     m_lastMuxBootMode = bootMode;
+  }
+  else
+  {
+    m_lastMuxBootMode.clear();
   }
   const QString modeText = idx >= 0 ? m_muxBootModeCombo->itemText( idx ) : bootMode;
   m_muxStatusLabel->setText( m_muxWritable
@@ -2498,12 +2525,13 @@ void MainWindow::updateKeyboardEditorFromProfile( const QString &keyboardProfile
 
 void MainWindow::updateFanEditorFromProfile( const QString &fanProfileId )
 {
-  if ( m_fanControlTab )
-    selectComboByData( m_fanControlTab->fanProfileCombo(), fanProfileId );
+  const bool selectedInTab = m_fanControlTab
+      && selectComboByData( m_fanControlTab->fanProfileCombo(), fanProfileId );
   selectComboByData( m_profileFanProfileCombo, fanProfileId );
 
-  // Load fan curve data into editors without writing to hardware
-  onFanProfileChanged( fanProfileId );
+  // Load fan curve data into editors only when the profile is selected in FanControlTab
+  if ( selectedInTab )
+    onFanProfileChanged( fanProfileId );
 }
 
 void MainWindow::onMaxFrequencyChanged( int value )
@@ -2663,8 +2691,10 @@ void MainWindow::loadProfileDetails( const QString &profileId )
         m_profileFanProfileCombo->setCurrentIndex( idx );
         const int tabIdx = m_fanControlTab->fanProfileCombo()->findData( fanProfileRef );
         if ( tabIdx >= 0 )
+        {
           m_fanControlTab->fanProfileCombo()->setCurrentIndex( tabIdx );
-        loadedFanProfile = m_profileFanProfileCombo->itemData( idx ).toString();
+          loadedFanProfile = m_profileFanProfileCombo->itemData( idx ).toString();
+        }
       }
       else
       {
@@ -2769,10 +2799,13 @@ void MainWindow::loadProfileDetails( const QString &profileId )
           m_minFrequencySlider->setMaximum( m_cpuMaxFreqKHz );
           m_maxFrequencySlider->setMinimum( m_cpuMinFreqKHz );
           m_maxFrequencySlider->setMaximum( m_cpuMaxFreqKHz );
-          if ( reqMinKHz >= 0 )
-            m_minFrequencySlider->setValue( reqMinKHz );
-          if ( reqMaxKHz >= 0 )
-            m_maxFrequencySlider->setValue( reqMaxKHz );
+          if ( !m_profileChanged )
+          {
+            if ( reqMinKHz >= 0 )
+              m_minFrequencySlider->setValue( reqMinKHz );
+            if ( reqMaxKHz >= 0 )
+              m_maxFrequencySlider->setValue( reqMaxKHz );
+          }
           if ( m_minFrequencyValue )
             m_minFrequencyValue->setText( formatFreqGHz( m_minFrequencySlider->value() ) );
           if ( m_maxFrequencyValue )
@@ -2961,7 +2994,7 @@ void MainWindow::loadProfileDetails( const QString &profileId )
         if ( pdLid.contains( "turnOffWaterCoolerLedOnLidClose" ) )
           m_cachedDefaultLidOffWcLed = pdLid.value( "turnOffWaterCoolerLedOnLidClose" ).toBool( false );
         m_lidDefaultsLoaded = true;
-        if ( loadGen != m_profileLoadGen )
+        if ( loadGen != m_profileLoadGen || m_profileChanged )
           return;
         if ( m_profileLidOffKbd && !hasKbdOverride )
         {

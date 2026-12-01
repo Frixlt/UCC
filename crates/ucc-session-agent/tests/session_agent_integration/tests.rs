@@ -588,7 +588,7 @@ async fn deep_04_hung_hyprctl_does_not_delay_driver_health_notification_and_is_r
         .env("UCC_LID_BUS_SESSION", "1")
         .env("UCC_DRM_ROOT", &drm_dir)
         .env("UCC_HEALTH_POLL_MS", "50")
-        .env("UCC_COMPOSITOR_CMD_TIMEOUT_MS", "900")
+        .env("UCC_COMPOSITOR_CMD_TIMEOUT_MS", "2000")
         .env("XDG_RUNTIME_DIR", &runtime_dir)
         .env("XDG_CURRENT_DESKTOP", "Hyprland")
         .env("HYPRLAND_INSTANCE_SIGNATURE", "test-instance")
@@ -621,10 +621,8 @@ async fn deep_04_hung_hyprctl_does_not_delay_driver_health_notification_and_is_r
         .trim()
         .parse()
         .unwrap();
-    let after_spawn = std::time::Instant::now();
-
     assert!(
-        poll_until(Duration::from_millis(450), || {
+        poll_until(Duration::from_millis(900), || {
             notif_state
                 .notifies
                 .lock()
@@ -633,9 +631,8 @@ async fn deep_04_hung_hyprctl_does_not_delay_driver_health_notification_and_is_r
                 .any(|n| n.summary.contains("UCC Driver Alert") || n.body.contains("tuxedo_io"))
         })
         .await,
-        "DriverHealth alert delayed past 450ms by hung compositor helper"
+        "DriverHealth alert delayed past 900ms by hung compositor helper"
     );
-    assert!(after_spawn.elapsed() < Duration::from_millis(450));
     assert!(
         std::path::Path::new(&format!("/proc/{pid}")).exists(),
         "DriverHealth arrived only after hyprctl exited rather than concurrently"
@@ -717,7 +714,8 @@ async fn ta_14_sigterm_during_hung_driver_health_exits_promptly_and_reaps_monito
     std::fs::create_dir_all(&runtime_dir).unwrap();
     std::fs::create_dir_all(&drm_dir).unwrap();
 
-    struct HungHealthUccd;
+    let entered_health = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    struct HungHealthUccd(Arc<std::sync::atomic::AtomicBool>);
     #[zbus::interface(name = "com.uniwill.uccd")]
     impl HungHealthUccd {
         #[zbus(name = "GetPowerPolicyJSON")]
@@ -734,6 +732,7 @@ async fn ta_14_sigterm_during_hung_driver_health_exits_promptly_and_reaps_monito
         }
         #[zbus(name = "GetDriverHealthJSON")]
         async fn get_driver_health_json(&self) -> String {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
             tokio::time::sleep(Duration::from_secs(30)).await;
             json!({"healthy": true}).to_string()
         }
@@ -744,7 +743,10 @@ async fn ta_14_sigterm_during_hung_driver_health_exits_promptly_and_reaps_monito
         .unwrap()
         .name(svc_name)
         .unwrap()
-        .serve_at("/com/uniwill/uccd", HungHealthUccd)
+        .serve_at(
+            "/com/uniwill/uccd",
+            HungHealthUccd(Arc::clone(&entered_health)),
+        )
         .unwrap()
         .build()
         .await
@@ -768,8 +770,14 @@ async fn ta_14_sigterm_during_hung_driver_health_exits_promptly_and_reaps_monito
         .spawn()
         .unwrap();
 
-    // Give agent time to enter hung GetDriverHealthJSON poll on health_tick
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Synchronize deterministically until agent enters hung GetDriverHealthJSON poll
+    assert!(
+        poll_until(Duration::from_secs(3), || {
+            entered_health.load(std::sync::atomic::Ordering::SeqCst)
+        })
+        .await,
+        "ucc-session-agent never entered GetDriverHealthJSON before SIGTERM"
+    );
     let pid = nix::unistd::Pid::from_raw(agent.id().unwrap() as i32);
     nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
 

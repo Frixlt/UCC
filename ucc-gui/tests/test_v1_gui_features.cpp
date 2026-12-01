@@ -298,18 +298,18 @@ private slots:
     QVERIFY( readGenAfterShow >= quint64( 1 ) );
     QCOMPARE( dashboard.m_waterCoolerStatusLabel->text(), QStringLiteral( "Disabled" ) );
 
-    // Enabling starts a status poll without bumping m_waterCoolerEnableGen.
+    // Enabling invalidates stale IsWaterCoolerEnabled reads (m_waterCoolerEnableGen) and starts a status poll.
     dashboard.setWaterCoolerEnabled( true );
     QVERIFY( dashboard.m_waterCoolerEnableCheckBox->isChecked() );
     QVERIFY( dashboard.m_waterCoolerReadPending );
-    QCOMPARE( dashboard.m_waterCoolerEnableGen, enableGenAfterShow );
+    QCOMPARE( dashboard.m_waterCoolerEnableGen, enableGenAfterShow + quint64( 1 ) );
     QCOMPARE( dashboard.m_waterCoolerReadGen, readGenAfterShow );
 
-    // Disconnect invalidates in-flight status polls (m_waterCoolerReadGen) independently of m_waterCoolerEnableGen.
+    // Disconnect invalidates both in-flight status polls (m_waterCoolerReadGen) and enable reads (m_waterCoolerEnableGen).
     dashboard.onConnectionStatusChanged( false );
     QVERIFY( !dashboard.m_waterCoolerReadPending );
     QCOMPARE( dashboard.m_waterCoolerReadGen, readGenAfterShow + quint64( 1 ) );
-    QCOMPARE( dashboard.m_waterCoolerEnableGen, enableGenAfterShow );
+    QCOMPARE( dashboard.m_waterCoolerEnableGen, enableGenAfterShow + quint64( 2 ) );
 
     // Start a fresh poll while enabled, then immediately disable before the queued poll replies run.
     // Stale poll responses must be discarded and must not clobber the newer disabled state.
@@ -322,7 +322,7 @@ private slots:
     QVERIFY( !dashboard.m_waterCoolerEnableCheckBox->isChecked() );
     QVERIFY( !dashboard.m_waterCoolerReadPending );
     QCOMPARE( dashboard.m_waterCoolerReadGen, pollGenBeforeDisable + quint64( 1 ) );
-    QCOMPARE( dashboard.m_waterCoolerEnableGen, enableGenBeforeDisable + quint64( 1 ) );
+    QVERIFY( dashboard.m_waterCoolerEnableGen > enableGenBeforeDisable );
     QCOMPARE( dashboard.m_waterCoolerStatusLabel->text(), QStringLiteral( "Disabled" ) );
 
     // Drain queued D-Bus batch callbacks from the superseded poll.

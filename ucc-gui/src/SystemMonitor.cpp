@@ -43,6 +43,9 @@ SystemMonitor::SystemMonitor( UccdClient *client, QObject *parent )
     if ( connected )
     {
       qInfo() << "[SystemMonitor] uccd reconnected — refreshing metrics";
+      ++m_monitorGeneration;
+      m_metricsPending = false;
+      m_controlsAge.invalidate();
       refreshAll();
       if ( m_monitoringActive )
         m_updateTimer->start();

@@ -169,6 +169,22 @@ where
         _ => {}
     }
 
+    // Validate cross-argument invariants locally before touching D-Bus.
+    if let Commands::Charging {
+        action: Some(cli::ChargingAction::SetThresholds { start, end }),
+    } = &command
+    {
+        if *start < 0 || *end < 1 || *start > 100 || *end > 100 || *start >= *end {
+            return format::err_json(
+                &format!(
+                    "start threshold ({start}) must be >= 0 and strictly less than end threshold ({end} <= 100)"
+                ),
+                cli.json,
+                1,
+            );
+        }
+    }
+
     // Block write commands early when UCC_READ_ONLY_PREVIEW is active.
     if is_write_command(&command) {
         if let Err(code) = client::ensure_writable(cli.json) {
