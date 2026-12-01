@@ -1874,7 +1874,7 @@ void MainWindow::updateExperimentalLockState()
     m_experimentalUnlockButton->setVisible( !m_experimentalRisksAccepted );
   if ( m_experimentalOptionsCard )
     m_experimentalOptionsCard->setEnabled( m_experimentalRisksAccepted );
-  const bool muxEditable = m_experimentalRisksAccepted && m_muxAvailable && !readOnlyPreview && !m_muxBusy && connected;
+  const bool muxEditable = m_experimentalRisksAccepted && m_muxAvailable && m_muxWritable && !readOnlyPreview && !m_muxBusy && connected;
   if ( m_muxBootModeCombo )
     m_muxBootModeCombo->setEnabled( muxEditable );
   if ( m_muxApplyButton )
@@ -1954,6 +1954,65 @@ void MainWindow::promptExperimentalRisks()
   dlg->open();
 }
 
+void MainWindow::applyMuxStateJson( const QJsonObject &obj )
+{
+  if ( !m_muxActiveGpuLabel || !m_muxBootModeCombo || !m_muxStatusLabel )
+    return;
+  m_muxAvailable = obj[QStringLiteral( "available" )].toBool( false );
+  if ( !m_muxAvailable )
+  {
+    m_muxSupportsDds = true;
+    m_muxWritable = true;
+    m_lastMuxBootMode.clear();
+    m_muxActiveGpuLabel->setText( QStringLiteral( "Unavailable" ) );
+    m_muxStatusLabel->setText( QStringLiteral( "Hardware Display MUX (uwcc ACPI MXDM/MXDS) is not supported or daemon is disconnected." ) );
+    updateExperimentalLockState();
+    return;
+  }
+
+  const QString activeGpu = obj[QStringLiteral( "activeGpu" )].toString( QStringLiteral( "unknown" ) );
+  const QString bootMode = obj[QStringLiteral( "bootMode" )].toString( QStringLiteral( "unknown" ) );
+  const QString controlMode = obj[QStringLiteral( "controlMode" )].toString();
+  const bool firmwareManaged = obj[QStringLiteral( "firmwareManaged" )].toBool( false )
+      || controlMode.compare( QLatin1String( "FirmwareManaged" ), Qt::CaseInsensitive ) == 0
+      || controlMode.compare( QLatin1String( "firmware_managed" ), Qt::CaseInsensitive ) == 0
+      || bootMode.compare( QLatin1String( "FirmwareManaged" ), Qt::CaseInsensitive ) == 0
+      || bootMode.compare( QLatin1String( "firmware_managed" ), Qt::CaseInsensitive ) == 0;
+  m_muxSupportsDds = obj.contains( QStringLiteral( "supportsDds" ) )
+      ? obj[QStringLiteral( "supportsDds" )].toBool( true )
+      : true;
+  m_muxWritable = ( obj.contains( QStringLiteral( "writable" ) )
+      ? obj[QStringLiteral( "writable" )].toBool( true )
+      : true ) && !firmwareManaged;
+
+  m_muxActiveGpuLabel->setText( activeGpu == QLatin1String( "dgpu" ) ? QStringLiteral( "Discrete GPU (dGPU)" )
+                               : activeGpu == QLatin1String( "igpu" ) ? QStringLiteral( "Integrated GPU (iGPU)" )
+                                                                      : QStringLiteral( "Unknown" ) );
+
+  const QSignalBlocker blocked( m_muxBootModeCombo );
+  const int dynIdx = m_muxBootModeCombo->findData( QStringLiteral( "dynamic" ) );
+  if ( !m_muxSupportsDds && dynIdx >= 0 )
+  {
+    m_muxBootModeCombo->removeItem( dynIdx );
+  }
+  else if ( m_muxSupportsDds && dynIdx < 0 )
+  {
+    m_muxBootModeCombo->insertItem( 0, QStringLiteral( "Dynamic (Advanced Optimus)" ), QStringLiteral( "dynamic" ) );
+  }
+
+  const int idx = m_muxBootModeCombo->findData( bootMode );
+  if ( idx >= 0 )
+  {
+    m_muxBootModeCombo->setCurrentIndex( idx );
+    m_lastMuxBootMode = bootMode;
+  }
+  const QString modeText = idx >= 0 ? m_muxBootModeCombo->itemText( idx ) : bootMode;
+  m_muxStatusLabel->setText( m_muxWritable
+      ? QStringLiteral( "Current BIOS boot mode: %1" ).arg( modeText )
+      : QStringLiteral( "Current BIOS boot mode: %1 (read-only: firmware-managed)" ).arg( modeText ) );
+  updateExperimentalLockState();
+}
+
 void MainWindow::refreshMuxState()
 {
   if ( !m_UccdClient || !m_muxActiveGpuLabel || !m_muxBootModeCombo || !m_muxStatusLabel || m_muxBusy )
@@ -1962,6 +2021,8 @@ void MainWindow::refreshMuxState()
   if ( !m_UccdClient->isConnected() )
   {
     m_muxAvailable = false;
+    m_muxSupportsDds = true;
+    m_muxWritable = true;
     m_muxActiveGpuLabel->setText( QStringLiteral( "Unavailable" ) );
     m_muxStatusLabel->setText( QStringLiteral( "Daemon is disconnected." ) );
     updateExperimentalLockState();
@@ -1973,36 +2034,13 @@ void MainWindow::refreshMuxState()
         return;
       const auto doc = val ? QJsonDocument::fromJson( val->toString().toUtf8() ) : QJsonDocument();
       const QJsonObject obj = doc.isObject() ? doc.object() : QJsonObject();
-      m_muxAvailable = obj["available"].toBool( false );
-      if ( !m_muxAvailable )
-      {
-        m_lastMuxBootMode.clear();
-        m_muxActiveGpuLabel->setText( QStringLiteral( "Unavailable" ) );
-        m_muxStatusLabel->setText( QStringLiteral( "Hardware Display MUX (uwcc ACPI MXDM/MXDS) is not supported or daemon is disconnected." ) );
-        updateExperimentalLockState();
-        return;
-      }
-      const QString activeGpu = obj["activeGpu"].toString( QStringLiteral( "unknown" ) );
-      const QString bootMode = obj["bootMode"].toString( QStringLiteral( "unknown" ) );
-      m_muxActiveGpuLabel->setText( activeGpu == QLatin1String( "dgpu" ) ? QStringLiteral( "Discrete GPU (dGPU)" )
-                                   : activeGpu == QLatin1String( "igpu" ) ? QStringLiteral( "Integrated GPU (iGPU)" )
-                                                                          : QStringLiteral( "Unknown" ) );
-      const QSignalBlocker blocked( m_muxBootModeCombo );
-      const int idx = m_muxBootModeCombo->findData( bootMode );
-      if ( idx >= 0 )
-      {
-        m_muxBootModeCombo->setCurrentIndex( idx );
-        m_lastMuxBootMode = bootMode;
-      }
-      m_muxStatusLabel->setText( QStringLiteral( "Current BIOS boot mode: %1" ).arg(
-          idx >= 0 ? m_muxBootModeCombo->itemText( idx ) : bootMode ) );
-      updateExperimentalLockState();
+      applyMuxStateJson( obj );
     } );
 }
 
 void MainWindow::applyMuxBootMode()
 {
-  if ( !m_experimentalRisksAccepted || readOnlyPreview || !m_muxAvailable || m_muxBusy
+  if ( !m_experimentalRisksAccepted || readOnlyPreview || !m_muxAvailable || !m_muxWritable || m_muxBusy
        || !m_UccdClient || !m_UccdClient->isConnected() || !m_muxBootModeCombo )
     return;
   const QString mode = m_muxBootModeCombo->currentData().toString();

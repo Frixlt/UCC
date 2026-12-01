@@ -45,6 +45,8 @@
 #include "FanControlTab.hpp"
 #include "MonitorTab.hpp"
 
+class TestGuiMemoryLifetime;
+
 namespace ucc
 {
   class FluentEntrance;
@@ -152,6 +154,7 @@ namespace ucc
     void updateExperimentalLockState();
     void promptExperimentalRisks();
     void refreshMuxState();
+    void applyMuxStateJson( const QJsonObject &obj );
     void applyMuxBootMode();
     void refreshModeButtonAction();
     void applyHotkeyAction( const QString &key );
@@ -186,6 +189,8 @@ namespace ucc
     QPointer< QDialog > m_experimentalRiskDialog;
     bool m_experimentalPromptOpen = false;
     bool m_muxAvailable = false;
+    bool m_muxSupportsDds = true;
+    bool m_muxWritable = true;
     bool m_muxBusy = false;
     quint64 m_muxGen = 0;
     QString m_lastMuxBootMode;
@@ -321,5 +326,7 @@ namespace ucc
 
     // Statusbar water-cooler status indicator (shown only when water-cooler is supported)
     QLabel *m_waterCoolerStatusBarLabel = nullptr;
+
+    friend class ::TestGuiMemoryLifetime;
   };
 }
