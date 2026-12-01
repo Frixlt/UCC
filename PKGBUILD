@@ -2,8 +2,8 @@
 # shellcheck disable=SC2034,SC2154
 # ucc-rusted release; no private settings or kernel driver bundled.
 pkgname=ucc-rusted
-pkgver=1.0.0rc1
-_distver=1.0.0-rc1
+pkgver=1.0.0rc2
+_distver=1.0.0-rc2
 pkgrel=1
 epoch=1
 pkgdesc='ucc-rusted: Rust system control daemon, CLI, tray, and Qt6 GUI for Uniwill/Clevo/TUXEDO laptops'

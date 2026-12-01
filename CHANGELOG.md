@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.0.0-rc2 — 2026-12-01
+
+Второй релиз-кандидат `ucc-rusted` (`hardening/v1.0-ga`): аппаратный аудит EC
+N133MRO62, раунды hardening 13–27, декомпозиция бэкенда `uccd` на **11 доменных
+модулей**, пост-GA волны аудита клиентов и GUI, автоматизация CI/безопасности и
+Master Plan v4.3 с проверкой `K-1`. Подтверждённые метрики: **`1 196` Rust-тестов
++ `27` целей CTest** (+ `13` `no_std` тестов ядра), **`130` методов D-Bus + `7`
+сигналов**, **`401/401` SPDX**, **0 новых внешних Cargo-зависимостей** (`MSRV
+1.89`, `edition = "2021"`). Подробные заметки о релизе:
+[English](docs/releases/1.0.0-rc2.md) | [Русский](docs/releases/1.0.0-rc2.ru.md).
+
+- **Ядро, EC N133MRO62, железо и подсветка (`kernel/uwcc-rs`, `ucc-hardware`, `ucc-lighting`):**
+  - Единицы `1/8 Вт` для `PWBT`/`PWDB`, теневой AC-регистр `0x07E8`, калибровка `X6AR55xY`, защита `0x07A6`/`0x07B9`/`DCR2`/`DCR7`, строгие RMW-маски `0x0751`/`0x0767`/`0x078C`, `PlatformBackend::read_pwup_level()`, fail-close Windows absolute cTGP и справочник `ec_register_reference_n133mro62.md`.
+- **Демон, D-Bus, IPC и конфигурация (`uccd`, `ucc-dbus`, `ucc-config`, `ucc-core`):**
+  - Декомпозиция `display_gpu.rs` и `profile_tx.rs` в **11 доменных модулей** в `crates/uccd/src/backend/` с атомарной инвалидацией `NvmlPowerCache`; закрыты раунды hardening 13–27 (shutdown-гарды, seqlock/baseline зарядки, Phase 3 readback, `PumpVoltage::V12`, `supports_dds`, `OsStr` под `cfg(unix)`).
+- **Qt6 GUI, CLI, трей и сессионный агент (`ucc-gui`, `ucc-cli`, `ucc-desktop`, `ucc-session-agent`):**
+  - Гейтинг Display MUX (`DDS`/read-only/`supportedModes`), адаптация контролов зарядки/веб-камеры для `X6AR55xY`, минимум `25%` для ненулевых точек кривой вентилятора, синхронизация `HasTemporaryFanCurves` в трее и закрытие волн `REV-1/2`, 10-reviewer и Wave 1–2 `AUDIT-1..10`.
+- **CI, безопасность, бейджи и архитектура:**
+  - Динамические бейджи **Shields.io** (`scripts/badge_stats.py`, orphan-ветка `badges`), **OpenSSF Scorecard** (`scorecard.yml`), **Codecov** (`coverage.yml`), версионно-независимый **Master Plan v4.3** (`docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md`) и CI-валидатор **`K-1`** (`scripts/check_arch_docs.py`).
+
 ## 1.0.0-rc1 — 2026-11-30
 
 Полный переход runtime-стека на Rust (`uccd`, `ucc-cli`, `ucc-desktop-tray`,

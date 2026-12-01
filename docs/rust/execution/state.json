@@ -209,7 +209,7 @@
   ],
   "open_and_next": {
     "M8_remaining": "M8.1-M8.10 complete on live hardware, system D-Bus, BlueZ LCT22002, and installed uccd.service.",
-    "M5.8": "Closed on live CoolingSystem LCT22002 (DE:C9:A0:A9:FC:84) in Stage 2B.",
+    "M5.8": "Closed on live CoolingSystem LCT22002 (<redacted-ble-mac>) in Stage 2B.",
     "M13": "ucc-rusted 0.0.1-1 is installed and active on live MECHREVO X6AR55xY + Hyprland + LCT22002; reboot/autostart, rollback drill, D3cold idle, extended soak, legacy runtime cleanup, and M13.11 docs remain open.",
     "M14_M15": "Post-M13 uwcc Rust kernel backend (keyboard 048D:600B + Lightbar/logo 048D:7001/7000) and Windows port foundation (ADR-06, M15.1-M15.4) implemented with unit tests while Linux retains full feature set; Windows target build/hardware validation remains open.",
     "M9_remaining": "M9.1-M9.4, M9.6-M9.7, M9.9 verified on live Hyprland wayland-1; M9.8 (compositor crash/restart & multi-session switching) remains open and M9.5 (X11) deferred to community.",

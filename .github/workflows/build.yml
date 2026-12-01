@@ -464,6 +464,8 @@ jobs:
 
       - name: Generate and publish Shields.io JSON badges to orphan badges branch
         shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
 
@@ -477,10 +479,8 @@ jobs:
           git -C "$BADGES_DIR" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git -C "$BADGES_DIR" remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
 
-          AUTH_HEADER="$(git config --get http.https://github.com/.extraheader || true)"
-          if [ -n "$AUTH_HEADER" ]; then
-            git -C "$BADGES_DIR" config http.https://github.com/.extraheader "$AUTH_HEADER"
-          fi
+          BASIC_AUTH="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          git -C "$BADGES_DIR" config http.https://github.com/.extraheader "AUTHORIZATION: basic ${BASIC_AUTH}"
 
           if git -C "$BADGES_DIR" fetch --depth=1 origin badges 2>/dev/null; then
             git -C "$BADGES_DIR" checkout -B badges FETCH_HEAD

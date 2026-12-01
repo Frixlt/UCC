@@ -11,7 +11,7 @@ Hybrid Linux laptop control center (`hardening/v1.0-ga`, baseline commit `916470
 | EC ioctl / fans / CPU / BLE / NVML / WMI | `crates/ucc-hardware/src/{platform,ioctl,sysfs,fan_controller,cooler,bluez_cooler,nvml,windows_wmi}.rs`, `cpu/`, `devices/`, `telemetry/` |
 | Keyboard RGB & Lightbar (`048D:600B/CE00/7001/7000`) | `crates/ucc-lighting/src/{keyboard,lightbar,transport,hid_transport}.rs` |
 | D-Bus API & Windows Named Pipe IPC | `crates/ucc-dbus/src/{interface,backend,auth,proxy,ipc}.rs`, `uccd/com.uniwill.uccd.{conf,policy}` |
-| Root daemon & profile transactions | `crates/uccd/src/{main,orchestrator,lid,sleep_state}.rs`, `backend/{dbus_impl,profile_tx,cooling,cpu,display_gpu,lighting_power}.rs` |
+| Root daemon & profile transactions | `crates/uccd/src/{main,orchestrator,lid,sleep_state}.rs`, `backend/{charging,cooling,cpu,dbus_impl,display_mux,lighting_power,nvml_cache,profile_readback,profile_rollback,profile_tx,system_info}.rs` |
 | Oneshot helpers | `crates/uccd/src/bin/{ucc-hardware,ucc-sleep,ucc-import-check}.rs` |
 | CLI / Tray / Session Agent | `crates/ucc-cli/src/`, `crates/ucc-desktop/src/`, `crates/ucc-session-agent/src/` |
 | Linux kernel driver (`uwcc-rs`, `INOU0000`) | `kernel/uwcc-rs/src/{uwcc_rs.rs,validation.rs,ring_buffer.rs,acpi_shim.c,acpi_shim.h}`, `kernel/uwcc-rs/{Kbuild,Makefile,dkms.conf}` |
