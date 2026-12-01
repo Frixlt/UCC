@@ -381,6 +381,8 @@ static int uwcc_ec_rmw_locked(u16 addr, u8 write_mask, u8 force_clear_mask, u8 v
 
 	if (write_mask == 0U && force_clear_mask == 0U)
 		return -EACCES;
+	if ((addr == 0x1804U || addr == 0x1809U) && val > 200U)
+		return -EINVAL;
 
 	if ((u8)(write_mask | force_clear_mask) == 0xFFU) {
 		next = (u8)((val & write_mask) & ~force_clear_mask);
@@ -863,12 +865,26 @@ static long uwcc_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 			return -EPERM;
 		if (copy_from_user(&reg, argp, sizeof(reg)))
 			return -EFAULT;
-		ret = uwcc_rs_ioctl_ec_write(&reg, writable, sys_admin);
-		if (ret == 0 && ctx && uwcc_ec_reg_affects_fan_cache(reg.addr) &&
+		bool claimed_fan_writer = false;
+
+		/*
+		 * Claim fan_writers BEFORE the EC write so a concurrent close() on
+		 * another fd cannot observe uwcc_fan_writers == 0 and clobber our
+		 * write with restore_fan_auto(); roll back cleanly if the write fails.
+		 */
+		if (ctx && uwcc_ec_reg_affects_fan_cache(reg.addr) &&
 		    atomic_read_acquire(&ctx->fan_touched) == 0) {
 			atomic_inc(&uwcc_fan_writers);
-			if (atomic_cmpxchg(&ctx->fan_touched, 0, 1) != 0)
+			if (atomic_cmpxchg(&ctx->fan_touched, 0, 1) == 0)
+				claimed_fan_writer = true;
+			else
 				atomic_dec(&uwcc_fan_writers);
+		}
+		ret = uwcc_rs_ioctl_ec_write(&reg, writable, sys_admin);
+		if (ret != 0 && claimed_fan_writer) {
+			atomic_set(&ctx->fan_touched, 0);
+			if (atomic_dec_and_test(&uwcc_fan_writers))
+				uwcc_acpi_restore_fan_auto_if_idle();
 		}
 		return ret;
 	}
@@ -1472,6 +1488,8 @@ int uwcc_acpi_init(struct uwcc_acpi_caps *out_caps)
 		flags |= UWCC_FLAG_HAS_PWBT;
 	if (uwcc_has_pwdb)
 		flags |= UWCC_FLAG_HAS_PWDB;
+	if (uwcc_has_pwbt || uwcc_has_pwdb)
+		flags |= UWCC_FLAG_GPU_POWER_EIGHTH_WATTS;
 
 	/* Discover NVIDIA DDS / Parade PS8461E MUX device (MXDS + MXDM) */
 	uwcc_mux_handle = NULL;
