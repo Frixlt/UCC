@@ -1251,8 +1251,27 @@ impl LiveUccdBackend {
                 repair_ok = false;
             }
         }
+        let mut reconcile_charging_profile = latest.profile.clone();
+        {
+            let committed = self.lock_mutex(&self.charging_commit_state);
+            if committed.start_seq > latest.charging_op_seqs.start {
+                reconcile_charging_profile.charging.start_threshold = None;
+            }
+            if committed.end_seq > latest.charging_op_seqs.end {
+                reconcile_charging_profile.charging.end_threshold = None;
+            }
+            if committed.charge_type_seq > latest.charging_op_seqs.charge_type {
+                reconcile_charging_profile.charging.charge_type = None;
+            }
+            if committed.charging_profile_seq > latest.charging_op_seqs.profile {
+                reconcile_charging_profile.charging.charging_profile = None;
+            }
+            if committed.charging_priority_seq > latest.charging_op_seqs.priority {
+                reconcile_charging_profile.charging.charging_priority = None;
+            }
+        }
         if self
-            .apply_charging_settings_checked(&latest.profile, None, None)
+            .apply_charging_settings_checked(&reconcile_charging_profile, None, None)
             .is_err()
         {
             repair_ok = false;
@@ -2901,6 +2920,11 @@ impl LiveUccdBackend {
                 hw_brightness,
                 hw_webcam,
                 hw_dynamic_boost,
+                charging_op_seqs: undo
+                    .charging_rb
+                    .as_ref()
+                    .map(super::display_gpu::ChargingRollback::committed_op_seqs)
+                    .unwrap_or_default(),
             });
             self.prune_managed_in_flight_charging_baselines(&committed_profile, tx_id);
             self.invalidate_nvml_power_caches();

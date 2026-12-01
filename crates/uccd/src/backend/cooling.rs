@@ -1973,7 +1973,10 @@ pub async fn run_water_cooler_ble_loop(
                     connect_since = None;
                 }
                 Err(_) => {
-                    warn!("BLE water cooler discover_and_connect timed out after 15s");
+                    warn!(
+                        "BLE water cooler discover_and_connect timed out after {}s",
+                        BLE_DISCOVER_CONNECT_TIMEOUT.as_secs()
+                    );
                     connect_since = None;
                 }
             }
