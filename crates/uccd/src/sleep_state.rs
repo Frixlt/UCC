@@ -5,14 +5,19 @@
 //! Ported from `uccd/inc/SleepState.hpp`. The directory (`0700`) and file (`0600`) must be owned
 //! by `owner_uid` (`0` in production); `uccd` never trusts a user-owned snapshot.
 
+use nix::errno::Errno;
+use nix::fcntl::{openat, renameat, OFlag};
 use nix::libc;
-use nix::sys::stat::fstat;
+use nix::sys::stat::{fchmod, fstat, Mode};
+use nix::unistd::{close, unlinkat, UnlinkatFlags};
 use serde::{Deserialize, Serialize};
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::ffi::OsStr;
+use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const DEFAULT_SLEEP_STATE_PATH: &str = "/run/ucc/sleep-state.json";
 const MAX_SLEEP_SNAPSHOT_BYTES: u64 = 4096;
@@ -74,33 +79,52 @@ impl SleepStateStore {
         &self.path
     }
 
-    fn open_verified_file(&self) -> Result<Option<File>, String> {
-        if let Err(err) = fs::symlink_metadata(&self.path) {
-            if err.kind() == std::io::ErrorKind::NotFound {
-                return Ok(None);
+    fn file_name(&self) -> Result<&OsStr, String> {
+        self.path
+            .file_name()
+            .ok_or_else(|| "Invalid sleep snapshot path".to_string())
+    }
+
+    fn open_verified_file_in_dir(&self, dir_file: &File) -> Result<Option<File>, String> {
+        let name = self.file_name()?;
+        let raw_fd = match openat(
+            Some(dir_file.as_raw_fd()),
+            name,
+            OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(Errno::ENOENT) => return Ok(None),
+            Err(_) => return Err("Cannot open sleep snapshot".to_string()),
+        };
+
+        let st = match fstat(raw_fd) {
+            Ok(st) => st,
+            Err(_) => {
+                let _ = close(raw_fd);
+                return Err("Cannot stat sleep snapshot".to_string());
             }
-            return Err("Cannot inspect sleep snapshot".to_string());
-        }
-        self.verify_directory(false)?;
-
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&self.path)
-            .map_err(|_| "Cannot open sleep snapshot".to_string())?;
-
-        let st = fstat(file.as_raw_fd()).map_err(|_| "Cannot stat sleep snapshot".to_string())?;
+        };
         let is_reg = (st.st_mode & libc::S_IFMT) == libc::S_IFREG;
         let bad_perms = (st.st_mode & 0o077) != 0;
         let size = u64::try_from(st.st_size).unwrap_or(u64::MAX);
         if !is_reg || st.st_uid != self.owner_uid || bad_perms || size > MAX_SLEEP_SNAPSHOT_BYTES {
+            let _ = close(raw_fd);
             return Err("Unsafe sleep snapshot ownership, permissions or size".to_string());
         }
-        Ok(Some(file))
+        let file = OpenOptions::new()
+            .read(true)
+            .open(format!("/proc/self/fd/{raw_fd}"))
+            .map_err(|_| "Cannot open sleep snapshot".to_string());
+        let _ = close(raw_fd);
+        Ok(Some(file?))
     }
 
     pub fn load(&self) -> Result<Option<SleepState>, String> {
-        let Some(file) = self.open_verified_file()? else {
+        let Some(dir_file) = self.open_verified_directory(false)? else {
+            return Ok(None);
+        };
+        let Some(file) = self.open_verified_file_in_dir(&dir_file)? else {
             return Ok(None);
         };
 
@@ -126,24 +150,16 @@ impl SleepStateStore {
     }
 
     pub fn save(&self, state: &SleepState) -> Result<(), String> {
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
         if !SleepState::valid_mode(&state.manual_mode) {
             return Err("Invalid manual power mode".to_string());
         }
-        self.verify_directory(true)?;
-        let _ = self.open_verified_file()?;
-
-        let parent = self
-            .path
-            .parent()
-            .ok_or_else(|| "Invalid sleep snapshot path".to_string())?;
-        let tmp_path = parent.join(format!(
-            ".sleep-state.tmp.{}.{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let dir_file = self
+            .open_verified_directory(true)?
+            .ok_or_else(|| "Cannot open sleep snapshot directory".to_string())?;
+        let dir_fd = dir_file.as_raw_fd();
+        let _ = self.open_verified_file_in_dir(&dir_file)?;
+        let target_name = self.file_name()?;
 
         let payload = SleepStatePayload {
             version: 1,
@@ -154,35 +170,73 @@ impl SleepStateStore {
         let bytes =
             serde_json::to_vec(&payload).map_err(|_| "Cannot encode sleep snapshot".to_string())?;
 
-        let mut tmp: File = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
-            .open(&tmp_path)
-            .map_err(|_| "Cannot create private sleep snapshot".to_string())?;
+        let (tmp_name, raw_fd) = loop {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = format!(
+                ".sleep-state.tmp.{}.{}.{}",
+                std::process::id(),
+                seq,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            );
+            match openat(
+                Some(dir_fd),
+                candidate.as_str(),
+                OFlag::O_WRONLY
+                    | OFlag::O_CREAT
+                    | OFlag::O_EXCL
+                    | OFlag::O_CLOEXEC
+                    | OFlag::O_NOFOLLOW,
+                Mode::from_bits_truncate(0o600),
+            ) {
+                Ok(fd) => break (candidate, fd),
+                Err(Errno::EEXIST) => continue,
+                Err(_) => return Err("Cannot create private sleep snapshot".to_string()),
+            }
+        };
 
-        if let Err(err) = tmp.write_all(&bytes).and_then(|_| tmp.sync_all()) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!("Cannot save sleep snapshot: {err}"));
+        let write_res: Result<(), String> = (|| {
+            let mut tmp = OpenOptions::new()
+                .write(true)
+                .open(format!("/proc/self/fd/{raw_fd}"))
+                .map_err(|e| format!("Cannot save sleep snapshot: {e}"))?;
+            tmp.write_all(&bytes)
+                .and_then(|_| tmp.sync_all())
+                .map_err(|e| format!("Cannot save sleep snapshot: {e}"))?;
+            Ok(())
+        })();
+        let _ = close(raw_fd);
+
+        if let Err(err) = write_res {
+            let _ = unlinkat(Some(dir_fd), tmp_name.as_str(), UnlinkatFlags::NoRemoveDir);
+            return Err(err);
         }
-        drop(tmp);
 
-        if let Err(err) = fs::rename(&tmp_path, &self.path) {
-            let _ = fs::remove_file(&tmp_path);
+        if let Err(err) = renameat(Some(dir_fd), tmp_name.as_str(), Some(dir_fd), target_name) {
+            let _ = unlinkat(Some(dir_fd), tmp_name.as_str(), UnlinkatFlags::NoRemoveDir);
             return Err(format!("Cannot commit sleep snapshot: {err}"));
         }
+        let _ = dir_file.sync_all();
         Ok(())
     }
 
     pub fn clear(&self) -> Result<(), String> {
-        if self.open_verified_file()?.is_none() {
+        let Some(dir_file) = self.open_verified_directory(false)? else {
+            return Ok(());
+        };
+        if self.open_verified_file_in_dir(&dir_file)?.is_none() {
             return Ok(());
         }
-        fs::remove_file(&self.path).map_err(|_| "Cannot remove sleep snapshot".to_string())
+        let name = self.file_name()?;
+        match unlinkat(Some(dir_file.as_raw_fd()), name, UnlinkatFlags::NoRemoveDir) {
+            Ok(()) | Err(Errno::ENOENT) => Ok(()),
+            Err(_) => Err("Cannot remove sleep snapshot".to_string()),
+        }
     }
 
-    fn verify_directory(&self, create: bool) -> Result<(), String> {
+    fn open_verified_directory(&self, create: bool) -> Result<Option<File>, String> {
         let dir = self
             .path
             .parent()
@@ -196,23 +250,36 @@ impl SleepStateStore {
                 }
             }
         }
-        let mut meta =
-            fs::symlink_metadata(dir).map_err(|_| "Unsafe sleep snapshot directory".to_string())?;
-        if !meta.file_type().is_dir() || meta.uid() != self.owner_uid || (meta.mode() & 0o022) != 0
+        let dir_file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(dir)
+        {
+            Ok(f) => f,
+            Err(err) if !create && err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err("Unsafe sleep snapshot directory".to_string()),
+        };
+        let mut st = fstat(dir_file.as_raw_fd())
+            .map_err(|_| "Unsafe sleep snapshot directory".to_string())?;
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+            || st.st_uid != self.owner_uid
+            || (st.st_mode & 0o022) != 0
         {
             return Err("Unsafe sleep snapshot directory".to_string());
         }
-        if create && (meta.mode() & 0o077) != 0 {
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+        if create && (st.st_mode & 0o077) != 0 {
+            fchmod(dir_file.as_raw_fd(), Mode::from_bits_truncate(0o700))
                 .map_err(|_| "Unsafe sleep snapshot directory".to_string())?;
-            meta = fs::symlink_metadata(dir)
+            st = fstat(dir_file.as_raw_fd())
                 .map_err(|_| "Unsafe sleep snapshot directory".to_string())?;
         }
-        if !meta.file_type().is_dir() || meta.uid() != self.owner_uid || (meta.mode() & 0o077) != 0
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+            || st.st_uid != self.owner_uid
+            || (st.st_mode & 0o077) != 0
         {
             return Err("Unsafe sleep snapshot directory".to_string());
         }
-        Ok(())
+        Ok(Some(dir_file))
     }
 }
 
@@ -246,7 +313,13 @@ pub fn prepare_sleep(store: &SleepStateStore, ops: &dyn SleepOperations) -> Resu
     let mut state = ops.capture_runtime_state()?;
     state.was_active = true;
     store.save(&state)?;
-    ops.stop_daemon()
+    if let Err(err) = ops.stop_daemon() {
+        if matches!(ops.is_daemon_active(), Ok(true)) {
+            let _ = store.clear();
+        }
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Runs `prepare_sleep` and invokes `restore_ec` ONLY when `prepare_sleep` (including `stop_daemon`)

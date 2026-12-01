@@ -1399,7 +1399,7 @@
       "wave": "V5",
       "title": "Проверить настоящую водянку: initial connect, disconnect, disable/enable, power cycle, manual/auto, отсутствие скачка на неподдержанный режим.",
       "status": "done",
-      "status_basis": "Live physical CoolingSystem LCT22002 (DE:C9:A0:A9:FC:84) verified in Stage 2B on 66b6b50: initial connect (fanSpeed=7, pumpLevel=2), manual fan=50/pump=3, invalid pump=99 rejected (false, pump unchanged), SetWaterCoolerAutoControl(true), EnableWaterCooler(false) disconnect, EnableWaterCooler(true) reconnect, and original state restore.",
+      "status_basis": "Live physical CoolingSystem LCT22002 (<redacted-ble-mac>) verified in Stage 2B on 66b6b50: initial connect (fanSpeed=7, pumpLevel=2), manual fan=50/pump=3, invalid pump=99 rejected (false, pump unchanged), SetWaterCoolerAutoControl(true), EnableWaterCooler(false) disconnect, EnableWaterCooler(true) reconnect, and original state restore.",
       "suggested_role": null,
       "assigned_agent_id": null,
       "depends_on": [],
@@ -1410,7 +1410,7 @@
       "implementation_sha": "66b6b50",
       "r1_review": "passed",
       "r2_evidence": [
-        "Stage 2B live LCT22002 DE:C9:A0:A9:FC:84 BLE cooler verification (ALL_STAGE2B_HW_PASSED)"
+        "Stage 2B live LCT22002 <redacted-ble-mac> BLE cooler verification (ALL_STAGE2B_HW_PASSED)"
       ],
       "integration_sha": "66b6b50",
       "children": [],

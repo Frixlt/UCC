@@ -14,6 +14,7 @@ use crate::transport::LightingError;
 #[cfg(target_os = "linux")]
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::sync::{Arc, Mutex};
@@ -25,6 +26,9 @@ pub const DEFAULT_DEV_ROOT: &str = "/dev";
 
 /// Maximum HID feature report payload length representable by Linux 14-bit `_IOC_SIZEBITS`.
 pub const HIDRAW_MAX_FEATURE_REPORT_LEN: usize = 0x3FFF;
+
+#[cfg(target_os = "linux")]
+const MAX_IOCTL_EINTR_RETRIES: usize = 8;
 
 const IOC_WRITE: u32 = 1;
 const IOC_READ: u32 = 2;
@@ -180,6 +184,61 @@ pub fn parse_hid_report_descriptor_usage_page(descriptor: &[u8]) -> Option<u16> 
     select_best_usage_page(&pages)
 }
 
+pub(crate) const MAX_SYSFS_DESCRIPTOR_BYTES: usize = 4096;
+pub(crate) const MAX_SYSFS_UEVENT_BYTES: usize = 4096;
+pub(crate) const MAX_SYSFS_SHORT_ATTR_BYTES: usize = 64;
+
+/// Reads a sysfs attribute file safely with `O_NOFOLLOW | O_CLOEXEC`, regular-file verification,
+/// `/sys/` containment verification for the default sysfs root, and a strict byte limit.
+pub(crate) fn read_sysfs_attr_bounded(
+    path: &Path,
+    sysfs_root: &Path,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+            .ok()?
+    };
+    #[cfg(not(unix))]
+    let file = fs::File::open(path).ok()?;
+
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+
+    #[cfg(target_os = "linux")]
+    if sysfs_root == Path::new(DEFAULT_SYSFS_HIDRAW_ROOT) {
+        use std::os::unix::io::AsRawFd;
+        let fd_link = format!("/proc/self/fd/{}", file.as_raw_fd());
+        let resolved = fs::read_link(fd_link).ok()?;
+        if !resolved.starts_with("/sys/") {
+            return None;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = sysfs_root;
+
+    let mut buf = Vec::new();
+    file.take(max_bytes as u64 + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() > max_bytes {
+        return None;
+    }
+    Some(buf)
+}
+
+pub(crate) fn read_sysfs_attr_string_bounded(
+    path: &Path,
+    sysfs_root: &Path,
+    max_bytes: usize,
+) -> Option<String> {
+    String::from_utf8(read_sysfs_attr_bounded(path, sysfs_root, max_bytes)?).ok()
+}
+
 /// Reads and parses ALL HID report descriptor usage pages from sysfs
 /// (`{sysfs_hidraw_root}/{hidraw_name}/device/report_descriptor`).
 ///
@@ -195,7 +254,7 @@ pub fn read_sysfs_hidraw_usage_pages(
         .join(hidraw_name)
         .join("device")
         .join("report_descriptor");
-    let bytes = fs::read(desc_path).ok()?;
+    let bytes = read_sysfs_attr_bounded(&desc_path, sysfs_hidraw_root, MAX_SYSFS_DESCRIPTOR_BYTES)?;
     Some(parse_hid_report_descriptor_usage_pages(&bytes))
 }
 
@@ -224,7 +283,9 @@ pub fn read_sysfs_hidraw_version_number(
         device_dir.join("bcdDevice"),
     ];
     for path in candidates {
-        if let Ok(raw) = fs::read_to_string(&path) {
+        if let Some(raw) =
+            read_sysfs_attr_string_bounded(&path, sysfs_hidraw_root, MAX_SYSFS_SHORT_ATTR_BYTES)
+        {
             if let Ok(ver) = u16::from_str_radix(raw.trim(), 16) {
                 return Some(ver);
             }
@@ -351,19 +412,31 @@ impl HidrawDeviceTransport {
             )));
         }
         // Verify VID/PID via HIDIOCGRAWINFO immediately after open to prevent hot-swap confusion.
-        let mut info = HidrawDevinfo::default();
-        // SAFETY: `file` is a validated `/dev/hidraw*` character device descriptor and
-        // `HIDIOCGRAWINFO` writes a `HidrawDevinfo` struct into `info`.
-        let ret = unsafe {
-            libc::ioctl(
-                file.as_raw_fd(),
-                HIDIOCGRAWINFO as libc::Ioctl,
-                &mut info as *mut HidrawDevinfo,
-            )
+        let mut attempt = 0usize;
+        let info = loop {
+            let mut info = HidrawDevinfo::default();
+            // SAFETY: `file` is a validated `/dev/hidraw*` character device descriptor and
+            // `HIDIOCGRAWINFO` writes a `HidrawDevinfo` struct into `info`.
+            let ret = unsafe {
+                libc::ioctl(
+                    file.as_raw_fd(),
+                    HIDIOCGRAWINFO as libc::Ioctl,
+                    &mut info as *mut HidrawDevinfo,
+                )
+            };
+            if ret >= 0 {
+                break info;
+            }
+            let err = std::io::Error::last_os_error();
+            if (err.kind() == std::io::ErrorKind::Interrupted
+                || err.raw_os_error() == Some(libc::EINTR))
+                && attempt < MAX_IOCTL_EINTR_RETRIES
+            {
+                attempt += 1;
+                continue;
+            }
+            return Err(LightingError::Io(err));
         };
-        if ret < 0 {
-            return Err(LightingError::Io(std::io::Error::last_os_error()));
-        }
         let actual_vid = info.vendor as u16;
         let actual_pid = info.product as u16;
         let expected_id = self
@@ -374,9 +447,12 @@ impl HidrawDeviceTransport {
             .copied()
             .or_else(|| {
                 let uevent_path = self.sysfs_hidraw_root.join(name).join("device/uevent");
-                fs::read_to_string(uevent_path)
-                    .ok()
-                    .and_then(|u| parse_hid_id_from_uevent(&u))
+                read_sysfs_attr_string_bounded(
+                    &uevent_path,
+                    &self.sysfs_hidraw_root,
+                    MAX_SYSFS_UEVENT_BYTES,
+                )
+                .and_then(|u| parse_hid_id_from_uevent(&u))
             });
         let Some((expected_vid, expected_pid)) = expected_id else {
             return Err(LightingError::Io(std::io::Error::new(
@@ -446,7 +522,11 @@ impl HidDeviceTransport for HidrawDeviceTransport {
         let mut discovered_ids = BTreeMap::new();
         for name in hidraw_names {
             let uevent_path = self.sysfs_hidraw_root.join(&name).join("device/uevent");
-            let Ok(uevent) = fs::read_to_string(&uevent_path) else {
+            let Some(uevent) = read_sysfs_attr_string_bounded(
+                &uevent_path,
+                &self.sysfs_hidraw_root,
+                MAX_SYSFS_UEVENT_BYTES,
+            ) else {
                 continue;
             };
             let Some((vendor_id, product_id)) = parse_hid_id_from_uevent(&uevent) else {
@@ -494,22 +574,34 @@ impl HidDeviceTransport for HidrawDeviceTransport {
             Vec::new()
         };
         self.with_hidraw_file(path, |file| {
-            // Re-initialize from `report` before each attempt because `HIDIOCSFEATURE`
-            // uses `_IOC_RDWR` and the kernel may mutate the buffer on a failed attempt.
-            let ptr = if total_len > stack_buf.len() {
-                heap_buf[0] = 0x00;
-                heap_buf[1..total_len].copy_from_slice(report);
-                heap_buf.as_mut_ptr()
-            } else {
-                stack_buf[0] = 0x00;
-                stack_buf[1..total_len].copy_from_slice(report);
-                stack_buf.as_mut_ptr()
-            };
-            // SAFETY: `file` is a validated `/dev/hidraw*` character device descriptor,
-            // `req` is `HIDIOCSFEATURE(total_len)`, and `ptr` points to `total_len` valid bytes.
-            let ret = unsafe { libc::ioctl(file.as_raw_fd(), req as libc::Ioctl, ptr) };
-            if ret < 0 {
-                return Err(LightingError::Io(std::io::Error::last_os_error()));
+            let mut attempt = 0usize;
+            loop {
+                // Re-initialize from `report` before each attempt because `HIDIOCSFEATURE`
+                // uses `_IOC_RDWR` and the kernel may mutate the buffer on a failed attempt.
+                let ptr = if total_len > stack_buf.len() {
+                    heap_buf[0] = 0x00;
+                    heap_buf[1..total_len].copy_from_slice(report);
+                    heap_buf.as_mut_ptr()
+                } else {
+                    stack_buf[0] = 0x00;
+                    stack_buf[1..total_len].copy_from_slice(report);
+                    stack_buf.as_mut_ptr()
+                };
+                // SAFETY: `file` is a validated `/dev/hidraw*` character device descriptor,
+                // `req` is `HIDIOCSFEATURE(total_len)`, and `ptr` points to `total_len` valid bytes.
+                let ret = unsafe { libc::ioctl(file.as_raw_fd(), req as libc::Ioctl, ptr) };
+                if ret >= 0 {
+                    break;
+                }
+                let err = std::io::Error::last_os_error();
+                if (err.kind() == std::io::ErrorKind::Interrupted
+                    || err.raw_os_error() == Some(libc::EINTR))
+                    && attempt < MAX_IOCTL_EINTR_RETRIES
+                {
+                    attempt += 1;
+                    continue;
+                }
+                return Err(LightingError::Io(err));
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
             Ok(())
@@ -563,16 +655,35 @@ impl HidDeviceTransport for HidrawDeviceTransport {
         })?;
         self.with_hidraw_file(path, |file| {
             let mut buf = vec![0u8; len];
-            buf[0] = 0x00;
-            // SAFETY: `file` is a validated `/dev/hidraw*` character device descriptor,
-            // `req` is `HIDIOCGFEATURE(len)`, and `buf` is a valid mutable byte buffer of `len` bytes.
-            let ret =
-                unsafe { libc::ioctl(file.as_raw_fd(), req as libc::Ioctl, buf.as_mut_ptr()) };
-            if ret < 0 {
-                return Err(LightingError::Io(std::io::Error::last_os_error()));
+            let mut attempt = 0usize;
+            let ret = loop {
+                buf.fill(0);
+                buf[0] = 0x00;
+                // SAFETY: `file` is a validated `/dev/hidraw*` character device descriptor,
+                // `req` is `HIDIOCGFEATURE(len)`, and `buf` is a valid mutable byte buffer of `len` bytes.
+                let ret =
+                    unsafe { libc::ioctl(file.as_raw_fd(), req as libc::Ioctl, buf.as_mut_ptr()) };
+                if ret >= 0 {
+                    break ret;
+                }
+                let err = std::io::Error::last_os_error();
+                if (err.kind() == std::io::ErrorKind::Interrupted
+                    || err.raw_os_error() == Some(libc::EINTR))
+                    && attempt < MAX_IOCTL_EINTR_RETRIES
+                {
+                    attempt += 1;
+                    continue;
+                }
+                return Err(LightingError::Io(err));
+            };
+            if ret == 0 {
+                return Err(LightingError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "empty HID feature report",
+                )));
             }
             let received = (ret as usize).min(len);
-            buf[received..].fill(0);
+            buf.truncate(received);
             Ok(buf)
         })
     }
@@ -603,5 +714,36 @@ impl HidDeviceTransport for HidrawDeviceTransport {
 
     fn requires_explicit_interface_metadata(&self) -> bool {
         true
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_sysfs_attr_bounded_rejects_symlinks_and_oversized_files() {
+        let base = std::env::temp_dir().join(format!(
+            "ucc_lighting_sysfs_attr_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let target = base.join("target");
+        fs::write(&target, "0001").unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(read_sysfs_attr_bounded(&link, &base, MAX_SYSFS_SHORT_ATTR_BYTES).is_none());
+
+        let big = base.join("big");
+        fs::write(&big, vec![b'a'; MAX_SYSFS_SHORT_ATTR_BYTES + 1]).unwrap();
+        assert!(read_sysfs_attr_bounded(&big, &base, MAX_SYSFS_SHORT_ATTR_BYTES).is_none());
+
+        assert_eq!(
+            read_sysfs_attr_string_bounded(&target, &base, MAX_SYSFS_SHORT_ATTR_BYTES).as_deref(),
+            Some("0001")
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 }

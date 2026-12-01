@@ -11,10 +11,15 @@ Type=simple
 ExecStart=/usr/bin/ucc-session-agent
 Restart=on-failure
 RestartSec=3s
+# PrivateTmp=yes is intentionally omitted: isolating /tmp hides /tmp/.X11-unix/X*
+# needed by display helpers on X11/XWayland and fails without unprivileged user namespaces.
 NoNewPrivileges=yes
-PrivateTmp=yes
 LockPersonality=yes
 RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
 
 [Install]
 WantedBy=graphical-session.target

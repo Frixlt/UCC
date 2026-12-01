@@ -4,24 +4,63 @@ use std::process::Command;
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Barrier, Mutex},
+    sync::{Arc, Barrier, Mutex, OnceLock},
 };
 use ucc_hardware::{set_uniwill_tdp, MockHardwareIo, NvidiaPowerGuard, NvmlWrapper, SysfsRoot};
 
+fn write_cached_so(dst: &Path, bytes: &[u8]) {
+    std::fs::write(dst, bytes).expect("failed to write cached mock .so");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dst, std::fs::Permissions::from_mode(0o755))
+            .expect("failed to set executable permissions on mock .so");
+    }
+}
+
 static TEST_MUTEX: Mutex<()> = Mutex::new(());
+static STAND_NVML_SO: OnceLock<Vec<u8>> = OnceLock::new();
+static OPEN_ANCESTOR_SO: OnceLock<Vec<u8>> = OnceLock::new();
 
 fn compile_stand_nvml(dir: &Path) -> PathBuf {
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let src = manifest_dir.join("../../stand-fixtures/nvml.c");
+    let cached_bytes = STAND_NVML_SO.get_or_init(|| {
+        let cache_dir = tempfile::tempdir().unwrap();
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let src = manifest_dir.join("../../stand-fixtures/nvml.c");
+        let so_path = cache_dir.path().join("libnvidia-ml.so.1");
+        let status = Command::new("cc")
+            .args(["-shared", "-fPIC"])
+            .arg(&src)
+            .arg("-o")
+            .arg(&so_path)
+            .status()
+            .expect("cc must be available");
+        assert!(status.success(), "failed to compile stand-fixtures/nvml.c");
+        std::fs::read(&so_path).expect("failed to read compiled mock .so")
+    });
     let so_path = dir.join("libnvidia-ml.so.1");
-    let status = Command::new("cc")
-        .args(["-shared", "-fPIC"])
-        .arg(&src)
-        .arg("-o")
-        .arg(&so_path)
-        .status()
-        .expect("cc must be available");
-    assert!(status.success(), "failed to compile stand-fixtures/nvml.c");
+    write_cached_so(&so_path, cached_bytes);
+    so_path
+}
+
+fn compile_open_ancestor(dir: &Path) -> PathBuf {
+    let cached_bytes = OPEN_ANCESTOR_SO.get_or_init(|| {
+        let cache_dir = tempfile::tempdir().unwrap();
+        let src =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extra-fixtures/open-ancestor.c");
+        let so_path = cache_dir.path().join("open-ancestor.so");
+        let cc_status = Command::new("cc")
+            .args(["-shared", "-fPIC"])
+            .arg(&src)
+            .args(["-ldl", "-o"])
+            .arg(&so_path)
+            .status()
+            .expect("cc must be available");
+        assert!(cc_status.success(), "failed to compile open-ancestor.c");
+        std::fs::read(&so_path).expect("failed to read compiled mock .so")
+    });
+    let so_path = dir.join("open-ancestor.so");
+    write_cached_so(&so_path, cached_bytes);
     so_path
 }
 
@@ -52,7 +91,8 @@ fn nvml_index_order_is_not_an_environment_override() {
     assert!(std::env::var_os("UCC_AUDIT_REVERSED_NVML_INDEX").is_none());
     std::env::set_var("UCC_E1_FIXTURE_REVERSED_ORDER", "1");
     let wrapper =
-        NvmlWrapper::with_library_path(NvidiaPowerGuard::new(dir.path()), &so_path).unwrap();
+        unsafe { NvmlWrapper::with_library_path(NvidiaPowerGuard::new(dir.path()), &so_path) }
+            .unwrap();
     let _ = wrapper.get_telemetry(0);
     std::env::remove_var("UCC_E1_FIXTURE_REVERSED_ORDER");
     assert_eq!(unsafe { count() }, 0, "handle requested for suspended BDF");
@@ -71,7 +111,8 @@ fn concurrent_first_queries_leave_no_nvml_initialization_reference() {
     let dir = tempfile::tempdir().unwrap();
     let status = gpu(dir.path(), "0000:02:00.0", "suspended");
     let wrapper = Arc::new(
-        NvmlWrapper::with_library_path(NvidiaPowerGuard::new(dir.path()), &so_path).unwrap(),
+        unsafe { NvmlWrapper::with_library_path(NvidiaPowerGuard::new(dir.path()), &so_path) }
+            .unwrap(),
     );
     fs::write(status, "active").unwrap();
     std::env::set_var("UCC_E1_FIXTURE_SLOW_INIT", "1");
@@ -115,17 +156,7 @@ fn ancestor_replacement_cannot_truncate_an_external_file() {
     let _lock = TEST_MUTEX.lock().unwrap();
     if std::env::var_os("UCC_PRELOAD_CHILD").is_none() {
         let preload_dir = tempfile::tempdir().unwrap();
-        let src =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extra-fixtures/open-ancestor.c");
-        let so_path = preload_dir.path().join("open-ancestor.so");
-        let cc_status = Command::new("cc")
-            .args(["-shared", "-fPIC"])
-            .arg(&src)
-            .args(["-ldl", "-o"])
-            .arg(&so_path)
-            .status()
-            .expect("cc must be available");
-        assert!(cc_status.success(), "failed to compile open-ancestor.c");
+        let so_path = compile_open_ancestor(preload_dir.path());
 
         let exe = std::env::current_exe().unwrap();
         let status = Command::new(exe)

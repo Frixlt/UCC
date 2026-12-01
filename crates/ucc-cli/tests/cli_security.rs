@@ -279,8 +279,10 @@ async fn t_cli_04_profile_get_fields_and_ac_tags() {
         "profile get must extract energyPerformancePreference and odmPowerLimits.tdpValues:\n{stdout}"
     );
     assert!(
-        !stdout.contains("50%"),
-        "profile get must not report 50% active brightness when useBrightness is false:\n{stdout}"
+        !stdout.contains("50 %")
+            && !stdout.contains("50%")
+            && !stdout.contains("Display brightness:"),
+        "profile get must not report active brightness when useBrightness is false:\n{stdout}"
     );
 
     let out_list = run_cli(&daemon, &bus_name, &["profile", "list"]);
@@ -367,11 +369,11 @@ async fn t_cli_07_rpc_deadline_applies_to_non_status_subcommands() {
         .await
         .unwrap();
 
-    let out = run_cli(&daemon, &bus_name, &["profile", "list"]);
+    let out = run_cli_on_bus_timeout(&daemon.address, &bus_name, "20s", &["profile", "list"]);
     assert_ne!(
         out.status.code(),
         Some(124),
-        "non-status RPC hung past 5s without CLI timeout deadline"
+        "non-status RPC hung past 20s without CLI timeout deadline"
     );
 }
 

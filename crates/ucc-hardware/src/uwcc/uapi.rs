@@ -46,6 +46,7 @@ pub const UWCC_FLAG_HAS_HWMON: u32 = 1 << 4;
 pub const UWCC_FLAG_HAS_PWBT: u32 = 1 << 5;
 pub const UWCC_FLAG_HAS_PWDB: u32 = 1 << 6;
 pub const UWCC_FLAG_HAS_MUX: u32 = 1 << 7;
+pub const UWCC_FLAG_GPU_POWER_EIGHTH_WATTS: u32 = 1 << 8;
 
 /// Operations for `UWCC_IOC_GPU_POWER` (NVIDIA NPCF `PWBT` / `PWDB`).
 pub const UWCC_GPU_POWER_OP_BASE_TGP: u32 = 1;
@@ -416,9 +417,9 @@ impl UwccTransport for UwccDevice {
     }
 
     fn pwup(&self, enable: bool, level: u32) -> Result<(), PlatformError> {
-        if level > UWCC_PWUP_MAX_LEVEL || (!enable && level != 0) {
+        if level > UWCC_PWUP_MAX_LEVEL || (!enable && level != 0) || (enable && level == 0) {
             return Err(PlatformError::InvalidArgument(
-                "PWUP level must be 0..=7 (and 0 when disabled)",
+                "PWUP level must be 1..=7 when enabled (and 0 when disabled)",
             ));
         }
         let mut payload = UwccPwup {
@@ -432,8 +433,8 @@ impl UwccTransport for UwccDevice {
 
     fn set_gpu_power(&self, op: u32, value: u32) -> Result<(), PlatformError> {
         match op {
-            UWCC_GPU_POWER_OP_BASE_TGP if value <= 300 => {}
-            UWCC_GPU_POWER_OP_DYNAMIC_BOOST if value <= 100 => {}
+            UWCC_GPU_POWER_OP_BASE_TGP if value <= 2400 => {}
+            UWCC_GPU_POWER_OP_DYNAMIC_BOOST if value <= 800 => {}
             _ => {
                 return Err(PlatformError::InvalidArgument(
                     "Invalid NVIDIA NPCF GPU power operation or watt bound",
@@ -599,7 +600,8 @@ impl MockUwccTransport {
                     | UWCC_FLAG_HAS_HWMON
                     | UWCC_FLAG_HAS_PWBT
                     | UWCC_FLAG_HAS_PWDB
-                    | UWCC_FLAG_HAS_MUX,
+                    | UWCC_FLAG_HAS_MUX
+                    | UWCC_FLAG_GPU_POWER_EIGHTH_WATTS,
             }),
             regs: Mutex::new(BTreeMap::new()),
             smrw_table: Mutex::new(BTreeMap::new()),
@@ -774,9 +776,9 @@ impl UwccTransport for MockUwccTransport {
         if !self.is_available() || self.fail_writes.load(Ordering::SeqCst) {
             return Err(PlatformError::Unavailable);
         }
-        if level > UWCC_PWUP_MAX_LEVEL || (!enable && level != 0) {
+        if level > UWCC_PWUP_MAX_LEVEL || (!enable && level != 0) || (enable && level == 0) {
             return Err(PlatformError::InvalidArgument(
-                "PWUP level must be 0..=7 (and 0 when disabled)",
+                "PWUP level must be 1..=7 when enabled (and 0 when disabled)",
             ));
         }
         self.journal
@@ -791,8 +793,8 @@ impl UwccTransport for MockUwccTransport {
             return Err(PlatformError::Unavailable);
         }
         match op {
-            UWCC_GPU_POWER_OP_BASE_TGP if value <= 300 => {}
-            UWCC_GPU_POWER_OP_DYNAMIC_BOOST if value <= 100 => {}
+            UWCC_GPU_POWER_OP_BASE_TGP if value <= 2400 => {}
+            UWCC_GPU_POWER_OP_DYNAMIC_BOOST if value <= 800 => {}
             _ => {
                 return Err(PlatformError::InvalidArgument(
                     "Invalid NVIDIA NPCF GPU power operation or watt bound",
@@ -852,7 +854,11 @@ mod tests {
     #[test]
     fn mock_uwcc_transport_pwup_validates_0_to_7() {
         let transport = MockUwccTransport::new();
-        for level in 0..=UWCC_PWUP_MAX_LEVEL {
+        assert!(matches!(
+            transport.pwup(true, 0),
+            Err(PlatformError::InvalidArgument(_))
+        ));
+        for level in 1..=UWCC_PWUP_MAX_LEVEL {
             transport
                 .pwup(true, level)
                 .unwrap_or_else(|e| panic!("level {level} should succeed: {e}"));

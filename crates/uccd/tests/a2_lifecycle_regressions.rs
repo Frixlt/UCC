@@ -514,3 +514,728 @@ fn wakeup_policy_rejects_double_slash_curdir_and_parentdir_traversal() {
     );
     assert_eq!(sysfs.read(&valid_node).unwrap().trim(), "enabled");
 }
+
+#[test]
+fn windows_service_interrogate_clears_stale_exit_code_after_restart() {
+    use uccd::windows_service::{
+        MockServiceStatusReporter, ServiceControl, ServiceLifecycle, ServiceState,
+        WindowsServiceConfig,
+    };
+
+    let mut lc = ServiceLifecycle::new(
+        WindowsServiceConfig::default(),
+        MockServiceStatusReporter::new(),
+    );
+    lc.begin_start().unwrap();
+    lc.mark_running().unwrap();
+    lc.begin_stop().unwrap();
+    lc.mark_stopped(1067).unwrap();
+
+    // Stopped state preserves non-zero exit code on Interrogate
+    let st_stopped = lc.handle_control(ServiceControl::Interrogate).unwrap();
+    assert_eq!(st_stopped, ServiceState::Stopped);
+    assert_eq!(
+        lc.reporter().history().last().unwrap().win32_exit_code,
+        1067
+    );
+
+    // Restarting resets last_win32_exit_code to 0 so Interrogate never leaks stale failure code
+    lc.begin_start().unwrap();
+    let st_starting = lc.handle_control(ServiceControl::Interrogate).unwrap();
+    assert_eq!(st_starting, ServiceState::StartPending);
+    assert_eq!(lc.reporter().history().last().unwrap().win32_exit_code, 0);
+
+    lc.mark_running().unwrap();
+    let st_running = lc.handle_control(ServiceControl::Interrogate).unwrap();
+    assert_eq!(st_running, ServiceState::Running);
+    assert_eq!(lc.reporter().history().last().unwrap().win32_exit_code, 0);
+}
+
+#[test]
+fn on_system_resume_resets_telemetry_energy_baselines() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sysfs = Arc::new(MockSysfs::new());
+    let rapl_dir = tmp.path().join("sys/class/powercap/intel-rapl:0");
+    sysfs.set_file(rapl_dir.join("name"), "package-0\n");
+    sysfs.set_file(rapl_dir.join("energy_uj"), "10000000\n");
+    sysfs.set_file(rapl_dir.join("max_energy_range_uj"), "262143328850\n");
+
+    let (backend, _platform) =
+        build_test_backend_with(tmp.path(), default_uniwill_caps(), Arc::clone(&sysfs));
+
+    // Poll 0 seeds the initial RAPL baseline (power_w is None on first sample).
+    let s0 = backend.poll_telemetry_once();
+    assert!(s0.cpu.power_w.is_none());
+
+    // Poll 1 after a short interval produces a valid CPU power reading.
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    sysfs.set_file(rapl_dir.join("energy_uj"), "10500000\n");
+    let s1 = backend.poll_telemetry_once();
+    assert!(
+        s1.cpu.power_w.is_some(),
+        "pre-suspend telemetry poll must compute CPU RAPL power once baseline is seeded"
+    );
+
+    // Simulate suspend, a plausible (+5 J => ~200 W over 25 ms, well below the 1000 W cap)
+    // counter jump during sleep so a missing reset produces Some(...) instead of being masked.
+    backend.on_system_suspend();
+    sysfs.set_file(rapl_dir.join("energy_uj"), "15500000\n");
+    backend.on_system_resume();
+
+    // First post-resume poll must re-baseline cleanly (None) instead of reporting a bogus spike.
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    let s2 = backend.poll_telemetry_once();
+    assert!(
+        s2.cpu.power_w.is_none(),
+        "first telemetry poll after on_system_resume() must reset RAPL baseline instead of spiking (got {:?})",
+        s2.cpu.power_w
+    );
+
+    // Subsequent poll re-establishes normal delta power reporting.
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    sysfs.set_file(rapl_dir.join("energy_uj"), "16000000\n");
+    let s3 = backend.poll_telemetry_once();
+    assert!(
+        s3.cpu.power_w.is_some(),
+        "second telemetry poll after on_system_resume() must resume normal CPU power reporting"
+    );
+}
+
+#[test]
+fn mux_state_json_exposes_dds_capabilities_and_rejects_dynamic_on_non_dds_x6ar55xy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("settings.json");
+    let config_manager = ConfigManager::with_custom_path(cfg_path);
+    let sysfs = Arc::new(MockSysfs::new());
+    sysfs.set_file(Path::new("/sys/class/dmi/id/board_name"), "X6AR55xY\n");
+    sysfs.set_file(Path::new("/proc/cpuinfo"), "vendor_id\t: GenuineIntel\n");
+    let transport = Arc::new(ucc_hardware::MockUwccTransport::chassis_0x1a_default());
+    let platform: Arc<dyn PlatformBackend> = Arc::new(ucc_hardware::UwccBackend::new(
+        transport,
+        None,
+        Some(Arc::clone(&sysfs) as Arc<dyn ucc_hardware::Sysfs>),
+    ));
+    let backend = LiveUccdBackend::new(UccdDependencies {
+        device_name: "X6AR55xY".into(),
+        platform,
+        sysfs: Arc::clone(&sysfs) as Arc<dyn ucc_hardware::Sysfs>,
+        lighting_transport: Arc::new(MockLightingTransport::default()),
+        config_manager,
+        sys_root: tmp.path().to_path_buf(),
+        telemetry_config: TelemetryConfig {
+            sys_root: tmp.path().to_path_buf(),
+            ..Default::default()
+        },
+        power_devices: PowerDeviceController::default(),
+        lid_policy: LidPolicyConfig::default(),
+    });
+
+    let mux_json: serde_json::Value =
+        serde_json::from_str(&backend.get_mux_state_json()).expect("valid mux JSON");
+    assert_eq!(mux_json["available"], true);
+    assert_eq!(mux_json["supportsDds"], false);
+    assert_eq!(mux_json["writable"], true);
+    assert_eq!(mux_json["firmwareManaged"], false);
+    let modes: Vec<&str> = mux_json["supportedModes"]
+        .as_array()
+        .expect("supportedModes array")
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert!(
+        !modes.contains(&"dynamic"),
+        "non-DDS X6AR55xY must omit dynamic mode: {modes:?}"
+    );
+    assert_eq!(modes, vec!["dgpu_only", "igpu_only", "mshybrid"]);
+
+    assert!(
+        !backend.set_mux_boot_mode("dynamic"),
+        "non-DDS X6AR55xY must reject 'dynamic' MUX mode"
+    );
+    assert!(
+        backend.set_mux_boot_mode("dgpu_only"),
+        "non-DDS X6AR55xY must accept 'dgpu_only' MUX mode"
+    );
+}
+
+#[test]
+fn on_system_resume_and_dc_adapter_wmi_restore_usb_sleep_charging_and_fn_lock_sync() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("settings.json");
+    let mut settings = ucc_config::create_default_settings();
+    settings
+        .extra
+        .insert("usbSleepCharging".to_string(), serde_json::json!(true));
+    let cm = ConfigManager::with_custom_path(cfg_path.clone());
+    cm.save(&settings)
+        .expect("save settings with usbSleepCharging");
+
+    let config_manager = ConfigManager::with_custom_path(cfg_path);
+    let platform = Arc::new(MockPlatformBackend::uniwill_default());
+    platform.set_mock_usb_sleep_charging(false);
+    platform.set_mock_fn_lock(true);
+    let sysfs = Arc::new(MockSysfs::new());
+    let backend = LiveUccdBackend::new(UccdDependencies {
+        device_name: "TestResume".into(),
+        platform: Arc::clone(&platform) as Arc<dyn PlatformBackend>,
+        sysfs: Arc::clone(&sysfs) as Arc<dyn ucc_hardware::Sysfs>,
+        lighting_transport: Arc::new(MockLightingTransport::default()),
+        config_manager,
+        sys_root: tmp.path().to_path_buf(),
+        telemetry_config: TelemetryConfig {
+            sys_root: tmp.path().to_path_buf(),
+            ..Default::default()
+        },
+        power_devices: PowerDeviceController::default(),
+        lid_policy: LidPolicyConfig::default(),
+    });
+    backend.activate_hardware();
+
+    // Resume must restore 0x0767.4 (USB Sleep Charging) from settings.
+    platform.set_mock_usb_sleep_charging(false);
+    backend.on_system_resume();
+    assert_eq!(
+        platform.read_usb_sleep_charging().ok(),
+        Some(true),
+        "on_system_resume must restore usbSleepCharging"
+    );
+
+    // WMI 0x00AB (DC_ADAPTER_CHANGED) must also restore usbSleepCharging.
+    platform.set_mock_usb_sleep_charging(false);
+    backend.handle_wmi_system_event(
+        "dc_adapter_changed",
+        ucc_hardware::UwccWmiEvent {
+            code: ucc_hardware::uwcc::wmi_events::wmi_code::DC_ADAPTER_CHANGED,
+            payload: 0,
+            timestamp_ns: 0,
+        },
+        None,
+    );
+    assert_eq!(
+        platform.read_usb_sleep_charging().ok(),
+        Some(true),
+        "WMI 0x00AB dc_adapter_changed must restore usbSleepCharging"
+    );
+
+    // WMI 0x00B8 (FN_LOCK_TOGGLE) must sync fn_lock_enabled from EC and emit KEY_FN_ESC.
+    let mock_uinput = MockUinputEmitter::new();
+    backend.handle_wmi_system_event(
+        "sync_fn_lock_from_ec",
+        ucc_hardware::UwccWmiEvent {
+            code: ucc_hardware::uwcc::wmi_events::wmi_code::FN_LOCK_TOGGLE,
+            payload: 0,
+            timestamp_ns: 0,
+        },
+        Some(&mock_uinput),
+    );
+    assert!(
+        mock_uinput
+            .emitted_keys()
+            .contains(&ucc_hardware::uwcc::wmi_events::linux_key::KEY_FN_ESC),
+        "WMI 0x00B8 must still emit KEY_FN_ESC via uinput"
+    );
+    let settings_json: serde_json::Value =
+        serde_json::from_str(&backend.get_settings_json()).expect("valid settings JSON");
+    assert_eq!(settings_json["fnLockEnabled"], true);
+}
+
+#[test]
+fn mux_state_json_supports_dds_on_amd_and_reports_unavailable_cleanly() {
+    // 1. DDS-capable AMD chassis allows "dynamic".
+    let tmp_amd = tempfile::tempdir().unwrap();
+    let cfg_amd = tmp_amd.path().join("settings.json");
+    let sysfs_amd = Arc::new(MockSysfs::new());
+    sysfs_amd.set_file(
+        tmp_amd.path().join("sys/class/dmi/id/board_name"),
+        "X6FR5xxY\n",
+    );
+    sysfs_amd.set_file(
+        tmp_amd.path().join("proc/cpuinfo"),
+        "vendor_id\t: AuthenticAMD\n",
+    );
+    let transport_amd = Arc::new(ucc_hardware::MockUwccTransport::chassis_0x1a_default());
+    let platform_amd: Arc<dyn PlatformBackend> = Arc::new(ucc_hardware::UwccBackend::new(
+        transport_amd,
+        None,
+        Some(Arc::clone(&sysfs_amd) as Arc<dyn ucc_hardware::Sysfs>),
+    ));
+    let backend_amd = LiveUccdBackend::new(UccdDependencies {
+        device_name: "X6FR5xxY".into(),
+        platform: platform_amd,
+        sysfs: sysfs_amd,
+        lighting_transport: Arc::new(MockLightingTransport::default()),
+        config_manager: ConfigManager::with_custom_path(cfg_amd),
+        sys_root: tmp_amd.path().to_path_buf(),
+        telemetry_config: TelemetryConfig {
+            sys_root: tmp_amd.path().to_path_buf(),
+            ..Default::default()
+        },
+        power_devices: PowerDeviceController::default(),
+        lid_policy: LidPolicyConfig::default(),
+    });
+    let mux_amd: serde_json::Value =
+        serde_json::from_str(&backend_amd.get_mux_state_json()).expect("valid amd mux JSON");
+    assert_eq!(mux_amd["available"], true);
+    assert_eq!(mux_amd["supportsDds"], true);
+    assert_eq!(mux_amd["writable"], true);
+    assert_eq!(mux_amd["firmwareManaged"], false);
+    let amd_modes: Vec<&str> = mux_amd["supportedModes"]
+        .as_array()
+        .expect("supportedModes")
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert!(amd_modes.contains(&"dynamic"));
+    assert!(backend_amd.set_mux_boot_mode("dynamic"));
+
+    // 2. Platform without MUX reports available: false, writable: false, supportedModes: [].
+    let tmp_nomux = tempfile::tempdir().unwrap();
+    let (backend_nomux, _platform) = build_test_backend(tmp_nomux.path());
+    let mux_none: serde_json::Value =
+        serde_json::from_str(&backend_nomux.get_mux_state_json()).expect("valid no-mux JSON");
+    assert_eq!(mux_none["available"], false);
+    assert_eq!(mux_none["writable"], false);
+    assert_eq!(mux_none["firmwareManaged"], false);
+    assert_eq!(mux_none["supportedModes"], serde_json::json!([]));
+
+    // 3. Unsupported vendor backend rejects MUX writes and reports writable: false even when
+    // the underlying transport reports MUX available.
+    struct UnsupportedMuxPlatform {
+        inner: MockPlatformBackend,
+        set_calls: std::sync::atomic::AtomicUsize,
+    }
+    impl PlatformBackend for UnsupportedMuxPlatform {
+        fn kind(&self) -> ucc_hardware::PlatformBackendKind {
+            self.inner.kind()
+        }
+        fn capabilities(&self) -> ucc_hardware::PlatformCapabilities {
+            ucc_hardware::PlatformCapabilities::default()
+        }
+        fn is_available(&self) -> bool {
+            true
+        }
+        fn read_mux_state(&self) -> Result<ucc_hardware::MuxState, ucc_hardware::PlatformError> {
+            Ok(ucc_hardware::MuxState {
+                active_gpu: ucc_hardware::MuxActiveGpu::Igpu,
+                boot_mode: ucc_hardware::MuxBootMode::MsHybrid,
+            })
+        }
+        fn set_mux_boot_mode(
+            &self,
+            _mode: ucc_hardware::MuxBootMode,
+        ) -> Result<(), ucc_hardware::PlatformError> {
+            self.set_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        fn read_fan_speed_percent(
+            &self,
+            fan_index: usize,
+        ) -> Result<u8, ucc_hardware::PlatformError> {
+            self.inner.read_fan_speed_percent(fan_index)
+        }
+        fn set_fan_speed_percent(
+            &self,
+            fan_index: usize,
+            percent: u8,
+        ) -> Result<(), ucc_hardware::PlatformError> {
+            self.inner.set_fan_speed_percent(fan_index, percent)
+        }
+        fn set_fans_auto(&self) -> Result<(), ucc_hardware::PlatformError> {
+            self.inner.set_fans_auto()
+        }
+        fn read_fan_temp(&self, fan_index: usize) -> Result<i32, ucc_hardware::PlatformError> {
+            self.inner.read_fan_temp(fan_index)
+        }
+        fn set_mode_enable(&self, enable: bool) -> Result<(), ucc_hardware::PlatformError> {
+            self.inner.set_mode_enable(enable)
+        }
+        fn set_mode(&self, mode: i32) -> Result<(), ucc_hardware::PlatformError> {
+            self.inner.set_mode(mode)
+        }
+        fn set_perf_profile(&self, code: i32) -> Result<(), ucc_hardware::PlatformError> {
+            self.inner.set_perf_profile(code)
+        }
+        fn read_perf_profile(&self) -> Result<i32, ucc_hardware::PlatformError> {
+            self.inner.read_perf_profile()
+        }
+        fn read_tdp_limits(
+            &self,
+            channel: usize,
+        ) -> Result<(i32, i32), ucc_hardware::PlatformError> {
+            self.inner.read_tdp_limits(channel)
+        }
+        fn read_tdp(&self, channel: usize) -> Result<i32, ucc_hardware::PlatformError> {
+            self.inner.read_tdp(channel)
+        }
+        fn set_tdp(&self, channel: usize, watts: i32) -> Result<(), ucc_hardware::PlatformError> {
+            self.inner.set_tdp(channel, watts)
+        }
+    }
+
+    let tmp_unsup = tempfile::tempdir().unwrap();
+    let cfg_unsup = tmp_unsup.path().join("settings.json");
+    let platform_unsup = Arc::new(UnsupportedMuxPlatform {
+        inner: MockPlatformBackend::new(ucc_hardware::PlatformCapabilities::default()),
+        set_calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let backend_unsup = LiveUccdBackend::new(UccdDependencies {
+        device_name: "UnsupportedDevice".into(),
+        platform: Arc::clone(&platform_unsup) as Arc<dyn PlatformBackend>,
+        sysfs: Arc::new(MockSysfs::new()),
+        lighting_transport: Arc::new(MockLightingTransport::default()),
+        config_manager: ConfigManager::with_custom_path(cfg_unsup),
+        sys_root: tmp_unsup.path().to_path_buf(),
+        telemetry_config: TelemetryConfig {
+            sys_root: tmp_unsup.path().to_path_buf(),
+            ..Default::default()
+        },
+        power_devices: PowerDeviceController::default(),
+        lid_policy: LidPolicyConfig::default(),
+    });
+    let mux_unsup: serde_json::Value =
+        serde_json::from_str(&backend_unsup.get_mux_state_json()).expect("valid unsup mux JSON");
+    assert_eq!(mux_unsup["available"], true);
+    assert_eq!(mux_unsup["writable"], false);
+    assert!(
+        !backend_unsup.set_mux_boot_mode("dgpu_only"),
+        "unsupported vendor backend must reject MUX boot mode writes"
+    );
+    assert_eq!(
+        platform_unsup
+            .set_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "set_mux_boot_mode must not reach platform backend when vendor is unsupported"
+    );
+}
+
+#[test]
+fn wmi_system_events_custom_mode_button_resume_charging_and_shutdown_disconnect() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("settings.json");
+    let mut settings = ucc_config::create_default_settings();
+    settings.charge_end_threshold = Some(80);
+    settings.fan_control_enabled = Some(false);
+    ConfigManager::with_custom_path(cfg_path.clone())
+        .save(&settings)
+        .expect("save settings");
+
+    let platform = Arc::new(MockPlatformBackend::uniwill_default());
+    let sysfs = Arc::new(MockSysfs::new());
+    let bat_dir = tmp.path().join("sys/class/power_supply/BAT0");
+    let end_path = bat_dir.join("charge_control_end_threshold");
+    sysfs.set_file(bat_dir.join("type"), "Battery\n");
+    sysfs.set_file(&end_path, "100\n");
+
+    let backend = LiveUccdBackend::new(UccdDependencies {
+        device_name: "TestWmiSystem".into(),
+        platform: Arc::clone(&platform) as Arc<dyn PlatformBackend>,
+        sysfs: Arc::clone(&sysfs) as Arc<dyn ucc_hardware::Sysfs>,
+        lighting_transport: Arc::new(MockLightingTransport::default()),
+        config_manager: ConfigManager::with_custom_path(cfg_path),
+        sys_root: tmp.path().to_path_buf(),
+        telemetry_config: TelemetryConfig {
+            sys_root: tmp.path().to_path_buf(),
+            ..Default::default()
+        },
+        power_devices: PowerDeviceController::default(),
+        lid_policy: LidPolicyConfig::default(),
+    });
+    backend.activate_hardware();
+
+    // 1. on_system_resume restores charging threshold after S3 reset.
+    sysfs.set_file(&end_path, "100\n");
+    backend.on_system_resume();
+    assert_eq!(
+        sysfs.read(&end_path).unwrap().trim(),
+        "80",
+        "on_system_resume must restore charge_control_end_threshold"
+    );
+
+    // 2. WMI system events: sync_fan_boost_from_ec & sync_ec_safety sync FanController.
+    platform.clear_journal();
+    backend.handle_wmi_system_event(
+        "sync_fan_boost_from_ec",
+        ucc_hardware::UwccWmiEvent {
+            code: 0x00AC,
+            payload: 0,
+            timestamp_ns: 0,
+        },
+        None,
+    );
+    assert!(platform.journal().contains(&PlatformWrite::SetFansAuto));
+
+    platform.clear_journal();
+    backend.handle_wmi_system_event(
+        "sync_ec_safety",
+        ucc_hardware::UwccWmiEvent {
+            code: ucc_hardware::uwcc::wmi_events::wmi_code::EV_SAFETY,
+            payload: 0,
+            timestamp_ns: 0,
+        },
+        None,
+    );
+    assert!(platform.journal().contains(&PlatformWrite::SetFansAuto));
+
+    // 3. WMI 0x00C2 (sync_wc_pwup) refreshes PWUP when water cooler is connected.
+    backend.set_cooler_connected_state(true);
+    platform.clear_journal();
+    backend.handle_wmi_system_event(
+        "sync_wc_pwup",
+        ucc_hardware::UwccWmiEvent {
+            code: ucc_hardware::uwcc::wmi_events::wmi_code::EV_HWOC,
+            payload: 0,
+            timestamp_ns: 0,
+        },
+        None,
+    );
+    assert!(platform.journal().contains(&PlatformWrite::SetPwup {
+        enable: true,
+        level: 1,
+    }));
+
+    // 4. Custom ODM profile enables firmware mode_button fallback cycling.
+    let mut custom_prof = ucc_config::default_high_performance_profile();
+    custom_prof.id = "custom_odm_test".to_string();
+    custom_prof.name = "Custom ODM".to_string();
+    custom_prof.odm_profile_name = Some("custom".to_string());
+    let custom_json = serde_json::to_string(&custom_prof).expect("serialize custom");
+    assert!(backend.apply_profile(&custom_json));
+    assert!(backend.should_cycle_profiles_on_firmware_mode_button());
+
+    let mut balanced_prof = ucc_config::default_office_profile();
+    balanced_prof.odm_profile_name = Some("power_save".to_string());
+    let balanced_json = serde_json::to_string(&balanced_prof).expect("serialize balanced");
+    assert!(backend.apply_profile(&balanced_json));
+    assert!(!backend.should_cycle_profiles_on_firmware_mode_button());
+
+    // 5. on_dbus_client_disconnected performs zero hardware writes after shutdown().
+    assert!(backend.register_power_request_with_sender(":1.42", "manual", "test", "bat"));
+    backend.shutdown();
+    platform.clear_journal();
+    backend.on_dbus_client_disconnected(":1.42");
+    assert!(
+        platform.journal().is_empty(),
+        "on_dbus_client_disconnected must not write hardware after shutdown: {:?}",
+        platform.journal()
+    );
+}
+
+#[test]
+fn in_flight_charging_baseline_prevents_uncommitted_direct_write_leak_and_phase3_dirty_reapply() {
+    use std::sync::{mpsc, Mutex};
+    use std::time::Duration;
+
+    struct GatedChargingSysfs {
+        inner: Arc<MockSysfs>,
+        direct_entered_tx: Mutex<Option<mpsc::Sender<()>>>,
+        direct_release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+        profile_phase2d_tx: Mutex<Option<mpsc::Sender<()>>>,
+        profile_phase2d_release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+        end_writes: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ucc_hardware::Sysfs for GatedChargingSysfs {
+        fn read(&self, path: &Path) -> std::io::Result<String> {
+            self.inner.read(path)
+        }
+        fn write(&self, path: &Path, value: &str) -> std::io::Result<()> {
+            let res = self.inner.write(path, value);
+            if res.is_ok() && path.file_name().and_then(|n| n.to_str()) == Some("brightness") {
+                if let Some(parent) = path.parent() {
+                    let _ = self.inner.write(&parent.join("actual_brightness"), value);
+                }
+            }
+            if path.file_name().and_then(|n| n.to_str()) == Some("charge_control_end_threshold")
+                && value.trim() == "80"
+            {
+                let nth = self
+                    .end_writes
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if nth == 0 {
+                    // Direct setter A pauses right after writing uncommitted 80.
+                    if let Some(tx) = self.direct_entered_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.direct_release_rx.lock().unwrap().take() {
+                        let _ = rx.recv_timeout(Duration::from_secs(5));
+                    }
+                } else if nth == 1 {
+                    // Profile apply Phase 2d wrote 80 even though sysfs already read 80
+                    // (proving has_inflight_end prevented skipping); pause before Phase 3 so
+                    // we can dirty brightness via direct setter.
+                    if let Some(tx) = self.profile_phase2d_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.profile_phase2d_release_rx.lock().unwrap().take() {
+                        let _ = rx.recv_timeout(Duration::from_secs(5));
+                    }
+                }
+            }
+            res
+        }
+        fn exists(&self, path: &Path) -> bool {
+            self.inner.exists(path)
+        }
+        fn read_dir(&self, path: &Path) -> std::io::Result<Vec<std::path::PathBuf>> {
+            self.inner.read_dir(path)
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("settings.json");
+    let inner_sysfs = Arc::new(MockSysfs::new());
+    let bat_dir = tmp.path().join("sys/class/power_supply/BAT0");
+    let end_path = bat_dir.join("charge_control_end_threshold");
+    inner_sysfs.set_file(bat_dir.join("type"), "Battery\n");
+    inner_sysfs.set_file(&end_path, "100\n");
+    let bl_dir = tmp.path().join("sys/class/backlight/intel_backlight");
+    inner_sysfs.set_file(bl_dir.join("max_brightness"), "100\n");
+    inner_sysfs.set_file(bl_dir.join("brightness"), "50\n");
+    inner_sysfs.set_file(bl_dir.join("actual_brightness"), "50\n");
+
+    let (direct_entered_tx, direct_entered_rx) = mpsc::channel();
+    let (direct_release_tx, direct_release_rx) = mpsc::channel();
+    let (p2d_tx, p2d_rx) = mpsc::channel();
+    let (p2d_release_tx, p2d_release_rx) = mpsc::channel();
+    let gated_sysfs = Arc::new(GatedChargingSysfs {
+        inner: Arc::clone(&inner_sysfs),
+        direct_entered_tx: Mutex::new(Some(direct_entered_tx)),
+        direct_release_rx: Mutex::new(Some(direct_release_rx)),
+        profile_phase2d_tx: Mutex::new(Some(p2d_tx)),
+        profile_phase2d_release_rx: Mutex::new(Some(p2d_release_rx)),
+        end_writes: std::sync::atomic::AtomicUsize::new(0),
+    });
+
+    let platform = Arc::new(MockPlatformBackend::uniwill_default());
+    let backend = Arc::new(LiveUccdBackend::new(UccdDependencies {
+        device_name: "TestInFlight".into(),
+        platform: Arc::clone(&platform) as Arc<dyn PlatformBackend>,
+        sysfs: Arc::clone(&gated_sysfs) as Arc<dyn ucc_hardware::Sysfs>,
+        lighting_transport: Arc::new(MockLightingTransport::default()),
+        config_manager: ConfigManager::with_custom_path(cfg_path),
+        sys_root: tmp.path().to_path_buf(),
+        telemetry_config: TelemetryConfig {
+            sys_root: tmp.path().to_path_buf(),
+            ..Default::default()
+        },
+        power_devices: PowerDeviceController::default(),
+        lid_policy: LidPolicyConfig::default(),
+    }));
+    backend.activate_hardware();
+
+    // Thread A: direct charging write to 80, paused right after mutating sysfs (uncommitted).
+    let b_a = Arc::clone(&backend);
+    let handle_a = std::thread::spawn(move || b_a.set_charge_end_threshold(80));
+    direct_entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("direct write A must hit sysfs gate");
+
+    // Profile P targets the SAME charging value (80) as uncommitted A (exercising has_inflight_end
+    // no-skip) plus brightness 75 and webcam true.
+    let mut prof = ucc_config::default_high_performance_profile();
+    prof.id = "p_phase3".to_string();
+    prof.name = "Phase3".to_string();
+    prof.charging.end_threshold = Some(80);
+    prof.display.use_brightness = true;
+    prof.display.brightness = 75;
+    prof.webcam.use_status = true;
+    prof.webcam.status = true;
+    let prof_json = serde_json::to_string(&prof).expect("serialize");
+
+    let b_p = Arc::clone(&backend);
+    let handle_p = std::thread::spawn(move || b_p.apply_profile(&prof_json));
+    // Wait until Profile P finishes Phase 2c (brightness=75) and enters Phase 2d (end_threshold=80).
+    p2d_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("profile P must execute Phase 2d write under has_inflight_end");
+
+    // Dirty brightness via direct setter between Phase 2c and Phase 3 commit.
+    assert!(backend.set_display_brightness(30));
+    assert_eq!(
+        inner_sysfs.read(&bl_dir.join("brightness")).unwrap().trim(),
+        "30"
+    );
+
+    // Let Profile P finish Phase 3 (re-applying dirty brightness back to 75 and committing 80).
+    let _ = p2d_release_tx.send(());
+    assert!(handle_p.join().expect("join profile"));
+    assert_eq!(
+        inner_sysfs.read(&bl_dir.join("brightness")).unwrap().trim(),
+        "75",
+        "Phase 3 must re-apply brightness after concurrent direct write dirtied it"
+    );
+
+    // Now release Thread A; it must observe supersession and return false without clobbering 80.
+    let _ = direct_release_tx.send(());
+    assert!(
+        !handle_a.join().expect("join A"),
+        "superseded direct charging setter A must return false"
+    );
+    assert_eq!(
+        inner_sysfs.read(&end_path).unwrap().trim(),
+        "80",
+        "winning profile charging threshold (80) must remain intact after superseded setter A exits"
+    );
+}
+
+#[test]
+fn sync_water_cooler_pwup_uses_ec_read_pwup_level_and_clears_on_disconnect() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("settings.json");
+    let platform = Arc::new(MockPlatformBackend::uniwill_default());
+    // Seed EC-published PWUP level (e.g. 0x07C7 BIT(4..2) == 5).
+    platform.set_pwup(true, 5).expect("seed mock pwup level");
+    platform.clear_journal();
+
+    let backend = LiveUccdBackend::new(UccdDependencies {
+        device_name: "TestPwupLevel".into(),
+        platform: Arc::clone(&platform) as Arc<dyn PlatformBackend>,
+        sysfs: Arc::new(MockSysfs::new()),
+        lighting_transport: Arc::new(MockLightingTransport::default()),
+        config_manager: ConfigManager::with_custom_path(cfg_path),
+        sys_root: tmp.path().to_path_buf(),
+        telemetry_config: TelemetryConfig {
+            sys_root: tmp.path().to_path_buf(),
+            ..Default::default()
+        },
+        power_devices: PowerDeviceController::default(),
+        lid_policy: LidPolicyConfig::default(),
+    });
+    backend.activate_hardware();
+    platform.clear_journal();
+
+    backend.set_cooler_connected_state(true);
+    let journal = platform.journal();
+    assert!(
+        journal.contains(&ucc_hardware::PlatformWrite::SetPwup {
+            enable: true,
+            level: 5,
+        }),
+        "expected SetPwup(true, 5) from read_pwup_level(), got {journal:?}"
+    );
+
+    platform.clear_journal();
+    backend.set_cooler_connected_state(false);
+    let journal = platform.journal();
+    assert!(
+        journal.contains(&ucc_hardware::PlatformWrite::SetPwup {
+            enable: false,
+            level: 0,
+        }),
+        "expected SetPwup(false, 0) on disconnect, got {journal:?}"
+    );
+
+    // Reconnecting after disconnect (mock pwup_level == 0) must fall back to level 1 (never 0).
+    platform.clear_journal();
+    backend.set_cooler_connected_state(true);
+    let journal = platform.journal();
+    assert!(
+        journal.contains(&ucc_hardware::PlatformWrite::SetPwup {
+            enable: true,
+            level: 1,
+        }),
+        "expected SetPwup(true, 1) fallback when read_pwup_level() returns 0, got {journal:?}"
+    );
+}

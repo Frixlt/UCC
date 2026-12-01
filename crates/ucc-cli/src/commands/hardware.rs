@@ -2,7 +2,7 @@
 //! Hardware toggle commands (brightness, webcam, fnlock).
 
 use crate::cli::{BrightnessAction, ToggleAction};
-use crate::client::{with_rpc_timeout, CliClient};
+use crate::client::{emit_rpc_error, CliClient};
 use crate::format::{err_json, parse_bool_arg};
 use crate::outln;
 use serde_json::json;
@@ -18,7 +18,10 @@ pub async fn run_brightness(
 ) -> Result<(), i32> {
     match action {
         BrightnessAction::Get => {
-            let b = match with_rpc_timeout(client.proxy().get_display_brightness()).await {
+            let b = match client
+                .read_rpc(client.proxy().get_display_brightness())
+                .await
+            {
                 Ok(v) if v >= 0 => v,
                 Ok(_) => {
                     return Err(err_json(
@@ -28,10 +31,10 @@ pub async fn run_brightness(
                     ));
                 }
                 Err(err) => {
-                    return Err(err_json(
-                        &format!("Could not read display brightness: {err}"),
+                    return Err(emit_rpc_error(
+                        &err,
+                        "Could not read display brightness",
                         json_mode,
-                        1,
                     ));
                 }
             };
@@ -56,15 +59,10 @@ pub async fn run_webcam(
 ) -> Result<(), i32> {
     match action {
         ToggleAction::Get => {
-            let status = with_rpc_timeout(client.proxy().get_webcam_sw_status())
+            let status = client
+                .read_rpc(client.proxy().get_webcam_sw_status())
                 .await
-                .map_err(|err| {
-                    err_json(
-                        &format!("Could not read webcam status: {err}"),
-                        json_mode,
-                        1,
-                    )
-                })?;
+                .map_err(|err| emit_rpc_error(&err, "Could not read webcam status", json_mode))?;
             if json_mode {
                 outln!("{}", json!({ "webcamEnabled": status }))
             } else {
@@ -88,15 +86,10 @@ pub async fn run_fnlock(
 ) -> Result<(), i32> {
     match action {
         ToggleAction::Get => {
-            let status = with_rpc_timeout(client.proxy().get_fn_lock_status())
+            let status = client
+                .read_rpc(client.proxy().get_fn_lock_status())
                 .await
-                .map_err(|err| {
-                    err_json(
-                        &format!("Could not read Fn Lock status: {err}"),
-                        json_mode,
-                        1,
-                    )
-                })?;
+                .map_err(|err| emit_rpc_error(&err, "Could not read Fn Lock status", json_mode))?;
             if json_mode {
                 outln!("{}", json!({ "fnLock": status }))
             } else {

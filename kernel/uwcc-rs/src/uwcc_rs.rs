@@ -25,8 +25,8 @@ use kernel::prelude::*;
 pub use ring_buffer::WmiEvent;
 use ring_buffer::WmiRingBuffer;
 use validation::{
-    ec_write_clear_mask, ec_write_mask, validate_ec_read, validate_ec_write, validate_gpu_power,
-    validate_mux_set, validate_pwup, validate_smrw,
+    ec_write_clear_mask, ec_write_mask, validate_ec_read, validate_ec_write,
+    validate_ec_write_value, validate_gpu_power, validate_mux_set, validate_pwup, validate_smrw,
 };
 
 // ---------------------------------------------------------------------------
@@ -122,6 +122,7 @@ extern "C" {
     fn uwcc_misc_deregister();
     fn uwcc_acpi_ec_read(addr: u16, out_val: *mut u8) -> i32;
     fn uwcc_acpi_ec_rmw(addr: u16, write_mask: u8, force_clear_mask: u8, val: u8) -> i32;
+    fn uwcc_acpi_restore_fan_auto() -> i32;
     fn uwcc_acpi_smrw(offset: u16, len: u16, out_buf: *mut u8) -> i32;
     fn uwcc_acpi_pwup(enable: u32, level: u32) -> i32;
     fn uwcc_acpi_gpu_power(op: u32, value: u32) -> i32;
@@ -242,9 +243,12 @@ pub extern "C" fn uwcc_rs_on_wmi_event(code: u32, payload: u32) {
 }
 
 /// Returns the initial monotonic sequence cursor for a newly opened `/dev/uwcc` fd.
+///
+/// Starts at the live tail (`write_seq()`) so reopened `/dev/uwcc` handles do not
+/// replay stale historical events already in the ring buffer.
 #[no_mangle]
 pub extern "C" fn uwcc_rs_wmi_open_cursor() -> u64 {
-    with_state(|s| s.ring.oldest_seq())
+    with_state(|s| s.ring.write_seq())
 }
 
 /// Peeks the next unread WMI event for a reader at `read_seq` without mutating the ring.
@@ -390,6 +394,9 @@ pub unsafe extern "C" fn uwcc_rs_ioctl_ec_write(
     // SAFETY: `reg` is a valid kernel stack pointer copied from userspace by acpi_shim.c.
     let req = unsafe { &*reg };
     if let Err(err) = validate_ec_write(req.addr, req._pad, writable, sys_admin) {
+        return err.to_errno();
+    }
+    if let Err(err) = validate_ec_write_value(req.addr, req.val) {
         return err.to_errno();
     }
 
@@ -616,12 +623,21 @@ impl Drop for UwccModule {
             UWCC_READY.store(false, Ordering::Release);
         });
         // SAFETY: Wake blocked /dev/uwcc readers, then deregister /dev/uwcc,
-        // unregister hwmon, and tear down WMI driver & ACPI handles.
-        unsafe {
+        // restore automatic EC fan control, unregister hwmon, and tear down
+        // WMI driver & ACPI handles.
+        let restore_ret = unsafe {
             uwcc_wmi_wake_all();
             uwcc_misc_deregister();
+            let ret = uwcc_acpi_restore_fan_auto();
             uwcc_hwmon_unregister();
             uwcc_acpi_exit();
+            ret
+        };
+        if restore_ret != 0 && restore_ret != ERRNO_ENODEV {
+            pr_warn!(
+                "uwcc_rs: failed to restore auto fan control on unload ({})\n",
+                restore_ret
+            );
         }
         pr_info!("uwcc_rs: unloaded\n");
     }

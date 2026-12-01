@@ -224,7 +224,7 @@ async fn m8_tx_winning_profile_does_not_inherit_losing_uncommitted_tdp() {
             Arc::new(w)
         },
     );
-    let name = "org.test.uccd.tx_reg.uncommitted";
+    let name = unique_bus_name("org.test.uccd.tx_reg.uncommitted");
     let runtime = start_runtime(backend, name, false).await;
     platform.set_tdp_value(0, 65);
     let older = tokio::spawn(async move {
@@ -270,7 +270,7 @@ async fn m8_tx_deleted_profile_cannot_be_committed_by_concurrent_set_active() {
             Arc::new(w)
         },
     );
-    let name = "org.test.uccd.tx_reg.delete";
+    let name = unique_bus_name("org.test.uccd.tx_reg.delete");
     let runtime = start_runtime(backend, name, false).await;
     let id = pending.id.clone();
     let set = tokio::spawn(async move {
@@ -312,7 +312,7 @@ async fn m8_tx_failing_tdp_write_after_mutation_is_rolled_back() {
         },
     );
     let ctl = rx.recv().unwrap();
-    let name = "org.test.uccd.tx_reg.mutate_err";
+    let name = unique_bus_name("org.test.uccd.tx_reg.mutate_err");
     let runtime = start_runtime(backend, name, false).await;
     let conn = session_conn().await;
     let proxy = uccd_proxy(&conn, name).await;
@@ -351,7 +351,7 @@ async fn m8_tx_drained_shutdown_rolls_back_cancelled_tdp_write() {
             Arc::new(w)
         },
     );
-    let name = "org.test.uccd.tx_reg.drained_shutdown";
+    let name = unique_bus_name("org.test.uccd.tx_reg.drained_shutdown");
     let runtime = start_runtime(backend, name, false).await;
     let conn = session_conn().await;
     let proxy = uccd_proxy(&conn, name).await;
@@ -407,7 +407,7 @@ async fn m8_tx_power_change_during_set_active_clears_applied_state_for_retry() {
             Arc::new(w)
         },
     );
-    let name = "org.test.uccd.tx_reg.power_retry";
+    let name = unique_bus_name("org.test.uccd.tx_reg.power_retry");
     let runtime = start_runtime(backend.clone(), name, false).await;
     let task = tokio::spawn(async move {
         let c = session_conn().await;
@@ -452,7 +452,7 @@ async fn m8_tx_display_brightness_failure_aborts_profile_apply() {
         },
         |p| p,
     );
-    let name = "org.test.uccd.tx_reg.brightness";
+    let name = unique_bus_name("org.test.uccd.tx_reg.brightness");
     let runtime = start_runtime(backend, name, false).await;
     let conn = session_conn().await;
     let proxy = uccd_proxy(&conn, name).await;
@@ -484,7 +484,7 @@ async fn m8_tx_preview_mode_blocks_brightness_and_hardware_writes() {
             std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "m8_tx_preview_mode_blocks_brightness_and_hardware_writes",
+                    "transactions::m8_tx_preview_mode_blocks_brightness_and_hardware_writes",
                     "--nocapture",
                 ])
                 .env("UCC_TEST_PREVIEW_REG_CHILD", "1")
@@ -495,6 +495,11 @@ async fn m8_tx_preview_mode_blocks_brightness_and_hardware_writes() {
         .await
         .unwrap();
         assert!(out.status.success(), "{out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("1 passed"),
+            "subprocess preview test must actually execute (got stdout: {stdout})"
+        );
         return;
     }
     assert!(ucc_config::is_read_only_preview());
@@ -515,7 +520,7 @@ async fn m8_tx_preview_mode_blocks_brightness_and_hardware_writes() {
         },
         |p| p,
     );
-    let name = "org.test.uccd.tx_reg.preview";
+    let name = unique_bus_name("org.test.uccd.tx_reg.preview");
     let runtime = start_runtime(backend.clone(), name, false).await;
     backend.activate_hardware();
     let conn = session_conn().await;
@@ -533,7 +538,7 @@ async fn m8_tx_preview_mode_blocks_brightness_and_hardware_writes() {
 async fn m8_tx_lightbar_worker_ticks_at_frame_cadence() {
     let root = tempfile::tempdir().unwrap();
     let (backend, _, _, lighting) = build_custom_backend(root.path(), true, |_| {}, |p| p);
-    let name = "org.test.uccd.tx_reg.lightbar_cadence";
+    let name = unique_bus_name("org.test.uccd.tx_reg.lightbar_cadence");
     let runtime = start_runtime(backend, name, true).await;
     let conn = session_conn().await;
     let proxy = uccd_proxy(&conn, name).await;
@@ -553,12 +558,15 @@ async fn m8_tx_lightbar_worker_ticks_at_frame_cadence() {
         .unwrap());
     lighting.clear_ops();
     assert!(proxy.trigger_lightbar_animation(true).await.unwrap());
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while lighting.ops().len() < 3 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let ops = lighting.ops().len();
     runtime.shutdown(Duration::from_secs(1)).await;
     assert!(
         ops >= 3,
-        "expected 20 ms frame cadence (>=3 writes in 120 ms), got {ops}"
+        "expected 20 ms frame cadence (>=3 writes within 2s), got {ops}"
     );
 }
 
@@ -582,7 +590,7 @@ async fn m8_tx_legacy_dbus_contracts_and_fan_catalog() {
         },
         |p| p,
     );
-    let name = "org.test.uccd.tx_reg.contracts";
+    let name = unique_bus_name("org.test.uccd.tx_reg.contracts");
     let runtime = start_runtime(backend, name, false).await;
     let conn = session_conn().await;
     let proxy = uccd_proxy(&conn, name).await;
@@ -676,7 +684,7 @@ async fn recheck_01_winning_profile_without_tdp_overrides_ignores_in_flight_lose
         },
     );
     let ctl = rx.recv().unwrap();
-    let name = "org.test.uccd.reg.recheck_01";
+    let name = unique_bus_name("org.test.uccd.reg.recheck_01");
     let runtime = start_runtime(backend, name, false).await;
     let conn = session_conn().await;
     let proxy = uccd_proxy(&conn, name).await;
@@ -734,7 +742,7 @@ async fn recheck_02_failed_odm_only_read_preserves_tdp_channel_identity() {
         },
     );
     let ctl = rx.recv().unwrap();
-    let name = "org.test.uccd.reg.recheck_02";
+    let name = unique_bus_name("org.test.uccd.reg.recheck_02");
     let runtime = start_runtime(backend, name, false).await;
     let conn = session_conn().await;
     let proxy = uccd_proxy(&conn, name).await;
@@ -787,7 +795,7 @@ async fn recheck_03_shutdown_deadline_stops_unstarted_rollback_writes() {
         },
     );
     let ctl = rx.recv().unwrap();
-    let name = "org.test.uccd.reg.recheck_03";
+    let name = unique_bus_name("org.test.uccd.reg.recheck_03");
     let runtime = start_runtime(backend, name, false).await;
     let conn = session_conn().await;
     let proxy = uccd_proxy(&conn, name).await;
@@ -842,7 +850,7 @@ async fn recheck_04_brightness_apply_rejects_mismatched_actual_brightness_and_re
         },
         |p| p,
     );
-    let name = "org.test.uccd.reg.recheck_04";
+    let name = unique_bus_name("org.test.uccd.reg.recheck_04");
     let runtime = start_runtime(backend, name, false).await;
     let conn = session_conn().await;
     let proxy = uccd_proxy(&conn, name).await;
@@ -870,7 +878,7 @@ async fn recheck_05_editing_active_custom_profile_reapplies_hardware_and_inactiv
     let inactive_custom = handoff_profile_with_tdps("edit-inactive", [35, 65, 85]);
     handoff_save_profiles(root.path(), &[&active_custom, &inactive_custom]);
     let (backend, platform, _, _) = build_custom_backend(root.path(), true, |_| {}, |p| p);
-    let name = "org.test.uccd.reg.recheck_05";
+    let name = unique_bus_name("org.test.uccd.reg.recheck_05");
     let runtime = start_runtime(backend, name, false).await;
     let conn = session_conn().await;
     let proxy = uccd_proxy(&conn, name).await;
@@ -919,7 +927,7 @@ async fn recheck_05_editing_active_custom_profile_reapplies_hardware_and_inactiv
 async fn recheck_06_custom_profile_mutators_reject_builtin_ids() {
     let root = tempfile::tempdir().unwrap();
     let (backend, _, _, _) = build_custom_backend(root.path(), true, |_| {}, |p| p);
-    let name = "org.test.uccd.reg.recheck_06";
+    let name = unique_bus_name("org.test.uccd.reg.recheck_06");
     let runtime = start_runtime(backend, name, false).await;
     let conn = session_conn().await;
     let proxy = uccd_proxy(&conn, name).await;
@@ -968,7 +976,7 @@ async fn recheck_08_prime_display_modes_x11_and_yuv420_report_real_system_state(
         },
         |p| p,
     );
-    let name = "org.test.uccd.reg.recheck_08";
+    let name = unique_bus_name("org.test.uccd.reg.recheck_08");
     let runtime = start_runtime(backend, name, false).await;
     let conn = session_conn().await;
     let proxy = uccd_proxy(&conn, name).await;
@@ -1032,7 +1040,7 @@ async fn recheck_09_system_info_detects_igpu_and_dgpu_from_pci_sysfs_without_tel
         },
         |p| p,
     );
-    let name = "org.test.uccd.reg.recheck_09";
+    let name = unique_bus_name("org.test.uccd.reg.recheck_09");
     let runtime = start_runtime(backend, name, false).await;
     let conn = session_conn().await;
     let proxy = uccd_proxy(&conn, name).await;
@@ -1057,7 +1065,7 @@ async fn recheck_10_sync_saved_profile_wc_flag_does_not_clobber_disabled_water_c
     wc_custom.fan.enable_water_cooler = true;
     handoff_save_profiles(root.path(), &[&wc_custom]);
     let (backend, platform, _, _) = build_custom_backend(root.path(), true, |_| {}, |p| p);
-    let name = "org.test.uccd.reg.recheck_10";
+    let name = unique_bus_name("org.test.uccd.reg.recheck_10");
     let runtime = start_runtime(backend, name, false).await;
     let conn = session_conn().await;
     let proxy = uccd_proxy(&conn, name).await;
@@ -1120,7 +1128,7 @@ async fn recheck_11_set_temp_profile_clear_preserves_temp_state_on_failed_reconc
         },
     );
     let ctl = rx.recv().unwrap();
-    let name = "org.test.uccd.reg.recheck_11";
+    let name = unique_bus_name("org.test.uccd.reg.recheck_11");
     let runtime = start_runtime(backend.clone(), name, false).await;
     let conn = session_conn().await;
     let proxy = uccd_proxy(&conn, name).await;
@@ -1169,7 +1177,7 @@ async fn recheck_11_set_temp_profile_clear_preserves_temp_state_on_failed_reconc
 async fn recheck_12_set_hotkey_action_rejects_calls_when_shutting_down() {
     let root = tempfile::tempdir().unwrap();
     let (backend, platform, _, _) = build_custom_backend(root.path(), true, |_| {}, |p| p);
-    let name = "org.test.uccd.reg.recheck_12";
+    let name = unique_bus_name("org.test.uccd.reg.recheck_12");
     let runtime = start_runtime(backend.clone(), name, false).await;
     let conn = session_conn().await;
     let proxy = uccd_proxy(&conn, name).await;

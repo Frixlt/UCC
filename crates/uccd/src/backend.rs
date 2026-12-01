@@ -3,16 +3,22 @@
 //! Modular daemon backend orchestrating hardware controllers, telemetry, lighting, config,
 //! power policy, and cooling into [`ucc_dbus::UccdBackend`].
 
+mod charging;
 mod cooling;
 mod cpu;
 mod dbus_impl;
-mod display_gpu;
+mod display_mux;
 mod lighting_power;
+mod nvml_cache;
+mod profile_readback;
+mod profile_rollback;
 mod profile_tx;
+mod system_info;
 
 pub use cooling::{build_default_custom_fan_catalog, run_water_cooler_ble_loop};
 pub use lighting_power::{
-    has_ite_sysfs_leds, select_lighting_transport, select_lighting_transport_with_platform,
+    has_ite_sysfs_leds, lighting_transport_kind_for, select_lighting_transport,
+    select_lighting_transport_with_platform, LightingTransportKind,
 };
 
 use crate::lid::{LidController, LidPolicyConfig};
@@ -306,6 +312,15 @@ pub(super) struct ChargingOpSeqs {
     pub(super) charging_priority: ChargingFieldSeq,
 }
 
+#[derive(Debug, Default)]
+pub(super) struct InFlightChargingBaselines {
+    pub(super) start_threshold: Vec<(u64, u8)>,
+    pub(super) end_threshold: Vec<(u64, u8)>,
+    pub(super) charge_type: Vec<(u64, String)>,
+    pub(super) charging_profile: Vec<(u64, String)>,
+    pub(super) charging_priority: Vec<(u64, String)>,
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct CommittedProfileRecord {
     pub(super) profile: UccProfile,
@@ -313,6 +328,20 @@ pub(super) struct CommittedProfileRecord {
     pub(super) hw_odm: Option<i32>,
     pub(super) hw_ctgp: Option<i32>,
     pub(super) hw_kb: Option<lighting_power::KeyboardRollbackSnapshot>,
+    pub(super) hw_tcc: Option<u8>,
+    pub(super) hw_brightness: Option<i32>,
+    pub(super) hw_webcam: Option<bool>,
+    pub(super) hw_dynamic_boost: Option<u8>,
+    pub(super) charging_op_seqs: CommittedChargingOpSeqs,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct CommittedChargingOpSeqs {
+    pub(super) start: u64,
+    pub(super) end: u64,
+    pub(super) charge_type: u64,
+    pub(super) profile: u64,
+    pub(super) priority: u64,
 }
 
 pub(super) struct InFlightTxGuard<'a> {
@@ -349,10 +378,65 @@ impl Drop for InFlightTxGuard<'_> {
             .lock_mutex(&self.backend.in_flight_kb_baselines);
         kbs.retain(|(id, _)| *id != self.tx_id);
         drop(kbs);
+        let mut tccs = self
+            .backend
+            .lock_mutex(&self.backend.in_flight_tcc_baselines);
+        tccs.retain(|(id, _)| *id != self.tx_id);
+        drop(tccs);
+        let mut brs = self
+            .backend
+            .lock_mutex(&self.backend.in_flight_brightness_baselines);
+        brs.retain(|(id, _)| *id != self.tx_id);
+        drop(brs);
+        let mut wcs = self
+            .backend
+            .lock_mutex(&self.backend.in_flight_webcam_baselines);
+        wcs.retain(|(id, _)| *id != self.tx_id);
+        drop(wcs);
+        let mut dbs = self
+            .backend
+            .lock_mutex(&self.backend.in_flight_dynamic_boost_baselines);
+        dbs.retain(|(id, _)| *id != self.tx_id);
+        drop(dbs);
+        let charging_key = self.tx_id | (1u64 << 63);
+        let removed_charging = {
+            let mut ch = self
+                .backend
+                .lock_mutex(&self.backend.in_flight_charging_baselines);
+            let before = ch.start_threshold.len()
+                + ch.end_threshold.len()
+                + ch.charge_type.len()
+                + ch.charging_profile.len()
+                + ch.charging_priority.len();
+            ch.start_threshold.retain(|(k, _)| *k != charging_key);
+            ch.end_threshold.retain(|(k, _)| *k != charging_key);
+            ch.charge_type.retain(|(k, _)| *k != charging_key);
+            ch.charging_profile.retain(|(k, _)| *k != charging_key);
+            ch.charging_priority.retain(|(k, _)| *k != charging_key);
+            let after = ch.start_threshold.len()
+                + ch.end_threshold.len()
+                + ch.charge_type.len()
+                + ch.charging_profile.len()
+                + ch.charging_priority.len();
+            after < before
+        };
+        if removed_charging {
+            self.backend
+                .charging_write_seq
+                .fetch_add(1, Ordering::SeqCst);
+        }
         self.backend.tdp_write_seq.fetch_add(1, Ordering::SeqCst);
         self.backend.odm_write_seq.fetch_add(1, Ordering::SeqCst);
         self.backend.ctgp_write_seq.fetch_add(1, Ordering::SeqCst);
         self.backend.kb_write_seq.fetch_add(1, Ordering::SeqCst);
+        self.backend.tcc_write_seq.fetch_add(1, Ordering::SeqCst);
+        self.backend
+            .brightness_write_seq
+            .fetch_add(1, Ordering::SeqCst);
+        self.backend.webcam_write_seq.fetch_add(1, Ordering::SeqCst);
+        self.backend
+            .dynamic_boost_write_seq
+            .fetch_add(1, Ordering::SeqCst);
         self.backend
             .in_flight_profile_txs
             .fetch_sub(1, Ordering::SeqCst);
@@ -405,10 +489,11 @@ pub struct LiveUccdBackend {
     pub(super) sysfs: Arc<dyn Sysfs>,
     pub(super) sys_root: PathBuf,
     pub(super) capabilities: PlatformCapabilities,
+    pub(super) mux_supports_dds: bool,
     pub(super) config_manager: Mutex<ConfigManager>,
     pub(super) settings: RwLock<UccSettings>,
     pub(super) config_recovered: AtomicBool,
-    pub(super) has_persisted_config: bool,
+    pub(super) has_persisted_config: AtomicBool,
     pub(super) active_profile: RwLock<UccProfile>,
     pub(super) temp_profile_name: RwLock<Option<String>>,
     pub(super) custom_fan_profiles: RwLock<BTreeMap<String, FanProfile>>,
@@ -454,6 +539,7 @@ pub struct LiveUccdBackend {
     pub(super) hardware_activation_pending: AtomicBool,
     pub(super) hardware_activated: AtomicBool,
     pub(super) activation_wait: Arc<(Mutex<bool>, Condvar)>,
+    pub(super) activation_waiters: AtomicUsize,
     pub(super) in_flight_ops_wait: Arc<(Mutex<usize>, Condvar)>,
     pub(super) nvml: Arc<OnceLock<Option<Arc<NvmlWrapper>>>>,
     pub(super) nvml_init_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -462,8 +548,7 @@ pub struct LiveUccdBackend {
     pub(super) last_daemon_win_lock_ms: AtomicU64,
     pub(super) mode_button_custom_max_prev: Mutex<Option<String>>,
     pub(super) primed_read_only: AtomicBool,
-    pub(super) nvidia_default_power_limit_w: Mutex<Option<(String, f64)>>,
-    pub(super) nvidia_power_offset: Mutex<Option<i32>>,
+    nvml_power_cache: Mutex<nvml_cache::NvmlPowerCache>,
     pub(super) mode_reapply_pending: AtomicBool,
     pub(super) initial_cpu_defaults: Mutex<Option<CpuDefaultsSnapshot>>,
     pub(super) initial_tdp_defaults: Mutex<Option<Vec<Option<i32>>>>,
@@ -474,13 +559,24 @@ pub struct LiveUccdBackend {
     pub(super) profile_commit_epoch: AtomicU64,
     pub(super) next_profile_tx_id: AtomicU64,
     pub(super) next_custom_profile_seq: AtomicU64,
+    pub(super) cpu_write_seq: AtomicU64,
+    pub(super) tcc_write_seq: AtomicU64,
+    pub(super) brightness_write_seq: AtomicU64,
+    pub(super) webcam_write_seq: AtomicU64,
+    pub(super) dynamic_boost_write_seq: AtomicU64,
     pub(super) tdp_write_seq: AtomicU64,
     pub(super) odm_write_seq: AtomicU64,
     pub(super) charging_write_seq: AtomicU64,
     pub(super) charging_op_seq: ChargingOpSeqs,
+    pub(super) in_flight_charging_baselines: Mutex<InFlightChargingBaselines>,
     pub(super) ctgp_write_seq: AtomicU64,
+    pub(super) ctgp_commit_seq: AtomicU64,
+    pub(super) last_direct_ctgp_offset: Mutex<Option<i32>>,
     pub(super) kb_write_seq: AtomicU64,
+    pub(super) kb_hw_writer_seq: AtomicU64,
     pub(super) kb_settings_commit_seq: AtomicU64,
+    pub(super) kb_direct_commit_seq: AtomicU64,
+    pub(super) last_direct_kb_snapshot: Mutex<Option<lighting_power::KeyboardRollbackSnapshot>>,
     pub(super) lightbar_commit_seq: AtomicU64,
     pub(super) in_flight_profile_txs: AtomicUsize,
     pub(super) sleep_state_pending_clear: AtomicBool,
@@ -489,6 +585,10 @@ pub struct LiveUccdBackend {
     pub(super) in_flight_odm_baselines: Mutex<Vec<(u64, i32)>>,
     pub(super) in_flight_ctgp_baselines: Mutex<Vec<(u64, i32)>>,
     pub(super) in_flight_kb_baselines: Mutex<Vec<(u64, lighting_power::KeyboardRollbackSnapshot)>>,
+    pub(super) in_flight_tcc_baselines: Mutex<Vec<(u64, u8)>>,
+    pub(super) in_flight_brightness_baselines: Mutex<Vec<(u64, i32)>>,
+    pub(super) in_flight_webcam_baselines: Mutex<Vec<(u64, bool)>>,
+    pub(super) in_flight_dynamic_boost_baselines: Mutex<Vec<(u64, u8)>>,
     pub(super) latest_committed_profile: Mutex<Option<CommittedProfileRecord>>,
     pub(super) hw_reconcile_lock: Mutex<()>,
     reconcile_backoff: Mutex<Option<profile_tx::ReconcileFailureBackoff>>,
@@ -514,6 +614,45 @@ impl LiveUccdBackend {
         preloaded: Option<(UccSettings, bool, bool)>,
     ) -> Self {
         let capabilities = deps.platform.capabilities();
+        let chassis_dmi = if deps.sys_root == Path::new("/") {
+            DmiInfo::read_from_sysfs(deps.sysfs.as_ref())
+        } else {
+            let mut dmi = DmiInfo::read_from_sysfs(deps.sysfs.as_ref());
+            let scoped_board = deps.sys_root.join("sys/class/dmi/id/board_name");
+            if let Ok(board) = deps.sysfs.read(&scoped_board) {
+                let trimmed = board.trim();
+                if !trimmed.is_empty() {
+                    dmi.board_name = trimmed.to_string();
+                }
+            }
+            let scoped_product = deps.sys_root.join("sys/class/dmi/id/product_name");
+            if let Ok(product) = deps.sysfs.read(&scoped_product) {
+                let trimmed = product.trim();
+                if !trimmed.is_empty() {
+                    dmi.product_name = trimmed.to_string();
+                }
+            }
+            dmi
+        };
+        let chassis_cpu_vendor = if deps.sys_root == Path::new("/") {
+            ucc_hardware::CpuVendor::read_from_sysfs(deps.sysfs.as_ref())
+        } else {
+            deps.sysfs
+                .read(&deps.sys_root.join("proc/cpuinfo"))
+                .ok()
+                .and_then(|raw| {
+                    raw.lines().find_map(|line| {
+                        line.strip_prefix("vendor_id")
+                            .and_then(|r| r.split_once(':'))
+                            .map(|(_, v)| ucc_hardware::CpuVendor::from_str_hint(v))
+                            .filter(|v| *v != ucc_hardware::CpuVendor::Unknown)
+                    })
+                })
+                .unwrap_or_else(|| ucc_hardware::CpuVendor::read_from_sysfs(deps.sysfs.as_ref()))
+        };
+        let mux_supports_dds =
+            ucc_hardware::disambiguate_chassis_profile(&chassis_dmi, chassis_cpu_vendor, None)
+                .supports_dds;
         let (mut settings, recovered, has_persisted_config) = match preloaded {
             Some(cfg) => cfg,
             None => {
@@ -632,10 +771,11 @@ impl LiveUccdBackend {
             sysfs: deps.sysfs,
             sys_root: deps.sys_root,
             capabilities,
+            mux_supports_dds,
             config_manager: Mutex::new(deps.config_manager),
             settings: RwLock::new(settings),
             config_recovered: AtomicBool::new(recovered),
-            has_persisted_config,
+            has_persisted_config: AtomicBool::new(has_persisted_config),
             active_profile: RwLock::new(active_profile),
             temp_profile_name: RwLock::new(None),
             custom_fan_profiles: RwLock::new(custom_fan_map),
@@ -675,6 +815,7 @@ impl LiveUccdBackend {
             hardware_activation_pending: AtomicBool::new(false),
             hardware_activated: AtomicBool::new(false),
             activation_wait: Arc::new((Mutex::new(false), Condvar::new())),
+            activation_waiters: AtomicUsize::new(0),
             in_flight_ops_wait: Arc::new((Mutex::new(0), Condvar::new())),
             nvml,
             nvml_init_handle: Mutex::new(None),
@@ -683,8 +824,7 @@ impl LiveUccdBackend {
             last_daemon_win_lock_ms: AtomicU64::new(0),
             mode_button_custom_max_prev: Mutex::new(None),
             primed_read_only: AtomicBool::new(false),
-            nvidia_default_power_limit_w: Mutex::new(None),
-            nvidia_power_offset: Mutex::new(None),
+            nvml_power_cache: Mutex::new(nvml_cache::NvmlPowerCache::default()),
             mode_reapply_pending: AtomicBool::new(false),
             initial_cpu_defaults: Mutex::new(None),
             initial_tdp_defaults: Mutex::new(None),
@@ -695,13 +835,24 @@ impl LiveUccdBackend {
             profile_commit_epoch: AtomicU64::new(0),
             next_profile_tx_id: AtomicU64::new(0),
             next_custom_profile_seq: AtomicU64::new(0),
+            cpu_write_seq: AtomicU64::new(0),
+            tcc_write_seq: AtomicU64::new(0),
+            brightness_write_seq: AtomicU64::new(0),
+            webcam_write_seq: AtomicU64::new(0),
+            dynamic_boost_write_seq: AtomicU64::new(0),
             tdp_write_seq: AtomicU64::new(0),
             odm_write_seq: AtomicU64::new(0),
             charging_write_seq: AtomicU64::new(0),
             charging_op_seq: ChargingOpSeqs::default(),
+            in_flight_charging_baselines: Mutex::new(InFlightChargingBaselines::default()),
             ctgp_write_seq: AtomicU64::new(0),
+            ctgp_commit_seq: AtomicU64::new(0),
+            last_direct_ctgp_offset: Mutex::new(None),
             kb_write_seq: AtomicU64::new(0),
+            kb_hw_writer_seq: AtomicU64::new(0),
             kb_settings_commit_seq: AtomicU64::new(0),
+            kb_direct_commit_seq: AtomicU64::new(0),
+            last_direct_kb_snapshot: Mutex::new(None),
             lightbar_commit_seq: AtomicU64::new(0),
             in_flight_profile_txs: AtomicUsize::new(0),
             sleep_state_pending_clear: AtomicBool::new(false),
@@ -710,6 +861,10 @@ impl LiveUccdBackend {
             in_flight_odm_baselines: Mutex::new(Vec::new()),
             in_flight_ctgp_baselines: Mutex::new(Vec::new()),
             in_flight_kb_baselines: Mutex::new(Vec::new()),
+            in_flight_tcc_baselines: Mutex::new(Vec::new()),
+            in_flight_brightness_baselines: Mutex::new(Vec::new()),
+            in_flight_webcam_baselines: Mutex::new(Vec::new()),
+            in_flight_dynamic_boost_baselines: Mutex::new(Vec::new()),
             latest_committed_profile: Mutex::new(None),
             hw_reconcile_lock: Mutex::new(()),
             reconcile_backoff: Mutex::new(None),
@@ -865,10 +1020,25 @@ impl LiveUccdBackend {
         self.capabilities.device.webcam_switch && self.platform.is_available()
     }
 
+    /// Synchronizes `latest_committed_profile` in-place when a direct setter commits a
+    /// field mutation onto the currently active profile, preventing stale rollback targets.
+    pub(super) fn sync_latest_committed_profile(&self, updated: &UccProfile) {
+        let mut latest = self.lock_mutex(&self.latest_committed_profile);
+        if let Some(ref mut rec) = *latest {
+            if rec.profile.id == updated.id {
+                rec.profile = updated.clone();
+            }
+        }
+    }
+
     pub(super) fn set_webcam_internal(&self, enabled: bool) -> bool {
-        !self.shutdown_wait_expired.load(Ordering::SeqCst)
-            && self.webcam_sw_available_impl()
-            && self.platform.set_webcam(enabled).is_ok()
+        if self.shutdown_wait_expired.load(Ordering::SeqCst) || !self.webcam_sw_available_impl() {
+            return false;
+        }
+        self.webcam_write_seq.fetch_add(1, Ordering::SeqCst);
+        let ok = self.platform.set_webcam(enabled).is_ok();
+        self.webcam_write_seq.fetch_add(1, Ordering::SeqCst);
+        ok
     }
 
     pub(super) fn nested_sample_value(ts_ms: i64, data: i32) -> OwnedValue {
@@ -944,7 +1114,14 @@ impl LiveUccdBackend {
     /// Synchronizes EC `0x0741 BIT(0)` (`AP_EXIST`) with `experimental.modeButton0x00b0Action`
     /// and `experimental.hotkeyActions["mode_button"]`.
     pub fn sync_mode_button_ec_enable(&self, force_write_disable: bool) {
-        if ucc_config::is_read_only_preview() || self.is_vendor_unsupported() {
+        if ucc_config::is_read_only_preview()
+            || self.is_vendor_unsupported()
+            || self.write_aborted_by_shutdown()
+        {
+            return;
+        }
+        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        if self.write_aborted_by_shutdown() {
             return;
         }
         let mode_act = self.hotkey_action_for("mode_button");
@@ -956,6 +1133,165 @@ impl LiveUccdBackend {
                         "Failed to set EC mode-enable (0x0741 BIT(0)) to {enable}: {err}"
                     );
                 }
+            }
+        }
+    }
+
+    /// Returns `true` when the active profile uses Custom ODM mode (`0x0741.0` held by EC),
+    /// so a `0x00B0` mode-button event arriving while `mode_button == "firmware"` should cycle
+    /// profiles in userspace instead of being silently dropped.
+    pub fn should_cycle_profiles_on_firmware_mode_button(&self) -> bool {
+        self.read_rw(&self.active_profile)
+            .odm_profile_name
+            .as_deref()
+            .is_some_and(|name| name.trim().eq_ignore_ascii_case("custom"))
+    }
+
+    /// Re-synchronizes `FanController` with the live EC after hardware Fan Boost (`0x00A7`/
+    /// `0x00AA`/`0x00AC`) or EC safety override (`0x00BB`) notifications.
+    pub fn sync_fan_state_from_ec(&self) {
+        if ucc_config::is_read_only_preview()
+            || self.is_vendor_unsupported()
+            || self.write_aborted_by_shutdown()
+        {
+            return;
+        }
+        let fan_enabled = self.fan_control_enabled.load(Ordering::SeqCst);
+        if fan_enabled {
+            let _ = self.tick_fans_once();
+        } else {
+            let mut fc = self.lock_mutex(&self.fan_controller);
+            if !self.write_aborted_by_shutdown() {
+                if let Err(err) = fc.restore_auto(self.platform.as_ref()) {
+                    tracing::debug!("sync_fan_state_from_ec: restore_auto skipped: {err}");
+                }
+            }
+        }
+    }
+
+    /// Handles system-level WMI EC events off the 50ms polling thread (`0x00AB`, `0x00AA`/`0x00AC`,
+    /// `0x00B8`, `0x00BB`, `0x00C2`).
+    pub fn handle_wmi_system_event(
+        &self,
+        kind: &str,
+        raw_evt: ucc_hardware::UwccWmiEvent,
+        emitter: Option<&dyn ucc_hardware::UinputEmitter>,
+    ) {
+        if self.write_aborted_by_shutdown() {
+            return;
+        }
+        match kind {
+            "dc_adapter_changed" => {
+                tracing::info!(
+                    code = format_args!("0x{:04x}", raw_evt.code),
+                    "EC DC adapter change event received; restoring charging state and reconciling power profile"
+                );
+                let active = self.read_rw(&self.active_profile).clone();
+                self.apply_charging_settings_for_profile(&active);
+                self.restore_usb_sleep_charging_from_settings();
+                self.reconcile_power_state(true);
+            }
+            "sync_fan_boost_from_ec" => {
+                tracing::info!(
+                    code = format_args!("0x{:04x}", raw_evt.code),
+                    "EC Fan Boost auto-off/state event received; syncing FanController"
+                );
+                self.sync_fan_state_from_ec();
+            }
+            "sync_ec_safety" => {
+                tracing::warn!(
+                    code = format_args!("0x{:04x}", raw_evt.code),
+                    "EC fan safety / emergency override (EV_SAFETY) event received; syncing FanController"
+                );
+                self.sync_fan_state_from_ec();
+            }
+            "sync_fn_lock_from_ec" => {
+                if !self.is_vendor_unsupported() {
+                    let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+                    if self.write_aborted_by_shutdown() {
+                        return;
+                    }
+                    let live_fn_lock = self
+                        .discover_fn_lock_path()
+                        .and_then(|p| self.sysfs.read(&p).ok())
+                        .and_then(|s| match s.trim() {
+                            "1" => Some(true),
+                            "0" => Some(false),
+                            _ => None,
+                        })
+                        .or_else(|| self.platform.read_fn_lock().ok());
+                    if let Some(live) = live_fn_lock {
+                        let prev = self.read_rw(&self.settings).fn_lock_enabled;
+                        if prev != Some(live) {
+                            if ucc_config::is_read_only_preview() {
+                                self.write_rw(&self.settings).fn_lock_enabled = Some(live);
+                            } else {
+                                let _ = self.update_settings(|s| {
+                                    s.fn_lock_enabled = Some(live);
+                                    Some(())
+                                });
+                            }
+                            tracing::info!(
+                                fn_lock = live,
+                                "Synchronized fn_lock state from EC WMI 0x00B8"
+                            );
+                        }
+                    }
+                }
+                if let Some(em) = emitter {
+                    let hotkey = ucc_hardware::translate_wmi_event(raw_evt);
+                    if let Err(err) = em.emit_hotkey(hotkey) {
+                        tracing::debug!(
+                            "Failed emitting Fn-Lock WMI uinput event 0x{:04x}: {}",
+                            raw_evt.code,
+                            err
+                        );
+                    }
+                }
+            }
+            "sync_wc_pwup" => {
+                tracing::info!(
+                    code = format_args!("0x{:04x}", raw_evt.code),
+                    "EC liquid cooler power level change (EV_HWOC 0x00C2) received; refreshing NVML baseline & PWUP"
+                );
+                self.invalidate_nvml_power_caches();
+                if self.water_cooler_connected.load(Ordering::SeqCst) {
+                    self.sync_water_cooler_pwup(true);
+                }
+            }
+            other => {
+                tracing::debug!(kind = other, "Ignoring unknown WMI system event");
+            }
+        }
+    }
+
+    /// Restores persisted `usbSleepCharging` (`0x0767 BIT(4)`) via `PlatformBackend::set_usb_sleep_charging`.
+    pub(super) fn restore_usb_sleep_charging_from_settings(&self) {
+        if ucc_config::is_read_only_preview()
+            || self.is_vendor_unsupported()
+            || self.write_aborted_by_shutdown()
+            || !self.platform.is_available()
+        {
+            return;
+        }
+        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        if self.write_aborted_by_shutdown() {
+            return;
+        }
+        let Some(enabled) = self
+            .read_rw(&self.settings)
+            .extra
+            .get("usbSleepCharging")
+            .and_then(serde_json::Value::as_bool)
+        else {
+            return;
+        };
+        if let Err(err) = self.platform.set_usb_sleep_charging(enabled) {
+            if !matches!(err, ucc_hardware::PlatformError::Unsupported(_)) {
+                tracing::warn!(
+                    enabled,
+                    "Failed restoring USB Sleep Charging (0x0767.4): {err}"
+                );
             }
         }
     }
@@ -1091,6 +1427,10 @@ impl LiveUccdBackend {
             }
         };
 
+        if key_id == "fan_boost" {
+            self.sync_fan_state_from_ec();
+        }
+
         match action {
             "firmware" | "default" => {
                 if key_id == "mode_button" {
@@ -1156,20 +1496,24 @@ impl LiveUccdBackend {
                         _ => self.get_webcam_sw_status(),
                     };
                     if !ucc_config::is_read_only_preview() && !self.write_aborted_by_shutdown() {
-                        let updated = {
-                            let mut active = self.write_rw(&self.active_profile);
-                            active.webcam.use_status = true;
-                            active.webcam.status = enabled;
-                            active.clone()
-                        };
-                        let _ = self.persist_active_profile_and_settings(
+                        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+                        if self.persist_active_profile_and_settings(
                             |_| {},
                             |prof| {
                                 prof.webcam.use_status = true;
                                 prof.webcam.status = enabled;
                             },
-                        );
-                        self.emit_profile_changed(&updated);
+                        ) {
+                            let updated = {
+                                let mut active = self.write_rw(&self.active_profile);
+                                active.webcam.use_status = true;
+                                active.webcam.status = enabled;
+                                active.clone()
+                            };
+                            self.sync_latest_committed_profile(&updated);
+                            drop(_reconcile_guard);
+                            self.emit_profile_changed(&updated);
+                        }
                     }
                 } else {
                     let next = !self.get_webcam_sw_status();
@@ -1195,6 +1539,9 @@ impl LiveUccdBackend {
                             return;
                         }
                     };
+                    if self.write_aborted_by_shutdown() {
+                        return;
+                    }
                     self.record_daemon_win_lock_write();
                     match self.platform.set_win_lock(!cur) {
                         Ok(()) => self.record_daemon_win_lock_write(),
@@ -1359,6 +1706,10 @@ impl LiveUccdBackend {
         self.hardware_activated.load(Ordering::SeqCst)
     }
 
+    pub fn activation_waiter_count(&self) -> usize {
+        self.activation_waiters.load(Ordering::SeqCst)
+    }
+
     pub fn set_activation_pending(&self, pending: bool) {
         self.hardware_activation_pending
             .store(pending, Ordering::SeqCst);
@@ -1377,6 +1728,14 @@ impl LiveUccdBackend {
         if self.hardware_activation_pending.load(Ordering::SeqCst)
             && self.hardware_activated.load(Ordering::SeqCst)
         {
+            struct ActivationWaiterGuard<'a>(&'a AtomicUsize);
+            impl Drop for ActivationWaiterGuard<'_> {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            self.activation_waiters.fetch_add(1, Ordering::SeqCst);
+            let _waiter_guard = ActivationWaiterGuard(&self.activation_waiters);
             let (lock, cvar) = &*self.activation_wait;
             let deadline = Instant::now() + std::time::Duration::from_secs(5);
             let mut pending = self.lock_mutex(lock);
@@ -1610,6 +1969,10 @@ impl LiveUccdBackend {
         let lightbar_started = Instant::now();
         if let Some(ref lb_cfg) = lb_val {
             let mut lb = self.lock_mutex(&self.lightbar_ctrl);
+            if self.write_aborted_by_shutdown() {
+                self.lightbar_animating.store(false, Ordering::SeqCst);
+                return;
+            }
             let _ = lb.configure(lb_cfg);
             self.set_lightbar_animating(lb.is_animating());
         }
@@ -1642,6 +2005,7 @@ impl LiveUccdBackend {
             let _ = self.tick_fans_once();
         }
         if !self.shutting_down.load(Ordering::SeqCst) {
+            self.refresh_nvml_power_telemetry_if_cleared();
             self.sync_mode_button_ec_enable(true);
             self.mark_startup_degraded(false);
             self.set_activation_pending(false);
@@ -1705,153 +2069,31 @@ impl LiveUccdBackend {
 
         let now = Instant::now();
         let ts = unix_ms();
+        let cache_epoch = self.lock_mutex(&self.nvml_power_cache).cache_epoch;
         let mut collector = self.lock_mutex(&self.telemetry);
-        let snap = collector.poll(now, ts);
+        let mut snap = collector.poll(now, ts);
         drop(collector);
         if self.shutting_down.load(Ordering::SeqCst) {
             return snap;
         }
-        self.record_nvidia_baseline_if_needed(&snap);
-        *self.write_rw(&self.latest_telemetry) = Some(snap.clone());
-        self.reapply_nvml_ctgp_if_pending(Some(&snap));
-        snap
-    }
-
-    pub(super) fn reapply_nvml_ctgp_if_pending(&self, snap: Option<&TelemetrySnapshot>) {
-        if !self.nvml_ctgp_reapply_pending.load(Ordering::SeqCst) {
-            return;
-        }
-        if !self.capabilities.device.ctgp_supported {
-            self.nvml_ctgp_reapply_pending
-                .store(false, Ordering::SeqCst);
-            self.nvml_ctgp_reapply_failures.store(0, Ordering::SeqCst);
-            return;
-        }
-        if !self.hardware_activated.load(Ordering::SeqCst)
-            || self.hardware_activation_pending.load(Ordering::SeqCst)
-            || self.write_aborted_by_shutdown()
-            || ucc_config::is_read_only_preview()
-        {
-            return;
-        }
-        let has_nvml = self.nvml_wrapper().is_some();
-        if !has_nvml {
-            return;
-        }
-        // Fast-path: if the active profile needs no cTGP offset or it is already applied,
-        // clear the pending flag immediately without probing sysfs/EC every 200ms (`U6-OPT1`).
-        if self.in_flight_profile_txs.load(Ordering::SeqCst) > 0 {
-            return;
-        }
-        let desired_fast = self.read_rw(&self.active_profile).nvidia_ctgp_offset;
-        let no_work_needed = match desired_fast {
-            None => true,
-            Some(offset) => *self.lock_mutex(&self.nvidia_power_offset) == Some(offset),
+        self.record_nvidia_baseline_if_needed(&snap, cache_epoch);
+        let cache_valid = {
+            let mut latest = self.write_rw(&self.latest_telemetry);
+            let valid = self.lock_mutex(&self.nvml_power_cache).cache_epoch == cache_epoch;
+            if !valid {
+                if let Some(dgpu) = snap.dgpu.as_mut() {
+                    dgpu.default_power_limit_w = None;
+                    dgpu.max_power_limit_w = None;
+                    dgpu.enforced_power_limit_w = None;
+                }
+            }
+            *latest = Some(snap.clone());
+            valid
         };
-        if no_work_needed {
-            let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-            if self.in_flight_profile_txs.load(Ordering::SeqCst) > 0 {
-                return;
-            }
-            let desired_locked = self.read_rw(&self.active_profile).nvidia_ctgp_offset;
-            let done_locked = match desired_locked {
-                None => true,
-                Some(offset) => *self.lock_mutex(&self.nvidia_power_offset) == Some(offset),
-            };
-            if done_locked {
-                self.nvml_ctgp_reapply_pending
-                    .store(false, Ordering::SeqCst);
-                self.nvml_ctgp_reapply_failures.store(0, Ordering::SeqCst);
-                return;
-            }
+        if cache_valid {
+            self.reapply_nvml_ctgp_if_pending(Some(&snap));
         }
-        let has_dgpu_bdf = snap
-            .and_then(|s| s.dgpu.as_ref())
-            .and_then(|d| d.bdf.as_ref())
-            .is_some()
-            || self
-                .read_rw(&self.latest_telemetry)
-                .as_ref()
-                .and_then(|s| s.dgpu.as_ref())
-                .and_then(|d| d.bdf.as_ref())
-                .is_some();
-        let has_baseline = self
-            .lock_mutex(&self.nvidia_default_power_limit_w)
-            .is_some()
-            || snap.and_then(|s| s.dgpu.as_ref()).is_some_and(|d| {
-                d.default_power_limit_w.is_some() || d.max_power_limit_w.is_some()
-            });
-        if !(has_dgpu_bdf && has_baseline)
-            && self.nvidia_ctgp_sysfs_path().is_none()
-            && self.platform.read_ctgp_limits().is_none()
-        {
-            return;
-        }
-        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-        if !self.nvml_ctgp_reapply_pending.load(Ordering::SeqCst)
-            || self.in_flight_profile_txs.load(Ordering::SeqCst) > 0
-        {
-            return;
-        }
-        let desired_offset = self.read_rw(&self.active_profile).nvidia_ctgp_offset;
-        match desired_offset {
-            None => {
-                self.nvml_ctgp_reapply_pending
-                    .store(false, Ordering::SeqCst);
-                self.nvml_ctgp_reapply_failures.store(0, Ordering::SeqCst);
-            }
-            Some(offset) if *self.lock_mutex(&self.nvidia_power_offset) == Some(offset) => {
-                self.nvml_ctgp_reapply_pending
-                    .store(false, Ordering::SeqCst);
-                self.nvml_ctgp_reapply_failures.store(0, Ordering::SeqCst);
-            }
-            Some(offset) => {
-                if self.set_nvidia_power_offset_internal(offset) {
-                    self.nvml_ctgp_reapply_pending
-                        .store(false, Ordering::SeqCst);
-                    self.nvml_ctgp_reapply_failures.store(0, Ordering::SeqCst);
-                } else {
-                    let failures = self
-                        .nvml_ctgp_reapply_failures
-                        .fetch_add(1, Ordering::SeqCst)
-                        .saturating_add(1);
-                    if failures >= 5 {
-                        self.nvml_ctgp_reapply_pending
-                            .store(false, Ordering::SeqCst);
-                        tracing::warn!(
-                            offset,
-                            attempts = failures,
-                            "Deferred NVML cTGP offset reapply failed after {} attempts; giving up",
-                            failures
-                        );
-                    } else {
-                        tracing::debug!(
-                            offset,
-                            attempt = failures,
-                            "Deferred NVML cTGP offset reapply failed; will retry"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    pub(super) fn record_nvidia_baseline_if_needed(&self, snap: &TelemetrySnapshot) {
-        if let Some(ref dgpu) = snap.dgpu {
-            let immutable_base = dgpu
-                .default_power_limit_w
-                .or(dgpu.max_power_limit_w)
-                .or(dgpu.enforced_power_limit_w);
-            if let (Some(ref bdf), Some(base_w)) = (&dgpu.bdf, immutable_base) {
-                let mut baseline = self.lock_mutex(&self.nvidia_default_power_limit_w);
-                if baseline
-                    .as_ref()
-                    .is_none_or(|(stored_bdf, _)| stored_bdf != bdf)
-                {
-                    *baseline = Some((bdf.clone(), base_w));
-                }
-            }
-        }
+        snap
     }
 
     /// Tears down transient BLE cooler state and hands EC control cleanly back to firmware
@@ -1886,20 +2128,43 @@ impl LiveUccdBackend {
     /// Restores lightbar idle state and experimental mode-button intercept on resume from sleep
     /// without repeating welcome animation (`ISSUE-04`).
     pub fn on_system_resume(&self) {
+        self.invalidate_nvml_power_caches();
+        self.lock_mutex(&self.telemetry).reset_energy_baselines();
         self.cooler_suspending.store(false, Ordering::SeqCst);
         self.lock_mutex(&self.cooler_controller)
             .on_prepare_for_sleep(false);
         if self.water_cooler_enabled.load(Ordering::SeqCst) {
             self.replay_active_cooler_profile();
         }
+        if !ucc_config::is_read_only_preview()
+            && !self.is_vendor_unsupported()
+            && !self.write_aborted_by_shutdown()
         {
             let mut lb = self.lock_mutex(&self.lightbar_ctrl);
-            let _ = lb.on_resume();
-            self.set_lightbar_animating(lb.is_animating());
+            if self.write_aborted_by_shutdown() {
+                self.lightbar_animating.store(false, Ordering::SeqCst);
+            } else {
+                let _ = lb.on_resume();
+                self.set_lightbar_animating(lb.is_animating());
+            }
         }
         if !self.is_lid_closed() {
             self.restore_lid_lighting();
+            if !ucc_config::is_read_only_preview()
+                && !self.is_vendor_unsupported()
+                && !self.write_aborted_by_shutdown()
+            {
+                let mut kb = self.lock_mutex(&self.keyboard_ctrl);
+                if !self.write_aborted_by_shutdown() && !self.is_lid_closed() {
+                    self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
+                    let _ = kb.on_resume();
+                    self.kb_write_seq.fetch_add(1, Ordering::SeqCst);
+                }
+            }
         }
+        let active = self.read_rw(&self.active_profile).clone();
+        self.apply_charging_settings_for_profile(&active);
+        self.restore_usb_sleep_charging_from_settings();
         self.restore_fn_lock_from_settings();
         self.sync_mode_button_ec_enable(false);
     }
@@ -1911,6 +2176,10 @@ impl LiveUccdBackend {
             || self.is_vendor_unsupported()
             || self.write_aborted_by_shutdown()
         {
+            return;
+        }
+        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        if self.write_aborted_by_shutdown() {
             return;
         }
         let Some(fn_lock) = self.read_rw(&self.settings).fn_lock_enabled else {

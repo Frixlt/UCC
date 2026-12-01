@@ -5,7 +5,7 @@ void GuiAudit::aboutLoggingPreferenceAndFolderAction() {
     control("TestVisualFixture");ucc::MainWindow window;window.resize(1024,768);window.show();
     auto *aboutBtn=window.findChild<QPushButton*>("aboutNavigation");QVERIFY(aboutBtn);
     QTest::mouseClick(aboutBtn,Qt::LeftButton);
-    auto *page=window.findChild<QScrollArea*>("aboutPage");QVERIFY(page);page->verticalScrollBar()->setValue(page->verticalScrollBar()->maximum());QTest::qWait(300);
+    auto *page=window.findChild<QScrollArea*>("aboutPage");QVERIFY(page);page->verticalScrollBar()->setValue(page->verticalScrollBar()->maximum());QCoreApplication::processEvents();
     auto *toggle=page->findChild<QCheckBox*>("saveApplicationLogs");auto *open=page->findChild<QPushButton*>("openLogsDirectory");QVERIFY(toggle);QVERIFY(open);
     QCOMPARE(toggle->parentWidget()->objectName(),QString("card"));
     QCOMPARE(page->findChild<QLabel*>("logsDirectoryPath")->font().pixelSize(),12);
@@ -29,7 +29,7 @@ void GuiAudit::aboutLoggingPreferenceAndFolderAction() {
 void GuiAudit::aboutBuildCreditsAndBundledLicense() {
     control("TestVisualFixture");ucc::MainWindow window;window.resize(1024,768);window.show();
     auto *aboutBtn=window.findChild<QPushButton*>("aboutNavigation");QVERIFY(aboutBtn);
-    QCOMPARE(aboutBtn->text(),QString("About"));QTest::mouseClick(aboutBtn,Qt::LeftButton);QTest::qWait(300);
+    QCOMPARE(aboutBtn->text(),QString("About"));QTest::mouseClick(aboutBtn,Qt::LeftButton);QCoreApplication::processEvents();
     auto *page=window.findChild<QScrollArea*>("aboutPage");QVERIFY(page);
     QCOMPARE(window.findChild<QLabel*>("aboutMark")->text(),QString("ucc-rs"));
     QCOMPARE(window.findChild<QLabel*>("aboutVersion")->text(),QString(UCC_VERSION));
@@ -121,26 +121,38 @@ void GuiAudit::renderReferencePages() {
     ucc::FluentTheme::setMode(qEnvironmentVariable("UCC_AUDIT_THEME")=="dark" ? ucc::FluentTheme::Mode::Dark : ucc::FluentTheme::Mode::Light,false);
     control("TestVisualFixture");
     ucc::MainWindow window;
-    window.resize(1280,900);window.show();QTest::qWait(2400);
+    const QString output=qEnvironmentVariable("UCC_SCREENSHOT_DIR");
+    const bool capturing=!output.isEmpty();
+    if(capturing) QVERIFY(QDir().mkpath(output));
+    window.resize(1280,900);window.show();
+    auto hasConnectedLabel = [&window]() {
+      for(auto *label:window.findChildren<QLabel*>()) if(label->text()=="Connected") return true;
+      return false;
+    };
+    if(capturing) {
+      QTest::qWait(2400);
+      QVERIFY2(hasConnectedLabel(),"Overview must reflect the current cooler connection, not its initial placeholder");
+    } else {
+      QTRY_VERIFY_WITH_TIMEOUT(hasConnectedLabel(), 3500);
+    }
     auto *navigation=window.findChild<QListWidget*>("navigation");QVERIFY(navigation);
     auto *aboutBtn=window.findChild<QPushButton*>("aboutNavigation");QVERIFY(aboutBtn);
     auto *profilesCombo=window.findChild<QComboBox*>("profileName");QVERIFY(profilesCombo);QCOMPARE(profilesCombo->count(),3);
     auto *keyboard=window.findChild<ucc::KeyboardVisualizerWidget*>();QVERIFY(keyboard);
     QVERIFY(window.findChild<ucc::FanControlTab*>()->isWaterCoolerEnabled());
-    bool hasConnectedStatus=false;
-    for(auto *label:window.findChildren<QLabel*>()) hasConnectedStatus |= label->text()=="Connected";
-    QVERIFY2(hasConnectedStatus,"Overview must reflect the current cooler connection, not its initial placeholder");
-    const QString output=qEnvironmentVariable("UCC_SCREENSHOT_DIR");
-    if(!output.isEmpty()) QVERIFY(QDir().mkpath(output));
+    auto settle = [capturing](int ms) {
+      if(capturing) QTest::qWait(ms);
+      else QCoreApplication::processEvents();
+    };
     const QList<QPair<int,QString>> refPages={{0,"overview"},{1,"profiles"},{2,"cooler-settings"},{3,"watercool-settings"},{4,"monitor"},{5,"lighting"},{9,"about"}};
     const QList<QPair<int,QString>> allPages={{0,"overview"},{1,"profiles"},{2,"cooler-settings"},{3,"watercool-settings"},{4,"monitor"},{5,"lighting"},{6,"power-devices"},{7,"battery-processes"},{8,"experimental"},{9,"about"}};
     auto auditAllPages = [&](const QSize &targetSize, const QString &suffix, bool captureRef) {
       window.resize(targetSize);
-      QTest::qWait(80);
+      settle(80);
       for(const auto &[row,name]:allPages) {
         if(row<9) navigation->setCurrentRow(row); else QTest::mouseClick(aboutBtn,Qt::LeftButton);
         const bool isRef = std::any_of(refPages.cbegin(), refPages.cend(), [row](const auto &p){return p.first==row;});
-        QTest::qWait(captureRef && row==3 ? 2400 : (isRef ? 350 : 120));
+        settle(captureRef && row==3 ? 2400 : (isRef ? 350 : 120));
         if(row==2 || row==3){auto *cooling=window.findChild<QTabWidget *>("coolingPages");QVERIFY(cooling);QCOMPARE(cooling->currentIndex(),row-2);QVERIFY(!cooling->tabBar()->isVisible());}
         verifyWindowFitsLayout(window, targetSize, name + "-" + suffix);
         if(QTest::currentTestFailed()) return;
@@ -150,11 +162,11 @@ void GuiAudit::renderReferencePages() {
           const auto segButtons=segBar->findChildren<QPushButton*>("lightingSegmentButton");
           QCOMPARE(segButtons.size(),3);
           for(qsizetype sub=1;sub<segButtons.size();++sub) {
-            QTest::mouseClick(segButtons[sub],Qt::LeftButton);QTest::qWait(80);
+            QTest::mouseClick(segButtons[sub],Qt::LeftButton);settle(80);
             verifyWindowFitsLayout(window, targetSize, QString("lighting-sub%1-%2").arg(sub).arg(suffix));
             if(QTest::currentTestFailed()) return;
           }
-          QTest::mouseClick(segButtons[0],Qt::LeftButton);QTest::qWait(60);
+          QTest::mouseClick(segButtons[0],Qt::LeftButton);settle(60);
         }
         if(!output.isEmpty() && isRef) {
           const QString file = captureRef ? (output+"/"+name+".png") : (output+"/"+name+"-small.png");

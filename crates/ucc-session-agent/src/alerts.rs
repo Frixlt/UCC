@@ -15,13 +15,22 @@ pub enum DriverAlertAction {
 #[derive(Debug, Default, Clone)]
 pub struct DriverAlertState {
     current_problem: String,
-    notified_problem: String,
+    notified: bool,
     generation: u64,
     active_id: u32,
     pending: bool,
 }
 
 impl DriverAlertState {
+    /// Clears cached notification tracking after the desktop notification daemon restarts
+    /// so stale notification IDs are never closed against the new daemon instance.
+    pub fn reset_notifications(&mut self) {
+        self.notified = false;
+        self.active_id = 0;
+        self.pending = false;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
     pub fn evaluate(&mut self, status: &Value) -> (u64, DriverAlertAction) {
         let healthy = status
             .get("healthy")
@@ -41,8 +50,8 @@ impl DriverAlertState {
         if problem != self.current_problem {
             self.current_problem.clear();
             self.current_problem.push_str(problem);
-            self.notified_problem.clear();
-            self.generation += 1;
+            self.notified = false;
+            self.generation = self.generation.wrapping_add(1);
             self.pending = false;
             if self.active_id != 0 {
                 close_id = Some(self.active_id);
@@ -50,7 +59,7 @@ impl DriverAlertState {
             }
         }
 
-        if problem.is_empty() || self.pending || self.notified_problem == problem {
+        if problem.is_empty() || self.pending || self.notified {
             let act = match close_id {
                 Some(id) => DriverAlertAction::Close(id),
                 None => DriverAlertAction::None,
@@ -81,7 +90,7 @@ impl DriverAlertState {
         self.pending = false;
         if let Some(id) = notification_id {
             self.active_id = id;
-            self.notified_problem = self.current_problem.clone();
+            self.notified = true;
         }
         None
     }
@@ -179,6 +188,18 @@ mod tests {
 
         let (_, act3) = st.evaluate(&json!({"healthy": true}));
         assert_eq!(act3, DriverAlertAction::Close(42));
+    }
+
+    #[test]
+    fn driver_alert_reset_notifications_invalidates_stale_id_and_allows_renotify() {
+        let mut st = DriverAlertState::default();
+        let (g1, act1) = st.evaluate(&json!({"healthy": false, "message": "tuxedo_io missing"}));
+        assert_eq!(act1, DriverAlertAction::Notify("tuxedo_io missing".into()));
+        assert_eq!(st.on_notify_finished(g1, Some(42)), None);
+
+        st.reset_notifications();
+        let (_, act2) = st.evaluate(&json!({"healthy": false, "message": "tuxedo_io missing"}));
+        assert_eq!(act2, DriverAlertAction::Notify("tuxedo_io missing".into()));
     }
 
     #[test]

@@ -24,6 +24,11 @@ public:
     void setEditable(bool editable);
     bool isEditable() const { return m_editable; }
 
+    /** Minimum non-zero duty % enforced during drag edits (0 = disabled; 25% avoids EC kickstart cycling). */
+    void setMinNonZeroDuty(double minDuty);
+    double minNonZeroDuty() const { return m_minNonZeroDuty; }
+    static double snapDutyToMinNonZero(double duty, double minNonZeroDuty);
+
     /** Set a title string drawn at the top of the widget. */
     void setTitle(const QString &title) { if (m_title != title) { m_title = title; m_gridCacheDirty = true; update(); } }
     QString title() const { return m_title; }
@@ -50,6 +55,7 @@ private:
     QVector<Point> m_points;
     int m_draggedIndex = -1;
     bool m_editable = true;
+    double m_minNonZeroDuty = 0.0;
     QString m_title;
 
     // Live crosshair & smoothed trajectory trail state

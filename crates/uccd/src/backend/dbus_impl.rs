@@ -3,7 +3,8 @@
 //! `UccdBackend` D-Bus trait implementation delegating cleanly to modular services inside `LiveUccdBackend`.
 
 use super::cooling::builtin_fan_profiles_cached;
-use super::profile_tx::{is_builtin_profile_id, TempProfileOp};
+use super::profile_readback::is_builtin_profile_id;
+use super::profile_tx::TempProfileOp;
 use super::{unix_ms, ApplyOutcome, DbusSignalEvent, LiveUccdBackend};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -77,6 +78,9 @@ impl LiveUccdBackend {
             return false;
         }
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        if self.write_aborted_by_shutdown() {
+            return false;
+        }
         let prev_enable = {
             let cur = self.hotkey_action_for("mode_button");
             cur != "firmware" && cur != "default"
@@ -170,6 +174,9 @@ impl LiveUccdBackend {
         }
         if key_t == "mode_button" {
             let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+            if self.write_aborted_by_shutdown() {
+                return false;
+            }
             let prev_enable = {
                 let cur = self.hotkey_action_for("mode_button");
                 cur != "firmware" && cur != "default"
@@ -413,18 +420,13 @@ impl UccdBackend for LiveUccdBackend {
             return false;
         }
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        if self.write_aborted_by_shutdown() {
+            return false;
+        }
         let prev_hw = self.platform.read_webcam().ok();
         if !self.set_webcam_internal(enabled) {
             return false;
         }
-        let (prev_webcam, changed, updated) = {
-            let mut active = self.write_rw(&self.active_profile);
-            let prev = active.webcam.clone();
-            active.webcam.use_status = true;
-            active.webcam.status = enabled;
-            let changed = active.webcam != prev;
-            (prev, changed, active.clone())
-        };
         let persisted = self.persist_active_profile_and_settings(
             |_| {},
             |prof| {
@@ -435,7 +437,10 @@ impl UccdBackend for LiveUccdBackend {
         if !persisted {
             if !self.shutdown_wait_expired.load(Ordering::SeqCst) {
                 if let Some(prev_enabled) = prev_hw {
-                    if let Err(err) = self.platform.set_webcam(prev_enabled) {
+                    self.webcam_write_seq.fetch_add(1, Ordering::SeqCst);
+                    let rb_res = self.platform.set_webcam(prev_enabled);
+                    self.webcam_write_seq.fetch_add(1, Ordering::SeqCst);
+                    if let Err(err) = rb_res {
                         tracing::warn!(
                             prev_enabled,
                             error = %err,
@@ -444,9 +449,30 @@ impl UccdBackend for LiveUccdBackend {
                     }
                 }
             }
-            self.write_rw(&self.active_profile).webcam = prev_webcam;
             return false;
         }
+        let (changed, updated) = {
+            let mut active = self.write_rw(&self.active_profile);
+            let prev = active.webcam.clone();
+            active.webcam.use_status = true;
+            active.webcam.status = enabled;
+            let changed = active.webcam != prev;
+            (changed, active.clone())
+        };
+        self.sync_latest_committed_profile(&updated);
+        {
+            let mut latest = self.lock_mutex(&self.latest_committed_profile);
+            if let Some(ref mut rec) = *latest {
+                rec.hw_webcam = Some(enabled);
+            }
+        }
+        {
+            let mut baselines = self.lock_mutex(&self.in_flight_webcam_baselines);
+            for (_, base) in baselines.iter_mut() {
+                *base = enabled;
+            }
+        }
+        drop(_reconcile_guard);
         if changed {
             self.emit_profile_changed(&updated);
         }
@@ -469,7 +495,29 @@ impl UccdBackend for LiveUccdBackend {
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
-        self.set_display_brightness_internal(brightness)
+        if self.write_aborted_by_shutdown() {
+            return false;
+        }
+        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        if self.write_aborted_by_shutdown() {
+            return false;
+        }
+        if !self.set_display_brightness_internal(brightness) {
+            return false;
+        }
+        {
+            let mut latest = self.lock_mutex(&self.latest_committed_profile);
+            if let Some(ref mut rec) = *latest {
+                rec.hw_brightness = Some(brightness);
+            }
+        }
+        {
+            let mut baselines = self.lock_mutex(&self.in_flight_brightness_baselines);
+            for (_, base) in baselines.iter_mut() {
+                *base = brightness;
+            }
+        }
+        true
     }
 
     fn get_dgpu_info_values_json(&self) -> String {
@@ -579,7 +627,14 @@ impl UccdBackend for LiveUccdBackend {
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
+        if self.is_vendor_unsupported() || self.write_aborted_by_shutdown() {
+            return false;
+        }
         let mut lb = self.lock_mutex(&self.lightbar_ctrl);
+        if self.write_aborted_by_shutdown() {
+            self.lightbar_animating.store(false, Ordering::SeqCst);
+            return false;
+        }
         let started = lb.trigger(force);
         self.set_lightbar_animating(lb.is_animating());
         started
@@ -830,6 +885,10 @@ impl UccdBackend for LiveUccdBackend {
         self.revert_fan_profiles_impl()
     }
 
+    fn has_temporary_fan_curves(&self) -> bool {
+        self.has_temporary_fan_curves_impl()
+    }
+
     fn get_default_profiles_json(&self) -> String {
         static CACHED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
         CACHED
@@ -1052,6 +1111,8 @@ impl UccdBackend for LiveUccdBackend {
         for _ in 0..3 {
             let mut updates: Vec<(String, String)> = Vec::with_capacity(map.len());
             let mut resolved_profiles: Vec<(String, UccProfile)> = Vec::with_capacity(map.len());
+            let mut seen_keys: std::collections::HashSet<String> =
+                std::collections::HashSet::with_capacity(map.len());
             {
                 let s = self.read_rw(&self.settings);
                 for (k, v) in &map {
@@ -1059,6 +1120,9 @@ impl UccdBackend for LiveUccdBackend {
                         return false;
                     };
                     let key = st.as_str().to_string();
+                    if !seen_keys.insert(key.clone()) {
+                        return false;
+                    }
                     if v.trim().is_empty() {
                         updates.push((key, String::new()));
                         continue;
@@ -1270,7 +1334,8 @@ impl UccdBackend for LiveUccdBackend {
             if !avail.iter().any(|p| p == desc) {
                 return false;
             }
-            let Ok(prev_hw) = self.platform.read_charging_profile() else {
+            let (inflight_prof, live_prof) = self.snapshot_platform_charging_profile_baseline(None);
+            let Some(prev_hw) = inflight_prof.or(live_prof) else {
                 return false;
             };
             return self.commit_platform_charging_profile(desc, &prev_hw);
@@ -1279,12 +1344,17 @@ impl UccdBackend for LiveUccdBackend {
         if !avail.iter().any(|p| p == desc) {
             return false;
         }
-        let Some(prev_hw) = self.active_bracket_token(&current_path) else {
+        let (inflight_prof, live_prof) = self.snapshot_charging_token_baseline(
+            &current_path,
+            super::charging::ChargingTokenKind::ChargingProfile,
+            None,
+        );
+        let Some(prev_hw) = inflight_prof.or(live_prof) else {
             return false;
         };
         self.commit_direct_charging_token(
             &current_path,
-            super::display_gpu::ChargingTokenKind::ChargingProfile,
+            super::charging::ChargingTokenKind::ChargingProfile,
             desc,
             &prev_hw,
         )
@@ -1323,12 +1393,17 @@ impl UccdBackend for LiveUccdBackend {
         if !avail.iter().any(|p| p == desc) {
             return false;
         }
-        let Some(prev_hw) = self.active_bracket_token(&current_path) else {
+        let (inflight_prio, live_prio) = self.snapshot_charging_token_baseline(
+            &current_path,
+            super::charging::ChargingTokenKind::ChargingPriority,
+            None,
+        );
+        let Some(prev_hw) = inflight_prio.or(live_prio) else {
             return false;
         };
         self.commit_direct_charging_token(
             &current_path,
-            super::display_gpu::ChargingTokenKind::ChargingPriority,
+            super::charging::ChargingTokenKind::ChargingPriority,
             desc,
             &prev_hw,
         )
@@ -1387,10 +1462,9 @@ impl UccdBackend for LiveUccdBackend {
         if end >= 0 && value >= end {
             return false;
         }
-        let Some(prev_hw) = self
-            .sysfs
-            .read(&path)
-            .ok()
+        let (inflight_start, live_start) = self.snapshot_charging_u8_baseline(&path, true, None);
+        let Some(prev_hw) = inflight_start
+            .or(live_start)
             .and_then(|s| s.trim().parse::<u8>().ok())
         else {
             return false;
@@ -1421,10 +1495,9 @@ impl UccdBackend for LiveUccdBackend {
         if start >= 0 && value <= start {
             return false;
         }
-        let Some(prev_hw) = self
-            .sysfs
-            .read(&path)
-            .ok()
+        let (inflight_end, live_end) = self.snapshot_charging_u8_baseline(&path, false, None);
+        let Some(prev_hw) = inflight_end
+            .or(live_end)
             .and_then(|s| s.trim().parse::<u8>().ok())
         else {
             return false;
@@ -1457,12 +1530,17 @@ impl UccdBackend for LiveUccdBackend {
         if !self.sysfs.exists(&path) {
             return false;
         }
-        let Some(prev_hw) = self.active_bracket_token(&path) else {
+        let (inflight_ct, live_ct) = self.snapshot_charging_token_baseline(
+            &path,
+            super::charging::ChargingTokenKind::ChargeType,
+            None,
+        );
+        let Some(prev_hw) = inflight_ct.or(live_ct) else {
             return false;
         };
         self.commit_direct_charging_token(
             &path,
-            super::display_gpu::ChargingTokenKind::ChargeType,
+            super::charging::ChargingTokenKind::ChargeType,
             trimmed,
             &prev_hw,
         )
@@ -1493,6 +1571,9 @@ impl UccdBackend for LiveUccdBackend {
             return Err("Daemon shutting down".to_string());
         }
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        if self.write_aborted_by_shutdown() {
+            return Err("Daemon shutting down".to_string());
+        }
         let prev_val = self
             .sysfs
             .read(&path)
@@ -1527,6 +1608,9 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_sensor_data_collection_status(&self, status: bool) {
+        let Some(_op_guard) = self.enter_hardware_op() else {
+            return;
+        };
         if ucc_config::is_read_only_preview() || self.write_aborted_by_shutdown() {
             return;
         }
@@ -1537,6 +1621,7 @@ impl UccdBackend for LiveUccdBackend {
             },
             || {
                 self.sensor_data_collection.store(status, Ordering::SeqCst);
+                self.lock_mutex(&self.telemetry).reset_energy_baselines();
             },
         );
     }
@@ -1546,6 +1631,9 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_dgpu_d0_metrics(&self, status: bool) {
+        let Some(_op_guard) = self.enter_hardware_op() else {
+            return;
+        };
         if ucc_config::is_read_only_preview() || self.write_aborted_by_shutdown() {
             return;
         }
@@ -1567,7 +1655,7 @@ impl UccdBackend for LiveUccdBackend {
                 return min_w;
             }
         }
-        if let Some((_, base_w)) = *self.lock_mutex(&self.nvidia_default_power_limit_w) {
+        if let Some(base_w) = self.cached_nvidia_default_power_limit_w() {
             if base_w.is_finite() && base_w > 0.0 {
                 return base_w.round() as i32;
             }
@@ -1678,16 +1766,6 @@ impl UccdBackend for LiveUccdBackend {
             return false;
         }
         let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
-        let prev_user_disabled = self
-            .water_cooler_user_disabled
-            .swap(!enable, Ordering::SeqCst);
-        let prev_enabled = self.water_cooler_enabled.swap(enable, Ordering::SeqCst);
-        let (prev_profile_enabled, updated) = {
-            let mut active = self.write_rw(&self.active_profile);
-            let prev = active.fan.enable_water_cooler;
-            active.fan.enable_water_cooler = enable;
-            (prev, active.clone())
-        };
         let persisted = self.persist_active_profile_and_settings(
             |s| {
                 s.water_cooler_enabled = Some(enable);
@@ -1697,13 +1775,18 @@ impl UccdBackend for LiveUccdBackend {
             },
         );
         if !persisted {
-            self.water_cooler_user_disabled
-                .store(prev_user_disabled, Ordering::SeqCst);
-            self.water_cooler_enabled
-                .store(prev_enabled, Ordering::SeqCst);
-            self.write_rw(&self.active_profile).fan.enable_water_cooler = prev_profile_enabled;
             return false;
         }
+        self.water_cooler_user_disabled
+            .store(!enable, Ordering::SeqCst);
+        let prev_enabled = self.water_cooler_enabled.swap(enable, Ordering::SeqCst);
+        let (prev_profile_enabled, updated) = {
+            let mut active = self.write_rw(&self.active_profile);
+            let prev = active.fan.enable_water_cooler;
+            active.fan.enable_water_cooler = enable;
+            (prev, active.clone())
+        };
+        self.sync_latest_committed_profile(&updated);
         if prev_profile_enabled != enable {
             self.emit_profile_changed(&updated);
         }
@@ -1768,6 +1851,9 @@ impl UccdBackend for LiveUccdBackend {
     }
 
     fn set_monitor_history_horizon(&self, seconds: i32) {
+        let Some(_op_guard) = self.enter_hardware_op() else {
+            return;
+        };
         if ucc_config::is_read_only_preview() || self.write_aborted_by_shutdown() {
             return;
         }

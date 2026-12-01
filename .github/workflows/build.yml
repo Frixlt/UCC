@@ -17,8 +17,9 @@ jobs:
   docs-hygiene:
     name: Repo hygiene, shellcheck, SPDX & JSON validation
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Verify no ignored files are tracked in Git
         run: |
           TRACKED_IGNORED="$(git ls-files -ci --exclude-standard)"
@@ -91,18 +92,34 @@ jobs:
                   print(f"  - {rel}")
               sys.exit(1)
           EOF
+      - name: Run badge statistics parser regression tests
+        run: python3 tests/test_badge_stats.py -v
+      - name: Run architecture docs consistency check (K-1) & regression tests
+        run: |
+          python3 scripts/check_arch_docs.py --repo-root .
+          python3 tests/test_arch_docs.py -v
+      - name: Collect canonical D-Bus API & SPDX badge statistics
+        run: python3 scripts/badge_stats.py scan-repo --repo-root . --out repo-stats.json
+      - name: Upload repo badge statistics
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: badge-stats-repo
+          path: repo-stats.json
+          if-no-files-found: error
+          retention-days: 7
 
   security-audit:
     name: Security & dependency audit (cargo-audit & cargo-deny)
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@v1
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: "1.99.1"
       - name: Install cargo-audit and cargo-deny
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: cargo-audit,cargo-deny
       - name: Run cargo audit
@@ -113,16 +130,14 @@ jobs:
   uwcc-kernel-uapi:
     name: uwcc-rs UAPI ABI (C11/C++20), no_std tests & packaging
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@v1
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: "1.99.1"
           components: rustfmt
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: uwcc-kernel-uapi
       - name: Verify C11 & C++20 UAPI ABI layout and ioctl definitions
         run: |
           gcc -std=gnu11 -Wall -Wextra -Werror -pedantic -x c - -o /tmp/uwcc_uapi_abi << 'EOF'
@@ -161,8 +176,6 @@ jobs:
           /tmp/uwcc_ring_buffer_test
           rustc --edition 2021 --test kernel/uwcc-rs/src/validation.rs -o /tmp/uwcc_validation_test
           /tmp/uwcc_validation_test
-      - name: Verify userspace <-> kernel UWCC ABI tests
-        run: cargo test -p ucc-hardware --locked --test uwcc_backend
       - name: Verify Arch PKGBUILD, DKMS, udev, modprobe & modules-load configs
         run: |
           bash -n kernel/uwcc-rs/packaging/arch/PKGBUILD
@@ -180,37 +193,66 @@ jobs:
           grep -qx 'uwcc_rs' kernel/uwcc-rs/modules-load/uwcc_rs.conf
 
   rust-primary:
-    name: rust fmt, clippy, tests & interop (1.99.1)
+    name: rust fmt, clippy & tests (1.99.1)
     runs-on: ubuntu-24.04
+    timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Install D-Bus runtime
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends dbus
+        run: |
+          if ! command -v dbus-run-session >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends dbus
+          fi
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@v1
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: "1.99.1"
           components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: rust-primary-1.99.1
-      - name: Check manifest version parity
-        run: cargo run -p xtask --locked -- check-versions
       - name: Format check
         run: cargo fmt --all -- --check
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: rust-primary-1.99.1
+      - name: Check manifest version parity
+        run: cargo run -p xtask --locked -- check-versions
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Workspace tests
-        run: dbus-run-session -- sh -c 'cargo test --workspace --locked --no-fail-fast'
+        shell: bash
+        run: |
+          set -o pipefail
+          dbus-run-session -- cargo test --workspace --locked --no-fail-fast 2>&1 | tee rust-tests.log
+      - name: Parse canonical Rust test statistics
+        run: python3 scripts/badge_stats.py parse-rust --log rust-tests.log --out rust-test-stats.json
+      - name: Upload Rust test statistics
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: badge-stats-rust
+          path: rust-test-stats.json
+          if-no-files-found: error
+          retention-days: 7
+
+  rust-interop-fixtures:
+    name: rust interop test fixtures (1.99.1)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.99.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: rust-interop-fixtures-1.99.1
       - name: Build interop_daemon & ucc-import-check test fixtures
         run: |
-          cargo build -p uccd --example interop_daemon --locked
-          cargo build -p uccd --bin ucc-import-check --locked
+          cargo build -p uccd --example interop_daemon --bin ucc-import-check --locked
           mkdir -p ci-interop
           cp target/debug/examples/interop_daemon ci-interop/interop_daemon
           cp target/debug/ucc-import-check ci-interop/ucc-import-check
       - name: Upload Rust test fixtures
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: interop-daemon
           path: ci-interop/
@@ -220,15 +262,26 @@ jobs:
   rust-msrv:
     name: rust MSRV tests (1.89.0)
     runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      # Override repo rust-toolchain.toml so rustup actually runs Rust 1.89.0.
+      RUSTUP_TOOLCHAIN: "1.89.0"
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Install D-Bus runtime
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends dbus
+        run: |
+          if ! command -v dbus-run-session >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends dbus
+          fi
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@v1
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: "1.89.0"
-      - uses: Swatinem/rust-cache@v2
+      - name: Verify active MSRV toolchain
+        run: |
+          rustc --version
+          rustc --version | grep -q '^rustc 1\.89\.0 '
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: rust-msrv-1.89.0
       - name: Workspace tests (MSRV)
@@ -236,14 +289,17 @@ jobs:
 
   build:
     name: cmake (${{ matrix.build_type }})
-    needs: [rust-primary]
+    needs: [rust-interop-fixtures]
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     container:
       image: invent-registry.kde.org/neon/docker-images/plasma:unstable
       options: --user root
     env:
       XDG_RUNTIME_DIR: /tmp/ucc-ci-runtime
       CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_NOHASHDIR: "true"
     strategy:
       fail-fast: false
       matrix:
@@ -268,17 +324,15 @@ jobs:
             libxcb1-dev \
             dbus gjs nodejs python3 fonts-dejavu-core
 
-      - uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Restore ccache
-        uses: hendrikmuhs/ccache-action@v1.2
+        uses: hendrikmuhs/ccache-action@e91f31892a1d1b8c44424b1a94c0b7f52d337168 # v1.2
         with:
           key: cmake-${{ matrix.build_type }}
 
       - name: Download prebuilt interop_daemon
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: interop-daemon
           path: ci-interop
@@ -313,7 +367,20 @@ jobs:
         run: |
           runuser -u ucc-ci -- env UCC_INTEROP_DAEMON_BIN="$GITHUB_WORKSPACE/ci-interop/interop_daemon" \
             UCC_IMPORT_CHECK_BIN="$GITHUB_WORKSPACE/ci-interop/ucc-import-check" \
-            ctest --output-on-failure --parallel "$(nproc)"
+            ctest --output-on-failure --output-junit ctest-results.xml --parallel "$(nproc)"
+
+      - name: Parse canonical CTest statistics (RelWithDebInfo)
+        if: matrix.build_type == 'RelWithDebInfo'
+        run: python3 scripts/badge_stats.py parse-ctest --junit build/ctest-results.xml --out ctest-stats.json
+
+      - name: Upload CTest statistics
+        if: matrix.build_type == 'RelWithDebInfo'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: badge-stats-ctest
+          path: ctest-stats.json
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Verify standalone packaged Rust runtime build (UCC_PACKAGE_RUST_RUNTIME=ON)
         if: matrix.build_type == 'RelWithDebInfo'
@@ -325,11 +392,9 @@ jobs:
             -DUCC_WERROR=ON \
             -DUCC_PACKAGE_RUST_RUNTIME=ON \
             -DBUILD_TESTS=ON
-          runuser -u ucc-ci -- cmake --build build-rust-runtime --parallel "$(nproc)"
+          runuser -u ucc-ci -- cmake --build build-rust-runtime --parallel "$(nproc)" --target ucc-gui test_gui_instance
           runuser -u ucc-ci -- bash scripts/check_gui_ldd.sh build-rust-runtime/bin/ucc-gui
-          runuser -u ucc-ci -- env UCC_INTEROP_DAEMON_BIN="$GITHUB_WORKSPACE/ci-interop/interop_daemon" \
-            UCC_IMPORT_CHECK_BIN="$GITHUB_WORKSPACE/ci-interop/ucc-import-check" \
-            ctest --test-dir build-rust-runtime --output-on-failure --parallel "$(nproc)"
+          runuser -u ucc-ci -- ctest --test-dir build-rust-runtime -R "^(test_gui_instance|test_gui_ldd_invariants)$" --output-on-failure
 
       - name: Verify read-only preview build (UCC_READ_ONLY_PREVIEW=ON)
         if: matrix.build_type == 'RelWithDebInfo'
@@ -348,9 +413,98 @@ jobs:
 
       - name: Upload compile_commands.json
         if: matrix.build_type == 'RelWithDebInfo'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: compile-commands
           path: build/compile_commands.json
           if-no-files-found: warn
           retention-days: 7
+
+  publish-badges:
+    name: Publish dynamic Shields.io badges
+    needs:
+      - docs-hygiene
+      - security-audit
+      - uwcc-kernel-uapi
+      - rust-primary
+      - rust-interop-fixtures
+      - rust-msrv
+      - build
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: publish-badges-main
+      cancel-in-progress: false
+    steps:
+      - name: Checkout repository history for staleness verification
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+
+      - name: Download canonical Rust test statistics
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: badge-stats-rust
+          path: badge-inputs
+
+      - name: Download canonical CTest statistics
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: badge-stats-ctest
+          path: badge-inputs
+
+      - name: Download canonical repo statistics
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: badge-stats-repo
+          path: badge-inputs
+
+      - name: Generate and publish Shields.io JSON badges to orphan badges branch
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          COMMIT_TS="$(git show -s --format=%ct "$GITHUB_SHA")"
+          BADGES_DIR="$RUNNER_TEMP/badges-branch"
+          rm -rf "$BADGES_DIR"
+          mkdir -p "$BADGES_DIR"
+
+          git -C "$BADGES_DIR" init -b badges
+          git -C "$BADGES_DIR" config user.name "github-actions[bot]"
+          git -C "$BADGES_DIR" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "$BADGES_DIR" remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+
+          BASIC_AUTH="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          git -C "$BADGES_DIR" config http.https://github.com/.extraheader "AUTHORIZATION: basic ${BASIC_AUTH}"
+
+          if git -C "$BADGES_DIR" fetch --depth=1 origin badges 2>/dev/null; then
+            git -C "$BADGES_DIR" checkout -B badges FETCH_HEAD
+          fi
+
+          set +e
+          python3 scripts/badge_stats.py check-freshness             --existing-meta "$BADGES_DIR/meta.json"             --commit-sha "$GITHUB_SHA"             --commit-timestamp "$COMMIT_TS"             --run-number "$GITHUB_RUN_NUMBER"             --repo-root "$GITHUB_WORKSPACE"
+          FRESH_RC=$?
+          set -e
+
+          if [ "$FRESH_RC" -eq 2 ]; then
+            echo "::notice::Skipping badge publish because existing badges are newer than ${GITHUB_SHA}."
+            exit 0
+          elif [ "$FRESH_RC" -ne 0 ]; then
+            exit "$FRESH_RC"
+          fi
+
+          python3 scripts/badge_stats.py generate             --rust-stats badge-inputs/rust-test-stats.json             --ctest-stats badge-inputs/ctest-stats.json             --repo-stats badge-inputs/repo-stats.json             --out-dir "$BADGES_DIR"             --commit-sha "$GITHUB_SHA"             --commit-timestamp "$COMMIT_TS"             --run-id "$GITHUB_RUN_ID"             --run-number "$GITHUB_RUN_NUMBER"
+
+          git -C "$BADGES_DIR" add tests.json dbus.json spdx.json meta.json
+          if git -C "$BADGES_DIR" diff --cached --quiet; then
+            echo "Badge JSON files unchanged; nothing to push."
+            exit 0
+          fi
+
+          git -C "$BADGES_DIR" commit -m "chore(badges): update CI metrics for ${GITHUB_SHA:0:12}"
+          git -C "$BADGES_DIR" push origin HEAD:refs/heads/badges

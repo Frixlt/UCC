@@ -1,4 +1,5 @@
 [D-BUS Service]
 Name=com.uniwill.uccd
+User=root
 SystemdService=uccd.service
 Exec=/usr/bin/uccd --start

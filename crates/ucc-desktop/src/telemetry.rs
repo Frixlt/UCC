@@ -3,11 +3,27 @@
 //! Non-waking session battery, PCI GPU runtime state, and GPU process telemetry.
 
 use serde::{Deserialize, Serialize};
+use std::ffi::CString;
 use std::fmt::Write as _;
 use std::fs;
+use std::io::Read as _;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+struct DirGuard(*mut nix::libc::DIR);
+
+impl Drop for DirGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: self.0 was returned by opendir and has not yet been closed.
+            unsafe {
+                nix::libc::closedir(self.0);
+            }
+        }
+    }
+}
 
 const MAX_SAMPLED_PROCESSES: usize = 512;
 
@@ -88,23 +104,34 @@ impl SessionReader {
         s
     }
 
-    fn read_number(path: &Path) -> Option<f64> {
-        let raw = Self::read_trimmed(path);
+    fn read_trimmed_into<'a>(path: &Path, buf: &'a mut String) -> &'a str {
+        buf.clear();
+        let Ok(mut file) = fs::File::open(path) else {
+            return "";
+        };
+        if file.read_to_string(buf).is_err() {
+            buf.clear();
+            return "";
+        }
+        buf.trim()
+    }
+
+    fn read_number_into(path: &Path, buf: &mut String) -> Option<f64> {
+        let raw = Self::read_trimmed_into(path, buf);
         let value = raw.parse::<f64>().ok()?;
         value.is_finite().then_some(value)
     }
 
-    fn process_start_time(&self, pid: i64, euid: u32, self_pid: i64) -> Option<u64> {
-        if euid == 0 || pid <= 1 || pid == self_pid {
-            return None;
-        }
-        let dir = self.paths.proc.join(pid.to_string());
-        let meta = fs::metadata(&dir).ok()?;
+    fn process_start_time_at(pid_dir: &mut PathBuf, buf: &mut String, euid: u32) -> Option<u64> {
+        let meta = fs::metadata(&*pid_dir).ok()?;
         if meta.uid() != euid {
             return None;
         }
 
-        let stat = Self::read_trimmed(&dir.join("stat"));
+        pid_dir.push("stat");
+        let stat = Self::read_trimmed_into(pid_dir, buf);
+        pid_dir.pop();
+
         let close_paren = stat.rfind(')')?;
         let mut fields = stat[close_paren + 1..].split_whitespace();
         let state = fields.next()?;
@@ -118,18 +145,31 @@ impl SessionReader {
         Some(start_time)
     }
 
-    /// Inspects `/proc/<pid>` ownership, state, start_time (field 19 after `')'`), and comm.
-    pub fn process_identity(&self, pid: i64) -> Option<ProcessIdentity> {
-        let euid = unsafe { nix::libc::geteuid() };
-        let self_pid = i64::from(std::process::id());
-        let start_time = self.process_start_time(pid, euid, self_pid)?;
+    pub(crate) fn process_start_time(&self, pid: i64, euid: u32, self_pid: i64) -> Option<u64> {
+        if euid == 0 || pid <= 1 || pid == self_pid {
+            return None;
+        }
+        let mut dir = self.paths.proc.join(pid.to_string());
+        let mut buf = String::new();
+        Self::process_start_time_at(&mut dir, &mut buf, euid)
+    }
 
-        let dir = self.paths.proc.join(pid.to_string());
-        let comm = Self::read_trimmed(&dir.join("comm"));
+    fn process_identity_at(
+        pid_dir: &mut PathBuf,
+        buf: &mut String,
+        pid: i64,
+        euid: u32,
+    ) -> Option<ProcessIdentity> {
+        let start_time = Self::process_start_time_at(pid_dir, buf, euid)?;
+
+        pid_dir.push("comm");
+        let comm = Self::read_trimmed_into(pid_dir, buf);
+        pid_dir.pop();
+
         let name = if comm.is_empty() {
             "unknown".to_string()
         } else if comm.len() <= 256 {
-            comm
+            comm.to_string()
         } else {
             comm.chars().take(256).collect()
         };
@@ -141,25 +181,93 @@ impl SessionReader {
         })
     }
 
-    /// Checks `/proc/<pid>/fd/*` symlink targets for NVIDIA device nodes.
-    pub fn holds_nvidia_device(&self, pid: i64) -> bool {
-        let fd_dir = self.paths.proc.join(pid.to_string()).join("fd");
-        let Ok(entries) = fs::read_dir(&fd_dir) else {
+    /// Inspects `/proc/<pid>` ownership, state, start_time (field 19 after `')'`), and comm.
+    pub fn process_identity(&self, pid: i64) -> Option<ProcessIdentity> {
+        let euid = unsafe { nix::libc::geteuid() };
+        let self_pid = i64::from(std::process::id());
+        if euid == 0 || pid <= 1 || pid == self_pid {
+            return None;
+        }
+        let mut dir = self.paths.proc.join(pid.to_string());
+        let mut buf = String::new();
+        Self::process_identity_at(&mut dir, &mut buf, pid, euid)
+    }
+
+    fn holds_nvidia_device_at(&self, pid_dir: &mut PathBuf) -> bool {
+        pid_dir.push("fd");
+        let c_path = CString::new(pid_dir.as_os_str().as_bytes());
+        pid_dir.pop();
+        let Ok(c_path) = c_path else {
             return false;
         };
-        for entry in entries.flatten() {
-            let Ok(target) = fs::read_link(entry.path()) else {
+
+        // SAFETY: c_path is a valid NUL-terminated path.
+        let dir_ptr = unsafe { nix::libc::opendir(c_path.as_ptr()) };
+        if dir_ptr.is_null() {
+            return false;
+        }
+        let _guard = DirGuard(dir_ptr);
+
+        // SAFETY: dir_ptr is a valid open DIR* owned by _guard.
+        let dfd = unsafe { nix::libc::dirfd(dir_ptr) };
+        if dfd < 0 {
+            return false;
+        }
+
+        let prefix = self.paths.nvidia_prefix.as_bytes();
+        let mut stack_buf = [0u8; 256];
+        let mut heap_buf = if prefix.len() + 32 > stack_buf.len() {
+            vec![0u8; prefix.len() + 32]
+        } else {
+            Vec::new()
+        };
+        let buf: &mut [u8] = if heap_buf.is_empty() {
+            &mut stack_buf
+        } else {
+            &mut heap_buf
+        };
+
+        loop {
+            // SAFETY: dir_ptr is a valid open DIR* owned by _guard.
+            let entry = unsafe { nix::libc::readdir(dir_ptr) };
+            if entry.is_null() {
+                break;
+            }
+            // SAFETY: entry is non-null and d_name is NUL-terminated; use addr_of!
+            // to avoid creating an intermediate &[c_char; 256] reference over a
+            // variable-length dirent returned by readdir.
+            let name_ptr =
+                unsafe { std::ptr::addr_of!((*entry).d_name).cast::<nix::libc::c_char>() };
+            let first = unsafe { *name_ptr } as u8;
+            if first == b'.' {
+                let second = unsafe { *name_ptr.add(1) } as u8;
+                if second == 0 || (second == b'.' && unsafe { *name_ptr.add(2) } as u8 == 0) {
+                    continue;
+                }
+            }
+
+            // SAFETY: dfd is valid, name_ptr is NUL-terminated, buf is writable for buf.len() bytes.
+            // Never opens /dev/nvidia* — readlinkat only inspects the procfs symlink target string.
+            let n = unsafe {
+                nix::libc::readlinkat(
+                    dfd,
+                    name_ptr,
+                    buf.as_mut_ptr().cast::<nix::libc::c_char>(),
+                    buf.len(),
+                )
+            };
+            if n <= 0 || n as usize >= buf.len() {
+                continue;
+            }
+            let target = &buf[..n as usize];
+            let Some(suffix) = target.strip_prefix(prefix) else {
                 continue;
             };
-            let target_str = target.to_string_lossy();
-            let Some(suffix) = target_str.strip_prefix(&self.paths.nvidia_prefix) else {
-                continue;
-            };
-            if suffix == "ctl"
-                || suffix == "-uvm"
-                || suffix == "-uvm-tools"
-                || suffix == "-modeset"
-                || (!suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()))
+            if suffix == b"ctl"
+                || suffix == b"-uvm"
+                || suffix == b"-uvm-tools"
+                || suffix == b"-modeset"
+                || (!suffix.is_empty() && suffix.iter().all(u8::is_ascii_digit))
             {
                 return true;
             }
@@ -167,7 +275,16 @@ impl SessionReader {
         false
     }
 
+    /// Checks `/proc/<pid>/fd/*` symlink targets for NVIDIA device nodes.
+    pub fn holds_nvidia_device(&self, pid: i64) -> bool {
+        let mut dir = self.paths.proc.join(pid.to_string());
+        self.holds_nvidia_device_at(&mut dir)
+    }
+
     pub fn snapshot(&self, include_processes: bool) -> TelemetrySnapshot {
+        let mut path_buf = PathBuf::new();
+        let mut text_buf = String::with_capacity(256);
+
         let mut batteries = Vec::new();
         if let Ok(entries) = fs::read_dir(&self.paths.supplies) {
             let mut names: Vec<String> = entries
@@ -178,31 +295,65 @@ impl SessionReader {
             names.sort();
 
             for name in names {
-                let path = self.paths.supplies.join(&name);
-                if Self::read_trimmed(&path.join("type")) != "Battery"
-                    || Self::read_trimmed(&path.join("scope")) == "Device"
-                    || Self::read_trimmed(&path.join("present")) == "0"
-                {
+                path_buf.clear();
+                path_buf.push(&self.paths.supplies);
+                path_buf.push(&name);
+
+                path_buf.push("type");
+                let is_battery = Self::read_trimmed_into(&path_buf, &mut text_buf) == "Battery";
+                path_buf.pop();
+                if !is_battery {
                     continue;
                 }
-                let capacity =
-                    Self::read_number(&path.join("capacity")).filter(|c| (0.0..=100.0).contains(c));
-                let mut watts = Self::read_number(&path.join("power_now")).map(|w| w.abs() / 1e6);
+
+                path_buf.push("scope");
+                let is_device = Self::read_trimmed_into(&path_buf, &mut text_buf) == "Device";
+                path_buf.pop();
+                if is_device {
+                    continue;
+                }
+
+                path_buf.push("present");
+                let is_absent = Self::read_trimmed_into(&path_buf, &mut text_buf) == "0";
+                path_buf.pop();
+                if is_absent {
+                    continue;
+                }
+
+                path_buf.push("capacity");
+                let capacity = Self::read_number_into(&path_buf, &mut text_buf)
+                    .filter(|c| (0.0..=100.0).contains(c));
+                path_buf.pop();
+
+                path_buf.push("power_now");
+                let mut watts =
+                    Self::read_number_into(&path_buf, &mut text_buf).map(|w| w.abs() / 1e6);
+                path_buf.pop();
+
                 if watts.is_none() {
-                    if let (Some(amps), Some(volts)) = (
-                        Self::read_number(&path.join("current_now")),
-                        Self::read_number(&path.join("voltage_now")),
-                    ) {
+                    path_buf.push("current_now");
+                    let amps = Self::read_number_into(&path_buf, &mut text_buf);
+                    path_buf.pop();
+
+                    path_buf.push("voltage_now");
+                    let volts = Self::read_number_into(&path_buf, &mut text_buf);
+                    path_buf.pop();
+
+                    if let (Some(amps), Some(volts)) = (amps, volts) {
                         watts = Some((amps.abs() * volts.abs()) / 1e12);
                     }
                 }
                 watts = watts.filter(|w| w.is_finite());
-                let status_raw = Self::read_trimmed(&path.join("status"));
+
+                path_buf.push("status");
+                let status_raw = Self::read_trimmed_into(&path_buf, &mut text_buf);
                 let status = if status_raw.is_empty() {
                     "Unknown".to_string()
                 } else {
-                    status_raw
+                    status_raw.to_string()
                 };
+                path_buf.pop();
+
                 batteries.push(BatterySample {
                     name,
                     capacity,
@@ -216,30 +367,44 @@ impl SessionReader {
         let mut any_active = false;
         let mut any_unknown = false;
         if let Ok(entries) = fs::read_dir(&self.paths.pci) {
-            let mut names: Vec<String> = entries
-                .flatten()
-                .filter_map(|e| e.file_name().into_string().ok())
-                .collect();
-            names.sort();
+            for entry in entries.flatten() {
+                path_buf.clear();
+                path_buf.push(&self.paths.pci);
+                path_buf.push(entry.file_name());
 
-            for name in names {
-                let path = self.paths.pci.join(&name);
-                if Self::read_trimmed(&path.join("vendor")) != "0x10de"
-                    || !Self::read_trimmed(&path.join("class")).starts_with("0x03")
-                {
+                path_buf.push("vendor");
+                let is_nvidia = Self::read_trimmed_into(&path_buf, &mut text_buf) == "0x10de";
+                path_buf.pop();
+                if !is_nvidia {
                     continue;
                 }
-                let raw_status = Self::read_trimmed(&path.join("power/runtime_status"));
+
+                path_buf.push("class");
+                let is_display =
+                    Self::read_trimmed_into(&path_buf, &mut text_buf).starts_with("0x03");
+                path_buf.pop();
+                if !is_display {
+                    continue;
+                }
+
+                let Ok(pci) = entry.file_name().into_string() else {
+                    continue;
+                };
+
+                path_buf.push("power");
+                path_buf.push("runtime_status");
+                let raw_status = Self::read_trimmed_into(&path_buf, &mut text_buf);
                 any_active |= raw_status == "active";
                 any_unknown |=
                     raw_status != "active" && raw_status != "suspended" && raw_status != "off";
                 let status = if raw_status.is_empty() {
                     "unknown".to_string()
                 } else {
-                    raw_status
+                    raw_status.to_string()
                 };
-                gpu_cards.push(GpuCardSample { pci: name, status });
+                gpu_cards.push(GpuCardSample { pci, status });
             }
+            gpu_cards.sort_by(|a, b| a.pci.cmp(&b.pci));
         }
 
         let gpu_state = if gpu_cards.is_empty() {
@@ -256,34 +421,49 @@ impl SessionReader {
         let mut processes = Vec::new();
         let mut truncated = false;
         if include_processes && (any_active || any_unknown) {
-            if let Ok(entries) = fs::read_dir(&self.paths.proc) {
-                let mut pids: Vec<i64> = entries
-                    .flatten()
-                    .filter_map(|e| e.file_name().to_str()?.parse::<i64>().ok())
-                    .collect();
-                pids.sort_unstable();
+            let euid = unsafe { nix::libc::geteuid() };
+            if euid != 0 {
+                if let Ok(entries) = fs::read_dir(&self.paths.proc) {
+                    let mut pids: Vec<i64> = entries
+                        .flatten()
+                        .filter_map(|e| e.file_name().to_str()?.parse::<i64>().ok())
+                        .collect();
+                    pids.sort_unstable();
 
-                let euid = unsafe { nix::libc::geteuid() };
-                let self_pid = i64::from(std::process::id());
-                for pid in pids {
-                    let Some(before_start_time) = self.process_start_time(pid, euid, self_pid)
-                    else {
-                        continue;
-                    };
-                    if !self.holds_nvidia_device(pid) {
-                        continue;
+                    let self_pid = i64::from(std::process::id());
+                    let mut pid_str = String::with_capacity(16);
+                    for pid in pids {
+                        if pid <= 1 || pid == self_pid {
+                            continue;
+                        }
+                        pid_str.clear();
+                        let _ = write!(pid_str, "{pid}");
+                        path_buf.clear();
+                        path_buf.push(&self.paths.proc);
+                        path_buf.push(&pid_str);
+
+                        let Some(before_start_time) =
+                            Self::process_start_time_at(&mut path_buf, &mut text_buf, euid)
+                        else {
+                            continue;
+                        };
+                        if !self.holds_nvidia_device_at(&mut path_buf) {
+                            continue;
+                        }
+                        let Some(after) =
+                            Self::process_identity_at(&mut path_buf, &mut text_buf, pid, euid)
+                        else {
+                            continue;
+                        };
+                        if before_start_time != after.start_time {
+                            continue;
+                        }
+                        if processes.len() >= MAX_SAMPLED_PROCESSES {
+                            truncated = true;
+                            break;
+                        }
+                        processes.push(after);
                     }
-                    let Some(after) = self.process_identity(pid) else {
-                        continue;
-                    };
-                    if before_start_time != after.start_time {
-                        continue;
-                    }
-                    if processes.len() >= MAX_SAMPLED_PROCESSES {
-                        truncated = true;
-                        break;
-                    }
-                    processes.push(after);
                 }
             }
         }

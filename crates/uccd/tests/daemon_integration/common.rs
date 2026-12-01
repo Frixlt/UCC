@@ -116,11 +116,15 @@ pub(crate) fn build_custom_backend_with_sysfs(
 
     let nvml_library = tmp.join("fixture_nvml.so");
     let nvml = nvml_library.is_file().then(|| {
+        // SAFETY: `nvml_library` is a test-compiled fixture shared library matching the NVML C ABI.
         Arc::new(
-            NvmlWrapper::with_library_path(
-                NvidiaPowerGuard::new(tmp.join("sys/bus/pci/devices")),
-                &nvml_library,
-            )
+            unsafe {
+                NvmlWrapper::with_library_paths(
+                    NvidiaPowerGuard::new(tmp.join("sys/bus/pci/devices")),
+                    &nvml_library,
+                    None,
+                )
+            }
             .unwrap(),
         )
     });
@@ -162,6 +166,13 @@ pub(crate) fn build_test_backend(
     Arc<MockLightingTransport>,
 ) {
     build_custom_backend(tmp, true, |_| {}, |p| p)
+}
+
+static BUS_NAME_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub(crate) fn unique_bus_name(base: &str) -> &'static str {
+    let seq = BUS_NAME_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Box::leak(format!("{base}.p{}.n{seq}", std::process::id()).into_boxed_str())
 }
 
 pub(crate) async fn session_conn() -> zbus::Connection {

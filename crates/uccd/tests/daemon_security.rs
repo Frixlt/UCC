@@ -314,13 +314,27 @@ fn t_daemon_10_unsupported_vendor_runs_passive_mode_zero_writes() {
 
 #[test]
 fn t_daemon_11_read_rpcs_avoid_unwrap_lock_poison_panics() {
-    let backend_src =
-        std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/backend.rs"))
-            .unwrap();
-    let unwrap_count = backend_src.matches(".unwrap()").count();
+    let src_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = vec![src_dir.join("backend.rs")];
+    let backend_dir = src_dir.join("backend");
+    for entry in std::fs::read_dir(&backend_dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            files.push(path);
+        }
+    }
+    assert!(
+        files.len() >= 2,
+        "expected src/backend.rs and src/backend/*.rs modules to be scanned"
+    );
+    let mut unwrap_count = 0usize;
+    for path in &files {
+        let src = std::fs::read_to_string(path).unwrap();
+        unwrap_count += src.matches(".unwrap()").count();
+    }
     assert!(
         unwrap_count <= 5,
-        "crates/uccd/src/backend.rs still has {unwrap_count} raw .unwrap() calls on locks/state that cause cascading panics after worker unwind (ISSUE-19)"
+        "crates/uccd/src/backend{{.rs,/*.rs}} still has {unwrap_count} raw .unwrap() calls on locks/state that cause cascading panics after worker unwind (ISSUE-19)"
     );
 }
 
@@ -545,7 +559,7 @@ fn t_daemon_17_backlight_pwm_ramp_lag_does_not_rollback_profile_switch() {
 fn t_daemon_18_two_profile_uniwill_clamps_overboost_startup_default() {
     let tmp = tempfile::tempdir().unwrap();
     let mut caps = default_uniwill_caps();
-    caps.perf_profiles_available = 2; // only indices 0, 1 exist; "overboost" is index 2!
+    caps.perf_profiles_available = 2; // only 1-based wire codes 1..=2 exist; "overboost" is code 3!
     let (backend, platform, _, _) = build_backend_with_caps(tmp.path(), caps, |_| {}, |_| {});
 
     backend.activate_hardware();
@@ -558,8 +572,8 @@ fn t_daemon_18_two_profile_uniwill_clamps_overboost_startup_default() {
         })
         .collect();
     assert!(
-        !odm_writes.is_empty() && odm_writes.iter().all(|&idx| idx < 2),
-        "2-profile Uniwill must clamp startup 'overboost' default to valid index (< 2); writes={odm_writes:?}"
+        !odm_writes.is_empty() && odm_writes.iter().all(|&code| (1..=2).contains(&code)),
+        "2-profile Uniwill must clamp startup 'overboost' default to valid 1-based wire code (1..=2); writes={odm_writes:?}"
     );
 }
 
@@ -678,9 +692,12 @@ fn t_sec_01_uccd_main_refuses_silent_session_bus_and_tmp_pid() {
         "stop_daemon must verify exact comm == \"uccd\" rather than starts_with(\"ucc\")"
     );
 
-    // Spawn compiled uccd with unreachable system bus and verify it does NOT fall back to session bus
+    // Spawn compiled uccd with isolated XDG_RUNTIME_DIR and unreachable system bus and verify it
+    // reaches the system D-Bus check and fails closed (does NOT fall back to session bus).
+    let tmp = tempfile::tempdir().unwrap();
     let out = Command::new("timeout")
         .args(["3s", env!("CARGO_BIN_EXE_uccd"), "--start"])
+        .env("XDG_RUNTIME_DIR", tmp.path())
         .env(
             "DBUS_SYSTEM_BUS_ADDRESS",
             "unix:path=/nonexistent/uccd_audit_test.sock",
@@ -688,9 +705,13 @@ fn t_sec_01_uccd_main_refuses_silent_session_bus_and_tmp_pid() {
         .env_remove("UCC_ALLOW_SESSION_BUS")
         .output()
         .expect("spawn uccd");
+    let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        !out.status.success(),
-        "uccd --start must fail closed when system D-Bus is unreachable rather than falling back to session bus"
+        !out.status.success()
+            && out.status.code() != Some(124)
+            && stderr.contains("System D-Bus unavailable"),
+        "uccd --start must fail closed on unreachable system D-Bus (not PID lock or timeout 124); status={:?}, stderr={stderr}",
+        out.status
     );
 }
 

@@ -186,7 +186,10 @@ void HardwareTab::refreshCapabilities()
       const int rawBrightness = caps.value( QStringLiteral( "GetDisplayBrightness" ), -1 ).toInt( &brightnessOk );
       const int brightness = brightnessOk ? rawBrightness : -1;
       if ( m_webcamCheckBox )
+      {
+        m_webcamCheckBox->setVisible( m_webcamSWAvailable );
         m_webcamCheckBox->setEnabled( m_webcamSWAvailable && !readOnlyPreview );
+      }
       if ( m_fnLockCheckBox )
         m_fnLockCheckBox->setEnabled( m_fnLockSupported && !readOnlyPreview );
       if ( m_displayBrightnessSlider )

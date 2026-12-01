@@ -26,34 +26,32 @@
     in
     {
       overlays.default = overlay;
-      nixosModules.uccd = import ./nix/nixos-module.nix { inherit overlay; };
+      nixosModules.uccd = ./nix/nixos-module.nix;
       nixosModules.default = self.nixosModules.uccd;
     }
-    // flake-utils.lib.eachDefaultSystem (
+    // flake-utils.lib.eachSystem [ "x86_64-linux" "aarch64-linux" ] (
       system:
       let
-        pkgs = import nixpkgs {
-          inherit system;
-          overlays = [ overlay ];
-        };
+        pkgs = nixpkgs.legacyPackages.${system};
+        ucc = pkgs.callPackage ./package.nix { src = self; };
 
         treefmtEval = treefmt-nix.lib.evalModule pkgs ./treefmt.nix;
       in
       {
-        packages.ucc = pkgs.ucc;
-        packages.default = pkgs.ucc;
+        packages.ucc = ucc;
+        packages.default = ucc;
 
         # `nix fmt`
         formatter = treefmtEval.config.build.wrapper;
 
         # `nix flake check`
         checks = {
-          inherit (pkgs) ucc;
+          inherit ucc;
           formatting = treefmtEval.config.build.check self;
         };
 
         devShells.default = pkgs.mkShell {
-          inputsFrom = [ pkgs.ucc ];
+          inputsFrom = [ ucc ];
 
           packages = with pkgs; [
             cmake

@@ -179,6 +179,7 @@ void FanControlTab::setupUI()
     QVBoxLayout *cpuLayout = new QVBoxLayout();
     cpuLayout->setSpacing( 0 );
     m_cpuFanCurveEditor = new FanCurveEditorWidget();
+    m_cpuFanCurveEditor->setMinNonZeroDuty( 25.0 );
     m_cpuFanCurveEditor->setTitle( tr( "CPU Fan Curve" ) );
     auto *cpuCard=FluentTheme::createCard();cpuCard->setLayout(cpuLayout);cpuLayout->setContentsMargins(12,12,12,12);cpuLayout->addWidget(m_cpuFanCurveEditor);
     layout->addWidget(cpuCard);
@@ -186,6 +187,7 @@ void FanControlTab::setupUI()
     QVBoxLayout *gpuLayout = new QVBoxLayout();
     gpuLayout->setSpacing( 0 );
     m_gpuFanCurveEditor = new FanCurveEditorWidget();
+    m_gpuFanCurveEditor->setMinNonZeroDuty( 25.0 );
     m_gpuFanCurveEditor->setTitle( tr( "GPU Fan Curve" ) );
     auto *gpuCard=FluentTheme::createCard();gpuCard->setLayout(gpuLayout);gpuLayout->setContentsMargins(12,12,12,12);gpuLayout->addWidget(m_gpuFanCurveEditor);
     layout->addWidget(gpuCard);
@@ -1033,6 +1035,8 @@ void FanControlTab::updateWaterCoolerPolling()
       m_waterCoolerPollTimer->stop();
     }
   } else {
+    ++m_waterCoolerReadGen;
+    m_waterCoolerReadPending = false;
     m_waterCoolerPollTimer->stop();
     onDisconnected();
   }

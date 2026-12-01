@@ -846,9 +846,26 @@ fn fuzz_domain2_mechrevo_tcc_and_aquaris_import() {
                 fan.insert("offsetFanspeed".to_string(), json!(i64::MAX));
             }
         }
+        // Non-monotonic extreme speeds (100% -> 0%) must fail domain validation rather than passing silently.
         reg_curves["tableCPU"] = json!([
             { "temp": 0, "speed": i64::MAX },
             { "temp": 100, "speed": i64::MIN }
+        ]);
+        assert!(
+            convert_mechrevo_tcc(
+                &base_settings,
+                &reg_profiles,
+                &base_user,
+                &reg_curves,
+                &base_hw,
+            )
+            .is_err(),
+            "non-monotonic saturated curve must be rejected by domain validation"
+        );
+        // Monotonic extreme speeds (i64::MIN -> i64::MAX) must saturate cleanly to [0, 100] without overflow.
+        reg_curves["tableCPU"] = json!([
+            { "temp": 0, "speed": i64::MIN },
+            { "temp": 100, "speed": i64::MAX }
         ]);
         let (out_settings, _) = convert_mechrevo_tcc(
             &base_settings,
@@ -857,7 +874,7 @@ fn fuzz_domain2_mechrevo_tcc_and_aquaris_import() {
             &reg_curves,
             &base_hw,
         )
-        .expect("extreme i64 speed/offset must saturate cleanly");
+        .expect("monotonic extreme i64 speed/offset must saturate cleanly");
         if let Some(profs) = out_settings.get("profiles").and_then(Value::as_object) {
             for prof in profs.values() {
                 for key in ["tableCPU", "tableGPU"] {
@@ -1254,9 +1271,22 @@ fn fuzz_domain4_backup_recovery_and_persistence_invariants() {
     // 3. Orphan temp file cleanup leaves legitimate files intact.
     let clean_dir = tmp.path().join("cleanup");
     fs::create_dir_all(&clean_dir).expect("mkdir cleanup");
-    fs::write(clean_dir.join(".settings.json.tmp.9999991.1"), b"x").expect("write tmp");
-    fs::write(clean_dir.join(".settings.json.tmp_restore.9999992.2"), b"y")
-        .expect("write tmp_restore");
+    let f_tmp = clean_dir.join(".settings.json.tmp.9999991.1");
+    let f_restore = clean_dir.join(".settings.json.tmp_restore.9999992.2");
+    fs::write(&f_tmp, b"x").expect("write tmp");
+    fs::write(&f_restore, b"y").expect("write tmp_restore");
+    #[cfg(not(unix))]
+    {
+        let stale = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+        for p in [&f_tmp, &f_restore] {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(stale)
+                .unwrap();
+        }
+    }
     fs::write(clean_dir.join("settings.json"), &valid_v1_bytes).expect("write settings");
     fs::write(clean_dir.join("settings.json.bak"), &valid_v1_bytes).expect("write bak");
     let removed = cleanup_temp_files(&clean_dir).expect("cleanup");

@@ -97,8 +97,8 @@ fn is_write_command(command: &Commands) -> bool {
 
 /// Execute the CLI with provided arguments, returning an exit code.
 /// 0 = success
-/// 1 = argument or execution error
-/// 2 = D-Bus connection failure
+/// 1 = argument, permission, or execution error
+/// 2 = D-Bus connection or transport failure
 pub async fn run_cli<I, T>(args: I) -> i32
 where
     I: IntoIterator<Item = T>,
@@ -135,7 +135,7 @@ where
         let mut cmd = Cli::command();
         let mut buf = Vec::new();
         if let Err(e) = cmd.write_help(&mut buf) {
-            eprintln!("Error rendering help: {e}");
+            format::write_stderr_line(&format!("Error rendering help: {e}"));
             return 1;
         }
         buf.push(b'\n');
@@ -153,7 +153,7 @@ where
         Commands::Man => {
             let mut buf = Vec::new();
             if let Err(e) = cli::generate_manpage(&mut buf) {
-                eprintln!("Error generating manpage: {e}");
+                format::write_stderr_line(&format!("Error generating manpage: {e}"));
                 return 1;
             }
             return format::write_stdout_bytes(&buf).err().unwrap_or(0);
@@ -167,6 +167,22 @@ where
             return format::write_stdout_line(line).err().unwrap_or(0);
         }
         _ => {}
+    }
+
+    // Validate cross-argument invariants locally before touching D-Bus.
+    if let Commands::Charging {
+        action: Some(cli::ChargingAction::SetThresholds { start, end }),
+    } = &command
+    {
+        if *start < 0 || *end < 1 || *start > 100 || *end > 100 || *start >= *end {
+            return format::err_json(
+                &format!(
+                    "start threshold ({start}) must be >= 0 and strictly less than end threshold ({end} <= 100)"
+                ),
+                cli.json,
+                1,
+            );
+        }
     }
 
     // Block write commands early when UCC_READ_ONLY_PREVIEW is active.

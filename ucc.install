@@ -18,9 +18,10 @@ ucc_preserve_settings() {
   local package_root="${1:-}"
   rm -f "$package_root/var/lib/ucc/package-upgrade/pending"
   if [ -f "$package_root/etc/ucc/settings" ] && [ ! -L "$package_root/etc/ucc/settings" ]; then
-    install -d -m 0700 "$package_root/var/lib/ucc/package-upgrade"
-    install -m 0600 "$package_root/etc/ucc/settings" "$package_root/var/lib/ucc/package-upgrade/settings"
-    touch "$package_root/var/lib/ucc/package-upgrade/pending"
+    if install -d -m 0700 "$package_root/var/lib/ucc/package-upgrade" &&
+        install -m 0600 "$package_root/etc/ucc/settings" "$package_root/var/lib/ucc/package-upgrade/settings"; then
+      touch "$package_root/var/lib/ucc/package-upgrade/pending"
+    fi
   fi
 }
 
@@ -124,12 +125,12 @@ ucc_migrate_sleep_hook() {
   state=$(ucc_sleep_hook_state "${1:-}")
   case "$state" in
     enabled)
-      systemctl disable uccd-pre-sleep.service uccd-sleep.service 2>/dev/null || true
-      systemctl enable uccd-sleep.service 2>/dev/null || true
+      systemctl disable --no-reload uccd-pre-sleep.service uccd-sleep.service 2>/dev/null || true
+      systemctl enable --no-reload uccd-sleep.service 2>/dev/null || true
       ;;
     enabled-runtime)
-      systemctl disable --runtime uccd-pre-sleep.service uccd-sleep.service 2>/dev/null || true
-      systemctl enable --runtime uccd-sleep.service 2>/dev/null || true
+      systemctl disable --runtime --no-reload uccd-pre-sleep.service uccd-sleep.service 2>/dev/null || true
+      systemctl enable --runtime --no-reload uccd-sleep.service 2>/dev/null || true
       ;;
   esac
 }
@@ -137,10 +138,10 @@ ucc_migrate_sleep_hook() {
 post_upgrade() {
   ucc_restore_settings
   if [ -d /run/systemd/system ]; then
-    systemctl daemon-reload 2>/dev/null || true
-    systemctl reload dbus.service 2>/dev/null || true
     # Replace old suspend-target links while preserving disabled or runtime-only hooks.
     ucc_migrate_sleep_hook
+    systemctl daemon-reload 2>/dev/null || true
+    systemctl reload dbus.service 2>/dev/null || true
   fi
 
   echo ":: Restart uccd and desktop clients when ready to use the upgraded version."
@@ -149,12 +150,10 @@ post_upgrade() {
 pre_remove() {
   if [ -d /run/systemd/system ]; then
     echo ":: Stopping uccd daemon..."
-    systemctl stop uccd-sleep.service 2>/dev/null || true
-    systemctl stop uccd.service 2>/dev/null || true
+    systemctl stop uccd-sleep.service uccd.service 2>/dev/null || true
 
     echo ":: Disabling uccd services..."
-    systemctl disable uccd.service 2>/dev/null || true
-    systemctl disable uccd-pre-sleep.service uccd-sleep.service 2>/dev/null || true
+    systemctl disable --no-reload uccd.service uccd-pre-sleep.service uccd-sleep.service 2>/dev/null || true
   fi
 }
 

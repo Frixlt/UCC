@@ -39,6 +39,10 @@ impl NotificationMonitorParser {
         }
     }
 
+    pub fn set_own_bus_name(&mut self, own_bus_name: Option<String>) {
+        self.own_bus_name = own_bus_name;
+    }
+
     pub fn is_notify_header(line: &str) -> bool {
         let trimmed = line.trim();
         trimmed.starts_with("method call ")
@@ -70,50 +74,80 @@ impl NotificationMonitorParser {
         true
     }
 
+    fn process_line(&mut self, line_bytes: &[u8], now: Instant) -> usize {
+        let Ok(line) = std::str::from_utf8(line_bytes) else {
+            self.awaiting_app_name = false;
+            return 0;
+        };
+        if self.awaiting_app_name {
+            self.awaiting_app_name = false;
+            if let Some(app_name) = Self::parse_string_arg(line) {
+                if !SELF_APP_NAMES.contains(&app_name) && self.try_emit(now) {
+                    return 1;
+                }
+            } else if Self::is_notify_header(line) && !self.header_from_self(line) {
+                // Back-to-back Notify header without visible string line
+                let emitted = usize::from(self.try_emit(now));
+                self.awaiting_app_name = true;
+                return emitted;
+            } else if self.try_emit(now) {
+                // Emit conservatively if dbus-monitor omitted arg details
+                return 1;
+            }
+        } else if Self::is_notify_header(line) && !self.header_from_self(line) {
+            self.awaiting_app_name = true;
+        }
+        0
+    }
+
     /// Feeds raw stdout bytes from `dbus-monitor` and returns the count of external Notify events triggered.
     pub fn feed_bytes(&mut self, bytes: &[u8], now: Instant) -> usize {
         let mut count = 0usize;
-        for &b in bytes {
-            if b == b'\n' {
-                if !self.dropping {
-                    if let Ok(line) = std::str::from_utf8(&self.pending) {
-                        if self.awaiting_app_name {
-                            self.awaiting_app_name = false;
-                            if let Some(app_name) = Self::parse_string_arg(line) {
-                                if !SELF_APP_NAMES.contains(&app_name) && self.try_emit(now) {
-                                    count += 1;
-                                }
-                            } else if Self::is_notify_header(line) && !self.header_from_self(line) {
-                                // Back-to-back Notify header without visible string line
-                                if self.try_emit(now) {
-                                    count += 1;
-                                }
-                                self.awaiting_app_name = true;
-                            } else if self.try_emit(now) {
-                                // Emit conservatively if dbus-monitor omitted arg details
-                                count += 1;
-                            }
-                        } else if Self::is_notify_header(line) && !self.header_from_self(line) {
-                            self.awaiting_app_name = true;
-                        }
+        let mut rest = bytes;
+
+        while !rest.is_empty() {
+            if self.dropping {
+                if let Some(nl) = rest.iter().position(|&b| b == b'\n') {
+                    self.dropping = false;
+                    self.awaiting_app_name = false;
+                    rest = &rest[nl + 1..];
+                } else {
+                    break;
+                }
+                continue;
+            }
+
+            if let Some(nl) = rest.iter().position(|&b| b == b'\n') {
+                let seg = &rest[..nl];
+                rest = &rest[nl + 1..];
+                if self.pending.is_empty() {
+                    if seg.len() <= MAX_LINE_BYTES {
+                        count += self.process_line(seg, now);
                     } else {
                         self.awaiting_app_name = false;
                     }
+                } else if self.pending.len().saturating_add(seg.len()) <= MAX_LINE_BYTES {
+                    let mut pending = std::mem::take(&mut self.pending);
+                    pending.extend_from_slice(seg);
+                    count += self.process_line(&pending, now);
+                    pending.clear();
+                    self.pending = pending;
                 } else {
+                    self.pending.clear();
                     self.awaiting_app_name = false;
                 }
-                self.pending.clear();
-                self.dropping = false;
-            } else if !self.dropping {
-                if self.pending.len() < MAX_LINE_BYTES {
-                    self.pending.push(b);
+            } else {
+                if self.pending.len().saturating_add(rest.len()) <= MAX_LINE_BYTES {
+                    self.pending.extend_from_slice(rest);
                 } else {
                     self.pending.clear();
                     self.dropping = true;
                     self.awaiting_app_name = false;
                 }
+                break;
             }
         }
+
         count
     }
 
@@ -209,6 +243,32 @@ mod tests {
                 t0 + Duration::from_millis(200)
             ),
             0
+        );
+    }
+
+    #[test]
+    fn set_own_bus_name_updates_self_sender_filter() {
+        let mut parser = NotificationMonitorParser::new(Some(":1.77".to_string()));
+        let t0 = Instant::now();
+
+        let from_old = b"method call time=1.0 sender=:1.77 -> destination=:1.5 serial=1 path=/org/freedesktop/Notifications; interface=org.freedesktop.Notifications; member=Notify\n   string \"Other\"\n";
+        let from_new = b"method call time=1.1 sender=:1.99 -> destination=:1.5 serial=2 path=/org/freedesktop/Notifications; interface=org.freedesktop.Notifications; member=Notify\n   string \"Other\"\n";
+
+        assert_eq!(parser.feed_bytes(from_old, t0), 0);
+        assert_eq!(
+            parser.feed_bytes(from_new, t0 + Duration::from_millis(200)),
+            1
+        );
+
+        // After session bus reconnect with new unique_name, filter switches to :1.99
+        parser.set_own_bus_name(Some(":1.99".to_string()));
+        assert_eq!(
+            parser.feed_bytes(from_new, t0 + Duration::from_millis(400)),
+            0
+        );
+        assert_eq!(
+            parser.feed_bytes(from_old, t0 + Duration::from_millis(600)),
+            1
         );
     }
 }

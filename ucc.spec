@@ -1,9 +1,9 @@
 %global _hardened_build 1
-%global dist_version 1.0.0-rc1
+%global dist_version 1.0.0-rc2
 
 Name:           ucc
 Epoch:          1
-Version:        1.0.0~rc1
+Version:        1.0.0~rc2
 Release:        1%{?dist}
 Summary:        ucc-rusted - System control application suite for Uniwill/Clevo/TUXEDO laptops
 License:        GPL-3.0-or-later
@@ -13,15 +13,18 @@ Source0:        https://github.com/Frixlt/UCC/releases/download/v%{dist_version}
 Provides:       ucc-rusted = %{epoch}:%{version}-%{release}
 
 BuildRequires:  cmake >= 3.20
+BuildRequires:  make
 BuildRequires:  cargo >= 1.89
 BuildRequires:  rust >= 1.89
 BuildRequires:  gcc-c++
 BuildRequires:  qt6-qtbase-devel >= 6.0
 BuildRequires:  qt6-qtcharts-devel
-BuildRequires:  systemd-devel
+BuildRequires:  pkgconfig(xcb)
 BuildRequires:  systemd-rpm-macros
 
 Requires:       systemd
+Requires:       dbus
+Requires:       hicolor-icon-theme
 Requires:       qt6-qtbase >= 6.0
 Requires:       qt6-qtcharts
 Requires:       polkit
@@ -46,9 +49,14 @@ CPU power management, and water cooler control for supported systems.
 %autosetup -n ucc-%{dist_version}
 
 %build
-cargo build --workspace --release --locked --offline --bins --target-dir target/rpm
+OFFLINE_FLAG=""
+if [ -d vendor ]; then
+  OFFLINE_FLAG="--offline"
+fi
+RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=%{_builddir}=. --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo" \
+  cargo build --workspace --release --locked ${OFFLINE_FLAG} %{?_smp_build_ncpus:-j%{_smp_build_ncpus}} --bins --target-dir target/rpm
 %cmake \
-  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_BUILD_TYPE=RelWithDebInfo \
   -DCMAKE_INSTALL_PREFIX=/usr \
   -DCMAKE_INSTALL_LIBDIR=%{_libdir} \
   -DCMAKE_INSTALL_RPATH="" \
@@ -57,7 +65,7 @@ cargo build --workspace --release --locked --offline --bins --target-dir target/
   -DBUILD_GNOME=ON \
   -DBUILD_CLI=OFF \
   -DUCC_PACKAGE_RUST_RUNTIME=ON
-%cmake_build -j
+%cmake_build
 
 %install
 %cmake_install
@@ -76,29 +84,35 @@ mkdir -p %{buildroot}%{_sysconfdir}/ucc
 chmod 755 %{buildroot}%{_sysconfdir}/ucc
 
 %post
+if [ -d /run/systemd/system ]; then
+  systemctl reload dbus.service > /dev/null 2>&1 || true
+fi
 %systemd_post uccd.service uccd-sleep.service
-systemctl daemon-reload > /dev/null 2>&1 || true
+%systemd_user_post ucc-desktop-tray.service ucc-session-agent.service
 
 %preun
 %systemd_preun uccd.service uccd-sleep.service
+%systemd_user_preun ucc-desktop-tray.service ucc-session-agent.service
 
 %postun
 %systemd_postun_with_restart uccd.service
 %systemd_postun uccd-sleep.service
+%systemd_user_postun ucc-desktop-tray.service ucc-session-agent.service
 
 %files
-%license LICENSE
+%license LICENSE COPYING
 %{_docdir}/ucc/
 %{_bindir}/uccd
 %{_bindir}/ucc-gui
 %{_bindir}/ucc-cli
 %{_bindir}/ucc-desktop-tray
 %{_bindir}/ucc-session-agent
+%dir /usr/lib/ucc
 /usr/lib/ucc/ucc-hardware
 /usr/lib/ucc/ucc-sleep
 /usr/lib/ucc/ucc-import-check
-%{_sysconfdir}/xdg/autostart/ucc-desktop-tray.desktop
-%{_sysconfdir}/xdg/autostart/ucc-session-agent.desktop
+%config(noreplace) %{_sysconfdir}/xdg/autostart/ucc-desktop-tray.desktop
+%config(noreplace) %{_sysconfdir}/xdg/autostart/ucc-session-agent.desktop
 %{_unitdir}/uccd.service
 %{_unitdir}/uccd-pre-sleep.service
 %{_unitdir}/uccd-sleep.service
@@ -130,6 +144,7 @@ systemctl daemon-reload > /dev/null 2>&1 || true
 %{_datadir}/zsh/site-functions/_ucc-cli
 %{_datadir}/fish/vendor_completions.d/ucc-cli.fish
 # GNOME Shell extension
+%dir %{_datadir}/gnome-shell/extensions/ucc@uniwill.com
 %{_datadir}/gnome-shell/extensions/ucc@uniwill.com/metadata.json
 %{_datadir}/gnome-shell/extensions/ucc@uniwill.com/extension.js
 %{_datadir}/gnome-shell/extensions/ucc@uniwill.com/uccdClient.js

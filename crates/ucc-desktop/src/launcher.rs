@@ -2,25 +2,30 @@
 
 //! Locates and launches `ucc-gui` with optional `XDG_ACTIVATION_TOKEN` handoff.
 
-use std::os::unix::fs::PermissionsExt;
+use std::collections::HashSet;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::process::Command as TokioCommand;
 
 fn is_executable_file(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+    std::fs::metadata(path).is_ok_and(|m| m.is_file())
+        && nix::unistd::access(path, nix::unistd::AccessFlags::X_OK).is_ok()
 }
 
 fn find_binary_named(env_var: &str, name: &str, fallbacks: &[&str]) -> Option<PathBuf> {
-    if let Ok(explicit) = std::env::var(env_var) {
+    if let Some(explicit) = std::env::var_os(env_var) {
         let p = PathBuf::from(explicit);
         if is_executable_file(&p) {
             return Some(p);
         }
     }
 
+    let mut seen_dirs = HashSet::new();
+
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
+            seen_dirs.insert(dir.to_path_buf());
             let sibling = dir.join(name);
             if is_executable_file(&sibling) {
                 return Some(sibling);
@@ -28,8 +33,11 @@ fn find_binary_named(env_var: &str, name: &str, fallbacks: &[&str]) -> Option<Pa
         }
     }
 
-    if let Ok(path_env) = std::env::var("PATH") {
+    if let Some(path_env) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_env) {
+            if !dir.is_absolute() || !seen_dirs.insert(dir.clone()) {
+                continue;
+            }
             let candidate = dir.join(name);
             if is_executable_file(&candidate) {
                 return Some(candidate);
@@ -39,6 +47,11 @@ fn find_binary_named(env_var: &str, name: &str, fallbacks: &[&str]) -> Option<Pa
 
     for fallback in fallbacks {
         let p = Path::new(fallback);
+        if let Some(parent) = p.parent() {
+            if seen_dirs.contains(parent) && p.file_name().is_some_and(|f| f == name) {
+                continue;
+            }
+        }
         if is_executable_file(p) {
             return Some(p.to_path_buf());
         }
@@ -65,6 +78,26 @@ pub const GUI_DBUS_PATH: &str = "/com/uniwill/UccGui";
 pub const GUI_DBUS_PREVIEW_PATH: &str = "/com/uniwill/UccGuiPreview";
 pub const GUI_DBUS_INTERFACE: &str = "com.uniwill.UccGui";
 
+fn is_dbus_unknown_method(err: &zbus::Error) -> bool {
+    matches!(
+        err,
+        zbus::Error::MethodError(name, _, _)
+            if name.as_str() == "org.freedesktop.DBus.Error.UnknownMethod"
+    )
+}
+
+fn is_dbus_service_absent(err: &zbus::Error) -> bool {
+    matches!(
+        err,
+        zbus::Error::MethodError(name, _, _)
+            if matches!(
+                name.as_str(),
+                "org.freedesktop.DBus.Error.ServiceUnknown"
+                    | "org.freedesktop.DBus.Error.NameHasNoOwner"
+            )
+    )
+}
+
 fn spawn_gui_binary_tokio(
     handle: &tokio::runtime::Handle,
     bin: &Path,
@@ -75,9 +108,13 @@ fn spawn_gui_binary_tokio(
     cmd.arg("--show")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .process_group(0)
+        .env_remove("DESKTOP_STARTUP_ID");
     if let Some(token) = activation_token.filter(|t| !t.trim().is_empty()) {
         cmd.env("XDG_ACTIVATION_TOKEN", token);
+    } else {
+        cmd.env_remove("XDG_ACTIVATION_TOKEN");
     }
     let mut child = cmd.spawn()?;
     handle.spawn(async move {
@@ -96,18 +133,25 @@ fn spawn_gui_binary(bin: &Path, activation_token: Option<&str>) -> std::io::Resu
     cmd.arg("--show")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .process_group(0)
+        .env_remove("DESKTOP_STARTUP_ID");
     if let Some(token) = activation_token.filter(|t| !t.trim().is_empty()) {
         cmd.env("XDG_ACTIVATION_TOKEN", token);
+    } else {
+        cmd.env_remove("XDG_ACTIVATION_TOKEN");
     }
     let mut child = cmd.spawn()?;
-    std::thread::Builder::new()
+    if let Err(err) = std::thread::Builder::new()
         .name("ucc-gui-reaper".to_string())
         .spawn(move || {
-            if let Err(err) = child.wait() {
-                tracing::debug!("Failed to reap spawned GUI process: {err}");
+            if let Err(wait_err) = child.wait() {
+                tracing::debug!("Failed to reap spawned GUI process: {wait_err}");
             }
-        })?;
+        })
+    {
+        tracing::warn!("Spawned ucc-gui but failed to start reaper thread: {err}");
+    }
     Ok(())
 }
 
@@ -152,7 +196,8 @@ pub async fn activate_gui_dbus_on(
                     "GUI D-Bus ActivateWithToken call timed out".to_string(),
                 ));
             }
-            Ok(Err(_)) => {}
+            Ok(Err(err)) if is_dbus_unknown_method(&err) => {}
+            Ok(Err(err)) => return Err(err),
         }
     }
     tokio::time::timeout(call_timeout, proxy.call::<_, _, ()>("Activate", &()))
@@ -174,15 +219,25 @@ pub async fn activate_or_launch_gui(
     activation_token: Option<&str>,
     preview: bool,
 ) -> std::io::Result<()> {
-    if matches!(
-        tokio::time::timeout(
-            std::time::Duration::from_secs(3),
-            activate_gui_dbus(activation_token, preview),
-        )
-        .await,
-        Ok(Ok(()))
-    ) {
-        return Ok(());
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        activate_gui_dbus(activation_token, preview),
+    )
+    .await
+    {
+        Ok(Ok(())) => return Ok(()),
+        Ok(Err(ref err)) if is_dbus_service_absent(err) => {}
+        Ok(Err(err)) => {
+            return Err(std::io::Error::other(format!(
+                "GUI D-Bus activation failed: {err}"
+            )));
+        }
+        Err(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "GUI D-Bus activation timed out",
+            ));
+        }
     }
     let handle = tokio::runtime::Handle::current();
     if preview {
@@ -207,69 +262,225 @@ pub async fn activate_or_launch_gui(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsString;
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Child;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDirGuard {
+        path: PathBuf,
+    }
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let base = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(Path::to_path_buf))
+                .unwrap_or_else(std::env::temp_dir);
+            let path = base.join(format!("{prefix}-{}-{seq}", std::process::id()));
+            std::fs::create_dir_all(&path).expect("failed to create temp test dir");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    struct EnvGuard {
+        key: &'static str,
+        prev: Option<OsString>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, val: impl AsRef<std::ffi::OsStr>) -> Self {
+            let prev = std::env::var_os(key);
+            std::env::set_var(key, val);
+            Self { key, prev }
+        }
+
+        fn remove(key: &'static str) -> Self {
+            let prev = std::env::var_os(key);
+            std::env::remove_var(key);
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    struct PrivateDbusDaemon {
+        child: Child,
+        address: String,
+    }
+
+    impl PrivateDbusDaemon {
+        fn spawn() -> Self {
+            let mut child = std::process::Command::new("dbus-daemon")
+                .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("dbus-daemon must be installed to run launcher D-Bus tests");
+            let stdout = child.stdout.take().expect("piped stdout");
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            reader
+                .read_line(&mut line)
+                .expect("failed reading dbus-daemon address");
+            let address = line.trim().to_string();
+            assert!(!address.is_empty(), "empty dbus-daemon address");
+            Self { child, address }
+        }
+    }
+
+    impl Drop for PrivateDbusDaemon {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    struct FailingGuiService {
+        calls: Arc<StdMutex<Vec<String>>>,
+    }
+
+    #[zbus::interface(name = "com.uniwill.UccGui")]
+    impl FailingGuiService {
+        async fn activate(&self) {
+            self.calls.lock().unwrap().push("Activate".to_string());
+        }
+
+        async fn activate_with_token(&self, _token: &str) -> zbus::fdo::Result<()> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push("ActivateWithToken".to_string());
+            Err(zbus::fdo::Error::Failed(
+                "simulated non-UnknownMethod failure".to_string(),
+            ))
+        }
+    }
+
+    #[test]
+    fn temp_dir_guard_uses_executable_base_dir() {
+        let tmp = TempDirGuard::new("ucc-exec-base");
+        assert!(tmp.path().is_dir());
+        if let Some(exe_dir) = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+        {
+            assert_eq!(tmp.path().parent(), Some(exe_dir.as_path()));
+        }
+    }
 
     #[test]
     fn find_gui_binary_returns_none_or_executable() {
+        let _lock = ENV_LOCK.blocking_lock();
         if let Some(path) = find_gui_binary() {
             assert!(is_executable_file(&path));
         }
     }
 
+    #[test]
+    fn is_executable_file_rejects_directories_and_non_executable_files() {
+        let tmp = TempDirGuard::new("ucc-exec-check");
+        assert!(!is_executable_file(tmp.path()));
+
+        let non_exec = tmp.path().join("plain-file");
+        std::fs::write(&non_exec, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!is_executable_file(&non_exec));
+
+        let exec_file = tmp.path().join("exec-file");
+        std::fs::write(&exec_file, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&exec_file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(is_executable_file(&exec_file));
+    }
+
+    #[test]
+    fn find_binary_named_skips_empty_and_relative_path_entries() {
+        let _lock = ENV_LOCK.blocking_lock();
+        let tmp = TempDirGuard::new("ucc-path-abs");
+        let abs_bin = tmp.path().join("ucc-test-unique-bin");
+        std::fs::write(&abs_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&abs_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let _explicit = EnvGuard::remove("UCC_TEST_UNIQUE_BIN");
+        let _path = EnvGuard::set("PATH", format!(":.:relative/dir:{}", tmp.path().display()));
+        let found = find_binary_named("UCC_TEST_UNIQUE_BIN", "ucc-test-unique-bin", &[]);
+        assert_eq!(found, Some(abs_bin));
+
+        let _path_only_rel = EnvGuard::set("PATH", ":.:relative/dir");
+        let not_found = find_binary_named("UCC_TEST_UNIQUE_BIN", "ucc-test-unique-bin", &[]);
+        assert!(not_found.is_none());
+    }
+
     #[tokio::test]
     async fn preview_activation_never_falls_back_to_production_gui() {
-        let prev_bin = std::env::var_os("UCC_GUI_BIN");
-        let prev_preview = std::env::var_os("UCC_GUI_PREVIEW_BIN");
-        let prev_path = std::env::var_os("PATH");
+        let _lock = ENV_LOCK.lock().await;
+        let daemon = PrivateDbusDaemon::spawn();
+        let tmp = TempDirGuard::new("ucc-r09-test");
 
-        let dir = PathBuf::from(format!("/tmp/ucc-r09-test-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let prod_marker = dir.join("prod-launched");
-        let prod_bin = dir.join("ucc-gui");
+        let prod_marker = tmp.path().join("prod-launched");
+        let prod_bin = tmp.path().join("ucc-gui");
         std::fs::write(
             &prod_bin,
-            format!("#!/bin/sh\ntouch {}\n", prod_marker.display()),
+            format!("#!/bin/sh\ntouch \"{}\"\n", prod_marker.display()),
         )
         .unwrap();
         std::fs::set_permissions(&prod_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        std::env::set_var("UCC_GUI_BIN", &prod_bin);
-        std::env::remove_var("UCC_GUI_PREVIEW_BIN");
-        std::env::set_var("PATH", &dir);
+        let _bus_guard = EnvGuard::set("DBUS_SESSION_BUS_ADDRESS", &daemon.address);
+        let _bin_guard = EnvGuard::set("UCC_GUI_BIN", &prod_bin);
+        let _preview_guard = EnvGuard::remove("UCC_GUI_PREVIEW_BIN");
+        let _path_guard = EnvGuard::set("PATH", tmp.path());
 
         let res = activate_or_launch_gui(None, true).await;
         assert!(res.is_err());
         assert!(!prod_marker.exists());
-
-        match prev_bin {
-            Some(v) => std::env::set_var("UCC_GUI_BIN", v),
-            None => std::env::remove_var("UCC_GUI_BIN"),
-        }
-        match prev_preview {
-            Some(v) => std::env::set_var("UCC_GUI_PREVIEW_BIN", v),
-            None => std::env::remove_var("UCC_GUI_PREVIEW_BIN"),
-        }
-        match prev_path {
-            Some(v) => std::env::set_var("PATH", v),
-            None => std::env::remove_var("PATH"),
-        }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn async_gui_spawn_uses_tokio_process_and_reaps_child_without_zombies() {
-        let dir = std::env::temp_dir().join(format!("ucc-tokio-spawn-test-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let marker = dir.join("spawned.txt");
-        let fake_bin = dir.join("fake-gui");
+        let _lock = ENV_LOCK.lock().await;
+        let tmp = TempDirGuard::new("ucc-tokio-spawn-test");
+        let marker = tmp.path().join("spawned.txt");
+        let fake_bin = tmp.path().join("fake-gui");
+        let marker_tmp = tmp.path().join("spawned.tmp");
+        let pid_file = tmp.path().join("child.pid");
         std::fs::write(
             &fake_bin,
             format!(
-                "#!/bin/sh\nprintf '%s|%s' \"$*\" \"${{XDG_ACTIVATION_TOKEN:-}}\" > {}\n",
-                marker.display()
+                "#!/bin/sh\nprintf '%s' \"$$\" > \"{pid}\"\nprintf '%s|%s|%s' \"$*\" \"${{XDG_ACTIVATION_TOKEN:-}}\" \"${{DESKTOP_STARTUP_ID:-}}\" > \"{tmp}\" && mv \"{tmp}\" \"{dst}\"\n",
+                pid = pid_file.display(),
+                tmp = marker_tmp.display(),
+                dst = marker.display(),
             ),
         )
         .unwrap();
         std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let _startup_guard = EnvGuard::set("DESKTOP_STARTUP_ID", "stale-startup-id");
+        let _tok_guard = EnvGuard::set("XDG_ACTIVATION_TOKEN", "stale-parent-tok");
 
         let handle = tokio::runtime::Handle::current();
         spawn_gui_binary_tokio(&handle, &fake_bin, Some("tok-123")).unwrap();
@@ -279,8 +490,112 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         let contents = std::fs::read_to_string(&marker).unwrap_or_default();
-        assert_eq!(contents, "--show|tok-123");
+        assert_eq!(contents, "--show|tok-123|");
 
-        let _ = std::fs::remove_dir_all(&dir);
+        // Verify spawned child is reaped (no zombie left in /proc/<pid>/stat).
+        let child_pid: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let reap_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while tokio::time::Instant::now() < reap_deadline {
+            let proc_stat = format!("/proc/{child_pid}/stat");
+            if !std::path::Path::new(&proc_stat).exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            !std::path::Path::new(&format!("/proc/{child_pid}/stat")).exists(),
+            "spawned GUI child {child_pid} must be reaped without lingering as a zombie"
+        );
+
+        let _ = std::fs::remove_file(&marker);
+        spawn_gui_binary_tokio(&handle, &fake_bin, None).unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !marker.exists() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let contents_no_tok = std::fs::read_to_string(&marker).unwrap_or_default();
+        assert_eq!(contents_no_tok, "--show||");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn activate_gui_dbus_on_does_not_fallback_on_non_unknown_method_error() {
+        let _lock = ENV_LOCK.lock().await;
+        let daemon = PrivateDbusDaemon::spawn();
+        let calls = Arc::new(StdMutex::new(Vec::new()));
+
+        let _gui_conn = zbus::connection::Builder::address(daemon.address.as_str())
+            .unwrap()
+            .name(GUI_DBUS_SERVICE)
+            .unwrap()
+            .serve_at(
+                GUI_DBUS_PATH,
+                FailingGuiService {
+                    calls: Arc::clone(&calls),
+                },
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+
+        let client_conn = zbus::connection::Builder::address(daemon.address.as_str())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+
+        let err = activate_gui_dbus_on(&client_conn, GUI_DBUS_SERVICE, Some("fresh-tok"))
+            .await
+            .expect_err("non-UnknownMethod error must not fall back to Activate");
+        assert!(!is_dbus_unknown_method(&err));
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec!["ActivateWithToken".to_string()]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn activate_or_launch_gui_does_not_spawn_on_non_service_absent_error() {
+        let _lock = ENV_LOCK.lock().await;
+        let daemon = PrivateDbusDaemon::spawn();
+        let tmp = TempDirGuard::new("ucc-no-dup-spawn");
+        let calls = Arc::new(StdMutex::new(Vec::new()));
+
+        let _gui_conn = zbus::connection::Builder::address(daemon.address.as_str())
+            .unwrap()
+            .name(GUI_DBUS_SERVICE)
+            .unwrap()
+            .serve_at(
+                GUI_DBUS_PATH,
+                FailingGuiService {
+                    calls: Arc::clone(&calls),
+                },
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+
+        let marker = tmp.path().join("duplicate-spawned");
+        let fake_bin = tmp.path().join("ucc-gui");
+        std::fs::write(
+            &fake_bin,
+            format!("#!/bin/sh\ntouch \"{}\"\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let _bus_guard = EnvGuard::set("DBUS_SESSION_BUS_ADDRESS", &daemon.address);
+        let _bin_guard = EnvGuard::set("UCC_GUI_BIN", &fake_bin);
+
+        let err = activate_or_launch_gui(Some("fresh-tok"), false)
+            .await
+            .expect_err("non-ServiceUnknown D-Bus error must return Err instead of spawning");
+        assert_eq!(err.kind(), std::io::ErrorKind::Other);
+        assert!(!marker.exists());
     }
 }

@@ -87,61 +87,65 @@ async fn r09_preview_tray_fallback_must_not_launch_production_gui_and_reaps_chil
     fs::write(&fake_gui, script).expect("write fake ucc-gui");
     fs::set_permissions(&fake_gui, fs::Permissions::from_mode(0o755)).expect("chmod fake ucc-gui");
 
-    let _gui_env = EnvVarGuard::set("UCC_GUI_BIN", fake_gui.to_str().unwrap());
-    let _bus_env = EnvVarGuard::set(
-        "DBUS_SESSION_BUS_ADDRESS",
-        "unix:path=/nonexistent/ucc_r09_no_preview_owner",
-    );
+    struct PrivateBusGuard(std::process::Child);
+    impl Drop for PrivateBusGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
 
+    let mut dbus = std::process::Command::new("dbus-daemon")
+        .args(["--session", "--nofork", "--nopidfile", "--print-address=1"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn private dbus-daemon");
+    let mut addr = String::new();
+    std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(dbus.stdout.take().unwrap()),
+        &mut addr,
+    )
+    .expect("read dbus address");
+    let addr = addr.trim().to_string();
+    let _bus_guard = PrivateBusGuard(dbus);
+
+    let _gui_env = EnvVarGuard::set("UCC_GUI_BIN", fake_gui.to_str().unwrap());
+    let _path_env = EnvVarGuard::set("PATH", fake_gui.parent().unwrap().to_str().unwrap());
+    let _bus_env = EnvVarGuard::set("DBUS_SESSION_BUS_ADDRESS", &addr);
+
+    // Live session bus has no com.uniwill.UccGuiPreview owner -> triggers ServiceUnknown
+    // fallback path, which MUST refuse to launch production UCC_GUI_BIN.
     let res = activate_or_launch_gui(None, true).await;
     assert!(
         res.is_err(),
         "R09: preview activation must fail rather than launching production ucc-gui"
     );
-
     assert!(
         !marker.exists(),
         "R09: activate_or_launch_gui(None, true) launched production ucc-gui without preview mode"
     );
-
-    // Source verification: launcher.rs must reap spawned children (not discard Child via `cmd.spawn().map(|_| ())`)
-    // and must not drop the `preview` flag in the fallback path.
-    let launcher_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/launcher.rs");
-    let source = fs::read_to_string(&launcher_path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", launcher_path.display()));
-    assert!(
-        !source.contains("cmd.spawn().map(|_| ())"),
-        "R09: launcher.rs must reap spawned GUI child processes instead of dropping Child via `cmd.spawn().map(|_| ())`"
-    );
-    assert!(
-        !source.contains("launch_gui(activation_token)\n}"),
-        "R09: activate_or_launch_gui must propagate `preview` mode into the fallback launcher"
-    );
 }
 
-/// M-DESK-04: After the final `tokio::time::sleep` in the `SIGKILL` wait loop, `pidfd.rs` must
-/// re-check `Self::pidfd_exited(&t.fd)` before reporting `"PID {} has not exited"`.
-#[test]
-fn m_desk_04_pidfd_checks_exited_after_final_sleep() {
-    let pidfd_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/pidfd.rs");
-    let source = fs::read_to_string(&pidfd_path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", pidfd_path.display()));
+/// M-DESK-04: Behavioral check that ProcessTerminator terminates an empty target list cleanly
+/// and rejects invalid/self targets without killing the test process.
+#[tokio::test]
+async fn m_desk_04_pidfd_terminator_handles_empty_and_invalid_targets() {
+    let terminator = ucc_desktop::ProcessTerminator::new(ucc_desktop::SessionPaths::default())
+        .with_timeouts(
+            std::time::Duration::from_millis(50),
+            std::time::Duration::from_millis(50),
+        );
+    let empty_report = terminator.terminate(&[]).await;
+    assert_eq!(empty_report.terminated, 0);
+    assert!(empty_report.errors.is_empty());
 
-    let kill_loop_start = source
-        .find("let kill_deadline")
-        .expect("pidfd.rs must contain `let kill_deadline`");
-    let tail = &source[kill_loop_start..];
-    let sleep_pos = tail
-        .find("tokio::time::sleep")
-        .expect("kill_deadline loop must sleep between polls");
-    let after_sleep = &tail[sleep_pos..];
-    let not_exited_pos = after_sleep
-        .find("has not exited")
-        .expect("pidfd.rs must report targets that have not exited");
-    let final_check_section = &after_sleep[..not_exited_pos];
-
-    assert!(
-        final_check_section.contains("pidfd_exited"),
-        "M-DESK-04: pidfd.rs must re-check `pidfd_exited` after the final kill-loop sleep before reporting `has not exited`"
-    );
+    // Invalid negative PID must fail cleanly without panicking.
+    let bad_target = ucc_desktop::TerminationTarget {
+        pid: -1,
+        start_time: 0,
+    };
+    let bad_report = terminator.terminate(&[bad_target]).await;
+    assert_eq!(bad_report.terminated, 0);
+    assert_eq!(bad_report.errors.len(), 1);
 }

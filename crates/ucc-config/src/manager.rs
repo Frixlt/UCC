@@ -5,9 +5,7 @@
 //! (`~/.config/ucc/settings.json`) configuration paths.
 
 use crate::error::ConfigError;
-use crate::persistence::{
-    append_suffix, is_read_only_preview, write_atomic, write_atomic_restore, MAX_CONFIG_FILE_BYTES,
-};
+use crate::persistence::{append_suffix, is_read_only_preview, write_atomic, write_atomic_restore};
 use crate::settings::{create_default_settings, UccSettings};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -48,25 +46,31 @@ fn system_config_json_path() -> PathBuf {
     }
 }
 
+/// Returns `true` if a filesystem entry exists at `p` without following symlinks,
+/// so dangling symlinks are still detected and passed to the no-follow loader/writer.
+fn entry_exists(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok()
+}
+
 #[cfg(not(windows))]
 fn resolve_user_config_in_base(base: &Path) -> PathBuf {
     let path = base.join(USER_CONFIG_REL_PATH);
-    if path.exists() {
+    if entry_exists(&path) {
         return path;
     }
     let json_path = base.join(USER_CONFIG_JSON_REL_PATH);
-    if json_path.exists() {
+    if entry_exists(&json_path) {
         return json_path;
     }
     if ConfigManager::backup_paths(&path)
         .iter()
-        .any(|b| b.exists())
+        .any(|b| entry_exists(b))
     {
         return path;
     }
     if ConfigManager::backup_paths(&json_path)
         .iter()
-        .any(|b| b.exists())
+        .any(|b| entry_exists(b))
     {
         return json_path;
     }
@@ -81,22 +85,22 @@ pub fn user_config_path() -> Option<PathBuf> {
     {
         let user_dir = crate::platform_paths::default_user_config_dir();
         let json_path = user_dir.join("settings.json");
-        if json_path.exists() {
+        if entry_exists(&json_path) {
             return Some(json_path);
         }
         let plain_path = user_dir.join("settings");
-        if plain_path.exists() {
+        if entry_exists(&plain_path) {
             return Some(plain_path);
         }
         if ConfigManager::backup_paths(&json_path)
             .iter()
-            .any(|b| b.exists())
+            .any(|b| entry_exists(b))
         {
             return Some(json_path);
         }
         if ConfigManager::backup_paths(&plain_path)
             .iter()
-            .any(|b| b.exists())
+            .any(|b| entry_exists(b))
         {
             return Some(plain_path);
         }
@@ -159,16 +163,16 @@ impl ConfigManager {
     /// (`/etc/ucc/settings`) and the `.json` path (`/etc/ucc/settings.json`), preventing
     /// root read/write path splits when `/etc/ucc/settings.json` is the active file on disk.
     pub(crate) fn resolve_system_write_path(sys_path: &Path, sys_json: &Path) -> PathBuf {
-        if sys_path.exists() {
+        if entry_exists(sys_path) {
             return sys_path.to_path_buf();
         }
-        if sys_json.exists() {
+        if entry_exists(sys_json) {
             return sys_json.to_path_buf();
         }
-        if Self::backup_paths(sys_path).iter().any(|b| b.exists()) {
+        if Self::backup_paths(sys_path).iter().any(|b| entry_exists(b)) {
             return sys_path.to_path_buf();
         }
-        if Self::backup_paths(sys_json).iter().any(|b| b.exists()) {
+        if Self::backup_paths(sys_json).iter().any(|b| entry_exists(b)) {
             return sys_json.to_path_buf();
         }
         sys_path.to_path_buf()
@@ -182,7 +186,7 @@ impl ConfigManager {
     /// 4. None (indicating default settings should be generated).
     pub fn resolve_read_path(&self) -> Option<PathBuf> {
         if let Some(ref p) = self.custom_path {
-            if p.exists() || Self::backup_paths(p).iter().any(|b| b.exists()) {
+            if entry_exists(p) || Self::backup_paths(p).iter().any(|b| entry_exists(b)) {
                 return Some(p.clone());
             }
             return None;
@@ -195,7 +199,11 @@ impl ConfigManager {
 
         if !is_root {
             if let Some(user_path) = user_config_path() {
-                if user_path.exists() || Self::backup_paths(&user_path).iter().any(|b| b.exists()) {
+                if entry_exists(&user_path)
+                    || Self::backup_paths(&user_path)
+                        .iter()
+                        .any(|b| entry_exists(b))
+                {
                     return Some(user_path);
                 }
             }
@@ -203,16 +211,22 @@ impl ConfigManager {
 
         let sys_path = system_config_path();
         let sys_json = system_config_json_path();
-        if sys_path.exists() {
+        if entry_exists(&sys_path) {
             return Some(sys_path);
         }
-        if sys_json.exists() {
+        if entry_exists(&sys_json) {
             return Some(sys_json);
         }
-        if Self::backup_paths(&sys_path).iter().any(|b| b.exists()) {
+        if Self::backup_paths(&sys_path)
+            .iter()
+            .any(|b| entry_exists(b))
+        {
             return Some(sys_path);
         }
-        if Self::backup_paths(&sys_json).iter().any(|b| b.exists()) {
+        if Self::backup_paths(&sys_json)
+            .iter()
+            .any(|b| entry_exists(b))
+        {
             return Some(sys_json);
         }
 
@@ -391,6 +405,42 @@ impl ConfigManager {
                 "Invalid experimental settings: {err}"
             )));
         }
+        const RESERVED_SETTINGS_KEYS: &[&str] = &[
+            "keyboardLayout",
+            "keyboardBacklightStates",
+            "customKeyboardProfiles",
+            "customFanProfiles",
+            "powerDevices",
+            "lightbar",
+            "stateMap",
+            "profiles",
+            "chargingProfile",
+            "chargingPriority",
+            "chargeType",
+            "chargeStartThreshold",
+            "chargeEndThreshold",
+            "shutdownTime",
+            "fahrenheit",
+            "cpuSettingsEnabled",
+            "fanControlEnabled",
+            "keyboardBacklightControlSupported",
+            "ycbcr420Workaround",
+            "platformBackend",
+            "waterCoolerEnabled",
+            "waterCoolerLed",
+            "fnLockEnabled",
+            "sensorDataCollection",
+            "dgpuD0Metrics",
+            "monitorHistoryHorizonSeconds",
+            "experimental",
+        ];
+        for reserved in RESERVED_SETTINGS_KEYS {
+            if settings.extra.contains_key(*reserved) {
+                return Err(ConfigError::Validation(format!(
+                    "settings.extra must not shadow known key '{reserved}'"
+                )));
+            }
+        }
         for (state_key, profile_id) in &settings.state_map {
             if !matches!(
                 state_key.as_str(),
@@ -416,55 +466,18 @@ impl ConfigManager {
     ///
     /// Quarantine invalid non-referenced legacy profiles rather than discarding an entire valid
     /// settings file when a single unreferenced user profile has legacy field quirks (`ISSUE-26`).
-    pub fn load_from_path(path: &Path) -> Result<UccSettings, ConfigError> {
-        use std::io::Read as _;
-        let limit = MAX_CONFIG_FILE_BYTES as u64;
-        let mut opts = fs::OpenOptions::new();
-        opts.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits());
-        }
-        let file = opts.open(path)?;
-        let meta = file.metadata()?;
-        if !meta.is_file() {
-            return Err(ConfigError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!(
-                    "Refusing to read non-regular config file {}",
-                    path.display()
-                ),
-            )));
-        }
-        if meta.len() > limit {
-            return Err(ConfigError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!(
-                    "Configuration file {} exceeds maximum allowed size of {} bytes",
-                    path.display(),
-                    limit
-                ),
-            )));
-        }
-        let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_CONFIG_FILE_BYTES));
-        file.take(limit + 1).read_to_end(&mut buf)?;
-        if buf.len() as u64 > limit {
-            return Err(ConfigError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!(
-                    "Configuration file {} exceeds maximum allowed size of {} bytes",
-                    path.display(),
-                    limit
-                ),
-            )));
-        }
+    fn load_from_path_with_mode(path: &Path) -> Result<(UccSettings, Option<u32>), ConfigError> {
+        let (buf, mode) = crate::persistence::read_bounded_nofollow(path)?;
         let content = String::from_utf8(buf).map_err(|e| {
             ConfigError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e))
         })?;
         let mut settings = UccSettings::from_json(&content)?;
         Self::validate_or_quarantine_settings(&mut settings)?;
-        Ok(settings)
+        Ok((settings, mode))
+    }
+
+    pub fn load_from_path(path: &Path) -> Result<UccSettings, ConfigError> {
+        Self::load_from_path_with_mode(path).map(|(settings, _)| settings)
     }
 
     /// Loads settings from `path`. If `path` is corrupted (syntax error, truncated write,
@@ -474,12 +487,11 @@ impl ConfigManager {
     pub fn load_with_recovery(path: &Path) -> Result<(UccSettings, bool), ConfigError> {
         match Self::load_from_path(path) {
             Ok(settings) => Ok((settings, false)),
+            Err(primary_err @ ConfigError::PermissionDenied(_)) => Err(primary_err),
             Err(primary_err) => {
                 for bak_path in Self::backup_paths(path) {
-                    if bak_path.exists() {
-                        if let Ok(settings) = Self::load_from_path(&bak_path) {
-                            return Ok((settings, true));
-                        }
+                    if let Ok(settings) = Self::load_from_path(&bak_path) {
+                        return Ok((settings, true));
                     }
                 }
                 Err(primary_err)
@@ -494,6 +506,16 @@ impl ConfigManager {
             return Err(ConfigError::ReadOnlyPreview);
         }
 
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if let Ok(pmeta) = fs::symlink_metadata(parent) {
+                if pmeta.file_type().is_symlink() {
+                    return Err(ConfigError::PermissionDenied(format!(
+                        "Refusing to restore backup inside symlink parent directory {}",
+                        parent.display()
+                    )));
+                }
+            }
+        }
         if let Ok(meta) = fs::symlink_metadata(path) {
             if meta.file_type().is_symlink() {
                 return Err(ConfigError::PermissionDenied(format!(
@@ -504,22 +526,10 @@ impl ConfigManager {
         }
 
         for bak_path in Self::backup_paths(path) {
-            if bak_path.exists() {
-                if let Ok(settings) = Self::load_from_path(&bak_path) {
-                    let json = settings.to_json_pretty()?;
-                    #[cfg(unix)]
-                    let fallback_mode = {
-                        use std::os::unix::fs::PermissionsExt;
-                        fs::metadata(&bak_path)
-                            .ok()
-                            .map(|m| m.permissions().mode() & 0o777)
-                    };
-                    #[cfg(not(unix))]
-                    let fallback_mode = None;
-
-                    write_atomic_restore(path, json.as_bytes(), fallback_mode)?;
-                    return Ok(settings);
-                }
+            if let Ok((settings, fallback_mode)) = Self::load_from_path_with_mode(&bak_path) {
+                let json = settings.to_json_pretty()?;
+                write_atomic_restore(path, json.as_bytes(), fallback_mode)?;
+                return Ok(settings);
             }
         }
         Err(ConfigError::Io(std::io::Error::new(

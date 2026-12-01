@@ -14,7 +14,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.0-rc1"
+version = "1.0.0-rc2"
 edition = "2021"
 rust-version = "1.89"
 authors = ["frixit <05mba0622@gmail.com>"]
@@ -39,3 +39,7 @@ ucc-config = { path = "crates/ucc-config" }
 ucc-hardware = { path = "crates/ucc-hardware" }
 ucc-dbus = { path = "crates/ucc-dbus" }
 ucc-lighting = { path = "crates/ucc-lighting" }
+
+[profile.release]
+lto = "thin"
+strip = "symbols"

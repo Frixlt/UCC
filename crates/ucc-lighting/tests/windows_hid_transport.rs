@@ -120,8 +120,8 @@ fn windows_hid_transport_selects_vendor_usage_page_over_boot_keyboard() {
         .unwrap();
 
     let reports = sys.sent_reports();
-    // 1 (0xA2 probe) + 14 keyboard + 2 lightbar brightness (hinge+base) + 2 lightbar color (hinge+base) = 19 total.
-    assert_eq!(reports.len(), 19);
+    // 3 (uncached 0xA2 fallback probes) + 14 keyboard + 2 lightbar brightness (hinge+base) + 2 lightbar color (hinge+base) = 21 total.
+    assert_eq!(reports.len(), 21);
     assert_eq!(reports[0].0, WIN_LIGHTBAR_PATH);
     assert_eq!(reports[0].1[1], 0xA2);
 

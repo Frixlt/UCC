@@ -44,6 +44,19 @@ pub struct LogicalCpu {
     pub core_index: u32,
     pub cpu_path: PathBuf,
     pub cpufreq_path: PathBuf,
+    online_path: PathBuf,
+    scaling_cur_freq_path: PathBuf,
+    scaling_min_freq_path: PathBuf,
+    scaling_max_freq_path: PathBuf,
+    scaling_available_frequencies_path: PathBuf,
+    scaling_driver_path: PathBuf,
+    epp_available_path: PathBuf,
+    epp_path: PathBuf,
+    available_governors_path: PathBuf,
+    scaling_governor_path: PathBuf,
+    cpuinfo_min_freq_path: PathBuf,
+    cpuinfo_max_freq_path: PathBuf,
+    base_frequency_path: PathBuf,
     sysfs: Arc<SysfsRoot>,
 }
 
@@ -57,55 +70,69 @@ impl LogicalCpu {
     fn with_sysfs(base_path: PathBuf, index: u32, sysfs: Arc<SysfsRoot>) -> Self {
         let cpu_path = base_path.join(format!("cpu{}", index));
         let cpufreq_path = cpu_path.join("cpufreq");
+        let is_prod = sysfs.root_path() == Path::new("/");
+        let resolve = |p: PathBuf| -> PathBuf {
+            if is_prod {
+                p
+            } else {
+                p.strip_prefix(&base_path)
+                    .map(Path::to_path_buf)
+                    .unwrap_or(p)
+            }
+        };
+        let online_path = resolve(cpu_path.join("online"));
+        let scaling_cur_freq_path = resolve(cpufreq_path.join("scaling_cur_freq"));
+        let scaling_min_freq_path = resolve(cpufreq_path.join("scaling_min_freq"));
+        let scaling_max_freq_path = resolve(cpufreq_path.join("scaling_max_freq"));
+        let scaling_available_frequencies_path =
+            resolve(cpufreq_path.join("scaling_available_frequencies"));
+        let scaling_driver_path = resolve(cpufreq_path.join("scaling_driver"));
+        let epp_available_path =
+            resolve(cpufreq_path.join("energy_performance_available_preferences"));
+        let epp_path = resolve(cpufreq_path.join("energy_performance_preference"));
+        let available_governors_path = resolve(cpufreq_path.join("scaling_available_governors"));
+        let scaling_governor_path = resolve(cpufreq_path.join("scaling_governor"));
+        let cpuinfo_min_freq_path = resolve(cpufreq_path.join("cpuinfo_min_freq"));
+        let cpuinfo_max_freq_path = resolve(cpufreq_path.join("cpuinfo_max_freq"));
+        let base_frequency_path = resolve(cpufreq_path.join("base_frequency"));
         Self {
             base_path,
             core_index: index,
             cpu_path,
             cpufreq_path,
+            online_path,
+            scaling_cur_freq_path,
+            scaling_min_freq_path,
+            scaling_max_freq_path,
+            scaling_available_frequencies_path,
+            scaling_driver_path,
+            epp_available_path,
+            epp_path,
+            available_governors_path,
+            scaling_governor_path,
+            cpuinfo_min_freq_path,
+            cpuinfo_max_freq_path,
+            base_frequency_path,
             sysfs,
         }
     }
 
-    fn resolve_for_sysfs<'a>(&self, full_path: &'a Path) -> &'a Path {
-        if self.sysfs.root_path() == Path::new("/") {
-            full_path
-        } else {
-            full_path.strip_prefix(&self.base_path).unwrap_or(full_path)
-        }
+    fn read_path(&self, path: &Path) -> Result<String, SysfsError> {
+        self.sysfs.read_string(path)
     }
 
-    fn read_cpu_node(&self, node: &str) -> Result<String, SysfsError> {
-        let path = self.cpu_path.join(node);
-        self.sysfs.read_string(self.resolve_for_sysfs(&path))
-    }
-
-    fn write_cpu_node(&self, node: &str, data: &str) -> Result<(), SysfsError> {
-        let path = self.cpu_path.join(node);
-        self.sysfs.write_string(self.resolve_for_sysfs(&path), data)
-    }
-
-    fn read_cpufreq_node(&self, node: &str) -> Result<String, SysfsError> {
-        let path = self.cpufreq_path.join(node);
-        self.sysfs.read_string(self.resolve_for_sysfs(&path))
-    }
-
-    fn write_cpufreq_node(&self, node: &str, data: &str) -> Result<(), std::io::Error> {
-        let path = self.cpufreq_path.join(node);
+    fn write_path(&self, path: &Path, data: &str) -> Result<(), std::io::Error> {
         self.sysfs
-            .write_string(self.resolve_for_sysfs(&path), data)
+            .write_string(path, data)
             .map_err(std::io::Error::from)
     }
 
-    fn read_cpufreq_u32(&self, node: &str) -> Option<u32> {
-        self.read_cpufreq_node(node)
-            .ok()?
-            .trim()
-            .parse::<u32>()
-            .ok()
+    fn read_path_u32(&self, path: &Path) -> Option<u32> {
+        self.read_path(path).ok()?.trim().parse::<u32>().ok()
     }
 
     pub(crate) fn read_online_state(&self) -> (bool, Option<bool>) {
-        match self.read_cpu_node("online") {
+        match self.read_path(&self.online_path) {
             Ok(content) => {
                 let online = match content.trim() {
                     "1" | "true" => Some(true),
@@ -121,7 +148,10 @@ impl LogicalCpu {
 
     /// Whether this core has an /online node (mandatory core 0 does not).
     pub fn is_online_controllable(&self) -> bool {
-        !matches!(self.read_cpu_node("online"), Err(SysfsError::NotFound(_)))
+        !matches!(
+            self.read_path(&self.online_path),
+            Err(SysfsError::NotFound(_))
+        )
     }
 
     pub fn read_online(&self) -> Option<bool> {
@@ -129,7 +159,10 @@ impl LogicalCpu {
     }
 
     pub fn write_online(&self, online: bool) -> Result<(), std::io::Error> {
-        match self.write_cpu_node("online", if online { "1" } else { "0" }) {
+        match self
+            .sysfs
+            .write_string(&self.online_path, if online { "1" } else { "0" })
+        {
             Ok(()) => Ok(()),
             Err(SysfsError::NotFound(_)) if online => Ok(()), // Non-hotpluggable core 0
             Err(err) => Err(err.into()),
@@ -137,28 +170,28 @@ impl LogicalCpu {
     }
 
     pub fn read_scaling_cur_freq(&self) -> Option<u32> {
-        self.read_cpufreq_u32("scaling_cur_freq")
+        self.read_path_u32(&self.scaling_cur_freq_path)
     }
 
     pub fn read_scaling_min_freq(&self) -> Option<u32> {
-        self.read_cpufreq_u32("scaling_min_freq")
+        self.read_path_u32(&self.scaling_min_freq_path)
     }
 
     pub fn write_scaling_min_freq(&self, freq: u32) -> Result<(), std::io::Error> {
-        self.write_cpufreq_node("scaling_min_freq", &freq.to_string())
+        self.write_path(&self.scaling_min_freq_path, &freq.to_string())
     }
 
     pub fn read_scaling_max_freq(&self) -> Option<u32> {
-        self.read_cpufreq_u32("scaling_max_freq")
+        self.read_path_u32(&self.scaling_max_freq_path)
     }
 
     pub fn write_scaling_max_freq(&self, freq: u32) -> Result<(), std::io::Error> {
-        self.write_cpufreq_node("scaling_max_freq", &freq.to_string())
+        self.write_path(&self.scaling_max_freq_path, &freq.to_string())
     }
 
     pub fn read_scaling_available_frequencies(&self) -> Option<Vec<u32>> {
         let content = self
-            .read_cpufreq_node("scaling_available_frequencies")
+            .read_path(&self.scaling_available_frequencies_path)
             .ok()?;
         let freqs: Vec<u32> = content
             .split_whitespace()
@@ -172,15 +205,13 @@ impl LogicalCpu {
     }
 
     pub fn read_scaling_driver(&self) -> Option<String> {
-        self.read_cpufreq_node("scaling_driver")
+        self.read_path(&self.scaling_driver_path)
             .map(|s| s.trim().to_string())
             .ok()
     }
 
     pub fn read_energy_performance_available_preferences(&self) -> Option<Vec<String>> {
-        let content = self
-            .read_cpufreq_node("energy_performance_available_preferences")
-            .ok()?;
+        let content = self.read_path(&self.epp_available_path).ok()?;
         let prefs: Vec<String> = content.split_whitespace().map(|s| s.to_string()).collect();
         if prefs.is_empty() {
             None
@@ -190,23 +221,23 @@ impl LogicalCpu {
     }
 
     pub(crate) fn has_available_epp(&self, target: &str) -> bool {
-        self.read_cpufreq_node("energy_performance_available_preferences")
+        self.read_path(&self.epp_available_path)
             .ok()
             .is_some_and(|content| content.split_whitespace().any(|p| p == target))
     }
 
     pub fn read_energy_performance_preference(&self) -> Option<String> {
-        self.read_cpufreq_node("energy_performance_preference")
+        self.read_path(&self.epp_path)
             .map(|s| s.trim().to_string())
             .ok()
     }
 
     pub fn write_energy_performance_preference(&self, epp: &str) -> Result<(), std::io::Error> {
-        self.write_cpufreq_node("energy_performance_preference", epp)
+        self.write_path(&self.epp_path, epp)
     }
 
     pub fn read_scaling_available_governors(&self) -> Option<Vec<String>> {
-        let content = self.read_cpufreq_node("scaling_available_governors").ok()?;
+        let content = self.read_path(&self.available_governors_path).ok()?;
         let govs: Vec<String> = content.split_whitespace().map(|s| s.to_string()).collect();
         if govs.is_empty() {
             None
@@ -216,31 +247,31 @@ impl LogicalCpu {
     }
 
     pub(crate) fn has_available_governor(&self, target: &str) -> bool {
-        self.read_cpufreq_node("scaling_available_governors")
+        self.read_path(&self.available_governors_path)
             .ok()
             .is_some_and(|content| content.split_whitespace().any(|g| g == target))
     }
 
     pub fn read_scaling_governor(&self) -> Option<String> {
-        self.read_cpufreq_node("scaling_governor")
+        self.read_path(&self.scaling_governor_path)
             .map(|s| s.trim().to_string())
             .ok()
     }
 
     pub fn write_scaling_governor(&self, gov: &str) -> Result<(), std::io::Error> {
-        self.write_cpufreq_node("scaling_governor", gov)
+        self.write_path(&self.scaling_governor_path, gov)
     }
 
     pub fn read_cpuinfo_min_freq(&self) -> Option<u32> {
-        self.read_cpufreq_u32("cpuinfo_min_freq")
+        self.read_path_u32(&self.cpuinfo_min_freq_path)
     }
 
     pub fn read_cpuinfo_max_freq(&self) -> Option<u32> {
-        self.read_cpufreq_u32("cpuinfo_max_freq")
+        self.read_path_u32(&self.cpuinfo_max_freq_path)
     }
 
     pub fn read_base_frequency(&self) -> Option<u32> {
-        self.read_cpufreq_u32("base_frequency")
+        self.read_path_u32(&self.base_frequency_path)
     }
 
     /// Get reduced available frequency (middle of available frequency list, or average of min and max).

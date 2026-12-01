@@ -311,7 +311,9 @@ async fn m8_7_case_4_dbus_client_disconnect_evicts_power_request_and_allows_reco
     runtime.shutdown(Duration::from_secs(1)).await;
 }
 
-struct SlowControlAuthorizer;
+struct SlowControlAuthorizer {
+    delayed: Arc<AtomicBool>,
+}
 
 impl Authorizer for SlowControlAuthorizer {
     fn check_auth<'a>(
@@ -320,8 +322,10 @@ impl Authorizer for SlowControlAuthorizer {
         _sender: Option<&'a str>,
         action: AuthAction,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+        let delayed = Arc::clone(&self.delayed);
         Box::pin(async move {
-            if action == AuthAction::Control {
+            if matches!(action, AuthAction::Control | AuthAction::ManageHardware) {
+                delayed.store(true, Ordering::SeqCst);
                 tokio::time::sleep(Duration::from_millis(350)).await;
             }
             true
@@ -336,11 +340,14 @@ async fn m8_7_case_5_slow_authorization_does_not_block_concurrent_read_rpcs() {
     let (backend, _) = build_backend_with_sysfs(root.path(), DeviceVendor::Uniwill, sysfs);
     let conn = zbus::Connection::session().await.unwrap();
     let bus_name = next_bus_name("slow_auth");
+    let delayed = Arc::new(AtomicBool::new(false));
     let runtime = DaemonRuntime::start_on_connection(
         conn.clone(),
         bus_name.clone(),
         backend,
-        Arc::new(SlowControlAuthorizer),
+        Arc::new(SlowControlAuthorizer {
+            delayed: Arc::clone(&delayed),
+        }),
         false,
     )
     .await
@@ -364,7 +371,14 @@ async fn m8_7_case_5_slow_authorization_does_not_block_concurrent_read_rpcs() {
         .unwrap();
 
     let slow_task = tokio::spawn(async move { ctrl_proxy.set_charge_end_threshold(75).await });
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    let wait_deadline = Instant::now() + Duration::from_secs(2);
+    while !delayed.load(Ordering::SeqCst) && Instant::now() < wait_deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        delayed.load(Ordering::SeqCst),
+        "slow auth branch must have entered before measuring concurrent read latency"
+    );
     let t0 = Instant::now();
     assert!(!read_proxy.get_device_name().await.unwrap().is_empty());
     assert!(
@@ -373,6 +387,10 @@ async fn m8_7_case_5_slow_authorization_does_not_block_concurrent_read_rpcs() {
         t0.elapsed()
     );
     assert!(slow_task.await.unwrap().unwrap());
+    assert!(
+        delayed.load(Ordering::SeqCst),
+        "slow auth branch must have executed"
+    );
     runtime.shutdown(Duration::from_secs(1)).await;
 }
 
@@ -500,7 +518,16 @@ async fn m8_7_case_6_queue_overload_rejects_excess_without_starving_independent_
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn m8_7_case_7_sleep_handoff_and_shutdown_deadline_cancellation() {
     let root = tempfile::tempdir().unwrap();
-    let sysfs: Arc<dyn Sysfs> = seed_basic_sysfs(root.path());
+    let raw_sysfs = seed_basic_sysfs(root.path());
+    let armed = Arc::new(AtomicBool::new(false));
+    let entered = Arc::new(Mutex::new(0_usize));
+    let signal = Arc::new((Mutex::new(false), Condvar::new()));
+    let sysfs: Arc<dyn Sysfs> = Arc::new(BlockingChargeSysfs {
+        inner: Arc::clone(&raw_sysfs),
+        armed: Arc::clone(&armed),
+        entered: Arc::clone(&entered),
+        signal: Arc::clone(&signal),
+    });
     std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let sleep_path = root.path().join("sleep-state.json");
     let uid = unsafe { nix::libc::geteuid() };
@@ -509,12 +536,19 @@ async fn m8_7_case_7_sleep_handoff_and_shutdown_deadline_cancellation() {
         .save(&SleepState {
             was_active: true,
             manual_mode: "ac".to_string(),
-            cooler_enabled: true,
+            cooler_enabled: false,
         })
         .unwrap();
 
     let (backend, _) = build_backend_with_sysfs(root.path(), DeviceVendor::Uniwill, sysfs);
     assert!(backend.load_sleep_state_from(&store));
+    let policy_json: serde_json::Value =
+        serde_json::from_str(&backend.get_power_policy_json()).unwrap();
+    assert_eq!(
+        policy_json["manual_mode"].as_str(),
+        Some("ac"),
+        "sleep handoff must restore persisted manual_mode"
+    );
 
     let conn = zbus::Connection::session().await.unwrap();
     let bus_name = next_bus_name("shutdown");
@@ -528,9 +562,39 @@ async fn m8_7_case_7_sleep_handoff_and_shutdown_deadline_cancellation() {
     .await
     .unwrap();
 
-    // Shutdown with bounded deadline completes promptly and blocks late hardware writes.
+    // Hold an in-flight blocked hardware operation so shutdown genuinely exercises bounded
+    // deadline preemption rather than returning immediately on an idle runtime.
+    armed.store(true, Ordering::SeqCst);
+    let b_inflight = Arc::clone(&backend);
+    let inflight = tokio::task::spawn_blocking(move || b_inflight.set_charge_start_threshold(55));
+    let enter_deadline = Instant::now() + Duration::from_secs(2);
+    while *entered.lock().unwrap() == 0 && Instant::now() < enter_deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        *entered.lock().unwrap() >= 1,
+        "in-flight hardware op must enter blocked sysfs read before shutdown"
+    );
+
+    // Shutdown with bounded 120ms deadline must preempt the blocked 4s op promptly and reject late writes.
     let t0 = Instant::now();
     runtime.shutdown(Duration::from_millis(120)).await;
-    assert!(t0.elapsed() < Duration::from_millis(600));
+    let elapsed = t0.elapsed();
+    assert!(
+        !inflight.is_finished(),
+        "shutdown must preempt the 4s blocked hardware op instead of waiting for it to finish"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(60) && elapsed < Duration::from_millis(800),
+        "shutdown must wait for bounded deadline and preempt blocked op, took {elapsed:?}"
+    );
     assert!(!backend.set_charge_end_threshold(71));
+
+    // Unblock and join the preempted worker thread cleanly.
+    {
+        let mut open = signal.0.lock().unwrap();
+        *open = true;
+        signal.1.notify_all();
+    }
+    let _ = inflight.await;
 }

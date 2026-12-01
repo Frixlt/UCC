@@ -17,7 +17,7 @@ void GuiAudit::standaloneTrayShowsModesAndHonorsCommandFailures() {
     const auto forced=ucc::DesktopTray::statusIcon({{"current_mode","ac"},{"manual_mode","bat"}},{},"Balanced").pixmap(64,64).toImage();QVERIFY(plain!=forced);
   }
 void GuiAudit::batteryAndProcessPageStaysReadOnlyUntilConfirmed() {
-    control("TestVisualFixture");ucc::MainWindow window;window.resize(1280,900);window.show();auto *nav=window.findChild<QListWidget*>("navigation");QVERIFY(nav);nav->setCurrentRow(7);QTest::qWait(350);
+    control("TestVisualFixture");ucc::MainWindow window;window.resize(1280,900);window.show();auto *nav=window.findChild<QListWidget*>("navigation");QVERIFY(nav);nav->setCurrentRow(7);QCoreApplication::processEvents();
     QCOMPARE(window.findChild<QLabel*>("pageTitle")->text(),QString("Battery & Processes"));
     auto *refresh=window.findChild<QCheckBox*>("refreshRateNotifications");QVERIFY(refresh);
     QSettings preferences("UniwillControlCenter","desktop");const auto previous=preferences.value("refreshRateNotifications");
@@ -38,7 +38,7 @@ void GuiAudit::batteryAndProcessPageStaysReadOnlyUntilConfirmed() {
 #else
     QVERIFY(selected->isEnabled());QTimer::singleShot(0,[]{auto *box=qobject_cast<QMessageBox*>(QApplication::activeModalWidget());QVERIFY(box);QCOMPARE(box->defaultButton(),box->button(QMessageBox::No));box->reject();});QTest::mouseClick(selected,Qt::LeftButton);QCOMPARE(table->rowCount(),1);
 #endif
-    const auto output=qEnvironmentVariable("UCC_SCREENSHOT_DIR");if(!output.isEmpty()) {QVERIFY(QDir().mkpath(output));QVERIFY(window.grab().save(output+"/battery-processes.png"));QVERIFY(ucc::DesktopTray::statusIcon({{"current_mode","ac"},{"manual_mode","bat"}},snapshot,"max perfomance").pixmap(64,64).save(output+"/tray-manual.png"));}
+    const auto output=qEnvironmentVariable("UCC_SCREENSHOT_DIR");if(!output.isEmpty()) {QTest::qWait(350);QVERIFY(QDir().mkpath(output));QVERIFY(window.grab().save(output+"/battery-processes.png"));QVERIFY(ucc::DesktopTray::statusIcon({{"current_mode","ac"},{"manual_mode","bat"}},snapshot,"max perfomance").pixmap(64,64).save(output+"/tray-manual.png"));}
     window.showMinimized();QTest::qWait(50);QVERIFY(!widget->monitor()->isActive());window.hide();QVERIFY(!widget->monitor()->isActive());
     QVERIFY(stats()["writes"].toArray().isEmpty());
   }
@@ -60,7 +60,7 @@ void GuiAudit::sessionAgentRelaysOnlyNotificationEvents() {
   }
 void GuiAudit::lightbarKeepsSourceValuesAndRejectsFailedCommands() {
     control("TestVisualFixture");ucc::MainWindow window;window.resize(1280,900);window.show();
-    auto *navigation=window.findChild<QListWidget*>("navigation");QVERIFY(navigation);navigation->setCurrentRow(5);QTest::qWait(350);
+    auto *navigation=window.findChild<QListWidget*>("navigation");QVERIFY(navigation);navigation->setCurrentRow(5);QCoreApplication::processEvents();
     QCOMPARE(window.findChild<QLabel*>("pageTitle")->text(),QString("Lighting"));
     QCOMPARE(window.findChild<QTabWidget*>("pages")->currentIndex(),4);
     auto *lightingTabs=window.findChild<QTabWidget*>("lightingTabs");QVERIFY(lightingTabs);
@@ -74,10 +74,10 @@ void GuiAudit::lightbarKeepsSourceValuesAndRejectsFailedCommands() {
     QCOMPARE(lightingTabs->tabText(0),QString("Keyboard"));
     QCOMPARE(lightingTabs->tabText(1),QString("Lightbar"));
     QCOMPARE(lightingTabs->tabText(2),QString("Logo"));
-    QTest::mouseClick(segButtons[1],Qt::LeftButton);QTest::qWait(100);
+    QTest::mouseClick(segButtons[1],Qt::LeftButton);QCoreApplication::processEvents();
     QCOMPARE(lightingTabs->currentIndex(),1);
     QVERIFY(!segButtons[0]->isChecked());QVERIFY(segButtons[1]->isChecked());
-    auto *ac=window.findChild<QSpinBox*>("lightbarBrightness_ac"),*usb=window.findChild<QSpinBox*>("lightbarBrightness_type_c");QVERIFY(ac);QVERIFY(usb);QCOMPARE(ac->value(),0);QCOMPARE(usb->value(),148);
+    auto *ac=window.findChild<QSpinBox*>("lightbarBrightness_ac"),*usb=window.findChild<QSpinBox*>("lightbarBrightness_type_c");QVERIFY(ac);QVERIFY(usb);QTRY_COMPARE(usb->value(),148);QCOMPARE(ac->value(),0);
     QVERIFY(!window.findChild<QCheckBox*>("lightbarEnabled_bat")->isChecked());
     auto *save=window.findChild<QPushButton*>("saveLightbar"),*test=window.findChild<QPushButton*>("testLightbar");QVERIFY(save);QVERIFY(test);
 #ifdef UCC_READ_ONLY_PREVIEW
@@ -91,7 +91,7 @@ void GuiAudit::lightbarKeepsSourceValuesAndRejectsFailedCommands() {
     QTest::mouseClick(test,Qt::LeftButton);QTRY_VERIFY(stats()["writes"].toArray().contains("TriggerLightbarAnimation"));
     control("TestFailControl",{true});QVERIFY(!client->setLightbarSettingsJSON("{}"));QVERIFY(!client->triggerLightbarAnimation(true));QVERIFY(!client->triggerLightbarAnimation(false));
 #endif
-    const auto output=qEnvironmentVariable("UCC_SCREENSHOT_DIR");if(!output.isEmpty()) {QVERIFY(QDir().mkpath(output));QVERIFY(window.grab().save(output+"/lightbar.png"));}
+    const auto output=qEnvironmentVariable("UCC_SCREENSHOT_DIR");if(!output.isEmpty()) {QTest::qWait(350);QVERIFY(QDir().mkpath(output));QVERIFY(window.grab().save(output+"/lightbar.png"));}
   }
 void GuiAudit::calibratedKeyboardKeepsPhysicalLedIdentities() {
     ucc::KeyboardVisualizerWidget keyboard(126,50,nullptr,true);
@@ -167,6 +167,7 @@ void GuiAudit::deviceMatrixKeepsThreeIndependentModes() {
 #else
     wakeOnly->setChecked(false);
     QVERIFY(save->isEnabled());save->click();
+    QTRY_VERIFY(!control("TestLastPowerDevices").toString().isEmpty());
     const auto payload=QJsonDocument::fromJson(control("TestLastPowerDevices").toString().toUtf8()).object();
     const auto entry=payload["devices"].toArray()[0].toObject();
     QCOMPARE(entry["ac_val"].toString(),QString("on"));

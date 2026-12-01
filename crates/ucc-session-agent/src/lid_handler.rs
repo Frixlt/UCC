@@ -2,7 +2,7 @@
 
 //! Lid-switch internal panel DPMS controller using standard Hyprland/KDE commands.
 
-use crate::refresh_advisor::{is_internal_panel, RefreshBackend};
+use crate::refresh_advisor::{is_internal_panel, valid_output_name, RefreshBackend};
 use serde_json::{Map, Value};
 
 pub struct LidDisplayHandler {
@@ -11,6 +11,7 @@ pub struct LidDisplayHandler {
     lid_config: Map<String, Value>,
     lid_closed: bool,
     initialized: bool,
+    disabled_monitors: Vec<String>,
 }
 
 impl LidDisplayHandler {
@@ -21,6 +22,7 @@ impl LidDisplayHandler {
             lid_config: Map::new(),
             lid_closed: false,
             initialized: false,
+            disabled_monitors: Vec::new(),
         }
     }
 
@@ -82,42 +84,69 @@ impl LidDisplayHandler {
         }
         self.lid_closed = closed;
 
-        let enable = if closed {
-            let act = self.action_for_source_str(self.source);
-            if act != "screen_off" && act != "lock" {
-                return Vec::new();
-            }
-            false
-        } else {
-            true
-        };
+        if self.backend == RefreshBackend::Unsupported {
+            self.disabled_monitors.clear();
+            return Vec::new();
+        }
 
-        let mut cmds = Vec::new();
-        for mon in internal_monitors {
-            if !is_internal_panel(mon) {
-                continue;
-            }
-            match self.backend {
+        let backend = self.backend;
+        let build_cmd = |mon: &str, enable: bool| -> Option<(&'static str, Vec<String>)> {
+            match backend {
                 RefreshBackend::Hyprland => {
                     let dpms = if enable { "on" } else { "off" };
-                    cmds.push((
+                    Some((
                         "hyprctl",
                         vec![
                             "dispatch".to_string(),
                             "dpms".to_string(),
                             dpms.to_string(),
-                            mon.clone(),
+                            mon.to_string(),
                         ],
-                    ));
+                    ))
                 }
                 RefreshBackend::Kde => {
                     let state = if enable { "enable" } else { "disable" };
-                    cmds.push(("kscreen-doctor", vec![format!("output.{mon}.{state}")]));
+                    Some(("kscreen-doctor", vec![format!("output.{mon}.{state}")]))
                 }
-                RefreshBackend::Unsupported => {}
+                RefreshBackend::Unsupported => None,
             }
+        };
+
+        if closed {
+            let act = self.action_for_source_str(self.source);
+            if act != "screen_off" && act != "lock" {
+                self.disabled_monitors.clear();
+                return Vec::new();
+            }
+            self.disabled_monitors.clear();
+            self.disabled_monitors.extend(
+                internal_monitors
+                    .iter()
+                    .filter(|mon| is_internal_panel(mon) && valid_output_name(mon))
+                    .cloned(),
+            );
+            self.disabled_monitors
+                .iter()
+                .filter_map(|mon| build_cmd(mon, false))
+                .collect()
+        } else {
+            if self.disabled_monitors.is_empty() {
+                return Vec::new();
+            }
+            let mut targets = std::mem::take(&mut self.disabled_monitors);
+            for mon in internal_monitors
+                .iter()
+                .filter(|mon| is_internal_panel(mon) && valid_output_name(mon))
+            {
+                if !targets.iter().any(|existing| existing == mon) {
+                    targets.push(mon.clone());
+                }
+            }
+            targets
+                .into_iter()
+                .filter_map(|mon| build_cmd(&mon, true))
+                .collect()
         }
-        cmds
     }
 }
 
@@ -141,5 +170,95 @@ mod tests {
         let open_cmds = handler.on_lid_state_changed(false, &monitors);
         assert_eq!(open_cmds.len(), 1);
         assert_eq!(open_cmds[0].1, vec!["dispatch", "dpms", "on", "eDP-1"]);
+    }
+
+    #[test]
+    fn reopen_falls_back_to_cached_disabled_monitors_when_current_is_empty() {
+        let mut handler = LidDisplayHandler::new(RefreshBackend::Kde);
+        let monitors = vec!["eDP-1".to_string()];
+
+        assert!(handler.on_lid_state_changed(false, &monitors).is_empty());
+
+        let close_cmds = handler.on_lid_state_changed(true, &monitors);
+        assert_eq!(
+            close_cmds,
+            vec![("kscreen-doctor", vec!["output.eDP-1.disable".to_string()])]
+        );
+
+        // Compositor omits the disabled panel on reopen -> must still re-enable cached monitor.
+        let open_cmds = handler.on_lid_state_changed(false, &[]);
+        assert_eq!(
+            open_cmds,
+            vec![("kscreen-doctor", vec!["output.eDP-1.enable".to_string()])]
+        );
+
+        // Cache was cleared; a subsequent close with empty monitors and reopen does nothing.
+        assert!(handler.on_lid_state_changed(true, &[]).is_empty());
+        assert!(handler.on_lid_state_changed(false, &[]).is_empty());
+    }
+
+    #[test]
+    fn reopen_reenables_union_of_cached_and_reported_internal_panels() {
+        let mut handler = LidDisplayHandler::new(RefreshBackend::Hyprland);
+        let both = ["eDP-1".to_string(), "DSI-1".to_string()];
+        assert!(handler.on_lid_state_changed(false, &both).is_empty());
+        let close_cmds = handler.on_lid_state_changed(true, &both);
+        assert_eq!(close_cmds.len(), 2);
+
+        // Compositor omits disabled DSI-1 on reopen while still reporting eDP-1.
+        let open_cmds = handler.on_lid_state_changed(false, &["eDP-1".to_string()]);
+        assert_eq!(
+            open_cmds,
+            vec![
+                (
+                    "hyprctl",
+                    vec![
+                        "dispatch".into(),
+                        "dpms".into(),
+                        "on".into(),
+                        "eDP-1".into()
+                    ]
+                ),
+                (
+                    "hyprctl",
+                    vec![
+                        "dispatch".into(),
+                        "dpms".into(),
+                        "on".into(),
+                        "DSI-1".into()
+                    ]
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn reopen_does_not_enable_panel_when_close_action_was_ignore() {
+        let mut handler = LidDisplayHandler::new(RefreshBackend::Hyprland);
+        handler.device_settings_changed(r#"{"lid":{"ac":"ignore"}}"#);
+        let monitors = vec!["eDP-1".to_string()];
+
+        assert!(handler.on_lid_state_changed(false, &monitors).is_empty());
+        assert!(handler.on_lid_state_changed(true, &monitors).is_empty());
+        assert!(handler.on_lid_state_changed(false, &monitors).is_empty());
+    }
+
+    #[test]
+    fn rejects_invalid_output_names_for_kscreen_injection_safety() {
+        let mut handler = LidDisplayHandler::new(RefreshBackend::Kde);
+        let bad = vec![
+            "eDP-1.enable".to_string(),
+            "eDP-1:foo".to_string(),
+            "eDP-1@60".to_string(),
+            "-eDP-1".to_string(),
+            "eDP-1".to_string(),
+        ];
+
+        assert!(handler.on_lid_state_changed(false, &bad).is_empty());
+        let close_cmds = handler.on_lid_state_changed(true, &bad);
+        assert_eq!(
+            close_cmds,
+            vec![("kscreen-doctor", vec!["output.eDP-1.disable".to_string()])]
+        );
     }
 }

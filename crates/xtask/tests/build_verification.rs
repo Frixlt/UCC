@@ -9,10 +9,21 @@ fn test_build_01_workspace_rust_version_is_harmonized() {
 
     let root_cargo =
         fs::read_to_string(root.join("Cargo.toml")).expect("root Cargo.toml must exist");
+    let msrv_line = root_cargo
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("rust-version = \""))
+        .expect("Root Cargo.toml [workspace.package] must declare rust-version");
+    let ver_str = msrv_line
+        .strip_prefix("rust-version = \"")
+        .and_then(|s| s.strip_suffix('"'))
+        .expect("rust-version must be a quoted string");
+    let mut parts = ver_str.split('.');
+    let major: u32 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let minor: u32 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
     assert!(
-        root_cargo.contains("rust-version = \"1.89\"")
-            || root_cargo.contains("rust-version = \"1.90\""),
-        "Workspace rust-version must be at least 1.89 for dependencies"
+        (major, minor) >= (1, 89),
+        "Workspace rust-version ({ver_str}) must be at least 1.89 for dependencies"
     );
 
     let members_start = root_cargo

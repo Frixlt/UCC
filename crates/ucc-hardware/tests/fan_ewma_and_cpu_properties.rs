@@ -670,13 +670,20 @@ fn prop_fan_controller_same_speed_and_sensor_failsafe() {
     assert!(backend.journal().is_empty());
 }
 
-fn write_sparse_cpu_fixture(
+fn sync_sparse_cpu_fixture(
     root: &Path,
+    prev_ids: &mut HashSet<u32>,
     present_ids: &[u32],
     mandatory_ids: &HashSet<u32>,
     initial_online: &HashSet<u32>,
 ) {
-    fs::create_dir_all(root).unwrap();
+    let next_ids: HashSet<u32> = present_ids.iter().copied().collect();
+    for &old_id in prev_ids.iter() {
+        if !next_ids.contains(&old_id) {
+            fs::remove_dir_all(root.join(format!("cpu{old_id}"))).unwrap();
+        }
+    }
+
     let present_i32: Vec<i32> = present_ids.iter().map(|&id| id as i32).collect();
     let range_str = format_cpu_range(&present_i32);
     fs::write(root.join("present"), &range_str).unwrap();
@@ -684,25 +691,35 @@ fn write_sparse_cpu_fixture(
 
     for &id in present_ids {
         let cpu_dir = root.join(format!("cpu{id}"));
-        fs::create_dir_all(&cpu_dir).unwrap();
-        if !mandatory_ids.contains(&id) {
+        if !prev_ids.contains(&id) {
+            let topo_dir = cpu_dir.join("topology");
+            fs::create_dir_all(&topo_dir).unwrap();
+            fs::write(topo_dir.join("core_id"), (id / 2).to_string()).unwrap();
+            fs::write(topo_dir.join("thread_siblings_list"), id.to_string()).unwrap();
+        }
+        let online_path = cpu_dir.join("online");
+        if mandatory_ids.contains(&id) {
+            if online_path.exists() {
+                fs::remove_file(&online_path).unwrap();
+            }
+        } else {
             let val = if initial_online.contains(&id) {
                 "1"
             } else {
                 "0"
             };
-            fs::write(cpu_dir.join("online"), val).unwrap();
+            fs::write(&online_path, val).unwrap();
         }
-        let topo_dir = cpu_dir.join("topology");
-        fs::create_dir_all(&topo_dir).unwrap();
-        fs::write(topo_dir.join("core_id"), (id / 2).to_string()).unwrap();
-        fs::write(topo_dir.join("thread_siblings_list"), id.to_string()).unwrap();
     }
+
+    *prev_ids = next_ids;
 }
 
 #[test]
 fn prop_sparse_cpu_range_roundtrip_and_topology_discovery() {
     let mut rng = SplitMix64::new(0xC900_0001_2026_0001);
+    let temp = TempDir::new().unwrap();
+    let mut prev_ids = HashSet::new();
 
     for case in 0..250 {
         let count = rng.gen_usize_range(1, 16);
@@ -726,7 +743,6 @@ fn prop_sparse_cpu_range_roundtrip_and_topology_discovery() {
 
         // Verify TempDir sparse CpuTopology discovery never modifies offline cores
         if case < 60 {
-            let temp = TempDir::new().unwrap();
             let mut mandatory = HashSet::new();
             mandatory.insert(0u32);
             let mut online = HashSet::new();
@@ -736,7 +752,7 @@ fn prop_sparse_cpu_range_roundtrip_and_topology_discovery() {
                     online.insert(id);
                 }
             }
-            write_sparse_cpu_fixture(temp.path(), &ids, &mandatory, &online);
+            sync_sparse_cpu_fixture(temp.path(), &mut prev_ids, &ids, &mandatory, &online);
 
             let mut topo = CpuTopology::new(temp.path());
             let discovered = topo.read();
@@ -765,6 +781,8 @@ fn prop_sparse_cpu_range_roundtrip_and_topology_discovery() {
 #[test]
 fn prop_cpu_mandatory_preservation_and_enable_before_disable_ordering() {
     let mut rng = SplitMix64::new(0xC900_0002_2026_0002);
+    let temp = TempDir::new().unwrap();
+    let mut prev_ids = HashSet::new();
 
     for case in 0..120 {
         let count = rng.gen_usize_range(2, 12);
@@ -790,8 +808,13 @@ fn prop_cpu_mandatory_preservation_and_enable_before_disable_ordering() {
             }
         }
 
-        let temp = TempDir::new().unwrap();
-        write_sparse_cpu_fixture(temp.path(), &ids, &mandatory, &initial_online);
+        sync_sparse_cpu_fixture(
+            temp.path(),
+            &mut prev_ids,
+            &ids,
+            &mandatory,
+            &initial_online,
+        );
         let controller = CpuController::new(temp.path());
         assert_eq!(controller.cores.len(), ids.len());
 
@@ -927,28 +950,35 @@ fn prop_cpu_frequency_ordering_clamping_and_snapping() {
     }
 
     // 2. Per-core frequency min/max clamping, no_turbo base_frequency limit, and snapping
-    for case in 0..120 {
-        let temp = TempDir::new().unwrap();
-        let root = temp.path();
-        fs::create_dir_all(root.join("intel_pstate")).unwrap();
-        let no_turbo = rng.gen_bool();
-        fs::write(
-            root.join("intel_pstate/no_turbo"),
-            if no_turbo { "1" } else { "0" },
-        )
-        .unwrap();
-        fs::write(root.join("present"), "0,4").unwrap();
-        fs::write(root.join("possible"), "0,4").unwrap();
-
-        let mut expected_hw_max = Vec::new();
-        for &id in &[0u32, 4u32] {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    fs::create_dir_all(root.join("intel_pstate")).unwrap();
+    fs::write(root.join("present"), "0,4").unwrap();
+    fs::write(root.join("possible"), "0,4").unwrap();
+    let cpufreq_dirs: Vec<_> = [0u32, 4u32]
+        .iter()
+        .map(|&id| {
             let cpu_dir = root.join(format!("cpu{id}"));
             let cpufreq = cpu_dir.join("cpufreq");
             fs::create_dir_all(&cpufreq).unwrap();
             if id != 0 {
                 fs::write(cpu_dir.join("online"), "1").unwrap();
             }
+            fs::write(cpufreq.join("scaling_driver"), "intel_pstate").unwrap();
+            cpufreq
+        })
+        .collect();
 
+    for case in 0..120 {
+        let no_turbo = rng.gen_bool();
+        fs::write(
+            root.join("intel_pstate/no_turbo"),
+            if no_turbo { "1" } else { "0" },
+        )
+        .unwrap();
+
+        let mut expected_hw_max = Vec::new();
+        for cpufreq in &cpufreq_dirs {
             let hw_min = rng.gen_u32_range(400_000, 1_200_000);
             let base = rng.gen_u32_range(hw_min + 200_000, 3_000_000);
             let hw_max = rng.gen_u32_range(base + 100_000, 5_800_000);
@@ -960,8 +990,8 @@ fn prop_cpu_frequency_ordering_clamping_and_snapping() {
             fs::write(cpufreq.join("base_frequency"), base.to_string()).unwrap();
             fs::write(cpufreq.join("scaling_min_freq"), hw_min.to_string()).unwrap();
             fs::write(cpufreq.join("scaling_max_freq"), hw_max.to_string()).unwrap();
-            fs::write(cpufreq.join("scaling_driver"), "intel_pstate").unwrap();
 
+            let avail_path = cpufreq.join("scaling_available_frequencies");
             if rng.gen_bool() {
                 let mut avail = vec![hw_min, base, eff_max, hw_max];
                 for _ in 0..4 {
@@ -970,7 +1000,9 @@ fn prop_cpu_frequency_ordering_clamping_and_snapping() {
                 avail.sort_unstable();
                 avail.dedup();
                 let s: Vec<String> = avail.iter().map(u32::to_string).collect();
-                fs::write(cpufreq.join("scaling_available_frequencies"), s.join(" ")).unwrap();
+                fs::write(&avail_path, s.join(" ")).unwrap();
+            } else if avail_path.exists() {
+                fs::remove_file(&avail_path).unwrap();
             }
         }
 

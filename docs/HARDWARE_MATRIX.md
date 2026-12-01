@@ -1,30 +1,30 @@
-# Аппаратная матрица `ucc-rusted` (M13.11)
+# Аппаратная матрица `ucc-rusted` (`v1.0.0 GA`)
 
-Документ фиксирует поддерживаемые платформы, EC-интерфейсы, `ioctl`-команды, `sysfs`/`procfs`-узлы, протоколы периферии и аппаратные ограничения, реализованные в `ucc-hardware`, `ucc-lighting`, `ucc-core` и `uccd`.
+Документ фиксирует поддерживаемые платформы, матрицу обнаружения шасси, EC-интерфейсы, `ioctl`-команды, `sysfs`/`procfs`-узлы, протоколы периферии и аппаратные ограничения, реализованные в `ucc-hardware`, `ucc-lighting`, `ucc-core` и `uccd` по состоянию ветки `hardening/v1.0-ga` (`d15fe00`).
 
 ---
 
-## 1. Платформы и EC-бэкенды (`PlatformBackend`)
+## 1. Платформы, EC-бэкенды (`PlatformBackend`) и обнаружение шасси
 
 ### 1.1. Сравнительная матрица EC-бэкендов
 
-| Параметр | Uniwill (`TuxedoIoBackend`) | Clevo (`TuxedoIoBackend`) | Windows WMI (`WindowsWmiEcBackend`) | Mock / Unsupported |
-|---|---|---|---|---|
-| `PlatformBackendKind` | `TuxedoIo` (`DeviceVendor::Uniwill`) | `TuxedoIo` (`DeviceVendor::Clevo`) | `WindowsWmi` (`DeviceVendor::Uniwill`) | `Mock` / `Unsupported` |
-| Транспорт | `/dev/tuxedo_io` (`ioctl`, 64-bit pointer-size ABI = 8 байт) | `/dev/tuxedo_io` (`ioctl`, 64-bit pointer-size ABI = 8 байт) | `WmiEcTransport` (`root\WMI` `AcpiTest_MULong` через `wmiacpi.sys`) | In-memory `MockPlatformBackend` / no-op |
-| Кол-во вентиляторов (`fan_idx`) | `2` (`0` = CPU, `1` = GPU) | `3` (`0..=2`, упаковка 3 байт в один `i32`) | `2` (`0` = CPU, `1` = GPU) | Настраивается / `0` |
-| Шкала скважности (raw <-> %) | `0..=200` (`raw = round(200 * pct / 100)`, чтение `ceil(raw * 100 / 200)`) | `0..=255` (`raw = round(255 * pct / 100)`, чтение `round(raw * 100 / 255)`) | `0..=200` (`ec_duty = (pct * 200) / 100`, чтение `(raw * 100) / 200`) | `0..=100` |
-| Возврат в авто-режим | `W_UW_FANAUTO` (`_IO`) | `W_CL_FANAUTO` с битовой маской `0x0F` (`bit 0..3`) | Запись `0` в EC-регистр `0x0751` (`FAN_MANUAL_MODE`) | Запись в журнал |
-| Температуры вентиляторов | `R_UW_FAN_TEMP` / `R_UW_FAN_TEMP2` (`0..=150 °C`) | Из битов `R_CL_FANINFO1..3` | EC `0x043E` (CPU), `0x044F` (GPU); `0` -> `SensorUnavailable` | Настраивается |
-| Лимиты скорости вентиляторов | `R_UW_FANS_MIN_SPEED`, `R_UW_FANS_OFF_AVAILABLE` | Через `FanControlLogic` | `WmiPlatformLimits` (default: `fans_min_speed = 20`, `fans_off_available = true`) | Настраивается |
-| TDP-каналы (`0..=2`: PL1, PL2, PL4) | `R_UW_TDP0..2`, `R_UW_TDP0..2_MIN/MAX`, `W_UW_TDP0..2` (канал `>= 3` отклоняется fail-closed) | Не поддерживаются (`tdp_channels = 0`) | EC `0x0740` (PL1), `0x0741` (PL2), `0x0742` (PL4); default bounds `[(15,90), (20,120), (25,140)]` | Настраивается / нет |
-| ODM-профили производительности | `1` = `power_save`/`powersave`/`quiet`; `2` = `enthusiast`/`balanced`/`office`; `3` = `overboost`/`performance`/`high_performance` (при `R_UW_PROFS_AVAILABLE == 2` код зажимается до `<= 1` в `profile_tx.rs`) | `0` = `quiet`/`silent`; `1` = `power_saving`/`powersave`; `2` = `performance`/`balanced`; `3` = `entertainment`/`overboost` | EC `0x0752` (`PERF_MODE`), диапазон `1..=perf_profiles_available` (default `3`) | Настраивается / нет |
-| Переключатель веб-камеры | Нет ioctl в `tuxedo_io` (для `M14` `uwcc` — USB-отключение UVC) | `R_CL_WEBCAM_SW` / `W_CL_WEBCAM_SW` | Не реализован (`Unsupported`) | Опционально |
-| Бренды DMI (`LaptopManufacturer`) | `TUXEDO`, `XMG`, `PCSpecialist`, `Uniwill`, `MECHREVO` (36 моделей `UniwillDeviceID`, в т.ч. `IBP14/17`, `Pulse`, `Aura`, `Polaris`, `Stellaris`, `Gemini`, `Sirius`, `XNE16E25/A25`, `PCS_X6FR559Y`) | Clevo OEM | Uniwill `INOU0000` | — |
+| Параметр | Uniwill (`UwccBackend`, `M14`) | Uniwill (`TuxedoIoBackend`) | Clevo (`TuxedoIoBackend`) | Windows WMI (`WindowsWmiEcBackend`) | Mock / Unsupported |
+|---|---|---|---|---|---|
+| `PlatformBackendKind` | `Uwcc` (`DeviceVendor::Uniwill`) | `TuxedoIo` (`DeviceVendor::Uniwill`) | `TuxedoIo` (`DeviceVendor::Clevo`) | `WindowsWmi` (`DeviceVendor::Uniwill`) | `Mock` / `Unsupported` |
+| Транспорт | `/dev/uwcc` (`uwcc-rs` `v1.0.0-rc2`, `UWCC_API_VERSION = 1`, `O_NOFOLLOW`, 8 ioctl `0x01..=0x08` + WMI ring) | `/dev/tuxedo_io` (`ioctl`, 64-bit pointer-size ABI = 8 байт) | `/dev/tuxedo_io` (`ioctl`, 64-bit pointer-size ABI = 8 байт) | `WmiEcTransport` (`root\WMI` `AcpiTest_MULong` через `wmiacpi.sys`) | In-memory `MockPlatformBackend` / no-op |
+| Кол-во вентиляторов (`fan_idx`) | `2` (`0` = CPU, `1` = GPU) | `2` (`0` = CPU, `1` = GPU) | `3` (`0..=2`, упаковка 3 байт в один `i32`) | `2` (`0` = CPU, `1` = GPU) | Настраивается / `0` |
+| Шкала скважности (raw <-> %) | `0..=200` (`RamFan 1.5` `0x0F00..=0x0F5F` + legacy `0x1804`/`0x1809`) | `0..=200` (`raw = round(200 * pct / 100)`, чтение `ceil(raw * 100 / 200)`) | `0..=255` (`raw = round(255 * pct / 100)`, чтение `round(raw * 100 / 255)`) | `0..=200` (`ec_duty = (pct * 200) / 100`, чтение `(raw * 100) / 200`) | `0..=100` |
+| Возврат в авто-режим | Сброс `CUME`/`UFME` и ручного флага EC (`0x0727`/`0x0751`) + teardown драйвера | `W_UW_FANAUTO` (`_IO`) | `W_CL_FANAUTO` с битовой маской `0x0F` (`bit 0..3`) | Запись `0` в EC-регистр `0x0751` (`FAN_MANUAL_MODE`) | Запись в журнал |
+| Температуры вентиляторов | EC `0x043E` (CPU), `0x044F` (GPU) через `ECRR` / нативный `hwmon` (`D3cold`-safe) | `R_UW_FAN_TEMP` / `R_UW_FAN_TEMP2` (`0..=150 °C`) | Из битов `R_CL_FANINFO1..3` | EC `0x043E` (CPU), `0x044F` (GPU); `0` -> `SensorUnavailable` | Настраивается |
+| Лимиты скорости вентиляторов | Таблица `SMRW` + `ChassisProfile` (`RamFan 1.5` / `CUME`) | `R_UW_FANS_MIN_SPEED`, `R_UW_FANS_OFF_AVAILABLE` | Через `FanControlLogic` | `WmiPlatformLimits` (default: `fans_min_speed = 20`, `fans_off_available = true`) | Настраивается |
+| TDP-каналы (`0..=2`: PL1, PL2, PL4) | EC `0x0783`/`0x0784`/`0x0785` + заводские пределы `SMRW` + `PWUP`/`PWBT`/`PWDB` | `R_UW_TDP0..2`, `R_UW_TDP0..2_MIN/MAX`, `W_UW_TDP0..2` (канал `>= 3` отклоняется fail-closed) | Не поддерживаются (`tdp_channels = 0`) | EC `0x0783` (PL1), `0x0784` (PL2), `0x0785` (PL4, с учётом `0x0727 BIT(7)` `×2`); default bounds `[(15,90), (20,120), (25,140)]` | Настраивается / нет |
+| ODM-профили производительности | EC `0x0752` (`PERF_MODE`) + Custom mode (`0x0706`/`0x0726`/`0x0727`) | `1` = `power_save`/`powersave`/`quiet`; `2` = `enthusiast`/`balanced`/`office`; `3` = `overboost`/`performance`/`high_performance` (при `R_UW_PROFS_AVAILABLE == 2` код зажимается до `<= 1` в `profile_tx.rs`) | `0` = `quiet`/`silent`; `1` = `power_saving`/`powersave`; `2` = `performance`/`balanced`; `3` = `entertainment`/`overboost` | EC `0x0752` (`PERF_MODE`), диапазон `1..=perf_profiles_available` (default `3`) | Настраивается / нет |
+| Переключатель веб-камеры | USB-отключение UVC (в т.ч. комбинированной RGB+IR) | Нет ioctl в `tuxedo_io` | `R_CL_WEBCAM_SW` / `W_CL_WEBCAM_SW` | Не реализован (`Unsupported`) | Опционально |
+| Бренды DMI (`LaptopManufacturer`) | `MECHREVO`, `TUXEDO`, `XMG`, `PCSpecialist`, `Uniwill` (36 моделей `UniwillDeviceID`) | `TUXEDO`, `XMG`, `PCSpecialist`, `Uniwill`, `MECHREVO` (36 моделей `UniwillDeviceID`) | Clevo OEM | Uniwill `INOU0000` | — |
 
 ### 1.2. Полная таблица `ioctl`-команд `/dev/tuxedo_io`
 
-Минимальная версия API модуля ядра: `MOD_API_MIN_VERSION = "0.2.6"`. На 64-битном Linux все `_IOR`/`_IOW`-команды кодируют размер указателя `8` байт (`_ior_ptr` / `_iow_ptr`), строго сохраняя ABI `uccd/3rdparty/tuxedo_io_lib/tuxedo_io_ioctl.h`.
+Минимальная версия API модуля ядра: `MOD_API_MIN_VERSION = "0.2.6"`. На 64-битном Linux все `_IOR`/`_IOW`-команды кодируют размер указателя `8` байт (`_ior_ptr` / `_iow_ptr`), строго сохраняя ABI `uccd/3rdparty/tuxedo_io_lib/tuxedo_io_ioctl.h`. (Для `/dev/uwcc` см. спецификацию 8 `ioctl`-команд `'U' 0x01..=0x08` в `docs/UWCC_DRIVER.md`.)
 
 | Константа | Magic | Номер (`nr`) | Направление / макрос | Аргумент / назначение |
 |---|---|---|---|---|
@@ -64,12 +64,44 @@
 | Константа `ec_reg` | Адрес EC | Назначение |
 |---|---|---|
 | `CPU_TEMP_C` / `GPU_TEMP_C` | `0x043E` / `0x044F` | Температура CPU / GPU (°C) |
-| `PL1_WATTS` / `PL2_WATTS` / `PL4_WATTS` | `0x0740` / `0x0741` / `0x0742` | Лимиты TDP (Вт) |
-| `FAN_MANUAL_MODE` | `0x0751` | `1` = ручное управление вентиляторами, `0` = авто-режим EC |
+| `PL1_WATTS` / `PL2_WATTS` / `PL4_WATTS` | `0x0783` / `0x0784` / `0x0785` | Лимиты TDP (Вт; `PL4` масштабируется `×2` при `0x0727 BIT(7)`) |
+| `FAN_MANUAL_MODE` | `0x0751` | RMW `BIT(7)` (`0x80`): `1` = ручное управление вентиляторами (`UFME`), `0` = авто-режим EC |
 | `PERF_MODE` | `0x0752` | Код профиля производительности (`1..=3`) |
 | `CPU_FAN_DUTY` / `GPU_FAN_DUTY` | `0x1804` / `0x1809` | Скважность вентиляторов (`0..=200`) |
 
 Чтение активного платформенного профиля в `TuxedoIoBackend` дополнительно опрашивает `/sys/bus/platform/devices/tuxedo_platform_profile/platform_profile` и (при отсутствии `DmiQuirks::has_acpi_platform_profile_quirk`) `/sys/firmware/acpi/platform_profile`.
+
+### 1.4. Матрица обнаружения шасси, DMI и квирков (`crates/ucc-hardware/src/detection.rs`)
+
+#### Приоритет определения платформы и бренда
+- **Вендор EC (`detect_vendor`)**: сначала проверяется `R_HWCHECK_UW == 1` -> `DeviceVendor::Uniwill`, и только затем `R_HWCHECK_CL == 1` -> `DeviceVendor::Clevo` (иначе `DeviceVendor::Unsupported`). Такой порядок исключает ошибочную классификацию шасси Uniwill (например, `MECHREVO YAOSHI X6AR55xY` / `0x1A`), которые также экспонируют Clevo WMI GUID `ABBC0F6D`.
+- **Бренд (`classify_manufacturer`)**: case-insensitive поиск по `sys_vendor` и `board_vendor` в порядке приоритета: `MECHREVO` -> `TUXEDO` -> `Schenker`/`XMG` -> `PCSpecialist` -> `Uniwill` -> `Unknown`.
+- **Идентификация модели (`identify_device`, 36 вариантов `UniwillDeviceID`)**:
+  1. Точный 4-польный кортеж `MECHREVO_EXACT_TUPLE` (`DmiQuirks::exact_dmi_match`): `sys_vendor = "MECHREVO"`, `product_sku = "0001"`, `board_name = "YAOSHI Series-X6AR55xY"`, `board_version = "Standard"` -> `STELLARIS16I07`.
+  2. Расширенные платы MECHREVO (`match_mechrevo_expanded_board`, только при `LaptopManufacturer::Mechrevo`, case-insensitive):
+     - Intel `X6AR5*` -> `STELLARIS16I07`: `X6AR55xY`, `X6AR55xY_mLED`, `YAOSHI Series-X6AR55xY_mLED`, `X6AR5xxY`, `X6AR5xxY_mLED`, `YAOSHI Series-X6AR5xxY`, `YAOSHI Series-X6AR5xxY_mLED`.
+     - AMD `X6FR5*` -> `STELLARIS16A07`: `X6FR5xxY`, `X6FR57TY`, `X6FR559Y`, `YAOSHI Series-X6FR5xxY`, `YAOSHI Series-X6FR57TY`, `YAOSHI Series-X6FR559Y`.
+  3. Сопоставление `product_sku`, затем `product_name` по таблице `match_sku` (`IBS1706`, `IBP1XI08MK1/MK2`, `IBP14I08MK2`, `IBP16I08MK2`, `OMNIA08IMK2`, `IBP14A10MK1 / IBP15A10MK1`, `IIBP14A10MK1 / IBP15A10MK1`, `POLARIS1X*`, `STELLARIS*`, `STEPOL1XA04`, `STELLSL15*`, `PULSE1403/1404/1502`, `AURA14GEN3/15GEN3`, `GEMINI17I04`/`GEMINIGEN4I`, `IBM15A10`, `SIRIUS1601/1602`, `XNE16A25`, `XNE16E25`, `X6FR559Y`).
+  4. Fallback по ioctl `R_UW_MODEL_ID`: `0x12` -> `IBP14G6_TRX`, `0x13` -> `IBP14G6_TUX`, `0x14` -> `IBP14G6_TQF`, `0x17` -> `IBP14G7_AQF_ARX`.
+- **Белый список поддерживаемых устройств (`is_device_supported`)**: `MECHREVO_EXACT_TUPLE`, расширенные платы MECHREVO (`MECHREVO_INTEL_BOARD_NAMES` / `MECHREVO_AMD_BOARD_NAMES`) и `SUPPORTED_DEVICE_SKUS` (`STELLARIS16A07`, `STELLARIS16I07`, `XNE16E25`, `XNE16A25`, `X6FR559Y`, `IBP14A10MK1 / IBP15A10MK1`, `IIBP14A10MK1 / IBP15A10MK1`).
+
+#### Разрешение коллизии `ProjectID = 0x1A` (`disambiguate_chassis_profile`)
+
+| Семейство (`ChassisFamily`) | Критерии сопоставления (приоритет сверху вниз) | `requires_0x07c6_rmw` | `cume_capable` | `uses_charge_modes` |
+|---|---|---|---|---|
+| `IntelX6AR55xY` | `board_name` начинается с `X6AR5` или содержит `-X6AR5`, либо `identify_device` = `STELLARIS16I07`/`XNE16E25`, либо `project_id == Some(0x1A)` + `CpuVendor::Intel` (при отсутствии противоречия с `CpuVendor::Amd`) | `true` | `true` | `true` |
+| `AmdX6FR5xxY` | `board_name` начинается с `X6FR5` или содержит `-X6FR5`, либо `identify_device` = `STELLARIS16A07`/`XNE16A25`/`PCS_X6FR559Y`, либо `project_id == Some(0x1A)` + `CpuVendor::Amd` (при отсутствии противоречия с `CpuVendor::Intel`) | `true` | `true` | `true` |
+| `Generic` | Все прочие шасси, `project_id == 0x1A` с `CpuVendor::Unknown`, а также fail-safe при конфликте между `board_name`/`device_id` и `CpuVendor` (из `/proc/cpuinfo` `vendor_id`) | `true` | `false` | `false` |
+
+#### Специальные списки возможностей и DMI-квирки
+
+| Политика / квирк | Модели / условие |
+|---|---|
+| `WATER_COOLER_DEVICES` (10 моделей) | `STELLARIS1XI04`, `STEPOL1XA04`, `STELLARIS1XI05`, `STELLARIS16I06`, `STELLARIS17I06`, `STELLARIS16A07`, `STELLARIS16I07`, `XNE16A25`, `XNE16E25`, `PCS_X6FR559Y` |
+| `CTGP_HIDDEN_DEVICES` (6 моделей) | `IBP14G6_TUX`, `IBP14G6_TRX`, `IBP14G6_TQF`, `IBP14G7_AQF_ARX`, `IBPG8`, `IBPG10AMD` |
+| `has_acpi_platform_profile_quirk` | `IBPG10AMD` (нерабочий `/sys/firmware/acpi/platform_profile`) |
+| `has_display_mux_quirk` | `IBM15A10` (ограничение `prime-select` из-за Display MUX) |
+| `has_no_epp_write_quirk` | AMD CPU + подстрока `NO_EPP_SUPPORT` в `dmi.board_name` |
 
 ---
 
@@ -107,22 +139,22 @@
 | **Intel iGPU (`i915` single-GT)** | `cardX/gt_act_freq_mhz` (fallback `gt_cur_freq_mhz` при RC6 = 0), `gt_RP0_freq_mhz`, `device/hwmon/hwmon*/{temp1_input,power1_average,power1_input,energy1_input}` | Частота (MHz), max RP0 (MHz), температура (°C, строго из per-GPU hwmon, без подмены CPU package), мощность (W) / энергия (uJ), PCI BDF (`device/uevent` `PCI_SLOT_NAME`) | RAPL fallback: `/sys/class/powercap/intel-rapl:*` с именем `uncore`/`gpu`/`graphics`, привязка к CPU package через `device/local_cpulist` -> `physical_package_id` (fail-closed при неоднозначности) |
 | **Intel iGPU (`i915` multi-GT)** | `cardX/gt/gt0/rps_{act,cur,RP0}_freq_mhz` + `device/hwmon` | Аналогично single-GT | Аналогично single-GT |
 | **Intel iGPU (`xe`)** | `cardX/device/tile0/gt0/freq0/{act_freq,cur_freq,rp0_freq}` + `device/hwmon` | Аналогично `i915` | Аналогично `i915` |
-| **AMD GPU (`amdgpu`)** | `hwmon*/temp1_input` (`/1000`), `freq1_input` (`/1e6`), `power1_average` / `power1_input` (`/1e6`), `device/pp_dpm_sclk` (парсинг max `*MHz`), `device/uevent` | Температура (°C), частота ядра и max (MHz), мощность (W), PCI BDF | Sysfs / PowerDevices PCI PM |
-| **NVIDIA dGPU (NVML + NvAPI)** | Динамическая загрузка через `libloading`: `libnvidia-ml.so.1` (Unix) / `nvml.dll` (Windows); опционально NvAPI (`NVAPI_INITIALIZE_ID = 0x0150E828`, `NVAPI_VOLTAGE_ID = 0x465F9BCF`, сопоставление по PCI bus/slot `0x1BE0B8E5`/`0x2A0A350F`) | Температура, GR/MEM частоты и offsets (`NVML_CLOCK_OFFSET_VER1`), VRAM (`NVML_MEMORY_V2`), загрузка GPU/MEM/ENC/DEC, P-state, мощность и лимиты (default/max/enforced), `perf_limit_reason` (9 битовых флагов троттлинга `0x01..0x100`), напряжение ядра (mV) | NVML `set_power_limit` (mW); cTGP offset через `/sys/devices/platform/tuxedo_nvidia_power_ctrl/ctgp_offset` или `/sys/devices/platform/tuxedo_nvidia_ctgp/ctgp_offset`; `nvidia-powerd.service` через PowerDevices |
+| **AMD GPU (`amdgpu`)** | `hwmon*/temp1_input` (`/1000`), `freq1_input` (`/1e6`), `power1_average` / `power1_input` (`/1e6`), `device/pp_dpm_sclk` (парсинг max `*MHz`), `device/uevent` | Температура (°C), частота ядра и max (MHz), мощность (W), PCI BDF | Sysfs / PowerDevices PCI PM + fail-closed `D3cold` guard |
+| **NVIDIA dGPU (NVML + NvAPI)** | Динамическая загрузка через `libloading`: `libnvidia-ml.so.1` (Unix) / `nvml.dll` (Windows); `nvmlInitWithFlags`; опционально NvAPI (`NVAPI_INITIALIZE_ID = 0x0150E828`, `NVAPI_VOLTAGE_ID = 0x465F9BCF`, сопоставление по PCI bus/slot `0x1BE0B8E5`/`0x2A0A350F`) | Температура, GR/MEM частоты и offsets (`NVML_CLOCK_OFFSET_VER1`), VRAM (`NVML_MEMORY_V2`), загрузка GPU/MEM/ENC/DEC, P-state, мощность и лимиты (default/max/enforced), `perf_limit_reason` (9 битовых флагов троттлинга `0x01..0x100`), напряжение ядра (mV) | NVML `set_power_limit` (mW); cTGP offset через `/sys/devices/platform/tuxedo_nvidia_power_ctrl/ctgp_offset` или `/sys/devices/platform/tuxedo_nvidia_ctgp/ctgp_offset`; `nvidia-powerd.service` через PowerDevices |
 
-### 3.2. Политика изоляции NVIDIA D3cold (`ADR-04`, `NvidiaPowerGuard`)
+### 3.2. Политика изоляции D3cold для NVIDIA и AMD dGPU (`ADR-04`, `NvidiaPowerGuard` / `telemetry/collector.rs`)
 
-| Условие (`/sys/bus/pci/devices/<bdf>/`) | Поведение телеметрии и NVML |
+| Условие (`/sys/bus/pci/devices/<bdf>/`) | Поведение телеметрии и NVML / sysfs |
 |---|---|
-| `vendor == 0x10de`, `class == 0x03*`, `power/runtime_status != "active"` (например, `suspended`) | Вызовы NVML **запрещены**. Возвращается `DGpuSnapshot::sleeping_nvidia` (`is_sleeping = true`, все сенсоры `None`). |
-| `power/runtime_status == "active"` и `power/control == "on"` | Опрос NVML разрешён на каждом цикле (`nvidia_telemetry_due == true`). |
-| `power/runtime_status == "active"` и `power/control == "auto"` | Опрос NVML выполняется только при `cycle % 20 == 0` (~16 с окно покоя при шаге воркера `800 ms`), чтобы ядро успевало переводить dGPU в D3cold autosuspend. |
+| `power/runtime_status != "active"` (например, `suspended` или файл нечитаем — fail-closed) | Вызовы NVML и опрос `amdgpu` hwmon **запрещены**. Возвращается спящий снимок (`is_sleeping = true`, все сенсоры `None`). |
+| `power/runtime_status == "active"` и `power/control == "on"` | Опрос разрешён на каждом цикле. |
+| `power/runtime_status == "active"` и `power/control == "auto"` | Опрос выполняется только при `cycle % 20 == 0` (~16 с окно покоя при шаге воркера `800 ms`), чтобы ядро успевало переводить dGPU в D3cold autosuspend. Кэши `nvidia_cache`/`amd_cache` учитывают разрыв `CLOCK_BOOTTIME` (suspend/S0ix) и сбрасываются в `TelemetryCollector::reset_energy_baselines()`. |
 
 ---
 
 ## 4. Внешняя СЖО (`LCT22002` / `LCT21001` / Aquaris BLE GATT)
 
-Реализовано в `crates/ucc-hardware/src/cooler.rs`, `bluez_cooler.rs` и `crates/uccd/src/backend/cooling.rs`.
+Реализовано в `crates/ucc-hardware/src/cooler.rs`, `bluez_cooler.rs`, `winrt_cooler.rs` и `crates/uccd/src/backend/cooling.rs`.
 
 ### 4.1. Идентификаторы BlueZ GATT (Nordic UART Service)
 
@@ -150,7 +182,7 @@
 | Код (`u8`) | Enum | Напряжение | Статус |
 |---|---|---|---|
 | `0x00` | `PumpVoltage::V11` | `11 V` | Разрешено |
-| `0x01` | `PumpVoltage::V12` | `12 V` | **ЗАПРЕЩЕНО (`CoolerError::V12Forbidden`)** — блокируется энкодером на всех LCT-устройствах |
+| `0x01` | `PumpVoltage::V12` | `12 V` | **ЗАПРЕЩЕНО (`CoolerError::V12Forbidden`)** — блокируется/ограничивается до `V11` на всех путях (`cooler.rs`, `bluez_cooler.rs`, `winrt_cooler.rs`) |
 | `0x02` | `PumpVoltage::V7` | `7 V` | Разрешено |
 | `0x03` | `PumpVoltage::V8` | `8 V` | Разрешено |
 | `0x04` | `PumpVoltage::Off` | `0 V` (выкл.) | Разрешено (`turn_off(CMD_PUMP)`) |
@@ -169,11 +201,11 @@
 | `FAST_RECONNECT_MAX_FAILURES` | `3` | Число последовательных ошибок подключения до перехода в `Failed` (триггер полного сканирования) |
 | `GATT_CACHE_PURGE_FAILURE_THRESHOLD` | `3` | Порог ошибок для сброса GATT-кэша |
 | `DEFAULT_GATT_RESOLVE_TIMEOUT` / `GATT_POLL_INTERVAL` | `5 s` / `25 ms` | Ожидание появления характеристик TX/RX в `ObjectManager` |
-| Отключение при выключении/сне | `3 s` timeout на `sess.disconnect()`, пауза цикла `500 ms` при `cooler_suspending` | Гарантия чистого разрыва BLE до перехода в suspend |
+| Отключение при выключении/сне | `3 s` timeout на `sess.disconnect()`, пауза цикла `500 ms` при `cooler_suspending` | Гарантия чистого разрыва BLE до перехода в suspend (без detached-тасков) |
 
 ---
 
-## 5. Подсветка клавиатуры и Lightbar (`crates/ucc-lighting`)
+## 5. Подсветка клавиатуры, Lightbar и логотип крышки (`crates/ucc-lighting`)
 
 ### 5.1. Клавиатура RGB (`SysfsLedTransport` и `UniwillHidTransport`)
 
@@ -182,16 +214,22 @@
 | Белая однозонная (sysfs) | `/sys/devices/platform/tuxedo_keyboard/leds/white:kbd_backlight`, `/sys/bus/platform/devices/tuxedo_nb05_kbd_backlight/leds/white:kbd_backlight` | `zones = 1`, `led_ids = [0]`, только `brightness` (`max_brightness`) |
 | Per-key RGB (sysfs, 126 зон) | Драйверы в порядке приоритета: `/sys/bus/hid/drivers/tuxedo-keyboard-ite`, `ite_829x`, `ite_8291`, `/sys/bus/platform/drivers/tuxedo_nb04_kbd_backlight` -> `*/leds/*rgb:kbd_backlight*` | `multi_intensity` (`"R G B"`) + перезапись `brightness` для копирования в `row_data`. Атомарный батчинг через `device/controls/buffer_input` (`1` -> запись зон -> `0` под RAII `BufferInputGuard`) |
 | 1..3-зонная RGB (sysfs fallback) | `/sys/devices/platform/tuxedo_keyboard/leds/rgb:kbd_backlight{,_1,_2}` | `zones = 1..3`, `multi_intensity` + `brightness`, опционально `buffer_input` |
-| Прямой USB HID (`UniwillHidTransport`) | `048D:600B` (`ITE_VENDOR_ID = 0x048D`, `ITE_KEYBOARD_PRODUCT_ID = 0x600B`) | `126` зон (`led_ids = 0..126`), `max_brightness = 255`. Feature reports: `buffer_input` = `[0x09, 0x02, en, 0, 0, 0, 0, 0]`; `brightness` = `[0x08, 0x02, 0x01, 0x05, lvl, 0, 0, 0]`; `zones` = `[0x14, count, r0, g0, b0, ...]` |
+| Прямой USB HID — Per-key (`UniwillHidTransport`) | `048D:600B` (`ITE_KEYBOARD_PRODUCT_ID`) и `048D:CE00` rev `0.03` (`usage_page == 0xFF03`, `version_number == 0x0003` или `output_report_byte_length == 65`) | `126` зон (`6 rows × 21 cols`, `led_ids = 0..126`), логическая яркость `0..=255` -> аппаратная `0..=50`. Строки: `SET_ROW_INDEX` `[0x16, 0x00, row, 0..]` + 64-байтный planar Output Report `[0x00, B[21], G[21], R[21]]`; commit: `[0x08, 0x02, 0x33, 0x00, level, 0, 0, 0]`; выключение: `[0x08, 0x01, 0, 0, 0, 0, 0, 0]` |
+| Прямой USB HID — 4-зонная (`UniwillHidTransport`) | `048D:CE00` (`ITE_KEYBOARD_PRODUCT_ID_CE00`, Usage Page `0xFF12`, `IteKeyboardKind::FourZone`) | `4` зоны (`led_ids = 0..4`), яркость `0..=50`. Слоты палитры `1..=4`: `[0x14, 0x00, slot, R, G, B, 0, 0]`; применение: `[0x08, 0x02, 0x01, 0x00, level, 0x08, 0, 0]` |
 
-**Калибровка физической раскладки Mechrevo / Uniwill `0x1A` (`keyboard.rs`):** `MECHREVO_EXPECTED_ZONES = 126`, `MECHREVO_PHYSICAL_KEY_COUNT = 101`, якорные `led_id`: `LCtrl = 0`, `LShift = 21`, `Enter = 56`. Функция `map_states_by_led_id` при `states.len() > caps.zones` индексирует цвета строго по `caps.led_ids`, исключая сдвиг клавиш.
+- **Приоритет Usage Page (`usage_page_priority`)**: `0xFF03 (4) > 0xFF12 (3) > 0xFF02 (2) > прочие >= 0xFF00 (1)`; коллекция `0xFF89` и не-вендорные страницы `< 0xFF00` строго исключены.
+- **Ограниченное чтение sysfs `hidraw` (`hidraw_linux.rs`)**: атрибуты `report_descriptor`, `uevent`, `bcdDevice` и `bInterfaceNumber` читаются через `read_sysfs_attr_bounded` / `read_sysfs_attr_string_bounded` с флагами `O_NOFOLLOW | O_CLOEXEC`, проверкой `is_file()`, проверкой `/proc/self/fd` в `/sys/` для `/sys/class/hidraw` и лимитами размера (`MAX_SYSFS_DESCRIPTOR_BYTES = 4096`, `MAX_SYSFS_UEVENT_BYTES = 4096`, `MAX_SYSFS_SHORT_ATTR_BYTES = 64`).
+- **Калибровка физической раскладки Mechrevo / Uniwill `0x1A` (`keyboard.rs`)**: `MECHREVO_EXPECTED_ZONES = 126`, `MECHREVO_PHYSICAL_KEY_COUNT = 101`, якорные `led_id`: `LCtrl = 0`, `LShift = 21`, `Enter = 56`. Функция `map_states_by_led_id` при `states.len() > caps.zones` индексирует цвета строго по `caps.led_ids`, исключая сдвиг клавиш.
 
-### 5.2. Передняя полоса Lightbar и 5 анимаций (`lightbar.rs`)
+### 5.2. Передняя полоса Lightbar, логотип крышки и 5 анимаций (`lightbar.rs`, `hid_transport.rs`)
 
 | Транспорт | Пути / USB VID:PID | Зоны / протокол |
 |---|---|---|
 | Sysfs (`ite_8291_lb` / LED class) | `/sys/class/leds/*` (приоритет `rgb:lightbar` > `lightbar` > имена с `lightbar`/`front`, исключая `keyboard`/`kbd`/`input`) | `brightness` (`max_brightness <= 65535`), `multi_intensity` (число RGB-триплетов = `zones`) |
-| Прямой USB HID (`UniwillHidTransport`) | `048D:7001` (4 зоны — передняя полоса) и `048D:7000` (5 зон — полоса + логотип крышки) | Feature reports: `brightness` = `[0x08, 0x01, lvl, 0, 0, 0, 0, 0]`; `color` = `[0x14, 0x01, r, g, b, 0, 0, 0]` |
+| Прямой USB HID — 2025 Lightbar + Zone 3 (`UniwillHidTransport`) | `048D:7001` (`ITE_LIGHTBAR_PRODUCT_ID_4ZONE`, `0xFF03`, предпочтение `Usage == 0x0002`) | `4` зоны передней полосы (Zone 2, яркость `0..=100`): `power_on` `[0x1A, 0x02, 0x01, 0x04, 0, 0, 0, 0x01]`, цвет `[0x14, 0x02, slot, R, G, B, 0, 0]`, эффект `[0x08, 0x22, 0x01, 0x01, lvl, 0x01, 0, 0]`, 4-пакетное выключение (`0x12 0x00 0x03`, `0x08 0x05`, `0x08 0x01 0x02`, `0x1A 0x02 0x00 ... 0x01`). Логотип крышки (Zone 3): `[0x1A, 0x03, ...]`, `[0x14, 0x03, 0x01, R, G, B, 0, 0]`, `[0x08, 0x23, ...]` + EC-персистентность через `EcLidLogoHook` |
+| Прямой USB HID — Многозонная `HIDLightbar4` (`UniwillHidTransport`) | `048D:7000` (`ITE_LIGHTBAR_PRODUCT_ID_5ZONE`, `0xFF03`) | Опрос топологии `0xA2` -> `Hinge`/`Base`/`Logo` (`1..=3` зоны; невалидный/ошибочный ответ не кэшируется и временно откатывается к `ALL`), яркость `0..=50`; `0x14` с `flag = 1|2|3`, `0x08` с `ctrl = 0x21|0x22|0x23` |
+
+- **Координация EC-шины питания (`0x0748`) между Lightbar и логотипом крышки**: включение логотипа крышки (`write_lid_logo(true, ...)`) на `048D:7001` и `048D:7000` включает EC-шину `0x0748` (`ensure_lightbar_ec_power_on`) и удерживает флаг `lid_logo_active = true`. Обнуление яркости передней полосы (`write_lightbar_brightness(0)`) не отключает `0x0748`, пока активен логотип; питание снимается только после выключения обоих потребителей (и передней полосы `cached_brightness == Some(0)`, и логотипа крышки). В `lightbar.rs` отложенное выключение `pending_lid_logo_off` гарантирует повторную отправку при временных ошибках I/O.
 
 **Анимации Lightbar (частота кадров: `LIGHTBAR_FRAME_INTERVAL = 20 ms` / 50 Гц):**
 
@@ -209,7 +247,7 @@
 
 ## 6. Зарядка, дисплей, крышка, пробуждение и Power Devices
 
-### 6.1. Управление зарядкой батареи (`crates/uccd/src/backend/display_gpu.rs`)
+### 6.1. Управление зарядкой батареи (`crates/uccd/src/backend/charging.rs`)
 
 | Функция | Sysfs-путь | Семантика и транзакционность |
 |---|---|---|

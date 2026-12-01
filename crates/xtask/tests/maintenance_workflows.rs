@@ -13,10 +13,10 @@ use std::process::Command;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use xtask::maintenance::{
-    capture_gallery, find_duplicate_json_keys, prepare_deployment, run_parser_check,
-    verify_cyclonedx_sbom_json, verify_gallery_output, CaptureGalleryArgs, CmdOutput,
-    CommandRunner, DeploymentManager, DesktopTransition, PrepareDeploymentArgs,
-    DESKTOP_ACTIVATE_UNITS, DESKTOP_STOP_UNITS, GALLERY_PAGES,
+    capture_gallery, find_duplicate_json_keys, prepare_deployment, verify_cyclonedx_sbom_json,
+    verify_gallery_output, CaptureGalleryArgs, CmdOutput, CommandRunner, DeploymentManager,
+    DesktopTransition, PrepareDeploymentArgs, DESKTOP_ACTIVATE_UNITS, DESKTOP_STOP_UNITS,
+    GALLERY_PAGES,
 };
 use xtask::sha256_hex;
 
@@ -166,7 +166,7 @@ fn write_sample_inputs(
     .unwrap();
     fs::write(
         build.join("CMakeCache.txt"),
-        "UCC_READ_ONLY_PREVIEW:BOOL=OFF\nCMAKE_INSTALL_PREFIX:PATH=/usr\nBUILD_GUI:BOOL=ON\nBUILD_CLI:BOOL=ON\nBUILD_DESKTOP_TRAY:BOOL=ON\nBUILD_SESSION_AGENT:BOOL=ON\n",
+        "UCC_READ_ONLY_PREVIEW:BOOL=OFF\nCMAKE_INSTALL_PREFIX:PATH=/usr\nBUILD_GUI:BOOL=ON\nUCC_PACKAGE_RUST_RUNTIME:BOOL=ON\n",
     )
     .unwrap();
     fs::write(build.join("bin/ucc-import-check"), "#!/bin/sh\nexit 0\n").unwrap();
@@ -298,7 +298,7 @@ fn prepare_deployment_stages_package_and_validates_junit() {
     let failing_xml = tmp.path().join("failing.xml");
     fs::write(
         &failing_xml,
-        "<testsuite><testcase name=\"test_gui_audit\"><failure message=\"boom\"/></testcase></testsuite>",
+        "<testsuite><testcase name=\"test_gui_audit\"><failure message=\"boom\"/></testcase><testcase name=\"test_gui_audit_dashboard\"><failure message=\"boom2\"/></testcase></testsuite>",
     )
     .unwrap();
     let bad_args = PrepareDeploymentArgs {
@@ -356,7 +356,7 @@ fn deployment_install_rollback_and_checksum_verification() {
     runner.push_reply("pacman", CmdOutput::ok("installed")); // -U
     runner.push_reply("/usr/lib/ucc/ucc-import-check", CmdOutput::ok(""));
     runner.push_reply("systemd-analyze", CmdOutput::ok(""));
-    for _ in 0..7 {
+    for _ in 0..8 {
         runner.push_reply("systemctl", CmdOutput::ok(""));
     }
     runner.push_reply("busctl", CmdOutput::ok("b true\n"));
@@ -386,6 +386,16 @@ fn deployment_install_rollback_and_checksum_verification() {
     let backup = mgr.install().expect("install succeeds");
     assert_eq!(mgr.state.as_ref().unwrap().phase, "installed");
     assert!(backup.join("etc/tcc/settings").is_file());
+    let backed_up_input = backup.join("inputs/home/user/config.json");
+    assert_eq!(fs::read(&backed_up_input).unwrap(), br#"{"ok":true}"#);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&backed_up_input).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
 
     // Now test explicit rollback from backup directory.
     let rb_runner = RecordingRunner::default();
@@ -405,7 +415,7 @@ fn deployment_install_rollback_and_checksum_verification() {
     fail_runner.push_reply("pacman", CmdOutput::ok("installed"));
     fail_runner.push_reply("/usr/lib/ucc/ucc-import-check", CmdOutput::ok(""));
     fail_runner.push_reply("systemd-analyze", CmdOutput::ok(""));
-    for _ in 0..7 {
+    for _ in 0..8 {
         fail_runner.push_reply("systemctl", CmdOutput::ok(""));
     }
     fail_runner.push_reply("busctl", CmdOutput::ok("b true\n"));
@@ -425,12 +435,18 @@ fn deployment_install_rollback_and_checksum_verification() {
         CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":null}"#),
     );
 
-    let mut auto_rb_mgr = DeploymentManager::new(&bundle, &root, &fail_runner);
+    let auto_rb_root = tmp.path().join("sysroot-auto-rb");
+    fs::create_dir_all(auto_rb_root.join("etc/tcc")).unwrap();
+    fs::write(auto_rb_root.join("etc/tcc/settings"), b"old-tcc").unwrap();
+    fs::create_dir_all(auto_rb_root.join("home/user")).unwrap();
+    fs::copy(&input_file, auto_rb_root.join("home/user/config.json")).unwrap();
+    let mut auto_rb_mgr = DeploymentManager::new(&bundle, &auto_rb_root, &fail_runner);
     let err = auto_rb_mgr.install().unwrap_err();
     assert!(err.contains("manual power mode"), "got {err}");
     assert_eq!(auto_rb_mgr.state.as_ref().unwrap().phase, "rolled-back");
 
-    // 3) Tampered source config fails verification before touching system.
+    // 3) Tampered source config fails both verify_bundle() and single-pass install()
+    //    without leaving an orphan backup or running pacman -U / systemctl.
     fs::write(&input_file, b"tampered").unwrap();
     let tamper_runner = RecordingRunner::default();
     let tamper_mgr = DeploymentManager::new(&bundle, &root, &tamper_runner);
@@ -438,6 +454,96 @@ fn deployment_install_rollback_and_checksum_verification() {
         .verify_bundle()
         .unwrap_err()
         .contains("Source configuration changed"));
+
+    let tamper_install_root = tmp.path().join("sysroot-tamper-input");
+    fs::create_dir_all(tamper_install_root.join("home/user")).unwrap();
+    fs::write(
+        tamper_install_root.join("home/user/config.json"),
+        b"tampered",
+    )
+    .unwrap();
+    let tamper_install_runner = RecordingRunner::default();
+    tamper_install_runner.push_reply("pacman", CmdOutput::fail(1, "not installed"));
+    let mut tamper_install_mgr =
+        DeploymentManager::new(&bundle, &tamper_install_root, &tamper_install_runner);
+    let err = tamper_install_mgr.install().unwrap_err();
+    assert!(err.contains("Source configuration changed"), "got {err}");
+    assert!(tamper_install_mgr.state.is_none());
+    assert!(tamper_install_mgr.backup.is_none());
+    let tamper_deployments = tamper_install_root.join("var/lib/ucc/deployments");
+    if tamper_deployments.is_dir() {
+        assert_eq!(fs::read_dir(&tamper_deployments).unwrap().count(), 0);
+    }
+    let calls = tamper_install_runner.calls.borrow();
+    assert!(!calls
+        .iter()
+        .any(|(c, a, _)| c == "pacman" && a.iter().any(|x| x == "-U")));
+    assert!(!calls.iter().any(|(c, _, _)| c == "systemctl"));
+    drop(calls);
+
+    // 4) Path-traversal packageSha256 is rejected before creating backup dirs.
+    let bad_sha_bundle = tmp.path().join("bundle-bad-sha");
+    fs::create_dir_all(&bad_sha_bundle).unwrap();
+    fs::write(
+        bad_sha_bundle.join("ucc-rusted-1.0.0-1-x86_64.pkg.tar.zst"),
+        b"fake-pkg-bytes",
+    )
+    .unwrap();
+    fs::write(
+        bad_sha_bundle.join("deployment.json"),
+        serde_json::to_string(&serde_json::json!({
+            "package": "ucc-rusted-1.0.0-1-x86_64.pkg.tar.zst",
+            "packageSha256": "/../../escaped",
+            "inputs": [],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let bad_sha_root = tmp.path().join("sysroot-bad-sha");
+    fs::create_dir_all(&bad_sha_root).unwrap();
+    let bad_sha_runner = RecordingRunner::default();
+    let mut bad_sha_mgr = DeploymentManager::new(&bad_sha_bundle, &bad_sha_root, &bad_sha_runner);
+    let err = bad_sha_mgr.install().unwrap_err();
+    assert!(err.contains("Invalid packageSha256"), "got {err}");
+    assert!(!bad_sha_root.join("var/lib/ucc/escaped").exists());
+    assert!(!bad_sha_root.join("var/lib/ucc/deployments").exists());
+
+    // 5) Tampered package bytes fail single-pass install() and clean up backup dir.
+    let bad_pkg_bundle = tmp.path().join("bundle-bad-pkg");
+    fs::create_dir_all(&bad_pkg_bundle).unwrap();
+    fs::write(
+        bad_pkg_bundle.join("ucc-rusted-1.0.0-1-x86_64.pkg.tar.zst"),
+        b"corrupted-pkg",
+    )
+    .unwrap();
+    fs::write(
+        bad_pkg_bundle.join("deployment.json"),
+        serde_json::to_string(&serde_json::json!({
+            "package": "ucc-rusted-1.0.0-1-x86_64.pkg.tar.zst",
+            "packageSha256": "0".repeat(64),
+            "inputs": [],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let bad_pkg_root = tmp.path().join("sysroot-bad-pkg");
+    fs::create_dir_all(&bad_pkg_root).unwrap();
+    let bad_pkg_runner = RecordingRunner::default();
+    bad_pkg_runner.push_reply("pacman", CmdOutput::fail(1, "not installed"));
+    let mut bad_pkg_mgr = DeploymentManager::new(&bad_pkg_bundle, &bad_pkg_root, &bad_pkg_runner);
+    let err = bad_pkg_mgr.install().unwrap_err();
+    assert!(err.contains("Package checksum mismatch"), "got {err}");
+    assert!(bad_pkg_mgr.state.is_none());
+    assert!(bad_pkg_mgr.backup.is_none());
+    let bad_pkg_deployments = bad_pkg_root.join("var/lib/ucc/deployments");
+    if bad_pkg_deployments.is_dir() {
+        assert_eq!(fs::read_dir(&bad_pkg_deployments).unwrap().count(), 0);
+    }
+    let bad_pkg_calls = bad_pkg_runner.calls.borrow();
+    assert!(!bad_pkg_calls
+        .iter()
+        .any(|(c, a, _)| c == "pacman" && a.iter().any(|x| x == "-U")));
+    assert!(!bad_pkg_calls.iter().any(|(c, _, _)| c == "systemctl"));
 }
 
 #[test]
@@ -475,7 +581,7 @@ fn desktop_transition_quiesce_activate_and_restore_follows_adr01() {
     runner.push_reply("systemctl", CmdOutput::ok("active\n")); // tuxedo-power.service active
     runner.push_reply("bash", CmdOutput::ok("")); // launch.sh
 
-    let mut transition = DesktopTransition::new(&state_dir, &home, &runner);
+    let mut transition = DesktopTransition::new(&state_dir, &home, &runner).without_user_unit_dir();
     transition.poll_interval = std::time::Duration::ZERO;
 
     let quiesced = transition.quiesce(&source).unwrap();
@@ -584,13 +690,33 @@ fn capture_gallery_verifies_all_pages_and_writes_manifest() {
 
 #[test]
 fn parser_check_rejects_duplicate_json_keys_and_passes_on_repo() {
-    assert!(!find_duplicate_json_keys(r#"{"a": 1, "a": 2}"#)
-        .unwrap()
-        .is_empty());
-    assert!(
-        !find_duplicate_json_keys(r#"{"nested": [{"x": 1, "x": 2}]}"#)
-            .unwrap()
-            .is_empty()
+    assert_eq!(
+        find_duplicate_json_keys(r#"{"a": 1, "a": 2}"#).unwrap(),
+        vec!["a"]
+    );
+    assert_eq!(
+        find_duplicate_json_keys(r#"{"nested": [{"x": 1, "x": 2}]}"#).unwrap(),
+        vec!["nested[0].x"]
+    );
+    assert_eq!(
+        find_duplicate_json_keys(r#"{"first": {"k": 1}, "dup": 1, "dup": 2}"#).unwrap(),
+        vec!["dup"]
+    );
+    assert_eq!(
+        find_duplicate_json_keys(r#"{"a": [[{"x": 1, "x": 2}]]}"#).unwrap(),
+        vec!["a[0][0].x"]
+    );
+    assert_eq!(
+        find_duplicate_json_keys(r#"{"a": 1, "\u0061": 2}"#).unwrap(),
+        vec!["a"]
+    );
+    assert_eq!(
+        find_duplicate_json_keys(r#"{"\uD83D\uDE00": 1, "😀": 2}"#).unwrap(),
+        vec!["😀"]
+    );
+    assert_eq!(
+        find_duplicate_json_keys(r#"{"a": "x\"y\\", "a": "z"}"#).unwrap(),
+        vec!["a"]
     );
     assert!(
         find_duplicate_json_keys(r#"{"a": {"x": 1}, "b": {"x": 2}}"#)
@@ -607,11 +733,22 @@ fn parser_check_rejects_duplicate_json_keys_and_passes_on_repo() {
         .parent()
         .unwrap()
         .to_path_buf();
-    let sbom = r#"{"bomFormat":"CycloneDX","specVersion":"1.5","metadata":{"component":{"name":"ucc-rusted"}},"components":[{"purl":"pkg:cargo/ucc-core@0.0.1"}]}"#;
-    let report = run_parser_check(&repo_root, 6, sbom).unwrap();
-    assert_eq!(report.versions_matched, 6);
-    assert_eq!(report.json_files_checked, 11);
-    assert!(report.importer_self_test);
+    let _ = &repo_root;
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .arg("parser-check")
+        .output()
+        .expect("run xtask parser-check");
+    assert!(
+        out.status.success(),
+        "xtask parser-check failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("valid parser-check JSON");
+    assert_eq!(report["versions_matched"].as_u64(), Some(8));
+    assert_eq!(report["json_files_checked"].as_u64(), Some(11));
+    assert!(report["sbom_components"].as_u64().unwrap_or(0) > 0);
+    assert_eq!(report["importer_self_test"].as_bool(), Some(true));
 }
 
 #[test]
@@ -735,7 +872,7 @@ fn deployment_rejects_path_traversal_and_symlinks_and_installs_private_package_c
     install_runner.push_reply("pacman", CmdOutput::ok("installed")); // -U
     install_runner.push_reply("/usr/lib/ucc/ucc-import-check", CmdOutput::ok(""));
     install_runner.push_reply("systemd-analyze", CmdOutput::ok(""));
-    for _ in 0..7 {
+    for _ in 0..8 {
         install_runner.push_reply("systemctl", CmdOutput::ok(""));
     }
     install_runner.push_reply("busctl", CmdOutput::ok("b true\n"));
@@ -798,6 +935,80 @@ fn deployment_rejects_path_traversal_and_symlinks_and_installs_private_package_c
         ],
         "pacman -U must install from the private 0700 backup copy, not the untrusted bundle"
     );
+
+    let expected_private_caps = backup.join("capabilities.json");
+    assert!(
+        expected_private_caps.is_file(),
+        "private capabilities.json copy must exist inside backup dir"
+    );
+    assert_eq!(fs::read(&expected_private_caps).unwrap(), b"{}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let caps_mode = fs::metadata(&expected_private_caps)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            caps_mode, 0o600,
+            "private capabilities.json copy must be mode 0600"
+        );
+    }
+    let import_check = install_runner
+        .calls()
+        .into_iter()
+        .find(|(prog, _, _)| prog == "/usr/lib/ucc/ucc-import-check")
+        .expect("ucc-import-check call recorded");
+    assert_eq!(
+        import_check.1,
+        vec![
+            "/etc/ucc/settings".to_string(),
+            expected_private_caps.display().to_string(),
+        ],
+        "ucc-import-check must read the private 0600 capabilities.json copy inside backup"
+    );
+
+    // Reject symlinked capabilities.json and deployment.json without invoking pacman -U.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let sym_caps_bundle = tmp.path().join("bundle-sym-caps");
+        fs::create_dir_all(&sym_caps_bundle).unwrap();
+        fs::write(sym_caps_bundle.join(pkg_name), pkg_bytes).unwrap();
+        let outside_caps = tmp.path().join("outside-caps.json");
+        fs::write(&outside_caps, b"{}").unwrap();
+        symlink(&outside_caps, sym_caps_bundle.join("capabilities.json")).unwrap();
+        fs::write(
+            sym_caps_bundle.join("deployment.json"),
+            serde_json::to_string_pretty(&json!({
+                "package": pkg_name,
+                "packageSha256": xtask::sha256_hex(pkg_bytes),
+                "inputs": [],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let sym_root = tmp.path().join("sysroot-sym-caps");
+        fs::create_dir_all(&sym_root).unwrap();
+        let sym_runner = RecordingRunner::default();
+        sym_runner.push_reply("pacman", CmdOutput::fail(1, "not installed"));
+        let mut sym_mgr = DeploymentManager::new(&sym_caps_bundle, &sym_root, &sym_runner);
+        let err = sym_mgr.install().unwrap_err();
+        assert!(err.contains("capabilities.json"), "got {err}");
+        assert!(!sym_runner
+            .calls()
+            .iter()
+            .any(|(p, a, _)| p == "pacman" && a.iter().any(|x| x == "-U")));
+
+        let sym_manifest_bundle = tmp.path().join("bundle-sym-manifest");
+        fs::create_dir_all(&sym_manifest_bundle).unwrap();
+        symlink(&outside_caps, sym_manifest_bundle.join("deployment.json")).unwrap();
+        let sym_manifest_runner = RecordingRunner::default();
+        let sym_manifest_mgr =
+            DeploymentManager::new(&sym_manifest_bundle, &sym_root, &sym_manifest_runner);
+        assert!(sym_manifest_mgr.verify_bundle().is_err());
+    }
 }
 
 #[test]
@@ -864,8 +1075,9 @@ fn prepare_deployment_uses_offline_manifest_and_rust_import_check_fallback() {
         .iter()
         .find(|(prog, _, _)| prog.ends_with("ucc-import-check"))
         .expect("ucc-import-check call recorded");
-    assert!(
-        !import_call.0.contains("/build/bin/ucc-import-check"),
+    assert_ne!(
+        Path::new(&import_call.0),
+        args.build_dir.join("bin/ucc-import-check"),
         "expected Rust ucc-import-check fallback, got: {}",
         import_call.0
     );
@@ -889,4 +1101,288 @@ fn prepare_deployment_uses_offline_manifest_and_rust_import_check_fallback() {
     assert!(pkginfo.contains("depend = qt6-charts"));
     assert!(pkginfo.contains("depend = libxcb"));
     assert!(!pkginfo.contains("depend = qt6-connectivity"));
+}
+
+#[test]
+fn desktop_transition_activate_rolls_back_on_restart_failure_and_poll_timeout() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let source = tmp.path().join("old-tcc");
+    let unit_dir = tmp.path().join("usr/lib/systemd/user");
+    let prefs = tmp.path().join("desktop-preferences.json");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&source).unwrap();
+    fs::create_dir_all(&unit_dir).unwrap();
+    for unit in DESKTOP_ACTIVATE_UNITS {
+        fs::write(unit_dir.join(unit), "[Unit]\nDescription=Test\n").unwrap();
+    }
+    fs::write(&prefs, r#"{"theme":"auto","startMinimized":false}"#).unwrap();
+
+    let state_restart_fail = tmp.path().join("state-restart-fail");
+    let r1 = RecordingRunner::default();
+    r1.push_reply("systemctl", CmdOutput::ok("[]"));
+    r1.push_reply("systemctl", CmdOutput::ok("active\n"));
+    r1.push_reply("/usr/bin/ucc-gui", CmdOutput::ok(""));
+    r1.push_reply("systemctl", CmdOutput::ok(""));
+    r1.push_reply("systemctl", CmdOutput::ok(""));
+    r1.push_reply("systemctl", CmdOutput::fail(1, "restart boom"));
+
+    let mut t1 =
+        DesktopTransition::new(&state_restart_fail, &home, &r1).with_user_unit_dir(&unit_dir);
+    t1.poll_attempts = 1;
+    t1.poll_interval = std::time::Duration::ZERO;
+    t1.quiesce(&source).unwrap();
+    assert!(t1.activate(&prefs).is_err());
+
+    let c1 = r1.calls();
+    let first_unit = DESKTOP_ACTIVATE_UNITS[0];
+    assert!(
+        c1.iter()
+            .any(|(p, a, _)| p == "systemctl" && a == &["--user", "stop", first_unit]),
+        "failed restart must roll back with stop {first_unit}: {c1:?}"
+    );
+    assert!(
+        c1.iter()
+            .any(|(p, a, _)| p == "systemctl" && a == &["--user", "disable", first_unit]),
+        "failed restart must roll back with disable {first_unit}: {c1:?}"
+    );
+
+    let state_timeout = tmp.path().join("state-timeout");
+    let r2 = RecordingRunner::default();
+    r2.push_reply("systemctl", CmdOutput::ok("[]"));
+    r2.push_reply("systemctl", CmdOutput::ok("active\n"));
+    r2.push_reply("/usr/bin/ucc-gui", CmdOutput::ok(""));
+    r2.push_reply("systemctl", CmdOutput::ok(""));
+    for _ in DESKTOP_ACTIVATE_UNITS {
+        r2.push_reply("systemctl", CmdOutput::ok(""));
+        r2.push_reply("systemctl", CmdOutput::ok(""));
+    }
+    r2.push_reply("systemctl", CmdOutput::fail(3, "inactive"));
+
+    let mut t2 = DesktopTransition::new(&state_timeout, &home, &r2).with_user_unit_dir(&unit_dir);
+    t2.poll_attempts = 1;
+    t2.poll_interval = std::time::Duration::ZERO;
+    t2.quiesce(&source).unwrap();
+    let err = t2.activate(&prefs).unwrap_err();
+    assert!(
+        err.contains("failed to start"),
+        "expected poll timeout error, got: {err}"
+    );
+
+    let c2 = r2.calls();
+    for unit in DESKTOP_ACTIVATE_UNITS {
+        assert!(
+            c2.iter()
+                .any(|(p, a, _)| p == "systemctl" && a == &["--user", "stop", unit]),
+            "poll timeout must stop {unit}: {c2:?}"
+        );
+        assert!(
+            c2.iter()
+                .any(|(p, a, _)| p == "systemctl" && a == &["--user", "disable", unit]),
+            "poll timeout must disable {unit}: {c2:?}"
+        );
+    }
+}
+
+#[test]
+fn deployment_skips_absent_legacy_units_and_retries_partial_rollback_idempotently() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("sysroot");
+    fs::create_dir_all(root.join("etc")).unwrap();
+
+    let input_file = root.join("home/user/config.json");
+    fs::create_dir_all(input_file.parent().unwrap()).unwrap();
+    fs::write(&input_file, b"{\"ok\":true}").unwrap();
+
+    let bundle = tmp.path().join("bundle");
+    fs::create_dir_all(&bundle).unwrap();
+    let pkg_bytes = b"pkg-fresh-host";
+    let pkg_name = "ucc-rusted-1.0.0-1-x86_64.pkg.tar.zst";
+    fs::write(bundle.join(pkg_name), pkg_bytes).unwrap();
+    fs::write(bundle.join("capabilities.json"), b"{}").unwrap();
+    fs::write(
+        bundle.join("deployment.json"),
+        serde_json::to_string_pretty(&json!({
+            "package": pkg_name,
+            "packageSha256": sha256_hex(pkg_bytes),
+            "inputs": [{ "path": "/home/user/config.json", "sha256": sha256_hex(b"{\"ok\":true}") }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let runner = RecordingRunner::default();
+    runner.push_reply("pacman", CmdOutput::fail(1, "not installed"));
+    for _ in 0..5 {
+        runner.push_reply("systemctl", CmdOutput::ok("inactive\n"));
+        runner.push_reply("systemctl", CmdOutput::ok("not-found\n"));
+    }
+    runner.push_reply("pacman", CmdOutput::ok("installed"));
+    runner.push_reply("/usr/lib/ucc/ucc-import-check", CmdOutput::ok(""));
+    runner.push_reply("systemd-analyze", CmdOutput::ok(""));
+    for _ in 0..5 {
+        runner.push_reply("systemctl", CmdOutput::ok(""));
+    }
+    runner.push_reply("busctl", CmdOutput::ok("b true\n"));
+    runner.push_reply(
+        "ucc-cli",
+        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"Balanced"}"#),
+    );
+    runner.push_reply("systemctl", CmdOutput::ok("active\n"));
+    runner.push_reply(
+        "ucc-cli",
+        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"Balanced"}"#),
+    );
+    runner.push_reply("/usr/lib/ucc/ucc-sleep", CmdOutput::ok(""));
+    runner.push_reply("/usr/lib/ucc/ucc-sleep", CmdOutput::ok(""));
+    runner.push_reply("busctl", CmdOutput::ok("b true\n"));
+    runner.push_reply(
+        "ucc-cli",
+        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"Balanced"}"#),
+    );
+    runner.push_reply("systemctl", CmdOutput::ok("active\n"));
+    runner.push_reply(
+        "ucc-cli",
+        CmdOutput::ok(r#"{"current_mode":"ac","manual_mode":"Balanced"}"#),
+    );
+
+    let mut mgr = DeploymentManager::new(&bundle, &root, &runner);
+    let backup = mgr.install().expect("fresh-host install succeeds");
+    assert!(
+        !runner.calls().iter().any(|(prog, args, _)| {
+            prog == "systemctl"
+                && matches!(args.first().map(String::as_str), Some("stop" | "disable"))
+        }),
+        "fresh-host install must not stop/disable absent legacy units"
+    );
+
+    fs::create_dir_all(backup.join("etc/ucc")).unwrap();
+    fs::write(backup.join("etc/ucc/settings"), b"{\"v\":1}").unwrap();
+    fs::create_dir_all(backup.join("retired-ucc-settings")).unwrap();
+    fs::write(backup.join("retired-ucc-settings/marker"), b"keep").unwrap();
+    fs::create_dir_all(root.join("etc/ucc")).unwrap();
+    fs::write(root.join("etc/ucc/settings"), b"{\"v\":2}").unwrap();
+
+    let rb_runner = RecordingRunner::default();
+    rb_runner.push_reply("pacman", CmdOutput::fail(1, "not installed"));
+    let mut rb_mgr = DeploymentManager::from_backup(&backup, &root, &rb_runner).unwrap();
+    rb_mgr
+        .rollback()
+        .expect("idempotent rollback retry succeeds");
+
+    assert!(!rb_runner
+        .calls()
+        .iter()
+        .any(|(prog, args, _)| prog == "pacman" && args.first().map(String::as_str) == Some("-R")));
+    assert_eq!(
+        fs::read(backup.join("retired-ucc-settings/marker")).unwrap(),
+        b"keep"
+    );
+    assert_eq!(
+        fs::read(root.join("etc/ucc/settings")).unwrap(),
+        b"{\"v\":1}"
+    );
+    assert!(!rb_mgr.state.as_ref().unwrap().package_installed);
+    assert_eq!(rb_mgr.state.as_ref().unwrap().phase, "rolled-back");
+}
+
+#[cfg(unix)]
+#[test]
+fn deployment_and_desktop_restore_reject_fifo_without_blocking() {
+    use std::process::Command;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let tmp = TempDir::new().unwrap();
+    let sysroot = tmp.path().join("sysroot");
+    fs::create_dir_all(sysroot.join("home/user")).unwrap();
+    let fifo_path = sysroot.join("home/user/evil.fifo");
+    let status = Command::new("mkfifo")
+        .arg(&fifo_path)
+        .status()
+        .expect("mkfifo should be available on unix");
+    assert!(status.success(), "mkfifo failed");
+
+    let bundle = tmp.path().join("bundle");
+    fs::create_dir_all(&bundle).unwrap();
+    let pkg_path = bundle.join("ucc-rusted-1.0.0-1-x86_64.pkg.tar.zst");
+    fs::write(&pkg_path, b"pkg-bytes").unwrap();
+    let pkg_sha = xtask::sha256_hex(b"pkg-bytes");
+    fs::write(
+        bundle.join("deployment.json"),
+        serde_json::to_string_pretty(&json!({
+            "package": "ucc-rusted-1.0.0-1-x86_64.pkg.tar.zst",
+            "packageSha256": pkg_sha,
+            "inputs": [{
+                "path": "/home/user/evil.fifo",
+                "sha256": "0".repeat(64),
+            }],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let (tx, rx) = mpsc::channel();
+    let bundle_clone = bundle.clone();
+    let sysroot_clone = sysroot.clone();
+    std::thread::spawn(move || {
+        let runner = RecordingRunner::default();
+        let mgr = DeploymentManager::new(&bundle_clone, &sysroot_clone, &runner);
+        let res = mgr.verify_bundle();
+        let _ = tx.send(res);
+    });
+
+    let err = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("verify_bundle blocked on FIFO (O_NONBLOCK regression)")
+        .expect_err("FIFO input must be rejected");
+    assert!(
+        err.contains("non-regular"),
+        "expected non-regular file rejection for FIFO, got: {err}"
+    );
+
+    // Exercise DesktopTransition::restore() directly, which enters copy_regular_file_atomic() ->
+    // open_regular_file_nofollow() without a prior symlink_metadata().is_file() check and
+    // relies on O_NONBLOCK to avoid blocking indefinitely on a FIFO.
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let state_dir = tmp.path().join("nested/state");
+    let rel = ".config/autostart/control-center.desktop";
+    let state_fifo = state_dir.join("files").join(rel);
+    fs::create_dir_all(state_fifo.parent().unwrap()).unwrap();
+    let fifo_status = Command::new("mkfifo")
+        .arg(&state_fifo)
+        .status()
+        .expect("mkfifo should be available on unix");
+    assert!(fifo_status.success(), "mkfifo for restore state failed");
+    fs::write(
+        state_dir.join("state.json"),
+        serde_json::to_string_pretty(&json!({
+            "phase": "quiesced",
+            "source": tmp.path().display().to_string(),
+            "oldUnits": [],
+            "files": { rel: true }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let (tx2, rx2) = mpsc::channel();
+    let state_dir_clone = state_dir.clone();
+    let home_clone = home.clone();
+    std::thread::spawn(move || {
+        let runner = RecordingRunner::default();
+        let transition =
+            DesktopTransition::new(&state_dir_clone, &home_clone, &runner).without_user_unit_dir();
+        let _ = tx2.send(transition.restore());
+    });
+
+    let restore_err = rx2
+        .recv_timeout(Duration::from_secs(2))
+        .expect("DesktopTransition::restore blocked on FIFO (O_NONBLOCK regression)")
+        .expect_err("FIFO in restore state must be rejected");
+    assert!(
+        restore_err.contains("non-regular"),
+        "expected non-regular file rejection from restore(), got: {restore_err}"
+    );
 }

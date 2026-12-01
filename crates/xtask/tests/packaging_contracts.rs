@@ -15,6 +15,10 @@ fn t_pkg_02_xtask_hygiene_and_pinned_toolchain() {
         !toolchain.contains("channel = \"stable\""),
         "rust-toolchain.toml must pin an exact Rust version rather than floating 'stable':\n{toolchain}"
     );
+    assert!(
+        toolchain.contains("profile = \"minimal\""),
+        "rust-toolchain.toml should use profile = \"minimal\" to skip downloading rust-docs"
+    );
 
     let xtask_src = std::fs::read_to_string(root.join("crates/xtask/src/main.rs")).unwrap();
     assert!(
@@ -75,11 +79,24 @@ fn t_pkg_04_packaging_manifests_consistent() {
         deb_rules.contains("cargo"),
         "debian/rules must build Rust workspace binaries"
     );
+    assert!(
+        !deb_rules.contains("dh_installsystemd --name=uccd"),
+        "debian/rules must pass unit filenames (uccd.service) rather than --name=uccd"
+    );
 
     let spec = std::fs::read_to_string(root.join("ucc.spec")).unwrap();
     assert!(
         spec.contains("cargo") && spec.contains("ucc-hardware") && spec.contains("ucc-sleep"),
         "ucc.spec must build Rust components and package ucc-hardware/ucc-sleep helpers"
+    );
+    assert!(
+        spec.contains("if [ -d /run/systemd/system ]; then") && !spec.contains("systemctl daemon-reload"),
+        "ucc.spec %post must guard dbus reload on /run/systemd/system and omit redundant manual daemon-reload"
+    );
+    let arch_install = std::fs::read_to_string(root.join("ucc.install")).unwrap();
+    assert!(
+        arch_install.contains("systemctl disable --no-reload"),
+        "ucc.install must pass --no-reload on intermediate systemctl disable calls"
     );
 
     let nix = std::fs::read_to_string(root.join("package.nix")).unwrap();
@@ -89,6 +106,25 @@ fn t_pkg_04_packaging_manifests_consistent() {
             !nix.contains("for svc in uccd-pre-sleep.service uccd-sleep.service; do")
                 || !nix.contains("--replace-fail \"/usr/bin/systemctl\""),
             "package.nix postFixup runs --replace-fail \"/usr/bin/systemctl\" on uccd-sleep.service where that string does not exist"
+        );
+    }
+    assert!(
+        !nix.contains("wrapProgram $out/bin/uccd") && !nix.contains("wrapProgram \"$out/bin/uccd\""),
+        "package.nix must keep $out/bin/uccd unwrapped so /proc/<pid>/comm stays 'uccd' for uccd --stop"
+    );
+    for required_nix in [
+        "--exclude xtask",
+        "uccd ucc-cli ucc-desktop-tray ucc-session-agent",
+        "ucc-hardware ucc-sleep ucc-import-check",
+        "ucc-cli.1",
+        "completions bash",
+        "docs/BUILDING.md",
+        "docs/COMPARISON.md",
+        "docs/TESTING.md",
+    ] {
+        assert!(
+            nix.contains(required_nix),
+            "package.nix missing required build/install contract: {required_nix}"
         );
     }
 
@@ -108,11 +144,83 @@ fn t_pkg_08_systemd_units_and_hardware_helper_dmi_gate() {
         "uccd.service ExecStopPost must use '-' prefix so unsupported laptops don't mark unit failed"
     );
 
+    assert!(
+        uccd_svc.contains("ReadOnlyPaths=-/proc/sys -/proc/sysrq-trigger -/sys/firmware"),
+        "uccd.service ReadOnlyPaths must prefix paths with '-' to ignore ENOENT on minimal kernels"
+    );
+    assert!(
+        uccd_svc.contains("RestrictAddressFamilies=AF_UNIX AF_NETLINK"),
+        "uccd.service must restrict address families to AF_UNIX AF_NETLINK"
+    );
+
     let sleep_svc = std::fs::read_to_string(root.join("uccd/uccd-sleep.service")).unwrap();
     assert!(
         sleep_svc.contains("After=dbus.service"),
         "uccd-sleep.service must order After=dbus.service"
     );
+    assert!(
+        sleep_svc.contains("ReadOnlyPaths=-/proc/sys -/proc/sysrq-trigger -/sys/firmware"),
+        "uccd-sleep.service ReadOnlyPaths must prefix paths with '-' to ignore ENOENT"
+    );
+    assert!(
+        sleep_svc.contains("RestrictAddressFamilies=AF_UNIX"),
+        "uccd-sleep.service must restrict address families to AF_UNIX"
+    );
+
+    let nixos_mod = std::fs::read_to_string(root.join("nix/nixos-module.nix")).unwrap();
+    let uccd_idx = nixos_mod
+        .find("systemd.services.uccd = {")
+        .expect("nix/nixos-module.nix missing systemd.services.uccd");
+    let sleep_idx = nixos_mod
+        .find("systemd.services.uccd-sleep =")
+        .expect("nix/nixos-module.nix missing systemd.services.uccd-sleep");
+    let nix_uccd = &nixos_mod[uccd_idx..sleep_idx];
+    let nix_sleep = &nixos_mod[sleep_idx..];
+
+    for required in [
+        "ConfigurationDirectory = \"ucc\";",
+        "\"-/proc/sys\"",
+        "\"-/proc/sysrq-trigger\"",
+        "\"-/sys/firmware\"",
+        "\"AF_UNIX\"",
+        "\"AF_NETLINK\"",
+    ] {
+        assert!(
+            nix_uccd.contains(required),
+            "nix/nixos-module.nix systemd.services.uccd missing synced directive: {required}"
+        );
+    }
+    for required in [
+        "after = [ \"dbus.service\" ];",
+        "\"-/proc/sys\"",
+        "\"-/proc/sysrq-trigger\"",
+        "\"-/sys/firmware\"",
+        "RestrictAddressFamilies = [ \"AF_UNIX\" ];",
+    ] {
+        assert!(
+            nix_sleep.contains(required),
+            "nix/nixos-module.nix systemd.services.uccd-sleep missing synced directive: {required}"
+        );
+    }
+    assert!(
+        !nixos_mod.contains("systemd.user.units"),
+        "nix/nixos-module.nix must not use non-existent systemd.user.units.<name>.source option"
+    );
+    assert!(
+        !nixos_mod.contains("uccdToolsPath"),
+        "nix/nixos-module.nix must not pin unused legacy uccdToolsPath into uccd.service PATH"
+    );
+    for user_unit in [
+        "systemd.packages = [",
+        "pkgs.linkFarm \"ucc-user-units\"",
+        "lib/systemd/user/ucc-desktop-tray.service",
+        "lib/systemd/user/ucc-session-agent.service",
+    ] {
+        assert!(
+            nixos_mod.contains(user_unit),
+            "nix/nixos-module.nix missing user unit packaging entry: {user_unit}"
+        );
+    }
 
     // Legacy C++ hardware-helper is removed in M13.7; Rust ucc-hardware must not restrict --fan-auto to one personal laptop DMI
     assert!(
@@ -132,6 +240,30 @@ fn t_pkg_08_systemd_units_and_hardware_helper_dmi_gate() {
                 .contains("ucc-hardware"),
         "Rust workspace must provide ucc-hardware binary (ISSUE-04)"
     );
+
+    let tray_svc =
+        std::fs::read_to_string(root.join("packaging/systemd/ucc-desktop-tray.service")).unwrap();
+    let forbidden_keys = [
+        "PrivateTmp",
+        "NoNewPrivileges",
+        "LockPersonality",
+        "RestrictNamespaces",
+    ];
+    for line in tray_svc.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some((key, val)) = line.split_once('=') {
+            let key = key.trim();
+            if forbidden_keys.contains(&key) {
+                let norm = val.trim().to_ascii_lowercase();
+                assert!(
+                    matches!(norm.as_str(), "no" | "false" | "0" | "off"),
+                    "ucc-desktop-tray.service must not enable {key}={val} (breaks child ucc-gui X11/pkexec/Flatpak)"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -193,6 +325,7 @@ fn t_client_01_cpp_libucc_dbus_bool_methods_use_call_method_bool() {
 #[test]
 fn dist_stages_all_runtime_binaries_from_cargo_target_dir() {
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
 
@@ -211,9 +344,10 @@ fn dist_stages_all_runtime_binaries_from_cargo_target_dir() {
         ("ucc-import-check", "lib/ucc"),
     ];
     let create_executable = |name: &str| {
-        let file = bins.join(name);
+        let file = bins.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
         fs::write(&file, name).unwrap();
-        fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
     };
     let run = || {
         Command::new(env!("CARGO_BIN_EXE_xtask"))
@@ -239,8 +373,11 @@ fn dist_stages_all_runtime_binaries_from_cargo_target_dir() {
         String::from_utf8_lossy(&complete.stderr)
     );
     for (name, subdir) in expected {
-        let file = dest.join(subdir).join(name);
+        let file = dest
+            .join(subdir)
+            .join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
         assert_eq!(fs::read_to_string(&file).unwrap(), name);
+        #[cfg(unix)]
         assert_ne!(file.metadata().unwrap().permissions().mode() & 0o111, 0);
     }
     assert!(dest.join("share/man/man1/ucc-cli.1").is_file());
@@ -251,10 +388,15 @@ fn dist_stages_all_runtime_binaries_from_cargo_target_dir() {
         "dist must stage non-empty share/man/man8/uccd.8"
     );
     assert!(dest.join("lib/systemd/system/uccd.service").is_file());
+    #[cfg(unix)]
     assert_eq!(
         fs::read_link(dest.join("lib/systemd/system/uccd-pre-sleep.service")).unwrap(),
         PathBuf::from("uccd-sleep.service")
     );
+    #[cfg(not(unix))]
+    assert!(dest
+        .join("lib/systemd/system/uccd-pre-sleep.service")
+        .is_file());
 }
 
 #[test]
@@ -395,6 +537,59 @@ fn t_pkg_09_gui_ldd_invariant_script_and_ci_wiring() {
         build_yml.contains("scripts/check_gui_ldd.sh"),
         ".github/workflows/build.yml must invoke scripts/check_gui_ldd.sh in CI"
     );
+    assert!(
+        script.contains("[[ \"$ldd_out\" =~ $pattern ]]") && script.contains("[ \"$rc\" -eq 2 ]"),
+        "scripts/check_gui_ldd.sh must use pure-Bash fail-closed regex matching"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::process::Command;
+        let ok = Command::new("bash")
+            .arg(&script_path)
+            .env(
+                "UCC_LDD_OUTPUT",
+                "\tlibQt6Widgets.so.6 => /usr/lib/libQt6Widgets.so.6\n\tlibc.so.6 => /usr/lib/libc.so.6\n",
+            )
+            .output()
+            .expect("run check_gui_ldd.sh clean");
+        assert!(ok.status.success(), "clean ldd output must exit 0");
+
+        let empty = Command::new("bash")
+            .arg(&script_path)
+            .env("UCC_LDD_OUTPUT", "   \n\t  ")
+            .output()
+            .expect("run check_gui_ldd.sh empty");
+        assert_eq!(
+            empty.status.code(),
+            Some(1),
+            "whitespace-only ldd output must exit 1"
+        );
+
+        for bad_line in [
+            "\tlibfoo.so.1 => not found",
+            "\tlibKF6WidgetsAddons.so.6 => /usr/lib/libKF6WidgetsAddons.so.6",
+            "\tlibQt6Qml.so.6 => /usr/lib/libQt6Qml.so.6",
+            "\tlibQt6Quick.so.6 => /usr/lib/libQt6Quick.so.6",
+            "\tlibQt6Bluetooth.so.6 => /usr/lib/libQt6Bluetooth.so.6",
+            "\tlibucc-dbus.so => /usr/lib/libucc-dbus.so",
+            "\tlibucc-dbus-preview.so => /usr/lib/libucc-dbus-preview.so",
+        ] {
+            let bad = Command::new("bash")
+                .arg(&script_path)
+                .env(
+                    "UCC_LDD_OUTPUT",
+                    format!("\tlibc.so.6 => /usr/lib/libc.so.6\n{bad_line}\n"),
+                )
+                .output()
+                .expect("run check_gui_ldd.sh bad");
+            assert_eq!(
+                bad.status.code(),
+                Some(1),
+                "forbidden ldd line must exit 1: {bad_line}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -430,6 +625,8 @@ fn check_versions_cli_and_kernel_dkms_packaging_contracts() {
         "ucc.spec",
         "package.nix",
         "debian/changelog",
+        "kernel/uwcc-rs/dkms.conf",
+        "kernel/uwcc-rs/packaging/arch/PKGBUILD",
     ] {
         let expected_line = format!("{manifest}: {workspace_version}");
         assert!(

@@ -310,7 +310,7 @@ impl CoolerStateMachine {
     }
 
     pub fn on_connection_failure(&mut self) -> bool {
-        self.consecutive_failures += 1;
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
         if self.consecutive_failures >= FAST_RECONNECT_MAX_FAILURES {
             self.state = CoolerState::Failed;
             true // Trigger full scan / cache purge
@@ -339,7 +339,7 @@ impl CoolerStateMachine {
     }
 
     pub fn on_keepalive_missed(&mut self) -> bool {
-        self.missed_keepalives += 1;
+        self.missed_keepalives = self.missed_keepalives.saturating_add(1);
         if self.missed_keepalives >= KEEPALIVE_MISS_THRESHOLD {
             self.state = CoolerState::Disconnected;
             true // Declared dead, trigger reconnect
@@ -465,7 +465,7 @@ impl CoolerCommandQueue {
 
     /// Cancels all pending commands and invalidates any previously stamped generation.
     pub fn bump_generation(&mut self) -> u64 {
-        self.generation += 1;
+        self.generation = self.generation.wrapping_add(1);
         self.queue.clear();
         self.generation
     }
@@ -598,8 +598,7 @@ pub enum RgbTarget {
 
 fn from_core_pump_voltage(v: ucc_core::PumpVoltage) -> PumpVoltage {
     match v {
-        ucc_core::PumpVoltage::V11 => PumpVoltage::V11,
-        ucc_core::PumpVoltage::V12 => PumpVoltage::V12,
+        ucc_core::PumpVoltage::V11 | ucc_core::PumpVoltage::V12 => PumpVoltage::V11,
         ucc_core::PumpVoltage::V7 => PumpVoltage::V7,
         ucc_core::PumpVoltage::V8 => PumpVoltage::V8,
         ucc_core::PumpVoltage::Off => PumpVoltage::Off,
@@ -717,7 +716,11 @@ impl PumpStabilizer {
 
     /// Syncs the baseline voltage after an explicit Auto pump override and clears pending timers.
     pub fn sync_current(&mut self, voltage: PumpVoltage) {
-        self.current = Some(voltage);
+        let clamped = match voltage {
+            PumpVoltage::V12 => PumpVoltage::V11,
+            other => other,
+        };
+        self.current = Some(clamped);
         self.pending = None;
     }
 
@@ -770,11 +773,17 @@ impl PumpStabilizer {
         let filtered = match self.filtered_temp {
             None => raw_f,
             Some(prev) => {
-                let alpha = if raw_f >= prev {
-                    self.config.alpha_up.clamp(0.0, 1.0)
+                let (raw_alpha, fallback) = if raw_f >= prev {
+                    (self.config.alpha_up, PUMP_TEMP_ALPHA_UP)
                 } else {
-                    self.config.alpha_down.clamp(0.0, 1.0)
+                    (self.config.alpha_down, PUMP_TEMP_ALPHA_DOWN)
                 };
+                let alpha = if raw_alpha.is_finite() {
+                    raw_alpha
+                } else {
+                    fallback
+                }
+                .clamp(0.0, 1.0);
                 prev + alpha * (raw_f - prev)
             }
         };
@@ -1981,5 +1990,78 @@ mod review_regression_tests {
             queue.peek_ready_at(t1 + BLE_WRITE_GAP).map(|q| q.command),
             Some(CoolerCommand::FanSpeed(100))
         );
+    }
+
+    #[test]
+    fn from_core_pump_voltage_and_sync_current_clamp_v12_to_v11() {
+        assert_eq!(
+            from_core_pump_voltage(ucc_core::PumpVoltage::V12),
+            PumpVoltage::V11
+        );
+        assert_eq!(
+            from_core_pump_voltage(ucc_core::PumpVoltage::V11),
+            PumpVoltage::V11
+        );
+        assert_eq!(
+            from_core_pump_voltage(ucc_core::PumpVoltage::V8),
+            PumpVoltage::V8
+        );
+        assert_eq!(
+            from_core_pump_voltage(ucc_core::PumpVoltage::V7),
+            PumpVoltage::V7
+        );
+        assert_eq!(
+            from_core_pump_voltage(ucc_core::PumpVoltage::Off),
+            PumpVoltage::Off
+        );
+
+        let mut stab = PumpStabilizer::default();
+        stab.sync_current(PumpVoltage::V12);
+        assert_eq!(stab.current_voltage(), Some(PumpVoltage::V11));
+    }
+
+    #[test]
+    fn pump_stabilizer_non_finite_alpha_falls_back_safely() {
+        let profile = sample_three_tier_profile();
+        let t0 = Instant::now();
+
+        let mut stab = PumpStabilizer::new(PumpStabilizerConfig {
+            alpha_up: f64::NAN,
+            alpha_down: f64::INFINITY,
+            ..Default::default()
+        });
+        assert_eq!(stab.evaluate(&profile, 40, false, t0), PumpVoltage::V7);
+        assert_eq!(stab.filtered_temp(), Some(40.0));
+
+        // Rising step with NaN alpha_up falls back to PUMP_TEMP_ALPHA_UP.
+        let _ = stab.evaluate(&profile, 60, false, t0 + Duration::from_secs(1));
+        let rising = stab.filtered_temp().unwrap();
+        assert!(rising.is_finite());
+        assert!((rising - (40.0 + PUMP_TEMP_ALPHA_UP * 20.0)).abs() < 1e-9);
+
+        // Falling step with +inf alpha_down falls back to PUMP_TEMP_ALPHA_DOWN.
+        let _ = stab.evaluate(&profile, 30, false, t0 + Duration::from_secs(2));
+        let falling = stab.filtered_temp().unwrap();
+        assert!(falling.is_finite());
+        assert!((falling - (rising + PUMP_TEMP_ALPHA_DOWN * (30.0 - rising))).abs() < 1e-9);
+    }
+
+    #[test]
+    fn state_machine_and_queue_counters_do_not_overflow() {
+        let mut sm = CoolerStateMachine::new();
+        sm.consecutive_failures = u32::MAX;
+        assert!(sm.on_connection_failure());
+        assert_eq!(sm.consecutive_failures, u32::MAX);
+
+        sm.missed_keepalives = u32::MAX;
+        assert!(sm.on_keepalive_missed());
+        assert_eq!(sm.missed_keepalives, u32::MAX);
+
+        let mut q = CoolerCommandQueue {
+            generation: u64::MAX,
+            ..Default::default()
+        };
+        assert_eq!(q.bump_generation(), 0);
+        assert_eq!(q.generation(), 0);
     }
 }

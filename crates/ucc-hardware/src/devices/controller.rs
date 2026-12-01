@@ -2,7 +2,6 @@
 use super::whitelist::{is_valid_path, validate_settings_json};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,29 +19,55 @@ fn mode_key(mode: &str) -> Option<&'static str> {
     }
 }
 
+const NVIDIA_SMI_CANDIDATES: &[&str] = &[
+    "/usr/bin/nvidia-smi",
+    "/run/current-system/sw/bin/nvidia-smi",
+];
+const SYSTEMCTL_CANDIDATES: &[&str] = &[
+    "/usr/bin/systemctl",
+    "/bin/systemctl",
+    "/run/current-system/sw/bin/systemctl",
+];
+const IW_CANDIDATES: &[&str] = &[
+    "/usr/bin/iw",
+    "/usr/sbin/iw",
+    "/sbin/iw",
+    "/run/current-system/sw/bin/iw",
+    "/run/current-system/sw/sbin/iw",
+];
+
+fn trusted_program_candidates(program: &str) -> Option<&'static [&'static str]> {
+    match program {
+        "nvidia-smi" | "/usr/bin/nvidia-smi" | "/run/current-system/sw/bin/nvidia-smi" => {
+            Some(NVIDIA_SMI_CANDIDATES)
+        }
+        "systemctl"
+        | "/usr/bin/systemctl"
+        | "/bin/systemctl"
+        | "/run/current-system/sw/bin/systemctl" => Some(SYSTEMCTL_CANDIDATES),
+        "iw"
+        | "/usr/bin/iw"
+        | "/usr/sbin/iw"
+        | "/sbin/iw"
+        | "/run/current-system/sw/bin/iw"
+        | "/run/current-system/sw/sbin/iw" => Some(IW_CANDIDATES),
+        _ => None,
+    }
+}
+
 fn resolve_trusted_program(program: &str) -> Option<&'static str> {
     static NVIDIA_SMI: OnceLock<Option<&'static str>> = OnceLock::new();
     static SYSTEMCTL: OnceLock<Option<&'static str>> = OnceLock::new();
     static IW: OnceLock<Option<&'static str>> = OnceLock::new();
 
-    match program {
-        "nvidia-smi" | "/usr/bin/nvidia-smi" => *NVIDIA_SMI.get_or_init(|| {
-            Path::new("/usr/bin/nvidia-smi")
-                .exists()
-                .then_some("/usr/bin/nvidia-smi")
-        }),
-        "systemctl" | "/usr/bin/systemctl" | "/bin/systemctl" => *SYSTEMCTL.get_or_init(|| {
-            ["/usr/bin/systemctl", "/bin/systemctl"]
-                .into_iter()
-                .find(|p| Path::new(p).exists())
-        }),
-        "iw" | "/usr/bin/iw" | "/usr/sbin/iw" | "/sbin/iw" => *IW.get_or_init(|| {
-            ["/usr/bin/iw", "/usr/sbin/iw", "/sbin/iw"]
-                .into_iter()
-                .find(|p| Path::new(p).exists())
-        }),
-        _ => None,
-    }
+    let candidates = trusted_program_candidates(program)?;
+    let cache = match candidates[0] {
+        "/usr/bin/nvidia-smi" => &NVIDIA_SMI,
+        "/usr/bin/systemctl" => &SYSTEMCTL,
+        "/usr/bin/iw" => &IW,
+        _ => return None,
+    };
+    *cache.get_or_init(|| candidates.iter().copied().find(|p| Path::new(p).exists()))
 }
 
 pub fn default_process_runner() -> ProcessRunner {
@@ -96,6 +121,7 @@ pub struct PowerDeviceController {
     settings: RwLock<Arc<Value>>,
     status: RwLock<Value>,
     revision: AtomicU64,
+    apply_lock: std::sync::Mutex<()>,
 }
 
 impl Default for PowerDeviceController {
@@ -143,6 +169,7 @@ impl PowerDeviceController {
                 "devices": []
             })),
             revision: AtomicU64::new(0),
+            apply_lock: std::sync::Mutex::new(()),
         }
     }
 
@@ -225,6 +252,11 @@ impl PowerDeviceController {
         None
     }
 
+    fn path_exists(&self, path: &str) -> bool {
+        self.resolve_root_and_rel(path)
+            .is_some_and(|(root, rel)| root.exists(rel))
+    }
+
     pub fn read_file(&self, path: &str) -> String {
         if let Some((root, rel)) = self.resolve_root_and_rel(path) {
             root.read_string(rel).unwrap_or_default()
@@ -300,6 +332,7 @@ impl PowerDeviceController {
 
     /// Apply device, ASPM, Wi-Fi, and service policies for the given operational mode.
     pub fn apply(&self, mode: &str) {
+        let _guard = self.apply_lock.lock().unwrap_or_else(|e| e.into_inner());
         let Some(m_key) = mode_key(mode) else {
             return;
         };
@@ -356,7 +389,7 @@ impl PowerDeviceController {
                                     let rt_status = self.read_file(
                                         &parent.join("power/runtime_status").to_string_lossy(),
                                     );
-                                    if rt_status == "active" {
+                                    if matches!(rt_status.as_str(), "active" | "unsupported") {
                                         any_nvidia_active = true;
                                     }
                                     let mode_val =
@@ -381,7 +414,7 @@ impl PowerDeviceController {
             // Never invoke nvidia-smi -pm 0 while NVIDIA dGPU is already suspended in D3cold (`ISSUE-21`).
             if manage_nvidia
                 && (wake_nvidia || any_nvidia_active)
-                && self.proc_path.join("driver/nvidia/version").exists()
+                && self.path_exists("/proc/driver/nvidia/version")
             {
                 result["nvidiaPersistenceEnabled"] = json!(want_wake);
                 let pm_val = if want_wake { "1" } else { "0" };
@@ -487,28 +520,36 @@ impl PowerDeviceController {
 
         // 1. Enumerate PCI and USB devices
         for bus in &["pci", "usb"] {
-            let bus_dir = self.sys_path.join(format!("bus/{}/devices", bus));
-            if let Ok(entries) = fs::read_dir(bus_dir) {
-                for entry in entries.flatten() {
-                    let id = entry.file_name().to_string_lossy().to_string();
-                    let sysfs_path = format!("/sys/bus/{}/devices/{}/power/control", bus, id);
+            let bus_virtual = format!("/sys/bus/{}/devices", bus);
+            let entries = self
+                .resolve_root_and_rel(&bus_virtual)
+                .and_then(|(root, rel)| root.read_dir(rel).ok());
+            if let Some(entries) = entries {
+                for entry in entries {
+                    let Some(file_name) = entry.file_name() else {
+                        continue;
+                    };
+                    let id = file_name.to_string_lossy().to_string();
+                    let dev_prefix = format!("/sys/bus/{}/devices/{}", bus, id);
+                    let sysfs_path = format!("{}/power/control", dev_prefix);
 
                     if existing.contains(&sysfs_path) || !is_valid_path(bus, &sysfs_path) {
                         continue;
                     }
 
-                    let entry_path = entry.path();
-                    if !entry_path.join("power/control").exists() {
+                    if !self.path_exists(&sysfs_path) {
                         continue;
                     }
 
                     let name = if *bus == "usb" {
-                        let mfg = fs::read_to_string(entry_path.join("manufacturer"))
-                            .map(|s| s.trim().to_string())
-                            .unwrap_or_default();
-                        let prod = fs::read_to_string(entry_path.join("product"))
-                            .map(|s| s.trim().to_string())
-                            .unwrap_or_default();
+                        let mfg = self
+                            .read_file(&format!("{}/manufacturer", dev_prefix))
+                            .trim()
+                            .to_string();
+                        let prod = self
+                            .read_file(&format!("{}/product", dev_prefix))
+                            .trim()
+                            .to_string();
                         let combined = format!("{} {}", mfg, prod).trim().to_string();
                         if !combined.is_empty() {
                             combined
@@ -516,12 +557,14 @@ impl PowerDeviceController {
                             format!("usb {}", id)
                         }
                     } else {
-                        let vendor = fs::read_to_string(entry_path.join("vendor"))
-                            .map(|s| s.trim().to_string())
-                            .unwrap_or_default();
-                        let device = fs::read_to_string(entry_path.join("device"))
-                            .map(|s| s.trim().to_string())
-                            .unwrap_or_default();
+                        let vendor = self
+                            .read_file(&format!("{}/vendor", dev_prefix))
+                            .trim()
+                            .to_string();
+                        let device = self
+                            .read_file(&format!("{}/device", dev_prefix))
+                            .trim()
+                            .to_string();
                         format!("pci {} ({}:{})", id, vendor, device)
                     };
 
@@ -550,31 +593,37 @@ impl PowerDeviceController {
         }
 
         // 2. Enumerate Wi-Fi devices (validate against allowlist before inserting)
-        let net_dir = self.sys_path.join("class/net");
-        if let Ok(entries) = fs::read_dir(net_dir) {
-            for entry in entries.flatten() {
-                if entry.path().join("wireless").exists() {
-                    let iface = entry.file_name().to_string_lossy().to_string();
-                    if is_valid_path("wifi", &iface) {
-                        let name = format!("Wi-Fi power save ({})", iface);
-                        append_device(
-                            &mut existing,
-                            &mut devices,
-                            "wifi",
-                            &iface,
-                            &name,
-                            "off",
-                            "on",
-                        );
-                    }
+        let net_entries = self
+            .resolve_root_and_rel("/sys/class/net")
+            .and_then(|(root, rel)| root.read_dir(rel).ok());
+        if let Some(entries) = net_entries {
+            for entry in entries {
+                let Some(file_name) = entry.file_name() else {
+                    continue;
+                };
+                let iface = file_name.to_string_lossy().to_string();
+                if self.path_exists(&format!("/sys/class/net/{}/wireless", iface))
+                    && is_valid_path("wifi", &iface)
+                {
+                    let name = format!("Wi-Fi power save ({})", iface);
+                    append_device(
+                        &mut existing,
+                        &mut devices,
+                        "wifi",
+                        &iface,
+                        &name,
+                        "off",
+                        "on",
+                    );
                 }
             }
         }
 
         // 3. Enumerate nvidia-powerd service (skip if nvidia-powerd.service alias already registered)
-        if self.programs_path.join("nvidia-powerd").exists()
-            && !existing.contains("nvidia-powerd.service")
-        {
+        let has_nvidia_powerd = self.programs_path.join("nvidia-powerd").exists()
+            || (self.programs_path == Path::new("/usr/bin")
+                && Path::new("/run/current-system/sw/bin/nvidia-powerd").exists());
+        if has_nvidia_powerd && !existing.contains("nvidia-powerd.service") {
             append_device(
                 &mut existing,
                 &mut devices,
@@ -610,12 +659,177 @@ impl PowerDeviceController {
         ];
 
         for (name, path, ac, bat) in system_tunables {
-            if self.mapped_path(path).exists() {
+            if self.path_exists(path) {
                 append_device(&mut existing, &mut devices, "sys", path, name, ac, bat);
             }
         }
 
         config["devices"] = json!(devices);
         config
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    #[test]
+    fn trusted_program_candidates_include_nixos_paths() {
+        let nv = trusted_program_candidates("nvidia-smi").expect("nvidia-smi candidates");
+        assert!(nv.contains(&"/run/current-system/sw/bin/nvidia-smi"));
+        assert_eq!(
+            trusted_program_candidates("/run/current-system/sw/bin/nvidia-smi"),
+            Some(nv)
+        );
+
+        let sc = trusted_program_candidates("systemctl").expect("systemctl candidates");
+        assert!(sc.contains(&"/run/current-system/sw/bin/systemctl"));
+        assert_eq!(
+            trusted_program_candidates("/run/current-system/sw/bin/systemctl"),
+            Some(sc)
+        );
+
+        let iw = trusted_program_candidates("iw").expect("iw candidates");
+        assert!(iw.contains(&"/run/current-system/sw/bin/iw"));
+        assert!(iw.contains(&"/run/current-system/sw/sbin/iw"));
+        assert_eq!(
+            trusted_program_candidates("/run/current-system/sw/bin/iw"),
+            Some(iw)
+        );
+        assert_eq!(
+            trusted_program_candidates("/run/current-system/sw/sbin/iw"),
+            Some(iw)
+        );
+
+        assert!(trusted_program_candidates("/tmp/evil-nvidia-smi").is_none());
+        assert!(resolve_trusted_program("/tmp/evil-nvidia-smi").is_none());
+    }
+
+    #[test]
+    fn apply_calls_nvidia_smi_pm_0_when_runtime_status_is_unsupported() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sys = tmp.path().join("sys");
+        let proc = tmp.path().join("proc");
+        let bins = tmp.path().join("bin");
+
+        let gpu_dir = sys.join("bus/pci/devices/0000:01:00.0");
+        fs::create_dir_all(gpu_dir.join("power")).unwrap();
+        fs::write(gpu_dir.join("vendor"), "0x10de\n").unwrap();
+        fs::write(gpu_dir.join("class"), "0x030000\n").unwrap();
+        fs::write(gpu_dir.join("power/runtime_status"), "unsupported\n").unwrap();
+        fs::write(gpu_dir.join("power/control"), "on\n").unwrap();
+
+        fs::create_dir_all(proc.join("driver/nvidia")).unwrap();
+        fs::write(proc.join("driver/nvidia/version"), "550.54.14\n").unwrap();
+        fs::create_dir_all(&bins).unwrap();
+
+        type CmdLog = Vec<(String, Vec<String>)>;
+        let calls: Arc<Mutex<CmdLog>> = Arc::new(Mutex::new(Vec::new()));
+        let calls_clone = Arc::clone(&calls);
+        let runner: ProcessRunner = Arc::new(move |prog: &str, args: &[&str]| {
+            calls_clone.lock().unwrap().push((
+                prog.to_string(),
+                args.iter().map(|s| s.to_string()).collect(),
+            ));
+            true
+        });
+
+        let controller = PowerDeviceController::new(&sys, &proc, runner, &bins);
+        controller
+            .set_settings(json!({
+                "enabled": true,
+                "keepNvidiaAwake": false,
+                "cpu": {},
+                "devices": [{
+                    "type": "pci",
+                    "path": "/sys/bus/pci/devices/0000:01:00.0/power/control",
+                    "name": "NVIDIA dGPU",
+                    "ac_val": "on",
+                    "type_c_val": "auto",
+                    "bat_val": "auto"
+                }]
+            }))
+            .expect("valid settings");
+
+        controller.apply("bat");
+
+        let recorded = calls.lock().unwrap();
+        assert_eq!(
+            recorded.as_slice(),
+            &[(
+                "nvidia-smi".to_string(),
+                vec!["-pm".to_string(), "0".to_string()]
+            )]
+        );
+        assert_eq!(controller.status()["nvidiaPersistenceApplied"], json!(true));
+        assert_eq!(
+            controller.status()["nvidiaPersistenceEnabled"],
+            json!(false)
+        );
+
+        // Verify suspended dGPU still skips nvidia-smi -pm 0 (D3cold guard).
+        fs::write(gpu_dir.join("power/runtime_status"), "suspended\n").unwrap();
+        drop(recorded);
+        calls.lock().unwrap().clear();
+        controller.apply("bat");
+        assert!(calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn apply_serializes_concurrent_invocations() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sys = tmp.path().join("sys");
+        let proc = tmp.path().join("proc");
+        let bins = tmp.path().join("bin");
+        fs::create_dir_all(&sys).unwrap();
+        fs::create_dir_all(&proc).unwrap();
+        fs::create_dir_all(&bins).unwrap();
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let in_flight_c = Arc::clone(&in_flight);
+        let max_in_flight_c = Arc::clone(&max_in_flight);
+
+        let runner: ProcessRunner = Arc::new(move |_prog: &str, _args: &[&str]| {
+            let cur = in_flight_c.fetch_add(1, Ordering::SeqCst) + 1;
+            max_in_flight_c.fetch_max(cur, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(40));
+            in_flight_c.fetch_sub(1, Ordering::SeqCst);
+            true
+        });
+
+        let controller = Arc::new(PowerDeviceController::new(&sys, &proc, runner, &bins));
+        controller
+            .set_settings(json!({
+                "enabled": true,
+                "keepNvidiaAwake": false,
+                "cpu": {},
+                "devices": [{
+                    "type": "wifi",
+                    "path": "wlan0",
+                    "name": "Wi-Fi",
+                    "ac_val": "off",
+                    "type_c_val": "on",
+                    "bat_val": "on"
+                }]
+            }))
+            .expect("valid settings");
+
+        let c1 = Arc::clone(&controller);
+        let c2 = Arc::clone(&controller);
+        let t1 = std::thread::spawn(move || c1.apply("ac"));
+        let t2 = std::thread::spawn(move || c2.apply("bat"));
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        assert_eq!(
+            max_in_flight.load(Ordering::SeqCst),
+            1,
+            "PowerDeviceController::apply must serialize concurrent calls"
+        );
     }
 }

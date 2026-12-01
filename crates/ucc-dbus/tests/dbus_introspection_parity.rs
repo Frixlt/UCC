@@ -6,10 +6,10 @@ use zbus::{connection::Builder, fdo::IntrospectableProxy};
 
 #[tokio::test]
 async fn export_introspection() {
-    let name = "com.uniwill.uccd.v4_audit";
+    let name = format!("com.uniwill.uccd.v4_audit_{}", std::process::id());
     let conn = Builder::session()
         .unwrap()
-        .name(name)
+        .name(name.as_str())
         .unwrap()
         .build()
         .await
@@ -25,7 +25,7 @@ async fn export_introspection() {
     let mut xmls = Vec::new();
     for path in ["/com/uniwill/uccd", "/de/uniwill/uccd"] {
         let proxy = IntrospectableProxy::builder(&client)
-            .destination(name)
+            .destination(name.as_str())
             .unwrap()
             .path(path)
             .unwrap()
@@ -33,9 +33,52 @@ async fn export_introspection() {
             .await
             .unwrap();
         let xml = proxy.introspect().await.unwrap();
-        assert!(
-            xml.contains("interface name=\"com.uniwill.uccd\""),
-            "{path} introspection must expose com.uniwill.uccd"
+        fn extract_iface<'a>(xml: &'a str, iface: &str) -> &'a str {
+            let start_tag = format!("<interface name=\"{iface}\">");
+            let start = xml
+                .find(&start_tag)
+                .unwrap_or_else(|| panic!("Missing {iface} in introspection XML"));
+            let rest = &xml[start..];
+            let end = rest
+                .find("</interface>")
+                .expect("unterminated interface block");
+            &rest[..end + "</interface>".len()]
+        }
+        fn extract_names(block: &str, tag: &str) -> std::collections::BTreeSet<String> {
+            let needle = format!("<{tag} name=\"");
+            let mut out = std::collections::BTreeSet::new();
+            let mut rest = block;
+            while let Some(idx) = rest.find(&needle) {
+                rest = &rest[idx + needle.len()..];
+                let end = rest.find('"').expect("unterminated name attribute");
+                out.insert(rest[..end].to_string());
+                rest = &rest[end + 1..];
+            }
+            out
+        }
+        let primary_block = extract_iface(&xml, "com.uniwill.uccd");
+        let legacy_block = extract_iface(&xml, "de.uniwill.uccd");
+        let primary_methods = extract_names(primary_block, "method");
+        let legacy_methods = extract_names(legacy_block, "method");
+        let primary_signals = extract_names(primary_block, "signal");
+        let legacy_signals = extract_names(legacy_block, "signal");
+        assert_eq!(
+            primary_methods.len(),
+            130,
+            "{path} com.uniwill.uccd must expose 130 methods"
+        );
+        assert_eq!(
+            primary_signals.len(),
+            7,
+            "{path} com.uniwill.uccd must expose 7 signals"
+        );
+        assert_eq!(
+            primary_methods, legacy_methods,
+            "{path} com.uniwill.uccd and de.uniwill.uccd methods must match 1-to-1"
+        );
+        assert_eq!(
+            primary_signals, legacy_signals,
+            "{path} com.uniwill.uccd and de.uniwill.uccd signals must match 1-to-1"
         );
         xmls.push(xml);
     }

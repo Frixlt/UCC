@@ -18,11 +18,14 @@ pub(crate) const UWCC_GPU_POWER_OP_BASE_TGP: u32 = 1;
 /// `UWCC_IOC_GPU_POWER` op: NVIDIA NPCF Dynamic Boost (`PWDB`).
 pub(crate) const UWCC_GPU_POWER_OP_DYNAMIC_BOOST: u32 = 2;
 
-/// Maximum permitted Base TGP watt value for `PWBT`.
-pub(crate) const UWCC_PWBT_MAX_WATTS: u32 = 300;
+/// Maximum permitted `PWBT` value in `1/8 W` units (`300 W * 8 = 2400`, matches `NPCF.ACBT`).
+pub(crate) const UWCC_PWBT_MAX_WATTS: u32 = 2400;
 
-/// Maximum permitted Dynamic Boost watt value for `PWDB`.
-pub(crate) const UWCC_PWDB_MAX_WATTS: u32 = 100;
+/// Maximum permitted `PWDB` value in `1/8 W` units (`100 W * 8 = 800`, matches `NPCF.AMAT`).
+pub(crate) const UWCC_PWDB_MAX_WATTS: u32 = 800;
+
+/// Maximum raw PWM duty value for IT5571 hardware `DCR2`/`DCR7` (`0x1804`/`0x1809`, `CTR = 200`).
+pub(crate) const UWCC_FAN_DUTY_MAX_RAW: u8 = 200;
 
 /// Minimum valid BIOS MUX boot mode (`MXDM`).
 pub(crate) const UWCC_MUX_MODE_MIN: u32 = 1;
@@ -108,8 +111,9 @@ pub(crate) const fn is_valid_ec_write_addr(addr: u16) -> bool {
         // Battery charge threshold (0x07B9 CHARGE_CTRL), priority (0x07CC CHARGE_PRIO),
         // and lower charge threshold (0x07D0 CHARGE_LIMIT_DOWN)
         0x07B9 | 0x07CC | 0x07D0 => true,
-        // Battery-mode lightbar control & RGB registers (0x07E2..=0x07E5)
-        0x07E2..=0x07E5 => true,
+        // Battery-mode lightbar control & RGB registers (0x07E2..=0x07E5) and
+        // AC-replug shadow of CUME (0x07E8, RMW BIT(5) = 0x20)
+        0x07E2..=0x07E5 | 0x07E8 => true,
         // RamFan 1.5 96-byte 16-point CPU/GPU curve tables + factory table handshake (0x0F5D..=0x0F5F)
         0x0F00..=0x0F5F => true,
         // Legacy Uniwill CPU/GPU fan duty registers
@@ -136,8 +140,15 @@ pub(crate) const fn ec_write_mask(addr: u16) -> u8 {
         0x0743 => 0x07,
         // ONLY BIT(4) Fn Lock.
         0x074E => 0x10,
-        // BIT(6) touchpad toggle + BIT(5..4) battery mode; preserve BIT(3) & BIT(1) OVERBOOST_DYN_TEMP_OFF.
-        0x07A6 => 0x70,
+        // ONLY BIT(7..4) (UFME/BOOST/HIGH/TBME); preserve BIT(3..0) against concurrent EC RMW.
+        0x0751 => 0xF0,
+        // ONLY BIT(4) USB Sleep Charging + BIT(0) WinLock trigger; preserve active EC trigger flags BIT(7,5,3,2,1).
+        0x0767 => 0x11,
+        // ONLY BIT(4) lid logo commit trigger; preserve BIT(7..5) level/mode and BIT(3..0) EC status flags.
+        0x078C => 0x10,
+        // ONLY BIT(5..4) battery charging profile (0x00/0x10/0x20); preserve BIT(6) EC inhibit,
+        // BIT(3), BIT(1), and BIT(0) SCI 0xB0 trigger on N133MRO62.
+        0x07A6 => 0x30,
         // BIT(7..5) lid logo brightness + BIT(0) logo exists; preserve BIT(4..1).
         0x07AB => 0xE1,
         // Allow bits 6..0 (charge threshold); BIT(7) CHARGE_CTRL_REACHED is force-cleared to 0.
@@ -152,6 +163,8 @@ pub(crate) const fn ec_write_mask(addr: u16) -> u8 {
         0x07C7 => 0x02,
         // ONLY BIT(7) USB-C power priority.
         0x07CC => 0x80,
+        // ONLY BIT(5) AC-replug shadow of CUME (prevents AC reconnect from dropping Custom mode).
+        0x07E8 => 0x20,
         _ if is_valid_ec_write_addr(addr) => 0xFF,
         _ => 0x00,
     }
@@ -215,6 +228,20 @@ pub(crate) const fn validate_ec_write(
     Ok(())
 }
 
+/// Validates hardware value bounds for EC writes after address/permission checks.
+///
+/// Rejects raw duty values `> 200` on direct IT5571 `DCR2`/`DCR7` (`0x1804`/`0x1809`, `CTR = 200`).
+pub(crate) const fn validate_ec_write_value(addr: u16, val: u8) -> Result<(), ValidationError> {
+    match addr {
+        0x07A6 if (val & 0x30) == 0x30 => Err(ValidationError::InvalidArgument),
+        0x07B9 if (val & 0x7F) != 0 && ((val & 0x7F) < 20 || (val & 0x7F) > 100) => {
+            Err(ValidationError::InvalidArgument)
+        }
+        0x1804 | 0x1809 if val > UWCC_FAN_DUTY_MAX_RAW => Err(ValidationError::InvalidArgument),
+        _ => Ok(()),
+    }
+}
+
 /// Validates an `UWCC_IOC_SMRW` table read request.
 pub(crate) const fn validate_smrw(offset: u16, len: u16) -> Result<(), ValidationError> {
     if len == 0 || len > UWCC_SMRW_MAX_LEN {
@@ -239,7 +266,7 @@ pub(crate) const fn validate_pwup(
     if enable > 1 || level > UWCC_PWUP_MAX_LEVEL {
         return Err(ValidationError::InvalidArgument);
     }
-    if enable == 0 && level != 0 {
+    if (enable == 0 && level != 0) || (enable == 1 && level == 0) {
         return Err(ValidationError::InvalidArgument);
     }
     Ok(())
@@ -323,7 +350,8 @@ mod tests {
             0x0706, 0x0708, 0x0709, 0x0726, 0x0727, 0x0741, 0x0743, 0x0744, 0x0745, 0x0746, 0x0748,
             0x0749, 0x074A, 0x074B, 0x074E, 0x0751, 0x0752, 0x0767, 0x0769, 0x076A, 0x076B, 0x0783,
             0x0784, 0x0785, 0x0786, 0x0787, 0x078C, 0x07A6, 0x07AB, 0x07B9, 0x07C5, 0x07C6, 0x07C7,
-            0x07CC, 0x07D0, 0x07E2, 0x07E3, 0x07E4, 0x07E5, 0x0F00, 0x0F5C, 0x0F5F, 0x1804, 0x1809,
+            0x07CC, 0x07D0, 0x07E2, 0x07E3, 0x07E4, 0x07E5, 0x07E8, 0x0F00, 0x0F5C, 0x0F5F, 0x1804,
+            0x1809,
         ] {
             assert_eq!(
                 validate_ec_write(addr, 0, true, true),
@@ -332,8 +360,13 @@ mod tests {
             );
         }
 
-        // Dangerous removed registers must be strictly rejected.
-        for addr in [0x0753, 0x0762, 0x07A4, 0x07A5] {
+        // Dangerous removed registers and N133MRO62 forbidden zones (EC flash/reset magic,
+        // Keil overlay, I2C TX/RX buffer, direct PWM without watchdog) must be strictly rejected.
+        for addr in [
+            0x0753, 0x0759, 0x075A, 0x0762, 0x077E, 0x077F, 0x0780, 0x0781, 0x07A4, 0x07A5, 0x07C3,
+            0x07F4, 0x07F5, 0x07F6, 0x07F8, 0x07FD, 0x07FE, 0x07FF, 0x0800, 0x09E9, 0x0AFF, 0x0DFF,
+            0x0F60, 0x0F80, 0x0FA0,
+        ] {
             assert_eq!(
                 validate_ec_write(addr, 0, true, true),
                 Err(ValidationError::ReadOnlyOrForbidden),
@@ -375,13 +408,17 @@ mod tests {
         assert_eq!(ec_write_mask(0x0741), 0x0D); // BIT(0,2,3); protects BIT(5) FAN_ABNORMAL
         assert_eq!(ec_write_mask(0x0743), 0x07); // ONLY BIT(2..0) cTGP/DB enable
         assert_eq!(ec_write_mask(0x074E), 0x10); // ONLY BIT(4) Fn Lock
-        assert_eq!(ec_write_mask(0x07A6), 0x70); // BIT(6) touchpad + BIT(5..4) battery mode; protects BIT(3) & BIT(1)
+        assert_eq!(ec_write_mask(0x0751), 0xF0); // ONLY BIT(7..4) UFME/BOOST/HIGH/TBME; protects BIT(3..0)
+        assert_eq!(ec_write_mask(0x0767), 0x11); // ONLY BIT(4) USB sleep charge + BIT(0) WinLock; protects EC triggers
+        assert_eq!(ec_write_mask(0x078C), 0x10); // ONLY BIT(4) lid logo commit; protects BIT(7..5) & BIT(3..0)
+        assert_eq!(ec_write_mask(0x07A6), 0x30); // ONLY BIT(5..4) battery mode; protects BIT(6) inhibit & BIT(0) SCI 0xB0
         assert_eq!(ec_write_mask(0x07AB), 0xE1); // BIT(7..5) logo brightness + BIT(0) exists; protects BIT(4..1)
         assert_eq!(ec_write_mask(0x07B9), 0x7F); // Bits 6..0 writable; BIT(7) force-cleared
         assert_eq!(ec_write_mask(0x07C5), 0xE0); // ONLY BIT(7..5); BIT(4) force-cleared, BIT(3..0) preserved
         assert_eq!(ec_write_mask(0x07C6), 0x07); // ONLY BIT(2..0); protects BIT(6) power button & BIT(3..4)
         assert_eq!(ec_write_mask(0x07C7), 0x02); // ONLY BIT(1) LC_CONNECTED; protects RO BIT(4..2) OC level
         assert_eq!(ec_write_mask(0x07CC), 0x80); // ONLY BIT(7) USB-C power priority
+        assert_eq!(ec_write_mask(0x07E8), 0x20); // ONLY BIT(5) AC-replug CUME shadow
         assert_eq!(ec_write_clear_mask(0x07B9), 0x80); // Force-clear BIT(7) CHARGE_CTRL_REACHED
         assert_eq!(ec_write_clear_mask(0x07C5), 0x10); // Force-clear BIT(4) fan safety disable
         assert_eq!(ec_write_clear_mask(0x0727), 0x00); // Preserve BIT(7) PL4D
@@ -446,10 +483,83 @@ mod tests {
             0x12
         );
 
-        // All other allowlisted registers receive full 0xFF write mask.
+        // Verify RMW math preserves 0x0751 BIT(3..0) when updating UFME/BOOST/HIGH/TBME
+        assert_eq!(
+            apply_ec_rmw(
+                0x45,
+                ec_write_mask(0x0751),
+                ec_write_clear_mask(0x0751),
+                0x80
+            ),
+            0x85
+        );
+        // Verify RMW math preserves 0x0767 EC trigger flags (e.g. BIT(2)/BIT(5)) when toggling BIT(4) or BIT(0)
+        assert_eq!(
+            apply_ec_rmw(
+                0x24,
+                ec_write_mask(0x0767),
+                ec_write_clear_mask(0x0767),
+                0x11
+            ),
+            0x35
+        );
+        // Verify RMW math preserves 0x078C BIT(7..5) level/mode and BIT(3..0) flags on blind 0x10 commit
+        assert_eq!(
+            apply_ec_rmw(
+                0xA3,
+                ec_write_mask(0x078C),
+                ec_write_clear_mask(0x078C),
+                0x10
+            ),
+            0xB3
+        );
+        // Verify RMW math preserves unrelated bits on 0x07E8 when setting BIT(5) AC CUME shadow
+        assert_eq!(
+            apply_ec_rmw(
+                0x85,
+                ec_write_mask(0x07E8),
+                ec_write_clear_mask(0x07E8),
+                0x20
+            ),
+            0xA5
+        );
+        // Direct IT5571 DCR2/DCR7 duty registers enforce CTR = 200 upper bound
+        assert_eq!(validate_ec_write_value(0x1804, 200), Ok(()));
+        assert_eq!(validate_ec_write_value(0x1809, 200), Ok(()));
+        assert_eq!(
+            validate_ec_write_value(0x1804, 201),
+            Err(ValidationError::InvalidArgument)
+        );
+        assert_eq!(
+            validate_ec_write_value(0x1809, 255),
+            Err(ValidationError::InvalidArgument)
+        );
+        // 0x07A6: 0x00/0x10/0x20 valid, 0x30 invalid
+        assert_eq!(validate_ec_write_value(0x07A6, 0x00), Ok(()));
+        assert_eq!(validate_ec_write_value(0x07A6, 0x10), Ok(()));
+        assert_eq!(validate_ec_write_value(0x07A6, 0x20), Ok(()));
+        assert_eq!(
+            validate_ec_write_value(0x07A6, 0x30),
+            Err(ValidationError::InvalidArgument)
+        );
+        // 0x07B9: 0 (off) or 20..=100 valid; 1..19 and 101..127 invalid
+        assert_eq!(validate_ec_write_value(0x07B9, 0), Ok(()));
+        assert_eq!(validate_ec_write_value(0x07B9, 80), Ok(()));
+        assert_eq!(validate_ec_write_value(0x07B9, 100), Ok(()));
+        assert_eq!(
+            validate_ec_write_value(0x07B9, 10),
+            Err(ValidationError::InvalidArgument)
+        );
+        assert_eq!(
+            validate_ec_write_value(0x07B9, 120),
+            Err(ValidationError::InvalidArgument)
+        );
+        assert_eq!(validate_ec_write_value(0x0745, 255), Ok(()));
+
+        // All other allowlisted registers receive full 0xFF write mask (incl. 0x0786/0x0787 whose BIT(7) is enable).
         for addr in [
-            0x0706, 0x0746, 0x0748, 0x0751, 0x0752, 0x0767, 0x0783, 0x0787, 0x07D0, 0x07E2, 0x07E3,
-            0x07E4, 0x07E5, 0x0F00, 0x0F5F, 0x1804, 0x1809,
+            0x0706, 0x0746, 0x0748, 0x0752, 0x0783, 0x0786, 0x0787, 0x07D0, 0x07E2, 0x07E3, 0x07E4,
+            0x07E5, 0x0F00, 0x0F5F, 0x1804, 0x1809,
         ] {
             assert_eq!(
                 ec_write_mask(addr),
@@ -483,7 +593,11 @@ mod tests {
     #[test]
     fn pwup_bounds_and_permissions() {
         assert_eq!(validate_pwup(0, 0, true, true), Ok(()));
-        for level in 0..=7 {
+        assert_eq!(
+            validate_pwup(1, 0, true, true),
+            Err(ValidationError::InvalidArgument)
+        );
+        for level in 1..=7 {
             assert_eq!(
                 validate_pwup(1, level, true, true),
                 Ok(()),
@@ -514,16 +628,17 @@ mod tests {
 
     #[test]
     fn gpu_power_and_mux_validation() {
-        assert_eq!(validate_gpu_power(1, 150, true, true), Ok(()));
-        assert_eq!(validate_gpu_power(1, 175, true, true), Ok(()));
-        assert_eq!(validate_gpu_power(2, 25, true, true), Ok(()));
+        assert_eq!(validate_gpu_power(1, 1200, true, true), Ok(()));
+        assert_eq!(validate_gpu_power(1, 2400, true, true), Ok(()));
+        assert_eq!(validate_gpu_power(2, 200, true, true), Ok(()));
+        assert_eq!(validate_gpu_power(2, 800, true, true), Ok(()));
         assert_eq!(validate_gpu_power(2, 0, true, true), Ok(()));
         assert_eq!(
-            validate_gpu_power(1, 301, true, true),
+            validate_gpu_power(1, 2401, true, true),
             Err(ValidationError::InvalidArgument)
         );
         assert_eq!(
-            validate_gpu_power(2, 101, true, true),
+            validate_gpu_power(2, 801, true, true),
             Err(ValidationError::InvalidArgument)
         );
         assert_eq!(

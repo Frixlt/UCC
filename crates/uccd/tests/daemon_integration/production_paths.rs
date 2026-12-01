@@ -228,7 +228,7 @@ async fn m8_prod_startup_exclusive_name_blocks_rival_and_loser_never_writes_fans
             Arc::new(wrapper)
         },
     );
-    let name = "org.test.uccd.production.startup_race_exclusive";
+    let name = unique_bus_name("org.test.uccd.production.startup_race_exclusive");
     let first = tokio::spawn(DaemonRuntime::start_on_connection(
         session_conn().await,
         name,
@@ -274,7 +274,7 @@ async fn m8_prod_startup_exclusive_name_blocks_rival_and_loser_never_writes_fans
 #[tokio::test]
 async fn m8_prod_restarted_daemon_is_not_overwritten_by_timed_out_predecessor_cleanup() {
     let root = tempfile::tempdir().unwrap();
-    let name = "org.test.uccd.production.restart";
+    let name = unique_bus_name("org.test.uccd.production.restart");
     let (old, platform, _, _) = build_custom_backend(
         root.path(),
         true,
@@ -329,7 +329,7 @@ async fn m8_prod_failed_profile_switch_does_not_rollback_a_newer_successful_swit
             Arc::new(wrapper)
         },
     );
-    let name = "org.test.uccd.production.concurrent_profile";
+    let name = unique_bus_name("org.test.uccd.production.concurrent_profile");
     let runtime = start_runtime(backend, name, false).await;
     let old = runtime.backend().clone();
     let first_call = std::thread::spawn(move || old.set_active_profile(&failed.id));
@@ -374,7 +374,7 @@ async fn m8_prod_cpu_node_without_readback_is_not_modified_if_profile_later_fail
         },
         |p| p,
     );
-    let name = "org.test.uccd.production.cpu_readback";
+    let name = unique_bus_name("org.test.uccd.production.cpu_readback");
     let runtime = start_runtime(backend, name, false).await;
     let before = sysfs.get_file(&no_turbo).unwrap();
     assert_eq!(before, "0");
@@ -419,7 +419,7 @@ async fn m8_prod_odm_switch_has_rollback_when_current_profile_does_not_name_odm_
         },
         |p| p,
     );
-    let name = "org.test.uccd.production.odm_rollback";
+    let name = unique_bus_name("org.test.uccd.production.odm_rollback");
     let runtime = start_runtime(backend, name, false).await;
     let conn = session_conn().await;
     let proxy = uccd_proxy(&conn, name).await;
@@ -469,7 +469,7 @@ async fn m8_prod_odm_switch_has_rollback_when_current_profile_does_not_name_odm_
             Arc::new(wrapper)
         },
     );
-    let name2 = "org.test.uccd.production.odm_rollback_tdp";
+    let name2 = unique_bus_name("org.test.uccd.production.odm_rollback_tdp");
     let runtime2 = start_runtime(backend2, name2, false).await;
     let proxy2 = uccd_proxy(&conn, name2).await;
     let mut profile2 = default_quiet_profile();
@@ -516,7 +516,7 @@ async fn m8_prod_nvidia_ctgp_sysfs_fallback_is_available_without_nvml() {
         },
         |p| p,
     );
-    let name = "org.test.uccd.production.ctgp_sysfs";
+    let name = unique_bus_name("org.test.uccd.production.ctgp_sysfs");
     let runtime = start_runtime(backend, name, false).await;
     let conn = session_conn().await;
     let proxy = uccd_proxy(&conn, name).await;
@@ -548,7 +548,7 @@ async fn m8_prod_cpu_overlay_retries_after_transient_sysfs_write_failure() {
         },
         |p| p,
     );
-    let name = "org.test.uccd.production.overlay_retry";
+    let name = unique_bus_name("org.test.uccd.production.overlay_retry");
     let runtime = start_runtime(backend.clone(), name, false).await;
     let conn = session_conn().await;
     let proxy = uccd_proxy(&conn, name).await;
@@ -589,7 +589,7 @@ async fn m8_prod_charging_priority_uses_the_installed_driver_attribute_names() {
         },
         |p| p,
     );
-    let name = "org.test.uccd.production.charge_prio";
+    let name = unique_bus_name("org.test.uccd.production.charge_prio");
     let runtime = start_runtime(backend, name, false).await;
     let conn = session_conn().await;
     let proxy = uccd_proxy(&conn, name).await;
@@ -659,7 +659,7 @@ async fn m8_prod_repeating_the_same_nvidia_offset_does_not_compound_it() {
         |p| p,
     );
 
-    let name = "org.test.uccd.production.ctgp_repeat";
+    let name = unique_bus_name("org.test.uccd.production.ctgp_repeat");
     let runtime = start_runtime(backend.clone(), name, false).await;
     let conn = session_conn().await;
     let proxy = uccd_proxy(&conn, name).await;
@@ -702,7 +702,7 @@ async fn m8_prod_unrelated_dbus_reads_remain_responsive_while_profile_io_is_stal
             Arc::new(wrapper)
         },
     );
-    let name = "org.test.uccd.production.stalled_rpc";
+    let name = unique_bus_name("org.test.uccd.production.stalled_rpc");
     let runtime = start_runtime(backend, name, false).await;
     let observer = session_conn().await;
     let read_proxy = uccd_proxy(&observer, name).await;

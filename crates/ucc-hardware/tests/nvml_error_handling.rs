@@ -1,23 +1,44 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use libloading::Library;
 use std::process::Command;
-use std::{fs, path::Path, path::PathBuf, sync::Mutex};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+};
 use ucc_hardware::{NvidiaPowerGuard, NvmlWrapper};
 
+fn write_cached_so(dst: &Path, bytes: &[u8]) {
+    std::fs::write(dst, bytes).expect("failed to write cached mock .so");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dst, std::fs::Permissions::from_mode(0o755))
+            .expect("failed to set executable permissions on mock .so");
+    }
+}
+
 static NVML_TEST_MUTEX: Mutex<()> = Mutex::new(());
+static MOCK_NVML_SO: OnceLock<Vec<u8>> = OnceLock::new();
 
 fn compile_mock_nvml(dir: &Path) -> PathBuf {
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let src = manifest_dir.join("../../stand-fixtures/nvml.c");
+    let cached_bytes = MOCK_NVML_SO.get_or_init(|| {
+        let cache_dir = tempfile::tempdir().unwrap();
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let src = manifest_dir.join("../../stand-fixtures/nvml.c");
+        let so_path = cache_dir.path().join("libnvidia-ml.so.1");
+        let status = Command::new("cc")
+            .args(["-shared", "-fPIC"])
+            .arg(&src)
+            .arg("-o")
+            .arg(&so_path)
+            .status()
+            .expect("cc must be available to compile mock NVML library");
+        assert!(status.success(), "failed to compile mock NVML library");
+        std::fs::read(&so_path).expect("failed to read compiled mock .so")
+    });
     let so_path = dir.join("libnvidia-ml.so.1");
-    let status = Command::new("cc")
-        .args(["-shared", "-fPIC"])
-        .arg(&src)
-        .arg("-o")
-        .arg(&so_path)
-        .status()
-        .expect("cc must be available to compile mock NVML library");
-    assert!(status.success(), "failed to compile mock NVML library");
+    write_cached_so(&so_path, cached_bytes);
     so_path
 }
 
@@ -43,7 +64,8 @@ fn startup_retry_does_not_leak_nvml_init_reference() {
     gpu(dir.path(), "0000:02:00.0", "active");
     std::env::set_var("UCC_AUDIT_FAIL_FIRST_NVML_COUNT", "1");
     let wrapper =
-        NvmlWrapper::with_library_path(NvidiaPowerGuard::new(dir.path()), &so_path).unwrap();
+        unsafe { NvmlWrapper::with_library_path(NvidiaPowerGuard::new(dir.path()), &so_path) }
+            .unwrap();
     std::env::remove_var("UCC_AUDIT_FAIL_FIRST_NVML_COUNT");
     assert_eq!(wrapper.get_telemetry(0).unwrap().temperature_c, 42);
     drop(wrapper);
@@ -69,7 +91,8 @@ fn gpu_guard_does_not_assume_nvml_enumeration_matches_sorted_bdf() {
     gpu(dir.path(), "0000:03:00.0", "suspended");
     std::env::set_var("UCC_AUDIT_REVERSED_NVML_INDEX", "1");
     let wrapper =
-        NvmlWrapper::with_library_path(NvidiaPowerGuard::new(dir.path()), &so_path).unwrap();
+        unsafe { NvmlWrapper::with_library_path(NvidiaPowerGuard::new(dir.path()), &so_path) }
+            .unwrap();
     let _ = wrapper.get_telemetry(0);
     std::env::remove_var("UCC_AUDIT_REVERSED_NVML_INDEX");
     assert_eq!(

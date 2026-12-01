@@ -51,37 +51,58 @@ public:
       QStringLiteral("GetChargeType"),QStringLiteral("GetChargeStartThreshold"),QStringLiteral("GetChargeEndThreshold")},
       [this,generation,statusOverride](const QVariantMap& data) {
         if(generation!=m_generation || !m_client || !m_client->isConnected()) return;
-        m_current=data;
-        const auto populate=[](QComboBox* combo,const QVariant& json,const QString& current) {
-          combo->clear();
-          for(const auto& v:QJsonDocument::fromJson(json.toString().toUtf8()).array()) {
-            const auto value=v.toString();
-            const QString label=value==QLatin1String("stationary") ? QStringLiteral("Stationary (~80%)") :
-              value==QLatin1String("balanced") ? QStringLiteral("Balanced (~90%)") :
-              value==QLatin1String("high_capacity") ? QStringLiteral("Full capacity (100%)") :
-              value==QLatin1String("charge_battery") ? QStringLiteral("Charge battery") :
-              value==QLatin1String("performance") ? QStringLiteral("Performance") : value;
-            combo->addItem(label,value);
-          }
-          combo->setCurrentIndex(combo->findData(current));
-        };
-        populate(m_mode,data.value(QStringLiteral("GetChargingProfilesAvailable")),data.value(QStringLiteral("GetCurrentChargingProfile")).toString());
-        populate(m_priority,data.value(QStringLiteral("GetChargingPrioritiesAvailable")),data.value(QStringLiteral("GetCurrentChargingPriority")).toString());
-        m_form->setRowVisible(m_mode,m_mode->count()>0);m_form->setRowVisible(m_priority,m_priority->count()>0);
-        const auto starts=QJsonDocument::fromJson(data.value(QStringLiteral("GetChargeStartAvailableThresholds")).toString().toUtf8()).array();
-        const auto ends=QJsonDocument::fromJson(data.value(QStringLiteral("GetChargeEndAvailableThresholds")).toString().toUtf8()).array();
-        m_thresholds=!starts.isEmpty() && !ends.isEmpty();m_form->setRowVisible(m_limit,m_thresholds);
-        if(m_limit->count()>3) m_limit->removeItem(3);
-        const int start=data.value(QStringLiteral("GetChargeStartThreshold"),-1).toInt(),end=data.value(QStringLiteral("GetChargeEndThreshold"),-1).toInt();
-        const bool custom=data.value(QStringLiteral("GetChargeType")).toString()==QLatin1String("Custom");
-        QString preset=custom && start==40 && end==80 ? QStringLiteral("stationary") : custom && start==60 && end==90 ? QStringLiteral("reduced") : QStringLiteral("full");
-        if(custom && preset==QLatin1String("full") && start>=0 && end>=0) {m_limit->addItem(QStringLiteral("Current (%1–%2%)").arg(start).arg(end),QStringLiteral("current"));preset=QStringLiteral("current");}
-        m_limit->setCurrentIndex(m_limit->findData(preset));
-        const bool available=m_mode->count()>0 || m_priority->count()>0 || m_thresholds;
-        setControlsEnabled(available);
-        if(!statusOverride.isEmpty()) setStatusText(statusOverride);
-        else setStatusText(available ? QStringLiteral("Global charging settings") : QStringLiteral("Charging controls are not supported by this device."));
+        applyLoadedData(data, statusOverride);
       });
+  }
+  void applyLoadedData(const QVariantMap& data, const QString& statusOverride={}) {
+    m_current=data;
+    const auto populate=[](QComboBox* combo,const QVariant& json,const QString& current) {
+      combo->clear();
+      for(const auto& v:QJsonDocument::fromJson(json.toString().toUtf8()).array()) {
+        const auto value=v.toString();
+        const QString label=value==QLatin1String("stationary") ? QStringLiteral("Stationary (~80%)") :
+          value==QLatin1String("balanced") ? QStringLiteral("Balanced (~90%)") :
+          value==QLatin1String("high_capacity") ? QStringLiteral("High Capacity (100%)") :
+          value==QLatin1String("charge_battery") ? QStringLiteral("Charge battery") :
+          value==QLatin1String("performance") ? QStringLiteral("Performance") : value;
+        combo->addItem(label,value);
+      }
+      combo->setCurrentIndex(combo->findData(current));
+    };
+    populate(m_mode,data.value(QStringLiteral("GetChargingProfilesAvailable")),data.value(QStringLiteral("GetCurrentChargingProfile")).toString());
+    populate(m_priority,data.value(QStringLiteral("GetChargingPrioritiesAvailable")),data.value(QStringLiteral("GetCurrentChargingPriority")).toString());
+    m_form->setRowVisible(m_mode,m_mode->count()>0);m_form->setRowVisible(m_priority,m_priority->count()>0);
+    const auto starts=QJsonDocument::fromJson(data.value(QStringLiteral("GetChargeStartAvailableThresholds")).toString().toUtf8()).array();
+    const auto ends=QJsonDocument::fromJson(data.value(QStringLiteral("GetChargeEndAvailableThresholds")).toString().toUtf8()).array();
+    m_hasStartThreshold=!starts.isEmpty();
+    m_thresholds=!ends.isEmpty();
+    m_form->setRowVisible(m_limit,m_thresholds);
+    m_limit->clear();
+    m_limit->addItem(QStringLiteral("Full capacity (100%)"),QStringLiteral("full"));
+    if(m_hasStartThreshold) {
+      m_limit->addItem(QStringLiteral("Reduced (60–90%)"),QStringLiteral("reduced"));
+      m_limit->addItem(QStringLiteral("Stationary (40–80%)"),QStringLiteral("stationary"));
+    } else {
+      m_limit->addItem(QStringLiteral("Reduced (90%)"),QStringLiteral("reduced"));
+      m_limit->addItem(QStringLiteral("Stationary (80%)"),QStringLiteral("stationary"));
+    }
+    const int start=data.value(QStringLiteral("GetChargeStartThreshold"),-1).toInt(),end=data.value(QStringLiteral("GetChargeEndThreshold"),-1).toInt();
+    const QString chargeType=data.value(QStringLiteral("GetChargeType")).toString();
+    m_hasChargeType=!chargeType.isEmpty();
+    const bool custom=m_hasChargeType ? (chargeType==QLatin1String("Custom")) : (end>=0 && end<100);
+    QString preset=QStringLiteral("full");
+    if(m_hasStartThreshold) {
+      preset=custom && start==40 && end==80 ? QStringLiteral("stationary") : custom && start==60 && end==90 ? QStringLiteral("reduced") : QStringLiteral("full");
+      if(custom && preset==QLatin1String("full") && start>=0 && end>=0) {m_limit->addItem(QStringLiteral("Current (%1–%2%)").arg(start).arg(end),QStringLiteral("current"));preset=QStringLiteral("current");}
+    } else {
+      preset=custom && end==80 ? QStringLiteral("stationary") : custom && end==90 ? QStringLiteral("reduced") : QStringLiteral("full");
+      if(custom && preset==QLatin1String("full") && end>=0) {m_limit->addItem(QStringLiteral("Current (%1%)").arg(end),QStringLiteral("current"));preset=QStringLiteral("current");}
+    }
+    m_limit->setCurrentIndex(m_limit->findData(preset));
+    const bool available=m_mode->count()>0 || m_priority->count()>0 || m_thresholds;
+    setControlsEnabled(available);
+    if(!statusOverride.isEmpty()) setStatusText(statusOverride);
+    else setStatusText(available ? QStringLiteral("Global charging settings") : QStringLiteral("Charging controls are not supported by this device."));
   }
 private:
   void setControlsEnabled(bool enabled) {
@@ -109,22 +130,28 @@ private:
     }
     const auto preset=m_limit->currentData().toString();
     if(m_thresholds && preset!=QLatin1String("current")) {
+      const auto ends=QJsonDocument::fromJson(m_current.value(QStringLiteral("GetChargeEndAvailableThresholds")).toString().toUtf8()).array();
+      const int curStart=m_current.value(QStringLiteral("GetChargeStartThreshold"),-1).toInt();
+      const int curEnd=m_current.value(QStringLiteral("GetChargeEndThreshold"),-1).toInt();
       if(preset==QLatin1String("full")) {
-        if(m_current.value(QStringLiteral("GetChargeType")).toString()!=QLatin1String("Standard")) {
-          ops.push_back({[this](auto cb){ m_client->setChargeTypeAsync("Standard", this, std::move(cb)); }});
+        if(m_hasChargeType) {
+          if(m_current.value(QStringLiteral("GetChargeType")).toString()!=QLatin1String("Standard")) {
+            ops.push_back({[this](auto cb){ m_client->setChargeTypeAsync("Standard", this, std::move(cb)); }});
+          }
+        } else if(ends.contains(100) && curEnd!=100) {
+          ops.push_back({[this](auto cb){ m_client->setChargeEndThresholdAsync(100, this, std::move(cb)); }});
         }
       } else {
         const int start=preset==QLatin1String("stationary") ? 40 : 60,end=preset==QLatin1String("stationary") ? 80 : 90;
         // Only advertised presets can be selected on this hardware.
         const auto starts=QJsonDocument::fromJson(m_current.value(QStringLiteral("GetChargeStartAvailableThresholds")).toString().toUtf8()).array();
-        const auto ends=QJsonDocument::fromJson(m_current.value(QStringLiteral("GetChargeEndAvailableThresholds")).toString().toUtf8()).array();
-        if(!starts.contains(start) || !ends.contains(end)) {setStatusText(QStringLiteral("This charge limit is not supported by the battery."));return;}
-        const int curStart=m_current.value(QStringLiteral("GetChargeStartThreshold")).toInt();
-        const int curEnd=m_current.value(QStringLiteral("GetChargeEndThreshold")).toInt();
-        if(m_current.value(QStringLiteral("GetChargeType")).toString()!=QLatin1String("Custom")) {
+        if((m_hasStartThreshold && !starts.contains(start)) || !ends.contains(end)) {setStatusText(QStringLiteral("This charge limit is not supported by the battery."));return;}
+        if(m_hasChargeType && m_current.value(QStringLiteral("GetChargeType")).toString()!=QLatin1String("Custom")) {
           ops.push_back({[this](auto cb){ m_client->setChargeTypeAsync("Custom", this, std::move(cb)); }});
         }
-        if(end>curEnd) {
+        if(!m_hasStartThreshold) {
+          if(curEnd!=end) ops.push_back({[this,end](auto cb){ m_client->setChargeEndThresholdAsync(end, this, std::move(cb)); }});
+        } else if(curEnd>=0 && end>curEnd) {
           if(curEnd!=end) ops.push_back({[this,end](auto cb){ m_client->setChargeEndThresholdAsync(end, this, std::move(cb)); }});
           if(curStart!=start) ops.push_back({[this,start](auto cb){ m_client->setChargeStartThresholdAsync(start, this, std::move(cb)); }});
         } else {
@@ -179,6 +206,8 @@ private:
   QLabel* m_status;
   QVariantMap m_current;
   quint64 m_generation=0;
+  bool m_hasChargeType=false;
+  bool m_hasStartThreshold=false;
   bool m_thresholds=false;
 };
 }

@@ -13,7 +13,11 @@ unsigned nvmlInit_v2(void) {
     }
     return 0;
 }
-unsigned nvmlShutdown(void) { --init_refs; return 0; }
+unsigned nvmlInitWithFlags(unsigned flags) {
+    (void)flags;
+    return nvmlInit_v2();
+}
+unsigned nvmlShutdown(void) { unsigned cur = atomic_load(&init_refs); while (cur > 0 && !atomic_compare_exchange_weak(&init_refs, &cur, cur - 1)) {} return 0; }
 unsigned nvmlAuditRefCount(void) { return init_refs; }
 unsigned nvmlAuditSleepingProbes(void) { return sleeping_probes; }
 unsigned nvmlDeviceGetCount_v2(unsigned *out) {
@@ -35,7 +39,9 @@ unsigned nvmlDeviceGetHandleByIndex_v2(unsigned index, void **out) {
     return 0;
 }
 unsigned nvmlDeviceGetName(void *dev, char *out, unsigned len) {
-    if (len > sizeof("Fake GPU")) strcpy(out, "Fake GPU");
+    (void)dev;
+    if (out && len >= sizeof("Fake GPU")) strcpy(out, "Fake GPU");
+    else if (out && len > 0) out[0] = '\0';
     return 0;
 }
 unsigned nvmlDeviceGetTemperature(void *dev, unsigned sensor, unsigned *out) { *out = 42; return 0; }

@@ -1,8 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 {
-  overlay ? null,
-}:
-{
   config,
   lib,
   pkgs,
@@ -14,19 +11,11 @@ let
   extraArgsString = lib.concatStringsSep " " (map lib.escapeShellArg cfg.extraArgs);
   videoDrivers = config.services.xserver.videoDrivers or [ ];
   nvidiaPackage = lib.attrByPath [ "hardware" "nvidia" "package" ] null config;
-  hasNvidia = nvidiaPackage != null && lib.elem "nvidia" videoDrivers;
+  hasNvidia = lib.elem "nvidia" videoDrivers && nvidiaPackage != null;
   nvidiaBinPath = lib.optionalString hasNvidia ":${lib.makeBinPath [ nvidiaPackage ]}";
   # libnvidia-ml.so.1 is loaded via dlopen() at runtime; NixOS exposes it under
   # /run/opengl-driver/lib which is always set up when nvidia drivers are enabled.
   nvidiaLibPath = lib.optionalString hasNvidia "/run/opengl-driver/lib";
-  uccdToolsPath = lib.makeBinPath [
-    pkgs.coreutils
-    pkgs.gawk
-    pkgs.gnugrep
-    pkgs.procps
-    pkgs.util-linux
-    pkgs.which
-  ];
 in
 {
   options.services.uccd = {
@@ -42,7 +31,7 @@ in
     extraArgs = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
-      example = [ "--verbose" ];
+      example = [ "--debug" ];
       description = "Extra arguments passed to `uccd --start`.";
     };
 
@@ -54,8 +43,6 @@ in
   };
 
   config = lib.mkIf cfg.enable {
-    nixpkgs.overlays = lib.mkIf (overlay != null) [ overlay ];
-
     # Add the package to the system profile so desktop clients and CLI tools are on PATH.
     environment.systemPackages = [ cfg.package ];
 
@@ -76,6 +63,19 @@ in
         "${cfg.package}/etc/xdg/autostart/ucc-session-agent.desktop";
     };
 
+    systemd.packages = [
+      (pkgs.linkFarm "ucc-user-units" [
+        {
+          name = "lib/systemd/user/ucc-desktop-tray.service";
+          path = "${cfg.package}/lib/systemd/user/ucc-desktop-tray.service";
+        }
+        {
+          name = "lib/systemd/user/ucc-session-agent.service";
+          path = "${cfg.package}/lib/systemd/user/ucc-session-agent.service";
+        }
+      ])
+    ];
+
     systemd.tmpfiles.rules = [
       "d /etc/ucc 0755 root root - -"
     ];
@@ -83,9 +83,11 @@ in
     systemd.services.uccd = {
       description = "Uniwill Control Center Daemon";
       documentation = [ "man:uccd(8)" ];
+      wants = [ "systemd-modules-load.service" ];
       after = [
         "dbus.service"
         "systemd-modules-load.service"
+        "systemd-udev-trigger.service"
       ];
       requires = [ "dbus.service" ];
       conflicts = [
@@ -98,15 +100,19 @@ in
       ];
       wantedBy = [ "multi-user.target" ];
 
+      unitConfig = {
+        StartLimitIntervalSec = "60s";
+        StartLimitBurst = 5;
+      };
+
       serviceConfig = {
         Type = "dbus";
         BusName = "com.uniwill.uccd";
-        ExecStartPre = "-${cfg.package}/bin/uccd --stop";
         ExecStart =
           "${cfg.package}/bin/uccd --start" + lib.optionalString (cfg.extraArgs != [ ]) " ${extraArgsString}";
         ExecStopPost = "-${cfg.package}/lib/ucc/ucc-hardware --fan-auto";
         Environment = [
-          "PATH=/run/wrappers/bin:/run/current-system/sw/bin:${uccdToolsPath}${nvidiaBinPath}"
+          "PATH=/run/wrappers/bin:/run/current-system/sw/bin${nvidiaBinPath}"
         ]
         ++ lib.optionals hasNvidia [
           "LD_LIBRARY_PATH=${nvidiaLibPath}"
@@ -117,6 +123,8 @@ in
         RuntimeDirectory = "ucc";
         RuntimeDirectoryMode = "0700";
         RuntimeDirectoryPreserve = "yes";
+        ConfigurationDirectory = "ucc";
+        ConfigurationDirectoryMode = "0755";
         User = "root";
         StandardOutput = "journal";
         StandardError = "journal";
@@ -128,7 +136,7 @@ in
         NoNewPrivileges = true;
         ReadWritePaths = [
           "/etc/ucc"
-          "/run"
+          "/run/ucc"
           "/sys/devices"
           "-/proc/sys/kernel/nmi_watchdog"
           "-/proc/sys/vm/dirty_writeback_centisecs"
@@ -139,13 +147,19 @@ in
         # Hardware controls use writable device sysfs (CPU, LEDs and charging).
         ProtectKernelTunables = false;
         ReadOnlyPaths = [
-          "/proc/sys"
-          "/proc/sysrq-trigger"
-          "/sys/firmware"
+          "-/proc/sys"
+          "-/proc/sysrq-trigger"
+          "-/sys/firmware"
         ];
         ProtectKernelModules = true;
+        ProtectKernelLogs = true;
         ProtectControlGroups = true;
+        ProtectClock = true;
+        ProtectHostname = true;
         RestrictNamespaces = true;
+        RestrictSUIDSGID = true;
+        RestrictRealtime = true;
+        SystemCallArchitectures = "native";
         LockPersonality = true;
         MemoryDenyWriteExecute = true;
         CapabilityBoundingSet = [
@@ -153,11 +167,16 @@ in
           "CAP_NET_ADMIN"
           "CAP_SYS_ADMIN"
         ];
+        RestrictAddressFamilies = [
+          "AF_UNIX"
+          "AF_NETLINK"
+        ];
       };
     };
 
     systemd.services.uccd-sleep = lib.mkIf cfg.enableSleepHandler {
       description = "Preserve UCCD runtime settings across system sleep";
+      documentation = [ "man:uccd(8)" ];
       after = [ "dbus.service" ];
       before = [
         "sleep.target"
@@ -175,7 +194,6 @@ in
         RemainAfterExit = true;
         ExecStart = "${cfg.package}/lib/ucc/ucc-sleep prepare";
         ExecStopPost = "${cfg.package}/lib/ucc/ucc-sleep resume";
-        Environment = [ "UCC_SYSTEMCTL=${config.systemd.package}/bin/systemctl" ];
         TimeoutStartSec = "60s";
         TimeoutStopSec = "30s";
         RuntimeDirectory = "ucc";
@@ -188,12 +206,30 @@ in
         PrivateTmp = true;
         NoNewPrivileges = true;
         ProtectKernelModules = true;
+        ProtectKernelLogs = true;
+        ProtectControlGroups = true;
+        ProtectClock = true;
+        ProtectHostname = true;
         RestrictNamespaces = true;
+        RestrictSUIDSGID = true;
+        RestrictRealtime = true;
+        SystemCallArchitectures = "native";
         LockPersonality = true;
+        MemoryDenyWriteExecute = true;
+        ReadOnlyPaths = [
+          "-/proc/sys"
+          "-/proc/sysrq-trigger"
+          "-/sys/firmware"
+        ];
         ReadWritePaths = [
           "/run/ucc"
           "/sys/devices"
         ];
+        CapabilityBoundingSet = [
+          "CAP_SYS_RAWIO"
+          "CAP_SYS_ADMIN"
+        ];
+        RestrictAddressFamilies = [ "AF_UNIX" ];
       };
     };
   };

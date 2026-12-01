@@ -1,52 +1,55 @@
 # UCC-Rusted — Единый план миграции (Single Source of Truth)
 
-> **Статус:** Актуальный единый план миграции (`M0`–`M15`) для ветки `rust/migration`.
-> Все устаревшие дубликаты планов, оркестрационные промпты и исторические срезы консолидированы в этот документ.
-> Технические спецификации смежных треков: [`docs/UWCC_DRIVER.md`](../UWCC_DRIVER.md) (`M14`), [`docs/rust/WINDOWS_PORT.md`](WINDOWS_PORT.md) (`M15`), runbook перехода и отката: [`docs/MIGRATION_AND_RECOVERY.md`](../MIGRATION_AND_RECOVERY.md), архитектурные решения: [`docs/rust/execution/decisions/ADR-01..06.md`](execution/decisions/).
+> **Статус:** Цикл миграции C++ → Rust (`M0`–`M15`, релиз-кандидат **`v1.0.0-rc2`**) и стабилизация **`hardening/v1.0-ga`** (срез `e46bfb7`) **завершены** в коде, упаковке и CI (**10 Rust-крейтов**, **11 доменных модулей** `uccd/src/backend/`, **130 D-Bus методов + 7 сигналов**, **1 196** Rust-тестов + **13** `no_std`-тестов ядра + **27** CTest, **401/401** SPDX `100%`, **8 версионируемых манифестов**, **6** SHA-pinned CI-воркфлоу).
+>
+> **Нормативная иерархия развития `v1.1 → v2.0` (после архитектурного аудита ARB):**
+> - Реестр обязательных требований (`74` требования, `Locked`): [`docs/architecture/REQUIREMENTS_TRACEABILITY.toml`](../architecture/REQUIREMENTS_TRACEABILITY.toml)
+> - Нормативные контракты (`C01–C13`): [`docs/architecture/ARCHITECTURE_CONTRACTS.md`](../architecture/ARCHITECTURE_CONTRACTS.md)
+> - Последовательность этапов и гейтов (`Stage 0..7`, `G-PROCESS..G-RELEASE`): [`docs/architecture/FINAL_ROADMAP.md`](../architecture/FINAL_ROADMAP.md)
+> - Матрица осуществимости и доказательств (`F01..F20`): [`docs/architecture/FEASIBILITY_AND_PROOF_MATRIX.md`](../architecture/FEASIBILITY_AND_PROOF_MATRIX.md)
+> - Целевая архитектура и технологические решения: [`docs/architecture/TARGET_ARCHITECTURE.md`](../architecture/TARGET_ARCHITECTURE.md), [`docs/architecture/TECHNOLOGY_DECISIONS.md`](../architecture/TECHNOLOGY_DECISIONS.md)
+> - Операционный мастер-план (`v4.4`, ARB Audit-Aligned): [`docs/architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md`](../architecture/UCC_V1_1_TO_V2_0_MASTER_PLAN.md)
+> - Историческая спецификация M16 (`Historical / Superseded where conflicting`): [`docs/architecture/M16_ARCHITECTURE_PLAN_V1_1.md`](../architecture/M16_ARCHITECTURE_PLAN_V1_1.md)
+> - Смежные технические документы: [`docs/UWCC_DRIVER.md`](../UWCC_DRIVER.md) (`M14`), [`docs/rust/WINDOWS_PORT.md`](WINDOWS_PORT.md) (`M15`), runbook перехода и отката: [`docs/MIGRATION_AND_RECOVERY.md`](../MIGRATION_AND_RECOVERY.md), журналы hardening: [`docs/hardening/`](../hardening/), решения `ADR-01..06`: [`docs/rust/execution/decisions/`](execution/decisions/).
 
----
-
-## 1. Целевая архитектура
+## 1. Текущая архитектура (`v1.0.0-rc2`) и целевой переход (`v1.2 → v2.0`)
 
 - **100% Rust в фоне (0 МБ Qt/KF6/QML/Bluetooth в фоновых процессах):**
-  - `uccd` — системный демон (Tokio actors, D-Bus `com.uniwill.uccd` + `de.uniwill.uccd`, Named Pipe JSON-RPC на Windows, Polkit/SDDL, телеметрия, профили, охлаждение, BLE LCT22002, подсветка).
+  - `uccd` — системный демон (Tokio, **11 доменных модулей** в `src/backend/`, D-Bus `com.uniwill.uccd` + `de.uniwill.uccd` — **130 D-Bus методов + 7 сигналов**, Named Pipe JSON-RPC на Windows с SDDL `0x0012019b`, Polkit/SDDL, телеметрия, профили, охлаждение, BLE LCT22002, подсветка).
   - `ucc-cli` — кросс-платформенная CLI-утилита и диагностика.
   - `ucc-desktop-tray` — лёгкий SNI-трей на Rust (без Qt/KDE).
   - `ucc-session-agent` — пользовательский агент сессии (уведомления, Wayland/Hyprland/KDE refresh, `LidDisplayHandler` DPMS).
   - `ucc-sleep`, `ucc-hardware`, `ucc-import-check` — системные помощники.
-  - `kernel/uwcc-rs/` — собственный чистый Rust-модуль ядра Linux (`GPL-2.0-only`, ADR-05) для `INOU0000` (`ECRR`/`ECRW`/`SMRW`/`PWUP`/`PWBT`/`PWDB`), Parade `PS8461E` MUX (`MXDS`/`MXDM`), WMI-событий и `hwmon`.
-- **Автономный клиент GUI:** `ucc-gui` на чистом `Qt6::Widgets` (`ADR-01`, без `KF6`, `QML`, `Qt6Bluetooth`, `libucc-dbus.so`), запускается по требованию; плюс расширение `ucc-gnome`.
+  - `kernel/uwcc-rs/` — собственный Rust-модуль ядра Linux (`GPL-2.0-only`, `ADR-05`) для `INOU0000` (`ECRR`/`ECRW`/`SMRW`/`PWUP`/`PWBT`/`PWDB`), Parade `PS8461E` MUX (`MXDS`/`MXDM`), WMI-событий и D3cold-безопасного `hwmon`.
+- **Переходный клиент GUI (`v1.0`–`v1.2`):** `ucc-gui` на чистом `Qt6::Widgets` (`ADR-01`, без `KF6`, `QML`, `Qt6Bluetooth`, `libucc-dbus.so`, контролируется `scripts/check_gui_ldd.sh`), запускается по требованию; плюс pure-GJS расширение `ucc-gnome`.
+- **Целевой клиент GUI (`v2.0.0 GA`, `ADR-14`):** полная замена `ucc-gui` на **Rust/Slint GUI** (software-first рендерер с доказанным D3cold на HIL и accessibility) с **полным удалением Qt6** из конечной поставки `v2.0.0 GA`.
 
----
+## 2. Сводная матрица завершённых этапов (`M0`–`M15` + `hardening/v1.0-ga`)
 
-## 2. Сводная матрица этапов (`M0`–`M15`)
-
-| Этап | Область | Статус | Краткий итог |
+| Этап | Область | Статус (`v1.0.0-rc2` / `e46bfb7`) | Краткий итог |
 | :--- | :--- | :--- | :--- |
 | **M0** | Воспроизводимая база и инвентаризация | **Done** | Baseline, аудит контрактов, фикстуры и схемы готовы. |
-| **M1** | Архитектурные решения (ADR-01..06) | **Done** | Все 6 ADR приняты; `M1.2–M1.4` отменены `ADR-01`. |
-| **M2** | Доменная модель (`ucc-core`, `ucc-config`) | **Done** | Типы, валидация, атомарная персистентность, `platform_paths`, оффлайн-импорт. |
-| **M3** | D-Bus API (123 метода, 7 сигналов) и `ucc-cli` | **Done** | Двойной алиас `com/de.uniwill.uccd`, Polkit, offload-линии, `ucc-cli`. |
-| **M4** | Аппаратный слой (`ucc-hardware`, `ucc-lighting`) | **Done** | `PlatformBackend`, CPU/RAPL, устройства, охлаждение, BLE LCT22002, 126-зонная RGB-клавиатура, Lightbar. |
-| **M5–M6** | Интегрированный `uccd` + `ucc-sleep` + `ucc-hardware` + `LidController` | **Done** | Полный цикл жизни, транзакции профилей, sleep/resume, wakeup policy. |
-| **M7** | Телеметрия CPU/GPU и 10-серийная история | **Almost Done** | Код и кодек готовы (`M7.1–M7.4, M7.6–M7.7`); осталась проверка `D3cold` на чистом простое (`M7.5`). |
+| **M1** | Архитектурные решения (`ADR-01..06`) | **Done** | Все 6 ADR приняты; `M1.2–M1.4` отменены `ADR-01`. |
+| **M2** | Доменная модель (`ucc-core`, `ucc-config`) | **Done** | Типы, валидация, атомарная `O_NOFOLLOW`-персистентность (`openat`/`renameat`), `platform_paths`, оффлайн-импорт в `0700`/`0600`. |
+| **M3** | D-Bus API (**130 методов, 7 сигналов**) и `ucc-cli` | **Done** | Двойной алиас `com/de.uniwill.uccd`, Polkit `system-bus-name` с rate-limiting, offload-линии, `ucc-cli`. |
+| **M4** | Аппаратный слой (`ucc-hardware`, `ucc-lighting`) | **Done** | `PlatformBackend`, CPU/RAPL, устройства, охлаждение, BLE LCT22002 (`PumpStabilizer`), 126-зонная RGB-клавиатура, Lightbar. |
+| **M5–M6** | Интегрированный `uccd` + `ucc-sleep` + `ucc-hardware` + `LidController` | **Done** | Полный цикл жизни, декомпозиция `uccd/src/backend/` на **11 доменных модулей**, транзакции профилей с откатом, sleep/resume, wakeup policy. |
+| **M7** | Телеметрия CPU/GPU и 10-серийная история | **Done (Code/CI)** | Код, единый `NvmlPowerCache`, D3cold-безопасный NVML (`unsafe with_library_path`) и кодек готовы; живая верификация `D3cold` остаётся в аппаратной приёмке (HIL). |
 | **M8** | Расширенная валидация, fuzz/proptest/stress | **Done** | Property/fuzz/stress-сьют интегрирован и проходит в CI. |
-| **M9** | Desktop & Session (`ucc-desktop-tray`, `ucc-session-agent`) | **Almost Done** | SNI-трей, Wayland/KDE/Hyprland refresh, DPMS, `pidfd`, `ActivateWithToken` готовы; осталась проверка рестарта композитора/мультисессии (`M9.8`). `M9.5` (X11) — **Deferred**. |
-| **M10** | Автономный `Qt6::Widgets` `ucc-gui` | **Almost Done** | Отвязан от `KF6`/`QML`/`Bluetooth`/`libucc-dbus.so`, `crates/ucc-gui` удалён, вкладка `Experimental` и `test_gui_audit` готовы; остались живая проверка клика из трея (`M10.7`) и дизайн-согласование иконок/`modules.d` (`M10.10`). |
-| **M11** | Утилиты и `ucc-gnome` | **Almost Done** | Rust `import-offline`, `xtask maintenance`, `parser-check`, чистая граница `ucc-gnome` готовы; осталась живая приёмка quick controls (`M11.5`). |
-| **M12** | Упаковка и CI/CD | **Almost Done** | `xtask dist`, Arch `PKGBUILD`, Linux/Windows/Nix/Release CI и SBOM готовы; остались `post_upgrade`/clean-install/downgrade drill (`M12.4`, `M12.9`) и автогенерация CLI assets (`BUILD-02`). `M12.3` (DEB/RPM/Nix) — **Deferred**. |
-| **M13** | Финальный cutover, документация и удаление legacy C++ | **In Progress** | `M13.10` (ребрендинг `ucc-rusted`) и `M13.11` (строгая документация EN/RU/AI без `README.en.md`) закрыты; остались живая приёмка (`M13.1–M13.6`), удаление legacy C++ runtime из `CMakeLists.txt` (`M13.7–M13.8`) и релизный тег (`M13.9`). |
-| **M14** | Собственный Rust-драйвер ядра `uwcc-rs` (ADR-05) | **Code Done, HW Pending** | `kernel/uwcc-rs/` (workspace `rustc 1.99.1`; проверена сборка на Linux 7.3.6 + `rustc 1.100.0` + `LLVM=1`), `ECRR`/`ECRW`/`SMRW`/`PWUP`/`PWBT`/`PWDB`, MUX `PS8461E`, `UwccBackend`, `RamFan 1.5`, USB webcam, `HidrawDeviceTransport`, DKMS/Arch/udev/modprobe и CI UAPI/`no_std` готовы (`M14.1–M14.7`); остались `uwcc-dkms` install/rollback (`M14.8`) и полная приёмка на `MECHREVO X6AR55xY` (`M14.9`). |
-| **M15** | Порт на Windows 11 (ADR-06) | **In Progress** | Фундамент `M15.1–M15.4` + CI `windows-check.yml` в коде (`platform_paths`, Named Pipe JSON-RPC, SCM service, `WindowsWmiEcBackend`, `nvml.dll`/Power/Display/Lid, WinRT BLE, `WindowsHidTransport`); остались Unix-гейтинг `nix` в `ucc-hardware`/`uccd`, Windows-трей (`Shell_NotifyIconW`), Named Pipe в `ucc-gui`, MSI/WiX/winget (`M15.6`) и тест на живой Windows 11. |
-
----
+| **M9** | Desktop & Session (`ucc-desktop-tray`, `ucc-session-agent`) | **Done (Code/CI)** | SNI-трей (`HasTemporaryFanCurves`), Wayland/KDE/Hyprland refresh, DPMS, `pidfd`, `ActivateWithToken` готовы; `M9.5` (X11) — **Deferred**. |
+| **M10** | Автономный `Qt6::Widgets` `ucc-gui` | **Done (Code/CI)** | Отвязан от `KF6`/`QML`/`Bluetooth`/`libucc-dbus.so` (`scripts/check_gui_ldd.sh` в CI), `crates/ucc-gui` удалён, вкладка `Experimental` и `test_gui_audit` готовы. |
+| **M11** | Утилиты и `ucc-gnome` | **Done** | Rust `import-offline`, `xtask maintenance` (`0700`/`0600` бэкапы), `parser-check`, чистая GJS-граница `ucc-gnome` готовы. |
+| **M12** | Упаковка и CI/CD | **Done** | `xtask dist`, `xtask check-versions` (**8 версионируемых манифестов** синхронизированы на `1.0.0-rc2`), Arch `PKGBUILD`, `debian/`, `ucc.spec`, `package.nix`/`flake.nix`, 6 SHA-pinned CI-воркфлоу (`build`, `windows-check`, `nix`, `release`, `scorecard`, `coverage`), динамические бейджи и SBOM готовы. |
+| **M13** | Финальный cutover, документация и удаление legacy C++ | **Done (`hardening/v1.0-ga`)** | Legacy C++ runtime и `contrib/` Python-скрипты удалены; ребрендинг `ucc-rusted`, заметки `1.0.0-rc2`, очистка чувствительных данных (BLE MAC) и 4-агентный hardening завершены. |
+| **M14** | Собственный Rust-драйвер ядра `uwcc-rs` (`ADR-05`) | **Done (Code/CI)** | `kernel/uwcc-rs/` (`ECRR`/`ECRW`/`SMRW`/`PWUP`/`PWBT`/`PWDB`, MUX `PS8461E`, `UwccBackend`, `RamFan 1.5`, `hwmon`, USB webcam, `HidrawDeviceTransport`, DKMS/Arch/udev/modprobe и CI UAPI/`no_std`) готовы и закалены. |
+| **M15** | Порт на Windows 11 (`ADR-06`) | **L1/L2 Done; Post-v1.0** | `platform_paths`, Named Pipe JSON-RPC (SDDL `0x0012019b`), SCM service (`ServiceLifecycle`), `WindowsWmiEcBackend`, `nvml.dll`/Power/Display/Lid, WinRT BLE seam, `WindowsHidTransport` и `windows-check.yml` в коде; перевод ручного управления вентиляторами на fail-closed до подписанного драйвера/GA и полная Windows-сборка вынесены в `FINAL_ROADMAP.md`. |
 
 ## 3. Осознанные отличия от legacy C++ baseline
 
 | ID | Отличие | Поведение в `ucc-rusted` |
 | :--- | :--- | :--- |
 | `DIFF-01` | Дубликаты ключей `keyboardBacklightStates` | Сериализация только уникальных валидированных ключей. |
-| `DIFF-02` | Отсутствовавший D-Bus метод `SetWebcam` | Добавлен типизированный `SetWebcam(b) -> b` (всего 123 метода). |
+| `DIFF-02` | Расширение D-Bus интерфейса | Интерфейс `com.uniwill.uccd` расширен и зафиксирован на уровне **130 D-Bus методов + 7 сигналов** (включая `SetWebcam(b) -> b`). |
 | `DIFF-03` | Несуществующий метод в `ucc-gnome` | Вызывается `GetKeyboardBacklightControlSupported`. |
 | `DIFF-04` | Ложные `true` при ошибках записи железа | Строгое возвращение `false` / `Err` при отказе записи. |
 | `DIFF-05` | Крах парсера YCbCr/YUV420 на пустом списке | Безопасная обработка пустого списка режимов дисплея. |
@@ -56,56 +59,34 @@
 | `DIFF-09` | Раздельные namespace `com/de.uniwill.uccd` | Одновременная регистрация обоих путей и имён на шине. |
 | `DIFF-10` | Путаница ступеней помпы `0..4` и кода `1` (`12V`) | Нормализованные ступени `0..=4` в профилях; `12V` жёстко запрещён в энкодере. |
 
----
+## 4. План миграции `v1.0 → v1.2 → v2.0` (Strangler Fig + правила аудита ARB)
 
-## 4. Единый чек-лист: выполнено vs осталось
+Переход от `v1.0` к целевой платформе `v2.0` выполняется итеративно по паттерну **Strangler Fig** без «большого взрыва» и без ломки публичных контрактов (`130 D-Bus методов + 7 сигналов` и `settings.json` v1):
 
-### Выполнено (закрыто в коде и тестах)
-- [x] `M0`–`M6`, `M8`: базовые контракты, `ADR-01..06`, `ucc-core`, `ucc-config`, `ucc-dbus` (123 метода + 7 сигналов), `ucc-cli`, `ucc-hardware` (крейт + бинарник), `ucc-lighting`, `uccd`, `ucc-sleep`, `ucc-import-check`, `LidController`, `WakeupPolicy`, fuzz/proptest/stress-сьют.
-- [x] `M7.1–M7.4, M7.6–M7.7`: телеметрия CPU/RAPL, i915/xe/AMD/NVML, 10-серийная история и бинарный кодек.
-- [x] `M9.1–M9.4, M9.6–M9.7, M9.9`: Rust `ucc-desktop-tray` (SNI), `ucc-session-agent` (уведомления, Hyprland/KDE refresh, DPMS), `pidfd`, `ActivateWithToken`.
-- [x] `M10.1–M10.6, M10.8–M10.9`: автономный `Qt6::Widgets` `ucc-gui` без `KF6`/`QML`/`Bluetooth`/`libucc-dbus.so`, удаление `crates/ucc-gui`, вкладка `Experimental`, `test_gui_audit`.
-- [x] `M11.1–M11.4, M11.6, M11.8` (`M11.7` заменено `ADR-03`): Rust `import-offline`, `xtask maintenance`, `parser-check`, чистая граница `ucc-gnome`.
-- [x] `M12.1–M12.2, M12.5–M12.8, M12.10`: `xtask dist`, Arch `PKGBUILD` (`ucc-rusted`), Linux/Windows/Nix/Release CI и SBOM.
-- [x] `M13.10`, `M13.11`: ребрендинг `ucc-rusted`, актуализация документации EN/RU/AI, удаление устаревшего `README.en.md` и мусорных планов.
-- [x] `M14.1–M14.7`: `kernel/uwcc-rs` (`uwcc_rs.rs`, `validation.rs`, `ring_buffer.rs`, `acpi_shim.c` с `ECRR`/`ECRW`/`SMRW`/`PWUP`/`PWBT`/`PWDB` и MUX `PS8461E`), `UwccBackend`, `RamFan 1.5`, USB webcam, `HidrawDeviceTransport`, выбор бэкенда в `uccd`, DKMS/Arch/modprobe/udev, CI UAPI/`no_std` + C++20 проверки.
-- [x] `M15.1–M15.4` + CI `M15.5`: `platform_paths`, Named Pipe JSON-RPC, SCM service, `WindowsWmiEcBackend`, `nvml.dll`/Power/Display/Lid, WinRT BLE, `WindowsHidTransport`, `windows-check.yml`.
+### 4.1. Инварианты процесса и запрет усечения требований (`A01-01`, `A01-02`)
+1. **Единый реестр объёма (`REQUIREMENTS_TRACEABILITY.toml`):** все **74 обязательных требования** (`v1.2.0 GA` и `v2.0.0 GA`) зафиксированы в машиночитаемом реестре и привязаны к контрактам `C01–C13` и доказательным гейтам `F01–F20` / `G-PROCESS..G-RELEASE`.
+2. **Жёсткое правило `BLOCKED` вместо усечения scope (`A01-01`):** исход `No-Go` по эксперименту или технологии позволяет **сменить реализацию/технологический стек**, но **никогда не удаляет** обязательные требования (`Tier 2 OEM IT5571`, `Driver-in-VM`, `Rust graphical UI`, объём `v2.0.0 GA`). Отсутствующее, неубедительное или неподдержанное доказательство по любому обязательному требованию переводит релизный гейт в состояние **`BLOCKED`** (никаких `N/A` и тихого вырезания).
+3. **Раздельные MSRV-пороги и скоуп `async-io` (`A02-01`, `A02-02`):**
+   - Базовый production workspace сохраняет **MSRV `1.89`** (`edition = "2021"`).
+   - **Slint `1.19.1`** требует отдельный package MSRV **`1.95`** (в `ucc-gui` / стенде); **Wasmtime `51` / Cranelift `0.138`** требует отдельный package MSRV **`1.97`** (в изолированном процессе `ucc-extension-host`).
+   - Запрет `async-io` ограничивается **привилегированным демоном `uccd`**; в Linux GUI Slint с accessibility (`accesskit_unix → zbus 5.19 → async-io 2.6`) граф проверяется отдельно с сохранением запрета на `wgpu`/GPU-пробуждение в CPU-first артефакте.
+4. **Автоматический гейт согласованности (`K-1`, `A01-03`):** `scripts/check_arch_docs.py` в CI проверяет обязательное наличие всех нормативных документов, замкнутость всех переходов `WriteState`/FSM (необъявленное состояние = fail), отсутствие лазеек усечения scope, целостность `REQUIREMENTS_TRACEABILITY.toml` и точное совпадение живого количества D-Bus методов/сигналов и `8` манифестов.
 
-### Осталось выполнить
+### 4.2. Пошаговая траектория миграции (нормативный roadmap — [`FINAL_ROADMAP.md`](../architecture/FINAL_ROADMAP.md), `Stage 0 → Stage 7`)
 
-#### A. Расширенное тестовое покрытие и полировка (Linux + Windows)
-- [ ] Закрыть все оставшиеся пункты матрицы тестов (Волна 2) для `ucc-core`, `ucc-config`, `ucc-hardware` (Linux + Windows), `ucc-lighting`, `ucc-dbus`, `uccd`, `ucc-cli`, `ucc-session-agent`, `xtask`, `kernel/uwcc-rs`, `libucc-dbus`, `ucc-gui`, `ucc-gnome`.
-- [ ] Закрыть открытую минорную находку `FINDING-V2-06` (обезличивание личных ID профилей в тестовой фикстуре `settings.json`).
+Единственным нормативным источником стадий и gate IDs является [`FINAL_ROADMAP.md`](../architecture/FINAL_ROADMAP.md); единственным нормативным источником семантики контрактов — [`ARCHITECTURE_CONTRACTS.md`](../architecture/ARCHITECTURE_CONTRACTS.md) (`C01–C13`). Ниже приведена краткая проекция миграции (Strangler Fig):
 
-#### B. Аппаратная и системная приёмка Linux (`M7.5`, `M9.8`, `M10.7`, `M11.5`, `M12.4`, `M12.9`, `M13.1–M13.6`)
-- [ ] Подтвердить `D3cold` NVIDIA RTX 5080 на простое без нагрузки композитора/`mpvpaper` (`M7.5`) и интерактивный клик из трея (`M10.7`).
-- [ ] Проверить падение/перезапуск композитора и мультисессии (`M9.8`), а также живую работу quick controls и уведомлений (`M11.5`).
-- [ ] Выполнить чистую установку, одноимённый `post_upgrade`, reboot/autostart и downgrade/rollback drill (`M12.4`, `M12.9`, `M13.1`, `M13.5`).
-- [ ] Пройти аппаратную матрицу: все 10 страниц `ucc-gui`, реальный suspend/resume, переключения AC/BAT и 24–72 ч soak-тест (`M13.2–M13.4`, `M13.6`).
+| Стадия (`FINAL_ROADMAP.md`) | Целевой релиз | Шаги миграции (Strangler Fig) | Нормативные гейты (`FINAL_ROADMAP.md`) и откат |
+| :--- | :--- | :--- | :--- |
+| **Stage 0: Нормативная фиксация** | `v1.0.0 GA` | Закрепление exact SHA, `C01–C13`, `REQUIREMENTS_TRACEABILITY.toml` (`74` требования), усиленный `K-1` (`design` vs `release-gate`), живая приёмка `v1.0.0-rc2`. | `G-PROCESS`; никаких wire/config изменений; откат `v1.0` на `tuxedo-drivers` по [`MIGRATION_AND_RECOVERY.md`](../MIGRATION_AND_RECOVERY.md). |
+| **Stage 1: Параллельные feasibility spikes** | `v1.1.0-pre` | Изолированные прототипы без persistent API для первых блокеров: OEM `IT5571`, `Driver-in-VM`, Linux/Windows fan safety (`C03`), protected rollback (`C04`/`C05`), Rust CPU GUI (`C13`). | `G-IT5571`, `G-LINUX-VM`, `G-PLANT`, `G-LINUX-FAN`, `G-WIN-FAN`, `G-GUI`, `G-D3COLD`, `G-NUM`, `G-FENCE`, `G-JOURNAL`; статус `Unknown` держит гейт `BLOCKED`. |
+| **Stage 2: M16 contract-first extraction** | `v1.1.x` | Поэтапная замена `LiveUccdBackend` через `ExecutionPorts`, очереди арбитра по `PhysicalConflictSet` (`C01`), `Retire`-fencing, `ProfileTxEngine` с durable `C05` и без универсального read-before-compensate fallback (`C04`), Linux protected `CLAIM`/`HEARTBEAT` (legacy UAPI — только чтение и безопасный `auto`, `C03`), Windows preview fail-closed (`M16.WIN-PREVIEW-SAFETY`). | `G-PROCESS`, `G-FENCE`, `G-JOURNAL`, `G-LINUX-FAN`; shadow-наблюдение → single-authority cutover per capability; откат через quiesce + readback. |
+| **Stage 3: Полный Simulation Stand** | `v1.2.0-rc` | Tier 0 → 1 → OEM Tier 2 (`IT5571`), `HardwareSpec` codegen + подписанный `Trusted E6 Registry` (`C10`), Adversarial Plant + независимый Oracle (`C11`), Linux/Windows VM (`Driver-in-VM`), `WorldSnapshot` + Replay (`C09`), Rust Stand GUI/TUI (`C13`), `8000 Hz` Input (`C12`). | `G-SIM`, `G-NUM`, `G-ORACLE`, `G-IT5571`, `G-PLANT`, `G-E6`, `G-INPUT`, `G-GUI`, `G-LINUX-VM`, `G-WIN-VM`, `G-HIL`. |
+| **Stage 4: `v1.2.0 GA`** | **`v1.2.0 GA`** | Закрытие всех `1.2.0` строк `REQUIREMENTS_TRACEABILITY.toml` с signed evidence, `Modes A/B/C`, M16 и Canary soak (`≥ 7` дней). | `G-RELEASE`, `G-PERF` + все `1.2.0` гейты (`release-gate --target-release 1.2.0`); обратимая миграция `v1.0 ↔ v1.2` (`C05`). |
+| **Stage 5–6: M17–M19 & GUI/Windows cutover** | `v1.3 → v1.5` | `M17` (`ucc-extension-host` с Wasmtime `51` / MSRV `1.97`, 4 рантайма, SDK `ucc-contracts`), `M18` (Device Broker, `8000 Hz` Input, бинды), `M19` (Automation Engine), Windows SCM/WinRT/MSI, 12-пунктовый Rust/Slint GUI parity (`MSRV 1.95`). | `G-PLUGIN`, `G-WASM`, `G-GUI`, `G-INPUT`, `G-WIN-FAN`, `G-WIN-L6`, `G-D3COLD`; переходный Qt6 сохраняется до прохождения parity. |
+| **Stage 7: `v2.0.0 GA`** | **`v2.0.0 GA`** | Полный переход на **Rust/Slint GUI с полным удалением Qt6** из поставки `v2.0.0`, Windows L6 signed MSI, независимый HIL и подписанные артефакты. | `G-WIN-L6`, `G-RELEASE`, `G-D3COLD`, `G-PERF`, `G-HIL` (`release-gate --target-release 2.0.0`); при невыполнении любого обязательного гейта релиз `BLOCKED`. |
 
-#### C. Финализация Linux-ветки и удаление legacy C++ (`M13.7–M13.9`, `M10.10`, `BUILD-02`)
-- [ ] Удалить legacy C++ runtime (`uccd`, `ucc-cli`, `ucc-session`, `ucc-desktop`, `ucc-tray`) из `CMakeLists.txt` и активной поставки (`M13.7–M13.8`).
-- [ ] Встроить автогенерацию CLI-ассетов (manpages/completions) в build-пайплайн (`BUILD-02`).
-- [ ] Согласовать и реализовать единый дизайн/динамические иконки трея/`modules.d` (`M10.10`).
-- [ ] Обновить `CHANGELOG.md` и выпустить проверенный релизный тег (`M13.9`).
+## 5. Критерии готовности и аварийный откат
 
-#### D. Живая приёмка `uwcc-rs` (`M14.8–M14.9`)
-- [ ] Собрать и установить `uwcc-dkms` на живом ядре, проверить blacklist `tuxedo-drivers` и чистый откат (`M14.8`).
-- [ ] Провести полную аппаратную приёмку `uwcc-rs` + `UwccBackend` + `HidrawDeviceTransport` на `MECHREVO X6AR55xY` (`M14.9`).
-
-#### E. Завершение Windows-порта (`M15`)
-- [ ] Вынести `nix` под `[target.'cfg(unix)'.dependencies]` в `crates/ucc-hardware/Cargo.toml`, `crates/uccd/Cargo.toml` и `crates/ucc-desktop/Cargo.toml`, заменить негейтированный `nix::Error` и расширить `windows-check.yml` на `ucc-hardware`, `ucc-lighting`, `ucc-cli`, `uccd`.
-- [ ] Реализовать нативный Windows-трей (`Shell_NotifyIconW` в `crates/ucc-desktop`) и Named Pipe клиент в `ucc-gui` (`M15.5`).
-- [ ] Завершить живую реализацию `LiveWinRtGattBridge` и `WmiBrightnessBridge`, выровнять карту EC-регистров `windows_wmi` ↔ `uwcc`.
-- [ ] Собрать и проверить инсталлятор MSI/WiX/Inno + `winget` (`M15.6`) и провести живое тестирование на Windows 11.
-
-#### Отложено на сообщество (Deferred)
-- `M9.5` — X11 session refresh adapter.
-- `M12.3` — нативные пакетные сборки DEB/RPM/Nix.
-
----
-
-## 5. Критерии готовности и откат
-
-Релиз считается готовым после закрытия разделов **A–D** для Linux (и **E** для Windows-релизов) при зелёном CI (`.github/workflows/build.yml`, `windows-check.yml`, `nix.yml`, `release.yml`).
-Процедура аварийного отката на `tuxedo-drivers` и резервные копии конфигов описана в [`docs/MIGRATION_AND_RECOVERY.md`](../MIGRATION_AND_RECOVERY.md).
+- **Контроль качества в CI:** зелёные прогоны `.github/workflows/build.yml`, `windows-check.yml`, `nix.yml`, `release.yml`, `scorecard.yml`, `coverage.yml`, валидатор `scripts/check_arch_docs.py` (`K-1`) и контрактные тесты упаковки (`crates/xtask/tests/packaging_contracts.rs`, `tests/test_contrib_packaging.py`).
+- **Аварийный откат:** процедура возврата на `tuxedo-drivers`, проверка `ucc-hardware --fan-auto` и восстановление резервных копий `/etc/ucc/` описаны в [`docs/MIGRATION_AND_RECOVERY.md`](../MIGRATION_AND_RECOVERY.md).

@@ -590,3 +590,186 @@ fn regression_fan_control_empty_curve_thermal_safety_override() {
         }
     }
 }
+
+#[test]
+fn regression_legacy_null_defaults_and_dto_parity() {
+    let profile_json = r#"{
+        "id": "null-compat",
+        "name": "Null Compat",
+        "description": null,
+        "display": {
+            "brightness": null,
+            "useBrightness": null,
+            "refreshRate": null,
+            "useRefRate": null,
+            "xResolution": null,
+            "yResolution": null,
+            "useResolution": null
+        },
+        "webcam": { "status": null, "useStatus": null },
+        "fan": {
+            "useControl": null,
+            "fanProfile": null,
+            "sameSpeed": null,
+            "autoControlWC": null,
+            "manualFanSpeed": null,
+            "manualPumpVoltage": null,
+            "enableWaterCooler": null,
+            "tableCPU": null,
+            "tableGPU": null,
+            "tablePump": null,
+            "tableWaterCoolerFan": null
+        },
+        "odmProfile": "balanced",
+        "odmPowerLimits": [35, 45],
+        "keyboard": {
+            "keyboardProfileName": null,
+            "keyboardProfileId": "kbd-1",
+            "keyboardProfileData": null,
+            "customKey": 7
+        },
+        "charging": {
+            "chargeType": " Standard ",
+            "startThreshold": 40,
+            "endThreshold": 80
+        },
+        "customTop": "keep-me"
+    }"#;
+
+    let from_profile: ucc_core::UccProfile =
+        serde_json::from_str(profile_json).expect("UccProfile must accept null defaults");
+    assert_eq!(from_profile.display.brightness, 100);
+    assert_eq!(from_profile.display.refresh_rate, -1);
+    assert!(from_profile.webcam.status);
+    assert!(from_profile.fan.use_control);
+    assert_eq!(from_profile.fan.fan_profile, "fan-balanced");
+    assert_eq!(
+        from_profile.charging.charge_type,
+        Some(ucc_core::ChargeType::Standard)
+    );
+
+    let from_dto = ucc_core::LegacyProfileDto::parse_json(profile_json)
+        .expect("LegacyProfileDto must accept null defaults, bare odmProfile/odmPowerLimits, nested charging");
+    assert_eq!(from_dto.display.brightness, 100);
+    assert_eq!(from_dto.display.refresh_rate, -1);
+    assert!(from_dto.webcam.status);
+    assert!(from_dto.fan.use_control);
+    assert_eq!(from_dto.fan.fan_profile, "fan-balanced");
+    assert_eq!(from_dto.odm_profile_name.as_deref(), Some("balanced"));
+    assert_eq!(from_dto.odm_power_limits, vec![35, 45]);
+    assert_eq!(from_dto.keyboard.keyboard_profile_id, "kbd-1");
+    assert_eq!(
+        from_dto.keyboard.extra.get("customKey"),
+        Some(&serde_json::json!(7))
+    );
+    assert_eq!(
+        from_dto.extra.get("customTop"),
+        Some(&serde_json::json!("keep-me"))
+    );
+    assert_eq!(
+        from_dto.charging.charge_type,
+        Some(ucc_core::ChargeType::Standard)
+    );
+    assert_eq!(from_dto.charging.start_threshold, Some(40));
+    assert_eq!(from_dto.charging.end_threshold, Some(80));
+
+    let fan_profile: ucc_core::FanProfile = serde_json::from_str(
+        r#"{"id":"f1","name":"F1","tableCPU":null,"tableGPU":null,"tablePump":null,"tableWaterCoolerFan":null}"#,
+    )
+    .expect("FanProfile must accept null tables");
+    assert!(fan_profile.table_cpu.is_empty());
+
+    let curve: ucc_core::FanCurve =
+        serde_json::from_str(r#"{"points":null}"#).expect("FanCurve must accept null points");
+    assert!(curve.points.is_empty());
+
+    let exp: ucc_core::ExperimentalSettings =
+        serde_json::from_str(r#"{"modeButton0x00b0Action":null,"hotkeyActions":null}"#)
+            .expect("ExperimentalSettings must accept null fields");
+    assert_eq!(exp.mode_button_0x00b0_action, "firmware");
+    assert!(exp.hotkey_actions.is_empty());
+
+    let legacy_settings: ucc_core::LegacySettingsDto = serde_json::from_str(
+        r#"{"fahrenheit":null,"stateMap":null,"profiles":null,"customKeyboardProfiles":null,"customFanProfiles":null,"cpuSettingsEnabled":null,"fanControlEnabled":null,"keyboardBacklightControlSupported":null,"keyboardLayout":null,"experimental":null}"#,
+    )
+    .expect("LegacySettingsDto must accept null fields");
+    assert!(legacy_settings.cpu_settings_enabled);
+    assert!(legacy_settings.fan_control_enabled);
+    assert!(legacy_settings.keyboard_backlight_control_supported);
+    assert_eq!(legacy_settings.keyboard_layout, "auto");
+    assert_eq!(
+        legacy_settings.experimental.mode_button_0x00b0_action,
+        "firmware"
+    );
+}
+
+#[test]
+fn regression_experimental_settings_preserves_unknown_v1_1_extra_fields() {
+    let raw = json!({
+        "modeButton0x00b0Action": "cycle_profiles",
+        "v11ManualPwmLeaseSecs": 30,
+        "v11StorageDrainThreshold": 60
+    });
+    let parsed: ExperimentalSettings = serde_json::from_value(raw).expect("parse with extra");
+    assert_eq!(parsed.mode_button_0x00b0_action, "cycle_profiles");
+    assert_eq!(parsed.extra.get("v11ManualPwmLeaseSecs"), Some(&json!(30)));
+    assert_eq!(
+        parsed.extra.get("v11StorageDrainThreshold"),
+        Some(&json!(60))
+    );
+    assert!(parsed.validate().is_ok());
+
+    let rt = serde_json::to_value(&parsed).expect("serialize with extra");
+    assert_eq!(rt["modeButton0x00b0Action"], "cycle_profiles");
+    assert_eq!(rt["v11ManualPwmLeaseSecs"], 30);
+    assert_eq!(rt["v11StorageDrainThreshold"], 60);
+}
+
+#[test]
+fn regression_extra_maps_reject_shadowing_known_keys_and_legacy_settings_dto_preserves_extra() {
+    for reserved in ["modeButton0x00b0Action", "hotkeyActions"] {
+        let mut exp = ExperimentalSettings::default();
+        exp.extra
+            .insert(reserved.to_string(), json!("shadowed_value"));
+        assert!(
+            exp.validate().is_err(),
+            "ExperimentalSettings::validate must reject reserved extra key '{reserved}'"
+        );
+    }
+
+    for reserved in ["id", "fan", "nvidiaDynamicBoostW", "chargeStartThreshold"] {
+        let mut prof = UccProfile::new("p1", "P1");
+        prof.extra.insert(reserved.to_string(), json!(1));
+        assert!(
+            prof.validate().is_err(),
+            "UccProfile::validate must reject reserved extra key '{reserved}'"
+        );
+    }
+
+    for reserved in [
+        "keyboardProfileName",
+        "keyboardProfileId",
+        "keyboardProfileData",
+    ] {
+        let mut prof = UccProfile::new("p1", "P1");
+        prof.keyboard.extra.insert(reserved.to_string(), json!("x"));
+        assert!(
+            prof.validate().is_err(),
+            "UccProfile::validate must reject reserved keyboard.extra key '{reserved}'"
+        );
+    }
+
+    let raw_settings = json!({
+        "platformBackend": "uwcc",
+        "waterCoolerEnabled": true,
+        "fnLockEnabled": true,
+        "futureV11Flag": "keep-me"
+    });
+    let dto: ucc_core::LegacySettingsDto =
+        serde_json::from_value(raw_settings).expect("deserialize LegacySettingsDto with extra");
+    let rt = serde_json::to_value(&dto).expect("serialize LegacySettingsDto with extra");
+    assert_eq!(rt["platformBackend"], "uwcc");
+    assert_eq!(rt["waterCoolerEnabled"], true);
+    assert_eq!(rt["fnLockEnabled"], true);
+    assert_eq!(rt["futureV11Flag"], "keep-me");
+}

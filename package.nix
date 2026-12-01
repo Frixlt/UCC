@@ -2,43 +2,89 @@
 {
   lib,
   cmake,
-  coreutils,
-  gawk,
+  ninja,
+  dbus,
+  iw,
   kdePackages,
-  gnugrep,
-  procps,
-  util-linux,
-  which,
   stdenv,
   cargo,
   rustc,
   rustPlatform,
   pkg-config,
   libxcb-cursor,
-  systemd,
-  makeWrapper,
+  systemdMinimal,
+  makeBinaryWrapper,
   tuxedo-drivers ? null,
   src ? ./., # default to the source tree containing this file
-  version ? "1.0.0-rc1",
+  version ? "1.0.0-rc2",
 }:
 
+let
+  filteredSrc =
+    if lib.isDerivation src then
+      src
+    else
+      lib.cleanSourceWith {
+        inherit src;
+        filter =
+          path: type:
+          let
+            rel = lib.removePrefix "${toString src}/" (toString path);
+          in
+          lib.cleanSourceFilter path type
+          && (
+            !(lib.hasPrefix "docs/" rel)
+            || lib.elem rel [
+              "docs/BUILDING.md"
+              "docs/COMPARISON.md"
+              "docs/TESTING.md"
+            ]
+          )
+          && !(lib.elem rel [
+            ".github"
+            "AGENTS.md"
+            "CONTRIBUTING.md"
+            "Makefile"
+            "PKGBUILD"
+            "cliff.toml"
+            "contrib"
+            "debian"
+            "deny.toml"
+            "extra-fixtures"
+            "flake.lock"
+            "flake.nix"
+            "kernel"
+            "nix"
+            "package.nix"
+            "run-preview.sh"
+            "screenshots"
+            "scripts"
+            "stand-fixtures"
+            "tests"
+            "treefmt.nix"
+            "ucc.install"
+            "ucc.spec"
+          ]);
+      };
+in
 stdenv.mkDerivation {
   pname = "ucc";
   inherit version;
 
-  inherit src;
+  src = filteredSrc;
 
   cargoDeps = rustPlatform.importCargoLock {
-    lockFile = "${src}/Cargo.lock";
+    lockFile = if lib.isPath src then src + "/Cargo.lock" else "${src}/Cargo.lock";
   };
 
   nativeBuildInputs = [
     cmake
+    ninja
     cargo
     rustc
     rustPlatform.cargoSetupHook
     pkg-config
-    makeWrapper
+    makeBinaryWrapper
     kdePackages.wrapQtAppsHook
   ];
 
@@ -47,7 +93,6 @@ stdenv.mkDerivation {
     kdePackages.qtcharts
     kdePackages.qtwayland
     libxcb-cursor
-    systemd
   ]
   ++ lib.optionals (tuxedo-drivers != null) [
     tuxedo-drivers
@@ -65,31 +110,47 @@ stdenv.mkDerivation {
 
   postPatch = ''
     rustSourceRoot="$PWD"
+    # NixOS does not populate /usr/bin; bake store/system paths into trusted
+    # executable allowlists so ucc-sleep and PowerDeviceController work in release builds.
+    substituteInPlace crates/uccd/src/sleep_state.rs \
+      --replace-fail '"/usr/bin/systemctl"' '"${systemdMinimal}/bin/systemctl"'
+    substituteInPlace crates/ucc-hardware/src/devices/controller.rs \
+      --replace-fail '"/bin/systemctl",' '"/bin/systemctl", "${systemdMinimal}/bin/systemctl",' \
+      --replace-fail '"/sbin/iw",' '"/sbin/iw", "${iw}/bin/iw",' \
+      --replace-fail 'Self::new("/sys", "/proc", default_process_runner(), "/usr/bin")' 'Self::new("/sys", "/proc", default_process_runner(), "/run/current-system/sw/bin")'
   '';
 
   postBuild = ''
     (cd "$rustSourceRoot" &&
-      cargo build --workspace --bins --release --locked --offline --target-dir "$NIX_BUILD_TOP/rust-target")
+      cargo build --workspace --exclude xtask --bins --release --locked --offline -j "$NIX_BUILD_CORES" --target-dir "$NIX_BUILD_TOP/rust-target")
   '';
 
   postInstall = ''
-    "$NIX_BUILD_TOP/rust-target/release/xtask" install-runtime "$out" "$NIX_BUILD_TOP/rust-target/release"
+    for bin in uccd ucc-cli ucc-desktop-tray ucc-session-agent; do
+      install -Dm755 "$NIX_BUILD_TOP/rust-target/release/$bin" "$out/bin/$bin"
+    done
+    for helper in ucc-hardware ucc-sleep ucc-import-check; do
+      install -Dm755 "$NIX_BUILD_TOP/rust-target/release/$helper" "$out/lib/ucc/$helper"
+    done
+  ''
+  + lib.optionalString (stdenv.buildPlatform.canExecute stdenv.hostPlatform) ''
+    install -d \
+      "$out/share/man/man1" \
+      "$out/share/bash-completion/completions" \
+      "$out/share/zsh/site-functions" \
+      "$out/share/fish/vendor_completions.d"
+    "$out/bin/ucc-cli" man > "$out/share/man/man1/ucc-cli.1"
+    "$out/bin/ucc-cli" completions bash > "$out/share/bash-completion/completions/ucc-cli"
+    "$out/bin/ucc-cli" completions zsh > "$out/share/zsh/site-functions/_ucc-cli"
+    "$out/bin/ucc-cli" completions fish > "$out/share/fish/vendor_completions.d/ucc-cli.fish"
   '';
 
   dontWrapQtApps = true;
   postFixup = ''
     wrapQtApp "$out/bin/ucc-gui"
-    wrapProgram $out/bin/uccd \
-      --prefix PATH : "${
-        lib.makeBinPath [
-          coreutils
-          gawk
-          gnugrep
-          procps
-          util-linux
-          which
-        ]
-      }"
+    # Keep $out/bin/uccd unwrapped so /proc/<pid>/comm remains "uccd" for `uccd --stop`.
+    wrapProgram "$out/bin/ucc-session-agent" \
+      --prefix PATH : "${lib.makeBinPath [ dbus ]}"
 
     # The upstream unit/DBus activation files use /usr/bin paths which do not
     # exist on NixOS. Keep the files installed by CMake, but patch paths to the
@@ -107,8 +168,7 @@ stdenv.mkDerivation {
         --replace-fail "/usr/lib/ucc/ucc-hardware" "$out/lib/ucc/ucc-hardware"
     fi
     substituteInPlace "$out/lib/systemd/system/uccd-sleep.service" \
-      --replace-fail "/usr/lib/ucc/ucc-sleep" "$out/lib/ucc/ucc-sleep" \
-      --replace-fail "[Service]" "$(printf '[Service]\nEnvironment=UCC_SYSTEMCTL=%s/bin/systemctl' "${systemd}")"
+      --replace-fail "/usr/lib/ucc/ucc-sleep" "$out/lib/ucc/ucc-sleep"
 
     if [ -f "$out/lib/systemd/user/ucc-desktop-tray.service" ]; then
       substituteInPlace "$out/lib/systemd/user/ucc-desktop-tray.service" \
@@ -118,7 +178,6 @@ stdenv.mkDerivation {
       substituteInPlace "$out/lib/systemd/user/ucc-session-agent.service" \
         --replace-fail "/usr/bin/ucc-session-agent" "$out/bin/ucc-session-agent"
     fi
-
   '';
 
   meta = with lib; {

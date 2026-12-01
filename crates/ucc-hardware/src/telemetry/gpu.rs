@@ -134,12 +134,13 @@ pub fn read_pci_slot_name(sysfs: &dyn Sysfs, uevent_path: &Path) -> Option<Strin
 fn parse_max_amd_freq_mhz(content: &str) -> Option<f64> {
     let mut best: Option<f64> = None;
     for token in content.split(|c: char| !c.is_ascii_alphanumeric()) {
-        if token.len() <= 3 {
+        let bytes = token.as_bytes();
+        if bytes.len() <= 3 {
             continue;
         }
-        let lower = token.to_ascii_lowercase();
-        if let Some(num_str) = lower.strip_suffix("mhz") {
-            if let Ok(mhz) = num_str.parse::<f64>() {
+        let split_at = bytes.len() - 3;
+        if bytes[split_at..].eq_ignore_ascii_case(b"mhz") {
+            if let Ok(mhz) = token[..split_at].parse::<f64>() {
                 if mhz.is_finite() && mhz > 0.0 {
                     best = Some(best.map_or(mhz, |prev| prev.max(mhz)));
                 }
@@ -308,14 +309,52 @@ pub fn read_intel_igpu_sysfs(sysfs: &dyn Sysfs, card_dir: &Path, now: Instant) -
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct IntelGtFreqPaths {
+    pub act: PathBuf,
+    pub cur: PathBuf,
+    pub max: PathBuf,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) enum IntelFreqLayout {
-    I915MultiGt(Vec<PathBuf>),
-    I915Legacy {
-        act: PathBuf,
-        cur: PathBuf,
-        max: PathBuf,
-    },
-    Xe(Vec<PathBuf>),
+    I915MultiGt(Vec<IntelGtFreqPaths>),
+    I915Legacy(IntelGtFreqPaths),
+    Xe(Vec<IntelGtFreqPaths>),
+}
+
+fn build_intel_gt_freq_paths(
+    dirs: &[PathBuf],
+    act_name: &str,
+    cur_name: &str,
+    max_name: &str,
+) -> Vec<IntelGtFreqPaths> {
+    dirs.iter()
+        .map(|dir| IntelGtFreqPaths {
+            act: dir.join(act_name),
+            cur: dir.join(cur_name),
+            max: dir.join(max_name),
+        })
+        .collect()
+}
+
+fn read_intel_freq_from_paths(
+    sysfs: &dyn Sysfs,
+    gt_paths: &[IntelGtFreqPaths],
+) -> (Option<f64>, Option<f64>) {
+    let mut best_cur: Option<f64> = None;
+    let mut best_max: Option<f64> = None;
+    for gt in gt_paths {
+        if let Some(f) = read_intel_freq_pair(sysfs, &gt.act, &gt.cur) {
+            best_cur = Some(best_cur.map_or(f, |prev| prev.max(f)));
+        }
+        if let Some(m) = read_i64(sysfs, &gt.max)
+            .filter(|&v| v >= 0)
+            .map(|v| v as f64)
+        {
+            best_max = Some(best_max.map_or(m, |prev| prev.max(m)));
+        }
+    }
+    (best_cur, best_max)
 }
 
 #[derive(Debug, Clone)]
@@ -358,15 +397,15 @@ pub(crate) fn resolve_and_read_intel_igpu(
     }
 
     let (mut core_freq_mhz, mut max_core_freq_mhz) = if !i915_gt_dirs.is_empty() {
-        let pair = read_intel_freq_from_dirs(
-            sysfs,
+        let gt_paths = build_intel_gt_freq_paths(
             &i915_gt_dirs,
             "rps_act_freq_mhz",
             "rps_cur_freq_mhz",
             "rps_RP0_freq_mhz",
         );
+        let pair = read_intel_freq_from_paths(sysfs, &gt_paths);
         if pair.0.is_some() || pair.1.is_some() {
-            freq_layout = Some(IntelFreqLayout::I915MultiGt(i915_gt_dirs));
+            freq_layout = Some(IntelFreqLayout::I915MultiGt(gt_paths));
         }
         pair
     } else {
@@ -375,19 +414,17 @@ pub(crate) fn resolve_and_read_intel_igpu(
 
     // 2. Legacy single-GT i915 (`cardN/gt_*_freq_mhz`)
     if core_freq_mhz.is_none() && max_core_freq_mhz.is_none() {
-        let legacy_act = card_dir.join("gt_act_freq_mhz");
-        let legacy_cur = card_dir.join("gt_cur_freq_mhz");
-        let legacy_max = card_dir.join("gt_RP0_freq_mhz");
-        core_freq_mhz = read_intel_freq_pair(sysfs, &legacy_act, &legacy_cur);
-        max_core_freq_mhz = read_i64(sysfs, &legacy_max)
+        let legacy = IntelGtFreqPaths {
+            act: card_dir.join("gt_act_freq_mhz"),
+            cur: card_dir.join("gt_cur_freq_mhz"),
+            max: card_dir.join("gt_RP0_freq_mhz"),
+        };
+        core_freq_mhz = read_intel_freq_pair(sysfs, &legacy.act, &legacy.cur);
+        max_core_freq_mhz = read_i64(sysfs, &legacy.max)
             .filter(|&v| v >= 0)
             .map(|v| v as f64);
         if core_freq_mhz.is_some() || max_core_freq_mhz.is_some() {
-            freq_layout = Some(IntelFreqLayout::I915Legacy {
-                act: legacy_act,
-                cur: legacy_cur,
-                max: legacy_max,
-            });
+            freq_layout = Some(IntelFreqLayout::I915Legacy(legacy));
         }
     }
 
@@ -416,12 +453,12 @@ pub(crate) fn resolve_and_read_intel_igpu(
         if xe_freq_dirs.is_empty() {
             xe_freq_dirs.push(card_dir.join("device/tile0/gt0/freq0"));
         }
-        let (xe_cur, xe_max) =
-            read_intel_freq_from_dirs(sysfs, &xe_freq_dirs, "act_freq", "cur_freq", "rp0_freq");
+        let xe_paths = build_intel_gt_freq_paths(&xe_freq_dirs, "act_freq", "cur_freq", "rp0_freq");
+        let (xe_cur, xe_max) = read_intel_freq_from_paths(sysfs, &xe_paths);
         core_freq_mhz = xe_cur;
         max_core_freq_mhz = xe_max;
         if core_freq_mhz.is_some() || max_core_freq_mhz.is_some() {
-            freq_layout = Some(IntelFreqLayout::Xe(xe_freq_dirs));
+            freq_layout = Some(IntelFreqLayout::Xe(xe_paths));
         }
     }
 
@@ -507,33 +544,22 @@ pub(crate) fn read_intel_igpu_cached(
     let mut had_error = false;
 
     let (core_freq_mhz, max_core_freq_mhz) = match &cached.freq_layout {
-        Some(IntelFreqLayout::I915MultiGt(dirs)) => {
-            let pair = read_intel_freq_from_dirs(
-                sysfs,
-                dirs,
-                "rps_act_freq_mhz",
-                "rps_cur_freq_mhz",
-                "rps_RP0_freq_mhz",
-            );
+        Some(IntelFreqLayout::I915MultiGt(gt_paths) | IntelFreqLayout::Xe(gt_paths)) => {
+            let pair = read_intel_freq_from_paths(sysfs, gt_paths);
             if pair.0.is_none() && pair.1.is_none() {
                 had_error = true;
             }
             pair
         }
-        Some(IntelFreqLayout::I915Legacy { act, cur, max }) => {
-            let c = read_intel_freq_pair(sysfs, act, cur);
-            let m = read_i64(sysfs, max).filter(|&v| v >= 0).map(|v| v as f64);
+        Some(IntelFreqLayout::I915Legacy(gt)) => {
+            let c = read_intel_freq_pair(sysfs, &gt.act, &gt.cur);
+            let m = read_i64(sysfs, &gt.max)
+                .filter(|&v| v >= 0)
+                .map(|v| v as f64);
             if c.is_none() && m.is_none() {
                 had_error = true;
             }
             (c, m)
-        }
-        Some(IntelFreqLayout::Xe(dirs)) => {
-            let pair = read_intel_freq_from_dirs(sysfs, dirs, "act_freq", "cur_freq", "rp0_freq");
-            if pair.0.is_none() && pair.1.is_none() {
-                had_error = true;
-            }
-            pair
         }
         None => (None, None),
     };
@@ -602,6 +628,96 @@ pub fn read_intel_igpu_energy_uj(sysfs: &dyn Sysfs, card_dir: &Path) -> Option<u
         }
     }
     None
+}
+
+/// Pre-joined AMD GPU hwmon sensor paths to avoid per-cycle `PathBuf::join` allocations.
+#[derive(Debug, Clone)]
+pub(crate) struct AmdHwmonPaths {
+    pub hwmon_dir: PathBuf,
+    pub temp_path: PathBuf,
+    pub power_avg_path: PathBuf,
+    pub power_input_path: PathBuf,
+    pub freq_path: PathBuf,
+}
+
+impl AmdHwmonPaths {
+    pub(crate) fn new(hwmon_dir: PathBuf) -> Self {
+        let temp_path = hwmon_dir.join("temp1_input");
+        let power_avg_path = hwmon_dir.join("power1_average");
+        let power_input_path = hwmon_dir.join("power1_input");
+        let freq_path = hwmon_dir.join("freq1_input");
+        Self {
+            hwmon_dir,
+            temp_path,
+            power_avg_path,
+            power_input_path,
+            freq_path,
+        }
+    }
+
+    pub(crate) fn read(&self, sysfs: &dyn Sysfs) -> (Option<f64>, Option<f64>, Option<f64>) {
+        let temp_c = read_i64(sysfs, &self.temp_path)
+            .filter(|&v| v >= 0)
+            .map(|v| v as f64 / 1000.0);
+
+        let power_w = read_i64(sysfs, &self.power_avg_path)
+            .filter(|&v| v >= 0)
+            .or_else(|| read_i64(sysfs, &self.power_input_path).filter(|&v| v >= 0))
+            .map(|v| v as f64 / 1_000_000.0);
+
+        let freq_mhz = read_i64(sysfs, &self.freq_path)
+            .filter(|&v| v >= 0)
+            .map(|hz| hz as f64 / 1_000_000.0);
+
+        (temp_c, power_w, freq_mhz)
+    }
+}
+
+/// Cached AMD iGPU resolved sysfs paths and static PCI BDF.
+#[derive(Debug, Clone)]
+pub(crate) struct AmdIGpuResolvedPaths {
+    pub hwmon: AmdHwmonPaths,
+    pub pp_dpm_sclk_path: PathBuf,
+    pub bdf: Option<String>,
+}
+
+pub(crate) fn resolve_and_read_amd_igpu(
+    sysfs: &dyn Sysfs,
+    hwmon_dir: &Path,
+    now: Instant,
+) -> (IGpuSnapshot, AmdIGpuResolvedPaths) {
+    let hwmon = AmdHwmonPaths::new(hwmon_dir.to_path_buf());
+    let pp_dpm_sclk_path = hwmon_dir.join("device/pp_dpm_sclk");
+    let bdf = read_pci_slot_name(sysfs, &hwmon_dir.join("device/uevent"));
+    let resolved = AmdIGpuResolvedPaths {
+        hwmon,
+        pp_dpm_sclk_path,
+        bdf,
+    };
+    let snap = read_amd_igpu_cached(sysfs, &resolved, now);
+    (snap, resolved)
+}
+
+pub(crate) fn read_amd_igpu_cached(
+    sysfs: &dyn Sysfs,
+    cached: &AmdIGpuResolvedPaths,
+    now: Instant,
+) -> IGpuSnapshot {
+    let (temp_c, power_w, core_freq_mhz) = cached.hwmon.read(sysfs);
+    let max_core_freq_mhz = sysfs
+        .read(&cached.pp_dpm_sclk_path)
+        .ok()
+        .as_deref()
+        .and_then(parse_max_amd_freq_mhz);
+    IGpuSnapshot {
+        vendor: GpuVendor::Amd,
+        bdf: cached.bdf.clone(),
+        temp_c,
+        core_freq_mhz,
+        max_core_freq_mhz,
+        power_w,
+        collected_at: now,
+    }
 }
 
 /// Reads AMD iGPU telemetry from `hwmon` (`temp1_input`, `freq1_input`, `power1_average`/`power1_input`),
@@ -786,11 +902,11 @@ pub fn read_amd_gpu_hwmon(
 }
 
 /// Checks whether a specific NVIDIA PCI display device is awake and due for polling on `cycle`,
-/// using an already-read `power/runtime_status` value to avoid redundant sysfs reads.
-pub fn nvidia_device_telemetry_due_with_status(
+/// using a pre-joined `power/control` path and an already-read `power/runtime_status` value.
+pub(crate) fn nvidia_device_telemetry_due_with_paths(
     sysfs: &dyn Sysfs,
     cycle: u32,
-    dev_path: &Path,
+    power_control_path: &Path,
     runtime_status: &str,
 ) -> bool {
     let status_trimmed = runtime_status.trim();
@@ -804,8 +920,24 @@ pub fn nvidia_device_telemetry_due_with_status(
         return true;
     }
     sysfs
-        .read(&dev_path.join("power/control"))
+        .read(power_control_path)
         .is_ok_and(|c| c.trim() == "on")
+}
+
+/// Checks whether a specific NVIDIA PCI display device is awake and due for polling on `cycle`,
+/// using an already-read `power/runtime_status` value to avoid redundant sysfs reads.
+pub fn nvidia_device_telemetry_due_with_status(
+    sysfs: &dyn Sysfs,
+    cycle: u32,
+    dev_path: &Path,
+    runtime_status: &str,
+) -> bool {
+    nvidia_device_telemetry_due_with_paths(
+        sysfs,
+        cycle,
+        &dev_path.join("power/control"),
+        runtime_status,
+    )
 }
 
 /// Checks whether a specific NVIDIA PCI display device is awake and due for polling on `cycle`.

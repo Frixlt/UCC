@@ -2,8 +2,8 @@
 # shellcheck disable=SC2034,SC2154
 # ucc-rusted release; no private settings or kernel driver bundled.
 pkgname=ucc-rusted
-pkgver=1.0.0rc1
-_distver=1.0.0-rc1
+pkgver=1.0.0rc2
+_distver=1.0.0-rc2
 pkgrel=1
 epoch=1
 pkgdesc='ucc-rusted: Rust system control daemon, CLI, tray, and Qt6 GUI for Uniwill/Clevo/TUXEDO laptops'
@@ -11,8 +11,7 @@ arch=('x86_64')
 url='https://github.com/Frixlt/UCC'
 license=('GPL-3.0-or-later')
 depends=('qt6-base' 'qt6-charts' 'systemd-libs' 'dbus' 'polkit' 'hicolor-icon-theme' 'libxcb')
-makedepends=('cmake' 'ninja' 'git' 'pkgconf' 'rust')
-checkdepends=('python')
+makedepends=('cmake' 'ninja' 'pkgconf' 'rust')
 optdepends=('uwcc-dkms: native Rust-for-Linux Uniwill EC/WMI/hwmon driver (/dev/uwcc)'
             'tuxedo-drivers: legacy TUXEDO hardware interface'
             'bluez: Bluetooth water cooler'
@@ -37,12 +36,13 @@ fi
 
 prepare() {
   local source_root=${UCC_SOURCE_DIR:-$srcdir/ucc-$_distver}
-  (cd "$source_root" || exit 1; cargo fetch --locked)
+  (cd "$source_root" || exit 1; cargo fetch --locked --target "$(rustc --print host-tuple)")
 }
 
 build() {
   local source_root=${UCC_SOURCE_DIR:-$srcdir/ucc-$_distver}
-  (cd "$source_root" || exit 1; cargo build --workspace --bins --release --locked --offline --target-dir "$srcdir/rust")
+  local rustflags="${RUSTFLAGS:-} --remap-path-prefix=${source_root}=. --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
+  (cd "$source_root" || exit 1; RUSTFLAGS="$rustflags" cargo build --workspace --bins --release --locked --offline --target-dir "$srcdir/rust")
   cmake -S "$source_root" -B "$srcdir/build" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_INSTALL_LIBDIR=lib \
     -DBUILD_GUI=ON -DBUILD_CLI=OFF -DBUILD_DESKTOP_TRAY=OFF -DBUILD_SESSION_AGENT=OFF \
@@ -52,7 +52,8 @@ build() {
 
 check() {
   local source_root=${UCC_SOURCE_DIR:-$srcdir/ucc-$_distver}
-  (cd "$source_root" || exit 1; dbus-run-session -- cargo test --workspace --locked --offline --target-dir "$srcdir/rust")
+  local rustflags="${RUSTFLAGS:-} --remap-path-prefix=${source_root}=. --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
+  (cd "$source_root" || exit 1; RUSTFLAGS="$rustflags" dbus-run-session -- cargo test --workspace --release --locked --offline --target-dir "$srcdir/rust")
   bash "$source_root/scripts/check_gui_ldd.sh" "$srcdir/build/bin/ucc-gui"
 }
 

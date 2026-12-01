@@ -29,6 +29,8 @@
 #include <optional>
 #include "UccdClient.hpp"
 
+class TestV1GuiFeatures;
+
 namespace ucc
 {
 
@@ -41,6 +43,7 @@ namespace ucc
 class ProfileManager : public QObject
 {
   Q_OBJECT
+  friend class ::TestV1GuiFeatures;
 
 public:
   explicit ProfileManager( UccdClient *client = nullptr, QObject *parent = nullptr );

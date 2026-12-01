@@ -164,6 +164,7 @@ async fn test_contract_fans_and_sensors_group() {
 
     let rev_ok = proxy.revert_fan_profiles().await.unwrap();
     assert!(rev_ok);
+    assert!(!proxy.has_temporary_fan_curves().await.unwrap());
 
     assert_eq!(proxy.get_fans_min_speed().await.unwrap(), 0);
     assert!(proxy.get_fans_off_available().await.unwrap());
@@ -300,14 +301,67 @@ async fn test_contract_devices_and_charging_group() {
     assert!(proxy.scan_power_devices().await.unwrap());
 }
 
+async fn next_stream_item<S>(stream: &mut S) -> S::Item
+where
+    S: zbus::export::futures_core::Stream + Unpin,
+{
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        std::future::poll_fn(|cx| std::pin::Pin::new(&mut *stream).poll_next(cx)),
+    )
+    .await
+    .expect("timed out waiting for D-Bus signal")
+    .expect("D-Bus signal stream ended unexpectedly")
+}
+
 #[tokio::test]
 async fn test_contract_signals_emission_and_delivery() {
     let backend = MockContractBackend::default();
-    let (_bus, server_conn, _client_conn, proxy) = setup_contract_test_stand(backend).await;
+    let (bus_name, server_conn, client_conn, proxy) = setup_contract_test_stand(backend).await;
+
+    let dest: zbus::names::BusName<'static> = bus_name.clone().try_into().unwrap();
+    let legacy_proxy = UccdLegacyProxy::builder(&client_conn)
+        .destination(dest)
+        .unwrap()
+        .path("/de/uniwill/uccd")
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+
+    // Subscribe to all 7 signals on both primary and legacy interfaces BEFORE emitting.
+    let mut p_profile = proxy.receive_profile_changed().await.unwrap();
+    let mut p_power_state = proxy.receive_power_state_changed().await.unwrap();
+    let mut p_power_policy = proxy.receive_power_policy_changed().await.unwrap();
+    let mut p_wc_status = proxy.receive_water_cooler_status_changed().await.unwrap();
+    let mut p_lightbar = proxy.receive_lightbar_settings_changed().await.unwrap();
+    let mut p_power_dev = proxy.receive_power_device_status_changed().await.unwrap();
+    let mut p_reapply = proxy.receive_mode_reapply_pending_changed().await.unwrap();
+
+    let mut l_profile = legacy_proxy.receive_profile_changed().await.unwrap();
+    let mut l_power_state = legacy_proxy.receive_power_state_changed().await.unwrap();
+    let mut l_power_policy = legacy_proxy.receive_power_policy_changed().await.unwrap();
+    let mut l_wc_status = legacy_proxy
+        .receive_water_cooler_status_changed()
+        .await
+        .unwrap();
+    let mut l_lightbar = legacy_proxy
+        .receive_lightbar_settings_changed()
+        .await
+        .unwrap();
+    let mut l_power_dev = legacy_proxy
+        .receive_power_device_status_changed()
+        .await
+        .unwrap();
+    let mut l_reapply = legacy_proxy
+        .receive_mode_reapply_pending_changed()
+        .await
+        .unwrap();
 
     let emitter = SignalEmitter::new(&server_conn, "/com/uniwill/uccd").unwrap();
+    let legacy_emitter = SignalEmitter::new(&server_conn, "/de/uniwill/uccd").unwrap();
 
-    // Verify emission of all 7 signals succeeds without error
+    // Emit all 7 signals on primary interface and verify delivery + payloads.
     UccdInterface::<MockContractBackend>::profile_changed(
         &emitter,
         "performance",
@@ -316,10 +370,23 @@ async fn test_contract_signals_emission_and_delivery() {
     )
     .await
     .unwrap();
+    let p_profile_msg = next_stream_item(&mut p_profile).await;
+    let args = p_profile_msg.args().unwrap();
+    assert_eq!(args.profile_id, "performance");
+    assert_eq!(args.keyboard_profile_id, "kb-default");
+    assert_eq!(args.fan_profile_id, "fan-turbo");
 
     UccdInterface::<MockContractBackend>::power_state_changed(&emitter, "power_bat")
         .await
         .unwrap();
+    assert_eq!(
+        next_stream_item(&mut p_power_state)
+            .await
+            .args()
+            .unwrap()
+            .state,
+        "power_bat"
+    );
 
     UccdInterface::<MockContractBackend>::power_policy_changed(
         &emitter,
@@ -327,14 +394,34 @@ async fn test_contract_signals_emission_and_delivery() {
     )
     .await
     .unwrap();
+    assert_eq!(
+        next_stream_item(&mut p_power_policy)
+            .await
+            .args()
+            .unwrap()
+            .json,
+        r#"{"policy":"powersave"}"#
+    );
 
     UccdInterface::<MockContractBackend>::water_cooler_status_changed(&emitter, "connected")
         .await
         .unwrap();
+    assert_eq!(
+        next_stream_item(&mut p_wc_status)
+            .await
+            .args()
+            .unwrap()
+            .status,
+        "connected"
+    );
 
     UccdInterface::<MockContractBackend>::lightbar_settings_changed(&emitter, r#"{"mode":"wave"}"#)
         .await
         .unwrap();
+    assert_eq!(
+        next_stream_item(&mut p_lightbar).await.args().unwrap().json,
+        r#"{"mode":"wave"}"#
+    );
 
     UccdInterface::<MockContractBackend>::power_device_status_changed(
         &emitter,
@@ -342,13 +429,126 @@ async fn test_contract_signals_emission_and_delivery() {
     )
     .await
     .unwrap();
+    assert_eq!(
+        next_stream_item(&mut p_power_dev)
+            .await
+            .args()
+            .unwrap()
+            .json,
+        r#"{"devices":[]}"#
+    );
 
     UccdInterface::<MockContractBackend>::mode_reapply_pending_changed(&emitter, true)
         .await
         .unwrap();
+    assert!(
+        next_stream_item(&mut p_reapply)
+            .await
+            .args()
+            .unwrap()
+            .pending
+    );
 
-    // Verify proxy remains responsive after signal emissions
+    // Emit all 7 signals on legacy interface and verify delivery + payloads.
+    UccdLegacyInterface::<MockContractBackend>::profile_changed(
+        &legacy_emitter,
+        "balanced",
+        "kb-legacy",
+        "fan-quiet",
+    )
+    .await
+    .unwrap();
+    let l_profile_msg = next_stream_item(&mut l_profile).await;
+    let largs = l_profile_msg.args().unwrap();
+    assert_eq!(largs.profile_id, "balanced");
+    assert_eq!(largs.keyboard_profile_id, "kb-legacy");
+    assert_eq!(largs.fan_profile_id, "fan-quiet");
+
+    UccdLegacyInterface::<MockContractBackend>::power_state_changed(&legacy_emitter, "power_ac")
+        .await
+        .unwrap();
+    assert_eq!(
+        next_stream_item(&mut l_power_state)
+            .await
+            .args()
+            .unwrap()
+            .state,
+        "power_ac"
+    );
+
+    UccdLegacyInterface::<MockContractBackend>::power_policy_changed(
+        &legacy_emitter,
+        r#"{"policy":"performance"}"#,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        next_stream_item(&mut l_power_policy)
+            .await
+            .args()
+            .unwrap()
+            .json,
+        r#"{"policy":"performance"}"#
+    );
+
+    UccdLegacyInterface::<MockContractBackend>::water_cooler_status_changed(
+        &legacy_emitter,
+        "disconnected",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        next_stream_item(&mut l_wc_status)
+            .await
+            .args()
+            .unwrap()
+            .status,
+        "disconnected"
+    );
+
+    UccdLegacyInterface::<MockContractBackend>::lightbar_settings_changed(
+        &legacy_emitter,
+        r#"{"mode":"static"}"#,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        next_stream_item(&mut l_lightbar).await.args().unwrap().json,
+        r#"{"mode":"static"}"#
+    );
+
+    UccdLegacyInterface::<MockContractBackend>::power_device_status_changed(
+        &legacy_emitter,
+        r#"{"devices":["usb"]}"#,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        next_stream_item(&mut l_power_dev)
+            .await
+            .args()
+            .unwrap()
+            .json,
+        r#"{"devices":["usb"]}"#
+    );
+
+    UccdLegacyInterface::<MockContractBackend>::mode_reapply_pending_changed(
+        &legacy_emitter,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !next_stream_item(&mut l_reapply)
+            .await
+            .args()
+            .unwrap()
+            .pending
+    );
+
+    // Verify both proxies remain responsive after signal emissions
     assert!(proxy.is_device_supported().await.unwrap());
+    assert!(legacy_proxy.is_device_supported().await.unwrap());
 }
 
 #[tokio::test]

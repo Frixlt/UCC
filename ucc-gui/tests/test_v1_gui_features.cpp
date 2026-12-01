@@ -4,14 +4,18 @@
  * Regression tests for UCC-Revorked v1.0.0 GUI features:
  * - SystemMonitor parsing of live EC CPU limits (pl1W, pl2W, pl4W, tccLimitC, pmscMode)
  *   and dGPU limits (ctgpW, dynamicBoostW)
- * - DashboardTab formatting and auto-hide/show behavior for m_cpuLimitsRow and m_dGpuExtraRow
+ * - DashboardTab formatting, auto-hide/show behavior, WC enable/poll generation split,
+ *   and initial "Disconnected" status emission
+ * - ProfileManager::activeAutoControlWC() reset on profile switches and disconnect
  */
 
 #include <QtTest/QtTest>
-#include <QLabel>
-#include <QSignalSpy>
+#include <QCoreApplication>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLabel>
+#include <QSignalSpy>
 #include <QVariantMap>
 #include <QWidget>
 
@@ -267,6 +271,156 @@ private slots:
     } );
     QTRY_VERIFY_WITH_TIMEOUT( setCalled, 3000 );
     QVERIFY( !setOk );
+  }
+
+  void testDashboardTabWaterCoolerEnablePollGenerationSplit()
+  {
+    ucc::UccdClient client;
+    ucc::SystemMonitor monitor( &client );
+    ucc::ProfileManager profileManager( &client );
+    ucc::DashboardTab dashboard( &monitor, &profileManager, true );
+
+    QCOMPARE( dashboard.m_waterCoolerEnableGen, quint64( 0 ) );
+    QCOMPARE( dashboard.m_waterCoolerReadGen, quint64( 0 ) );
+
+    // Detach disconnected client so updateWaterCoolerStatus() exercises async polling
+    // and generation-split transitions on the isolated offscreen bus.
+    dashboard.m_uccdClient = nullptr;
+    dashboard.show();
+    QCoreApplication::processEvents();
+
+    // Showing with initial disabled state advances readGen and sets status to Disabled,
+    // without advancing enableGen so an in-flight startup IsWaterCoolerEnabled reply is not discarded.
+    QVERIFY( dashboard.m_waterCoolerEnableCheckBox != nullptr );
+    QVERIFY( !dashboard.m_waterCoolerEnableCheckBox->isChecked() );
+    const quint64 enableGenAfterShow = dashboard.m_waterCoolerEnableGen;
+    const quint64 readGenAfterShow = dashboard.m_waterCoolerReadGen;
+    QCOMPARE( enableGenAfterShow, quint64( 0 ) );
+    QVERIFY( readGenAfterShow >= quint64( 1 ) );
+    QCOMPARE( dashboard.m_waterCoolerStatusLabel->text(), QStringLiteral( "Disabled" ) );
+
+    // Enabling invalidates stale IsWaterCoolerEnabled reads (m_waterCoolerEnableGen) and starts a status poll.
+    dashboard.setWaterCoolerEnabled( true );
+    QVERIFY( dashboard.m_waterCoolerEnableCheckBox->isChecked() );
+    QVERIFY( dashboard.m_waterCoolerReadPending );
+    QCOMPARE( dashboard.m_waterCoolerEnableGen, enableGenAfterShow + quint64( 1 ) );
+    QCOMPARE( dashboard.m_waterCoolerReadGen, readGenAfterShow );
+
+    // Disconnect invalidates both in-flight status polls (m_waterCoolerReadGen) and enable reads (m_waterCoolerEnableGen).
+    dashboard.onConnectionStatusChanged( false );
+    QVERIFY( !dashboard.m_waterCoolerReadPending );
+    QCOMPARE( dashboard.m_waterCoolerReadGen, readGenAfterShow + quint64( 1 ) );
+    QCOMPARE( dashboard.m_waterCoolerEnableGen, enableGenAfterShow + quint64( 2 ) );
+
+    // Start a fresh poll while enabled, then immediately disable before the queued poll replies run.
+    // Stale poll responses must be discarded and must not clobber the newer disabled state.
+    const quint64 pollGenBeforeDisable = dashboard.m_waterCoolerReadGen;
+    const quint64 enableGenBeforeDisable = dashboard.m_waterCoolerEnableGen;
+    dashboard.setWaterCoolerEnabled( true );
+    QVERIFY( dashboard.m_waterCoolerReadPending );
+
+    dashboard.setWaterCoolerEnabled( false );
+    QVERIFY( !dashboard.m_waterCoolerEnableCheckBox->isChecked() );
+    QVERIFY( !dashboard.m_waterCoolerReadPending );
+    QCOMPARE( dashboard.m_waterCoolerReadGen, pollGenBeforeDisable + quint64( 1 ) );
+    QVERIFY( dashboard.m_waterCoolerEnableGen > enableGenBeforeDisable );
+    QCOMPARE( dashboard.m_waterCoolerStatusLabel->text(), QStringLiteral( "Disabled" ) );
+
+    // Drain queued D-Bus batch callbacks from the superseded poll.
+    QTest::qWait( 50 );
+    QCoreApplication::processEvents();
+    QVERIFY( !dashboard.m_waterCoolerEnableCheckBox->isChecked() );
+    QVERIFY( !dashboard.m_waterCoolerReadPending );
+    QVERIFY( !dashboard.m_waterCoolerConnected );
+    QCOMPARE( dashboard.m_waterCoolerStatusLabel->text(), QStringLiteral( "Disabled" ) );
+  }
+
+  void testDashboardTabWaterCoolerInitialDisconnectedEmit()
+  {
+    ucc::UccdClient client;
+    ucc::SystemMonitor monitor( &client );
+    ucc::ProfileManager profileManager( &client );
+    ucc::DashboardTab dashboard( &monitor, &profileManager, true );
+
+    // Label initializes to "Disconnected", while m_lastEmittedWaterCoolerStatus starts empty
+    // so the initial disconnect still emits waterCoolerStatusChanged for the sidebar/status bar.
+    QVERIFY( dashboard.m_waterCoolerStatusLabel != nullptr );
+    QCOMPARE( dashboard.m_waterCoolerStatusLabel->text(), QStringLiteral( "Disconnected" ) );
+    QVERIFY( dashboard.m_lastEmittedWaterCoolerStatus.isEmpty() );
+
+    QSignalSpy statusSpy( &dashboard, &ucc::DashboardTab::waterCoolerStatusChanged );
+    emit client.connectionStatusChanged( false );
+    QCOMPARE( statusSpy.count(), 1 );
+    QCOMPARE( statusSpy.at( 0 ).at( 0 ).toString(), QStringLiteral( "Water Cooler: Disconnected" ) );
+    QCOMPARE( dashboard.m_lastEmittedWaterCoolerStatus, QStringLiteral( "Disconnected" ) );
+
+    // Transition to "Disabled" emits once, and repeated refreshes with the same status are deduplicated.
+    dashboard.m_uccdClient = nullptr;
+    dashboard.show();
+    QCoreApplication::processEvents();
+    QCOMPARE( statusSpy.count(), 2 );
+    QCOMPARE( statusSpy.at( 1 ).at( 0 ).toString(), QStringLiteral( "Water Cooler: Disabled" ) );
+
+    dashboard.refreshWaterCoolerStatus();
+    QCOMPARE( statusSpy.count(), 2 );
+
+    // Unsupported hardware must not emit waterCoolerStatusChanged on disconnect.
+    ucc::DashboardTab unsupportedDashboard( &monitor, &profileManager, false );
+    QSignalSpy unsupportedSpy( &unsupportedDashboard, &ucc::DashboardTab::waterCoolerStatusChanged );
+    emit client.connectionStatusChanged( false );
+    QCOMPARE( unsupportedSpy.count(), 0 );
+  }
+
+  void testProfileManagerActiveAutoControlWCReset()
+  {
+    ucc::UccdClient client;
+    ucc::ProfileManager profileManager( &client );
+
+    QVERIFY( !profileManager.activeAutoControlWC().has_value() );
+
+    // Seed default profiles so onProfileChanged() does not trigger a synchronous D-Bus refresh.
+    QJsonObject defaultProfile;
+    defaultProfile.insert( QStringLiteral( "id" ), QStringLiteral( "profile-a" ) );
+    defaultProfile.insert( QStringLiteral( "name" ), QStringLiteral( "Profile A" ) );
+    profileManager.m_defaultProfilesData = QJsonArray{ defaultProfile };
+    profileManager.m_activeProfileId = QStringLiteral( "profile-a" );
+    profileManager.m_activeAutoControlWC = true;
+
+    QVERIFY( profileManager.activeAutoControlWC().has_value() );
+    QCOMPARE( *profileManager.activeAutoControlWC(), true );
+
+    // Re-emitting the same profile ID must not clear activeAutoControlWC.
+    emit client.profileChanged( QStringLiteral( "profile-a" ), QString(), QString() );
+    QVERIFY( profileManager.activeAutoControlWC().has_value() );
+    QCOMPARE( *profileManager.activeAutoControlWC(), true );
+
+    // Switching to a different profile via daemon signal must reset activeAutoControlWC.
+    emit client.profileChanged( QStringLiteral( "profile-b" ), QString(), QString() );
+    QCOMPARE( profileManager.activeProfileId(), QStringLiteral( "profile-b" ) );
+    QVERIFY( !profileManager.activeAutoControlWC().has_value() );
+
+    // Switching profiles via power state mapping must also reset activeAutoControlWC.
+    profileManager.m_stateMap.insert( QStringLiteral( "power_bat" ), QStringLiteral( "profile-bat" ) );
+    profileManager.m_activeAutoControlWC = false;
+    QVERIFY( profileManager.activeAutoControlWC().has_value() );
+    QCOMPARE( *profileManager.activeAutoControlWC(), false );
+
+    emit client.powerStateChanged( QStringLiteral( "power_bat" ) );
+    QCOMPARE( profileManager.activeProfileId(), QStringLiteral( "profile-bat" ) );
+    QVERIFY( !profileManager.activeAutoControlWC().has_value() );
+
+    // Disconnecting from uccd must reset activeAutoControlWC.
+    profileManager.m_activeAutoControlWC = true;
+    QVERIFY( profileManager.activeAutoControlWC().has_value() );
+    emit client.connectionStatusChanged( false );
+    QVERIFY( !profileManager.activeAutoControlWC().has_value() );
+    QVERIFY( !profileManager.isConnected() );
+
+    // Refreshing profiles (updateProfiles) must reset stale activeAutoControlWC before re-querying.
+    profileManager.m_activeAutoControlWC = true;
+    QVERIFY( profileManager.activeAutoControlWC().has_value() );
+    profileManager.refresh( false );
+    QVERIFY( !profileManager.activeAutoControlWC().has_value() );
   }
 };
 

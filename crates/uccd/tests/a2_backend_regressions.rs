@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Regression tests for Agent 2.4 (`uccd/src/backend/{profile_tx,cooling,lighting_power,display_gpu,dbus_impl}.rs`):
+//! Regression tests for Agent 2.4 (`uccd/src/backend/{profile_tx,profile_rollback,profile_readback,charging,cooling,display_mux,lighting_power,nvml_cache,system_info,dbus_impl}.rs`):
 //! - `temp_profile_name` survives 200ms `reconcile_power_state(false)`, resets on `set_temp_profile("")`,
 //!   and clears on `apply_profile()`.
 //! - Unified `TxUndo` rolls back `TCC`, `charging`, `cTGP`, and `keyboard` on transaction failure.
@@ -1118,5 +1118,58 @@ fn concurrent_profile_power_charging_cpu_suspend_stress() {
     );
     let parsed: serde_json::Value = serde_json::from_str(&backend.get_settings_json()).unwrap();
     assert!(parsed.is_object());
+    backend.shutdown();
+}
+
+#[test]
+fn r2_has_temporary_fan_curves_tracks_live_override_and_revert() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (backend, _, _) = build_backend(tmp.path(), Arc::new(MockSysfs::new()));
+    assert!(
+        !backend.has_temporary_fan_curves(),
+        "fresh backend must report no temporary fan curves"
+    );
+
+    let pts = r#"[{"temp":40,"speed":50},{"temp":80,"speed":100}]"#;
+    assert!(backend.set_fan_profile_cpu(pts));
+    assert!(
+        backend.has_temporary_fan_curves(),
+        "SetFanProfileCPU must set live temporary fan curves flag"
+    );
+
+    assert!(backend.revert_fan_profiles());
+    assert!(
+        !backend.has_temporary_fan_curves(),
+        "RevertFanProfiles must clear live temporary fan curves flag"
+    );
+    backend.shutdown();
+}
+
+#[test]
+fn r2_save_custom_profile_cannot_disable_active_water_cooler() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (backend, _, _) = build_backend(tmp.path(), Arc::new(MockSysfs::new()));
+
+    // Create and activate a custom profile with water cooler enabled
+    let mut prof: ucc_core::UccProfile =
+        serde_json::from_str(&backend.get_active_profile_json()).unwrap();
+    prof.id = "custom_wc_guard".to_string();
+    prof.name = "Custom WC Guard".to_string();
+    prof.fan.enable_water_cooler = true;
+    let prof_json = serde_json::to_string(&prof).unwrap();
+    assert!(backend.add_custom_profile(&prof_json));
+    assert!(backend.set_active_profile("custom_wc_guard"));
+    assert!(backend.enable_water_cooler(true));
+    assert!(backend.is_water_cooler_enabled());
+
+    // Updating the active custom profile with enableWaterCooler=false must NOT disable
+    // the live water cooler (disabling must go through EnableWaterCooler(false) under ManageHardware).
+    prof.fan.enable_water_cooler = false;
+    let updated_json = serde_json::to_string(&prof).unwrap();
+    assert!(backend.save_custom_profile(&updated_json));
+    assert!(
+        backend.is_water_cooler_enabled(),
+        "SaveCustomProfile must not bypass EnableWaterCooler(false) to disable active WC"
+    );
     backend.shutdown();
 }

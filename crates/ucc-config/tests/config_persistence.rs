@@ -254,33 +254,35 @@ fn test_load_personal_import_settings_fixture() {
     assert!(settings.profiles.contains_key("frixit-bat"));
 }
 
+#[cfg(unix)]
 #[test]
 fn test_permission_denied_on_readonly_directory() {
+    use std::os::unix::fs::PermissionsExt;
+
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let temp_dir = create_unique_temp_dir("perms");
     let readonly_dir = temp_dir.join("readonly_sub");
     fs::create_dir_all(&readonly_dir).expect("create readonly sub");
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        // Strip write permission from directory
-        fs::set_permissions(&readonly_dir, fs::Permissions::from_mode(0o555)).expect("chmod 555");
-
-        let target_file = readonly_dir.join("forbidden.json");
-        let mgr = ConfigManager::with_custom_path(&target_file);
-        let settings = create_default_settings();
-
-        let res = mgr.save(&settings);
-        assert!(
-            matches!(res, Err(ConfigError::PermissionDenied(_))),
-            "Write to read-only directory must fail with ConfigError::PermissionDenied"
-        );
-
-        // Restore permissions for cleanup
-        let _ = fs::set_permissions(&readonly_dir, fs::Permissions::from_mode(0o755));
+    if nix::unistd::geteuid().is_root() {
+        let _ = fs::remove_dir_all(&temp_dir);
+        return;
     }
+    // Strip write permission from directory
+    fs::set_permissions(&readonly_dir, fs::Permissions::from_mode(0o555)).expect("chmod 555");
 
+    let target_file = readonly_dir.join("forbidden.json");
+    let mgr = ConfigManager::with_custom_path(&target_file);
+    let settings = create_default_settings();
+
+    let res = mgr.save(&settings);
+    assert!(
+        matches!(res, Err(ConfigError::PermissionDenied(_))),
+        "Write to read-only directory must fail with ConfigError::PermissionDenied"
+    );
+
+    // Restore permissions for cleanup
+    let _ = fs::set_permissions(&readonly_dir, fs::Permissions::from_mode(0o755));
     let _ = fs::remove_dir_all(&temp_dir);
 }
 
@@ -437,6 +439,18 @@ fn write_atomic_sequential_and_backup_rotation_cross_platform() {
     let orphan_restore = nested.join(".настройки settings.json.tmp_restore.999999902.999999");
     fs::write(&orphan_tmp, b"stale tmp").expect("write orphan tmp");
     fs::write(&orphan_restore, b"stale restore").expect("write orphan restore");
+    #[cfg(not(unix))]
+    {
+        let stale = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+        for p in [&orphan_tmp, &orphan_restore] {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(stale)
+                .unwrap();
+        }
+    }
 
     let removed = cleanup_temp_files(&nested).expect("cleanup temp files");
     assert_eq!(removed, 2);

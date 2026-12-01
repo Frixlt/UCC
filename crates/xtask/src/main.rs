@@ -5,9 +5,10 @@
 #![forbid(unsafe_code)]
 
 use clap_complete::Shell;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fs;
 use std::io;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use xtask::maintenance::{
@@ -15,7 +16,7 @@ use xtask::maintenance::{
     SystemCommandRunner,
 };
 use xtask::release;
-use xtask::sha256_hex;
+use xtask::sha256_reader;
 
 fn repo_root() -> PathBuf {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -24,6 +25,17 @@ fn repo_root() -> PathBuf {
         .and_then(|p| p.parent())
         .map(Path::to_path_buf)
         .unwrap_or(manifest_dir)
+}
+
+fn cargo_target_dir() -> PathBuf {
+    std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| repo_root().join("target"))
+}
+
+fn bin_filename(name: &str) -> String {
+    format!("{name}{}", std::env::consts::EXE_SUFFIX)
 }
 
 const RUNTIME_BINARIES: [(&str, &str); 7] = [
@@ -45,17 +57,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     match task.as_str() {
         "dist" => {
-            let target = std::env::var_os("CARGO_TARGET_DIR")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| repo_root().join("target"));
+            let target = cargo_target_dir();
             let dest = args
                 .next()
                 .map(PathBuf::from)
                 .unwrap_or_else(|| target.join("dist"));
             let bins = args.next().map(PathBuf::from).unwrap_or_else(|| {
                 let release = target.join("release");
-                if release.join("uccd").is_file() {
+                if release.join(bin_filename("uccd")).is_file() {
                     release
                 } else {
                     target.join("debug")
@@ -76,15 +85,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             stage_cli_assets(Path::new(&dest))?;
         }
         "dist-cli" | "assets" => {
-            generate_all_completions(Path::new("target/completions"))?;
-            generate_all_manpages(Path::new("target/man"))?;
-            println!("CLI assets successfully generated in target/completions and target/man");
+            let target = cargo_target_dir();
+            let completions_dir = target.join("completions");
+            let man_dir = target.join("man");
+            generate_all_completions(&completions_dir)?;
+            generate_all_manpages(&man_dir)?;
+            println!(
+                "CLI assets successfully generated in {} and {}",
+                completions_dir.display(),
+                man_dir.display()
+            );
         }
         "completions" => {
             let out_dir = args
                 .next()
                 .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("target/completions"));
+                .unwrap_or_else(|| cargo_target_dir().join("completions"));
             generate_all_completions(&out_dir)?;
             println!("Shell completions generated in {}", out_dir.display());
         }
@@ -92,7 +108,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let out_dir = args
                 .next()
                 .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("target/man"));
+                .unwrap_or_else(|| cargo_target_dir().join("man"));
             generate_all_manpages(&out_dir)?;
             println!("Man pages generated in {}", out_dir.display());
         }
@@ -313,7 +329,13 @@ fn stage_dist_assets(dest: &Path) -> Result<(), Box<dyn std::error::Error>> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(err.into()),
     }
-    std::os::unix::fs::symlink("uccd-sleep.service", sleep_alias)?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("uccd-sleep.service", &sleep_alias)?;
+    #[cfg(not(unix))]
+    fs::copy(
+        dest.join("lib/systemd/system/uccd-sleep.service"),
+        &sleep_alias,
+    )?;
     maintenance::install_user_systemd_units(&root, dest).map_err(io::Error::other)?;
     stage_release_metadata(&root, dest)?;
     Ok(())
@@ -481,9 +503,9 @@ fn run_desktop_transition_cli(args: &[String], runner: &SystemCommandRunner) -> 
     let mut source: Option<PathBuf> = None;
     let mut preferences: Option<PathBuf> = None;
     let mut user_unit_dir: Option<PathBuf> = None;
-    let mut home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    let mut home: Option<PathBuf> = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
 
     let mut i = 0;
     while i < args.len() {
@@ -502,7 +524,7 @@ fn run_desktop_transition_cli(args: &[String], runner: &SystemCommandRunner) -> 
             }
             "--home" => {
                 i += 1;
-                home = PathBuf::from(args.get(i).ok_or("--home requires a path")?);
+                home = Some(PathBuf::from(args.get(i).ok_or("--home requires a path")?));
             }
             "--user-unit-dir" => {
                 i += 1;
@@ -526,6 +548,9 @@ fn run_desktop_transition_cli(args: &[String], runner: &SystemCommandRunner) -> 
     }
     let action = positional[0].as_str();
     let state_dir = PathBuf::from(&positional[1]);
+    let home = home.ok_or_else(|| {
+        "HOME environment variable is not set; pass --home <dir> explicitly".to_string()
+    })?;
     let mut transition = DesktopTransition::new(&state_dir, &home, runner);
     if let Some(dir) = user_unit_dir {
         transition = transition.with_user_unit_dir(dir);
@@ -714,10 +739,29 @@ fn stage_release_metadata(root: &Path, dest: &Path) -> Result<(), Box<dyn std::e
         json_escape(&version),
         json_escape(&commit)
     );
-    for (idx, (name, subdir)) in RUNTIME_BINARIES.iter().enumerate() {
-        let rel = format!("{subdir}/{name}");
-        let bytes = fs::read(dest.join(&rel))?;
-        let digest = sha256_hex(&bytes);
+    let hashed: Vec<io::Result<(String, u64, String)>> = std::thread::scope(|s| {
+        let handles: Vec<_> = RUNTIME_BINARIES
+            .iter()
+            .map(|(name, subdir)| {
+                s.spawn(move || -> io::Result<(String, u64, String)> {
+                    let filename = bin_filename(name);
+                    let rel = format!("{subdir}/{filename}");
+                    let file = fs::File::open(dest.join(&rel))?;
+                    let (byte_len, digest) = sha256_reader(file)?;
+                    Ok((rel, byte_len, digest))
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err(io::Error::other("sha256 worker panicked")))
+            })
+            .collect()
+    });
+    for (idx, entry) in hashed.into_iter().enumerate() {
+        let (rel, byte_len, digest) = entry?;
         let comma = if idx + 1 < RUNTIME_BINARIES.len() {
             ","
         } else {
@@ -726,7 +770,7 @@ fn stage_release_metadata(root: &Path, dest: &Path) -> Result<(), Box<dyn std::e
         manifest.push_str(&format!(
             "    {{\"path\": \"{}\", \"bytes\": {}, \"sha256\": \"{}\"}}{comma}\n",
             json_escape(&rel),
-            bytes.len(),
+            byte_len,
             digest
         ));
     }
@@ -738,13 +782,26 @@ fn stage_release_metadata(root: &Path, dest: &Path) -> Result<(), Box<dyn std::e
     Ok(())
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    path.metadata().is_ok_and(|m| {
+        if !m.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            m.permissions().mode() & 0o111 != 0
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    })
+}
+
 fn install_runtime(dest: &Path, bins: &Path) -> io::Result<()> {
     for (name, _) in RUNTIME_BINARIES {
-        let src = bins.join(name);
-        if !src
-            .metadata()
-            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        {
+        let src = bins.join(bin_filename(name));
+        if !is_executable_file(&src) {
             return Err(io::Error::other(format!(
                 "required executable missing or not executable: {}",
                 src.display()
@@ -752,9 +809,10 @@ fn install_runtime(dest: &Path, bins: &Path) -> io::Result<()> {
         }
     }
     for (name, subdir) in RUNTIME_BINARIES {
+        let filename = bin_filename(name);
         let out = dest.join(subdir);
         fs::create_dir_all(&out)?;
-        fs::copy(bins.join(name), out.join(name))?;
+        fs::copy(bins.join(&filename), out.join(&filename))?;
     }
     Ok(())
 }
@@ -798,9 +856,7 @@ fn build_fixtures() -> Result<PathBuf, Box<dyn std::error::Error>> {
     let base_dir = std::env::var_os("UCC_FIXTURES_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            std::env::temp_dir().join(format!("ucc-fixtures-{}", std::process::id()))
-        });
+        .unwrap_or_else(|| cargo_target_dir().join("fixtures"));
 
     let stand_dir = base_dir.join("stand");
     let extra_dir = base_dir.join("extra");
@@ -809,19 +865,16 @@ fn build_fixtures() -> Result<PathBuf, Box<dyn std::error::Error>> {
     fs::create_dir_all(extra_dir.join("bdf"))?;
 
     let stand_src = root.join("stand-fixtures");
-    run_cmd(
-        "cc",
-        [
+    let extra_src = root.join("extra-fixtures");
+    let jobs: [Vec<OsString>; 5] = [
+        vec![
             OsString::from("-shared"),
             OsString::from("-fPIC"),
             stand_src.join("nvml.c").into_os_string(),
             OsString::from("-o"),
             stand_dir.join("libnvidia-ml.so.1").into_os_string(),
         ],
-    )?;
-    run_cmd(
-        "cc",
-        [
+        vec![
             OsString::from("-shared"),
             OsString::from("-fPIC"),
             stand_src.join("open-swap.c").into_os_string(),
@@ -829,22 +882,14 @@ fn build_fixtures() -> Result<PathBuf, Box<dyn std::error::Error>> {
             OsString::from("-o"),
             stand_dir.join("open-swap.so").into_os_string(),
         ],
-    )?;
-
-    let extra_src = root.join("extra-fixtures");
-    run_cmd(
-        "cc",
-        [
+        vec![
             OsString::from("-shared"),
             OsString::from("-fPIC"),
             extra_src.join("nvml.c").into_os_string(),
             OsString::from("-o"),
             extra_dir.join("index/libnvidia-ml.so.1").into_os_string(),
         ],
-    )?;
-    run_cmd(
-        "cc",
-        [
+        vec![
             OsString::from("-DAUDIT_WITH_BDF"),
             OsString::from("-shared"),
             OsString::from("-fPIC"),
@@ -852,10 +897,7 @@ fn build_fixtures() -> Result<PathBuf, Box<dyn std::error::Error>> {
             OsString::from("-o"),
             extra_dir.join("bdf/libnvidia-ml.so.1").into_os_string(),
         ],
-    )?;
-    run_cmd(
-        "cc",
-        [
+        vec![
             OsString::from("-shared"),
             OsString::from("-fPIC"),
             extra_src.join("open-ancestor.c").into_os_string(),
@@ -863,23 +905,39 @@ fn build_fixtures() -> Result<PathBuf, Box<dyn std::error::Error>> {
             OsString::from("-o"),
             extra_dir.join("open-ancestor.so").into_os_string(),
         ],
-    )?;
+    ];
+    run_cmds_parallel("cc", jobs)?;
 
     Ok(base_dir)
 }
 
-fn run_cmd<I, S>(prog: &str, args: I) -> Result<(), Box<dyn std::error::Error>>
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<OsStr>,
-{
-    let collected: Vec<OsString> = args
-        .into_iter()
-        .map(|s| s.as_ref().to_os_string())
-        .collect();
-    let status = std::process::Command::new(prog).args(&collected).status()?;
-    if !status.success() {
-        return Err(format!("Command '{prog}' failed with status {status}").into());
+fn run_cmds_parallel<const N: usize>(
+    prog: &str,
+    jobs: [Vec<OsString>; N],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut children = Vec::with_capacity(N);
+    let mut first_err: Option<Box<dyn std::error::Error>> = None;
+    for args in jobs {
+        match std::process::Command::new(prog).args(&args).spawn() {
+            Ok(child) => children.push(child),
+            Err(err) => {
+                first_err = Some(err.into());
+                break;
+            }
+        }
+    }
+    for mut child in children {
+        match child.wait() {
+            Ok(status) if !status.success() && first_err.is_none() => {
+                first_err = Some(format!("Command '{prog}' failed with status {status}").into());
+            }
+            Ok(_) => {}
+            Err(err) if first_err.is_none() => first_err = Some(err.into()),
+            Err(_) => {}
+        }
+    }
+    if let Some(err) = first_err {
+        return Err(err);
     }
     Ok(())
 }
@@ -913,9 +971,9 @@ pub fn validate_semver(version: &str) -> Result<(), String> {
     }
     if let Some(pre_tag) = pre {
         if pre_tag.is_empty()
-            || !pre_tag.split('.').all(|seg| {
-                !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            })
+            || !pre_tag
+                .split('.')
+                .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_alphanumeric()))
         {
             return Err(format!(
                 "Invalid SemVer '{version}': invalid prerelease suffix '{pre_tag}'"
@@ -1197,9 +1255,19 @@ fn rewrite_manifest_version(
                     }
                     continue;
                 }
-                if trimmed.starts_with("set(") && trimmed.contains("UCC_PRERELEASE") {
-                    *line = format!("set( UCC_PRERELEASE \"{pre_str}\" )");
-                    updated_pre = true;
+                if !updated_pre {
+                    if let Some(rest) = trimmed.strip_prefix("set(") {
+                        let rest = rest.trim_start();
+                        if let Some(after_key) = rest.strip_prefix("UCC_PRERELEASE") {
+                            if after_key.is_empty()
+                                || after_key.starts_with(char::is_whitespace)
+                                || after_key.starts_with(')')
+                            {
+                                *line = format!("set( UCC_PRERELEASE \"{pre_str}\" )");
+                                updated_pre = true;
+                            }
+                        }
+                    }
                 }
             }
             if !replaced {
@@ -1338,6 +1406,34 @@ fn rewrite_manifest_version(
     Ok(out)
 }
 
+fn format_unix_secs_rfc2822_utc(secs: u64) -> String {
+    const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let days_since_epoch = (secs / 86_400) as i64;
+    let sod = secs % 86_400;
+    let hour = sod / 3_600;
+    let min = (sod % 3_600) / 60;
+    let sec = sod % 60;
+    let dow = DAYS[(days_since_epoch.rem_euclid(7)) as usize];
+    // Howard Hinnant's civil_from_days algorithm
+    let z = days_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    if m <= 2 {
+        y += 1;
+    }
+    let mon = MONTHS[(m - 1) as usize];
+    format!("{dow}, {d:02} {mon} {y:04} {hour:02}:{min:02}:{sec:02} +0000")
+}
+
 fn current_rfc2822_date() -> String {
     if let Ok(output) = std::process::Command::new("date").arg("-R").output() {
         if output.status.success() {
@@ -1347,7 +1443,11 @@ fn current_rfc2822_date() -> String {
             }
         }
     }
-    "Thu, 01 Jan 1970 00:00:00 +0000".to_string()
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format_unix_secs_rfc2822_utc(secs)
 }
 
 pub fn read_versions_in_root(
@@ -1389,17 +1489,22 @@ pub fn bump_versions_in_root(
     dry_run: bool,
 ) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
     validate_semver(new_version)?;
-    let mut updated = Vec::with_capacity(VERSIONED_MANIFESTS.len());
+    let mut planned = Vec::with_capacity(VERSIONED_MANIFESTS.len());
     for (rel, kind) in VERSIONED_MANIFESTS {
         let path = root.join(rel);
         let original = fs::read_to_string(&path)?;
         let rewritten = rewrite_manifest_version(kind, &original, new_version)?;
-        if !dry_run && rewritten != original {
-            fs::write(&path, rewritten)?;
-        }
-        updated.push(path);
+        let changed = rewritten != original;
+        planned.push((path, rewritten, changed));
     }
-    Ok(updated)
+    if !dry_run {
+        for (path, rewritten, changed) in &planned {
+            if *changed {
+                fs::write(path, rewritten)?;
+            }
+        }
+    }
+    Ok(planned.into_iter().map(|(path, _, _)| path).collect())
 }
 
 fn maybe_run_git_cliff(root: &Path, version: &str) {
@@ -1426,12 +1531,14 @@ fn maybe_run_git_cliff(root: &Path, version: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use xtask::sha256_hex;
 
     #[test]
     fn validate_semver_accepts_and_rejects_correctly() {
         assert!(validate_semver("0.3.0").is_ok());
         assert!(validate_semver("1.0.0").is_ok());
         assert!(validate_semver("0.4.0-rc.1").is_ok());
+        assert!(validate_semver("1.0.0-rc-1").is_err());
         assert!(validate_semver("v0.3.0").is_err());
         assert!(validate_semver("0.3").is_err());
         assert!(validate_semver("01.2.3").is_err());
@@ -1460,7 +1567,13 @@ mod tests {
         .unwrap();
         fs::write(
             root.join("CMakeLists.txt"),
-            "project( ucc\n  VERSION 0.3.0\n  LANGUAGES CXX\n)\n",
+            concat!(
+                "project( ucc\n  VERSION 0.3.0\n  LANGUAGES CXX\n)\n",
+                "set( UCC_PRERELEASE \"\" )\n",
+                "if( UCC_PRERELEASE )\n",
+                "  set( _ucc_ver_base \"${PROJECT_VERSION}-${UCC_PRERELEASE}\" )\n",
+                "endif()\n",
+            ),
         )
         .unwrap();
         fs::write(
@@ -1532,6 +1645,12 @@ mod tests {
         assert!(fs::read_to_string(root.join("kernel/uwcc-rs/dkms.conf"))
             .unwrap()
             .contains("PACKAGE_VERSION=\"1.0.0-rc1\""));
+        let cmake_after = fs::read_to_string(root.join("CMakeLists.txt")).unwrap();
+        assert!(cmake_after.contains("set( UCC_PRERELEASE \"rc1\" )"));
+        assert!(
+            cmake_after.contains("set( _ucc_ver_base \"${PROJECT_VERSION}-${UCC_PRERELEASE}\" )"),
+            "rewrite_manifest_version must not clobber _ucc_ver_base line: {cmake_after}"
+        );
     }
 
     #[test]
@@ -1550,8 +1669,9 @@ mod tests {
         let dest = tmp.path().join("dist");
         fs::create_dir_all(&bins).unwrap();
         for (name, _) in RUNTIME_BINARIES {
-            let f = bins.join(name);
+            let f = bins.join(bin_filename(name));
             fs::write(&f, format!("bin:{name}")).unwrap();
+            #[cfg(unix)]
             fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).unwrap();
         }
         install_runtime(&dest, &bins).unwrap();
@@ -1562,6 +1682,18 @@ mod tests {
         assert!(manifest.contains("\"package\": \"ucc-rusted\""));
         assert!(manifest.contains("lib/ucc/ucc-sleep"));
         assert!(dest.join("share/doc/ucc/SBOM.json").is_file());
+    }
+
+    #[test]
+    fn rfc2822_utc_formatter_matches_known_timestamps() {
+        assert_eq!(
+            format_unix_secs_rfc2822_utc(0),
+            "Thu, 01 Jan 1970 00:00:00 +0000"
+        );
+        assert_eq!(
+            format_unix_secs_rfc2822_utc(1_795_910_400),
+            "Sun, 29 Nov 2026 00:00:00 +0000"
+        );
     }
 
     #[test]

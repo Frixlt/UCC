@@ -119,8 +119,8 @@ KeyboardVisualizerWidget::~KeyboardVisualizerWidget()
     QThread *thread = m_layoutThread.data();
     thread->disconnect( this );
     thread->requestInterruption();
-    thread->wait();
-    delete thread;
+    if ( thread->wait( 300 ) )
+      delete thread;
     m_layoutThread = nullptr;
   }
 }

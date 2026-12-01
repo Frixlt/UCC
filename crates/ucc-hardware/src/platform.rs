@@ -156,6 +156,13 @@ pub trait PlatformBackend: Send + Sync {
         Err(PlatformError::Unsupported("CPU TCC offset unsupported"))
     }
 
+    /// Reads the EC-published water-cooler `PWUP` boost level (`0x07C7 BIT(4..2)`, `0..=7`).
+    fn read_pwup_level(&self) -> Result<u32, PlatformError> {
+        Err(PlatformError::Unsupported(
+            "PWUP level readback unsupported",
+        ))
+    }
+
     /// Configures water-cooler power-up boost (`PWUP`) when supported.
     fn set_pwup(&self, _enable: bool, _level: u32) -> Result<(), PlatformError> {
         Err(PlatformError::Unsupported("PWUP unsupported"))
@@ -950,6 +957,7 @@ pub struct MockPlatformBackend {
     fail_writes: AtomicBool,
     webcam_enabled: AtomicBool,
     tcc_offset: AtomicU8,
+    pwup_level: std::sync::atomic::AtomicU32,
     lightbar_power: AtomicBool,
     fn_lock: AtomicBool,
     win_lock: AtomicBool,
@@ -976,6 +984,7 @@ impl MockPlatformBackend {
             fail_writes: AtomicBool::new(false),
             webcam_enabled: AtomicBool::new(true),
             tcc_offset: AtomicU8::new(0),
+            pwup_level: std::sync::atomic::AtomicU32::new(1),
             lightbar_power: AtomicBool::new(true),
             fn_lock: AtomicBool::new(false),
             win_lock: AtomicBool::new(false),
@@ -1436,13 +1445,24 @@ impl PlatformBackend for MockPlatformBackend {
         Ok(())
     }
 
+    fn read_pwup_level(&self) -> Result<u32, PlatformError> {
+        if !self.is_available() {
+            return Err(PlatformError::Unavailable);
+        }
+        Ok(self.pwup_level.load(Ordering::SeqCst))
+    }
+
     fn set_pwup(&self, enable: bool, level: u32) -> Result<(), PlatformError> {
         self.ensure_write_ready()?;
-        if level > crate::uwcc::uapi::UWCC_PWUP_MAX_LEVEL || (!enable && level != 0) {
+        if level > crate::uwcc::uapi::UWCC_PWUP_MAX_LEVEL
+            || (!enable && level != 0)
+            || (enable && level == 0)
+        {
             return Err(PlatformError::InvalidArgument(
-                "PWUP level must be 0..=7 (and 0 when disabled)",
+                "PWUP level must be 1..=7 when enabled (and 0 when disabled)",
             ));
         }
+        self.pwup_level.store(level, Ordering::SeqCst);
         self.journal
             .lock()
             .unwrap_or_else(|e| e.into_inner())

@@ -161,7 +161,7 @@ fn m8_life_blocked_periodic_fan_reader_does_not_hold_tokio_runtime_open() {
         },
     );
     let control = listen.recv().unwrap();
-    let name = "org.test.uccd.life.periodic_stop";
+    let name = unique_bus_name("org.test.uccd.life.periodic_stop");
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(3)
         .enable_all()
@@ -186,8 +186,13 @@ fn m8_life_blocked_periodic_fan_reader_does_not_hold_tokio_runtime_open() {
         exited < Duration::from_millis(210),
         "budget=40 ms, shutdown returned={returned:?}, Tokio exited={exited:?}"
     );
-    // Give the detached shutdown thread time to complete cleanup before asserting SetFansAuto ran.
-    std::thread::sleep(Duration::from_millis(80));
+    // Wait for the detached shutdown thread to complete cleanup before asserting SetFansAuto ran.
+    let fan_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !platform.journal().contains(&PlatformWrite::SetFansAuto)
+        && std::time::Instant::now() < fan_deadline
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
     assert!(
         platform.journal().contains(&PlatformWrite::SetFansAuto),
         "detached shutdown did not restore auto fan control after blocked periodic tick exited"
@@ -209,7 +214,7 @@ async fn m8_life_failed_cleanup_handoff_returns_explicit_error_and_allows_retry_
         },
     );
     let control = listen.recv().unwrap();
-    let name = "org.test.uccd.life.closed_watch";
+    let name = unique_bus_name("org.test.uccd.life.closed_watch");
     let old = start_runtime(old, name, false).await;
     control
         .panic_on_auto
@@ -277,7 +282,7 @@ async fn m8_life_failing_newer_request_does_not_cancel_older_request() {
             Arc::new(wrapper)
         },
     );
-    let name = "org.test.uccd.life.invalid_newer";
+    let name = unique_bus_name("org.test.uccd.life.invalid_newer");
     let runtime = start_runtime(backend, name, false).await;
     let first = tokio::spawn(async move {
         let conn = session_conn().await;
@@ -334,7 +339,7 @@ async fn m8_life_failed_hardware_reconciliation_reports_failure_and_reflects_rea
         },
     );
     let control = control_rx.recv().unwrap();
-    let name = "org.test.uccd.life.reapply_failure";
+    let name = unique_bus_name("org.test.uccd.life.reapply_failure");
     let runtime = start_runtime(backend, name, false).await;
     let first = tokio::spawn(async move {
         let conn = session_conn().await;
@@ -383,7 +388,7 @@ async fn m8_life_failed_second_tdp_pass_after_odm_does_not_confirm_profile() {
         },
     );
     let control = listen.recv().unwrap();
-    let name = "org.test.uccd.life.odm_second_pass";
+    let name = unique_bus_name("org.test.uccd.life.odm_second_pass");
     let runtime = start_runtime(backend, name, false).await;
     let conn = session_conn().await;
     let proxy = uccd_proxy(&conn, name).await;
@@ -453,7 +458,7 @@ async fn m8_life_extreme_nvidia_offset_returns_false_without_panicking_and_keeps
         },
         |p| p,
     );
-    let name = "org.test.uccd.life.offset_range";
+    let name = unique_bus_name("org.test.uccd.life.offset_range");
     let runtime = start_runtime(backend, name, false).await;
     let conn = session_conn().await;
     let proxy = uccd_proxy(&conn, name).await;
@@ -511,7 +516,7 @@ async fn ta_03_sigterm_during_startup_activation_runs_hardware_cleanup_and_relea
         },
     );
 
-    let name = "org.test.uccd.life.startup_sigterm";
+    let name = unique_bus_name("org.test.uccd.life.startup_sigterm");
     let conn = session_conn().await;
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let start_task = tokio::spawn(DaemonRuntime::start_on_connection_cancellable(

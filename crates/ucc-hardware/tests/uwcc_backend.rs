@@ -111,12 +111,12 @@ fn uwcc_backend_chassis_0x1a_smrw_limits_and_tdp_bounds() {
         Err(PlatformError::InvalidArgument(_))
     ));
 
-    // cTGP writes offset (115 - 60 = 55) to 0x0744 and sets BIT(0)|BIT(2) on 0x0743.
+    // cTGP writes offset (115 - 60 = 55) to 0x0744 and sets ONLY BIT(2) on 0x0743 (not BIT(0) DB trigger).
     backend.set_ctgp(115).unwrap();
     assert_eq!(transport.get_reg(uwcc_ec_reg::CTGP_WATTS), Some(55));
     assert_eq!(
         transport.get_reg(uwcc_ec_reg::CTGP_DB_CTRL),
-        Some(uwcc_ec_reg::CTGP_DB_GENERAL_ENABLE_BIT | uwcc_ec_reg::CTGP_DB_CTGP_ENABLE_BIT)
+        Some(uwcc_ec_reg::CTGP_DB_CTGP_ENABLE_BIT)
     );
     assert!(matches!(
         backend.set_ctgp(175),
@@ -200,9 +200,9 @@ fn uwcc_backend_tcc_offset_0x0786_0x0463_and_pwup() {
     transport.set_reg(uwcc_ec_reg::TCC_OFFSET_READ, 0x80 | 15);
     assert_eq!(backend.read_tcc_offset().unwrap(), 15);
 
-    // Boundary 0 and 40 are accepted; 41 is rejected.
+    // Boundary 0 (writes 0x00 to disable EC override) and 40 are accepted; 41 is rejected.
     backend.set_tcc_offset(0).unwrap();
-    assert_eq!(transport.get_reg(uwcc_ec_reg::TCC_OFFSET_C), Some(0x80));
+    assert_eq!(transport.get_reg(uwcc_ec_reg::TCC_OFFSET_C), Some(0x00));
     backend.set_tcc_offset(40).unwrap();
     assert_eq!(
         transport.get_reg(uwcc_ec_reg::TCC_OFFSET_C),
@@ -212,6 +212,12 @@ fn uwcc_backend_tcc_offset_0x0786_0x0463_and_pwup() {
         backend.set_tcc_offset(41),
         Err(PlatformError::InvalidArgument(_))
     ));
+
+    // read_pwup_level decodes 0x07C7 BIT(4..2) (0..=7).
+    transport.set_reg(uwcc_ec_reg::LC_STATUS, (5 << 2) | 0x02);
+    assert_eq!(backend.read_pwup_level().unwrap(), 5);
+    transport.set_reg(uwcc_ec_reg::LC_STATUS, 0xFF);
+    assert_eq!(backend.read_pwup_level().unwrap(), 7);
 
     backend.set_pwup(true, 2).unwrap();
     backend.set_pwup(true, 5).unwrap();
@@ -346,6 +352,7 @@ fn ramfan_15_real_96byte_layout_protocol_and_drop_cleanup() {
     ));
 
     // Explicit `set_fans_auto` on `UwccBackend` also restores RamFan 1.5 and manual mode
+    transport.set_reg(0x078E, 0x40);
     let backend = UwccBackend::new(Arc::clone(&transport) as _, None, None);
     backend.apply_ramfan_curve(&curve).unwrap();
     backend.set_fans_auto().unwrap();
@@ -738,11 +745,11 @@ fn uwcc_backend_dispatches_npcf_pwbt_pwdb_for_175w_nvidia_unlock_and_mux_switch(
     let journal = transport.journal();
     assert!(journal.contains(&UwccTransportWrite::GpuPower {
         op: UWCC_GPU_POWER_OP_BASE_TGP,
-        value: 150,
+        value: 95 * 8,
     }));
     assert!(journal.contains(&UwccTransportWrite::GpuPower {
         op: UWCC_GPU_POWER_OP_DYNAMIC_BOOST,
-        value: 25,
+        value: 25 * 8,
     }));
 
     // Verify hardware MUX read (MXDS/MXDM) and reboot-safe BIOS boot mode update (MXDM).
@@ -1007,10 +1014,10 @@ fn uwcc_backend_ctgp_and_db_respect_pwbt_pwdb_flags_and_fail_writes() {
     let backend = UwccBackend::new(Arc::clone(&transport) as _, None, None);
     transport.clear_journal();
 
-    // base_tgp_w = 55 -> offset = 120 - 55 = 65
-    backend.set_ctgp(120).unwrap();
+    // base_tgp_w = 150 -> offset = 165 - 150 = 15
+    backend.set_ctgp(165).unwrap();
     backend.set_dynamic_boost(20).unwrap();
-    assert_eq!(transport.get_reg(uwcc_ec_reg::CTGP_WATTS), Some(65));
+    assert_eq!(transport.get_reg(uwcc_ec_reg::CTGP_WATTS), Some(15));
     assert_eq!(transport.get_reg(uwcc_ec_reg::DB_TPP_TARGET), Some(0xFF));
     assert_eq!(
         transport.get_reg(uwcc_ec_reg::DYNAMIC_BOOST_WATTS),
@@ -1029,7 +1036,7 @@ fn uwcc_backend_ctgp_and_db_respect_pwbt_pwdb_flags_and_fail_writes() {
         .iter()
         .any(|w| matches!(w, UwccTransportWrite::GpuPower { .. })));
 
-    // Only UWCC_FLAG_HAS_PWBT enabled: cTGP dispatches BASE_TGP, DB does not dispatch DYNAMIC_BOOST
+    // Legacy module (UWCC_FLAG_HAS_PWBT without EIGHTH_WATTS): dispatches whole watts (20)
     let pwbt_only = Arc::new(MockUwccTransport::chassis_0x1a_default());
     let mut pwbt_info = pwbt_only.get_info().unwrap();
     pwbt_info.flags = UWCC_FLAG_HAS_EC | UWCC_FLAG_HAS_PWBT;
@@ -1037,12 +1044,12 @@ fn uwcc_backend_ctgp_and_db_respect_pwbt_pwdb_flags_and_fail_writes() {
 
     let pwbt_backend = UwccBackend::new(Arc::clone(&pwbt_only) as _, None, None);
     pwbt_only.clear_journal();
-    pwbt_backend.set_ctgp(130).unwrap();
+    pwbt_backend.set_ctgp(170).unwrap();
     pwbt_backend.set_dynamic_boost(15).unwrap();
     let pwbt_journal = pwbt_only.journal();
     assert!(pwbt_journal.contains(&UwccTransportWrite::GpuPower {
         op: UWCC_GPU_POWER_OP_BASE_TGP,
-        value: 130,
+        value: 20,
     }));
     assert!(!pwbt_journal.iter().any(|w| matches!(
         w,
@@ -1055,17 +1062,18 @@ fn uwcc_backend_ctgp_and_db_respect_pwbt_pwdb_flags_and_fail_writes() {
     // Only UWCC_FLAG_HAS_PWDB enabled: DB dispatches DYNAMIC_BOOST, cTGP does not dispatch BASE_TGP
     let pwdb_only = Arc::new(MockUwccTransport::chassis_0x1a_default());
     let mut pwdb_info = pwdb_only.get_info().unwrap();
-    pwdb_info.flags = UWCC_FLAG_HAS_EC | UWCC_FLAG_HAS_PWDB;
+    pwdb_info.flags =
+        UWCC_FLAG_HAS_EC | UWCC_FLAG_HAS_PWDB | ucc_hardware::UWCC_FLAG_GPU_POWER_EIGHTH_WATTS;
     pwdb_only.set_info(pwdb_info);
 
     let pwdb_backend = UwccBackend::new(Arc::clone(&pwdb_only) as _, None, None);
     pwdb_only.clear_journal();
-    pwdb_backend.set_ctgp(125).unwrap();
+    pwdb_backend.set_ctgp(160).unwrap();
     pwdb_backend.set_dynamic_boost(25).unwrap();
     let pwdb_journal = pwdb_only.journal();
     assert!(pwdb_journal.contains(&UwccTransportWrite::GpuPower {
         op: UWCC_GPU_POWER_OP_DYNAMIC_BOOST,
-        value: 25,
+        value: 25 * 8,
     }));
     assert!(!pwdb_journal.iter().any(|w| matches!(
         w,
@@ -1082,7 +1090,7 @@ fn uwcc_backend_ctgp_and_db_respect_pwbt_pwdb_flags_and_fail_writes() {
     fail_transport.set_fail_writes(true);
 
     assert!(matches!(
-        fail_backend.set_ctgp(120),
+        fail_backend.set_ctgp(160),
         Err(PlatformError::Unavailable)
     ));
     assert!(matches!(
@@ -1552,14 +1560,14 @@ fn uwcc_backend_charging_profile_rmw_ctgp_and_lid_logo_ec_sequence() {
     let backend = UwccBackend::new(Arc::clone(&transport) as Arc<dyn UwccTransport>, None, None);
     let platform: &dyn PlatformBackend = &backend;
 
-    // Offset 0 in 0x0788 is VALID and returns base_tgp_w (55W)!
+    // Offset 0 in 0x0788 is VALID and returns base_tgp_w (150W)!
     assert!(platform.read_ctgp_limits().is_some());
-    assert_eq!(platform.read_ctgp_watts().unwrap(), 55);
-    platform.set_ctgp_watts(150).unwrap();
-    assert_eq!(transport.get_reg(uwcc_ec_reg::CTGP_WATTS), Some(95));
-    // Live 0x0788 readback returns base_tgp_w + EC[0x0788].
-    transport.set_reg(uwcc_ec_reg::CTGP_LIVE_OFFSET, 95);
     assert_eq!(platform.read_ctgp_watts().unwrap(), 150);
+    platform.set_ctgp_watts(170).unwrap();
+    assert_eq!(transport.get_reg(uwcc_ec_reg::CTGP_WATTS), Some(20));
+    // Live 0x0788 readback returns base_tgp_w + EC[0x0788].
+    transport.set_reg(uwcc_ec_reg::CTGP_LIVE_OFFSET, 20);
+    assert_eq!(platform.read_ctgp_watts().unwrap(), 170);
 
     // Charging profile RMW uses mask 0x30 (0x00/0x10/0x20), strictly preserving BIT(3) touchpad LED (0x08)!
     assert_eq!(
@@ -1616,12 +1624,17 @@ fn uwcc_backend_charging_profile_rmw_ctgp_and_lid_logo_ec_sequence() {
     assert_eq!(transport.get_reg(0x07C5), Some(0x08));
     assert_eq!(transport.get_reg(0x078C), Some(0x10));
 
-    // When Whisper Mode BIT(6) is set in 0x07C5, lid logo MUST NOT clobber 0x07C5.
+    // When Whisper Mode BIT(6) is set in 0x07C5, lid logo MUST NOT clobber 0x07C5,
+    // and 0x078C commit MUST preserve EC level/status bits outside BIT(4).
     transport.set_reg(0x07C5, 0x48);
+    transport.set_reg(0x078C, 0xA3);
     platform.set_lid_logo_ec(true, 255, 0, 0, 255).unwrap();
     assert_eq!(transport.get_reg(0x07C5), Some(0x48));
+    assert_eq!(transport.get_reg(0x078C), Some(0xB3));
+    transport.set_reg(0x078C, 0x62);
     platform.set_lid_logo_ec(false, 0, 0, 0, 0).unwrap();
     assert_eq!(transport.get_reg(0x07C5), Some(0x48));
+    assert_eq!(transport.get_reg(0x078C), Some(0x72));
 
     // Hardware without LOGO_EXISTS_BIT rejects set_lid_logo_ec without forging bit 0.
     transport.set_reg(0x07AB, 0x00);
@@ -2642,7 +2655,7 @@ fn set_ctgp_and_db_readback_succeeds_when_live_0x0788_0x07d5_lag() {
     let rb_tx = Arc::new(FailGpuPowerTransport(rb_inner));
     let rb_backend = UwccBackend::new(Arc::clone(&rb_tx) as _, None, None);
 
-    assert!(rb_backend.set_ctgp_watts(140).is_err());
+    assert!(rb_backend.set_ctgp_watts(165).is_err());
     assert_eq!(rb_tx.0.get_reg(uwcc_ec_reg::CTGP_WATTS), Some(10));
     assert_eq!(rb_tx.0.get_reg(uwcc_ec_reg::CTGP_DB_CTRL), Some(0x01));
 
@@ -2831,4 +2844,244 @@ fn regression_webcam_toctou_ramfan_gpu_zero_verify_tcc_sentinels_and_pl4_fallbac
     let no_smrw_backend = UwccBackend::new(Arc::clone(&no_smrw_tx) as _, None, None);
     assert!(no_smrw_backend.is_pl4_doubled());
     assert_eq!(no_smrw_backend.read_tdp_limits(2).unwrap(), (25, 500));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn c_uapi_header_structs_offsets_and_all_8_ioctls_match_rust_byte_for_byte() {
+    use std::mem::{offset_of, size_of};
+    use std::path::PathBuf;
+    use std::process::Command;
+    use ucc_hardware::{
+        UwccGpuPower, UwccMuxState, UWCC_IOC_GPU_POWER, UWCC_IOC_MUX_GET, UWCC_IOC_MUX_SET,
+    };
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let include_dir = manifest_dir
+        .join("../../kernel/uwcc-rs/include/uapi")
+        .canonicalize()
+        .expect("kernel/uwcc-rs/include/uapi directory must exist");
+    assert!(include_dir.join("uwcc.h").is_file());
+
+    let rust_sizes: &[(&str, usize)] = &[
+        ("SIZE_uwcc_ec_reg", size_of::<UwccEcReg>()),
+        ("SIZE_uwcc_smrw", size_of::<UwccSmrw>()),
+        ("SIZE_uwcc_pwup", size_of::<UwccPwup>()),
+        ("SIZE_uwcc_info", size_of::<UwccInfo>()),
+        ("SIZE_uwcc_wmi_event", size_of::<UwccWmiEvent>()),
+        ("SIZE_uwcc_gpu_power", size_of::<UwccGpuPower>()),
+        ("SIZE_uwcc_mux_state", size_of::<UwccMuxState>()),
+    ];
+
+    let rust_offsets: &[(&str, usize)] = &[
+        ("OFF_uwcc_ec_reg_addr", offset_of!(UwccEcReg, addr)),
+        ("OFF_uwcc_ec_reg_val", offset_of!(UwccEcReg, val)),
+        ("OFF_uwcc_ec_reg__pad", offset_of!(UwccEcReg, _pad)),
+        ("OFF_uwcc_smrw_offset", offset_of!(UwccSmrw, offset)),
+        ("OFF_uwcc_smrw_len", offset_of!(UwccSmrw, len)),
+        ("OFF_uwcc_smrw_data", offset_of!(UwccSmrw, data)),
+        ("OFF_uwcc_pwup_enable", offset_of!(UwccPwup, enable)),
+        ("OFF_uwcc_pwup_level", offset_of!(UwccPwup, level)),
+        (
+            "OFF_uwcc_info_api_version",
+            offset_of!(UwccInfo, api_version),
+        ),
+        ("OFF_uwcc_info_project_id", offset_of!(UwccInfo, project_id)),
+        ("OFF_uwcc_info_ec_version", offset_of!(UwccInfo, ec_version)),
+        ("OFF_uwcc_info_flags", offset_of!(UwccInfo, flags)),
+        (
+            "OFF_uwcc_wmi_event_timestamp_ns",
+            offset_of!(UwccWmiEvent, timestamp_ns),
+        ),
+        ("OFF_uwcc_wmi_event_code", offset_of!(UwccWmiEvent, code)),
+        (
+            "OFF_uwcc_wmi_event_payload",
+            offset_of!(UwccWmiEvent, payload),
+        ),
+        ("OFF_uwcc_gpu_power_op", offset_of!(UwccGpuPower, op)),
+        ("OFF_uwcc_gpu_power_value", offset_of!(UwccGpuPower, value)),
+        (
+            "OFF_uwcc_mux_state_active_gpu",
+            offset_of!(UwccMuxState, active_gpu),
+        ),
+        (
+            "OFF_uwcc_mux_state_boot_mode",
+            offset_of!(UwccMuxState, boot_mode),
+        ),
+    ];
+
+    let rust_ioctls: &[(&str, u64)] = &[
+        ("UWCC_IOC_GET_INFO", UWCC_IOC_GET_INFO),
+        ("UWCC_IOC_EC_READ", UWCC_IOC_EC_READ),
+        ("UWCC_IOC_EC_WRITE", UWCC_IOC_EC_WRITE),
+        ("UWCC_IOC_SMRW", UWCC_IOC_SMRW),
+        ("UWCC_IOC_PWUP", UWCC_IOC_PWUP),
+        ("UWCC_IOC_GPU_POWER", UWCC_IOC_GPU_POWER),
+        ("UWCC_IOC_MUX_GET", UWCC_IOC_MUX_GET),
+        ("UWCC_IOC_MUX_SET", UWCC_IOC_MUX_SET),
+    ];
+
+    let c_src = r#"
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include "uwcc.h"
+
+int main(void) {
+    printf("SIZE_uwcc_ec_reg=%zu\n", sizeof(struct uwcc_ec_reg));
+    printf("SIZE_uwcc_smrw=%zu\n", sizeof(struct uwcc_smrw));
+    printf("SIZE_uwcc_pwup=%zu\n", sizeof(struct uwcc_pwup));
+    printf("SIZE_uwcc_info=%zu\n", sizeof(struct uwcc_info));
+    printf("SIZE_uwcc_wmi_event=%zu\n", sizeof(struct uwcc_wmi_event));
+    printf("SIZE_uwcc_gpu_power=%zu\n", sizeof(struct uwcc_gpu_power));
+    printf("SIZE_uwcc_mux_state=%zu\n", sizeof(struct uwcc_mux_state));
+
+    printf("OFF_uwcc_ec_reg_addr=%zu\n", offsetof(struct uwcc_ec_reg, addr));
+    printf("OFF_uwcc_ec_reg_val=%zu\n", offsetof(struct uwcc_ec_reg, val));
+    printf("OFF_uwcc_ec_reg__pad=%zu\n", offsetof(struct uwcc_ec_reg, _pad));
+    printf("OFF_uwcc_smrw_offset=%zu\n", offsetof(struct uwcc_smrw, offset));
+    printf("OFF_uwcc_smrw_len=%zu\n", offsetof(struct uwcc_smrw, len));
+    printf("OFF_uwcc_smrw_data=%zu\n", offsetof(struct uwcc_smrw, data));
+    printf("OFF_uwcc_pwup_enable=%zu\n", offsetof(struct uwcc_pwup, enable));
+    printf("OFF_uwcc_pwup_level=%zu\n", offsetof(struct uwcc_pwup, level));
+    printf("OFF_uwcc_info_api_version=%zu\n", offsetof(struct uwcc_info, api_version));
+    printf("OFF_uwcc_info_project_id=%zu\n", offsetof(struct uwcc_info, project_id));
+    printf("OFF_uwcc_info_ec_version=%zu\n", offsetof(struct uwcc_info, ec_version));
+    printf("OFF_uwcc_info_flags=%zu\n", offsetof(struct uwcc_info, flags));
+    printf("OFF_uwcc_wmi_event_timestamp_ns=%zu\n", offsetof(struct uwcc_wmi_event, timestamp_ns));
+    printf("OFF_uwcc_wmi_event_code=%zu\n", offsetof(struct uwcc_wmi_event, code));
+    printf("OFF_uwcc_wmi_event_payload=%zu\n", offsetof(struct uwcc_wmi_event, payload));
+    printf("OFF_uwcc_gpu_power_op=%zu\n", offsetof(struct uwcc_gpu_power, op));
+    printf("OFF_uwcc_gpu_power_value=%zu\n", offsetof(struct uwcc_gpu_power, value));
+    printf("OFF_uwcc_mux_state_active_gpu=%zu\n", offsetof(struct uwcc_mux_state, active_gpu));
+    printf("OFF_uwcc_mux_state_boot_mode=%zu\n", offsetof(struct uwcc_mux_state, boot_mode));
+
+    printf("UWCC_IOC_GET_INFO=0x%llx\n", (unsigned long long)(uint32_t)UWCC_IOC_GET_INFO);
+    printf("UWCC_IOC_EC_READ=0x%llx\n", (unsigned long long)(uint32_t)UWCC_IOC_EC_READ);
+    printf("UWCC_IOC_EC_WRITE=0x%llx\n", (unsigned long long)(uint32_t)UWCC_IOC_EC_WRITE);
+    printf("UWCC_IOC_SMRW=0x%llx\n", (unsigned long long)(uint32_t)UWCC_IOC_SMRW);
+    printf("UWCC_IOC_PWUP=0x%llx\n", (unsigned long long)(uint32_t)UWCC_IOC_PWUP);
+    printf("UWCC_IOC_GPU_POWER=0x%llx\n", (unsigned long long)(uint32_t)UWCC_IOC_GPU_POWER);
+    printf("UWCC_IOC_MUX_GET=0x%llx\n", (unsigned long long)(uint32_t)UWCC_IOC_MUX_GET);
+    printf("UWCC_IOC_MUX_SET=0x%llx\n", (unsigned long long)(uint32_t)UWCC_IOC_MUX_SET);
+    return 0;
+}
+"#;
+
+    let tag = format!("ucc_uwcc_uapi_abi_{}", std::process::id());
+    let src_path = std::env::temp_dir().join(format!("{tag}.c"));
+    let bin_path = std::env::temp_dir().join(&tag);
+    std::fs::write(&src_path, c_src).unwrap();
+
+    struct Cleanup(PathBuf, PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+            let _ = std::fs::remove_file(&self.1);
+        }
+    }
+    let _cleanup = Cleanup(src_path.clone(), bin_path.clone());
+
+    let compile = Command::new("cc")
+        .arg("-std=c11")
+        .arg("-I")
+        .arg(&include_dir)
+        .arg(&src_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("C compiler (cc) must be available for UWCC UAPI ABI verification");
+    assert!(
+        compile.status.success(),
+        "C UAPI reference compile failed: {}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+
+    let run = Command::new(&bin_path)
+        .output()
+        .expect("Failed to execute C UWCC UAPI reference binary");
+    assert!(run.status.success());
+
+    let stdout = String::from_utf8(run.stdout).unwrap();
+    let mut parsed = std::collections::HashMap::new();
+    for line in stdout.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            parsed.insert(k.to_string(), v.to_string());
+        }
+    }
+
+    for (name, rust_val) in rust_sizes.iter().chain(rust_offsets.iter()) {
+        let c_val = parsed
+            .get(*name)
+            .unwrap_or_else(|| panic!("Missing {name} in C harness output"));
+        let rust_str = rust_val.to_string();
+        assert_eq!(
+            c_val, &rust_str,
+            "Layout mismatch for {name}: C={c_val} Rust={rust_str}"
+        );
+    }
+
+    for (name, rust_val) in rust_ioctls {
+        let c_hex = parsed
+            .get(*name)
+            .unwrap_or_else(|| panic!("Missing macro {name} in C harness output"));
+        let rust_hex = format!("0x{rust_val:x}");
+        assert_eq!(
+            c_hex, &rust_hex,
+            "Ioctl ABI mismatch for {name}: C={c_hex} Rust={rust_hex}"
+        );
+    }
+}
+
+#[test]
+fn regression_0x07e8_ac_shadow_eeprom_0x07b9_skip_and_x6ar55xy_profile() {
+    use ucc_hardware::{ChassisProfile, PlatformBackend, UwccBackend, UwccTransportWrite};
+
+    // 1. ChassisProfile::intel_x6ar55xy() reflects boardview X6AR5XXX V1.1 + VBIOS 98.03.5E.00.5C.
+    let profile = ChassisProfile::intel_x6ar55xy();
+    assert!(!profile.supports_dds);
+    assert!(!profile.has_ec_webcam_switch);
+    assert!(!profile.has_ec_lightbar_power_reg);
+    assert!(!profile.has_charge_start_reg);
+    assert_eq!(profile.fan_channel_count, 2);
+    assert_eq!(profile.gpu_base_tgp_w, 150);
+    assert_eq!(profile.gpu_max_tgp_w, 175);
+    assert_eq!(profile.gpu_max_temp_c, 89);
+
+    // 2. Enabling Custom mode latches 0x07E8 BIT(5) (AC-replug CUME shadow) preserving other bits,
+    //    and switching to Balanced profile clears BIT(5) while preserving unrelated bits.
+    let transport = Arc::new(MockUwccTransport::chassis_0x1a_default());
+    transport.set_reg(uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW, 0x85);
+    let backend = UwccBackend::new(Arc::clone(&transport) as _, None, None);
+    backend.set_tdp(0, 120).unwrap();
+    assert_eq!(
+        transport.get_reg(uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW),
+        Some(0xA5)
+    );
+    backend.set_perf_profile(2).unwrap();
+    assert_eq!(
+        transport.get_reg(uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW),
+        Some(0x85)
+    );
+
+    // 3. set_charge_thresholds skips writing 0x07B9 when end threshold is already equal
+    //    (prevents wearing external I2C EEPROM 0xA0:0xF3 on repeated polling writes).
+    transport.set_reg(uwcc_ec_reg::CHARGE_LIMIT_DOWN, 75);
+    transport.set_reg(uwcc_ec_reg::CHARGE_CTRL, 0x80 | 80); // BIT(7) reached + 80%
+    transport.clear_journal();
+    backend.set_charge_thresholds(75, 80).unwrap();
+    let writes_07b9 = transport
+        .journal()
+        .iter()
+        .filter(|w| {
+            matches!(
+                w,
+                UwccTransportWrite::EcWrite { addr, .. } if *addr == uwcc_ec_reg::CHARGE_CTRL
+            )
+        })
+        .count();
+    assert_eq!(
+        writes_07b9, 0,
+        "unchanged end threshold must not rewrite 0x07B9 EEPROM"
+    );
 }

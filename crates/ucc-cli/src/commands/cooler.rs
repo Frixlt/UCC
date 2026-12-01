@@ -2,7 +2,7 @@
 //! Cooler (liquid cooling / LCT) command implementation.
 
 use crate::cli::{validate_pump_code, CoolerAction};
-use crate::client::CliClient;
+use crate::client::{emit_rpc_error, CliClient};
 use crate::format::*;
 use crate::outln;
 use serde_json::json;
@@ -15,11 +15,7 @@ pub async fn run_cooler(
     match action {
         CoolerAction::Status => {
             let wc = client.try_get_water_cooler_metrics().await.map_err(|err| {
-                err_json(
-                    &format!("Could not retrieve water cooler status: {err}"),
-                    json_mode,
-                    1,
-                )
+                emit_rpc_error(&err, "Could not retrieve water cooler status", json_mode)
             })?;
 
             if json_mode {

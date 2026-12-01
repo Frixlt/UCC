@@ -481,13 +481,25 @@ async fn p0_dbus_read_rpc_does_not_block_tokio_executor() {
 
     struct SlowReadBackend {
         entered: Arc<AtomicBool>,
+        entered_notify: Arc<tokio::sync::Notify>,
+        release_rx: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
     }
 
     impl UccdBackend for SlowReadBackend {
         fn get_system_info_json(&self) -> String {
             self.entered.store(true, Ordering::SeqCst);
-            std::thread::sleep(Duration::from_millis(120));
-            r#"{"slow":true}"#.to_string()
+            self.entered_notify.notify_waiters();
+            let released = self
+                .release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(2))
+                .is_ok();
+            if released {
+                r#"{"slow":true,"released":true}"#.to_string()
+            } else {
+                r#"{"slow":true,"released":false}"#.to_string()
+            }
         }
     }
 
@@ -501,8 +513,12 @@ async fn p0_dbus_read_rpc_does_not_block_tokio_executor() {
         .unwrap();
 
     let entered = Arc::new(AtomicBool::new(false));
+    let entered_notify = Arc::new(tokio::sync::Notify::new());
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
     let backend = Arc::new(SlowReadBackend {
         entered: entered.clone(),
+        entered_notify: entered_notify.clone(),
+        release_rx: std::sync::Mutex::new(release_rx),
     });
     register_uccd_service(&server_conn, backend, Arc::new(AllowAllAuthorizer))
         .await
@@ -522,16 +538,24 @@ async fn p0_dbus_read_rpc_does_not_block_tokio_executor() {
         .await
         .unwrap();
 
-    // Run slow Read RPC and a fast Tokio timer concurrently on a single-threaded runtime.
+    // Run blocking Read RPC and an async releaser on a single-threaded runtime:
+    // if the Read RPC blocked the Tokio executor, the releaser could never wake up to send ().
+    let notified = entered_notify.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+
     let rpc_fut = proxy.get_system_info_json();
-    let timer_fut = async {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        true
+    let releaser_fut = async {
+        if !entered.load(Ordering::SeqCst) {
+            tokio::time::timeout(Duration::from_secs(2), notified)
+                .await
+                .expect("Read RPC never entered backend");
+        }
+        release_tx.send(()).unwrap();
     };
-    let (res, timer_ok) = tokio::join!(rpc_fut, timer_fut);
-    assert!(timer_ok);
+    let (res, ()) = tokio::join!(rpc_fut, releaser_fut);
     assert!(entered.load(Ordering::SeqCst));
-    assert_eq!(res.unwrap(), r#"{"slow":true}"#);
+    assert_eq!(res.unwrap(), r#"{"slow":true,"released":true}"#);
 }
 
 #[test]

@@ -153,6 +153,9 @@ pub fn ec_duty_to_percent(raw: u8) -> u8 {
 }
 
 fn encode_active_duty(percent: u8) -> u8 {
+    if percent == 0 {
+        return 0x00;
+    }
     let raw = percent_to_ec_duty(percent);
     raw.max(2) & !1
 }
@@ -162,7 +165,7 @@ fn encode_active_duty(percent: u8) -> u8 {
 /// - `up[0..active]` populated (`up[15]` always `0xFF`), unused `up` padded with `0xFF`;
 /// - deterministic 4 °C hysteresis in `down[1..=active]` (`down[0]` is never written to EC),
 ///   unused `down` padded with `0xFF`;
-/// - active `duty[1..active]` rounded even (`>= 2`), unused `duty[active..16]` padded with
+/// - active `duty[1..active]` `0x00` or rounded even (`>= 2`), unused `duty[active..16]` padded with
 ///   the last active duty.
 pub fn encode_fan_table(points: &[RamFanPoint; RAMFAN_POINTS]) -> EncodedRamFanTable {
     let mut active = RAMFAN_POINTS;
@@ -229,14 +232,35 @@ fn validate_curve_points(points: &[RamFanPoint; RAMFAN_POINTS]) -> Result<(), Pl
             }
         }
     }
+    if points.iter().all(|p| p.duty_percent == 0) {
+        return Err(PlatformError::InvalidArgument(
+            "RamFan 1.5 curve must include at least one non-zero duty point",
+        ));
+    }
     Ok(())
 }
 
 #[derive(Debug, Default)]
-struct RamFanState {
+pub(crate) struct RamFanState {
     custom_active: bool,
     fan_boost: bool,
     applied_tables: Option<(EncodedRamFanTable, EncodedRamFanTable)>,
+}
+
+impl RamFanState {
+    pub(crate) fn is_fan_boost_enabled(&self) -> bool {
+        self.fan_boost
+    }
+
+    pub(crate) fn clear_cached_state(&mut self, clear_custom: bool, clear_boost: bool) {
+        if clear_custom {
+            self.applied_tables = None;
+            self.custom_active = false;
+        }
+        if clear_boost {
+            self.fan_boost = false;
+        }
+    }
 }
 
 /// Stateful `RamFan 1.5` controller with drop-safe restoration to firmware auto mode.
@@ -273,8 +297,24 @@ impl RamFanController {
         self.ec_rmw_lock.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn rmw_ec_bits(&self, addr: u16, set_mask: u8, clear_mask: u8) -> Result<(), PlatformError> {
-        let _ec_guard = self.lock_ec_rmw();
+    /// Acquires `ramfan.state` then `ec_rmw_lock` in strict lock order
+    /// (`manual_fan_targets -> ramfan.state -> ec_rmw_lock`) and executes `f`.
+    pub(crate) fn with_state_and_ec_lock<R>(
+        &self,
+        f: impl FnOnce(&mut RamFanState, &MutexGuard<'_, ()>) -> R,
+    ) -> R {
+        let mut state = self.lock_state();
+        let ec_guard = self.lock_ec_rmw();
+        f(&mut state, &ec_guard)
+    }
+
+    fn rmw_ec_bits_locked(
+        &self,
+        _ec_guard: &MutexGuard<'_, ()>,
+        addr: u16,
+        set_mask: u8,
+        clear_mask: u8,
+    ) -> Result<(), PlatformError> {
         crate::uniwill_ec::rmw_ec_byte(
             |a| self.transport.ec_read(a),
             |a, v| self.transport.ec_write(a, v),
@@ -283,6 +323,11 @@ impl RamFanController {
             clear_mask,
         )?;
         Ok(())
+    }
+
+    fn rmw_ec_bits(&self, addr: u16, set_mask: u8, clear_mask: u8) -> Result<(), PlatformError> {
+        let ec_guard = self.lock_ec_rmw();
+        self.rmw_ec_bits_locked(&ec_guard, addr, set_mask, clear_mask)
     }
 
     /// Returns `true` if a custom `RamFan 1.5` curve is currently active.
@@ -295,9 +340,10 @@ impl RamFanController {
         self.lock_state().fan_boost
     }
 
-    fn restore_firmware_auto_locked(
+    fn restore_firmware_auto_with_ec_lock(
         &self,
         state: &mut RamFanState,
+        ec_guard: &MutexGuard<'_, ()>,
         extra_fan_mode_clear: u8,
     ) -> Result<(), PlatformError> {
         state.applied_tables = None;
@@ -308,8 +354,10 @@ impl RamFanController {
         }
         // Strictly RMW 0x07C6 BIT(2) = 0 and 0x0751 (BIT(6) | extra_fan_mode_clear) = 0;
         // NEVER touch 0x0F00 or 0x0F5C.
-        let latch_res = self.rmw_ec_bits(reg::AP_OEM_6, 0, flags::ENABLE_UNIVERSAL_FAN_CTRL);
-        let boost_res = self.rmw_ec_bits(
+        let latch_res =
+            self.rmw_ec_bits_locked(ec_guard, reg::AP_OEM_6, 0, flags::ENABLE_UNIVERSAL_FAN_CTRL);
+        let boost_res = self.rmw_ec_bits_locked(
+            ec_guard,
             reg::FAN_MANUAL_MODE,
             0,
             flags::FAN_MODE_BOOST | extra_fan_mode_clear,
@@ -321,6 +369,15 @@ impl RamFanController {
             state.fan_boost = false;
         }
         latch_res.and(boost_res)
+    }
+
+    fn restore_firmware_auto_locked(
+        &self,
+        state: &mut RamFanState,
+        extra_fan_mode_clear: u8,
+    ) -> Result<(), PlatformError> {
+        let ec_guard = self.lock_ec_rmw();
+        self.restore_firmware_auto_with_ec_lock(state, &ec_guard, extra_fan_mode_clear)
     }
 
     /// Invalidates the cached EC curve state (e.g. after suspend/resume or EC reset).
@@ -377,43 +434,52 @@ impl RamFanController {
     ///
     /// On failure, invalidates the cache and attempts fail-safe firmware auto restore.
     pub fn apply_curve(&self, curve: &RamFanCurve) -> Result<(), PlatformError> {
+        self.with_state_and_ec_lock(|state, ec_guard| {
+            self.apply_curve_with_ec_lock(state, ec_guard, curve)
+        })
+    }
+
+    /// Variant of [`Self::apply_curve`] when the caller already holds `ramfan.state` and
+    /// `ec_rmw_lock` in strict lock order (`manual_fan_targets -> ramfan.state -> ec_rmw_lock`).
+    pub(crate) fn apply_curve_with_ec_lock(
+        &self,
+        state: &mut RamFanState,
+        ec_guard: &MutexGuard<'_, ()>,
+        curve: &RamFanCurve,
+    ) -> Result<(), PlatformError> {
         curve.validate()?;
         let cpu_table = encode_fan_table(&curve.cpu);
         let gpu_table = encode_fan_table(&curve.gpu);
         let next_tables = (cpu_table, gpu_table);
 
-        let mut state = self.lock_state();
         if !self.transport.is_available() {
             return Err(PlatformError::Unavailable);
         }
 
-        let disarm_result = {
-            let _ec_guard = self.lock_ec_rmw();
-            let oem6 = match self.transport.ec_read(reg::AP_OEM_6) {
-                Ok(val) => val,
-                Err(err) => {
-                    state.applied_tables = None;
-                    state.custom_active = false;
-                    return Err(err);
-                }
-            };
-            let live_custom_active = (oem6 & flags::ENABLE_UNIVERSAL_FAN_CTRL) != 0;
-            if (state.custom_active || state.applied_tables.is_some()) && !live_custom_active {
+        let oem6 = match self.transport.ec_read(reg::AP_OEM_6) {
+            Ok(val) => val,
+            Err(err) => {
                 state.applied_tables = None;
                 state.custom_active = false;
+                return Err(err);
             }
+        };
+        let live_custom_active = (oem6 & flags::ENABLE_UNIVERSAL_FAN_CTRL) != 0;
+        if (state.custom_active || state.applied_tables.is_some()) && !live_custom_active {
+            state.applied_tables = None;
+            state.custom_active = false;
+        }
 
-            if state.custom_active && state.applied_tables == Some(next_tables) {
-                return Ok(());
-            }
+        if state.custom_active && state.applied_tables == Some(next_tables) {
+            return Ok(());
+        }
 
-            // 1. Clear table latch before updating EC RAM under ec_rmw_lock.
-            let disarmed_oem6 = oem6 & !flags::ENABLE_UNIVERSAL_FAN_CTRL;
-            if disarmed_oem6 != oem6 {
-                self.transport.ec_write(reg::AP_OEM_6, disarmed_oem6)
-            } else {
-                Ok(())
-            }
+        // 1. Clear table latch before updating EC RAM under ec_rmw_lock.
+        let disarmed_oem6 = oem6 & !flags::ENABLE_UNIVERSAL_FAN_CTRL;
+        let disarm_result = if disarmed_oem6 != oem6 {
+            self.transport.ec_write(reg::AP_OEM_6, disarmed_oem6)
+        } else {
+            Ok(())
         };
 
         let prev_tables = state.applied_tables;
@@ -421,7 +487,7 @@ impl RamFanController {
         let write_result = (|| -> Result<(), PlatformError> {
             disarm_result?;
             // 2. Enable independent CPU/GPU curves.
-            self.rmw_ec_bits(reg::UNIVERSAL_FAN_CTRL, flags::SPLIT_TABLES, 0)?;
+            self.rmw_ec_bits_locked(ec_guard, reg::UNIVERSAL_FAN_CTRL, flags::SPLIT_TABLES, 0)?;
             // 3. Write CPU & GPU RamFan 1.5 tables (0x0F00..=0x0F5F, skipping DownT[0]).
             self.write_fan_table(
                 reg::CPU_UP_BASE,
@@ -453,13 +519,13 @@ impl RamFanController {
                 ));
             }
             // 5. Latch custom table via fresh RMW so concurrent EC updates to 0x07C6 (e.g. BIT(6)) are preserved.
-            self.rmw_ec_bits(reg::AP_OEM_6, flags::ENABLE_UNIVERSAL_FAN_CTRL, 0)?;
+            self.rmw_ec_bits_locked(ec_guard, reg::AP_OEM_6, flags::ENABLE_UNIVERSAL_FAN_CTRL, 0)?;
             Ok(())
         })();
 
         if let Err(err) = write_result {
             state.applied_tables = None;
-            let _ = self.restore_firmware_auto_locked(&mut state, 0);
+            let _ = self.restore_firmware_auto_with_ec_lock(state, ec_guard, 0);
             return Err(err);
         }
 

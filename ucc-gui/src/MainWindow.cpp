@@ -1579,8 +1579,9 @@ void MainWindow::connectSignals()
              if (tabIdx >= 0)
                m_fanControlTab->fanProfileCombo()->setCurrentIndex(tabIdx);
              m_fanControlTab->fanProfileCombo()->blockSignals(false);
-             // Load the fan curves for the new profile
-             onFanProfileChanged(fpId);
+             // Load the fan curves only when the profile is visible in the active FanControlTab view
+             if (tabIdx >= 0)
+               onFanProfileChanged(fpId);
            } );
 
   if ( m_sameFanSpeedCheckBox )
@@ -1874,7 +1875,7 @@ void MainWindow::updateExperimentalLockState()
     m_experimentalUnlockButton->setVisible( !m_experimentalRisksAccepted );
   if ( m_experimentalOptionsCard )
     m_experimentalOptionsCard->setEnabled( m_experimentalRisksAccepted );
-  const bool muxEditable = m_experimentalRisksAccepted && m_muxAvailable && !readOnlyPreview && !m_muxBusy && connected;
+  const bool muxEditable = m_experimentalRisksAccepted && m_muxAvailable && m_muxWritable && !readOnlyPreview && !m_muxBusy && connected;
   if ( m_muxBootModeCombo )
     m_muxBootModeCombo->setEnabled( muxEditable );
   if ( m_muxApplyButton )
@@ -1954,6 +1955,91 @@ void MainWindow::promptExperimentalRisks()
   dlg->open();
 }
 
+void MainWindow::applyMuxStateJson( const QJsonObject &obj )
+{
+  if ( !m_muxActiveGpuLabel || !m_muxBootModeCombo || !m_muxStatusLabel )
+    return;
+  m_muxAvailable = obj[QStringLiteral( "available" )].toBool( false );
+  if ( !m_muxAvailable )
+  {
+    m_muxSupportsDds = true;
+    m_muxWritable = true;
+    m_lastMuxBootMode.clear();
+    m_muxActiveGpuLabel->setText( QStringLiteral( "Unavailable" ) );
+    m_muxStatusLabel->setText( QStringLiteral( "Hardware Display MUX (uwcc ACPI MXDM/MXDS) is not supported or daemon is disconnected." ) );
+    updateExperimentalLockState();
+    return;
+  }
+
+  const QString activeGpu = obj[QStringLiteral( "activeGpu" )].toString( QStringLiteral( "unknown" ) );
+  const QString bootMode = obj[QStringLiteral( "bootMode" )].toString( QStringLiteral( "unknown" ) );
+  const QString controlMode = obj[QStringLiteral( "controlMode" )].toString();
+  const bool firmwareManaged = obj[QStringLiteral( "firmwareManaged" )].toBool( false )
+      || controlMode.compare( QLatin1String( "FirmwareManaged" ), Qt::CaseInsensitive ) == 0
+      || controlMode.compare( QLatin1String( "firmware_managed" ), Qt::CaseInsensitive ) == 0
+      || bootMode.compare( QLatin1String( "FirmwareManaged" ), Qt::CaseInsensitive ) == 0
+      || bootMode.compare( QLatin1String( "firmware_managed" ), Qt::CaseInsensitive ) == 0;
+  m_muxSupportsDds = obj.contains( QStringLiteral( "supportsDds" ) )
+      ? obj[QStringLiteral( "supportsDds" )].toBool( true )
+      : true;
+  m_muxWritable = ( obj.contains( QStringLiteral( "writable" ) )
+      ? obj[QStringLiteral( "writable" )].toBool( true )
+      : true ) && !firmwareManaged;
+
+  m_muxActiveGpuLabel->setText( activeGpu == QLatin1String( "dgpu" ) ? QStringLiteral( "Discrete GPU (dGPU)" )
+                               : activeGpu == QLatin1String( "igpu" ) ? QStringLiteral( "Integrated GPU (iGPU)" )
+                                                                      : QStringLiteral( "Unknown" ) );
+
+  const QSignalBlocker blocked( m_muxBootModeCombo );
+  QSet< QString > advertisedModes;
+  bool hasAdvertisedModes = false;
+  if ( obj[QStringLiteral( "supportedModes" )].isArray() )
+  {
+    const QJsonArray modesArr = obj[QStringLiteral( "supportedModes" )].toArray();
+    for ( const QJsonValue &v : modesArr )
+    {
+      const QString m = v.toString().trimmed().toLower();
+      if ( !m.isEmpty() )
+      {
+        advertisedModes.insert( m );
+        hasAdvertisedModes = true;
+      }
+    }
+  }
+  const struct { const char *key; const char *label; } kAllMuxModes[] = {
+    { "dynamic",   "Dynamic (Advanced Optimus)" },
+    { "dgpu_only", "dGPU Only (Discrete)" },
+    { "igpu_only", "iGPU Only (Integrated)" },
+    { "mshybrid",  "MSHybrid (Optimus)" },
+  };
+  m_muxBootModeCombo->clear();
+  for ( const auto &entry : kAllMuxModes )
+  {
+    const QString key = QString::fromLatin1( entry.key );
+    if ( key == QLatin1String( "dynamic" ) && !m_muxSupportsDds )
+      continue;
+    if ( hasAdvertisedModes && !advertisedModes.contains( key ) )
+      continue;
+    m_muxBootModeCombo->addItem( QString::fromLatin1( entry.label ), key );
+  }
+
+  const int idx = m_muxBootModeCombo->findData( bootMode );
+  if ( idx >= 0 )
+  {
+    m_muxBootModeCombo->setCurrentIndex( idx );
+    m_lastMuxBootMode = bootMode;
+  }
+  else
+  {
+    m_lastMuxBootMode.clear();
+  }
+  const QString modeText = idx >= 0 ? m_muxBootModeCombo->itemText( idx ) : bootMode;
+  m_muxStatusLabel->setText( m_muxWritable
+      ? QStringLiteral( "Current BIOS boot mode: %1" ).arg( modeText )
+      : QStringLiteral( "Current BIOS boot mode: %1 (read-only: firmware-managed)" ).arg( modeText ) );
+  updateExperimentalLockState();
+}
+
 void MainWindow::refreshMuxState()
 {
   if ( !m_UccdClient || !m_muxActiveGpuLabel || !m_muxBootModeCombo || !m_muxStatusLabel || m_muxBusy )
@@ -1962,6 +2048,8 @@ void MainWindow::refreshMuxState()
   if ( !m_UccdClient->isConnected() )
   {
     m_muxAvailable = false;
+    m_muxSupportsDds = true;
+    m_muxWritable = true;
     m_muxActiveGpuLabel->setText( QStringLiteral( "Unavailable" ) );
     m_muxStatusLabel->setText( QStringLiteral( "Daemon is disconnected." ) );
     updateExperimentalLockState();
@@ -1973,36 +2061,13 @@ void MainWindow::refreshMuxState()
         return;
       const auto doc = val ? QJsonDocument::fromJson( val->toString().toUtf8() ) : QJsonDocument();
       const QJsonObject obj = doc.isObject() ? doc.object() : QJsonObject();
-      m_muxAvailable = obj["available"].toBool( false );
-      if ( !m_muxAvailable )
-      {
-        m_lastMuxBootMode.clear();
-        m_muxActiveGpuLabel->setText( QStringLiteral( "Unavailable" ) );
-        m_muxStatusLabel->setText( QStringLiteral( "Hardware Display MUX (uwcc ACPI MXDM/MXDS) is not supported or daemon is disconnected." ) );
-        updateExperimentalLockState();
-        return;
-      }
-      const QString activeGpu = obj["activeGpu"].toString( QStringLiteral( "unknown" ) );
-      const QString bootMode = obj["bootMode"].toString( QStringLiteral( "unknown" ) );
-      m_muxActiveGpuLabel->setText( activeGpu == QLatin1String( "dgpu" ) ? QStringLiteral( "Discrete GPU (dGPU)" )
-                                   : activeGpu == QLatin1String( "igpu" ) ? QStringLiteral( "Integrated GPU (iGPU)" )
-                                                                          : QStringLiteral( "Unknown" ) );
-      const QSignalBlocker blocked( m_muxBootModeCombo );
-      const int idx = m_muxBootModeCombo->findData( bootMode );
-      if ( idx >= 0 )
-      {
-        m_muxBootModeCombo->setCurrentIndex( idx );
-        m_lastMuxBootMode = bootMode;
-      }
-      m_muxStatusLabel->setText( QStringLiteral( "Current BIOS boot mode: %1" ).arg(
-          idx >= 0 ? m_muxBootModeCombo->itemText( idx ) : bootMode ) );
-      updateExperimentalLockState();
+      applyMuxStateJson( obj );
     } );
 }
 
 void MainWindow::applyMuxBootMode()
 {
-  if ( !m_experimentalRisksAccepted || readOnlyPreview || !m_muxAvailable || m_muxBusy
+  if ( !m_experimentalRisksAccepted || readOnlyPreview || !m_muxAvailable || !m_muxWritable || m_muxBusy
        || !m_UccdClient || !m_UccdClient->isConnected() || !m_muxBootModeCombo )
     return;
   const QString mode = m_muxBootModeCombo->currentData().toString();
@@ -2460,12 +2525,13 @@ void MainWindow::updateKeyboardEditorFromProfile( const QString &keyboardProfile
 
 void MainWindow::updateFanEditorFromProfile( const QString &fanProfileId )
 {
-  if ( m_fanControlTab )
-    selectComboByData( m_fanControlTab->fanProfileCombo(), fanProfileId );
+  const bool selectedInTab = m_fanControlTab
+      && selectComboByData( m_fanControlTab->fanProfileCombo(), fanProfileId );
   selectComboByData( m_profileFanProfileCombo, fanProfileId );
 
-  // Load fan curve data into editors without writing to hardware
-  onFanProfileChanged( fanProfileId );
+  // Load fan curve data into editors only when the profile is selected in FanControlTab
+  if ( selectedInTab )
+    onFanProfileChanged( fanProfileId );
 }
 
 void MainWindow::onMaxFrequencyChanged( int value )
@@ -2625,8 +2691,10 @@ void MainWindow::loadProfileDetails( const QString &profileId )
         m_profileFanProfileCombo->setCurrentIndex( idx );
         const int tabIdx = m_fanControlTab->fanProfileCombo()->findData( fanProfileRef );
         if ( tabIdx >= 0 )
+        {
           m_fanControlTab->fanProfileCombo()->setCurrentIndex( tabIdx );
-        loadedFanProfile = m_profileFanProfileCombo->itemData( idx ).toString();
+          loadedFanProfile = m_profileFanProfileCombo->itemData( idx ).toString();
+        }
       }
       else
       {
@@ -2731,10 +2799,13 @@ void MainWindow::loadProfileDetails( const QString &profileId )
           m_minFrequencySlider->setMaximum( m_cpuMaxFreqKHz );
           m_maxFrequencySlider->setMinimum( m_cpuMinFreqKHz );
           m_maxFrequencySlider->setMaximum( m_cpuMaxFreqKHz );
-          if ( reqMinKHz >= 0 )
-            m_minFrequencySlider->setValue( reqMinKHz );
-          if ( reqMaxKHz >= 0 )
-            m_maxFrequencySlider->setValue( reqMaxKHz );
+          if ( !m_profileChanged )
+          {
+            if ( reqMinKHz >= 0 )
+              m_minFrequencySlider->setValue( reqMinKHz );
+            if ( reqMaxKHz >= 0 )
+              m_maxFrequencySlider->setValue( reqMaxKHz );
+          }
           if ( m_minFrequencyValue )
             m_minFrequencyValue->setText( formatFreqGHz( m_minFrequencySlider->value() ) );
           if ( m_maxFrequencyValue )
@@ -2923,7 +2994,7 @@ void MainWindow::loadProfileDetails( const QString &profileId )
         if ( pdLid.contains( "turnOffWaterCoolerLedOnLidClose" ) )
           m_cachedDefaultLidOffWcLed = pdLid.value( "turnOffWaterCoolerLedOnLidClose" ).toBool( false );
         m_lidDefaultsLoaded = true;
-        if ( loadGen != m_profileLoadGen )
+        if ( loadGen != m_profileLoadGen || m_profileChanged )
           return;
         if ( m_profileLidOffKbd && !hasKbdOverride )
         {
@@ -2965,7 +3036,14 @@ void MainWindow::loadProfileDetails( const QString &profileId )
   onODMPowerLimit1Changed( m_odmPowerLimit1Slider->value() );
   onODMPowerLimit2Changed( m_odmPowerLimit2Slider->value() );
   onODMPowerLimit3Changed( m_odmPowerLimit3Slider->value() );
-  // Trigger fan profile change if one was loaded (loads fan curve data for display only)
+  // Trigger fan profile change if one was loaded (loads fan curve data for display only).
+  // If the system profile's fan profile was filtered out (e.g., air-only profile in Watercool mode),
+  // fall back to the active FanControlTab combo entry so editors stay in sync after reloadFanProfiles(false).
+  if ( loadedFanProfile.isEmpty() && m_fanControlTab && m_fanControlTab->fanProfileCombo() &&
+       m_fanControlTab->fanProfileCombo()->count() > 0 )
+  {
+    loadedFanProfile = m_fanControlTab->fanProfileCombo()->currentData().toString();
+  }
   if ( !loadedFanProfile.isEmpty() )
   {
     onFanProfileChanged( loadedFanProfile );

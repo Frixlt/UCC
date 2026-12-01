@@ -20,9 +20,10 @@ use ucc_hardware::{
 };
 use ucc_lighting::MockLightingTransport;
 use uccd::{
-    has_ite_sysfs_leds, resolve_platform_backend_choice, select_lighting_transport,
-    select_lighting_transport_with_platform, select_platform_backend_with_openers, LidPolicyConfig,
-    LiveUccdBackend, UccdDependencies,
+    has_ite_sysfs_leds, lighting_transport_kind_for, resolve_platform_backend_choice,
+    select_lighting_transport, select_lighting_transport_with_platform,
+    select_platform_backend_with_openers, LidPolicyConfig, LightingTransportKind, LiveUccdBackend,
+    UccdDependencies,
 };
 use zbus::zvariant::OwnedValue;
 
@@ -233,7 +234,12 @@ fn lighting_transport_selection_prefers_hidraw_on_uwcc_and_preserves_sysfs_on_tu
 
     assert!(!has_ite_sysfs_leds(&sysfs, root));
     // Without ite_8291 sysfs LEDs, even TuxedoIo falls back to direct USB hidraw transport.
-    let _hid_no_sysfs = select_lighting_transport(PlatformBackendKind::TuxedoIo, &sysfs, root);
+    assert_eq!(
+        lighting_transport_kind_for(PlatformBackendKind::TuxedoIo, &sysfs, root),
+        LightingTransportKind::Hidraw
+    );
+    let hid_no_sysfs = select_lighting_transport(PlatformBackendKind::TuxedoIo, &sysfs, root);
+    assert!(hid_no_sysfs.detect_keyboard().is_ok());
 
     // Populate ite_8291 sysfs LED node.
     sysfs.set_file(
@@ -242,12 +248,27 @@ fn lighting_transport_selection_prefers_hidraw_on_uwcc_and_preserves_sysfs_on_tu
     );
     assert!(has_ite_sysfs_leds(&sysfs, root));
 
-    // Both branches construct valid LightingTransport instances without panicking.
-    let _hid_uwcc = select_lighting_transport(PlatformBackendKind::Uwcc, &sysfs, root);
-    let _sysfs_tuxedo = select_lighting_transport(PlatformBackendKind::TuxedoIo, &sysfs, root);
+    // Uwcc prefers hidraw even when sysfs LED nodes exist; TuxedoIo preserves sysfs.
+    assert_eq!(
+        lighting_transport_kind_for(PlatformBackendKind::Uwcc, &sysfs, root),
+        LightingTransportKind::Hidraw
+    );
+    assert_eq!(
+        lighting_transport_kind_for(PlatformBackendKind::TuxedoIo, &sysfs, root),
+        LightingTransportKind::Sysfs
+    );
+    let hid_uwcc = select_lighting_transport(PlatformBackendKind::Uwcc, &sysfs, root);
+    let sysfs_tuxedo = select_lighting_transport(PlatformBackendKind::TuxedoIo, &sysfs, root);
+    assert!(hid_uwcc.detect_keyboard().is_ok());
+    assert!(sysfs_tuxedo.detect_keyboard().is_ok());
 
     let uwcc_platform: Arc<dyn PlatformBackend> = make_mock_platform(PlatformBackendKind::Uwcc);
-    let _hid_uwcc_wired = select_lighting_transport_with_platform(&uwcc_platform, &sysfs, root);
+    let hid_uwcc_wired = select_lighting_transport_with_platform(&uwcc_platform, &sysfs, root);
+    assert_eq!(
+        lighting_transport_kind_for(uwcc_platform.kind(), &sysfs, root),
+        LightingTransportKind::Hidraw
+    );
+    assert!(hid_uwcc_wired.detect_keyboard().is_ok());
 }
 
 #[test]

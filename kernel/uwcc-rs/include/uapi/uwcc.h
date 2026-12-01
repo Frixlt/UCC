@@ -21,8 +21,12 @@
 #define UWCC_SMRW_TABLE_LIMIT   0x0100U
 #define UWCC_WMI_RING_CAPACITY  64U
 #define UWCC_PWUP_MAX_LEVEL     7U
-#define UWCC_PWBT_MAX_WATTS     300U
-#define UWCC_PWDB_MAX_WATTS     100U
+/*
+ * OEM DSDT PWBT/PWDB forward Arg0 directly into NPCF.ACBT / NPCF.AMAT in 1/8 W
+ * units (e.g. 25 W = 200 = 0xC8). Upper bounds represent 300 W and 100 W * 8.
+ */
+#define UWCC_PWBT_MAX_WATTS     2400U
+#define UWCC_PWDB_MAX_WATTS     800U
 
 /* Capability flags reported in struct uwcc_info.flags */
 #define UWCC_FLAG_HAS_EC         (1U << 0)
@@ -33,6 +37,7 @@
 #define UWCC_FLAG_HAS_PWBT       (1U << 5)
 #define UWCC_FLAG_HAS_PWDB       (1U << 6)
 #define UWCC_FLAG_HAS_MUX        (1U << 7)
+#define UWCC_FLAG_GPU_POWER_EIGHTH_WATTS (1U << 8)
 
 /* Operations for UWCC_IOC_GPU_POWER (NVIDIA NPCF PWBT / PWDB) */
 #define UWCC_GPU_POWER_OP_BASE_TGP      1U
@@ -76,7 +81,7 @@ struct uwcc_smrw {
 /**
  * struct uwcc_pwup - Liquid-cooler power boost (ACPI PWUP) payload.
  * @enable: 0 to disable power boost, 1 to enable.
- * @level:  Boost level (0..=7; must be 0 when enable == 0).
+ * @level:  Boost level (1..=7 when enable == 1; must be 0 when enable == 0).
  */
 struct uwcc_pwup {
 	__u32 enable;
@@ -116,7 +121,7 @@ struct uwcc_wmi_event {
 /**
  * struct uwcc_gpu_power - NVIDIA NPCF GPU power limit payload (ACPI PWBT / PWDB).
  * @op:    UWCC_GPU_POWER_OP_BASE_TGP (1) or UWCC_GPU_POWER_OP_DYNAMIC_BOOST (2).
- * @value: Limit in watts (0..=300 for PWBT, 0..=100 for PWDB; 0 resets DBAC=1).
+ * @value: Limit in 1/8 W units (0..=2400 for PWBT, 0..=800 for PWDB; 0 resets DBAC=1).
  */
 struct uwcc_gpu_power {
 	__u32 op;
