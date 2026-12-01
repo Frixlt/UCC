@@ -459,6 +459,19 @@ impl UccdBackend for LiveUccdBackend {
             (changed, active.clone())
         };
         self.sync_latest_committed_profile(&updated);
+        {
+            let mut latest = self.lock_mutex(&self.latest_committed_profile);
+            if let Some(ref mut rec) = *latest {
+                rec.hw_webcam = Some(enabled);
+            }
+        }
+        {
+            let mut baselines = self.lock_mutex(&self.in_flight_webcam_baselines);
+            for (_, base) in baselines.iter_mut() {
+                *base = enabled;
+            }
+        }
+        drop(_reconcile_guard);
         if changed {
             self.emit_profile_changed(&updated);
         }
@@ -481,7 +494,29 @@ impl UccdBackend for LiveUccdBackend {
         let Some(_op_guard) = self.enter_hardware_op() else {
             return false;
         };
-        self.set_display_brightness_internal(brightness)
+        if self.write_aborted_by_shutdown() {
+            return false;
+        }
+        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        if self.write_aborted_by_shutdown() {
+            return false;
+        }
+        if !self.set_display_brightness_internal(brightness) {
+            return false;
+        }
+        {
+            let mut latest = self.lock_mutex(&self.latest_committed_profile);
+            if let Some(ref mut rec) = *latest {
+                rec.hw_brightness = Some(brightness);
+            }
+        }
+        {
+            let mut baselines = self.lock_mutex(&self.in_flight_brightness_baselines);
+            for (_, base) in baselines.iter_mut() {
+                *base = brightness;
+            }
+        }
+        true
     }
 
     fn get_dgpu_info_values_json(&self) -> String {

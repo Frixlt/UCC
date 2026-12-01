@@ -2477,6 +2477,11 @@ impl LiveUccdBackend {
                 }
             }
             if self.charging_write_seq.load(Ordering::SeqCst) != post_phase2_charging_seq {
+                // Restore unmanaged baselines first so a competing tx's uncommitted complementary
+                // threshold cannot reject this profile's managed threshold; if that order fails
+                // (e.g., unmanaged start needs managed end raised first), retry after apply.
+                let restored_unmanaged_first =
+                    self.restore_unmanaged_charging_baselines(&committed_profile, tx_id);
                 match self.apply_charging_settings_checked(
                     &committed_profile,
                     None,
@@ -2489,7 +2494,9 @@ impl LiveUccdBackend {
                         } else {
                             undo.charging_rb = Some(rb);
                         }
-                        if !self.restore_unmanaged_charging_baselines(&committed_profile, tx_id) {
+                        if !restored_unmanaged_first
+                            && !self.restore_unmanaged_charging_baselines(&committed_profile, tx_id)
+                        {
                             warn!(
                                 profile_id = %profile.id,
                                 "Phase 3 unmanaged charging baseline restore failed; rolling back under hw_reconcile_lock"
@@ -2947,7 +2954,9 @@ impl LiveUccdBackend {
                     .unwrap_or_default(),
             });
             self.prune_managed_in_flight_charging_baselines(&committed_profile, tx_id);
-            self.invalidate_nvml_power_caches();
+            if undo.wrote_odm {
+                self.invalidate_nvml_power_caches();
+            }
             self.record_committed_charging_for_profile(
                 &committed_profile,
                 undo.charging_rb.as_ref(),

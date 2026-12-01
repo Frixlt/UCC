@@ -296,6 +296,16 @@ fn run_check(settings_path: &str, caps_path: &str) -> Result<Value, String> {
         prof.validate().map_err(|e| e.to_string())?;
         validated_modes += 1;
     }
+    if let Some(wc_id) = parsed_settings.state_map.get("power_wc") {
+        let prof = parsed_settings
+            .profiles
+            .get(wc_id)
+            .ok_or_else(|| format!("stateMap points to missing profile: {wc_id}"))?;
+        if prof.id != *wc_id {
+            return Err("Profile identity changed during UCC parsing".to_string());
+        }
+        prof.validate().map_err(|e| e.to_string())?;
+    }
 
     let devices_len = power_devices
         .get("devices")

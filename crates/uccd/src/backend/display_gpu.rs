@@ -2082,14 +2082,20 @@ impl LiveUccdBackend {
                     if field_seq.seq.load(Ordering::SeqCst) != my_seq {
                         return None;
                     }
+                    let committed = self.lock_mutex(&self.charging_commit_state);
                     if is_start {
-                        if s.charge_end_threshold.is_some_and(|end| target >= end) {
+                        if s.charge_end_threshold.is_some_and(|end| target >= end)
+                            || committed.end_threshold.is_some_and(|end| target >= end)
+                        {
                             return None;
                         }
                         s.charge_start_threshold = Some(target);
                     } else {
                         if s.charge_start_threshold
                             .is_some_and(|start| start >= target)
+                            || committed
+                                .start_threshold
+                                .is_some_and(|start| start >= target)
                         {
                             return None;
                         }

@@ -1847,6 +1847,10 @@ macro_rules! impl_uccd_methods {
                 if !payload_within_limit("ApplyFanProfiles", fan_profiles_json) {
                     return false;
                 }
+                if let Err(reason) = crate::ipc::validate_fan_profile_pump_table(fan_profiles_json) {
+                    tracing::warn!(%reason, "Rejecting ApplyFanProfiles with invalid/forbidden pump curve");
+                    return false;
+                }
                 let sender = header.sender().map(|s| s.as_str());
                 let action = if fan_profile_requires_manage_hardware(fan_profiles_json) {
                     AuthAction::ManageHardware
@@ -2163,6 +2167,10 @@ macro_rules! impl_uccd_methods {
                 {
                     return false;
                 }
+                if let Err(reason) = crate::ipc::validate_fan_profile_pump_table(json) {
+                    tracing::warn!(%reason, "Rejecting SetFanProfile with invalid/forbidden pump curve");
+                    return false;
+                }
                 let sender = header.sender().map(|s| s.as_str());
                 let action = if fan_profile_requires_manage_hardware(json) {
                     AuthAction::ManageHardware
@@ -2475,6 +2483,10 @@ macro_rules! impl_uccd_methods {
                     || !payload_within_limit("SaveCustomFanProfile", name)
                     || !payload_within_limit("SaveCustomFanProfile", json)
                 {
+                    return false;
+                }
+                if let Err(reason) = crate::ipc::validate_fan_profile_pump_table(json) {
+                    tracing::warn!(%reason, "Rejecting SaveCustomFanProfile with invalid/forbidden pump curve");
                     return false;
                 }
                 let sender = header.sender().map(|s| s.as_str());
