@@ -1160,9 +1160,11 @@ async fn fetch_snapshot(
             }
             Some(Err(err)) => {
                 record_err(err);
-                if saw_access_denied {
-                    return Err(SnapshotError::Unauthorized);
-                }
+                return Err(classify_all_failed_snapshot(
+                    saw_disconnect_err,
+                    saw_access_denied,
+                    first_err,
+                ));
             }
         }
     }
@@ -2663,16 +2665,20 @@ mod tests {
 
         struct LockableUccd {
             locked: Arc<AtomicBool>,
+            fail_default_probe: Arc<AtomicBool>,
         }
 
         #[zbus::interface(name = "com.uniwill.uccd")]
         impl LockableUccd {
             #[zbus(name = "GetDefaultProfilesJSON")]
-            fn get_default_profiles_json(&self) -> String {
+            fn get_default_profiles_json(&self) -> zbus::fdo::Result<String> {
+                if self.fail_default_probe.load(Ordering::SeqCst) {
+                    return Err(zbus::fdo::Error::Failed("backend timeout".to_string()));
+                }
                 if self.locked.load(Ordering::SeqCst) {
-                    "[]".to_string()
+                    Ok("[]".to_string())
                 } else {
-                    r#"[{"id":"default-bal","name":"Balanced"}]"#.to_string()
+                    Ok(r#"[{"id":"default-bal","name":"Balanced"}]"#.to_string())
                 }
             }
             #[zbus(name = "GetCustomProfilesJSON")]
@@ -2727,6 +2733,7 @@ mod tests {
         let _bus_guard = BusGuard(dbus);
 
         let locked = Arc::new(AtomicBool::new(false));
+        let fail_default_probe = Arc::new(AtomicBool::new(false));
         let svc = "com.uniwill.uccd.TestPolkitCache";
         let _srv = zbus::connection::Builder::address(addr.as_str())
             .unwrap()
@@ -2736,6 +2743,7 @@ mod tests {
                 super::DBUS_PATH,
                 LockableUccd {
                     locked: Arc::clone(&locked),
+                    fail_default_probe: Arc::clone(&fail_default_probe),
                 },
             )
             .unwrap()
@@ -2780,6 +2788,17 @@ mod tests {
         assert!(
             matches!(err, super::SnapshotError::Unauthorized),
             "expected SnapshotError::Unauthorized, got {err:?}"
+        );
+
+        // 3. Non-AccessDenied probe error (e.g., transient backend failure / timeout) must NOT
+        // fall through and return stale cached default_profiles as a complete snapshot.
+        fail_default_probe.store(true, Ordering::SeqCst);
+        let err = super::fetch_snapshot(&proxy, &sem, &shutdown_rx, &mut cache)
+            .await
+            .expect_err("non-AccessDenied probe error must not fall through to cached defaults");
+        assert!(
+            matches!(err, super::SnapshotError::Transient(_)),
+            "expected SnapshotError::Transient, got {err:?}"
         );
     }
 }
