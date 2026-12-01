@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.0.0 — 2026-12-01
+
+Первый стабильный релиз **ucc-rusted `1.0.0` GA** — полная миграция Uniwill
+Control Center (`UCC`) на Rust (`10` крейтов, встроенный драйвер ядра `uwcc-rs`,
+автономный `Qt6::Widgets` GUI без `KF6`/`QML`, **0 внешней телеметрии**).
+Подробные заметки о релизе:
+[English](docs/releases/1.0.0.md) | [Русский](docs/releases/1.0.0.ru.md).
+
+- **Промоушен `1.0.0-rc2` → `1.0.0` GA:** все **8 версионируемых манифестов** и `Cargo.lock` переведены на `1.0.0` (**0 новых внешних Cargo-зависимостей**, **0 ломающих изменений** D-Bus `130` методов + `7` сигналов и `settings.json` `v1`, `MSRV 1.89` / CI `1.99.1`, **`401/401` SPDX `100%`**).
+- **Живая проверка `uwcc-rs` и `uccd`:** подтверждены сборка, подпись и загрузка `uwcc_rs` DKMS (`/dev/uwcc`, `project_id=0x1a`, `ec_ver=0x8600`, `flags=0x1ff`) и работа `uccd` / `ucc-gui` на целевом железе `X6AR55xY`.
+- **CI, Nix и архитектурный baseline (`v1.1 → v2.0`):**
+  - Исправлено форматирование `package.nix` и `flake.nix` под `nixfmt` (`treefmt-check` зелёный).
+  - Завершён заключительный consistency audit **ARB v4.4** (`CA-01..CA-09`, `C01–C13`, `74` обязательных требования, `22` гейта `FINAL_ROADMAP.md`, `CONSISTENCY_AUDIT_REGISTRY.md`) и усилен валидатор `K-1` (`--mode design` / `--mode release-gate`).
+  - В нормативную документацию `v2.0` добавлена спецификация клиентского крейта локализации **`ucc-i18n`** (`Rust GUI`, `ucc-desktop-tray`, `ucc-session-agent`; строго без `uccd`, `en`/`ru` + расширяемые каталоги).
+
 ## 1.0.0-rc2 — 2026-12-01
 
 Второй релиз-кандидат `ucc-rusted` (`hardening/v1.0-ga`): аппаратный аудит EC

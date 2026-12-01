@@ -74,7 +74,7 @@ Note: `ucc.spec` requires `cargo >= 1.89`, `rust >= 1.89`, `cmake >= 3.20`, and 
 
 ## 2. Building the Rust Workspace, Auditing, and Offline Tarball
 
-The `Cargo.toml` workspace (current version `1.0.0-rc2`, `edition = "2021"`, `rust-version = "1.89"`, `GPL-3.0-or-later`) contains 10 crates:
+The `Cargo.toml` workspace (current version `1.0.0`, `edition = "2021"`, `rust-version = "1.89"`, `GPL-3.0-or-later`) contains 10 crates:
 
 - `crates/ucc-core` — domain models, validation, DTOs;
 - `crates/ucc-config` — loading, atomic writes, `.bak` recovery, offline TCC/legacy import;
@@ -144,7 +144,7 @@ make dist
 Direct invocation on an already extracted source tree:
 
 ```bash
-bash contrib/package-rust-vendor.sh /path/to/exported/ucc-1.0.0-rc2
+bash contrib/package-rust-vendor.sh /path/to/exported/ucc-1.0.0
 ```
 
 ---
@@ -242,7 +242,7 @@ For quick local execution, `./run-preview.sh` configures `build-preview/` with `
 
 ### Arch Linux (`PKGBUILD`)
 
-Package: `ucc-rusted` (`epoch=1`, `pkgver=1.0.0rc2`, `_distver=1.0.0-rc2`, `provides=("uniwill-control-center=$epoch:$pkgver" "frixit-control-center=$epoch:$pkgver")`, `conflicts=('uniwill-control-center' 'uniwill-control-center-mechrevo' 'frixit-control-center')`, `replaces=('frixit-control-center')`, `options=('!debug')`, install hook `ucc.install`).
+Package: `ucc-rusted` (`epoch=1`, `pkgver=1.0.0`, `_distver=1.0.0`, `provides=("uniwill-control-center=$epoch:$pkgver" "frixit-control-center=$epoch:$pkgver")`, `conflicts=('uniwill-control-center' 'uniwill-control-center-mechrevo' 'frixit-control-center')`, `replaces=('frixit-control-center')`, `options=('!debug')`, install hook `ucc.install`).
 
 Building from a local checkout (bypasses release tarball download via `UCC_SOURCE_DIR`):
 
@@ -272,7 +272,7 @@ make deb
 
 ### Fedora / RPM (`ucc.spec`)
 
-Package: `ucc` (`Epoch: 1`, `Version: 1.0.0~rc2` with `%global dist_version 1.0.0-rc2`, `Provides: ucc-rusted = %{epoch}:%{version}-%{release}`). Builds binary RPM and SRPM packages from the vendored archive:
+Package: `ucc` (`Epoch: 1`, `Version: 1.0.0` with `%global dist_version 1.0.0`, `Provides: ucc-rusted = %{epoch}:%{version}-%{release}`). Builds binary RPM and SRPM packages from the vendored archive:
 
 ```bash
 make rpm    # outputs: dist/rpmbuild/RPMS/ and dist/rpmbuild/SRPMS/
