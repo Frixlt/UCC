@@ -1022,12 +1022,20 @@ impl DaemonRuntime {
                             };
                             if let Err(payload) =
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    action_backend.handle_wmi_hotkey_action(
-                                        key_id,
-                                        &action,
-                                        raw_evt,
-                                        action_emitter.as_deref(),
-                                    );
+                                    if key_id == "__system__" {
+                                        action_backend.handle_wmi_system_event(
+                                            &action,
+                                            raw_evt,
+                                            action_emitter.as_deref(),
+                                        );
+                                    } else {
+                                        action_backend.handle_wmi_hotkey_action(
+                                            key_id,
+                                            &action,
+                                            raw_evt,
+                                            action_emitter.as_deref(),
+                                        );
+                                    }
                                 }))
                             {
                                 error!(
@@ -1052,11 +1060,16 @@ impl DaemonRuntime {
                         .name("uccd-worker-wmi".to_string())
                         .spawn(move || {
                             use ucc_hardware::uwcc::wmi_events::wmi_code;
+                            const WMI_FAN_BOOST_AUTO_OFF_AA: u32 = 0x00AA;
+                            const WMI_FAN_BOOST_AUTO_OFF_AC: u32 = 0x00AC;
+                            const WMI_DGPU_THERMAL_LATCH: u32 = 0x00C8;
                             const ERR_LOG_INTERVAL: Duration = Duration::from_secs(30);
                             const WIN_LOCK_DEDUP_WINDOW: Duration = Duration::from_millis(400);
+                            const DC_ADAPTER_DEBOUNCE_WINDOW: Duration = Duration::from_millis(300);
                             let mut last_err_log: Option<Instant> = None;
                             let mut suppressed_errs: u64 = 0;
                             let mut last_win_lock_trigger: Option<Instant> = None;
+                            let mut last_dc_adapter_trigger: Option<Instant> = None;
 
                             'poll_loop: loop {
                                 {
@@ -1080,14 +1093,79 @@ impl DaemonRuntime {
                                 for _ in 0..16 {
                                     match wmi_backend.poll_uwcc_wmi_event() {
                                         Ok(Some(evt)) => {
-                                            // Ignore EC status/OSD notifications.
+                                            // Ignore pure keyboard-LED/background OSD notifications.
                                             if matches!(
                                                 evt.code,
                                                 wmi_code::OSD_CAPSLOCK
                                                     | wmi_code::OSD_NUMLOCK
-                                                    | wmi_code::OSD_STATUS_C1
                                                     | wmi_code::OSD_STATUS_D1
                                             ) {
+                                                continue;
+                                            }
+                                            // Log thermal warnings / dGPU latch events directly without uinput injection.
+                                            if evt.code == wmi_code::OSD_STATUS_C1 {
+                                                warn!(
+                                                    code = "0x00c1",
+                                                    "EC CPU thermal warning WMI event received"
+                                                );
+                                                continue;
+                                            }
+                                            if evt.code == WMI_DGPU_THERMAL_LATCH {
+                                                warn!(
+                                                    code = "0x00c8",
+                                                    "EC dGPU thermal latch (>= 75 C) WMI event received"
+                                                );
+                                                continue;
+                                            }
+                                            // Route system EC events off the 50ms polling thread.
+                                            let system_action: Option<&'static str> = match evt.code {
+                                                wmi_code::DC_ADAPTER_CHANGED => {
+                                                    if last_dc_adapter_trigger.is_some_and(|t| {
+                                                        t.elapsed() < DC_ADAPTER_DEBOUNCE_WINDOW
+                                                    }) {
+                                                        continue;
+                                                    }
+                                                    last_dc_adapter_trigger = Some(Instant::now());
+                                                    Some("dc_adapter_changed")
+                                                }
+                                                WMI_FAN_BOOST_AUTO_OFF_AA
+                                                | WMI_FAN_BOOST_AUTO_OFF_AC => {
+                                                    Some("sync_fan_boost_from_ec")
+                                                }
+                                                wmi_code::EV_SAFETY => Some("sync_ec_safety"),
+                                                wmi_code::FN_LOCK_TOGGLE => {
+                                                    Some("sync_fn_lock_from_ec")
+                                                }
+                                                wmi_code::EV_HWOC => Some("sync_wc_pwup"),
+                                                _ => None,
+                                            };
+                                            if let Some(sys_act) = system_action {
+                                                let pushed = {
+                                                    let (lock, cvar) = &*action_queue;
+                                                    let mut guard = lock
+                                                        .lock()
+                                                        .unwrap_or_else(|e| e.into_inner());
+                                                    if !guard.1
+                                                        && guard.0.len() < WMI_ACTION_QUEUE_CAP
+                                                    {
+                                                        guard.0.push_back((
+                                                            "__system__",
+                                                            sys_act.to_string(),
+                                                            evt,
+                                                        ));
+                                                        drop(guard);
+                                                        cvar.notify_one();
+                                                        true
+                                                    } else {
+                                                        false
+                                                    }
+                                                };
+                                                if !pushed {
+                                                    warn!(
+                                                        system_event = sys_act,
+                                                        "WMI system event queue full or closed"
+                                                    );
+                                                }
                                                 continue;
                                             }
                                             // Suppress daemon-induced win_lock EC echoes and deduplicate
@@ -1125,11 +1203,17 @@ impl DaemonRuntime {
                                             };
 
                                             if let Some(kid) = key_id {
-                                                let action = wmi_backend.hotkey_action_for(kid);
+                                                let mut action = wmi_backend.hotkey_action_for(kid);
                                                 if kid == "mode_button"
                                                     && (action == "firmware" || action == "default")
                                                 {
-                                                    continue;
+                                                    if wmi_backend
+                                                        .should_cycle_profiles_on_firmware_mode_button()
+                                                    {
+                                                        action = "cycle_profiles".to_string();
+                                                    } else {
+                                                        continue;
+                                                    }
                                                 }
                                                 let pushed = {
                                                     let (lock, cvar) = &*action_queue;

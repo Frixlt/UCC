@@ -600,3 +600,140 @@ fn on_system_resume_resets_telemetry_energy_baselines() {
         "second telemetry poll after on_system_resume() must resume normal CPU power reporting"
     );
 }
+
+#[test]
+fn mux_state_json_exposes_dds_capabilities_and_rejects_dynamic_on_non_dds_x6ar55xy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("settings.json");
+    let config_manager = ConfigManager::with_custom_path(cfg_path);
+    let sysfs = Arc::new(MockSysfs::new());
+    sysfs.set_file(Path::new("/sys/class/dmi/id/board_name"), "X6AR55xY\n");
+    sysfs.set_file(Path::new("/proc/cpuinfo"), "vendor_id\t: GenuineIntel\n");
+    let transport = Arc::new(ucc_hardware::MockUwccTransport::chassis_0x1a_default());
+    let platform: Arc<dyn PlatformBackend> = Arc::new(ucc_hardware::UwccBackend::new(
+        transport,
+        None,
+        Some(Arc::clone(&sysfs) as Arc<dyn ucc_hardware::Sysfs>),
+    ));
+    let backend = LiveUccdBackend::new(UccdDependencies {
+        device_name: "X6AR55xY".into(),
+        platform,
+        sysfs: Arc::clone(&sysfs) as Arc<dyn ucc_hardware::Sysfs>,
+        lighting_transport: Arc::new(MockLightingTransport::default()),
+        config_manager,
+        sys_root: tmp.path().to_path_buf(),
+        telemetry_config: TelemetryConfig {
+            sys_root: tmp.path().to_path_buf(),
+            ..Default::default()
+        },
+        power_devices: PowerDeviceController::default(),
+        lid_policy: LidPolicyConfig::default(),
+    });
+
+    let mux_json: serde_json::Value =
+        serde_json::from_str(&backend.get_mux_state_json()).expect("valid mux JSON");
+    assert_eq!(mux_json["available"], true);
+    assert_eq!(mux_json["supportsDds"], false);
+    assert_eq!(mux_json["writable"], true);
+    let modes: Vec<&str> = mux_json["supportedModes"]
+        .as_array()
+        .expect("supportedModes array")
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert!(
+        !modes.contains(&"dynamic"),
+        "non-DDS X6AR55xY must omit dynamic mode: {modes:?}"
+    );
+    assert_eq!(modes, vec!["dgpu_only", "igpu_only", "mshybrid"]);
+
+    assert!(
+        !backend.set_mux_boot_mode("dynamic"),
+        "non-DDS X6AR55xY must reject 'dynamic' MUX mode"
+    );
+    assert!(
+        backend.set_mux_boot_mode("dgpu_only"),
+        "non-DDS X6AR55xY must accept 'dgpu_only' MUX mode"
+    );
+}
+
+#[test]
+fn on_system_resume_and_dc_adapter_wmi_restore_usb_sleep_charging_and_fn_lock_sync() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("settings.json");
+    let mut settings = ucc_config::create_default_settings();
+    settings
+        .extra
+        .insert("usbSleepCharging".to_string(), serde_json::json!(true));
+    let cm = ConfigManager::with_custom_path(cfg_path.clone());
+    cm.save(&settings)
+        .expect("save settings with usbSleepCharging");
+
+    let config_manager = ConfigManager::with_custom_path(cfg_path);
+    let platform = Arc::new(MockPlatformBackend::uniwill_default());
+    platform.set_mock_usb_sleep_charging(false);
+    platform.set_mock_fn_lock(true);
+    let sysfs = Arc::new(MockSysfs::new());
+    let backend = LiveUccdBackend::new(UccdDependencies {
+        device_name: "TestResume".into(),
+        platform: Arc::clone(&platform) as Arc<dyn PlatformBackend>,
+        sysfs: Arc::clone(&sysfs) as Arc<dyn ucc_hardware::Sysfs>,
+        lighting_transport: Arc::new(MockLightingTransport::default()),
+        config_manager,
+        sys_root: tmp.path().to_path_buf(),
+        telemetry_config: TelemetryConfig {
+            sys_root: tmp.path().to_path_buf(),
+            ..Default::default()
+        },
+        power_devices: PowerDeviceController::default(),
+        lid_policy: LidPolicyConfig::default(),
+    });
+    backend.activate_hardware();
+
+    // Resume must restore 0x0767.4 (USB Sleep Charging) from settings.
+    platform.set_mock_usb_sleep_charging(false);
+    backend.on_system_resume();
+    assert_eq!(
+        platform.read_usb_sleep_charging().ok(),
+        Some(true),
+        "on_system_resume must restore usbSleepCharging"
+    );
+
+    // WMI 0x00AB (DC_ADAPTER_CHANGED) must also restore usbSleepCharging.
+    platform.set_mock_usb_sleep_charging(false);
+    backend.handle_wmi_system_event(
+        "dc_adapter_changed",
+        ucc_hardware::UwccWmiEvent {
+            code: ucc_hardware::uwcc::wmi_events::wmi_code::DC_ADAPTER_CHANGED,
+            payload: 0,
+            timestamp_ns: 0,
+        },
+        None,
+    );
+    assert_eq!(
+        platform.read_usb_sleep_charging().ok(),
+        Some(true),
+        "WMI 0x00AB dc_adapter_changed must restore usbSleepCharging"
+    );
+
+    // WMI 0x00B8 (FN_LOCK_TOGGLE) must sync fn_lock_enabled from EC and emit KEY_FN_ESC.
+    let mock_uinput = MockUinputEmitter::new();
+    backend.handle_wmi_system_event(
+        "sync_fn_lock_from_ec",
+        ucc_hardware::UwccWmiEvent {
+            code: ucc_hardware::uwcc::wmi_events::wmi_code::FN_LOCK_TOGGLE,
+            payload: 0,
+            timestamp_ns: 0,
+        },
+        Some(&mock_uinput),
+    );
+    assert!(
+        mock_uinput
+            .emitted_keys()
+            .contains(&ucc_hardware::uwcc::wmi_events::linux_key::KEY_FN_ESC),
+        "WMI 0x00B8 must still emit KEY_FN_ESC via uinput"
+    );
+    let settings_json: serde_json::Value =
+        serde_json::from_str(&backend.get_settings_json()).expect("valid settings JSON");
+    assert_eq!(settings_json["fnLockEnabled"], true);
+}

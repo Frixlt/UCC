@@ -415,6 +415,7 @@ pub struct LiveUccdBackend {
     pub(super) sysfs: Arc<dyn Sysfs>,
     pub(super) sys_root: PathBuf,
     pub(super) capabilities: PlatformCapabilities,
+    pub(super) mux_supports_dds: bool,
     pub(super) config_manager: Mutex<ConfigManager>,
     pub(super) settings: RwLock<UccSettings>,
     pub(super) config_recovered: AtomicBool,
@@ -536,6 +537,12 @@ impl LiveUccdBackend {
         preloaded: Option<(UccSettings, bool, bool)>,
     ) -> Self {
         let capabilities = deps.platform.capabilities();
+        let chassis_dmi = DmiInfo::read_from_sysfs(deps.sysfs.as_ref());
+        let chassis_cpu_vendor = ucc_hardware::CpuVendor::read_from_sysfs(deps.sysfs.as_ref());
+        let mux_supports_dds =
+            ucc_hardware::disambiguate_chassis_profile(&chassis_dmi, chassis_cpu_vendor, None)
+                .family
+                != ucc_hardware::ChassisFamily::IntelX6AR55xY;
         let (mut settings, recovered, has_persisted_config) = match preloaded {
             Some(cfg) => cfg,
             None => {
@@ -654,6 +661,7 @@ impl LiveUccdBackend {
             sysfs: deps.sysfs,
             sys_root: deps.sys_root,
             capabilities,
+            mux_supports_dds,
             config_manager: Mutex::new(deps.config_manager),
             settings: RwLock::new(settings),
             config_recovered: AtomicBool::new(recovered),
@@ -1016,6 +1024,169 @@ impl LiveUccdBackend {
         }
     }
 
+    /// Returns `true` when the active profile uses Custom ODM mode (`0x0741.0` held by EC),
+    /// so a `0x00B0` mode-button event arriving while `mode_button == "firmware"` should cycle
+    /// profiles in userspace instead of being silently dropped.
+    pub fn should_cycle_profiles_on_firmware_mode_button(&self) -> bool {
+        self.read_rw(&self.active_profile)
+            .odm_profile_name
+            .as_deref()
+            .is_some_and(|name| name.trim().eq_ignore_ascii_case("custom"))
+    }
+
+    /// Re-synchronizes `FanController` with the live EC after hardware Fan Boost (`0x00A7`/
+    /// `0x00AA`/`0x00AC`) or EC safety override (`0x00BB`) notifications.
+    pub fn sync_fan_state_from_ec(&self) {
+        if ucc_config::is_read_only_preview()
+            || self.is_vendor_unsupported()
+            || self.write_aborted_by_shutdown()
+        {
+            return;
+        }
+        let fan_enabled = self.fan_control_enabled.load(Ordering::SeqCst);
+        if fan_enabled {
+            let _ = self.tick_fans_once();
+        } else {
+            let mut fc = self.lock_mutex(&self.fan_controller);
+            if !self.write_aborted_by_shutdown() {
+                if let Err(err) = fc.restore_auto(self.platform.as_ref()) {
+                    tracing::debug!("sync_fan_state_from_ec: restore_auto skipped: {err}");
+                }
+            }
+        }
+    }
+
+    /// Handles system-level WMI EC events off the 50ms polling thread (`0x00AB`, `0x00AA`/`0x00AC`,
+    /// `0x00B8`, `0x00BB`, `0x00C2`).
+    pub fn handle_wmi_system_event(
+        &self,
+        kind: &str,
+        raw_evt: ucc_hardware::UwccWmiEvent,
+        emitter: Option<&dyn ucc_hardware::UinputEmitter>,
+    ) {
+        if self.write_aborted_by_shutdown() {
+            return;
+        }
+        match kind {
+            "dc_adapter_changed" => {
+                tracing::info!(
+                    code = format_args!("0x{:04x}", raw_evt.code),
+                    "EC DC adapter change event received; restoring charging state and reconciling power profile"
+                );
+                let active = self.read_rw(&self.active_profile).clone();
+                self.apply_charging_settings_for_profile(&active);
+                self.restore_usb_sleep_charging_from_settings();
+                self.reconcile_power_state(true);
+            }
+            "sync_fan_boost_from_ec" => {
+                tracing::info!(
+                    code = format_args!("0x{:04x}", raw_evt.code),
+                    "EC Fan Boost auto-off/state event received; syncing FanController"
+                );
+                self.sync_fan_state_from_ec();
+            }
+            "sync_ec_safety" => {
+                tracing::warn!(
+                    code = format_args!("0x{:04x}", raw_evt.code),
+                    "EC fan safety / emergency override (EV_SAFETY) event received; syncing FanController"
+                );
+                self.sync_fan_state_from_ec();
+            }
+            "sync_fn_lock_from_ec" => {
+                if !self.is_vendor_unsupported() {
+                    let live_fn_lock = self
+                        .discover_fn_lock_path()
+                        .and_then(|p| self.sysfs.read(&p).ok())
+                        .and_then(|s| match s.trim() {
+                            "1" => Some(true),
+                            "0" => Some(false),
+                            _ => None,
+                        })
+                        .or_else(|| self.platform.read_fn_lock().ok());
+                    if let Some(live) = live_fn_lock {
+                        let prev = self.read_rw(&self.settings).fn_lock_enabled;
+                        if prev != Some(live) {
+                            if ucc_config::is_read_only_preview() {
+                                self.write_rw(&self.settings).fn_lock_enabled = Some(live);
+                            } else {
+                                let _ = self.update_settings(|s| {
+                                    s.fn_lock_enabled = Some(live);
+                                    Some(())
+                                });
+                            }
+                            tracing::info!(
+                                fn_lock = live,
+                                "Synchronized fn_lock state from EC WMI 0x00B8"
+                            );
+                        }
+                    }
+                }
+                if let Some(em) = emitter {
+                    let hotkey = ucc_hardware::translate_wmi_event(raw_evt);
+                    if let Err(err) = em.emit_hotkey(hotkey) {
+                        tracing::debug!(
+                            "Failed emitting Fn-Lock WMI uinput event 0x{:04x}: {}",
+                            raw_evt.code,
+                            err
+                        );
+                    }
+                }
+            }
+            "sync_wc_pwup" => {
+                tracing::info!(
+                    code = format_args!("0x{:04x}", raw_evt.code),
+                    "EC liquid cooler power level change (EV_HWOC 0x00C2) received; refreshing NVML baseline & PWUP"
+                );
+                self.invalidate_nvml_power_caches();
+                if self.water_cooler_connected.load(Ordering::SeqCst) {
+                    self.sync_water_cooler_pwup(true);
+                }
+            }
+            other => {
+                tracing::debug!(kind = other, "Ignoring unknown WMI system event");
+            }
+        }
+    }
+
+    /// Clears cached NVML power baseline metadata so subsequent telemetry reads re-query live
+    /// GPU power limits after profile switches, `PWUP` transitions, or system resume.
+    pub(super) fn invalidate_nvml_power_caches(&self) {
+        *self.lock_mutex(&self.nvidia_default_power_limit_w) = None;
+        // NOTE: Once `origin/hardening/v1.0-agent1` (`NvmlWrapper::invalidate_static_metadata_cache`)
+        // is merged into `hardening/v1.0-ga`, also invoke `nvml.invalidate_static_metadata_cache()` here.
+    }
+
+    /// Restores persisted `usbSleepCharging` (`0x0767 BIT(4)`) via `PlatformBackend::set_usb_sleep_charging`.
+    pub(super) fn restore_usb_sleep_charging_from_settings(&self) {
+        if ucc_config::is_read_only_preview()
+            || self.is_vendor_unsupported()
+            || self.write_aborted_by_shutdown()
+            || !self.platform.is_available()
+        {
+            return;
+        }
+        let _reconcile_guard = self.lock_mutex(&self.hw_reconcile_lock);
+        if self.write_aborted_by_shutdown() {
+            return;
+        }
+        let Some(enabled) = self
+            .read_rw(&self.settings)
+            .extra
+            .get("usbSleepCharging")
+            .and_then(serde_json::Value::as_bool)
+        else {
+            return;
+        };
+        if let Err(err) = self.platform.set_usb_sleep_charging(enabled) {
+            if !matches!(err, ucc_hardware::PlatformError::Unsupported(_)) {
+                tracing::warn!(
+                    enabled,
+                    "Failed restoring USB Sleep Charging (0x0767.4): {err}"
+                );
+            }
+        }
+    }
+
     /// Executes the configured `0x00B0` mode-button action off the 50ms WMI polling thread.
     pub fn handle_mode_button_action(
         &self,
@@ -1147,11 +1318,18 @@ impl LiveUccdBackend {
             }
         };
 
+        let sync_fan_boost = || {
+            if key_id == "fan_boost" {
+                self.sync_fan_state_from_ec();
+            }
+        };
+
         match action {
             "firmware" | "default" => {
                 if key_id == "mode_button" {
                     return;
                 }
+                sync_fan_boost();
                 if let Some(em) = emitter {
                     let hotkey = if key_id == "fn_f2"
                         && matches!(
@@ -1173,6 +1351,7 @@ impl LiveUccdBackend {
             }
             "disabled" => {
                 revert_fn_f2_win_lock();
+                sync_fan_boost();
             }
             "lock_screen" => {
                 revert_fn_f2_win_lock();
@@ -1965,6 +2144,7 @@ impl LiveUccdBackend {
     /// Restores lightbar idle state and experimental mode-button intercept on resume from sleep
     /// without repeating welcome animation (`ISSUE-04`).
     pub fn on_system_resume(&self) {
+        self.invalidate_nvml_power_caches();
         self.lock_mutex(&self.telemetry).reset_energy_baselines();
         self.cooler_suspending.store(false, Ordering::SeqCst);
         self.lock_mutex(&self.cooler_controller)
@@ -1998,6 +2178,9 @@ impl LiveUccdBackend {
                 }
             }
         }
+        let active = self.read_rw(&self.active_profile).clone();
+        self.apply_charging_settings_for_profile(&active);
+        self.restore_usb_sleep_charging_from_settings();
         self.restore_fn_lock_from_settings();
         self.sync_mode_button_ec_enable(false);
     }

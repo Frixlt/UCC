@@ -2048,14 +2048,32 @@ impl LiveUccdBackend {
     }
 
     pub(super) fn get_mux_state_json_impl(&self) -> String {
+        let supports_dds = self.mux_supports_dds;
+        let supported_modes: &[&str] = if supports_dds {
+            &["dynamic", "dgpu_only", "igpu_only", "mshybrid"]
+        } else {
+            &["dgpu_only", "igpu_only", "mshybrid"]
+        };
+        let writable = !ucc_config::is_read_only_preview()
+            && !self.is_vendor_unsupported()
+            && self.platform.is_available();
         match self.platform.read_mux_state() {
             Ok(mux) => serde_json::json!({
                 "available": true,
                 "activeGpu": mux.active_gpu.as_str(),
                 "bootMode": mux.boot_mode.as_str(),
+                "supportsDds": supports_dds,
+                "writable": writable,
+                "supportedModes": supported_modes,
             })
             .to_string(),
-            Err(_) => serde_json::json!({ "available": false }).to_string(),
+            Err(_) => serde_json::json!({
+                "available": false,
+                "supportsDds": supports_dds,
+                "writable": false,
+                "supportedModes": [],
+            })
+            .to_string(),
         }
     }
 
@@ -2064,7 +2082,13 @@ impl LiveUccdBackend {
             return false;
         }
         let parsed = match mode.trim().to_ascii_lowercase().as_str() {
-            "dynamic" => ucc_hardware::MuxBootMode::Dynamic,
+            "dynamic" => {
+                if !self.mux_supports_dds {
+                    tracing::warn!("Rejecting MUX boot mode 'dynamic' on non-DDS chassis");
+                    return false;
+                }
+                ucc_hardware::MuxBootMode::Dynamic
+            }
             "dgpu_only" => ucc_hardware::MuxBootMode::DgpuOnly,
             "igpu_only" => ucc_hardware::MuxBootMode::IgpuOnly,
             "mshybrid" => ucc_hardware::MuxBootMode::MsHybrid,

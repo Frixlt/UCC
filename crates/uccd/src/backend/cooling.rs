@@ -1705,6 +1705,7 @@ impl LiveUccdBackend {
         }
         match self.platform.set_pwup(enabled, u32::from(enabled)) {
             Ok(()) => {
+                self.invalidate_nvml_power_caches();
                 debug!(enabled, "Updated platform PWUP state for water cooler");
             }
             Err(ucc_hardware::PlatformError::Unsupported(_)) => {}

@@ -2522,6 +2522,7 @@ impl LiveUccdBackend {
             }
 
             *self.write_rw(&self.active_profile) = committed_profile.clone();
+            self.invalidate_nvml_power_caches();
             self.apply_fan_and_device_state_locked(&committed_profile, false);
 
             // Atomically update `temp_profile_name` under `hw_reconcile_lock`.
