@@ -113,7 +113,7 @@
 
 ### Переключатели
 - `0x074E` `BIT(4)` — Fn Lock (R/W).
-- `0x0767` (триггер) / `0x0768` (статус): `BIT(0)` Win Lock, `BIT(1)` Lightbar, `BIT(2)` Fan Boost, `BIT(4)` USB Sleep Charging, `BIT(5)` RGB Apply Color.
+- `0x0767` (триггер) / `0x0768` (статус): `BIT(0)` Win Lock, `BIT(1)` Touchpad (`N133MRO62`, статус `0x0768.1`; на legacy-шасси — Lightbar), `BIT(2)` Fan Boost, `BIT(3)` W1C SCI `0xA8`, `BIT(4)` USB Sleep Charging (stateful), `BIT(5)` RGB Apply Color.
 - `0x07A6` (`N133MRO62`): `BIT(5:4)` — профиль тока зарядки (`0x00`/`0x10`/`0x20`); `BIT(6)` — флаг ингибита (не тачпад!), тачпад на `N133MRO62` — `0x0767 BIT(3)` / статус `0x045B.0` (`0x0768.1`).
 
 ### Водяное охлаждение (СЖО)

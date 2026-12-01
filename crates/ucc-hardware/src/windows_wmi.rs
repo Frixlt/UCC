@@ -838,7 +838,7 @@ impl WindowsWmiEcBackend {
         let current_end =
             prev_end_raw.map_or(MAX_CHARGE_THRESHOLD_PERCENT, Self::decode_charge_end);
         let end_masked = end_percent & ec_reg::CHARGE_END_MASK;
-        let need_write_end = prev_end_raw != Some(end_masked);
+        let need_write_end = prev_end_masked != Some(end_masked);
         if start_percent >= current_end {
             let wrote_end = if need_write_end {
                 self.transport
@@ -985,7 +985,7 @@ impl WindowsWmiEcBackend {
         if let Err(err) = self.rmw_ec_bits_locked(
             &guard,
             ec_reg::CTGP_DB_CTRL,
-            ec_reg::CTGP_DB_GENERAL_ENABLE_BIT | ec_reg::CTGP_DB_CTGP_ENABLE_BIT,
+            ec_reg::CTGP_DB_CTGP_ENABLE_BIT,
             0,
         ) {
             if wrote_offset {
@@ -1051,7 +1051,7 @@ impl WindowsWmiEcBackend {
             self.rmw_ec_bits_locked(
                 &guard,
                 ec_reg::CTGP_DB_CTRL,
-                0,
+                ec_reg::CTGP_DB_GENERAL_ENABLE_BIT,
                 ec_reg::CTGP_DB_DB_ENABLE_BIT,
             )
         };

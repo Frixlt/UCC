@@ -288,7 +288,7 @@ impl LightbarSettings {
                 .ok_or_else(|| LightingError::InvalidConfig("Invalid lightbar flag".into()))?;
         }
 
-        if let Some(ps) = obj.get("power_settings") {
+        if let Some(ps) = obj.get("power_settings").filter(|v| !v.is_null()) {
             let ps_obj = ps.as_object().ok_or_else(|| {
                 LightingError::InvalidConfig("Invalid lightbar power settings".into())
             })?;
@@ -331,7 +331,7 @@ impl LightbarSettings {
             }
         }
 
-        if let Some(logo_val) = obj.get("lid_logo") {
+        if let Some(logo_val) = obj.get("lid_logo").filter(|v| !v.is_null()) {
             let logo_obj = logo_val
                 .as_object()
                 .ok_or_else(|| LightingError::InvalidConfig("lid_logo must be an object".into()))?;

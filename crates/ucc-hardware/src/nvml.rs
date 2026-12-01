@@ -11,7 +11,7 @@ use std::ffi::{c_char, c_uint, c_ulonglong, c_void, CStr, CString};
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock, RwLockReadGuard};
 use std::time::Instant;
 use thiserror::Error;
@@ -690,6 +690,7 @@ pub struct NvmlWrapper {
     memory_v2_unsupported: AtomicBool,
     nvapi: Mutex<NvApiState>,
     static_metadata: Mutex<HashMap<String, StaticDeviceMetadata>>,
+    static_metadata_epoch: AtomicU64,
 
     // Required function pointers
     fn_init: unsafe extern "C" fn() -> c_uint,
@@ -1047,6 +1048,7 @@ impl NvmlWrapper {
                 memory_v2_unsupported: AtomicBool::new(false),
                 nvapi: Mutex::new(NvApiState::new(nvapi_path, &initial_bdfs)),
                 static_metadata: Mutex::new(HashMap::new()),
+                static_metadata_epoch: AtomicU64::new(0),
                 fn_init,
                 fn_init_with_flags,
                 fn_shutdown,
@@ -1454,6 +1456,7 @@ impl NvmlWrapper {
             .static_metadata
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        self.static_metadata_epoch.fetch_add(1, Ordering::AcqRel);
         cache.clear();
     }
 
@@ -1463,6 +1466,7 @@ impl NvmlWrapper {
             .static_metadata
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        self.static_metadata_epoch.fetch_add(1, Ordering::AcqRel);
         cache.remove(bdf);
     }
 
@@ -1472,12 +1476,15 @@ impl NvmlWrapper {
         target_bdf: &str,
         last_err: &mut Option<c_uint>,
     ) -> Result<StaticDeviceMetadata, c_uint> {
-        let existing = {
+        let (existing, epoch) = {
             let cache = self
                 .static_metadata
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            cache.get(target_bdf).cloned()
+            (
+                cache.get(target_bdf).cloned(),
+                self.static_metadata_epoch.load(Ordering::Acquire),
+            )
         };
 
         let (
@@ -1593,14 +1600,16 @@ impl NvmlWrapper {
             .static_metadata
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if meta.name.is_some()
-            || meta.max_power_limit_mw.is_some()
-            || meta.default_power_limit_mw.is_some()
-            || meta.max_core_clock_mhz.is_some()
-        {
-            cache.insert(target_bdf.to_string(), meta.clone());
-        } else {
-            cache.remove(target_bdf);
+        if self.static_metadata_epoch.load(Ordering::Acquire) == epoch {
+            if meta.name.is_some()
+                || meta.max_power_limit_mw.is_some()
+                || meta.default_power_limit_mw.is_some()
+                || meta.max_core_clock_mhz.is_some()
+            {
+                cache.insert(target_bdf.to_string(), meta.clone());
+            } else {
+                cache.remove(target_bdf);
+            }
         }
         Ok(meta)
     }

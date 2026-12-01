@@ -111,12 +111,12 @@ fn uwcc_backend_chassis_0x1a_smrw_limits_and_tdp_bounds() {
         Err(PlatformError::InvalidArgument(_))
     ));
 
-    // cTGP writes offset (115 - 60 = 55) to 0x0744 and sets BIT(0)|BIT(2) on 0x0743.
+    // cTGP writes offset (115 - 60 = 55) to 0x0744 and sets ONLY BIT(2) on 0x0743 (not BIT(0) DB trigger).
     backend.set_ctgp(115).unwrap();
     assert_eq!(transport.get_reg(uwcc_ec_reg::CTGP_WATTS), Some(55));
     assert_eq!(
         transport.get_reg(uwcc_ec_reg::CTGP_DB_CTRL),
-        Some(uwcc_ec_reg::CTGP_DB_GENERAL_ENABLE_BIT | uwcc_ec_reg::CTGP_DB_CTGP_ENABLE_BIT)
+        Some(uwcc_ec_reg::CTGP_DB_CTGP_ENABLE_BIT)
     );
     assert!(matches!(
         backend.set_ctgp(175),
@@ -200,9 +200,9 @@ fn uwcc_backend_tcc_offset_0x0786_0x0463_and_pwup() {
     transport.set_reg(uwcc_ec_reg::TCC_OFFSET_READ, 0x80 | 15);
     assert_eq!(backend.read_tcc_offset().unwrap(), 15);
 
-    // Boundary 0 and 40 are accepted; 41 is rejected.
+    // Boundary 0 (writes 0x00 to disable EC override) and 40 are accepted; 41 is rejected.
     backend.set_tcc_offset(0).unwrap();
-    assert_eq!(transport.get_reg(uwcc_ec_reg::TCC_OFFSET_C), Some(0x80));
+    assert_eq!(transport.get_reg(uwcc_ec_reg::TCC_OFFSET_C), Some(0x00));
     backend.set_tcc_offset(40).unwrap();
     assert_eq!(
         transport.get_reg(uwcc_ec_reg::TCC_OFFSET_C),
@@ -346,6 +346,7 @@ fn ramfan_15_real_96byte_layout_protocol_and_drop_cleanup() {
     ));
 
     // Explicit `set_fans_auto` on `UwccBackend` also restores RamFan 1.5 and manual mode
+    transport.set_reg(0x078E, 0x40);
     let backend = UwccBackend::new(Arc::clone(&transport) as _, None, None);
     backend.apply_ramfan_curve(&curve).unwrap();
     backend.set_fans_auto().unwrap();

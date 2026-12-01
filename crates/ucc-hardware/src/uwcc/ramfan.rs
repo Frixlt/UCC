@@ -153,6 +153,9 @@ pub fn ec_duty_to_percent(raw: u8) -> u8 {
 }
 
 fn encode_active_duty(percent: u8) -> u8 {
+    if percent == 0 {
+        return 0x00;
+    }
     let raw = percent_to_ec_duty(percent);
     raw.max(2) & !1
 }

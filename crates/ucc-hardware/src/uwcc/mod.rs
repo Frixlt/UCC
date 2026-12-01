@@ -630,9 +630,7 @@ impl UwccBackend {
         let _ec_guard = self.lock_ec_rmw();
         let prev_offset = self.transport.ec_read(uwcc_ec_reg::CTGP_WATTS).ok();
         let prev_ctrl = self.transport.ec_read(uwcc_ec_reg::CTGP_DB_CTRL)?;
-        let next_ctrl = prev_ctrl
-            | uwcc_ec_reg::CTGP_DB_GENERAL_ENABLE_BIT
-            | uwcc_ec_reg::CTGP_DB_CTGP_ENABLE_BIT;
+        let next_ctrl = prev_ctrl | uwcc_ec_reg::CTGP_DB_CTGP_ENABLE_BIT;
 
         let mut mutated_offset = false;
         let mut mutated_ctrl = false;
@@ -713,7 +711,8 @@ impl UwccBackend {
         let next_ctrl = if raw > 0 {
             prev_ctrl | uwcc_ec_reg::CTGP_DB_GENERAL_ENABLE_BIT | uwcc_ec_reg::CTGP_DB_DB_ENABLE_BIT
         } else {
-            prev_ctrl & !uwcc_ec_reg::CTGP_DB_DB_ENABLE_BIT
+            (prev_ctrl & !uwcc_ec_reg::CTGP_DB_DB_ENABLE_BIT)
+                | uwcc_ec_reg::CTGP_DB_GENERAL_ENABLE_BIT
         };
 
         let mut mutated_tpp = false;
@@ -1038,13 +1037,17 @@ impl Drop for UwccBackend {
             if fan_clear_res.is_ok() && self.is_chassis_0x1a() {
                 let _ = self.disable_custom_mode_0x1a();
             }
-            // 3. Release AP_EXIST (0x0741 BIT(0)) on all EC chassis so the physical mode button
-            //    returns to autonomous EC firmware cycling when uccd stops.
-            let _ = self.rmw_ec_bits(
-                uwcc_ec_reg::AP_OEM,
-                0,
-                uwcc_ec_reg::AP_OEM_ENABLE_MANUAL_CTRL_BIT,
-            );
+            // 3. Clear TCC override (0x0786 = 0x00) on exit so CPU TjMax returns to stock.
+            let _ = self.transport.ec_write(uwcc_ec_reg::TCC_OFFSET_C, 0x00);
+            // 4. Release AP_EXIST (0x0741 BIT(0)) only when fan/UFME teardown succeeded so we
+            //    never leave EC stuck in CUME=1/UFME=1 with AP_EXIST=0.
+            if fan_clear_res.is_ok() {
+                let _ = self.rmw_ec_bits(
+                    uwcc_ec_reg::AP_OEM,
+                    0,
+                    uwcc_ec_reg::AP_OEM_ENABLE_MANUAL_CTRL_BIT,
+                );
+            }
         }
     }
 }
@@ -1718,6 +1721,22 @@ impl PlatformBackend for UwccBackend {
                                         mutated.push((uwcc_ec_reg::CUSTOM_MODE_CTRL, prev_ctrl));
                                     }
                                 }
+                                if let Ok(prev_shadow) =
+                                    self.transport.ec_read(uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW)
+                                {
+                                    let next_shadow =
+                                        prev_shadow & !uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW_BIT;
+                                    if next_shadow != prev_shadow {
+                                        self.transport.ec_write(
+                                            uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW,
+                                            next_shadow,
+                                        )?;
+                                        mutated.push((
+                                            uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW,
+                                            prev_shadow,
+                                        ));
+                                    }
+                                }
                                 Ok(())
                             })();
 
@@ -1726,18 +1745,6 @@ impl PlatformBackend for UwccBackend {
                                     let _ = self.transport.ec_write(reg, prev);
                                 }
                                 return Err(err);
-                            }
-
-                            if let Ok(prev_shadow) =
-                                self.transport.ec_read(uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW)
-                            {
-                                let next_shadow =
-                                    prev_shadow & !uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW_BIT;
-                                if next_shadow != prev_shadow {
-                                    let _ = self
-                                        .transport
-                                        .ec_write(uwcc_ec_reg::CUSTOM_MODE_AC_SHADOW, next_shadow);
-                                }
                             }
 
                             *targets_guard = [None, None];
@@ -1828,10 +1835,12 @@ impl PlatformBackend for UwccBackend {
                 "CPU TCC offset must be 0..=40 C",
             ));
         }
-        self.transport.ec_write(
-            uwcc_ec_reg::TCC_OFFSET_C,
-            uwcc_ec_reg::TCC_OFFSET_ENABLE_BIT | offset_c,
-        )
+        let raw = if offset_c == 0 {
+            0x00
+        } else {
+            uwcc_ec_reg::TCC_OFFSET_ENABLE_BIT | offset_c
+        };
+        self.transport.ec_write(uwcc_ec_reg::TCC_OFFSET_C, raw)
     }
 
     fn set_pwup(&self, enable: bool, level: u32) -> Result<(), PlatformError> {
@@ -2022,8 +2031,20 @@ impl PlatformBackend for UwccBackend {
                 self.transport.ec_write(uwcc_ec_reg::OEM_BYTE5, next_oem5)?;
             }
         }
-        if enable_logo {
+        if enable_logo && (r != 0 || g != 0 || b != 0) {
             let scale = |v: u8| -> u8 { ((u16::from(v) * 50 + 127) / 255) as u8 };
+            let (mut sr, mut sg, mut sb) = (scale(r), scale(g), scale(b));
+            // EC treats (0, 0, 0) in 0x0769..=0x076B as "reload default from 0x076C..=0x076E";
+            // bump the strongest non-zero channel to 1 so very dim colors never trigger fallback.
+            if sr == 0 && sg == 0 && sb == 0 {
+                if r >= g && r >= b {
+                    sr = 1;
+                } else if g >= b {
+                    sg = 1;
+                } else {
+                    sb = 1;
+                }
+            }
             // 5 hardware brightness levels: 0x01 (off), 0x21 (25%), 0x41 (50%), 0x61 (75%), 0x81 (100%).
             let br_bits = match brightness {
                 1..=63 => 0x20,
@@ -2031,9 +2052,9 @@ impl PlatformBackend for UwccBackend {
                 128..=191 => 0x60,
                 _ => 0x80,
             };
-            self.transport.ec_write(uwcc_ec_reg::LOGO_R, scale(r))?;
-            self.transport.ec_write(uwcc_ec_reg::LOGO_G, scale(g))?;
-            self.transport.ec_write(uwcc_ec_reg::LOGO_B, scale(b))?;
+            self.transport.ec_write(uwcc_ec_reg::LOGO_R, sr)?;
+            self.transport.ec_write(uwcc_ec_reg::LOGO_G, sg)?;
+            self.transport.ec_write(uwcc_ec_reg::LOGO_B, sb)?;
             self.transport
                 .ec_write(uwcc_ec_reg::LOGO_BRIGHTNESS, preserved_low | br_bits)?;
             let prev_commit = self.transport.ec_read(uwcc_ec_reg::LOGO_COMMIT)?;
@@ -2116,13 +2137,13 @@ impl PlatformBackend for UwccBackend {
             self.rmw_ec_bits(
                 uwcc_ec_reg::USB_SLEEP_CHARGING,
                 uwcc_ec_reg::USB_SLEEP_CHARGING_BIT,
-                0,
+                uwcc_ec_reg::WIN_LOCK_BIT,
             )
         } else {
             self.rmw_ec_bits(
                 uwcc_ec_reg::USB_SLEEP_CHARGING,
                 0,
-                uwcc_ec_reg::USB_SLEEP_CHARGING_BIT,
+                uwcc_ec_reg::USB_SLEEP_CHARGING_BIT | uwcc_ec_reg::WIN_LOCK_BIT,
             )
         }
     }
@@ -2207,6 +2228,11 @@ impl PlatformBackend for UwccBackend {
 
     fn apply_ramfan_curve(&self, curve: &RamFanCurve) -> Result<(), PlatformError> {
         self.require_ec()?;
+        if !self.ramfan_supported {
+            return Err(PlatformError::Unsupported(
+                "RamFan 1.5 curves unsupported on this EC",
+            ));
+        }
         let mut targets_guard = self
             .manual_fan_targets
             .lock()
@@ -2215,6 +2241,9 @@ impl PlatformBackend for UwccBackend {
         let explicit_boost = self.explicit_fan_boost.load(Ordering::Acquire);
         self.ramfan
             .with_state_and_ec_lock(|ramfan_state, ec_guard| {
+                if self.is_chassis_0x1a() {
+                    self.enable_custom_mode_0x1a_locked(ec_guard)?;
+                }
                 if let Err(err) =
                     self.ramfan
                         .apply_curve_with_ec_lock(ramfan_state, ec_guard, curve)
