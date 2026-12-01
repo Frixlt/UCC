@@ -660,7 +660,7 @@ async fn startup_activation_applies_nvidia_ctgp_and_clears_pending_for_keyboard_
 
     let runtime = start_runtime(
         Arc::clone(&backend),
-        "org.test.uccd.startup_ctgp_and_kbd",
+        unique_bus_name("org.test.uccd.startup_ctgp_and_kbd"),
         false,
     )
     .await;
@@ -796,7 +796,7 @@ async fn ta_04_startup_state_and_no_silent_rejection_during_activation() {
 
     let runtime = start_runtime(
         Arc::clone(&backend),
-        "org.test.uccd.ta04_startup_state",
+        unique_bus_name("org.test.uccd.ta04_startup_state"),
         false,
     )
     .await;
@@ -807,13 +807,19 @@ async fn ta_04_startup_state_and_no_silent_rejection_during_activation() {
     // Simulate active startup window while a caller mutates a setting: must wait & succeed instead of silent false.
     backend.set_activation_pending(true);
     let b_setter = Arc::clone(&backend);
-    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-    let setter = tokio::task::spawn_blocking(move || {
-        let _ = entered_tx.send(());
-        b_setter.set_water_cooler_fan_speed(42)
-    });
-    entered_rx.await.unwrap();
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    let setter = tokio::task::spawn_blocking(move || b_setter.set_water_cooler_fan_speed(42));
+    let wait_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while backend.activation_waiter_count() == 0 && std::time::Instant::now() < wait_deadline {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert!(
+        backend.activation_waiter_count() >= 1,
+        "setter must enter the activation wait barrier before activation_pending is cleared"
+    );
+    assert!(
+        !setter.is_finished(),
+        "setter must block while activation_pending is true rather than returning early"
+    );
     backend.set_activation_pending(false);
     assert!(
         setter.await.unwrap(),

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use super::common::{build_test_backend, start_runtime};
+use super::common::{build_test_backend, start_runtime, unique_bus_name};
 use serde_json::json;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -15,7 +15,7 @@ use uccd::{LiveUccdBackend, WakeupPolicy};
 async fn m8_10_lid_close_blanks_and_restores_keyboard_and_wc_led_in_ram_only() {
     let root = tempfile::tempdir().unwrap();
     let (backend, _, _, _) = build_test_backend(root.path());
-    let name = "org.test.uccd.m8_10_lid_lighting";
+    let name = unique_bus_name("org.test.uccd.m8_10_lid_lighting");
     let runtime = start_runtime(Arc::clone(&backend), name, false).await;
 
     let initial_kb = json!([{
@@ -178,7 +178,12 @@ async fn m5_9_startup_auto_enables_wc_scan_when_power_wc_profile_requests_it() {
 async fn m5_9_manual_wc_fan_and_pump_profile_apply_and_reconnect_replay() {
     let root = tempfile::tempdir().unwrap();
     let (backend, _, _, _) = build_test_backend(root.path());
-    let runtime = start_runtime(Arc::clone(&backend), "org.test.uccd.m5_9_manual", false).await;
+    let runtime = start_runtime(
+        Arc::clone(&backend),
+        unique_bus_name("org.test.uccd.m5_9_manual"),
+        false,
+    )
+    .await;
 
     let mut manual_profile = default_high_performance_profile();
     manual_profile.fan.enable_water_cooler = true;
@@ -242,7 +247,12 @@ async fn m5_9_auto_wc_curve_and_aquaris_led_restore_across_suspend_resume() {
 
     let (backend, _, _, _) = build_test_backend(root.path());
     backend.load_aquaris_saved_state_from(&aquaris_path);
-    let runtime = start_runtime(Arc::clone(&backend), "org.test.uccd.m5_9_resume", false).await;
+    let runtime = start_runtime(
+        Arc::clone(&backend),
+        unique_bus_name("org.test.uccd.m5_9_resume"),
+        false,
+    )
+    .await;
 
     let mut auto_profile = default_high_performance_profile();
     auto_profile.fan.enable_water_cooler = true;
@@ -375,7 +385,12 @@ async fn full_27_01_sleep_state_survives_resume_until_daemon_consumes_it() {
 
     // 2. When DaemonRuntime starts, it consumes and applies the snapshot and clears the file only afterward.
     let (backend, _, _, _) = build_test_backend(root.path());
-    let runtime = start_runtime(Arc::clone(&backend), "org.test.uccd.full_27_01", false).await;
+    let runtime = start_runtime(
+        Arc::clone(&backend),
+        unique_bus_name("org.test.uccd.full_27_01"),
+        false,
+    )
+    .await;
     assert!(backend.is_water_cooler_enabled());
     let policy: serde_json::Value = serde_json::from_str(&backend.get_power_policy_json()).unwrap();
     assert_eq!(policy["manual_mode"], "type_c");
@@ -474,7 +489,7 @@ async fn per_profile_lid_lighting_overrides_global_power_devices_policy() {
     let (backend, _, _, _) = build_test_backend(root.path());
     let runtime = start_runtime(
         Arc::clone(&backend),
-        "org.test.uccd.per_profile_lid_lighting",
+        unique_bus_name("org.test.uccd.per_profile_lid_lighting"),
         false,
     )
     .await;
@@ -569,7 +584,7 @@ async fn ta_05_ta_06_lid_wc_led_unset_and_disconnected_reconnect_restore() {
     let (backend, _, _, _) = build_test_backend(root.path());
     let runtime = start_runtime(
         Arc::clone(&backend),
-        "org.test.uccd.ta05_ta06_lid_wc_led",
+        unique_bus_name("org.test.uccd.ta05_ta06_lid_wc_led"),
         false,
     )
     .await;

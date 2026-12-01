@@ -462,6 +462,9 @@ impl LiveUccdBackend {
             {
                 device_ok = false;
             }
+            if self.write_aborted_by_shutdown() {
+                return false;
+            }
             if profile.webcam.use_status
                 && self.webcam_sw_available_impl()
                 && !self.set_webcam_internal(profile.webcam.status)
@@ -480,14 +483,16 @@ impl LiveUccdBackend {
             .unwrap_or(profile.fan.use_control)
             && profile.fan.use_control;
         {
+            let mut temp_curves = self.lock_mutex(&self.temporary_fan_curves);
+            let mut temp_saved = self.lock_mutex(&self.temporary_saved_fan_profile_id);
             let mut fc = self.lock_mutex(&self.fan_controller);
             if self.write_aborted_by_shutdown() {
                 return false;
             }
             self.fan_control_enabled
                 .store(fan_enabled, Ordering::SeqCst);
-            *self.lock_mutex(&self.temporary_fan_curves) = None;
-            *self.lock_mutex(&self.temporary_saved_fan_profile_id) = None;
+            *temp_curves = None;
+            *temp_saved = None;
             fc.clear_temporary_curves();
             fc.set_same_speed(profile.fan.same_speed);
             fc.set_profile(self.fan_profile_from_ucc_profile(profile));

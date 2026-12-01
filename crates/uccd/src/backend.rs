@@ -455,6 +455,7 @@ pub struct LiveUccdBackend {
     pub(super) hardware_activation_pending: AtomicBool,
     pub(super) hardware_activated: AtomicBool,
     pub(super) activation_wait: Arc<(Mutex<bool>, Condvar)>,
+    pub(super) activation_waiters: AtomicUsize,
     pub(super) in_flight_ops_wait: Arc<(Mutex<usize>, Condvar)>,
     pub(super) nvml: Arc<OnceLock<Option<Arc<NvmlWrapper>>>>,
     pub(super) nvml_init_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -681,6 +682,7 @@ impl LiveUccdBackend {
             hardware_activation_pending: AtomicBool::new(false),
             hardware_activated: AtomicBool::new(false),
             activation_wait: Arc::new((Mutex::new(false), Condvar::new())),
+            activation_waiters: AtomicUsize::new(0),
             in_flight_ops_wait: Arc::new((Mutex::new(0), Condvar::new())),
             nvml,
             nvml_init_handle: Mutex::new(None),
@@ -1392,6 +1394,10 @@ impl LiveUccdBackend {
         self.hardware_activated.load(Ordering::SeqCst)
     }
 
+    pub fn activation_waiter_count(&self) -> usize {
+        self.activation_waiters.load(Ordering::SeqCst)
+    }
+
     pub fn set_activation_pending(&self, pending: bool) {
         self.hardware_activation_pending
             .store(pending, Ordering::SeqCst);
@@ -1410,6 +1416,14 @@ impl LiveUccdBackend {
         if self.hardware_activation_pending.load(Ordering::SeqCst)
             && self.hardware_activated.load(Ordering::SeqCst)
         {
+            struct ActivationWaiterGuard<'a>(&'a AtomicUsize);
+            impl Drop for ActivationWaiterGuard<'_> {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            self.activation_waiters.fetch_add(1, Ordering::SeqCst);
+            let _waiter_guard = ActivationWaiterGuard(&self.activation_waiters);
             let (lock, cvar) = &*self.activation_wait;
             let deadline = Instant::now() + std::time::Duration::from_secs(5);
             let mut pending = self.lock_mutex(lock);
