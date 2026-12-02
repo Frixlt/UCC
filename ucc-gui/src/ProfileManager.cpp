@@ -64,6 +64,8 @@ QString extractSubProfileJson( const QJsonArray &entries, const QString &id, boo
     const QJsonValue jv = o.value( QStringLiteral( "json" ) );
     if ( jv.isObject() )
       return QString::fromUtf8( QJsonDocument( jv.toObject() ).toJson( QJsonDocument::Compact ) );
+    if ( jv.isArray() )
+      return QString::fromUtf8( QJsonDocument( jv.toArray() ).toJson( QJsonDocument::Compact ) );
     if ( jv.isString() )
     {
       const QString s = trimString ? jv.toString().trimmed() : jv.toString();

@@ -7,7 +7,7 @@
 
 - **Arch Linux `PKGBUILD` и релизный конвейер:** переход на `CARGO_ENCODED_RUSTFLAGS` (корректная сборка из путей с пробелами), запуск `cargo test --workspace --release` и `shellcheck PKGBUILD` в `release.yml`, автоматическая публикация артефактов и синхронизация `_release_sha256` после тега.
 - **Интеграционные тесты `--release`:** `ScopedSysfs::normalize()` с сохранением защиты от path traversal; все интеграционные тесты (`ucc-hardware`, `ucc-lighting`, `uccd`) переведены с `RealSysfs` на `ScopedSysfs` + добавлен контракт-тест против регрессий.
-- **NVML и GUI (`ucc-gui`):** убран флаг `NVML_INIT_FLAG_NO_ATTACH` и добавлен EC-фоллбэк `gpuFanTemp` для перекрестия кривой вентилятора GPU.
+- **NVML и GUI (`ucc-gui`):** убран флаг `NVML_INIT_FLAG_NO_ATTACH` и добавлен EC-фоллбэк `gpuFanTemp` для перекрестия кривой вентилятора GPU; добавлена поддержка корневых `QJsonArray`-профилей поклавишной RGB-подсветки в `ProfileManager` и `MainWindow` (без ложного варнинга `has empty JSON` и с корректным копированием/переименованием и синхронизацией визуализатора).
 - **Зависимости и CI:** миграция `nix 0.29 → 0.32` (`OwnedFd`/`BorrowedFd`/`AsFd` без ослабления `#![forbid(unsafe_code)]`), обновление группы Cargo-зависимостей (`clap`, `clap_complete`, `clap_mangen`, `ksni`) и GitHub Actions, группировка PR в `.github/dependabot.yml`.
 - **Дорожная карта `v1.3–v2.0`:** зафиксировано опциональное требование `V2.THERMAL.PID` (замкнутый RAPL-терморегулятор).
 
