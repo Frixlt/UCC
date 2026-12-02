@@ -39,7 +39,7 @@ MANDATORY_FILES = (
     "docs/architecture/TECHNOLOGY_DECISIONS.md",
 )
 
-# Locked baseline of all 74 approved mandatory requirement IDs (ARB v4.4).
+# Locked baseline of all 75 approved mandatory requirement IDs (ARB v4.4 + V2.THERMAL.PID).
 # Removing or silently renaming any ID MUST fail K-1.
 APPROVED_REQUIREMENT_IDS: frozenset[str] = frozenset(
     {
@@ -113,6 +113,7 @@ APPROVED_REQUIREMENT_IDS: frozenset[str] = frozenset(
         "V2.SDK",
         "V2.SDK.DOGFOOD",
         "V2.TABLET",
+        "V2.THERMAL.PID",
         "V2.WIN.FAN",
         "V2.WIN.HW",
         "V2.WIN.PACKAGE",
@@ -307,7 +308,7 @@ def check_traceability_graph(
     valid_contracts: set[str],
     valid_gates: set[str],
 ) -> list[str]:
-    """Validate 74 locked requirement IDs, contract/gate/dependency refs, DAG, and release order."""
+    """Validate 75 locked requirement IDs, contract/gate/dependency refs, DAG, and release order."""
     errors: list[str] = []
     reqs = toml_data.get("requirement")
     if not isinstance(reqs, list):
@@ -327,7 +328,7 @@ def check_traceability_graph(
             continue
         by_id[req_id] = req
 
-    # 1. Preserve all 74 approved mandatory requirement IDs
+    # 1. Preserve all 75 approved mandatory requirement IDs
     missing_approved = sorted(APPROVED_REQUIREMENT_IDS - set(by_id.keys()))
     if missing_approved:
         errors.append(
