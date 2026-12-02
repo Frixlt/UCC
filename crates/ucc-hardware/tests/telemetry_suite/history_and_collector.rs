@@ -103,7 +103,7 @@ fn reading_the_cache_does_not_create_a_fresh_history_point() {
     let nvml =
         unsafe { NvmlWrapper::with_library_path(NvidiaPowerGuard::new(&pci), mock) }.unwrap();
     let mut collector = TelemetryCollector::new(
-        Arc::new(ucc_hardware::RealSysfs),
+        Arc::new(ucc_hardware::ScopedSysfs::with_root(tmp.path())),
         TelemetryConfig {
             sys_root: tmp.path().to_path_buf(),
             nvml: Some(Arc::new(nvml)),

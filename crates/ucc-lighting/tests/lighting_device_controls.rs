@@ -2,7 +2,7 @@
 use serde_json::json;
 use std::{fs, sync::Arc};
 use ucc_core::KeyboardBacklightState;
-use ucc_hardware::RealSysfs;
+use ucc_hardware::ScopedSysfs;
 use ucc_lighting::{
     KeyboardBacklightController, KeyboardCapabilities, LightbarCapabilities, LightbarController,
     LightingError, LightingOp, MockLightingTransport, RgbColor, SysfsLedTransport,
@@ -22,7 +22,7 @@ fn keyboard_reports_a_failed_buffer_release() {
     fs::write(base.join("brightness"), "0").unwrap();
     fs::write(base.join("multi_intensity"), "0 0 0").unwrap();
     let mut controller = KeyboardBacklightController::new(Arc::new(SysfsLedTransport::new(
-        Arc::new(RealSysfs),
+        Arc::new(ScopedSysfs::with_root(dir.path())),
         dir.path(),
     )));
     controller.init().unwrap();
@@ -182,7 +182,10 @@ fn compact_keyboard_update_preserves_unmentioned_zone_colors() {
         fs::write(zone.join("brightness"), "20").unwrap();
         fs::write(zone.join("multi_intensity"), "0 20 0").unwrap();
     }
-    let transport = Arc::new(SysfsLedTransport::new(Arc::new(RealSysfs), dir.path()));
+    let transport = Arc::new(SysfsLedTransport::new(
+        Arc::new(ScopedSysfs::with_root(dir.path())),
+        dir.path(),
+    ));
     let mut keyboard = KeyboardBacklightController::new(transport);
     keyboard.init().unwrap();
     keyboard
@@ -225,7 +228,10 @@ fn sysfs_keyboard_readback_sorts_zones_numerically_and_hydrates_controller() {
         fs::write(link.join("multi_intensity"), format!("{id} 10 20")).unwrap();
     }
 
-    let transport = Arc::new(SysfsLedTransport::new(Arc::new(RealSysfs), dir.path()));
+    let transport = Arc::new(SysfsLedTransport::new(
+        Arc::new(ScopedSysfs::with_root(dir.path())),
+        dir.path(),
+    ));
     let mut kb = KeyboardBacklightController::new(transport);
     kb.init().unwrap();
     assert!(kb.current_states().is_empty());
