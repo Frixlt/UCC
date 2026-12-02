@@ -260,6 +260,10 @@ For tagged release tarball builds (without `UCC_SOURCE_DIR`), `PKGBUILD` downloa
 - `check()` runs `dbus-run-session -- cargo test --workspace --release --locked --offline --target-dir "$srcdir/rust"` and `bash "$source_root/scripts/check_gui_ldd.sh" "$srcdir/build/bin/ucc-gui"`.
 - `package()` runs `cmake --install`, `xtask install-runtime "$pkgdir/usr" "$srcdir/rust/release"`, creates `/etc/ucc`, and installs `COPYING`.
 
+#### Automated Binary Repository (`release.yml` + GitHub Pages)
+
+`.github/workflows/release.yml` runs [`scripts/build_arch_repo.sh`](../scripts/build_arch_repo.sh) inside `archlinux:base-devel` to build `ucc-rusted` and `uwcc-dkms` `.pkg.tar.zst` packages from the vendored release tarball, indexes them with `repo-add` (materializing `ucc-rusted.db` / `ucc-rusted.files` as regular files for GitHub Pages), attaches the packages to the GitHub Release, and deploys the repository to `https://frixlt.github.io/UCC/arch/$arch`. Configuring repository secrets `ARCH_REPO_GPG_KEY` (ASCII-armored private key) and optional `ARCH_REPO_GPG_PASSPHRASE` enables GPG signing of both packages and database (`ucc-rusted.gpg` is exported to the site root and GitHub Release).
+
 ### Debian / Ubuntu (`debian/*`)
 
 Package: `ucc` (`epoch 1`, prereleases use tilde `~` such as `1:1.0.0~rc2` so they sort before `1:1.0.0`). Builds from the vendored offline archive (`make dist` -> `debuild -uc -us`):

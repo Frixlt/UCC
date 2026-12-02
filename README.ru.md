@@ -136,7 +136,28 @@
 
 Основной репозиторий и релизы исходного кода: `https://github.com/Frixlt/UCC` (ветка `main`).
 
-### Arch Linux / CachyOS (`PKGBUILD`)
+### Arch Linux / CachyOS
+
+#### Бинарный репозиторий (pacman / yay)
+
+Готовые бинарные пакеты `ucc-rusted` и `uwcc-dkms` собираются и публикуются на каждом теговом релизе в GitHub Pages (`https://frixlt.github.io/UCC/arch/$arch`). Актуальный отпечаток ключа (если настроен секрет `ARCH_REPO_GPG_KEY`) или строка `SigLevel` публикуются на `https://frixlt.github.io/UCC/`:
+
+```ini
+# /etc/pacman.conf
+[ucc-rusted]
+SigLevel = Optional TrustAll
+Server = https://frixlt.github.io/UCC/arch/$arch
+```
+
+Если включена GPG-подпись репозитория, импортируйте и локально подпишите ключ (`curl -fsSL https://frixlt.github.io/UCC/ucc-rusted.gpg | sudo pacman-key --add - && sudo pacman-key --lsign-key <FINGERPRINT>`) и уберите строку `SigLevel = Optional TrustAll`.
+
+```bash
+sudo pacman -Syu ucc-rusted uwcc-dkms
+# дальнейшие обновления:
+yay -Syu
+```
+
+#### Локальная сборка (`PKGBUILD`)
 
 Корневой [`PKGBUILD`](PKGBUILD) собирает пакет `ucc-rusted` (обеспечивает `uniwill-control-center` и `frixit-control-center`, заменяет `frixit-control-center`, конфликтует с `uniwill-control-center`, `uniwill-control-center-mechrevo` и `frixit-control-center`; применяет `--remap-path-prefix` для воспроизводимой сборки):
 

@@ -340,3 +340,85 @@ fn release_workflow_runs_release_tests_and_automates_pkgbuild_sha256() {
         "release.yml publish job must publish PKGBUILD to GitHub Release and open/update main sync PR"
     );
 }
+
+#[test]
+fn release_workflow_builds_and_publishes_arch_pacman_repo_to_pages() {
+    let root = workspace_root();
+    let script_path = root.join("scripts/build_arch_repo.sh");
+    let script = fs::read_to_string(&script_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", script_path.display()));
+    assert!(
+        script.contains("repo-add")
+            && script.contains("ucc-rusted.db")
+            && script.contains("uwcc-dkms"),
+        "scripts/build_arch_repo.sh must build ucc-rusted/uwcc-dkms and materialize ucc-rusted.db"
+    );
+
+    let workflow_path = root.join(".github/workflows/release.yml");
+    let workflow = fs::read_to_string(&workflow_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", workflow_path.display()));
+
+    let verify_pos = workflow
+        .find("\n  verify:\n")
+        .expect("release.yml must define verify job");
+    let dist_pos = workflow
+        .find("\n  dist:\n")
+        .expect("release.yml must define dist job");
+    let arch_pos = workflow
+        .find("\n  arch-packages:\n")
+        .expect("release.yml must define arch-packages job");
+    let pages_pos = workflow
+        .find("\n  publish-arch-repo:\n")
+        .expect("release.yml must define publish-arch-repo job");
+
+    let verify_block = &workflow[verify_pos..dist_pos];
+    let arch_block = &workflow[arch_pos..pages_pos];
+    let pages_block = &workflow[pages_pos..];
+
+    assert!(
+        verify_block.contains("bash -n scripts/build_arch_repo.sh")
+            && verify_block.contains("shellcheck -s bash -S warning scripts/build_arch_repo.sh"),
+        "release.yml verify job must syntax-check and shellcheck scripts/build_arch_repo.sh"
+    );
+    assert!(
+        arch_block.contains("needs: [dist]")
+            && arch_block.contains("archlinux:base-devel")
+            && arch_block.contains("scripts/build_arch_repo.sh")
+            && arch_block.contains("arch-pacman-repo"),
+        "release.yml arch-packages job must depend on dist and build packages via archlinux:base-devel"
+    );
+    assert!(
+        pages_block.contains("pages: write")
+            && pages_block.contains("id-token: write")
+            && pages_block.contains("actions/configure-pages@")
+            && pages_block.contains("actions/upload-pages-artifact@")
+            && pages_block.contains("actions/deploy-pages@"),
+        "release.yml publish-arch-repo job must deploy arch-pacman-repo to GitHub Pages"
+    );
+
+    let mut in_run = false;
+    for (idx, line) in workflow.lines().enumerate() {
+        let trimmed = line.trim_start();
+        let indent = line.len() - trimmed.len();
+        if trimmed.starts_with("run:") || trimmed.starts_with("- run:") {
+            in_run = true;
+            assert!(
+                !line.contains("${{ secrets."),
+                "release.yml:{} must pass secrets via env:, not run:",
+                idx + 1
+            );
+            continue;
+        }
+        if in_run {
+            if !trimmed.is_empty() && indent <= 8 {
+                in_run = false;
+            } else {
+                assert!(
+                    !line.contains("${{ secrets."),
+                    "release.yml:{} must pass secrets via env:, not inside run: script",
+                    idx + 1
+                );
+            }
+        }
+    }
+}

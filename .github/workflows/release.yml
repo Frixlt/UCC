@@ -9,6 +9,11 @@ on:
       - 'v*.*.*'
       - 'v*.*.*-*'
   workflow_dispatch:
+    inputs:
+      publish_arch_repo:
+        description: 'Publish Arch pacman repository to GitHub Pages (main branch only)'
+        type: boolean
+        default: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -113,6 +118,8 @@ jobs:
           bash -n ucc.install
           shellcheck -s bash -S warning PKGBUILD
           shellcheck -s bash -S warning ucc.install
+          bash -n scripts/build_arch_repo.sh
+          shellcheck -s bash -S warning scripts/build_arch_repo.sh
           bash -n kernel/uwcc-rs/packaging/arch/PKGBUILD
           bash -n kernel/uwcc-rs/packaging/arch/uwcc-dkms.install
           shellcheck -s bash -S warning kernel/uwcc-rs/packaging/arch/uwcc-dkms.install
@@ -294,3 +301,121 @@ jobs:
               echo "::warning::Could not create PR automatically (enable 'Allow GitHub Actions to create and approve pull requests' in repository Settings -> Actions -> General). Branch ${BRANCH} was pushed; open PR manually: https://github.com/${GITHUB_REPOSITORY}/compare/main...${BRANCH}"
             fi
           fi
+
+  arch-packages:
+    name: Build Arch Linux binary packages & pacman repo
+    needs: [dist]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Download staged source archive and stamped PKGBUILD
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: source-dist
+          path: release-assets
+
+      - name: Build Arch packages and pacman repo inside archlinux:base-devel
+        env:
+          ARCH_REPO_GPG_KEY: ${{ secrets.ARCH_REPO_GPG_KEY }}
+          ARCH_REPO_GPG_PASSPHRASE: ${{ secrets.ARCH_REPO_GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          VERSION="$(awk '/^\[workspace\.package\]/{f=1;next} /^\[/{f=0} f && /^version *=/{gsub(/.*version *= *"|".*/,""); print; exit}' Cargo.toml)"
+          PAGES_OWNER="$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          PAGES_REPO="${GITHUB_REPOSITORY#*/}"
+          PAGES_URL="https://${PAGES_OWNER}.github.io/${PAGES_REPO}"
+          mkdir -p arch-pages-site
+
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}:/repo:ro" \
+            -v "${GITHUB_WORKSPACE}/release-assets:/assets:ro" \
+            -v "${GITHUB_WORKSPACE}/arch-pages-site:/out" \
+            -e ARCH_REPO_GPG_KEY \
+            -e ARCH_REPO_GPG_PASSPHRASE \
+            -e VERSION="$VERSION" \
+            -e REPO_URL="https://github.com/${GITHUB_REPOSITORY}" \
+            -e PAGES_URL="$PAGES_URL" \
+            archlinux:base-devel \
+            bash -euo pipefail -c '
+              sed -i "s/^#DisableSandbox/DisableSandbox/" /etc/pacman.conf || true
+              pacman -Syu --noconfirm --needed \
+                base-devel cmake ninja pkgconf rust qt6-base qt6-charts \
+                systemd-libs dbus polkit hicolor-icon-theme libxcb dkms gnupg
+              bash /repo/scripts/build_arch_repo.sh \
+                --version "$VERSION" \
+                --tarball "/assets/ucc-${VERSION}.tar.gz" \
+                --pkgbuild /assets/PKGBUILD \
+                --install /assets/ucc.install \
+                --out-dir /out \
+                --repo-url "$REPO_URL" \
+                --pages-url "$PAGES_URL"
+            '
+
+          if [ -z "${ARCH_REPO_GPG_KEY:-}" ]; then
+            echo "::notice::ARCH_REPO_GPG_KEY secret is not set; published Arch pacman repository is unsigned (SigLevel = Optional TrustAll)."
+          fi
+
+          test -s arch-pages-site/arch/x86_64/ucc-rusted.db
+          test -s arch-pages-site/arch/x86_64/ucc-rusted.files
+          compgen -G "arch-pages-site/arch/x86_64/ucc-rusted-*.pkg.tar.zst" >/dev/null
+          compgen -G "arch-pages-site/arch/x86_64/uwcc-dkms-*.pkg.tar.zst" >/dev/null
+
+      - name: Upload Arch pacman repository artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: arch-pacman-repo
+          if-no-files-found: error
+          path: arch-pages-site
+
+  publish-arch-repo:
+    name: Deploy Arch pacman repository to GitHub Pages
+    needs: [publish, arch-packages]
+    if: always() && needs.arch-packages.result == 'success' && ((github.ref_type == 'tag' && needs.publish.result == 'success') || (github.event_name == 'workflow_dispatch' && inputs.publish_arch_repo && github.ref == 'refs/heads/main'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Download Arch pacman repository site artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: arch-pacman-repo
+          path: arch-pages-site
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+        with:
+          enablement: true
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: arch-pages-site
+
+      - name: Deploy Arch pacman repository to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+
+      - name: Attach Arch Linux binary packages to GitHub Release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          ASSETS=(
+            arch-pages-site/arch/x86_64/*.pkg.tar.zst
+            arch-pages-site/arch/x86_64/*.pkg.tar.zst.sig
+          )
+          if [[ -f arch-pages-site/arch/x86_64/ucc-rusted.gpg ]]; then
+            ASSETS+=(arch-pages-site/arch/x86_64/ucc-rusted.gpg)
+          fi
+          gh release upload "$GITHUB_REF_NAME" "${ASSETS[@]}" --clobber

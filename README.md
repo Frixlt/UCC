@@ -118,7 +118,28 @@ Rendered from the isolated read-only preview fixture (`1440×1000`):
 
 Repository and source releases: `https://github.com/Frixlt/UCC` (branch `main`).
 
-### Arch Linux / CachyOS (`PKGBUILD`)
+### Arch Linux / CachyOS
+
+#### Binary Repository (pacman / yay)
+
+Prebuilt `ucc-rusted` and `uwcc-dkms` packages are published on every tagged release to GitHub Pages (`https://frixlt.github.io/UCC/arch/$arch`). Check `https://frixlt.github.io/UCC/` for the repository GPG fingerprint (if `ARCH_REPO_GPG_KEY` is configured) or `SigLevel` line:
+
+```ini
+# /etc/pacman.conf
+[ucc-rusted]
+SigLevel = Optional TrustAll
+Server = https://frixlt.github.io/UCC/arch/$arch
+```
+
+If repository signing is enabled, import and locally sign the public key (`curl -fsSL https://frixlt.github.io/UCC/ucc-rusted.gpg | sudo pacman-key --add - && sudo pacman-key --lsign-key <FINGERPRINT>`) and omit `SigLevel = Optional TrustAll`.
+
+```bash
+sudo pacman -Syu ucc-rusted uwcc-dkms
+# subsequent updates work via pacman or yay:
+yay -Syu
+```
+
+#### Local Build (`PKGBUILD`)
 
 The root [`PKGBUILD`](PKGBUILD) builds package `ucc-rusted` (provides `uniwill-control-center` and `frixit-control-center`, replaces `frixit-control-center`, conflicts with `uniwill-control-center`, `uniwill-control-center-mechrevo`, and `frixit-control-center`):
 
