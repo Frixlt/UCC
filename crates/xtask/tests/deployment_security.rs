@@ -360,8 +360,10 @@ fn release_workflow_builds_and_publishes_arch_pacman_repo_to_pages() {
             && script.contains("ucc-rusted.db")
             && script.contains("uwcc-dkms")
             && script.contains("verify_expected_packages")
-            && script.contains(".PKGINFO"),
-        "scripts/build_arch_repo.sh must build ucc-rusted/uwcc-dkms, verify .PKGINFO package set, and materialize ucc-rusted.db"
+            && script.contains(".PKGINFO")
+            && script.contains("verify_pacman_db_contents")
+            && script.contains("%SHA256SUM%"),
+        "scripts/build_arch_repo.sh must build ucc-rusted/uwcc-dkms, verify .PKGINFO package set and DB contents, and materialize ucc-rusted.db"
     );
 
     let workflow_path = root.join(".github/workflows/release.yml");

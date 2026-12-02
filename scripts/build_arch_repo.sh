@@ -306,8 +306,14 @@ verify_expected_packages() {
     exit 1
   fi
 
-  local ver_regex="${VERSION//./\\.}"
-  ver_regex="${ver_regex//-/[-._~]}"
+  local expected_pkgver="$VERSION"
+  if [[ "$VERSION" == *-* ]]; then
+    local base_ver="${VERSION%%-*}"
+    local pre_ver="${VERSION#*-}"
+    pre_ver="${pre_ver//[-.]/}"
+    expected_pkgver="${base_ver}${pre_ver}"
+  fi
+  local ver_regex="${expected_pkgver//./\\.}"
   local pkgver_regex="^([0-9]+:)?${ver_regex}-[0-9]+$"
 
   (
@@ -531,6 +537,61 @@ yay -Syu</code></pre>
 EOF
 }
 
+verify_pacman_db_contents() {
+  local desc_list_raw
+  local -a desc_entries=()
+  local entry desc_content db_file db_sha expected_sha
+  local -A seen_files=()
+
+  if ! cmp -s ucc-rusted.db ucc-rusted.db.tar.gz; then
+    echo "ERROR: ucc-rusted.db does not match ucc-rusted.db.tar.gz" >&2
+    exit 1
+  fi
+  if ! cmp -s ucc-rusted.files ucc-rusted.files.tar.gz; then
+    echo "ERROR: ucc-rusted.files does not match ucc-rusted.files.tar.gz" >&2
+    exit 1
+  fi
+
+  if [[ "$(wc -l < SHA256SUMS)" -ne 2 ]]; then
+    echo "ERROR: expected exactly 2 entries in SHA256SUMS" >&2
+    exit 1
+  fi
+
+  desc_list_raw="$(tar -tzf ucc-rusted.db.tar.gz | grep '/desc$' || true)"
+  if [[ -n "$desc_list_raw" ]]; then
+    mapfile -t desc_entries <<<"$desc_list_raw"
+  fi
+  if [[ "${#desc_entries[@]}" -ne 2 ]]; then
+    echo "ERROR: expected exactly 2 package entries in ucc-rusted.db.tar.gz, found ${#desc_entries[@]}" >&2
+    exit 1
+  fi
+
+  for entry in "${desc_entries[@]}"; do
+    desc_content="$(tar -xOzf ucc-rusted.db.tar.gz "$entry")"
+    db_file="$(awk '$0=="%FILENAME%"{getline; print; exit}' <<<"$desc_content")"
+    db_sha="$(awk '$0=="%SHA256SUM%"{getline; print; exit}' <<<"$desc_content")"
+    if [[ -z "$db_file" || -z "$db_sha" ]]; then
+      echo "ERROR: missing %FILENAME% or %SHA256SUM% in db entry '${entry}'" >&2
+      exit 1
+    fi
+    if [[ -n "${seen_files[$db_file]:-}" ]]; then
+      echo "ERROR: duplicate %FILENAME% '${db_file}' in ucc-rusted.db.tar.gz" >&2
+      exit 1
+    fi
+    expected_sha="$(awk -v target="$db_file" '{f=$2; sub(/^\.\//, "", f); if (f==target) {print $1; exit}}' SHA256SUMS)"
+    if [[ -z "$expected_sha" || "$db_sha" != "$expected_sha" ]]; then
+      echo "ERROR: db entry '${entry}' (${db_file}) SHA256 '${db_sha}' does not match verified SHA256SUMS ('${expected_sha}')" >&2
+      exit 1
+    fi
+    seen_files["$db_file"]=1
+  done
+
+  if [[ "${#seen_files[@]}" -ne 2 ]]; then
+    echo "ERROR: expected 2 distinct package entries in ucc-rusted.db.tar.gz, got ${#seen_files[@]}" >&2
+    exit 1
+  fi
+}
+
 run_finalize_signed() {
   if [[ -z "$VERSION" ]]; then
     echo "ERROR: missing required argument --version for mode finalize-signed" >&2
@@ -554,6 +615,8 @@ run_finalize_signed() {
         exit 1
       fi
     done
+
+    verify_pacman_db_contents
 
     gpg_detach_sign "ucc-rusted.db.tar.gz"
     gpg_detach_sign "ucc-rusted.files.tar.gz"
