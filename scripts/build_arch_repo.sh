@@ -14,6 +14,7 @@ INSTALL_PATH=""
 OUT_DIR=""
 REPO_URL="https://github.com/Frixlt/UCC"
 PAGES_URL="https://frixlt.github.io/UCC"
+KEY_BASE_URL=""
 
 usage() {
   cat <<'EOF'
@@ -23,6 +24,7 @@ Usage:
                      [--version <ver>] [--tarball <tar.gz>]
                      [--pkgbuild <PKGBUILD>] [--install <ucc.install>]
                      --out-dir <dir> [--repo-url <url>] [--pages-url <url>]
+                     [--key-base-url <url>]
 EOF
 }
 
@@ -64,6 +66,10 @@ while [[ $# -gt 0 ]]; do
       PAGES_URL="${2:?missing value for --pages-url}"
       shift 2
       ;;
+    --key-base-url)
+      KEY_BASE_URL="${2:?missing value for --key-base-url}"
+      shift 2
+      ;;
     -h|--help)
       usage
       exit 0
@@ -102,6 +108,7 @@ OUT_DIR="$(readlink -f "$OUT_DIR")"
 ARCH_OUT_DIR="${OUT_DIR}/arch/x86_64"
 REPO_URL="${REPO_URL%/}"
 PAGES_URL="${PAGES_URL%/}"
+KEY_BASE_URL="${KEY_BASE_URL%/}"
 
 WORK_DIR="/tmp/ucc-arch-build"
 GPG_TMP=""
@@ -288,21 +295,101 @@ run_build_only() {
   ls -la "$ARCH_OUT_DIR"
 }
 
+verify_expected_packages() {
+  if [[ -z "$VERSION" ]]; then
+    echo "ERROR: missing required argument --version for package verification in mode ${MODE}" >&2
+    usage >&2
+    exit 2
+  fi
+  if [[ ! -s "${ARCH_OUT_DIR}/SHA256SUMS" ]]; then
+    echo "ERROR: missing SHA256SUMS in ${ARCH_OUT_DIR}" >&2
+    exit 1
+  fi
+
+  local ver_regex="${VERSION//./\\.}"
+  ver_regex="${ver_regex//-/[-._~]}"
+  local pkgver_regex="^([0-9]+:)?${ver_regex}-[0-9]+$"
+
+  (
+    cd "$ARCH_OUT_DIR"
+    sha256sum -c SHA256SUMS
+
+    shopt -s nullglob
+    local pkgs=(./*.pkg.tar.zst)
+    shopt -u nullglob
+    if [[ "${#pkgs[@]}" -ne 2 ]]; then
+      echo "ERROR: expected exactly 2 Arch packages (ucc-rusted and uwcc-dkms), found ${#pkgs[@]}" >&2
+      exit 1
+    fi
+
+    local seen_main=0
+    local seen_dkms=0
+    local pkg pkginfo pkgname pkgver base_name
+    for pkg in "${pkgs[@]}"; do
+      if [[ -L "$pkg" || ! -f "$pkg" ]]; then
+        echo "ERROR: package entry is not a regular file: ${pkg}" >&2
+        exit 1
+      fi
+      if command -v bsdtar >/dev/null 2>&1; then
+        pkginfo="$(bsdtar -xOf "$pkg" .PKGINFO)"
+      else
+        pkginfo="$(zstd -dc "$pkg" | tar -xOf - .PKGINFO)"
+      fi
+      pkgname="$(awk -F' = ' '$1=="pkgname"{print $2; exit}' <<<"$pkginfo")"
+      pkgver="$(awk -F' = ' '$1=="pkgver"{print $2; exit}' <<<"$pkginfo")"
+      base_name="${pkg#./}"
+
+      if ! [[ "$pkgver" =~ $pkgver_regex ]]; then
+        echo "ERROR: package '${base_name}' (.PKGINFO pkgname='${pkgname}') has unexpected pkgver '${pkgver}' for release version '${VERSION}'" >&2
+        exit 1
+      fi
+
+      case "$pkgname" in
+        ucc-rusted)
+          if [[ "$base_name" != ucc-rusted-*.pkg.tar.zst ]]; then
+            echo "ERROR: unexpected filename '${base_name}' for pkgname '${pkgname}'" >&2
+            exit 1
+          fi
+          seen_main=$((seen_main + 1))
+          ;;
+        uwcc-dkms)
+          if [[ "$base_name" != uwcc-dkms-*.pkg.tar.zst ]]; then
+            echo "ERROR: unexpected filename '${base_name}' for pkgname '${pkgname}'" >&2
+            exit 1
+          fi
+          seen_dkms=$((seen_dkms + 1))
+          ;;
+        *)
+          echo "ERROR: unexpected Arch pkgname '${pkgname}' in '${base_name}'" >&2
+          exit 1
+          ;;
+      esac
+    done
+
+    if [[ "$seen_main" -ne 1 || "$seen_dkms" -ne 1 ]]; then
+      echo "ERROR: expected exactly 1 ucc-rusted (${seen_main}) and 1 uwcc-dkms (${seen_dkms}) package" >&2
+      exit 1
+    fi
+  )
+}
+
 run_sign_packages() {
+  if [[ -z "$VERSION" ]]; then
+    echo "ERROR: missing required argument --version for mode sign-packages" >&2
+    usage >&2
+    exit 2
+  fi
   if [[ ! -d "$ARCH_OUT_DIR" ]]; then
     echo "ERROR: Arch package output directory not found: $ARCH_OUT_DIR" >&2
     exit 1
   fi
 
+  verify_expected_packages
   setup_gpg_home
 
   shopt -s nullglob
   local pkgs=("${ARCH_OUT_DIR}"/*.pkg.tar.zst)
   shopt -u nullglob
-  if [[ "${#pkgs[@]}" -eq 0 ]]; then
-    echo "ERROR: no .pkg.tar.zst packages found in ${ARCH_OUT_DIR}" >&2
-    exit 1
-  fi
 
   echo "==> Signing Arch binary packages (${#pkgs[@]}) with key ${GPG_FPR}"
   rm -f "${ARCH_OUT_DIR}"/*.pkg.tar.zst.sig
@@ -363,7 +450,7 @@ render_site_html() {
   local signed_flag="$1"
   local sig_section=""
   local sha_pre=""
-  local release_base="${REPO_URL}/releases/download/v${VERSION}"
+  local resolved_key_base="${KEY_BASE_URL:-${REPO_URL}/releases/download/v${VERSION}}"
   local release_page="${REPO_URL}/releases/tag/v${VERSION}"
 
   if [[ -f "${ARCH_OUT_DIR}/SHA256SUMS" ]]; then
@@ -371,12 +458,14 @@ render_site_html() {
   fi
 
   if [[ "$signed_flag" -eq 1 ]]; then
-    sig_section="$(cat <<EOF
+    if [[ "$resolved_key_base" == "$PAGES_URL" ]]; then
+      sig_section="$(cat <<EOF
 <h3>1. Download public key and verify its fingerprint out-of-band</h3>
-<p>Obtain <code>ucc-rusted.gpg</code> and <code>KEY_FINGERPRINT.txt</code> from <a href="${release_page}">GitHub Release v${VERSION}</a> before trusting the key in <code>pacman</code>:</p>
-<pre><code>curl -fsSLO ${release_base}/ucc-rusted.gpg
-curl -fsSL ${release_base}/KEY_FINGERPRINT.txt
+<p>This snapshot was staged from <code>main</code>. Download <code>ucc-rusted.gpg</code> and <code>KEY_FINGERPRINT.txt</code> and cross-check the fingerprint against <a href="${REPO_URL}/releases">${REPO_URL}/releases</a> before trusting it in <code>pacman</code>:</p>
+<pre><code>curl -fsSLO ${PAGES_URL}/ucc-rusted.gpg
+curl -fsSLO ${PAGES_URL}/arch/x86_64/KEY_FINGERPRINT.txt
 gpg --show-keys --with-fingerprint ucc-rusted.gpg
+cat KEY_FINGERPRINT.txt
 sudo pacman-key --add ucc-rusted.gpg
 sudo pacman-key --lsign-key ${GPG_FPR}</code></pre>
 <h3>2. Add repository to <code>/etc/pacman.conf</code></h3>
@@ -385,6 +474,23 @@ SigLevel = Required
 Server = ${PAGES_URL}/arch/\$arch</code></pre>
 EOF
 )"
+    else
+      sig_section="$(cat <<EOF
+<h3>1. Download public key and verify its fingerprint out-of-band</h3>
+<p>Obtain <code>ucc-rusted.gpg</code> and <code>KEY_FINGERPRINT.txt</code> from <a href="${release_page}">GitHub Release v${VERSION}</a> before trusting the key in <code>pacman</code>:</p>
+<pre><code>curl -fsSLO ${resolved_key_base}/ucc-rusted.gpg
+curl -fsSLO ${resolved_key_base}/KEY_FINGERPRINT.txt
+gpg --show-keys --with-fingerprint ucc-rusted.gpg
+cat KEY_FINGERPRINT.txt
+sudo pacman-key --add ucc-rusted.gpg
+sudo pacman-key --lsign-key ${GPG_FPR}</code></pre>
+<h3>2. Add repository to <code>/etc/pacman.conf</code></h3>
+<pre><code>[ucc-rusted]
+SigLevel = Required
+Server = ${PAGES_URL}/arch/\$arch</code></pre>
+EOF
+)"
+    fi
   else
     sig_section="$(cat <<EOF
 <h3>1. Add repository to <code>/etc/pacman.conf</code></h3>
@@ -436,6 +542,7 @@ run_finalize_signed() {
     exit 1
   fi
 
+  verify_expected_packages
   setup_gpg_home
 
   (

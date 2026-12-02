@@ -358,8 +358,10 @@ fn release_workflow_builds_and_publishes_arch_pacman_repo_to_pages() {
     assert!(
         script.contains("repo-add")
             && script.contains("ucc-rusted.db")
-            && script.contains("uwcc-dkms"),
-        "scripts/build_arch_repo.sh must build ucc-rusted/uwcc-dkms and materialize ucc-rusted.db"
+            && script.contains("uwcc-dkms")
+            && script.contains("verify_expected_packages")
+            && script.contains(".PKGINFO"),
+        "scripts/build_arch_repo.sh must build ucc-rusted/uwcc-dkms, verify .PKGINFO package set, and materialize ucc-rusted.db"
     );
 
     let workflow_path = root.join(".github/workflows/release.yml");
@@ -393,8 +395,9 @@ fn release_workflow_builds_and_publishes_arch_pacman_repo_to_pages() {
             && arch_block.contains("archlinux:base-devel")
             && arch_block.contains("scripts/build_arch_repo.sh")
             && arch_block.contains("--mode build-only")
+            && arch_block.contains("packages_sha256")
             && arch_block.contains("arch-packages-unsigned"),
-        "release.yml arch-packages job must depend on dist and build unsigned packages via --mode build-only"
+        "release.yml arch-packages job must depend on dist, export packages_sha256, and build unsigned packages via --mode build-only"
     );
     assert!(
         !arch_block.contains("ARCH_REPO_GPG_KEY")
@@ -406,11 +409,16 @@ fn release_workflow_builds_and_publishes_arch_pacman_repo_to_pages() {
         pages_block.contains("group: arch-pacman-pages")
             && pages_block.contains("cancel-in-progress: false")
             && pages_block.contains("github.event_name == 'push' && github.ref_type == 'tag'")
+            && pages_block.contains("needs.arch-packages.outputs.packages_sha256")
             && pages_block.contains("--network=none")
             && pages_block.contains("--mode sign-packages")
             && pages_block.contains("--mode index-db")
             && pages_block.contains("--mode finalize-signed")
+            && pages_block.contains("--key-base-url")
+            && pages_block.contains("Cache-Control: no-cache")
+            && pages_block.contains("?nocache=")
             && pages_block.contains("dpkg --compare-versions")
+            && pages_block.contains("deploy_pages")
             && pages_block.contains("KEY_FINGERPRINT.txt")
             && !pages_block.contains("--allow-unsigned")
             && pages_block.contains("pages: write")
@@ -418,17 +426,20 @@ fn release_workflow_builds_and_publishes_arch_pacman_repo_to_pages() {
             && pages_block.contains("actions/configure-pages@")
             && pages_block.contains("actions/upload-pages-artifact@")
             && pages_block.contains("actions/deploy-pages@"),
-        "release.yml publish-arch-repo job must enforce trigger/concurrency/freshness, host signing, offline db indexing, and Pages deploy"
+        "release.yml publish-arch-repo job must enforce trigger/concurrency/provenance/cache-busted freshness, host signing, offline db indexing, and gated Pages deploy"
     );
     let release_upload_pos = pages_block
         .find("gh release upload")
         .expect("publish-arch-repo must upload binary assets to GitHub Release");
+    let freshness_pos = pages_block
+        .find("Enforce Pages channel freshness")
+        .expect("publish-arch-repo must check Pages channel freshness");
     let deploy_pages_pos = pages_block
         .find("actions/deploy-pages@")
         .expect("publish-arch-repo must deploy to GitHub Pages");
     assert!(
-        release_upload_pos < deploy_pages_pos,
-        "release.yml publish-arch-repo must upload release binaries/signatures before deploying GitHub Pages"
+        release_upload_pos < freshness_pos && freshness_pos < deploy_pages_pos,
+        "release.yml publish-arch-repo must upload release assets before the freshness check and Pages deployment"
     );
 
     let mut in_run = false;
