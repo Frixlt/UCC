@@ -253,6 +253,14 @@ fn ci_workflows_pin_actions_by_sha_and_enforce_real_msrv_toolchain() {
         build_yml.contains("RUSTUP_TOOLCHAIN: \"1.89.0\""),
         ".github/workflows/build.yml rust-msrv job must set RUSTUP_TOOLCHAIN to override rust-toolchain.toml"
     );
+    assert!(
+        !build_yml.contains("neon/docker-images/plasma:unstable"),
+        ".github/workflows/build.yml must not use unstable KDE Neon apt repo container"
+    );
+    assert!(
+        build_yml.contains("Acquire::Retries=5"),
+        ".github/workflows/build.yml apt-get install must configure Acquire::Retries=5"
+    );
 
     for entry in fs::read_dir(&workflows_dir).expect("read .github/workflows") {
         let path = entry.unwrap().path();
@@ -339,4 +347,126 @@ fn release_workflow_runs_release_tests_and_automates_pkgbuild_sha256() {
             && publish_block.contains("gh pr create"),
         "release.yml publish job must publish PKGBUILD to GitHub Release and open/update main sync PR"
     );
+}
+
+#[test]
+fn release_workflow_builds_and_publishes_arch_pacman_repo_to_pages() {
+    let root = workspace_root();
+    let script_path = root.join("scripts/build_arch_repo.sh");
+    let script = fs::read_to_string(&script_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", script_path.display()));
+    assert!(
+        script.contains("repo-add")
+            && script.contains("ucc-rusted.db")
+            && script.contains("uwcc-dkms")
+            && script.contains("verify_expected_packages")
+            && script.contains(".PKGINFO")
+            && script.contains("verify_pacman_db_contents")
+            && script.contains("%SHA256SUM%"),
+        "scripts/build_arch_repo.sh must build ucc-rusted/uwcc-dkms, verify .PKGINFO package set and DB contents, and materialize ucc-rusted.db"
+    );
+
+    let workflow_path = root.join(".github/workflows/release.yml");
+    let workflow = fs::read_to_string(&workflow_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", workflow_path.display()));
+
+    let verify_pos = workflow
+        .find("\n  verify:\n")
+        .expect("release.yml must define verify job");
+    let dist_pos = workflow
+        .find("\n  dist:\n")
+        .expect("release.yml must define dist job");
+    let arch_pos = workflow
+        .find("\n  arch-packages:\n")
+        .expect("release.yml must define arch-packages job");
+    let pages_pos = workflow
+        .find("\n  publish-arch-repo:\n")
+        .expect("release.yml must define publish-arch-repo job");
+
+    let verify_block = &workflow[verify_pos..dist_pos];
+    let arch_block = &workflow[arch_pos..pages_pos];
+    let pages_block = &workflow[pages_pos..];
+
+    assert!(
+        verify_block.contains("bash -n scripts/build_arch_repo.sh")
+            && verify_block.contains("shellcheck -s bash -S warning scripts/build_arch_repo.sh"),
+        "release.yml verify job must syntax-check and shellcheck scripts/build_arch_repo.sh"
+    );
+    assert!(
+        arch_block.contains("needs: [dist]")
+            && arch_block.contains("archlinux:base-devel")
+            && arch_block.contains("scripts/build_arch_repo.sh")
+            && arch_block.contains("--mode build-only")
+            && arch_block.contains("packages_sha256")
+            && arch_block.contains("arch-packages-unsigned"),
+        "release.yml arch-packages job must depend on dist, export packages_sha256, and build unsigned packages via --mode build-only"
+    );
+    assert!(
+        !arch_block.contains("ARCH_REPO_GPG_KEY")
+            && !arch_block.contains("ARCH_REPO_GPG_PASSPHRASE")
+            && !arch_block.contains("secrets."),
+        "release.yml arch-packages job must not receive signing secrets"
+    );
+    assert!(
+        pages_block.contains("group: arch-pacman-pages")
+            && pages_block.contains("cancel-in-progress: false")
+            && pages_block.contains("github.event_name == 'push' && github.ref_type == 'tag'")
+            && pages_block.contains("needs.arch-packages.outputs.packages_sha256")
+            && pages_block.contains("--network=none")
+            && pages_block.contains("--mode sign-packages")
+            && pages_block.contains("--mode index-db")
+            && pages_block.contains("--mode finalize-signed")
+            && pages_block.contains("--key-base-url")
+            && pages_block.contains("Cache-Control: no-cache")
+            && pages_block.contains("?nocache=")
+            && pages_block.contains("dpkg --compare-versions")
+            && pages_block.contains("deploy_pages")
+            && pages_block.contains("KEY_FINGERPRINT.txt")
+            && !pages_block.contains("--allow-unsigned")
+            && pages_block.contains("pages: write")
+            && pages_block.contains("id-token: write")
+            && pages_block.contains("actions/configure-pages@")
+            && pages_block.contains("actions/upload-pages-artifact@")
+            && pages_block.contains("actions/deploy-pages@"),
+        "release.yml publish-arch-repo job must enforce trigger/concurrency/provenance/cache-busted freshness, host signing, offline db indexing, and gated Pages deploy"
+    );
+    let release_upload_pos = pages_block
+        .find("gh release upload")
+        .expect("publish-arch-repo must upload binary assets to GitHub Release");
+    let freshness_pos = pages_block
+        .find("Enforce Pages channel freshness")
+        .expect("publish-arch-repo must check Pages channel freshness");
+    let deploy_pages_pos = pages_block
+        .find("actions/deploy-pages@")
+        .expect("publish-arch-repo must deploy to GitHub Pages");
+    assert!(
+        release_upload_pos < freshness_pos && freshness_pos < deploy_pages_pos,
+        "release.yml publish-arch-repo must upload release assets before the freshness check and Pages deployment"
+    );
+
+    let mut in_run = false;
+    for (idx, line) in workflow.lines().enumerate() {
+        let trimmed = line.trim_start();
+        let indent = line.len() - trimmed.len();
+        if trimmed.starts_with("run:") || trimmed.starts_with("- run:") {
+            in_run = true;
+            assert!(
+                !line.contains("${{ secrets."),
+                "release.yml:{} must pass secrets via env:, not run:",
+                idx + 1
+            );
+            continue;
+        }
+        if in_run {
+            if !trimmed.is_empty() && indent <= 8 {
+                in_run = false;
+            } else {
+                assert!(
+                    !line.contains("${{ secrets."),
+                    "release.yml:{} must pass secrets via env:, not inside run: script",
+                    idx + 1
+                );
+            }
+        }
+    }
 }

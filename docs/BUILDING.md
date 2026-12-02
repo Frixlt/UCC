@@ -260,6 +260,10 @@ For tagged release tarball builds (without `UCC_SOURCE_DIR`), `PKGBUILD` downloa
 - `check()` runs `dbus-run-session -- cargo test --workspace --release --locked --offline --target-dir "$srcdir/rust"` and `bash "$source_root/scripts/check_gui_ldd.sh" "$srcdir/build/bin/ucc-gui"`.
 - `package()` runs `cmake --install`, `xtask install-runtime "$pkgdir/usr" "$srcdir/rust/release"`, creates `/etc/ucc`, and installs `COPYING`.
 
+#### Automated Binary Repository (`release.yml` + GitHub Pages)
+
+`.github/workflows/release.yml` isolates Arch package compilation from signing secrets: the `arch-packages` job runs [`scripts/build_arch_repo.sh`](../scripts/build_arch_repo.sh) (`--mode build-only`) inside `archlinux:base-devel` with zero secrets to build unsigned `ucc-rusted` and `uwcc-dkms` `.pkg.tar.zst` packages. The `publish-arch-repo` job (gated by the `github-pages` environment, shared `arch-pacman-pages` concurrency, tag-push / `main`-dispatch triggers, and a `VERSION.txt` freshness check preventing channel downgrades) signs packages on the `ubuntu-24.04` host using required secrets `ARCH_REPO_GPG_KEY` (ASCII-armored private key) and optional `ARCH_REPO_GPG_PASSPHRASE`, indexes `ucc-rusted.db` / `ucc-rusted.files` via `repo-add` inside a `--network=none` non-root `archlinux:base-devel` container, signs and verifies `.db` / `.files` (`.sig`), attaches packages, signatures, `ucc-rusted.gpg`, and `KEY_FINGERPRINT.txt` to the GitHub Release first, and then deploys `https://frixlt.github.io/UCC/arch/$arch` (`SigLevel = Required`).
+
 ### Debian / Ubuntu (`debian/*`)
 
 Package: `ucc` (`epoch 1`, prereleases use tilde `~` such as `1:1.0.0~rc2` so they sort before `1:1.0.0`). Builds from the vendored offline archive (`make dist` -> `debuild -uc -us`):

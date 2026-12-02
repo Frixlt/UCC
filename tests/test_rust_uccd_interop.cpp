@@ -411,7 +411,8 @@ private slots:
 #else
     QVERIFY(client.setActiveProfile(targetId.toStdString()));
 
-    QTRY_VERIFY_WITH_TIMEOUT(spy.count() >= 1, 2000);
+    QTRY_VERIFY_WITH_TIMEOUT(
+        spy.count() >= 1 && spy.last().at(0).toString() == targetId, 2000);
     QCOMPARE(spy.last().at(0).toString(), targetId);
 #endif
   }

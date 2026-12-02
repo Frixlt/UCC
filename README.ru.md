@@ -136,7 +136,37 @@
 
 Основной репозиторий и релизы исходного кода: `https://github.com/Frixlt/UCC` (ветка `main`).
 
-### Arch Linux / CachyOS (`PKGBUILD`)
+### Arch Linux / CachyOS
+
+#### Бинарный репозиторий (pacman / yay)
+
+Подписанные бинарные пакеты `ucc-rusted` и `uwcc-dkms` собираются и публикуются на каждом теговом релизе в GitHub Pages (`https://frixlt.github.io/UCC/arch/$arch`). Перед подключением репозитория скачайте `ucc-rusted.gpg` и `KEY_FINGERPRINT.txt` независимо со страницы [релизов GitHub](https://github.com/Frixlt/UCC/releases/latest) и сверьте отпечаток ключа перед локальной подписью в `pacman`:
+
+```bash
+curl -fsSLO https://github.com/Frixlt/UCC/releases/latest/download/ucc-rusted.gpg
+curl -fsSLO https://github.com/Frixlt/UCC/releases/latest/download/KEY_FINGERPRINT.txt
+gpg --show-keys --with-fingerprint ucc-rusted.gpg
+cat KEY_FINGERPRINT.txt
+sudo pacman-key --add ucc-rusted.gpg
+sudo pacman-key --lsign-key "$(tr -d '[:space:]' < KEY_FINGERPRINT.txt)" # после сверки с выводом gpg выше
+```
+
+Добавьте подписанный репозиторий в `/etc/pacman.conf`:
+
+```ini
+# /etc/pacman.conf
+[ucc-rusted]
+SigLevel = Required
+Server = https://frixlt.github.io/UCC/arch/$arch
+```
+
+```bash
+sudo pacman -Syu ucc-rusted uwcc-dkms
+# дальнейшие обновления:
+yay -Syu
+```
+
+#### Локальная сборка (`PKGBUILD`)
 
 Корневой [`PKGBUILD`](PKGBUILD) собирает пакет `ucc-rusted` (обеспечивает `uniwill-control-center` и `frixit-control-center`, заменяет `frixit-control-center`, конфликтует с `uniwill-control-center`, `uniwill-control-center-mechrevo` и `frixit-control-center`; применяет `--remap-path-prefix` для воспроизводимой сборки):
 

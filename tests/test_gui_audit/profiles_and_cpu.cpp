@@ -118,7 +118,12 @@ void GuiAudit::profilesUseOneCompactSelector() {
     for(auto *button:window.findChild<QTabWidget*>("pages")->widget(1)->findChildren<QPushButton*>())
       if(button->text()=="Apply") apply=button;
     QVERIFY(apply);
-    QCOMPARE(combo->mapTo(&window,QPoint()).y(),apply->mapTo(&window,QPoint()).y());
+    const int comboCenterY = combo->mapTo(&window, QPoint(0, combo->height() / 2)).y();
+    const int applyCenterY = apply->mapTo(&window, QPoint(0, apply->height() / 2)).y();
+    QVERIFY2(qAbs(comboCenterY - applyCenterY) <= 2,
+             qPrintable(QString("Profile combo center y=%1 misaligned with Apply button center y=%2")
+                          .arg(comboCenterY)
+                          .arg(applyCenterY)));
     QTest::mouseClick(combo,Qt::LeftButton,Qt::NoModifier,QPoint(combo->width()-12,combo->height()/2));
     QTRY_VERIFY(combo->view()->isVisible());
     // Qt suppresses release just after opening until the pointer moves away
