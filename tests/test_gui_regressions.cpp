@@ -1104,6 +1104,29 @@ private slots:
     monitor.setMonitoringActive(false);
     QVERIFY(!monitor.monitoringActive());
   }
+
+  void customKeyboardProfileArrayJsonLoadsWithoutEmptyWarning() {
+    control(QStringLiteral("TestReset"));
+    control(
+        QStringLiteral("TestCustomKeyboardProfiles"),
+        {QStringLiteral(
+            R"([{"id":"arr-kbd","name":"Array Keyboard","json":[{"red":180,"green":0,"blue":220,"brightness":255}]}])")});
+
+    ucc::ProfileManager manager;
+    const QString json = manager.getKeyboardProfile(QStringLiteral("arr-kbd"));
+    QVERIFY2(!json.isEmpty() && json != QStringLiteral("{}"),
+             "getKeyboardProfile must return serialized JSON for array-format custom keyboard profiles");
+
+    const QJsonDocument doc = QJsonDocument::fromJson(json.toUtf8());
+    QVERIFY(doc.isArray());
+    const QJsonArray arr = doc.array();
+    QCOMPARE(arr.size(), 1);
+    const QJsonObject key = arr.at(0).toObject();
+    QCOMPARE(key.value(QStringLiteral("red")).toInt(), 180);
+    QCOMPARE(key.value(QStringLiteral("green")).toInt(), 0);
+    QCOMPARE(key.value(QStringLiteral("blue")).toInt(), 220);
+    QCOMPARE(key.value(QStringLiteral("brightness")).toInt(), 255);
+  }
 };
 
 int main(int argc, char **argv) {
