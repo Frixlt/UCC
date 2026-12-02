@@ -253,6 +253,14 @@ fn ci_workflows_pin_actions_by_sha_and_enforce_real_msrv_toolchain() {
         build_yml.contains("RUSTUP_TOOLCHAIN: \"1.89.0\""),
         ".github/workflows/build.yml rust-msrv job must set RUSTUP_TOOLCHAIN to override rust-toolchain.toml"
     );
+    assert!(
+        !build_yml.contains("neon/docker-images/plasma:unstable"),
+        ".github/workflows/build.yml must not use unstable KDE Neon apt repo container"
+    );
+    assert!(
+        build_yml.contains("Acquire::Retries=5"),
+        ".github/workflows/build.yml apt-get install must configure Acquire::Retries=5"
+    );
 
     for entry in fs::read_dir(&workflows_dir).expect("read .github/workflows") {
         let path = entry.unwrap().path();

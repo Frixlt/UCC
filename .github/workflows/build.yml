@@ -1,4 +1,4 @@
-name: Build & Test (KDE Neon)
+name: Build & Test
 
 permissions:
   contents: read
@@ -292,9 +292,6 @@ jobs:
     needs: [rust-interop-fixtures]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    container:
-      image: invent-registry.kde.org/neon/docker-images/plasma:unstable
-      options: --user root
     env:
       XDG_RUNTIME_DIR: /tmp/ucc-ci-runtime
       CCACHE_DIR: ${{ github.workspace }}/.ccache
@@ -308,8 +305,8 @@ jobs:
     steps:
       - name: Install build dependencies
         run: |
-          apt-get update
-          apt-get install -y --no-install-recommends \
+          sudo apt-get update -o Acquire::Retries=5
+          sudo apt-get install -y --no-install-recommends -o Acquire::Retries=5 \
             build-essential \
             ca-certificates \
             ccache \
@@ -337,16 +334,14 @@ jobs:
           name: interop-daemon
           path: ci-interop
 
-      - name: Prepare unprivileged build user
+      - name: Prepare runtime environment
         run: |
           chmod +x ci-interop/interop_daemon ci-interop/ucc-import-check
-          useradd --create-home ucc-ci
-          install -d -m 0700 -o ucc-ci -g ucc-ci "$XDG_RUNTIME_DIR"
-          chown -R ucc-ci:ucc-ci "$GITHUB_WORKSPACE"
+          install -d -m 0700 "$XDG_RUNTIME_DIR"
 
       - name: Configure
         run: |
-          runuser -u ucc-ci -- cmake -S . -B build -G Ninja \
+          cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_FLAGS="-D_GLIBCXX_ASSERTIONS" \
@@ -357,15 +352,15 @@ jobs:
             -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
 
       - name: Build
-        run: runuser -u ucc-ci -- cmake --build build --parallel "$(nproc)"
+        run: cmake --build build --parallel "$(nproc)"
 
       - name: Verify ucc-gui ldd invariants (M12.7 / ADR-01)
-        run: runuser -u ucc-ci -- bash scripts/check_gui_ldd.sh build/bin/ucc-gui
+        run: bash scripts/check_gui_ldd.sh build/bin/ucc-gui
 
       - name: Run CTest
         working-directory: build
         run: |
-          runuser -u ucc-ci -- env UCC_INTEROP_DAEMON_BIN="$GITHUB_WORKSPACE/ci-interop/interop_daemon" \
+          env UCC_INTEROP_DAEMON_BIN="$GITHUB_WORKSPACE/ci-interop/interop_daemon" \
             UCC_IMPORT_CHECK_BIN="$GITHUB_WORKSPACE/ci-interop/ucc-import-check" \
             ctest --output-on-failure --output-junit ctest-results.xml --parallel "$(nproc)"
 
@@ -385,21 +380,21 @@ jobs:
       - name: Verify standalone packaged Rust runtime build (UCC_PACKAGE_RUST_RUNTIME=ON)
         if: matrix.build_type == 'RelWithDebInfo'
         run: |
-          runuser -u ucc-ci -- cmake -S . -B build-rust-runtime -G Ninja \
+          cmake -S . -B build-rust-runtime -G Ninja \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_FLAGS="-D_GLIBCXX_ASSERTIONS" \
             -DUCC_WERROR=ON \
             -DUCC_PACKAGE_RUST_RUNTIME=ON \
             -DBUILD_TESTS=ON
-          runuser -u ucc-ci -- cmake --build build-rust-runtime --parallel "$(nproc)" --target ucc-gui test_gui_instance
-          runuser -u ucc-ci -- bash scripts/check_gui_ldd.sh build-rust-runtime/bin/ucc-gui
-          runuser -u ucc-ci -- ctest --test-dir build-rust-runtime -R "^(test_gui_instance|test_gui_ldd_invariants)$" --output-on-failure
+          cmake --build build-rust-runtime --parallel "$(nproc)" --target ucc-gui test_gui_instance
+          bash scripts/check_gui_ldd.sh build-rust-runtime/bin/ucc-gui
+          ctest --test-dir build-rust-runtime -R "^(test_gui_instance|test_gui_ldd_invariants)$" --output-on-failure
 
       - name: Verify read-only preview build (UCC_READ_ONLY_PREVIEW=ON)
         if: matrix.build_type == 'RelWithDebInfo'
         run: |
-          runuser -u ucc-ci -- cmake -S . -B build-preview -G Ninja \
+          cmake -S . -B build-preview -G Ninja \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_FLAGS="-D_GLIBCXX_ASSERTIONS" \
@@ -407,9 +402,9 @@ jobs:
             -DUCC_READ_ONLY_PREVIEW=ON \
             -DUCC_PACKAGE_RUST_RUNTIME=ON \
             -DBUILD_TESTS=ON
-          runuser -u ucc-ci -- cmake --build build-preview --parallel "$(nproc)" --target test_gui_audit test_gui_instance test_app_logging ucc-gui
-          runuser -u ucc-ci -- bash scripts/check_gui_ldd.sh build-preview/bin/ucc-gui
-          runuser -u ucc-ci -- ctest --test-dir build-preview -R "^(test_gui_audit_preview_gallery|test_gui_instance|test_app_logging|test_gui_ldd_invariants)$" --output-on-failure
+          cmake --build build-preview --parallel "$(nproc)" --target test_gui_audit test_gui_instance test_app_logging ucc-gui
+          bash scripts/check_gui_ldd.sh build-preview/bin/ucc-gui
+          ctest --test-dir build-preview -R "^(test_gui_audit_preview_gallery|test_gui_instance|test_app_logging|test_gui_ldd_invariants)$" --output-on-failure
 
       - name: Upload compile_commands.json
         if: matrix.build_type == 'RelWithDebInfo'
