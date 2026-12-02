@@ -1057,6 +1057,21 @@ status = "open"
 gate = "G-HIL"
 
 [[requirement]]
+id = "V2.THERMAL.PID"
+requirement = "Opt-in (default: false) замкнутый PI/PID-контур терморегуляции CPU в PowerThermalController: динамическое регулирование RAPL PL1 (intel-rapl-mmio:0 с сохранением PL1_profile в intel-rapl:0 и EC как верхнего потолка), сжатие constraint_0_time_window_us (1–5 s) и опциональное поджатие PL2 на время регулирования по x86_pkg_temp/coretemp (0 Hz в простое, пробуждение по thermal netlink или быстрый цикл 250–500 ms при T >= T_target - 10 °C, асимметричный шаг с deadband |ΔPL1| >= 2 W), проактивный backoff PL1 по EC WMI 0x00c1, аддитивный feed-forward кулеров/СЖО по RAPL energy_uj в CoolingController строго при fan.useControl == true (под защитой C03) или для СЖО, мягкий runtime-детект конфликта thermald.service (без systemd Conflicts=, диагностический статус ConflictExternalDaemon), runtime-probe с readback в CapabilityDescriptor (Unsupported/LockedByFirmware на AMD/Windows/залоченном BIOS) и гарантированный откат (PL1_profile, constraint_0_time_window_us) в P0 HardwareArbiter (Suspending/ShuttingDown/смена профиля) и через /run/ucc/ + ExecStopPost (ucc-hardware --restore-rapl) при SIGKILL."
+adr = ["ADR-05","ADR-09"]
+component = "PowerThermalController, CoolingController, ucc-hardware"
+release = "2.0.0"
+dependencies = ["M16.ARBITER","STAND.PLANT","V2.HARDWARE"]
+invariants = ["C01","C02","C03","C04","C10"]
+acceptance_tests = ["V2.THERMAL.PID-AC01 · Mode A STAND.PLANT step-load/dropout/anti-sawtooth verification + Linux HIL: TRM-free RAPL MMIO PL1 regulation, thermald soft-conflict detection, readback capability probe, P0 suspend/shutdown/profile rollback, and SIGKILL ExecStopPost --restore-rapl recovery."]
+verification_method = "Mode A STAND.PLANT + Linux HIL"
+evidence = ["FINAL_ROADMAP.md#g-hil","https://github.com/Frixlt/UCC/blob/4972b93a3c67debe75393bc3bcd5ae9774e0f749/docs/architecture/ROADMAP_V1_TO_V2.md#L197-L204"]
+evidence_status = "required"
+status = "open"
+gate = "G-HIL"
+
+[[requirement]]
 id = "V2.D3COLD"
 requirement = "Отсутствуют инициированные UCC dGPU wakeups в подтверждённых hybrid configs."
 adr = ["ADR-04"]

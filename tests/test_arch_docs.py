@@ -158,6 +158,28 @@ BLOCKED
         errors = check_arch_docs.check_release_evidence_gate(data, "1.2.0")
         self.assertEqual(errors, [], f"Expected clean release-gate pass, got: {errors}")
 
+    def test_v2_thermal_pid_requirement_is_locked_and_enforced(self) -> None:
+        self.assertIn("V2.THERMAL.PID", check_arch_docs.APPROVED_REQUIREMENT_IDS)
+        contracts, gates = self._valid_contracts_and_gates()
+        data = copy.deepcopy(self._load_live_toml())
+        by_id = {r["id"]: r for r in data["requirement"]}
+        self.assertIn("V2.THERMAL.PID", by_id)
+        req = by_id["V2.THERMAL.PID"]
+        self.assertEqual(req["release"], "2.0.0")
+        self.assertEqual(req["gate"], "G-HIL")
+        self.assertTrue(
+            {"M16.ARBITER", "STAND.PLANT", "V2.HARDWARE"}.issubset(set(req["dependencies"])),
+            req["dependencies"],
+        )
+
+        removed = copy.deepcopy(data)
+        removed["requirement"] = [r for r in removed["requirement"] if r["id"] != "V2.THERMAL.PID"]
+        errors = check_arch_docs.check_traceability_graph(removed, contracts, gates)
+        self.assertTrue(
+            any("V2.THERMAL.PID" in e and "removed" in e for e in errors),
+            f"Expected removed requirement error, got: {errors}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
