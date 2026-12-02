@@ -2500,12 +2500,22 @@ void MainWindow::updateKeyboardEditorFromProfile( const QString &keyboardProfile
     return;
 
   QJsonDocument doc = QJsonDocument::fromJson( json.toUtf8() );
-  if ( !doc.isObject() )
+  int brightness = -1;
+  QJsonArray statesArray;
+  if ( doc.isObject() )
+  {
+    QJsonObject obj = doc.object();
+    brightness = obj.value( "brightness" ).toInt( -1 );
+    statesArray = obj.value( "states" ).toArray();
+  }
+  else if ( doc.isArray() )
+  {
+    statesArray = doc.array();
+  }
+  else
+  {
     return;
-
-  QJsonObject obj = doc.object();
-  int brightness = obj.value( "brightness" ).toInt( -1 );
-  QJsonArray statesArray = obj.value( "states" ).toArray();
+  }
 
   if ( !statesArray.isEmpty() && m_keyboardVisualizer )
   {
