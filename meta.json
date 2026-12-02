@@ -1,10 +1,10 @@
 {
-  "commit_sha": "577befbb482270777c676d068c98a925c292000c",
-  "commit_timestamp": 1796198979,
-  "run_id": "46838769621",
-  "run_number": 104,
+  "commit_sha": "bcd8db532b73325355e74fa617e30d58c275257c",
+  "commit_timestamp": 1796255154,
+  "run_id": "46997554795",
+  "run_number": 112,
   "rust": {
-    "passed": 1197,
+    "passed": 1198,
     "failed": 0,
     "ignored": 0,
     "suites": 151
@@ -20,8 +20,8 @@
     "signals": 7
   },
   "spdx": {
-    "covered": 401,
-    "total": 401,
+    "covered": 402,
+    "total": 402,
     "percent": 100.0
   }
 }
