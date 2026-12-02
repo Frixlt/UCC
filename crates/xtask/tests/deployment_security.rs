@@ -286,3 +286,57 @@ fn ci_workflows_pin_actions_by_sha_and_enforce_real_msrv_toolchain() {
         }
     }
 }
+
+#[test]
+fn release_workflow_runs_release_tests_and_automates_pkgbuild_sha256() {
+    let workflow_path = workspace_root().join(".github/workflows/release.yml");
+    let workflow = fs::read_to_string(&workflow_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", workflow_path.display()));
+
+    let header_end = workflow
+        .find("\njobs:\n")
+        .expect("release.yml must define top-level jobs:");
+    assert!(
+        workflow[..header_end].contains("permissions:\n  contents: read"),
+        "release.yml must keep least-privilege top-level permissions: contents: read"
+    );
+
+    let verify_pos = workflow
+        .find("\n  verify:\n")
+        .expect("release.yml must define verify job");
+    let dist_pos = workflow
+        .find("\n  dist:\n")
+        .expect("release.yml must define dist job");
+    let publish_pos = workflow
+        .find("\n  publish:\n")
+        .expect("release.yml must define publish job");
+
+    let verify_block = &workflow[verify_pos..dist_pos];
+    let dist_block = &workflow[dist_pos..publish_pos];
+    let publish_block = &workflow[publish_pos..];
+
+    assert!(
+        verify_block.contains("cargo test --workspace --release --locked"),
+        "release.yml verify job must execute workspace tests in --release mode"
+    );
+    assert!(
+        dist_block.contains("xtask release \"$VERSION\" --sha256 \"$SHA256\"")
+            && dist_block.contains("dist/PKGBUILD"),
+        "release.yml dist job must stamp PKGBUILD with the tarball sha256 and upload dist/PKGBUILD"
+    );
+    assert!(
+        publish_block.contains("needs: [dist]")
+            && publish_block.contains("if: github.ref_type == 'tag'"),
+        "release.yml publish job must require needs: [dist] and trigger only on tags"
+    );
+    assert!(
+        publish_block.contains("contents: write") && publish_block.contains("pull-requests: write"),
+        "release.yml publish job must scope write permissions narrowly to the publish job"
+    );
+    assert!(
+        publish_block.contains("gh release")
+            && publish_block.contains("release-assets/PKGBUILD")
+            && publish_block.contains("gh pr create"),
+        "release.yml publish job must publish PKGBUILD to GitHub Release and open/update main sync PR"
+    );
+}

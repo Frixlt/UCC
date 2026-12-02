@@ -769,3 +769,51 @@ fn migration_plan_and_russian_readme_packaging_contracts() {
         "CMakeLists.txt must install README.ru.md to share/doc/ucc"
     );
 }
+
+fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
+    let entries = std::fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("failed to read directory {}: {e}", dir.display()));
+    for entry in entries {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            collect_rs_files(&path, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            out.push(path);
+        }
+    }
+}
+
+#[test]
+fn integration_tests_must_not_use_real_sysfs() {
+    let root = repo_root();
+    let crates_dir = root.join("crates");
+    let mut violations = Vec::new();
+
+    for entry in std::fs::read_dir(&crates_dir).expect("read crates/") {
+        let tests_dir = entry.unwrap().path().join("tests");
+        if !tests_dir.is_dir() {
+            continue;
+        }
+        let mut rs_files = Vec::new();
+        collect_rs_files(&tests_dir, &mut rs_files);
+        for file in rs_files {
+            if file.ends_with("crates/xtask/tests/packaging_contracts.rs") {
+                continue;
+            }
+            let content = std::fs::read_to_string(&file)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", file.display()));
+            for (idx, line) in content.lines().enumerate() {
+                let code = line.split("//").next().unwrap_or("");
+                if code.contains("RealSysfs") {
+                    violations.push(format!("{}:{}: {}", file.display(), idx + 1, line.trim()));
+                }
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Integration tests under crates/*/tests/ must use ScopedSysfs or MockSysfs instead of RealSysfs (which blocks temp paths in --release builds):\n{}",
+        violations.join("\n")
+    );
+}
