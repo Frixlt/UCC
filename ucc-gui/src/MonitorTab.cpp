@@ -275,9 +275,11 @@ static QValueAxis *createYAxis( const QString &title, double min, double max )
 
 static QChartView *createChartView( QChart *chart )
 {
+  chart->setMinimumWidth( 200 );
   auto *view = new QChartView( chart );
   view->setRenderHint( QPainter::Antialiasing );
-  view->setMinimumHeight(90);
+  view->setMinimumSize( 200, 90 );
+  view->setSizePolicy( QSizePolicy::Ignored, QSizePolicy::Expanding );
   view->setFrameShape(QFrame::NoFrame);
   return view;
 }
@@ -457,19 +459,20 @@ void MonitorTab::setupUI()
 
   // The control panel is secondary to the telemetry plots.
   auto *legendBox = FluentTheme::createCard();
-  legendBox->setFixedWidth(205);
+  legendBox->setFixedWidth(228);
   auto *legendBoxOuter = new QVBoxLayout( legendBox );
   legendBoxOuter->setContentsMargins( 0, 0, 0, 0 );
   legendBoxOuter->setSpacing( 0 );
   auto *legendScroll = new QScrollArea( legendBox );
+  legendScroll->setObjectName( QStringLiteral("monitorLegendScroll") );
   legendScroll->setWidgetResizable( true );
   legendScroll->setFrameShape( QFrame::NoFrame );
   legendScroll->setHorizontalScrollBarPolicy( Qt::ScrollBarAlwaysOff );
   auto *legendContent = new QWidget();
   auto *legendLayout = new QGridLayout( legendContent );
-  legendLayout->setContentsMargins(18,20,18,20);
+  legendLayout->setContentsMargins(12, 16, 12, 16);
   legendLayout->setVerticalSpacing(12);
-  legendLayout->setHorizontalSpacing(12);
+  legendLayout->setHorizontalSpacing(8);
   auto *panelTitle=new QLabel("Visible metrics");panelTitle->setObjectName("cardTitle");legendLayout->addWidget(panelTitle,0,0,1,2);
   int col = 0, row = 1;
   for ( int i = 0; i < METRIC_COUNT; ++i )
@@ -627,6 +630,7 @@ void MonitorTab::setupUI()
   // Wrap the per-group charts in a scroll area so the window can be
   // resized smaller than the combined minimum height of 4 charts.
   auto *scrollArea = new QScrollArea();
+  scrollArea->setObjectName( QStringLiteral("monitorChartsScroll") );
   scrollArea->setWidget( chartsWidget );
   scrollArea->setWidgetResizable( true );
   scrollArea->setFrameShape( QFrame::NoFrame );
