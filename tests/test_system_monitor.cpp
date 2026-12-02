@@ -92,6 +92,7 @@ private slots:
     QVERIFY2(gpuReads() <= 2,"One GPU snapshot per slow refresh, not one request per metric");
     QVERIFY2(beats >= elapsed.elapsed()/20,"Slow daemon replies must not block the UI event loop");
     QCOMPARE(monitor.gpuTemp(),QString("52°C"));
+    QCOMPARE(monitor.gpuFanTemp(),QString("55°C"));
     QCOMPARE(monitor.gpuPower(),QString("45.0 W"));
     QCOMPARE(monitor.cpuFanRpm(),1992);
     QCOMPARE(monitor.gpuFanRpm(),2000);
@@ -146,6 +147,7 @@ private slots:
     ucc::SystemMonitor monitor;monitor.setMonitoringActive(true);
     QTRY_COMPARE_WITH_TIMEOUT(monitor.iGpuPower(),QString("0.7 W"),4000);
     QCOMPARE(monitor.gpuPower(),QString("--"));QCOMPARE(monitor.gpuTemp(),QString("--"));
+    QCOMPARE(monitor.gpuFanTemp(),QString("55°C"));
     QCOMPARE(monitor.iGpuTemp(),QString("42°C"));
     QCOMPARE(monitor.cpuFanRpm(),-1);
     QCOMPARE(monitor.gpuFanRpm(),-1);

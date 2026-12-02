@@ -1785,7 +1785,9 @@ void MainWindow::updateFanCrosshairs()
   // GPU fan editor
   if ( auto *editor = m_fanControlTab->gpuEditor() )
   {
-    const auto temp = parseMonitorValue( m_systemMonitor->gpuTemp() );
+    auto temp = parseMonitorValue( m_systemMonitor->gpuTemp() );
+    if ( !temp )
+      temp = parseMonitorValue( m_systemMonitor->gpuFanTemp() );
     const auto duty = parseMonitorValue( m_systemMonitor->gpuFanSpeed() );
     if ( temp && duty )
       editor->setCrosshair( *temp, *duty );

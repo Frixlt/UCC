@@ -123,6 +123,7 @@ void SystemMonitor::resetMetrics()
   setText(m_cpuFrequency, dash, &SystemMonitor::cpuFrequencyChanged);
   setText(m_cpuPower, dash, &SystemMonitor::cpuPowerChanged);
   setText(m_gpuTemp, dash, &SystemMonitor::gpuTempChanged);
+  setText(m_gpuFanTemp, dash, &SystemMonitor::gpuFanTempChanged);
   setText(m_gpuFrequency, dash, &SystemMonitor::gpuFrequencyChanged);
   setText(m_gpuPower, dash, &SystemMonitor::gpuPowerChanged);
   setText(m_iGpuFrequency, dash, &SystemMonitor::iGpuFrequencyChanged);
@@ -260,9 +261,14 @@ void SystemMonitor::applyMonitoringSnapshot( const QVariantMap &snapshot,
   const int gpu2Rpm = hasGpuFan2 ? fanMapValue(gpuFan2Map, keyRealRpm) : -1;
   const int gpuRpmVal = gpu1Rpm < 0 ? gpu2Rpm : gpu2Rpm < 0 ? gpu1Rpm : (gpu1Rpm + gpu2Rpm) / 2;
   const int cpuTempVal = hasCpuFan ? fanMapValue(cpuFanMap, keyTemp) : -1;
+  const int gpu1Temp = hasGpuFan1 ? fanMapValue(gpuFan1Map, keyTemp) : -1;
+  const int gpu2Temp = hasGpuFan2 ? fanMapValue(gpuFan2Map, keyTemp) : -1;
+  const int gpuFanTempVal = gpu1Temp < 0 ? gpu2Temp : gpu2Temp < 0 ? gpu1Temp : qMax(gpu1Temp, gpu2Temp);
 
   if (hasCpuFan && (cpuTempVal >= 0 || m_cpuTemp == dash))
     setText(m_cpuTemp, formatted(cpuTempVal, unitDegC), &SystemMonitor::cpuTempChanged);
+  if ((hasGpuFan1 || hasGpuFan2) && (gpuFanTempVal >= 0 || m_gpuFanTemp == dash))
+    setText(m_gpuFanTemp, formatted(gpuFanTempVal, unitDegC), &SystemMonitor::gpuFanTempChanged);
   const auto variantIntOr = [](const QVariant &v, int defaultValue) {
     bool ok = false;
     const int val = v.toInt(&ok);

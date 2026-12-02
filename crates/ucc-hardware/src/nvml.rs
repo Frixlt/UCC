@@ -21,6 +21,8 @@ pub const NVML_ERROR_UNINITIALIZED: c_uint = 1;
 pub const NVML_ERROR_NOT_SUPPORTED: c_uint = 3;
 pub const NVML_ERROR_GPU_IS_LOST: c_uint = 15;
 pub const NVML_ERROR_RESET_REQUIRED: c_uint = 16;
+/// Detaches all GPUs on real NVIDIA drivers (`count = 0`, `byPciBusId = NVML_ERROR_NOT_FOUND`);
+/// retained for constant parity and never used for GPU telemetry/control.
 pub const NVML_INIT_FLAG_NO_ATTACH: c_uint = 2;
 pub const NVML_TEMPERATURE_GPU: c_uint = 0;
 
@@ -694,7 +696,6 @@ pub struct NvmlWrapper {
 
     // Required function pointers
     fn_init: unsafe extern "C" fn() -> c_uint,
-    fn_init_with_flags: Option<unsafe extern "C" fn(c_uint) -> c_uint>,
     fn_shutdown: unsafe extern "C" fn() -> c_uint,
     fn_device_get_count: unsafe extern "C" fn(*mut c_uint) -> c_uint,
     fn_device_get_handle_by_index: unsafe extern "C" fn(c_uint, *mut *mut c_void) -> c_uint,
@@ -864,10 +865,6 @@ impl NvmlWrapper {
     ) -> Result<Self, NvmlError> {
         unsafe {
             let fn_init: unsafe extern "C" fn() -> c_uint = *lib.get(b"nvmlInit_v2")?;
-            let fn_init_with_flags = lib
-                .get::<unsafe extern "C" fn(c_uint) -> c_uint>(b"nvmlInitWithFlags")
-                .ok()
-                .map(|s| *s);
             let fn_shutdown: unsafe extern "C" fn() -> c_uint = *lib.get(b"nvmlShutdown")?;
             let fn_device_get_count: unsafe extern "C" fn(*mut c_uint) -> c_uint =
                 *lib.get(b"nvmlDeviceGetCount_v2")?;
@@ -996,12 +993,12 @@ impl NvmlWrapper {
             let device_count = AtomicU32::new(0);
             let nvapi_available = AtomicBool::new(nvapi_path.is_some());
 
-            // Strict D3cold guard: do NOT invoke native nvmlInit during construction
-            // if all discrete GPUs are suspended, prefer nvmlInitWithFlags(NVML_INIT_FLAG_NO_ATTACH)
-            // so suspended sibling GPUs are never woken, and only call nvmlDeviceGetCount when
-            // all discovered NVIDIA display devices are awake.
-            let can_partial_init =
-                fn_init_with_flags.is_some() && fn_device_get_handle_by_pci_bus_id.is_some();
+            // Strict D3cold guard: nvmlInit_v2() is lazy (it does not enumerate devices),
+            // so on BDF-capable drivers we can initialize whenever at least one NVIDIA GPU
+            // is awake, while only calling nvmlDeviceGetCount_v2() when ALL siblings are
+            // awake (ADR-04). Do NOT use NVML_INIT_FLAG_NO_ATTACH because real NVIDIA drivers
+            // report count=0 and NVML_ERROR_NOT_FOUND for all BDFs under that flag.
+            let is_bdf_capable = fn_device_get_handle_by_pci_bus_id.is_some();
             let mut all_awake = !devices.is_empty();
             let mut any_awake = false;
             for mut dev in devices {
@@ -1009,31 +1006,17 @@ impl NvmlWrapper {
                     any_awake = true;
                 } else {
                     all_awake = false;
-                    if !can_partial_init {
+                    if !is_bdf_capable {
                         break;
                     }
                 }
             }
-            if all_awake || (can_partial_init && any_awake) {
-                let ret = match fn_init_with_flags {
-                    Some(init_with_flags) => {
-                        let flags_ret = init_with_flags(NVML_INIT_FLAG_NO_ATTACH);
-                        if flags_ret == NVML_ERROR_NOT_SUPPORTED && all_awake {
-                            fn_init()
-                        } else {
-                            flags_ret
-                        }
-                    }
-                    None if all_awake => fn_init(),
-                    None => NVML_ERROR_NOT_SUPPORTED,
-                };
-                if ret == NVML_SUCCESS {
-                    init_ok.store(true, Ordering::SeqCst);
-                    if all_awake {
-                        let mut count: c_uint = 0;
-                        if fn_device_get_count(&mut count) == NVML_SUCCESS && count > 0 {
-                            device_count.store(count, Ordering::SeqCst);
-                        }
+            if (all_awake || (is_bdf_capable && any_awake)) && fn_init() == NVML_SUCCESS {
+                init_ok.store(true, Ordering::SeqCst);
+                if all_awake {
+                    let mut count: c_uint = 0;
+                    if fn_device_get_count(&mut count) == NVML_SUCCESS && count > 0 {
+                        device_count.store(count, Ordering::SeqCst);
                     }
                 }
             }
@@ -1050,7 +1033,6 @@ impl NvmlWrapper {
                 static_metadata: Mutex::new(HashMap::new()),
                 static_metadata_epoch: AtomicU64::new(0),
                 fn_init,
-                fn_init_with_flags,
                 fn_shutdown,
                 fn_device_get_count,
                 fn_device_get_handle_by_index,
@@ -1194,34 +1176,11 @@ impl NvmlWrapper {
                 index_only_verified = true;
             }
 
-            let mut all_awake: Option<bool> = None;
-
             if !self.init_ok.load(Ordering::SeqCst) {
-                let ret = match self.fn_init_with_flags {
-                    Some(init_with_flags) => {
-                        let flags_ret = unsafe { init_with_flags(NVML_INIT_FLAG_NO_ATTACH) };
-                        if flags_ret == NVML_ERROR_NOT_SUPPORTED {
-                            let awake = *all_awake
-                                .get_or_insert_with(|| self.power_guard.are_all_dgpus_awake());
-                            if awake {
-                                unsafe { (self.fn_init)() }
-                            } else {
-                                return Err(NvmlError::GpuSuspended);
-                            }
-                        } else {
-                            flags_ret
-                        }
-                    }
-                    None => {
-                        let awake = *all_awake
-                            .get_or_insert_with(|| self.power_guard.are_all_dgpus_awake());
-                        if awake {
-                            unsafe { (self.fn_init)() }
-                        } else {
-                            return Err(NvmlError::GpuSuspended);
-                        }
-                    }
-                };
+                if !is_bdf_capable && !self.power_guard.are_all_dgpus_awake() {
+                    return Err(NvmlError::GpuSuspended);
+                }
+                let ret = unsafe { (self.fn_init)() };
                 if ret != NVML_SUCCESS {
                     return Err(NvmlError::NvmlCall(ret));
                 }
@@ -1229,7 +1188,7 @@ impl NvmlWrapper {
             }
 
             if self.device_count.load(Ordering::SeqCst) == 0 {
-                if *all_awake.get_or_insert_with(|| self.power_guard.are_all_dgpus_awake()) {
+                if self.power_guard.are_all_dgpus_awake() {
                     unsafe {
                         let mut count: c_uint = 0;
                         let count_ret = (self.fn_device_get_count)(&mut count);
@@ -2158,15 +2117,19 @@ mod tests {
         }
 
         #[test]
-        fn init_with_flags_no_attach_avoids_waking_suspended_sibling() {
+        fn lazy_init_v2_avoids_no_attach_and_skips_enumeration_with_suspended_sibling() {
             let tmp = tempfile::tempdir().unwrap();
             let log_path = tmp.path().join("events.log");
             let log_str = log_path.to_str().unwrap();
 
+            // Realistic NVIDIA libnvidia-ml.so.1 mock:
+            // under NVML_INIT_FLAG_NO_ATTACH (flags == 2), count=0 and byPciBusId returns NOT_FOUND (6).
             let c_src = format!(
                 r#"
 #include <stdio.h>
 #include <string.h>
+
+static int no_attach_active = 0;
 
 static void log_event(const char *ev) {{
     FILE *f = fopen("{log_str}", "a");
@@ -2183,27 +2146,32 @@ unsigned int nvmlInitWithFlags(unsigned int flags) {{
     char buf[64];
     snprintf(buf, sizeof(buf), "init_flags:%u", flags);
     log_event(buf);
+    no_attach_active = (flags == 2);
     return 0;
 }}
 unsigned int nvmlInit_v2(void) {{
     log_event("init_v2");
+    no_attach_active = 0;
     return 0;
 }}
 unsigned int nvmlShutdown(void) {{
     log_event("shutdown");
+    no_attach_active = 0;
     return 0;
 }}
 unsigned int nvmlDeviceGetCount_v2(unsigned int *count) {{
     log_event("get_count");
-    *count = 2;
+    *count = no_attach_active ? 0 : 2;
     return 0;
 }}
 unsigned int nvmlDeviceGetHandleByIndex_v2(unsigned int idx, void **dev) {{
+    if (no_attach_active) return 6;
     *dev = (void *)(unsigned long)(idx + 1);
     return 0;
 }}
 unsigned int nvmlDeviceGetHandleByPciBusId_v2(const char *bdf, void **dev) {{
     (void)bdf;
+    if (no_attach_active) return 6; // NVML_ERROR_NOT_FOUND
     *dev = (void *)0x1;
     return 0;
 }}
@@ -2256,22 +2224,24 @@ unsigned int nvmlDeviceGetMemoryInfo(void *dev, nvmlMemory_t *mem) {{
             let so_path = compile_mock_so(tmp.path(), "nvml_no_attach", &c_src);
             let sysfs = tmp.path().join("pci");
             write_mock_gpu(&sysfs, "0000:01:00.0", "active");
-            write_mock_gpu(&sysfs, "0000:02:00.0", "suspended");
+            let sibling_status = write_mock_gpu(&sysfs, "0000:02:00.0", "suspended");
 
             let wrapper =
                 unsafe { NvmlWrapper::with_library_path(NvidiaPowerGuard::new(&sysfs), &so_path) }
                     .unwrap();
 
+            // BDF-capable drivers initialize lazily via nvmlInit_v2 without NVML_INIT_FLAG_NO_ATTACH
+            // and never call nvmlDeviceGetCount_v2 while a sibling GPU is suspended.
             let events_after_new = read_log_lines(&log_path);
             assert!(
-                events_after_new
-                    .iter()
-                    .any(|e| e == &format!("init_flags:{NVML_INIT_FLAG_NO_ATTACH}")),
-                "expected nvmlInitWithFlags(NVML_INIT_FLAG_NO_ATTACH), got {events_after_new:?}"
+                events_after_new.iter().any(|e| e == "init_v2"),
+                "expected lazy nvmlInit_v2 when at least one BDF GPU is active: {events_after_new:?}"
             );
             assert!(
-                !events_after_new.iter().any(|e| e == "init_v2"),
-                "nvmlInit_v2 must never be called when a sibling GPU is suspended: {events_after_new:?}"
+                !events_after_new
+                    .iter()
+                    .any(|e| e == &format!("init_flags:{NVML_INIT_FLAG_NO_ATTACH}")),
+                "must never call nvmlInitWithFlags(NVML_INIT_FLAG_NO_ATTACH): {events_after_new:?}"
             );
             assert!(
                 !events_after_new.iter().any(|e| e == "get_count"),
@@ -2285,20 +2255,40 @@ unsigned int nvmlDeviceGetMemoryInfo(void *dev, nvmlMemory_t *mem) {{
                 Err(NvmlError::GpuSuspended)
             ));
 
-            let events_after_query = read_log_lines(&log_path);
+            // When all GPUs are suspended at construction, neither init_v2 nor init_flags is called.
+            let log_all_suspended = tmp.path().join("events_suspended.log");
+            fs::write(&log_path, "").unwrap();
+            let sysfs_susp = tmp.path().join("pci_susp");
+            write_mock_gpu(&sysfs_susp, "0000:01:00.0", "suspended");
+            write_mock_gpu(&sysfs_susp, "0000:02:00.0", "suspended");
+            let wrapper_susp = unsafe {
+                NvmlWrapper::with_library_path(NvidiaPowerGuard::new(&sysfs_susp), &so_path)
+            }
+            .unwrap();
+            assert!(matches!(
+                wrapper_susp.get_telemetry_by_bdf("0000:01:00.0"),
+                Err(NvmlError::GpuSuspended)
+            ));
+            let susp_events = read_log_lines(&log_path);
             assert!(
-                !events_after_query.iter().any(|e| e == "init_v2"),
-                "nvmlInit_v2 must still never be called: {events_after_query:?}"
+                susp_events.is_empty(),
+                "must not call NVML init when all GPUs are suspended: {susp_events:?}"
             );
+            let _ = log_all_suspended;
+
+            // Once all siblings on `wrapper` wake up, telemetry still succeeds cleanly without NO_ATTACH.
+            fs::write(&sibling_status, "active").unwrap();
+            let tel2 = wrapper.get_telemetry_by_bdf("0000:02:00.0").unwrap();
+            assert_eq!(tel2.temperature_c, 55);
         }
 
         #[test]
-        fn fail_closed_when_init_with_flags_missing_and_sibling_suspended() {
+        fn index_only_driver_fails_closed_when_sibling_suspended() {
             let tmp = tempfile::tempdir().unwrap();
             let log_path = tmp.path().join("events.log");
             let log_str = log_path.to_str().unwrap();
 
-            // Mock NVML without nvmlInitWithFlags symbol
+            // Index-only mock NVML without nvmlDeviceGetHandleByPciBusId_v2
             let c_src = format!(
                 r#"
 #include <stdio.h>
@@ -2324,16 +2314,11 @@ unsigned int nvmlShutdown(void) {{
 }}
 unsigned int nvmlDeviceGetCount_v2(unsigned int *count) {{
     log_event("get_count");
-    *count = 2;
+    *count = 1;
     return 0;
 }}
 unsigned int nvmlDeviceGetHandleByIndex_v2(unsigned int idx, void **dev) {{
     *dev = (void *)(unsigned long)(idx + 1);
-    return 0;
-}}
-unsigned int nvmlDeviceGetHandleByPciBusId_v2(const char *bdf, void **dev) {{
-    (void)bdf;
-    *dev = (void *)0x1;
     return 0;
 }}
 unsigned int nvmlDeviceGetName(void *dev, char *name, unsigned int len) {{
@@ -2393,12 +2378,12 @@ unsigned int nvmlDeviceGetMemoryInfo(void *dev, nvmlMemory_t *mem) {{
 
             assert!(
                 read_log_lines(&log_path).is_empty(),
-                "must not eagerly call nvmlInit_v2 when fn_init_with_flags is None and a sibling is suspended"
+                "must not eagerly call nvmlInit_v2 on index-only driver while sibling is suspended"
             );
 
             // Must fail closed with GpuSuspended rather than waking the sleeping sibling
             assert!(matches!(
-                wrapper.get_telemetry_by_bdf("0000:01:00.0"),
+                wrapper.get_telemetry(0),
                 Err(NvmlError::GpuSuspended)
             ));
             assert!(
@@ -2406,14 +2391,14 @@ unsigned int nvmlDeviceGetMemoryInfo(void *dev, nvmlMemory_t *mem) {{
                 "must not call nvmlInit_v2 on query while sibling is suspended"
             );
 
-            // Once all GPUs are awake, fallback to nvmlInit_v2 is allowed and succeeds
-            fs::write(&sibling_status, "active").unwrap();
-            let tel = wrapper.get_telemetry_by_bdf("0000:01:00.0").unwrap();
+            // Once all GPUs are awake (and singleton), nvmlInit_v2 is allowed and succeeds
+            fs::remove_dir_all(sibling_status.parent().unwrap().parent().unwrap()).unwrap();
+            let tel = wrapper.get_telemetry(0).unwrap();
             assert_eq!(tel.temperature_c, 61);
             let events = read_log_lines(&log_path);
             assert!(
                 events.iter().any(|e| e == "init_v2"),
-                "expected fallback to nvmlInit_v2 once all GPUs are awake: {events:?}"
+                "expected nvmlInit_v2 once index-only singleton is awake: {events:?}"
             );
         }
 
@@ -2646,10 +2631,8 @@ unsigned int nvmlDeviceGetMemoryInfo(void *dev, nvmlMemory_t *mem) {{
             assert_eq!(wrapper.device_count(), 1);
             let reinit_events = read_log_lines(&log_path);
             assert!(
-                reinit_events
-                    .iter()
-                    .any(|e| e == &format!("init_flags:{NVML_INIT_FLAG_NO_ATTACH}")),
-                "expected clean re-init via nvmlInitWithFlags: {reinit_events:?}"
+                reinit_events.iter().any(|e| e == "init_v2"),
+                "expected clean re-init via nvmlInit_v2: {reinit_events:?}"
             );
             assert!(
                 reinit_events.iter().any(|e| e == "get_name"),

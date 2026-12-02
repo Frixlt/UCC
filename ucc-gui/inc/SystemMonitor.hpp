@@ -41,6 +41,7 @@ class SystemMonitor : public QObject
   Q_PROPERTY( QString cpuFrequency READ cpuFrequency NOTIFY cpuFrequencyChanged )
   Q_PROPERTY( QString cpuPower READ cpuPower NOTIFY cpuPowerChanged )
   Q_PROPERTY( QString gpuTemp READ gpuTemp NOTIFY gpuTempChanged )
+  Q_PROPERTY( QString gpuFanTemp READ gpuFanTemp NOTIFY gpuFanTempChanged )
   Q_PROPERTY( QString gpuFrequency READ gpuFrequency NOTIFY gpuFrequencyChanged )
   Q_PROPERTY( QString gpuPower READ gpuPower NOTIFY gpuPowerChanged )
   Q_PROPERTY( QString iGpuFrequency READ iGpuFrequency NOTIFY iGpuFrequencyChanged )
@@ -77,6 +78,7 @@ public:
   QString cpuFrequency() const { return m_cpuFrequency; }
   QString cpuPower() const { return m_cpuPower; }
   QString gpuTemp() const { return m_gpuTemp; }
+  QString gpuFanTemp() const { return m_gpuFanTemp; }
   QString gpuFrequency() const { return m_gpuFrequency; }
   QString gpuPower() const { return m_gpuPower; }
   QString iGpuFrequency() const { return m_iGpuFrequency; }
@@ -123,6 +125,7 @@ signals:
   void cpuFrequencyChanged();
   void cpuPowerChanged();
   void gpuTempChanged();
+  void gpuFanTempChanged();
   void gpuFrequencyChanged();
   void gpuPowerChanged();
   void iGpuFrequencyChanged();
@@ -164,6 +167,7 @@ private:
   QString m_cpuFrequency = "--";
   QString m_cpuPower = "--";
   QString m_gpuTemp = "--";
+  QString m_gpuFanTemp = "--";
   QString m_gpuFrequency = "--";
   QString m_gpuPower = "--";
   QString m_iGpuFrequency = "--";
