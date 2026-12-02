@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Build binary Arch Linux packages (ucc-rusted, uwcc-dkms) and assemble a static
-# pacman repository layout suitable for GitHub Pages deployment.
+# Build binary Arch Linux packages (ucc-rusted, uwcc-dkms), sign artifacts,
+# and assemble a static pacman repository layout for GitHub Pages.
 
 set -euo pipefail
 
+MODE="all"
+ALLOW_UNSIGNED=0
 VERSION=""
 TARBALL=""
 PKGBUILD_PATH=""
@@ -15,14 +17,25 @@ PAGES_URL="https://frixlt.github.io/UCC"
 
 usage() {
   cat <<'EOF'
-Usage: build_arch_repo.sh --version <ver> --tarball <tar.gz> --pkgbuild <PKGBUILD> \
-                          --install <ucc.install> --out-dir <dir> \
-                          [--repo-url <url>] [--pages-url <url>]
+Usage:
+  build_arch_repo.sh [--mode all|build-only|sign-packages|index-db|finalize-signed]
+                     [--allow-unsigned]
+                     [--version <ver>] [--tarball <tar.gz>]
+                     [--pkgbuild <PKGBUILD>] [--install <ucc.install>]
+                     --out-dir <dir> [--repo-url <url>] [--pages-url <url>]
 EOF
 }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --mode)
+      MODE="${2:?missing value for --mode}"
+      shift 2
+      ;;
+    --allow-unsigned)
+      ALLOW_UNSIGNED=1
+      shift
+      ;;
     --version)
       VERSION="${2:?missing value for --version}"
       shift 2
@@ -63,107 +76,88 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-for req_var in VERSION TARBALL PKGBUILD_PATH INSTALL_PATH OUT_DIR; do
-  if [[ -z "${!req_var}" ]]; then
-    echo "ERROR: missing required argument for ${req_var}" >&2
+case "$MODE" in
+  all|build-only|sign-packages|index-db|finalize-signed)
+    ;;
+  *)
+    echo "ERROR: unsupported --mode '$MODE'" >&2
     usage >&2
     exit 2
-  fi
-done
+    ;;
+esac
 
-for req_file in "$TARBALL" "$PKGBUILD_PATH" "$INSTALL_PATH"; do
-  if [[ ! -f "$req_file" ]]; then
-    echo "ERROR: input file not found: $req_file" >&2
-    exit 1
-  fi
-done
+if [[ "$ALLOW_UNSIGNED" -eq 1 && "$MODE" != "all" ]]; then
+  echo "ERROR: --allow-unsigned is only valid with --mode all" >&2
+  exit 2
+fi
 
-TARBALL="$(readlink -f "$TARBALL")"
-PKGBUILD_PATH="$(readlink -f "$PKGBUILD_PATH")"
-INSTALL_PATH="$(readlink -f "$INSTALL_PATH")"
+if [[ -z "$OUT_DIR" ]]; then
+  echo "ERROR: missing required argument for --out-dir" >&2
+  usage >&2
+  exit 2
+fi
+
 mkdir -p "$OUT_DIR"
 OUT_DIR="$(readlink -f "$OUT_DIR")"
-
+ARCH_OUT_DIR="${OUT_DIR}/arch/x86_64"
 REPO_URL="${REPO_URL%/}"
 PAGES_URL="${PAGES_URL%/}"
 
 WORK_DIR="/tmp/ucc-arch-build"
 GPG_TMP=""
+PASS_FILE=""
+GPG_FPR=""
+
 cleanup() {
+  if [[ -n "$PASS_FILE" && -f "$PASS_FILE" ]]; then
+    rm -f "$PASS_FILE"
+  fi
   if [[ -n "$GPG_TMP" && -d "$GPG_TMP" ]]; then
     GNUPGHOME="$GPG_TMP" gpgconf --kill gpg-agent >/dev/null 2>&1 || true
     rm -rf "$GPG_TMP"
   fi
-  rm -rf "$WORK_DIR"
+  if [[ "$MODE" == "all" || "$MODE" == "build-only" ]]; then
+    rm -rf "$WORK_DIR"
+  fi
 }
 trap cleanup EXIT
 
-if ! id -u builder >/dev/null 2>&1; then
-  useradd -m -s /bin/bash builder
-fi
+require_build_inputs() {
+  local req_var
+  for req_var in VERSION TARBALL PKGBUILD_PATH INSTALL_PATH; do
+    if [[ -z "${!req_var}" ]]; then
+      echo "ERROR: missing required argument for ${req_var} in mode ${MODE}" >&2
+      usage >&2
+      exit 2
+    fi
+  done
 
-rm -rf "$WORK_DIR"
-mkdir -p \
-  "${WORK_DIR}/ucc-rusted" \
-  "${WORK_DIR}/src" \
-  "${WORK_DIR}/pkgs/ucc-rusted" \
-  "${WORK_DIR}/pkgs/uwcc-dkms"
+  local req_file
+  for req_file in "$TARBALL" "$PKGBUILD_PATH" "$INSTALL_PATH"; do
+    if [[ ! -f "$req_file" ]]; then
+      echo "ERROR: input file not found: $req_file" >&2
+      exit 1
+    fi
+  done
 
-cp "$PKGBUILD_PATH" "${WORK_DIR}/ucc-rusted/PKGBUILD"
-cp "$INSTALL_PATH" "${WORK_DIR}/ucc-rusted/ucc.install"
-cp "$TARBALL" "${WORK_DIR}/ucc-rusted/ucc-${VERSION}.tar.gz"
-tar -xzf "$TARBALL" -C "${WORK_DIR}/src"
+  TARBALL="$(readlink -f "$TARBALL")"
+  PKGBUILD_PATH="$(readlink -f "$PKGBUILD_PATH")"
+  INSTALL_PATH="$(readlink -f "$INSTALL_PATH")"
+}
 
-chown -R builder:builder "$WORK_DIR"
-
-echo "==> Building ucc-rusted ${VERSION} inside clean Arch builder environment"
-su -s /bin/bash builder -c \
-  "cd '${WORK_DIR}/ucc-rusted' && unset PKGDEST DESTDIR && PKGDEST='${WORK_DIR}/pkgs/ucc-rusted' makepkg --noconfirm"
-
-DKMS_DIR="${WORK_DIR}/src/ucc-${VERSION}/kernel/uwcc-rs/packaging/arch"
-if [[ ! -f "${DKMS_DIR}/PKGBUILD" ]]; then
-  echo "ERROR: uwcc-dkms PKGBUILD not found in unpacked tarball at ${DKMS_DIR}" >&2
-  exit 1
-fi
-
-echo "==> Building uwcc-dkms ${VERSION} from unpacked tarball"
-su -s /bin/bash builder -c \
-  "cd '${DKMS_DIR}' && unset PKGDEST DESTDIR && PKGDEST='${WORK_DIR}/pkgs/uwcc-dkms' makepkg --noconfirm --nodeps"
-
-ARCH_OUT_DIR="${OUT_DIR}/arch/x86_64"
-mkdir -p "$ARCH_OUT_DIR"
-rm -f "${ARCH_OUT_DIR}"/*.pkg.tar.zst "${ARCH_OUT_DIR}"/*.pkg.tar.zst.sig \
-  "${ARCH_OUT_DIR}/ucc-rusted.db"* "${ARCH_OUT_DIR}/ucc-rusted.files"*
-
-shopt -s nullglob
-copied_main=0
-for pkg in "${WORK_DIR}/pkgs/ucc-rusted"/ucc-rusted-*.pkg.tar.zst; do
-  if [[ "$pkg" == *-debug-*.pkg.tar.zst ]]; then
-    continue
+require_gpg_key() {
+  if [[ -z "${ARCH_REPO_GPG_KEY:-}" ]]; then
+    echo "ERROR: ARCH_REPO_GPG_KEY secret is required (unsigned fallback is disabled)" >&2
+    exit 1
   fi
-  cp "$pkg" "$ARCH_OUT_DIR/"
-  copied_main=$((copied_main + 1))
-done
+}
 
-copied_dkms=0
-for pkg in "${WORK_DIR}/pkgs/uwcc-dkms"/uwcc-dkms-*.pkg.tar.zst; do
-  if [[ "$pkg" == *-debug-*.pkg.tar.zst ]]; then
-    continue
+setup_gpg_home() {
+  require_gpg_key
+  if [[ -n "$GPG_TMP" && -d "$GPG_TMP" ]]; then
+    return 0
   fi
-  cp "$pkg" "$ARCH_OUT_DIR/"
-  copied_dkms=$((copied_dkms + 1))
-done
-shopt -u nullglob
 
-if [[ "$copied_main" -eq 0 || "$copied_dkms" -eq 0 ]]; then
-  echo "ERROR: expected both ucc-rusted (${copied_main}) and uwcc-dkms (${copied_dkms}) packages" >&2
-  exit 1
-fi
-
-SIGNED=0
-GPG_FPR=""
-if [[ -n "${ARCH_REPO_GPG_KEY:-}" ]]; then
-  echo "==> Signing Arch packages and pacman database"
   GPG_TMP="$(mktemp -d)"
   chmod 700 "$GPG_TMP"
   cat > "${GPG_TMP}/gpg.conf" <<'EOF'
@@ -173,7 +167,6 @@ pinentry-mode loopback
 EOF
   cat > "${GPG_TMP}/gpg-agent.conf" <<'EOF'
 allow-loopback-pinentry
-allow-preset-passphrase
 default-cache-ttl 3600
 max-cache-ttl 3600
 EOF
@@ -188,76 +181,223 @@ EOF
   fi
 
   if [[ -n "${ARCH_REPO_GPG_PASSPHRASE:-}" ]]; then
-    if [[ ! -x /usr/lib/gnupg/gpg-preset-passphrase ]]; then
-      echo "ERROR: /usr/lib/gnupg/gpg-preset-passphrase not found" >&2
-      exit 1
+    PASS_FILE="${GPG_TMP}/passphrase"
+    umask 077
+    printf '%s' "$ARCH_REPO_GPG_PASSPHRASE" > "$PASS_FILE"
+    chmod 600 "$PASS_FILE"
+  fi
+}
+
+gpg_detach_sign() {
+  local target_file="$1"
+  local gpg_args=(
+    --batch
+    --yes
+    --no-armor
+    --pinentry-mode loopback
+    --detach-sign
+    --local-user "$GPG_FPR"
+  )
+  if [[ -n "$PASS_FILE" ]]; then
+    gpg_args+=(--passphrase-file "$PASS_FILE")
+  fi
+  gpg "${gpg_args[@]}" --output "${target_file}.sig" "$target_file"
+}
+
+export_public_key() {
+  mkdir -p "$ARCH_OUT_DIR"
+  gpg --armor --export "$GPG_FPR" > "${OUT_DIR}/ucc-rusted.gpg"
+  cp "${OUT_DIR}/ucc-rusted.gpg" "${ARCH_OUT_DIR}/ucc-rusted.gpg"
+  printf '%s\n' "$GPG_FPR" > "${ARCH_OUT_DIR}/KEY_FINGERPRINT.txt"
+}
+
+run_build_only() {
+  require_build_inputs
+
+  if ! id -u builder >/dev/null 2>&1; then
+    useradd -m -s /bin/bash builder
+  fi
+
+  rm -rf "$WORK_DIR"
+  mkdir -p \
+    "${WORK_DIR}/ucc-rusted" \
+    "${WORK_DIR}/src" \
+    "${WORK_DIR}/pkgs/ucc-rusted" \
+    "${WORK_DIR}/pkgs/uwcc-dkms"
+
+  cp "$PKGBUILD_PATH" "${WORK_DIR}/ucc-rusted/PKGBUILD"
+  cp "$INSTALL_PATH" "${WORK_DIR}/ucc-rusted/ucc.install"
+  cp "$TARBALL" "${WORK_DIR}/ucc-rusted/ucc-${VERSION}.tar.gz"
+  tar -xzf "$TARBALL" -C "${WORK_DIR}/src"
+
+  chown -R builder:builder "$WORK_DIR"
+
+  echo "==> Building ucc-rusted ${VERSION} inside clean Arch builder environment"
+  su -s /bin/bash builder -c \
+    "cd '${WORK_DIR}/ucc-rusted' && unset PKGDEST DESTDIR && PKGDEST='${WORK_DIR}/pkgs/ucc-rusted' makepkg --noconfirm"
+
+  local dkms_dir="${WORK_DIR}/src/ucc-${VERSION}/kernel/uwcc-rs/packaging/arch"
+  if [[ ! -f "${dkms_dir}/PKGBUILD" ]]; then
+    echo "ERROR: uwcc-dkms PKGBUILD not found in unpacked tarball at ${dkms_dir}" >&2
+    exit 1
+  fi
+
+  echo "==> Building uwcc-dkms ${VERSION} from unpacked tarball"
+  su -s /bin/bash builder -c \
+    "cd '${dkms_dir}' && unset PKGDEST DESTDIR && PKGDEST='${WORK_DIR}/pkgs/uwcc-dkms' makepkg --noconfirm --nodeps"
+
+  mkdir -p "$ARCH_OUT_DIR"
+  rm -f "${ARCH_OUT_DIR}"/*.pkg.tar.zst "${ARCH_OUT_DIR}"/*.pkg.tar.zst.sig \
+    "${ARCH_OUT_DIR}/ucc-rusted.db"* "${ARCH_OUT_DIR}/ucc-rusted.files"* \
+    "${ARCH_OUT_DIR}/SHA256SUMS" "${ARCH_OUT_DIR}/VERSION.txt" \
+    "${ARCH_OUT_DIR}/KEY_FINGERPRINT.txt" "${ARCH_OUT_DIR}/ucc-rusted.gpg" \
+    "${OUT_DIR}/ucc-rusted.gpg"
+
+  shopt -s nullglob
+  local copied_main=0
+  local pkg
+  for pkg in "${WORK_DIR}/pkgs/ucc-rusted"/ucc-rusted-*.pkg.tar.zst; do
+    if [[ "$pkg" == *-debug-*.pkg.tar.zst ]]; then
+      continue
     fi
-    while IFS= read -r grip; do
-      [[ -n "$grip" ]] || continue
-      printf '%s\n' "$ARCH_REPO_GPG_PASSPHRASE" | /usr/lib/gnupg/gpg-preset-passphrase --preset "$grip"
-    done < <(gpg --list-secret-keys --with-colons | awk -F: '$1=="grp"{print $10}')
+    cp "$pkg" "$ARCH_OUT_DIR/"
+    copied_main=$((copied_main + 1))
+  done
+
+  local copied_dkms=0
+  for pkg in "${WORK_DIR}/pkgs/uwcc-dkms"/uwcc-dkms-*.pkg.tar.zst; do
+    if [[ "$pkg" == *-debug-*.pkg.tar.zst ]]; then
+      continue
+    fi
+    cp "$pkg" "$ARCH_OUT_DIR/"
+    copied_dkms=$((copied_dkms + 1))
+  done
+  shopt -u nullglob
+
+  if [[ "$copied_main" -eq 0 || "$copied_dkms" -eq 0 ]]; then
+    echo "ERROR: expected both ucc-rusted (${copied_main}) and uwcc-dkms (${copied_dkms}) packages" >&2
+    exit 1
+  fi
+
+  printf '%s\n' "$VERSION" > "${ARCH_OUT_DIR}/VERSION.txt"
+  (
+    cd "$ARCH_OUT_DIR"
+    sha256sum ./*.pkg.tar.zst > SHA256SUMS
+  )
+  chmod -R a+rX "$OUT_DIR"
+  ls -la "$ARCH_OUT_DIR"
+}
+
+run_sign_packages() {
+  if [[ ! -d "$ARCH_OUT_DIR" ]]; then
+    echo "ERROR: Arch package output directory not found: $ARCH_OUT_DIR" >&2
+    exit 1
+  fi
+
+  setup_gpg_home
+
+  shopt -s nullglob
+  local pkgs=("${ARCH_OUT_DIR}"/*.pkg.tar.zst)
+  shopt -u nullglob
+  if [[ "${#pkgs[@]}" -eq 0 ]]; then
+    echo "ERROR: no .pkg.tar.zst packages found in ${ARCH_OUT_DIR}" >&2
+    exit 1
+  fi
+
+  echo "==> Signing Arch binary packages (${#pkgs[@]}) with key ${GPG_FPR}"
+  rm -f "${ARCH_OUT_DIR}"/*.pkg.tar.zst.sig
+  (
+    cd "$ARCH_OUT_DIR"
+    local pkg
+    for pkg in ./*.pkg.tar.zst; do
+      gpg_detach_sign "$pkg"
+      gpg --batch --verify "${pkg}.sig" "$pkg"
+    done
+  )
+
+  export_public_key
+  chmod -R a+rX "$OUT_DIR"
+  ls -la "$ARCH_OUT_DIR"
+}
+
+run_index_db() {
+  if [[ ! -d "$ARCH_OUT_DIR" ]]; then
+    echo "ERROR: Arch package output directory not found: $ARCH_OUT_DIR" >&2
+    exit 1
   fi
 
   (
     cd "$ARCH_OUT_DIR"
     shopt -s nullglob
-    for pkg in ./*.pkg.tar.zst; do
-      gpg --batch --yes --pinentry-mode loopback --detach-sign --use-agent --local-user "$GPG_FPR" "$pkg"
-    done
-    repo-add --sign --key "$GPG_FPR" ucc-rusted.db.tar.gz ./*.pkg.tar.zst
-  )
-
-  gpg --armor --export "$GPG_FPR" > "${OUT_DIR}/ucc-rusted.gpg"
-  cp "${OUT_DIR}/ucc-rusted.gpg" "${ARCH_OUT_DIR}/ucc-rusted.gpg"
-  printf '%s\n' "$GPG_FPR" > "${ARCH_OUT_DIR}/KEY_FINGERPRINT.txt"
-  SIGNED=1
-else
-  echo "==> Assembling unsigned pacman database (ARCH_REPO_GPG_KEY not set)"
-  (
-    cd "$ARCH_OUT_DIR"
-    repo-add ucc-rusted.db.tar.gz ./*.pkg.tar.zst
-  )
-fi
-
-# GitHub Pages does not serve pacman symlinks reliably; materialize .db/.files as regular files.
-(
-  cd "$ARCH_OUT_DIR"
-  for link_name in ucc-rusted.db ucc-rusted.files ucc-rusted.db.sig ucc-rusted.files.sig; do
-    if [[ -L "$link_name" ]]; then
-      target_file="$(readlink -f "$link_name")"
-      rm -f "$link_name"
-      cp "$target_file" "$link_name"
+    local pkgs=(./*.pkg.tar.zst)
+    shopt -u nullglob
+    if [[ "${#pkgs[@]}" -eq 0 ]]; then
+      echo "ERROR: no .pkg.tar.zst packages found in ${ARCH_OUT_DIR}" >&2
+      exit 1
     fi
-  done
-  sha256sum ./*.pkg.tar.zst > SHA256SUMS
-)
 
-touch "${OUT_DIR}/.nojekyll"
+    rm -f ucc-rusted.db* ucc-rusted.files*
+    if repo-add --help 2>&1 | grep -q -- '--include-sigs'; then
+      repo-add --include-sigs ucc-rusted.db.tar.gz "${pkgs[@]}"
+    else
+      repo-add ucc-rusted.db.tar.gz "${pkgs[@]}"
+    fi
 
-if [[ "$SIGNED" -eq 1 ]]; then
-  SIG_SECTION="$(cat <<EOF
-<h3>1. Import repository GPG key</h3>
-<pre><code>curl -fsSL ${PAGES_URL}/ucc-rusted.gpg | sudo pacman-key --add -
+    # GitHub Pages does not serve pacman symlinks reliably; materialize regular files.
+    local link_name target_file
+    for link_name in ucc-rusted.db ucc-rusted.files; do
+      if [[ -L "$link_name" ]]; then
+        target_file="$(readlink -f "$link_name")"
+        rm -f "$link_name"
+        cp "$target_file" "$link_name"
+      fi
+    done
+
+    sha256sum ./*.pkg.tar.zst > SHA256SUMS
+  )
+  chmod -R a+rX "$OUT_DIR"
+  ls -la "$ARCH_OUT_DIR"
+}
+
+render_site_html() {
+  local signed_flag="$1"
+  local sig_section=""
+  local sha_pre=""
+  local release_base="${REPO_URL}/releases/download/v${VERSION}"
+  local release_page="${REPO_URL}/releases/tag/v${VERSION}"
+
+  if [[ -f "${ARCH_OUT_DIR}/SHA256SUMS" ]]; then
+    sha_pre="$(cat "${ARCH_OUT_DIR}/SHA256SUMS")"
+  fi
+
+  if [[ "$signed_flag" -eq 1 ]]; then
+    sig_section="$(cat <<EOF
+<h3>1. Download public key and verify its fingerprint out-of-band</h3>
+<p>Obtain <code>ucc-rusted.gpg</code> and <code>KEY_FINGERPRINT.txt</code> from <a href="${release_page}">GitHub Release v${VERSION}</a> before trusting the key in <code>pacman</code>:</p>
+<pre><code>curl -fsSLO ${release_base}/ucc-rusted.gpg
+curl -fsSL ${release_base}/KEY_FINGERPRINT.txt
+gpg --show-keys --with-fingerprint ucc-rusted.gpg
+sudo pacman-key --add ucc-rusted.gpg
 sudo pacman-key --lsign-key ${GPG_FPR}</code></pre>
 <h3>2. Add repository to <code>/etc/pacman.conf</code></h3>
 <pre><code>[ucc-rusted]
+SigLevel = Required
 Server = ${PAGES_URL}/arch/\$arch</code></pre>
 EOF
 )"
-else
-  SIG_SECTION="$(cat <<EOF
+  else
+    sig_section="$(cat <<EOF
 <h3>1. Add repository to <code>/etc/pacman.conf</code></h3>
-<p>Repository database is currently unsigned (<code>ARCH_REPO_GPG_KEY</code> secret not configured):</p>
+<p>Local unsigned staging repository (<code>--allow-unsigned</code>):</p>
 <pre><code>[ucc-rusted]
 SigLevel = Optional TrustAll
 Server = ${PAGES_URL}/arch/\$arch</code></pre>
 EOF
 )"
-fi
+  fi
 
-SHA_PRE="$(cat "${ARCH_OUT_DIR}/SHA256SUMS")"
-
-cat > "${OUT_DIR}/index.html" <<EOF
+  touch "${OUT_DIR}/.nojekyll"
+  cat > "${OUT_DIR}/index.html" <<EOF
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -273,16 +413,105 @@ cat > "${OUT_DIR}/index.html" <<EOF
 <body>
   <h1>ucc-rusted Arch Linux / CachyOS Repository</h1>
   <p>Automated binary repository for <a href="${REPO_URL}">${REPO_URL}</a> (release <code>v${VERSION}</code>).</p>
-  ${SIG_SECTION}
+  ${sig_section}
   <h3>Install &amp; update via pacman / yay</h3>
   <pre><code>sudo pacman -Syu ucc-rusted uwcc-dkms
 # subsequent updates:
 yay -Syu</code></pre>
   <h3>SHA-256 Checksums (<code>arch/x86_64/SHA256SUMS</code>)</h3>
-  <pre><code>${SHA_PRE}</code></pre>
+  <pre><code>${sha_pre}</code></pre>
 </body>
 </html>
 EOF
+}
 
-chmod -R a+rX "$OUT_DIR"
-ls -la "$ARCH_OUT_DIR"
+run_finalize_signed() {
+  if [[ -z "$VERSION" ]]; then
+    echo "ERROR: missing required argument --version for mode finalize-signed" >&2
+    usage >&2
+    exit 2
+  fi
+  if [[ ! -d "$ARCH_OUT_DIR" ]]; then
+    echo "ERROR: Arch package output directory not found: $ARCH_OUT_DIR" >&2
+    exit 1
+  fi
+
+  setup_gpg_home
+
+  (
+    cd "$ARCH_OUT_DIR"
+    local req
+    for req in ucc-rusted.db.tar.gz ucc-rusted.db ucc-rusted.files.tar.gz ucc-rusted.files; do
+      if [[ ! -s "$req" ]]; then
+        echo "ERROR: missing pacman database file '${req}' in ${ARCH_OUT_DIR}" >&2
+        exit 1
+      fi
+    done
+
+    gpg_detach_sign "ucc-rusted.db.tar.gz"
+    gpg_detach_sign "ucc-rusted.files.tar.gz"
+    cp "ucc-rusted.db.tar.gz.sig" "ucc-rusted.db.sig"
+    cp "ucc-rusted.files.tar.gz.sig" "ucc-rusted.files.sig"
+
+    shopt -s nullglob
+    local pkgs=(./*.pkg.tar.zst)
+    shopt -u nullglob
+    if [[ "${#pkgs[@]}" -eq 0 ]]; then
+      echo "ERROR: no .pkg.tar.zst packages found in ${ARCH_OUT_DIR}" >&2
+      exit 1
+    fi
+
+    local pkg
+    for pkg in "${pkgs[@]}"; do
+      if [[ ! -s "${pkg}.sig" ]]; then
+        echo "ERROR: missing package signature '${pkg}.sig'" >&2
+        exit 1
+      fi
+      gpg --batch --verify "${pkg}.sig" "$pkg"
+    done
+
+    gpg --batch --verify "ucc-rusted.db.tar.gz.sig" "ucc-rusted.db.tar.gz"
+    gpg --batch --verify "ucc-rusted.db.sig" "ucc-rusted.db"
+    gpg --batch --verify "ucc-rusted.files.tar.gz.sig" "ucc-rusted.files.tar.gz"
+    gpg --batch --verify "ucc-rusted.files.sig" "ucc-rusted.files"
+    sha256sum ./*.pkg.tar.zst > SHA256SUMS
+  )
+
+  export_public_key
+  printf '%s\n' "$VERSION" > "${ARCH_OUT_DIR}/VERSION.txt"
+  render_site_html 1
+  chmod -R a+rX "$OUT_DIR"
+  ls -la "$ARCH_OUT_DIR"
+}
+
+case "$MODE" in
+  build-only)
+    run_build_only
+    ;;
+  sign-packages)
+    run_sign_packages
+    ;;
+  index-db)
+    run_index_db
+    ;;
+  finalize-signed)
+    run_finalize_signed
+    ;;
+  all)
+    if [[ -z "${ARCH_REPO_GPG_KEY:-}" && "$ALLOW_UNSIGNED" -ne 1 ]]; then
+      echo "ERROR: ARCH_REPO_GPG_KEY secret is required (pass --allow-unsigned only for local unsigned testing)" >&2
+      exit 1
+    fi
+    run_build_only
+    if [[ -n "${ARCH_REPO_GPG_KEY:-}" ]]; then
+      run_sign_packages
+      run_index_db
+      run_finalize_signed
+    else
+      echo "::warning::Assembling unsigned pacman repository (--allow-unsigned)"
+      run_index_db
+      render_site_html 0
+      chmod -R a+rX "$OUT_DIR"
+    fi
+    ;;
+esac

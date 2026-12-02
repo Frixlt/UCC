@@ -303,12 +303,14 @@ jobs:
           fi
 
   arch-packages:
-    name: Build Arch Linux binary packages & pacman repo
+    name: Build Arch Linux binary packages (unsigned staging)
     needs: [dist]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
 
       - name: Download staged source archive and stamped PKGBUILD
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -316,10 +318,7 @@ jobs:
           name: source-dist
           path: release-assets
 
-      - name: Build Arch packages and pacman repo inside archlinux:base-devel
-        env:
-          ARCH_REPO_GPG_KEY: ${{ secrets.ARCH_REPO_GPG_KEY }}
-          ARCH_REPO_GPG_PASSPHRASE: ${{ secrets.ARCH_REPO_GPG_PASSPHRASE }}
+      - name: Build Arch packages inside archlinux:base-devel without secrets
         run: |
           set -euo pipefail
           VERSION="$(awk '/^\[workspace\.package\]/{f=1;next} /^\[/{f=0} f && /^version *=/{gsub(/.*version *= *"|".*/,""); print; exit}' Cargo.toml)"
@@ -332,8 +331,6 @@ jobs:
             -v "${GITHUB_WORKSPACE}:/repo:ro" \
             -v "${GITHUB_WORKSPACE}/release-assets:/assets:ro" \
             -v "${GITHUB_WORKSPACE}/arch-pages-site:/out" \
-            -e ARCH_REPO_GPG_KEY \
-            -e ARCH_REPO_GPG_PASSPHRASE \
             -e VERSION="$VERSION" \
             -e REPO_URL="https://github.com/${GITHUB_REPOSITORY}" \
             -e PAGES_URL="$PAGES_URL" \
@@ -342,8 +339,9 @@ jobs:
               sed -i "s/^#DisableSandbox/DisableSandbox/" /etc/pacman.conf || true
               pacman -Syu --noconfirm --needed \
                 base-devel cmake ninja pkgconf rust qt6-base qt6-charts \
-                systemd-libs dbus polkit hicolor-icon-theme libxcb dkms gnupg
+                systemd-libs dbus polkit hicolor-icon-theme libxcb dkms
               bash /repo/scripts/build_arch_repo.sh \
+                --mode build-only \
                 --version "$VERSION" \
                 --tarball "/assets/ucc-${VERSION}.tar.gz" \
                 --pkgbuild /assets/PKGBUILD \
@@ -353,28 +351,27 @@ jobs:
                 --pages-url "$PAGES_URL"
             '
 
-          if [ -z "${ARCH_REPO_GPG_KEY:-}" ]; then
-            echo "::notice::ARCH_REPO_GPG_KEY secret is not set; published Arch pacman repository is unsigned (SigLevel = Optional TrustAll)."
-          fi
-
-          test -s arch-pages-site/arch/x86_64/ucc-rusted.db
-          test -s arch-pages-site/arch/x86_64/ucc-rusted.files
+          test -s arch-pages-site/arch/x86_64/VERSION.txt
+          test -s arch-pages-site/arch/x86_64/SHA256SUMS
           compgen -G "arch-pages-site/arch/x86_64/ucc-rusted-*.pkg.tar.zst" >/dev/null
           compgen -G "arch-pages-site/arch/x86_64/uwcc-dkms-*.pkg.tar.zst" >/dev/null
 
-      - name: Upload Arch pacman repository artifact
+      - name: Upload unsigned Arch Linux package artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: arch-pacman-repo
+          name: arch-packages-unsigned
           if-no-files-found: error
           path: arch-pages-site
 
   publish-arch-repo:
-    name: Deploy Arch pacman repository to GitHub Pages
+    name: Sign & deploy Arch pacman repository to GitHub Pages
     needs: [publish, arch-packages]
-    if: always() && needs.arch-packages.result == 'success' && ((github.ref_type == 'tag' && needs.publish.result == 'success') || (github.event_name == 'workflow_dispatch' && inputs.publish_arch_repo && github.ref == 'refs/heads/main'))
+    if: always() && needs.arch-packages.result == 'success' && ((github.event_name == 'push' && github.ref_type == 'tag' && needs.publish.result == 'success') || (github.event_name == 'workflow_dispatch' && inputs.publish_arch_repo && github.ref == 'refs/heads/main'))
+    concurrency:
+      group: arch-pacman-pages
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     permissions:
       contents: write
       pages: write
@@ -383,11 +380,128 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - name: Download Arch pacman repository site artifact
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Download unsigned Arch package artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: arch-pacman-repo
+          name: arch-packages-unsigned
           path: arch-pages-site
+
+      - name: Verify package version and enforce Pages channel freshness
+        run: |
+          set -euo pipefail
+          VERSION="$(awk '/^\[workspace\.package\]/{f=1;next} /^\[/{f=0} f && /^version *=/{gsub(/.*version *= *"|".*/,""); print; exit}' Cargo.toml)"
+          ARTIFACT_VERSION="$(tr -d '[:space:]' < arch-pages-site/arch/x86_64/VERSION.txt)"
+          if [ "$VERSION" != "$ARTIFACT_VERSION" ]; then
+            echo "Artifact VERSION.txt (${ARTIFACT_VERSION}) does not match Cargo.toml (${VERSION})" >&2
+            exit 1
+          fi
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            TAG_VERSION="${GITHUB_REF_NAME#v}"
+            if [ "$TAG_VERSION" != "$VERSION" ]; then
+              echo "Tag ${GITHUB_REF_NAME} (${TAG_VERSION}) does not match Cargo.toml (${VERSION})" >&2
+              exit 1
+            fi
+          fi
+
+          PAGES_OWNER="$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          PAGES_REPO="${GITHUB_REPOSITORY#*/}"
+          PAGES_URL="https://${PAGES_OWNER}.github.io/${PAGES_REPO}"
+          LIVE_VER_FILE="$(mktemp)"
+          trap 'rm -f "$LIVE_VER_FILE"' EXIT
+          HTTP_CODE="$(curl -sSL -o "$LIVE_VER_FILE" -w '%{http_code}' "${PAGES_URL}/arch/x86_64/VERSION.txt" || true)"
+          if [ "$HTTP_CODE" = "404" ]; then
+            echo "::notice::No existing VERSION.txt on Pages (initial deployment)"
+          elif [ "$HTTP_CODE" = "200" ]; then
+            LIVE_VERSION="$(tr -d '[:space:]' < "$LIVE_VER_FILE")"
+            if ! [[ "$LIVE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+              echo "Unexpected VERSION.txt format on Pages: '${LIVE_VERSION}'" >&2
+              exit 1
+            fi
+            if dpkg --compare-versions "${VERSION/-/\~}" lt "${LIVE_VERSION/-/\~}"; then
+              echo "Refusing channel downgrade: candidate ${VERSION} < live Pages ${LIVE_VERSION}" >&2
+              exit 1
+            fi
+            echo "Channel freshness OK: candidate ${VERSION} >= live ${LIVE_VERSION}"
+          else
+            echo "Failed to check Pages VERSION.txt freshness (HTTP ${HTTP_CODE})" >&2
+            exit 1
+          fi
+
+      - name: Sign Arch packages on protected ubuntu-24.04 host
+        env:
+          ARCH_REPO_GPG_KEY: ${{ secrets.ARCH_REPO_GPG_KEY }}
+          ARCH_REPO_GPG_PASSPHRASE: ${{ secrets.ARCH_REPO_GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          bash scripts/build_arch_repo.sh \
+            --mode sign-packages \
+            --out-dir arch-pages-site
+
+      - name: Assemble pacman database inside offline non-root container
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            --network=none \
+            --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -e TMPDIR=/tmp \
+            -v "${GITHUB_WORKSPACE}:/repo:ro" \
+            -v "${GITHUB_WORKSPACE}/arch-pages-site:/out" \
+            archlinux:base-devel \
+            bash /repo/scripts/build_arch_repo.sh \
+              --mode index-db \
+              --out-dir /out
+
+      - name: Sign pacman database, verify signatures & generate repository index
+        env:
+          ARCH_REPO_GPG_KEY: ${{ secrets.ARCH_REPO_GPG_KEY }}
+          ARCH_REPO_GPG_PASSPHRASE: ${{ secrets.ARCH_REPO_GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          VERSION="$(awk '/^\[workspace\.package\]/{f=1;next} /^\[/{f=0} f && /^version *=/{gsub(/.*version *= *"|".*/,""); print; exit}' Cargo.toml)"
+          PAGES_OWNER="$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          PAGES_REPO="${GITHUB_REPOSITORY#*/}"
+          PAGES_URL="https://${PAGES_OWNER}.github.io/${PAGES_REPO}"
+          bash scripts/build_arch_repo.sh \
+            --mode finalize-signed \
+            --version "$VERSION" \
+            --out-dir arch-pages-site \
+            --repo-url "https://github.com/${GITHUB_REPOSITORY}" \
+            --pages-url "$PAGES_URL"
+
+          for req in \
+            arch-pages-site/arch/x86_64/ucc-rusted.db \
+            arch-pages-site/arch/x86_64/ucc-rusted.db.sig \
+            arch-pages-site/arch/x86_64/ucc-rusted.files \
+            arch-pages-site/arch/x86_64/ucc-rusted.files.sig \
+            arch-pages-site/arch/x86_64/ucc-rusted.gpg \
+            arch-pages-site/arch/x86_64/KEY_FINGERPRINT.txt \
+            arch-pages-site/arch/x86_64/VERSION.txt; do
+            test -s "$req"
+          done
+
+      - name: Attach Arch Linux binary packages and signatures to GitHub Release
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          ASSETS=(
+            arch-pages-site/arch/x86_64/*.pkg.tar.zst
+            arch-pages-site/arch/x86_64/*.pkg.tar.zst.sig
+            arch-pages-site/arch/x86_64/ucc-rusted.gpg
+            arch-pages-site/arch/x86_64/KEY_FINGERPRINT.txt
+          )
+          for asset in "${ASSETS[@]}"; do
+            test -s "$asset"
+          done
+          gh release upload "$GITHUB_REF_NAME" "${ASSETS[@]}" --clobber
 
       - name: Configure GitHub Pages
         uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
@@ -402,20 +516,3 @@ jobs:
       - name: Deploy Arch pacman repository to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
-
-      - name: Attach Arch Linux binary packages to GitHub Release
-        if: github.ref_type == 'tag'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          ASSETS=(
-            arch-pages-site/arch/x86_64/*.pkg.tar.zst
-            arch-pages-site/arch/x86_64/*.pkg.tar.zst.sig
-          )
-          if [[ -f arch-pages-site/arch/x86_64/ucc-rusted.gpg ]]; then
-            ASSETS+=(arch-pages-site/arch/x86_64/ucc-rusted.gpg)
-          fi
-          gh release upload "$GITHUB_REF_NAME" "${ASSETS[@]}" --clobber

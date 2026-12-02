@@ -122,16 +122,25 @@ Repository and source releases: `https://github.com/Frixlt/UCC` (branch `main`).
 
 #### Binary Repository (pacman / yay)
 
-Prebuilt `ucc-rusted` and `uwcc-dkms` packages are published on every tagged release to GitHub Pages (`https://frixlt.github.io/UCC/arch/$arch`). Check `https://frixlt.github.io/UCC/` for the repository GPG fingerprint (if `ARCH_REPO_GPG_KEY` is configured) or `SigLevel` line:
+Signed binary packages `ucc-rusted` and `uwcc-dkms` are published on every tagged release to GitHub Pages (`https://frixlt.github.io/UCC/arch/$arch`). Before adding the repository, download `ucc-rusted.gpg` and `KEY_FINGERPRINT.txt` out-of-band from the [GitHub Release assets](https://github.com/Frixlt/UCC/releases/latest) and verify the key fingerprint matches before trusting it in `pacman`:
+
+```bash
+curl -fsSLO https://github.com/Frixlt/UCC/releases/latest/download/ucc-rusted.gpg
+curl -fsSLO https://github.com/Frixlt/UCC/releases/latest/download/KEY_FINGERPRINT.txt
+gpg --show-keys --with-fingerprint ucc-rusted.gpg
+cat KEY_FINGERPRINT.txt
+sudo pacman-key --add ucc-rusted.gpg
+sudo pacman-key --lsign-key "$(tr -d '[:space:]' < KEY_FINGERPRINT.txt)" # after comparing with gpg output above
+```
+
+Add the signed repository to `/etc/pacman.conf`:
 
 ```ini
 # /etc/pacman.conf
 [ucc-rusted]
-SigLevel = Optional TrustAll
+SigLevel = Required
 Server = https://frixlt.github.io/UCC/arch/$arch
 ```
-
-If repository signing is enabled, import and locally sign the public key (`curl -fsSL https://frixlt.github.io/UCC/ucc-rusted.gpg | sudo pacman-key --add - && sudo pacman-key --lsign-key <FINGERPRINT>`) and omit `SigLevel = Optional TrustAll`.
 
 ```bash
 sudo pacman -Syu ucc-rusted uwcc-dkms

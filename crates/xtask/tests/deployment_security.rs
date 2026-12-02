@@ -392,16 +392,43 @@ fn release_workflow_builds_and_publishes_arch_pacman_repo_to_pages() {
         arch_block.contains("needs: [dist]")
             && arch_block.contains("archlinux:base-devel")
             && arch_block.contains("scripts/build_arch_repo.sh")
-            && arch_block.contains("arch-pacman-repo"),
-        "release.yml arch-packages job must depend on dist and build packages via archlinux:base-devel"
+            && arch_block.contains("--mode build-only")
+            && arch_block.contains("arch-packages-unsigned"),
+        "release.yml arch-packages job must depend on dist and build unsigned packages via --mode build-only"
     );
     assert!(
-        pages_block.contains("pages: write")
+        !arch_block.contains("ARCH_REPO_GPG_KEY")
+            && !arch_block.contains("ARCH_REPO_GPG_PASSPHRASE")
+            && !arch_block.contains("secrets."),
+        "release.yml arch-packages job must not receive signing secrets"
+    );
+    assert!(
+        pages_block.contains("group: arch-pacman-pages")
+            && pages_block.contains("cancel-in-progress: false")
+            && pages_block.contains("github.event_name == 'push' && github.ref_type == 'tag'")
+            && pages_block.contains("--network=none")
+            && pages_block.contains("--mode sign-packages")
+            && pages_block.contains("--mode index-db")
+            && pages_block.contains("--mode finalize-signed")
+            && pages_block.contains("dpkg --compare-versions")
+            && pages_block.contains("KEY_FINGERPRINT.txt")
+            && !pages_block.contains("--allow-unsigned")
+            && pages_block.contains("pages: write")
             && pages_block.contains("id-token: write")
             && pages_block.contains("actions/configure-pages@")
             && pages_block.contains("actions/upload-pages-artifact@")
             && pages_block.contains("actions/deploy-pages@"),
-        "release.yml publish-arch-repo job must deploy arch-pacman-repo to GitHub Pages"
+        "release.yml publish-arch-repo job must enforce trigger/concurrency/freshness, host signing, offline db indexing, and Pages deploy"
+    );
+    let release_upload_pos = pages_block
+        .find("gh release upload")
+        .expect("publish-arch-repo must upload binary assets to GitHub Release");
+    let deploy_pages_pos = pages_block
+        .find("actions/deploy-pages@")
+        .expect("publish-arch-repo must deploy to GitHub Pages");
+    assert!(
+        release_upload_pos < deploy_pages_pos,
+        "release.yml publish-arch-repo must upload release binaries/signatures before deploying GitHub Pages"
     );
 
     let mut in_run = false;

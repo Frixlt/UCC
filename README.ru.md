@@ -140,16 +140,25 @@
 
 #### Бинарный репозиторий (pacman / yay)
 
-Готовые бинарные пакеты `ucc-rusted` и `uwcc-dkms` собираются и публикуются на каждом теговом релизе в GitHub Pages (`https://frixlt.github.io/UCC/arch/$arch`). Актуальный отпечаток ключа (если настроен секрет `ARCH_REPO_GPG_KEY`) или строка `SigLevel` публикуются на `https://frixlt.github.io/UCC/`:
+Подписанные бинарные пакеты `ucc-rusted` и `uwcc-dkms` собираются и публикуются на каждом теговом релизе в GitHub Pages (`https://frixlt.github.io/UCC/arch/$arch`). Перед подключением репозитория скачайте `ucc-rusted.gpg` и `KEY_FINGERPRINT.txt` независимо со страницы [релизов GitHub](https://github.com/Frixlt/UCC/releases/latest) и сверьте отпечаток ключа перед локальной подписью в `pacman`:
+
+```bash
+curl -fsSLO https://github.com/Frixlt/UCC/releases/latest/download/ucc-rusted.gpg
+curl -fsSLO https://github.com/Frixlt/UCC/releases/latest/download/KEY_FINGERPRINT.txt
+gpg --show-keys --with-fingerprint ucc-rusted.gpg
+cat KEY_FINGERPRINT.txt
+sudo pacman-key --add ucc-rusted.gpg
+sudo pacman-key --lsign-key "$(tr -d '[:space:]' < KEY_FINGERPRINT.txt)" # после сверки с выводом gpg выше
+```
+
+Добавьте подписанный репозиторий в `/etc/pacman.conf`:
 
 ```ini
 # /etc/pacman.conf
 [ucc-rusted]
-SigLevel = Optional TrustAll
+SigLevel = Required
 Server = https://frixlt.github.io/UCC/arch/$arch
 ```
-
-Если включена GPG-подпись репозитория, импортируйте и локально подпишите ключ (`curl -fsSL https://frixlt.github.io/UCC/ucc-rusted.gpg | sudo pacman-key --add - && sudo pacman-key --lsign-key <FINGERPRINT>`) и уберите строку `SigLevel = Optional TrustAll`.
 
 ```bash
 sudo pacman -Syu ucc-rusted uwcc-dkms
