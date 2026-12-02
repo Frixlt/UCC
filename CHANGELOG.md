@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.0.1 — 2026-12-02
+
+Хотфикс-релиз **ucc-rusted `1.0.1`** поверх `1.0.0` GA: исправлена из-коробочная сборка Arch Linux `makepkg -si`, падение `--release`-тестов, отображение температуры GPU на графике кривой кулера и обновлены зависимости (`nix 0.32`). Подробные заметки о релизе:
+[English](docs/releases/1.0.1.md) | [Русский](docs/releases/1.0.1.ru.md).
+
+- **Arch Linux `PKGBUILD` и релизный конвейер:** переход на `CARGO_ENCODED_RUSTFLAGS` (корректная сборка из путей с пробелами), запуск `cargo test --workspace --release` и `shellcheck PKGBUILD` в `release.yml`, автоматическая публикация артефактов и синхронизация `_release_sha256` после тега.
+- **Интеграционные тесты `--release`:** `ScopedSysfs::normalize()` с сохранением защиты от path traversal; все интеграционные тесты (`ucc-hardware`, `ucc-lighting`, `uccd`) переведены с `RealSysfs` на `ScopedSysfs` + добавлен контракт-тест против регрессий.
+- **NVML и GUI (`ucc-gui`):** убран флаг `NVML_INIT_FLAG_NO_ATTACH` и добавлен EC-фоллбэк `gpuFanTemp` для перекрестия кривой вентилятора GPU.
+- **Зависимости и CI:** миграция `nix 0.29 → 0.32` (`OwnedFd`/`BorrowedFd`/`AsFd` без ослабления `#![forbid(unsafe_code)]`), обновление группы Cargo-зависимостей (`clap`, `clap_complete`, `clap_mangen`, `ksni`) и GitHub Actions, группировка PR в `.github/dependabot.yml`.
+- **Дорожная карта `v1.3–v2.0`:** зафиксировано опциональное требование `V2.THERMAL.PID` (замкнутый RAPL-терморегулятор).
+
 ## 1.0.0 — 2026-12-01
 
 Первый стабильный релиз **ucc-rusted `1.0.0` GA** — полная миграция Uniwill
