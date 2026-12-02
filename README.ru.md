@@ -5,7 +5,7 @@
 [![Release](https://img.shields.io/github/v/release/Frixlt/UCC?include_prereleases&label=release)](https://github.com/Frixlt/UCC/releases)
 [![Downloads](https://img.shields.io/github/downloads/Frixlt/UCC/total?label=downloads)](https://github.com/Frixlt/UCC/releases)
 [![Stars](https://img.shields.io/github/stars/Frixlt/UCC?style=flat&label=stars)](https://github.com/Frixlt/UCC/stargazers)
-[![Версия: 1.0.0](https://img.shields.io/badge/version-1.0.0-brightgreen.svg)](CHANGELOG.md)
+[![Версия: 1.0.1](https://img.shields.io/badge/version-1.0.1-brightgreen.svg)](CHANGELOG.md)
 [![CI Build](https://img.shields.io/github/actions/workflow/status/Frixlt/UCC/build.yml?branch=main&label=CI%20Build)](https://github.com/Frixlt/UCC/actions/workflows/build.yml)
 [![Release Staging](https://img.shields.io/github/actions/workflow/status/Frixlt/UCC/release.yml?label=Release%20Staging)](https://github.com/Frixlt/UCC/actions/workflows/release.yml)
 [![Windows L1/L2](https://img.shields.io/github/actions/workflow/status/Frixlt/UCC/windows-check.yml?branch=main&label=Windows%20L1%2FL2)](https://github.com/Frixlt/UCC/actions/workflows/windows-check.yml)
@@ -16,7 +16,7 @@
 [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/17366/badge)](https://www.bestpractices.dev/projects/17366)
 [![Лицензия: GPL-3.0-or-later | Kernel GPL-2.0-only](https://img.shields.io/badge/license-GPL--3.0--or--later%20%7C%20Kernel%20GPL--2.0--only-blue.svg)](COPYING)
 
-**ucc-rusted `1.0.0`** — набор системного управления для ноутбуков Uniwill, Clevo, Mechrevo и TUXEDO (Linux-first `x86_64`, плюс порт Windows уровня L1/L2 в CI), перенесённый с C++ на Rust из Uniwill Control Center (`UCC`). Workspace из **10 крейтов Rust** (`MSRV 1.89`, закреплённый CI toolchain `1.99.1` в [`rust-toolchain.toml`](rust-toolchain.toml), edition `2021`) включает системный демон, аппаратные бэкенды (`/dev/uwcc`, `tuxedo-drivers`, sysfs, BlueZ, NVML), прямой USB HID-движок подсветки, CLI, SNI-трей, сессионный агент и утилиты сна/восстановления, а также встроенный драйвер ядра Rust-for-Linux (`kernel/uwcc-rs`, `GPL-2.0-only`). Окно настроек (`ucc-gui`) является автономным D-Bus-клиентом на `C++20 / Qt6` без зависимостей `KF6` и `QML` согласно `ADR-01`.
+**ucc-rusted `1.0.1`** — набор системного управления для ноутбуков Uniwill, Clevo, Mechrevo и TUXEDO (Linux-first `x86_64`, плюс порт Windows уровня L1/L2 в CI), перенесённый с C++ на Rust из Uniwill Control Center (`UCC`). Workspace из **10 крейтов Rust** (`MSRV 1.89`, закреплённый CI toolchain `1.99.1` в [`rust-toolchain.toml`](rust-toolchain.toml), edition `2021`) включает системный демон, аппаратные бэкенды (`/dev/uwcc`, `tuxedo-drivers`, sysfs, BlueZ, NVML), прямой USB HID-движок подсветки, CLI, SNI-трей, сессионный агент и утилиты сна/восстановления, а также встроенный драйвер ядра Rust-for-Linux (`kernel/uwcc-rs`, `GPL-2.0-only`). Окно настроек (`ucc-gui`) является автономным D-Bus-клиентом на `C++20 / Qt6` без зависимостей `KF6` и `QML` согласно `ADR-01`.
 
 <p align="center">
   <picture>
@@ -326,10 +326,11 @@ dbus-run-session -- cargo test --workspace --locked --offline --no-fail-fast
 | [`docs/TESTING.md`](docs/TESTING.md) | Тесты workspace (10 крейтов Rust / 27 CTest), `ldd`-инварианты `ucc-gui`, D-Bus interop, фикстуры аудита GUI |
 | [`docs/MIGRATION_AND_RECOVERY.md`](docs/MIGRATION_AND_RECOVERY.md) | Автономная миграция настроек, резервное копирование, откат, восстановление драйвера ядра |
 | [`docs/COMPARISON.md`](docs/COMPARISON.md) | Функциональное и архитектурное сравнение с `0.3.0`, upstream UCC Revorked (`eb98bfa`) и 6 утилитами |
+| [`docs/releases/1.0.1.ru.md`](docs/releases/1.0.1.ru.md) | Заметки о хотфикс-релизе `v1.0.1` ([EN](docs/releases/1.0.1.md)) |
 | [`docs/releases/1.0.0.ru.md`](docs/releases/1.0.0.ru.md) | Заметки о релизе `v1.0.0` GA ([EN](docs/releases/1.0.0.md)) |
 | [`docs/releases/1.0.0-rc2.ru.md`](docs/releases/1.0.0-rc2.ru.md) | Заметки о пре-релизе `v1.0.0-rc2` и сравнение `rc1` vs `rc2` ([EN](docs/releases/1.0.0-rc2.md)) |
 | [`docs/releases/1.0.0-rc1.ru.md`](docs/releases/1.0.0-rc1.ru.md) | Заметки о пре-релизе `v1.0.0-rc1` и сравнение `main (0.3.0)` vs `1.0.0-rc1` ([EN](docs/releases/1.0.0-rc1.md)) |
-| [`CHANGELOG.md`](CHANGELOG.md) | История релизов (`1.0.0`, `1.0.0-rc2`, `1.0.0-rc1`, `0.3.0`, upstream `0.2.0`) |
+| [`CHANGELOG.md`](CHANGELOG.md) | История релизов (`1.0.1`, `1.0.0`, `1.0.0-rc2`, `1.0.0-rc1`, `0.3.0`, upstream `0.2.0`) |
 | [`docs/AI_AGENT_GUIDE.md`](docs/AI_AGENT_GUIDE.md) | Навигация по кодовой базе, тестовые стенды и ограничения для автоматизированных агентов |
 | [`AGENTS.md`](AGENTS.md) | Правила коммитов, обязательные проверки Cargo, требования к фикстурам и привилегиям |
 

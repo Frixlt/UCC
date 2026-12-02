@@ -912,7 +912,7 @@ dependencies = [
 
 [[package]]
 name = "ucc-cli"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "clap",
  "clap_complete",
@@ -926,7 +926,7 @@ dependencies = [
 
 [[package]]
 name = "ucc-config"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "nix",
  "serde",
@@ -939,7 +939,7 @@ dependencies = [
 
 [[package]]
 name = "ucc-core"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -948,7 +948,7 @@ dependencies = [
 
 [[package]]
 name = "ucc-dbus"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -961,7 +961,7 @@ dependencies = [
 
 [[package]]
 name = "ucc-desktop"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "ksni",
  "nix",
@@ -977,7 +977,7 @@ dependencies = [
 
 [[package]]
 name = "ucc-hardware"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "libc",
  "libloading",
@@ -994,7 +994,7 @@ dependencies = [
 
 [[package]]
 name = "ucc-lighting"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "libc",
  "serde",
@@ -1007,7 +1007,7 @@ dependencies = [
 
 [[package]]
 name = "ucc-session-agent"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "nix",
  "serde_json",
@@ -1022,7 +1022,7 @@ dependencies = [
 
 [[package]]
 name = "uccd"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "nix",
  "serde",
@@ -1156,7 +1156,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "clap_complete",
  "serde",
