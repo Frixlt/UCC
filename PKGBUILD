@@ -25,7 +25,7 @@ install=ucc.install
 # Settings are created/imported locally, never shipped in the public package.
 # Release tarball checksum is populated by `cargo xtask release` (or overridden via UCC_TARBALL_SHA256).
 # Local source-tree builds set UCC_SOURCE_DIR=/path/to/UCC and bypass tarball download.
-_release_sha256='0000000000000000000000000000000000000000000000000000000000000000'
+_release_sha256='8a3d174456cad342fa064e9ea56e4d9de274986dd16fe998821baa951a605799'
 if [[ -n ${UCC_SOURCE_DIR:-} ]]; then
   source=()
   sha256sums=()
@@ -34,6 +34,22 @@ else
   sha256sums=("${UCC_TARBALL_SHA256:-$_release_sha256}")
 fi
 
+_encoded_rustflags() {
+  local source_root=$1
+  local -a flags=()
+  if [[ -n ${CARGO_ENCODED_RUSTFLAGS:-} ]]; then
+    IFS=$'\x1f' read -r -a flags <<< "$CARGO_ENCODED_RUSTFLAGS"
+  elif [[ -n ${RUSTFLAGS:-} ]]; then
+    read -r -a flags <<< "$RUSTFLAGS"
+  fi
+  flags+=(
+    "--remap-path-prefix=${source_root}=."
+    "--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
+  )
+  local IFS=$'\x1f'
+  printf '%s' "${flags[*]}"
+}
+
 prepare() {
   local source_root=${UCC_SOURCE_DIR:-$srcdir/ucc-$_distver}
   (cd "$source_root" || exit 1; cargo fetch --locked --target "$(rustc --print host-tuple)")
@@ -41,8 +57,9 @@ prepare() {
 
 build() {
   local source_root=${UCC_SOURCE_DIR:-$srcdir/ucc-$_distver}
-  local rustflags="${RUSTFLAGS:-} --remap-path-prefix=${source_root}=. --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
-  (cd "$source_root" || exit 1; RUSTFLAGS="$rustflags" cargo build --workspace --bins --release --locked --offline --target-dir "$srcdir/rust")
+  local encoded_rustflags
+  encoded_rustflags=$(_encoded_rustflags "$source_root")
+  (cd "$source_root" || exit 1; unset RUSTFLAGS; CARGO_ENCODED_RUSTFLAGS="$encoded_rustflags" cargo build --workspace --bins --release --locked --offline --target-dir "$srcdir/rust")
   cmake -S "$source_root" -B "$srcdir/build" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_INSTALL_LIBDIR=lib \
     -DBUILD_GUI=ON -DBUILD_CLI=OFF -DBUILD_DESKTOP_TRAY=OFF -DBUILD_SESSION_AGENT=OFF \
@@ -52,8 +69,9 @@ build() {
 
 check() {
   local source_root=${UCC_SOURCE_DIR:-$srcdir/ucc-$_distver}
-  local rustflags="${RUSTFLAGS:-} --remap-path-prefix=${source_root}=. --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
-  (cd "$source_root" || exit 1; RUSTFLAGS="$rustflags" dbus-run-session -- cargo test --workspace --release --locked --offline --target-dir "$srcdir/rust")
+  local encoded_rustflags
+  encoded_rustflags=$(_encoded_rustflags "$source_root")
+  (cd "$source_root" || exit 1; unset RUSTFLAGS; CARGO_ENCODED_RUSTFLAGS="$encoded_rustflags" dbus-run-session -- cargo test --workspace --release --locked --offline --target-dir "$srcdir/rust")
   bash "$source_root/scripts/check_gui_ldd.sh" "$srcdir/build/bin/ucc-gui"
 }
 

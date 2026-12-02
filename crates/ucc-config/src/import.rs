@@ -76,17 +76,9 @@ pub struct OfflineImportOutput {
 }
 
 #[cfg(unix)]
-struct RawFdGuard(std::os::unix::io::RawFd);
-
-#[cfg(unix)]
-impl Drop for RawFdGuard {
-    fn drop(&mut self) {
-        let _ = nix::unistd::close(self.0);
-    }
-}
-
-#[cfg(unix)]
-fn open_proc_fd(raw_fd: std::os::unix::io::RawFd, write: bool) -> std::io::Result<File> {
+fn open_proc_fd(fd: &std::os::unix::io::OwnedFd, write: bool) -> std::io::Result<File> {
+    use std::os::unix::io::AsRawFd;
+    let raw_fd = fd.as_raw_fd();
     let mut opts = OpenOptions::new();
     if write {
         opts.write(true);
@@ -140,9 +132,8 @@ fn open_regular_nonblocking(path: &Path) -> std::io::Result<File> {
             ),
             other => std::io::Error::from_raw_os_error(other as i32),
         })?;
-        let parent_guard = RawFdGuard(parent_fd);
         let fd = nix::fcntl::openat(
-            Some(parent_guard.0),
+            &parent_fd,
             file_name,
             nix::fcntl::OFlag::O_RDONLY
                 | nix::fcntl::OFlag::O_NONBLOCK
@@ -158,9 +149,8 @@ fn open_regular_nonblocking(path: &Path) -> std::io::Result<File> {
             ),
             other => std::io::Error::from_raw_os_error(other as i32),
         })?;
-        let fd_guard = RawFdGuard(fd);
-        let st = nix::sys::stat::fstat(fd_guard.0)
-            .map_err(|e| std::io::Error::from_raw_os_error(e as i32))?;
+        let st =
+            nix::sys::stat::fstat(&fd).map_err(|e| std::io::Error::from_raw_os_error(e as i32))?;
         let ftype = nix::sys::stat::SFlag::from_bits_truncate(st.st_mode);
         if ftype != nix::sys::stat::SFlag::S_IFREG {
             return Err(std::io::Error::new(
@@ -168,7 +158,7 @@ fn open_regular_nonblocking(path: &Path) -> std::io::Result<File> {
                 format!("Refusing to read non-regular file {}", path.display()),
             ));
         }
-        open_proc_fd(fd_guard.0, false)
+        open_proc_fd(&fd, false)
     }
     #[cfg(not(unix))]
     {
@@ -1912,9 +1902,8 @@ pub fn write_offline_import_bundle(
 
     #[cfg(unix)]
     {
-        use std::os::unix::io::AsRawFd;
         if nix::sys::stat::fstatat(
-            Some(parent_dir.as_raw_fd()),
+            &parent_dir,
             target_name,
             nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
         )
@@ -1940,9 +1929,8 @@ pub fn write_offline_import_bundle(
         let candidate = parent.join(&name);
         #[cfg(unix)]
         let created = {
-            use std::os::unix::io::AsRawFd;
             nix::sys::stat::mkdirat(
-                Some(parent_dir.as_raw_fd()),
+                &parent_dir,
                 name.as_str(),
                 nix::sys::stat::Mode::from_bits_truncate(0o700),
             )
@@ -1967,20 +1955,16 @@ pub fn write_offline_import_bundle(
 
     let stage_result: Result<(), ConfigError> = (|| {
         #[cfg(unix)]
-        let staging_dir_fd = {
-            use std::os::unix::io::AsRawFd;
-            let fd = nix::fcntl::openat(
-                Some(parent_dir.as_raw_fd()),
-                staging_name_str.as_str(),
-                nix::fcntl::OFlag::O_RDONLY
-                    | nix::fcntl::OFlag::O_DIRECTORY
-                    | nix::fcntl::OFlag::O_NOFOLLOW
-                    | nix::fcntl::OFlag::O_CLOEXEC,
-                nix::sys::stat::Mode::empty(),
-            )
-            .map_err(|e| map_errno_perm(e, "Permission denied opening staging directory"))?;
-            RawFdGuard(fd)
-        };
+        let staging_dir_fd = nix::fcntl::openat(
+            &parent_dir,
+            staging_name_str.as_str(),
+            nix::fcntl::OFlag::O_RDONLY
+                | nix::fcntl::OFlag::O_DIRECTORY
+                | nix::fcntl::OFlag::O_NOFOLLOW
+                | nix::fcntl::OFlag::O_CLOEXEC,
+            nix::sys::stat::Mode::empty(),
+        )
+        .map_err(|e| map_errno_perm(e, "Permission denied opening staging directory"))?;
         #[cfg(not(unix))]
         let _ = &staging_name_str;
 
@@ -1995,7 +1979,7 @@ pub fn write_offline_import_bundle(
             #[cfg(unix)]
             {
                 let fd = nix::fcntl::openat(
-                    Some(staging_dir_fd.0),
+                    &staging_dir_fd,
                     name,
                     nix::fcntl::OFlag::O_WRONLY
                         | nix::fcntl::OFlag::O_CREAT
@@ -2007,12 +1991,10 @@ pub fn write_offline_import_bundle(
                 .map_err(|e| {
                     map_errno_perm(e, &format!("Permission denied creating staged file {name}"))
                 })?;
-                let fd_guard = RawFdGuard(fd);
-                let mut file = open_proc_fd(fd_guard.0, true)?;
+                let mut file = open_proc_fd(&fd, true)?;
                 file.write_all(serialized.as_bytes())?;
                 file.flush()?;
-                nix::unistd::fsync(fd_guard.0)
-                    .map_err(|e| ConfigError::Io(std::io::Error::from(e)))?;
+                nix::unistd::fsync(&fd).map_err(|e| ConfigError::Io(std::io::Error::from(e)))?;
             }
             #[cfg(not(unix))]
             {
@@ -2036,7 +2018,7 @@ pub fn write_offline_import_bundle(
         {
             let limit = crate::persistence::MAX_CONFIG_FILE_BYTES;
             let settings_fd = nix::fcntl::openat(
-                Some(staging_dir_fd.0),
+                &staging_dir_fd,
                 "settings",
                 nix::fcntl::OFlag::O_RDONLY
                     | nix::fcntl::OFlag::O_NONBLOCK
@@ -2046,8 +2028,7 @@ pub fn write_offline_import_bundle(
                 nix::sys::stat::Mode::empty(),
             )
             .map_err(|e| map_errno_perm(e, "Permission denied validating staged settings"))?;
-            let settings_guard = RawFdGuard(settings_fd);
-            let settings_file = open_proc_fd(settings_guard.0, false)?;
+            let settings_file = open_proc_fd(&settings_fd, false)?;
             let mut buf = Vec::new();
             settings_file
                 .take((limit as u64) + 1)
@@ -2076,7 +2057,7 @@ pub fn write_offline_import_bundle(
         }
 
         #[cfg(unix)]
-        nix::unistd::fsync(staging_dir_fd.0)
+        nix::unistd::fsync(&staging_dir_fd)
             .map_err(|e| map_errno_perm(e, "Permission denied syncing staging directory"))?;
 
         #[cfg(not(unix))]
@@ -2088,7 +2069,6 @@ pub fn write_offline_import_bundle(
         }
         #[cfg(target_os = "linux")]
         {
-            use std::os::unix::io::AsRawFd;
             let staging_name = staging_dir.file_name().ok_or_else(|| {
                 ConfigError::Io(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
@@ -2101,11 +2081,10 @@ pub fn write_offline_import_bundle(
                     "Invalid output directory name",
                 ))
             })?;
-            let fd = parent_dir.as_raw_fd();
             match nix::fcntl::renameat2(
-                Some(fd),
+                &parent_dir,
                 staging_name,
-                Some(fd),
+                &parent_dir,
                 target_name,
                 nix::fcntl::RenameFlags::RENAME_NOREPLACE,
             ) {
@@ -2116,7 +2095,7 @@ pub fn write_offline_import_bundle(
                     | nix::errno::Errno::EOPNOTSUPP,
                 ) => {
                     if nix::sys::stat::fstatat(
-                        Some(fd),
+                        &parent_dir,
                         target_name,
                         nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
                     )
@@ -2127,9 +2106,10 @@ pub fn write_offline_import_bundle(
                             format!("Output directory already exists: {}", output_dir.display()),
                         )));
                     }
-                    nix::fcntl::renameat(Some(fd), staging_name, Some(fd), target_name).map_err(
-                        |e| map_errno_perm(e, "Permission denied finalizing import bundle"),
-                    )?;
+                    nix::fcntl::renameat(&parent_dir, staging_name, &parent_dir, target_name)
+                        .map_err(|e| {
+                            map_errno_perm(e, "Permission denied finalizing import bundle")
+                        })?;
                 }
                 Err(e) => {
                     return Err(map_errno_perm(
@@ -2141,7 +2121,6 @@ pub fn write_offline_import_bundle(
         }
         #[cfg(all(unix, not(target_os = "linux")))]
         {
-            use std::os::unix::io::AsRawFd;
             let staging_name = staging_dir.file_name().ok_or_else(|| {
                 ConfigError::Io(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
@@ -2154,9 +2133,8 @@ pub fn write_offline_import_bundle(
                     "Invalid output directory name",
                 ))
             })?;
-            let fd = parent_dir.as_raw_fd();
             if nix::sys::stat::fstatat(
-                Some(fd),
+                &parent_dir,
                 target_name,
                 nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
             )
@@ -2167,7 +2145,7 @@ pub fn write_offline_import_bundle(
                     format!("Output directory already exists: {}", output_dir.display()),
                 )));
             }
-            nix::fcntl::renameat(Some(fd), staging_name, Some(fd), target_name)
+            nix::fcntl::renameat(&parent_dir, staging_name, &parent_dir, target_name)
                 .map_err(|e| map_errno_perm(e, "Permission denied finalizing import bundle"))?;
         }
         #[cfg(not(unix))]
@@ -2181,9 +2159,8 @@ pub fn write_offline_import_bundle(
     if let Err(err) = stage_result {
         #[cfg(unix)]
         {
-            use std::os::unix::io::AsRawFd;
             if let Ok(sfd) = nix::fcntl::openat(
-                Some(parent_dir.as_raw_fd()),
+                &parent_dir,
                 staging_name_str.as_str(),
                 nix::fcntl::OFlag::O_RDONLY
                     | nix::fcntl::OFlag::O_DIRECTORY
@@ -2191,22 +2168,18 @@ pub fn write_offline_import_bundle(
                     | nix::fcntl::OFlag::O_CLOEXEC,
                 nix::sys::stat::Mode::empty(),
             ) {
-                let sfd_guard = RawFdGuard(sfd);
                 for name in [
                     "settings",
                     "report.json",
                     "pending.json",
                     "desktop-preferences.json",
                 ] {
-                    let _ = nix::unistd::unlinkat(
-                        Some(sfd_guard.0),
-                        name,
-                        nix::unistd::UnlinkatFlags::NoRemoveDir,
-                    );
+                    let _ =
+                        nix::unistd::unlinkat(&sfd, name, nix::unistd::UnlinkatFlags::NoRemoveDir);
                 }
             }
             let _ = nix::unistd::unlinkat(
-                Some(parent_dir.as_raw_fd()),
+                &parent_dir,
                 staging_name_str.as_str(),
                 nix::unistd::UnlinkatFlags::RemoveDir,
             );

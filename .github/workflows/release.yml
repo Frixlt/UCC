@@ -72,7 +72,7 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Run workspace tests
-        run: dbus-run-session -- cargo test --workspace --locked --no-fail-fast
+        run: dbus-run-session -- cargo test --workspace --release --locked --no-fail-fast
 
       - name: Verify uwcc-rs kernel formatting, no_std tests & packaging syntax
         run: |
@@ -109,6 +109,10 @@ jobs:
           /tmp/uwcc_ring_buffer_test
           rustc --edition 2021 --test kernel/uwcc-rs/src/validation.rs -o /tmp/uwcc_validation_test
           /tmp/uwcc_validation_test
+          bash -n PKGBUILD
+          bash -n ucc.install
+          shellcheck -s bash -S warning PKGBUILD
+          shellcheck -s bash -S warning ucc.install
           bash -n kernel/uwcc-rs/packaging/arch/PKGBUILD
           bash -n kernel/uwcc-rs/packaging/arch/uwcc-dkms.install
           shellcheck -s bash -S warning kernel/uwcc-rs/packaging/arch/uwcc-dkms.install
@@ -169,6 +173,16 @@ jobs:
             test -s "$f"
           done
 
+      - name: Stamp PKGBUILD with release tarball SHA-256
+        run: |
+          VERSION="$(awk '/^\[workspace\.package\]/{f=1;next} /^\[/{f=0} f && /^version *=/{gsub(/.*version *= *"|".*/,""); print; exit}' Cargo.toml)"
+          SHA256="$(awk '{print $1}' "dist/ucc-${VERSION}.tar.gz.sha256")"
+          target/release/xtask release "$VERSION" --sha256 "$SHA256"
+          grep -Fq "_release_sha256='${SHA256}'" PKGBUILD
+          bash -n PKGBUILD
+          cp PKGBUILD dist/PKGBUILD
+          cp ucc.install dist/ucc.install
+
       - name: Upload release source tarball, manifest, and SBOM artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -177,5 +191,106 @@ jobs:
           path: |
             dist/*.tar.gz
             dist/*.tar.gz.sha256
+            dist/PKGBUILD
+            dist/ucc.install
             dist/stage/share/doc/ucc/RELEASE_MANIFEST.json
             dist/stage/share/doc/ucc/SBOM.json
+
+  publish:
+    name: Publish GitHub Release assets & sync PKGBUILD
+    needs: [dist]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: main
+
+      - name: Download staged release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: source-dist
+          path: release-assets
+
+      - name: Publish release assets to GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          ASSETS=(
+            "release-assets/ucc-${VERSION}.tar.gz"
+            "release-assets/ucc-${VERSION}.tar.gz.sha256"
+            "release-assets/PKGBUILD"
+            "release-assets/ucc.install"
+            "release-assets/stage/share/doc/ucc/RELEASE_MANIFEST.json"
+            "release-assets/stage/share/doc/ucc/SBOM.json"
+          )
+          for f in "${ASSETS[@]}"; do
+            test -s "$f"
+          done
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "${ASSETS[@]}" --clobber
+          else
+            extra=()
+            if [[ "$VERSION" == *-* ]]; then
+              extra+=(--prerelease)
+            fi
+            gh release create "$GITHUB_REF_NAME" "${ASSETS[@]}" \
+              --title "$GITHUB_REF_NAME" \
+              --generate-notes \
+              "${extra[@]}"
+          fi
+
+      - name: Sync PKGBUILD _release_sha256 on main via PR
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          SHA256="$(awk '{print $1}' "release-assets/ucc-${VERSION}.tar.gz.sha256")"
+          if ! [[ "$SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "Invalid SHA-256 digest: $SHA256" >&2
+            exit 1
+          fi
+
+          MAIN_DISTVER="$(sed -n 's/^_distver=//p' PKGBUILD | head -n 1)"
+          if [ "$MAIN_DISTVER" != "$VERSION" ]; then
+            echo "Skipping main PKGBUILD sync: main _distver=${MAIN_DISTVER} != release ${VERSION}"
+            exit 0
+          fi
+
+          if grep -Fq "_release_sha256='${SHA256}'" PKGBUILD; then
+            echo "main PKGBUILD _release_sha256 already matches ${SHA256}"
+            exit 0
+          fi
+
+          sed -i "s/^_release_sha256=.*/_release_sha256='${SHA256}'/" PKGBUILD
+          bash -n PKGBUILD
+
+          BRANCH="chore/pkgbuild-sha256-v${VERSION}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin "$BRANCH" 2>/dev/null || true
+          git checkout -b "$BRANCH"
+          git add PKGBUILD
+          git commit -m "chore(pkgbuild): update _release_sha256 for v${VERSION}"
+          git push --force-with-lease origin "HEAD:refs/heads/$BRANCH"
+
+          if gh pr list --base main --head "$BRANCH" --state open --json number --jq '.[0].number' | grep -q '[0-9]'; then
+            echo "Updated existing PR for ${BRANCH}"
+          else
+            if ! gh pr create \
+              --base main \
+              --head "$BRANCH" \
+              --title "chore(pkgbuild): update _release_sha256 for v${VERSION}" \
+              --body "Automated update of \`_release_sha256\` in \`PKGBUILD\` to match published \`ucc-${VERSION}.tar.gz\` (\`${SHA256}\`)."; then
+              echo "::warning::Could not create PR automatically (enable 'Allow GitHub Actions to create and approve pull requests' in repository Settings -> Actions -> General). Branch ${BRANCH} was pushed; open PR manually: https://github.com/${GITHUB_REPOSITORY}/compare/main...${BRANCH}"
+            fi
+          fi

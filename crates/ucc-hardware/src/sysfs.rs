@@ -195,6 +195,10 @@ impl SysfsRoot {
         &self.root_path
     }
 
+    pub(crate) fn canonical_root(&self) -> &Path {
+        &self.canonical_root
+    }
+
     /// Returns the write journal associated with this sysfs root.
     pub fn journal(&self) -> &SysfsWriteJournal {
         &self.journal

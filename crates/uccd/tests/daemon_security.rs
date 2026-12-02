@@ -191,7 +191,7 @@ fn t_daemon_05_wakeup_policy_no_double_sys_proc_join_and_wired_to_power_devices(
     std::fs::write(&dev_pw, "enabled\n").unwrap();
 
     let policy = WakeupPolicy::with_sys_proc(&sys_dir, &proc_dir);
-    let sysfs = ucc_hardware::RealSysfs;
+    let sysfs = ucc_hardware::ScopedSysfs::with_root(tmp.path());
     let res = policy.apply(true, &sysfs);
     assert!(
         res.disabled >= 2,

@@ -16,7 +16,6 @@ use nix::unistd::{access, geteuid, AccessFlags, Pid};
 use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -180,7 +179,7 @@ fn remove_pid_file_if_same_inode(pid_path: &Path, expected_dev: u64, expected_in
     let Ok(file) = opts.open(pid_path) else {
         return;
     };
-    let Ok(st) = fstat(file.as_raw_fd()) else {
+    let Ok(st) = fstat(&file) else {
         return;
     };
     if (st.st_mode & libc::S_IFMT) != libc::S_IFREG
@@ -200,9 +199,8 @@ fn remove_pid_file_if_same_inode(pid_path: &Path, expected_dev: u64, expected_in
             Err(_) => return,
         }
     };
-    let dir_fd = dir_file.as_raw_fd();
     if let Ok(dir_st) = nix::sys::stat::fstatat(
-        Some(dir_fd),
+        &dir_file,
         file_name,
         nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
     ) {
@@ -211,7 +209,7 @@ fn remove_pid_file_if_same_inode(pid_path: &Path, expected_dev: u64, expected_in
             && dir_st.st_ino == expected_ino
         {
             let _ = nix::unistd::unlinkat(
-                Some(dir_fd),
+                &dir_file,
                 file_name,
                 nix::unistd::UnlinkatFlags::NoRemoveDir,
             );
@@ -246,7 +244,7 @@ fn stop_daemon(pid_path: &Path) -> i32 {
     };
 
     let current_uid = geteuid().as_raw();
-    let (pid_dev, pid_ino) = match fstat(file.as_raw_fd()) {
+    let (pid_dev, pid_ino) = match fstat(&file) {
         Ok(st) if (st.st_mode & libc::S_IFMT) == libc::S_IFREG && st.st_uid == current_uid => {
             (st.st_dev, st.st_ino)
         }

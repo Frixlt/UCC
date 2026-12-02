@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use ucc_config::{create_default_settings, default_high_performance_profile, ConfigManager};
 use ucc_dbus::UccdBackend;
 use ucc_hardware::{
-    CoolerPacketEncoder, PumpVoltage, RealSysfs, RgbState, RgbTarget, BLE_WRITE_GAP, CMD_RGB,
+    CoolerPacketEncoder, PumpVoltage, RgbState, RgbTarget, ScopedSysfs, BLE_WRITE_GAP, CMD_RGB,
 };
 use uccd::{LiveUccdBackend, WakeupPolicy};
 
@@ -425,7 +425,7 @@ fn apply_wakeup_policy_skips_symlink_loops_and_non_dirs() {
 
     let started = Instant::now();
     let policy = WakeupPolicy::with_sys_proc(tmp.path().join("sys"), tmp.path().join("proc"));
-    let res = policy.apply(true, &RealSysfs);
+    let res = policy.apply(true, &ScopedSysfs::with_root(tmp.path()));
     assert!(
         started.elapsed() < Duration::from_millis(500),
         "wakeup walk should skip symlink loops rapidly, took {:?}",

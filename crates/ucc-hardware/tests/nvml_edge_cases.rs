@@ -236,14 +236,16 @@ fn compile_index_only_init_flags_hotplug_nvml(dir: &Path) -> PathBuf {
 
 static unsigned int count_calls = 0;
 
-unsigned int nvmlInit_v2(void) { return 0; }
-unsigned int nvmlInitWithFlags(unsigned int flags) {
-    (void)flags;
+unsigned int nvmlInit_v2(void) {
     const char *from = getenv("UCC_R8_HOTPLUG_FROM");
     const char *to = getenv("UCC_R8_HOTPLUG_TO");
     if (from && to) {
         (void)rename(from, to);
     }
+    return 0;
+}
+unsigned int nvmlInitWithFlags(unsigned int flags) {
+    (void)flags;
     return 0;
 }
 unsigned int nvmlShutdown(void) { return 0; }
@@ -329,7 +331,7 @@ fn index_only_init_hotplug_suspended_gpu_fails_closed_without_livelock() {
     std::env::remove_var("UCC_R8_HOTPLUG_TO");
     assert!(
         target.exists(),
-        "fixture must hotplug a second suspended GPU during nvmlInitWithFlags"
+        "fixture must hotplug a second suspended GPU during nvmlInit_v2"
     );
     assert!(
         matches!(result, Err(ucc_hardware::nvml::NvmlError::GpuSuspended)),

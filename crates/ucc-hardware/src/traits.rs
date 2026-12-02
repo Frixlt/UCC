@@ -308,25 +308,42 @@ impl ScopedSysfs {
     pub fn root(&self) -> &crate::sysfs::SysfsRoot {
         &self.root
     }
+
+    fn normalize<'a>(&self, path: &'a Path) -> &'a Path {
+        let root_path = self.root.root_path();
+        if root_path != Path::new("/") {
+            if let Ok(rel) = path.strip_prefix(root_path) {
+                return rel;
+            }
+            if let Ok(rel) = path.strip_prefix(self.root.canonical_root()) {
+                return rel;
+            }
+        }
+        path
+    }
 }
 
 impl Sysfs for ScopedSysfs {
     fn read(&self, path: &Path) -> Result<String, std::io::Error> {
-        self.root.read_string(path).map_err(std::io::Error::from)
+        self.root
+            .read_string(self.normalize(path))
+            .map_err(std::io::Error::from)
     }
 
     fn write(&self, path: &Path, content: &str) -> Result<(), std::io::Error> {
         self.root
-            .write_string(path, content)
+            .write_string(self.normalize(path), content)
             .map_err(std::io::Error::from)
     }
 
     fn exists(&self, path: &Path) -> bool {
-        self.root.exists(path)
+        self.root.exists(self.normalize(path))
     }
 
     fn read_dir(&self, path: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
-        self.root.read_dir(path).map_err(std::io::Error::from)
+        self.root
+            .read_dir(self.normalize(path))
+            .map_err(std::io::Error::from)
     }
 }
 

@@ -9,7 +9,7 @@ use std::fs;
 use std::sync::Arc;
 use tempfile::TempDir;
 use ucc_core::KeyboardBacklightState;
-use ucc_hardware::RealSysfs;
+use ucc_hardware::ScopedSysfs;
 use ucc_lighting::{
     KeyboardBacklightController, KeyboardCapabilities, LightingTransport, MockLightingTransport,
     RgbColor, SysfsLedTransport,
@@ -81,7 +81,8 @@ fn n17_sysfs_detect_keyboard_recognizes_1_to_3_hid_zones() {
     fs::write(led_dir.join("brightness"), "128\n").unwrap();
     fs::write(led_dir.join("multi_intensity"), "255 128 0\n").unwrap();
 
-    let transport = SysfsLedTransport::new(Arc::new(RealSysfs), tmp.path());
+    let transport =
+        SysfsLedTransport::new(Arc::new(ScopedSysfs::with_root(tmp.path())), tmp.path());
     let detected = transport.detect_keyboard().unwrap();
 
     let caps = detected

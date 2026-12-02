@@ -4,7 +4,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 use ucc_core::KeyboardBacklightState;
-use ucc_hardware::RealSysfs;
+use ucc_hardware::ScopedSysfs;
 use ucc_lighting::{
     KeyboardBacklightController, KeyboardCapabilities, LightbarAnimation, LightbarCapabilities,
     LightbarController, LightbarPowerMode, LightingError, LightingOp, LightingTransport,
@@ -51,7 +51,10 @@ fn sysfs_transport_discovers_per_key_kbd_with_numeric_led_ids_and_lightbar_exclu
     fs::write(lb_dir.join("brightness"), "0\n").unwrap();
     fs::write(lb_dir.join("multi_intensity"), "0 0 0 0 0 0 0 0 0\n").unwrap();
 
-    let transport = Arc::new(SysfsLedTransport::new(Arc::new(RealSysfs), root));
+    let transport = Arc::new(SysfsLedTransport::new(
+        Arc::new(ScopedSysfs::with_root(root)),
+        root,
+    ));
     let mut kbd = KeyboardBacklightController::new(Arc::clone(&transport) as _);
     let caps_json = kbd.init().unwrap();
     let caps = kbd.capabilities().unwrap();

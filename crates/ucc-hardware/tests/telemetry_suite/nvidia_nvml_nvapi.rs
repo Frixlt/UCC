@@ -357,9 +357,9 @@ fn nvidia_cadence_sleeping_isolation_and_no_gpu_machine_behavior() {
     std::fs::write(igpu_card.join("gt_RP0_freq_mhz"), "2000").unwrap();
     std::fs::write(igpu_card.join("device/hwmon/hwmon1/temp1_input"), "48000").unwrap();
 
-    let real_sysfs = Arc::new(ucc_hardware::RealSysfs);
+    let scoped_sysfs = Arc::new(ucc_hardware::ScopedSysfs::with_root(dir.path()));
     let mut hybrid = TelemetryCollector::new(
-        real_sysfs,
+        scoped_sysfs,
         TelemetryConfig {
             sys_root: dir.path().to_path_buf(),
             intel_card_path: Some(igpu_card),
@@ -396,7 +396,7 @@ fn telemetry_collector_uses_option_nvml_snapshot_for_active_gpu() {
     );
     let history = Arc::new(MetricsHistoryStore::new());
     let mut collector = TelemetryCollector::new(
-        Arc::new(ucc_hardware::RealSysfs),
+        Arc::new(ucc_hardware::ScopedSysfs::with_root(tmp.path())),
         TelemetryConfig {
             sys_root: tmp.path().to_path_buf(),
             nvml: Some(nvml),
@@ -427,7 +427,7 @@ fn cached_nvidia_snapshot_is_not_reused_for_a_different_bdf() {
     let nvml =
         unsafe { NvmlWrapper::with_library_path(NvidiaPowerGuard::new(&pci), mock) }.unwrap();
     let mut collector = TelemetryCollector::new(
-        Arc::new(ucc_hardware::RealSysfs),
+        Arc::new(ucc_hardware::ScopedSysfs::with_root(tmp.path())),
         TelemetryConfig {
             sys_root: tmp.path().to_path_buf(),
             nvml: Some(Arc::new(nvml)),
@@ -489,7 +489,7 @@ fn legacy_dgpu_json_contract_and_extended_nvml_nvapi_metrics() {
     .unwrap();
     let history = Arc::new(MetricsHistoryStore::new());
     let mut collector = TelemetryCollector::new(
-        Arc::new(ucc_hardware::RealSysfs),
+        Arc::new(ucc_hardware::ScopedSysfs::with_root(tmp.path())),
         TelemetryConfig {
             sys_root: tmp.path().to_path_buf(),
             nvml: Some(Arc::new(nvml)),

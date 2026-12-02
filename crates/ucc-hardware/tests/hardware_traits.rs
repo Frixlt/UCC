@@ -301,3 +301,36 @@ fn mock_sysfs_nested_dirs_missing_paths_and_write_journal() {
     assert!(sysfs.journal().is_empty());
     assert!(sysfs.exists(&missing_file));
 }
+
+#[test]
+fn test_scoped_sysfs_normalizes_root_prefixed_and_virtual_paths() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pci_dir = tmp.path().join("sys/bus/pci/devices/0000:01:00.0");
+    std::fs::create_dir_all(&pci_dir).unwrap();
+    let vendor = pci_dir.join("vendor");
+    std::fs::write(&vendor, "0x10de\n").unwrap();
+
+    let scoped = ScopedSysfs::with_root(tmp.path());
+
+    // Root-prefixed path returned/constructed via tmp.path()
+    assert!(scoped.exists(&vendor));
+    let entries = scoped
+        .read_dir(&tmp.path().join("sys/bus/pci/devices"))
+        .unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(scoped.read(&entries[0].join("vendor")).unwrap(), "0x10de");
+
+    // Virtual /sys/... path mapped under tmp.path()
+    let virtual_vendor = Path::new("/sys/bus/pci/devices/0000:01:00.0/vendor");
+    assert!(scoped.exists(virtual_vendor));
+    assert_eq!(scoped.read(virtual_vendor).unwrap(), "0x10de");
+    scoped.write(virtual_vendor, "0x8086").unwrap();
+    assert_eq!(scoped.read(&vendor).unwrap(), "0x8086");
+
+    // Parent directory traversal remains rejected
+    let escape = tmp.path().join("sys/../etc/passwd");
+    assert_eq!(
+        scoped.read(&escape).unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+}

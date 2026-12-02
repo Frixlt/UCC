@@ -105,36 +105,25 @@ mod unix_io {
     use super::{clamp_file_mode, ConfigError, MAX_CONFIG_FILE_BYTES};
     use nix::dir::Dir;
     use nix::errno::Errno;
-    use nix::fcntl::{openat, renameat, AtFlags, OFlag};
+    use nix::fcntl::{openat, renameat, AtFlags, OFlag, AT_FDCWD};
     use nix::sys::stat::{fchmod, fstatat, Mode, SFlag};
-    use nix::unistd::{
-        close, faccessat, fsync, linkat, read, unlinkat, AccessFlags, UnlinkatFlags,
-    };
+    use nix::unistd::{faccessat, fsync, linkat, read, unlinkat, AccessFlags, UnlinkatFlags};
     use std::ffi::{OsStr, OsString};
     use std::fs;
     use std::io::Write;
-    use std::os::fd::{AsRawFd, RawFd};
+    use std::os::fd::{AsFd, BorrowedFd};
     use std::path::Path;
-
-    /// RAII wrapper for a raw file descriptor closed on drop.
-    pub(crate) struct RawFdGuard(pub(crate) RawFd);
-
-    impl Drop for RawFdGuard {
-        fn drop(&mut self) {
-            let _ = close(self.0);
-        }
-    }
 
     /// Directory-anchored RAII guard that unlinks a temporary file via `unlinkat` on drop
     /// unless disarmed after a successful `renameat`.
-    pub(crate) struct TempFileGuard {
-        dir_fd: RawFd,
+    pub(crate) struct TempFileGuard<'a> {
+        dir_fd: BorrowedFd<'a>,
         name: OsString,
         active: bool,
     }
 
-    impl TempFileGuard {
-        pub(crate) fn new(dir_fd: RawFd, name: OsString) -> Self {
+    impl<'a> TempFileGuard<'a> {
+        pub(crate) fn new(dir_fd: BorrowedFd<'a>, name: OsString) -> Self {
             Self {
                 dir_fd,
                 name,
@@ -151,11 +140,11 @@ mod unix_io {
         }
     }
 
-    impl Drop for TempFileGuard {
+    impl Drop for TempFileGuard<'_> {
         fn drop(&mut self) {
             if self.active {
                 let _ = unlinkat(
-                    Some(self.dir_fd),
+                    self.dir_fd,
                     self.name.as_os_str(),
                     UnlinkatFlags::NoRemoveDir,
                 );
@@ -175,7 +164,7 @@ mod unix_io {
     /// Checks whether a directory is writable by the effective UID/GID via `faccessat(..., AT_EACCESS)`.
     pub(crate) fn check_dir_writable(dir: &Path) -> Result<(), ConfigError> {
         if let Err(err) = faccessat(
-            None,
+            AT_FDCWD,
             dir,
             AccessFlags::W_OK | AccessFlags::X_OK,
             AtFlags::AT_EACCESS,
@@ -191,7 +180,7 @@ mod unix_io {
     /// Opens `dir` with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`.
     pub(crate) fn open_dir_nofollow(dir: &Path) -> Result<Dir, ConfigError> {
         Dir::openat(
-            None,
+            AT_FDCWD,
             dir,
             OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
             Mode::empty(),
@@ -220,11 +209,11 @@ mod unix_io {
     /// Inspects `name` inside `dir_fd` without following symlinks.
     /// Returns `Ok(None)` if absent, `Err(PermissionDenied)` if it is a symlink.
     pub(crate) fn stat_regular_in_dir(
-        dir_fd: RawFd,
+        dir_fd: BorrowedFd<'_>,
         name: &OsStr,
         display_path: &Path,
     ) -> Result<Option<u32>, ConfigError> {
-        match fstatat(Some(dir_fd), name, AtFlags::AT_SYMLINK_NOFOLLOW) {
+        match fstatat(dir_fd, name, AtFlags::AT_SYMLINK_NOFOLLOW) {
             Ok(st) => {
                 let mode = st.st_mode;
                 if is_symlink_mode(mode) {
@@ -252,12 +241,12 @@ mod unix_io {
     /// Reads up to `MAX_CONFIG_FILE_BYTES` from a regular file inside `dir_fd` via `openat(..., O_NOFOLLOW)`.
     /// Returns `Ok(None)` if the entry does not exist or is a symlink/non-regular file.
     pub(crate) fn read_bounded_in_dir(
-        dir_fd: RawFd,
+        dir_fd: BorrowedFd<'_>,
         name: &OsStr,
         display_path: &Path,
     ) -> Result<Option<Vec<u8>>, ConfigError> {
-        let raw_fd = match openat(
-            Some(dir_fd),
+        let owned_fd = match openat(
+            dir_fd,
             name,
             OFlag::O_RDONLY
                 | OFlag::O_NOFOLLOW
@@ -266,7 +255,7 @@ mod unix_io {
                 | OFlag::O_NOCTTY,
             Mode::empty(),
         ) {
-            Ok(fd) => RawFdGuard(fd),
+            Ok(fd) => fd,
             Err(Errno::ENOENT) => return Ok(None),
             Err(Errno::ELOOP) => {
                 return Err(ConfigError::PermissionDenied(format!(
@@ -282,7 +271,7 @@ mod unix_io {
             }
         };
 
-        let st = nix::sys::stat::fstat(raw_fd.0).map_err(|err| {
+        let st = nix::sys::stat::fstat(&owned_fd).map_err(|err| {
             map_errno(err, &format!("Failed to fstat {}", display_path.display()))
         })?;
         if !is_regular_mode(st.st_mode) {
@@ -306,7 +295,7 @@ mod unix_io {
         let mut buf = Vec::with_capacity((st.st_size.max(0) as usize).min(MAX_CONFIG_FILE_BYTES));
         let mut chunk = [0_u8; 32 * 1024];
         loop {
-            match read(raw_fd.0, &mut chunk) {
+            match read(&owned_fd, &mut chunk) {
                 Ok(0) => break,
                 Ok(n) => {
                     if buf.len().saturating_add(n) > MAX_CONFIG_FILE_BYTES {
@@ -344,9 +333,9 @@ mod unix_io {
             ))
         })?;
         let dir_handle = open_dir_nofollow(parent)?;
-        let dir_fd = dir_handle.as_raw_fd();
-        let raw_fd = match openat(
-            Some(dir_fd),
+        let dir_fd = dir_handle.as_fd();
+        let owned_fd = match openat(
+            dir_fd,
             file_name,
             OFlag::O_RDONLY
                 | OFlag::O_NOFOLLOW
@@ -355,7 +344,7 @@ mod unix_io {
                 | OFlag::O_NOCTTY,
             Mode::empty(),
         ) {
-            Ok(fd) => RawFdGuard(fd),
+            Ok(fd) => fd,
             Err(Errno::ENOENT) => {
                 return Err(ConfigError::Io(std::io::Error::from(Errno::ENOENT)));
             }
@@ -373,7 +362,7 @@ mod unix_io {
             }
         };
 
-        let st = nix::sys::stat::fstat(raw_fd.0)
+        let st = nix::sys::stat::fstat(&owned_fd)
             .map_err(|err| map_errno(err, &format!("Failed to fstat {}", path.display())))?;
         if !is_regular_mode(st.st_mode) {
             return Err(ConfigError::PermissionDenied(format!(
@@ -395,7 +384,7 @@ mod unix_io {
         let mut buf = Vec::with_capacity((st.st_size.max(0) as usize).min(MAX_CONFIG_FILE_BYTES));
         let mut chunk = [0_u8; 32 * 1024];
         loop {
-            match read(raw_fd.0, &mut chunk) {
+            match read(&owned_fd, &mut chunk) {
                 Ok(0) => break,
                 Ok(n) => {
                     if buf.len().saturating_add(n) > MAX_CONFIG_FILE_BYTES {
@@ -420,13 +409,13 @@ mod unix_io {
     /// Creates a uniquely-named temporary file in `dir_fd` via `openat`, writes `content`,
     /// applies FD-based permissions (`fchmod`) once, syncs it directly via `fsync`, and returns
     /// an RAII guard for subsequent `renameat` (and optional `linkat`).
-    pub(crate) fn write_temp_in_dir(
-        dir_fd: RawFd,
+    pub(crate) fn write_temp_in_dir<'a>(
+        dir_fd: BorrowedFd<'a>,
         temp_name: OsString,
         content: &[u8],
         mode: u32,
         context_dir: &Path,
-    ) -> Result<TempFileGuard, ConfigError> {
+    ) -> Result<TempFileGuard<'a>, ConfigError> {
         if content.len() > MAX_CONFIG_FILE_BYTES {
             return Err(ConfigError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -439,8 +428,8 @@ mod unix_io {
         }
 
         // Create private (0o600) temp file via openat with O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC.
-        let raw_fd = openat(
-            Some(dir_fd),
+        let owned_fd = openat(
+            dir_fd,
             temp_name.as_os_str(),
             OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
             Mode::from_bits_truncate(0o600),
@@ -454,49 +443,29 @@ mod unix_io {
                 ),
             )
         })?;
-        let raw_fd = RawFdGuard(raw_fd);
         let guard = TempFileGuard::new(dir_fd, temp_name);
 
-        // Open a File handle referencing the exact opened inode via /proc/self/fd
-        // (required under `#![forbid(unsafe_code)]` since nix 0.29 `openat` returns
-        // `RawFd` while `nix::unistd::write` requires `AsFd`), then apply a single
-        // FD-based `fchmod` and `fsync` directly on `raw_fd.0`.
         {
-            #[cfg(target_os = "linux")]
-            let mut temp_file = match fs::OpenOptions::new()
-                .write(true)
-                .open(format!("/proc/self/fd/{}", raw_fd.0))
-            {
-                Ok(f) => f,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => fs::OpenOptions::new()
-                    .write(true)
-                    .open(format!("/dev/fd/{}", raw_fd.0))?,
-                Err(err) => return Err(ConfigError::Io(err)),
-            };
-            #[cfg(not(target_os = "linux"))]
-            let mut temp_file = fs::OpenOptions::new()
-                .write(true)
-                .open(format!("/dev/fd/{}", raw_fd.0))?;
+            let mut temp_file = fs::File::from(owned_fd);
             temp_file.write_all(content)?;
-            fchmod(raw_fd.0, Mode::from_bits_truncate(mode))
+            fchmod(&temp_file, Mode::from_bits_truncate(mode))
                 .map_err(|e| ConfigError::Io(std::io::Error::from(e)))?;
-            fsync(raw_fd.0).map_err(|e| ConfigError::Io(std::io::Error::from(e)))?;
+            fsync(&temp_file).map_err(|e| ConfigError::Io(std::io::Error::from(e)))?;
         }
-        drop(raw_fd);
 
         Ok(guard)
     }
 
     /// Creates a directory-anchored hard link to an existing temp file without following symlinks.
-    pub(crate) fn link_temp_in_dir(
-        dir_fd: RawFd,
+    pub(crate) fn link_temp_in_dir<'a>(
+        dir_fd: BorrowedFd<'a>,
         src_name: &OsStr,
         dst_name: OsString,
-    ) -> Result<TempFileGuard, Errno> {
+    ) -> Result<TempFileGuard<'a>, Errno> {
         linkat(
-            Some(dir_fd),
+            dir_fd,
             src_name,
-            Some(dir_fd),
+            dir_fd,
             dst_name.as_os_str(),
             AtFlags::empty(),
         )?;
@@ -506,12 +475,12 @@ mod unix_io {
     /// Atomically renames a guarded temporary file over `dest_name` inside `dir_fd`
     /// and disarms the cleanup guard on success.
     pub(crate) fn rename_temp_in_dir(
-        dir_fd: RawFd,
-        guard: &mut TempFileGuard,
+        dir_fd: BorrowedFd<'_>,
+        guard: &mut TempFileGuard<'_>,
         dest_name: &OsStr,
         context_dir: &Path,
     ) -> Result<(), ConfigError> {
-        renameat(Some(dir_fd), guard.name(), Some(dir_fd), dest_name).map_err(|err| {
+        renameat(dir_fd, guard.name(), dir_fd, dest_name).map_err(|err| {
             map_errno(
                 err,
                 &format!("Failed to rename temp file in {}", context_dir.display()),
@@ -525,7 +494,7 @@ mod unix_io {
     /// applies FD-based permissions (`fchmod`), syncs it, and atomically renames it over `dest_name`
     /// via `renameat`.
     pub(crate) fn write_temp_and_rename_in_dir(
-        dir_fd: RawFd,
+        dir_fd: BorrowedFd<'_>,
         temp_name: OsString,
         dest_name: &OsStr,
         content: &[u8],
@@ -537,7 +506,7 @@ mod unix_io {
     }
 
     pub(crate) fn sync_dir_logged(dir: &Dir, parent: &Path) {
-        if let Err(err) = fsync(dir.as_raw_fd()) {
+        if let Err(err) = fsync(dir) {
             tracing::warn!(
                 path = %parent.display(),
                 error = %std::io::Error::from(err),
@@ -761,14 +730,14 @@ pub fn write_atomic(target_path: impl AsRef<Path>, content: &[u8]) -> Result<(),
 
     #[cfg(unix)]
     {
-        use std::os::fd::AsRawFd;
+        use std::os::fd::AsFd;
 
         // 3. Permission verification: check effective UID/GID writability on parent directory
         unix_io::check_dir_writable(parent)?;
 
         // Open parent directory with O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
         let dir_handle = unix_io::open_dir_nofollow(parent)?;
-        let dir_fd = dir_handle.as_raw_fd();
+        let dir_fd = dir_handle.as_fd();
 
         let is_root = is_root_euid();
 
@@ -1124,10 +1093,10 @@ pub(crate) fn write_atomic_restore(
 
     #[cfg(unix)]
     {
-        use std::os::fd::AsRawFd;
+        use std::os::fd::AsFd;
 
         let dir_handle = unix_io::open_dir_nofollow(parent)?;
-        let dir_fd = dir_handle.as_raw_fd();
+        let dir_fd = dir_handle.as_fd();
 
         // Reject symlink targets via fstatat(..., AT_SYMLINK_NOFOLLOW)
         let existing_mode = unix_io::stat_regular_in_dir(dir_fd, file_name, target_path)?;
@@ -1282,14 +1251,13 @@ pub fn cleanup_temp_files(dir: impl AsRef<Path>) -> Result<usize, std::io::Error
         use nix::sys::stat::fstatat;
         use nix::unistd::{unlinkat, UnlinkatFlags};
         use std::ffi::OsStr;
-        use std::os::fd::AsRawFd;
+        use std::os::fd::AsFd;
         use std::os::unix::ffi::OsStrExt;
 
         let mut dir_handle = match unix_io::open_dir_nofollow(dir) {
             Ok(d) => d,
             Err(_) => return Ok(0),
         };
-        let dir_fd = dir_handle.as_raw_fd();
 
         let mut count = 0;
         let mut candidates: Vec<OsString> = Vec::new();
@@ -1315,12 +1283,12 @@ pub fn cleanup_temp_files(dir: impl AsRef<Path>) -> Result<usize, std::io::Error
             }
             candidates.push(name.to_os_string());
         }
+        let dir_fd = dir_handle.as_fd();
         for name in candidates {
             // Never follow symlinks and never remove non-regular entries.
-            match fstatat(Some(dir_fd), name.as_os_str(), AtFlags::AT_SYMLINK_NOFOLLOW) {
+            match fstatat(dir_fd, name.as_os_str(), AtFlags::AT_SYMLINK_NOFOLLOW) {
                 Ok(st) if unix_io::is_regular_mode(st.st_mode) => {
-                    if unlinkat(Some(dir_fd), name.as_os_str(), UnlinkatFlags::NoRemoveDir).is_ok()
-                    {
+                    if unlinkat(dir_fd, name.as_os_str(), UnlinkatFlags::NoRemoveDir).is_ok() {
                         count += 1;
                     }
                 }

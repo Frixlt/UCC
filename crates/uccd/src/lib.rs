@@ -44,12 +44,11 @@ mod pid_lock_unix {
     use nix::fcntl::{openat, AtFlags, Flock, FlockArg, OFlag};
     use nix::libc;
     use nix::sys::stat::{fchmod, fstat, fstatat, Mode};
-    use nix::unistd::{close, geteuid, unlinkat, UnlinkatFlags};
+    use nix::unistd::{geteuid, unlinkat, UnlinkatFlags};
     use std::ffi::OsString;
     use std::fs::{File, OpenOptions};
     use std::io::{Read, Seek, SeekFrom, Write};
     use std::os::unix::fs::OpenOptionsExt;
-    use std::os::unix::io::AsRawFd;
     use std::path::Path;
 
     /// Exclusive advisory-locked PID file that verifies `(dev, ino)` via directory FD before
@@ -86,8 +85,8 @@ mod pid_lock_unix {
                 })?;
 
             for _ in 0..MAX_ATTEMPTS {
-                let raw_fd = openat(
-                    Some(dir_file.as_raw_fd()),
+                let owned_fd = openat(
+                    &dir_file,
                     file_name.as_os_str(),
                     OFlag::O_RDWR
                         | OFlag::O_CREAT
@@ -103,52 +102,31 @@ mod pid_lock_unix {
                         format!("Failed to open/create PID file {}: {e}", path.display())
                     }
                 })?;
-                let mut st = match fstat(raw_fd) {
-                    Ok(st) => st,
-                    Err(e) => {
-                        let _ = close(raw_fd);
-                        return Err(format!("Failed to stat PID file {}: {e}", path.display()));
-                    }
-                };
+                let mut st = fstat(&owned_fd)
+                    .map_err(|e| format!("Failed to stat PID file {}: {e}", path.display()))?;
                 if (st.st_mode & libc::S_IFMT) != libc::S_IFREG || st.st_uid != current_uid {
-                    let _ = close(raw_fd);
                     return Err(format!(
                         "PID file {} is not a regular file owned by current UID",
                         path.display()
                     ));
                 }
                 if (st.st_mode & 0o077) != 0 {
-                    if let Err(e) = fchmod(raw_fd, Mode::from_bits_truncate(0o600)) {
-                        let _ = close(raw_fd);
-                        return Err(format!(
+                    fchmod(&owned_fd, Mode::from_bits_truncate(0o600)).map_err(|e| {
+                        format!(
                             "Failed to restrict permissions on PID file {}: {e}",
                             path.display()
-                        ));
-                    }
-                    st = match fstat(raw_fd) {
-                        Ok(st) => st,
-                        Err(e) => {
-                            let _ = close(raw_fd);
-                            return Err(format!("Failed to stat PID file {}: {e}", path.display()));
-                        }
-                    };
+                        )
+                    })?;
+                    st = fstat(&owned_fd)
+                        .map_err(|e| format!("Failed to stat PID file {}: {e}", path.display()))?;
                     if (st.st_mode & 0o077) != 0 {
-                        let _ = close(raw_fd);
                         return Err(format!(
                             "PID file {} has unsafe permissions",
                             path.display()
                         ));
                     }
                 }
-                let open_res = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .custom_flags(libc::O_NONBLOCK)
-                    .open(format!("/proc/self/fd/{raw_fd}"));
-                let _ = close(raw_fd);
-                let file = open_res.map_err(|e| {
-                    format!("Failed to open/create PID file {}: {e}", path.display())
-                })?;
+                let file = File::from(owned_fd);
 
                 let mut file_for_lock = file;
                 let locked = loop {
@@ -176,7 +154,7 @@ mod pid_lock_unix {
                 };
 
                 match fstatat(
-                    Some(dir_file.as_raw_fd()),
+                    &dir_file,
                     file_name.as_os_str(),
                     AtFlags::AT_SYMLINK_NOFOLLOW,
                 ) {
@@ -231,9 +209,8 @@ mod pid_lock_unix {
 
     impl Drop for PidLock {
         fn drop(&mut self) {
-            let dir_fd = self.dir_file.as_raw_fd();
             if let Ok(st) = fstatat(
-                Some(dir_fd),
+                &self.dir_file,
                 self.file_name.as_os_str(),
                 AtFlags::AT_SYMLINK_NOFOLLOW,
             ) {
@@ -242,7 +219,7 @@ mod pid_lock_unix {
                     && st.st_ino == self.ino
                 {
                     let _ = unlinkat(
-                        Some(dir_fd),
+                        &self.dir_file,
                         self.file_name.as_os_str(),
                         UnlinkatFlags::NoRemoveDir,
                     );
