@@ -1187,44 +1187,251 @@ pub fn run_phase2_check(repo_root: &Path) -> Phase2CheckReport {
     }
 }
 
-/// Strips a TOML `#` comment outside single- and double-quoted strings.
-fn strip_toml_comment(raw: &str) -> &str {
-    let bytes = raw.as_bytes();
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for (i, &b) in bytes.iter().enumerate() {
-        if in_double {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_double = false;
+/// Collects all `.rs` files recursively under `dir` (skipping only `target/`).
+/// Unlike `collect_prod_rs_files`, this does NOT skip `tests/` subdirectories so Phase 2
+/// gates cannot be bypassed via `src/tests/mod.rs` or `tests/tests/*.rs`.
+fn collect_all_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries = fs::read_dir(dir).map_err(|e| format!("read_dir failed: {e}"))?;
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("dir entry error: {e}"))?;
+        paths.push(entry.path());
+    }
+    paths.sort();
+    for path in paths {
+        if path.is_dir() {
+            if path.file_name().and_then(|n| n.to_str()) == Some("target") {
+                continue;
             }
-        } else if in_single {
-            if b == b'\'' {
-                in_single = false;
-            }
-        } else {
-            match b {
-                b'"' => in_double = true,
-                b'\'' => in_single = true,
-                b'#' => return &raw[..i],
-                _ => {}
-            }
+            collect_all_rs_files(&path, out)?;
+        } else if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            out.push(path);
         }
     }
-    raw
+    Ok(())
 }
 
-/// Lexes Rust source preserving line count:
+/// Decodes a TOML basic string escape sequence starting right after `\`.
+/// Returns `(decoded_char_or_none_for_line_trim, bytes_consumed)`.
+fn decode_toml_escape(s: &str, multiline: bool) -> (Option<char>, usize) {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return (None, 0);
+    }
+    match bytes[0] {
+        b'b' => (Some('\u{0008}'), 1),
+        b't' => (Some('\t'), 1),
+        b'n' => (Some('\n'), 1),
+        b'f' => (Some('\u{000C}'), 1),
+        b'r' => (Some('\r'), 1),
+        b'"' => (Some('"'), 1),
+        b'\\' => (Some('\\'), 1),
+        b'u' if bytes.len() >= 5 => {
+            if let Ok(code) = u32::from_str_radix(&s[1..5], 16) {
+                if let Some(ch) = char::from_u32(code) {
+                    return (Some(ch), 5);
+                }
+            }
+            (Some('u'), 1)
+        }
+        b'U' if bytes.len() >= 9 => {
+            if let Ok(code) = u32::from_str_radix(&s[1..9], 16) {
+                if let Some(ch) = char::from_u32(code) {
+                    return (Some(ch), 9);
+                }
+            }
+            (Some('U'), 1)
+        }
+        b' ' | b'\t' | b'\r' | b'\n' if multiline => {
+            let mut k = 0usize;
+            while k < bytes.len() && matches!(bytes[k], b' ' | b'\t' | b'\r' | b'\n') {
+                k += 1;
+            }
+            (None, k)
+        }
+        other => (Some(other as char), 1),
+    }
+}
+
+/// Decodes a TOML document into comment-free, escape-decoded logical statements with 1-based
+/// starting line numbers. Properly handles multi-line basic/literal strings, unicode escapes,
+/// and backslash line-ending trimming so no TOML syntax trick can hide forbidden dependencies.
+fn decode_toml_statements(content: &str) -> Vec<(usize, String)> {
+    let bytes = content.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut line_no = 1usize;
+    let mut cur = String::new();
+    let mut cur_start_line = 1usize;
+    let mut out = Vec::new();
+
+    let flush = |out: &mut Vec<(usize, String)>, cur: &mut String, start_line: usize| {
+        let trimmed = cur.trim();
+        if !trimmed.is_empty() {
+            out.push((start_line, trimmed.to_string()));
+        }
+        cur.clear();
+    };
+
+    while i < len {
+        if cur.is_empty() && !matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+            cur_start_line = line_no;
+        }
+
+        if bytes[i] == b'#' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+
+        if i + 2 < len && bytes[i] == b'"' && bytes[i + 1] == b'"' && bytes[i + 2] == b'"' {
+            i += 3;
+            if i < len && bytes[i] == b'\r' {
+                i += 1;
+            }
+            if i < len && bytes[i] == b'\n' {
+                i += 1;
+                line_no += 1;
+            }
+            cur.push('"');
+            while i < len {
+                if i + 2 < len && bytes[i] == b'"' && bytes[i + 1] == b'"' && bytes[i + 2] == b'"' {
+                    i += 3;
+                    while i < len && bytes[i] == b'"' {
+                        cur.push('"');
+                        i += 1;
+                    }
+                    break;
+                }
+                if bytes[i] == b'\\' {
+                    i += 1;
+                    let (decoded, consumed) = decode_toml_escape(&content[i..], true);
+                    for &b in &bytes[i..i + consumed] {
+                        if b == b'\n' {
+                            line_no += 1;
+                        }
+                    }
+                    if let Some(ch) = decoded {
+                        cur.push(if ch == '\n' { ' ' } else { ch });
+                    }
+                    i += consumed;
+                } else {
+                    let ch = content[i..].chars().next().unwrap_or(' ');
+                    if ch == '\n' {
+                        line_no += 1;
+                        cur.push(' ');
+                    } else {
+                        cur.push(ch);
+                    }
+                    i += ch.len_utf8();
+                }
+            }
+            cur.push('"');
+            continue;
+        }
+
+        if i + 2 < len && bytes[i] == b'\'' && bytes[i + 1] == b'\'' && bytes[i + 2] == b'\'' {
+            i += 3;
+            if i < len && bytes[i] == b'\r' {
+                i += 1;
+            }
+            if i < len && bytes[i] == b'\n' {
+                i += 1;
+                line_no += 1;
+            }
+            cur.push('\'');
+            while i < len {
+                if i + 2 < len
+                    && bytes[i] == b'\''
+                    && bytes[i + 1] == b'\''
+                    && bytes[i + 2] == b'\''
+                {
+                    i += 3;
+                    while i < len && bytes[i] == b'\'' {
+                        cur.push('\'');
+                        i += 1;
+                    }
+                    break;
+                }
+                let ch = content[i..].chars().next().unwrap_or(' ');
+                if ch == '\n' {
+                    line_no += 1;
+                    cur.push(' ');
+                } else {
+                    cur.push(ch);
+                }
+                i += ch.len_utf8();
+            }
+            cur.push('\'');
+            continue;
+        }
+
+        if bytes[i] == b'"' {
+            i += 1;
+            cur.push('"');
+            while i < len && bytes[i] != b'\n' {
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                if bytes[i] == b'\\' {
+                    i += 1;
+                    let (decoded, consumed) = decode_toml_escape(&content[i..], false);
+                    if let Some(ch) = decoded {
+                        cur.push(ch);
+                    }
+                    i += consumed;
+                } else {
+                    let ch = content[i..].chars().next().unwrap_or(' ');
+                    cur.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            cur.push('"');
+            continue;
+        }
+
+        if bytes[i] == b'\'' {
+            i += 1;
+            cur.push('\'');
+            while i < len && bytes[i] != b'\n' {
+                if bytes[i] == b'\'' {
+                    i += 1;
+                    break;
+                }
+                let ch = content[i..].chars().next().unwrap_or(' ');
+                cur.push(ch);
+                i += ch.len_utf8();
+            }
+            cur.push('\'');
+            continue;
+        }
+
+        if bytes[i] == b'\n' {
+            flush(&mut out, &mut cur, cur_start_line);
+            line_no += 1;
+            i += 1;
+            continue;
+        }
+
+        let ch = content[i..].chars().next().unwrap_or(' ');
+        cur.push(ch);
+        i += ch.len_utf8();
+    }
+    flush(&mut out, &mut cur, cur_start_line);
+    out
+}
+
+/// Lexes Rust source preserving line count and byte offsets:
 /// - Strips `//` line comments and nested `/* ... */` block comments.
-/// - Properly skips normal/byte/raw strings and char literals (never confusing `'a` lifetimes).
+/// - Properly skips normal/byte/c strings (`"..."`, `b"..."`, `c"..."`), raw strings
+///   (`r#"..."#`, `br#"..."#`, `cr#"..."#`), and char literals (`'x'`, `'\''`, `b'\''`).
+/// - Handles raw strings, char literals, and comments inside `#[...]` attributes without
+///   panicking on unclosed or UTF-8 attributes.
 /// - If `strip_cfg_test` is true, blanks out `#[cfg(test)]` / `#[cfg(all(test, ...))]` items
-///   (both `{ ... }` blocks and `;`-terminated items like `#[cfg(test)] mod tests;`).
-/// - If `mask_strings` is true, blanks out string/char literal bodies so they cannot spoof
-///   constants or match arms.
+///   (both `{ ... }` blocks and `;`-terminated items).
+/// - If `mask_strings` is true, blanks out string/char literal bodies.
 fn preprocess_rust_source(content: &str, strip_cfg_test: bool, mask_strings: bool) -> String {
     let bytes = content.as_bytes();
     let len = bytes.len();
@@ -1242,10 +1449,83 @@ fn preprocess_rust_source(content: &str, strip_cfg_test: bool, mask_strings: boo
         }
     };
 
+    let try_raw_str = |pos: usize| -> Option<usize> {
+        let prev_ident = pos > 0 && is_ident_continue(bytes[pos - 1]);
+        if prev_ident {
+            return None;
+        }
+        let plen = if bytes[pos] == b'r' {
+            1usize
+        } else if pos + 1 < len
+            && (bytes[pos] == b'b' || bytes[pos] == b'c')
+            && bytes[pos + 1] == b'r'
+        {
+            2usize
+        } else {
+            return None;
+        };
+        let mut j = pos + plen;
+        let mut hashes = 0usize;
+        while j < len && bytes[j] == b'#' {
+            hashes += 1;
+            j += 1;
+        }
+        if j < len && bytes[j] == b'"' {
+            j += 1;
+            while j < len {
+                if bytes[j] == b'"' {
+                    let mut h = 0usize;
+                    while h < hashes && j + 1 + h < len && bytes[j + 1 + h] == b'#' {
+                        h += 1;
+                    }
+                    if h == hashes {
+                        return Some(j + 1 + hashes);
+                    }
+                }
+                j += 1;
+            }
+            return Some(len);
+        }
+        None
+    };
+
+    let try_char_lit = |pos: usize| -> Option<usize> {
+        let is_bchar = pos + 1 < len
+            && bytes[pos] == b'b'
+            && bytes[pos + 1] == b'\''
+            && !(pos > 0 && is_ident_continue(bytes[pos - 1]));
+        if bytes[pos] != b'\'' && !is_bchar {
+            return None;
+        }
+        let quote_pos = if is_bchar { pos + 1 } else { pos };
+        let next_pos = quote_pos + 1;
+        if next_pos < len && bytes[next_pos] == b'\\' {
+            let mut k = next_pos + 1;
+            if k < len && bytes[k] != b'\n' {
+                k += 1;
+            }
+            while k < len && bytes[k] != b'\'' && bytes[k] != b'\n' {
+                k += 1;
+            }
+            if k < len && bytes[k] == b'\'' {
+                return Some(k + 1);
+            }
+            return None;
+        }
+        if next_pos < len {
+            if let Some(ch) = content[next_pos..].chars().next() {
+                let after_ch = next_pos + ch.len_utf8();
+                if ch != '\n' && after_ch < len && bytes[after_ch] == b'\'' {
+                    return Some(after_ch + 1);
+                }
+            }
+        }
+        None
+    };
+
     while i < len {
         let masked = strip_cfg_test && (in_cfg_test || pending_cfg_test);
 
-        // Line comment
         if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
             let start = i;
             i += 2;
@@ -1256,7 +1536,6 @@ fn preprocess_rust_source(content: &str, strip_cfg_test: bool, mask_strings: boo
             continue;
         }
 
-        // Nested block comment
         if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
             let start = i;
             i += 2;
@@ -1276,58 +1555,23 @@ fn preprocess_rust_source(content: &str, strip_cfg_test: bool, mask_strings: boo
             continue;
         }
 
-        // Raw string literal: r"...", r#"..."#, br"...", br#"..."#
-        let raw_prefix = if bytes[i] == b'r' {
-            Some(1usize)
-        } else if i + 1 < len && bytes[i] == b'b' && bytes[i + 1] == b'r' {
-            Some(2usize)
-        } else {
-            None
-        };
-        if let Some(plen) = raw_prefix {
-            let prev_ident = i > 0 && is_ident_continue(bytes[i - 1]);
-            if !prev_ident {
-                let mut j = i + plen;
-                let mut hashes = 0usize;
-                while j < len && bytes[j] == b'#' {
-                    hashes += 1;
-                    j += 1;
-                }
-                if j < len && bytes[j] == b'"' {
-                    let start = i;
-                    j += 1;
-                    while j < len {
-                        if bytes[j] == b'"' {
-                            let mut h = 0usize;
-                            while h < hashes && j + 1 + h < len && bytes[j + 1 + h] == b'#' {
-                                h += 1;
-                            }
-                            if h == hashes {
-                                j += 1 + hashes;
-                                break;
-                            }
-                        }
-                        j += 1;
-                    }
-                    if masked || mask_strings {
-                        push_masked(&mut out, &bytes[start..j]);
-                    } else {
-                        out.extend_from_slice(&bytes[start..j]);
-                    }
-                    i = j;
-                    continue;
-                }
+        if let Some(end) = try_raw_str(i) {
+            if masked || mask_strings {
+                push_masked(&mut out, &bytes[i..end]);
+            } else {
+                out.extend_from_slice(&bytes[i..end]);
             }
+            i = end;
+            continue;
         }
 
-        // Normal or byte string literal: "..." or b"..."
-        let is_bstr = i + 1 < len
-            && bytes[i] == b'b'
+        let is_prefixed_str = i + 1 < len
+            && (bytes[i] == b'b' || bytes[i] == b'c')
             && bytes[i + 1] == b'"'
             && !(i > 0 && is_ident_continue(bytes[i - 1]));
-        if bytes[i] == b'"' || is_bstr {
+        if bytes[i] == b'"' || is_prefixed_str {
             let start = i;
-            i += if is_bstr { 2 } else { 1 };
+            i += if is_prefixed_str { 2 } else { 1 };
             while i < len {
                 if bytes[i] == b'\\' && i + 1 < len {
                     i += 2;
@@ -1346,56 +1590,53 @@ fn preprocess_rust_source(content: &str, strip_cfg_test: bool, mask_strings: boo
             continue;
         }
 
-        // Char or byte char literal (distinguished from lifetime `'a`)
-        let is_bchar = i + 1 < len
-            && bytes[i] == b'b'
-            && bytes[i + 1] == b'\''
-            && !(i > 0 && is_ident_continue(bytes[i - 1]));
-        if bytes[i] == b'\'' || is_bchar {
-            let quote_pos = if is_bchar { i + 1 } else { i };
-            let next_pos = quote_pos + 1;
-            let char_end = if next_pos < len && bytes[next_pos] == b'\\' {
-                let mut k = next_pos + 1;
-                while k < len && bytes[k] != b'\'' && bytes[k] != b'\n' {
-                    k += 1;
-                }
-                if k < len && bytes[k] == b'\'' {
-                    Some(k + 1)
-                } else {
-                    None
-                }
-            } else if next_pos < len {
-                if let Some(ch) = content[next_pos..].chars().next() {
-                    let after_ch = next_pos + ch.len_utf8();
-                    if ch != '\n' && after_ch < len && bytes[after_ch] == b'\'' {
-                        Some(after_ch + 1)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
+        if let Some(end) = try_char_lit(i) {
+            if masked || mask_strings {
+                push_masked(&mut out, &bytes[i..end]);
             } else {
-                None
-            };
-            if let Some(end) = char_end {
-                if masked || mask_strings {
-                    push_masked(&mut out, &bytes[i..end]);
-                } else {
-                    out.extend_from_slice(&bytes[i..end]);
-                }
-                i = end;
-                continue;
+                out.extend_from_slice(&bytes[i..end]);
             }
+            i = end;
+            continue;
         }
 
-        // Attribute `#[...]` for `#[cfg(test)]` tracking
         if strip_cfg_test && !in_cfg_test && i + 1 < len && bytes[i] == b'#' && bytes[i + 1] == b'['
         {
             let start = i;
             let mut j = i + 2;
             let mut bracket_depth = 1usize;
             while j < len && bracket_depth > 0 {
+                if j + 1 < len && bytes[j] == b'/' && bytes[j + 1] == b'/' {
+                    j += 2;
+                    while j < len && bytes[j] != b'\n' {
+                        j += 1;
+                    }
+                    continue;
+                }
+                if j + 1 < len && bytes[j] == b'/' && bytes[j + 1] == b'*' {
+                    j += 2;
+                    let mut cdepth = 1usize;
+                    while j < len && cdepth > 0 {
+                        if j + 1 < len && bytes[j] == b'/' && bytes[j + 1] == b'*' {
+                            cdepth += 1;
+                            j += 2;
+                        } else if j + 1 < len && bytes[j] == b'*' && bytes[j + 1] == b'/' {
+                            cdepth -= 1;
+                            j += 2;
+                        } else {
+                            j += 1;
+                        }
+                    }
+                    continue;
+                }
+                if let Some(end) = try_raw_str(j) {
+                    j = end;
+                    continue;
+                }
+                if let Some(end) = try_char_lit(j) {
+                    j = end;
+                    continue;
+                }
                 match bytes[j] {
                     b'"' => {
                         j += 1;
@@ -1421,13 +1662,22 @@ fn preprocess_rust_source(content: &str, strip_cfg_test: bool, mask_strings: boo
                     _ => j += 1,
                 }
             }
-            let attr_inner = &content[start + 2..j.saturating_sub(1)];
-            if is_cfg_test_attribute(attr_inner.trim()) {
+            let attr_end = if bracket_depth == 0 && j > start + 2 {
+                j - 1
+            } else {
+                j
+            };
+            let attr_raw = &content[start + 2..attr_end];
+            let attr_clean = preprocess_rust_source(attr_raw, false, false);
+            if is_cfg_test_attribute(attr_clean.trim()) {
                 pending_cfg_test = true;
                 pending_depth = brace_depth;
                 push_masked(&mut out, &bytes[start..j]);
             } else if pending_cfg_test {
                 push_masked(&mut out, &bytes[start..j]);
+            } else if mask_strings {
+                let attr_masked = preprocess_rust_source(&content[start..j], false, true);
+                out.extend_from_slice(attr_masked.as_bytes());
             } else {
                 out.extend_from_slice(&bytes[start..j]);
             }
@@ -1467,7 +1717,12 @@ fn preprocess_rust_source(content: &str, strip_cfg_test: bool, mask_strings: boo
             continue;
         }
 
-        if b == b';' && strip_cfg_test && pending_cfg_test && !in_cfg_test && brace_depth == pending_depth {
+        if b == b';'
+            && strip_cfg_test
+            && pending_cfg_test
+            && !in_cfg_test
+            && brace_depth == pending_depth
+        {
             pending_cfg_test = false;
             out.push(b' ');
             i += 1;
@@ -1521,31 +1776,13 @@ pub fn check_safety_contract_isolation(repo_root: &Path) -> Phase2GateReport {
     }
 
     let mut rs_files = Vec::new();
-    if let Err(err) = collect_prod_rs_files(&src_dir, &mut rs_files) {
+    if let Err(err) = collect_all_rs_files(&crate_root, &mut rs_files) {
         return Phase2GateReport {
             rule: "SAFETY_CONTRACT_EPISTEMIC_ISOLATION",
             passed: false,
             violations,
-            error: Some(format!(
-                "Failed scanning {}: {err}",
-                SAFETY_CONTRACT_SRC_REL_PATH
-            )),
+            error: Some(format!("Failed scanning tools/ucc-safety-contract: {err}")),
         };
-    }
-    let build_rs = crate_root.join("build.rs");
-    if build_rs.is_file() {
-        rs_files.push(build_rs);
-    }
-    let tests_dir = crate_root.join("tests");
-    if tests_dir.is_dir() {
-        if let Err(err) = collect_prod_rs_files(&tests_dir, &mut rs_files) {
-            return Phase2GateReport {
-                rule: "SAFETY_CONTRACT_EPISTEMIC_ISOLATION",
-                passed: false,
-                violations,
-                error: Some(format!("Failed scanning tools/ucc-safety-contract/tests: {err}")),
-            };
-        }
     }
     rs_files.sort();
     if rs_files.is_empty() {
@@ -1568,13 +1805,11 @@ pub fn check_safety_contract_isolation(repo_root: &Path) -> Phase2GateReport {
             .replace('\\', "/");
         match fs::read_to_string(&file) {
             Ok(src) => {
-                // Strip comments (keep #[cfg(test)] so test/build code is also isolated).
-                // Mask string literals when matching Rust identifiers so self-test denylist
-                // strings in `tests/` are not false positives, while keeping strings unmasked
-                // for `specs/hardware` path checks (e.g. `include_str!`).
                 let code_only = preprocess_rust_source(&src, false, true);
                 let with_strings = preprocess_rust_source(&src, false, false);
-                for (idx, (code, raw_code)) in code_only.lines().zip(with_strings.lines()).enumerate() {
+                for (idx, (code, raw_code)) in
+                    code_only.lines().zip(with_strings.lines()).enumerate()
+                {
                     for forbidden in FORBIDDEN_SAFETY_CONTRACT_DEPS {
                         if code_contains_ident(code, forbidden) {
                             violations.push(format!(
@@ -1613,41 +1848,41 @@ pub fn check_safety_contract_isolation(repo_root: &Path) -> Phase2GateReport {
     }
 }
 
-fn is_toml_dependency_section(section: &str) -> bool {
-    let s = section.trim();
-    if s == "dependencies"
-        || s == "dev-dependencies"
-        || s == "build-dependencies"
-        || s.starts_with("dependencies.")
-        || s.starts_with("dev-dependencies.")
-        || s.starts_with("build-dependencies.")
-    {
-        return true;
-    }
-    for seg in s.split('.') {
-        let seg = seg.trim().trim_matches('"').trim_matches('\'');
-        if seg == "dependencies" || seg == "dev-dependencies" || seg == "build-dependencies" {
-            return true;
+fn split_toml_key_segments(key_path: &str) -> Vec<String> {
+    let mut segs = Vec::new();
+    let mut cur = String::new();
+    let mut in_quote: Option<char> = None;
+    for ch in key_path.chars() {
+        if let Some(q) = in_quote {
+            if ch == q {
+                in_quote = None;
+            } else {
+                cur.push(ch);
+            }
+        } else {
+            match ch {
+                '"' | '\'' => in_quote = Some(ch),
+                '.' => {
+                    let s = cur.trim().to_string();
+                    if !s.is_empty() {
+                        segs.push(s);
+                    }
+                    cur.clear();
+                }
+                _ => cur.push(ch),
+            }
         }
     }
-    false
+    let s = cur.trim().to_string();
+    if !s.is_empty() {
+        segs.push(s);
+    }
+    segs
 }
 
-fn is_toml_inline_dep_assignment(line: &str) -> bool {
-    let key = line
-        .split('=')
-        .next()
-        .unwrap_or("")
-        .trim();
-    key == "dependencies"
-        || key == "dev-dependencies"
-        || key == "build-dependencies"
-        || key.starts_with("dependencies.")
-        || key.starts_with("dev-dependencies.")
-        || key.starts_with("build-dependencies.")
-        || key.contains(".dependencies")
-        || key.contains(".dev-dependencies")
-        || key.contains(".build-dependencies")
+fn key_segments_reference_deps(segs: &[String]) -> bool {
+    segs.iter()
+        .any(|s| s == "dependencies" || s == "dev-dependencies" || s == "build-dependencies")
 }
 
 /// Inspects raw `tools/ucc-safety-contract/Cargo.toml` text for forbidden dependencies.
@@ -1655,48 +1890,40 @@ pub fn check_safety_contract_manifest_content(content: &str) -> Vec<String> {
     let mut violations = Vec::new();
     let mut in_deps_section = false;
 
-    for (idx, raw) in content.lines().enumerate() {
-        let line = strip_toml_comment(raw).trim();
-        if line.is_empty() {
-            continue;
-        }
+    for (line_no, line) in decode_toml_statements(content) {
         if line.starts_with('[') && line.ends_with(']') {
             let section = line[1..line.len() - 1].trim();
-            in_deps_section = is_toml_dependency_section(section);
-            // Also check inline sub-tables like `[dependencies.ucc-hardware]`
+            let segs = split_toml_key_segments(section);
+            in_deps_section = key_segments_reference_deps(&segs);
             for forbidden in FORBIDDEN_SAFETY_CONTRACT_DEPS {
-                if section.contains(forbidden) {
+                if section.contains(forbidden) || segs.iter().any(|s| s.contains(forbidden)) {
                     violations.push(format!(
                         "{}:{}: forbidden dependency section `{}`",
-                        SAFETY_CONTRACT_MANIFEST_REL_PATH,
-                        idx + 1,
-                        line
+                        SAFETY_CONTRACT_MANIFEST_REL_PATH, line_no, line
                     ));
                 }
             }
             continue;
         }
-        let check_line = in_deps_section || is_toml_inline_dep_assignment(line);
-        if !check_line {
+        let lhs_is_dep = line
+            .split_once('=')
+            .map(|(lhs, _)| key_segments_reference_deps(&split_toml_key_segments(lhs)))
+            .unwrap_or(false);
+        if !in_deps_section && !lhs_is_dep {
             continue;
         }
         for forbidden in FORBIDDEN_SAFETY_CONTRACT_DEPS {
             if line.contains(forbidden) {
                 violations.push(format!(
                     "{}:{}: forbidden dependency `{}` in `{}`",
-                    SAFETY_CONTRACT_MANIFEST_REL_PATH,
-                    idx + 1,
-                    forbidden,
-                    line
+                    SAFETY_CONTRACT_MANIFEST_REL_PATH, line_no, forbidden, line
                 ));
             }
         }
         if line.contains("specs/hardware") {
             violations.push(format!(
                 "{}:{}: forbidden path reference to `specs/hardware` in `{}`",
-                SAFETY_CONTRACT_MANIFEST_REL_PATH,
-                idx + 1,
-                line
+                SAFETY_CONTRACT_MANIFEST_REL_PATH, line_no, line
             ));
         }
     }
@@ -1741,7 +1968,7 @@ pub fn check_safety_contract_citations(repo_root: &Path) -> Phase2GateReport {
     }
 
     let mut rs_files = Vec::new();
-    if let Err(err) = collect_prod_rs_files(&src_dir, &mut rs_files) {
+    if let Err(err) = collect_all_rs_files(&src_dir, &mut rs_files) {
         return Phase2GateReport {
             rule: "SAFETY_CONTRACT_SOURCE_AND_CITATION",
             passed: false,
@@ -1820,19 +2047,99 @@ pub fn check_safety_contract_citations(repo_root: &Path) -> Phase2GateReport {
 
 fn is_citation_type_annotation(rhs: &str) -> bool {
     let trimmed = rhs.trim_start();
-    if trimmed.starts_with('&') || trimmed.starts_with("Cow<") || trimmed.starts_with("Option<") {
+    if trimmed.starts_with("&'")
+        || trimmed.starts_with("&str")
+        || trimmed.starts_with("&mut ")
+        || trimmed.starts_with("Cow<")
+        || trimmed.starts_with("Option<")
+    {
         return true;
     }
     if let Some(rest) = trimmed.strip_prefix("String") {
         let rest_t = rest.trim_start();
-        // Bare `citation: String,` or `citation: String }` is a struct field type;
-        // `citation: String::new()` or `citation: String::from(...)` is a value expression!
         return rest_t.starts_with(',') || rest_t.starts_with('}') || rest_t.is_empty();
     }
     false
 }
 
-fn extract_leading_rust_string_literal(s: &str) -> Option<&str> {
+fn unescape_rust_string_body(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 1;
+            match bytes[i] {
+                b'n' => {
+                    out.push('\n');
+                    i += 1;
+                }
+                b'r' => {
+                    out.push('\r');
+                    i += 1;
+                }
+                b't' => {
+                    out.push('\t');
+                    i += 1;
+                }
+                b'0' => {
+                    out.push('\0');
+                    i += 1;
+                }
+                b'\\' => {
+                    out.push('\\');
+                    i += 1;
+                }
+                b'"' => {
+                    out.push('"');
+                    i += 1;
+                }
+                b'\'' => {
+                    out.push('\'');
+                    i += 1;
+                }
+                b'x' if i + 3 <= bytes.len() => {
+                    if let Ok(v) = u8::from_str_radix(&raw[i + 1..i + 3], 16) {
+                        out.push(v as char);
+                        i += 3;
+                    } else {
+                        i += 1;
+                    }
+                }
+                b'u' if i + 2 < bytes.len() && bytes[i + 1] == b'{' => {
+                    if let Some(end) = raw[i + 2..].find('}') {
+                        let hex = raw[i + 2..i + 2 + end].replace('_', "");
+                        if let Ok(code) = u32::from_str_radix(&hex, 16) {
+                            if let Some(ch) = char::from_u32(code) {
+                                out.push(ch);
+                            }
+                        }
+                        i += 2 + end + 1;
+                    } else {
+                        i += 1;
+                    }
+                }
+                b'\n' | b'\r' => {
+                    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                }
+                _ => {
+                    let ch = raw[i..].chars().next().unwrap_or(' ');
+                    out.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+        } else {
+            let ch = raw[i..].chars().next().unwrap_or(' ');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn extract_leading_rust_string_literal(s: &str) -> Option<String> {
     let s = s.trim_start();
     if let Some(rest) = s.strip_prefix('"') {
         let mut escaped = false;
@@ -1844,7 +2151,7 @@ fn extract_leading_rust_string_literal(s: &str) -> Option<&str> {
             if b == b'\\' {
                 escaped = true;
             } else if b == b'"' {
-                return Some(&rest[..i]);
+                return Some(unescape_rust_string_body(&rest[..i]));
             }
         }
         return None;
@@ -1859,7 +2166,30 @@ fn extract_leading_rust_string_literal(s: &str) -> Option<&str> {
                 end_pat.push('#');
             }
             if let Some(pos) = body.find(&end_pat) {
-                return Some(&body[..pos]);
+                return Some(body[..pos].to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_citation_literal_value(rhs: &str) -> Option<String> {
+    let rhs = rhs.trim_start();
+    if let Some(lit) = extract_leading_rust_string_literal(rhs) {
+        return Some(lit);
+    }
+    for prefix in [
+        "String::from",
+        "std::string::String::from",
+        "Cow::Borrowed",
+        "std::borrow::Cow::Borrowed",
+    ] {
+        if let Some(after) = rhs.strip_prefix(prefix) {
+            let after = after.trim_start();
+            if let Some(inside) = after.strip_prefix('(') {
+                if let Some(lit) = extract_leading_rust_string_literal(inside) {
+                    return Some(lit);
+                }
             }
         }
     }
@@ -1871,10 +2201,7 @@ fn scan_safety_contract_source(
     content: &str,
     violations: &mut Vec<String>,
 ) -> (bool, bool, usize) {
-    // Strip comments and #[cfg(test)] while preserving string literals and line numbers.
     let prod = preprocess_rust_source(content, true, false);
-    // Also prepare a string-masked copy so `enum SafetySource` / `FirmwareDisassembly` / `citation:`
-    // inside string literals are never misparsed as code.
     let prod_masked = preprocess_rust_source(content, true, true);
 
     let mut has_safety_source = false;
@@ -1895,8 +2222,6 @@ fn scan_safety_contract_source(
         }
     }
 
-    // Scan every `citation:` occurrence across the full prod_masked buffer (handles single-line
-    // struct literals like `SafetyInvariant { source: ..., citation: "" }` AND multiline `citation:\n "",`).
     let mut citation_count = 0usize;
     let mbytes = prod_masked.as_bytes();
     let needle = "citation";
@@ -1913,7 +2238,6 @@ fn scan_safety_contract_source(
             continue;
         }
 
-        // Skip whitespace after `citation` and require a single `:` (not `::`).
         let mut colon_pos = after_ident;
         while colon_pos < mbytes.len() && mbytes[colon_pos].is_ascii_whitespace() {
             colon_pos += 1;
@@ -1926,34 +2250,24 @@ fn scan_safety_contract_source(
         }
 
         let line_no = prod_masked[..abs].bytes().filter(|&b| b == b'\n').count() + 1;
-        // Read the RHS from `prod` (which has identical byte offsets and preserves string literals).
         let rhs = prod[colon_pos + 1..].trim_start();
         if is_citation_type_annotation(rhs) {
             continue;
         }
 
         citation_count += 1;
-        if let Some(lit) = extract_leading_rust_string_literal(rhs) {
+        if let Some(lit) = extract_citation_literal_value(rhs) {
             if lit.trim().is_empty() {
+                let preview: String = rhs.lines().next().unwrap_or("").chars().take(48).collect();
                 violations.push(format!(
-                    "{rel_path}:{line_no}: empty `citation` string literal"
+                    "{rel_path}:{line_no}: empty `citation` string literal `{preview}`"
                 ));
             }
-        } else if rhs.starts_with("String::new()") {
+        } else {
+            let preview: String = rhs.lines().next().unwrap_or("").chars().take(48).collect();
             violations.push(format!(
-                "{rel_path}:{line_no}: empty `citation: String::new()`"
+                "{rel_path}:{line_no}: non-literal or empty `citation` value `{preview}`"
             ));
-        } else if let Some(after_from) = rhs.strip_prefix("String::from") {
-            let after_from = after_from.trim_start();
-            if let Some(inside_paren) = after_from.strip_prefix('(') {
-                if let Some(lit) = extract_leading_rust_string_literal(inside_paren) {
-                    if lit.trim().is_empty() {
-                        violations.push(format!(
-                            "{rel_path}:{line_no}: empty `citation: String::from(\"\")`"
-                        ));
-                    }
-                }
-            }
         }
     }
 
@@ -1985,8 +2299,9 @@ pub fn compare_validation_gen_bytes(expected: &[u8], actual: &[u8]) -> Result<()
 
 /// Gate 3: Zero-diff verification of `kernel/uwcc-rs/src/validation_gen.rs` against `tools/ucc-spec-gen`.
 pub fn check_validation_gen_zero_diff(repo_root: &Path) -> Phase2GateReport {
-    let spec_gen_manifest = repo_root.join(SPEC_GEN_MANIFEST_REL_PATH);
-    let validation_gen = repo_root.join(VALIDATION_GEN_REL_PATH);
+    let canonical_root = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+    let spec_gen_manifest = canonical_root.join(SPEC_GEN_MANIFEST_REL_PATH);
+    let validation_gen = canonical_root.join(VALIDATION_GEN_REL_PATH);
 
     let mut missing = Vec::new();
     if !spec_gen_manifest.is_file() {
@@ -2011,7 +2326,7 @@ pub fn check_validation_gen_zero_diff(repo_root: &Path) -> Phase2GateReport {
     }
 
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| std::ffi::OsString::from("cargo"));
-    let tools_manifest = repo_root.join("tools/Cargo.toml");
+    let tools_manifest = canonical_root.join("tools/Cargo.toml");
     let output = std::process::Command::new(cargo)
         .arg("run")
         .arg("--quiet")
@@ -2024,8 +2339,8 @@ pub fn check_validation_gen_zero_diff(repo_root: &Path) -> Phase2GateReport {
         .arg("--")
         .arg("--check")
         .arg("--repo-root")
-        .arg(repo_root)
-        .current_dir(repo_root)
+        .arg(&canonical_root)
+        .current_dir(&canonical_root)
         .output();
 
     match output {
@@ -2131,7 +2446,7 @@ pub fn check_kernel_validation_bounds(repo_root: &Path) -> Phase2GateReport {
     }
 
     let mut rs_files = Vec::new();
-    if let Err(err) = collect_prod_rs_files(&contract_dir, &mut rs_files) {
+    if let Err(err) = collect_all_rs_files(&contract_dir, &mut rs_files) {
         return Phase2GateReport {
             rule: "KERNEL_VALIDATION_SAFETY_BOUNDS",
             passed: false,
@@ -2155,6 +2470,7 @@ pub fn check_kernel_validation_bounds(repo_root: &Path) -> Phase2GateReport {
         };
     }
 
+    let mut violations = Vec::new();
     let mut extracted = ExtractedContractBounds::default();
     for file in rs_files {
         let rel = file
@@ -2174,10 +2490,15 @@ pub fn check_kernel_validation_bounds(repo_root: &Path) -> Phase2GateReport {
             }
         };
         let prod_csrc = preprocess_rust_source(&csrc, true, true);
-        tighten_bounds_from_safety_contract(&prod_csrc, &mut bounds, &mut extracted);
+        tighten_bounds_from_safety_contract(
+            &rel,
+            &prod_csrc,
+            &mut bounds,
+            &mut extracted,
+            &mut violations,
+        );
     }
 
-    let mut violations = Vec::new();
     if !extracted.saw_deadman_min {
         violations.push(format!(
             "{SAFETY_CONTRACT_SRC_REL_PATH}: missing required `deadman_min_ms` / `MIN_DEADMAN_MS` bound"
@@ -2198,86 +2519,182 @@ pub fn check_kernel_validation_bounds(repo_root: &Path) -> Phase2GateReport {
     }
 }
 
+fn parse_rust_u64_literal(raw: &str) -> Option<u64> {
+    let mut s = raw.trim().replace('_', "");
+    for suffix in [
+        "u128", "u64", "u32", "u16", "u8", "usize", "i128", "i64", "i32", "i16", "i8", "isize",
+    ] {
+        if let Some(stripped) = s.strip_suffix(suffix) {
+            s = stripped.to_string();
+            break;
+        }
+    }
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).ok()
+    } else if let Some(bin) = s.strip_prefix("0b").or_else(|| s.strip_prefix("0B")) {
+        u64::from_str_radix(bin, 2).ok()
+    } else if let Some(oct) = s.strip_prefix("0o").or_else(|| s.strip_prefix("0O")) {
+        u64::from_str_radix(oct, 8).ok()
+    } else {
+        s.parse::<u64>().ok()
+    }
+}
+
 fn tighten_bounds_from_safety_contract(
+    rel_path: &str,
     prod_contract_src: &str,
     bounds: &mut KernelSafetyBounds,
     extracted: &mut ExtractedContractBounds,
+    violations: &mut Vec<String>,
 ) {
-    if let Ok(Some(v)) = parse_unique_rust_const_u64(prod_contract_src, "MAX_PWUP_LEVEL") {
+    let mut read_const = |name: &str| -> Option<u64> {
+        match parse_unique_rust_const_u64(prod_contract_src, name) {
+            Ok(v) => v,
+            Err(err) => {
+                violations.push(format!("{rel_path}: {err}"));
+                None
+            }
+        }
+    };
+
+    if let Some(v) = read_const("MAX_PWUP_LEVEL") {
         bounds.max_pwup_level = bounds.max_pwup_level.min(v);
     }
-    if let Ok(Some(v)) = parse_unique_rust_const_u64(prod_contract_src, "MAX_PWBT_EIGHTH_WATTS") {
+    if let Some(v) = read_const("MAX_PWBT_EIGHTH_WATTS") {
         bounds.max_pwbt_eighth_watts = bounds.max_pwbt_eighth_watts.min(v);
     }
-    if let Ok(Some(v)) = parse_unique_rust_const_u64(prod_contract_src, "MAX_PWDB_EIGHTH_WATTS") {
+    if let Some(v) = read_const("MAX_PWDB_EIGHTH_WATTS") {
         bounds.max_pwdb_eighth_watts = bounds.max_pwdb_eighth_watts.min(v);
     }
-    if let Ok(Some(v)) = parse_unique_rust_const_u64(prod_contract_src, "MAX_FAN_DUTY_RAW") {
+    if let Some(v) = read_const("MAX_FAN_DUTY_RAW") {
         bounds.max_fan_duty_raw = bounds.max_fan_duty_raw.min(v);
     }
-    if let Some(v) = parse_unique_rust_const_u64(prod_contract_src, "MAX_DEADMAN_MS")
-        .ok()
-        .flatten()
-        .or_else(|| parse_rust_field_u64(prod_contract_src, "deadman_max_ms"))
-    {
+    if let Some(v) = read_const("MAX_DEADMAN_MS") {
         bounds.max_deadman_ms = bounds.max_deadman_ms.min(v);
         extracted.saw_deadman_max = true;
     }
-    if let Some(v) = parse_unique_rust_const_u64(prod_contract_src, "MIN_DEADMAN_MS")
-        .ok()
-        .flatten()
-        .or_else(|| parse_rust_field_u64(prod_contract_src, "deadman_min_ms"))
-    {
+    for v in parse_all_rust_field_u64(prod_contract_src, "deadman_max_ms") {
+        bounds.max_deadman_ms = bounds.max_deadman_ms.min(v);
+        extracted.saw_deadman_max = true;
+    }
+    if let Some(v) = read_const("MIN_DEADMAN_MS") {
+        bounds.min_deadman_ms = bounds.min_deadman_ms.max(v);
+        extracted.saw_deadman_min = true;
+    }
+    for v in parse_all_rust_field_u64(prod_contract_src, "deadman_min_ms") {
         bounds.min_deadman_ms = bounds.min_deadman_ms.max(v);
         extracted.saw_deadman_min = true;
     }
 }
 
-fn parse_rust_field_u64(prod_content: &str, field_name: &str) -> Option<u64> {
+fn parse_all_rust_field_u64(prod_content: &str, field_name: &str) -> Vec<u64> {
+    let mut vals = Vec::new();
     for raw in prod_content.lines() {
         let code = raw.trim();
         if let Some(rhs) = extract_field_rhs(code, field_name) {
-            let lit = rhs.trim_end_matches(',').trim().replace('_', "");
-            if let Some(hex) = lit.strip_prefix("0x").or_else(|| lit.strip_prefix("0X")) {
-                if let Ok(v) = u64::from_str_radix(hex, 16) {
-                    return Some(v);
-                }
-            } else if let Ok(v) = lit.parse::<u64>() {
-                return Some(v);
+            let lit = rhs.trim_end_matches(',').trim();
+            if let Some(v) = parse_rust_u64_literal(lit) {
+                vals.push(v);
             }
         }
     }
-    None
+    vals
 }
 
-fn extract_fn_body<'a>(prod_content: &'a str, fn_name: &str) -> Option<&'a str> {
-    let needle = format!("fn {fn_name}");
-    let mut search = 0usize;
-    while let Some(pos) = prod_content[search..].find(&needle) {
-        let abs = search + pos;
-        let after = abs + needle.len();
-        search = after;
-        let left_ok = abs == 0 || !is_ident_continue(prod_content.as_bytes()[abs - 1]);
-        let right_ok = after == prod_content.len()
-            || !is_ident_continue(prod_content.as_bytes()[after]);
-        if !left_ok || !right_ok {
+fn extract_top_level_fn_bodies<'a>(prod_content: &'a str, fn_name: &str) -> Vec<&'a str> {
+    let bytes = prod_content.as_bytes();
+    let len = bytes.len();
+    let mut bodies = Vec::new();
+    let mut brace_depth = 0usize;
+    let mut i = 0usize;
+
+    while i < len {
+        if bytes[i] == b'{' {
+            brace_depth += 1;
+            i += 1;
             continue;
         }
-        let brace_rel = prod_content[after..].find('{')?;
-        let body_start = after + brace_rel + 1;
-        let mut depth = 1usize;
-        for (i, b) in prod_content[body_start..].bytes().enumerate() {
-            if b == b'{' {
-                depth += 1;
-            } else if b == b'}' {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(&prod_content[body_start..body_start + i]);
+        if bytes[i] == b'}' {
+            brace_depth = brace_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+
+        if brace_depth == 0
+            && i + 2 < len
+            && bytes[i] == b'f'
+            && bytes[i + 1] == b'n'
+            && bytes[i + 2].is_ascii_whitespace()
+            && (i == 0 || !is_ident_continue(bytes[i - 1]))
+        {
+            let mut j = i + 2;
+            while j < len && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if prod_content[j..].starts_with(fn_name) {
+                let after = j + fn_name.len();
+                let right_ok = after == len || !is_ident_continue(bytes[after]);
+                if right_ok {
+                    let mut k = after;
+                    let mut paren_depth = 0usize;
+                    let mut found_brace = None;
+                    while k < len {
+                        match bytes[k] {
+                            b'(' => paren_depth += 1,
+                            b')' => paren_depth = paren_depth.saturating_sub(1),
+                            b';' if paren_depth == 0 => break,
+                            b'{' if paren_depth == 0 => {
+                                found_brace = Some(k);
+                                break;
+                            }
+                            _ => {}
+                        }
+                        k += 1;
+                    }
+                    if let Some(open_pos) = found_brace {
+                        let body_start = open_pos + 1;
+                        let mut d = 1usize;
+                        let mut m = body_start;
+                        while m < len && d > 0 {
+                            if bytes[m] == b'{' {
+                                d += 1;
+                            } else if bytes[m] == b'}' {
+                                d -= 1;
+                                if d == 0 {
+                                    bodies.push(&prod_content[body_start..m]);
+                                    i = m + 1;
+                                    break;
+                                }
+                            }
+                            m += 1;
+                        }
+                        if d == 0 {
+                            continue;
+                        }
+                    }
                 }
             }
         }
+        i += 1;
     }
-    None
+
+    bodies
+}
+
+fn has_standalone_match_arm(compact_lower: &str, arm: &str) -> bool {
+    let mut start = 0usize;
+    while let Some(pos) = compact_lower[start..].find(arm) {
+        let abs = start + pos;
+        let after = abs + arm.len();
+        start = abs + 1;
+        let left_ok = abs == 0 || matches!(compact_lower.as_bytes()[abs - 1], b'{' | b',' | b'|');
+        let right_ok = after == compact_lower.len()
+            || matches!(compact_lower.as_bytes()[after], b',' | b'}');
+        if left_ok && right_ok {
+            return true;
+        }
+    }
+    false
 }
 
 /// Validates `kernel/uwcc-rs/src/validation.rs` source against `bounds`.
@@ -2286,8 +2703,6 @@ pub fn validate_kernel_validation_content(
     bounds: KernelSafetyBounds,
 ) -> Vec<String> {
     let mut violations = Vec::new();
-    // Strip comments, string/char literals, and #[cfg(test)] blocks so nothing outside live
-    // production code can spoof constants or `ec_write_clear_mask()`.
     let prod = preprocess_rust_source(content, true, true);
 
     let mut extracted_vals = std::collections::BTreeMap::<&str, u64>::new();
@@ -2316,7 +2731,7 @@ pub fn validate_kernel_validation_content(
             Ok(None) => violations.push(format!(
                 "{KERNEL_VALIDATION_REL_PATH}: missing required safety constant `{name}`"
             )),
-            Err(dup) => violations.push(format!("{KERNEL_VALIDATION_REL_PATH}: {dup}")),
+            Err(err) => violations.push(format!("{KERNEL_VALIDATION_REL_PATH}: {err}")),
         }
     }
 
@@ -2338,11 +2753,10 @@ pub fn validate_kernel_validation_content(
             Ok(None) => violations.push(format!(
                 "{KERNEL_VALIDATION_REL_PATH}: missing required safety constant `{name}`"
             )),
-            Err(dup) => violations.push(format!("{KERNEL_VALIDATION_REL_PATH}: {dup}")),
+            Err(err) => violations.push(format!("{KERNEL_VALIDATION_REL_PATH}: {err}")),
         }
     }
 
-    // Verify UWCC_DEADMAN_DEFAULT_MS is present and lies within [UWCC_DEADMAN_MIN_MS, UWCC_DEADMAN_MAX_MS].
     match parse_unique_rust_const_u64(&prod, "UWCC_DEADMAN_DEFAULT_MS") {
         Ok(Some(default_ms)) => {
             if let (Some(&min_ms), Some(&max_ms)) = (
@@ -2359,10 +2773,9 @@ pub fn validate_kernel_validation_content(
         Ok(None) => violations.push(format!(
             "{KERNEL_VALIDATION_REL_PATH}: missing required safety constant `UWCC_DEADMAN_DEFAULT_MS`"
         )),
-        Err(dup) => violations.push(format!("{KERNEL_VALIDATION_REL_PATH}: {dup}")),
+        Err(err) => violations.push(format!("{KERNEL_VALIDATION_REL_PATH}: {err}")),
     }
 
-    // Reject MIN > MAX range inversions.
     for (min_name, max_name) in [
         ("UWCC_DEADMAN_MIN_MS", "UWCC_DEADMAN_MAX_MS"),
         ("EC_READ_ADDR_MIN", "EC_READ_ADDR_MAX"),
@@ -2380,23 +2793,39 @@ pub fn validate_kernel_validation_content(
         }
     }
 
-    // Must unconditionally force-clear 0x07C5 BIT(4) and 0x07B9 BIT(7) inside `fn ec_write_clear_mask()`.
-    match extract_fn_body(&prod, "ec_write_clear_mask") {
-        Some(body) => {
-            let compact: String = body.chars().filter(|c| !c.is_whitespace()).collect();
-            if !compact.contains("0x07C5=>0x10") {
+    let bodies = extract_top_level_fn_bodies(&prod, "ec_write_clear_mask");
+    match bodies.as_slice() {
+        [] => violations.push(format!(
+            "{KERNEL_VALIDATION_REL_PATH}: missing required top-level `fn ec_write_clear_mask()`"
+        )),
+        [body] => {
+            let trimmed = body.trim();
+            let compact_lower: String = trimmed
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            if !trimmed.starts_with("match")
+                || !trimmed.ends_with('}')
+                || code_contains_ident(body, "return")
+            {
+                violations.push(format!(
+                    "{KERNEL_VALIDATION_REL_PATH}: `ec_write_clear_mask()` must be a direct `match` expression without early returns"
+                ));
+            }
+            if !has_standalone_match_arm(&compact_lower, "0x07c5=>0x10") {
                 violations.push(format!(
                     "{KERNEL_VALIDATION_REL_PATH}: missing mandatory `0x07C5 => 0x10` in ec_write_clear_mask()"
                 ));
             }
-            if !compact.contains("0x07B9=>0x80") {
+            if !has_standalone_match_arm(&compact_lower, "0x07b9=>0x80") {
                 violations.push(format!(
                     "{KERNEL_VALIDATION_REL_PATH}: missing mandatory `0x07B9 => 0x80` in ec_write_clear_mask()"
                 ));
             }
         }
-        None => violations.push(format!(
-            "{KERNEL_VALIDATION_REL_PATH}: missing required `fn ec_write_clear_mask()`"
+        _ => violations.push(format!(
+            "{KERNEL_VALIDATION_REL_PATH}: duplicate top-level `fn ec_write_clear_mask()` definitions"
         )),
     }
 
@@ -2404,35 +2833,72 @@ pub fn validate_kernel_validation_content(
 }
 
 fn parse_unique_rust_const_u64(prod_content: &str, const_name: &str) -> Result<Option<u64>, String> {
-    let needle = format!("const {const_name}:");
+    let bytes = prod_content.as_bytes();
+    let len = bytes.len();
+    let mut brace_depth = 0usize;
     let mut found: Option<u64> = None;
-    for raw in prod_content.lines() {
-        let code = raw.trim();
-        if let Some(pos) = code.find(&needle) {
-            let left_ok = pos == 0 || !is_ident_continue(code.as_bytes()[pos - 1]);
-            if !left_ok {
-                continue;
+    let mut i = 0usize;
+
+    while i < len {
+        if bytes[i] == b'{' {
+            brace_depth += 1;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'}' {
+            brace_depth = brace_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if brace_depth == 0
+            && i + 5 < len
+            && &prod_content[i..i + 5] == "const"
+            && bytes[i + 5].is_ascii_whitespace()
+            && (i == 0 || !is_ident_continue(bytes[i - 1]))
+        {
+            let mut j = i + 5;
+            while j < len && bytes[j].is_ascii_whitespace() {
+                j += 1;
             }
-            let after = &code[pos + needle.len()..];
-            let Some((_, rhs)) = after.split_once('=') else {
-                continue;
-            };
-            let lit = rhs.trim().trim_end_matches(';').trim().replace('_', "");
-            let parsed = if let Some(hex) = lit.strip_prefix("0x").or_else(|| lit.strip_prefix("0X"))
-            {
-                u64::from_str_radix(hex, 16).ok()
-            } else {
-                lit.parse::<u64>().ok()
-            };
-            if let Some(val) = parsed {
-                if found.is_some() {
-                    return Err(format!(
-                        "duplicate non-test definition of safety constant `{const_name}`"
-                    ));
+            if prod_content[j..].starts_with(const_name) {
+                let after_name = j + const_name.len();
+                let right_ok = after_name == len || !is_ident_continue(bytes[after_name]);
+                if right_ok {
+                    let mut k = after_name;
+                    while k < len && bytes[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                    if k < len && bytes[k] == b':' {
+                        let Some(semi_rel) = prod_content[k + 1..].find(';') else {
+                            return Err(format!(
+                                "unterminated safety constant `{const_name}` definition"
+                            ));
+                        };
+                        let stmt = &prod_content[k + 1..k + 1 + semi_rel];
+                        let Some((_, rhs)) = stmt.split_once('=') else {
+                            return Err(format!(
+                                "safety constant `{const_name}` missing `=` initializer"
+                            ));
+                        };
+                        let Some(val) = parse_rust_u64_literal(rhs) else {
+                            return Err(format!(
+                                "non-literal safety constant `{const_name}` initializer `{}`",
+                                rhs.trim()
+                            ));
+                        };
+                        if found.is_some() {
+                            return Err(format!(
+                                "duplicate non-test definition of safety constant `{const_name}`"
+                            ));
+                        }
+                        found = Some(val);
+                        i = k + 1 + semi_rel + 1;
+                        continue;
+                    }
                 }
-                found = Some(val);
             }
         }
+        i += 1;
     }
     Ok(found)
 }
@@ -3026,5 +3492,61 @@ pub fn mk() -> (SafetyInvariant, SafetyInvariant, SafetyInvariant, SafetyInvaria
             bad.iter().any(|v| v.contains("UWCC_DEADMAN_DEFAULT_MS")),
             "got: {bad:?}"
         );
+    }
+
+    #[test]
+    fn phase2_wave7_blocks_lexer_toml_citation_and_gate4_bypasses() {
+        let escaped_char_src = "const _: [char; 2] = ['\\'','\"'];\nuse ucc_hardware::HardwareSpec;\nconst _: &str = \"\";\n";
+        let stripped = preprocess_rust_source(escaped_char_src, false, true);
+        assert!(code_contains_ident(&stripped, "ucc_hardware"), "got: {stripped}");
+
+        let cstr_src = "const _: &core::ffi::CStr = cr#\"\"#;\nuse ucc_hardware::HardwareSpec;\nconst _: &str = \"\";\n";
+        let stripped2 = preprocess_rust_source(cstr_src, false, true);
+        assert!(code_contains_ident(&stripped2, "ucc_hardware"), "got: {stripped2}");
+
+        let _ = preprocess_rust_source("#[é", true, true);
+        let attr_src = "#[doc = r#\"\"]\"#]\npub enum SafetySource { PhysicalLimit, FirmwareDisassembly }\n#[doc = \"\"]\n";
+        let stripped3 = preprocess_rust_source(attr_src, true, true);
+        assert!(code_contains_ident(&stripped3, "FirmwareDisassembly"), "got: {stripped3}");
+
+        let toml_bypass = r#"
+[package]
+name = "ucc-safety-contract"
+version = "0.1.0"
+
+"dependencies".hw = { unused = ''''#'''', package = "ucc-\u0068ardware", path = "../../crates/ucc-hardware" }
+"#;
+        let v = check_safety_contract_manifest_content(toml_bypass);
+        assert!(v.iter().any(|m| m.contains("ucc-hardware")), "got: {v:?}");
+
+        let mut cit_violations = Vec::new();
+        scan_safety_contract_source(
+            "lib.rs",
+            r#"
+pub enum SafetySource { PhysicalLimit }
+pub struct SafetyInvariant { pub citation: &'static str }
+pub fn f() {
+    let _ = SafetyInvariant { citation: &"" };
+    let _ = SafetyInvariant { citation: "\t\n " };
+    let _ = SafetyInvariant { citation: String::default() };
+}
+"#,
+            &mut cit_violations,
+        );
+        assert_eq!(cit_violations.len(), 3, "got: {cit_violations:?}");
+
+        let live_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join(KERNEL_VALIDATION_REL_PATH);
+        let live = fs::read_to_string(&live_path).expect("read live validation.rs");
+        let bypass4 = live
+            .replace("UWCC_PWBT_MAX_WATTS: u32 = 2400;", "UWCC_PWBT_MAX_WATTS: u32 = 3200 + 0;")
+            .replace("0x07C5 => 0x10,", "0x07C5 => 0x10 & 0,");
+        let bad4 = validate_kernel_validation_content(&bypass4, KernelSafetyBounds::default());
+        assert!(bad4.iter().any(|m| m.contains("UWCC_PWBT_MAX_WATTS")), "got: {bad4:?}");
+        assert!(bad4.iter().any(|m| m.contains("0x07C5 => 0x10")), "got: {bad4:?}");
     }
 }

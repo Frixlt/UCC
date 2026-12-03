@@ -24,6 +24,29 @@ use crate::solver::{BackwardEulerSolver, SolverError};
 /// inside `WorldSnapshot::hardware_state.resources` for bit-exact `C09` checkpoint/restore.
 pub const PLANT_SNAPSHOT_RESOURCE_KEY: &str = "__plant_envelope_state";
 
+fn serialize_canonical_opt_f64<S>(v: &Option<f64>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match v {
+        Some(x) => serializer.serialize_some(&canonicalize_f64(*x)),
+        None => serializer.serialize_none(),
+    }
+}
+
+fn serialize_canonical_opt_f64_pair<S>(
+    v: &Option<(f64, f64)>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match v {
+        Some((a, b)) => serializer.serialize_some(&(canonicalize_f64(*a), canonicalize_f64(*b))),
+        None => serializer.serialize_none(),
+    }
+}
+
 /// Thermal node identifier for critical margin reporting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ThermalNode {
@@ -293,9 +316,9 @@ pub struct AdversarialPlantEnvelope {
     #[serde(serialize_with = "serialize_canonical_f64")]
     pub dust_resistance_multiplier: f64,
     pub active_profiles: BTreeMap<String, AdversarialProfile>,
-    #[serde(default)]
+    #[serde(default, serialize_with = "serialize_canonical_opt_f64")]
     pub nominal_ambient_temp_c: Option<f64>,
-    #[serde(default)]
+    #[serde(default, serialize_with = "serialize_canonical_opt_f64_pair")]
     pub nominal_power_w: Option<(f64, f64)>,
     pub last_boot_ns: u64,
     pub total_substeps: u64,
@@ -378,7 +401,7 @@ impl AdversarialPlantEnvelope {
             }
             AdversarialProfile::WorstCaseAmbient { ambient_temp_c } => {
                 self.nominal_ambient_temp_c
-                    .get_or_insert(self.ambient_temp_c);
+                    .get_or_insert(canonicalize_f64(self.ambient_temp_c));
                 self.ambient_temp_c = *ambient_temp_c;
             }
             AdversarialProfile::DustCloggedHeatsink {
@@ -391,7 +414,7 @@ impl AdversarialPlantEnvelope {
                 gpu_power_w,
             } => {
                 self.nominal_power_w
-                    .get_or_insert((self.cpu_power_w, self.gpu_power_w));
+                    .get_or_insert((canonicalize_f64(self.cpu_power_w), canonicalize_f64(self.gpu_power_w)));
                 self.cpu_power_w = *cpu_power_w;
                 self.gpu_power_w = *gpu_power_w;
             }
@@ -445,6 +468,7 @@ impl AdversarialPlantEnvelope {
             ActuatorChange::AmbientTempC(t) => {
                 self.ambient_temp_c = t;
                 self.nominal_ambient_temp_c = None;
+                self.active_profiles.remove("worst_case_ambient");
             }
             ActuatorChange::ApplyProfile(p) => {
                 self.apply_profile(p);
@@ -533,6 +557,61 @@ impl AdversarialPlantEnvelope {
                 iter: 0,
                 residual: None,
             });
+        }
+        if let Some(amb) = self.nominal_ambient_temp_c {
+            if !amb.is_finite() {
+                return Err(SolverError::SolverNonConvergence {
+                    reason: "non-finite nominal_ambient_temp_c".to_owned(),
+                    iter: 0,
+                    residual: None,
+                });
+            }
+        }
+        if let Some((cpu_w, gpu_w)) = self.nominal_power_w {
+            if !cpu_w.is_finite() || !gpu_w.is_finite() || cpu_w < 0.0 || gpu_w < 0.0 {
+                return Err(SolverError::SolverNonConvergence {
+                    reason: "non-finite or negative nominal_power_w".to_owned(),
+                    iter: 0,
+                    residual: None,
+                });
+            }
+        }
+        for profile in self.active_profiles.values() {
+            match profile {
+                AdversarialProfile::WorstCaseAmbient { ambient_temp_c }
+                    if !ambient_temp_c.is_finite() =>
+                {
+                    return Err(SolverError::SolverNonConvergence {
+                        reason: "non-finite WorstCaseAmbient profile payload".to_owned(),
+                        iter: 0,
+                        residual: None,
+                    });
+                }
+                AdversarialProfile::DustCloggedHeatsink {
+                    resistance_multiplier,
+                } if !resistance_multiplier.is_finite() || *resistance_multiplier < 1.0 => {
+                    return Err(SolverError::SolverNonConvergence {
+                        reason: "invalid DustCloggedHeatsink profile payload".to_owned(),
+                        iter: 0,
+                        residual: None,
+                    });
+                }
+                AdversarialProfile::SuddenLoadStep {
+                    cpu_power_w,
+                    gpu_power_w,
+                } if !cpu_power_w.is_finite()
+                    || !gpu_power_w.is_finite()
+                    || *cpu_power_w < 0.0
+                    || *gpu_power_w < 0.0 =>
+                {
+                    return Err(SolverError::SolverNonConvergence {
+                        reason: "invalid SuddenLoadStep profile payload".to_owned(),
+                        iter: 0,
+                        residual: None,
+                    });
+                }
+                _ => {}
+            }
         }
         let _ = self.effective_sink_resistance()?;
         Ok(())

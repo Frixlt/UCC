@@ -573,6 +573,17 @@ static void uwcc_deadman_trigger_restore_nonblocking(bool only_if_idle)
 	spin_unlock(&uwcc_deadman_lock);
 
 	if (mutex_trylock(&uwcc_ec_lock)) {
+		bool still_valid;
+
+		spin_lock(&uwcc_deadman_lock);
+		still_valid = uwcc_deadman.restore_pending &&
+			      uwcc_deadman.restore_epoch == epoch;
+		eff_only_if_idle = uwcc_deadman.restore_only_if_idle;
+		spin_unlock(&uwcc_deadman_lock);
+		if (!still_valid) {
+			mutex_unlock(&uwcc_ec_lock);
+			return;
+		}
 		if (eff_only_if_idle && atomic_read(&uwcc_fan_writers) != 0) {
 			mutex_unlock(&uwcc_ec_lock);
 			spin_lock(&uwcc_deadman_lock);
@@ -1940,6 +1951,7 @@ static int uwcc_pm_notify(struct notifier_block *nb, unsigned long action, void 
 	switch (action) {
 	case PM_SUSPEND_PREPARE:
 	case PM_HIBERNATION_PREPARE:
+	case PM_RESTORE_PREPARE:
 		/* Close admission immediately (C03) without blocking on ACPICA. */
 		spin_lock(&uwcc_deadman_lock);
 		uwcc_deadman.suspending = true;
