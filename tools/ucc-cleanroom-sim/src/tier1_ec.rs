@@ -23,6 +23,9 @@ pub mod ec_reg {
     pub const GPU_TEMP_C: u16 = 0x044F;
     pub const BATTERY_SOC_PCT: u16 = 0x04AB;
 
+    pub const CUSTOM_MODE_LATCH: u16 = 0x0706;
+    pub const UNIWILL_INIT_0: u16 = 0x0708;
+    pub const UNIWILL_INIT_1: u16 = 0x0709;
     pub const CUSTOM_MODE_CTRL: u16 = 0x0726;
     pub const CUSTOM_MODE_ENABLE: u16 = 0x0727;
     pub const AP_OEM: u16 = 0x0741;
@@ -30,16 +33,35 @@ pub mod ec_reg {
     pub const CTGP_WATTS: u16 = 0x0744;
     pub const DB_TPP_TARGET: u16 = 0x0745;
     pub const DB_MAX_TGP: u16 = 0x0746;
+    pub const LIGHTBAR_AC_CTRL: u16 = 0x0748;
+    pub const LIGHTBAR_AC_R: u16 = 0x0749;
+    pub const LIGHTBAR_AC_G: u16 = 0x074A;
+    pub const LIGHTBAR_AC_B: u16 = 0x074B;
+    pub const FN_LOCK: u16 = 0x074E;
     pub const FAN_MANUAL_MODE: u16 = 0x0751;
     pub const PERF_MODE: u16 = 0x0752;
+    pub const USB_SLEEP_WINLOCK: u16 = 0x0767;
+    pub const LID_LOGO_R: u16 = 0x0769;
+    pub const LID_LOGO_G: u16 = 0x076A;
+    pub const LID_LOGO_B: u16 = 0x076B;
     pub const PL1_WATTS: u16 = 0x0783;
     pub const PL2_WATTS: u16 = 0x0784;
     pub const PL4_WATTS: u16 = 0x0785;
+    pub const TCC_FAN_DEFAULT: u16 = 0x0786;
+    pub const FAN_SWITCH_SPEED: u16 = 0x0787;
+    pub const LID_LOGO_COMMIT: u16 = 0x078C;
     pub const CHARGE_MODE: u16 = 0x07A6;
+    pub const LID_LOGO_BRIGHTNESS: u16 = 0x07AB;
     pub const CHARGE_CTRL: u16 = 0x07B9;
     pub const OEM_BYTE5: u16 = 0x07C5;
     pub const AP_OEM_6: u16 = 0x07C6;
     pub const LC_STATUS: u16 = 0x07C7;
+    pub const CHARGE_PRIO: u16 = 0x07CC;
+    pub const CHARGE_LIMIT_DOWN: u16 = 0x07D0;
+    pub const LIGHTBAR_BAT_CTRL: u16 = 0x07E2;
+    pub const LIGHTBAR_BAT_R: u16 = 0x07E3;
+    pub const LIGHTBAR_BAT_G: u16 = 0x07E4;
+    pub const LIGHTBAR_BAT_B: u16 = 0x07E5;
     pub const CUSTOM_MODE_AC_SHADOW: u16 = 0x07E8;
 
     pub const RAMFAN_CPU_UP_BASE: u16 = 0x0F00;
@@ -93,6 +115,16 @@ pub mod ec_bits {
     pub const LC_CONNECTED_BIT: u8 = 1 << 1;
     pub const LC_PWUP_SHIFT: u8 = 2;
     pub const LC_PWUP_MASK: u8 = 0x07;
+    /// `0x074E`: `BIT(4)` Fn Lock.
+    pub const FN_LOCK_MASK: u8 = 0x10;
+    /// `0x0767`: `BIT(4)` USB Sleep Charging + `BIT(0)` WinLock trigger.
+    pub const USB_SLEEP_WINLOCK_MASK: u8 = 0x11;
+    /// `0x078C`: `BIT(4)` lid logo EC commit trigger.
+    pub const LID_LOGO_COMMIT_MASK: u8 = 0x10;
+    /// `0x07AB`: `BIT(7..5)` lid logo brightness + `BIT(0)` logo exists.
+    pub const LID_LOGO_BRIGHTNESS_MASK: u8 = 0xE1;
+    /// `0x07CC`: `BIT(7)` USB-C power priority (`CHARGE_PRIO`).
+    pub const CHARGE_PRIO_MASK: u8 = 0x80;
     /// `0x07E8`: `BIT(5)` AC-replug shadow of `CUME`.
     pub const CUSTOM_AC_SHADOW_MASK: u8 = 0x20;
     pub const CUSTOM_AC_SHADOW_BIT: u8 = 1 << 5;
@@ -103,19 +135,31 @@ pub mod ec_bits {
 #[must_use]
 pub const fn host_register_masks(addr: u16) -> Option<(u8, u8)> {
     match addr {
+        ec_reg::CUSTOM_MODE_LATCH | ec_reg::UNIWILL_INIT_0..=ec_reg::UNIWILL_INIT_1 => {
+            Some((0xFF, 0x00))
+        }
         ec_reg::CUSTOM_MODE_CTRL => Some((ec_bits::CUSTOM_CTRL_MASK, 0x00)),
         ec_reg::CUSTOM_MODE_ENABLE => Some((ec_bits::CUSTOM_ENABLE_MASK, 0x00)),
         ec_reg::AP_OEM => Some((ec_bits::AP_OEM_MASK, 0x00)),
         ec_reg::CTGP_DB_CTRL => Some((ec_bits::CTGP_DB_MASK, 0x00)),
         ec_reg::CTGP_WATTS | ec_reg::DB_TPP_TARGET | ec_reg::DB_MAX_TGP => Some((0xFF, 0x00)),
+        ec_reg::LIGHTBAR_AC_CTRL..=ec_reg::LIGHTBAR_AC_B => Some((0xFF, 0x00)),
+        ec_reg::FN_LOCK => Some((ec_bits::FN_LOCK_MASK, 0x00)),
         ec_reg::FAN_MANUAL_MODE => Some((ec_bits::FAN_MANUAL_MASK, 0x00)),
         ec_reg::PERF_MODE => Some((0xFF, 0x00)),
-        ec_reg::PL1_WATTS | ec_reg::PL2_WATTS | ec_reg::PL4_WATTS => Some((0xFF, 0x00)),
+        ec_reg::USB_SLEEP_WINLOCK => Some((ec_bits::USB_SLEEP_WINLOCK_MASK, 0x00)),
+        ec_reg::LID_LOGO_R..=ec_reg::LID_LOGO_B => Some((0xFF, 0x00)),
+        ec_reg::PL1_WATTS..=ec_reg::FAN_SWITCH_SPEED => Some((0xFF, 0x00)),
+        ec_reg::LID_LOGO_COMMIT => Some((ec_bits::LID_LOGO_COMMIT_MASK, 0x00)),
         ec_reg::CHARGE_MODE => Some((ec_bits::CHARGE_MODE_MASK, 0x00)),
+        ec_reg::LID_LOGO_BRIGHTNESS => Some((ec_bits::LID_LOGO_BRIGHTNESS_MASK, 0x00)),
         ec_reg::CHARGE_CTRL => Some((ec_bits::CHARGE_CTRL_MASK, ec_bits::CHARGE_CTRL_REACHED_BIT)),
         ec_reg::OEM_BYTE5 => Some((ec_bits::OEM_BYTE5_MASK, ec_bits::OEM_BYTE5_FORCE_CLEAR)),
         ec_reg::AP_OEM_6 => Some((ec_bits::AP_OEM_6_MASK, 0x00)),
         ec_reg::LC_STATUS => Some((ec_bits::LC_STATUS_HOST_MASK, 0x00)),
+        ec_reg::CHARGE_PRIO => Some((ec_bits::CHARGE_PRIO_MASK, 0x00)),
+        ec_reg::CHARGE_LIMIT_DOWN => Some((0xFF, 0x00)),
+        ec_reg::LIGHTBAR_BAT_CTRL..=ec_reg::LIGHTBAR_BAT_B => Some((0xFF, 0x00)),
         ec_reg::CUSTOM_MODE_AC_SHADOW => Some((ec_bits::CUSTOM_AC_SHADOW_MASK, 0x00)),
         XRAM_REG_FAN_TARGET_DUTY => Some((0xFF, 0x00)),
         ec_reg::RAMFAN_CPU_UP_BASE..=ec_reg::RAMFAN_END => Some((0xFF, 0x00)),
@@ -1121,5 +1165,74 @@ mod tests {
         assert_eq!(wmi_events[0].boot_ns, 15_500);
         assert_eq!(wmi_events[0].q_code, 0x66);
         assert_eq!(wmi_events[0].event_code, WMI_EVENT_SAFETY);
+    }
+    #[test]
+    fn tier1_exhaustive_0400_0fff_parity_with_n133mro62_ssot() {
+        // Exhaustive check over XRAM 0x0400..=0x0FFF against `specs/hardware/uniwill/n133mro62.toml`.
+        for addr in 0x0400u16..=0x0FFFu16 {
+            let expected = match addr {
+                // Clean-room 8051 stub manual duty register (shared with cleanroom_ec_8051.asm)
+                XRAM_REG_FAN_TARGET_DUTY => Some((0xFF, 0x00)),
+                // RMW rules from n133mro62.toml
+                0x0726 => Some((0x88, 0x00)),
+                0x0727 => Some((0x40, 0x00)),
+                0x0741 => Some((0x0D, 0x00)),
+                0x0743 => Some((0x07, 0x00)),
+                0x074E => Some((0x10, 0x00)),
+                0x0751 => Some((0xF0, 0x00)),
+                0x0767 => Some((0x11, 0x00)),
+                0x078C => Some((0x10, 0x00)),
+                0x07A6 => Some((0x30, 0x00)),
+                0x07AB => Some((0xE1, 0x00)),
+                0x07B9 => Some((0x7F, 0x80)),
+                0x07C5 => Some((0xE0, 0x10)),
+                0x07C6 => Some((0x07, 0x00)),
+                0x07C7 => Some((0x02, 0x00)),
+                0x07CC => Some((0x80, 0x00)),
+                0x07E8 => Some((0x20, 0x00)),
+                // Full-byte writable ranges from n133mro62.toml
+                0x0706
+                | 0x0708..=0x0709
+                | 0x0744..=0x0746
+                | 0x0748..=0x074B
+                | 0x0752
+                | 0x0769..=0x076B
+                | 0x0783..=0x0787
+                | 0x07D0
+                | 0x07E2..=0x07E5
+                | 0x0F00..=0x0F5F => Some((0xFF, 0x00)),
+                _ => None,
+            };
+            assert_eq!(
+                host_register_masks(addr),
+                expected,
+                "SSOT parity mismatch at XRAM 0x{addr:04X}"
+            );
+        }
+
+        // Verify all 10 forbidden/RO ranges in n133mro62.toml are strictly rejected.
+        let mut ec = Tier1EcModel::new();
+        for forbidden in [
+            0x043E, 0x044F, 0x0740, 0x0753, 0x075B, 0x075C, 0x0762, 0x0765, 0x0766, 0x0768, 0x0770,
+            0x077D, 0x07A4, 0x07A5,
+        ] {
+            assert_eq!(
+                ec.write_host_reg(forbidden, 0xFF, 1_000),
+                Err(EcModelError::ReadOnlyOrForbiddenRegister { addr: forbidden })
+            );
+        }
+
+        // Verify the newly added peripheral RMW masks preserve untouched bits.
+        ec.xram.write(0x074E, 0xEF).unwrap();
+        ec.write_host_reg(0x074E, 0xFF, 2_000).unwrap();
+        assert_eq!(ec.read_reg(0x074E).unwrap(), 0xFF);
+        ec.write_host_reg(0x074E, 0x00, 3_000).unwrap();
+        assert_eq!(ec.read_reg(0x074E).unwrap(), 0xEF);
+
+        ec.xram.write(0x07AB, 0x1E).unwrap();
+        ec.write_host_reg(0x07AB, 0xE1, 4_000).unwrap();
+        assert_eq!(ec.read_reg(0x07AB).unwrap(), 0xFF);
+        ec.write_host_reg(0x07AB, 0x00, 5_000).unwrap();
+        assert_eq!(ec.read_reg(0x07AB).unwrap(), 0x1E);
     }
 }
