@@ -807,9 +807,19 @@ impl AdversarialPlantEnvelope {
             });
         }
 
+        let raw_steps = (max_horizon_s / step_s).ceil();
+        if !raw_steps.is_finite() || raw_steps > 1_000_000.0 {
+            return Err(SolverError::SolverNonConvergence {
+                reason: format!(
+                    "thermal margin step budget exceeds 1_000_000 substeps (max_horizon_s={max_horizon_s}, step_s={step_s})"
+                ),
+                iter: 0,
+                residual: None,
+            });
+        }
         let mut probe = self.clone();
         let mut elapsed_s = 0.0_f64;
-        let max_steps = ((max_horizon_s / step_s).ceil() as u64).min(1_000_000);
+        let max_steps = raw_steps as u64;
         let mut critical_node = None;
 
         for _ in 0..max_steps {

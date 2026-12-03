@@ -1208,10 +1208,10 @@ pub fn check_safety_contract_isolation(repo_root: &Path) -> Phase2GateReport {
 
     let mut violations = check_safety_contract_manifest_content(&content);
 
-    let src_dir = repo_root.join(SAFETY_CONTRACT_SRC_REL_PATH);
-    if src_dir.is_dir() {
+    let crate_dir = repo_root.join("tools/ucc-safety-contract");
+    if crate_dir.is_dir() {
         let mut rs_files = Vec::new();
-        if let Err(err) = collect_prod_rs_files(&src_dir, &mut rs_files) {
+        if let Err(err) = collect_all_rs_files(&crate_dir, &mut rs_files) {
             return Phase2GateReport {
                 rule: "SAFETY_CONTRACT_EPISTEMIC_ISOLATION",
                 passed: false,
@@ -1232,9 +1232,10 @@ pub fn check_safety_contract_isolation(repo_root: &Path) -> Phase2GateReport {
             match fs::read_to_string(&file) {
                 Ok(src) => {
                     for (idx, line) in src.lines().enumerate() {
-                        let code = line.split("//").next().unwrap_or("");
+                        let code_no_comment = line.split("//").next().unwrap_or("");
+                        let code = strip_double_quoted_literals(code_no_comment);
                         for forbidden in FORBIDDEN_SAFETY_CONTRACT_DEPS {
-                            if code_contains_ident(code, forbidden) {
+                            if code_contains_ident(&code, forbidden) {
                                 violations.push(format!(
                                     "{}:{}: forbidden epistemic reference `{}`",
                                     rel,
@@ -1263,6 +1264,27 @@ pub fn check_safety_contract_isolation(repo_root: &Path) -> Phase2GateReport {
         violations,
         error: None,
     }
+}
+
+fn collect_all_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries = fs::read_dir(dir).map_err(|e| format!("read_dir failed: {e}"))?;
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("dir entry error: {e}"))?;
+        paths.push(entry.path());
+    }
+    paths.sort();
+    for path in paths {
+        if path.is_dir() {
+            if path.file_name().and_then(|n| n.to_str()) == Some("target") {
+                continue;
+            }
+            collect_all_rs_files(&path, out)?;
+        } else if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            out.push(path);
+        }
+    }
+    Ok(())
 }
 
 /// Inspects raw `tools/ucc-safety-contract/Cargo.toml` text for forbidden dependencies.
@@ -1321,6 +1343,30 @@ pub fn check_safety_contract_manifest_content(content: &str) -> Vec<String> {
     }
 
     violations
+}
+
+fn strip_double_quoted_literals(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut in_str = false;
+    let mut escaped = false;
+    for ch in line.chars() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+                out.push(' ');
+            }
+        } else if ch == '"' {
+            in_str = true;
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 fn code_contains_ident(code: &str, needle: &str) -> bool {
@@ -1589,6 +1635,8 @@ pub fn check_validation_gen_zero_diff(repo_root: &Path) -> Phase2GateReport {
         .arg("ucc-spec-gen")
         .arg("--")
         .arg("--check")
+        .arg("--repo-root")
+        .arg(repo_root)
         .current_dir(repo_root)
         .output();
 
@@ -1728,17 +1776,42 @@ fn tighten_bounds_from_safety_contract(contract_src: &str, bounds: &mut KernelSa
 }
 
 fn parse_rust_field_u64(content: &str, field_name: &str) -> Option<u64> {
+    let mut in_cfg_test = false;
+    let mut cfg_test_depth = 0usize;
+    let mut brace_depth = 0usize;
+    let mut pending_cfg_test = false;
+
     for raw in content.lines() {
-        let code = raw.split("//").next().unwrap_or("").trim();
-        if let Some(rhs) = extract_field_rhs(code, field_name) {
-            let lit = rhs.trim_end_matches(',').trim().replace('_', "");
-            if let Some(hex) = lit.strip_prefix("0x").or_else(|| lit.strip_prefix("0X")) {
-                if let Ok(v) = u64::from_str_radix(hex, 16) {
+        let code = raw.split("//").next().unwrap_or("");
+        let trimmed = code.trim();
+        if trimmed.starts_with("#[cfg(test)]") || trimmed.starts_with("#[cfg(all(test") {
+            pending_cfg_test = true;
+        }
+        let open_braces = code.bytes().filter(|&b| b == b'{').count();
+        let close_braces = code.bytes().filter(|&b| b == b'}').count();
+        if pending_cfg_test && open_braces > 0 {
+            in_cfg_test = true;
+            cfg_test_depth = brace_depth;
+            pending_cfg_test = false;
+        }
+        brace_depth = brace_depth.saturating_add(open_braces);
+
+        if !in_cfg_test {
+            if let Some(rhs) = extract_field_rhs(trimmed, field_name) {
+                let lit = rhs.trim_end_matches(',').trim().replace('_', "");
+                if let Some(hex) = lit.strip_prefix("0x").or_else(|| lit.strip_prefix("0X")) {
+                    if let Ok(v) = u64::from_str_radix(hex, 16) {
+                        return Some(v);
+                    }
+                } else if let Ok(v) = lit.parse::<u64>() {
                     return Some(v);
                 }
-            } else if let Ok(v) = lit.parse::<u64>() {
-                return Some(v);
             }
+        }
+
+        brace_depth = brace_depth.saturating_sub(close_braces);
+        if in_cfg_test && brace_depth <= cfg_test_depth {
+            in_cfg_test = false;
         }
     }
     None
@@ -1789,10 +1862,16 @@ pub fn validate_kernel_validation_content(
         }
     }
 
-    // Must unconditionally force-clear 0x07C5 BIT(4) (fan thermal safety disable).
+    // Must unconditionally force-clear 0x07C5 BIT(4) (fan thermal safety disable)
+    // and keep BIT(4) excluded from ec_write_mask(0x07C5) (`0xE0`).
     if !content.contains("0x07C5 => 0x10") {
         violations.push(format!(
             "{KERNEL_VALIDATION_REL_PATH}: missing mandatory `0x07C5 => 0x10` in ec_write_clear_mask()"
+        ));
+    }
+    if !content.contains("0x07C5 => 0xE0") {
+        violations.push(format!(
+            "{KERNEL_VALIDATION_REL_PATH}: missing mandatory `0x07C5 => 0xE0` in ec_write_mask()"
         ));
     }
 

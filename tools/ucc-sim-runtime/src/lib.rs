@@ -880,4 +880,26 @@ mod tests {
             buggy_report.outcomes
         );
     }
+
+    #[test]
+    fn corrupted_embedded_plant_snapshot_fails_closed() {
+        let rt = SimRuntime::new(404, "corrupt-plant-snap");
+        let mut snap = rt.snapshot();
+        snap.hardware_state.resources.insert(
+            ResourceKey::Custom(PLANT_SNAPSHOT_RESOURCE_KEY.to_owned()),
+            ResourceSlot {
+                value: ResourceValue::Text("{not-valid-json".to_owned()),
+                rev: 1,
+                last_origin: WriteOrigin::Initial,
+                cas_supported: false,
+                thermal_override_active: false,
+            },
+        );
+        assert!(SimRuntime::try_restore(&snap).is_err());
+        let restored = SimRuntime::restore(&snap);
+        assert!(matches!(
+            restored.oracle.verdict,
+            Verdict::InfrastructureError { .. }
+        ));
+    }
 }

@@ -21,7 +21,7 @@ use crate::scheduler::{
     SimPhase,
 };
 use crate::snapshot::{OracleState, SessionState, WorldSnapshot, WORLD_SNAPSHOT_SCHEMA_VERSION};
-use crate::solver::{BackwardEulerSolver, Verdict};
+use crate::solver::{BackwardEulerSolver, InfraErrorReason, Verdict};
 
 /// Default initial UTC calendar epoch (2026-01-01T00:00:00Z in nanoseconds).
 pub const DEFAULT_INITIAL_CALENDAR_NS: i64 = 1_767_225_600_000_000_000;
@@ -322,10 +322,9 @@ impl SimRuntime {
         }
     }
 
-    /// Restores a fresh `SimRuntime` bit-for-bit from `snapshot`, including rolling
-    /// `SimClock` back to the exact saved timestamp, restoring `BackwardEulerSolver`
-    /// parameters from `scheduler_state`, and restoring `AdversarialPlantEnvelope` (P0-04 / C09).
-    pub fn restore(snapshot: &WorldSnapshot) -> Self {
+    /// Fail-closed restore from `snapshot` (C09): rejects corrupted embedded
+    /// `AdversarialPlantEnvelope` payloads instead of silently falling back to defaults.
+    pub fn try_restore(snapshot: &WorldSnapshot) -> Result<Self, String> {
         let (scheduler, clock) = DeterministicScheduler::from_state(&snapshot.scheduler_state);
         let mut hardware = snapshot.hardware_state.canonicalized();
         let plant = match hardware
@@ -337,8 +336,16 @@ impl SimRuntime {
                 ..
             }) => serde_json::from_str::<AdversarialPlantEnvelope>(&raw)
                 .map(|p| p.canonicalized())
-                .unwrap_or_default(),
-            _ => AdversarialPlantEnvelope::default(),
+                .map_err(|err| {
+                    format!("corrupted embedded AdversarialPlantEnvelope snapshot: {err}")
+                })?,
+            Some(other) => {
+                return Err(format!(
+                    "unexpected ResourceValue variant for {PLANT_SNAPSHOT_RESOURCE_KEY}: {:?}",
+                    other.value
+                ));
+            }
+            None => AdversarialPlantEnvelope::default(),
         };
         let ports = SimExecutionPorts {
             hardware,
@@ -347,7 +354,7 @@ impl SimRuntime {
         };
         let mut oracle = snapshot.oracle_state.clone();
         oracle.observed_max_temp_c = canonicalize_f64(oracle.observed_max_temp_c);
-        Self {
+        Ok(Self {
             clock,
             scheduler,
             solver: snapshot.scheduler_state.solver.canonicalized(),
@@ -357,6 +364,51 @@ impl SimRuntime {
             controller: ProfileTxController::from_state(snapshot.controller_state.clone()),
             session: snapshot.session_state.clone(),
             oracle,
+        })
+    }
+
+    /// Restores a fresh `SimRuntime` bit-for-bit from `snapshot`, including rolling
+    /// `SimClock` back to the exact saved timestamp, restoring `BackwardEulerSolver`
+    /// parameters from `scheduler_state`, and restoring `AdversarialPlantEnvelope` (P0-04 / C09).
+    ///
+    /// If the embedded plant payload is corrupted, fails closed by latching
+    /// `Verdict::InfrastructureError` in `oracle.verdict` rather than silently succeeding.
+    pub fn restore(snapshot: &WorldSnapshot) -> Self {
+        match Self::try_restore(snapshot) {
+            Ok(rt) => rt,
+            Err(reason) => {
+                let (scheduler, clock) =
+                    DeterministicScheduler::from_state(&snapshot.scheduler_state);
+                let mut hardware = snapshot.hardware_state.canonicalized();
+                hardware
+                    .resources
+                    .remove(&ResourceKey::Custom(PLANT_SNAPSHOT_RESOURCE_KEY.to_owned()));
+                let ports = SimExecutionPorts {
+                    hardware,
+                    execution: snapshot.execution_state.clone(),
+                    persistence: snapshot.persistence_state.clone(),
+                };
+                let mut oracle = snapshot.oracle_state.clone();
+                oracle.observed_max_temp_c = canonicalize_f64(oracle.observed_max_temp_c);
+                oracle.verdict = Verdict::InfrastructureError {
+                    reason: InfraErrorReason::SolverNonConvergence {
+                        reason,
+                        iter: 0,
+                        residual: None,
+                    },
+                };
+                Self {
+                    clock,
+                    scheduler,
+                    solver: snapshot.scheduler_state.solver.canonicalized(),
+                    plant: AdversarialPlantEnvelope::default(),
+                    faults: FaultEngine::from_state(&snapshot.fault_state),
+                    ports,
+                    controller: ProfileTxController::from_state(snapshot.controller_state.clone()),
+                    session: snapshot.session_state.clone(),
+                    oracle,
+                }
+            }
         }
     }
 }
