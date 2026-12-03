@@ -12,6 +12,7 @@
 //!   to `kernel32` and `advapi32` with zero additional Cargo dependencies.
 
 use crate::backend::UccdBackend;
+use crate::clock::{default_clock, MonotonicClock};
 use crate::ipc::{
     decode_frame_bounded, dispatch_json_rpc_with_identity, encode_frame, CallerIdentity,
     IpcRequest, IpcResponse, MAX_IPC_FRAME_BYTES, WINDOWS_NAMED_PIPE_PATH,
@@ -19,7 +20,6 @@ use crate::ipc::{
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use crate::clock::{default_clock, MonotonicClock};
 use std::time::Duration;
 use thiserror::Error;
 
@@ -674,7 +674,9 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
                         break;
                     }
                 };
-                let Some(permit) = pool.acquire_timeout(self.worker_acquire_timeout, self.clock.as_ref()) else {
+                let Some(permit) =
+                    pool.acquire_timeout(self.worker_acquire_timeout, self.clock.as_ref())
+                else {
                     tracing::warn!(
                         "Dropping Named Pipe connection: bounded worker pool ({}) saturated after {:?}",
                         self.max_workers,

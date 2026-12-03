@@ -22,6 +22,7 @@
 #include <linux/acpi.h>
 #include <linux/atomic.h>
 #include <linux/capability.h>
+#include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/err.h>
@@ -618,36 +619,57 @@ static void uwcc_deadman_trigger_restore_nonblocking(bool only_if_idle)
 	spin_unlock(&uwcc_deadman_lock);
 }
 
+static DECLARE_COMPLETION(uwcc_bounded_restore_done);
+
+static void uwcc_bounded_restore_work_fn(struct work_struct *work)
+{
+	int ret;
+
+	(void)work;
+	if (mutex_trylock(&uwcc_ec_lock)) {
+		ret = uwcc_ec_restore_fan_auto_locked();
+		mutex_unlock(&uwcc_ec_lock);
+		if (ret == 0 || ret == -ENODEV) {
+			spin_lock(&uwcc_deadman_lock);
+			uwcc_deadman.restore_pending = false;
+			uwcc_deadman.restore_only_if_idle = false;
+			uwcc_deadman.backoff_step = 0;
+			spin_unlock(&uwcc_deadman_lock);
+		}
+	}
+	complete_all(&uwcc_bounded_restore_done);
+}
+
+static DECLARE_WORK(uwcc_bounded_restore_work, uwcc_bounded_restore_work_fn);
+
 /*
  * Bounded-wait restore helper for PM suspend/hibernation and reboot notifiers:
- * spins briefly (up to `max_retries` x 10 ms) on `uwcc_ec_lock` so transient
- * lock contention resolves synchronously before freeze/reboot without risking
- * an unbounded deadlock on a wedged ACPICA evaluator. Falls back to deferred
- * `system_wq` restore if the lock remains contended or restore fails.
+ * offloads the synchronous ACPI EC restore onto `system_wq` and waits at most
+ * `max_retries * 10 ms` via `wait_for_completion_timeout()`, ensuring that a
+ * wedged ACPICA evaluator can never hang a reboot or suspend notifier.
  */
 static void uwcc_deadman_trigger_restore_bounded(unsigned int max_retries)
 {
-	unsigned int attempt;
-	int ret;
+	unsigned long timeout_ms = max(10U, max_retries * 10U);
+	unsigned long rem;
 
-	for (attempt = 0; attempt < max_retries; attempt++) {
-		if (mutex_trylock(&uwcc_ec_lock)) {
-			ret = uwcc_ec_restore_fan_auto_locked();
-			mutex_unlock(&uwcc_ec_lock);
-			if (ret == 0 || ret == -ENODEV) {
-				spin_lock(&uwcc_deadman_lock);
-				uwcc_deadman.restore_pending = false;
-				uwcc_deadman.restore_only_if_idle = false;
-				uwcc_deadman.backoff_step = 0;
-				spin_unlock(&uwcc_deadman_lock);
-				return;
-			}
-			break;
-		}
-		if (attempt + 1 < max_retries)
-			msleep(10);
+	if (!work_busy(&uwcc_bounded_restore_work)) {
+		reinit_completion(&uwcc_bounded_restore_done);
+		queue_work(system_wq, &uwcc_bounded_restore_work);
 	}
-	uwcc_deadman_trigger_restore_nonblocking(false);
+	rem = wait_for_completion_timeout(&uwcc_bounded_restore_done,
+					  msecs_to_jiffies(timeout_ms));
+	if (rem == 0) {
+		pr_warn_ratelimited("uwcc_rs: bounded fan auto-restore timed out after %lu ms
+",
+				    timeout_ms);
+		return;
+	}
+
+	spin_lock(&uwcc_deadman_lock);
+	if (uwcc_deadman.restore_pending && !uwcc_deadman.shutting_down)
+		mod_delayed_work(system_wq, &uwcc_deadman_work, 0);
+	spin_unlock(&uwcc_deadman_lock);
 }
 
 /*
@@ -911,9 +933,17 @@ static int uwcc_deadman_ioctl_heartbeat(struct uwcc_file_ctx *ctx,
 			ret = -EINVAL;
 		} else if (uwcc_deadman.restore_pending) {
 			ret = -EAGAIN;
-		} else if (uwcc_deadman.armed && !uwcc_deadman.tripped &&
-			   uwcc_deadman.owner_ctx != ctx) {
-			ret = -EBUSY;
+		} else if (uwcc_deadman.armed && !uwcc_deadman.tripped) {
+			if (!ktime_before(now, uwcc_deadman.deadline)) {
+				uwcc_deadman.owner_ctx = NULL;
+				uwcc_deadman.armed = false;
+				uwcc_deadman.tripped = true;
+				uwcc_deadman_schedule_restore_locked(false, 0);
+				ret = -ESTALE;
+			} else {
+				/* Active owner MUST renew via HEARTBEAT, not repeated CLAIM. */
+				ret = -EBUSY;
+			}
 		} else if (hb->owner_generation <= uwcc_deadman.owner_generation) {
 			ret = -ESTALE;
 		} else if ((hb->owner_generation - uwcc_deadman.owner_generation) > 1000000ULL) {
@@ -2191,6 +2221,7 @@ void uwcc_acpi_exit(void)
 		spin_unlock(&uwcc_deadman_lock);
 	}
 	cancel_delayed_work_sync(&uwcc_deadman_work);
+	cancel_work_sync(&uwcc_bounded_restore_work);
 
 	ret = uwcc_acpi_restore_fan_auto();
 	if (ret && ret != -ENODEV)

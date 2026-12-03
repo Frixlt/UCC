@@ -795,6 +795,9 @@ impl LiveUccdBackend {
                 });
         }
         let ts = super::unix_ms();
+        if let Err(err) = self.platform.heartbeat_deadman() {
+            tracing::warn!(%err, "Kernel dead-man watchdog heartbeat failed");
+        }
         if self.is_vendor_unsupported() || ucc_config::is_read_only_preview() {
             let num_fans = self.capabilities.device.number_of_fans;
             let mut temps = Vec::with_capacity(num_fans);
@@ -1986,7 +1989,8 @@ pub async fn run_water_cooler_ble_loop(
                 backend.lock_mutex(&backend.cooler_controller).state() == CoolerState::Connected;
             let confirmed_connected = backend.water_cooler_connected.load(Ordering::SeqCst);
             let need_conn_check = !confirmed_connected
-                || last_conn_check.is_none_or(|t| backend.clock.elapsed_since(t) >= BLE_CONN_CHECK_INTERVAL);
+                || last_conn_check
+                    .is_none_or(|t| backend.clock.elapsed_since(t) >= BLE_CONN_CHECK_INTERVAL);
             let session_connected = if controller_connected {
                 if need_conn_check {
                     let connected = match active_session.as_ref() {
@@ -2056,8 +2060,8 @@ pub async fn run_water_cooler_ble_loop(
                 if let Some(ref sess) = active_session {
                     for pkt in packets {
                         if let Some(prev_done) = last_ble_write_done {
-                            let wait =
-                                ucc_hardware::BLE_WRITE_GAP.saturating_sub(backend.clock.elapsed_since(prev_done));
+                            let wait = ucc_hardware::BLE_WRITE_GAP
+                                .saturating_sub(backend.clock.elapsed_since(prev_done));
                             if !wait.is_zero() {
                                 tokio::select! {
                                     biased;
@@ -2127,7 +2131,10 @@ pub async fn run_water_cooler_ble_loop(
                 if cooler.pending_len() > 0 {
                     let flush_delay = cooler.next_flush_delay_at(backend.clock.now());
                     let gap_delay = last_ble_write_done
-                        .map(|t| ucc_hardware::BLE_WRITE_GAP.saturating_sub(backend.clock.elapsed_since(t)))
+                        .map(|t| {
+                            ucc_hardware::BLE_WRITE_GAP
+                                .saturating_sub(backend.clock.elapsed_since(t))
+                        })
                         .unwrap_or(Duration::ZERO);
                     flush_delay.max(gap_delay).min(base)
                 } else {

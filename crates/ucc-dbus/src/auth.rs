@@ -148,11 +148,7 @@ fn unix_user_cache() -> &'static RwLock<UnixUserCacheMap> {
     CACHE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-fn cached_unix_user(
-    server_guid: &str,
-    sender: &str,
-    clock: &dyn MonotonicClock,
-) -> Option<u32> {
+fn cached_unix_user(server_guid: &str, sender: &str, clock: &dyn MonotonicClock) -> Option<u32> {
     if !sender.starts_with(':') {
         return None;
     }
@@ -166,12 +162,7 @@ fn cached_unix_user(
     }
 }
 
-fn store_cached_unix_user(
-    server_guid: &str,
-    sender: &str,
-    uid: u32,
-    clock: &dyn MonotonicClock,
-) {
+fn store_cached_unix_user(server_guid: &str, sender: &str, uid: u32, clock: &dyn MonotonicClock) {
     if !sender.starts_with(':') {
         return;
     }

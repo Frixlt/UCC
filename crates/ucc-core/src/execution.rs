@@ -8,7 +8,9 @@ use thiserror::Error;
 use crate::clock::OpDeadline;
 
 /// Unique operation identifier within a command/transaction stream.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 pub struct OpId(pub u64);
 
 /// Stable identifier of a managed hardware or system resource.
@@ -518,7 +520,10 @@ mod tests {
             (WriteState::Dispatched, TxOutcome::Unknown),
             (WriteState::CompensationPending, TxOutcome::Unknown),
             (WriteState::CompensationFailed, TxOutcome::PartiallyApplied),
-            (WriteState::CompensationConflict, TxOutcome::PartiallyApplied),
+            (
+                WriteState::CompensationConflict,
+                TxOutcome::PartiallyApplied,
+            ),
             (WriteState::ConfirmedApplied, TxOutcome::PartiallyApplied),
         ];
 

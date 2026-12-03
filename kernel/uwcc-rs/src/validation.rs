@@ -468,7 +468,14 @@ impl DeadmanState {
         if self.restore_pending {
             return Err(DeadmanError::TryAgain);
         }
-        if self.armed && !self.tripped && self.owner_id != Some(caller_id) {
+        if self.armed && !self.tripped {
+            if now_ns >= self.deadline_ns {
+                self.owner_id = None;
+                self.armed = false;
+                self.tripped = true;
+                self.restore_pending = true;
+                return Err(DeadmanError::Stale);
+            }
             return Err(DeadmanError::Busy);
         }
         if owner_generation <= self.owner_generation {
@@ -1235,15 +1242,16 @@ mod tests {
         assert_eq!(dm.owner_id(), Some(nz(100)));
         assert_eq!(dm.owner_generation(), 1);
 
-        // Active owner re-claiming with equal generation fails with Stale.
+        // Active owner cannot re-CLAIM while armed (must renew via HEARTBEAT).
         assert_eq!(
             dm.claim(nz(100), 1, 0, 10_000, t0 + 3_000),
-            Err(DeadmanError::Stale)
+            Err(DeadmanError::Busy)
         );
-        // Active owner may advance its own generation while armed.
-        assert_eq!(dm.claim(nz(100), 2, 5, 10_000, t0 + 4_000), Ok(10_000));
-        assert_eq!(dm.owner_generation(), 2);
-        assert_eq!(dm.last_seq(), 5);
+        assert_eq!(
+            dm.claim(nz(100), 2, 5, 10_000, t0 + 4_000),
+            Err(DeadmanError::Busy)
+        );
+        assert_eq!(dm.owner_generation(), 1);
 
         // Once active owner releases and restore completes, another daemon can claim gen 3.
         assert!(dm.on_owner_release(nz(100)));
@@ -1500,12 +1508,45 @@ mod tests {
         let mut dm = DeadmanState::new();
         let owner = core::num::NonZeroU64::new(1).unwrap();
         assert_eq!(dm.claim(owner, 1, 0, 15_000, 1_000), Ok(15_000));
+        // Release & restore before testing generation jump cap on re-CLAIM
+        assert!(dm.on_owner_release(owner));
+        dm.on_restore_complete();
         // Jump of exactly 1_000_000 is allowed
         assert_eq!(dm.claim(owner, 1_000_001, 1, 15_000, 2_000), Ok(15_000));
+        assert!(dm.on_owner_release(owner));
+        dm.on_restore_complete();
         // Jump of 1_000_001 (> 1_000_000) is rejected as InvalidArgument
         assert_eq!(
             dm.claim(owner, 2_000_002, 2, 15_000, 3_000),
             Err(DeadmanError::InvalidArgument)
         );
+    }
+
+    #[test]
+    fn deadman_rejects_same_owner_reclaim_before_and_after_deadline() {
+        let owner = core::num::NonZeroU64::new(1).unwrap();
+        let mut st = DeadmanState::new();
+        assert_eq!(st.claim(owner, 1, 0, 5_000, 1_000_000_000), Ok(5_000));
+
+        // Same owner re-CLAIM before deadline must fail with Busy (must use heartbeat).
+        assert_eq!(
+            st.claim(owner, 2, 0, 5_000, 2_000_000_000),
+            Err(DeadmanError::Busy)
+        );
+        assert!(st.is_armed());
+        assert!(!st.is_tripped());
+
+        // Same owner re-CLAIM after deadline (before timer fires) must trip and return Stale.
+        assert_eq!(
+            st.claim(owner, 2, 0, 5_000, 7_000_000_000),
+            Err(DeadmanError::Stale)
+        );
+        assert!(st.is_tripped());
+        assert!(st.is_restore_pending());
+        assert!(!st.is_armed());
+
+        // Once restore finishes, explicit CLAIM with higher generation succeeds.
+        st.on_restore_complete();
+        assert_eq!(st.claim(owner, 2, 0, 5_000, 8_000_000_000), Ok(5_000));
     }
 }

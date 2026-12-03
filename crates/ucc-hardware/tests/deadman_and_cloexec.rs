@@ -11,10 +11,10 @@ use ucc_hardware::uwcc::uapi::{
     UWCC_DEADMAN_MAX_MS, UWCC_DEADMAN_MIN_MS, UWCC_FLAG_HAS_DEADMAN, UWCC_FLAG_HAS_EC,
     UWCC_HB_CLAIM, UWCC_IOC_HEARTBEAT, UWCC_MAGIC, UWCC_NR_HEARTBEAT,
 };
+use ucc_hardware::uwcc::{uwcc_ec_reg, RamFanCurve, UwccBackend};
 use ucc_hardware::windows_wmi::{
     MockWmiEcTransport, WindowsWmiEcBackend, WmiPlatformLimits, WINDOWS_PREVIEW_FAN_FAIL_CLOSED_MSG,
 };
-use ucc_hardware::uwcc::{uwcc_ec_reg, RamFanCurve, UwccBackend};
 use ucc_hardware::{PlatformBackend, PlatformError};
 
 #[test]
