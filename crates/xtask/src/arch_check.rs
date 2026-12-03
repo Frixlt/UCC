@@ -1324,7 +1324,12 @@ fn decode_toml_statements(content: &str) -> Vec<(usize, String)> {
                         }
                     }
                     if let Some(ch) = decoded {
-                        cur.push(if ch == '\n' { ' ' } else { ch });
+                        match ch {
+                            '\n' => cur.push(' '),
+                            '"' => cur.push_str("\\\""),
+                            '\\' => cur.push_str("\\\\"),
+                            other => cur.push(other),
+                        }
                     }
                     i += consumed;
                 } else {
@@ -1390,7 +1395,11 @@ fn decode_toml_statements(content: &str) -> Vec<(usize, String)> {
                     i += 1;
                     let (decoded, consumed) = decode_toml_escape(&content[i..], false);
                     if let Some(ch) = decoded {
-                        cur.push(ch);
+                        match ch {
+                            '"' => cur.push_str("\\\""),
+                            '\\' => cur.push_str("\\\\"),
+                            other => cur.push(other),
+                        }
                     }
                     i += consumed;
                 } else {
@@ -1875,9 +1884,15 @@ fn split_toml_key_segments(key_path: &str) -> Vec<String> {
     let mut segs = Vec::new();
     let mut cur = String::new();
     let mut in_quote: Option<char> = None;
+    let mut escaped = false;
     for ch in key_path.chars() {
         if let Some(q) = in_quote {
-            if ch == q {
+            if q == '"' && escaped {
+                cur.push(ch);
+                escaped = false;
+            } else if q == '"' && ch == '\\' {
+                escaped = true;
+            } else if ch == q {
                 in_quote = None;
             } else {
                 cur.push(ch);
@@ -1905,9 +1920,14 @@ fn split_toml_key_segments(key_path: &str) -> Vec<String> {
 
 fn split_once_outside_quotes(s: &str, delim: char) -> Option<(&str, &str)> {
     let mut in_quote: Option<char> = None;
+    let mut escaped = false;
     for (idx, ch) in s.char_indices() {
         if let Some(q) = in_quote {
-            if ch == q {
+            if q == '"' && escaped {
+                escaped = false;
+            } else if q == '"' && ch == '\\' {
+                escaped = true;
+            } else if ch == q {
                 in_quote = None;
             }
         } else if ch == '"' || ch == '\'' {
@@ -2083,25 +2103,25 @@ pub fn check_safety_contract_citations(repo_root: &Path) -> Phase2GateReport {
     }
 }
 
+fn is_type_terminator(rest: &str) -> bool {
+    let r = rest.trim_start();
+    r.is_empty() || r.starts_with(',') || r.starts_with('}') || r.starts_with(')')
+}
+
 fn is_citation_type_annotation(rhs: &str) -> bool {
     let trimmed = rhs.trim_start();
     if trimmed.starts_with("&'")
-        || trimmed.starts_with("&str")
-        || trimmed.starts_with("&mut str")
-        || trimmed.starts_with("&mut String")
-        || trimmed.starts_with("&mut Cow<")
         || trimmed.starts_with("&mut '")
+        || trimmed.starts_with("&mut Cow<")
         || trimmed.starts_with("Cow<")
         || trimmed.starts_with("Option<")
     {
         return true;
     }
-    if let Some(rest) = trimmed.strip_prefix("String") {
-        let rest_t = rest.trim_start();
-        return rest_t.starts_with(',')
-            || rest_t.starts_with('}')
-            || rest_t.starts_with(')')
-            || rest_t.is_empty();
+    for exact_ty in ["&str", "&mut str", "&mut String", "String"] {
+        if let Some(rest) = trimmed.strip_prefix(exact_ty) {
+            return is_type_terminator(rest);
+        }
     }
     false
 }
@@ -2804,6 +2824,12 @@ fn validate_ec_write_clear_mask_body(params: &str, body: &str, violations: &mut 
         return;
     }
     let arms_str = &after_match[open_brace + 1..after_match.len() - 1];
+    if arms_str.contains('{') || arms_str.contains('}') {
+        violations.push(format!(
+            "{KERNEL_VALIDATION_REL_PATH}: `ec_write_clear_mask()` must be a single `match` block with no nested or trailing blocks"
+        ));
+        return;
+    }
     let mut found_07c5 = false;
     let mut found_07b9 = false;
     for raw_arm in arms_str.split(',') {
@@ -3740,5 +3766,25 @@ pub fn f() {
         let cfg_arr = "#[cfg(test)]\nfn helper(buf: [u8; 64]) { let _ = FirmwareDisassembly; }\n";
         let masked = preprocess_rust_source(cfg_arr, true, true);
         assert!(!code_contains_ident(&masked, "FirmwareDisassembly"), "got: {masked}");
+
+        // Wave 10 regressions: trailing `& { 0 }` after match, `&mut String::new()` / `&str_empty`, and escaped `\"` inside quoted TOML key.
+        let trailing_blk = live.replace(
+            "match addr {\n        0x07B9 => 0x80,\n        0x07C5 => 0x10,\n        _ => 0x00,\n    }",
+            "match addr { 0x07B9 => 0x80, 0x07C5 => 0x10, _ => 0x00 } & { 0 }",
+        );
+        let bad_blk = validate_kernel_validation_content(&trailing_blk, KernelSafetyBounds::default());
+        assert!(bad_blk.iter().any(|m| m.contains("trailing blocks")), "got: {bad_blk:?}");
+
+        let mut cit_v2 = Vec::new();
+        scan_safety_contract_source(
+            "lib.rs",
+            "pub enum SafetySource { PhysicalLimit }\npub struct SafetyInvariant { pub citation: &'static str }\npub fn f() { let _ = SafetyInvariant { citation: &mut String::new() }; let _ = SafetyInvariant { citation: &str_empty }; }\n",
+            &mut cit_v2,
+        );
+        assert_eq!(cit_v2.len(), 2, "got: {cit_v2:?}");
+
+        let toml_esc_eq = "target.\"cfg(feature = \\\"a=b\\\")\".dependencies.hw = { package = \"ucc-hardware\", path = \"../../crates/ucc-hardware\" }\n";
+        let v_esc = check_safety_contract_manifest_content(toml_esc_eq);
+        assert!(v_esc.iter().any(|m| m.contains("ucc-hardware")), "got: {v_esc:?}");
     }
 }
