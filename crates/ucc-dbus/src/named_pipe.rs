@@ -19,7 +19,8 @@ use crate::ipc::{
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use crate::clock::{default_clock, MonotonicClock};
+use std::time::Duration;
 use thiserror::Error;
 
 /// Default SDDL DACL for `\\.\pipe\ucc-rusted`:
@@ -436,11 +437,15 @@ impl BoundedWorkerPool {
         }
     }
 
-    fn acquire_timeout(&self, timeout: Duration) -> Option<WorkerPermit<'_>> {
-        let deadline = Instant::now() + timeout;
+    fn acquire_timeout(
+        &self,
+        timeout: Duration,
+        clock: &dyn MonotonicClock,
+    ) -> Option<WorkerPermit<'_>> {
+        let deadline = clock.now() + timeout;
         let mut avail = self.available.lock().unwrap_or_else(|e| e.into_inner());
         while *avail == 0 {
-            let now = Instant::now();
+            let now = clock.now();
             if now >= deadline {
                 return None;
             }
@@ -480,6 +485,7 @@ pub struct NamedPipeServer<T: NamedPipeTransport> {
     max_workers: usize,
     worker_acquire_timeout: Duration,
     connection_timeout: Duration,
+    clock: Arc<dyn MonotonicClock>,
 }
 
 impl<T: NamedPipeTransport> NamedPipeServer<T> {
@@ -502,7 +508,14 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
             max_workers: DEFAULT_MAX_PIPE_WORKERS,
             worker_acquire_timeout: DEFAULT_WORKER_ACQUIRE_TIMEOUT,
             connection_timeout: DEFAULT_CONNECTION_TIMEOUT,
+            clock: default_clock(),
         }
+    }
+
+    /// Injects a custom monotonic clock (for deterministic timeout testing).
+    pub fn with_clock(mut self, clock: Arc<dyn MonotonicClock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Configures bounded worker concurrency and timeouts for this server.
@@ -556,10 +569,12 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
         };
         let mut requests_served = 0usize;
         let mut rejected_frames = 0usize;
-        let started_at = Instant::now();
+        let started_at = self.clock.now();
 
         while !self.is_shutdown() {
-            let remaining = self.connection_timeout.saturating_sub(started_at.elapsed());
+            let remaining = self
+                .connection_timeout
+                .saturating_sub(self.clock.elapsed_since(started_at));
             if remaining.is_zero() {
                 tracing::warn!(
                     "Closing Named Pipe connection after reaching timeout {:?}",
@@ -594,8 +609,9 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
                     };
                     let wire = encode_frame(&resp)
                         .map_err(|e| NamedPipeError::InvalidFrame(e.to_string()))?;
-                    let write_remaining =
-                        self.connection_timeout.saturating_sub(started_at.elapsed());
+                    let write_remaining = self
+                        .connection_timeout
+                        .saturating_sub(self.clock.elapsed_since(started_at));
                     if write_remaining.is_zero() {
                         tracing::warn!(
                             "Closing Named Pipe connection after reaching timeout {:?} before writing response",
@@ -620,8 +636,9 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
                     );
                     let wire = encode_frame(&resp)
                         .map_err(|e| NamedPipeError::InvalidFrame(e.to_string()))?;
-                    let write_remaining =
-                        self.connection_timeout.saturating_sub(started_at.elapsed());
+                    let write_remaining = self
+                        .connection_timeout
+                        .saturating_sub(self.clock.elapsed_since(started_at));
                     if !write_remaining.is_zero() {
                         conn.set_io_timeout(write_remaining);
                         let _ = conn.write_frame(&wire);
@@ -657,7 +674,7 @@ impl<T: NamedPipeTransport> NamedPipeServer<T> {
                         break;
                     }
                 };
-                let Some(permit) = pool.acquire_timeout(self.worker_acquire_timeout) else {
+                let Some(permit) = pool.acquire_timeout(self.worker_acquire_timeout, self.clock.as_ref()) else {
                     tracing::warn!(
                         "Dropping Named Pipe connection: bounded worker pool ({}) saturated after {:?}",
                         self.max_workers,
@@ -1180,6 +1197,7 @@ mod win32 {
         overlapped: bool,
         shutdown_event: Option<*mut c_void>,
         timeout_ms: u32,
+        clock: &dyn crate::clock::MonotonicClock,
     ) -> Result<Option<String>, NamedPipeError> {
         let io_event = if overlapped {
             Some(create_manual_reset_event()?)
@@ -1187,7 +1205,7 @@ mod win32 {
             None
         };
         let deadline =
-            overlapped.then(|| Instant::now() + Duration::from_millis(u64::from(timeout_ms)));
+            overlapped.then(|| clock.now() + Duration::from_millis(u64::from(timeout_ms)));
         loop {
             if let Some(pos) = pending.iter().position(|&b| b == b'\n') {
                 if pos > max_bytes {
@@ -1259,7 +1277,7 @@ mod win32 {
                 if overlapped && err == ERROR_IO_PENDING {
                     let rem_ms = match deadline {
                         Some(dl) => {
-                            let rem = dl.saturating_duration_since(Instant::now()).as_millis();
+                            let rem = dl.saturating_duration_since(clock.now()).as_millis();
                             if rem == 0 {
                                 unsafe {
                                     CancelIoEx(handle, ov_raw);
@@ -1325,6 +1343,7 @@ mod win32 {
         overlapped: bool,
         shutdown_event: Option<*mut c_void>,
         timeout_ms: u32,
+        clock: &dyn crate::clock::MonotonicClock,
     ) -> Result<(), NamedPipeError> {
         let bytes = frame.as_bytes();
         let mut offset = 0usize;
@@ -1334,10 +1353,10 @@ mod win32 {
             None
         };
         let deadline =
-            overlapped.then(|| Instant::now() + Duration::from_millis(u64::from(timeout_ms)));
+            overlapped.then(|| clock.now() + Duration::from_millis(u64::from(timeout_ms)));
         while offset < bytes.len() {
             if let Some(dl) = deadline {
-                if Instant::now() >= dl {
+                if clock.now() >= dl {
                     return Err(NamedPipeError::Disconnected);
                 }
             }
@@ -1384,7 +1403,7 @@ mod win32 {
                 if overlapped && err == ERROR_IO_PENDING {
                     let rem_ms = match deadline {
                         Some(dl) => {
-                            let rem = dl.saturating_duration_since(Instant::now()).as_millis();
+                            let rem = dl.saturating_duration_since(clock.now()).as_millis();
                             if rem == 0 {
                                 unsafe {
                                     CancelIoEx(handle, ov_raw);
@@ -1452,6 +1471,7 @@ mod win32 {
                 true,
                 Some(self.shutdown_event.as_raw()),
                 self.io_timeout_ms,
+                &crate::clock::RealDbusClock,
             )?;
             if frame.is_some() {
                 let mut cached = self.caller.lock().unwrap_or_else(|e| e.into_inner());
@@ -1470,6 +1490,7 @@ mod win32 {
                 true,
                 Some(self.shutdown_event.as_raw()),
                 self.io_timeout_ms,
+                &crate::clock::RealDbusClock,
             )
         }
 
@@ -1762,6 +1783,7 @@ mod win32 {
                 false,
                 None,
                 SERVER_IO_TIMEOUT_MS,
+                &crate::clock::RealDbusClock,
             )?;
             let Some(raw_resp) = read_framed_line(
                 self.handle.as_raw(),
@@ -1770,6 +1792,7 @@ mod win32 {
                 false,
                 None,
                 SERVER_IO_TIMEOUT_MS,
+                &crate::clock::RealDbusClock,
             )?
             else {
                 return Err(NamedPipeError::Disconnected);

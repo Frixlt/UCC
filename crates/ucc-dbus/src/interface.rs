@@ -3,6 +3,7 @@
 
 use crate::auth::{AuthAction, Authorizer, PolkitAuthorizer};
 use crate::backend::{DefaultUccdBackend, UccdBackend};
+use crate::clock::{default_clock, MonotonicClock};
 use crate::ipc::{
     fan_points_require_manage_hardware, fan_profile_requires_manage_hardware,
     is_valid_hotkey_action, is_valid_hotkey_id, is_valid_mode_button_action,
@@ -10,7 +11,7 @@ use crate::ipc::{
 };
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::OwnedValue;
@@ -52,6 +53,7 @@ pub(crate) struct OffloadLanes {
     display: Arc<Semaphore>,
     misc: Arc<Semaphore>,
     pool: Arc<OffloadWorkerPool>,
+    clock: Arc<dyn MonotonicClock>,
 }
 
 impl OffloadLanes {
@@ -66,6 +68,7 @@ impl OffloadLanes {
             display: Arc::new(Semaphore::new(4)),
             misc: Arc::new(Semaphore::new(8)),
             pool: OffloadWorkerPool::new(),
+            clock: default_clock(),
         }
     }
 
@@ -92,7 +95,7 @@ async fn acquire_lane_permit(
     if let Ok(permit) = lanes.semaphore(lane).try_acquire_owned() {
         return Ok(permit);
     }
-    let wait_start = Instant::now();
+    let wait_start = lanes.clock.now();
     let timeout = offload_queue_timeout();
     let permit = match tokio::time::timeout(timeout, lanes.semaphore(lane).acquire_owned()).await {
         Ok(Ok(permit)) => permit,
@@ -106,7 +109,8 @@ async fn acquire_lane_permit(
         }
     };
     if let Some((conn, Some(sender))) = live_check {
-        if wait_start.elapsed() > Duration::from_millis(25) && !sender_is_alive(conn, sender).await
+        if lanes.clock.elapsed_since(wait_start) > Duration::from_millis(25)
+            && !sender_is_alive(conn, sender).await
         {
             return Err(format!(
                 "{label} caller {sender} disconnected before {lane:?} execution"

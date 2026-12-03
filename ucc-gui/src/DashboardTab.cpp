@@ -200,8 +200,38 @@ void DashboardTab::refreshDriverHealth()
 }
 void DashboardTab::setDriverHealth(const QJsonObject &status)
 {
-  m_driverHealthBanner->setText(status.value("message").toString());
-  m_driverHealthBanner->setVisible(!status.value("healthy").toBool());
+  const bool healthy = status.value(QStringLiteral("healthy")).toBool();
+  const QJsonValue deadmanVal = status.contains(QStringLiteral("deadman_supported"))
+    ? status.value(QStringLiteral("deadman_supported"))
+    : status.value(QStringLiteral("deadmanSupported"));
+  const bool deadmanUnsupported = deadmanVal.isBool() && !deadmanVal.toBool();
+  const QJsonValue deadmanStatusVal = status.contains(QStringLiteral("deadman_status"))
+    ? status.value(QStringLiteral("deadman_status"))
+    : status.value(QStringLiteral("deadmanStatus"));
+  const bool deadmanNotApplicable =
+    deadmanStatusVal.toString().trimmed() == QStringLiteral("not_applicable");
+  const QJsonValue deadmanWarningVal = status.contains(QStringLiteral("deadman_warning"))
+    ? status.value(QStringLiteral("deadman_warning"))
+    : status.value(QStringLiteral("deadmanWarning"));
+  const QString deadmanWarning = deadmanWarningVal.toString().trimmed();
+  const bool deadmanWarningFlag = deadmanWarningVal.isBool() && deadmanWarningVal.toBool();
+  const bool showDeadmanBanner =
+    !deadmanNotApplicable && (deadmanUnsupported || deadmanWarningFlag || !deadmanWarning.isEmpty());
+
+  QString bannerText = healthy ? QString{} : status.value(QStringLiteral("message")).toString().trimmed();
+  if (showDeadmanBanner)
+  {
+    const QString warningText = deadmanWarning.isEmpty()
+      ? QStringLiteral("Kernel dead-man switch unavailable: upgrade uwcc-rs DKMS")
+      : deadmanWarning;
+    if (bannerText.isEmpty())
+      bannerText = warningText;
+    else if (!bannerText.contains(warningText))
+      bannerText.append(QStringLiteral("\n") + warningText);
+  }
+
+  m_driverHealthBanner->setText(bannerText);
+  m_driverHealthBanner->setVisible(!healthy || showDeadmanBanner);
 }
 
 void DashboardTab::setupUI()

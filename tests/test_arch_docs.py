@@ -7,6 +7,7 @@ from __future__ import annotations
 import copy
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 import tomllib
@@ -179,6 +180,54 @@ BLOCKED
             any("V2.THERMAL.PID" in e and "removed" in e for e in errors),
             f"Expected removed requirement error, got: {errors}",
         )
+
+
+    def _init_git_fixture(self, root: Path, files: dict[str, bytes]) -> None:
+        subprocess.run(["git", "init", "-q", str(root)], check=True)
+        for rel, content in files.items():
+            dst = root / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(content)
+        subprocess.run(["git", "-C", str(root), "add", "."], check=True)
+
+    def test_leak_guard_live_repo_passes(self) -> None:
+        errors = check_arch_docs.check_firmware_leak_guard(REPO_ROOT)
+        self.assertEqual(errors, [], f"Unexpected Leak-Guard (B5) errors in live repo: {errors}")
+
+    def test_leak_guard_positive_clean_repo_and_cleanroom_stubs(self) -> None:
+        asl_stub = ("Definition" + 'Block ("", "DSDT", 2, "CLEAN", "INOU0000", 1) {}\n').encode("utf-8")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "clean_repo"
+            self._init_git_fixture(
+                repo,
+                {
+                    "src/main.rs": b"fn main() {}\n",
+                    "screenshots/ui.png": b"\x89PNG\r\n\x1a\n" + b"\x00" * (70 * 1024),
+                    "docs/large_notes.md": b"a" * (70 * 1024),
+                    "tools/cleanroom-stubs/inou0000.asl": asl_stub,
+                },
+            )
+            errors = check_arch_docs.check_firmware_leak_guard(repo)
+            self.assertEqual(errors, [], f"Expected clean Leak-Guard pass, got: {errors}")
+
+    def test_leak_guard_negative_blocks_rom_aml_and_definition_block(self) -> None:
+        leaked_asl = ("Definition" + 'Block ("dsdt.aml", "DSDT", 2, "OEM", "LEAK", 1) {}\n').encode("utf-8")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "leaked_repo"
+            self._init_git_fixture(
+                repo,
+                {
+                    "dumps/ec.rom": b"\x00\x01\x02\x03",
+                    "dumps/dsdt.aml": b"DSDT" + b"\x00" * 64,
+                    "dumps/ec_dump.raw": b"\x00" + b"\xab" * (70 * 1024),
+                    "docs/leaked_asl.txt": leaked_asl,
+                },
+            )
+            errors = check_arch_docs.check_firmware_leak_guard(repo)
+            self.assertTrue(any(".rom" in e and "dumps/ec.rom" in e for e in errors), errors)
+            self.assertTrue(any(".aml" in e and "dumps/dsdt.aml" in e for e in errors), errors)
+            self.assertTrue(any("binary blob > 64 KiB" in e and "dumps/ec_dump.raw" in e for e in errors), errors)
+            self.assertTrue(any("DefinitionBlock" in e and "docs/leaked_asl.txt" in e for e in errors), errors)
 
 
 if __name__ == "__main__":

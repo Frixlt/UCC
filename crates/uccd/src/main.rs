@@ -18,7 +18,8 @@ use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use ucc_hardware::traits::Clock;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use ucc_dbus::PolkitAuthorizer;
@@ -303,7 +304,7 @@ fn stop_daemon(pid_path: &Path) -> i32 {
 
     // Wait up to 8 seconds (giving the daemon's 5s graceful shutdown budget headroom).
     let proc_stat_path = format!("/proc/{pid_raw}/stat");
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let deadline = ucc_hardware::traits::RealClock.now() + Duration::from_secs(8);
     const BACKOFF_MS: [u64; 4] = [10, 25, 50, 100];
     let mut attempt: usize = 0;
     loop {
@@ -321,7 +322,7 @@ fn stop_daemon(pid_path: &Path) -> i32 {
             remove_pid_file_if_same_inode(pid_path, pid_dev, pid_ino);
             return 0;
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining = deadline.saturating_duration_since(ucc_hardware::traits::RealClock.now());
         if remaining.is_zero() {
             break;
         }

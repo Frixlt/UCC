@@ -181,7 +181,7 @@ impl HardwareIo for MockHardwareIo {
             .push(HardwareIoWrite::WriteI32 {
                 request,
                 val,
-                timestamp: Instant::now(),
+                timestamp: RealClock::monotonic_now(),
             });
         Ok(())
     }
@@ -206,7 +206,7 @@ impl HardwareIo for MockHardwareIo {
             .unwrap_or_else(|e| e.into_inner())
             .push(HardwareIoWrite::CallNone {
                 request,
-                timestamp: Instant::now(),
+                timestamp: RealClock::monotonic_now(),
             });
         Ok(())
     }
@@ -571,7 +571,7 @@ impl Sysfs for MockSysfs {
             .push(SysfsWrite {
                 path: p,
                 content: content.to_string(),
-                timestamp: Instant::now(),
+                timestamp: RealClock::monotonic_now(),
             });
         Ok(())
     }
@@ -674,8 +674,10 @@ impl ProcessRunner for RealProcessRunner {
         let output = std::process::Command::new(program).args(args).output()?;
         Ok(ProcessOutput {
             status_code: output.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+            stdout: String::from_utf8(output.stdout)
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
+            stderr: String::from_utf8(output.stderr)
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
         })
     }
 }
@@ -740,7 +742,7 @@ impl ProcessRunner for MockProcessRunner {
             .push(ProcessExecution {
                 program: program.to_string(),
                 args: args_vec.clone(),
-                timestamp: Instant::now(),
+                timestamp: RealClock::monotonic_now(),
             });
 
         if let Some(resp) = self
@@ -771,12 +773,29 @@ impl ProcessRunner for MockProcessRunner {
 // 4. Clock
 // ============================================================================
 
-/// Trait providing deterministic control over time in production and test environments.
+/// Trait providing deterministic control over time in production and test environments
+/// across three axes: awake monotonic time (`CLOCK_MONOTONIC`), boot-relative time
+/// (`CLOCK_BOOTTIME`), and wall-clock `SystemTime`.
 pub trait Clock: Send + Sync {
     fn now(&self) -> Instant;
     fn system_time(&self) -> SystemTime;
     fn elapsed_since(&self, instant: Instant) -> Duration {
         self.now().saturating_duration_since(instant)
+    }
+
+    /// Monotonic awake time in nanoseconds (`CLOCK_MONOTONIC` on Linux; pauses during suspend).
+    fn awake_now(&self) -> u64 {
+        RealClock::awake_now_ns()
+    }
+
+    /// Boot-relative monotonic time in nanoseconds (`CLOCK_BOOTTIME` on Linux; advances during suspend).
+    fn boot_time_ns(&self) -> u64 {
+        RealClock::boot_time_ns()
+    }
+
+    /// Kernel boot identifier (16-byte UUID from `/proc/sys/kernel/random/boot_id` on Linux).
+    fn boot_id(&self) -> [u8; 16] {
+        RealClock::boot_id()
     }
 }
 
@@ -784,20 +803,142 @@ pub trait Clock: Send + Sync {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RealClock;
 
+impl RealClock {
+    /// Returns the current monotonic `Instant`.
+    ///
+    /// This is the single centralized `Instant::now()` call-site in `ucc-hardware` production code.
+    pub fn monotonic_now() -> Instant {
+        Instant::now()
+    }
+
+    /// Reads monotonic awake time in nanoseconds (`CLOCK_MONOTONIC` on Linux,
+    /// with a monotonic process-epoch fallback on other platforms).
+    pub fn awake_now_ns() -> u64 {
+        #[cfg(target_os = "linux")]
+        {
+            let mut ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: `ts` is a valid mutable `libc::timespec` pointer for `clock_gettime`.
+            let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+            if rc == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0 {
+                return (ts.tv_sec as u64)
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(ts.tv_nsec as u64);
+            }
+        }
+        static FALLBACK_EPOCH: OnceLock<Instant> = OnceLock::new();
+        let epoch = *FALLBACK_EPOCH.get_or_init(Self::monotonic_now);
+        Self::monotonic_now()
+            .saturating_duration_since(epoch)
+            .as_nanos()
+            .min(u64::MAX as u128) as u64
+    }
+
+    /// Reads `CLOCK_BOOTTIME` in nanoseconds on Linux (advances across suspend/S0ix),
+    /// with a safe monotonic fallback on non-Linux platforms.
+    pub fn boot_time_ns() -> u64 {
+        #[cfg(target_os = "linux")]
+        {
+            let mut ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: `ts` is a valid mutable `libc::timespec` pointer for `clock_gettime`.
+            let rc = unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) };
+            if rc == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0 {
+                return (ts.tv_sec as u64)
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(ts.tv_nsec as u64);
+            }
+        }
+        Self::awake_now_ns()
+    }
+
+    /// Reads the 16-byte kernel boot UUID from `/proc/sys/kernel/random/boot_id` on Linux.
+    /// Falls back to a cached non-zero per-process incarnation ID on non-Linux platforms
+    /// or if the procfs node cannot be read or parsed.
+    pub fn boot_id() -> [u8; 16] {
+        static BOOT_ID: OnceLock<[u8; 16]> = OnceLock::new();
+        *BOOT_ID.get_or_init(|| {
+            #[cfg(target_os = "linux")]
+            if let Some(id) = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+                .ok()
+                .and_then(|raw| ucc_core::clock::parse_boot_id_uuid(&raw))
+                .filter(|&id| id != [0u8; 16])
+            {
+                return id;
+            }
+            fallback_incarnation_id()
+        })
+    }
+}
+
+fn fallback_incarnation_id() -> [u8; 16] {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+
+    let pid = u64::from(std::process::id());
+    let now_ns = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+
+    let mut h1 = RandomState::new().build_hasher();
+    h1.write_u64(pid);
+    h1.write_u128(now_ns);
+    let lo = h1.finish();
+
+    let mut h2 = RandomState::new().build_hasher();
+    h2.write_u64(lo);
+    h2.write_u64(pid.rotate_left(17));
+    let hi = h2.finish();
+
+    let mut id = [0u8; 16];
+    id[..8].copy_from_slice(&lo.to_le_bytes());
+    id[8..].copy_from_slice(&hi.to_le_bytes());
+    if id == [0u8; 16] {
+        id[0] = 1;
+    }
+    id
+}
+
 impl Clock for RealClock {
     fn now(&self) -> Instant {
-        Instant::now()
+        Self::monotonic_now()
     }
 
     fn system_time(&self) -> SystemTime {
         SystemTime::now()
     }
+
+    fn awake_now(&self) -> u64 {
+        Self::awake_now_ns()
+    }
+
+    fn boot_time_ns(&self) -> u64 {
+        Self::boot_time_ns()
+    }
+
+    fn boot_id(&self) -> [u8; 16] {
+        Self::boot_id()
+    }
+}
+
+#[derive(Debug)]
+struct MockClockState {
+    now: Instant,
+    system_time: SystemTime,
+    awake_ns: u64,
+    boot_time_ns: u64,
+    boot_id: [u8; 16],
 }
 
 /// Controllable mock clock for deterministic rate limiting and telemetry tests.
 #[derive(Debug)]
 pub struct MockClock {
-    state: Mutex<(Instant, SystemTime)>,
+    state: Mutex<MockClockState>,
 }
 
 impl Default for MockClock {
@@ -809,32 +950,93 @@ impl Default for MockClock {
 impl MockClock {
     pub fn new() -> Self {
         Self {
-            state: Mutex::new((Instant::now(), SystemTime::now())),
+            state: Mutex::new(MockClockState {
+                now: RealClock::monotonic_now(),
+                system_time: SystemTime::now(),
+                awake_ns: 0,
+                boot_time_ns: 0,
+                boot_id: [0u8; 16],
+            }),
         }
     }
 
     pub fn advance(&self, duration: Duration) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.0 += duration;
-        state.1 += duration;
+        let ns = duration.as_nanos().min(u64::MAX as u128) as u64;
+        if let Some(next_now) = state.now.checked_add(duration) {
+            state.now = next_now;
+        }
+        if let Some(next_sys) = state.system_time.checked_add(duration) {
+            state.system_time = next_sys;
+        }
+        state.awake_ns = state.awake_ns.saturating_add(ns);
+        state.boot_time_ns = state.boot_time_ns.saturating_add(ns);
+    }
+
+    pub fn advance_boot_time(&self, duration: Duration) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let ns = duration.as_nanos().min(u64::MAX as u128) as u64;
+        state.boot_time_ns = state.boot_time_ns.saturating_add(ns);
     }
 
     pub fn set_now(&self, instant: Instant) {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).0 = instant;
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).now = instant;
     }
 
     pub fn set_system_time(&self, time: SystemTime) {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).1 = time;
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .system_time = time;
+    }
+
+    pub fn set_awake_now(&self, awake_ns: u64) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .awake_ns = awake_ns;
+    }
+
+    pub fn set_boot_time_ns(&self, boot_time_ns: u64) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .boot_time_ns = boot_time_ns;
+    }
+
+    pub fn set_boot_id(&self, boot_id: [u8; 16]) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).boot_id = boot_id;
     }
 }
 
 impl Clock for MockClock {
     fn now(&self) -> Instant {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).0
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).now
     }
 
     fn system_time(&self) -> SystemTime {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).1
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .system_time
+    }
+
+    fn awake_now(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .awake_ns
+    }
+
+    fn boot_time_ns(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .boot_time_ns
+    }
+
+    fn boot_id(&self) -> [u8; 16] {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).boot_id
     }
 }
 
@@ -955,7 +1157,7 @@ impl GpuBackend for MockGpuBackend {
             .unwrap_or_else(|e| e.into_inner())
             .push(GpuWrite::SetPowerLimit {
                 watts,
-                timestamp: Instant::now(),
+                timestamp: RealClock::monotonic_now(),
             });
         Ok(())
     }
@@ -972,8 +1174,51 @@ impl GpuBackend for MockGpuBackend {
             .unwrap_or_else(|e| e.into_inner())
             .push(GpuWrite::SetPowerOffset {
                 offset_watts,
-                timestamp: Instant::now(),
+                timestamp: RealClock::monotonic_now(),
             });
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clock_boottime_and_boot_id_valid() {
+        let clock = RealClock;
+        let bt1 = RealClock::boot_time_ns();
+        let awake1 = clock.awake_now();
+        std::thread::sleep(Duration::from_millis(2));
+        let bt2 = clock.boot_time_ns();
+        let awake2 = clock.awake_now();
+
+        assert!(bt2 >= bt1, "CLOCK_BOOTTIME must be monotonic: {bt1} -> {bt2}");
+        assert!(
+            awake2 >= awake1,
+            "CLOCK_MONOTONIC must be monotonic: {awake1} -> {awake2}"
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            assert!(bt1 > 0, "CLOCK_BOOTTIME should be non-zero on Linux");
+            assert!(bt2 > bt1, "CLOCK_BOOTTIME should advance after sleep");
+            let id1 = RealClock::boot_id();
+            let id2 = clock.boot_id();
+            assert_ne!(
+                id1, [0u8; 16],
+                "/proc/sys/kernel/random/boot_id should parse to a non-zero UUID on Linux"
+            );
+            assert_eq!(id1, id2, "boot_id must remain constant within a single boot");
+        }
+    }
+
+    #[test]
+    fn mock_clock_advance_duration_max_does_not_panic() {
+        let clock = MockClock::new();
+        clock.advance(Duration::MAX);
+        assert_eq!(clock.awake_now(), u64::MAX);
+        assert_eq!(clock.boot_time_ns(), u64::MAX);
+        assert_ne!(fallback_incarnation_id(), [0u8; 16]);
     }
 }

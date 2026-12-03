@@ -620,12 +620,13 @@ pub fn spawn_fan_worker(
             // Sleep until next tick interval, waking immediately on stop or config update.
             let (lock, cvar) = &*worker_shared;
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let deadline = std::time::Instant::now() + tick_interval;
+            let deadline = crate::traits::RealClock::monotonic_now() + tick_interval;
             while !guard.stopped
                 && !worker_stop.load(Ordering::Acquire)
                 && guard.generation == seen_generation
             {
-                let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now())
+                let Some(remaining) =
+                    deadline.checked_duration_since(crate::traits::RealClock::monotonic_now())
                 else {
                     break;
                 };

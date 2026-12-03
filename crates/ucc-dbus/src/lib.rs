@@ -9,6 +9,7 @@
 
 pub mod auth;
 pub mod backend;
+pub mod clock;
 pub mod interface;
 pub mod ipc;
 pub mod named_pipe;
@@ -20,6 +21,7 @@ pub use auth::{
     LEGACY_ACTION_CONTROL, LEGACY_ACTION_MANAGE_HARDWARE, LEGACY_ACTION_READ,
 };
 pub use backend::{DefaultUccdBackend, UccdBackend};
+pub use clock::{default_clock, MonotonicClock, RealDbusClock};
 pub use interface::{UccdInterface, UccdLegacyInterface};
 pub use ipc::{
     decode_frame, decode_frame_bounded, dispatch_json_rpc_authorized,

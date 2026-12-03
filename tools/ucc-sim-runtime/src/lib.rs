@@ -1,0 +1,612 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! `ucc-sim-runtime`: Deterministic Mode A Simulation Runtime for UCC v1.1+.
+//!
+//! Provides:
+//! - [`SimClock`]: 3-axis deterministic clock (`AwakeInstant`, `BootTimestamp`, `CalendarTimestamp`)
+//! - [`DeterministicScheduler`]: discrete-event queue on `BTreeMap` with canonical ordering
+//!   `(t_ns, phase, microstep, source_id, seq)`, retro-event protection, and same-time microstep cap
+//! - [`BackwardEulerSolver`]: pure-Rust deterministic ODE solver (`abs_tol = 1e-9`, `rel_tol = 1e-9`,
+//!   `max_iters = 32`) backed by pure-Rust IEEE-754 `det_exp`/`det_ln`/`det_pow`
+//! - [`WorldSnapshot`]: canonical 8-section snapshot with FIPS-180-4 SHA-256 digest and bit-exact
+//!   `SimRuntime::snapshot()` / `SimRuntime::restore()`
+//! - [`FaultEngine`]: causal fault injection at 4 points for 6 fault kinds
+//! - [`SimExecutionPorts`] + M16 [`ProfileTxController`] / [`FanSafetyController`]
+
+#![forbid(unsafe_code)]
+#![deny(clippy::disallowed_types)]
+
+pub mod clock;
+pub mod controller;
+pub mod fault;
+pub mod math;
+pub mod ports;
+pub mod runtime;
+pub mod scheduler;
+pub mod snapshot;
+pub mod solver;
+
+pub use clock::{AwakeInstant, BootTimestamp, CalendarTimestamp, ClockState, OpDeadline, SimClock};
+pub use controller::{
+    ControllerHealth, ControllerState, DegradedExitPath, FanSafetyController, JournalEntry,
+    ProfileTxController, ProfileTxReport, ProfileTxStep, ResumeReconcileReport, SleepPrepareReport,
+    ThermalSafetyState, TxDiagnostic, TxOutcome, WriteState,
+};
+pub use fault::{FaultEngine, FaultKind, FaultPoint, FaultRule, FaultState, FiredFault};
+pub use math::{
+    canonicalize_f64, det_exp, det_ln, det_pow, digest_to_hex, sha256, sha256_hex, DetRng,
+    Sha256Hasher,
+};
+pub use ports::{
+    AuthToken, CancelOutcome, CasOutcome, CommandPort, DispatchReject, DurableJournalRecord,
+    EffectCommand, ExecutionOutcome, ExecutionState, HardwareState, LifecycleState, OpReceipt,
+    OwnershipState, PendingOp, PersistOutcome, PersistenceState, ResourceKey, ResourceSlot,
+    ResourceValue, SimExecutionPorts, WriteOrigin,
+};
+pub use runtime::{SimRuntime, DEFAULT_INITIAL_CALENDAR_NS};
+pub use scheduler::{
+    DeterministicScheduler, EventKey, RetroPolicy, SchedulerError, SchedulerState, SimEvent,
+    SimEventPayload, SimPhase,
+};
+pub use snapshot::{OracleState, SessionState, WorldSnapshot, WORLD_SNAPSHOT_SCHEMA_VERSION};
+pub use solver::{BackwardEulerSolver, InfraErrorReason, SolverError, Verdict};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_standard_scenario(seed: u64) -> SimRuntime {
+        let mut rt = SimRuntime::new(seed, "mode-a-thermal-tx-smoke");
+        for step in 1..=20u64 {
+            let t_ns = step * 100_000_000; // every 100 ms
+            rt.schedule(
+                t_ns,
+                SimPhase::PlantStep,
+                0,
+                1,
+                SimEventPayload::ThermalPlantStep {
+                    dt_ns: 100_000_000,
+                    power_w: 45.0,
+                },
+            )
+            .unwrap();
+            rt.schedule(t_ns, SimPhase::SensorSample, 0, 2, SimEventPayload::SensorSample)
+                .unwrap();
+            if step % 5 == 0 {
+                rt.schedule(t_ns, SimPhase::OracleAudit, 0, 3, SimEventPayload::OracleAudit)
+                    .unwrap();
+            }
+        }
+        rt
+    }
+
+    #[test]
+    fn sha256_matches_nist_fips_180_4_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+
+    #[test]
+    fn streaming_sha256_matches_one_shot_and_canonical_bytes() {
+        let mut rt = build_standard_scenario(0x1234_5678);
+        assert_eq!(rt.run_until(500_000_000), Verdict::Pass);
+        let snap = rt.snapshot();
+        let bytes = snap.canonical_bytes().unwrap();
+        assert_eq!(snap.digest_sha256(), sha256(&bytes));
+    }
+
+    #[test]
+    fn det_math_accuracy_and_special_cases() {
+        assert_eq!(det_exp(0.0), 1.0);
+        assert_eq!(det_ln(1.0), 0.0);
+        assert!((det_exp(1.0) - core::f64::consts::E).abs() < 1e-14);
+        assert!((det_exp(-2.5) - (-2.5_f64).exp()).abs() < 1e-14);
+        assert!((det_ln(core::f64::consts::E) - 1.0).abs() < 1e-14);
+        assert!((det_ln(10.0) - core::f64::consts::LN_10).abs() < 1e-14);
+        assert!((det_pow(2.0, 10.0) - 1024.0).abs() < 1e-11);
+        assert!((det_pow(-2.0, 3.0) - (-8.0)).abs() < 1e-12);
+        assert!(det_ln(-1.0).is_nan());
+        assert!(det_exp(f64::NAN).is_nan());
+        // Negative base with large even exponent (>= 2^53) must not saturate `as i64` to odd i64::MAX.
+        assert_eq!(det_pow(-1.0, 9_007_199_254_740_992.0), 1.0);
+        assert_eq!(det_pow(-1.0, 1e20), 1.0);
+        assert_eq!(det_pow(-1.0, -1e20), 1.0);
+    }
+
+    #[test]
+    fn bit_exact_reproducibility_two_runs_same_seed() {
+        let mut rt1 = build_standard_scenario(0xDEAD_BEEF_CAFE_BABE);
+        let mut rt2 = build_standard_scenario(0xDEAD_BEEF_CAFE_BABE);
+
+        let v1 = rt1.run_until(2_000_000_000);
+        let v2 = rt2.run_until(2_000_000_000);
+        assert_eq!(v1, Verdict::Pass);
+        assert_eq!(v2, Verdict::Pass);
+
+        let snap1 = rt1.snapshot();
+        let snap2 = rt2.snapshot();
+        assert_eq!(snap1.digest_sha256(), snap2.digest_sha256());
+        assert_eq!(snap1.digest_sha256_hex(), snap2.digest_sha256_hex());
+
+        // Different seed must produce a distinct digest.
+        let mut rt3 = build_standard_scenario(0x1234_5678_9ABC_DEF0);
+        assert_eq!(rt3.run_until(2_000_000_000), Verdict::Pass);
+        assert_ne!(snap1.digest_sha256(), rt3.snapshot().digest_sha256());
+    }
+
+    #[test]
+    fn snapshot_restore_reproduces_identical_final_sha256_and_rolls_back_clock() {
+        let mut continuous = build_standard_scenario(42);
+        assert_eq!(continuous.run_until(1_000_000_000), Verdict::Pass);
+        let mid_snap = continuous.snapshot();
+        let mid_awake = continuous.clock.awake_now();
+
+        // Continue original runtime to the end (2.0s).
+        assert_eq!(continuous.run_until(2_000_000_000), Verdict::Pass);
+        assert!(continuous.clock.awake_now() > mid_awake);
+        let expected_final_digest = continuous.snapshot().digest_sha256();
+
+        // Restore from midpoint snapshot (clock rolls back to mid_awake) and finish to 2.0s.
+        let mut restored = SimRuntime::restore(&mid_snap);
+        assert_eq!(restored.clock.awake_now(), mid_awake);
+        assert_eq!(restored.snapshot().digest_sha256(), mid_snap.digest_sha256());
+
+        assert_eq!(restored.run_until(2_000_000_000), Verdict::Pass);
+        assert_eq!(restored.snapshot().digest_sha256(), expected_final_digest);
+    }
+
+    #[test]
+    fn world_snapshot_json_roundtrip_after_solver_non_convergence() {
+        let mut rt = SimRuntime::new(123, "solver-non-convergence-roundtrip");
+        // Trigger SolverNonConvergence via invalid thermal RC parameters (r_th_base = 0.0 -> residual: None).
+        rt.ports.hardware.r_th_base = 0.0;
+        rt.schedule(
+            100_000_000,
+            SimPhase::PlantStep,
+            0,
+            1,
+            SimEventPayload::ThermalPlantStep {
+                dt_ns: 100_000_000,
+                power_w: 45.0,
+            },
+        )
+        .unwrap();
+
+        let verdict = rt.run_until(200_000_000);
+        assert!(matches!(
+            verdict,
+            Verdict::InfrastructureError {
+                reason: InfraErrorReason::SolverNonConvergence { residual: None, .. }
+            }
+        ));
+
+        let snap = rt.snapshot();
+        let json_bytes = serde_json::to_vec(&snap).expect("WorldSnapshot must serialize to JSON");
+        let decoded: WorldSnapshot =
+            serde_json::from_slice(&json_bytes).expect("WorldSnapshot must deserialize from JSON");
+        assert_eq!(decoded, snap);
+        assert_eq!(decoded.digest_sha256(), snap.digest_sha256());
+    }
+
+    #[test]
+    fn world_snapshot_canonicalizes_negative_zero_and_preserves_custom_solver() {
+        let mut rt_pos = SimRuntime::new(777, "neg-zero-and-solver");
+        let mut rt_neg = SimRuntime::new(777, "neg-zero-and-solver");
+
+        let custom_solver = BackwardEulerSolver::new(1e-6, 1e-7, 16);
+        rt_pos.solver = custom_solver;
+        rt_neg.solver = BackwardEulerSolver::new(1e-6, 1e-7, 16);
+
+        rt_pos.ports.hardware.cpu_temp_c = 0.0;
+        rt_pos.ports.hardware.ambient_temp_c = 0.0;
+        rt_neg.ports.hardware.cpu_temp_c = -0.0;
+        rt_neg.ports.hardware.ambient_temp_c = -0.0;
+        rt_neg.oracle.observed_max_temp_c = -0.0;
+
+        rt_pos
+            .schedule(
+                100,
+                SimPhase::PlantStep,
+                0,
+                1,
+                SimEventPayload::ThermalPlantStep {
+                    dt_ns: 100,
+                    power_w: 0.0,
+                },
+            )
+            .unwrap();
+        rt_neg
+            .schedule(
+                100,
+                SimPhase::PlantStep,
+                0,
+                1,
+                SimEventPayload::ThermalPlantStep {
+                    dt_ns: 100,
+                    power_w: -0.0,
+                },
+            )
+            .unwrap();
+        rt_pos
+            .schedule(
+                200,
+                SimPhase::HardwareEffect,
+                0,
+                2,
+                SimEventPayload::EcThermalCheck {
+                    threshold_c: 0.0,
+                    override_duty: 100,
+                },
+            )
+            .unwrap();
+        rt_neg
+            .schedule(
+                200,
+                SimPhase::HardwareEffect,
+                0,
+                2,
+                SimEventPayload::EcThermalCheck {
+                    threshold_c: -0.0,
+                    override_duty: 100,
+                },
+            )
+            .unwrap();
+
+        let snap_pos = rt_pos.snapshot();
+        let snap_neg = rt_neg.snapshot();
+        assert_eq!(snap_pos.digest_sha256(), snap_neg.digest_sha256());
+
+        let restored = SimRuntime::restore(&snap_neg);
+        assert_eq!(restored.solver, custom_solver);
+    }
+
+    #[test]
+    fn sim_clock_three_axes_suspend_reboot_and_restore() {
+        let mut clock = SimClock::from_seed(7, DEFAULT_INITIAL_CALENDAR_NS);
+        clock.advance_awake(500);
+        assert_eq!(clock.awake_now(), AwakeInstant(500));
+        assert_eq!(clock.boot_now().boot_ns, 500);
+
+        let saved = clock.snapshot_state();
+
+        // Suspend pauses awake but advances boot & calendar.
+        clock.advance_suspend(10_000);
+        assert_eq!(clock.awake_now(), AwakeInstant(500));
+        assert_eq!(clock.boot_now().boot_ns, 10_500);
+
+        let boot_lease = OpDeadline::Boot(BootTimestamp::new(clock.boot_id(), 20_000));
+        assert!(!clock.is_expired(&boot_lease));
+
+        // Reboot changes boot_id -> boot lease expires immediately (B-3).
+        clock.reboot([0xAA; 16], 1_000_000);
+        assert_eq!(clock.awake_now(), AwakeInstant(0));
+        assert_eq!(clock.boot_now().boot_ns, 0);
+        assert!(clock.is_expired(&boot_lease));
+
+        // Exact rollback via restore_state.
+        clock.restore_state(saved);
+        assert_eq!(clock.awake_now(), AwakeInstant(500));
+        assert_eq!(clock.boot_now().boot_ns, 500);
+    }
+
+    #[test]
+    fn scheduler_canonical_order_retro_events_and_microstep_limit() {
+        let mut clock = SimClock::from_seed(1, 0);
+        let mut sched = DeterministicScheduler::new(3, RetroPolicy::Reject);
+
+        // Insert out of order across phases/microsteps/sources.
+        sched
+            .schedule(100, SimPhase::OracleAudit, 0, 1, SimEventPayload::OracleAudit)
+            .unwrap();
+        sched
+            .schedule(100, SimPhase::Controller, 1, 2, SimEventPayload::SensorSample)
+            .unwrap();
+        sched
+            .schedule(100, SimPhase::Controller, 0, 1, SimEventPayload::SensorSample)
+            .unwrap();
+
+        let e1 = sched.pop_next(&mut clock).unwrap().unwrap();
+        assert_eq!(e1.key.phase, SimPhase::Controller);
+        assert_eq!(e1.key.microstep, 0);
+
+        // Retro-event in earlier/closed phase at same timestamp must be rejected.
+        let retro = sched.schedule(100, SimPhase::ExternalInput, 0, 9, SimEventPayload::SensorSample);
+        assert!(matches!(retro, Err(SchedulerError::RetroEvent { .. })));
+
+        // Switching to RescheduleNextTick moves retro-event to frontier + tick_ns.
+        sched.set_retro_policy(RetroPolicy::RescheduleNextTick { tick_ns: 50 });
+        let rescheduled = sched
+            .schedule(100, SimPhase::ExternalInput, 0, 9, SimEventPayload::SensorSample)
+            .unwrap();
+        assert_eq!(rescheduled.t_ns, 150);
+
+        // Trigger same-time microstep limit (> 3 events at t_ns=100).
+        sched
+            .schedule(100, SimPhase::PlantStep, 0, 1, SimEventPayload::SensorSample)
+            .unwrap();
+        sched
+            .schedule(100, SimPhase::SensorSample, 0, 1, SimEventPayload::SensorSample)
+            .unwrap();
+        let _ = sched.pop_next(&mut clock).unwrap(); // count = 1
+        let _ = sched.pop_next(&mut clock).unwrap(); // count = 2
+        let _ = sched.pop_next(&mut clock).unwrap(); // count = 3
+        let overflow = sched.pop_next(&mut clock); // count = 4 > limit 3
+        assert!(matches!(
+            overflow,
+            Err(Verdict::InfrastructureError {
+                reason: InfraErrorReason::SameTimeMicrostepLimitExceeded { t_ns: 100, limit: 3 }
+            })
+        ));
+    }
+
+    #[test]
+    fn solver_non_convergence_on_nan_inf_and_max_iters() {
+        let solver = BackwardEulerSolver::default();
+
+        // NaN input -> residual: None
+        let nan_err = solver.step_scalar(0.1, f64::NAN, 0.1, |_t, y| -y, |_t, _y| -1.0);
+        assert!(matches!(
+            nan_err,
+            Err(SolverError::SolverNonConvergence { residual: None, .. })
+        ));
+
+        // Non-finite RHS -> residual: None
+        let inf_err = solver.step_scalar(0.1, 1.0, 0.1, |_t, _y| f64::INFINITY, |_t, _y| 0.0);
+        assert!(matches!(
+            inf_err,
+            Err(SolverError::SolverNonConvergence { residual: None, .. })
+        ));
+
+        // Singular Jacobian: 1 - dt * df/dy == 0 when dt = 1.0, df/dy = 1.0 -> finite residual
+        let singular_err = solver.step_scalar(1.0, 1.0, 1.0, |_t, y| y + 5.0, |_t, _y| 1.0);
+        assert!(matches!(
+            singular_err,
+            Err(SolverError::SolverNonConvergence {
+                residual: Some(_),
+                ..
+            })
+        ));
+
+        // Exceeds max_iters (oscillating/wrong derivative so Newton cannot converge in 4 steps)
+        let tight = BackwardEulerSolver::new(1e-12, 1e-12, 4);
+        let non_conv = tight.step_scalar(1.0, 10.0, 1.0, |_t, y| -0.5 * y + 1.0, |_t, _y| 0.49);
+        assert!(matches!(
+            non_conv,
+            Err(SolverError::SolverNonConvergence {
+                residual: Some(_),
+                ..
+            })
+        ));
+        let verdict: Verdict = non_conv.unwrap_err().into();
+        assert!(matches!(
+            verdict,
+            Verdict::InfrastructureError {
+                reason: InfraErrorReason::SolverNonConvergence {
+                    residual: Some(_),
+                    ..
+                }
+            }
+        ));
+    }
+
+    #[test]
+    fn fault_engine_outcome_unknown_triggers_lifo_compensation_and_rollback() {
+        let mut rt = SimRuntime::new(99, "outcome-unknown-rollback");
+        // Inject OutcomeUnknown on second step (cpu_tdp_0) after effect before ack.
+        rt.faults.add_rule(
+            Some("cpu_tdp_0".to_owned()),
+            FaultPoint::AfterEffectBeforeAck,
+            FaultKind::OutcomeUnknown,
+            Some(1),
+        );
+
+        let steps = vec![
+            ProfileTxStep {
+                resource: ResourceKey::OdmProfile,
+                target_value: ResourceValue::Int(2),
+            },
+            ProfileTxStep {
+                resource: ResourceKey::CpuTdp(0),
+                target_value: ResourceValue::Int(65),
+            },
+        ];
+        let deadline = OpDeadline::Awake(AwakeInstant(1_000_000_000));
+        let report = rt.execute_profile_tx(&steps, deadline);
+
+        // Both step 0 (ConfirmedApplied) and step 1 (OutcomeUnknown) compensated back to baseline.
+        assert_eq!(report.outcome, TxOutcome::RolledBack);
+        assert_eq!(report.entries[0].state, WriteState::Compensated);
+        assert_eq!(report.entries[1].state, WriteState::Compensated);
+        assert_eq!(
+            rt.ports.read_resource(&ResourceKey::OdmProfile).unwrap().value,
+            ResourceValue::Int(0)
+        );
+        assert_eq!(
+            rt.ports.read_resource(&ResourceKey::CpuTdp(0)).unwrap().value,
+            ResourceValue::Int(35)
+        );
+        assert_eq!(rt.controller.state.health, ControllerHealth::Healthy);
+    }
+
+    #[test]
+    fn fault_engine_ec_thermal_override_causes_compensation_conflict_and_blocks_auto_reconcile() {
+        let mut rt = SimRuntime::new(100, "ec-thermal-override-conflict");
+
+        // Step 0 sets fan_duty_0 = 50 (succeeds).
+        // Step 1 fails with Timeout before start, triggering LIFO compensation of fan_duty_0.
+        // During compensation of fan_duty_0, EC injects thermal override = 100!
+        rt.faults.add_rule(
+            Some("cpu_tdp_0".to_owned()),
+            FaultPoint::BeforeStart,
+            FaultKind::Timeout,
+            Some(1),
+        );
+        rt.faults.add_rule(
+            Some("fan_duty_0".to_owned()),
+            FaultPoint::AfterStartBeforeEffect,
+            FaultKind::EcThermalOverride { override_value: 100 },
+            Some(1),
+        );
+
+        // First apply fan_duty_0 = 50, then cpu_tdp_0 = 80 (which times out before start).
+        // Note: fan_duty_0's normal write fires the AfterStartBeforeEffect EC override rule,
+        // leaving fan_duty_0 = 100 (EcAutonomous) while controller sees OutcomeUnknown -> CAS sees
+        // observed(100) != target(50) && != baseline(30) -> CompensationConflict (0 writes)!
+        let steps = vec![
+            ProfileTxStep {
+                resource: ResourceKey::FanDuty(0),
+                target_value: ResourceValue::Int(50),
+            },
+            ProfileTxStep {
+                resource: ResourceKey::CpuTdp(0),
+                target_value: ResourceValue::Int(80),
+            },
+        ];
+        let deadline = OpDeadline::Awake(AwakeInstant(1_000_000_000));
+        let report = rt.execute_profile_tx(&steps, deadline);
+
+        assert_eq!(report.outcome, TxOutcome::PartiallyApplied);
+        assert_eq!(report.entries[0].state, WriteState::CompensationConflict);
+        // Hardware retains EC thermal override value 100 (0 compensating writes!).
+        assert_eq!(
+            rt.ports.read_resource(&ResourceKey::FanDuty(0)).unwrap().value,
+            ResourceValue::Int(100)
+        );
+        assert_eq!(
+            rt.controller.state.health,
+            ControllerHealth::Degraded {
+                mode_reapply_pending: true,
+                has_compensation_conflict: true,
+            }
+        );
+
+        // Exit path 1 (auto-reconcile) MUST be blocked while CompensationConflict is active.
+        let auth = AuthToken {
+            principal: "reconciler".to_owned(),
+            owner_generation: rt.ports.current_generation(),
+            authorized: true,
+        };
+        let auto_res = rt.controller.exit_degraded_reconcile(
+            &auth,
+            deadline,
+            &mut rt.ports,
+            &rt.clock,
+            &mut rt.faults,
+        );
+        assert!(auto_res.is_err());
+
+        // Exit path 3 (Abort / ResetToSafeAuto) restores safe triad -> Healthy.
+        let health = rt
+            .controller
+            .exit_degraded_abort_safe_auto(&mut rt.ports, false);
+        assert_eq!(health, ControllerHealth::Healthy);
+        assert_eq!(
+            rt.ports.read_resource(&ResourceKey::FanMode).unwrap().value,
+            ResourceValue::Text("auto".to_owned())
+        );
+        assert_eq!(
+            rt.ports.read_resource(&ResourceKey::Pwup).unwrap().value,
+            ResourceValue::Bool(false)
+        );
+    }
+
+    #[test]
+    fn prepare_for_sleep_and_resume_reconciliation_lifecycle() {
+        let mut rt = SimRuntime::new(55, "suspend-resume");
+        rt.controller.state.thermal_state = ThermalSafetyState::ManualArmed;
+        let lease_dl = OpDeadline::Boot(BootTimestamp::new(rt.clock.boot_id(), 5_000));
+        rt.controller
+            .state
+            .active_boot_leases
+            .insert("temp-boost".to_owned(), lease_dl);
+
+        let sleep_rep =
+            FanSafetyController::prepare_for_sleep(&mut rt.controller, &mut rt.ports);
+        assert_eq!(sleep_rep.lifecycle, LifecycleState::Suspended);
+        assert!(matches!(sleep_rep.ownership, OwnershipState::Fenced(_)));
+        assert_eq!(rt.controller.state.thermal_state, ThermalSafetyState::AutoVerified);
+
+        // Sleep for 10_000 ns on Boot axis (expiring the 5_000 ns Boot lease).
+        rt.clock.advance_suspend(10_000);
+        let resume_rep = FanSafetyController::resume_reconciliation(
+            &mut rt.controller,
+            &mut rt.ports,
+            &rt.clock,
+        );
+        assert_eq!(resume_rep.expired_boot_leases, 1);
+        assert_eq!(resume_rep.lifecycle, LifecycleState::Running);
+        assert_eq!(resume_rep.ownership, OwnershipState::Claimed(2));
+        assert_eq!(resume_rep.thermal_state, ThermalSafetyState::AutoVerified);
+    }
+
+    #[test]
+    fn fault_engine_enospc_and_torn_tail_durability_tracking() {
+        let mut rt = SimRuntime::new(77, "durability-faults");
+        rt.faults.add_rule(
+            Some("odm_profile".to_owned()),
+            FaultPoint::AfterAckBeforeDurability,
+            FaultKind::TornTail,
+            Some(1),
+        );
+        rt.faults.add_rule(
+            Some("cpu_tdp_0".to_owned()),
+            FaultPoint::AfterAckBeforeDurability,
+            FaultKind::Enospc,
+            Some(1),
+        );
+
+        let auth = AuthToken {
+            principal: "ucc-sim-client".to_owned(),
+            owner_generation: rt.ports.current_generation(),
+            authorized: true,
+        };
+        let dl = OpDeadline::Awake(AwakeInstant(1_000_000));
+
+        let r1 = rt
+            .ports
+            .dispatch(
+                EffectCommand {
+                    tx_id: 1,
+                    resource: ResourceKey::OdmProfile,
+                    target_value: ResourceValue::Int(1),
+                    deadline: dl,
+                    origin: WriteOrigin::Normal(1),
+                    lane: "profile".to_owned(),
+                },
+                &auth,
+            )
+            .unwrap();
+        let (exec1, persist1) = rt.ports.execute_op(r1.op_id, &rt.clock, &mut rt.faults);
+        assert!(matches!(exec1, ExecutionOutcome::ConfirmedApplied { .. }));
+        assert_eq!(persist1, PersistOutcome::AppliedDurabilityUnknown);
+        assert!(rt.ports.persistence.journal_corrupted);
+        assert_eq!(rt.ports.persistence.torn_tail_hits, 1);
+
+        let r2 = rt
+            .ports
+            .dispatch(
+                EffectCommand {
+                    tx_id: 2,
+                    resource: ResourceKey::CpuTdp(0),
+                    target_value: ResourceValue::Int(45),
+                    deadline: dl,
+                    origin: WriteOrigin::Normal(2),
+                    lane: "profile".to_owned(),
+                },
+                &auth,
+            )
+            .unwrap();
+        let (_exec2, persist2) = rt.ports.execute_op(r2.op_id, &rt.clock, &mut rt.faults);
+        assert_eq!(persist2, PersistOutcome::AppliedDurabilityUnknown);
+        assert_eq!(rt.ports.persistence.enospc_hits, 1);
+    }
+}

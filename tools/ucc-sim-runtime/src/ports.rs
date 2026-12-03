@@ -1,0 +1,899 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! `SimExecutionPorts`: deterministic execution ports, hardware register model,
+//! CAS compare-write, and durable journal persistence for Mode A (Contracts C01, C02, C04, C05).
+
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::clock::{OpDeadline, SimClock};
+use crate::fault::{FaultEngine, FaultKind, FaultPoint};
+use crate::math::{canonicalize_f64, serialize_canonical_f64};
+
+/// Canonical hardware resource key (strictly `Ord` for `BTreeMap`, serialized as canonical string
+/// so JSON map keys are deterministic and valid in `serde_json`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ResourceKey {
+    FanMode,
+    FanDuty(u8),
+    Pwup,
+    ModeEnable,
+    OdmProfile,
+    CpuTdp(u8),
+    ChargingStart,
+    ChargingEnd,
+    Custom(String),
+}
+
+impl ResourceKey {
+    pub fn canonical_label(&self) -> Cow<'static, str> {
+        match self {
+            Self::FanMode => Cow::Borrowed("fan_mode"),
+            Self::FanDuty(idx) => Cow::Owned(format!("fan_duty_{idx}")),
+            Self::Pwup => Cow::Borrowed("pwup"),
+            Self::ModeEnable => Cow::Borrowed("mode_enable"),
+            Self::OdmProfile => Cow::Borrowed("odm_profile"),
+            Self::CpuTdp(ch) => Cow::Owned(format!("cpu_tdp_{ch}")),
+            Self::ChargingStart => Cow::Borrowed("charging_start"),
+            Self::ChargingEnd => Cow::Borrowed("charging_end"),
+            Self::Custom(name) => Cow::Owned(format!("custom:{name}")),
+        }
+    }
+
+    pub fn from_canonical_label(label: &str) -> Result<Self, String> {
+        match label {
+            "fan_mode" => Ok(Self::FanMode),
+            "pwup" => Ok(Self::Pwup),
+            "mode_enable" => Ok(Self::ModeEnable),
+            "odm_profile" => Ok(Self::OdmProfile),
+            "charging_start" => Ok(Self::ChargingStart),
+            "charging_end" => Ok(Self::ChargingEnd),
+            _ => {
+                if let Some(rest) = label.strip_prefix("fan_duty_") {
+                    let idx = rest
+                        .parse::<u8>()
+                        .map_err(|e| format!("invalid fan_duty index '{rest}': {e}"))?;
+                    Ok(Self::FanDuty(idx))
+                } else if let Some(rest) = label.strip_prefix("cpu_tdp_") {
+                    let ch = rest
+                        .parse::<u8>()
+                        .map_err(|e| format!("invalid cpu_tdp channel '{rest}': {e}"))?;
+                    Ok(Self::CpuTdp(ch))
+                } else if let Some(rest) = label.strip_prefix("custom:") {
+                    Ok(Self::Custom(rest.to_owned()))
+                } else {
+                    Err(format!("unknown ResourceKey label '{label}'"))
+                }
+            }
+        }
+    }
+}
+
+impl Serialize for ResourceKey {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(&self.canonical_label())
+    }
+}
+
+impl<'de> Deserialize<'de> for ResourceKey {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let label = String::deserialize(deserializer)?;
+        Self::from_canonical_label(&label).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Typed hardware resource value.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum ResourceValue {
+    Bool(bool),
+    Int(i64),
+    Text(String),
+}
+
+/// Provenance of a hardware write (Contract C04).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum WriteOrigin {
+    Initial,
+    Normal(u64),
+    Compensation(u64),
+    EcAutonomous,
+    SafeReset,
+}
+
+/// Physical domain ownership state (Contract C01/C02).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OwnershipState {
+    Free,
+    Claimed(u64),
+    Revoking(u64),
+    Fenced(u64),
+}
+
+/// Daemon lifecycle state (Contract C02).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LifecycleState {
+    Starting,
+    Running,
+    Suspending,
+    Suspended,
+    Resuming,
+    ShuttingDown,
+    Stopped,
+}
+
+/// Authorization token presented on `CommandPort::dispatch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthToken {
+    pub principal: String,
+    pub owner_generation: u64,
+    pub authorized: bool,
+}
+
+/// Typed hardware mutation command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectCommand {
+    pub tx_id: u64,
+    pub resource: ResourceKey,
+    pub target_value: ResourceValue,
+    pub deadline: OpDeadline,
+    pub origin: WriteOrigin,
+    pub lane: String,
+}
+
+/// Rejection reasons returned by `CommandPort::dispatch` (never `()`).
+#[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
+pub enum DispatchReject {
+    #[error("backpressure on lane '{lane}' (limit={limit})")]
+    Backpressure { lane: String, limit: usize },
+    #[error("stale owner generation (expected={expected}, actual={actual})")]
+    StaleGeneration { expected: u64, actual: u64 },
+    #[error("unauthorized command dispatch")]
+    Unauthorized,
+    #[error("runtime is suspending")]
+    Suspending,
+    #[error("runtime is resuming")]
+    Resuming,
+    #[error("runtime is shutting down")]
+    RuntimeShuttingDown,
+}
+
+/// Receipt returned on successful `CommandPort::dispatch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpReceipt {
+    pub op_id: u64,
+    pub owner_generation: u64,
+    pub deadline: OpDeadline,
+}
+
+/// Result of cancelling an operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CancelOutcome {
+    CancelledBeforeStart,
+    AlreadyInFlight,
+    AlreadyCompleted,
+    NotFound,
+}
+
+/// Durable persistence outcome (Contract C05).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PersistOutcome {
+    NotApplied,
+    AppliedDurable,
+    AppliedDurabilityUnknown,
+}
+
+/// Result of a single hardware execution step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExecutionOutcome {
+    ConfirmedApplied { new_rev: u64 },
+    ConfirmedNotApplied { reason: String },
+    OutcomeUnknown { reason: String },
+}
+
+/// Compare-and-swap compensation outcome (Contract C04 / §2.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CasOutcome {
+    /// `live == target_value` → atomically swapped to `baseline_value`.
+    Swapped { new_rev: u64 },
+    /// `live == baseline_value` → no write needed.
+    AlreadyBaseline,
+    /// `live != target_value && live != baseline_value` (e.g., EC thermal override).
+    Conflict { observed: ResourceValue },
+    /// Superseded by a newer transaction (`current_rev != expected_resource_rev`).
+    StaleRev { actual_rev: u64 },
+    /// Technical read/write failure or timeout during compensation.
+    Failed { reason: String, unknown: bool },
+}
+
+/// A single simulated hardware resource slot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceSlot {
+    pub value: ResourceValue,
+    pub rev: u64,
+    pub last_origin: WriteOrigin,
+    /// Whether the resource has a verified atomic CAS primitive or is strictly UCC-owned (C04).
+    pub cas_supported: bool,
+    pub thermal_override_active: bool,
+}
+
+/// Serializable hardware state stored in `WorldSnapshot::hardware_state`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HardwareState {
+    pub resources: BTreeMap<ResourceKey, ResourceSlot>,
+    #[serde(serialize_with = "serialize_canonical_f64")]
+    pub cpu_temp_c: f64,
+    #[serde(serialize_with = "serialize_canonical_f64")]
+    pub ambient_temp_c: f64,
+    #[serde(serialize_with = "serialize_canonical_f64")]
+    pub r_th_base: f64,
+    #[serde(serialize_with = "serialize_canonical_f64")]
+    pub c_th: f64,
+    pub deadman_tripped: bool,
+}
+
+impl HardwareState {
+    /// Returns a copy with all floating-point fields canonicalized (`-0.0 -> +0.0`).
+    pub fn canonicalized(&self) -> Self {
+        Self {
+            resources: self.resources.clone(),
+            cpu_temp_c: canonicalize_f64(self.cpu_temp_c),
+            ambient_temp_c: canonicalize_f64(self.ambient_temp_c),
+            r_th_base: canonicalize_f64(self.r_th_base),
+            c_th: canonicalize_f64(self.c_th),
+            deadman_tripped: self.deadman_tripped,
+        }
+    }
+}
+
+impl Default for HardwareState {
+    fn default() -> Self {
+        let mut resources = BTreeMap::new();
+        let insert_default =
+            |map: &mut BTreeMap<ResourceKey, ResourceSlot>, k: ResourceKey, v: ResourceValue| {
+                map.insert(
+                    k,
+                    ResourceSlot {
+                        value: v,
+                        rev: 0,
+                        last_origin: WriteOrigin::Initial,
+                        cas_supported: true,
+                        thermal_override_active: false,
+                    },
+                );
+            };
+        insert_default(&mut resources, ResourceKey::FanMode, ResourceValue::Text("auto".to_owned()));
+        insert_default(&mut resources, ResourceKey::FanDuty(0), ResourceValue::Int(30));
+        insert_default(&mut resources, ResourceKey::Pwup, ResourceValue::Bool(false));
+        insert_default(&mut resources, ResourceKey::ModeEnable, ResourceValue::Bool(false));
+        insert_default(&mut resources, ResourceKey::OdmProfile, ResourceValue::Int(0));
+        insert_default(&mut resources, ResourceKey::CpuTdp(0), ResourceValue::Int(35));
+        insert_default(&mut resources, ResourceKey::ChargingStart, ResourceValue::Int(60));
+        insert_default(&mut resources, ResourceKey::ChargingEnd, ResourceValue::Int(80));
+
+        Self {
+            resources,
+            cpu_temp_c: 45.0,
+            ambient_temp_c: 25.0,
+            r_th_base: 1.2,
+            c_th: 15.0,
+            deadman_tripped: false,
+        }
+    }
+}
+
+/// In-flight operation record tracked in `ExecutionState`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingOp {
+    pub op_id: u64,
+    pub command: EffectCommand,
+    pub owner_generation: u64,
+    pub started: bool,
+    pub retired: bool,
+}
+
+/// Serializable execution port state stored in `WorldSnapshot::execution_state`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionState {
+    pub lifecycle: LifecycleState,
+    pub ownership: OwnershipState,
+    pub next_op_id: u64,
+    pub max_in_flight: usize,
+    pub pending_ops: BTreeMap<u64, PendingOp>,
+}
+
+/// A durable journal record stored in `PersistenceState`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DurableJournalRecord {
+    pub seq: u64,
+    pub tx_id: u64,
+    pub op_id: u64,
+    pub resource: ResourceKey,
+    pub boot_id: [u8; 16],
+    pub boot_ns: u64,
+    pub outcome: PersistOutcome,
+    pub torn_tail: bool,
+}
+
+/// Serializable persistence state stored in `WorldSnapshot::persistence_state`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PersistenceState {
+    pub records: Vec<DurableJournalRecord>,
+    pub journal_corrupted: bool,
+    pub enospc_hits: u64,
+    pub torn_tail_hits: u64,
+}
+
+/// Formal `CommandPort` trait (P0-05 / §2.2).
+pub trait CommandPort {
+    fn dispatch(
+        &mut self,
+        cmd: EffectCommand,
+        auth: &AuthToken,
+    ) -> Result<OpReceipt, DispatchReject>;
+
+    fn cancel(&mut self, op_id: u64) -> CancelOutcome;
+}
+
+/// Deterministic simulated execution ports combining hardware state, in-flight ops,
+/// and durable journal persistence.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SimExecutionPorts {
+    pub hardware: HardwareState,
+    pub execution: ExecutionState,
+    pub persistence: PersistenceState,
+}
+
+impl Default for SimExecutionPorts {
+    fn default() -> Self {
+        Self::new(64)
+    }
+}
+
+impl SimExecutionPorts {
+    pub fn new(max_in_flight: usize) -> Self {
+        Self {
+            hardware: HardwareState::default(),
+            execution: ExecutionState {
+                lifecycle: LifecycleState::Running,
+                ownership: OwnershipState::Claimed(1),
+                next_op_id: 1,
+                max_in_flight,
+                pending_ops: BTreeMap::new(),
+            },
+            persistence: PersistenceState::default(),
+        }
+    }
+
+    pub fn current_generation(&self) -> u64 {
+        match self.execution.ownership {
+            OwnershipState::Claimed(g)
+            | OwnershipState::Revoking(g)
+            | OwnershipState::Fenced(g) => g,
+            OwnershipState::Free => 0,
+        }
+    }
+
+    pub fn read_resource(&self, key: &ResourceKey) -> Option<&ResourceSlot> {
+        self.hardware.resources.get(key)
+    }
+
+    /// Applies an autonomous EC override (e.g., thermal protection) directly to hardware.
+    pub fn inject_ec_autonomous_write(&mut self, key: &ResourceKey, value: ResourceValue) {
+        if let Some(slot) = self.hardware.resources.get_mut(key) {
+            slot.value = value;
+            slot.rev = slot.rev.saturating_add(1);
+            slot.last_origin = WriteOrigin::EcAutonomous;
+            slot.thermal_override_active = true;
+        } else {
+            self.hardware.resources.insert(
+                key.clone(),
+                ResourceSlot {
+                    value,
+                    rev: 1,
+                    last_origin: WriteOrigin::EcAutonomous,
+                    cas_supported: true,
+                    thermal_override_active: true,
+                },
+            );
+        }
+    }
+
+    /// Executes a dispatched operation through all 4 `FaultPoint` boundaries.
+    pub fn execute_op(
+        &mut self,
+        op_id: u64,
+        clock: &SimClock,
+        faults: &mut FaultEngine,
+    ) -> (ExecutionOutcome, PersistOutcome) {
+        let Some(mut op) = self.execution.pending_ops.remove(&op_id) else {
+            return (
+                ExecutionOutcome::ConfirmedNotApplied {
+                    reason: "operation not found or already cancelled".to_owned(),
+                },
+                PersistOutcome::NotApplied,
+            );
+        };
+
+        let t_ns = clock.awake_now().as_nanos();
+        let res_label = op.command.resource.canonical_label();
+
+        // Check deadline before start.
+        if clock.is_expired(&op.command.deadline) {
+            return (
+                ExecutionOutcome::ConfirmedNotApplied {
+                    reason: "deadline expired before start".to_owned(),
+                },
+                PersistOutcome::NotApplied,
+            );
+        }
+
+        // FaultPoint::BeforeStart
+        if let Some(kind) = faults.check_fault(&res_label, FaultPoint::BeforeStart, t_ns) {
+            return match kind {
+                FaultKind::Timeout => (
+                    ExecutionOutcome::ConfirmedNotApplied {
+                        reason: "timeout before start (0 hardware writes)".to_owned(),
+                    },
+                    PersistOutcome::NotApplied,
+                ),
+                FaultKind::AlreadyInFlight => (
+                    ExecutionOutcome::OutcomeUnknown {
+                        reason: "already in flight before start".to_owned(),
+                    },
+                    PersistOutcome::NotApplied,
+                ),
+                FaultKind::Enospc => {
+                    self.persistence.enospc_hits = self.persistence.enospc_hits.saturating_add(1);
+                    (
+                        ExecutionOutcome::ConfirmedNotApplied {
+                            reason: "journal ENOSPC before dispatch start".to_owned(),
+                        },
+                        PersistOutcome::NotApplied,
+                    )
+                }
+                FaultKind::TornTail => {
+                    self.persistence.torn_tail_hits =
+                        self.persistence.torn_tail_hits.saturating_add(1);
+                    self.persistence.journal_corrupted = true;
+                    (
+                        ExecutionOutcome::ConfirmedNotApplied {
+                            reason: "journal torn tail before start".to_owned(),
+                        },
+                        PersistOutcome::NotApplied,
+                    )
+                }
+                FaultKind::OutcomeUnknown => (
+                    ExecutionOutcome::OutcomeUnknown {
+                        reason: "injected OutcomeUnknown before start".to_owned(),
+                    },
+                    PersistOutcome::NotApplied,
+                ),
+                FaultKind::EcThermalOverride { override_value } => {
+                    self.inject_ec_autonomous_write(
+                        &op.command.resource,
+                        ResourceValue::Int(override_value),
+                    );
+                    (
+                        ExecutionOutcome::ConfirmedNotApplied {
+                            reason: "EC thermal override preempted start".to_owned(),
+                        },
+                        PersistOutcome::NotApplied,
+                    )
+                }
+            };
+        }
+
+        op.started = true;
+
+        // FaultPoint::AfterStartBeforeEffect
+        if let Some(kind) = faults.check_fault(&res_label, FaultPoint::AfterStartBeforeEffect, t_ns)
+        {
+            return match kind {
+                FaultKind::Timeout => (
+                    ExecutionOutcome::OutcomeUnknown {
+                        reason: "timeout after start before effect".to_owned(),
+                    },
+                    PersistOutcome::NotApplied,
+                ),
+                FaultKind::AlreadyInFlight => (
+                    ExecutionOutcome::OutcomeUnknown {
+                        reason: "AlreadyInFlight after start".to_owned(),
+                    },
+                    PersistOutcome::NotApplied,
+                ),
+                FaultKind::OutcomeUnknown => (
+                    ExecutionOutcome::OutcomeUnknown {
+                        reason: "injected OutcomeUnknown after start".to_owned(),
+                    },
+                    PersistOutcome::NotApplied,
+                ),
+                FaultKind::EcThermalOverride { override_value } => {
+                    self.inject_ec_autonomous_write(
+                        &op.command.resource,
+                        ResourceValue::Int(override_value),
+                    );
+                    (
+                        ExecutionOutcome::OutcomeUnknown {
+                            reason: "EC thermal override during in-flight start".to_owned(),
+                        },
+                        PersistOutcome::NotApplied,
+                    )
+                }
+                FaultKind::Enospc => {
+                    self.persistence.enospc_hits = self.persistence.enospc_hits.saturating_add(1);
+                    (
+                        ExecutionOutcome::OutcomeUnknown {
+                            reason: "ENOSPC after start".to_owned(),
+                        },
+                        PersistOutcome::AppliedDurabilityUnknown,
+                    )
+                }
+                FaultKind::TornTail => {
+                    self.persistence.torn_tail_hits =
+                        self.persistence.torn_tail_hits.saturating_add(1);
+                    self.persistence.journal_corrupted = true;
+                    (
+                        ExecutionOutcome::OutcomeUnknown {
+                            reason: "TornTail after start".to_owned(),
+                        },
+                        PersistOutcome::AppliedDurabilityUnknown,
+                    )
+                }
+            };
+        }
+
+        // Apply hardware effect without redundant key/value cloning.
+        let new_rev = if let Some(slot) = self.hardware.resources.get_mut(&op.command.resource) {
+            slot.value = op.command.target_value;
+            slot.rev = slot.rev.saturating_add(1);
+            slot.last_origin = op.command.origin;
+            slot.thermal_override_active = false;
+            slot.rev
+        } else {
+            self.hardware.resources.insert(
+                op.command.resource.clone(),
+                ResourceSlot {
+                    value: op.command.target_value,
+                    rev: 1,
+                    last_origin: op.command.origin,
+                    cas_supported: true,
+                    thermal_override_active: false,
+                },
+            );
+            1
+        };
+
+        // FaultPoint::AfterEffectBeforeAck (hardware WAS mutated, ack lost / EC overrode!)
+        if let Some(kind) = faults.check_fault(&res_label, FaultPoint::AfterEffectBeforeAck, t_ns) {
+            return match kind {
+                FaultKind::EcThermalOverride { override_value } => {
+                    self.inject_ec_autonomous_write(
+                        &op.command.resource,
+                        ResourceValue::Int(override_value),
+                    );
+                    (
+                        ExecutionOutcome::OutcomeUnknown {
+                            reason: "EC thermal override after hardware effect before ack"
+                                .to_owned(),
+                        },
+                        PersistOutcome::AppliedDurabilityUnknown,
+                    )
+                }
+                FaultKind::Timeout => (
+                    ExecutionOutcome::OutcomeUnknown {
+                        reason: "timeout after hardware effect before ack".to_owned(),
+                    },
+                    PersistOutcome::AppliedDurabilityUnknown,
+                ),
+                FaultKind::AlreadyInFlight => (
+                    ExecutionOutcome::OutcomeUnknown {
+                        reason: "AlreadyInFlight after effect before ack".to_owned(),
+                    },
+                    PersistOutcome::AppliedDurabilityUnknown,
+                ),
+                FaultKind::OutcomeUnknown => (
+                    ExecutionOutcome::OutcomeUnknown {
+                        reason: "injected OutcomeUnknown after effect before ack".to_owned(),
+                    },
+                    PersistOutcome::AppliedDurabilityUnknown,
+                ),
+                FaultKind::Enospc => {
+                    self.persistence.enospc_hits = self.persistence.enospc_hits.saturating_add(1);
+                    (
+                        ExecutionOutcome::OutcomeUnknown {
+                            reason: "ENOSPC after effect before ack".to_owned(),
+                        },
+                        PersistOutcome::AppliedDurabilityUnknown,
+                    )
+                }
+                FaultKind::TornTail => {
+                    self.persistence.torn_tail_hits =
+                        self.persistence.torn_tail_hits.saturating_add(1);
+                    self.persistence.journal_corrupted = true;
+                    (
+                        ExecutionOutcome::OutcomeUnknown {
+                            reason: "TornTail after effect before ack".to_owned(),
+                        },
+                        PersistOutcome::AppliedDurabilityUnknown,
+                    )
+                }
+            };
+        }
+
+        // FaultPoint::AfterAckBeforeDurability (hardware acked, journal fsync/durability fault)
+        let boot = clock.boot_now();
+        let persist_outcome = if let Some(kind) =
+            faults.check_fault(&res_label, FaultPoint::AfterAckBeforeDurability, t_ns)
+        {
+            match kind {
+                FaultKind::Enospc => {
+                    self.persistence.enospc_hits = self.persistence.enospc_hits.saturating_add(1);
+                    PersistOutcome::AppliedDurabilityUnknown
+                }
+                FaultKind::TornTail => {
+                    self.persistence.torn_tail_hits =
+                        self.persistence.torn_tail_hits.saturating_add(1);
+                    self.persistence.journal_corrupted = true;
+                    self.persistence.records.push(DurableJournalRecord {
+                        seq: self.persistence.records.len() as u64,
+                        tx_id: op.command.tx_id,
+                        op_id,
+                        resource: op.command.resource,
+                        boot_id: boot.boot_id,
+                        boot_ns: boot.boot_ns,
+                        outcome: PersistOutcome::AppliedDurabilityUnknown,
+                        torn_tail: true,
+                    });
+                    PersistOutcome::AppliedDurabilityUnknown
+                }
+                FaultKind::EcThermalOverride { override_value } => {
+                    self.inject_ec_autonomous_write(
+                        &op.command.resource,
+                        ResourceValue::Int(override_value),
+                    );
+                    PersistOutcome::AppliedDurabilityUnknown
+                }
+                FaultKind::Timeout | FaultKind::AlreadyInFlight | FaultKind::OutcomeUnknown => {
+                    PersistOutcome::AppliedDurabilityUnknown
+                }
+            }
+        } else {
+            self.persistence.records.push(DurableJournalRecord {
+                seq: self.persistence.records.len() as u64,
+                tx_id: op.command.tx_id,
+                op_id,
+                resource: op.command.resource,
+                boot_id: boot.boot_id,
+                boot_ns: boot.boot_ns,
+                outcome: PersistOutcome::AppliedDurable,
+                torn_tail: false,
+            });
+            PersistOutcome::AppliedDurable
+        };
+
+        (ExecutionOutcome::ConfirmedApplied { new_rev }, persist_outcome)
+    }
+
+    /// Performs a CAS compensation write for `resource` (Contract C04 / §2.1):
+    /// - Checks `expected_resource_rev` first (unless `last_origin == EcAutonomous`, which is
+    ///   an external firmware override and must yield `Conflict`, not `StaleRev`).
+    /// - If `live == baseline_value` → `AlreadyBaseline`.
+    /// - If `live == target_value` → swaps to `baseline_value` with `WriteOrigin::Compensation(tx_id)`.
+    /// - Otherwise (`live != target && live != baseline`) → `Conflict { observed }` with 0 writes!
+    #[allow(clippy::too_many_arguments)]
+    pub fn compare_and_compensate(
+        &mut self,
+        tx_id: u64,
+        resource: &ResourceKey,
+        expected_resource_rev: u64,
+        target_value: &ResourceValue,
+        baseline_value: &ResourceValue,
+        clock: &SimClock,
+        faults: &mut FaultEngine,
+    ) -> CasOutcome {
+        let t_ns = clock.awake_now().as_nanos();
+        let res_label = resource.canonical_label();
+
+        if let Some(kind) = faults.check_fault(&res_label, FaultPoint::BeforeStart, t_ns) {
+            return match kind {
+                FaultKind::EcThermalOverride { override_value } => {
+                    let obs = ResourceValue::Int(override_value);
+                    self.inject_ec_autonomous_write(resource, obs.clone());
+                    CasOutcome::Conflict { observed: obs }
+                }
+                FaultKind::Timeout | FaultKind::OutcomeUnknown | FaultKind::AlreadyInFlight => {
+                    CasOutcome::Failed {
+                        reason: format!("compensation fault before start: {kind:?}"),
+                        unknown: true,
+                    }
+                }
+                FaultKind::Enospc | FaultKind::TornTail => CasOutcome::Failed {
+                    reason: format!("compensation persistence fault: {kind:?}"),
+                    unknown: false,
+                },
+            };
+        }
+
+        let Some(slot) = self.hardware.resources.get(resource) else {
+            return CasOutcome::Failed {
+                reason: "resource not found".to_owned(),
+                unknown: false,
+            };
+        };
+
+        // External EC autonomous override yields CompensationConflict (0 compensating writes).
+        if slot.thermal_override_active
+            && slot.value != *target_value
+            && slot.value != *baseline_value
+        {
+            return CasOutcome::Conflict {
+                observed: slot.value.clone(),
+            };
+        }
+
+        // Check if another host transaction superseded this resource.
+        if slot.rev != expected_resource_rev && slot.last_origin != WriteOrigin::EcAutonomous {
+            // If current value is already baseline and rev matches expected, it's AlreadyBaseline;
+            // if a newer Normal tx updated rev, it's StaleRev.
+            if matches!(slot.last_origin, WriteOrigin::Normal(other_tx) if other_tx != tx_id) {
+                return CasOutcome::StaleRev {
+                    actual_rev: slot.rev,
+                };
+            }
+        }
+
+        if !slot.cas_supported {
+            return CasOutcome::Conflict {
+                observed: slot.value.clone(),
+            };
+        }
+
+        if slot.value == *baseline_value {
+            return CasOutcome::AlreadyBaseline;
+        }
+
+        if slot.value != *target_value {
+            return CasOutcome::Conflict {
+                observed: slot.value.clone(),
+            };
+        }
+
+        // Live == target_value: perform atomic swap to baseline_value.
+        if let Some(kind) = faults.check_fault(&res_label, FaultPoint::AfterStartBeforeEffect, t_ns)
+        {
+            return match kind {
+                FaultKind::EcThermalOverride { override_value } => {
+                    let obs = ResourceValue::Int(override_value);
+                    self.inject_ec_autonomous_write(resource, obs.clone());
+                    CasOutcome::Conflict { observed: obs }
+                }
+                _ => CasOutcome::Failed {
+                    reason: format!("compensation fault during CAS: {kind:?}"),
+                    unknown: true,
+                },
+            };
+        }
+
+        let new_rev = {
+            let entry = self
+                .hardware
+                .resources
+                .get_mut(resource)
+                .expect("resource checked above");
+            entry.value = baseline_value.clone();
+            entry.rev = entry.rev.saturating_add(1);
+            entry.last_origin = WriteOrigin::Compensation(tx_id);
+            entry.thermal_override_active = false;
+            entry.rev
+        };
+
+        if let Some(kind) = faults.check_fault(&res_label, FaultPoint::AfterEffectBeforeAck, t_ns) {
+            return CasOutcome::Failed {
+                reason: format!("compensation ack lost: {kind:?}"),
+                unknown: true,
+            };
+        }
+
+        CasOutcome::Swapped { new_rev }
+    }
+
+    /// Updates the thermal plant temperature (canonicalized f64).
+    pub fn set_cpu_temp(&mut self, temp_c: f64) {
+        self.hardware.cpu_temp_c = canonicalize_f64(temp_c);
+    }
+
+    /// Returns current fan duty percentage (clamped `0..=100`).
+    pub fn current_fan_duty_pct(&self) -> u8 {
+        match self.hardware.resources.get(&ResourceKey::FanDuty(0)) {
+            Some(slot) => match slot.value {
+                ResourceValue::Int(v) => v.clamp(0, 100) as u8,
+                _ => 30,
+            },
+            None => 30,
+        }
+    }
+}
+
+impl CommandPort for SimExecutionPorts {
+    fn dispatch(
+        &mut self,
+        cmd: EffectCommand,
+        auth: &AuthToken,
+    ) -> Result<OpReceipt, DispatchReject> {
+        if !auth.authorized {
+            return Err(DispatchReject::Unauthorized);
+        }
+        match self.execution.lifecycle {
+            LifecycleState::Suspending | LifecycleState::Suspended => {
+                return Err(DispatchReject::Suspending);
+            }
+            LifecycleState::Resuming => {
+                return Err(DispatchReject::Resuming);
+            }
+            LifecycleState::ShuttingDown | LifecycleState::Stopped => {
+                return Err(DispatchReject::RuntimeShuttingDown);
+            }
+            LifecycleState::Starting | LifecycleState::Running => {}
+        }
+
+        let actual_gen = self.current_generation();
+        match self.execution.ownership {
+            OwnershipState::Claimed(g) if g == auth.owner_generation => {}
+            _ => {
+                return Err(DispatchReject::StaleGeneration {
+                    expected: auth.owner_generation,
+                    actual: actual_gen,
+                });
+            }
+        }
+
+        if self.execution.pending_ops.len() >= self.execution.max_in_flight {
+            return Err(DispatchReject::Backpressure {
+                lane: cmd.lane,
+                limit: self.execution.max_in_flight,
+            });
+        }
+
+        let op_id = self.execution.next_op_id;
+        self.execution.next_op_id = self.execution.next_op_id.saturating_add(1);
+        let deadline = cmd.deadline;
+        self.execution.pending_ops.insert(
+            op_id,
+            PendingOp {
+                op_id,
+                command: cmd,
+                owner_generation: auth.owner_generation,
+                started: false,
+                retired: false,
+            },
+        );
+
+        Ok(OpReceipt {
+            op_id,
+            owner_generation: auth.owner_generation,
+            deadline,
+        })
+    }
+
+    fn cancel(&mut self, op_id: u64) -> CancelOutcome {
+        let Some(op) = self.execution.pending_ops.get(&op_id) else {
+            return CancelOutcome::NotFound;
+        };
+        if op.retired {
+            return CancelOutcome::AlreadyCompleted;
+        }
+        if op.started {
+            return CancelOutcome::AlreadyInFlight;
+        }
+        self.execution.pending_ops.remove(&op_id);
+        CancelOutcome::CancelledBeforeStart
+    }
+}

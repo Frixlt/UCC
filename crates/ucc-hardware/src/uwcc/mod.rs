@@ -21,6 +21,8 @@ pub use ramfan::{
     RAMFAN_PADDING_TEMP, RAMFAN_POINTS,
 };
 pub use uapi::{
+    UwccHeartbeat, UWCC_DEADMAN_DEFAULT_MS, UWCC_DEADMAN_MAX_MS, UWCC_DEADMAN_MIN_MS,
+    UWCC_FLAG_HAS_DEADMAN, UWCC_HB_CLAIM, UWCC_IOC_HEARTBEAT, UWCC_NR_HEARTBEAT,
     MockUwccTransport, UwccDevice, UwccEcReg, UwccGpuPower, UwccInfo, UwccMuxState, UwccPwup,
     UwccSmrw, UwccTransport, UwccTransportWrite, UwccWmiEvent, UWCC_API_VERSION, UWCC_DEVICE_PATH,
     UWCC_FLAG_GPU_POWER_EIGHTH_WATTS, UWCC_FLAG_HAS_EC, UWCC_FLAG_HAS_HWMON, UWCC_FLAG_HAS_MUX,
@@ -557,8 +559,8 @@ impl UwccBackend {
                 device_id,
                 number_of_fans: if has_ec { 2 } else { 0 },
                 fans_min_speed: if has_ec { 20 } else { 0 },
-                fans_off_available: has_ec,
-                fan_control: has_ec,
+                fans_off_available: has_ec && (info.flags & UWCC_FLAG_HAS_DEADMAN) != 0,
+                fan_control: has_ec && (info.flags & UWCC_FLAG_HAS_DEADMAN) != 0,
                 tdp_control: has_ec,
                 charging_thresholds: has_ec,
                 ctgp_supported: has_ec,
@@ -1244,6 +1246,11 @@ impl PlatformBackend for UwccBackend {
 
     fn set_fan_speed_percent(&self, fan_idx: usize, percent: u8) -> Result<(), PlatformError> {
         self.require_ec()?;
+        if !self.capabilities.device.fan_control {
+            return Err(PlatformError::Unsupported(
+                "Kernel dead-man switch unavailable: upgrade uwcc-rs DKMS (manual fan control disabled fail-closed)",
+            ));
+        }
         if percent > 100 {
             return Err(PlatformError::InvalidArgument(
                 "Fan speed percentage must be 0..=100",
@@ -2269,6 +2276,11 @@ impl PlatformBackend for UwccBackend {
 
     fn apply_ramfan_curve(&self, curve: &RamFanCurve) -> Result<(), PlatformError> {
         self.require_ec()?;
+        if !self.capabilities.device.fan_control {
+            return Err(PlatformError::Unsupported(
+                "Kernel dead-man switch unavailable: upgrade uwcc-rs DKMS (manual fan control disabled fail-closed)",
+            ));
+        }
         if !self.ramfan_supported {
             return Err(PlatformError::Unsupported(
                 "RamFan 1.5 curves unsupported on this EC",

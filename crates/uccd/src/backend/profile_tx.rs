@@ -1795,7 +1795,7 @@ impl LiveUccdBackend {
         let phys_src = self.detect_physical_power_source();
         let ac_online = matches!(phys_src, ProfileState::Ac | ProfileState::TypeC);
         self.lock_mutex(&self.lid_controller)
-            .update_power_source(std::time::Instant::now(), ac_online);
+            .update_power_source(self.clock.now(), ac_online);
 
         let policy_state_dec = self.current_decision_state_for(phys_src);
         let state_str = policy_state_dec.profile_state.as_str();
@@ -1906,7 +1906,7 @@ impl LiveUccdBackend {
                     }
                 };
                 if !force_apply {
-                    let now = Instant::now();
+                    let now = self.clock.now();
                     let cur_epoch = self.profile_commit_epoch.load(Ordering::SeqCst);
                     let mut slot = self.lock_mutex(&self.reconcile_backoff);
                     if let Some(entry) = slot.as_ref() {
@@ -1990,7 +1990,7 @@ impl LiveUccdBackend {
                         };
                         *slot = Some(ReconcileFailureBackoff {
                             consecutive_failures: failures,
-                            next_retry_at: Instant::now() + Duration::from_millis(backoff_ms),
+                            next_retry_at: self.clock.now() + Duration::from_millis(backoff_ms),
                             state_key: apply_state,
                             effective_mode: dec.effective,
                             commit_epoch: cur_epoch,

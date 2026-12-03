@@ -59,7 +59,6 @@ fn ev_whql_vs_driverless_capability_matrix_and_guards() {
     assert_eq!(WINDOWS_WMI_CAPABILITY_MATRIX.len(), 13);
 
     let driverless = [
-        WmiFeature::FanControl,
         WmiFeature::FanBoost,
         WmiFeature::TempSensors,
         WmiFeature::PerfProfile,
@@ -71,6 +70,7 @@ fn ev_whql_vs_driverless_capability_matrix_and_guards() {
         WmiFeature::LightbarPower,
     ];
     let ev_whql = [
+        WmiFeature::FanControl,
         WmiFeature::OemMethodPwup,
         WmiFeature::OemMethodSmrw,
         WmiFeature::RawEcArbitraryIo,
@@ -143,24 +143,27 @@ fn windows_wmi_backend_reads_and_writes_ec_within_bounds() {
         Err(PlatformError::SensorUnavailable(1))
     ));
 
-    backend.set_fan_speed_percent(0, 50).unwrap();
-    assert_eq!(transport.get_reg(ec_reg::FAN_MANUAL_MODE), Some(0x80));
-    assert_eq!(transport.get_reg(ec_reg::CPU_FAN_DUTY), Some(100));
-    assert_eq!(backend.read_fan_speed_percent(0).unwrap(), 50);
+    // C03 / M16.WIN-PREVIEW-SAFETY: manual fan writes fail closed in preview with 0 EC writes.
+    assert!(!backend.capabilities().device.fan_control);
+    let ops_before_fan_writes = transport.ops().len();
+    for (fan_idx, pct) in [(0usize, 50u8), (1, 100), (0, 101), (2, 50)] {
+        assert!(matches!(
+            backend.set_fan_speed_percent(fan_idx, pct),
+            Err(PlatformError::Unsupported(_))
+        ));
+    }
+    assert_eq!(transport.ops().len(), ops_before_fan_writes);
+    assert_eq!(transport.get_reg(ec_reg::FAN_MANUAL_MODE), None);
+    assert_eq!(transport.get_reg(ec_reg::CPU_FAN_DUTY), None);
+    assert_eq!(transport.get_reg(ec_reg::GPU_FAN_DUTY), None);
 
-    backend.set_fan_speed_percent(1, 100).unwrap();
-    assert_eq!(transport.get_reg(ec_reg::GPU_FAN_DUTY), Some(200));
+    // Fan duty telemetry readback and set_fans_auto remain operational.
+    transport.set_reg(ec_reg::CPU_FAN_DUTY, 100);
+    transport.set_reg(ec_reg::GPU_FAN_DUTY, 200);
+    assert_eq!(backend.read_fan_speed_percent(0).unwrap(), 50);
     assert_eq!(backend.read_fan_speed_percent(1).unwrap(), 100);
 
-    assert!(matches!(
-        backend.set_fan_speed_percent(0, 101),
-        Err(PlatformError::InvalidArgument(_))
-    ));
-    assert!(matches!(
-        backend.set_fan_speed_percent(2, 50),
-        Err(PlatformError::InvalidArgument(_))
-    ));
-
+    transport.set_reg(ec_reg::FAN_MANUAL_MODE, 0x80);
     backend.set_fans_auto().unwrap();
     assert_eq!(transport.get_reg(ec_reg::FAN_MANUAL_MODE), Some(0));
 
@@ -222,24 +225,26 @@ fn windows_wmi_backend_reads_and_writes_ec_within_bounds() {
 
 #[test]
 fn fan_duty_write_failure_rolls_back_manual_mode_only_when_previously_auto() {
+    // C03 / M16.WIN-PREVIEW-SAFETY: manual fan control fails closed before touching EC registers.
     let transport = Arc::new(MockWmiEcTransport::new(true));
     transport.set_reg(ec_reg::FAN_MANUAL_MODE, 0);
     transport.set_fail_write_reg(Some(ec_reg::CPU_FAN_DUTY));
 
     let backend =
         WindowsWmiEcBackend::new(Arc::clone(&transport) as _, WmiPlatformLimits::default());
+    assert!(!backend.capabilities().device.fan_control);
 
     let err = backend.set_fan_speed_percent(0, 75);
-    assert!(matches!(err, Err(PlatformError::Unavailable)));
-    // Because FAN_MANUAL_MODE was 0 prior to the call, rollback must restore 0.
+    assert!(matches!(err, Err(PlatformError::Unsupported(_))));
     assert_eq!(transport.get_reg(ec_reg::FAN_MANUAL_MODE), Some(0));
+    assert!(transport.ops().is_empty());
 
-    // When FAN_MANUAL_MODE already had UFME (BIT(7) = 0x80) + FAN_BOOST (BIT(6) = 0x40),
-    // a failed duty write must preserve both bits.
+    // Previously set UFME (BIT(7) = 0x80) + FAN_BOOST (BIT(6) = 0x40) remain untouched with 0 writes.
     transport.set_reg(ec_reg::FAN_MANUAL_MODE, 0xC0);
     let err2 = backend.set_fan_speed_percent(0, 80);
-    assert!(matches!(err2, Err(PlatformError::Unavailable)));
+    assert!(matches!(err2, Err(PlatformError::Unsupported(_))));
     assert_eq!(transport.get_reg(ec_reg::FAN_MANUAL_MODE), Some(0xC0));
+    assert!(transport.ops().is_empty());
 }
 
 #[test]
@@ -439,11 +444,13 @@ fn windows_wmi_backend_webcam_and_ec_switch_write_failures() {
         assert_eq!(transport.get_reg(reg), Some(prev));
     }
 
-    // set_fan_speed_percent write failure on FAN_MANUAL_MODE and on GPU_FAN_DUTY.
+    // C03 / M16.WIN-PREVIEW-SAFETY: set_fan_speed_percent fails closed with Unsupported and 0 EC writes.
+    assert!(!backend.capabilities().device.fan_control);
+    let ops_before_fan_writes = transport.ops().len();
     transport.set_fail_write_reg(Some(ec_reg::FAN_MANUAL_MODE));
     assert!(matches!(
         backend.set_fan_speed_percent(0, 60),
-        Err(PlatformError::Unavailable)
+        Err(PlatformError::Unsupported(_))
     ));
     assert_eq!(transport.get_reg(ec_reg::FAN_MANUAL_MODE), Some(0));
     assert_eq!(transport.get_reg(ec_reg::CPU_FAN_DUTY), Some(40));
@@ -451,10 +458,11 @@ fn windows_wmi_backend_webcam_and_ec_switch_write_failures() {
     transport.set_fail_write_reg(Some(ec_reg::GPU_FAN_DUTY));
     assert!(matches!(
         backend.set_fan_speed_percent(1, 70),
-        Err(PlatformError::Unavailable)
+        Err(PlatformError::Unsupported(_))
     ));
     assert_eq!(transport.get_reg(ec_reg::FAN_MANUAL_MODE), Some(0));
     assert_eq!(transport.get_reg(ec_reg::GPU_FAN_DUTY), Some(40));
+    assert_eq!(transport.ops().len(), ops_before_fan_writes);
 
     // set_charge_thresholds write failure on start register and on end register (with rollback).
     transport.set_fail_write_reg(Some(ec_reg::CHARGE_START_THRESHOLD));

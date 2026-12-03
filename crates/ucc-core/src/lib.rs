@@ -7,10 +7,12 @@
 #![forbid(unsafe_code)]
 
 pub mod charging;
+pub mod clock;
 pub mod cooling;
 pub mod cpu;
 pub mod dto;
 pub mod error;
+pub mod execution;
 pub mod fan;
 pub mod led;
 pub mod power;

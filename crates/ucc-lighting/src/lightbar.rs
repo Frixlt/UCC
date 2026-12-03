@@ -6,9 +6,9 @@ use crate::hid_transport::LIGHTBAR_FRONT_ZONES;
 use crate::transport::{LightbarCapabilities, LightingError, LightingTransport, RgbColor};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use ucc_hardware::traits::{Clock, RealClock};
 
 /// Animation scheduler tick interval (`33 ms` / ~30 Hz) for smooth LED fades without USB HID saturation.
 pub const LIGHTBAR_FRAME_INTERVAL: Duration = Duration::from_millis(33);
@@ -396,6 +396,7 @@ impl LightbarSettings {
 /// `Silent` mode, and deterministic animation stepping.
 pub struct LightbarController {
     transport: Arc<dyn LightingTransport>,
+    clock: Arc<dyn Clock>,
     config: LightbarSettings,
     caps: Option<LightbarCapabilities>,
     has_lid_logo: bool,
@@ -418,8 +419,13 @@ const MAX_CONSECUTIVE_ANIM_ERRORS: u8 = 5;
 
 impl LightbarController {
     pub fn new(transport: Arc<dyn LightingTransport>) -> Self {
+        Self::new_with_clock(transport, Arc::new(RealClock))
+    }
+
+    pub fn new_with_clock(transport: Arc<dyn LightingTransport>, clock: Arc<dyn Clock>) -> Self {
         let mut ctrl = Self {
             transport,
+            clock,
             config: LightbarSettings::default(),
             caps: None,
             has_lid_logo: false,
@@ -712,7 +718,7 @@ impl LightbarController {
         self.consecutive_anim_errors = 0;
         self.write_brightness_result(prof.brightness_val)?;
         self.animating = true;
-        self.anim_started = Some(Instant::now());
+        self.anim_started = Some(self.clock.now());
         self.flash_off = false;
         if let Err(err) = self.advance_result(0) {
             self.animating = false;
@@ -729,8 +735,9 @@ impl LightbarController {
             self.anim_started = None;
             return;
         }
-        let origin = self.anim_started.get_or_insert_with(Instant::now);
-        let elapsed_ms = origin.elapsed().as_millis() as u64;
+        let clock = &self.clock;
+        let origin = *self.anim_started.get_or_insert_with(|| clock.now());
+        let elapsed_ms = clock.elapsed_since(origin).as_millis() as u64;
         self.advance(elapsed_ms);
         if !self.animating {
             self.anim_started = None;
@@ -819,24 +826,34 @@ impl LightbarController {
         if let LightbarColorMode::Fixed(rgb) = self.current_profile().color_mode {
             return rgb;
         }
-        let Ok(colors) = self.transport.read_keyboard_colors() else {
+        let Ok(mut colors) = self.transport.read_keyboard_colors() else {
             return RgbColor::WHITE;
         };
         if colors.is_empty() {
             return RgbColor::WHITE;
         }
-        let mut counts: BTreeMap<RgbColor, usize> = BTreeMap::new();
-        for c in colors {
-            *counts.entry(c).or_insert(0) += 1;
+        colors.sort_unstable();
+        let mut best_non_black: Option<(RgbColor, usize)> = None;
+        let mut i = 0;
+        while i < colors.len() {
+            let color = colors[i];
+            let start = i;
+            while i < colors.len() && colors[i] == color {
+                i += 1;
+            }
+            if color != RgbColor::BLACK {
+                let count = i - start;
+                if match best_non_black {
+                    None => true,
+                    Some((_, best_count)) => count >= best_count,
+                } {
+                    best_non_black = Some((color, count));
+                }
+            }
         }
-        if counts.len() > 1 {
-            counts.remove(&RgbColor::BLACK);
-        }
-        counts
-            .into_iter()
-            .max_by_key(|(_, count)| *count)
+        best_non_black
             .map(|(rgb, _)| rgb)
-            .unwrap_or(RgbColor::WHITE)
+            .unwrap_or(RgbColor::BLACK)
     }
 
     fn current_profile(&self) -> &LightbarPowerProfile {

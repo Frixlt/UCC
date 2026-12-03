@@ -254,7 +254,7 @@ impl TuxedoIoDevice {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&path_buf)
             .map_err(|e| IoctlError::OpenDevice {
                 path: path_buf.clone(),

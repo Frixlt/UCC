@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use ucc_hardware::traits::Clock;
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 use tracing::{error, warn};
@@ -463,35 +464,35 @@ impl DaemonRuntime {
                              backend: Arc<LiveUccdBackend>,
                              release_name: bool,
                              hw_cleanup_needed: bool| async move {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let deadline = tokio::time::Instant::from_std(ucc_hardware::traits::RealClock.now()) + Duration::from_secs(5);
             backend.begin_shutdown();
             backend.set_activation_pending(false);
             if !hw_cleanup_needed && !backend.was_hardware_activated() {
                 if release_name {
-                    let cap = (tokio::time::Instant::now() + Duration::from_secs(2)).min(deadline);
+                    let cap = (tokio::time::Instant::from_std(ucc_hardware::traits::RealClock.now()) + Duration::from_secs(2)).min(deadline);
                     let _ = tokio::time::timeout_at(cap, unregister_uccd_paths(&conn)).await;
-                    let cap = (tokio::time::Instant::now() + Duration::from_secs(2)).min(deadline);
+                    let cap = (tokio::time::Instant::from_std(ucc_hardware::traits::RealClock.now()) + Duration::from_secs(2)).min(deadline);
                     let _ = tokio::time::timeout_at(cap, conn.release_name(name.as_str())).await;
                 }
                 return;
             }
             let handoff_guard = register_in_flight_shutdown(&name);
             if release_name {
-                let cap = (tokio::time::Instant::now() + Duration::from_secs(2)).min(deadline);
+                let cap = (tokio::time::Instant::from_std(ucc_hardware::traits::RealClock.now()) + Duration::from_secs(2)).min(deadline);
                 let _ = tokio::time::timeout_at(cap, unregister_uccd_paths(&conn)).await;
-                let cap = (tokio::time::Instant::now() + Duration::from_secs(2)).min(deadline);
+                let cap = (tokio::time::Instant::from_std(ucc_hardware::traits::RealClock.now()) + Duration::from_secs(2)).min(deadline);
                 let _ = tokio::time::timeout_at(cap, conn.release_name(name.as_str())).await;
             }
             let (done_tx, done_rx) = tokio::sync::oneshot::channel();
             let backend_timeout = Arc::clone(&backend);
             let spawn_err_tx = handoff_guard.tx.clone();
-            let total_budget = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let total_budget = deadline.saturating_duration_since(tokio::time::Instant::from_std(ucc_hardware::traits::RealClock.now()));
             let headroom = if total_budget >= Duration::from_secs(3) {
                 Duration::from_millis(1500)
             } else {
                 total_budget / 5
             };
-            let drain_deadline = Instant::now() + total_budget.saturating_sub(headroom);
+            let drain_deadline = ucc_hardware::traits::RealClock.now() + total_budget.saturating_sub(headroom);
             match std::thread::Builder::new()
                 .name("uccd-startup-abort".to_string())
                 .spawn(move || {
@@ -856,7 +857,7 @@ impl DaemonRuntime {
                     .name("uccd-worker-lightbar".to_string())
                     .spawn(move || {
                         let mut anim_started: Option<Instant> = None;
-                        let mut next_tick = Instant::now();
+                        let mut next_tick = ucc_hardware::traits::RealClock.now();
                         loop {
                             if *stop.0.lock().unwrap_or_else(|e| e.into_inner())
                                 || lb_backend.is_shutting_down()
@@ -878,10 +879,10 @@ impl DaemonRuntime {
                                     seq = cvar.wait(seq).unwrap_or_else(|e| e.into_inner());
                                 }
                                 drop(seq);
-                                next_tick = Instant::now();
+                                next_tick = ucc_hardware::traits::RealClock.now();
                                 continue;
                             }
-                            let wait_dur = next_tick.saturating_duration_since(Instant::now());
+                            let wait_dur = next_tick.saturating_duration_since(ucc_hardware::traits::RealClock.now());
                             if !wait_dur.is_zero() {
                                 let stopped = stop.0.lock().unwrap_or_else(|e| e.into_inner());
                                 if *stopped {
@@ -913,7 +914,7 @@ impl DaemonRuntime {
                                     format_panic_payload(payload)
                                 );
                             }
-                            let now = Instant::now();
+                            let now = ucc_hardware::traits::RealClock.now();
                             next_tick =
                                 (next_tick + ucc_lighting::LIGHTBAR_FRAME_INTERVAL).max(now);
                         }
@@ -1121,11 +1122,11 @@ impl DaemonRuntime {
                                             let system_action: Option<&'static str> = match evt.code {
                                                 wmi_code::DC_ADAPTER_CHANGED => {
                                                     if last_dc_adapter_trigger.is_some_and(|t| {
-                                                        t.elapsed() < DC_ADAPTER_DEBOUNCE_WINDOW
+                                                        ucc_hardware::traits::RealClock.elapsed_since(t) < DC_ADAPTER_DEBOUNCE_WINDOW
                                                     }) {
                                                         continue;
                                                     }
-                                                    last_dc_adapter_trigger = Some(Instant::now());
+                                                    last_dc_adapter_trigger = Some(ucc_hardware::traits::RealClock.now());
                                                     Some("dc_adapter_changed")
                                                 }
                                                 WMI_FAN_BOOST_AUTO_OFF_AA
@@ -1181,11 +1182,11 @@ impl DaemonRuntime {
                                                     continue;
                                                 }
                                                 if last_win_lock_trigger.is_some_and(|t| {
-                                                    t.elapsed() < WIN_LOCK_DEDUP_WINDOW
+                                                    ucc_hardware::traits::RealClock.elapsed_since(t) < WIN_LOCK_DEDUP_WINDOW
                                                 }) {
                                                     continue;
                                                 }
-                                                last_win_lock_trigger = Some(Instant::now());
+                                                last_win_lock_trigger = Some(ucc_hardware::traits::RealClock.now());
                                             }
                                             let key_id: Option<&'static str> = match evt.code {
                                                 wmi_code::PERF_MODE_CYCLE => Some("mode_button"),
@@ -1255,13 +1256,13 @@ impl DaemonRuntime {
                                         }
                                         Err(err) => {
                                             let should_log = last_err_log.is_none_or(|t| {
-                                                t.elapsed() >= ERR_LOG_INTERVAL
+                                                ucc_hardware::traits::RealClock.elapsed_since(t) >= ERR_LOG_INTERVAL
                                             });
                                             if should_log {
                                                 warn!(
                                                     "WMI event poll failed (suppressed {suppressed_errs} errors since last log): {err}"
                                                 );
-                                                last_err_log = Some(Instant::now());
+                                                last_err_log = Some(ucc_hardware::traits::RealClock.now());
                                                 suppressed_errs = 0;
                                             } else {
                                                 suppressed_errs = suppressed_errs.saturating_add(1);
@@ -1328,7 +1329,7 @@ impl DaemonRuntime {
     /// `bus_name`, and runs hardware teardown on a detached OS thread strictly within `timeout`
     /// so even `tokio::runtime::Runtime` drop is bounded (`M8-RECHECK-02`, `M8-LIFE-01`, `02`).
     pub async fn shutdown(self, timeout: Duration) {
-        let deadline = tokio::time::Instant::now() + timeout;
+        let deadline = tokio::time::Instant::from_std(ucc_hardware::traits::RealClock.now()) + timeout;
         self.backend.begin_shutdown();
         {
             let mut stopped = self.worker_stop.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -1347,7 +1348,7 @@ impl DaemonRuntime {
 
         let mut handles = self.tasks;
         let graceful_budget = (timeout / 2).min(Duration::from_secs(2));
-        let graceful_deadline = (tokio::time::Instant::now() + graceful_budget).min(deadline);
+        let graceful_deadline = (tokio::time::Instant::from_std(ucc_hardware::traits::RealClock.now()) + graceful_budget).min(deadline);
         let _ = tokio::time::timeout_at(graceful_deadline, async {
             for handle in &mut handles {
                 let _ = handle.await;
@@ -1364,7 +1365,7 @@ impl DaemonRuntime {
         }
         if !remaining.is_empty() {
             let abort_deadline =
-                (tokio::time::Instant::now() + Duration::from_millis(50)).min(deadline);
+                (tokio::time::Instant::from_std(ucc_hardware::traits::RealClock.now()) + Duration::from_millis(50)).min(deadline);
             let _ = tokio::time::timeout_at(abort_deadline, async {
                 for handle in &mut remaining {
                     let _ = handle.await;
@@ -1380,15 +1381,15 @@ impl DaemonRuntime {
         // Unexport objects and release the public well-known name BEFORE slow hardware cleanup
         // so clients/shared connections observe clean D-Bus teardown even under tight timeouts,
         // while bounding D-Bus teardown so a stalled dbus-daemon cannot starve hardware restore.
-        let dbus_remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let dbus_remaining = deadline.saturating_duration_since(tokio::time::Instant::from_std(ucc_hardware::traits::RealClock.now()));
         let dbus_step_budget = (dbus_remaining / 4)
             .min(Duration::from_secs(2))
             .max(Duration::from_millis(50).min(dbus_remaining));
-        let unreg_deadline = (tokio::time::Instant::now() + dbus_step_budget).min(deadline);
+        let unreg_deadline = (tokio::time::Instant::from_std(ucc_hardware::traits::RealClock.now()) + dbus_step_budget).min(deadline);
         let _ =
             tokio::time::timeout_at(unreg_deadline, unregister_uccd_paths(&self.connection)).await;
-        if tokio::time::Instant::now() < deadline {
-            let rel_deadline = (tokio::time::Instant::now() + dbus_step_budget).min(deadline);
+        if tokio::time::Instant::from_std(ucc_hardware::traits::RealClock.now()) < deadline {
+            let rel_deadline = (tokio::time::Instant::from_std(ucc_hardware::traits::RealClock.now()) + dbus_step_budget).min(deadline);
             let _ = tokio::time::timeout_at(
                 rel_deadline,
                 self.connection.release_name(self.bus_name.as_str()),
@@ -1400,14 +1401,14 @@ impl DaemonRuntime {
         let backend_timeout = Arc::clone(&self.backend);
         let backend = self.backend;
         let os_workers = self.os_workers;
-        let total_budget = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let join_deadline = Instant::now() + total_budget;
+        let total_budget = deadline.saturating_duration_since(tokio::time::Instant::from_std(ucc_hardware::traits::RealClock.now()));
+        let join_deadline = ucc_hardware::traits::RealClock.now() + total_budget;
         let headroom = if total_budget >= Duration::from_secs(3) {
             Duration::from_millis(1500)
         } else {
             total_budget / 5
         };
-        let drain_deadline = Instant::now() + total_budget.saturating_sub(headroom);
+        let drain_deadline = ucc_hardware::traits::RealClock.now() + total_budget.saturating_sub(headroom);
         let spawn_err_tx = handoff_guard.tx.clone();
         match std::thread::Builder::new()
             .name("uccd-shutdown".to_string())
@@ -1423,7 +1424,7 @@ impl DaemonRuntime {
                         backend.shutdown();
                     }
                     for (name, handle) in os_workers {
-                        join_thread_with_deadline(name, handle, join_deadline);
+                        join_thread_with_deadline(name, handle, join_deadline, &ucc_hardware::traits::RealClock);
                     }
                     backend.take_unrestored_cpu_defaults()
                 }));
@@ -1675,12 +1676,12 @@ async fn run_logind_monitor_loop(
 ) {
     let mut backoff = Duration::from_secs(1);
     while !*stop_rx.borrow() {
-        let session_started = Instant::now();
+        let session_started = ucc_hardware::traits::RealClock.now();
         let exited_on_stop = run_logind_monitor_session(&connection, &backend, stop_rx).await;
         if exited_on_stop || *stop_rx.borrow() {
             break;
         }
-        if session_started.elapsed() >= Duration::from_secs(30) {
+        if ucc_hardware::traits::RealClock.elapsed_since(session_started) >= Duration::from_secs(30) {
             backoff = Duration::from_secs(1);
         }
         tokio::select! {

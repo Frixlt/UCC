@@ -7,7 +7,7 @@
 //! touching non-camera USB devices (hubs, HID keyboards/mice, wireless adapters, storage).
 
 use crate::platform::PlatformError;
-use crate::traits::Sysfs;
+use crate::traits::{Clock, RealClock, Sysfs};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -41,6 +41,7 @@ pub struct UsbWebcamDevice {
 /// Sysfs-backed controller for toggling combined USB RGB+IR UVC webcams via `authorized`.
 pub struct UsbWebcamController {
     sysfs: Arc<dyn Sysfs>,
+    clock: Arc<dyn Clock>,
     usb_root: PathBuf,
     vid_pid_filter: Option<(String, String)>,
     cache_ttl: Duration,
@@ -52,11 +53,18 @@ impl UsbWebcamController {
     pub fn new(sysfs: Arc<dyn Sysfs>) -> Self {
         Self {
             sysfs,
+            clock: Arc::new(RealClock),
             usb_root: PathBuf::from(USB_DEVICES_ROOT),
             vid_pid_filter: None,
             cache_ttl: DEFAULT_WEBCAM_CACHE_TTL,
             cached_devices: Mutex::new(WebcamCache::default()),
         }
+    }
+
+    /// Injects a custom [`Clock`] for deterministic cache TTL testing.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Overrides the scan cache TTL (defaults to 5 seconds).
@@ -102,7 +110,7 @@ impl UsbWebcamController {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if let Some(last_scan) = cache.last_scan {
-                if last_scan.elapsed() < self.cache_ttl {
+                if self.clock.elapsed_since(last_scan) < self.cache_ttl {
                     return Ok(Arc::clone(&cache.devices));
                 }
             }
@@ -244,7 +252,7 @@ impl UsbWebcamController {
                 .unwrap_or_else(|e| e.into_inner());
             if cache.generation == gen_before {
                 cache.devices = Arc::clone(&shared);
-                cache.last_scan = Some(Instant::now());
+                cache.last_scan = Some(self.clock.now());
                 cache.generation = cache.generation.wrapping_add(1);
             }
         }

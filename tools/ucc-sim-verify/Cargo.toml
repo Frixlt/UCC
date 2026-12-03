@@ -1,0 +1,13 @@
+[package]
+name = "ucc-sim-verify"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+license = "GPL-3.0-or-later"
+description = "Phase 0a-Clock & Phase 1 verification stack: deterministic property tests, exhaustive FSM model checker, and v1.0 bug-reintroduction corpus"
+
+[dependencies]
+
+[lints]
+workspace = true

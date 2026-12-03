@@ -6,6 +6,9 @@ use super::LiveUccdBackend;
 use serde_json::json;
 use std::path::Path;
 use std::sync::atomic::Ordering;
+use std::sync::OnceLock;
+
+static HOST_KERNEL_RELEASE: OnceLock<String> = OnceLock::new();
 use ucc_hardware::{classify_manufacturer, dgpu_to_legacy_json, igpu_to_legacy_json};
 
 impl LiveUccdBackend {
@@ -435,28 +438,50 @@ impl LiveUccdBackend {
 
     pub(super) fn get_driver_health_json_impl(&self) -> String {
         let mut issues = Vec::<String>::new();
-        let uwcc_rs_dir = self.sys_root.join("sys/module/uwcc_rs");
-        let uwcc_dir = self.sys_root.join("sys/module/uwcc");
-        let uwcc_module_exists = self.sysfs.exists(&uwcc_rs_dir)
-            || self.sysfs.read_dir(&uwcc_rs_dir).is_ok()
-            || self.sysfs.exists(&uwcc_dir)
-            || self.sysfs.read_dir(&uwcc_dir).is_ok();
-        let uwcc_dev_exists = self.sys_root.join("dev/uwcc").exists()
-            || self.sysfs.exists(&self.sys_root.join("dev/uwcc"));
-        let configured_uwcc = {
-            let settings_choice = self.read_rw(&self.settings).platform_backend.clone();
-            let env_override = std::env::var(super::ENV_PLATFORM_BACKEND).ok();
-            super::resolve_platform_backend_choice(
-                env_override.as_deref(),
-                settings_choice.as_deref(),
-            ) == ucc_hardware::PlatformBackendSelection::Uwcc
+        let kind = self.platform.kind();
+        let is_host_root = self.sys_root == Path::new("/");
+        let dev_node_exists = |rel: &str| {
+            let path = self.sys_root.join(rel);
+            if is_host_root {
+                path.exists()
+            } else {
+                path.exists() || self.sysfs.exists(&path)
+            }
         };
-        let is_windows_wmi = self.platform.kind() == ucc_hardware::PlatformBackendKind::WindowsWmi
-            || (cfg!(windows)
-                && self.platform.kind() == ucc_hardware::PlatformBackendKind::Unsupported);
-        let is_uwcc = self.platform.kind() == ucc_hardware::PlatformBackendKind::Uwcc
-            || (self.platform.kind() == ucc_hardware::PlatformBackendKind::Unsupported
-                && (uwcc_module_exists || uwcc_dev_exists || configured_uwcc));
+        let is_windows_wmi = kind == ucc_hardware::PlatformBackendKind::WindowsWmi
+            || (cfg!(windows) && kind == ucc_hardware::PlatformBackendKind::Unsupported);
+        let (is_uwcc, uwcc_module_exists, uwcc_dev_exists) = if !is_windows_wmi
+            && matches!(
+                kind,
+                ucc_hardware::PlatformBackendKind::Uwcc
+                    | ucc_hardware::PlatformBackendKind::Unsupported
+            ) {
+            let uwcc_rs_dir = self.sys_root.join("sys/module/uwcc_rs");
+            let uwcc_dir = self.sys_root.join("sys/module/uwcc");
+            let module_exists = self.sysfs.exists(&uwcc_rs_dir)
+                || self.sysfs.read_dir(&uwcc_rs_dir).is_ok()
+                || self.sysfs.exists(&uwcc_dir)
+                || self.sysfs.read_dir(&uwcc_dir).is_ok();
+            let dev_exists = dev_node_exists("dev/uwcc");
+            let uwcc_active = if kind == ucc_hardware::PlatformBackendKind::Uwcc {
+                true
+            } else {
+                module_exists
+                    || dev_exists
+                    || {
+                        let settings_choice =
+                            self.read_rw(&self.settings).platform_backend.clone();
+                        let env_override = std::env::var(super::ENV_PLATFORM_BACKEND).ok();
+                        super::resolve_platform_backend_choice(
+                            env_override.as_deref(),
+                            settings_choice.as_deref(),
+                        ) == ucc_hardware::PlatformBackendSelection::Uwcc
+                    }
+            };
+            (uwcc_active, module_exists, dev_exists)
+        } else {
+            (false, false, false)
+        };
         if is_windows_wmi {
             if !self.platform.is_available() {
                 issues.push(
@@ -464,7 +489,7 @@ impl LiveUccdBackend {
                 );
             }
         } else if is_uwcc {
-            if self.sys_root == Path::new("/") && !uwcc_module_exists && !uwcc_dev_exists {
+            if is_host_root && !uwcc_module_exists && !uwcc_dev_exists {
                 issues.push(
                     "Не загружен аппаратный драйвер UWCC (/dev/uwcc): датчики и управление вентиляторами недоступны."
                         .to_string(),
@@ -484,9 +509,8 @@ impl LiveUccdBackend {
             let module_exists = self
                 .sysfs
                 .exists(&self.sys_root.join("sys/module/tuxedo_io"));
-            let dev_exists = self.sys_root.join("dev/tuxedo_io").exists()
-                || self.sysfs.exists(&self.sys_root.join("dev/tuxedo_io"));
-            if self.sys_root == Path::new("/") {
+            let dev_exists = dev_node_exists("dev/tuxedo_io");
+            if is_host_root {
                 if !module_exists {
                     issues.push(
                         "Не загружен аппаратный драйвер TUXEDO: датчики, вентиляторы и часть управления недоступны. Проверьте сборку DKMS для текущего ядра."
@@ -515,7 +539,12 @@ impl LiveUccdBackend {
                 );
             }
 
-            let board_name = self.read_dmi_field("board_name");
+            let cached_board_name = self
+                .lock_mutex(&self.cached_system_info)
+                .as_ref()
+                .map(|c| c.2.clone());
+            let board_name =
+                cached_board_name.unwrap_or_else(|| self.read_dmi_field("board_name"));
             if matches!(
                 board_name.as_str(),
                 "YAOSHI Series-X6AR55xY" | "X6AR55xY" | "X6AR5xxY"
@@ -543,12 +572,25 @@ impl LiveUccdBackend {
             }
         }
 
-        let kernel_owned = self
-            .sysfs
-            .read(&self.sys_root.join("proc/sys/kernel/osrelease"))
-            .map(|s| s.trim().to_string())
-            .unwrap_or_default();
-        let kernel = kernel_owned.as_str();
+        let kernel_owned: Option<String>;
+        let kernel: &str = if is_host_root {
+            HOST_KERNEL_RELEASE
+                .get_or_init(|| {
+                    self.sysfs
+                        .read(&self.sys_root.join("proc/sys/kernel/osrelease"))
+                        .map(|s| s.trim().to_string())
+                        .unwrap_or_default()
+                })
+                .as_str()
+        } else {
+            kernel_owned = Some(
+                self.sysfs
+                    .read(&self.sys_root.join("proc/sys/kernel/osrelease"))
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default(),
+            );
+            kernel_owned.as_deref().unwrap_or_default()
+        };
         let healthy = issues.is_empty();
         let message = if healthy {
             String::new()
@@ -560,6 +602,32 @@ impl LiveUccdBackend {
                 issues.join("\n")
             )
         };
+        let deadman_supported = if is_uwcc {
+            match self.uwcc_info {
+                Some(info) => {
+                    info.api_version == ucc_hardware::uwcc::UWCC_API_VERSION
+                        && (info.flags & ucc_hardware::uwcc::UWCC_FLAG_HAS_DEADMAN) != 0
+                }
+                None => false,
+            }
+        } else {
+            !is_windows_wmi && self.platform.capabilities().device.fan_control
+        };
+        let (deadman_status, deadman_warning) = if deadman_supported {
+            ("supported", "")
+        } else if is_uwcc {
+            (
+                "unsupported_dkms_upgrade_required",
+                "Kernel dead-man switch unavailable: upgrade uwcc-rs DKMS (manual fan control disabled fail-closed).",
+            )
+        } else if is_windows_wmi {
+            (
+                "unsupported_windows_preview_fail_closed",
+                "Windows preview fail-closed: manual fan control disabled until signed KMDF driver / HIL G-WIN-FAN.",
+            )
+        } else {
+            ("not_applicable", "")
+        };
         json!({
             "healthy": healthy,
             "kernel": kernel,
@@ -567,6 +635,9 @@ impl LiveUccdBackend {
             "message": message,
             "startupState": self.startup_state_label(),
             "platformBackend": self.platform_backend_name(),
+            "deadman_supported": deadman_supported,
+            "deadman_status": deadman_status,
+            "deadman_warning": deadman_warning,
         })
         .to_string()
     }

@@ -11,7 +11,7 @@ use crate::detection::{DeviceCapabilities, DeviceVendor};
 use crate::platform::{PlatformBackend, PlatformBackendKind, PlatformCapabilities, PlatformError};
 use crate::uwcc::ramfan::{
     encode_fan_table, flags as ramfan_flags, reg as ramfan_reg, EncodedRamFanTable, RamFanCurve,
-    RamFanPoint, RAMFAN_MAX_TEMP_C, RAMFAN_POINTS,
+    RAMFAN_POINTS,
 };
 use crate::uwcc::uwcc_ec_reg;
 use std::collections::BTreeMap;
@@ -38,6 +38,9 @@ pub const MIN_CHARGE_THRESHOLD_PERCENT: u8 = 20;
 
 /// Maximum allowed battery charge threshold percentage (`20..=100`).
 pub const MAX_CHARGE_THRESHOLD_PERCENT: u8 = 100;
+
+/// Explicit fail-closed reason returned for manual fan writes on Windows preview (`C03` / `M16.WIN-PREVIEW-SAFETY`).
+pub const WINDOWS_PREVIEW_FAN_FAIL_CLOSED_MSG: &str = "Windows manual fan control is fail-closed in preview v1.1-v1.2 until a signed KMDF driver with kernel dead-man safety passes HIL gate G-WIN-FAN";
 
 /// Uniwill EC register addresses accessible over `AcpiTest_MULong::GetSetULong` (canonical shared map).
 pub use crate::uniwill_ec::reg as ec_reg;
@@ -83,9 +86,9 @@ pub struct WmiFeatureSupport {
 pub const WINDOWS_WMI_CAPABILITY_MATRIX: &[WmiFeatureSupport] = &[
     WmiFeatureSupport {
         feature: WmiFeature::FanControl,
-        requirement: DriverRequirement::DriverlessWmiAcpi,
-        transport_path: r"root\WMI:AcpiTest_MULong::GetSetULong (wmiacpi.sys)",
-        notes: "EC registers 0x0751, 0x1804, 0x1809",
+        requirement: DriverRequirement::SignedOemKmdfEvWhql,
+        transport_path: "UWACPIDriver.sys (EV/WHQL KMDF)",
+        notes: "Fail-closed in Windows preview (C03 / M16.WIN-PREVIEW-SAFETY): manual fan writes (0x0751, 0x1804, 0x1809, 0x0F00..=0x0F5F) require a signed KMDF driver with kernel dead-man safety passing HIL gate G-WIN-FAN; telemetry readback and set_fans_auto remain driverless",
     },
     WmiFeatureSupport {
         feature: WmiFeature::FanBoost,
@@ -164,8 +167,7 @@ pub const WINDOWS_WMI_CAPABILITY_MATRIX: &[WmiFeatureSupport] = &[
 /// Returns the Windows driver signing requirement for a [`WmiFeature`].
 pub const fn feature_requirement(feature: WmiFeature) -> DriverRequirement {
     match feature {
-        WmiFeature::FanControl
-        | WmiFeature::FanBoost
+        WmiFeature::FanBoost
         | WmiFeature::TempSensors
         | WmiFeature::PerfProfile
         | WmiFeature::TdpPl1Pl2Pl4
@@ -174,9 +176,10 @@ pub const fn feature_requirement(feature: WmiFeature) -> DriverRequirement {
         | WmiFeature::FnLock
         | WmiFeature::WebcamSwitch
         | WmiFeature::LightbarPower => DriverRequirement::DriverlessWmiAcpi,
-        WmiFeature::OemMethodPwup | WmiFeature::OemMethodSmrw | WmiFeature::RawEcArbitraryIo => {
-            DriverRequirement::SignedOemKmdfEvWhql
-        }
+        WmiFeature::FanControl
+        | WmiFeature::OemMethodPwup
+        | WmiFeature::OemMethodSmrw
+        | WmiFeature::RawEcArbitraryIo => DriverRequirement::SignedOemKmdfEvWhql,
     }
 }
 
@@ -418,6 +421,7 @@ pub struct WindowsWmiEcBackend {
     /// Lazily cached EC `0x0740` project ID (`u16::MAX` = unset), populated under `ec_lock`.
     project_id_cache: AtomicU16,
     /// Lazily cached EC `0x078E BIT(6)` RamFan 1.5 capability (`0` = unset, `1` = false, `2` = true).
+    #[allow(dead_code)]
     ramfan_supported_cache: AtomicU8,
     /// Tracked manual fan targets `[cpu, gpu]` for Uniwill `0x1A` combined RamFan/boost control.
     manual_fan_targets: Mutex<[Option<u8>; 2]>,
@@ -433,8 +437,10 @@ impl WindowsWmiEcBackend {
                 vendor: DeviceVendor::Uniwill,
                 number_of_fans: 2,
                 fans_min_speed: limits.fans_min_speed,
-                fans_off_available: limits.fans_off_available,
-                fan_control: true,
+                fans_off_available: false,
+                // C03 / M16.WIN-PREVIEW-SAFETY: manual fan control is fail-closed in Windows preview
+                // (v1.1-v1.2) until a signed KMDF driver passes HIL gate G-WIN-FAN.
+                fan_control: false,
                 tdp_control: true,
                 webcam_switch: true,
                 charging_thresholds: true,
@@ -527,6 +533,7 @@ impl WindowsWmiEcBackend {
         self.is_chassis_0x1a_locked(&guard)
     }
 
+    #[allow(dead_code)]
     fn is_ramfan_supported_locked(
         &self,
         _guard: &MutexGuard<'_, ()>,
@@ -675,6 +682,7 @@ impl WindowsWmiEcBackend {
         Ok(())
     }
 
+    #[allow(dead_code)]
     fn write_ramfan_table_locked(
         &self,
         _guard: &MutexGuard<'_, ()>,
@@ -698,6 +706,7 @@ impl WindowsWmiEcBackend {
         Ok(())
     }
 
+    #[allow(dead_code)]
     fn apply_ramfan_curve_locked(
         &self,
         guard: &MutexGuard<'_, ()>,
@@ -1131,138 +1140,24 @@ impl PlatformBackend for WindowsWmiEcBackend {
         Ok(((u16::from(raw) * 100) / 200).min(100) as u8)
     }
 
-    fn set_fan_speed_percent(&self, fan_idx: usize, percent: u8) -> Result<(), PlatformError> {
-        if percent > 100 {
-            return Err(PlatformError::InvalidArgument(
-                "Fan percentage must be 0..=100",
-            ));
+    fn set_fan_speed_percent(&self, _fan_idx: usize, _percent: u8) -> Result<(), PlatformError> {
+        if !self.transport.is_available() {
+            return Err(PlatformError::Unavailable);
         }
-        let reg = Self::fan_duty_reg(fan_idx)?;
-        let guard = self.lock_ec();
-        if self.is_chassis_0x1a_locked(&guard)? {
-            let mut targets_guard = self
-                .manual_fan_targets
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let mut next_targets = *targets_guard;
-            next_targets[fan_idx] = Some(percent);
-            // Fail-safe: default an unset peer fan to 100% so setting one fan never under-cools the other.
-            let cpu_target = next_targets[0].unwrap_or(100);
-            let gpu_target = next_targets[1].unwrap_or(100);
-            let max_explicit_target = next_targets.into_iter().flatten().max().unwrap_or(percent);
-            let explicit_boost = self.explicit_fan_boost.load(Ordering::Acquire);
-            let ramfan_supported = self.is_ramfan_supported_locked(&guard)?;
+        // C03 / M16.WIN-PREVIEW-SAFETY: manual fan writes are disabled (fail-closed)
+        // in Windows preview (v1.1-v1.2) until a signed KMDF driver passes HIL gate G-WIN-FAN.
+        Err(PlatformError::Unsupported(
+            WINDOWS_PREVIEW_FAN_FAIL_CLOSED_MSG,
+        ))
+    }
 
-            if ramfan_supported {
-                let cpu_off = [RamFanPoint::new(RAMFAN_MAX_TEMP_C, 100)];
-                let cpu_on = [RamFanPoint::new(1, 0), RamFanPoint::new(2, cpu_target)];
-                let gpu_off = [RamFanPoint::new(RAMFAN_MAX_TEMP_C, 100)];
-                let gpu_on = [RamFanPoint::new(1, 0), RamFanPoint::new(2, gpu_target)];
-                let cpu_points: &[RamFanPoint] = if cpu_target == 0 { &cpu_off } else { &cpu_on };
-                let gpu_points: &[RamFanPoint] = if gpu_target == 0 { &gpu_off } else { &gpu_on };
-                let curve = RamFanCurve::from_points(cpu_points, gpu_points)?;
-
-                let mut snap = self.enable_custom_mode_0x1a_locked(&guard, false)?;
-                let fan_mode_res = (|| -> Result<(), PlatformError> {
-                    let prev_fan_mode = self.transport.read_ec_byte(ec_reg::FAN_MANUAL_MODE)?;
-                    let mut next_fan_mode = (prev_fan_mode | ec_reg::FAN_MANUAL_MODE_BIT)
-                        & !(uwcc_ec_reg::FAN_MODE_TURBO_BIT | uwcc_ec_reg::FAN_MODE_HIGH_BIT);
-                    if explicit_boost || max_explicit_target >= 98 {
-                        next_fan_mode |= ec_reg::FAN_BOOST_BIT;
-                    } else if max_explicit_target < 95 {
-                        next_fan_mode &= !ec_reg::FAN_BOOST_BIT;
-                    }
-                    if next_fan_mode != prev_fan_mode {
-                        self.transport
-                            .write_ec_byte(ec_reg::FAN_MANUAL_MODE, next_fan_mode)?;
-                        snap.prev_fan_mode = Some(prev_fan_mode);
-                    }
-                    Ok(())
-                })();
-                if let Err(err) = fan_mode_res {
-                    self.rollback_custom_mode_0x1a_locked(&guard, &snap, false);
-                    return Err(err);
-                }
-
-                if let Err(err) = self.apply_ramfan_curve_locked(&guard, &curve) {
-                    self.rollback_custom_mode_0x1a_locked(&guard, &snap, false);
-                    return Err(err);
-                }
-
-                *targets_guard = next_targets;
-                return Ok(());
-            }
-
-            // 0x1A without RamFan 1.5: enable Custom mode, disarm 0x07C6 BIT(2), latch UFME + boost
-            // hysteresis, and write duty to legacy 0x1804/0x1809 with full rollback on error.
-            let mut snap = self.enable_custom_mode_0x1a_locked(&guard, false)?;
-            let mut prev_oem6: Option<u8> = None;
-            let legacy_0x1a_res = (|| -> Result<(), PlatformError> {
-                let cur_oem6 = self.transport.read_ec_byte(uwcc_ec_reg::AP_OEM_6)?;
-                let next_oem6 = cur_oem6 & !uwcc_ec_reg::AP_OEM_6_UNIVERSAL_FAN_BIT;
-                if next_oem6 != cur_oem6 {
-                    self.transport
-                        .write_ec_byte(uwcc_ec_reg::AP_OEM_6, next_oem6)?;
-                    prev_oem6 = Some(cur_oem6);
-                }
-
-                let prev_fan_mode = self.transport.read_ec_byte(ec_reg::FAN_MANUAL_MODE)?;
-                let mut next_fan_mode = (prev_fan_mode | ec_reg::FAN_MANUAL_MODE_BIT)
-                    & !(uwcc_ec_reg::FAN_MODE_TURBO_BIT | uwcc_ec_reg::FAN_MODE_HIGH_BIT);
-                if explicit_boost || max_explicit_target >= 98 {
-                    next_fan_mode |= ec_reg::FAN_BOOST_BIT;
-                } else if max_explicit_target < 95 {
-                    next_fan_mode &= !ec_reg::FAN_BOOST_BIT;
-                }
-                if next_fan_mode != prev_fan_mode {
-                    self.transport
-                        .write_ec_byte(ec_reg::FAN_MANUAL_MODE, next_fan_mode)?;
-                    snap.prev_fan_mode = Some(prev_fan_mode);
-                }
-
-                let cpu_duty = ((u16::from(cpu_target) * 200) / 100) as u8;
-                let gpu_duty = ((u16::from(gpu_target) * 200) / 100) as u8;
-                let prev_cpu_duty = self.transport.read_ec_byte(ec_reg::CPU_FAN_DUTY)?;
-                self.transport
-                    .write_ec_byte(ec_reg::CPU_FAN_DUTY, cpu_duty)?;
-                if let Err(err) = self.transport.write_ec_byte(ec_reg::GPU_FAN_DUTY, gpu_duty) {
-                    let _ = self
-                        .transport
-                        .write_ec_byte(ec_reg::CPU_FAN_DUTY, prev_cpu_duty);
-                    return Err(err);
-                }
-                Ok(())
-            })();
-
-            if let Err(err) = legacy_0x1a_res {
-                if let Some(v) = prev_oem6 {
-                    let _ = self.transport.write_ec_byte(uwcc_ec_reg::AP_OEM_6, v);
-                }
-                self.rollback_custom_mode_0x1a_locked(&guard, &snap, false);
-                return Err(err);
-            }
-
-            *targets_guard = next_targets;
-            return Ok(());
+    fn apply_ramfan_curve(&self, _curve: &crate::uwcc::RamFanCurve) -> Result<(), PlatformError> {
+        if !self.transport.is_available() {
+            return Err(PlatformError::Unavailable);
         }
-
-        let ec_duty = ((u16::from(percent) * 200) / 100) as u8;
-        let prev_mode = self.rmw_ec_bits_locked(
-            &guard,
-            ec_reg::FAN_MANUAL_MODE,
-            ec_reg::FAN_MANUAL_MODE_BIT,
-            0,
-        )?;
-        let changed_mode = (prev_mode & ec_reg::FAN_MANUAL_MODE_BIT) == 0;
-        if let Err(err) = self.transport.write_ec_byte(reg, ec_duty) {
-            if changed_mode {
-                let _ = self
-                    .transport
-                    .write_ec_byte(ec_reg::FAN_MANUAL_MODE, prev_mode);
-            }
-            return Err(err);
-        }
-        Ok(())
+        Err(PlatformError::Unsupported(
+            WINDOWS_PREVIEW_FAN_FAIL_CLOSED_MSG,
+        ))
     }
 
     fn set_fans_auto(&self) -> Result<(), PlatformError> {
@@ -1377,21 +1272,21 @@ impl PlatformBackend for WindowsWmiEcBackend {
             ));
         }
         let guard = self.lock_ec();
-        let mut targets_guard = self
-            .manual_fan_targets
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         if self.is_chassis_0x1a_locked(&guard)? {
             match value {
                 1 | 2 => {
-                    let mut mutated: Vec<(u16, u8)> = Vec::with_capacity(4);
+                    let mut mutated = [(0u16, 0u8); 4];
+                    let mut mutated_len = 0usize;
                     let mut rmw_tracked =
                         |addr: u16, set_bits: u8, clear_bits: u8| -> Result<(), PlatformError> {
                             let prev = self.transport.read_ec_byte(addr)?;
                             let next = (prev & !clear_bits) | set_bits;
                             if next != prev {
                                 self.transport.write_ec_byte(addr, next)?;
-                                mutated.push((addr, prev));
+                                if mutated_len < mutated.len() {
+                                    mutated[mutated_len] = (addr, prev);
+                                    mutated_len += 1;
+                                }
                             }
                             Ok(())
                         };
@@ -1442,12 +1337,15 @@ impl PlatformBackend for WindowsWmiEcBackend {
                     })();
 
                     if let Err(err) = res {
-                        for (addr, prev) in mutated.into_iter().rev() {
+                        for &(addr, prev) in mutated[..mutated_len].iter().rev() {
                             let _ = self.transport.write_ec_byte(addr, prev);
                         }
                         return Err(err);
                     }
-                    *targets_guard = [None, None];
+                    *self
+                        .manual_fan_targets
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = [None, None];
                     self.explicit_fan_boost.store(false, Ordering::Release);
                     return Ok(());
                 }
@@ -1568,6 +1466,7 @@ mod win32_wmi {
     };
     use std::ffi::c_void;
     use std::ptr::{self, NonNull};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{mpsc, Mutex};
     use std::thread;
 
@@ -2423,12 +2322,14 @@ mod win32_wmi {
     #[derive(Debug, Default)]
     pub struct Win32WmiEcTransport {
         worker: Mutex<Option<WmiWorkerHandle>>,
+        available_cached: AtomicBool,
     }
 
     impl Win32WmiEcTransport {
         pub fn new() -> Self {
             Self {
                 worker: Mutex::new(None),
+                available_cached: AtomicBool::new(false),
             }
         }
 
@@ -2445,6 +2346,7 @@ mod win32_wmi {
             if send_res.is_err() {
                 // Worker exited (e.g., COM initialization failed); drop dead handle.
                 *guard = None;
+                self.available_cached.store(false, Ordering::Release);
                 return Err(PlatformError::Unavailable);
             }
             let recv_res = guard
@@ -2456,6 +2358,7 @@ mod win32_wmi {
                 Ok(val) => Ok(val),
                 Err(_) => {
                     *guard = None;
+                    self.available_cached.store(false, Ordering::Release);
                     Err(PlatformError::Unavailable)
                 }
             }
@@ -2464,10 +2367,17 @@ mod win32_wmi {
 
     impl WmiEcTransport for Win32WmiEcTransport {
         fn is_available(&self) -> bool {
-            matches!(
+            if self.available_cached.load(Ordering::Acquire) {
+                return true;
+            }
+            let available = matches!(
                 self.send_request(WmiWorkerRequest::CheckAvailable),
                 Ok(WmiWorkerReply::Available(true))
-            )
+            );
+            if available {
+                self.available_cached.store(true, Ordering::Release);
+            }
+            available
         }
 
         fn read_ec_byte(&self, addr: u16) -> Result<u8, PlatformError> {
@@ -2487,8 +2397,18 @@ mod win32_wmi {
                 ));
             }
             match self.send_request(WmiWorkerRequest::ExecGetSetUlong(arg))? {
-                WmiWorkerReply::Ulong(res) => res,
-                WmiWorkerReply::Available(_) => Err(PlatformError::Unavailable),
+                WmiWorkerReply::Ulong(Ok(val)) => {
+                    self.available_cached.store(true, Ordering::Release);
+                    Ok(val)
+                }
+                WmiWorkerReply::Ulong(Err(err)) => {
+                    self.available_cached.store(false, Ordering::Release);
+                    Err(err)
+                }
+                WmiWorkerReply::Available(_) => {
+                    self.available_cached.store(false, Ordering::Release);
+                    Err(PlatformError::Unavailable)
+                }
             }
         }
     }
@@ -2545,15 +2465,16 @@ mod tests {
             Some(uwcc_ec_reg::CUSTOM_MODE_0706_ACTIVE)
         );
 
-        // set_fan_speed_percent on 0x1A with RamFan 1.5 writes flat curve with unset peer fan = 100%
-        // and latches 0x07C6 BIT(2) while preserving BIT(6)=0x40.
-        backend.set_fan_speed_percent(0, 60).unwrap();
-        assert_eq!(
-            transport.get_reg(uwcc_ec_reg::AP_OEM_6),
-            Some(0x40 | uwcc_ec_reg::AP_OEM_6_UNIVERSAL_FAN_BIT)
-        );
-        assert_eq!(transport.get_reg(ramfan_reg::CPU_DUTY_BASE + 1), Some(120));
-        assert_eq!(transport.get_reg(ramfan_reg::GPU_DUTY_BASE + 1), Some(200));
+        // C03 / M16.WIN-PREVIEW-SAFETY: preview capabilities expose fan_control = false
+        // and manual fan writes fail closed with Unsupported until signed KMDF / G-WIN-FAN.
+        assert!(!backend.capabilities().device.fan_control);
+        let fan_err = backend
+            .set_fan_speed_percent(0, 60)
+            .expect_err("preview manual fan writes must fail closed");
+        assert!(matches!(fan_err, PlatformError::Unsupported(msg) if msg.contains("G-WIN-FAN")));
+        assert_eq!(transport.get_reg(uwcc_ec_reg::AP_OEM_6), Some(0x40));
+        assert_eq!(transport.get_reg(ramfan_reg::CPU_DUTY_BASE + 1), None);
+        assert_eq!(transport.get_reg(ramfan_reg::GPU_DUTY_BASE + 1), None);
 
         // set_fans_auto clears 0x07C6 BIT(2), 0x0751 BIT(7)|BIT(6), and 0x1A Custom mode flags.
         backend.set_fans_auto().unwrap();
@@ -2609,18 +2530,14 @@ mod tests {
 
         let backend =
             WindowsWmiEcBackend::new(Arc::clone(&transport) as _, WmiPlatformLimits::default());
-        transport.set_fail_write_reg(Some(ec_reg::GPU_FAN_DUTY));
+        // C03 / M16.WIN-PREVIEW-SAFETY: manual fan writes are fail-closed even on non-RamFan 0x1A.
+        assert!(!backend.capabilities().device.fan_control);
         assert!(matches!(
             backend.set_fan_speed_percent(1, 50),
-            Err(PlatformError::Unavailable)
+            Err(PlatformError::Unsupported(_))
         ));
         assert_eq!(transport.get_reg(ec_reg::CPU_FAN_DUTY), Some(80));
         assert_eq!(transport.get_reg(ec_reg::GPU_FAN_DUTY), Some(60));
-        transport.set_fail_write_reg(None);
-
-        backend.set_fan_speed_percent(1, 50).unwrap();
-        assert_eq!(transport.get_reg(ec_reg::CPU_FAN_DUTY), Some(200));
-        assert_eq!(transport.get_reg(ec_reg::GPU_FAN_DUTY), Some(100));
 
         // (b) set_perf_profile(1) and (2) mid-sequence failures restore all mutated EC bytes.
         transport.set_reg(
@@ -2684,8 +2601,10 @@ mod tests {
         );
         ramfan_backend.set_fan_boost(true).unwrap();
         assert!(ramfan_backend.explicit_fan_boost.load(Ordering::Acquire));
-        ramfan_transport.set_fail_write_reg(Some(ramfan_reg::CPU_DUTY_BASE + 1));
-        assert!(ramfan_backend.set_fan_speed_percent(0, 60).is_err());
+        assert!(matches!(
+            ramfan_backend.set_fan_speed_percent(0, 60),
+            Err(PlatformError::Unsupported(_))
+        ));
         assert!(ramfan_backend.explicit_fan_boost.load(Ordering::Acquire));
         assert_ne!(
             ramfan_transport.get_reg(ec_reg::FAN_MANUAL_MODE).unwrap() & ec_reg::FAN_BOOST_BIT,

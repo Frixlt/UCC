@@ -4,6 +4,7 @@
 //! Provides asynchronous Polkit authority verification via `org.freedesktop.PolicyKit1.Authority`
 //! and caller identification via `org.freedesktop.DBus`.
 
+use crate::clock::{MonotonicClock, RealDbusClock};
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -147,11 +148,15 @@ fn unix_user_cache() -> &'static RwLock<UnixUserCacheMap> {
     CACHE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-fn cached_unix_user(server_guid: &str, sender: &str) -> Option<u32> {
+fn cached_unix_user(
+    server_guid: &str,
+    sender: &str,
+    clock: &dyn MonotonicClock,
+) -> Option<u32> {
     if !sender.starts_with(':') {
         return None;
     }
-    let now = Instant::now();
+    let now = clock.now();
     let cache = unix_user_cache().read().unwrap_or_else(|e| e.into_inner());
     let (uid, cached_at) = cache.get(server_guid)?.get(sender)?;
     if now.saturating_duration_since(*cached_at) < UNIX_USER_CACHE_TTL {
@@ -161,11 +166,16 @@ fn cached_unix_user(server_guid: &str, sender: &str) -> Option<u32> {
     }
 }
 
-fn store_cached_unix_user(server_guid: &str, sender: &str, uid: u32) {
+fn store_cached_unix_user(
+    server_guid: &str,
+    sender: &str,
+    uid: u32,
+    clock: &dyn MonotonicClock,
+) {
     if !sender.starts_with(':') {
         return;
     }
-    let now = Instant::now();
+    let now = clock.now();
     let mut cache = unix_user_cache().write().unwrap_or_else(|e| e.into_inner());
     let total_entries: usize = cache.values().map(HashMap::len).sum();
     let already_present = cache
@@ -648,7 +658,8 @@ impl PolkitAuthorizer {
         };
 
         let server_guid = conn.server_guid().as_str();
-        let uid = if let Some(cached_uid) = cached_unix_user(server_guid, sender) {
+        let clock = RealDbusClock;
+        let uid = if let Some(cached_uid) = cached_unix_user(server_guid, sender, &clock) {
             cached_uid
         } else {
             let dbus_proxy = match get_or_create_dbus_proxy(conn).await {
@@ -683,7 +694,7 @@ impl PolkitAuthorizer {
                     return false;
                 }
             };
-            store_cached_unix_user(server_guid, sender, uid);
+            store_cached_unix_user(server_guid, sender, uid, &clock);
             uid
         };
 

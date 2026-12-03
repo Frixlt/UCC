@@ -85,13 +85,14 @@ pub fn default_process_runner() -> ProcessRunner {
             Ok(c) => c,
             Err(_) => return false,
         };
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let deadline =
+            crate::traits::RealClock::monotonic_now() + std::time::Duration::from_secs(3);
         let mut poll_ms = 1u64;
         loop {
             match child.try_wait() {
                 Ok(Some(status)) => return status.success(),
                 Ok(None) => {
-                    if std::time::Instant::now() >= deadline {
+                    if crate::traits::RealClock::monotonic_now() >= deadline {
                         let _ = child.kill();
                         let _ = child.wait();
                         return false;

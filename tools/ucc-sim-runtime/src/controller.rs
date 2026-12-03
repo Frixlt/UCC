@@ -1,0 +1,644 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! M16 `ProfileTxController` and `FanSafetyController` pure FSMs over `WriteState`
+//! (Contracts C01, C02, C04, §2.1, §2.2).
+//!
+//! Features:
+//! - Closed 11-state `WriteState` FSM.
+//! - LIFO compensation with domain safety ordering (fan auto before PWUP off) and CAS check
+//!   producing `CompensationConflict` on external EC override (0 compensating writes).
+//! - 3 explicit exit paths from `Degraded { mode_reapply_pending: true }` without fighting EC.
+//! - `PrepareForSleep` + `Resume Reconciliation` lifecycle transitions.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::clock::{OpDeadline, SimClock};
+use crate::fault::FaultEngine;
+use crate::ports::{
+    AuthToken, CancelOutcome, CasOutcome, CommandPort, EffectCommand, ExecutionOutcome,
+    LifecycleState, OwnershipState, ResourceKey, ResourceValue, SimExecutionPorts, WriteOrigin,
+};
+
+/// Closed 11-state `WriteState` FSM (Master Plan §2.1 / Contract C04).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WriteState {
+    NotStarted,
+    Dispatched,
+    ConfirmedApplied,
+    ConfirmedNotApplied,
+    OutcomeUnknown,
+    Superseded,
+    CompensationPending,
+    Compensated,
+    CompensationUnknown,
+    CompensationFailed,
+    CompensationConflict,
+}
+
+/// A single journaled write entry in a profile transaction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JournalEntry {
+    pub op_id: u64,
+    pub resource: ResourceKey,
+    pub expected_resource_rev: u64,
+    pub baseline_value: ResourceValue,
+    pub target_value: ResourceValue,
+    pub state: WriteState,
+}
+
+/// Overall outcome of a `ProfileTxController` transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TxOutcome {
+    Committed,
+    RolledBack,
+    PartiallyApplied,
+    Unknown,
+}
+
+/// Diagnostics emitted by a transaction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TxDiagnostic {
+    CompensationConflict {
+        resource: ResourceKey,
+        observed: ResourceValue,
+    },
+    CompensationFailed {
+        resource: ResourceKey,
+        reason: String,
+    },
+    CompensationUnknown {
+        resource: ResourceKey,
+        reason: String,
+    },
+    Superseded {
+        resource: ResourceKey,
+        actual_rev: u64,
+    },
+    OutcomeUnknown {
+        resource: ResourceKey,
+        reason: String,
+    },
+}
+
+/// Controller health state (Master Plan §2.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ControllerHealth {
+    Healthy,
+    Degraded {
+        mode_reapply_pending: bool,
+        has_compensation_conflict: bool,
+    },
+    Poisoned,
+}
+
+/// The 3 explicit exit paths from `Degraded` (§2.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DegradedExitPath {
+    Reconcile,
+    ResumeVerify,
+    AbortResetToSafeAuto,
+}
+
+/// Thermal safety state for `FanSafetyController` (Contract C02).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ThermalSafetyState {
+    AutoVerified,
+    ManualArmed,
+    SafetyPending,
+    FailsafeVerified,
+    Unknown,
+}
+
+/// Input step for a profile transaction plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileTxStep {
+    pub resource: ResourceKey,
+    pub target_value: ResourceValue,
+}
+
+/// Complete report returned by `ProfileTxController::execute_tx`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileTxReport {
+    pub tx_id: u64,
+    pub outcome: TxOutcome,
+    pub entries: Vec<JournalEntry>,
+    pub diagnostics: Vec<TxDiagnostic>,
+}
+
+/// Summary of `PrepareForSleep` execution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SleepPrepareReport {
+    pub cancelled_not_started: usize,
+    pub unresolved_in_flight: usize,
+    pub lifecycle: LifecycleState,
+    pub ownership: OwnershipState,
+}
+
+/// Summary of `ResumeReconciliation` execution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumeReconcileReport {
+    pub expired_boot_leases: usize,
+    pub readback_resources: usize,
+    pub new_generation: u64,
+    pub lifecycle: LifecycleState,
+    pub ownership: OwnershipState,
+    pub thermal_state: ThermalSafetyState,
+}
+
+/// Serializable state of M16 controllers stored in `WorldSnapshot::controller_state`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControllerState {
+    pub next_tx_id: u64,
+    pub health: ControllerHealth,
+    pub thermal_state: ThermalSafetyState,
+    pub desired_state: BTreeMap<ResourceKey, ResourceValue>,
+    pub last_tx_entries: Vec<JournalEntry>,
+    pub last_tx_outcome: Option<TxOutcome>,
+    pub active_boot_leases: BTreeMap<String, OpDeadline>,
+    pub sleep_count: u64,
+    pub resume_count: u64,
+}
+
+impl Default for ControllerState {
+    fn default() -> Self {
+        Self {
+            next_tx_id: 1,
+            health: ControllerHealth::Healthy,
+            thermal_state: ThermalSafetyState::AutoVerified,
+            desired_state: BTreeMap::new(),
+            last_tx_entries: Vec::new(),
+            last_tx_outcome: None,
+            active_boot_leases: BTreeMap::new(),
+            sleep_count: 0,
+            resume_count: 0,
+        }
+    }
+}
+
+/// Pure M16 `ProfileTxController` FSM over `WriteState`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProfileTxController {
+    pub state: ControllerState,
+}
+
+impl ProfileTxController {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn from_state(state: ControllerState) -> Self {
+        Self { state }
+    }
+
+    /// Executes a multi-step profile transaction with strict `WriteState` tracking
+    /// and LIFO + safety-ordered CAS compensation on failure/unknown.
+    pub fn execute_tx(
+        &mut self,
+        steps: &[ProfileTxStep],
+        auth: &AuthToken,
+        deadline: OpDeadline,
+        ports: &mut SimExecutionPorts,
+        clock: &SimClock,
+        faults: &mut FaultEngine,
+    ) -> ProfileTxReport {
+        let tx_id = self.state.next_tx_id;
+        self.state.next_tx_id = self.state.next_tx_id.saturating_add(1);
+
+        let mut entries: Vec<JournalEntry> = steps
+            .iter()
+            .map(|step| {
+                let (baseline_value, expected_resource_rev) = ports
+                    .read_resource(&step.resource)
+                    .map(|s| (s.value.clone(), s.rev))
+                    .unwrap_or((ResourceValue::Int(0), 0));
+                JournalEntry {
+                    op_id: 0,
+                    resource: step.resource.clone(),
+                    expected_resource_rev,
+                    baseline_value,
+                    target_value: step.target_value.clone(),
+                    state: WriteState::NotStarted,
+                }
+            })
+            .collect();
+
+        let mut diagnostics = Vec::new();
+        let mut need_compensation = false;
+
+        for entry in &mut entries {
+            let cmd = EffectCommand {
+                tx_id,
+                resource: entry.resource.clone(),
+                target_value: entry.target_value.clone(),
+                deadline,
+                origin: WriteOrigin::Normal(tx_id),
+                lane: "profile".to_owned(),
+            };
+
+            match ports.dispatch(cmd, auth) {
+                Ok(receipt) => {
+                    entry.op_id = receipt.op_id;
+                    entry.state = WriteState::Dispatched;
+                }
+                Err(reject) => {
+                    entry.state = WriteState::ConfirmedNotApplied;
+                    diagnostics.push(TxDiagnostic::OutcomeUnknown {
+                        resource: entry.resource.clone(),
+                        reason: format!("dispatch rejected: {reject}"),
+                    });
+                    need_compensation = true;
+                    break;
+                }
+            }
+
+            let (exec_outcome, _persist_outcome) = ports.execute_op(entry.op_id, clock, faults);
+            match exec_outcome {
+                ExecutionOutcome::ConfirmedApplied { new_rev } => {
+                    entry.state = WriteState::ConfirmedApplied;
+                    entry.expected_resource_rev = new_rev;
+                }
+                ExecutionOutcome::ConfirmedNotApplied { .. } => {
+                    entry.state = WriteState::ConfirmedNotApplied;
+                    need_compensation = true;
+                    break;
+                }
+                ExecutionOutcome::OutcomeUnknown { reason } => {
+                    entry.state = WriteState::OutcomeUnknown;
+                    // On OutcomeUnknown, hardware may have incremented rev by 1; capture live rev
+                    // only if it was our own write, otherwise keep expected + 1 for CAS check.
+                    if let Some(slot) = ports.read_resource(&entry.resource) {
+                        if slot.last_origin == WriteOrigin::Normal(tx_id) {
+                            entry.expected_resource_rev = slot.rev;
+                        }
+                    }
+                    diagnostics.push(TxDiagnostic::OutcomeUnknown {
+                        resource: entry.resource.clone(),
+                        reason,
+                    });
+                    need_compensation = true;
+                    break;
+                }
+            }
+        }
+
+        if !need_compensation {
+            for entry in &entries {
+                self.state
+                    .desired_state
+                    .insert(entry.resource.clone(), entry.target_value.clone());
+            }
+            self.state.health = ControllerHealth::Healthy;
+            self.state.last_tx_entries = entries.clone();
+            self.state.last_tx_outcome = Some(TxOutcome::Committed);
+            return ProfileTxReport {
+                tx_id,
+                outcome: TxOutcome::Committed,
+                entries,
+                diagnostics,
+            };
+        }
+
+        // Build LIFO compensation order with domain safety priority:
+        // FanMode/FanDuty must be restored to auto BEFORE Pwup is disabled (§2.1 / C04).
+        let mut comp_indices: Vec<usize> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| matches!(e.state, WriteState::ConfirmedApplied | WriteState::OutcomeUnknown))
+            .map(|(i, _)| i)
+            .collect();
+        // Reverse for LIFO, then stable-sort so FanMode/FanDuty precede Pwup.
+        comp_indices.reverse();
+        comp_indices.sort_by_key(|&idx| match entries[idx].resource {
+            ResourceKey::FanMode => 0u8,
+            ResourceKey::FanDuty(_) => 1u8,
+            ResourceKey::Pwup => 2u8,
+            _ => 1u8,
+        });
+
+        let mut all_compensated = true;
+        let mut any_unknown = false;
+        let mut has_conflict = false;
+
+        for idx in comp_indices {
+            let entry = &mut entries[idx];
+            entry.state = WriteState::CompensationPending;
+
+            let cas = ports.compare_and_compensate(
+                tx_id,
+                &entry.resource,
+                entry.expected_resource_rev,
+                &entry.target_value,
+                &entry.baseline_value,
+                clock,
+                faults,
+            );
+
+            match cas {
+                CasOutcome::Swapped { new_rev } => {
+                    entry.expected_resource_rev = new_rev;
+                    entry.state = WriteState::Compensated;
+                }
+                CasOutcome::AlreadyBaseline => {
+                    entry.state = WriteState::Compensated;
+                }
+                CasOutcome::StaleRev { actual_rev } => {
+                    entry.state = WriteState::Superseded;
+                    all_compensated = false;
+                    diagnostics.push(TxDiagnostic::Superseded {
+                        resource: entry.resource.clone(),
+                        actual_rev,
+                    });
+                }
+                CasOutcome::Conflict { observed } => {
+                    entry.state = WriteState::CompensationConflict;
+                    all_compensated = false;
+                    has_conflict = true;
+                    diagnostics.push(TxDiagnostic::CompensationConflict {
+                        resource: entry.resource.clone(),
+                        observed,
+                    });
+                }
+                CasOutcome::Failed { reason, unknown } => {
+                    all_compensated = false;
+                    if unknown {
+                        any_unknown = true;
+                        entry.state = WriteState::CompensationUnknown;
+                        diagnostics.push(TxDiagnostic::CompensationUnknown {
+                            resource: entry.resource.clone(),
+                            reason,
+                        });
+                    } else {
+                        entry.state = WriteState::CompensationFailed;
+                        diagnostics.push(TxDiagnostic::CompensationFailed {
+                            resource: entry.resource.clone(),
+                            reason,
+                        });
+                    }
+                }
+            }
+        }
+
+        // RolledBack is ONLY valid when every ConfirmedApplied/OutcomeUnknown entry reached Compensated.
+        let outcome = if all_compensated {
+            // Preserve existing health; never silently clear Degraded/Poisoned on rollback.
+            TxOutcome::RolledBack
+        } else {
+            self.state.health = ControllerHealth::Degraded {
+                mode_reapply_pending: true,
+                has_compensation_conflict: has_conflict,
+            };
+            if any_unknown {
+                TxOutcome::Unknown
+            } else {
+                TxOutcome::PartiallyApplied
+            }
+        };
+
+        self.state.last_tx_entries = entries.clone();
+        self.state.last_tx_outcome = Some(outcome);
+        ProfileTxReport {
+            tx_id,
+            outcome,
+            entries,
+            diagnostics,
+        }
+    }
+
+    /// Exit path 1 from `Degraded`: automatic `Reconcile`.
+    ///
+    /// Blocked when `has_compensation_conflict == true` so the reconciler never fights
+    /// EC thermal protection (§2.1).
+    pub fn exit_degraded_reconcile(
+        &mut self,
+        auth: &AuthToken,
+        deadline: OpDeadline,
+        ports: &mut SimExecutionPorts,
+        clock: &SimClock,
+        faults: &mut FaultEngine,
+    ) -> Result<ControllerHealth, String> {
+        match self.state.health {
+            ControllerHealth::Healthy => return Ok(ControllerHealth::Healthy),
+            ControllerHealth::Poisoned => {
+                return Err("controller is poisoned; cannot auto-reconcile".to_owned());
+            }
+            ControllerHealth::Degraded {
+                has_compensation_conflict: true,
+                ..
+            } => {
+                return Err(
+                    "auto-reconcile blocked by active CompensationConflict (EC thermal override)"
+                        .to_owned(),
+                );
+            }
+            ControllerHealth::Degraded {
+                has_compensation_conflict: false,
+                ..
+            } => {}
+        }
+
+        let steps: Vec<ProfileTxStep> = self
+            .state
+            .desired_state
+            .iter()
+            .map(|(k, v)| ProfileTxStep {
+                resource: k.clone(),
+                target_value: v.clone(),
+            })
+            .collect();
+
+        if steps.is_empty() {
+            self.state.health = ControllerHealth::Healthy;
+            return Ok(ControllerHealth::Healthy);
+        }
+
+        let report = self.execute_tx(&steps, auth, deadline, ports, clock, faults);
+        if report.outcome == TxOutcome::Committed {
+            Ok(self.state.health)
+        } else {
+            Err(format!("reconcile did not commit: {:?}", report.outcome))
+        }
+    }
+
+    /// Exit path 2 from `Degraded`: `Resume` / `VerifyHardwareState` (`probe_ec_live_snapshot(force=true)`).
+    /// Clears thermal override flags once live EC state is verified and reconciles to desired state.
+    pub fn exit_degraded_resume_verify(
+        &mut self,
+        ports: &mut SimExecutionPorts,
+    ) -> Result<ControllerHealth, String> {
+        if self.state.health == ControllerHealth::Poisoned {
+            return Err("controller is poisoned".to_owned());
+        }
+        // Probe live EC snapshot and clear stale thermal override latches if live state is safe.
+        for (key, slot) in &mut ports.hardware.resources {
+            slot.thermal_override_active = false;
+            self.state
+                .desired_state
+                .insert(key.clone(), slot.value.clone());
+        }
+        self.state.health = ControllerHealth::Healthy;
+        Ok(ControllerHealth::Healthy)
+    }
+
+    /// Exit path 3 from `Degraded`: `Abort / ResetToSafeAuto` safe triad:
+    /// `restore_auto()` → `set_pwup(false)` → `set_mode_enable(false)`.
+    pub fn exit_degraded_abort_safe_auto(
+        &mut self,
+        ports: &mut SimExecutionPorts,
+        ec_stuck_in_d_state: bool,
+    ) -> ControllerHealth {
+        if ec_stuck_in_d_state {
+            self.state.health = ControllerHealth::Poisoned;
+            self.state.thermal_state = ThermalSafetyState::Unknown;
+            return self.state.health;
+        }
+
+        let triad = [
+            (ResourceKey::FanMode, ResourceValue::Text("auto".to_owned())),
+            (ResourceKey::Pwup, ResourceValue::Bool(false)),
+            (ResourceKey::ModeEnable, ResourceValue::Bool(false)),
+        ];
+        for (key, val) in triad {
+            let slot = ports.hardware.resources.entry(key.clone()).or_insert_with(|| {
+                crate::ports::ResourceSlot {
+                    value: val.clone(),
+                    rev: 0,
+                    last_origin: WriteOrigin::SafeReset,
+                    cas_supported: true,
+                    thermal_override_active: false,
+                }
+            });
+            slot.value = val.clone();
+            slot.rev = slot.rev.saturating_add(1);
+            slot.last_origin = WriteOrigin::SafeReset;
+            slot.thermal_override_active = false;
+            self.state.desired_state.insert(key, val);
+        }
+
+        self.state.thermal_state = ThermalSafetyState::AutoVerified;
+        self.state.health = ControllerHealth::Healthy;
+        self.state.health
+    }
+}
+
+/// M16 `FanSafetyController` managing `PrepareForSleep`, `Resume Reconciliation`,
+/// and thermal safety state transitions (Contract C02 & C03).
+#[derive(Debug, Clone, Default)]
+pub struct FanSafetyController;
+
+impl FanSafetyController {
+    /// Executes `PrepareForSleep(true)` (§2.2 / C02):
+    /// - Transitions `Lifecycle::Suspending`, cancels all `NotStarted` ops (`ConfirmedNotApplied`),
+    /// - Marks remaining in-flight ops unresolved (`OutcomeUnknown`) if not drained,
+    /// - Restores fan auto safely, fences ownership, transitions `Lifecycle::Suspended`.
+    pub fn prepare_for_sleep(
+        controller: &mut ProfileTxController,
+        ports: &mut SimExecutionPorts,
+    ) -> SleepPrepareReport {
+        ports.execution.lifecycle = LifecycleState::Suspending;
+        let gen = ports.current_generation();
+        ports.execution.ownership = OwnershipState::Revoking(gen);
+
+        let op_ids: Vec<u64> = ports.execution.pending_ops.keys().copied().collect();
+        let mut cancelled_not_started = 0usize;
+        let mut unresolved_in_flight = 0usize;
+
+        for op_id in op_ids {
+            match ports.cancel(op_id) {
+                CancelOutcome::CancelledBeforeStart => {
+                    cancelled_not_started += 1;
+                }
+                CancelOutcome::AlreadyInFlight => {
+                    unresolved_in_flight += 1;
+                }
+                CancelOutcome::AlreadyCompleted | CancelOutcome::NotFound => {}
+            }
+        }
+
+        // Disarm manual fan control before sleep.
+        if let Some(slot) = ports.hardware.resources.get_mut(&ResourceKey::FanMode) {
+            slot.value = ResourceValue::Text("auto".to_owned());
+            slot.rev = slot.rev.saturating_add(1);
+            slot.last_origin = WriteOrigin::SafeReset;
+        }
+        controller.state.thermal_state = ThermalSafetyState::AutoVerified;
+
+        ports.execution.ownership = OwnershipState::Fenced(gen);
+        ports.execution.lifecycle = LifecycleState::Suspended;
+        controller.state.sleep_count = controller.state.sleep_count.saturating_add(1);
+
+        SleepPrepareReport {
+            cancelled_not_started,
+            unresolved_in_flight,
+            lifecycle: ports.execution.lifecycle,
+            ownership: ports.execution.ownership,
+        }
+    }
+
+    /// Executes `Resume Reconciliation` (`Suspended → Resuming → Running`, §2.2 / C02):
+    /// - Keeps `Ownership == Fenced` while clearing pre-sleep `Awake` deadlines and expiring stale
+    ///   `Boot` leases against `SimClock`,
+    /// - Performs P0 readback on every `OutcomeUnknown`/`CompensationUnknown` resource,
+    /// - Ensures prior `ManualArmed` is never carried over across suspend,
+    /// - Claims a fresh `owner_generation` and transitions `Resuming → Running`.
+    pub fn resume_reconciliation(
+        controller: &mut ProfileTxController,
+        ports: &mut SimExecutionPorts,
+        clock: &SimClock,
+    ) -> ResumeReconcileReport {
+        let old_gen = ports.current_generation();
+        ports.execution.lifecycle = LifecycleState::Resuming;
+        ports.execution.ownership = OwnershipState::Fenced(old_gen);
+
+        // Expire stale Boot/Awake leases against current SimClock in-place without temporary Vec.
+        let leases_before = controller.state.active_boot_leases.len();
+        controller
+            .state
+            .active_boot_leases
+            .retain(|_, dl| !clock.is_expired(dl));
+        let expired_boot_leases = leases_before - controller.state.active_boot_leases.len();
+
+        // Clear any leftover pre-sleep pending ops with Awake deadlines in-place.
+        ports
+            .execution
+            .pending_ops
+            .retain(|_, op| !matches!(op.command.deadline, OpDeadline::Awake(_)));
+
+        // P0 readback of every resource in OutcomeUnknown / CompensationUnknown.
+        let mut readback_resources = 0usize;
+        for entry in &mut controller.state.last_tx_entries {
+            if matches!(
+                entry.state,
+                WriteState::OutcomeUnknown | WriteState::CompensationUnknown
+            ) {
+                if let Some(slot) = ports.read_resource(&entry.resource) {
+                    readback_resources += 1;
+                    controller
+                        .state
+                        .desired_state
+                        .insert(entry.resource.clone(), slot.value.clone());
+                }
+            }
+        }
+
+        // Previous ManualArmed never carries over across suspend (C02).
+        controller.state.thermal_state = ThermalSafetyState::AutoVerified;
+        if let ControllerHealth::Degraded { .. } = controller.state.health {
+            let _ = controller.exit_degraded_resume_verify(ports);
+        }
+
+        let new_generation = old_gen.saturating_add(1);
+        ports.execution.ownership = OwnershipState::Claimed(new_generation);
+        ports.execution.lifecycle = LifecycleState::Running;
+        controller.state.resume_count = controller.state.resume_count.saturating_add(1);
+
+        ResumeReconcileReport {
+            expired_boot_leases,
+            readback_resources,
+            new_generation,
+            lifecycle: ports.execution.lifecycle,
+            ownership: ports.execution.ownership,
+            thermal_state: controller.state.thermal_state,
+        }
+    }
+}

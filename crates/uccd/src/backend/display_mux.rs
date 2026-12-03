@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const BACKLIGHT_RAMP_MAX_WAIT_MS: usize = 250;
 const BACKLIGHT_RAMP_POLL_STEP: Duration = Duration::from_millis(5);
@@ -217,7 +217,7 @@ impl LiveUccdBackend {
                 .clamp(0.0, 100.0) as i32
         };
         let tol = ((100.0 / f64::from(max_val)).ceil() as i32).max(1);
-        let deadline = Instant::now() + Duration::from_millis(BACKLIGHT_RAMP_MAX_WAIT_MS as u64);
+        let deadline = self.clock.now() + Duration::from_millis(BACKLIGHT_RAMP_MAX_WAIT_MS as u64);
         let mut step = BACKLIGHT_RAMP_POLL_STEP;
         loop {
             if aborted() {
@@ -247,7 +247,7 @@ impl LiveUccdBackend {
             if actual >= 0 && (actual - brightness).abs() <= tol {
                 return true;
             }
-            let now = Instant::now();
+            let now = self.clock.now();
             if now >= deadline {
                 break;
             }
@@ -602,7 +602,7 @@ impl LiveUccdBackend {
         {
             let cache = self.lock_mutex(&self.prime_state_cache);
             if let Some((cached_at, ref val)) = *cache {
-                if cached_at.elapsed() < PRIME_STATE_CACHE_TTL {
+                if self.clock.elapsed_since(cached_at) < PRIME_STATE_CACHE_TTL {
                     return val.clone();
                 }
             }
@@ -630,7 +630,7 @@ impl LiveUccdBackend {
                 .stderr(std::process::Stdio::null())
                 .spawn()
             {
-                let deadline = Instant::now() + PRIME_SELECT_TIMEOUT;
+                let deadline = self.clock.now() + PRIME_SELECT_TIMEOUT;
                 loop {
                     match child.try_wait() {
                         Ok(Some(_)) => {
@@ -639,7 +639,7 @@ impl LiveUccdBackend {
                                     let stdout = String::from_utf8_lossy(&output.stdout);
                                     if let Some(mapped) = Self::map_prime_token(&stdout) {
                                         *self.lock_mutex(&self.prime_state_cache) =
-                                            Some((Instant::now(), mapped.clone()));
+                                            Some((self.clock.now(), mapped.clone()));
                                         return mapped;
                                     }
                                 }
@@ -647,7 +647,7 @@ impl LiveUccdBackend {
                             break;
                         }
                         Ok(None) => {
-                            if Instant::now() >= deadline {
+                            if self.clock.now() >= deadline {
                                 let _ = child.kill();
                                 let _ = child.wait();
                                 break;
@@ -671,7 +671,7 @@ impl LiveUccdBackend {
             ("-1".to_string(), true)
         };
         if should_cache {
-            *self.lock_mutex(&self.prime_state_cache) = Some((Instant::now(), result.clone()));
+            *self.lock_mutex(&self.prime_state_cache) = Some((self.clock.now(), result.clone()));
         }
         result
     }

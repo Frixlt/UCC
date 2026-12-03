@@ -658,6 +658,11 @@ impl CliClient {
         self.try_fetch_json(self.proxy.get_system_info_json()).await
     }
 
+    pub async fn try_get_driver_health_json(&self) -> zbus::Result<Option<Value>> {
+        self.try_fetch_json(self.proxy.get_driver_health_json())
+            .await
+    }
+
     pub async fn get_system_info_json(&self) -> Option<Value> {
         self.try_get_system_info_json().await.ok().flatten()
     }

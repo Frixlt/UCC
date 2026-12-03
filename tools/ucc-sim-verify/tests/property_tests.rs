@@ -1,0 +1,324 @@
+//! Phase 0a-Clock & Phase 1 Property-Based Tests (`>= 512` cases per property)
+//! with deterministic shrinking and regression replay.
+
+use std::collections::BTreeSet;
+
+use ucc_sim_verify::ec_regs::{
+    limits, mask, rmw_charge_mode_07a6, rmw_ctgp_only_0743, rmw_dynamic_boost_0743,
+    validate_charge_end_07b9, validate_charge_mode_07a6_transition, validate_ctgp_db_0743,
+    validate_ctgp_only_0743, validate_oem_byte5_07c5, validate_pwbt_eighth_watts,
+    validate_pwdb_eighth_watts, validate_pwup, ChargeMode07A6, EcValidationError,
+};
+use ucc_sim_verify::prng::{
+    parse_regression_seeds, run_property, PropConfig, Shrink, DEFAULT_PROP_CASES,
+};
+use ucc_sim_verify::write_state::{
+    gen_op_sequence, WriteOp, WriteState, WriteStateMachine,
+};
+
+#[derive(Debug, Clone, Copy)]
+struct PairU8(u8, u8);
+
+impl Shrink for PairU8 {
+    fn shrink(&self) -> Vec<Self> {
+        let mut out = Vec::new();
+        for a in self.0.shrink() {
+            out.push(Self(a, self.1));
+        }
+        for b in self.1.shrink() {
+            out.push(Self(self.0, b));
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct GpuPowerTuple {
+    pwbt: u16,
+    pwdb: u16,
+    pwup: u8,
+}
+
+impl Shrink for GpuPowerTuple {
+    fn shrink(&self) -> Vec<Self> {
+        let mut out = Vec::new();
+        for pwbt in self.pwbt.shrink() {
+            out.push(Self { pwbt, ..*self });
+        }
+        for pwdb in self.pwdb.shrink() {
+            out.push(Self { pwdb, ..*self });
+        }
+        for pwup in self.pwup.shrink() {
+            out.push(Self { pwup, ..*self });
+        }
+        out
+    }
+}
+
+#[test]
+fn prop_ec_07a6_mask_0x30_preserves_unrelated_bits() {
+    let cfg = PropConfig::new(0xA107_A601_0000_0001, DEFAULT_PROP_CASES);
+    let ran = run_property(
+        cfg,
+        |rng| PairU8(rng.next_u8(), rng.next_u8()),
+        |&PairU8(initial, mode_idx)| {
+            let mode = ChargeMode07A6::from_index(mode_idx);
+            let next = rmw_charge_mode_07a6(initial, mode);
+
+            // Bits outside 0x30 (including BIT(3) touchpad LED) MUST be untouched.
+            if (initial & !mask::CHARGE_MODE_07A6) != (next & !mask::CHARGE_MODE_07A6) {
+                return Err(format!(
+                    "0x07A6 leaked bits outside 0x30: old=0x{initial:02X}, new=0x{next:02X}"
+                ));
+            }
+            if (next & mask::CHARGE_MODE_07A6) != mode.bits() {
+                return Err(format!(
+                    "0x07A6 mode bits mismatch: expected 0x{:02X}, got 0x{:02X}",
+                    mode.bits(),
+                    next & mask::CHARGE_MODE_07A6
+                ));
+            }
+            validate_charge_mode_07a6_transition(initial, next)
+                .map(|_| ())
+                .map_err(|e| format!("unexpected rejection: {e:?}"))?;
+
+            // Any write that flips BIT(3) (touchpad LED) must be rejected.
+            let leaked = next ^ mask::TOUCHPAD_LED_07A6;
+            if validate_charge_mode_07a6_transition(initial, leaked).is_ok() {
+                return Err(format!(
+                    "validator failed to reject touchpad BIT(3) flip: old=0x{initial:02X}, leaked=0x{leaked:02X}"
+                ));
+            }
+            Ok(())
+        },
+    )
+    .expect("0x07A6 property must hold across >= 512 cases");
+    assert!(ran >= 512);
+}
+
+#[test]
+fn prop_ec_07b9_charge_limit_0_or_20_to_100_and_no_bit7() {
+    let cfg = PropConfig::new(0xB907_B902_0000_0002, DEFAULT_PROP_CASES);
+    let ran = run_property(
+        cfg,
+        |rng| rng.next_u8(),
+        |&raw| {
+            let expected_valid = raw == 0
+                || ((limits::CHARGE_END_MIN_NONZERO..=limits::CHARGE_END_MAX).contains(&raw)
+                    && (raw & mask::CHARGE_CTRL_REACHED_BIT7) == 0);
+            let res = validate_charge_end_07b9(raw);
+            if res.is_ok() != expected_valid {
+                return Err(format!(
+                    "0x07B9 mismatch for raw=0x{raw:02X} ({raw}): expected_valid={expected_valid}, got={res:?}"
+                ));
+            }
+            Ok(())
+        },
+    )
+    .expect("0x07B9 property must hold across >= 512 cases");
+    assert!(ran >= 512);
+}
+
+#[test]
+fn prop_ec_07c5_bit4_thermal_disable_forbidden() {
+    let cfg = PropConfig::new(0xC507_C503_0000_0003, DEFAULT_PROP_CASES);
+    let ran = run_property(
+        cfg,
+        |rng| rng.next_u8(),
+        |&raw| {
+            let has_thermal_disable = (raw & mask::THERMAL_DISABLE_07C5_BIT4) != 0;
+            let res = validate_oem_byte5_07c5(raw);
+            if has_thermal_disable {
+                if res != Err(EcValidationError::ThermalDisableForbidden(raw)) {
+                    return Err(format!(
+                        "0x07C5 BIT(4) must be rejected for 0x{raw:02X}, got {res:?}"
+                    ));
+                }
+            } else if res != Ok(raw) {
+                return Err(format!(
+                    "0x07C5 without BIT(4) should pass for 0x{raw:02X}, got {res:?}"
+                ));
+            }
+            Ok(())
+        },
+    )
+    .expect("0x07C5 BIT(4) property must hold across >= 512 cases");
+    assert!(ran >= 512);
+}
+
+#[test]
+fn prop_ec_0743_ctgp_and_dynamic_boost_control() {
+    let cfg = PropConfig::new(0x4307_4304_0000_0004, DEFAULT_PROP_CASES);
+    let ran = run_property(
+        cfg,
+        |rng| PairU8(rng.next_u8(), rng.next_u8()),
+        |&PairU8(raw_reg, flags)| {
+            let enable = (flags & 1) != 0;
+            let ctgp_next = rmw_ctgp_only_0743(raw_reg, enable);
+            // Must never set reserved bits outside 0x07.
+            validate_ctgp_db_0743(ctgp_next)
+                .map_err(|e| format!("ctgp_next 0x{ctgp_next:02X} invalid: {e:?}"))?;
+            // When enabling cTGP-only, BIT(2) must be set and BIT(0) must be 0 (never 0x05).
+            if enable {
+                if (ctgp_next & mask::CTGP_LATCH_BIT2) == 0 {
+                    return Err(format!("cTGP enable did not set BIT(2): 0x{ctgp_next:02X}"));
+                }
+                if (ctgp_next & mask::DB_APPLY_BIT0) != 0 {
+                    return Err(format!(
+                        "cTGP-only must not set BIT(0) DB trigger: 0x{ctgp_next:02X}"
+                    ));
+                }
+            }
+            validate_ctgp_only_0743(raw_reg & mask::CTGP_DB_VALID_BITS, ctgp_next)
+                .map_err(|e| format!("ctgp-only validator failed: {e:?}"))?;
+
+            // Dynamic Boost RMW must set BIT(0) apply trigger and toggle BIT(1).
+            let db_next = rmw_dynamic_boost_0743(raw_reg, enable);
+            validate_ctgp_db_0743(db_next)
+                .map_err(|e| format!("db_next 0x{db_next:02X} invalid: {e:?}"))?;
+            if (db_next & mask::DB_APPLY_BIT0) == 0 {
+                return Err(format!("DB update missing BIT(0) trigger: 0x{db_next:02X}"));
+            }
+            let db_enabled = (db_next & mask::DB_ENABLE_BIT1) != 0;
+            if db_enabled != enable {
+                return Err(format!(
+                    "DB BIT(1) mismatch: expected {enable}, got 0x{db_next:02X}"
+                ));
+            }
+            Ok(())
+        },
+    )
+    .expect("0x0743 cTGP/DB property must hold across >= 512 cases");
+    assert!(ran >= 512);
+}
+
+#[test]
+fn prop_gpu_pwbt_pwdb_pwup_bounds() {
+    let cfg = PropConfig::new(0x9B70_DB05_0000_0005, DEFAULT_PROP_CASES);
+    let ran = run_property(
+        cfg,
+        |rng| GpuPowerTuple {
+            pwbt: rng.gen_inclusive_u16(0, 4096),
+            pwdb: rng.gen_inclusive_u16(0, 2048),
+            pwup: rng.next_u8(),
+        },
+        |t| {
+            let pwbt_ok = validate_pwbt_eighth_watts(t.pwbt).is_ok();
+            if pwbt_ok != (t.pwbt <= limits::PWBT_MAX_EIGHTH_WATTS) {
+                return Err(format!("PWBT bound mismatch for {}", t.pwbt));
+            }
+            let pwdb_ok = validate_pwdb_eighth_watts(t.pwdb).is_ok();
+            if pwdb_ok != (t.pwdb <= limits::PWDB_MAX_EIGHTH_WATTS) {
+                return Err(format!("PWDB bound mismatch for {}", t.pwdb));
+            }
+            let pwup_ok = validate_pwup(t.pwup).is_ok();
+            if pwup_ok != (t.pwup <= limits::PWUP_MAX_INDEX) {
+                return Err(format!("PWUP bound mismatch for {}", t.pwup));
+            }
+            Ok(())
+        },
+    )
+    .expect("PWBT/PWDB/PWUP property must hold across >= 512 cases");
+    assert!(ran >= 512);
+}
+
+#[test]
+fn prop_write_state_11_states_closed_and_no_false_rolled_back() {
+    assert_eq!(WriteState::ALL.len(), 11);
+
+    let cfg = PropConfig::new(0x57A7_E006_0000_0006, DEFAULT_PROP_CASES);
+    let mut visited_states = BTreeSet::new();
+
+    let ran = run_property(
+        cfg,
+        gen_op_sequence,
+        |ops| {
+            if ops.is_empty() { return Ok(()); }
+            let mut sm = WriteStateMachine::new();
+            visited_states.insert(sm.state);
+
+            let mut tainted_in_epoch = false;
+            for &op in ops {
+                let prev = sm.state;
+                let next = sm.apply(op);
+                visited_states.insert(next);
+                sm.check_invariants()?;
+
+                if next.is_uncertain_or_failed_compensation() {
+                    tainted_in_epoch = true;
+                }
+                if next == WriteState::RolledBack && tainted_in_epoch {
+                    return Err(format!(
+                        "RolledBack reached after uncertain/failed compensation (prev={prev:?}, op={op:?})"
+                    ));
+                }
+                // Clean reset or new transaction clears epoch taint.
+                if matches!(op, WriteOp::ResetSafeAuto | WriteOp::ThermalOverride)
+                    || (matches!(
+                        prev,
+                        WriteState::Idle | WriteState::Applied | WriteState::RolledBack | WriteState::SafeAuto
+                    ) && op == WriteOp::Dispatch
+                        && !sm.suspended)
+                    || (prev == WriteState::SafeAuto && op == WriteOp::Resume)
+                    || (next == WriteState::Applied || next == WriteState::SafeAuto)
+                {
+                    tainted_in_epoch = sm.epoch_uncertain_taint;
+                }
+            }
+            Ok(())
+        },
+    )
+    .expect("WriteState stateful property must hold across >= 512 sequences of 10..=50 ops");
+
+    assert!(ran >= 512);
+    // Confirm all 11 states are actually reached during randomized stateful execution.
+    assert_eq!(
+        visited_states.len(),
+        WriteState::ALL.len(),
+        "expected all 11 WriteState variants to be exercised, visited: {visited_states:?}"
+    );
+}
+
+#[test]
+fn prop_shrinking_minimizes_counterexample_deterministically() {
+    // Deliberately test a failing predicate on sequences of 10..=50 ops to verify shrinking
+    // reduces a long failing trace down to a minimal 1-op counterexample.
+    let cfg = PropConfig::new(0xDEAD_BEEF_0000_0001, DEFAULT_PROP_CASES);
+    let failure = run_property(cfg, gen_op_sequence, |ops| {
+        if ops.contains(&WriteOp::ThermalOverride) {
+            Err("intentional failure on ThermalOverride".to_string())
+        } else {
+            Ok(())
+        }
+    })
+    .expect_err("intentional failing property must fail and shrink");
+
+    assert!(failure.original_input.len() >= 10);
+    assert_eq!(failure.minimal_input, vec![WriteOp::ThermalOverride]);
+    assert!(failure.shrink_steps > 0);
+}
+
+#[test]
+fn prop_regression_file_replays_all_recorded_seeds() {
+    let raw = include_str!("../proptest-regressions/regressions.txt");
+    let seeds = parse_regression_seeds(raw);
+    assert!(
+        seeds.len() >= 7,
+        "expected at least 7 regression seeds, got {}",
+        seeds.len()
+    );
+
+    for (name, seed) in seeds {
+        let cfg = PropConfig::new(seed, DEFAULT_PROP_CASES);
+        let ran = run_property(cfg, gen_op_sequence, |ops| {
+            let mut sm = WriteStateMachine::new();
+            for &op in ops {
+                sm.apply(op);
+                sm.check_invariants()?;
+            }
+            Ok(())
+        })
+        .unwrap_or_else(|err| panic!("regression seed {name} (0x{seed:X}) failed: {err:?}"));
+        assert_eq!(ran, DEFAULT_PROP_CASES);
+    }
+}

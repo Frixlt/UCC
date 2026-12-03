@@ -628,7 +628,6 @@ impl Drop for UwccModule {
         let restore_ret = unsafe {
             uwcc_wmi_wake_all();
             uwcc_misc_deregister();
-            let ret = uwcc_acpi_restore_fan_auto();
             uwcc_hwmon_unregister();
             uwcc_acpi_exit();
             ret

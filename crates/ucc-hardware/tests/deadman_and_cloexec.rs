@@ -1,0 +1,271 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Tests for Phase 0a-Kernel & Windows Preview Safety:
+//! - `UwccHeartbeat` ABI size/alignment (`24` / `8`) and `UWCC_IOC_HEARTBEAT` (`0x09`)
+//! - `O_CLOEXEC` (`FD_CLOEXEC`) on opened descriptors and `dup()` descriptor isolation
+//! - Fail-closed dead-man behavior without `UWCC_FLAG_HAS_DEADMAN` or on `ENOTTY`
+//! - Windows preview `C03` / `M16.WIN-PREVIEW-SAFETY` fail-closed manual fan control
+
+use std::sync::Arc;
+use ucc_hardware::uwcc::uapi::{
+    MockUwccTransport, UwccHeartbeat, UwccTransport, UwccTransportWrite, UWCC_DEADMAN_DEFAULT_MS,
+    UWCC_DEADMAN_MAX_MS, UWCC_DEADMAN_MIN_MS, UWCC_FLAG_HAS_DEADMAN, UWCC_FLAG_HAS_EC,
+    UWCC_HB_CLAIM, UWCC_IOC_HEARTBEAT, UWCC_MAGIC, UWCC_NR_HEARTBEAT,
+};
+use ucc_hardware::windows_wmi::{
+    MockWmiEcTransport, WindowsWmiEcBackend, WmiPlatformLimits, WINDOWS_PREVIEW_FAN_FAIL_CLOSED_MSG,
+};
+use ucc_hardware::uwcc::{uwcc_ec_reg, RamFanCurve, UwccBackend};
+use ucc_hardware::{PlatformBackend, PlatformError};
+
+#[test]
+fn uwcc_heartbeat_abi_layout_and_ioctl_number() {
+    assert_eq!(std::mem::size_of::<UwccHeartbeat>(), 24);
+    assert_eq!(std::mem::align_of::<UwccHeartbeat>(), 8);
+
+    assert_eq!(UWCC_FLAG_HAS_DEADMAN, 1 << 9);
+    assert_eq!(UWCC_HB_CLAIM, 1 << 0);
+    assert_eq!(UWCC_DEADMAN_MIN_MS, 5000);
+    assert_eq!(UWCC_DEADMAN_MAX_MS, 30000);
+    assert_eq!(UWCC_DEADMAN_DEFAULT_MS, 15000);
+    assert_eq!(UWCC_NR_HEARTBEAT, 0x09);
+
+    // Linux ioctl encoding: dir[31:30] | size[29:16] | type[15:8] | nr[7:0]
+    let nr = (UWCC_IOC_HEARTBEAT & 0xFF) as u8;
+    let ty = ((UWCC_IOC_HEARTBEAT >> 8) & 0xFF) as u8;
+    let size = ((UWCC_IOC_HEARTBEAT >> 16) & 0x3FFF) as usize;
+    let dir = (UWCC_IOC_HEARTBEAT >> 30) & 0x3;
+
+    assert_eq!(nr, 0x09);
+    assert_eq!(ty, UWCC_MAGIC);
+    assert_eq!(size, 24);
+    assert_eq!(dir, 1, "UWCC_IOC_HEARTBEAT must be _IOW (dir == 1)");
+}
+
+#[cfg(unix)]
+#[test]
+fn open_with_cloexec_sets_fd_cloexec_and_dup_preserves_original_control() {
+    use nix::libc;
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    use tempfile::NamedTempFile;
+    use ucc_hardware::uwcc::uapi::UwccDevice;
+
+    let tmp = NamedTempFile::new().expect("create temp file");
+
+    // 1. Direct OpenOptions with O_CLOEXEC sets FD_CLOEXEC.
+    let raw_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(tmp.path())
+        .expect("open temp file with O_CLOEXEC");
+    let raw_flags = unsafe { libc::fcntl(raw_file.as_raw_fd(), libc::F_GETFD) };
+    assert!(raw_flags >= 0, "fcntl(F_GETFD) must succeed");
+    assert_ne!(
+        raw_flags & libc::FD_CLOEXEC,
+        0,
+        "OpenOptions with O_CLOEXEC must set FD_CLOEXEC"
+    );
+
+    // 2. UwccDevice::open sets FD_CLOEXEC on its file descriptor.
+    let dev = UwccDevice::open(tmp.path()).expect("open UwccDevice on temp file");
+    let dev_fd = dev.as_raw_fd();
+    let dev_flags = unsafe { libc::fcntl(dev_fd, libc::F_GETFD) };
+    assert!(dev_flags >= 0, "fcntl(F_GETFD) on UwccDevice must succeed");
+    assert_ne!(
+        dev_flags & libc::FD_CLOEXEC,
+        0,
+        "UwccDevice::open must set FD_CLOEXEC"
+    );
+
+    // 3. dup() creates a descriptor without FD_CLOEXEC without clearing FD_CLOEXEC on the original.
+    let dup_fd = unsafe { libc::dup(dev_fd) };
+    assert!(dup_fd >= 0, "dup() must succeed");
+    let dup_flags = unsafe { libc::fcntl(dup_fd, libc::F_GETFD) };
+    assert!(dup_flags >= 0, "fcntl(F_GETFD) on dup fd must succeed");
+    assert_eq!(
+        dup_flags & libc::FD_CLOEXEC,
+        0,
+        "POSIX dup() clears FD_CLOEXEC only on the duplicated descriptor"
+    );
+
+    let orig_flags_after_dup = unsafe { libc::fcntl(dev_fd, libc::F_GETFD) };
+    assert!(orig_flags_after_dup >= 0);
+    assert_ne!(
+        orig_flags_after_dup & libc::FD_CLOEXEC,
+        0,
+        "dup() must not disturb FD_CLOEXEC control on the original descriptor"
+    );
+
+    let close_rc = unsafe { libc::close(dup_fd) };
+    assert_eq!(close_rc, 0, "closing dup_fd must succeed");
+}
+
+#[test]
+fn deadman_fails_closed_without_capability_flag_or_on_enotty() {
+    // 1. Missing UWCC_FLAG_HAS_DEADMAN -> fail-closed.
+    let transport = MockUwccTransport::new();
+    let mut info = transport.get_info().expect("get_info");
+    info.flags = UWCC_FLAG_HAS_EC; // explicitly omit UWCC_FLAG_HAS_DEADMAN
+    transport.set_info(info);
+
+    assert!(!transport.has_deadman());
+    assert!(matches!(
+        transport.claim_fan_owner(1, UWCC_DEADMAN_DEFAULT_MS),
+        Err(PlatformError::Unsupported(_))
+    ));
+    assert!(matches!(
+        transport.send_fan_heartbeat(1, 1, UWCC_DEADMAN_DEFAULT_MS),
+        Err(PlatformError::Unsupported(_))
+    ));
+    assert!(
+        transport.journal().is_empty(),
+        "no heartbeat ioctl should be emitted when UWCC_FLAG_HAS_DEADMAN is absent"
+    );
+
+    // 2. Kernel advertises flag, but ioctl returns ENOTTY -> fail-closed Unsupported.
+    let enotty_transport = MockUwccTransport::new();
+    assert!(enotty_transport.has_deadman());
+    enotty_transport.set_fail_heartbeat_enotty(true);
+    assert!(matches!(
+        enotty_transport.claim_fan_owner(7, UWCC_DEADMAN_DEFAULT_MS),
+        Err(PlatformError::Unsupported(_))
+    ));
+    assert!(matches!(
+        enotty_transport.send_fan_heartbeat(2, 7, UWCC_DEADMAN_DEFAULT_MS),
+        Err(PlatformError::Unsupported(_))
+    ));
+
+    // 3. Valid dead-man claim + heartbeat + timeout bounds enforcement.
+    enotty_transport.set_fail_heartbeat_enotty(false);
+    enotty_transport
+        .claim_fan_owner(42, UWCC_DEADMAN_DEFAULT_MS)
+        .expect("claim_fan_owner should succeed");
+    enotty_transport
+        .send_fan_heartbeat(1, 42, UWCC_DEADMAN_MIN_MS)
+        .expect("send_fan_heartbeat should succeed");
+    assert!(matches!(
+        enotty_transport.claim_fan_owner(42, UWCC_DEADMAN_MIN_MS - 1),
+        Err(PlatformError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        enotty_transport.send_fan_heartbeat(2, 42, UWCC_DEADMAN_MAX_MS + 1),
+        Err(PlatformError::InvalidArgument(_))
+    ));
+
+    let journal = enotty_transport.journal();
+    assert_eq!(
+        journal,
+        vec![
+            UwccTransportWrite::Heartbeat(UwccHeartbeat {
+                seq: 0,
+                owner_generation: 42,
+                timeout_ms: UWCC_DEADMAN_DEFAULT_MS,
+                flags: UWCC_HB_CLAIM,
+            }),
+            UwccTransportWrite::Heartbeat(UwccHeartbeat {
+                seq: 1,
+                owner_generation: 42,
+                timeout_ms: UWCC_DEADMAN_MIN_MS,
+                flags: 0,
+            }),
+        ]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn real_uwcc_device_on_regular_file_fails_closed_on_enotty() {
+    use tempfile::NamedTempFile;
+    use ucc_hardware::uwcc::uapi::UwccDevice;
+
+    let tmp = NamedTempFile::new().expect("temp file");
+    let dev = UwccDevice::open(tmp.path()).expect("open temp file as UwccDevice");
+
+    // ioctl(UWCC_IOC_GET_INFO) on a regular file returns ENOTTY -> has_deadman() == false.
+    assert!(!dev.has_deadman());
+    assert!(matches!(
+        dev.claim_fan_owner(1, UWCC_DEADMAN_DEFAULT_MS),
+        Err(PlatformError::Unsupported(_))
+    ));
+    assert!(matches!(
+        dev.send_fan_heartbeat(1, 1, UWCC_DEADMAN_DEFAULT_MS),
+        Err(PlatformError::Unsupported(_))
+    ));
+    // Direct heartbeat ioctl on a regular file returns ENOTTY -> mapped to PlatformError::Unsupported.
+    assert!(matches!(
+        dev.heartbeat(UwccHeartbeat {
+            seq: 1,
+            owner_generation: 1,
+            timeout_ms: UWCC_DEADMAN_DEFAULT_MS,
+            flags: 0,
+        }),
+        Err(PlatformError::Unsupported(_))
+    ));
+}
+
+#[test]
+fn windows_wmi_preview_manual_fan_control_is_fail_closed() {
+    let transport = Arc::new(MockWmiEcTransport::new(true));
+    let backend =
+        WindowsWmiEcBackend::new(Arc::clone(&transport) as _, WmiPlatformLimits::default());
+
+    assert!(
+        !backend.capabilities().device.fan_control,
+        "C03 / M16.WIN-PREVIEW-SAFETY: fan_control capability must be false in preview"
+    );
+
+    for (fan_idx, pct) in [(0usize, 50u8), (1usize, 80u8)] {
+        let err = backend
+            .set_fan_speed_percent(fan_idx, pct)
+            .expect_err("manual fan write must fail closed in Windows preview");
+        assert!(
+            matches!(err, PlatformError::Unsupported(msg) if msg == WINDOWS_PREVIEW_FAN_FAIL_CLOSED_MSG && msg.contains("KMDF") && msg.contains("G-WIN-FAN")),
+            "expected fail-closed Unsupported error citing KMDF / G-WIN-FAN, got {err:?}"
+        );
+    }
+
+    assert!(
+        transport.ops().is_empty(),
+        "fail-closed manual fan write must not issue any EC WMI writes"
+    );
+}
+
+#[test]
+fn uwcc_backend_fails_closed_when_deadman_flag_absent() {
+    let transport = Arc::new(MockUwccTransport::chassis_0x1a_default());
+    transport.set_reg(
+        uwcc_ec_reg::FAN_CTRL_CAPS,
+        uwcc_ec_reg::FAN_CTRL_CAPS_RAMFAN15_BIT,
+    );
+    let mut info = transport.get_info().expect("get_info");
+    info.flags &= !UWCC_FLAG_HAS_DEADMAN;
+    transport.set_info(info);
+
+    let backend = UwccBackend::new(Arc::clone(&transport) as _, None, None);
+    let journal_before = transport.journal().len();
+
+    assert!(
+        !backend.capabilities().device.fan_control,
+        "UwccBackend must report fan_control == false when UWCC_FLAG_HAS_DEADMAN is absent"
+    );
+    assert!(
+        !backend.capabilities().device.fans_off_available,
+        "UwccBackend must report fans_off_available == false when UWCC_FLAG_HAS_DEADMAN is absent"
+    );
+    assert!(matches!(
+        backend.set_fan_speed_percent(0, 50),
+        Err(PlatformError::Unsupported(_))
+    ));
+    let curve = RamFanCurve::balanced_default();
+    assert!(matches!(
+        backend.apply_ramfan_curve(&curve),
+        Err(PlatformError::Unsupported(_))
+    ));
+    assert_eq!(
+        transport.journal().len(),
+        journal_before,
+        "fail-closed UwccBackend fan writes must not issue any EC or heartbeat writes"
+    );
+}
