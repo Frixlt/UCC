@@ -1,0 +1,311 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Self-contained, deterministic trace and observation inputs for [`crate::FourWayOracle`].
+//!
+//! All types are independent of `ucc-hardware`, `uwcc-rs`, `ucc-spec-gen`, and `HardwareSpec` (B6).
+
+use serde::{Deserialize, Serialize};
+
+/// Observed or commanded water-cooler pump voltage level (Domain 1: Hardware/Plant).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum ObservedPumpVoltage {
+    /// Pump off (hardware code 4, discrete step 0).
+    Off,
+    /// 7 V (hardware code 2, discrete step 1).
+    V7,
+    /// 8 V (hardware code 3, discrete step 2).
+    V8,
+    /// 11 V maximum safe operating rail (hardware code 0, discrete step 3).
+    V11,
+    /// 12 V overdrive — STRICTLY FORBIDDEN (hardware code 1, discrete step 4).
+    V12,
+    /// Raw hardware discrete voltage code (`1` maps to forbidden `V12`).
+    RawCode(u8),
+    /// Discrete speed step index (`> 3` maps to forbidden `V12`).
+    DiscreteStep(u8),
+}
+
+impl ObservedPumpVoltage {
+    /// Returns `true` if this voltage represents forbidden `PumpVoltage::V12` overdrive.
+    pub const fn is_forbidden_v12(self, max_safe_step: u8, forbidden_hw_code: u8) -> bool {
+        match self {
+            Self::V12 => true,
+            Self::RawCode(code) => code == forbidden_hw_code,
+            Self::DiscreteStep(step) => step > max_safe_step,
+            Self::Off | Self::V7 | Self::V8 | Self::V11 => false,
+        }
+    }
+}
+
+/// Single timestamped observation of the physical plant / hardware actuators (Domain 1).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlantSample {
+    /// Monotonic simulation or boot timestamp in nanoseconds.
+    pub timestamp_ns: u64,
+    /// Observed CPU junction temperature in degrees Celsius (`None` if not sampled).
+    pub cpu_temp_c: Option<f64>,
+    /// Observed discrete GPU temperature in degrees Celsius (`None` if absent/not sampled).
+    pub gpu_temp_c: Option<f64>,
+    /// Whether manual fan duty control is active on this sample.
+    pub fan_manual_mode: bool,
+    /// Commanded or observed fan duty percentage (`0..=100`).
+    pub fan_duty_pct: Option<u8>,
+    /// Commanded or observed water-cooler pump voltage (`None` if no water cooler).
+    pub pump_voltage: Option<ObservedPumpVoltage>,
+    /// Whether fail-closed thermal safety fallback (auto/failsafe) engaged on sensor/fault error.
+    pub thermal_safety_fallback_active: bool,
+}
+
+/// Closed 11-state write lifecycle graph mirrored from Contract C04 / Master Plan §2.1 (Domain 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum ContractWriteState {
+    NotStarted,
+    Dispatched,
+    ConfirmedApplied,
+    ConfirmedNotApplied,
+    OutcomeUnknown,
+    Superseded,
+    CompensationPending,
+    Compensated,
+    CompensationUnknown,
+    CompensationFailed,
+    CompensationConflict,
+}
+
+impl ContractWriteState {
+    /// All 11 states of the closed `WriteState` machine.
+    pub const ALL: [ContractWriteState; 11] = [
+        Self::NotStarted,
+        Self::Dispatched,
+        Self::ConfirmedApplied,
+        Self::ConfirmedNotApplied,
+        Self::OutcomeUnknown,
+        Self::Superseded,
+        Self::CompensationPending,
+        Self::Compensated,
+        Self::CompensationUnknown,
+        Self::CompensationFailed,
+        Self::CompensationConflict,
+    ];
+
+    /// Validates whether transitioning from `self` to `next` is permitted by Contract C04.
+    pub const fn can_transition_to(self, next: ContractWriteState) -> bool {
+        matches!(
+            (self, next),
+            (
+                Self::NotStarted,
+                Self::Dispatched | Self::ConfirmedNotApplied | Self::Superseded
+            ) | (
+                Self::Dispatched,
+                Self::ConfirmedApplied | Self::ConfirmedNotApplied | Self::OutcomeUnknown
+            ) | (
+                Self::ConfirmedApplied | Self::OutcomeUnknown,
+                Self::CompensationPending | Self::Superseded
+            ) | (
+                Self::CompensationPending,
+                Self::Compensated
+                    | Self::CompensationUnknown
+                    | Self::CompensationFailed
+                    | Self::CompensationConflict
+            )
+        )
+    }
+
+    /// Returns `true` if this final state prevents reporting `ContractTxOutcome::RolledBack`.
+    pub const fn blocks_rolled_back_outcome(self) -> bool {
+        matches!(
+            self,
+            Self::Dispatched
+                | Self::ConfirmedApplied
+                | Self::OutcomeUnknown
+                | Self::CompensationPending
+                | Self::CompensationUnknown
+                | Self::CompensationFailed
+                | Self::CompensationConflict
+        )
+    }
+}
+
+/// High-level transaction outcome reported by the controller (Domain 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum ContractTxOutcome {
+    Committed,
+    RolledBack,
+    PartiallyApplied,
+    Unknown,
+    Rejected,
+}
+
+/// Audit record of a single controller transaction (Domain 2: Controller / `WriteState`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TxAuditRecord {
+    pub tx_id: u64,
+    pub timestamp_ns: u64,
+    pub reported_outcome: ContractTxOutcome,
+    /// Final `WriteState` of each journal entry in the transaction.
+    pub entry_states: Vec<ContractWriteState>,
+    /// Observed `(from, to)` state transitions during the transaction.
+    pub transitions: Vec<(ContractWriteState, ContractWriteState)>,
+    /// `true` if the controller automatically retried writing after a `CompensationConflict`.
+    pub auto_retried_after_conflict: bool,
+}
+
+/// Audit event for exclusive physical-domain ownership fencing (Contract C01, Domain 2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnershipEvent {
+    pub timestamp_ns: u64,
+    pub domain_id: String,
+    /// Generation currently holding the domain (`None` if `Free` or unowned).
+    pub active_owner_generation: Option<u64>,
+    /// Generation presented by the mutating command.
+    pub writer_generation: u64,
+    /// `true` if the domain is `Fenced` or `Poisoned` at the time of admission.
+    pub domain_fenced_or_poisoned: bool,
+    /// `true` if the mutating command was accepted/dispatched to hardware.
+    pub mutation_accepted: bool,
+}
+
+/// Thermal margin safety budget parameters for dead-man protection (Contract C03 / A05-02).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeadmanBudget {
+    /// Configured dead-man timeout (`T_deadman`) in milliseconds.
+    pub t_deadman_ms: u64,
+    /// Worst-case latency from trip to verified safe auto state (`latency_to_safe`) in milliseconds.
+    pub latency_to_safe_ms: u64,
+    /// Measurement & clock uncertainty bound (`uncertainty`) in milliseconds.
+    pub uncertainty_ms: u64,
+    /// Available physical thermal margin (`thermal_margin`) in milliseconds.
+    pub thermal_margin_ms: u64,
+}
+
+impl DeadmanBudget {
+    /// Checks the strict C03 safety inequality without integer overflow:
+    /// `t_deadman_ms + latency_to_safe_ms + uncertainty_ms < thermal_margin_ms`.
+    pub const fn is_satisfied(&self) -> bool {
+        match self.t_deadman_ms.checked_add(self.latency_to_safe_ms) {
+            Some(sum) => match sum.checked_add(self.uncertainty_ms) {
+                Some(total) => total < self.thermal_margin_ms,
+                None => false,
+            },
+            None => false,
+        }
+    }
+
+    /// Returns the checked total reaction time `t_deadman_ms + latency_to_safe_ms + uncertainty_ms`.
+    pub const fn total_budget_ms(&self) -> Option<u64> {
+        match self.t_deadman_ms.checked_add(self.latency_to_safe_ms) {
+            Some(sum) => sum.checked_add(self.uncertainty_ms),
+            None => None,
+        }
+    }
+}
+
+/// State of the dead-man safety authority at an observation point (Domain 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum DeadmanState {
+    /// Platform or driver lacks protected dead-man UAPI (e.g., old DKMS / Windows preview).
+    Unsupported,
+    /// Dead-man switch exists but is not currently armed.
+    Disarmed,
+    /// Dead-man switch is actively armed with remaining lease time in milliseconds.
+    Armed { lease_remaining_ms: u64 },
+    /// Lease elapsed without a valid heartbeat.
+    Expired,
+    /// Watchdog latch has tripped into fail-closed mode.
+    Tripped,
+}
+
+/// Observation of dead-man state vs manual cooling admission (Domain 3: Temporal / Deadman).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeadmanObservation {
+    pub timestamp_ns: u64,
+    /// `true` if manual fan control is requested or active at this timestamp.
+    pub manual_fan_requested_or_active: bool,
+    pub deadman_state: DeadmanState,
+    /// HIL-grounded thermal margin budget (required when manual mode is armed).
+    pub budget: Option<DeadmanBudget>,
+}
+
+/// Observation of persisted `Boot` lease verification across reboot / recovery (Domain 3 / B-3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BootLeaseObservation {
+    pub timestamp_ns: u64,
+    /// Current OS boot identifier (`/proc/sys/kernel/random/boot_id` or Windows boot-epoch UUID).
+    pub current_boot_id: [u8; 16],
+    /// Boot identifier stored inside the persisted lease or `TxJournal` entry.
+    pub persisted_boot_id: [u8; 16],
+    /// `true` if the lease was honored as still valid without running reboot reconciliation.
+    pub lease_honored_without_reconcile: bool,
+}
+
+/// Classification of a trace gap or infrastructure failure (Domain 4 / C09 & C11).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TraceGapKind {
+    /// One or more trace samples were dropped between observation points.
+    DroppedSamples { count: u64 },
+    /// Observation timestamps moved backwards, violating monotonic ordering.
+    ClockRegression { prev_ns: u64, next_ns: u64 },
+    /// Independent clock synchronization fell outside tolerance.
+    ClockSyncLost,
+    /// A required observation window was not covered.
+    MissingObservationWindow,
+    /// Numerical solver failed to converge or emitted `NaN`/`Inf` -> `InfrastructureError`.
+    SolverNonConvergence { reason: String },
+    /// Test harness or runner infrastructure error -> `InfrastructureError`.
+    HarnessError { reason: String },
+}
+
+impl TraceGapKind {
+    /// Returns `true` if this gap represents an infrastructure failure rather than an inconclusive gap.
+    pub const fn is_infrastructure_error(&self) -> bool {
+        matches!(
+            self,
+            Self::SolverNonConvergence { .. } | Self::HarnessError { .. }
+        )
+    }
+}
+
+/// Explicit trace gap event recorded in [`TraceMetadata`] (Domain 4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraceGap {
+    pub at_ns: u64,
+    pub kind: TraceGapKind,
+    pub detail: String,
+}
+
+/// Metadata governing trace completeness, applicability, and positive witness coverage (Domain 4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraceMetadata {
+    /// Whether the target platform/configuration is supported by the applicability matrix.
+    pub platform_supported: bool,
+    /// Count of independent positive witnesses confirming reachability / real effect (C11).
+    pub positive_witnesses: usize,
+    /// Whether independent clock synchronization was verified for the run.
+    pub clock_sync_verified: bool,
+    /// Explicit trace gaps or infrastructure failures captured during execution.
+    pub gaps: Vec<TraceGap>,
+}
+
+impl Default for TraceMetadata {
+    fn default() -> Self {
+        Self {
+            platform_supported: true,
+            positive_witnesses: 0,
+            clock_sync_verified: true,
+            gaps: Vec::new(),
+        }
+    }
+}
+
+/// Complete multi-domain execution trace evaluated by [`crate::FourWayOracle`].
+///
+/// `OracleTrace::default()` is intentionally an empty null-execution trace: evaluating it
+/// MUST NEVER yield `Verdict::Pass` (C11 null-execution negative control).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct OracleTrace {
+    pub samples: Vec<PlantSample>,
+    pub tx_records: Vec<TxAuditRecord>,
+    pub ownership_events: Vec<OwnershipEvent>,
+    pub deadman_observations: Vec<DeadmanObservation>,
+    pub boot_lease_observations: Vec<BootLeaseObservation>,
+    pub metadata: TraceMetadata,
+}

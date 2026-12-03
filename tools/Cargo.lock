@@ -120,6 +120,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ucc-safety-contract"
+version = "1.1.0-pre.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "ucc-sim-runtime"
 version = "1.1.0-pre.1"
 dependencies = [

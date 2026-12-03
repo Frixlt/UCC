@@ -1,0 +1,21 @@
+[package]
+name = "ucc-safety-contract"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+description = "Epistemically isolated Independent Safety Contract & 4-Way Oracle (B6 / C11 / G-ORACLE)"
+
+[lints]
+workspace = true
+
+# CRITICAL B6 / C11 EPISTEMIC BOUNDARY:
+# This crate MUST have ZERO dependencies on `ucc-hardware`, `uwcc-rs`,
+# `ucc-spec-gen`, or `HardwareSpec`. Only pure offline workspace utilities
+# (`serde`, `serde_json`, `thiserror`) are permitted.
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
