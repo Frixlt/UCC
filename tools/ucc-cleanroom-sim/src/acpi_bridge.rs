@@ -5,12 +5,20 @@
 //! - `smrw(op, addr, val)` & `smrw_raw(buf)`: Smart APC table access with
 //!   `AE_AML_BUFFER_LIMIT` enforcement on under-sized (`< 16`) or over-sized buffers
 //! - `pwup(level)`: Liquid-cooler power-up level (`0..=7`) updating `0x07C7 BIT(4:2)`
-//! - `trigger_q_event(q_code)`: `_Qxx` query dispatch emitting WMI `ABBC0F72` events
+//! - `trigger_q_event(q_code)`: `_Qxx` query dispatch (`0x10`, `0x11`, `0x40`, `0x66`,
+//!   `0xA7`, `0xAB`, `0xAC`, `0xB0`, `0xC8`) emitting deterministic timestamped WMI events
+//! - Full WMI event queue supporting both `ABBC0F6F` (method/command GUID) and
+//!   `ABBC0F72` (event notification GUID) with deterministic `boot_ns` & monotonic `seq`.
 
 use std::fmt;
 
-use crate::it5571::{It5571Error, Xram, XRAM_REG_PWUP_APPLIED, XRAM_REG_WMI_EVENT_CODE};
+use crate::it5571::{
+    ActuatorChange, It5571Error, TimestampedActuatorEvent, Xram, XRAM_REG_PWUP_APPLIED,
+    XRAM_REG_WMI_EVENT_CODE,
+};
 
+/// WMI method/command GUID exposed by the `INOU0000` / `WMID` bridge (`AcpiTest_MULong`).
+pub const WMI_EVENT_GUID_ABBC0F6F: &str = "ABBC0F6F-8EA1-11D1-00A0-C90629100000";
 /// WMI event GUID emitted by the `INOU0000` / `WMID` bridge (`AcpiTest_EventULong`).
 pub const WMI_EVENT_GUID_ABBC0F72: &str = "ABBC0F72-8EA1-11D1-00A0-C90629100000";
 
@@ -32,14 +40,22 @@ pub const PWUP_MAX_LEVEL: u8 = 7;
 /// EC XRAM register carrying LC boost flag (`BIT(1)`) and PWUP level (`BIT(4:2)`).
 pub const EC_ADDR_PWUP_STATUS: u16 = 0x07C7;
 
-/// WMI event code: DC adapter state changed.
+/// WMI event code: touchpad / Fn hotkey query (`_QA7`).
+pub const WMI_EVENT_TOUCHPAD_TOGGLE: u32 = 0x00A7;
+/// WMI event code: DC/AC adapter state changed (`_Q10` / `_QAB`).
 pub const WMI_EVENT_DC_ADAPTER_CHANGED: u32 = 0x00AB;
-/// WMI event code: battery alert.
+/// WMI event code: fan boost toggle (`_QAC`).
+pub const WMI_EVENT_FAN_BOOST_TOGGLE: u32 = 0x00AC;
+/// WMI event code: battery alert (`_Q11`).
 pub const WMI_EVENT_BATTERY_ALERT: u32 = 0x00AE;
-/// WMI event code: EC safety/thermal event.
+/// WMI event code: hardware mode-switch hotkey (`_QB0`).
+pub const WMI_EVENT_MODE_HOTKEY: u32 = 0x00B0;
+/// WMI event code: EC safety/thermal event (`_Q66`).
 pub const WMI_EVENT_SAFETY: u32 = 0x00BB;
-/// WMI event code: hardware OC / PWUP level change (`EV_HWOC`).
+/// WMI event code: hardware OC / PWUP level change (`_Q40` / `EV_HWOC`).
 pub const WMI_EVENT_HWOC: u32 = 0x00C2;
+/// WMI event code: EC power-budget / thermal telemetry notification (`_QC8`).
+pub const WMI_EVENT_POWER_BUDGET_CHANGE: u32 = 0x00C8;
 
 /// Clean-room ACPI/AML bridge error type.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +76,8 @@ pub enum AcpiError {
     InvalidSmrwAddress { addr: u8, table_len: usize },
     /// Unmapped `_Qxx` query code (fail-closed).
     UnknownQEvent { q_code: u8 },
+    /// Unrecognized WMI GUID (only `ABBC0F6F` and `ABBC0F72` are supported).
+    UnsupportedWmiGuid { guid: String },
 }
 
 impl fmt::Display for AcpiError {
@@ -81,10 +99,16 @@ impl fmt::Display for AcpiError {
                 write!(f, "invalid SMRW operation 0x{op:02X}")
             }
             Self::InvalidSmrwAddress { addr, table_len } => {
-                write!(f, "SMRW address {addr} out of bounds for table len {table_len}")
+                write!(
+                    f,
+                    "SMRW address {addr} out of bounds for table len {table_len}"
+                )
             }
             Self::UnknownQEvent { q_code } => {
                 write!(f, "unknown EC query event _Q{q_code:02X}")
+            }
+            Self::UnsupportedWmiGuid { guid } => {
+                write!(f, "unsupported WMI GUID '{guid}'")
             }
         }
     }
@@ -98,10 +122,11 @@ impl From<It5571Error> for AcpiError {
     }
 }
 
-/// WMI notification emitted over GUID `ABBC0F72-8EA1-11D1-00A0-C90629100000`.
+/// Deterministic WMI event emitted over GUID `ABBC0F6F` or `ABBC0F72`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WmiEvent {
     pub guid: &'static str,
+    pub seq: u64,
     pub boot_ns: u64,
     pub q_code: u8,
     pub event_code: u32,
@@ -115,6 +140,7 @@ pub struct Inou0000AcpiBridge {
     pwup_level: u8,
     buffer_limit: usize,
     boot_ns: u64,
+    next_event_seq: u64,
     wmi_events: Vec<WmiEvent>,
 }
 
@@ -145,6 +171,7 @@ impl Inou0000AcpiBridge {
             pwup_level: 0,
             buffer_limit: SMRW_MAX_BUFFER_LEN,
             boot_ns: 0,
+            next_event_seq: 0,
             wmi_events: Vec::new(),
         }
     }
@@ -176,13 +203,23 @@ impl Inou0000AcpiBridge {
         self.pwup_level
     }
 
-    /// Returns all accumulated WMI `ABBC0F72` events without draining them.
+    /// Returns all accumulated WMI (`ABBC0F6F` + `ABBC0F72`) events without draining them.
     #[must_use]
     pub fn wmi_events(&self) -> &[WmiEvent] {
         &self.wmi_events
     }
 
-    /// Drains and returns all queued WMI `ABBC0F72` events.
+    /// Returns all accumulated WMI events matching the requested `guid` without draining.
+    #[must_use]
+    pub fn wmi_events_for_guid(&self, guid: &str) -> Vec<WmiEvent> {
+        self.wmi_events
+            .iter()
+            .copied()
+            .filter(|ev| ev.guid == guid)
+            .collect()
+    }
+
+    /// Drains and returns all queued WMI events in deterministic `(boot_ns, seq)` order.
     pub fn drain_wmi_events(&mut self) -> Vec<WmiEvent> {
         std::mem::take(&mut self.wmi_events)
     }
@@ -272,23 +309,102 @@ impl Inou0000AcpiBridge {
         Ok(level)
     }
 
+    /// Maps an EC `_Qxx` query code to its canonical Uniwill WMI event code.
+    #[must_use]
+    pub const fn map_q_code(q_code: u8) -> Option<u32> {
+        match q_code {
+            0x10 | 0xAB => Some(WMI_EVENT_DC_ADAPTER_CHANGED),
+            0x11 => Some(WMI_EVENT_BATTERY_ALERT),
+            0x40 => Some(WMI_EVENT_HWOC),
+            0x66 => Some(WMI_EVENT_SAFETY),
+            0xA7 => Some(WMI_EVENT_TOUCHPAD_TOGGLE),
+            0xAC => Some(WMI_EVENT_FAN_BOOST_TOGGLE),
+            0xB0 => Some(WMI_EVENT_MODE_HOTKEY),
+            0xC8 => Some(WMI_EVENT_POWER_BUDGET_CHANGE),
+            _ => None,
+        }
+    }
+
     /// Dispatches an EC `_Qxx` query event, latches its code in XRAM, and emits a WMI
     /// `ABBC0F72` event. Fails closed on unmapped query codes.
     pub fn trigger_q_event(&mut self, q_code: u8) -> Result<WmiEvent, AcpiError> {
-        let event_code = match q_code {
-            0x10 => WMI_EVENT_DC_ADAPTER_CHANGED,
-            0x11 => WMI_EVENT_BATTERY_ALERT,
-            0x40 => WMI_EVENT_HWOC,
-            0x66 => WMI_EVENT_SAFETY,
-            _ => return Err(AcpiError::UnknownQEvent { q_code }),
-        };
+        let event_code = Self::map_q_code(q_code).ok_or(AcpiError::UnknownQEvent { q_code })?;
 
         let _ = self
             .xram
             .write(XRAM_REG_WMI_EVENT_CODE, (event_code & 0xFF) as u8)?;
+        self.push_wmi_event(WMI_EVENT_GUID_ABBC0F72, self.boot_ns, q_code, event_code)
+    }
+
+    /// Emits a deterministic WMI `ABBC0F6F` (`AcpiTest_MULong`) command/response event.
+    pub fn invoke_wmi_abbc0f6f(&mut self, command_code: u32) -> Result<WmiEvent, AcpiError> {
+        let _ = self
+            .xram
+            .write(XRAM_REG_WMI_EVENT_CODE, (command_code & 0xFF) as u8)?;
+        self.push_wmi_event(
+            WMI_EVENT_GUID_ABBC0F6F,
+            self.boot_ns,
+            (command_code & 0xFF) as u8,
+            command_code,
+        )
+    }
+
+    /// Enqueues an explicit WMI event on either `ABBC0F6F` or `ABBC0F72` (fail-closed on other GUIDs).
+    pub fn enqueue_wmi_event(
+        &mut self,
+        guid: &str,
+        boot_ns: u64,
+        q_code: u8,
+        event_code: u32,
+    ) -> Result<WmiEvent, AcpiError> {
+        let canonical = match guid {
+            WMI_EVENT_GUID_ABBC0F6F => WMI_EVENT_GUID_ABBC0F6F,
+            WMI_EVENT_GUID_ABBC0F72 => WMI_EVENT_GUID_ABBC0F72,
+            _ => {
+                return Err(AcpiError::UnsupportedWmiGuid {
+                    guid: guid.to_string(),
+                });
+            }
+        };
+        self.push_wmi_event(canonical, boot_ns, q_code, event_code)
+    }
+
+    /// Translates `WmiEventLatch` items from EC [`TimestampedActuatorEvent`] streams into
+    /// timestamped `ABBC0F72` WMI queue entries (preserving exact `boot_ns` causality).
+    pub fn ingest_actuator_events(
+        &mut self,
+        events: &[TimestampedActuatorEvent],
+    ) -> Result<Vec<WmiEvent>, AcpiError> {
+        let mut emitted = Vec::new();
+        for ev in events {
+            if let ActuatorChange::WmiEventLatch { code } = ev.change {
+                let q_code = if code == 0xBB { 0x66 } else { code };
+                let _ = self.xram.write(XRAM_REG_WMI_EVENT_CODE, code)?;
+                let wmi = self.push_wmi_event(
+                    WMI_EVENT_GUID_ABBC0F72,
+                    ev.boot_ns,
+                    q_code,
+                    u32::from(code),
+                )?;
+                emitted.push(wmi);
+            }
+        }
+        Ok(emitted)
+    }
+
+    fn push_wmi_event(
+        &mut self,
+        guid: &'static str,
+        boot_ns: u64,
+        q_code: u8,
+        event_code: u32,
+    ) -> Result<WmiEvent, AcpiError> {
+        let seq = self.next_event_seq;
+        self.next_event_seq = self.next_event_seq.saturating_add(1);
         let event = WmiEvent {
-            guid: WMI_EVENT_GUID_ABBC0F72,
-            boot_ns: self.boot_ns,
+            guid,
+            seq,
+            boot_ns,
             q_code,
             event_code,
         };
@@ -306,7 +422,8 @@ mod tests {
     #[test]
     fn cleanroom_asl_stub_has_required_methods_and_no_vendor_headers() {
         for required in [
-            "INOU0000", "ECRR", "ECRW", "SMRW", "PWUP", "_Q10", "_Q40", "_Q66", "ABBC0F72",
+            "INOU0000", "ECRR", "ECRW", "SMRW", "PWUP", "_Q10", "_Q40", "_Q66", "_QA7", "_QAB",
+            "_QAC", "_QB0", "_QC8", "ABBC0F6F", "ABBC0F72",
         ] {
             assert!(
                 INOU_ASL_STUB.contains(required),
@@ -394,6 +511,7 @@ mod tests {
         let events = bridge.drain_wmi_events();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].guid, WMI_EVENT_GUID_ABBC0F72);
+        assert_eq!(events[0].seq, 0);
         assert_eq!(events[0].boot_ns, 12_500);
         assert_eq!(events[0].q_code, 0x40);
         assert_eq!(events[0].event_code, WMI_EVENT_HWOC);
@@ -409,15 +527,43 @@ mod tests {
     }
 
     #[test]
-    fn trigger_q_event_dispatches_known_and_rejects_unknown() {
+    fn trigger_q_event_dispatches_all_phase2_codes_and_rejects_unknown() {
         let mut bridge = Inou0000AcpiBridge::new();
-        bridge.set_boot_ns(99_000);
 
-        let ev = bridge.trigger_q_event(0x66).expect("_Q66 safety");
-        assert_eq!(ev.guid, WMI_EVENT_GUID_ABBC0F72);
-        assert_eq!(ev.event_code, WMI_EVENT_SAFETY);
-        assert_eq!(bridge.ecrr(XRAM_REG_WMI_EVENT_CODE).expect("latched"), 0xBB);
+        let cases = [
+            (1_000u64, 0xABu8, WMI_EVENT_DC_ADAPTER_CHANGED),
+            (2_000, 0xA7, WMI_EVENT_TOUCHPAD_TOGGLE),
+            (3_000, 0xAC, WMI_EVENT_FAN_BOOST_TOGGLE),
+            (4_000, 0xB0, WMI_EVENT_MODE_HOTKEY),
+            (5_000, 0xC8, WMI_EVENT_POWER_BUDGET_CHANGE),
+            (6_000, 0x66, WMI_EVENT_SAFETY),
+        ];
 
+        for (idx, (ts, q, expected_code)) in cases.into_iter().enumerate() {
+            bridge.set_boot_ns(ts);
+            let ev = bridge.trigger_q_event(q).expect("mapped _Qxx");
+            assert_eq!(ev.guid, WMI_EVENT_GUID_ABBC0F72);
+            assert_eq!(ev.seq, idx as u64);
+            assert_eq!(ev.boot_ns, ts);
+            assert_eq!(ev.q_code, q);
+            assert_eq!(ev.event_code, expected_code);
+        }
+
+        // ABBC0F6F command event coexists cleanly in the same deterministic queue.
+        bridge.set_boot_ns(7_000);
+        let cmd_ev = bridge.invoke_wmi_abbc0f6f(0x0005_0002).expect("ABBC0F6F");
+        assert_eq!(cmd_ev.guid, WMI_EVENT_GUID_ABBC0F6F);
+        assert_eq!(cmd_ev.seq, 6);
+        assert_eq!(cmd_ev.boot_ns, 7_000);
+
+        assert_eq!(bridge.wmi_events_for_guid(WMI_EVENT_GUID_ABBC0F6F).len(), 1);
+        assert_eq!(bridge.wmi_events_for_guid(WMI_EVENT_GUID_ABBC0F72).len(), 6);
+
+        // Unknown GUID and unknown _Qxx fail closed.
+        assert!(matches!(
+            bridge.enqueue_wmi_event("00000000-0000-0000-0000-000000000000", 8_000, 0, 0),
+            Err(AcpiError::UnsupportedWmiGuid { .. })
+        ));
         assert_eq!(
             bridge.trigger_q_event(0xFE),
             Err(AcpiError::UnknownQEvent { q_code: 0xFE })

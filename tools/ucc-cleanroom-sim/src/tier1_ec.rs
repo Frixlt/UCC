@@ -1,0 +1,903 @@
+//! Tier 1 register-accurate behavioral EC model (`Tier1EcModel`) over XRAM `0x0400..=0x0FFF`.
+//!
+//! Models exact XRAM register bitmasks, force-clear safety invariants, RamFan 1.5 table memory
+//! (`0x0F00..=0x0F5F`), Uniwill `0x1A` Custom mode + AC-replug shadow (`0x07E8 BIT(5)`), and
+//! autonomous thermal override emitting [`TimestampedActuatorEvent`] for multi-rate causality
+//! (`C08`). Includes differential parity tests verifying `Tier0EcModel == Tier1EcModel`.
+
+use crate::it5571::{
+    ActuatorChange, TimestampedActuatorEvent, Xram, XRAM_REG_FAN_APPLIED_DUTY,
+    XRAM_REG_FAN_TARGET_DUTY, XRAM_REG_PWUP_APPLIED, XRAM_REG_WMI_EVENT_CODE,
+};
+use crate::tier0_ec::{
+    stock_auto_duty_raw, validate_charge_end_pct, EcChargeMode, EcChargingState, EcFanControlMode,
+    EcModelError, EcObservableState, EcPerfMode, EcPowerLimits, RamFanChannelTable, RamFanTable,
+    DEFAULT_THERMAL_OVERRIDE_C, DEFAULT_THERMAL_RELEASE_C, EC_FAN_DUTY_MAX_RAW, EC_WMI_SAFETY_CODE,
+    RAMFAN_TABLE_POINTS,
+};
+
+/// EC XRAM register addresses (`0x0400..=0x0FFF`).
+pub mod ec_reg {
+    pub const CPU_TEMP_C: u16 = 0x043E;
+    pub const GPU_TEMP_C: u16 = 0x044F;
+    pub const BATTERY_SOC_PCT: u16 = 0x04AB;
+
+    pub const CUSTOM_MODE_CTRL: u16 = 0x0726;
+    pub const CUSTOM_MODE_ENABLE: u16 = 0x0727;
+    pub const AP_OEM: u16 = 0x0741;
+    pub const CTGP_DB_CTRL: u16 = 0x0743;
+    pub const CTGP_WATTS: u16 = 0x0744;
+    pub const DB_TPP_TARGET: u16 = 0x0745;
+    pub const DB_MAX_TGP: u16 = 0x0746;
+    pub const FAN_MANUAL_MODE: u16 = 0x0751;
+    pub const PERF_MODE: u16 = 0x0752;
+    pub const PL1_WATTS: u16 = 0x0783;
+    pub const PL2_WATTS: u16 = 0x0784;
+    pub const PL4_WATTS: u16 = 0x0785;
+    pub const CHARGE_MODE: u16 = 0x07A6;
+    pub const CHARGE_CTRL: u16 = 0x07B9;
+    pub const OEM_BYTE5: u16 = 0x07C5;
+    pub const AP_OEM_6: u16 = 0x07C6;
+    pub const LC_STATUS: u16 = 0x07C7;
+    pub const CUSTOM_MODE_AC_SHADOW: u16 = 0x07E8;
+
+    pub const RAMFAN_CPU_UP_BASE: u16 = 0x0F00;
+    pub const RAMFAN_CPU_DOWN_BASE: u16 = 0x0F10;
+    pub const RAMFAN_CPU_DUTY_BASE: u16 = 0x0F20;
+    pub const RAMFAN_GPU_UP_BASE: u16 = 0x0F30;
+    pub const RAMFAN_GPU_DOWN_BASE: u16 = 0x0F40;
+    pub const RAMFAN_GPU_DUTY_BASE: u16 = 0x0F50;
+    pub const RAMFAN_END: u16 = 0x0F5F;
+}
+
+/// Register bitmasks & force-clear constants matching the hardware safety contract.
+pub mod ec_bits {
+    /// `0x0726`: `BIT(7)` Custom power loop + `BIT(3)` AC auto-boot.
+    pub const CUSTOM_CTRL_MASK: u8 = 0x88;
+    pub const CUSTOM_CTRL_LOOP_BIT: u8 = 1 << 7;
+    /// `0x0727`: `BIT(6)` `CUME` (writable), `BIT(7)` `PL4D` (preserved).
+    pub const CUSTOM_ENABLE_MASK: u8 = 0x40;
+    pub const CUME_BIT: u8 = 1 << 6;
+    pub const PL4D_BIT: u8 = 1 << 7;
+    /// `0x0741`: `BIT(0,2,3)` writable; protects `BIT(5)` `FAN_ABNORMAL`.
+    pub const AP_OEM_MASK: u8 = 0x0D;
+    pub const AP_EXIST_BIT: u8 = 1 << 0;
+    /// `0x0743`: `BIT(2)` cTGP enable, `BIT(1)` DB enable, `BIT(0)` apply trigger.
+    pub const CTGP_DB_MASK: u8 = 0x07;
+    pub const CTGP_ENABLE_BIT: u8 = 1 << 2;
+    pub const DB_ENABLE_BIT: u8 = 1 << 1;
+    pub const DB_APPLY_BIT: u8 = 1 << 0;
+    /// `0x0751`: `BIT(7..4)` UFME/BOOST/HIGH/TBME; preserves `BIT(3..0)`.
+    pub const FAN_MANUAL_MASK: u8 = 0xF0;
+    pub const FAN_UFME_BIT: u8 = 1 << 7;
+    pub const FAN_BOOST_BIT: u8 = 1 << 6;
+    /// `0x07A6`: `BIT(5..4)` charge mode; preserves `BIT(3)` touchpad LED & others.
+    pub const CHARGE_MODE_MASK: u8 = 0x30;
+    pub const TOUCHPAD_LED_BIT: u8 = 1 << 3;
+    /// `0x07B9`: `BIT(6..0)` threshold; `BIT(7)` `CHARGE_CTRL_REACHED` force-cleared on write.
+    pub const CHARGE_CTRL_MASK: u8 = 0x7F;
+    pub const CHARGE_CTRL_REACHED_BIT: u8 = 1 << 7;
+    /// `0x07C5`: `BIT(7..5)` writable; `BIT(4)` thermal watchdog disable force-cleared!
+    pub const OEM_BYTE5_MASK: u8 = 0xE0;
+    pub const OEM_BYTE5_FORCE_CLEAR: u8 = 0x10;
+    pub const SPLIT_TABLES_BIT: u8 = 1 << 7;
+    /// `0x07C6`: `BIT(2..0)` writable; `BIT(2)` RamFan 1.5 latch.
+    pub const AP_OEM_6_MASK: u8 = 0x07;
+    pub const RAMFAN_LATCH_BIT: u8 = 1 << 2;
+    /// `0x07C7`: `BIT(1)` `LC_CONNECTED` (RW); `BIT(4..2)` `PWUP` level (RO to host).
+    pub const LC_STATUS_HOST_MASK: u8 = 0x02;
+    pub const LC_CONNECTED_BIT: u8 = 1 << 1;
+    pub const LC_PWUP_SHIFT: u8 = 2;
+    pub const LC_PWUP_MASK: u8 = 0x07;
+    /// `0x07E8`: `BIT(5)` AC-replug shadow of `CUME`.
+    pub const CUSTOM_AC_SHADOW_MASK: u8 = 0x20;
+    pub const CUSTOM_AC_SHADOW_BIT: u8 = 1 << 5;
+}
+
+/// Returns `(write_mask, force_clear_mask)` for host writes to EC XRAM `addr`.
+/// Returns `None` for read-only or forbidden registers (fail-closed).
+#[must_use]
+pub const fn host_register_masks(addr: u16) -> Option<(u8, u8)> {
+    match addr {
+        ec_reg::CUSTOM_MODE_CTRL => Some((ec_bits::CUSTOM_CTRL_MASK, 0x00)),
+        ec_reg::CUSTOM_MODE_ENABLE => Some((ec_bits::CUSTOM_ENABLE_MASK, 0x00)),
+        ec_reg::AP_OEM => Some((ec_bits::AP_OEM_MASK, 0x00)),
+        ec_reg::CTGP_DB_CTRL => Some((ec_bits::CTGP_DB_MASK, 0x00)),
+        ec_reg::CTGP_WATTS | ec_reg::DB_TPP_TARGET | ec_reg::DB_MAX_TGP => Some((0xFF, 0x00)),
+        ec_reg::FAN_MANUAL_MODE => Some((ec_bits::FAN_MANUAL_MASK, 0x00)),
+        ec_reg::PERF_MODE => Some((0xFF, 0x00)),
+        ec_reg::PL1_WATTS | ec_reg::PL2_WATTS | ec_reg::PL4_WATTS => Some((0xFF, 0x00)),
+        ec_reg::CHARGE_MODE => Some((ec_bits::CHARGE_MODE_MASK, 0x00)),
+        ec_reg::CHARGE_CTRL => Some((ec_bits::CHARGE_CTRL_MASK, ec_bits::CHARGE_CTRL_REACHED_BIT)),
+        ec_reg::OEM_BYTE5 => Some((ec_bits::OEM_BYTE5_MASK, ec_bits::OEM_BYTE5_FORCE_CLEAR)),
+        ec_reg::AP_OEM_6 => Some((ec_bits::AP_OEM_6_MASK, 0x00)),
+        ec_reg::LC_STATUS => Some((ec_bits::LC_STATUS_HOST_MASK, 0x00)),
+        ec_reg::CUSTOM_MODE_AC_SHADOW => Some((ec_bits::CUSTOM_AC_SHADOW_MASK, 0x00)),
+        XRAM_REG_FAN_TARGET_DUTY => Some((0xFF, 0x00)),
+        ec_reg::RAMFAN_CPU_UP_BASE..=ec_reg::RAMFAN_END => Some((0xFF, 0x00)),
+        _ => None,
+    }
+}
+
+/// Applies atomic RMW `(cur & !write_mask & !force_clear) | (val & write_mask & !force_clear)`.
+#[must_use]
+pub const fn apply_rmw(cur: u8, write_mask: u8, force_clear_mask: u8, val: u8) -> u8 {
+    ((cur & !write_mask) | (val & write_mask)) & !force_clear_mask
+}
+
+/// Tier 1 register-accurate EC behavioral model backed by [`Xram`] (`0x0400..=0x0FFF`).
+#[derive(Debug, Clone)]
+pub struct Tier1EcModel {
+    xram: Xram,
+    manual_cpu_duty_raw: u8,
+    manual_gpu_duty_raw: u8,
+    applied_cpu_duty_raw: u8,
+    applied_gpu_duty_raw: u8,
+    ramfan_cpu_step: usize,
+    ramfan_gpu_step: usize,
+    thermal_override_active: bool,
+    thermal_override_c: u8,
+    thermal_release_c: u8,
+}
+
+impl Default for Tier1EcModel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Tier1EcModel {
+    /// Creates a new Tier 1 EC model initialized to stock `Balanced` / `Auto` defaults in XRAM.
+    #[must_use]
+    pub fn new() -> Self {
+        let mut xram = Xram::new();
+        let _ = xram.write(ec_reg::PERF_MODE, EcPerfMode::Balanced.base_code());
+        let _ = xram.write(ec_reg::PL1_WATTS, 55);
+        let _ = xram.write(ec_reg::PL2_WATTS, 115);
+        let _ = xram.write(ec_reg::PL4_WATTS, 175);
+        let _ = xram.write(ec_reg::BATTERY_SOC_PCT, 50);
+
+        let mut model = Self {
+            xram,
+            manual_cpu_duty_raw: 0,
+            manual_gpu_duty_raw: 0,
+            applied_cpu_duty_raw: 0,
+            applied_gpu_duty_raw: 0,
+            ramfan_cpu_step: 0,
+            ramfan_gpu_step: 0,
+            thermal_override_active: false,
+            thermal_override_c: DEFAULT_THERMAL_OVERRIDE_C,
+            thermal_release_c: DEFAULT_THERMAL_RELEASE_C,
+        };
+        let _ = model.write_ramfan_table_internal(&RamFanTable::default());
+        model
+    }
+
+    /// Returns a shared reference to the backing EC [`Xram`].
+    #[must_use]
+    pub fn xram(&self) -> &Xram {
+        &self.xram
+    }
+
+    /// Reads one byte from EC XRAM (`0x0400..=0x0FFF`).
+    pub fn read_reg(&self, addr: u16) -> Result<u8, EcModelError> {
+        self.xram
+            .read(addr)
+            .map_err(|_| EcModelError::XramOutOfBounds { addr })
+    }
+
+    /// Writes a register as the host (enforcing allowlist, RMW masks, force-clear, and value bounds).
+    pub fn write_host_reg(
+        &mut self,
+        addr: u16,
+        val: u8,
+        boot_ns: u64,
+    ) -> Result<Vec<TimestampedActuatorEvent>, EcModelError> {
+        let (write_mask, force_clear_mask) =
+            host_register_masks(addr).ok_or(EcModelError::ReadOnlyOrForbiddenRegister { addr })?;
+
+        // Value-level validation matching hardware contract.
+        match addr {
+            ec_reg::PERF_MODE => {
+                let _ = EcPerfMode::from_code(val)?;
+            }
+            ec_reg::CHARGE_MODE => {
+                let _ = EcChargeMode::from_bits(val)?;
+            }
+            ec_reg::CHARGE_CTRL => {
+                validate_charge_end_pct(val & ec_bits::CHARGE_CTRL_MASK)?;
+            }
+            XRAM_REG_FAN_TARGET_DUTY => {
+                if val > EC_FAN_DUTY_MAX_RAW {
+                    return Err(EcModelError::FanDutyOutOfRange {
+                        raw_duty: val,
+                        max_duty: EC_FAN_DUTY_MAX_RAW,
+                    });
+                }
+            }
+            ec_reg::RAMFAN_CPU_DUTY_BASE..=ec_reg::RAMFAN_END
+                if ((ec_reg::RAMFAN_CPU_DUTY_BASE..ec_reg::RAMFAN_GPU_UP_BASE).contains(&addr)
+                    || (ec_reg::RAMFAN_GPU_DUTY_BASE..=ec_reg::RAMFAN_END).contains(&addr))
+                    && val > EC_FAN_DUTY_MAX_RAW =>
+            {
+                return Err(EcModelError::FanDutyOutOfRange {
+                    raw_duty: val,
+                    max_duty: EC_FAN_DUTY_MAX_RAW,
+                });
+            }
+            _ => {}
+        }
+
+        let cur = self.read_reg(addr)?;
+        let next = apply_rmw(cur, write_mask, force_clear_mask, val);
+
+        // Enforce thermal override safety: while active, host cannot re-arm manual/RamFan or drop boost.
+        let effective_next = if self.thermal_override_active {
+            match addr {
+                ec_reg::FAN_MANUAL_MODE => (next & !ec_bits::FAN_UFME_BIT) | ec_bits::FAN_BOOST_BIT,
+                ec_reg::AP_OEM_6 => next & !ec_bits::RAMFAN_LATCH_BIT,
+                _ => next,
+            }
+        } else {
+            next
+        };
+
+        let _ = self
+            .xram
+            .write(addr, effective_next)
+            .map_err(|_| EcModelError::XramOutOfBounds { addr })?;
+
+        let mut events = Vec::new();
+        if effective_next != cur {
+            events.push(TimestampedActuatorEvent {
+                boot_ns,
+                change: ActuatorChange::XramWrite {
+                    addr,
+                    old_value: cur,
+                    new_value: effective_next,
+                },
+            });
+        }
+
+        // Side-effects of specific register writes.
+        match addr {
+            ec_reg::CHARGE_CTRL => {
+                self.recompute_charge_inhibit_in_xram();
+            }
+            ec_reg::FAN_MANUAL_MODE => {
+                if (effective_next & ec_bits::FAN_BOOST_BIT) != 0 {
+                    events.extend(self.apply_fan_duties(
+                        EC_FAN_DUTY_MAX_RAW,
+                        EC_FAN_DUTY_MAX_RAW,
+                        boot_ns,
+                    ));
+                } else if (effective_next & ec_bits::FAN_UFME_BIT) != 0
+                    && !self.thermal_override_active
+                {
+                    events.extend(self.apply_fan_duties(
+                        self.manual_cpu_duty_raw,
+                        self.manual_gpu_duty_raw,
+                        boot_ns,
+                    ));
+                }
+            }
+            ec_reg::AP_OEM_6 => {
+                if (effective_next & ec_bits::RAMFAN_LATCH_BIT) != 0 {
+                    self.ramfan_cpu_step = 0;
+                    self.ramfan_gpu_step = 0;
+                }
+            }
+            XRAM_REG_FAN_TARGET_DUTY => {
+                self.manual_cpu_duty_raw = effective_next;
+                self.manual_gpu_duty_raw = effective_next;
+                if !self.thermal_override_active
+                    && (self.read_reg_unchecked(ec_reg::FAN_MANUAL_MODE) & ec_bits::FAN_UFME_BIT)
+                        != 0
+                {
+                    events.extend(self.apply_fan_duties(
+                        self.manual_cpu_duty_raw,
+                        self.manual_gpu_duty_raw,
+                        boot_ns,
+                    ));
+                }
+            }
+            _ => {}
+        }
+
+        Ok(events)
+    }
+
+    /// Sets manual fan duty directly on CPU and GPU channels (`0..=200` raw) and latches `0x0751 BIT(7)`.
+    pub fn set_manual_fan_duties(
+        &mut self,
+        cpu_duty_raw: u8,
+        gpu_duty_raw: u8,
+        boot_ns: u64,
+    ) -> Result<Vec<TimestampedActuatorEvent>, EcModelError> {
+        if cpu_duty_raw > EC_FAN_DUTY_MAX_RAW {
+            return Err(EcModelError::FanDutyOutOfRange {
+                raw_duty: cpu_duty_raw,
+                max_duty: EC_FAN_DUTY_MAX_RAW,
+            });
+        }
+        if gpu_duty_raw > EC_FAN_DUTY_MAX_RAW {
+            return Err(EcModelError::FanDutyOutOfRange {
+                raw_duty: gpu_duty_raw,
+                max_duty: EC_FAN_DUTY_MAX_RAW,
+            });
+        }
+        self.manual_cpu_duty_raw = cpu_duty_raw;
+        self.manual_gpu_duty_raw = gpu_duty_raw;
+        let _ = self.xram.write(XRAM_REG_FAN_TARGET_DUTY, cpu_duty_raw);
+        if self.thermal_override_active {
+            return Ok(Vec::new());
+        }
+        // Clear RamFan latch (0x07C6 BIT(2)) and assert UFME (0x0751 BIT(7)).
+        let ap6 = self.read_reg_unchecked(ec_reg::AP_OEM_6);
+        let _ = self.write_host_reg(ec_reg::AP_OEM_6, ap6 & !ec_bits::RAMFAN_LATCH_BIT, boot_ns)?;
+        let fm = self.read_reg_unchecked(ec_reg::FAN_MANUAL_MODE);
+        let mut evs =
+            self.write_host_reg(ec_reg::FAN_MANUAL_MODE, fm | ec_bits::FAN_UFME_BIT, boot_ns)?;
+        evs.extend(self.apply_fan_duties(cpu_duty_raw, gpu_duty_raw, boot_ns));
+        Ok(evs)
+    }
+
+    /// Loads a validated 96-byte RamFan 1.5 table into `0x0F00..=0x0F5F`, sets `0x07C5 BIT(7)`,
+    /// and latches `0x07C6 BIT(2)`.
+    pub fn load_ramfan_table(
+        &mut self,
+        table: &RamFanTable,
+        split_tables: bool,
+        boot_ns: u64,
+    ) -> Result<Vec<TimestampedActuatorEvent>, EcModelError> {
+        table.validate()?;
+        self.write_ramfan_table_internal(table)?;
+
+        let mut events = Vec::new();
+        let oem5 = self.read_reg_unchecked(ec_reg::OEM_BYTE5);
+        let next_oem5 = if split_tables {
+            oem5 | ec_bits::SPLIT_TABLES_BIT
+        } else {
+            oem5 & !ec_bits::SPLIT_TABLES_BIT
+        };
+        events.extend(self.write_host_reg(ec_reg::OEM_BYTE5, next_oem5, boot_ns)?);
+
+        // Clear manual UFME and latch RamFan 1.5 (0x07C6 BIT(2)).
+        let fm = self.read_reg_unchecked(ec_reg::FAN_MANUAL_MODE);
+        events.extend(self.write_host_reg(
+            ec_reg::FAN_MANUAL_MODE,
+            fm & !ec_bits::FAN_UFME_BIT,
+            boot_ns,
+        )?);
+        let ap6 = self.read_reg_unchecked(ec_reg::AP_OEM_6);
+        events.extend(self.write_host_reg(
+            ec_reg::AP_OEM_6,
+            ap6 | ec_bits::RAMFAN_LATCH_BIT,
+            boot_ns,
+        )?);
+        Ok(events)
+    }
+
+    /// EC-internal update of `0x0727 BIT(7)` (`PL4D`, read-only to host).
+    pub fn set_ec_pl4_double_scale(&mut self, enabled: bool) {
+        let cur = self.read_reg_unchecked(ec_reg::CUSTOM_MODE_ENABLE);
+        let next = if enabled {
+            cur | ec_bits::PL4D_BIT
+        } else {
+            cur & !ec_bits::PL4D_BIT
+        };
+        let _ = self.xram.write(ec_reg::CUSTOM_MODE_ENABLE, next);
+    }
+
+    /// EC-internal update of `0x07A6 BIT(3)` (touchpad LED bit, preserved across host writes).
+    pub fn set_ec_touchpad_led_bit(&mut self, lit: bool) {
+        let cur = self.read_reg_unchecked(ec_reg::CHARGE_MODE);
+        let next = if lit {
+            cur | ec_bits::TOUCHPAD_LED_BIT
+        } else {
+            cur & !ec_bits::TOUCHPAD_LED_BIT
+        };
+        let _ = self.xram.write(ec_reg::CHARGE_MODE, next);
+    }
+
+    /// EC-internal update of battery SoC (`0x04AB`), recomputing `0x07B9 BIT(7)` inhibit status.
+    pub fn set_ec_battery_soc(&mut self, soc_pct: u8) {
+        let _ = self.xram.write(ec_reg::BATTERY_SOC_PCT, soc_pct.min(100));
+        self.recompute_charge_inhibit_in_xram();
+    }
+
+    /// EC-internal update of `PWUP` boost level (`0x07C7 BIT(4:2)` + `0x0431`).
+    pub fn set_ec_pwup_level(
+        &mut self,
+        level: u8,
+        boot_ns: u64,
+    ) -> Result<Vec<TimestampedActuatorEvent>, EcModelError> {
+        if level > 7 {
+            return Err(EcModelError::InvalidPwupLevel { level });
+        }
+        let cur = self.read_reg_unchecked(ec_reg::LC_STATUS);
+        let prev_level = (cur >> ec_bits::LC_PWUP_SHIFT) & ec_bits::LC_PWUP_MASK;
+        let next = (cur & !0x1C) | ((level & 0x07) << ec_bits::LC_PWUP_SHIFT);
+        let _ = self.xram.write(ec_reg::LC_STATUS, next);
+        let _ = self.xram.write(XRAM_REG_PWUP_APPLIED, level);
+
+        let mut events = Vec::new();
+        if prev_level != level {
+            events.push(TimestampedActuatorEvent {
+                boot_ns,
+                change: ActuatorChange::PowerLevel { level },
+            });
+        }
+        Ok(events)
+    }
+
+    /// Simulates AC adapter replug: clears `CUME` (`0x0727 BIT(6)`) if `0x07E8 BIT(5)` is 0.
+    pub fn on_ac_replug(&mut self) {
+        let shadow = self.read_reg_unchecked(ec_reg::CUSTOM_MODE_AC_SHADOW);
+        if (shadow & ec_bits::CUSTOM_AC_SHADOW_BIT) == 0 {
+            let cur_en = self.read_reg_unchecked(ec_reg::CUSTOM_MODE_ENABLE);
+            let _ = self
+                .xram
+                .write(ec_reg::CUSTOM_MODE_ENABLE, cur_en & !ec_bits::CUME_BIT);
+            let cur_ctrl = self.read_reg_unchecked(ec_reg::CUSTOM_MODE_CTRL);
+            let _ = self.xram.write(
+                ec_reg::CUSTOM_MODE_CTRL,
+                cur_ctrl & !ec_bits::CUSTOM_CTRL_LOOP_BIT,
+            );
+        }
+    }
+
+    /// Steps autonomous EC thermal control using `(cpu_temp_c, gpu_temp_c)` at `boot_ns`.
+    ///
+    /// Updates `0x043E`/`0x044F`, enforces autonomous thermal override (`>= 95 °C`) by
+    /// clearing manual/RamFan bits, setting `FAN_BOOST`, driving both fans to `200` raw,
+    /// latching `0xBB` in `0x0432`, and returning `Vec<TimestampedActuatorEvent>`.
+    pub fn step_thermal(
+        &mut self,
+        boot_ns: u64,
+        cpu_temp_c: u8,
+        gpu_temp_c: u8,
+    ) -> Vec<TimestampedActuatorEvent> {
+        let _ = self.xram.write(ec_reg::CPU_TEMP_C, cpu_temp_c);
+        let _ = self.xram.write(ec_reg::GPU_TEMP_C, gpu_temp_c);
+
+        let mut events = Vec::new();
+        let max_temp = cpu_temp_c.max(gpu_temp_c);
+        let watchdog_enabled =
+            (self.read_reg_unchecked(ec_reg::OEM_BYTE5) & ec_bits::OEM_BYTE5_FORCE_CLEAR) == 0;
+
+        if watchdog_enabled && max_temp >= self.thermal_override_c {
+            let newly_engaged = !self.thermal_override_active;
+            self.thermal_override_active = true;
+            // Clear manual UFME & RamFan latch, assert FAN_BOOST.
+            let fm = self.read_reg_unchecked(ec_reg::FAN_MANUAL_MODE);
+            let _ = self.xram.write(
+                ec_reg::FAN_MANUAL_MODE,
+                (fm & !ec_bits::FAN_UFME_BIT) | ec_bits::FAN_BOOST_BIT,
+            );
+            let ap6 = self.read_reg_unchecked(ec_reg::AP_OEM_6);
+            let _ = self
+                .xram
+                .write(ec_reg::AP_OEM_6, ap6 & !ec_bits::RAMFAN_LATCH_BIT);
+            events.extend(self.apply_fan_duties(EC_FAN_DUTY_MAX_RAW, EC_FAN_DUTY_MAX_RAW, boot_ns));
+            if newly_engaged {
+                let _ = self.xram.write(XRAM_REG_WMI_EVENT_CODE, EC_WMI_SAFETY_CODE);
+                events.push(TimestampedActuatorEvent {
+                    boot_ns,
+                    change: ActuatorChange::WmiEventLatch {
+                        code: EC_WMI_SAFETY_CODE,
+                    },
+                });
+            }
+            return events;
+        }
+
+        if self.thermal_override_active && max_temp <= self.thermal_release_c {
+            self.thermal_override_active = false;
+            let fm = self.read_reg_unchecked(ec_reg::FAN_MANUAL_MODE);
+            let _ = self
+                .xram
+                .write(ec_reg::FAN_MANUAL_MODE, fm & !ec_bits::FAN_BOOST_BIT);
+        }
+
+        let fm = self.read_reg_unchecked(ec_reg::FAN_MANUAL_MODE);
+        let fan_boost = (fm & ec_bits::FAN_BOOST_BIT) != 0;
+        let fan_mode = self.current_fan_mode();
+
+        let (target_cpu, target_gpu) = if self.thermal_override_active || fan_boost {
+            (EC_FAN_DUTY_MAX_RAW, EC_FAN_DUTY_MAX_RAW)
+        } else {
+            match fan_mode {
+                EcFanControlMode::Auto => {
+                    let d = stock_auto_duty_raw(max_temp);
+                    (d, d)
+                }
+                EcFanControlMode::Manual => (self.manual_cpu_duty_raw, self.manual_gpu_duty_raw),
+                EcFanControlMode::RamFan15 => {
+                    let table = self.read_ramfan_table_from_xram();
+                    let split = (self.read_reg_unchecked(ec_reg::OEM_BYTE5)
+                        & ec_bits::SPLIT_TABLES_BIT)
+                        != 0;
+                    let (cpu_step, cpu_duty) = table.cpu.evaluate(cpu_temp_c, self.ramfan_cpu_step);
+                    self.ramfan_cpu_step = cpu_step;
+                    let gpu_in = if split { gpu_temp_c } else { cpu_temp_c };
+                    let (gpu_step, gpu_duty) = table.gpu.evaluate(gpu_in, self.ramfan_gpu_step);
+                    self.ramfan_gpu_step = gpu_step;
+                    if split {
+                        (cpu_duty, gpu_duty)
+                    } else {
+                        (cpu_duty, cpu_duty)
+                    }
+                }
+            }
+        };
+
+        events.extend(self.apply_fan_duties(target_cpu, target_gpu, boot_ns));
+        events
+    }
+
+    /// Extracts canonical [`EcObservableState`] directly from XRAM for parity comparison.
+    #[must_use]
+    pub fn observe(&self) -> EcObservableState {
+        let cume = (self.read_reg_unchecked(ec_reg::CUSTOM_MODE_ENABLE) & ec_bits::CUME_BIT) != 0;
+        let custom_loop = (self.read_reg_unchecked(ec_reg::CUSTOM_MODE_CTRL)
+            & ec_bits::CUSTOM_CTRL_LOOP_BIT)
+            != 0;
+        let perf_mode = if cume && custom_loop {
+            EcPerfMode::Custom0x1a
+        } else {
+            EcPerfMode::from_code(self.read_reg_unchecked(ec_reg::PERF_MODE))
+                .unwrap_or(EcPerfMode::Balanced)
+        };
+
+        let ctgp_db = self.read_reg_unchecked(ec_reg::CTGP_DB_CTRL);
+        let db_w = self.read_reg_unchecked(ec_reg::DB_MAX_TGP);
+        let db_en = (ctgp_db & ec_bits::DB_ENABLE_BIT) != 0 && db_w > 0;
+
+        let charge_reg = self.read_reg_unchecked(ec_reg::CHARGE_MODE);
+        let charge_ctrl = self.read_reg_unchecked(ec_reg::CHARGE_CTRL);
+        let oem5 = self.read_reg_unchecked(ec_reg::OEM_BYTE5);
+        let lc_status = self.read_reg_unchecked(ec_reg::LC_STATUS);
+        let fm = self.read_reg_unchecked(ec_reg::FAN_MANUAL_MODE);
+
+        EcObservableState {
+            perf_mode,
+            custom_ac_shadow: (self.read_reg_unchecked(ec_reg::CUSTOM_MODE_AC_SHADOW)
+                & ec_bits::CUSTOM_AC_SHADOW_BIT)
+                != 0,
+            ap_exist: (self.read_reg_unchecked(ec_reg::AP_OEM) & ec_bits::AP_EXIST_BIT) != 0,
+            fan_mode: self.current_fan_mode(),
+            fan_boost: (fm & ec_bits::FAN_BOOST_BIT) != 0,
+            split_tables: (oem5 & ec_bits::SPLIT_TABLES_BIT) != 0,
+            cpu_fan_duty_raw: self.applied_cpu_duty_raw,
+            gpu_fan_duty_raw: self.applied_gpu_duty_raw,
+            thermal_watchdog_enabled: (oem5 & ec_bits::OEM_BYTE5_FORCE_CLEAR) == 0,
+            thermal_override_active: self.thermal_override_active,
+            power: EcPowerLimits {
+                pl1_w: self.read_reg_unchecked(ec_reg::PL1_WATTS),
+                pl2_w: self.read_reg_unchecked(ec_reg::PL2_WATTS),
+                pl4_w: self.read_reg_unchecked(ec_reg::PL4_WATTS),
+                pl4_double_scale: (self.read_reg_unchecked(ec_reg::CUSTOM_MODE_ENABLE)
+                    & ec_bits::PL4D_BIT)
+                    != 0,
+                ctgp_enabled: (ctgp_db & ec_bits::CTGP_ENABLE_BIT) != 0,
+                ctgp_offset_w: self.read_reg_unchecked(ec_reg::CTGP_WATTS),
+                dynamic_boost_enabled: db_en,
+                dynamic_boost_w: if db_en { db_w } else { 0 },
+            },
+            charging: EcChargingState {
+                mode: EcChargeMode::from_bits(charge_reg).unwrap_or(EcChargeMode::Normal),
+                end_threshold_pct: charge_ctrl & ec_bits::CHARGE_CTRL_MASK,
+                limit_reached: (charge_ctrl & ec_bits::CHARGE_CTRL_REACHED_BIT) != 0,
+                touchpad_led_bit: (charge_reg & ec_bits::TOUCHPAD_LED_BIT) != 0,
+            },
+            pwup_level: (lc_status >> ec_bits::LC_PWUP_SHIFT) & ec_bits::LC_PWUP_MASK,
+            lc_connected: (lc_status & ec_bits::LC_CONNECTED_BIT) != 0,
+        }
+    }
+
+    fn read_reg_unchecked(&self, addr: u16) -> u8 {
+        self.xram.read(addr).unwrap_or(0)
+    }
+
+    fn current_fan_mode(&self) -> EcFanControlMode {
+        let fm = self.read_reg_unchecked(ec_reg::FAN_MANUAL_MODE);
+        let ap6 = self.read_reg_unchecked(ec_reg::AP_OEM_6);
+        if (fm & ec_bits::FAN_UFME_BIT) != 0 {
+            EcFanControlMode::Manual
+        } else if (ap6 & ec_bits::RAMFAN_LATCH_BIT) != 0 {
+            EcFanControlMode::RamFan15
+        } else {
+            EcFanControlMode::Auto
+        }
+    }
+
+    fn recompute_charge_inhibit_in_xram(&mut self) {
+        let cur = self.read_reg_unchecked(ec_reg::CHARGE_CTRL);
+        let threshold = cur & ec_bits::CHARGE_CTRL_MASK;
+        let soc = self.read_reg_unchecked(ec_reg::BATTERY_SOC_PCT);
+        let reached = threshold != 0 && soc >= threshold;
+        let next = if reached {
+            threshold | ec_bits::CHARGE_CTRL_REACHED_BIT
+        } else {
+            threshold
+        };
+        let _ = self.xram.write(ec_reg::CHARGE_CTRL, next);
+    }
+
+    fn write_ramfan_table_internal(&mut self, table: &RamFanTable) -> Result<(), EcModelError> {
+        for i in 0..RAMFAN_TABLE_POINTS {
+            let off = i as u16;
+            self.xram
+                .write(ec_reg::RAMFAN_CPU_UP_BASE + off, table.cpu.up_temp_c[i])
+                .map_err(|_| EcModelError::XramOutOfBounds {
+                    addr: ec_reg::RAMFAN_CPU_UP_BASE + off,
+                })?;
+            self.xram
+                .write(ec_reg::RAMFAN_CPU_DOWN_BASE + off, table.cpu.down_temp_c[i])
+                .map_err(|_| EcModelError::XramOutOfBounds {
+                    addr: ec_reg::RAMFAN_CPU_DOWN_BASE + off,
+                })?;
+            self.xram
+                .write(ec_reg::RAMFAN_CPU_DUTY_BASE + off, table.cpu.duty_raw[i])
+                .map_err(|_| EcModelError::XramOutOfBounds {
+                    addr: ec_reg::RAMFAN_CPU_DUTY_BASE + off,
+                })?;
+            self.xram
+                .write(ec_reg::RAMFAN_GPU_UP_BASE + off, table.gpu.up_temp_c[i])
+                .map_err(|_| EcModelError::XramOutOfBounds {
+                    addr: ec_reg::RAMFAN_GPU_UP_BASE + off,
+                })?;
+            self.xram
+                .write(ec_reg::RAMFAN_GPU_DOWN_BASE + off, table.gpu.down_temp_c[i])
+                .map_err(|_| EcModelError::XramOutOfBounds {
+                    addr: ec_reg::RAMFAN_GPU_DOWN_BASE + off,
+                })?;
+            self.xram
+                .write(ec_reg::RAMFAN_GPU_DUTY_BASE + off, table.gpu.duty_raw[i])
+                .map_err(|_| EcModelError::XramOutOfBounds {
+                    addr: ec_reg::RAMFAN_GPU_DUTY_BASE + off,
+                })?;
+        }
+        Ok(())
+    }
+
+    fn read_ramfan_table_from_xram(&self) -> RamFanTable {
+        let mut cpu = RamFanChannelTable {
+            up_temp_c: [0xFF; RAMFAN_TABLE_POINTS],
+            down_temp_c: [0xFF; RAMFAN_TABLE_POINTS],
+            duty_raw: [0; RAMFAN_TABLE_POINTS],
+        };
+        let mut gpu = cpu.clone();
+        for i in 0..RAMFAN_TABLE_POINTS {
+            let off = i as u16;
+            cpu.up_temp_c[i] = self.read_reg_unchecked(ec_reg::RAMFAN_CPU_UP_BASE + off);
+            cpu.down_temp_c[i] = self.read_reg_unchecked(ec_reg::RAMFAN_CPU_DOWN_BASE + off);
+            cpu.duty_raw[i] = self.read_reg_unchecked(ec_reg::RAMFAN_CPU_DUTY_BASE + off);
+            gpu.up_temp_c[i] = self.read_reg_unchecked(ec_reg::RAMFAN_GPU_UP_BASE + off);
+            gpu.down_temp_c[i] = self.read_reg_unchecked(ec_reg::RAMFAN_GPU_DOWN_BASE + off);
+            gpu.duty_raw[i] = self.read_reg_unchecked(ec_reg::RAMFAN_GPU_DUTY_BASE + off);
+        }
+        RamFanTable { cpu, gpu }
+    }
+
+    fn apply_fan_duties(
+        &mut self,
+        cpu_duty_raw: u8,
+        gpu_duty_raw: u8,
+        boot_ns: u64,
+    ) -> Vec<TimestampedActuatorEvent> {
+        let mut events = Vec::new();
+        if self.applied_cpu_duty_raw != cpu_duty_raw {
+            self.applied_cpu_duty_raw = cpu_duty_raw;
+            let _ = self.xram.write(XRAM_REG_FAN_APPLIED_DUTY, cpu_duty_raw);
+            events.push(TimestampedActuatorEvent {
+                boot_ns,
+                change: ActuatorChange::FanDuty {
+                    channel: 0,
+                    raw_duty: cpu_duty_raw,
+                },
+            });
+        }
+        if self.applied_gpu_duty_raw != gpu_duty_raw {
+            self.applied_gpu_duty_raw = gpu_duty_raw;
+            events.push(TimestampedActuatorEvent {
+                boot_ns,
+                change: ActuatorChange::FanDuty {
+                    channel: 1,
+                    raw_duty: gpu_duty_raw,
+                },
+            });
+        }
+        events
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tier0_ec::Tier0EcModel;
+
+    #[test]
+    fn tier1_register_rmw_masks_and_safety_force_clears() {
+        let mut ec = Tier1EcModel::new();
+
+        // 0x07A6: charge mode (0x30) preserves BIT(3) touchpad LED and rejects 0x30.
+        ec.set_ec_touchpad_led_bit(true);
+        assert_eq!(
+            ec.write_host_reg(ec_reg::CHARGE_MODE, 0x30, 100),
+            Err(EcModelError::InvalidChargeModeBits { raw: 0x30 })
+        );
+        ec.write_host_reg(ec_reg::CHARGE_MODE, 0x20, 200)
+            .expect("silent mode");
+        assert_eq!(
+            ec.read_reg(ec_reg::CHARGE_MODE).unwrap(),
+            0x20 | ec_bits::TOUCHPAD_LED_BIT
+        );
+
+        // 0x07B9: validates 0 or 20..=100, force-clears BIT(7) on host write, updates BIT(7) from SoC.
+        assert!(ec.write_host_reg(ec_reg::CHARGE_CTRL, 15, 300).is_err());
+        assert!(ec.write_host_reg(ec_reg::CHARGE_CTRL, 101, 300).is_err());
+        ec.write_host_reg(ec_reg::CHARGE_CTRL, 0x80 | 80, 400)
+            .expect("80% with BIT(7) force-cleared");
+        assert_eq!(ec.read_reg(ec_reg::CHARGE_CTRL).unwrap(), 80);
+        ec.set_ec_battery_soc(82);
+        assert_eq!(
+            ec.read_reg(ec_reg::CHARGE_CTRL).unwrap(),
+            80 | ec_bits::CHARGE_CTRL_REACHED_BIT
+        );
+
+        // 0x07C5: BIT(4) thermal watchdog disable is strictly force-cleared.
+        ec.write_host_reg(ec_reg::OEM_BYTE5, 0xF0, 500)
+            .expect("write OEM_BYTE5");
+        assert_eq!(
+            ec.read_reg(ec_reg::OEM_BYTE5).unwrap() & ec_bits::OEM_BYTE5_FORCE_CLEAR,
+            0
+        );
+        assert!(ec.observe().thermal_watchdog_enabled);
+
+        // 0x0727: BIT(7) PL4D is preserved across host CUME writes.
+        ec.set_ec_pl4_double_scale(true);
+        ec.write_host_reg(ec_reg::CUSTOM_MODE_ENABLE, ec_bits::CUME_BIT, 600)
+            .expect("enable CUME");
+        assert_eq!(
+            ec.read_reg(ec_reg::CUSTOM_MODE_ENABLE).unwrap(),
+            ec_bits::PL4D_BIT | ec_bits::CUME_BIT
+        );
+
+        // Forbidden register fails closed.
+        assert_eq!(
+            ec.write_host_reg(0x0762, 0x01, 700),
+            Err(EcModelError::ReadOnlyOrForbiddenRegister { addr: 0x0762 })
+        );
+    }
+
+    #[test]
+    fn differential_parity_tier0_vs_tier1_across_full_lifecycle() {
+        let mut t0 = Tier0EcModel::new();
+        let mut t1 = Tier1EcModel::new();
+        assert_eq!(t0.observe(), t1.observe());
+
+        // 1. Enable AP_EXIST + Custom 0x1A mode with AC shadow.
+        t0.set_ap_exist(true);
+        t0.set_perf_mode(EcPerfMode::Custom0x1a, true);
+        t1.write_host_reg(ec_reg::AP_OEM, ec_bits::AP_EXIST_BIT, 1_000)
+            .unwrap();
+        t1.write_host_reg(ec_reg::PERF_MODE, 3, 1_000).unwrap();
+        t1.write_host_reg(
+            ec_reg::CUSTOM_MODE_CTRL,
+            ec_bits::CUSTOM_CTRL_LOOP_BIT,
+            1_000,
+        )
+        .unwrap();
+        t1.write_host_reg(ec_reg::CUSTOM_MODE_ENABLE, ec_bits::CUME_BIT, 1_000)
+            .unwrap();
+        t1.write_host_reg(
+            ec_reg::CUSTOM_MODE_AC_SHADOW,
+            ec_bits::CUSTOM_AC_SHADOW_BIT,
+            1_000,
+        )
+        .unwrap();
+        assert_eq!(t0.observe(), t1.observe());
+
+        // AC replug preserves Custom0x1a when shadow is set.
+        t0.on_ac_replug();
+        t1.on_ac_replug();
+        assert_eq!(t0.observe(), t1.observe());
+        assert_eq!(t1.observe().perf_mode, EcPerfMode::Custom0x1a);
+
+        // 2. TDP + cTGP + Dynamic Boost.
+        t0.set_tdp_limits(65, 130, 200, true);
+        t0.set_ctgp(true, 25);
+        t0.set_dynamic_boost(true, 25);
+        t1.set_ec_pl4_double_scale(true);
+        t1.write_host_reg(ec_reg::PL1_WATTS, 65, 2_000).unwrap();
+        t1.write_host_reg(ec_reg::PL2_WATTS, 130, 2_000).unwrap();
+        t1.write_host_reg(ec_reg::PL4_WATTS, 200, 2_000).unwrap();
+        t1.write_host_reg(ec_reg::CTGP_WATTS, 25, 2_000).unwrap();
+        t1.write_host_reg(ec_reg::DB_TPP_TARGET, 0xFF, 2_000)
+            .unwrap();
+        t1.write_host_reg(ec_reg::DB_MAX_TGP, 25, 2_000).unwrap();
+        t1.write_host_reg(
+            ec_reg::CTGP_DB_CTRL,
+            ec_bits::CTGP_ENABLE_BIT | ec_bits::DB_ENABLE_BIT | ec_bits::DB_APPLY_BIT,
+            2_000,
+        )
+        .unwrap();
+        assert_eq!(t0.observe(), t1.observe());
+
+        // 3. Battery charging: touchpad LED bit preserved, 0x07B9 limit reached at 80%.
+        t0.set_touchpad_led_bit(true);
+        t0.set_charge_mode(EcChargeMode::Moderate);
+        t0.set_charge_end_threshold(80).unwrap();
+        t0.set_battery_soc(85);
+        t1.set_ec_touchpad_led_bit(true);
+        t1.write_host_reg(ec_reg::CHARGE_MODE, EcChargeMode::Moderate.to_bits(), 3_000)
+            .unwrap();
+        t1.write_host_reg(ec_reg::CHARGE_CTRL, 80, 3_000).unwrap();
+        t1.set_ec_battery_soc(85);
+        assert_eq!(t0.observe(), t1.observe());
+
+        // 4. Liquid cooler + PWUP level 5.
+        let ev0 = t0.set_liquid_cooler(true, 5, 4_000).unwrap();
+        t1.write_host_reg(ec_reg::LC_STATUS, ec_bits::LC_CONNECTED_BIT, 4_000)
+            .unwrap();
+        let ev1 = t1.set_ec_pwup_level(5, 4_000).unwrap();
+        assert_eq!(ev0, ev1);
+        assert_eq!(t0.observe(), t1.observe());
+
+        // 5. RamFan 1.5 split curves.
+        let table = RamFanTable::default();
+        t0.set_ramfan_table(table.clone(), true).unwrap();
+        t1.load_ramfan_table(&table, true, 5_000).unwrap();
+        let r0 = t0.step_thermal(6_000, 70, 50);
+        let r1 = t1.step_thermal(6_000, 70, 50);
+        assert_eq!(r0, r1);
+        assert_eq!(t0.observe(), t1.observe());
+
+        // 6. Manual fan duty -> Overheat -> Autonomous EC Thermal Override (C08).
+        let _ = t0.set_manual_fan_duty(40, 40, 7_000).unwrap();
+        let _ = t1.set_manual_fan_duties(40, 40, 7_000).unwrap();
+        assert_eq!(t0.observe(), t1.observe());
+
+        let ov0 = t0.step_thermal(8_000, 97, 72);
+        let ov1 = t1.step_thermal(8_000, 97, 72);
+        assert_eq!(ov0, ov1);
+        assert_eq!(t0.observe(), t1.observe());
+        assert!(t1.observe().thermal_override_active);
+        assert_eq!(t1.observe().fan_mode, EcFanControlMode::Auto);
+        assert_eq!(t1.observe().cpu_fan_duty_raw, EC_FAN_DUTY_MAX_RAW);
+        assert_eq!(t1.observe().gpu_fan_duty_raw, EC_FAN_DUTY_MAX_RAW);
+        assert!(ov1.iter().any(|e| e.boot_ns == 8_000
+            && e.change
+                == ActuatorChange::WmiEventLatch {
+                    code: EC_WMI_SAFETY_CODE
+                }));
+
+        // 7. Cooldown release below hysteresis threshold.
+        let cd0 = t0.step_thermal(9_000, 80, 65);
+        let cd1 = t1.step_thermal(9_000, 80, 65);
+        assert_eq!(cd0, cd1);
+        assert_eq!(t0.observe(), t1.observe());
+        assert!(!t1.observe().thermal_override_active);
+    }
+
+    #[test]
+    fn tier1_thermal_override_feeds_inou0000_acpi_bridge_wmi_queue() {
+        use crate::acpi_bridge::{Inou0000AcpiBridge, WMI_EVENT_GUID_ABBC0F72, WMI_EVENT_SAFETY};
+
+        let mut ec = Tier1EcModel::new();
+        let _ = ec.set_manual_fan_duties(20, 20, 10_000).unwrap();
+        let actuator_events = ec.step_thermal(15_500, 96, 80);
+
+        let mut bridge = Inou0000AcpiBridge::new();
+        let wmi_events = bridge
+            .ingest_actuator_events(&actuator_events)
+            .expect("ingest thermal override WMI events");
+        assert_eq!(wmi_events.len(), 1);
+        assert_eq!(wmi_events[0].guid, WMI_EVENT_GUID_ABBC0F72);
+        assert_eq!(wmi_events[0].boot_ns, 15_500);
+        assert_eq!(wmi_events[0].q_code, 0x66);
+        assert_eq!(wmi_events[0].event_code, WMI_EVENT_SAFETY);
+    }
+}

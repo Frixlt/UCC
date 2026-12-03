@@ -1,9 +1,10 @@
 /*
- * Clean-room ACPI ASL stub for INOU0000 and WMI event GUID ABBC0F72 (Phase 0b).
+ * Clean-room ACPI ASL stub for INOU0000 and WMI GUIDs ABBC0F6F / ABBC0F72 (Phase 2).
  *
  * Public CI test fixture only: contains zero vendor firmware tables or OEM dumps.
  * Models ECRR, ECRW, SMRW (including WRBF 16-byte buffer requirement / AE_AML_BUFFER_LIMIT),
- * PWUP (levels 0..=7), _Qxx EC query dispatch, and WMI event notification ABBC0F72.
+ * PWUP (levels 0..=7), _Qxx EC query dispatch (_Q10, _Q40, _Q66, _QA7, _QAB, _QAC, _QB0, _QC8),
+ * and WMI command/event interfaces ABBC0F6F and ABBC0F72.
  */
 
 Scope (\_SB)
@@ -32,16 +33,13 @@ Scope (\_SB)
 
         Name (PWLV, 0x00)
 
-        /*
-         * ECRR(Arg0: 16-bit EC XRAM address in 0x0400..0x0FFF) -> u8
-         */
+        /* ECRR(Arg0: 16-bit EC XRAM address in 0x0400..0x0FFF) -> u8 */
         Method (ECRR, 1, Serialized)
         {
             If ((Arg0 < 0x0400) || (Arg0 > 0x0FFF))
             {
                 Return (0xFF)
             }
-            Local0 = (Arg0 - 0x0400)
             OperationRegion (ERGN, EmbeddedControl, Arg0, 0x01)
             Field (ERGN, ByteAcc, NoLock, Preserve)
             {
@@ -50,9 +48,7 @@ Scope (\_SB)
             Return (EBYT)
         }
 
-        /*
-         * ECRW(Arg0: 16-bit EC XRAM address, Arg1: u8 value) -> 0 on success
-         */
+        /* ECRW(Arg0: 16-bit EC XRAM address, Arg1: u8 value) -> 0 on success */
         Method (ECRW, 2, Serialized)
         {
             If ((Arg0 < 0x0400) || (Arg0 > 0x0FFF))
@@ -70,9 +66,7 @@ Scope (\_SB)
 
         /*
          * SMRW(Arg0: Buffer >= 16 bytes, <= 64 bytes) -> Buffer(16)
-         *
-         * Unconditionally defines WRBF at bits 8..103 (bytes 1..12) to mirror the
-         * AE_AML_BUFFER_LIMIT hazard when a caller supplies a short (< 16-byte) buffer.
+         * Unconditionally defines WRBF at bits 8..103 to mirror AE_AML_BUFFER_LIMIT.
          */
         Method (SMRW, 1, Serialized)
         {
@@ -84,7 +78,6 @@ Scope (\_SB)
             Name (RBUF, Buffer (0x10) { 0x00 })
             If (SMOP == 0xBB)
             {
-                /* Read key from 12-byte clean-room table */
                 If (SMAD < 0x0C)
                 {
                     Local0 = DerefOf (SMTB [SMAD])
@@ -95,7 +88,6 @@ Scope (\_SB)
             }
             ElseIf (SMOP == 0xCC)
             {
-                /* Write key into 12-byte clean-room table */
                 If (SMAD < 0x0C)
                 {
                     SMTB [SMAD] = SMVL
@@ -107,10 +99,7 @@ Scope (\_SB)
             Return (RBUF)
         }
 
-        /*
-         * PWUP(Arg0: level 0..=7) -> applied level
-         * Updates 0x07C7 BIT(4:2) and triggers WMI EV_HWOC (0x00C2).
-         */
+        /* PWUP(Arg0: level 0..=7) -> applied level; updates 0x07C7 BIT(4:2) */
         Method (PWUP, 1, Serialized)
         {
             Local0 = (Arg0 & 0x07)
@@ -122,38 +111,38 @@ Scope (\_SB)
         }
 
         /* EC Query handlers (_Qxx) -> WMI ABBC0F72 */
-        Method (_Q10, 0, NotSerialized)
-        {
-            WMIE = 0xAB
-            Notify (\_SB.WMID, 0xD0)
-        }
-
-        Method (_Q40, 0, NotSerialized)
-        {
-            WMIE = 0xC2
-            Notify (\_SB.WMID, 0xD0)
-        }
-
-        Method (_Q66, 0, NotSerialized)
-        {
-            WMIE = 0xBB
-            Notify (\_SB.WMID, 0xD0)
-        }
+        Method (_Q10, 0, NotSerialized) { WMIE = 0xAB; Notify (\_SB.WMID, 0xD0) }
+        Method (_Q40, 0, NotSerialized) { WMIE = 0xC2; Notify (\_SB.WMID, 0xD0) }
+        Method (_Q66, 0, NotSerialized) { WMIE = 0xBB; Notify (\_SB.WMID, 0xD0) }
+        Method (_QA7, 0, NotSerialized) { WMIE = 0xA7; Notify (\_SB.WMID, 0xD0) }
+        Method (_QAB, 0, NotSerialized) { WMIE = 0xAB; Notify (\_SB.WMID, 0xD0) }
+        Method (_QAC, 0, NotSerialized) { WMIE = 0xAC; Notify (\_SB.WMID, 0xD0) }
+        Method (_QB0, 0, NotSerialized) { WMIE = 0xB0; Notify (\_SB.WMID, 0xD0) }
+        Method (_QC8, 0, NotSerialized) { WMIE = 0xC8; Notify (\_SB.WMID, 0xD0) }
     }
 
-    /* Clean-room WMI event device exposing GUID ABBC0F72-8EA1-11D1-00A0-C90629100000 */
+    /* Clean-room WMI device exposing GUIDs ABBC0F6F (method) and ABBC0F72 (event) */
     Device (WMID)
     {
         Name (_HID, "PNP0C14")
         Name (_UID, "UCCWMI")
 
-        /* _WDG descriptor: GUID ABBC0F72-8EA1-11D1-00A0-C90629100000, notify 0xD0 */
-        Name (_WDG, Buffer (0x14)
+        /* _WDG descriptors: ABBC0F6F (method AA) and ABBC0F72 (event notify 0xD0) */
+        Name (_WDG, Buffer (0x28)
         {
+            0x6F, 0x0F, 0xBC, 0xAB, 0xA1, 0x8E, 0xD1, 0x11,
+            0x00, 0xA0, 0xC9, 0x06, 0x29, 0x10, 0x00, 0x00,
+            0x41, 0x41, 0x01, 0x02,
             0x72, 0x0F, 0xBC, 0xAB, 0xA1, 0x8E, 0xD1, 0x11,
             0x00, 0xA0, 0xC9, 0x06, 0x29, 0x10, 0x00, 0x00,
             0xD0, 0x00, 0x01, 0x08
         })
+
+        Method (WMAA, 3, NotSerialized)
+        {
+            WMIE = (Arg2 & 0xFF)
+            Return (WMIE)
+        }
 
         Method (_WED, 1, NotSerialized)
         {
