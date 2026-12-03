@@ -201,8 +201,13 @@ LEAK_GUARD_ALLOWED_BINARY_DIRS: tuple[str, ...] = (
     "assets/",
     "icons/",
 )
+LEAK_GUARD_ALLOWED_IMAGE_EXTENSIONS: frozenset[str] = frozenset(
+    {".png", ".jpg", ".jpeg", ".webp", ".ico", ".icns"}
+)
 LEAK_GUARD_CLEANROOM_PREFIX = "tools/cleanroom-stubs/"
+LEAK_GUARD_CLEANROOM_MAX_BYTES = 16 * 1024  # strict < 16 KiB
 DEFINITION_BLOCK_RE = re.compile(rb"\bDefinitionBlock\s*\(", re.IGNORECASE)
+ACPI_TABLE_TEXT_RE = re.compile(rb"\b(?:DSDT|SSDT)\b", re.IGNORECASE)
 ACPI_TABLE_SIGNATURES: tuple[bytes, ...] = (b"DSDT", b"SSDT")
 
 
@@ -483,16 +488,40 @@ def check_release_evidence_gate(toml_data: dict, target_release: str) -> list[st
     return errors
 
 
+def _has_valid_image_magic(suffix: str, data: bytes) -> bool:
+    """Validate magic bytes for allowlisted image extensions in binary asset dirs."""
+    if suffix == ".png":
+        return data.startswith(b"\x89PNG\r\n\x1a\n")
+    if suffix in (".jpg", ".jpeg"):
+        return data.startswith(b"\xff\xd8\xff")
+    if suffix == ".webp":
+        return len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+    if suffix == ".ico":
+        return data.startswith(b"\x00\x00\x01\x00")
+    if suffix == ".icns":
+        return data.startswith(b"icns")
+    return False
+
+
 def _list_tracked_files(repo_root: Path) -> list[str]:
-    """Return git-tracked relative paths (or walk repo_root if not a git worktree)."""
+    """Return git-tracked and untracked non-ignored relative paths (or walk repo_root)."""
     proc = subprocess.run(
-        ["git", "-C", str(repo_root), "ls-files", "-z"],
+        [
+            "git",
+            "-C",
+            str(repo_root),
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ],
         capture_output=True,
         check=False,
     )
     if proc.returncode == 0:
         raw = proc.stdout.decode("utf-8", errors="surrogateescape")
-        return [rel for rel in raw.split("\0") if rel]
+        return list(dict.fromkeys(rel for rel in raw.split("\0") if rel))
     rels: list[str] = []
     for path in sorted(repo_root.rglob("*")):
         if path.is_file():
@@ -535,28 +564,33 @@ def check_firmware_leak_guard(
         if rel_posix.startswith(LEAK_GUARD_CLEANROOM_PREFIX):
             if is_binary:
                 errors.append(f"Leak-Guard (B5): binary file forbidden in cleanroom stubs: `{rel_posix}`.")
-            if len(data) > 16 * 1024:
-                errors.append(f"Leak-Guard (B5): cleanroom stub exceeds 16 KiB limit ({len(data)} bytes): `{rel_posix}`.")
+            if len(data) >= LEAK_GUARD_CLEANROOM_MAX_BYTES:
+                errors.append(
+                    f"Leak-Guard (B5): cleanroom stub exceeds 16 KiB limit ({len(data)} bytes, must be < 16384): `{rel_posix}`."
+                )
+            if ACPI_TABLE_TEXT_RE.search(data):
+                errors.append(
+                    f"Leak-Guard (B5): ACPI `DSDT`/`SSDT` token forbidden in cleanroom stubs: `{rel_posix}`."
+                )
         if is_binary and len(data) > LEAK_GUARD_MAX_BINARY_BYTES:
             if not rel_posix.startswith(LEAK_GUARD_ALLOWED_BINARY_DIRS):
                 errors.append(
                     f"Leak-Guard (B5): binary blob > 64 KiB ({len(data)} bytes) outside allowed directories: `{rel_posix}`."
                 )
+            elif suffix not in LEAK_GUARD_ALLOWED_IMAGE_EXTENSIONS or not _has_valid_image_magic(suffix, data):
+                errors.append(
+                    f"Leak-Guard (B5): binary blob > 64 KiB ({len(data)} bytes) in allowed directory lacks allowlisted image extension/magic bytes: `{rel_posix}`."
+                )
 
-        if (
-            is_binary
-            and len(data) >= 36
-            and data[:4] in ACPI_TABLE_SIGNATURES
-            and not rel_posix.startswith(LEAK_GUARD_CLEANROOM_PREFIX)
-        ):
+        if is_binary and len(data) >= 36 and data[:4] in ACPI_TABLE_SIGNATURES:
             sig = data[:4].decode("ascii")
             errors.append(
-                f"Leak-Guard (B5): ACPI `{sig}` binary table header detected outside `{LEAK_GUARD_CLEANROOM_PREFIX}`: `{rel_posix}`."
+                f"Leak-Guard (B5): ACPI `{sig}` binary table header detected: `{rel_posix}`."
             )
 
-        if not rel_posix.startswith(LEAK_GUARD_CLEANROOM_PREFIX) and DEFINITION_BLOCK_RE.search(data):
+        if DEFINITION_BLOCK_RE.search(data):
             errors.append(
-                f"Leak-Guard (B5): ASL `DefinitionBlock` signature detected outside `{LEAK_GUARD_CLEANROOM_PREFIX}`: `{rel_posix}`."
+                f"Leak-Guard (B5): ASL `DefinitionBlock` signature detected: `{rel_posix}`."
             )
 
     return errors
