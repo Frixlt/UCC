@@ -503,20 +503,44 @@ impl Tier1EcModel {
         gpu_temp_c: u8,
         boot_ns: u64,
     ) -> Result<Vec<TimestampedActuatorEvent>, EcModelError> {
+        self.validate_boot_ns(boot_ns)?;
         let mut evs = Vec::new();
-        let ap6 = self.read_reg_unchecked(ec_reg::AP_OEM_6);
-        evs.extend(self.write_host_reg(
-            ec_reg::AP_OEM_6,
-            ap6 & !ec_bits::RAMFAN_LATCH_BIT,
-            boot_ns,
-        )?);
-        let fm = self.read_reg_unchecked(ec_reg::FAN_MANUAL_MODE);
-        let cleared = if self.thermal_override_active {
-            (fm & !ec_bits::FAN_UFME_BIT) | ec_bits::FAN_BOOST_BIT
+
+        // Update AP_OEM_6 and FAN_MANUAL_MODE directly in XRAM before step_thermal() so
+        // fan duties are computed once against the fresh (cpu_temp_c, gpu_temp_c) instead
+        // of transiently applying stale/zero temperatures.
+        let ap6_cur = self.read_reg_unchecked(ec_reg::AP_OEM_6);
+        let ap6_next = ap6_cur & !ec_bits::RAMFAN_LATCH_BIT;
+        if ap6_next != ap6_cur {
+            let _ = self.xram.write(ec_reg::AP_OEM_6, ap6_next);
+            evs.push(TimestampedActuatorEvent {
+                boot_ns,
+                change: ActuatorChange::XramWrite {
+                    addr: ec_reg::AP_OEM_6,
+                    old_value: ap6_cur,
+                    new_value: ap6_next,
+                },
+            });
+        }
+
+        let fm_cur = self.read_reg_unchecked(ec_reg::FAN_MANUAL_MODE);
+        let fm_next = if self.thermal_override_active {
+            (fm_cur & !ec_bits::FAN_UFME_BIT) | ec_bits::FAN_BOOST_BIT
         } else {
-            fm & !(ec_bits::FAN_UFME_BIT | ec_bits::FAN_BOOST_BIT)
+            fm_cur & !(ec_bits::FAN_UFME_BIT | ec_bits::FAN_BOOST_BIT)
         };
-        evs.extend(self.write_host_reg(ec_reg::FAN_MANUAL_MODE, cleared, boot_ns)?);
+        if fm_next != fm_cur {
+            let _ = self.xram.write(ec_reg::FAN_MANUAL_MODE, fm_next);
+            evs.push(TimestampedActuatorEvent {
+                boot_ns,
+                change: ActuatorChange::XramWrite {
+                    addr: ec_reg::FAN_MANUAL_MODE,
+                    old_value: fm_cur,
+                    new_value: fm_next,
+                },
+            });
+        }
+
         evs.extend(self.step_thermal(boot_ns, cpu_temp_c, gpu_temp_c)?);
         Ok(evs)
     }
