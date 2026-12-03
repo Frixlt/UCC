@@ -430,6 +430,7 @@ jobs:
           ARCH_REPO_GPG_PASSPHRASE: ${{ secrets.ARCH_REPO_GPG_PASSPHRASE }}
         run: |
           set -euo pipefail
+          command -v zstd >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y --no-install-recommends zstd)
           VERSION="$(awk '/^\[workspace\.package\]/{f=1;next} /^\[/{f=0} f && /^version *=/{gsub(/.*version *= *"|".*/,""); print; exit}' Cargo.toml)"
           bash scripts/build_arch_repo.sh \
             --mode sign-packages \
@@ -544,8 +545,6 @@ jobs:
       - name: Configure GitHub Pages
         if: steps.freshness.outputs.deploy_pages == 'true'
         uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
-        with:
-          enablement: true
 
       - name: Upload GitHub Pages artifact
         if: steps.freshness.outputs.deploy_pages == 'true'

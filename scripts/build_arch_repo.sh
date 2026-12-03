@@ -185,18 +185,21 @@ EOF
   export GNUPGHOME="$GPG_TMP"
   gpgconf --launch gpg-agent
 
-  printf '%s\n' "$ARCH_REPO_GPG_KEY" | gpg --batch --import
+  if [[ -n "${ARCH_REPO_GPG_PASSPHRASE:-}" ]]; then
+    PASS_FILE="${GPG_TMP}/passphrase"
+    (umask 077 && printf '%s' "$ARCH_REPO_GPG_PASSPHRASE" > "$PASS_FILE")
+    chmod 600 "$PASS_FILE"
+  fi
+
+  local import_args=(--batch --pinentry-mode loopback)
+  if [[ -n "$PASS_FILE" ]]; then
+    import_args+=(--passphrase-file "$PASS_FILE")
+  fi
+  printf '%s\n' "$ARCH_REPO_GPG_KEY" | gpg "${import_args[@]}" --import
   GPG_FPR="$(gpg --list-secret-keys --with-colons | awk -F: '$1=="fpr"{print $10; exit}')"
   if [[ -z "$GPG_FPR" ]]; then
     echo "ERROR: ARCH_REPO_GPG_KEY was provided, but no secret key fingerprint could be read" >&2
     exit 1
-  fi
-
-  if [[ -n "${ARCH_REPO_GPG_PASSPHRASE:-}" ]]; then
-    PASS_FILE="${GPG_TMP}/passphrase"
-    umask 077
-    printf '%s' "$ARCH_REPO_GPG_PASSPHRASE" > "$PASS_FILE"
-    chmod 600 "$PASS_FILE"
   fi
 }
 
@@ -362,7 +365,7 @@ verify_expected_packages() {
       if command -v bsdtar >/dev/null 2>&1; then
         pkginfo="$(bsdtar -xOf "$pkg" .PKGINFO)"
       else
-        pkginfo="$(zstd -dc "$pkg" | tar -xOf - .PKGINFO)"
+        pkginfo="$(tar --use-compress-program=zstd -xOf "$pkg" .PKGINFO)"
       fi
       pkgname="$(awk -F' = ' '$1=="pkgname"{print $2; exit}' <<<"$pkginfo")"
       pkgver="$(awk -F' = ' '$1=="pkgver"{print $2; exit}' <<<"$pkginfo")"
@@ -458,7 +461,9 @@ run_index_db() {
     fi
 
     rm -f ucc-rusted.db* ucc-rusted.files*
-    if repo-add --help 2>&1 | grep -q -- '--include-sigs'; then
+    local repo_add_help
+    repo_add_help="$(repo-add --help 2>&1 || true)"
+    if [[ "$repo_add_help" == *"--include-sigs"* ]]; then
       repo-add --include-sigs ucc-rusted.db.tar.gz "${pkgs[@]}"
     else
       repo-add ucc-rusted.db.tar.gz "${pkgs[@]}"
