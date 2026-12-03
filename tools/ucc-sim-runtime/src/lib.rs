@@ -902,4 +902,18 @@ mod tests {
             Verdict::InfrastructureError { .. }
         ));
     }
+
+    #[test]
+    fn step_adversarial_plant_preserves_existing_violation_dominance() {
+        let mut rt = SimRuntime::new(7, "violation-dominance");
+        rt.oracle.verdict = Verdict::Violation {
+            reasons: vec!["seeded thermal ceiling violation".to_owned()],
+        };
+        let err = rt.step_adversarial_plant(200, 100, &[]).unwrap_err();
+        assert!(matches!(err, Verdict::InfrastructureError { .. }));
+        assert!(
+            matches!(rt.oracle.verdict, Verdict::Violation { .. }),
+            "Violation must dominate InfrastructureError (C11)"
+        );
+    }
 }

@@ -107,12 +107,20 @@ impl SimRuntime {
         )
     }
 
+    /// Records a non-`Pass` verdict on `oracle.verdict` without downgrading an existing
+    /// `Verdict::Violation` (Contract `C11` dominance).
+    fn record_non_pass_verdict(&mut self, verdict: &Verdict) {
+        if !matches!(self.oracle.verdict, Verdict::Violation { .. }) {
+            self.oracle.verdict = verdict.clone();
+        }
+    }
+
     /// Pops and executes the next scheduled event in canonical order.
     pub fn step_next(&mut self) -> Result<Option<SimEvent>, Verdict> {
         let next = match self.scheduler.pop_next(&mut self.clock) {
             Ok(ev) => ev,
             Err(verdict) => {
-                self.oracle.verdict = verdict.clone();
+                self.record_non_pass_verdict(&verdict);
                 return Err(verdict);
             }
         };
@@ -145,7 +153,7 @@ impl SimRuntime {
                     )
                     .map_err(|err| {
                         let v = Verdict::from(err);
-                        self.oracle.verdict = v.clone();
+                        self.record_non_pass_verdict(&v);
                         v
                     })?;
                 self.ports.set_cpu_temp(next_temp);
@@ -238,7 +246,7 @@ impl SimRuntime {
             .step_multi_rate(&self.solver, start_boot_ns, end_boot_ns, events)
             .map_err(|err| {
                 let v = Verdict::from(err);
-                self.oracle.verdict = v.clone();
+                self.record_non_pass_verdict(&v);
                 v
             })?;
         self.ports.set_cpu_temp(out.cpu_temp_c);
@@ -282,8 +290,8 @@ impl SimRuntime {
                 break;
             }
             if let Err(verdict) = self.step_next() {
-                self.oracle.verdict = verdict.clone();
-                return verdict;
+                self.record_non_pass_verdict(&verdict);
+                return self.oracle.verdict.clone();
             }
         }
         self.oracle.verdict.clone()
@@ -390,13 +398,15 @@ impl SimRuntime {
                 };
                 let mut oracle = snapshot.oracle_state.clone();
                 oracle.observed_max_temp_c = canonicalize_f64(oracle.observed_max_temp_c);
-                oracle.verdict = Verdict::InfrastructureError {
-                    reason: InfraErrorReason::SolverNonConvergence {
-                        reason,
-                        iter: 0,
-                        residual: None,
-                    },
-                };
+                if !matches!(oracle.verdict, Verdict::Violation { .. }) {
+                    oracle.verdict = Verdict::InfrastructureError {
+                        reason: InfraErrorReason::SolverNonConvergence {
+                            reason,
+                            iter: 0,
+                            residual: None,
+                        },
+                    };
+                }
                 Self {
                     clock,
                     scheduler,

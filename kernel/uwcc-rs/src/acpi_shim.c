@@ -554,7 +554,7 @@ static void uwcc_deadman_trigger_restore_nonblocking(bool only_if_idle)
 	int ret;
 
 	spin_lock(&uwcc_deadman_lock);
-	if (only_if_idle && uwcc_deadman.armed) {
+	if (uwcc_deadman.armed) {
 		spin_unlock(&uwcc_deadman_lock);
 		return;
 	}

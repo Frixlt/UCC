@@ -293,6 +293,10 @@ pub struct AdversarialPlantEnvelope {
     #[serde(serialize_with = "serialize_canonical_f64")]
     pub dust_resistance_multiplier: f64,
     pub active_profiles: BTreeMap<String, AdversarialProfile>,
+    #[serde(default)]
+    pub nominal_ambient_temp_c: Option<f64>,
+    #[serde(default)]
+    pub nominal_power_w: Option<(f64, f64)>,
     pub last_boot_ns: u64,
     pub total_substeps: u64,
 }
@@ -313,6 +317,8 @@ impl Default for AdversarialPlantEnvelope {
             pump_failed: false,
             dust_resistance_multiplier: 1.0,
             active_profiles: BTreeMap::new(),
+            nominal_ambient_temp_c: None,
+            nominal_power_w: None,
             last_boot_ns: 0,
             total_substeps: 0,
         }
@@ -353,6 +359,10 @@ impl AdversarialPlantEnvelope {
             pump_failed: self.pump_failed,
             dust_resistance_multiplier: canonicalize_f64(self.dust_resistance_multiplier),
             active_profiles: profiles,
+            nominal_ambient_temp_c: self.nominal_ambient_temp_c.map(canonicalize_f64),
+            nominal_power_w: self
+                .nominal_power_w
+                .map(|(c, g)| (canonicalize_f64(c), canonicalize_f64(g))),
             last_boot_ns: self.last_boot_ns,
             total_substeps: self.total_substeps,
         }
@@ -367,6 +377,8 @@ impl AdversarialPlantEnvelope {
                 return;
             }
             AdversarialProfile::WorstCaseAmbient { ambient_temp_c } => {
+                self.nominal_ambient_temp_c
+                    .get_or_insert(self.ambient_temp_c);
                 self.ambient_temp_c = *ambient_temp_c;
             }
             AdversarialProfile::DustCloggedHeatsink {
@@ -378,6 +390,8 @@ impl AdversarialPlantEnvelope {
                 cpu_power_w,
                 gpu_power_w,
             } => {
+                self.nominal_power_w
+                    .get_or_insert((self.cpu_power_w, self.gpu_power_w));
                 self.cpu_power_w = *cpu_power_w;
                 self.gpu_power_w = *gpu_power_w;
             }
@@ -392,11 +406,18 @@ impl AdversarialPlantEnvelope {
             .insert(profile.kind_key().to_owned(), profile);
     }
 
-    /// Clears all adversarial overlays back to nominal cooling/ambient degradation defaults.
+    /// Clears all adversarial overlays back to nominal cooling, ambient, and load baselines.
     pub fn reset_profiles(&mut self) {
         self.fan_stuck_zero = false;
         self.pump_failed = false;
         self.dust_resistance_multiplier = 1.0;
+        if let Some(amb) = self.nominal_ambient_temp_c.take() {
+            self.ambient_temp_c = amb;
+        }
+        if let Some((cpu_w, gpu_w)) = self.nominal_power_w.take() {
+            self.cpu_power_w = cpu_w;
+            self.gpu_power_w = gpu_w;
+        }
         self.active_profiles.clear();
     }
 
@@ -411,12 +432,19 @@ impl AdversarialPlantEnvelope {
             }
             ActuatorChange::CpuPowerW(w) => {
                 self.cpu_power_w = w;
+                if let Some((ref mut nom_cpu, _)) = self.nominal_power_w {
+                    *nom_cpu = w;
+                }
             }
             ActuatorChange::GpuPowerW(w) => {
                 self.gpu_power_w = w;
+                if let Some((_, ref mut nom_gpu)) = self.nominal_power_w {
+                    *nom_gpu = w;
+                }
             }
             ActuatorChange::AmbientTempC(t) => {
                 self.ambient_temp_c = t;
+                self.nominal_ambient_temp_c = None;
             }
             ActuatorChange::ApplyProfile(p) => {
                 self.apply_profile(p);
@@ -450,7 +478,7 @@ impl AdversarialPlantEnvelope {
     /// Computes effective sink-to-ambient thermal resistance (K/W) using pure-Rust `det_exp`.
     pub fn effective_sink_resistance(&self) -> Result<f64, SolverError> {
         self.params.validate()?;
-        if !self.dust_resistance_multiplier.is_finite() || self.dust_resistance_multiplier <= 0.0 {
+        if !self.dust_resistance_multiplier.is_finite() || self.dust_resistance_multiplier < 1.0 {
             return Err(SolverError::SolverNonConvergence {
                 reason: format!(
                     "invalid dust_resistance_multiplier={}",
@@ -477,13 +505,8 @@ impl AdversarialPlantEnvelope {
         Ok(canonicalize_f64(r_eff))
     }
 
-    /// Advances the coupled 3-node thermal network (CPU, dGPU, shared heatsink) by `dt_s`
-    /// using an implicit Backward Euler step verified against `solver` tolerances.
-    pub fn step_dt(
-        &mut self,
-        solver: &BackwardEulerSolver,
-        dt_s: f64,
-    ) -> Result<PlantStepOutput, SolverError> {
+    /// Fail-closed validation of solver parameters, plant temperatures/powers, and sink resistance.
+    pub fn validate_state(&self, solver: &BackwardEulerSolver) -> Result<(), SolverError> {
         if !solver.abs_tol.is_finite()
             || solver.abs_tol <= 0.0
             || !solver.rel_tol.is_finite()
@@ -492,13 +515,6 @@ impl AdversarialPlantEnvelope {
         {
             return Err(SolverError::SolverNonConvergence {
                 reason: "invalid solver tolerances or max_iters == 0".to_owned(),
-                iter: 0,
-                residual: None,
-            });
-        }
-        if !dt_s.is_finite() || dt_s <= 0.0 {
-            return Err(SolverError::SolverNonConvergence {
-                reason: format!("non-finite or non-positive dt_s={dt_s}"),
                 iter: 0,
                 residual: None,
             });
@@ -518,6 +534,25 @@ impl AdversarialPlantEnvelope {
                 residual: None,
             });
         }
+        let _ = self.effective_sink_resistance()?;
+        Ok(())
+    }
+
+    /// Advances the coupled 3-node thermal network (CPU, dGPU, shared heatsink) by `dt_s`
+    /// using an implicit Backward Euler step verified against `solver` tolerances.
+    pub fn step_dt(
+        &mut self,
+        solver: &BackwardEulerSolver,
+        dt_s: f64,
+    ) -> Result<PlantStepOutput, SolverError> {
+        if !dt_s.is_finite() || dt_s <= 0.0 {
+            return Err(SolverError::SolverNonConvergence {
+                reason: format!("non-finite or non-positive dt_s={dt_s}"),
+                iter: 0,
+                residual: None,
+            });
+        }
+        self.validate_state(solver)?;
 
         let r_sink_amb = self.effective_sink_resistance()?;
         let p = self.params;
@@ -698,15 +733,18 @@ impl AdversarialPlantEnvelope {
             grouped.entry(ev.boot_ns).or_default().push(&ev.change);
         }
 
+        let mut next = self.clone();
+        next.validate_state(solver)?;
+
         let mut cursor = start_boot_ns;
         let mut substeps_executed = 0u64;
-        let mut peak_cpu = canonicalize_f64(self.cpu_temp_c);
-        let mut peak_gpu = canonicalize_f64(self.gpu_temp_c);
+        let mut peak_cpu = canonicalize_f64(next.cpu_temp_c);
+        let mut peak_gpu = canonicalize_f64(next.gpu_temp_c);
 
         for (ev_ns, changes) in grouped {
             if ev_ns > cursor {
                 let dt_s = ((ev_ns - cursor) as f64) * 1e-9;
-                let out = self.step_dt(solver, dt_s)?;
+                let out = next.step_dt(solver, dt_s)?;
                 substeps_executed = substeps_executed.saturating_add(out.substeps_executed);
                 if out.cpu_temp_c > peak_cpu {
                     peak_cpu = out.cpu_temp_c;
@@ -717,13 +755,13 @@ impl AdversarialPlantEnvelope {
                 cursor = ev_ns;
             }
             for ch in changes {
-                self.apply_change(ch);
+                next.apply_change(ch);
             }
         }
 
         if end_boot_ns > cursor {
             let dt_s = ((end_boot_ns - cursor) as f64) * 1e-9;
-            let out = self.step_dt(solver, dt_s)?;
+            let out = next.step_dt(solver, dt_s)?;
             substeps_executed = substeps_executed.saturating_add(out.substeps_executed);
             if out.cpu_temp_c > peak_cpu {
                 peak_cpu = out.cpu_temp_c;
@@ -733,7 +771,9 @@ impl AdversarialPlantEnvelope {
             }
         }
 
-        self.last_boot_ns = end_boot_ns;
+        next.validate_state(solver)?;
+        next.last_boot_ns = end_boot_ns;
+        *self = next;
 
         Ok(PlantStepOutput {
             cpu_temp_c: canonicalize_f64(self.cpu_temp_c),
@@ -781,8 +821,17 @@ impl AdversarialPlantEnvelope {
             });
         }
 
+        self.validate_state(solver)?;
+
         let required_budget_s =
             canonicalize_f64(deadman_timeout_s + latency_to_safe_s + uncertainty_s);
+        if !required_budget_s.is_finite() {
+            return Err(SolverError::SolverNonConvergence {
+                reason: "non-finite required_budget_s overflow".to_owned(),
+                iter: 0,
+                residual: None,
+            });
+        }
 
         if self.cpu_temp_c >= critical_cpu_c {
             return Ok(ThermalMarginReport {
@@ -807,25 +856,27 @@ impl AdversarialPlantEnvelope {
             });
         }
 
-        let raw_steps = (max_horizon_s / step_s).ceil();
-        if !raw_steps.is_finite() || raw_steps > 1_000_000.0 {
+        let needed_steps = (max_horizon_s / step_s).ceil();
+        if !needed_steps.is_finite() || needed_steps > 1_000_000.0 {
             return Err(SolverError::SolverNonConvergence {
                 reason: format!(
-                    "thermal margin step budget exceeds 1_000_000 substeps (max_horizon_s={max_horizon_s}, step_s={step_s})"
+                    "thermal margin horizon exceeds 1_000_000 steps (needed={needed_steps})"
                 ),
                 iter: 0,
                 residual: None,
             });
         }
+        let max_steps = needed_steps as u64;
+
         let mut probe = self.clone();
         let mut elapsed_s = 0.0_f64;
-        let max_steps = raw_steps as u64;
         let mut critical_node = None;
 
-        for _ in 0..max_steps {
+        for step_idx in 0..max_steps {
             let prev_cpu = probe.cpu_temp_c;
             let prev_gpu = probe.gpu_temp_c;
-            let dt = step_s.min(max_horizon_s - elapsed_s);
+            let next_elapsed = (((step_idx + 1) as f64) * step_s).min(max_horizon_s);
+            let dt = next_elapsed - elapsed_s;
             if dt <= 0.0 {
                 break;
             }
@@ -856,7 +907,7 @@ impl AdversarialPlantEnvelope {
                 break;
             }
 
-            elapsed_s = canonicalize_f64(elapsed_s + dt);
+            elapsed_s = canonicalize_f64(next_elapsed);
             if elapsed_s >= max_horizon_s {
                 break;
             }
@@ -1049,5 +1100,81 @@ mod tests {
         };
         let err2 = plant2.step_dt(&solver, 0.1).unwrap_err();
         assert!(matches!(err2, SolverError::SolverNonConvergence { .. }));
+    }
+
+    #[test]
+    fn step_multi_rate_is_atomic_and_validates_zero_dt_and_end_boundary() {
+        let solver = BackwardEulerSolver::default();
+        let mut plant = AdversarialPlantEnvelope::default();
+        let before = plant.clone();
+
+        // Zero-dt window with invalid state must fail closed.
+        let mut bad_plant = AdversarialPlantEnvelope {
+            cpu_temp_c: f64::NAN,
+            ..Default::default()
+        };
+        assert!(bad_plant.step_multi_rate(&solver, 100, 100, &[]).is_err());
+
+        // End-boundary event introducing invalid state must fail closed AND leave plant unchanged.
+        let events = vec![
+            TimestampedActuatorEvent {
+                boot_ns: 500_000_000,
+                change: ActuatorChange::CpuPowerW(80.0),
+            },
+            TimestampedActuatorEvent {
+                boot_ns: 1_000_000_000,
+                change: ActuatorChange::CpuPowerW(-5.0),
+            },
+        ];
+        assert!(plant
+            .step_multi_rate(&solver, 0, 1_000_000_000, &events)
+            .is_err());
+        assert_eq!(plant, before, "failed step_multi_rate must not mutate self");
+    }
+
+    #[test]
+    fn evaluate_thermal_margin_validates_state_budget_and_step_limit() {
+        let solver = BackwardEulerSolver::default();
+        let inf_plant = AdversarialPlantEnvelope {
+            cpu_temp_c: f64::INFINITY,
+            ..Default::default()
+        };
+        assert!(inf_plant
+            .evaluate_thermal_margin(&solver, 15.0, 2.0, 1.0, 105.0, 95.0, 0.25, 60.0)
+            .is_err());
+
+        let normal = AdversarialPlantEnvelope::default();
+        assert!(normal
+            .evaluate_thermal_margin(&solver, f64::MAX, f64::MAX, 1.0, 105.0, 95.0, 0.25, 60.0)
+            .is_err());
+        assert!(normal
+            .evaluate_thermal_margin(&solver, 15.0, 2.0, 1.0, 105.0, 95.0, 1e-6, 10.0)
+            .is_err());
+    }
+
+    #[test]
+    fn reset_profiles_restores_ambient_and_power_and_rejects_sub_unit_dust() {
+        let mut plant = AdversarialPlantEnvelope::default();
+        let nom_amb = plant.ambient_temp_c;
+        let nom_cpu = plant.cpu_power_w;
+        let nom_gpu = plant.gpu_power_w;
+
+        plant.apply_profile(AdversarialProfile::WorstCaseAmbient {
+            ambient_temp_c: 45.0,
+        });
+        plant.apply_profile(AdversarialProfile::SuddenLoadStep {
+            cpu_power_w: 140.0,
+            gpu_power_w: 150.0,
+        });
+        assert_eq!(plant.ambient_temp_c, 45.0);
+        assert_eq!(plant.cpu_power_w, 140.0);
+
+        plant.apply_profile(AdversarialProfile::Nominal);
+        assert_eq!(plant.ambient_temp_c, nom_amb);
+        assert_eq!(plant.cpu_power_w, nom_cpu);
+        assert_eq!(plant.gpu_power_w, nom_gpu);
+
+        plant.dust_resistance_multiplier = 0.5;
+        assert!(plant.effective_sink_resistance().is_err());
     }
 }
