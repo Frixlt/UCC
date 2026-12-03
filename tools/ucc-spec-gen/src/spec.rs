@@ -456,9 +456,9 @@ impl HardwareSpec {
                 self.meta.schema_version
             )));
         }
-        if self.meta.vendor.is_empty()
-            || self.meta.chassis.is_empty()
-            || self.meta.ec_chip.is_empty()
+        if self.meta.vendor.trim().is_empty()
+            || self.meta.chassis.trim().is_empty()
+            || self.meta.ec_chip.trim().is_empty()
         {
             return Err(SpecError::Validation(
                 "meta.vendor, meta.chassis, and meta.ec_chip must be non-empty".to_string(),
@@ -514,14 +514,18 @@ impl HardwareSpec {
                     f.start, f.end
                 )));
             }
-            if f.reason.is_empty() {
+            if f.reason.trim().is_empty() {
                 return Err(SpecError::Validation(format!(
                     "forbidden_register 0x{:04X}..=0x{:04X} has empty reason",
                     f.start, f.end
                 )));
             }
             for addr in f.start..=f.end {
-                forbidden_addrs.insert(addr);
+                if !forbidden_addrs.insert(addr) {
+                    return Err(SpecError::Validation(format!(
+                        "overlapping forbidden_register entries at 0x{addr:04X}"
+                    )));
+                }
             }
         }
 
@@ -547,7 +551,7 @@ impl HardwareSpec {
                     r.start, r.end, r.evidence, self.meta.evidence_floor
                 )));
             }
-            if r.description.is_empty() {
+            if r.description.trim().is_empty() {
                 return Err(SpecError::Validation(format!(
                     "ec_write_range 0x{:04X}..=0x{:04X} has empty description",
                     r.start, r.end
@@ -571,9 +575,9 @@ impl HardwareSpec {
         }
 
         // Validate RMW rules: unique addr, addr in writable allowlist, masks disjoint from force_clear & forbidden_bits.
-        let mut seen_rmw = BTreeSet::new();
+        let mut rmw_by_addr: BTreeMap<u16, &EcRmwRule> = BTreeMap::new();
         for rule in &self.ec_rmw_rules {
-            if !seen_rmw.insert(rule.addr) {
+            if rmw_by_addr.insert(rule.addr, rule).is_some() {
                 return Err(SpecError::Validation(format!(
                     "duplicate ec_rmw_rule for 0x{:04X}",
                     rule.addr
@@ -609,7 +613,7 @@ impl HardwareSpec {
                     rule.addr, rule.evidence, self.meta.evidence_floor
                 )));
             }
-            if rule.notes.is_empty() {
+            if rule.notes.trim().is_empty() {
                 return Err(SpecError::Validation(format!(
                     "ec_rmw_rule for 0x{:04X} has empty notes",
                     rule.addr
@@ -638,13 +642,21 @@ impl HardwareSpec {
                     rule.addr
                 )));
             }
+            if let Some(rmw) = rmw_by_addr.get(&rule.addr) {
+                if (rule.clear_mask & !rmw.write_mask) != 0 || (rule.clear_mask & rmw.forbidden_bits) != 0 {
+                    return Err(SpecError::Validation(format!(
+                        "safe_fan_auto_rule for 0x{:04X} clear_mask 0x{:02X} violates ec_rmw_rule (write_mask=0x{:02X}, forbidden_bits=0x{:02X})",
+                        rule.addr, rule.clear_mask, rmw.write_mask, rmw.forbidden_bits
+                    )));
+                }
+            }
             if rule.evidence < self.meta.evidence_floor {
                 return Err(SpecError::Validation(format!(
                     "safe_fan_auto_rule for 0x{:04X} evidence {} below floor {}",
                     rule.addr, rule.evidence, self.meta.evidence_floor
                 )));
             }
-            if rule.notes.is_empty() {
+            if rule.notes.trim().is_empty() {
                 return Err(SpecError::Validation(format!(
                     "safe_fan_auto_rule for 0x{:04X} has empty notes",
                     rule.addr

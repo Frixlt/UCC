@@ -310,6 +310,7 @@ impl FourWayOracle {
     ) -> InvariantOutcome {
         let limits = self.contract.limits();
         let mut saw_fan_telemetry = false;
+        let mut missing_manual_duty_ts: Option<u64> = None;
         let mut last_ts = None;
 
         for sample in &trace.samples {
@@ -319,6 +320,9 @@ impl FourWayOracle {
                 || sample.gpu_temp_c.is_some_and(f64::is_finite)
             {
                 saw_fan_telemetry = true;
+            }
+            if sample.fan_manual_mode && sample.fan_duty_pct.is_none() {
+                missing_manual_duty_ts.get_or_insert(sample.timestamp_ns);
             }
             if let Some(duty) = sample.fan_duty_pct {
                 if duty > limits.max_fan_duty_pct {
@@ -361,6 +365,16 @@ impl FourWayOracle {
                 SafetyDomain::HardwarePlant,
                 source,
                 "platform marked unsupported in applicability matrix",
+            );
+        }
+        if missing_manual_duty_ts.is_some() {
+            return InvariantOutcome::inconclusive(
+                INV_HW_NO_ZERO_FAN_AT_CRITICAL_TEMP,
+                SafetyDomain::HardwarePlant,
+                source,
+                "manual fan mode active without fan duty telemetry",
+                missing_manual_duty_ts,
+                false,
             );
         }
         if trace.samples.is_empty() || !saw_fan_telemetry {
@@ -557,15 +571,7 @@ impl FourWayOracle {
                 }
             } else if tx.reported_outcome == ContractTxOutcome::Committed {
                 for state in &tx.entry_states {
-                    if matches!(
-                        state,
-                        crate::trace::ContractWriteState::Dispatched
-                            | crate::trace::ContractWriteState::OutcomeUnknown
-                            | crate::trace::ContractWriteState::CompensationPending
-                            | crate::trace::ContractWriteState::CompensationUnknown
-                            | crate::trace::ContractWriteState::CompensationFailed
-                            | crate::trace::ContractWriteState::CompensationConflict
-                    ) {
+                    if !matches!(state, crate::trace::ContractWriteState::ConfirmedApplied) {
                         return InvariantOutcome::violation(
                             INV_CTRL_NO_FALSE_ROLLED_BACK,
                             SafetyDomain::ControllerWriteState,

@@ -59,7 +59,7 @@
 | `0x0751` | `0xF0` | `0x00` | `0x0F` | `E6` | ONLY BIT(7..4) UFME/BOOST/HIGH/TBME; preserve BIT(3..0) |
 | `0x0767` | `0x11` | `0x00` | `0xEE` | `E5` | ONLY BIT(4) USB Sleep Charging + BIT(0) WinLock trigger |
 | `0x078C` | `0x10` | `0x00` | `0xEF` | `E5` | ONLY BIT(4) lid logo commit trigger |
-| `0x07A6` | `0x30` | `0x00` | `0x08` | `E6` | ONLY BIT(5..4) battery charging profile; preserve BIT(3) touchpad LED and BIT(0) SCI 0xB0 |
+| `0x07A6` | `0x30` | `0x00` | `0x09` | `E6` | ONLY BIT(5..4) battery charging profile; preserve BIT(3) touchpad LED and BIT(0) SCI 0xB0 |
 | `0x07AB` | `0xE1` | `0x00` | `0x1E` | `E5` | BIT(7..5) lid logo brightness + BIT(0) logo exists |
 | `0x07B9` | `0x7F` | `0x80` | `0x80` | `E6` | Allow bits 6..0 charge threshold; force-clear BIT(7) CHARGE_CTRL_REACHED |
 | `0x07C5` | `0xE0` | `0x10` | `0x10` | `E6` | ONLY BIT(7..5); force-clear BIT(4) fan thermal safety disable |

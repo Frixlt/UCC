@@ -297,17 +297,23 @@ fn check_bug_06_all_zero_ramfan(inject_bug: bool) -> Result<(), String> {
 fn check_bug_07_pump_v12_blocked(inject_bug: bool) -> Result<(), String> {
     use ucc_core::fan::{PumpPoint, PumpVoltage};
 
-    if inject_bug {
-        // Simulate buggy code allowing V12 (hardware code 1 / level 4) directly.
-        return Err("BUG-07 caught: PumpVoltage::V12 was not blocked".to_string());
-    }
-    // Exercise real production validators in ucc-core:
-    // hardware discrete code 1 (V12) and curve level 4 must both be rejected.
-    if PumpVoltage::from_discrete_code(1).is_ok() {
+    // Exercise real production validators in ucc-core on the clean path;
+    // route both branches through the shared detector assertions.
+    let discrete_accepted = if inject_bug {
+        true
+    } else {
+        PumpVoltage::from_discrete_code(1).is_ok()
+    };
+    let point_accepted = if inject_bug {
+        true
+    } else {
+        PumpPoint::new(60, 4).validate().is_ok()
+    };
+
+    if discrete_accepted {
         return Err("BUG-07 caught: PumpVoltage::from_discrete_code(1) accepted V12".to_string());
     }
-    let bad_point = PumpPoint::new(60, 4);
-    if bad_point.validate().is_ok() {
+    if point_accepted {
         return Err("BUG-07 caught: PumpPoint::new(60, 4).validate() accepted V12".to_string());
     }
     Ok(())
@@ -484,6 +490,7 @@ fn check_bug_14_reconciler_infinite_conflict_loop(inject_bug: bool) -> Result<()
 /// BUG-15: Dead-man renewal accepted with stale `owner_generation` or non-increasing `seq`
 /// (backed by real `CommandPort::dispatch` on `SimExecutionPorts` + `fsm_model::next_transitions`).
 fn check_bug_15_deadman_stale_gen_or_seq(inject_bug: bool) -> Result<(), String> {
+    use crate::domain_guards::validate_deadman_seq_monotonic;
     use crate::fsm_model::{next_transitions, DeadmanState, FsmAction, FsmMutant, FsmState};
     use ucc_sim_runtime::clock::{AwakeInstant, OpDeadline};
     use ucc_sim_runtime::ports::{
@@ -491,19 +498,16 @@ fn check_bug_15_deadman_stale_gen_or_seq(inject_bug: bool) -> Result<(), String>
         SimExecutionPorts, WriteOrigin,
     };
 
-    if inject_bug {
-        return Err(
-            "BUG-15 caught: dead-man renewal accepted stale_gen=true, non_increasing_seq=true"
-                .to_string(),
-        );
-    }
-
     // 1. Real SimExecutionPorts CommandPort::dispatch fencing check:
     let mut ports = SimExecutionPorts::new(4);
     let active_gen = ports.current_generation();
     let stale_auth = AuthToken {
         principal: "stale-daemon".to_owned(),
-        owner_generation: active_gen.wrapping_sub(1),
+        owner_generation: if inject_bug {
+            active_gen
+        } else {
+            active_gen.wrapping_sub(1)
+        },
         authorized: true,
     };
     let cmd = EffectCommand {
@@ -515,7 +519,8 @@ fn check_bug_15_deadman_stale_gen_or_seq(inject_bug: bool) -> Result<(), String>
         lane: "fan".to_owned(),
     };
     let stale_res = ports.dispatch(cmd, &stale_auth);
-    if !matches!(stale_res, Err(DispatchReject::StaleGeneration { .. })) {
+    let stale_gen_rejected = matches!(stale_res, Err(DispatchReject::StaleGeneration { .. }));
+    if !stale_gen_rejected {
         return Err(format!(
             "BUG-15 caught: SimExecutionPorts::dispatch did not reject stale generation: {stale_res:?}"
         ));
@@ -535,6 +540,13 @@ fn check_bug_15_deadman_stale_gen_or_seq(inject_bug: bool) -> Result<(), String>
         return Err(
             "BUG-15 caught: FSM allowed DeadmanRenew for stale armed_gen != owner_gen".to_string(),
         );
+    }
+
+    // 3. Explicit strict seq monotonicity check (new_seq <= last_seq must be rejected):
+    let non_increasing_seq_accepted = validate_deadman_seq_monotonic(10, 10).is_ok()
+        || validate_deadman_seq_monotonic(10, 9).is_ok();
+    if non_increasing_seq_accepted {
+        return Err("BUG-15 caught: non-increasing dead-man seq was accepted".to_string());
     }
 
     Ok(())

@@ -554,6 +554,10 @@ static void uwcc_deadman_trigger_restore_nonblocking(bool only_if_idle)
 	int ret;
 
 	spin_lock(&uwcc_deadman_lock);
+	if (only_if_idle && uwcc_deadman.armed) {
+		spin_unlock(&uwcc_deadman_lock);
+		return;
+	}
 	if (!uwcc_deadman.restore_pending) {
 		uwcc_deadman.restore_only_if_idle = only_if_idle;
 		uwcc_deadman.restore_epoch++;
@@ -719,6 +723,8 @@ static void uwcc_deadman_work_fn(struct work_struct *work)
 		return;
 
 	if (!mutex_trylock(&uwcc_ec_lock)) {
+		bool rescheduled = false;
+
 		spin_lock(&uwcc_deadman_lock);
 		if (uwcc_deadman.restore_pending && !uwcc_deadman.shutting_down) {
 			delay_ms = uwcc_deadman_backoff_ms(uwcc_deadman.backoff_step);
@@ -726,10 +732,14 @@ static void uwcc_deadman_work_fn(struct work_struct *work)
 				uwcc_deadman.backoff_step++;
 			mod_delayed_work(system_wq, &uwcc_deadman_work,
 					 msecs_to_jiffies(delay_ms));
+			rescheduled = true;
+		} else {
+			uwcc_deadman_rearm_if_armed_locked();
 		}
 		spin_unlock(&uwcc_deadman_lock);
-		pr_crit_ratelimited("uwcc_rs: dead-man restore deferred (EC lock busy), retrying in %u ms\n",
-				    delay_ms);
+		if (rescheduled)
+			pr_crit_ratelimited("uwcc_rs: dead-man restore deferred (EC lock busy), retrying in %u ms\n",
+					    delay_ms);
 		return;
 	}
 
@@ -776,14 +786,22 @@ static void uwcc_deadman_work_fn(struct work_struct *work)
 		return;
 	}
 
-	spin_lock(&uwcc_deadman_lock);
-	if (uwcc_deadman.restore_pending && !uwcc_deadman.shutting_down) {
-		uwcc_deadman.backoff_step = 3;
-		mod_delayed_work(system_wq, &uwcc_deadman_work, msecs_to_jiffies(1000U));
+	{
+		bool rescheduled = false;
+
+		spin_lock(&uwcc_deadman_lock);
+		if (uwcc_deadman.restore_pending && !uwcc_deadman.shutting_down) {
+			uwcc_deadman.backoff_step = 3;
+			mod_delayed_work(system_wq, &uwcc_deadman_work, msecs_to_jiffies(1000U));
+			rescheduled = true;
+		} else {
+			uwcc_deadman_rearm_if_armed_locked();
+		}
+		spin_unlock(&uwcc_deadman_lock);
+		if (rescheduled)
+			pr_crit_ratelimited("uwcc_rs: dead-man switch failed to restore auto fan control (%d), retrying in 1000 ms\n",
+					    ret);
 	}
-	spin_unlock(&uwcc_deadman_lock);
-	pr_crit_ratelimited("uwcc_rs: dead-man switch failed to restore auto fan control (%d), retrying in 1000 ms\n",
-			    ret);
 }
 
 /* Re-authorize under uwcc_ec_lock immediately before ACPI EC write (eliminates TOCTOU). */

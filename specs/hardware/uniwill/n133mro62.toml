@@ -286,7 +286,7 @@ notes = "ONLY BIT(4) lid logo commit trigger"
 addr = 0x07A6
 write_mask = 0x30
 force_clear_mask = 0x00
-forbidden_bits = 0x08
+forbidden_bits = 0x09
 evidence = "E6"
 notes = "ONLY BIT(5..4) battery charging profile; preserve BIT(3) touchpad LED and BIT(0) SCI 0xB0"
 
