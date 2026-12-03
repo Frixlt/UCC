@@ -466,17 +466,14 @@ impl LiveUccdBackend {
             let uwcc_active = if kind == ucc_hardware::PlatformBackendKind::Uwcc {
                 true
             } else {
-                module_exists
-                    || dev_exists
-                    || {
-                        let settings_choice =
-                            self.read_rw(&self.settings).platform_backend.clone();
-                        let env_override = std::env::var(super::ENV_PLATFORM_BACKEND).ok();
-                        super::resolve_platform_backend_choice(
-                            env_override.as_deref(),
-                            settings_choice.as_deref(),
-                        ) == ucc_hardware::PlatformBackendSelection::Uwcc
-                    }
+                module_exists || dev_exists || {
+                    let settings_choice = self.read_rw(&self.settings).platform_backend.clone();
+                    let env_override = std::env::var(super::ENV_PLATFORM_BACKEND).ok();
+                    super::resolve_platform_backend_choice(
+                        env_override.as_deref(),
+                        settings_choice.as_deref(),
+                    ) == ucc_hardware::PlatformBackendSelection::Uwcc
+                }
             };
             (uwcc_active, module_exists, dev_exists)
         } else {
@@ -543,8 +540,7 @@ impl LiveUccdBackend {
                 .lock_mutex(&self.cached_system_info)
                 .as_ref()
                 .map(|c| c.2.clone());
-            let board_name =
-                cached_board_name.unwrap_or_else(|| self.read_dmi_field("board_name"));
+            let board_name = cached_board_name.unwrap_or_else(|| self.read_dmi_field("board_name"));
             if matches!(
                 board_name.as_str(),
                 "YAOSHI Series-X6AR55xY" | "X6AR55xY" | "X6AR5xxY"

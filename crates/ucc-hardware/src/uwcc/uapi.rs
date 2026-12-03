@@ -16,10 +16,10 @@ use std::os::unix::fs::OpenOptionsExt;
 #[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+#[cfg(unix)]
+use std::sync::OnceLock;
 
 /// Canonical `/dev/uwcc` character device path.
 pub const UWCC_DEVICE_PATH: &str = "/dev/uwcc";
@@ -356,11 +356,7 @@ pub trait UwccTransport: Send + Sync {
     ///
     /// Fails closed with [`PlatformError::Unsupported`] when `UWCC_FLAG_HAS_DEADMAN`
     /// is absent or the kernel returns `ENOTTY`.
-    fn claim_fan_owner(
-        &self,
-        owner_generation: u64,
-        timeout_ms: u32,
-    ) -> Result<(), PlatformError> {
+    fn claim_fan_owner(&self, owner_generation: u64, timeout_ms: u32) -> Result<(), PlatformError> {
         if !self.has_deadman() {
             return Err(PlatformError::Unsupported(
                 "Kernel /dev/uwcc driver lacks UWCC_FLAG_HAS_DEADMAN; fail-closed",
@@ -603,11 +599,9 @@ impl UwccTransport for UwccDevice {
             Ok(()) => Ok(()),
             Err(PlatformError::Ioctl(crate::ioctl::IoctlError::IoctlFailed {
                 ref source, ..
-            })) if source.raw_os_error() == Some(libc::ENOTTY) => {
-                Err(PlatformError::Unsupported(
-                    "Kernel /dev/uwcc driver does not support UWCC_IOC_HEARTBEAT (ENOTTY); fail-closed",
-                ))
-            }
+            })) if source.raw_os_error() == Some(libc::ENOTTY) => Err(PlatformError::Unsupported(
+                "Kernel /dev/uwcc driver does not support UWCC_IOC_HEARTBEAT (ENOTTY); fail-closed",
+            )),
             Err(err) => Err(err),
         }
     }

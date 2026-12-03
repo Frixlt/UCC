@@ -192,61 +192,58 @@ where
         }
     }
 
+    // Box the D-Bus dispatch future so `run_cli` stays small on the stack in debug builds.
+    Box::pin(run_dbus_command(command, cli.json)).await
+}
+
+async fn run_dbus_command(command: Commands, json: bool) -> i32 {
     // Connect to D-Bus
-    let client = match CliClient::connect_with_json(cli.json).await {
+    let client = match CliClient::connect_with_json(json).await {
         Ok(c) => c,
         Err(code) => return code,
     };
 
     let result = match &command {
-        Commands::Status => commands::status::run_status(&client, cli.json).await,
-        Commands::Monitor(m) => commands::monitor::run_monitor(&client, m, cli.json).await,
+        Commands::Status => commands::status::run_status(&client, json).await,
+        Commands::Monitor(m) => commands::monitor::run_monitor(&client, m, json).await,
         Commands::Profile { action } => {
             let act = action.as_ref().unwrap_or(&cli::ProfileAction::List);
-            commands::profile::run_profile(&client, act, cli.json).await
+            commands::profile::run_profile(&client, act, json).await
         }
         Commands::Statemap { action } => {
             let act = action.as_ref().unwrap_or(&cli::StatemapAction::Get);
-            commands::statemap::run_statemap(&client, act, cli.json).await
+            commands::statemap::run_statemap(&client, act, json).await
         }
         Commands::Fan { action } => {
             let act = action.as_ref().unwrap_or(&cli::FanAction::List);
-            commands::fan::run_fan(&client, act, cli.json).await
+            commands::fan::run_fan(&client, act, json).await
         }
         Commands::Keyboard { action } => {
             let act = action.as_ref().unwrap_or(&cli::KeyboardAction::Info);
-            commands::keyboard::run_keyboard(&client, act, cli.json).await
+            commands::keyboard::run_keyboard(&client, act, json).await
         }
         Commands::Cooler { action } => {
             let act = action.as_ref().unwrap_or(&cli::CoolerAction::Status);
-            commands::cooler::run_cooler(&client, act, cli.json).await
+            commands::cooler::run_cooler(&client, act, json).await
         }
         Commands::Charging { action } => {
             let act = action.as_ref().unwrap_or(&cli::ChargingAction::Status);
-            commands::charging::run_charging(&client, act, cli.json).await
+            commands::charging::run_charging(&client, act, json).await
         }
-        Commands::Cpu { action } => commands::cpu::run_cpu(&client, action, cli.json).await,
-        Commands::Gpu => commands::gpu::run_gpu(&client, cli.json).await,
-        Commands::PowerLimits => commands::power_limits::run_power_limits(&client, cli.json).await,
+        Commands::Cpu { action } => commands::cpu::run_cpu(&client, action, json).await,
+        Commands::Gpu => commands::gpu::run_gpu(&client, json).await,
+        Commands::PowerLimits => commands::power_limits::run_power_limits(&client, json).await,
         Commands::Brightness { action } => {
-            commands::hardware::run_brightness(&client, action, cli.json).await
+            commands::hardware::run_brightness(&client, action, json).await
         }
-        Commands::Webcam { action } => {
-            commands::hardware::run_webcam(&client, action, cli.json).await
-        }
-        Commands::Fnlock { action } => {
-            commands::hardware::run_fnlock(&client, action, cli.json).await
-        }
+        Commands::Webcam { action } => commands::hardware::run_webcam(&client, action, json).await,
+        Commands::Fnlock { action } => commands::hardware::run_fnlock(&client, action, json).await,
         Commands::Lightbar { action } => {
-            commands::lightbar::run_lightbar(&client, action, cli.json).await
+            commands::lightbar::run_lightbar(&client, action, json).await
         }
-        Commands::Devices { action } => {
-            commands::devices::run_devices(&client, action, cli.json).await
-        }
-        Commands::Power { action } => commands::power::run_power(&client, action, cli.json).await,
-        Commands::Hotkeys { action } => {
-            commands::hotkeys::run_hotkeys(&client, action, cli.json).await
-        }
+        Commands::Devices { action } => commands::devices::run_devices(&client, action, json).await,
+        Commands::Power { action } => commands::power::run_power(&client, action, json).await,
+        Commands::Hotkeys { action } => commands::hotkeys::run_hotkeys(&client, action, json).await,
         Commands::Completions { .. } | Commands::Man | Commands::Version => unreachable!(),
     };
 

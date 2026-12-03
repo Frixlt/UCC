@@ -3503,13 +3503,15 @@ void MainWindow::rebuildRefreshRateCombo( int selectedHz )
   const QSignalBlocker blocked( m_profileRefreshRate );
   m_profileRefreshRate->clear();
   m_profileRefreshRate->addItem( QStringLiteral( "Do not change" ), 0 );
-  const QVector< int > rates = m_supportedRefreshRates.isEmpty()
-    ? QVector< int >{ 60, 120, 144, 165, 240 }
-    : m_supportedRefreshRates;
-  for ( int hz : rates )
+  for ( int hz : m_supportedRefreshRates )
     m_profileRefreshRate->addItem( QStringLiteral( "%1 Hz" ).arg( hz ), hz );
-  if ( selectedHz > 0 && !rates.contains( selectedHz ) )
-    m_profileRefreshRate->addItem( QStringLiteral( "%1 Hz (unsupported)" ).arg( selectedHz ), selectedHz );
+  if ( selectedHz > 0 && !m_supportedRefreshRates.contains( selectedHz ) )
+  {
+    const QString suffix = m_supportedRefreshRates.isEmpty()
+      ? QStringLiteral( "%1 Hz (unverified)" )
+      : QStringLiteral( "%1 Hz (unsupported)" );
+    m_profileRefreshRate->addItem( suffix.arg( selectedHz ), selectedHz );
+  }
   const int idx = m_profileRefreshRate->findData( selectedHz );
   m_profileRefreshRate->setCurrentIndex( qMax( 0, idx ) );
 }

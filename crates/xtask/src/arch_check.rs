@@ -495,9 +495,14 @@ fn scan_rust_source_for_instant_now(
                             if i < len && bytes[i] == b'\'' {
                                 i += 1;
                             }
-                        } else if let Some(ch) = content.get(i + 1..).and_then(|s| s.chars().next()) {
+                        } else if let Some(ch) = content.get(i + 1..).and_then(|s| s.chars().next())
+                        {
                             let end_quote = i + 1 + ch.len_utf8();
-                            if ch != '\'' && ch != '\n' && end_quote < len && bytes[end_quote] == b'\'' {
+                            if ch != '\''
+                                && ch != '\n'
+                                && end_quote < len
+                                && bytes[end_quote] == b'\''
+                            {
                                 i = end_quote + 1;
                             } else {
                                 i += 1;
@@ -1044,7 +1049,9 @@ pub fn validate_perf_baseline_schema(json: &Value) -> Vec<String> {
     }
 
     match root.get("status").and_then(|v| v.as_str()) {
-        Some("provisional_budget_pending_hil" | "measured_reference_v1_0" | "hil_verified_v1_0") => {}
+        Some(
+            "provisional_budget_pending_hil" | "measured_reference_v1_0" | "hil_verified_v1_0",
+        ) => {}
         Some(other) => errors.push(format!("Invalid perf baseline status: {other}")),
         None => errors.push("Missing required string field: status".to_string()),
     }
@@ -1054,7 +1061,9 @@ pub fn validate_perf_baseline_schema(json: &Value) -> Vec<String> {
             metrics.get("rss_kib").and_then(Value::as_f64),
         ) {
             if pss > rss {
-                errors.push("Invalid memory metrics: `metrics.pss_kib` > `metrics.rss_kib`".to_string());
+                errors.push(
+                    "Invalid memory metrics: `metrics.pss_kib` > `metrics.rss_kib`".to_string(),
+                );
             }
         }
     }
@@ -1101,9 +1110,8 @@ pub fn validate_perf_baseline_schema(json: &Value) -> Vec<String> {
                 Some(n) => errors.push(format!(
                     "Invalid `workspace_counts.workspace_crates`: {n} < {MIN_WORKSPACE_CRATES}"
                 )),
-                None => errors.push(
-                    "Missing numeric field `workspace_counts.workspace_crates`".to_string(),
-                ),
+                None => errors
+                    .push("Missing numeric field `workspace_counts.workspace_crates`".to_string()),
             }
         }
         _ => errors.push("Missing or empty object field `workspace_counts`".to_string()),
@@ -1419,7 +1427,12 @@ pub fn allowed_cfg_all_test() {
         );
         let report = check_clock_hygiene(dir.path());
         assert!(!report.passed);
-        assert_eq!(report.violations.len(), 2, "expected .elapsed() + cfg(any(test,...)) violations, got: {:?}", report.violations);
+        assert_eq!(
+            report.violations.len(),
+            2,
+            "expected .elapsed() + cfg(any(test,...)) violations, got: {:?}",
+            report.violations
+        );
     }
 
     #[test]
@@ -1429,7 +1442,11 @@ pub fn allowed_cfg_all_test() {
         let report = check_no_sim_deps_in_prod_lock(dir.path());
         assert!(!report.passed);
         assert_eq!(report.packages_scanned, 0);
-        assert!(report.error.as_deref().unwrap_or("").contains("No [[package]]"));
+        assert!(report
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("No [[package]]"));
     }
 
     #[test]
@@ -1448,8 +1465,12 @@ pub fn allowed_cfg_all_test() {
         assert!(is_cfg_test_attribute("cfg(test)"));
         assert!(is_cfg_test_attribute("cfg(all(test, any(unix, windows)))"));
         assert!(is_cfg_test_attribute("cfg(any(test, all(unix, test)))"));
-        assert!(!is_cfg_test_attribute("cfg(all(not(all(unix, test)), unix))"));
-        assert!(!is_cfg_test_attribute("cfg(all(unix, feature = \"a,test,b\"))"));
+        assert!(!is_cfg_test_attribute(
+            "cfg(all(not(all(unix, test)), unix))"
+        ));
+        assert!(!is_cfg_test_attribute(
+            "cfg(all(unix, feature = \"a,test,b\"))"
+        ));
 
         let dir = TempDir::new().expect("tempdir");
         write_file(
@@ -1464,6 +1485,10 @@ pub fn f(c: char) {
         );
         let report = check_clock_hygiene(dir.path());
         assert!(!report.passed);
-        assert_eq!(report.violations.len(), 1, "UTF-8 char literal must not hide Instant::now()");
+        assert_eq!(
+            report.violations.len(),
+            1,
+            "UTF-8 char literal must not hide Instant::now()"
+        );
     }
 }

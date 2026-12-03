@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 const NANOS_PER_MILLI: u64 = 1_000_000;
 
 /// Monotonic timestamp in nanoseconds on the `Awake` axis (`CLOCK_MONOTONIC`, pauses in S3/S4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 pub struct AwakeInstant(pub u64);
 
 impl AwakeInstant {
@@ -47,7 +49,9 @@ impl AwakeInstant {
 }
 
 /// Monotonic timestamp in nanoseconds on the `Boot` axis (`CLOCK_BOOTTIME`, advances across S3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 pub struct BootInstant(pub u64);
 
 impl BootInstant {
@@ -86,7 +90,9 @@ impl BootInstant {
 /// Wall-clock timestamp in Unix epoch nanoseconds (`CLOCK_REALTIME`).
 ///
 /// Used exclusively for external wall-clock schedules and audit timestamps (`C08`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 pub struct CalendarTimestamp(pub i64);
 
 impl CalendarTimestamp {
@@ -158,26 +164,30 @@ const fn eq_boot_id(a: [u8; 16], b: [u8; 16]) -> bool {
 }
 
 /// Deadline on the monotonic `Awake` axis.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 pub struct AwakeDeadline(pub AwakeInstant);
 
 impl AwakeDeadline {
     /// Returns `true` if `now` has reached or passed this deadline.
     #[must_use]
     pub const fn is_expired(self, now: AwakeInstant) -> bool {
-        now.0 >= self.0.0
+        now.0 >= self.0 .0
     }
 }
 
 /// Deadline on the wall-clock `Calendar` axis.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 pub struct CalendarDeadline(pub CalendarTimestamp);
 
 impl CalendarDeadline {
     /// Returns `true` if `now` has reached or passed this deadline.
     #[must_use]
     pub const fn is_expired(self, now: CalendarTimestamp) -> bool {
-        now.0 >= self.0.0
+        now.0 >= self.0 .0
     }
 }
 
@@ -416,12 +426,15 @@ mod tests {
         let valid = [0xAA; 16];
 
         // Fail-closed (B-3): all-zero boot_id always reports expired, even with far-future boot_ns.
-        assert!(BootTimestamp::new(zero, u64::MAX)
-            .is_expired_relative_to(BootTimestamp::new(zero, 0)));
-        assert!(BootTimestamp::new(zero, u64::MAX)
-            .is_expired_relative_to(BootTimestamp::new(valid, 0)));
-        assert!(BootTimestamp::new(valid, u64::MAX)
-            .is_expired_relative_to(BootTimestamp::new(zero, 0)));
+        assert!(
+            BootTimestamp::new(zero, u64::MAX).is_expired_relative_to(BootTimestamp::new(zero, 0))
+        );
+        assert!(
+            BootTimestamp::new(zero, u64::MAX).is_expired_relative_to(BootTimestamp::new(valid, 0))
+        );
+        assert!(
+            BootTimestamp::new(valid, u64::MAX).is_expired_relative_to(BootTimestamp::new(zero, 0))
+        );
     }
 
     #[test]
@@ -448,8 +461,9 @@ mod tests {
         assert!(boot_other.is_expired(awake_now, boot_now, cal_now));
 
         // Calendar axis (including negative pre-epoch timestamps)
-        let cal_future =
-            OpDeadline::Calendar(CalendarDeadline(CalendarTimestamp::from_nanos(cal_now.0 + 1)));
+        let cal_future = OpDeadline::Calendar(CalendarDeadline(CalendarTimestamp::from_nanos(
+            cal_now.0 + 1,
+        )));
         let cal_exact = OpDeadline::Calendar(CalendarDeadline(cal_now));
         let cal_past = OpDeadline::Calendar(CalendarDeadline(CalendarTimestamp::from_nanos(-100)));
         assert!(!cal_future.is_expired(awake_now, boot_now, cal_now));
@@ -479,10 +493,22 @@ mod tests {
 
         // Malformed inputs
         assert_eq!(parse_boot_id_uuid(""), None);
-        assert_eq!(parse_boot_id_uuid("01234567-89ab-cdef-fedc-ba987654321"), None);
-        assert_eq!(parse_boot_id_uuid("01234567_89ab_cdef_fedc_ba9876543210"), None);
-        assert_eq!(parse_boot_id_uuid("01234567-89ab-cdef-fedc-ba987654321g"), None);
-        assert_eq!(parse_boot_id_uuid("0123456-789ab-cdef-fedc-ba9876543210"), None);
+        assert_eq!(
+            parse_boot_id_uuid("01234567-89ab-cdef-fedc-ba987654321"),
+            None
+        );
+        assert_eq!(
+            parse_boot_id_uuid("01234567_89ab_cdef_fedc_ba9876543210"),
+            None
+        );
+        assert_eq!(
+            parse_boot_id_uuid("01234567-89ab-cdef-fedc-ba987654321g"),
+            None
+        );
+        assert_eq!(
+            parse_boot_id_uuid("0123456-789ab-cdef-fedc-ba9876543210"),
+            None
+        );
     }
 
     #[test]
@@ -505,9 +531,17 @@ mod tests {
 
         // Simulate reboot: boot_id changes, prior Boot deadline expires
         let prior_deadline = OpDeadline::Boot(BootTimestamp::new(id1, 999_999_999));
-        assert!(!prior_deadline.is_expired(clock.awake_now(), clock.boot_now(), clock.calendar_now()));
+        assert!(!prior_deadline.is_expired(
+            clock.awake_now(),
+            clock.boot_now(),
+            clock.calendar_now()
+        ));
 
         clock.set_boot_id(id2);
-        assert!(prior_deadline.is_expired(clock.awake_now(), clock.boot_now(), clock.calendar_now()));
+        assert!(prior_deadline.is_expired(
+            clock.awake_now(),
+            clock.boot_now(),
+            clock.calendar_now()
+        ));
     }
 }

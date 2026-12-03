@@ -986,6 +986,9 @@ fn uwcc_backend_smrw_fallback_on_corrupt_or_unavailable_table() {
         fn pwup(&self, enable: bool, level: u32) -> Result<(), PlatformError> {
             self.0.pwup(enable, level)
         }
+        fn heartbeat(&self, req: ucc_hardware::uwcc::UwccHeartbeat) -> Result<(), PlatformError> {
+            self.0.heartbeat(req)
+        }
         fn poll_event(&self) -> Result<Option<UwccWmiEvent>, PlatformError> {
             self.0.poll_event()
         }
@@ -1687,14 +1690,25 @@ fn uwcc_backend_api_version_and_capability_flags_enforcement() {
         Err(PlatformError::Unsupported(_))
     ));
 
-    // 3. EC-only flags enable EC while gating PWUP and WMI_EVENTS.
+    // 3. EC-only flags (without UWCC_FLAG_HAS_DEADMAN) enable EC telemetry/TDP while
+    // keeping manual fan control fail-closed until dead-man support is advertised.
     let ec_only = Arc::new(MockUwccTransport::chassis_0x1a_default());
     let mut info = ec_only.get_info().unwrap();
     info.flags = UWCC_FLAG_HAS_EC;
     ec_only.set_info(info);
     let ec_only_backend = UwccBackend::new(ec_only, None, None);
-    assert!(ec_only_backend.capabilities().device.fan_control);
+    assert!(!ec_only_backend.capabilities().device.fan_control);
+    assert!(!ec_only_backend.capabilities().device.fans_off_available);
+    assert!(ec_only_backend.capabilities().device.tdp_control);
     assert!(ec_only_backend.read_fan_temp(0).is_ok());
+
+    let ec_and_deadman = Arc::new(MockUwccTransport::chassis_0x1a_default());
+    let mut info_dm = ec_and_deadman.get_info().unwrap();
+    info_dm.flags = UWCC_FLAG_HAS_EC | ucc_hardware::uwcc::UWCC_FLAG_HAS_DEADMAN;
+    ec_and_deadman.set_info(info_dm);
+    let ec_dm_backend = UwccBackend::new(ec_and_deadman, None, None);
+    assert!(ec_dm_backend.capabilities().device.fan_control);
+    assert!(ec_dm_backend.capabilities().device.fans_off_available);
     assert!(matches!(
         ec_only_backend.set_pwup(true, 1),
         Err(PlatformError::Unsupported(_))
@@ -1731,6 +1745,9 @@ fn uwcc_set_fans_auto_clears_manual_mode_even_when_ramfan_restore_fails() {
         }
         fn pwup(&self, enable: bool, level: u32) -> Result<(), PlatformError> {
             self.0.pwup(enable, level)
+        }
+        fn heartbeat(&self, req: ucc_hardware::uwcc::UwccHeartbeat) -> Result<(), PlatformError> {
+            self.0.heartbeat(req)
         }
         fn poll_event(&self) -> Result<Option<UwccWmiEvent>, PlatformError> {
             self.0.poll_event()
@@ -2126,6 +2143,9 @@ fn chassis_0x1a_fan_boost_hysteresis_and_custom_mode_0706() {
         fn pwup(&self, enable: bool, level: u32) -> Result<(), PlatformError> {
             self.0.pwup(enable, level)
         }
+        fn heartbeat(&self, req: ucc_hardware::uwcc::UwccHeartbeat) -> Result<(), PlatformError> {
+            self.0.heartbeat(req)
+        }
         fn poll_event(&self) -> Result<Option<UwccWmiEvent>, PlatformError> {
             self.0.poll_event()
         }
@@ -2244,6 +2264,9 @@ fn regression_gpu_power_live_0x0788_0x07d5_and_fallbacks() {
         fn pwup(&self, enable: bool, level: u32) -> Result<(), PlatformError> {
             self.inner.pwup(enable, level)
         }
+        fn heartbeat(&self, req: ucc_hardware::uwcc::UwccHeartbeat) -> Result<(), PlatformError> {
+            self.inner.heartbeat(req)
+        }
         fn poll_event(&self) -> Result<Option<UwccWmiEvent>, PlatformError> {
             self.inner.poll_event()
         }
@@ -2355,6 +2378,9 @@ fn regression_tear_free_rpm_retry_and_ramfan_10pt_padding_and_zero_verify() {
         fn pwup(&self, enable: bool, level: u32) -> Result<(), PlatformError> {
             self.inner.pwup(enable, level)
         }
+        fn heartbeat(&self, req: ucc_hardware::uwcc::UwccHeartbeat) -> Result<(), PlatformError> {
+            self.inner.heartbeat(req)
+        }
         fn poll_event(&self) -> Result<Option<UwccWmiEvent>, PlatformError> {
             self.inner.poll_event()
         }
@@ -2444,6 +2470,9 @@ fn regression_set_fan_speed_percent_propagates_rmw_errors_and_non_0x1a_drop_clea
         }
         fn pwup(&self, enable: bool, level: u32) -> Result<(), PlatformError> {
             self.0.pwup(enable, level)
+        }
+        fn heartbeat(&self, req: ucc_hardware::uwcc::UwccHeartbeat) -> Result<(), PlatformError> {
+            self.0.heartbeat(req)
         }
         fn poll_event(&self) -> Result<Option<UwccWmiEvent>, PlatformError> {
             self.0.poll_event()
@@ -2642,6 +2671,9 @@ fn set_ctgp_and_db_readback_succeeds_when_live_0x0788_0x07d5_lag() {
         fn set_gpu_power(&self, _op: u32, _value: u32) -> Result<(), PlatformError> {
             Err(PlatformError::Unavailable)
         }
+        fn heartbeat(&self, req: ucc_hardware::uwcc::UwccHeartbeat) -> Result<(), PlatformError> {
+            self.0.heartbeat(req)
+        }
         fn poll_event(&self) -> Result<Option<UwccWmiEvent>, PlatformError> {
             self.0.poll_event()
         }
@@ -2798,6 +2830,9 @@ fn regression_webcam_toctou_ramfan_gpu_zero_verify_tcc_sentinels_and_pl4_fallbac
         }
         fn pwup(&self, enable: bool, level: u32) -> Result<(), PlatformError> {
             self.0.pwup(enable, level)
+        }
+        fn heartbeat(&self, req: ucc_hardware::uwcc::UwccHeartbeat) -> Result<(), PlatformError> {
+            self.0.heartbeat(req)
         }
         fn poll_event(&self) -> Result<Option<UwccWmiEvent>, PlatformError> {
             self.0.poll_event()
@@ -3083,5 +3118,72 @@ fn regression_0x07e8_ac_shadow_eeprom_0x07b9_skip_and_x6ar55xy_profile() {
     assert_eq!(
         writes_07b9, 0,
         "unchanged end threshold must not rewrite 0x07B9 EEPROM"
+    );
+}
+
+#[test]
+fn uwcc_backend_claims_deadman_on_manual_writes_and_sends_heartbeats() {
+    use ucc_hardware::uwcc::{UwccTransportWrite, UWCC_HB_CLAIM};
+
+    let transport = Arc::new(MockUwccTransport::chassis_0x1a_default());
+    let backend = UwccBackend::new(transport.clone(), None, None);
+
+    // Before any manual write, heartbeat_deadman is a no-op (nothing claimed yet).
+    backend.heartbeat_deadman().unwrap();
+    assert!(
+        !transport
+            .journal()
+            .iter()
+            .any(|w| matches!(w, UwccTransportWrite::Heartbeat(_))),
+        "heartbeat_deadman must not arm watchdog before first manual write"
+    );
+
+    // First manual fan write must issue UWCC_HB_CLAIM (seq=0, owner_generation=1) before EC writes.
+    backend.set_fan_speed_percent(0, 60).unwrap();
+    let journal = transport.journal();
+    let claim_idx = journal
+        .iter()
+        .position(|w| {
+            matches!(
+                w,
+                UwccTransportWrite::Heartbeat(hb)
+                    if hb.seq == 0 && hb.owner_generation == 1 && hb.flags == UWCC_HB_CLAIM
+            )
+        })
+        .expect("set_fan_speed_percent must issue UWCC_HB_CLAIM");
+    let first_ec_idx = journal
+        .iter()
+        .position(|w| matches!(w, UwccTransportWrite::EcWrite { .. }))
+        .expect("set_fan_speed_percent must write EC registers");
+    assert!(
+        claim_idx < first_ec_idx,
+        "CLAIM must precede manual fan EC writes"
+    );
+
+    // Subsequent heartbeat_deadman calls advance seq monotonically with flags=0.
+    backend.heartbeat_deadman().unwrap();
+    backend.heartbeat_deadman().unwrap();
+    let hbs: Vec<(u64, u64, u32)> = transport
+        .journal()
+        .into_iter()
+        .filter_map(|w| match w {
+            UwccTransportWrite::Heartbeat(hb) => Some((hb.seq, hb.owner_generation, hb.flags)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(hbs, vec![(0, 1, UWCC_HB_CLAIM), (1, 1, 0), (2, 1, 0)]);
+
+    // On Uniwill 0x1A, set_tdp enters Custom mode (writes 0x0751 UFME) and must also claim.
+    let transport_tdp = Arc::new(MockUwccTransport::chassis_0x1a_default());
+    transport_tdp.set_reg(uwcc_ec_reg::FAN_MANUAL_MODE, 0x00);
+    let backend_tdp = UwccBackend::new(transport_tdp.clone(), None, None);
+    backend_tdp.set_tdp(0, 65).unwrap();
+    assert!(
+        transport_tdp.journal().iter().any(|w| matches!(
+            w,
+            UwccTransportWrite::Heartbeat(hb)
+                if hb.seq == 0 && hb.owner_generation == 1 && hb.flags == UWCC_HB_CLAIM
+        )),
+        "0x1A set_tdp must claim dead-man before writing 0x0751 UFME"
     );
 }

@@ -1189,7 +1189,10 @@ mod tests {
         let bt2 = clock.boot_time_ns();
         let awake2 = clock.awake_now();
 
-        assert!(bt2 >= bt1, "CLOCK_BOOTTIME must be monotonic: {bt1} -> {bt2}");
+        assert!(
+            bt2 >= bt1,
+            "CLOCK_BOOTTIME must be monotonic: {bt1} -> {bt2}"
+        );
         assert!(
             awake2 >= awake1,
             "CLOCK_MONOTONIC must be monotonic: {awake1} -> {awake2}"
@@ -1205,7 +1208,10 @@ mod tests {
                 id1, [0u8; 16],
                 "/proc/sys/kernel/random/boot_id should parse to a non-zero UUID on Linux"
             );
-            assert_eq!(id1, id2, "boot_id must remain constant within a single boot");
+            assert_eq!(
+                id1, id2,
+                "boot_id must remain constant within a single boot"
+            );
         }
     }
 

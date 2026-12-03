@@ -9,9 +9,9 @@ use std::io::Read;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
-use ucc_hardware::traits::Clock;
 use ucc_config::{is_read_only_preview, ConfigManager};
 use ucc_dbus::{DBUS_INTERFACE, DBUS_PATH};
+use ucc_hardware::traits::Clock;
 use ucc_hardware::{DmiInfo, RealSysfs, Sysfs};
 use uccd::{
     prepare_sleep_with_ec_handoff, resolve_systemctl_bin, select_platform_backend, SleepOperations,

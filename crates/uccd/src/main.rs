@@ -19,10 +19,10 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use ucc_hardware::traits::Clock;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use ucc_dbus::PolkitAuthorizer;
+use ucc_hardware::traits::Clock;
 use uccd::{DaemonRuntime, LiveUccdBackend, PidLock};
 
 const DAEMON_NAME: &str = "uccd";
