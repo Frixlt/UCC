@@ -7,6 +7,7 @@ set -euo pipefail
 
 MODE="all"
 ALLOW_UNSIGNED=0
+SKIP_MAKEPKG_CHECK=0
 VERSION=""
 TARBALL=""
 PKGBUILD_PATH=""
@@ -20,7 +21,7 @@ usage() {
   cat <<'EOF'
 Usage:
   build_arch_repo.sh [--mode all|build-only|sign-packages|index-db|finalize-signed]
-                     [--allow-unsigned]
+                     [--allow-unsigned] [--skip-makepkg-check]
                      [--version <ver>] [--tarball <tar.gz>]
                      [--pkgbuild <PKGBUILD>] [--install <ucc.install>]
                      --out-dir <dir> [--repo-url <url>] [--pages-url <url>]
@@ -36,6 +37,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --allow-unsigned)
       ALLOW_UNSIGNED=1
+      shift
+      ;;
+    --skip-makepkg-check)
+      SKIP_MAKEPKG_CHECK=1
       shift
       ;;
     --version)
@@ -180,18 +185,21 @@ EOF
   export GNUPGHOME="$GPG_TMP"
   gpgconf --launch gpg-agent
 
-  printf '%s\n' "$ARCH_REPO_GPG_KEY" | gpg --batch --import
-  GPG_FPR="$(gpg --list-secret-keys --with-colons | awk -F: '$1=="fpr"{print $10; exit}')"
+  if [[ -n "${ARCH_REPO_GPG_PASSPHRASE:-}" ]]; then
+    PASS_FILE="${GPG_TMP}/passphrase"
+    (umask 077 && printf '%s' "$ARCH_REPO_GPG_PASSPHRASE" > "$PASS_FILE")
+    chmod 600 "$PASS_FILE"
+  fi
+
+  local import_args=(--batch --pinentry-mode loopback)
+  if [[ -n "$PASS_FILE" ]]; then
+    import_args+=(--passphrase-file "$PASS_FILE")
+  fi
+  printf '%s\n' "$ARCH_REPO_GPG_KEY" | gpg "${import_args[@]}" --import
+  GPG_FPR="$(gpg --list-secret-keys --with-colons | awk -F: '!found && $1=="fpr"{print $10; found=1}')"
   if [[ -z "$GPG_FPR" ]]; then
     echo "ERROR: ARCH_REPO_GPG_KEY was provided, but no secret key fingerprint could be read" >&2
     exit 1
-  fi
-
-  if [[ -n "${ARCH_REPO_GPG_PASSPHRASE:-}" ]]; then
-    PASS_FILE="${GPG_TMP}/passphrase"
-    umask 077
-    printf '%s' "$ARCH_REPO_GPG_PASSPHRASE" > "$PASS_FILE"
-    chmod 600 "$PASS_FILE"
   fi
 }
 
@@ -240,8 +248,22 @@ run_build_only() {
   chown -R builder:builder "$WORK_DIR"
 
   echo "==> Building ucc-rusted ${VERSION} inside clean Arch builder environment"
+  local makepkg_flags=(--noconfirm)
+  if [[ "$SKIP_MAKEPKG_CHECK" -eq 1 ]]; then
+    makepkg_flags+=(--nocheck)
+  fi
   su -s /bin/bash builder -c \
-    "cd '${WORK_DIR}/ucc-rusted' && unset PKGDEST DESTDIR && PKGDEST='${WORK_DIR}/pkgs/ucc-rusted' makepkg --noconfirm"
+    "cd '${WORK_DIR}/ucc-rusted' && unset PKGDEST DESTDIR && PKGDEST='${WORK_DIR}/pkgs/ucc-rusted' makepkg ${makepkg_flags[*]}"
+
+  if [[ "$SKIP_MAKEPKG_CHECK" -eq 1 ]]; then
+    local built_gui="${WORK_DIR}/ucc-rusted/src/build/bin/ucc-gui"
+    local ldd_script="${WORK_DIR}/src/ucc-${VERSION}/scripts/check_gui_ldd.sh"
+    if [[ ! -x "$built_gui" ]]; then
+      echo "ERROR: built ucc-gui binary not found at ${built_gui}" >&2
+      exit 1
+    fi
+    su -s /bin/bash builder -c "bash '${ldd_script}' '${built_gui}'"
+  fi
 
   local dkms_dir="${WORK_DIR}/src/ucc-${VERSION}/kernel/uwcc-rs/packaging/arch"
   if [[ ! -f "${dkms_dir}/PKGBUILD" ]]; then
@@ -262,12 +284,14 @@ run_build_only() {
 
   shopt -s nullglob
   local copied_main=0
-  local pkg
+  local pkg base_name safe_name
   for pkg in "${WORK_DIR}/pkgs/ucc-rusted"/ucc-rusted-*.pkg.tar.zst; do
     if [[ "$pkg" == *-debug-*.pkg.tar.zst ]]; then
       continue
     fi
-    cp "$pkg" "$ARCH_OUT_DIR/"
+    base_name="$(basename "$pkg")"
+    safe_name="${base_name//:/_}"
+    cp "$pkg" "${ARCH_OUT_DIR}/${safe_name}"
     copied_main=$((copied_main + 1))
   done
 
@@ -276,7 +300,9 @@ run_build_only() {
     if [[ "$pkg" == *-debug-*.pkg.tar.zst ]]; then
       continue
     fi
-    cp "$pkg" "$ARCH_OUT_DIR/"
+    base_name="$(basename "$pkg")"
+    safe_name="${base_name//:/_}"
+    cp "$pkg" "${ARCH_OUT_DIR}/${safe_name}"
     copied_dkms=$((copied_dkms + 1))
   done
   shopt -u nullglob
@@ -339,11 +365,16 @@ verify_expected_packages() {
       if command -v bsdtar >/dev/null 2>&1; then
         pkginfo="$(bsdtar -xOf "$pkg" .PKGINFO)"
       else
-        pkginfo="$(zstd -dc "$pkg" | tar -xOf - .PKGINFO)"
+        pkginfo="$(tar --use-compress-program=zstd -xOf "$pkg" .PKGINFO)"
       fi
       pkgname="$(awk -F' = ' '$1=="pkgname"{print $2; exit}' <<<"$pkginfo")"
       pkgver="$(awk -F' = ' '$1=="pkgver"{print $2; exit}' <<<"$pkginfo")"
       base_name="${pkg#./}"
+
+      if [[ "$base_name" == *:* ]]; then
+        echo "ERROR: package filename '${base_name}' contains ':' (unsupported by artifacts/NTFS); sanitize ':' to '_'" >&2
+        exit 1
+      fi
 
       if ! [[ "$pkgver" =~ $pkgver_regex ]]; then
         echo "ERROR: package '${base_name}' (.PKGINFO pkgname='${pkgname}') has unexpected pkgver '${pkgver}' for release version '${VERSION}'" >&2
@@ -430,7 +461,9 @@ run_index_db() {
     fi
 
     rm -f ucc-rusted.db* ucc-rusted.files*
-    if repo-add --help 2>&1 | grep -q -- '--include-sigs'; then
+    local repo_add_help
+    repo_add_help="$(repo-add --help 2>&1 || true)"
+    if [[ "$repo_add_help" == *"--include-sigs"* ]]; then
       repo-add --include-sigs ucc-rusted.db.tar.gz "${pkgs[@]}"
     else
       repo-add ucc-rusted.db.tar.gz "${pkgs[@]}"
@@ -567,7 +600,7 @@ verify_pacman_db_contents() {
   fi
 
   for entry in "${desc_entries[@]}"; do
-    desc_content="$(tar -xOzf ucc-rusted.db.tar.gz "$entry")"
+    desc_content="$(tar -xOzf ucc-rusted.db.tar.gz -- "$entry")"
     db_file="$(awk '$0=="%FILENAME%"{getline; print; exit}' <<<"$desc_content")"
     db_sha="$(awk '$0=="%SHA256SUM%"{getline; print; exit}' <<<"$desc_content")"
     if [[ -z "$db_file" || -z "$db_sha" ]]; then

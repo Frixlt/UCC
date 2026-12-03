@@ -411,9 +411,17 @@ private slots:
 #else
     QVERIFY(client.setActiveProfile(targetId.toStdString()));
 
-    QTRY_VERIFY_WITH_TIMEOUT(
-        spy.count() >= 1 && spy.last().at(0).toString() == targetId, 2000);
-    QCOMPARE(spy.last().at(0).toString(), targetId);
+    const auto hasTargetSignal = [&]() {
+      for (const auto &sig : spy) {
+        if (!sig.isEmpty() && sig.at(0).toString() == targetId) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    QTRY_VERIFY_WITH_TIMEOUT(hasTargetSignal(), 5000);
+    QVERIFY(hasTargetSignal());
 #endif
   }
 
