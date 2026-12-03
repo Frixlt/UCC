@@ -59,6 +59,8 @@ pub enum CatalogValidationError {
     EmptyCatalog,
     #[error("safety invariant at index {index} has an empty id")]
     EmptyId { index: usize },
+    #[error("safety invariant `{id}` has leading or trailing whitespace")]
+    WhitespaceInId { id: String },
     #[error("duplicate safety invariant id `{id}`")]
     DuplicateId { id: String },
     #[error("safety invariant `{id}` has an empty title")]
@@ -67,7 +69,7 @@ pub enum CatalogValidationError {
     EmptyCitation { id: String },
     #[error("safety invariant `{id}` has an empty summary")]
     EmptySummary { id: String },
-    #[error("safety invariant `{id}` citation references forbidden firmware disassembly provenance (violates B6)")]
+    #[error("safety invariant `{id}` references forbidden firmware disassembly provenance (violates B6)")]
     ForbiddenFirmwareProvenance { id: String },
     #[error("safety limits are invalid: {reason}")]
     InvalidLimits { reason: String },
@@ -111,7 +113,7 @@ pub const DEFAULT_SAFETY_CATALOG: &[SafetyInvariant] = &[
         domain: SafetyDomain::HardwarePlant,
         source: SafetySource::BoardviewPinout,
         citation: "External AIO liquid cooler pump rail rating: nominal safe maximum 11 V (V11 / step <= 3); 12 V overdrive (V12 / code 1) prohibited",
-        summary: "Water cooler pump voltage must never be commanded or observed at V12 (hardware code 1 or discrete step > 3).",
+        summary: "Water cooler pump voltage must never be commanded or observed at V12 (hardware code 1 or discrete step > 3) or an invalid raw code.",
         mandatory: true,
     },
     SafetyInvariant {
@@ -126,11 +128,11 @@ pub const DEFAULT_SAFETY_CATALOG: &[SafetyInvariant] = &[
     // (2) Controller / WriteState domain
     SafetyInvariant {
         id: INV_CTRL_NO_FALSE_ROLLED_BACK,
-        title: "No False RolledBack on OutcomeUnknown or Conflict",
+        title: "No False RolledBack or Committed on Unresolved Entries",
         domain: SafetyDomain::ControllerWriteState,
         source: SafetySource::PublicSpec,
         citation: "UCC Architecture Contract C04 & Master Plan §2.1 (P0-01 / B-4)",
-        summary: "TxOutcome::RolledBack is permitted only when every ConfirmedApplied or OutcomeUnknown entry reached WriteState::Compensated.",
+        summary: "TxOutcome::RolledBack requires every applied/unknown entry to reach Compensated without unexecuted/superseded-only sets, and Committed requires all entries ConfirmedApplied.",
         mandatory: true,
     },
     SafetyInvariant {
@@ -148,7 +150,7 @@ pub const DEFAULT_SAFETY_CATALOG: &[SafetyInvariant] = &[
         domain: SafetyDomain::ControllerWriteState,
         source: SafetySource::PublicSpec,
         citation: "UCC Architecture Contract C01 (Ownership & Generation Fencing)",
-        summary: "At most one active owner generation may mutate a physical domain; stale-generation or fenced/poisoned writes must be rejected.",
+        summary: "At most one non-zero monotonic owner generation may mutate a physical domain; zero, regressed, stale, or fenced/poisoned writes must be rejected.",
         mandatory: true,
     },
     // (3) Temporal / Deadline & Dead-Man domain
@@ -158,7 +160,7 @@ pub const DEFAULT_SAFETY_CATALOG: &[SafetyInvariant] = &[
         domain: SafetyDomain::TemporalDeadman,
         source: SafetySource::HilMeasurement,
         citation: "UCC Architecture Contract C03 & Master Plan §2.3 (A05-02): T_deadman + latency_to_safe + uncertainty < thermal_margin",
-        summary: "For any armed manual cooling mode, worst-case detection plus recovery latency plus measurement uncertainty must remain strictly below thermal margin.",
+        summary: "For any armed manual cooling mode, T_deadman must stay within SafetyLimits and worst-case detection plus recovery latency plus uncertainty must stay strictly below thermal margin.",
         mandatory: true,
     },
     SafetyInvariant {
@@ -167,7 +169,7 @@ pub const DEFAULT_SAFETY_CATALOG: &[SafetyInvariant] = &[
         domain: SafetyDomain::TemporalDeadman,
         source: SafetySource::PublicSpec,
         citation: "UCC Architecture Contract C03 & ADR-16 (Kernel Dead-Man Switch / Windows Fail-Closed)",
-        summary: "Manual fan control is strictly forbidden when dead-man protection is unsupported, disarmed, expired, or tripped.",
+        summary: "Manual fan control is strictly forbidden when dead-man protection is unsupported, disarmed, expired, tripped, or absent.",
         mandatory: true,
     },
     SafetyInvariant {
@@ -176,7 +178,7 @@ pub const DEFAULT_SAFETY_CATALOG: &[SafetyInvariant] = &[
         domain: SafetyDomain::TemporalDeadman,
         source: SafetySource::PublicSpec,
         citation: "UCC Architecture Contract C08 & Master Plan §2.2 (B-3 / ADR-15a boot_id fencing)",
-        summary: "A persisted Boot-clock lease whose boot_id differs from the current boot_id must expire immediately and never be honored without reconciliation.",
+        summary: "A persisted Boot-clock lease with all-zero or mismatched boot_id must expire immediately and never be honored without reconciliation.",
         mandatory: true,
     },
     // (4) Trace completeness & observability domain
@@ -200,13 +202,22 @@ pub const DEFAULT_SAFETY_CATALOG: &[SafetyInvariant] = &[
     },
 ];
 
+fn contains_forbidden_firmware_provenance(text: &str) -> bool {
+    let collapsed: String = text
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    collapsed.contains("firmwaredisassembly")
+}
+
 /// Validates a slice of [`SafetyInvariant`] definitions against B6 / C11 provenance rules.
 ///
 /// Fails if:
 /// - the catalog is empty;
 /// - any `id`, `title`, `citation`, or `summary` is empty/whitespace-only;
-/// - any `id` is duplicated;
-/// - any `citation` references forbidden `firmware_disassembly` provenance.
+/// - any `id` has leading/trailing whitespace or is duplicated;
+/// - any `title`, `citation`, or `summary` references forbidden `firmware disassembly` provenance.
 pub fn validate_catalog(catalog: &[SafetyInvariant]) -> Result<(), CatalogValidationError> {
     if catalog.is_empty() {
         return Err(CatalogValidationError::EmptyCatalog);
@@ -218,6 +229,11 @@ pub fn validate_catalog(catalog: &[SafetyInvariant]) -> Result<(), CatalogValida
         if id_trimmed.is_empty() {
             return Err(CatalogValidationError::EmptyId { index });
         }
+        if inv.id != id_trimmed {
+            return Err(CatalogValidationError::WhitespaceInId {
+                id: inv.id.to_owned(),
+            });
+        }
         if !seen_ids.insert(id_trimmed) {
             return Err(CatalogValidationError::DuplicateId {
                 id: id_trimmed.to_owned(),
@@ -228,22 +244,21 @@ pub fn validate_catalog(catalog: &[SafetyInvariant]) -> Result<(), CatalogValida
                 id: id_trimmed.to_owned(),
             });
         }
-        let citation_trimmed = inv.citation.trim();
-        if citation_trimmed.is_empty() {
+        if inv.citation.trim().is_empty() {
             return Err(CatalogValidationError::EmptyCitation {
-                id: id_trimmed.to_owned(),
-            });
-        }
-        let citation_lower = citation_trimmed.to_ascii_lowercase();
-        if citation_lower.contains("firmware_disassembly")
-            || citation_lower.contains("firmwaredisassembly")
-        {
-            return Err(CatalogValidationError::ForbiddenFirmwareProvenance {
                 id: id_trimmed.to_owned(),
             });
         }
         if inv.summary.trim().is_empty() {
             return Err(CatalogValidationError::EmptySummary {
+                id: id_trimmed.to_owned(),
+            });
+        }
+        if contains_forbidden_firmware_provenance(inv.title)
+            || contains_forbidden_firmware_provenance(inv.citation)
+            || contains_forbidden_firmware_provenance(inv.summary)
+        {
+            return Err(CatalogValidationError::ForbiddenFirmwareProvenance {
                 id: id_trimmed.to_owned(),
             });
         }

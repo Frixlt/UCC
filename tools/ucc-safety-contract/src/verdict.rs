@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! 5-outcome `Verdict`, per-invariant `InvariantOutcome`, and `OracleReport` (Contract C11).
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -10,10 +11,9 @@ use crate::source::{InvariantId, SafetyDomain, SafetySource};
 
 /// 5-outcome oracle verdict taxonomy (Contract C11 / Phase 2 G-ORACLE).
 ///
-/// Aggregation dominance order:
-/// `Violation` > `InfrastructureError` > `Inconclusive` > `Pass` (with `Unsupported`
-/// only when all applicable checks are `Unsupported` and no higher-dominance outcome occurred).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+/// Aggregation and `Ord` dominance order:
+/// `Violation > InfrastructureError > Inconclusive > Pass > Unsupported`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Verdict {
     /// All applicable invariants passed with positive witness coverage and zero trace gaps.
     Pass,
@@ -38,17 +38,27 @@ impl Verdict {
         matches!(self, Self::Violation)
     }
 
-    /// Returns the dominance rank used to combine two verdicts according to C11.
-    ///
-    /// Note: `Pass` vs `Unsupported` is handled specially in [`aggregate_verdicts`] so that
-    /// a mix of `Pass` and `Unsupported` yields `Pass`, while all-`Unsupported` yields `Unsupported`.
-    const fn failure_rank(self) -> u8 {
+    /// Returns the C11 dominance rank (`Violation > InfrastructureError > Inconclusive > Pass > Unsupported`).
+    pub const fn dominance_rank(self) -> u8 {
         match self {
-            Self::Violation => 3,
-            Self::InfrastructureError => 2,
-            Self::Inconclusive => 1,
-            Self::Pass | Self::Unsupported => 0,
+            Self::Unsupported => 0,
+            Self::Pass => 1,
+            Self::Inconclusive => 2,
+            Self::InfrastructureError => 3,
+            Self::Violation => 4,
         }
+    }
+}
+
+impl Ord for Verdict {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.dominance_rank().cmp(&other.dominance_rank())
+    }
+}
+
+impl PartialOrd for Verdict {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
     }
 }
 
@@ -76,37 +86,17 @@ pub fn aggregate_verdicts<I>(verdicts: I) -> Verdict
 where
     I: IntoIterator<Item = Verdict>,
 {
-    let mut highest_failure: Option<Verdict> = None;
-    let mut saw_pass = false;
-    let mut saw_unsupported = false;
+    let mut highest: Option<Verdict> = None;
 
     for v in verdicts {
-        match v {
-            Verdict::Violation | Verdict::InfrastructureError | Verdict::Inconclusive => {
-                let replace = match highest_failure {
-                    None => true,
-                    Some(cur) => v.failure_rank() > cur.failure_rank(),
-                };
-                if replace {
-                    highest_failure = Some(v);
-                }
-            }
-            Verdict::Pass => saw_pass = true,
-            Verdict::Unsupported => saw_unsupported = true,
-        }
+        highest = Some(match highest {
+            None => v,
+            Some(cur) => cur.max(v),
+        });
     }
 
-    if let Some(failure) = highest_failure {
-        return failure;
-    }
-    if saw_pass {
-        return Verdict::Pass;
-    }
-    if saw_unsupported {
-        return Verdict::Unsupported;
-    }
     // Empty evaluation must NEVER yield Pass (C11 null-execution negative control).
-    Verdict::Inconclusive
+    highest.unwrap_or(Verdict::Inconclusive)
 }
 
 /// Per-invariant evaluation outcome preserved in `BTreeMap<InvariantId, InvariantOutcome>`.

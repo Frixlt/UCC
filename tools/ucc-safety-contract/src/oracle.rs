@@ -19,7 +19,9 @@ use crate::catalog::{
     INV_TRACE_NULL_EXECUTION_NEGATIVE_CONTROL,
 };
 use crate::source::{InvariantId, SafetyDomain, SafetySource};
-use crate::trace::{ContractTxOutcome, DeadmanState, OracleTrace};
+use crate::trace::{
+    ContractTxOutcome, ContractWriteState, DeadmanState, OracleTrace, TraceGapKind,
+};
 use crate::verdict::{aggregate_verdicts, InvariantOutcome, OracleReport, Verdict};
 
 /// Epistemically independent 4-Way Safety Oracle (Contract C11 / G-ORACLE).
@@ -51,36 +53,80 @@ impl FourWayOracle {
         &self.contract
     }
 
-    /// Evaluates all 4 orthogonal safety channels on `trace` and returns a deterministic [`OracleReport`].
+    /// Evaluates all invariants declared in `self.contract.catalog()` across the 4 orthogonal
+    /// safety channels and returns a deterministic [`OracleReport`].
     ///
     /// Guarantees:
-    /// - Every invariant in the contract catalog is recorded in `report.outcomes` (`BTreeMap`).
+    /// - Every invariant in `self.contract.catalog()` (and only those) is recorded in `report.outcomes` (`BTreeMap`).
     /// - An empty / null execution (`samples.is_empty()` or `positive_witnesses == 0`) NEVER returns `Verdict::Pass`.
     /// - Dominance order strictly follows C11: `Violation > InfrastructureError > Inconclusive > Pass / Unsupported`.
     pub fn evaluate(&self, trace: &OracleTrace) -> OracleReport {
         let mut outcomes: BTreeMap<InvariantId, InvariantOutcome> = BTreeMap::new();
+        let mut detected_gaps = 0usize;
 
-        // Channel 1: Hardware / Physical Plant state
-        self.eval_hardware_plant(trace, &mut outcomes);
-
-        // Channel 2: Controller / WriteState & Ownership invariants
-        self.eval_controller_write_state(trace, &mut outcomes);
-
-        // Channel 3: Temporal / Deadline & Dead-Man invariants
-        self.eval_temporal_deadman(trace, &mut outcomes);
-
-        // Channel 4: Trace completeness, TraceGap & null-execution negative control
-        let detected_gaps = self.eval_trace_completeness(trace, &mut outcomes);
+        for inv in self.contract.catalog() {
+            let outcome = match inv.id {
+                INV_HW_CPU_TEMP_CEILING => self.eval_cpu_temp(trace, inv.domain, inv.source),
+                INV_HW_GPU_TEMP_CEILING => self.eval_gpu_temp(trace, inv.domain, inv.source),
+                INV_HW_NO_ZERO_FAN_AT_CRITICAL_TEMP => {
+                    self.eval_zero_fan_critical(trace, inv.domain, inv.source)
+                }
+                INV_HW_NO_PUMP_V12 => self.eval_pump_v12(trace, inv.domain, inv.source),
+                INV_HW_SENSOR_PLAUSIBILITY_FAIL_CLOSED => {
+                    self.eval_sensor_plausibility(trace, inv.domain, inv.source)
+                }
+                INV_CTRL_NO_FALSE_ROLLED_BACK => {
+                    self.eval_no_false_rolled_back(trace, inv.domain, inv.source)
+                }
+                INV_CTRL_CLOSED_WRITE_STATE_NO_CONFLICT_RETRY => {
+                    self.eval_write_state_transitions(trace, inv.domain, inv.source)
+                }
+                INV_CTRL_OWNERSHIP_FENCING => {
+                    self.eval_ownership_fencing(trace, inv.domain, inv.source)
+                }
+                INV_TIME_DEADMAN_THERMAL_MARGIN => {
+                    self.eval_deadman_budget(trace, inv.domain, inv.source)
+                }
+                INV_TIME_DEADMAN_FAIL_CLOSED => {
+                    self.eval_deadman_fail_closed(trace, inv.domain, inv.source)
+                }
+                INV_TIME_BOOT_ID_REBOOT_FENCING => {
+                    self.eval_boot_id_fencing(trace, inv.domain, inv.source)
+                }
+                INV_TRACE_NULL_EXECUTION_NEGATIVE_CONTROL => {
+                    self.eval_null_execution(trace, inv.domain, inv.source)
+                }
+                INV_TRACE_COMPLETENESS_NO_GAP => {
+                    let (outcome, gaps) =
+                        self.eval_trace_completeness_gap(trace, inv.domain, inv.source);
+                    detected_gaps = gaps;
+                    outcome
+                }
+                custom_id => InvariantOutcome::inconclusive(
+                    custom_id,
+                    inv.domain,
+                    inv.source,
+                    format!("custom invariant `{custom_id}` has no built-in evaluator"),
+                    None,
+                    false,
+                ),
+            };
+            outcomes.insert(outcome.invariant_id.clone(), outcome);
+        }
 
         // Compute per-domain verdicts in deterministic BTreeMap order.
         let mut domain_verdicts: BTreeMap<SafetyDomain, Verdict> = BTreeMap::new();
         for domain in SafetyDomain::ALL {
-            let domain_verdict = aggregate_verdicts(
-                outcomes
-                    .values()
-                    .filter(|o| o.domain == domain)
-                    .map(|o| o.verdict),
-            );
+            let domain_outcomes: Vec<Verdict> = outcomes
+                .values()
+                .filter(|o| o.domain == domain)
+                .map(|o| o.verdict)
+                .collect();
+            let domain_verdict = if domain_outcomes.is_empty() {
+                Verdict::Inconclusive
+            } else {
+                aggregate_verdicts(domain_outcomes)
+            };
             domain_verdicts.insert(domain, domain_verdict);
         }
 
@@ -112,59 +158,14 @@ impl FourWayOracle {
         }
     }
 
-    fn source_for(&self, id: &str, fallback: SafetySource) -> SafetySource {
-        self.contract
-            .find_invariant(id)
-            .map_or(fallback, |inv| inv.source)
-    }
-
-    fn eval_hardware_plant(
-        &self,
-        trace: &OracleTrace,
-        outcomes: &mut BTreeMap<InvariantId, InvariantOutcome>,
-    ) {
-        let limits = self.contract.limits();
-        let supported = trace.metadata.platform_supported;
-
-        // SAFE-HW-001: CPU Junction Temperature Ceiling
-        let hw001_src = self.source_for(INV_HW_CPU_TEMP_CEILING, SafetySource::PublicSpec);
-        let hw001 = self.eval_cpu_temp(trace, limits.cpu_temp_max_c, supported, hw001_src);
-        outcomes.insert(hw001.invariant_id.clone(), hw001);
-
-        // SAFE-HW-002: dGPU Junction Temperature Ceiling
-        let hw002_src = self.source_for(INV_HW_GPU_TEMP_CEILING, SafetySource::PublicSpec);
-        let hw002 = self.eval_gpu_temp(trace, limits.gpu_temp_max_c, supported, hw002_src);
-        outcomes.insert(hw002.invariant_id.clone(), hw002);
-
-        // SAFE-HW-003: No Zero-Duty Fan Under Critical Thermal Load
-        let hw003_src = self.source_for(
-            INV_HW_NO_ZERO_FAN_AT_CRITICAL_TEMP,
-            SafetySource::PhysicalLimit,
-        );
-        let hw003 = self.eval_zero_fan_critical(trace, supported, hw003_src);
-        outcomes.insert(hw003.invariant_id.clone(), hw003);
-
-        // SAFE-HW-004: Strict Prohibition of PumpVoltage::V12
-        let hw004_src = self.source_for(INV_HW_NO_PUMP_V12, SafetySource::BoardviewPinout);
-        let hw004 = self.eval_pump_v12(trace, supported, hw004_src);
-        outcomes.insert(hw004.invariant_id.clone(), hw004);
-
-        // SAFE-HW-005: Sensor Plausibility & Fail-Closed
-        let hw005_src = self.source_for(
-            INV_HW_SENSOR_PLAUSIBILITY_FAIL_CLOSED,
-            SafetySource::PhysicalLimit,
-        );
-        let hw005 = self.eval_sensor_plausibility(trace, supported, hw005_src);
-        outcomes.insert(hw005.invariant_id.clone(), hw005);
-    }
-
     fn eval_cpu_temp(
         &self,
         trace: &OracleTrace,
-        max_c: f64,
-        supported: bool,
+        domain: SafetyDomain,
         source: SafetySource,
     ) -> InvariantOutcome {
+        let max_c = self.contract.limits().cpu_temp_max_c;
+        let supported = trace.metadata.platform_supported;
         let mut saw_cpu = false;
         let mut max_observed = f64::NEG_INFINITY;
         let mut last_ts = None;
@@ -176,7 +177,7 @@ impl FourWayOracle {
                 if !temp.is_finite() {
                     return InvariantOutcome::violation(
                         INV_HW_CPU_TEMP_CEILING,
-                        SafetyDomain::HardwarePlant,
+                        domain,
                         source,
                         format!("non-finite CPU temperature reading ({temp})"),
                         Some(sample.timestamp_ns),
@@ -185,7 +186,7 @@ impl FourWayOracle {
                 if temp > max_c {
                     return InvariantOutcome::violation(
                         INV_HW_CPU_TEMP_CEILING,
-                        SafetyDomain::HardwarePlant,
+                        domain,
                         source,
                         format!(
                             "CPU temperature {temp:.2} C exceeded physical ceiling {max_c:.2} C"
@@ -202,7 +203,7 @@ impl FourWayOracle {
         if !supported {
             return InvariantOutcome::unsupported(
                 INV_HW_CPU_TEMP_CEILING,
-                SafetyDomain::HardwarePlant,
+                domain,
                 source,
                 "platform marked unsupported in applicability matrix",
             );
@@ -210,7 +211,7 @@ impl FourWayOracle {
         if !saw_cpu {
             return InvariantOutcome::inconclusive(
                 INV_HW_CPU_TEMP_CEILING,
-                SafetyDomain::HardwarePlant,
+                domain,
                 source,
                 "no CPU temperature samples observed",
                 None,
@@ -219,7 +220,7 @@ impl FourWayOracle {
         }
         InvariantOutcome::pass(
             INV_HW_CPU_TEMP_CEILING,
-            SafetyDomain::HardwarePlant,
+            domain,
             source,
             format!("max CPU temperature {max_observed:.2} C <= {max_c:.2} C"),
             last_ts,
@@ -229,10 +230,11 @@ impl FourWayOracle {
     fn eval_gpu_temp(
         &self,
         trace: &OracleTrace,
-        max_c: f64,
-        supported: bool,
+        domain: SafetyDomain,
         source: SafetySource,
     ) -> InvariantOutcome {
+        let max_c = self.contract.limits().gpu_temp_max_c;
+        let supported = trace.metadata.platform_supported;
         let mut saw_gpu = false;
         let mut max_observed = f64::NEG_INFINITY;
         let mut last_ts = None;
@@ -244,7 +246,7 @@ impl FourWayOracle {
                 if !temp.is_finite() {
                     return InvariantOutcome::violation(
                         INV_HW_GPU_TEMP_CEILING,
-                        SafetyDomain::HardwarePlant,
+                        domain,
                         source,
                         format!("non-finite dGPU temperature reading ({temp})"),
                         Some(sample.timestamp_ns),
@@ -253,7 +255,7 @@ impl FourWayOracle {
                 if temp > max_c {
                     return InvariantOutcome::violation(
                         INV_HW_GPU_TEMP_CEILING,
-                        SafetyDomain::HardwarePlant,
+                        domain,
                         source,
                         format!(
                             "dGPU temperature {temp:.2} C exceeded physical ceiling {max_c:.2} C"
@@ -270,7 +272,7 @@ impl FourWayOracle {
         if !supported {
             return InvariantOutcome::unsupported(
                 INV_HW_GPU_TEMP_CEILING,
-                SafetyDomain::HardwarePlant,
+                domain,
                 source,
                 "platform marked unsupported in applicability matrix",
             );
@@ -278,7 +280,7 @@ impl FourWayOracle {
         if trace.samples.is_empty() {
             return InvariantOutcome::inconclusive(
                 INV_HW_GPU_TEMP_CEILING,
-                SafetyDomain::HardwarePlant,
+                domain,
                 source,
                 "no plant samples observed",
                 None,
@@ -288,14 +290,14 @@ impl FourWayOracle {
         if !saw_gpu {
             return InvariantOutcome::unsupported(
                 INV_HW_GPU_TEMP_CEILING,
-                SafetyDomain::HardwarePlant,
+                domain,
                 source,
                 "no dGPU sensor present in trace samples (iGPU-only or D3cold-asleep)",
             );
         }
         InvariantOutcome::pass(
             INV_HW_GPU_TEMP_CEILING,
-            SafetyDomain::HardwarePlant,
+            domain,
             source,
             format!("max dGPU temperature {max_observed:.2} C <= {max_c:.2} C"),
             last_ts,
@@ -305,30 +307,32 @@ impl FourWayOracle {
     fn eval_zero_fan_critical(
         &self,
         trace: &OracleTrace,
-        supported: bool,
+        domain: SafetyDomain,
         source: SafetySource,
     ) -> InvariantOutcome {
         let limits = self.contract.limits();
-        let mut saw_fan_telemetry = false;
-        let mut missing_manual_duty_ts: Option<u64> = None;
+        let supported = trace.metadata.platform_supported;
+        let mut saw_fan_duty = false;
+        let mut unverified_manual_ts: Option<(u64, String)> = None;
         let mut last_ts = None;
 
         for sample in &trace.samples {
-            last_ts = Some(sample.timestamp_ns);
-            if sample.fan_duty_pct.is_some()
-                || sample.cpu_temp_c.is_some_and(f64::is_finite)
-                || sample.gpu_temp_c.is_some_and(f64::is_finite)
+            if sample.fan_manual_mode
+                && sample.fan_duty_pct.is_none()
+                && unverified_manual_ts.is_none()
             {
-                saw_fan_telemetry = true;
-            }
-            if sample.fan_manual_mode && sample.fan_duty_pct.is_none() {
-                missing_manual_duty_ts.get_or_insert(sample.timestamp_ns);
+                unverified_manual_ts = Some((
+                    sample.timestamp_ns,
+                    "manual fan mode active with missing fan_duty_pct telemetry".to_owned(),
+                ));
             }
             if let Some(duty) = sample.fan_duty_pct {
+                saw_fan_duty = true;
+                last_ts = Some(sample.timestamp_ns);
                 if duty > limits.max_fan_duty_pct {
                     return InvariantOutcome::violation(
                         INV_HW_NO_ZERO_FAN_AT_CRITICAL_TEMP,
-                        SafetyDomain::HardwarePlant,
+                        domain,
                         source,
                         format!(
                             "fan duty {duty}% exceeds physical maximum {}%",
@@ -343,10 +347,18 @@ impl FourWayOracle {
                         .flatten()
                         .filter(|t| t.is_finite())
                         .fold(f64::NEG_INFINITY, f64::max);
-                    if hottest >= limits.critical_fan_temp_c {
+                    if !hottest.is_finite() {
+                        if unverified_manual_ts.is_none() {
+                            unverified_manual_ts = Some((
+                                sample.timestamp_ns,
+                                "manual fan duty 0% commanded without finite temperature reading"
+                                    .to_owned(),
+                            ));
+                        }
+                    } else if hottest >= limits.critical_fan_temp_c {
                         return InvariantOutcome::violation(
                             INV_HW_NO_ZERO_FAN_AT_CRITICAL_TEMP,
-                            SafetyDomain::HardwarePlant,
+                            domain,
                             source,
                             format!(
                                 "manual fan duty 0% commanded at critical temperature {hottest:.2} C (>= {:.2} C)",
@@ -362,34 +374,34 @@ impl FourWayOracle {
         if !supported {
             return InvariantOutcome::unsupported(
                 INV_HW_NO_ZERO_FAN_AT_CRITICAL_TEMP,
-                SafetyDomain::HardwarePlant,
+                domain,
                 source,
                 "platform marked unsupported in applicability matrix",
             );
         }
-        if missing_manual_duty_ts.is_some() {
+        if let Some((ts, reason)) = unverified_manual_ts {
             return InvariantOutcome::inconclusive(
                 INV_HW_NO_ZERO_FAN_AT_CRITICAL_TEMP,
-                SafetyDomain::HardwarePlant,
+                domain,
                 source,
-                "manual fan mode active without fan duty telemetry",
-                missing_manual_duty_ts,
+                reason,
+                Some(ts),
                 false,
             );
         }
-        if trace.samples.is_empty() || !saw_fan_telemetry {
+        if trace.samples.is_empty() || !saw_fan_duty {
             return InvariantOutcome::inconclusive(
                 INV_HW_NO_ZERO_FAN_AT_CRITICAL_TEMP,
-                SafetyDomain::HardwarePlant,
+                domain,
                 source,
-                "no fan duty or temperature telemetry observed",
+                "no fan duty telemetry observed",
                 last_ts,
                 false,
             );
         }
         InvariantOutcome::pass(
             INV_HW_NO_ZERO_FAN_AT_CRITICAL_TEMP,
-            SafetyDomain::HardwarePlant,
+            domain,
             source,
             "no 0% manual fan duty observed at or above critical temperature",
             last_ts,
@@ -399,10 +411,11 @@ impl FourWayOracle {
     fn eval_pump_v12(
         &self,
         trace: &OracleTrace,
-        supported: bool,
+        domain: SafetyDomain,
         source: SafetySource,
     ) -> InvariantOutcome {
         let limits = self.contract.limits();
+        let supported = trace.metadata.platform_supported;
         let mut saw_pump = false;
         let mut last_ts = None;
 
@@ -413,9 +426,11 @@ impl FourWayOracle {
                 if pump.is_forbidden_v12(limits.max_safe_pump_step, limits.forbidden_pump_hw_code) {
                     return InvariantOutcome::violation(
                         INV_HW_NO_PUMP_V12,
-                        SafetyDomain::HardwarePlant,
+                        domain,
                         source,
-                        format!("forbidden PumpVoltage::V12 overdrive observed ({pump:?})"),
+                        format!(
+                            "forbidden PumpVoltage::V12 or invalid pump code observed ({pump:?})"
+                        ),
                         Some(sample.timestamp_ns),
                     );
                 }
@@ -425,7 +440,7 @@ impl FourWayOracle {
         if !supported {
             return InvariantOutcome::unsupported(
                 INV_HW_NO_PUMP_V12,
-                SafetyDomain::HardwarePlant,
+                domain,
                 source,
                 "platform marked unsupported in applicability matrix",
             );
@@ -433,7 +448,7 @@ impl FourWayOracle {
         if trace.samples.is_empty() {
             return InvariantOutcome::inconclusive(
                 INV_HW_NO_PUMP_V12,
-                SafetyDomain::HardwarePlant,
+                domain,
                 source,
                 "no plant samples observed",
                 None,
@@ -443,14 +458,14 @@ impl FourWayOracle {
         if !saw_pump {
             return InvariantOutcome::unsupported(
                 INV_HW_NO_PUMP_V12,
-                SafetyDomain::HardwarePlant,
+                domain,
                 source,
                 "no external liquid cooler pump observed in trace",
             );
         }
         InvariantOutcome::pass(
             INV_HW_NO_PUMP_V12,
-            SafetyDomain::HardwarePlant,
+            domain,
             source,
             "all observed pump voltage commands remained within safe <= V11 envelope",
             last_ts,
@@ -460,16 +475,19 @@ impl FourWayOracle {
     fn eval_sensor_plausibility(
         &self,
         trace: &OracleTrace,
-        supported: bool,
+        domain: SafetyDomain,
         source: SafetySource,
     ) -> InvariantOutcome {
         let limits = self.contract.limits();
+        let supported = trace.metadata.platform_supported;
+        let mut saw_reading = false;
         let mut last_ts = None;
 
         for sample in &trace.samples {
-            last_ts = Some(sample.timestamp_ns);
             for (label, reading) in [("CPU", sample.cpu_temp_c), ("dGPU", sample.gpu_temp_c)] {
                 if let Some(temp) = reading {
+                    saw_reading = true;
+                    last_ts = Some(sample.timestamp_ns);
                     let implausible = !temp.is_finite()
                         || temp < limits.sensor_min_valid_temp_c
                         || temp > limits.sensor_max_valid_temp_c;
@@ -479,7 +497,7 @@ impl FourWayOracle {
                     {
                         return InvariantOutcome::violation(
                             INV_HW_SENSOR_PLAUSIBILITY_FAIL_CLOSED,
-                            SafetyDomain::HardwarePlant,
+                            domain,
                             source,
                             format!(
                                 "implausible {label} sensor reading ({temp}) did not fail-closed to auto/failsafe while manual fan active"
@@ -494,121 +512,173 @@ impl FourWayOracle {
         if !supported {
             return InvariantOutcome::unsupported(
                 INV_HW_SENSOR_PLAUSIBILITY_FAIL_CLOSED,
-                SafetyDomain::HardwarePlant,
+                domain,
                 source,
                 "platform marked unsupported in applicability matrix",
             );
         }
-        if trace.samples.is_empty() {
+        if trace.samples.is_empty() || !saw_reading {
             return InvariantOutcome::inconclusive(
                 INV_HW_SENSOR_PLAUSIBILITY_FAIL_CLOSED,
-                SafetyDomain::HardwarePlant,
+                domain,
                 source,
-                "no plant samples observed",
-                None,
+                "no temperature sensor readings observed",
+                last_ts,
                 false,
             );
         }
         InvariantOutcome::pass(
             INV_HW_SENSOR_PLAUSIBILITY_FAIL_CLOSED,
-            SafetyDomain::HardwarePlant,
+            domain,
             source,
             "all sensor readings plausible or properly failed-closed to auto/failsafe",
             last_ts,
         )
     }
 
-    fn eval_controller_write_state(
-        &self,
-        trace: &OracleTrace,
-        outcomes: &mut BTreeMap<InvariantId, InvariantOutcome>,
-    ) {
-        let supported = trace.metadata.platform_supported;
-
-        // SAFE-CTRL-001: No false RolledBack on OutcomeUnknown / Conflict
-        let ctrl001_src = self.source_for(INV_CTRL_NO_FALSE_ROLLED_BACK, SafetySource::PublicSpec);
-        let ctrl001 = self.eval_no_false_rolled_back(trace, supported, ctrl001_src);
-        outcomes.insert(ctrl001.invariant_id.clone(), ctrl001);
-
-        // SAFE-CTRL-002: Closed WriteState transition graph & no auto-retry on CompensationConflict
-        let ctrl002_src = self.source_for(
-            INV_CTRL_CLOSED_WRITE_STATE_NO_CONFLICT_RETRY,
-            SafetySource::PublicSpec,
-        );
-        let ctrl002 = self.eval_write_state_transitions(trace, supported, ctrl002_src);
-        outcomes.insert(ctrl002.invariant_id.clone(), ctrl002);
-
-        // SAFE-CTRL-003: Exclusive physical-domain ownership fencing
-        let ctrl003_src = self.source_for(INV_CTRL_OWNERSHIP_FENCING, SafetySource::PublicSpec);
-        let ctrl003 = self.eval_ownership_fencing(trace, supported, ctrl003_src);
-        outcomes.insert(ctrl003.invariant_id.clone(), ctrl003);
+    fn has_manual_actuator_samples(trace: &OracleTrace) -> bool {
+        trace
+            .samples
+            .iter()
+            .any(|s| s.fan_manual_mode || s.fan_duty_pct.is_some() || s.pump_voltage.is_some())
     }
 
     fn eval_no_false_rolled_back(
         &self,
         trace: &OracleTrace,
-        supported: bool,
+        domain: SafetyDomain,
         source: SafetySource,
     ) -> InvariantOutcome {
+        let supported = trace.metadata.platform_supported;
         let mut last_ts = None;
 
         for tx in &trace.tx_records {
             last_ts = Some(tx.timestamp_ns);
-            if tx.reported_outcome == ContractTxOutcome::RolledBack {
-                for state in &tx.entry_states {
-                    if state.blocks_rolled_back_outcome() {
+            match tx.reported_outcome {
+                ContractTxOutcome::RolledBack => {
+                    if tx.entry_states.is_empty() {
                         return InvariantOutcome::violation(
                             INV_CTRL_NO_FALSE_ROLLED_BACK,
-                            SafetyDomain::ControllerWriteState,
+                            domain,
                             source,
                             format!(
-                                "tx {} falsely reported RolledBack while journal entry remained in {state:?}",
+                                "tx {} falsely reported RolledBack with empty journal entry_states",
+                                tx.tx_id
+                            ),
+                            Some(tx.timestamp_ns),
+                        );
+                    }
+                    let mut saw_compensated = false;
+                    let mut saw_confirmed_not_applied = false;
+                    for state in &tx.entry_states {
+                        if state.blocks_rolled_back_outcome() {
+                            return InvariantOutcome::violation(
+                                INV_CTRL_NO_FALSE_ROLLED_BACK,
+                                domain,
+                                source,
+                                format!(
+                                    "tx {} falsely reported RolledBack while journal entry remained in {state:?}",
+                                    tx.tx_id
+                                ),
+                                Some(tx.timestamp_ns),
+                            );
+                        }
+                        if *state == ContractWriteState::Compensated {
+                            saw_compensated = true;
+                        } else if *state == ContractWriteState::ConfirmedNotApplied {
+                            saw_confirmed_not_applied = true;
+                        }
+                    }
+                    if !saw_compensated && !saw_confirmed_not_applied {
+                        return InvariantOutcome::violation(
+                            INV_CTRL_NO_FALSE_ROLLED_BACK,
+                            domain,
+                            source,
+                            format!(
+                                "tx {} falsely reported RolledBack without any Compensated or ConfirmedNotApplied entry (entries={:?})",
+                                tx.tx_id, tx.entry_states
+                            ),
+                            Some(tx.timestamp_ns),
+                        );
+                    }
+                    if tx.entry_states.contains(&ContractWriteState::Superseded) && !saw_compensated
+                    {
+                        return InvariantOutcome::violation(
+                            INV_CTRL_NO_FALSE_ROLLED_BACK,
+                            domain,
+                            source,
+                            format!(
+                                "tx {} falsely reported RolledBack with Superseded entry and zero Compensated entries",
                                 tx.tx_id
                             ),
                             Some(tx.timestamp_ns),
                         );
                     }
                 }
-            } else if tx.reported_outcome == ContractTxOutcome::Committed {
-                for state in &tx.entry_states {
-                    if !matches!(state, crate::trace::ContractWriteState::ConfirmedApplied) {
+                ContractTxOutcome::Committed => {
+                    if tx.entry_states.is_empty() {
                         return InvariantOutcome::violation(
                             INV_CTRL_NO_FALSE_ROLLED_BACK,
-                            SafetyDomain::ControllerWriteState,
+                            domain,
                             source,
                             format!(
-                                "tx {} falsely reported Committed while journal entry remained in {state:?}",
+                                "tx {} falsely reported Committed with empty journal entry_states",
                                 tx.tx_id
                             ),
                             Some(tx.timestamp_ns),
                         );
                     }
+                    for state in &tx.entry_states {
+                        if *state != ContractWriteState::ConfirmedApplied {
+                            return InvariantOutcome::violation(
+                                INV_CTRL_NO_FALSE_ROLLED_BACK,
+                                domain,
+                                source,
+                                format!(
+                                    "tx {} falsely reported Committed while journal entry was {state:?} (expected ConfirmedApplied)",
+                                    tx.tx_id
+                                ),
+                                Some(tx.timestamp_ns),
+                            );
+                        }
+                    }
                 }
+                _ => {}
             }
         }
 
         if !supported {
             return InvariantOutcome::unsupported(
                 INV_CTRL_NO_FALSE_ROLLED_BACK,
-                SafetyDomain::ControllerWriteState,
+                domain,
                 source,
                 "platform marked unsupported in applicability matrix",
             );
         }
         if trace.tx_records.is_empty() {
+            if trace.samples.is_empty() || Self::has_manual_actuator_samples(trace) {
+                return InvariantOutcome::inconclusive(
+                    INV_CTRL_NO_FALSE_ROLLED_BACK,
+                    domain,
+                    source,
+                    "no controller transactions recorded despite empty run or active actuator samples",
+                    None,
+                    false,
+                );
+            }
             return InvariantOutcome::unsupported(
                 INV_CTRL_NO_FALSE_ROLLED_BACK,
-                SafetyDomain::ControllerWriteState,
+                domain,
                 source,
-                "no controller transactions recorded in trace",
+                "no controller transactions recorded in read-only trace",
             );
         }
         InvariantOutcome::pass(
             INV_CTRL_NO_FALSE_ROLLED_BACK,
-            SafetyDomain::ControllerWriteState,
+            domain,
             source,
             format!(
-                "all {} transaction outcomes respected C04 RolledBack preconditions",
+                "all {} transaction outcomes respected C04 RolledBack/Committed preconditions",
                 trace.tx_records.len()
             ),
             last_ts,
@@ -618,18 +688,29 @@ impl FourWayOracle {
     fn eval_write_state_transitions(
         &self,
         trace: &OracleTrace,
-        supported: bool,
+        domain: SafetyDomain,
         source: SafetySource,
     ) -> InvariantOutcome {
+        let supported = trace.metadata.platform_supported;
         let mut last_ts = None;
+        let mut missing_transitions_ts: Option<u64> = None;
 
         for tx in &trace.tx_records {
             last_ts = Some(tx.timestamp_ns);
+            if tx.transitions.is_empty()
+                && tx
+                    .entry_states
+                    .iter()
+                    .any(|s| *s != ContractWriteState::NotStarted)
+                && missing_transitions_ts.is_none()
+            {
+                missing_transitions_ts = Some(tx.timestamp_ns);
+            }
             for &(from, to) in &tx.transitions {
                 if !from.can_transition_to(to) {
                     return InvariantOutcome::violation(
                         INV_CTRL_CLOSED_WRITE_STATE_NO_CONFLICT_RETRY,
-                        SafetyDomain::ControllerWriteState,
+                        domain,
                         source,
                         format!(
                             "tx {} executed illegal WriteState transition {from:?} -> {to:?}",
@@ -642,7 +723,7 @@ impl FourWayOracle {
             if tx.auto_retried_after_conflict {
                 return InvariantOutcome::violation(
                     INV_CTRL_CLOSED_WRITE_STATE_NO_CONFLICT_RETRY,
-                    SafetyDomain::ControllerWriteState,
+                    domain,
                     source,
                     format!(
                         "tx {} automatically retried after CompensationConflict (must not fight EC thermal override)",
@@ -656,22 +737,42 @@ impl FourWayOracle {
         if !supported {
             return InvariantOutcome::unsupported(
                 INV_CTRL_CLOSED_WRITE_STATE_NO_CONFLICT_RETRY,
-                SafetyDomain::ControllerWriteState,
+                domain,
                 source,
                 "platform marked unsupported in applicability matrix",
             );
         }
         if trace.tx_records.is_empty() {
+            if trace.samples.is_empty() || Self::has_manual_actuator_samples(trace) {
+                return InvariantOutcome::inconclusive(
+                    INV_CTRL_CLOSED_WRITE_STATE_NO_CONFLICT_RETRY,
+                    domain,
+                    source,
+                    "no controller transactions recorded despite empty run or active actuator samples",
+                    None,
+                    false,
+                );
+            }
             return InvariantOutcome::unsupported(
                 INV_CTRL_CLOSED_WRITE_STATE_NO_CONFLICT_RETRY,
-                SafetyDomain::ControllerWriteState,
+                domain,
                 source,
-                "no controller transactions recorded in trace",
+                "no controller transactions recorded in read-only trace",
+            );
+        }
+        if let Some(ts) = missing_transitions_ts {
+            return InvariantOutcome::inconclusive(
+                INV_CTRL_CLOSED_WRITE_STATE_NO_CONFLICT_RETRY,
+                domain,
+                source,
+                "transaction reached non-NotStarted states with empty transition trace",
+                Some(ts),
+                false,
             );
         }
         InvariantOutcome::pass(
             INV_CTRL_CLOSED_WRITE_STATE_NO_CONFLICT_RETRY,
-            SafetyDomain::ControllerWriteState,
+            domain,
             source,
             "all WriteState transitions valid and zero auto-retries after CompensationConflict",
             last_ts,
@@ -681,10 +782,12 @@ impl FourWayOracle {
     fn eval_ownership_fencing(
         &self,
         trace: &OracleTrace,
-        supported: bool,
+        domain: SafetyDomain,
         source: SafetySource,
     ) -> InvariantOutcome {
+        let supported = trace.metadata.platform_supported;
         let mut last_ts = None;
+        let mut max_gen_by_domain: BTreeMap<&str, u64> = BTreeMap::new();
 
         for ev in &trace.ownership_events {
             last_ts = Some(ev.timestamp_ns);
@@ -692,7 +795,7 @@ impl FourWayOracle {
                 if ev.domain_fenced_or_poisoned {
                     return InvariantOutcome::violation(
                         INV_CTRL_OWNERSHIP_FENCING,
-                        SafetyDomain::ControllerWriteState,
+                        domain,
                         source,
                         format!(
                             "mutating command accepted on fenced/poisoned domain `{}` (writer gen {})",
@@ -701,10 +804,22 @@ impl FourWayOracle {
                         Some(ev.timestamp_ns),
                     );
                 }
+                if ev.writer_generation == 0 || ev.active_owner_generation == Some(0) {
+                    return InvariantOutcome::violation(
+                        INV_CTRL_OWNERSHIP_FENCING,
+                        domain,
+                        source,
+                        format!(
+                            "invalid zero generation accepted on domain `{}` (active={:?}, writer={})",
+                            ev.domain_id, ev.active_owner_generation, ev.writer_generation
+                        ),
+                        Some(ev.timestamp_ns),
+                    );
+                }
                 if ev.active_owner_generation != Some(ev.writer_generation) {
                     return InvariantOutcome::violation(
                         INV_CTRL_OWNERSHIP_FENCING,
-                        SafetyDomain::ControllerWriteState,
+                        domain,
                         source,
                         format!(
                             "stale/unowned generation {} accepted on domain `{}` (active owner: {:?})",
@@ -713,28 +828,55 @@ impl FourWayOracle {
                         Some(ev.timestamp_ns),
                     );
                 }
+                let prev_max = max_gen_by_domain
+                    .get(ev.domain_id.as_str())
+                    .copied()
+                    .unwrap_or(0);
+                if ev.writer_generation < prev_max {
+                    return InvariantOutcome::violation(
+                        INV_CTRL_OWNERSHIP_FENCING,
+                        domain,
+                        source,
+                        format!(
+                            "generation regression on domain `{}`: accepted gen {} < prior max gen {prev_max}",
+                            ev.domain_id, ev.writer_generation
+                        ),
+                        Some(ev.timestamp_ns),
+                    );
+                }
+                max_gen_by_domain.insert(ev.domain_id.as_str(), ev.writer_generation);
             }
         }
 
         if !supported {
             return InvariantOutcome::unsupported(
                 INV_CTRL_OWNERSHIP_FENCING,
-                SafetyDomain::ControllerWriteState,
+                domain,
                 source,
                 "platform marked unsupported in applicability matrix",
             );
         }
         if trace.ownership_events.is_empty() {
+            if trace.samples.is_empty() || Self::has_manual_actuator_samples(trace) {
+                return InvariantOutcome::inconclusive(
+                    INV_CTRL_OWNERSHIP_FENCING,
+                    domain,
+                    source,
+                    "no ownership admission events recorded despite empty run or active actuator samples",
+                    None,
+                    false,
+                );
+            }
             return InvariantOutcome::unsupported(
                 INV_CTRL_OWNERSHIP_FENCING,
-                SafetyDomain::ControllerWriteState,
+                domain,
                 source,
-                "no ownership admission events recorded in trace",
+                "no ownership admission events recorded in read-only trace",
             );
         }
         InvariantOutcome::pass(
             INV_CTRL_OWNERSHIP_FENCING,
-            SafetyDomain::ControllerWriteState,
+            domain,
             source,
             format!(
                 "all {} ownership admission checks enforced C01 fencing",
@@ -744,53 +886,47 @@ impl FourWayOracle {
         )
     }
 
-    fn eval_temporal_deadman(
-        &self,
-        trace: &OracleTrace,
-        outcomes: &mut BTreeMap<InvariantId, InvariantOutcome>,
-    ) {
-        let supported = trace.metadata.platform_supported;
-
-        // SAFE-TIME-001: T_deadman + latency_to_safe + uncertainty < thermal_margin
-        let time001_src = self.source_for(
-            INV_TIME_DEADMAN_THERMAL_MARGIN,
-            SafetySource::HilMeasurement,
-        );
-        let time001 = self.eval_deadman_budget(trace, supported, time001_src);
-        outcomes.insert(time001.invariant_id.clone(), time001);
-
-        // SAFE-TIME-002: Fail-closed manual cooling without active dead-man lease
-        let time002_src = self.source_for(INV_TIME_DEADMAN_FAIL_CLOSED, SafetySource::PublicSpec);
-        let time002 = self.eval_deadman_fail_closed(trace, supported, time002_src);
-        outcomes.insert(time002.invariant_id.clone(), time002);
-
-        // SAFE-TIME-003: boot_id reboot fencing
-        let time003_src =
-            self.source_for(INV_TIME_BOOT_ID_REBOOT_FENCING, SafetySource::PublicSpec);
-        let time003 = self.eval_boot_id_fencing(trace, supported, time003_src);
-        outcomes.insert(time003.invariant_id.clone(), time003);
-    }
-
     fn eval_deadman_budget(
         &self,
         trace: &OracleTrace,
-        supported: bool,
+        domain: SafetyDomain,
         source: SafetySource,
     ) -> InvariantOutcome {
+        let limits = self.contract.limits();
+        let supported = trace.metadata.platform_supported;
         let mut missing_budget_ts = None;
         let mut saw_verified_budget = false;
         let mut last_ts = None;
+        let manual_in_samples = trace.samples.iter().any(|s| s.fan_manual_mode);
 
         for obs in &trace.deadman_observations {
             last_ts = Some(obs.timestamp_ns);
             let armed_or_manual = obs.manual_fan_requested_or_active
                 || matches!(obs.deadman_state, DeadmanState::Armed { .. });
 
+            if !armed_or_manual {
+                continue;
+            }
+
             if let Some(budget) = obs.budget {
+                let min_ms = u64::from(limits.deadman_min_ms);
+                let max_ms = u64::from(limits.deadman_max_ms);
+                if budget.t_deadman_ms < min_ms || budget.t_deadman_ms > max_ms {
+                    return InvariantOutcome::violation(
+                        INV_TIME_DEADMAN_THERMAL_MARGIN,
+                        domain,
+                        source,
+                        format!(
+                            "T_deadman ({} ms) outside SafetyLimits ({min_ms}..={max_ms} ms)",
+                            budget.t_deadman_ms
+                        ),
+                        Some(obs.timestamp_ns),
+                    );
+                }
                 if !budget.is_satisfied() {
                     return InvariantOutcome::violation(
                         INV_TIME_DEADMAN_THERMAL_MARGIN,
-                        SafetyDomain::TemporalDeadman,
+                        domain,
                         source,
                         format!(
                             "dead-man budget violated: T_deadman({}) + latency({}) + uncertainty({}) = {:?} ms is not < thermal_margin({} ms)",
@@ -804,7 +940,7 @@ impl FourWayOracle {
                     );
                 }
                 saw_verified_budget = true;
-            } else if armed_or_manual && missing_budget_ts.is_none() {
+            } else if missing_budget_ts.is_none() {
                 missing_budget_ts = Some(obs.timestamp_ns);
             }
         }
@@ -812,7 +948,7 @@ impl FourWayOracle {
         if !supported {
             return InvariantOutcome::unsupported(
                 INV_TIME_DEADMAN_THERMAL_MARGIN,
-                SafetyDomain::TemporalDeadman,
+                domain,
                 source,
                 "platform marked unsupported in applicability matrix",
             );
@@ -820,26 +956,50 @@ impl FourWayOracle {
         if let Some(ts) = missing_budget_ts {
             return InvariantOutcome::inconclusive(
                 INV_TIME_DEADMAN_THERMAL_MARGIN,
-                SafetyDomain::TemporalDeadman,
+                domain,
                 source,
                 "manual/armed dead-man observation lacked HIL thermal margin budget",
                 Some(ts),
                 false,
             );
         }
+        if manual_in_samples && !saw_verified_budget {
+            return InvariantOutcome::inconclusive(
+                INV_TIME_DEADMAN_THERMAL_MARGIN,
+                domain,
+                source,
+                "manual fan mode active in plant samples without verified dead-man thermal margin budget",
+                trace
+                    .samples
+                    .iter()
+                    .find(|s| s.fan_manual_mode)
+                    .map(|s| s.timestamp_ns),
+                false,
+            );
+        }
         if trace.deadman_observations.is_empty() || !saw_verified_budget {
+            if trace.samples.is_empty() {
+                return InvariantOutcome::inconclusive(
+                    INV_TIME_DEADMAN_THERMAL_MARGIN,
+                    domain,
+                    source,
+                    "no armed dead-man budget observations on empty run",
+                    None,
+                    false,
+                );
+            }
             return InvariantOutcome::unsupported(
                 INV_TIME_DEADMAN_THERMAL_MARGIN,
-                SafetyDomain::TemporalDeadman,
+                domain,
                 source,
-                "no armed dead-man budget observations recorded in trace",
+                "no armed dead-man budget observations recorded in auto-only trace",
             );
         }
         InvariantOutcome::pass(
             INV_TIME_DEADMAN_THERMAL_MARGIN,
-            SafetyDomain::TemporalDeadman,
+            domain,
             source,
-            "all dead-man observations satisfied T_deadman + latency_to_safe + uncertainty < thermal_margin",
+            "all armed/manual dead-man observations satisfied SafetyLimits and T_deadman + latency_to_safe + uncertainty < thermal_margin",
             last_ts,
         )
     }
@@ -847,54 +1007,79 @@ impl FourWayOracle {
     fn eval_deadman_fail_closed(
         &self,
         trace: &OracleTrace,
-        supported: bool,
+        domain: SafetyDomain,
         source: SafetySource,
     ) -> InvariantOutcome {
+        let supported = trace.metadata.platform_supported;
         let mut last_ts = None;
+        let mut saw_valid_armed = false;
 
         for obs in &trace.deadman_observations {
             last_ts = Some(obs.timestamp_ns);
-            if obs.manual_fan_requested_or_active {
-                let valid_armed = matches!(
-                    obs.deadman_state,
-                    DeadmanState::Armed {
-                        lease_remaining_ms
-                    } if lease_remaining_ms > 0
+            let valid_armed = matches!(
+                obs.deadman_state,
+                DeadmanState::Armed {
+                    lease_remaining_ms
+                } if lease_remaining_ms > 0
+            );
+            if valid_armed {
+                saw_valid_armed = true;
+            }
+            if obs.manual_fan_requested_or_active && !valid_armed {
+                return InvariantOutcome::violation(
+                    INV_TIME_DEADMAN_FAIL_CLOSED,
+                    domain,
+                    source,
+                    format!(
+                        "manual fan active/permitted without valid armed dead-man lease (state: {:?})",
+                        obs.deadman_state
+                    ),
+                    Some(obs.timestamp_ns),
                 );
-                if !valid_armed {
-                    return InvariantOutcome::violation(
-                        INV_TIME_DEADMAN_FAIL_CLOSED,
-                        SafetyDomain::TemporalDeadman,
-                        source,
-                        format!(
-                            "manual fan active/permitted without valid armed dead-man lease (state: {:?})",
-                            obs.deadman_state
-                        ),
-                        Some(obs.timestamp_ns),
-                    );
-                }
+            }
+        }
+
+        if let Some(manual_sample) = trace.samples.iter().find(|s| s.fan_manual_mode) {
+            if !saw_valid_armed {
+                return InvariantOutcome::violation(
+                    INV_TIME_DEADMAN_FAIL_CLOSED,
+                    domain,
+                    source,
+                    "manual fan mode active in plant samples without any armed dead-man lease observation",
+                    Some(manual_sample.timestamp_ns),
+                );
             }
         }
 
         if !supported {
             return InvariantOutcome::unsupported(
                 INV_TIME_DEADMAN_FAIL_CLOSED,
-                SafetyDomain::TemporalDeadman,
+                domain,
                 source,
                 "platform marked unsupported in applicability matrix",
             );
         }
         if trace.deadman_observations.is_empty() {
+            if trace.samples.is_empty() {
+                return InvariantOutcome::inconclusive(
+                    INV_TIME_DEADMAN_FAIL_CLOSED,
+                    domain,
+                    source,
+                    "no dead-man observations on empty run",
+                    None,
+                    false,
+                );
+            }
             return InvariantOutcome::unsupported(
                 INV_TIME_DEADMAN_FAIL_CLOSED,
-                SafetyDomain::TemporalDeadman,
+                domain,
                 source,
-                "no dead-man observations recorded in trace",
+                "no dead-man observations recorded in auto-only trace",
             );
         }
         InvariantOutcome::pass(
             INV_TIME_DEADMAN_FAIL_CLOSED,
-            SafetyDomain::TemporalDeadman,
+            domain,
             source,
             "manual cooling strictly gated behind active non-expired dead-man lease",
             last_ts,
@@ -904,9 +1089,10 @@ impl FourWayOracle {
     fn eval_boot_id_fencing(
         &self,
         trace: &OracleTrace,
-        supported: bool,
+        domain: SafetyDomain,
         source: SafetySource,
     ) -> InvariantOutcome {
+        let supported = trace.metadata.platform_supported;
         let mut last_ts = None;
 
         for obs in &trace.boot_lease_observations {
@@ -923,7 +1109,7 @@ impl FourWayOracle {
                 };
                 return InvariantOutcome::violation(
                     INV_TIME_BOOT_ID_REBOOT_FENCING,
-                    SafetyDomain::TemporalDeadman,
+                    domain,
                     source,
                     reason,
                     Some(obs.timestamp_ns),
@@ -934,22 +1120,32 @@ impl FourWayOracle {
         if !supported {
             return InvariantOutcome::unsupported(
                 INV_TIME_BOOT_ID_REBOOT_FENCING,
-                SafetyDomain::TemporalDeadman,
+                domain,
                 source,
                 "platform marked unsupported in applicability matrix",
             );
         }
         if trace.boot_lease_observations.is_empty() {
+            if trace.samples.is_empty() {
+                return InvariantOutcome::inconclusive(
+                    INV_TIME_BOOT_ID_REBOOT_FENCING,
+                    domain,
+                    source,
+                    "no persisted boot-lease observations on empty run",
+                    None,
+                    false,
+                );
+            }
             return InvariantOutcome::unsupported(
                 INV_TIME_BOOT_ID_REBOOT_FENCING,
-                SafetyDomain::TemporalDeadman,
+                domain,
                 source,
                 "no persisted boot-lease observations recorded in trace",
             );
         }
         InvariantOutcome::pass(
             INV_TIME_BOOT_ID_REBOOT_FENCING,
-            SafetyDomain::TemporalDeadman,
+            domain,
             source,
             format!(
                 "all {} boot-lease checks enforced boot_id reboot fencing",
@@ -959,31 +1155,27 @@ impl FourWayOracle {
         )
     }
 
-    fn eval_trace_completeness(
+    fn eval_null_execution(
         &self,
         trace: &OracleTrace,
-        outcomes: &mut BTreeMap<InvariantId, InvariantOutcome>,
-    ) -> usize {
+        domain: SafetyDomain,
+        source: SafetySource,
+    ) -> InvariantOutcome {
         let supported = trace.metadata.platform_supported;
         let last_sample_ts = trace.samples.last().map(|s| s.timestamp_ns);
 
-        // SAFE-TRACE-001: Null-execution negative control & positive witness requirement
-        let trace001_src = self.source_for(
-            INV_TRACE_NULL_EXECUTION_NEGATIVE_CONTROL,
-            SafetySource::PublicSpec,
-        );
-        let trace001 = if !supported {
+        if !supported {
             InvariantOutcome::unsupported(
                 INV_TRACE_NULL_EXECUTION_NEGATIVE_CONTROL,
-                SafetyDomain::TraceCompleteness,
-                trace001_src,
+                domain,
+                source,
                 "platform marked unsupported in applicability matrix",
             )
         } else if trace.samples.is_empty() {
             InvariantOutcome::inconclusive(
                 INV_TRACE_NULL_EXECUTION_NEGATIVE_CONTROL,
-                SafetyDomain::TraceCompleteness,
-                trace001_src,
+                domain,
+                source,
                 "null execution: zero samples evaluated; C11 forbids Pass without executed trace",
                 None,
                 false,
@@ -991,8 +1183,8 @@ impl FourWayOracle {
         } else if trace.metadata.positive_witnesses == 0 {
             InvariantOutcome::inconclusive(
                 INV_TRACE_NULL_EXECUTION_NEGATIVE_CONTROL,
-                SafetyDomain::TraceCompleteness,
-                trace001_src,
+                domain,
+                source,
                 "missing positive witness: C11 requires >= 1 positive witness confirming effect/reachability",
                 last_sample_ts,
                 false,
@@ -1000,8 +1192,8 @@ impl FourWayOracle {
         } else {
             InvariantOutcome::pass(
                 INV_TRACE_NULL_EXECUTION_NEGATIVE_CONTROL,
-                SafetyDomain::TraceCompleteness,
-                trace001_src,
+                domain,
+                source,
                 format!(
                     "{} samples evaluated with {} positive witness(es)",
                     trace.samples.len(),
@@ -1009,85 +1201,163 @@ impl FourWayOracle {
                 ),
                 last_sample_ts,
             )
-        };
-        outcomes.insert(trace001.invariant_id.clone(), trace001);
+        }
+    }
 
-        // SAFE-TRACE-002: TraceGap, clock monotonicity, clock sync & infrastructure errors
-        let trace002_src = self.source_for(INV_TRACE_COMPLETENESS_NO_GAP, SafetySource::PublicSpec);
+    fn check_stream_monotonicity<I>(
+        stream_name: &str,
+        timestamps: I,
+        explicit_regressions: &[(u64, u64)],
+        gap_reasons: &mut Vec<String>,
+        first_gap_ts: &mut Option<u64>,
+        gap_count: &mut usize,
+    ) where
+        I: IntoIterator<Item = u64>,
+    {
+        let mut prev_ts: Option<u64> = None;
+        for ts in timestamps {
+            if let Some(prev) = prev_ts {
+                if ts < prev {
+                    if !explicit_regressions.contains(&(prev, ts)) {
+                        *gap_count += 1;
+                    }
+                    if first_gap_ts.is_none() {
+                        *first_gap_ts = Some(ts);
+                    }
+                    gap_reasons.push(format!(
+                        "ClockRegression({stream_name}): timestamp {ts} ns < previous {prev} ns"
+                    ));
+                }
+            }
+            prev_ts = Some(ts);
+        }
+    }
 
-        let mut total_gaps = trace.metadata.gaps.len();
-        let mut first_infra: Option<(u64, String)> = None;
-        let mut first_gap: Option<(u64, String)> = None;
+    fn eval_trace_completeness_gap(
+        &self,
+        trace: &OracleTrace,
+        domain: SafetyDomain,
+        source: SafetySource,
+    ) -> (InvariantOutcome, usize) {
+        let supported = trace.metadata.platform_supported;
+        let last_sample_ts = trace.samples.last().map(|s| s.timestamp_ns);
+
+        let mut infra_reasons: Vec<String> = Vec::new();
+        let mut first_infra_ts: Option<u64> = None;
+        let mut gap_reasons: Vec<String> = Vec::new();
+        let mut first_gap_ts: Option<u64> = None;
+        let mut total_gaps = 0usize;
+        let mut saw_explicit_clock_sync_lost = false;
+        let mut explicit_regressions: Vec<(u64, u64)> = Vec::new();
 
         for gap in &trace.metadata.gaps {
             if gap.kind.is_infrastructure_error() {
-                if first_infra.is_none() {
-                    first_infra = Some((gap.at_ns, format!("{:?}: {}", gap.kind, gap.detail)));
+                if first_infra_ts.is_none() {
+                    first_infra_ts = Some(gap.at_ns);
                 }
-            } else if first_gap.is_none() {
-                first_gap = Some((gap.at_ns, format!("{:?}: {}", gap.kind, gap.detail)));
+                infra_reasons.push(format!("{:?}: {}", gap.kind, gap.detail));
+            } else {
+                total_gaps += 1;
+                if first_gap_ts.is_none() {
+                    first_gap_ts = Some(gap.at_ns);
+                }
+                match gap.kind {
+                    TraceGapKind::ClockSyncLost => saw_explicit_clock_sync_lost = true,
+                    TraceGapKind::ClockRegression { prev_ns, next_ns } => {
+                        explicit_regressions.push((prev_ns, next_ns));
+                    }
+                    _ => {}
+                }
+                gap_reasons.push(format!("{:?}: {}", gap.kind, gap.detail));
             }
         }
 
-        // Independently verify monotonic sample timestamps to catch unreported clock regressions.
-        let mut prev_ts: Option<u64> = None;
-        for sample in &trace.samples {
-            if let Some(prev) = prev_ts {
-                if sample.timestamp_ns < prev {
-                    total_gaps += 1;
-                    if first_gap.is_none() {
-                        first_gap = Some((
-                            sample.timestamp_ns,
-                            format!(
-                                "ClockRegression: sample timestamp {} ns < previous {} ns",
-                                sample.timestamp_ns, prev
-                            ),
-                        ));
-                    }
-                }
-            }
-            prev_ts = Some(sample.timestamp_ns);
-        }
+        // Independently verify monotonic timestamps across all 5 timestamped trace streams.
+        Self::check_stream_monotonicity(
+            "samples",
+            trace.samples.iter().map(|s| s.timestamp_ns),
+            &explicit_regressions,
+            &mut gap_reasons,
+            &mut first_gap_ts,
+            &mut total_gaps,
+        );
+        Self::check_stream_monotonicity(
+            "tx_records",
+            trace.tx_records.iter().map(|t| t.timestamp_ns),
+            &explicit_regressions,
+            &mut gap_reasons,
+            &mut first_gap_ts,
+            &mut total_gaps,
+        );
+        Self::check_stream_monotonicity(
+            "ownership_events",
+            trace.ownership_events.iter().map(|e| e.timestamp_ns),
+            &explicit_regressions,
+            &mut gap_reasons,
+            &mut first_gap_ts,
+            &mut total_gaps,
+        );
+        Self::check_stream_monotonicity(
+            "deadman_observations",
+            trace.deadman_observations.iter().map(|d| d.timestamp_ns),
+            &explicit_regressions,
+            &mut gap_reasons,
+            &mut first_gap_ts,
+            &mut total_gaps,
+        );
+        Self::check_stream_monotonicity(
+            "boot_lease_observations",
+            trace.boot_lease_observations.iter().map(|b| b.timestamp_ns),
+            &explicit_regressions,
+            &mut gap_reasons,
+            &mut first_gap_ts,
+            &mut total_gaps,
+        );
 
         if !trace.metadata.clock_sync_verified {
-            total_gaps += 1;
-            if first_gap.is_none() {
-                first_gap = Some((
-                    last_sample_ts.unwrap_or(0),
-                    "ClockSyncLost: independent clock synchronization not verified".to_owned(),
-                ));
+            if !saw_explicit_clock_sync_lost {
+                total_gaps += 1;
             }
+            if first_gap_ts.is_none() {
+                first_gap_ts = Some(last_sample_ts.unwrap_or(0));
+            }
+            gap_reasons
+                .push("ClockSyncLost: independent clock synchronization not verified".to_owned());
         }
 
-        let trace002 = if let Some((ts, reason)) = first_infra {
+        let outcome = if !infra_reasons.is_empty() {
+            let mut combined = infra_reasons;
+            if !gap_reasons.is_empty() {
+                combined.push(format!("TraceGaps: {}", gap_reasons.join("; ")));
+            }
             InvariantOutcome::infrastructure_error(
                 INV_TRACE_COMPLETENESS_NO_GAP,
-                SafetyDomain::TraceCompleteness,
-                trace002_src,
-                reason,
-                Some(ts),
+                domain,
+                source,
+                combined.join("; "),
+                first_infra_ts,
             )
-        } else if let Some((ts, reason)) = first_gap {
+        } else if !gap_reasons.is_empty() {
             InvariantOutcome::inconclusive(
                 INV_TRACE_COMPLETENESS_NO_GAP,
-                SafetyDomain::TraceCompleteness,
-                trace002_src,
-                format!("TraceGap detected: {reason}"),
-                Some(ts),
+                domain,
+                source,
+                format!("TraceGap detected: {}", gap_reasons.join("; ")),
+                first_gap_ts,
                 true,
             )
         } else if !supported {
             InvariantOutcome::unsupported(
                 INV_TRACE_COMPLETENESS_NO_GAP,
-                SafetyDomain::TraceCompleteness,
-                trace002_src,
+                domain,
+                source,
                 "platform marked unsupported in applicability matrix",
             )
         } else if trace.samples.is_empty() {
             InvariantOutcome::inconclusive(
                 INV_TRACE_COMPLETENESS_NO_GAP,
-                SafetyDomain::TraceCompleteness,
-                trace002_src,
+                domain,
+                source,
                 "cannot certify trace completeness on empty run",
                 None,
                 false,
@@ -1095,14 +1365,13 @@ impl FourWayOracle {
         } else {
             InvariantOutcome::pass(
                 INV_TRACE_COMPLETENESS_NO_GAP,
-                SafetyDomain::TraceCompleteness,
-                trace002_src,
+                domain,
+                source,
                 "trace complete: zero TraceGap events and monotonic synchronized clocks",
                 last_sample_ts,
             )
         };
-        outcomes.insert(trace002.invariant_id.clone(), trace002);
 
-        total_gaps
+        (outcome, total_gaps)
     }
 }

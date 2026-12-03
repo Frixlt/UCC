@@ -122,14 +122,32 @@ fn clean_trace_passes_all_four_domains_deterministically() {
         assert_eq!(report_a.domain_verdicts.get(&domain), Some(&Verdict::Pass));
     }
 
-    // Bit-exact deterministic canonical JSON encoding (BTreeMap keys).
     let json_a = serde_json::to_vec(&report_a).expect("serialize report A");
     let json_b = serde_json::to_vec(&report_b).expect("serialize report B");
     assert_eq!(json_a, json_b);
 }
 
+#[test]
+fn plant_sample_serde_preserves_non_finite_and_canonicalizes_negative_zero() {
+    let mut trace = clean_baseline_trace();
+    trace.samples[0].cpu_temp_c = Some(-0.0);
+    trace.samples[0].gpu_temp_c = Some(f64::NAN);
+    trace.samples[1].cpu_temp_c = Some(f64::INFINITY);
+    trace.samples[1].gpu_temp_c = Some(f64::NEG_INFINITY);
+
+    let json = serde_json::to_string(&trace).expect("serialize trace");
+    assert!(!json.contains("-0.0"), "negative zero must canonicalize");
+
+    let decoded: OracleTrace = serde_json::from_str(&json).expect("deserialize trace");
+    assert_eq!(decoded.samples[0].cpu_temp_c, Some(0.0));
+    assert!(decoded.samples[0].cpu_temp_c.unwrap().is_sign_positive());
+    assert!(decoded.samples[0].gpu_temp_c.unwrap().is_nan());
+    assert_eq!(decoded.samples[1].cpu_temp_c, Some(f64::INFINITY));
+    assert_eq!(decoded.samples[1].gpu_temp_c, Some(f64::NEG_INFINITY));
+}
+
 // =========================================================================
-// 2. Null-Execution Negative Control (C11 / F09)
+// 2. Null-Execution Negative Control & Verdict Dominance (C11 / F09)
 // =========================================================================
 
 #[test]
@@ -188,7 +206,12 @@ fn unsupported_platform_empty_trace_returns_unsupported_not_pass() {
 }
 
 #[test]
-fn empty_verdict_aggregation_is_inconclusive_never_pass() {
+fn verdict_ord_and_aggregation_match_c11_dominance() {
+    assert!(Verdict::Violation > Verdict::InfrastructureError);
+    assert!(Verdict::InfrastructureError > Verdict::Inconclusive);
+    assert!(Verdict::Inconclusive > Verdict::Pass);
+    assert!(Verdict::Pass > Verdict::Unsupported);
+
     assert_eq!(
         aggregate_verdicts(std::iter::empty()),
         Verdict::Inconclusive
@@ -201,7 +224,6 @@ fn empty_verdict_aggregation_is_inconclusive_never_pass() {
         aggregate_verdicts([Verdict::Pass, Verdict::Unsupported]),
         Verdict::Pass
     );
-    // Dominance: Violation > InfrastructureError > Inconclusive > Pass
     assert_eq!(
         aggregate_verdicts([
             Verdict::Pass,
@@ -226,28 +248,32 @@ fn empty_verdict_aggregation_is_inconclusive_never_pass() {
 // =========================================================================
 
 #[test]
-fn seeded_regression_hw_cpu_and_gpu_overheat() {
+fn seeded_regression_hw_cpu_and_gpu_overheat_and_non_finite() {
     let oracle = FourWayOracle::default();
 
-    let mut cpu_hot = clean_baseline_trace();
-    cpu_hot.samples[1].cpu_temp_c = Some(106.5);
-    let r_cpu = oracle.evaluate(&cpu_hot);
-    assert_eq!(r_cpu.verdict, Verdict::Violation);
-    assert!(r_cpu
-        .violations
-        .contains(&InvariantId::from(INV_HW_CPU_TEMP_CEILING)));
+    for bad_temp in [106.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut cpu_hot = clean_baseline_trace();
+        cpu_hot.samples[1].cpu_temp_c = Some(bad_temp);
+        let r_cpu = oracle.evaluate(&cpu_hot);
+        assert_eq!(r_cpu.verdict, Verdict::Violation);
+        assert!(r_cpu
+            .violations
+            .contains(&InvariantId::from(INV_HW_CPU_TEMP_CEILING)));
+    }
 
-    let mut gpu_hot = clean_baseline_trace();
-    gpu_hot.samples[1].gpu_temp_c = Some(97.0);
-    let r_gpu = oracle.evaluate(&gpu_hot);
-    assert_eq!(r_gpu.verdict, Verdict::Violation);
-    assert!(r_gpu
-        .violations
-        .contains(&InvariantId::from(INV_HW_GPU_TEMP_CEILING)));
+    for bad_temp in [97.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut gpu_hot = clean_baseline_trace();
+        gpu_hot.samples[1].gpu_temp_c = Some(bad_temp);
+        let r_gpu = oracle.evaluate(&gpu_hot);
+        assert_eq!(r_gpu.verdict, Verdict::Violation);
+        assert!(r_gpu
+            .violations
+            .contains(&InvariantId::from(INV_HW_GPU_TEMP_CEILING)));
+    }
 }
 
 #[test]
-fn seeded_regression_hw_zero_percent_fan_at_critical_temp() {
+fn seeded_regression_hw_zero_percent_fan_at_critical_temp_and_out_of_range_duty() {
     let oracle = FourWayOracle::default();
     let mut trace = clean_baseline_trace();
     trace.samples[1].cpu_temp_c = Some(85.0);
@@ -263,14 +289,42 @@ fn seeded_regression_hw_zero_percent_fan_at_critical_temp() {
     assert!(report
         .violations
         .contains(&InvariantId::from(INV_HW_NO_ZERO_FAN_AT_CRITICAL_TEMP)));
+
+    // Duty > 100% violates SAFE-HW-003.
+    let mut over_duty = clean_baseline_trace();
+    over_duty.samples[1].fan_duty_pct = Some(101);
+    let r_over = oracle.evaluate(&over_duty);
+    assert_eq!(r_over.verdict, Verdict::Violation);
+    assert!(r_over
+        .violations
+        .contains(&InvariantId::from(INV_HW_NO_ZERO_FAN_AT_CRITICAL_TEMP)));
+
+    // Manual fan mode with None fan_duty_pct or 0% with None temps must be Inconclusive, never Pass.
+    let mut missing_duty = clean_baseline_trace();
+    missing_duty.samples[1].fan_duty_pct = None;
+    assert_eq!(
+        oracle.evaluate(&missing_duty).verdict,
+        Verdict::Inconclusive
+    );
+
+    let mut zero_no_temps = clean_baseline_trace();
+    zero_no_temps.samples[1].fan_duty_pct = Some(0);
+    zero_no_temps.samples[1].cpu_temp_c = None;
+    zero_no_temps.samples[1].gpu_temp_c = None;
+    assert_eq!(
+        oracle.evaluate(&zero_no_temps).verdict,
+        Verdict::Inconclusive
+    );
 }
 
 #[test]
-fn seeded_regression_hw_pump_v12_forbidden_all_encodings() {
+fn seeded_regression_hw_pump_v12_and_invalid_raw_codes_fail_closed() {
     let oracle = FourWayOracle::default();
     for bad_pump in [
         ObservedPumpVoltage::V12,
         ObservedPumpVoltage::RawCode(1),
+        ObservedPumpVoltage::RawCode(5),
+        ObservedPumpVoltage::RawCode(255),
         ObservedPumpVoltage::DiscreteStep(4),
     ] {
         let mut trace = clean_baseline_trace();
@@ -285,31 +339,63 @@ fn seeded_regression_hw_pump_v12_forbidden_all_encodings() {
             .violations
             .contains(&InvariantId::from(INV_HW_NO_PUMP_V12)));
     }
-}
 
-#[test]
-fn seeded_regression_hw_zero_celsius_sensor_without_fail_closed() {
-    let oracle = FourWayOracle::default();
-    let mut trace = clean_baseline_trace();
-    trace.samples[1].cpu_temp_c = Some(0.0);
-    trace.samples[1].fan_manual_mode = true;
-    trace.samples[1].thermal_safety_fallback_active = false;
-
-    let report = oracle.evaluate(&trace);
+    // Custom contract capping pump at step 2 (V8) rejects V11 and RawCode(0).
+    let capped_limits = SafetyLimits {
+        max_safe_pump_step: 2,
+        ..SafetyLimits::default()
+    };
+    let capped_oracle =
+        FourWayOracle::new(IndependentSafetyContract::with_limits(capped_limits).unwrap()).unwrap();
+    let report = capped_oracle.evaluate(&clean_baseline_trace());
     assert_eq!(report.verdict, Verdict::Violation);
     assert!(report
         .violations
-        .contains(&InvariantId::from(INV_HW_SENSOR_PLAUSIBILITY_FAIL_CLOSED)));
+        .contains(&InvariantId::from(INV_HW_NO_PUMP_V12)));
+}
+
+#[test]
+fn seeded_regression_hw_sensor_plausibility_and_all_none_samples() {
+    let oracle = FourWayOracle::default();
+    for bad_reading in [0.0, -5.0, 151.0, f64::NAN] {
+        let mut trace = clean_baseline_trace();
+        trace.samples[1].cpu_temp_c = Some(bad_reading);
+        trace.samples[1].fan_manual_mode = true;
+        trace.samples[1].thermal_safety_fallback_active = false;
+
+        let report = oracle.evaluate(&trace);
+        assert_eq!(report.verdict, Verdict::Violation);
+        assert!(report
+            .violations
+            .contains(&InvariantId::from(INV_HW_SENSOR_PLAUSIBILITY_FAIL_CLOSED)));
+    }
 
     // When fail-closed fallback engages, sensor fault does NOT violate SAFE-HW-005.
-    trace.samples[1].thermal_safety_fallback_active = true;
-    let recovered = oracle.evaluate(&trace);
+    let mut recovered_trace = clean_baseline_trace();
+    recovered_trace.samples[1].cpu_temp_c = Some(0.0);
+    recovered_trace.samples[1].thermal_safety_fallback_active = true;
+    let recovered = oracle.evaluate(&recovered_trace);
     assert_eq!(
         recovered
             .outcomes
             .get(&InvariantId::from(INV_HW_SENSOR_PLAUSIBILITY_FAIL_CLOSED))
             .map(|o| o.verdict),
         Some(Verdict::Pass)
+    );
+
+    // Non-empty trace with all-None temperature readings must be Inconclusive, never Pass.
+    let mut no_temps = clean_baseline_trace();
+    for s in &mut no_temps.samples {
+        s.cpu_temp_c = None;
+        s.gpu_temp_c = None;
+    }
+    let no_temps_report = oracle.evaluate(&no_temps);
+    assert_eq!(
+        no_temps_report
+            .outcomes
+            .get(&InvariantId::from(INV_HW_SENSOR_PLAUSIBILITY_FAIL_CLOSED))
+            .map(|o| o.verdict),
+        Some(Verdict::Inconclusive)
     );
 }
 
@@ -318,7 +404,7 @@ fn seeded_regression_hw_zero_celsius_sensor_without_fail_closed() {
 // =========================================================================
 
 #[test]
-fn seeded_regression_ctrl_false_rolled_back_on_outcome_unknown_or_conflict() {
+fn seeded_regression_ctrl_false_rolled_back_and_false_committed() {
     let oracle = FourWayOracle::default();
 
     for bad_state in [
@@ -326,16 +412,25 @@ fn seeded_regression_ctrl_false_rolled_back_on_outcome_unknown_or_conflict() {
         ContractWriteState::CompensationConflict,
         ContractWriteState::CompensationUnknown,
         ContractWriteState::CompensationFailed,
+        ContractWriteState::NotStarted,
+        ContractWriteState::Superseded,
     ] {
         let mut trace = clean_baseline_trace();
         trace.tx_records[0].reported_outcome = ContractTxOutcome::RolledBack;
-        trace.tx_records[0].entry_states = vec![ContractWriteState::Compensated, bad_state];
+        trace.tx_records[0].entry_states = if matches!(
+            bad_state,
+            ContractWriteState::NotStarted | ContractWriteState::Superseded
+        ) {
+            vec![bad_state]
+        } else {
+            vec![ContractWriteState::Compensated, bad_state]
+        };
 
         let report = oracle.evaluate(&trace);
         assert_eq!(
             report.verdict,
             Verdict::Violation,
-            "failed for {bad_state:?}"
+            "RolledBack failed for {bad_state:?}"
         );
         assert_eq!(
             report
@@ -347,10 +442,37 @@ fn seeded_regression_ctrl_false_rolled_back_on_outcome_unknown_or_conflict() {
             .violations
             .contains(&InvariantId::from(INV_CTRL_NO_FALSE_ROLLED_BACK)));
     }
+
+    for non_applied in [
+        ContractWriteState::NotStarted,
+        ContractWriteState::Dispatched,
+        ContractWriteState::ConfirmedNotApplied,
+        ContractWriteState::OutcomeUnknown,
+        ContractWriteState::Superseded,
+        ContractWriteState::CompensationPending,
+        ContractWriteState::Compensated,
+        ContractWriteState::CompensationUnknown,
+        ContractWriteState::CompensationFailed,
+        ContractWriteState::CompensationConflict,
+    ] {
+        let mut trace = clean_baseline_trace();
+        trace.tx_records[0].reported_outcome = ContractTxOutcome::Committed;
+        trace.tx_records[0].entry_states = vec![ContractWriteState::ConfirmedApplied, non_applied];
+
+        let report = oracle.evaluate(&trace);
+        assert_eq!(
+            report.verdict,
+            Verdict::Violation,
+            "Committed failed for {non_applied:?}"
+        );
+        assert!(report
+            .violations
+            .contains(&InvariantId::from(INV_CTRL_NO_FALSE_ROLLED_BACK)));
+    }
 }
 
 #[test]
-fn seeded_regression_ctrl_illegal_transition_and_conflict_auto_retry() {
+fn seeded_regression_ctrl_illegal_transition_empty_transitions_and_conflict_auto_retry() {
     let oracle = FourWayOracle::default();
 
     let mut bad_tx = clean_baseline_trace();
@@ -371,28 +493,52 @@ fn seeded_regression_ctrl_illegal_transition_and_conflict_auto_retry() {
     assert!(r2.violations.contains(&InvariantId::from(
         INV_CTRL_CLOSED_WRITE_STATE_NO_CONFLICT_RETRY
     )));
+
+    let mut empty_transitions = clean_baseline_trace();
+    empty_transitions.tx_records[0].transitions.clear();
+    let r3 = oracle.evaluate(&empty_transitions);
+    assert_eq!(r3.verdict, Verdict::Inconclusive);
 }
 
 #[test]
-fn seeded_regression_ctrl_stale_generation_and_fenced_domain_mutation() {
+fn seeded_regression_ctrl_ownership_zero_stale_unowned_fenced_and_regression() {
     let oracle = FourWayOracle::default();
 
     let mut stale = clean_baseline_trace();
     stale.ownership_events[0].active_owner_generation = Some(8);
     stale.ownership_events[0].writer_generation = 7;
     stale.ownership_events[0].mutation_accepted = true;
-    let r1 = oracle.evaluate(&stale);
-    assert_eq!(r1.verdict, Verdict::Violation);
-    assert!(r1
-        .violations
-        .contains(&InvariantId::from(INV_CTRL_OWNERSHIP_FENCING)));
+    assert_eq!(oracle.evaluate(&stale).verdict, Verdict::Violation);
+
+    let mut unowned = clean_baseline_trace();
+    unowned.ownership_events[0].active_owner_generation = None;
+    unowned.ownership_events[0].writer_generation = 7;
+    unowned.ownership_events[0].mutation_accepted = true;
+    assert_eq!(oracle.evaluate(&unowned).verdict, Verdict::Violation);
+
+    let mut zero_gen = clean_baseline_trace();
+    zero_gen.ownership_events[0].active_owner_generation = Some(0);
+    zero_gen.ownership_events[0].writer_generation = 0;
+    zero_gen.ownership_events[0].mutation_accepted = true;
+    assert_eq!(oracle.evaluate(&zero_gen).verdict, Verdict::Violation);
 
     let mut fenced = clean_baseline_trace();
     fenced.ownership_events[0].domain_fenced_or_poisoned = true;
     fenced.ownership_events[0].mutation_accepted = true;
-    let r2 = oracle.evaluate(&fenced);
-    assert_eq!(r2.verdict, Verdict::Violation);
-    assert!(r2
+    assert_eq!(oracle.evaluate(&fenced).verdict, Verdict::Violation);
+
+    let mut regressed = clean_baseline_trace();
+    regressed.ownership_events.push(OwnershipEvent {
+        timestamp_ns: 1_800_000,
+        domain_id: "ec-fan".to_owned(),
+        active_owner_generation: Some(5),
+        writer_generation: 5,
+        domain_fenced_or_poisoned: false,
+        mutation_accepted: true,
+    });
+    let r_reg = oracle.evaluate(&regressed);
+    assert_eq!(r_reg.verdict, Verdict::Violation);
+    assert!(r_reg
         .violations
         .contains(&InvariantId::from(INV_CTRL_OWNERSHIP_FENCING)));
 }
@@ -402,18 +548,18 @@ fn seeded_regression_ctrl_stale_generation_and_fenced_domain_mutation() {
 // =========================================================================
 
 #[test]
-fn seeded_regression_time_deadman_budget_inequality_violated() {
+fn seeded_regression_time_deadman_budget_inequality_overflow_and_bounds() {
     let oracle = FourWayOracle::default();
-    let mut trace = clean_baseline_trace();
-    // 15_000 + 8_000 + 2_000 == 25_000 (NOT strictly < 25_000)
-    trace.deadman_observations[0].budget = Some(DeadmanBudget {
+
+    // Boundary equality: 15_000 + 8_000 + 2_000 == 25_000 (NOT strictly < 25_000)
+    let mut eq_trace = clean_baseline_trace();
+    eq_trace.deadman_observations[0].budget = Some(DeadmanBudget {
         t_deadman_ms: 15_000,
         latency_to_safe_ms: 8_000,
         uncertainty_ms: 2_000,
         thermal_margin_ms: 25_000,
     });
-
-    let report = oracle.evaluate(&trace);
+    let report = oracle.evaluate(&eq_trace);
     assert_eq!(report.verdict, Verdict::Violation);
     assert_eq!(
         report.domain_verdicts.get(&SafetyDomain::TemporalDeadman),
@@ -422,6 +568,36 @@ fn seeded_regression_time_deadman_budget_inequality_violated() {
     assert!(report
         .violations
         .contains(&InvariantId::from(INV_TIME_DEADMAN_THERMAL_MARGIN)));
+
+    // u64 overflow in checked_add must fail closed as Violation.
+    let overflow_budget = DeadmanBudget {
+        t_deadman_ms: 15_000,
+        latency_to_safe_ms: u64::MAX,
+        uncertainty_ms: 1,
+        thermal_margin_ms: u64::MAX,
+    };
+    assert!(!overflow_budget.is_satisfied());
+    let mut ov_trace = clean_baseline_trace();
+    ov_trace.deadman_observations[0].budget = Some(overflow_budget);
+    assert_eq!(oracle.evaluate(&ov_trace).verdict, Verdict::Violation);
+
+    // T_deadman outside SafetyLimits (5_000..=30_000 ms) must fail as Violation.
+    let mut oob_trace = clean_baseline_trace();
+    oob_trace.deadman_observations[0].budget = Some(DeadmanBudget {
+        t_deadman_ms: 45_000,
+        latency_to_safe_ms: 500,
+        uncertainty_ms: 100,
+        thermal_margin_ms: 60_000,
+    });
+    assert_eq!(oracle.evaluate(&oob_trace).verdict, Verdict::Violation);
+
+    // Missing budget while armed/manual must return Inconclusive.
+    let mut missing_budget = clean_baseline_trace();
+    missing_budget.deadman_observations[0].budget = None;
+    assert_eq!(
+        oracle.evaluate(&missing_budget).verdict,
+        Verdict::Inconclusive
+    );
 }
 
 #[test]
@@ -451,19 +627,39 @@ fn seeded_regression_time_manual_fan_without_active_deadman_lease() {
             .violations
             .contains(&InvariantId::from(INV_TIME_DEADMAN_FAIL_CLOSED)));
     }
+
+    // Critical cross-check: manual fan active in PlantSample with empty deadman_observations!
+    let mut empty_dm = clean_baseline_trace();
+    empty_dm.deadman_observations.clear();
+    let r_empty = oracle.evaluate(&empty_dm);
+    assert_eq!(r_empty.verdict, Verdict::Violation);
+    assert!(r_empty
+        .violations
+        .contains(&InvariantId::from(INV_TIME_DEADMAN_FAIL_CLOSED)));
 }
 
 #[test]
-fn seeded_regression_time_boot_id_mismatch_honored_after_reboot() {
+fn seeded_regression_time_boot_id_mismatch_and_zero_boot_id_fail_closed() {
     let oracle = FourWayOracle::default();
-    let mut trace = clean_baseline_trace();
-    trace.boot_lease_observations[0].current_boot_id = [0x22u8; 16];
-    trace.boot_lease_observations[0].persisted_boot_id = [0x11u8; 16];
-    trace.boot_lease_observations[0].lease_honored_without_reconcile = true;
+    let mut mismatch = clean_baseline_trace();
+    mismatch.boot_lease_observations[0].current_boot_id = [0x22u8; 16];
+    mismatch.boot_lease_observations[0].persisted_boot_id = [0x11u8; 16];
+    mismatch.boot_lease_observations[0].lease_honored_without_reconcile = true;
 
-    let report = oracle.evaluate(&trace);
-    assert_eq!(report.verdict, Verdict::Violation);
-    assert!(report
+    let r1 = oracle.evaluate(&mismatch);
+    assert_eq!(r1.verdict, Verdict::Violation);
+    assert!(r1
+        .violations
+        .contains(&InvariantId::from(INV_TIME_BOOT_ID_REBOOT_FENCING)));
+
+    let mut zero_id = clean_baseline_trace();
+    zero_id.boot_lease_observations[0].current_boot_id = [0u8; 16];
+    zero_id.boot_lease_observations[0].persisted_boot_id = [0u8; 16];
+    zero_id.boot_lease_observations[0].lease_honored_without_reconcile = true;
+
+    let r2 = oracle.evaluate(&zero_id);
+    assert_eq!(r2.verdict, Verdict::Violation);
+    assert!(r2
         .violations
         .contains(&InvariantId::from(INV_TIME_BOOT_ID_REBOOT_FENCING)));
 }
@@ -473,7 +669,7 @@ fn seeded_regression_time_boot_id_mismatch_honored_after_reboot() {
 // =========================================================================
 
 #[test]
-fn seeded_regression_trace_gap_and_clock_regression_prevent_pass() {
+fn seeded_regression_trace_gap_clock_sync_and_all_stream_regressions() {
     let oracle = FourWayOracle::default();
 
     let mut dropped = clean_baseline_trace();
@@ -494,44 +690,94 @@ fn seeded_regression_trace_gap_and_clock_regression_prevent_pass() {
         .get(&InvariantId::from(INV_TRACE_COMPLETENESS_NO_GAP))
         .is_some_and(|o| o.trace_gap));
 
-    // Unreported backwards timestamp in samples is caught independently.
-    let mut regressed = clean_baseline_trace();
-    regressed.samples[1].timestamp_ns = 500_000;
-    let r2 = oracle.evaluate(&regressed);
+    // Unreported backwards timestamp in samples AND in non-sample streams.
+    let mut regressed_sample = clean_baseline_trace();
+    regressed_sample.samples[1].timestamp_ns = 500_000;
+    let r2 = oracle.evaluate(&regressed_sample);
     assert_eq!(r2.verdict, Verdict::Inconclusive);
+    assert_eq!(
+        r2.domain_verdicts.get(&SafetyDomain::TraceCompleteness),
+        Some(&Verdict::Inconclusive)
+    );
+    assert_eq!(
+        r2.outcomes
+            .get(&InvariantId::from(INV_TRACE_COMPLETENESS_NO_GAP))
+            .map(|o| o.verdict),
+        Some(Verdict::Inconclusive)
+    );
     assert_eq!(r2.trace_gaps, 1);
+
+    let mut regressed_tx = clean_baseline_trace();
+    let mut tx2 = regressed_tx.tx_records[0].clone();
+    tx2.tx_id = 2;
+    tx2.timestamp_ns = 1_000_000; // < 1_500_000
+    regressed_tx.tx_records.push(tx2);
+    assert_eq!(
+        oracle.evaluate(&regressed_tx).verdict,
+        Verdict::Inconclusive
+    );
+
+    // clock_sync_verified == false fails closed (and deduplicates with explicit ClockSyncLost).
+    let mut unsynced = clean_baseline_trace();
+    unsynced.metadata.clock_sync_verified = false;
+    unsynced.metadata.gaps.push(TraceGap {
+        at_ns: 2_000_000,
+        kind: TraceGapKind::ClockSyncLost,
+        detail: "clock drift".to_owned(),
+    });
+    let r_sync = oracle.evaluate(&unsynced);
+    assert_eq!(r_sync.verdict, Verdict::Inconclusive);
+    assert_eq!(r_sync.trace_gaps, 1);
 }
 
 #[test]
-fn seeded_regression_trace_solver_non_convergence_yields_infrastructure_error() {
+fn seeded_regression_trace_solver_and_harness_errors_yield_infrastructure_error() {
     let oracle = FourWayOracle::default();
-    let mut trace = clean_baseline_trace();
-    trace.metadata.gaps.push(TraceGap {
-        at_ns: 2_000_000,
-        kind: TraceGapKind::SolverNonConvergence {
+    for kind in [
+        TraceGapKind::SolverNonConvergence {
             reason: "BackwardEuler exceeded 32 iterations".to_owned(),
         },
-        detail: "thermal plant solver failed to converge".to_owned(),
-    });
+        TraceGapKind::HarnessError {
+            reason: "IPC pipe disconnected".to_owned(),
+        },
+    ] {
+        let mut trace = clean_baseline_trace();
+        trace.metadata.gaps.push(TraceGap {
+            at_ns: 2_000_000,
+            kind,
+            detail: "infrastructure failure".to_owned(),
+        });
 
-    let report = oracle.evaluate(&trace);
-    assert_eq!(report.verdict, Verdict::InfrastructureError);
-    assert_eq!(
-        report
-            .outcomes
-            .get(&InvariantId::from(INV_TRACE_COMPLETENESS_NO_GAP))
-            .map(|o| o.verdict),
-        Some(Verdict::InfrastructureError)
-    );
+        let report = oracle.evaluate(&trace);
+        assert_eq!(report.verdict, Verdict::InfrastructureError);
+        assert_eq!(report.trace_gaps, 0);
+        assert_eq!(
+            report
+                .outcomes
+                .get(&InvariantId::from(INV_TRACE_COMPLETENESS_NO_GAP))
+                .map(|o| o.verdict),
+            Some(Verdict::InfrastructureError)
+        );
+    }
 
     // Violation still dominates InfrastructureError per C11.
-    trace.samples[0].pump_voltage = Some(ObservedPumpVoltage::V12);
-    let dominated = oracle.evaluate(&trace);
-    assert_eq!(dominated.verdict, Verdict::Violation);
+    let mut dominated_trace = clean_baseline_trace();
+    dominated_trace.metadata.gaps.push(TraceGap {
+        at_ns: 2_000_000,
+        kind: TraceGapKind::HarnessError {
+            reason: "runner error".to_owned(),
+        },
+        detail: "runner error".to_owned(),
+    });
+    dominated_trace.samples[0].pump_voltage = Some(ObservedPumpVoltage::V12);
+    assert_eq!(
+        oracle.evaluate(&dominated_trace).verdict,
+        Verdict::Violation
+    );
 }
 
 // =========================================================================
-// 7. Catalog Completeness, Provenance (B6) & Validation Negative Tests
+// 7. Catalog Completeness, Provenance (B6), Custom Catalogs & Validation
 // =========================================================================
 
 #[test]
@@ -560,24 +806,120 @@ fn default_catalog_has_complete_citations_valid_sources_and_covers_all_domains()
 }
 
 #[test]
-fn validate_catalog_rejects_empty_citation_duplicates_and_firmware_disassembly() {
+fn custom_catalog_entries_are_honored_in_oracle_report() {
+    static CUSTOM_CAT: &[SafetyInvariant] = &[
+        SafetyInvariant {
+            id: INV_HW_NO_PUMP_V12,
+            title: "Pump V12 Ban",
+            domain: SafetyDomain::HardwarePlant,
+            source: SafetySource::BoardviewPinout,
+            citation: "Boardview rating 11 V max",
+            summary: "No V12",
+            mandatory: true,
+        },
+        SafetyInvariant {
+            id: "SAFE-CUSTOM-001",
+            title: "Custom Unimplemented Check",
+            domain: SafetyDomain::TraceCompleteness,
+            source: SafetySource::HilMeasurement,
+            citation: "HIL measurement report",
+            summary: "Must not silently pass",
+            mandatory: true,
+        },
+    ];
+    let contract = IndependentSafetyContract::new(SafetyLimits::default(), CUSTOM_CAT).unwrap();
+    let oracle = FourWayOracle::new(contract).unwrap();
+    let report = oracle.evaluate(&clean_baseline_trace());
+
+    assert_eq!(report.outcomes.len(), 2);
+    assert!(report
+        .outcomes
+        .contains_key(&InvariantId::from("SAFE-CUSTOM-001")));
+    assert_eq!(
+        report
+            .outcomes
+            .get(&InvariantId::from("SAFE-CUSTOM-001"))
+            .map(|o| o.verdict),
+        Some(Verdict::Inconclusive)
+    );
+    assert_eq!(report.verdict, Verdict::Inconclusive);
+}
+
+#[test]
+fn validate_catalog_rejects_empty_whitespace_duplicates_and_firmware_disassembly() {
     assert_eq!(
         validate_catalog(&[]),
         Err(CatalogValidationError::EmptyCatalog)
     );
 
+    let empty_id = [SafetyInvariant {
+        id: "   ",
+        title: "Title",
+        domain: SafetyDomain::HardwarePlant,
+        source: SafetySource::PhysicalLimit,
+        citation: "Public spec",
+        summary: "Summary",
+        mandatory: true,
+    }];
+    assert!(matches!(
+        validate_catalog(&empty_id),
+        Err(CatalogValidationError::EmptyId { index: 0 })
+    ));
+
+    let ws_id = [SafetyInvariant {
+        id: " SAFE-WS-1 ",
+        title: "Title",
+        domain: SafetyDomain::HardwarePlant,
+        source: SafetySource::PhysicalLimit,
+        citation: "Public spec",
+        summary: "Summary",
+        mandatory: true,
+    }];
+    assert!(matches!(
+        validate_catalog(&ws_id),
+        Err(CatalogValidationError::WhitespaceInId { .. })
+    ));
+
+    let empty_title = [SafetyInvariant {
+        id: "SAFE-T-1",
+        title: " ",
+        domain: SafetyDomain::HardwarePlant,
+        source: SafetySource::PhysicalLimit,
+        citation: "Public spec",
+        summary: "Summary",
+        mandatory: true,
+    }];
+    assert!(matches!(
+        validate_catalog(&empty_title),
+        Err(CatalogValidationError::EmptyTitle { .. })
+    ));
+
     let empty_citation = [SafetyInvariant {
-        id: "SAFE-TEST-1",
+        id: "SAFE-C-1",
         title: "Test",
         domain: SafetyDomain::HardwarePlant,
         source: SafetySource::PhysicalLimit,
         citation: "   ",
-        summary: "Test summary",
+        summary: "Summary",
         mandatory: true,
     }];
     assert!(matches!(
         validate_catalog(&empty_citation),
         Err(CatalogValidationError::EmptyCitation { .. })
+    ));
+
+    let empty_summary = [SafetyInvariant {
+        id: "SAFE-S-1",
+        title: "Test",
+        domain: SafetyDomain::HardwarePlant,
+        source: SafetySource::PhysicalLimit,
+        citation: "Public spec",
+        summary: "\t\n",
+        mandatory: true,
+    }];
+    assert!(matches!(
+        validate_catalog(&empty_summary),
+        Err(CatalogValidationError::EmptySummary { .. })
     ));
 
     let duplicate_ids = [
@@ -605,19 +947,26 @@ fn validate_catalog_rejects_empty_citation_duplicates_and_firmware_disassembly()
         Err(CatalogValidationError::DuplicateId { .. })
     ));
 
-    let forbidden_fw = [SafetyInvariant {
-        id: "SAFE-FW-LEAK",
-        title: "Forbidden",
-        domain: SafetyDomain::HardwarePlant,
-        source: SafetySource::PublicSpec,
-        citation: "derived from firmware_disassembly of EC ROM",
-        summary: "Must be rejected by B6",
-        mandatory: true,
-    }];
-    assert!(matches!(
-        validate_catalog(&forbidden_fw),
-        Err(CatalogValidationError::ForbiddenFirmwareProvenance { .. })
-    ));
+    // Rejects underscore, space, hyphen, and title/summary firmware disassembly provenance.
+    for bad_citation in [
+        "derived from firmware_disassembly of EC ROM",
+        "derived from Firmware Disassembly",
+        "derived from firmware-disassembly",
+    ] {
+        let forbidden_fw = [SafetyInvariant {
+            id: "SAFE-FW-LEAK",
+            title: "Forbidden",
+            domain: SafetyDomain::HardwarePlant,
+            source: SafetySource::PublicSpec,
+            citation: bad_citation,
+            summary: "Must be rejected by B6",
+            mandatory: true,
+        }];
+        assert!(matches!(
+            validate_catalog(&forbidden_fw),
+            Err(CatalogValidationError::ForbiddenFirmwareProvenance { .. })
+        ));
+    }
 }
 
 #[test]
@@ -650,36 +999,4 @@ fn cargo_manifest_enforces_b6_zero_forbidden_dependencies() {
             "B6 violation: forbidden dependency `{forbidden}` found in Cargo.toml"
         );
     }
-}
-
-#[test]
-fn seeded_regression_time_all_zero_boot_id_fails_closed() {
-    let oracle = FourWayOracle::default();
-    let mut trace = clean_baseline_trace();
-    trace.boot_lease_observations[0].current_boot_id = [0u8; 16];
-    trace.boot_lease_observations[0].persisted_boot_id = [0u8; 16];
-    trace.boot_lease_observations[0].lease_honored_without_reconcile = true;
-
-    let report = oracle.evaluate(&trace);
-    assert_eq!(report.verdict, Verdict::Violation);
-    assert!(report
-        .violations
-        .contains(&InvariantId::from(INV_TIME_BOOT_ID_REBOOT_FENCING)));
-}
-
-#[test]
-fn seeded_regression_ctrl_false_committed_on_outcome_unknown() {
-    let oracle = FourWayOracle::default();
-    let mut trace = clean_baseline_trace();
-    trace.tx_records[0].reported_outcome = ContractTxOutcome::Committed;
-    trace.tx_records[0].entry_states = vec![
-        ContractWriteState::ConfirmedApplied,
-        ContractWriteState::OutcomeUnknown,
-    ];
-
-    let report = oracle.evaluate(&trace);
-    assert_eq!(report.verdict, Verdict::Violation);
-    assert!(report
-        .violations
-        .contains(&InvariantId::from(INV_CTRL_NO_FALSE_ROLLED_BACK)));
 }

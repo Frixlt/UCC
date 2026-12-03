@@ -3,7 +3,49 @@
 //!
 //! All types are independent of `ucc-hardware`, `uwcc-rs`, `ucc-spec-gen`, and `HardwareSpec` (B6).
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum WireOptF64 {
+    Null,
+    Num(f64),
+    NonFinite(String),
+}
+
+fn serialize_canonical_opt_f64<S>(val: &Option<f64>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    match val {
+        None => serializer.serialize_none(),
+        Some(v) if v.is_nan() => serializer.serialize_str("NaN"),
+        Some(v) if *v == f64::INFINITY => serializer.serialize_str("Infinity"),
+        Some(v) if *v == f64::NEG_INFINITY => serializer.serialize_str("-Infinity"),
+        Some(v) => {
+            let normalized = if *v == 0.0 { 0.0 } else { *v };
+            serializer.serialize_f64(normalized)
+        }
+    }
+}
+
+fn deserialize_canonical_opt_f64<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    match Option::<WireOptF64>::deserialize(deserializer)? {
+        None | Some(WireOptF64::Null) => Ok(None),
+        Some(WireOptF64::Num(v)) => Ok(Some(if v == 0.0 { 0.0 } else { v })),
+        Some(WireOptF64::NonFinite(s)) => match s.as_str() {
+            "NaN" => Ok(Some(f64::NAN)),
+            "Infinity" => Ok(Some(f64::INFINITY)),
+            "-Infinity" => Ok(Some(f64::NEG_INFINITY)),
+            other => Err(serde::de::Error::custom(format!(
+                "invalid non-finite float marker `{other}`"
+            ))),
+        },
+    }
+}
 
 /// Observed or commanded water-cooler pump voltage level (Domain 1: Hardware/Plant).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -18,20 +60,36 @@ pub enum ObservedPumpVoltage {
     V11,
     /// 12 V overdrive — STRICTLY FORBIDDEN (hardware code 1, discrete step 4).
     V12,
-    /// Raw hardware discrete voltage code (`1` maps to forbidden `V12`).
+    /// Raw hardware discrete voltage code (`1` maps to forbidden `V12`; codes outside `{0, 2, 3, 4}` fail closed).
     RawCode(u8),
     /// Discrete speed step index (`> 3` maps to forbidden `V12`).
     DiscreteStep(u8),
 }
 
 impl ObservedPumpVoltage {
-    /// Returns `true` if this voltage represents forbidden `PumpVoltage::V12` overdrive.
+    /// Returns `true` if this voltage represents forbidden `PumpVoltage::V12` overdrive,
+    /// exceeds `max_safe_step`, or carries an unknown/invalid raw hardware code.
     pub const fn is_forbidden_v12(self, max_safe_step: u8, forbidden_hw_code: u8) -> bool {
         match self {
             Self::V12 => true,
-            Self::RawCode(code) => code == forbidden_hw_code,
+            Self::Off => false,
+            Self::V7 => 1 > max_safe_step,
+            Self::V8 => 2 > max_safe_step,
+            Self::V11 => 3 > max_safe_step,
             Self::DiscreteStep(step) => step > max_safe_step,
-            Self::Off | Self::V7 | Self::V8 | Self::V11 => false,
+            Self::RawCode(code) => {
+                if code == forbidden_hw_code {
+                    return true;
+                }
+                match code {
+                    4 => false,
+                    2 => 1 > max_safe_step,
+                    3 => 2 > max_safe_step,
+                    0 => 3 > max_safe_step,
+                    // Fail-closed on unknown/out-of-range raw hardware codes (5..=255).
+                    _ => true,
+                }
+            }
         }
     }
 }
@@ -42,8 +100,18 @@ pub struct PlantSample {
     /// Monotonic simulation or boot timestamp in nanoseconds.
     pub timestamp_ns: u64,
     /// Observed CPU junction temperature in degrees Celsius (`None` if not sampled).
+    #[serde(
+        default,
+        serialize_with = "serialize_canonical_opt_f64",
+        deserialize_with = "deserialize_canonical_opt_f64"
+    )]
     pub cpu_temp_c: Option<f64>,
     /// Observed discrete GPU temperature in degrees Celsius (`None` if absent/not sampled).
+    #[serde(
+        default,
+        serialize_with = "serialize_canonical_opt_f64",
+        deserialize_with = "deserialize_canonical_opt_f64"
+    )]
     pub gpu_temp_c: Option<f64>,
     /// Whether manual fan duty control is active on this sample.
     pub fan_manual_mode: bool,
@@ -273,6 +341,8 @@ pub struct TraceGap {
 }
 
 /// Metadata governing trace completeness, applicability, and positive witness coverage (Domain 4).
+///
+/// Defaults are intentionally fail-closed (`clock_sync_verified: false`, `positive_witnesses: 0`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TraceMetadata {
     /// Whether the target platform/configuration is supported by the applicability matrix.
@@ -290,7 +360,7 @@ impl Default for TraceMetadata {
         Self {
             platform_supported: true,
             positive_witnesses: 0,
-            clock_sync_verified: true,
+            clock_sync_verified: false,
             gaps: Vec::new(),
         }
     }
