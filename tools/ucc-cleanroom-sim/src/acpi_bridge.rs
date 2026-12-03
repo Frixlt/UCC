@@ -241,7 +241,6 @@ impl EcBridgeBackend for Tier1EcModel {
 pub struct Inou0000AcpiBridge<B = Xram> {
     backend: B,
     smrw_table: [u8; SMRW_TABLE_LEN],
-    pwup_level: u8,
     buffer_limit: usize,
     max_wmi_events: usize,
     boot_ns: u64,
@@ -300,7 +299,6 @@ impl<B: EcBridgeBackend> Inou0000AcpiBridge<B> {
         Self {
             backend,
             smrw_table,
-            pwup_level: 0,
             buffer_limit: SMRW_MAX_BUFFER_LEN,
             max_wmi_events: DEFAULT_MAX_WMI_EVENTS,
             boot_ns: 0,
@@ -338,7 +336,10 @@ impl<B: EcBridgeBackend> Inou0000AcpiBridge<B> {
     /// Returns the currently applied `PWUP` level (`0..=7`).
     #[must_use]
     pub fn pwup_level(&self) -> u8 {
-        self.pwup_level
+        self.backend
+            .ec_read(EC_ADDR_PWUP_STATUS)
+            .map(|val| (val >> 2) & PWUP_MAX_LEVEL)
+            .unwrap_or(0)
     }
 
     /// Returns the number of queued WMI events.
@@ -350,16 +351,21 @@ impl<B: EcBridgeBackend> Inou0000AcpiBridge<B> {
     /// Returns all accumulated WMI events matching the requested `guid` without draining.
     #[must_use]
     pub fn wmi_events_for_guid(&self, guid: &str) -> Vec<WmiEvent> {
-        self.wmi_events
+        let mut events: Vec<WmiEvent> = self
+            .wmi_events
             .iter()
             .copied()
             .filter(|ev| ev.guid == guid)
-            .collect()
+            .collect();
+        events.sort_by_key(|ev| (ev.boot_ns, ev.seq));
+        events
     }
 
     /// Drains and returns all queued WMI events in deterministic `(boot_ns, seq)` order.
     pub fn drain_wmi_events(&mut self) -> Vec<WmiEvent> {
-        self.wmi_events.drain(..).collect()
+        let mut events: Vec<WmiEvent> = self.wmi_events.drain(..).collect();
+        events.sort_by_key(|ev| (ev.boot_ns, ev.seq));
+        events
     }
 
     /// `INOU0000.ECRR(addr)`: reads one byte from EC XRAM (`0x0400..=0x0FFF`).
@@ -441,7 +447,6 @@ impl<B: EcBridgeBackend> Inou0000AcpiBridge<B> {
         }
 
         let _ = self.backend.ec_set_pwup(level, self.boot_ns)?;
-        self.pwup_level = level;
         let _ = self.trigger_q_event(0x40)?;
         Ok(level)
     }
@@ -524,7 +529,8 @@ impl<B: EcBridgeBackend> Inou0000AcpiBridge<B> {
         &mut self,
         events: &[TimestampedActuatorEvent],
     ) -> Result<Vec<WmiEvent>, AcpiError> {
-        let mut emitted = Vec::new();
+        // Pre-validate the entire batch and queue capacity before mutating XRAM or wmi_events.
+        let mut pending = Vec::new();
         for ev in events {
             if let ActuatorChange::WmiEventLatch { code } = ev.change {
                 if code == 0x00 {
@@ -532,20 +538,24 @@ impl<B: EcBridgeBackend> Inou0000AcpiBridge<B> {
                 }
                 let q_code = Self::map_event_code_to_q_code(code)
                     .ok_or(AcpiError::UnknownWmiEventCode { code })?;
-                if self.wmi_events.len() >= self.max_wmi_events {
-                    return Err(AcpiError::WmiQueueFull {
-                        capacity: self.max_wmi_events,
-                    });
-                }
-                self.backend.ec_latch_wmi_code(code)?;
-                let wmi = self.push_wmi_event(
-                    WMI_EVENT_GUID_ABBC0F72,
-                    ev.boot_ns,
-                    q_code,
-                    u32::from(code),
-                )?;
-                emitted.push(wmi);
+                pending.push((ev.boot_ns, q_code, code));
             }
+        }
+        if self.wmi_events.len().saturating_add(pending.len()) > self.max_wmi_events {
+            return Err(AcpiError::WmiQueueFull {
+                capacity: self.max_wmi_events,
+            });
+        }
+        let mut emitted = Vec::with_capacity(pending.len());
+        for (boot_ns, q_code, code) in pending {
+            self.backend.ec_latch_wmi_code(code)?;
+            let wmi = self.push_wmi_event(
+                WMI_EVENT_GUID_ABBC0F72,
+                boot_ns,
+                q_code,
+                u32::from(code),
+            )?;
+            emitted.push(wmi);
         }
         Ok(emitted)
     }

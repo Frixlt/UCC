@@ -576,7 +576,7 @@ impl Tier0EcModel {
         gpu_duty_raw: u8,
         boot_ns: u64,
     ) -> Result<Vec<TimestampedActuatorEvent>, EcModelError> {
-        self.check_boot_ns(boot_ns)?;
+        self.validate_boot_ns(boot_ns)?;
         if cpu_duty_raw > EC_FAN_DUTY_MAX_RAW {
             return Err(EcModelError::FanDutyOutOfRange {
                 raw_duty: cpu_duty_raw,
@@ -589,6 +589,7 @@ impl Tier0EcModel {
                 max_duty: EC_FAN_DUTY_MAX_RAW,
             });
         }
+        self.last_boot_ns = Some(boot_ns);
         self.manual_cpu_duty_raw = cpu_duty_raw;
         self.manual_gpu_duty_raw = gpu_duty_raw;
         if self.thermal_override_active {
@@ -627,6 +628,7 @@ impl Tier0EcModel {
         gpu_temp_c: u8,
         boot_ns: u64,
     ) -> Result<Vec<TimestampedActuatorEvent>, EcModelError> {
+        self.validate_boot_ns(boot_ns)?;
         self.fan_mode = EcFanControlMode::Auto;
         if !self.thermal_override_active {
             self.fan_boost = false;
@@ -708,10 +710,11 @@ impl Tier0EcModel {
         pwup_level: u8,
         boot_ns: u64,
     ) -> Result<Vec<TimestampedActuatorEvent>, EcModelError> {
-        self.check_boot_ns(boot_ns)?;
+        self.validate_boot_ns(boot_ns)?;
         if pwup_level > 7 {
             return Err(EcModelError::InvalidPwupLevel { level: pwup_level });
         }
+        self.last_boot_ns = Some(boot_ns);
         self.lc_connected = connected;
         let mut events = Vec::new();
         if self.pwup_level != pwup_level {
@@ -774,7 +777,7 @@ impl Tier0EcModel {
         Ok(events)
     }
 
-    fn check_boot_ns(&mut self, boot_ns: u64) -> Result<(), EcModelError> {
+    fn validate_boot_ns(&self, boot_ns: u64) -> Result<(), EcModelError> {
         if let Some(prev_ns) = self.last_boot_ns {
             if boot_ns < prev_ns {
                 return Err(EcModelError::NonMonotonicTimestamp {
@@ -783,6 +786,11 @@ impl Tier0EcModel {
                 });
             }
         }
+        Ok(())
+    }
+
+    fn check_boot_ns(&mut self, boot_ns: u64) -> Result<(), EcModelError> {
+        self.validate_boot_ns(boot_ns)?;
         self.last_boot_ns = Some(boot_ns);
         Ok(())
     }

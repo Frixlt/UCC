@@ -290,7 +290,8 @@ impl Tier1EcModel {
         val: u8,
         boot_ns: u64,
     ) -> Result<Vec<TimestampedActuatorEvent>, EcModelError> {
-        self.check_boot_ns(boot_ns)?;
+        self.validate_boot_ns(boot_ns)?;
+        let cur = self.read_reg(addr)?;
         let (write_mask, force_clear_mask) =
             host_register_masks(addr).ok_or(EcModelError::ReadOnlyOrForbiddenRegister { addr })?;
 
@@ -329,7 +330,6 @@ impl Tier1EcModel {
             _ => {}
         }
 
-        let cur = self.read_reg(addr)?;
         let next = apply_rmw(cur, write_mask, force_clear_mask, val);
 
         // Prevent zeroing out the last non-zero duty byte of an active latched RamFan 1.5 table.
@@ -377,6 +377,7 @@ impl Tier1EcModel {
             .xram
             .write(addr, effective_next)
             .map_err(|_| EcModelError::XramOutOfBounds { addr })?;
+        self.last_boot_ns = Some(boot_ns);
 
         let mut events = Vec::new();
         if addr == ec_reg::CHARGE_CTRL {
@@ -458,7 +459,7 @@ impl Tier1EcModel {
         gpu_duty_raw: u8,
         boot_ns: u64,
     ) -> Result<Vec<TimestampedActuatorEvent>, EcModelError> {
-        self.check_boot_ns(boot_ns)?;
+        self.validate_boot_ns(boot_ns)?;
         if cpu_duty_raw > EC_FAN_DUTY_MAX_RAW {
             return Err(EcModelError::FanDutyOutOfRange {
                 raw_duty: cpu_duty_raw,
@@ -471,20 +472,25 @@ impl Tier1EcModel {
                 max_duty: EC_FAN_DUTY_MAX_RAW,
             });
         }
+        self.last_boot_ns = Some(boot_ns);
         self.manual_cpu_duty_raw = cpu_duty_raw;
         self.manual_gpu_duty_raw = gpu_duty_raw;
         let _ = self.xram.write(XRAM_REG_FAN_TARGET_DUTY, cpu_duty_raw);
         if self.thermal_override_active {
             return Ok(Vec::new());
         }
-        // Clear RamFan latch (0x07C6 BIT(2)) and assert UFME (0x0751 BIT(7)).
-        let ap6 = self.read_reg_unchecked(ec_reg::AP_OEM_6);
-        let mut evs =
-            self.write_host_reg(ec_reg::AP_OEM_6, ap6 & !ec_bits::RAMFAN_LATCH_BIT, boot_ns)?;
+        // Assert UFME (0x0751 BIT(7)) before clearing RamFan latch (0x07C6 BIT(2)) so
+        // RamFan15 -> Manual never transiently bounces through Auto duties.
         let fm = self.read_reg_unchecked(ec_reg::FAN_MANUAL_MODE);
-        evs.extend(self.write_host_reg(
+        let mut evs = self.write_host_reg(
             ec_reg::FAN_MANUAL_MODE,
             fm | ec_bits::FAN_UFME_BIT,
+            boot_ns,
+        )?;
+        let ap6 = self.read_reg_unchecked(ec_reg::AP_OEM_6);
+        evs.extend(self.write_host_reg(
+            ec_reg::AP_OEM_6,
+            ap6 & !ec_bits::RAMFAN_LATCH_BIT,
             boot_ns,
         )?);
         Ok(evs)
@@ -523,8 +529,9 @@ impl Tier1EcModel {
         split_tables: bool,
         boot_ns: u64,
     ) -> Result<Vec<TimestampedActuatorEvent>, EcModelError> {
-        self.check_boot_ns(boot_ns)?;
+        self.validate_boot_ns(boot_ns)?;
         table.validate()?;
+        self.last_boot_ns = Some(boot_ns);
         self.write_ramfan_table_internal(table)?;
         self.ramfan_cpu_step = 0;
         self.ramfan_gpu_step = 0;
@@ -538,16 +545,18 @@ impl Tier1EcModel {
         };
         events.extend(self.write_host_reg(ec_reg::OEM_BYTE5, next_oem5, boot_ns)?);
 
-        let fm = self.read_reg_unchecked(ec_reg::FAN_MANUAL_MODE);
-        events.extend(self.write_host_reg(
-            ec_reg::FAN_MANUAL_MODE,
-            fm & !ec_bits::FAN_UFME_BIT,
-            boot_ns,
-        )?);
+        // Set RamFan latch (0x07C6 BIT(2)) before clearing UFME (0x0751 BIT(7)) so
+        // Manual -> RamFan15 never transiently bounces through Auto duties.
         let ap6 = self.read_reg_unchecked(ec_reg::AP_OEM_6);
         events.extend(self.write_host_reg(
             ec_reg::AP_OEM_6,
             ap6 | ec_bits::RAMFAN_LATCH_BIT,
+            boot_ns,
+        )?);
+        let fm = self.read_reg_unchecked(ec_reg::FAN_MANUAL_MODE);
+        events.extend(self.write_host_reg(
+            ec_reg::FAN_MANUAL_MODE,
+            fm & !ec_bits::FAN_UFME_BIT,
             boot_ns,
         )?);
         Ok(events)
@@ -587,10 +596,11 @@ impl Tier1EcModel {
         level: u8,
         boot_ns: u64,
     ) -> Result<Vec<TimestampedActuatorEvent>, EcModelError> {
-        self.check_boot_ns(boot_ns)?;
+        self.validate_boot_ns(boot_ns)?;
         if level > 7 {
             return Err(EcModelError::InvalidPwupLevel { level });
         }
+        self.last_boot_ns = Some(boot_ns);
         let cur = self.read_reg_unchecked(ec_reg::LC_STATUS);
         let prev_level = (cur >> ec_bits::LC_PWUP_SHIFT) & ec_bits::LC_PWUP_MASK;
         let next = (cur & !0x1C) | ((level & 0x07) << ec_bits::LC_PWUP_SHIFT);
@@ -735,7 +745,7 @@ impl Tier1EcModel {
         }
     }
 
-    fn check_boot_ns(&mut self, boot_ns: u64) -> Result<(), EcModelError> {
+    fn validate_boot_ns(&self, boot_ns: u64) -> Result<(), EcModelError> {
         if let Some(prev_ns) = self.last_boot_ns {
             if boot_ns < prev_ns {
                 return Err(EcModelError::NonMonotonicTimestamp {
@@ -744,6 +754,11 @@ impl Tier1EcModel {
                 });
             }
         }
+        Ok(())
+    }
+
+    fn check_boot_ns(&mut self, boot_ns: u64) -> Result<(), EcModelError> {
+        self.validate_boot_ns(boot_ns)?;
         self.last_boot_ns = Some(boot_ns);
         Ok(())
     }

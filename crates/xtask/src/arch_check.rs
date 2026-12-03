@@ -1190,7 +1190,11 @@ pub fn run_phase2_check(repo_root: &Path) -> Phase2CheckReport {
 /// Collects all `.rs` files recursively under `dir` (skipping only `target/`).
 /// Unlike `collect_prod_rs_files`, this does NOT skip `tests/` subdirectories so Phase 2
 /// gates cannot be bypassed via `src/tests/mod.rs` or `tests/tests/*.rs`.
-fn collect_all_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+fn collect_all_rs_files(
+    dir: &Path,
+    skip_dir: Option<&Path>,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), String> {
     let entries = fs::read_dir(dir).map_err(|e| format!("read_dir failed: {e}"))?;
     let mut paths: Vec<PathBuf> = Vec::new();
     for entry in entries {
@@ -1200,10 +1204,10 @@ fn collect_all_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String
     paths.sort();
     for path in paths {
         if path.is_dir() {
-            if path.file_name().and_then(|n| n.to_str()) == Some("target") {
+            if skip_dir.is_some_and(|skip| path == skip) {
                 continue;
             }
-            collect_all_rs_files(&path, out)?;
+            collect_all_rs_files(&path, skip_dir, out)?;
         } else if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
             out.push(path);
         }
@@ -1226,18 +1230,22 @@ fn decode_toml_escape(s: &str, multiline: bool) -> (Option<char>, usize) {
         b'r' => (Some('\r'), 1),
         b'"' => (Some('"'), 1),
         b'\\' => (Some('\\'), 1),
-        b'u' if bytes.len() >= 5 => {
-            if let Ok(code) = u32::from_str_radix(&s[1..5], 16) {
-                if let Some(ch) = char::from_u32(code) {
-                    return (Some(ch), 5);
+        b'u' => {
+            if let Some(hex) = s.get(1..5) {
+                if let Ok(code) = u32::from_str_radix(hex, 16) {
+                    if let Some(ch) = char::from_u32(code) {
+                        return (Some(ch), 5);
+                    }
                 }
             }
             (Some('u'), 1)
         }
-        b'U' if bytes.len() >= 9 => {
-            if let Ok(code) = u32::from_str_radix(&s[1..9], 16) {
-                if let Some(ch) = char::from_u32(code) {
-                    return (Some(ch), 9);
+        b'U' => {
+            if let Some(hex) = s.get(1..9) {
+                if let Ok(code) = u32::from_str_radix(hex, 16) {
+                    if let Some(ch) = char::from_u32(code) {
+                        return (Some(ch), 9);
+                    }
                 }
             }
             (Some('U'), 1)
@@ -1249,7 +1257,10 @@ fn decode_toml_escape(s: &str, multiline: bool) -> (Option<char>, usize) {
             }
             (None, k)
         }
-        other => (Some(other as char), 1),
+        _ => {
+            let ch = s.chars().next().unwrap_or(' ');
+            (Some(ch), ch.len_utf8())
+        }
     }
 }
 
@@ -1438,6 +1449,8 @@ fn preprocess_rust_source(content: &str, strip_cfg_test: bool, mask_strings: boo
     let mut out = Vec::with_capacity(len);
     let mut i = 0usize;
     let mut brace_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth_code = 0usize;
     let mut pending_cfg_test = false;
     let mut pending_depth = 0usize;
     let mut in_cfg_test = false;
@@ -1717,11 +1730,21 @@ fn preprocess_rust_source(content: &str, strip_cfg_test: bool, mask_strings: boo
             continue;
         }
 
+        match b {
+            b'(' => paren_depth = paren_depth.saturating_add(1),
+            b')' => paren_depth = paren_depth.saturating_sub(1),
+            b'[' => bracket_depth_code = bracket_depth_code.saturating_add(1),
+            b']' => bracket_depth_code = bracket_depth_code.saturating_sub(1),
+            _ => {}
+        }
+
         if b == b';'
             && strip_cfg_test
             && pending_cfg_test
             && !in_cfg_test
             && brace_depth == pending_depth
+            && paren_depth == 0
+            && bracket_depth_code == 0
         {
             pending_cfg_test = false;
             out.push(b' ');
@@ -1776,7 +1799,7 @@ pub fn check_safety_contract_isolation(repo_root: &Path) -> Phase2GateReport {
     }
 
     let mut rs_files = Vec::new();
-    if let Err(err) = collect_all_rs_files(&crate_root, &mut rs_files) {
+    if let Err(err) = collect_all_rs_files(&crate_root, Some(&crate_root.join("target")), &mut rs_files) {
         return Phase2GateReport {
             rule: "SAFETY_CONTRACT_EPISTEMIC_ISOLATION",
             passed: false,
@@ -1880,6 +1903,22 @@ fn split_toml_key_segments(key_path: &str) -> Vec<String> {
     segs
 }
 
+fn split_once_outside_quotes(s: &str, delim: char) -> Option<(&str, &str)> {
+    let mut in_quote: Option<char> = None;
+    for (idx, ch) in s.char_indices() {
+        if let Some(q) = in_quote {
+            if ch == q {
+                in_quote = None;
+            }
+        } else if ch == '"' || ch == '\'' {
+            in_quote = Some(ch);
+        } else if ch == delim {
+            return Some((&s[..idx], &s[idx + ch.len_utf8()..]));
+        }
+    }
+    None
+}
+
 fn key_segments_reference_deps(segs: &[String]) -> bool {
     segs.iter()
         .any(|s| s == "dependencies" || s == "dev-dependencies" || s == "build-dependencies")
@@ -1905,8 +1944,7 @@ pub fn check_safety_contract_manifest_content(content: &str) -> Vec<String> {
             }
             continue;
         }
-        let lhs_is_dep = line
-            .split_once('=')
+        let lhs_is_dep = split_once_outside_quotes(&line, '=')
             .map(|(lhs, _)| key_segments_reference_deps(&split_toml_key_segments(lhs)))
             .unwrap_or(false);
         if !in_deps_section && !lhs_is_dep {
@@ -1968,7 +2006,7 @@ pub fn check_safety_contract_citations(repo_root: &Path) -> Phase2GateReport {
     }
 
     let mut rs_files = Vec::new();
-    if let Err(err) = collect_all_rs_files(&src_dir, &mut rs_files) {
+    if let Err(err) = collect_all_rs_files(&src_dir, None, &mut rs_files) {
         return Phase2GateReport {
             rule: "SAFETY_CONTRACT_SOURCE_AND_CITATION",
             passed: false,
@@ -2049,7 +2087,10 @@ fn is_citation_type_annotation(rhs: &str) -> bool {
     let trimmed = rhs.trim_start();
     if trimmed.starts_with("&'")
         || trimmed.starts_with("&str")
-        || trimmed.starts_with("&mut ")
+        || trimmed.starts_with("&mut str")
+        || trimmed.starts_with("&mut String")
+        || trimmed.starts_with("&mut Cow<")
+        || trimmed.starts_with("&mut '")
         || trimmed.starts_with("Cow<")
         || trimmed.starts_with("Option<")
     {
@@ -2057,7 +2098,10 @@ fn is_citation_type_annotation(rhs: &str) -> bool {
     }
     if let Some(rest) = trimmed.strip_prefix("String") {
         let rest_t = rest.trim_start();
-        return rest_t.starts_with(',') || rest_t.starts_with('}') || rest_t.is_empty();
+        return rest_t.starts_with(',')
+            || rest_t.starts_with('}')
+            || rest_t.starts_with(')')
+            || rest_t.is_empty();
     }
     false
 }
@@ -2098,13 +2142,15 @@ fn unescape_rust_string_body(raw: &str) -> String {
                     out.push('\'');
                     i += 1;
                 }
-                b'x' if i + 3 <= bytes.len() => {
-                    if let Ok(v) = u8::from_str_radix(&raw[i + 1..i + 3], 16) {
-                        out.push(v as char);
-                        i += 3;
-                    } else {
-                        i += 1;
+                b'x' => {
+                    if let Some(hex) = raw.get(i + 1..i + 3) {
+                        if let Ok(v) = u8::from_str_radix(hex, 16) {
+                            out.push(v as char);
+                            i += 3;
+                            continue;
+                        }
                     }
+                    i += 1;
                 }
                 b'u' if i + 2 < bytes.len() && bytes[i + 1] == b'{' => {
                     if let Some(end) = raw[i + 2..].find('}') {
@@ -2139,7 +2185,7 @@ fn unescape_rust_string_body(raw: &str) -> String {
     out
 }
 
-fn extract_leading_rust_string_literal(s: &str) -> Option<String> {
+fn extract_leading_rust_string_literal(s: &str) -> Option<(String, &str)> {
     let s = s.trim_start();
     if let Some(rest) = s.strip_prefix('"') {
         let mut escaped = false;
@@ -2151,7 +2197,7 @@ fn extract_leading_rust_string_literal(s: &str) -> Option<String> {
             if b == b'\\' {
                 escaped = true;
             } else if b == b'"' {
-                return Some(unescape_rust_string_body(&rest[..i]));
+                return Some((unescape_rust_string_body(&rest[..i]), &rest[i + 1..]));
             }
         }
         return None;
@@ -2166,17 +2212,34 @@ fn extract_leading_rust_string_literal(s: &str) -> Option<String> {
                 end_pat.push('#');
             }
             if let Some(pos) = body.find(&end_pat) {
-                return Some(body[..pos].to_string());
+                return Some((body[..pos].to_string(), &body[pos + end_pat.len()..]));
             }
         }
     }
     None
 }
 
+fn is_valid_citation_terminator(tail: &str) -> bool {
+    let t = tail.trim_start();
+    if t.is_empty() || t.starts_with(',') || t.starts_with('}') {
+        return true;
+    }
+    for conv in [".into()", ".to_string()", ".to_owned()"] {
+        if let Some(after) = t.strip_prefix(conv) {
+            let a = after.trim_start();
+            return a.is_empty() || a.starts_with(',') || a.starts_with('}');
+        }
+    }
+    false
+}
+
 fn extract_citation_literal_value(rhs: &str) -> Option<String> {
     let rhs = rhs.trim_start();
-    if let Some(lit) = extract_leading_rust_string_literal(rhs) {
-        return Some(lit);
+    if let Some((lit, tail)) = extract_leading_rust_string_literal(rhs) {
+        if is_valid_citation_terminator(tail) {
+            return Some(lit);
+        }
+        return None;
     }
     for prefix in [
         "String::from",
@@ -2187,8 +2250,13 @@ fn extract_citation_literal_value(rhs: &str) -> Option<String> {
         if let Some(after) = rhs.strip_prefix(prefix) {
             let after = after.trim_start();
             if let Some(inside) = after.strip_prefix('(') {
-                if let Some(lit) = extract_leading_rust_string_literal(inside) {
-                    return Some(lit);
+                if let Some((lit, tail)) = extract_leading_rust_string_literal(inside) {
+                    if let Some(after_paren) = tail.trim_start().strip_prefix(')') {
+                        let a = after_paren.trim_start();
+                        if a.is_empty() || a.starts_with(',') || a.starts_with('}') {
+                            return Some(lit);
+                        }
+                    }
                 }
             }
         }
@@ -2446,7 +2514,7 @@ pub fn check_kernel_validation_bounds(repo_root: &Path) -> Phase2GateReport {
     }
 
     let mut rs_files = Vec::new();
-    if let Err(err) = collect_all_rs_files(&contract_dir, &mut rs_files) {
+    if let Err(err) = collect_all_rs_files(&contract_dir, None, &mut rs_files) {
         return Phase2GateReport {
             rule: "KERNEL_VALIDATION_SAFETY_BOUNDS",
             passed: false,
@@ -2601,7 +2669,10 @@ fn parse_all_rust_field_u64(prod_content: &str, field_name: &str) -> Vec<u64> {
     vals
 }
 
-fn extract_top_level_fn_bodies<'a>(prod_content: &'a str, fn_name: &str) -> Vec<&'a str> {
+fn extract_top_level_fn_bodies<'a>(
+    prod_content: &'a str,
+    fn_name: &str,
+) -> Vec<(&'a str, &'a str)> {
     let bytes = prod_content.as_bytes();
     let len = bytes.len();
     let mut bodies = Vec::new();
@@ -2637,11 +2708,23 @@ fn extract_top_level_fn_bodies<'a>(prod_content: &'a str, fn_name: &str) -> Vec<
                 if right_ok {
                     let mut k = after;
                     let mut paren_depth = 0usize;
+                    let mut param_start = None;
+                    let mut param_end = None;
                     let mut found_brace = None;
                     while k < len {
                         match bytes[k] {
-                            b'(' => paren_depth += 1,
-                            b')' => paren_depth = paren_depth.saturating_sub(1),
+                            b'(' => {
+                                if paren_depth == 0 && param_start.is_none() {
+                                    param_start = Some(k + 1);
+                                }
+                                paren_depth += 1;
+                            }
+                            b')' => {
+                                paren_depth = paren_depth.saturating_sub(1);
+                                if paren_depth == 0 && param_end.is_none() {
+                                    param_end = Some(k);
+                                }
+                            }
                             b';' if paren_depth == 0 => break,
                             b'{' if paren_depth == 0 => {
                                 found_brace = Some(k);
@@ -2652,6 +2735,10 @@ fn extract_top_level_fn_bodies<'a>(prod_content: &'a str, fn_name: &str) -> Vec<
                         k += 1;
                     }
                     if let Some(open_pos) = found_brace {
+                        let params = match (param_start, param_end) {
+                            (Some(ps), Some(pe)) if ps <= pe => &prod_content[ps..pe],
+                            _ => "",
+                        };
                         let body_start = open_pos + 1;
                         let mut d = 1usize;
                         let mut m = body_start;
@@ -2661,7 +2748,7 @@ fn extract_top_level_fn_bodies<'a>(prod_content: &'a str, fn_name: &str) -> Vec<
                             } else if bytes[m] == b'}' {
                                 d -= 1;
                                 if d == 0 {
-                                    bodies.push(&prod_content[body_start..m]);
+                                    bodies.push((params, &prod_content[body_start..m]));
                                     i = m + 1;
                                     break;
                                 }
@@ -2681,20 +2768,112 @@ fn extract_top_level_fn_bodies<'a>(prod_content: &'a str, fn_name: &str) -> Vec<
     bodies
 }
 
-fn has_standalone_match_arm(compact_lower: &str, arm: &str) -> bool {
-    let mut start = 0usize;
-    while let Some(pos) = compact_lower[start..].find(arm) {
-        let abs = start + pos;
-        let after = abs + arm.len();
-        start = abs + 1;
-        let left_ok = abs == 0 || matches!(compact_lower.as_bytes()[abs - 1], b'{' | b',' | b'|');
-        let right_ok = after == compact_lower.len()
-            || matches!(compact_lower.as_bytes()[after], b',' | b'}');
-        if left_ok && right_ok {
-            return true;
+fn validate_ec_write_clear_mask_body(params: &str, body: &str, violations: &mut Vec<String>) {
+    let param_ident = params
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_start_matches("mut ")
+        .trim();
+    let trimmed = body.trim();
+    if param_ident.is_empty()
+        || param_ident == "_"
+        || !trimmed.starts_with("match")
+        || !trimmed.ends_with('}')
+        || code_contains_ident(body, "return")
+        || body.contains(';')
+    {
+        violations.push(format!(
+            "{KERNEL_VALIDATION_REL_PATH}: `ec_write_clear_mask()` must be a direct `match <param>` without early returns or statements"
+        ));
+        return;
+    }
+    let after_match = trimmed["match".len()..].trim_start();
+    let Some(open_brace) = after_match.find('{') else {
+        violations.push(format!(
+            "{KERNEL_VALIDATION_REL_PATH}: `ec_write_clear_mask()` malformed match body"
+        ));
+        return;
+    };
+    let scrutinee = after_match[..open_brace].trim();
+    if scrutinee != param_ident {
+        violations.push(format!(
+            "{KERNEL_VALIDATION_REL_PATH}: `ec_write_clear_mask()` match scrutinee `{scrutinee}` must equal parameter `{param_ident}`"
+        ));
+        return;
+    }
+    let arms_str = &after_match[open_brace + 1..after_match.len() - 1];
+    let mut found_07c5 = false;
+    let mut found_07b9 = false;
+    for raw_arm in arms_str.split(',') {
+        let arm = raw_arm.trim();
+        if arm.is_empty() {
+            continue;
+        }
+        let Some((pat_raw, rhs_raw)) = arm.split_once("=>") else {
+            violations.push(format!(
+                "{KERNEL_VALIDATION_REL_PATH}: malformed match arm `{arm}` in ec_write_clear_mask()"
+            ));
+            return;
+        };
+        let pat_compact: String = pat_raw
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        let rhs_compact: String = rhs_raw
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+
+        let is_exact_hex = pat_compact
+            .split('|')
+            .all(|p| p.starts_with("0x") && parse_rust_u64_literal(p).is_some());
+        if !is_exact_hex {
+            if !found_07c5 || !found_07b9 {
+                violations.push(format!(
+                    "{KERNEL_VALIDATION_REL_PATH}: arm `{arm}` shadows mandatory `0x07C5`/`0x07B9` arms in ec_write_clear_mask()"
+                ));
+                return;
+            }
+            continue;
+        }
+        for p in pat_compact.split('|') {
+            if let Some(addr_val) = parse_rust_u64_literal(p) {
+                let rhs_val = parse_rust_u64_literal(&rhs_compact);
+                if addr_val == 0x07C5 && !found_07c5 {
+                    if rhs_val == Some(0x10) {
+                        found_07c5 = true;
+                    } else {
+                        violations.push(format!(
+                            "{KERNEL_VALIDATION_REL_PATH}: mandatory `0x07C5 => 0x10` arm in ec_write_clear_mask() violated (found `{rhs_raw}`)"
+                        ));
+                    }
+                }
+                if addr_val == 0x07B9 && !found_07b9 {
+                    if rhs_val == Some(0x80) {
+                        found_07b9 = true;
+                    } else {
+                        violations.push(format!(
+                            "{KERNEL_VALIDATION_REL_PATH}: mandatory `0x07B9 => 0x80` arm in ec_write_clear_mask() violated (found `{rhs_raw}`)"
+                        ));
+                    }
+                }
+            }
         }
     }
-    false
+    if !found_07c5 {
+        violations.push(format!(
+            "{KERNEL_VALIDATION_REL_PATH}: missing mandatory `0x07C5 => 0x10` in ec_write_clear_mask()"
+        ));
+    }
+    if !found_07b9 {
+        violations.push(format!(
+            "{KERNEL_VALIDATION_REL_PATH}: missing mandatory `0x07B9 => 0x80` in ec_write_clear_mask()"
+        ));
+    }
 }
 
 /// Validates `kernel/uwcc-rs/src/validation.rs` source against `bounds`.
@@ -2798,32 +2977,7 @@ pub fn validate_kernel_validation_content(
         [] => violations.push(format!(
             "{KERNEL_VALIDATION_REL_PATH}: missing required top-level `fn ec_write_clear_mask()`"
         )),
-        [body] => {
-            let trimmed = body.trim();
-            let compact_lower: String = trimmed
-                .chars()
-                .filter(|c| !c.is_whitespace())
-                .map(|c| c.to_ascii_lowercase())
-                .collect();
-            if !trimmed.starts_with("match")
-                || !trimmed.ends_with('}')
-                || code_contains_ident(body, "return")
-            {
-                violations.push(format!(
-                    "{KERNEL_VALIDATION_REL_PATH}: `ec_write_clear_mask()` must be a direct `match` expression without early returns"
-                ));
-            }
-            if !has_standalone_match_arm(&compact_lower, "0x07c5=>0x10") {
-                violations.push(format!(
-                    "{KERNEL_VALIDATION_REL_PATH}: missing mandatory `0x07C5 => 0x10` in ec_write_clear_mask()"
-                ));
-            }
-            if !has_standalone_match_arm(&compact_lower, "0x07b9=>0x80") {
-                violations.push(format!(
-                    "{KERNEL_VALIDATION_REL_PATH}: missing mandatory `0x07B9 => 0x80` in ec_write_clear_mask()"
-                ));
-            }
-        }
+        [(params, body)] => validate_ec_write_clear_mask_body(params, body, &mut violations),
         _ => violations.push(format!(
             "{KERNEL_VALIDATION_REL_PATH}: duplicate top-level `fn ec_write_clear_mask()` definitions"
         )),
@@ -2852,7 +3006,7 @@ fn parse_unique_rust_const_u64(prod_content: &str, const_name: &str) -> Result<O
         }
         if brace_depth == 0
             && i + 5 < len
-            && &prod_content[i..i + 5] == "const"
+            && &bytes[i..i + 5] == b"const"
             && bytes[i + 5].is_ascii_whitespace()
             && (i == 0 || !is_ident_continue(bytes[i - 1]))
         {
@@ -3548,5 +3702,43 @@ pub fn f() {
         let bad4 = validate_kernel_validation_content(&bypass4, KernelSafetyBounds::default());
         assert!(bad4.iter().any(|m| m.contains("UWCC_PWBT_MAX_WATTS")), "got: {bad4:?}");
         assert!(bad4.iter().any(|m| m.contains("0x07C5 => 0x10")), "got: {bad4:?}");
+    }
+
+    #[test]
+    fn phase2_wave8_blocks_quoted_eq_src_target_trailing_expr_shadowing_and_utf8_panics() {
+        let toml_eq = "target.'cfg(target_os = \"linux\")'.dependencies.hw = { package = \"ucc-hardware\", path = \"../../crates/ucc-hardware\" }\n";
+        let v = check_safety_contract_manifest_content(toml_eq);
+        assert!(v.iter().any(|m| m.contains("ucc-hardware")), "got: {v:?}");
+
+        let dir = TempDir::new().expect("tempdir");
+        write_file(dir.path(), "tools/ucc-safety-contract/Cargo.toml", "[package]\nname = \"ucc-safety-contract\"\nversion = \"0.1.0\"\n");
+        write_file(dir.path(), "tools/ucc-safety-contract/src/lib.rs", "mod target;\n");
+        write_file(dir.path(), "tools/ucc-safety-contract/src/target/mod.rs", "use ucc_hardware::HardwareSpec;\n");
+        let r = check_safety_contract_isolation(dir.path());
+        assert!(!r.passed && r.violations.iter().any(|m| m.contains("ucc_hardware")), "got: {r:?}");
+
+        let mut cit_v = Vec::new();
+        scan_safety_contract_source(
+            "lib.rs",
+            "pub enum SafetySource { PhysicalLimit }\npub struct SafetyInvariant { pub citation: &'static str }\npub fn f(citation: String) { let _ = SafetyInvariant { citation: \"x\".split_at(0).0 }; let _ = SafetyInvariant { citation: &mut *empty }; }\n",
+            &mut cit_v,
+        );
+        assert_eq!(cit_v.len(), 2, "got: {cit_v:?}");
+
+        let live_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().join(KERNEL_VALIDATION_REL_PATH);
+        let live = fs::read_to_string(&live_path).expect("read live validation.rs");
+        let shadowed = live.replace(
+            "match addr {\n        0x07B9 => 0x80,\n        0x07C5 => 0x10,\n        _ => 0x00,\n    }",
+            "match addr { _ => 0x00, 0x07B9 => 0x80, 0x07C5 => 0x10 }",
+        );
+        let bad = validate_kernel_validation_content(&shadowed, KernelSafetyBounds::default());
+        assert!(bad.iter().any(|m| m.contains("shadows")), "got: {bad:?}");
+
+        let _ = check_safety_contract_manifest_content("a = \"\\u123é\\é\"\n");
+        let _ = unescape_rust_string_body("\\xaé");
+        let _ = parse_unique_rust_const_u64("const X: u8 = 1; // é\nconst É: u8 = 2;\n", "X");
+        let cfg_arr = "#[cfg(test)]\nfn helper(buf: [u8; 64]) { let _ = FirmwareDisassembly; }\n";
+        let masked = preprocess_rust_source(cfg_arr, true, true);
+        assert!(!code_contains_ident(&masked, "FirmwareDisassembly"), "got: {masked}");
     }
 }
