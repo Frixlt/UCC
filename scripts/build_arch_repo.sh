@@ -196,7 +196,7 @@ EOF
     import_args+=(--passphrase-file "$PASS_FILE")
   fi
   printf '%s\n' "$ARCH_REPO_GPG_KEY" | gpg "${import_args[@]}" --import
-  GPG_FPR="$(gpg --list-secret-keys --with-colons | awk -F: '$1=="fpr"{print $10; exit}')"
+  GPG_FPR="$(gpg --list-secret-keys --with-colons | awk -F: '!found && $1=="fpr"{print $10; found=1}')"
   if [[ -z "$GPG_FPR" ]]; then
     echo "ERROR: ARCH_REPO_GPG_KEY was provided, but no secret key fingerprint could be read" >&2
     exit 1
@@ -262,7 +262,7 @@ run_build_only() {
       echo "ERROR: built ucc-gui binary not found at ${built_gui}" >&2
       exit 1
     fi
-    bash "$ldd_script" "$built_gui"
+    su -s /bin/bash builder -c "bash '${ldd_script}' '${built_gui}'"
   fi
 
   local dkms_dir="${WORK_DIR}/src/ucc-${VERSION}/kernel/uwcc-rs/packaging/arch"

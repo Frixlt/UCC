@@ -371,7 +371,7 @@ jobs:
   publish-arch-repo:
     name: Sign & deploy Arch pacman repository to GitHub Pages
     needs: [publish, arch-packages]
-    if: always() && needs.arch-packages.result == 'success' && ((github.event_name == 'push' && github.ref_type == 'tag' && needs.publish.result == 'success') || (github.event_name == 'workflow_dispatch' && inputs.publish_arch_repo && github.ref == 'refs/heads/main'))
+    if: "!cancelled() && needs.arch-packages.result == 'success' && ((github.event_name == 'push' && github.ref_type == 'tag' && needs.publish.result == 'success') || (github.event_name == 'workflow_dispatch' && inputs.publish_arch_repo && github.ref == 'refs/heads/main'))"
     concurrency:
       group: arch-pacman-pages
       cancel-in-progress: false
@@ -515,7 +515,7 @@ jobs:
           PAGES_URL="https://${PAGES_OWNER}.github.io/${PAGES_REPO}"
           LIVE_VER_FILE="$(mktemp)"
           trap 'rm -f "$LIVE_VER_FILE"' EXIT
-          HTTP_CODE="$(curl -sSL -H 'Cache-Control: no-cache' -H 'Pragma: no-cache' -o "$LIVE_VER_FILE" -w '%{http_code}' "${PAGES_URL}/arch/x86_64/VERSION.txt?nocache=$(date -u +%s)" || true)"
+          HTTP_CODE="$(curl -sSL --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 30 -H 'Cache-Control: no-cache' -H 'Pragma: no-cache' -o "$LIVE_VER_FILE" -w '%{http_code}' "${PAGES_URL}/arch/x86_64/VERSION.txt?nocache=$(date -u +%s)" || true)"
           if [ "$HTTP_CODE" = "404" ]; then
             echo "::notice::No existing VERSION.txt on Pages (initial deployment)"
             echo "deploy_pages=true" >> "$GITHUB_OUTPUT"
