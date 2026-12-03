@@ -1,0 +1,91 @@
+# Generated Hardware Register & Limits Reference: UNIWILL N133MRO62 (IT5571)
+
+> **Auto-generated** by `tools/ucc-spec-gen` from `specs/hardware/uniwill/n133mro62.toml` (schema `1.0.0` | evidence floor `E4`). Do not edit manually.
+
+## 1. Protocol & Hardware Limits
+
+| Constant | Value |
+| :--- | :--- |
+| `EC_READ_ADDR_MIN..=EC_READ_ADDR_MAX` | `0x0400..=0x18FF` |
+| `UWCC_SMRW_MAX_LEN` / `UWCC_SMRW_TABLE_LIMIT` | `64` / `0x0100` |
+| `UWCC_PWUP_MAX_LEVEL` | `7` |
+| `UWCC_PWBT_MAX_WATTS` / `UWCC_PWDB_MAX_WATTS` (1/8 W) | `2400` / `800` |
+| `UWCC_FAN_DUTY_MAX_RAW` | `200` |
+| `UWCC_MUX_MODE_MIN..=UWCC_MUX_MODE_MAX` | `1..=4` |
+| `UWCC_DEADMAN_MIN_MS` / `DEFAULT` / `MAX` | `5000` / `15000` / `30000` ms |
+| `UWCC_DEADMAN_MAX_GEN_JUMP` | `1000000` |
+
+## 2. Writable EC Register Allowlist
+
+| Address Range | Manual Fan | Evidence | Description |
+| :--- | :---: | :---: | :--- |
+| `0x0706` | `false` | `E5` | Uniwill 0x1A CUSTOM_MODE latch |
+| `0x0708..=0x0709` | `false` | `E5` | Uniwill 0x1A EC activation init registers |
+| `0x0726..=0x0727` | `false` | `E6` | Custom power mode control (0x0726) and CUME enable (0x0727) |
+| `0x0741` | `false` | `E6` | AP_OEM manual control latch |
+| `0x0743..=0x0746` | `false` | `E6` | cTGP and Dynamic Boost control registers (incl. DB_MAX_TGP) |
+| `0x0748..=0x074B` | `false` | `E5` | Lightbar AC control and RGB registers |
+| `0x074E` | `false` | `E5` | Fn Lock register (RMW BIT(4)) |
+| `0x0751` | `true` | `E6` | Manual fan mode and performance control (UFME/BOOST/HIGH/TBME) |
+| `0x0752` | `false` | `E5` | Performance profile control (excludes dangerous 0x0753 VRM limit) |
+| `0x0767` | `false` | `E5` | USB sleep charging and WinLock trigger |
+| `0x0769..=0x076B` | `false` | `E5` | Lid logo RGB registers |
+| `0x0783..=0x0785` | `false` | `E6` | Upstream Uniwill TDP limits (PL1/PL2/PL4) |
+| `0x0786..=0x0787` | `true` | `E5` | TCC/fan default (0x0786) and FAN_SWITCH_SPEED (0x0787) |
+| `0x078C` | `false` | `E5` | Lid logo EC commit trigger |
+| `0x07A6` | `false` | `E6` | Battery charging mode (preserves BIT(3) touchpad LED and BIT(0) SCI 0xB0) |
+| `0x07AB` | `false` | `E5` | Lid logo brightness and existence latch |
+| `0x07B9` | `false` | `E6` | Battery charge threshold CHARGE_CTRL (force-clears BIT(7)) |
+| `0x07C5` | `false` | `E6` | OEM byte 5 (force-clears BIT(4) thermal safety disable) |
+| `0x07C6` | `true` | `E6` | AP_OEM_6 RamFan 1.5 curve latch and whisper level |
+| `0x07C7` | `false` | `E5` | Liquid-cooler status LC_CONNECTED (preserves RO BIT(4..2) OC level) |
+| `0x07CC` | `false` | `E5` | USB-C power priority CHARGE_PRIO |
+| `0x07D0` | `false` | `E5` | Lower battery charge threshold CHARGE_LIMIT_DOWN |
+| `0x07E2..=0x07E5` | `false` | `E5` | Battery-mode lightbar control and RGB registers |
+| `0x07E8` | `false` | `E5` | AC-replug shadow of CUME (RMW BIT(5)) |
+| `0x0F00..=0x0F5F` | `true` | `E6` | RamFan 1.5 96-byte 16-point CPU/GPU curve tables and factory handshake |
+| `0x1804` | `true` | `E6` | Legacy Uniwill CPU fan PWM duty register (IT5571 DCR2) |
+| `0x1809` | `true` | `E6` | Legacy Uniwill GPU fan PWM duty register (IT5571 DCR7) |
+
+## 3. Atomic RMW Masks & Force-Clear Bits
+
+| Address | `write_mask` | `force_clear_mask` | `forbidden_bits` | Evidence | Notes |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| `0x0726` | `0x88` | `0x00` | `0x70` | `E6` | ONLY BIT(7) Custom mode + BIT(3) AC auto-boot; preserve bits 4..6 thermal protection |
+| `0x0727` | `0x40` | `0x00` | `0x80` | `E6` | ONLY BIT(6) CUME; strictly preserve BIT(7) PL4D and all other bits |
+| `0x0741` | `0x0D` | `0x00` | `0x20` | `E6` | BIT(0) AP_EXIST, BIT(2) ACK, BIT(3) reactive kbd; preserve BIT(5) FAN_ABNORMAL |
+| `0x0743` | `0x07` | `0x00` | `0xF8` | `E6` | ONLY BIT(2..0) cTGP/DB enable flags |
+| `0x074E` | `0x10` | `0x00` | `0xEF` | `E5` | ONLY BIT(4) Fn Lock |
+| `0x0751` | `0xF0` | `0x00` | `0x0F` | `E6` | ONLY BIT(7..4) UFME/BOOST/HIGH/TBME; preserve BIT(3..0) |
+| `0x0767` | `0x11` | `0x00` | `0xEE` | `E5` | ONLY BIT(4) USB Sleep Charging + BIT(0) WinLock trigger |
+| `0x078C` | `0x10` | `0x00` | `0xEF` | `E5` | ONLY BIT(4) lid logo commit trigger |
+| `0x07A6` | `0x30` | `0x00` | `0x08` | `E6` | ONLY BIT(5..4) battery charging profile; preserve BIT(3) touchpad LED and BIT(0) SCI 0xB0 |
+| `0x07AB` | `0xE1` | `0x00` | `0x1E` | `E5` | BIT(7..5) lid logo brightness + BIT(0) logo exists |
+| `0x07B9` | `0x7F` | `0x80` | `0x80` | `E6` | Allow bits 6..0 charge threshold; force-clear BIT(7) CHARGE_CTRL_REACHED |
+| `0x07C5` | `0xE0` | `0x10` | `0x10` | `E6` | ONLY BIT(7..5); force-clear BIT(4) fan thermal safety disable |
+| `0x07C6` | `0x07` | `0x00` | `0x40` | `E6` | ONLY BIT(2) fan-curve latch + BIT(1..0) whisper level; preserve BIT(6) X6AR power button |
+| `0x07C7` | `0x02` | `0x00` | `0x1C` | `E5` | ONLY BIT(1) LC_CONNECTED; preserve RO BIT(4..2) OC power level |
+| `0x07CC` | `0x80` | `0x00` | `0x7F` | `E5` | ONLY BIT(7) USB-C power priority |
+| `0x07E8` | `0x20` | `0x00` | `0xDF` | `E5` | ONLY BIT(5) AC-replug shadow of CUME |
+
+## 4. Safe Auto-Fan Reset Rules
+
+| Address | `clear_mask` | Evidence | Notes |
+| :--- | :---: | :---: | :--- |
+| `0x0751` | `0xC0` | `E6` | Clearing manual/boost bits 0xC0 restores EC auto fan control |
+| `0x07C6` | `0x04` | `E6` | Clearing custom RamFan curve latch BIT(2) restores EC auto fan control |
+
+## 5. Explicitly Forbidden / Read-Only Registers
+
+| Address Range | Evidence | Reason |
+| :--- | :---: | :--- |
+| `0x043E` | `E6` | Read-only CPU temperature sensor |
+| `0x044F` | `E6` | Read-only GPU temperature sensor |
+| `0x0740` | `E6` | Read-only EC_ADDR_PROJECT_ID chassis identity |
+| `0x0753` | `E6` | Dangerous VRM limit register |
+| `0x075B..=0x075C` | `E6` | Read-only PWM readback registers |
+| `0x0762` | `E5` | Dangerous OEM/BIOS control register |
+| `0x0765..=0x0766` | `E6` | Read-only capability masks SUPPORT_1/2 |
+| `0x0768` | `E5` | Read-only SWITCH_STATUS register |
+| `0x0770..=0x077D` | `E6` | Read-only EC ROMID string |
+| `0x07A4..=0x07A5` | `E6` | Dangerous RO BIOS (0x07A4) and OEM_3 (0x07A5) registers |

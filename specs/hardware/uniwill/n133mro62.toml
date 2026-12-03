@@ -1,0 +1,419 @@
+# Single Source of Truth (SSOT) HardwareSpec v1 for Uniwill N133MRO62 (IT5571 EC).
+# Used by `tools/ucc-spec-gen` to deterministically generate:
+#   - `kernel/uwcc-rs/src/validation_gen.rs` (no_std, CI zero-diff enforced)
+#   - `docs/hardware/N133MRO62_GEN.md`
+
+[meta]
+schema_version = "1.0.0"
+vendor = "uniwill"
+chassis = "n133mro62"
+ec_chip = "IT5571"
+evidence_floor = "E4"
+
+[limits]
+ec_read_addr_min = 0x0400
+ec_read_addr_max = 0x18FF
+smrw_max_len = 64
+smrw_table_limit = 0x0100
+pwup_max_level = 7
+gpu_power_op_base_tgp = 1
+gpu_power_op_dynamic_boost = 2
+pwbt_max_eighth_watts = 2400
+pwdb_max_eighth_watts = 800
+fan_duty_max_raw = 200
+mux_mode_min = 1
+mux_mode_max = 4
+deadman_min_ms = 5000
+deadman_max_ms = 30000
+deadman_default_ms = 15000
+deadman_claim_flag = 1
+deadman_max_gen_jump = 1000000
+
+[[ec_write_range]]
+start = 0x0706
+end = 0x0706
+manual_fan = false
+evidence = "E5"
+description = "Uniwill 0x1A CUSTOM_MODE latch"
+
+[[ec_write_range]]
+start = 0x0708
+end = 0x0709
+manual_fan = false
+evidence = "E5"
+description = "Uniwill 0x1A EC activation init registers"
+
+[[ec_write_range]]
+start = 0x0726
+end = 0x0727
+manual_fan = false
+evidence = "E6"
+description = "Custom power mode control (0x0726) and CUME enable (0x0727)"
+
+[[ec_write_range]]
+start = 0x0741
+end = 0x0741
+manual_fan = false
+evidence = "E6"
+description = "AP_OEM manual control latch"
+
+[[ec_write_range]]
+start = 0x0743
+end = 0x0746
+manual_fan = false
+evidence = "E6"
+description = "cTGP and Dynamic Boost control registers (incl. DB_MAX_TGP)"
+
+[[ec_write_range]]
+start = 0x0748
+end = 0x074B
+manual_fan = false
+evidence = "E5"
+description = "Lightbar AC control and RGB registers"
+
+[[ec_write_range]]
+start = 0x074E
+end = 0x074E
+manual_fan = false
+evidence = "E5"
+description = "Fn Lock register (RMW BIT(4))"
+
+[[ec_write_range]]
+start = 0x0751
+end = 0x0751
+manual_fan = true
+evidence = "E6"
+description = "Manual fan mode and performance control (UFME/BOOST/HIGH/TBME)"
+
+[[ec_write_range]]
+start = 0x0752
+end = 0x0752
+manual_fan = false
+evidence = "E5"
+description = "Performance profile control (excludes dangerous 0x0753 VRM limit)"
+
+[[ec_write_range]]
+start = 0x0767
+end = 0x0767
+manual_fan = false
+evidence = "E5"
+description = "USB sleep charging and WinLock trigger"
+
+[[ec_write_range]]
+start = 0x0769
+end = 0x076B
+manual_fan = false
+evidence = "E5"
+description = "Lid logo RGB registers"
+
+[[ec_write_range]]
+start = 0x0783
+end = 0x0785
+manual_fan = false
+evidence = "E6"
+description = "Upstream Uniwill TDP limits (PL1/PL2/PL4)"
+
+[[ec_write_range]]
+start = 0x0786
+end = 0x0787
+manual_fan = true
+evidence = "E5"
+description = "TCC/fan default (0x0786) and FAN_SWITCH_SPEED (0x0787)"
+
+[[ec_write_range]]
+start = 0x078C
+end = 0x078C
+manual_fan = false
+evidence = "E5"
+description = "Lid logo EC commit trigger"
+
+[[ec_write_range]]
+start = 0x07A6
+end = 0x07A6
+manual_fan = false
+evidence = "E6"
+description = "Battery charging mode (preserves BIT(3) touchpad LED and BIT(0) SCI 0xB0)"
+
+[[ec_write_range]]
+start = 0x07AB
+end = 0x07AB
+manual_fan = false
+evidence = "E5"
+description = "Lid logo brightness and existence latch"
+
+[[ec_write_range]]
+start = 0x07B9
+end = 0x07B9
+manual_fan = false
+evidence = "E6"
+description = "Battery charge threshold CHARGE_CTRL (force-clears BIT(7))"
+
+[[ec_write_range]]
+start = 0x07C5
+end = 0x07C5
+manual_fan = false
+evidence = "E6"
+description = "OEM byte 5 (force-clears BIT(4) thermal safety disable)"
+
+[[ec_write_range]]
+start = 0x07C6
+end = 0x07C6
+manual_fan = true
+evidence = "E6"
+description = "AP_OEM_6 RamFan 1.5 curve latch and whisper level"
+
+[[ec_write_range]]
+start = 0x07C7
+end = 0x07C7
+manual_fan = false
+evidence = "E5"
+description = "Liquid-cooler status LC_CONNECTED (preserves RO BIT(4..2) OC level)"
+
+[[ec_write_range]]
+start = 0x07CC
+end = 0x07CC
+manual_fan = false
+evidence = "E5"
+description = "USB-C power priority CHARGE_PRIO"
+
+[[ec_write_range]]
+start = 0x07D0
+end = 0x07D0
+manual_fan = false
+evidence = "E5"
+description = "Lower battery charge threshold CHARGE_LIMIT_DOWN"
+
+[[ec_write_range]]
+start = 0x07E2
+end = 0x07E5
+manual_fan = false
+evidence = "E5"
+description = "Battery-mode lightbar control and RGB registers"
+
+[[ec_write_range]]
+start = 0x07E8
+end = 0x07E8
+manual_fan = false
+evidence = "E5"
+description = "AC-replug shadow of CUME (RMW BIT(5))"
+
+[[ec_write_range]]
+start = 0x0F00
+end = 0x0F5F
+manual_fan = true
+evidence = "E6"
+description = "RamFan 1.5 96-byte 16-point CPU/GPU curve tables and factory handshake"
+
+[[ec_write_range]]
+start = 0x1804
+end = 0x1804
+manual_fan = true
+evidence = "E6"
+description = "Legacy Uniwill CPU fan PWM duty register (IT5571 DCR2)"
+
+[[ec_write_range]]
+start = 0x1809
+end = 0x1809
+manual_fan = true
+evidence = "E6"
+description = "Legacy Uniwill GPU fan PWM duty register (IT5571 DCR7)"
+
+[[ec_rmw_rule]]
+addr = 0x0726
+write_mask = 0x88
+force_clear_mask = 0x00
+forbidden_bits = 0x70
+evidence = "E6"
+notes = "ONLY BIT(7) Custom mode + BIT(3) AC auto-boot; preserve bits 4..6 thermal protection"
+
+[[ec_rmw_rule]]
+addr = 0x0727
+write_mask = 0x40
+force_clear_mask = 0x00
+forbidden_bits = 0x80
+evidence = "E6"
+notes = "ONLY BIT(6) CUME; strictly preserve BIT(7) PL4D and all other bits"
+
+[[ec_rmw_rule]]
+addr = 0x0741
+write_mask = 0x0D
+force_clear_mask = 0x00
+forbidden_bits = 0x20
+evidence = "E6"
+notes = "BIT(0) AP_EXIST, BIT(2) ACK, BIT(3) reactive kbd; preserve BIT(5) FAN_ABNORMAL"
+
+[[ec_rmw_rule]]
+addr = 0x0743
+write_mask = 0x07
+force_clear_mask = 0x00
+forbidden_bits = 0xF8
+evidence = "E6"
+notes = "ONLY BIT(2..0) cTGP/DB enable flags"
+
+[[ec_rmw_rule]]
+addr = 0x074E
+write_mask = 0x10
+force_clear_mask = 0x00
+forbidden_bits = 0xEF
+evidence = "E5"
+notes = "ONLY BIT(4) Fn Lock"
+
+[[ec_rmw_rule]]
+addr = 0x0751
+write_mask = 0xF0
+force_clear_mask = 0x00
+forbidden_bits = 0x0F
+evidence = "E6"
+notes = "ONLY BIT(7..4) UFME/BOOST/HIGH/TBME; preserve BIT(3..0)"
+
+[[ec_rmw_rule]]
+addr = 0x0767
+write_mask = 0x11
+force_clear_mask = 0x00
+forbidden_bits = 0xEE
+evidence = "E5"
+notes = "ONLY BIT(4) USB Sleep Charging + BIT(0) WinLock trigger"
+
+[[ec_rmw_rule]]
+addr = 0x078C
+write_mask = 0x10
+force_clear_mask = 0x00
+forbidden_bits = 0xEF
+evidence = "E5"
+notes = "ONLY BIT(4) lid logo commit trigger"
+
+[[ec_rmw_rule]]
+addr = 0x07A6
+write_mask = 0x30
+force_clear_mask = 0x00
+forbidden_bits = 0x08
+evidence = "E6"
+notes = "ONLY BIT(5..4) battery charging profile; preserve BIT(3) touchpad LED and BIT(0) SCI 0xB0"
+
+[[ec_rmw_rule]]
+addr = 0x07AB
+write_mask = 0xE1
+force_clear_mask = 0x00
+forbidden_bits = 0x1E
+evidence = "E5"
+notes = "BIT(7..5) lid logo brightness + BIT(0) logo exists"
+
+[[ec_rmw_rule]]
+addr = 0x07B9
+write_mask = 0x7F
+force_clear_mask = 0x80
+forbidden_bits = 0x80
+evidence = "E6"
+notes = "Allow bits 6..0 charge threshold; force-clear BIT(7) CHARGE_CTRL_REACHED"
+
+[[ec_rmw_rule]]
+addr = 0x07C5
+write_mask = 0xE0
+force_clear_mask = 0x10
+forbidden_bits = 0x10
+evidence = "E6"
+notes = "ONLY BIT(7..5); force-clear BIT(4) fan thermal safety disable"
+
+[[ec_rmw_rule]]
+addr = 0x07C6
+write_mask = 0x07
+force_clear_mask = 0x00
+forbidden_bits = 0x40
+evidence = "E6"
+notes = "ONLY BIT(2) fan-curve latch + BIT(1..0) whisper level; preserve BIT(6) X6AR power button"
+
+[[ec_rmw_rule]]
+addr = 0x07C7
+write_mask = 0x02
+force_clear_mask = 0x00
+forbidden_bits = 0x1C
+evidence = "E5"
+notes = "ONLY BIT(1) LC_CONNECTED; preserve RO BIT(4..2) OC power level"
+
+[[ec_rmw_rule]]
+addr = 0x07CC
+write_mask = 0x80
+force_clear_mask = 0x00
+forbidden_bits = 0x7F
+evidence = "E5"
+notes = "ONLY BIT(7) USB-C power priority"
+
+[[ec_rmw_rule]]
+addr = 0x07E8
+write_mask = 0x20
+force_clear_mask = 0x00
+forbidden_bits = 0xDF
+evidence = "E5"
+notes = "ONLY BIT(5) AC-replug shadow of CUME"
+
+[[safe_fan_auto_rule]]
+addr = 0x0751
+clear_mask = 0xC0
+evidence = "E6"
+notes = "Clearing manual/boost bits 0xC0 restores EC auto fan control"
+
+[[safe_fan_auto_rule]]
+addr = 0x07C6
+clear_mask = 0x04
+evidence = "E6"
+notes = "Clearing custom RamFan curve latch BIT(2) restores EC auto fan control"
+
+[[forbidden_register]]
+start = 0x043E
+end = 0x043E
+evidence = "E6"
+reason = "Read-only CPU temperature sensor"
+
+[[forbidden_register]]
+start = 0x044F
+end = 0x044F
+evidence = "E6"
+reason = "Read-only GPU temperature sensor"
+
+[[forbidden_register]]
+start = 0x0740
+end = 0x0740
+evidence = "E6"
+reason = "Read-only EC_ADDR_PROJECT_ID chassis identity"
+
+[[forbidden_register]]
+start = 0x0753
+end = 0x0753
+evidence = "E6"
+reason = "Dangerous VRM limit register"
+
+[[forbidden_register]]
+start = 0x075B
+end = 0x075C
+evidence = "E6"
+reason = "Read-only PWM readback registers"
+
+[[forbidden_register]]
+start = 0x0762
+end = 0x0762
+evidence = "E5"
+reason = "Dangerous OEM/BIOS control register"
+
+[[forbidden_register]]
+start = 0x0765
+end = 0x0766
+evidence = "E6"
+reason = "Read-only capability masks SUPPORT_1/2"
+
+[[forbidden_register]]
+start = 0x0768
+end = 0x0768
+evidence = "E5"
+reason = "Read-only SWITCH_STATUS register"
+
+[[forbidden_register]]
+start = 0x0770
+end = 0x077D
+evidence = "E6"
+reason = "Read-only EC ROMID string"
+
+[[forbidden_register]]
+start = 0x07A4
+end = 0x07A5
+evidence = "E6"
+reason = "Dangerous RO BIOS (0x07A4) and OEM_3 (0x07A5) registers"

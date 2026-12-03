@@ -62,7 +62,7 @@
 
 | Агент | Статус | Последний коммит | Экспортируемые артефакты / заметки для других агентов |
 | :---: | :---: | :---: | :--- |
-| **Agent 1** | `READY` | — | `specs/hardware/uniwill/n133mro62.toml`, `tools/ucc-spec-gen`, `kernel/uwcc-rs/src/validation_gen.rs` |
+| **Agent 1** | `DONE (0 P0/P1/P2)` | `phase2/v1.1.3` | `specs/hardware/uniwill/n133mro62.toml`, `tools/ucc-spec-gen` (`check_zero_diff` + `--check`/`--write`), `kernel/uwcc-rs/src/validation_gen.rs`, `docs/hardware/N133MRO62_GEN.md` |
 | **Agent 2** | `DONE` | `df749c6` | `tools/ucc-safety-contract` (0 deps on `ucc-hardware`/`uwcc-rs`/`ucc-spec-gen`/`HardwareSpec`, 23/23 tests, 0 P0/P1/P2). Public API for Agent 4: `SafetySource`, `SafetyDomain`, `InvariantId`, `SafetyInvariant`, `SafetyLimits`, `IndependentSafetyContract` (`check_kernel_deadman_bounds`, `check_pump_step_bound`), `DEFAULT_SAFETY_CATALOG`, `validate_catalog`, `FourWayOracle`, `Verdict`, `InvariantOutcome`, `OracleReport`, `aggregate_verdicts`, `OracleTrace`, `PlantSample`, `ObservedPumpVoltage`, `ContractWriteState`, `ContractTxOutcome`, `TxAuditRecord`, `OwnershipEvent`, `DeadmanBudget`, `DeadmanState`, `DeadmanObservation`, `BootLeaseObservation`, `TraceGap`, `TraceGapKind`, `TraceMetadata`. |
 | **Agent 3** | `READY` | — | `tools/ucc-cleanroom-sim` (`Tier0EcModel`, `Tier1EcModel`, `Inou0000AcpiBridge`) |
 | **Agent 4** | `READY` | — | `tools/ucc-sim-runtime/src/plant.rs`, `xtask` Phase 2 CI gates |

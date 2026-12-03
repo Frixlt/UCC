@@ -5,6 +5,7 @@ members = [
     "ucc-sim-verify",
     "ucc-cleanroom-sim",
     "ucc-safety-contract",
+    "ucc-spec-gen",
 ]
 
 [workspace.package]
@@ -24,6 +25,7 @@ thiserror = "2.0"
 ucc-core = { path = "../crates/ucc-core" }
 ucc-sim-runtime = { path = "ucc-sim-runtime" }
 ucc-safety-contract = { path = "ucc-safety-contract" }
+ucc-spec-gen = { path = "ucc-spec-gen" }
 
 [profile.sim-mode-a]
 inherits = "dev"
