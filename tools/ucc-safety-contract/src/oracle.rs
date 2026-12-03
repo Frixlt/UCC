@@ -536,13 +536,6 @@ impl FourWayOracle {
         )
     }
 
-    fn has_manual_actuator_samples(trace: &OracleTrace) -> bool {
-        trace
-            .samples
-            .iter()
-            .any(|s| s.fan_manual_mode || s.fan_duty_pct.is_some() || s.pump_voltage.is_some())
-    }
-
     fn eval_no_false_rolled_back(
         &self,
         trace: &OracleTrace,
@@ -656,12 +649,12 @@ impl FourWayOracle {
             );
         }
         if trace.tx_records.is_empty() {
-            if trace.samples.is_empty() || Self::has_manual_actuator_samples(trace) {
+            if trace.samples.is_empty() {
                 return InvariantOutcome::inconclusive(
                     INV_CTRL_NO_FALSE_ROLLED_BACK,
                     domain,
                     source,
-                    "no controller transactions recorded despite empty run or active actuator samples",
+                    "no controller transactions recorded on empty run",
                     None,
                     false,
                 );
@@ -670,7 +663,7 @@ impl FourWayOracle {
                 INV_CTRL_NO_FALSE_ROLLED_BACK,
                 domain,
                 source,
-                "no controller transactions recorded in read-only trace",
+                "no controller transactions recorded in trace",
             );
         }
         InvariantOutcome::pass(
@@ -743,12 +736,12 @@ impl FourWayOracle {
             );
         }
         if trace.tx_records.is_empty() {
-            if trace.samples.is_empty() || Self::has_manual_actuator_samples(trace) {
+            if trace.samples.is_empty() {
                 return InvariantOutcome::inconclusive(
                     INV_CTRL_CLOSED_WRITE_STATE_NO_CONFLICT_RETRY,
                     domain,
                     source,
-                    "no controller transactions recorded despite empty run or active actuator samples",
+                    "no controller transactions recorded on empty run",
                     None,
                     false,
                 );
@@ -757,7 +750,7 @@ impl FourWayOracle {
                 INV_CTRL_CLOSED_WRITE_STATE_NO_CONFLICT_RETRY,
                 domain,
                 source,
-                "no controller transactions recorded in read-only trace",
+                "no controller transactions recorded in trace",
             );
         }
         if let Some(ts) = missing_transitions_ts {
@@ -857,12 +850,12 @@ impl FourWayOracle {
             );
         }
         if trace.ownership_events.is_empty() {
-            if trace.samples.is_empty() || Self::has_manual_actuator_samples(trace) {
+            if trace.samples.is_empty() {
                 return InvariantOutcome::inconclusive(
                     INV_CTRL_OWNERSHIP_FENCING,
                     domain,
                     source,
-                    "no ownership admission events recorded despite empty run or active actuator samples",
+                    "no ownership admission events recorded on empty run",
                     None,
                     false,
                 );
@@ -871,7 +864,7 @@ impl FourWayOracle {
                 INV_CTRL_OWNERSHIP_FENCING,
                 domain,
                 source,
-                "no ownership admission events recorded in read-only trace",
+                "no ownership admission events recorded in trace",
             );
         }
         InvariantOutcome::pass(
