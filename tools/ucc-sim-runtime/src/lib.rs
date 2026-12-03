@@ -19,6 +19,7 @@ pub mod clock;
 pub mod controller;
 pub mod fault;
 pub mod math;
+pub mod plant;
 pub mod ports;
 pub mod runtime;
 pub mod scheduler;
@@ -35,6 +36,11 @@ pub use fault::{FaultEngine, FaultKind, FaultPoint, FaultRule, FaultState, Fired
 pub use math::{
     canonicalize_f64, det_exp, det_ln, det_pow, digest_to_hex, sha256, sha256_hex, DetRng,
     Sha256Hasher,
+};
+pub use plant::{
+    ActuatorChange, AdversarialPlantEnvelope, AdversarialProfile, PlantStepOutput,
+    ThermalMarginReport, ThermalNode, ThermalPlantParams, TimestampedActuatorEvent,
+    PLANT_SNAPSHOT_RESOURCE_KEY,
 };
 pub use ports::{
     AuthToken, CancelOutcome, CasOutcome, CommandPort, DispatchReject, DurableJournalRecord,
@@ -69,11 +75,23 @@ mod tests {
                 },
             )
             .unwrap();
-            rt.schedule(t_ns, SimPhase::SensorSample, 0, 2, SimEventPayload::SensorSample)
-                .unwrap();
+            rt.schedule(
+                t_ns,
+                SimPhase::SensorSample,
+                0,
+                2,
+                SimEventPayload::SensorSample,
+            )
+            .unwrap();
             if step % 5 == 0 {
-                rt.schedule(t_ns, SimPhase::OracleAudit, 0, 3, SimEventPayload::OracleAudit)
-                    .unwrap();
+                rt.schedule(
+                    t_ns,
+                    SimPhase::OracleAudit,
+                    0,
+                    3,
+                    SimEventPayload::OracleAudit,
+                )
+                .unwrap();
             }
         }
         rt
@@ -158,7 +176,10 @@ mod tests {
         // Restore from midpoint snapshot (clock rolls back to mid_awake) and finish to 2.0s.
         let mut restored = SimRuntime::restore(&mid_snap);
         assert_eq!(restored.clock.awake_now(), mid_awake);
-        assert_eq!(restored.snapshot().digest_sha256(), mid_snap.digest_sha256());
+        assert_eq!(
+            restored.snapshot().digest_sha256(),
+            mid_snap.digest_sha256()
+        );
 
         assert_eq!(restored.run_until(2_000_000_000), Verdict::Pass);
         assert_eq!(restored.snapshot().digest_sha256(), expected_final_digest);
@@ -305,13 +326,31 @@ mod tests {
 
         // Insert out of order across phases/microsteps/sources.
         sched
-            .schedule(100, SimPhase::OracleAudit, 0, 1, SimEventPayload::OracleAudit)
+            .schedule(
+                100,
+                SimPhase::OracleAudit,
+                0,
+                1,
+                SimEventPayload::OracleAudit,
+            )
             .unwrap();
         sched
-            .schedule(100, SimPhase::Controller, 1, 2, SimEventPayload::SensorSample)
+            .schedule(
+                100,
+                SimPhase::Controller,
+                1,
+                2,
+                SimEventPayload::SensorSample,
+            )
             .unwrap();
         sched
-            .schedule(100, SimPhase::Controller, 0, 1, SimEventPayload::SensorSample)
+            .schedule(
+                100,
+                SimPhase::Controller,
+                0,
+                1,
+                SimEventPayload::SensorSample,
+            )
             .unwrap();
 
         let e1 = sched.pop_next(&mut clock).unwrap().unwrap();
@@ -319,22 +358,46 @@ mod tests {
         assert_eq!(e1.key.microstep, 0);
 
         // Retro-event in earlier/closed phase at same timestamp must be rejected.
-        let retro = sched.schedule(100, SimPhase::ExternalInput, 0, 9, SimEventPayload::SensorSample);
+        let retro = sched.schedule(
+            100,
+            SimPhase::ExternalInput,
+            0,
+            9,
+            SimEventPayload::SensorSample,
+        );
         assert!(matches!(retro, Err(SchedulerError::RetroEvent { .. })));
 
         // Switching to RescheduleNextTick moves retro-event to frontier + tick_ns.
         sched.set_retro_policy(RetroPolicy::RescheduleNextTick { tick_ns: 50 });
         let rescheduled = sched
-            .schedule(100, SimPhase::ExternalInput, 0, 9, SimEventPayload::SensorSample)
+            .schedule(
+                100,
+                SimPhase::ExternalInput,
+                0,
+                9,
+                SimEventPayload::SensorSample,
+            )
             .unwrap();
         assert_eq!(rescheduled.t_ns, 150);
 
         // Trigger same-time microstep limit (> 3 events at t_ns=100).
         sched
-            .schedule(100, SimPhase::PlantStep, 0, 1, SimEventPayload::SensorSample)
+            .schedule(
+                100,
+                SimPhase::PlantStep,
+                0,
+                1,
+                SimEventPayload::SensorSample,
+            )
             .unwrap();
         sched
-            .schedule(100, SimPhase::SensorSample, 0, 1, SimEventPayload::SensorSample)
+            .schedule(
+                100,
+                SimPhase::SensorSample,
+                0,
+                1,
+                SimEventPayload::SensorSample,
+            )
             .unwrap();
         let _ = sched.pop_next(&mut clock).unwrap(); // count = 1
         let _ = sched.pop_next(&mut clock).unwrap(); // count = 2
@@ -343,7 +406,10 @@ mod tests {
         assert!(matches!(
             overflow,
             Err(Verdict::InfrastructureError {
-                reason: InfraErrorReason::SameTimeMicrostepLimitExceeded { t_ns: 100, limit: 3 }
+                reason: InfraErrorReason::SameTimeMicrostepLimitExceeded {
+                    t_ns: 100,
+                    limit: 3
+                }
             })
         ));
     }
@@ -427,11 +493,17 @@ mod tests {
         assert_eq!(report.entries[0].state, WriteState::Compensated);
         assert_eq!(report.entries[1].state, WriteState::Compensated);
         assert_eq!(
-            rt.ports.read_resource(&ResourceKey::OdmProfile).unwrap().value,
+            rt.ports
+                .read_resource(&ResourceKey::OdmProfile)
+                .unwrap()
+                .value,
             ResourceValue::Int(0)
         );
         assert_eq!(
-            rt.ports.read_resource(&ResourceKey::CpuTdp(0)).unwrap().value,
+            rt.ports
+                .read_resource(&ResourceKey::CpuTdp(0))
+                .unwrap()
+                .value,
             ResourceValue::Int(35)
         );
         assert_eq!(rt.controller.state.health, ControllerHealth::Healthy);
@@ -453,7 +525,9 @@ mod tests {
         rt.faults.add_rule(
             Some("fan_duty_0".to_owned()),
             FaultPoint::AfterStartBeforeEffect,
-            FaultKind::EcThermalOverride { override_value: 100 },
+            FaultKind::EcThermalOverride {
+                override_value: 100,
+            },
             Some(1),
         );
 
@@ -478,7 +552,10 @@ mod tests {
         assert_eq!(report.entries[0].state, WriteState::CompensationConflict);
         // Hardware retains EC thermal override value 100 (0 compensating writes!).
         assert_eq!(
-            rt.ports.read_resource(&ResourceKey::FanDuty(0)).unwrap().value,
+            rt.ports
+                .read_resource(&ResourceKey::FanDuty(0))
+                .unwrap()
+                .value,
             ResourceValue::Int(100)
         );
         assert_eq!(
@@ -529,11 +606,13 @@ mod tests {
             .active_boot_leases
             .insert("temp-boost".to_owned(), lease_dl);
 
-        let sleep_rep =
-            FanSafetyController::prepare_for_sleep(&mut rt.controller, &mut rt.ports);
+        let sleep_rep = FanSafetyController::prepare_for_sleep(&mut rt.controller, &mut rt.ports);
         assert_eq!(sleep_rep.lifecycle, LifecycleState::Suspended);
         assert!(matches!(sleep_rep.ownership, OwnershipState::Fenced(_)));
-        assert_eq!(rt.controller.state.thermal_state, ThermalSafetyState::AutoVerified);
+        assert_eq!(
+            rt.controller.state.thermal_state,
+            ThermalSafetyState::AutoVerified
+        );
 
         // Sleep for 10_000 ns on Boot axis (expiring the 5_000 ns Boot lease).
         rt.clock.advance_suspend(10_000);
@@ -608,5 +687,197 @@ mod tests {
         let (_exec2, persist2) = rt.ports.execute_op(r2.op_id, &rt.clock, &mut rt.faults);
         assert_eq!(persist2, PersistOutcome::AppliedDurabilityUnknown);
         assert_eq!(rt.ports.persistence.enospc_hits, 1);
+    }
+
+    #[test]
+    fn adversarial_plant_world_snapshot_restore_is_bit_exact() {
+        let mut rt = SimRuntime::new(2026, "adversarial-plant-checkpoint");
+        rt.plant
+            .apply_profile(AdversarialProfile::WorstCaseAmbient {
+                ambient_temp_c: 40.0,
+            });
+        rt.plant
+            .apply_profile(AdversarialProfile::DustCloggedHeatsink {
+                resistance_multiplier: 1.5,
+            });
+
+        let events_first_half = vec![
+            TimestampedActuatorEvent {
+                boot_ns: 250_000_000,
+                change: ActuatorChange::CpuPowerW(95.0),
+            },
+            TimestampedActuatorEvent {
+                boot_ns: 500_000_000,
+                change: ActuatorChange::GpuPowerW(110.0),
+            },
+        ];
+        let out1 = rt
+            .step_adversarial_plant(0, 1_000_000_000, &events_first_half)
+            .unwrap();
+        assert_eq!(out1.substeps_executed, 3);
+
+        let mid_snap = rt.snapshot();
+        let mid_digest = mid_snap.digest_sha256();
+
+        let events_second_half = vec![
+            TimestampedActuatorEvent {
+                boot_ns: 1_400_000_000,
+                change: ActuatorChange::FanDutyPct(100),
+            },
+            TimestampedActuatorEvent {
+                boot_ns: 1_700_000_000,
+                change: ActuatorChange::ApplyProfile(AdversarialProfile::PumpFailure),
+            },
+        ];
+        let out_cont = rt
+            .step_adversarial_plant(1_000_000_000, 2_000_000_000, &events_second_half)
+            .unwrap();
+        let expected_final_digest = rt.snapshot().digest_sha256();
+
+        let mut restored = SimRuntime::restore(&mid_snap);
+        assert_eq!(restored.snapshot().digest_sha256(), mid_digest);
+
+        // Re-check before second half: restored.plant matches mid_snap plant.
+        let restored_out = restored
+            .step_adversarial_plant(1_000_000_000, 2_000_000_000, &events_second_half)
+            .unwrap();
+        assert_eq!(restored_out, out_cont);
+        assert_eq!(restored.snapshot().digest_sha256(), expected_final_digest);
+    }
+
+    #[test]
+    fn sim_runtime_adversarial_plant_and_four_way_oracle_end_to_end() {
+        use ucc_safety_contract::{
+            DeadmanBudget, DeadmanObservation, DeadmanState, FourWayOracle, OracleTrace,
+            PlantSample, TraceMetadata, Verdict as OracleVerdict,
+            INV_HW_NO_ZERO_FAN_AT_CRITICAL_TEMP, INV_TIME_DEADMAN_THERMAL_MARGIN,
+        };
+
+        let oracle = FourWayOracle::default();
+
+        // 1. Clean scenario: moderate load with active fan -> Verdict::Pass
+        let mut clean_rt = SimRuntime::new(202_601, "e2e-clean-plant-oracle");
+        clean_rt.plant.cpu_power_w = 55.0;
+        clean_rt.plant.gpu_power_w = 45.0;
+        clean_rt.plant.fan_duty_pct = 85;
+
+        let mut clean_samples = Vec::new();
+        for step in 0..8u64 {
+            let t0 = step * 250_000_000;
+            let t1 = (step + 1) * 250_000_000;
+            let out = clean_rt.step_adversarial_plant(t0, t1, &[]).unwrap();
+            clean_samples.push(PlantSample {
+                timestamp_ns: t1,
+                cpu_temp_c: Some(out.cpu_temp_c),
+                gpu_temp_c: Some(out.gpu_temp_c),
+                fan_manual_mode: true,
+                fan_duty_pct: Some(clean_rt.plant.effective_fan_duty_pct()),
+                pump_voltage: None,
+                thermal_safety_fallback_active: false,
+            });
+        }
+        let clean_margin = clean_rt
+            .evaluate_thermal_margin(15.0, 1.5, 2.0, 105.0, 95.0, 0.25, 60.0)
+            .unwrap();
+        assert!(clean_margin.satisfied);
+
+        let clean_trace = OracleTrace {
+            samples: clean_samples,
+            deadman_observations: vec![DeadmanObservation {
+                timestamp_ns: 2_000_000_000,
+                manual_fan_requested_or_active: true,
+                deadman_state: DeadmanState::Armed {
+                    lease_remaining_ms: 14_000,
+                },
+                budget: Some(DeadmanBudget {
+                    t_deadman_ms: 15_000,
+                    latency_to_safe_ms: 1_500,
+                    uncertainty_ms: 2_000,
+                    thermal_margin_ms: (clean_margin.thermal_margin_s * 1_000.0) as u64,
+                }),
+            }],
+            metadata: TraceMetadata {
+                platform_supported: true,
+                positive_witnesses: 1,
+                clock_sync_verified: true,
+                gaps: Vec::new(),
+            },
+            ..OracleTrace::default()
+        };
+        let clean_report = oracle.evaluate(&clean_trace);
+        assert_eq!(clean_report.verdict, OracleVerdict::Pass);
+
+        // 2. Seeded safety bug scenario: FanStuckZero + WorstCaseAmbient + SuddenLoadStep
+        //    under manual fan mode -> FourWayOracle catches safety violations!
+        let mut buggy_rt = SimRuntime::new(202_602, "e2e-seeded-thermal-bug");
+        buggy_rt.plant.cpu_temp_c = 82.0;
+        buggy_rt.plant.gpu_temp_c = 76.0;
+        buggy_rt.plant.heatsink_temp_c = 68.0;
+        buggy_rt
+            .plant
+            .apply_profile(AdversarialProfile::WorstCaseAmbient {
+                ambient_temp_c: 42.0,
+            });
+        buggy_rt
+            .plant
+            .apply_profile(AdversarialProfile::FanStuckZero);
+
+        let events = vec![TimestampedActuatorEvent {
+            boot_ns: 500_000_000,
+            change: ActuatorChange::ApplyProfile(AdversarialProfile::SuddenLoadStep {
+                cpu_power_w: 145.0,
+                gpu_power_w: 150.0,
+            }),
+        }];
+        let out = buggy_rt
+            .step_adversarial_plant(0, 5_000_000_000, &events)
+            .unwrap();
+        let buggy_margin = buggy_rt
+            .evaluate_thermal_margin(15.0, 1.5, 2.0, 105.0, 95.0, 0.1, 60.0)
+            .unwrap();
+        assert!(!buggy_margin.satisfied);
+
+        let buggy_trace = OracleTrace {
+            samples: vec![PlantSample {
+                timestamp_ns: 5_000_000_000,
+                cpu_temp_c: Some(out.cpu_temp_c),
+                gpu_temp_c: Some(out.gpu_temp_c),
+                fan_manual_mode: true,
+                fan_duty_pct: Some(buggy_rt.plant.effective_fan_duty_pct()),
+                pump_voltage: None,
+                thermal_safety_fallback_active: false,
+            }],
+            deadman_observations: vec![DeadmanObservation {
+                timestamp_ns: 5_000_000_000,
+                manual_fan_requested_or_active: true,
+                deadman_state: DeadmanState::Armed {
+                    lease_remaining_ms: 14_000,
+                },
+                budget: Some(DeadmanBudget {
+                    t_deadman_ms: 15_000,
+                    latency_to_safe_ms: 1_500,
+                    uncertainty_ms: 2_000,
+                    thermal_margin_ms: (buggy_margin.thermal_margin_s * 1_000.0) as u64,
+                }),
+            }],
+            metadata: TraceMetadata {
+                platform_supported: true,
+                positive_witnesses: 1,
+                clock_sync_verified: true,
+                gaps: Vec::new(),
+            },
+            ..OracleTrace::default()
+        };
+        let buggy_report = oracle.evaluate(&buggy_trace);
+        assert_eq!(buggy_report.verdict, OracleVerdict::Violation);
+        assert!(
+            buggy_report.outcomes.values().any(|o| {
+                o.verdict == OracleVerdict::Violation
+                    && (o.invariant_id.as_str() == INV_HW_NO_ZERO_FAN_AT_CRITICAL_TEMP
+                        || o.invariant_id.as_str() == INV_TIME_DEADMAN_THERMAL_MARGIN)
+            }),
+            "expected thermal/fan safety violation, got: {:?}",
+            buggy_report.outcomes
+        );
     }
 }

@@ -136,6 +136,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "ucc-core",
+ "ucc-safety-contract",
 ]
 
 [[package]]

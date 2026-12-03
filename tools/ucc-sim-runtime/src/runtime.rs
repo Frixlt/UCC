@@ -6,12 +6,16 @@
 use std::collections::BTreeMap;
 
 use crate::clock::{OpDeadline, SimClock};
-use crate::controller::{
-    FanSafetyController, ProfileTxController, ProfileTxReport, ProfileTxStep,
-};
+use crate::controller::{FanSafetyController, ProfileTxController, ProfileTxReport, ProfileTxStep};
 use crate::fault::FaultEngine;
 use crate::math::{canonicalize_f64, DetRng};
-use crate::ports::{AuthToken, ResourceKey, ResourceValue, SimExecutionPorts};
+use crate::plant::{
+    AdversarialPlantEnvelope, PlantStepOutput, ThermalMarginReport, TimestampedActuatorEvent,
+    PLANT_SNAPSHOT_RESOURCE_KEY,
+};
+use crate::ports::{
+    AuthToken, ResourceKey, ResourceSlot, ResourceValue, SimExecutionPorts, WriteOrigin,
+};
 use crate::scheduler::{
     DeterministicScheduler, EventKey, RetroPolicy, SchedulerError, SimEvent, SimEventPayload,
     SimPhase,
@@ -28,6 +32,7 @@ pub struct SimRuntime {
     pub clock: SimClock,
     pub scheduler: DeterministicScheduler,
     pub solver: BackwardEulerSolver,
+    pub plant: AdversarialPlantEnvelope,
     pub faults: FaultEngine,
     pub ports: SimExecutionPorts,
     pub controller: ProfileTxController,
@@ -54,6 +59,7 @@ impl SimRuntime {
             clock: SimClock::from_seed(seed, DEFAULT_INITIAL_CALENDAR_NS),
             scheduler: DeterministicScheduler::new(1024, RetroPolicy::Reject),
             solver: BackwardEulerSolver::default(),
+            plant: AdversarialPlantEnvelope::default(),
             faults: FaultEngine::new(),
             ports: SimExecutionPorts::default(),
             controller: ProfileTxController::new(),
@@ -167,7 +173,8 @@ impl SimRuntime {
                     .insert(format!("tick:{label}"), "ok".to_owned());
             }
             SimEventPayload::PrepareForSleep { .. } => {
-                let _ = FanSafetyController::prepare_for_sleep(&mut self.controller, &mut self.ports);
+                let _ =
+                    FanSafetyController::prepare_for_sleep(&mut self.controller, &mut self.ports);
             }
             SimEventPayload::SuspendAdvance { sleep_duration_ns } => {
                 self.clock.advance_suspend(*sleep_duration_ns);
@@ -217,6 +224,57 @@ impl SimRuntime {
         Ok(Some(event))
     }
 
+    /// Advances the coupled 2-node + shared-heatsink `AdversarialPlantEnvelope` over
+    /// `[start_boot_ns, end_boot_ns]` with multi-rate splitting on `TimestampedActuatorEvent`s,
+    /// mirroring CPU temperature back into `ports.hardware` and `oracle.observed_max_temp_c`.
+    pub fn step_adversarial_plant(
+        &mut self,
+        start_boot_ns: u64,
+        end_boot_ns: u64,
+        events: &[TimestampedActuatorEvent],
+    ) -> Result<PlantStepOutput, Verdict> {
+        let out = self
+            .plant
+            .step_multi_rate(&self.solver, start_boot_ns, end_boot_ns, events)
+            .map_err(|err| {
+                let v = Verdict::from(err);
+                self.oracle.verdict = v.clone();
+                v
+            })?;
+        self.ports.set_cpu_temp(out.cpu_temp_c);
+        if out.peak_cpu_temp_c > self.oracle.observed_max_temp_c {
+            self.oracle.observed_max_temp_c = canonicalize_f64(out.peak_cpu_temp_c);
+        }
+        Ok(out)
+    }
+
+    /// Evaluates the Contract `C03` safety margin inequality
+    /// `T_deadman + latency_to_safe + uncertainty < thermal_margin` on the current plant envelope.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_thermal_margin(
+        &self,
+        deadman_timeout_s: f64,
+        latency_to_safe_s: f64,
+        uncertainty_s: f64,
+        critical_cpu_c: f64,
+        critical_gpu_c: f64,
+        step_s: f64,
+        max_horizon_s: f64,
+    ) -> Result<ThermalMarginReport, Verdict> {
+        self.plant
+            .evaluate_thermal_margin(
+                &self.solver,
+                deadman_timeout_s,
+                latency_to_safe_s,
+                uncertainty_s,
+                critical_cpu_c,
+                critical_gpu_c,
+                step_s,
+                max_horizon_s,
+            )
+            .map_err(Verdict::from)
+    }
+
     /// Runs all scheduled events with `t_ns <= end_t_ns`.
     pub fn run_until(&mut self, end_t_ns: u64) -> Verdict {
         while let Some(next_t) = self.scheduler.peek_next_time() {
@@ -231,13 +289,27 @@ impl SimRuntime {
         self.oracle.verdict.clone()
     }
 
-    /// Captures a canonical `WorldSnapshot` containing all 8 mandatory sections.
+    /// Captures a canonical `WorldSnapshot` containing all 8 mandatory sections,
+    /// including full serialized `AdversarialPlantEnvelope` state inside `hardware_state` (`C09`).
     pub fn snapshot(&self) -> WorldSnapshot {
         let mut oracle_state = self.oracle.clone();
         oracle_state.observed_max_temp_c = canonicalize_f64(oracle_state.observed_max_temp_c);
+        let mut hardware_state = self.ports.hardware.canonicalized();
+        let plant_json = serde_json::to_string(&self.plant.canonicalized())
+            .expect("AdversarialPlantEnvelope canonical serialization must not fail");
+        hardware_state.resources.insert(
+            ResourceKey::Custom(PLANT_SNAPSHOT_RESOURCE_KEY.to_owned()),
+            ResourceSlot {
+                value: ResourceValue::Text(plant_json),
+                rev: self.plant.total_substeps,
+                last_origin: WriteOrigin::Initial,
+                cas_supported: false,
+                thermal_override_active: false,
+            },
+        );
         WorldSnapshot {
             schema_version: WORLD_SNAPSHOT_SCHEMA_VERSION,
-            hardware_state: self.ports.hardware.canonicalized(),
+            hardware_state,
             controller_state: self.controller.state.clone(),
             scheduler_state: self
                 .scheduler
@@ -251,12 +323,25 @@ impl SimRuntime {
     }
 
     /// Restores a fresh `SimRuntime` bit-for-bit from `snapshot`, including rolling
-    /// `SimClock` back to the exact saved timestamp and restoring `BackwardEulerSolver`
-    /// parameters from `scheduler_state` (P0-04 / C09).
+    /// `SimClock` back to the exact saved timestamp, restoring `BackwardEulerSolver`
+    /// parameters from `scheduler_state`, and restoring `AdversarialPlantEnvelope` (P0-04 / C09).
     pub fn restore(snapshot: &WorldSnapshot) -> Self {
         let (scheduler, clock) = DeterministicScheduler::from_state(&snapshot.scheduler_state);
+        let mut hardware = snapshot.hardware_state.canonicalized();
+        let plant = match hardware
+            .resources
+            .remove(&ResourceKey::Custom(PLANT_SNAPSHOT_RESOURCE_KEY.to_owned()))
+        {
+            Some(ResourceSlot {
+                value: ResourceValue::Text(raw),
+                ..
+            }) => serde_json::from_str::<AdversarialPlantEnvelope>(&raw)
+                .map(|p| p.canonicalized())
+                .unwrap_or_default(),
+            _ => AdversarialPlantEnvelope::default(),
+        };
         let ports = SimExecutionPorts {
-            hardware: snapshot.hardware_state.canonicalized(),
+            hardware,
             execution: snapshot.execution_state.clone(),
             persistence: snapshot.persistence_state.clone(),
         };
@@ -266,6 +351,7 @@ impl SimRuntime {
             clock,
             scheduler,
             solver: snapshot.scheduler_state.solver.canonicalized(),
+            plant,
             faults: FaultEngine::from_state(&snapshot.fault_state),
             ports,
             controller: ProfileTxController::from_state(snapshot.controller_state.clone()),

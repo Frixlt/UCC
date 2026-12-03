@@ -33,6 +33,8 @@ pub const FORBIDDEN_SIM_CRATES: &[&str] = &[
     "ucc-sim-runtime",
     "ucc-sim-verify",
     "ucc-cleanroom-sim",
+    "ucc-spec-gen",
+    "ucc-safety-contract",
 ];
 
 /// Relative path of the v1.0 performance baseline specification.
@@ -495,9 +497,14 @@ fn scan_rust_source_for_instant_now(
                             if i < len && bytes[i] == b'\'' {
                                 i += 1;
                             }
-                        } else if let Some(ch) = content.get(i + 1..).and_then(|s| s.chars().next()) {
+                        } else if let Some(ch) = content.get(i + 1..).and_then(|s| s.chars().next())
+                        {
                             let end_quote = i + 1 + ch.len_utf8();
-                            if ch != '\'' && ch != '\n' && end_quote < len && bytes[end_quote] == b'\'' {
+                            if ch != '\''
+                                && ch != '\n'
+                                && end_quote < len
+                                && bytes[end_quote] == b'\''
+                            {
                                 i = end_quote + 1;
                             } else {
                                 i += 1;
@@ -1044,7 +1051,9 @@ pub fn validate_perf_baseline_schema(json: &Value) -> Vec<String> {
     }
 
     match root.get("status").and_then(|v| v.as_str()) {
-        Some("provisional_budget_pending_hil" | "measured_reference_v1_0" | "hil_verified_v1_0") => {}
+        Some(
+            "provisional_budget_pending_hil" | "measured_reference_v1_0" | "hil_verified_v1_0",
+        ) => {}
         Some(other) => errors.push(format!("Invalid perf baseline status: {other}")),
         None => errors.push("Missing required string field: status".to_string()),
     }
@@ -1054,7 +1063,9 @@ pub fn validate_perf_baseline_schema(json: &Value) -> Vec<String> {
             metrics.get("rss_kib").and_then(Value::as_f64),
         ) {
             if pss > rss {
-                errors.push("Invalid memory metrics: `metrics.pss_kib` > `metrics.rss_kib`".to_string());
+                errors.push(
+                    "Invalid memory metrics: `metrics.pss_kib` > `metrics.rss_kib`".to_string(),
+                );
             }
         }
     }
@@ -1101,15 +1112,708 @@ pub fn validate_perf_baseline_schema(json: &Value) -> Vec<String> {
                 Some(n) => errors.push(format!(
                     "Invalid `workspace_counts.workspace_crates`: {n} < {MIN_WORKSPACE_CRATES}"
                 )),
-                None => errors.push(
-                    "Missing numeric field `workspace_counts.workspace_crates`".to_string(),
-                ),
+                None => errors
+                    .push("Missing numeric field `workspace_counts.workspace_crates`".to_string()),
             }
         }
         _ => errors.push("Missing or empty object field `workspace_counts`".to_string()),
     }
 
     errors
+}
+
+// ============================================================================
+// Phase 2 (v1.1.3) CI Gates: `phase2-check`
+// ============================================================================
+
+/// Crates/identifiers strictly forbidden from `tools/ucc-safety-contract` (Contract C11 / B6).
+pub const FORBIDDEN_SAFETY_CONTRACT_DEPS: &[&str] = &[
+    "ucc-hardware",
+    "ucc_hardware",
+    "uwcc-rs",
+    "uwcc_rs",
+    "ucc-spec-gen",
+    "ucc_spec_gen",
+    "hardware-spec",
+    "hardware_spec",
+    "HardwareSpec",
+];
+
+/// Relative path to the safety contract Cargo manifest.
+pub const SAFETY_CONTRACT_MANIFEST_REL_PATH: &str = "tools/ucc-safety-contract/Cargo.toml";
+/// Relative path to the safety contract source directory.
+pub const SAFETY_CONTRACT_SRC_REL_PATH: &str = "tools/ucc-safety-contract/src";
+/// Relative path to the SSOT spec generator manifest.
+pub const SPEC_GEN_MANIFEST_REL_PATH: &str = "tools/ucc-spec-gen/Cargo.toml";
+/// Relative path to the generated kernel validation file.
+pub const VALIDATION_GEN_REL_PATH: &str = "kernel/uwcc-rs/src/validation_gen.rs";
+/// Relative path to the hand-written kernel validation file.
+pub const KERNEL_VALIDATION_REL_PATH: &str = "kernel/uwcc-rs/src/validation.rs";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Phase2GateReport {
+    pub rule: &'static str,
+    pub passed: bool,
+    pub violations: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Phase2CheckReport {
+    pub passed: bool,
+    pub safety_contract_isolation: Phase2GateReport,
+    pub safety_contract_citations: Phase2GateReport,
+    pub validation_gen_zero_diff: Phase2GateReport,
+    pub kernel_validation_bounds: Phase2GateReport,
+}
+
+/// Runs all 4 fail-closed Phase 2 CI gates against `repo_root`.
+pub fn run_phase2_check(repo_root: &Path) -> Phase2CheckReport {
+    let safety_contract_isolation = check_safety_contract_isolation(repo_root);
+    let safety_contract_citations = check_safety_contract_citations(repo_root);
+    let validation_gen_zero_diff = check_validation_gen_zero_diff(repo_root);
+    let kernel_validation_bounds = check_kernel_validation_bounds(repo_root);
+    let passed = safety_contract_isolation.passed
+        && safety_contract_citations.passed
+        && validation_gen_zero_diff.passed
+        && kernel_validation_bounds.passed;
+    Phase2CheckReport {
+        passed,
+        safety_contract_isolation,
+        safety_contract_citations,
+        validation_gen_zero_diff,
+        kernel_validation_bounds,
+    }
+}
+
+/// Gate 1: Epistemic isolation of `tools/ucc-safety-contract/Cargo.toml` and its sources.
+/// Fails closed if the manifest is missing or references any forbidden hardware/spec crate.
+pub fn check_safety_contract_isolation(repo_root: &Path) -> Phase2GateReport {
+    let manifest_path = repo_root.join(SAFETY_CONTRACT_MANIFEST_REL_PATH);
+    let content = match fs::read_to_string(&manifest_path) {
+        Ok(c) => c,
+        Err(err) => {
+            return Phase2GateReport {
+                rule: "SAFETY_CONTRACT_EPISTEMIC_ISOLATION",
+                passed: false,
+                violations: Vec::new(),
+                error: Some(format!(
+                    "Missing or unreadable {} (awaiting Agent 2): {err}",
+                    SAFETY_CONTRACT_MANIFEST_REL_PATH
+                )),
+            };
+        }
+    };
+
+    let mut violations = check_safety_contract_manifest_content(&content);
+
+    let src_dir = repo_root.join(SAFETY_CONTRACT_SRC_REL_PATH);
+    if src_dir.is_dir() {
+        let mut rs_files = Vec::new();
+        if let Err(err) = collect_prod_rs_files(&src_dir, &mut rs_files) {
+            return Phase2GateReport {
+                rule: "SAFETY_CONTRACT_EPISTEMIC_ISOLATION",
+                passed: false,
+                violations,
+                error: Some(format!(
+                    "Failed scanning {}: {err}",
+                    SAFETY_CONTRACT_SRC_REL_PATH
+                )),
+            };
+        }
+        rs_files.sort();
+        for file in rs_files {
+            let rel = file
+                .strip_prefix(repo_root)
+                .unwrap_or(&file)
+                .to_string_lossy()
+                .replace('\\', "/");
+            match fs::read_to_string(&file) {
+                Ok(src) => {
+                    for (idx, line) in src.lines().enumerate() {
+                        let code = line.split("//").next().unwrap_or("");
+                        for forbidden in FORBIDDEN_SAFETY_CONTRACT_DEPS {
+                            if code_contains_ident(code, forbidden) {
+                                violations.push(format!(
+                                    "{}:{}: forbidden epistemic reference `{}`",
+                                    rel,
+                                    idx + 1,
+                                    forbidden
+                                ));
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    return Phase2GateReport {
+                        rule: "SAFETY_CONTRACT_EPISTEMIC_ISOLATION",
+                        passed: false,
+                        violations,
+                        error: Some(format!("Failed reading {rel}: {err}")),
+                    };
+                }
+            }
+        }
+    }
+
+    Phase2GateReport {
+        rule: "SAFETY_CONTRACT_EPISTEMIC_ISOLATION",
+        passed: violations.is_empty(),
+        violations,
+        error: None,
+    }
+}
+
+/// Inspects raw `tools/ucc-safety-contract/Cargo.toml` text for forbidden dependencies.
+pub fn check_safety_contract_manifest_content(content: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    let mut in_deps_section = false;
+
+    for (idx, raw) in content.lines().enumerate() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let section = &line[1..line.len() - 1];
+            in_deps_section = section == "dependencies"
+                || section == "dev-dependencies"
+                || section == "build-dependencies"
+                || section.ends_with(".dependencies")
+                || section.ends_with(".dev-dependencies")
+                || section.ends_with(".build-dependencies");
+            // Also check inline sub-tables like `[dependencies.ucc-hardware]`
+            for forbidden in FORBIDDEN_SAFETY_CONTRACT_DEPS {
+                if section.contains(forbidden) {
+                    violations.push(format!(
+                        "{}:{}: forbidden dependency section `{}`",
+                        SAFETY_CONTRACT_MANIFEST_REL_PATH,
+                        idx + 1,
+                        line
+                    ));
+                }
+            }
+            continue;
+        }
+        if !in_deps_section {
+            continue;
+        }
+        for forbidden in FORBIDDEN_SAFETY_CONTRACT_DEPS {
+            if line.contains(forbidden) {
+                violations.push(format!(
+                    "{}:{}: forbidden dependency `{}` in `{}`",
+                    SAFETY_CONTRACT_MANIFEST_REL_PATH,
+                    idx + 1,
+                    forbidden,
+                    line
+                ));
+            }
+        }
+        if line.contains("specs/hardware") {
+            violations.push(format!(
+                "{}:{}: forbidden path reference to `specs/hardware` in `{}`",
+                SAFETY_CONTRACT_MANIFEST_REL_PATH,
+                idx + 1,
+                line
+            ));
+        }
+    }
+
+    violations
+}
+
+fn code_contains_ident(code: &str, needle: &str) -> bool {
+    let bytes = code.as_bytes();
+    let nbytes = needle.as_bytes();
+    if nbytes.is_empty() || bytes.len() < nbytes.len() {
+        return false;
+    }
+    let mut start = 0usize;
+    while let Some(pos) = code[start..].find(needle) {
+        let abs = start + pos;
+        let left_ok = abs == 0 || !is_ident_continue(bytes[abs - 1]);
+        let right = abs + nbytes.len();
+        let right_ok = right == bytes.len() || !is_ident_continue(bytes[right]);
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+/// Gate 2: Mandatory valid `SafetySource` (strictly excluding `FirmwareDisassembly`)
+/// and non-empty `citation` across `tools/ucc-safety-contract/src/`.
+pub fn check_safety_contract_citations(repo_root: &Path) -> Phase2GateReport {
+    let src_dir = repo_root.join(SAFETY_CONTRACT_SRC_REL_PATH);
+    if !src_dir.is_dir() {
+        return Phase2GateReport {
+            rule: "SAFETY_CONTRACT_SOURCE_AND_CITATION",
+            passed: false,
+            violations: Vec::new(),
+            error: Some(format!(
+                "Missing {} directory (awaiting Agent 2)",
+                SAFETY_CONTRACT_SRC_REL_PATH
+            )),
+        };
+    }
+
+    let mut rs_files = Vec::new();
+    if let Err(err) = collect_prod_rs_files(&src_dir, &mut rs_files) {
+        return Phase2GateReport {
+            rule: "SAFETY_CONTRACT_SOURCE_AND_CITATION",
+            passed: false,
+            violations: Vec::new(),
+            error: Some(format!(
+                "Failed scanning {}: {err}",
+                SAFETY_CONTRACT_SRC_REL_PATH
+            )),
+        };
+    }
+    rs_files.sort();
+    if rs_files.is_empty() {
+        return Phase2GateReport {
+            rule: "SAFETY_CONTRACT_SOURCE_AND_CITATION",
+            passed: false,
+            violations: Vec::new(),
+            error: Some(format!(
+                "No .rs files found in {}",
+                SAFETY_CONTRACT_SRC_REL_PATH
+            )),
+        };
+    }
+
+    let mut violations = Vec::new();
+    let mut saw_safety_source = false;
+    let mut saw_safety_invariant = false;
+    let mut citation_count = 0usize;
+
+    for file in &rs_files {
+        let rel = file
+            .strip_prefix(repo_root)
+            .unwrap_or(file)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let content = match fs::read_to_string(file) {
+            Ok(c) => c,
+            Err(err) => {
+                return Phase2GateReport {
+                    rule: "SAFETY_CONTRACT_SOURCE_AND_CITATION",
+                    passed: false,
+                    violations,
+                    error: Some(format!("Failed reading {rel}: {err}")),
+                };
+            }
+        };
+        let (has_src, has_inv, cites) =
+            scan_safety_contract_source(&rel, &content, &mut violations);
+        saw_safety_source |= has_src;
+        saw_safety_invariant |= has_inv;
+        citation_count += cites;
+    }
+
+    if !saw_safety_source {
+        violations.push(
+            "Missing `enum SafetySource` definition in tools/ucc-safety-contract/src".to_string(),
+        );
+    }
+    if !saw_safety_invariant {
+        violations.push(
+            "Missing `struct SafetyInvariant` definition in tools/ucc-safety-contract/src"
+                .to_string(),
+        );
+    }
+    if citation_count == 0 {
+        violations
+            .push("No `citation:` field values found in tools/ucc-safety-contract/src".to_string());
+    }
+
+    Phase2GateReport {
+        rule: "SAFETY_CONTRACT_SOURCE_AND_CITATION",
+        passed: violations.is_empty(),
+        violations,
+        error: None,
+    }
+}
+
+fn scan_safety_contract_source(
+    rel_path: &str,
+    content: &str,
+    violations: &mut Vec<String>,
+) -> (bool, bool, usize) {
+    let mut has_safety_source = false;
+    let mut has_safety_invariant = false;
+    let mut citation_count = 0usize;
+    let mut in_cfg_test = false;
+    let mut cfg_test_depth = 0usize;
+    let mut brace_depth = 0usize;
+    let mut pending_cfg_test = false;
+
+    for (idx, raw) in content.lines().enumerate() {
+        let line_no = idx + 1;
+        let code = raw.split("//").next().unwrap_or("");
+        let trimmed = code.trim();
+
+        if trimmed.starts_with("#[cfg(test)]") || trimmed.starts_with("#[cfg(all(test") {
+            pending_cfg_test = true;
+        }
+        let open_braces = code.bytes().filter(|&b| b == b'{').count();
+        let close_braces = code.bytes().filter(|&b| b == b'}').count();
+        if pending_cfg_test && open_braces > 0 {
+            in_cfg_test = true;
+            cfg_test_depth = brace_depth;
+            pending_cfg_test = false;
+        }
+        brace_depth = brace_depth.saturating_add(open_braces);
+
+        if !in_cfg_test {
+            if code.contains("enum SafetySource") {
+                has_safety_source = true;
+            }
+            if code.contains("struct SafetyInvariant") {
+                has_safety_invariant = true;
+            }
+            if code_contains_ident(code, "FirmwareDisassembly") {
+                violations.push(format!(
+                    "{rel_path}:{line_no}: forbidden SafetySource `FirmwareDisassembly` (Contract C11 / B6)"
+                ));
+            }
+            if let Some(after) = extract_field_rhs(trimmed, "citation") {
+                // Skip struct field type declarations (`citation: &'static str,` or `citation: String,`)
+                if !after.starts_with('&')
+                    && !after.starts_with("String")
+                    && !after.starts_with("Cow")
+                    && !after.starts_with("Option<")
+                {
+                    citation_count += 1;
+                    if let Some(lit) = extract_first_string_literal(after) {
+                        if lit.trim().is_empty() {
+                            violations.push(format!(
+                                "{rel_path}:{line_no}: empty `citation` string literal"
+                            ));
+                        }
+                    } else if after.starts_with("String::new()") {
+                        violations.push(format!(
+                            "{rel_path}:{line_no}: empty `citation: String::new()`"
+                        ));
+                    }
+                }
+            }
+        }
+
+        brace_depth = brace_depth.saturating_sub(close_braces);
+        if in_cfg_test && brace_depth <= cfg_test_depth {
+            in_cfg_test = false;
+        }
+    }
+
+    (has_safety_source, has_safety_invariant, citation_count)
+}
+
+fn extract_field_rhs<'a>(trimmed: &'a str, field: &str) -> Option<&'a str> {
+    let rest = trimmed.strip_prefix(field)?;
+    let rest = rest.trim_start().strip_prefix(':')?;
+    Some(rest.trim())
+}
+
+fn extract_first_string_literal(s: &str) -> Option<&str> {
+    let start = s.find('"')? + 1;
+    let rest = &s[start..];
+    let mut escaped = false;
+    for (i, b) in rest.bytes().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if b == b'\\' {
+            escaped = true;
+        } else if b == b'"' {
+            return Some(&rest[..i]);
+        }
+    }
+    None
+}
+
+/// Compares expected generated `validation_gen.rs` bytes against actual file bytes (zero-diff).
+pub fn compare_validation_gen_bytes(expected: &[u8], actual: &[u8]) -> Result<(), String> {
+    if expected == actual {
+        return Ok(());
+    }
+    let first_diff = expected
+        .iter()
+        .zip(actual.iter())
+        .position(|(a, b)| a != b)
+        .unwrap_or_else(|| expected.len().min(actual.len()));
+    Err(format!(
+        "validation_gen.rs drift detected at byte offset {first_diff} (expected {} bytes, actual {} bytes)",
+        expected.len(),
+        actual.len()
+    ))
+}
+
+/// Gate 3: Zero-diff verification of `kernel/uwcc-rs/src/validation_gen.rs` against `tools/ucc-spec-gen`.
+pub fn check_validation_gen_zero_diff(repo_root: &Path) -> Phase2GateReport {
+    let spec_gen_manifest = repo_root.join(SPEC_GEN_MANIFEST_REL_PATH);
+    let validation_gen = repo_root.join(VALIDATION_GEN_REL_PATH);
+
+    let mut missing = Vec::new();
+    if !spec_gen_manifest.is_file() {
+        missing.push(format!(
+            "Missing {} (awaiting Agent 1)",
+            SPEC_GEN_MANIFEST_REL_PATH
+        ));
+    }
+    if !validation_gen.is_file() {
+        missing.push(format!(
+            "Missing {} (awaiting Agent 1)",
+            VALIDATION_GEN_REL_PATH
+        ));
+    }
+    if !missing.is_empty() {
+        return Phase2GateReport {
+            rule: "VALIDATION_GEN_ZERO_DIFF",
+            passed: false,
+            violations: Vec::new(),
+            error: Some(missing.join("; ")),
+        };
+    }
+
+    let tools_manifest = repo_root.join("tools/Cargo.toml");
+    let output = std::process::Command::new("cargo")
+        .arg("run")
+        .arg("--quiet")
+        .arg("--manifest-path")
+        .arg(&tools_manifest)
+        .arg("-p")
+        .arg("ucc-spec-gen")
+        .arg("--")
+        .arg("--check")
+        .current_dir(repo_root)
+        .output();
+
+    match output {
+        Ok(out) if out.status.success() => Phase2GateReport {
+            rule: "VALIDATION_GEN_ZERO_DIFF",
+            passed: true,
+            violations: Vec::new(),
+            error: None,
+        },
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let detail = if !stderr.is_empty() { stderr } else { stdout };
+            Phase2GateReport {
+                rule: "VALIDATION_GEN_ZERO_DIFF",
+                passed: false,
+                violations: vec![format!(
+                    "ucc-spec-gen --check failed (exit {:?}): {}",
+                    out.status.code(),
+                    detail
+                )],
+                error: None,
+            }
+        }
+        Err(err) => Phase2GateReport {
+            rule: "VALIDATION_GEN_ZERO_DIFF",
+            passed: false,
+            violations: Vec::new(),
+            error: Some(format!("Failed spawning cargo run -p ucc-spec-gen: {err}")),
+        },
+    }
+}
+
+/// Expected safety bounds for `kernel/uwcc-rs/src/validation.rs` (blocks any relaxation of limits).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KernelSafetyBounds {
+    pub max_smrw_len: u64,
+    pub max_smrw_table_limit: u64,
+    pub max_pwup_level: u64,
+    pub max_pwbt_eighth_watts: u64,
+    pub max_pwdb_eighth_watts: u64,
+    pub max_fan_duty_raw: u64,
+    pub min_deadman_ms: u64,
+    pub max_deadman_ms: u64,
+    pub min_ec_read_addr: u64,
+    pub max_ec_read_addr: u64,
+}
+
+impl Default for KernelSafetyBounds {
+    fn default() -> Self {
+        Self {
+            max_smrw_len: 64,
+            max_smrw_table_limit: 0x0100,
+            max_pwup_level: 7,
+            max_pwbt_eighth_watts: 2400, // 300 W * 8
+            max_pwdb_eighth_watts: 800,  // 100 W * 8
+            max_fan_duty_raw: 200,       // IT5571 CTR = 200
+            min_deadman_ms: 5_000,
+            max_deadman_ms: 30_000,
+            min_ec_read_addr: 0x0400,
+            max_ec_read_addr: 0x18FF,
+        }
+    }
+}
+
+/// Gate 4: Cross-checks `kernel/uwcc-rs/src/validation.rs` limits against physical safety bounds
+/// and `tools/ucc-safety-contract` (blocks any relaxation of kernel limits).
+pub fn check_kernel_validation_bounds(repo_root: &Path) -> Phase2GateReport {
+    let val_path = repo_root.join(KERNEL_VALIDATION_REL_PATH);
+    let content = match fs::read_to_string(&val_path) {
+        Ok(c) => c,
+        Err(err) => {
+            return Phase2GateReport {
+                rule: "KERNEL_VALIDATION_SAFETY_BOUNDS",
+                passed: false,
+                violations: Vec::new(),
+                error: Some(format!(
+                    "Failed reading {}: {err}",
+                    KERNEL_VALIDATION_REL_PATH
+                )),
+            };
+        }
+    };
+
+    let mut bounds = KernelSafetyBounds::default();
+    let contract_dir = repo_root.join(SAFETY_CONTRACT_SRC_REL_PATH);
+    let mut contract_missing_err = None;
+    if contract_dir.is_dir() {
+        let mut rs_files = Vec::new();
+        if collect_prod_rs_files(&contract_dir, &mut rs_files).is_ok() {
+            for file in rs_files {
+                if let Ok(csrc) = fs::read_to_string(&file) {
+                    tighten_bounds_from_safety_contract(&csrc, &mut bounds);
+                }
+            }
+        }
+    } else {
+        contract_missing_err = Some(format!(
+            "Missing {} (awaiting Agent 2 IndependentSafetyContract)",
+            SAFETY_CONTRACT_SRC_REL_PATH
+        ));
+    }
+
+    let violations = validate_kernel_validation_content(&content, bounds);
+    Phase2GateReport {
+        rule: "KERNEL_VALIDATION_SAFETY_BOUNDS",
+        passed: contract_missing_err.is_none() && violations.is_empty(),
+        violations,
+        error: contract_missing_err,
+    }
+}
+
+fn tighten_bounds_from_safety_contract(contract_src: &str, bounds: &mut KernelSafetyBounds) {
+    if let Some(v) = parse_rust_const_u64(contract_src, "MAX_PWUP_LEVEL") {
+        bounds.max_pwup_level = bounds.max_pwup_level.min(v);
+    }
+    if let Some(v) = parse_rust_const_u64(contract_src, "MAX_PWBT_EIGHTH_WATTS") {
+        bounds.max_pwbt_eighth_watts = bounds.max_pwbt_eighth_watts.min(v);
+    }
+    if let Some(v) = parse_rust_const_u64(contract_src, "MAX_PWDB_EIGHTH_WATTS") {
+        bounds.max_pwdb_eighth_watts = bounds.max_pwdb_eighth_watts.min(v);
+    }
+    if let Some(v) = parse_rust_const_u64(contract_src, "MAX_FAN_DUTY_RAW") {
+        bounds.max_fan_duty_raw = bounds.max_fan_duty_raw.min(v);
+    }
+    if let Some(v) = parse_rust_const_u64(contract_src, "MAX_DEADMAN_MS")
+        .or_else(|| parse_rust_field_u64(contract_src, "deadman_max_ms"))
+    {
+        bounds.max_deadman_ms = bounds.max_deadman_ms.min(v);
+    }
+    if let Some(v) = parse_rust_const_u64(contract_src, "MIN_DEADMAN_MS")
+        .or_else(|| parse_rust_field_u64(contract_src, "deadman_min_ms"))
+    {
+        bounds.min_deadman_ms = bounds.min_deadman_ms.max(v);
+    }
+}
+
+fn parse_rust_field_u64(content: &str, field_name: &str) -> Option<u64> {
+    for raw in content.lines() {
+        let code = raw.split("//").next().unwrap_or("").trim();
+        if let Some(rhs) = extract_field_rhs(code, field_name) {
+            let lit = rhs.trim_end_matches(',').trim().replace('_', "");
+            if let Some(hex) = lit.strip_prefix("0x").or_else(|| lit.strip_prefix("0X")) {
+                if let Ok(v) = u64::from_str_radix(hex, 16) {
+                    return Some(v);
+                }
+            } else if let Ok(v) = lit.parse::<u64>() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+/// Validates `kernel/uwcc-rs/src/validation.rs` source against `bounds`.
+pub fn validate_kernel_validation_content(
+    content: &str,
+    bounds: KernelSafetyBounds,
+) -> Vec<String> {
+    let mut violations = Vec::new();
+
+    let upper_checks = [
+        ("UWCC_SMRW_MAX_LEN", bounds.max_smrw_len),
+        ("UWCC_SMRW_TABLE_LIMIT", bounds.max_smrw_table_limit),
+        ("UWCC_PWUP_MAX_LEVEL", bounds.max_pwup_level),
+        ("UWCC_PWBT_MAX_WATTS", bounds.max_pwbt_eighth_watts),
+        ("UWCC_PWDB_MAX_WATTS", bounds.max_pwdb_eighth_watts),
+        ("UWCC_FAN_DUTY_MAX_RAW", bounds.max_fan_duty_raw),
+        ("UWCC_DEADMAN_MAX_MS", bounds.max_deadman_ms),
+        ("EC_READ_ADDR_MAX", bounds.max_ec_read_addr),
+    ];
+    for (name, max_allowed) in upper_checks {
+        match parse_rust_const_u64(content, name) {
+            Some(actual) if actual <= max_allowed => {}
+            Some(actual) => violations.push(format!(
+                "{KERNEL_VALIDATION_REL_PATH}: `{name}` relaxed to {actual} (max permitted {max_allowed})"
+            )),
+            None => violations.push(format!(
+                "{KERNEL_VALIDATION_REL_PATH}: missing required safety constant `{name}`"
+            )),
+        }
+    }
+
+    let lower_checks = [
+        ("UWCC_DEADMAN_MIN_MS", bounds.min_deadman_ms),
+        ("EC_READ_ADDR_MIN", bounds.min_ec_read_addr),
+    ];
+    for (name, min_allowed) in lower_checks {
+        match parse_rust_const_u64(content, name) {
+            Some(actual) if actual >= min_allowed => {}
+            Some(actual) => violations.push(format!(
+                "{KERNEL_VALIDATION_REL_PATH}: `{name}` relaxed to {actual} (min permitted {min_allowed})"
+            )),
+            None => violations.push(format!(
+                "{KERNEL_VALIDATION_REL_PATH}: missing required safety constant `{name}`"
+            )),
+        }
+    }
+
+    // Must unconditionally force-clear 0x07C5 BIT(4) (fan thermal safety disable).
+    if !content.contains("0x07C5 => 0x10") {
+        violations.push(format!(
+            "{KERNEL_VALIDATION_REL_PATH}: missing mandatory `0x07C5 => 0x10` in ec_write_clear_mask()"
+        ));
+    }
+
+    violations
+}
+
+fn parse_rust_const_u64(content: &str, const_name: &str) -> Option<u64> {
+    let needle = format!("const {const_name}:");
+    for raw in content.lines() {
+        let code = raw.split("//").next().unwrap_or("").trim();
+        if let Some(pos) = code.find(&needle) {
+            let after = &code[pos + needle.len()..];
+            let (_, rhs) = after.split_once('=')?;
+            let lit = rhs.trim().trim_end_matches(';').trim().replace('_', "");
+            if let Some(hex) = lit.strip_prefix("0x").or_else(|| lit.strip_prefix("0X")) {
+                return u64::from_str_radix(hex, 16).ok();
+            }
+            return lit.parse::<u64>().ok();
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1419,7 +2123,12 @@ pub fn allowed_cfg_all_test() {
         );
         let report = check_clock_hygiene(dir.path());
         assert!(!report.passed);
-        assert_eq!(report.violations.len(), 2, "expected .elapsed() + cfg(any(test,...)) violations, got: {:?}", report.violations);
+        assert_eq!(
+            report.violations.len(),
+            2,
+            "expected .elapsed() + cfg(any(test,...)) violations, got: {:?}",
+            report.violations
+        );
     }
 
     #[test]
@@ -1429,7 +2138,11 @@ pub fn allowed_cfg_all_test() {
         let report = check_no_sim_deps_in_prod_lock(dir.path());
         assert!(!report.passed);
         assert_eq!(report.packages_scanned, 0);
-        assert!(report.error.as_deref().unwrap_or("").contains("No [[package]]"));
+        assert!(report
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("No [[package]]"));
     }
 
     #[test]
@@ -1448,8 +2161,12 @@ pub fn allowed_cfg_all_test() {
         assert!(is_cfg_test_attribute("cfg(test)"));
         assert!(is_cfg_test_attribute("cfg(all(test, any(unix, windows)))"));
         assert!(is_cfg_test_attribute("cfg(any(test, all(unix, test)))"));
-        assert!(!is_cfg_test_attribute("cfg(all(not(all(unix, test)), unix))"));
-        assert!(!is_cfg_test_attribute("cfg(all(unix, feature = \"a,test,b\"))"));
+        assert!(!is_cfg_test_attribute(
+            "cfg(all(not(all(unix, test)), unix))"
+        ));
+        assert!(!is_cfg_test_attribute(
+            "cfg(all(unix, feature = \"a,test,b\"))"
+        ));
 
         let dir = TempDir::new().expect("tempdir");
         write_file(
@@ -1464,6 +2181,133 @@ pub fn f(c: char) {
         );
         let report = check_clock_hygiene(dir.path());
         assert!(!report.passed);
-        assert_eq!(report.violations.len(), 1, "UTF-8 char literal must not hide Instant::now()");
+        assert_eq!(
+            report.violations.len(),
+            1,
+            "UTF-8 char literal must not hide Instant::now()"
+        );
+    }
+
+    #[test]
+    fn phase2_safety_contract_isolation_accepts_clean_and_rejects_forbidden_deps() {
+        let dir = TempDir::new().expect("tempdir");
+        write_file(
+            dir.path(),
+            "tools/ucc-safety-contract/Cargo.toml",
+            r#"
+[package]
+name = "ucc-safety-contract"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+"#,
+        );
+        write_file(
+            dir.path(),
+            "tools/ucc-safety-contract/src/lib.rs",
+            "pub enum SafetySource { PhysicalLimit }\n",
+        );
+        let ok = check_safety_contract_isolation(dir.path());
+        assert!(ok.passed, "expected clean isolation: {:?}", ok);
+
+        write_file(
+            dir.path(),
+            "tools/ucc-safety-contract/Cargo.toml",
+            r#"
+[package]
+name = "ucc-safety-contract"
+version = "0.1.0"
+
+[dependencies]
+ucc-hardware = { path = "../../crates/ucc-hardware" }
+ucc-spec-gen = { path = "../ucc-spec-gen" }
+"#,
+        );
+        let bad = check_safety_contract_isolation(dir.path());
+        assert!(!bad.passed);
+        assert!(bad.violations.len() >= 2);
+    }
+
+    #[test]
+    fn phase2_safety_contract_citations_rejects_firmware_disassembly_and_empty_citation() {
+        let dir = TempDir::new().expect("tempdir");
+        write_file(
+            dir.path(),
+            "tools/ucc-safety-contract/src/lib.rs",
+            r#"
+pub enum SafetySource { PhysicalLimit, HilMeasurement, BoardviewPinout, PublicSpec }
+pub struct SafetyInvariant { pub source: SafetySource, pub citation: &'static str }
+pub const INV: SafetyInvariant = SafetyInvariant {
+    source: SafetySource::PhysicalLimit,
+    citation: "Intel Core Ultra 200HX Datasheet Vol.1 §5.2 TjMax=105C",
+};
+"#,
+        );
+        let ok = check_safety_contract_citations(dir.path());
+        assert!(ok.passed, "expected valid citations: {:?}", ok);
+
+        write_file(
+            dir.path(),
+            "tools/ucc-safety-contract/src/lib.rs",
+            r#"
+pub enum SafetySource { PhysicalLimit, FirmwareDisassembly }
+pub struct SafetyInvariant { pub source: SafetySource, pub citation: &'static str }
+pub const INV: SafetyInvariant = SafetyInvariant {
+    source: SafetySource::FirmwareDisassembly,
+    citation: "   ",
+};
+"#,
+        );
+        let bad = check_safety_contract_citations(dir.path());
+        assert!(!bad.passed);
+        assert!(bad
+            .violations
+            .iter()
+            .any(|v| v.contains("FirmwareDisassembly")));
+        assert!(bad
+            .violations
+            .iter()
+            .any(|v| v.contains("empty `citation`")));
+    }
+
+    #[test]
+    fn phase2_validation_gen_zero_diff_detects_single_byte_drift() {
+        assert!(
+            compare_validation_gen_bytes(b"pub const X: u8 = 1;\n", b"pub const X: u8 = 1;\n")
+                .is_ok()
+        );
+        let err =
+            compare_validation_gen_bytes(b"pub const X: u8 = 1;\n", b"pub const X: u8 = 2;\n")
+                .unwrap_err();
+        assert!(err.contains("byte offset 18"));
+    }
+
+    #[test]
+    fn phase2_kernel_validation_bounds_blocks_relaxed_limits() {
+        let live_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join(KERNEL_VALIDATION_REL_PATH);
+        let live = fs::read_to_string(&live_path).expect("read live validation.rs");
+        let ok = validate_kernel_validation_content(&live, KernelSafetyBounds::default());
+        assert!(
+            ok.is_empty(),
+            "live kernel validation.rs should pass bounds: {ok:?}"
+        );
+
+        // Relaxing PWBT ceiling or dropping 0x07C5 force-clear must fail closed.
+        let relaxed = live
+            .replace(
+                "UWCC_PWBT_MAX_WATTS: u32 = 2400;",
+                "UWCC_PWBT_MAX_WATTS: u32 = 3200;",
+            )
+            .replace("0x07C5 => 0x10,", "0x07C5 => 0x00,");
+        let bad = validate_kernel_validation_content(&relaxed, KernelSafetyBounds::default());
+        assert!(bad.iter().any(|v| v.contains("UWCC_PWBT_MAX_WATTS")));
+        assert!(bad.iter().any(|v| v.contains("0x07C5 => 0x10")));
     }
 }

@@ -286,8 +286,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
         }
+        "phase2-check" => {
+            let root = repo_root();
+            let report = arch_check::run_phase2_check(&root);
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            if !report.passed {
+                return Err(
+                    "phase2-check failed (one or more Phase 2 CI gates did not pass)".into(),
+                );
+            }
+        }
         _ => {
-            eprintln!("Usage: cargo xtask <dist [dir [bin-dir]]|install-runtime <dir> <bin-dir>|dist-cli|completions|manpages|build-fixtures|check-versions|release <ver> [--dry-run] [--tarball <path>|--sha256 <hex>]|import-offline|maintenance|capture-gallery|parser-check|arch-check|baseline-check>");
+            eprintln!("Usage: cargo xtask <dist [dir [bin-dir]]|install-runtime <dir> <bin-dir>|dist-cli|completions|manpages|build-fixtures|check-versions|release <ver> [--dry-run] [--tarball <path>|--sha256 <hex>]|import-offline|maintenance|capture-gallery|parser-check|arch-check|baseline-check|phase2-check>");
             std::process::exit(1);
         }
     }
