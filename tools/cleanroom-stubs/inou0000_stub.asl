@@ -3,8 +3,8 @@
  *
  * Public CI test fixture only: contains zero vendor firmware tables or OEM dumps.
  * Models ECRR, ECRW, SMRW (including WRBF 16-byte buffer requirement / AE_AML_BUFFER_LIMIT),
- * PWUP (levels 0..=7), _Qxx EC query dispatch (_Q10, _Q40, _Q66, _QA7, _QAB, _QAC, _QB0, _QC8),
- * and WMI command/event interfaces ABBC0F6F and ABBC0F72.
+ * PWUP (levels 0..=7), _Qxx EC query dispatch (_Q10, _Q11, _Q40, _Q66, _QA7, _QAB, _QAC,
+ * _QB0, _QC8), and WMI command/event interfaces ABBC0F6F and ABBC0F72.
  */
 
 Scope (\_SB)
@@ -18,7 +18,8 @@ Scope (\_SB)
         OperationRegion (XRAM, EmbeddedControl, 0x0400, 0x0C00)
         Field (XRAM, ByteAcc, Lock, Preserve)
         {
-            Offset (0x0032),
+            Offset (0x0031),
+            PWAP, 8,        /* 0x0431: mirrored applied PWUP level */
             WMIE, 8,        /* 0x0432: latched WMI event code */
             Offset (0x03C7),
             PWSR, 8         /* 0x07C7: BIT(1) LC boost, BIT(4:2) PWUP level */
@@ -99,12 +100,17 @@ Scope (\_SB)
             Return (RBUF)
         }
 
-        /* PWUP(Arg0: level 0..=7) -> applied level; updates 0x07C7 BIT(4:2) */
+        /* PWUP(Arg0: level 0..=7) -> applied level; updates 0x07C7 BIT(4:2) & 0x0431 */
         Method (PWUP, 1, Serialized)
         {
+            If (Arg0 > 0x07)
+            {
+                Return (0xFF)
+            }
             Local0 = (Arg0 & 0x07)
             PWLV = Local0
             PWSR = ((PWSR & 0xE3) | (Local0 << 2))
+            PWAP = Local0
             WMIE = 0xC2
             Notify (\_SB.WMID, 0xD0)
             Return (Local0)
@@ -112,6 +118,7 @@ Scope (\_SB)
 
         /* EC Query handlers (_Qxx) -> WMI ABBC0F72 */
         Method (_Q10, 0, NotSerialized) { WMIE = 0xAB; Notify (\_SB.WMID, 0xD0) }
+        Method (_Q11, 0, NotSerialized) { WMIE = 0xAE; Notify (\_SB.WMID, 0xD0) }
         Method (_Q40, 0, NotSerialized) { WMIE = 0xC2; Notify (\_SB.WMID, 0xD0) }
         Method (_Q66, 0, NotSerialized) { WMIE = 0xBB; Notify (\_SB.WMID, 0xD0) }
         Method (_QA7, 0, NotSerialized) { WMIE = 0xA7; Notify (\_SB.WMID, 0xD0) }
@@ -140,8 +147,7 @@ Scope (\_SB)
 
         Method (WMAA, 3, NotSerialized)
         {
-            WMIE = (Arg2 & 0xFF)
-            Return (WMIE)
+            Return (Arg2)
         }
 
         Method (_WED, 1, NotSerialized)

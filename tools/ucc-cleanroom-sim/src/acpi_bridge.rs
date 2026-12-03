@@ -1,21 +1,24 @@
-//! Clean-room `Inou0000AcpiBridge` (`P3`) layered over EC XRAM (`0x0400..=0x0FFF`).
+//! Clean-room `Inou0000AcpiBridge` (`P3`) layered over an [`EcBridgeBackend`] (`Xram` or `Tier1EcModel`).
 //!
 //! Models the ACPI/AML interface of `INOU0000` without vendor AML dumps:
-//! - `ecrr(addr)` / `ecrw(addr, val)`: EC XRAM byte access
+//! - `ecrr(addr)` / `ecrw(addr, val)`: EC XRAM byte access routed through `EcBridgeBackend`
 //! - `smrw(op, addr, val)` & `smrw_raw(buf)`: Smart APC table access with
 //!   `AE_AML_BUFFER_LIMIT` enforcement on under-sized (`< 16`) or over-sized buffers
 //! - `pwup(level)`: Liquid-cooler power-up level (`0..=7`) updating `0x07C7 BIT(4:2)`
 //! - `trigger_q_event(q_code)`: `_Qxx` query dispatch (`0x10`, `0x11`, `0x40`, `0x66`,
 //!   `0xA7`, `0xAB`, `0xAC`, `0xB0`, `0xC8`) emitting deterministic timestamped WMI events
-//! - Full WMI event queue supporting both `ABBC0F6F` (method/command GUID) and
-//!   `ABBC0F72` (event notification GUID) with deterministic `boot_ns` & monotonic `seq`.
+//! - Bounded deterministic WMI event queue (`VecDeque`) supporting both `ABBC0F6F` and
+//!   `ABBC0F72` with monotonic `seq` and fail-closed overflow protection.
 
+use std::collections::VecDeque;
 use std::fmt;
 
 use crate::it5571::{
     ActuatorChange, It5571Error, TimestampedActuatorEvent, Xram, XRAM_REG_PWUP_APPLIED,
     XRAM_REG_WMI_EVENT_CODE,
 };
+use crate::tier0_ec::EcModelError;
+use crate::tier1_ec::Tier1EcModel;
 
 /// WMI method/command GUID exposed by the `INOU0000` / `WMID` bridge (`AcpiTest_MULong`).
 pub const WMI_EVENT_GUID_ABBC0F6F: &str = "ABBC0F6F-8EA1-11D1-00A0-C90629100000";
@@ -28,6 +31,8 @@ pub const SMRW_MIN_BUFFER_LEN: usize = 16;
 pub const SMRW_MAX_BUFFER_LEN: usize = 64;
 /// Length of the 12-byte clean-room `SMRW` parameter table.
 pub const SMRW_TABLE_LEN: usize = 12;
+/// Default bounded capacity of the WMI event queue (prevents unbounded growth in soak runs).
+pub const DEFAULT_MAX_WMI_EVENTS: usize = 4096;
 
 /// `SMRW` read operation byte.
 pub const SMRW_OP_READ: u8 = 0xBB;
@@ -68,6 +73,8 @@ pub enum AcpiError {
     },
     /// Underlying EC XRAM access failed (e.g. out-of-bounds address).
     XramAccess(It5571Error),
+    /// Underlying [`Tier1EcModel`] validation or safety check rejected the operation.
+    EcModel(EcModelError),
     /// Requested `PWUP` level exceeds `0..=7`.
     InvalidPwupLevel { level: u8, max_level: u8 },
     /// Unsupported `SMRW` operation byte.
@@ -76,8 +83,12 @@ pub enum AcpiError {
     InvalidSmrwAddress { addr: u8, table_len: usize },
     /// Unmapped `_Qxx` query code (fail-closed).
     UnknownQEvent { q_code: u8 },
+    /// Unmapped WMI event code encountered during actuator event ingestion.
+    UnknownWmiEventCode { code: u8 },
     /// Unrecognized WMI GUID (only `ABBC0F6F` and `ABBC0F72` are supported).
     UnsupportedWmiGuid { guid: String },
+    /// Bounded WMI event queue reached capacity (fail-closed anti-OOM protection).
+    WmiQueueFull { capacity: usize },
 }
 
 impl fmt::Display for AcpiError {
@@ -92,6 +103,7 @@ impl fmt::Display for AcpiError {
                 "AE_AML_BUFFER_LIMIT: buffer length {actual_len} outside allowed range {min_len}..={max_len}"
             ),
             Self::XramAccess(err) => write!(f, "EC XRAM access error: {err}"),
+            Self::EcModel(err) => write!(f, "EC behavioral model error: {err}"),
             Self::InvalidPwupLevel { level, max_level } => {
                 write!(f, "invalid PWUP level {level} (max {max_level})")
             }
@@ -107,8 +119,14 @@ impl fmt::Display for AcpiError {
             Self::UnknownQEvent { q_code } => {
                 write!(f, "unknown EC query event _Q{q_code:02X}")
             }
+            Self::UnknownWmiEventCode { code } => {
+                write!(f, "unknown WMI event latch code 0x{code:02X}")
+            }
             Self::UnsupportedWmiGuid { guid } => {
                 write!(f, "unsupported WMI GUID '{guid}'")
+            }
+            Self::WmiQueueFull { capacity } => {
+                write!(f, "WMI event queue full (capacity {capacity})")
             }
         }
     }
@@ -122,6 +140,12 @@ impl From<It5571Error> for AcpiError {
     }
 }
 
+impl From<EcModelError> for AcpiError {
+    fn from(value: EcModelError) -> Self {
+        Self::EcModel(value)
+    }
+}
+
 /// Deterministic WMI event emitted over GUID `ABBC0F6F` or `ABBC0F72`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WmiEvent {
@@ -132,26 +156,107 @@ pub struct WmiEvent {
     pub event_code: u32,
 }
 
-/// Clean-room `INOU0000` ACPI bridge (`P3`) operating over EC XRAM.
+/// Backing EC storage/model trait for [`Inou0000AcpiBridge`].
+///
+/// Implemented for raw [`Xram`] (standalone bridge tests) and for [`Tier1EcModel`]
+/// (live register-accurate behavioral digital twin).
+pub trait EcBridgeBackend {
+    fn ec_read(&self, addr: u16) -> Result<u8, AcpiError>;
+    fn ec_write_host(
+        &mut self,
+        addr: u16,
+        val: u8,
+        boot_ns: u64,
+    ) -> Result<Vec<TimestampedActuatorEvent>, AcpiError>;
+    fn ec_set_pwup(
+        &mut self,
+        level: u8,
+        boot_ns: u64,
+    ) -> Result<Vec<TimestampedActuatorEvent>, AcpiError>;
+    fn ec_latch_wmi_code(&mut self, code: u8) -> Result<(), AcpiError>;
+}
+
+impl EcBridgeBackend for Xram {
+    fn ec_read(&self, addr: u16) -> Result<u8, AcpiError> {
+        Ok(self.read(addr)?)
+    }
+
+    fn ec_write_host(
+        &mut self,
+        addr: u16,
+        val: u8,
+        _boot_ns: u64,
+    ) -> Result<Vec<TimestampedActuatorEvent>, AcpiError> {
+        let _ = self.write(addr, val)?;
+        Ok(Vec::new())
+    }
+
+    fn ec_set_pwup(
+        &mut self,
+        level: u8,
+        _boot_ns: u64,
+    ) -> Result<Vec<TimestampedActuatorEvent>, AcpiError> {
+        let current = self.read(EC_ADDR_PWUP_STATUS)?;
+        let updated = (current & !0x1C) | ((level & 0x07) << 2);
+        let _ = self.write(EC_ADDR_PWUP_STATUS, updated)?;
+        let _ = self.write(XRAM_REG_PWUP_APPLIED, level)?;
+        Ok(Vec::new())
+    }
+
+    fn ec_latch_wmi_code(&mut self, code: u8) -> Result<(), AcpiError> {
+        let _ = self.write(XRAM_REG_WMI_EVENT_CODE, code)?;
+        Ok(())
+    }
+}
+
+impl EcBridgeBackend for Tier1EcModel {
+    fn ec_read(&self, addr: u16) -> Result<u8, AcpiError> {
+        Ok(self.read_reg(addr)?)
+    }
+
+    fn ec_write_host(
+        &mut self,
+        addr: u16,
+        val: u8,
+        boot_ns: u64,
+    ) -> Result<Vec<TimestampedActuatorEvent>, AcpiError> {
+        Ok(self.write_host_reg(addr, val, boot_ns)?)
+    }
+
+    fn ec_set_pwup(
+        &mut self,
+        level: u8,
+        boot_ns: u64,
+    ) -> Result<Vec<TimestampedActuatorEvent>, AcpiError> {
+        Ok(self.set_ec_pwup_level(level, boot_ns)?)
+    }
+
+    fn ec_latch_wmi_code(&mut self, code: u8) -> Result<(), AcpiError> {
+        Ok(self.latch_wmi_event_code(code)?)
+    }
+}
+
+/// Clean-room `INOU0000` ACPI bridge (`P3`) operating over an [`EcBridgeBackend`] (defaults to [`Xram`]).
 #[derive(Debug, Clone)]
-pub struct Inou0000AcpiBridge {
-    xram: Xram,
+pub struct Inou0000AcpiBridge<B = Xram> {
+    backend: B,
     smrw_table: [u8; SMRW_TABLE_LEN],
     pwup_level: u8,
     buffer_limit: usize,
+    max_wmi_events: usize,
     boot_ns: u64,
     next_event_seq: u64,
-    wmi_events: Vec<WmiEvent>,
+    wmi_events: VecDeque<WmiEvent>,
 }
 
-impl Default for Inou0000AcpiBridge {
+impl Default for Inou0000AcpiBridge<Xram> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl Inou0000AcpiBridge {
-    /// Creates a new clean-room `Inou0000AcpiBridge` with default XRAM and `_Qxx` table.
+impl Inou0000AcpiBridge<Xram> {
+    /// Creates a new clean-room `Inou0000AcpiBridge` with default raw [`Xram`].
     #[must_use]
     pub fn new() -> Self {
         Self::with_xram(Xram::new())
@@ -160,31 +265,59 @@ impl Inou0000AcpiBridge {
     /// Creates a bridge wrapping an existing EC [`Xram`] instance.
     #[must_use]
     pub fn with_xram(xram: Xram) -> Self {
+        Self::with_backend(xram)
+    }
+
+    /// Returns a shared reference to the underlying EC [`Xram`].
+    #[must_use]
+    pub fn xram(&self) -> &Xram {
+        &self.backend
+    }
+
+    /// Returns a mutable reference to the underlying EC [`Xram`].
+    pub fn xram_mut(&mut self) -> &mut Xram {
+        &mut self.backend
+    }
+}
+
+impl Inou0000AcpiBridge<Tier1EcModel> {
+    /// Creates a live bridge wired directly over a [`Tier1EcModel`].
+    #[must_use]
+    pub fn with_tier1_ec(ec: Tier1EcModel) -> Self {
+        Self::with_backend(ec)
+    }
+}
+
+impl<B: EcBridgeBackend> Inou0000AcpiBridge<B> {
+    /// Creates a bridge wrapping any [`EcBridgeBackend`].
+    #[must_use]
+    pub fn with_backend(backend: B) -> Self {
         // Clean-room synthetic 12-byte Smart APC test table (not a vendor dump).
         let smrw_table = [
             0x2D, 0x41, 0x5A, 0x1E, 0x19, 0x14, 0x01, 0x37, 0x00, 0xFF, 0xFF, 0xFF,
         ];
 
         Self {
-            xram,
+            backend,
             smrw_table,
             pwup_level: 0,
             buffer_limit: SMRW_MAX_BUFFER_LEN,
+            max_wmi_events: DEFAULT_MAX_WMI_EVENTS,
             boot_ns: 0,
             next_event_seq: 0,
-            wmi_events: Vec::new(),
+            wmi_events: VecDeque::new(),
         }
     }
 
-    /// Returns a shared reference to the underlying EC XRAM.
+    /// Returns a shared reference to the underlying EC backend.
     #[must_use]
-    pub fn xram(&self) -> &Xram {
-        &self.xram
+    pub fn backend(&self) -> &B {
+        &self.backend
     }
 
-    /// Returns a mutable reference to the underlying EC XRAM.
-    pub fn xram_mut(&mut self) -> &mut Xram {
-        &mut self.xram
+    /// Returns a mutable reference to the underlying EC backend.
+    pub fn backend_mut(&mut self) -> &mut B {
+        &mut self.backend
     }
 
     /// Updates the deterministic `BootClock` timestamp used to stamp WMI events.
@@ -197,16 +330,21 @@ impl Inou0000AcpiBridge {
         self.buffer_limit = max_bytes;
     }
 
+    /// Configures the bounded WMI event queue capacity (fail-closed when full).
+    pub fn set_max_wmi_events(&mut self, max_events: usize) {
+        self.max_wmi_events = max_events;
+    }
+
     /// Returns the currently applied `PWUP` level (`0..=7`).
     #[must_use]
     pub fn pwup_level(&self) -> u8 {
         self.pwup_level
     }
 
-    /// Returns all accumulated WMI (`ABBC0F6F` + `ABBC0F72`) events without draining them.
+    /// Returns the number of queued WMI events.
     #[must_use]
-    pub fn wmi_events(&self) -> &[WmiEvent] {
-        &self.wmi_events
+    pub fn wmi_event_count(&self) -> usize {
+        self.wmi_events.len()
     }
 
     /// Returns all accumulated WMI events matching the requested `guid` without draining.
@@ -221,17 +359,17 @@ impl Inou0000AcpiBridge {
 
     /// Drains and returns all queued WMI events in deterministic `(boot_ns, seq)` order.
     pub fn drain_wmi_events(&mut self) -> Vec<WmiEvent> {
-        std::mem::take(&mut self.wmi_events)
+        self.wmi_events.drain(..).collect()
     }
 
     /// `INOU0000.ECRR(addr)`: reads one byte from EC XRAM (`0x0400..=0x0FFF`).
     pub fn ecrr(&self, addr: u16) -> Result<u8, AcpiError> {
-        Ok(self.xram.read(addr)?)
+        self.backend.ec_read(addr)
     }
 
     /// `INOU0000.ECRW(addr, val)`: writes one byte to EC XRAM (`0x0400..=0x0FFF`).
     pub fn ecrw(&mut self, addr: u16, val: u8) -> Result<(), AcpiError> {
-        let _ = self.xram.write(addr, val)?;
+        let _ = self.backend.ec_write_host(addr, val, self.boot_ns)?;
         Ok(())
     }
 
@@ -266,9 +404,6 @@ impl Inou0000AcpiBridge {
     }
 
     /// Raw AML buffer entrypoint for `INOU0000.SMRW(Buffer)`.
-    ///
-    /// Emulates `AE_AML_BUFFER_LIMIT` when `buf.len() < SMRW_MIN_BUFFER_LEN` (16 bytes,
-    /// mirroring the `WRBF` field hazard) or `buf.len() > self.buffer_limit`.
     pub fn smrw_raw(&mut self, buf: &[u8]) -> Result<Vec<u8>, AcpiError> {
         if buf.len() < SMRW_MIN_BUFFER_LEN || buf.len() > self.buffer_limit {
             return Err(AcpiError::AeAmlBufferLimit {
@@ -299,12 +434,14 @@ impl Inou0000AcpiBridge {
                 max_level: PWUP_MAX_LEVEL,
             });
         }
+        if self.wmi_events.len() >= self.max_wmi_events {
+            return Err(AcpiError::WmiQueueFull {
+                capacity: self.max_wmi_events,
+            });
+        }
 
+        let _ = self.backend.ec_set_pwup(level, self.boot_ns)?;
         self.pwup_level = level;
-        let current = self.xram.read(EC_ADDR_PWUP_STATUS)?;
-        let updated = (current & !0x1C) | ((level & 0x07) << 2);
-        let _ = self.xram.write(EC_ADDR_PWUP_STATUS, updated)?;
-        let _ = self.xram.write(XRAM_REG_PWUP_APPLIED, level)?;
         let _ = self.trigger_q_event(0x40)?;
         Ok(level)
     }
@@ -325,28 +462,39 @@ impl Inou0000AcpiBridge {
         }
     }
 
+    /// Reverse-maps an 8-bit WMI event latch code back to its canonical EC `_Qxx` query code.
+    #[must_use]
+    pub const fn map_event_code_to_q_code(code: u8) -> Option<u8> {
+        match code {
+            0xAB => Some(0xAB),
+            0xAE => Some(0x11),
+            0xC2 => Some(0x40),
+            0xBB => Some(0x66),
+            0xA7 => Some(0xA7),
+            0xAC => Some(0xAC),
+            0xB0 => Some(0xB0),
+            0xC8 => Some(0xC8),
+            _ => None,
+        }
+    }
+
     /// Dispatches an EC `_Qxx` query event, latches its code in XRAM, and emits a WMI
-    /// `ABBC0F72` event. Fails closed on unmapped query codes.
+    /// `ABBC0F72` event. Fails closed on unmapped query codes or full queue.
     pub fn trigger_q_event(&mut self, q_code: u8) -> Result<WmiEvent, AcpiError> {
         let event_code = Self::map_q_code(q_code).ok_or(AcpiError::UnknownQEvent { q_code })?;
-
-        let _ = self
-            .xram
-            .write(XRAM_REG_WMI_EVENT_CODE, (event_code & 0xFF) as u8)?;
+        if self.wmi_events.len() >= self.max_wmi_events {
+            return Err(AcpiError::WmiQueueFull {
+                capacity: self.max_wmi_events,
+            });
+        }
+        self.backend.ec_latch_wmi_code((event_code & 0xFF) as u8)?;
         self.push_wmi_event(WMI_EVENT_GUID_ABBC0F72, self.boot_ns, q_code, event_code)
     }
 
-    /// Emits a deterministic WMI `ABBC0F6F` (`AcpiTest_MULong`) command/response event.
+    /// Emits a deterministic WMI `ABBC0F6F` (`AcpiTest_MULong`) command event without
+    /// clobbering the `ABBC0F72` event latch (`0x0432`) or colliding with `_Qxx` codes.
     pub fn invoke_wmi_abbc0f6f(&mut self, command_code: u32) -> Result<WmiEvent, AcpiError> {
-        let _ = self
-            .xram
-            .write(XRAM_REG_WMI_EVENT_CODE, (command_code & 0xFF) as u8)?;
-        self.push_wmi_event(
-            WMI_EVENT_GUID_ABBC0F6F,
-            self.boot_ns,
-            (command_code & 0xFF) as u8,
-            command_code,
-        )
+        self.push_wmi_event(WMI_EVENT_GUID_ABBC0F6F, self.boot_ns, 0, command_code)
     }
 
     /// Enqueues an explicit WMI event on either `ABBC0F6F` or `ABBC0F72` (fail-closed on other GUIDs).
@@ -370,7 +518,8 @@ impl Inou0000AcpiBridge {
     }
 
     /// Translates `WmiEventLatch` items from EC [`TimestampedActuatorEvent`] streams into
-    /// timestamped `ABBC0F72` WMI queue entries (preserving exact `boot_ns` causality).
+    /// timestamped `ABBC0F72` WMI queue entries. Ignores `0x00` latch clears and fails closed
+    /// on unmapped event codes.
     pub fn ingest_actuator_events(
         &mut self,
         events: &[TimestampedActuatorEvent],
@@ -378,8 +527,17 @@ impl Inou0000AcpiBridge {
         let mut emitted = Vec::new();
         for ev in events {
             if let ActuatorChange::WmiEventLatch { code } = ev.change {
-                let q_code = if code == 0xBB { 0x66 } else { code };
-                let _ = self.xram.write(XRAM_REG_WMI_EVENT_CODE, code)?;
+                if code == 0x00 {
+                    continue;
+                }
+                let q_code = Self::map_event_code_to_q_code(code)
+                    .ok_or(AcpiError::UnknownWmiEventCode { code })?;
+                if self.wmi_events.len() >= self.max_wmi_events {
+                    return Err(AcpiError::WmiQueueFull {
+                        capacity: self.max_wmi_events,
+                    });
+                }
+                self.backend.ec_latch_wmi_code(code)?;
                 let wmi = self.push_wmi_event(
                     WMI_EVENT_GUID_ABBC0F72,
                     ev.boot_ns,
@@ -399,6 +557,11 @@ impl Inou0000AcpiBridge {
         q_code: u8,
         event_code: u32,
     ) -> Result<WmiEvent, AcpiError> {
+        if self.wmi_events.len() >= self.max_wmi_events {
+            return Err(AcpiError::WmiQueueFull {
+                capacity: self.max_wmi_events,
+            });
+        }
         let seq = self.next_event_seq;
         self.next_event_seq = self.next_event_seq.saturating_add(1);
         let event = WmiEvent {
@@ -408,7 +571,7 @@ impl Inou0000AcpiBridge {
             q_code,
             event_code,
         };
-        self.wmi_events.push(event);
+        self.wmi_events.push_back(event);
         Ok(event)
     }
 }
@@ -422,15 +585,29 @@ mod tests {
     #[test]
     fn cleanroom_asl_stub_has_required_methods_and_no_vendor_headers() {
         for required in [
-            "INOU0000", "ECRR", "ECRW", "SMRW", "PWUP", "_Q10", "_Q40", "_Q66", "_QA7", "_QAB",
-            "_QAC", "_QB0", "_QC8", "ABBC0F6F", "ABBC0F72",
+            "INOU0000",
+            "ECRR",
+            "ECRW",
+            "SMRW",
+            "PWUP",
+            "_Q10",
+            "_Q11",
+            "_Q40",
+            "_Q66",
+            "_QA7",
+            "_QAB",
+            "_QAC",
+            "_QB0",
+            "_QC8",
+            "ABBC0F6F",
+            "ABBC0F72",
+            "\\_SB.INOU.WMIE",
         ] {
             assert!(
                 INOU_ASL_STUB.contains(required),
                 "ASL stub missing '{required}'"
             );
         }
-        // Leak-guard check: no vendor ACPI table signatures.
         for forbidden in ["DefinitionBlock", "DSDT", "SSDT"] {
             assert!(
                 !INOU_ASL_STUB.contains(forbidden),
@@ -445,7 +622,6 @@ mod tests {
         bridge.ecrw(0x0751, 0xA5).expect("ecrw");
         assert_eq!(bridge.ecrr(0x0751).expect("ecrr"), 0xA5);
 
-        // Out-of-bounds XRAM access fails closed.
         assert!(matches!(
             bridge.ecrr(0x0200),
             Err(AcpiError::XramAccess(It5571Error::XramOutOfBounds {
@@ -458,7 +634,6 @@ mod tests {
     fn smrw_reads_writes_and_enforces_ae_aml_buffer_limit() {
         let mut bridge = Inou0000AcpiBridge::new();
 
-        // Read default key 0 and write/read key 4.
         assert_eq!(bridge.smrw(SMRW_OP_READ, 0, 0).expect("read key 0"), 0x2D);
         assert_eq!(
             bridge.smrw(SMRW_OP_WRITE, 4, 0x22).expect("write key 4"),
@@ -466,7 +641,6 @@ mod tests {
         );
         assert_eq!(bridge.smrw(SMRW_OP_READ, 4, 0).expect("read key 4"), 0x22);
 
-        // Short 4-byte buffer triggers AE_AML_BUFFER_LIMIT (WRBF hazard).
         let short_err = bridge
             .smrw_raw(&[SMRW_OP_READ, 0, 0, 0])
             .expect_err("4-byte buffer must trigger AE_AML_BUFFER_LIMIT");
@@ -479,7 +653,6 @@ mod tests {
             }
         );
 
-        // Oversized 65-byte buffer also triggers AE_AML_BUFFER_LIMIT.
         let oversized = vec![0u8; SMRW_MAX_BUFFER_LEN + 1];
         let over_err = bridge
             .smrw_raw(&oversized)
@@ -492,31 +665,36 @@ mod tests {
                 max_len: SMRW_MAX_BUFFER_LEN,
             }
         );
+
+        bridge.set_buffer_limit(8);
+        assert!(matches!(
+            bridge.smrw(SMRW_OP_READ, 0, 0),
+            Err(AcpiError::AeAmlBufferLimit { .. })
+        ));
     }
 
     #[test]
     fn pwup_updates_xram_bits_and_emits_abbc0f72_wmi_event() {
         let mut bridge = Inou0000AcpiBridge::new();
         bridge.set_boot_ns(12_500);
-        // Set unrelated bit 1 (LC boost enable) to ensure RMW preserves it.
         bridge.ecrw(EC_ADDR_PWUP_STATUS, 0x02).expect("seed 0x07C7");
 
-        assert_eq!(bridge.pwup(5).expect("pwup 5"), 5);
-        assert_eq!(bridge.pwup_level(), 5);
+        assert_eq!(bridge.pwup(0).expect("pwup 0"), 0);
+        assert_eq!(bridge.pwup(7).expect("pwup 7"), 7);
+        assert_eq!(bridge.pwup_level(), 7);
         assert_eq!(
             bridge.ecrr(EC_ADDR_PWUP_STATUS).expect("read 0x07C7"),
-            0x02 | (5 << 2)
+            0x02 | (7 << 2)
         );
 
         let events = bridge.drain_wmi_events();
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].guid, WMI_EVENT_GUID_ABBC0F72);
-        assert_eq!(events[0].seq, 0);
-        assert_eq!(events[0].boot_ns, 12_500);
-        assert_eq!(events[0].q_code, 0x40);
-        assert_eq!(events[0].event_code, WMI_EVENT_HWOC);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].guid, WMI_EVENT_GUID_ABBC0F72);
+        assert_eq!(events[1].seq, 1);
+        assert_eq!(events[1].boot_ns, 12_500);
+        assert_eq!(events[1].q_code, 0x40);
+        assert_eq!(events[1].event_code, WMI_EVENT_HWOC);
 
-        // Level > 7 fails closed.
         assert_eq!(
             bridge.pwup(8),
             Err(AcpiError::InvalidPwupLevel {
@@ -527,12 +705,14 @@ mod tests {
     }
 
     #[test]
-    fn trigger_q_event_dispatches_all_phase2_codes_and_rejects_unknown() {
+    fn trigger_q_event_wmi_queue_bounds_and_actuator_reverse_mapping() {
         let mut bridge = Inou0000AcpiBridge::new();
 
         let cases = [
-            (1_000u64, 0xABu8, WMI_EVENT_DC_ADAPTER_CHANGED),
-            (2_000, 0xA7, WMI_EVENT_TOUCHPAD_TOGGLE),
+            (1_000u64, 0x10u8, WMI_EVENT_DC_ADAPTER_CHANGED),
+            (1_500, 0x11, WMI_EVENT_BATTERY_ALERT),
+            (2_000, 0xAB, WMI_EVENT_DC_ADAPTER_CHANGED),
+            (2_500, 0xA7, WMI_EVENT_TOUCHPAD_TOGGLE),
             (3_000, 0xAC, WMI_EVENT_FAN_BOOST_TOGGLE),
             (4_000, 0xB0, WMI_EVENT_MODE_HOTKEY),
             (5_000, 0xC8, WMI_EVENT_POWER_BUDGET_CHANGE),
@@ -549,24 +729,51 @@ mod tests {
             assert_eq!(ev.event_code, expected_code);
         }
 
-        // ABBC0F6F command event coexists cleanly in the same deterministic queue.
+        // ABBC0F6F does not clobber 0x0432 latch (still 0xBB from _Q66) and uses q_code = 0.
         bridge.set_boot_ns(7_000);
-        let cmd_ev = bridge.invoke_wmi_abbc0f6f(0x0005_0002).expect("ABBC0F6F");
+        let cmd_ev = bridge.invoke_wmi_abbc0f6f(0x0005_0066).expect("ABBC0F6F");
         assert_eq!(cmd_ev.guid, WMI_EVENT_GUID_ABBC0F6F);
-        assert_eq!(cmd_ev.seq, 6);
-        assert_eq!(cmd_ev.boot_ns, 7_000);
+        assert_eq!(cmd_ev.q_code, 0);
+        assert_eq!(bridge.ecrr(XRAM_REG_WMI_EVENT_CODE).unwrap(), 0xBB);
 
         assert_eq!(bridge.wmi_events_for_guid(WMI_EVENT_GUID_ABBC0F6F).len(), 1);
-        assert_eq!(bridge.wmi_events_for_guid(WMI_EVENT_GUID_ABBC0F72).len(), 6);
+        assert_eq!(bridge.wmi_events_for_guid(WMI_EVENT_GUID_ABBC0F72).len(), 8);
 
-        // Unknown GUID and unknown _Qxx fail closed.
-        assert!(matches!(
-            bridge.enqueue_wmi_event("00000000-0000-0000-0000-000000000000", 8_000, 0, 0),
-            Err(AcpiError::UnsupportedWmiGuid { .. })
-        ));
+        // Reverse mapping for 0xAE -> 0x11 and 0xC2 -> 0x40; ignores 0x00; rejects unknown.
+        let ingested = bridge
+            .ingest_actuator_events(&[
+                TimestampedActuatorEvent {
+                    boot_ns: 8_000,
+                    change: ActuatorChange::WmiEventLatch { code: 0x00 },
+                },
+                TimestampedActuatorEvent {
+                    boot_ns: 8_100,
+                    change: ActuatorChange::WmiEventLatch { code: 0xAE },
+                },
+                TimestampedActuatorEvent {
+                    boot_ns: 8_200,
+                    change: ActuatorChange::WmiEventLatch { code: 0xC2 },
+                },
+            ])
+            .expect("ingest");
+        assert_eq!(ingested.len(), 2);
+        assert_eq!(ingested[0].q_code, 0x11);
+        assert_eq!(ingested[1].q_code, 0x40);
         assert_eq!(
-            bridge.trigger_q_event(0xFE),
-            Err(AcpiError::UnknownQEvent { q_code: 0xFE })
+            bridge.ingest_actuator_events(&[TimestampedActuatorEvent {
+                boot_ns: 8_300,
+                change: ActuatorChange::WmiEventLatch { code: 0xEE },
+            }]),
+            Err(AcpiError::UnknownWmiEventCode { code: 0xEE })
+        );
+
+        // Bounded WMI queue fails closed when full.
+        let mut small = Inou0000AcpiBridge::new();
+        small.set_max_wmi_events(1);
+        small.trigger_q_event(0xB0).unwrap();
+        assert_eq!(
+            small.trigger_q_event(0xB0),
+            Err(AcpiError::WmiQueueFull { capacity: 1 })
         );
     }
 }

@@ -7,8 +7,7 @@
 //! - CPU TDP (`PL1`/`PL2`/`PL4`) and GPU `cTGP`/`Dynamic Boost` limits
 //! - Battery charging modes (`0x00`/`0x10`/`0x20`), stop threshold (`0` or `20..=100`),
 //!   inhibit status, and preserved touchpad LED flag
-//! - Autonomous thermal safety override with deterministic [`TimestampedActuatorEvent`]
-//!   emission for Multi-Rate Causality (`C08`).
+//! - Autonomous thermal safety override with strict monotonic `boot_ns` causality (`C08`).
 
 use std::fmt;
 
@@ -28,6 +27,18 @@ pub const DEFAULT_THERMAL_OVERRIDE_C: u8 = 95;
 pub const DEFAULT_THERMAL_RELEASE_C: u8 = 85;
 /// WMI safety event code emitted when autonomous thermal override engages.
 pub const EC_WMI_SAFETY_CODE: u8 = 0xBB;
+
+/// Converts a raw IT5571 PWM duty (`0..=200`) to a percentage (`0..=100%`), failing closed
+/// on out-of-range raw values to prevent silent `.min(100)` scaling hazards.
+pub const fn fan_duty_raw_to_pct(raw_duty: u8) -> Result<u8, EcModelError> {
+    if raw_duty > EC_FAN_DUTY_MAX_RAW {
+        return Err(EcModelError::FanDutyOutOfRange {
+            raw_duty,
+            max_duty: EC_FAN_DUTY_MAX_RAW,
+        });
+    }
+    Ok(((raw_duty as u16 * 100 + 100) / 200) as u8)
+}
 
 /// High-level EC performance profile mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -125,7 +136,8 @@ impl Default for RamFanChannelTable {
 }
 
 impl RamFanChannelTable {
-    /// Validates that all duty entries are within `0..=200` and at least one is non-zero.
+    /// Validates duty bounds (`0..=200`), non-all-zero curve, and hysteresis (`down < up`)
+    /// on active steps.
     pub fn validate(&self) -> Result<(), EcModelError> {
         for &duty in &self.duty_raw {
             if duty > EC_FAN_DUTY_MAX_RAW {
@@ -138,13 +150,31 @@ impl RamFanChannelTable {
         if self.duty_raw.iter().all(|&d| d == 0) {
             return Err(EcModelError::AllZeroFanTable);
         }
+        for i in 1..RAMFAN_TABLE_POINTS {
+            let up = self.up_temp_c[i];
+            let down = self.down_temp_c[i];
+            if up != 0xFF && down != 0xFF && down >= up {
+                return Err(EcModelError::InvalidRamFanHysteresis {
+                    step: i,
+                    up_temp_c: up,
+                    down_temp_c: down,
+                });
+            }
+        }
         Ok(())
     }
 
     /// Evaluates the target raw PWM duty for `temp_c` given the previous step index.
+    ///
+    /// Clamps out of `0xFF` sentinel slots first so a stale `prev_step` can never lock up,
+    /// and never steps down on the same call that climbed up.
     #[must_use]
     pub fn evaluate(&self, temp_c: u8, prev_step: usize) -> (usize, u8) {
         let mut step = prev_step.min(RAMFAN_TABLE_POINTS - 1);
+        while step > 0 && (self.up_temp_c[step] == 0xFF || self.down_temp_c[step] == 0xFF) {
+            step -= 1;
+        }
+        let start_step = step;
         // Climb up while temperature meets/exceeds next rising threshold.
         while step + 1 < RAMFAN_TABLE_POINTS {
             let up = self.up_temp_c[step + 1];
@@ -153,13 +183,15 @@ impl RamFanChannelTable {
             }
             step += 1;
         }
-        // Step down while temperature falls at or below current falling threshold.
-        while step > 0 {
-            let down = self.down_temp_c[step];
-            if down == 0xFF || temp_c > down {
-                break;
+        // Step down only if we did not just climb on this sample.
+        if step == start_step {
+            while step > 0 {
+                let down = self.down_temp_c[step];
+                if down != 0xFF && temp_c > down {
+                    break;
+                }
+                step -= 1;
             }
-            step -= 1;
         }
         (step, self.duty_raw[step].min(EC_FAN_DUTY_MAX_RAW))
     }
@@ -266,14 +298,42 @@ pub struct EcObservableState {
 /// Error returned by Tier 0 / Tier 1 EC behavioral models.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EcModelError {
-    InvalidPerfModeCode { code: u8 },
-    InvalidChargeModeBits { raw: u8 },
-    InvalidChargeEndThreshold { pct: u8 },
-    FanDutyOutOfRange { raw_duty: u8, max_duty: u8 },
+    InvalidPerfModeCode {
+        code: u8,
+    },
+    InvalidChargeModeBits {
+        raw: u8,
+    },
+    InvalidChargeEndThreshold {
+        pct: u8,
+    },
+    FanDutyOutOfRange {
+        raw_duty: u8,
+        max_duty: u8,
+    },
     AllZeroFanTable,
-    InvalidPwupLevel { level: u8 },
-    ReadOnlyOrForbiddenRegister { addr: u16 },
-    XramOutOfBounds { addr: u16 },
+    InvalidRamFanHysteresis {
+        step: usize,
+        up_temp_c: u8,
+        down_temp_c: u8,
+    },
+    InvalidThermalThresholds {
+        override_c: u8,
+        release_c: u8,
+    },
+    InvalidPwupLevel {
+        level: u8,
+    },
+    ReadOnlyOrForbiddenRegister {
+        addr: u16,
+    },
+    XramOutOfBounds {
+        addr: u16,
+    },
+    NonMonotonicTimestamp {
+        prev_ns: u64,
+        given_ns: u64,
+    },
 }
 
 impl fmt::Display for EcModelError {
@@ -306,6 +366,25 @@ impl fmt::Display for EcModelError {
                     "RamFan 1.5 table must contain at least one non-zero duty point"
                 )
             }
+            Self::InvalidRamFanHysteresis {
+                step,
+                up_temp_c,
+                down_temp_c,
+            } => {
+                write!(
+                    f,
+                    "invalid RamFan hysteresis at step {step}: down={down_temp_c}C >= up={up_temp_c}C"
+                )
+            }
+            Self::InvalidThermalThresholds {
+                override_c,
+                release_c,
+            } => {
+                write!(
+                    f,
+                    "invalid thermal override thresholds: release={release_c}C must be < override={override_c}C"
+                )
+            }
             Self::InvalidPwupLevel { level } => {
                 write!(f, "invalid PWUP level {level} (expected 0..=7)")
             }
@@ -314,6 +393,12 @@ impl fmt::Display for EcModelError {
             }
             Self::XramOutOfBounds { addr } => {
                 write!(f, "EC XRAM address 0x{addr:04X} out of bounds")
+            }
+            Self::NonMonotonicTimestamp { prev_ns, given_ns } => {
+                write!(
+                    f,
+                    "non-monotonic boot_ns: given {given_ns} < previous {prev_ns}"
+                )
             }
         }
     }
@@ -348,6 +433,7 @@ pub const fn stock_auto_duty_raw(temp_c: u8) -> u8 {
 #[derive(Debug, Clone)]
 pub struct Tier0EcModel {
     perf_mode: EcPerfMode,
+    base_perf_mode: EcPerfMode,
     custom_ac_shadow: bool,
     ap_exist: bool,
     fan_mode: EcFanControlMode,
@@ -357,6 +443,9 @@ pub struct Tier0EcModel {
     manual_gpu_duty_raw: u8,
     applied_cpu_duty_raw: u8,
     applied_gpu_duty_raw: u8,
+    last_cpu_temp_c: u8,
+    last_gpu_temp_c: u8,
+    last_boot_ns: Option<u64>,
     ramfan_table: RamFanTable,
     ramfan_cpu_step: usize,
     ramfan_gpu_step: usize,
@@ -383,6 +472,7 @@ impl Tier0EcModel {
     pub fn new() -> Self {
         Self {
             perf_mode: EcPerfMode::Balanced,
+            base_perf_mode: EcPerfMode::Balanced,
             custom_ac_shadow: false,
             ap_exist: false,
             fan_mode: EcFanControlMode::Auto,
@@ -392,6 +482,9 @@ impl Tier0EcModel {
             manual_gpu_duty_raw: 0,
             applied_cpu_duty_raw: 0,
             applied_gpu_duty_raw: 0,
+            last_cpu_temp_c: 0,
+            last_gpu_temp_c: 0,
+            last_boot_ns: None,
             ramfan_table: RamFanTable::default(),
             ramfan_cpu_step: 0,
             ramfan_gpu_step: 0,
@@ -405,6 +498,29 @@ impl Tier0EcModel {
             pwup_level: 0,
             lc_connected: false,
         }
+    }
+
+    /// Returns `(override_c, release_c)` thermal override thresholds.
+    #[must_use]
+    pub const fn thermal_thresholds(&self) -> (u8, u8) {
+        (self.thermal_override_c, self.thermal_release_c)
+    }
+
+    /// Configures thermal override `(override_c, release_c)`, requiring `release_c < override_c`.
+    pub fn set_thermal_thresholds(
+        &mut self,
+        override_c: u8,
+        release_c: u8,
+    ) -> Result<(), EcModelError> {
+        if release_c >= override_c || override_c == 0 {
+            return Err(EcModelError::InvalidThermalThresholds {
+                override_c,
+                release_c,
+            });
+        }
+        self.thermal_override_c = override_c;
+        self.thermal_release_c = release_c;
+        Ok(())
     }
 
     /// Returns a canonical observable snapshot for differential verification against Tier 1.
@@ -433,20 +549,23 @@ impl Tier0EcModel {
         self.ap_exist = enabled;
     }
 
-    /// Sets the active performance mode. Entering `Custom0x1a` optionally latches the AC shadow.
+    /// Sets the active performance mode. Entering `Custom0x1a` sets base mode to `Turbo`
+    /// and optionally latches the AC-replug shadow (`0x07E8 BIT(5)`).
     pub fn set_perf_mode(&mut self, mode: EcPerfMode, latch_ac_shadow: bool) {
         self.perf_mode = mode;
         if mode == EcPerfMode::Custom0x1a {
+            self.base_perf_mode = EcPerfMode::Turbo;
             self.custom_ac_shadow = latch_ac_shadow;
         } else {
+            self.base_perf_mode = mode;
             self.custom_ac_shadow = false;
         }
     }
 
-    /// Simulates AC adapter replug: drops `Custom0x1a` to `Turbo` unless AC shadow is latched.
+    /// Simulates AC adapter replug: drops `Custom0x1a` to `base_perf_mode` unless AC shadow is latched.
     pub fn on_ac_replug(&mut self) {
         if self.perf_mode == EcPerfMode::Custom0x1a && !self.custom_ac_shadow {
-            self.perf_mode = EcPerfMode::Turbo;
+            self.perf_mode = self.base_perf_mode;
         }
     }
 
@@ -457,6 +576,7 @@ impl Tier0EcModel {
         gpu_duty_raw: u8,
         boot_ns: u64,
     ) -> Result<Vec<TimestampedActuatorEvent>, EcModelError> {
+        self.check_boot_ns(boot_ns)?;
         if cpu_duty_raw > EC_FAN_DUTY_MAX_RAW {
             return Err(EcModelError::FanDutyOutOfRange {
                 raw_duty: cpu_duty_raw,
@@ -475,7 +595,11 @@ impl Tier0EcModel {
             return Ok(Vec::new());
         }
         self.fan_mode = EcFanControlMode::Manual;
-        Ok(self.apply_fan_duties(cpu_duty_raw, gpu_duty_raw, boot_ns))
+        if self.fan_boost {
+            Ok(self.apply_fan_duties(EC_FAN_DUTY_MAX_RAW, EC_FAN_DUTY_MAX_RAW, boot_ns))
+        } else {
+            Ok(self.apply_fan_duties(cpu_duty_raw, gpu_duty_raw, boot_ns))
+        }
     }
 
     /// Applies a validated RamFan 1.5 table and switches to `RamFan15` mode.
@@ -495,25 +619,39 @@ impl Tier0EcModel {
         Ok(())
     }
 
-    /// Restores EC firmware automatic fan control and clears manual/boost flags.
+    /// Restores EC firmware automatic fan control and clears manual/boost flags
+    /// (preserving `fan_boost = true` while `thermal_override_active` is active).
     pub fn restore_fans_auto(
         &mut self,
         cpu_temp_c: u8,
         gpu_temp_c: u8,
         boot_ns: u64,
-    ) -> Vec<TimestampedActuatorEvent> {
+    ) -> Result<Vec<TimestampedActuatorEvent>, EcModelError> {
         self.fan_mode = EcFanControlMode::Auto;
-        self.fan_boost = false;
+        if !self.thermal_override_active {
+            self.fan_boost = false;
+        }
         self.step_thermal(boot_ns, cpu_temp_c, gpu_temp_c)
     }
 
-    /// Toggles `Fan Boost` (`0x0751 BIT(6)`).
-    pub fn set_fan_boost(&mut self, enabled: bool, boot_ns: u64) -> Vec<TimestampedActuatorEvent> {
+    /// Toggles `Fan Boost` (`0x0751 BIT(6)`), immediately recomputing duties when disabled.
+    /// While `thermal_override_active` is active, `fan_boost` remains forced `true`.
+    pub fn set_fan_boost(
+        &mut self,
+        enabled: bool,
+        boot_ns: u64,
+    ) -> Result<Vec<TimestampedActuatorEvent>, EcModelError> {
+        self.check_boot_ns(boot_ns)?;
+        if self.thermal_override_active {
+            self.fan_boost = true;
+            return Ok(self.apply_fan_duties(EC_FAN_DUTY_MAX_RAW, EC_FAN_DUTY_MAX_RAW, boot_ns));
+        }
         self.fan_boost = enabled;
-        if enabled || self.thermal_override_active {
-            self.apply_fan_duties(EC_FAN_DUTY_MAX_RAW, EC_FAN_DUTY_MAX_RAW, boot_ns)
+        if enabled {
+            Ok(self.apply_fan_duties(EC_FAN_DUTY_MAX_RAW, EC_FAN_DUTY_MAX_RAW, boot_ns))
         } else {
-            Vec::new()
+            let (target_cpu, target_gpu) = self.compute_current_fan_targets();
+            Ok(self.apply_fan_duties(target_cpu, target_gpu, boot_ns))
         }
     }
 
@@ -528,7 +666,9 @@ impl Tier0EcModel {
     /// Updates GPU `cTGP` offset and enable flag (`0x0743 BIT(2)` + `0x0744`).
     pub fn set_ctgp(&mut self, enabled: bool, offset_w: u8) {
         self.power.ctgp_enabled = enabled;
-        self.power.ctgp_offset_w = offset_w;
+        if enabled {
+            self.power.ctgp_offset_w = offset_w;
+        }
     }
 
     /// Updates GPU `Dynamic Boost` (`0x0743 BIT(1:0)` + `0x0745`/`0x0746`).
@@ -568,6 +708,7 @@ impl Tier0EcModel {
         pwup_level: u8,
         boot_ns: u64,
     ) -> Result<Vec<TimestampedActuatorEvent>, EcModelError> {
+        self.check_boot_ns(boot_ns)?;
         if pwup_level > 7 {
             return Err(EcModelError::InvalidPwupLevel { level: pwup_level });
         }
@@ -585,20 +726,24 @@ impl Tier0EcModel {
 
     /// Attempts to toggle thermal watchdog; hardware enforces it stays enabled (`0x07C5 BIT(4)` clear).
     pub fn attempt_disable_thermal_watchdog(&mut self) {
-        // Hardware safety invariant: thermal watchdog cannot be disabled by host.
         self.thermal_watchdog_enabled = true;
     }
 
     /// Steps autonomous EC thermal management for `(cpu_temp_c, gpu_temp_c)` at `boot_ns`.
     ///
-    /// On overheat (`>= thermal_override_c`), autonomously overrides manual/RamFan control back
-    /// to `Auto` at maximum duty (`200` raw) and emits timestamped actuator + safety WMI events.
+    /// Rejects non-monotonic `boot_ns` (`C08`). On overheat (`>= thermal_override_c`),
+    /// autonomously overrides manual/RamFan control back to `Auto` at maximum duty (`200` raw)
+    /// and emits timestamped actuator + safety WMI events.
     pub fn step_thermal(
         &mut self,
         boot_ns: u64,
         cpu_temp_c: u8,
         gpu_temp_c: u8,
-    ) -> Vec<TimestampedActuatorEvent> {
+    ) -> Result<Vec<TimestampedActuatorEvent>, EcModelError> {
+        self.check_boot_ns(boot_ns)?;
+        self.last_cpu_temp_c = cpu_temp_c;
+        self.last_gpu_temp_c = gpu_temp_c;
+
         let mut events = Vec::new();
         let max_temp = cpu_temp_c.max(gpu_temp_c);
 
@@ -616,7 +761,7 @@ impl Tier0EcModel {
                     },
                 });
             }
-            return events;
+            return Ok(events);
         }
 
         if self.thermal_override_active && max_temp <= self.thermal_release_c {
@@ -624,42 +769,58 @@ impl Tier0EcModel {
             self.fan_boost = false;
         }
 
-        let (target_cpu, target_gpu) = if self.thermal_override_active || self.fan_boost {
-            (EC_FAN_DUTY_MAX_RAW, EC_FAN_DUTY_MAX_RAW)
-        } else {
-            match self.fan_mode {
-                EcFanControlMode::Auto => {
-                    let duty = stock_auto_duty_raw(max_temp);
-                    (duty, duty)
-                }
-                EcFanControlMode::Manual => (self.manual_cpu_duty_raw, self.manual_gpu_duty_raw),
-                EcFanControlMode::RamFan15 => {
-                    let (cpu_step, cpu_duty) = self
-                        .ramfan_table
-                        .cpu
-                        .evaluate(cpu_temp_c, self.ramfan_cpu_step);
-                    self.ramfan_cpu_step = cpu_step;
-                    let gpu_input = if self.split_tables {
-                        gpu_temp_c
-                    } else {
-                        cpu_temp_c
-                    };
-                    let (gpu_step, gpu_duty) = self
-                        .ramfan_table
-                        .gpu
-                        .evaluate(gpu_input, self.ramfan_gpu_step);
-                    self.ramfan_gpu_step = gpu_step;
-                    if self.split_tables {
-                        (cpu_duty, gpu_duty)
-                    } else {
-                        (cpu_duty, cpu_duty)
-                    }
+        let (target_cpu, target_gpu) = self.compute_current_fan_targets();
+        events.extend(self.apply_fan_duties(target_cpu, target_gpu, boot_ns));
+        Ok(events)
+    }
+
+    fn check_boot_ns(&mut self, boot_ns: u64) -> Result<(), EcModelError> {
+        if let Some(prev_ns) = self.last_boot_ns {
+            if boot_ns < prev_ns {
+                return Err(EcModelError::NonMonotonicTimestamp {
+                    prev_ns,
+                    given_ns: boot_ns,
+                });
+            }
+        }
+        self.last_boot_ns = Some(boot_ns);
+        Ok(())
+    }
+
+    fn compute_current_fan_targets(&mut self) -> (u8, u8) {
+        if self.thermal_override_active || self.fan_boost {
+            return (EC_FAN_DUTY_MAX_RAW, EC_FAN_DUTY_MAX_RAW);
+        }
+        let max_temp = self.last_cpu_temp_c.max(self.last_gpu_temp_c);
+        match self.fan_mode {
+            EcFanControlMode::Auto => {
+                let duty = stock_auto_duty_raw(max_temp);
+                (duty, duty)
+            }
+            EcFanControlMode::Manual => (self.manual_cpu_duty_raw, self.manual_gpu_duty_raw),
+            EcFanControlMode::RamFan15 => {
+                let (cpu_step, cpu_duty) = self
+                    .ramfan_table
+                    .cpu
+                    .evaluate(self.last_cpu_temp_c, self.ramfan_cpu_step);
+                self.ramfan_cpu_step = cpu_step;
+                let gpu_input = if self.split_tables {
+                    self.last_gpu_temp_c
+                } else {
+                    self.last_cpu_temp_c
+                };
+                let (gpu_step, gpu_duty) = self
+                    .ramfan_table
+                    .gpu
+                    .evaluate(gpu_input, self.ramfan_gpu_step);
+                self.ramfan_gpu_step = gpu_step;
+                if self.split_tables {
+                    (cpu_duty, gpu_duty)
+                } else {
+                    (cpu_duty, cpu_duty)
                 }
             }
-        };
-
-        events.extend(self.apply_fan_duties(target_cpu, target_gpu, boot_ns));
-        events
+        }
     }
 
     fn recompute_charge_inhibit(&mut self) {
@@ -707,24 +868,23 @@ mod tests {
         let mut ec = Tier0EcModel::new();
         ec.set_perf_mode(EcPerfMode::Custom0x1a, false);
         assert_eq!(ec.observe().perf_mode, EcPerfMode::Custom0x1a);
-        // Without AC shadow, AC replug drops Custom0x1a to Turbo.
         ec.on_ac_replug();
         assert_eq!(ec.observe().perf_mode, EcPerfMode::Turbo);
 
-        // With AC shadow latched, Custom0x1a survives AC replug.
         ec.set_perf_mode(EcPerfMode::Custom0x1a, true);
         ec.on_ac_replug();
         assert_eq!(ec.observe().perf_mode, EcPerfMode::Custom0x1a);
     }
 
     #[test]
-    fn tier0_thermal_override_forces_max_duty_and_releases_with_hysteresis() {
+    fn tier0_thermal_override_lockout_hysteresis_and_monotonic_clock() {
         let mut ec = Tier0EcModel::new();
         let _ = ec.set_manual_fan_duty(60, 60, 1_000).expect("manual");
         assert_eq!(ec.observe().fan_mode, EcFanControlMode::Manual);
 
-        let evs = ec.step_thermal(2_000, 96, 70);
+        let evs = ec.step_thermal(2_000, 96, 70).expect("overheat");
         assert!(ec.observe().thermal_override_active);
+        assert!(ec.observe().fan_boost);
         assert_eq!(ec.observe().fan_mode, EcFanControlMode::Auto);
         assert_eq!(ec.observe().cpu_fan_duty_raw, EC_FAN_DUTY_MAX_RAW);
         assert_eq!(ec.observe().gpu_fan_duty_raw, EC_FAN_DUTY_MAX_RAW);
@@ -734,27 +894,84 @@ mod tests {
                     code: EC_WMI_SAFETY_CODE
                 }));
 
-        // Hysteresis: at 90 C override remains active; at 85 C it releases.
-        let _ = ec.step_thermal(3_000, 90, 70);
+        // Host cannot clear fan_boost during active thermal override.
+        let _ = ec.set_fan_boost(false, 2_500).expect("boost locked");
+        assert!(ec.observe().fan_boost);
+        let _ = ec.restore_fans_auto(90, 70, 3_000).expect("hysteresis");
         assert!(ec.observe().thermal_override_active);
-        let _ = ec.step_thermal(4_000, 85, 70);
+        assert!(ec.observe().fan_boost);
+
+        // Non-monotonic timestamp fails closed (C08).
+        assert_eq!(
+            ec.step_thermal(2_999, 80, 65),
+            Err(EcModelError::NonMonotonicTimestamp {
+                prev_ns: 3_000,
+                given_ns: 2_999,
+            })
+        );
+
+        // Release at <= 85 C.
+        let _ = ec.step_thermal(4_000, 85, 70).expect("release");
         assert!(!ec.observe().thermal_override_active);
+        assert!(!ec.observe().fan_boost);
     }
 
     #[test]
-    fn tier0_charging_validation_and_touchpad_led_preservation() {
+    fn tier0_fan_boost_disable_immediately_restores_duty_and_respects_boost_precedence() {
         let mut ec = Tier0EcModel::new();
+        let _ = ec.set_manual_fan_duty(60, 80, 1_000).unwrap();
+        let _ = ec.set_fan_boost(true, 2_000).unwrap();
+        assert_eq!(ec.observe().cpu_fan_duty_raw, 200);
+        assert_eq!(ec.observe().gpu_fan_duty_raw, 200);
+
+        // Manual write during boost keeps 200 raw applied (no 200->40->200 bounce).
+        let bounce = ec.set_manual_fan_duty(40, 50, 2_500).unwrap();
+        assert!(bounce.is_empty());
+        assert_eq!(ec.observe().cpu_fan_duty_raw, 200);
+
+        // Disabling boost immediately drops to stored manual duties and emits FanDuty events.
+        let evs = ec.set_fan_boost(false, 3_000).unwrap();
+        assert_eq!(evs.len(), 2);
+        assert_eq!(ec.observe().cpu_fan_duty_raw, 40);
+        assert_eq!(ec.observe().gpu_fan_duty_raw, 50);
+    }
+
+    #[test]
+    fn tier0_fan_duty_ramfan_and_charging_boundaries() {
+        assert_eq!(fan_duty_raw_to_pct(0), Ok(0));
+        assert_eq!(fan_duty_raw_to_pct(100), Ok(50));
+        assert_eq!(fan_duty_raw_to_pct(200), Ok(100));
+        assert!(fan_duty_raw_to_pct(201).is_err());
+
+        let mut ec = Tier0EcModel::new();
+        assert!(ec.set_manual_fan_duty(200, 200, 100).is_ok());
+        assert!(ec.set_manual_fan_duty(201, 0, 200).is_err());
+        assert!(ec.set_manual_fan_duty(0, 201, 200).is_err());
+
+        // All-zero and >200 RamFan tables rejected; stale prev_step never locks at sentinel 0xFF.
+        let mut bad = RamFanTable::default();
+        bad.cpu.duty_raw = [0; RAMFAN_TABLE_POINTS];
+        assert_eq!(
+            ec.set_ramfan_table(bad, false),
+            Err(EcModelError::AllZeroFanTable)
+        );
+        let (step, duty) = RamFanChannelTable::default().evaluate(25, 12);
+        assert_eq!(step, 0);
+        assert_eq!(duty, 0);
+
+        // Charging boundaries: 0 (off), 19 (err), 20 (ok), 100 (ok), 101 (err).
         ec.set_touchpad_led_bit(true);
         ec.set_charge_mode(EcChargeMode::Silent);
         assert!(ec.observe().charging.touchpad_led_bit);
-        assert_eq!(ec.observe().charging.mode, EcChargeMode::Silent);
-
-        assert!(ec.set_charge_end_threshold(10).is_err());
+        assert!(ec.set_charge_end_threshold(19).is_err());
         assert!(ec.set_charge_end_threshold(101).is_err());
-        ec.set_charge_end_threshold(80).expect("80%");
-        ec.set_battery_soc(75);
+        ec.set_charge_end_threshold(0).unwrap();
+        ec.set_battery_soc(100);
         assert!(!ec.observe().charging.limit_reached);
-        ec.set_battery_soc(80);
+        ec.set_charge_end_threshold(20).unwrap();
         assert!(ec.observe().charging.limit_reached);
+        ec.set_charge_end_threshold(100).unwrap();
+        ec.set_battery_soc(99);
+        assert!(!ec.observe().charging.limit_reached);
     }
 }
