@@ -310,3 +310,18 @@ fn deadman_disabled_when_api_version_mismatches() {
         Err(PlatformError::Unsupported(_))
     ));
 }
+
+#[test]
+fn deadman_timeout_zero_requests_kernel_default() {
+    let transport = MockUwccTransport::new();
+    transport
+        .claim_fan_owner(1, 0)
+        .expect("timeout_ms == 0 must be accepted as kernel default (15000 ms)");
+    transport
+        .send_fan_heartbeat(1, 1, 0)
+        .expect("heartbeat with timeout_ms == 0 must be accepted");
+    assert!(matches!(
+        transport.claim_fan_owner(2, 1),
+        Err(PlatformError::InvalidArgument(_))
+    ));
+}

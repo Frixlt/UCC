@@ -580,12 +580,13 @@ def check_repo_consistency(
     plan_path = repo_root / PLAN_REL
     plan_text = plan_path.read_text(encoding="utf-8")
     errors.extend(check_dod_arithmetic(plan_text))
-    for extra_rel in (
+    v11_architecture_docs = (
         "docs/rust/execution/decisions/ADR-15a-clock-boot-id-and-execution-ports.md",
         "docs/rust/execution/decisions/ADR-15b-sim-runtime-numerics-and-world-snapshot.md",
         "docs/rust/execution/decisions/ADR-16-kernel-deadman-switch-and-os-isolation.md",
         "docs/architecture/PHASE_0B_FEASIBILITY_REPORT.md",
-    ):
+    )
+    for extra_rel in v11_architecture_docs:
         extra_path = repo_root / extra_rel
         if not extra_path.is_file():
             errors.append(f"Missing required v1.1 architecture doc: `{extra_rel}`.")
@@ -643,14 +644,9 @@ def check_repo_consistency(
     # 4. Verify all gate IDs referenced in Master Plan, Migration Plan & v1.1 ADRs/Feasibility exist in FINAL_ROADMAP.md
     errors.extend(check_doc_gate_references(plan_path, valid_gates, PLAN_REL))
     errors.extend(check_doc_gate_references(repo_root / MIGRATION_REL, valid_gates, MIGRATION_REL))
-    for v11_rel in (
-        "docs/rust/execution/decisions/ADR-15a-cleanroom-ec-firmware-and-sim-boundary.md",
-        "docs/rust/execution/decisions/ADR-15b-sim-runtime-numerics-and-world-snapshot.md",
-        "docs/rust/execution/decisions/ADR-16-kernel-deadman-switch-and-os-isolation.md",
-        "docs/architecture/PHASE_0B_FEASIBILITY_REPORT.md",
-    ):
+    for v11_rel in v11_architecture_docs:
         v11_path = repo_root / v11_rel
-        if v11_path.exists():
+        if v11_path.is_file():
             errors.extend(check_doc_gate_references(v11_path, valid_gates, v11_rel))
 
     # 5. Check live D-Bus method/signal parity across Master Plan, M16 plan, and Migration Plan

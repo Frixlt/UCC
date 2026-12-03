@@ -152,6 +152,12 @@ fn windows_wmi_backend_reads_and_writes_ec_within_bounds() {
             Err(PlatformError::Unsupported(_))
         ));
     }
+    let curve = ucc_hardware::uwcc::RamFanCurve::balanced_default();
+    assert!(matches!(
+        backend.apply_ramfan_curve(&curve),
+        Err(PlatformError::Unsupported(msg))
+            if msg == ucc_hardware::windows_wmi::WINDOWS_PREVIEW_FAN_FAIL_CLOSED_MSG
+    ));
     assert_eq!(transport.ops().len(), ops_before_fan_writes);
     assert_eq!(transport.get_reg(ec_reg::FAN_MANUAL_MODE), None);
     assert_eq!(transport.get_reg(ec_reg::CPU_FAN_DUTY), None);
@@ -600,6 +606,10 @@ fn windows_wmi_backend_unavailable_transport_fail_closed() {
     // All writes must fail closed with PlatformError::Unavailable.
     assert!(matches!(
         backend.set_fan_speed_percent(0, 50),
+        Err(PlatformError::Unavailable)
+    ));
+    assert!(matches!(
+        backend.apply_ramfan_curve(&ucc_hardware::uwcc::RamFanCurve::balanced_default()),
         Err(PlatformError::Unavailable)
     ));
     assert!(matches!(

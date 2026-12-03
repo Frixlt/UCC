@@ -203,19 +203,63 @@ fn has_clock_hygiene_marker(lines: &[&str], line_num: usize) -> bool {
     false
 }
 
-fn is_cfg_test_attribute(attr_body: &str) -> bool {
-    let compact: String = attr_body.chars().filter(|c| !c.is_whitespace()).collect();
-    if compact == "cfg(test)" {
-        return true;
-    }
-    // Only `cfg(all(..., test, ...))` guarantees test-only compilation;
-    // `cfg(any(test, ...))` compiles in non-test builds and must NOT be skipped.
-    if let Some(inner) = compact.strip_prefix("cfg(all(").and_then(|s| s.strip_suffix("))")) {
-        if !inner.contains("any(") {
-            return inner.split(',').any(|part| part == "test");
+fn split_top_level_args(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut escape = false;
+    let mut start = 0usize;
+    for (idx, b) in s.bytes().enumerate() {
+        if in_str {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                parts.push(&s[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
         }
     }
+    if start < s.len() {
+        parts.push(&s[start..]);
+    }
+    parts
+}
+
+fn is_cfg_pred_test_only(pred: &str) -> bool {
+    if pred == "test" {
+        return true;
+    }
+    if let Some(inner) = pred.strip_prefix("all(").and_then(|s| s.strip_suffix(')')) {
+        return split_top_level_args(inner)
+            .into_iter()
+            .any(is_cfg_pred_test_only);
+    }
+    if let Some(inner) = pred.strip_prefix("any(").and_then(|s| s.strip_suffix(')')) {
+        let args = split_top_level_args(inner);
+        return !args.is_empty() && args.into_iter().all(is_cfg_pred_test_only);
+    }
+    // Never treat `not(...)` or unknown predicates as test-only.
     false
+}
+
+fn is_cfg_test_attribute(attr_body: &str) -> bool {
+    let compact: String = attr_body.chars().filter(|c| !c.is_whitespace()).collect();
+    compact
+        .strip_prefix("cfg(")
+        .and_then(|s| s.strip_suffix(')'))
+        .is_some_and(is_cfg_pred_test_only)
 }
 
 fn skip_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
@@ -373,8 +417,13 @@ fn scan_rust_source_for_instant_now(
                     i += 1;
                 }
                 continue;
-            } else if i + 2 < len && bytes[i + 2] == b'\'' {
-                i += 3;
+            } else if let Some(ch) = content.get(i + 1..).and_then(|s| s.chars().next()) {
+                let end_quote = i + 1 + ch.len_utf8();
+                if ch != '\'' && ch != '\n' && end_quote < len && bytes[end_quote] == b'\'' {
+                    i = end_quote + 1;
+                    continue;
+                }
+                i += 1;
                 continue;
             }
             i += 1;
@@ -446,8 +495,13 @@ fn scan_rust_source_for_instant_now(
                             if i < len && bytes[i] == b'\'' {
                                 i += 1;
                             }
-                        } else if i + 2 < len && bytes[i + 2] == b'\'' {
-                            i += 3;
+                        } else if let Some(ch) = content.get(i + 1..).and_then(|s| s.chars().next()) {
+                            let end_quote = i + 1 + ch.len_utf8();
+                            if ch != '\'' && ch != '\n' && end_quote < len && bytes[end_quote] == b'\'' {
+                                i = end_quote + 1;
+                            } else {
+                                i += 1;
+                            }
                         } else {
                             i += 1;
                         }
@@ -1387,5 +1441,29 @@ pub fn allowed_cfg_all_test() {
         let errs = validate_perf_baseline_schema(&val);
         assert!(errs.iter().any(|e| e.contains("pss_kib")));
         assert!(errs.iter().any(|e| e.contains("max_idle_cpu_pct")));
+    }
+
+    #[test]
+    fn clock_hygiene_handles_nested_cfg_and_utf8_char_literals() {
+        assert!(is_cfg_test_attribute("cfg(test)"));
+        assert!(is_cfg_test_attribute("cfg(all(test, any(unix, windows)))"));
+        assert!(is_cfg_test_attribute("cfg(any(test, all(unix, test)))"));
+        assert!(!is_cfg_test_attribute("cfg(all(not(all(unix, test)), unix))"));
+        assert!(!is_cfg_test_attribute("cfg(all(unix, feature = \"a,test,b\"))"));
+
+        let dir = TempDir::new().expect("tempdir");
+        write_file(
+            dir.path(),
+            "crates/ucc-hardware/src/utf8_sample.rs",
+            r#"
+pub fn f(c: char) {
+    let _ = matches!(c, 'é' | '"' | '—' | '🦀');
+    let _ = std::time::Instant::now();
+}
+"#,
+        );
+        let report = check_clock_hygiene(dir.path());
+        assert!(!report.passed);
+        assert_eq!(report.violations.len(), 1, "UTF-8 char literal must not hide Instant::now()");
     }
 }

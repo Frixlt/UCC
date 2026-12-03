@@ -140,6 +140,7 @@ pub enum IoctlError {
 }
 
 /// Validate that an ioctl request belongs to the canonical Tuxedo IO read_i32 requests.
+#[cfg(unix)]
 const fn is_valid_tuxedo_read_i32(request: u64) -> bool {
     matches!(
         request,
@@ -174,6 +175,7 @@ const fn is_valid_tuxedo_read_i32(request: u64) -> bool {
 }
 
 /// Validate that an ioctl request belongs to the canonical Tuxedo IO write_i32 requests.
+#[cfg(unix)]
 const fn is_valid_tuxedo_write_i32(request: u64) -> bool {
     matches!(
         request,
@@ -195,11 +197,13 @@ const fn is_valid_tuxedo_write_i32(request: u64) -> bool {
 }
 
 /// Validate that an ioctl request belongs to the canonical Tuxedo IO call_none requests.
+#[cfg(unix)]
 const fn is_valid_tuxedo_call_none(request: u64) -> bool {
     matches!(request, requests::W_UW_FANAUTO)
 }
 
 /// Validate that an ioctl request belongs to the canonical Tuxedo IO read_str requests.
+#[cfg(unix)]
 const fn is_valid_tuxedo_read_str(request: u64) -> bool {
     matches!(
         request,

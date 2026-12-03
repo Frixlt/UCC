@@ -3,7 +3,6 @@
 //! Fan profiles, failsafe fan ticks, water cooler protocol & BlueZ GATT loop (`ISSUE-01`, `ISSUE-02`, `ISSUE-24`).
 
 use super::{DbusSignalEvent, LiveUccdBackend};
-use ucc_hardware::traits::Clock;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -1955,7 +1954,7 @@ pub async fn run_water_cooler_ble_loop(
                     }
                     active_session = Some(sess);
                     disconnect_since = None;
-                    connect_since.get_or_insert_with(|| ucc_hardware::traits::RealClock.now());
+                    connect_since.get_or_insert_with(|| backend.clock.now());
                     last_conn_check = None;
                     last_ble_write_done = None;
                     had_activity = true;
@@ -1987,7 +1986,7 @@ pub async fn run_water_cooler_ble_loop(
                 backend.lock_mutex(&backend.cooler_controller).state() == CoolerState::Connected;
             let confirmed_connected = backend.water_cooler_connected.load(Ordering::SeqCst);
             let need_conn_check = !confirmed_connected
-                || last_conn_check.is_none_or(|t| ucc_hardware::traits::RealClock.elapsed_since(t) >= BLE_CONN_CHECK_INTERVAL);
+                || last_conn_check.is_none_or(|t| backend.clock.elapsed_since(t) >= BLE_CONN_CHECK_INTERVAL);
             let session_connected = if controller_connected {
                 if need_conn_check {
                     let connected = match active_session.as_ref() {
@@ -1995,7 +1994,7 @@ pub async fn run_water_cooler_ble_loop(
                         None => false,
                     };
                     if connected {
-                        last_conn_check = Some(ucc_hardware::traits::RealClock.now());
+                        last_conn_check = Some(backend.clock.now());
                     }
                     connected
                 } else {
@@ -2020,13 +2019,13 @@ pub async fn run_water_cooler_ble_loop(
                 connect_since = None;
                 last_conn_check = None;
                 last_ble_write_done = None;
-                disconnect_since.get_or_insert_with(|| ucc_hardware::traits::RealClock.now());
+                disconnect_since.get_or_insert_with(|| backend.clock.now());
                 backend
                     .lock_mutex(&backend.cooler_controller)
                     .on_disconnected();
             } else {
                 if let Some(since) = connect_since {
-                    if ucc_hardware::traits::RealClock.elapsed_since(since) >= WC_CONNECT_DEBOUNCE
+                    if backend.clock.elapsed_since(since) >= WC_CONNECT_DEBOUNCE
                         && !backend.water_cooler_connected.swap(true, Ordering::SeqCst)
                     {
                         sync_wc_pwup_blocking(&backend, true).await;
@@ -2058,7 +2057,7 @@ pub async fn run_water_cooler_ble_loop(
                     for pkt in packets {
                         if let Some(prev_done) = last_ble_write_done {
                             let wait =
-                                ucc_hardware::BLE_WRITE_GAP.saturating_sub(ucc_hardware::traits::RealClock.elapsed_since(prev_done));
+                                ucc_hardware::BLE_WRITE_GAP.saturating_sub(backend.clock.elapsed_since(prev_done));
                             if !wait.is_zero() {
                                 tokio::select! {
                                     biased;
@@ -2082,7 +2081,7 @@ pub async fn run_water_cooler_ble_loop(
                             failed = true;
                             break;
                         }
-                        let done_at = ucc_hardware::traits::RealClock.now();
+                        let done_at = backend.clock.now();
                         last_ble_write_done = Some(done_at);
                         last_conn_check = Some(done_at);
                     }
@@ -2098,7 +2097,7 @@ pub async fn run_water_cooler_ble_loop(
                     connect_since = None;
                     last_conn_check = None;
                     last_ble_write_done = None;
-                    disconnect_since.get_or_insert_with(|| ucc_hardware::traits::RealClock.now());
+                    disconnect_since.get_or_insert_with(|| backend.clock.now());
                     backend
                         .lock_mutex(&backend.cooler_controller)
                         .on_disconnected();
@@ -2109,7 +2108,7 @@ pub async fn run_water_cooler_ble_loop(
         }
 
         if let Some(since) = disconnect_since {
-            if ucc_hardware::traits::RealClock.elapsed_since(since) >= WC_DISCONNECT_DEBOUNCE
+            if backend.clock.elapsed_since(since) >= WC_DISCONNECT_DEBOUNCE
                 && backend.water_cooler_connected.swap(false, Ordering::SeqCst)
             {
                 sync_wc_pwup_blocking(&backend, false).await;
@@ -2126,9 +2125,9 @@ pub async fn run_water_cooler_ble_loop(
             if active_session.is_some() {
                 let cooler = backend.lock_mutex(&backend.cooler_controller);
                 if cooler.pending_len() > 0 {
-                    let flush_delay = cooler.next_flush_delay_at(ucc_hardware::traits::RealClock.now());
+                    let flush_delay = cooler.next_flush_delay_at(backend.clock.now());
                     let gap_delay = last_ble_write_done
-                        .map(|t| ucc_hardware::BLE_WRITE_GAP.saturating_sub(ucc_hardware::traits::RealClock.elapsed_since(t)))
+                        .map(|t| ucc_hardware::BLE_WRITE_GAP.saturating_sub(backend.clock.elapsed_since(t)))
                         .unwrap_or(Duration::ZERO);
                     flush_delay.max(gap_delay).min(base)
                 } else {

@@ -596,7 +596,9 @@ static void uwcc_deadman_trigger_restore_nonblocking(bool only_if_idle)
 	}
 
 	spin_lock(&uwcc_deadman_lock);
-	if (uwcc_deadman.restore_epoch == epoch && !uwcc_deadman.shutting_down)
+	if (uwcc_deadman.restore_pending &&
+	    uwcc_deadman.restore_epoch == epoch &&
+	    !uwcc_deadman.shutting_down)
 		mod_delayed_work(system_wq, &uwcc_deadman_work, 0);
 	spin_unlock(&uwcc_deadman_lock);
 }
@@ -631,6 +633,42 @@ static void uwcc_deadman_trigger_restore_bounded(unsigned int max_retries)
 			msleep(10);
 	}
 	uwcc_deadman_trigger_restore_nonblocking(false);
+}
+
+/*
+ * Caller MUST hold `uwcc_deadman_lock`.
+ * Re-arms `uwcc_deadman_work` for the active lease deadline whenever a shared
+ * workqueue run completes `restore_pending` (or exits early) while a lease is
+ * armed, preventing silent timer disarm.
+ */
+static void uwcc_deadman_rearm_if_armed_locked(void)
+{
+	ktime_t now;
+	s64 rem_ms;
+
+	if (!uwcc_deadman.armed || uwcc_deadman.tripped ||
+	    uwcc_deadman.restore_pending || uwcc_deadman.shutting_down)
+		return;
+
+	now = ktime_get_boottime();
+	if (ktime_before(now, uwcc_deadman.deadline)) {
+		rem_ms = ktime_ms_delta(uwcc_deadman.deadline, now);
+		if (rem_ms < 1)
+			rem_ms = 1;
+		uwcc_deadman.scheduled_deadline = uwcc_deadman.deadline;
+		mod_delayed_work(system_wq, &uwcc_deadman_work,
+				 msecs_to_jiffies((unsigned long)rem_ms));
+	} else {
+		/* Deadline already elapsed while restore was running -> trip immediately. */
+		uwcc_deadman.owner_ctx = NULL;
+		uwcc_deadman.armed = false;
+		uwcc_deadman.tripped = true;
+		uwcc_deadman.restore_pending = true;
+		uwcc_deadman.restore_only_if_idle = false;
+		uwcc_deadman.backoff_step = 0;
+		uwcc_deadman.restore_epoch++;
+		mod_delayed_work(system_wq, &uwcc_deadman_work, 0);
+	}
 }
 
 static void uwcc_deadman_work_fn(struct work_struct *work)
@@ -702,6 +740,9 @@ static void uwcc_deadman_work_fn(struct work_struct *work)
 
 	if (!do_restore) {
 		mutex_unlock(&uwcc_ec_lock);
+		spin_lock(&uwcc_deadman_lock);
+		uwcc_deadman_rearm_if_armed_locked();
+		spin_unlock(&uwcc_deadman_lock);
 		return;
 	}
 
@@ -713,6 +754,7 @@ static void uwcc_deadman_work_fn(struct work_struct *work)
 			uwcc_deadman.restore_only_if_idle = false;
 			uwcc_deadman.backoff_step = 0;
 		}
+		uwcc_deadman_rearm_if_armed_locked();
 		spin_unlock(&uwcc_deadman_lock);
 		return;
 	}
@@ -727,6 +769,7 @@ static void uwcc_deadman_work_fn(struct work_struct *work)
 			uwcc_deadman.restore_only_if_idle = false;
 			uwcc_deadman.backoff_step = 0;
 		}
+		uwcc_deadman_rearm_if_armed_locked();
 		spin_unlock(&uwcc_deadman_lock);
 		if (ret == 0)
 			pr_warn("uwcc_rs: dead-man switch restored automatic EC fan control\n");
@@ -1263,8 +1306,12 @@ static int uwcc_dev_release(struct inode *inode, struct file *filp)
 		spin_unlock(&uwcc_deadman_lock);
 
 		if (atomic_read(&ctx->fan_touched) &&
-		    atomic_dec_and_test(&uwcc_fan_writers))
-			legacy_last_writer = true;
+		    atomic_dec_and_test(&uwcc_fan_writers)) {
+			spin_lock(&uwcc_deadman_lock);
+			if (!uwcc_deadman.armed)
+				legacy_last_writer = true;
+			spin_unlock(&uwcc_deadman_lock);
+		}
 
 		if (was_deadman_owner)
 			uwcc_deadman_trigger_restore_nonblocking(false);

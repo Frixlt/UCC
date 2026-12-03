@@ -15,6 +15,7 @@
 //! - [`bug_corpus`]: Structured 16-defect v1.0 bug-reintroduction corpus (`BUG-01` .. `BUG-16`).
 
 pub mod bug_corpus;
+pub mod domain_guards;
 pub mod ec_regs;
 pub mod fsm_model;
 pub mod prng;

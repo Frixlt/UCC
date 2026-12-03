@@ -492,7 +492,7 @@ impl DaemonRuntime {
             } else {
                 total_budget / 5
             };
-            let drain_deadline = ucc_hardware::traits::RealClock.now() + total_budget.saturating_sub(headroom);
+            let drain_deadline = backend.clock.now() + total_budget.saturating_sub(headroom);
             match std::thread::Builder::new()
                 .name("uccd-startup-abort".to_string())
                 .spawn(move || {
@@ -1402,13 +1402,13 @@ impl DaemonRuntime {
         let backend = self.backend;
         let os_workers = self.os_workers;
         let total_budget = deadline.saturating_duration_since(tokio::time::Instant::from_std(ucc_hardware::traits::RealClock.now()));
-        let join_deadline = ucc_hardware::traits::RealClock.now() + total_budget;
+        let join_deadline = backend.clock.now() + total_budget;
         let headroom = if total_budget >= Duration::from_secs(3) {
             Duration::from_millis(1500)
         } else {
             total_budget / 5
         };
-        let drain_deadline = ucc_hardware::traits::RealClock.now() + total_budget.saturating_sub(headroom);
+        let drain_deadline = backend.clock.now() + total_budget.saturating_sub(headroom);
         let spawn_err_tx = handoff_guard.tx.clone();
         match std::thread::Builder::new()
             .name("uccd-shutdown".to_string())
@@ -1424,7 +1424,7 @@ impl DaemonRuntime {
                         backend.shutdown();
                     }
                     for (name, handle) in os_workers {
-                        join_thread_with_deadline(name, handle, join_deadline, &ucc_hardware::traits::RealClock);
+                        join_thread_with_deadline(name, handle, join_deadline, backend.clock.as_ref());
                     }
                     backend.take_unrestored_cpu_defaults()
                 }));

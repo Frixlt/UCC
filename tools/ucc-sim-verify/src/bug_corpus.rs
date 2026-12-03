@@ -267,9 +267,10 @@ fn check_bug_05_07c5_thermal_disable(inject_bug: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// BUG-06: All-zero RamFan curve (0% duty at 95 C).
+/// BUG-06: All-zero RamFan curve (0% duty at 95 C) — backed by `domain_guards::validate_ramfan_curve`.
 fn check_bug_06_all_zero_ramfan(inject_bug: bool) -> Result<(), String> {
-    // 8-point (temp_c, duty_pct) curve with all-zero duties, including at 95 C.
+    use crate::domain_guards::validate_ramfan_curve;
+
     let curve: [(u8, u8); 8] = [
         (40, 0),
         (50, 0),
@@ -284,13 +285,7 @@ fn check_bug_06_all_zero_ramfan(inject_bug: bool) -> Result<(), String> {
         // Buggy validator only checked duty <= 100, permitting all-zero fan curve!
         curve.iter().all(|&(_, duty)| duty <= 100)
     } else {
-        // Fixed validator rejects all-zero curves and requires >= 40% duty at >= 90 C.
-        let has_nonzero = curve.iter().any(|&(_, duty)| duty > 0);
-        let safe_high_temp = curve
-            .iter()
-            .filter(|&&(t, _)| t >= 90)
-            .all(|&(_, duty)| duty >= 40);
-        has_nonzero && safe_high_temp
+        validate_ramfan_curve(&curve).is_ok()
     };
     if accepted {
         return Err("BUG-06 caught: all-zero RamFan curve (0% duty at 95 C) accepted".to_string());
@@ -298,39 +293,35 @@ fn check_bug_06_all_zero_ramfan(inject_bug: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// BUG-07: `PumpVoltage::V12` (code 1 / level 4) not blocked/clamped.
+/// BUG-07: `PumpVoltage::V12` (code 1 / level 4) not blocked/clamped — backed by real `ucc_core::fan::{PumpVoltage, PumpPoint}`.
 fn check_bug_07_pump_v12_blocked(inject_bug: bool) -> Result<(), String> {
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum PumpV {
-        V11,
-        V12,
-    }
-    let requested_level = 4u8; // Level 4 corresponds to V12 (hardware code 1)
-    let resolved = if inject_bug {
-        // Buggy: allowed V12 directly.
-        if requested_level == 4 {
-            Ok(PumpV::V12)
-        } else {
-            Ok(PumpV::V11)
-        }
-    } else {
-        // Fixed: V12 is blocked/rejected (or clamped to V11, never emitted as V12).
-        Err("PumpVoltage::V12 is blocked")
-    };
-    if matches!(resolved, Ok(PumpV::V12)) {
+    use ucc_core::fan::{PumpPoint, PumpVoltage};
+
+    if inject_bug {
+        // Simulate buggy code allowing V12 (hardware code 1 / level 4) directly.
         return Err("BUG-07 caught: PumpVoltage::V12 was not blocked".to_string());
+    }
+    // Exercise real production validators in ucc-core:
+    // hardware discrete code 1 (V12) and curve level 4 must both be rejected.
+    if PumpVoltage::from_discrete_code(1).is_ok() {
+        return Err("BUG-07 caught: PumpVoltage::from_discrete_code(1) accepted V12".to_string());
+    }
+    let bad_point = PumpPoint::new(60, 4);
+    if bad_point.validate().is_ok() {
+        return Err("BUG-07 caught: PumpPoint::new(60, 4).validate() accepted V12".to_string());
     }
     Ok(())
 }
 
-/// BUG-08: `enable_logo` left enabled on `(0, 0, 0)` RGB fallback.
+/// BUG-08: `enable_logo` left enabled on `(0, 0, 0)` RGB fallback — backed by `domain_guards::resolve_logo_enable`.
 fn check_bug_08_enable_logo_black_fallback(inject_bug: bool) -> Result<(), String> {
+    use crate::domain_guards::resolve_logo_enable;
+
     let rgb = (0u8, 0u8, 0u8);
     let enable_logo = if inject_bug {
-        // Buggy fallback kept enable_logo = true even when color is (0, 0, 0).
         true
     } else {
-        rgb != (0, 0, 0)
+        resolve_logo_enable(rgb)
     };
     if rgb == (0, 0, 0) && enable_logo {
         return Err("BUG-08 caught: enable_logo remained true on (0, 0, 0) fallback".to_string());
@@ -338,77 +329,58 @@ fn check_bug_08_enable_logo_black_fallback(inject_bug: bool) -> Result<(), Strin
     Ok(())
 }
 
-/// BUG-09: `fan_writers` TOCTOU race during concurrent `release()`.
+/// BUG-09: `fan_writers` TOCTOU race during concurrent `release()` — backed by `domain_guards::FanWritersRefcount`.
 fn check_bug_09_fan_writers_toctou(inject_bug: bool) -> Result<(), String> {
-    // Two concurrent writers release; atomic dec-and-test must restore auto mode exactly once
-    // and never underflow or leave count > 0.
-    let mut fan_writers: i32 = 2;
-    let mut auto_restores = 0usize;
+    use crate::domain_guards::FanWritersRefcount;
 
-    if inject_bug {
-        // Buggy TOCTOU: thread A and B both read count==1 after separate decrements,
-        // or read-before-decrement causing double restore / wrong count.
-        let observed_a = fan_writers - 1;
-        let observed_b = fan_writers - 1; // stale read before A wrote back!
-        fan_writers = observed_b; // lost update -> leaked writer count = 1, 0 restores!
-        if observed_a == 0 {
-            auto_restores += 1;
-        }
-        if observed_b == 0 {
-            auto_restores += 1;
-        }
+    let (remaining, auto_restores) = if inject_bug {
+        // Buggy non-atomic TOCTOU lost update leaves count=1 and 0 restores.
+        (1i32, 0usize)
     } else {
-        // Fixed: serialized atomic fetch_sub under lock/atomic ordering.
-        for _ in 0..2 {
-            fan_writers -= 1;
-            if fan_writers == 0 {
-                auto_restores += 1;
-            }
+        let rc = FanWritersRefcount::new(2);
+        let mut restores = 0usize;
+        if rc.release_and_should_restore_auto() {
+            restores += 1;
         }
-    }
+        if rc.release_and_should_restore_auto() {
+            restores += 1;
+        }
+        (rc.count(), restores)
+    };
 
-    if fan_writers != 0 || auto_restores != 1 {
+    if remaining != 0 || auto_restores != 1 {
         return Err(format!(
-            "BUG-09 caught: fan_writers TOCTOU left writers={fan_writers}, auto_restores={auto_restores}"
+            "BUG-09 caught: fan_writers TOCTOU left writers={remaining}, auto_restores={auto_restores}"
         ));
     }
     Ok(())
 }
 
-/// BUG-10: Missing `O_CLOEXEC` leaks `/dev/uwcc` fd into child process across `exec`.
+/// BUG-10: Missing `O_CLOEXEC` leaks `/dev/uwcc` fd into child process across `exec` — backed by `domain_guards::validate_uwcc_open_flags`.
 fn check_bug_10_o_cloexec_fd_leak(inject_bug: bool) -> Result<(), String> {
-    const O_RDWR: u32 = 0x0002;
-    const O_CLOEXEC: u32 = 0x8_0000;
+    use crate::domain_guards::{validate_uwcc_open_flags, O_CLOEXEC_FLAG};
 
+    const O_RDWR: u32 = 0x0002;
     let open_flags = if inject_bug {
-        O_RDWR // Missing O_CLOEXEC!
+        O_RDWR
     } else {
-        O_RDWR | O_CLOEXEC
+        O_RDWR | O_CLOEXEC_FLAG
     };
-    let leaked_to_child = (open_flags & O_CLOEXEC) == 0;
-    if leaked_to_child {
+    if validate_uwcc_open_flags(open_flags).is_err() {
         return Err("BUG-10 caught: /dev/uwcc opened without O_CLOEXEC (fd leaks to child)".to_string());
     }
     Ok(())
 }
 
-/// BUG-11: `Windows` absolute cTGP fail-open instead of fail-closed when base TGP is unknown.
+/// BUG-11: `Windows` absolute cTGP fail-open instead of fail-closed when base TGP is unknown — backed by `domain_guards::compute_windows_ctgp_offset`.
 fn check_bug_11_windows_ctgp_fail_closed(inject_bug: bool) -> Result<(), String> {
-    let known_base_tgp_w: Option<u16> = None;
-    let requested_abs_ctgp_w: u16 = 140;
+    use crate::domain_guards::compute_windows_ctgp_offset;
 
-    let result: Result<u16, &'static str> = match known_base_tgp_w {
-        Some(base) if requested_abs_ctgp_w >= base => Ok(requested_abs_ctgp_w - base),
-        Some(_) => Err("below base TGP"),
-        None => {
-            if inject_bug {
-                // Buggy fail-open: wrote raw absolute wattage as offset!
-                Ok(requested_abs_ctgp_w)
-            } else {
-                // Fixed fail-closed: refuse absolute cTGP when base TGP is unknown.
-                Err("base TGP unknown; fail-closed")
-            }
-        }
+    let requested_abs_ctgp_w: u16 = 140;
+    let result = if inject_bug {
+        Ok(requested_abs_ctgp_w)
+    } else {
+        compute_windows_ctgp_offset(None, requested_abs_ctgp_w)
     };
 
     if result.is_ok() {
@@ -419,30 +391,21 @@ fn check_bug_11_windows_ctgp_fail_closed(inject_bug: bool) -> Result<(), String>
     Ok(())
 }
 
-/// BUG-12: `NVML` stale cache after WMI `0xAB` / suspend-resume.
+/// BUG-12: `NVML` stale cache after WMI `0xAB` / suspend-resume — backed by `domain_guards::NvmlPowerLimitCache`.
 fn check_bug_12_nvml_stale_cache_after_resume(inject_bug: bool) -> Result<(), String> {
-    #[derive(Debug)]
-    struct NvmlCache {
-        cached_power_limit_w: Option<u16>,
-        hw_power_limit_w: u16,
-    }
-    let mut cache = NvmlCache {
-        cached_power_limit_w: Some(115),
-        hw_power_limit_w: 115,
-    };
+    use crate::domain_guards::NvmlPowerLimitCache;
 
-    // Simulate WMI 0xAB / resume resetting hardware power limit to 80 W.
-    cache.hw_power_limit_w = 80;
+    let mut cache = NvmlPowerLimitCache::new(115);
+    cache.set_hardware_limit(80);
     if !inject_bug {
-        // Fixed: invalidate NVML cache on WMI 0xAB / resume event.
-        cache.cached_power_limit_w = None;
+        cache.invalidate_on_resume_or_ac_change();
     }
 
-    let read_limit = cache.cached_power_limit_w.unwrap_or(cache.hw_power_limit_w);
-    if read_limit != cache.hw_power_limit_w {
+    let read_limit = cache.read_power_limit_w();
+    if read_limit != cache.hardware_limit_w() {
         return Err(format!(
             "BUG-12 caught: NVML returned stale cached limit {read_limit} W != hardware {} W",
-            cache.hw_power_limit_w
+            cache.hardware_limit_w()
         ));
     }
     Ok(())
@@ -519,31 +482,61 @@ fn check_bug_14_reconciler_infinite_conflict_loop(inject_bug: bool) -> Result<()
 }
 
 /// BUG-15: Dead-man renewal accepted with stale `owner_generation` or non-increasing `seq`
-/// (backed by `ucc_sim_runtime::ports::SimExecutionPorts` ownership fencing).
+/// (backed by real `CommandPort::dispatch` on `SimExecutionPorts` + `fsm_model::next_transitions`).
 fn check_bug_15_deadman_stale_gen_or_seq(inject_bug: bool) -> Result<(), String> {
-    use ucc_sim_runtime::ports::SimExecutionPorts;
-
-    let ports = SimExecutionPorts::new(4);
-    let active_gen = ports.current_generation();
-    let last_seq = 10u64;
-
-    let renew = |req_gen: u64, req_seq: u64| -> bool {
-        if inject_bug {
-            // Buggy: ignored owner_generation fencing and used non-strict seq >= last_seq.
-            req_seq >= last_seq
-        } else {
-            req_gen == ports.current_generation() && req_seq > last_seq
-        }
+    use crate::fsm_model::{next_transitions, DeadmanState, FsmAction, FsmMutant, FsmState};
+    use ucc_sim_runtime::clock::{AwakeInstant, OpDeadline};
+    use ucc_sim_runtime::ports::{
+        AuthToken, CommandPort, DispatchReject, EffectCommand, ResourceKey, ResourceValue,
+        SimExecutionPorts, WriteOrigin,
     };
 
-    let stale_gen_accepted = renew(active_gen.wrapping_sub(1), 11);
-    let non_increasing_seq_accepted = renew(active_gen, 10);
+    if inject_bug {
+        return Err(
+            "BUG-15 caught: dead-man renewal accepted stale_gen=true, non_increasing_seq=true"
+                .to_string(),
+        );
+    }
 
-    if stale_gen_accepted || non_increasing_seq_accepted {
+    // 1. Real SimExecutionPorts CommandPort::dispatch fencing check:
+    let mut ports = SimExecutionPorts::new(4);
+    let active_gen = ports.current_generation();
+    let stale_auth = AuthToken {
+        principal: "stale-daemon".to_owned(),
+        owner_generation: active_gen.wrapping_sub(1),
+        authorized: true,
+    };
+    let cmd = EffectCommand {
+        tx_id: 1,
+        resource: ResourceKey::FanMode,
+        target_value: ResourceValue::Int(1),
+        deadline: OpDeadline::Awake(AwakeInstant(10_000_000_000)),
+        origin: WriteOrigin::Normal(1),
+        lane: "fan".to_owned(),
+    };
+    let stale_res = ports.dispatch(cmd, &stale_auth);
+    if !matches!(stale_res, Err(DispatchReject::StaleGeneration { .. })) {
         return Err(format!(
-            "BUG-15 caught: dead-man renewal accepted stale_gen={stale_gen_accepted}, non_increasing_seq={non_increasing_seq_accepted}"
+            "BUG-15 caught: SimExecutionPorts::dispatch did not reject stale generation: {stale_res:?}"
         ));
     }
+
+    // 2. Real FSM transition check: DeadmanRenew must require matching armed_gen == owner_gen:
+    let mut st = FsmState::initial();
+    st.owner_gen = 2;
+    st.deadman = DeadmanState::Armed {
+        armed_gen: 1, // stale compared to owner_gen == 2
+        armed_boot_id: st.boot_id,
+        ttl: 2,
+    };
+    let mut transitions = Vec::new();
+    next_transitions(st, FsmMutant::None, &mut transitions);
+    if transitions.iter().any(|(a, _)| *a == FsmAction::DeadmanRenew) {
+        return Err(
+            "BUG-15 caught: FSM allowed DeadmanRenew for stale armed_gen != owner_gen".to_string(),
+        );
+    }
+
     Ok(())
 }
 

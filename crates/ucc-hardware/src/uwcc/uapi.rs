@@ -366,9 +366,9 @@ pub trait UwccTransport: Send + Sync {
                 "Kernel /dev/uwcc driver lacks UWCC_FLAG_HAS_DEADMAN; fail-closed",
             ));
         }
-        if !(UWCC_DEADMAN_MIN_MS..=UWCC_DEADMAN_MAX_MS).contains(&timeout_ms) {
+        if timeout_ms != 0 && !(UWCC_DEADMAN_MIN_MS..=UWCC_DEADMAN_MAX_MS).contains(&timeout_ms) {
             return Err(PlatformError::InvalidArgument(
-                "Dead-man heartbeat timeout_ms must be 5000..=30000",
+                "Dead-man heartbeat timeout_ms must be 0 (default 15000) or 5000..=30000",
             ));
         }
         self.heartbeat(UwccHeartbeat {
@@ -394,9 +394,9 @@ pub trait UwccTransport: Send + Sync {
                 "Kernel /dev/uwcc driver lacks UWCC_FLAG_HAS_DEADMAN; fail-closed",
             ));
         }
-        if !(UWCC_DEADMAN_MIN_MS..=UWCC_DEADMAN_MAX_MS).contains(&timeout_ms) {
+        if timeout_ms != 0 && !(UWCC_DEADMAN_MIN_MS..=UWCC_DEADMAN_MAX_MS).contains(&timeout_ms) {
             return Err(PlatformError::InvalidArgument(
-                "Dead-man heartbeat timeout_ms must be 5000..=30000",
+                "Dead-man heartbeat timeout_ms must be 0 (default 15000) or 5000..=30000",
             ));
         }
         self.heartbeat(UwccHeartbeat {
@@ -591,9 +591,11 @@ impl UwccTransport for UwccDevice {
     }
 
     fn heartbeat(&self, mut req: UwccHeartbeat) -> Result<(), PlatformError> {
-        if !(UWCC_DEADMAN_MIN_MS..=UWCC_DEADMAN_MAX_MS).contains(&req.timeout_ms) {
+        if req.timeout_ms != 0
+            && !(UWCC_DEADMAN_MIN_MS..=UWCC_DEADMAN_MAX_MS).contains(&req.timeout_ms)
+        {
             return Err(PlatformError::InvalidArgument(
-                "Dead-man heartbeat timeout_ms must be 5000..=30000",
+                "Dead-man heartbeat timeout_ms must be 0 (default 15000) or 5000..=30000",
             ));
         }
         // SAFETY: `UWCC_IOC_HEARTBEAT` expects a valid `*mut UwccHeartbeat` per `uapi/uwcc.h`.
@@ -997,9 +999,11 @@ impl UwccTransport for MockUwccTransport {
                 "Kernel /dev/uwcc driver does not support UWCC_IOC_HEARTBEAT (ENOTTY); fail-closed",
             ));
         }
-        if !(UWCC_DEADMAN_MIN_MS..=UWCC_DEADMAN_MAX_MS).contains(&req.timeout_ms) {
+        if req.timeout_ms != 0
+            && !(UWCC_DEADMAN_MIN_MS..=UWCC_DEADMAN_MAX_MS).contains(&req.timeout_ms)
+        {
             return Err(PlatformError::InvalidArgument(
-                "Dead-man heartbeat timeout_ms must be 5000..=30000",
+                "Dead-man heartbeat timeout_ms must be 0 (default 15000) or 5000..=30000",
             ));
         }
         self.journal

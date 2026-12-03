@@ -235,22 +235,22 @@ BLOCKED
             self._init_git_fixture(
                 repo,
                 {
-                    "dumps/table_without_aml_ext.dat": b"DSDT" + b"\x00" * 64,
+                    "dumps/table_without_aml_ext.raw": b"DSDT" + b"\x00" * 64,
                     "tools/cleanroom-stubs/bad_binary.asl": b"\x00\x01\x02\x03binary",
                     "tools/cleanroom-stubs/oversized_stub.asl": b"// clean text\n" * 2000,
                 },
             )
             errors = check_arch_docs.check_firmware_leak_guard(repo)
             self.assertTrue(
-                any("table_without_aml_ext.dat" in e for e in errors),
+                any("table_without_aml_ext.raw" in e and "ACPI `DSDT` binary table header" in e for e in errors),
                 f"Expected binary ACPI DSDT header rejection, got: {errors}",
             )
             self.assertTrue(
-                any("bad_binary.asl" in e for e in errors),
+                any("bad_binary.asl" in e and "binary file forbidden" in e for e in errors),
                 f"Expected binary cleanroom-stub rejection, got: {errors}",
             )
             self.assertTrue(
-                any("oversized_stub.asl" in e for e in errors),
+                any("oversized_stub.asl" in e and "exceeds 16 KiB limit" in e for e in errors),
                 f"Expected >16 KiB cleanroom-stub rejection, got: {errors}",
             )
 
