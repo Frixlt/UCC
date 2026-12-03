@@ -1852,12 +1852,20 @@ pub fn check_safety_contract_isolation(repo_root: &Path) -> Phase2GateReport {
                             ));
                         }
                     }
-                    if raw_code.contains("specs/hardware") {
-                        violations.push(format!(
-                            "{}:{}: forbidden epistemic path reference `specs/hardware`",
-                            rel,
-                            idx + 1
-                        ));
+                    for forbidden_path in [
+                        "specs/hardware",
+                        "crates/ucc-hardware",
+                        "kernel/uwcc-rs",
+                        "tools/ucc-spec-gen",
+                    ] {
+                        if raw_code.contains(forbidden_path) {
+                            violations.push(format!(
+                                "{}:{}: forbidden epistemic path reference `{}`",
+                                rel,
+                                idx + 1,
+                                forbidden_path
+                            ));
+                        }
                     }
                 }
             }
@@ -2108,22 +2116,69 @@ fn is_type_terminator(rest: &str) -> bool {
     r.is_empty() || r.starts_with(',') || r.starts_with('}') || r.starts_with(')')
 }
 
-fn is_citation_type_annotation(rhs: &str) -> bool {
-    let trimmed = rhs.trim_start();
-    if trimmed.starts_with("&'")
-        || trimmed.starts_with("&mut '")
-        || trimmed.starts_with("&mut Cow<")
-        || trimmed.starts_with("Cow<")
-        || trimmed.starts_with("Option<")
-    {
-        return true;
+fn strip_balanced_angle_brackets(s: &str) -> Option<&str> {
+    let bytes = s.as_bytes();
+    if bytes.first() != Some(&b'<') {
+        return None;
     }
-    for exact_ty in ["&str", "&mut str", "&mut String", "String"] {
-        if let Some(rest) = trimmed.strip_prefix(exact_ty) {
+    let mut depth = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'<' {
+            depth += 1;
+        } else if b == b'>' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(&s[i + 1..]);
+            }
+        }
+    }
+    None
+}
+
+fn is_string_type_name(s: &str) -> bool {
+    let t = s.trim_start();
+    for exact_ty in ["str", "String"] {
+        if let Some(rest) = t.strip_prefix(exact_ty) {
             return is_type_terminator(rest);
         }
     }
+    for generic_ty in ["Cow", "Option"] {
+        if let Some(after) = t.strip_prefix(generic_ty) {
+            if let Some(rest) = strip_balanced_angle_brackets(after.trim_start()) {
+                return is_type_terminator(rest);
+            }
+        }
+    }
     false
+}
+
+fn is_citation_type_annotation(rhs: &str) -> bool {
+    let trimmed = rhs.trim_start();
+    if let Some(after_amp) = trimmed.strip_prefix('&') {
+        let mut s = after_amp.trim_start();
+        // Optional lifetime `'ident` followed strictly by whitespace (never `:` as in `&'a: { "" }`).
+        if let Some(after_tick) = s.strip_prefix('\'') {
+            let ident_len = after_tick
+                .bytes()
+                .take_while(|&b| is_ident_continue(b))
+                .count();
+            if ident_len == 0 {
+                return false;
+            }
+            let after_lt = &after_tick[ident_len..];
+            if !after_lt.starts_with(char::is_whitespace) {
+                return false;
+            }
+            s = after_lt.trim_start();
+        }
+        if let Some(after_mut) = s.strip_prefix("mut") {
+            if after_mut.starts_with(char::is_whitespace) {
+                s = after_mut.trim_start();
+            }
+        }
+        return is_string_type_name(s);
+    }
+    is_string_type_name(trimmed)
 }
 
 fn unescape_rust_string_body(raw: &str) -> String {
@@ -3786,5 +3841,20 @@ pub fn f() {
         let toml_esc_eq = "target.\"cfg(feature = \\\"a=b\\\")\".dependencies.hw = { package = \"ucc-hardware\", path = \"../../crates/ucc-hardware\" }\n";
         let v_esc = check_safety_contract_manifest_content(toml_esc_eq);
         assert!(v_esc.iter().any(|m| m.contains("ucc-hardware")), "got: {v_esc:?}");
+
+        // Wave 11 regressions: labeled block ref `&'a: { "" }` in Gate 2 and `#[path = "..."]` / `include!` in Gate 1.
+        let mut cit_v3 = Vec::new();
+        scan_safety_contract_source(
+            "lib.rs",
+            "pub enum SafetySource { PhysicalLimit }\npub struct SafetyInvariant { pub citation: &'static str }\npub fn f() { let _ = SafetyInvariant { citation: &'a: { \"\" } }; }\n",
+            &mut cit_v3,
+        );
+        assert_eq!(cit_v3.len(), 1, "labeled block ref must fail Gate 2: {cit_v3:?}");
+
+        let dir_inc = TempDir::new().expect("tempdir");
+        write_file(dir_inc.path(), "tools/ucc-safety-contract/Cargo.toml", "[package]\nname = \"ucc-safety-contract\"\nversion = \"0.1.0\"\n");
+        write_file(dir_inc.path(), "tools/ucc-safety-contract/src/lib.rs", "#[path = \"../../../crates/ucc-hardware/src/spec.rs\"]\nmod hw;\n");
+        let r_inc = check_safety_contract_isolation(dir_inc.path());
+        assert!(!r_inc.passed && r_inc.violations.iter().any(|m| m.contains("crates/ucc-hardware")), "got: {r_inc:?}");
     }
 }
