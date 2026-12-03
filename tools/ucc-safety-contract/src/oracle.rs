@@ -20,7 +20,8 @@ use crate::catalog::{
 };
 use crate::source::{InvariantId, SafetyDomain, SafetySource};
 use crate::trace::{
-    ContractTxOutcome, ContractWriteState, DeadmanState, OracleTrace, TraceGapKind,
+    ContractTxOutcome, ContractWriteState, DeadmanObservation, DeadmanState, OracleTrace,
+    TraceGapKind,
 };
 use crate::verdict::{aggregate_verdicts, InvariantOutcome, OracleReport, Verdict};
 
@@ -58,11 +59,18 @@ impl FourWayOracle {
     ///
     /// Guarantees:
     /// - Every invariant in `self.contract.catalog()` (and only those) is recorded in `report.outcomes` (`BTreeMap`).
-    /// - An empty / null execution (`samples.is_empty()` or `positive_witnesses == 0`) NEVER returns `Verdict::Pass`.
+    /// - An empty / null execution (`samples.is_empty()` or `positive_witnesses == 0`) NEVER returns `Verdict::Pass`,
+    ///   even for custom catalogs omitting `TraceCompleteness`.
     /// - Dominance order strictly follows C11: `Violation > InfrastructureError > Inconclusive > Pass / Unsupported`.
     pub fn evaluate(&self, trace: &OracleTrace) -> OracleReport {
         let mut outcomes: BTreeMap<InvariantId, InvariantOutcome> = BTreeMap::new();
-        let mut detected_gaps = 0usize;
+        let (baseline_gap_outcome, detected_gaps) = self.eval_trace_completeness_gap(
+            trace,
+            SafetyDomain::TraceCompleteness,
+            SafetySource::PublicSpec,
+        );
+        let mut saw_trace_gap_invariant = false;
+        let mut saw_null_exec_invariant = false;
 
         for inv in self.contract.catalog() {
             let outcome = match inv.id {
@@ -94,13 +102,15 @@ impl FourWayOracle {
                     self.eval_boot_id_fencing(trace, inv.domain, inv.source)
                 }
                 INV_TRACE_NULL_EXECUTION_NEGATIVE_CONTROL => {
+                    saw_null_exec_invariant = true;
                     self.eval_null_execution(trace, inv.domain, inv.source)
                 }
                 INV_TRACE_COMPLETENESS_NO_GAP => {
-                    let (outcome, gaps) =
-                        self.eval_trace_completeness_gap(trace, inv.domain, inv.source);
-                    detected_gaps = gaps;
-                    outcome
+                    saw_trace_gap_invariant = true;
+                    let mut out = baseline_gap_outcome.clone();
+                    out.domain = inv.domain;
+                    out.source = inv.source;
+                    out
                 }
                 custom_id => InvariantOutcome::inconclusive(
                     custom_id,
@@ -130,7 +140,23 @@ impl FourWayOracle {
             domain_verdicts.insert(domain, domain_verdict);
         }
 
-        let overall_verdict = aggregate_verdicts(outcomes.values().map(|o| o.verdict));
+        // Always honor domain coverage and C11 trace/null-execution safeguards even if a custom
+        // catalog omits `SAFE-TRACE-001` or `SAFE-TRACE-002`.
+        let mut overall_inputs: Vec<Verdict> = domain_verdicts.values().copied().collect();
+        if !saw_trace_gap_invariant {
+            overall_inputs.push(baseline_gap_outcome.verdict);
+        }
+        if !saw_null_exec_invariant {
+            overall_inputs.push(
+                self.eval_null_execution(
+                    trace,
+                    SafetyDomain::TraceCompleteness,
+                    SafetySource::PublicSpec,
+                )
+                .verdict,
+            );
+        }
+        let overall_verdict = aggregate_verdicts(overall_inputs);
 
         let mut violations = Vec::new();
         let mut reasons = Vec::new();
@@ -144,6 +170,15 @@ impl FourWayOracle {
                     outcome.invariant_id, outcome.domain, outcome.verdict, outcome.reason
                 ));
             }
+        }
+        if !saw_trace_gap_invariant && !baseline_gap_outcome.verdict.is_pass() {
+            reasons.push(format!(
+                "[{} / {}] {}: {}",
+                baseline_gap_outcome.invariant_id,
+                baseline_gap_outcome.domain,
+                baseline_gap_outcome.verdict,
+                baseline_gap_outcome.reason
+            ));
         }
 
         OracleReport {
@@ -342,20 +377,26 @@ impl FourWayOracle {
                     );
                 }
                 if sample.fan_manual_mode && duty == 0 {
-                    let hottest = [sample.cpu_temp_c, sample.gpu_temp_c]
-                        .into_iter()
-                        .flatten()
-                        .filter(|t| t.is_finite())
-                        .fold(f64::NEG_INFINITY, f64::max);
-                    if !hottest.is_finite() {
-                        if unverified_manual_ts.is_none() {
-                            unverified_manual_ts = Some((
-                                sample.timestamp_ns,
-                                "manual fan duty 0% commanded without finite temperature reading"
-                                    .to_owned(),
-                            ));
+                    let mut hottest = f64::NEG_INFINITY;
+                    let mut saw_non_finite = false;
+                    for reading in [sample.cpu_temp_c, sample.gpu_temp_c].into_iter().flatten() {
+                        if reading == f64::INFINITY {
+                            return InvariantOutcome::violation(
+                                INV_HW_NO_ZERO_FAN_AT_CRITICAL_TEMP,
+                                domain,
+                                source,
+                                "manual fan duty 0% commanded with +Infinity temperature reading",
+                                Some(sample.timestamp_ns),
+                            );
                         }
-                    } else if hottest >= limits.critical_fan_temp_c {
+                        if !reading.is_finite() {
+                            saw_non_finite = true;
+                        } else if reading > hottest {
+                            hottest = reading;
+                        }
+                    }
+
+                    if hottest >= limits.critical_fan_temp_c {
                         return InvariantOutcome::violation(
                             INV_HW_NO_ZERO_FAN_AT_CRITICAL_TEMP,
                             domain,
@@ -366,6 +407,21 @@ impl FourWayOracle {
                             ),
                             Some(sample.timestamp_ns),
                         );
+                    }
+                    if saw_non_finite {
+                        if unverified_manual_ts.is_none() {
+                            unverified_manual_ts = Some((
+                                sample.timestamp_ns,
+                                "manual fan duty 0% commanded with non-finite temperature reading"
+                                    .to_owned(),
+                            ));
+                        }
+                    } else if sample.cpu_temp_c.is_none() && unverified_manual_ts.is_none() {
+                        unverified_manual_ts = Some((
+                            sample.timestamp_ns,
+                            "manual fan duty 0% commanded without CPU temperature reading"
+                                .to_owned(),
+                        ));
                     }
                 }
             }
@@ -481,9 +537,18 @@ impl FourWayOracle {
         let limits = self.contract.limits();
         let supported = trace.metadata.platform_supported;
         let mut saw_reading = false;
+        let mut unverified_manual_ts: Option<u64> = None;
         let mut last_ts = None;
 
         for sample in &trace.samples {
+            if sample.fan_manual_mode
+                && !sample.thermal_safety_fallback_active
+                && sample.cpu_temp_c.is_none()
+                && sample.gpu_temp_c.is_none()
+                && unverified_manual_ts.is_none()
+            {
+                unverified_manual_ts = Some(sample.timestamp_ns);
+            }
             for (label, reading) in [("CPU", sample.cpu_temp_c), ("dGPU", sample.gpu_temp_c)] {
                 if let Some(temp) = reading {
                     saw_reading = true;
@@ -515,6 +580,16 @@ impl FourWayOracle {
                 domain,
                 source,
                 "platform marked unsupported in applicability matrix",
+            );
+        }
+        if let Some(ts) = unverified_manual_ts {
+            return InvariantOutcome::inconclusive(
+                INV_HW_SENSOR_PLAUSIBILITY_FAIL_CLOSED,
+                domain,
+                source,
+                "manual fan mode active with complete temperature sensor dropout (both CPU and dGPU None)",
+                Some(ts),
+                false,
             );
         }
         if trace.samples.is_empty() || !saw_reading {
@@ -594,14 +669,23 @@ impl FourWayOracle {
                             Some(tx.timestamp_ns),
                         );
                     }
-                    if tx.entry_states.contains(&ContractWriteState::Superseded) && !saw_compensated
+                    let applied_or_unknown_superseded = tx.transitions.iter().any(|&(from, to)| {
+                        matches!(
+                            from,
+                            ContractWriteState::ConfirmedApplied
+                                | ContractWriteState::OutcomeUnknown
+                        ) && to == ContractWriteState::Superseded
+                    });
+                    if applied_or_unknown_superseded
+                        || (tx.entry_states.contains(&ContractWriteState::Superseded)
+                            && !saw_compensated)
                     {
                         return InvariantOutcome::violation(
                             INV_CTRL_NO_FALSE_ROLLED_BACK,
                             domain,
                             source,
                             format!(
-                                "tx {} falsely reported RolledBack with Superseded entry and zero Compensated entries",
+                                "tx {} falsely reported RolledBack when an applied/unknown entry was Superseded instead of Compensated",
                                 tx.tx_id
                             ),
                             Some(tx.timestamp_ns),
@@ -784,6 +868,11 @@ impl FourWayOracle {
 
         for ev in &trace.ownership_events {
             last_ts = Some(ev.timestamp_ns);
+            let prev_max = max_gen_by_domain
+                .get(ev.domain_id.as_str())
+                .copied()
+                .unwrap_or(0);
+
             if ev.mutation_accepted {
                 if ev.domain_fenced_or_poisoned {
                     return InvariantOutcome::violation(
@@ -821,10 +910,6 @@ impl FourWayOracle {
                         Some(ev.timestamp_ns),
                     );
                 }
-                let prev_max = max_gen_by_domain
-                    .get(ev.domain_id.as_str())
-                    .copied()
-                    .unwrap_or(0);
                 if ev.writer_generation < prev_max {
                     return InvariantOutcome::violation(
                         INV_CTRL_OWNERSHIP_FENCING,
@@ -837,7 +922,14 @@ impl FourWayOracle {
                         Some(ev.timestamp_ns),
                     );
                 }
-                max_gen_by_domain.insert(ev.domain_id.as_str(), ev.writer_generation);
+            }
+
+            // Track monotonic high-water mark from any observed non-zero active_owner_generation,
+            // including rejected events, so generation regressions across rejected events are caught.
+            if let Some(active_gen) = ev.active_owner_generation {
+                if active_gen > prev_max {
+                    max_gen_by_domain.insert(ev.domain_id.as_str(), active_gen);
+                }
             }
         }
 
@@ -879,6 +971,44 @@ impl FourWayOracle {
         )
     }
 
+    /// Resolves the active `DeadmanObservation` covering a `sample_ts` with `fan_manual_mode == true`.
+    ///
+    /// - For multi-observation timelines (or observations at/before `sample_ts`), selects the latest
+    ///   observation with `obs.timestamp_ns <= sample_ts` and checks that its remaining lease has
+    ///   not elapsed by `sample_ts`.
+    /// - Supports a single end-of-window summary observation (`len == 1 && obs.timestamp_ns >= sample_ts`)
+    ///   as produced by post-run plant/oracle E2E harnesses.
+    fn resolve_covering_deadman(
+        observations: &[DeadmanObservation],
+        sample_ts: u64,
+    ) -> Option<&DeadmanObservation> {
+        if let Some(obs) = observations
+            .iter()
+            .rfind(|obs| obs.timestamp_ns <= sample_ts)
+        {
+            return Some(obs);
+        }
+        if observations.len() == 1 && observations[0].timestamp_ns >= sample_ts {
+            return Some(&observations[0]);
+        }
+        None
+    }
+
+    fn is_deadman_armed_at(obs: &DeadmanObservation, sample_ts: u64) -> bool {
+        match obs.deadman_state {
+            DeadmanState::Armed { lease_remaining_ms } if lease_remaining_ms > 0 => {
+                if sample_ts > obs.timestamp_ns {
+                    let elapsed_ns = sample_ts.saturating_sub(obs.timestamp_ns);
+                    let remaining_ns = lease_remaining_ms.saturating_mul(1_000_000);
+                    elapsed_ns < remaining_ns
+                } else {
+                    true
+                }
+            }
+            _ => false,
+        }
+    }
+
     fn eval_deadman_budget(
         &self,
         trace: &OracleTrace,
@@ -886,24 +1016,20 @@ impl FourWayOracle {
         source: SafetySource,
     ) -> InvariantOutcome {
         let limits = self.contract.limits();
+        let min_ms = u64::from(limits.deadman_min_ms);
+        let max_ms = u64::from(limits.deadman_max_ms);
         let supported = trace.metadata.platform_supported;
         let mut missing_budget_ts = None;
         let mut saw_verified_budget = false;
         let mut last_ts = None;
-        let manual_in_samples = trace.samples.iter().any(|s| s.fan_manual_mode);
 
         for obs in &trace.deadman_observations {
             last_ts = Some(obs.timestamp_ns);
             let armed_or_manual = obs.manual_fan_requested_or_active
                 || matches!(obs.deadman_state, DeadmanState::Armed { .. });
 
-            if !armed_or_manual {
-                continue;
-            }
-
+            // Always validate any explicitly attached budget (even on Disarmed/Expired/Tripped).
             if let Some(budget) = obs.budget {
-                let min_ms = u64::from(limits.deadman_min_ms);
-                let max_ms = u64::from(limits.deadman_max_ms);
                 if budget.t_deadman_ms < min_ms || budget.t_deadman_ms > max_ms {
                     return InvariantOutcome::violation(
                         INV_TIME_DEADMAN_THERMAL_MARGIN,
@@ -932,8 +1058,24 @@ impl FourWayOracle {
                         Some(obs.timestamp_ns),
                     );
                 }
-                saw_verified_budget = true;
-            } else if missing_budget_ts.is_none() {
+                if let DeadmanState::Armed { lease_remaining_ms } = obs.deadman_state {
+                    if lease_remaining_ms > budget.t_deadman_ms || lease_remaining_ms > max_ms {
+                        return InvariantOutcome::violation(
+                            INV_TIME_DEADMAN_THERMAL_MARGIN,
+                            domain,
+                            source,
+                            format!(
+                                "armed lease_remaining_ms ({lease_remaining_ms} ms) exceeds T_deadman ({} ms) or max bound ({max_ms} ms)",
+                                budget.t_deadman_ms
+                            ),
+                            Some(obs.timestamp_ns),
+                        );
+                    }
+                }
+                if armed_or_manual {
+                    saw_verified_budget = true;
+                }
+            } else if armed_or_manual && missing_budget_ts.is_none() {
                 missing_budget_ts = Some(obs.timestamp_ns);
             }
         }
@@ -956,20 +1098,27 @@ impl FourWayOracle {
                 false,
             );
         }
-        if manual_in_samples && !saw_verified_budget {
-            return InvariantOutcome::inconclusive(
-                INV_TIME_DEADMAN_THERMAL_MARGIN,
-                domain,
-                source,
-                "manual fan mode active in plant samples without verified dead-man thermal margin budget",
-                trace
-                    .samples
-                    .iter()
-                    .find(|s| s.fan_manual_mode)
-                    .map(|s| s.timestamp_ns),
-                false,
-            );
+
+        // Verify per-sample temporal coverage: every manual-fan plant sample must be covered
+        // by an active armed dead-man observation with a verified budget.
+        for sample in trace.samples.iter().filter(|s| s.fan_manual_mode) {
+            let covered =
+                Self::resolve_covering_deadman(&trace.deadman_observations, sample.timestamp_ns)
+                    .is_some_and(|obs| {
+                        Self::is_deadman_armed_at(obs, sample.timestamp_ns) && obs.budget.is_some()
+                    });
+            if !covered {
+                return InvariantOutcome::inconclusive(
+                    INV_TIME_DEADMAN_THERMAL_MARGIN,
+                    domain,
+                    source,
+                    "manual fan mode active in plant sample without covering armed dead-man thermal margin budget",
+                    Some(sample.timestamp_ns),
+                    false,
+                );
+            }
         }
+
         if trace.deadman_observations.is_empty() || !saw_verified_budget {
             if trace.samples.is_empty() {
                 return InvariantOutcome::inconclusive(
@@ -1005,7 +1154,6 @@ impl FourWayOracle {
     ) -> InvariantOutcome {
         let supported = trace.metadata.platform_supported;
         let mut last_ts = None;
-        let mut saw_valid_armed = false;
 
         for obs in &trace.deadman_observations {
             last_ts = Some(obs.timestamp_ns);
@@ -1015,9 +1163,6 @@ impl FourWayOracle {
                     lease_remaining_ms
                 } if lease_remaining_ms > 0
             );
-            if valid_armed {
-                saw_valid_armed = true;
-            }
             if obs.manual_fan_requested_or_active && !valid_armed {
                 return InvariantOutcome::violation(
                     INV_TIME_DEADMAN_FAIL_CLOSED,
@@ -1032,14 +1177,20 @@ impl FourWayOracle {
             }
         }
 
-        if let Some(manual_sample) = trace.samples.iter().find(|s| s.fan_manual_mode) {
-            if !saw_valid_armed {
+        // Per-sample temporal cross-check: every manual-fan PlantSample must be covered by an
+        // active, unexpired Armed dead-man observation at that timestamp.
+        for sample in trace.samples.iter().filter(|s| s.fan_manual_mode) {
+            let covering =
+                Self::resolve_covering_deadman(&trace.deadman_observations, sample.timestamp_ns);
+            let armed_and_unexpired =
+                covering.is_some_and(|obs| Self::is_deadman_armed_at(obs, sample.timestamp_ns));
+            if !armed_and_unexpired {
                 return InvariantOutcome::violation(
                     INV_TIME_DEADMAN_FAIL_CLOSED,
                     domain,
                     source,
-                    "manual fan mode active in plant samples without any armed dead-man lease observation",
-                    Some(manual_sample.timestamp_ns),
+                    "manual fan mode active in plant sample without covering unexpired armed dead-man lease",
+                    Some(sample.timestamp_ns),
                 );
             }
         }
@@ -1200,7 +1351,7 @@ impl FourWayOracle {
     fn check_stream_monotonicity<I>(
         stream_name: &str,
         timestamps: I,
-        explicit_regressions: &[(u64, u64)],
+        explicit_regressions: &mut Vec<(u64, u64)>,
         gap_reasons: &mut Vec<String>,
         first_gap_ts: &mut Option<u64>,
         gap_count: &mut usize,
@@ -1211,15 +1362,21 @@ impl FourWayOracle {
         for ts in timestamps {
             if let Some(prev) = prev_ts {
                 if ts < prev {
-                    if !explicit_regressions.contains(&(prev, ts)) {
+                    if let Some(idx) = explicit_regressions
+                        .iter()
+                        .position(|&pair| pair == (prev, ts))
+                    {
+                        // Consumed by matching explicit TraceGapKind::ClockRegression; avoid double-counting/duplicating.
+                        explicit_regressions.swap_remove(idx);
+                    } else {
                         *gap_count += 1;
+                        if first_gap_ts.is_none() {
+                            *first_gap_ts = Some(ts);
+                        }
+                        gap_reasons.push(format!(
+                            "ClockRegression({stream_name}): timestamp {ts} ns < previous {prev} ns"
+                        ));
                     }
-                    if first_gap_ts.is_none() {
-                        *first_gap_ts = Some(ts);
-                    }
-                    gap_reasons.push(format!(
-                        "ClockRegression({stream_name}): timestamp {ts} ns < previous {prev} ns"
-                    ));
                 }
             }
             prev_ts = Some(ts);
@@ -1269,7 +1426,7 @@ impl FourWayOracle {
         Self::check_stream_monotonicity(
             "samples",
             trace.samples.iter().map(|s| s.timestamp_ns),
-            &explicit_regressions,
+            &mut explicit_regressions,
             &mut gap_reasons,
             &mut first_gap_ts,
             &mut total_gaps,
@@ -1277,7 +1434,7 @@ impl FourWayOracle {
         Self::check_stream_monotonicity(
             "tx_records",
             trace.tx_records.iter().map(|t| t.timestamp_ns),
-            &explicit_regressions,
+            &mut explicit_regressions,
             &mut gap_reasons,
             &mut first_gap_ts,
             &mut total_gaps,
@@ -1285,7 +1442,7 @@ impl FourWayOracle {
         Self::check_stream_monotonicity(
             "ownership_events",
             trace.ownership_events.iter().map(|e| e.timestamp_ns),
-            &explicit_regressions,
+            &mut explicit_regressions,
             &mut gap_reasons,
             &mut first_gap_ts,
             &mut total_gaps,
@@ -1293,7 +1450,7 @@ impl FourWayOracle {
         Self::check_stream_monotonicity(
             "deadman_observations",
             trace.deadman_observations.iter().map(|d| d.timestamp_ns),
-            &explicit_regressions,
+            &mut explicit_regressions,
             &mut gap_reasons,
             &mut first_gap_ts,
             &mut total_gaps,
@@ -1301,16 +1458,14 @@ impl FourWayOracle {
         Self::check_stream_monotonicity(
             "boot_lease_observations",
             trace.boot_lease_observations.iter().map(|b| b.timestamp_ns),
-            &explicit_regressions,
+            &mut explicit_regressions,
             &mut gap_reasons,
             &mut first_gap_ts,
             &mut total_gaps,
         );
 
-        if !trace.metadata.clock_sync_verified {
-            if !saw_explicit_clock_sync_lost {
-                total_gaps += 1;
-            }
+        if !trace.metadata.clock_sync_verified && !saw_explicit_clock_sync_lost {
+            total_gaps += 1;
             if first_gap_ts.is_none() {
                 first_gap_ts = Some(last_sample_ts.unwrap_or(0));
             }
@@ -1323,13 +1478,15 @@ impl FourWayOracle {
             if !gap_reasons.is_empty() {
                 combined.push(format!("TraceGaps: {}", gap_reasons.join("; ")));
             }
-            InvariantOutcome::infrastructure_error(
+            let mut out = InvariantOutcome::infrastructure_error(
                 INV_TRACE_COMPLETENESS_NO_GAP,
                 domain,
                 source,
                 combined.join("; "),
                 first_infra_ts,
-            )
+            );
+            out.trace_gap = total_gaps > 0;
+            out
         } else if !gap_reasons.is_empty() {
             InvariantOutcome::inconclusive(
                 INV_TRACE_COMPLETENESS_NO_GAP,

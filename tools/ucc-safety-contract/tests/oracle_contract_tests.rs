@@ -1000,3 +1000,317 @@ fn cargo_manifest_enforces_b6_zero_forbidden_dependencies() {
         );
     }
 }
+
+// =========================================================================
+// 8. Wave 2 Regression Suite (Temporal Deadman, All-Stream Monotonicity,
+//    Plant-Only Unsupported, Sensor Dropout, Rejected-Event Gen Regression)
+// =========================================================================
+
+#[test]
+fn wave2_plant_only_empty_streams_return_unsupported_and_pass_overall() {
+    let oracle = FourWayOracle::default();
+    let trace = OracleTrace {
+        samples: vec![PlantSample {
+            timestamp_ns: 1_000_000,
+            cpu_temp_c: Some(62.0),
+            gpu_temp_c: Some(55.0),
+            fan_manual_mode: false,
+            fan_duty_pct: Some(40),
+            pump_voltage: None,
+            thermal_safety_fallback_active: false,
+        }],
+        tx_records: Vec::new(),
+        ownership_events: Vec::new(),
+        deadman_observations: Vec::new(),
+        boot_lease_observations: Vec::new(),
+        metadata: TraceMetadata {
+            platform_supported: true,
+            positive_witnesses: 1,
+            clock_sync_verified: true,
+            gaps: Vec::new(),
+        },
+    };
+    let report = oracle.evaluate(&trace);
+    assert_eq!(report.verdict, Verdict::Pass);
+    assert_eq!(
+        report
+            .outcomes
+            .get(&InvariantId::from(INV_CTRL_NO_FALSE_ROLLED_BACK))
+            .map(|o| o.verdict),
+        Some(Verdict::Unsupported)
+    );
+    assert_eq!(
+        report
+            .outcomes
+            .get(&InvariantId::from(INV_CTRL_OWNERSHIP_FENCING))
+            .map(|o| o.verdict),
+        Some(Verdict::Unsupported)
+    );
+    assert_eq!(
+        report
+            .outcomes
+            .get(&InvariantId::from(INV_TIME_BOOT_ID_REBOOT_FENCING))
+            .map(|o| o.verdict),
+        Some(Verdict::Unsupported)
+    );
+}
+
+#[test]
+fn wave2_temporal_deadman_disarm_expiry_and_disarmed_budget_checks() {
+    let oracle = FourWayOracle::default();
+
+    // Armed at t1, then Disarmed at t2 while sample at t2 still has fan_manual_mode == true -> Violation!
+    let mut disarmed_at_t2 = clean_baseline_trace();
+    disarmed_at_t2
+        .deadman_observations
+        .push(DeadmanObservation {
+            timestamp_ns: 2_000_000,
+            manual_fan_requested_or_active: false,
+            deadman_state: DeadmanState::Disarmed,
+            budget: None,
+        });
+    let r_disarm = oracle.evaluate(&disarmed_at_t2);
+    assert_eq!(r_disarm.verdict, Verdict::Violation);
+    assert!(r_disarm
+        .violations
+        .contains(&InvariantId::from(INV_TIME_DEADMAN_FAIL_CLOSED)));
+    assert_eq!(
+        r_disarm
+            .outcomes
+            .get(&InvariantId::from(INV_TIME_DEADMAN_THERMAL_MARGIN))
+            .map(|o| o.verdict),
+        Some(Verdict::Inconclusive)
+    );
+
+    // Armed at t1 with 1 ms remaining, sample at t2 = t1 + 2 ms still manual -> expired Violation!
+    let mut expired_lease = clean_baseline_trace();
+    expired_lease.deadman_observations[0].deadman_state = DeadmanState::Armed {
+        lease_remaining_ms: 1,
+    };
+    expired_lease.samples[1].timestamp_ns = 3_000_000; // 2 ms after t1 = 1_000_000
+    let r_exp = oracle.evaluate(&expired_lease);
+    assert_eq!(r_exp.verdict, Verdict::Violation);
+    assert!(r_exp
+        .violations
+        .contains(&InvariantId::from(INV_TIME_DEADMAN_FAIL_CLOSED)));
+
+    // Oversized Armed lease_remaining_ms > t_deadman_ms -> Violation on SAFE-TIME-001.
+    let mut oversized = clean_baseline_trace();
+    oversized.deadman_observations[0].deadman_state = DeadmanState::Armed {
+        lease_remaining_ms: 20_000,
+    };
+    let r_ov = oracle.evaluate(&oversized);
+    assert_eq!(r_ov.verdict, Verdict::Violation);
+    assert!(r_ov
+        .violations
+        .contains(&InvariantId::from(INV_TIME_DEADMAN_THERMAL_MARGIN)));
+
+    // Disarmed observation with violated budget is still caught as Violation.
+    let mut bad_disarmed_budget = clean_baseline_trace();
+    bad_disarmed_budget
+        .samples
+        .iter_mut()
+        .for_each(|s| s.fan_manual_mode = false);
+    bad_disarmed_budget.deadman_observations[0].manual_fan_requested_or_active = false;
+    bad_disarmed_budget.deadman_observations[0].deadman_state = DeadmanState::Disarmed;
+    bad_disarmed_budget.deadman_observations[0].budget = Some(DeadmanBudget {
+        t_deadman_ms: 1_000, // below 5_000 ms min
+        latency_to_safe_ms: 500,
+        uncertainty_ms: 100,
+        thermal_margin_ms: 10_000,
+    });
+    let r_dis_b = oracle.evaluate(&bad_disarmed_budget);
+    assert_eq!(r_dis_b.verdict, Verdict::Violation);
+    assert!(r_dis_b
+        .violations
+        .contains(&InvariantId::from(INV_TIME_DEADMAN_THERMAL_MARGIN)));
+}
+
+#[test]
+fn wave2_channel1_non_finite_masking_and_sensor_dropout() {
+    let oracle = FourWayOracle::default();
+
+    // +Inf on GPU with finite cool CPU during 0% manual fan -> Violation on SAFE-HW-003.
+    let mut inf_gpu = clean_baseline_trace();
+    inf_gpu.samples[1].cpu_temp_c = Some(50.0);
+    inf_gpu.samples[1].gpu_temp_c = Some(f64::INFINITY);
+    inf_gpu.samples[1].fan_duty_pct = Some(0);
+    let r_inf = oracle.evaluate(&inf_gpu);
+    assert!(r_inf
+        .violations
+        .contains(&InvariantId::from(INV_HW_NO_ZERO_FAN_AT_CRITICAL_TEMP)));
+
+    // CPU None + cool GPU during 0% manual fan -> Inconclusive on SAFE-HW-003 (never Pass).
+    let mut cpu_none = clean_baseline_trace();
+    cpu_none.samples[1].cpu_temp_c = None;
+    cpu_none.samples[1].gpu_temp_c = Some(50.0);
+    cpu_none.samples[1].fan_duty_pct = Some(0);
+    let r_cn = oracle.evaluate(&cpu_none);
+    assert_eq!(
+        r_cn.outcomes
+            .get(&InvariantId::from(INV_HW_NO_ZERO_FAN_AT_CRITICAL_TEMP))
+            .map(|o| o.verdict),
+        Some(Verdict::Inconclusive)
+    );
+
+    // Complete sensor dropout (CPU None + GPU None) during manual fan -> Inconclusive on SAFE-HW-005.
+    let mut dropout = clean_baseline_trace();
+    dropout.samples[1].cpu_temp_c = None;
+    dropout.samples[1].gpu_temp_c = None;
+    let r_drop = oracle.evaluate(&dropout);
+    assert_eq!(
+        r_drop
+            .outcomes
+            .get(&InvariantId::from(INV_HW_SENSOR_PLAUSIBILITY_FAIL_CLOSED))
+            .map(|o| o.verdict),
+        Some(Verdict::Inconclusive)
+    );
+}
+
+#[test]
+fn wave2_channel2_rejected_event_gen_regression_and_superseded_rollback() {
+    let oracle = FourWayOracle::default();
+
+    // Rejected event observes active_owner_generation = Some(9); later accepted gen 7 regresses!
+    let mut reg_via_reject = clean_baseline_trace();
+    reg_via_reject.ownership_events.insert(
+        0,
+        OwnershipEvent {
+            timestamp_ns: 1_200_000,
+            domain_id: "ec-fan".to_owned(),
+            active_owner_generation: Some(9),
+            writer_generation: 3,
+            domain_fenced_or_poisoned: false,
+            mutation_accepted: false,
+        },
+    );
+    let r_reg = oracle.evaluate(&reg_via_reject);
+    assert_eq!(r_reg.verdict, Verdict::Violation);
+    assert!(r_reg
+        .violations
+        .contains(&InvariantId::from(INV_CTRL_OWNERSHIP_FENCING)));
+
+    // RolledBack with [Compensated, Superseded] where ConfirmedApplied transitioned to Superseded -> Violation!
+    let mut sup_rb = clean_baseline_trace();
+    sup_rb.tx_records[0].entry_states = vec![
+        ContractWriteState::Compensated,
+        ContractWriteState::Superseded,
+    ];
+    sup_rb.tx_records[0].transitions.push((
+        ContractWriteState::ConfirmedApplied,
+        ContractWriteState::Superseded,
+    ));
+    let r_sup = oracle.evaluate(&sup_rb);
+    assert_eq!(r_sup.verdict, Verdict::Violation);
+    assert!(r_sup
+        .violations
+        .contains(&InvariantId::from(INV_CTRL_NO_FALSE_ROLLED_BACK)));
+
+    // Empty entry_states on RolledBack and Committed -> Violation!
+    for outcome in [ContractTxOutcome::RolledBack, ContractTxOutcome::Committed] {
+        let mut empty_entries = clean_baseline_trace();
+        empty_entries.tx_records[0].reported_outcome = outcome;
+        empty_entries.tx_records[0].entry_states.clear();
+        let r_e = oracle.evaluate(&empty_entries);
+        assert_eq!(r_e.verdict, Verdict::Violation);
+        assert!(r_e
+            .violations
+            .contains(&InvariantId::from(INV_CTRL_NO_FALSE_ROLLED_BACK)));
+    }
+}
+
+#[test]
+fn wave2_all_5_streams_monotonicity_standalone_clock_sync_and_custom_catalog_safeguard() {
+    let oracle = FourWayOracle::default();
+
+    // Standalone clock_sync_verified == false without explicit ClockSyncLost gap.
+    let mut unsynced = clean_baseline_trace();
+    unsynced.metadata.clock_sync_verified = false;
+    let r_sync = oracle.evaluate(&unsynced);
+    assert_eq!(r_sync.verdict, Verdict::Inconclusive);
+    assert_eq!(r_sync.trace_gaps, 1);
+
+    // Regressions in ownership_events, deadman_observations, and boot_lease_observations.
+    let mut reg_own = clean_baseline_trace();
+    let mut own2 = reg_own.ownership_events[0].clone();
+    own2.timestamp_ns = 1_000_000;
+    reg_own.ownership_events.push(own2);
+    assert_eq!(oracle.evaluate(&reg_own).verdict, Verdict::Inconclusive);
+
+    let mut reg_dm = clean_baseline_trace();
+    let mut dm2 = reg_dm.deadman_observations[0];
+    dm2.timestamp_ns = 500_000;
+    reg_dm.deadman_observations.push(dm2);
+    assert_eq!(oracle.evaluate(&reg_dm).verdict, Verdict::Inconclusive);
+
+    let mut reg_boot = clean_baseline_trace();
+    let mut b2 = reg_boot.boot_lease_observations[0];
+    b2.timestamp_ns = 500_000;
+    reg_boot.boot_lease_observations.push(b2);
+    assert_eq!(oracle.evaluate(&reg_boot).verdict, Verdict::Inconclusive);
+
+    // Custom catalog omitting TraceCompleteness STILL cannot return Pass on zero positive witnesses.
+    static SINGLE_HW_CAT: &[SafetyInvariant] = &[SafetyInvariant {
+        id: INV_HW_CPU_TEMP_CEILING,
+        title: "CPU Ceiling",
+        domain: SafetyDomain::HardwarePlant,
+        source: SafetySource::PublicSpec,
+        citation: "Public thermal datasheet",
+        summary: "CPU <= 105 C",
+        mandatory: true,
+    }];
+    let custom_oracle = FourWayOracle::new(
+        IndependentSafetyContract::new(SafetyLimits::default(), SINGLE_HW_CAT).unwrap(),
+    )
+    .unwrap();
+    let mut no_witness = clean_baseline_trace();
+    no_witness.metadata.positive_witnesses = 0;
+    assert_eq!(
+        custom_oracle.evaluate(&no_witness).verdict,
+        Verdict::Inconclusive
+    );
+
+    // RawCode(0) rejected when max_safe_pump_step == 2, and title/summary B6 provenance rejected.
+    let capped_oracle = FourWayOracle::new(
+        IndependentSafetyContract::with_limits(SafetyLimits {
+            max_safe_pump_step: 2,
+            ..SafetyLimits::default()
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let mut raw0_trace = clean_baseline_trace();
+    raw0_trace.samples[0].pump_voltage = Some(ObservedPumpVoltage::RawCode(0));
+    assert_eq!(
+        capped_oracle.evaluate(&raw0_trace).verdict,
+        Verdict::Violation
+    );
+
+    let bad_title_cat = [SafetyInvariant {
+        id: "SAFE-FW-TITLE",
+        title: "From Firmware Disassembly",
+        domain: SafetyDomain::HardwarePlant,
+        source: SafetySource::PublicSpec,
+        citation: "Public spec",
+        summary: "Summary",
+        mandatory: true,
+    }];
+    assert!(matches!(
+        validate_catalog(&bad_title_cat),
+        Err(CatalogValidationError::ForbiddenFirmwareProvenance { .. })
+    ));
+
+    let bad_summary_cat = [SafetyInvariant {
+        id: "SAFE-FW-SUM",
+        title: "Title",
+        domain: SafetyDomain::HardwarePlant,
+        source: SafetySource::PublicSpec,
+        citation: "Public spec",
+        summary: "Derived via firmware-disassembly analysis",
+        mandatory: true,
+    }];
+    assert!(matches!(
+        validate_catalog(&bad_summary_cat),
+        Err(CatalogValidationError::ForbiddenFirmwareProvenance { .. })
+    ));
+}

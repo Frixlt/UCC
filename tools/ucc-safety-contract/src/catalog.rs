@@ -269,7 +269,7 @@ pub fn validate_catalog(catalog: &[SafetyInvariant]) -> Result<(), CatalogValida
 
 /// Physical, boardview, and public-spec safety thresholds independent of `HardwareSpec` (B6).
 ///
-/// Used both by [`crate::FourWayOracle`] and by Phase 2 CI gates (`xtask spec-check`) to verify
+/// Used both by [`crate::FourWayOracle`] and by Phase 2 CI gates (`xtask phase2-check`) to verify
 /// that driver validation bounds stay within the independent safety envelope.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SafetyLimits {
@@ -435,7 +435,7 @@ impl IndependentSafetyContract {
         Ok(())
     }
 
-    /// Cross-check helper for Phase 2 CI gates (`xtask spec-check`): verifies that kernel
+    /// Cross-check helper for Phase 2 CI gates (`xtask phase2-check`): verifies that kernel
     /// dead-man timeout bounds do not widen past the independent safety contract.
     pub fn check_kernel_deadman_bounds(
         &self,
