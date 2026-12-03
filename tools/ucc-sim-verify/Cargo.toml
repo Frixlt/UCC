@@ -8,6 +8,8 @@ license = "GPL-3.0-or-later"
 description = "Phase 0a-Clock & Phase 1 verification stack: deterministic property tests, exhaustive FSM model checker, and v1.0 bug-reintroduction corpus"
 
 [dependencies]
+ucc-core = { workspace = true }
+ucc-sim-runtime = { path = "../ucc-sim-runtime" }
 
 [lints]
 workspace = true

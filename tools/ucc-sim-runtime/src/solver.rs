@@ -154,6 +154,18 @@ impl BackwardEulerSolver {
         F: Fn(f64, f64) -> f64,
         DF: Fn(f64, f64) -> f64,
     {
+        if !self.abs_tol.is_finite()
+            || self.abs_tol <= 0.0
+            || !self.rel_tol.is_finite()
+            || self.rel_tol <= 0.0
+        {
+            return Err(SolverError::SolverNonConvergence {
+                reason: "invalid solver tolerances (abs_tol/rel_tol must be finite and > 0.0)"
+                    .to_owned(),
+                iter: 0,
+                residual: None,
+            });
+        }
         if !t_next.is_finite() || !y_prev.is_finite() || !dt.is_finite() || dt <= 0.0 {
             return Err(SolverError::SolverNonConvergence {
                 reason: "non-finite input or non-positive dt".to_owned(),
@@ -289,5 +301,24 @@ impl BackwardEulerSolver {
         }
 
         Ok(canonicalize_f64(temp_next))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_tolerances_fail_immediately() {
+        let mut bad = BackwardEulerSolver {
+            abs_tol: 0.0,
+            ..Default::default()
+        };
+        let err = bad.step_scalar(0.1, 40.0, 0.1, |_, _| 0.0, |_, _| 0.0);
+        assert!(matches!(err, Err(SolverError::SolverNonConvergence { iter: 0, .. })));
+        bad.abs_tol = 1e-9;
+        bad.rel_tol = f64::NAN;
+        let err2 = bad.step_scalar(0.1, 40.0, 0.1, |_, _| 0.0, |_, _| 0.0);
+        assert!(matches!(err2, Err(SolverError::SolverNonConvergence { iter: 0, .. })));
     }
 }

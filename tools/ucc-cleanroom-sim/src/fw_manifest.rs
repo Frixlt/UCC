@@ -167,7 +167,12 @@ impl LocalFwManifest {
                 message: e.to_string(),
             }
         })?;
-        let canonical_repo = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+        let canonical_repo = fs::canonicalize(repo_root).map_err(|e| {
+            ManifestError::IoError {
+                path: repo_root.to_path_buf(),
+                message: e.to_string(),
+            }
+        })?;
         if canonical_manifest.starts_with(&canonical_repo) {
             return Err(ManifestError::PathInsideRepository {
                 field: "manifest".to_string(),
@@ -675,6 +680,10 @@ fn parse_quoted_string(raw: &str, line_no: usize) -> Result<String, ManifestErro
                     )));
                 }
             }
+        } else if ch == '"' {
+            return Err(ManifestError::ParseError(format!(
+                "line {line_no}: unescaped '\"' inside quoted string"
+            )));
         } else {
             out.push(ch);
         }
@@ -739,8 +748,22 @@ impl<'a> JsonParser<'a> {
         }
         self.skip_ws();
         match self.bytes.get(self.pos).copied() {
-            Some(b'{') => self.parse_object(depth + 1),
-            Some(b'[') => self.parse_array(depth + 1),
+            Some(b'{') => {
+                if depth >= MAX_JSON_DEPTH {
+                    return Err(ManifestError::ParseError(format!(
+                        "JSON nesting depth exceeds limit {MAX_JSON_DEPTH}"
+                    )));
+                }
+                self.parse_object(depth + 1)
+            }
+            Some(b'[') => {
+                if depth >= MAX_JSON_DEPTH {
+                    return Err(ManifestError::ParseError(format!(
+                        "JSON nesting depth exceeds limit {MAX_JSON_DEPTH}"
+                    )));
+                }
+                self.parse_array(depth + 1)
+            }
             Some(b'"') => self.parse_string().map(JsonValue::String),
             _ => Err(ManifestError::ParseError(format!(
                 "unexpected JSON token at byte {}",
@@ -832,23 +855,27 @@ impl<'a> JsonParser<'a> {
             )));
         }
         self.pos += 1;
-        let mut out = String::new();
+        let mut buf: Vec<u8> = Vec::new();
         while let Some(&b) = self.bytes.get(self.pos) {
             self.pos += 1;
             match b {
-                b'"' => return Ok(out),
+                b'"' => {
+                    return String::from_utf8(buf).map_err(|e| {
+                        ManifestError::ParseError(format!("invalid UTF-8 in JSON string: {e}"))
+                    });
+                }
                 b'\\' => {
                     let esc = self.bytes.get(self.pos).copied().ok_or_else(|| {
                         ManifestError::ParseError("unterminated JSON escape".to_string())
                     })?;
                     self.pos += 1;
                     match esc {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
+                        b'"' => buf.push(b'"'),
+                        b'\\' => buf.push(b'\\'),
+                        b'/' => buf.push(b'/'),
+                        b'n' => buf.push(b'\n'),
+                        b'r' => buf.push(b'\r'),
+                        b't' => buf.push(b'\t'),
                         _ => {
                             return Err(ManifestError::ParseError(format!(
                                 "unsupported JSON escape '\\{}'",
@@ -857,7 +884,12 @@ impl<'a> JsonParser<'a> {
                         }
                     }
                 }
-                _ => out.push(b as char),
+                0x00..=0x1F => {
+                    return Err(ManifestError::ParseError(format!(
+                        "unescaped control byte 0x{b:02X} in JSON string"
+                    )));
+                }
+                _ => buf.push(b),
             }
         }
         Err(ManifestError::ParseError(
@@ -1241,5 +1273,25 @@ sha256 = "{}"
                 max_size: MAX_MANIFEST_BYTES,
             }
         );
+    }
+
+    #[test]
+    fn json_utf8_and_control_bytes_and_toml_quote() {
+        // UTF-8 non-ASCII string must round-trip without Latin-1 mojibake
+        let mut p = JsonParser::new("\"привет/путь\"");
+        let parsed = p.parse_string().expect("valid UTF-8 JSON string");
+        assert_eq!(parsed, "привет/путь");
+
+        // Unescaped control byte (< 0x20) must be rejected
+        let mut p_ctrl = JsonParser::new("\"bad\x07ctrl\"");
+        assert!(p_ctrl.parse_string().is_err());
+
+        // Unescaped quote inside TOML-like string must be rejected
+        assert!(parse_quoted_string("\"bad\"quote\"", 1).is_err());
+
+        // Deeply nested JSON at MAX_JSON_DEPTH must fail cleanly
+        let deep = format!("{}{}", "[".repeat(MAX_JSON_DEPTH + 1), "]".repeat(MAX_JSON_DEPTH + 1));
+        let mut p_deep = JsonParser::new(&deep);
+        assert!(p_deep.parse_value(0).is_err());
     }
 }

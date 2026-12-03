@@ -122,7 +122,6 @@ extern "C" {
     fn uwcc_misc_deregister();
     fn uwcc_acpi_ec_read(addr: u16, out_val: *mut u8) -> i32;
     fn uwcc_acpi_ec_rmw(addr: u16, write_mask: u8, force_clear_mask: u8, val: u8) -> i32;
-    fn uwcc_acpi_restore_fan_auto() -> i32;
     fn uwcc_acpi_smrw(offset: u16, len: u16, out_buf: *mut u8) -> i32;
     fn uwcc_acpi_pwup(enable: u32, level: u32) -> i32;
     fn uwcc_acpi_gpu_power(op: u32, value: u32) -> i32;
@@ -625,18 +624,11 @@ impl Drop for UwccModule {
         // SAFETY: Wake blocked /dev/uwcc readers, then deregister /dev/uwcc,
         // restore automatic EC fan control, unregister hwmon, and tear down
         // WMI driver & ACPI handles.
-        let restore_ret = unsafe {
+        unsafe {
             uwcc_wmi_wake_all();
             uwcc_misc_deregister();
             uwcc_hwmon_unregister();
             uwcc_acpi_exit();
-            ret
-        };
-        if restore_ret != 0 && restore_ret != ERRNO_ENODEV {
-            pr_warn!(
-                "uwcc_rs: failed to restore auto fan control on unload ({})\n",
-                restore_ret
-            );
         }
         pr_info!("uwcc_rs: unloaded\n");
     }

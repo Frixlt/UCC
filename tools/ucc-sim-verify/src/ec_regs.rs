@@ -137,9 +137,9 @@ pub const fn validate_oem_byte5_07c5(new_value: u8) -> Result<u8, EcValidationEr
 /// Computes `0x0743` RMW value for cTGP-only latch (sets ONLY `BIT(2)` = `0x04`, never `BIT(0)`).
 #[must_use]
 pub const fn rmw_ctgp_only_0743(current_reg: u8, enable: bool) -> u8 {
-    let base = current_reg & mask::CTGP_DB_VALID_BITS;
+    let base = (current_reg & mask::CTGP_DB_VALID_BITS) & !mask::DB_APPLY_BIT0;
     if enable {
-        (base & !mask::DB_APPLY_BIT0) | mask::CTGP_LATCH_BIT2
+        base | mask::CTGP_LATCH_BIT2
     } else {
         base & !mask::CTGP_LATCH_BIT2
     }
@@ -158,13 +158,12 @@ pub const fn rmw_dynamic_boost_0743(current_reg: u8, enable_db: bool) -> u8 {
 
 /// Validates a `0x0743` write for cTGP-only mode: reserved bits must be 0, and `BIT(0)`
 /// (Dynamic Boost trigger) must NOT be newly set when doing a cTGP-only latch (`0x05` bug).
-pub const fn validate_ctgp_only_0743(old: u8, new: u8) -> Result<u8, EcValidationError> {
+pub const fn validate_ctgp_only_0743(_old: u8, new: u8) -> Result<u8, EcValidationError> {
     if (new & !mask::CTGP_DB_VALID_BITS) != 0 {
         return Err(EcValidationError::InvalidCtgpDb0743(new));
     }
-    // Setting BIT(0) during a cTGP-only write (e.g. writing 0x05 instead of 0x04) is forbidden.
-    let db_apply_newly_set = ((old & mask::DB_APPLY_BIT0) == 0) && ((new & mask::DB_APPLY_BIT0) != 0);
-    if db_apply_newly_set || (new == 0x05 && (old & mask::DB_APPLY_BIT0) == 0) {
+    // BIT(0) (Dynamic Boost apply trigger) is ALWAYS forbidden on a cTGP-only write (e.g. 0x05).
+    if (new & mask::DB_APPLY_BIT0) != 0 {
         return Err(EcValidationError::InvalidCtgpDb0743(new));
     }
     Ok(new)

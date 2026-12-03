@@ -301,23 +301,118 @@ fn prop_shrinking_minimizes_counterexample_deterministically() {
 #[test]
 fn prop_regression_file_replays_all_recorded_seeds() {
     let raw = include_str!("../proptest-regressions/regressions.txt");
-    let seeds = parse_regression_seeds(raw);
+    let seeds = parse_regression_seeds(raw).expect("regressions.txt must parse cleanly");
     assert!(
         seeds.len() >= 7,
         "expected at least 7 regression seeds, got {}",
         seeds.len()
     );
 
+    // Negative test: malformed line fails loudly instead of silently dropping.
+    assert!(parse_regression_seeds("broken_line_without_seed
+").is_err());
+    assert!(parse_regression_seeds("bad_hex 0xZZZ
+").is_err());
+
     for (name, seed) in seeds {
         let cfg = PropConfig::new(seed, DEFAULT_PROP_CASES);
-        let ran = run_property(cfg, gen_op_sequence, |ops| {
-            let mut sm = WriteStateMachine::new();
-            for &op in ops {
-                sm.apply(op);
-                sm.check_invariants()?;
-            }
-            Ok(())
-        })
+        let ran = match name.as_str() {
+            "ec_07a6_mask_preservation" => run_property(
+                cfg,
+                |rng| PairU8(rng.next_u8(), rng.next_u8()),
+                |&PairU8(initial, mode_idx)| {
+                    let mode = ChargeMode07A6::from_index(mode_idx);
+                    let next = rmw_charge_mode_07a6(initial, mode);
+                    validate_charge_mode_07a6_transition(initial, next)
+                        .map(|_| ())
+                        .map_err(|e| format!("{e:?}"))
+                },
+            )
+            .map_err(|e| format!("{e:?}")),
+            "ec_07b9_charge_limit_bounds" => run_property(
+                cfg,
+                |rng| rng.next_u8(),
+                |&raw| {
+                    let expected = raw == 0
+                        || ((limits::CHARGE_END_MIN_NONZERO..=limits::CHARGE_END_MAX)
+                            .contains(&raw)
+                            && (raw & mask::CHARGE_CTRL_REACHED_BIT7) == 0);
+                    if validate_charge_end_07b9(raw).is_ok() != expected {
+                        return Err(format!("0x07B9 mismatch for 0x{raw:02X}"));
+                    }
+                    Ok(())
+                },
+            )
+            .map_err(|e| format!("{e:?}")),
+            "ec_07c5_thermal_disable_guard" => run_property(
+                cfg,
+                |rng| rng.next_u8(),
+                |&raw| {
+                    let forbidden = (raw & mask::THERMAL_DISABLE_07C5_BIT4) != 0;
+                    if validate_oem_byte5_07c5(raw).is_err() != forbidden {
+                        return Err(format!("0x07C5 mismatch for 0x{raw:02X}"));
+                    }
+                    Ok(())
+                },
+            )
+            .map_err(|e| format!("{e:?}")),
+            "ec_0743_ctgp_db_control" => run_property(
+                cfg,
+                |rng| PairU8(rng.next_u8(), rng.next_u8()),
+                |&PairU8(raw_reg, flags)| {
+                    let enable = (flags & 1) != 0;
+                    let ctgp_next = rmw_ctgp_only_0743(raw_reg, enable);
+                    validate_ctgp_only_0743(raw_reg & mask::CTGP_DB_VALID_BITS, ctgp_next)
+                        .map(|_| ())
+                        .map_err(|e| format!("{e:?}"))?;
+                    let db_next = rmw_dynamic_boost_0743(raw_reg, enable);
+                    validate_ctgp_db_0743(db_next)
+                        .map(|_| ())
+                        .map_err(|e| format!("{e:?}"))
+                },
+            )
+            .map_err(|e| format!("{e:?}")),
+            "gpu_pwbt_pwdb_pwup_bounds" => run_property(
+                cfg,
+                |rng| GpuPowerTuple {
+                    pwbt: rng.gen_inclusive_u16(0, 4096),
+                    pwdb: rng.gen_inclusive_u16(0, 2048),
+                    pwup: rng.next_u8(),
+                },
+                |t| {
+                    if validate_pwbt_eighth_watts(t.pwbt).is_ok()
+                        != (t.pwbt <= limits::PWBT_MAX_EIGHTH_WATTS)
+                    {
+                        return Err(format!("PWBT mismatch for {}", t.pwbt));
+                    }
+                    if validate_pwdb_eighth_watts(t.pwdb).is_ok()
+                        != (t.pwdb <= limits::PWDB_MAX_EIGHTH_WATTS)
+                    {
+                        return Err(format!("PWDB mismatch for {}", t.pwdb));
+                    }
+                    if validate_pwup(t.pwup).is_ok() != (t.pwup <= limits::PWUP_MAX_INDEX) {
+                        return Err(format!("PWUP mismatch for {}", t.pwup));
+                    }
+                    Ok(())
+                },
+            )
+            .map_err(|e| format!("{e:?}")),
+            "write_state_11_closure_and_no_false_rollback"
+            | "write_state_stateful_sequences_10_to_50" => run_property(
+                cfg,
+                gen_op_sequence,
+                |ops| {
+                    let mut sm = WriteStateMachine::new();
+                    for &op in ops {
+                        sm.apply(op);
+                        sm.check_invariants()?;
+                    }
+                    Ok(())
+                },
+            )
+            .map_err(|e| format!("{e:?}")),
+            unknown => panic!("unknown regression property in regressions.txt: `{unknown}`"),
+        }
         .unwrap_or_else(|err| panic!("regression seed {name} (0x{seed:X}) failed: {err:?}"));
         assert_eq!(ran, DEFAULT_PROP_CASES);
     }

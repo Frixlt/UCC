@@ -229,6 +229,31 @@ BLOCKED
             self.assertTrue(any("binary blob > 64 KiB" in e and "dumps/ec_dump.raw" in e for e in errors), errors)
             self.assertTrue(any("DefinitionBlock" in e and "docs/leaked_asl.txt" in e for e in errors), errors)
 
+    def test_leak_guard_negative_blocks_acpi_sig_and_cleanroom_stub_violations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "leaked_repo_2"
+            self._init_git_fixture(
+                repo,
+                {
+                    "dumps/table_without_aml_ext.dat": b"DSDT" + b"\x00" * 64,
+                    "tools/cleanroom-stubs/bad_binary.asl": b"\x00\x01\x02\x03binary",
+                    "tools/cleanroom-stubs/oversized_stub.asl": b"// clean text\n" * 2000,
+                },
+            )
+            errors = check_arch_docs.check_firmware_leak_guard(repo)
+            self.assertTrue(
+                any("table_without_aml_ext.dat" in e for e in errors),
+                f"Expected binary ACPI DSDT header rejection, got: {errors}",
+            )
+            self.assertTrue(
+                any("bad_binary.asl" in e for e in errors),
+                f"Expected binary cleanroom-stub rejection, got: {errors}",
+            )
+            self.assertTrue(
+                any("oversized_stub.asl" in e for e in errors),
+                f"Expected >16 KiB cleanroom-stub rejection, got: {errors}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

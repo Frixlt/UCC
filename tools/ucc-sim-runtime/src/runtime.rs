@@ -103,7 +103,14 @@ impl SimRuntime {
 
     /// Pops and executes the next scheduled event in canonical order.
     pub fn step_next(&mut self) -> Result<Option<SimEvent>, Verdict> {
-        let Some(event) = self.scheduler.pop_next(&mut self.clock)? else {
+        let next = match self.scheduler.pop_next(&mut self.clock) {
+            Ok(ev) => ev,
+            Err(verdict) => {
+                self.oracle.verdict = verdict.clone();
+                return Err(verdict);
+            }
+        };
+        let Some(event) = next else {
             return Ok(None);
         };
 
@@ -174,20 +181,31 @@ impl SimRuntime {
             }
             SimEventPayload::OracleAudit => {
                 self.oracle.audits_performed = self.oracle.audits_performed.saturating_add(1);
-                let status = if self.ports.hardware.cpu_temp_c < 105.0 {
-                    "pass"
-                } else {
-                    self.oracle.verdict = Verdict::Violation {
-                        reasons: vec![format!(
-                            "thermal limit exceeded: {:.2} C",
-                            self.ports.hardware.cpu_temp_c
-                        )],
-                    };
-                    "violation"
-                };
-                self.oracle
+                let prev_violated = self
+                    .oracle
                     .invariant_outcomes
-                    .insert("thermal_ceiling_105c".to_owned(), status.to_owned());
+                    .get("thermal_ceiling_105c")
+                    .map(|s| s == "violation")
+                    .unwrap_or(false);
+                if self.ports.hardware.cpu_temp_c >= 105.0 {
+                    let msg = format!(
+                        "thermal limit exceeded: {:.2} C",
+                        self.ports.hardware.cpu_temp_c
+                    );
+                    match &mut self.oracle.verdict {
+                        Verdict::Violation { reasons } => reasons.push(msg),
+                        other => {
+                            *other = Verdict::Violation { reasons: vec![msg] };
+                        }
+                    }
+                    self.oracle
+                        .invariant_outcomes
+                        .insert("thermal_ceiling_105c".to_owned(), "violation".to_owned());
+                } else if !prev_violated {
+                    self.oracle
+                        .invariant_outcomes
+                        .insert("thermal_ceiling_105c".to_owned(), "pass".to_owned());
+                }
             }
             SimEventPayload::Custom { tag, value } => {
                 self.oracle

@@ -816,10 +816,8 @@ impl RealClock {
     pub fn awake_now_ns() -> u64 {
         #[cfg(target_os = "linux")]
         {
-            let mut ts = libc::timespec {
-                tv_sec: 0,
-                tv_nsec: 0,
-            };
+            // SAFETY: `libc::timespec` is a plain C POD struct (supports musl/time64 padding).
+            let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
             // SAFETY: `ts` is a valid mutable `libc::timespec` pointer for `clock_gettime`.
             let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
             if rc == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0 {
@@ -841,10 +839,8 @@ impl RealClock {
     pub fn boot_time_ns() -> u64 {
         #[cfg(target_os = "linux")]
         {
-            let mut ts = libc::timespec {
-                tv_sec: 0,
-                tv_nsec: 0,
-            };
+            // SAFETY: `libc::timespec` is a plain C POD struct (supports musl/time64 padding).
+            let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
             // SAFETY: `ts` is a valid mutable `libc::timespec` pointer for `clock_gettime`.
             let rc = unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) };
             if rc == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0 {

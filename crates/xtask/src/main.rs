@@ -267,9 +267,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", serde_json::to_string_pretty(&report)?);
             if !report.passed {
                 return Err(format!(
-                    "arch-check failed: CLOCK_HYGIENE violations={}, NO_SIM_DEPS_IN_PROD_LOCK violations={}",
+                    "arch-check failed: CLOCK_HYGIENE violations={} error={:?}, NO_SIM_DEPS_IN_PROD_LOCK violations={} error={:?}",
                     report.clock_hygiene.violations.len(),
+                    report.clock_hygiene.error,
                     report.no_sim_deps_in_prod_lock.violations.len(),
+                    report.no_sim_deps_in_prod_lock.error,
                 )
                 .into());
             }

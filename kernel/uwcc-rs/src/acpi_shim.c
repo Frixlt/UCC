@@ -601,6 +601,38 @@ static void uwcc_deadman_trigger_restore_nonblocking(bool only_if_idle)
 	spin_unlock(&uwcc_deadman_lock);
 }
 
+/*
+ * Bounded-wait restore helper for PM suspend/hibernation and reboot notifiers:
+ * spins briefly (up to `max_retries` x 10 ms) on `uwcc_ec_lock` so transient
+ * lock contention resolves synchronously before freeze/reboot without risking
+ * an unbounded deadlock on a wedged ACPICA evaluator. Falls back to deferred
+ * `system_wq` restore if the lock remains contended or restore fails.
+ */
+static void uwcc_deadman_trigger_restore_bounded(unsigned int max_retries)
+{
+	unsigned int attempt;
+	int ret;
+
+	for (attempt = 0; attempt < max_retries; attempt++) {
+		if (mutex_trylock(&uwcc_ec_lock)) {
+			ret = uwcc_ec_restore_fan_auto_locked();
+			mutex_unlock(&uwcc_ec_lock);
+			if (ret == 0 || ret == -ENODEV) {
+				spin_lock(&uwcc_deadman_lock);
+				uwcc_deadman.restore_pending = false;
+				uwcc_deadman.restore_only_if_idle = false;
+				uwcc_deadman.backoff_step = 0;
+				spin_unlock(&uwcc_deadman_lock);
+				return;
+			}
+			break;
+		}
+		if (attempt + 1 < max_retries)
+			msleep(10);
+	}
+	uwcc_deadman_trigger_restore_nonblocking(false);
+}
+
 static void uwcc_deadman_work_fn(struct work_struct *work)
 {
 	bool do_restore = false;
@@ -1312,7 +1344,19 @@ static long uwcc_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 				if (ret == 0) {
 					atomic_set_release(&ctx->fan_touched, 1);
 				} else if (atomic_dec_and_test(&uwcc_fan_writers)) {
-					uwcc_deadman_trigger_restore_nonblocking(true);
+					/*
+					 * Skip idle restore if validation failed before touching EC
+					 * or if a dead-man lease is actively armed (avoid false -ESTALE).
+					 */
+					bool should_restore = false;
+					if (ret != -EINVAL && ret != -EACCES &&
+					    ret != -EPERM && ret != -EFAULT) {
+						spin_lock(&uwcc_deadman_lock);
+						should_restore = !uwcc_deadman.armed;
+						spin_unlock(&uwcc_deadman_lock);
+					}
+					if (should_restore)
+						uwcc_deadman_trigger_restore_nonblocking(true);
 				}
 				mutex_unlock(&ctx->fan_lock);
 				return ret;
@@ -1840,7 +1884,7 @@ static int uwcc_pm_notify(struct notifier_block *nb, unsigned long action, void 
 		spin_unlock(&uwcc_deadman_lock);
 
 		cancel_delayed_work(&uwcc_deadman_work);
-		uwcc_deadman_trigger_restore_nonblocking(false);
+		uwcc_deadman_trigger_restore_bounded(5);
 		break;
 	case PM_POST_SUSPEND:
 	case PM_POST_HIBERNATION:
@@ -1876,15 +1920,20 @@ static int uwcc_reboot_notify(struct notifier_block *nb, unsigned long action, v
 	case SYS_RESTART:
 	case SYS_HALT:
 	case SYS_POWER_OFF:
+		/*
+		 * Close CLAIM/HEARTBEAT admission via `suspending = true` while keeping
+		 * `shutting_down = false` until `uwcc_acpi_exit()` so deferred restore
+		 * retries are NOT suppressed if `uwcc_ec_lock` is momentarily contended.
+		 */
 		spin_lock(&uwcc_deadman_lock);
-		uwcc_deadman.shutting_down = true;
+		uwcc_deadman.suspending = true;
 		uwcc_deadman.owner_ctx = NULL;
 		uwcc_deadman.armed = false;
 		uwcc_deadman.tripped = true;
 		spin_unlock(&uwcc_deadman_lock);
 
 		cancel_delayed_work(&uwcc_deadman_work);
-		uwcc_deadman_trigger_restore_nonblocking(false);
+		uwcc_deadman_trigger_restore_bounded(5);
 		break;
 	default:
 		break;

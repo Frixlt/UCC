@@ -474,6 +474,9 @@ impl DeadmanState {
         if owner_generation <= self.owner_generation {
             return Err(DeadmanError::Stale);
         }
+        if (owner_generation - self.owner_generation) > 1_000_000 {
+            return Err(DeadmanError::InvalidArgument);
+        }
         self.owner_id = Some(caller_id);
         self.owner_generation = owner_generation;
         self.last_seq = seq;
@@ -1490,5 +1493,19 @@ mod tests {
         for addr in [0x0726, 0x0727, 0x0748, 0x0752, 0x0783, 0x07B9, 0x07C5] {
             assert!(!is_manual_fan_ec_addr(addr));
         }
+    }
+
+    #[test]
+    fn test_deadman_claim_rejects_generation_jump_dos() {
+        let mut dm = DeadmanState::new();
+        let owner = core::num::NonZeroU64::new(1).unwrap();
+        assert_eq!(dm.claim(owner, 1, 0, 15_000, 1_000), Ok(15_000));
+        // Jump of exactly 1_000_000 is allowed
+        assert_eq!(dm.claim(owner, 1_000_001, 1, 15_000, 2_000), Ok(15_000));
+        // Jump of 1_000_001 (> 1_000_000) is rejected as InvalidArgument
+        assert_eq!(
+            dm.claim(owner, 2_000_002, 2, 15_000, 3_000),
+            Err(DeadmanError::InvalidArgument)
+        );
     }
 }

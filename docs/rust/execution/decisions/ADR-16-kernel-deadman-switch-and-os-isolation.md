@@ -22,14 +22,14 @@
 
 Добавляются новый capability-флаг и защищённый ioctl-контур:
 - **`UWCC_FLAG_HAS_DEADMAN`** = `(1U << 9)` (`BIT(9)`) в `struct uwcc_info.flags`.
-- **`UWCC_IOC_HEARTBEAT`** = `_IOWR(UWCC_IOCTL_MAGIC, 0x09, struct uwcc_heartbeat)` с полями:
+- **`UWCC_IOC_HEARTBEAT`** = `_IOW(UWCC_IOCTL_MAGIC, 0x09, struct uwcc_heartbeat)` (Phase 0a-Kernel preview UAPI, размер `24` байта, выравнивание `8`) с полями:
   - `seq: __u64` — строго монотонный номер подтверждённого цикла контроля (`tick_fans_once`, включая свежесть датчиков температуры в пределах age budget и отсутствие unresolved опасной записи);
-  - `owner_generation: __u64` — монотонный kernel token (opaque cookie), выданный ядром в рамках incarnation и привязанный к конкретному open file description;
-  - `timeout_ms: __u32` — запрашиваемый бюджет lease (ограниченный верхним пределом драйвера/HIL);
-  - `flags: __u32` — управляющие флаги (флаги зарезервированы (`0` для регулярного heartbeat); на уровне контракта `C03` операция `CLAIM` разделена с `HEARTBEAT`).
-- **Нормативное разграничение `CLAIM` и `HEARTBEAT` (`C03`, `CA-02`):** операции захвата владения (`CLAIM`) и продления lease (`HEARTBEAT`) строго разделены семантически на уровне автомата ядра (и при необходимости могут быть разнесены по отдельным ioctl-кодам без изменения контракта `C03`):
-  1. **`CLAIM`** (отдельный `CLAIM` handshake / dedicated claim) допустим **только** на open file description с правами `FMODE_WRITE + CAP_SYS_ADMIN` из состояния `Free` после подтверждённого `VerifiedAuto` и `Retired` предыдущего владельца; ядро выдаёт новый монотонный `owner_generation` token. Повторный `CLAIM` на уже занятом домене или без `VerifiedAuto` отклоняется.
-  2. **`HEARTBEAT`** (без отдельного `CLAIM` handshake) валиден **исключительно** на активном open file description при точном совпадении `owner_generation` и строго возрастающем `seq > last_seq`; `HEARTBEAT` никогда не выполняет неявный захват владения.
+  - `owner_generation: __u64` — строго монотонный идентификатор владения (в Phase 0a-Kernel preview передаётся клиентом с проверкой ядром `> current`, `!= 0`, `!= U64_MAX` и анти-DoS лимитом скачка `<= 1_000_000`; привязан ядром к конкретному open file description `ctx`; в Target `C03` GA / Phase 3A может быть расширен до `_IOWR` kernel-issued opaque cookie);
+  - `timeout_ms: __u32` — запрашиваемый бюджет lease (`0` → `15_000` мс по умолчанию, допустимый диапазон `5_000..=30_000` мс);
+  - `flags: __u32` — управляющие флаги (`0` для регулярного `HEARTBEAT`; `BIT(0)` для явного `CLAIM` handshake в Phase 0a-Kernel preview; остальные биты отклоняются с `-EINVAL`).
+- **Нормативное разграничение `CLAIM` и `HEARTBEAT` (`C03`, `CA-02`):** операции захвата владения (`CLAIM`) и продления lease (`HEARTBEAT`) строго разделены семантически на уровне автомата ядра (и в Phase 3A GA могут быть дополнительно разнесены по отдельным ioctl-кодам рядом с `UWCC_IOC_EC_CAS` без изменения контракта `C03`):
+  1. **`CLAIM`** (явный `CLAIM` handshake с `flags == BIT(0)`) допустим **только** на open file description с правами `FMODE_WRITE + CAP_SYS_ADMIN` при отсутствии `restore_pending`/`suspending`/`shutting_down`, не занятом активном владельце и строго растущем `owner_generation` (в пределах анти-DoS лимита `+1_000_000`). Повторный `CLAIM` на уже занятом домене или при `restore_pending` отклоняется (`-EBUSY` / `-EAGAIN`).
+  2. **`HEARTBEAT`** (`flags == 0`) валиден **исключительно** на активном open file description при точном совпадении `owner_generation`, неистёкшем дедлайне, сброшенном `tripped` и строго возрастающем `seq > last_seq`; `HEARTBEAT` никогда не выполняет неявный захват владения и никогда не сбрасывает `tripped`.
   3. Каждая опасная запись в регистры ручного управления вентиляторами авторизуется в последней проверяемой точке по активному `owner_generation` и неистёкшему lease.
 - **Отложенный `UWCC_IOC_EC_CAS`:** ioctl **`UWCC_IOC_EC_CAS` (`0x0A`)** и флаг **`UWCC_FLAG_HAS_CAS` (`BIT(10)`)** **отложены в Phase 3A** (`v1.1.6`) и не входят в дельту Phase 0a-Kernel. В соответствии с `C04` compare-write против firmware допустим только при подтверждённой семантике примитива, без универсального fallback на сериализованный read-before-compensate для firmware-shared ресурсов.
 

@@ -80,9 +80,12 @@ fn open_with_cloexec_sets_fd_cloexec_and_dup_preserves_original_control() {
     );
 
     // 3. dup() creates a descriptor without FD_CLOEXEC without clearing FD_CLOEXEC on the original.
-    let dup_fd = unsafe { libc::dup(dev_fd) };
-    assert!(dup_fd >= 0, "dup() must succeed");
-    let dup_flags = unsafe { libc::fcntl(dup_fd, libc::F_GETFD) };
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let raw_dup = unsafe { libc::dup(dev_fd) };
+    assert!(raw_dup >= 0, "dup() must succeed");
+    // SAFETY: `raw_dup` is a freshly duplicated valid file descriptor owned exclusively here.
+    let dup_fd = unsafe { OwnedFd::from_raw_fd(raw_dup) };
+    let dup_flags = unsafe { libc::fcntl(dup_fd.as_raw_fd(), libc::F_GETFD) };
     assert!(dup_flags >= 0, "fcntl(F_GETFD) on dup fd must succeed");
     assert_eq!(
         dup_flags & libc::FD_CLOEXEC,
@@ -97,9 +100,7 @@ fn open_with_cloexec_sets_fd_cloexec_and_dup_preserves_original_control() {
         0,
         "dup() must not disturb FD_CLOEXEC control on the original descriptor"
     );
-
-    let close_rc = unsafe { libc::close(dup_fd) };
-    assert_eq!(close_rc, 0, "closing dup_fd must succeed");
+    drop(dup_fd);
 }
 
 #[test]
@@ -268,4 +269,44 @@ fn uwcc_backend_fails_closed_when_deadman_flag_absent() {
         journal_before,
         "fail-closed UwccBackend fan writes must not issue any EC or heartbeat writes"
     );
+}
+
+#[test]
+fn uwcc_backend_without_deadman_keeps_telemetry_and_set_fans_auto() {
+    let transport = Arc::new(MockUwccTransport::chassis_0x1a_default());
+    let mut info = transport.get_info().expect("get_info");
+    info.flags &= !UWCC_FLAG_HAS_DEADMAN;
+    transport.set_info(info);
+
+    let backend = UwccBackend::new(Arc::clone(&transport) as _, None, None);
+    assert!(
+        !backend.capabilities().device.fan_control,
+        "manual fan_control must be fail-closed without UWCC_FLAG_HAS_DEADMAN"
+    );
+    // Fan telemetry remains readable
+    let _pct = backend
+        .read_fan_speed_percent(0)
+        .expect("read_fan_speed_percent telemetry must still work without dead-man");
+    // Safe return-to-auto remains permitted
+    backend
+        .set_fans_auto()
+        .expect("set_fans_auto must remain permitted without dead-man");
+}
+
+#[test]
+fn deadman_disabled_when_api_version_mismatches() {
+    let transport = MockUwccTransport::new();
+    let mut info = transport.get_info().expect("get_info");
+    info.api_version = info.api_version.wrapping_add(1);
+    info.flags = UWCC_FLAG_HAS_EC | UWCC_FLAG_HAS_DEADMAN;
+    transport.set_info(info);
+
+    assert!(
+        !transport.has_deadman(),
+        "has_deadman() must return false when api_version != UWCC_API_VERSION"
+    );
+    assert!(matches!(
+        transport.claim_fan_owner(1, UWCC_DEADMAN_DEFAULT_MS),
+        Err(PlatformError::Unsupported(_))
+    ));
 }

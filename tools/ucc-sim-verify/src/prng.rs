@@ -102,12 +102,13 @@ impl Shrink for u8 {
             return Vec::new();
         }
         let mut out = vec![0];
-        let half = *self / 2;
-        if half != 0 && half != *self {
-            out.push(half);
-        }
-        if *self > 1 {
-            out.push(*self - 1);
+        let mut step = *self / 2;
+        while step > 0 {
+            let cand = *self - step;
+            if cand != 0 && cand != *self && !out.contains(&cand) {
+                out.push(cand);
+            }
+            step /= 2;
         }
         out
     }
@@ -119,12 +120,13 @@ impl Shrink for u16 {
             return Vec::new();
         }
         let mut out = vec![0];
-        let half = *self / 2;
-        if half != 0 && half != *self {
-            out.push(half);
-        }
-        if *self > 1 {
-            out.push(*self - 1);
+        let mut step = *self / 2;
+        while step > 0 {
+            let cand = *self - step;
+            if cand != 0 && cand != *self && !out.contains(&cand) {
+                out.push(cand);
+            }
+            step /= 2;
         }
         out
     }
@@ -258,26 +260,34 @@ where
 /// Parses regression seeds from a `proptest-regressions/` text file.
 ///
 /// Format: lines of `<property_name> <hex_or_dec_seed>` ignoring `#` comments and blank lines.
-#[must_use]
-pub fn parse_regression_seeds(contents: &str) -> Vec<(String, u64)> {
+pub fn parse_regression_seeds(contents: &str) -> Result<Vec<(String, u64)>, String> {
     let mut entries = Vec::new();
-    for raw_line in contents.lines() {
+    for (idx, raw_line) in contents.lines().enumerate() {
+        let line_no = idx + 1;
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
         let mut parts = line.split_whitespace();
-        if let (Some(name), Some(seed_str)) = (parts.next(), parts.next()) {
-            let cleaned = seed_str.replace('_', "");
-            let parsed = if let Some(hex) = cleaned.strip_prefix("0x") {
-                u64::from_str_radix(hex, 16).ok()
-            } else {
-                cleaned.parse::<u64>().ok()
-            };
-            if let Some(seed) = parsed {
-                entries.push((name.to_string(), seed));
-            }
+        let name = parts
+            .next()
+            .ok_or_else(|| format!("line {line_no}: missing property name"))?;
+        let seed_str = parts
+            .next()
+            .ok_or_else(|| format!("line {line_no}: missing seed for `{name}`"))?;
+        if let Some(extra) = parts.next() {
+            return Err(format!("line {line_no}: unexpected trailing token `{extra}`"));
         }
+        let cleaned = seed_str.replace('_', "");
+        let seed = if let Some(hex) = cleaned.strip_prefix("0x").or_else(|| cleaned.strip_prefix("0X")) {
+            u64::from_str_radix(hex, 16)
+                .map_err(|e| format!("line {line_no}: invalid hex seed `{seed_str}`: {e}"))?
+        } else {
+            cleaned
+                .parse::<u64>()
+                .map_err(|e| format!("line {line_no}: invalid decimal seed `{seed_str}`: {e}"))?
+        };
+        entries.push((name.to_string(), seed));
     }
-    entries
+    Ok(entries)
 }

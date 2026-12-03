@@ -715,10 +715,21 @@ impl SimExecutionPorts {
                         unknown: true,
                     }
                 }
-                FaultKind::Enospc | FaultKind::TornTail => CasOutcome::Failed {
-                    reason: format!("compensation persistence fault: {kind:?}"),
-                    unknown: false,
-                },
+                FaultKind::Enospc => {
+                    self.persistence.enospc_hits = self.persistence.enospc_hits.saturating_add(1);
+                    CasOutcome::Failed {
+                        reason: format!("compensation persistence fault: {kind:?}"),
+                        unknown: false,
+                    }
+                }
+                FaultKind::TornTail => {
+                    self.persistence.torn_tail_hits = self.persistence.torn_tail_hits.saturating_add(1);
+                    self.persistence.journal_corrupted = true;
+                    CasOutcome::Failed {
+                        reason: format!("compensation persistence fault: {kind:?}"),
+                        unknown: false,
+                    }
+                }
             };
         }
 
@@ -729,11 +740,9 @@ impl SimExecutionPorts {
             };
         };
 
-        // External EC autonomous override yields CompensationConflict (0 compensating writes).
-        if slot.thermal_override_active
-            && slot.value != *target_value
-            && slot.value != *baseline_value
-        {
+        // External EC autonomous override yields CompensationConflict (0 compensating writes),
+        // including the ABA case where EC autonomously wrote the same value as `target_value`.
+        if slot.thermal_override_active && slot.value != *baseline_value {
             return CasOutcome::Conflict {
                 observed: slot.value.clone(),
             };
@@ -775,6 +784,21 @@ impl SimExecutionPorts {
                     self.inject_ec_autonomous_write(resource, obs.clone());
                     CasOutcome::Conflict { observed: obs }
                 }
+                FaultKind::Enospc => {
+                    self.persistence.enospc_hits = self.persistence.enospc_hits.saturating_add(1);
+                    CasOutcome::Failed {
+                        reason: format!("compensation persistence fault during CAS: {kind:?}"),
+                        unknown: false,
+                    }
+                }
+                FaultKind::TornTail => {
+                    self.persistence.torn_tail_hits = self.persistence.torn_tail_hits.saturating_add(1);
+                    self.persistence.journal_corrupted = true;
+                    CasOutcome::Failed {
+                        reason: format!("compensation persistence fault during CAS: {kind:?}"),
+                        unknown: false,
+                    }
+                }
                 _ => CasOutcome::Failed {
                     reason: format!("compensation fault during CAS: {kind:?}"),
                     unknown: true,
@@ -796,6 +820,19 @@ impl SimExecutionPorts {
         };
 
         if let Some(kind) = faults.check_fault(&res_label, FaultPoint::AfterEffectBeforeAck, t_ns) {
+            match kind {
+                FaultKind::EcThermalOverride { override_value } => {
+                    self.inject_ec_autonomous_write(resource, ResourceValue::Int(override_value));
+                }
+                FaultKind::Enospc => {
+                    self.persistence.enospc_hits = self.persistence.enospc_hits.saturating_add(1);
+                }
+                FaultKind::TornTail => {
+                    self.persistence.torn_tail_hits = self.persistence.torn_tail_hits.saturating_add(1);
+                    self.persistence.journal_corrupted = true;
+                }
+                _ => {}
+            }
             return CasOutcome::Failed {
                 reason: format!("compensation ack lost: {kind:?}"),
                 unknown: true,

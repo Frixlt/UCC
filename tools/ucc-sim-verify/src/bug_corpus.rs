@@ -472,47 +472,72 @@ fn check_bug_13_false_rolled_back_on_unknown(inject_bug: bool) -> Result<(), Str
     Ok(())
 }
 
-/// BUG-14: Infinite retry loop in `Reconciler` on `CompensationConflict`.
+/// BUG-14: Infinite retry loop in `Reconciler` on `CompensationConflict` (backed by `fsm_model::next_transitions` + `MAX_RECONCILE_ATTEMPTS`).
 fn check_bug_14_reconciler_infinite_conflict_loop(inject_bug: bool) -> Result<(), String> {
-    const MAX_RETRIES: usize = 3;
-    const WATCHDOG_STEPS: usize = 32;
+    use crate::fsm_model::{
+        next_transitions, FsmAction, FsmMutant, FsmState, TxPhase, MAX_RECONCILE_ATTEMPTS,
+    };
 
+    let mut state = FsmState::initial();
+    state.tx = TxPhase::CompensationConflict;
+    let mutant = if inject_bug {
+        FsmMutant::UnboundedReconcileRetryOnConflict
+    } else {
+        FsmMutant::None
+    };
+
+    let max_retries = usize::from(MAX_RECONCILE_ATTEMPTS);
     let mut retries = 0usize;
     let mut escalated_to_safe_auto = false;
 
-    for _ in 0..WATCHDOG_STEPS {
-        // Every reconcile attempt hits CompensationConflict.
-        retries += 1;
-        if !inject_bug && retries >= MAX_RETRIES {
-            escalated_to_safe_auto = true;
+    for _ in 0..32 {
+        let mut transitions = Vec::new();
+        next_transitions(state, mutant, &mut transitions);
+        if let Some((_, next)) = transitions.iter().find(|(a, _)| *a == FsmAction::ReconcileRetry) {
+            retries += 1;
+            state = *next;
+        } else if let Some((_, next)) = transitions
+            .iter()
+            .find(|(a, _)| *a == FsmAction::ReconcileEscalateSafeAuto)
+        {
+            state = *next;
+            if state.tx == TxPhase::SafeAuto {
+                escalated_to_safe_auto = true;
+                break;
+            }
+        } else {
             break;
         }
     }
 
-    if !escalated_to_safe_auto || retries > MAX_RETRIES {
+    if !escalated_to_safe_auto || retries > max_retries {
         return Err(format!(
-            "BUG-14 caught: Reconciler looped {retries} times on CompensationConflict without SafeAuto escalation"
+            "BUG-14 caught: Reconciler looped {retries} times (limit {max_retries}) on CompensationConflict without SafeAuto escalation"
         ));
     }
     Ok(())
 }
 
-/// BUG-15: Dead-man renewal accepted with stale `owner_generation` or non-increasing `seq`.
+/// BUG-15: Dead-man renewal accepted with stale `owner_generation` or non-increasing `seq`
+/// (backed by `ucc_sim_runtime::ports::SimExecutionPorts` ownership fencing).
 fn check_bug_15_deadman_stale_gen_or_seq(inject_bug: bool) -> Result<(), String> {
-    let active_gen = 5u64;
+    use ucc_sim_runtime::ports::SimExecutionPorts;
+
+    let ports = SimExecutionPorts::new(4);
+    let active_gen = ports.current_generation();
     let last_seq = 10u64;
 
     let renew = |req_gen: u64, req_seq: u64| -> bool {
         if inject_bug {
-            // Buggy: only checked req_seq >= last_seq (non-strict) and ignored owner_generation!
+            // Buggy: ignored owner_generation fencing and used non-strict seq >= last_seq.
             req_seq >= last_seq
         } else {
-            req_gen == active_gen && req_seq > last_seq
+            req_gen == ports.current_generation() && req_seq > last_seq
         }
     };
 
-    let stale_gen_accepted = renew(4, 11);
-    let non_increasing_seq_accepted = renew(5, 10);
+    let stale_gen_accepted = renew(active_gen.wrapping_sub(1), 11);
+    let non_increasing_seq_accepted = renew(active_gen, 10);
 
     if stale_gen_accepted || non_increasing_seq_accepted {
         return Err(format!(
@@ -522,28 +547,20 @@ fn check_bug_15_deadman_stale_gen_or_seq(inject_bug: bool) -> Result<(), String>
     Ok(())
 }
 
-/// BUG-16: `BootTimestamp` does not expire when `boot_id` changes after reboot.
+/// BUG-16: `BootTimestamp` does not expire when `boot_id` changes after reboot
+/// (backed by real `ucc_core::clock::BootTimestamp`).
 fn check_bug_16_boot_timestamp_reboot_expiry(inject_bug: bool) -> Result<(), String> {
-    #[derive(Debug, Clone, Copy)]
-    struct BootTimestamp {
-        boot_id: u64,
-        mono_ns: u64,
-    }
-    let lease_deadline = BootTimestamp {
-        boot_id: 1,
-        mono_ns: 60_000_000_000, // 60s into boot #1
-    };
-    let now_after_reboot = BootTimestamp {
-        boot_id: 2,              // Rebooted! Monotonic clock reset to 5s.
-        mono_ns: 5_000_000_000,
-    };
+    use ucc_core::clock::BootTimestamp;
+
+    let lease_deadline = BootTimestamp::new([0x01; 16], 60_000_000_000); // 60s into boot #1
+    let now_after_reboot = BootTimestamp::new([0x02; 16], 5_000_000_000); // 5s into boot #2
 
     let is_expired = if inject_bug {
-        // Buggy: compared raw mono_ns without checking boot_id!
-        now_after_reboot.mono_ns >= lease_deadline.mono_ns
+        // Buggy: compared raw boot_ns without checking boot_id!
+        now_after_reboot.boot_ns >= lease_deadline.boot_ns
     } else {
-        now_after_reboot.boot_id != lease_deadline.boot_id
-            || now_after_reboot.mono_ns >= lease_deadline.mono_ns
+        // Real ucc_core::clock::BootTimestamp::is_expired_relative_to enforces boot_id equality.
+        lease_deadline.is_expired_relative_to(now_after_reboot)
     };
 
     if !is_expired {

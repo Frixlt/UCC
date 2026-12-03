@@ -54,6 +54,8 @@ pub struct ClockHygieneReport {
     pub passed: bool,
     pub files_scanned: usize,
     pub violations: Vec<ClockViolation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -106,6 +108,7 @@ pub fn run_arch_check(repo_root: &Path) -> ArchCheckReport {
 /// annotations.
 pub fn check_clock_hygiene(repo_root: &Path) -> ClockHygieneReport {
     let mut rs_files = Vec::new();
+    let mut io_errors = Vec::new();
     for rel in CLOCK_HYGIENE_TARGETS {
         let target = repo_root.join(rel);
         if target.is_file() {
@@ -113,7 +116,9 @@ pub fn check_clock_hygiene(repo_root: &Path) -> ClockHygieneReport {
                 rs_files.push(target);
             }
         } else if target.is_dir() {
-            collect_prod_rs_files(&target, &mut rs_files);
+            if let Err(err) = collect_prod_rs_files(&target, &mut rs_files) {
+                io_errors.push(format!("{rel}: {err}"));
+            }
         }
     }
     rs_files.sort();
@@ -126,35 +131,48 @@ pub fn check_clock_hygiene(repo_root: &Path) -> ClockHygieneReport {
             .unwrap_or(path)
             .to_string_lossy()
             .replace('\\', "/");
-        if let Ok(content) = fs::read_to_string(path) {
-            scan_rust_source_for_instant_now(&rel_str, &content, &mut violations);
+        match fs::read_to_string(path) {
+            Ok(content) => scan_rust_source_for_instant_now(&rel_str, &content, &mut violations),
+            Err(err) => io_errors.push(format!("{rel_str}: {err}")),
         }
     }
 
+    let error = if !io_errors.is_empty() {
+        Some(format!("CLOCK_HYGIENE I/O error: {}", io_errors.join("; ")))
+    } else if rs_files.is_empty() {
+        Some("CLOCK_HYGIENE scanned 0 Rust files under target paths".to_string())
+    } else {
+        None
+    };
+
     ClockHygieneReport {
         rule: "CLOCK_HYGIENE",
-        passed: violations.is_empty(),
+        passed: error.is_none() && violations.is_empty(),
         files_scanned: rs_files.len(),
         violations,
+        error,
     }
 }
 
-fn collect_prod_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+fn collect_prod_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries = fs::read_dir(dir).map_err(|e| format!("read_dir failed: {e}"))?;
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("dir entry error: {e}"))?;
+        paths.push(entry.path());
+    }
     paths.sort();
     for path in paths {
         if path.is_dir() {
             if path.file_name().and_then(|n| n.to_str()) == Some("tests") {
                 continue;
             }
-            collect_prod_rs_files(&path, out);
+            collect_prod_rs_files(&path, out)?;
         } else if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
             out.push(path);
         }
     }
+    Ok(())
 }
 
 fn is_ident_start(b: u8) -> bool {
@@ -187,11 +205,17 @@ fn has_clock_hygiene_marker(lines: &[&str], line_num: usize) -> bool {
 
 fn is_cfg_test_attribute(attr_body: &str) -> bool {
     let compact: String = attr_body.chars().filter(|c| !c.is_whitespace()).collect();
-    compact == "cfg(test)"
-        || compact.starts_with("cfg(all(test,")
-        || compact.starts_with("cfg(any(test,")
-        || compact.contains(",test)")
-            && (compact.starts_with("cfg(all(") || compact.starts_with("cfg(any("))
+    if compact == "cfg(test)" {
+        return true;
+    }
+    // Only `cfg(all(..., test, ...))` guarantees test-only compilation;
+    // `cfg(any(test, ...))` compiles in non-test builds and must NOT be skipped.
+    if let Some(inner) = compact.strip_prefix("cfg(all(").and_then(|s| s.strip_suffix("))")) {
+        if !inner.contains("any(") {
+            return inner.split(',').any(|part| part == "test");
+        }
+    }
+    false
 }
 
 fn skip_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
@@ -337,13 +361,13 @@ fn scan_rust_source_for_instant_now(
         // Character literals (distinguished from lifetimes like 'a or 'static)
         if bytes[i] == b'\'' {
             if i + 1 < len && bytes[i + 1] == b'\\' {
+                // Consume opening `'` and the escape sequence (`\`, `'`, `n`, `xNN`, `u{...}`, etc.)
                 i += 2;
+                if i < len {
+                    i += 1; // consume escaped char itself (e.g. `\` in `'\\'` or `'` in `'\''`)
+                }
                 while i < len && bytes[i] != b'\'' && bytes[i] != b'\n' {
-                    if bytes[i] == b'\\' && i + 1 < len {
-                        i += 2;
-                    } else {
-                        i += 1;
-                    }
+                    i += 1;
                 }
                 if i < len && bytes[i] == b'\'' {
                     i += 1;
@@ -363,6 +387,37 @@ fn scan_rust_source_for_instant_now(
             i += 2;
             let mut depth = 1usize;
             while i < len && depth > 0 {
+                // Raw string literals inside attributes: r#"..."#
+                if bytes[i] == b'r' {
+                    let mut j = i + 1;
+                    let mut hashes = 0usize;
+                    while j < len && bytes[j] == b'#' {
+                        hashes += 1;
+                        j += 1;
+                    }
+                    if j < len && bytes[j] == b'"' {
+                        i = j + 1;
+                        while i < len {
+                            if bytes[i] == b'\n' {
+                                line_num += 1;
+                            }
+                            if bytes[i] == b'"' {
+                                let mut k = i + 1;
+                                let mut closing = 0usize;
+                                while closing < hashes && k < len && bytes[k] == b'#' {
+                                    closing += 1;
+                                    k += 1;
+                                }
+                                if closing == hashes {
+                                    i = k;
+                                    break;
+                                }
+                            }
+                            i += 1;
+                        }
+                        continue;
+                    }
+                }
                 match bytes[i] {
                     b'\n' => {
                         line_num += 1;
@@ -376,11 +431,35 @@ fn scan_rust_source_for_instant_now(
                         depth -= 1;
                         i += 1;
                     }
+                    b'\'' => {
+                        if i + 1 < len && bytes[i + 1] == b'\\' {
+                            i += 2;
+                            if i < len {
+                                if bytes[i] == b'\n' {
+                                    line_num += 1;
+                                }
+                                i += 1;
+                            }
+                            while i < len && bytes[i] != b'\'' && bytes[i] != b'\n' {
+                                i += 1;
+                            }
+                            if i < len && bytes[i] == b'\'' {
+                                i += 1;
+                            }
+                        } else if i + 2 < len && bytes[i + 2] == b'\'' {
+                            i += 3;
+                        } else {
+                            i += 1;
+                        }
+                    }
                     b'"' => {
                         i += 1;
                         while i < len {
                             if bytes[i] == b'\\' {
-                                i += 2;
+                                if i + 1 < len && bytes[i + 1] == b'\n' {
+                                    line_num += 1;
+                                }
+                                i = (i + 2).min(len);
                             } else if bytes[i] == b'"' {
                                 i += 1;
                                 break;
@@ -529,6 +608,31 @@ fn scan_rust_source_for_instant_now(
                             }
                         }
                     }
+                } else if ident == "elapsed" {
+                    // Check for `.elapsed()` method call (preceded by `.` and followed by `(`)
+                    let mut prev = start;
+                    while prev > 0 && bytes[prev - 1].is_ascii_whitespace() {
+                        prev -= 1;
+                    }
+                    let preceded_by_dot = prev > 0 && bytes[prev - 1] == b'.';
+                    let p_after = skip_ws_and_comments(bytes, end);
+                    let followed_by_paren = p_after < len && bytes[p_after] == b'(';
+                    if preceded_by_dot && followed_by_paren {
+                        let allowed = in_real_clock_impl_until_depth.is_some()
+                            || in_monotonic_now_until_depth.is_some()
+                            || has_clock_hygiene_marker(&lines, line_num);
+                        if !allowed {
+                            let snippet = lines
+                                .get(line_num.saturating_sub(1))
+                                .map(|l| l.trim().to_string())
+                                .unwrap_or_default();
+                            violations.push(ClockViolation {
+                                file: rel_path.to_string(),
+                                line: line_num,
+                                snippet,
+                            });
+                        }
+                    }
                 }
             }
             _ => {
@@ -668,12 +772,18 @@ pub fn check_no_sim_deps_in_lock_content(lock_content: &str) -> SimDepsLockRepor
         &mut violations,
     );
 
+    let error = if packages_scanned == 0 {
+        Some("No [[package]] entries found in Cargo.lock".to_string())
+    } else {
+        None
+    };
+
     SimDepsLockReport {
         rule: "NO_SIM_DEPS_IN_PROD_LOCK",
-        passed: packages_scanned > 0 && violations.is_empty(),
+        passed: error.is_none() && violations.is_empty(),
         packages_scanned,
         violations,
-        error: None,
+        error,
     }
 }
 
@@ -884,12 +994,64 @@ pub fn validate_perf_baseline_schema(json: &Value) -> Vec<String> {
         Some(other) => errors.push(format!("Invalid perf baseline status: {other}")),
         None => errors.push("Missing required string field: status".to_string()),
     }
+    if let Some(metrics) = root.get("metrics").and_then(Value::as_object) {
+        if let (Some(pss), Some(rss)) = (
+            metrics.get("pss_kib").and_then(Value::as_f64),
+            metrics.get("rss_kib").and_then(Value::as_f64),
+        ) {
+            if pss > rss {
+                errors.push("Invalid memory metrics: `metrics.pss_kib` > `metrics.rss_kib`".to_string());
+            }
+        }
+    }
+
     match root.get("budgets").and_then(|v| v.as_object()) {
-        Some(budgets) if !budgets.is_empty() => {}
+        Some(budgets) if !budgets.is_empty() => {
+            const REQUIRED_BUDGET_PAIRS: &[(&str, &str)] = &[
+                ("idle_cpu_pct", "max_idle_cpu_pct"),
+                ("rss_kib", "max_rss_kib"),
+                ("pss_kib", "max_pss_kib"),
+                ("wakeups_per_sec", "max_wakeups_per_sec"),
+                ("dbus_read_p50_us", "max_dbus_read_p50_us"),
+                ("dbus_read_p99_us", "max_dbus_read_p99_us"),
+                ("dbus_write_p50_us", "max_dbus_write_p50_us"),
+                ("dbus_write_p99_us", "max_dbus_write_p99_us"),
+            ];
+            let metrics_obj = root.get("metrics").and_then(Value::as_object);
+            for &(metric_key, budget_key) in REQUIRED_BUDGET_PAIRS {
+                match budgets.get(budget_key).and_then(Value::as_f64) {
+                    Some(max_val) if max_val.is_finite() && max_val >= 0.0 => {
+                        if let Some(mval) = metrics_obj
+                            .and_then(|m| m.get(metric_key))
+                            .and_then(Value::as_f64)
+                        {
+                            if mval > max_val {
+                                errors.push(format!(
+                                    "Metric `metrics.{metric_key}` ({mval}) exceeds `budgets.{budget_key}` ({max_val})"
+                                ));
+                            }
+                        }
+                    }
+                    _ => errors.push(format!(
+                        "Missing or invalid non-negative numeric field `budgets.{budget_key}`"
+                    )),
+                }
+            }
+        }
         _ => errors.push("Missing or empty required object field: budgets".to_string()),
     }
     match root.get("workspace_counts").and_then(Value::as_object) {
-        Some(counts) if !counts.is_empty() => {}
+        Some(counts) if !counts.is_empty() => {
+            match counts.get("workspace_crates").and_then(Value::as_u64) {
+                Some(n) if (n as usize) >= MIN_WORKSPACE_CRATES => {}
+                Some(n) => errors.push(format!(
+                    "Invalid `workspace_counts.workspace_crates`: {n} < {MIN_WORKSPACE_CRATES}"
+                )),
+                None => errors.push(
+                    "Missing numeric field `workspace_counts.workspace_crates`".to_string(),
+                ),
+            }
+        }
         _ => errors.push("Missing or empty object field `workspace_counts`".to_string()),
     }
 
@@ -913,7 +1075,16 @@ mod tests {
         r#"{
   "schema_version": "1.0.0",
   "status": "provisional_budget_pending_hil",
-            "budgets": { "max_idle_cpu_pct": 1.0 },
+  "budgets": {
+    "max_idle_cpu_pct": 1.0,
+    "max_rss_kib": 20480,
+    "max_pss_kib": 14336,
+    "max_wakeups_per_sec": 2.0,
+    "max_dbus_read_p50_us": 300,
+    "max_dbus_read_p99_us": 1500,
+    "max_dbus_write_p50_us": 750,
+    "max_dbus_write_p99_us": 4000
+  },
   "baseline_commit": "61c550f",
   "reference_master_plan_baseline": "9164703",
   "metrics": {
@@ -1166,5 +1337,55 @@ version = "0.1.0"
             "repo Cargo.lock has forbidden sim deps: {:?}",
             lock_report.violations
         );
+    }
+
+    #[test]
+    fn clock_hygiene_detects_elapsed_and_cfg_any_and_char_escapes() {
+        let dir = TempDir::new().expect("tempdir");
+        write_file(
+            dir.path(),
+            "crates/ucc-hardware/src/sample.rs",
+            r#"
+pub fn bad_elapsed(start: std::time::Instant) -> u64 {
+    let has_bs = "a\\b".contains('\\') && "a'b".contains('\'');
+    let _ = has_bs;
+    start.elapsed().as_secs()
+}
+
+#[cfg(any(test, feature = "debug-timing"))]
+pub fn bad_cfg_any() {
+    let _ = std::time::Instant::now();
+}
+
+#[cfg(all(unix, test))]
+pub fn allowed_cfg_all_test() {
+    let _ = std::time::Instant::now();
+}
+"#,
+        );
+        let report = check_clock_hygiene(dir.path());
+        assert!(!report.passed);
+        assert_eq!(report.violations.len(), 2, "expected .elapsed() + cfg(any(test,...)) violations, got: {:?}", report.violations);
+    }
+
+    #[test]
+    fn sim_deps_lock_fails_closed_on_empty_lockfile() {
+        let dir = TempDir::new().expect("tempdir");
+        write_file(dir.path(), "Cargo.lock", "# empty\n");
+        let report = check_no_sim_deps_in_prod_lock(dir.path());
+        assert!(!report.passed);
+        assert_eq!(report.packages_scanned, 0);
+        assert!(report.error.as_deref().unwrap_or("").contains("No [[package]]"));
+    }
+
+    #[test]
+    fn baseline_check_rejects_budget_exceeded_and_pss_gt_rss() {
+        let bad = valid_baseline_json()
+            .replace("\"pss_kib\": 9216", "\"pss_kib\": 18000")
+            .replace("\"idle_cpu_pct\": 0.25", "\"idle_cpu_pct\": 2.5");
+        let val: Value = serde_json::from_str(&bad).unwrap();
+        let errs = validate_perf_baseline_schema(&val);
+        assert!(errs.iter().any(|e| e.contains("pss_kib")));
+        assert!(errs.iter().any(|e| e.contains("max_idle_cpu_pct")));
     }
 }

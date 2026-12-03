@@ -620,7 +620,16 @@ pub fn assemble_8051(source: &str) -> Result<Vec<u8>, It5571Error> {
                     message: "ORG requires an address operand".to_string(),
                 });
             };
-            pc = parse_u16(arg, line_no)?;
+            let new_pc = parse_u16(arg, line_no)?;
+            if new_pc < pc {
+                return Err(It5571Error::AssemblyError {
+                    line: line_no,
+                    message: format!(
+                        "backward ORG 0x{new_pc:04X} < current PC 0x{pc:04X} is forbidden"
+                    ),
+                });
+            }
+            pc = new_pc;
             continue;
         }
 
@@ -645,6 +654,15 @@ pub fn assemble_8051(source: &str) -> Result<Vec<u8>, It5571Error> {
         let target_len = usize::from(item.addr);
         if rom.len() < target_len {
             rom.resize(target_len, 0x00);
+        } else if rom.len() > target_len {
+            return Err(It5571Error::AssemblyError {
+                line: item.line_no,
+                message: format!(
+                    "overlapping ROM emission at 0x{:04X} (rom.len()={})",
+                    item.addr,
+                    rom.len()
+                ),
+            });
         }
         encode_instruction(
             &item.mnemonic,
@@ -1073,5 +1091,16 @@ mod tests {
             xram.write(0x1000, 0x42),
             Err(It5571Error::XramOutOfBounds { addr: 0x1000 })
         );
+    }
+
+    #[test]
+    fn backward_org_is_rejected() {
+        let asm = "ORG 0x0010
+NOP
+ORG 0x0008
+NOP
+";
+        let res = assemble_8051(asm);
+        assert!(matches!(res, Err(It5571Error::AssemblyError { .. })));
     }
 }

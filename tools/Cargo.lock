@@ -132,6 +132,10 @@ dependencies = [
 [[package]]
 name = "ucc-sim-verify"
 version = "0.1.0"
+dependencies = [
+ "ucc-core",
+ "ucc-sim-runtime",
+]
 
 [[package]]
 name = "unicode-ident"

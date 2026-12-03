@@ -16,6 +16,7 @@ use std::os::unix::fs::OpenOptionsExt;
 #[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -415,6 +416,7 @@ pub struct UwccDevice {
     #[cfg(unix)]
     file: File,
     path: PathBuf,
+    #[cfg(unix)]
     cached_info: OnceLock<UwccInfo>,
 }
 
@@ -502,6 +504,7 @@ impl UwccTransport for UwccDevice {
         let mut info = UwccInfo::default();
         // SAFETY: `UWCC_IOC_GET_INFO` expects a valid `*mut UwccInfo` per `uapi/uwcc.h`.
         unsafe { self.ioctl_ptr(UWCC_IOC_GET_INFO, &mut info)? };
+        let _ = self.cached_info.set(info);
         Ok(info)
     }
 

@@ -640,9 +640,18 @@ def check_repo_consistency(
     if toml_data:
         errors.extend(check_traceability_graph(toml_data, valid_contracts, valid_gates))
 
-    # 4. Verify all gate IDs referenced in Master Plan & Migration Plan exist in FINAL_ROADMAP.md
+    # 4. Verify all gate IDs referenced in Master Plan, Migration Plan & v1.1 ADRs/Feasibility exist in FINAL_ROADMAP.md
     errors.extend(check_doc_gate_references(plan_path, valid_gates, PLAN_REL))
     errors.extend(check_doc_gate_references(repo_root / MIGRATION_REL, valid_gates, MIGRATION_REL))
+    for v11_rel in (
+        "docs/rust/execution/decisions/ADR-15a-cleanroom-ec-firmware-and-sim-boundary.md",
+        "docs/rust/execution/decisions/ADR-15b-sim-runtime-numerics-and-world-snapshot.md",
+        "docs/rust/execution/decisions/ADR-16-kernel-deadman-switch-and-os-isolation.md",
+        "docs/architecture/PHASE_0B_FEASIBILITY_REPORT.md",
+    ):
+        v11_path = repo_root / v11_rel
+        if v11_path.exists():
+            errors.extend(check_doc_gate_references(v11_path, valid_gates, v11_rel))
 
     # 5. Check live D-Bus method/signal parity across Master Plan, M16 plan, and Migration Plan
     dbus = badge_stats.parse_dbus_interface(

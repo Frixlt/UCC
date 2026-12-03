@@ -288,7 +288,19 @@ impl ProfileTxController {
                     .desired_state
                     .insert(entry.resource.clone(), entry.target_value.clone());
             }
-            self.state.health = ControllerHealth::Healthy;
+            // Never clear Poisoned or an unresolved Degraded compensation conflict on commit.
+            match &self.state.health {
+                ControllerHealth::Poisoned => {}
+                ControllerHealth::Degraded {
+                    has_compensation_conflict: true,
+                    ..
+                } => {}
+                _ => {
+                    if !entries.is_empty() {
+                        self.state.health = ControllerHealth::Healthy;
+                    }
+                }
+            }
             self.state.last_tx_entries = entries.clone();
             self.state.last_tx_outcome = Some(TxOutcome::Committed);
             return ProfileTxReport {
@@ -384,10 +396,25 @@ impl ProfileTxController {
             // Preserve existing health; never silently clear Degraded/Poisoned on rollback.
             TxOutcome::RolledBack
         } else {
-            self.state.health = ControllerHealth::Degraded {
-                mode_reapply_pending: true,
-                has_compensation_conflict: has_conflict,
-            };
+            // Never downgrade Poisoned to Degraded, and preserve sticky compensation conflict.
+            match &self.state.health {
+                ControllerHealth::Poisoned => {}
+                ControllerHealth::Degraded {
+                    has_compensation_conflict: prev_conflict,
+                    ..
+                } => {
+                    self.state.health = ControllerHealth::Degraded {
+                        mode_reapply_pending: true,
+                        has_compensation_conflict: *prev_conflict || has_conflict,
+                    };
+                }
+                ControllerHealth::Healthy => {
+                    self.state.health = ControllerHealth::Degraded {
+                        mode_reapply_pending: true,
+                        has_compensation_conflict: has_conflict,
+                    };
+                }
+            }
             if any_unknown {
                 TxOutcome::Unknown
             } else {
