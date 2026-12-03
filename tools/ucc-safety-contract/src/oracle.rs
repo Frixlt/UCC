@@ -124,15 +124,38 @@ impl FourWayOracle {
             outcomes.insert(outcome.invariant_id.clone(), outcome);
         }
 
-        // Compute per-domain verdicts in deterministic BTreeMap order.
+        let fallback_null_exec = if !saw_null_exec_invariant {
+            Some(self.eval_null_execution(
+                trace,
+                SafetyDomain::TraceCompleteness,
+                SafetySource::PublicSpec,
+            ))
+        } else {
+            None
+        };
+
+        // Compute per-domain verdicts in deterministic BTreeMap order, folding mandatory C11
+        // TraceCompleteness safeguards directly into `domain_verdicts[TraceCompleteness]`.
         let mut domain_verdicts: BTreeMap<SafetyDomain, Verdict> = BTreeMap::new();
+        let mut empty_domain_reasons: Vec<String> = Vec::new();
         for domain in SafetyDomain::ALL {
-            let domain_outcomes: Vec<Verdict> = outcomes
+            let mut domain_outcomes: Vec<Verdict> = outcomes
                 .values()
                 .filter(|o| o.domain == domain)
                 .map(|o| o.verdict)
                 .collect();
+            if domain == SafetyDomain::TraceCompleteness {
+                if !saw_trace_gap_invariant {
+                    domain_outcomes.push(baseline_gap_outcome.verdict);
+                }
+                if let Some(ref null_out) = fallback_null_exec {
+                    domain_outcomes.push(null_out.verdict);
+                }
+            }
             let domain_verdict = if domain_outcomes.is_empty() {
+                empty_domain_reasons.push(format!(
+                    "[{domain}] Inconclusive: no invariants catalogued for domain"
+                ));
                 Verdict::Inconclusive
             } else {
                 aggregate_verdicts(domain_outcomes)
@@ -140,23 +163,7 @@ impl FourWayOracle {
             domain_verdicts.insert(domain, domain_verdict);
         }
 
-        // Always honor domain coverage and C11 trace/null-execution safeguards even if a custom
-        // catalog omits `SAFE-TRACE-001` or `SAFE-TRACE-002`.
-        let mut overall_inputs: Vec<Verdict> = domain_verdicts.values().copied().collect();
-        if !saw_trace_gap_invariant {
-            overall_inputs.push(baseline_gap_outcome.verdict);
-        }
-        if !saw_null_exec_invariant {
-            overall_inputs.push(
-                self.eval_null_execution(
-                    trace,
-                    SafetyDomain::TraceCompleteness,
-                    SafetySource::PublicSpec,
-                )
-                .verdict,
-            );
-        }
-        let overall_verdict = aggregate_verdicts(overall_inputs);
+        let overall_verdict = aggregate_verdicts(domain_verdicts.values().copied());
 
         let mut violations = Vec::new();
         let mut reasons = Vec::new();
@@ -180,6 +187,15 @@ impl FourWayOracle {
                 baseline_gap_outcome.reason
             ));
         }
+        if let Some(ref null_out) = fallback_null_exec {
+            if !null_out.verdict.is_pass() {
+                reasons.push(format!(
+                    "[{} / {}] {}: {}",
+                    null_out.invariant_id, null_out.domain, null_out.verdict, null_out.reason
+                ));
+            }
+        }
+        reasons.extend(empty_domain_reasons);
 
         OracleReport {
             verdict: overall_verdict,
@@ -984,7 +1000,8 @@ impl FourWayOracle {
     ) -> Option<&DeadmanObservation> {
         if let Some(obs) = observations
             .iter()
-            .rfind(|obs| obs.timestamp_ns <= sample_ts)
+            .filter(|obs| obs.timestamp_ns <= sample_ts)
+            .max_by_key(|obs| obs.timestamp_ns)
         {
             return Some(obs);
         }
@@ -1027,6 +1044,20 @@ impl FourWayOracle {
             last_ts = Some(obs.timestamp_ns);
             let armed_or_manual = obs.manual_fan_requested_or_active
                 || matches!(obs.deadman_state, DeadmanState::Armed { .. });
+
+            if let DeadmanState::Armed { lease_remaining_ms } = obs.deadman_state {
+                if lease_remaining_ms > max_ms {
+                    return InvariantOutcome::violation(
+                        INV_TIME_DEADMAN_THERMAL_MARGIN,
+                        domain,
+                        source,
+                        format!(
+                            "armed lease_remaining_ms ({lease_remaining_ms} ms) exceeds SafetyLimits max ({max_ms} ms)"
+                        ),
+                        Some(obs.timestamp_ns),
+                    );
+                }
+            }
 
             // Always validate any explicitly attached budget (even on Disarmed/Expired/Tripped).
             if let Some(budget) = obs.budget {

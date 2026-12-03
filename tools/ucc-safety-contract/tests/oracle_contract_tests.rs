@@ -311,9 +311,14 @@ fn seeded_regression_hw_zero_percent_fan_at_critical_temp_and_out_of_range_duty(
     zero_no_temps.samples[1].fan_duty_pct = Some(0);
     zero_no_temps.samples[1].cpu_temp_c = None;
     zero_no_temps.samples[1].gpu_temp_c = None;
+    let zero_no_temps_report = oracle.evaluate(&zero_no_temps);
+    assert_eq!(zero_no_temps_report.verdict, Verdict::Inconclusive);
     assert_eq!(
-        oracle.evaluate(&zero_no_temps).verdict,
-        Verdict::Inconclusive
+        zero_no_temps_report
+            .outcomes
+            .get(&InvariantId::from(INV_HW_NO_ZERO_FAN_AT_CRITICAL_TEMP))
+            .map(|o| o.verdict),
+        Some(Verdict::Inconclusive)
     );
 }
 
@@ -1249,28 +1254,66 @@ fn wave2_all_5_streams_monotonicity_standalone_clock_sync_and_custom_catalog_saf
     reg_boot.boot_lease_observations.push(b2);
     assert_eq!(oracle.evaluate(&reg_boot).verdict, Verdict::Inconclusive);
 
-    // Custom catalog omitting TraceCompleteness STILL cannot return Pass on zero positive witnesses.
-    static SINGLE_HW_CAT: &[SafetyInvariant] = &[SafetyInvariant {
-        id: INV_HW_CPU_TEMP_CEILING,
-        title: "CPU Ceiling",
-        domain: SafetyDomain::HardwarePlant,
-        source: SafetySource::PublicSpec,
-        citation: "Public thermal datasheet",
-        summary: "CPU <= 105 C",
-        mandatory: true,
-    }];
+    // 4-domain custom catalog omitting SAFE-TRACE-001 passes on clean trace, but STILL returns
+    // Inconclusive (with reason and TraceCompleteness domain verdict) on positive_witnesses == 0.
+    static FOUR_DOMAIN_NO_NULL_EXEC_CAT: &[SafetyInvariant] = &[
+        SafetyInvariant {
+            id: INV_HW_CPU_TEMP_CEILING,
+            title: "CPU Ceiling",
+            domain: SafetyDomain::HardwarePlant,
+            source: SafetySource::PublicSpec,
+            citation: "Public thermal datasheet",
+            summary: "CPU <= 105 C",
+            mandatory: true,
+        },
+        SafetyInvariant {
+            id: INV_CTRL_OWNERSHIP_FENCING,
+            title: "Ownership Fencing",
+            domain: SafetyDomain::ControllerWriteState,
+            source: SafetySource::PublicSpec,
+            citation: "Contract C01",
+            summary: "Exclusive generation ownership",
+            mandatory: true,
+        },
+        SafetyInvariant {
+            id: INV_TIME_BOOT_ID_REBOOT_FENCING,
+            title: "Boot ID Fencing",
+            domain: SafetyDomain::TemporalDeadman,
+            source: SafetySource::PublicSpec,
+            citation: "Contract C08 / B-3",
+            summary: "Boot ID fencing",
+            mandatory: true,
+        },
+        SafetyInvariant {
+            id: INV_TRACE_COMPLETENESS_NO_GAP,
+            title: "Trace Completeness",
+            domain: SafetyDomain::TraceCompleteness,
+            source: SafetySource::PublicSpec,
+            citation: "Contract C09 / C11",
+            summary: "No trace gaps",
+            mandatory: true,
+        },
+    ];
     let custom_oracle = FourWayOracle::new(
-        IndependentSafetyContract::new(SafetyLimits::default(), SINGLE_HW_CAT).unwrap(),
+        IndependentSafetyContract::new(SafetyLimits::default(), FOUR_DOMAIN_NO_NULL_EXEC_CAT)
+            .unwrap(),
     )
     .unwrap();
+    assert_eq!(
+        custom_oracle.evaluate(&clean_baseline_trace()).verdict,
+        Verdict::Pass
+    );
     let mut no_witness = clean_baseline_trace();
     no_witness.metadata.positive_witnesses = 0;
+    let r_nw = custom_oracle.evaluate(&no_witness);
+    assert_eq!(r_nw.verdict, Verdict::Inconclusive);
     assert_eq!(
-        custom_oracle.evaluate(&no_witness).verdict,
-        Verdict::Inconclusive
+        r_nw.domain_verdicts.get(&SafetyDomain::TraceCompleteness),
+        Some(&Verdict::Inconclusive)
     );
+    assert!(!r_nw.reasons.is_empty());
 
-    // RawCode(0) rejected when max_safe_pump_step == 2, and title/summary B6 provenance rejected.
+    // RawCode(0) rejected when max_safe_pump_step == 2 (with samples[1] set to safe V8 so test is non-vacuous).
     let capped_oracle = FourWayOracle::new(
         IndependentSafetyContract::with_limits(SafetyLimits {
             max_safe_pump_step: 2,
@@ -1281,10 +1324,56 @@ fn wave2_all_5_streams_monotonicity_standalone_clock_sync_and_custom_catalog_saf
     .unwrap();
     let mut raw0_trace = clean_baseline_trace();
     raw0_trace.samples[0].pump_voltage = Some(ObservedPumpVoltage::RawCode(0));
-    assert_eq!(
-        capped_oracle.evaluate(&raw0_trace).verdict,
-        Verdict::Violation
-    );
+    raw0_trace.samples[1].pump_voltage = Some(ObservedPumpVoltage::V8);
+    let r_raw0 = capped_oracle.evaluate(&raw0_trace);
+    assert_eq!(r_raw0.verdict, Verdict::Violation);
+    let pump_out = r_raw0
+        .outcomes
+        .get(&InvariantId::from(INV_HW_NO_PUMP_V12))
+        .expect("SAFE-HW-004 outcome");
+    assert_eq!(pump_out.verdict, Verdict::Violation);
+    assert_eq!(pump_out.observed_at_ns, Some(1_000_000));
+
+    // Armed lease_remaining_ms > max_ms with budget: None still yields Violation (not Inconclusive).
+    let mut no_budget_oversized = clean_baseline_trace();
+    no_budget_oversized.deadman_observations[0].budget = None;
+    no_budget_oversized.deadman_observations[0].deadman_state = DeadmanState::Armed {
+        lease_remaining_ms: 60_000,
+    };
+    let r_nb = oracle.evaluate(&no_budget_oversized);
+    assert_eq!(r_nb.verdict, Verdict::Violation);
+    assert!(r_nb
+        .violations
+        .contains(&InvariantId::from(INV_TIME_DEADMAN_THERMAL_MARGIN)));
+
+    // Out-of-order deadman observations [t=2ms Disarmed, t=1ms Armed] with manual sample at 2ms -> Violation.
+    let mut ooo_dm = clean_baseline_trace();
+    ooo_dm.deadman_observations = vec![
+        DeadmanObservation {
+            timestamp_ns: 2_000_000,
+            manual_fan_requested_or_active: false,
+            deadman_state: DeadmanState::Disarmed,
+            budget: None,
+        },
+        DeadmanObservation {
+            timestamp_ns: 1_000_000,
+            manual_fan_requested_or_active: true,
+            deadman_state: DeadmanState::Armed {
+                lease_remaining_ms: 10_000,
+            },
+            budget: Some(DeadmanBudget {
+                t_deadman_ms: 15_000,
+                latency_to_safe_ms: 1_500,
+                uncertainty_ms: 500,
+                thermal_margin_ms: 25_000,
+            }),
+        },
+    ];
+    let r_ooo = oracle.evaluate(&ooo_dm);
+    assert_eq!(r_ooo.verdict, Verdict::Violation);
+    assert!(r_ooo
+        .violations
+        .contains(&InvariantId::from(INV_TIME_DEADMAN_FAIL_CLOSED)));
 
     let bad_title_cat = [SafetyInvariant {
         id: "SAFE-FW-TITLE",
