@@ -7,6 +7,7 @@ set -euo pipefail
 
 MODE="all"
 ALLOW_UNSIGNED=0
+SKIP_MAKEPKG_CHECK=0
 VERSION=""
 TARBALL=""
 PKGBUILD_PATH=""
@@ -20,7 +21,7 @@ usage() {
   cat <<'EOF'
 Usage:
   build_arch_repo.sh [--mode all|build-only|sign-packages|index-db|finalize-signed]
-                     [--allow-unsigned]
+                     [--allow-unsigned] [--skip-makepkg-check]
                      [--version <ver>] [--tarball <tar.gz>]
                      [--pkgbuild <PKGBUILD>] [--install <ucc.install>]
                      --out-dir <dir> [--repo-url <url>] [--pages-url <url>]
@@ -36,6 +37,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --allow-unsigned)
       ALLOW_UNSIGNED=1
+      shift
+      ;;
+    --skip-makepkg-check)
+      SKIP_MAKEPKG_CHECK=1
       shift
       ;;
     --version)
@@ -240,8 +245,22 @@ run_build_only() {
   chown -R builder:builder "$WORK_DIR"
 
   echo "==> Building ucc-rusted ${VERSION} inside clean Arch builder environment"
+  local makepkg_flags=(--noconfirm)
+  if [[ "$SKIP_MAKEPKG_CHECK" -eq 1 ]]; then
+    makepkg_flags+=(--nocheck)
+  fi
   su -s /bin/bash builder -c \
-    "cd '${WORK_DIR}/ucc-rusted' && unset PKGDEST DESTDIR && PKGDEST='${WORK_DIR}/pkgs/ucc-rusted' makepkg --noconfirm"
+    "cd '${WORK_DIR}/ucc-rusted' && unset PKGDEST DESTDIR && PKGDEST='${WORK_DIR}/pkgs/ucc-rusted' makepkg ${makepkg_flags[*]}"
+
+  if [[ "$SKIP_MAKEPKG_CHECK" -eq 1 ]]; then
+    local built_gui="${WORK_DIR}/ucc-rusted/src/build/bin/ucc-gui"
+    local ldd_script="${WORK_DIR}/src/ucc-${VERSION}/scripts/check_gui_ldd.sh"
+    if [[ ! -x "$built_gui" ]]; then
+      echo "ERROR: built ucc-gui binary not found at ${built_gui}" >&2
+      exit 1
+    fi
+    bash "$ldd_script" "$built_gui"
+  fi
 
   local dkms_dir="${WORK_DIR}/src/ucc-${VERSION}/kernel/uwcc-rs/packaging/arch"
   if [[ ! -f "${dkms_dir}/PKGBUILD" ]]; then
@@ -262,12 +281,14 @@ run_build_only() {
 
   shopt -s nullglob
   local copied_main=0
-  local pkg
+  local pkg base_name safe_name
   for pkg in "${WORK_DIR}/pkgs/ucc-rusted"/ucc-rusted-*.pkg.tar.zst; do
     if [[ "$pkg" == *-debug-*.pkg.tar.zst ]]; then
       continue
     fi
-    cp "$pkg" "$ARCH_OUT_DIR/"
+    base_name="$(basename "$pkg")"
+    safe_name="${base_name//:/_}"
+    cp "$pkg" "${ARCH_OUT_DIR}/${safe_name}"
     copied_main=$((copied_main + 1))
   done
 
@@ -276,7 +297,9 @@ run_build_only() {
     if [[ "$pkg" == *-debug-*.pkg.tar.zst ]]; then
       continue
     fi
-    cp "$pkg" "$ARCH_OUT_DIR/"
+    base_name="$(basename "$pkg")"
+    safe_name="${base_name//:/_}"
+    cp "$pkg" "${ARCH_OUT_DIR}/${safe_name}"
     copied_dkms=$((copied_dkms + 1))
   done
   shopt -u nullglob
@@ -344,6 +367,11 @@ verify_expected_packages() {
       pkgname="$(awk -F' = ' '$1=="pkgname"{print $2; exit}' <<<"$pkginfo")"
       pkgver="$(awk -F' = ' '$1=="pkgver"{print $2; exit}' <<<"$pkginfo")"
       base_name="${pkg#./}"
+
+      if [[ "$base_name" == *:* ]]; then
+        echo "ERROR: package filename '${base_name}' contains ':' (unsupported by artifacts/NTFS); sanitize ':' to '_'" >&2
+        exit 1
+      fi
 
       if ! [[ "$pkgver" =~ $pkgver_regex ]]; then
         echo "ERROR: package '${base_name}' (.PKGINFO pkgname='${pkgname}') has unexpected pkgver '${pkgver}' for release version '${VERSION}'" >&2
@@ -567,7 +595,7 @@ verify_pacman_db_contents() {
   fi
 
   for entry in "${desc_entries[@]}"; do
-    desc_content="$(tar -xOzf ucc-rusted.db.tar.gz "$entry")"
+    desc_content="$(tar -xOzf ucc-rusted.db.tar.gz -- "$entry")"
     db_file="$(awk '$0=="%FILENAME%"{getline; print; exit}' <<<"$desc_content")"
     db_sha="$(awk '$0=="%SHA256SUM%"{getline; print; exit}' <<<"$desc_content")"
     if [[ -z "$db_file" || -z "$db_sha" ]]; then

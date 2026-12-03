@@ -345,6 +345,7 @@ jobs:
                 systemd-libs dbus polkit hicolor-icon-theme libxcb dkms
               bash /repo/scripts/build_arch_repo.sh \
                 --mode build-only \
+                --skip-makepkg-check \
                 --version "$VERSION" \
                 --tarball "/assets/ucc-${VERSION}.tar.gz" \
                 --pkgbuild /assets/PKGBUILD \
