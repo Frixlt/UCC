@@ -241,9 +241,9 @@ static bool uwcc_ec_reg_is_manual_fan(u16 addr)
 static bool uwcc_ec_write_is_safe_fan_auto(u16 addr, u8 val)
 {
 	if (addr == 0x0751U)
-		return (val & 0xC0U) == 0U;
+		return (val & 0xF0U) == 0U;
 	if (addr == 0x07C6U)
-		return (val & 0x04U) == 0U;
+		return (val & 0x07U) == 0U;
 	return false;
 }
 
@@ -620,23 +620,66 @@ static void uwcc_deadman_trigger_restore_nonblocking(bool only_if_idle)
 }
 
 static DECLARE_COMPLETION(uwcc_bounded_restore_done);
+static bool uwcc_bounded_restore_active;
+static u64 uwcc_bounded_restore_epoch;
+static unsigned int uwcc_bounded_restore_retries;
 
 static void uwcc_bounded_restore_work_fn(struct work_struct *work)
 {
+	u64 epoch;
+	unsigned int attempt, max_attempts;
+	bool still_valid;
 	int ret;
 
 	(void)work;
-	if (mutex_trylock(&uwcc_ec_lock)) {
+	spin_lock(&uwcc_deadman_lock);
+	epoch = uwcc_bounded_restore_epoch;
+	max_attempts = max(1U, uwcc_bounded_restore_retries);
+	still_valid = uwcc_deadman.restore_pending &&
+		      uwcc_deadman.restore_epoch == epoch;
+	spin_unlock(&uwcc_deadman_lock);
+
+	for (attempt = 0; still_valid && attempt < max_attempts; attempt++) {
+		if (!mutex_trylock(&uwcc_ec_lock)) {
+			usleep_range(2000, 3000);
+			spin_lock(&uwcc_deadman_lock);
+			still_valid = uwcc_deadman.restore_pending &&
+				      uwcc_deadman.restore_epoch == epoch;
+			spin_unlock(&uwcc_deadman_lock);
+			continue;
+		}
+
+		spin_lock(&uwcc_deadman_lock);
+		still_valid = uwcc_deadman.restore_pending &&
+			      uwcc_deadman.restore_epoch == epoch;
+		spin_unlock(&uwcc_deadman_lock);
+		if (!still_valid) {
+			mutex_unlock(&uwcc_ec_lock);
+			break;
+		}
+
 		ret = uwcc_ec_restore_fan_auto_locked();
 		mutex_unlock(&uwcc_ec_lock);
 		if (ret == 0 || ret == -ENODEV) {
 			spin_lock(&uwcc_deadman_lock);
-			uwcc_deadman.restore_pending = false;
-			uwcc_deadman.restore_only_if_idle = false;
-			uwcc_deadman.backoff_step = 0;
+			if (uwcc_deadman.restore_epoch == epoch) {
+				uwcc_deadman.restore_pending = false;
+				uwcc_deadman.restore_only_if_idle = false;
+				uwcc_deadman.backoff_step = 0;
+			}
 			spin_unlock(&uwcc_deadman_lock);
+			break;
 		}
+		usleep_range(2000, 3000);
+		spin_lock(&uwcc_deadman_lock);
+		still_valid = uwcc_deadman.restore_pending &&
+			      uwcc_deadman.restore_epoch == epoch;
+		spin_unlock(&uwcc_deadman_lock);
 	}
+
+	spin_lock(&uwcc_deadman_lock);
+	uwcc_bounded_restore_active = false;
+	spin_unlock(&uwcc_deadman_lock);
 	complete_all(&uwcc_bounded_restore_done);
 }
 
@@ -652,17 +695,32 @@ static void uwcc_deadman_trigger_restore_bounded(unsigned int max_retries)
 {
 	unsigned long timeout_ms = max(10U, max_retries * 10U);
 	unsigned long rem;
+	bool queued = false;
 
-	if (!work_busy(&uwcc_bounded_restore_work)) {
-		reinit_completion(&uwcc_bounded_restore_done);
-		queue_work(system_wq, &uwcc_bounded_restore_work);
+	spin_lock(&uwcc_deadman_lock);
+	if (!uwcc_deadman.restore_pending || uwcc_deadman.restore_only_if_idle) {
+		uwcc_deadman.restore_pending = true;
+		uwcc_deadman.restore_only_if_idle = false;
+		uwcc_deadman.restore_epoch++;
+		uwcc_deadman.backoff_step = 0;
 	}
+	if (!uwcc_bounded_restore_active) {
+		uwcc_bounded_restore_active = true;
+		uwcc_bounded_restore_epoch = uwcc_deadman.restore_epoch;
+		uwcc_bounded_restore_retries = max(1U, max_retries);
+		reinit_completion(&uwcc_bounded_restore_done);
+		queued = true;
+	}
+	spin_unlock(&uwcc_deadman_lock);
+
+	if (queued)
+		queue_work(system_wq, &uwcc_bounded_restore_work);
+
 	rem = wait_for_completion_timeout(&uwcc_bounded_restore_done,
 					  msecs_to_jiffies(timeout_ms));
 	if (rem == 0) {
 		pr_warn_ratelimited("uwcc_rs: bounded fan auto-restore timed out after %lu ms\n",
 				    timeout_ms);
-		return;
 	}
 
 	spin_lock(&uwcc_deadman_lock);
@@ -842,13 +900,12 @@ static int uwcc_deadman_recheck_in_ec_lock(u16 addr, u8 val)
 	ktime_t now;
 	int ret = 0;
 
-	if (uwcc_ec_write_is_safe_fan_auto(addr, val))
-		return 0;
-
 	now = ktime_get_boottime();
 	spin_lock(&uwcc_deadman_lock);
 	if (uwcc_deadman.suspending || uwcc_deadman.shutting_down) {
 		ret = -EBUSY;
+	} else if (uwcc_ec_write_is_safe_fan_auto(addr, val)) {
+		ret = 0;
 	} else if (uwcc_deadman.tripped || uwcc_deadman.restore_pending) {
 		ret = -ESTALE;
 	} else if (!uwcc_deadman.armed || uwcc_deadman.owner_generation == 0ULL) {
@@ -857,6 +914,7 @@ static int uwcc_deadman_recheck_in_ec_lock(u16 addr, u8 val)
 		ret = -EBUSY;
 	} else if (!ktime_before(now, uwcc_deadman.deadline)) {
 		uwcc_deadman.owner_ctx = NULL;
+		uwcc_deadman.owner_tgid = 0;
 		uwcc_deadman.armed = false;
 		uwcc_deadman.tripped = true;
 		uwcc_deadman_schedule_restore_locked(false, 0);
@@ -871,13 +929,12 @@ static int uwcc_deadman_check_manual_fan_write(struct uwcc_file_ctx *ctx, u16 ad
 	ktime_t now;
 	int ret = 0;
 
-	if (uwcc_ec_write_is_safe_fan_auto(addr, val))
-		return 0;
-
 	now = ktime_get_boottime();
 	spin_lock(&uwcc_deadman_lock);
 	if (uwcc_deadman.suspending || uwcc_deadman.shutting_down) {
 		ret = -EBUSY;
+	} else if (uwcc_ec_write_is_safe_fan_auto(addr, val)) {
+		ret = 0;
 	} else if (uwcc_deadman.tripped || uwcc_deadman.restore_pending) {
 		ret = -ESTALE;
 	} else if (!uwcc_deadman.armed || uwcc_deadman.owner_generation == 0ULL) {
@@ -886,6 +943,7 @@ static int uwcc_deadman_check_manual_fan_write(struct uwcc_file_ctx *ctx, u16 ad
 		ret = -EBUSY;
 	} else if (!ktime_before(now, uwcc_deadman.deadline)) {
 		uwcc_deadman.owner_ctx = NULL;
+		uwcc_deadman.owner_tgid = 0;
 		uwcc_deadman.armed = false;
 		uwcc_deadman.tripped = true;
 		uwcc_deadman_schedule_restore_locked(false, 0);
@@ -928,13 +986,15 @@ static int uwcc_deadman_ioctl_heartbeat(struct uwcc_file_ctx *ctx,
 	if (uwcc_deadman.suspending || uwcc_deadman.shutting_down) {
 		ret = -EBUSY;
 	} else if (is_claim) {
-		if (hb->owner_generation == 0ULL || hb->owner_generation == U64_MAX) {
+		if (hb->owner_generation == 0ULL || hb->owner_generation == U64_MAX ||
+		    hb->seq == U64_MAX) {
 			ret = -EINVAL;
 		} else if (uwcc_deadman.restore_pending) {
 			ret = -EAGAIN;
 		} else if (uwcc_deadman.armed && !uwcc_deadman.tripped) {
 			if (!ktime_before(now, uwcc_deadman.deadline)) {
 				uwcc_deadman.owner_ctx = NULL;
+				uwcc_deadman.owner_tgid = 0;
 				uwcc_deadman.armed = false;
 				uwcc_deadman.tripped = true;
 				uwcc_deadman_schedule_restore_locked(false, 0);
@@ -972,6 +1032,7 @@ static int uwcc_deadman_ioctl_heartbeat(struct uwcc_file_ctx *ctx,
 			ret = -ESTALE;
 		} else if (!ktime_before(now, uwcc_deadman.deadline)) {
 			uwcc_deadman.owner_ctx = NULL;
+			uwcc_deadman.owner_tgid = 0;
 			uwcc_deadman.armed = false;
 			uwcc_deadman.tripped = true;
 			uwcc_deadman_schedule_restore_locked(false, 0);
@@ -1455,9 +1516,13 @@ static long uwcc_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 					 */
 					bool should_restore = false;
 					if (ret != -EINVAL && ret != -EACCES &&
-					    ret != -EPERM && ret != -EFAULT) {
+					    ret != -EPERM && ret != -EFAULT &&
+					    ret != -EBUSY && ret != -ESTALE &&
+					    ret != -EPIPE && ret != -ERESTARTSYS) {
 						spin_lock(&uwcc_deadman_lock);
-						should_restore = !uwcc_deadman.armed;
+						should_restore = !uwcc_deadman.armed &&
+								 !uwcc_deadman.suspending &&
+								 !uwcc_deadman.shutting_down;
 						spin_unlock(&uwcc_deadman_lock);
 					}
 					if (should_restore)
@@ -1985,8 +2050,13 @@ static int uwcc_pm_notify(struct notifier_block *nb, unsigned long action, void 
 		spin_lock(&uwcc_deadman_lock);
 		uwcc_deadman.suspending = true;
 		uwcc_deadman.owner_ctx = NULL;
+		uwcc_deadman.owner_tgid = 0;
 		uwcc_deadman.armed = false;
 		uwcc_deadman.tripped = true;
+		uwcc_deadman.restore_pending = true;
+		uwcc_deadman.restore_only_if_idle = false;
+		uwcc_deadman.restore_epoch++;
+		uwcc_deadman.backoff_step = 0;
 		spin_unlock(&uwcc_deadman_lock);
 
 		cancel_delayed_work(&uwcc_deadman_work);
@@ -2034,8 +2104,13 @@ static int uwcc_reboot_notify(struct notifier_block *nb, unsigned long action, v
 		spin_lock(&uwcc_deadman_lock);
 		uwcc_deadman.suspending = true;
 		uwcc_deadman.owner_ctx = NULL;
+		uwcc_deadman.owner_tgid = 0;
 		uwcc_deadman.armed = false;
 		uwcc_deadman.tripped = true;
+		uwcc_deadman.restore_pending = true;
+		uwcc_deadman.restore_only_if_idle = false;
+		uwcc_deadman.restore_epoch++;
+		uwcc_deadman.backoff_step = 0;
 		spin_unlock(&uwcc_deadman_lock);
 
 		cancel_delayed_work(&uwcc_deadman_work);

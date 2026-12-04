@@ -19,7 +19,11 @@ impl DetRng {
     pub const fn new(seed: u64) -> Self {
         let mixed = splitmix64(seed);
         Self {
-            state: if mixed == 0 { 0x9E37_79B9_7F4A_7C15 } else { mixed },
+            state: if mixed == 0 {
+                0x9E37_79B9_7F4A_7C15
+            } else {
+                mixed
+            },
         }
     }
 
@@ -69,7 +73,9 @@ impl DetRng {
     pub fn gen_inclusive_usize(&mut self, min: usize, max: usize) -> usize {
         assert!(min <= max, "min must be <= max");
         let span = max.wrapping_sub(min).wrapping_add(1);
-        if span == 0 { return self.next_u64() as usize; }
+        if span == 0 {
+            return self.next_u64() as usize;
+        }
         min + self.gen_range_usize(span)
     }
 
@@ -277,10 +283,15 @@ pub fn parse_regression_seeds(contents: &str) -> Result<Vec<(String, u64)>, Stri
             .next()
             .ok_or_else(|| format!("line {line_no}: missing seed for `{name}`"))?;
         if let Some(extra) = parts.next() {
-            return Err(format!("line {line_no}: unexpected trailing token `{extra}`"));
+            return Err(format!(
+                "line {line_no}: unexpected trailing token `{extra}`"
+            ));
         }
         let cleaned = seed_str.replace('_', "");
-        let seed = if let Some(hex) = cleaned.strip_prefix("0x").or_else(|| cleaned.strip_prefix("0X")) {
+        let seed = if let Some(hex) = cleaned
+            .strip_prefix("0x")
+            .or_else(|| cleaned.strip_prefix("0X"))
+        {
             u64::from_str_radix(hex, 16)
                 .map_err(|e| format!("line {line_no}: invalid hex seed `{seed_str}`: {e}"))?
         } else {

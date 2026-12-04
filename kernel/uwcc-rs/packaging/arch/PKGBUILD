@@ -34,6 +34,7 @@ package() {
 	install -Dm644 "${_srcroot}/src/uwcc_rs.rs" "${_dkms_dir}/src/uwcc_rs.rs"
 	install -Dm644 "${_srcroot}/src/ring_buffer.rs" "${_dkms_dir}/src/ring_buffer.rs"
 	install -Dm644 "${_srcroot}/src/validation.rs" "${_dkms_dir}/src/validation.rs"
+	install -Dm644 "${_srcroot}/src/validation_gen.rs" "${_dkms_dir}/src/validation_gen.rs"
 
 	# Userspace UAPI header
 	install -Dm644 "${_srcroot}/include/uapi/uwcc.h" \

@@ -74,8 +74,8 @@
 
 | Address | `clear_mask` | Evidence | Notes |
 | :--- | :---: | :---: | :--- |
-| `0x0751` | `0xC0` | `E6` | Clearing manual/boost bits 0xC0 restores EC auto fan control |
-| `0x07C6` | `0x04` | `E6` | Clearing custom RamFan curve latch BIT(2) restores EC auto fan control |
+| `0x0751` | `0xF0` | `E6` | Clearing all writable control bits 0xF0 restores EC auto fan control safely |
+| `0x07C6` | `0x07` | `E6` | Clearing custom RamFan curve latch and whisper bits 0x07 restores EC auto fan control safely |
 
 ## 5. Explicitly Forbidden / Read-Only Registers
 

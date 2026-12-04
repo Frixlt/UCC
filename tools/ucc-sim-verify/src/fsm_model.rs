@@ -193,7 +193,8 @@ impl SafetyInvariant {
                 !matches!(s.tx, TxPhase::RolledBack) || !s.tx_had_uncertain
             }
             Self::Inv2DeadmanExpiredForcesAuto => {
-                !matches!(s.deadman, DeadmanState::Expired) || matches!(s.hw_fan_mode, FanMode::Auto)
+                !matches!(s.deadman, DeadmanState::Expired)
+                    || matches!(s.hw_fan_mode, FanMode::Auto)
             }
             Self::Inv3NoStaleDeadmanBootId => match s.deadman {
                 DeadmanState::Armed { armed_boot_id, .. } => armed_boot_id == s.boot_id,
@@ -256,11 +257,7 @@ impl FsmMutant {
 
 /// Computes all enabled `(action, next_state)` transitions from `s` under `mutant`,
 /// appending them into `out` after clearing it.
-pub fn next_transitions(
-    s: FsmState,
-    mutant: FsmMutant,
-    out: &mut Vec<(FsmAction, FsmState)>,
-) {
+pub fn next_transitions(s: FsmState, mutant: FsmMutant, out: &mut Vec<(FsmAction, FsmState)>) {
     out.clear();
 
     // 1. AcquireOwnership

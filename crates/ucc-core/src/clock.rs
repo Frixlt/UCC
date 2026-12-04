@@ -269,11 +269,14 @@ pub fn parse_boot_id_uuid(s: &str) -> Option<[u8; 16]> {
 /// caching the result for the lifetime of the process.
 #[must_use]
 pub fn read_linux_boot_id() -> Option<[u8; 16]> {
-    static LINUX_BOOT_ID: OnceLock<Option<[u8; 16]>> = OnceLock::new();
-    *LINUX_BOOT_ID.get_or_init(|| {
-        let raw = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
-        parse_boot_id_uuid(&raw).filter(|&id| !is_zero_boot_id(id))
-    })
+    static LINUX_BOOT_ID: OnceLock<[u8; 16]> = OnceLock::new();
+    if let Some(&id) = LINUX_BOOT_ID.get() {
+        return Some(id);
+    }
+    let raw = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    let id = parse_boot_id_uuid(&raw).filter(|&id| !is_zero_boot_id(id))?;
+    let _ = LINUX_BOOT_ID.set(id);
+    Some(id)
 }
 
 /// Deterministic three-axis clock trait (`C08`) decoupled from `std::time::Instant`.

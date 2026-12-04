@@ -374,7 +374,9 @@ fn check_bug_10_o_cloexec_fd_leak(inject_bug: bool) -> Result<(), String> {
         O_RDWR | O_CLOEXEC_FLAG
     };
     if validate_uwcc_open_flags(open_flags).is_err() {
-        return Err("BUG-10 caught: /dev/uwcc opened without O_CLOEXEC (fd leaks to child)".to_string());
+        return Err(
+            "BUG-10 caught: /dev/uwcc opened without O_CLOEXEC (fd leaks to child)".to_string(),
+        );
     }
     Ok(())
 }
@@ -392,7 +394,8 @@ fn check_bug_11_windows_ctgp_fail_closed(inject_bug: bool) -> Result<(), String>
 
     if result.is_ok() {
         return Err(
-            "BUG-11 caught: Windows absolute cTGP failed-open when base TGP was unknown".to_string(),
+            "BUG-11 caught: Windows absolute cTGP failed-open when base TGP was unknown"
+                .to_string(),
         );
     }
     Ok(())
@@ -435,9 +438,7 @@ fn check_bug_13_false_rolled_back_on_unknown(inject_bug: bool) -> Result<(), Str
     };
 
     if final_state == WriteState::RolledBack {
-        return Err(
-            "BUG-13 caught: false RolledBack reported after OutcomeUnknown".to_string(),
-        );
+        return Err("BUG-13 caught: false RolledBack reported after OutcomeUnknown".to_string());
     }
     Ok(())
 }
@@ -463,7 +464,10 @@ fn check_bug_14_reconciler_infinite_conflict_loop(inject_bug: bool) -> Result<()
     for _ in 0..32 {
         let mut transitions = Vec::new();
         next_transitions(state, mutant, &mut transitions);
-        if let Some((_, next)) = transitions.iter().find(|(a, _)| *a == FsmAction::ReconcileRetry) {
+        if let Some((_, next)) = transitions
+            .iter()
+            .find(|(a, _)| *a == FsmAction::ReconcileRetry)
+        {
             retries += 1;
             state = *next;
         } else if let Some((_, next)) = transitions
@@ -537,7 +541,10 @@ fn check_bug_15_deadman_stale_gen_or_seq(inject_bug: bool) -> Result<(), String>
     };
     let mut transitions = Vec::new();
     next_transitions(st, FsmMutant::None, &mut transitions);
-    if transitions.iter().any(|(a, _)| *a == FsmAction::DeadmanRenew) {
+    if transitions
+        .iter()
+        .any(|(a, _)| *a == FsmAction::DeadmanRenew)
+    {
         return Err(
             "BUG-15 caught: FSM allowed DeadmanRenew for stale armed_gen != owner_gen".to_string(),
         );

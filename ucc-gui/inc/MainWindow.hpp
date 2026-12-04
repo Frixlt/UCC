@@ -225,7 +225,7 @@ namespace ucc
     QCheckBox *m_profileLidOffKbd = nullptr;
     QCheckBox *m_profileLidOffWcLed = nullptr;
     QComboBox *m_profileLidCloseAction = nullptr;
-    QVector<int> m_supportedRefreshRates{ 60, 120, 144, 165, 240 };
+    QVector<int> m_supportedRefreshRates;
 
     // Charging profile (per-profile firmware-level mode)
 

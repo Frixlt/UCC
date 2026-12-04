@@ -26,7 +26,7 @@ pub const WMI_EVENT_GUID_ABBC0F6F: &str = "ABBC0F6F-8EA1-11D1-00A0-C90629100000"
 /// WMI event GUID emitted by the `INOU0000` / `WMID` bridge (`AcpiTest_EventULong`).
 pub const WMI_EVENT_GUID_ABBC0F72: &str = "ABBC0F72-8EA1-11D1-00A0-C90629100000";
 
-/// Minimum buffer size required by `SMRW` due to unconditional `WRBF` field (bits 8..103).
+/// Minimum buffer size required by `SMRW` due to unconditional `WRBF` field (bits 8..127).
 pub const SMRW_MIN_BUFFER_LEN: usize = 16;
 /// Default maximum buffer size accepted by `SMRW` before returning `AE_AML_BUFFER_LIMIT`.
 pub const SMRW_MAX_BUFFER_LEN: usize = 64;
@@ -291,7 +291,10 @@ impl Inou0000AcpiBridge<Tier1EcModel> {
     /// Creates a live bridge wired directly over a [`Tier1EcModel`].
     #[must_use]
     pub fn with_tier1_ec(ec: Tier1EcModel) -> Self {
-        Self::with_backend(ec)
+        let initial_boot_ns = ec.last_boot_ns().unwrap_or(0);
+        let mut bridge = Self::with_backend(ec);
+        bridge.boot_ns = initial_boot_ns;
+        bridge
     }
 
     /// Synchronizes bridge `boot_ns`, steps the live [`Tier1EcModel`] thermal loop, and

@@ -269,14 +269,46 @@ impl Default for HardwareState {
                     },
                 );
             };
-        insert_default(&mut resources, ResourceKey::FanMode, ResourceValue::Text("auto".to_owned()));
-        insert_default(&mut resources, ResourceKey::FanDuty(0), ResourceValue::Int(30));
-        insert_default(&mut resources, ResourceKey::Pwup, ResourceValue::Bool(false));
-        insert_default(&mut resources, ResourceKey::ModeEnable, ResourceValue::Bool(false));
-        insert_default(&mut resources, ResourceKey::OdmProfile, ResourceValue::Int(0));
-        insert_default(&mut resources, ResourceKey::CpuTdp(0), ResourceValue::Int(35));
-        insert_default(&mut resources, ResourceKey::ChargingStart, ResourceValue::Int(60));
-        insert_default(&mut resources, ResourceKey::ChargingEnd, ResourceValue::Int(80));
+        insert_default(
+            &mut resources,
+            ResourceKey::FanMode,
+            ResourceValue::Text("auto".to_owned()),
+        );
+        insert_default(
+            &mut resources,
+            ResourceKey::FanDuty(0),
+            ResourceValue::Int(30),
+        );
+        insert_default(
+            &mut resources,
+            ResourceKey::Pwup,
+            ResourceValue::Bool(false),
+        );
+        insert_default(
+            &mut resources,
+            ResourceKey::ModeEnable,
+            ResourceValue::Bool(false),
+        );
+        insert_default(
+            &mut resources,
+            ResourceKey::OdmProfile,
+            ResourceValue::Int(0),
+        );
+        insert_default(
+            &mut resources,
+            ResourceKey::CpuTdp(0),
+            ResourceValue::Int(35),
+        );
+        insert_default(
+            &mut resources,
+            ResourceKey::ChargingStart,
+            ResourceValue::Int(60),
+        );
+        insert_default(
+            &mut resources,
+            ResourceKey::ChargingEnd,
+            ResourceValue::Int(80),
+        );
 
         Self {
             resources,
@@ -679,7 +711,10 @@ impl SimExecutionPorts {
             PersistOutcome::AppliedDurable
         };
 
-        (ExecutionOutcome::ConfirmedApplied { new_rev }, persist_outcome)
+        (
+            ExecutionOutcome::ConfirmedApplied { new_rev },
+            persist_outcome,
+        )
     }
 
     /// Performs a CAS compensation write for `resource` (Contract C04 / §2.1):
@@ -723,7 +758,8 @@ impl SimExecutionPorts {
                     }
                 }
                 FaultKind::TornTail => {
-                    self.persistence.torn_tail_hits = self.persistence.torn_tail_hits.saturating_add(1);
+                    self.persistence.torn_tail_hits =
+                        self.persistence.torn_tail_hits.saturating_add(1);
                     self.persistence.journal_corrupted = true;
                     CasOutcome::Failed {
                         reason: format!("compensation persistence fault: {kind:?}"),
@@ -792,7 +828,8 @@ impl SimExecutionPorts {
                     }
                 }
                 FaultKind::TornTail => {
-                    self.persistence.torn_tail_hits = self.persistence.torn_tail_hits.saturating_add(1);
+                    self.persistence.torn_tail_hits =
+                        self.persistence.torn_tail_hits.saturating_add(1);
                     self.persistence.journal_corrupted = true;
                     CasOutcome::Failed {
                         reason: format!("compensation persistence fault during CAS: {kind:?}"),
@@ -828,7 +865,8 @@ impl SimExecutionPorts {
                     self.persistence.enospc_hits = self.persistence.enospc_hits.saturating_add(1);
                 }
                 FaultKind::TornTail => {
-                    self.persistence.torn_tail_hits = self.persistence.torn_tail_hits.saturating_add(1);
+                    self.persistence.torn_tail_hits =
+                        self.persistence.torn_tail_hits.saturating_add(1);
                     self.persistence.journal_corrupted = true;
                 }
                 _ => {}

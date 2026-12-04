@@ -315,10 +315,16 @@ mod tests {
             ..Default::default()
         };
         let err = bad.step_scalar(0.1, 40.0, 0.1, |_, _| 0.0, |_, _| 0.0);
-        assert!(matches!(err, Err(SolverError::SolverNonConvergence { iter: 0, .. })));
+        assert!(matches!(
+            err,
+            Err(SolverError::SolverNonConvergence { iter: 0, .. })
+        ));
         bad.abs_tol = 1e-9;
         bad.rel_tol = f64::NAN;
         let err2 = bad.step_scalar(0.1, 40.0, 0.1, |_, _| 0.0, |_, _| 0.0);
-        assert!(matches!(err2, Err(SolverError::SolverNonConvergence { iter: 0, .. })));
+        assert!(matches!(
+            err2,
+            Err(SolverError::SolverNonConvergence { iter: 0, .. })
+        ));
     }
 }

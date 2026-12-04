@@ -413,8 +413,10 @@ impl AdversarialPlantEnvelope {
                 cpu_power_w,
                 gpu_power_w,
             } => {
-                self.nominal_power_w
-                    .get_or_insert((canonicalize_f64(self.cpu_power_w), canonicalize_f64(self.gpu_power_w)));
+                self.nominal_power_w.get_or_insert((
+                    canonicalize_f64(self.cpu_power_w),
+                    canonicalize_f64(self.gpu_power_w),
+                ));
                 self.cpu_power_w = *cpu_power_w;
                 self.gpu_power_w = *gpu_power_w;
             }
@@ -794,6 +796,16 @@ impl AdversarialPlantEnvelope {
                 residual: None,
             });
         }
+        if start_boot_ns < self.last_boot_ns {
+            return Err(SolverError::SolverNonConvergence {
+                reason: format!(
+                    "retrograde multi-rate window: start_boot_ns={start_boot_ns} < last_boot_ns={}",
+                    self.last_boot_ns
+                ),
+                iter: 0,
+                residual: None,
+            });
+        }
 
         // Group events in canonical BootClock order (BTreeMap preserves timestamp order and
         // Vec preserves insertion order for same-timestamp events).
@@ -935,7 +947,10 @@ impl AdversarialPlantEnvelope {
             });
         }
 
-        let needed_steps = (max_horizon_s / step_s).ceil();
+        let min_tau = (self.params.r_cpu_to_sink_k_per_w * self.params.c_cpu_j_per_k)
+            .min(self.params.r_gpu_to_sink_k_per_w * self.params.c_gpu_j_per_k);
+        let eff_step_s = step_s.min((0.1 * min_tau).max(1e-3));
+        let needed_steps = (max_horizon_s / eff_step_s).ceil();
         if !needed_steps.is_finite() || needed_steps > 1_000_000.0 {
             return Err(SolverError::SolverNonConvergence {
                 reason: format!(
@@ -954,7 +969,7 @@ impl AdversarialPlantEnvelope {
         for step_idx in 0..max_steps {
             let prev_cpu = probe.cpu_temp_c;
             let prev_gpu = probe.gpu_temp_c;
-            let next_elapsed = (((step_idx + 1) as f64) * step_s).min(max_horizon_s);
+            let next_elapsed = (((step_idx + 1) as f64) * eff_step_s).min(max_horizon_s);
             let dt = next_elapsed - elapsed_s;
             if dt <= 0.0 {
                 break;

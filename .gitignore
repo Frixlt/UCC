@@ -81,3 +81,9 @@ kernel/uwcc-rs/packaging/arch/src/
 *.[bB][iI][nN]
 !tools/cleanroom-stubs/*.asm
 !tools/cleanroom-stubs/*.asl
+
+# CI / local compiler cache and release staging directories
+.ccache/
+cmake-build-*/
+release-assets/
+arch-pages-site/

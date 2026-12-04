@@ -34,6 +34,7 @@ void GuiAudit::profileRefreshRateSavesAndChargingLivesOutsideProfiles() {
     QVERIFY(lidOffKbd->isEnabled());QVERIFY(lidOffWcLed->isEnabled());
     lidOffKbd->setChecked(false);lidOffWcLed->setChecked(true);
     lidAction->setCurrentIndex(lidAction->findData("suspend"));
+    QTRY_VERIFY(rate->findData(240)>=0);
     rate->setCurrentIndex(rate->findData(240));
     window.findChild<QPushButton*>("saveProfile")->click();
     QTRY_VERIFY(!control("TestLastSavedProfile").toString().isEmpty());

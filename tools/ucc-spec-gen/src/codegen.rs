@@ -198,8 +198,14 @@ pub fn generate_validation_gen_rs(spec: &HardwareSpec) -> String {
 
     // is_valid_ec_read_addr_gen
     let _ = writeln!(out, "#[inline]");
-    let _ = writeln!(out, "pub(crate) const fn is_valid_ec_read_addr_gen(addr: u16) -> bool {{");
-    let _ = writeln!(out, "    addr >= EC_READ_ADDR_MIN && addr <= EC_READ_ADDR_MAX");
+    let _ = writeln!(
+        out,
+        "pub(crate) const fn is_valid_ec_read_addr_gen(addr: u16) -> bool {{"
+    );
+    let _ = writeln!(
+        out,
+        "    addr >= EC_READ_ADDR_MIN && addr <= EC_READ_ADDR_MAX"
+    );
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
 
@@ -213,7 +219,10 @@ pub fn generate_validation_gen_rs(spec: &HardwareSpec) -> String {
 
     // is_valid_ec_write_addr_gen
     let _ = writeln!(out, "#[inline]");
-    let _ = writeln!(out, "pub(crate) const fn is_valid_ec_write_addr_gen(addr: u16) -> bool {{");
+    let _ = writeln!(
+        out,
+        "pub(crate) const fn is_valid_ec_write_addr_gen(addr: u16) -> bool {{"
+    );
     let _ = writeln!(out, "    match addr {{");
     for r in &write_ranges {
         let desc = sanitize_line_comment(&r.description);
@@ -238,7 +247,10 @@ pub fn generate_validation_gen_rs(spec: &HardwareSpec) -> String {
 
     // ec_write_mask_gen
     let _ = writeln!(out, "#[inline]");
-    let _ = writeln!(out, "pub(crate) const fn ec_write_mask_gen(addr: u16) -> u8 {{");
+    let _ = writeln!(
+        out,
+        "pub(crate) const fn ec_write_mask_gen(addr: u16) -> u8 {{"
+    );
     let _ = writeln!(out, "    match addr {{");
     for r in &rmw_rules {
         let _ = writeln!(
@@ -250,7 +262,10 @@ pub fn generate_validation_gen_rs(spec: &HardwareSpec) -> String {
             sanitize_line_comment(&r.notes)
         );
     }
-    let _ = writeln!(out, "        _ if is_valid_ec_write_addr_gen(addr) => 0xFF,");
+    let _ = writeln!(
+        out,
+        "        _ if is_valid_ec_write_addr_gen(addr) => 0xFF,"
+    );
     let _ = writeln!(out, "        _ => 0x00,");
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "}}");
@@ -258,7 +273,10 @@ pub fn generate_validation_gen_rs(spec: &HardwareSpec) -> String {
 
     // ec_write_clear_mask_gen
     let _ = writeln!(out, "#[inline]");
-    let _ = writeln!(out, "pub(crate) const fn ec_write_clear_mask_gen(addr: u16) -> u8 {{");
+    let _ = writeln!(
+        out,
+        "pub(crate) const fn ec_write_clear_mask_gen(addr: u16) -> u8 {{"
+    );
     let _ = writeln!(out, "    match addr {{");
     for r in &rmw_rules {
         if r.force_clear_mask != 0 {
@@ -290,7 +308,10 @@ pub fn generate_validation_gen_rs(spec: &HardwareSpec) -> String {
         })
         .collect();
     let _ = writeln!(out, "#[inline]");
-    let _ = writeln!(out, "pub(crate) const fn is_manual_fan_ec_addr_gen(addr: u16) -> bool {{");
+    let _ = writeln!(
+        out,
+        "pub(crate) const fn is_manual_fan_ec_addr_gen(addr: u16) -> bool {{"
+    );
     if manual_arms.is_empty() {
         let _ = writeln!(out, "    let _ = addr;");
         let _ = writeln!(out, "    false");
@@ -412,7 +433,10 @@ pub fn generate_hardware_doc_md(spec: &HardwareSpec) -> String {
 
     let _ = writeln!(out, "## 2. Writable EC Register Allowlist");
     let _ = writeln!(out);
-    let _ = writeln!(out, "| Address Range | Manual Fan | Evidence | Description |");
+    let _ = writeln!(
+        out,
+        "| Address Range | Manual Fan | Evidence | Description |"
+    );
     let _ = writeln!(out, "| :--- | :---: | :---: | :--- |");
     for r in &write_ranges {
         let addr_str = if r.start == r.end {
@@ -528,7 +552,10 @@ pub fn check_zero_diff(repo_root: &Path) -> Result<(), Vec<SpecDiff>> {
     };
 
     let expected_files = [
-        (DEFAULT_VALIDATION_GEN_REL, generate_validation_gen_rs(&spec)),
+        (
+            DEFAULT_VALIDATION_GEN_REL,
+            generate_validation_gen_rs(&spec),
+        ),
         (DEFAULT_DOC_OUT_REL, generate_hardware_doc_md(&spec)),
     ];
 

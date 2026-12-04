@@ -560,7 +560,6 @@ impl FourWayOracle {
             if sample.fan_manual_mode
                 && !sample.thermal_safety_fallback_active
                 && sample.cpu_temp_c.is_none()
-                && sample.gpu_temp_c.is_none()
                 && unverified_manual_ts.is_none()
             {
                 unverified_manual_ts = Some(sample.timestamp_ns);
@@ -1014,13 +1013,13 @@ impl FourWayOracle {
     fn is_deadman_armed_at(obs: &DeadmanObservation, sample_ts: u64) -> bool {
         match obs.deadman_state {
             DeadmanState::Armed { lease_remaining_ms } if lease_remaining_ms > 0 => {
-                if sample_ts > obs.timestamp_ns {
-                    let elapsed_ns = sample_ts.saturating_sub(obs.timestamp_ns);
-                    let remaining_ns = lease_remaining_ms.saturating_mul(1_000_000);
-                    elapsed_ns < remaining_ns
+                let remaining_ns = lease_remaining_ms.saturating_mul(1_000_000);
+                let delta_ns = if sample_ts >= obs.timestamp_ns {
+                    sample_ts.saturating_sub(obs.timestamp_ns)
                 } else {
-                    true
-                }
+                    obs.timestamp_ns.saturating_sub(sample_ts)
+                };
+                delta_ns < remaining_ns
             }
             _ => false,
         }
@@ -1495,7 +1494,7 @@ impl FourWayOracle {
             &mut total_gaps,
         );
 
-        if !trace.metadata.clock_sync_verified && !saw_explicit_clock_sync_lost {
+        if supported && !trace.metadata.clock_sync_verified && !saw_explicit_clock_sync_lost {
             total_gaps += 1;
             if first_gap_ts.is_none() {
                 first_gap_ts = Some(last_sample_ts.unwrap_or(0));

@@ -127,7 +127,10 @@ impl NvmlPowerLimitCache {
 }
 
 /// Validates that a dead-man heartbeat sequence number strictly advances (`new_seq > last_seq`).
-pub const fn validate_deadman_seq_monotonic(last_seq: u64, new_seq: u64) -> Result<(), &'static str> {
+pub const fn validate_deadman_seq_monotonic(
+    last_seq: u64,
+    new_seq: u64,
+) -> Result<(), &'static str> {
     if new_seq <= last_seq {
         return Err("dead-man heartbeat seq must be strictly increasing");
     }

@@ -316,7 +316,12 @@ impl ProfileTxController {
         let mut comp_indices: Vec<usize> = entries
             .iter()
             .enumerate()
-            .filter(|(_, e)| matches!(e.state, WriteState::ConfirmedApplied | WriteState::OutcomeUnknown))
+            .filter(|(_, e)| {
+                matches!(
+                    e.state,
+                    WriteState::ConfirmedApplied | WriteState::OutcomeUnknown
+                )
+            })
             .map(|(i, _)| i)
             .collect();
         // Reverse for LIFO, then stable-sort so FanMode/FanDuty precede Pwup.
@@ -526,15 +531,17 @@ impl ProfileTxController {
             (ResourceKey::ModeEnable, ResourceValue::Bool(false)),
         ];
         for (key, val) in triad {
-            let slot = ports.hardware.resources.entry(key.clone()).or_insert_with(|| {
-                crate::ports::ResourceSlot {
+            let slot = ports
+                .hardware
+                .resources
+                .entry(key.clone())
+                .or_insert_with(|| crate::ports::ResourceSlot {
                     value: val.clone(),
                     rev: 0,
                     last_origin: WriteOrigin::SafeReset,
                     cas_supported: true,
                     thermal_override_active: false,
-                }
-            });
+                });
             slot.value = val.clone();
             slot.rev = slot.rev.saturating_add(1);
             slot.last_origin = WriteOrigin::SafeReset;

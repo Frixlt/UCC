@@ -65,8 +65,17 @@ jobs:
           shared-key: rust-primary-1.99.1
           save-if: "false"
 
-      - name: Verify version parity across all manifests
-        run: cargo run -p xtask --locked -- check-versions
+      - name: Verify version parity, architecture gates & Leak-Guard
+        run: |
+          cargo run -p xtask --locked -- check-versions
+          cargo run -p xtask --locked -- arch-check
+          cargo run -p xtask --locked -- baseline-check
+          cargo run -p xtask --locked -- phase2-check
+          python3 scripts/check_arch_docs.py --repo-root .
+      - name: Run Phase 2 simulation workspace (sim-mode-a clippy & tests)
+        run: |
+          cargo clippy --manifest-path tools/Cargo.toml --profile sim-mode-a --workspace --all-targets --locked -- -D warnings
+          cargo test --manifest-path tools/Cargo.toml --profile sim-mode-a --workspace --locked --no-fail-fast
 
       - name: Run cargo audit & cargo deny check
         run: |
@@ -93,6 +102,7 @@ jobs:
           _Static_assert(sizeof(struct uwcc_wmi_event) == 16, "uwcc_wmi_event");
           _Static_assert(sizeof(struct uwcc_gpu_power) == 8, "uwcc_gpu_power");
           _Static_assert(sizeof(struct uwcc_mux_state) == 8, "uwcc_mux_state");
+          _Static_assert(sizeof(struct uwcc_heartbeat) == 24, "uwcc_heartbeat");
           int main(void) { return 0; }
           UAPI_EOF
           /tmp/uwcc_uapi_abi
@@ -108,6 +118,7 @@ jobs:
           static_assert(sizeof(uwcc_wmi_event) == 16);
           static_assert(sizeof(uwcc_gpu_power) == 8);
           static_assert(sizeof(uwcc_mux_state) == 8);
+          static_assert(sizeof(uwcc_heartbeat) == 24);
           UAPI_CXX_EOF
           rustfmt --edition 2021 --check kernel/uwcc-rs/src/uwcc_rs.rs kernel/uwcc-rs/src/ring_buffer.rs kernel/uwcc-rs/src/validation.rs
           rustc --edition 2021 --test kernel/uwcc-rs/src/ring_buffer.rs -o /tmp/uwcc_ring_buffer_test

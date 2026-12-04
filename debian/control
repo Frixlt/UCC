@@ -24,7 +24,7 @@ Depends: ${shlibs:Depends}, ${misc:Depends},
          systemd,
          qt6-qpa-plugins,
          polkitd | policykit-1
-Recommends: uwcc-dkms (>= 1.1.0~pre.1) | tuxedo-drivers
+Recommends: uwcc-dkms (>= 1.1.3) | tuxedo-drivers
 Description: ucc-rusted (Uniwill Control Center)
  ucc-rusted is a Rust-backed system control application suite for Uniwill
  (TUXEDO, XMG, Mechrevo, Clevo) laptops. Includes the Rust system daemon,

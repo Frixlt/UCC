@@ -636,6 +636,31 @@ impl UwccBackend {
 
     /// Ensures the kernel dead-man watchdog ownership is claimed (`UWCC_HB_CLAIM`) before
     /// any EC write gated on manual fan control (`0x0751`, `0x07C6`, `0x0F00..=0x0F5F`, `0x1804/0x1809`).
+    fn is_deadman_lease_error(err: &PlatformError) -> bool {
+        #[cfg(unix)]
+        {
+            if let PlatformError::Io { source: io_err, .. } = err {
+                return matches!(
+                    io_err.raw_os_error(),
+                    Some(libc::ESTALE) | Some(libc::EPIPE)
+                );
+            }
+        }
+        let _ = err;
+        false
+    }
+
+    fn is_estale_error(err: &PlatformError) -> bool {
+        #[cfg(unix)]
+        {
+            if let PlatformError::Io { source: io_err, .. } = err {
+                return io_err.raw_os_error() == Some(libc::ESTALE);
+            }
+        }
+        let _ = err;
+        false
+    }
+
     fn ensure_deadman_claimed(&self) -> Result<(), PlatformError> {
         if (self.info.flags & UWCC_FLAG_HAS_DEADMAN) == 0 {
             return Ok(());
@@ -644,12 +669,33 @@ impl UwccBackend {
         if lease.claimed {
             return Ok(());
         }
-        let next_gen = lease.owner_generation.saturating_add(1).max(1);
-        self.transport.claim_fan_owner(next_gen, 0)?;
-        lease.claimed = true;
-        lease.owner_generation = next_gen;
-        lease.next_seq = 1;
-        Ok(())
+        let mut next_gen = lease
+            .owner_generation
+            .checked_add(1)
+            .filter(|&g| g < u64::MAX)
+            .ok_or(PlatformError::InvalidArgument(
+                "dead-man owner_generation exhausted",
+            ))?;
+        let mut step: u64 = 1;
+        for attempt in 0..32u32 {
+            match self.transport.claim_fan_owner(next_gen, 0) {
+                Ok(()) => {
+                    lease.claimed = true;
+                    lease.owner_generation = next_gen;
+                    lease.next_seq = 1;
+                    return Ok(());
+                }
+                Err(err) if Self::is_estale_error(&err) && attempt + 1 < 32 => {
+                    next_gen = next_gen
+                        .checked_add(step)
+                        .filter(|&g| g < u64::MAX)
+                        .ok_or(err)?;
+                    step = step.saturating_mul(2).min(500_000);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(PlatformError::Unavailable)
     }
 
     /// Returns parsed `SMRW` factory power limits for this chassis.
@@ -1799,10 +1845,16 @@ impl PlatformBackend for UwccBackend {
                                         & !(uwcc_ec_reg::FAN_MODE_TURBO_BIT
                                             | uwcc_ec_reg::FAN_MODE_BOOST_BIT);
                                     if next_fan_mode != prev_fan_mode {
-                                        self.transport.ec_write(
-                                            uwcc_ec_reg::FAN_MANUAL_MODE,
-                                            next_fan_mode,
-                                        )?;
+                                        self.ensure_deadman_claimed()?;
+                                        if let Err(err) = self
+                                            .transport
+                                            .ec_write(uwcc_ec_reg::FAN_MANUAL_MODE, next_fan_mode)
+                                        {
+                                            if Self::is_deadman_lease_error(&err) {
+                                                self.invalidate_deadman_lease();
+                                            }
+                                            return Err(err);
+                                        }
                                         mutated[mutated_len] =
                                             (uwcc_ec_reg::FAN_MANUAL_MODE, prev_fan_mode);
                                         mutated_len += 1;
@@ -1958,7 +2010,14 @@ impl PlatformBackend for UwccBackend {
         } else {
             uwcc_ec_reg::TCC_OFFSET_ENABLE_BIT | offset_c
         };
-        self.transport.ec_write(uwcc_ec_reg::TCC_OFFSET_C, raw)
+        self.ensure_deadman_claimed()?;
+        let res = self.transport.ec_write(uwcc_ec_reg::TCC_OFFSET_C, raw);
+        if let Err(ref err) = res {
+            if Self::is_deadman_lease_error(err) {
+                self.invalidate_deadman_lease();
+            }
+        }
+        res
     }
 
     fn read_pwup_level(&self) -> Result<u32, PlatformError> {
@@ -2394,6 +2453,9 @@ impl PlatformBackend for UwccBackend {
                     self.ramfan
                         .apply_curve_with_ec_lock(ramfan_state, ec_guard, curve)
                 {
+                    if Self::is_deadman_lease_error(&err) {
+                        self.invalidate_deadman_lease();
+                    }
                     self.explicit_fan_boost
                         .store(ramfan_state.is_fan_boost_enabled(), Ordering::Release);
                     return Err(err);
@@ -2447,12 +2509,20 @@ impl PlatformBackend for UwccBackend {
         if !lease.claimed {
             return Ok(());
         }
+        if lease.next_seq == u64::MAX {
+            lease.claimed = false;
+            return Ok(());
+        }
         match self
             .transport
             .send_fan_heartbeat(lease.next_seq, lease.owner_generation, 0)
         {
             Ok(()) => {
-                lease.next_seq = lease.next_seq.saturating_add(1).max(1);
+                if let Some(next) = lease.next_seq.checked_add(1) {
+                    lease.next_seq = next;
+                } else {
+                    lease.claimed = false;
+                }
                 Ok(())
             }
             Err(err) => {
@@ -2460,6 +2530,10 @@ impl PlatformBackend for UwccBackend {
                 Err(err)
             }
         }
+    }
+
+    fn reset_deadman_lease(&self) {
+        self.invalidate_deadman_lease();
     }
 }
 

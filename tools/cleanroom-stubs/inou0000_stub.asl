@@ -67,7 +67,7 @@ Scope (\_SB)
 
         /*
          * SMRW(Arg0: Buffer >= 16 bytes, <= 64 bytes) -> Buffer(16)
-         * Unconditionally defines WRBF at bits 8..103 to mirror AE_AML_BUFFER_LIMIT.
+         * Unconditionally defines WRBF at bits 8..127 to mirror AE_AML_BUFFER_LIMIT.
          */
         Method (SMRW, 1, Serialized)
         {

@@ -65,6 +65,8 @@ pub struct RefreshPlan {
     pub y: Option<i32>,
     pub scale: Option<f64>,
     pub transform: Option<u8>,
+    pub vrr: Option<bool>,
+    pub bitdepth: Option<u8>,
 }
 
 /// Validates a compositor display output connector name (`1..=128` chars, no leading `-`,
@@ -241,6 +243,14 @@ pub fn hyprland_configuration(raw_json: &[u8]) -> Option<Value> {
         }
         if let Some(tv) = transform {
             out_obj.insert("transform".to_string(), json!(tv));
+        }
+        if let Some(vrr) = m.get("vrr").and_then(|v| v.as_bool()) {
+            out_obj.insert("vrr".to_string(), json!(vrr));
+        }
+        if let Some(fmt) = m.get("currentFormat").and_then(|v| v.as_str()) {
+            if fmt.contains("2101010") {
+                out_obj.insert("bitdepth".to_string(), json!(10u8));
+            }
         }
         outputs.push(Value::Object(out_obj));
     }
@@ -423,6 +433,12 @@ impl RefreshAdvisor {
                 .and_then(|v| v.as_u64())
                 .and_then(|v| u8::try_from(v).ok())
                 .filter(|&t| t <= 7);
+            let vrr = output.get("vrr").and_then(|v| v.as_bool());
+            let bitdepth = output
+                .get("bitdepth")
+                .and_then(|v| v.as_u64())
+                .and_then(|v| u8::try_from(v).ok())
+                .filter(|&b| b == 10);
 
             return Some(RefreshPlan {
                 output: name.to_string(),
@@ -436,6 +452,8 @@ impl RefreshAdvisor {
                 y,
                 scale,
                 transform,
+                vrr,
+                bitdepth,
             });
         }
         None
@@ -462,7 +480,6 @@ impl RefreshAdvisor {
                     .get("enabled")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false)
-                || output.get("currentModeId").and_then(|v| v.as_str()) != Some(&plan.target_mode)
             {
                 continue;
             }
@@ -495,7 +512,7 @@ impl RefreshAdvisor {
             else {
                 continue;
             };
-            if mode.get("id").and_then(|v| v.as_str()) == Some(&plan.target_mode)
+            if plan.target_hz.is_finite()
                 && w == plan.width
                 && h == plan.height
                 && (hz - plan.target_hz).abs() < 2.0
@@ -550,6 +567,14 @@ impl RefreshAdvisor {
                         let _ = write!(spec, ",transform,{t}");
                     }
                 }
+                if let Some(bitdepth) = plan.bitdepth {
+                    if bitdepth == 10 {
+                        spec.push_str(",bitdepth,10");
+                    }
+                }
+                if let Some(vrr) = plan.vrr {
+                    let _ = write!(spec, ",vrr,{}", u8::from(vrr));
+                }
                 vec!["keyword".to_string(), "monitor".to_string(), spec]
             }
             RefreshBackend::Unsupported => Vec::new(),
@@ -561,8 +586,8 @@ impl RefreshAdvisor {
     pub fn hyprland_lua_config_present() -> bool {
         if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
             let trimmed = xdg.trim();
-            if !trimmed.is_empty() && Path::new(trimmed).join("hypr/hyprland.lua").is_file() {
-                return true;
+            if !trimmed.is_empty() {
+                return Path::new(trimmed).join("hypr/hyprland.lua").is_file();
             }
         }
         if let Ok(home) = std::env::var("HOME") {
@@ -611,6 +636,14 @@ impl RefreshAdvisor {
             if t != 0 && t <= 7 {
                 let _ = write!(expr, ", transform = {t}");
             }
+        }
+        if let Some(bitdepth) = plan.bitdepth {
+            if bitdepth == 10 {
+                expr.push_str(", bitdepth = 10");
+            }
+        }
+        if let Some(vrr) = plan.vrr {
+            let _ = write!(expr, ", vrr = {}", if vrr { "true" } else { "false" });
         }
         expr.push_str(" })");
         vec!["eval".to_string(), expr]
@@ -886,6 +919,8 @@ mod tests {
             y: None,
             scale: None,
             transform: None,
+            vrr: None,
+            bitdepth: None,
         };
         assert!(RefreshAdvisor::apply_command_args(RefreshBackend::Kde, &bad_kde_plan).is_empty());
 
@@ -901,6 +936,8 @@ mod tests {
             y: None,
             scale: None,
             transform: None,
+            vrr: None,
+            bitdepth: None,
         };
         assert!(RefreshAdvisor::apply_command_args(RefreshBackend::Kde, &bad_out_plan).is_empty());
         assert!(
@@ -967,6 +1004,8 @@ mod tests {
             y: None,
             scale: None,
             transform: None,
+            vrr: None,
+            bitdepth: None,
         };
         let cfg_with_mode = |mode: Value| {
             json!({
@@ -1083,6 +1122,8 @@ mod tests {
             transform: Some(1),
             current_mode: "2560x1600@240.00".to_string(),
             current_hz: 240.0,
+            vrr: None,
+            bitdepth: None,
         };
 
         let lua = RefreshAdvisor::hyprland_lua_eval_args(&plan);

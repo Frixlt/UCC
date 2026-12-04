@@ -13,9 +13,7 @@ use ucc_sim_verify::ec_regs::{
 use ucc_sim_verify::prng::{
     parse_regression_seeds, run_property, PropConfig, Shrink, DEFAULT_PROP_CASES,
 };
-use ucc_sim_verify::write_state::{
-    gen_op_sequence, WriteOp, WriteState, WriteStateMachine,
-};
+use ucc_sim_verify::write_state::{gen_op_sequence, WriteOp, WriteState, WriteStateMachine};
 
 #[derive(Debug, Clone, Copy)]
 struct PairU8(u8, u8);
@@ -310,10 +308,16 @@ fn prop_regression_file_replays_all_recorded_seeds() {
     );
 
     // Negative test: malformed line fails loudly instead of silently dropping.
-    assert!(parse_regression_seeds("broken_line_without_seed
-").is_err());
-    assert!(parse_regression_seeds("bad_hex 0xZZZ
-").is_err());
+    assert!(parse_regression_seeds(
+        "broken_line_without_seed
+"
+    )
+    .is_err());
+    assert!(parse_regression_seeds(
+        "bad_hex 0xZZZ
+"
+    )
+    .is_err());
 
     for (name, seed) in seeds {
         let cfg = PropConfig::new(seed, DEFAULT_PROP_CASES);
@@ -399,19 +403,17 @@ fn prop_regression_file_replays_all_recorded_seeds() {
             )
             .map_err(|e| format!("{e:?}")),
             "write_state_11_closure_and_no_false_rollback"
-            | "write_state_stateful_sequences_10_to_50" => run_property(
-                cfg,
-                gen_op_sequence,
-                |ops| {
+            | "write_state_stateful_sequences_10_to_50" => {
+                run_property(cfg, gen_op_sequence, |ops| {
                     let mut sm = WriteStateMachine::new();
                     for &op in ops {
                         sm.apply(op);
                         sm.check_invariants()?;
                     }
                     Ok(())
-                },
-            )
-            .map_err(|e| format!("{e:?}")),
+                })
+                .map_err(|e| format!("{e:?}"))
+            }
             unknown => panic!("unknown regression property in regressions.txt: `{unknown}`"),
         }
         .unwrap_or_else(|err| panic!("regression seed {name} (0x{seed:X}) failed: {err:?}"));

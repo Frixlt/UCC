@@ -620,11 +620,19 @@ impl SessionState {
                 let mut verified = false;
                 for cmd_args in candidates {
                     run_commands(vec![(cmd, cmd_args)]).await;
-                    if let Some(post_cfg) = query_compositor_config(backend).await {
-                        if RefreshAdvisor::applied(&post_cfg, &fresh_plan) {
-                            verified = true;
-                            break;
+                    for attempt in 0..4u8 {
+                        if attempt > 0 {
+                            tokio::time::sleep(Duration::from_millis(75)).await;
                         }
+                        if let Some(post_cfg) = query_compositor_config(backend).await {
+                            if RefreshAdvisor::applied(&post_cfg, &fresh_plan) {
+                                verified = true;
+                                break;
+                            }
+                        }
+                    }
+                    if verified {
+                        break;
                     }
                 }
                 if !verified {

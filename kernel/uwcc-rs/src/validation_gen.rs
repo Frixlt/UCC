@@ -108,8 +108,8 @@ pub(crate) const fn is_manual_fan_ec_addr_gen(addr: u16) -> bool {
 #[inline]
 pub(crate) const fn is_safe_fan_auto_write_gen(addr: u16, val: u8) -> bool {
     match addr {
-        0x0751 => (val & 0xC0) == 0, // [E6] Clearing manual/boost bits 0xC0 restores EC auto fan control
-        0x07C6 => (val & 0x04) == 0, // [E6] Clearing custom RamFan curve latch BIT(2) restores EC auto fan control
+        0x0751 => (val & 0xF0) == 0, // [E6] Clearing all writable control bits 0xF0 restores EC auto fan control safely
+        0x07C6 => (val & 0x07) == 0, // [E6] Clearing custom RamFan curve latch and whisper bits 0x07 restores EC auto fan control safely
         _ => false,
     }
 }

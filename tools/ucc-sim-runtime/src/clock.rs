@@ -95,12 +95,7 @@ pub struct SimClock {
 
 impl SimClock {
     /// Creates a new `SimClock` initialized at the given axes.
-    pub const fn new(
-        boot_id: [u8; 16],
-        awake_ns: u64,
-        boot_ns: u64,
-        calendar_ns: i64,
-    ) -> Self {
+    pub const fn new(boot_id: [u8; 16], awake_ns: u64, boot_ns: u64, calendar_ns: i64) -> Self {
         Self {
             awake: AwakeInstant(awake_ns),
             boot: BootTimestamp { boot_id, boot_ns },

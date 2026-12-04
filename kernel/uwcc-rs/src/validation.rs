@@ -380,8 +380,8 @@ pub(crate) const fn is_manual_fan_ec_addr(addr: u16) -> bool {
 #[inline]
 pub(crate) const fn is_safe_fan_auto_write(addr: u16, val: u8) -> bool {
     match addr {
-        0x0751 => (val & 0xC0) == 0,
-        0x07C6 => (val & 0x04) == 0,
+        0x0751 => (val & 0xF0) == 0,
+        0x07C6 => (val & 0x07) == 0,
         _ => false,
     }
 }
@@ -615,11 +615,11 @@ impl DeadmanState {
         val: u8,
         now_ns: u64,
     ) -> Result<(), DeadmanError> {
-        if is_safe_fan_auto_write(addr, val) {
-            return Ok(());
-        }
         if self.suspending || self.shutting_down {
             return Err(DeadmanError::Busy);
+        }
+        if is_safe_fan_auto_write(addr, val) {
+            return Ok(());
         }
         if self.tripped || self.restore_pending {
             return Err(DeadmanError::Stale);
@@ -1178,19 +1178,26 @@ mod tests {
             );
         }
 
-        // Rev 4 P2-2: safe auto-fan resets remain allowed even without an owner.
+        // Safe auto-fan resets (all writable control bits cleared) remain allowed even without an owner.
         for (addr, val) in [
             (0x0751, 0x00),
-            (0x0751, 0x3F),
+            (0x0751, 0x0F),
             (0x07C6, 0x00),
-            (0x07C6, 0x03),
-            (0x07C6, 0xFB),
+            (0x07C6, 0xF8),
         ] {
             assert!(is_safe_fan_auto_write(addr, val));
             assert_eq!(
                 dm.can_write_manual_fan(nz(100), addr, val, 1_000),
                 Ok(()),
                 "expected safe auto write to be allowed for 0x{addr:04X}=0x{val:02X}"
+            );
+        }
+        // Control bits (0x0751 BIT(5..4), 0x07C6 BIT(1..0)) MUST NOT bypass dead-man switch.
+        for (addr, val) in [(0x0751, 0x10), (0x0751, 0x3F), (0x07C6, 0x03)] {
+            assert!(!is_safe_fan_auto_write(addr, val));
+            assert_eq!(
+                dm.can_write_manual_fan(nz(100), addr, val, 1_000),
+                Err(DeadmanError::BrokenLease)
             );
         }
     }
@@ -1434,10 +1441,10 @@ mod tests {
             dm.heartbeat(nz(11), 1, 2, 15_000, t0 + 2_000),
             Err(DeadmanError::Busy)
         );
-        // Safe auto reset still succeeds during suspend.
+        // During suspend/shutdown, all EC writes (including safe auto reset) return Busy.
         assert_eq!(
-            dm.can_write_manual_fan(nz(11), 0x0751, 0x10, t0 + 2_000),
-            Ok(())
+            dm.can_write_manual_fan(nz(11), 0x0751, 0x00, t0 + 2_000),
+            Err(DeadmanError::Busy)
         );
 
         // PM_POST_SUSPEND clears suspending, but restore_pending still blocks CLAIM with TryAgain.
@@ -1493,7 +1500,7 @@ mod tests {
         );
         assert_eq!(
             dm.can_write_manual_fan(nz(11), 0x07C6, 0x00, t0 + 7_000),
-            Ok(())
+            Err(DeadmanError::Busy)
         );
 
         // Verify manual fan register classification.

@@ -55,6 +55,7 @@ dkms-install:
 		"$(SRC_DIR)/src/uwcc_rs.rs" \
 		"$(SRC_DIR)/src/ring_buffer.rs" \
 		"$(SRC_DIR)/src/validation.rs" \
+		"$(SRC_DIR)/src/validation_gen.rs" \
 		"$(DKMS_SRC_DIR)/src/"
 	dkms add -m "$(PACKAGE_NAME)" -v "$(PACKAGE_VERSION)"
 	dkms build -m "$(PACKAGE_NAME)" -v "$(PACKAGE_VERSION)" -k "$(KVER)"

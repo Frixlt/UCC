@@ -155,7 +155,10 @@ fn cached_unix_user(server_guid: &str, sender: &str, clock: &dyn MonotonicClock)
     let now = clock.now();
     let cache = unix_user_cache().read().unwrap_or_else(|e| e.into_inner());
     let (uid, cached_at) = cache.get(server_guid)?.get(sender)?;
-    if now.saturating_duration_since(*cached_at) < UNIX_USER_CACHE_TTL {
+    if now
+        .checked_duration_since(*cached_at)
+        .is_some_and(|d| d < UNIX_USER_CACHE_TTL)
+    {
         Some(*uid)
     } else {
         None
@@ -174,7 +177,10 @@ fn store_cached_unix_user(server_guid: &str, sender: &str, uid: u32, clock: &dyn
         .is_some_and(|m| m.contains_key(sender));
     if total_entries >= MAX_TRACKED_AUTH_SENDERS && !already_present {
         cache.retain(|_, inner| {
-            inner.retain(|_, (_, ts)| now.saturating_duration_since(*ts) < UNIX_USER_CACHE_TTL);
+            inner.retain(|_, (_, ts)| {
+                now.checked_duration_since(*ts)
+                    .is_some_and(|d| d < UNIX_USER_CACHE_TTL)
+            });
             !inner.is_empty()
         });
         let remaining: usize = cache.values().map(HashMap::len).sum();

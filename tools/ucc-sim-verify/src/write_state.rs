@@ -300,7 +300,10 @@ impl WriteStateMachine {
     /// Checks the core `WriteState` safety invariants at the current step.
     pub fn check_invariants(&self) -> Result<(), String> {
         if !WriteState::ALL.contains(&self.state) {
-            return Err(format!("state {:?} outside closed 11-state set", self.state));
+            return Err(format!(
+                "state {:?} outside closed 11-state set",
+                self.state
+            ));
         }
         if self.state == WriteState::RolledBack && self.epoch_uncertain_taint {
             return Err(

@@ -13,6 +13,7 @@
 
 mod ring_buffer;
 mod validation;
+mod validation_gen;
 
 use core::cell::UnsafeCell;
 use core::ffi::c_ulong;

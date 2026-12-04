@@ -193,6 +193,17 @@ impl LocalFwManifest {
                 path: canonical_manifest,
             });
         }
+        let pre_meta =
+            fs::symlink_metadata(&canonical_manifest).map_err(|e| ManifestError::IoError {
+                path: canonical_manifest.clone(),
+                message: e.to_string(),
+            })?;
+        if !pre_meta.is_file() {
+            return Err(ManifestError::NotRegularFile {
+                field: "manifest".to_string(),
+                path: canonical_manifest,
+            });
+        }
         let file = fs::File::open(&canonical_manifest).map_err(|e| ManifestError::IoError {
             path: manifest_path.to_path_buf(),
             message: e.to_string(),
@@ -206,6 +217,16 @@ impl LocalFwManifest {
                 field: "manifest".to_string(),
                 path: canonical_manifest,
             });
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if (meta.dev(), meta.ino()) != (pre_meta.dev(), pre_meta.ino()) {
+                return Err(ManifestError::NotRegularFile {
+                    field: "manifest".to_string(),
+                    path: canonical_manifest,
+                });
+            }
         }
         let mut raw = Vec::new();
         file.take((MAX_MANIFEST_BYTES + 1) as u64)
@@ -365,6 +386,17 @@ fn validate_artifact(
         });
     }
 
+    let pre_meta =
+        fs::symlink_metadata(&canonical_artifact).map_err(|e| ManifestError::IoError {
+            path: artifact.path.clone(),
+            message: e.to_string(),
+        })?;
+    if !pre_meta.is_file() {
+        return Err(ManifestError::NotRegularFile {
+            field: field.to_string(),
+            path: artifact.path.clone(),
+        });
+    }
     let mut file = fs::File::open(&canonical_artifact).map_err(|e| ManifestError::IoError {
         path: artifact.path.clone(),
         message: e.to_string(),
@@ -378,6 +410,16 @@ fn validate_artifact(
             field: field.to_string(),
             path: artifact.path.clone(),
         });
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (meta.dev(), meta.ino()) != (pre_meta.dev(), pre_meta.ino()) {
+            return Err(ManifestError::NotRegularFile {
+                field: field.to_string(),
+                path: artifact.path.clone(),
+            });
+        }
     }
 
     let actual = sha256_reader(&mut file, &canonical_artifact)?;
@@ -403,10 +445,30 @@ pub fn sha256_hex(data: &[u8]) -> String {
 
 /// Computes lowercase hex SHA-256 of a file on disk.
 pub fn sha256_file(path: &Path) -> Result<String, ManifestError> {
+    let pre_meta = fs::symlink_metadata(path).map_err(|e| ManifestError::IoError {
+        path: path.to_path_buf(),
+        message: e.to_string(),
+    })?;
+    if !pre_meta.is_file() {
+        return Err(ManifestError::NotRegularFile {
+            field: "sha256_file".to_string(),
+            path: path.to_path_buf(),
+        });
+    }
     let mut file = fs::File::open(path).map_err(|e| ManifestError::IoError {
         path: path.to_path_buf(),
         message: e.to_string(),
     })?;
+    let meta = file.metadata().map_err(|e| ManifestError::IoError {
+        path: path.to_path_buf(),
+        message: e.to_string(),
+    })?;
+    if !meta.is_file() {
+        return Err(ManifestError::NotRegularFile {
+            field: "sha256_file".to_string(),
+            path: path.to_path_buf(),
+        });
+    }
     sha256_reader(&mut file, path)
 }
 

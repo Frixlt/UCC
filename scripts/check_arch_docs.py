@@ -523,10 +523,22 @@ def _list_tracked_files(repo_root: Path) -> list[str]:
         raw = proc.stdout.decode("utf-8", errors="surrogateescape")
         return list(dict.fromkeys(rel for rel in raw.split("\0") if rel))
     rels: list[str] = []
+    _fallback_skip_prefixes = (
+        ".git/",
+        ".ccache/",
+        "build/",
+        "target/",
+        "tools/target/",
+        "dist/",
+        "vendor/",
+        "ci-interop/",
+        "release-assets/",
+        "arch-pages-site/",
+    )
     for path in sorted(repo_root.rglob("*")):
         if path.is_file():
             rel = path.relative_to(repo_root).as_posix()
-            if not rel.startswith(".git/"):
+            if not rel.startswith(_fallback_skip_prefixes) and not rel.startswith("build-") and not rel.startswith("cmake-build-"):
                 rels.append(rel)
     return rels
 

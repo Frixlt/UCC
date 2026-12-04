@@ -835,7 +835,8 @@ impl LiveUccdBackend {
                     fallback_auto: true,
                 });
         }
-        let enabled = self.fan_control_enabled.load(Ordering::SeqCst);
+        let enabled =
+            self.fan_control_enabled.load(Ordering::SeqCst) && self.capabilities.device.fan_control;
         let tick = ctrl.tick_cancellable(self.platform.as_ref(), enabled, ts, || {
             self.shutting_down.load(Ordering::SeqCst)
                 || self.cooler_suspending.load(Ordering::SeqCst)

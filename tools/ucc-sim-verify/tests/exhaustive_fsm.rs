@@ -10,9 +10,7 @@
 
 use std::collections::BTreeSet;
 
-use ucc_sim_verify::fsm_model::{
-    explore_exhaustive, FsmAction, FsmMutant, SafetyInvariant,
-};
+use ucc_sim_verify::fsm_model::{explore_exhaustive, FsmAction, FsmMutant, SafetyInvariant};
 
 #[test]
 fn exhaustive_fsm_clean_model_meets_state_depth_coverage_and_witnesses() {

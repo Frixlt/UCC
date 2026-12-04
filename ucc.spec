@@ -28,7 +28,7 @@ Requires:       hicolor-icon-theme
 Requires:       qt6-qtbase >= 6.0
 Requires:       qt6-qtcharts
 Requires:       polkit
-Recommends:     (uwcc-dkms >= 1.1.0~pre.1 or tuxedo-drivers)
+Recommends:     (uwcc-dkms >= 1.1.3 or tuxedo-drivers)
 Requires(post): systemd
 Requires(preun): systemd
 Requires(postun): systemd

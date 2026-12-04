@@ -324,6 +324,9 @@ pub trait PlatformBackend: Send + Sync {
     fn heartbeat_deadman(&self) -> Result<(), PlatformError> {
         Ok(())
     }
+
+    /// Invalidates cached dead-man watchdog ownership (e.g. after system resume).
+    fn reset_deadman_lease(&self) {}
 }
 
 /// Validates vendor-specific ODM performance profile wire codes (`W1-12`):

@@ -348,15 +348,15 @@ notes = "ONLY BIT(5) AC-replug shadow of CUME"
 
 [[safe_fan_auto_rule]]
 addr = 0x0751
-clear_mask = 0xC0
+clear_mask = 0xF0
 evidence = "E6"
-notes = "Clearing manual/boost bits 0xC0 restores EC auto fan control"
+notes = "Clearing all writable control bits 0xF0 restores EC auto fan control safely"
 
 [[safe_fan_auto_rule]]
 addr = 0x07C6
-clear_mask = 0x04
+clear_mask = 0x07
 evidence = "E6"
-notes = "Clearing custom RamFan curve latch BIT(2) restores EC auto fan control"
+notes = "Clearing custom RamFan curve latch and whisper bits 0x07 restores EC auto fan control safely"
 
 [[forbidden_register]]
 start = 0x043E

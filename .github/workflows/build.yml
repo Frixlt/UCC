@@ -5,7 +5,7 @@ permissions:
 
 on:
   push:
-    branches: [main, rust/migration, 'feat/**', 'fix/**']
+    branches: [main, rust/migration, 'feat/**', 'fix/**', 'phase2/**']
   pull_request:
   workflow_dispatch:
 
@@ -213,8 +213,16 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: rust-primary-1.99.1
-      - name: Check manifest version parity
-        run: cargo run -p xtask --locked -- check-versions
+      - name: Check manifest version parity & architecture gates
+        run: |
+          cargo run -p xtask --locked -- check-versions
+          cargo run -p xtask --locked -- arch-check
+          cargo run -p xtask --locked -- baseline-check
+          cargo run -p xtask --locked -- phase2-check
+      - name: Phase 2 simulation workspace (sim-mode-a clippy & tests)
+        run: |
+          cargo clippy --manifest-path tools/Cargo.toml --profile sim-mode-a --workspace --all-targets --locked -- -D warnings
+          cargo test --manifest-path tools/Cargo.toml --profile sim-mode-a --workspace --locked --no-fail-fast
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Workspace tests
@@ -294,7 +302,7 @@ jobs:
     timeout-minutes: 30
     env:
       XDG_RUNTIME_DIR: /tmp/ucc-ci-runtime
-      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_DIR: ${{ runner.temp }}/.ccache
       CCACHE_BASEDIR: ${{ github.workspace }}
       CCACHE_NOHASHDIR: "true"
     strategy:
