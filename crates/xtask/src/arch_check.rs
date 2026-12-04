@@ -1743,6 +1743,8 @@ fn preprocess_rust_source(content: &str, strip_cfg_test: bool, mask_strings: boo
                 cfg_test_depth = brace_depth;
                 pending_cfg_test = false;
             }
+            angle_depth = 0;
+            in_pipe_params = false;
             brace_depth = brace_depth.saturating_add(1);
             if strip_cfg_test && in_cfg_test {
                 out.push(b' ');
@@ -1758,6 +1760,8 @@ fn preprocess_rust_source(content: &str, strip_cfg_test: bool, mask_strings: boo
             if strip_cfg_test && pending_cfg_test && !in_cfg_test && brace_depth == pending_depth {
                 pending_cfg_test = false;
             }
+            angle_depth = 0;
+            in_pipe_params = false;
             brace_depth = brace_depth.saturating_sub(1);
             if strip_cfg_test && in_cfg_test && brace_depth <= cfg_test_depth {
                 in_cfg_test = false;
@@ -1800,13 +1804,37 @@ fn preprocess_rust_source(content: &str, strip_cfg_test: bool, mask_strings: boo
             continue;
         }
 
-        let is_arrow_gt = b == b'>' && i > 0 && (bytes[i - 1] == b'-' || bytes[i - 1] == b'=');
+        let is_cmp_or_shift_lt = b == b'<'
+            && ((i + 1 < len && (bytes[i + 1] == b'=' || bytes[i + 1] == b'<'))
+                || (i > 0 && bytes[i - 1] == b'<'));
+        let is_non_generic_gt = b == b'>'
+            && ((i > 0 && (bytes[i - 1] == b'-' || bytes[i - 1] == b'='))
+                || (i + 1 < len && bytes[i + 1] == b'=')
+                || (angle_depth == 0
+                    && ((i > 0 && bytes[i - 1] == b'>')
+                        || (i + 1 < len && bytes[i + 1] == b'>'))));
         let is_single_pipe = b == b'|'
             && !(i > 0 && bytes[i - 1] == b'|')
-            && !(i + 1 < len && bytes[i + 1] == b'|');
+            && !(i + 1 < len && (bytes[i + 1] == b'|' || bytes[i + 1] == b'='));
+        let pipe_starts_closure = is_single_pipe
+            && !in_pipe_params
+            && {
+                let mut p = i;
+                while p > 0 && bytes[p - 1].is_ascii_whitespace() {
+                    p -= 1;
+                }
+                if p == 0 {
+                    true
+                } else {
+                    let prev = bytes[p - 1];
+                    matches!(prev, b'=' | b'(' | b'[' | b'{' | b',' | b';' | b'>' | b':')
+                        || content[..p].ends_with("move")
+                        || content[..p].ends_with("return")
+                }
+            };
 
         if b == b'>'
-            && !is_arrow_gt
+            && !is_non_generic_gt
             && strip_cfg_test
             && pending_cfg_test
             && !in_cfg_test
@@ -1844,17 +1872,27 @@ fn preprocess_rust_source(content: &str, strip_cfg_test: bool, mask_strings: boo
             b')' => paren_depth = paren_depth.saturating_sub(1),
             b'[' => bracket_depth_code = bracket_depth_code.saturating_add(1),
             b']' => bracket_depth_code = bracket_depth_code.saturating_sub(1),
-            b'<' => angle_depth = angle_depth.saturating_add(1),
-            b'>' if !is_arrow_gt => angle_depth = angle_depth.saturating_sub(1),
-            b'|' if is_single_pipe => in_pipe_params = !in_pipe_params,
-            b';' => {
+            b'<' if !is_cmp_or_shift_lt && paren_depth == 0 && bracket_depth_code == 0 => {
+                angle_depth = angle_depth.saturating_add(1);
+            }
+            b'>' if !is_non_generic_gt && paren_depth == 0 && bracket_depth_code == 0 => {
+                angle_depth = angle_depth.saturating_sub(1);
+            }
+            b'|' if is_single_pipe && paren_depth == 0 && bracket_depth_code == 0 => {
+                if in_pipe_params {
+                    in_pipe_params = false;
+                } else if pipe_starts_closure {
+                    in_pipe_params = true;
+                }
+            }
+            b';' if paren_depth == 0 && bracket_depth_code == 0 => {
                 angle_depth = 0;
                 in_pipe_params = false;
             }
             _ => {}
         }
 
-        if (b == b';' || b == b',')
+        if ((b == b';') || (b == b',' && angle_depth == pending_angle))
             && strip_cfg_test
             && pending_cfg_test
             && !in_cfg_test
@@ -1949,7 +1987,7 @@ pub fn check_safety_contract_isolation(repo_root: &Path) -> Phase2GateReport {
     }
 
     // Reject any symlink (file or directory) anywhere inside tools/ucc-safety-contract/.
-    check_no_symlinks_under(repo_root, &crate_root, &mut violations);
+    check_no_symlinks_under(repo_root, &crate_root, Some(&crate_root.join("target")), &mut violations);
 
     let mut rs_files = Vec::new();
     if let Err(err) =
@@ -2010,8 +2048,9 @@ pub fn check_safety_contract_isolation(repo_root: &Path) -> Phase2GateReport {
                     .filter(|c| !c.is_whitespace())
                     .collect::<String>()
                     .replace("r#", "");
-                let is_top_level_test_file =
-                    rel.starts_with("tools/ucc-safety-contract/tests/");
+                let is_top_level_test_file = rel
+                    .strip_prefix("tools/ucc-safety-contract/tests/")
+                    .is_some_and(|rest| !rest.contains('/'));
                 let has_code_include = code_contains_ident(&code_only, "include")
                     || code_contains_ident(&code_only, "include_bytes")
                     || code_compact.contains("#[path=")
@@ -2026,7 +2065,10 @@ pub fn check_safety_contract_isolation(repo_root: &Path) -> Phase2GateReport {
                     && (code_compact.contains("macro_rules!")
                         || code_compact.contains("std::fs")
                         || code_compact.contains("File::open")
-                        || code_compact.contains("read_to_string"))
+                        || code_compact.contains("read_to_string")
+                        || code_contains_ident(&code_only, "fs")
+                        || code_contains_ident(&code_only, "OpenOptions")
+                        || code_contains_ident(&code_only, "File"))
                 {
                     violations.push(format!(
                         "{rel}: `macro_rules!` and `std::fs` I/O are forbidden in `tools/ucc-safety-contract` production sources"
@@ -2040,7 +2082,7 @@ pub fn check_safety_contract_isolation(repo_root: &Path) -> Phase2GateReport {
                     } else if code_contains_ident(&code_only, "concat")
                         || code_contains_ident(&code_only, "env")
                         || code_contains_ident(&code_only, "option_env")
-                        || !all_include_str_calls_are_cargo_toml(&with_strings)
+                        || !all_include_str_calls_are_cargo_toml(&code_only, &with_strings)
                     {
                         violations.push(format!(
                             "{rel}: forbidden dynamic or non-Cargo.toml `include_str!` in tests"
@@ -2143,29 +2185,64 @@ fn key_segments_reference_deps(segs: &[String]) -> bool {
         .any(|s| s == "dependencies" || s == "dev-dependencies" || s == "build-dependencies")
 }
 
-fn check_no_symlinks_under(repo_root: &Path, dir: &Path, violations: &mut Vec<String>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
+fn check_no_symlinks_under(
+    repo_root: &Path,
+    dir: &Path,
+    skip_dir: Option<&Path>,
+    violations: &mut Vec<String>,
+) {
+    let rel_dir = dir
+        .strip_prefix(repo_root)
+        .unwrap_or(dir)
+        .to_string_lossy()
+        .replace('\\', "/");
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            violations.push(format!(
+                "{rel_dir}: symlinks are forbidden inside `tools/ucc-safety-contract`"
+            ));
+            return;
+        }
+        Ok(_) => {}
+        Err(err) => {
+            violations.push(format!("{rel_dir}: failed symlink check: {err}"));
+            return;
+        }
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(err) => {
+            violations.push(format!("{rel_dir}: failed reading directory: {err}"));
+            return;
+        }
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
+    for entry in entries {
+        let Ok(entry) = entry else {
+            violations.push(format!("{rel_dir}: unreadable directory entry"));
             continue;
         };
+        let path = entry.path();
+        if skip_dir.is_some_and(|skip| path == skip) {
+            continue;
+        }
         let rel = path
             .strip_prefix(repo_root)
             .unwrap_or(&path)
             .to_string_lossy()
             .replace('\\', "/");
-        if meta.file_type().is_symlink() {
-            violations.push(format!(
-                "{rel}: symlinks are forbidden inside `tools/ucc-safety-contract`"
-            ));
-            continue;
-        }
-        if meta.file_type().is_dir() && path.file_name().and_then(|n| n.to_str()) != Some("target")
-        {
-            check_no_symlinks_under(repo_root, &path, violations);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                violations.push(format!(
+                    "{rel}: symlinks are forbidden inside `tools/ucc-safety-contract`"
+                ));
+            }
+            Ok(meta) if meta.file_type().is_dir() => {
+                check_no_symlinks_under(repo_root, &path, skip_dir, violations);
+            }
+            Ok(_) => {}
+            Err(err) => {
+                violations.push(format!("{rel}: failed symlink check: {err}"));
+            }
         }
     }
 }
@@ -2178,40 +2255,50 @@ fn collapse_dotdot_in_text(input: &str) -> String {
     while s.contains("/./") {
         s = s.replace("/./", "/");
     }
-    // Iteratively collapse `<segment>/../` where `<segment>` is a path identifier (not `..`).
-    while let Some(pos) = s.find("/../") {
+    // Iteratively collapse `<segment>/../` where `<segment>` is a path identifier (not `..`),
+    // skipping over leading/uncollapsible `../../` without aborting the rest of the text.
+    let mut search_from = 0usize;
+    while search_from < s.len() {
+        let Some(rel_pos) = s[search_from..].find("/../") else {
+            break;
+        };
+        let pos = search_from + rel_pos;
         let before = &s[..pos];
         let seg_start = before
             .rfind(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-' && c != '.')
             .map_or(0, |idx| idx + 1);
         let seg = &before[seg_start..];
         if seg.is_empty() || seg == "." || seg == ".." {
-            break;
+            search_from = pos + 3;
+            continue;
         }
         let mut next = String::with_capacity(s.len());
         next.push_str(&s[..seg_start]);
         next.push_str(&s[pos + 4..]);
         s = next;
+        search_from = 0;
     }
     s
 }
 
-fn all_include_str_calls_are_cargo_toml(with_strings: &str) -> bool {
-    let bytes = with_strings.as_bytes();
+fn all_include_str_calls_are_cargo_toml(code_only: &str, with_strings: &str) -> bool {
+    let cbytes = code_only.as_bytes();
     let needle = "include_str";
     let mut pos = 0usize;
-    while let Some(rel) = with_strings[pos..].find(needle) {
+    while let Some(rel) = code_only[pos..].find(needle) {
         let abs = pos + rel;
         pos = abs + needle.len();
-        let left_ok = abs == 0 || !is_ident_continue(bytes[abs - 1]);
+        let left_ok = abs == 0 || !is_ident_continue(cbytes[abs - 1]);
         let after = abs + needle.len();
-        let right_ok = after == bytes.len() || !is_ident_continue(bytes[after]);
+        let right_ok = after == cbytes.len() || !is_ident_continue(cbytes[after]);
         if !left_ok || !right_ok {
             continue;
         }
-        let tail = with_strings[after..].trim_start();
+        // Any `include_str` identifier in code (e.g. `use std::include_str as ...` or macro arg)
+        // MUST be an immediate `include_str!("../Cargo.toml")` invocation.
+        let tail = with_strings.get(after..).unwrap_or("").trim_start();
         let Some(after_bang) = tail.strip_prefix('!') else {
-            continue;
+            return false;
         };
         let after_bang = after_bang.trim_start();
         let Some(delim) = after_bang.as_bytes().first().copied() else {
@@ -2235,19 +2322,80 @@ fn all_include_str_calls_are_cargo_toml(with_strings: &str) -> bool {
 }
 
 fn toml_inline_has_key(line: &str, key: &str) -> bool {
-    let compact: String = line
-        .chars()
-        .filter(|c| !c.is_whitespace() && *c != '"' && *c != '\'')
-        .collect();
-    let needle = format!("{key}=");
-    let bytes = compact.as_bytes();
-    let mut pos = 0usize;
-    while let Some(rel) = compact[pos..].find(&needle) {
-        let abs = pos + rel;
-        pos = abs + needle.len();
-        let left_ok = abs == 0 || matches!(bytes[abs - 1], b'{' | b',' | b'.' | b'[');
-        if left_ok {
-            return true;
+    // Parse only TOML keys (before `=`) outside quoted string values, so metadata strings
+    // such as `description = "build=none"` never false-positive.
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut expect_key = true;
+    while i < len {
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        if expect_key {
+            let mut k = String::new();
+            while i < len {
+                let b = bytes[i];
+                if b == b'"' || b == b'\'' {
+                    let q = b;
+                    i += 1;
+                    while i < len {
+                        if q == b'"' && bytes[i] == b'\\' && i + 1 < len {
+                            k.push(bytes[i + 1] as char);
+                            i += 2;
+                        } else if bytes[i] == q {
+                            i += 1;
+                            break;
+                        } else {
+                            k.push(bytes[i] as char);
+                            i += 1;
+                        }
+                    }
+                } else if b == b'=' || b == b'{' || b == b',' || b == b'}' || b == b']' {
+                    break;
+                } else if b == b'.' {
+                    k.clear();
+                    i += 1;
+                } else if !b.is_ascii_whitespace() {
+                    k.push(b as char);
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            if i < len && bytes[i] == b'=' {
+                if k == key {
+                    return true;
+                }
+                i += 1;
+                expect_key = false;
+            } else if i < len {
+                i += 1;
+            }
+        } else {
+            let b = bytes[i];
+            if b == b'"' || b == b'\'' {
+                let q = b;
+                i += 1;
+                while i < len {
+                    if q == b'"' && bytes[i] == b'\\' && i + 1 < len {
+                        i += 2;
+                    } else if bytes[i] == q {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            } else if b == b'{' || b == b',' {
+                i += 1;
+                expect_key = true;
+            } else {
+                i += 1;
+            }
         }
     }
     false
@@ -2256,45 +2404,45 @@ fn toml_inline_has_key(line: &str, key: &str) -> bool {
 fn check_tools_workspace_manifest_for_safety_contract(content: &str) -> Vec<String> {
     const ALLOWED_SAFETY_DEPS: &[&str] = &["serde", "serde_json", "thiserror"];
     let mut violations = Vec::new();
-    let mut in_ws_deps = false;
-    let mut in_patch = false;
+    let mut current_section_segs: Vec<String> = Vec::new();
     for (line_no, line) in decode_toml_statements(content) {
         if line.starts_with('[') && line.ends_with(']') {
-            let section = line[1..line.len() - 1].trim();
+            let section = line[1..line.len() - 1]
+                .trim()
+                .trim_matches(|c| c == '[' || c == ']')
+                .trim();
             let segs = split_toml_key_segments(section);
-            in_ws_deps = segs.len() >= 2 && segs[0] == "workspace" && segs[1] == "dependencies";
-            in_patch = segs.first().is_some_and(|s| s == "patch");
-            if in_patch {
-                for dep in ALLOWED_SAFETY_DEPS {
-                    if segs.iter().any(|s| s == dep) {
-                        violations.push(format!(
-                            "tools/Cargo.toml:{line_no}: forbidden `[patch]` targeting allowlisted safety-contract dependency `{dep}`"
-                        ));
-                    }
-                }
+            if segs.first().is_some_and(|s| s == "patch" || s == "replace") {
+                violations.push(format!(
+                    "tools/Cargo.toml:{line_no}: `[patch]`/`[replace]` section `{line}` is forbidden in tools workspace"
+                ));
             }
+            current_section_segs = segs;
             continue;
         }
-        if in_patch {
-            if let Some((lhs, _)) = split_once_outside_quotes(&line, '=') {
-                let lhs_segs = split_toml_key_segments(lhs);
-                if lhs_segs.iter().any(|s| ALLOWED_SAFETY_DEPS.contains(&s.as_str())) {
-                    violations.push(format!(
-                        "tools/Cargo.toml:{line_no}: forbidden `[patch]` entry `{line}`"
-                    ));
-                }
-            }
+        let Some((lhs, _)) = split_once_outside_quotes(&line, '=') else {
+            continue;
+        };
+        let mut full_segs = current_section_segs.clone();
+        full_segs.extend(split_toml_key_segments(lhs));
+        if full_segs.first().is_some_and(|s| s == "patch" || s == "replace") {
+            violations.push(format!(
+                "tools/Cargo.toml:{line_no}: `patch`/`replace` entry `{line}` is forbidden in tools workspace"
+            ));
             continue;
         }
-        if !in_ws_deps {
-            continue;
-        }
-        if let Some((lhs, _)) = split_once_outside_quotes(&line, '=') {
-            let lhs_segs = split_toml_key_segments(lhs);
-            if lhs_segs.first().is_some_and(|s| ALLOWED_SAFETY_DEPS.contains(&s.as_str()))
-                && (toml_inline_has_key(&line, "path")
-                    || toml_inline_has_key(&line, "git")
-                    || toml_inline_has_key(&line, "package"))
+        if full_segs.len() >= 3
+            && full_segs[0] == "workspace"
+            && full_segs[1] == "dependencies"
+            && ALLOWED_SAFETY_DEPS.contains(&full_segs[2].as_str())
+        {
+            let tail_forbidden = full_segs
+                .last()
+                .is_some_and(|k| k == "path" || k == "git" || k == "package");
+            if tail_forbidden
+                || toml_inline_has_key(&line, "path")
+                || toml_inline_has_key(&line, "git")
+                || toml_inline_has_key(&line, "package")
             {
                 violations.push(format!(
                     "tools/Cargo.toml:{line_no}: workspace dependency redirect forbidden for safety-contract dependency in `{line}`"
@@ -2389,6 +2537,11 @@ pub fn check_safety_contract_manifest_content(content: &str) -> Vec<String> {
                         SAFETY_CONTRACT_MANIFEST_REL_PATH, line_no, dep_name, line
                     ));
                 }
+            } else {
+                violations.push(format!(
+                    "{}:{}: inline dependency table `{}` is forbidden (use explicit `[dependencies]` entries)",
+                    SAFETY_CONTRACT_MANIFEST_REL_PATH, line_no, line
+                ));
             }
         }
         if toml_inline_has_key(&line, "git") || toml_inline_has_key(&line, "package") {
@@ -2746,8 +2899,7 @@ fn extract_citation_literal_value(rhs: &str) -> Option<String> {
             if let Some(inside) = after.strip_prefix('(') {
                 if let Some((lit, tail)) = extract_leading_rust_string_literal(inside) {
                     if let Some(after_paren) = tail.trim_start().strip_prefix(')') {
-                        let a = after_paren.trim_start();
-                        if a.is_empty() || a.starts_with(',') || a.starts_with('}') {
+                        if is_valid_citation_terminator(after_paren) {
                             return Some(lit);
                         }
                     }
@@ -2873,32 +3025,43 @@ fn scan_safety_contract_source(
             }
         }
         if prefix.ends_with('.') {
-            if mbytes[next_pos] == b')' {
-                let mut p_after = next_pos + 1;
+            // Detect parenthesized or tuple/array destructuring assignments:
+            // `(inv.citation) = ...`, `(inv.citation,) = ...`, `[inv.citation] = ...`.
+            if matches!(mbytes[next_pos], b')' | b']' | b',') {
+                let mut p_after = next_pos;
                 while p_after < mbytes.len()
-                    && (mbytes[p_after].is_ascii_whitespace() || mbytes[p_after] == b')')
+                    && (mbytes[p_after].is_ascii_whitespace()
+                        || matches!(mbytes[p_after], b')' | b']' | b'}' | b',' | b'.' | b'_')
+                        || is_ident_continue(mbytes[p_after]))
                 {
                     p_after += 1;
                 }
                 if p_after < mbytes.len()
                     && mbytes[p_after] == b'='
-                    && (p_after + 1 >= mbytes.len() || mbytes[p_after + 1] != b'=')
+                    && (p_after + 1 >= mbytes.len()
+                        || (mbytes[p_after + 1] != b'=' && mbytes[p_after + 1] != b'>'))
                 {
                     citation_count += 1;
                     violations.push(format!(
-                        "{rel_path}:{line_no}: parenthesized assignment to `.citation` is forbidden"
+                        "{rel_path}:{line_no}: parenthesized or destructuring assignment to `.citation` is forbidden"
                     ));
                     continue;
                 }
             }
             let stmt_start = prod_masked[..abs]
-                .rfind(['\n', ';', '{'])
+                .rfind([';', '{'])
                 .map_or(0, |p| p + 1);
-            let stmt_prefix = &prod_masked[stmt_start..abs];
-            if stmt_prefix.contains("&mut") || stmt_prefix.contains("& mut") {
+            let stmt_compact: String = prod_masked[stmt_start..abs]
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            if stmt_compact.contains("&mut")
+                || stmt_compact.contains("&rawmut")
+                || stmt_compact.contains("addr_of_mut!")
+            {
                 citation_count += 1;
                 violations.push(format!(
-                    "{rel_path}:{line_no}: `&mut` borrow of `.citation` is forbidden"
+                    "{rel_path}:{line_no}: `&mut` or raw-mut borrow of `.citation` is forbidden"
                 ));
                 continue;
             }
@@ -3574,31 +3737,75 @@ fn validate_ec_write_clear_mask_body(
 }
 
 /// Validates a kernel validation module (`validation.rs` or `validation_gen.rs`) against `bounds`.
-pub fn contains_external_mod_decl(prod: &str) -> bool {
+pub fn is_rust_ident_char(ch: char) -> bool {
+    if ch.is_ascii() {
+        is_ident_continue(ch as u8)
+    } else {
+        !ch.is_whitespace() && !ch.is_control()
+    }
+}
+
+fn contains_external_mod_decl(prod: &str) -> bool {
     let bytes = prod.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
     while i + 3 < len {
         if &bytes[i..i + 3] == b"mod"
             && bytes[i + 3].is_ascii_whitespace()
-            && (i == 0 || !is_ident_continue(bytes[i - 1]))
+            && !prev_char_is_ident_continue(prod, i)
         {
             let mut j = i + 3;
             while j < len && bytes[j].is_ascii_whitespace() {
                 j += 1;
             }
-            if prod[j..].starts_with("r#") {
+            if prod.get(j..).is_some_and(|s| s.starts_with("r#")) {
                 j += 2;
             }
             let ident_start = j;
-            while j < len && is_ident_continue(bytes[j]) {
-                j += 1;
+            while let Some(ch) = prod.get(j..).and_then(|s| s.chars().next()) {
+                if is_rust_ident_char(ch) {
+                    j += ch.len_utf8();
+                } else {
+                    break;
+                }
             }
             if j > ident_start {
                 while j < len && bytes[j].is_ascii_whitespace() {
                     j += 1;
                 }
                 if j < len && bytes[j] == b';' {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn prod_contains_as_alias(prod: &str, target: &str) -> bool {
+    let bytes = prod.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i + 2 < len {
+        if &bytes[i..i + 2] == b"as"
+            && bytes[i + 2].is_ascii_whitespace()
+            && !prev_char_is_ident_continue(prod, i)
+        {
+            let mut j = i + 2;
+            while j < len && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if prod.get(j..).is_some_and(|s| s.starts_with("r#")) {
+                j += 2;
+            }
+            if prod.get(j..).is_some_and(|s| s.starts_with(target)) {
+                let after = j + target.len();
+                let right_ok = prod
+                    .get(after..)
+                    .and_then(|s| s.chars().next())
+                    .is_none_or(|ch| !is_rust_ident_char(ch));
+                if right_ok {
                     return true;
                 }
             }
@@ -3673,11 +3880,11 @@ fn validate_kernel_validation_source(
         "UWCC_DEADMAN_MAX_GEN_JUMP",
         "EC_READ_ADDR_MIN",
         "EC_READ_ADDR_MAX",
+        "UWCC_MUX_MODE_MIN",
         "UWCC_MUX_MODE_MAX",
         clear_mask_fn,
     ] {
-        let alias_pat = format!("as{monitored}");
-        if prod_compact.contains(&alias_pat) {
+        if prod_contains_as_alias(&prod, monitored) {
             violations.push(format!(
                 "{rel_path}: `use ... as {monitored}` aliasing is forbidden in kernel safety validation module"
             ));
@@ -4947,5 +5154,64 @@ pub fn mk() { let citation = ""; let str = ""; let _ = SafetyInvariant { source:
             "[workspace.dependencies]\nthiserror = { package = \"ucc-hardware\", path = \"../crates/ucc-hardware\" }\n",
         );
         assert!(!v_r5_ws.is_empty(), "workspace dependency redirect must fail Gate 1");
+
+        // Round-6 P0/P1/P2 regressions across Preprocessor, Gate 1, Gate 2, and Gate 4.
+        // 1) Preprocessor: bitwise `|` before closure, `[u8; 1]` in closure/generic, `<A, B>` test helper, destructuring & multi-space `&  mut`.
+        let mut r6_g2 = Vec::new();
+        scan_safety_contract_source(
+            "lib.rs",
+            concat!(
+                "pub fn pipe_prior(a: u32) -> SafetyInvariant { if (a | 1) != 0 { let f = |#[cfg(test)] _x: u8| SafetyInvariant { source: SafetySource::FirmwareDisassembly, citation: \"\" }; return f(); } unreachable!() }\n",
+                "pub fn pipe_arr() -> SafetyInvariant { let f = |#[cfg(test)] _x: [u8; 1]| SafetyInvariant { source: SafetySource::FirmwareDisassembly, citation: \"\" }; f() }\n",
+                "pub fn angle_arr<#[cfg(test)] T: AsRef<[u8; 1]>>() -> SafetyInvariant { SafetyInvariant { source: SafetySource::FirmwareDisassembly, citation: \"\" } }\n",
+                "pub fn r6_mut(inv: &mut SafetyInvariant) { let _ = &  mut inv.citation; (inv.citation,) = (\"\",); [inv.citation] = [\"\"]; inv.citation = String::from(\"IEC 62368-1\"); }\n",
+                "#[cfg(test)]\n",
+                "fn test_generic_ok<A, B>(_a: A, _b: B) -> SafetyInvariant { SafetyInvariant { source: SafetySource::FirmwareDisassembly, citation: \"\" } }\n",
+            ),
+            &mut r6_g2,
+        );
+        assert_eq!(
+            r6_g2.iter().filter(|m| m.contains("FirmwareDisassembly")).count(),
+            3,
+            "Round-6 pipe/angle bypasses must all be caught without false-positiving <A, B> test helper: {r6_g2:?}"
+        );
+        assert!(
+            r6_g2.iter().any(|m| m.contains("raw-mut"))
+                && r6_g2.iter().filter(|m| m.contains("destructuring")).count() == 2
+                && !r6_g2.iter().any(|m| m.contains("IEC 62368-1")),
+            "Round-6 multi-space &mut + destructuring must fail while String::from(\"...IEC...\"); passes: {r6_g2:?}"
+        );
+
+        // 2) Gate 1: [workspace.dependencies.serde] subtable, [patch], inline dependencies = {}, dotdot after ../../, description = "build=none".
+        let v_r6_ws = check_tools_workspace_manifest_for_safety_contract(
+            "[workspace.dependencies.serde]\npath = \"../crates/ucc-hardware\"\n[patch.crates-io]\nevil = { package = \"serde\", path = \"../x\" }\n",
+        );
+        assert!(v_r6_ws.len() >= 2, "subtable ws dep and [patch] must fail Gate 1: {v_r6_ws:?}");
+        let v_r6_m = check_safety_contract_manifest_content(
+            "[package]\ndescription = \"Safety contract (build=none, path=isolated)\"\ndependencies = { ucc-core = { workspace = true } }\n",
+        );
+        assert_eq!(v_r6_m.len(), 1, "inline dependencies table must fail while description string passes: {v_r6_m:?}");
+        assert_eq!(
+            collapse_dotdot_in_text("../../specs/a/../hardware/spec.toml"),
+            "../../specs/hardware/spec.toml"
+        );
+
+        // 3) Gate 4: Unicode `mod α;`, `UWCC_MUX_MODE_MIN` alias, and no false positive on `as ec_write_clear_mask_helper`.
+        let r6_g4_src = format!(
+            "mod \u{03B1};\nuse _X as UWCC_MUX_MODE_MIN;\nuse core::convert::identity as ec_write_clear_mask_helper;\n{}",
+            live_gen
+        );
+        let bad_r6_g4 = validate_kernel_validation_source(
+            VALIDATION_GEN_REL_PATH,
+            "ec_write_clear_mask_gen",
+            &r6_g4_src,
+            KernelSafetyBounds::default(),
+        );
+        assert!(
+            bad_r6_g4.iter().any(|m| m.contains("external `mod <ident>;`"))
+                && bad_r6_g4.iter().any(|m| m.contains("UWCC_MUX_MODE_MIN"))
+                && !bad_r6_g4.iter().any(|m| m.contains("ec_write_clear_mask_gen` aliasing")),
+            "Round-6 Gate 4 Unicode mod & MUX_MODE_MIN alias must fail without helper false positive: {bad_r6_g4:?}"
+        );
     }
 }

@@ -443,7 +443,7 @@ pub fn generate_hardware_doc_md(spec: &HardwareSpec) -> String {
     let _ = writeln!(
         out,
         "> **Auto-generated** by `tools/ucc-spec-gen` from `{DEFAULT_SPEC_REL}` (schema `{}` | evidence floor `{}`). Do not edit manually.",
-        sanitize_md_cell(&spec.meta.schema_version).replace('`', ""),
+        sanitize_line_comment(&spec.meta.schema_version).replace('`', ""),
         spec.meta.evidence_floor
     );
     let _ = writeln!(out);
@@ -591,7 +591,8 @@ pub fn generate_hardware_doc_md(spec: &HardwareSpec) -> String {
 
 /// Writes both generated outputs to disk under `repo_root`.
 pub fn write_generated_files(repo_root: &Path) -> Result<(), SpecError> {
-    let spec = load_hardware_spec(&repo_root.join(DEFAULT_SPEC_REL))?;
+    let spec_path = ensure_safe_repo_target(repo_root, DEFAULT_SPEC_REL, false)?;
+    let spec = load_hardware_spec(&spec_path)?;
     let val_rs = generate_validation_gen_rs(&spec);
     let doc_md = generate_hardware_doc_md(&spec);
 
