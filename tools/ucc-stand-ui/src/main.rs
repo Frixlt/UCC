@@ -5,66 +5,178 @@
 #![deny(clippy::disallowed_types)]
 
 use std::env;
+use std::io::{self, Write};
 use std::process::ExitCode;
 
-use ucc_stand_ui::{build_gui_frame_model, render_gui_html, render_tui_frame, StandSession};
+use ucc_stand_ui::{
+    build_gui_frame_model, render_gui_html, render_tui_frame, StandSession,
+    DEFAULT_MAX_FRAMES_PER_BRANCH,
+};
 
-fn main() -> ExitCode {
-    let mut mode = "tui".to_string();
+const MAX_CLI_STEPS: usize = DEFAULT_MAX_FRAMES_PER_BRANCH - 1;
+const USAGE: &str = "Usage: ucc-stand-ui [--mode tui|gui-html|inspect] [--steps N] [--seed S]\n";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CliMode {
+    Tui,
+    GuiHtml,
+    Inspect,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CliAction {
+    Help,
+    Run {
+        mode: CliMode,
+        steps: usize,
+        seed: u64,
+    },
+}
+
+fn parse_cli_args<I, S>(args: I) -> Result<CliAction, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut mode_str = "tui".to_string();
     let mut steps: usize = 5;
     let mut seed: u64 = 1;
 
-    let mut args = env::args().skip(1);
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_ref() {
             "--mode" => {
-                if let Some(m) = args.next() {
-                    mode = m;
-                }
+                let Some(m) = iter.next() else {
+                    return Err("Missing value for --mode".to_owned());
+                };
+                mode_str = m.as_ref().to_owned();
             }
             "--steps" => {
-                if let Some(v) = args.next().and_then(|s| s.parse::<usize>().ok()) {
-                    steps = v;
+                let Some(raw) = iter.next() else {
+                    return Err("Missing value for --steps".to_owned());
+                };
+                steps = raw
+                    .as_ref()
+                    .parse::<usize>()
+                    .map_err(|_| format!("Invalid --steps value `{}`", raw.as_ref()))?;
+                if steps > MAX_CLI_STEPS {
+                    return Err(format!(
+                        "--steps {steps} exceeds maximum allowed ({MAX_CLI_STEPS})"
+                    ));
                 }
             }
             "--seed" => {
-                if let Some(v) = args.next().and_then(|s| s.parse::<u64>().ok()) {
-                    seed = v;
-                }
+                let Some(raw) = iter.next() else {
+                    return Err("Missing value for --seed".to_owned());
+                };
+                seed = raw
+                    .as_ref()
+                    .parse::<u64>()
+                    .map_err(|_| format!("Invalid --seed value `{}`", raw.as_ref()))?;
             }
-            "-h" | "--help" => {
-                println!(
-                    "Usage: ucc-stand-ui [--mode tui|gui-html|inspect] [--steps N] [--seed S]"
-                );
-                return ExitCode::SUCCESS;
-            }
-            other => {
-                eprintln!("Unknown argument: {other}");
-                return ExitCode::FAILURE;
-            }
+            "-h" | "--help" => return Ok(CliAction::Help),
+            other => return Err(format!("Unknown argument: {other}")),
         }
     }
+
+    let mode = match mode_str.as_str() {
+        "tui" => CliMode::Tui,
+        "gui-html" => CliMode::GuiHtml,
+        "inspect" => CliMode::Inspect,
+        other => {
+            return Err(format!(
+                "Unsupported mode `{other}` (expected tui|gui-html|inspect)"
+            ));
+        }
+    };
+
+    Ok(CliAction::Run { mode, steps, seed })
+}
+
+fn write_stdout_clean(bytes: &[u8]) -> ExitCode {
+    let mut stdout = io::stdout().lock();
+    match stdout.write_all(bytes).and_then(|()| stdout.flush()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "Output error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let action = match parse_cli_args(env::args().skip(1)) {
+        Ok(action) => action,
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "{err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let (mode, steps, seed) = match action {
+        CliAction::Help => return write_stdout_clean(USAGE.as_bytes()),
+        CliAction::Run { mode, steps, seed } => (mode, steps, seed),
+    };
 
     let mut session = StandSession::new(seed, "stand-cli-session");
     if let Err(err) = session.run_steps(steps) {
-        eprintln!("Simulation error: {err}");
+        let _ = writeln!(io::stderr(), "Simulation error: {err}");
         return ExitCode::FAILURE;
     }
 
-    match mode.as_str() {
-        "tui" => print!("{}", render_tui_frame(&session, 80)),
-        "gui-html" => print!("{}", render_gui_html(&session)),
-        "inspect" => match serde_json::to_string_pretty(&build_gui_frame_model(&session)) {
-            Ok(json) => println!("{json}"),
+    let output = match mode {
+        CliMode::Tui => render_tui_frame(&session, 80),
+        CliMode::GuiHtml => render_gui_html(&session),
+        CliMode::Inspect => match serde_json::to_string_pretty(&build_gui_frame_model(&session)) {
+            Ok(mut json) => {
+                json.push('\n');
+                json
+            }
             Err(err) => {
-                eprintln!("JSON serialization error: {err}");
+                let _ = writeln!(io::stderr(), "JSON serialization error: {err}");
                 return ExitCode::FAILURE;
             }
         },
-        other => {
-            eprintln!("Unsupported mode `{other}` (expected tui|gui-html|inspect)");
-            return ExitCode::FAILURE;
-        }
+    };
+
+    write_stdout_clean(output.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_arg_validation_rejects_missing_and_invalid_values() {
+        assert!(parse_cli_args(["--mode"]).is_err());
+        assert!(parse_cli_args(["--mode", "invalid"]).is_err());
+        assert!(parse_cli_args(["--steps"]).is_err());
+        assert!(parse_cli_args(["--steps", "abc"]).is_err());
+        assert!(parse_cli_args(["--steps", &DEFAULT_MAX_FRAMES_PER_BRANCH.to_string()]).is_err());
+        assert!(parse_cli_args(["--seed"]).is_err());
+        assert!(parse_cli_args(["--seed", "-1"]).is_err());
+        assert!(parse_cli_args(["--unknown"]).is_err());
     }
-    ExitCode::SUCCESS
+
+    #[test]
+    fn cli_arg_validation_accepts_valid_modes_and_help() {
+        assert_eq!(parse_cli_args(["--help"]).unwrap(), CliAction::Help);
+        assert_eq!(
+            parse_cli_args(["--mode", "gui-html", "--steps", "10", "--seed", "42"]).unwrap(),
+            CliAction::Run {
+                mode: CliMode::GuiHtml,
+                steps: 10,
+                seed: 42,
+            }
+        );
+        assert_eq!(
+            parse_cli_args(["--mode", "inspect", "--steps", &MAX_CLI_STEPS.to_string()]).unwrap(),
+            CliAction::Run {
+                mode: CliMode::Inspect,
+                steps: MAX_CLI_STEPS,
+                seed: 1,
+            }
+        );
+    }
 }

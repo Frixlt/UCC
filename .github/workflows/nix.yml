@@ -5,7 +5,7 @@ permissions:
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'phase3/**']
     paths:
       - '.github/workflows/nix.yml'
       - 'flake.nix'
@@ -16,8 +16,7 @@ on:
       - 'Cargo.toml'
       - 'crates/**/Cargo.toml'
       - 'Cargo.lock'
-      - 'crates/ucc-hardware/src/devices/controller.rs'
-      - 'crates/uccd/src/sleep_state.rs'
+      - 'crates/**'
       - 'tests/CMakeLists.txt'
       - 'CMakeLists.txt'
   pull_request:
@@ -31,8 +30,7 @@ on:
       - 'Cargo.toml'
       - 'crates/**/Cargo.toml'
       - 'Cargo.lock'
-      - 'crates/ucc-hardware/src/devices/controller.rs'
-      - 'crates/uccd/src/sleep_state.rs'
+      - 'crates/**'
       - 'tests/CMakeLists.txt'
       - 'CMakeLists.txt'
   workflow_dispatch:
@@ -48,6 +46,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
 
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@c5a866b6ab867e88becbed4467b93592bce69f8a # v21

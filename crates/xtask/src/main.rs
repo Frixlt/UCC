@@ -187,11 +187,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 maybe_run_git_cliff(&root, &parsed.version);
                 println!("Next steps:");
-                println!("  1. cargo update --workspace --offline");
                 println!(
-                    "  2. cargo clippy --workspace --all-targets --locked --offline -- -D warnings"
+                    "  1. cargo update --workspace --offline && cargo update --manifest-path tools/Cargo.toml --workspace --offline"
                 );
-                println!("  3. dbus-run-session -- cargo test --workspace --locked --offline --no-fail-fast");
+                println!(
+                    "  2. cargo clippy --workspace --all-targets --locked --offline -- -D warnings && cargo clippy --manifest-path tools/Cargo.toml --workspace --all-targets --locked --offline -- -D warnings"
+                );
+                println!(
+                    "  3. dbus-run-session -- cargo test --workspace --locked --offline --no-fail-fast && cargo test --manifest-path tools/Cargo.toml --workspace --locked --offline --no-fail-fast"
+                );
                 if resolved_sha.is_none() {
                     println!(
                         "  4. Update PKGBUILD sha256sums once the release tarball is ready: cargo xtask release {} --tarball <tar.gz>",

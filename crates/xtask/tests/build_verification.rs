@@ -2,18 +2,16 @@
 use std::fs;
 use std::path::Path;
 
-#[test]
-fn test_build_01_workspace_rust_version_is_harmonized() {
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let root = manifest_dir.parent().unwrap().parent().unwrap();
-
-    let root_cargo =
-        fs::read_to_string(root.join("Cargo.toml")).expect("root Cargo.toml must exist");
+fn assert_workspace_msrv_and_members(workspace_root: &Path, label: &str) {
+    let root_cargo = fs::read_to_string(workspace_root.join("Cargo.toml"))
+        .unwrap_or_else(|e| panic!("{label} Cargo.toml must exist: {e}"));
     let msrv_line = root_cargo
         .lines()
         .map(str::trim)
         .find(|line| line.starts_with("rust-version = \""))
-        .expect("Root Cargo.toml [workspace.package] must declare rust-version");
+        .unwrap_or_else(|| {
+            panic!("{label} Cargo.toml [workspace.package] must declare rust-version")
+        });
     let ver_str = msrv_line
         .strip_prefix("rust-version = \"")
         .and_then(|s| s.strip_suffix('"'))
@@ -23,31 +21,30 @@ fn test_build_01_workspace_rust_version_is_harmonized() {
     let minor: u32 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
     assert!(
         (major, minor) >= (1, 89),
-        "Workspace rust-version ({ver_str}) must be at least 1.89 for dependencies"
+        "{label} workspace rust-version ({ver_str}) must be at least 1.89 for dependencies"
     );
 
     let members_start = root_cargo
         .find("members = [")
-        .expect("root Cargo.toml must define [workspace] members = [...]");
+        .unwrap_or_else(|| panic!("{label} Cargo.toml must define [workspace] members = [...]"));
     let after = &root_cargo[members_start + "members = [".len()..];
     let members_end = after
         .find(']')
         .expect("closing bracket for workspace members");
-    let crates: Vec<&str> = after[..members_end]
+    let members: Vec<&str> = after[..members_end]
         .lines()
         .filter_map(|line| {
             let trimmed = line.trim().trim_end_matches(',').trim();
-            let unquoted = trimmed.strip_prefix('"')?.strip_suffix('"')?;
-            Some(unquoted.strip_prefix("crates/").unwrap_or(unquoted))
+            trimmed.strip_prefix('"')?.strip_suffix('"')
         })
         .collect();
     assert!(
-        !crates.is_empty(),
-        "workspace members = [...] must list workspace crates"
+        !members.is_empty(),
+        "{label} workspace members = [...] must list workspace crates"
     );
 
-    for krate in crates {
-        let manifest = root.join("crates").join(krate).join("Cargo.toml");
+    for unquoted in members {
+        let manifest = workspace_root.join(unquoted).join("Cargo.toml");
         let content = fs::read_to_string(&manifest)
             .unwrap_or_else(|e| panic!("Failed to read {}: {e}", manifest.display()));
         assert!(
@@ -56,6 +53,15 @@ fn test_build_01_workspace_rust_version_is_harmonized() {
             manifest.display()
         );
     }
+}
+
+#[test]
+fn test_build_01_workspace_rust_version_is_harmonized() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest_dir.parent().unwrap().parent().unwrap();
+
+    assert_workspace_msrv_and_members(root, "Root");
+    assert_workspace_msrv_and_members(&root.join("tools"), "Tools");
 }
 
 #[test]

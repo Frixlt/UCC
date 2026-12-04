@@ -4,19 +4,58 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
+import io
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import tomllib
 import unittest
+import zlib
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 import check_arch_docs  # noqa: E402
+
+
+def _png_chunk(chunk_type: bytes, payload: bytes) -> bytes:
+    crc = zlib.crc32(chunk_type + payload) & 0xFFFFFFFF
+    return struct.pack(">I", len(payload)) + chunk_type + payload + struct.pack(">I", crc)
+
+
+def _make_valid_png(width: int = 1, height: int = 1, *, compress_level: int = 9) -> bytes:
+    """Build a genuine, minimal valid PNG (IHDR + IDAT + IEND)."""
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    row = b"\x00" + (b"\x10\x20\x30" * width)
+    idat = zlib.compress(row * height, level=compress_level)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"IDAT", idat)
+        + _png_chunk(b"IEND", b"")
+    )
+
+
+def _copy_minimal_repo_fixture(dst_root: Path) -> None:
+    """Copy the files needed by check_repo_consistency into a temporary repo root."""
+    rel_files = (
+        *check_arch_docs.MANDATORY_FILES,
+        "docs/rust/execution/decisions/ADR-15a-clock-boot-id-and-execution-ports.md",
+        "docs/rust/execution/decisions/ADR-15b-sim-runtime-numerics-and-world-snapshot.md",
+        "docs/rust/execution/decisions/ADR-16-kernel-deadman-switch-and-os-isolation.md",
+        "docs/architecture/PHASE_0B_FEASIBILITY_REPORT.md",
+        "crates/ucc-dbus/src/interface.rs",
+        check_arch_docs.XTASK_MAIN_REL,
+    )
+    for rel in rel_files:
+        dst = dst_root / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(REPO_ROOT / rel, dst)
 
 
 class ArchDocsConsistencyTests(unittest.TestCase):
@@ -44,6 +83,54 @@ class ArchDocsConsistencyTests(unittest.TestCase):
         )
         self.assertTrue(errors, "Live repo must be BLOCKED on release-gate before evidence is verified.")
         self.assertTrue(any("BLOCKED [1.2.0]" in e for e in errors), errors[:5])
+
+    def test_cli_design_mode_rejects_target_release(self) -> None:
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as ctx:
+                check_arch_docs.main(["--mode", "design", "--target-release", "1.2.0"])
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("--target-release is only valid with --mode release-gate", stderr.getvalue())
+
+    def test_dynamic_manifest_count_and_parity_enforcement(self) -> None:
+        live_count = check_arch_docs.parse_versioned_manifests_count(
+            (REPO_ROOT / check_arch_docs.XTASK_MAIN_REL).read_text(encoding="utf-8")
+        )
+        self.assertEqual(live_count, 9)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            copy_root = Path(tmp) / "repo"
+            _copy_minimal_repo_fixture(copy_root)
+            # Corrupt AGENTS.md to claim stale 8 manifests
+            agents_path = copy_root / check_arch_docs.AGENTS_REL
+            agents_path.write_text(
+                agents_path.read_text(encoding="utf-8").replace(
+                    "syncs all 9 manifests", "syncs all 8 manifests"
+                ),
+                encoding="utf-8",
+            )
+            errors = check_arch_docs.check_repo_consistency(copy_root, mode="design")
+            self.assertTrue(
+                any("syncs all 9 manifests" in e for e in errors),
+                f"Expected dynamic manifest parity error, got: {errors}",
+            )
+
+    def test_dbus_parity_mismatch_is_detected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            copy_root = Path(tmp) / "repo"
+            _copy_minimal_repo_fixture(copy_root)
+            plan_path = copy_root / check_arch_docs.PLAN_REL
+            plan_path.write_text(
+                plan_path.read_text(encoding="utf-8").replace(
+                    "D-Bus методов + ", "D-Bus методов + 999"
+                ),
+                encoding="utf-8",
+            )
+            errors = check_arch_docs.check_repo_consistency(copy_root, mode="design")
+            self.assertTrue(
+                any("Master Plan missing exact live D-Bus count" in e for e in errors),
+                f"Expected D-Bus parity error, got: {errors}",
+            )
 
     def test_detects_dod_sum_mismatch(self) -> None:
         broken = """
@@ -87,6 +174,22 @@ BLOCKED
         errors = check_arch_docs.check_transition_closure(broken, variants)
         self.assertTrue(any("UndefinedStateFromFixture" in e for e in errors), errors)
 
+    def test_chained_transitions_and_rhs_state_sets(self) -> None:
+        variants = {"NotStarted", "Dispatched", "ConfirmedApplied"}
+        valid_text = (
+            "- Transition: Running -> Stopped -> {Healthy, Degraded}\n"
+            "- NotStarted -> Dispatched -> {ConfirmedApplied, Stopped}\n"
+        )
+        self.assertEqual(check_arch_docs.check_transition_closure(valid_text, variants), [])
+
+        chained_bad = "- Transition: Running -> Stopped -> UndeclaredTailState\n"
+        errors_chain = check_arch_docs.check_transition_closure(chained_bad, variants)
+        self.assertTrue(any("UndeclaredTailState" in e for e in errors_chain), errors_chain)
+
+        rhs_set_bad = "- NotStarted -> {Dispatched, UndeclaredRhsSetState}\n"
+        errors_rhs = check_arch_docs.check_transition_closure(rhs_set_bad, variants)
+        self.assertTrue(any("UndeclaredRhsSetState" in e for e in errors_rhs), errors_rhs)
+
     def test_detects_missing_mandatory_m16_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             copy_root = Path(tmp) / "repo"
@@ -121,6 +224,21 @@ BLOCKED
             f"Expected unknown gate error, got: {errors}",
         )
 
+    def test_traceability_validates_status_enums_and_acceptance_tests_in_design_mode(self) -> None:
+        contracts, gates = self._valid_contracts_and_gates()
+        data = copy.deepcopy(self._load_live_toml())
+        data["requirement"][0]["status"] = "shipped_maybe"
+        data["requirement"][1]["evidence_status"] = "trust_me"
+        data["requirement"][2]["acceptance_tests"] = ["valid", "   "]
+        data["requirement"][3]["acceptance_tests"] = "not-a-list"
+        errors = check_arch_docs.check_traceability_graph(data, contracts, gates)
+        self.assertTrue(any("invalid `status`" in e for e in errors), errors)
+        self.assertTrue(any("invalid `evidence_status`" in e for e in errors), errors)
+        self.assertTrue(
+            sum("`acceptance_tests` must be a non-empty list of non-empty strings" in e for e in errors) >= 2,
+            errors,
+        )
+
     def test_negative_cycle_and_cross_release_dependency_are_blocked(self) -> None:
         contracts, gates = self._valid_contracts_and_gates()
         data = copy.deepcopy(self._load_live_toml())
@@ -136,12 +254,19 @@ BLOCKED
 
     def test_negative_fake_or_doc_only_evidence_is_blocked_in_release_gate(self) -> None:
         data = copy.deepcopy(self._load_live_toml())
+        fake_sha = "4" * 40
         for req in data["requirement"]:
             if req["release"] == "1.2.0":
                 req["status"] = "verified"
                 req["evidence_status"] = "verified"
-                # Fake / doc-only evidence must be rejected
-                req["evidence"] = ["FINAL_ROADMAP.md#g-process", "placeholder-log"]
+                # Doc URL containing a 40-char SHA must STILL be rejected and NEVER satisfy digest check
+                req["evidence"] = [
+                    f"https://github.com/Frixlt/UCC/blob/{fake_sha}/docs/architecture/FINAL_ROADMAP.md#L1-L5",
+                    f"https://github.com/Frixlt/UCC/blob/{fake_sha}/docs/rust/MIGRATION_PLAN.md#L10",
+                    "README.md#overview",
+                    f"https://example.com/blob/{fake_sha}/arbitrary-page.html",
+                    "placeholder-log",
+                ]
         errors = check_arch_docs.check_release_evidence_gate(data, "1.2.0")
         self.assertTrue(any("fake or doc-only evidence rejected" in e for e in errors), errors[:5])
         self.assertTrue(any("lacks a verifiable 40-char commit SHA" in e for e in errors), errors[:5])
@@ -181,7 +306,6 @@ BLOCKED
             f"Expected removed requirement error, got: {errors}",
         )
 
-
     def _init_git_fixture(self, root: Path, files: dict[str, bytes]) -> None:
         subprocess.run(["git", "init", "-q", str(root)], check=True)
         for rel, content in files.items():
@@ -195,14 +319,19 @@ BLOCKED
         self.assertEqual(errors, [], f"Unexpected Leak-Guard (B5) errors in live repo: {errors}")
 
     def test_leak_guard_positive_clean_repo_and_cleanroom_stubs(self) -> None:
-        asl_stub = b"Scope (\\_SB) { Device (INOU) { Name (_HID, \"INOU0000\") } }\n"
+        ec_op = "Operation" + "Region (EC0, EmbeddedControl, 0x00, 0xFF)"
+        asl_stub = (f'Scope (\\_SB) {{ Device (INOU) {{ Name (_HID, "INOU0000") {ec_op} }} }}\n').encode(
+            "utf-8"
+        )
+        valid_large_png = _make_valid_png(160, 160, compress_level=0)
+        self.assertGreaterEqual(len(valid_large_png), check_arch_docs.LEAK_GUARD_MAX_BINARY_BYTES)
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "clean_repo"
             self._init_git_fixture(
                 repo,
                 {
                     "src/main.rs": b"fn main() {}\n",
-                    "screenshots/ui.png": b"\x89PNG\r\n\x1a\n" + b"\x00" * (70 * 1024),
+                    "screenshots/ui.png": valid_large_png,
                     "docs/large_notes.md": b"a" * (70 * 1024),
                     "tools/cleanroom-stubs/inou0000.asl": asl_stub,
                 },
@@ -226,7 +355,7 @@ BLOCKED
             errors = check_arch_docs.check_firmware_leak_guard(repo)
             self.assertTrue(any(".rom" in e and "dumps/ec.rom" in e for e in errors), errors)
             self.assertTrue(any(".aml" in e and "dumps/dsdt.aml" in e for e in errors), errors)
-            self.assertTrue(any("binary blob > 64 KiB" in e and "dumps/ec_dump.raw" in e for e in errors), errors)
+            self.assertTrue(any("binary blob >= 64 KiB" in e and "dumps/ec_dump.raw" in e for e in errors), errors)
             self.assertTrue(any("DefinitionBlock" in e and "docs/leaked_asl.txt" in e for e in errors), errors)
 
     def test_leak_guard_negative_blocks_acpi_sig_and_cleanroom_stub_violations(self) -> None:
@@ -253,7 +382,6 @@ BLOCKED
                 any("oversized_stub.asl" in e and "exceeds 16 KiB limit" in e for e in errors),
                 f"Expected >16 KiB cleanroom-stub rejection, got: {errors}",
             )
-
 
     def test_leak_guard_negative_blocks_definition_block_and_dsdt_ssdt_in_cleanroom_stubs(self) -> None:
         def_block = ("Definition" + 'Block ("", "CLEAN", 2, "UCC", "STUB", 1) {}\n').encode("utf-8")
@@ -314,6 +442,62 @@ BLOCKED
                 any("untracked_dsdt.asl" in e and "DSDT" in e for e in errors),
                 f"Expected untracked cleanroom-stub rejection, got: {errors}",
             )
+
+    def test_leak_guard_hardening_bypass_vectors(self) -> None:
+        valid_large_png = _make_valid_png(160, 160, compress_level=0)
+        embedded_facp = b"FACP" + struct.pack("<I", 244) + b"\x00" * 64
+        png_polyglot = valid_large_png + embedded_facp
+        exact_64k_bank = b"\x00" + b"\x55" * (64 * 1024 - 1)
+        utf16_asl = (
+            "Definition" + 'Block ("leak.aml", "DSDT", 2, "OEM", "LEAK", 1) {}\n'
+        ).encode("utf-16-le")
+        ec_region_leak = (
+            "Scope (\\_SB) { " + "Operation" + "Region (EC0, EmbeddedControl, 0x00, 0xFF) }\n"
+        ).encode("utf-8")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "hardened_bypass_repo"
+            self._init_git_fixture(
+                repo,
+                {
+                    "screenshots/polyglot.png": png_polyglot,
+                    "dumps/exact_64k.blob": exact_64k_bank,
+                    "dumps/bios.fd": b"ok",
+                    "dumps/archive.zip": b"PK",
+                    "docs/utf16_leak.txt": utf16_asl,
+                    "docs/ec_region.asl": ec_region_leak,
+                },
+            )
+            errors = check_arch_docs.check_firmware_leak_guard(repo)
+            self.assertTrue(
+                any("screenshots/polyglot.png" in e and "magic bytes" in e for e in errors),
+                f"Expected PNG polyglot rejection, got: {errors}",
+            )
+            self.assertTrue(
+                any("screenshots/polyglot.png" in e and "ACPI `FACP` binary table header" in e for e in errors),
+                f"Expected embedded FACP rejection, got: {errors}",
+            )
+            self.assertTrue(
+                any("dumps/exact_64k.blob" in e and "binary blob >= 64 KiB" in e for e in errors),
+                f"Expected exact 64 KiB rejection, got: {errors}",
+            )
+            self.assertTrue(
+                any("dumps/bios.fd" in e and "`.fd`" in e for e in errors),
+                f"Expected .fd extension rejection, got: {errors}",
+            )
+            self.assertTrue(
+                any("dumps/archive.zip" in e and "`.zip`" in e for e in errors),
+                f"Expected .zip extension rejection, got: {errors}",
+            )
+            self.assertTrue(
+                any("docs/utf16_leak.txt" in e and "DefinitionBlock" in e for e in errors),
+                f"Expected UTF-16LE DefinitionBlock rejection, got: {errors}",
+            )
+            self.assertTrue(
+                any("docs/ec_region.asl" in e and "EmbeddedControl OperationRegion" in e for e in errors),
+                f"Expected OperationRegion EmbeddedControl rejection outside cleanroom-stubs, got: {errors}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

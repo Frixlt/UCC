@@ -5,7 +5,7 @@
 //! - R15: `debian/control` must not require removed binary package `policykit-1` without `polkitd`
 //! - R16: `crates/xtask/src/maintenance.rs` must use `ucc-rusted` and invoke `install-runtime`
 //! - R17: `.github/workflows/release.yml` must verify git tag matches manifest version
-//! - R23: `crates/xtask/tests/build_verification.rs` must check all 10 workspace members including `ucc-session-agent`
+//! - R23: `crates/xtask/tests/build_verification.rs` must check all 12 workspace members including `ucc-session-agent`
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -196,7 +196,7 @@ fn r17_release_workflow_verifies_git_tag_matches_manifest_version() {
 }
 
 /// R23: `crates/xtask/tests/build_verification.rs` must verify `rust-version.workspace = true`
-/// across all 10 workspace members declared in root `Cargo.toml`, including `ucc-session-agent`.
+/// across all 12 workspace members declared in root `Cargo.toml`, including `ucc-session-agent`.
 #[test]
 fn r23_build_verification_checks_all_workspace_members_including_session_agent() {
     let root = workspace_root();
@@ -230,7 +230,7 @@ fn r23_build_verification_checks_all_workspace_members_including_session_agent()
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", bv_path.display()));
 
     // Either dynamically parses `members = [` from root Cargo.toml, or lists every member explicitly.
-    let dynamically_reads_members = bv_src.contains("members = [") || bv_src.contains("metadata");
+    let dynamically_reads_members = bv_src.contains("members = [");
     if !dynamically_reads_members {
         for member in &workspace_members {
             let quoted = format!("\"{member}\"");

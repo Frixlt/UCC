@@ -26,6 +26,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
 
       - name: Verify release tag matches manifest version
         if: github.ref_type == 'tag'
@@ -73,7 +75,18 @@ jobs:
           cargo fetch --manifest-path tools/Cargo.toml --locked
           cargo run -p xtask --locked -- phase2-check
           cargo run -p xtask --locked -- phase3-check
-          python3 scripts/check_arch_docs.py --repo-root .
+          VERSION="$(awk '/^\[workspace\.package\]/{f=1;next} /^\[/{f=0} f && /^version *=/{gsub(/.*version *= *"|".*/,""); print; exit}' Cargo.toml)"
+          case "$VERSION" in
+            1.2.*)
+              python3 scripts/check_arch_docs.py --repo-root . --mode release-gate --target-release 1.2.0
+              ;;
+            2.*)
+              python3 scripts/check_arch_docs.py --repo-root . --mode release-gate --target-release 2.0.0
+              ;;
+            *)
+              python3 scripts/check_arch_docs.py --repo-root . --mode design
+              ;;
+          esac
       - name: Run Phase 2 simulation workspace (sim-mode-a clippy & tests)
         run: |
           cargo fmt --manifest-path tools/Cargo.toml --all -- --check
@@ -152,6 +165,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
 
       - name: Verify release tag matches manifest version
         if: github.ref_type == 'tag'
@@ -262,11 +277,14 @@ jobs:
             if [[ "$VERSION" == *-* ]]; then
               extra+=(--prerelease)
             fi
-            NOTES_FILE="docs/releases/${VERSION}.md"
-            if [ -s "$NOTES_FILE" ]; then
+            NOTES_TMP="$(mktemp)"
+            trap 'rm -f "$NOTES_TMP"' EXIT
+            git fetch --no-tags --depth=1 origin "refs/tags/${GITHUB_REF_NAME}"
+            if git show "FETCH_HEAD:docs/releases/${VERSION}.md" > "$NOTES_TMP" 2>/dev/null \
+              && grep -q '[^[:space:]]' "$NOTES_TMP"; then
               gh release create "$GITHUB_REF_NAME" "${ASSETS[@]}" \
                 --title "$GITHUB_REF_NAME" \
-                --notes-file "$NOTES_FILE" \
+                --notes-file "$NOTES_TMP" \
                 "${extra[@]}"
             else
               gh release create "$GITHUB_REF_NAME" "${ASSETS[@]}" \
@@ -301,6 +319,7 @@ jobs:
           fi
 
           sed -i "s/^_release_sha256=.*/_release_sha256='${SHA256}'/" PKGBUILD
+          grep -Fq "_release_sha256='${SHA256}'" PKGBUILD
           bash -n PKGBUILD
 
           BRANCH="chore/pkgbuild-sha256-v${VERSION}"

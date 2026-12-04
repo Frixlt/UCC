@@ -620,6 +620,7 @@ fn check_versions_cli_and_kernel_dkms_packaging_contracts() {
 
     for manifest in [
         "Cargo.toml",
+        "tools/Cargo.toml",
         "CMakeLists.txt",
         "PKGBUILD",
         "ucc.spec",

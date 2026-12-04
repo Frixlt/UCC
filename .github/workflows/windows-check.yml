@@ -5,7 +5,7 @@ permissions:
 
 on:
   push:
-    branches: [main, rust/migration, 'feat/**', 'fix/**']
+    branches: [main, rust/migration, 'feat/**', 'fix/**', 'phase2/**', 'phase3/**']
   pull_request:
   workflow_dispatch:
 
@@ -21,6 +21,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
@@ -45,6 +47,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
@@ -56,7 +60,7 @@ jobs:
       # Restricted to currently Windows-clean crates; ucc-hardware (and ucc-lighting/uccd
       # via ucc-hardware) still has unconditional Unix modules in crates/ucc-hardware/src/lib.rs.
       - name: Cross-check portable crates for Windows GNU
-        run: cargo check -p ucc-core -p ucc-config -p ucc-dbus --target x86_64-pc-windows-gnu --locked
+        run: cargo check -p ucc-core -p ucc-config -p ucc-dbus -p ucc-contracts -p ucc-daemon-core --target x86_64-pc-windows-gnu --locked
 
   windows-msvc-check:
     name: Native Windows MSVC clippy & tests (x86_64-pc-windows-msvc)
@@ -64,6 +68,8 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
@@ -77,6 +83,8 @@ jobs:
       # via ucc-hardware) still has unconditional Unix modules in crates/ucc-hardware/src/lib.rs.
       - name: Clippy on Windows MSVC
         shell: bash
-        run: cargo clippy -p ucc-core -p ucc-config -p ucc-dbus --all-targets --target x86_64-pc-windows-msvc --locked -- -D warnings
+        run: cargo clippy -p ucc-core -p ucc-config -p ucc-dbus -p ucc-contracts -p ucc-daemon-core --all-targets --target x86_64-pc-windows-msvc --locked -- -D warnings
       - name: Test portable crates on Windows MSVC
-        run: cargo test -p ucc-core -p ucc-config -p ucc-dbus --target x86_64-pc-windows-msvc --locked --no-fail-fast
+        run: cargo test -p ucc-core -p ucc-config -p ucc-dbus -p ucc-contracts -p ucc-daemon-core --target x86_64-pc-windows-msvc --locked --no-fail-fast
+      - name: Check ucc-stand-ui on Windows MSVC
+        run: cargo check --manifest-path tools/Cargo.toml -p ucc-stand-ui --target x86_64-pc-windows-msvc --locked

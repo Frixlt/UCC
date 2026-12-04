@@ -1,14 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Interactive Simulation Stand session (`STAND.TUI`, `STAND.GUI`, `STAND.REPLAY`, `STAND.TIME-TRAVEL`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use ucc_sim_runtime::{
-    AdversarialPlantEnvelope, AdversarialProfile, BackwardEulerSolver, FaultKind, FaultPoint,
-    SimEventPayload, SimPhase, SimRuntime, Verdict, WorldSnapshot,
+    AdversarialProfile, AwakeInstant, FaultKind, FaultPoint, FaultRule, OpDeadline,
+    ProfileTxReport, ProfileTxStep, ResourceKey, ResourceValue, SimEventPayload, SimPhase,
+    SimRuntime, Verdict, WorldSnapshot,
 };
+
+/// Default maximum number of recorded frames per branch (`STAND.REPLAY`).
+pub const DEFAULT_MAX_FRAMES_PER_BRANCH: usize = 10_000;
+
+/// Default maximum number of concurrent Time-Travel branches (`STAND.TIME-TRAVEL`).
+pub const DEFAULT_MAX_BRANCHES: usize = 64;
 
 /// Errors produced by interactive Stand UI session operations.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -19,10 +27,24 @@ pub enum StandUiError {
     UnknownBranch(String),
     #[error("invalid branch name `{0}`")]
     InvalidBranchName(String),
+    #[error("branch limit reached (max {max_branches})")]
+    BranchLimitExceeded { max_branches: usize },
+    #[error("frame limit reached on branch `{branch}` (max {max_frames})")]
+    FrameLimitExceeded { branch: String, max_frames: usize },
     #[error("timeline step {step} out of range (max {max_step})")]
     StepOutOfRange { step: usize, max_step: usize },
     #[error("snapshot restore failed: {0}")]
     RestoreFailed(String),
+    #[error("simulation step failed: {0}")]
+    SimulationFailed(String),
+    #[error("simulation clock overflow")]
+    ClockOverflow,
+    #[error("invalid adversarial profile parameter: {0}")]
+    InvalidProfileParameter(String),
+    #[error("invalid fault rule: {0}")]
+    InvalidFaultRule(String),
+    #[error("unknown fault rule id {0}")]
+    UnknownFaultId(u64),
 }
 
 /// Captured immutable frame in a branch timeline.
@@ -37,9 +59,11 @@ pub struct TimelineFrame {
     pub fan_duty_pct: f64,
     pub verdict: Verdict,
     pub fired_faults: usize,
+    pub pending_faults: usize,
+    pub pending_fault_rules: Vec<FaultRule>,
+    pub active_profiles: Vec<String>,
     pub snapshot_sha256: String,
     pub snapshot: WorldSnapshot,
-    pub plant_snapshot: AdversarialPlantEnvelope,
 }
 
 /// Read-only inspector projection for both TUI and GUI renderers.
@@ -58,13 +82,15 @@ pub struct InspectorView {
     pub fan_duty_pct: f64,
     pub verdict: Verdict,
     pub fired_faults: usize,
+    pub pending_faults: usize,
+    pub pending_fault_rules: Vec<FaultRule>,
     pub active_profiles: Vec<String>,
     pub snapshot_sha256: String,
 }
 
 #[derive(Debug, Clone)]
 struct BranchHistory {
-    frames: Vec<TimelineFrame>,
+    frames: Vec<Arc<TimelineFrame>>,
     cursor: usize,
 }
 
@@ -73,21 +99,21 @@ struct BranchHistory {
 pub struct StandSession {
     scenario_name: String,
     runtime: SimRuntime,
-    plant: AdversarialPlantEnvelope,
-    solver: BackwardEulerSolver,
     step_dt_ns: u64,
-    cpu_power_w: f64,
     active_branch: String,
     branches: BTreeMap<String, BranchHistory>,
+    max_frames_per_branch: usize,
+    max_branches: usize,
 }
 
 impl StandSession {
     /// Creates a new interactive Stand session initialized at step 0 on branch `"main"`.
     pub fn new(seed: u64, scenario_name: impl Into<String>) -> Self {
         let scenario_name = scenario_name.into();
-        let runtime = SimRuntime::new(seed, scenario_name.clone());
-        let plant = AdversarialPlantEnvelope::default();
-        let initial_frame = Self::capture_frame(0, &runtime, &plant);
+        let mut runtime = SimRuntime::new(seed, scenario_name.clone());
+        // Synchronize hardware register temperature with the coupled plant at step 0.
+        runtime.ports.set_cpu_temp(runtime.plant.cpu_temp_c);
+        let initial_frame = Self::capture_frame(0, &runtime);
         let mut branches = BTreeMap::new();
         branches.insert(
             "main".to_string(),
@@ -99,100 +125,289 @@ impl StandSession {
         Self {
             scenario_name,
             runtime,
-            plant,
-            solver: BackwardEulerSolver::default(),
             step_dt_ns: 500_000_000, // 500 ms per interactive step
-            cpu_power_w: 55.0,
             active_branch: "main".to_string(),
             branches,
+            max_frames_per_branch: DEFAULT_MAX_FRAMES_PER_BRANCH,
+            max_branches: DEFAULT_MAX_BRANCHES,
         }
     }
 
-    fn capture_frame(
-        step_index: usize,
-        runtime: &SimRuntime,
-        plant: &AdversarialPlantEnvelope,
-    ) -> TimelineFrame {
+    /// Configures bounded timeline and branch caps (minimum 1 each).
+    pub fn with_limits(mut self, max_frames_per_branch: usize, max_branches: usize) -> Self {
+        self.max_frames_per_branch = max_frames_per_branch.max(1);
+        self.max_branches = max_branches.max(1);
+        self
+    }
+
+    /// Configures the deterministic step duration in nanoseconds (minimum 1 ns).
+    pub fn with_step_dt_ns(mut self, step_dt_ns: u64) -> Self {
+        self.step_dt_ns = step_dt_ns.max(1);
+        self
+    }
+
+    /// Updates the deterministic step duration in nanoseconds (minimum 1 ns).
+    pub fn set_step_dt_ns(&mut self, step_dt_ns: u64) {
+        self.step_dt_ns = step_dt_ns.max(1);
+    }
+
+    /// Read-only access to the live `SimRuntime` for inspection and verification.
+    pub fn runtime(&self) -> &SimRuntime {
+        &self.runtime
+    }
+
+    fn capture_frame(step_index: usize, runtime: &SimRuntime) -> Arc<TimelineFrame> {
         let snapshot = runtime.snapshot();
         let digest = snapshot.digest_sha256_hex();
         let awake_ns = snapshot.scheduler_state.clock.awake.as_nanos();
         let boot_ns = snapshot.scheduler_state.clock.boot.boot_ns;
-        TimelineFrame {
+        let fault_state = runtime.faults.snapshot_state();
+        let pending_fault_rules: Vec<FaultRule> = fault_state
+            .rules
+            .values()
+            .filter(|r| r.remaining_triggers != Some(0))
+            .cloned()
+            .collect();
+        let pending_faults = pending_fault_rules.len();
+        let active_profiles = runtime.plant.active_profiles.keys().cloned().collect();
+        Arc::new(TimelineFrame {
             step_index,
             awake_ns,
             boot_ns,
-            cpu_temp_c: plant.cpu_temp_c,
-            gpu_temp_c: plant.gpu_temp_c,
-            heatsink_temp_c: plant.heatsink_temp_c,
-            fan_duty_pct: f64::from(plant.fan_duty_pct),
+            cpu_temp_c: runtime.plant.cpu_temp_c,
+            gpu_temp_c: runtime.plant.gpu_temp_c,
+            heatsink_temp_c: runtime.plant.heatsink_temp_c,
+            fan_duty_pct: f64::from(runtime.plant.effective_fan_duty_pct()),
             verdict: runtime.oracle.verdict.clone(),
             fired_faults: runtime.faults.fired_log().len(),
+            pending_faults,
+            pending_fault_rules,
+            active_profiles,
             snapshot_sha256: digest,
             snapshot,
-            plant_snapshot: plant.clone(),
+        })
+    }
+
+    /// Truncates any future frames beyond the cursor and immediately re-captures the current
+    /// frame so recorded branch state always matches live runtime state.
+    fn commit_live_mutation_to_cursor(&mut self) {
+        let branch = self
+            .branches
+            .get_mut(&self.active_branch)
+            .expect("active branch must exist");
+        let cursor = branch.cursor;
+        branch.frames.truncate(cursor + 1);
+        branch.frames[cursor] = Self::capture_frame(cursor, &self.runtime);
+    }
+
+    fn validate_profile(profile: &AdversarialProfile) -> Result<(), StandUiError> {
+        match profile {
+            AdversarialProfile::Nominal
+            | AdversarialProfile::FanStuckZero
+            | AdversarialProfile::PumpFailure => Ok(()),
+            AdversarialProfile::WorstCaseAmbient { ambient_temp_c } => {
+                if !ambient_temp_c.is_finite() || *ambient_temp_c < -273.15 {
+                    return Err(StandUiError::InvalidProfileParameter(format!(
+                        "ambient_temp_c must be finite and >= -273.15 C (got {ambient_temp_c})"
+                    )));
+                }
+                Ok(())
+            }
+            AdversarialProfile::DustCloggedHeatsink {
+                resistance_multiplier,
+            } => {
+                if !resistance_multiplier.is_finite() || *resistance_multiplier < 1.0 {
+                    return Err(StandUiError::InvalidProfileParameter(format!(
+                        "resistance_multiplier must be finite and >= 1.0 (got {resistance_multiplier})"
+                    )));
+                }
+                Ok(())
+            }
+            AdversarialProfile::SuddenLoadStep {
+                cpu_power_w,
+                gpu_power_w,
+            } => {
+                if !cpu_power_w.is_finite() || *cpu_power_w < 0.0 {
+                    return Err(StandUiError::InvalidProfileParameter(format!(
+                        "cpu_power_w must be finite and >= 0.0 (got {cpu_power_w})"
+                    )));
+                }
+                if !gpu_power_w.is_finite() || *gpu_power_w < 0.0 {
+                    return Err(StandUiError::InvalidProfileParameter(format!(
+                        "gpu_power_w must be finite and >= 0.0 (got {gpu_power_w})"
+                    )));
+                }
+                Ok(())
+            }
         }
+    }
+
+    /// Builds deterministic profile transaction steps covering all active (pending) fault rules
+    /// so `FaultEngine::check_fault()` is exercised deterministically during `step_forward`.
+    fn build_pending_fault_tx_steps(&self) -> Vec<ProfileTxStep> {
+        let fault_state = self.runtime.faults.snapshot_state();
+        let mut target_keys: BTreeSet<ResourceKey> = BTreeSet::new();
+        for rule in fault_state.rules.values() {
+            if rule.remaining_triggers == Some(0) {
+                continue;
+            }
+            match &rule.resource {
+                Some(label) => {
+                    let key = ResourceKey::from_canonical_label(label)
+                        .unwrap_or_else(|_| ResourceKey::Custom(label.clone()));
+                    target_keys.insert(key);
+                }
+                None => {
+                    target_keys.insert(ResourceKey::FanMode);
+                }
+            }
+        }
+
+        target_keys
+            .into_iter()
+            .map(|resource| {
+                let target_value = match &resource {
+                    ResourceKey::FanMode => ResourceValue::Text("auto".to_owned()),
+                    ResourceKey::FanDuty(_) => {
+                        ResourceValue::Int(i64::from(self.runtime.plant.effective_fan_duty_pct()))
+                    }
+                    _ => self
+                        .runtime
+                        .ports
+                        .read_resource(&resource)
+                        .map(|slot| slot.value.clone())
+                        .unwrap_or(ResourceValue::Int(0)),
+                };
+                ProfileTxStep {
+                    resource,
+                    target_value,
+                }
+            })
+            .collect()
+    }
+
+    /// Dispatches a deterministic profile transaction via `SimRuntime::execute_profile_tx`,
+    /// truncating any rewound future frames and re-capturing the current frame.
+    pub fn execute_profile_tx(
+        &mut self,
+        steps: &[ProfileTxStep],
+    ) -> Result<ProfileTxReport, StandUiError> {
+        let deadline_ns = self
+            .runtime
+            .clock
+            .awake_now()
+            .as_nanos()
+            .checked_add(self.step_dt_ns)
+            .ok_or(StandUiError::ClockOverflow)?;
+        let report = self
+            .runtime
+            .execute_profile_tx(steps, OpDeadline::Awake(AwakeInstant(deadline_ns)));
+        self.commit_live_mutation_to_cursor();
+        Ok(report)
     }
 
     /// Advances the active branch by one deterministic step (if cursor is at tail, simulates a new
     /// step; if cursor is rewound, replays the next recorded frame).
     pub fn step_forward(&mut self) -> Result<&TimelineFrame, StandUiError> {
+        let (is_replay, next_idx, replay_snap, current_len) = {
+            let branch = self
+                .branches
+                .get(&self.active_branch)
+                .expect("active branch must exist");
+            if branch.cursor + 1 < branch.frames.len() {
+                let idx = branch.cursor + 1;
+                (
+                    true,
+                    idx,
+                    Some(branch.frames[idx].snapshot.clone()),
+                    branch.frames.len(),
+                )
+            } else {
+                (false, branch.frames.len(), None, branch.frames.len())
+            }
+        };
+
+        if is_replay {
+            let snap = replay_snap.expect("replay snapshot must exist");
+            let restored = SimRuntime::try_restore(&snap).map_err(StandUiError::RestoreFailed)?;
+            self.runtime = restored;
+            let branch = self
+                .branches
+                .get_mut(&self.active_branch)
+                .expect("active branch must exist");
+            branch.cursor = next_idx;
+            return Ok(branch.frames[next_idx].as_ref());
+        }
+
+        if current_len >= self.max_frames_per_branch {
+            return Err(StandUiError::FrameLimitExceeded {
+                branch: self.active_branch.clone(),
+                max_frames: self.max_frames_per_branch,
+            });
+        }
+
+        let start_awake_ns = self.runtime.clock.awake_now().as_nanos();
+        let target_awake_ns = start_awake_ns
+            .checked_add(self.step_dt_ns)
+            .ok_or(StandUiError::ClockOverflow)?;
+        let start_boot_ns = self.runtime.clock.boot_now().boot_ns;
+        let target_boot_ns = start_boot_ns
+            .checked_add(self.step_dt_ns)
+            .ok_or(StandUiError::ClockOverflow)?;
+
+        // Advance coupled 2-node + shared-heatsink plant directly inside SimRuntime so
+        // ports.hardware.cpu_temp_c, oracle.observed_max_temp_c, and WorldSnapshot stay synced.
+        self.runtime
+            .step_adversarial_plant(start_boot_ns, target_boot_ns, &[])
+            .map_err(|verdict| StandUiError::SimulationFailed(format!("{verdict:?}")))?;
+
+        self.runtime
+            .schedule(
+                target_awake_ns,
+                SimPhase::SensorSample,
+                0,
+                2,
+                SimEventPayload::SensorSample,
+            )
+            .map_err(|err| StandUiError::SimulationFailed(format!("schedule failed: {err}")))?;
+        self.runtime
+            .schedule(
+                target_awake_ns,
+                SimPhase::OracleAudit,
+                0,
+                3,
+                SimEventPayload::OracleAudit,
+            )
+            .map_err(|err| StandUiError::SimulationFailed(format!("schedule failed: {err}")))?;
+
+        let verdict = self.runtime.run_until(target_awake_ns);
+        if matches!(
+            verdict,
+            Verdict::InfrastructureError { .. } | Verdict::Inconclusive { .. }
+        ) {
+            return Err(StandUiError::SimulationFailed(format!(
+                "runtime failed: {verdict:?}"
+            )));
+        }
+
+        // Dispatch a deterministic controller/profile transaction when fault rules are active
+        // so FaultEngine::check_fault() fires deterministically and increments fired_faults.
+        let tx_steps = self.build_pending_fault_tx_steps();
+        if !tx_steps.is_empty() {
+            let tx_deadline = OpDeadline::Awake(AwakeInstant(
+                target_awake_ns.saturating_add(self.step_dt_ns),
+            ));
+            let _ = self.runtime.execute_profile_tx(&tx_steps, tx_deadline);
+        }
+
+        let frame = Self::capture_frame(next_idx, &self.runtime);
         let branch = self
             .branches
             .get_mut(&self.active_branch)
             .expect("active branch must exist");
-        if branch.cursor + 1 < branch.frames.len() {
-            let next_idx = branch.cursor + 1;
-            let snap = branch.frames[next_idx].snapshot.clone();
-            let plant_snap = branch.frames[next_idx].plant_snapshot.clone();
-            self.runtime = SimRuntime::try_restore(&snap)
-                .map_err(|e| StandUiError::RestoreFailed(format!("{e:?}")))?;
-            self.plant = plant_snap;
-            branch.cursor = next_idx;
-            return Ok(&branch.frames[next_idx]);
-        }
-
-        let target_t = self
-            .runtime
-            .snapshot()
-            .scheduler_state
-            .clock
-            .awake
-            .as_nanos()
-            .saturating_add(self.step_dt_ns);
-        let _ = self.runtime.schedule(
-            target_t,
-            SimPhase::PlantStep,
-            0,
-            1,
-            SimEventPayload::ThermalPlantStep {
-                dt_ns: self.step_dt_ns,
-                power_w: self.cpu_power_w,
-            },
-        );
-        let _ = self.runtime.schedule(
-            target_t,
-            SimPhase::SensorSample,
-            0,
-            2,
-            SimEventPayload::SensorSample,
-        );
-        let _ = self.runtime.schedule(
-            target_t,
-            SimPhase::OracleAudit,
-            0,
-            3,
-            SimEventPayload::OracleAudit,
-        );
-        let _ = self.runtime.run_until(target_t);
-        let _ = self
-            .plant
-            .step_dt(&self.solver, self.step_dt_ns as f64 / 1e9);
-
-        let next_idx = branch.frames.len();
-        let frame = Self::capture_frame(next_idx, &self.runtime, &self.plant);
         branch.frames.push(frame);
         branch.cursor = next_idx;
-        Ok(&branch.frames[next_idx])
+        Ok(branch.frames[next_idx].as_ref())
     }
 
     /// Runs `count` consecutive forward steps on the active branch.
@@ -205,23 +420,27 @@ impl StandSession {
 
     /// Seeks to any recorded `step` index on the active branch, restoring bit-exact `WorldSnapshot`.
     pub fn seek_to_step(&mut self, step: usize) -> Result<&TimelineFrame, StandUiError> {
+        let snap = {
+            let branch = self
+                .branches
+                .get(&self.active_branch)
+                .expect("active branch must exist");
+            if step >= branch.frames.len() {
+                return Err(StandUiError::StepOutOfRange {
+                    step,
+                    max_step: branch.frames.len().saturating_sub(1),
+                });
+            }
+            branch.frames[step].snapshot.clone()
+        };
+        let restored = SimRuntime::try_restore(&snap).map_err(StandUiError::RestoreFailed)?;
+        self.runtime = restored;
         let branch = self
             .branches
             .get_mut(&self.active_branch)
             .expect("active branch must exist");
-        if step >= branch.frames.len() {
-            return Err(StandUiError::StepOutOfRange {
-                step,
-                max_step: branch.frames.len().saturating_sub(1),
-            });
-        }
-        let snap = branch.frames[step].snapshot.clone();
-        let plant_snap = branch.frames[step].plant_snapshot.clone();
-        self.runtime = SimRuntime::try_restore(&snap)
-            .map_err(|e| StandUiError::RestoreFailed(format!("{e:?}")))?;
-        self.plant = plant_snap;
         branch.cursor = step;
-        Ok(&branch.frames[step])
+        Ok(branch.frames[step].as_ref())
     }
 
     /// Steps backward by one frame if not already at step 0.
@@ -230,7 +449,7 @@ impl StandSession {
         self.seek_to_step(cur.saturating_sub(1))
     }
 
-    /// Forks a new Time-Travel branch starting from the current cursor position.
+    /// Forks a new Time-Travel branch starting from the current cursor position (O(1) per frame via `Arc`).
     pub fn create_branch(&mut self, name: impl Into<String>) -> Result<(), StandUiError> {
         let name = name.into();
         if name.trim().is_empty() || name.chars().any(|c| c.is_control() || c.is_whitespace()) {
@@ -239,11 +458,17 @@ impl StandSession {
         if self.branches.contains_key(&name) {
             return Err(StandUiError::BranchAlreadyExists(name));
         }
+        if self.branches.len() >= self.max_branches {
+            return Err(StandUiError::BranchLimitExceeded {
+                max_branches: self.max_branches,
+            });
+        }
         let cur_branch = self
             .branches
             .get(&self.active_branch)
             .expect("active branch must exist");
-        let forked_frames = cur_branch.frames[..=cur_branch.cursor].to_vec();
+        let forked_frames: Vec<Arc<TimelineFrame>> =
+            cur_branch.frames[..=cur_branch.cursor].to_vec();
         let forked_cursor = forked_frames.len() - 1;
         self.branches.insert(
             name.clone(),
@@ -256,32 +481,103 @@ impl StandSession {
         Ok(())
     }
 
-    /// Switches to an existing branch and restores its cursor snapshot bit-exactly.
+    /// Switches atomically to an existing branch and restores its cursor snapshot bit-exactly.
     pub fn switch_branch(&mut self, name: &str) -> Result<&TimelineFrame, StandUiError> {
-        if !self.branches.contains_key(name) {
-            return Err(StandUiError::UnknownBranch(name.to_string()));
-        }
+        let (target_cursor, target_snap) = {
+            let target_branch = self
+                .branches
+                .get(name)
+                .ok_or_else(|| StandUiError::UnknownBranch(name.to_string()))?;
+            let cursor = target_branch.cursor;
+            let frame = target_branch
+                .frames
+                .get(cursor)
+                .ok_or(StandUiError::StepOutOfRange {
+                    step: cursor,
+                    max_step: target_branch.frames.len().saturating_sub(1),
+                })?;
+            (cursor, frame.snapshot.clone())
+        };
+        let restored =
+            SimRuntime::try_restore(&target_snap).map_err(StandUiError::RestoreFailed)?;
+        self.runtime = restored;
         self.active_branch = name.to_string();
-        let cursor = self.branches[name].cursor;
-        self.seek_to_step(cursor)
+        Ok(self.branches[&self.active_branch].frames[target_cursor].as_ref())
     }
 
-    /// Injects a causal fault rule into the live runtime.
+    /// Injects a causal fault rule into the live runtime, truncating any rewound future frames
+    /// and re-capturing the current cursor frame.
     pub fn inject_fault(
         &mut self,
         target_resource: Option<String>,
         point: FaultPoint,
         kind: FaultKind,
         max_fires: Option<u32>,
-    ) {
-        self.runtime
+    ) -> Result<u64, StandUiError> {
+        if max_fires == Some(0) {
+            return Err(StandUiError::InvalidFaultRule(
+                "max_fires must be >= 1 or None".to_owned(),
+            ));
+        }
+        if let Some(ref res) = target_resource {
+            if res.trim().is_empty() || res.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                return Err(StandUiError::InvalidFaultRule(format!(
+                    "target resource `{res}` must be non-empty without whitespace or control characters"
+                )));
+            }
+        }
+        let rule_id = self
+            .runtime
             .faults
             .add_rule(target_resource, point, kind, max_fires);
+        self.commit_live_mutation_to_cursor();
+        Ok(rule_id)
     }
 
-    /// Applies an adversarial thermal profile to the plant model.
-    pub fn apply_adversarial_profile(&mut self, profile: AdversarialProfile) {
-        self.plant.apply_profile(profile);
+    /// Removes a pending fault rule by `rule_id`, truncating rewound future frames and
+    /// re-capturing the current cursor frame.
+    pub fn remove_fault(&mut self, rule_id: u64) -> Result<(), StandUiError> {
+        if self.runtime.faults.remove_rule(rule_id).is_none() {
+            return Err(StandUiError::UnknownFaultId(rule_id));
+        }
+        self.commit_live_mutation_to_cursor();
+        Ok(())
+    }
+
+    /// Clears all pending fault rules from the live runtime, truncating rewound future frames
+    /// and re-capturing the current cursor frame.
+    pub fn clear_faults(&mut self) {
+        let rule_ids: Vec<u64> = self
+            .runtime
+            .faults
+            .snapshot_state()
+            .rules
+            .keys()
+            .copied()
+            .collect();
+        for id in rule_ids {
+            self.runtime.faults.remove_rule(id);
+        }
+        self.commit_live_mutation_to_cursor();
+    }
+
+    /// Applies a validated adversarial thermal profile directly to `self.runtime.plant`,
+    /// truncating rewound future frames and re-capturing the current cursor frame.
+    pub fn apply_adversarial_profile(
+        &mut self,
+        profile: AdversarialProfile,
+    ) -> Result<(), StandUiError> {
+        Self::validate_profile(&profile)?;
+        self.runtime.plant.apply_profile(profile);
+        self.commit_live_mutation_to_cursor();
+        Ok(())
+    }
+
+    /// Resets all adversarial thermal profiles back to nominal on `self.runtime.plant`,
+    /// truncating rewound future frames and re-capturing the current cursor frame.
+    pub fn reset_profiles(&mut self) {
+        self.runtime.plant.reset_profiles();
+        self.commit_live_mutation_to_cursor();
     }
 
     /// Current cursor index on the active branch.
@@ -289,12 +585,13 @@ impl StandSession {
         self.branches[&self.active_branch].cursor
     }
 
-    /// All recorded frames on the active branch.
-    pub fn active_frames(&self) -> &[TimelineFrame] {
+    /// All recorded frames on the active branch (shared via `Arc` across forks).
+    pub fn active_frames(&self) -> &[Arc<TimelineFrame>] {
         &self.branches[&self.active_branch].frames
     }
 
-    /// Returns the structured read-only [`InspectorView`] for TUI/GUI rendering.
+    /// Returns the structured read-only [`InspectorView`] for TUI/GUI rendering,
+    /// reading all state fields from the active recorded frame.
     pub fn inspector_view(&self) -> InspectorView {
         let branch = &self.branches[&self.active_branch];
         let frame = &branch.frames[branch.cursor];
@@ -312,7 +609,9 @@ impl StandSession {
             fan_duty_pct: frame.fan_duty_pct,
             verdict: frame.verdict.clone(),
             fired_faults: frame.fired_faults,
-            active_profiles: self.plant.active_profiles.keys().cloned().collect(),
+            pending_faults: frame.pending_faults,
+            pending_fault_rules: frame.pending_fault_rules.clone(),
+            active_profiles: frame.active_profiles.clone(),
             snapshot_sha256: frame.snapshot_sha256.clone(),
         }
     }

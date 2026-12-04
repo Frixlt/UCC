@@ -24,7 +24,7 @@
 | `crates/ucc-lighting` | 17 `.rs` | 10 825 | 80 (80 + 0) | HID `048D:600B/CE00/7001/7000` |
 | `crates/ucc-cli` | 33 `.rs` | 9 661 | 85 (36 + 49) | CLI-клиент |
 | `crates/ucc-core` | 23 `.rs` | 9 012 | 100 (100 + 0) | `#![forbid(unsafe_code)]` |
-| `crates/xtask` | 8 `.rs` | 7 752 | 50 (50 + 0) | Build/CI/packaging automation (синхронизирует все **8 манифестов**; `1.1.0-pre.1`/`pre.2` поддерживаются без правок `xtask`) |
+| `crates/xtask` | 8 `.rs` | 7 752 | 50 (50 + 0) | Build/CI/packaging automation (синхронизирует все **9 манифестов**; `1.1.0-pre.1`/`pre.2` поддерживаются без правок `xtask`) |
 | `crates/ucc-session-agent` | 13 `.rs` | 6 954 | 47 (39 + 8) | Сессионный агент |
 | `crates/ucc-desktop` | 14 `.rs` | 5 868 | 50 (31 + 19) | Standalone Rust SNI tray (`ADR-03`) |
 | **Итого 10 Rust-крейтов** | **274 `.rs`** | **164 514** | **1 196 (957 + 239)** | Base workspace MSRV `1.89` / CI `1.99.1`; отдельные package-пороги (`A02-01`): Slint `1.19.1` → `1.95`, Wasmtime `51` / Cranelift `0.138` → `1.97` |
@@ -34,7 +34,7 @@
 | Исторический корпус багов | `findings.json` + 4 отчёта | — | **90** `findings.json` + **67** P0–P3 строк | Источник для корпуса `bug-reintroduction` |
 
 - **Перфоманс-baseline `v1.0` (снимается в Phase 0a-Clock):** до начала M16 фиксируется эталонный замер `v1.0` (`uccd` idle CPU %, PSS/RSS, wakeups/s, p50/p99 latency D-Bus read/write) в `specs/perf-baseline-v1.0.json`, чтобы на Phase 5/6 сравнивать `M16` (`ArcSwap` + 6 исполнителей) с `v1.0` по объективным цифрам.
-- **Правило форматов pre-release версий (`C2`, верифицировано по `crates/xtask/src/main.rs:945`):** `xtask check-versions`, `xtask release`, все **8 манифестов** (`Cargo.toml`, `CMakeLists.txt`, `PKGBUILD`, `kernel/uwcc-rs/packaging/arch/PKGBUILD`, `ucc.spec`, `debian/changelog`, `package.nix`, `dkms.conf`), `Makefile` и `release.yml` полностью поддерживают `1.1.0-pre.1` / `1.1.0-pre.2` (без дефисов внутри суффикса, без смешения `pre.1`/`pre1` в одном миноре, одиночный числовой счётчик).
+- **Правило форматов pre-release версий (`C2`, верифицировано по `crates/xtask/src/main.rs:945`):** `xtask check-versions`, `xtask release`, все **9 манифестов** (`Cargo.toml`, `tools/Cargo.toml`, `CMakeLists.txt`, `PKGBUILD`, `kernel/uwcc-rs/packaging/arch/PKGBUILD`, `ucc.spec`, `debian/changelog`, `package.nix`, `dkms.conf`), `Makefile` и `release.yml` полностью поддерживают `1.1.0-pre.1` / `1.1.0-pre.2` (без дефисов внутри суффикса, без смешения `pre.1`/`pre1` в одном миноре, одиночный числовой счётчик).
 
 ---
 

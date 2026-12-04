@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 import re
+import struct
 import subprocess
 import sys
 import tomllib
@@ -24,6 +25,7 @@ TRACEABILITY_REL = "docs/architecture/REQUIREMENTS_TRACEABILITY.toml"
 CONTRACTS_REL = "docs/architecture/ARCHITECTURE_CONTRACTS.md"
 ROADMAP_REL = "docs/architecture/FINAL_ROADMAP.md"
 AUDIT_REGISTRY_REL = "docs/architecture/CONSISTENCY_AUDIT_REGISTRY.md"
+XTASK_MAIN_REL = "crates/xtask/src/main.rs"
 OLD_PLAN_NAME = "UCC_V1_1_TO_V2_0_MASTER_PLAN_V4_1.md"
 
 MANDATORY_FILES = (
@@ -123,6 +125,12 @@ APPROVED_REQUIREMENT_IDS: frozenset[str] = frozenset(
 )
 
 RELEASE_ORDER = {"1.2.0": 1, "2.0.0": 2}
+ALLOWED_REQUIREMENT_STATUSES: frozenset[str] = frozenset(
+    {"open", "in_progress", "blocked", "verified"}
+)
+ALLOWED_EVIDENCE_STATUSES: frozenset[str] = frozenset(
+    {"required", "pending", "blocked", "verified"}
+)
 
 # Declared lifecycle / ownership / hardware-health / persistence states used in
 # non-WriteState transitions across the Master Plan.
@@ -174,11 +182,15 @@ FORBIDDEN_CONTRADICTION_PHRASES = (
 # Evidence strings that are planning docs or placeholders, NOT verifiable release evidence.
 FAKE_OR_DOC_ONLY_EVIDENCE_MARKERS = (
     "FINAL_ROADMAP.md",
+    "ROADMAP_V1_TO_V2.md",
     "UCC_V1_1_TO_V2_0_MASTER_PLAN.md",
     "ARCHITECTURE_CONTRACTS.md",
     "FEASIBILITY_AND_PROOF_MATRIX.md",
     "TARGET_ARCHITECTURE.md",
     "TECHNOLOGY_DECISIONS.md",
+    "docs/architecture/",
+    "docs/rust/",
+    ".md#",
     "TODO",
     "TBD",
     "placeholder",
@@ -187,11 +199,40 @@ FAKE_OR_DOC_ONLY_EVIDENCE_MARKERS = (
     "N/A",
 )
 
-HEX_SHA_RE = re.compile(r"\b[0-9a-f]{40}\b|sha256:[0-9a-f]{64}", flags=re.IGNORECASE)
+DOC_PATH_SUFFIX_RE = re.compile(r"\.md(?:#|\?|$)", flags=re.IGNORECASE)
+HEX_SHA_RE = re.compile(
+    r"\bsha256:[0-9a-f]{64}\b|(?:^|\b(?:commit|sha)[:=@/]\s*)[0-9a-f]{40}\b|^[0-9a-f]{40}$",
+    flags=re.IGNORECASE,
+)
 
-# Firmware/AML Leak-Guard (B5) policy constants
+# Firmware/AML Leak-Guard (B5 / C07) policy constants
 LEAK_GUARD_FORBIDDEN_EXTENSIONS: frozenset[str] = frozenset(
-    {".rom", ".bin", ".dsl", ".aml", ".dat"}
+    {
+        ".rom",
+        ".bin",
+        ".dsl",
+        ".aml",
+        ".dat",
+        ".fd",
+        ".cap",
+        ".bio",
+        ".efi",
+        ".fv",
+        ".fw",
+        ".hex",
+        ".ihex",
+        ".srec",
+        ".img",
+        ".raw",
+        ".ec",
+        ".dump",
+        ".zip",
+        ".gz",
+        ".xz",
+        ".zst",
+        ".tar",
+        ".7z",
+    }
 )
 LEAK_GUARD_MAX_BINARY_BYTES = 64 * 1024  # 64 KiB
 LEAK_GUARD_ALLOWED_BINARY_DIRS: tuple[str, ...] = (
@@ -207,8 +248,13 @@ LEAK_GUARD_ALLOWED_IMAGE_EXTENSIONS: frozenset[str] = frozenset(
 LEAK_GUARD_CLEANROOM_PREFIX = "tools/cleanroom-stubs/"
 LEAK_GUARD_CLEANROOM_MAX_BYTES = 16 * 1024  # strict < 16 KiB
 DEFINITION_BLOCK_RE = re.compile(rb"\bDefinitionBlock\s*\(", re.IGNORECASE)
+OPERATION_REGION_EC_RE = re.compile(
+    rb"\bOperationRegion\s*\([^)]*,\s*EmbeddedControl\b",
+    re.IGNORECASE | re.DOTALL,
+)
 ACPI_TABLE_TEXT_RE = re.compile(rb"\b(?:DSDT|SSDT)\b", re.IGNORECASE)
-ACPI_TABLE_SIGNATURES: tuple[bytes, ...] = (b"DSDT", b"SSDT")
+ACPI_TABLE_SIGNATURES: tuple[bytes, ...] = (b"DSDT", b"SSDT", b"FACP")
+ACPI_MAX_PLAUSIBLE_TABLE_LEN = 16 * 1024 * 1024  # 16 MiB
 
 
 def parse_contract_ids(contracts_text: str) -> set[str]:
@@ -217,6 +263,24 @@ def parse_contract_ids(contracts_text: str) -> set[str]:
 
 def parse_roadmap_gates(roadmap_text: str) -> set[str]:
     return set(re.findall(r"^##\s+(G-[A-Z0-9-]+)\s*$", roadmap_text, flags=re.MULTILINE))
+
+
+def parse_versioned_manifests_count(xtask_text: str) -> int:
+    """Dynamically parse the VERSIONED_MANIFESTS count from crates/xtask/src/main.rs."""
+    match = re.search(
+        r"const\s+VERSIONED_MANIFESTS\s*:\s*\[[^\]]*;\s*(\d+)\s*\]\s*=\s*\[(.*?)\];",
+        xtask_text,
+        flags=re.DOTALL,
+    )
+    if not match:
+        raise ValueError(f"Could not locate `const VERSIONED_MANIFESTS` in {XTASK_MAIN_REL}.")
+    declared = int(match.group(1))
+    entries = re.findall(r"ManifestKind::[A-Za-z0-9_]+", match.group(2))
+    if entries and len(entries) != declared:
+        raise ValueError(
+            f"VERSIONED_MANIFESTS declared length ({declared}) != entries ({len(entries)}) in {XTASK_MAIN_REL}."
+        )
+    return declared
 
 
 def parse_writestate_variants(plan_text: str) -> set[str]:
@@ -242,6 +306,8 @@ def check_transition_closure(plan_text: str, declared_writestate: set[str]) -> l
     """Verify that explicit state transition lines never reference undeclared states."""
     errors: list[str] = []
     allowed_states = declared_writestate | DECLARED_AUX_STATES
+    node_pat = r"(?:\{[A-Za-z0-9_,\s]+\}|[A-Z][A-Za-z0-9_]*(?:\s*\|\s*[A-Z][A-Za-z0-9_]*)*)"
+    transition_re = re.compile(rf"({node_pat})\s*(?:→|->)\s*(?=({node_pat}))")
 
     for lineno, raw_line in enumerate(plan_text.splitlines(), start=1):
         line = raw_line.strip()
@@ -251,7 +317,7 @@ def check_transition_closure(plan_text: str, declared_writestate: set[str]) -> l
         is_explicit_transition = bool(re.search(r"\bTransition\s*:", line))
         is_writestate_line = any(
             re.search(rf"\b{re.escape(v)}\b", line) for v in declared_writestate
-        ) and bool(re.search(r"(?:→|->)\s*`?[A-Z][A-Za-z0-9_]*", line))
+        ) and bool(re.search(r"(?:→|->)\s*`?(?:[A-Z][A-Za-z0-9_]*|\{)", line))
 
         if not (is_explicit_transition or is_writestate_line):
             continue
@@ -259,29 +325,20 @@ def check_transition_closure(plan_text: str, declared_writestate: set[str]) -> l
         cleaned = re.sub(r"\([^)]*\)", " ", line)
         cleaned = cleaned.replace("`", "")
 
-        for m in re.finditer(
-            r"([A-Z][A-Za-z0-9_]*)\s*(?:→|->)\s*([A-Z][A-Za-z0-9_]*(?:\s*\|\s*[A-Z][A-Za-z0-9_]*)*)",
-            cleaned,
-        ):
-            src = m.group(1)
-            dsts = [tok.strip() for tok in m.group(2).split("|") if tok.strip()]
-            for state in [src, *dsts]:
-                if state not in allowed_states:
-                    errors.append(
-                        f"Undeclared state `{state}` referenced in transition at line {lineno}: {line}"
-                    )
-
-        for m in re.finditer(
-            r"\{([A-Za-z0-9_,\s]+)\}\s*(?:→|->)\s*([A-Z][A-Za-z0-9_]*(?:\s*\|\s*[A-Z][A-Za-z0-9_]*)*)",
-            cleaned,
-        ):
-            srcs = [tok.strip() for tok in m.group(1).split(",") if tok.strip()]
-            dsts = [tok.strip() for tok in m.group(2).split("|") if tok.strip()]
-            for state in [*srcs, *dsts]:
-                if state not in allowed_states:
-                    errors.append(
-                        f"Undeclared state `{state}` referenced in set-transition at line {lineno}: {line}"
-                    )
+        seen_bad_states: set[str] = set()
+        for m in transition_re.finditer(cleaned):
+            lhs_raw, rhs_raw = m.group(1), m.group(2)
+            for raw_side in (lhs_raw, rhs_raw):
+                if raw_side.startswith("{") and raw_side.endswith("}"):
+                    tokens = [tok.strip() for tok in raw_side[1:-1].split(",") if tok.strip()]
+                else:
+                    tokens = [tok.strip() for tok in raw_side.split("|") if tok.strip()]
+                for state in tokens:
+                    if state not in allowed_states and state not in seen_bad_states:
+                        seen_bad_states.add(state)
+                        errors.append(
+                            f"Undeclared state `{state}` referenced in transition at line {lineno}: {line}"
+                        )
 
     return errors
 
@@ -357,11 +414,25 @@ def check_traceability_graph(
             f"{TRACEABILITY_REL}: mandatory approved requirement ID(s) removed: {', '.join(missing_approved)}"
         )
 
-    # 2. Check fields, contract refs, gate refs, dependency existence & cross-release ordering
+    # 2. Check fields, enums, contract refs, gate refs, dependency existence & cross-release ordering
     for req_id, req in by_id.items():
         release = req.get("release")
         if release not in RELEASE_ORDER:
             errors.append(f"{TRACEABILITY_REL}: `{req_id}` has unsupported release `{release}`.")
+
+        status = req.get("status")
+        if status not in ALLOWED_REQUIREMENT_STATUSES:
+            errors.append(
+                f"{TRACEABILITY_REL}: `{req_id}` has invalid `status` `{status}` "
+                f"(allowed: {sorted(ALLOWED_REQUIREMENT_STATUSES)})."
+            )
+
+        ev_status = req.get("evidence_status")
+        if ev_status not in ALLOWED_EVIDENCE_STATUSES:
+            errors.append(
+                f"{TRACEABILITY_REL}: `{req_id}` has invalid `evidence_status` `{ev_status}` "
+                f"(allowed: {sorted(ALLOWED_EVIDENCE_STATUSES)})."
+            )
 
         gate = req.get("gate")
         if not gate or gate not in valid_gates:
@@ -379,8 +450,15 @@ def check_traceability_graph(
                         f"{TRACEABILITY_REL}: `{req_id}` references unknown contract `{inv}` (not in {CONTRACTS_REL})."
                     )
 
-        if not req.get("acceptance_tests"):
-            errors.append(f"{TRACEABILITY_REL}: `{req_id}` missing `acceptance_tests`.")
+        acceptance_tests = req.get("acceptance_tests")
+        if (
+            not isinstance(acceptance_tests, list)
+            or not acceptance_tests
+            or not all(isinstance(t, str) and t.strip() for t in acceptance_tests)
+        ):
+            errors.append(
+                f"{TRACEABILITY_REL}: `{req_id}` `acceptance_tests` must be a non-empty list of non-empty strings."
+            )
 
         deps = req.get("dependencies", [])
         if not isinstance(deps, list):
@@ -471,13 +549,23 @@ def check_release_evidence_gate(toml_data: dict, target_release: str) -> list[st
             if not isinstance(item, str) or not item.strip():
                 errors.append(f"BLOCKED [{target_release}] `{req_id}`: empty evidence entry.")
                 continue
+            item_stripped = item.strip()
+            rejected = False
             for marker in FAKE_OR_DOC_ONLY_EVIDENCE_MARKERS:
-                if marker.lower() in item.lower():
+                if marker.lower() in item_stripped.lower():
                     errors.append(
                         f"BLOCKED [{target_release}] `{req_id}`: fake or doc-only evidence rejected (`{item}`)."
                     )
+                    rejected = True
                     break
-            if HEX_SHA_RE.search(item):
+            if not rejected and DOC_PATH_SUFFIX_RE.search(item_stripped):
+                errors.append(
+                    f"BLOCKED [{target_release}] `{req_id}`: fake or doc-only evidence rejected (`{item}`)."
+                )
+                rejected = True
+            if rejected:
+                continue
+            if HEX_SHA_RE.search(item_stripped):
                 has_verifiable_digest = True
 
         if not has_verifiable_digest:
@@ -488,10 +576,61 @@ def check_release_evidence_gate(toml_data: dict, target_release: str) -> list[st
     return errors
 
 
+def _find_acpi_binary_signature(data: bytes) -> str | None:
+    """Detect ACPI DSDT/SSDT/FACP binary table headers at offset 0 or embedded in payload."""
+    if len(data) < 36:
+        return None
+    if data[:4] in ACPI_TABLE_SIGNATURES:
+        return data[:4].decode("ascii")
+    for sig in ACPI_TABLE_SIGNATURES:
+        start = 1
+        while True:
+            pos = data.find(sig, start)
+            if pos == -1 or pos + 36 > len(data):
+                break
+            table_len = int.from_bytes(data[pos + 4 : pos + 8], "little")
+            if 36 <= table_len <= ACPI_MAX_PLAUSIBLE_TABLE_LEN:
+                return sig.decode("ascii")
+            start = pos + 1
+    return None
+
+
+def _is_valid_png_structure(data: bytes) -> bool:
+    """Verify strict PNG structure: IHDR first, valid chunk framing, IEND at exact EOF, no embedded ACPI."""
+    if not data.startswith(b"\x89PNG\r\n\x1a\n") or len(data) < 33:
+        return False
+    if _find_acpi_binary_signature(data) is not None:
+        return False
+
+    offset = 8
+    saw_ihdr = False
+    saw_iend = False
+    total = len(data)
+
+    while offset + 12 <= total:
+        length = struct.unpack(">I", data[offset : offset + 4])[0]
+        chunk_type = data[offset + 4 : offset + 8]
+        chunk_end = offset + 12 + length
+        if chunk_end > total:
+            return False
+        if not saw_ihdr:
+            if chunk_type != b"IHDR" or length != 13:
+                return False
+            saw_ihdr = True
+        offset = chunk_end
+        if chunk_type == b"IEND":
+            if length != 0:
+                return False
+            saw_iend = True
+            break
+
+    return saw_ihdr and saw_iend and offset == total
+
+
 def _has_valid_image_magic(suffix: str, data: bytes) -> bool:
-    """Validate magic bytes for allowlisted image extensions in binary asset dirs."""
+    """Validate magic bytes and structural integrity for allowlisted image extensions."""
     if suffix == ".png":
-        return data.startswith(b"\x89PNG\r\n\x1a\n")
+        return _is_valid_png_structure(data)
     if suffix in (".jpg", ".jpeg"):
         return data.startswith(b"\xff\xd8\xff")
     if suffix == ".webp":
@@ -547,7 +686,7 @@ def check_firmware_leak_guard(
     repo_root: Path,
     tracked_files: list[str] | None = None,
 ) -> list[str]:
-    """Firmware/AML Leak-Guard (B5): block firmware dumps, large binary blobs, and ASL leaks."""
+    """Firmware/AML Leak-Guard (B5 / C07): block firmware dumps, large binary blobs, and ASL leaks."""
     errors: list[str] = []
     files = _list_tracked_files(repo_root) if tracked_files is None else tracked_files
 
@@ -584,25 +723,35 @@ def check_firmware_leak_guard(
                 errors.append(
                     f"Leak-Guard (B5): ACPI `DSDT`/`SSDT` token forbidden in cleanroom stubs: `{rel_posix}`."
                 )
-        if is_binary and len(data) > LEAK_GUARD_MAX_BINARY_BYTES:
+        if is_binary and len(data) >= LEAK_GUARD_MAX_BINARY_BYTES:
             if not rel_posix.startswith(LEAK_GUARD_ALLOWED_BINARY_DIRS):
                 errors.append(
-                    f"Leak-Guard (B5): binary blob > 64 KiB ({len(data)} bytes) outside allowed directories: `{rel_posix}`."
+                    f"Leak-Guard (B5): binary blob >= 64 KiB ({len(data)} bytes) outside allowed directories: `{rel_posix}`."
                 )
             elif suffix not in LEAK_GUARD_ALLOWED_IMAGE_EXTENSIONS or not _has_valid_image_magic(suffix, data):
                 errors.append(
-                    f"Leak-Guard (B5): binary blob > 64 KiB ({len(data)} bytes) in allowed directory lacks allowlisted image extension/magic bytes: `{rel_posix}`."
+                    f"Leak-Guard (B5): binary blob >= 64 KiB ({len(data)} bytes) in allowed directory lacks allowlisted image extension/magic bytes: `{rel_posix}`."
                 )
 
-        if is_binary and len(data) >= 36 and data[:4] in ACPI_TABLE_SIGNATURES:
-            sig = data[:4].decode("ascii")
-            errors.append(
-                f"Leak-Guard (B5): ACPI `{sig}` binary table header detected: `{rel_posix}`."
-            )
+        if is_binary:
+            acpi_sig = _find_acpi_binary_signature(data)
+            if acpi_sig is not None:
+                errors.append(
+                    f"Leak-Guard (B5): ACPI `{acpi_sig}` binary table header detected: `{rel_posix}`."
+                )
 
-        if DEFINITION_BLOCK_RE.search(data):
+        # Strip NUL bytes to catch UTF-16LE/BE-encoded ASL leaks before regex scanning.
+        asl_scan_bytes = data if b"\x00" not in data else data.replace(b"\x00", b"")
+        if DEFINITION_BLOCK_RE.search(asl_scan_bytes):
             errors.append(
                 f"Leak-Guard (B5): ASL `DefinitionBlock` signature detected: `{rel_posix}`."
+            )
+
+        if not rel_posix.startswith(LEAK_GUARD_CLEANROOM_PREFIX) and OPERATION_REGION_EC_RE.search(
+            asl_scan_bytes
+        ):
+            errors.append(
+                f"Leak-Guard (B5): ASL EmbeddedControl OperationRegion forbidden outside `{LEAK_GUARD_CLEANROOM_PREFIX}`: `{rel_posix}`."
             )
 
     return errors
@@ -711,16 +860,39 @@ def check_repo_consistency(
     if expected_dbus not in migration_text:
         errors.append(f"{MIGRATION_REL} missing exact live D-Bus count `{expected_dbus}`.")
 
-    # 6. Check 8 manifests parity in AGENTS.md, Master Plan & Migration Plan
-    agents_text = (repo_root / AGENTS_REL).read_text(encoding="utf-8")
-    if "syncs all 6 manifests" in agents_text:
-        errors.append("AGENTS.md still claims `syncs all 6 manifests` (actual: 8 manifests).")
-    if "syncs all 8 manifests" not in agents_text:
-        errors.append("AGENTS.md missing `syncs all 8 manifests`.")
-    if "8 версионируемых манифестов" not in plan_text and "8 манифестов" not in plan_text:
-        errors.append("Master Plan missing `8 манифестов` reference.")
-    if "8 версионируемых манифестов" not in migration_text and "8 манифестов" not in migration_text:
-        errors.append(f"{MIGRATION_REL} missing `8 манифестов` reference.")
+    # 6. Check dynamic VERSIONED_MANIFESTS count parity in AGENTS.md, Master Plan & Migration Plan
+    xtask_path = repo_root / XTASK_MAIN_REL
+    if not xtask_path.is_file():
+        errors.append(f"Missing {XTASK_MAIN_REL} required for VERSIONED_MANIFESTS parity check.")
+    else:
+        try:
+            manifest_count = parse_versioned_manifests_count(xtask_path.read_text(encoding="utf-8"))
+        except ValueError as exc:
+            errors.append(str(exc))
+            manifest_count = None
+
+        if manifest_count is not None:
+            agents_text = (repo_root / AGENTS_REL).read_text(encoding="utf-8")
+            expected_agents = f"syncs all {manifest_count} manifests"
+            if expected_agents not in agents_text:
+                errors.append(
+                    f"AGENTS.md missing `{expected_agents}` (live VERSIONED_MANIFESTS count: {manifest_count})."
+                )
+            if (
+                f"{manifest_count} версионируемых манифестов" not in plan_text
+                and f"{manifest_count} манифестов" not in plan_text
+            ):
+                errors.append(
+                    f"Master Plan missing `{manifest_count} манифестов` reference (live VERSIONED_MANIFESTS count: {manifest_count})."
+                )
+            if (
+                f"{manifest_count} версионируемых манифестов" not in migration_text
+                and f"{manifest_count} манифестов" not in migration_text
+                and f"`{manifest_count}` манифестов" not in migration_text
+            ):
+                errors.append(
+                    f"{MIGRATION_REL} missing `{manifest_count} манифестов` reference (live VERSIONED_MANIFESTS count: {manifest_count})."
+                )
 
     # 7. Check zero stale references to old versioned filename
     if (repo_root / "docs/architecture" / OLD_PLAN_NAME).exists():
@@ -738,7 +910,7 @@ def check_repo_consistency(
         if path.is_file() and OLD_PLAN_NAME in path.read_text(encoding="utf-8"):
             errors.append(f"Stale reference to `{OLD_PLAN_NAME}` in {path.relative_to(repo_root)}")
 
-    # 8. Firmware/AML Leak-Guard (B5) over git-tracked files
+    # 8. Firmware/AML Leak-Guard (B5 / C07) over git-tracked files
     errors.extend(check_firmware_leak_guard(repo_root))
 
     # 9. Optional release evidence promotion gate (strictly separated from design check)
@@ -769,6 +941,8 @@ def main(argv: list[str] | None = None) -> int:
         help="Target release for `--mode release-gate` (e.g. 1.2.0 or 2.0.0).",
     )
     args = parser.parse_args(argv)
+    if args.mode == "design" and args.target_release is not None:
+        parser.error("--target-release is only valid with --mode release-gate")
     errors = check_repo_consistency(
         Path(args.repo_root).resolve(),
         mode=args.mode,

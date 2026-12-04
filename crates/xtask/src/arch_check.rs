@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 /// Production source targets scanned by `CLOCK_HYGIENE`.
 pub const CLOCK_HYGIENE_TARGETS: &[&str] = &[
     "crates/ucc-core/src",
+    "crates/ucc-daemon-core/src",
     "crates/ucc-hardware/src",
     "crates/uccd/src",
     "crates/ucc-dbus/src",
@@ -30,11 +31,19 @@ pub const FORBIDDEN_SIM_CRATES: &[&str] = &[
     "loom",
     "libm",
     "ratatui",
+    "crossterm",
+    "egui",
+    "eframe",
+    "slint",
     "ucc-sim-runtime",
     "ucc-sim-verify",
+    "ucc-sim-cal",
+    "ucc-sim-periph",
     "ucc-cleanroom-sim",
     "ucc-spec-gen",
     "ucc-safety-contract",
+    "ucc-stand-ui",
+    "ucc-e6-registry",
 ];
 
 /// Relative path of the v1.0 performance baseline specification.
@@ -754,9 +763,72 @@ fn try_skip_raw_string(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
     Some((len, newlines))
 }
 
-/// Parses root `Cargo.lock` and verifies that zero forbidden simulation crates
+/// Discovers all `[package] name = "..."` values from `tools/*/Cargo.toml`.
+pub(crate) fn discover_tools_package_names(repo_root: &Path) -> Result<Vec<String>, String> {
+    let tools_dir = repo_root.join("tools");
+    if !tools_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let entries = fs::read_dir(&tools_dir)
+        .map_err(|e| format!("Failed to read {}: {e}", tools_dir.display()))?;
+    let mut dirs = Vec::new();
+    for entry in entries {
+        let entry =
+            entry.map_err(|e| format!("Failed reading entry in {}: {e}", tools_dir.display()))?;
+        let path = entry.path();
+        if path.file_name().and_then(|n| n.to_str()) == Some("target") {
+            continue;
+        }
+        if path.is_dir() && path.join("Cargo.toml").is_file() {
+            dirs.push(path);
+        }
+    }
+    dirs.sort();
+    let mut names = Vec::new();
+    for dir in dirs {
+        let manifest_path = dir.join("Cargo.toml");
+        let content = fs::read_to_string(&manifest_path)
+            .map_err(|e| format!("Failed to read {}: {e}", manifest_path.display()))?;
+        let mut in_package = false;
+        for (_, stmt) in decode_toml_statements(&content) {
+            if stmt.starts_with('[') && stmt.ends_with(']') {
+                in_package = stmt == "[package]";
+                continue;
+            }
+            if in_package {
+                if let Some(pkg_name) = parse_toml_string_field(&stmt, "name") {
+                    if !pkg_name.is_empty() {
+                        names.push(pkg_name);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    Ok(names)
+}
+
+/// Parses root `Cargo.lock` and verifies that zero forbidden simulation/stand crates
+/// (static [`FORBIDDEN_SIM_CRATES`] plus dynamically discovered `tools/*/Cargo.toml` packages)
 /// are present in the production lockfile.
 pub fn check_no_sim_deps_in_prod_lock(repo_root: &Path) -> SimDepsLockReport {
+    let mut forbidden: std::collections::BTreeSet<String> = FORBIDDEN_SIM_CRATES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    match discover_tools_package_names(repo_root) {
+        Ok(dynamic) => forbidden.extend(dynamic),
+        Err(err) => {
+            return SimDepsLockReport {
+                rule: "NO_SIM_DEPS_IN_PROD_LOCK",
+                passed: false,
+                packages_scanned: 0,
+                violations: Vec::new(),
+                error: Some(err),
+            };
+        }
+    }
+
     let lock_path = repo_root.join("Cargo.lock");
     let content = match fs::read_to_string(&lock_path) {
         Ok(c) => c,
@@ -770,11 +842,23 @@ pub fn check_no_sim_deps_in_prod_lock(repo_root: &Path) -> SimDepsLockReport {
             };
         }
     };
-    check_no_sim_deps_in_lock_content(&content)
+    check_no_sim_deps_in_lock_content_with_forbidden(&content, &forbidden)
 }
 
-/// Parses raw `Cargo.lock` content for [`FORBIDDEN_SIM_CRATES`].
+/// Parses raw `Cargo.lock` content for [`FORBIDDEN_SIM_CRATES`] using `decode_toml_statements`
+/// scoped strictly to `[[package]]` tables.
 pub fn check_no_sim_deps_in_lock_content(lock_content: &str) -> SimDepsLockReport {
+    let forbidden: std::collections::BTreeSet<String> = FORBIDDEN_SIM_CRATES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    check_no_sim_deps_in_lock_content_with_forbidden(lock_content, &forbidden)
+}
+
+fn check_no_sim_deps_in_lock_content_with_forbidden(
+    lock_content: &str,
+    forbidden: &std::collections::BTreeSet<String>,
+) -> SimDepsLockReport {
     let mut packages_scanned = 0usize;
     let mut violations = Vec::new();
     let mut in_package = false;
@@ -788,7 +872,7 @@ pub fn check_no_sim_deps_in_lock_content(lock_content: &str) -> SimDepsLockRepor
         if let Some(pkg_name) = name.take() {
             *scanned += 1;
             let pkg_ver = version.take().unwrap_or_default();
-            if FORBIDDEN_SIM_CRATES.contains(&pkg_name.as_str()) {
+            if forbidden.contains(&pkg_name) {
                 violations.push(SimDepViolation {
                     crate_name: pkg_name,
                     version: pkg_ver,
@@ -799,9 +883,8 @@ pub fn check_no_sim_deps_in_lock_content(lock_content: &str) -> SimDepsLockRepor
         }
     };
 
-    for raw in lock_content.lines() {
-        let line = raw.trim();
-        if line == "[[package]]" {
+    for (_, stmt) in decode_toml_statements(lock_content) {
+        if stmt == "[[package]]" {
             flush_pkg(
                 &mut current_name,
                 &mut current_version,
@@ -811,7 +894,7 @@ pub fn check_no_sim_deps_in_lock_content(lock_content: &str) -> SimDepsLockRepor
             in_package = true;
             continue;
         }
-        if line.starts_with('[') && line.ends_with(']') {
+        if stmt.starts_with('[') && stmt.ends_with(']') {
             flush_pkg(
                 &mut current_name,
                 &mut current_version,
@@ -824,9 +907,9 @@ pub fn check_no_sim_deps_in_lock_content(lock_content: &str) -> SimDepsLockRepor
         if !in_package {
             continue;
         }
-        if let Some(v) = parse_toml_string_field(line, "name") {
+        if let Some(v) = parse_toml_string_field(&stmt, "name") {
             current_name = Some(v);
-        } else if let Some(v) = parse_toml_string_field(line, "version") {
+        } else if let Some(v) = parse_toml_string_field(&stmt, "version") {
             current_version = Some(v);
         }
     }
@@ -852,13 +935,37 @@ pub fn check_no_sim_deps_in_lock_content(lock_content: &str) -> SimDepsLockRepor
     }
 }
 
-fn parse_toml_string_field(line: &str, key: &str) -> Option<String> {
-    let rest = line.strip_prefix(key)?;
+pub(crate) fn parse_toml_string_field(stmt: &str, key: &str) -> Option<String> {
+    let rest = stmt
+        .strip_prefix(key)
+        .or_else(|| stmt.strip_prefix(&format!("\"{key}\"")))
+        .or_else(|| stmt.strip_prefix(&format!("'{key}'")))?;
     let rest = rest.trim_start().strip_prefix('=')?;
     let val = rest.trim();
-    val.strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .map(ToString::to_string)
+    if let Some(inner) = val.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        let mut out = String::with_capacity(inner.len());
+        let bytes = inner.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                match bytes[i + 1] {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    other => out.push(other as char),
+                }
+                i += 2;
+            } else {
+                let ch = inner[i..].chars().next().unwrap_or(' ');
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        Some(out)
+    } else {
+        val.strip_prefix('\'')
+            .and_then(|s| s.strip_suffix('\''))
+            .map(ToString::to_string)
+    }
 }
 
 /// Validates `specs/perf-baseline-v1.0.json` schema and core repository invariants.
@@ -1194,7 +1301,7 @@ pub fn run_phase2_check(repo_root: &Path) -> Phase2CheckReport {
 /// Collects all `.rs` files recursively under `dir` (skipping only `target/`).
 /// Unlike `collect_prod_rs_files`, this does NOT skip `tests/` subdirectories so Phase 2
 /// gates cannot be bypassed via `src/tests/mod.rs` or `tests/tests/*.rs`.
-fn collect_all_rs_files(
+pub(crate) fn collect_all_rs_files(
     dir: &Path,
     skip_dir: Option<&Path>,
     out: &mut Vec<PathBuf>,
@@ -1271,7 +1378,7 @@ fn decode_toml_escape(s: &str, multiline: bool) -> (Option<char>, usize) {
 /// Decodes a TOML document into comment-free, escape-decoded logical statements with 1-based
 /// starting line numbers. Properly handles multi-line basic/literal strings, unicode escapes,
 /// and backslash line-ending trimming so no TOML syntax trick can hide forbidden dependencies.
-fn decode_toml_statements(content: &str) -> Vec<(usize, String)> {
+pub(crate) fn decode_toml_statements(content: &str) -> Vec<(usize, String)> {
     let bytes = content.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
@@ -1481,7 +1588,11 @@ fn prev_char_is_ident_continue(s: &str, pos: usize) -> bool {
     }
 }
 
-fn preprocess_rust_source(content: &str, strip_cfg_test: bool, mask_strings: bool) -> String {
+pub(crate) fn preprocess_rust_source(
+    content: &str,
+    strip_cfg_test: bool,
+    mask_strings: bool,
+) -> String {
     let bytes = content.as_bytes();
     let len = bytes.len();
     let mut out = Vec::with_capacity(len);
