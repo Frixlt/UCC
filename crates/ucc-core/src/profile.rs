@@ -171,6 +171,38 @@ mod manual_pump_voltage_serde {
 }
 
 /// Fan and water cooler control settings within a profile.
+fn deserialize_validated_fan_points<'de, D>(deserializer: D) -> Result<Vec<FanPoint>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let pts = Option::<Vec<FanPoint>>::deserialize(deserializer)?.unwrap_or_default();
+    for pt in &pts {
+        if pt.speed > 100 {
+            return Err(serde::de::Error::custom(format!(
+                "fan curve speed {} exceeds maximum 100%",
+                pt.speed
+            )));
+        }
+    }
+    Ok(pts)
+}
+
+fn deserialize_validated_pump_points<'de, D>(deserializer: D) -> Result<Vec<PumpPoint>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let pts = Option::<Vec<PumpPoint>>::deserialize(deserializer)?.unwrap_or_default();
+    for pt in &pts {
+        if pt.speed > 3 {
+            return Err(serde::de::Error::custom(format!(
+                "pump curve speed {} exceeds maximum safe level 3 (12V forbidden)",
+                pt.speed
+            )));
+        }
+    }
+    Ok(pts)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProfileFanControl {
@@ -208,25 +240,25 @@ pub struct ProfileFanControl {
     #[serde(
         rename = "tableCPU",
         default,
-        deserialize_with = "deserialize_null_default"
+        deserialize_with = "deserialize_validated_fan_points"
     )]
     pub table_cpu: Vec<FanPoint>,
     #[serde(
         rename = "tableGPU",
         default,
-        deserialize_with = "deserialize_null_default"
+        deserialize_with = "deserialize_validated_fan_points"
     )]
     pub table_gpu: Vec<FanPoint>,
     #[serde(
         rename = "tablePump",
         default,
-        deserialize_with = "deserialize_null_default"
+        deserialize_with = "deserialize_validated_pump_points"
     )]
     pub table_pump: Vec<PumpPoint>,
     #[serde(
         rename = "tableWaterCoolerFan",
         default,
-        deserialize_with = "deserialize_null_default"
+        deserialize_with = "deserialize_validated_fan_points"
     )]
     pub table_water_cooler_fan: Vec<FanPoint>,
 }
@@ -489,21 +521,12 @@ struct UccProfileWire {
     charging_profile: Option<String>,
     #[serde(default)]
     charging_priority: Option<String>,
-    #[serde(
-        default,
-        deserialize_with = "crate::charging::deserialize_opt_charge_type"
-    )]
-    charge_type: Option<ChargeType>,
-    #[serde(
-        default,
-        deserialize_with = "crate::charging::deserialize_opt_threshold"
-    )]
-    charge_start_threshold: Option<u8>,
-    #[serde(
-        default,
-        deserialize_with = "crate::charging::deserialize_opt_threshold"
-    )]
-    charge_end_threshold: Option<u8>,
+    #[serde(default, deserialize_with = "deserialize_present_opt_charge_type")]
+    charge_type: Option<Option<ChargeType>>,
+    #[serde(default, deserialize_with = "deserialize_present_opt_threshold")]
+    charge_start_threshold: Option<Option<u8>>,
+    #[serde(default, deserialize_with = "deserialize_present_opt_threshold")]
+    charge_end_threshold: Option<Option<u8>>,
     #[serde(flatten, default)]
     extra: std::collections::BTreeMap<String, serde_json::Value>,
 }
@@ -559,6 +582,24 @@ struct UccProfileWireRef<'a> {
     extra: &'a std::collections::BTreeMap<String, serde_json::Value>,
 }
 
+fn deserialize_present_opt_charge_type<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<ChargeType>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    crate::charging::deserialize_opt_charge_type(deserializer).map(Some)
+}
+
+fn deserialize_present_opt_threshold<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<u8>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    crate::charging::deserialize_opt_threshold(deserializer).map(Some)
+}
+
 impl<'de> Deserialize<'de> for UccProfile {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -572,14 +613,22 @@ impl<'de> Deserialize<'de> for UccProfile {
         if wire.charging_priority.is_some() {
             charging.charging_priority = wire.charging_priority;
         }
-        if wire.charge_type.is_some() {
-            charging.charge_type = wire.charge_type;
+        if let Some(ct) = wire.charge_type {
+            charging.charge_type = ct;
         }
-        if wire.charge_start_threshold.is_some() {
-            charging.start_threshold = wire.charge_start_threshold;
+        if let Some(start) = wire.charge_start_threshold {
+            charging.start_threshold = start;
         }
-        if wire.charge_end_threshold.is_some() {
-            charging.end_threshold = wire.charge_end_threshold;
+        if let Some(end) = wire.charge_end_threshold {
+            charging.end_threshold = end;
+        }
+        let mut keyboard = wire.keyboard;
+        if keyboard.keyboard_profile_id.is_empty() {
+            if let Some(ref sel) = wire.selected_keyboard_profile {
+                if !sel.is_empty() {
+                    keyboard.keyboard_profile_id = sel.clone();
+                }
+            }
         }
         Ok(Self {
             id: wire.id,
@@ -589,7 +638,7 @@ impl<'de> Deserialize<'de> for UccProfile {
             cpu: wire.cpu,
             webcam: wire.webcam,
             fan: wire.fan,
-            keyboard: wire.keyboard,
+            keyboard,
             lid: wire.lid,
             odm_profile_name: wire.odm_profile_name,
             odm_power_limits: wire.odm_power_limits,
@@ -607,6 +656,11 @@ impl Serialize for UccProfile {
     where
         S: serde::Serializer,
     {
+        let selected_keyboard_profile = if !self.keyboard.keyboard_profile_id.is_empty() {
+            Some(self.keyboard.keyboard_profile_id.as_str())
+        } else {
+            self.selected_keyboard_profile.as_deref()
+        };
         let wire = UccProfileWireRef {
             id: &self.id,
             name: &self.name,
@@ -621,7 +675,7 @@ impl Serialize for UccProfile {
             odm_power_limits: &self.odm_power_limits,
             nvidia_ctgp_offset: self.nvidia_ctgp_offset,
             nvidia_dynamic_boost_w: self.nvidia_dynamic_boost_w,
-            selected_keyboard_profile: self.selected_keyboard_profile.as_deref(),
+            selected_keyboard_profile,
             charging_profile: self.charging.charging_profile.as_deref(),
             charging_priority: self.charging.charging_priority.as_deref(),
             charge_type: self.charging.charge_type,

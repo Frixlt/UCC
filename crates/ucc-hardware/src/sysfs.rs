@@ -355,9 +355,17 @@ impl SysfsRoot {
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
                 text.trim_end_matches(['\r', '\n']).to_string()
             } else {
+                const MAX_SYSFS_READ_BYTES: usize = 64 * 1024;
                 let mut bytes = Vec::with_capacity(512);
                 bytes.extend_from_slice(&buf[..n]);
-                file.read_to_end(&mut bytes)?;
+                file.take((MAX_SYSFS_READ_BYTES - n + 1) as u64)
+                    .read_to_end(&mut bytes)?;
+                if bytes.len() > MAX_SYSFS_READ_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("sysfs node exceeds maximum {MAX_SYSFS_READ_BYTES} bytes"),
+                    ));
+                }
                 let mut s = String::from_utf8(bytes)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
                 let trimmed_len = s.trim_end_matches(['\r', '\n']).len();

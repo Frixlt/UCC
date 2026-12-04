@@ -568,7 +568,8 @@ mod win32 {
                     code: unsafe { GetLastError() } as i32,
                 });
             }
-            if count == 0 {
+            const MAX_PHYSICAL_MONITORS: u32 = 64;
+            if count == 0 || count > MAX_PHYSICAL_MONITORS {
                 return Err(WindowsDisplayError::Unavailable);
             }
             let mut monitors = vec![PhysicalMonitor::zeroed(); count as usize];

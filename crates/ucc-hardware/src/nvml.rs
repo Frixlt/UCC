@@ -139,6 +139,16 @@ impl NvidiaPowerGuard {
         }
     }
 
+    #[cfg(windows)]
+    fn is_windows_native_mode(&self) -> bool {
+        self.sysfs_pci_root == Path::new("/sys/bus/pci/devices")
+    }
+
+    #[cfg(not(windows))]
+    const fn is_windows_native_mode(&self) -> bool {
+        false
+    }
+
     fn read_sysfs_token<'a>(path: &Path, buf: &'a mut [u8; 64]) -> Option<&'a str> {
         let mut file = fs::File::open(path).ok()?;
         let mut n = 0;
@@ -999,8 +1009,9 @@ impl NvmlWrapper {
             // awake (ADR-04). Do NOT use NVML_INIT_FLAG_NO_ATTACH because real NVIDIA drivers
             // report count=0 and NVML_ERROR_NOT_FOUND for all BDFs under that flag.
             let is_bdf_capable = fn_device_get_handle_by_pci_bus_id.is_some();
-            let mut all_awake = !devices.is_empty();
-            let mut any_awake = false;
+            let win_native = power_guard.is_windows_native_mode() && devices.is_empty();
+            let mut all_awake = win_native || !devices.is_empty();
+            let mut any_awake = win_native;
             for mut dev in devices {
                 if NvidiaPowerGuard::get_runtime_status_in_place(&mut dev).is_awake() {
                     any_awake = true;
@@ -1064,6 +1075,9 @@ impl NvmlWrapper {
     }
 
     fn resolve_active_device_path(&self, sysfs_idx: u32) -> Result<PathBuf, NvmlError> {
+        if self.power_guard.is_windows_native_mode() {
+            return Ok(PathBuf::from(format!("win-nvml-idx:{sysfs_idx}")));
+        }
         let mut devices = self.power_guard.find_nvidia_devices()?;
         let idx = sysfs_idx as usize;
         let dev_path = devices.get(idx).ok_or(NvmlError::NoGpuFound)?;
@@ -1077,6 +1091,12 @@ impl NvmlWrapper {
     }
 
     fn resolve_active_device_by_bdf(&self, bdf: &str) -> Result<PathBuf, NvmlError> {
+        if self.power_guard.is_windows_native_mode() {
+            if !is_valid_bdf_component(bdf) {
+                return Err(NvmlError::NoGpuFound);
+            }
+            return Ok(PathBuf::from(bdf));
+        }
         let mut dev_path = self
             .power_guard
             .resolve_nvidia_device_by_bdf(bdf)
@@ -1167,17 +1187,18 @@ impl NvmlWrapper {
             }
 
             let write_guard = self.session_lock.write().unwrap_or_else(|e| e.into_inner());
+            let win_native = self.power_guard.is_windows_native_mode();
 
-            if !self.power_guard.get_runtime_status(dev_path).is_awake() {
+            if !win_native && !self.power_guard.get_runtime_status(dev_path).is_awake() {
                 return Err(NvmlError::GpuSuspended);
             }
-            if !is_bdf_capable && !index_only_verified {
+            if !win_native && !is_bdf_capable && !index_only_verified {
                 self.check_index_only_single_device(dev_path)?;
                 index_only_verified = true;
             }
 
             if !self.init_ok.load(Ordering::SeqCst) {
-                if !is_bdf_capable && !self.power_guard.are_all_dgpus_awake() {
+                if !win_native && !is_bdf_capable && !self.power_guard.are_all_dgpus_awake() {
                     return Err(NvmlError::GpuSuspended);
                 }
                 let ret = unsafe { (self.fn_init)() };
@@ -1188,7 +1209,7 @@ impl NvmlWrapper {
             }
 
             if self.device_count.load(Ordering::SeqCst) == 0 {
-                if self.power_guard.are_all_dgpus_awake() {
+                if win_native || self.power_guard.are_all_dgpus_awake() {
                     unsafe {
                         let mut count: c_uint = 0;
                         let count_ret = (self.fn_device_get_count)(&mut count);
@@ -1222,6 +1243,26 @@ impl NvmlWrapper {
         dev_path: &Path,
         session_guard: RwLockReadGuard<'a, ()>,
     ) -> Result<(RwLockReadGuard<'a, ()>, *mut c_void), NvmlError> {
+        if self.power_guard.is_windows_native_mode() {
+            if let Some(idx_str) = dev_path
+                .to_str()
+                .and_then(|s| s.strip_prefix("win-nvml-idx:"))
+            {
+                let idx: c_uint = idx_str.parse().map_err(|_| NvmlError::NoGpuFound)?;
+                let mut handle: *mut c_void = std::ptr::null_mut();
+                let ret = unsafe { (self.fn_device_get_handle_by_index)(idx, &mut handle) };
+                if ret != NVML_SUCCESS {
+                    if is_fatal_nvml_error(ret) {
+                        return Err(self.handle_fatal_nvml_error(session_guard, ret));
+                    }
+                    return Err(NvmlError::NvmlCall(ret));
+                }
+                if handle.is_null() {
+                    return Err(NvmlError::NoGpuFound);
+                }
+                return Ok((session_guard, handle));
+            }
+        }
         if let Some(fn_by_pci) = self.fn_device_get_handle_by_pci_bus_id {
             let bdf_os = dev_path.file_name().ok_or(NvmlError::NoGpuFound)?;
             let bdf_str = bdf_os.to_str().ok_or(NvmlError::NoGpuFound)?;

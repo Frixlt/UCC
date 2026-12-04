@@ -844,13 +844,13 @@ impl LegacyProfileDto {
         if self.charging_priority.is_some() {
             charging.charging_priority = self.charging_priority;
         }
-        if charge_type.is_some() {
+        if self.charge_type.is_some() {
             charging.charge_type = charge_type;
         }
-        if start_threshold.is_some() {
+        if self.charge_start_threshold.is_some() {
             charging.start_threshold = start_threshold;
         }
-        if end_threshold.is_some() {
+        if self.charge_end_threshold.is_some() {
             charging.end_threshold = end_threshold;
         }
 

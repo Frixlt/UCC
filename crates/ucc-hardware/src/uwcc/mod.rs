@@ -1143,7 +1143,7 @@ impl Drop for UwccBackend {
             let latch_res = self.rmw_ec_bits(
                 uwcc_ec_reg::AP_OEM_6,
                 0,
-                uwcc_ec_reg::AP_OEM_6_UNIVERSAL_FAN_BIT,
+                uwcc_ec_reg::AP_OEM_6_UNIVERSAL_FAN_BIT | 0x03,
             );
             let fan_clear_mask = uwcc_ec_reg::FAN_MODE_USER_BIT
                 | uwcc_ec_reg::FAN_MODE_BOOST_BIT

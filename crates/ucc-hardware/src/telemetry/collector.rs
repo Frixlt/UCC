@@ -68,23 +68,28 @@ impl TelemetrySnapshot {
     }
 }
 
+#[inline]
+fn finite_or_sentinel(v: Option<f64>) -> f64 {
+    v.filter(|x| x.is_finite()).unwrap_or(-1.0)
+}
+
 /// Converts [`DGpuSnapshot`] to legacy D-Bus JSON with exact C++ sentinel keys (`M7.4`, `M7-A07`).
 pub fn dgpu_to_legacy_json(sample: &DGpuSnapshot) -> Value {
     json!({
         "vendor": sample.vendor.as_str(),
         "isSleeping": sample.is_sleeping,
         "d0MetricsUsage": sample.d0_metrics_usage,
-        "temp": sample.temp_c.unwrap_or(-1.0),
-        "coreFrequency": sample.core_freq_mhz.unwrap_or(-1.0),
-        "maxCoreFrequency": sample.max_core_freq_mhz.unwrap_or(-1.0),
-        "vramFrequency": sample.vram_freq_mhz.unwrap_or(-1.0),
-        "powerDraw": sample.power_w.unwrap_or(-1.0),
-        "maxPowerLimit": sample.max_power_limit_w.unwrap_or(-1.0),
-        "enforcedPowerLimit": sample.enforced_power_limit_w.unwrap_or(-1.0),
+        "temp": finite_or_sentinel(sample.temp_c),
+        "coreFrequency": finite_or_sentinel(sample.core_freq_mhz),
+        "maxCoreFrequency": finite_or_sentinel(sample.max_core_freq_mhz),
+        "vramFrequency": finite_or_sentinel(sample.vram_freq_mhz),
+        "powerDraw": finite_or_sentinel(sample.power_w),
+        "maxPowerLimit": finite_or_sentinel(sample.max_power_limit_w),
+        "enforcedPowerLimit": finite_or_sentinel(sample.enforced_power_limit_w),
         "computeUtilPct": sample.compute_util_pct.map(i64::from).unwrap_or(-1),
         "memoryUtilPct": sample.memory_util_pct.map(i64::from).unwrap_or(-1),
-        "vramUsedMiB": sample.vram_used_mib.map(|v| v as i64).unwrap_or(-1),
-        "vramTotalMiB": sample.vram_total_mib.map(|v| v as i64).unwrap_or(-1),
+        "vramUsedMiB": sample.vram_used_mib.and_then(|v| i64::try_from(v).ok()).unwrap_or(-1),
+        "vramTotalMiB": sample.vram_total_mib.and_then(|v| i64::try_from(v).ok()).unwrap_or(-1),
         "perfLimitReason": sample.perf_limit_reason.as_deref().unwrap_or(""),
         "encoderUtilPct": sample.encoder_util_pct.map(i64::from).unwrap_or(-1),
         "decoderUtilPct": sample.decoder_util_pct.map(i64::from).unwrap_or(-1),
@@ -99,10 +104,10 @@ pub fn dgpu_to_legacy_json(sample: &DGpuSnapshot) -> Value {
 pub fn igpu_to_legacy_json(sample: &IGpuSnapshot) -> Value {
     json!({
         "vendor": sample.vendor.as_str(),
-        "temp": sample.temp_c.unwrap_or(-1.0),
-        "coreFrequency": sample.core_freq_mhz.unwrap_or(-1.0),
-        "maxCoreFrequency": sample.max_core_freq_mhz.unwrap_or(-1.0),
-        "powerDraw": sample.power_w.unwrap_or(-1.0),
+        "temp": finite_or_sentinel(sample.temp_c),
+        "coreFrequency": finite_or_sentinel(sample.core_freq_mhz),
+        "maxCoreFrequency": finite_or_sentinel(sample.max_core_freq_mhz),
+        "powerDraw": finite_or_sentinel(sample.power_w),
     })
 }
 

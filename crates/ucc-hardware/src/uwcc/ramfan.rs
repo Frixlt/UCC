@@ -354,8 +354,14 @@ impl RamFanController {
         }
         // Strictly RMW 0x07C6 BIT(2) = 0 and 0x0751 (BIT(6) | extra_fan_mode_clear) = 0;
         // NEVER touch 0x0F00 or 0x0F5C.
-        let latch_res =
-            self.rmw_ec_bits_locked(ec_guard, reg::AP_OEM_6, 0, flags::ENABLE_UNIVERSAL_FAN_CTRL);
+        // Clear BIT(2) (RamFan latch) and BIT(1..0) (whisper bits) so kernel dead-man gate
+        // always permits firmware-auto restoration (`(val & 0x07) == 0`) even when unclaimed/tripped.
+        let latch_res = self.rmw_ec_bits_locked(
+            ec_guard,
+            reg::AP_OEM_6,
+            0,
+            flags::ENABLE_UNIVERSAL_FAN_CTRL | 0x03,
+        );
         let boost_res = self.rmw_ec_bits_locked(
             ec_guard,
             reg::FAN_MANUAL_MODE,
