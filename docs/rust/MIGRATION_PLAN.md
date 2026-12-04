@@ -15,7 +15,7 @@
 ## 1. Текущая архитектура (`v1.0.0-rc2`) и целевой переход (`v1.2 → v2.0`)
 
 - **100% Rust в фоне (0 МБ Qt/KF6/QML/Bluetooth в фоновых процессах):**
-  - `uccd` — системный демон (Tokio, **11 доменных модулей** в `src/backend/`, D-Bus `com.uniwill.uccd` + `de.uniwill.uccd` — **130 D-Bus методов + 7 сигналов**, Named Pipe JSON-RPC на Windows с SDDL `0x0012019b`, Polkit/SDDL, телеметрия, профили, охлаждение, BLE LCT22002, подсветка).
+  - `uccd` — системный демон (Tokio, **11 доменных модулей** в `src/backend/`, D-Bus `com.uniwill.uccd` + `de.uniwill.uccd` — **134 D-Bus методов + 7 сигналов** (130 v1.0 + 4 аддитивных M16), Named Pipe JSON-RPC на Windows с SDDL `0x0012019b`, Polkit/SDDL, телеметрия, профили, охлаждение, BLE LCT22002, подсветка).
   - `ucc-cli` — кросс-платформенная CLI-утилита и диагностика.
   - `ucc-desktop-tray` — лёгкий SNI-трей на Rust (без Qt/KDE).
   - `ucc-session-agent` — пользовательский агент сессии (уведомления, Wayland/Hyprland/KDE refresh, `LidDisplayHandler` DPMS).

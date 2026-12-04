@@ -19,7 +19,7 @@
 | --- | ---: | ---: | ---: | --- |
 | `crates/ucc-hardware` | 74 `.rs` | 48 231 | 332 (321 + 11) | `Clock` использует `std::time::Instant` (`traits.rs:758`, `RealClock` L768, Пререквизит P1) |
 | `crates/uccd` | 46 `.rs` | 38 340 | 236 (118 + 118) | Включает 11 доменных модулей `src/backend/` (**13 980 LOC**: `profile_tx` 2 396, `cooling` 2 180, `dbus_impl` 1 909, `charging` 1 698, `lighting_power` 1 500, `cpu` 1 144, `profile_rollback` 1 052, `display_mux` 678, `system_info` 643, `nvml_cache` 574, `profile_readback` 206) + `NvmlPowerCache`; переход на `StateStore`/`HardwareArbiter` — в M16 |
-| `crates/ucc-dbus` | 20 `.rs` | 15 648 | 68 (34 + 34) | 130 D-Bus методов + 7 сигналов + Windows Named Pipe framing |
+| `crates/ucc-dbus` | 20 `.rs` | 15 648 | 68 (34 + 34) | 134 D-Bus методов + 7 сигналов (130 v1.0 + 4 аддитивных M16) + Windows Named Pipe framing |
 | `crates/ucc-config` | 26 `.rs` | 12 223 | 148 (148 + 0) | `settings.json`, бэкапы, миграции |
 | `crates/ucc-lighting` | 17 `.rs` | 10 825 | 80 (80 + 0) | HID `048D:600B/CE00/7001/7000` |
 | `crates/ucc-cli` | 33 `.rs` | 9 661 | 85 (36 + 49) | CLI-клиент |

@@ -221,8 +221,8 @@ fn r23_build_verification_checks_all_workspace_members_including_session_agent()
 
     assert_eq!(
         workspace_members.len(),
-        10,
-        "expected 10 workspace members in root Cargo.toml, got {workspace_members:?}"
+        12,
+        "expected 12 workspace members in root Cargo.toml, got {workspace_members:?}"
     );
 
     let bv_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/build_verification.rs");
