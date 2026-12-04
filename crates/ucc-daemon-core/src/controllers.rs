@@ -138,12 +138,13 @@ impl TelemetryStore {
     /// Publishes a P4 telemetry sample into `StateStore` with stale-commit protection.
     pub fn publish_sample(&self, sample: TelemetrySampleInput) -> TelemetryPatchOutcome {
         let ts = sample.sample_started_at_ns;
-        let tripped_at = self.watchdog_tripped_at_ns.load(Ordering::Acquire);
+        let tripped_ref = &self.watchdog_tripped_at_ns;
         self.state_store.patch_observed(
             ts,
             sample.sampled_committed_gen,
             sample.cancelled,
             move |obs| {
+                let tripped_at = tripped_ref.load(Ordering::Acquire);
                 obs.freshness.last_tick_attempt_ns = Some(ts);
                 let mut cpu_valid = false;
                 let mut gpu_valid = false;
@@ -430,46 +431,50 @@ impl CpuDomainController {
     where
         F: FnOnce() -> Result<(), String> + Send + 'static,
     {
-        let res = self
-            .arbiter
+        let ss = Arc::clone(&self.state_store);
+        self.arbiter
             .execute_sync(
                 HardwareDomain::SysfsCpu,
                 ArbiterPriority::P2Interactive,
                 Some("cpu_policy".to_string()),
                 Duration::from_millis(500),
-                move |_| op(),
-            )
-            .map_err(|e| e.to_string())?;
-
-        match res {
-            Ok(()) => {
-                let (rev, _) = self.state_store.commit_transition(|st| {
-                    st.desired.revisions.cpu_overlay_rev =
-                        st.desired.revisions.cpu_overlay_rev.saturating_add(1);
-                    st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
-                    st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_awake_ns);
-                    st.applied.cpu_status = AppliedDomainStatus::Applied;
-                    if st.observed.domain_health.get("sysfs_cpu") != Some(&HardwareHealth::Poisoned)
-                    {
-                        st.observed
-                            .domain_health
-                            .insert("sysfs_cpu".to_string(), HardwareHealth::Healthy);
+                move |_| match op() {
+                    Ok(()) => {
+                        let (rev, _) = ss.commit_transition(|st| {
+                            st.desired.revisions.cpu_overlay_rev =
+                                st.desired.revisions.cpu_overlay_rev.saturating_add(1);
+                            st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
+                            st.applied.committed_at_ns =
+                                st.applied.committed_at_ns.max(now_awake_ns);
+                            st.applied.cpu_status = AppliedDomainStatus::Applied;
+                            if st.observed.domain_health.get("sysfs_cpu")
+                                != Some(&HardwareHealth::Poisoned)
+                            {
+                                st.observed
+                                    .domain_health
+                                    .insert("sysfs_cpu".to_string(), HardwareHealth::Healthy);
+                            }
+                            st.observed.freshness.last_successful_write_ns = Some(now_awake_ns);
+                        });
+                        Ok(rev)
                     }
-                    st.observed.freshness.last_successful_write_ns = Some(now_awake_ns);
-                });
-                Ok(rev)
-            }
-            Err(err) => {
-                self.state_store.commit_transition(|st| {
-                    st.applied.cpu_status = AppliedDomainStatus::Failed;
-                    st.observed
-                        .domain_health
-                        .insert("sysfs_cpu".to_string(), HardwareHealth::Degraded);
-                    *st.transition_status = TransitionStatus::PartialDegraded;
-                });
-                Err(err)
-            }
-        }
+                    Err(err) => {
+                        ss.commit_transition(|st| {
+                            st.applied.cpu_status = AppliedDomainStatus::Failed;
+                            if st.observed.domain_health.get("sysfs_cpu")
+                                != Some(&HardwareHealth::Poisoned)
+                            {
+                                st.observed
+                                    .domain_health
+                                    .insert("sysfs_cpu".to_string(), HardwareHealth::Degraded);
+                            }
+                            *st.transition_status = TransitionStatus::PartialDegraded;
+                        });
+                        Err(err)
+                    }
+                },
+            )
+            .map_err(|e| e.to_string())?
     }
 }
 

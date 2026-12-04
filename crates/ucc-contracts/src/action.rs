@@ -75,11 +75,23 @@ fn check_value_depth(val: &Value, max_depth: usize, current: usize) -> Result<()
     }
     match val {
         Value::Array(arr) => {
+            if current + 1 > max_depth {
+                return Err(ActionError::non_retryable(
+                    ActionErrorCode::ValidationError,
+                    format!("JSON value nesting depth exceeds maximum {max_depth}"),
+                ));
+            }
             for item in arr {
                 check_value_depth(item, max_depth, current + 1)?;
             }
         }
         Value::Object(map) => {
+            if current + 1 > max_depth {
+                return Err(ActionError::non_retryable(
+                    ActionErrorCode::ValidationError,
+                    format!("JSON value nesting depth exceeds maximum {max_depth}"),
+                ));
+            }
             for v in map.values() {
                 check_value_depth(v, max_depth, current + 1)?;
             }
@@ -500,11 +512,22 @@ impl ActionPayload {
                 }
                 check_value_depth(payload, MAX_ACTION_JSON_DEPTH, 0)?;
             }
-            CoreCommand::RegisterPowerRequest { app_id, ttl_ms, .. } => {
+            CoreCommand::RegisterPowerRequest {
+                app_id,
+                mode,
+                ttl_ms,
+                ..
+            } => {
                 if app_id.is_empty() || app_id.len() > MAX_IDENTIFIER_LEN {
                     return Err(ActionError::non_retryable(
                         ActionErrorCode::ValidationError,
                         "app_id must be 1..=256 bytes",
+                    ));
+                }
+                if mode.is_empty() || mode.len() > MAX_IDENTIFIER_LEN {
+                    return Err(ActionError::non_retryable(
+                        ActionErrorCode::ValidationError,
+                        "mode must be 1..=256 bytes",
                     ));
                 }
                 if let Some(ttl) = ttl_ms {
@@ -1159,10 +1182,13 @@ pub fn fan_profile_value_requires_manage_hardware(val: &Value, depth: usize) -> 
             let has_zero_wc_explicit = ["tableWaterCoolerFan", "waterCoolerFan"]
                 .iter()
                 .any(|k| obj.get(*k).is_some_and(wc_fan_table_has_zero_speed));
-            let both_wc_absent = fan_table_is_absent_or_empty(obj.get("tableWaterCoolerFan"))
-                && fan_table_is_absent_or_empty(obj.get("waterCoolerFan"));
+            let wc_fan_absent_or_empty = if obj.contains_key("tableWaterCoolerFan") {
+                fan_table_is_absent_or_empty(obj.get("tableWaterCoolerFan"))
+            } else {
+                fan_table_is_absent_or_empty(obj.get("waterCoolerFan"))
+            };
             let has_zero_wc = has_zero_wc_explicit
-                || (both_wc_absent
+                || (wc_fan_absent_or_empty
                     && ["tableCPU", "cpu", "tableGPU", "gpu"]
                         .iter()
                         .any(|k| obj.get(*k).is_some_and(wc_fan_table_has_zero_speed)));

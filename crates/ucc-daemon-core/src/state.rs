@@ -522,6 +522,56 @@ impl StateStore {
         (next_rev, next)
     }
 
+    /// Atomically checks `expected_revision` (CAS) under `writer_lock`, runs fallible `mutate`,
+    /// and commits only if `mutate` returns `Ok(T)`. Returns `Err(Ok(actual_rev))` on CAS mismatch
+    /// or `Err(Err(err))` when `mutate` rejects.
+    pub fn try_commit_transition_result<T, E, F>(
+        &self,
+        expected_revision: Option<u64>,
+        mutate: F,
+    ) -> Result<(u64, Arc<StateSnapshot>, T), Result<u64, E>>
+    where
+        F: FnOnce(&mut StateTransition<'_>) -> Result<T, E>,
+    {
+        let _guard = self.writer_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let current = self.inner.load_full();
+        if let Some(expected) = expected_revision {
+            if current.published_revision != expected {
+                return Err(Ok(current.published_revision));
+            }
+        }
+        let mut desired = (*current.desired).clone();
+        let mut applied = (*current.applied).clone();
+        let mut observed = (*current.observed).clone();
+        let mut transition_status = current.transition_status;
+
+        let mut tx = StateTransition {
+            desired: &mut desired,
+            applied: &mut applied,
+            observed: &mut observed,
+            transition_status: &mut transition_status,
+        };
+        let out = mutate(&mut tx).map_err(Err)?;
+
+        observed
+            .freshness
+            .clamp_monotonic_against(&current.observed.freshness);
+
+        let next_rev = current
+            .published_revision
+            .checked_add(1)
+            .expect("StateStore published_revision overflow");
+        let next = Arc::new(StateSnapshot {
+            published_revision: next_rev,
+            desired: Arc::new(desired),
+            applied: Arc::new(applied),
+            observed: Arc::new(observed),
+            transition_status,
+        });
+        self.inner.store(Arc::clone(&next));
+        Ok((next_rev, next, out))
+    }
+
     /// Atomically checks `expected_revision` (CAS) under `writer_lock` and commits `mutate`
     /// only if the current `published_revision` matches. Returns `Err(actual_rev)` on mismatch.
     pub fn try_commit_transition<F>(
@@ -601,6 +651,12 @@ impl StateStore {
         let mut observed = (*current.observed).clone();
 
         patch_sensors(&mut observed);
+        observed.freshness.last_tick_attempt_ns = Some(
+            observed
+                .freshness
+                .last_tick_attempt_ns
+                .map_or(sample_started_at_ns, |v| v.max(sample_started_at_ns)),
+        );
         observed
             .freshness
             .clamp_monotonic_against(&current.observed.freshness);

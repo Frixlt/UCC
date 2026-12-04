@@ -216,7 +216,7 @@ impl ProfileTxEngine {
 
         if req.software_only {
             let persist = persist_fn();
-            return self.finalize_persist(tx_id, &req, Vec::new(), persist, false);
+            return self.finalize_persist(tx_id, &req, Vec::new(), &[], persist, false);
         }
 
         // Phase 1: Capture mandatory baselines (0 hardware writes).
@@ -266,7 +266,9 @@ impl ProfileTxEngine {
         // Phase 3: Apply & readback verification step-by-step.
         let mut failed_reason: Option<String> = None;
         let mut has_unknown_outcome = false;
+        let mut unknown_domain: Option<HardwareDomain> = None;
         let mut journal_write_degraded = false;
+        let mut skipped_indices: Vec<usize> = Vec::new();
 
         for (idx, step) in req.steps.iter().enumerate() {
             if self.latest_profile_gen.load(Ordering::Acquire) > req.generation {
@@ -289,6 +291,7 @@ impl ProfileTxEngine {
             match step.apply() {
                 Ok(StepApplyOutcome::SkippedUnsupported) => {
                     entries[idx].state = WriteState::ConfirmedNotApplied;
+                    skipped_indices.push(idx);
                     if self.journal.append_durable(tx_id, &entries[idx]).is_err() {
                         journal_write_degraded = true;
                     }
@@ -302,13 +305,13 @@ impl ProfileTxEngine {
                                 journal_write_degraded = true;
                             }
                         }
-                        Err(StepError::Timeout(msg)) => {
+                        Err(err @ StepError::ReadbackMismatch { .. }) => {
                             entries[idx].state = WriteState::OutcomeUnknown;
                             if self.journal.append_durable(tx_id, &entries[idx]).is_err() {
                                 journal_write_degraded = true;
                             }
-                            has_unknown_outcome = true;
-                            failed_reason = Some(msg);
+                            // ReadbackMismatch confirms EC is responsive; allow conditional rollback.
+                            failed_reason = Some(err.to_string());
                             break;
                         }
                         Err(err) => {
@@ -316,7 +319,8 @@ impl ProfileTxEngine {
                             if self.journal.append_durable(tx_id, &entries[idx]).is_err() {
                                 journal_write_degraded = true;
                             }
-                            // Readback mismatch means EC is responsive; allow conditional rollback.
+                            has_unknown_outcome = true;
+                            unknown_domain = Some(step.domain());
                             failed_reason = Some(err.to_string());
                             break;
                         }
@@ -328,6 +332,7 @@ impl ProfileTxEngine {
                         journal_write_degraded = true;
                     }
                     has_unknown_outcome = true;
+                    unknown_domain = Some(step.domain());
                     failed_reason = Some(msg);
                     break;
                 }
@@ -348,6 +353,11 @@ impl ProfileTxEngine {
             self.state_store.commit_transition(|st| {
                 st.applied.mode_reapply_pending = true;
                 st.applied.durability_unknown |= journal_write_degraded;
+                if let Some(dom) = unknown_domain {
+                    st.observed
+                        .domain_health
+                        .insert(dom.as_str().to_string(), HardwareHealth::Unknown);
+                }
                 *st.transition_status = TransitionStatus::Unknown;
             });
             return TxExecutionReport {
@@ -393,7 +403,14 @@ impl ProfileTxEngine {
                 format!("persist failed before publish: {reason}"),
                 journal_write_degraded,
             ),
-            other => self.finalize_persist(tx_id, &req, entries, other, journal_write_degraded),
+            other => self.finalize_persist(
+                tx_id,
+                &req,
+                entries,
+                &skipped_indices,
+                other,
+                journal_write_degraded,
+            ),
         }
     }
 
@@ -401,13 +418,34 @@ impl ProfileTxEngine {
         &self,
         tx_id: u64,
         req: &TxRequest,
-        entries: Vec<JournalEntry>,
+        mut entries: Vec<JournalEntry>,
+        skipped_indices: &[usize],
         persist: PersistOutcome,
-        journal_write_degraded: bool,
+        mut journal_write_degraded: bool,
     ) -> TxExecutionReport {
+        let any_hw_applied = !req.software_only
+            && entries
+                .iter()
+                .any(|e| e.state == WriteState::ConfirmedApplied);
+        if matches!(
+            persist,
+            PersistOutcome::Durable | PersistOutcome::AppliedButDurabilityUnknown { .. }
+        ) && any_hw_applied
+        {
+            for &idx in skipped_indices {
+                if let Some(entry) = entries.get_mut(idx) {
+                    entry.target_value = entry.baseline_value.clone();
+                    entry.state = WriteState::ConfirmedApplied;
+                    if self.journal.append_durable(tx_id, entry).is_err() {
+                        journal_write_degraded = true;
+                    }
+                }
+            }
+        }
         match persist {
             PersistOutcome::Durable => {
                 let mut pending = false;
+                let mut dur_unknown = journal_write_degraded;
                 self.state_store.commit_transition(|st| {
                     st.desired.active_profile_id = req.target_profile_id.clone();
                     st.desired.revisions.profile_gen =
@@ -415,13 +453,18 @@ impl ProfileTxEngine {
                     st.applied.committed_gen = st.applied.committed_gen.max(req.generation);
                     st.applied.committed_at_ns = st.applied.committed_at_ns.max(req.now_awake_ns);
                     st.applied.committed_profile_id = Some(req.target_profile_id.clone());
-                    if !req.software_only {
+                    if any_hw_applied {
                         st.applied.mode_reapply_pending = false;
                         st.observed.freshness.last_successful_write_ns = Some(req.now_awake_ns);
                         st.observed.freshness.last_verified_readback_ns = Some(req.now_awake_ns);
                     }
-                    st.applied.durability_unknown = journal_write_degraded;
+                    if req.software_only && st.applied.mode_reapply_pending {
+                        st.applied.durability_unknown |= journal_write_degraded;
+                    } else {
+                        st.applied.durability_unknown = journal_write_degraded;
+                    }
                     pending = st.applied.mode_reapply_pending;
+                    dur_unknown = st.applied.durability_unknown;
                     if !pending {
                         *st.transition_status = TransitionStatus::Converged;
                     }
@@ -430,7 +473,7 @@ impl ProfileTxEngine {
                     tx_id,
                     outcome: TxOutcome::Committed,
                     superseded: false,
-                    durability_unknown: journal_write_degraded,
+                    durability_unknown: dur_unknown,
                     mode_reapply_pending: pending,
                     entries,
                     detail: "committed and durable".to_string(),
@@ -445,7 +488,7 @@ impl ProfileTxEngine {
                     st.applied.committed_gen = st.applied.committed_gen.max(req.generation);
                     st.applied.committed_at_ns = st.applied.committed_at_ns.max(req.now_awake_ns);
                     st.applied.committed_profile_id = Some(req.target_profile_id.clone());
-                    if !req.software_only {
+                    if any_hw_applied {
                         st.applied.mode_reapply_pending = false;
                         st.observed.freshness.last_successful_write_ns = Some(req.now_awake_ns);
                         st.observed.freshness.last_verified_readback_ns = Some(req.now_awake_ns);
@@ -643,16 +686,18 @@ impl ProfileTxEngine {
             }
         }
 
-        if repair_failed {
+        if repair_failed || journal_write_degraded {
             self.state_store.commit_transition(|st| {
-                st.applied.mode_reapply_pending = true;
                 st.applied.durability_unknown |= journal_write_degraded;
-                for dom in &failed_domains {
-                    st.observed
-                        .domain_health
-                        .insert(dom.as_str().to_string(), HardwareHealth::Unknown);
+                if repair_failed {
+                    st.applied.mode_reapply_pending = true;
+                    for dom in &failed_domains {
+                        st.observed
+                            .domain_health
+                            .insert(dom.as_str().to_string(), HardwareHealth::Unknown);
+                    }
+                    *st.transition_status = TransitionStatus::Unknown;
                 }
-                *st.transition_status = TransitionStatus::Unknown;
             });
         }
 

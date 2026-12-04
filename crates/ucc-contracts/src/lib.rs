@@ -295,7 +295,7 @@ mod tests {
         assert!(bad_temp.validate_pre_auth().is_err());
 
         let bad_batch = ActionRequest {
-            id: ActionId::new("core.state_map.set_batch"),
+            id: ActionId::new("core.profile.set_batch_state_map"),
             schema_version: CONTRACT_VERSION,
             idempotency_key: None,
             expected_revision: None,
@@ -305,6 +305,12 @@ mod tests {
             }),
             lease: None,
         };
-        assert!(bad_batch.validate_pre_auth().is_err());
+        let batch_err = bad_batch.validate_pre_auth().unwrap_err();
+        assert!(batch_err.message.contains("SetBatchStateMap"));
+
+        // Key-precedence bypass regression: empty tableWaterCoolerFan + non-zero waterCoolerFan + zero tableCPU
+        assert!(fan_profile_requires_manage_hardware(
+            r#"{"tableWaterCoolerFan":[],"waterCoolerFan":[{"temp":40,"speed":50}],"tableCPU":[{"temp":40,"speed":0}]}"#
+        ));
     }
 }

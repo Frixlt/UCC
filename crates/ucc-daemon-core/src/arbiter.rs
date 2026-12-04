@@ -9,7 +9,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use thiserror::Error;
 use ucc_contracts::OwnershipState;
@@ -326,6 +326,7 @@ pub struct HardwareArbiter {
     epoch: Arc<AtomicU64>,
     p0_latch: Arc<AtomicBool>,
     ownership: Mutex<OwnershipState>,
+    exited_workers: Arc<(Mutex<usize>, Condvar)>,
     executors: BTreeMap<HardwareDomain, DomainExecutor>,
 }
 
@@ -341,6 +342,7 @@ impl HardwareArbiter {
     pub fn new(limits: ArbiterLimits) -> Self {
         let epoch = Arc::new(AtomicU64::new(1));
         let p0_latch = Arc::new(AtomicBool::new(false));
+        let exited_workers = Arc::new((Mutex::new(0usize), Condvar::new()));
         let mut executors = BTreeMap::new();
 
         for domain in HardwareDomain::ALL {
@@ -352,6 +354,7 @@ impl HardwareArbiter {
             let l_clone = Arc::clone(&p0_latch);
             let p0_clone = Arc::clone(&p0_pending);
             let ex_clone = Arc::clone(&exited);
+            let all_ex_clone = Arc::clone(&exited_workers);
             let thread_name = format!("ucc-arb-{}", domain.as_str());
             let handle = thread::Builder::new()
                 .name(thread_name)
@@ -359,10 +362,16 @@ impl HardwareArbiter {
                     CURRENT_WORKER_DOMAIN.with(|c| c.set(Some(domain)));
                     Self::worker_loop(q_clone, e_clone, l_clone, p0_clone);
                     CURRENT_WORKER_DOMAIN.with(|c| c.set(None));
-                    let (ex_lock, ex_cv) = &*ex_clone;
-                    let mut done = ex_lock.lock().unwrap_or_else(|e| e.into_inner());
-                    *done = true;
-                    ex_cv.notify_all();
+                    {
+                        let (ex_lock, ex_cv) = &*ex_clone;
+                        let mut done = ex_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        *done = true;
+                        ex_cv.notify_all();
+                    }
+                    let (cnt_lock, cnt_cv) = &*all_ex_clone;
+                    let mut cnt = cnt_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    *cnt = cnt.saturating_add(1);
+                    cnt_cv.notify_all();
                 })
                 .expect("failed to spawn hardware arbiter worker thread");
 
@@ -382,6 +391,7 @@ impl HardwareArbiter {
             epoch,
             p0_latch,
             ownership: Mutex::new(OwnershipState::Free),
+            exited_workers,
             executors,
         }
     }
@@ -762,21 +772,17 @@ impl HardwareArbiter {
             }
             cvar.notify_all();
         }
-        let deadline = Instant::now() + Duration::from_millis(200);
+        let total = self.executors.len();
+        {
+            let (cnt_lock, cnt_cv) = &*self.exited_workers;
+            let guard = cnt_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = cnt_cv
+                .wait_timeout_while(guard, Duration::from_millis(200), |cnt| *cnt < total)
+                .unwrap_or_else(|e| e.into_inner());
+        }
         for exec in self.executors.values() {
-            let (ex_lock, ex_cv) = &*exec.exited;
-            let ex_guard = ex_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let exited_cleanly = if *ex_guard {
-                true
-            } else if remaining.is_zero() {
-                false
-            } else {
-                let (ex_guard, _) = ex_cv
-                    .wait_timeout_while(ex_guard, remaining, |done| !*done)
-                    .unwrap_or_else(|e| e.into_inner());
-                *ex_guard
-            };
+            let (ex_lock, _) = &*exec.exited;
+            let exited_cleanly = *ex_lock.lock().unwrap_or_else(|e| e.into_inner());
             if exited_cleanly {
                 if let Some(handle) = exec.handle.lock().unwrap_or_else(|e| e.into_inner()).take() {
                     if handle.thread().id() != current_tid {

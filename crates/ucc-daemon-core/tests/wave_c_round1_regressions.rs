@@ -29,13 +29,17 @@ use ucc_daemon_core::tx::{
 struct CountingP0Hw {
     calls: AtomicUsize,
     panic_pwup: bool,
-    delay: Duration,
+    enter_barrier: Option<Arc<Barrier>>,
+    release_barrier: Option<Arc<Barrier>>,
 }
 
 impl P0SafetyHardwarePort for CountingP0Hw {
     fn set_pwup(&self, _enable: bool, _level: u8) -> Result<(), String> {
-        if !self.delay.is_zero() {
-            std::thread::sleep(self.delay);
+        if let Some(ref b) = self.enter_barrier {
+            b.wait();
+        }
+        if let Some(ref b) = self.release_barrier {
+            b.wait();
         }
         self.calls.fetch_add(1, Ordering::AcqRel);
         if self.panic_pwup {
@@ -160,7 +164,8 @@ fn lifecycle_shutdown_from_starting_skips_ec_and_panic_in_pwup_runs_rest() {
     let hw1 = Arc::new(CountingP0Hw {
         calls: AtomicUsize::new(0),
         panic_pwup: false,
-        delay: Duration::ZERO,
+        enter_barrier: None,
+        release_barrier: None,
     });
     let rep1 = lc1.shutdown(Arc::clone(&hw1));
     assert!(rep1.all_ok());
@@ -174,7 +179,8 @@ fn lifecycle_shutdown_from_starting_skips_ec_and_panic_in_pwup_runs_rest() {
     let hw2 = Arc::new(CountingP0Hw {
         calls: AtomicUsize::new(0),
         panic_pwup: true,
-        delay: Duration::ZERO,
+        enter_barrier: None,
+        release_barrier: None,
     });
     let rep2 = lc2.shutdown(Arc::clone(&hw2));
     assert!(!rep2.pwup_ok);
@@ -191,23 +197,30 @@ fn lifecycle_shutdown_from_starting_skips_ec_and_panic_in_pwup_runs_rest() {
         Duration::from_millis(200),
     ));
     lc3.mark_running(false).expect("running");
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
     let hw3 = Arc::new(CountingP0Hw {
         calls: AtomicUsize::new(0),
         panic_pwup: false,
-        delay: Duration::from_millis(30),
+        enter_barrier: Some(Arc::clone(&entered)),
+        release_barrier: Some(Arc::clone(&release)),
     });
-    let b = Arc::new(Barrier::new(2));
     let lc3_t = Arc::clone(&lc3);
     let hw3_t = Arc::clone(&hw3);
-    let b_t = Arc::clone(&b);
-    let t = std::thread::spawn(move || {
-        b_t.wait();
-        lc3_t.suspend(hw3_t)
-    });
-    b.wait();
-    std::thread::sleep(Duration::from_millis(5));
-    let shut_rep = lc3.shutdown(Arc::clone(&hw3));
-    let _ = t.join().expect("join");
+    let t_susp = std::thread::spawn(move || lc3_t.suspend(hw3_t));
+    // Guarantee suspend() is mid-triad inside set_pwup before shutdown() enters!
+    entered.wait();
+    let lc3_s = Arc::clone(&lc3);
+    let hw3_s = Arc::clone(&hw3);
+    let t_shut = std::thread::spawn(move || lc3_s.shutdown(hw3_s));
+    // Wait until shutdown() transitions phase to ShuttingDown, then release suspend's triad.
+    while lc3.phase() != LifecycleState::ShuttingDown {
+        std::thread::yield_now();
+    }
+    release.wait();
+    let susp_rep = t_susp.join().expect("suspend join").expect("suspend ok");
+    let shut_rep = t_shut.join().expect("shutdown join");
+    assert!(susp_rep.all_ok());
     assert!(shut_rep.all_ok());
     assert_eq!(hw3.calls.load(Ordering::Acquire), 3);
     assert_eq!(lc3.phase(), LifecycleState::Stopped);
@@ -217,29 +230,39 @@ fn lifecycle_shutdown_from_starting_skips_ec_and_panic_in_pwup_runs_rest() {
 fn arbiter_shutdown_shared_200ms_budget_with_multiple_wedged_workers() {
     let arb = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
     arb.claim_ownership().expect("claim");
+    let entered = Arc::new(Barrier::new(4));
+    let release = Arc::new(Barrier::new(4));
+    let mut handles = Vec::new();
     for dom in [
         HardwareDomain::SysfsCpu,
         HardwareDomain::Nvml,
         HardwareDomain::HidLighting,
     ] {
         let a = Arc::clone(&arb);
-        std::thread::spawn(move || {
+        let e = Arc::clone(&entered);
+        let r = Arc::clone(&release);
+        handles.push(std::thread::spawn(move || {
             let _ = a.execute_sync(
                 dom,
                 ArbiterPriority::P2Interactive,
                 None,
-                Duration::from_millis(50),
-                |_| {
-                    std::thread::sleep(Duration::from_secs(2));
+                Duration::from_secs(2),
+                move |_| {
+                    e.wait();
+                    r.wait();
                 },
             );
-        });
+        }));
     }
-    std::thread::sleep(Duration::from_millis(20));
+    entered.wait();
     let t0 = Instant::now();
     arb.shutdown_workers();
     // Shared 200ms budget (not 3 * 200ms = 600ms).
     assert!(t0.elapsed() < Duration::from_millis(450));
+    release.wait();
+    for h in handles {
+        h.join().expect("join wedged caller");
+    }
 }
 
 #[test]
@@ -512,11 +535,49 @@ fn telemetry_arm_watchdog_after_resume_stale_p4_and_executor_redaction_and_gates
         ActionOutcome::Rejected(ref e) if e.code == ActionErrorCode::HardwareUnavailable
     ));
 
-    // CoolingController re-checks thermal_safety inside execute_sync (still blocked when SensorInvalid).
+    // CoolingController inner re-check: hold BleCooler worker while Normal, enqueue pump write,
+    // trip SensorInvalid before worker runs it, release worker -> Err and 0 hw_write calls!
+    let ss_cool = Arc::new(StateStore::default());
     let arb_cool = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
     arb_cool.claim_ownership().expect("claim");
-    let cool = CoolingController::new(arb_cool, Arc::clone(&ss));
-    assert!(cool
-        .set_water_cooler_pump_voltage(0, 15_000_000_000, |_| Ok(()))
-        .is_err());
+    let ble_entered = Arc::new(Barrier::new(2));
+    let ble_release = Arc::new(Barrier::new(2));
+    let arb_hold = Arc::clone(&arb_cool);
+    let e_c = Arc::clone(&ble_entered);
+    let r_c = Arc::clone(&ble_release);
+    let ble_blocker = std::thread::spawn(move || {
+        let _ = arb_hold.execute_sync(
+            HardwareDomain::BleCooler,
+            ArbiterPriority::P1ProfileTx,
+            None,
+            Duration::from_secs(2),
+            move |_| {
+                e_c.wait();
+                r_c.wait();
+            },
+        );
+    });
+    ble_entered.wait();
+    let cool = Arc::new(CoolingController::new(
+        Arc::clone(&arb_cool),
+        Arc::clone(&ss_cool),
+    ));
+    let hw_writes = Arc::new(AtomicUsize::new(0));
+    let hw_c = Arc::clone(&hw_writes);
+    let cool_t = Arc::clone(&cool);
+    let pump_thread = std::thread::spawn(move || {
+        cool_t.set_water_cooler_pump_voltage(0, 15_000_000_000, move |_| {
+            hw_c.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        })
+    });
+    // Wait briefly for pump_thread to pass fast check and enqueue, then trip SensorInvalid.
+    std::thread::yield_now();
+    ss_cool.commit_transition(|st| {
+        st.observed.thermal_safety = ThermalSafetyState::SensorInvalid;
+    });
+    ble_release.wait();
+    assert!(pump_thread.join().expect("pump join").is_err());
+    assert_eq!(hw_writes.load(Ordering::Acquire), 0);
+    ble_blocker.join().expect("ble blocker join");
 }

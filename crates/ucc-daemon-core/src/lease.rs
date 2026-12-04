@@ -73,6 +73,8 @@ struct LeaseState {
     next_seq: u64,
     generation: u64,
     leases: BTreeMap<u64, LeaseHandle>,
+    /// Lease IDs granted true `Zone1Core` status (prevents spoofed `internal:*` from consuming core slots).
+    core_lease_ids: BTreeSet<u64>,
     /// Bounded highest revoked generation per `connection_id` preventing resurrection (`ADR-11`).
     revoked_sessions: BTreeMap<String, u64>,
     revoked_order: VecDeque<String>,
@@ -185,7 +187,8 @@ impl LeaseManager {
             st.leases
                 .values()
                 .find(|h| {
-                    h.scope == req.scope
+                    st.core_lease_ids.contains(&h.lease_id) == is_core
+                        && h.scope == req.scope
                         && h.principal == req.principal.quota_key
                         && h.resource == req.resource
                         && h.priority == effective_priority
@@ -201,22 +204,14 @@ impl LeaseManager {
 
         if existing_id.is_none() {
             if is_core {
-                let core_count = st
-                    .leases
-                    .values()
-                    .filter(|h| h.principal.starts_with("internal:"))
-                    .count();
+                let core_count = st.core_lease_ids.len();
                 if core_count >= self.quotas.core_reserved_slots {
                     return Err(LeaseError::GlobalQuotaExceeded {
                         max: self.quotas.core_reserved_slots,
                     });
                 }
             } else {
-                let user_total = st
-                    .leases
-                    .values()
-                    .filter(|h| !h.principal.starts_with("internal:"))
-                    .count();
+                let user_total = st.leases.len().saturating_sub(st.core_lease_ids.len());
                 if user_total >= self.quotas.max_total_leases {
                     return Err(LeaseError::GlobalQuotaExceeded {
                         max: self.quotas.max_total_leases,
@@ -269,6 +264,11 @@ impl LeaseManager {
         };
 
         st.leases.insert(lease_id, handle.clone());
+        if is_core {
+            st.core_lease_ids.insert(lease_id);
+        } else {
+            st.core_lease_ids.remove(&lease_id);
+        }
         st.generation = st.generation.saturating_add(1);
         Ok(handle)
     }
@@ -304,6 +304,7 @@ impl LeaseManager {
             .leases
             .remove(&lease_id)
             .ok_or(LeaseError::NotFound { lease_id })?;
+        st.core_lease_ids.remove(&lease_id);
         st.generation = st.generation.saturating_add(1);
         Ok(removed)
     }
@@ -363,6 +364,9 @@ impl LeaseManager {
     /// Revokes all `SessionBound` leases matching `session` (`connection_id` + `generation <= session.generation`)
     /// and records the bounded revocation watermark to prevent resurrection (`ADR-11`).
     pub fn revoke_session(&self, session: &SessionIdentity) -> Vec<LeaseHandle> {
+        if session.connection_id.is_empty() {
+            return Vec::new();
+        }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if !st.revoked_sessions.contains_key(&session.connection_id) {
             if st.revoked_sessions.len() >= MAX_REVOKED_SESSIONS {
@@ -400,6 +404,7 @@ impl LeaseManager {
         let mut removed = Vec::with_capacity(to_remove.len());
         for id in to_remove {
             if let Some(h) = st.leases.remove(&id) {
+                st.core_lease_ids.remove(&id);
                 removed.push(h);
             }
         }
@@ -430,6 +435,7 @@ impl LeaseManager {
         let mut removed = Vec::with_capacity(to_remove.len());
         for id in to_remove {
             if let Some(h) = st.leases.remove(&id) {
+                st.core_lease_ids.remove(&id);
                 removed.push(h);
             }
         }
@@ -460,6 +466,7 @@ impl LeaseManager {
         let mut removed = Vec::with_capacity(to_remove.len());
         for id in to_remove {
             if let Some(h) = st.leases.remove(&id) {
+                st.core_lease_ids.remove(&id);
                 removed.push(h);
             }
         }
@@ -565,6 +572,7 @@ impl LeaseManager {
         let mut removed = Vec::with_capacity(expired_ids.len());
         for id in expired_ids {
             if let Some(h) = st.leases.remove(&id) {
+                st.core_lease_ids.remove(&id);
                 removed.push(h);
             }
         }

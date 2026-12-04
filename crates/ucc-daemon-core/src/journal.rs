@@ -148,6 +148,12 @@ impl TxJournal {
         }
         let mut file = opts.open(&self.path)?;
         let prev_len = file.metadata()?.len();
+        if prev_len.saturating_add(line.len() as u64) > MAX_JOURNAL_BYTES as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                format!("TxJournal would exceed MAX_JOURNAL_BYTES ({MAX_JOURNAL_BYTES})"),
+            ));
+        }
 
         if let Err(err) = file
             .write_all(line.as_bytes())
@@ -330,8 +336,9 @@ impl TxJournal {
             .path
             .with_extension(format!("tmp.{}", std::process::id()));
         let write_and_rename = || -> io::Result<()> {
+            let _ = fs::remove_file(&tmp_path);
             let mut opts = OpenOptions::new();
-            opts.create(true).write(true).truncate(true);
+            opts.create_new(true).write(true);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt;

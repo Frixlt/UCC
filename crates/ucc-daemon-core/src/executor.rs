@@ -252,13 +252,14 @@ impl ActionExecutor {
             .map(|(k, v)| (k, v.as_str().to_string()))
             .collect();
         let active_lease_count = self.lease_manager.active_count(now_ns);
+        let (ownership, arbiter_epoch) = self.arbiter.ownership_and_epoch();
         GetDiagnosticsResponseDto {
             contract_version: CONTRACT_VERSION,
             lifecycle: snap.observed.lifecycle,
-            ownership: self.arbiter.ownership(),
+            ownership,
             thermal_safety: snap.observed.thermal_safety.as_str().to_string(),
             transition_status: snap.transition_status.as_str().to_string(),
-            arbiter_epoch: self.arbiter.current_epoch(),
+            arbiter_epoch,
             published_revision: snap.published_revision,
             domain_health,
             active_lease_count,
@@ -413,78 +414,113 @@ impl ActionExecutor {
         let expected_rev = env.request.expected_revision;
         let outcome = match env.request.payload {
             ActionPayload::Core(CoreCommand::SetSensorDataCollectionStatus { enabled }) => {
-                match self.state_store.try_commit_transition(expected_rev, |st| {
-                    st.desired.sensor_data_collection = enabled;
-                }) {
-                    Ok((rev, _)) => ActionOutcome::Applied {
+                match self
+                    .state_store
+                    .try_commit_transition_result(expected_rev, |st| {
+                        if is_state_blocked(st.observed.lifecycle, st.observed.ownership) {
+                            return Err(hardware_unavailable_error());
+                        }
+                        st.desired.sensor_data_collection = enabled;
+                        Ok(())
+                    }) {
+                    Ok((rev, _, ())) => ActionOutcome::Applied {
                         generation: rev,
                         data: json!({ "sensor_data_collection": enabled }),
                     },
-                    Err(actual) => stale_rev_outcome(expected_rev.unwrap_or(0), actual),
+                    Err(Ok(actual)) => stale_rev_outcome(expected_rev.unwrap_or(0), actual),
+                    Err(Err(err)) => ActionOutcome::Rejected(err),
                 }
             }
             ActionPayload::Core(CoreCommand::SetModeButtonAction { action }) => {
-                match self.state_store.try_commit_transition(expected_rev, |st| {
-                    st.desired.mode_button_action = action.clone();
-                    st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
-                    st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
-                }) {
-                    Ok((rev, _)) => ActionOutcome::Applied {
+                match self
+                    .state_store
+                    .try_commit_transition_result(expected_rev, |st| {
+                        if is_state_blocked(st.observed.lifecycle, st.observed.ownership) {
+                            return Err(hardware_unavailable_error());
+                        }
+                        st.desired.mode_button_action = action.clone();
+                        st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
+                        st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
+                        Ok(())
+                    }) {
+                    Ok((rev, _, ())) => ActionOutcome::Applied {
                         generation: rev,
                         data: json!({ "mode_button_action": action }),
                     },
-                    Err(actual) => stale_rev_outcome(expected_rev.unwrap_or(0), actual),
+                    Err(Ok(actual)) => stale_rev_outcome(expected_rev.unwrap_or(0), actual),
+                    Err(Err(err)) => ActionOutcome::Rejected(err),
                 }
             }
             ActionPayload::Core(CoreCommand::SetDisplayBrightness { percent }) => {
-                match self.state_store.try_commit_transition(expected_rev, |st| {
-                    st.desired.display_brightness_overlay = Some(percent);
-                    st.desired.revisions.display_gen =
-                        st.desired.revisions.display_gen.saturating_add(1);
-                    st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
-                    st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
-                    st.observed.ec_live.display_brightness = Observation::write_through(
-                        percent,
-                        now_ns,
-                        "write_through",
-                        st.desired.revisions.display_gen,
-                    );
-                }) {
-                    Ok((rev, _)) => ActionOutcome::Applied {
+                match self
+                    .state_store
+                    .try_commit_transition_result(expected_rev, |st| {
+                        if is_state_blocked(st.observed.lifecycle, st.observed.ownership) {
+                            return Err(hardware_unavailable_error());
+                        }
+                        st.desired.display_brightness_overlay = Some(percent);
+                        st.desired.revisions.display_gen =
+                            st.desired.revisions.display_gen.saturating_add(1);
+                        st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
+                        st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
+                        st.observed.ec_live.display_brightness = Observation::write_through(
+                            percent,
+                            now_ns,
+                            "write_through",
+                            st.desired.revisions.display_gen,
+                        );
+                        Ok(())
+                    }) {
+                    Ok((rev, _, ())) => ActionOutcome::Applied {
                         generation: rev,
                         data: json!({ "percent": percent }),
                     },
-                    Err(actual) => stale_rev_outcome(expected_rev.unwrap_or(0), actual),
+                    Err(Ok(actual)) => stale_rev_outcome(expected_rev.unwrap_or(0), actual),
+                    Err(Err(err)) => ActionOutcome::Rejected(err),
                 }
             }
             ActionPayload::Core(CoreCommand::SetWebcam { enabled }) => {
-                match self.state_store.try_commit_transition(expected_rev, |st| {
-                    st.desired.webcam_overlay = Some(enabled);
-                    st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
-                    st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
-                    st.observed.ec_live.webcam_enabled =
-                        Observation::write_through(enabled, now_ns, "write_through", 0);
-                }) {
-                    Ok((rev, _)) => ActionOutcome::Applied {
+                match self
+                    .state_store
+                    .try_commit_transition_result(expected_rev, |st| {
+                        if is_state_blocked(st.observed.lifecycle, st.observed.ownership) {
+                            return Err(hardware_unavailable_error());
+                        }
+                        st.desired.webcam_overlay = Some(enabled);
+                        st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
+                        st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
+                        st.observed.ec_live.webcam_enabled =
+                            Observation::write_through(enabled, now_ns, "write_through", 0);
+                        Ok(())
+                    }) {
+                    Ok((rev, _, ())) => ActionOutcome::Applied {
                         generation: rev,
                         data: json!({ "webcam_enabled": enabled }),
                     },
-                    Err(actual) => stale_rev_outcome(expected_rev.unwrap_or(0), actual),
+                    Err(Ok(actual)) => stale_rev_outcome(expected_rev.unwrap_or(0), actual),
+                    Err(Err(err)) => ActionOutcome::Rejected(err),
                 }
             }
             ActionPayload::Core(CoreCommand::SetFnLockStatus { enabled }) => {
-                match self.state_store.try_commit_transition(expected_rev, |st| {
-                    st.desired.fn_lock_overlay = Some(enabled);
-                    st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
-                    st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
-                    st.observed.ec_live.fn_lock_enabled =
-                        Observation::write_through(enabled, now_ns, "write_through", 0);
-                }) {
-                    Ok((rev, _)) => ActionOutcome::Applied {
+                match self
+                    .state_store
+                    .try_commit_transition_result(expected_rev, |st| {
+                        if is_state_blocked(st.observed.lifecycle, st.observed.ownership) {
+                            return Err(hardware_unavailable_error());
+                        }
+                        st.desired.fn_lock_overlay = Some(enabled);
+                        st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
+                        st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
+                        st.observed.ec_live.fn_lock_enabled =
+                            Observation::write_through(enabled, now_ns, "write_through", 0);
+                        Ok(())
+                    }) {
+                    Ok((rev, _, ())) => ActionOutcome::Applied {
                         generation: rev,
                         data: json!({ "fn_lock_enabled": enabled }),
                     },
-                    Err(actual) => stale_rev_outcome(expected_rev.unwrap_or(0), actual),
+                    Err(Ok(actual)) => stale_rev_outcome(expected_rev.unwrap_or(0), actual),
+                    Err(Err(err)) => ActionOutcome::Rejected(err),
                 }
             }
             ActionPayload::Core(CoreCommand::SetTempProfile { profile_id }) => {
@@ -497,28 +533,6 @@ impl ActionExecutor {
                 let is_hw_key = matches!(env.origin, ActionOrigin::HardwareKey { .. });
                 let priority =
                     LeaseManager::resolve_server_priority(env.auth.trust_zone, is_hw_key);
-                // Pre-check CAS before acquiring/upserting so stale callers never mutate an existing lease.
-                if let Some(exp) = expected_rev {
-                    let cur_rev = self.state_store.load().published_revision;
-                    if cur_rev != exp {
-                        return stale_rev_outcome(exp, cur_rev);
-                    }
-                }
-                let had_existing_lease = self
-                    .lease_manager
-                    .active_leases(now_ns)
-                    .1
-                    .into_iter()
-                    .any(|h| {
-                        h.scope == scope
-                            && h.principal == env.auth.principal.quota_key
-                            && h.resource == LeaseResource::TempProfile
-                            && h.priority == priority
-                            && match scope {
-                                LeaseScope::SessionBound => h.session == env.session,
-                                LeaseScope::ExplicitOrProfileBound => true,
-                            }
-                    });
                 let lease_req = LeaseRequest {
                     resource: LeaseResource::TempProfile,
                     scope,
@@ -530,59 +544,60 @@ impl ActionExecutor {
                     is_active_console: false,
                     payload: json!({ "profile_id": profile_id }),
                 };
-                match self.lease_manager.acquire(lease_req, now_ns) {
-                    Ok(handle) => {
-                        match self.state_store.try_commit_transition(expected_rev, |st| {
-                            st.desired.active_profile_id = profile_id.clone();
-                            st.desired.revisions.profile_gen =
-                                st.desired.revisions.profile_gen.saturating_add(1);
-                            st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
-                            st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
-                            *st.transition_status = TransitionStatus::Converged;
-                        }) {
-                            Ok((rev, _)) => {
-                                self.event_bus.emit_state(SystemEvent::ProfileApplied {
-                                    profile_id,
-                                    keyboard_profile_id: String::new(),
-                                    fan_profile_id: String::new(),
-                                    generation: rev,
-                                });
-                                ActionOutcome::Applied {
-                                    generation: rev,
-                                    data: json!({ "lease_id": handle.lease_id }),
-                                }
-                            }
-                            Err(actual) => {
-                                // Only release on CAS failure if this call newly created the lease (preserve pre-existing upsert).
-                                if !had_existing_lease {
-                                    let _ = self.lease_manager.release_authorized(
-                                        handle.lease_id,
-                                        &env.auth,
-                                        now_ns,
-                                    );
-                                }
-                                stale_rev_outcome(expected_rev.unwrap_or(0), actual)
-                            }
+                match self
+                    .state_store
+                    .try_commit_transition_result(expected_rev, |st| {
+                        if is_state_blocked(st.observed.lifecycle, st.observed.ownership) {
+                            return Err(hardware_unavailable_error());
+                        }
+                        let handle = self
+                            .lease_manager
+                            .acquire(lease_req, now_ns)
+                            .map_err(map_lease_error)?;
+                        st.desired.active_profile_id = profile_id.clone();
+                        st.desired.revisions.profile_gen =
+                            st.desired.revisions.profile_gen.saturating_add(1);
+                        st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
+                        st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
+                        *st.transition_status = TransitionStatus::Converged;
+                        Ok(handle.lease_id)
+                    }) {
+                    Ok((rev, _, lease_id)) => {
+                        self.event_bus.emit_state(SystemEvent::ProfileApplied {
+                            profile_id,
+                            keyboard_profile_id: String::new(),
+                            fan_profile_id: String::new(),
+                            generation: rev,
+                        });
+                        ActionOutcome::Applied {
+                            generation: rev,
+                            data: json!({ "lease_id": lease_id }),
                         }
                     }
-                    Err(e) => ActionOutcome::Rejected(map_lease_error(e)),
+                    Err(Ok(actual)) => stale_rev_outcome(expected_rev.unwrap_or(0), actual),
+                    Err(Err(err)) => ActionOutcome::Rejected(err),
                 }
             }
             ActionPayload::Core(CoreCommand::ClearTempProfile) => {
-                match self.state_store.try_commit_transition(expected_rev, |st| {
-                    st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
-                    st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
-                }) {
-                    Ok((rev, _)) => {
+                match self
+                    .state_store
+                    .try_commit_transition_result(expected_rev, |st| {
+                        if is_state_blocked(st.observed.lifecycle, st.observed.ownership) {
+                            return Err(hardware_unavailable_error());
+                        }
                         let revoked = self
                             .lease_manager
                             .revoke_profile_bound(&LeaseResource::TempProfile);
-                        ActionOutcome::Applied {
-                            generation: rev,
-                            data: json!({ "revoked_count": revoked.len() }),
-                        }
-                    }
-                    Err(actual) => stale_rev_outcome(expected_rev.unwrap_or(0), actual),
+                        st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
+                        st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
+                        Ok(revoked.len())
+                    }) {
+                    Ok((rev, _, revoked_count)) => ActionOutcome::Applied {
+                        generation: rev,
+                        data: json!({ "revoked_count": revoked_count }),
+                    },
+                    Err(Ok(actual)) => stale_rev_outcome(expected_rev.unwrap_or(0), actual),
+                    Err(Err(err)) => ActionOutcome::Rejected(err),
                 }
             }
             ActionPayload::Core(CoreCommand::AcquireLease {
@@ -694,6 +709,27 @@ impl ActionExecutor {
 
         outcome
     }
+}
+
+fn is_state_blocked(lifecycle: LifecycleState, ownership: OwnershipState) -> bool {
+    matches!(
+        lifecycle,
+        LifecycleState::Suspending
+            | LifecycleState::Suspended
+            | LifecycleState::Resuming
+            | LifecycleState::ShuttingDown
+            | LifecycleState::Stopped
+    ) || matches!(
+        ownership,
+        OwnershipState::Fenced(_) | OwnershipState::Revoking(_)
+    )
+}
+
+fn hardware_unavailable_error() -> ActionError {
+    ActionError::retryable(
+        ActionErrorCode::HardwareUnavailable,
+        "daemon is fenced, suspending/stopping, or EC domain is poisoned",
+    )
 }
 
 fn stale_rev_outcome(expected: u64, actual: u64) -> ActionOutcome {
