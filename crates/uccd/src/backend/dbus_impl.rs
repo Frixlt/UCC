@@ -1910,6 +1910,7 @@ impl UccdBackend for LiveUccdBackend {
 
     fn revoke_disconnected_client_fast(&self, sender: &str) {
         if self.record_dbus_client_disconnected(sender) {
+            self.notify_disconnect_reconcile();
             self.notify_power_event();
         }
     }

@@ -626,6 +626,25 @@ impl DaemonRuntime {
             }
         }
 
+        // Subscribe to NameOwnerChanged BEFORE exporting D-Bus objects or acquiring bus names
+        // so any client that acquires a SessionBound lease or power request during startup
+        // cannot disconnect before the bus match rule is installed.
+        let early_noc_stream = match zbus::fdo::DBusProxy::new(&connection).await {
+            Err(err) => {
+                warn!("Failed to create DBusProxy for NameOwnerChanged watcher: {err}");
+                None
+            }
+            Ok(dbus_proxy) => match dbus_proxy.receive_name_owner_changed().await {
+                Err(err) => {
+                    warn!(
+                        "Failed to subscribe to NameOwnerChanged; session lease revocation may be degraded: {err}"
+                    );
+                    None
+                }
+                Ok(stream) => Some(stream),
+            },
+        };
+
         if let Err(err) = register_uccd_service(&connection, Arc::clone(&backend), authorizer).await
         {
             backend.set_activation_pending(false);
@@ -670,6 +689,7 @@ impl DaemonRuntime {
             }
         }
 
+        let mut alt_name_acquired = false;
         if bus_name == ucc_dbus::DBUS_SERVICE {
             tokio::select! {
                 biased;
@@ -679,7 +699,9 @@ impl DaemonRuntime {
                 }
                 alias_res = connection.request_name_with_flags(ucc_dbus::DBUS_SERVICE_ALT, flags) => {
                     match alias_res {
-                        Ok(zbus::fdo::RequestNameReply::PrimaryOwner) => {}
+                        Ok(zbus::fdo::RequestNameReply::PrimaryOwner) => {
+                            alt_name_acquired = true;
+                        }
                         Ok(reply) => {
                             warn!(
                                 "Legacy alias D-Bus name '{}' not acquired as primary owner: {reply:?}",
@@ -711,6 +733,9 @@ impl DaemonRuntime {
                     Err(reason) => {
                         unregister_uccd_paths(&connection).await;
                         let _ = connection.release_name(bus_name.as_str()).await;
+                        if alt_name_acquired {
+                            let _ = connection.release_name(ucc_dbus::DBUS_SERVICE_ALT).await;
+                        }
                         backend.set_activation_pending(false);
                         return Err(zbus::Error::Failure(format!(
                             "Refusing to start on '{bus_name}': predecessor cleanup failed ({reason})"
@@ -755,6 +780,9 @@ impl DaemonRuntime {
                         } else {
                             unregister_uccd_paths(&connection).await;
                             let _ = connection.release_name(bus_name.as_str()).await;
+                            if alt_name_acquired {
+                                let _ = connection.release_name(ucc_dbus::DBUS_SERVICE_ALT).await;
+                            }
                             backend.set_activation_pending(false);
                         }
                         return Err(zbus::Error::Failure(format!(
@@ -800,75 +828,64 @@ impl DaemonRuntime {
             }
         }));
 
-        // Always watch NameOwnerChanged to evict disconnected clients' power requests immediately
-        // and offload any resulting hardware reconciliation away from Tokio (`M8-RECHECK-10`, `M8-LIFE-01`).
-        match zbus::fdo::DBusProxy::new(&connection).await {
-            Err(err) => warn!("Failed to create DBusProxy for NameOwnerChanged watcher: {err}"),
-            Ok(dbus_proxy) => match dbus_proxy.receive_name_owner_changed().await {
-                Err(err) => warn!("Failed to subscribe to NameOwnerChanged; session lease revocation may be degraded: {err}"),
-                Ok(noc_stream) => {
-                let disconnect_notify = Arc::new(tokio::sync::Notify::new());
-                let disconnect_dirty = Arc::new(std::sync::atomic::AtomicBool::new(false));
-
-                let b_disc = Arc::clone(&backend);
-                let notify_rx = Arc::clone(&disconnect_notify);
-                let dirty_rx = Arc::clone(&disconnect_dirty);
-                let mut rx_disc_stop = stop_rx.clone();
-                tasks.push(tokio::spawn(async move {
-                    loop {
-                        tokio::select! {
-                            biased;
-                            _ = rx_disc_stop.changed() => break,
-                            _ = notify_rx.notified() => {
-                                while dirty_rx.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                                    if *rx_disc_stop.borrow() {
-                                        return;
-                                    }
-                                    let b_run = Arc::clone(&b_disc);
-                                    let _ = tokio::time::timeout(
-                                        Duration::from_secs(4),
-                                        run_detached_blocking("uccd-disc-rec", move || {
-                                            if let Some(_g) = b_run.enter_worker_hw_op() {
-                                                b_run.reconcile_power_state(false);
-                                            }
-                                        }),
-                                    )
-                                    .await;
-                                }
-                            }
-                        }
+        // Always run disconnect power reconciler (even when periodic workers are off) so both
+        // NameOwnerChanged and post-offload revoke_disconnected_client_fast reconcile hardware.
+        let disc_pair = backend.disconnect_reconcile_handle();
+        let b_disc = Arc::clone(&backend);
+        let mut rx_disc_stop = stop_rx.clone();
+        tasks.push(tokio::spawn(async move {
+            loop {
+                while disc_pair.0.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    if *rx_disc_stop.borrow() {
+                        return;
                     }
-                }));
-
-                let b_noc = Arc::clone(&backend);
-                let mut rx_noc_stop = stop_rx.clone();
-                tasks.push(tokio::spawn(async move {
-                    let mut noc_stream = std::pin::pin!(noc_stream);
-                    loop {
-                        tokio::select! {
-                            biased;
-                            _ = rx_noc_stop.changed() => break,
-                            maybe_msg = std::future::poll_fn(|cx| noc_stream.as_mut().poll_next(cx)) => {
-                                let Some(msg) = maybe_msg else { break; };
-                                if let Ok(args) = msg.args() {
-                                    let name = args.name.as_str();
-                                    let old_owner = args.old_owner.as_ref().map(|s| s.as_str()).unwrap_or("");
-                                    let new_owner = args.new_owner.as_ref().map(|s| s.as_str()).unwrap_or("");
-                                    if name.starts_with(':')
-                                        && name == old_owner
-                                        && new_owner.is_empty()
-                                        && b_noc.record_dbus_client_disconnected(old_owner)
-                                    {
-                                        disconnect_dirty.store(true, std::sync::atomic::Ordering::SeqCst);
-                                        disconnect_notify.notify_one();
-                                    }
-                                }
+                    let b_run = Arc::clone(&b_disc);
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(4),
+                        run_detached_blocking("uccd-disc-rec", move || {
+                            if let Some(_g) = b_run.enter_worker_hw_op() {
+                                b_run.reconcile_power_state(false);
                             }
-                        }
-                    }
-                }));
+                        }),
+                    )
+                    .await;
+                }
+                tokio::select! {
+                    biased;
+                    _ = rx_disc_stop.changed() => break,
+                    _ = disc_pair.1.notified() => {}
                 }
             }
+        }));
+
+        // Drain the NameOwnerChanged stream subscribed before object export (`M8-RECHECK-10`, `M8-LIFE-01`).
+        if let Some(noc_stream) = early_noc_stream {
+            let b_noc = Arc::clone(&backend);
+            let mut rx_noc_stop = stop_rx.clone();
+            tasks.push(tokio::spawn(async move {
+                let mut noc_stream = std::pin::pin!(noc_stream);
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = rx_noc_stop.changed() => break,
+                        maybe_msg = std::future::poll_fn(|cx| noc_stream.as_mut().poll_next(cx)) => {
+                            let Some(msg) = maybe_msg else { break; };
+                            if let Ok(args) = msg.args() {
+                                let name = args.name.as_str();
+                                let old_owner = args.old_owner.as_ref().map(|s| s.as_str()).unwrap_or("");
+                                let new_owner = args.new_owner.as_ref().map(|s| s.as_str()).unwrap_or("");
+                                if name.starts_with(':')
+                                    && name == old_owner
+                                    && new_owner.is_empty()
+                                    && b_noc.record_dbus_client_disconnected(old_owner)
+                                {
+                                    b_noc.notify_disconnect_reconcile();
+                                }
+                            }
+                        }
+                    }
+                }
+            }));
         }
 
         #[cfg(target_os = "linux")]
@@ -1734,8 +1751,8 @@ impl DaemonRuntime {
             if self.bus_name == ucc_dbus::DBUS_SERVICE {
                 let alt_deadline =
                     (tokio::time::Instant::from_std(ucc_hardware::traits::RealClock.now())
-                        + Duration::from_secs(1))
-                    .min(deadline);
+                        + dbus_step_budget)
+                        .min(deadline);
                 let _ = tokio::time::timeout_at(
                     alt_deadline,
                     self.connection.release_name(ucc_dbus::DBUS_SERVICE_ALT),

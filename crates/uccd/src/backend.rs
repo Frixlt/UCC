@@ -543,6 +543,7 @@ pub struct LiveUccdBackend {
     pub(super) lightbar_wake: Arc<(Mutex<u64>, Condvar)>,
     pub(super) telemetry_wake: Arc<(Mutex<u64>, Condvar)>,
     pub(super) power_wake: Arc<(Mutex<u64>, Condvar)>,
+    pub(super) disconnect_reconcile: Arc<(AtomicBool, tokio::sync::Notify)>,
     pub(super) power_supply_dir_cache: Mutex<PowerSupplyDirCache>,
     pub(super) lid_closed: AtomicBool,
     pub(super) lid_saved_keyboard_states: Mutex<Option<Vec<ucc_core::KeyboardBacklightState>>>,
@@ -857,6 +858,7 @@ impl LiveUccdBackend {
             lightbar_wake: Arc::new((Mutex::new(0), Condvar::new())),
             telemetry_wake: Arc::new((Mutex::new(0), Condvar::new())),
             power_wake: Arc::new((Mutex::new(0), Condvar::new())),
+            disconnect_reconcile: Arc::new((AtomicBool::new(false), tokio::sync::Notify::new())),
             power_supply_dir_cache: Mutex::new((0, None)),
             lid_closed: AtomicBool::new(false),
             lid_saved_keyboard_states: Mutex::new(None),
@@ -1729,6 +1731,18 @@ impl LiveUccdBackend {
         let mut seq = self.lock_mutex(lock);
         *seq = seq.wrapping_add(1);
         cvar.notify_all();
+    }
+
+    /// Schedules an asynchronous disconnect power reconciliation on `uccd-disc-rec`
+    /// even when periodic background workers (`spawn_workers == false`) are disabled.
+    pub fn notify_disconnect_reconcile(&self) {
+        self.disconnect_reconcile.0.store(true, Ordering::SeqCst);
+        self.disconnect_reconcile.1.notify_one();
+    }
+
+    /// Returns the shared `(dirty_flag, notify)` pair watched by `uccd-disc-rec`.
+    pub fn disconnect_reconcile_handle(&self) -> Arc<(AtomicBool, tokio::sync::Notify)> {
+        Arc::clone(&self.disconnect_reconcile)
     }
 
     pub fn is_shutting_down(&self) -> bool {
