@@ -14,6 +14,29 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: Detect changed paths
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      pkgbuild_sha_only: ${{ steps.detect.outputs.pkgbuild_sha_only }}
+    steps:
+      - name: Checkout PR merge commit for diff inspection
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 2
+      - name: Detect PKGBUILD _release_sha256-only PR
+        id: detect
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "pkgbuild_sha_only=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          python3 scripts/check_pkgbuild_sha_only.py \
+            --event-name "${{ github.event_name }}" \
+            --github-output "$GITHUB_OUTPUT"
+
   linux-contract-tests:
     name: Linux Windows-seam contract tests
     if: github.event_name == 'workflow_dispatch'
@@ -41,42 +64,60 @@ jobs:
 
   windows-gnu-cross-check:
     name: Cross-check (x86_64-pc-windows-gnu)
+    needs: [changes]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Skip heavy checks for PKGBUILD _release_sha256-only PR
+        if: needs.changes.outputs.pkgbuild_sha_only == 'true'
+        run: echo "Only PKGBUILD _release_sha256 changed; validated by docs-hygiene (bash -n & shellcheck)."
+      - if: needs.changes.outputs.pkgbuild_sha_only != 'true'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Install Rust toolchain
+        if: needs.changes.outputs.pkgbuild_sha_only != 'true'
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: "1.99.1"
           targets: x86_64-pc-windows-gnu
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - if: needs.changes.outputs.pkgbuild_sha_only != 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: win-gnu-cross
       # Restricted to currently Windows-clean crates; ucc-hardware (and ucc-lighting/uccd
       # via ucc-hardware) still has unconditional Unix modules in crates/ucc-hardware/src/lib.rs.
       - name: Cross-check portable crates for Windows GNU
+        if: needs.changes.outputs.pkgbuild_sha_only != 'true'
         run: cargo check -p ucc-core -p ucc-config -p ucc-dbus --target x86_64-pc-windows-gnu --locked
 
   windows-msvc-check:
     name: Native Windows MSVC clippy & tests (x86_64-pc-windows-msvc)
+    needs: [changes]
     runs-on: windows-2022
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Skip heavy checks for PKGBUILD _release_sha256-only PR
+        if: needs.changes.outputs.pkgbuild_sha_only == 'true'
+        shell: bash
+        run: echo "Only PKGBUILD _release_sha256 changed; validated by docs-hygiene (bash -n & shellcheck)."
+      - if: needs.changes.outputs.pkgbuild_sha_only != 'true'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: Install Rust toolchain
+        if: needs.changes.outputs.pkgbuild_sha_only != 'true'
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: "1.99.1"
           targets: x86_64-pc-windows-msvc
           components: clippy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - if: needs.changes.outputs.pkgbuild_sha_only != 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: win-msvc-native
       # Restricted to currently Windows-clean crates; ucc-hardware (and ucc-lighting/uccd
       # via ucc-hardware) still has unconditional Unix modules in crates/ucc-hardware/src/lib.rs.
       - name: Clippy on Windows MSVC
+        if: needs.changes.outputs.pkgbuild_sha_only != 'true'
         shell: bash
         run: cargo clippy -p ucc-core -p ucc-config -p ucc-dbus --all-targets --target x86_64-pc-windows-msvc --locked -- -D warnings
       - name: Test portable crates on Windows MSVC
+        if: needs.changes.outputs.pkgbuild_sha_only != 'true'
         run: cargo test -p ucc-core -p ucc-config -p ucc-dbus --target x86_64-pc-windows-msvc --locked --no-fail-fast

@@ -277,7 +277,7 @@ jobs:
       - name: Sync PKGBUILD _release_sha256 on main via PR
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.RELEASE_PR_TOKEN || github.token }}
         run: |
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME#v}"
@@ -310,15 +310,24 @@ jobs:
           git commit -m "chore(pkgbuild): update _release_sha256 for v${VERSION}"
           git push --force-with-lease origin "HEAD:refs/heads/$BRANCH"
 
-          if gh pr list --base main --head "$BRANCH" --state open --json number --jq '.[0].number' | grep -q '[0-9]'; then
-            echo "Updated existing PR for ${BRANCH}"
+          PR_NUM="$(gh pr list --base main --head "$BRANCH" --state open --json number --jq '.[0].number')"
+          if [ -n "$PR_NUM" ]; then
+            echo "Updated existing PR #${PR_NUM} for ${BRANCH}"
           else
-            if ! gh pr create \
+            if gh pr create \
               --base main \
               --head "$BRANCH" \
               --title "chore(pkgbuild): update _release_sha256 for v${VERSION}" \
               --body "Automated update of \`_release_sha256\` in \`PKGBUILD\` to match published \`ucc-${VERSION}.tar.gz\` (\`${SHA256}\`)."; then
+              PR_NUM="$(gh pr list --base main --head "$BRANCH" --state open --json number --jq '.[0].number')"
+            else
               echo "::warning::Could not create PR automatically (enable 'Allow GitHub Actions to create and approve pull requests' in repository Settings -> Actions -> General). Branch ${BRANCH} was pushed; open PR manually: https://github.com/${GITHUB_REPOSITORY}/compare/main...${BRANCH}"
+            fi
+          fi
+
+          if [ -n "$PR_NUM" ]; then
+            if ! gh pr merge "$PR_NUM" --auto --squash --delete-branch; then
+              echo "::warning::Could not enable auto-merge on PR #${PR_NUM}; verify 'Allow auto-merge' is enabled in repository settings."
             fi
           fi
 
