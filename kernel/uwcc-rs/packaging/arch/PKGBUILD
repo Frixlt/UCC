@@ -9,16 +9,31 @@ pkgdesc="Rust-for-Linux DKMS driver for Uniwill INOU0000 EC, WMI events, and D3c
 arch=('x86_64')
 url="https://github.com/Frixlt/UCC"
 license=('GPL-2.0-only')
-depends=('dkms')
+depends=('dkms' 'rust' 'rust-bindgen')
+optdepends=(
+	'clang: required when building for CONFIG_CC_IS_CLANG=y kernels'
+	'lld: required when building for CONFIG_CC_IS_CLANG=y kernels'
+)
 conflicts=('tuxedo-drivers' 'tuxedo-drivers-dkms' 'tuxedo-drivers-mechrevo-dkms' 'tuxedo-drivers-mechrevo-cachyos')
 provides=('uwcc-driver')
 install=uwcc-dkms.install
-source=()
-sha256sums=()
+if [[ -n "${UCC_SOURCE_DIR:-}" ]]; then
+	source=()
+	sha256sums=()
+else
+	source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
+	sha256sums=('SKIP')
+fi
 
 package() {
 	local _srcroot
-	_srcroot="$(cd "${startdir}/../.." && pwd)"
+	if [[ -n "${UCC_SOURCE_DIR:-}" ]]; then
+		_srcroot="$(cd "${UCC_SOURCE_DIR}" && pwd)"
+	elif [[ -d "${srcdir}/UCC-${pkgver}/kernel/uwcc-rs" ]]; then
+		_srcroot="${srcdir}/UCC-${pkgver}/kernel/uwcc-rs"
+	else
+		_srcroot="$(cd "${startdir}/../.." && pwd)"
+	fi
 	local _dkms_dir="${pkgdir}/usr/src/uwcc-rs-${_dkms_ver}"
 
 	install -dm755 "${_dkms_dir}/include/uapi"

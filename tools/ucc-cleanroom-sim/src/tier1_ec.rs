@@ -193,6 +193,8 @@ pub struct Tier1EcModel {
     last_boot_ns: Option<u64>,
     ramfan_cpu_step: usize,
     ramfan_gpu_step: usize,
+    pending_ramfan_magic_0: bool,
+    pending_ramfan_magic_1: bool,
     thermal_override_active: bool,
     thermal_override_c: u8,
     thermal_release_c: u8,
@@ -230,6 +232,8 @@ impl Tier1EcModel {
             last_boot_ns: None,
             ramfan_cpu_step: 0,
             ramfan_gpu_step: 0,
+            pending_ramfan_magic_0: false,
+            pending_ramfan_magic_1: false,
             thermal_override_active: false,
             thermal_override_c: DEFAULT_THERMAL_OVERRIDE_C,
             thermal_release_c: DEFAULT_THERMAL_RELEASE_C,
@@ -357,29 +361,30 @@ impl Tier1EcModel {
         };
 
         // Check whether this write completes the `[0x0F5D=0xFD, 0x0F5E=0xC9, 0x0F5F=1..=7]`
-        // factory RamFan table reload handshake (in either write order).
+        // factory RamFan table reload handshake (in any of the 6 write orders, without
+        // poisoning live XRAM gpu.duty_raw[13..=14] with > 200 magic bytes).
         let completes_factory_reload = matches!(
             addr,
             ec_reg::RAMFAN_FACTORY_MAGIC_0
                 | ec_reg::RAMFAN_FACTORY_MAGIC_1
                 | ec_reg::RAMFAN_FACTORY_TRIGGER
         ) && {
-            let m0 = if addr == ec_reg::RAMFAN_FACTORY_MAGIC_0 {
-                effective_next
+            let m0_ready = if addr == ec_reg::RAMFAN_FACTORY_MAGIC_0 {
+                effective_next == 0xFD
             } else {
-                self.read_reg_unchecked(ec_reg::RAMFAN_FACTORY_MAGIC_0)
+                self.pending_ramfan_magic_0
             };
-            let m1 = if addr == ec_reg::RAMFAN_FACTORY_MAGIC_1 {
-                effective_next
+            let m1_ready = if addr == ec_reg::RAMFAN_FACTORY_MAGIC_1 {
+                effective_next == 0xC9
             } else {
-                self.read_reg_unchecked(ec_reg::RAMFAN_FACTORY_MAGIC_1)
+                self.pending_ramfan_magic_1
             };
             let trig = if addr == ec_reg::RAMFAN_FACTORY_TRIGGER {
                 effective_next
             } else {
                 self.read_reg_unchecked(ec_reg::RAMFAN_FACTORY_TRIGGER)
             };
-            m0 == 0xFD && m1 == 0xC9 && (1..=7).contains(&trig)
+            m0_ready && m1_ready && (1..=7).contains(&trig)
         };
 
         // Validate full candidate RamFan table on live edits while 0x07C6 BIT(2) is latched
@@ -413,10 +418,17 @@ impl Tier1EcModel {
             self.read_ramfan_table_from_xram().validate()?;
         }
 
-        let _ = self
-            .xram
-            .write(addr, effective_next)
-            .map_err(|_| EcModelError::XramOutOfBounds { addr })?;
+        if addr == ec_reg::RAMFAN_FACTORY_MAGIC_0 {
+            self.pending_ramfan_magic_0 = effective_next == 0xFD;
+        } else if addr == ec_reg::RAMFAN_FACTORY_MAGIC_1 {
+            self.pending_ramfan_magic_1 = effective_next == 0xC9;
+        }
+        if !is_factory_magic {
+            let _ = self
+                .xram
+                .write(addr, effective_next)
+                .map_err(|_| EcModelError::XramOutOfBounds { addr })?;
+        }
         self.last_boot_ns = Some(boot_ns);
 
         let mut events = Vec::new();
@@ -449,7 +461,21 @@ impl Tier1EcModel {
                     },
                 });
             }
-        } else if !completes_factory_reload && effective_next != cur {
+        } else if addr == ec_reg::CTGP_DB_CTRL && (effective_next & ec_bits::DB_APPLY_BIT) != 0 {
+            // EC self-clears DB_APPLY_BIT (BIT(0)) in XRAM after latching Dynamic Boost.
+            let final_val = effective_next & !ec_bits::DB_APPLY_BIT;
+            let _ = self.xram.write(addr, final_val);
+            if final_val != cur {
+                events.push(TimestampedActuatorEvent {
+                    boot_ns,
+                    change: ActuatorChange::XramWrite {
+                        addr,
+                        old_value: cur,
+                        new_value: final_val,
+                    },
+                });
+            }
+        } else if !completes_factory_reload && !is_factory_magic && effective_next != cur {
             events.push(TimestampedActuatorEvent {
                 boot_ns,
                 change: ActuatorChange::XramWrite {
@@ -462,6 +488,8 @@ impl Tier1EcModel {
 
         // Side-effects of specific register writes.
         if completes_factory_reload {
+            self.pending_ramfan_magic_0 = false;
+            self.pending_ramfan_magic_1 = false;
             self.write_ramfan_table_internal(&RamFanTable::default())?;
             self.ramfan_cpu_step = 0;
             self.ramfan_gpu_step = 0;
@@ -515,7 +543,9 @@ impl Tier1EcModel {
                     }
                 }
                 ec_reg::FAN_MANUAL_MODE | ec_reg::AP_OEM_6 => {
-                    if addr == ec_reg::AP_OEM_6 && (effective_next & ec_bits::RAMFAN_LATCH_BIT) != 0
+                    if addr == ec_reg::AP_OEM_6
+                        && (cur & ec_bits::RAMFAN_LATCH_BIT) == 0
+                        && (effective_next & ec_bits::RAMFAN_LATCH_BIT) != 0
                     {
                         self.ramfan_cpu_step = 0;
                         self.ramfan_gpu_step = 0;
@@ -599,7 +629,7 @@ impl Tier1EcModel {
         // fan duties are computed once against the fresh (cpu_temp_c, gpu_temp_c) instead
         // of transiently applying stale/zero temperatures.
         let ap6_cur = self.read_reg_unchecked(ec_reg::AP_OEM_6);
-        let ap6_next = ap6_cur & !ec_bits::RAMFAN_LATCH_BIT;
+        let ap6_next = ap6_cur & !ec_bits::AP_OEM_6_MASK;
         if ap6_next != ap6_cur {
             let _ = self.xram.write(ec_reg::AP_OEM_6, ap6_next);
             evs.push(TimestampedActuatorEvent {
@@ -614,9 +644,9 @@ impl Tier1EcModel {
 
         let fm_cur = self.read_reg_unchecked(ec_reg::FAN_MANUAL_MODE);
         let fm_next = if self.thermal_override_active {
-            (fm_cur & !ec_bits::FAN_UFME_BIT) | ec_bits::FAN_BOOST_BIT
+            (fm_cur & !ec_bits::FAN_MANUAL_MASK) | ec_bits::FAN_BOOST_BIT
         } else {
-            fm_cur & !(ec_bits::FAN_UFME_BIT | ec_bits::FAN_BOOST_BIT)
+            fm_cur & !ec_bits::FAN_MANUAL_MASK
         };
         if fm_next != fm_cur {
             let _ = self.xram.write(ec_reg::FAN_MANUAL_MODE, fm_next);

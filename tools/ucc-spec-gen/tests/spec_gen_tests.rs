@@ -20,7 +20,8 @@ mod kernel_validation;
 
 #[rustfmt::skip]
 #[path = "../../../kernel/uwcc-rs/src/validation_gen.rs"]
-mod kernel_validation_gen;
+mod validation_gen;
+use validation_gen as kernel_validation_gen;
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))

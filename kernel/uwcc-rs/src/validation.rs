@@ -3,41 +3,13 @@
 //!
 //! Shared between the `uwcc-rs` kernel module and host-side unit tests.
 
-/// Maximum payload length for `UWCC_IOC_SMRW` (matches `UWCC_SMRW_MAX_LEN`).
-pub(crate) const UWCC_SMRW_MAX_LEN: u16 = 64;
-
-/// Maximum addressable byte size of the Uniwill SMRW factory limits table (8-bit REOF offset).
-pub(crate) const UWCC_SMRW_TABLE_LIMIT: u16 = 0x0100;
-
-/// Maximum allowed `PWUP` boost level (3-bit `0x07C7 BIT(4..2)` field).
-pub(crate) const UWCC_PWUP_MAX_LEVEL: u32 = 7;
-
-/// `UWCC_IOC_GPU_POWER` op: NVIDIA NPCF Base TGP (`PWBT`).
-pub(crate) const UWCC_GPU_POWER_OP_BASE_TGP: u32 = 1;
-
-/// `UWCC_IOC_GPU_POWER` op: NVIDIA NPCF Dynamic Boost (`PWDB`).
-pub(crate) const UWCC_GPU_POWER_OP_DYNAMIC_BOOST: u32 = 2;
-
-/// Maximum permitted `PWBT` value in `1/8 W` units (`300 W * 8 = 2400`, matches `NPCF.ACBT`).
-pub(crate) const UWCC_PWBT_MAX_WATTS: u32 = 2400;
-
-/// Maximum permitted `PWDB` value in `1/8 W` units (`100 W * 8 = 800`, matches `NPCF.AMAT`).
-pub(crate) const UWCC_PWDB_MAX_WATTS: u32 = 800;
-
-/// Maximum raw PWM duty value for IT5571 hardware `DCR2`/`DCR7` (`0x1804`/`0x1809`, `CTR = 200`).
-pub(crate) const UWCC_FAN_DUTY_MAX_RAW: u8 = 200;
-
-/// Minimum valid BIOS MUX boot mode (`MXDM`).
-pub(crate) const UWCC_MUX_MODE_MIN: u32 = 1;
-
-/// Maximum valid BIOS MUX boot mode (`MXDM`).
-pub(crate) const UWCC_MUX_MODE_MAX: u32 = 4;
-
-/// Minimum readable Uniwill EC register address.
-pub(crate) const EC_READ_ADDR_MIN: u16 = 0x0400;
-
-/// Maximum readable Uniwill EC register address.
-pub(crate) const EC_READ_ADDR_MAX: u16 = 0x18FF;
+pub(crate) use super::validation_gen::{
+    EC_READ_ADDR_MAX, EC_READ_ADDR_MIN, UWCC_DEADMAN_DEFAULT_MS, UWCC_DEADMAN_MAX_GEN_JUMP,
+    UWCC_DEADMAN_MAX_MS, UWCC_DEADMAN_MIN_MS, UWCC_FAN_DUTY_MAX_RAW, UWCC_GPU_POWER_OP_BASE_TGP,
+    UWCC_GPU_POWER_OP_DYNAMIC_BOOST, UWCC_HB_CLAIM, UWCC_MUX_MODE_MAX, UWCC_MUX_MODE_MIN,
+    UWCC_PWBT_MAX_WATTS, UWCC_PWDB_MAX_WATTS, UWCC_PWUP_MAX_LEVEL, UWCC_SMRW_MAX_LEN,
+    UWCC_SMRW_TABLE_LIMIT,
+};
 
 /// Validation error returned before any ACPI/EC call is dispatched.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -71,119 +43,25 @@ impl ValidationError {
 /// Returns `true` if `addr` is within the readable Uniwill EC register space.
 #[inline]
 pub(crate) const fn is_valid_ec_read_addr(addr: u16) -> bool {
-    addr >= EC_READ_ADDR_MIN && addr <= EC_READ_ADDR_MAX
+    super::validation_gen::is_valid_ec_read_addr_gen(addr)
 }
 
 /// Returns `true` if `addr` is on the explicit allowlist of safe writable EC registers.
-///
-/// Read-only sensor registers (`0x043E` CPU temp, `0x044F` GPU temp,
-/// `0x0464`/`0x0465` and `0x046C`/`0x046D` tachometer RPM), read-only chassis
-/// identity (`0x0740` `EC_ADDR_PROJECT_ID`), dangerous VRM/BIOS/OEM registers
-/// (`0x0753`, `0x0762`, `0x07A4`, `0x07A5`), read-only PWM readback (`0x075B`/`0x075C`),
-/// read-only capability masks (`0x0765`/`0x0766`), read-only ROMID (`0x0770..=0x077D`),
-/// low firmware/BIOS registers (`< 0x0400`), and unmapped regions are strictly rejected.
 #[inline]
 pub(crate) const fn is_valid_ec_write_addr(addr: u16) -> bool {
-    match addr {
-        // Uniwill 0x1A EC activation / Custom mode init (0x0706 CUSTOM_MODE, 0x0708..=0x0709)
-        0x0706 | 0x0708 | 0x0709 => true,
-        // Uniwill 0x1A Custom power mode control (0x0726) & CUME enable (0x0727);
-        // kernel enforces atomic RMW masks via `ec_write_mask()`.
-        0x0726 | 0x0727 => true,
-        // AP_OEM manual control latch (0x0741) & cTGP/DB controls (0x0743..=0x0746, incl. DB_MAX_TGP)
-        0x0741 | 0x0743..=0x0746 => true,
-        // Lightbar AC control & RGB registers (0x0748..=0x074B) and Fn Lock (0x074E, RMW BIT(4))
-        0x0748..=0x074B | 0x074E => true,
-        // Manual fan mode / perf controls (0x0751, 0x0752); excludes dangerous 0x0753 (VRM limit)
-        // and read-only PWM 0x075B/0x075C
-        0x0751 | 0x0752 => true,
-        // USB sleep charging / trigger clear (0x0767) and lid logo RGB (0x0769..=0x076B);
-        // excludes dangerous 0x0762 and read-only 0x0765/0x0766 (SUPPORT_1/2) & 0x0768 (SWITCH_STATUS)
-        0x0767 | 0x0769..=0x076B => true,
-        // Upstream Uniwill TDP limits (0x0783 PL1, 0x0784 PL2, 0x0785 PL4), TCC/fan default (0x0786),
-        // FAN_SWITCH_SPEED (0x0787), and lid logo EC commit trigger (0x078C);
-        // excludes read-only ROMID (0x0770..=0x077D)
-        0x0783..=0x0787 | 0x078C => true,
-        // Battery mode (0x07A6), lid logo brightness (0x07AB), OEM byte 5 (0x07C5),
-        // AP_OEM_6 (0x07C6 fan curve latch), and liquid-cooler status (0x07C7);
-        // excludes dangerous 0x07A4 (RO BIOS) and 0x07A5 (OEM_3)
-        0x07A6 | 0x07AB | 0x07C5..=0x07C7 => true,
-        // Battery charge threshold (0x07B9 CHARGE_CTRL), priority (0x07CC CHARGE_PRIO),
-        // and lower charge threshold (0x07D0 CHARGE_LIMIT_DOWN)
-        0x07B9 | 0x07CC | 0x07D0 => true,
-        // Battery-mode lightbar control & RGB registers (0x07E2..=0x07E5) and
-        // AC-replug shadow of CUME (0x07E8, RMW BIT(5) = 0x20)
-        0x07E2..=0x07E5 | 0x07E8 => true,
-        // RamFan 1.5 96-byte 16-point CPU/GPU curve tables + factory table handshake (0x0F5D..=0x0F5F)
-        0x0F00..=0x0F5F => true,
-        // Legacy Uniwill CPU/GPU fan duty registers
-        0x1804 | 0x1809 => true,
-        _ => false,
-    }
+    super::validation_gen::is_valid_ec_write_addr_gen(addr)
 }
 
-/// Returns the kernel-enforced atomic RMW write bitmask for EC register `addr`.
-///
-/// Only bits set to `1` in the returned mask may be modified by userspace writes;
-/// all `0` bits are strictly preserved via atomic read-modify-write under `uwcc_ec_lock`.
-/// Returns `0x00` for addresses outside the write allowlist.
+/// Returns the permitted write bitmask for `addr` (delegated to SSOT `validation_gen`).
 #[inline]
 pub(crate) const fn ec_write_mask(addr: u16) -> u8 {
-    match addr {
-        // ONLY BIT(7) Custom mode + BIT(3) AC auto-boot; preserve bits 4..6 thermal protection.
-        0x0726 => 0x88,
-        // ONLY BIT(6) CUME; strictly preserve BIT(7) PL4D and all other bits.
-        0x0727 => 0x40,
-        // BIT(0) AP_EXIST, BIT(2) activation ACK, BIT(3) reactive kbd; preserve BIT(5) FAN_ABNORMAL.
-        0x0741 => 0x0D,
-        // ONLY BIT(2..0) cTGP/DB enable flags.
-        0x0743 => 0x07,
-        // ONLY BIT(4) Fn Lock.
-        0x074E => 0x10,
-        // ONLY BIT(7..4) (UFME/BOOST/HIGH/TBME); preserve BIT(3..0) against concurrent EC RMW.
-        0x0751 => 0xF0,
-        // ONLY BIT(4) USB Sleep Charging + BIT(0) WinLock trigger; preserve active EC trigger flags BIT(7,5,3,2,1).
-        0x0767 => 0x11,
-        // ONLY BIT(4) lid logo commit trigger; preserve BIT(7..5) level/mode and BIT(3..0) EC status flags.
-        0x078C => 0x10,
-        // ONLY BIT(5..4) battery charging profile (0x00/0x10/0x20); preserve BIT(6) EC inhibit,
-        // BIT(3), BIT(1), and BIT(0) SCI 0xB0 trigger on N133MRO62.
-        0x07A6 => 0x30,
-        // BIT(7..5) lid logo brightness + BIT(0) logo exists; preserve BIT(4..1).
-        0x07AB => 0xE1,
-        // Allow bits 6..0 (charge threshold); BIT(7) CHARGE_CTRL_REACHED is force-cleared to 0.
-        0x07B9 => 0x7F,
-        // ONLY BIT(7..5) (split tables / Whisper Mode / lid logo); BIT(4) fan safety disable is
-        // force-cleared to 0 and undocumented BIT(3..0) are preserved via atomic RMW.
-        0x07C5 => 0xE0,
-        // ONLY BIT(2) fan-curve latch + BIT(1..0) whisper level;
-        // strictly preserve BIT(6) X6AR power-button and BIT(3..4).
-        0x07C6 => 0x07,
-        // ONLY BIT(1) LC_CONNECTED; preserve EC-published RO BIT(4..2) OC power level.
-        0x07C7 => 0x02,
-        // ONLY BIT(7) USB-C power priority.
-        0x07CC => 0x80,
-        // ONLY BIT(5) AC-replug shadow of CUME (prevents AC reconnect from dropping Custom mode).
-        0x07E8 => 0x20,
-        _ if is_valid_ec_write_addr(addr) => 0xFF,
-        _ => 0x00,
-    }
+    super::validation_gen::ec_write_mask_gen(addr)
 }
 
-/// Returns the kernel-enforced bitmask of bits that MUST always be cleared to `0` on write.
-///
-/// Unlike preserved bits in `ec_write_mask()` (which keep their prior EC value), bits set in
-/// `ec_write_clear_mask()` are unconditionally forced to `0` even if they were `1` in the
-/// current EC register value:
-/// - `0x07B9 BIT(7)` (`CHARGE_CTRL_REACHED`): EC status flag that MUST NEVER be written back.
-/// - `0x07C5 BIT(4)` (fan thermal safety disable): MUST ALWAYS be cleared to `0` on write.
+/// Returns the unconditional force-clear bitmask for `addr` (delegated to SSOT `validation_gen`).
 #[inline]
 pub(crate) const fn ec_write_clear_mask(addr: u16) -> u8 {
-    match addr {
-        0x07B9 => 0x80,
-        0x07C5 => 0x10,
-        _ => 0x00,
-    }
+    super::validation_gen::ec_write_clear_mask_gen(addr)
 }
 
 /// Pure RMW bit calculation mirroring `uwcc_acpi_ec_rmw()` in `acpi_shim.c`.
@@ -307,25 +185,7 @@ pub(crate) const fn validate_mux_set(
     Ok(())
 }
 
-/// Minimum dead-man switch heartbeat timeout in milliseconds (`UWCC_DEADMAN_MIN_MS`).
-#[allow(dead_code)]
-pub(crate) const UWCC_DEADMAN_MIN_MS: u32 = 5_000;
-
-/// Maximum dead-man switch heartbeat timeout in milliseconds (`UWCC_DEADMAN_MAX_MS`).
-#[allow(dead_code)]
-pub(crate) const UWCC_DEADMAN_MAX_MS: u32 = 30_000;
-
-/// Default dead-man switch heartbeat timeout in milliseconds (`UWCC_DEADMAN_DEFAULT_MS`).
-#[allow(dead_code)]
-pub(crate) const UWCC_DEADMAN_DEFAULT_MS: u32 = 15_000;
-
-/// `UWCC_IOC_HEARTBEAT` flag: claim ownership and clear `DEADMAN_TRIPPED` (`UWCC_HB_CLAIM`).
-#[allow(dead_code)]
-pub(crate) const UWCC_HB_CLAIM: u32 = 1 << 0;
-
-/// Maximum permitted `owner_generation` jump per `CLAIM` (`UWCC_DEADMAN_MAX_GEN_JUMP`).
-#[allow(dead_code)]
-pub(crate) const UWCC_DEADMAN_MAX_GEN_JUMP: u64 = 1_000_000;
+// Dead-man constants are re-exported from `super::validation_gen` above.
 
 /// Error returned by the pure `no_std` dead-man switch state machine.
 #[allow(dead_code)]
@@ -365,25 +225,14 @@ impl DeadmanError {
 #[allow(dead_code)]
 #[inline]
 pub(crate) const fn is_manual_fan_ec_addr(addr: u16) -> bool {
-    matches!(
-        addr,
-        0x0751 | 0x0786 | 0x0787 | 0x07C6 | 0x0F00..=0x0F5F | 0x1804 | 0x1809
-    )
+    super::validation_gen::is_manual_fan_ec_addr_gen(addr)
 }
 
-/// Returns `true` if writing `val` to `addr` is a safe auto-fan reset write
-/// (`0x0751` clearing manual/boost bits `0xC0`, or `0x07C6` clearing custom curve latch `0x04`).
-///
-/// Mirrors `uwcc_ec_write_is_safe_fan_auto()` in `acpi_shim.c` (Rev 4 P2-2):
-/// permitted even when `DEADMAN_TRIPPED` or without an active owner.
+/// Returns `true` if writing `val` to `addr` is a safe auto-fan reset write.
 #[allow(dead_code)]
 #[inline]
 pub(crate) const fn is_safe_fan_auto_write(addr: u16, val: u8) -> bool {
-    match addr {
-        0x0751 => (val & 0xF0) == 0,
-        0x07C6 => (val & 0x07) == 0,
-        _ => false,
-    }
+    super::validation_gen::is_safe_fan_auto_write_gen(addr, val)
 }
 
 /// Pure `no_std` state machine mirroring the hardened kernel dead-man switch in `acpi_shim.c`.
@@ -531,7 +380,7 @@ impl DeadmanState {
             self.restore_pending = true;
             return Err(DeadmanError::Stale);
         }
-        if seq <= self.last_seq {
+        if seq == u64::MAX || seq <= self.last_seq {
             return Err(DeadmanError::InvalidArgument);
         }
         self.last_seq = seq;

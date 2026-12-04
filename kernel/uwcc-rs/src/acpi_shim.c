@@ -450,9 +450,11 @@ static int uwcc_ec_rmw_locked(u16 addr, u8 write_mask, u8 force_clear_mask, u8 v
 	return uwcc_ec_write_locked(addr, next);
 }
 
-static int uwcc_deadman_recheck_in_ec_lock(u16 addr, u8 val);
+static int uwcc_deadman_recheck_in_ec_lock(const void *owner_ctx, u64 expected_gen,
+					   u16 addr, u8 val);
 
-int uwcc_acpi_ec_rmw(u16 addr, u8 write_mask, u8 force_clear_mask, u8 val)
+int uwcc_acpi_ec_rmw(const void *owner_ctx, u64 expected_gen,
+		     u16 addr, u8 write_mask, u8 force_clear_mask, u8 val)
 {
 	int ret;
 
@@ -463,7 +465,7 @@ int uwcc_acpi_ec_rmw(u16 addr, u8 write_mask, u8 force_clear_mask, u8 val)
 		return -ERESTARTSYS;
 
 	if (uwcc_ec_reg_is_manual_fan(addr)) {
-		ret = uwcc_deadman_recheck_in_ec_lock(addr, val);
+		ret = uwcc_deadman_recheck_in_ec_lock(owner_ctx, expected_gen, addr, val);
 		if (ret) {
 			mutex_unlock(&uwcc_ec_lock);
 			return ret;
@@ -945,7 +947,8 @@ static void uwcc_deadman_work_fn(struct work_struct *work)
 }
 
 /* Re-authorize under uwcc_ec_lock immediately before ACPI EC write (eliminates TOCTOU). */
-static int uwcc_deadman_recheck_in_ec_lock(u16 addr, u8 val)
+static int uwcc_deadman_recheck_in_ec_lock(const void *owner_ctx, u64 expected_gen,
+					   u16 addr, u8 val)
 {
 	ktime_t now;
 	int ret = 0;
@@ -960,7 +963,8 @@ static int uwcc_deadman_recheck_in_ec_lock(u16 addr, u8 val)
 		ret = -ESTALE;
 	} else if (!uwcc_deadman.armed || uwcc_deadman.owner_generation == 0ULL) {
 		ret = -EPIPE;
-	} else if (uwcc_deadman.owner_tgid != task_tgid_nr(current)) {
+	} else if (uwcc_deadman.owner_ctx != owner_ctx ||
+		   uwcc_deadman.owner_generation != expected_gen) {
 		ret = -EBUSY;
 	} else if (!ktime_before(now, uwcc_deadman.deadline)) {
 		uwcc_deadman.owner_ctx = NULL;
@@ -974,10 +978,14 @@ static int uwcc_deadman_recheck_in_ec_lock(u16 addr, u8 val)
 	return ret;
 }
 
-static int uwcc_deadman_check_manual_fan_write(struct uwcc_file_ctx *ctx, u16 addr, u8 val)
+static int uwcc_deadman_check_manual_fan_write(struct uwcc_file_ctx *ctx, u16 addr, u8 val,
+					       u64 *out_owner_gen)
 {
 	ktime_t now;
 	int ret = 0;
+
+	if (out_owner_gen)
+		*out_owner_gen = 0ULL;
 
 	now = ktime_get_boottime();
 	spin_lock(&uwcc_deadman_lock);
@@ -998,6 +1006,8 @@ static int uwcc_deadman_check_manual_fan_write(struct uwcc_file_ctx *ctx, u16 ad
 		uwcc_deadman.tripped = true;
 		uwcc_deadman_schedule_restore_locked(false, 0);
 		ret = -ESTALE;
+	} else if (out_owner_gen) {
+		*out_owner_gen = uwcc_deadman.owner_generation;
 	}
 	spin_unlock(&uwcc_deadman_lock);
 	return ret;
@@ -1087,7 +1097,7 @@ static int uwcc_deadman_ioctl_heartbeat(struct uwcc_file_ctx *ctx,
 			uwcc_deadman.tripped = true;
 			uwcc_deadman_schedule_restore_locked(false, 0);
 			ret = -ESTALE;
-		} else if (hb->seq <= uwcc_deadman.last_seq) {
+		} else if (hb->seq == U64_MAX || hb->seq <= uwcc_deadman.last_seq) {
 			ret = -EINVAL;
 		} else {
 			uwcc_deadman.last_seq = hb->seq;
@@ -1537,10 +1547,13 @@ static long uwcc_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 		sys_admin = capable(CAP_SYS_ADMIN);
 		if (!sys_admin)
 			return -EPERM;
+		u64 expected_gen = 0ULL;
+
 		if (copy_from_user(&reg, argp, sizeof(reg)))
 			return -EFAULT;
 		if (uwcc_ec_reg_is_manual_fan(reg.addr)) {
-			ret = uwcc_deadman_check_manual_fan_write(ctx, reg.addr, reg.val);
+			ret = uwcc_deadman_check_manual_fan_write(ctx, reg.addr, reg.val,
+								  &expected_gen);
 			if (ret)
 				return ret;
 		}
@@ -1556,7 +1569,8 @@ static long uwcc_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 				return -ERESTARTSYS;
 			if (atomic_read(&ctx->fan_touched) == 0) {
 				atomic_inc(&uwcc_fan_writers);
-				ret = uwcc_rs_ioctl_ec_write(&reg, writable, sys_admin);
+				ret = uwcc_rs_ioctl_ec_write(ctx, expected_gen, &reg,
+							     writable, sys_admin);
 				if (ret == 0) {
 					atomic_set_release(&ctx->fan_touched, 1);
 				} else if (atomic_dec_and_test(&uwcc_fan_writers)) {
@@ -1583,7 +1597,7 @@ static long uwcc_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 			}
 			mutex_unlock(&ctx->fan_lock);
 		}
-		return uwcc_rs_ioctl_ec_write(&reg, writable, sys_admin);
+		return uwcc_rs_ioctl_ec_write(ctx, expected_gen, &reg, writable, sys_admin);
 	}
 
 	case UWCC_IOC_SMRW: {

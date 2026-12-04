@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 /*
  * Clean-room ACPI ASL stub for INOU0000 and WMI GUIDs ABBC0F6F / ABBC0F72 (Phase 2).
  *

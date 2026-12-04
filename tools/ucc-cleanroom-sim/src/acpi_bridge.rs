@@ -370,9 +370,12 @@ impl<B: EcBridgeBackend> Inou0000AcpiBridge<B> {
         self.buffer_limit = max_bytes.min(SMRW_MAX_BUFFER_LEN);
     }
 
-    /// Configures the bounded WMI event queue capacity (fail-closed when full).
+    /// Configures the bounded WMI and actuator event queue capacity (fail-closed when full).
     pub fn set_max_wmi_events(&mut self, max_events: usize) {
         self.max_wmi_events = max_events;
+        while self.actuator_events.len() > max_events {
+            let _ = self.actuator_events.pop_front();
+        }
     }
 
     /// Returns the currently applied `PWUP` level (`0..=7`).
@@ -616,6 +619,9 @@ impl<B: EcBridgeBackend> Inou0000AcpiBridge<B> {
                     .ok_or(AcpiError::UnknownWmiEventCode { code })?;
                 pending.push((ev.boot_ns, q_code, code));
             }
+        }
+        if pending.is_empty() {
+            return Ok(Vec::new());
         }
         if self.wmi_events.len().saturating_add(pending.len()) > self.max_wmi_events {
             return Err(AcpiError::WmiQueueFull {

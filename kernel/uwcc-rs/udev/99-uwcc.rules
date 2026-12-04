@@ -2,16 +2,16 @@
 # udev rules for uwcc-rs (/dev/uwcc) and direct USB HID lighting devices (ADR-05).
 
 # Uniwill EC/WMI character device (/dev/uwcc): root-owned daemon access only.
-ACTION=="add|change", KERNEL=="uwcc", SUBSYSTEM=="misc", MODE="0660", GROUP="root", TAG+="systemd"
+ACTION=="add|change", KERNEL=="uwcc", SUBSYSTEM=="misc", OWNER="root", GROUP="root", MODE="0600", TAG+="systemd"
 
-# ITE 8291r3 per-key RGB keyboard controller (048D:600B)
-ACTION=="add|change", SUBSYSTEM=="hidraw", SUBSYSTEMS=="usb", ATTRS{idVendor}=="048d", ATTRS{idProduct}=="600b", MODE="0660", GROUP="root"
+# ITE 8291r3 per-key RGB keyboard lighting interface (048D:600B, interface 01 only — excludes boot keyboard 00)
+ACTION=="add|change", SUBSYSTEM=="hidraw", SUBSYSTEMS=="usb", ATTRS{idVendor}=="048d", ATTRS{idProduct}=="600b", ATTRS{bInterfaceNumber}=="01", OWNER="root", GROUP="root", MODE="0600"
 
-# ITE 8291r3 / 4-zone RGB keyboard controller (048D:CE00)
-ACTION=="add|change", SUBSYSTEM=="hidraw", SUBSYSTEMS=="usb", ATTRS{idVendor}=="048d", ATTRS{idProduct}=="ce00", MODE="0660", GROUP="root"
+# ITE 8291r3 / 4-zone RGB keyboard lighting interface (048D:CE00, interface 01 only — excludes boot keyboard 00)
+ACTION=="add|change", SUBSYSTEM=="hidraw", SUBSYSTEMS=="usb", ATTRS{idVendor}=="048d", ATTRS{idProduct}=="ce00", ATTRS{bInterfaceNumber}=="01", OWNER="root", GROUP="root", MODE="0600"
 
 # ITE front Lightbar controller, 4-zone (048D:7001)
-ACTION=="add|change", SUBSYSTEM=="hidraw", SUBSYSTEMS=="usb", ATTRS{idVendor}=="048d", ATTRS{idProduct}=="7001", MODE="0660", GROUP="root"
+ACTION=="add|change", SUBSYSTEM=="hidraw", SUBSYSTEMS=="usb", ATTRS{idVendor}=="048d", ATTRS{idProduct}=="7001", OWNER="root", GROUP="root", MODE="0600"
 
 # ITE Lightbar + lid logo controller, 5-zone (048D:7000)
-ACTION=="add|change", SUBSYSTEM=="hidraw", SUBSYSTEMS=="usb", ATTRS{idVendor}=="048d", ATTRS{idProduct}=="7000", MODE="0660", GROUP="root"
+ACTION=="add|change", SUBSYSTEM=="hidraw", SUBSYSTEMS=="usb", ATTRS{idVendor}=="048d", ATTRS{idProduct}=="7000", OWNER="root", GROUP="root", MODE="0600"
