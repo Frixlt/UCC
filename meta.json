@@ -1,13 +1,13 @@
 {
-  "commit_sha": "61c550f6fbc53aa4a53e8442e42dd1d44a1b4f6a",
-  "commit_timestamp": 1796262565,
-  "run_id": "47014724986",
-  "run_number": 119,
+  "commit_sha": "b5b88cea302f95acbaed9ef5d143dd93c3f813d0",
+  "commit_timestamp": 1796388719,
+  "run_id": "47338235572",
+  "run_number": 133,
   "rust": {
-    "passed": 1198,
+    "passed": 1251,
     "failed": 0,
     "ignored": 0,
-    "suites": 151
+    "suites": 153
   },
   "ctest": {
     "passed": 27,
@@ -20,8 +20,8 @@
     "signals": 7
   },
   "spdx": {
-    "covered": 402,
-    "total": 402,
+    "covered": 448,
+    "total": 448,
     "percent": 100.0
   }
 }
