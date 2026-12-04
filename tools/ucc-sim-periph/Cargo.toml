@@ -1,0 +1,17 @@
+[package]
+name = "ucc-sim-periph"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+description = "Virtual HID/input/BLE peripherals with reproducible faults and bounded 8000 Hz input data plane (STAND.PERIPH, STAND.INPUT)"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }

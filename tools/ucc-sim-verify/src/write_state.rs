@@ -79,6 +79,7 @@ pub enum WriteOp {
     ThermalOverride,
     Suspend,
     Resume,
+    StartRollback,
     Reconcile(ReconcileOutcome),
     ResetSafeAuto,
 }
@@ -86,7 +87,8 @@ pub enum WriteOp {
 impl WriteOp {
     /// Generates a random operation using `DetRng`.
     pub fn random(rng: &mut DetRng) -> Self {
-        match rng.gen_range_usize(12) {
+        match rng.gen_range_usize(13) {
+            12 => Self::StartRollback,
             0 => Self::Dispatch,
             1 => Self::Ack,
             2 => Self::Timeout,
@@ -197,6 +199,14 @@ impl WriteStateMachine {
                             // Cannot dispatch over an unresolved/unknown/failed transaction.
                         }
                     }
+                }
+            }
+            WriteOp::StartRollback => {
+                if self.state == WriteState::OutcomeUnknown {
+                    // Transition OutcomeUnknown -> RollingBack while preserving epoch_uncertain_taint
+                    // so subsequent Ack/ConfirmedRolledBack escalates to SafeAuto, never RolledBack.
+                    self.state = WriteState::RollingBack;
+                    self.epoch_uncertain_taint = true;
                 }
             }
             WriteOp::Ack => match self.state {

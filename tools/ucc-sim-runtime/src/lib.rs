@@ -17,14 +17,17 @@
 
 pub mod clock;
 pub mod controller;
+pub mod diff_runner;
 pub mod fault;
 pub mod math;
+pub mod mode_b;
 pub mod plant;
 pub mod ports;
 pub mod runtime;
 pub mod scheduler;
 pub mod snapshot;
 pub mod solver;
+pub mod trace;
 
 pub use clock::{AwakeInstant, BootTimestamp, CalendarTimestamp, ClockState, OpDeadline, SimClock};
 pub use controller::{
@@ -32,11 +35,16 @@ pub use controller::{
     ProfileTxController, ProfileTxReport, ProfileTxStep, ResumeReconcileReport, SleepPrepareReport,
     ThermalSafetyState, TxDiagnostic, TxOutcome, WriteState,
 };
+pub use diff_runner::{
+    compare_differential, DiffCohort, DifferentialReport, NormalizedOutcome, ScenarioDiffResult,
+    ScenarioRunSummary, ScopedDiffAllowlistEntry,
+};
 pub use fault::{FaultEngine, FaultKind, FaultPoint, FaultRule, FaultState, FiredFault};
 pub use math::{
     canonicalize_f64, det_exp, det_ln, det_pow, digest_to_hex, sha256, sha256_hex, DetRng,
     Sha256Hasher,
 };
+pub use mode_b::{run_mode_b_concurrent, ModeBConfig, ModeBReport};
 pub use plant::{
     ActuatorChange, AdversarialPlantEnvelope, AdversarialProfile, PlantStepOutput,
     ThermalMarginReport, ThermalNode, ThermalPlantParams, TimestampedActuatorEvent,
@@ -55,6 +63,10 @@ pub use scheduler::{
 };
 pub use snapshot::{OracleState, SessionState, WorldSnapshot, WORLD_SNAPSHOT_SCHEMA_VERSION};
 pub use solver::{BackwardEulerSolver, InfraErrorReason, SolverError, Verdict};
+pub use trace::{
+    BlackBoxConfig, BlackBoxRingBuffer, SimTrace, SimTraceRecord, TraceGapKind, TraceGapRecord,
+    TracePrivacyClass, BLACK_BOX_MAX_BYTES, SIM_TRACE_SCHEMA_VERSION,
+};
 
 #[cfg(test)]
 mod tests {
@@ -914,6 +926,114 @@ mod tests {
         assert!(
             matches!(rt.oracle.verdict, Verdict::Violation { .. }),
             "Violation must dominate InfrastructureError (C11)"
+        );
+    }
+    #[test]
+    fn phase3_backlog_schema_version_nan_audit_durability_resume_and_cas() {
+        // 1. try_restore rejects mismatched schema_version fail-closed.
+        let rt = SimRuntime::new(42, "backlog-check");
+        let mut snap = rt.snapshot();
+        snap.schema_version = WORLD_SNAPSHOT_SCHEMA_VERSION + 1;
+        assert!(SimRuntime::try_restore(&snap).is_err());
+
+        // 2. OracleAudit catches NaN CPU temperature as Violation.
+        let mut rt_nan = SimRuntime::new(43, "nan-audit");
+        rt_nan.ports.hardware.cpu_temp_c = f64::NAN;
+        rt_nan
+            .schedule(
+                1_000,
+                SimPhase::OracleAudit,
+                0,
+                1,
+                SimEventPayload::OracleAudit,
+            )
+            .unwrap();
+        let v = rt_nan.run_until(2_000);
+        assert!(matches!(v, Verdict::Violation { .. }));
+
+        // 3. exit_degraded_resume_verify rejects unsafe temperature or deadman_tripped.
+        let mut ctrl = ProfileTxController::new();
+        ctrl.state.health = ControllerHealth::Degraded {
+            has_compensation_conflict: false,
+            mode_reapply_pending: false,
+        };
+        let mut ports = SimExecutionPorts::default();
+        ports.hardware.cpu_temp_c = 96.0;
+        assert!(ctrl.exit_degraded_resume_verify(&mut ports).is_err());
+        ports.hardware.cpu_temp_c = 55.0;
+        ports.hardware.deadman_tripped = true;
+        assert!(ctrl.exit_degraded_resume_verify(&mut ports).is_err());
+        ports.hardware.deadman_tripped = false;
+        assert_eq!(
+            ctrl.exit_degraded_resume_verify(&mut ports).unwrap(),
+            ControllerHealth::Healthy
+        );
+
+        // 4. prepare_for_sleep clears thermal_override_active on FanMode.
+        if let Some(slot) = ports.hardware.resources.get_mut(&ResourceKey::FanMode) {
+            slot.thermal_override_active = true;
+        }
+        let _ = FanSafetyController::prepare_for_sleep(&mut ctrl, &mut ports);
+        assert!(
+            !ports
+                .hardware
+                .resources
+                .get(&ResourceKey::FanMode)
+                .unwrap()
+                .thermal_override_active
+        );
+
+        // 5. compare_and_compensate returns StaleRev on Compensation / SafeReset and Conflict on AfterEffectBeforeAck EcThermalOverride.
+        let clock = SimClock::from_seed(7, DEFAULT_INITIAL_CALENDAR_NS);
+        let mut faults = FaultEngine::new();
+        let mut ports2 = SimExecutionPorts::default();
+        let slot = ports2
+            .hardware
+            .resources
+            .get_mut(&ResourceKey::FanDuty(0))
+            .unwrap();
+        slot.value = ResourceValue::Int(80);
+        slot.rev = 5;
+        slot.last_origin = WriteOrigin::SafeReset;
+        let cas_sr = ports2.compare_and_compensate(
+            1,
+            &ResourceKey::FanDuty(0),
+            3,
+            &ResourceValue::Int(80),
+            &ResourceValue::Int(40),
+            &clock,
+            &mut faults,
+        );
+        assert!(matches!(cas_sr, CasOutcome::StaleRev { actual_rev: 5 }));
+
+        let slot = ports2
+            .hardware
+            .resources
+            .get_mut(&ResourceKey::FanDuty(0))
+            .unwrap();
+        slot.last_origin = WriteOrigin::Normal(1);
+        faults.add_rule(
+            Some(ResourceKey::FanDuty(0).canonical_label().into_owned()),
+            FaultPoint::AfterEffectBeforeAck,
+            FaultKind::EcThermalOverride {
+                override_value: 100,
+            },
+            Some(1),
+        );
+        let cas_conflict = ports2.compare_and_compensate(
+            1,
+            &ResourceKey::FanDuty(0),
+            5,
+            &ResourceValue::Int(80),
+            &ResourceValue::Int(40),
+            &clock,
+            &mut faults,
+        );
+        assert_eq!(
+            cas_conflict,
+            CasOutcome::Conflict {
+                observed: ResourceValue::Int(100)
+            }
         );
     }
 }

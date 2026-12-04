@@ -1,0 +1,453 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Versioned `SimTrace` and opt-in `<= 256 KiB` Black-Box ring buffer (`STAND.TRACE`).
+//!
+//! Enforces:
+//! - Strict memory bound: `BlackBoxRingBuffer` never exceeds `max_bytes <= BLACK_BOX_MAX_BYTES`
+//!   (256 KiB), evicting oldest records FIFO on overflow and recording explicit [`TraceGapRecord`]s.
+//! - Opt-in by default (`BlackBoxConfig::default().enabled == false`).
+//! - Privacy separation (`TracePrivacyClass::PublicTelemetry` vs `RedactedPrivate`) so private
+//!   payloads are excluded unless explicitly opted in (`C07`).
+//! - Versioned canonical JSON export/import (`SIM_TRACE_SCHEMA_VERSION = 1`) with fail-closed
+//!   schema validation (`C09`, `C11`).
+
+use std::collections::VecDeque;
+
+use serde::{Deserialize, Serialize};
+
+/// Current version of the `SimTrace` wire/storage schema.
+pub const SIM_TRACE_SCHEMA_VERSION: u32 = 1;
+
+/// Hard upper bound for the opt-in Black-Box ring buffer (256 KiB per `STAND.TRACE`).
+pub const BLACK_BOX_MAX_BYTES: usize = 256 * 1024;
+
+/// Privacy classification for trace records (`STAND.TRACE-AC01`, `C07`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum TracePrivacyClass {
+    /// Non-sensitive operational telemetry (temperatures, fan duties, verdicts, tx states).
+    PublicTelemetry,
+    /// Opt-in private/session-tagged record (dropped unless `include_private == true`).
+    RedactedPrivate,
+}
+
+/// Reason a gap was recorded in the trace (`STAND.TRACE`, `C11`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum TraceGapKind {
+    /// Oldest records were evicted because the `<= 256 KiB` Black-Box ring buffer overflowed.
+    RingBufferEviction,
+    /// A single record exceeded the configured Black-Box capacity and was dropped fail-closed.
+    OversizedRecordDropped,
+    /// Explicit clock discontinuity or suspend jump detected in the trace stream.
+    ClockDiscontinuity,
+    /// Collector dropped records due to backpressure.
+    CollectorDropped,
+}
+
+/// Explicit gap marker recorded whenever trace continuity is broken (`STAND.TRACE-AC01`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraceGapRecord {
+    pub seq: u64,
+    pub boot_ns: u64,
+    pub dropped_records: u64,
+    pub dropped_bytes: usize,
+    pub kind: TraceGapKind,
+}
+
+/// Single versioned event record stored inside `SimTrace` / `BlackBoxRingBuffer`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimTraceRecord {
+    pub seq: u64,
+    pub boot_ns: u64,
+    pub category: String,
+    pub privacy: TracePrivacyClass,
+    pub payload_json: String,
+    pub approx_bytes: usize,
+}
+
+impl SimTraceRecord {
+    /// Deterministic byte-size accounting used to enforce the `<= 256 KiB` memory ceiling.
+    #[must_use]
+    pub fn estimate_bytes(category: &str, payload_json: &str) -> usize {
+        // Fixed struct header overhead (64 B) + string payloads.
+        64usize
+            .saturating_add(category.len())
+            .saturating_add(payload_json.len())
+    }
+}
+
+/// Configuration for the opt-in Black-Box ring buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlackBoxConfig {
+    /// Opt-in flag (`false` by default — zero overhead unless enabled).
+    pub enabled: bool,
+    /// Maximum memory budget in bytes (clamped to `<= BLACK_BOX_MAX_BYTES` = 256 KiB).
+    pub max_bytes: usize,
+    /// Whether `RedactedPrivate` records are retained (`false` by default).
+    pub include_private: bool,
+}
+
+impl Default for BlackBoxConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_bytes: BLACK_BOX_MAX_BYTES,
+            include_private: false,
+        }
+    }
+}
+
+impl BlackBoxConfig {
+    /// Creates an enabled opt-in Black-Box configuration clamped to `<= 256 KiB`.
+    #[must_use]
+    pub fn enabled(max_bytes: usize, include_private: bool) -> Self {
+        Self {
+            enabled: true,
+            max_bytes: max_bytes.min(BLACK_BOX_MAX_BYTES),
+            include_private,
+        }
+    }
+}
+
+/// Bounded `<= 256 KiB` opt-in ring buffer that records explicit [`TraceGapRecord`]s on overflow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlackBoxRingBuffer {
+    config: BlackBoxConfig,
+    records: VecDeque<SimTraceRecord>,
+    gaps: Vec<TraceGapRecord>,
+    used_bytes: usize,
+    next_seq: u64,
+    total_dropped_records: u64,
+    total_dropped_bytes: usize,
+    private_filtered_count: u64,
+}
+
+impl Default for BlackBoxRingBuffer {
+    fn default() -> Self {
+        Self::new(BlackBoxConfig::default())
+    }
+}
+
+impl BlackBoxRingBuffer {
+    /// Constructs a new `BlackBoxRingBuffer`, clamping `config.max_bytes` to `<= 256 KiB`.
+    #[must_use]
+    pub fn new(mut config: BlackBoxConfig) -> Self {
+        config.max_bytes = config.max_bytes.min(BLACK_BOX_MAX_BYTES);
+        Self {
+            config,
+            records: VecDeque::new(),
+            gaps: Vec::new(),
+            used_bytes: 0,
+            next_seq: 0,
+            total_dropped_records: 0,
+            total_dropped_bytes: 0,
+            private_filtered_count: 0,
+        }
+    }
+
+    #[must_use]
+    pub const fn config(&self) -> BlackBoxConfig {
+        self.config
+    }
+
+    #[must_use]
+    pub const fn is_enabled(&self) -> bool {
+        self.config.enabled
+    }
+
+    #[must_use]
+    pub const fn used_bytes(&self) -> usize {
+        self.used_bytes
+    }
+
+    #[must_use]
+    pub const fn max_bytes(&self) -> usize {
+        self.config.max_bytes
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    #[must_use]
+    pub fn gaps(&self) -> &[TraceGapRecord] {
+        &self.gaps
+    }
+
+    #[must_use]
+    pub const fn total_dropped_records(&self) -> u64 {
+        self.total_dropped_records
+    }
+
+    #[must_use]
+    pub const fn private_filtered_count(&self) -> u64 {
+        self.private_filtered_count
+    }
+
+    /// Reconfigures the Black-Box buffer (clamping `max_bytes <= 256 KiB` and evicting if shrunk).
+    pub fn reconfigure(&mut self, mut config: BlackBoxConfig, boot_ns: u64) {
+        config.max_bytes = config.max_bytes.min(BLACK_BOX_MAX_BYTES);
+        self.config = config;
+        if !config.enabled {
+            self.records.clear();
+            self.used_bytes = 0;
+            return;
+        }
+        let mut evicted_count = 0u64;
+        let mut evicted_bytes = 0usize;
+        while self.used_bytes > self.config.max_bytes {
+            if let Some(old) = self.records.pop_front() {
+                self.used_bytes = self.used_bytes.saturating_sub(old.approx_bytes);
+                evicted_count = evicted_count.saturating_add(1);
+                evicted_bytes = evicted_bytes.saturating_add(old.approx_bytes);
+            } else {
+                self.used_bytes = 0;
+                break;
+            }
+        }
+        if evicted_count > 0 {
+            self.record_gap(
+                boot_ns,
+                evicted_count,
+                evicted_bytes,
+                TraceGapKind::RingBufferEviction,
+            );
+        }
+    }
+
+    /// Records a trace entry if enabled and permitted by privacy settings.
+    /// Returns `true` if stored, `false` if disabled, privacy-filtered, or oversized-dropped.
+    pub fn push(
+        &mut self,
+        boot_ns: u64,
+        category: impl Into<String>,
+        privacy: TracePrivacyClass,
+        payload_json: impl Into<String>,
+    ) -> bool {
+        if !self.config.enabled {
+            return false;
+        }
+        if privacy == TracePrivacyClass::RedactedPrivate && !self.config.include_private {
+            self.private_filtered_count = self.private_filtered_count.saturating_add(1);
+            return false;
+        }
+
+        let category = category.into();
+        let payload_json = payload_json.into();
+        let approx_bytes = SimTraceRecord::estimate_bytes(&category, &payload_json);
+
+        if approx_bytes > self.config.max_bytes {
+            self.record_gap(
+                boot_ns,
+                1,
+                approx_bytes,
+                TraceGapKind::OversizedRecordDropped,
+            );
+            return false;
+        }
+
+        let mut evicted_count = 0u64;
+        let mut evicted_bytes = 0usize;
+        while self.used_bytes.saturating_add(approx_bytes) > self.config.max_bytes {
+            if let Some(old) = self.records.pop_front() {
+                self.used_bytes = self.used_bytes.saturating_sub(old.approx_bytes);
+                evicted_count = evicted_count.saturating_add(1);
+                evicted_bytes = evicted_bytes.saturating_add(old.approx_bytes);
+            } else {
+                self.used_bytes = 0;
+                break;
+            }
+        }
+        if evicted_count > 0 {
+            self.record_gap(
+                boot_ns,
+                evicted_count,
+                evicted_bytes,
+                TraceGapKind::RingBufferEviction,
+            );
+        }
+
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.used_bytes = self.used_bytes.saturating_add(approx_bytes);
+        self.records.push_back(SimTraceRecord {
+            seq,
+            boot_ns,
+            category,
+            privacy,
+            payload_json,
+            approx_bytes,
+        });
+        true
+    }
+
+    /// Explicitly records a non-eviction trace gap (e.g., clock jump or collector drop).
+    pub fn record_gap(
+        &mut self,
+        boot_ns: u64,
+        dropped_records: u64,
+        dropped_bytes: usize,
+        kind: TraceGapKind,
+    ) {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.total_dropped_records = self.total_dropped_records.saturating_add(dropped_records);
+        self.total_dropped_bytes = self.total_dropped_bytes.saturating_add(dropped_bytes);
+        // Bound gap metadata log to avoid unbounded growth under extreme continuous overflow.
+        let gaps_len = self.gaps.len();
+        if let Some(last) = self.gaps.last_mut() {
+            if last.kind == kind && gaps_len >= 256 {
+                last.boot_ns = boot_ns;
+                last.dropped_records = last.dropped_records.saturating_add(dropped_records);
+                last.dropped_bytes = last.dropped_bytes.saturating_add(dropped_bytes);
+                return;
+            }
+        }
+        self.gaps.push(TraceGapRecord {
+            seq,
+            boot_ns,
+            dropped_records,
+            dropped_bytes,
+            kind,
+        });
+    }
+
+    /// Exports an immutable, versioned [`SimTrace`] snapshot of the current ring buffer.
+    #[must_use]
+    pub fn export_trace(&self, scenario_name: impl Into<String>) -> SimTrace {
+        SimTrace {
+            schema_version: SIM_TRACE_SCHEMA_VERSION,
+            scenario_name: scenario_name.into(),
+            max_bytes: self.config.max_bytes,
+            used_bytes: self.used_bytes,
+            include_private: self.config.include_private,
+            records: self.records.iter().cloned().collect(),
+            gaps: self.gaps.clone(),
+        }
+    }
+}
+
+/// Versioned, self-describing simulation trace artifact (`STAND.TRACE`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimTrace {
+    pub schema_version: u32,
+    pub scenario_name: String,
+    pub max_bytes: usize,
+    pub used_bytes: usize,
+    pub include_private: bool,
+    pub records: Vec<SimTraceRecord>,
+    pub gaps: Vec<TraceGapRecord>,
+}
+
+impl SimTrace {
+    /// Returns `true` if any gap/eviction was recorded in this trace.
+    #[must_use]
+    pub fn has_gaps(&self) -> bool {
+        !self.gaps.is_empty()
+    }
+
+    /// Serializes the trace to deterministic canonical JSON.
+    pub fn to_canonical_json(&self) -> Result<String, String> {
+        serde_json::to_string(self).map_err(|e| format!("SimTrace serialization failed: {e}"))
+    }
+
+    /// Fail-closed deserialization validating `schema_version == SIM_TRACE_SCHEMA_VERSION`
+    /// and `max_bytes <= BLACK_BOX_MAX_BYTES`.
+    pub fn from_json(raw: &str) -> Result<Self, String> {
+        let trace: Self = serde_json::from_str(raw)
+            .map_err(|e| format!("SimTrace deserialization failed: {e}"))?;
+        if trace.schema_version != SIM_TRACE_SCHEMA_VERSION {
+            return Err(format!(
+                "unsupported SimTrace schema_version {} (expected {SIM_TRACE_SCHEMA_VERSION})",
+                trace.schema_version
+            ));
+        }
+        if trace.max_bytes > BLACK_BOX_MAX_BYTES {
+            return Err(format!(
+                "SimTrace max_bytes {} exceeds hard ceiling {BLACK_BOX_MAX_BYTES}",
+                trace.max_bytes
+            ));
+        }
+        if trace.used_bytes > trace.max_bytes {
+            return Err(format!(
+                "SimTrace used_bytes {} exceeds max_bytes {}",
+                trace.used_bytes, trace.max_bytes
+            ));
+        }
+        Ok(trace)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn black_box_is_opt_in_and_filters_private_by_default() {
+        let mut bb = BlackBoxRingBuffer::default();
+        assert!(!bb.is_enabled());
+        assert!(!bb.push(
+            1_000,
+            "thermal",
+            TracePrivacyClass::PublicTelemetry,
+            r#"{"temp":50}"#
+        ));
+        assert!(bb.is_empty());
+
+        let mut bb_pub = BlackBoxRingBuffer::new(BlackBoxConfig::enabled(4096, false));
+        assert!(bb_pub.push(
+            1_000,
+            "thermal",
+            TracePrivacyClass::PublicTelemetry,
+            r#"{"temp":50}"#
+        ));
+        assert!(!bb_pub.push(
+            2_000,
+            "session",
+            TracePrivacyClass::RedactedPrivate,
+            r#"{"user":"secret"}"#
+        ));
+        assert_eq!(bb_pub.len(), 1);
+        assert_eq!(bb_pub.private_filtered_count(), 1);
+    }
+
+    #[test]
+    fn black_box_enforces_256kib_cap_and_records_trace_gap_on_overflow() {
+        // Clamping above 256 KiB must clamp strictly to BLACK_BOX_MAX_BYTES.
+        let cfg = BlackBoxConfig::enabled(1024 * 1024, false);
+        assert_eq!(cfg.max_bytes, BLACK_BOX_MAX_BYTES);
+
+        // Small cap to trigger deterministic FIFO eviction and TraceGap recording.
+        let mut bb = BlackBoxRingBuffer::new(BlackBoxConfig::enabled(512, false));
+        let payload = "x".repeat(120);
+        for i in 0..10u64 {
+            assert!(bb.push(
+                i * 1_000,
+                "tick",
+                TracePrivacyClass::PublicTelemetry,
+                payload.clone()
+            ));
+            assert!(bb.used_bytes() <= 512);
+        }
+        assert!(!bb.gaps().is_empty());
+        assert!(bb
+            .gaps()
+            .iter()
+            .any(|g| g.kind == TraceGapKind::RingBufferEviction));
+        assert!(bb.total_dropped_records() > 0);
+
+        let trace = bb.export_trace("overflow-test");
+        assert!(trace.has_gaps());
+        let json = trace.to_canonical_json().unwrap();
+        let parsed = SimTrace::from_json(&json).unwrap();
+        assert_eq!(parsed, trace);
+
+        // Wrong schema_version must fail closed.
+        let bad_json = json.replace(r#""schema_version":1"#, r#""schema_version":99"#);
+        assert!(SimTrace::from_json(&bad_json).is_err());
+    }
+}

@@ -788,7 +788,12 @@ impl SimExecutionPorts {
         if slot.rev != expected_resource_rev && slot.last_origin != WriteOrigin::EcAutonomous {
             // If current value is already baseline and rev matches expected, it's AlreadyBaseline;
             // if a newer Normal tx updated rev, it's StaleRev.
-            if matches!(slot.last_origin, WriteOrigin::Normal(other_tx) if other_tx != tx_id) {
+            if matches!(
+                slot.last_origin,
+                WriteOrigin::Normal(other_tx) | WriteOrigin::Compensation(other_tx)
+                    if other_tx != tx_id
+            ) || slot.last_origin == WriteOrigin::SafeReset
+            {
                 return CasOutcome::StaleRev {
                     actual_rev: slot.rev,
                 };
@@ -859,7 +864,9 @@ impl SimExecutionPorts {
         if let Some(kind) = faults.check_fault(&res_label, FaultPoint::AfterEffectBeforeAck, t_ns) {
             match kind {
                 FaultKind::EcThermalOverride { override_value } => {
-                    self.inject_ec_autonomous_write(resource, ResourceValue::Int(override_value));
+                    let obs = ResourceValue::Int(override_value);
+                    self.inject_ec_autonomous_write(resource, obs.clone());
+                    return CasOutcome::Conflict { observed: obs };
                 }
                 FaultKind::Enospc => {
                     self.persistence.enospc_hits = self.persistence.enospc_hits.saturating_add(1);
