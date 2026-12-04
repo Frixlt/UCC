@@ -25,8 +25,11 @@ pub const INPUT_PERIOD_NS: u64 = 125_000;
 /// Hard bound on retained latency samples (`8192 * 8 B = 64 KiB`) so continuous 8000 Hz runs
 /// never leak heap memory (`STAND.INPUT`).
 pub const MAX_LATENCY_WINDOW: usize = 8_192;
+const _: () = assert!(MAX_LATENCY_WINDOW.is_power_of_two());
 /// Maximum permitted queue capacity to avoid unbounded pre-allocation.
 pub const MAX_PIPELINE_CAPACITY: usize = 65_536;
+/// Hard bound on distinct tracked `device_id`s to preserve C07 bounded-memory guarantees.
+pub const MAX_TRACKED_DEVICES: usize = 1_024;
 
 /// Target OS semantics for virtual peripheral fault modeling (`STAND.PERIPH`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -332,6 +335,8 @@ pub enum InputPipelineError {
     InvalidDrainInterval,
     #[error("input pipeline overflow (capacity {capacity}): frame seq {seq} dropped")]
     QueueOverflow { capacity: usize, seq: u64 },
+    #[error("tracked device limit exceeded (max {max_devices}): rejecting device_id {device_id}")]
+    DeviceLimitExceeded { max_devices: usize, device_id: u32 },
 }
 
 /// Tail-latency & reliability report for an 8000 Hz input run (`STAND.INPUT-AC01`).
@@ -413,6 +418,23 @@ impl BoundedInputPipeline {
     /// Enqueues an input frame, tracking monotonic sequence gaps and prioritizing
     /// `synthesized_release` recovery frames under queue saturation in `O(1)`.
     pub fn ingest(&mut self, frame: InputEventFrame) -> Result<(), InputPipelineError> {
+        let is_cached_device =
+            matches!(self.last_device, Some((dev_id, _)) if dev_id == frame.device_id);
+        if !is_cached_device && !self.last_seq_by_device.contains_key(&frame.device_id) {
+            let distinct_tracked = self.last_seq_by_device.len()
+                + usize::from(
+                    self.last_device
+                        .is_some_and(|(d, _)| !self.last_seq_by_device.contains_key(&d)),
+                );
+            if distinct_tracked >= MAX_TRACKED_DEVICES {
+                self.total_dropped = self.total_dropped.saturating_add(1);
+                return Err(InputPipelineError::DeviceLimitExceeded {
+                    max_devices: MAX_TRACKED_DEVICES,
+                    device_id: frame.device_id,
+                });
+            }
+        }
+
         let tag = self.total_produced;
         self.total_produced = self.total_produced.saturating_add(1);
 
@@ -578,6 +600,8 @@ impl BoundedInputPipeline {
         };
         let max_ns = self.max_latency_ns;
         let within_budget = self.total_dropped == 0
+            && self.seq_gaps == 0
+            && self.out_of_order_frames == 0
             && self.clock_regressions == 0
             && p99_ns <= self.config.p99_budget_ns
             && p999_ns <= self.config.p999_budget_ns;

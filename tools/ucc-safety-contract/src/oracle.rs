@@ -835,7 +835,7 @@ impl FourWayOracle {
                 }
             }
             if !tx.transitions.is_empty() {
-                let mut counts = [0usize; 11];
+                let mut counts = [0usize; ContractWriteState::ALL.len()];
                 if !tx.entry_states.is_empty() {
                     counts[ContractWriteState::NotStarted as usize] = tx.entry_states.len();
                 }
@@ -856,7 +856,7 @@ impl FourWayOracle {
                     counts[from_idx] -= 1;
                     counts[to as usize] += 1;
                 }
-                let mut expected = [0usize; 11];
+                let mut expected = [0usize; ContractWriteState::ALL.len()];
                 for &st in &tx.entry_states {
                     expected[st as usize] += 1;
                 }

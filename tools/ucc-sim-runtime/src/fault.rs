@@ -151,6 +151,9 @@ impl FaultEngine {
     ) -> u64 {
         let rule_id = self.next_rule_id;
         self.next_rule_id = self.next_rule_id.saturating_add(1);
+        if let Some(old) = self.rules.remove(&rule_id) {
+            self.active_by_point[old.point as usize].remove(old.resource.as_deref(), rule_id);
+        }
         if remaining_triggers != Some(0) {
             self.active_by_point[point as usize].insert(resource.as_deref(), rule_id);
         }

@@ -93,8 +93,6 @@ pub struct DifferentialReport {
     pub passed: bool,
 }
 
-/// Compares `baseline` and `candidate` scenario summaries against an explicit `allowlist`.
-#[must_use]
 #[derive(Default)]
 struct ScenarioPair<'a> {
     baseline: Option<&'a ScenarioRunSummary>,
@@ -102,6 +100,8 @@ struct ScenarioPair<'a> {
     duplicate: bool,
 }
 
+/// Compares `baseline` and `candidate` scenario summaries against an explicit `allowlist`.
+#[must_use]
 pub fn compare_differential(
     baseline: &[ScenarioRunSummary],
     candidate: &[ScenarioRunSummary],

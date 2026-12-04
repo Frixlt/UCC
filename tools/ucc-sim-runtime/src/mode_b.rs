@@ -234,6 +234,7 @@ pub fn run_mode_b_concurrent(config: ModeBConfig) -> ModeBReport {
             }
         }
         drop(rx);
+        drop(reply_txs);
     });
 
     let total_requests = committed_ops + rejected_or_degraded_ops;

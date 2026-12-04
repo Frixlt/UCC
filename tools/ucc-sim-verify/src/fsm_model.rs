@@ -102,6 +102,13 @@ impl FsmState {
 
     #[inline]
     const fn pack(self) -> u32 {
+        const {
+            assert!(MAX_OWNER_GEN <= 0x3);
+            assert!(MAX_SEQ <= 0x7);
+            assert!(MAX_BOOT_ID <= 0x1);
+            assert!(MAX_DEADMAN_TTL <= 0x3);
+            assert!(MAX_RECONCILE_ATTEMPTS < 0x3);
+        }
         let tx = (self.tx as u32) & 0x7;
         let lc = (self.lifecycle as u32) & 0x3;
         let og = (self.owner_gen as u32) & 0x3;

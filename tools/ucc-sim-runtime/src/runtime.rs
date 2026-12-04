@@ -237,10 +237,19 @@ impl SimRuntime {
                                 .insert("thermal_ceiling_105c".to_owned(), "violation".to_owned());
                         }
                     }
-                } else if prev_status.is_none() {
-                    self.oracle
+                } else if prev_status != Some("violation") && prev_status != Some("pass") {
+                    if let Some(slot) = self
+                        .oracle
                         .invariant_outcomes
-                        .insert("thermal_ceiling_105c".to_owned(), "pass".to_owned());
+                        .get_mut("thermal_ceiling_105c")
+                    {
+                        slot.clear();
+                        slot.push_str("pass");
+                    } else {
+                        self.oracle
+                            .invariant_outcomes
+                            .insert("thermal_ceiling_105c".to_owned(), "pass".to_owned());
+                    }
                 }
                 if self.black_box.is_enabled() {
                     #[derive(serde::Serialize)]

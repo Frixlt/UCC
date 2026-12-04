@@ -17,7 +17,6 @@ use serde::{Deserialize, Serialize};
 /// Current version of the `SimTrace` wire/storage schema.
 pub const SIM_TRACE_SCHEMA_VERSION: u32 = 1;
 
-/// Hard upper bound for the opt-in Black-Box ring buffer (256 KiB per `STAND.TRACE`).
 /// Estimated memory footprint of a single [`TraceGapRecord`] in bytes.
 pub const GAP_RECORD_EST_BYTES: usize = 64;
 
@@ -32,6 +31,7 @@ pub fn max_gaps_for(max_bytes: usize) -> usize {
     (max_bytes / (GAP_RECORD_EST_BYTES * 4)).clamp(1, 256)
 }
 
+/// Hard upper bound for the opt-in Black-Box ring buffer (256 KiB per `STAND.TRACE`).
 pub const BLACK_BOX_MAX_BYTES: usize = 256 * 1024;
 
 /// Privacy classification for trace records (`STAND.TRACE-AC01`, `C07`).
@@ -463,7 +463,8 @@ impl SimTrace {
     pub fn to_canonical_json(&self) -> Result<String, String> {
         let cap = self
             .used_bytes
-            .saturating_add(self.gaps.len().saturating_mul(128))
+            .min(BLACK_BOX_MAX_BYTES)
+            .saturating_add(self.gaps.len().min(256).saturating_mul(128))
             .saturating_add(256);
         let mut buf = Vec::with_capacity(cap);
         serde_json::to_writer(&mut buf, self)

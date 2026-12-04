@@ -114,6 +114,7 @@ impl M16StandHarness {
         let corr_id = self.next_corr_id;
         self.next_corr_id = self.next_corr_id.saturating_add(1);
         let action_payload = ActionPayload::Core(payload);
+        let has_session = session.is_some();
         let env = ActionEnvelope {
             correlation_id: corr_id,
             request: ActionRequest {
@@ -142,10 +143,15 @@ impl M16StandHarness {
                 correlation_id: corr_id,
                 outcome: &resp.outcome,
             }) {
+                let privacy = if has_session {
+                    TracePrivacyClass::RedactedPrivate
+                } else {
+                    TracePrivacyClass::PublicTelemetry
+                };
                 let _ = self.black_box.push(
                     self.clock.boot_now().boot_ns,
                     "m16_action",
-                    TracePrivacyClass::PublicTelemetry,
+                    privacy,
                     payload_json,
                 );
             }
