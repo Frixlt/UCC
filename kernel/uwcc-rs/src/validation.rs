@@ -466,7 +466,7 @@ impl DeadmanState {
         if self.suspending || self.shutting_down {
             return Err(DeadmanError::Busy);
         }
-        if owner_generation == 0 || owner_generation == u64::MAX {
+        if owner_generation == 0 || owner_generation == u64::MAX || seq == u64::MAX {
             return Err(DeadmanError::InvalidArgument);
         }
         if self.restore_pending {
@@ -1218,6 +1218,10 @@ mod tests {
         );
         assert_eq!(
             dm.claim(nz(100), u64::MAX, 0, 0, 1_000),
+            Err(DeadmanError::InvalidArgument)
+        );
+        assert_eq!(
+            dm.claim(nz(100), 1, u64::MAX, 0, 1_000),
             Err(DeadmanError::InvalidArgument)
         );
 

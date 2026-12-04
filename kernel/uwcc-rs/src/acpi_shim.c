@@ -538,7 +538,7 @@ static void uwcc_deadman_schedule_restore_locked(bool only_if_idle, unsigned lon
 	if (!uwcc_deadman.restore_pending) {
 		uwcc_deadman.restore_only_if_idle = only_if_idle;
 		uwcc_deadman.restore_epoch++;
-	} else if (!only_if_idle) {
+	} else if (!only_if_idle && uwcc_deadman.restore_only_if_idle) {
 		uwcc_deadman.restore_only_if_idle = false;
 		uwcc_deadman.restore_epoch++;
 	}
@@ -563,7 +563,7 @@ static void uwcc_deadman_trigger_restore_nonblocking(bool only_if_idle)
 	if (!uwcc_deadman.restore_pending) {
 		uwcc_deadman.restore_only_if_idle = only_if_idle;
 		uwcc_deadman.restore_epoch++;
-	} else if (!only_if_idle) {
+	} else if (!only_if_idle && uwcc_deadman.restore_only_if_idle) {
 		/* Never downgrade an already-pending mandatory restore to only_if_idle. */
 		uwcc_deadman.restore_only_if_idle = false;
 		uwcc_deadman.restore_epoch++;
@@ -680,8 +680,8 @@ static void uwcc_bounded_restore_work_fn(struct work_struct *work)
 
 	spin_lock(&uwcc_deadman_lock);
 	uwcc_bounded_restore_active = false;
-	spin_unlock(&uwcc_deadman_lock);
 	complete_all(&uwcc_bounded_restore_done);
+	spin_unlock(&uwcc_deadman_lock);
 }
 
 static DECLARE_WORK(uwcc_bounded_restore_work, uwcc_bounded_restore_work_fn);

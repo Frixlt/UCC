@@ -4,7 +4,12 @@
 
 use std::fmt::Write;
 use std::fs;
+use std::io::{self, Read, Write as IoWrite};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Hard upper bound on generated file reads in `check_zero_diff` (4 MiB).
+const MAX_GENERATED_BYTES: u64 = 4 * 1024 * 1024;
 
 use crate::spec::{load_hardware_spec, HardwareSpec, SpecError};
 
@@ -217,19 +222,26 @@ pub fn generate_validation_gen_rs(spec: &HardwareSpec) -> String {
     // is_valid_ec_read_addr_gen
     let _ = writeln!(out, "#[inline]");
     let _ = writeln!(out, "pub(crate) const fn is_valid_ec_read_addr_gen(addr: u16) -> bool {{");
-    match (l.ec_read_addr_min == 0, l.ec_read_addr_max == u16::MAX) {
-        (true, true) => {
-            let _ = writeln!(out, "    let _ = addr;");
-            let _ = writeln!(out, "    true");
-        }
-        (true, false) => {
-            let _ = writeln!(out, "    addr <= EC_READ_ADDR_MAX");
-        }
-        (false, true) => {
-            let _ = writeln!(out, "    addr >= EC_READ_ADDR_MIN");
-        }
-        (false, false) => {
-            let _ = writeln!(out, "    addr >= EC_READ_ADDR_MIN && addr <= EC_READ_ADDR_MAX");
+    if l.ec_read_addr_min == l.ec_read_addr_max {
+        let _ = writeln!(out, "    addr == EC_READ_ADDR_MIN");
+    } else {
+        match (l.ec_read_addr_min == 0, l.ec_read_addr_max == u16::MAX) {
+            (true, true) => {
+                let _ = writeln!(out, "    let _ = addr;");
+                let _ = writeln!(out, "    true");
+            }
+            (true, false) => {
+                let _ = writeln!(out, "    addr <= EC_READ_ADDR_MAX");
+            }
+            (false, true) => {
+                let _ = writeln!(out, "    addr >= EC_READ_ADDR_MIN");
+            }
+            (false, false) => {
+                let _ = writeln!(
+                    out,
+                    "    addr >= EC_READ_ADDR_MIN && addr <= EC_READ_ADDR_MAX"
+                );
+            }
         }
     }
     let _ = writeln!(out, "}}");
@@ -293,11 +305,13 @@ pub fn generate_validation_gen_rs(spec: &HardwareSpec) -> String {
             sanitize_line_comment(&r.notes)
         );
     }
-    let _ = writeln!(
-        out,
-        "        _ if is_valid_ec_write_addr_gen(addr) => 0xFF,"
-    );
-    let _ = writeln!(out, "        _ => 0x00,");
+    if rmw_rules.len() < usize::from(u16::MAX) + 1 {
+        let _ = writeln!(
+            out,
+            "        _ if is_valid_ec_write_addr_gen(addr) => 0xFF,"
+        );
+        let _ = writeln!(out, "        _ => 0x00,");
+    }
     let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
@@ -325,33 +339,49 @@ pub fn generate_validation_gen_rs(spec: &HardwareSpec) -> String {
                 sanitize_line_comment(&r.notes)
             );
         }
-        let _ = writeln!(out, "        _ => 0x00,");
+        if clear_rules.len() < usize::from(u16::MAX) + 1 {
+            let _ = writeln!(out, "        _ => 0x00,");
+        }
         let _ = writeln!(out, "    }}");
     }
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
 
-    // is_manual_fan_ec_addr_gen
-    let manual_arms: Vec<String> = write_ranges
-        .iter()
-        .filter(|r| r.manual_fan)
-        .map(|r| {
-            if r.start == r.end {
-                format!("0x{:04X}", r.start)
-            } else {
-                format!("0x{:04X}..=0x{:04X}", r.start, r.end)
+    // is_manual_fan_ec_addr_gen (coalesce contiguous ranges to avoid clippy::manual_range_patterns)
+    let mut manual_merged: Vec<(u16, u16)> = Vec::new();
+    for r in write_ranges.iter().filter(|r| r.manual_fan) {
+        if let Some(last) = manual_merged.last_mut() {
+            if u32::from(r.start) <= u32::from(last.1) + 1 {
+                if r.end > last.1 {
+                    last.1 = r.end;
+                }
+                continue;
             }
-        })
-        .collect();
+        }
+        manual_merged.push((r.start, r.end));
+    }
     let _ = writeln!(out, "#[inline]");
     let _ = writeln!(
         out,
         "pub(crate) const fn is_manual_fan_ec_addr_gen(addr: u16) -> bool {{"
     );
-    if manual_arms.is_empty() {
+    if manual_merged.is_empty() {
         let _ = writeln!(out, "    let _ = addr;");
         let _ = writeln!(out, "    false");
+    } else if manual_merged.len() == 1 && manual_merged[0] == (0, u16::MAX) {
+        let _ = writeln!(out, "    let _ = addr;");
+        let _ = writeln!(out, "    true");
     } else {
+        let manual_arms: Vec<String> = manual_merged
+            .iter()
+            .map(|&(start, end)| {
+                if start == end {
+                    format!("0x{start:04X}")
+                } else {
+                    format!("0x{start:04X}..=0x{end:04X}")
+                }
+            })
+            .collect();
         let _ = writeln!(out, "    matches!(addr, {})", manual_arms.join(" | "));
     }
     let _ = writeln!(out, "}}");
@@ -369,16 +399,24 @@ pub fn generate_validation_gen_rs(spec: &HardwareSpec) -> String {
     } else {
         let _ = writeln!(out, "    match addr {{");
         for r in &safe_auto_rules {
-            let _ = writeln!(
-                out,
-                "        0x{:04X} => (val & 0x{:02X}) == 0, // [{}] {}",
-                r.addr,
-                r.clear_mask,
-                r.evidence,
-                sanitize_line_comment(&r.notes)
-            );
+            let comment = sanitize_line_comment(&r.notes);
+            if r.clear_mask == u8::MAX {
+                let _ = writeln!(
+                    out,
+                    "        0x{:04X} => val == 0, // [{}] {}",
+                    r.addr, r.evidence, comment
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "        0x{:04X} => (val & 0x{:02X}) == 0, // [{}] {}",
+                    r.addr, r.clear_mask, r.evidence, comment
+                );
+            }
         }
-        let _ = writeln!(out, "        _ => false,");
+        if safe_auto_rules.len() < usize::from(u16::MAX) + 1 {
+            let _ = writeln!(out, "        _ => false,");
+        }
         let _ = writeln!(out, "    }}");
     }
     let _ = writeln!(out, "}}");
@@ -572,18 +610,42 @@ pub fn write_generated_files(repo_root: &Path) -> Result<(), SpecError> {
 }
 
 fn write_atomic(target: &Path, data: &[u8]) -> Result<(), SpecError> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let file_name = target
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("generated");
-    let tmp_path = target.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
-    if let Err(e) = fs::write(&tmp_path, data) {
+    let pid = std::process::id();
+
+    let (tmp_path, mut file) = loop {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = target.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => break (candidate, f),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(SpecError::Io(format!(
+                    "failed to create temporary file {}: {e}",
+                    candidate.display()
+                )));
+            }
+        }
+    };
+
+    if let Err(e) = file.write_all(data).and_then(|()| file.sync_all()) {
+        drop(file);
         let _ = fs::remove_file(&tmp_path);
         return Err(SpecError::Io(format!(
-            "failed to write temporary file {}: {e}",
+            "failed to write/sync temporary file {}: {e}",
             tmp_path.display()
         )));
     }
+    drop(file);
+
     if let Err(e) = fs::rename(&tmp_path, target) {
         let _ = fs::remove_file(&tmp_path);
         return Err(SpecError::Io(format!(
@@ -593,6 +655,47 @@ fn write_atomic(target: &Path, data: &[u8]) -> Result<(), SpecError> {
         )));
     }
     Ok(())
+}
+
+fn read_regular_bounded(path: &Path) -> Result<Vec<u8>, String> {
+    let sym_meta = fs::symlink_metadata(path).map_err(|e| format!("failed to stat: {e}"))?;
+    if sym_meta.file_type().is_symlink() {
+        return Err("refusing to read symlink generated file".to_string());
+    }
+    if !sym_meta.file_type().is_file() {
+        return Err("refusing to read non-regular generated file".to_string());
+    }
+    let mut open_opts = fs::OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        const LINUX_O_NOFOLLOW: i32 = 0x20000;
+        const LINUX_O_NONBLOCK: i32 = 0x0800;
+        open_opts.custom_flags(LINUX_O_NOFOLLOW | LINUX_O_NONBLOCK);
+    }
+    let file = open_opts.open(path).map_err(|e| format!("failed to open: {e}"))?;
+    let fd_meta = file.metadata().map_err(|e| format!("failed to fstat: {e}"))?;
+    if !fd_meta.file_type().is_file() {
+        return Err("refusing to read non-regular opened generated file".to_string());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if sym_meta.dev() != fd_meta.dev() || sym_meta.ino() != fd_meta.ino() {
+            return Err("generated file changed identity between stat and open".to_string());
+        }
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_GENERATED_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("failed to read: {e}"))?;
+    if bytes.len() as u64 > MAX_GENERATED_BYTES {
+        return Err(format!(
+            "generated file exceeds maximum allowed size ({MAX_GENERATED_BYTES} bytes)"
+        ));
+    }
+    Ok(bytes)
 }
 
 /// Performs CI zero-diff verification against `repo_root`.
@@ -621,7 +724,7 @@ pub fn check_zero_diff(repo_root: &Path) -> Result<(), Vec<SpecDiff>> {
     let mut diffs = Vec::new();
     for (rel, expected) in expected_files {
         let full = repo_root.join(rel);
-        match fs::read(&full) {
+        match read_regular_bounded(&full) {
             Ok(actual) if actual == expected.as_bytes() => {}
             Ok(actual) => {
                 let exp_bytes = expected.as_bytes();

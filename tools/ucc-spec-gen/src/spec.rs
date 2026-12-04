@@ -236,7 +236,19 @@ pub fn load_hardware_spec(path: &Path) -> Result<HardwareSpec, SpecError> {
             path.display()
         )));
     }
-    let file = fs::File::open(path)
+    let mut open_opts = fs::OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NOFOLLOW (0x20000) | O_NONBLOCK (0x800) on Linux x86_64/aarch64: atomically
+        // reject symlinks (ELOOP) and avoid blocking indefinitely on FIFOs/devices.
+        const LINUX_O_NOFOLLOW: i32 = 0x20000;
+        const LINUX_O_NONBLOCK: i32 = 0x0800;
+        open_opts.custom_flags(LINUX_O_NOFOLLOW | LINUX_O_NONBLOCK);
+    }
+    let file = open_opts
+        .open(path)
         .map_err(|e| SpecError::Io(format!("failed to open {}: {e}", path.display())))?;
     let fd_meta = file
         .metadata()
@@ -246,6 +258,16 @@ pub fn load_hardware_spec(path: &Path) -> Result<HardwareSpec, SpecError> {
             "refusing to read non-regular opened spec {}",
             path.display()
         )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if sym_meta.dev() != fd_meta.dev() || sym_meta.ino() != fd_meta.ino() {
+            return Err(SpecError::Io(format!(
+                "spec path {} changed identity between stat and open (TOCTOU rejected)",
+                path.display()
+            )));
+        }
     }
     let mut bytes = Vec::new();
     file.take(MAX_SPEC_BYTES + 1)

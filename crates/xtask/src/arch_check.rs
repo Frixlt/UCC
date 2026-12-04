@@ -1462,6 +1462,8 @@ fn preprocess_rust_source(content: &str, strip_cfg_test: bool, mask_strings: boo
     let mut bracket_depth_code = 0usize;
     let mut pending_cfg_test = false;
     let mut pending_depth = 0usize;
+    let mut pending_paren = 0usize;
+    let mut pending_bracket = 0usize;
     let mut in_cfg_test = false;
     let mut cfg_test_depth = 0usize;
 
@@ -1694,6 +1696,8 @@ fn preprocess_rust_source(content: &str, strip_cfg_test: bool, mask_strings: boo
             if is_cfg_test_attribute(attr_clean.trim()) {
                 pending_cfg_test = true;
                 pending_depth = brace_depth;
+                pending_paren = paren_depth;
+                pending_bracket = bracket_depth_code;
                 push_masked(&mut out, &bytes[start..j]);
             } else if pending_cfg_test {
                 push_masked(&mut out, &bytes[start..j]);
@@ -1742,6 +1746,35 @@ fn preprocess_rust_source(content: &str, strip_cfg_test: bool, mask_strings: boo
             continue;
         }
 
+        if b == b')'
+            && strip_cfg_test
+            && pending_cfg_test
+            && !in_cfg_test
+            && brace_depth == pending_depth
+            && paren_depth == pending_paren
+            && bracket_depth_code == pending_bracket
+        {
+            pending_cfg_test = false;
+            paren_depth = paren_depth.saturating_sub(1);
+            out.push(b);
+            i += 1;
+            continue;
+        }
+        if b == b']'
+            && strip_cfg_test
+            && pending_cfg_test
+            && !in_cfg_test
+            && brace_depth == pending_depth
+            && paren_depth == pending_paren
+            && bracket_depth_code == pending_bracket
+        {
+            pending_cfg_test = false;
+            bracket_depth_code = bracket_depth_code.saturating_sub(1);
+            out.push(b);
+            i += 1;
+            continue;
+        }
+
         match b {
             b'(' => paren_depth = paren_depth.saturating_add(1),
             b')' => paren_depth = paren_depth.saturating_sub(1),
@@ -1755,8 +1788,8 @@ fn preprocess_rust_source(content: &str, strip_cfg_test: bool, mask_strings: boo
             && pending_cfg_test
             && !in_cfg_test
             && brace_depth == pending_depth
-            && paren_depth == 0
-            && bracket_depth_code == 0
+            && paren_depth == pending_paren
+            && bracket_depth_code == pending_bracket
         {
             pending_cfg_test = false;
             out.push(b' ');
@@ -1850,6 +1883,7 @@ pub fn check_safety_contract_isolation(repo_root: &Path) -> Phase2GateReport {
                     "crates/ucc-hardware",
                     "kernel/uwcc-rs",
                     "tools/ucc-spec-gen",
+                    "../ucc-spec-gen",
                 ] {
                     if unescaped_all.contains(forbidden_path) {
                         violations.push(format!(
@@ -1857,9 +1891,29 @@ pub fn check_safety_contract_isolation(repo_root: &Path) -> Phase2GateReport {
                         ));
                     }
                 }
-                for (idx, (code, raw_code)) in
-                    code_only.lines().zip(with_strings.lines()).enumerate()
-                {
+                let code_compact: String = code_only.chars().filter(|c| !c.is_whitespace()).collect();
+                let has_path_inclusion = code_contains_ident(&code_only, "include")
+                    || code_contains_ident(&code_only, "include_str")
+                    || code_contains_ident(&code_only, "include_bytes")
+                    || code_compact.contains("#[path=");
+                if has_path_inclusion {
+                    if code_contains_ident(&code_only, "concat") || unescaped_all.contains("../..") {
+                        violations.push(format!(
+                            "{rel}: forbidden dynamic `concat!` or parent-traversal path inclusion"
+                        ));
+                    } else if unescaped_all.contains("../") || unescaped_all.contains("..\\") {
+                        let stripped = unescaped_all.replace("../Cargo.toml", "");
+                        if !rel.contains("/tests/")
+                            || stripped.contains("../")
+                            || stripped.contains("..\\")
+                        {
+                            violations.push(format!(
+                                "{rel}: forbidden parent-directory traversal in path inclusion"
+                            ));
+                        }
+                    }
+                }
+                for (idx, code) in code_only.lines().enumerate() {
                     for forbidden in FORBIDDEN_SAFETY_CONTRACT_DEPS {
                         if code_contains_ident(code, forbidden) {
                             violations.push(format!(
@@ -1869,18 +1923,6 @@ pub fn check_safety_contract_isolation(repo_root: &Path) -> Phase2GateReport {
                                 forbidden
                             ));
                         }
-                    }
-                    if (code_contains_ident(code, "include")
-                        || code_contains_ident(code, "include_str")
-                        || code_contains_ident(code, "include_bytes")
-                        || code.contains("#[path"))
-                        && (code_contains_ident(code, "concat") || raw_code.contains("../.."))
-                    {
-                        violations.push(format!(
-                            "{}:{}: forbidden dynamic or parent-traversal path inclusion",
-                            rel,
-                            idx + 1
-                        ));
                     }
                 }
             }
@@ -1995,7 +2037,11 @@ pub fn check_safety_contract_manifest_content(content: &str) -> Vec<String> {
         let lhs_is_target_path_or_build = lhs_segs
             .last()
             .is_some_and(|k| k == "path" || k == "build");
-        if lhs_is_target_path_or_build {
+        let rhs_has_inline_path_or_build = split.is_some_and(|(_, rhs)| {
+            (rhs.contains("path") || rhs.contains("build"))
+                && (rhs.contains('{') || rhs.contains('['))
+        });
+        if lhs_is_target_path_or_build || rhs_has_inline_path_or_build {
             if let Some((_, rhs)) = split {
                 let rhs_clean = rhs.trim();
                 if rhs_clean.contains("..")
@@ -2425,17 +2471,12 @@ fn scan_safety_contract_source(
             continue;
         }
         let line_no = prod_masked[..abs].bytes().filter(|&b| b == b'\n').count() + 1;
-        // Catch struct-literal field-init shorthand (`SafetyInvariant { ..., citation, }` or `citation }`).
+        // Catch struct-literal field-init shorthand (`..., citation,` or `..., citation }`),
+        // independent of intervening `{ ... }` blocks or type aliases (`Inv`, `Self`).
         if mbytes[next_pos] == b',' || mbytes[next_pos] == b'}' {
             let prefix = prod_masked[..abs].trim_end();
             let preceded_by_field_sep = prefix.ends_with(',') || prefix.ends_with('{');
-            let in_invariant_lit = prefix
-                .rfind("SafetyInvariant")
-                .is_some_and(|pos| {
-                    let between = &prefix[pos..];
-                    between.contains('{') && !between.contains('}')
-                });
-            if preceded_by_field_sep && in_invariant_lit {
+            if preceded_by_field_sep {
                 citation_count += 1;
                 violations.push(format!(
                     "{rel_path}:{line_no}: non-literal field-init shorthand for `citation`"
@@ -2452,13 +2493,11 @@ fn scan_safety_contract_source(
 
         let rhs = prod[next_pos + 1..].trim_start();
         let prefix = prod_masked[..abs].trim_end();
-        let in_invariant_lit = prefix
-            .rfind("SafetyInvariant")
-            .is_some_and(|pos| {
-                let between = &prefix[pos..];
-                between.contains('{') && !between.contains('}') && !prefix[..pos].trim_end().ends_with("struct")
-            });
-        if !in_invariant_lit && is_citation_type_annotation(rhs) {
+        let is_decl_site = prefix.ends_with("pub")
+            || prefix.ends_with(")")
+            || prefix.ends_with("(")
+            || prefix.ends_with("let");
+        if is_decl_site && is_citation_type_annotation(rhs) {
             continue;
         }
 
@@ -2870,6 +2909,11 @@ fn extract_top_level_fn_bodies<'a>(
             while j < len && bytes[j].is_ascii_whitespace() {
                 j += 1;
             }
+            let j = if prod_content[j..].starts_with("r#") {
+                j + 2
+            } else {
+                j
+            };
             if prod_content[j..].starts_with(fn_name) {
                 let after = j + fn_name.len();
                 let right_ok = after == len || !is_ident_continue(bytes[after]);
@@ -3066,12 +3110,21 @@ pub fn validate_kernel_validation_source(
     let mut violations = Vec::new();
     let prod = preprocess_rust_source(content, true, true);
 
-    // Reject non-test `#[cfg(...)]` attributes in safety validation modules to block dead-code decoys
-    // such as `#[cfg(any())] const UWCC_PWBT_MAX_WATTS: u32 = 2400;`.
+    // Reject non-test `#[cfg(...)]`, `#[cfg_attr(...)]`, and `macro_rules!` in safety validation
+    // modules to block dead-code decoys and macro-generated shadowing.
     let prod_compact: String = prod.chars().filter(|c| !c.is_whitespace()).collect();
-    if prod_compact.contains("#[cfg(") || prod_compact.contains("#![cfg(") {
+    if prod_compact.contains("#[cfg(")
+        || prod_compact.contains("#![cfg(")
+        || prod_compact.contains("#[cfg_attr(")
+        || prod_compact.contains("#![cfg_attr(")
+    {
         violations.push(format!(
-            "{rel_path}: non-test `#[cfg(...)]` attribute is forbidden in kernel safety validation module"
+            "{rel_path}: non-test `#[cfg(...)]`/`#[cfg_attr(...)]` attribute is forbidden in kernel safety validation module"
+        ));
+    }
+    if prod_compact.contains("macro_rules!") {
+        violations.push(format!(
+            "{rel_path}: `macro_rules!` is forbidden in kernel safety validation module"
         ));
     }
 
@@ -3210,6 +3263,11 @@ fn parse_unique_rust_const_u64(
             while j < len && bytes[j].is_ascii_whitespace() {
                 j += 1;
             }
+            let j = if prod_content[j..].starts_with("r#") {
+                j + 2
+            } else {
+                j
+            };
             if prod_content[j..].starts_with(const_name) {
                 let after_name = j + const_name.len();
                 let right_ok = after_name == len || !is_ident_continue(bytes[after_name]);
@@ -4129,5 +4187,50 @@ path = "../../crates/ucc-hardware/src/lib.rs"
             "deadman_min_ms",
         );
         assert_eq!(vals, vec![8_000]);
+
+        // Round-3 P0-1 regression: #[cfg(test)] inside fn params (...) or array [...] must not mask prod code.
+        let mut r3_p0_1 = Vec::new();
+        scan_safety_contract_source(
+            "lib.rs",
+            r#"pub fn mk(#[cfg(test)] _x: u8) -> SafetyInvariant { SafetyInvariant { source: SafetySource::FirmwareDisassembly, citation: "" } }
+pub const BAD: [SafetyInvariant; 1] = [#[cfg(test)] DUMMY, SafetyInvariant { source: SafetySource::FirmwareDisassembly, citation: "" }];
+"#,
+            &mut r3_p0_1,
+        );
+        assert!(r3_p0_1.len() >= 4, "fn-param/array #[cfg(test)] must not mask prod code: {r3_p0_1:?}");
+
+        // Round-3 P0-2 regression: #[cfg_attr(all(), cfg(any()))] + raw ident `r#` must fail Gate 4.
+        let decoy_r3 = format!(
+            "#[cfg_attr(all(), cfg(any()))]\n{}\npub const r#UWCC_PWBT_MAX_WATTS: u32 = 99_999;\n",
+            live_gen
+        );
+        let bad_r3 = validate_kernel_validation_source(
+            VALIDATION_GEN_REL_PATH,
+            "ec_write_clear_mask_gen",
+            &decoy_r3,
+            KernelSafetyBounds::default(),
+        );
+        assert!(
+            bad_r3.iter().any(|m| m.contains("cfg_attr"))
+                && bad_r3.iter().any(|m| m.contains("duplicate")),
+            "cfg_attr + r# decoy must fail Gate 4: {bad_r3:?}"
+        );
+
+        // Round-3 P1-6 regression: inline table `lib = { path = "../../..." }` must fail Gate 1.
+        let v_inline_lib = check_safety_contract_manifest_content(
+            "lib = { path = \"../../crates/ucc-hardware/src/lib.rs\" }\n",
+        );
+        assert!(!v_inline_lib.is_empty(), "inline lib path must fail Gate 1");
+
+        // Round-3 P1-7 regression: block before citation and type alias `Inv` must fail Gate 2.
+        let mut r3_p1_7 = Vec::new();
+        scan_safety_contract_source(
+            "lib.rs",
+            r#"type Inv = SafetyInvariant;
+pub fn mk() { let citation = ""; let str = ""; let _ = SafetyInvariant { source: { SafetySource::PhysicalLimit }, citation }; let _ = SafetyInvariant { source: { SafetySource::PhysicalLimit }, citation: str }; let _ = Inv { source: SafetySource::PhysicalLimit, citation }; }
+"#,
+            &mut r3_p1_7,
+        );
+        assert_eq!(r3_p1_7.len(), 3, "block/alias shorthand & local str must fail Gate 2: {r3_p1_7:?}");
     }
 }
