@@ -130,17 +130,25 @@ async fn dbus_superset_contract_preserves_130_legacy_plus_4_m16_methods_and_7_si
         .await
         .unwrap();
 
-    let caps: GetCapabilitiesResponseDto =
-        serde_json::from_str(&primary.get_capabilities_json().await.unwrap()).unwrap();
-    assert_eq!(caps.contract_version, CONTRACT_VERSION);
-
-    let leases: GetActiveLeasesResponseDto =
-        serde_json::from_str(&legacy.get_active_leases_json().await.unwrap()).unwrap();
-    assert_eq!(leases.contract_version, CONTRACT_VERSION);
-
-    let diag: GetDiagnosticsResponseDto =
-        serde_json::from_str(&primary.get_diagnostics_json().await.unwrap()).unwrap();
-    assert_eq!(diag.contract_version, CONTRACT_VERSION);
+    for (caps_raw, leases_raw, diag_raw) in [
+        (
+            primary.get_capabilities_json().await.unwrap(),
+            primary.get_active_leases_json().await.unwrap(),
+            primary.get_diagnostics_json().await.unwrap(),
+        ),
+        (
+            legacy.get_capabilities_json().await.unwrap(),
+            legacy.get_active_leases_json().await.unwrap(),
+            legacy.get_diagnostics_json().await.unwrap(),
+        ),
+    ] {
+        let caps: GetCapabilitiesResponseDto = serde_json::from_str(&caps_raw).unwrap();
+        assert_eq!(caps.contract_version, CONTRACT_VERSION);
+        let leases: GetActiveLeasesResponseDto = serde_json::from_str(&leases_raw).unwrap();
+        assert_eq!(leases.contract_version, CONTRACT_VERSION);
+        let diag: GetDiagnosticsResponseDto = serde_json::from_str(&diag_raw).unwrap();
+        assert_eq!(diag.contract_version, CONTRACT_VERSION);
+    }
 
     let ctrl_payload = ActionPayload::Core(CoreCommand::SetTempProfile {
         profile_id: "quiet".to_string(),
@@ -155,12 +163,31 @@ async fn dbus_superset_contract_preserves_130_legacy_plus_4_m16_methods_and_7_si
         lease: None,
     })
     .unwrap();
-    let p_exec = primary.execute_action_json(&ctrl_req_json).await.unwrap();
-    assert!(!p_exec.is_empty());
-    let l_exec = legacy.execute_action_json(&ctrl_req_json).await.unwrap();
-    assert!(!l_exec.is_empty());
+    let bad_payload = format!("{{not_json_{}", "я".repeat(180));
+    for (exec_raw, bad_raw) in [
+        (
+            primary.execute_action_json(&ctrl_req_json).await.unwrap(),
+            primary.execute_action_json(&bad_payload).await.unwrap(),
+        ),
+        (
+            legacy.execute_action_json(&ctrl_req_json).await.unwrap(),
+            legacy.execute_action_json(&bad_payload).await.unwrap(),
+        ),
+    ] {
+        let exec_dto: ucc_contracts::ExecuteActionResponseDto =
+            serde_json::from_str(&exec_raw).expect("valid ExecuteActionResponseDto");
+        assert_eq!(exec_dto.contract_version, CONTRACT_VERSION);
 
-    // Negative control: DenyAllAuthorizer rejects all 4 M16 methods with AccessDenied.
+        // Malformed UTF-8/JSON pre-auth rejection must never panic and must return structured DTO.
+        let bad_dto: ucc_contracts::ExecuteActionResponseDto =
+            serde_json::from_str(&bad_raw).expect("structured parse rejection DTO");
+        assert!(matches!(
+            bad_dto.outcome,
+            ucc_contracts::ActionOutcome::Rejected(_)
+        ));
+    }
+
+    // Negative control: DenyAllAuthorizer rejects all 4 M16 methods on BOTH primary & legacy paths.
     let deny_name = format!("com.uniwill.uccd.m16_deny_{}", std::process::id());
     let deny_conn = Builder::session()
         .unwrap()
@@ -176,7 +203,7 @@ async fn dbus_superset_contract_preserves_130_legacy_plus_4_m16_methods_and_7_si
     )
     .await
     .unwrap();
-    let deny_proxy = UccdProxy::builder(&client)
+    let deny_primary = UccdProxy::builder(&client)
         .destination(deny_name.as_str())
         .unwrap()
         .path("/com/uniwill/uccd")
@@ -184,24 +211,49 @@ async fn dbus_superset_contract_preserves_130_legacy_plus_4_m16_methods_and_7_si
         .build()
         .await
         .unwrap();
-    assert!(deny_proxy.get_capabilities_json().await.is_err());
-    assert!(deny_proxy.get_active_leases_json().await.is_err());
-    assert!(deny_proxy.get_diagnostics_json().await.is_err());
-    let denied_exec_raw = deny_proxy
-        .execute_action_json(&ctrl_req_json)
+    let deny_legacy = UccdLegacyProxy::builder(&client)
+        .destination(deny_name.as_str())
+        .unwrap()
+        .path("/de/uniwill/uccd")
+        .unwrap()
+        .build()
         .await
         .unwrap();
-    let denied_exec: ucc_contracts::ExecuteActionResponseDto =
-        serde_json::from_str(&denied_exec_raw).expect("structured rejection DTO");
-    assert!(
-        matches!(
-            denied_exec.outcome,
-            ucc_contracts::ActionOutcome::Rejected(ref err)
-                if err.code == ucc_contracts::ActionErrorCode::AuthDenied
-        ),
-        "expected AccessDenied rejection DTO, got {:?}",
-        denied_exec.outcome
-    );
+    for err in [
+        deny_primary.get_capabilities_json().await.unwrap_err(),
+        deny_primary.get_active_leases_json().await.unwrap_err(),
+        deny_primary.get_diagnostics_json().await.unwrap_err(),
+        deny_legacy.get_capabilities_json().await.unwrap_err(),
+        deny_legacy.get_active_leases_json().await.unwrap_err(),
+        deny_legacy.get_diagnostics_json().await.unwrap_err(),
+    ] {
+        assert!(
+            err.to_string().contains("AccessDenied"),
+            "expected AccessDenied, got {err}"
+        );
+    }
+    for denied_exec_raw in [
+        deny_primary
+            .execute_action_json(&ctrl_req_json)
+            .await
+            .unwrap(),
+        deny_legacy
+            .execute_action_json(&ctrl_req_json)
+            .await
+            .unwrap(),
+    ] {
+        let denied_exec: ucc_contracts::ExecuteActionResponseDto =
+            serde_json::from_str(&denied_exec_raw).expect("structured rejection DTO");
+        assert!(
+            matches!(
+                denied_exec.outcome,
+                ucc_contracts::ActionOutcome::Rejected(ref err)
+                    if err.code == ucc_contracts::ActionErrorCode::AuthDenied
+            ),
+            "expected AuthDenied rejection DTO, got {:?}",
+            denied_exec.outcome
+        );
+    }
 }
 
 #[test]

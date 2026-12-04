@@ -61,9 +61,7 @@ fn offload_lane_for_action(payload: &ucc_contracts::ActionPayload) -> OffloadLan
             | CoreCommand::UpdateCustomProfile { .. }
             | CoreCommand::DeleteCustomProfile { .. }
             | CoreCommand::SetStateMap { .. }
-            | CoreCommand::SetBatchStateMap { .. }
-            | CoreCommand::ApplyFanProfiles { .. }
-            | CoreCommand::RevertFanProfiles,
+            | CoreCommand::SetBatchStateMap { .. },
         ) => OffloadLane::Profile,
         ActionPayload::Core(
             CoreCommand::SetChargeThresholds { .. } | CoreCommand::SetChargeProfile { .. },
@@ -77,7 +75,10 @@ fn offload_lane_for_action(payload: &ucc_contracts::ActionPayload) -> OffloadLan
             | CoreCommand::SetNvidiaPowerOffset { .. }
             | CoreCommand::SetPowerDeviceSettings { .. }
             | CoreCommand::RegisterPowerRequest { .. }
-            | CoreCommand::UnregisterPowerRequest { .. },
+            | CoreCommand::UnregisterPowerRequest { .. }
+            | CoreCommand::SetMuxBootMode { .. }
+            | CoreCommand::ApplyFanProfiles { .. }
+            | CoreCommand::RevertFanProfiles,
         ) => OffloadLane::PowerGpu,
         ActionPayload::Core(
             CoreCommand::SetWaterCoolerFanSpeed { .. }
@@ -86,9 +87,7 @@ fn offload_lane_for_action(payload: &ucc_contracts::ActionPayload) -> OffloadLan
             | CoreCommand::EnableWaterCooler { .. },
         ) => OffloadLane::Cooler,
         ActionPayload::Core(
-            CoreCommand::SetDisplayBrightness { .. }
-            | CoreCommand::SetWebcam { .. }
-            | CoreCommand::SetMuxBootMode { .. },
+            CoreCommand::SetDisplayBrightness { .. } | CoreCommand::SetWebcam { .. },
         ) => OffloadLane::Display,
         ActionPayload::Core(
             CoreCommand::SetModeButtonAction { .. }
@@ -105,14 +104,12 @@ fn offload_lane_for_action(payload: &ucc_contracts::ActionPayload) -> OffloadLan
 async fn resolve_caller_unix_uid(conn: &zbus::Connection, sender: Option<&str>) -> Option<u32> {
     let sender = sender?;
     let bus_name = zbus::names::BusName::try_from(sender).ok()?;
-    let proxy = zbus::fdo::DBusProxy::new(conn).await.ok()?;
-    tokio::time::timeout(
-        Duration::from_millis(250),
-        proxy.get_connection_unix_user(bus_name),
-    )
+    tokio::time::timeout(Duration::from_millis(250), async {
+        let proxy = crate::auth::get_or_create_dbus_proxy(conn).await.ok()?;
+        proxy.get_connection_unix_user(bus_name).await.ok()
+    })
     .await
     .ok()?
-    .ok()
 }
 
 fn offload_queue_timeout() -> Duration {
@@ -462,7 +459,15 @@ where
         .map_err(|err| format!("{label} offload queue rejected ({lane:?}): {err}"))?;
     match rx.await {
         Ok(Ok(val)) => Ok(val),
-        Ok(Err(_)) => Err(format!("{label} offload worker panicked ({lane:?})")),
+        Ok(Err(payload)) => {
+            let reason = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("non-string panic payload");
+            tracing::error!(label, ?lane, reason, "D-Bus offload worker panicked");
+            Err(format!("{label} offload worker panicked ({lane:?})"))
+        }
         Err(_) => Err(format!("{label} offload worker dropped channel ({lane:?})")),
     }
 }
@@ -3934,7 +3939,11 @@ macro_rules! impl_uccd_methods {
                     Ok(req) => req,
                     Err(mut err) => {
                         if err.message.len() > 256 {
-                            err.message.truncate(256);
+                            let mut cut = 256;
+                            while cut > 0 && !err.message.is_char_boundary(cut) {
+                                cut -= 1;
+                            }
+                            err.message.truncate(cut);
                         }
                         return reject_json(err);
                     }

@@ -305,3 +305,102 @@ fn m16_named_pipe_eof_auto_revokes_session_bound_lease_end_to_end() {
         active.leases
     );
 }
+
+#[test]
+fn m16_facade_suspend_resume_shutdown_and_peer_temp_profile_restore() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let backend = build_backend(tmp.path());
+    backend.activate_hardware();
+
+    // Two sessions acquire SessionBound TempProfile leases; disconnecting the first must
+    // preserve the second session's profile instead of clearing active_profile_id.
+    let req_a = ActionRequest {
+        id: ActionId::new("core.profile.set_temp"),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: None,
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ActionPayload::Core(CoreCommand::SetTempProfile {
+            profile_id: "performance".to_string(),
+        }),
+        lease: Some(LeaseSpec {
+            scope: LeaseScope::SessionBound,
+            ttl_ms: None,
+        }),
+    };
+    let req_b = ActionRequest {
+        id: ActionId::new("core.profile.set_temp"),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: None,
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ActionPayload::Core(CoreCommand::SetTempProfile {
+            profile_id: "quiet".to_string(),
+        }),
+        lease: Some(LeaseSpec {
+            scope: LeaseScope::SessionBound,
+            ttl_ms: None,
+        }),
+    };
+    let ra: ExecuteActionResponseDto = serde_json::from_str(&backend.execute_action_json(
+        &serde_json::to_string(&req_a).unwrap(),
+        ":1.10",
+        Some(1000),
+        PrivilegeLevel::Control,
+        false,
+    ))
+    .unwrap();
+    assert!(matches!(ra.outcome, ActionOutcome::Applied { .. }));
+    let rb: ExecuteActionResponseDto = serde_json::from_str(&backend.execute_action_json(
+        &serde_json::to_string(&req_b).unwrap(),
+        ":1.20",
+        Some(1001),
+        PrivilegeLevel::Control,
+        false,
+    ))
+    .unwrap();
+    assert!(matches!(rb.outcome, ActionOutcome::Applied { .. }));
+
+    backend.on_dbus_client_disconnected(":1.10");
+    let snap = backend.facade().state_store().snapshot();
+    assert_eq!(
+        snap.desired.active_profile_id, "quiet",
+        "peer TempProfile lease must be restored when another session disconnects"
+    );
+
+    // Defense-in-depth privilege check inside UccdFacade::execute_action_json.
+    let disable_wc = ActionRequest {
+        id: ActionId::new("core.cooler.enable"),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: None,
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ActionPayload::Core(CoreCommand::EnableWaterCooler { enabled: false }),
+        lease: None,
+    };
+    let denied: ExecuteActionResponseDto = serde_json::from_str(&backend.execute_action_json(
+        &serde_json::to_string(&disable_wc).unwrap(),
+        ":1.20",
+        Some(1001),
+        PrivilegeLevel::Control,
+        false,
+    ))
+    .unwrap();
+    assert!(matches!(denied.outcome, ActionOutcome::Rejected(_)));
+
+    // Lifecycle transitions: suspend -> resume -> begin_shutdown.
+    backend.on_system_suspend();
+    let diag_susp: GetDiagnosticsResponseDto =
+        serde_json::from_str(&backend.get_diagnostics_json()).unwrap();
+    assert_eq!(diag_susp.lifecycle, LifecycleState::Suspended);
+
+    backend.on_system_resume();
+    let diag_res: GetDiagnosticsResponseDto =
+        serde_json::from_str(&backend.get_diagnostics_json()).unwrap();
+    assert_eq!(diag_res.lifecycle, LifecycleState::Running);
+
+    backend.begin_shutdown();
+    let diag_stop: GetDiagnosticsResponseDto =
+        serde_json::from_str(&backend.get_diagnostics_json()).unwrap();
+    assert_eq!(diag_stop.lifecycle, LifecycleState::Stopped);
+}

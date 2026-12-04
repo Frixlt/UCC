@@ -245,6 +245,25 @@ impl UccdFacade {
             }
         };
 
+        let required = match &request.payload {
+            ucc_contracts::ActionPayload::Core(
+                ucc_contracts::CoreCommand::SetModeButtonAction { .. }
+                | ucc_contracts::CoreCommand::EnableWaterCooler { enabled: false },
+            ) => PrivilegeLevel::ManageHardware,
+            other => other.required_privilege(),
+        };
+        if granted < required {
+            let dto = ExecuteActionResponseDto {
+                contract_version: CONTRACT_VERSION,
+                correlation_id,
+                outcome: ActionOutcome::Rejected(ucc_contracts::ActionError::non_retryable(
+                    ucc_contracts::ActionErrorCode::AuthDenied,
+                    format!("action requires {required:?} privilege (granted {granted:?})"),
+                )),
+            };
+            return serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string());
+        }
+
         let principal = build_caller_principal(caller, uid);
         let origin = if is_named_pipe {
             ActionOrigin::NamedPipe {
@@ -257,7 +276,24 @@ impl UccdFacade {
                 uid: uid.unwrap_or(u32::MAX),
             }
         };
-        let gen = self.session_epoch.load(Ordering::Acquire);
+        let gen = self
+            .executor
+            .get_active_leases_dto()
+            .leases
+            .into_iter()
+            .find_map(|h| {
+                if h.scope != ucc_contracts::LeaseScope::SessionBound {
+                    return None;
+                }
+                h.session.as_ref().and_then(|s| {
+                    if s.connection_id == caller && s.principal == principal.quota_key {
+                        Some(s.generation)
+                    } else {
+                        None
+                    }
+                })
+            })
+            .unwrap_or_else(|| self.session_epoch.load(Ordering::Acquire));
         let env = ActionEnvelope {
             correlation_id,
             origin,
@@ -283,30 +319,59 @@ impl UccdFacade {
         }
         let rev_gen = self.session_epoch.fetch_add(1, Ordering::AcqRel);
         let session = SessionIdentity::new(session_key, rev_gen, session_key);
-        let revoked = self.lease_manager.revoke_session(&session);
-        let had_temp_profile = revoked
-            .iter()
-            .any(|h| h.resource == LeaseResource::TempProfile);
-        if had_temp_profile {
-            let (rev, _) = self.state_store.commit_transition(|st| {
-                st.desired.active_profile_id.clear();
+        let now_ns = self.clock.awake_now().as_nanos();
+        let mut revoked_count = 0usize;
+        let mut restored_profile_id: Option<String> = None;
+        let (rev, _) = self.state_store.commit_transition(|st| {
+            let revoked = self.lease_manager.revoke_session(&session);
+            revoked_count = revoked.len();
+            let had_temp_profile = revoked
+                .iter()
+                .any(|h| h.resource == LeaseResource::TempProfile);
+            if had_temp_profile {
+                let next_profile = self
+                    .lease_manager
+                    .effective_lease(&LeaseResource::TempProfile, now_ns)
+                    .and_then(|h| {
+                        h.payload
+                            .get("profile_id")
+                            .and_then(serde_json::Value::as_str)
+                            .map(ToOwned::to_owned)
+                    })
+                    .unwrap_or_default();
+                st.desired.active_profile_id = next_profile.clone();
                 st.desired.revisions.profile_gen =
                     st.desired.revisions.profile_gen.saturating_add(1);
-            });
+                restored_profile_id = Some(next_profile);
+            }
+        });
+        if let Some(profile_id) = restored_profile_id {
             self.event_bus.emit_state(SystemEvent::ProfileApplied {
-                profile_id: String::new(),
+                profile_id,
                 keyboard_profile_id: String::new(),
                 fan_profile_id: String::new(),
                 generation: rev,
             });
         }
-        revoked.len()
+        revoked_count
     }
 
-    /// Marks the core lifecycle as running after startup hardware activation.
+    /// Marks the core lifecycle as running after startup hardware activation or resume.
     pub fn mark_running(&self, degraded: bool) {
         if let Err(err) = self.lifecycle.mark_running(degraded) {
             tracing::debug!("UccdFacade::mark_running transition skipped: {err}");
+        }
+    }
+
+    /// Transitions the core lifecycle to `Suspended` during system sleep (`PrepareForSleep(true)`).
+    pub fn mark_suspended(&self) {
+        let _ = self.lifecycle.suspend(Arc::new(NoopP0SafetyPort));
+    }
+
+    /// Transitions the core lifecycle to `Resuming` on wake (`PrepareForSleep(false)`).
+    pub fn mark_resuming(&self) {
+        if let Err(err) = self.lifecycle.begin_resume() {
+            tracing::debug!("UccdFacade::mark_resuming transition skipped: {err}");
         }
     }
 

@@ -1288,6 +1288,12 @@ impl DaemonRuntime {
                                                         Ok(_) => continue,
                                                         Err(e)
                                                             if e.kind()
+                                                                == std::io::ErrorKind::Interrupted =>
+                                                        {
+                                                            continue
+                                                        }
+                                                        Err(e)
+                                                            if e.kind()
                                                                 == std::io::ErrorKind::WouldBlock =>
                                                         {
                                                             break

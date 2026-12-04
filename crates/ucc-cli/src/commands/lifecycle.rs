@@ -138,6 +138,30 @@ pub fn run_export(args: &ExportArgs, json_mode: bool) -> Result<(), i32> {
 }
 
 /// Executes `ucc-cli import` without requiring a live D-Bus connection.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CliJournalRecordLine {
+    schema_version: u16,
+    tx_id: u64,
+    #[allow(dead_code)]
+    checksum_fnv64: u64,
+    entry: ucc_contracts::JournalEntry,
+}
+
+const MAX_JOURNAL_SCAN_BYTES: usize = 4 * 1024 * 1024;
+
+fn read_file_bounded(path: &std::path::Path, max_bytes: usize) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Ok(None);
+    }
+    Ok(Some(buf))
+}
+
 fn detect_torn_journal(custom_config: Option<&PathBuf>) -> bool {
     let mut candidates = Vec::new();
     if let Some(cfg) = custom_config {
@@ -147,15 +171,49 @@ fn detect_torn_journal(custom_config: Option<&PathBuf>) -> bool {
     }
     candidates.push(PathBuf::from("/run/ucc/tx_journal.json"));
     for path in candidates {
-        if let Ok(raw) = std::fs::read_to_string(&path) {
-            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                let committed = val.get("state").and_then(Value::as_str).is_some_and(|st| {
-                    st.eq_ignore_ascii_case("committed") || st.eq_ignore_ascii_case("rolled_back")
-                });
+        let bytes = match read_file_bounded(&path, MAX_JOURNAL_SCAN_BYTES) {
+            Ok(Some(b)) => b,
+            Ok(None) => return true, // oversized journal: fail closed
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return true, // unreadable (e.g. EACCES): fail closed
+        };
+        let Ok(raw) = String::from_utf8(bytes) else {
+            return true;
+        };
+        if raw.trim().is_empty() {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+            if let Some(st) = val.get("state").and_then(Value::as_str) {
+                let committed =
+                    st.eq_ignore_ascii_case("committed") || st.eq_ignore_ascii_case("rolled_back");
                 if !committed {
                     return true;
                 }
-            } else if !raw.trim().is_empty() {
+                continue;
+            }
+        }
+        let mut by_tx: std::collections::BTreeMap<u64, Vec<ucc_contracts::JournalEntry>> =
+            std::collections::BTreeMap::new();
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(rec) = serde_json::from_str::<CliJournalRecordLine>(trimmed) else {
+                return true;
+            };
+            if rec.schema_version > 1 {
+                return true;
+            }
+            by_tx.entry(rec.tx_id).or_default().push(rec.entry);
+        }
+        for entries in by_tx.values() {
+            let outcome = ucc_contracts::compute_tx_outcome(entries);
+            if !matches!(
+                outcome,
+                ucc_contracts::TxOutcome::Committed | ucc_contracts::TxOutcome::RolledBack
+            ) {
                 return true;
             }
         }
@@ -164,8 +222,21 @@ fn detect_torn_journal(custom_config: Option<&PathBuf>) -> bool {
 }
 
 pub fn run_import(args: &ImportArgs, json_mode: bool) -> Result<(), i32> {
-    if let Ok(meta) = std::fs::metadata(&args.input) {
-        if meta.len() > ucc_config::MAX_CONFIG_FILE_BYTES as u64 {
+    let raw = match read_file_bounded(&args.input, ucc_config::MAX_CONFIG_FILE_BYTES) {
+        Ok(Some(bytes)) => match String::from_utf8(bytes) {
+            Ok(s) => s,
+            Err(err) => {
+                return Err(err_json(
+                    &format!(
+                        "Import file '{}' is not valid UTF-8: {err}",
+                        args.input.display()
+                    ),
+                    json_mode,
+                    1,
+                ));
+            }
+        },
+        Ok(None) => {
             return Err(err_json(
                 &format!(
                     "Import file '{}' exceeds maximum allowed size of {} bytes",
@@ -175,34 +246,6 @@ pub fn run_import(args: &ImportArgs, json_mode: bool) -> Result<(), i32> {
                 json_mode,
                 1,
             ));
-        }
-    }
-    let raw = match std::fs::read(&args.input) {
-        Ok(bytes) => {
-            if bytes.len() > ucc_config::MAX_CONFIG_FILE_BYTES {
-                return Err(err_json(
-                    &format!(
-                        "Import file '{}' exceeds maximum allowed size of {} bytes",
-                        args.input.display(),
-                        ucc_config::MAX_CONFIG_FILE_BYTES
-                    ),
-                    json_mode,
-                    1,
-                ));
-            }
-            match String::from_utf8(bytes) {
-                Ok(s) => s,
-                Err(err) => {
-                    return Err(err_json(
-                        &format!(
-                            "Import file '{}' is not valid UTF-8: {err}",
-                            args.input.display()
-                        ),
-                        json_mode,
-                        1,
-                    ));
-                }
-            }
         }
         Err(err) => {
             return Err(err_json(
@@ -410,14 +453,14 @@ pub async fn run_wrapped_command(args: &RunArgs, json_mode: bool) -> i32 {
     };
 
     #[cfg(unix)]
-    let status = {
+    let (status, interrupted_code) = {
         let mut sigterm =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
         tokio::select! {
-            res = child.wait() => res,
+            res = child.wait() => (res, None),
             _ = tokio::signal::ctrl_c() => {
                 let _ = child.start_kill();
-                child.wait().await
+                (child.wait().await, Some(130))
             }
             _ = async {
                 if let Some(ref mut s) = sigterm {
@@ -427,16 +470,16 @@ pub async fn run_wrapped_command(args: &RunArgs, json_mode: bool) -> i32 {
                 }
             } => {
                 let _ = child.start_kill();
-                child.wait().await
+                (child.wait().await, Some(143))
             }
         }
     };
     #[cfg(not(unix))]
-    let status = tokio::select! {
-        res = child.wait() => res,
+    let (status, interrupted_code) = tokio::select! {
+        res = child.wait() => (res, None),
         _ = tokio::signal::ctrl_c() => {
             let _ = child.start_kill();
-            child.wait().await
+            (child.wait().await, Some(130))
         }
     };
 
@@ -444,6 +487,10 @@ pub async fn run_wrapped_command(args: &RunArgs, json_mode: bool) -> i32 {
     {
         let _ =
             crate::client::with_write_rpc_timeout(client.proxy().set_active_profile(prev_id)).await;
+    }
+
+    if let Some(sig_code) = interrupted_code {
+        return sig_code;
     }
 
     match status {

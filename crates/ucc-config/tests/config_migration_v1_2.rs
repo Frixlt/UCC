@@ -180,3 +180,45 @@ fn migration_guard_default_is_fail_closed_and_explicit_versions_roundtrip() {
         .insert(CONFIG_SCHEMA_VERSION_KEY.to_string(), json!("99.0"));
     assert!(ucc_config::ConfigManager::validate_settings(&invalid).is_err());
 }
+
+#[test]
+fn downgrade_is_idempotent_on_explicit_v1_0_and_rejects_bad_original_schema_meta() {
+    let mut v1_explicit = ucc_config::UccSettings::default();
+    v1_explicit.extra.insert(
+        ucc_config::CONFIG_SCHEMA_VERSION_KEY.to_string(),
+        serde_json::Value::String("1.0".to_string()),
+    );
+    v1_explicit.extra.insert(
+        "userCustomKey".to_string(),
+        serde_json::Value::String("keep".to_string()),
+    );
+    let (res, report) = ucc_config::downgrade_settings_v1_2_to_v1_0(
+        &v1_explicit,
+        &ucc_config::MigrationGuardState::clean(0),
+    )
+    .expect("idempotent v1.0 downgrade");
+    assert!(!report.changed);
+    assert_eq!(report.preserved_extra_keys, 1);
+    assert_eq!(
+        res.extra
+            .get(ucc_config::CONFIG_SCHEMA_VERSION_KEY)
+            .and_then(serde_json::Value::as_str),
+        Some("1.0")
+    );
+
+    // Tampered v12MigrationMeta.originalSchemaVersion = "9.9" must be rejected.
+    let mut bad_meta = ucc_config::UccSettings::default();
+    bad_meta.extra.insert(
+        ucc_config::CONFIG_SCHEMA_VERSION_KEY.to_string(),
+        serde_json::Value::String("1.2".to_string()),
+    );
+    bad_meta.extra.insert(
+        ucc_config::CONFIG_V1_2_META_KEY.to_string(),
+        serde_json::json!({ "originalSchemaVersion": "9.9" }),
+    );
+    assert!(ucc_config::downgrade_settings_v1_2_to_v1_0(
+        &bad_meta,
+        &ucc_config::MigrationGuardState::clean(0),
+    )
+    .is_err());
+}

@@ -527,6 +527,13 @@ fn profile_value_requires_manage_hardware(val: &Value) -> bool {
             Value::Bool(b) => !b,
             _ => true,
         });
+    let disables_wc_auto = fan
+        .and_then(|f| f.get("autoControlWC"))
+        .is_some_and(|v| match v {
+            Value::Null => false,
+            Value::Bool(b) => !b,
+            _ => true,
+        });
     let invalid_wc_enable_flag = fan
         .and_then(|f| f.get("enableWaterCooler"))
         .is_some_and(|v| !v.is_null() && !v.is_boolean());
@@ -592,6 +599,7 @@ fn profile_value_requires_manage_hardware(val: &Value) -> bool {
 
     has_custom_tdp
         || disables_fan_control
+        || disables_wc_auto
         || invalid_wc_enable_flag
         || has_zero_manual_fan_speed
         || has_wc_pump_table

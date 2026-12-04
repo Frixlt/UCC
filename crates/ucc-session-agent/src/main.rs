@@ -713,11 +713,18 @@ enum RpcCallError<E> {
 
 impl RpcCallError<zbus::Error> {
     fn is_access_denied(&self) -> bool {
-        matches!(
-            self,
-            Self::Call(zbus::Error::MethodError(name, _, _))
-                if name.as_str() == "org.freedesktop.DBus.Error.AccessDenied"
-        )
+        match self {
+            Self::Call(zbus::Error::MethodError(name, _, _)) => {
+                let s = name.as_str();
+                s == "org.freedesktop.DBus.Error.AccessDenied"
+                    || s == "org.freedesktop.PolicyKit1.Error.NotAuthorized"
+                    || s.ends_with(".AccessDenied")
+            }
+            Self::Call(zbus::Error::FDO(err)) => {
+                matches!(err.as_ref(), zbus::fdo::Error::AccessDenied(_))
+            }
+            _ => false,
+        }
     }
 }
 
@@ -2008,7 +2015,11 @@ async fn main() {
                         consecutive_rpc_errors = 0;
                         r
                     }
-                    Some(Err(_)) => {
+                    Some(Err(err)) => {
+                        if err.is_access_denied() {
+                            tracing::debug!("Driver health poll denied by authorization policy; keeping connection");
+                            continue;
+                        }
                         consecutive_rpc_errors = consecutive_rpc_errors.saturating_add(1);
                         if consecutive_rpc_errors >= 2 {
                             disconnect_uccd!("consecutive uccd RPC failures on health poll", true);

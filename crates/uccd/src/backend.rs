@@ -1694,6 +1694,7 @@ impl LiveUccdBackend {
             *seq = seq.wrapping_add(1);
             cvar.notify_all();
         }
+        self.facade.mark_shutdown();
         self.notify_telemetry_wake();
         self.notify_power_event();
     }
@@ -2191,6 +2192,7 @@ impl LiveUccdBackend {
     /// Tears down transient BLE cooler state and hands EC control cleanly back to firmware
     /// (`set_mode_enable(false)` + `set_fans_auto()`) before system suspend (`PrepareForSleep(true)`).
     pub fn on_system_suspend(&self) {
+        self.facade.mark_suspended();
         self.cooler_suspending.store(true, Ordering::SeqCst);
         self.lock_mutex(&self.cooler_controller)
             .on_prepare_for_sleep(true);
@@ -2220,6 +2222,7 @@ impl LiveUccdBackend {
     /// Restores lightbar idle state and experimental mode-button intercept on resume from sleep
     /// without repeating welcome animation (`ISSUE-04`).
     pub fn on_system_resume(&self) {
+        self.facade.mark_resuming();
         self.platform.reset_deadman_lease();
         self.invalidate_nvml_power_caches();
         self.lock_mutex(&self.telemetry).reset_energy_baselines();
@@ -2261,6 +2264,9 @@ impl LiveUccdBackend {
         self.restore_usb_sleep_charging_from_settings();
         self.restore_fn_lock_from_settings();
         self.sync_mode_button_ec_enable(false);
+        if !self.write_aborted_by_shutdown() {
+            self.facade.mark_running(self.is_vendor_unsupported());
+        }
     }
 
     /// Restores persisted `settings.fnLockEnabled` via sysfs when present, falling back to

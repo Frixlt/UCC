@@ -225,36 +225,75 @@ pub fn upgrade_settings_v1_0_to_v1_2(
 ///
 /// Enforces [`MigrationGuardState::validate_downgrade`] so downgrade is refused whenever a torn
 /// transaction journal exists or the durable revocation floor would roll back.
+/// Validates the optional `v12MigrationMeta` object and its `originalSchemaVersion` field.
+pub fn validate_v1_2_migration_meta(meta: &Value) -> Result<(), ConfigMigrationError> {
+    let obj = meta.as_object().ok_or_else(|| {
+        ConfigMigrationError::InvalidJson("v12MigrationMeta must be a JSON object".to_string())
+    })?;
+    if let Some(orig) = obj.get("originalSchemaVersion") {
+        match orig {
+            Value::Null => {}
+            Value::String(s) => {
+                if ConfigSchemaVersion::parse(s)? != ConfigSchemaVersion::V1_0 {
+                    return Err(ConfigMigrationError::UnsupportedSchemaVersion(format!(
+                        "v12MigrationMeta.originalSchemaVersion={s:?} (expected 1.0)"
+                    )));
+                }
+            }
+            other => {
+                return Err(ConfigMigrationError::UnsupportedSchemaVersion(format!(
+                    "v12MigrationMeta.originalSchemaVersion={other}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn downgrade_settings_v1_2_to_v1_0(
     settings: &UccSettings,
     guard: &MigrationGuardState,
 ) -> Result<(UccSettings, MigrationReport), ConfigMigrationError> {
     let current = detect_settings_schema_version(settings)?;
     guard.validate_downgrade()?;
-
-    let mut downgraded = settings.clone();
-    let original_schema = downgraded
-        .extra
-        .get(CONFIG_V1_2_META_KEY)
-        .and_then(Value::as_object)
-        .and_then(|m| m.get("originalSchemaVersion"))
-        .cloned();
-    let had_v1_2_fields = downgraded.extra.remove(CONFIG_SCHEMA_VERSION_KEY).is_some()
-        | downgraded.extra.remove(CONFIG_V1_2_META_KEY).is_some();
-    if let Some(orig) = original_schema {
-        downgraded
-            .extra
-            .insert(CONFIG_SCHEMA_VERSION_KEY.to_string(), orig);
+    if let Some(meta) = settings.extra.get(CONFIG_V1_2_META_KEY) {
+        validate_v1_2_migration_meta(meta)?;
     }
 
-    let preserved_extra_keys = downgraded.extra.len();
+    let mut downgraded = settings.clone();
+    let has_meta = downgraded.extra.contains_key(CONFIG_V1_2_META_KEY);
+    let changed = if current == ConfigSchemaVersion::V1_0 && !has_meta {
+        false
+    } else {
+        let original_schema = downgraded
+            .extra
+            .get(CONFIG_V1_2_META_KEY)
+            .and_then(Value::as_object)
+            .and_then(|m| m.get("originalSchemaVersion"))
+            .filter(|v| !v.is_null())
+            .cloned();
+        let had_v1_2_fields = downgraded.extra.remove(CONFIG_SCHEMA_VERSION_KEY).is_some()
+            | downgraded.extra.remove(CONFIG_V1_2_META_KEY).is_some();
+        if let Some(orig) = original_schema {
+            downgraded
+                .extra
+                .insert(CONFIG_SCHEMA_VERSION_KEY.to_string(), orig);
+        }
+        current != ConfigSchemaVersion::V1_0 || had_v1_2_fields
+    };
+
+    let preserved_extra_keys = downgraded
+        .extra
+        .keys()
+        .filter(|k| k.as_str() != CONFIG_SCHEMA_VERSION_KEY && k.as_str() != CONFIG_V1_2_META_KEY)
+        .count();
     Ok((
         downgraded,
         MigrationReport {
             from: current,
             to: ConfigSchemaVersion::V1_0,
             preserved_extra_keys,
-            changed: current != ConfigSchemaVersion::V1_0 || had_v1_2_fields,
+            changed,
         },
     ))
 }

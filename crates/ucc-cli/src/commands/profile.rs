@@ -253,35 +253,47 @@ pub async fn run_profile(
                     .await?;
 
                 #[cfg(unix)]
-                {
+                let interrupted_code = {
                     let mut sigterm =
                         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
                             .ok();
                     tokio::select! {
-                        _ = tokio::time::sleep(*dur) => {}
-                        _ = tokio::signal::ctrl_c() => {}
+                        _ = tokio::time::sleep(*dur) => None,
+                        _ = tokio::signal::ctrl_c() => Some(130),
                         _ = async {
                             if let Some(ref mut s) = sigterm {
                                 s.recv().await;
                             } else {
                                 std::future::pending::<()>().await;
                             }
-                        } => {}
+                        } => Some(143),
                     }
-                }
+                };
                 #[cfg(not(unix))]
-                {
-                    tokio::select! {
-                        _ = tokio::time::sleep(*dur) => {}
-                        _ = tokio::signal::ctrl_c() => {}
-                    }
-                }
+                let interrupted_code = tokio::select! {
+                    _ = tokio::time::sleep(*dur) => None,
+                    _ = tokio::signal::ctrl_c() => Some(130),
+                };
 
                 if let Some(prev) = prev_id.as_deref() {
-                    let _ = crate::client::with_write_rpc_timeout(
+                    if let Err(err) = crate::client::with_write_rpc_timeout(
                         client.proxy().set_active_profile(prev),
                     )
-                    .await;
+                    .await
+                    {
+                        return Err(err_json(
+                            &format!("Failed to restore previous profile '{prev}': {err}"),
+                            json_mode,
+                            interrupted_code.unwrap_or(1),
+                        ));
+                    }
+                }
+                if let Some(sig_code) = interrupted_code {
+                    return Err(err_json(
+                        &format!("Interrupted while holding temporary profile '{id}'"),
+                        json_mode,
+                        sig_code,
+                    ));
                 }
                 if json_mode {
                     print_json(&serde_json::json!({

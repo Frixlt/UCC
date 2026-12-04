@@ -354,11 +354,9 @@ impl ConfigManager {
         crate::migration::detect_settings_schema_version(settings)
             .map_err(|err| ConfigError::Validation(format!("Invalid schemaVersion: {err}")))?;
         if let Some(meta) = settings.extra.get(crate::migration::CONFIG_V1_2_META_KEY) {
-            if !meta.is_object() {
-                return Err(ConfigError::Validation(
-                    "Invalid v12MigrationMeta: expected JSON object".to_string(),
-                ));
-            }
+            crate::migration::validate_v1_2_migration_meta(meta).map_err(|err| {
+                ConfigError::Validation(format!("Invalid v12MigrationMeta: {err}"))
+            })?;
         }
         if let Some(ref backend) = settings.platform_backend {
             if !matches!(
