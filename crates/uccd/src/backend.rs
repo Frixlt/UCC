@@ -1248,11 +1248,13 @@ impl LiveUccdBackend {
                     code = format_args!("0x{:04x}", raw_evt.code),
                     "EC DC adapter change event received; restoring charging state and reconciling power profile"
                 );
-                let active = self.read_rw(&self.active_profile).clone();
-                self.apply_charging_settings_for_profile(&active);
                 self.restore_usb_sleep_charging_from_settings();
                 self.invalidate_power_supply_cache();
-                self.reconcile_power_state(true);
+                let applied_profile = self.reconcile_power_state_checked(true);
+                if !applied_profile {
+                    let active = self.read_rw(&self.active_profile).clone();
+                    self.apply_charging_settings_for_profile(&active);
+                }
             }
             "sync_fan_boost_from_ec" => {
                 tracing::info!(
@@ -2317,12 +2319,10 @@ impl LiveUccdBackend {
                 }
             }
         }
-        let active = self.read_rw(&self.active_profile).clone();
-        self.apply_charging_settings_for_profile(&active);
         self.restore_usb_sleep_charging_from_settings();
         self.restore_fn_lock_from_settings();
         self.sync_mode_button_ec_enable(false);
-        if reconcile_power {
+        let applied_profile = if reconcile_power {
             if self.write_aborted_by_shutdown() || self.sleep_epoch.load(Ordering::SeqCst) != epoch
             {
                 return;
@@ -2333,7 +2333,16 @@ impl LiveUccdBackend {
                 return;
             }
             self.invalidate_power_supply_cache();
-            self.reconcile_power_state(true);
+            self.reconcile_power_state_checked(true)
+        } else {
+            false
+        };
+        if !applied_profile
+            && !self.write_aborted_by_shutdown()
+            && self.sleep_epoch.load(Ordering::SeqCst) == epoch
+        {
+            let active = self.read_rw(&self.active_profile).clone();
+            self.apply_charging_settings_for_profile(&active);
         }
         if !self.write_aborted_by_shutdown() && self.sleep_epoch.load(Ordering::SeqCst) == epoch {
             self.facade.mark_running(self.is_vendor_unsupported());

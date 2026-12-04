@@ -1298,8 +1298,11 @@ mod win32 {
         };
         let deadline =
             overlapped.then(|| clock.now() + Duration::from_millis(u64::from(timeout_ms)));
+        let mut chunk = [0u8; 4096];
+        let mut scan_from = 0usize;
         loop {
-            if let Some(pos) = pending.iter().position(|&b| b == b'\n') {
+            if let Some(rel) = pending[scan_from..].iter().position(|&b| b == b'\n') {
+                let pos = scan_from + rel;
                 if pos > max_bytes {
                     pending.clear();
                     return Err(NamedPipeError::FrameTooLarge {
@@ -1327,7 +1330,6 @@ mod win32 {
                 });
             }
 
-            let mut chunk = [0u8; 4096];
             let mut bytes_read: u32 = 0;
             let ev_raw = io_event
                 .as_ref()
@@ -1425,6 +1427,7 @@ mod win32 {
                     .map_err(|e| NamedPipeError::InvalidFrame(e.to_string()))?;
                 return Ok(Some(line));
             }
+            scan_from = pending.len();
             pending.extend_from_slice(&chunk[..bytes_read as usize]);
         }
     }

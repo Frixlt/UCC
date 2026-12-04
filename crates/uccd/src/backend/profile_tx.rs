@@ -1742,7 +1742,6 @@ impl LiveUccdBackend {
                 &committed_profile,
                 undo.charging_rb.as_ref(),
             );
-            let decision = self.current_decision();
             *self.lock_mutex(&self.cpu_policy_applied_rev) = if cpu_fully_applied {
                 Some((phase1_pd_rev, phase1_effective))
             } else {
@@ -1751,6 +1750,7 @@ impl LiveUccdBackend {
             if persist_state_updates.is_some()
                 || (target_state_key.is_some() && matches!(temp_profile_op, TempProfileOp::Clear))
             {
+                let decision = self.current_decision_state_for(self.detect_physical_power_source());
                 if let Some(applied_state) = target_state_key {
                     if decision.profile_state.as_str() == applied_state {
                         *self.lock_mutex(&self.last_applied_profile_state) =
@@ -1876,11 +1876,16 @@ impl LiveUccdBackend {
             } else {
                 TempProfileOp::Keep
             };
-            for _ in 0..3 {
+            for attempt in 0..3 {
                 if self.shutting_down.load(Ordering::SeqCst) {
                     break;
                 }
-                let dec = self.current_decision_state_for(self.detect_physical_power_source());
+                let src = if attempt == 0 {
+                    phys_src
+                } else {
+                    self.detect_physical_power_source()
+                };
+                let dec = self.current_decision_state_for(src);
                 let apply_state = dec.profile_state.as_str().to_string();
                 let phys_fallback = dec.effective.as_str().to_string();
                 let (target_profile, expected_stored) = {
@@ -2102,15 +2107,18 @@ impl LiveUccdBackend {
         }
 
         if let Some(policy_json) = policy_json_to_commit {
-            let policy_guard = self.read_rw(&self.power_policy);
-            if policy_guard.revision() == policy_state_dec.revision
-                && self.water_cooler_connected.load(Ordering::SeqCst) == wc_connected
+            if self.water_cooler_connected.load(Ordering::SeqCst) == wc_connected
                 && self.detect_physical_power_source() == phys_src
             {
-                *self.lock_mutex(&self.last_policy_json) = Some(policy_json.clone());
-                drop(policy_guard);
-                if prev_policy_was_some {
-                    self.emit_signal(DbusSignalEvent::PowerPolicyChanged { json: policy_json });
+                let policy_guard = self.read_rw(&self.power_policy);
+                if policy_guard.revision() == policy_state_dec.revision
+                    && self.water_cooler_connected.load(Ordering::SeqCst) == wc_connected
+                {
+                    *self.lock_mutex(&self.last_policy_json) = Some(policy_json.clone());
+                    drop(policy_guard);
+                    if prev_policy_was_some {
+                        self.emit_signal(DbusSignalEvent::PowerPolicyChanged { json: policy_json });
+                    }
                 }
             }
         }

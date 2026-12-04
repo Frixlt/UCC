@@ -204,12 +204,14 @@ impl UccdFacade {
     #[must_use]
     pub fn get_active_leases_json(&self, viewer: &str, viewer_uid: Option<u32>) -> String {
         let mut dto = self.executor.get_active_leases_dto();
-        let viewer_principal = build_caller_principal(viewer, viewer_uid);
-        dto.leases = dto
-            .leases
-            .into_iter()
-            .map(|h| h.redacted_for(&viewer_principal))
-            .collect();
+        if !dto.leases.is_empty() && viewer_uid != Some(0) {
+            let viewer_principal = build_caller_principal(viewer, viewer_uid);
+            for h in &mut dto.leases {
+                if h.principal != viewer_principal.quota_key {
+                    *h = h.redacted_for(&viewer_principal);
+                }
+            }
+        }
         serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
     }
 
@@ -276,24 +278,40 @@ impl UccdFacade {
                 uid: uid.unwrap_or(u32::MAX),
             }
         };
-        let gen = self
-            .executor
-            .get_active_leases_dto()
-            .leases
-            .into_iter()
-            .find_map(|h| {
-                if h.scope != ucc_contracts::LeaseScope::SessionBound {
-                    return None;
-                }
-                h.session.as_ref().and_then(|s| {
-                    if s.connection_id == caller && s.principal == principal.quota_key {
-                        Some(s.generation)
-                    } else {
-                        None
-                    }
-                })
+        let needs_session_bound_gen = matches!(
+            &request.payload,
+            ucc_contracts::ActionPayload::Core(ucc_contracts::CoreCommand::AcquireLease {
+                scope: ucc_contracts::LeaseScope::SessionBound,
+                ..
             })
-            .unwrap_or_else(|| self.session_epoch.load(Ordering::Acquire));
+        ) || (matches!(
+            &request.payload,
+            ucc_contracts::ActionPayload::Core(ucc_contracts::CoreCommand::SetTempProfile { .. })
+        ) && request
+            .lease
+            .as_ref()
+            .is_some_and(|l| l.scope == ucc_contracts::LeaseScope::SessionBound));
+        let gen = if needs_session_bound_gen {
+            self.executor
+                .get_active_leases_dto()
+                .leases
+                .into_iter()
+                .find_map(|h| {
+                    if h.scope != ucc_contracts::LeaseScope::SessionBound {
+                        return None;
+                    }
+                    h.session.as_ref().and_then(|s| {
+                        if s.connection_id == caller && s.principal == principal.quota_key {
+                            Some(s.generation)
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .unwrap_or_else(|| self.session_epoch.load(Ordering::Acquire))
+        } else {
+            self.session_epoch.load(Ordering::Acquire)
+        };
         let env = ActionEnvelope {
             correlation_id,
             origin,
@@ -319,17 +337,16 @@ impl UccdFacade {
         }
         let rev_gen = self.session_epoch.fetch_add(1, Ordering::AcqRel);
         let session = SessionIdentity::new(session_key, rev_gen, session_key);
+        let revoked = self.lease_manager.revoke_session(&session);
+        let revoked_count = revoked.len();
+        let had_temp_profile = revoked
+            .iter()
+            .any(|h| h.resource == LeaseResource::TempProfile);
+        if !had_temp_profile {
+            return revoked_count;
+        }
         let now_ns = self.clock.awake_now().as_nanos();
-        let mut revoked_count = 0usize;
         let commit_res = self.state_store.try_commit_transition_result(None, |st| {
-            let revoked = self.lease_manager.revoke_session(&session);
-            revoked_count = revoked.len();
-            let had_temp_profile = revoked
-                .iter()
-                .any(|h| h.resource == LeaseResource::TempProfile);
-            if !had_temp_profile {
-                return Err(());
-            }
             let next_profile = self
                 .lease_manager
                 .effective_lease(&LeaseResource::TempProfile, now_ns)
@@ -342,7 +359,7 @@ impl UccdFacade {
                 .unwrap_or_default();
             st.desired.active_profile_id = next_profile.clone();
             st.desired.revisions.profile_gen = st.desired.revisions.profile_gen.saturating_add(1);
-            Ok(next_profile)
+            Ok::<_, ()>(next_profile)
         });
         if let Ok((rev, _, profile_id)) = commit_res {
             self.event_bus.emit_state(SystemEvent::ProfileApplied {

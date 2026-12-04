@@ -535,14 +535,23 @@ pub async fn run_wrapped_command(args: &RunArgs, json_mode: bool) -> i32 {
         child: &mut tokio::process::Child,
         sig_name: &str,
     ) -> std::io::Result<std::process::ExitStatus> {
-        if let Some(pid) = child.id() {
-            let _ = tokio::process::Command::new("kill")
-                .args(["-s", sig_name, &pid.to_string()])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .await;
+        let forwarded = if let Some(pid) = child.id() {
+            matches!(
+                tokio::process::Command::new("kill")
+                    .args(["-s", sig_name, &pid.to_string()])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .await,
+                Ok(status) if status.success()
+            )
+        } else {
+            false
+        };
+        if !forwarded {
+            let _ = child.start_kill();
+            return child.wait().await;
         }
         match tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await {
             Ok(res) => res,

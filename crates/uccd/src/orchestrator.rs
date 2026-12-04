@@ -634,7 +634,10 @@ impl DaemonRuntime {
                 warn!("Failed to create DBusProxy for NameOwnerChanged watcher: {err}");
                 None
             }
-            Ok(dbus_proxy) => match dbus_proxy.receive_name_owner_changed().await {
+            Ok(dbus_proxy) => match dbus_proxy
+                .receive_name_owner_changed_with_args(&[(2, "")])
+                .await
+            {
                 Err(err) => {
                     warn!(
                         "Failed to subscribe to NameOwnerChanged; session lease revocation may be degraded: {err}"
@@ -840,15 +843,19 @@ impl DaemonRuntime {
                         return;
                     }
                     let b_run = Arc::clone(&b_disc);
-                    let _ = tokio::time::timeout(
+                    let rec_fut = tokio::time::timeout(
                         Duration::from_secs(4),
                         run_detached_blocking("uccd-disc-rec", move || {
                             if let Some(_g) = b_run.enter_worker_hw_op() {
                                 b_run.reconcile_power_state(false);
                             }
                         }),
-                    )
-                    .await;
+                    );
+                    tokio::select! {
+                        biased;
+                        _ = rx_disc_stop.changed() => return,
+                        _ = rec_fut => {}
+                    }
                 }
                 tokio::select! {
                     biased;
@@ -2088,17 +2095,15 @@ async fn run_logind_monitor_session(
     backend: &Arc<LiveUccdBackend>,
     stop_rx: &mut watch::Receiver<bool>,
 ) -> bool {
-    let login_proxy = match await_dbus_or_stop(
-        stop_rx,
-        zbus::Proxy::new(
-            connection,
-            "org.freedesktop.login1",
-            "/org/freedesktop/login1",
-            "org.freedesktop.login1.Manager",
-        ),
-    )
-    .await
+    let login_proxy_builder = match zbus::proxy::Builder::<zbus::Proxy<'_>>::new(connection)
+        .destination("org.freedesktop.login1")
+        .and_then(|b| b.path("/org/freedesktop/login1"))
+        .and_then(|b| b.interface("org.freedesktop.login1.Manager"))
     {
+        Ok(b) => b.cache_properties(zbus::proxy::CacheProperties::No),
+        Err(_) => return false,
+    };
+    let login_proxy = match await_dbus_or_stop(stop_rx, login_proxy_builder.build()).await {
         DbusCallOutcome::Stopped => return true,
         DbusCallOutcome::Done(Ok(p)) => p,
         DbusCallOutcome::TimedOut | DbusCallOutcome::Done(Err(_)) => return false,

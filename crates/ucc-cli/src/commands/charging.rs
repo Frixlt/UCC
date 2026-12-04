@@ -215,10 +215,13 @@ pub async fn run_charging(
                 Err(_) => Value::Array(Vec::new()),
             };
 
+            let has_end_thresholds = end_avail_val.as_array().is_some_and(|a| !a.is_empty());
             let has_hw = profiles_val.as_array().is_some_and(|a| !a.is_empty())
                 || priorities_val.as_array().is_some_and(|a| !a.is_empty())
-                || end_avail_val.as_array().is_some_and(|a| !a.is_empty());
-            let ch = client.get_charging_metrics_if_available(has_hw).await;
+                || has_end_thresholds;
+            let ch = client
+                .get_charging_metrics_with_thresholds(has_hw, has_end_thresholds)
+                .await;
 
             if json_mode {
                 let out = json!({

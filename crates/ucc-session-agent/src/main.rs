@@ -1242,6 +1242,13 @@ async fn main() {
                                     login_owner_stream = o_stream;
                                     login_owner = Some(owner_name);
                                     login_connected_at = Some(Instant::now());
+                                    if login1_active {
+                                        upower_proxy = None;
+                                        upower_lid_stream = None;
+                                        upower_owner_stream = None;
+                                        upower_owner = None;
+                                        upower_reconnect_at = None;
+                                    }
                                     connected = true;
                                 }
                                 Some(Err(_)) => {}
@@ -1295,6 +1302,9 @@ async fn main() {
                     session_conn = None;
                     parser.set_own_bus_name(None);
                 }
+            }
+            if upower_proxy.is_none() && upower_reconnect_at.is_none() {
+                upower_reconnect_at = Some(tokio::time::Instant::now());
             }
             let delay = login_backoff.next_delay();
             login_reconnect_at = Some(tokio::time::Instant::now() + delay);
@@ -1423,10 +1433,12 @@ async fn main() {
         shutdown_task.abort();
         return;
     });
-    connect_upower!({
-        shutdown_task.abort();
-        return;
-    });
+    if !login1_active {
+        connect_upower!({
+            shutdown_task.abort();
+            return;
+        });
+    }
 
     let uccd_use_session = resolve_uccd_dbus_target(
         std::env::var("UCCD_DBUS_SERVICE").ok().as_deref(),
@@ -1875,7 +1887,7 @@ async fn main() {
                     Some(deadline) => tokio::time::sleep_until(deadline).await,
                     None => std::future::pending().await,
                 }
-            } => {
+            }, if !login1_active => {
                 upower_reconnect_at = None;
                 connect_upower!(break);
             }

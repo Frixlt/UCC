@@ -1034,7 +1034,9 @@ impl CliClient {
             .and_then(|s| serde_json::from_str::<Value>(&s).ok())
             .is_some_and(|val| val.as_array().is_some_and(|a| !a.is_empty()));
         let has_hw = has_profiles || has_priorities || has_end_thresholds;
-        Ok(self.get_charging_metrics_if_available(has_hw).await)
+        Ok(self
+            .get_charging_metrics_with_thresholds(has_hw, has_end_thresholds)
+            .await)
     }
 
     pub async fn get_charging_metrics(&self) -> ChargingMetrics {
@@ -1045,12 +1047,49 @@ impl CliClient {
         if !has_hw {
             return ChargingMetrics::default();
         }
+        let has_thresholds = self
+            .read_rpc(self.proxy.get_charge_end_available_thresholds())
+            .await
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .is_some_and(|val| val.as_array().is_some_and(|a| !a.is_empty()));
+        self.get_charging_metrics_with_thresholds(true, has_thresholds)
+            .await
+    }
 
-        let (profile_res, priority_res, charge_type_res, end_avail_res) = tokio::join!(
+    pub(crate) async fn get_charging_metrics_with_thresholds(
+        &self,
+        has_hw: bool,
+        has_thresholds: bool,
+    ) -> ChargingMetrics {
+        if !has_hw {
+            return ChargingMetrics::default();
+        }
+
+        let (profile_res, priority_res, charge_type_res, start_res, end_res) = tokio::join!(
             self.read_rpc(self.proxy.get_current_charging_profile()),
             self.read_rpc(self.proxy.get_current_charging_priority()),
             self.read_rpc(self.proxy.get_charge_type()),
-            self.read_rpc(self.proxy.get_charge_end_available_thresholds()),
+            async {
+                if has_thresholds {
+                    self.read_rpc(self.proxy.get_charge_start_threshold())
+                        .await
+                        .ok()
+                        .filter(|&v| v >= 0)
+                } else {
+                    None
+                }
+            },
+            async {
+                if has_thresholds {
+                    self.read_rpc(self.proxy.get_charge_end_threshold())
+                        .await
+                        .ok()
+                        .filter(|&v| v >= 0)
+                } else {
+                    None
+                }
+            },
         );
 
         let profile = profile_res.ok().filter(|s| !s.is_empty());
@@ -1059,31 +1098,13 @@ impl CliClient {
             .ok()
             .filter(|s| !s.is_empty() && s != "Unknown" && s != "N/A");
 
-        let has_thresholds = end_avail_res
-            .ok()
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-            .is_some_and(|val| val.as_array().is_some_and(|a| !a.is_empty()));
-
-        let (start_threshold, end_threshold) = if has_thresholds {
-            let (start_res, end_res) = tokio::join!(
-                self.read_rpc(self.proxy.get_charge_start_threshold()),
-                self.read_rpc(self.proxy.get_charge_end_threshold()),
-            );
-            (
-                start_res.ok().filter(|&v| v >= 0),
-                end_res.ok().filter(|&v| v >= 0),
-            )
-        } else {
-            (None, None)
-        };
-
         ChargingMetrics {
             available: true,
             profile,
             priority,
             charge_type,
-            start_threshold,
-            end_threshold,
+            start_threshold: start_res,
+            end_threshold: end_res,
         }
     }
 

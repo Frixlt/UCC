@@ -75,32 +75,6 @@ pub struct OfflineImportOutput {
     pub pending: Value,
 }
 
-#[cfg(unix)]
-fn open_proc_fd(fd: &std::os::unix::io::OwnedFd, write: bool) -> std::io::Result<File> {
-    use std::os::unix::io::AsRawFd;
-    let raw_fd = fd.as_raw_fd();
-    let mut opts = OpenOptions::new();
-    if write {
-        opts.write(true);
-    } else {
-        opts.read(true);
-    }
-    #[cfg(target_os = "linux")]
-    {
-        match opts.open(format!("/proc/self/fd/{raw_fd}")) {
-            Ok(f) => Ok(f),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                opts.open(format!("/dev/fd/{raw_fd}"))
-            }
-            Err(err) => Err(err),
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        opts.open(format!("/dev/fd/{raw_fd}"))
-    }
-}
-
 fn open_regular_nonblocking(path: &Path) -> std::io::Result<File> {
     #[cfg(unix)]
     {
@@ -158,7 +132,7 @@ fn open_regular_nonblocking(path: &Path) -> std::io::Result<File> {
                 format!("Refusing to read non-regular file {}", path.display()),
             ));
         }
-        open_proc_fd(&fd, false)
+        Ok(File::from(fd))
     }
     #[cfg(not(unix))]
     {
@@ -1991,10 +1965,10 @@ pub fn write_offline_import_bundle(
                 .map_err(|e| {
                     map_errno_perm(e, &format!("Permission denied creating staged file {name}"))
                 })?;
-                let mut file = open_proc_fd(&fd, true)?;
+                let mut file = File::from(fd);
                 file.write_all(serialized.as_bytes())?;
                 file.flush()?;
-                nix::unistd::fsync(&fd).map_err(|e| ConfigError::Io(std::io::Error::from(e)))?;
+                nix::unistd::fsync(&file).map_err(|e| ConfigError::Io(std::io::Error::from(e)))?;
             }
             #[cfg(not(unix))]
             {
@@ -2028,7 +2002,7 @@ pub fn write_offline_import_bundle(
                 nix::sys::stat::Mode::empty(),
             )
             .map_err(|e| map_errno_perm(e, "Permission denied validating staged settings"))?;
-            let settings_file = open_proc_fd(&settings_fd, false)?;
+            let settings_file = File::from(settings_fd);
             let mut buf = Vec::new();
             settings_file
                 .take((limit as u64) + 1)
