@@ -1,0 +1,257 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Reversible configuration schema migration (`v1.0 ↔ v1.2`) with explicit downgrade guards
+//! (`M16.MIGRATE`, `M16.MIGRATE-AC01`, `C05`).
+//!
+//! Guarantees:
+//! - Forward upgrade `v1.0 -> v1.2` stamps explicit schema metadata (`schemaVersion: "1.2"`)
+//!   and preserves every existing `v1.0` field and unknown `extra` key without data loss.
+//! - Explicit downgrade `v1.2 -> v1.0` strips v1.2-only schema metadata while preserving all
+//!   `v1.0` fields and unrelated `extra` keys so `v1.0 -> v1.2 -> v1.0` is lossless.
+//! - Downgrade is **strictly blocked** when:
+//!   1. An unrecovered/torn transaction journal exists (`has_torn_journal == true`), or
+//!   2. The target downgrade would roll back a durable revocation floor
+//!      (`target_revocation_floor < durable_revocation_floor`).
+
+use crate::settings::UccSettings;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use thiserror::Error;
+
+/// JSON key used in `settings.json` to record the configuration schema version.
+pub const CONFIG_SCHEMA_VERSION_KEY: &str = "schemaVersion";
+
+/// JSON key used in `v1.2` settings to preserve optional v1.2 migration metadata.
+pub const CONFIG_V1_2_META_KEY: &str = "v12MigrationMeta";
+
+/// Supported configuration schema versions for reversible `v1.0 ↔ v1.2` migration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum ConfigSchemaVersion {
+    /// Legacy v1.0 schema (implicit when `schemaVersion` is omitted or `"1.0"`).
+    #[serde(rename = "1.0")]
+    V1_0,
+    /// Phase 3 v1.2 schema (`schemaVersion: "1.2"`).
+    #[serde(rename = "1.2")]
+    V1_2,
+}
+
+impl ConfigSchemaVersion {
+    /// Canonical string identifier written to `settings.json`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::V1_0 => "1.0",
+            Self::V1_2 => "1.2",
+        }
+    }
+
+    /// Parses a schema version string (`"1.0"` or `"1.2"`).
+    pub fn parse(raw: &str) -> Result<Self, ConfigMigrationError> {
+        match raw.trim() {
+            "1.0" | "1.0.0" => Ok(Self::V1_0),
+            "1.2" | "1.2.0" => Ok(Self::V1_2),
+            other => Err(ConfigMigrationError::UnsupportedSchemaVersion(
+                other.to_string(),
+            )),
+        }
+    }
+}
+
+/// Durable safety state checked before allowing an explicit `v1.2 -> v1.0` downgrade (`C05`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MigrationGuardState {
+    /// True when an incomplete or torn transaction journal has not been recovered yet.
+    pub has_torn_journal: bool,
+    /// Current durable revocation floor recorded on disk (monotonically non-decreasing).
+    pub durable_revocation_floor: u64,
+    /// Revocation floor that would remain after downgrading.
+    pub target_revocation_floor: u64,
+}
+
+impl MigrationGuardState {
+    /// Clean guard state with no torn journal and no revocation floor regression.
+    #[must_use]
+    pub const fn clean(durable_revocation_floor: u64) -> Self {
+        Self {
+            has_torn_journal: false,
+            durable_revocation_floor,
+            target_revocation_floor: durable_revocation_floor,
+        }
+    }
+
+    /// Validates whether an explicit downgrade is safe to execute.
+    pub fn validate_downgrade(&self) -> Result<(), ConfigMigrationError> {
+        if self.has_torn_journal {
+            return Err(ConfigMigrationError::DowngradeBlockedTornJournal);
+        }
+        if self.target_revocation_floor < self.durable_revocation_floor {
+            return Err(
+                ConfigMigrationError::DowngradeBlockedRevocationFloorRollback {
+                    durable_floor: self.durable_revocation_floor,
+                    target_floor: self.target_revocation_floor,
+                },
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Metadata recorded on `v1.2` settings for lossless round-trip auditing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MigrationReport {
+    pub from: ConfigSchemaVersion,
+    pub to: ConfigSchemaVersion,
+    pub preserved_extra_keys: usize,
+    pub changed: bool,
+}
+
+/// Errors returned by `v1.0 ↔ v1.2` configuration migration and downgrade guards.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum ConfigMigrationError {
+    #[error("unsupported configuration schema version '{0}'")]
+    UnsupportedSchemaVersion(String),
+
+    #[error("expected top-level JSON object for settings document")]
+    ExpectedJsonObject,
+
+    #[error("invalid JSON in settings document: {0}")]
+    InvalidJson(String),
+
+    #[error("downgrade v1.2 -> v1.0 blocked: unrecovered torn transaction journal detected")]
+    DowngradeBlockedTornJournal,
+
+    #[error(
+        "downgrade v1.2 -> v1.0 blocked: target revocation floor {target_floor} is below durable floor {durable_floor}"
+    )]
+    DowngradeBlockedRevocationFloorRollback {
+        durable_floor: u64,
+        target_floor: u64,
+    },
+}
+
+/// Detects the schema version of a raw JSON settings object (`V1_0` when omitted).
+pub fn detect_schema_version_value(
+    val: &Value,
+) -> Result<ConfigSchemaVersion, ConfigMigrationError> {
+    let obj = val
+        .as_object()
+        .ok_or(ConfigMigrationError::ExpectedJsonObject)?;
+    match obj.get(CONFIG_SCHEMA_VERSION_KEY) {
+        None | Some(Value::Null) => Ok(ConfigSchemaVersion::V1_0),
+        Some(Value::String(s)) => ConfigSchemaVersion::parse(s),
+        Some(other) => Err(ConfigMigrationError::UnsupportedSchemaVersion(
+            other.to_string(),
+        )),
+    }
+}
+
+/// Detects the schema version stored inside [`UccSettings::extra`].
+pub fn detect_settings_schema_version(
+    settings: &UccSettings,
+) -> Result<ConfigSchemaVersion, ConfigMigrationError> {
+    match settings.extra.get(CONFIG_SCHEMA_VERSION_KEY) {
+        None | Some(Value::Null) => Ok(ConfigSchemaVersion::V1_0),
+        Some(Value::String(s)) => ConfigSchemaVersion::parse(s),
+        Some(other) => Err(ConfigMigrationError::UnsupportedSchemaVersion(
+            other.to_string(),
+        )),
+    }
+}
+
+/// Upgrades a [`UccSettings`] document from `v1.0` to `v1.2` (idempotent if already `v1.2`).
+pub fn upgrade_settings_v1_0_to_v1_2(
+    settings: &UccSettings,
+) -> Result<(UccSettings, MigrationReport), ConfigMigrationError> {
+    let current = detect_settings_schema_version(settings)?;
+    let mut upgraded = settings.clone();
+    let changed = current != ConfigSchemaVersion::V1_2;
+
+    if changed {
+        let mut meta = Map::new();
+        meta.insert(
+            "migratedFrom".to_string(),
+            Value::String(current.as_str().to_string()),
+        );
+        upgraded.extra.insert(
+            CONFIG_SCHEMA_VERSION_KEY.to_string(),
+            Value::String(ConfigSchemaVersion::V1_2.as_str().to_string()),
+        );
+        upgraded
+            .extra
+            .insert(CONFIG_V1_2_META_KEY.to_string(), Value::Object(meta));
+    }
+
+    let preserved_extra_keys = upgraded
+        .extra
+        .keys()
+        .filter(|k| k.as_str() != CONFIG_SCHEMA_VERSION_KEY && k.as_str() != CONFIG_V1_2_META_KEY)
+        .count();
+
+    Ok((
+        upgraded,
+        MigrationReport {
+            from: current,
+            to: ConfigSchemaVersion::V1_2,
+            preserved_extra_keys,
+            changed,
+        },
+    ))
+}
+
+/// Explicitly downgrades a [`UccSettings`] document from `v1.2` back to `v1.0`.
+///
+/// Enforces [`MigrationGuardState::validate_downgrade`] so downgrade is refused whenever a torn
+/// transaction journal exists or the durable revocation floor would roll back.
+pub fn downgrade_settings_v1_2_to_v1_0(
+    settings: &UccSettings,
+    guard: &MigrationGuardState,
+) -> Result<(UccSettings, MigrationReport), ConfigMigrationError> {
+    let current = detect_settings_schema_version(settings)?;
+    guard.validate_downgrade()?;
+
+    let mut downgraded = settings.clone();
+    let had_v1_2_fields = downgraded.extra.remove(CONFIG_SCHEMA_VERSION_KEY).is_some()
+        | downgraded.extra.remove(CONFIG_V1_2_META_KEY).is_some();
+
+    let preserved_extra_keys = downgraded.extra.len();
+    Ok((
+        downgraded,
+        MigrationReport {
+            from: current,
+            to: ConfigSchemaVersion::V1_0,
+            preserved_extra_keys,
+            changed: current != ConfigSchemaVersion::V1_0 || had_v1_2_fields,
+        },
+    ))
+}
+
+/// Upgrades a raw JSON `settings.json` string from `v1.0` to `v1.2`.
+pub fn upgrade_settings_json_v1_0_to_v1_2(
+    raw_json: &str,
+) -> Result<(String, MigrationReport), ConfigMigrationError> {
+    let val: Value = serde_json::from_str(raw_json)
+        .map_err(|e| ConfigMigrationError::InvalidJson(e.to_string()))?;
+    let _ = detect_schema_version_value(&val)?;
+    let parsed: UccSettings = serde_json::from_value(val)
+        .map_err(|e| ConfigMigrationError::InvalidJson(e.to_string()))?;
+    let (upgraded, report) = upgrade_settings_v1_0_to_v1_2(&parsed)?;
+    let out = serde_json::to_string_pretty(&upgraded)
+        .map_err(|e| ConfigMigrationError::InvalidJson(e.to_string()))?;
+    Ok((out, report))
+}
+
+/// Explicitly downgrades a raw JSON `settings.json` string from `v1.2` back to `v1.0`.
+pub fn downgrade_settings_json_v1_2_to_v1_0(
+    raw_json: &str,
+    guard: &MigrationGuardState,
+) -> Result<(String, MigrationReport), ConfigMigrationError> {
+    let val: Value = serde_json::from_str(raw_json)
+        .map_err(|e| ConfigMigrationError::InvalidJson(e.to_string()))?;
+    let _ = detect_schema_version_value(&val)?;
+    let parsed: UccSettings = serde_json::from_value(val)
+        .map_err(|e| ConfigMigrationError::InvalidJson(e.to_string()))?;
+    let (downgraded, report) = downgrade_settings_v1_2_to_v1_0(&parsed, guard)?;
+    let out = serde_json::to_string_pretty(&downgraded)
+        .map_err(|e| ConfigMigrationError::InvalidJson(e.to_string()))?;
+    Ok((out, report))
+}

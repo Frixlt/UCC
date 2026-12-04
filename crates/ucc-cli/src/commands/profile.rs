@@ -240,10 +240,32 @@ pub async fn run_profile(
                 print_profile_summary(&prof, true)
             }
         }
-        ProfileAction::Set { id } => {
-            client
-                .run_write_rpc(client.proxy().set_active_profile(id), json_mode)
-                .await
+        ProfileAction::Set { id, duration } => {
+            if let Some(dur) = duration {
+                let prev_id = client
+                    .get_active_profile_json()
+                    .await
+                    .and_then(|v| v.get("id").and_then(Value::as_str).map(ToOwned::to_owned))
+                    .filter(|s| !s.is_empty());
+
+                client
+                    .run_write_rpc(client.proxy().set_active_profile(id), json_mode)
+                    .await?;
+
+                tokio::select! {
+                    _ = tokio::time::sleep(*dur) => {}
+                    _ = tokio::signal::ctrl_c() => {}
+                }
+
+                if let Some(prev) = prev_id.as_deref() {
+                    let _ = client.proxy().set_active_profile(prev).await;
+                }
+                Ok(())
+            } else {
+                client
+                    .run_write_rpc(client.proxy().set_active_profile(id), json_mode)
+                    .await
+            }
         }
         ProfileAction::Defaults => {
             let (raw, val) = rpc_read_json(

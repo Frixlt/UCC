@@ -1119,3 +1119,55 @@ fn win32_named_pipe_roundtrip_and_sddl_enforcement() {
     assert_eq!(requests_served, 3);
     assert_eq!(rejected_frames, 0);
 }
+
+#[test]
+fn mock_named_pipe_server_shutdown_unblocks_under_100ms() {
+    use std::time::{Duration, Instant};
+
+    let transport = MockNamedPipeTransport::default_secure();
+    let server = NamedPipeServer::new(transport, Arc::new(DefaultUccdBackend));
+    server.request_shutdown();
+    let started = Instant::now();
+    let stats = server
+        .run_until_shutdown()
+        .expect("shutdown should unblock cleanly");
+    assert_eq!(stats.connections_served, 0);
+    assert!(
+        started.elapsed() < Duration::from_millis(100),
+        "named pipe server shutdown must complete in < 100 ms"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn win32_named_pipe_overlapped_shutdown_unblocks_under_100ms() {
+    use std::thread;
+    use std::time::{Duration, Instant};
+    use ucc_dbus::Win32NamedPipeTransport;
+
+    let pipe_path = format!(r"\\.\pipe\ucc-rusted-shutdown-test-{}", std::process::id());
+    let transport = Win32NamedPipeTransport::new(&pipe_path, WINDOWS_PIPE_SDDL)
+        .expect("valid SDDL must construct Win32NamedPipeTransport");
+    let server = Arc::new(NamedPipeServer::new(
+        transport,
+        Arc::new(DefaultUccdBackend),
+    ));
+    let server_bg = Arc::clone(&server);
+    let handle = thread::spawn(move || server_bg.transport().accept());
+
+    // Give the accept thread time to block in WaitForMultipleObjects on ConnectNamedPipe.
+    thread::sleep(Duration::from_millis(25));
+    let stop_started = Instant::now();
+    server.transport().shutdown();
+    let accept_res = handle.join().expect("accept thread should join cleanly");
+    let elapsed = stop_started.elapsed();
+    assert!(
+        matches!(accept_res, Ok(None)),
+        "shutdown should unblock accept with Ok(None), got {accept_res:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(100),
+        "Win32 OVERLAPPED shutdown took {:?}, expected < 100 ms",
+        elapsed
+    );
+}

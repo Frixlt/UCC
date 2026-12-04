@@ -2,7 +2,9 @@
 resolver = "2"
 members = [
     "crates/ucc-core",
+    "crates/ucc-contracts",
     "crates/ucc-config",
+    "crates/ucc-daemon-core",
     "crates/ucc-hardware",
     "crates/ucc-dbus",
     "crates/uccd",
@@ -21,6 +23,7 @@ authors = ["frixit <05mba0622@gmail.com>"]
 license = "GPL-3.0-or-later"
 
 [workspace.dependencies]
+arc-swap = "1.9"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
@@ -35,6 +38,8 @@ tempfile = "3"
 
 # Internal workspace crates
 ucc-core = { path = "crates/ucc-core" }
+ucc-contracts = { path = "crates/ucc-contracts" }
+ucc-daemon-core = { path = "crates/ucc-daemon-core" }
 ucc-config = { path = "crates/ucc-config" }
 ucc-hardware = { path = "crates/ucc-hardware" }
 ucc-dbus = { path = "crates/ucc-dbus" }

@@ -551,8 +551,14 @@ fn check_bug_15_deadman_stale_gen_or_seq(inject_bug: bool) -> Result<(), String>
     }
 
     // 3. Explicit strict seq monotonicity check (new_seq <= last_seq must be rejected):
-    let non_increasing_seq_accepted = validate_deadman_seq_monotonic(10, 10).is_ok()
-        || validate_deadman_seq_monotonic(10, 9).is_ok();
+    let non_increasing_seq_accepted = if inject_bug {
+        // Buggy v1.0 comparator allowed equal seq (new_seq >= last_seq) instead of strict >.
+        let (last_seq, new_seq) = (10u64, 10u64);
+        new_seq >= last_seq
+    } else {
+        validate_deadman_seq_monotonic(10, 10).is_ok()
+            || validate_deadman_seq_monotonic(10, 9).is_ok()
+    };
     if non_increasing_seq_accepted {
         return Err("BUG-15 caught: non-increasing dead-man seq was accepted".to_string());
     }

@@ -1,0 +1,151 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Tests for Phase 3 (`M16.CLI`) commands:
+//! - `ucc-cli run` (Steam `%command%` wrapper + exit-code propagation)
+//! - `ucc-cli profile set --for <DURATION>`
+//! - `ucc-cli export` / `ucc-cli import` (Linux & Windows 11 portable round-trip)
+//! - `ucc-cli reset --safe`
+
+use clap::Parser;
+use std::time::Duration;
+use ucc_cli::cli::{parse_duration_arg, Cli, Commands, ProfileAction};
+use ucc_cli::run_cli;
+
+#[test]
+fn duration_parser_supports_human_units_and_rejects_zero_or_invalid() {
+    assert_eq!(parse_duration_arg("30s").unwrap(), Duration::from_secs(30));
+    assert_eq!(parse_duration_arg("5m").unwrap(), Duration::from_secs(300));
+    assert_eq!(parse_duration_arg("2h").unwrap(), Duration::from_secs(7200));
+    assert_eq!(
+        parse_duration_arg("1h30m").unwrap(),
+        Duration::from_secs(5400)
+    );
+    assert_eq!(
+        parse_duration_arg("500ms").unwrap(),
+        Duration::from_millis(500)
+    );
+    assert_eq!(parse_duration_arg("45").unwrap(), Duration::from_secs(45));
+
+    assert!(parse_duration_arg("0s").is_err());
+    assert!(parse_duration_arg("").is_err());
+    assert!(parse_duration_arg("abc").is_err());
+    assert!(parse_duration_arg("-10s").is_err());
+}
+
+#[test]
+fn cli_parses_profile_set_for_run_export_import_and_reset_safe() {
+    let parsed = Cli::try_parse_from(["ucc-cli", "profile", "set", "performance", "--for", "15m"])
+        .expect("profile set --for should parse");
+    match parsed.command {
+        Some(Commands::Profile {
+            action: Some(ProfileAction::Set { id, duration }),
+        }) => {
+            assert_eq!(id, "performance");
+            assert_eq!(duration, Some(Duration::from_secs(900)));
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    let run_parsed = Cli::try_parse_from([
+        "ucc-cli",
+        "run",
+        "--profile",
+        "performance",
+        "--",
+        "echo",
+        "steam-game",
+    ])
+    .expect("ucc-cli run should parse Steam %command% wrapper");
+    match run_parsed.command {
+        Some(Commands::Run(args)) => {
+            assert_eq!(args.profile.as_deref(), Some("performance"));
+            assert_eq!(args.command, vec!["echo", "steam-game"]);
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    let reset_parsed = Cli::try_parse_from(["ucc-cli", "reset", "--safe"])
+        .expect("ucc-cli reset --safe should parse");
+    assert!(matches!(
+        reset_parsed.command,
+        Some(Commands::Reset(ref r)) if r.safe
+    ));
+}
+
+#[tokio::test]
+async fn ucc_cli_run_executes_wrapped_command_and_propagates_exit_code() {
+    #[cfg(unix)]
+    {
+        let ok_code = run_cli(["ucc-cli", "run", "--", "sh", "-c", "exit 0"]).await;
+        assert_eq!(ok_code, 0);
+
+        let nonzero_code = run_cli(["ucc-cli", "run", "--", "sh", "-c", "exit 42"]).await;
+        assert_eq!(nonzero_code, 42);
+    }
+}
+
+#[tokio::test]
+async fn ucc_cli_export_and_import_roundtrip_linux_and_windows_bundles() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "ucc-cli-v1-2-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+    let src_cfg = tmp_dir.join("source_settings.json");
+    let win_bundle = tmp_dir.join("win11_bundle.json");
+    let dst_cfg = tmp_dir.join("imported_settings.json");
+
+    // Seed a v1.0 settings file.
+    let initial = serde_json::json!({
+        "keyboardLayout": "frixit-mechrevo",
+        "fanControlEnabled": true,
+        "sensorDataCollection": false,
+        "customVendorNote": "cross-os-test"
+    });
+    std::fs::write(&src_cfg, serde_json::to_string_pretty(&initial).unwrap()).unwrap();
+
+    // Export as a Windows 11 portable v1.2 bundle.
+    let exp_code = run_cli([
+        "ucc-cli",
+        "--json",
+        "export",
+        "--config",
+        src_cfg.to_str().unwrap(),
+        "--platform",
+        "windows",
+        "--schema",
+        "1.2",
+        "--output",
+        win_bundle.to_str().unwrap(),
+    ])
+    .await;
+    assert_eq!(exp_code, 0);
+
+    let bundle_text = std::fs::read_to_string(&win_bundle).unwrap();
+    assert!(bundle_text.contains(r#""format": "ucc-portable-bundle""#));
+    assert!(bundle_text.contains(r#""sourcePlatform": "windows""#));
+    assert!(bundle_text.contains(r#""schemaVersion": "1.2""#));
+
+    // Import that Windows 11 bundle into a Linux config path with explicit v1.0 downgrade.
+    let imp_code = run_cli([
+        "ucc-cli",
+        "--json",
+        "import",
+        win_bundle.to_str().unwrap(),
+        "--config",
+        dst_cfg.to_str().unwrap(),
+        "--downgrade-to-v1-0",
+    ])
+    .await;
+    assert_eq!(imp_code, 0);
+
+    let imported_text = std::fs::read_to_string(&dst_cfg).unwrap();
+    assert!(imported_text.contains("frixit-mechrevo"));
+    assert!(imported_text.contains("cross-os-test"));
+    assert!(!imported_text.contains("schemaVersion"));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

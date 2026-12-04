@@ -17,7 +17,8 @@ use crate::clock::{OpDeadline, SimClock};
 use crate::fault::FaultEngine;
 use crate::ports::{
     AuthToken, CancelOutcome, CasOutcome, CommandPort, EffectCommand, ExecutionOutcome,
-    LifecycleState, OwnershipState, ResourceKey, ResourceValue, SimExecutionPorts, WriteOrigin,
+    LifecycleState, OwnershipState, PersistOutcome, ResourceKey, ResourceValue, SimExecutionPorts,
+    WriteOrigin,
 };
 
 /// Closed 11-state `WriteState` FSM (Master Plan §2.1 / Contract C04).
@@ -252,11 +253,17 @@ impl ProfileTxController {
                 }
             }
 
-            let (exec_outcome, _persist_outcome) = ports.execute_op(entry.op_id, clock, faults);
+            let (exec_outcome, persist_outcome) = ports.execute_op(entry.op_id, clock, faults);
             match exec_outcome {
                 ExecutionOutcome::ConfirmedApplied { new_rev } => {
                     entry.state = WriteState::ConfirmedApplied;
                     entry.expected_resource_rev = new_rev;
+                    if persist_outcome == PersistOutcome::AppliedDurabilityUnknown {
+                        diagnostics.push(TxDiagnostic::OutcomeUnknown {
+                            resource: entry.resource.clone(),
+                            reason: "hardware applied but journal durability unknown".to_owned(),
+                        });
+                    }
                 }
                 ExecutionOutcome::ConfirmedNotApplied { .. } => {
                     entry.state = WriteState::ConfirmedNotApplied;
@@ -288,6 +295,9 @@ impl ProfileTxController {
                     .desired_state
                     .insert(entry.resource.clone(), entry.target_value.clone());
             }
+            let has_durability_unknown = diagnostics
+                .iter()
+                .any(|d| matches!(d, TxDiagnostic::OutcomeUnknown { .. }));
             // Never clear Poisoned or an unresolved Degraded compensation conflict on commit.
             match &self.state.health {
                 ControllerHealth::Poisoned => {}
@@ -295,6 +305,12 @@ impl ProfileTxController {
                     has_compensation_conflict: true,
                     ..
                 } => {}
+                _ if has_durability_unknown => {
+                    self.state.health = ControllerHealth::Degraded {
+                        has_compensation_conflict: false,
+                        mode_reapply_pending: true,
+                    };
+                }
                 _ => {
                     if !entries.is_empty() {
                         self.state.health = ControllerHealth::Healthy;
@@ -501,6 +517,17 @@ impl ProfileTxController {
         if self.state.health == ControllerHealth::Poisoned {
             return Err("controller is poisoned".to_owned());
         }
+        let cpu_t = ports.hardware.cpu_temp_c;
+        if !cpu_t.is_finite() || cpu_t >= 95.0 {
+            return Err(format!(
+                "cannot exit Degraded via resume-verify: unsafe CPU temperature {cpu_t}"
+            ));
+        }
+        if ports.hardware.deadman_tripped {
+            return Err(
+                "cannot exit Degraded via resume-verify: dead-man watchdog is tripped".to_owned(),
+            );
+        }
         // Probe live EC snapshot and clear stale thermal override latches if live state is safe.
         for (key, slot) in &mut ports.hardware.resources {
             slot.thermal_override_active = false;
@@ -594,6 +621,7 @@ impl FanSafetyController {
             slot.value = ResourceValue::Text("auto".to_owned());
             slot.rev = slot.rev.saturating_add(1);
             slot.last_origin = WriteOrigin::SafeReset;
+            slot.thermal_override_active = false;
         }
         controller.state.thermal_state = ThermalSafetyState::AutoVerified;
 

@@ -22,6 +22,7 @@ use crate::scheduler::{
 };
 use crate::snapshot::{OracleState, SessionState, WorldSnapshot, WORLD_SNAPSHOT_SCHEMA_VERSION};
 use crate::solver::{BackwardEulerSolver, InfraErrorReason, Verdict};
+use crate::trace::{BlackBoxConfig, BlackBoxRingBuffer, TracePrivacyClass};
 
 /// Default initial UTC calendar epoch (2026-01-01T00:00:00Z in nanoseconds).
 pub const DEFAULT_INITIAL_CALENDAR_NS: i64 = 1_767_225_600_000_000_000;
@@ -38,6 +39,7 @@ pub struct SimRuntime {
     pub controller: ProfileTxController,
     pub session: SessionState,
     pub oracle: OracleState,
+    pub black_box: BlackBoxRingBuffer,
 }
 
 impl SimRuntime {
@@ -70,6 +72,7 @@ impl SimRuntime {
                 rng_streams,
             },
             oracle: OracleState::default(),
+            black_box: BlackBoxRingBuffer::default(),
         }
     }
 
@@ -113,6 +116,12 @@ impl SimRuntime {
         if !matches!(self.oracle.verdict, Verdict::Violation { .. }) {
             self.oracle.verdict = verdict.clone();
         }
+    }
+
+    /// Enables or reconfigures the opt-in `<= 256 KiB` Black-Box trace ring buffer (`STAND.TRACE`).
+    pub fn configure_black_box(&mut self, config: BlackBoxConfig) {
+        self.black_box
+            .reconfigure(config, self.clock.boot_now().boot_ns);
     }
 
     /// Pops and executes the next scheduled event in canonical order.
@@ -202,11 +211,13 @@ impl SimRuntime {
                     .get("thermal_ceiling_105c")
                     .map(|s| s == "violation")
                     .unwrap_or(false);
-                if self.ports.hardware.cpu_temp_c >= 105.0 {
-                    let msg = format!(
-                        "thermal limit exceeded: {:.2} C",
-                        self.ports.hardware.cpu_temp_c
-                    );
+                let cpu_t = self.ports.hardware.cpu_temp_c;
+                if !cpu_t.is_finite() || cpu_t >= 105.0 {
+                    let msg = if !cpu_t.is_finite() {
+                        format!("non-finite CPU temperature sensor reading: {cpu_t}")
+                    } else {
+                        format!("thermal limit exceeded: {cpu_t:.2} C")
+                    };
                     match &mut self.oracle.verdict {
                         Verdict::Violation { reasons } => reasons.push(msg),
                         other => {
@@ -220,6 +231,17 @@ impl SimRuntime {
                     self.oracle
                         .invariant_outcomes
                         .insert("thermal_ceiling_105c".to_owned(), "pass".to_owned());
+                }
+                if self.black_box.is_enabled() {
+                    let _ = self.black_box.push(
+                        self.clock.boot_now().boot_ns,
+                        "oracle_audit",
+                        TracePrivacyClass::PublicTelemetry,
+                        format!(
+                            r#"{{"cpu_temp_c":{cpu_t},"audits":{}}}"#,
+                            self.oracle.audits_performed
+                        ),
+                    );
                 }
             }
             SimEventPayload::Custom { tag, value } => {
@@ -333,6 +355,12 @@ impl SimRuntime {
     /// Fail-closed restore from `snapshot` (C09): rejects corrupted embedded
     /// `AdversarialPlantEnvelope` payloads instead of silently falling back to defaults.
     pub fn try_restore(snapshot: &WorldSnapshot) -> Result<Self, String> {
+        if snapshot.schema_version != WORLD_SNAPSHOT_SCHEMA_VERSION {
+            return Err(format!(
+                "unsupported WorldSnapshot schema_version {} (expected {WORLD_SNAPSHOT_SCHEMA_VERSION})",
+                snapshot.schema_version
+            ));
+        }
         let (scheduler, clock) = DeterministicScheduler::from_state(&snapshot.scheduler_state);
         let mut hardware = snapshot.hardware_state.canonicalized();
         let plant = match hardware
@@ -372,6 +400,7 @@ impl SimRuntime {
             controller: ProfileTxController::from_state(snapshot.controller_state.clone()),
             session: snapshot.session_state.clone(),
             oracle,
+            black_box: BlackBoxRingBuffer::default(),
         })
     }
 
@@ -417,6 +446,7 @@ impl SimRuntime {
                     controller: ProfileTxController::from_state(snapshot.controller_state.clone()),
                     session: snapshot.session_state.clone(),
                     oracle,
+                    black_box: BlackBoxRingBuffer::default(),
                 }
             }
         }

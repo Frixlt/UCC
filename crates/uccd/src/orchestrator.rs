@@ -264,6 +264,8 @@ pub struct DaemonRuntime {
     stop_tx: watch::Sender<bool>,
     worker_stop: Arc<(Mutex<bool>, Condvar)>,
     wmi_action_queue: Option<WmiActionQueue>,
+    #[cfg(target_os = "linux")]
+    wmi_shutdown_efd: Option<Arc<nix::sys::eventfd::EventFd>>,
     tasks: Vec<JoinHandle<()>>,
     os_workers: Vec<(&'static str, std::thread::JoinHandle<()>)>,
 }
@@ -816,19 +818,70 @@ impl DaemonRuntime {
             }
         }
 
+        #[cfg(target_os = "linux")]
+        let mut wmi_shutdown_efd: Option<Arc<nix::sys::eventfd::EventFd>> = None;
+
         if spawn_workers {
-            if let Some(w) = spawn_periodic_worker(
-                "uccd-worker-tel",
-                Duration::from_millis(800),
-                Arc::clone(&worker_stop),
-                Arc::clone(&backend),
-                |b| {
-                    if b.get_sensor_data_collection_status() {
-                        b.poll_telemetry_once();
-                    }
-                },
-            ) {
-                os_workers.push(w);
+            // Event-parked telemetry worker (M15.9): 0 Hz Condvar sleep when
+            // `sensor_data_collection == false`, 800 ms polling only while enabled.
+            {
+                let stop = Arc::clone(&worker_stop);
+                let tel_backend = Arc::clone(&backend);
+                match std::thread::Builder::new()
+                    .name("uccd-worker-tel".to_string())
+                    .spawn(move || loop {
+                        if *stop.0.lock().unwrap_or_else(|e| e.into_inner())
+                            || tel_backend.is_shutting_down()
+                        {
+                            break;
+                        }
+                        if !tel_backend.get_sensor_data_collection_status() {
+                            let (lock, cvar) = &*tel_backend.telemetry_wake;
+                            let mut seq = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            loop {
+                                if *stop.0.lock().unwrap_or_else(|e| e.into_inner())
+                                    || tel_backend.is_shutting_down()
+                                    || tel_backend.get_sensor_data_collection_status()
+                                {
+                                    break;
+                                }
+                                seq = cvar.wait(seq).unwrap_or_else(|e| e.into_inner());
+                            }
+                            continue;
+                        }
+                        {
+                            let stopped = stop.0.lock().unwrap_or_else(|e| e.into_inner());
+                            if *stopped || tel_backend.is_shutting_down() {
+                                break;
+                            }
+                            let (guard, _) = stop
+                                .1
+                                .wait_timeout(stopped, Duration::from_millis(800))
+                                .unwrap_or_else(|e| e.into_inner());
+                            if *guard || tel_backend.is_shutting_down() {
+                                break;
+                            }
+                        }
+                        if !tel_backend.get_sensor_data_collection_status() {
+                            continue;
+                        }
+                        let Some(_op_guard) = tel_backend.enter_worker_hw_op() else {
+                            break;
+                        };
+                        if let Err(payload) =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                tel_backend.poll_telemetry_once();
+                            }))
+                        {
+                            error!(
+                                "Worker thread uccd-worker-tel panicked: {}",
+                                format_panic_payload(payload)
+                            );
+                        }
+                    }) {
+                    Ok(handle) => os_workers.push(("uccd-worker-tel", handle)),
+                    Err(err) => warn!("Failed to spawn telemetry worker: {err}"),
+                }
             }
             if let Some(w) = spawn_periodic_worker(
                 "uccd-worker-fan",
@@ -841,16 +894,64 @@ impl DaemonRuntime {
             ) {
                 os_workers.push(w);
             }
-            if let Some(w) = spawn_periodic_worker(
-                "uccd-worker-pow",
-                Duration::from_millis(200),
-                Arc::clone(&worker_stop),
-                Arc::clone(&backend),
-                move |b| {
-                    b.reconcile_power_state(false);
-                },
-            ) {
-                os_workers.push(w);
+            // Event-driven power worker (M15.9): woken immediately by UPower `OnBattery`
+            // / resume / WMI events with a relaxed 3 s periodic fallback (was 200 ms).
+            {
+                let stop = Arc::clone(&worker_stop);
+                let pow_backend = Arc::clone(&backend);
+                match std::thread::Builder::new()
+                    .name("uccd-worker-pow".to_string())
+                    .spawn(move || {
+                        let fallback_interval = if pow_backend.uses_real_sysfs_root() {
+                            Duration::from_secs(3)
+                        } else {
+                            Duration::from_millis(200)
+                        };
+                        let mut last_seq = {
+                            let (lock, _) = &*pow_backend.power_wake;
+                            *lock.lock().unwrap_or_else(|e| e.into_inner())
+                        };
+                        loop {
+                            if *stop.0.lock().unwrap_or_else(|e| e.into_inner())
+                                || pow_backend.is_shutting_down()
+                            {
+                                break;
+                            }
+                            {
+                                let (lock, cvar) = &*pow_backend.power_wake;
+                                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                                if *guard == last_seq {
+                                    let (guard, _) = cvar
+                                        .wait_timeout(guard, fallback_interval)
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    last_seq = *guard;
+                                } else {
+                                    last_seq = *guard;
+                                }
+                            }
+                            if *stop.0.lock().unwrap_or_else(|e| e.into_inner())
+                                || pow_backend.is_shutting_down()
+                            {
+                                break;
+                            }
+                            let Some(_op_guard) = pow_backend.enter_worker_hw_op() else {
+                                break;
+                            };
+                            if let Err(payload) =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    pow_backend.reconcile_power_state(false);
+                                }))
+                            {
+                                error!(
+                                    "Worker thread uccd-worker-pow panicked: {}",
+                                    format_panic_payload(payload)
+                                );
+                            }
+                        }
+                    }) {
+                    Ok(handle) => os_workers.push(("uccd-worker-pow", handle)),
+                    Err(err) => warn!("Failed to spawn power worker: {err}"),
+                }
             }
             if let Some(w) = spawn_periodic_worker(
                 "uccd-worker-cpu",
@@ -950,6 +1051,8 @@ impl DaemonRuntime {
                             stop_tx,
                             worker_stop,
                             wmi_action_queue,
+                            #[cfg(target_os = "linux")]
+                            wmi_shutdown_efd: None,
                             tasks,
                             os_workers,
                         }
@@ -1067,6 +1170,36 @@ impl DaemonRuntime {
                     }
                 };
 
+                #[cfg(target_os = "linux")]
+                let wmi_poll_pair: Option<(
+                    std::fs::File,
+                    Arc<nix::sys::eventfd::EventFd>,
+                )> = if backend.uses_real_sysfs_root() {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    let flags =
+                        (nix::fcntl::OFlag::O_NONBLOCK | nix::fcntl::OFlag::O_CLOEXEC).bits();
+                    match (
+                        std::fs::OpenOptions::new()
+                            .read(true)
+                            .custom_flags(flags)
+                            .open("/dev/uwcc"),
+                        nix::sys::eventfd::EventFd::from_value_and_flags(
+                            0,
+                            nix::sys::eventfd::EfdFlags::EFD_NONBLOCK
+                                | nix::sys::eventfd::EfdFlags::EFD_CLOEXEC,
+                        ),
+                    ) {
+                        (Ok(dev_file), Ok(efd)) => {
+                            let efd_arc = Arc::new(efd);
+                            wmi_shutdown_efd = Some(Arc::clone(&efd_arc));
+                            Some((dev_file, efd_arc))
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+
                 {
                     let wmi_stop = Arc::clone(&worker_stop);
                     let wmi_backend = Arc::clone(&backend);
@@ -1074,6 +1207,8 @@ impl DaemonRuntime {
                     match std::thread::Builder::new()
                         .name("uccd-worker-wmi".to_string())
                         .spawn(move || {
+                            #[cfg(target_os = "linux")]
+                            let mut wmi_poll_pair = wmi_poll_pair;
                             use ucc_hardware::uwcc::wmi_events::wmi_code;
                             const WMI_FAN_BOOST_AUTO_OFF_AA: u32 = 0x00AA;
                             const WMI_FAN_BOOST_AUTO_OFF_AC: u32 = 0x00AC;
@@ -1087,7 +1222,75 @@ impl DaemonRuntime {
                             let mut last_dc_adapter_trigger: Option<Instant> = None;
 
                             'poll_loop: loop {
+                                #[cfg(target_os = "linux")]
+                                let waited_via_poll = if let Some((ref mut dev_file, ref efd)) =
+                                    wmi_poll_pair
                                 {
+                                    use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
+                                    use std::io::Read;
+                                    use std::os::fd::AsFd;
+
+                                    if *wmi_stop.0.lock().unwrap_or_else(|e| e.into_inner())
+                                        || wmi_backend.is_shutting_down()
+                                    {
+                                        break 'poll_loop;
+                                    }
+                                    let mut pfds = [
+                                        PollFd::new(dev_file.as_fd(), PollFlags::POLLIN),
+                                        PollFd::new(efd.as_fd(), PollFlags::POLLIN),
+                                    ];
+                                    match poll(&mut pfds, PollTimeout::NONE) {
+                                        Ok(_) => {
+                                            if pfds[1]
+                                                .revents()
+                                                .is_some_and(|r| r.contains(PollFlags::POLLIN))
+                                                || *wmi_stop
+                                                    .0
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner())
+                                                || wmi_backend.is_shutting_down()
+                                            {
+                                                break 'poll_loop;
+                                            }
+                                            if pfds[0].revents().is_some_and(|r| {
+                                                r.intersects(PollFlags::POLLERR | PollFlags::POLLHUP)
+                                            }) {
+                                                // Fall back to 50 ms Condvar polling if fd hangs up.
+                                                wmi_poll_pair = None;
+                                                false
+                                            } else {
+                                                // Advance this poll fd's per-file read_seq so poll(2)
+                                                // re-arms cleanly before draining via platform backend.
+                                                let mut scratch = [0u8; 64];
+                                                loop {
+                                                    match dev_file.read(&mut scratch) {
+                                                        Ok(0) => break,
+                                                        Ok(_) => continue,
+                                                        Err(e)
+                                                            if e.kind()
+                                                                == std::io::ErrorKind::WouldBlock =>
+                                                        {
+                                                            break
+                                                        }
+                                                        Err(_) => break,
+                                                    }
+                                                }
+                                                true
+                                            }
+                                        }
+                                        Err(nix::errno::Errno::EINTR) => continue 'poll_loop,
+                                        Err(_) => {
+                                            wmi_poll_pair = None;
+                                            false
+                                        }
+                                    }
+                                } else {
+                                    false
+                                };
+                                #[cfg(not(target_os = "linux"))]
+                                let waited_via_poll = false;
+
+                                if !waited_via_poll {
                                     let mut stopped =
                                         wmi_stop.0.lock().unwrap_or_else(|e| e.into_inner());
                                     if *stopped {
@@ -1326,6 +1529,8 @@ impl DaemonRuntime {
             stop_tx,
             worker_stop,
             wmi_action_queue,
+            #[cfg(target_os = "linux")]
+            wmi_shutdown_efd,
             tasks,
             os_workers,
         }))
@@ -1350,6 +1555,10 @@ impl DaemonRuntime {
             let mut stopped = self.worker_stop.0.lock().unwrap_or_else(|e| e.into_inner());
             *stopped = true;
             self.worker_stop.1.notify_all();
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(ref efd) = self.wmi_shutdown_efd {
+            let _ = efd.write(1);
         }
         if let Some(ref action_q) = self.wmi_action_queue {
             let (lock, cvar) = &**action_q;
@@ -2027,6 +2236,9 @@ async fn run_logind_monitor_session(
                 };
                 if let Some(closed) = extract_lid_closed_change(&msg, "org.freedesktop.UPower", "LidIsClosed") {
                     handle_lid_change(&login_proxy, backend, closed, inhibitor_fd.is_some(), stop_rx).await;
+                }
+                if extract_lid_closed_change(&msg, "org.freedesktop.UPower", "OnBattery").is_some() {
+                    backend.notify_power_event();
                 }
             }
         }

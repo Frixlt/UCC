@@ -1,0 +1,178 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Platform- and transport-independent M16 wire contracts (`ADR-12`, M16 §2.4).
+//!
+//! Contains versioned `ActionPayload`, `CoreCommand`, `CapabilitySnapshot`, `LeaseRequest`,
+//! `LeaseHandle`, `SessionIdentity`, `PrivilegeLevel`, `required_privilege`, the 4 additive
+//! M16 D-Bus DTOs, and re-exports the canonical 11-state `WriteState` / `TxOutcome` from
+//! `ucc-core::execution`.
+
+#![forbid(unsafe_code)]
+
+pub mod action;
+pub mod capability;
+pub mod dto;
+pub mod lease;
+pub mod privilege;
+pub mod version;
+
+pub use action::{
+    fan_profile_requires_manage_hardware, is_valid_pump_voltage_code,
+    profile_requires_manage_hardware, profile_value_requires_manage_hardware,
+    validate_pump_voltage_code, ActionEnvelope, ActionError, ActionErrorCode, ActionId,
+    ActionOrigin, ActionOutcome, ActionPayload, ActionRequest, CoreCommand,
+    FORBIDDEN_PUMP_VOLTAGE_CODE, MAX_ACTION_DEADLINE_MS, MAX_ACTION_JSON_DEPTH,
+    MAX_ACTION_REQUEST_BYTES, MAX_IDEMPOTENCY_KEY_LEN,
+};
+pub use capability::{
+    CapabilityAvailability, CapabilityConstraints, CapabilityDescriptor, CapabilityDomain,
+    CapabilityId, CapabilitySnapshot,
+};
+pub use dto::{
+    DiagnosticsFreshnessDto, ExecuteActionResponseDto, GetActiveLeasesResponseDto,
+    GetCapabilitiesResponseDto, GetDiagnosticsResponseDto, InputEdge, SystemEvent,
+};
+pub use lease::{
+    LeaseHandle, LeasePriority, LeaseRequest, LeaseResource, LeaseScope, LeaseSpec, SessionIdentity,
+};
+pub use privilege::{AuthContext, CallerPrincipal, PrivilegeLevel, TrustZone};
+pub use version::{ContractVersion, CONTRACT_VERSION};
+
+// Canonical single-source-of-truth re-exports from `ucc-core`.
+pub use ucc_core::execution::{
+    compute_tx_outcome, AuthToken, CancelOutcome, CasOutcome, CommandPort, DispatchReject,
+    EffectCommand, HealthState, JournalEntry, LifecycleState, OffloadLane, OpId, OpReceipt,
+    OwnershipState, ResourceKey, ResourceValue, ThermalState, TxOutcome, WriteOrigin, WriteState,
+};
+pub use ucc_core::VALID_MODE_BUTTON_ACTIONS;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn write_state_has_all_11_states_and_strict_transitions() {
+        assert_eq!(WriteState::ALL.len(), 11);
+        assert!(WriteState::NotStarted.can_transition_to(WriteState::Dispatched));
+        assert!(!WriteState::OutcomeUnknown.allows_rolled_back_outcome());
+        assert!(!WriteState::CompensationConflict.allows_rolled_back_outcome());
+    }
+
+    #[test]
+    fn required_privilege_matches_all_eight_privileged_profile_checks() {
+        let benign = r#"{"name":"Quiet","fan":{"useControl":true}}"#;
+        assert_eq!(
+            ActionPayload::Core(CoreCommand::ApplyProfile {
+                profile_json: benign.to_string(),
+            })
+            .required_privilege(),
+            PrivilegeLevel::Control
+        );
+
+        let privileged_cases = [
+            r#"{"odmPowerLimits":{"tdpValues":[45,60,80]}}"#,
+            r#"{"fan":{"useControl":false}}"#,
+            r#"{"chargingProfile":"stationary"}"#,
+            r#"{"charging":{"endThreshold":80}}"#,
+            r#"{"nvidiaPowerCTRLProfile":{"cTGPOffset":15}}"#,
+            r#"{"fan":{"manualPumpVoltage":2}}"#,
+            r#"{"nvidiaDynamicBoostW":15}"#,
+            r#"{"cpu":{"maxTempC":90}}"#,
+            r#"not-valid-json"#,
+        ];
+
+        for json_str in privileged_cases {
+            let payload = ActionPayload::Core(CoreCommand::ApplyProfile {
+                profile_json: json_str.to_string(),
+            });
+            assert_eq!(
+                payload.required_privilege(),
+                PrivilegeLevel::ManageHardware,
+                "expected ManageHardware for {json_str}"
+            );
+        }
+    }
+
+    #[test]
+    fn pre_auth_rejects_mismatched_id_bad_schema_and_manage_plugins() {
+        let bad_id = ActionRequest {
+            id: ActionId::new("core.profile.clear_temp"),
+            schema_version: CONTRACT_VERSION,
+            idempotency_key: None,
+            expected_revision: None,
+            deadline_ms: Some(1_000),
+            payload: ActionPayload::Core(CoreCommand::SetActiveProfile {
+                profile_id: "default".to_string(),
+            }),
+            lease: None,
+        };
+        assert_eq!(
+            bad_id.validate_pre_auth().unwrap_err().code,
+            ActionErrorCode::ValidationError
+        );
+
+        let future_minor = ActionRequest {
+            id: ActionId::new("core.profile.clear_temp"),
+            schema_version: ContractVersion::new(1, 9, 0),
+            idempotency_key: None,
+            expected_revision: None,
+            deadline_ms: None,
+            payload: ActionPayload::Core(CoreCommand::ClearTempProfile),
+            lease: None,
+        };
+        assert_eq!(
+            future_minor.validate_pre_auth().unwrap_err().code,
+            ActionErrorCode::UnsupportedSchemaVersion
+        );
+
+        let plugin_req = ActionRequest {
+            id: ActionId::new("plugin.manage"),
+            schema_version: CONTRACT_VERSION,
+            idempotency_key: None,
+            expected_revision: None,
+            deadline_ms: None,
+            payload: ActionPayload::Core(CoreCommand::ManagePluginReserved {
+                plugin_id: "ext".to_string(),
+            }),
+            lease: None,
+        };
+        assert_eq!(
+            plugin_req.validate_pre_auth().unwrap_err().code,
+            ActionErrorCode::UnsupportedInVersion
+        );
+    }
+
+    #[test]
+    fn response_dtos_roundtrip_and_allow_unknown_forward_fields() {
+        let diag = GetDiagnosticsResponseDto {
+            contract_version: CONTRACT_VERSION,
+            lifecycle: LifecycleState::Running,
+            ownership: OwnershipState::Claimed(1),
+            thermal_safety: "normal".to_string(),
+            transition_status: "converged".to_string(),
+            arbiter_epoch: 3,
+            published_revision: 5,
+            domain_health: std::collections::BTreeMap::new(),
+            active_lease_count: 1,
+            freshness: DiagnosticsFreshnessDto::default(),
+            mode_reapply_pending: false,
+            durability_unknown: false,
+        };
+        let mut val = serde_json::to_value(&diag).expect("serialize diag");
+        val.as_object_mut()
+            .expect("object")
+            .insert("future_v1_2_field".to_string(), json!("ignored"));
+        let decoded: GetDiagnosticsResponseDto =
+            serde_json::from_value(val).expect("forward-compatible deserialize");
+        assert_eq!(decoded, diag);
+    }
+
+    #[test]
+    fn pump_voltage_v12_is_forbidden() {
+        assert!(validate_pump_voltage_code(FORBIDDEN_PUMP_VOLTAGE_CODE).is_err());
+        for valid in [0, 2, 3, 4] {
+            assert!(validate_pump_voltage_code(valid).is_ok());
+        }
+        assert!(validate_pump_voltage_code(5).is_err());
+    }
+}

@@ -1622,6 +1622,7 @@ impl UccdBackend for LiveUccdBackend {
             || {
                 self.sensor_data_collection.store(status, Ordering::SeqCst);
                 self.lock_mutex(&self.telemetry).reset_energy_baselines();
+                self.notify_telemetry_wake();
             },
         );
     }
