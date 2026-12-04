@@ -387,6 +387,7 @@ impl Tier1EcModel {
             (self.read_reg_unchecked(ec_reg::AP_OEM_6) & ec_bits::RAMFAN_LATCH_BIT) != 0;
         if ramfan_latched
             && !completes_factory_reload
+            && !is_factory_magic
             && (ec_reg::RAMFAN_CPU_UP_BASE..=ec_reg::RAMFAN_END).contains(&addr)
         {
             let mut candidate = self.read_ramfan_table_from_xram();
@@ -1164,8 +1165,8 @@ mod tests {
         assert_eq!(ec.observe().power.dynamic_boost_w, 0);
 
         // Raw XRAM all-zero RamFan table cannot be latched via 0x07C6 BIT(2).
-        for i in 0..RAMFAN_TABLE_POINTS {
-            ec.write_host_reg(ec_reg::RAMFAN_CPU_DUTY_BASE + i as u16, 0, 500)
+        for i in 0u16..16u16 {
+            ec.write_host_reg(ec_reg::RAMFAN_CPU_DUTY_BASE + i, 0, 500)
                 .unwrap();
         }
         assert_eq!(
@@ -1463,5 +1464,35 @@ mod tests {
         t0.step_thermal(2_000, 66, 50).unwrap();
         t1.step_thermal(2_000, 66, 50).unwrap();
         assert_eq!(t0.observe(), t1.observe());
+    }
+    #[test]
+    fn tier1_wave3_latched_ramfan_factory_reload_succeeds_and_recomputes_duty() {
+        let mut ec = Tier1EcModel::new();
+        ec.step_thermal(1_000, 70, 50).unwrap();
+        let mut custom = RamFanTable::default();
+        for i in 0..RAMFAN_TABLE_POINTS {
+            custom.cpu.duty_raw[i] = 180;
+            custom.gpu.duty_raw[i] = 180;
+        }
+        ec.load_ramfan_table(&custom, true, 1_100).unwrap();
+        ec.step_thermal(1_200, 70, 50).unwrap();
+        assert_eq!(ec.observe().cpu_fan_duty_raw, 180);
+
+        // Hardware-order factory reload while 0x07C6 BIT(2) is actively latched.
+        ec.write_host_reg(ec_reg::RAMFAN_FACTORY_TRIGGER, 2, 1_300)
+            .unwrap();
+        ec.write_host_reg(ec_reg::RAMFAN_FACTORY_MAGIC_0, 0xFD, 1_400)
+            .unwrap();
+        let reload_evs = ec
+            .write_host_reg(ec_reg::RAMFAN_FACTORY_MAGIC_1, 0xC9, 1_500)
+            .unwrap();
+        assert_eq!(
+            ec.read_reg(ec_reg::RAMFAN_CPU_DUTY_BASE).unwrap(),
+            RamFanTable::default().cpu.duty_raw[0]
+        );
+        assert!(reload_evs
+            .iter()
+            .any(|e| matches!(e.change, ActuatorChange::FanDuty { channel: 0, .. })));
+        assert_ne!(ec.observe().cpu_fan_duty_raw, 180);
     }
 }

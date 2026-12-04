@@ -168,9 +168,12 @@ impl LocalFwManifest {
         })?;
         validate_path_lexical("manifest", manifest_path, repo_root)?;
         validate_path_lexical("manifest", manifest_path, &canonical_repo)?;
-        if let Some(parent) = manifest_path.parent() {
-            if let Ok(canonical_parent) = fs::canonicalize(parent) {
-                if canonical_parent.starts_with(&canonical_repo) {
+        for ancestor in manifest_path.ancestors().skip(1) {
+            if ancestor.as_os_str().is_empty() {
+                continue;
+            }
+            if let Ok(canonical_anc) = fs::canonicalize(ancestor) {
+                if canonical_anc.starts_with(&canonical_repo) {
                     return Err(ManifestError::PathInsideRepository {
                         field: "manifest".to_string(),
                         path: manifest_path.to_path_buf(),
@@ -334,9 +337,12 @@ fn validate_artifact(
 ) -> Result<(), ManifestError> {
     validate_path_lexical(field, &artifact.path, repo_root)?;
     validate_path_lexical(field, &artifact.path, canonical_repo)?;
-    if let Some(parent) = artifact.path.parent() {
-        if let Ok(canonical_parent) = fs::canonicalize(parent) {
-            if canonical_parent.starts_with(canonical_repo) {
+    for ancestor in artifact.path.ancestors().skip(1) {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        if let Ok(canonical_anc) = fs::canonicalize(ancestor) {
+            if canonical_anc.starts_with(canonical_repo) {
                 return Err(ManifestError::PathInsideRepository {
                     field: field.to_string(),
                     path: artifact.path.clone(),
@@ -358,7 +364,7 @@ fn validate_artifact(
         });
     }
 
-    let file = fs::File::open(&canonical_artifact).map_err(|e| ManifestError::IoError {
+    let mut file = fs::File::open(&canonical_artifact).map_err(|e| ManifestError::IoError {
         path: artifact.path.clone(),
         message: e.to_string(),
     })?;
@@ -373,7 +379,7 @@ fn validate_artifact(
         });
     }
 
-    let actual = sha256_file(&canonical_artifact)?;
+    let actual = sha256_reader(&mut file, &canonical_artifact)?;
     let expected = artifact.sha256.to_ascii_lowercase();
     if actual != expected {
         return Err(ManifestError::Sha256Mismatch {
@@ -400,11 +406,15 @@ pub fn sha256_file(path: &Path) -> Result<String, ManifestError> {
         path: path.to_path_buf(),
         message: e.to_string(),
     })?;
+    sha256_reader(&mut file, path)
+}
+
+fn sha256_reader(reader: &mut impl Read, path: &Path) -> Result<String, ManifestError> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 8192];
     let mut total_read = 0u64;
     loop {
-        let n = file.read(&mut buf).map_err(|e| ManifestError::IoError {
+        let n = reader.read(&mut buf).map_err(|e| ManifestError::IoError {
             path: path.to_path_buf(),
             message: e.to_string(),
         })?;
@@ -1337,5 +1347,38 @@ sha256 = "{}"
         );
         let mut p_deep = JsonParser::new(&deep);
         assert!(p_deep.parse_value(0).is_err());
+    }
+    #[test]
+    fn wave3_sha256_multiblock_56_byte_boundary_and_load_from_file_p1_11() {
+        // NIST FIPS 180-4 112-byte two-block test vector.
+        let nist_112 = b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu";
+        let expected_112 = "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1";
+        assert_eq!(sha256_hex(nist_112), expected_112);
+
+        // Chunked streaming across 56/64-byte boundaries must match single-shot sha256_hex.
+        let mut h = Sha256::new();
+        for chunk in nist_112.chunks(13) {
+            h.update(chunk);
+        }
+        assert_eq!(h.finalize_hex(), expected_112);
+
+        // 56-byte input (triggers two-block padding branch).
+        let msg56 = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        assert_eq!(
+            sha256_hex(msg56),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+
+        // load_from_file P1-11: reject relative path and in-repo manifest path.
+        let repo_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert!(matches!(
+            LocalFwManifest::load_from_file(Path::new("relative_manifest.json"), repo_dir),
+            Err(ManifestError::RelativePath { .. })
+        ));
+        let in_repo_file = repo_dir.join("Cargo.toml");
+        assert!(matches!(
+            LocalFwManifest::load_from_file(&in_repo_file, repo_dir),
+            Err(ManifestError::PathInsideRepository { .. })
+        ));
     }
 }

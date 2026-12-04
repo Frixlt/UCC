@@ -301,6 +301,14 @@ impl Inou0000AcpiBridge<Tier1EcModel> {
         cpu_temp_c: u8,
         gpu_temp_c: u8,
     ) -> Result<Vec<TimestampedActuatorEvent>, AcpiError> {
+        let (override_c, _) = self.backend.thermal_thresholds();
+        let would_emit_safety = !self.backend.observe().thermal_override_active
+            && cpu_temp_c.max(gpu_temp_c) >= override_c;
+        if would_emit_safety && self.wmi_events.len() >= self.max_wmi_events {
+            return Err(AcpiError::WmiQueueFull {
+                capacity: self.max_wmi_events,
+            });
+        }
         let events = self.backend.step_thermal(boot_ns, cpu_temp_c, gpu_temp_c)?;
         if boot_ns > self.boot_ns {
             self.boot_ns = boot_ns;
@@ -410,8 +418,12 @@ impl<B: EcBridgeBackend> Inou0000AcpiBridge<B> {
     }
 
     fn buffer_actuator_events(&mut self, events: Vec<TimestampedActuatorEvent>) {
+        if self.max_wmi_events == 0 {
+            self.actuator_events.clear();
+            return;
+        }
         for ev in events {
-            if self.actuator_events.len() >= self.max_wmi_events {
+            while self.actuator_events.len() >= self.max_wmi_events {
                 let _ = self.actuator_events.pop_front();
             }
             self.actuator_events.push_back(ev);
@@ -890,5 +902,20 @@ mod tests {
             raw_xram.ec_set_pwup(8, 0),
             Err(AcpiError::InvalidPwupLevel { level: 8, .. })
         ));
+    }
+    #[test]
+    fn bridge_wave3_step_thermal_atomic_on_wmi_full_and_zero_cap_actuator_buffer() {
+        let mut bridge = Inou0000AcpiBridge::with_tier1_ec(Tier1EcModel::new());
+        bridge.set_max_wmi_events(0);
+        // Zero-capacity actuator buffer must stay strictly empty.
+        bridge.ecrw(crate::tier1_ec::ec_reg::PERF_MODE, 3).unwrap();
+        assert_eq!(bridge.pending_actuator_event_count(), 0);
+        // step_thermal crossing 95C with full WMI queue fails atomically without mutating backend.
+        assert!(matches!(
+            bridge.step_thermal(5_000, 96, 70),
+            Err(AcpiError::WmiQueueFull { capacity: 0 })
+        ));
+        assert!(!bridge.backend().observe().thermal_override_active);
+        assert_eq!(bridge.boot_ns(), 0);
     }
 }
