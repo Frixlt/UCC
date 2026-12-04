@@ -323,9 +323,28 @@ fn action_executor_ingress_fifo_idempotency_read_only_cas_and_event_bus() {
         ActionOutcome::Rejected(ref e) if e.code == ActionErrorCode::IdempotencyConflict
     ));
 
-    // 4. ReadOnlyPreview blocks EVEN cached idempotency replay!
+    // 4. ReadOnlyPreview blocks EVEN a still-cached idempotency replay!
     executor.set_read_only_preview(true);
-    let ro_cached = executor.execute(env);
+    let cached_env = ActionEnvelope {
+        correlation_id: 1000,
+        request: ActionRequest {
+            id: ActionPayload::Core(CoreCommand::SetDisplayBrightness { percent: 50 }).action_id(),
+            schema_version: CONTRACT_VERSION,
+            idempotency_key: Some(format!("fifo-{MAX_IDEMPOTENCY_PER_PRINCIPAL}")),
+            expected_revision: None,
+            deadline_ms: None,
+            payload: ActionPayload::Core(CoreCommand::SetDisplayBrightness { percent: 50 }),
+            lease: None,
+        },
+        origin: ActionOrigin::Dbus {
+            sender: ":1.99".to_string(),
+            uid: 1000,
+        },
+        auth: auth.clone(),
+        session: Some(session.clone()),
+    };
+    let ro_cached = executor.execute(cached_env);
+    let _ = env;
     assert!(matches!(
         ro_cached.outcome,
         ActionOutcome::Rejected(ref e) if e.code == ActionErrorCode::ReadOnlyPreview

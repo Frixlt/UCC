@@ -9,6 +9,7 @@
 
 pub mod arbiter;
 pub mod controllers;
+pub mod event_bus;
 pub mod executor;
 pub mod journal;
 pub mod lease;

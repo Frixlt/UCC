@@ -3,6 +3,7 @@
 //! `set_mode_enable(false)` + `set_fans_auto()`), `Suspending -> ShuttingDown` handling,
 //! idempotent concurrent `shutdown()`, sleep inhibitor release, and `< 250 ms` P0 handoff (`C02`, `C03`).
 
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -58,6 +59,8 @@ struct LifecycleInner {
     phase: LifecycleState,
     sleep_inhibitor_held: bool,
     startup_degraded: bool,
+    p0_in_flight: bool,
+    p0_report: Option<P0TriadReport>,
     shutdown_report: Option<P0TriadReport>,
 }
 
@@ -88,6 +91,8 @@ impl LifecycleCoordinator {
                 phase: LifecycleState::Starting,
                 sleep_inhibitor_held: false,
                 startup_degraded: false,
+                p0_in_flight: false,
+                p0_report: None,
                 shutdown_report: None,
             }),
             shutdown_cv: Condvar::new(),
@@ -158,11 +163,16 @@ impl LifecycleCoordinator {
         } else {
             TransitionStatus::Converged
         };
+        let ec_health = if degraded {
+            None
+        } else {
+            Some(HardwareHealth::Healthy)
+        };
         self.publish_state_locked(
             LifecycleState::Running,
             OwnershipState::Claimed(epoch),
             epoch,
-            None,
+            ec_health,
             Some(status),
         );
         Ok(epoch)
@@ -183,6 +193,8 @@ impl LifecycleCoordinator {
                 });
             }
             inner.phase = LifecycleState::Suspending;
+            inner.p0_in_flight = true;
+            inner.p0_report = None;
             let epoch = self.arbiter.engage_p0_fence(OwnershipState::Revoking(0));
             self.publish_state_locked(
                 LifecycleState::Suspending,
@@ -193,10 +205,24 @@ impl LifecycleCoordinator {
             );
         }
 
+        struct P0FlightGuard<'a>(&'a LifecycleCoordinator, bool);
+        impl Drop for P0FlightGuard<'_> {
+            fn drop(&mut self) {
+                if !self.1 {
+                    let mut inner = self.0.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    inner.p0_in_flight = false;
+                    self.0.shutdown_cv.notify_all();
+                }
+            }
+        }
+        let mut guard = P0FlightGuard(self, false);
         let report = self.execute_p0_triad(hw);
 
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.p0_report = Some(report.clone());
+            inner.p0_in_flight = false;
+            guard.1 = true;
             // Only advance to Suspended if shutdown() did not pre-empt Suspending -> ShuttingDown.
             if inner.phase == LifecycleState::Suspending {
                 inner.phase = LifecycleState::Suspended;
@@ -210,6 +236,7 @@ impl LifecycleCoordinator {
                 };
                 self.publish_state_locked(LifecycleState::Suspended, own, epoch, ec_health, ts);
             }
+            self.shutdown_cv.notify_all();
         }
 
         Ok(report)
@@ -225,8 +252,7 @@ impl LifecycleCoordinator {
             });
         }
         inner.phase = LifecycleState::Resuming;
-        let epoch = self.arbiter.current_epoch();
-        let own = self.arbiter.ownership();
+        let (own, epoch) = self.arbiter.ownership_and_epoch();
         self.publish_state_locked(LifecycleState::Resuming, own, epoch, None, None);
         Ok(())
     }
@@ -236,7 +262,7 @@ impl LifecycleCoordinator {
     ///
     /// Concurrent or repeated calls are idempotent and return the actual `P0TriadReport` (`C02`).
     pub fn shutdown<H: P0SafetyHardwarePort>(&self, hw: Arc<H>) -> P0TriadReport {
-        {
+        let (reused_report, skip_p0) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if inner.phase == LifecycleState::Stopped {
                 if let Some(ref rep) = inner.shutdown_report {
@@ -254,19 +280,76 @@ impl LifecycleCoordinator {
                     return rep.clone();
                 }
             }
+            let prev_phase = inner.phase;
+            let prev_ownership = self.arbiter.ownership();
+            let waiting_on_suspend_p0 = inner.p0_in_flight;
             inner.phase = LifecycleState::ShuttingDown;
             inner.sleep_inhibitor_held = false;
-            let epoch = self.arbiter.engage_p0_fence(OwnershipState::Revoking(0));
-            self.publish_state_locked(
-                LifecycleState::ShuttingDown,
-                OwnershipState::Revoking(epoch),
-                epoch,
-                None,
-                None,
-            );
-        }
 
-        let report = self.execute_p0_triad(hw);
+            if waiting_on_suspend_p0 {
+                let (own, epoch) = self.arbiter.ownership_and_epoch();
+                self.publish_state_locked(LifecycleState::ShuttingDown, own, epoch, None, None);
+                while inner.p0_in_flight {
+                    inner = self
+                        .shutdown_cv
+                        .wait(inner)
+                        .unwrap_or_else(|e| e.into_inner());
+                }
+                (inner.p0_report.clone(), false)
+            } else if prev_phase == LifecycleState::Starting
+                && prev_ownership == OwnershipState::Free
+            {
+                let (own, epoch) = self.arbiter.ownership_and_epoch();
+                self.publish_state_locked(LifecycleState::ShuttingDown, own, epoch, None, None);
+                (None, true)
+            } else {
+                let epoch = self.arbiter.engage_p0_fence(OwnershipState::Revoking(0));
+                self.publish_state_locked(
+                    LifecycleState::ShuttingDown,
+                    OwnershipState::Revoking(epoch),
+                    epoch,
+                    None,
+                    None,
+                );
+                (None, false)
+            }
+        };
+
+        struct ShutdownGuard<'a>(&'a LifecycleCoordinator, bool);
+        impl Drop for ShutdownGuard<'_> {
+            fn drop(&mut self) {
+                if !self.1 {
+                    let mut inner = self.0.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    inner.phase = LifecycleState::Stopped;
+                    inner.sleep_inhibitor_held = false;
+                    if inner.shutdown_report.is_none() {
+                        inner.shutdown_report = Some(P0TriadReport {
+                            pwup_ok: false,
+                            mode_enable_ok: false,
+                            fans_auto_ok: false,
+                            ec_poisoned: false,
+                            errors: vec!["shutdown panicked before completion".to_string()],
+                        });
+                    }
+                    self.0.shutdown_cv.notify_all();
+                }
+            }
+        }
+        let mut guard = ShutdownGuard(self, false);
+
+        let report = if let Some(rep) = reused_report {
+            rep
+        } else if skip_p0 {
+            P0TriadReport {
+                pwup_ok: true,
+                mode_enable_ok: true,
+                fans_auto_ok: true,
+                ec_poisoned: false,
+                errors: Vec::new(),
+            }
+        } else {
+            self.execute_p0_triad(hw)
+        };
         self.arbiter.shutdown_workers();
 
         {
@@ -287,6 +370,7 @@ impl LifecycleCoordinator {
             };
             self.publish_state_locked(LifecycleState::Stopped, own, epoch, ec_health, ts);
             inner.shutdown_report = Some(report.clone());
+            guard.1 = true;
             self.shutdown_cv.notify_all();
         }
 
@@ -318,17 +402,21 @@ impl LifecycleCoordinator {
                     errors: Vec::new(),
                 };
                 // M16 §1.4 / §1.6 order: set_pwup(false, 0) -> set_mode_enable(false) -> set_fans_auto()
-                match hw.set_pwup(false, 0) {
-                    Ok(()) => report.pwup_ok = true,
-                    Err(e) => report.errors.push(format!("set_pwup: {e}")),
+                // Isolate each call with catch_unwind so a panic in step 1 never skips steps 2–3.
+                match catch_unwind(AssertUnwindSafe(|| hw.set_pwup(false, 0))) {
+                    Ok(Ok(())) => report.pwup_ok = true,
+                    Ok(Err(e)) => report.errors.push(format!("set_pwup: {e}")),
+                    Err(_) => report.errors.push("set_pwup: panicked".to_string()),
                 }
-                match hw.set_mode_enable(false) {
-                    Ok(()) => report.mode_enable_ok = true,
-                    Err(e) => report.errors.push(format!("set_mode_enable: {e}")),
+                match catch_unwind(AssertUnwindSafe(|| hw.set_mode_enable(false))) {
+                    Ok(Ok(())) => report.mode_enable_ok = true,
+                    Ok(Err(e)) => report.errors.push(format!("set_mode_enable: {e}")),
+                    Err(_) => report.errors.push("set_mode_enable: panicked".to_string()),
                 }
-                match hw.set_fans_auto() {
-                    Ok(()) => report.fans_auto_ok = true,
-                    Err(e) => report.errors.push(format!("set_fans_auto: {e}")),
+                match catch_unwind(AssertUnwindSafe(|| hw.set_fans_auto())) {
+                    Ok(Ok(())) => report.fans_auto_ok = true,
+                    Ok(Err(e)) => report.errors.push(format!("set_fans_auto: {e}")),
+                    Err(_) => report.errors.push("set_fans_auto: panicked".to_string()),
                 }
                 report
             },

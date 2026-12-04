@@ -590,14 +590,24 @@ impl StateStore {
         }
         let _guard = self.writer_lock.lock().unwrap_or_else(|e| e.into_inner());
         let current = self.inner.load_full();
+        if current
+            .observed
+            .freshness
+            .last_tick_attempt_ns
+            .is_some_and(|prev| sample_started_at_ns < prev)
+        {
+            return TelemetryPatchOutcome::DiscardedCancelled;
+        }
         let mut observed = (*current.observed).clone();
 
         patch_sensors(&mut observed);
         observed
             .freshness
             .clamp_monotonic_against(&current.observed.freshness);
+        let after_sensors_freshness = observed.freshness;
 
-        let is_stale_against_commit = (current.applied.committed_at_ns > 0
+        let is_stale_against_commit = ((current.applied.committed_gen > 0
+            || current.applied.committed_at_ns > 0)
             && sample_started_at_ns <= current.applied.committed_at_ns)
             || sampled_committed_gen < current.applied.committed_gen;
 
@@ -605,7 +615,7 @@ impl StateStore {
             patch_managed(&mut observed);
             observed
                 .freshness
-                .clamp_monotonic_against(&current.observed.freshness);
+                .clamp_monotonic_against(&after_sensors_freshness);
         }
 
         let next_rev = current

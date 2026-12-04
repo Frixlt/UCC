@@ -121,21 +121,41 @@ pub struct ProfileTxEngine {
     tx_lock: Mutex<()>,
     next_tx_id: AtomicU64,
     latest_profile_gen: AtomicU64,
+    startup_journal_error: Option<String>,
 }
 
 impl ProfileTxEngine {
     /// Creates a new `ProfileTxEngine`, resuming `next_tx_id` above any persisted journal `tx_id` (`C05`).
+    /// Fails closed on corrupt/incompatible journal replay errors and flags unresolved transactions.
     #[must_use]
     pub fn new(state_store: Arc<StateStore>, journal: Arc<TxJournal>) -> Self {
-        let start_tx_id = journal
-            .replay_and_recover()
-            .map_or(1, |r| r.max_tx_id.saturating_add(1).max(1));
+        let initial_gen = state_store.load().desired.revisions.profile_gen;
+        let (start_tx_id, startup_journal_error) = match journal.replay_and_recover() {
+            Ok(report) => {
+                if !report.unresolved_tx_ids.is_empty() {
+                    state_store.commit_transition(|st| {
+                        st.applied.mode_reapply_pending = true;
+                        *st.transition_status = TransitionStatus::Unknown;
+                    });
+                }
+                (report.max_tx_id.saturating_add(1).max(1), None)
+            }
+            Err(err) => {
+                state_store.commit_transition(|st| {
+                    st.applied.mode_reapply_pending = true;
+                    st.applied.durability_unknown = true;
+                    *st.transition_status = TransitionStatus::Unknown;
+                });
+                (1, Some(err.to_string()))
+            }
+        };
         Self {
             state_store,
             journal,
             tx_lock: Mutex::new(()),
             next_tx_id: AtomicU64::new(start_tx_id),
-            latest_profile_gen: AtomicU64::new(0),
+            latest_profile_gen: AtomicU64::new(initial_gen),
+            startup_journal_error,
         }
     }
 
@@ -163,6 +183,19 @@ impl ProfileTxEngine {
                 mode_reapply_pending: false,
                 entries: Vec::new(),
                 detail: "rejected in ReadOnlyPreview mode (0 hardware writes)".to_string(),
+            };
+        }
+
+        // Fail closed if startup journal replay detected corruption or unsupported schema_version.
+        if let Some(ref err) = self.startup_journal_error {
+            return TxExecutionReport {
+                tx_id,
+                outcome: TxOutcome::Unknown,
+                superseded: false,
+                durability_unknown: true,
+                mode_reapply_pending: true,
+                entries: Vec::new(),
+                detail: format!("TxJournal startup replay failed (fail-closed): {err}"),
             };
         }
 
@@ -237,7 +270,12 @@ impl ProfileTxEngine {
 
         for (idx, step) in req.steps.iter().enumerate() {
             if self.latest_profile_gen.load(Ordering::Acquire) > req.generation {
-                return self.reconcile_superseded(tx_id, &req, &mut entries);
+                return self.reconcile_superseded(
+                    tx_id,
+                    &req,
+                    &mut entries,
+                    journal_write_degraded,
+                );
             }
 
             entries[idx].state = WriteState::Dispatched;
@@ -263,6 +301,15 @@ impl ProfileTxEngine {
                             if self.journal.append_durable(tx_id, &entries[idx]).is_err() {
                                 journal_write_degraded = true;
                             }
+                        }
+                        Err(StepError::Timeout(msg)) => {
+                            entries[idx].state = WriteState::OutcomeUnknown;
+                            if self.journal.append_durable(tx_id, &entries[idx]).is_err() {
+                                journal_write_degraded = true;
+                            }
+                            has_unknown_outcome = true;
+                            failed_reason = Some(msg);
+                            break;
                         }
                         Err(err) => {
                             entries[idx].state = WriteState::OutcomeUnknown;
@@ -300,7 +347,7 @@ impl ProfileTxEngine {
             let reason = failed_reason.unwrap_or_else(|| "step outcome unknown".to_string());
             self.state_store.commit_transition(|st| {
                 st.applied.mode_reapply_pending = true;
-                st.applied.durability_unknown = journal_write_degraded;
+                st.applied.durability_unknown |= journal_write_degraded;
                 *st.transition_status = TransitionStatus::Unknown;
             });
             return TxExecutionReport {
@@ -326,7 +373,7 @@ impl ProfileTxEngine {
 
         // Check if superseded before Phase 4 persistence.
         if self.latest_profile_gen.load(Ordering::Acquire) > req.generation {
-            return self.reconcile_superseded(tx_id, &req, &mut entries);
+            return self.reconcile_superseded(tx_id, &req, &mut entries, journal_write_degraded);
         }
 
         // Phase 4: Persistence.
@@ -360,6 +407,7 @@ impl ProfileTxEngine {
     ) -> TxExecutionReport {
         match persist {
             PersistOutcome::Durable => {
+                let mut pending = false;
                 self.state_store.commit_transition(|st| {
                     st.desired.active_profile_id = req.target_profile_id.clone();
                     st.desired.revisions.profile_gen =
@@ -367,25 +415,29 @@ impl ProfileTxEngine {
                     st.applied.committed_gen = st.applied.committed_gen.max(req.generation);
                     st.applied.committed_at_ns = st.applied.committed_at_ns.max(req.now_awake_ns);
                     st.applied.committed_profile_id = Some(req.target_profile_id.clone());
-                    st.applied.mode_reapply_pending = false;
-                    st.applied.durability_unknown = journal_write_degraded;
                     if !req.software_only {
+                        st.applied.mode_reapply_pending = false;
                         st.observed.freshness.last_successful_write_ns = Some(req.now_awake_ns);
                         st.observed.freshness.last_verified_readback_ns = Some(req.now_awake_ns);
                     }
-                    *st.transition_status = TransitionStatus::Converged;
+                    st.applied.durability_unknown = journal_write_degraded;
+                    pending = st.applied.mode_reapply_pending;
+                    if !pending {
+                        *st.transition_status = TransitionStatus::Converged;
+                    }
                 });
                 TxExecutionReport {
                     tx_id,
                     outcome: TxOutcome::Committed,
                     superseded: false,
                     durability_unknown: journal_write_degraded,
-                    mode_reapply_pending: false,
+                    mode_reapply_pending: pending,
                     entries,
                     detail: "committed and durable".to_string(),
                 }
             }
             PersistOutcome::AppliedButDurabilityUnknown { reason } => {
+                let mut pending = false;
                 self.state_store.commit_transition(|st| {
                     st.desired.active_profile_id = req.target_profile_id.clone();
                     st.desired.revisions.profile_gen =
@@ -393,20 +445,23 @@ impl ProfileTxEngine {
                     st.applied.committed_gen = st.applied.committed_gen.max(req.generation);
                     st.applied.committed_at_ns = st.applied.committed_at_ns.max(req.now_awake_ns);
                     st.applied.committed_profile_id = Some(req.target_profile_id.clone());
-                    st.applied.mode_reapply_pending = false;
-                    st.applied.durability_unknown = true;
                     if !req.software_only {
+                        st.applied.mode_reapply_pending = false;
                         st.observed.freshness.last_successful_write_ns = Some(req.now_awake_ns);
                         st.observed.freshness.last_verified_readback_ns = Some(req.now_awake_ns);
                     }
-                    *st.transition_status = TransitionStatus::Converged;
+                    st.applied.durability_unknown = true;
+                    pending = st.applied.mode_reapply_pending;
+                    if !pending {
+                        *st.transition_status = TransitionStatus::Converged;
+                    }
                 });
                 TxExecutionReport {
                     tx_id,
                     outcome: TxOutcome::Committed,
                     superseded: false,
                     durability_unknown: true,
-                    mode_reapply_pending: false,
+                    mode_reapply_pending: pending,
                     entries,
                     detail: format!("applied but durability unknown: {reason}"),
                 }
@@ -464,7 +519,7 @@ impl ProfileTxEngine {
         for idx in (0..entries.len()).rev() {
             // Check Superseded before each rollback step to avoid overwriting winner (`M16 §1.5`).
             if self.latest_profile_gen.load(Ordering::Acquire) > req.generation {
-                return self.reconcile_superseded(tx_id, req, entries);
+                return self.reconcile_superseded(tx_id, req, entries, journal_write_degraded);
             }
 
             if !matches!(
@@ -516,13 +571,17 @@ impl ProfileTxEngine {
             }
         }
 
-        let outcome = compute_tx_outcome(entries);
+        let outcome = if entries.is_empty() {
+            TxOutcome::RolledBack
+        } else {
+            compute_tx_outcome(entries)
+        };
         let mode_reapply_pending = any_compensation_failure
             || matches!(outcome, TxOutcome::PartiallyApplied | TxOutcome::Unknown);
 
         self.state_store.commit_transition(|st| {
-            st.applied.mode_reapply_pending = mode_reapply_pending;
-            st.applied.durability_unknown = journal_write_degraded;
+            st.applied.mode_reapply_pending |= mode_reapply_pending;
+            st.applied.durability_unknown |= journal_write_degraded;
             for dom in &degraded_domains {
                 st.observed
                     .domain_health
@@ -531,7 +590,13 @@ impl ProfileTxEngine {
             *st.transition_status = match outcome {
                 TxOutcome::Unknown => TransitionStatus::Unknown,
                 TxOutcome::PartiallyApplied => TransitionStatus::PartialDegraded,
-                TxOutcome::RolledBack | TxOutcome::Committed => TransitionStatus::Converged,
+                TxOutcome::RolledBack | TxOutcome::Committed => {
+                    if st.applied.mode_reapply_pending {
+                        *st.transition_status
+                    } else {
+                        TransitionStatus::Converged
+                    }
+                }
             };
         });
 
@@ -551,11 +616,11 @@ impl ProfileTxEngine {
         tx_id: u64,
         req: &TxRequest,
         entries: &mut [JournalEntry],
+        mut journal_write_degraded: bool,
     ) -> TxExecutionReport {
         let winner_gen = self.latest_profile_gen.load(Ordering::Acquire);
         let mut repair_failed = false;
         let mut failed_domains: Vec<HardwareDomain> = Vec::new();
-        let mut journal_write_degraded = false;
 
         for (idx, entry) in entries.iter_mut().enumerate() {
             let needs_reconcile = matches!(
@@ -581,7 +646,7 @@ impl ProfileTxEngine {
         if repair_failed {
             self.state_store.commit_transition(|st| {
                 st.applied.mode_reapply_pending = true;
-                st.applied.durability_unknown = journal_write_degraded;
+                st.applied.durability_unknown |= journal_write_degraded;
                 for dom in &failed_domains {
                     st.observed
                         .domain_health

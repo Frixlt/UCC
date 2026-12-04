@@ -5,167 +5,71 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use serde_json::json;
-use thiserror::Error;
-use tokio::sync::{broadcast, mpsc, watch};
 use ucc_contracts::{
-    ActionEnvelope, ActionError, ActionErrorCode, ActionOutcome, ActionPayload, CoreCommand,
-    ExecuteActionResponseDto, GetActiveLeasesResponseDto, GetCapabilitiesResponseDto,
-    GetDiagnosticsResponseDto, LeaseRequest, LeaseResource, LeaseScope, LifecycleState,
-    SystemEvent, CONTRACT_VERSION,
+    ActionEnvelope, ActionError, ActionErrorCode, ActionOrigin, ActionOutcome, ActionPayload,
+    CallerPrincipal, CoreCommand, ExecuteActionResponseDto, GetActiveLeasesResponseDto,
+    GetCapabilitiesResponseDto, GetDiagnosticsResponseDto, LeaseRequest, LeaseResource, LeaseScope,
+    LifecycleState, OwnershipState, SystemEvent, TrustZone, CONTRACT_VERSION,
 };
 use ucc_core::clock::DeterministicClock;
 
 use crate::arbiter::{HardwareArbiter, HardwareDomain};
 use crate::controllers::CapabilityRegistry;
 use crate::lease::{LeaseError, LeaseManager};
-use crate::state::{HardwareHealth, Observation, StateStore, ThermalSafetyState, TransitionStatus};
+use crate::state::{HardwareHealth, Observation, StateStore, TransitionStatus};
 
 /// Bounded per-principal idempotency cache limit (`M16 §4.3`).
 pub const MAX_IDEMPOTENCY_PER_PRINCIPAL: usize = 64;
 /// Bounded global idempotency cache limit (`M16 §4.3`).
 pub const MAX_IDEMPOTENCY_GLOBAL: usize = 512;
 
-/// Typed error returned by `EventBus::try_emit_edge`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
-pub enum EdgeEmitError {
-    #[error("edge event channel full (capacity 64)")]
-    Full,
-    #[error("edge event receiver closed")]
-    Closed,
-}
-
-/// Snapshot published on the `Safety` watch channel (`M16 §2.2`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SafetyLatchSnapshot {
-    pub thermal_safety: ThermalSafetyState,
-    pub lifecycle: LifecycleState,
-    pub arbiter_epoch: u64,
-}
-
-impl Default for SafetyLatchSnapshot {
-    fn default() -> Self {
-        Self {
-            thermal_safety: ThermalSafetyState::Normal,
-            lifecycle: LifecycleState::Starting,
-            arbiter_epoch: 0,
-        }
-    }
-}
-
-/// 4-class event bus isolating `State`, `Edge`, `Stream`, and `Safety` channels (`M16 §2.2`).
-pub struct EventBus {
-    state_tx: broadcast::Sender<SystemEvent>,
-    edge_tx: mpsc::Sender<SystemEvent>,
-    edge_rx: Mutex<Option<mpsc::Receiver<SystemEvent>>>,
-    stream_tx: watch::Sender<u64>,
-    safety_tx: watch::Sender<SafetyLatchSnapshot>,
-}
-
-impl Default for EventBus {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl EventBus {
-    /// Creates a new `EventBus` with `broadcast(256)` for `State`, `mpsc(64)` for `Edge`,
-    /// `watch` for `Stream` revision ticks, and `watch` for `Safety` latches.
-    #[must_use]
-    pub fn new() -> Self {
-        let (state_tx, _) = broadcast::channel(256);
-        let (edge_tx, edge_rx) = mpsc::channel(64);
-        let (stream_tx, _) = watch::channel(0u64);
-        let (safety_tx, _) = watch::channel(SafetyLatchSnapshot::default());
-        Self {
-            state_tx,
-            edge_tx,
-            edge_rx: Mutex::new(Some(edge_rx)),
-            stream_tx,
-            safety_tx,
-        }
-    }
-
-    /// Emits a `State` class event (subscribers that lag recover from `StateStore::snapshot()`).
-    pub fn emit_state(&self, event: SystemEvent) {
-        let _ = self.state_tx.send(event);
-    }
-
-    /// Subscribes to `State` class events.
-    #[must_use]
-    pub fn subscribe_state(&self) -> broadcast::Receiver<SystemEvent> {
-        self.state_tx.subscribe()
-    }
-
-    /// Emits an `Edge` class event on the isolated `mpsc(64)` channel (never subject to broadcast lag).
-    pub fn try_emit_edge(&self, event: SystemEvent) -> Result<(), EdgeEmitError> {
-        self.edge_tx.try_send(event).map_err(|e| match e {
-            mpsc::error::TrySendError::Full(_) => EdgeEmitError::Full,
-            mpsc::error::TrySendError::Closed(_) => EdgeEmitError::Closed,
-        })
-    }
-
-    /// Takes the single consumer receiver for `Edge` events (e.g. `ActionExecutor` input loop).
-    pub fn take_edge_receiver(&self) -> Option<mpsc::Receiver<SystemEvent>> {
-        self.edge_rx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-    }
-
-    /// Notifies `Stream` subscribers of a monotonic `StateSnapshot::published_revision`.
-    pub fn notify_stream(&self, published_revision: u64) {
-        self.stream_tx.send_if_modified(|cur| {
-            if published_revision > *cur {
-                *cur = published_revision;
-                true
-            } else {
-                false
-            }
-        });
-    }
-
-    /// Subscribes to `Stream` revision updates.
-    #[must_use]
-    pub fn subscribe_stream(&self) -> watch::Receiver<u64> {
-        self.stream_tx.subscribe()
-    }
-
-    /// Publishes a `Safety` latch snapshot (always delivers the latest state without lag loss).
-    pub fn publish_safety(&self, latch: SafetyLatchSnapshot) {
-        let _ = self.safety_tx.send(latch);
-    }
-
-    /// Subscribes to `Safety` latch updates.
-    #[must_use]
-    pub fn subscribe_safety(&self) -> watch::Receiver<SafetyLatchSnapshot> {
-        self.safety_tx.subscribe()
-    }
-}
+pub use crate::event_bus::{EdgeEmitError, EventBus, SafetyLatchSnapshot};
 
 #[derive(Clone)]
-struct CachedIdempotency {
-    canonical_request: Vec<u8>,
-    outcome: ActionOutcome,
+enum IdempotencyEntry {
+    InFlight {
+        canonical_request: Vec<u8>,
+    },
+    Completed {
+        canonical_request: Vec<u8>,
+        outcome: ActionOutcome,
+    },
 }
 
 #[derive(Default)]
 struct IdempotencyCache {
-    entries: BTreeMap<(String, String), CachedIdempotency>,
+    entries: BTreeMap<(String, String), IdempotencyEntry>,
     global_order: VecDeque<(String, String)>,
     per_principal_order: BTreeMap<String, VecDeque<String>>,
 }
 
 impl IdempotencyCache {
-    fn get(&self, principal: &str, key: &str) -> Option<&CachedIdempotency> {
+    fn get(&self, principal: &str, key: &str) -> Option<&IdempotencyEntry> {
         self.entries.get(&(principal.to_string(), key.to_string()))
     }
 
-    /// Inserts with strict per-principal FIFO eviction (never freezes after 64 keys and never
-    /// evicts another principal's key before enforcing own quota).
-    fn insert(
+    fn reserve_in_flight(&mut self, principal: String, key: String, canonical_request: Vec<u8>) {
+        self.entries.insert(
+            (principal, key),
+            IdempotencyEntry::InFlight { canonical_request },
+        );
+    }
+
+    fn abort_in_flight(&mut self, principal: &str, key: &str) {
+        let k = (principal.to_string(), key.to_string());
+        if matches!(
+            self.entries.get(&k),
+            Some(IdempotencyEntry::InFlight { .. })
+        ) {
+            self.entries.remove(&k);
+        }
+    }
+
+    /// Commits a completed outcome with strict per-principal & global FIFO eviction (no stale global_order leak).
+    fn commit_completed(
         &mut self,
         principal: String,
         key: String,
@@ -173,23 +77,30 @@ impl IdempotencyCache {
         outcome: ActionOutcome,
     ) {
         let k = (principal.clone(), key.clone());
-        if self.entries.contains_key(&k) {
+        if matches!(
+            self.entries.get(&k),
+            Some(IdempotencyEntry::Completed { .. })
+        ) {
             return;
         }
+        // Remove InFlight placeholder before computing eviction counts.
+        self.entries.remove(&k);
 
-        // 1. Enforce per-principal FIFO bound by evicting the oldest key of THIS principal only.
         let p_queue = self
             .per_principal_order
             .entry(principal.clone())
             .or_default();
         while p_queue.len() >= MAX_IDEMPOTENCY_PER_PRINCIPAL {
             if let Some(old_key) = p_queue.pop_front() {
-                self.entries.remove(&(principal.clone(), old_key));
+                let evicted = (principal.clone(), old_key);
+                self.entries.remove(&evicted);
+                if let Some(pos) = self.global_order.iter().position(|x| x == &evicted) {
+                    self.global_order.remove(pos);
+                }
             }
         }
 
-        // 2. Enforce global bound by evicting the oldest still-present key globally.
-        while self.entries.len() >= MAX_IDEMPOTENCY_GLOBAL {
+        while self.global_order.len() >= MAX_IDEMPOTENCY_GLOBAL {
             let Some(oldest) = self.global_order.pop_front() else {
                 break;
             };
@@ -207,7 +118,7 @@ impl IdempotencyCache {
 
         self.entries.insert(
             k.clone(),
-            CachedIdempotency {
+            IdempotencyEntry::Completed {
                 canonical_request,
                 outcome,
             },
@@ -251,6 +162,7 @@ pub struct ActionExecutor {
     clock: Arc<dyn DeterministicClock>,
     read_only_preview: AtomicBool,
     idempotency: Mutex<IdempotencyCache>,
+    idempotency_cv: Condvar,
 }
 
 impl ActionExecutor {
@@ -274,6 +186,7 @@ impl ActionExecutor {
             clock,
             read_only_preview: AtomicBool::new(read_only_preview),
             idempotency: Mutex::new(IdempotencyCache::default()),
+            idempotency_cv: Condvar::new(),
         }
     }
 
@@ -288,11 +201,38 @@ impl ActionExecutor {
         GetCapabilitiesResponseDto::from_snapshot((*self.capabilities.snapshot()).clone())
     }
 
-    /// Builder for `GetActiveLeasesJSON() -> s`.
+    /// Builder for `GetActiveLeasesJSON() -> s` (unredacted internal/admin view).
     #[must_use]
     pub fn get_active_leases_dto(&self) -> GetActiveLeasesResponseDto {
         let now_ns = self.clock.awake_now().as_nanos();
         let (generation, leases) = self.lease_manager.active_leases(now_ns);
+        GetActiveLeasesResponseDto {
+            contract_version: CONTRACT_VERSION,
+            generation,
+            leases,
+        }
+    }
+
+    /// Builder for `GetActiveLeasesJSON() -> s` with cross-user redaction (`M16 §4.4`):
+    /// non-admin callers only see full details for their own leases.
+    #[must_use]
+    pub fn get_active_leases_dto_for(
+        &self,
+        viewer: &CallerPrincipal,
+        trust_zone: TrustZone,
+    ) -> GetActiveLeasesResponseDto {
+        let is_admin = trust_zone == TrustZone::Zone1Core || viewer.uid == Some(0);
+        let now_ns = self.clock.awake_now().as_nanos();
+        let (generation, mut leases) = self.lease_manager.active_leases(now_ns);
+        if !is_admin {
+            for lease in &mut leases {
+                if lease.principal != viewer.quota_key {
+                    lease.principal = "<redacted>".to_string();
+                    lease.session = None;
+                    lease.payload = serde_json::Value::Null;
+                }
+            }
+        }
         GetActiveLeasesResponseDto {
             contract_version: CONTRACT_VERSION,
             generation,
@@ -369,35 +309,101 @@ impl ActionExecutor {
             ));
         }
 
-        // Step 4a: Idempotency check (exact canonical payload comparison, zero hash collisions).
+        // Step 4a: Atomic idempotency check + InFlight reservation (zero TOCTOU, zero alloc when unused).
         let principal_key = env.auth.principal.quota_key.clone();
-        let canonical = match canonical_request_bytes(&env.request.payload, &env.request.lease) {
-            Ok(b) => b,
-            Err(err) => return ActionOutcome::Rejected(err),
-        };
-        if let Some(ref idem_key) = env.request.idempotency_key {
-            let cache = self.idempotency.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(cached) = cache.get(&principal_key, idem_key) {
-                if cached.canonical_request == canonical {
-                    return cached.outcome.clone();
+        let reserved_idem: Option<(String, Vec<u8>)> = if let Some(ref idem_key) =
+            env.request.idempotency_key
+        {
+            let canonical = match canonical_request_bytes(&env.request.payload, &env.request.lease)
+            {
+                Ok(b) => b,
+                Err(err) => return ActionOutcome::Rejected(err),
+            };
+            let mut cache = self.idempotency.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                match cache.get(&principal_key, idem_key) {
+                    Some(IdempotencyEntry::Completed {
+                        canonical_request,
+                        outcome,
+                    }) => {
+                        if canonical_request == &canonical {
+                            return outcome.clone();
+                        }
+                        return ActionOutcome::Rejected(ActionError::non_retryable(
+                            ActionErrorCode::IdempotencyConflict,
+                            format!("idempotency_key '{idem_key}' reused with different payload"),
+                        ));
+                    }
+                    Some(IdempotencyEntry::InFlight { canonical_request }) => {
+                        if canonical_request != &canonical {
+                            return ActionOutcome::Rejected(ActionError::non_retryable(
+                                ActionErrorCode::IdempotencyConflict,
+                                format!(
+                                    "idempotency_key '{idem_key}' reused with different payload"
+                                ),
+                            ));
+                        }
+                        cache = self
+                            .idempotency_cv
+                            .wait(cache)
+                            .unwrap_or_else(|e| e.into_inner());
+                    }
+                    None => {
+                        cache.reserve_in_flight(
+                            principal_key.clone(),
+                            idem_key.clone(),
+                            canonical.clone(),
+                        );
+                        break Some((idem_key.clone(), canonical));
+                    }
                 }
-                return ActionOutcome::Rejected(ActionError::non_retryable(
-                    ActionErrorCode::IdempotencyConflict,
-                    format!("idempotency_key '{idem_key}' reused with different payload"),
-                ));
+            }
+        } else {
+            None
+        };
+
+        struct IdemGuard<'a> {
+            exec: &'a ActionExecutor,
+            principal: String,
+            key: Option<String>,
+        }
+        impl Drop for IdemGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(ref k) = self.key {
+                    let mut cache = self
+                        .exec
+                        .idempotency
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    cache.abort_in_flight(&self.principal, k);
+                    self.exec.idempotency_cv.notify_all();
+                }
             }
         }
+        let mut idem_guard = IdemGuard {
+            exec: self,
+            principal: principal_key.clone(),
+            key: reserved_idem.as_ref().map(|(k, _)| k.clone()),
+        };
 
-        // Step 5: Hardware/lifecycle gate (reject mutations when EC is Poisoned or daemon is stopping).
+        // Step 5: Hardware/lifecycle/ownership gate (reject mutations when fenced, suspending, or EC poisoned).
         let cur_snap = self.state_store.load();
+        let ownership = self.arbiter.ownership();
         if matches!(
             cur_snap.observed.lifecycle,
-            LifecycleState::ShuttingDown | LifecycleState::Stopped
+            LifecycleState::Suspending
+                | LifecycleState::Suspended
+                | LifecycleState::Resuming
+                | LifecycleState::ShuttingDown
+                | LifecycleState::Stopped
+        ) || matches!(
+            ownership,
+            OwnershipState::Fenced(_) | OwnershipState::Revoking(_)
         ) || self.arbiter.domain_health(HardwareDomain::Ec) == HardwareHealth::Poisoned
         {
             return ActionOutcome::Rejected(ActionError::retryable(
                 ActionErrorCode::HardwareUnavailable,
-                "daemon is shutting down or EC domain is poisoned",
+                "daemon is fenced, suspending/stopping, or EC domain is poisoned",
             ));
         }
         drop(cur_snap);
@@ -488,7 +494,31 @@ impl ActionExecutor {
                     .as_ref()
                     .map_or(LeaseScope::ExplicitOrProfileBound, |l| l.scope);
                 let ttl_ms = env.request.lease.as_ref().and_then(|l| l.ttl_ms);
-                let priority = LeaseManager::resolve_server_priority(env.auth.trust_zone, false);
+                let is_hw_key = matches!(env.origin, ActionOrigin::HardwareKey { .. });
+                let priority =
+                    LeaseManager::resolve_server_priority(env.auth.trust_zone, is_hw_key);
+                // Pre-check CAS before acquiring/upserting so stale callers never mutate an existing lease.
+                if let Some(exp) = expected_rev {
+                    let cur_rev = self.state_store.load().published_revision;
+                    if cur_rev != exp {
+                        return stale_rev_outcome(exp, cur_rev);
+                    }
+                }
+                let had_existing_lease = self
+                    .lease_manager
+                    .active_leases(now_ns)
+                    .1
+                    .into_iter()
+                    .any(|h| {
+                        h.scope == scope
+                            && h.principal == env.auth.principal.quota_key
+                            && h.resource == LeaseResource::TempProfile
+                            && h.priority == priority
+                            && match scope {
+                                LeaseScope::SessionBound => h.session == env.session,
+                                LeaseScope::ExplicitOrProfileBound => true,
+                            }
+                    });
                 let lease_req = LeaseRequest {
                     resource: LeaseResource::TempProfile,
                     scope,
@@ -523,12 +553,14 @@ impl ActionExecutor {
                                 }
                             }
                             Err(actual) => {
-                                // Roll back just-acquired lease on CAS failure.
-                                let _ = self.lease_manager.release_authorized(
-                                    handle.lease_id,
-                                    &env.auth,
-                                    now_ns,
-                                );
+                                // Only release on CAS failure if this call newly created the lease (preserve pre-existing upsert).
+                                if !had_existing_lease {
+                                    let _ = self.lease_manager.release_authorized(
+                                        handle.lease_id,
+                                        &env.auth,
+                                        now_ns,
+                                    );
+                                }
                                 stale_rev_outcome(expected_rev.unwrap_or(0), actual)
                             }
                         }
@@ -537,16 +569,20 @@ impl ActionExecutor {
                 }
             }
             ActionPayload::Core(CoreCommand::ClearTempProfile) => {
-                let revoked = self
-                    .lease_manager
-                    .revoke_profile_bound(&LeaseResource::TempProfile);
-                let (rev, _) = self.state_store.commit_transition(|st| {
+                match self.state_store.try_commit_transition(expected_rev, |st| {
                     st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
                     st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_ns);
-                });
-                ActionOutcome::Applied {
-                    generation: rev,
-                    data: json!({ "revoked_count": revoked.len() }),
+                }) {
+                    Ok((rev, _)) => {
+                        let revoked = self
+                            .lease_manager
+                            .revoke_profile_bound(&LeaseResource::TempProfile);
+                        ActionOutcome::Applied {
+                            generation: rev,
+                            data: json!({ "revoked_count": revoked.len() }),
+                        }
+                    }
+                    Err(actual) => stale_rev_outcome(expected_rev.unwrap_or(0), actual),
                 }
             }
             ActionPayload::Core(CoreCommand::AcquireLease {
@@ -555,7 +591,15 @@ impl ActionExecutor {
                 ttl_ms,
                 payload,
             }) => {
-                let priority = LeaseManager::resolve_server_priority(env.auth.trust_zone, false);
+                let pub_rev = self.state_store.load().published_revision;
+                if let Some(exp) = expected_rev {
+                    if pub_rev != exp {
+                        return stale_rev_outcome(exp, pub_rev);
+                    }
+                }
+                let is_hw_key = matches!(env.origin, ActionOrigin::HardwareKey { .. });
+                let priority =
+                    LeaseManager::resolve_server_priority(env.auth.trust_zone, is_hw_key);
                 let lease_req = LeaseRequest {
                     resource,
                     scope,
@@ -568,28 +612,28 @@ impl ActionExecutor {
                     payload,
                 };
                 match self.lease_manager.acquire(lease_req, now_ns) {
-                    Ok(handle) => {
-                        let pub_rev = self.state_store.load().published_revision;
-                        ActionOutcome::Applied {
-                            generation: pub_rev,
-                            data: json!({ "lease_id": handle.lease_id }),
-                        }
-                    }
+                    Ok(handle) => ActionOutcome::Applied {
+                        generation: pub_rev,
+                        data: json!({ "lease_id": handle.lease_id }),
+                    },
                     Err(e) => ActionOutcome::Rejected(map_lease_error(e)),
                 }
             }
             ActionPayload::Core(CoreCommand::ReleaseLease { lease_id }) => {
+                let pub_rev = self.state_store.load().published_revision;
+                if let Some(exp) = expected_rev {
+                    if pub_rev != exp {
+                        return stale_rev_outcome(exp, pub_rev);
+                    }
+                }
                 match self
                     .lease_manager
                     .release_authorized(lease_id, &env.auth, now_ns)
                 {
-                    Ok(handle) => {
-                        let pub_rev = self.state_store.load().published_revision;
-                        ActionOutcome::Applied {
-                            generation: pub_rev,
-                            data: json!({ "released_lease_id": handle.lease_id }),
-                        }
-                    }
+                    Ok(handle) => ActionOutcome::Applied {
+                        generation: pub_rev,
+                        data: json!({ "released_lease_id": handle.lease_id }),
+                    },
                     Err(e) => ActionOutcome::Rejected(map_lease_error(e)),
                 }
             }
@@ -634,11 +678,13 @@ impl ActionExecutor {
             )),
         };
 
-        // Cache terminal Applied outcomes only (never cache transient/quota rejections).
-        if let Some(idem_key) = env.request.idempotency_key {
+        // Commit terminal Applied outcomes (otherwise IdemGuard aborts InFlight on drop).
+        if let Some((idem_key, canonical)) = reserved_idem {
             if matches!(outcome, ActionOutcome::Applied { .. }) {
                 let mut cache = self.idempotency.lock().unwrap_or_else(|e| e.into_inner());
-                cache.insert(principal_key, idem_key, canonical, outcome.clone());
+                cache.commit_completed(principal_key, idem_key, canonical, outcome.clone());
+                idem_guard.key = None;
+                self.idempotency_cv.notify_all();
             }
         }
 

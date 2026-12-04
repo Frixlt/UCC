@@ -255,4 +255,56 @@ mod tests {
         assert_eq!(LeasePriority::HardwareKey.weight(), 80);
         assert_eq!(LeasePriority::Safety.weight(), 255);
     }
+
+    #[test]
+    fn wave_c_round1_contract_hardening_regressions() {
+        // fan.autoControlWC: false requires ManageHardware
+        assert!(profile_requires_manage_hardware(
+            r#"{"fan":{"autoControlWC":false}}"#
+        ));
+        assert!(!profile_requires_manage_hardware(
+            r#"{"fan":{"autoControlWC":true}}"#
+        ));
+
+        // Dual waterCoolerFan + tableWaterCoolerFan both checked independently + 0.4 rounding
+        assert!(fan_profile_requires_manage_hardware(
+            r#"{"tableWaterCoolerFan":null,"waterCoolerFan":[{"temp":40,"speed":0}]}"#
+        ));
+        assert!(fan_profile_requires_manage_hardware(
+            r#"{"tableWaterCoolerFan":[{"temp":40,"speed":50}],"waterCoolerFan":[{"temp":40,"speed":0.4}]}"#
+        ));
+        // Scalar arrays nested inside benign metadata fields at depth > 0 are allowed
+        assert!(!fan_profile_requires_manage_hardware(
+            r#"{"tags":["silent","night"],"tableWaterCoolerFan":[{"temp":40,"speed":40}]}"#
+        ));
+        // Top-level scalar array (depth == 0) still fails closed
+        assert!(fan_profile_requires_manage_hardware(r#"[1, 2, 3]"#));
+
+        // Identifier validation on SetTempProfile / SetManualPowerMode / SetStateMap / SetBatchStateMap
+        let bad_temp = ActionRequest {
+            id: ActionId::new("core.profile.set_temp"),
+            schema_version: CONTRACT_VERSION,
+            idempotency_key: None,
+            expected_revision: None,
+            deadline_ms: None,
+            payload: ActionPayload::Core(CoreCommand::SetTempProfile {
+                profile_id: String::new(),
+            }),
+            lease: None,
+        };
+        assert!(bad_temp.validate_pre_auth().is_err());
+
+        let bad_batch = ActionRequest {
+            id: ActionId::new("core.state_map.set_batch"),
+            schema_version: CONTRACT_VERSION,
+            idempotency_key: None,
+            expected_revision: None,
+            deadline_ms: None,
+            payload: ActionPayload::Core(CoreCommand::SetBatchStateMap {
+                entries: vec![(String::new(), "balanced".to_string())],
+            }),
+            lease: None,
+        };
+        assert!(bad_batch.validate_pre_auth().is_err());
+    }
 }

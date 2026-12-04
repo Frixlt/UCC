@@ -57,13 +57,12 @@ fn entry_checksum(schema_version: u16, tx_id: u64, entry: &JournalEntry) -> io::
 fn sync_parent_dir(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                if let Ok(dir) = File::open(parent) {
-                    let _ = dir.sync_all();
-                }
-            }
-        }
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let dir = File::open(parent)?;
+        dir.sync_all()?;
     }
     #[cfg(not(unix))]
     {
@@ -158,7 +157,7 @@ impl TxJournal {
             let _ = file.sync_all();
             return Err(err);
         }
-        if created {
+        if created || prev_len == 0 {
             sync_parent_dir(&self.path)?;
         }
         Ok(())
@@ -169,6 +168,10 @@ impl TxJournal {
     /// and `max_tx_id` extraction (`C05`).
     pub fn replay_and_recover(&self) -> io::Result<JournalReplayReport> {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.replay_and_recover_locked()
+    }
+
+    fn replay_and_recover_locked(&self) -> io::Result<JournalReplayReport> {
         let file = match File::open(&self.path) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -183,7 +186,7 @@ impl TxJournal {
         };
 
         let file_len = file.metadata()?.len();
-        if file_len as usize > MAX_JOURNAL_BYTES {
+        if file_len > MAX_JOURNAL_BYTES as u64 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
@@ -243,6 +246,13 @@ impl TxJournal {
                         ),
                     ));
                 }
+            }
+
+            // A record at EOF without a trailing newline is an uncommitted/torn tail; truncate it so
+            // the next append_durable() never concatenates two JSON objects onto one line.
+            if at_eof && !buf.ends_with(b"\n") {
+                truncated_torn_tail = true;
+                break;
             }
 
             match serde_json::from_str::<JournalRecordLine>(line_str) {
@@ -310,21 +320,24 @@ impl TxJournal {
         })
     }
 
-    /// Atomically compacts the journal to retain only `retain_tx_ids` (temp + `sync_all` + `rename` + dir `fsync`).
+    /// Atomically compacts the journal to retain only `retain_tx_ids` (temp 0600 + `sync_all` + `rename` + dir `fsync`).
     pub fn compact(&self, retain_tx_ids: &[u64]) -> io::Result<()> {
-        let report = self.replay_and_recover()?;
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let report = self.replay_and_recover_locked()?;
         let retain: BTreeSet<u64> = retain_tx_ids.iter().copied().collect();
 
         let tmp_path = self
             .path
             .with_extension(format!("tmp.{}", std::process::id()));
-        {
-            let mut tmp = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&tmp_path)?;
+        let write_and_rename = || -> io::Result<()> {
+            let mut opts = OpenOptions::new();
+            opts.create(true).write(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut tmp = opts.open(&tmp_path)?;
             for (tx_id, entry) in &report.valid_entries {
                 if retain.contains(tx_id) {
                     let rec = JournalRecordLine {
@@ -339,9 +352,15 @@ impl TxJournal {
                 }
             }
             tmp.sync_all()?;
+            drop(tmp);
+            fs::rename(&tmp_path, &self.path)?;
+            sync_parent_dir(&self.path)?;
+            Ok(())
+        };
+        if let Err(err) = write_and_rename() {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
         }
-        fs::rename(&tmp_path, &self.path)?;
-        sync_parent_dir(&self.path)?;
         Ok(())
     }
 }

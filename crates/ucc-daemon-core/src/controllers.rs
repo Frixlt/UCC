@@ -101,6 +101,7 @@ impl CapabilityRegistry {
 pub struct TelemetryStore {
     state_store: Arc<StateStore>,
     watchdog_armed_at_ns: AtomicU64,
+    watchdog_tripped_at_ns: AtomicU64,
 }
 
 /// Raw telemetry sample produced by background P4 polling.
@@ -124,6 +125,7 @@ impl TelemetryStore {
         Self {
             state_store,
             watchdog_armed_at_ns: AtomicU64::new(0),
+            watchdog_tripped_at_ns: AtomicU64::new(0),
         }
     }
 
@@ -136,6 +138,7 @@ impl TelemetryStore {
     /// Publishes a P4 telemetry sample into `StateStore` with stale-commit protection.
     pub fn publish_sample(&self, sample: TelemetrySampleInput) -> TelemetryPatchOutcome {
         let ts = sample.sample_started_at_ns;
+        let tripped_at = self.watchdog_tripped_at_ns.load(Ordering::Acquire);
         self.state_store.patch_observed(
             ts,
             sample.sampled_committed_gen,
@@ -164,17 +167,19 @@ impl TelemetryStore {
                         obs.gpu_temp_c = Observation::Unavailable;
                     }
                 }
-                // Update last_valid_temperature_ns only when CPU temp is valid (or GPU when CPU not sampled).
-                let temp_ok = if sample.cpu_temp_c.is_some() {
-                    cpu_valid
-                } else {
-                    gpu_valid
+                // Require all sampled temperature sensors to be valid (at least one present).
+                let temp_ok = match (sample.cpu_temp_c.is_some(), sample.gpu_temp_c.is_some()) {
+                    (true, true) => cpu_valid && gpu_valid,
+                    (true, false) => cpu_valid,
+                    (false, true) => gpu_valid,
+                    (false, false) => false,
                 };
                 if temp_ok {
                     obs.freshness.last_valid_temperature_ns = Some(ts);
                     obs.freshness.last_device_contact_ns = Some(ts);
-                    // Exit SensorInvalid automatically on fresh valid temperature < 80 °C (`M16 §1.4`).
+                    // Exit SensorInvalid only on a sample strictly at/after the watchdog trip with temp < 80 °C.
                     if obs.thermal_safety == ThermalSafetyState::SensorInvalid
+                        && ts >= tripped_at
                         && max_valid_temp < SENSOR_RECOVERY_MAX_TEMP_C
                     {
                         obs.thermal_safety = ThermalSafetyState::Normal;
@@ -183,11 +188,15 @@ impl TelemetryStore {
                 if let Some(w) = sample.cpu_power_draw_w {
                     if w.is_finite() && w >= 0.0 {
                         obs.cpu_power_draw_w = Observation::verified(w, ts, "telemetry_p4", 0);
+                    } else {
+                        obs.cpu_power_draw_w = Observation::Unavailable;
                     }
                 }
                 if let Some(w) = sample.gpu_power_draw_w {
                     if w.is_finite() && w >= 0.0 {
                         obs.gpu_power_draw_w = Observation::verified(w, ts, "telemetry_p4", 0);
+                    } else {
+                        obs.gpu_power_draw_w = Observation::Unavailable;
                     }
                 }
                 if !sample.fan_rpms.is_empty() {
@@ -233,7 +242,7 @@ impl TelemetryStore {
             .observed
             .freshness
             .last_valid_temperature_ns
-            .unwrap_or(armed_at);
+            .map_or(armed_at, |t| t.max(armed_at));
         let expired = now_awake_ns.saturating_sub(last_ref) > SENSOR_WATCHDOG_TIMEOUT_NS;
         if !expired {
             return snap.observed.thermal_safety;
@@ -243,17 +252,20 @@ impl TelemetryStore {
         }
         drop(snap);
 
-        // Re-check atomically under writer_lock to eliminate TOCTOU with concurrent publish_sample.
+        // Re-check atomically under writer_lock to eliminate TOCTOU with concurrent publish_sample/arm_watchdog.
         self.state_store.commit_transition(|st| {
+            let cur_armed = self.watchdog_armed_at_ns.load(Ordering::Acquire);
             let cur_ref = st
                 .observed
                 .freshness
                 .last_valid_temperature_ns
-                .unwrap_or(armed_at);
+                .map_or(cur_armed, |t| t.max(cur_armed));
             if now_awake_ns.saturating_sub(cur_ref) > SENSOR_WATCHDOG_TIMEOUT_NS
                 && st.observed.thermal_safety != ThermalSafetyState::SensorInvalid
             {
                 st.observed.thermal_safety = ThermalSafetyState::SensorInvalid;
+                self.watchdog_tripped_at_ns
+                    .fetch_max(now_awake_ns, Ordering::AcqRel);
                 escalated = true;
             }
             result_state = st.observed.thermal_safety;
@@ -385,8 +397,10 @@ impl LightingController {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if closed {
-            if let Some(s) = snapshot_state {
-                *guard = Some(s);
+            if guard.is_none() {
+                if let Some(s) = snapshot_state {
+                    *guard = Some(s);
+                }
             }
             None
         } else {
@@ -435,6 +449,12 @@ impl CpuDomainController {
                     st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
                     st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_awake_ns);
                     st.applied.cpu_status = AppliedDomainStatus::Applied;
+                    if st.observed.domain_health.get("sysfs_cpu") != Some(&HardwareHealth::Poisoned)
+                    {
+                        st.observed
+                            .domain_health
+                            .insert("sysfs_cpu".to_string(), HardwareHealth::Healthy);
+                    }
                     st.observed.freshness.last_successful_write_ns = Some(now_awake_ns);
                 });
                 Ok(rev)
@@ -482,37 +502,42 @@ impl DisplayDeviceController {
         if percent > 100 {
             return Err(format!("display brightness percent={percent} exceeds 100"));
         }
-        let res = self
-            .arbiter
+        let ss = Arc::clone(&self.state_store);
+        self.arbiter
             .execute_sync(
                 HardwareDomain::SysfsDevice,
                 ArbiterPriority::P2Interactive,
                 Some("display_brightness".to_string()),
                 Duration::from_millis(500),
-                move |_| hw_write(percent),
+                move |_| match hw_write(percent) {
+                    Ok(()) => {
+                        let (rev, _) = ss.commit_transition(|st| {
+                            st.desired.display_brightness_overlay = Some(percent);
+                            st.desired.revisions.display_gen =
+                                st.desired.revisions.display_gen.saturating_add(1);
+                            st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
+                            st.applied.committed_at_ns =
+                                st.applied.committed_at_ns.max(now_awake_ns);
+                            st.applied.display_status = AppliedDomainStatus::Applied;
+                            st.observed.ec_live.display_brightness = Observation::write_through(
+                                percent,
+                                now_awake_ns,
+                                "write_through",
+                                st.desired.revisions.display_gen,
+                            );
+                            st.observed.freshness.last_successful_write_ns = Some(now_awake_ns);
+                        });
+                        Ok(rev)
+                    }
+                    Err(err) => {
+                        ss.commit_transition(|st| {
+                            st.applied.display_status = AppliedDomainStatus::Failed;
+                        });
+                        Err(err)
+                    }
+                },
             )
-            .map_err(|e| e.to_string())?;
-        if let Err(err) = res {
-            self.state_store.commit_transition(|st| {
-                st.applied.display_status = AppliedDomainStatus::Failed;
-            });
-            return Err(err);
-        }
-        let (rev, _) = self.state_store.commit_transition(|st| {
-            st.desired.display_brightness_overlay = Some(percent);
-            st.desired.revisions.display_gen = st.desired.revisions.display_gen.saturating_add(1);
-            st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
-            st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_awake_ns);
-            st.applied.display_status = AppliedDomainStatus::Applied;
-            st.observed.ec_live.display_brightness = Observation::write_through(
-                percent,
-                now_awake_ns,
-                "write_through",
-                st.desired.revisions.display_gen,
-            );
-            st.observed.freshness.last_successful_write_ns = Some(now_awake_ns);
-        });
-        Ok(rev)
+            .map_err(|e| e.to_string())?
     }
 
     /// Updates observed lid state.
@@ -563,24 +588,39 @@ impl CoolingController {
             ));
         }
 
-        let res = self
-            .arbiter
+        let ss = Arc::clone(&self.state_store);
+        self.arbiter
             .execute_sync(
                 HardwareDomain::BleCooler,
                 ArbiterPriority::P2Interactive,
                 Some("ble_pump_voltage".to_string()),
                 Duration::from_millis(500),
-                move |_| hw_write(voltage_code),
+                move |token| {
+                    if token.is_cancelled() {
+                        return Err("manual pump voltage cancelled by P0 fence".to_string());
+                    }
+                    let live_safety = ss.load().observed.thermal_safety;
+                    if matches!(
+                        live_safety,
+                        ThermalSafetyState::Emergency | ThermalSafetyState::SensorInvalid
+                    ) {
+                        return Err(format!(
+                            "manual pump voltage blocked by Safety Plane (thermal_safety={})",
+                            live_safety.as_str()
+                        ));
+                    }
+                    hw_write(voltage_code)?;
+                    let (rev, _) = ss.commit_transition(|st| {
+                        st.desired.revisions.cooling_gen =
+                            st.desired.revisions.cooling_gen.saturating_add(1);
+                        st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
+                        st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_awake_ns);
+                        st.observed.freshness.last_successful_write_ns = Some(now_awake_ns);
+                    });
+                    Ok(rev)
+                },
             )
-            .map_err(|e| e.to_string())?;
-        res?;
-        let (rev, _) = self.state_store.commit_transition(|st| {
-            st.desired.revisions.cooling_gen = st.desired.revisions.cooling_gen.saturating_add(1);
-            st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
-            st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_awake_ns);
-            st.observed.freshness.last_successful_write_ns = Some(now_awake_ns);
-        });
-        Ok(rev)
+            .map_err(|e| e.to_string())?
     }
 }
 
@@ -619,35 +659,40 @@ impl PowerThermalController {
                 "invalid charge thresholds start={start_percent} (20..=95) end={end_percent} (20..=100)"
             ));
         }
-        let res = self
-            .arbiter
+        let ss = Arc::clone(&self.state_store);
+        self.arbiter
             .execute_sync(
                 HardwareDomain::Ec,
                 ArbiterPriority::P2Interactive,
                 Some("charge_thresholds".to_string()),
                 Duration::from_millis(500),
-                move |_| hw_write(start_percent, end_percent),
+                move |_| match hw_write(start_percent, end_percent) {
+                    Ok(()) => {
+                        let (rev, _) = ss.commit_transition(|st| {
+                            st.desired.revisions.charging_gen =
+                                st.desired.revisions.charging_gen.saturating_add(1);
+                            st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
+                            st.applied.committed_at_ns =
+                                st.applied.committed_at_ns.max(now_awake_ns);
+                            st.applied.charging_status = AppliedDomainStatus::Applied;
+                            st.observed.ec_live.charge_thresholds = Observation::write_through(
+                                (start_percent, end_percent),
+                                now_awake_ns,
+                                "write_through",
+                                st.desired.revisions.charging_gen,
+                            );
+                            st.observed.freshness.last_successful_write_ns = Some(now_awake_ns);
+                        });
+                        Ok(rev)
+                    }
+                    Err(err) => {
+                        ss.commit_transition(|st| {
+                            st.applied.charging_status = AppliedDomainStatus::Failed;
+                        });
+                        Err(err)
+                    }
+                },
             )
-            .map_err(|e| e.to_string())?;
-        if let Err(err) = res {
-            self.state_store.commit_transition(|st| {
-                st.applied.charging_status = AppliedDomainStatus::Failed;
-            });
-            return Err(err);
-        }
-        let (rev, _) = self.state_store.commit_transition(|st| {
-            st.desired.revisions.charging_gen = st.desired.revisions.charging_gen.saturating_add(1);
-            st.applied.committed_gen = st.applied.committed_gen.saturating_add(1);
-            st.applied.committed_at_ns = st.applied.committed_at_ns.max(now_awake_ns);
-            st.applied.charging_status = AppliedDomainStatus::Applied;
-            st.observed.ec_live.charge_thresholds = Observation::write_through(
-                (start_percent, end_percent),
-                now_awake_ns,
-                "write_through",
-                st.desired.revisions.charging_gen,
-            );
-            st.observed.freshness.last_successful_write_ns = Some(now_awake_ns);
-        });
-        Ok(rev)
+            .map_err(|e| e.to_string())?
     }
 }

@@ -94,7 +94,7 @@ impl LeaseManager {
     /// Creates a new `LeaseManager` with the given quotas (clamping `max_ttl_ms` to `MAX_LEASE_TTL_MS`).
     #[must_use]
     pub fn new(mut quotas: LeaseQuotas) -> Self {
-        quotas.max_ttl_ms = quotas.max_ttl_ms.min(MAX_LEASE_TTL_MS);
+        quotas.max_ttl_ms = quotas.max_ttl_ms.clamp(1, MAX_LEASE_TTL_MS);
         Self {
             quotas,
             state: Mutex::new(LeaseState {
@@ -113,7 +113,9 @@ impl LeaseManager {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         Self::expire_due_locked(&mut st, now_awake_ns);
 
-        let is_core = req.principal.quota_key.starts_with("internal:");
+        let is_core = req.principal.quota_key.starts_with("internal:")
+            && req.principal.uid == Some(0)
+            && req.principal.transport_id.is_none();
         let effective_priority = if is_core {
             req.priority
         } else {
@@ -124,6 +126,9 @@ impl LeaseManager {
             let Some(ref sess) = req.session else {
                 return Err(LeaseError::MissingSessionIdentity);
             };
+            if sess.connection_id.is_empty() {
+                return Err(LeaseError::MissingSessionIdentity);
+            }
             if sess.principal != req.principal.quota_key {
                 return Err(LeaseError::SessionPrincipalMismatch {
                     session_principal: sess.principal.clone(),
@@ -170,21 +175,29 @@ impl LeaseManager {
             None => None,
         };
 
-        // Upsert existing lease for same (scope, principal, resource, priority, session) to prevent leaks.
-        let existing_id = st
-            .leases
-            .values()
-            .find(|h| {
-                h.scope == req.scope
-                    && h.principal == req.principal.quota_key
-                    && h.resource == req.resource
-                    && h.priority == effective_priority
-                    && match req.scope {
-                        LeaseScope::SessionBound => h.session == req.session,
-                        LeaseScope::ExplicitOrProfileBound => true,
-                    }
-            })
-            .map(|h| h.lease_id);
+        // Upsert singleton override resources (TempProfile / TempFanCurves) to prevent leaks;
+        // PowerInhibit and Custom resources may hold multiple distinct active leases per caller.
+        let supports_upsert = matches!(
+            req.resource,
+            LeaseResource::TempProfile | LeaseResource::TempFanCurves
+        );
+        let existing_id = if supports_upsert {
+            st.leases
+                .values()
+                .find(|h| {
+                    h.scope == req.scope
+                        && h.principal == req.principal.quota_key
+                        && h.resource == req.resource
+                        && h.priority == effective_priority
+                        && match req.scope {
+                            LeaseScope::SessionBound => h.session == req.session,
+                            LeaseScope::ExplicitOrProfileBound => true,
+                        }
+                })
+                .map(|h| h.lease_id)
+        } else {
+            None
+        };
 
         if existing_id.is_none() {
             if is_core {
@@ -327,6 +340,12 @@ impl LeaseManager {
         let Some(existing) = st.leases.get_mut(&lease_id) else {
             return Err(LeaseError::NotFound { lease_id });
         };
+        if existing.priority == LeasePriority::Safety && caller.trust_zone != TrustZone::Zone1Core {
+            return Err(LeaseError::NotOwner {
+                caller: caller.principal.quota_key.clone(),
+                lease_id,
+            });
+        }
         let is_owner = existing.principal == caller.principal.quota_key;
         let is_admin = caller.trust_zone == TrustZone::Zone1Core || caller.principal.uid == Some(0);
         if !is_owner && !is_admin {
@@ -365,7 +384,7 @@ impl LeaseManager {
             .leases
             .iter()
             .filter_map(|(&id, h)| {
-                if h.scope == LeaseScope::SessionBound {
+                if h.scope == LeaseScope::SessionBound && h.priority != LeasePriority::Safety {
                     if let Some(ref s) = h.session {
                         if s.connection_id == session.connection_id
                             && s.generation <= session.generation

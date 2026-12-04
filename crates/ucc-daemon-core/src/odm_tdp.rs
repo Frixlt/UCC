@@ -62,7 +62,11 @@ impl<P: OdmTdpHardwarePort> OdmTdpStep<P> {
         if bytes.len() < 2 || (bytes.len() - 2) % 4 != 0 {
             return None;
         }
-        let odm = if bytes[0] == 1 { Some(bytes[1]) } else { None };
+        let odm = match bytes[0] {
+            0 => None,
+            1 => Some(bytes[1]),
+            _ => return None,
+        };
         let mut tdp = Vec::with_capacity((bytes.len() - 2) / 4);
         let (chunks, _) = bytes[2..].as_chunks::<4>();
         for chunk in chunks {

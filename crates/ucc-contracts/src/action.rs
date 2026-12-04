@@ -444,6 +444,18 @@ impl ActionPayload {
                         ),
                     ));
                 }
+                for (k, v) in entries {
+                    if k.is_empty()
+                        || k.len() > MAX_IDENTIFIER_LEN
+                        || v.is_empty()
+                        || v.len() > MAX_IDENTIFIER_LEN
+                    {
+                        return Err(ActionError::non_retryable(
+                            ActionErrorCode::ValidationError,
+                            "SetBatchStateMap keys and values must be 1..=256 bytes",
+                        ));
+                    }
+                }
             }
             CoreCommand::ApplyProfile { profile_json }
             | CoreCommand::AddCustomProfile { profile_json }
@@ -486,7 +498,7 @@ impl ActionPayload {
                         ));
                     }
                 }
-                check_value_depth(payload, MAX_ACTION_JSON_DEPTH, 1)?;
+                check_value_depth(payload, MAX_ACTION_JSON_DEPTH, 0)?;
             }
             CoreCommand::RegisterPowerRequest { app_id, ttl_ms, .. } => {
                 if app_id.is_empty() || app_id.len() > MAX_IDENTIFIER_LEN {
@@ -509,11 +521,49 @@ impl ActionPayload {
             }
             CoreCommand::SetActiveProfile { profile_id }
             | CoreCommand::DeleteCustomProfile { profile_id }
+            | CoreCommand::SetTempProfile { profile_id }
                 if profile_id.is_empty() || profile_id.len() > MAX_IDENTIFIER_LEN =>
             {
                 return Err(ActionError::non_retryable(
                     ActionErrorCode::ValidationError,
                     "profile_id must be 1..=256 bytes",
+                ));
+            }
+            CoreCommand::SetManualPowerMode { mode }
+                if mode.is_empty() || mode.len() > MAX_IDENTIFIER_LEN =>
+            {
+                return Err(ActionError::non_retryable(
+                    ActionErrorCode::ValidationError,
+                    "mode must be 1..=256 bytes",
+                ));
+            }
+            CoreCommand::SetChargeProfile { profile }
+                if profile.is_empty() || profile.len() > MAX_IDENTIFIER_LEN =>
+            {
+                return Err(ActionError::non_retryable(
+                    ActionErrorCode::ValidationError,
+                    "charge profile must be 1..=256 bytes",
+                ));
+            }
+            CoreCommand::UnregisterPowerRequest { app_id }
+                if app_id.is_empty() || app_id.len() > MAX_IDENTIFIER_LEN =>
+            {
+                return Err(ActionError::non_retryable(
+                    ActionErrorCode::ValidationError,
+                    "app_id must be 1..=256 bytes",
+                ));
+            }
+            CoreCommand::SetStateMap {
+                state_key,
+                profile_id,
+            } if state_key.is_empty()
+                || state_key.len() > MAX_IDENTIFIER_LEN
+                || profile_id.is_empty()
+                || profile_id.len() > MAX_IDENTIFIER_LEN =>
+            {
+                return Err(ActionError::non_retryable(
+                    ActionErrorCode::ValidationError,
+                    "state_key and profile_id must be 1..=256 bytes",
                 ));
             }
             _ => {}
@@ -937,7 +987,7 @@ fn wc_fan_table_has_zero_speed(v: &Value) -> bool {
                         } else if let Some(u) = n.as_u64() {
                             u == 0
                         } else if let Some(f) = n.as_f64() {
-                            !f.is_finite() || f <= 0.0
+                            !f.is_finite() || f.round() <= 0.0
                         } else {
                             true
                         }
@@ -990,6 +1040,13 @@ pub fn profile_value_requires_manage_hardware(val: &Value) -> bool {
             Value::Bool(b) => !b,
             _ => true,
         });
+    let disables_wc_auto_control =
+        fan.and_then(|f| f.get("autoControlWC"))
+            .is_some_and(|v| match v {
+                Value::Null => false,
+                Value::Bool(b) => !b,
+                _ => true,
+            });
     let invalid_wc_enable_flag = fan
         .and_then(|f| f.get("enableWaterCooler"))
         .is_some_and(|v| !v.is_null() && !v.is_boolean());
@@ -1061,6 +1118,7 @@ pub fn profile_value_requires_manage_hardware(val: &Value) -> bool {
 
     has_custom_tdp
         || disables_fan_control
+        || disables_wc_auto_control
         || invalid_wc_enable_flag
         || has_zero_manual_fan_speed
         || has_wc_pump_table
@@ -1098,11 +1156,13 @@ pub fn fan_profile_value_requires_manage_hardware(val: &Value, depth: usize) -> 
             let has_pump = ["tablePump", "pump"]
                 .iter()
                 .any(|k| obj.get(*k).is_some_and(wc_pump_table_non_empty));
-            let wc_fan_val = obj
-                .get("tableWaterCoolerFan")
-                .or_else(|| obj.get("waterCoolerFan"));
-            let has_zero_wc = wc_fan_val.is_some_and(wc_fan_table_has_zero_speed)
-                || (fan_table_is_absent_or_empty(wc_fan_val)
+            let has_zero_wc_explicit = ["tableWaterCoolerFan", "waterCoolerFan"]
+                .iter()
+                .any(|k| obj.get(*k).is_some_and(wc_fan_table_has_zero_speed));
+            let both_wc_absent = fan_table_is_absent_or_empty(obj.get("tableWaterCoolerFan"))
+                && fan_table_is_absent_or_empty(obj.get("waterCoolerFan"));
+            let has_zero_wc = has_zero_wc_explicit
+                || (both_wc_absent
                     && ["tableCPU", "cpu", "tableGPU", "gpu"]
                         .iter()
                         .any(|k| obj.get(*k).is_some_and(wc_fan_table_has_zero_speed)));
@@ -1130,9 +1190,12 @@ pub fn fan_profile_value_requires_manage_hardware(val: &Value, depth: usize) -> 
                     && fan_profile_value_requires_manage_hardware(v, depth + 1)
             })
         }
-        Value::Array(arr) => arr
-            .iter()
-            .any(|item| fan_profile_value_requires_manage_hardware(item, depth + 1)),
+        Value::Array(arr) => arr.iter().any(|item| match item {
+            Value::Object(_) | Value::Array(_) => {
+                fan_profile_value_requires_manage_hardware(item, depth + 1)
+            }
+            _ => depth == 0,
+        }),
         _ => true,
     }
 }
