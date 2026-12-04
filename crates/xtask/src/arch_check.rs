@@ -438,27 +438,35 @@ fn scan_rust_source_for_instant_now(
                 if ident == "Instant" {
                     let p1 = skip_ws_and_comments(bytes, end);
                     if p1 + 1 < len && bytes[p1] == b':' && bytes[p1 + 1] == b':' {
-                        let p2 = skip_ws_and_comments(bytes, p1 + 2);
-                        if let Some(("now", _)) = read_ident(bytes, p2) {
-                            let allowed = in_real_clock_impl_until_depth.is_some()
-                                || in_monotonic_now_until_depth.is_some()
-                                || has_clock_hygiene_marker(&lines, line_num);
-                            if !allowed {
-                                let snippet = lines
-                                    .get(line_num.saturating_sub(1))
-                                    .map(|l| l.trim().to_string())
-                                    .unwrap_or_default();
-                                violations.push(ClockViolation {
-                                    file: rel_path.to_string(),
-                                    line: line_num,
-                                    snippet,
-                                });
+                        let mut p2 = skip_ws_and_comments(bytes, p1 + 2);
+                        if p2 + 1 < len && bytes[p2] == b'r' && bytes[p2 + 1] == b'#' {
+                            p2 += 2;
+                        }
+                        if let Some((method, _)) = read_ident(bytes, p2) {
+                            if method == "now" || method == "elapsed" {
+                                let allowed = in_real_clock_impl_until_depth.is_some()
+                                    || in_monotonic_now_until_depth.is_some()
+                                    || has_clock_hygiene_marker(&lines, line_num);
+                                if !allowed {
+                                    let snippet = lines
+                                        .get(line_num.saturating_sub(1))
+                                        .map(|l| l.trim().to_string())
+                                        .unwrap_or_default();
+                                    violations.push(ClockViolation {
+                                        file: rel_path.to_string(),
+                                        line: line_num,
+                                        snippet,
+                                    });
+                                }
                             }
                         }
                     }
                 } else if ident == "elapsed" {
-                    // Check for `.elapsed()` method call (preceded by `.` and followed by `(`)
+                    // Check for `.elapsed()` or `.r#elapsed()` method call (preceded by `.` and followed by `(`)
                     let mut prev = start;
+                    if prev >= 2 && bytes[prev - 2] == b'r' && bytes[prev - 1] == b'#' {
+                        prev -= 2;
+                    }
                     while prev > 0 && bytes[prev - 1].is_ascii_whitespace() {
                         prev -= 1;
                     }
@@ -657,28 +665,45 @@ fn expand_workspace_member_pattern(base: &Path, segments: &[&str], out: &mut Vec
     }
 }
 
-/// Discovers all `[package] name = "..."` values from `tools/` workspace members
-/// (parsed from `tools/Cargo.toml` `[workspace] members`, supporting nested paths and globs)
-/// as well as depth-1 `tools/*/Cargo.toml` directories.
+fn collect_tools_manifest_dirs(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries =
+        fs::read_dir(dir).map_err(|e| format!("Failed to read {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("Failed reading entry in {}: {e}", dir.display()))?;
+        let path = entry.path();
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        if matches!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some("target" | ".git")
+        ) {
+            continue;
+        }
+        let manifest = path.join("Cargo.toml");
+        if fs::symlink_metadata(&manifest).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+        {
+            out.push(path.clone());
+        }
+        collect_tools_manifest_dirs(&path, out)?;
+    }
+    Ok(())
+}
+
+/// Discovers all `[package] name = "..."` (and dotted `package.name = "..."`) values from `tools/`
+/// workspace members (parsed from `tools/Cargo.toml` `[workspace] members`, supporting nested paths
+/// and globs) as well as all recursively walked `tools/**/Cargo.toml` directories.
 pub(crate) fn discover_tools_package_names(repo_root: &Path) -> Result<Vec<String>, String> {
     let tools_dir = repo_root.join("tools");
     if !tools_dir.is_dir() {
         return Ok(Vec::new());
     }
-    let entries = fs::read_dir(&tools_dir)
-        .map_err(|e| format!("Failed to read {}: {e}", tools_dir.display()))?;
     let mut dirs = Vec::new();
-    for entry in entries {
-        let entry =
-            entry.map_err(|e| format!("Failed reading entry in {}: {e}", tools_dir.display()))?;
-        let path = entry.path();
-        if path.file_name().and_then(|n| n.to_str()) == Some("target") {
-            continue;
-        }
-        if path.is_dir() && path.join("Cargo.toml").is_file() {
-            dirs.push(path);
-        }
-    }
+    collect_tools_manifest_dirs(&tools_dir, &mut dirs)?;
     let tools_manifest = tools_dir.join("Cargo.toml");
     if tools_manifest.is_file() {
         let ws_content = fs::read_to_string(&tools_manifest)
@@ -702,13 +727,16 @@ pub(crate) fn discover_tools_package_names(repo_root: &Path) -> Result<Vec<Strin
                 in_package = stmt == "[package]";
                 continue;
             }
-            if in_package {
-                if let Some(pkg_name) = parse_toml_string_field(&stmt, "name") {
-                    if !pkg_name.is_empty() {
-                        names.push(pkg_name);
-                    }
-                    break;
+            let pkg_name = if in_package {
+                parse_toml_string_field(&stmt, "name")
+            } else {
+                parse_toml_string_field(&stmt, "package.name")
+            };
+            if let Some(pkg_name) = pkg_name {
+                if !pkg_name.is_empty() {
+                    names.push(pkg_name);
                 }
+                break;
             }
         }
     }
@@ -1601,6 +1629,125 @@ pub(crate) fn preprocess_rust_source(
         None
     };
 
+    let has_matching_generic_close = |start: usize| -> bool {
+        let limit = len.min(start.saturating_add(4096));
+        let mut j = start;
+        let mut ang = 1usize;
+        let mut p = 0usize;
+        let mut br = 0usize;
+        while j < limit {
+            if j + 1 < len && bytes[j] == b'/' && bytes[j + 1] == b'/' {
+                j += 2;
+                while j < len && bytes[j] != b'\n' {
+                    j += 1;
+                }
+                continue;
+            }
+            if j + 1 < len && bytes[j] == b'/' && bytes[j + 1] == b'*' {
+                j += 2;
+                let mut cdepth = 1usize;
+                while j < len && cdepth > 0 {
+                    if j + 1 < len && bytes[j] == b'/' && bytes[j + 1] == b'*' {
+                        cdepth += 1;
+                        j += 2;
+                    } else if j + 1 < len && bytes[j] == b'*' && bytes[j + 1] == b'/' {
+                        cdepth -= 1;
+                        j += 2;
+                    } else {
+                        j += 1;
+                    }
+                }
+                continue;
+            }
+            if let Some(end) = try_raw_str(j) {
+                j = end;
+                continue;
+            }
+            let is_prefixed = j + 1 < len
+                && (bytes[j] == b'b' || bytes[j] == b'c')
+                && bytes[j + 1] == b'"'
+                && !prev_char_is_ident_continue(content, j);
+            if bytes[j] == b'"' || is_prefixed {
+                j += if is_prefixed { 2 } else { 1 };
+                while j < len {
+                    if bytes[j] == b'\\' && j + 1 < len {
+                        j += 2;
+                    } else if bytes[j] == b'"' {
+                        j += 1;
+                        break;
+                    } else {
+                        j += 1;
+                    }
+                }
+                continue;
+            }
+            if let Some(end) = try_char_lit(j) {
+                j = end;
+                continue;
+            }
+            if j + 1 < len && bytes[j] == b'-' && bytes[j + 1] == b'>' {
+                j += 2;
+                continue;
+            }
+            if j + 1 < len && bytes[j] == b'=' && bytes[j + 1] == b'>' {
+                if p == 0 && br == 0 {
+                    return false;
+                }
+                j += 2;
+                continue;
+            }
+            if j + 1 < len && bytes[j] == b'<' && (bytes[j + 1] == b'=' || bytes[j + 1] == b'<') {
+                j += 2;
+                continue;
+            }
+            match bytes[j] {
+                b'(' => {
+                    p += 1;
+                    j += 1;
+                }
+                b')' => {
+                    if p == 0 {
+                        return false;
+                    }
+                    p -= 1;
+                    j += 1;
+                }
+                b'[' => {
+                    br += 1;
+                    j += 1;
+                }
+                b']' => {
+                    if br == 0 {
+                        return false;
+                    }
+                    br -= 1;
+                    j += 1;
+                }
+                b'{' | b'}' | b';' => {
+                    if p == 0 && br == 0 {
+                        return false;
+                    }
+                    j += 1;
+                }
+                b'<' if p == 0 && br == 0 => {
+                    ang += 1;
+                    j += 1;
+                }
+                b'>' if p == 0 && br == 0 => {
+                    ang -= 1;
+                    if ang == 0 {
+                        return true;
+                    }
+                    j += 1;
+                }
+                _ => {
+                    j += 1;
+                }
+            }
+        }
+        false
+    };
+
     while i < len {
         let masked = strip_cfg_test && (in_cfg_test || pending_cfg_test);
 
@@ -1945,9 +2092,7 @@ pub(crate) fn preprocess_rust_source(
                 bracket_depth_code = bracket_depth_code.saturating_sub(1);
             }
             b'<' if !is_cmp_or_shift_lt
-                && (!pending_cfg_test
-                    || pending_depth == 0
-                    || (i > 0 && !bytes[i - 1].is_ascii_whitespace())) =>
+                && (!pending_cfg_test || has_matching_generic_close(i + 1)) =>
             {
                 angle_depth = angle_depth.saturating_add(1);
             }
@@ -5669,5 +5814,88 @@ version = "0.1.0"
         assert!(!lock_report.passed);
         assert_eq!(lock_report.violations.len(), 1);
         assert_eq!(lock_report.violations[0].crate_name, "ucc-new-sim");
+    }
+
+    #[test]
+    fn clock_hygiene_handles_cfg_test_comparison_lt_and_raw_or_ufcs_instant() {
+        let dir = TempDir::new().expect("tempdir");
+        write_file(
+            dir.path(),
+            "crates/ucc-hardware/src/cfg_cmp_lt.rs",
+            concat!(
+                "pub fn f(x: u8) {\n",
+                "    foo(#[cfg(test)] x<1, Instant::now());\n",
+                "}\n",
+                "pub fn g(x: u8) -> bool {\n",
+                "    match x { #[cfg(test)] 1 => x<2, _ => { Instant::now(); false } }\n",
+                "}\n",
+            ),
+        );
+        write_file(
+            dir.path(),
+            "crates/uccd/src/raw_ufcs_instant.rs",
+            concat!(
+                "pub fn h(t: std::time::Instant) {\n",
+                "    let _ = Instant::r#now();\n",
+                "    let _ = t.r#elapsed();\n",
+                "    let _ = Instant::elapsed(&t);\n",
+                "    let _ = r#Instant::r#elapsed(&t);\n",
+                "}\n",
+            ),
+        );
+        write_file(
+            dir.path(),
+            "crates/ucc-core/src/cfg_generic_ok.rs",
+            "pub struct S { #[cfg(test)] f: Result<u8, u16>, pub g: u8 }\n",
+        );
+
+        let report = check_clock_hygiene(dir.path());
+        assert!(!report.passed);
+        let found: Vec<(&str, usize)> = report
+            .violations
+            .iter()
+            .map(|v| (v.file.as_str(), v.line))
+            .collect();
+        assert_eq!(
+            found,
+            vec![
+                ("crates/ucc-hardware/src/cfg_cmp_lt.rs", 2),
+                ("crates/ucc-hardware/src/cfg_cmp_lt.rs", 5),
+                ("crates/uccd/src/raw_ufcs_instant.rs", 2),
+                ("crates/uccd/src/raw_ufcs_instant.rs", 3),
+                ("crates/uccd/src/raw_ufcs_instant.rs", 4),
+                ("crates/uccd/src/raw_ufcs_instant.rs", 5),
+            ],
+            "unexpected clock hygiene violations: {:?}",
+            report.violations
+        );
+    }
+
+    #[test]
+    fn discover_tools_package_names_walks_unregistered_nested_dotted_package_name() {
+        let dir = TempDir::new().expect("tempdir");
+        write_file(
+            dir.path(),
+            "tools/Cargo.toml",
+            "[workspace]\nresolver = \"2\"\nmembers = []\n",
+        );
+        write_file(
+            dir.path(),
+            "tools/sub/crate/Cargo.toml",
+            "package.name = \"ucc-unregistered-nested\"\npackage.version = \"0.1.0\"\n",
+        );
+        write_file(
+            dir.path(),
+            "tools/target/ignored-crate/Cargo.toml",
+            "[package]\nname = \"should-ignore-target\"\nversion = \"0.1.0\"\n",
+        );
+        write_file(
+            dir.path(),
+            "tools/.git/ignored-crate/Cargo.toml",
+            "[package]\nname = \"should-ignore-git\"\nversion = \"0.1.0\"\n",
+        );
+
+        let names = discover_tools_package_names(dir.path()).expect("discover tools");
+        assert_eq!(names, vec!["ucc-unregistered-nested"]);
     }
 }

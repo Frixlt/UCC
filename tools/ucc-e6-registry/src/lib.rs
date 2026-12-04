@@ -1067,6 +1067,19 @@ impl TrustedE6Registry {
     /// HMAC authentication against an active trusted key in `self`, violates monotonic key
     /// transitions, or contains any invalid or revoked-key record.
     pub fn apply_verified_bundle(&mut self, bundle: &RegistryBundle) -> Result<(), RegistryError> {
+        self.apply_verified_bundle_with_secrets(bundle, &[])
+    }
+
+    /// Verifies and applies an incoming [`RegistryBundle`] while atomically provisioning
+    /// verifier secret material for non-revoked keys present in `bundle.keys`.
+    ///
+    /// This enables offline bundles that introduce a new key and records signed by that key
+    /// in a single atomic transition without exposing unverified partial state.
+    pub fn apply_verified_bundle_with_secrets(
+        &mut self,
+        bundle: &RegistryBundle,
+        new_secrets: &[(&str, &[u8])],
+    ) -> Result<(), RegistryError> {
         if bundle.schema_version != E6_REGISTRY_SCHEMA_VERSION {
             return Err(RegistryError::UnsupportedSchema {
                 found: bundle.schema_version,
@@ -1118,10 +1131,45 @@ impl TrustedE6Registry {
                 });
             }
             match (existing_key.status, incoming_key.status) {
-                (KeyStatus::Active, KeyStatus::Active)
-                | (KeyStatus::Active, KeyStatus::RotatedOut { .. })
-                | (KeyStatus::Active, KeyStatus::Revoked { .. })
-                | (KeyStatus::RotatedOut { .. }, KeyStatus::Revoked { .. }) => {}
+                (KeyStatus::Active, KeyStatus::Active) => {}
+                (KeyStatus::Active, KeyStatus::RotatedOut { rotated_at_epoch }) => {
+                    if rotated_at_epoch < self.registry_epoch {
+                        return Err(RegistryError::InvalidField {
+                            field: "rotated_at_epoch".to_string(),
+                            reason: format!(
+                                "bundle backdates rotated_at_epoch for key `{existing_id}` to {rotated_at_epoch} (< committed epoch {})",
+                                self.registry_epoch
+                            ),
+                        });
+                    }
+                }
+                (KeyStatus::Active, KeyStatus::Revoked { revoked_at_epoch }) => {
+                    if revoked_at_epoch <= self.registry_epoch {
+                        return Err(RegistryError::InvalidField {
+                            field: "revoked_at_epoch".to_string(),
+                            reason: format!(
+                                "bundle backdates revoked_at_epoch for key `{existing_id}` to {revoked_at_epoch} (<= committed epoch {})",
+                                self.registry_epoch
+                            ),
+                        });
+                    }
+                }
+                (
+                    KeyStatus::RotatedOut { rotated_at_epoch },
+                    KeyStatus::Revoked { revoked_at_epoch },
+                ) => {
+                    if revoked_at_epoch <= rotated_at_epoch
+                        || revoked_at_epoch <= self.registry_epoch
+                    {
+                        return Err(RegistryError::InvalidField {
+                            field: "revoked_at_epoch".to_string(),
+                            reason: format!(
+                                "bundle backdates revoked_at_epoch for rotated-out key `{existing_id}` to {revoked_at_epoch} (must exceed rotated_at_epoch {rotated_at_epoch} and committed epoch {})",
+                                self.registry_epoch
+                            ),
+                        });
+                    }
+                }
                 (
                     KeyStatus::RotatedOut {
                         rotated_at_epoch: old_rot,
@@ -1217,6 +1265,39 @@ impl TrustedE6Registry {
                     });
                 }
             }
+        }
+
+        for &(key_id, secret) in new_secrets {
+            let key_rec = bundle
+                .keys
+                .get(key_id)
+                .ok_or_else(|| RegistryError::UnknownKey(key_id.to_string()))?;
+            if let KeyStatus::Revoked { revoked_at_epoch } = key_rec.status {
+                return Err(RegistryError::KeyRevoked {
+                    key_id: key_id.to_string(),
+                    revoked_at_epoch,
+                });
+            }
+            if secret.len() < 16 {
+                return Err(RegistryError::InvalidField {
+                    field: "secret".to_string(),
+                    reason: "key material must be at least 16 bytes".to_string(),
+                });
+            }
+            let secret_fingerprint = sha256_hex(secret);
+            if !ct_eq(
+                secret_fingerprint.as_bytes(),
+                key_rec.key_fingerprint_sha256.as_bytes(),
+            ) {
+                return Err(RegistryError::InvalidField {
+                    field: "key_fingerprint_sha256".to_string(),
+                    reason: format!(
+                        "secret material fingerprint mismatch for key `{}`",
+                        key_rec.key_id
+                    ),
+                });
+            }
+            candidate_secrets.insert(key_id.to_string(), SecretBytes(secret.to_vec()));
         }
 
         let candidate = TrustedE6Registry {
@@ -2186,5 +2267,223 @@ mod tests {
             reg.apply_verified_bundle(&revoked_signer),
             Err(RegistryError::InvalidField { field, .. }) if field == "bundle_signer_key_id"
         ));
+    }
+
+    #[test]
+    fn apply_verified_bundle_with_secrets_atomic_new_key_and_records() {
+        let mut sender = TrustedE6Registry::new();
+        sender
+            .register_key("k1", "admin", b"admin-secret-key-material-0001")
+            .unwrap();
+        let mut receiver = sender.clone();
+        let receiver_epoch_before = receiver.registry_epoch();
+
+        // Single offline bundle introduces k2 AND a record signed by k2.
+        let k2_secret = b"offline-introduced-key-secret-0002";
+        sender.register_key("k2", "hil", k2_secret).unwrap();
+        sender
+            .sign_and_insert(
+                "ev-k2-atomic",
+                "power.tdp",
+                EvidenceLevel::E6,
+                sample_app(),
+                sha_hex('f', 64),
+                sha_hex('6', 40),
+                "k2",
+                "Signed by k2 in the same bundle that introduces k2",
+            )
+            .unwrap();
+        let bundle = sender.export_bundle("k1").unwrap();
+
+        // Without new_secrets, apply_verified_bundle fails with MissingKeySecret and leaves receiver unchanged.
+        assert_eq!(
+            receiver.apply_verified_bundle(&bundle),
+            Err(RegistryError::MissingKeySecret("k2".to_string()))
+        );
+        assert_eq!(receiver.registry_epoch(), receiver_epoch_before);
+        assert!(!receiver.keys().contains_key("k2"));
+        assert!(!receiver.records().contains_key("ev-k2-atomic"));
+
+        // Unknown key in new_secrets fails atomically.
+        assert_eq!(
+            receiver.apply_verified_bundle_with_secrets(&bundle, &[("unknown-k", k2_secret)]),
+            Err(RegistryError::UnknownKey("unknown-k".to_string()))
+        );
+        assert_eq!(receiver.registry_epoch(), receiver_epoch_before);
+        assert!(!receiver.keys().contains_key("k2"));
+
+        // Short secret (< 16 bytes) fails atomically.
+        assert!(matches!(
+            receiver.apply_verified_bundle_with_secrets(&bundle, &[("k2", b"short-secret")]),
+            Err(RegistryError::InvalidField { field, .. }) if field == "secret"
+        ));
+        assert_eq!(receiver.registry_epoch(), receiver_epoch_before);
+        assert!(!receiver.keys().contains_key("k2"));
+
+        // Fingerprint-mismatched secret fails atomically.
+        assert!(matches!(
+            receiver.apply_verified_bundle_with_secrets(
+                &bundle,
+                &[("k2", b"wrong-secret-material-000000000000")],
+            ),
+            Err(RegistryError::InvalidField { field, .. }) if field == "key_fingerprint_sha256"
+        ));
+        assert_eq!(receiver.registry_epoch(), receiver_epoch_before);
+        assert!(!receiver.keys().contains_key("k2"));
+
+        // Revoked key in new_secrets fails atomically with KeyRevoked.
+        let mut sender_rev = sender.clone();
+        let k3_secret = b"revoked-key-secret-material-0003";
+        sender_rev.register_key("k3", "lab", k3_secret).unwrap();
+        sender_rev
+            .revoke_key("k3", "compromised before sync")
+            .unwrap();
+        let rev_bundle = sender_rev.export_bundle("k1").unwrap();
+        assert!(matches!(
+            receiver.apply_verified_bundle_with_secrets(
+                &rev_bundle,
+                &[("k2", k2_secret), ("k3", k3_secret)],
+            ),
+            Err(RegistryError::KeyRevoked { key_id, .. }) if key_id == "k3"
+        ));
+        assert_eq!(receiver.registry_epoch(), receiver_epoch_before);
+        assert!(!receiver.keys().contains_key("k2"));
+        assert!(!receiver.key_secrets.contains_key("k2"));
+
+        // Valid secret applies the bundle atomically, inserting k2, its secret, and its record.
+        receiver
+            .apply_verified_bundle_with_secrets(&bundle, &[("k2", k2_secret)])
+            .unwrap();
+        assert_eq!(receiver.registry_epoch(), sender.registry_epoch());
+        assert!(receiver.keys().contains_key("k2"));
+        assert!(receiver.key_secrets.contains_key("k2"));
+        assert!(receiver.records().contains_key("ev-k2-atomic"));
+        assert!(receiver
+            .verify_record(receiver.records().get("ev-k2-atomic").unwrap())
+            .is_ok());
+    }
+
+    #[test]
+    fn apply_verified_bundle_rejects_backdated_status_transitions() {
+        let mut reg = TrustedE6Registry::new();
+        reg.register_key("k1", "hil", b"shared-secret-key-0001")
+            .unwrap();
+        reg.register_key("k2", "admin", b"shared-secret-key-0002")
+            .unwrap();
+        // Advance committed epoch to 3 so k1 (created at epoch 1) has room for backdating.
+        reg.sign_and_insert(
+            "ev-base",
+            "power.tdp",
+            EvidenceLevel::E5,
+            sample_app(),
+            sha_hex('a', 64),
+            sha_hex('1', 40),
+            "k2",
+            "baseline record",
+        )
+        .unwrap();
+        assert_eq!(reg.registry_epoch(), 3);
+
+        // Active -> RotatedOut with rotated_at_epoch < self.registry_epoch (2 < 3) rejected.
+        let mut backdate_active_rot = reg.export_bundle("k2").unwrap();
+        backdate_active_rot.registry_epoch = 4;
+        backdate_active_rot.keys.get_mut("k1").unwrap().status = KeyStatus::RotatedOut {
+            rotated_at_epoch: 2,
+        };
+        let mac = hmac_sha256(
+            b"shared-secret-key-0002",
+            &backdate_active_rot.canonical_signing_payload(),
+        );
+        backdate_active_rot.bundle_signature_hex = digest_to_hex(&mac);
+        assert!(matches!(
+            reg.apply_verified_bundle(&backdate_active_rot),
+            Err(RegistryError::InvalidField { field, .. }) if field == "rotated_at_epoch"
+        ));
+
+        // Active -> Revoked with revoked_at_epoch <= self.registry_epoch (3 <= 3) rejected.
+        let mut backdate_active_rev = reg.export_bundle("k2").unwrap();
+        backdate_active_rev.registry_epoch = 4;
+        let k1_meta = backdate_active_rev.keys.get_mut("k1").unwrap();
+        k1_meta.status = KeyStatus::Revoked {
+            revoked_at_epoch: 3,
+        };
+        k1_meta.revocation_reason = Some("backdated active revocation".to_string());
+        let mac = hmac_sha256(
+            b"shared-secret-key-0002",
+            &backdate_active_rev.canonical_signing_payload(),
+        );
+        backdate_active_rev.bundle_signature_hex = digest_to_hex(&mac);
+        assert!(matches!(
+            reg.apply_verified_bundle(&backdate_active_rev),
+            Err(RegistryError::InvalidField { field, .. }) if field == "revoked_at_epoch"
+        ));
+
+        // Rotate k1 at epoch 3 (registry_epoch becomes 4), then test RotatedOut -> Revoked backdating.
+        reg.rotate_key("k1", "k3", "hil", b"shared-secret-key-0003")
+            .unwrap();
+        assert_eq!(
+            reg.keys().get("k1").unwrap().status,
+            KeyStatus::RotatedOut {
+                rotated_at_epoch: 3
+            }
+        );
+        assert_eq!(reg.registry_epoch(), 4);
+
+        // RotatedOut -> Revoked with revoked_at_epoch <= rotated_at_epoch (3 <= 3) rejected.
+        let mut backdate_rot_rev_eq = reg.export_bundle("k2").unwrap();
+        backdate_rot_rev_eq.registry_epoch = 5;
+        let k1_meta = backdate_rot_rev_eq.keys.get_mut("k1").unwrap();
+        k1_meta.status = KeyStatus::Revoked {
+            revoked_at_epoch: 3,
+        };
+        k1_meta.revocation_reason = Some("backdated to rotated_at_epoch".to_string());
+        let mac = hmac_sha256(
+            b"shared-secret-key-0002",
+            &backdate_rot_rev_eq.canonical_signing_payload(),
+        );
+        backdate_rot_rev_eq.bundle_signature_hex = digest_to_hex(&mac);
+        assert!(matches!(
+            reg.apply_verified_bundle(&backdate_rot_rev_eq),
+            Err(RegistryError::InvalidField { field, .. }) if field == "revoked_at_epoch"
+        ));
+
+        // RotatedOut -> Revoked with revoked_at_epoch > rotated_at_epoch but <= self.registry_epoch (4 <= 4) rejected.
+        let mut backdate_rot_rev_committed = reg.export_bundle("k2").unwrap();
+        backdate_rot_rev_committed.registry_epoch = 5;
+        let k1_meta = backdate_rot_rev_committed.keys.get_mut("k1").unwrap();
+        k1_meta.status = KeyStatus::Revoked {
+            revoked_at_epoch: 4,
+        };
+        k1_meta.revocation_reason = Some("backdated to committed epoch".to_string());
+        let mac = hmac_sha256(
+            b"shared-secret-key-0002",
+            &backdate_rot_rev_committed.canonical_signing_payload(),
+        );
+        backdate_rot_rev_committed.bundle_signature_hex = digest_to_hex(&mac);
+        assert!(matches!(
+            reg.apply_verified_bundle(&backdate_rot_rev_committed),
+            Err(RegistryError::InvalidField { field, .. }) if field == "revoked_at_epoch"
+        ));
+
+        // RotatedOut -> Revoked with revoked_at_epoch == 5 (> 3 and > 4) succeeds.
+        let mut valid_rot_rev = reg.export_bundle("k2").unwrap();
+        valid_rot_rev.registry_epoch = 5;
+        let k1_meta = valid_rot_rev.keys.get_mut("k1").unwrap();
+        k1_meta.status = KeyStatus::Revoked {
+            revoked_at_epoch: 5,
+        };
+        k1_meta.revocation_reason = Some("valid monotonic revocation".to_string());
+        let mac = hmac_sha256(
+            b"shared-secret-key-0002",
+            &valid_rot_rev.canonical_signing_payload(),
+        );
+        valid_rot_rev.bundle_signature_hex = digest_to_hex(&mac);
+        reg.apply_verified_bundle(&valid_rot_rev).unwrap();
+        assert_eq!(
+            reg.keys().get("k1").unwrap().status,
+            KeyStatus::Revoked {
+                revoked_at_epoch: 5
+            }
+        );
     }
 }

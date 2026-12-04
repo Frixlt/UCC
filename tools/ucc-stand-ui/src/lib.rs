@@ -522,6 +522,9 @@ mod tests {
         for bad in [
             "bogus_resource",
             "fan_duty_abc",
+            "fan_duty_00",
+            "fan_duty_+0",
+            "cpu_tdp_01",
             "cpu_tdp_999",
             PLANT_SNAPSHOT_RESOURCE_KEY,
             "custom:__plant_envelope_state",
@@ -651,5 +654,42 @@ mod tests {
         assert_eq!(session.active_frames().len(), 4);
         assert!(session.inspector_view().active_profiles.is_empty());
         assert_eq!(session.inspector_view().fan_duty_pct, 30.0);
+    }
+
+    #[test]
+    fn clear_faults_while_rewound_with_only_exhausted_rules_is_noop() {
+        let mut session = StandSession::new(61, "exhausted-fault-noop-clear");
+        session
+            .inject_fault(
+                Some("fan_mode".to_string()),
+                FaultPoint::BeforeStart,
+                FaultKind::Timeout,
+                Some(1),
+            )
+            .unwrap();
+        session.run_steps(4).unwrap();
+        assert_eq!(session.active_frames().len(), 5);
+
+        let sha_step_2 = session.active_frames()[2].snapshot_sha256.clone();
+        let sha_step_4 = session.active_frames()[4].snapshot_sha256.clone();
+
+        // Rewind to step 2 where the one-shot rule has already been exhausted (remaining_triggers == Some(0)).
+        session.seek_to_step(2).unwrap();
+        assert_eq!(session.inspector_view().fired_faults, 1);
+        assert_eq!(session.inspector_view().pending_faults, 0);
+        assert!(session
+            .runtime()
+            .faults
+            .snapshot_state()
+            .rules
+            .values()
+            .any(|rule| rule.remaining_triggers == Some(0)));
+
+        // Clearing faults with only exhausted rules remaining must be a true no-op.
+        session.clear_faults();
+        assert_eq!(session.active_frames().len(), 5);
+        assert_eq!(session.current_step(), 2);
+        assert_eq!(session.inspector_view().snapshot_sha256, sha_step_2);
+        assert_eq!(session.seek_to_step(4).unwrap().snapshot_sha256, sha_step_4);
     }
 }

@@ -529,8 +529,16 @@ jobs:
           export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
           export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${BASIC_AUTH}"
 
-          if git -C "$BADGES_DIR" ls-remote --exit-code --heads origin badges >/dev/null; then
+          set +e
+          git -C "$BADGES_DIR" ls-remote --exit-code --heads origin badges >/dev/null
+          LS_RC=$?
+          set -e
+
+          if [ "$LS_RC" -eq 0 ]; then
             git -C "$BADGES_DIR" fetch --depth=1 origin badges && git -C "$BADGES_DIR" checkout -B badges FETCH_HEAD
+          elif [ "$LS_RC" -ne 2 ]; then
+            echo "::error::Failed to query remote badges branch (git ls-remote exited with ${LS_RC})."
+            exit "$LS_RC"
           fi
 
           set +e

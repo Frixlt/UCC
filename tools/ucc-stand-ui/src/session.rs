@@ -537,6 +537,12 @@ impl StandSession {
             }
             let key =
                 ResourceKey::from_canonical_label(res).map_err(StandUiError::InvalidFaultRule)?;
+            if key.canonical_label() != *res {
+                return Err(StandUiError::InvalidFaultRule(format!(
+                    "target resource `{res}` is not in canonical form (expected `{}`)",
+                    key.canonical_label()
+                )));
+            }
             if matches!(
                 key,
                 ResourceKey::Custom(ref name) if name == PLANT_SNAPSHOT_RESOURCE_KEY
@@ -572,8 +578,9 @@ impl StandSession {
             .faults
             .snapshot_state()
             .rules
-            .keys()
-            .copied()
+            .iter()
+            .filter(|(_, rule)| rule.remaining_triggers != Some(0))
+            .map(|(id, _)| *id)
             .collect();
         if !rule_ids.is_empty() {
             for id in rule_ids {

@@ -568,22 +568,75 @@ BLOCKED
         )
         self.assertFalse(check_arch_docs._is_valid_png_structure(private_chunk_png))
 
-        # 2. WebP: exact RIFF length + 8 == len(data)
+        # 2. WebP: walk RIFF chunks to exact EOF, require allowlisted FourCCs & bitstream chunk
         webp_body = b"WEBP" + b"VP8 " + struct.pack("<I", 4) + b"\x00\x01\x02\x03"
         valid_webp = b"RIFF" + struct.pack("<I", len(webp_body)) + webp_body
         self.assertTrue(check_arch_docs._has_valid_image_magic(".webp", valid_webp))
+        # Odd-sized chunk with 1-byte RIFF pad passes
+        odd_webp_body = b"WEBP" + b"VP8L" + struct.pack("<I", 3) + b"\x01\x02\x03\x00"
+        valid_odd_webp = b"RIFF" + struct.pack("<I", len(odd_webp_body)) + odd_webp_body
+        self.assertTrue(check_arch_docs._has_valid_image_magic(".webp", valid_odd_webp))
         self.assertFalse(check_arch_docs._has_valid_image_magic(".webp", valid_webp + b"trailing"))
+        # Container-wrapping bypass: unknown FourCC rejected
+        fake_chunk_body = b"WEBP" + b"VP8 " + struct.pack("<I", 4) + b"\x00" * 4 + b"FAKE" + struct.pack("<I", 4) + b"dump"
+        self.assertFalse(
+            check_arch_docs._has_valid_image_magic(
+                ".webp", b"RIFF" + struct.pack("<I", len(fake_chunk_body)) + fake_chunk_body
+            )
+        )
+        # Container-wrapping bypass: no bitstream chunk (EXIF only) rejected
+        no_bitstream_body = b"WEBP" + b"EXIF" + struct.pack("<I", 4) + b"abcd"
+        self.assertFalse(
+            check_arch_docs._has_valid_image_magic(
+                ".webp", b"RIFF" + struct.pack("<I", len(no_bitstream_body)) + no_bitstream_body
+            )
+        )
+        # Container-wrapping bypass: raw non-chunk bytes after WEBP header rejected
+        raw_webp_body = b"WEBP" + b"not-a-valid-chunk-payload"
+        self.assertFalse(
+            check_arch_docs._has_valid_image_magic(
+                ".webp", b"RIFF" + struct.pack("<I", len(raw_webp_body)) + raw_webp_body
+            )
+        )
 
-        # 3. ICNS: exact u32be length == len(data)
+        # 3. ICNS: walk elements to exact EOF, validate ASCII OSTypes & embedded PNG payloads
         icns_payload = b"ic07" + struct.pack(">I", 12) + b"\x00\x01\x02\x03"
         valid_icns = b"icns" + struct.pack(">I", 8 + len(icns_payload)) + icns_payload
         self.assertTrue(check_arch_docs._has_valid_image_magic(".icns", valid_icns))
+        # Valid ICNS with embedded valid PNG passes
+        icns_png_elem = b"ic08" + struct.pack(">I", 8 + len(valid_png)) + valid_png
+        valid_icns_png = b"icns" + struct.pack(">I", 8 + len(icns_png_elem)) + icns_png_elem
+        self.assertTrue(check_arch_docs._has_valid_image_magic(".icns", valid_icns_png))
         self.assertFalse(check_arch_docs._has_valid_image_magic(".icns", valid_icns + b"trailing"))
+        # Empty ICNS (0 elements) rejected
+        self.assertFalse(check_arch_docs._has_valid_image_magic(".icns", b"icns" + struct.pack(">I", 8)))
+        # Non-ASCII OSType rejected
+        bad_os_elem = b"\x00\x01\x02\x03" + struct.pack(">I", 12) + b"abcd"
+        self.assertFalse(
+            check_arch_docs._has_valid_image_magic(
+                ".icns", b"icns" + struct.pack(">I", 8 + len(bad_os_elem)) + bad_os_elem
+            )
+        )
+        # Element length < 8 rejected
+        short_len_elem = b"ic07" + struct.pack(">I", 4)
+        self.assertFalse(
+            check_arch_docs._has_valid_image_magic(
+                ".icns", b"icns" + struct.pack(">I", 8 + len(short_len_elem)) + short_len_elem
+            )
+        )
+        # Corrupt embedded PNG inside ICNS rejected
+        bad_png_elem = b"ic08" + struct.pack(">I", 8 + len(bad_crc_png)) + bytes(bad_crc_png)
+        self.assertFalse(
+            check_arch_docs._has_valid_image_magic(
+                ".icns", b"icns" + struct.pack(">I", 8 + len(bad_png_elem)) + bad_png_elem
+            )
+        )
 
-        # 4. JPEG: walk markers & require EOI at exact EOF
+        # 4. JPEG: walk markers & require SOF, SOS, and EOI at exact EOF
         valid_jpeg = (
             b"\xff\xd8"
             + b"\xff\xe0" + struct.pack(">H", 4) + b"\x00\x01"
+            + b"\xff\xc0" + struct.pack(">H", 4) + b"\x00\x01"
             + b"\xff\xda" + struct.pack(">H", 4) + b"\x00\x01"
             + b"\x11\x22\xff\x00\x33\xff\xd0\x44"
             + b"\xff\xd9"
@@ -592,10 +645,28 @@ BLOCKED
         self.assertTrue(check_arch_docs._has_valid_image_magic(".jpeg", valid_jpeg))
         self.assertFalse(check_arch_docs._has_valid_image_magic(".jpg", valid_jpeg + b"\x00"))
         self.assertFalse(check_arch_docs._has_valid_image_magic(".jpg", valid_jpeg[:-2]))
+        # Container-wrapping bypass: SOI + APP0/COM + EOI (no SOF/SOS) rejected
+        jpeg_no_sof_sos = b"\xff\xd8" + b"\xff\xfe" + struct.pack(">H", 6) + b"dump" + b"\xff\xd9"
+        self.assertFalse(check_arch_docs._has_valid_image_magic(".jpg", jpeg_no_sof_sos))
+        # Missing SOF rejected
+        jpeg_no_sof = (
+            b"\xff\xd8"
+            + b"\xff\xda" + struct.pack(">H", 4) + b"\x00\x01"
+            + b"\x11\x22"
+            + b"\xff\xd9"
+        )
+        self.assertFalse(check_arch_docs._has_valid_image_magic(".jpg", jpeg_no_sof))
+        # Missing SOS rejected
+        jpeg_no_sos = (
+            b"\xff\xd8"
+            + b"\xff\xc0" + struct.pack(">H", 4) + b"\x00\x01"
+            + b"\xff\xd9"
+        )
+        self.assertFalse(check_arch_docs._has_valid_image_magic(".jpg", jpeg_no_sos))
 
-        # 5. ICO: ICONDIR entry bounds, non-overlapping spans, and EOF coverage
-        entry1_data = b"\x89PNG" + b"\x11" * 16
-        entry2_data = b"\x28\x00\x00\x00" + b"\x22" * 24
+        # 5. ICO: ICONDIR entry bounds, entry payload validation (PNG or DIB), non-overlapping spans, and EOF coverage
+        entry1_data = valid_png
+        entry2_data = struct.pack("<I", 40) + b"\x22" * 36
         dir_end = 6 + 2 * 16
         e1_off = dir_end
         e2_off = dir_end + len(entry1_data)
@@ -607,6 +678,29 @@ BLOCKED
             + entry2_data
         )
         self.assertTrue(check_arch_docs._has_valid_image_magic(".ico", valid_ico))
+        # Container-wrapping bypass: arbitrary raw payload inside ICO entry rejected
+        raw_entry = b"FIRMWARE_DUMP_PAYLOAD_" + b"\x00" * 32
+        raw_ico = (
+            struct.pack("<HHH", 0, 1, 1)
+            + struct.pack("<BBBBHHII", 16, 16, 0, 0, 1, 32, len(raw_entry), 22)
+            + raw_entry
+        )
+        self.assertFalse(check_arch_docs._has_valid_image_magic(".ico", raw_ico))
+        # Truncated DIB header (< 40 bytes) rejected
+        short_dib = struct.pack("<I", 40) + b"\x00" * 24
+        short_dib_ico = (
+            struct.pack("<HHH", 0, 1, 1)
+            + struct.pack("<BBBBHHII", 16, 16, 0, 0, 1, 32, len(short_dib), 22)
+            + short_dib
+        )
+        self.assertFalse(check_arch_docs._has_valid_image_magic(".ico", short_dib_ico))
+        # Corrupt PNG inside ICO entry rejected
+        bad_png_ico = (
+            struct.pack("<HHH", 0, 1, 1)
+            + struct.pack("<BBBBHHII", 16, 16, 0, 0, 1, 32, len(bad_crc_png), 22)
+            + bytes(bad_crc_png)
+        )
+        self.assertFalse(check_arch_docs._has_valid_image_magic(".ico", bad_png_ico))
         # Large trailing payload rejected
         self.assertFalse(check_arch_docs._has_valid_image_magic(".ico", valid_ico + b"\xaa" * 128))
         # Overlapping entries rejected
@@ -628,10 +722,16 @@ BLOCKED
 
     def test_leak_guard_blocks_new_archive_extensions_and_numeric_ec_operation_region(self) -> None:
         numeric_ec_0x03 = (
-            "Scope (\_SB) { " + "Operation" + "Region (EC0, 0x03, 0x00, 0xFF) }\n"
+            "Scope (\\_SB) { " + "Operation" + "Region (EC0, 0x03, 0x00, 0xFF) }\n"
         ).encode("utf-8")
         numeric_ec_3 = (
-            "Scope (\_SB) { " + "Operation" + "Region (EC1, 3, 0x00, 0xFF) }\n"
+            "Scope (\\_SB) { " + "Operation" + "Region (EC1, 3, 0x00, 0xFF) }\n"
+        ).encode("utf-8")
+        numeric_ec_octal_03 = (
+            "Scope (\\_SB) { " + "Operation" + "Region (EC2, 03, 0x00, 0xFF) }\n"
+        ).encode("utf-8")
+        non_ec_sysmem_len3 = (
+            "Scope (\\_SB) { " + "Operation" + "Region (MMIO, SystemMemory, 0xFED00000, 3) }\n"
         ).encode("utf-8")
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "archive_and_numeric_ec_repo"
@@ -645,6 +745,8 @@ BLOCKED
                     "dumps/e.cab": b"MSCF",
                     "docs/ec_hex.asl": numeric_ec_0x03,
                     "docs/ec_dec.asl": numeric_ec_3,
+                    "docs/ec_octal.asl": numeric_ec_octal_03,
+                    "docs/mmio_len3.asl": non_ec_sysmem_len3,
                 },
             )
             errors = check_arch_docs.check_firmware_leak_guard(repo)
@@ -661,18 +763,40 @@ BLOCKED
                 any("docs/ec_dec.asl" in e and "EmbeddedControl OperationRegion" in e for e in errors),
                 errors,
             )
+            self.assertTrue(
+                any("docs/ec_octal.asl" in e and "EmbeddedControl OperationRegion" in e for e in errors),
+                errors,
+            )
+            self.assertFalse(
+                any("docs/mmio_len3.asl" in e for e in errors),
+                f"Non-EC SystemMemory OperationRegion with length 3 should not false-positive: {errors}",
+            )
 
     def test_release_gate_rejects_md_followed_by_commit_annotation(self) -> None:
-        data = copy.deepcopy(self._load_live_toml())
         sha = "c" * 40
-        for req in data["requirement"]:
-            if req["release"] == "1.2.0":
-                req["status"] = "verified"
-                req["evidence_status"] = "verified"
-                req["evidence"] = [f"README.md (commit:{sha})"]
-        errors = check_arch_docs.check_release_evidence_gate(data, "1.2.0")
-        self.assertTrue(any("fake or doc-only evidence rejected" in e for e in errors), errors[:5])
-        self.assertTrue(any("lacks a verifiable 40-char commit SHA" in e for e in errors), errors[:5])
+        for bad_ev in (
+            f"README.md (commit:{sha})",
+            f"README.md@commit:{sha}",
+            f"[README.md](commit:{sha})",
+        ):
+            data = copy.deepcopy(self._load_live_toml())
+            for req in data["requirement"]:
+                if req["release"] == "1.2.0":
+                    req["status"] = "verified"
+                    req["evidence_status"] = "verified"
+                    req["evidence"] = [bad_ev]
+            errors = check_arch_docs.check_release_evidence_gate(data, "1.2.0")
+            self.assertTrue(
+                any("fake or doc-only evidence rejected" in e for e in errors),
+                f"Expected doc-only rejection for {bad_ev!r}, got: {errors[:5]}",
+            )
+            self.assertTrue(
+                any("lacks a verifiable 40-char commit SHA" in e for e in errors),
+                f"Expected missing SHA error for {bad_ev!r}, got: {errors[:5]}",
+            )
+        # .md5 and .mdx are unaffected by DOC_PATH_SUFFIX_RE
+        self.assertIsNone(check_arch_docs.DOC_PATH_SUFFIX_RE.search("checksums.md5"))
+        self.assertIsNone(check_arch_docs.DOC_PATH_SUFFIX_RE.search("guide.mdx"))
 
     def test_transition_closure_handles_bold_states_and_standalone_rhs(self) -> None:
         variants = {"NotStarted", "Dispatched", "ConfirmedApplied"}

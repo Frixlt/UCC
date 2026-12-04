@@ -200,7 +200,7 @@ FAKE_OR_DOC_ONLY_EVIDENCE_MARKERS = (
     "N/A",
 )
 
-DOC_PATH_SUFFIX_RE = re.compile(r"\.md(?=[#?\s),;:'\"`]|$)", flags=re.IGNORECASE)
+DOC_PATH_SUFFIX_RE = re.compile(r"\.md\b", flags=re.IGNORECASE)
 HEX_SHA_RE = re.compile(
     r"\bsha256:[0-9a-f]{64}\b|(?:^|\b(?:commit|sha)[:=@/]\s*)[0-9a-f]{40}\b|^[0-9a-f]{40}$",
     flags=re.IGNORECASE,
@@ -255,7 +255,7 @@ LEAK_GUARD_CLEANROOM_PREFIX = "tools/cleanroom-stubs/"
 LEAK_GUARD_CLEANROOM_MAX_BYTES = 16 * 1024  # strict < 16 KiB
 DEFINITION_BLOCK_RE = re.compile(rb"\bDefinitionBlock\s*\(", re.IGNORECASE)
 OPERATION_REGION_EC_RE = re.compile(
-    rb"\bOperationRegion\s*\([^)]*,\s*(?:EmbeddedControl|0x0*3|3)\b",
+    rb"\bOperationRegion\s*\([^,)]*,\s*(?:EmbeddedControl|0x0*3|0*3)\b",
     re.IGNORECASE | re.DOTALL,
 )
 ACPI_TABLE_TEXT_RE = re.compile(rb"\b(?:DSDT|SSDT)\b", re.IGNORECASE)
@@ -697,12 +697,23 @@ def _is_valid_png_structure(data: bytes) -> bool:
     return saw_ihdr and saw_idat and saw_iend and offset == total
 
 
+JPEG_SOF_MARKERS: frozenset[int] = frozenset(
+    {0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF}
+)
+WEBP_ALLOWED_CHUNKS: frozenset[bytes] = frozenset(
+    {b"VP8 ", b"VP8L", b"VP8X", b"ANIM", b"ANMF", b"ALPH", b"ICCP", b"EXIF", b"XMP "}
+)
+WEBP_BITSTREAM_CHUNKS: frozenset[bytes] = frozenset({b"VP8 ", b"VP8L", b"VP8X"})
+
+
 def _is_valid_jpeg_structure(data: bytes) -> bool:
-    """Walk JPEG markers from SOI and require EOI (0xFFD9) at exact EOF with no trailing bytes."""
+    """Walk JPEG markers from SOI and require SOF, SOS, and EOI (0xFFD9) at exact EOF."""
     total = len(data)
     if total < 4 or not data.startswith(b"\xff\xd8\xff"):
         return False
     offset = 2
+    saw_sof = False
+    saw_sos = False
     while offset < total:
         if data[offset] != 0xFF:
             return False
@@ -715,7 +726,7 @@ def _is_valid_jpeg_structure(data: bytes) -> bool:
         if marker == 0x00 or marker == 0xD8:
             return False
         if marker == 0xD9:  # EOI
-            return offset == total
+            return offset == total and saw_sof and saw_sos
         if marker == 0x01 or (0xD0 <= marker <= 0xD7):  # TEM / RST0..RST7
             continue
         if offset + 2 > total:
@@ -724,7 +735,10 @@ def _is_valid_jpeg_structure(data: bytes) -> bool:
         if seg_len < 2 or offset + seg_len > total:
             return False
         offset += seg_len
+        if marker in JPEG_SOF_MARKERS:
+            saw_sof = True
         if marker == 0xDA:  # SOS: scan entropy-coded data to next non-RST marker
+            saw_sos = True
             while offset < total:
                 ff_pos = data.find(b"\xff", offset)
                 if ff_pos == -1:
@@ -746,7 +760,7 @@ def _is_valid_jpeg_structure(data: bytes) -> bool:
 
 
 def _is_valid_ico_structure(data: bytes) -> bool:
-    """Validate ICONDIR header, entry bounds, non-overlapping spans, and EOF coverage."""
+    """Validate ICONDIR header, entry bounds, entry payloads (PNG or DIB), non-overlapping spans, and EOF coverage."""
     total = len(data)
     if total < 22 or data[:4] != b"\x00\x00\x01\x00":
         return False
@@ -762,6 +776,11 @@ def _is_valid_ico_structure(data: bytes) -> bool:
         size, img_offset = struct.unpack("<II", data[entry_off + 8 : entry_off + 16])
         if size == 0 or img_offset < dir_end or img_offset + size > total:
             return False
+        entry = data[img_offset : img_offset + size]
+        is_png = entry.startswith(b"\x89PNG\r\n\x1a\n") and _is_valid_png_structure(entry)
+        is_dib = len(entry) >= 40 and struct.unpack("<I", entry[:4])[0] == 40
+        if not (is_png or is_dib):
+            return False
         spans.append((img_offset, img_offset + size))
     spans.sort()
     covered_bytes = dir_end
@@ -774,6 +793,58 @@ def _is_valid_ico_structure(data: bytes) -> bool:
     return (total - prev_end) <= 64 and (total - covered_bytes) <= 64
 
 
+def _is_valid_webp_structure(data: bytes) -> bool:
+    """Walk WebP RIFF chunks to exact EOF, requiring allowlisted FourCCs and a bitstream chunk."""
+    total = len(data)
+    if total < 12 or data[:4] != b"RIFF" or data[8:12] != b"WEBP":
+        return False
+    if struct.unpack("<I", data[4:8])[0] + 8 != total:
+        return False
+    offset = 12
+    saw_bitstream = False
+    while offset < total:
+        if offset + 8 > total:
+            return False
+        fourcc = data[offset : offset + 4]
+        chunk_size = struct.unpack("<I", data[offset + 4 : offset + 8])[0]
+        if fourcc not in WEBP_ALLOWED_CHUNKS:
+            return False
+        padded_size = chunk_size + (chunk_size & 1)
+        chunk_end = offset + 8 + padded_size
+        if chunk_end > total:
+            return False
+        if fourcc in WEBP_BITSTREAM_CHUNKS:
+            saw_bitstream = True
+        offset = chunk_end
+    return saw_bitstream and offset == total
+
+
+def _is_valid_icns_structure(data: bytes) -> bool:
+    """Walk ICNS elements to exact EOF, validating ASCII OSTypes and embedded PNG payloads."""
+    total = len(data)
+    if total < 8 or data[:4] != b"icns":
+        return False
+    if struct.unpack(">I", data[4:8])[0] != total:
+        return False
+    offset = 8
+    elem_count = 0
+    while offset < total:
+        if offset + 8 > total:
+            return False
+        ostype = data[offset : offset + 4]
+        if not all(0x20 <= b <= 0x7E for b in ostype):
+            return False
+        elem_len = struct.unpack(">I", data[offset + 4 : offset + 8])[0]
+        if elem_len < 8 or offset + elem_len > total:
+            return False
+        payload = data[offset + 8 : offset + elem_len]
+        if payload.startswith(b"\x89PNG\r\n\x1a\n") and not _is_valid_png_structure(payload):
+            return False
+        offset += elem_len
+        elem_count += 1
+    return elem_count >= 1 and offset == total
+
+
 def _has_valid_image_magic(suffix: str, data: bytes) -> bool:
     """Validate magic bytes and structural integrity for allowlisted image extensions."""
     if suffix == ".png":
@@ -781,20 +852,11 @@ def _has_valid_image_magic(suffix: str, data: bytes) -> bool:
     if suffix in (".jpg", ".jpeg"):
         return _is_valid_jpeg_structure(data)
     if suffix == ".webp":
-        return (
-            len(data) >= 12
-            and data[:4] == b"RIFF"
-            and data[8:12] == b"WEBP"
-            and struct.unpack("<I", data[4:8])[0] + 8 == len(data)
-        )
+        return _is_valid_webp_structure(data)
     if suffix == ".ico":
         return _is_valid_ico_structure(data)
     if suffix == ".icns":
-        return (
-            len(data) >= 8
-            and data[:4] == b"icns"
-            and struct.unpack(">I", data[4:8])[0] == len(data)
-        )
+        return _is_valid_icns_structure(data)
     return False
 
 
