@@ -1541,13 +1541,13 @@ static long uwcc_dev_ioctl(struct file *filp, unsigned int cmd, unsigned long ar
 		struct uwcc_file_ctx *ctx = filp->private_data;
 		struct uwcc_ec_reg reg;
 		bool sys_admin;
+		u64 expected_gen = 0ULL;
 
 		if (!writable)
 			return -EPERM;
 		sys_admin = capable(CAP_SYS_ADMIN);
 		if (!sys_admin)
 			return -EPERM;
-		u64 expected_gen = 0ULL;
 
 		if (copy_from_user(&reg, argp, sizeof(reg)))
 			return -EFAULT;

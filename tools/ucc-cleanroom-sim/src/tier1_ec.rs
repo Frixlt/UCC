@@ -676,6 +676,8 @@ impl Tier1EcModel {
         table.validate()?;
         self.last_boot_ns = Some(boot_ns);
         self.write_ramfan_table_internal(table)?;
+        self.pending_ramfan_magic_0 = false;
+        self.pending_ramfan_magic_1 = false;
         self.ramfan_cpu_step = 0;
         self.ramfan_gpu_step = 0;
 

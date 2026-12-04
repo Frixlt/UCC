@@ -17,22 +17,31 @@ optdepends=(
 conflicts=('tuxedo-drivers' 'tuxedo-drivers-dkms' 'tuxedo-drivers-mechrevo-dkms' 'tuxedo-drivers-mechrevo-cachyos')
 provides=('uwcc-driver')
 install=uwcc-dkms.install
-if [[ -n "${UCC_SOURCE_DIR:-}" ]]; then
+# Release tarball checksum is populated by `cargo xtask release` (or overridden via UCC_TARBALL_SHA256).
+# In-tree builds (including scripts/build_arch_repo.sh) and UCC_SOURCE_DIR builds bypass tarball download.
+_release_sha256='0000000000000000000000000000000000000000000000000000000000000000'
+if [[ -n "${UCC_SOURCE_DIR:-}" || -f "${startdir:-$PWD}/../../Kbuild" ]]; then
 	source=()
 	sha256sums=()
 else
-	source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
-	sha256sums=('SKIP')
+	source=("ucc-${pkgver}.tar.gz::${url}/releases/download/v${pkgver}/ucc-${pkgver}.tar.gz")
+	sha256sums=("${UCC_TARBALL_SHA256:-$_release_sha256}")
 fi
 
 package() {
 	local _srcroot
 	if [[ -n "${UCC_SOURCE_DIR:-}" ]]; then
-		_srcroot="$(cd "${UCC_SOURCE_DIR}" && pwd)"
-	elif [[ -d "${srcdir}/UCC-${pkgver}/kernel/uwcc-rs" ]]; then
-		_srcroot="${srcdir}/UCC-${pkgver}/kernel/uwcc-rs"
-	else
+		if [[ -f "${UCC_SOURCE_DIR}/kernel/uwcc-rs/Kbuild" ]]; then
+			_srcroot="$(cd "${UCC_SOURCE_DIR}/kernel/uwcc-rs" && pwd)"
+		else
+			_srcroot="$(cd "${UCC_SOURCE_DIR}" && pwd)"
+		fi
+	elif [[ -f "${startdir}/../../Kbuild" ]]; then
 		_srcroot="$(cd "${startdir}/../.." && pwd)"
+	elif [[ -d "${srcdir}/ucc-${pkgver}/kernel/uwcc-rs" ]]; then
+		_srcroot="${srcdir}/ucc-${pkgver}/kernel/uwcc-rs"
+	else
+		_srcroot="${srcdir}/UCC-${pkgver}/kernel/uwcc-rs"
 	fi
 	local _dkms_dir="${pkgdir}/usr/src/uwcc-rs-${_dkms_ver}"
 

@@ -5,10 +5,10 @@
 ACTION=="add|change", KERNEL=="uwcc", SUBSYSTEM=="misc", OWNER="root", GROUP="root", MODE="0600", TAG+="systemd"
 
 # ITE 8291r3 per-key RGB keyboard lighting interface (048D:600B, interface 01 only — excludes boot keyboard 00)
-ACTION=="add|change", SUBSYSTEM=="hidraw", SUBSYSTEMS=="usb", ATTRS{idVendor}=="048d", ATTRS{idProduct}=="600b", ATTRS{bInterfaceNumber}=="01", OWNER="root", GROUP="root", MODE="0600"
+ACTION=="add|change", SUBSYSTEM=="hidraw", SUBSYSTEMS=="usb", ATTRS{bInterfaceNumber}=="01", ATTRS{../idVendor}=="048d", ATTRS{../idProduct}=="600b", OWNER="root", GROUP="root", MODE="0600"
 
 # ITE 8291r3 / 4-zone RGB keyboard lighting interface (048D:CE00, interface 01 only — excludes boot keyboard 00)
-ACTION=="add|change", SUBSYSTEM=="hidraw", SUBSYSTEMS=="usb", ATTRS{idVendor}=="048d", ATTRS{idProduct}=="ce00", ATTRS{bInterfaceNumber}=="01", OWNER="root", GROUP="root", MODE="0600"
+ACTION=="add|change", SUBSYSTEM=="hidraw", SUBSYSTEMS=="usb", ATTRS{bInterfaceNumber}=="01", ATTRS{../idVendor}=="048d", ATTRS{../idProduct}=="ce00", OWNER="root", GROUP="root", MODE="0600"
 
 # ITE front Lightbar controller, 4-zone (048D:7001)
 ACTION=="add|change", SUBSYSTEM=="hidraw", SUBSYSTEMS=="usb", ATTRS{idVendor}=="048d", ATTRS{idProduct}=="7001", OWNER="root", GROUP="root", MODE="0600"
