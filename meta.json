@@ -1,8 +1,8 @@
 {
-  "commit_sha": "bfff1417cd7344f213b18368e855e82be45171cc",
-  "commit_timestamp": 1796406858,
-  "run_id": "47392009934",
-  "run_number": 140,
+  "commit_sha": "abcdba95213f219f1ea65e9e1e91ccd8c6d0c21f",
+  "commit_timestamp": 1796407325,
+  "run_id": "47393387220",
+  "run_number": 143,
   "rust": {
     "passed": 1251,
     "failed": 0,
@@ -20,8 +20,8 @@
     "signals": 7
   },
   "spdx": {
-    "covered": 448,
-    "total": 448,
+    "covered": 450,
+    "total": 450,
     "percent": 100.0
   }
 }
