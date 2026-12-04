@@ -20,7 +20,7 @@ use core::cell::UnsafeCell;
 use core::ffi::c_ulong;
 use core::marker::PhantomData;
 use core::mem::size_of;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use kernel::prelude::*;
 
@@ -174,6 +174,7 @@ unsafe impl Sync for InfoCell {}
 
 static WMI_READY: AtomicBool = AtomicBool::new(false);
 static UWCC_READY: AtomicBool = AtomicBool::new(false);
+static WMI_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 static DRIVER_STATE: StateCell = StateCell(UnsafeCell::new(DriverState::new()));
 static DRIVER_INFO: InfoCell = InfoCell(UnsafeCell::new(UwccInfo {
     api_version: UWCC_API_VERSION,
@@ -242,6 +243,7 @@ pub extern "C" fn uwcc_rs_on_wmi_event(code: u32, payload: u32) {
             return false;
         }
         let _ = s.ring.push(event);
+        WMI_WRITE_SEQ.store(s.ring.write_seq(), Ordering::Release);
         true
     });
 
@@ -257,7 +259,7 @@ pub extern "C" fn uwcc_rs_on_wmi_event(code: u32, payload: u32) {
 /// replay stale historical events already in the ring buffer.
 #[no_mangle]
 pub extern "C" fn uwcc_rs_wmi_open_cursor() -> u64 {
-    with_state(|s| s.ring.write_seq())
+    WMI_WRITE_SEQ.load(Ordering::Acquire)
 }
 
 /// Peeks the next unread WMI event for a reader at `read_seq` without mutating the ring.
@@ -277,6 +279,10 @@ pub unsafe extern "C" fn uwcc_rs_wmi_peek(
     out_skipped: *mut u64,
 ) -> i32 {
     if out_event.is_null() || out_next_seq.is_null() {
+        return 0;
+    }
+
+    if read_seq >= WMI_WRITE_SEQ.load(Ordering::Acquire) && UWCC_READY.load(Ordering::Acquire) {
         return 0;
     }
 
@@ -302,29 +308,28 @@ pub unsafe extern "C" fn uwcc_rs_wmi_peek(
     }
 }
 
-/// Evaluates `/dev/uwcc` poll readiness at `read_seq` under a single lock acquisition.
+/// Evaluates `/dev/uwcc` poll readiness at `read_seq` lock-free via `WMI_WRITE_SEQ`.
 ///
 /// Returns `1` if unread data is available, `-1` if empty and shutting down, or `0` otherwise.
 #[no_mangle]
 pub extern "C" fn uwcc_rs_wmi_poll_state(read_seq: u64) -> i32 {
-    with_state(|s| {
-        if s.ring.has_data_at(read_seq) {
+    if read_seq < WMI_WRITE_SEQ.load(Ordering::Acquire) {
+        1
+    } else if !UWCC_READY.load(Ordering::Acquire) {
+        if read_seq < WMI_WRITE_SEQ.load(Ordering::Acquire) {
             1
-        } else if !UWCC_READY.load(Ordering::Acquire) {
-            -1
         } else {
-            0
+            -1
         }
-    })
+    } else {
+        0
+    }
 }
 
 /// Waitqueue predicate for blocking `read()` on `/dev/uwcc` at per-fd cursor `read_seq`.
 #[no_mangle]
 pub extern "C" fn uwcc_rs_wmi_has_data_or_shutdown_at(read_seq: u64) -> bool {
-    if !UWCC_READY.load(Ordering::Acquire) {
-        return true;
-    }
-    with_state(|s| !UWCC_READY.load(Ordering::Acquire) || s.ring.has_data_at(read_seq))
+    !UWCC_READY.load(Ordering::Acquire) || read_seq < WMI_WRITE_SEQ.load(Ordering::Acquire)
 }
 
 /// Handles `UWCC_IOC_GET_INFO` lock-free (read-only after init).
@@ -577,6 +582,7 @@ impl kernel::Module for UwccModule {
         // Neither hwmon nor /dev/uwcc is exposed yet.
         with_state(|s| {
             s.ring.clear();
+            WMI_WRITE_SEQ.store(0, Ordering::Release);
             WMI_READY.store(true, Ordering::Release);
         });
 

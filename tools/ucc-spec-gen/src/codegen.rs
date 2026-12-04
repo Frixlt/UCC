@@ -41,32 +41,99 @@ fn is_unsafe_comment_char(c: char) -> bool {
         )
 }
 
-fn sanitize_line_comment(s: &str) -> String {
-    s.chars()
-        .map(|c| if is_unsafe_comment_char(c) { ' ' } else { c })
-        .collect()
-}
+struct SanitizedLineComment<'a>(&'a str);
 
-fn sanitize_md_cell(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        if is_unsafe_comment_char(c) {
-            out.push(' ');
-        } else {
-            match c {
-                '\\' => out.push_str("\\\\"),
-                '|' => out.push_str("\\|"),
-                '`' => out.push_str("\\`"),
-                '[' => out.push_str("\\["),
-                ']' => out.push_str("\\]"),
-                '&' => out.push_str("&amp;"),
-                '<' => out.push_str("&lt;"),
-                '>' => out.push_str("&gt;"),
-                other => out.push(other),
+impl std::fmt::Display for SanitizedLineComment<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut start = 0usize;
+        for (idx, c) in self.0.char_indices() {
+            if is_unsafe_comment_char(c) {
+                if idx > start {
+                    f.write_str(&self.0[start..idx])?;
+                }
+                f.write_str(" ")?;
+                start = idx + c.len_utf8();
             }
         }
+        if start < self.0.len() {
+            f.write_str(&self.0[start..])?;
+        }
+        Ok(())
     }
-    out
+}
+
+struct SanitizedInlineCode<'a>(&'a str);
+
+impl std::fmt::Display for SanitizedInlineCode<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut start = 0usize;
+        for (idx, c) in self.0.char_indices() {
+            let rep = if is_unsafe_comment_char(c) {
+                Some(" ")
+            } else if c == '`' {
+                Some("")
+            } else {
+                None
+            };
+            if let Some(r) = rep {
+                if idx > start {
+                    f.write_str(&self.0[start..idx])?;
+                }
+                if !r.is_empty() {
+                    f.write_str(r)?;
+                }
+                start = idx + c.len_utf8();
+            }
+        }
+        if start < self.0.len() {
+            f.write_str(&self.0[start..])?;
+        }
+        Ok(())
+    }
+}
+
+struct SanitizedMdCell<'a>(&'a str);
+
+impl std::fmt::Display for SanitizedMdCell<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut start = 0usize;
+        for (idx, c) in self.0.char_indices() {
+            let rep = if is_unsafe_comment_char(c) {
+                Some(" ")
+            } else {
+                match c {
+                    '\\' => Some("\\\\"),
+                    '|' => Some("\\|"),
+                    '`' => Some("\\`"),
+                    '[' => Some("\\["),
+                    ']' => Some("\\]"),
+                    '&' => Some("&amp;"),
+                    '<' => Some("&lt;"),
+                    '>' => Some("&gt;"),
+                    _ => None,
+                }
+            };
+            if let Some(r) = rep {
+                if idx > start {
+                    f.write_str(&self.0[start..idx])?;
+                }
+                f.write_str(r)?;
+                start = idx + c.len_utf8();
+            }
+        }
+        if start < self.0.len() {
+            f.write_str(&self.0[start..])?;
+        }
+        Ok(())
+    }
+}
+
+const fn sanitize_line_comment(s: &str) -> SanitizedLineComment<'_> {
+    SanitizedLineComment(s)
+}
+
+const fn sanitize_md_cell(s: &str) -> SanitizedMdCell<'_> {
+    SanitizedMdCell(s)
 }
 
 fn covers_all_u16(sorted_ranges: &[&crate::spec::EcWriteRange]) -> bool {
@@ -88,7 +155,12 @@ fn covers_all_u16(sorted_ranges: &[&crate::spec::EcWriteRange]) -> bool {
 #[must_use]
 pub fn generate_validation_gen_rs(spec: &HardwareSpec) -> String {
     let l = &spec.limits;
-    let mut out = String::new();
+    let est_cap = 2048
+        + (spec.ec_write_ranges.len()
+            + spec.ec_rmw_rules.len() * 2
+            + spec.safe_fan_auto_rules.len())
+            * 112;
+    let mut out = String::with_capacity(est_cap);
 
     let _ = writeln!(out, "// SPDX-License-Identifier: GPL-2.0-only");
     let _ = writeln!(
@@ -383,17 +455,18 @@ pub fn generate_validation_gen_rs(spec: &HardwareSpec) -> String {
         let _ = writeln!(out, "    let _ = addr;");
         let _ = writeln!(out, "    true");
     } else {
-        let manual_arms: Vec<String> = manual_merged
-            .iter()
-            .map(|&(start, end)| {
-                if start == end {
-                    format!("0x{start:04X}")
-                } else {
-                    format!("0x{start:04X}..=0x{end:04X}")
-                }
-            })
-            .collect();
-        let _ = writeln!(out, "    matches!(addr, {})", manual_arms.join(" | "));
+        let _ = write!(out, "    matches!(addr, ");
+        for (i, &(start, end)) in manual_merged.iter().enumerate() {
+            if i > 0 {
+                let _ = write!(out, " | ");
+            }
+            if start == end {
+                let _ = write!(out, "0x{start:04X}");
+            } else {
+                let _ = write!(out, "0x{start:04X}..=0x{end:04X}");
+            }
+        }
+        let _ = writeln!(out, ")");
     }
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
@@ -439,7 +512,13 @@ pub fn generate_validation_gen_rs(spec: &HardwareSpec) -> String {
 #[must_use]
 pub fn generate_hardware_doc_md(spec: &HardwareSpec) -> String {
     let l = &spec.limits;
-    let mut out = String::new();
+    let est_cap = 2048
+        + (spec.ec_write_ranges.len()
+            + spec.ec_rmw_rules.len()
+            + spec.safe_fan_auto_rules.len()
+            + spec.forbidden_registers.len())
+            * 128;
+    let mut out = String::with_capacity(est_cap);
 
     let _ = writeln!(
         out,
@@ -452,7 +531,7 @@ pub fn generate_hardware_doc_md(spec: &HardwareSpec) -> String {
     let _ = writeln!(
         out,
         "> **Auto-generated** by `tools/ucc-spec-gen` from `{DEFAULT_SPEC_REL}` (schema `{}` | evidence floor `{}`). Do not edit manually.",
-        sanitize_line_comment(&spec.meta.schema_version).replace('`', ""),
+        SanitizedInlineCode(&spec.meta.schema_version),
         spec.meta.evidence_floor
     );
     let _ = writeln!(out);
@@ -521,14 +600,14 @@ pub fn generate_hardware_doc_md(spec: &HardwareSpec) -> String {
     );
     let _ = writeln!(out, "| :--- | :---: | :---: | :--- |");
     for r in &write_ranges {
-        let addr_str = if r.start == r.end {
-            format!("`0x{:04X}`", r.start)
+        if r.start == r.end {
+            let _ = write!(out, "| `0x{:04X}`", r.start);
         } else {
-            format!("`0x{:04X}..=0x{:04X}`", r.start, r.end)
-        };
+            let _ = write!(out, "| `0x{:04X}..=0x{:04X}`", r.start, r.end);
+        }
         let _ = writeln!(
             out,
-            "| {addr_str} | `{}` | `{}` | {} |",
+            " | `{}` | `{}` | {} |",
             r.manual_fan,
             r.evidence,
             sanitize_md_cell(&r.description)
@@ -578,14 +657,14 @@ pub fn generate_hardware_doc_md(spec: &HardwareSpec) -> String {
     let _ = writeln!(out, "| Address Range | Evidence | Reason |");
     let _ = writeln!(out, "| :--- | :---: | :--- |");
     for f in &forbidden_regs {
-        let addr_str = if f.start == f.end {
-            format!("`0x{:04X}`", f.start)
+        if f.start == f.end {
+            let _ = write!(out, "| `0x{:04X}`", f.start);
         } else {
-            format!("`0x{:04X}..=0x{:04X}`", f.start, f.end)
-        };
+            let _ = write!(out, "| `0x{:04X}..=0x{:04X}`", f.start, f.end);
+        }
         let _ = writeln!(
             out,
-            "| {addr_str} | `{}` | {} |",
+            " | `{}` | {} |",
             f.evidence,
             sanitize_md_cell(&f.reason)
         );
@@ -746,7 +825,17 @@ fn read_regular_bounded(path: &Path) -> Result<Vec<u8>, String> {
             return Err("generated file changed identity between stat and open".to_string());
         }
     }
-    let mut bytes = Vec::new();
+    if fd_meta.len() > MAX_GENERATED_BYTES {
+        return Err(format!(
+            "refusing to read oversized generated file `{}` (> {MAX_GENERATED_BYTES} bytes)",
+            path.display()
+        ));
+    }
+    let mut bytes = Vec::with_capacity(
+        usize::try_from(fd_meta.len().min(MAX_GENERATED_BYTES))
+            .unwrap_or(0)
+            .saturating_add(1),
+    );
     file.take(MAX_GENERATED_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| format!("failed to read: {e}"))?;

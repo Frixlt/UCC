@@ -158,14 +158,26 @@ static struct uwcc_fan_rpm_seq uwcc_fan_rpm_seq[2];
 static struct uwcc_hwmon_cache_entry uwcc_hwmon_cache[UWCC_CACHE_COUNT];
 
 static acpi_handle uwcc_acpi_handle;
-static bool uwcc_has_ecrr;
-static bool uwcc_has_ecrw;
-static bool uwcc_has_smrw;
-static bool uwcc_has_pwup;
-static bool uwcc_has_pwbt;
-static bool uwcc_has_pwdb;
+static acpi_handle uwcc_ecrr_handle;
+static acpi_handle uwcc_ecrw_handle;
+static acpi_handle uwcc_smrw_handle;
+static acpi_handle uwcc_pwup_handle;
+static acpi_handle uwcc_pwbt_handle;
+static acpi_handle uwcc_pwdb_handle;
 static acpi_handle uwcc_mux_handle;
-static bool uwcc_has_mux;
+static acpi_handle uwcc_mxds_handle;
+static acpi_handle uwcc_mxdm_handle;
+
+static acpi_handle uwcc_resolve_method_handle(acpi_handle parent, const char *name)
+{
+	acpi_handle h = NULL;
+
+	if (!parent)
+		return NULL;
+	if (ACPI_FAILURE(acpi_get_handle(parent, (acpi_string)name, &h)))
+		return NULL;
+	return h;
+}
 #if IS_ENABLED(CONFIG_ACPI_WMI)
 static bool uwcc_wmi_registered;
 static atomic_t uwcc_wmi_bound = ATOMIC_INIT(0);
@@ -195,7 +207,7 @@ static int uwcc_ec_read_locked(u16 addr, u8 *out_val)
 	unsigned int attempt;
 	acpi_status status;
 
-	if (!uwcc_acpi_handle || !uwcc_has_ecrr)
+	if (!uwcc_acpi_handle || !uwcc_ecrr_handle)
 		return -ENODEV;
 
 	arg.type = ACPI_TYPE_INTEGER;
@@ -205,7 +217,7 @@ static int uwcc_ec_read_locked(u16 addr, u8 *out_val)
 	params.pointer = &arg;
 
 	for (attempt = 0; attempt < UWCC_EC_MAX_RETRIES; attempt++) {
-		status = acpi_evaluate_integer(uwcc_acpi_handle, "ECRR", &params, &result);
+		status = acpi_evaluate_integer(uwcc_ecrr_handle, NULL, &params, &result);
 		if (ACPI_SUCCESS(status)) {
 			*out_val = (u8)(result & 0xFFU);
 			return 0;
@@ -255,7 +267,7 @@ static int uwcc_ec_write_locked(u16 addr, u8 val)
 	unsigned int attempt;
 	acpi_status status;
 
-	if (!uwcc_acpi_handle || !uwcc_has_ecrw)
+	if (!uwcc_acpi_handle || !uwcc_ecrw_handle)
 		return -ENODEV;
 
 	args[0].type = ACPI_TYPE_INTEGER;
@@ -267,7 +279,7 @@ static int uwcc_ec_write_locked(u16 addr, u8 val)
 	params.pointer = args;
 
 	for (attempt = 0; attempt < UWCC_EC_MAX_RETRIES; attempt++) {
-		status = acpi_evaluate_object(uwcc_acpi_handle, "ECRW", &params, NULL);
+		status = acpi_evaluate_object(uwcc_ecrw_handle, NULL, &params, NULL);
 		if (ACPI_SUCCESS(status)) {
 			if (uwcc_ec_reg_affects_fan_cache(addr)) {
 				unsigned int i;
@@ -293,12 +305,13 @@ static bool uwcc_hwmon_cache_try_get(enum uwcc_hwmon_cache_slot slot,
 				     long *val, int *out_ret)
 {
 	struct uwcc_hwmon_cache_entry *entry;
+	ktime_t now = ktime_get_boottime();
 	bool hit = false;
 
 	spin_lock(&uwcc_cache_lock);
 	entry = &uwcc_hwmon_cache[slot];
 	if (entry->valid &&
-	    ktime_before(ktime_get_boottime(),
+	    ktime_before(now,
 			 ktime_add_ms(entry->last_read, UWCC_HWMON_CACHE_TTL_MS))) {
 		*out_ret = entry->err;
 		if (!entry->err)
@@ -314,7 +327,8 @@ static void uwcc_hwmon_cache_update_from_ec_byte(u16 addr, u8 raw)
 {
 	struct uwcc_hwmon_cache_entry *entry;
 	enum uwcc_hwmon_cache_slot slot;
-	ktime_t now;
+	ktime_t now = 0;
+	bool have_now = false;
 	long computed = 0;
 	int err = 0;
 
@@ -357,6 +371,7 @@ static void uwcc_hwmon_cache_update_from_ec_byte(u16 addr, u8 raw)
 		struct uwcc_fan_rpm_seq *seq = &uwcc_fan_rpm_seq[idx];
 
 		now = ktime_get_boottime();
+		have_now = true;
 		if (seq->stage == 2 &&
 		    raw == seq->hi &&
 		    ktime_before(now, ktime_add_ms(seq->hi_time, UWCC_FAN_SEQ_MAX_MS))) {
@@ -396,11 +411,14 @@ static void uwcc_hwmon_cache_update_from_ec_byte(u16 addr, u8 raw)
 		return;
 	}
 
+	if (!have_now)
+		now = ktime_get_boottime();
+
 	spin_lock(&uwcc_cache_lock);
 	entry = &uwcc_hwmon_cache[slot];
 	entry->value = computed;
 	entry->err = err;
-	entry->last_read = ktime_get_boottime();
+	entry->last_read = now;
 	entry->valid = true;
 	spin_unlock(&uwcc_cache_lock);
 }
@@ -483,7 +501,7 @@ static int uwcc_ec_restore_fan_auto_locked(void)
 	int ret1, ret2;
 	unsigned int i;
 
-	if (!uwcc_acpi_handle || !uwcc_has_ecrr || !uwcc_has_ecrw)
+	if (!uwcc_acpi_handle || !uwcc_ecrr_handle || !uwcc_ecrw_handle)
 		return -ENODEV;
 
 	/*
@@ -1131,7 +1149,7 @@ int uwcc_acpi_smrw(u16 offset, u16 len, u8 *out_buf)
 	if (mutex_lock_interruptible(&uwcc_ec_lock))
 		return -ERESTARTSYS;
 
-	if (!uwcc_acpi_handle || !uwcc_has_smrw) {
+	if (!uwcc_acpi_handle || !uwcc_smrw_handle) {
 		mutex_unlock(&uwcc_ec_lock);
 		return -ENODEV;
 	}
@@ -1157,16 +1175,28 @@ int uwcc_acpi_smrw(u16 offset, u16 len, u8 *out_buf)
 	params.pointer = &arg;
 
 	for (pos = 0; pos < len; ) {
-		struct acpi_buffer output = { ACPI_ALLOCATE_BUFFER, NULL };
+		union {
+			union acpi_object obj;
+			u8 raw[sizeof(union acpi_object) + UWCC_SMRW_MAX_LEN];
+		} resp_buf;
+		struct acpi_buffer output = { sizeof(resp_buf), &resp_buf };
+		bool allocated = false;
 		union acpi_object *obj;
 		acpi_status status;
 		u16 cur_off = offset + pos;
 
 		uwcc_smrw_req_buf[1] = (u8)cur_off;
 
-		status = acpi_evaluate_object(uwcc_acpi_handle, "SMRW", &params, &output);
+		status = acpi_evaluate_object(uwcc_smrw_handle, NULL, &params, &output);
+		if (status == AE_BUFFER_OVERFLOW) {
+			output.length = ACPI_ALLOCATE_BUFFER;
+			output.pointer = NULL;
+			allocated = true;
+			status = acpi_evaluate_object(uwcc_smrw_handle, NULL, &params, &output);
+		}
 		if (ACPI_FAILURE(status) || !output.pointer) {
-			kfree(output.pointer);
+			if (allocated)
+				kfree(output.pointer);
 			ret = -EIO;
 			break;
 		}
@@ -1177,22 +1207,26 @@ int uwcc_acpi_smrw(u16 offset, u16 len, u8 *out_buf)
 			size_t chunk = min_t(size_t, 4U, (size_t)(len - pos));
 
 			memcpy(out_buf + pos, &dword, chunk);
-			kfree(output.pointer);
+			if (allocated)
+				kfree(output.pointer);
 			pos += (u16)chunk;
 		} else if (obj->type == ACPI_TYPE_BUFFER && obj->buffer.pointer) {
 			size_t copy_len = min_t(size_t, (size_t)(len - pos),
 						(size_t)obj->buffer.length);
 
 			if (copy_len == 0) {
-				kfree(output.pointer);
+				if (allocated)
+					kfree(output.pointer);
 				ret = -EPROTO;
 				break;
 			}
 			memcpy(out_buf + pos, obj->buffer.pointer, copy_len);
-			kfree(output.pointer);
+			if (allocated)
+				kfree(output.pointer);
 			pos += (u16)copy_len;
 		} else {
-			kfree(output.pointer);
+			if (allocated)
+				kfree(output.pointer);
 			ret = -EPROTO;
 			break;
 		}
@@ -1219,7 +1253,7 @@ int uwcc_acpi_pwup(u32 enable, u32 level)
 	if (mutex_lock_interruptible(&uwcc_ec_lock))
 		return -ERESTARTSYS;
 
-	if (!uwcc_acpi_handle || !uwcc_has_pwup) {
+	if (!uwcc_acpi_handle || !uwcc_pwup_handle) {
 		mutex_unlock(&uwcc_ec_lock);
 		return -ENODEV;
 	}
@@ -1231,7 +1265,7 @@ int uwcc_acpi_pwup(u32 enable, u32 level)
 	params.count = 1;
 	params.pointer = &arg;
 
-	status = acpi_evaluate_object(uwcc_acpi_handle, "PWUP", &params, NULL);
+	status = acpi_evaluate_object(uwcc_pwup_handle, NULL, &params, NULL);
 	if (ACPI_FAILURE(status))
 		ret = -EIO;
 
@@ -1243,21 +1277,18 @@ int uwcc_acpi_gpu_power(u32 op, u32 value)
 {
 	union acpi_object arg;
 	struct acpi_object_list params;
-	const char *method;
-	const bool *has_method;
+	const acpi_handle *method_handle;
 	acpi_status status;
 	int ret = 0;
 
 	if (op == UWCC_GPU_POWER_OP_BASE_TGP) {
 		if (value > UWCC_PWBT_MAX_WATTS)
 			return -EINVAL;
-		method = "PWBT";
-		has_method = &uwcc_has_pwbt;
+		method_handle = &uwcc_pwbt_handle;
 	} else if (op == UWCC_GPU_POWER_OP_DYNAMIC_BOOST) {
 		if (value > UWCC_PWDB_MAX_WATTS)
 			return -EINVAL;
-		method = "PWDB";
-		has_method = &uwcc_has_pwdb;
+		method_handle = &uwcc_pwdb_handle;
 	} else {
 		return -EINVAL;
 	}
@@ -1265,7 +1296,7 @@ int uwcc_acpi_gpu_power(u32 op, u32 value)
 	if (mutex_lock_interruptible(&uwcc_ec_lock))
 		return -ERESTARTSYS;
 
-	if (!uwcc_acpi_handle || !*has_method) {
+	if (!uwcc_acpi_handle || !*method_handle) {
 		mutex_unlock(&uwcc_ec_lock);
 		return -ENODEV;
 	}
@@ -1275,7 +1306,7 @@ int uwcc_acpi_gpu_power(u32 op, u32 value)
 	params.count = 1;
 	params.pointer = &arg;
 
-	status = acpi_evaluate_object(uwcc_acpi_handle, (char *)method, &params, NULL);
+	status = acpi_evaluate_object(*method_handle, NULL, &params, NULL);
 	if (ACPI_FAILURE(status))
 		ret = -EIO;
 
@@ -1297,7 +1328,7 @@ int uwcc_acpi_mux_get(u32 *out_active_gpu, u32 *out_boot_mode)
 	if (mutex_lock_interruptible(&uwcc_ec_lock))
 		return -ERESTARTSYS;
 
-	if (!uwcc_mux_handle || !uwcc_has_mux) {
+	if (!uwcc_mux_handle || !uwcc_mxds_handle || !uwcc_mxdm_handle) {
 		mutex_unlock(&uwcc_ec_lock);
 		return -ENODEV;
 	}
@@ -1307,13 +1338,13 @@ int uwcc_acpi_mux_get(u32 *out_active_gpu, u32 *out_boot_mode)
 	params.count = 1;
 	params.pointer = &arg;
 
-	status = acpi_evaluate_integer(uwcc_mux_handle, "MXDS", &params, &active_val);
+	status = acpi_evaluate_integer(uwcc_mxds_handle, NULL, &params, &active_val);
 	if (ACPI_FAILURE(status)) {
 		mutex_unlock(&uwcc_ec_lock);
 		return -EIO;
 	}
 
-	status = acpi_evaluate_integer(uwcc_mux_handle, "MXDM", &params, &mode_val);
+	status = acpi_evaluate_integer(uwcc_mxdm_handle, NULL, &params, &mode_val);
 	if (ACPI_FAILURE(status)) {
 		mutex_unlock(&uwcc_ec_lock);
 		return -EIO;
@@ -1339,7 +1370,7 @@ int uwcc_acpi_mux_set(u32 boot_mode)
 	if (mutex_lock_interruptible(&uwcc_ec_lock))
 		return -ERESTARTSYS;
 
-	if (!uwcc_mux_handle || !uwcc_has_mux) {
+	if (!uwcc_mux_handle || !uwcc_mxds_handle || !uwcc_mxdm_handle) {
 		mutex_unlock(&uwcc_ec_lock);
 		return -ENODEV;
 	}
@@ -1353,7 +1384,7 @@ int uwcc_acpi_mux_set(u32 boot_mode)
 	params.count = 1;
 	params.pointer = &arg;
 
-	status = acpi_evaluate_integer(uwcc_mux_handle, "MXDM", &params, &result);
+	status = acpi_evaluate_integer(uwcc_mxdm_handle, NULL, &params, &result);
 	if (ACPI_FAILURE(status)) {
 		mutex_unlock(&uwcc_ec_lock);
 		return -EIO;
@@ -1964,17 +1995,21 @@ static int uwcc_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
 		break;
 	}
 
-	spin_lock(&uwcc_cache_lock);
-	entry = &uwcc_hwmon_cache[slot];
 	if (!ret || ret == -ENODATA) {
+		ktime_t now = ktime_get_boottime();
+
+		spin_lock(&uwcc_cache_lock);
+		entry = &uwcc_hwmon_cache[slot];
 		entry->value = computed;
 		entry->err = ret;
-		entry->last_read = ktime_get_boottime();
+		entry->last_read = now;
 		entry->valid = true;
+		spin_unlock(&uwcc_cache_lock);
 	} else {
-		entry->valid = false;
+		spin_lock(&uwcc_cache_lock);
+		uwcc_hwmon_cache[slot].valid = false;
+		spin_unlock(&uwcc_cache_lock);
 	}
-	spin_unlock(&uwcc_cache_lock);
 
 	if (!ret)
 		*val = computed;
@@ -2040,7 +2075,7 @@ int uwcc_hwmon_register(void)
 	if (uwcc_hwmon_dev)
 		return 0;
 
-	if (!uwcc_acpi_handle || !uwcc_has_ecrr)
+	if (!uwcc_acpi_handle || !uwcc_ecrr_handle)
 		return -ENODEV;
 
 	adev = acpi_get_acpi_dev(uwcc_acpi_handle);
@@ -2224,46 +2259,61 @@ int uwcc_acpi_init(struct uwcc_acpi_caps *out_caps)
 	memset(uwcc_hwmon_cache, 0, sizeof(uwcc_hwmon_cache));
 	spin_unlock(&uwcc_cache_lock);
 	uwcc_acpi_handle = found;
-	uwcc_has_ecrr = acpi_has_method(found, "ECRR");
-	uwcc_has_ecrw = acpi_has_method(found, "ECRW");
-	uwcc_has_smrw = acpi_has_method(found, "SMRW");
-	uwcc_has_pwup = acpi_has_method(found, "PWUP");
-	uwcc_has_pwbt = acpi_has_method(found, "PWBT");
-	uwcc_has_pwdb = acpi_has_method(found, "PWDB");
+	uwcc_ecrr_handle = uwcc_resolve_method_handle(found, "ECRR");
+	uwcc_ecrw_handle = uwcc_resolve_method_handle(found, "ECRW");
+	uwcc_smrw_handle = uwcc_resolve_method_handle(found, "SMRW");
+	uwcc_pwup_handle = uwcc_resolve_method_handle(found, "PWUP");
+	uwcc_pwbt_handle = uwcc_resolve_method_handle(found, "PWBT");
+	uwcc_pwdb_handle = uwcc_resolve_method_handle(found, "PWDB");
 
-	if (!uwcc_has_ecrr) {
+	if (!uwcc_ecrr_handle) {
 		uwcc_acpi_handle = NULL;
+		uwcc_ecrw_handle = NULL;
+		uwcc_smrw_handle = NULL;
+		uwcc_pwup_handle = NULL;
+		uwcc_pwbt_handle = NULL;
+		uwcc_pwdb_handle = NULL;
 		mutex_unlock(&uwcc_ec_lock);
 		return -ENODEV;
 	}
 
 	flags |= UWCC_FLAG_HAS_EC | UWCC_FLAG_HAS_DEADMAN;
-	if (uwcc_has_smrw)
+	if (uwcc_smrw_handle)
 		flags |= UWCC_FLAG_HAS_SMRW;
-	if (uwcc_has_pwup)
+	if (uwcc_pwup_handle)
 		flags |= UWCC_FLAG_HAS_PWUP;
-	if (uwcc_has_pwbt)
+	if (uwcc_pwbt_handle)
 		flags |= UWCC_FLAG_HAS_PWBT;
-	if (uwcc_has_pwdb)
+	if (uwcc_pwdb_handle)
 		flags |= UWCC_FLAG_HAS_PWDB;
-	if (uwcc_has_pwbt || uwcc_has_pwdb)
+	if (uwcc_pwbt_handle || uwcc_pwdb_handle)
 		flags |= UWCC_FLAG_GPU_POWER_EIGHTH_WATTS;
 
 	/* Discover NVIDIA DDS / Parade PS8461E MUX device (MXDS + MXDM) */
 	uwcc_mux_handle = NULL;
-	uwcc_has_mux = false;
-	if (ACPI_SUCCESS(acpi_get_handle(NULL, "\\_SB.PC00.RP09.PXSX.LCD0", &uwcc_mux_handle)) &&
-	    acpi_has_method(uwcc_mux_handle, "MXDS") &&
-	    acpi_has_method(uwcc_mux_handle, "MXDM")) {
-		uwcc_has_mux = true;
-	} else {
+	uwcc_mxds_handle = NULL;
+	uwcc_mxdm_handle = NULL;
+	if (ACPI_SUCCESS(acpi_get_handle(NULL, "\\_SB.PC00.RP09.PXSX.LCD0", &uwcc_mux_handle))) {
+		uwcc_mxds_handle = uwcc_resolve_method_handle(uwcc_mux_handle, "MXDS");
+		uwcc_mxdm_handle = uwcc_resolve_method_handle(uwcc_mux_handle, "MXDM");
+	}
+	if (!uwcc_mxds_handle || !uwcc_mxdm_handle) {
 		uwcc_mux_handle = NULL;
+		uwcc_mxds_handle = NULL;
+		uwcc_mxdm_handle = NULL;
 		acpi_walk_namespace(ACPI_TYPE_DEVICE, ACPI_ROOT_OBJECT, 8,
 				    uwcc_find_mux_cb, NULL, &uwcc_mux_handle, NULL);
-		if (uwcc_mux_handle)
-			uwcc_has_mux = true;
+		if (uwcc_mux_handle) {
+			uwcc_mxds_handle = uwcc_resolve_method_handle(uwcc_mux_handle, "MXDS");
+			uwcc_mxdm_handle = uwcc_resolve_method_handle(uwcc_mux_handle, "MXDM");
+			if (!uwcc_mxds_handle || !uwcc_mxdm_handle) {
+				uwcc_mux_handle = NULL;
+				uwcc_mxds_handle = NULL;
+				uwcc_mxdm_handle = NULL;
+			}
+		}
 	}
-	if (uwcc_has_mux)
+	if (uwcc_mux_handle && uwcc_mxds_handle && uwcc_mxdm_handle)
 		flags |= UWCC_FLAG_HAS_MUX;
 
 	if (uwcc_ec_read_locked(UWCC_EC_REG_PROJECT_ID, &proj) == 0)
@@ -2324,14 +2374,15 @@ err_unwind:
 	memset(uwcc_hwmon_cache, 0, sizeof(uwcc_hwmon_cache));
 	spin_unlock(&uwcc_cache_lock);
 	uwcc_acpi_handle = NULL;
-	uwcc_has_ecrr = false;
-	uwcc_has_ecrw = false;
-	uwcc_has_smrw = false;
-	uwcc_has_pwup = false;
-	uwcc_has_pwbt = false;
-	uwcc_has_pwdb = false;
+	uwcc_ecrr_handle = NULL;
+	uwcc_ecrw_handle = NULL;
+	uwcc_smrw_handle = NULL;
+	uwcc_pwup_handle = NULL;
+	uwcc_pwbt_handle = NULL;
+	uwcc_pwdb_handle = NULL;
 	uwcc_mux_handle = NULL;
-	uwcc_has_mux = false;
+	uwcc_mxds_handle = NULL;
+	uwcc_mxdm_handle = NULL;
 	mutex_unlock(&uwcc_ec_lock);
 	return ret;
 }
@@ -2384,14 +2435,15 @@ void uwcc_acpi_exit(void)
 	memset(uwcc_hwmon_cache, 0, sizeof(uwcc_hwmon_cache));
 	spin_unlock(&uwcc_cache_lock);
 	uwcc_acpi_handle = NULL;
-	uwcc_has_ecrr = false;
-	uwcc_has_ecrw = false;
-	uwcc_has_smrw = false;
-	uwcc_has_pwup = false;
-	uwcc_has_pwbt = false;
-	uwcc_has_pwdb = false;
+	uwcc_ecrr_handle = NULL;
+	uwcc_ecrw_handle = NULL;
+	uwcc_smrw_handle = NULL;
+	uwcc_pwup_handle = NULL;
+	uwcc_pwbt_handle = NULL;
+	uwcc_pwdb_handle = NULL;
 	uwcc_mux_handle = NULL;
-	uwcc_has_mux = false;
+	uwcc_mxds_handle = NULL;
+	uwcc_mxdm_handle = NULL;
 	mutex_unlock(&uwcc_ec_lock);
 
 	atomic_set(&uwcc_fan_writers, 0);

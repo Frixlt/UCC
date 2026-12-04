@@ -484,7 +484,7 @@ pub fn sha256_file(path: &Path) -> Result<String, ManifestError> {
 
 fn sha256_reader(reader: &mut impl Read, path: &Path) -> Result<String, ManifestError> {
     let mut hasher = Sha256::new();
-    let mut buf = [0u8; 8192];
+    let mut buf = vec![0u8; 64 * 1024];
     let mut total_read = 0u64;
     loop {
         let n = reader.read(&mut buf).map_err(|e| ManifestError::IoError {
@@ -558,12 +558,11 @@ impl Sha256 {
                 self.buf_len = 0;
             }
         }
-        while input.len() >= 64 {
-            let mut block = [0u8; 64];
-            block.copy_from_slice(&input[..64]);
-            self.compress(&block);
-            input = &input[64..];
+        let (blocks, remainder) = input.as_chunks::<64>();
+        for block in blocks {
+            self.compress(block);
         }
+        input = remainder;
         if !input.is_empty() {
             self.buf[..input.len()].copy_from_slice(input);
             self.buf_len = input.len();

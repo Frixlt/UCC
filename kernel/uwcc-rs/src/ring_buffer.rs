@@ -6,6 +6,8 @@
 
 /// Fixed capacity of the WMI event ring buffer (matches `UWCC_WMI_RING_CAPACITY`).
 pub(crate) const WMI_RING_CAPACITY: usize = 64;
+const _: () = assert!(WMI_RING_CAPACITY.is_power_of_two());
+const WMI_RING_MASK: usize = WMI_RING_CAPACITY - 1;
 
 /// Binary-compatible representation of `struct uwcc_wmi_event` from `uapi/uwcc.h`.
 #[repr(C)]
@@ -77,7 +79,7 @@ impl WmiRingBuffer {
             self.len += 1;
         }
 
-        let slot = (self.write_seq % (WMI_RING_CAPACITY as u64)) as usize;
+        let slot = (self.write_seq as usize) & WMI_RING_MASK;
         self.entries[slot] = event;
         self.write_seq = self.write_seq.wrapping_add(1);
         no_drop
@@ -100,7 +102,7 @@ impl WmiRingBuffer {
             (read_seq, 0)
         };
 
-        let slot = (effective_seq % (WMI_RING_CAPACITY as u64)) as usize;
+        let slot = (effective_seq as usize) & WMI_RING_MASK;
         Some((self.entries[slot], effective_seq + 1, skipped))
     }
 
@@ -118,7 +120,7 @@ impl WmiRingBuffer {
         }
 
         let oldest = self.oldest_seq();
-        let slot = (oldest % (WMI_RING_CAPACITY as u64)) as usize;
+        let slot = (oldest as usize) & WMI_RING_MASK;
         let event = self.entries[slot];
         self.len -= 1;
         Some(event)

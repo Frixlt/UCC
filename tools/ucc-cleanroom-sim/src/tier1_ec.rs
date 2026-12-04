@@ -13,7 +13,7 @@ use crate::it5571::{
 };
 use crate::tier0_ec::{
     stock_auto_duty_raw, validate_charge_end_pct, EcChargeMode, EcChargingState, EcFanControlMode,
-    EcModelError, EcObservableState, EcPerfMode, EcPowerLimits, RamFanChannelTable, RamFanTable,
+    EcModelError, EcObservableState, EcPerfMode, EcPowerLimits, RamFanTable,
     DEFAULT_THERMAL_OVERRIDE_C, DEFAULT_THERMAL_RELEASE_C, EC_FAN_DUTY_MAX_RAW, EC_WMI_SAFETY_CODE,
     RAMFAN_TABLE_POINTS,
 };
@@ -191,6 +191,7 @@ pub struct Tier1EcModel {
     last_cpu_temp_c: u8,
     last_gpu_temp_c: u8,
     last_boot_ns: Option<u64>,
+    ramfan_table: RamFanTable,
     ramfan_cpu_step: usize,
     ramfan_gpu_step: usize,
     pending_ramfan_magic_0: bool,
@@ -230,6 +231,7 @@ impl Tier1EcModel {
             last_cpu_temp_c: 0,
             last_gpu_temp_c: 0,
             last_boot_ns: None,
+            ramfan_table: RamFanTable::default(),
             ramfan_cpu_step: 0,
             ramfan_gpu_step: 0,
             pending_ramfan_magic_0: false,
@@ -396,18 +398,24 @@ impl Tier1EcModel {
             && !is_factory_magic
             && (ec_reg::RAMFAN_CPU_UP_BASE..=ec_reg::RAMFAN_END).contains(&addr)
         {
-            let mut candidate = self.read_ramfan_table_from_xram();
             let off = usize::from(addr - ec_reg::RAMFAN_CPU_UP_BASE);
-            match off {
-                0..=15 => candidate.cpu.up_temp_c[off] = effective_next,
-                16..=31 => candidate.cpu.down_temp_c[off - 16] = effective_next,
-                32..=47 => candidate.cpu.duty_raw[off - 32] = effective_next,
-                48..=63 => candidate.gpu.up_temp_c[off - 48] = effective_next,
-                64..=79 => candidate.gpu.down_temp_c[off - 64] = effective_next,
-                80..=95 => candidate.gpu.duty_raw[off - 80] = effective_next,
-                _ => {}
+            if off < 48 {
+                let mut channel = self.ramfan_table.cpu.clone();
+                match off {
+                    0..=15 => channel.up_temp_c[off] = effective_next,
+                    16..=31 => channel.down_temp_c[off - 16] = effective_next,
+                    _ => channel.duty_raw[off - 32] = effective_next,
+                }
+                channel.validate()?;
+            } else {
+                let mut channel = self.ramfan_table.gpu.clone();
+                match off {
+                    48..=63 => channel.up_temp_c[off - 48] = effective_next,
+                    64..=79 => channel.down_temp_c[off - 64] = effective_next,
+                    _ => channel.duty_raw[off - 80] = effective_next,
+                }
+                channel.validate()?;
             }
-            candidate.validate()?;
         }
 
         // Validate full RamFan table before allowing host to latch 0x07C6 BIT(2).
@@ -415,7 +423,7 @@ impl Tier1EcModel {
             && !self.thermal_override_active
             && (effective_next & ec_bits::RAMFAN_LATCH_BIT) != 0
         {
-            self.read_ramfan_table_from_xram().validate()?;
+            self.ramfan_table.validate()?;
         }
 
         if addr == ec_reg::RAMFAN_FACTORY_MAGIC_0 {
@@ -428,6 +436,18 @@ impl Tier1EcModel {
                 .xram
                 .write(addr, effective_next)
                 .map_err(|_| EcModelError::XramOutOfBounds { addr })?;
+            if (ec_reg::RAMFAN_CPU_UP_BASE..=ec_reg::RAMFAN_END).contains(&addr) {
+                let off = usize::from(addr - ec_reg::RAMFAN_CPU_UP_BASE);
+                match off {
+                    0..=15 => self.ramfan_table.cpu.up_temp_c[off] = effective_next,
+                    16..=31 => self.ramfan_table.cpu.down_temp_c[off - 16] = effective_next,
+                    32..=47 => self.ramfan_table.cpu.duty_raw[off - 32] = effective_next,
+                    48..=63 => self.ramfan_table.gpu.up_temp_c[off - 48] = effective_next,
+                    64..=79 => self.ramfan_table.gpu.down_temp_c[off - 64] = effective_next,
+                    80..=95 => self.ramfan_table.gpu.duty_raw[off - 80] = effective_next,
+                    _ => {}
+                }
+            }
         }
         self.last_boot_ns = Some(boot_ns);
 
@@ -506,7 +526,7 @@ impl Tier1EcModel {
             }
             if ramfan_latched {
                 let (target_cpu, target_gpu) = self.compute_current_fan_targets();
-                events.extend(self.apply_fan_duties(target_cpu, target_gpu, boot_ns));
+                self.apply_fan_duties_into(target_cpu, target_gpu, boot_ns, &mut events);
             }
         } else {
             match addr {
@@ -551,21 +571,21 @@ impl Tier1EcModel {
                         self.ramfan_gpu_step = 0;
                     }
                     let (target_cpu, target_gpu) = self.compute_current_fan_targets();
-                    events.extend(self.apply_fan_duties(target_cpu, target_gpu, boot_ns));
+                    self.apply_fan_duties_into(target_cpu, target_gpu, boot_ns, &mut events);
                 }
                 ec_reg::OEM_BYTE5 if ramfan_latched => {
                     let (target_cpu, target_gpu) = self.compute_current_fan_targets();
-                    events.extend(self.apply_fan_duties(target_cpu, target_gpu, boot_ns));
+                    self.apply_fan_duties_into(target_cpu, target_gpu, boot_ns, &mut events);
                 }
                 ec_reg::RAMFAN_CPU_UP_BASE..=ec_reg::RAMFAN_END if ramfan_latched => {
                     let (target_cpu, target_gpu) = self.compute_current_fan_targets();
-                    events.extend(self.apply_fan_duties(target_cpu, target_gpu, boot_ns));
+                    self.apply_fan_duties_into(target_cpu, target_gpu, boot_ns, &mut events);
                 }
                 XRAM_REG_FAN_TARGET_DUTY => {
                     self.manual_cpu_duty_raw = effective_next;
                     self.manual_gpu_duty_raw = effective_next;
                     let (target_cpu, target_gpu) = self.compute_current_fan_targets();
-                    events.extend(self.apply_fan_duties(target_cpu, target_gpu, boot_ns));
+                    self.apply_fan_duties_into(target_cpu, target_gpu, boot_ns, &mut events);
                 }
                 _ => {}
             }
@@ -603,15 +623,45 @@ impl Tier1EcModel {
         }
         // Assert UFME (0x0751 BIT(7)) before clearing RamFan latch (0x07C6 BIT(2)) so
         // RamFan15 -> Manual never transiently bounces through Auto duties.
-        let fm = self.read_reg_unchecked(ec_reg::FAN_MANUAL_MODE);
-        let mut evs =
-            self.write_host_reg(ec_reg::FAN_MANUAL_MODE, fm | ec_bits::FAN_UFME_BIT, boot_ns)?;
-        let ap6 = self.read_reg_unchecked(ec_reg::AP_OEM_6);
-        evs.extend(self.write_host_reg(
-            ec_reg::AP_OEM_6,
-            ap6 & !ec_bits::RAMFAN_LATCH_BIT,
-            boot_ns,
-        )?);
+        let mut evs = Vec::new();
+        let fm_cur = self.read_reg_unchecked(ec_reg::FAN_MANUAL_MODE);
+        let fm_next = apply_rmw(
+            fm_cur,
+            ec_bits::FAN_MANUAL_MASK,
+            0,
+            fm_cur | ec_bits::FAN_UFME_BIT,
+        );
+        if fm_next != fm_cur {
+            let _ = self.xram.write(ec_reg::FAN_MANUAL_MODE, fm_next);
+            evs.push(TimestampedActuatorEvent {
+                boot_ns,
+                change: ActuatorChange::XramWrite {
+                    addr: ec_reg::FAN_MANUAL_MODE,
+                    old_value: fm_cur,
+                    new_value: fm_next,
+                },
+            });
+        }
+        let (target_cpu, target_gpu) = self.compute_current_fan_targets();
+        self.apply_fan_duties_into(target_cpu, target_gpu, boot_ns, &mut evs);
+        let ap6_cur = self.read_reg_unchecked(ec_reg::AP_OEM_6);
+        let ap6_next = apply_rmw(
+            ap6_cur,
+            ec_bits::AP_OEM_6_MASK,
+            0,
+            ap6_cur & !ec_bits::RAMFAN_LATCH_BIT,
+        );
+        if ap6_next != ap6_cur {
+            let _ = self.xram.write(ec_reg::AP_OEM_6, ap6_next);
+            evs.push(TimestampedActuatorEvent {
+                boot_ns,
+                change: ActuatorChange::XramWrite {
+                    addr: ec_reg::AP_OEM_6,
+                    old_value: ap6_cur,
+                    new_value: ap6_next,
+                },
+            });
+        }
         Ok(evs)
     }
 
@@ -660,7 +710,8 @@ impl Tier1EcModel {
             });
         }
 
-        evs.extend(self.step_thermal(boot_ns, cpu_temp_c, gpu_temp_c)?);
+        self.last_boot_ns = Some(boot_ns);
+        self.step_thermal_into(boot_ns, cpu_temp_c, gpu_temp_c, &mut evs);
         Ok(evs)
     }
 
@@ -824,12 +875,23 @@ impl Tier1EcModel {
         gpu_temp_c: u8,
     ) -> Result<Vec<TimestampedActuatorEvent>, EcModelError> {
         self.check_boot_ns(boot_ns)?;
+        let mut events = Vec::new();
+        self.step_thermal_into(boot_ns, cpu_temp_c, gpu_temp_c, &mut events);
+        Ok(events)
+    }
+
+    fn step_thermal_into(
+        &mut self,
+        boot_ns: u64,
+        cpu_temp_c: u8,
+        gpu_temp_c: u8,
+        events: &mut Vec<TimestampedActuatorEvent>,
+    ) {
         self.last_cpu_temp_c = cpu_temp_c;
         self.last_gpu_temp_c = gpu_temp_c;
         let _ = self.xram.write(ec_reg::CPU_TEMP_C, cpu_temp_c);
         let _ = self.xram.write(ec_reg::GPU_TEMP_C, gpu_temp_c);
 
-        let mut events = Vec::new();
         let max_temp = cpu_temp_c.max(gpu_temp_c);
         let watchdog_enabled =
             (self.read_reg_unchecked(ec_reg::OEM_BYTE5) & ec_bits::OEM_BYTE5_FORCE_CLEAR) == 0;
@@ -846,7 +908,14 @@ impl Tier1EcModel {
             let _ = self
                 .xram
                 .write(ec_reg::AP_OEM_6, ap6 & !ec_bits::RAMFAN_LATCH_BIT);
-            events.extend(self.apply_fan_duties(EC_FAN_DUTY_MAX_RAW, EC_FAN_DUTY_MAX_RAW, boot_ns));
+            if newly_engaged {
+                events.reserve(
+                    usize::from(self.applied_cpu_duty_raw != EC_FAN_DUTY_MAX_RAW)
+                        + usize::from(self.applied_gpu_duty_raw != EC_FAN_DUTY_MAX_RAW)
+                        + 1,
+                );
+            }
+            self.apply_fan_duties_into(EC_FAN_DUTY_MAX_RAW, EC_FAN_DUTY_MAX_RAW, boot_ns, events);
             if newly_engaged {
                 let _ = self.xram.write(XRAM_REG_WMI_EVENT_CODE, EC_WMI_SAFETY_CODE);
                 events.push(TimestampedActuatorEvent {
@@ -856,7 +925,7 @@ impl Tier1EcModel {
                     },
                 });
             }
-            return Ok(events);
+            return;
         }
 
         if self.thermal_override_active && max_temp <= self.thermal_release_c {
@@ -868,8 +937,7 @@ impl Tier1EcModel {
         }
 
         let (target_cpu, target_gpu) = self.compute_current_fan_targets();
-        events.extend(self.apply_fan_duties(target_cpu, target_gpu, boot_ns));
-        Ok(events)
+        self.apply_fan_duties_into(target_cpu, target_gpu, boot_ns, events);
     }
 
     /// Extracts canonical [`EcObservableState`] directly from XRAM + latched state.
@@ -976,21 +1044,19 @@ impl Tier1EcModel {
             }
             EcFanControlMode::Manual => (self.manual_cpu_duty_raw, self.manual_gpu_duty_raw),
             EcFanControlMode::RamFan15 => {
-                let table = self.read_ramfan_table_from_xram();
                 let split =
                     (self.read_reg_unchecked(ec_reg::OEM_BYTE5) & ec_bits::SPLIT_TABLES_BIT) != 0;
-                let (cpu_step, cpu_duty) = table
+                let (cpu_step, cpu_duty) = self
+                    .ramfan_table
                     .cpu
                     .evaluate(self.last_cpu_temp_c, self.ramfan_cpu_step);
                 self.ramfan_cpu_step = cpu_step;
-                let gpu_in = if split {
-                    self.last_gpu_temp_c
-                } else {
-                    self.last_cpu_temp_c
-                };
-                let (gpu_step, gpu_duty) = table.gpu.evaluate(gpu_in, self.ramfan_gpu_step);
-                self.ramfan_gpu_step = gpu_step;
                 if split {
+                    let (gpu_step, gpu_duty) = self
+                        .ramfan_table
+                        .gpu
+                        .evaluate(self.last_gpu_temp_c, self.ramfan_gpu_step);
+                    self.ramfan_gpu_step = gpu_step;
                     (cpu_duty, gpu_duty)
                 } else {
                     (cpu_duty, cpu_duty)
@@ -1037,39 +1103,17 @@ impl Tier1EcModel {
         self.write_ramfan_slice(ec_reg::RAMFAN_GPU_UP_BASE, &table.gpu.up_temp_c)?;
         self.write_ramfan_slice(ec_reg::RAMFAN_GPU_DOWN_BASE, &table.gpu.down_temp_c)?;
         self.write_ramfan_slice(ec_reg::RAMFAN_GPU_DUTY_BASE, &table.gpu.duty_raw)?;
+        self.ramfan_table = table.clone();
         Ok(())
     }
 
-    fn read_ramfan_slice(&self, base: u16) -> [u8; RAMFAN_TABLE_POINTS] {
-        std::array::from_fn(|i| {
-            let off = u16::try_from(i).unwrap_or(u16::MAX);
-            let addr = base.saturating_add(off);
-            self.read_reg_unchecked(addr)
-        })
-    }
-
-    fn read_ramfan_table_from_xram(&self) -> RamFanTable {
-        RamFanTable {
-            cpu: RamFanChannelTable {
-                up_temp_c: self.read_ramfan_slice(ec_reg::RAMFAN_CPU_UP_BASE),
-                down_temp_c: self.read_ramfan_slice(ec_reg::RAMFAN_CPU_DOWN_BASE),
-                duty_raw: self.read_ramfan_slice(ec_reg::RAMFAN_CPU_DUTY_BASE),
-            },
-            gpu: RamFanChannelTable {
-                up_temp_c: self.read_ramfan_slice(ec_reg::RAMFAN_GPU_UP_BASE),
-                down_temp_c: self.read_ramfan_slice(ec_reg::RAMFAN_GPU_DOWN_BASE),
-                duty_raw: self.read_ramfan_slice(ec_reg::RAMFAN_GPU_DUTY_BASE),
-            },
-        }
-    }
-
-    fn apply_fan_duties(
+    fn apply_fan_duties_into(
         &mut self,
         cpu_duty_raw: u8,
         gpu_duty_raw: u8,
         boot_ns: u64,
-    ) -> Vec<TimestampedActuatorEvent> {
-        let mut events = Vec::new();
+        events: &mut Vec<TimestampedActuatorEvent>,
+    ) {
         if self.applied_cpu_duty_raw != cpu_duty_raw {
             self.applied_cpu_duty_raw = cpu_duty_raw;
             let _ = self.xram.write(XRAM_REG_FAN_APPLIED_DUTY, cpu_duty_raw);
@@ -1093,7 +1137,6 @@ impl Tier1EcModel {
                 },
             });
         }
-        events
     }
 }
 

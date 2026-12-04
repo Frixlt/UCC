@@ -46,16 +46,35 @@ pub(crate) const fn is_valid_ec_read_addr(addr: u16) -> bool {
     super::validation_gen::is_valid_ec_read_addr_gen(addr)
 }
 
+/// Compile-time O(1) lookup table for page `0x07xx` EC write masks, derived directly from SSOT.
+const PAGE_07_WRITE_MASK: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        table[i] = super::validation_gen::ec_write_mask_gen(0x0700 | (i as u16));
+        i += 1;
+    }
+    table
+};
+
 /// Returns `true` if `addr` is on the explicit allowlist of safe writable EC registers.
 #[inline]
 pub(crate) const fn is_valid_ec_write_addr(addr: u16) -> bool {
-    super::validation_gen::is_valid_ec_write_addr_gen(addr)
+    if (addr & 0xFF00) == 0x0700 {
+        PAGE_07_WRITE_MASK[(addr & 0x00FF) as usize] != 0
+    } else {
+        super::validation_gen::is_valid_ec_write_addr_gen(addr)
+    }
 }
 
 /// Returns the permitted write bitmask for `addr` (delegated to SSOT `validation_gen`).
 #[inline]
 pub(crate) const fn ec_write_mask(addr: u16) -> u8 {
-    super::validation_gen::ec_write_mask_gen(addr)
+    if (addr & 0xFF00) == 0x0700 {
+        PAGE_07_WRITE_MASK[(addr & 0x00FF) as usize]
+    } else {
+        super::validation_gen::ec_write_mask_gen(addr)
+    }
 }
 
 /// Returns the unconditional force-clear bitmask for `addr` (delegated to SSOT `validation_gen`).
@@ -71,6 +90,7 @@ pub(crate) const fn apply_ec_rmw(cur: u8, write_mask: u8, force_clear_mask: u8, 
 }
 
 /// Validates an `UWCC_IOC_EC_READ` request.
+#[inline]
 pub(crate) const fn validate_ec_read(addr: u16, pad: u8) -> Result<(), ValidationError> {
     if pad != 0 {
         return Err(ValidationError::InvalidArgument);
@@ -85,6 +105,7 @@ pub(crate) const fn validate_ec_read(addr: u16, pad: u8) -> Result<(), Validatio
 ///
 /// Enforces both file descriptor write permission (`FMODE_WRITE`) and
 /// `CAP_SYS_ADMIN` before checking the explicit EC write allowlist.
+#[inline]
 pub(crate) const fn validate_ec_write(
     addr: u16,
     pad: u8,
@@ -109,6 +130,7 @@ pub(crate) const fn validate_ec_write(
 /// Validates hardware value bounds for EC writes after address/permission checks.
 ///
 /// Rejects raw duty values `> 200` on direct IT5571 `DCR2`/`DCR7` (`0x1804`/`0x1809`, `CTR = 200`).
+#[inline]
 pub(crate) const fn validate_ec_write_value(addr: u16, val: u8) -> Result<(), ValidationError> {
     match addr {
         0x07A6 if (val & 0x30) == 0x30 => Err(ValidationError::InvalidArgument),
@@ -121,6 +143,7 @@ pub(crate) const fn validate_ec_write_value(addr: u16, val: u8) -> Result<(), Va
 }
 
 /// Validates an `UWCC_IOC_SMRW` table read request.
+#[inline]
 pub(crate) const fn validate_smrw(offset: u16, len: u16) -> Result<(), ValidationError> {
     if len == 0 || len > UWCC_SMRW_MAX_LEN {
         return Err(ValidationError::InvalidLength);
@@ -132,6 +155,7 @@ pub(crate) const fn validate_smrw(offset: u16, len: u16) -> Result<(), Validatio
 }
 
 /// Validates an `UWCC_IOC_PWUP` liquid-cooler power boost request.
+#[inline]
 pub(crate) const fn validate_pwup(
     enable: u32,
     level: u32,
@@ -151,6 +175,7 @@ pub(crate) const fn validate_pwup(
 }
 
 /// Validates an `UWCC_IOC_GPU_POWER` (`PWBT` / `PWDB`) request.
+#[inline]
 pub(crate) const fn validate_gpu_power(
     op: u32,
     value: u32,
@@ -170,6 +195,7 @@ pub(crate) const fn validate_gpu_power(
 /// Validates an `UWCC_IOC_MUX_SET` (`MXDM`) request.
 ///
 /// Requires `active_gpu == 0` so callers only request reboot-safe BIOS mode changes (`1..=4`).
+#[inline]
 pub(crate) const fn validate_mux_set(
     active_gpu: u32,
     boot_mode: u32,

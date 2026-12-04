@@ -774,15 +774,15 @@ impl Tier0EcModel {
         }
         self.last_boot_ns = Some(boot_ns);
         self.lc_connected = connected;
-        let mut events = Vec::new();
         if self.pwup_level != pwup_level {
             self.pwup_level = pwup_level;
-            events.push(TimestampedActuatorEvent {
+            Ok(vec![TimestampedActuatorEvent {
                 boot_ns,
                 change: ActuatorChange::PowerLevel { level: pwup_level },
-            });
+            }])
+        } else {
+            Ok(Vec::new())
         }
-        Ok(events)
     }
 
     /// Attempts to toggle thermal watchdog; hardware enforces it stays enabled (`0x07C5 BIT(4)` clear).
@@ -805,7 +805,6 @@ impl Tier0EcModel {
         self.last_cpu_temp_c = cpu_temp_c;
         self.last_gpu_temp_c = gpu_temp_c;
 
-        let mut events = Vec::new();
         let max_temp = cpu_temp_c.max(gpu_temp_c);
 
         if self.thermal_watchdog_enabled && max_temp >= self.thermal_override_c {
@@ -813,7 +812,20 @@ impl Tier0EcModel {
             self.thermal_override_active = true;
             self.fan_mode = EcFanControlMode::Auto;
             self.fan_boost = true;
-            events.extend(self.apply_fan_duties(EC_FAN_DUTY_MAX_RAW, EC_FAN_DUTY_MAX_RAW, boot_ns));
+            let cap = usize::from(self.applied_cpu_duty_raw != EC_FAN_DUTY_MAX_RAW)
+                + usize::from(self.applied_gpu_duty_raw != EC_FAN_DUTY_MAX_RAW)
+                + usize::from(newly_engaged);
+            let mut events = if cap == 0 {
+                Vec::new()
+            } else {
+                Vec::with_capacity(cap)
+            };
+            self.apply_fan_duties_into(
+                EC_FAN_DUTY_MAX_RAW,
+                EC_FAN_DUTY_MAX_RAW,
+                boot_ns,
+                &mut events,
+            );
             if newly_engaged {
                 events.push(TimestampedActuatorEvent {
                     boot_ns,
@@ -831,8 +843,7 @@ impl Tier0EcModel {
         }
 
         let (target_cpu, target_gpu) = self.compute_current_fan_targets();
-        events.extend(self.apply_fan_duties(target_cpu, target_gpu, boot_ns));
-        Ok(events)
+        Ok(self.apply_fan_duties(target_cpu, target_gpu, boot_ns))
     }
 
     fn validate_boot_ns(&self, boot_ns: u64) -> Result<(), EcModelError> {
@@ -870,17 +881,12 @@ impl Tier0EcModel {
                     .cpu
                     .evaluate(self.last_cpu_temp_c, self.ramfan_cpu_step);
                 self.ramfan_cpu_step = cpu_step;
-                let gpu_input = if self.split_tables {
-                    self.last_gpu_temp_c
-                } else {
-                    self.last_cpu_temp_c
-                };
-                let (gpu_step, gpu_duty) = self
-                    .ramfan_table
-                    .gpu
-                    .evaluate(gpu_input, self.ramfan_gpu_step);
-                self.ramfan_gpu_step = gpu_step;
                 if self.split_tables {
+                    let (gpu_step, gpu_duty) = self
+                        .ramfan_table
+                        .gpu
+                        .evaluate(self.last_gpu_temp_c, self.ramfan_gpu_step);
+                    self.ramfan_gpu_step = gpu_step;
                     (cpu_duty, gpu_duty)
                 } else {
                     (cpu_duty, cpu_duty)
@@ -900,7 +906,23 @@ impl Tier0EcModel {
         gpu_duty_raw: u8,
         boot_ns: u64,
     ) -> Vec<TimestampedActuatorEvent> {
-        let mut events = Vec::new();
+        let cap = usize::from(self.applied_cpu_duty_raw != cpu_duty_raw)
+            + usize::from(self.applied_gpu_duty_raw != gpu_duty_raw);
+        if cap == 0 {
+            return Vec::new();
+        }
+        let mut events = Vec::with_capacity(cap);
+        self.apply_fan_duties_into(cpu_duty_raw, gpu_duty_raw, boot_ns, &mut events);
+        events
+    }
+
+    fn apply_fan_duties_into(
+        &mut self,
+        cpu_duty_raw: u8,
+        gpu_duty_raw: u8,
+        boot_ns: u64,
+        events: &mut Vec<TimestampedActuatorEvent>,
+    ) {
         if self.applied_cpu_duty_raw != cpu_duty_raw {
             self.applied_cpu_duty_raw = cpu_duty_raw;
             events.push(TimestampedActuatorEvent {
@@ -921,7 +943,6 @@ impl Tier0EcModel {
                 },
             });
         }
-        events
     }
 }
 
