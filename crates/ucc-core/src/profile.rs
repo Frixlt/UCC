@@ -623,11 +623,9 @@ impl<'de> Deserialize<'de> for UccProfile {
             charging.end_threshold = end;
         }
         let mut keyboard = wire.keyboard;
-        if keyboard.keyboard_profile_id.is_empty() {
-            if let Some(ref sel) = wire.selected_keyboard_profile {
-                if !sel.is_empty() {
-                    keyboard.keyboard_profile_id = sel.clone();
-                }
+        if let Some(ref sel) = wire.selected_keyboard_profile {
+            if !sel.is_empty() {
+                keyboard.keyboard_profile_id = sel.clone();
             }
         }
         Ok(Self {

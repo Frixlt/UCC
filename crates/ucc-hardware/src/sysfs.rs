@@ -226,17 +226,13 @@ impl SysfsRoot {
             }
         }
         let mut buf = [0u8; 32];
-        let fd_path = Self::format_proc_fd_path(fd, &mut buf);
+        let fd_len = Self::format_proc_fd_path(fd, &mut buf).as_os_str().len();
         let mut link_buf = [0u8; 512];
         // SAFETY: `buf` is NUL-terminated (`format_proc_fd_path` writes at most 25 bytes into a
         // zero-initialized 32-byte array) and `link_buf` is a valid writable 512-byte buffer.
         let n = unsafe {
             libc::readlink(
-                fd_path
-                    .as_os_str()
-                    .as_bytes()
-                    .as_ptr()
-                    .cast::<libc::c_char>(),
+                buf.as_ptr().cast::<libc::c_char>(),
                 link_buf.as_mut_ptr().cast::<libc::c_char>(),
                 link_buf.len(),
             )
@@ -249,7 +245,7 @@ impl SysfsRoot {
         let proc_link: &Path = if n < link_buf.len() {
             Path::new(OsStr::from_bytes(&link_buf[..n]))
         } else {
-            fallback_link = fs::read_link(fd_path)?;
+            fallback_link = fs::read_link(Path::new(std::ffi::OsStr::from_bytes(&buf[..fd_len])))?;
             fallback_link.as_path()
         };
         if self.is_production {

@@ -580,7 +580,7 @@ impl Drop for RamFanController {
             return;
         }
         if state.custom_active {
-            let _ = self.rmw_ec_bits(reg::AP_OEM_6, 0, flags::ENABLE_UNIVERSAL_FAN_CTRL);
+            let _ = self.rmw_ec_bits(reg::AP_OEM_6, 0, flags::ENABLE_UNIVERSAL_FAN_CTRL | 0x03);
             state.custom_active = false;
         }
         if state.fan_boost {

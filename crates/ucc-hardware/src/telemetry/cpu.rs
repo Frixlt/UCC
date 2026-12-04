@@ -4,7 +4,7 @@
 use crate::cpu::parse_cpu_range_list;
 use crate::traits::Sysfs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const SUSPEND_GAP_THRESHOLD: Duration = Duration::from_secs(1);
@@ -229,7 +229,7 @@ pub struct CpuTelemetryReader {
     rapl_absent_misses: Option<u32>,
     max_power_limit_cache: Option<(Option<f64>, u32)>,
     temp_input_path: Mutex<TempSensorCache>,
-    freq_paths_cache: Mutex<Option<(String, Vec<PathBuf>)>>,
+    freq_paths_cache: Mutex<Option<(String, Arc<[PathBuf]>)>>,
 }
 
 impl CpuTelemetryReader {
@@ -302,28 +302,31 @@ impl CpuTelemetryReader {
         let mut count: u64 = 0;
 
         if let Ok(online_raw) = sysfs.read(&self.cpu_online_path) {
-            let mut guard = self
-                .freq_paths_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let needs_rebuild = match guard.as_ref() {
-                Some((cached_raw, _)) => cached_raw != &online_raw,
-                None => true,
+            let paths: Option<Arc<[PathBuf]>> = {
+                let mut guard = self
+                    .freq_paths_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let needs_rebuild = match guard.as_ref() {
+                    Some((cached_raw, _)) => cached_raw != &online_raw,
+                    None => true,
+                };
+                if needs_rebuild {
+                    let cpus = parse_cpu_range_list(&online_raw);
+                    let built: Arc<[PathBuf]> = cpus
+                        .into_iter()
+                        .map(|cpu_id| {
+                            self.cpu_dir
+                                .join(format!("cpu{cpu_id}/cpufreq/scaling_cur_freq"))
+                        })
+                        .collect();
+                    *guard = Some((online_raw, built));
+                }
+                guard.as_ref().map(|(_, p)| Arc::clone(p))
             };
-            if needs_rebuild {
-                let cpus = parse_cpu_range_list(&online_raw);
-                let built: Vec<PathBuf> = cpus
-                    .into_iter()
-                    .map(|cpu_id| {
-                        self.cpu_dir
-                            .join(format!("cpu{cpu_id}/cpufreq/scaling_cur_freq"))
-                    })
-                    .collect();
-                *guard = Some((online_raw, built));
-            }
-            if let Some((_, ref paths)) = *guard {
+            if let Some(paths) = paths {
                 if !paths.is_empty() {
-                    for freq_path in paths {
+                    for freq_path in paths.iter() {
                         if let Ok(khz_str) = sysfs.read(freq_path) {
                             if let Ok(khz) = khz_str.trim().parse::<u64>() {
                                 if khz > 0 {
@@ -333,7 +336,9 @@ impl CpuTelemetryReader {
                             }
                         }
                     }
-                    return sum_khz.checked_div(count).map(|avg| (avg / 1000) as u32);
+                    return sum_khz
+                        .checked_div(count)
+                        .and_then(|avg| u32::try_from(avg / 1000).ok());
                 }
             }
         }

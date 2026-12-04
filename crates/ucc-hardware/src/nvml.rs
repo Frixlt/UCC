@@ -1172,6 +1172,7 @@ impl NvmlWrapper {
         mut index_only_verified: bool,
     ) -> Result<RwLockReadGuard<'_, ()>, NvmlError> {
         let is_bdf_capable = self.fn_device_get_handle_by_pci_bus_id.is_some();
+        let win_native = self.power_guard.is_windows_native_mode();
 
         loop {
             {
@@ -1179,7 +1180,7 @@ impl NvmlWrapper {
                 if self.init_ok.load(Ordering::SeqCst)
                     && (is_bdf_capable || self.device_count.load(Ordering::SeqCst) > 0)
                 {
-                    if !is_bdf_capable && !index_only_verified {
+                    if !win_native && !is_bdf_capable && !index_only_verified {
                         self.check_index_only_single_device(dev_path)?;
                     }
                     return Ok(read_guard);
@@ -1187,7 +1188,6 @@ impl NvmlWrapper {
             }
 
             let write_guard = self.session_lock.write().unwrap_or_else(|e| e.into_inner());
-            let win_native = self.power_guard.is_windows_native_mode();
 
             if !win_native && !self.power_guard.get_runtime_status(dev_path).is_awake() {
                 return Err(NvmlError::GpuSuspended);
@@ -1829,27 +1829,41 @@ impl NvmlWrapper {
             drop(session_guard);
 
             let core_voltage_mv = if self.nvapi_available.load(Ordering::Acquire) {
-                let current_devices = self.power_guard.find_nvidia_devices().unwrap_or_default();
-                let all_nvidia_active = !current_devices.is_empty()
-                    && current_devices
-                        .iter()
-                        .any(|p| p.file_name().and_then(|n| n.to_str()) == Some(target_bdf))
-                    && current_devices
-                        .iter()
-                        .all(|p| self.power_guard.get_runtime_status(p).is_awake());
-                if all_nvidia_active {
-                    let current_bdfs: Vec<&str> = current_devices
-                        .iter()
-                        .filter_map(|p| p.file_name().and_then(|n| n.to_str()))
-                        .collect();
-                    let mut nvapi = self.nvapi.lock().unwrap_or_else(|e| e.into_inner());
-                    let voltage = nvapi.read_voltage_mv_for_bdf(target_bdf, &current_bdfs);
-                    if nvapi.is_permanently_unavailable() {
-                        self.nvapi_available.store(false, Ordering::Release);
+                if self.power_guard.is_windows_native_mode() {
+                    if parse_bdf_bus_slot(target_bdf).is_some() {
+                        let mut nvapi = self.nvapi.lock().unwrap_or_else(|e| e.into_inner());
+                        let voltage = nvapi.read_voltage_mv_for_bdf(target_bdf, &[target_bdf]);
+                        if nvapi.is_permanently_unavailable() {
+                            self.nvapi_available.store(false, Ordering::Release);
+                        }
+                        voltage
+                    } else {
+                        None
                     }
-                    voltage
                 } else {
-                    None
+                    let current_devices =
+                        self.power_guard.find_nvidia_devices().unwrap_or_default();
+                    let all_nvidia_active = !current_devices.is_empty()
+                        && current_devices
+                            .iter()
+                            .any(|p| p.file_name().and_then(|n| n.to_str()) == Some(target_bdf))
+                        && current_devices
+                            .iter()
+                            .all(|p| self.power_guard.get_runtime_status(p).is_awake());
+                    if all_nvidia_active {
+                        let current_bdfs: Vec<&str> = current_devices
+                            .iter()
+                            .filter_map(|p| p.file_name().and_then(|n| n.to_str()))
+                            .collect();
+                        let mut nvapi = self.nvapi.lock().unwrap_or_else(|e| e.into_inner());
+                        let voltage = nvapi.read_voltage_mv_for_bdf(target_bdf, &current_bdfs);
+                        if nvapi.is_permanently_unavailable() {
+                            self.nvapi_available.store(false, Ordering::Release);
+                        }
+                        voltage
+                    } else {
+                        None
+                    }
                 }
             } else {
                 None
