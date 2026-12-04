@@ -202,7 +202,7 @@ impl WriteStateMachine {
                 }
             }
             WriteOp::StartRollback => {
-                if self.state == WriteState::OutcomeUnknown {
+                if !self.suspended && self.state == WriteState::OutcomeUnknown {
                     // Transition OutcomeUnknown -> RollingBack while preserving epoch_uncertain_taint
                     // so subsequent Ack/ConfirmedRolledBack escalates to SafeAuto, never RolledBack.
                     self.state = WriteState::RollingBack;
@@ -309,6 +309,17 @@ impl WriteStateMachine {
 
     /// Checks the core `WriteState` safety invariants at the current step.
     pub fn check_invariants(&self) -> Result<(), String> {
+        if self.suspended
+            && matches!(
+                self.state,
+                WriteState::Pending | WriteState::Dispatched | WriteState::RollingBack
+            )
+        {
+            return Err(format!(
+                "suspended system forbids in-flight WriteState::{:?}",
+                self.state
+            ));
+        }
         if !WriteState::ALL.contains(&self.state) {
             return Err(format!(
                 "state {:?} outside closed 11-state set",

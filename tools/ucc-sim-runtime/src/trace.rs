@@ -194,8 +194,21 @@ impl BlackBoxRingBuffer {
         self.config = config;
         if !config.enabled {
             self.records.clear();
+            self.gaps.clear();
             self.used_bytes = 0;
             return;
+        }
+        if !self.config.include_private {
+            let mut retained = VecDeque::with_capacity(self.records.len());
+            for rec in self.records.drain(..) {
+                if rec.privacy == TracePrivacyClass::RedactedPrivate {
+                    self.used_bytes = self.used_bytes.saturating_sub(rec.approx_bytes);
+                    self.private_filtered_count = self.private_filtered_count.saturating_add(1);
+                } else {
+                    retained.push_back(rec);
+                }
+            }
+            self.records = retained;
         }
         let mut evicted_count = 0u64;
         let mut evicted_bytes = 0usize;
@@ -238,6 +251,9 @@ impl BlackBoxRingBuffer {
 
         let category = category.into();
         let payload_json = payload_json.into();
+        if serde_json::from_str::<serde_json::Value>(&payload_json).is_err() {
+            return false;
+        }
         let approx_bytes = SimTraceRecord::estimate_bytes(&category, &payload_json);
 
         if approx_bytes > self.config.max_bytes {
@@ -293,17 +309,24 @@ impl BlackBoxRingBuffer {
         dropped_bytes: usize,
         kind: TraceGapKind,
     ) {
+        if !self.config.enabled {
+            return;
+        }
         let seq = self.next_seq;
         self.next_seq = self.next_seq.saturating_add(1);
         self.total_dropped_records = self.total_dropped_records.saturating_add(dropped_records);
         self.total_dropped_bytes = self.total_dropped_bytes.saturating_add(dropped_bytes);
-        // Bound gap metadata log to avoid unbounded growth under extreme continuous overflow.
-        let gaps_len = self.gaps.len();
-        if let Some(last) = self.gaps.last_mut() {
-            if last.kind == kind && gaps_len >= 256 {
+        // Hard-cap gap metadata log regardless of alternating TraceGapKind to uphold <= 256 KiB ceiling.
+        const MAX_GAP_RECORDS: usize = 256;
+        const GAP_RECORD_EST_BYTES: usize = 64;
+        let max_gaps = (self.config.max_bytes / GAP_RECORD_EST_BYTES).clamp(1, MAX_GAP_RECORDS);
+        if self.gaps.len() >= max_gaps {
+            if let Some(last) = self.gaps.last_mut() {
+                last.seq = seq;
                 last.boot_ns = boot_ns;
                 last.dropped_records = last.dropped_records.saturating_add(dropped_records);
                 last.dropped_bytes = last.dropped_bytes.saturating_add(dropped_bytes);
+                last.kind = kind;
                 return;
             }
         }
@@ -319,13 +342,25 @@ impl BlackBoxRingBuffer {
     /// Exports an immutable, versioned [`SimTrace`] snapshot of the current ring buffer.
     #[must_use]
     pub fn export_trace(&self, scenario_name: impl Into<String>) -> SimTrace {
+        let records: Vec<SimTraceRecord> = if self.config.include_private {
+            self.records.iter().cloned().collect()
+        } else {
+            self.records
+                .iter()
+                .filter(|r| r.privacy != TracePrivacyClass::RedactedPrivate)
+                .cloned()
+                .collect()
+        };
+        let used_bytes = records
+            .iter()
+            .fold(0usize, |acc, r| acc.saturating_add(r.approx_bytes));
         SimTrace {
             schema_version: SIM_TRACE_SCHEMA_VERSION,
             scenario_name: scenario_name.into(),
             max_bytes: self.config.max_bytes,
-            used_bytes: self.used_bytes,
+            used_bytes,
             include_private: self.config.include_private,
-            records: self.records.iter().cloned().collect(),
+            records,
             gaps: self.gaps.clone(),
         }
     }
@@ -378,6 +413,46 @@ impl SimTrace {
                 trace.used_bytes, trace.max_bytes
             ));
         }
+        if trace.gaps.len() > 256 {
+            return Err(format!(
+                "SimTrace gaps count {} exceeds hard cap 256",
+                trace.gaps.len()
+            ));
+        }
+        if !trace.include_private
+            && trace
+                .records
+                .iter()
+                .any(|r| r.privacy == TracePrivacyClass::RedactedPrivate)
+        {
+            return Err(
+                "SimTrace with include_private=false must not contain RedactedPrivate records"
+                    .to_owned(),
+            );
+        }
+        let mut computed_bytes = 0usize;
+        for rec in &trace.records {
+            if serde_json::from_str::<serde_json::Value>(&rec.payload_json).is_err() {
+                return Err(format!(
+                    "SimTrace record seq {} has invalid payload_json",
+                    rec.seq
+                ));
+            }
+            let expected = SimTraceRecord::estimate_bytes(&rec.category, &rec.payload_json);
+            if rec.approx_bytes != expected {
+                return Err(format!(
+                    "SimTrace record seq {} approx_bytes {} != expected {expected}",
+                    rec.seq, rec.approx_bytes
+                ));
+            }
+            computed_bytes = computed_bytes.saturating_add(expected);
+        }
+        if computed_bytes != trace.used_bytes || computed_bytes > trace.max_bytes {
+            return Err(format!(
+                "SimTrace computed record bytes {computed_bytes} inconsistent with used_bytes {} / max_bytes {}",
+                trace.used_bytes, trace.max_bytes
+            ));
+        }
         Ok(trace)
     }
 }
@@ -423,7 +498,7 @@ mod tests {
 
         // Small cap to trigger deterministic FIFO eviction and TraceGap recording.
         let mut bb = BlackBoxRingBuffer::new(BlackBoxConfig::enabled(512, false));
-        let payload = "x".repeat(120);
+        let payload = format!(r#"{{"pad":"{}"}}"#, "x".repeat(108));
         for i in 0..10u64 {
             assert!(bb.push(
                 i * 1_000,
@@ -449,5 +524,62 @@ mod tests {
         // Wrong schema_version must fail closed.
         let bad_json = json.replace(r#""schema_version":1"#, r#""schema_version":99"#);
         assert!(SimTrace::from_json(&bad_json).is_err());
+    }
+
+    #[test]
+    fn black_box_reconfigure_purges_private_caps_alternating_gaps_and_validates_from_json() {
+        let mut bb = BlackBoxRingBuffer::new(BlackBoxConfig::enabled(4096, true));
+        assert!(bb.push(100, "pub", TracePrivacyClass::PublicTelemetry, r#"{"k":1}"#));
+        assert!(bb.push(
+            200,
+            "priv",
+            TracePrivacyClass::RedactedPrivate,
+            r#"{"secret":1}"#
+        ));
+        assert_eq!(bb.len(), 2);
+        bb.reconfigure(BlackBoxConfig::enabled(4096, false), 300);
+        assert_eq!(bb.len(), 1);
+        let exported = bb.export_trace("purge");
+        assert!(!exported.include_private);
+        assert!(exported
+            .records
+            .iter()
+            .all(|r| r.privacy != TracePrivacyClass::RedactedPrivate));
+        assert!(SimTrace::from_json(&exported.to_canonical_json().unwrap()).is_ok());
+
+        assert!(!bb.push(400, "bad", TracePrivacyClass::PublicTelemetry, "not-json"));
+
+        let mut bb_small = BlackBoxRingBuffer::new(BlackBoxConfig::enabled(512, false));
+        let ok_payload = format!(r#"{{"v":"{}"}}"#, "a".repeat(80));
+        let big_payload = format!(r#"{{"v":"{}"}}"#, "b".repeat(600));
+        for i in 0..400u64 {
+            let _ = bb_small.push(
+                i * 2,
+                "ok",
+                TracePrivacyClass::PublicTelemetry,
+                ok_payload.clone(),
+            );
+            let _ = bb_small.push(
+                i * 2 + 1,
+                "big",
+                TracePrivacyClass::PublicTelemetry,
+                big_payload.clone(),
+            );
+        }
+        assert!(bb_small.gaps().len() <= 256);
+
+        let mut forged = exported.clone();
+        forged.used_bytes = 0;
+        assert!(SimTrace::from_json(&forged.to_canonical_json().unwrap()).is_err());
+
+        let mut leaked = exported;
+        leaked.records[0].privacy = TracePrivacyClass::RedactedPrivate;
+        assert!(SimTrace::from_json(&leaked.to_canonical_json().unwrap()).is_err());
+
+        bb_small.reconfigure(BlackBoxConfig::default(), 999);
+        assert!(bb_small.is_empty());
+        assert!(bb_small.gaps().is_empty());
+        bb_small.record_gap(1000, 1, 64, TraceGapKind::CollectorDropped);
+        assert!(bb_small.gaps().is_empty());
     }
 }

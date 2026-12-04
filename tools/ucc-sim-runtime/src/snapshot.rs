@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::controller::ControllerState;
 use crate::fault::FaultState;
-use crate::math::{digest_to_hex, serialize_canonical_f64, DetRng, Sha256Hasher};
+use crate::math::{digest_to_hex, DetRng, Sha256Hasher};
 use crate::ports::{ExecutionState, HardwareState, PersistenceState};
 use crate::scheduler::SchedulerState;
 use crate::solver::Verdict;
@@ -33,7 +33,10 @@ pub struct SessionState {
 pub struct OracleState {
     pub verdict: Verdict,
     pub audits_performed: u64,
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub observed_max_temp_c: f64,
     pub invariant_outcomes: BTreeMap<String, String>,
 }

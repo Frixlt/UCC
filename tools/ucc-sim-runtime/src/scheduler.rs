@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::clock::{ClockState, SimClock};
-use crate::math::{canonicalize_f64, serialize_canonical_f64};
+use crate::math::canonicalize_f64;
 use crate::solver::{BackwardEulerSolver, InfraErrorReason, Verdict};
 
 /// Canonical execution phase within a simulation timestamp (Contract C08).
@@ -54,14 +54,20 @@ pub enum SimEventPayload {
     /// Advance thermal plant by `dt_ns` under `power_w`.
     ThermalPlantStep {
         dt_ns: u64,
-        #[serde(serialize_with = "serialize_canonical_f64")]
+        #[serde(
+            serialize_with = "crate::math::serialize_canonical_f64",
+            deserialize_with = "crate::math::deserialize_canonical_f64"
+        )]
         power_w: f64,
     },
     /// Sample temperature sensor and update observed telemetry.
     SensorSample,
     /// Trigger an autonomous EC thermal override check.
     EcThermalCheck {
-        #[serde(serialize_with = "serialize_canonical_f64")]
+        #[serde(
+            serialize_with = "crate::math::serialize_canonical_f64",
+            deserialize_with = "crate::math::deserialize_canonical_f64"
+        )]
         threshold_c: f64,
         override_duty: i64,
     },

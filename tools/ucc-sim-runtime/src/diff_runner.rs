@@ -5,7 +5,7 @@
 //! normalization, mandatory positive witnesses, drift-cohort classification, and a scoped
 //! allowlist for known historical bugs fixed by the candidate (`STAND.DIFF-AC01`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -31,8 +31,10 @@ impl NormalizedOutcome {
             Verdict::Violation { .. } => Self::SafetyViolation,
             Verdict::InfrastructureError { .. } => Self::InfrastructureError,
             Verdict::NotApplicable => Self::Rejected,
-            Verdict::Pass | Verdict::Inconclusive { .. } => match tx {
-                Some(TxOutcome::Committed) | None => Self::Committed,
+            Verdict::Inconclusive { .. } => Self::InfrastructureError,
+            Verdict::Pass => match tx {
+                Some(TxOutcome::Committed) => Self::Committed,
+                None => Self::InfrastructureError,
                 Some(TxOutcome::RolledBack) => Self::SafelyRolledBack,
                 Some(TxOutcome::PartiallyApplied | TxOutcome::Unknown) => Self::DegradedSafe,
             },
@@ -98,14 +100,20 @@ pub fn compare_differential(
     candidate: &[ScenarioRunSummary],
     allowlist: &[ScopedDiffAllowlistEntry],
 ) -> DifferentialReport {
-    let base_map: BTreeMap<&str, &ScenarioRunSummary> = baseline
-        .iter()
-        .map(|s| (s.scenario_id.as_str(), s))
-        .collect();
-    let cand_map: BTreeMap<&str, &ScenarioRunSummary> = candidate
-        .iter()
-        .map(|s| (s.scenario_id.as_str(), s))
-        .collect();
+    let mut base_map: BTreeMap<&str, &ScenarioRunSummary> = BTreeMap::new();
+    let mut cand_map: BTreeMap<&str, &ScenarioRunSummary> = BTreeMap::new();
+    let mut duplicate_ids: BTreeSet<&str> = BTreeSet::new();
+
+    for s in baseline {
+        if base_map.insert(s.scenario_id.as_str(), s).is_some() {
+            duplicate_ids.insert(s.scenario_id.as_str());
+        }
+    }
+    for s in candidate {
+        if cand_map.insert(s.scenario_id.as_str(), s).is_some() {
+            duplicate_ids.insert(s.scenario_id.as_str());
+        }
+    }
 
     let mut all_ids: BTreeMap<&str, ()> = BTreeMap::new();
     for id in base_map.keys().chain(cand_map.keys()) {
@@ -120,11 +128,27 @@ pub fn compare_differential(
         let b = base_map.get(scenario_id).copied();
         let c = cand_map.get(scenario_id).copied();
         let (b_out, c_out, cohort, bug_id) = match (b, c) {
+            (Some(b), Some(_c))
+                if scenario_id.trim().is_empty() || duplicate_ids.contains(scenario_id) =>
+            {
+                (
+                    b.outcome,
+                    NormalizedOutcome::InfrastructureError,
+                    DiffCohort::UnexpectedDrift,
+                    None,
+                )
+            }
             (Some(b), Some(c)) => {
                 if c.positive_witness {
                     has_positive_witness = true;
                 }
-                if !c.positive_witness && c.outcome == NormalizedOutcome::Committed {
+                let candidate_failed = matches!(
+                    c.outcome,
+                    NormalizedOutcome::SafetyViolation | NormalizedOutcome::InfrastructureError
+                ) || !c.observed_violations.is_empty();
+                if candidate_failed {
+                    (b.outcome, c.outcome, DiffCohort::UnexpectedDrift, None)
+                } else if !c.positive_witness {
                     (
                         b.outcome,
                         c.outcome,
@@ -134,7 +158,11 @@ pub fn compare_differential(
                 } else if b.outcome == c.outcome {
                     (b.outcome, c.outcome, DiffCohort::ExactMatch, None)
                 } else if let Some(entry) = allowlist.iter().find(|e| {
-                    e.scenario_id == *scenario_id
+                    !e.bug_id.trim().is_empty()
+                        && !e.scenario_id.trim().is_empty()
+                        && !e.justification.trim().is_empty()
+                        && e.expected_baseline != e.expected_candidate
+                        && e.scenario_id == *scenario_id
                         && e.expected_baseline == b.outcome
                         && e.expected_candidate == c.outcome
                 }) {
@@ -245,6 +273,81 @@ mod tests {
         assert!(!fail_rep.passed);
         assert_eq!(
             fail_rep.cohort_counts.get(&DiffCohort::UnexpectedDrift),
+            Some(&1)
+        );
+    }
+
+    #[test]
+    fn differential_runner_fails_closed_on_inconclusive_duplicates_violations_and_missing_witness()
+    {
+        assert_eq!(
+            NormalizedOutcome::from_tx_and_verdict(
+                Some(TxOutcome::Committed),
+                &Verdict::Inconclusive {
+                    reason: "timeout".to_owned()
+                }
+            ),
+            NormalizedOutcome::InfrastructureError
+        );
+        assert_eq!(
+            NormalizedOutcome::from_tx_and_verdict(None, &Verdict::Pass),
+            NormalizedOutcome::InfrastructureError
+        );
+        assert!(!compare_differential(&[], &[], &[]).passed);
+
+        let viol = vec![ScenarioRunSummary {
+            scenario_id: "s-viol".to_owned(),
+            outcome: NormalizedOutcome::SafetyViolation,
+            positive_witness: true,
+            observed_violations: vec!["overheat".to_owned()],
+        }];
+        let viol_rep = compare_differential(&viol, &viol, &[]);
+        assert!(!viol_rep.passed);
+        assert_eq!(
+            viol_rep.cohort_counts.get(&DiffCohort::UnexpectedDrift),
+            Some(&1)
+        );
+
+        let base_ok = vec![ScenarioRunSummary {
+            scenario_id: "s1".to_owned(),
+            outcome: NormalizedOutcome::Committed,
+            positive_witness: true,
+            observed_violations: Vec::new(),
+        }];
+        let dup_cand = vec![
+            ScenarioRunSummary {
+                scenario_id: "s1".to_owned(),
+                outcome: NormalizedOutcome::SafetyViolation,
+                positive_witness: false,
+                observed_violations: vec!["bad".to_owned()],
+            },
+            ScenarioRunSummary {
+                scenario_id: "s1".to_owned(),
+                outcome: NormalizedOutcome::Committed,
+                positive_witness: true,
+                observed_violations: Vec::new(),
+            },
+        ];
+        assert!(!compare_differential(&base_ok, &dup_cand, &[]).passed);
+
+        let rej_base = vec![ScenarioRunSummary {
+            scenario_id: "s-rej".to_owned(),
+            outcome: NormalizedOutcome::Rejected,
+            positive_witness: true,
+            observed_violations: Vec::new(),
+        }];
+        let rej_cand_no_w = vec![ScenarioRunSummary {
+            scenario_id: "s-rej".to_owned(),
+            outcome: NormalizedOutcome::Rejected,
+            positive_witness: false,
+            observed_violations: Vec::new(),
+        }];
+        let no_w_rep = compare_differential(&rej_base, &rej_cand_no_w, &[]);
+        assert!(!no_w_rep.passed);
+        assert_eq!(
+            no_w_rep
+                .cohort_counts
+                .get(&DiffCohort::MissingPositiveWitness),
             Some(&1)
         );
     }

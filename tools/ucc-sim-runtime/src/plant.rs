@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::math::{canonicalize_f64, det_exp, serialize_canonical_f64};
+use crate::math::{canonicalize_f64, det_exp};
 use crate::solver::{BackwardEulerSolver, SolverError};
 
 /// Reserved `ResourceKey::Custom` slot used to embed `AdversarialPlantEnvelope`
@@ -62,19 +62,31 @@ pub enum AdversarialProfile {
     Nominal,
     /// Elevated ambient intake temperature (e.g., 40–45 °C worst-case room/chassis).
     WorstCaseAmbient {
-        #[serde(serialize_with = "serialize_canonical_f64")]
+        #[serde(
+            serialize_with = "crate::math::serialize_canonical_f64",
+            deserialize_with = "crate::math::deserialize_canonical_f64"
+        )]
         ambient_temp_c: f64,
     },
     /// Dust-clogged heatsink fins increasing sink-to-ambient thermal resistance by `resistance_multiplier` (> 1.0).
     DustCloggedHeatsink {
-        #[serde(serialize_with = "serialize_canonical_f64")]
+        #[serde(
+            serialize_with = "crate::math::serialize_canonical_f64",
+            deserialize_with = "crate::math::deserialize_canonical_f64"
+        )]
         resistance_multiplier: f64,
     },
     /// Sudden simultaneous CPU + dGPU power step load.
     SuddenLoadStep {
-        #[serde(serialize_with = "serialize_canonical_f64")]
+        #[serde(
+            serialize_with = "crate::math::serialize_canonical_f64",
+            deserialize_with = "crate::math::deserialize_canonical_f64"
+        )]
         cpu_power_w: f64,
-        #[serde(serialize_with = "serialize_canonical_f64")]
+        #[serde(
+            serialize_with = "crate::math::serialize_canonical_f64",
+            deserialize_with = "crate::math::deserialize_canonical_f64"
+        )]
         gpu_power_w: f64,
     },
     /// Fan physically stuck at 0% duty regardless of commanded PWM.
@@ -129,11 +141,29 @@ pub enum ActuatorChange {
     /// Commanded liquid-cooler pump duty percentage (`0..=100`).
     PumpDutyPct(u8),
     /// Instantaneous CPU package power dissipation in Watts.
-    CpuPowerW(#[serde(serialize_with = "serialize_canonical_f64")] f64),
+    CpuPowerW(
+        #[serde(
+            serialize_with = "crate::math::serialize_canonical_f64",
+            deserialize_with = "crate::math::deserialize_canonical_f64"
+        )]
+        f64,
+    ),
     /// Instantaneous dGPU package power dissipation in Watts.
-    GpuPowerW(#[serde(serialize_with = "serialize_canonical_f64")] f64),
+    GpuPowerW(
+        #[serde(
+            serialize_with = "crate::math::serialize_canonical_f64",
+            deserialize_with = "crate::math::deserialize_canonical_f64"
+        )]
+        f64,
+    ),
     /// Ambient intake temperature in °C.
-    AmbientTempC(#[serde(serialize_with = "serialize_canonical_f64")] f64),
+    AmbientTempC(
+        #[serde(
+            serialize_with = "crate::math::serialize_canonical_f64",
+            deserialize_with = "crate::math::deserialize_canonical_f64"
+        )]
+        f64,
+    ),
     /// Activate an adversarial profile at this timestamp.
     ApplyProfile(AdversarialProfile),
     /// Clear all adversarial overrides back to nominal plant parameters.
@@ -166,28 +196,52 @@ pub struct TimestampedActuatorEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ThermalPlantParams {
     /// CPU die thermal capacitance (J/K).
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub c_cpu_j_per_k: f64,
     /// dGPU die thermal capacitance (J/K).
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub c_gpu_j_per_k: f64,
     /// Shared heatpipe/heatsink thermal capacitance (J/K).
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub c_sink_j_per_k: f64,
     /// CPU die to shared heatsink thermal resistance (K/W).
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub r_cpu_to_sink_k_per_w: f64,
     /// dGPU die to shared heatsink thermal resistance (K/W).
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub r_gpu_to_sink_k_per_w: f64,
     /// Base heatsink-to-ambient thermal resistance at 0% fan/pump (K/W).
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub r_sink_to_amb_base_k_per_w: f64,
     /// Maximum convective conductance multiplier from air fans at 100% duty.
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub fan_cooling_gain: f64,
     /// Additional convective conductance multiplier from active liquid-cooler pump at 100% duty.
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub pump_cooling_gain: f64,
 }
 
@@ -262,15 +316,30 @@ impl ThermalPlantParams {
 /// Output summary of a single or multi-rate thermal plant advancement.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PlantStepOutput {
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub cpu_temp_c: f64,
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub gpu_temp_c: f64,
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub heatsink_temp_c: f64,
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub peak_cpu_temp_c: f64,
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub peak_gpu_temp_c: f64,
     pub substeps_executed: u64,
 }
@@ -279,15 +348,30 @@ pub struct PlantStepOutput {
 /// `T_deadman + latency_to_safe + uncertainty < thermal_margin`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ThermalMarginReport {
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub deadman_timeout_s: f64,
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub latency_to_safe_s: f64,
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub uncertainty_s: f64,
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub required_budget_s: f64,
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub thermal_margin_s: f64,
     pub critical_node: Option<ThermalNode>,
     pub satisfied: bool,
@@ -297,23 +381,44 @@ pub struct ThermalMarginReport {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AdversarialPlantEnvelope {
     pub params: ThermalPlantParams,
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub cpu_temp_c: f64,
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub gpu_temp_c: f64,
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub heatsink_temp_c: f64,
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub ambient_temp_c: f64,
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub cpu_power_w: f64,
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub gpu_power_w: f64,
     pub fan_duty_pct: u8,
     pub pump_duty_pct: u8,
     pub fan_stuck_zero: bool,
     pub pump_failed: bool,
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub dust_resistance_multiplier: f64,
     pub active_profiles: BTreeMap<String, AdversarialProfile>,
     #[serde(default, serialize_with = "serialize_canonical_opt_f64")]

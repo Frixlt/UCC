@@ -148,6 +148,12 @@ pub enum CalibrationError {
     InvalidDutyPct { split: &'static str, index: usize },
     #[error("solver failure during trajectory evaluation: {0}")]
     SolverFailure(String),
+    #[error("invalid parameter bounds: {0}")]
+    InvalidBounds(&'static str),
+    #[error("invalid calibration thresholds: {0}")]
+    InvalidThresholds(&'static str),
+    #[error("invalid schedule: {0}")]
+    InvalidSchedule(&'static str),
 }
 
 const PARAM_NAMES: [&str; 8] = [
@@ -221,6 +227,60 @@ fn validate_split(
     Ok(())
 }
 
+fn validate_bounds_and_params(
+    params: &ThermalPlantParams,
+    bounds: &ParameterBounds,
+    require_in_bounds: bool,
+) -> Result<(), CalibrationError> {
+    let p_arr = params_to_array(params);
+    let min_arr = params_to_array(&bounds.min);
+    let max_arr = params_to_array(&bounds.max);
+    for i in 0..8 {
+        let min_ok = if i < 6 {
+            min_arr[i] > 0.0
+        } else {
+            min_arr[i] >= 0.0
+        };
+        if !min_arr[i].is_finite() || !max_arr[i].is_finite() || !min_ok || min_arr[i] > max_arr[i]
+        {
+            return Err(CalibrationError::InvalidBounds(
+                "bounds must be finite, physically valid, and satisfy min <= max",
+            ));
+        }
+        let p_ok = if i < 6 {
+            p_arr[i] > 0.0
+        } else {
+            p_arr[i] >= 0.0
+        };
+        if !p_arr[i].is_finite() || !p_ok {
+            return Err(CalibrationError::InvalidBounds(
+                "thermal plant parameters must be finite and physically valid",
+            ));
+        }
+        if require_in_bounds && (p_arr[i] < min_arr[i] || p_arr[i] > max_arr[i]) {
+            return Err(CalibrationError::InvalidBounds(
+                "parameters must lie within [bounds.min, bounds.max]",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_thresholds(thresholds: &CalibrationThresholds) -> Result<(), CalibrationError> {
+    let vals = [
+        thresholds.max_train_rmse_c,
+        thresholds.max_holdout_rmse_c,
+        thresholds.max_holdout_abs_err_c,
+        thresholds.min_parameter_sensitivity,
+    ];
+    if vals.iter().any(|v| !v.is_finite() || *v <= 0.0) {
+        return Err(CalibrationError::InvalidThresholds(
+            "all thresholds must be finite and > 0.0",
+        ));
+    }
+    Ok(())
+}
+
 /// Evaluates `params` over a time-ordered trajectory using `AdversarialPlantEnvelope` + `BackwardEulerSolver`.
 pub fn evaluate_trajectory(
     params: &ThermalPlantParams,
@@ -232,8 +292,8 @@ pub fn evaluate_trajectory(
     let mut plant = AdversarialPlantEnvelope::new(*params, first.ambient_temp_c);
     plant.cpu_temp_c = first.observed_cpu_temp_c;
     plant.gpu_temp_c = first.observed_gpu_temp_c;
-    plant.heatsink_temp_c = 0.5
-        * (first.observed_cpu_temp_c + first.observed_gpu_temp_c).min(first.ambient_temp_c + 20.0);
+    let mean_die = 0.5 * first.observed_cpu_temp_c + 0.5 * first.observed_gpu_temp_c;
+    plant.heatsink_temp_c = mean_die.min(first.ambient_temp_c + 20.0);
     plant.cpu_power_w = first.cpu_power_w;
     plant.gpu_power_w = first.gpu_power_w;
     plant.fan_duty_pct = first.fan_duty_pct;
@@ -242,8 +302,8 @@ pub fn evaluate_trajectory(
     let mut preds = Vec::with_capacity(samples.len());
     preds.push((plant.cpu_temp_c, plant.gpu_temp_c));
 
-    let mut sq_cpu = 0.0f64;
-    let mut sq_gpu = 0.0f64;
+    let mut errs_cpu = Vec::with_capacity(samples.len() - 1);
+    let mut errs_gpu = Vec::with_capacity(samples.len() - 1);
     let mut max_abs = 0.0f64;
 
     for win in samples.windows(2) {
@@ -278,15 +338,39 @@ pub fn evaluate_trajectory(
 
         let err_cpu = (out.cpu_temp_c - cur.observed_cpu_temp_c).abs();
         let err_gpu = (out.gpu_temp_c - cur.observed_gpu_temp_c).abs();
-        sq_cpu += err_cpu * err_cpu;
-        sq_gpu += err_gpu * err_gpu;
+        if !err_cpu.is_finite() || !err_gpu.is_finite() {
+            return Err(CalibrationError::SolverFailure(
+                "non-finite trajectory residual".to_owned(),
+            ));
+        }
+        errs_cpu.push(err_cpu);
+        errs_gpu.push(err_gpu);
         max_abs = max_abs.max(err_cpu).max(err_gpu);
     }
 
     let n = (samples.len() - 1) as f64;
-    let rmse_cpu_c = canonicalize_f64((sq_cpu / n).sqrt());
-    let rmse_gpu_c = canonicalize_f64((sq_gpu / n).sqrt());
-    let combined_rmse_c = canonicalize_f64(((sq_cpu + sq_gpu) / (2.0 * n)).sqrt());
+    let (rmse_cpu_c, rmse_gpu_c, combined_rmse_c) = if max_abs == 0.0 {
+        (0.0, 0.0, 0.0)
+    } else {
+        let mut sq_cpu = 0.0f64;
+        let mut sq_gpu = 0.0f64;
+        for (&ec, &eg) in errs_cpu.iter().zip(errs_gpu.iter()) {
+            let sc = ec / max_abs;
+            let sg = eg / max_abs;
+            sq_cpu += sc * sc;
+            sq_gpu += sg * sg;
+        }
+        (
+            canonicalize_f64(max_abs * (sq_cpu / n).sqrt()),
+            canonicalize_f64(max_abs * (sq_gpu / n).sqrt()),
+            canonicalize_f64(max_abs * ((sq_cpu + sq_gpu) / (2.0 * n)).sqrt()),
+        )
+    };
+    if !rmse_cpu_c.is_finite() || !rmse_gpu_c.is_finite() || !combined_rmse_c.is_finite() {
+        return Err(CalibrationError::SolverFailure(
+            "non-finite RMSE metric".to_owned(),
+        ));
+    }
     Ok((
         TrajectoryMetrics {
             rmse_cpu_c,
@@ -306,6 +390,12 @@ pub fn assess_identifiability(
     samples: &[ThermalObservation],
     min_sensitivity: f64,
 ) -> Result<IdentifiabilityReport, CalibrationError> {
+    if !min_sensitivity.is_finite() || min_sensitivity <= 0.0 {
+        return Err(CalibrationError::InvalidThresholds(
+            "min_sensitivity must be finite and > 0.0",
+        ));
+    }
+    validate_bounds_and_params(params, bounds, true)?;
     let (_, base_preds) = evaluate_trajectory(params, samples)?;
     let base_arr = params_to_array(params);
     let min_arr = params_to_array(&bounds.min);
@@ -333,20 +423,36 @@ pub fn assess_identifiability(
         } else {
             let p_params = array_to_params(perturbed);
             let (_, pert_preds) = evaluate_trajectory(&p_params, samples)?;
-            let mut sum_sq = 0.0f64;
+            let mut max_d = 0.0f64;
             for ((bc, bg), (pc, pg)) in base_preds.iter().zip(pert_preds.iter()).skip(1) {
-                let dc = pc - bc;
-                let dg = pg - bg;
-                sum_sq += dc * dc + dg * dg;
+                let dc = (pc - bc).abs();
+                let dg = (pg - bg).abs();
+                max_d = max_d.max(dc).max(dg);
             }
-            let n = (base_preds.len().saturating_sub(1)).max(1) as f64;
             let rel_step = actual_delta / base_arr[i].max(1e-6);
-            canonicalize_f64((sum_sq / (2.0 * n)).sqrt() / rel_step)
+            if max_d == 0.0 || !rel_step.is_finite() || rel_step <= 1e-15 {
+                0.0
+            } else {
+                let mut sum_sq = 0.0f64;
+                for ((bc, bg), (pc, pg)) in base_preds.iter().zip(pert_preds.iter()).skip(1) {
+                    let sc = (pc - bc) / max_d;
+                    let sg = (pg - bg) / max_d;
+                    sum_sq += sc * sc + sg * sg;
+                }
+                let n = (base_preds.len().saturating_sub(1)).max(1) as f64;
+                let val = canonicalize_f64((max_d * (sum_sq / (2.0 * n)).sqrt()) / rel_step);
+                if !val.is_finite() {
+                    return Err(CalibrationError::SolverFailure(
+                        "non-finite parameter sensitivity".to_owned(),
+                    ));
+                }
+                val
+            }
         };
         min_s = min_s.min(sens);
         max_s = max_s.max(sens);
         let name = PARAM_NAMES[i].to_owned();
-        if sens < min_sensitivity {
+        if !sens.is_finite() || sens < min_sensitivity {
             unidentifiable_params.push(name.clone());
         }
         sensitivities.insert(name, sens);
@@ -375,6 +481,8 @@ pub fn calibrate_thermal_plant(
 ) -> Result<CalibrationReport, CalibrationError> {
     validate_split("train", &dataset.train)?;
     validate_split("holdout", &dataset.holdout)?;
+    validate_bounds_and_params(&initial, &bounds, false)?;
+    validate_thresholds(&thresholds)?;
 
     let min_arr = params_to_array(&bounds.min);
     let max_arr = params_to_array(&bounds.max);
@@ -426,6 +534,11 @@ pub fn calibrate_thermal_plant(
 
     // Declared conservative uncertainty bound (1.5x holdout max abs error, floor 0.5 C).
     let declared_uncertainty_c = canonicalize_f64((holdout_metrics.max_abs_err_c * 1.5).max(0.5));
+    if !declared_uncertainty_c.is_finite() {
+        return Err(CalibrationError::SolverFailure(
+            "non-finite declared_uncertainty_c".to_owned(),
+        ));
+    }
     let thresholds_met = best_train.combined_rmse_c <= thresholds.max_train_rmse_c
         && holdout_metrics.combined_rmse_c <= thresholds.max_holdout_rmse_c
         && holdout_metrics.max_abs_err_c <= thresholds.max_holdout_abs_err_c
@@ -453,6 +566,28 @@ pub fn generate_synthetic_trajectory(
             count: schedule.len(),
         });
     }
+    for (idx, &(t, p_cpu, p_gpu, amb, fan, pump)) in schedule.iter().enumerate() {
+        if !p_cpu.is_finite()
+            || !p_gpu.is_finite()
+            || !amb.is_finite()
+            || p_cpu < 0.0
+            || p_gpu < 0.0
+        {
+            return Err(CalibrationError::InvalidSchedule(
+                "power/ambient values must be finite and power >= 0.0",
+            ));
+        }
+        if fan > 100 || pump > 100 {
+            return Err(CalibrationError::InvalidSchedule(
+                "fan or pump duty exceeds 100%",
+            ));
+        }
+        if idx > 0 && t <= schedule[idx - 1].0 {
+            return Err(CalibrationError::InvalidSchedule(
+                "schedule timestamps must be strictly increasing",
+            ));
+        }
+    }
     let solver = BackwardEulerSolver::default();
     let (t0, p_cpu0, p_gpu0, amb0, fan0, pump0) = schedule[0];
     let mut plant = AdversarialPlantEnvelope::new(*truth, amb0);
@@ -467,13 +602,13 @@ pub fn generate_synthetic_trajectory(
     let mut out = Vec::with_capacity(schedule.len());
     out.push(ThermalObservation {
         boot_ns: t0,
-        cpu_power_w: p_cpu0,
-        gpu_power_w: p_gpu0,
-        ambient_temp_c: amb0,
+        cpu_power_w: canonicalize_f64(p_cpu0),
+        gpu_power_w: canonicalize_f64(p_gpu0),
+        ambient_temp_c: canonicalize_f64(amb0),
         fan_duty_pct: fan0,
         pump_duty_pct: pump0,
-        observed_cpu_temp_c: plant.cpu_temp_c,
-        observed_gpu_temp_c: plant.gpu_temp_c,
+        observed_cpu_temp_c: canonicalize_f64(plant.cpu_temp_c),
+        observed_gpu_temp_c: canonicalize_f64(plant.gpu_temp_c),
     });
 
     for win in schedule.windows(2) {
@@ -603,5 +738,70 @@ mod tests {
         assert!(id_rep
             .unidentifiable_params
             .contains(&"pump_cooling_gain".to_owned()));
+    }
+
+    #[test]
+    fn calibration_rejects_invalid_bounds_thresholds_schedules_and_extreme_values() {
+        let truth = ThermalPlantParams::default();
+        let sched = [
+            (0u64, 40.0, 20.0, 25.0, 40u8, 50u8),
+            (5_000_000_000, 70.0, 50.0, 25.0, 70, 80),
+        ];
+        let samples = generate_synthetic_trajectory(&truth, &sched).unwrap();
+        let ds = CalibrationDataset {
+            train: samples.clone(),
+            holdout: samples.clone(),
+        };
+
+        // Inverted bounds must return Err(InvalidBounds), never panic in f64::clamp.
+        let mut bad_bounds = ParameterBounds::default();
+        bad_bounds.min.c_cpu_j_per_k = 90.0;
+        bad_bounds.max.c_cpu_j_per_k = 10.0;
+        assert!(matches!(
+            calibrate_thermal_plant(&ds, truth, bad_bounds, CalibrationThresholds::default(), 5),
+            Err(CalibrationError::InvalidBounds(_))
+        ));
+
+        // NaN sensitivity threshold must fail closed.
+        assert!(matches!(
+            assess_identifiability(&truth, &ParameterBounds::default(), &samples, f64::NAN),
+            Err(CalibrationError::InvalidThresholds(_))
+        ));
+
+        // Infinite threshold in CalibrationThresholds must fail closed.
+        let inf_th = CalibrationThresholds {
+            max_holdout_rmse_c: f64::INFINITY,
+            ..CalibrationThresholds::default()
+        };
+        assert!(matches!(
+            calibrate_thermal_plant(&ds, truth, ParameterBounds::default(), inf_th, 5),
+            Err(CalibrationError::InvalidThresholds(_))
+        ));
+
+        // Duplicate timestamps & >100% duty in generate_synthetic_trajectory fail closed.
+        assert!(matches!(
+            generate_synthetic_trajectory(
+                &truth,
+                &[(0, 40.0, 20.0, 25.0, 40, 50), (0, 40.0, 20.0, 25.0, 40, 50)]
+            ),
+            Err(CalibrationError::InvalidSchedule(_))
+        ));
+        assert!(matches!(
+            generate_synthetic_trajectory(
+                &truth,
+                &[
+                    (0, 40.0, 20.0, 25.0, 150, 50),
+                    (1_000, 40.0, 20.0, 25.0, 50, 50)
+                ]
+            ),
+            Err(CalibrationError::InvalidSchedule(_))
+        ));
+
+        // Extreme finite observation 1e200 must compute finite RMSE without squaring overflow.
+        let mut extreme = samples;
+        extreme[1].observed_cpu_temp_c = 1e200;
+        let (m, _) = evaluate_trajectory(&truth, &extreme).unwrap();
+        assert!(m.rmse_cpu_c.is_finite());
+        assert!(m.combined_rmse_c.is_finite());
     }
 }

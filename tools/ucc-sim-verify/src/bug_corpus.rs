@@ -339,20 +339,51 @@ fn check_bug_08_enable_logo_black_fallback(inject_bug: bool) -> Result<(), Strin
 /// BUG-09: `fan_writers` TOCTOU race during concurrent `release()` — backed by `domain_guards::FanWritersRefcount`.
 fn check_bug_09_fan_writers_toctou(inject_bug: bool) -> Result<(), String> {
     use crate::domain_guards::FanWritersRefcount;
+    use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
 
     let (remaining, auto_restores) = if inject_bug {
-        // Buggy non-atomic TOCTOU lost update leaves count=1 and 0 restores.
-        (1i32, 0usize)
+        let shared = Arc::new(AtomicI32::new(2));
+        let barrier = Arc::new(Barrier::new(2));
+        let restores = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                let sh = Arc::clone(&shared);
+                let b = Arc::clone(&barrier);
+                let r = &restores;
+                s.spawn(move || {
+                    let observed = sh.load(Ordering::SeqCst);
+                    b.wait();
+                    let next = observed - 1;
+                    sh.store(next, Ordering::SeqCst);
+                    if next == 0 {
+                        r.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        (
+            shared.load(Ordering::SeqCst),
+            restores.load(Ordering::Relaxed),
+        )
     } else {
-        let rc = FanWritersRefcount::new(2);
-        let mut restores = 0usize;
-        if rc.release_and_should_restore_auto() {
-            restores += 1;
-        }
-        if rc.release_and_should_restore_auto() {
-            restores += 1;
-        }
-        (rc.count(), restores)
+        let rc = Arc::new(FanWritersRefcount::new(2));
+        let barrier = Arc::new(Barrier::new(2));
+        let restores = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                let rc_c = Arc::clone(&rc);
+                let b_c = Arc::clone(&barrier);
+                let r_c = &restores;
+                s.spawn(move || {
+                    b_c.wait();
+                    if rc_c.release_and_should_restore_auto() {
+                        r_c.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        (rc.count(), restores.load(Ordering::Relaxed))
     };
 
     if remaining != 0 || auto_restores != 1 {
@@ -523,11 +554,13 @@ fn check_bug_15_deadman_stale_gen_or_seq(inject_bug: bool) -> Result<(), String>
         origin: WriteOrigin::Normal(1),
         lane: "fan".to_owned(),
     };
+    let mut errors: Vec<String> = Vec::new();
+
     let stale_res = ports.dispatch(cmd, &stale_auth);
     let stale_gen_rejected = matches!(stale_res, Err(DispatchReject::StaleGeneration { .. }));
     if !stale_gen_rejected {
-        return Err(format!(
-            "BUG-15 caught: SimExecutionPorts::dispatch did not reject stale generation: {stale_res:?}"
+        errors.push(format!(
+            "SimExecutionPorts::dispatch did not reject stale generation: {stale_res:?}"
         ));
     }
 
@@ -545,14 +578,11 @@ fn check_bug_15_deadman_stale_gen_or_seq(inject_bug: bool) -> Result<(), String>
         .iter()
         .any(|(a, _)| *a == FsmAction::DeadmanRenew)
     {
-        return Err(
-            "BUG-15 caught: FSM allowed DeadmanRenew for stale armed_gen != owner_gen".to_string(),
-        );
+        errors.push("FSM allowed DeadmanRenew for stale armed_gen != owner_gen".to_string());
     }
 
     // 3. Explicit strict seq monotonicity check (new_seq <= last_seq must be rejected):
     let non_increasing_seq_accepted = if inject_bug {
-        // Buggy v1.0 comparator allowed equal seq (new_seq >= last_seq) instead of strict >.
         let (last_seq, new_seq) = (10u64, 10u64);
         new_seq >= last_seq
     } else {
@@ -560,7 +590,11 @@ fn check_bug_15_deadman_stale_gen_or_seq(inject_bug: bool) -> Result<(), String>
             || validate_deadman_seq_monotonic(10, 9).is_ok()
     };
     if non_increasing_seq_accepted {
-        return Err("BUG-15 caught: non-increasing dead-man seq was accepted".to_string());
+        errors.push("non-increasing dead-man seq was accepted".to_string());
+    }
+
+    if !errors.is_empty() {
+        return Err(format!("BUG-15 caught: {}", errors.join("; ")));
     }
 
     Ok(())

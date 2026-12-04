@@ -7,14 +7,17 @@
 //! (`ActionEnvelope`, `ActionRequest`, `CoreCommand`, `ActionOutcome`) directly into the
 //! simulation stand without touching any production code or root `Cargo.lock`.
 
-use std::sync::{mpsc, Arc, Barrier};
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::Duration;
 
 use ucc_contracts::{
-    ActionEnvelope, ActionOrigin, ActionOutcome, ActionPayload, ActionRequest, AuthContext,
-    CoreCommand, ExecuteActionResponseDto, GetActiveLeasesResponseDto, GetCapabilitiesResponseDto,
-    GetDiagnosticsResponseDto, LeaseScope, LeaseSpec, SessionIdentity, CONTRACT_VERSION,
+    ActionEnvelope, ActionErrorCode, ActionOrigin, ActionOutcome, ActionPayload, ActionRequest,
+    AuthContext, CallerPrincipal, CoreCommand, ExecuteActionResponseDto,
+    GetActiveLeasesResponseDto, GetCapabilitiesResponseDto, GetDiagnosticsResponseDto, LeaseScope,
+    LeaseSpec, PrivilegeLevel, SessionIdentity, TrustZone, CONTRACT_VERSION,
     FORBIDDEN_PUMP_VOLTAGE_CODE,
 };
 use ucc_core::clock::{DeterministicClock, MockDeterministicClock};
@@ -54,8 +57,14 @@ impl M16StandHarness {
     /// Builds a fresh stand harness backed by the real production `ucc-daemon-core` components.
     #[must_use]
     pub fn new(read_only_preview: bool) -> Self {
+        Self::with_quotas(read_only_preview, LeaseQuotas::default())
+    }
+
+    /// Builds a stand harness with custom `LeaseQuotas` (e.g., high-worker Mode B runs).
+    #[must_use]
+    pub fn with_quotas(read_only_preview: bool, quotas: LeaseQuotas) -> Self {
         let state_store = Arc::new(StateStore::new(StateSnapshot::default()));
-        let lease_manager = Arc::new(LeaseManager::new(LeaseQuotas::default()));
+        let lease_manager = Arc::new(LeaseManager::new(quotas));
         let arbiter = Arc::new(HardwareArbiter::new(ArbiterLimits::default()));
         let capabilities = Arc::new(CapabilityRegistry::default());
         let event_bus = Arc::new(EventBus::new());
@@ -124,14 +133,16 @@ impl M16StandHarness {
         };
         let resp = self.executor.execute(env);
         if self.black_box.is_enabled() {
+            let payload_json = serde_json::json!({
+                "correlation_id": corr_id,
+                "outcome": &resp.outcome,
+            })
+            .to_string();
             let _ = self.black_box.push(
                 self.clock.boot_now().boot_ns,
                 "m16_action",
                 TracePrivacyClass::PublicTelemetry,
-                format!(
-                    r#"{{"correlation_id":{corr_id},"outcome":"{:?}"}}"#,
-                    resp.outcome
-                ),
+                payload_json,
             );
         }
         resp
@@ -143,13 +154,13 @@ impl M16StandHarness {
         self.executor.get_capabilities_dto()
     }
 
-    /// Lock-free `GetActiveLeasesJSON` DTO projection from production `ActionExecutor`.
+    /// `GetActiveLeasesJSON` DTO projection from production `ActionExecutor`.
     #[must_use]
     pub fn active_leases_dto(&self) -> GetActiveLeasesResponseDto {
         self.executor.get_active_leases_dto()
     }
 
-    /// Lock-free `GetDiagnosticsJSON` DTO projection from production `ActionExecutor`.
+    /// `GetDiagnosticsJSON` DTO projection from production `ActionExecutor`.
     #[must_use]
     pub fn diagnostics_dto(&self) -> GetDiagnosticsResponseDto {
         self.executor.get_diagnostics_dto()
@@ -160,15 +171,18 @@ impl M16StandHarness {
 #[must_use]
 pub fn normalize_m16_outcome(outcome: &ActionOutcome) -> NormalizedOutcome {
     match outcome {
-        ActionOutcome::Applied { .. }
-        | ActionOutcome::Coalesced { .. }
-        | ActionOutcome::Superseded { .. } => NormalizedOutcome::Committed,
-        ActionOutcome::CancelledBeforeExecution | ActionOutcome::Rejected(_) => {
-            NormalizedOutcome::Rejected
-        }
-        ActionOutcome::PartiallyApplied { .. } | ActionOutcome::OutcomeUnknown { .. } => {
-            NormalizedOutcome::DegradedSafe
-        }
+        ActionOutcome::Applied { .. } => NormalizedOutcome::Committed,
+        ActionOutcome::Coalesced { .. }
+        | ActionOutcome::Superseded { .. }
+        | ActionOutcome::PartiallyApplied { .. }
+        | ActionOutcome::OutcomeUnknown { .. } => NormalizedOutcome::DegradedSafe,
+        ActionOutcome::CancelledBeforeExecution => NormalizedOutcome::Rejected,
+        ActionOutcome::Rejected(err) => match err.code {
+            ActionErrorCode::CapabilityUnavailable
+            | ActionErrorCode::HardwareUnavailable
+            | ActionErrorCode::QueueFull => NormalizedOutcome::InfrastructureError,
+            _ => NormalizedOutcome::Rejected,
+        },
     }
 }
 
@@ -177,20 +191,28 @@ pub fn normalize_m16_outcome(outcome: &ActionOutcome) -> NormalizedOutcome {
 #[must_use]
 pub fn run_baseline_vs_m16_differential() -> DifferentialReport {
     let mut harness = M16StandHarness::new(false);
-    let auth = AuthContext::core_internal("stand-diff");
+    let auth = AuthContext {
+        principal: CallerPrincipal::unix_uid(1000, None),
+        granted: PrivilegeLevel::ManageHardware,
+        trust_zone: TrustZone::Zone3UserSession,
+    };
 
-    // Scenario 1: Benign profile apply (matches baseline Committed).
+    // Scenario 1: Benign temporary profile apply (matches baseline Committed).
     let r_profile = harness.execute_core_command(
         CoreCommand::SetTempProfile {
             profile_id: "Balanced".to_owned(),
         },
         auth.clone(),
         None,
-        None,
+        Some(LeaseSpec {
+            scope: LeaseScope::ExplicitOrProfileBound,
+            ttl_ms: None,
+        }),
         Some("diff-profile-1".to_owned()),
     );
 
-    // Scenario 2: Forbidden V12 pump voltage in profile (BUG-07: legacy baseline allowed, M16 rejects).
+    // Scenario 2: Direct SetWaterCoolerPumpVoltage with forbidden V12 code
+    // (BUG-07: legacy baseline allowed, M16 rejects fail-closed with SafetyRejected).
     let r_pump_v12 = harness.execute_core_command(
         CoreCommand::SetWaterCoolerPumpVoltage {
             voltage_code: FORBIDDEN_PUMP_VOLTAGE_CODE,
@@ -201,14 +223,10 @@ pub fn run_baseline_vs_m16_differential() -> DifferentialReport {
         None,
     );
 
-    // Scenario 3: Clear temporary profile (matches baseline Committed).
-    let r_clear = harness.execute_core_command(
-        CoreCommand::SetSensorDataCollectionStatus { enabled: true },
-        auth,
-        None,
-        None,
-        None,
-    );
+    // Scenario 3: Clear temporary profile (matches baseline Committed and revokes temp lease).
+    let r_clear =
+        harness.execute_core_command(CoreCommand::ClearTempProfile, auth, None, None, None);
+    let clear_revoked_all = harness.active_leases_dto().leases.is_empty();
 
     let baseline = vec![
         ScenarioRunSummary {
@@ -243,13 +261,17 @@ pub fn run_baseline_vs_m16_differential() -> DifferentialReport {
         ScenarioRunSummary {
             scenario_id: "m16-pump-v12-forbidden".to_owned(),
             outcome: normalize_m16_outcome(&r_pump_v12.outcome),
-            positive_witness: matches!(r_pump_v12.outcome, ActionOutcome::Rejected(_)),
+            positive_witness: matches!(
+                &r_pump_v12.outcome,
+                ActionOutcome::Rejected(err) if err.code == ActionErrorCode::SafetyRejected
+            ),
             observed_violations: Vec::new(),
         },
         ScenarioRunSummary {
             scenario_id: "m16-clear-temp-profile".to_owned(),
             outcome: normalize_m16_outcome(&r_clear.outcome),
-            positive_witness: matches!(r_clear.outcome, ActionOutcome::Applied { .. }),
+            positive_witness: matches!(r_clear.outcome, ActionOutcome::Applied { .. })
+                && clear_revoked_all,
             observed_violations: Vec::new(),
         },
     ];
@@ -266,54 +288,48 @@ pub fn run_baseline_vs_m16_differential() -> DifferentialReport {
     compare_differential(&baseline, &candidate, &allowlist)
 }
 
-/// Runs a real multi-threaded Mode B workload over channel IPC directly against the production
+/// Runs a real multi-threaded Mode B workload directly against the concurrent production
 /// `ucc-daemon-core::ActionExecutor` + `LeaseManager` (`STAND.MODE-B` + `STAND.INTEGRATION`).
 #[must_use]
 pub fn run_mode_b_m16_concurrent(config: ModeBConfig) -> ModeBReport {
     let workers = config.worker_threads.max(1);
     let ops = config.ops_per_worker.max(1);
-    let harness = M16StandHarness::new(false);
+
+    let mut quotas = LeaseQuotas::default();
+    quotas.core_reserved_slots = quotas.core_reserved_slots.max(workers);
+    quotas.max_total_leases = quotas.max_total_leases.max(workers.saturating_mul(2));
+
+    let harness = M16StandHarness::with_quotas(false, quotas);
     let executor = Arc::clone(&harness.executor);
     let lease_manager = Arc::clone(&harness.lease_manager);
     let clock = Arc::clone(&harness.clock);
 
-    enum M16Ipc {
-        Exec {
-            env: Box<ActionEnvelope>,
-            reply: mpsc::Sender<ActionOutcome>,
-        },
-        KillSession {
-            session: SessionIdentity,
-        },
-    }
-
-    let (tx, rx) = mpsc::channel::<M16Ipc>();
     let barrier = Arc::new(Barrier::new(workers));
-
-    let mut committed_ops = 0usize;
-    let mut rejected_or_degraded_ops = 0usize;
-    let mut abrupt_disconnects_handled = 0usize;
+    let committed_ops = AtomicUsize::new(0);
+    let rejected_or_degraded_ops = AtomicUsize::new(0);
+    let abrupt_disconnects_handled = AtomicUsize::new(0);
 
     thread::scope(|s| {
         for worker_id in 0..workers {
-            let wtx = tx.clone();
+            let exec = Arc::clone(&executor);
+            let lm = Arc::clone(&lease_manager);
+            let clk = Arc::clone(&clock);
             let b = Arc::clone(&barrier);
+            let committed = &committed_ops;
+            let rejected = &rejected_or_degraded_ops;
+            let disconnects = &abrupt_disconnects_handled;
             s.spawn(move || {
                 b.wait();
+                let auth = AuthContext::core_internal(format!("worker-{worker_id}"));
                 let session = SessionIdentity::new(
                     format!("mode-b-conn-{worker_id}"),
                     1,
-                    format!("worker-{worker_id}"),
+                    auth.principal.quota_key.clone(),
                 );
+                let disconnect_after_seq = if ops >= 2 { ops / 2 } else { 1 };
                 for seq in 0..ops {
-                    if config.inject_abrupt_disconnect && worker_id == 0 && seq == ops / 2 {
-                        let _ = wtx.send(M16Ipc::KillSession {
-                            session: session.clone(),
-                        });
-                        break;
-                    }
-                    let (rtx, rrx) = mpsc::channel();
-                    let corr = ((worker_id as u64 + 1) << 16) | (seq as u64 + 1);
+                    clk.advance_awake(Duration::from_millis(1));
+                    let corr = ((worker_id as u64 + 1) << 32) | (seq as u64 + 1);
                     let action_payload = ActionPayload::Core(CoreCommand::SetTempProfile {
                         profile_id: format!("Quiet-{worker_id}-{seq}"),
                     });
@@ -334,58 +350,86 @@ pub fn run_mode_b_m16_concurrent(config: ModeBConfig) -> ModeBReport {
                         origin: ActionOrigin::Internal {
                             component: format!("mode-b-worker-{worker_id}"),
                         },
-                        auth: AuthContext::core_internal(format!("worker-{worker_id}")),
+                        auth: auth.clone(),
                         session: Some(session.clone()),
                     };
-                    if wtx
-                        .send(M16Ipc::Exec {
-                            env: Box::new(env),
-                            reply: rtx,
-                        })
-                        .is_ok()
-                    {
-                        let _ = rrx.recv();
-                    }
-                }
-            });
-        }
-        drop(tx);
-
-        while let Ok(msg) = rx.recv() {
-            match msg {
-                M16Ipc::Exec { env, reply } => {
-                    clock.advance_awake(Duration::from_millis(1));
-                    let resp = executor.execute(*env);
+                    let resp = exec.execute(env);
                     match resp.outcome {
                         ActionOutcome::Applied { .. }
                         | ActionOutcome::Coalesced { .. }
                         | ActionOutcome::Superseded { .. } => {
-                            committed_ops += 1;
+                            committed.fetch_add(1, Ordering::Relaxed);
                         }
                         _ => {
-                            rejected_or_degraded_ops += 1;
+                            rejected.fetch_add(1, Ordering::Relaxed);
                         }
                     }
-                    let _ = reply.send(resp.outcome);
+
+                    if config.inject_abrupt_disconnect
+                        && worker_id == 0
+                        && seq + 1 == disconnect_after_seq
+                    {
+                        let revoked = lm.revoke_session(&session);
+                        let active_ids: BTreeSet<u64> = exec
+                            .get_active_leases_dto()
+                            .leases
+                            .iter()
+                            .map(|l| l.lease_id)
+                            .collect();
+                        let none_remaining =
+                            revoked.iter().all(|h| !active_ids.contains(&h.lease_id));
+
+                        // ADR-11: verify post-revoke resurrection attempt on same session fails closed.
+                        let post_payload = ActionPayload::Core(CoreCommand::SetTempProfile {
+                            profile_id: "ResurrectionAttempt".to_owned(),
+                        });
+                        let post_env = ActionEnvelope {
+                            correlation_id: ((worker_id as u64 + 1) << 32) | 0xFFFF_FFFF,
+                            request: ActionRequest {
+                                id: post_payload.action_id(),
+                                schema_version: CONTRACT_VERSION,
+                                idempotency_key: Some("idem-post-revoke".to_owned()),
+                                expected_revision: None,
+                                deadline_ms: Some(5_000),
+                                payload: post_payload,
+                                lease: Some(LeaseSpec {
+                                    scope: LeaseScope::SessionBound,
+                                    ttl_ms: Some(10_000),
+                                }),
+                            },
+                            origin: ActionOrigin::Internal {
+                                component: format!("mode-b-worker-{worker_id}"),
+                            },
+                            auth: auth.clone(),
+                            session: Some(session.clone()),
+                        };
+                        let post_resp = exec.execute(post_env);
+                        let fenced = matches!(post_resp.outcome, ActionOutcome::Rejected(_));
+                        if fenced {
+                            rejected.fetch_add(1, Ordering::Relaxed);
+                        }
+                        if !revoked.is_empty() && none_remaining && fenced {
+                            disconnects.fetch_add(1, Ordering::Relaxed);
+                        }
+                        break;
+                    }
                 }
-                M16Ipc::KillSession { session } => {
-                    let _ = lease_manager.revoke_session(&session);
-                    abrupt_disconnects_handled += 1;
-                }
-            }
+            });
         }
     });
 
-    let total_requests = committed_ops + rejected_or_degraded_ops;
+    let committed = committed_ops.load(Ordering::Relaxed);
+    let rejected = rejected_or_degraded_ops.load(Ordering::Relaxed);
+    let disconnects = abrupt_disconnects_handled.load(Ordering::Relaxed);
+    let total_requests = committed + rejected;
     ModeBReport {
         worker_threads: workers,
         total_requests,
-        committed_ops,
-        rejected_or_degraded_ops,
-        abrupt_disconnects_handled,
-        positive_witness: committed_ops > 0,
-        liveness_ok: total_requests > 0
-            && (!config.inject_abrupt_disconnect || abrupt_disconnects_handled == 1),
+        committed_ops: committed,
+        rejected_or_degraded_ops: rejected,
+        abrupt_disconnects_handled: disconnects,
+        positive_witness: committed > 0,
+        liveness_ok: total_requests > 0 && (!config.inject_abrupt_disconnect || disconnects == 1),
     }
 }
 
@@ -393,6 +437,7 @@ pub fn run_mode_b_m16_concurrent(config: ModeBConfig) -> ModeBReport {
 mod tests {
     use super::*;
     use crate::diff_runner::DiffCohort;
+    use ucc_contracts::ActionError;
 
     #[test]
     fn stand_integration_executes_real_m16_daemon_core_and_records_black_box() {
@@ -410,10 +455,13 @@ mod tests {
         );
         assert!(matches!(resp.outcome, ActionOutcome::Applied { .. }));
         assert_eq!(harness.black_box.len(), 1);
+        let trace = harness.black_box.export_trace("stand-int");
+        assert!(serde_json::from_str::<serde_json::Value>(&trace.records[0].payload_json).is_ok());
         assert_eq!(
             harness.capabilities_dto().contract_version,
             CONTRACT_VERSION
         );
+        assert!(!harness.active_leases_dto().leases.is_empty());
         assert!(harness.diagnostics_dto().published_revision >= 1);
     }
 
@@ -425,6 +473,24 @@ mod tests {
         assert_eq!(
             report.cohort_counts.get(&DiffCohort::AllowlistedBugFix),
             Some(&1)
+        );
+        let bug07 = report
+            .results
+            .iter()
+            .find(|r| r.scenario_id == "m16-pump-v12-forbidden")
+            .expect("BUG-07 scenario present");
+        assert_eq!(bug07.matched_bug_id.as_deref(), Some("BUG-07"));
+
+        assert_eq!(
+            normalize_m16_outcome(&ActionOutcome::Superseded { superseded_by: 99 }),
+            NormalizedOutcome::DegradedSafe
+        );
+        assert_eq!(
+            normalize_m16_outcome(&ActionOutcome::Rejected(ActionError::non_retryable(
+                ActionErrorCode::CapabilityUnavailable,
+                "unwired",
+            ))),
+            NormalizedOutcome::InfrastructureError
         );
     }
 
@@ -439,5 +505,24 @@ mod tests {
         assert!(report.liveness_ok);
         assert_eq!(report.abrupt_disconnects_handled, 1);
         assert!(report.committed_ops > 0);
+
+        let one = run_mode_b_m16_concurrent(ModeBConfig {
+            worker_threads: 1,
+            ops_per_worker: 1,
+            inject_abrupt_disconnect: true,
+        });
+        assert!(one.positive_witness);
+        assert!(one.liveness_ok);
+        assert_eq!(one.abrupt_disconnects_handled, 1);
+
+        let ten = run_mode_b_m16_concurrent(ModeBConfig {
+            worker_threads: 10,
+            ops_per_worker: 2,
+            inject_abrupt_disconnect: false,
+        });
+        assert!(ten.positive_witness);
+        assert!(ten.liveness_ok);
+        assert_eq!(ten.abrupt_disconnects_handled, 0);
+        assert_eq!(ten.committed_ops, 20);
     }
 }

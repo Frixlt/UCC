@@ -306,8 +306,13 @@ impl ProfileTxController {
                     ..
                 } => {}
                 _ if has_durability_unknown => {
+                    let any_thermal_override = steps.iter().any(|st| {
+                        ports
+                            .read_resource(&st.resource)
+                            .is_some_and(|slot| slot.thermal_override_active)
+                    });
                     self.state.health = ControllerHealth::Degraded {
-                        has_compensation_conflict: false,
+                        has_compensation_conflict: any_thermal_override,
                         mode_reapply_pending: true,
                     };
                 }
@@ -501,10 +506,14 @@ impl ProfileTxController {
         }
 
         let report = self.execute_tx(&steps, auth, deadline, ports, clock, faults);
-        if report.outcome == TxOutcome::Committed {
+        if report.outcome == TxOutcome::Committed && self.state.health == ControllerHealth::Healthy
+        {
             Ok(self.state.health)
         } else {
-            Err(format!("reconcile did not commit: {:?}", report.outcome))
+            Err(format!(
+                "reconcile did not restore Healthy state (outcome={:?}, health={:?})",
+                report.outcome, self.state.health
+            ))
         }
     }
 
@@ -616,12 +625,17 @@ impl FanSafetyController {
             }
         }
 
-        // Disarm manual fan control before sleep.
+        // Disarm manual fan control and clear any latched fan thermal overrides before sleep.
         if let Some(slot) = ports.hardware.resources.get_mut(&ResourceKey::FanMode) {
             slot.value = ResourceValue::Text("auto".to_owned());
             slot.rev = slot.rev.saturating_add(1);
             slot.last_origin = WriteOrigin::SafeReset;
             slot.thermal_override_active = false;
+        }
+        for (key, slot) in &mut ports.hardware.resources {
+            if matches!(key, ResourceKey::FanDuty(_)) {
+                slot.thermal_override_active = false;
+            }
         }
         controller.state.thermal_state = ThermalSafetyState::AutoVerified;
 

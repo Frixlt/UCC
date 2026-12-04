@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![forbid(unsafe_code)]
 //! Phase 0a-Clock & Phase 1 Property-Based Tests (`>= 512` cases per property)
 //! with deterministic shrinking and regression replay.
 
@@ -261,7 +262,7 @@ fn prop_write_state_11_states_closed_and_no_false_rolled_back() {
                     || (prev == WriteState::SafeAuto && op == WriteOp::Resume)
                     || (next == WriteState::Applied || next == WriteState::SafeAuto)
                 {
-                    tainted_in_epoch = sm.epoch_uncertain_taint;
+                    tainted_in_epoch = false;
                 }
             }
             Ok(())
@@ -406,9 +407,38 @@ fn prop_regression_file_replays_all_recorded_seeds() {
             | "write_state_stateful_sequences_10_to_50" => {
                 run_property(cfg, gen_op_sequence, |ops| {
                     let mut sm = WriteStateMachine::new();
+                    let mut tainted_in_epoch = false;
                     for &op in ops {
-                        sm.apply(op);
+                        let prev = sm.state;
+                        let next = sm.apply(op);
                         sm.check_invariants()?;
+                        if matches!(
+                            next,
+                            WriteState::OutcomeUnknown
+                                | WriteState::CompensationUnknown
+                                | WriteState::CompensationConflict
+                        ) {
+                            tainted_in_epoch = true;
+                        }
+                        if tainted_in_epoch && next == WriteState::RolledBack {
+                            return Err(format!(
+                                "regression replay reached RolledBack after uncertain/conflict (prev={prev:?}, op={op:?})"
+                            ));
+                        }
+                        if matches!(op, WriteOp::ResetSafeAuto | WriteOp::ThermalOverride)
+                            || (matches!(
+                                prev,
+                                WriteState::Idle
+                                    | WriteState::Applied
+                                    | WriteState::RolledBack
+                                    | WriteState::SafeAuto
+                            ) && op == WriteOp::Dispatch
+                                && !sm.suspended)
+                            || (prev == WriteState::SafeAuto && op == WriteOp::Resume)
+                            || (next == WriteState::Applied || next == WriteState::SafeAuto)
+                        {
+                            tainted_in_epoch = false;
+                        }
                     }
                     Ok(())
                 })

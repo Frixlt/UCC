@@ -1041,4 +1041,118 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn phase3_wave_c_durability_unknown_override_conflict_and_nan_black_box_json() {
+        let mut rt = SimRuntime::new(901, "wave-c-backlog");
+        rt.configure_black_box(BlackBoxConfig::enabled(8192, false));
+        rt.ports.hardware.cpu_temp_c = f64::NAN;
+        rt.schedule(
+            1_000,
+            SimPhase::OracleAudit,
+            0,
+            1,
+            SimEventPayload::OracleAudit,
+        )
+        .unwrap();
+        let _ = rt.run_until(2_000);
+        let exported = rt.black_box.export_trace("nan-audit");
+        assert_eq!(exported.records.len(), 1);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&exported.records[0].payload_json).expect("valid RFC8259 JSON");
+        assert!(parsed["cpu_temp_c"].is_null());
+
+        // WorldSnapshot digest distinguishes NaN vs +Inf and round-trips cleanly.
+        let mut rt_inf = SimRuntime::new(901, "wave-c-backlog");
+        rt_inf.ports.hardware.cpu_temp_c = f64::INFINITY;
+        let snap_nan = rt.snapshot();
+        let snap_inf = rt_inf.snapshot();
+        assert_ne!(snap_nan.digest_sha256(), snap_inf.digest_sha256());
+        let rt_bytes = snap_nan.canonical_bytes().unwrap();
+        let decoded: WorldSnapshot = serde_json::from_slice(&rt_bytes).expect("round-trip NaN");
+        assert!(decoded.hardware_state.cpu_temp_c.is_nan());
+
+        // AppliedDurabilityUnknown via execute_tx enters Degraded and exit_degraded_reconcile fails if still Degraded.
+        let mut ports = SimExecutionPorts::new(4);
+        let mut ctrl = ProfileTxController::new();
+        let clock = SimClock::new([0x77; 16], 1_000_000, 1_000_000, 1_767_225_600_000_000_000);
+        let mut faults = FaultEngine::default();
+        faults.add_rule(
+            Some("fan_duty_0".to_owned()),
+            FaultPoint::AfterAckBeforeDurability,
+            FaultKind::Enospc,
+            Some(1),
+        );
+        let auth = AuthToken {
+            principal: "test".to_owned(),
+            owner_generation: ports.current_generation(),
+            authorized: true,
+        };
+        let rep = ctrl.execute_tx(
+            &[ProfileTxStep {
+                resource: ResourceKey::FanDuty(0),
+                target_value: ResourceValue::Int(55),
+            }],
+            &auth,
+            OpDeadline::Awake(AwakeInstant(5_000_000_000)),
+            &mut ports,
+            &clock,
+            &mut faults,
+        );
+        assert_eq!(rep.outcome, TxOutcome::Committed);
+        assert!(matches!(
+            ctrl.state.health,
+            ControllerHealth::Degraded {
+                has_compensation_conflict: false,
+                ..
+            }
+        ));
+
+        // AfterAckBeforeDurability EcThermalOverride must latch has_compensation_conflict=true.
+        let mut faults2 = FaultEngine::default();
+        faults2.add_rule(
+            Some("fan_duty_0".to_owned()),
+            FaultPoint::AfterAckBeforeDurability,
+            FaultKind::EcThermalOverride {
+                override_value: 100,
+            },
+            Some(1),
+        );
+        let _ = ctrl.execute_tx(
+            &[ProfileTxStep {
+                resource: ResourceKey::FanDuty(0),
+                target_value: ResourceValue::Int(50),
+            }],
+            &auth,
+            OpDeadline::Awake(AwakeInstant(5_000_000_000)),
+            &mut ports,
+            &clock,
+            &mut faults2,
+        );
+        assert!(matches!(
+            ctrl.state.health,
+            ControllerHealth::Degraded {
+                has_compensation_conflict: true,
+                ..
+            }
+        ));
+        assert!(ctrl
+            .exit_degraded_reconcile(
+                &auth,
+                OpDeadline::Awake(AwakeInstant(6_000_000_000)),
+                &mut ports,
+                &clock,
+                &mut faults2,
+            )
+            .is_err());
+
+        // prepare_for_sleep clears thermal_override_active on FanDuty(_) as well as FanMode.
+        let _ = crate::controller::FanSafetyController::prepare_for_sleep(&mut ctrl, &mut ports);
+        assert!(
+            !ports
+                .read_resource(&ResourceKey::FanDuty(0))
+                .unwrap()
+                .thermal_override_active
+        );
+    }
 }

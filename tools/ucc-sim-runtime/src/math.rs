@@ -27,12 +27,57 @@ pub fn canonicalize_f64(x: f64) -> f64 {
     }
 }
 
-/// Serde serializer helper that canonicalizes an `f64` (`-0.0 -> +0.0`) before encoding.
+/// Serde serializer helper that canonicalizes an `f64` (`-0.0 -> +0.0`) and encodes
+/// non-finite values (`NaN`, `+Inf`, `-Inf`) as distinct canonical strings so JSON
+/// round-tripping and SHA-256 snapshot digests never collide or fail.
 pub fn serialize_canonical_f64<S>(x: &f64, serializer: S) -> Result<S::Ok, S::Error>
 where
     S: serde::Serializer,
 {
-    serializer.serialize_f64(canonicalize_f64(*x))
+    let v = canonicalize_f64(*x);
+    if v.is_nan() {
+        serializer.serialize_str("NaN")
+    } else if v.is_infinite() {
+        if v.is_sign_positive() {
+            serializer.serialize_str("Infinity")
+        } else {
+            serializer.serialize_str("-Infinity")
+        }
+    } else {
+        serializer.serialize_f64(v)
+    }
+}
+
+/// Paired serde deserializer for [`serialize_canonical_f64`].
+pub fn deserialize_canonical_f64<'de, D>(deserializer: D) -> Result<f64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct CanonicalF64Visitor;
+    impl<'de> serde::de::Visitor<'de> for CanonicalF64Visitor {
+        type Value = f64;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a finite f64 or canonical string NaN/Infinity/-Infinity")
+        }
+        fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<f64, E> {
+            Ok(canonicalize_f64(v))
+        }
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<f64, E> {
+            Ok(canonicalize_f64(v as f64))
+        }
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<f64, E> {
+            Ok(canonicalize_f64(v as f64))
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<f64, E> {
+            match v {
+                "NaN" => Ok(canonicalize_f64(f64::NAN)),
+                "Infinity" => Ok(f64::INFINITY),
+                "-Infinity" => Ok(f64::NEG_INFINITY),
+                _ => Err(E::custom(format!("unexpected non-finite f64 token: {v}"))),
+            }
+        }
+    }
+    deserializer.deserialize_any(CanonicalF64Visitor)
 }
 
 /// Serde serializer helper that canonicalizes finite `Option<f64>` and encodes non-finite as `null`.

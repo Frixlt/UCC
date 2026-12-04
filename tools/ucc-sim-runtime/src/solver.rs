@@ -13,9 +13,7 @@ use std::sync::OnceLock;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::math::{
-    canonicalize_f64, det_exp, serialize_canonical_f64, serialize_canonical_opt_f64,
-};
+use crate::math::{canonicalize_f64, det_exp, serialize_canonical_opt_f64};
 
 static FAN_COOLING_EXP_LUT: OnceLock<[f64; 101]> = OnceLock::new();
 
@@ -103,9 +101,15 @@ impl From<SolverError> for Verdict {
 /// Deterministic implicit Backward Euler solver (`y_{n+1} = y_n + dt * f(t_{n+1}, y_{n+1})`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct BackwardEulerSolver {
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub abs_tol: f64,
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub rel_tol: f64,
     pub max_iters: usize,
 }

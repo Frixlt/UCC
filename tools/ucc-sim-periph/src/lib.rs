@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Virtual HID/input/BLE peripherals with reproducible faults (`STAND.PERIPH`) and a
-//! bounded 8000 Hz input data plane with tail-latency measurement (`STAND.INPUT`, `G-INPUT`, `C12`).
+//! Virtual HID/Input/BLE Peripherals & Bounded 8000 Hz Input Pipeline (`STAND.PERIPH`, `STAND.INPUT`, `G-INPUT`).
 //!
-//! Guarantees:
-//! - `#![forbid(unsafe_code)]`, zero `HashMap`/`HashSet` (only `BTreeMap`/`BTreeSet`).
-//! - OS-neutral virtual peripheral state machine (`Linux` & `Windows`) with plug/unplug,
-//!   overflow, BLE link drop, and automatic stuck-key release recovery (`STAND.PERIPH-AC01`).
-//! - Bounded input queue supporting 8000 Hz (`125 µs` period) workloads with sequence gap tracking,
-//!   overflow drop accounting, release recovery, and deterministic `p50`/`p95`/`p99`/`p999`/`max`
-//!   tail-latency calculation (`STAND.INPUT-AC01`).
+//! Pure-Rust, deterministic (`#![forbid(unsafe_code)]`, 0 `HashMap`/`HashSet`):
+//! - Models Linux (`evdev`/HID/BLE) and Windows (HID/BLE) virtual peripherals with
+//!   reproducible disconnect/unplug, BLE link-drop/reconnect, buffer overflow, and
+//!   stuck-key release synthesis (`STAND.PERIPH-AC01`).
+//! - Implements a bounded 8000 Hz (`125 µs` period) input data plane with explicit drop
+//!   accounting, monotonic sequence-gap detection, clock-regression detection, synthesized-release
+//!   priority under saturation, and bounded-memory tail-latency (`p50`/`p95`/`p99`/`p999`/`max`)
+//!   reporting (`STAND.INPUT-AC01`).
 
 #![forbid(unsafe_code)]
 #![deny(clippy::disallowed_types)]
@@ -18,25 +18,29 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Target polling rate for high-rate gaming peripherals (`STAND.INPUT`, 8000 Hz).
+/// Nominal 8000 Hz input sampling rate (`STAND.INPUT`).
 pub const INPUT_TARGET_HZ: u64 = 8_000;
+/// Nominal 8000 Hz frame period in nanoseconds (`125 µs`).
+pub const INPUT_PERIOD_NS: u64 = 125_000;
+/// Hard bound on retained latency samples (`8192 * 8 B = 64 KiB`) so continuous 8000 Hz runs
+/// never leak heap memory (`STAND.INPUT`).
+pub const MAX_LATENCY_WINDOW: usize = 8_192;
+/// Maximum permitted queue capacity to avoid unbounded pre-allocation.
+pub const MAX_PIPELINE_CAPACITY: usize = 65_536;
 
-/// Nominal inter-sample period at 8000 Hz in nanoseconds (`125_000 ns` = 125 µs).
-pub const INPUT_PERIOD_NS: u64 = 1_000_000_000 / INPUT_TARGET_HZ;
+/// Target OS semantics for virtual peripheral fault modeling (`STAND.PERIPH`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum TargetOs {
+    Linux,
+    Windows,
+}
 
-/// Peripheral transport class (`STAND.PERIPH`).
+/// Virtual peripheral transport protocol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum PeripheralTransport {
     UsbHid,
     InputEvdev,
     BleGatt,
-}
-
-/// Target operating system profile for independent cross-OS reflection (`STAND.PERIPH-AC01`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub enum TargetOs {
-    Linux,
-    Windows,
 }
 
 /// Lifecycle state of a virtual peripheral.
@@ -45,29 +49,38 @@ pub enum VirtualPeripheralState {
     Connected,
     Disconnected,
     Reconnecting { attempt: u32 },
-    Faulted { reason: String },
 }
 
-/// Reproducible fault events injectable into virtual peripherals (`STAND.PERIPH`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Reproducible peripheral faults (`STAND.PERIPH-AC01`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PeripheralFault {
     Unplug,
-    Reconnect,
-    BufferOverflow { dropped_frames: u32 },
     BleLinkDrop,
+    BufferOverflow { dropped_frames: u32 },
+    Reconnect,
 }
 
-/// Result of applying a fault to a virtual peripheral, including synthesized safe key releases.
+/// Outcome of injecting a peripheral fault, including synthesized key-release recovery.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FaultReaction {
     pub device_id: u32,
     pub os: TargetOs,
     pub new_state: VirtualPeripheralState,
     pub synthesized_releases: Vec<u16>,
+    pub synthesized_frames: Vec<InputEventFrame>,
     pub dropped_frames: u32,
 }
 
-/// Virtual HID / Input / BLE peripheral with deterministic state & stuck-key release recovery.
+/// Errors returned by [`VirtualPeripheral::try_new`].
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum PeripheralConfigError {
+    #[error("peripheral name must be non-empty")]
+    EmptyName,
+    #[error("InputEvdev transport is only supported on TargetOs::Linux")]
+    UnsupportedOsTransport,
+}
+
+/// Deterministic virtual peripheral with stuck-key release tracking across OS/transport faults.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VirtualPeripheral {
     pub device_id: u32,
@@ -78,13 +91,44 @@ pub struct VirtualPeripheral {
     pub pressed_codes: BTreeSet<u16>,
     pub next_seq: u64,
     pub unplug_count: u64,
+    pub link_drop_count: u64,
     pub reconnect_count: u64,
     pub overflow_drops: u64,
     pub release_recoveries: u64,
 }
 
 impl VirtualPeripheral {
-    /// Creates a connected virtual peripheral.
+    /// Fallible constructor enforcing OS/transport compatibility and non-empty device name.
+    pub fn try_new(
+        device_id: u32,
+        name: impl Into<String>,
+        transport: PeripheralTransport,
+        os: TargetOs,
+    ) -> Result<Self, PeripheralConfigError> {
+        let name = name.into();
+        if name.trim().is_empty() {
+            return Err(PeripheralConfigError::EmptyName);
+        }
+        if transport == PeripheralTransport::InputEvdev && os == TargetOs::Windows {
+            return Err(PeripheralConfigError::UnsupportedOsTransport);
+        }
+        Ok(Self {
+            device_id,
+            name,
+            transport,
+            os,
+            state: VirtualPeripheralState::Connected,
+            pressed_codes: BTreeSet::new(),
+            next_seq: 0,
+            unplug_count: 0,
+            link_drop_count: 0,
+            reconnect_count: 0,
+            overflow_drops: 0,
+            release_recoveries: 0,
+        })
+    }
+
+    /// Creates a connected virtual peripheral (infallible convenience wrapper).
     #[must_use]
     pub fn new(
         device_id: u32,
@@ -101,13 +145,14 @@ impl VirtualPeripheral {
             pressed_codes: BTreeSet::new(),
             next_seq: 0,
             unplug_count: 0,
+            link_drop_count: 0,
             reconnect_count: 0,
             overflow_drops: 0,
             release_recoveries: 0,
         }
     }
 
-    /// Emits a key/button press (`value = 1`) or release (`value = 0`) if connected.
+    /// Records a key press/release event and emits a timestamped [`InputEventFrame`] if connected.
     pub fn emit_key_event(
         &mut self,
         produced_ns: u64,
@@ -129,74 +174,130 @@ impl VirtualPeripheral {
             produced_ns,
             device_id: self.device_id,
             code,
-            value: if pressed { 1 } else { 0 },
+            value: i32::from(pressed),
             synthesized_release: false,
         })
     }
 
-    /// Injects a reproducible peripheral fault and synthesizes safe releases for all held keys/buttons.
-    pub fn inject_fault(&mut self, fault: PeripheralFault) -> FaultReaction {
+    /// Injects a reproducible fault at timestamp `produced_ns`, synthesizing release frames for
+    /// all currently held keys with monotonic sequence numbers so stuck keys never leak.
+    pub fn inject_fault_at(&mut self, fault: PeripheralFault, produced_ns: u64) -> FaultReaction {
         match fault {
             PeripheralFault::Unplug => {
-                self.unplug_count = self.unplug_count.saturating_add(1);
-                self.state = VirtualPeripheralState::Disconnected;
-                let released = self.release_all_held();
+                if self.state != VirtualPeripheralState::Disconnected {
+                    self.unplug_count = self.unplug_count.saturating_add(1);
+                    self.state = VirtualPeripheralState::Disconnected;
+                }
+                let (released, frames) = self.release_all_held_at(produced_ns);
                 FaultReaction {
                     device_id: self.device_id,
                     os: self.os,
                     new_state: self.state.clone(),
                     synthesized_releases: released,
+                    synthesized_frames: frames,
                     dropped_frames: 0,
                 }
             }
             PeripheralFault::BleLinkDrop => {
-                self.unplug_count = self.unplug_count.saturating_add(1);
-                self.state = VirtualPeripheralState::Reconnecting { attempt: 1 };
-                let released = self.release_all_held();
+                if self.transport != PeripheralTransport::BleGatt
+                    || self.state == VirtualPeripheralState::Disconnected
+                {
+                    return FaultReaction {
+                        device_id: self.device_id,
+                        os: self.os,
+                        new_state: self.state.clone(),
+                        synthesized_releases: Vec::new(),
+                        synthesized_frames: Vec::new(),
+                        dropped_frames: 0,
+                    };
+                }
+                self.link_drop_count = self.link_drop_count.saturating_add(1);
+                let next_attempt = match self.state {
+                    VirtualPeripheralState::Reconnecting { attempt } => attempt.saturating_add(1),
+                    _ => 1,
+                };
+                self.state = VirtualPeripheralState::Reconnecting {
+                    attempt: next_attempt,
+                };
+                let (released, frames) = self.release_all_held_at(produced_ns);
                 FaultReaction {
                     device_id: self.device_id,
                     os: self.os,
                     new_state: self.state.clone(),
                     synthesized_releases: released,
+                    synthesized_frames: frames,
                     dropped_frames: 0,
                 }
             }
             PeripheralFault::BufferOverflow { dropped_frames } => {
+                if self.state != VirtualPeripheralState::Connected || dropped_frames == 0 {
+                    return FaultReaction {
+                        device_id: self.device_id,
+                        os: self.os,
+                        new_state: self.state.clone(),
+                        synthesized_releases: Vec::new(),
+                        synthesized_frames: Vec::new(),
+                        dropped_frames: 0,
+                    };
+                }
                 self.overflow_drops = self
                     .overflow_drops
                     .saturating_add(u64::from(dropped_frames));
-                let released = self.release_all_held();
+                self.next_seq = self.next_seq.saturating_add(u64::from(dropped_frames));
+                let (released, frames) = self.release_all_held_at(produced_ns);
                 FaultReaction {
                     device_id: self.device_id,
                     os: self.os,
                     new_state: self.state.clone(),
                     synthesized_releases: released,
+                    synthesized_frames: frames,
                     dropped_frames,
                 }
             }
             PeripheralFault::Reconnect => {
-                self.reconnect_count = self.reconnect_count.saturating_add(1);
-                self.state = VirtualPeripheralState::Connected;
+                if self.state != VirtualPeripheralState::Connected {
+                    self.reconnect_count = self.reconnect_count.saturating_add(1);
+                    self.state = VirtualPeripheralState::Connected;
+                }
                 FaultReaction {
                     device_id: self.device_id,
                     os: self.os,
                     new_state: self.state.clone(),
                     synthesized_releases: Vec::new(),
+                    synthesized_frames: Vec::new(),
                     dropped_frames: 0,
                 }
             }
         }
     }
 
-    fn release_all_held(&mut self) -> Vec<u16> {
+    /// Injects a reproducible fault at timestamp `0`.
+    pub fn inject_fault(&mut self, fault: PeripheralFault) -> FaultReaction {
+        self.inject_fault_at(fault, 0)
+    }
+
+    fn release_all_held_at(&mut self, produced_ns: u64) -> (Vec<u16>, Vec<InputEventFrame>) {
         let released: Vec<u16> = self.pressed_codes.iter().copied().collect();
+        let mut frames = Vec::with_capacity(released.len());
         if !released.is_empty() {
             self.pressed_codes.clear();
             self.release_recoveries = self
                 .release_recoveries
                 .saturating_add(released.len() as u64);
+            for &code in &released {
+                let seq = self.next_seq;
+                self.next_seq = self.next_seq.saturating_add(1);
+                frames.push(InputEventFrame {
+                    seq,
+                    produced_ns,
+                    device_id: self.device_id,
+                    code,
+                    value: 0,
+                    synthesized_release: true,
+                });
+            }
         }
-        released
+        (released, frames)
     }
 }
 
@@ -214,11 +315,11 @@ pub struct InputEventFrame {
 /// Configuration for [`BoundedInputPipeline`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InputPipelineConfig {
-    /// Hard queue bound (must be `>= 1`).
+    /// Hard queue bound (`1..=MAX_PIPELINE_CAPACITY`).
     pub capacity: usize,
-    /// Target p99 latency budget in nanoseconds.
+    /// Target p99 latency budget in nanoseconds (must be `> 0` and `<= p999_budget_ns`).
     pub p99_budget_ns: u64,
-    /// Target p99.9 latency budget in nanoseconds.
+    /// Target p99.9 latency budget in nanoseconds (must be `>= p99_budget_ns`).
     pub p999_budget_ns: u64,
 }
 
@@ -235,8 +336,12 @@ impl Default for InputPipelineConfig {
 /// Errors returned by [`BoundedInputPipeline`].
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum InputPipelineError {
-    #[error("input pipeline capacity must be >= 1")]
+    #[error("input pipeline capacity must be in 1..={MAX_PIPELINE_CAPACITY}")]
     ZeroCapacity,
+    #[error("invalid latency budgets: p99_budget_ns must be > 0 and <= p999_budget_ns")]
+    InvalidBudget,
+    #[error("drain_every must be >= 1")]
+    InvalidDrainInterval,
     #[error("input pipeline overflow (capacity {capacity}): frame seq {seq} dropped")]
     QueueOverflow { capacity: usize, seq: u64 },
 }
@@ -248,6 +353,8 @@ pub struct InputPipelineReport {
     pub total_processed: u64,
     pub total_dropped: u64,
     pub seq_gaps: u64,
+    pub out_of_order_frames: u64,
+    pub clock_regressions: u64,
     pub release_recoveries: u64,
     pub p50_ns: u64,
     pub p95_ns: u64,
@@ -257,35 +364,44 @@ pub struct InputPipelineReport {
     pub within_budget: bool,
 }
 
-/// Bounded input data-plane queue with sequence-gap detection and deterministic latency stats.
+/// Bounded input data-plane queue with sequence-gap detection and bounded-memory latency stats.
 #[derive(Debug, Clone)]
 pub struct BoundedInputPipeline {
     config: InputPipelineConfig,
     queue: VecDeque<InputEventFrame>,
     last_seq_by_device: BTreeMap<u32, u64>,
-    latencies_ns: Vec<u64>,
+    latencies_ns: VecDeque<u64>,
+    max_latency_ns: u64,
     total_produced: u64,
     total_processed: u64,
     total_dropped: u64,
     seq_gaps: u64,
+    out_of_order_frames: u64,
+    clock_regressions: u64,
     release_recoveries: u64,
 }
 
 impl BoundedInputPipeline {
-    /// Creates a new bounded pipeline (fail-closed on `capacity == 0`).
+    /// Creates a new bounded pipeline (fail-closed on invalid capacity or budgets).
     pub fn new(config: InputPipelineConfig) -> Result<Self, InputPipelineError> {
-        if config.capacity == 0 {
+        if config.capacity == 0 || config.capacity > MAX_PIPELINE_CAPACITY {
             return Err(InputPipelineError::ZeroCapacity);
+        }
+        if config.p99_budget_ns == 0 || config.p999_budget_ns < config.p99_budget_ns {
+            return Err(InputPipelineError::InvalidBudget);
         }
         Ok(Self {
             config,
-            queue: VecDeque::with_capacity(config.capacity.min(4096)),
+            queue: VecDeque::with_capacity(config.capacity),
             last_seq_by_device: BTreeMap::new(),
-            latencies_ns: Vec::new(),
+            latencies_ns: VecDeque::with_capacity(MAX_LATENCY_WINDOW.min(1024)),
+            max_latency_ns: 0,
             total_produced: 0,
             total_processed: 0,
             total_dropped: 0,
             seq_gaps: 0,
+            out_of_order_frames: 0,
+            clock_regressions: 0,
             release_recoveries: 0,
         })
     }
@@ -300,24 +416,46 @@ impl BoundedInputPipeline {
         self.queue.is_empty()
     }
 
-    /// Enqueues an input frame, detecting sequence gaps and failing closed on overflow.
+    /// Enqueues an input frame, tracking monotonic sequence gaps and prioritizing
+    /// `synthesized_release` recovery frames under queue saturation.
     pub fn ingest(&mut self, frame: InputEventFrame) -> Result<(), InputPipelineError> {
         self.total_produced = self.total_produced.saturating_add(1);
-        if let Some(&prev_seq) = self.last_seq_by_device.get(&frame.device_id) {
-            if frame.seq > prev_seq.saturating_add(1) {
-                self.seq_gaps = self
-                    .seq_gaps
-                    .saturating_add(frame.seq - prev_seq.saturating_add(1));
+        match self.last_seq_by_device.get(&frame.device_id).copied() {
+            Some(prev_seq) if frame.seq <= prev_seq => {
+                self.out_of_order_frames = self.out_of_order_frames.saturating_add(1);
+            }
+            Some(prev_seq) => {
+                if frame.seq > prev_seq.saturating_add(1) {
+                    self.seq_gaps = self
+                        .seq_gaps
+                        .saturating_add(frame.seq - prev_seq.saturating_add(1));
+                }
+                self.last_seq_by_device.insert(frame.device_id, frame.seq);
+            }
+            None => {
+                self.last_seq_by_device.insert(frame.device_id, frame.seq);
             }
         }
-        self.last_seq_by_device.insert(frame.device_id, frame.seq);
 
         if self.queue.len() >= self.config.capacity {
-            self.total_dropped = self.total_dropped.saturating_add(1);
-            return Err(InputPipelineError::QueueOverflow {
-                capacity: self.config.capacity,
-                seq: frame.seq,
-            });
+            if frame.synthesized_release {
+                if let Some(pos) = self.queue.iter().position(|f| !f.synthesized_release) {
+                    self.queue.remove(pos);
+                    self.total_dropped = self.total_dropped.saturating_add(1);
+                } else {
+                    self.total_dropped = self.total_dropped.saturating_add(1);
+                    return Err(InputPipelineError::QueueOverflow {
+                        capacity: self.config.capacity,
+                        seq: frame.seq,
+                    });
+                }
+            } else {
+                self.total_dropped = self.total_dropped.saturating_add(1);
+                return Err(InputPipelineError::QueueOverflow {
+                    capacity: self.config.capacity,
+                    seq: frame.seq,
+                });
+            }
         }
         if frame.synthesized_release {
             self.release_recoveries = self.release_recoveries.saturating_add(1);
@@ -326,15 +464,23 @@ impl BoundedInputPipeline {
         Ok(())
     }
 
-    /// Consumes up to `max_items` queued frames at `now_ns`, recording per-frame latency.
+    /// Consumes up to `max_items` queued frames at `now_ns`, recording per-frame latency
+    /// inside a bounded sliding window (`<= MAX_LATENCY_WINDOW`) and detecting clock regressions.
     pub fn process_batch(&mut self, now_ns: u64, max_items: usize) -> usize {
         let mut count = 0usize;
         while count < max_items {
             let Some(frame) = self.queue.pop_front() else {
                 break;
             };
-            let latency_ns = now_ns.saturating_sub(frame.produced_ns);
-            self.latencies_ns.push(latency_ns);
+            if let Some(latency_ns) = now_ns.checked_sub(frame.produced_ns) {
+                if self.latencies_ns.len() >= MAX_LATENCY_WINDOW {
+                    self.latencies_ns.pop_front();
+                }
+                self.latencies_ns.push_back(latency_ns);
+                self.max_latency_ns = self.max_latency_ns.max(latency_ns);
+            } else {
+                self.clock_regressions = self.clock_regressions.saturating_add(1);
+            }
             self.total_processed = self.total_processed.saturating_add(1);
             count += 1;
         }
@@ -346,39 +492,45 @@ impl BoundedInputPipeline {
         self.release_recoveries = self.release_recoveries.saturating_add(count);
     }
 
-    /// Produces a deterministic tail-latency & reliability report.
+    /// Produces a deterministic tail-latency & reliability report (fail-closed when empty).
     #[must_use]
     pub fn report(&self) -> InputPipelineReport {
-        if self.latencies_ns.is_empty() {
+        if self.latencies_ns.is_empty() || self.total_processed == 0 {
             return InputPipelineReport {
                 total_produced: self.total_produced,
                 total_processed: self.total_processed,
                 total_dropped: self.total_dropped,
                 seq_gaps: self.seq_gaps,
+                out_of_order_frames: self.out_of_order_frames,
+                clock_regressions: self.clock_regressions,
                 release_recoveries: self.release_recoveries,
                 p50_ns: 0,
                 p95_ns: 0,
                 p99_ns: 0,
                 p999_ns: 0,
-                max_ns: 0,
-                within_budget: true,
+                max_ns: self.max_latency_ns,
+                within_budget: false,
             };
         }
-        let mut sorted = self.latencies_ns.clone();
+        let mut sorted: Vec<u64> = self.latencies_ns.iter().copied().collect();
         sorted.sort_unstable();
         let p50_ns = percentile(&sorted, 500, 1000);
         let p95_ns = percentile(&sorted, 950, 1000);
         let p99_ns = percentile(&sorted, 990, 1000);
         let p999_ns = percentile(&sorted, 999, 1000);
-        let max_ns = *sorted.last().unwrap_or(&0);
-        let within_budget =
-            p99_ns <= self.config.p99_budget_ns && p999_ns <= self.config.p999_budget_ns;
+        let max_ns = self.max_latency_ns;
+        let within_budget = self.total_dropped == 0
+            && self.clock_regressions == 0
+            && p99_ns <= self.config.p99_budget_ns
+            && p999_ns <= self.config.p999_budget_ns;
 
         InputPipelineReport {
             total_produced: self.total_produced,
             total_processed: self.total_processed,
             total_dropped: self.total_dropped,
             seq_gaps: self.seq_gaps,
+            out_of_order_frames: self.out_of_order_frames,
+            clock_regressions: self.clock_regressions,
             release_recoveries: self.release_recoveries,
             p50_ns,
             p95_ns,
@@ -392,11 +544,11 @@ impl BoundedInputPipeline {
 
 fn percentile(sorted: &[u64], num: usize, den: usize) -> u64 {
     let n = sorted.len();
-    if n == 0 {
+    if n == 0 || den == 0 {
         return 0;
     }
-    let idx = ((n - 1).saturating_mul(num)) / den;
-    sorted[idx.min(n - 1)]
+    let rank = ((n as u128) * (num as u128)).div_ceil(den as u128) as usize;
+    sorted[rank.saturating_sub(1).min(n - 1)]
 }
 
 /// Runs a deterministic 8000 Hz synthetic input workload over `sample_count` frames (`125 µs` period).
@@ -406,8 +558,10 @@ pub fn run_8000hz_workload(
     service_delay_ns: u64,
     drain_every: u64,
 ) -> Result<InputPipelineReport, InputPipelineError> {
+    if drain_every == 0 {
+        return Err(InputPipelineError::InvalidDrainInterval);
+    }
     let mut pipeline = BoundedInputPipeline::new(config)?;
-    let drain_every = drain_every.max(1);
     for i in 0..sample_count {
         let produced_ns = i.saturating_mul(INPUT_PERIOD_NS);
         let frame = InputEventFrame {
@@ -419,11 +573,15 @@ pub fn run_8000hz_workload(
             synthesized_release: false,
         };
         let _ = pipeline.ingest(frame);
-        if (i + 1) % drain_every == 0 || i + 1 == sample_count {
+        if (i + 1) % drain_every == 0 {
             let now_ns = produced_ns.saturating_add(service_delay_ns);
-            let _ = pipeline.process_batch(now_ns, config.capacity);
+            pipeline.process_batch(now_ns, config.capacity);
         }
     }
+    let final_ns = sample_count
+        .saturating_mul(INPUT_PERIOD_NS)
+        .saturating_add(service_delay_ns);
+    pipeline.process_batch(final_ns, config.capacity);
     Ok(pipeline.report())
 }
 
@@ -433,98 +591,200 @@ mod tests {
 
     #[test]
     fn virtual_peripheral_reflects_faults_and_synthesizes_releases_on_both_os() {
-        for os in [TargetOs::Linux, TargetOs::Windows] {
-            let mut kbd = VirtualPeripheral::new(1, "virtual-kbd", PeripheralTransport::UsbHid, os);
-            let f1 = kbd.emit_key_event(1_000, 0x001E, true).unwrap();
-            let f2 = kbd.emit_key_event(2_000, 0x0020, true).unwrap();
-            assert_eq!(f1.seq, 0);
-            assert_eq!(f2.seq, 1);
-            assert_eq!(kbd.pressed_codes.len(), 2);
+        // OS/transport compatibility validation.
+        assert_eq!(
+            VirtualPeripheral::try_new(1, "ev", PeripheralTransport::InputEvdev, TargetOs::Windows),
+            Err(PeripheralConfigError::UnsupportedOsTransport)
+        );
+        assert_eq!(
+            VirtualPeripheral::try_new(1, "  ", PeripheralTransport::UsbHid, TargetOs::Linux),
+            Err(PeripheralConfigError::EmptyName)
+        );
 
-            let react = kbd.inject_fault(PeripheralFault::Unplug);
-            assert_eq!(react.os, os);
-            assert_eq!(react.new_state, VirtualPeripheralState::Disconnected);
-            assert_eq!(react.synthesized_releases, vec![0x001E, 0x0020]);
-            assert!(kbd.pressed_codes.is_empty());
-            assert!(kbd.emit_key_event(3_000, 0x001E, true).is_none());
+        let mut evdev = VirtualPeripheral::try_new(
+            3,
+            "evdev-kbd",
+            PeripheralTransport::InputEvdev,
+            TargetOs::Linux,
+        )
+        .unwrap();
+        assert!(evdev.emit_key_event(1_000, 0x001E, true).is_some());
+        assert!(evdev.emit_key_event(2_000, 0x001E, false).is_some());
+        assert!(evdev.pressed_codes.is_empty());
 
-            let recon = kbd.inject_fault(PeripheralFault::Reconnect);
-            assert_eq!(recon.new_state, VirtualPeripheralState::Connected);
-            assert!(kbd.emit_key_event(4_000, 0x001E, true).is_some());
+        let mut win_hid =
+            VirtualPeripheral::new(1, "win-kbd", PeripheralTransport::UsbHid, TargetOs::Windows);
+        let f1 = win_hid.emit_key_event(1_000, 0x001E, true).unwrap();
+        assert_eq!(f1.seq, 0);
+        // Non-BLE transport ignores BleLinkDrop.
+        let noop_ble = win_hid.inject_fault_at(PeripheralFault::BleLinkDrop, 1_500);
+        assert_eq!(noop_ble.new_state, VirtualPeripheralState::Connected);
+        assert!(noop_ble.synthesized_releases.is_empty());
 
-            let ov = kbd.inject_fault(PeripheralFault::BufferOverflow { dropped_frames: 5 });
-            assert_eq!(ov.dropped_frames, 5);
-            assert_eq!(ov.synthesized_releases, vec![0x001E]);
-            assert_eq!(kbd.overflow_drops, 5);
-        }
+        let react = win_hid.inject_fault_at(PeripheralFault::Unplug, 2_000);
+        assert_eq!(react.os, TargetOs::Windows);
+        assert_eq!(react.new_state, VirtualPeripheralState::Disconnected);
+        assert_eq!(react.synthesized_releases, vec![0x001E]);
+        assert_eq!(react.synthesized_frames.len(), 1);
+        assert!(react.synthesized_frames[0].synthesized_release);
+        assert_eq!(react.synthesized_frames[0].seq, 1);
+        assert_eq!(win_hid.unplug_count, 1);
+        assert!(win_hid.emit_key_event(3_000, 0x001F, true).is_none());
 
+        // Redundant Unplug does not over-count unplug_count.
+        let _ = win_hid.inject_fault(PeripheralFault::Unplug);
+        assert_eq!(win_hid.unplug_count, 1);
+
+        let rec = win_hid.inject_fault(PeripheralFault::Reconnect);
+        assert_eq!(rec.new_state, VirtualPeripheralState::Connected);
+        assert_eq!(win_hid.reconnect_count, 1);
+
+        // BufferOverflow advances next_seq so downstream detects seq gaps.
+        let ov =
+            win_hid.inject_fault_at(PeripheralFault::BufferOverflow { dropped_frames: 4 }, 4_000);
+        assert_eq!(ov.dropped_frames, 4);
+        let after_ov = win_hid.emit_key_event(5_000, 0x0020, true).unwrap();
+        assert_eq!(after_ov.seq, 6);
+
+        // BLE link drop increments reconnect attempt counter and tracks link_drop_count separately.
         let mut ble = VirtualPeripheral::new(
             2,
             "ble-mouse",
             PeripheralTransport::BleGatt,
-            TargetOs::Linux,
+            TargetOs::Windows,
         );
-        ble.emit_key_event(1_000, 0x0110, true).unwrap();
-        let drop = ble.inject_fault(PeripheralFault::BleLinkDrop);
+        assert!(ble.emit_key_event(10_000, 0x0110, true).is_some());
+        let drop1 = ble.inject_fault_at(PeripheralFault::BleLinkDrop, 11_000);
         assert_eq!(
-            drop.new_state,
+            drop1.new_state,
             VirtualPeripheralState::Reconnecting { attempt: 1 }
         );
-        assert_eq!(drop.synthesized_releases, vec![0x0110]);
+        assert_eq!(drop1.synthesized_releases, vec![0x0110]);
+        let drop2 = ble.inject_fault_at(PeripheralFault::BleLinkDrop, 12_000);
+        assert_eq!(
+            drop2.new_state,
+            VirtualPeripheralState::Reconnecting { attempt: 2 }
+        );
+        assert_eq!(ble.link_drop_count, 2);
+        assert_eq!(ble.unplug_count, 0);
+        let rec_ble = ble.inject_fault(PeripheralFault::Reconnect);
+        assert_eq!(rec_ble.new_state, VirtualPeripheralState::Connected);
+        assert_eq!(ble.reconnect_count, 1);
     }
 
     #[test]
     fn bounded_8000hz_pipeline_tracks_tail_latency_overflow_and_seq_gaps() {
-        // 8000 Hz steady workload (1 second = 8000 samples) within 250 us p99 / 500 us p99.9 budget.
-        let report = run_8000hz_workload(8_000, InputPipelineConfig::default(), 40_000, 1).unwrap();
-        assert_eq!(report.total_produced, 8_000);
-        assert_eq!(report.total_processed, 8_000);
-        assert_eq!(report.total_dropped, 0);
-        assert_eq!(report.seq_gaps, 0);
-        assert_eq!(report.p99_ns, 40_000);
-        assert!(report.within_budget);
+        // Config & drain_every validation.
+        assert_eq!(
+            BoundedInputPipeline::new(InputPipelineConfig {
+                capacity: 0,
+                ..InputPipelineConfig::default()
+            })
+            .unwrap_err(),
+            InputPipelineError::ZeroCapacity
+        );
+        assert_eq!(
+            BoundedInputPipeline::new(InputPipelineConfig {
+                capacity: 8,
+                p99_budget_ns: 500_000,
+                p999_budget_ns: 100_000,
+            })
+            .unwrap_err(),
+            InputPipelineError::InvalidBudget
+        );
+        assert_eq!(
+            run_8000hz_workload(10, InputPipelineConfig::default(), 10_000, 0).unwrap_err(),
+            InputPipelineError::InvalidDrainInterval
+        );
 
-        // Overflow & seq gap detection on tight capacity.
-        let mut p = BoundedInputPipeline::new(InputPipelineConfig {
+        // Empty pipeline report fails closed.
+        let empty_rep = run_8000hz_workload(0, InputPipelineConfig::default(), 40_000, 1).unwrap();
+        assert!(!empty_rep.within_budget);
+
+        // Nominal 8000 Hz run passes budget.
+        let rep = run_8000hz_workload(8_000, InputPipelineConfig::default(), 40_000, 1).unwrap();
+        assert_eq!(rep.total_produced, 8_000);
+        assert_eq!(rep.total_processed, 8_000);
+        assert_eq!(rep.total_dropped, 0);
+        assert_eq!(rep.seq_gaps, 0);
+        assert!(rep.within_budget);
+
+        // Tail spike is caught by nearest-rank ceiling percentile.
+        let mut spike_pipe = BoundedInputPipeline::new(InputPipelineConfig::default()).unwrap();
+        for i in 0..10u64 {
+            spike_pipe
+                .ingest(InputEventFrame {
+                    seq: i,
+                    produced_ns: 1_000_000,
+                    device_id: 1,
+                    code: 1,
+                    value: 1,
+                    synthesized_release: false,
+                })
+                .unwrap();
+        }
+        spike_pipe.process_batch(1_010_000, 9);
+        spike_pipe.process_batch(2_000_000, 1); // 1ms outlier
+        let spike_rep = spike_pipe.report();
+        assert_eq!(spike_rep.p99_ns, 1_000_000);
+        assert!(!spike_rep.within_budget);
+
+        // Clock regression fails closed.
+        let mut reg_pipe = BoundedInputPipeline::new(InputPipelineConfig::default()).unwrap();
+        reg_pipe
+            .ingest(InputEventFrame {
+                seq: 0,
+                produced_ns: 500_000,
+                device_id: 1,
+                code: 1,
+                value: 1,
+                synthesized_release: false,
+            })
+            .unwrap();
+        reg_pipe.process_batch(100_000, 1);
+        let reg_rep = reg_pipe.report();
+        assert_eq!(reg_rep.clock_regressions, 1);
+        assert!(!reg_rep.within_budget);
+
+        // Out-of-order seq does not corrupt high-water mark, and synthesized_release is prioritized on overflow.
+        let mut pipe = BoundedInputPipeline::new(InputPipelineConfig {
             capacity: 2,
             p99_budget_ns: 250_000,
             p999_budget_ns: 500_000,
         })
         .unwrap();
-        p.ingest(InputEventFrame {
-            seq: 0,
-            produced_ns: 0,
-            device_id: 1,
+        pipe.ingest(InputEventFrame {
+            seq: 10,
+            produced_ns: 100,
+            device_id: 7,
             code: 1,
             value: 1,
             synthesized_release: false,
         })
         .unwrap();
-        p.ingest(InputEventFrame {
-            seq: 3, // gap of 2 (seqs 1, 2 missing)
-            produced_ns: INPUT_PERIOD_NS,
-            device_id: 1,
-            code: 1,
-            value: 0,
+        pipe.ingest(InputEventFrame {
+            seq: 2, // out-of-order stale frame
+            produced_ns: 200,
+            device_id: 7,
+            code: 2,
+            value: 1,
             synthesized_release: false,
         })
         .unwrap();
-        assert!(matches!(
-            p.ingest(InputEventFrame {
-                seq: 4,
-                produced_ns: 2 * INPUT_PERIOD_NS,
-                device_id: 1,
-                code: 2,
-                value: 1,
-                synthesized_release: false,
-            }),
-            Err(InputPipelineError::QueueOverflow {
-                capacity: 2,
-                seq: 4
-            })
-        ));
-        let r = p.report();
-        assert_eq!(r.total_dropped, 1);
-        assert_eq!(r.seq_gaps, 2);
+        // Queue is full (2/2), but synthesized_release evicts oldest non-release and succeeds.
+        pipe.ingest(InputEventFrame {
+            seq: 11,
+            produced_ns: 300,
+            device_id: 7,
+            code: 1,
+            value: 0,
+            synthesized_release: true,
+        })
+        .unwrap();
+        let rep_ov = pipe.report();
+        assert_eq!(rep_ov.seq_gaps, 0);
+        assert_eq!(rep_ov.out_of_order_frames, 1);
+        assert_eq!(rep_ov.total_dropped, 1);
+        assert_eq!(rep_ov.release_recoveries, 1);
     }
 }

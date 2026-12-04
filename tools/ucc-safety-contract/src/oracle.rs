@@ -222,7 +222,8 @@ impl FourWayOracle {
         let mut last_ts = None;
 
         for sample in &trace.samples {
-            if let Some(temp) = sample.cpu_temp_c {
+            if let Some(raw_temp) = sample.cpu_temp_c {
+                let temp = if raw_temp == 0.0 { 0.0 } else { raw_temp };
                 saw_cpu = true;
                 last_ts = Some(sample.timestamp_ns);
                 if !temp.is_finite() {
@@ -291,7 +292,8 @@ impl FourWayOracle {
         let mut last_ts = None;
 
         for sample in &trace.samples {
-            if let Some(temp) = sample.gpu_temp_c {
+            if let Some(raw_temp) = sample.gpu_temp_c {
+                let temp = if raw_temp == 0.0 { 0.0 } else { raw_temp };
                 saw_gpu = true;
                 last_ts = Some(sample.timestamp_ns);
                 if !temp.is_finite() {
@@ -735,6 +737,26 @@ impl FourWayOracle {
                         }
                     }
                 }
+                ContractTxOutcome::Rejected => {
+                    for &state in &tx.entry_states {
+                        if !matches!(
+                            state,
+                            ContractWriteState::NotStarted
+                                | ContractWriteState::ConfirmedNotApplied
+                        ) {
+                            return InvariantOutcome::violation(
+                                INV_CTRL_NO_FALSE_ROLLED_BACK,
+                                domain,
+                                source,
+                                format!(
+                                    "tx {} falsely reported Rejected while journal entry was {state:?}",
+                                    tx.tx_id
+                                ),
+                                Some(tx.timestamp_ns),
+                            );
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -806,6 +828,49 @@ impl FourWayOracle {
                         source,
                         format!(
                             "tx {} executed illegal WriteState transition {from:?} -> {to:?}",
+                            tx.tx_id
+                        ),
+                        Some(tx.timestamp_ns),
+                    );
+                }
+            }
+            if !tx.transitions.is_empty() && !tx.entry_states.is_empty() {
+                let mut counts: std::collections::BTreeMap<ContractWriteState, usize> =
+                    std::collections::BTreeMap::new();
+                counts.insert(ContractWriteState::NotStarted, tx.entry_states.len());
+                for &(from, to) in &tx.transitions {
+                    let from_cnt = counts.get(&from).copied().unwrap_or(0);
+                    if from_cnt == 0 {
+                        return InvariantOutcome::violation(
+                            INV_CTRL_CLOSED_WRITE_STATE_NO_CONFLICT_RETRY,
+                            domain,
+                            source,
+                            format!(
+                                "tx {} discontinuous WriteState transition {from:?} -> {to:?} (no entry currently in {from:?})",
+                                tx.tx_id
+                            ),
+                            Some(tx.timestamp_ns),
+                        );
+                    }
+                    if from_cnt == 1 {
+                        counts.remove(&from);
+                    } else {
+                        counts.insert(from, from_cnt - 1);
+                    }
+                    *counts.entry(to).or_insert(0) += 1;
+                }
+                let mut expected: std::collections::BTreeMap<ContractWriteState, usize> =
+                    std::collections::BTreeMap::new();
+                for &st in &tx.entry_states {
+                    *expected.entry(st).or_insert(0) += 1;
+                }
+                if counts != expected {
+                    return InvariantOutcome::violation(
+                        INV_CTRL_CLOSED_WRITE_STATE_NO_CONFLICT_RETRY,
+                        domain,
+                        source,
+                        format!(
+                            "tx {} transition chain final states {counts:?} disagree with entry_states {expected:?}",
                             tx.tx_id
                         ),
                         Some(tx.timestamp_ns),

@@ -63,6 +63,10 @@ fn clean_baseline_trace() -> OracleTrace {
                     ContractWriteState::CompensationPending,
                     ContractWriteState::Compensated,
                 ),
+                (
+                    ContractWriteState::NotStarted,
+                    ContractWriteState::ConfirmedNotApplied,
+                ),
             ],
             auto_retried_after_conflict: false,
         }],

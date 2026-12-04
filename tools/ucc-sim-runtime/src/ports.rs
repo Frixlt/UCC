@@ -10,7 +10,7 @@ use thiserror::Error;
 
 use crate::clock::{OpDeadline, SimClock};
 use crate::fault::{FaultEngine, FaultKind, FaultPoint};
-use crate::math::{canonicalize_f64, serialize_canonical_f64};
+use crate::math::canonicalize_f64;
 
 /// Canonical hardware resource key (strictly `Ord` for `BTreeMap`, serialized as canonical string
 /// so JSON map keys are deterministic and valid in `serde_json`).
@@ -228,13 +228,25 @@ pub struct ResourceSlot {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HardwareState {
     pub resources: BTreeMap<ResourceKey, ResourceSlot>,
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub cpu_temp_c: f64,
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub ambient_temp_c: f64,
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub r_th_base: f64,
-    #[serde(serialize_with = "serialize_canonical_f64")]
+    #[serde(
+        serialize_with = "crate::math::serialize_canonical_f64",
+        deserialize_with = "crate::math::deserialize_canonical_f64"
+    )]
     pub c_th: f64,
     pub deadman_tripped: bool,
 }

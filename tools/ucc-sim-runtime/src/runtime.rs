@@ -233,14 +233,21 @@ impl SimRuntime {
                         .insert("thermal_ceiling_105c".to_owned(), "pass".to_owned());
                 }
                 if self.black_box.is_enabled() {
+                    let temp_val = if cpu_t.is_finite() {
+                        serde_json::json!(crate::math::canonicalize_f64(cpu_t))
+                    } else {
+                        serde_json::Value::Null
+                    };
+                    let payload = serde_json::json!({
+                        "cpu_temp_c": temp_val,
+                        "audits": self.oracle.audits_performed,
+                    })
+                    .to_string();
                     let _ = self.black_box.push(
                         self.clock.boot_now().boot_ns,
                         "oracle_audit",
                         TracePrivacyClass::PublicTelemetry,
-                        format!(
-                            r#"{{"cpu_temp_c":{cpu_t},"audits":{}}}"#,
-                            self.oracle.audits_performed
-                        ),
+                        payload,
                     );
                 }
             }
