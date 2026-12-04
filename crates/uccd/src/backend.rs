@@ -500,6 +500,7 @@ pub struct LiveUccdBackend {
     pub(super) platform: Arc<dyn PlatformBackend>,
     pub(super) uwcc_info: Option<UwccInfo>,
     pub(crate) clock: Arc<dyn Clock>,
+    pub(super) facade: Arc<crate::facade::UccdFacade>,
     pub(super) sysfs: Arc<dyn Sysfs>,
     pub(super) sys_root: PathBuf,
     pub(super) capabilities: PlatformCapabilities,
@@ -628,8 +629,18 @@ impl LiveUccdBackend {
 
     /// Overrides the monotonic clock used by this backend (useful for deterministic tests).
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.facade = Arc::new(crate::facade::UccdFacade::from_hardware_clock(
+            Arc::clone(&clock),
+            self.sys_root.join("tx_journal.json"),
+            ucc_config::is_read_only_preview(),
+        ));
         self.clock = clock;
         self
+    }
+
+    /// Returns the thin M16 `UccdFacade` delegating to `ucc-daemon-core`.
+    pub fn facade(&self) -> &Arc<crate::facade::UccdFacade> {
+        &self.facade
     }
 
     /// Attaches a `uwcc-rs` capability descriptor (`struct uwcc_info`) for driver-health diagnostics.
@@ -800,6 +811,11 @@ impl LiveUccdBackend {
             platform: deps.platform,
             uwcc_info,
             clock: Arc::new(RealClock),
+            facade: Arc::new(crate::facade::UccdFacade::from_hardware_clock(
+                Arc::new(RealClock),
+                deps.sys_root.join("tx_journal.json"),
+                ucc_config::is_read_only_preview(),
+            )),
             sysfs: deps.sysfs,
             sys_root: deps.sys_root,
             capabilities,

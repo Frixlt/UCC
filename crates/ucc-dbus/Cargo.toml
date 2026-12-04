@@ -9,6 +9,7 @@ rust-version.workspace = true
 
 [dependencies]
 ucc-core = { workspace = true }
+ucc-contracts = { workspace = true }
 zbus = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }

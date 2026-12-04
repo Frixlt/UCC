@@ -419,6 +419,63 @@ pub trait UccdBackend: Send + Sync + 'static {
         false
     }
     fn on_client_disconnected(&self, _sender: &str) {}
+
+    /// Additive M16 method (`GetCapabilitiesJSON`): lock-free capability snapshot DTO.
+    fn get_capabilities_json(&self) -> String {
+        let dto = ucc_contracts::GetCapabilitiesResponseDto::from_snapshot(
+            ucc_contracts::CapabilitySnapshot::default(),
+        );
+        serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    /// Additive M16 method (`ExecuteActionJSON`): unified typed action execution DTO.
+    fn execute_action_json(
+        &self,
+        _request_json: &str,
+        _caller: &str,
+        _is_privileged: bool,
+    ) -> String {
+        let dto = ucc_contracts::ExecuteActionResponseDto {
+            contract_version: ucc_contracts::CONTRACT_VERSION,
+            correlation_id: 0,
+            outcome: ucc_contracts::ActionOutcome::Rejected(
+                ucc_contracts::ActionError::non_retryable(
+                    ucc_contracts::ActionErrorCode::UnsupportedInVersion,
+                    "ExecuteActionJSON requires a live M16 daemon backend",
+                ),
+            ),
+        };
+        serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    /// Additive M16 method (`GetActiveLeasesJSON`): active leases DTO.
+    fn get_active_leases_json(&self) -> String {
+        let dto = ucc_contracts::GetActiveLeasesResponseDto {
+            contract_version: ucc_contracts::CONTRACT_VERSION,
+            generation: 0,
+            leases: Vec::new(),
+        };
+        serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    /// Additive M16 method (`GetDiagnosticsJSON`): lock-free diagnostics DTO (0 dGPU wakeups).
+    fn get_diagnostics_json(&self) -> String {
+        let dto = ucc_contracts::GetDiagnosticsResponseDto {
+            contract_version: ucc_contracts::CONTRACT_VERSION,
+            lifecycle: ucc_contracts::LifecycleState::Running,
+            ownership: ucc_contracts::OwnershipState::Free,
+            thermal_safety: "normal".to_string(),
+            transition_status: "converged".to_string(),
+            arbiter_epoch: 0,
+            published_revision: 0,
+            domain_health: std::collections::BTreeMap::new(),
+            active_lease_count: 0,
+            freshness: ucc_contracts::DiagnosticsFreshnessDto::default(),
+            mode_reapply_pending: false,
+            durability_unknown: false,
+        };
+        serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
+    }
 }
 
 /// Default mock/in-memory backend for UccdInterface.

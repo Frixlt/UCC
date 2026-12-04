@@ -9,6 +9,8 @@ rust-version.workspace = true
 
 [dependencies]
 ucc-core = { workspace = true }
+ucc-contracts = { workspace = true }
+ucc-daemon-core = { workspace = true }
 ucc-config = { workspace = true }
 ucc-hardware = { workspace = true }
 ucc-lighting = { workspace = true }

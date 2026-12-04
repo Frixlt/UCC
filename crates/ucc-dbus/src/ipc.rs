@@ -869,7 +869,26 @@ pub fn required_access_level(req: &IpcRequest) -> Option<IpcAccessLevel> {
         | "TuxedoWmiAvailable"
         | "FanHwmonAvailable"
         | "GetModeButtonAction"
-        | "GetHotkeyActionsJSON" => Some(IpcAccessLevel::Read),
+        | "GetHotkeyActionsJSON"
+        | "GetCapabilitiesJSON"
+        | "GetActiveLeasesJSON"
+        | "GetDiagnosticsJSON" => Some(IpcAccessLevel::Read),
+
+        "ExecuteActionJSON" => {
+            let raw = str_param(&req.params, "requestJson")
+                .or_else(|| str_param(&req.params, "request_json"));
+            match raw.and_then(|s| serde_json::from_str::<ucc_contracts::ActionRequest>(s).ok()) {
+                Some(parsed) => match parsed.payload.required_privilege() {
+                    ucc_contracts::PrivilegeLevel::Read => Some(IpcAccessLevel::Read),
+                    ucc_contracts::PrivilegeLevel::Control => Some(IpcAccessLevel::Control),
+                    ucc_contracts::PrivilegeLevel::ManageHardware
+                    | ucc_contracts::PrivilegeLevel::ManagePlugins => {
+                        Some(IpcAccessLevel::ManageHardware)
+                    }
+                },
+                None => Some(IpcAccessLevel::ManageHardware),
+            }
+        }
 
         _ => None,
     }
@@ -1273,6 +1292,33 @@ fn dispatch_inner(
         }
         "GetHotkeyActionsJSON" => {
             IpcResponse::success(req.id, Value::String(backend.get_hotkey_actions_json()))
+        }
+        "GetCapabilitiesJSON" => {
+            IpcResponse::success(req.id, Value::String(backend.get_capabilities_json()))
+        }
+        "GetActiveLeasesJSON" => {
+            IpcResponse::success(req.id, Value::String(backend.get_active_leases_json()))
+        }
+        "GetDiagnosticsJSON" => {
+            IpcResponse::success(req.id, Value::String(backend.get_diagnostics_json()))
+        }
+        "ExecuteActionJSON" => {
+            let Some(request_json) =
+                str_param(p, "requestJson").or_else(|| str_param(p, "request_json"))
+            else {
+                return IpcResponse::failure(req.id, "missing string param 'requestJson'");
+            };
+            if let Err(resp) = check_payload_size(req.id, "requestJson", request_json) {
+                return resp;
+            }
+            IpcResponse::success(
+                req.id,
+                Value::String(backend.execute_action_json(
+                    request_json,
+                    &caller.principal,
+                    caller.is_privileged,
+                )),
+            )
         }
 
         // --- Control ---

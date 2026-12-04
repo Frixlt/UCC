@@ -446,6 +446,18 @@ pub mod primary {
 
         #[zbus(name = "SetHotkeyAction")]
         fn set_hotkey_action(&self, key: &str, action: &str) -> zbus::Result<bool>;
+
+        #[zbus(name = "GetCapabilitiesJSON")]
+        fn get_capabilities_json(&self) -> zbus::Result<String>;
+
+        #[zbus(name = "ExecuteActionJSON")]
+        fn execute_action_json(&self, request_json: &str) -> zbus::Result<String>;
+
+        #[zbus(name = "GetActiveLeasesJSON")]
+        fn get_active_leases_json(&self) -> zbus::Result<String>;
+
+        #[zbus(name = "GetDiagnosticsJSON")]
+        fn get_diagnostics_json(&self) -> zbus::Result<String>;
     }
 }
 
@@ -894,6 +906,18 @@ pub mod legacy {
 
         #[zbus(name = "SetHotkeyAction")]
         fn set_hotkey_action(&self, key: &str, action: &str) -> zbus::Result<bool>;
+
+        #[zbus(name = "GetCapabilitiesJSON")]
+        fn get_capabilities_json(&self) -> zbus::Result<String>;
+
+        #[zbus(name = "ExecuteActionJSON")]
+        fn execute_action_json(&self, request_json: &str) -> zbus::Result<String>;
+
+        #[zbus(name = "GetActiveLeasesJSON")]
+        fn get_active_leases_json(&self) -> zbus::Result<String>;
+
+        #[zbus(name = "GetDiagnosticsJSON")]
+        fn get_diagnostics_json(&self) -> zbus::Result<String>;
     }
 }
 

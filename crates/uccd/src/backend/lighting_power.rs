@@ -1355,12 +1355,13 @@ impl LiveUccdBackend {
                 }
             }
         }
+        let revoked_leases = self.facade.revoke_session_leases(owner) > 0;
         let mut policy = self.write_rw(&self.power_policy);
         let existed = policy.requests().keys().any(|(o, _)| o == owner);
         if existed {
             policy.remove_owner(owner);
         }
-        existed
+        existed || revoked_leases
     }
 
     /// Evicts any power requests owned by a departed D-Bus connection (`M8-REVIEW-19`).

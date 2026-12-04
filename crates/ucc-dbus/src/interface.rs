@@ -3731,6 +3731,152 @@ macro_rules! impl_uccd_methods {
                 )
                 .await
             }
+
+            #[zbus(name = "GetCapabilitiesJSON")]
+            pub async fn get_capabilities_json(
+                &self,
+                #[zbus(header)] header: zbus::message::Header<'_>,
+                #[zbus(connection)] conn: &zbus::Connection,
+            ) -> String {
+                let sender = header.sender().map(|s| s.as_str());
+                if !self
+                    .authorizer
+                    .check_auth(conn, sender, AuthAction::Read)
+                    .await
+                {
+                    return "{}".to_string();
+                }
+                self.offload_or(OffloadLane::Read, || "{}".to_string(), |b| {
+                    b.get_capabilities_json()
+                })
+                .await
+            }
+
+            #[zbus(name = "ExecuteActionJSON")]
+            pub async fn execute_action_json(
+                &self,
+                #[zbus(header)] header: zbus::message::Header<'_>,
+                #[zbus(connection)] conn: &zbus::Connection,
+                request_json: &str,
+            ) -> String {
+                let reject_json = |code: ucc_contracts::ActionErrorCode, msg: &str| {
+                    let dto = ucc_contracts::ExecuteActionResponseDto {
+                        contract_version: ucc_contracts::CONTRACT_VERSION,
+                        correlation_id: 0,
+                        outcome: ucc_contracts::ActionOutcome::Rejected(
+                            ucc_contracts::ActionError::non_retryable(code, msg),
+                        ),
+                    };
+                    serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
+                };
+                if !payload_within_limit("ExecuteActionJSON", request_json) {
+                    return reject_json(
+                        ucc_contracts::ActionErrorCode::ValidationError,
+                        "requestJson exceeds 256 KiB payload limit",
+                    );
+                }
+                let parsed: ucc_contracts::ActionRequest = match serde_json::from_str(request_json)
+                {
+                    Ok(req) => req,
+                    Err(err) => {
+                        return reject_json(
+                            ucc_contracts::ActionErrorCode::ValidationError,
+                            &format!("invalid ActionRequest JSON: {err}"),
+                        );
+                    }
+                };
+                if let Err(err) = parsed.validate_pre_auth() {
+                    let dto = ucc_contracts::ExecuteActionResponseDto {
+                        contract_version: ucc_contracts::CONTRACT_VERSION,
+                        correlation_id: 0,
+                        outcome: ucc_contracts::ActionOutcome::Rejected(err),
+                    };
+                    return serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string());
+                }
+                let required = parsed.payload.required_privilege();
+                let (auth_action, is_privileged) = match required {
+                    ucc_contracts::PrivilegeLevel::Read => (AuthAction::Read, false),
+                    ucc_contracts::PrivilegeLevel::Control => (AuthAction::Control, false),
+                    ucc_contracts::PrivilegeLevel::ManageHardware => {
+                        (AuthAction::ManageHardware, true)
+                    }
+                    ucc_contracts::PrivilegeLevel::ManagePlugins => {
+                        return reject_json(
+                            ucc_contracts::ActionErrorCode::UnsupportedInVersion,
+                            "ManagePlugins is unsupported in v1.2",
+                        );
+                    }
+                };
+                let sender = header.sender().map(|s| s.as_str());
+                if !self.authorizer.check_auth(conn, sender, auth_action).await {
+                    return reject_json(
+                        ucc_contracts::ActionErrorCode::AuthDenied,
+                        "Polkit authorization denied for ExecuteActionJSON",
+                    );
+                }
+                let req_owned = request_json.to_owned();
+                let caller = sender.unwrap_or("dbus:anonymous").to_owned();
+                self.offload_or_checked(
+                    OffloadLane::Misc,
+                    conn,
+                    sender,
+                    || {
+                        let dto = ucc_contracts::ExecuteActionResponseDto {
+                            contract_version: ucc_contracts::CONTRACT_VERSION,
+                            correlation_id: 0,
+                            outcome: ucc_contracts::ActionOutcome::Rejected(
+                                ucc_contracts::ActionError::retryable(
+                                    ucc_contracts::ActionErrorCode::QueueFull,
+                                    "ExecuteActionJSON offload lane busy",
+                                ),
+                            ),
+                        };
+                        serde_json::to_string(&dto).unwrap_or_else(|_| "{}".to_string())
+                    },
+                    move |b| b.execute_action_json(&req_owned, &caller, is_privileged),
+                )
+                .await
+            }
+
+            #[zbus(name = "GetActiveLeasesJSON")]
+            pub async fn get_active_leases_json(
+                &self,
+                #[zbus(header)] header: zbus::message::Header<'_>,
+                #[zbus(connection)] conn: &zbus::Connection,
+            ) -> String {
+                let sender = header.sender().map(|s| s.as_str());
+                if !self
+                    .authorizer
+                    .check_auth(conn, sender, AuthAction::Read)
+                    .await
+                {
+                    return "{}".to_string();
+                }
+                self.offload_or(OffloadLane::Read, || "{}".to_string(), |b| {
+                    b.get_active_leases_json()
+                })
+                .await
+            }
+
+            #[zbus(name = "GetDiagnosticsJSON")]
+            pub async fn get_diagnostics_json(
+                &self,
+                #[zbus(header)] header: zbus::message::Header<'_>,
+                #[zbus(connection)] conn: &zbus::Connection,
+            ) -> String {
+                let sender = header.sender().map(|s| s.as_str());
+                if !self
+                    .authorizer
+                    .check_auth(conn, sender, AuthAction::Read)
+                    .await
+                {
+                    return "{}".to_string();
+                }
+                self.offload_or(OffloadLane::Read, || "{}".to_string(), |b| {
+                    b.get_diagnostics_json()
+                })
+                .await
+            }
         }
     };
 }

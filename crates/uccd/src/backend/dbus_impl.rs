@@ -1907,4 +1907,21 @@ impl UccdBackend for LiveUccdBackend {
     fn on_client_disconnected(&self, sender: &str) {
         self.on_dbus_client_disconnected(sender);
     }
+
+    fn get_capabilities_json(&self) -> String {
+        self.facade.get_capabilities_json()
+    }
+
+    fn execute_action_json(&self, request_json: &str, caller: &str, is_privileged: bool) -> String {
+        self.facade
+            .execute_action_json(request_json, caller, is_privileged)
+    }
+
+    fn get_active_leases_json(&self) -> String {
+        self.facade.get_active_leases_json()
+    }
+
+    fn get_diagnostics_json(&self) -> String {
+        self.facade.get_diagnostics_json()
+    }
 }

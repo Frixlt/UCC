@@ -980,6 +980,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "ucc-contracts",
  "ucc-core",
  "zbus",
 ]
@@ -1058,7 +1059,9 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ucc-config",
+ "ucc-contracts",
  "ucc-core",
+ "ucc-daemon-core",
  "ucc-dbus",
  "ucc-hardware",
  "ucc-lighting",

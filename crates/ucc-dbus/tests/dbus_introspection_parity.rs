@@ -64,9 +64,20 @@ async fn export_introspection() {
         let legacy_signals = extract_names(legacy_block, "signal");
         assert_eq!(
             primary_methods.len(),
-            130,
-            "{path} com.uniwill.uccd must expose 130 methods"
+            134,
+            "{path} com.uniwill.uccd must expose 130 legacy + 4 additive M16 methods (134 total)"
         );
+        for additive in [
+            "GetCapabilitiesJSON",
+            "ExecuteActionJSON",
+            "GetActiveLeasesJSON",
+            "GetDiagnosticsJSON",
+        ] {
+            assert!(
+                primary_methods.contains(additive),
+                "{path} com.uniwill.uccd missing additive M16 method {additive}"
+            );
+        }
         assert_eq!(
             primary_signals.len(),
             7,

@@ -1,0 +1,239 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Golden superset contract tests (`M16.IPC`, `M16.5`):
+//! - Verifies that all 130 legacy D-Bus methods + 7 signals remain intact on BOTH
+//!   `com.uniwill.uccd` and `de.uniwill.uccd` across `/com/uniwill/uccd` and `/de/uniwill/uccd`.
+//! - Verifies the 4 additive M16 methods (`GetCapabilitiesJSON`, `ExecuteActionJSON`,
+//!   `GetActiveLeasesJSON`, `GetDiagnosticsJSON`) are present on both interfaces and paths.
+//! - Verifies JSON-RPC / Named Pipe access classification for `ExecuteActionJSON`
+//!   (`Read`/`Control`/`ManageHardware` fail-closed) and EOF disconnect propagation.
+
+use serde_json::json;
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
+use ucc_contracts::{
+    ActionId, ActionPayload, ActionRequest, CoreCommand, GetActiveLeasesResponseDto,
+    GetCapabilitiesResponseDto, GetDiagnosticsResponseDto, CONTRACT_VERSION,
+};
+use ucc_dbus::{
+    dispatch_json_rpc_authorized, required_access_level, DefaultUccdBackend, IpcAccessLevel,
+    IpcRequest, MockNamedPipeTransport, NamedPipeServer, UccdBackend,
+};
+
+const GOLDEN_ADDITIVE_M16_METHODS: &[&str] = &[
+    "GetCapabilitiesJSON",
+    "ExecuteActionJSON",
+    "GetActiveLeasesJSON",
+    "GetDiagnosticsJSON",
+];
+
+const GOLDEN_SIGNALS: &[&str] = &[
+    "ProfileChanged",
+    "ModeReapplyPendingChanged",
+    "PowerStateChanged",
+    "PowerPolicyChanged",
+    "PowerDeviceStatusChanged",
+    "LightbarSettingsChanged",
+    "WaterCoolerStatusChanged",
+];
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dbus_superset_contract_preserves_130_legacy_plus_4_m16_methods_and_7_signals() {
+    use ucc_dbus::{register_uccd_service, AllowAllAuthorizer, UccdLegacyProxy, UccdProxy};
+    use zbus::{connection::Builder, fdo::IntrospectableProxy};
+
+    let name = format!("com.uniwill.uccd.m16_superset_{}", std::process::id());
+    let conn = Builder::session()
+        .unwrap()
+        .name(name.as_str())
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    register_uccd_service(
+        &conn,
+        Arc::new(DefaultUccdBackend),
+        Arc::new(AllowAllAuthorizer),
+    )
+    .await
+    .unwrap();
+
+    let client = Builder::session().unwrap().build().await.unwrap();
+
+    for path in ["/com/uniwill/uccd", "/de/uniwill/uccd"] {
+        let intro = IntrospectableProxy::builder(&client)
+            .destination(name.as_str())
+            .unwrap()
+            .path(path)
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let xml = intro.introspect().await.unwrap();
+
+        for iface in ["com.uniwill.uccd", "de.uniwill.uccd"] {
+            let start_tag = format!("<interface name=\"{iface}\">");
+            let start = xml.find(&start_tag).expect("interface present");
+            let rest = &xml[start..];
+            let end = rest.find("</interface>").expect("interface closed");
+            let block = &rest[..end];
+
+            let mut methods = BTreeSet::new();
+            let mut cursor = block;
+            while let Some(idx) = cursor.find("<method name=\"") {
+                cursor = &cursor[idx + "<method name=\"".len()..];
+                let q = cursor.find('"').unwrap();
+                methods.insert(cursor[..q].to_string());
+                cursor = &cursor[q + 1..];
+            }
+
+            let mut signals = BTreeSet::new();
+            let mut cursor = block;
+            while let Some(idx) = cursor.find("<signal name=\"") {
+                cursor = &cursor[idx + "<signal name=\"".len()..];
+                let q = cursor.find('"').unwrap();
+                signals.insert(cursor[..q].to_string());
+                cursor = &cursor[q + 1..];
+            }
+
+            assert_eq!(
+                methods.len(),
+                134,
+                "{path} {iface} must expose 130+4 methods"
+            );
+            for m in GOLDEN_ADDITIVE_M16_METHODS {
+                assert!(methods.contains(*m), "{path} {iface} missing {m}");
+            }
+            assert_eq!(signals.len(), 7, "{path} {iface} must expose 7 signals");
+            for s in GOLDEN_SIGNALS {
+                assert!(signals.contains(*s), "{path} {iface} missing signal {s}");
+            }
+        }
+    }
+
+    // Exercise all 4 additive methods over primary and legacy proxies.
+    let primary = UccdProxy::builder(&client)
+        .destination(name.as_str())
+        .unwrap()
+        .path("/com/uniwill/uccd")
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    let legacy = UccdLegacyProxy::builder(&client)
+        .destination(name.as_str())
+        .unwrap()
+        .path("/de/uniwill/uccd")
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+
+    let caps: GetCapabilitiesResponseDto =
+        serde_json::from_str(&primary.get_capabilities_json().await.unwrap()).unwrap();
+    assert_eq!(caps.contract_version, CONTRACT_VERSION);
+
+    let leases: GetActiveLeasesResponseDto =
+        serde_json::from_str(&legacy.get_active_leases_json().await.unwrap()).unwrap();
+    assert_eq!(leases.contract_version, CONTRACT_VERSION);
+
+    let diag: GetDiagnosticsResponseDto =
+        serde_json::from_str(&primary.get_diagnostics_json().await.unwrap()).unwrap();
+    assert_eq!(diag.contract_version, CONTRACT_VERSION);
+}
+
+#[test]
+fn ipc_execute_action_json_enforces_privilege_tiers_and_named_pipe_eof_revokes_session() {
+    let backend = DefaultUccdBackend;
+
+    for method in [
+        "GetCapabilitiesJSON",
+        "GetActiveLeasesJSON",
+        "GetDiagnosticsJSON",
+    ] {
+        let req = IpcRequest {
+            id: 1,
+            method: method.to_string(),
+            params: json!({}),
+        };
+        assert_eq!(required_access_level(&req), Some(IpcAccessLevel::Read));
+        let resp = dispatch_json_rpc_authorized(&backend, &req, false);
+        assert!(resp.ok, "{method} should succeed for Read callers");
+    }
+
+    // Control action request
+    let ctrl_action = ActionRequest {
+        id: ActionId::new("core.profile.set_temp"),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: None,
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ActionPayload::Core(CoreCommand::SetTempProfile {
+            profile_id: "quiet".to_string(),
+        }),
+        lease: None,
+    };
+    let ctrl_req = IpcRequest {
+        id: 2,
+        method: "ExecuteActionJSON".to_string(),
+        params: json!({ "requestJson": serde_json::to_string(&ctrl_action).unwrap() }),
+    };
+    assert_eq!(
+        required_access_level(&ctrl_req),
+        Some(IpcAccessLevel::Control)
+    );
+
+    // ManageHardware action request (pump voltage) must fail-closed for unprivileged callers.
+    let priv_action = ActionRequest {
+        id: ActionId::new("core.cooler.set_pump_voltage"),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: None,
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ActionPayload::Core(CoreCommand::SetWaterCoolerPumpVoltage { voltage_code: 2 }),
+        lease: None,
+    };
+    let priv_req = IpcRequest {
+        id: 3,
+        method: "ExecuteActionJSON".to_string(),
+        params: json!({ "requestJson": serde_json::to_string(&priv_action).unwrap() }),
+    };
+    assert_eq!(
+        required_access_level(&priv_req),
+        Some(IpcAccessLevel::ManageHardware)
+    );
+    let denied = dispatch_json_rpc_authorized(&backend, &priv_req, false);
+    assert!(!denied.ok, "unprivileged ExecuteActionJSON must be denied");
+
+    // Named Pipe EOF triggers on_client_disconnected for session lease revocation.
+    struct DisconnectSpy {
+        disconnected: Mutex<Vec<String>>,
+    }
+    impl UccdBackend for DisconnectSpy {
+        fn on_client_disconnected(&self, sender: &str) {
+            self.disconnected.lock().unwrap().push(sender.to_string());
+        }
+    }
+
+    let spy = Arc::new(DisconnectSpy {
+        disconnected: Mutex::new(Vec::new()),
+    });
+    let transport = MockNamedPipeTransport::default_secure();
+    let _rx = transport.enqueue_session(
+        ucc_dbus::CallerIdentity::interactive("IU:pid:5555"),
+        vec![ucc_dbus::encode_frame(&IpcRequest {
+            id: 10,
+            method: "GetDiagnosticsJSON".to_string(),
+            params: json!({}),
+        })
+        .unwrap()],
+    );
+    let server = NamedPipeServer::new(transport, spy.clone());
+    let stats = server.run_until_shutdown().expect("serve mock session");
+    assert_eq!(stats.connections_served, 1);
+    assert_eq!(
+        *spy.disconnected.lock().unwrap(),
+        vec!["IU:pid:5555".to_string()]
+    );
+}

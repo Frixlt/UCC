@@ -271,13 +271,17 @@ async fn test_dbus_introspection_contains_all_122_methods_and_7_signals() {
         "SetModeButtonAction",
         "SetMuxBootMode",
         "SetWebcam",
+        "GetCapabilitiesJSON",
+        "ExecuteActionJSON",
+        "GetActiveLeasesJSON",
+        "GetDiagnosticsJSON",
     ] {
         expected_methods.insert(extra.to_string());
     }
     assert_eq!(
         expected_methods.len(),
-        130,
-        "expected exactly 130 D-Bus methods"
+        134,
+        "expected exactly 134 D-Bus methods (130 legacy + 4 additive M16)"
     );
 
     for iface in ["com.uniwill.uccd", "de.uniwill.uccd"] {
