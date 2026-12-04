@@ -56,4 +56,4 @@
 | **Agent 1** | `READY` | `b5b88ce` | Ожидает старта Волны A (`crates/ucc-contracts`, `crates/ucc-daemon-core`) |
 | **Agent 2** | `READY` | `b5b88ce` | Ожидает старта Волны A (`M15.9` event-driven воркеры + Win32 Overlapped Named Pipe + `ucc-config`/`ucc-cli`) |
 | **Agent 3** | `READY` | `b5b88ce` | Ожидает старта Волны A (`SimTrace` Black-Box, `ucc-sim-cal`, `ucc-sim-periph` 8000 Hz, backlog `ucc-sim-runtime`) |
-| **Agent 4** | `READY` | `b5b88ce` | Инициализировал ветку `phase3/v1.2.0` и `PHASE_3_AGENT_COORDINATION.md`; готов к Волне A (`ucc-stand-ui`, `ucc-e6-registry`, `xtask phase3-check`) |
+| **Agent 4** | `WAVE_A_DONE` | `HEAD` | Созданы `tools/ucc-e6-registry` (E0–E6 signed provenance, key rotation/revocation, anti-rollback), `tools/ucc-stand-ui` (Replay/Seek, Time-Travel branching, Inspector, TUI + CPU-only HTML5/SVG GUI), `cargo xtask phase3-check` (4 гейта), `tools/Cargo.toml` в `check-versions` (9 манифестов) и `src/validation_gen.rs` в `packaging_contracts.rs` |

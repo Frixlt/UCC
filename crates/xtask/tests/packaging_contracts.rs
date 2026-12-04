@@ -634,7 +634,7 @@ fn check_versions_cli_and_kernel_dkms_packaging_contracts() {
             "check-versions output missing '{expected_line}':\n{stdout}"
         );
     }
-    let summary = format!("All 8 versioned manifests match {workspace_version}");
+    let summary = format!("All 9 versioned manifests match {workspace_version}");
     assert!(
         stdout.contains(&summary),
         "check-versions summary missing '{summary}':\n{stdout}"
@@ -713,6 +713,7 @@ fn check_versions_cli_and_kernel_dkms_packaging_contracts() {
         "src/uwcc_rs.rs",
         "src/ring_buffer.rs",
         "src/validation.rs",
+        "src/validation_gen.rs",
         "udev/99-uwcc.rules",
         "modprobe/uwcc-blacklist-tuxedo.conf",
     ] {

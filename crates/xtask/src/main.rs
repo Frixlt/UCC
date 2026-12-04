@@ -296,8 +296,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
         }
+        "phase3-check" => {
+            let root = repo_root();
+            let report = xtask::phase3_check::run_phase3_check(&root);
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            if !report.passed {
+                return Err(
+                    "phase3-check failed (one or more Phase 3 CI gates did not pass)".into(),
+                );
+            }
+        }
         _ => {
-            eprintln!("Usage: cargo xtask <dist [dir [bin-dir]]|install-runtime <dir> <bin-dir>|dist-cli|completions|manpages|build-fixtures|check-versions|release <ver> [--dry-run] [--tarball <path>|--sha256 <hex>]|import-offline|maintenance|capture-gallery|parser-check|arch-check|baseline-check|phase2-check>");
+            eprintln!("Usage: cargo xtask <dist [dir [bin-dir]]|install-runtime <dir> <bin-dir>|dist-cli|completions|manpages|build-fixtures|check-versions|release <ver> [--dry-run] [--tarball <path>|--sha256 <hex>]|import-offline|maintenance|capture-gallery|parser-check|arch-check|baseline-check|phase2-check|phase3-check>");
             std::process::exit(1);
         }
     }
@@ -1031,8 +1041,9 @@ enum ManifestKind {
     KernelPkgbuild,
 }
 
-const VERSIONED_MANIFESTS: [(&str, ManifestKind); 8] = [
+const VERSIONED_MANIFESTS: [(&str, ManifestKind); 9] = [
     ("Cargo.toml", ManifestKind::CargoToml),
+    ("tools/Cargo.toml", ManifestKind::CargoToml),
     ("CMakeLists.txt", ManifestKind::CMakeLists),
     ("PKGBUILD", ManifestKind::Pkgbuild),
     ("ucc.spec", ManifestKind::RpmSpec),
@@ -1585,16 +1596,22 @@ mod tests {
     #[test]
     fn live_repo_manifests_have_matching_versions() {
         let versions = check_versions_in_root(&repo_root())
-            .expect("all 8 repo manifests must match on valid SemVer");
-        assert_eq!(versions.len(), 8);
+            .expect("all 9 repo manifests must match on valid SemVer");
+        assert_eq!(versions.len(), 9);
     }
 
     #[test]
     fn bump_versions_dry_run_and_write_are_idempotent() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
+        fs::create_dir_all(root.join("tools")).unwrap();
         fs::create_dir_all(root.join("debian")).unwrap();
         fs::create_dir_all(root.join("kernel/uwcc-rs/packaging/arch")).unwrap();
+        fs::write(
+            root.join("tools/Cargo.toml"),
+            "[workspace.package]\nversion = \"0.3.0\"\n",
+        )
+        .unwrap();
 
         fs::write(
             root.join("Cargo.toml"),
@@ -1667,7 +1684,7 @@ mod tests {
         // Prerelease bump formats per-ecosystem versions cleanly and still passes check_versions
         bump_versions_in_root(root, "1.0.0-rc1", false).unwrap();
         let rc_versions = check_versions_in_root(root).unwrap();
-        assert_eq!(rc_versions.len(), 8);
+        assert_eq!(rc_versions.len(), 9);
         assert!(rc_versions.iter().all(|(_, v)| v == "1.0.0-rc1"));
         assert!(fs::read_to_string(root.join("PKGBUILD"))
             .unwrap()

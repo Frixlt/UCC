@@ -6,6 +6,7 @@
 
 pub mod arch_check;
 pub mod maintenance;
+pub mod phase3_check;
 pub mod release;
 
 use std::io;

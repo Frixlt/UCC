@@ -745,7 +745,7 @@ fn parser_check_rejects_duplicate_json_keys_and_passes_on_repo() {
     );
     let report: serde_json::Value =
         serde_json::from_slice(&out.stdout).expect("valid parser-check JSON");
-    assert_eq!(report["versions_matched"].as_u64(), Some(8));
+    assert_eq!(report["versions_matched"].as_u64(), Some(9));
     assert_eq!(report["json_files_checked"].as_u64(), Some(11));
     assert!(report["sbom_components"].as_u64().unwrap_or(0) > 0);
     assert_eq!(report["importer_self_test"].as_bool(), Some(true));

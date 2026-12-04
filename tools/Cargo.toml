@@ -6,6 +6,8 @@ members = [
     "ucc-cleanroom-sim",
     "ucc-safety-contract",
     "ucc-spec-gen",
+    "ucc-e6-registry",
+    "ucc-stand-ui",
 ]
 
 [workspace.package]
