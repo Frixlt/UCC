@@ -57,6 +57,8 @@ fn sanitize_md_cell(s: &str) -> String {
                 '\\' => out.push_str("\\\\"),
                 '|' => out.push_str("\\|"),
                 '`' => out.push_str("\\`"),
+                '[' => out.push_str("\\["),
+                ']' => out.push_str("\\]"),
                 '&' => out.push_str("&amp;"),
                 '<' => out.push_str("&lt;"),
                 '>' => out.push_str("&gt;"),
@@ -441,7 +443,7 @@ pub fn generate_hardware_doc_md(spec: &HardwareSpec) -> String {
     let _ = writeln!(
         out,
         "> **Auto-generated** by `tools/ucc-spec-gen` from `{DEFAULT_SPEC_REL}` (schema `{}` | evidence floor `{}`). Do not edit manually.",
-        sanitize_md_cell(&spec.meta.schema_version),
+        sanitize_md_cell(&spec.meta.schema_version).replace('`', ""),
         spec.meta.evidence_floor
     );
     let _ = writeln!(out);
@@ -593,20 +595,71 @@ pub fn write_generated_files(repo_root: &Path) -> Result<(), SpecError> {
     let val_rs = generate_validation_gen_rs(&spec);
     let doc_md = generate_hardware_doc_md(&spec);
 
-    let val_path = repo_root.join(DEFAULT_VALIDATION_GEN_REL);
-    let doc_path = repo_root.join(DEFAULT_DOC_OUT_REL);
+    let val_path = ensure_safe_repo_target(repo_root, DEFAULT_VALIDATION_GEN_REL, true)?;
+    let doc_path = ensure_safe_repo_target(repo_root, DEFAULT_DOC_OUT_REL, true)?;
 
-    if let Some(parent) = val_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| SpecError::Io(format!("failed to create {}: {e}", parent.display())))?;
-    }
-    if let Some(parent) = doc_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| SpecError::Io(format!("failed to create {}: {e}", parent.display())))?;
-    }
     write_atomic(&val_path, val_rs.as_bytes())?;
     write_atomic(&doc_path, doc_md.as_bytes())?;
     Ok(())
+}
+
+fn ensure_safe_repo_target(
+    repo_root: &Path,
+    rel: &str,
+    create_parents: bool,
+) -> Result<std::path::PathBuf, SpecError> {
+    let mut cur = repo_root.to_path_buf();
+    let rel_path = Path::new(rel);
+    for comp in rel_path.components() {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(SpecError::Io(format!(
+                    "refusing to traverse symlink component {}",
+                    cur.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(SpecError::Io(format!(
+                    "failed to stat {}: {e}",
+                    cur.display()
+                )));
+            }
+        }
+    }
+    if create_parents {
+        if let Some(parent) = cur.parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                SpecError::Io(format!("failed to create {}: {e}", parent.display()))
+            })?;
+        }
+    }
+    if let Some(parent) = cur.parent() {
+        if parent.exists() {
+            let canon_root = fs::canonicalize(repo_root).map_err(|e| {
+                SpecError::Io(format!(
+                    "failed to canonicalize repo root {}: {e}",
+                    repo_root.display()
+                ))
+            })?;
+            let canon_parent = fs::canonicalize(parent).map_err(|e| {
+                SpecError::Io(format!(
+                    "failed to canonicalize {}: {e}",
+                    parent.display()
+                ))
+            })?;
+            if !canon_parent.starts_with(&canon_root) {
+                return Err(SpecError::Io(format!(
+                    "target parent {} escapes repository root {}",
+                    canon_parent.display(),
+                    canon_root.display()
+                )));
+            }
+        }
+    }
+    Ok(cur)
 }
 
 fn write_atomic(target: &Path, data: &[u8]) -> Result<(), SpecError> {
@@ -667,10 +720,10 @@ fn read_regular_bounded(path: &Path) -> Result<Vec<u8>, String> {
     }
     let mut open_opts = fs::OpenOptions::new();
     open_opts.read(true);
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        if let Some(flags) = crate::spec::linux_nofollow_nonblock_flags() {
+        if let Some(flags) = crate::spec::unix_nofollow_nonblock_flags() {
             open_opts.custom_flags(flags);
         }
     }
@@ -703,7 +756,16 @@ fn read_regular_bounded(path: &Path) -> Result<Vec<u8>, String> {
 /// Returns `Ok(())` iff both `kernel/uwcc-rs/src/validation_gen.rs` and
 /// `docs/hardware/N133MRO62_GEN.md` exist and match the generated output byte-for-byte.
 pub fn check_zero_diff(repo_root: &Path) -> Result<(), Vec<SpecDiff>> {
-    let spec = match load_hardware_spec(&repo_root.join(DEFAULT_SPEC_REL)) {
+    let spec_path = match ensure_safe_repo_target(repo_root, DEFAULT_SPEC_REL, false) {
+        Ok(p) => p,
+        Err(e) => {
+            return Err(vec![SpecDiff {
+                path: DEFAULT_SPEC_REL.to_string(),
+                reason: e.to_string(),
+            }]);
+        }
+    };
+    let spec = match load_hardware_spec(&spec_path) {
         Ok(s) => s,
         Err(e) => {
             return Err(vec![SpecDiff {
@@ -723,7 +785,16 @@ pub fn check_zero_diff(repo_root: &Path) -> Result<(), Vec<SpecDiff>> {
 
     let mut diffs = Vec::new();
     for (rel, expected) in expected_files {
-        let full = repo_root.join(rel);
+        let full = match ensure_safe_repo_target(repo_root, rel, false) {
+            Ok(p) => p,
+            Err(e) => {
+                diffs.push(SpecDiff {
+                    path: rel.to_string(),
+                    reason: format!("unsafe generated file path: {e}"),
+                });
+                continue;
+            }
+        };
         match read_regular_bounded(&full) {
             Ok(actual) if actual == expected.as_bytes() => {}
             Ok(actual) => {

@@ -95,14 +95,41 @@ fn fail_closed_on_forbidden_register_overlap_and_forbidden_bit_in_write_mask() {
         Err(SpecError::Validation(msg)) if msg.contains("0x0753")
     ));
 
-    // 2. Setting forbidden BIT(4) in 0x07C5 write_mask
+    // 2a. Setting BIT(4) in 0x07C5 write_mask overlaps force_clear_mask
     let bad_mask = raw.replace(
         "addr = 0x07C5\nwrite_mask = 0xE0",
         "addr = 0x07C5\nwrite_mask = 0xF0",
     );
     assert!(matches!(
         parse_hardware_spec(&bad_mask),
-        Err(SpecError::Validation(msg)) if msg.contains("0x07C5")
+        Err(SpecError::Validation(msg)) if msg.contains("overlapping write_mask")
+    ));
+
+    // 2b. Setting forbidden BIT(7) in 0x0727 write_mask (where force_clear_mask == 0x00)
+    let bad_forbid = raw.replace(
+        "addr = 0x0727\nwrite_mask = 0x40",
+        "addr = 0x0727\nwrite_mask = 0xC0",
+    );
+    assert!(matches!(
+        parse_hardware_spec(&bad_forbid),
+        Err(SpecError::Validation(msg)) if msg.contains("permits forbidden bit")
+    ));
+
+    // 2c. safe_fan_auto_rule with clear_mask = 0x00, inverted deadman, write_mask = 0x00
+    let bad_safe_zero = raw.replace("clear_mask = 0xF0", "clear_mask = 0x00");
+    assert!(matches!(
+        parse_hardware_spec(&bad_safe_zero),
+        Err(SpecError::Validation(_))
+    ));
+    let bad_deadman = raw.replace("deadman_min_ms = 5000", "deadman_min_ms = 25000");
+    assert!(matches!(
+        parse_hardware_spec(&bad_deadman),
+        Err(SpecError::Validation(_))
+    ));
+    let bad_zero_mask = raw.replace("addr = 0x0727\nwrite_mask = 0x40", "addr = 0x0727\nwrite_mask = 0x00");
+    assert!(matches!(
+        parse_hardware_spec(&bad_zero_mask),
+        Err(SpecError::Validation(_))
     ));
 
     // 3. Evidence below evidence_floor (E4)

@@ -667,12 +667,32 @@ static void uwcc_bounded_restore_work_fn(struct work_struct *work)
 				uwcc_deadman.restore_pending = false;
 				uwcc_deadman.restore_only_if_idle = false;
 				uwcc_deadman.backoff_step = 0;
+				uwcc_bounded_restore_active = false;
+				complete_all(&uwcc_bounded_restore_done);
+				spin_unlock(&uwcc_deadman_lock);
+				return;
 			}
+			if (uwcc_deadman.restore_pending &&
+			    !uwcc_deadman.restore_only_if_idle &&
+			    !uwcc_deadman.shutting_down) {
+				epoch = uwcc_deadman.restore_epoch;
+				still_valid = true;
+				spin_unlock(&uwcc_deadman_lock);
+				continue;
+			}
+			uwcc_bounded_restore_active = false;
+			complete_all(&uwcc_bounded_restore_done);
 			spin_unlock(&uwcc_deadman_lock);
-			break;
+			return;
 		}
 		usleep_range(2000, 3000);
 		spin_lock(&uwcc_deadman_lock);
+		if (uwcc_deadman.restore_pending &&
+		    !uwcc_deadman.restore_only_if_idle &&
+		    !uwcc_deadman.shutting_down &&
+		    uwcc_deadman.restore_epoch != epoch) {
+			epoch = uwcc_deadman.restore_epoch;
+		}
 		still_valid = uwcc_deadman.restore_pending &&
 			      uwcc_deadman.restore_epoch == epoch;
 		spin_unlock(&uwcc_deadman_lock);
@@ -695,30 +715,49 @@ static DECLARE_WORK(uwcc_bounded_restore_work, uwcc_bounded_restore_work_fn);
 static void uwcc_deadman_trigger_restore_bounded(unsigned int max_retries)
 {
 	unsigned long timeout_ms = max(10U, max_retries * 10U);
-	unsigned long rem;
+	unsigned long deadline = jiffies + msecs_to_jiffies(timeout_ms);
+	unsigned long rem = 0;
 	bool queued = false;
 
-	spin_lock(&uwcc_deadman_lock);
-	if (!uwcc_deadman.restore_pending || uwcc_deadman.restore_only_if_idle) {
-		uwcc_deadman.restore_pending = true;
-		uwcc_deadman.restore_only_if_idle = false;
-		uwcc_deadman.restore_epoch++;
-		uwcc_deadman.backoff_step = 0;
-	}
-	if (!uwcc_bounded_restore_active) {
-		uwcc_bounded_restore_active = true;
-		uwcc_bounded_restore_epoch = uwcc_deadman.restore_epoch;
-		uwcc_bounded_restore_retries = max(1U, max_retries);
-		reinit_completion(&uwcc_bounded_restore_done);
-		queued = true;
-	}
-	spin_unlock(&uwcc_deadman_lock);
+	for (;;) {
+		unsigned long budget;
 
-	if (queued)
-		queue_work(system_wq, &uwcc_bounded_restore_work);
+		queued = false;
+		spin_lock(&uwcc_deadman_lock);
+		if (!uwcc_deadman.restore_pending || uwcc_deadman.restore_only_if_idle) {
+			uwcc_deadman.restore_pending = true;
+			uwcc_deadman.restore_only_if_idle = false;
+			uwcc_deadman.restore_epoch++;
+			uwcc_deadman.backoff_step = 0;
+		}
+		if (!uwcc_bounded_restore_active) {
+			uwcc_bounded_restore_active = true;
+			uwcc_bounded_restore_epoch = uwcc_deadman.restore_epoch;
+			uwcc_bounded_restore_retries = max(1U, max_retries);
+			reinit_completion(&uwcc_bounded_restore_done);
+			queued = true;
+		}
+		spin_unlock(&uwcc_deadman_lock);
 
-	rem = wait_for_completion_timeout(&uwcc_bounded_restore_done,
-					  msecs_to_jiffies(timeout_ms));
+		if (queued)
+			queue_work(system_wq, &uwcc_bounded_restore_work);
+
+		if (time_after_eq(jiffies, deadline)) {
+			rem = 0;
+			break;
+		}
+		budget = deadline - jiffies;
+		rem = wait_for_completion_timeout(&uwcc_bounded_restore_done, budget);
+		if (rem == 0 || queued)
+			break;
+
+		spin_lock(&uwcc_deadman_lock);
+		if (!uwcc_deadman.restore_pending || uwcc_deadman.shutting_down) {
+			spin_unlock(&uwcc_deadman_lock);
+			break;
+		}
+		spin_unlock(&uwcc_deadman_lock);
+	}
 	if (rem == 0) {
 		pr_warn_ratelimited("uwcc_rs: bounded fan auto-restore timed out after %lu ms\n",
 				    timeout_ms);
@@ -2238,6 +2277,12 @@ int uwcc_acpi_init(struct uwcc_acpi_caps *out_caps)
 err_unwind_pm:
 	unregister_pm_notifier(&uwcc_pm_notifier);
 	uwcc_pm_notifier_registered = false;
+	spin_lock(&uwcc_deadman_lock);
+	uwcc_deadman.shutting_down = true;
+	uwcc_deadman.restore_pending = false;
+	spin_unlock(&uwcc_deadman_lock);
+	cancel_delayed_work_sync(&uwcc_deadman_work);
+	cancel_work_sync(&uwcc_bounded_restore_work);
 err_unwind:
 #if IS_ENABLED(CONFIG_ACPI_WMI)
 	if (uwcc_wmi_registered) {

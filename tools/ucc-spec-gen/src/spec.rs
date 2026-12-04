@@ -17,6 +17,37 @@ const MAX_SPEC_BYTES: u64 = 1024 * 1024;
 /// Linux `asm/fcntl.h` defines different bit positions across architectures (e.g. `O_NOFOLLOW`
 /// is `0x20000` on x86_64/riscv64/s390x/loongarch64, but `0x8000` on arm/aarch64/powerpc/m68k;
 /// `O_NONBLOCK` is `0x0800` on most arches, `0x0080` on mips, and `0x4000` on sparc).
+/// Returns OS/architecture-correct `O_NOFOLLOW | O_NONBLOCK` open(2) flags on Unix.
+#[cfg(unix)]
+pub(crate) const fn unix_nofollow_nonblock_flags() -> Option<i32> {
+    #[cfg(target_os = "linux")]
+    {
+        linux_nofollow_nonblock_flags()
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        // O_NOFOLLOW (0x0100) | O_NONBLOCK (0x0004) on macOS and BSDs.
+        Some(0x0100 | 0x0004)
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        None
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) const fn linux_nofollow_nonblock_flags() -> Option<i32> {
     #[cfg(any(
@@ -296,10 +327,10 @@ pub fn load_hardware_spec(path: &Path) -> Result<HardwareSpec, SpecError> {
     }
     let mut open_opts = fs::OpenOptions::new();
     open_opts.read(true);
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        if let Some(flags) = linux_nofollow_nonblock_flags() {
+        if let Some(flags) = unix_nofollow_nonblock_flags() {
             open_opts.custom_flags(flags);
         }
     }

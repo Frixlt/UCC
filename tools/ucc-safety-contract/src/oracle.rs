@@ -602,7 +602,7 @@ impl FourWayOracle {
                 INV_HW_SENSOR_PLAUSIBILITY_FAIL_CLOSED,
                 domain,
                 source,
-                "manual fan mode active with complete temperature sensor dropout (both CPU and dGPU None)",
+                "manual fan mode active with missing CPU temperature sensor reading",
                 Some(ts),
                 false,
             );
