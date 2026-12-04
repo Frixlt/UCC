@@ -582,7 +582,7 @@ impl kernel::Module for UwccModule {
         // Neither hwmon nor /dev/uwcc is exposed yet.
         with_state(|s| {
             s.ring.clear();
-            WMI_WRITE_SEQ.store(0, Ordering::Release);
+            WMI_WRITE_SEQ.store(s.ring.write_seq(), Ordering::Release);
             WMI_READY.store(true, Ordering::Release);
         });
 

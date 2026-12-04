@@ -254,25 +254,12 @@ fn exhaustive_parity_between_validation_gen_and_kernel_validation() {
             kernel_validation::is_manual_fan_ec_addr(addr),
             "manual_fan_ec_addr mismatch at 0x{addr:04X}"
         );
-        let safe_gen_0 = kernel_validation_gen::is_safe_fan_auto_write_gen(addr, 0);
-        let safe_k_0 = kernel_validation::is_safe_fan_auto_write(addr, 0);
-        assert_eq!(
-            safe_gen_0, safe_k_0,
-            "safe_fan_auto_write mismatch at addr=0x{addr:04X}, val=0x00"
-        );
-        assert_eq!(
-            kernel_validation_gen::is_safe_fan_auto_write_gen(addr, u8::MAX),
-            kernel_validation::is_safe_fan_auto_write(addr, u8::MAX),
-            "safe_fan_auto_write mismatch at addr=0x{addr:04X}, val=0xFF"
-        );
-        if safe_gen_0 || safe_k_0 || kernel_validation_gen::is_valid_ec_write_addr_gen(addr) {
-            for val in 0u8..=u8::MAX {
-                assert_eq!(
-                    kernel_validation_gen::is_safe_fan_auto_write_gen(addr, val),
-                    kernel_validation::is_safe_fan_auto_write(addr, val),
-                    "safe_fan_auto_write mismatch at addr=0x{addr:04X}, val=0x{val:02X}"
-                );
-            }
+        for val in 0u8..=u8::MAX {
+            assert_eq!(
+                kernel_validation_gen::is_safe_fan_auto_write_gen(addr, val),
+                kernel_validation::is_safe_fan_auto_write(addr, val),
+                "safe_fan_auto_write mismatch at addr=0x{addr:04X}, val=0x{val:02X}"
+            );
         }
     }
 }

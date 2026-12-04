@@ -51,7 +51,10 @@ const PAGE_07_WRITE_MASK: [u8; 256] = {
     let mut table = [0u8; 256];
     let mut i = 0usize;
     while i < 256 {
-        table[i] = super::validation_gen::ec_write_mask_gen(0x0700 | (i as u16));
+        let addr = 0x0700 | (i as u16);
+        let mask = super::validation_gen::ec_write_mask_gen(addr);
+        assert!((mask != 0) == super::validation_gen::is_valid_ec_write_addr_gen(addr));
+        table[i] = mask;
         i += 1;
     }
     table

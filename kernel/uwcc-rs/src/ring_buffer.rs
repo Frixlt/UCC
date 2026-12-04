@@ -107,6 +107,7 @@ impl WmiRingBuffer {
     }
 
     /// Returns `true` if there is at least one unread event at or after `read_seq`.
+    #[cfg(test)]
     #[inline]
     pub(crate) const fn has_data_at(&self, read_seq: u64) -> bool {
         self.len > 0 && read_seq < self.write_seq
