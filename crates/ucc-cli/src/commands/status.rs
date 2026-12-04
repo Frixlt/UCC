@@ -9,10 +9,73 @@ use crate::format::*;
 use crate::outln;
 use serde_json::{Map, Value};
 
+pub(crate) const DEADMAN_UNAVAILABLE_WARNING: &str =
+    "Warning: kernel dead-man switch unavailable — upgrade uwcc-rs DKMS; manual fan control disabled (fail-closed)";
+
+pub(crate) fn extract_deadman_warning(driver_health: &Value) -> Option<String> {
+    if driver_health
+        .get("deadman_status")
+        .or_else(|| driver_health.get("deadmanStatus"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.trim() == "not_applicable")
+    {
+        return None;
+    }
+
+    if let Some(msg) = driver_health
+        .get("deadman_warning")
+        .or_else(|| driver_health.get("deadmanWarning"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if msg.starts_with("Warning:") {
+            return Some(msg.to_string());
+        }
+        return Some(format!("Warning: {msg}"));
+    }
+
+    let deadman_warning_flag = driver_health
+        .get("deadman_warning")
+        .or_else(|| driver_health.get("deadmanWarning"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let deadman_unsupported = driver_health
+        .get("deadman_supported")
+        .or_else(|| driver_health.get("deadmanSupported"))
+        .and_then(Value::as_bool)
+        == Some(false);
+
+    if deadman_unsupported || deadman_warning_flag {
+        Some(DEADMAN_UNAVAILABLE_WARNING.to_string())
+    } else {
+        None
+    }
+}
+
 fn insert_opt<T: Into<Value>>(map: &mut Map<String, Value>, key: &str, val: Option<T>) {
     if let Some(v) = val {
         map.insert(key.to_string(), v.into());
     }
+}
+
+fn insert_deadman_fields(root: &mut Map<String, Value>, driver_health: &Value) {
+    let deadman_supported = driver_health
+        .get("deadman_supported")
+        .or_else(|| driver_health.get("deadmanSupported"))
+        .and_then(Value::as_bool);
+    let deadman_status = driver_health
+        .get("deadman_status")
+        .or_else(|| driver_health.get("deadmanStatus"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let deadman_warning = extract_deadman_warning(driver_health);
+    insert_opt(root, "deadmanSupported", deadman_supported);
+    insert_opt(root, "deadmanStatus", deadman_status);
+    insert_opt(root, "deadmanWarning", deadman_warning);
 }
 
 fn emit_status_empty_error(rpc_errs: &[zbus::Error], json_mode: bool) -> i32 {
@@ -31,6 +94,7 @@ fn emit_status_empty_error(rpc_errs: &[zbus::Error], json_mode: bool) -> i32 {
 pub async fn run_status(client: &CliClient, json_mode: bool) -> Result<(), i32> {
     let (
         sys_info_res,
+        driver_health_res,
         power_state_res,
         active_profile_res,
         power_policy_res,
@@ -48,6 +112,7 @@ pub async fn run_status(client: &CliClient, json_mode: bool) -> Result<(), i32> 
                 client.try_get_system_info_json().await
             }
         },
+        client.try_get_driver_health_json(),
         client.try_get_power_state(),
         client.try_get_active_profile_json(),
         async {
@@ -64,6 +129,7 @@ pub async fn run_status(client: &CliClient, json_mode: bool) -> Result<(), i32> 
         client.try_get_water_cooler_metrics(),
         client.try_get_charging_metrics(),
     );
+    let driver_health = driver_health_res.ok().flatten();
 
     let mut rpc_errs: Vec<zbus::Error> = Vec::new();
     let sys_info = match sys_info_res {
@@ -151,6 +217,9 @@ pub async fn run_status(client: &CliClient, json_mode: bool) -> Result<(), i32> 
         insert_opt(&mut root, "powerState", power_state);
         insert_opt(&mut root, "activeProfile", active_profile);
         insert_opt(&mut root, "powerPolicy", power_policy);
+        if let Some(ref health) = driver_health {
+            insert_deadman_fields(&mut root, health);
+        }
 
         let mut cpu_obj = Map::new();
         insert_opt(&mut cpu_obj, "temperature", cpu.temperature);
@@ -242,6 +311,10 @@ pub async fn run_status(client: &CliClient, json_mode: bool) -> Result<(), i32> 
     if let Some(ref prof) = active_profile {
         outln!("  {:<24} {}", "Active profile:", profile_name(prof))?;
         outln!("  {:<24} {}", "Profile ID:", profile_id(prof))?;
+    }
+    if let Some(warning) = driver_health.as_ref().and_then(extract_deadman_warning) {
+        outln!()?;
+        outln!("  {warning}")?;
     }
 
     outln!()?;
@@ -349,5 +422,91 @@ mod tests {
             ),
             1
         );
+    }
+
+    #[test]
+    fn test_extract_deadman_warning_when_unsupported_or_flagged() {
+        let supported = serde_json::json!({ "deadman_supported": true });
+        assert_eq!(extract_deadman_warning(&supported), None);
+
+        let unsupported = serde_json::json!({ "deadman_supported": false });
+        assert_eq!(
+            extract_deadman_warning(&unsupported).as_deref(),
+            Some(DEADMAN_UNAVAILABLE_WARNING)
+        );
+
+        let bool_warning = serde_json::json!({ "deadman_warning": true });
+        assert_eq!(
+            extract_deadman_warning(&bool_warning).as_deref(),
+            Some(DEADMAN_UNAVAILABLE_WARNING)
+        );
+
+        let string_warning = serde_json::json!({
+            "deadman_supported": false,
+            "deadman_warning": "kernel dead-man switch unavailable — upgrade uwcc-rs DKMS"
+        });
+        assert_eq!(
+            extract_deadman_warning(&string_warning).as_deref(),
+            Some("Warning: kernel dead-man switch unavailable — upgrade uwcc-rs DKMS")
+        );
+
+        let prefixed_warning = serde_json::json!({
+            "deadman_warning": DEADMAN_UNAVAILABLE_WARNING
+        });
+        assert_eq!(
+            extract_deadman_warning(&prefixed_warning).as_deref(),
+            Some(DEADMAN_UNAVAILABLE_WARNING)
+        );
+    }
+
+    #[test]
+    fn test_extract_deadman_warning_not_applicable_returns_none() {
+        let not_applicable = serde_json::json!({
+            "deadman_supported": false,
+            "deadman_status": "not_applicable",
+            "deadman_warning": ""
+        });
+        assert_eq!(extract_deadman_warning(&not_applicable), None);
+
+        let not_applicable_camel = serde_json::json!({
+            "deadmanSupported": false,
+            "deadmanStatus": "not_applicable",
+            "deadmanWarning": ""
+        });
+        assert_eq!(extract_deadman_warning(&not_applicable_camel), None);
+    }
+
+    #[test]
+    fn test_insert_deadman_fields_populates_status_json() {
+        let mut root = Map::new();
+        let health = serde_json::json!({
+            "deadman_supported": false,
+            "deadman_status": "unsupported_dkms_upgrade_required",
+            "deadman_warning": "Kernel dead-man switch unavailable: upgrade uwcc-rs DKMS"
+        });
+        insert_deadman_fields(&mut root, &health);
+        assert_eq!(root.get("deadmanSupported"), Some(&Value::Bool(false)));
+        assert_eq!(
+            root.get("deadmanStatus").and_then(Value::as_str),
+            Some("unsupported_dkms_upgrade_required")
+        );
+        assert_eq!(
+            root.get("deadmanWarning").and_then(Value::as_str),
+            Some("Warning: Kernel dead-man switch unavailable: upgrade uwcc-rs DKMS")
+        );
+
+        let mut root_na = Map::new();
+        let health_na = serde_json::json!({
+            "deadman_supported": false,
+            "deadman_status": "not_applicable",
+            "deadman_warning": ""
+        });
+        insert_deadman_fields(&mut root_na, &health_na);
+        assert_eq!(root_na.get("deadmanSupported"), Some(&Value::Bool(false)));
+        assert_eq!(
+            root_na.get("deadmanStatus").and_then(Value::as_str),
+            Some("not_applicable")
+        );
+        assert_eq!(root_na.get("deadmanWarning"), None);
     }
 }

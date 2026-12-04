@@ -72,3 +72,18 @@ compile_commands.json
 # Arch makepkg build outputs for uwcc-dkms
 kernel/uwcc-rs/packaging/arch/pkg/
 kernel/uwcc-rs/packaging/arch/src/
+
+# CI Leak-Guard (Master Plan §3 B5): block vendor firmware / ACPI dumps
+*.[rR][oO][mM]
+*.[aA][mM][lL]
+*.[dD][sS][lL]
+*.[dD][aA][tT]
+*.[bB][iI][nN]
+!tools/cleanroom-stubs/*.asm
+!tools/cleanroom-stubs/*.asl
+
+# CI / local compiler cache and release staging directories
+.ccache/
+cmake-build-*/
+release-assets/
+arch-pages-site/

@@ -34,13 +34,15 @@ use ucc_config::{
     create_default_settings, default_high_performance_profile, ConfigManager, UccSettings,
 };
 use ucc_core::{FanProfile, PowerPolicy, ProfileState, TemporaryFanCurves, UccProfile};
+use ucc_hardware::traits::{Clock, RealClock};
 use ucc_hardware::{
     build_laptop_model, classify_manufacturer, parse_backend_selection, CoolerController,
     CpuTopology, DeviceVendor, DmiInfo, FanController, FanTickSnapshot, LaptopManufacturer,
     MetricsHistoryStore, MockHardwareIo, MockPlatformBackend, NvidiaPowerGuard, NvmlWrapper,
     PlatformBackend, PlatformBackendKind, PlatformBackendSelection, PlatformCapabilities,
     PowerDeviceController, RealSysfs, Sysfs, TelemetryCollector, TelemetryConfig,
-    TelemetrySnapshot, TuxedoIoBackend, TuxedoIoDevice, UwccBackend, UwccDevice, UWCC_DEVICE_PATH,
+    TelemetrySnapshot, TuxedoIoBackend, TuxedoIoDevice, UwccBackend, UwccDevice, UwccInfo,
+    UWCC_DEVICE_PATH,
 };
 use ucc_lighting::{KeyboardBacklightController, LightbarController, LightingTransport};
 use zbus::zvariant::{OwnedValue, Value as ZValue};
@@ -69,10 +71,11 @@ pub(crate) fn join_thread_with_deadline(
     name: &str,
     handle: std::thread::JoinHandle<()>,
     deadline: Instant,
+    clock: &dyn Clock,
 ) {
     let mut backoff_ms = 1u64;
     while !handle.is_finished() {
-        let now = Instant::now();
+        let now = clock.now();
         if now >= deadline {
             tracing::warn!("Timed out waiting for OS worker thread '{name}' to exit");
             return;
@@ -166,24 +169,23 @@ where
 ///   `TuxedoIoDevice::open("/dev/tuxedo_io")` -> `TuxedoIoBackend`, then unavailable `MockPlatformBackend`.
 /// - `"uwcc"`: opens `/dev/uwcc` only (no silent fallback to `tuxedo_io`).
 /// - `"tuxedo_io"`: opens `/dev/tuxedo_io` only.
-pub fn select_platform_backend(
+fn select_platform_backend_with_info(
     env_override: Option<&str>,
     settings_choice: Option<&str>,
     dmi: &DmiInfo,
     sysfs: &Arc<dyn Sysfs>,
-) -> Arc<dyn PlatformBackend> {
-    select_platform_backend_with_openers(
+) -> (Arc<dyn PlatformBackend>, Option<UwccInfo>) {
+    let mut uwcc_info = None;
+    let platform = select_platform_backend_with_openers(
         env_override,
         settings_choice,
         dmi,
         sysfs,
         || {
             UwccDevice::open(UWCC_DEVICE_PATH).ok().map(|dev| {
-                let backend: Arc<dyn PlatformBackend> = Arc::new(UwccBackend::new(
-                    Arc::new(dev),
-                    Some(dmi),
-                    Some(Arc::clone(sysfs)),
-                ));
+                let uwcc = UwccBackend::new(Arc::new(dev), Some(dmi), Some(Arc::clone(sysfs)));
+                uwcc_info = Some(uwcc.info());
+                let backend: Arc<dyn PlatformBackend> = Arc::new(uwcc);
                 backend
             })
         },
@@ -196,7 +198,17 @@ pub fn select_platform_backend(
                     backend
                 })
         },
-    )
+    );
+    (platform, uwcc_info)
+}
+
+pub fn select_platform_backend(
+    env_override: Option<&str>,
+    settings_choice: Option<&str>,
+    dmi: &DmiInfo,
+    sysfs: &Arc<dyn Sysfs>,
+) -> Arc<dyn PlatformBackend> {
+    select_platform_backend_with_info(env_override, settings_choice, dmi, sysfs).0
 }
 
 /// Asynchronous D-Bus signals emitted by [`LiveUccdBackend`] and dispatched by `DaemonRuntime`.
@@ -486,6 +498,8 @@ pub struct UccdDependencies {
 pub struct LiveUccdBackend {
     pub(super) device_name: String,
     pub(super) platform: Arc<dyn PlatformBackend>,
+    pub(super) uwcc_info: Option<UwccInfo>,
+    pub(crate) clock: Arc<dyn Clock>,
     pub(super) sysfs: Arc<dyn Sysfs>,
     pub(super) sys_root: PathBuf,
     pub(super) capabilities: PlatformCapabilities,
@@ -606,12 +620,25 @@ pub struct LiveUccdBackend {
 impl LiveUccdBackend {
     /// Builds a backend from explicit dependencies (`MockPlatformBackend`, `MockSysfs`, temp config, etc.).
     pub fn new(deps: UccdDependencies) -> Self {
-        Self::new_with_preloaded_config(deps, None)
+        Self::new_with_preloaded_config(deps, None, None)
+    }
+
+    /// Overrides the monotonic clock used by this backend (useful for deterministic tests).
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Attaches a `uwcc-rs` capability descriptor (`struct uwcc_info`) for driver-health diagnostics.
+    pub fn with_uwcc_info(mut self, info: UwccInfo) -> Self {
+        self.uwcc_info = Some(info);
+        self
     }
 
     fn new_with_preloaded_config(
         deps: UccdDependencies,
         preloaded: Option<(UccSettings, bool, bool)>,
+        uwcc_info: Option<UwccInfo>,
     ) -> Self {
         let capabilities = deps.platform.capabilities();
         let chassis_dmi = if deps.sys_root == Path::new("/") {
@@ -768,6 +795,8 @@ impl LiveUccdBackend {
         Self {
             device_name: deps.device_name,
             platform: deps.platform,
+            uwcc_info,
+            clock: Arc::new(RealClock),
             sysfs: deps.sysfs,
             sys_root: deps.sys_root,
             capabilities,
@@ -897,7 +926,7 @@ impl LiveUccdBackend {
         let has_persisted_config = has_read_path && !recovered;
         let settings_choice = settings.platform_backend.clone();
         let env_override = std::env::var(ENV_PLATFORM_BACKEND).ok();
-        let platform = select_platform_backend(
+        let (platform, uwcc_info) = select_platform_backend_with_info(
             env_override.as_deref(),
             settings_choice.as_deref(),
             &dmi,
@@ -931,6 +960,7 @@ impl LiveUccdBackend {
                 lid_policy: LidPolicyConfig::default(),
             },
             Some((settings, recovered, has_persisted_config)),
+            uwcc_info,
         );
         backend.load_aquaris_saved_state_from(Path::new(cooling::AQUARIS_CONFIG_PATH));
 
@@ -1737,10 +1767,10 @@ impl LiveUccdBackend {
             self.activation_waiters.fetch_add(1, Ordering::SeqCst);
             let _waiter_guard = ActivationWaiterGuard(&self.activation_waiters);
             let (lock, cvar) = &*self.activation_wait;
-            let deadline = Instant::now() + std::time::Duration::from_secs(5);
+            let deadline = self.clock.now() + std::time::Duration::from_secs(5);
             let mut pending = self.lock_mutex(lock);
             while *pending && !self.shutting_down.load(Ordering::SeqCst) {
-                let remaining = deadline.saturating_duration_since(Instant::now());
+                let remaining = deadline.saturating_duration_since(self.clock.now());
                 if remaining.is_zero() {
                     break;
                 }
@@ -1790,7 +1820,7 @@ impl LiveUccdBackend {
         let (lock, cvar) = &*self.in_flight_ops_wait;
         let mut count = self.lock_mutex(lock);
         while *count > 0 {
-            let now = Instant::now();
+            let now = self.clock.now();
             if now >= deadline {
                 return false;
             }
@@ -1908,7 +1938,7 @@ impl LiveUccdBackend {
     /// Applies saved lighting, initial profile, charging settings, wakeup policy, and fan control
     /// AFTER exclusive D-Bus name ownership. Runs strictly passive when `DeviceVendor::Unsupported`.
     pub fn activate_hardware(&self) {
-        let total_started = Instant::now();
+        let total_started = self.clock.now();
         if ucc_config::is_read_only_preview() || self.is_vendor_unsupported() {
             self.hardware_activated.store(true, Ordering::SeqCst);
             if !self.is_prime_degraded() && !self.is_telemetry_poll_in_flight() {
@@ -1926,14 +1956,14 @@ impl LiveUccdBackend {
         self.capture_initial_cpu_defaults();
         self.capture_initial_tdp_defaults();
 
-        let prime_started = Instant::now();
+        let prime_started = self.clock.now();
         if !self.is_prime_degraded()
             && !self.is_telemetry_poll_in_flight()
             && !self.primed_read_only.load(Ordering::SeqCst)
         {
             self.prime_read_only();
         }
-        let prime_ms = prime_started.elapsed().as_millis();
+        let prime_ms = self.clock.elapsed_since(prime_started).as_millis();
 
         let (kb_states, lb_val, pd_val) = {
             let s = self.read_rw(&self.settings);
@@ -1945,7 +1975,7 @@ impl LiveUccdBackend {
         };
         self.restore_fn_lock_from_settings();
 
-        let kbd_started = Instant::now();
+        let kbd_started = self.clock.now();
         {
             let mut kb = self.lock_mutex(&self.keyboard_ctrl);
             let _ = kb.init();
@@ -1961,12 +1991,12 @@ impl LiveUccdBackend {
                 kb.hydrate_from_hardware();
             }
         }
-        let kbd_ms = kbd_started.elapsed().as_millis();
+        let kbd_ms = self.clock.elapsed_since(kbd_started).as_millis();
         if self.shutting_down.load(Ordering::SeqCst) {
             return;
         }
 
-        let lightbar_started = Instant::now();
+        let lightbar_started = self.clock.now();
         if let Some(ref lb_cfg) = lb_val {
             let mut lb = self.lock_mutex(&self.lightbar_ctrl);
             if self.write_aborted_by_shutdown() {
@@ -1976,23 +2006,23 @@ impl LiveUccdBackend {
             let _ = lb.configure(lb_cfg);
             self.set_lightbar_animating(lb.is_animating());
         }
-        let lightbar_ms = lightbar_started.elapsed().as_millis();
+        let lightbar_ms = self.clock.elapsed_since(lightbar_started).as_millis();
         if self.shutting_down.load(Ordering::SeqCst) {
             return;
         }
 
-        let wakeup_started = Instant::now();
+        let wakeup_started = self.clock.now();
         if let Some(ref pd) = pd_val {
             self.apply_wakeup_policy_from_settings(pd);
         }
-        let wakeup_ms = wakeup_started.elapsed().as_millis();
+        let wakeup_ms = self.clock.elapsed_since(wakeup_started).as_millis();
         if self.shutting_down.load(Ordering::SeqCst) {
             return;
         }
 
-        let reconcile_started = Instant::now();
+        let reconcile_started = self.clock.now();
         let applied_profile = self.reconcile_power_state_checked(true);
-        let reconcile_ms = reconcile_started.elapsed().as_millis();
+        let reconcile_ms = self.clock.elapsed_since(reconcile_started).as_millis();
         if self.shutting_down.load(Ordering::SeqCst) {
             return;
         }
@@ -2017,7 +2047,7 @@ impl LiveUccdBackend {
             wakeup_ms,
             reconcile_ms,
             applied_profile,
-            total_ms = total_started.elapsed().as_millis(),
+            total_ms = self.clock.elapsed_since(total_started).as_millis(),
             "Hardware activation completed"
         );
     }
@@ -2033,15 +2063,16 @@ impl LiveUccdBackend {
             if let Some(prev) = self.read_rw(&self.latest_telemetry).clone() {
                 return prev;
             }
+            let now = self.clock.now();
             TelemetrySnapshot {
                 timestamp_ms: unix_ms(),
-                collected_at: Instant::now(),
+                collected_at: now,
                 cpu: ucc_hardware::CpuTelemetrySnapshot {
                     temp_c: None,
                     freq_mhz: None,
                     power_w: None,
                     max_power_limit_w: None,
-                    collected_at: Instant::now(),
+                    collected_at: now,
                 },
                 igpu: None,
                 dgpu: None,
@@ -2067,7 +2098,7 @@ impl LiveUccdBackend {
         }
         let _in_flight_guard = TelemetryInFlightGuard(&self.telemetry_poll_in_flight);
 
-        let now = Instant::now();
+        let now = self.clock.now();
         let ts = unix_ms();
         let cache_epoch = self.lock_mutex(&self.nvml_power_cache).cache_epoch;
         let mut collector = self.lock_mutex(&self.telemetry);
@@ -2128,6 +2159,7 @@ impl LiveUccdBackend {
     /// Restores lightbar idle state and experimental mode-button intercept on resume from sleep
     /// without repeating welcome animation (`ISSUE-04`).
     pub fn on_system_resume(&self) {
+        self.platform.reset_deadman_lease();
         self.invalidate_nvml_power_caches();
         self.lock_mutex(&self.telemetry).reset_energy_baselines();
         self.cooler_suspending.store(false, Ordering::SeqCst);
@@ -2263,7 +2295,8 @@ impl LiveUccdBackend {
             join_thread_with_deadline(
                 "uccd-nvml-init",
                 handle,
-                Instant::now() + std::time::Duration::from_millis(500),
+                self.clock.now() + std::time::Duration::from_millis(500),
+                self.clock.as_ref(),
             );
         }
     }

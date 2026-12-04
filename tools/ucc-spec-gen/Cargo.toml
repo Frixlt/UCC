@@ -1,0 +1,14 @@
+[package]
+name = "ucc-spec-gen"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+description = "Phase 2 SSOT HardwareSpec parser, validator, and deterministic zero-diff codegen for kernel/uwcc-rs and docs/hardware"
+
+[lints]
+workspace = true
+
+[dependencies]

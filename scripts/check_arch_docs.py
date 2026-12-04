@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 import re
+import subprocess
 import sys
 import tomllib
 
@@ -187,6 +188,27 @@ FAKE_OR_DOC_ONLY_EVIDENCE_MARKERS = (
 )
 
 HEX_SHA_RE = re.compile(r"\b[0-9a-f]{40}\b|sha256:[0-9a-f]{64}", flags=re.IGNORECASE)
+
+# Firmware/AML Leak-Guard (B5) policy constants
+LEAK_GUARD_FORBIDDEN_EXTENSIONS: frozenset[str] = frozenset(
+    {".rom", ".bin", ".dsl", ".aml", ".dat"}
+)
+LEAK_GUARD_MAX_BINARY_BYTES = 64 * 1024  # 64 KiB
+LEAK_GUARD_ALLOWED_BINARY_DIRS: tuple[str, ...] = (
+    "screenshots/",
+    "docs/screenshots/",
+    "packaging/",
+    "assets/",
+    "icons/",
+)
+LEAK_GUARD_ALLOWED_IMAGE_EXTENSIONS: frozenset[str] = frozenset(
+    {".png", ".jpg", ".jpeg", ".webp", ".ico", ".icns"}
+)
+LEAK_GUARD_CLEANROOM_PREFIX = "tools/cleanroom-stubs/"
+LEAK_GUARD_CLEANROOM_MAX_BYTES = 16 * 1024  # strict < 16 KiB
+DEFINITION_BLOCK_RE = re.compile(rb"\bDefinitionBlock\s*\(", re.IGNORECASE)
+ACPI_TABLE_TEXT_RE = re.compile(rb"\b(?:DSDT|SSDT)\b", re.IGNORECASE)
+ACPI_TABLE_SIGNATURES: tuple[bytes, ...] = (b"DSDT", b"SSDT")
 
 
 def parse_contract_ids(contracts_text: str) -> set[str]:
@@ -466,6 +488,126 @@ def check_release_evidence_gate(toml_data: dict, target_release: str) -> list[st
     return errors
 
 
+def _has_valid_image_magic(suffix: str, data: bytes) -> bool:
+    """Validate magic bytes for allowlisted image extensions in binary asset dirs."""
+    if suffix == ".png":
+        return data.startswith(b"\x89PNG\r\n\x1a\n")
+    if suffix in (".jpg", ".jpeg"):
+        return data.startswith(b"\xff\xd8\xff")
+    if suffix == ".webp":
+        return len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+    if suffix == ".ico":
+        return data.startswith(b"\x00\x00\x01\x00")
+    if suffix == ".icns":
+        return data.startswith(b"icns")
+    return False
+
+
+def _list_tracked_files(repo_root: Path) -> list[str]:
+    """Return git-tracked and untracked non-ignored relative paths (or walk repo_root)."""
+    proc = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo_root),
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ],
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode == 0:
+        raw = proc.stdout.decode("utf-8", errors="surrogateescape")
+        return list(dict.fromkeys(rel for rel in raw.split("\0") if rel))
+    rels: list[str] = []
+    _fallback_skip_prefixes = (
+        ".git/",
+        ".ccache/",
+        "build/",
+        "target/",
+        "tools/target/",
+        "dist/",
+        "vendor/",
+        "ci-interop/",
+        "release-assets/",
+        "arch-pages-site/",
+    )
+    for path in sorted(repo_root.rglob("*")):
+        if path.is_file():
+            rel = path.relative_to(repo_root).as_posix()
+            if not rel.startswith(_fallback_skip_prefixes) and not rel.startswith("build-") and not rel.startswith("cmake-build-"):
+                rels.append(rel)
+    return rels
+
+
+def check_firmware_leak_guard(
+    repo_root: Path,
+    tracked_files: list[str] | None = None,
+) -> list[str]:
+    """Firmware/AML Leak-Guard (B5): block firmware dumps, large binary blobs, and ASL leaks."""
+    errors: list[str] = []
+    files = _list_tracked_files(repo_root) if tracked_files is None else tracked_files
+
+    for rel in files:
+        rel_posix = rel.replace("\\", "/")
+        suffix = Path(rel_posix).suffix.lower()
+        if suffix in LEAK_GUARD_FORBIDDEN_EXTENSIONS:
+            errors.append(
+                f"Leak-Guard (B5): forbidden firmware/AML extension `{suffix}` in tracked file `{rel_posix}`."
+            )
+
+        path = repo_root / rel_posix
+        if not path.is_file():
+            continue
+
+        data = path.read_bytes()
+        if b"\x00" in data:
+            is_binary = True
+        else:
+            try:
+                data.decode("utf-8")
+                is_binary = False
+            except UnicodeDecodeError:
+                is_binary = True
+
+        if rel_posix.startswith(LEAK_GUARD_CLEANROOM_PREFIX):
+            if is_binary:
+                errors.append(f"Leak-Guard (B5): binary file forbidden in cleanroom stubs: `{rel_posix}`.")
+            if len(data) >= LEAK_GUARD_CLEANROOM_MAX_BYTES:
+                errors.append(
+                    f"Leak-Guard (B5): cleanroom stub exceeds 16 KiB limit ({len(data)} bytes, must be < 16384): `{rel_posix}`."
+                )
+            if ACPI_TABLE_TEXT_RE.search(data):
+                errors.append(
+                    f"Leak-Guard (B5): ACPI `DSDT`/`SSDT` token forbidden in cleanroom stubs: `{rel_posix}`."
+                )
+        if is_binary and len(data) > LEAK_GUARD_MAX_BINARY_BYTES:
+            if not rel_posix.startswith(LEAK_GUARD_ALLOWED_BINARY_DIRS):
+                errors.append(
+                    f"Leak-Guard (B5): binary blob > 64 KiB ({len(data)} bytes) outside allowed directories: `{rel_posix}`."
+                )
+            elif suffix not in LEAK_GUARD_ALLOWED_IMAGE_EXTENSIONS or not _has_valid_image_magic(suffix, data):
+                errors.append(
+                    f"Leak-Guard (B5): binary blob > 64 KiB ({len(data)} bytes) in allowed directory lacks allowlisted image extension/magic bytes: `{rel_posix}`."
+                )
+
+        if is_binary and len(data) >= 36 and data[:4] in ACPI_TABLE_SIGNATURES:
+            sig = data[:4].decode("ascii")
+            errors.append(
+                f"Leak-Guard (B5): ACPI `{sig}` binary table header detected: `{rel_posix}`."
+            )
+
+        if DEFINITION_BLOCK_RE.search(data):
+            errors.append(
+                f"Leak-Guard (B5): ASL `DefinitionBlock` signature detected: `{rel_posix}`."
+            )
+
+    return errors
+
+
 def check_repo_consistency(
     repo_root: Path,
     *,
@@ -484,6 +626,21 @@ def check_repo_consistency(
     plan_path = repo_root / PLAN_REL
     plan_text = plan_path.read_text(encoding="utf-8")
     errors.extend(check_dod_arithmetic(plan_text))
+    v11_architecture_docs = (
+        "docs/rust/execution/decisions/ADR-15a-clock-boot-id-and-execution-ports.md",
+        "docs/rust/execution/decisions/ADR-15b-sim-runtime-numerics-and-world-snapshot.md",
+        "docs/rust/execution/decisions/ADR-16-kernel-deadman-switch-and-os-isolation.md",
+        "docs/architecture/PHASE_0B_FEASIBILITY_REPORT.md",
+    )
+    for extra_rel in v11_architecture_docs:
+        extra_path = repo_root / extra_rel
+        if not extra_path.is_file():
+            errors.append(f"Missing required v1.1 architecture doc: `{extra_rel}`.")
+        else:
+            extra_text = extra_path.read_text(encoding="utf-8")
+            for phrase in FORBIDDEN_CONTRADICTION_PHRASES:
+                if phrase in extra_text:
+                    errors.append(f"{extra_rel} contains forbidden contradiction phrase: {phrase!r}")
 
     # 1. Check WriteState completeness & transition closure
     try:
@@ -530,9 +687,13 @@ def check_repo_consistency(
     if toml_data:
         errors.extend(check_traceability_graph(toml_data, valid_contracts, valid_gates))
 
-    # 4. Verify all gate IDs referenced in Master Plan & Migration Plan exist in FINAL_ROADMAP.md
+    # 4. Verify all gate IDs referenced in Master Plan, Migration Plan & v1.1 ADRs/Feasibility exist in FINAL_ROADMAP.md
     errors.extend(check_doc_gate_references(plan_path, valid_gates, PLAN_REL))
     errors.extend(check_doc_gate_references(repo_root / MIGRATION_REL, valid_gates, MIGRATION_REL))
+    for v11_rel in v11_architecture_docs:
+        v11_path = repo_root / v11_rel
+        if v11_path.is_file():
+            errors.extend(check_doc_gate_references(v11_path, valid_gates, v11_rel))
 
     # 5. Check live D-Bus method/signal parity across Master Plan, M16 plan, and Migration Plan
     dbus = badge_stats.parse_dbus_interface(
@@ -577,7 +738,10 @@ def check_repo_consistency(
         if path.is_file() and OLD_PLAN_NAME in path.read_text(encoding="utf-8"):
             errors.append(f"Stale reference to `{OLD_PLAN_NAME}` in {path.relative_to(repo_root)}")
 
-    # 8. Optional release evidence promotion gate (strictly separated from design check)
+    # 8. Firmware/AML Leak-Guard (B5) over git-tracked files
+    errors.extend(check_firmware_leak_guard(repo_root))
+
+    # 9. Optional release evidence promotion gate (strictly separated from design check)
     if mode == "release-gate":
         if not target_release:
             errors.append("`--target-release` is required when `--mode release-gate` is selected.")

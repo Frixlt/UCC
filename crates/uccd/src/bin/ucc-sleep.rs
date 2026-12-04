@@ -8,9 +8,10 @@ use nix::unistd::geteuid;
 use std::io::Read;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use ucc_config::{is_read_only_preview, ConfigManager};
 use ucc_dbus::{DBUS_INTERFACE, DBUS_PATH};
+use ucc_hardware::traits::Clock;
 use ucc_hardware::{DmiInfo, RealSysfs, Sysfs};
 use uccd::{
     prepare_sleep_with_ec_handoff, resolve_systemctl_bin, select_platform_backend, SleepOperations,
@@ -60,12 +61,12 @@ fn run_systemctl(verb: &str) -> Result<String, String> {
     let stdout_handle = spawn_pipe_reader(child.stdout.take(), "ucc-sleep-stdout");
     let stderr_handle = spawn_pipe_reader(child.stderr.take(), "ucc-sleep-stderr");
 
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = ucc_hardware::traits::RealClock.now() + Duration::from_secs(20);
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
-                if Instant::now() >= deadline {
+                if ucc_hardware::traits::RealClock.now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
                     if let Some(h) = stdout_handle {

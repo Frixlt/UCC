@@ -2,8 +2,8 @@
 # Arch Linux DKMS package for the uwcc-rs Rust-for-Linux kernel driver.
 
 pkgname=uwcc-dkms
-pkgver=1.0.1
-_dkms_ver=1.0.1
+pkgver=1.1.3
+_dkms_ver=1.1.3
 pkgrel=1
 pkgdesc="Rust-for-Linux DKMS driver for Uniwill INOU0000 EC, WMI events, and D3cold-safe hwmon (/dev/uwcc)"
 arch=('x86_64')
@@ -34,6 +34,7 @@ package() {
 	install -Dm644 "${_srcroot}/src/uwcc_rs.rs" "${_dkms_dir}/src/uwcc_rs.rs"
 	install -Dm644 "${_srcroot}/src/ring_buffer.rs" "${_dkms_dir}/src/ring_buffer.rs"
 	install -Dm644 "${_srcroot}/src/validation.rs" "${_dkms_dir}/src/validation.rs"
+	install -Dm644 "${_srcroot}/src/validation_gen.rs" "${_dkms_dir}/src/validation_gen.rs"
 
 	# Userspace UAPI header
 	install -Dm644 "${_srcroot}/include/uapi/uwcc.h" \

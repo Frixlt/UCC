@@ -655,7 +655,7 @@ impl LiveUccdBackend {
         let ac_online = matches!(src, ProfileState::Ac | ProfileState::TypeC);
         if !closed {
             self.lock_mutex(&self.lid_controller).evaluate_lid_event(
-                std::time::Instant::now(),
+                self.clock.now(),
                 ac_online,
                 false,
             );
@@ -762,7 +762,7 @@ impl LiveUccdBackend {
     /// Prefers `active_profile.display.lid_close_action` when present and non-empty, falling back
     /// to `powerDevices.lid.<source>`.
     pub fn evaluate_lid_close_action(&self) -> crate::lid::LidSourceAction {
-        let now = std::time::Instant::now();
+        let now = self.clock.now();
         let src = self.detect_physical_power_source();
         let ac_online = matches!(src, ProfileState::Ac | ProfileState::TypeC);
         let mut policy = self.current_lid_source_policy();
@@ -1297,7 +1297,7 @@ impl LiveUccdBackend {
             lb.tick_now();
             let still = lb.is_animating();
             self.lightbar_animating.store(still, Ordering::SeqCst);
-            *started_at = still.then(std::time::Instant::now);
+            *started_at = still.then(|| self.clock.now());
         } else {
             self.lightbar_animating.store(false, Ordering::SeqCst);
             *started_at = None;

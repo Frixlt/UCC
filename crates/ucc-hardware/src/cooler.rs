@@ -235,9 +235,9 @@ impl BleWriteLimiter {
         }
     }
 
-    /// Calculates required delay before next write can be sent using wall clock.
+    /// Calculates required delay before next write can be sent using monotonic clock.
     pub fn required_delay(&self) -> Duration {
-        self.required_delay_at(Instant::now())
+        self.required_delay_at(crate::traits::RealClock::monotonic_now())
     }
 
     /// Deterministic delay calculation relative to a supplied `now` instant.
@@ -257,7 +257,7 @@ impl BleWriteLimiter {
 
     /// Record that a write was sent now.
     pub fn record_write(&mut self) {
-        self.record_write_at(Instant::now());
+        self.record_write_at(crate::traits::RealClock::monotonic_now());
     }
 
     /// Deterministic write timestamp recording for tests.
@@ -302,7 +302,7 @@ impl CoolerStateMachine {
         self.state = CoolerState::Connected;
         self.consecutive_failures = 0;
         self.missed_keepalives = 0;
-        self.last_keepalive_sent = Some(Instant::now());
+        self.last_keepalive_sent = Some(crate::traits::RealClock::monotonic_now());
     }
 
     pub fn on_disconnected(&mut self) {
@@ -325,13 +325,16 @@ impl CoolerStateMachine {
             return false;
         }
         match self.last_keepalive_sent {
-            Some(last) => last.elapsed() >= KEEPALIVE_INTERVAL,
+            Some(last) => {
+                crate::traits::RealClock::monotonic_now().saturating_duration_since(last)
+                    >= KEEPALIVE_INTERVAL
+            }
             None => true,
         }
     }
 
     pub fn on_keepalive_sent(&mut self) {
-        self.last_keepalive_sent = Some(Instant::now());
+        self.last_keepalive_sent = Some(crate::traits::RealClock::monotonic_now());
     }
 
     pub fn on_keepalive_ack(&mut self) {
@@ -1075,7 +1078,12 @@ impl CoolerController {
         temp_c: i32,
         force: bool,
     ) -> Result<(), CoolerError> {
-        self.apply_profile_temperature_at(profile, temp_c, force, Instant::now())
+        self.apply_profile_temperature_at(
+            profile,
+            temp_c,
+            force,
+            crate::traits::RealClock::monotonic_now(),
+        )
     }
 
     /// Evaluates water cooler fan & pump curves for `temp_c` at an explicit monotonic timestamp `now`.

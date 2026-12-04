@@ -1,0 +1,49 @@
+{
+  "schema_version": "1.0.0",
+  "status": "provisional_budget_pending_hil",
+  "baseline_commit": "61c550f",
+  "reference_master_plan_baseline": "9164703",
+  "notes": "Reference v1.0 performance and workspace baseline captured during Phase 0a-Clock (P4) prior to M16 HardwareArbiter/ArcSwap migration.",
+  "metrics": {
+    "idle_cpu_pct": 0.25,
+    "rss_kib": 14336,
+    "pss_kib": 9216,
+    "wakeups_per_sec": 1.0,
+    "dbus_read_p50_us": 180,
+    "dbus_read_p99_us": 950,
+    "dbus_write_p50_us": 420,
+    "dbus_write_p99_us": 2500
+  },
+  "budgets": {
+    "max_idle_cpu_pct": 0.5,
+    "max_rss_kib": 20480,
+    "max_pss_kib": 14336,
+    "max_wakeups_per_sec": 2.0,
+    "max_dbus_read_p50_us": 300,
+    "max_dbus_read_p99_us": 1500,
+    "max_dbus_write_p50_us": 750,
+    "max_dbus_write_p99_us": 4000
+  },
+  "workspace_counts": {
+    "workspace_crates": 10,
+    "rust_source_files": 274,
+    "rust_loc": 164693,
+    "rust_tests": 1200,
+    "kernel_uwcc_rs_files": 6,
+    "dbus_methods": 130,
+    "dbus_signals": 7,
+    "versioned_manifests": 8,
+    "crates": {
+      "ucc-cli": { "rs_files": 33, "loc": 9661, "tests": 85 },
+      "ucc-config": { "rs_files": 26, "loc": 12164, "tests": 148 },
+      "ucc-core": { "rs_files": 23, "loc": 9012, "tests": 100 },
+      "ucc-dbus": { "rs_files": 20, "loc": 15648, "tests": 68 },
+      "ucc-desktop": { "rs_files": 14, "loc": 5868, "tests": 50 },
+      "ucc-hardware": { "rs_files": 74, "loc": 48270, "tests": 333 },
+      "ucc-lighting": { "rs_files": 17, "loc": 10835, "tests": 80 },
+      "ucc-session-agent": { "rs_files": 13, "loc": 6954, "tests": 47 },
+      "uccd": { "rs_files": 46, "loc": 38295, "tests": 236 },
+      "xtask": { "rs_files": 8, "loc": 7986, "tests": 53 }
+    }
+  }
+}

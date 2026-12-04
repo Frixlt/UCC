@@ -11,6 +11,7 @@ use std::io;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use xtask::arch_check;
 use xtask::maintenance::{
     self, CaptureGalleryArgs, DeploymentManager, DesktopTransition, PrepareDeploymentArgs,
     SystemCommandRunner,
@@ -260,8 +261,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let report = maintenance::run_parser_check(&root, versions.len(), &sbom)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
+        "arch-check" => {
+            let root = repo_root();
+            let report = arch_check::run_arch_check(&root);
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            if !report.passed {
+                return Err(format!(
+                    "arch-check failed: CLOCK_HYGIENE violations={} error={:?}, NO_SIM_DEPS_IN_PROD_LOCK violations={} error={:?}",
+                    report.clock_hygiene.violations.len(),
+                    report.clock_hygiene.error,
+                    report.no_sim_deps_in_prod_lock.violations.len(),
+                    report.no_sim_deps_in_prod_lock.error,
+                )
+                .into());
+            }
+        }
+        "baseline-check" => {
+            let root = repo_root();
+            let report = arch_check::run_baseline_check(&root);
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            if !report.passed {
+                return Err(
+                    format!("baseline-check failed ({} error(s))", report.errors.len()).into(),
+                );
+            }
+        }
+        "phase2-check" => {
+            let root = repo_root();
+            let report = arch_check::run_phase2_check(&root);
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            if !report.passed {
+                return Err(
+                    "phase2-check failed (one or more Phase 2 CI gates did not pass)".into(),
+                );
+            }
+        }
         _ => {
-            eprintln!("Usage: cargo xtask <dist [dir [bin-dir]]|install-runtime <dir> <bin-dir>|dist-cli|completions|manpages|build-fixtures|check-versions|release <ver> [--dry-run] [--tarball <path>|--sha256 <hex>]|import-offline|maintenance|capture-gallery|parser-check>");
+            eprintln!("Usage: cargo xtask <dist [dir [bin-dir]]|install-runtime <dir> <bin-dir>|dist-cli|completions|manpages|build-fixtures|check-versions|release <ver> [--dry-run] [--tarball <path>|--sha256 <hex>]|import-offline|maintenance|capture-gallery|parser-check|arch-check|baseline-check|phase2-check>");
             std::process::exit(1);
         }
     }

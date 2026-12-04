@@ -611,20 +611,20 @@ impl BluezCoolerClient {
             }
         }
 
-        let deadline = tokio::time::Instant::now() + gatt_timeout;
+        let deadline = crate::traits::RealClock::monotonic_now() + gatt_timeout;
         let (mut tx_opt, mut rx_opt) = (cooler.tx_char_path.clone(), cooler.rx_char_path.clone());
         let mut poll_interval = GATT_POLL_INTERVAL;
-        let mut rx_grace_deadline: Option<tokio::time::Instant> = tx_opt
-            .as_ref()
-            .map(|_| (tokio::time::Instant::now() + RX_RESOLVE_GRACE_WINDOW).min(deadline));
+        let mut rx_grace_deadline: Option<Instant> = tx_opt.as_ref().map(|_| {
+            (crate::traits::RealClock::monotonic_now() + RX_RESOLVE_GRACE_WINDOW).min(deadline)
+        });
         while tx_opt.is_none() || rx_opt.is_none() {
             let effective_deadline = if tx_opt.is_some() {
                 rx_grace_deadline.unwrap_or(deadline).min(deadline)
             } else {
                 deadline
             };
-            let remaining =
-                effective_deadline.saturating_duration_since(tokio::time::Instant::now());
+            let remaining = effective_deadline
+                .saturating_duration_since(crate::traits::RealClock::monotonic_now());
             if remaining.is_zero() {
                 break;
             }
@@ -643,7 +643,8 @@ impl BluezCoolerClient {
                         }
                         if rx_grace_deadline.is_none() {
                             rx_grace_deadline = Some(
-                                (tokio::time::Instant::now() + RX_RESOLVE_GRACE_WINDOW)
+                                (crate::traits::RealClock::monotonic_now()
+                                    + RX_RESOLVE_GRACE_WINDOW)
                                     .min(deadline),
                             );
                             poll_interval = GATT_POLL_INTERVAL;
@@ -657,8 +658,8 @@ impl BluezCoolerClient {
             } else {
                 deadline
             };
-            let remaining_sleep =
-                effective_deadline.saturating_duration_since(tokio::time::Instant::now());
+            let remaining_sleep = effective_deadline
+                .saturating_duration_since(crate::traits::RealClock::monotonic_now());
             if remaining_sleep.is_zero() || poll_interval >= remaining_sleep {
                 break;
             }
@@ -678,7 +679,8 @@ impl BluezCoolerClient {
 
         let mut rx_proxy_opt = None;
         if let Some(ref rx_path) = rx_opt {
-            let remaining_rx = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let remaining_rx =
+                deadline.saturating_duration_since(crate::traits::RealClock::monotonic_now());
             let rx_proxy = self
                 .build_uncached_proxy(rx_path, "org.bluez.GattCharacteristic1", remaining_rx)
                 .await
@@ -692,7 +694,8 @@ impl BluezCoolerClient {
                 cleanup_guard.disarm();
                 return Err(CoolerError::NotConnected);
             };
-            let remaining_notify = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let remaining_notify =
+                deadline.saturating_duration_since(crate::traits::RealClock::monotonic_now());
             let notify_ok = !remaining_notify.is_zero()
                 && matches!(
                     tokio::time::timeout(
@@ -715,7 +718,8 @@ impl BluezCoolerClient {
             rx_proxy_opt = Some(rx_proxy);
         }
 
-        let remaining_tx = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let remaining_tx =
+            deadline.saturating_duration_since(crate::traits::RealClock::monotonic_now());
         let tx_timeout = if remaining_tx.is_zero() && rx_opt.is_none() {
             BLUEZ_GATT_TIMEOUT.min(gatt_timeout)
         } else {
@@ -1032,12 +1036,12 @@ impl BluezGattSession {
         let pkt = queued.command.encode()?;
         match self.write_packet(pkt).await {
             Ok(()) => {
-                let completed_at = Instant::now().max(now);
+                let completed_at = crate::traits::RealClock::monotonic_now().max(now);
                 controller.commit_sent_command_at(queued, completed_at);
                 Ok(1)
             }
             Err(err) => {
-                let failed_at = Instant::now().max(now);
+                let failed_at = crate::traits::RealClock::monotonic_now().max(now);
                 controller.record_write_attempt_at(failed_at);
                 Err(err)
             }

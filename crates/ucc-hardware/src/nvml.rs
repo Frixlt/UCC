@@ -1858,7 +1858,7 @@ impl NvmlWrapper {
                 gr_clock_offset_mhz,
                 mem_clock_offset_mhz,
                 core_voltage_mv,
-                collected_at: Instant::now(),
+                collected_at: crate::traits::RealClock::monotonic_now(),
             })
         }
     }

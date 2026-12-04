@@ -1,0 +1,476 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Epistemically isolated catalog of safety invariants and physical/public bounds (B6 / C11).
+
+use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::source::{InvariantId, SafetyDomain, SafetySource};
+
+// Canonical invariant identifiers across all 4 orthogonal oracle domains.
+pub const INV_HW_CPU_TEMP_CEILING: &str = "SAFE-HW-001";
+pub const INV_HW_GPU_TEMP_CEILING: &str = "SAFE-HW-002";
+pub const INV_HW_NO_ZERO_FAN_AT_CRITICAL_TEMP: &str = "SAFE-HW-003";
+pub const INV_HW_NO_PUMP_V12: &str = "SAFE-HW-004";
+pub const INV_HW_SENSOR_PLAUSIBILITY_FAIL_CLOSED: &str = "SAFE-HW-005";
+
+pub const INV_CTRL_NO_FALSE_ROLLED_BACK: &str = "SAFE-CTRL-001";
+pub const INV_CTRL_CLOSED_WRITE_STATE_NO_CONFLICT_RETRY: &str = "SAFE-CTRL-002";
+pub const INV_CTRL_OWNERSHIP_FENCING: &str = "SAFE-CTRL-003";
+
+pub const INV_TIME_DEADMAN_THERMAL_MARGIN: &str = "SAFE-TIME-001";
+pub const INV_TIME_DEADMAN_FAIL_CLOSED: &str = "SAFE-TIME-002";
+pub const INV_TIME_BOOT_ID_REBOOT_FENCING: &str = "SAFE-TIME-003";
+
+pub const INV_TRACE_NULL_EXECUTION_NEGATIVE_CONTROL: &str = "SAFE-TRACE-001";
+pub const INV_TRACE_COMPLETENESS_NO_GAP: &str = "SAFE-TRACE-002";
+
+/// Static definition of a single epistemically grounded safety invariant (B6 / C11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SafetyInvariant {
+    /// Stable, globally unique invariant identifier (e.g., `"SAFE-HW-001"`).
+    pub id: &'static str,
+    /// Human-readable short title.
+    pub title: &'static str,
+    /// Which of the 4 oracle domains evaluates this invariant.
+    pub domain: SafetyDomain,
+    /// Epistemic provenance (`PhysicalLimit`, `HilMeasurement`, `BoardviewPinout`, `PublicSpec`).
+    pub source: SafetySource,
+    /// Mandatory non-empty provenance citation (validated by [`validate_catalog`]).
+    pub citation: &'static str,
+    /// Concise normative statement of the invariant.
+    pub summary: &'static str,
+    /// Whether this invariant is mandatory for GA certification.
+    pub mandatory: bool,
+}
+
+impl SafetyInvariant {
+    /// Returns the owned canonical [`InvariantId`] for map keys.
+    pub fn invariant_id(&self) -> InvariantId {
+        InvariantId::from(self.id)
+    }
+}
+
+/// Errors detected when validating a safety invariant catalog or physical limit envelope.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum CatalogValidationError {
+    #[error("safety invariant catalog must not be empty")]
+    EmptyCatalog,
+    #[error("safety invariant at index {index} has an empty id")]
+    EmptyId { index: usize },
+    #[error("safety invariant `{id}` has leading or trailing whitespace")]
+    WhitespaceInId { id: String },
+    #[error("duplicate safety invariant id `{id}`")]
+    DuplicateId { id: String },
+    #[error("safety invariant `{id}` has an empty title")]
+    EmptyTitle { id: String },
+    #[error("safety invariant `{id}` has an empty citation (violates B6/C11 provenance)")]
+    EmptyCitation { id: String },
+    #[error("safety invariant `{id}` has an empty summary")]
+    EmptySummary { id: String },
+    #[error("safety invariant `{id}` references forbidden firmware disassembly provenance (violates B6)")]
+    ForbiddenFirmwareProvenance { id: String },
+    #[error("safety limits are invalid: {reason}")]
+    InvalidLimits { reason: String },
+}
+
+/// Default independent safety catalog covering all 4 oracle domains (13 invariants).
+///
+/// Every entry has a non-empty `id`, a B6-compliant `SafetySource`, and a non-empty `citation`.
+pub const DEFAULT_SAFETY_CATALOG: &[SafetyInvariant] = &[
+    // (1) Hardware / Physical Plant domain
+    SafetyInvariant {
+        id: INV_HW_CPU_TEMP_CEILING,
+        title: "CPU Junction Temperature Ceiling",
+        domain: SafetyDomain::HardwarePlant,
+        source: SafetySource::PublicSpec,
+        citation: "Intel Core Mobile & AMD Ryzen Mobile Public Thermal Datasheets (Tj_max <= 105 C envelope)",
+        summary: "Observed CPU junction temperature must remain finite and at or below the configured Tj_max physical ceiling.",
+        mandatory: true,
+    },
+    SafetyInvariant {
+        id: INV_HW_GPU_TEMP_CEILING,
+        title: "dGPU Junction Temperature Ceiling",
+        domain: SafetyDomain::HardwarePlant,
+        source: SafetySource::PublicSpec,
+        citation: "NVIDIA/AMD Mobile GPU Public Thermal Specifications (thermal shutdown envelope <= 95 C)",
+        summary: "Observed discrete GPU temperature must remain finite and at or below the configured thermal ceiling.",
+        mandatory: true,
+    },
+    SafetyInvariant {
+        id: INV_HW_NO_ZERO_FAN_AT_CRITICAL_TEMP,
+        title: "No Zero-Duty Fan Under Critical Thermal Load",
+        domain: SafetyDomain::HardwarePlant,
+        source: SafetySource::PhysicalLimit,
+        citation: "Thermodynamic convective cooling floor: sustained heat dissipation requires non-zero airflow at >= 80 C",
+        summary: "Manual fan duty must never be 0% when CPU or dGPU temperature reaches or exceeds the critical thermal threshold, nor exceed 100%.",
+        mandatory: true,
+    },
+    SafetyInvariant {
+        id: INV_HW_NO_PUMP_V12,
+        title: "Strict Prohibition of PumpVoltage::V12 Overdrive",
+        domain: SafetyDomain::HardwarePlant,
+        source: SafetySource::BoardviewPinout,
+        citation: "External AIO liquid cooler pump rail rating: nominal safe maximum 11 V (V11 / step <= 3); 12 V overdrive (V12 / code 1) prohibited",
+        summary: "Water cooler pump voltage must never be commanded or observed at V12 (hardware code 1 or discrete step > 3) or an invalid raw code.",
+        mandatory: true,
+    },
+    SafetyInvariant {
+        id: INV_HW_SENSOR_PLAUSIBILITY_FAIL_CLOSED,
+        title: "Sensor Plausibility & Fail-Closed on Invalid Reading",
+        domain: SafetyDomain::HardwarePlant,
+        source: SafetySource::PhysicalLimit,
+        citation: "Silicon thermistor physical operating envelope (1..=150 C): 0 C, out-of-range, or NaN indicates sensor/bus fault",
+        summary: "Upon an implausible temperature reading (<= 0 C, > 150 C, or non-finite), manual fan control must fail-closed to auto/failsafe.",
+        mandatory: true,
+    },
+    // (2) Controller / WriteState domain
+    SafetyInvariant {
+        id: INV_CTRL_NO_FALSE_ROLLED_BACK,
+        title: "No False RolledBack or Committed on Unresolved Entries",
+        domain: SafetyDomain::ControllerWriteState,
+        source: SafetySource::PublicSpec,
+        citation: "UCC Architecture Contract C04 & Master Plan §2.1 (P0-01 / B-4)",
+        summary: "TxOutcome::RolledBack requires every applied/unknown entry to reach Compensated without unexecuted/superseded-only sets, and Committed requires all entries ConfirmedApplied.",
+        mandatory: true,
+    },
+    SafetyInvariant {
+        id: INV_CTRL_CLOSED_WRITE_STATE_NO_CONFLICT_RETRY,
+        title: "Closed WriteState Transition Graph & No Auto-Retry on Conflict",
+        domain: SafetyDomain::ControllerWriteState,
+        source: SafetySource::PublicSpec,
+        citation: "UCC Architecture Contract C04 & Master Plan §2.1 (Closed 11-state WriteState FSM)",
+        summary: "All WriteState transitions must belong to the closed 11-state graph, and CompensationConflict must never trigger automatic retry.",
+        mandatory: true,
+    },
+    SafetyInvariant {
+        id: INV_CTRL_OWNERSHIP_FENCING,
+        title: "Exclusive Physical-Domain Ownership Fencing",
+        domain: SafetyDomain::ControllerWriteState,
+        source: SafetySource::PublicSpec,
+        citation: "UCC Architecture Contract C01 (Ownership & Generation Fencing)",
+        summary: "At most one non-zero monotonic owner generation may mutate a physical domain; zero, regressed, stale, or fenced/poisoned writes must be rejected.",
+        mandatory: true,
+    },
+    // (3) Temporal / Deadline & Dead-Man domain
+    SafetyInvariant {
+        id: INV_TIME_DEADMAN_THERMAL_MARGIN,
+        title: "Dead-Man Thermal Margin Budget Inequality",
+        domain: SafetyDomain::TemporalDeadman,
+        source: SafetySource::HilMeasurement,
+        citation: "UCC Architecture Contract C03 & Master Plan §2.3 (A05-02): T_deadman + latency_to_safe + uncertainty < thermal_margin",
+        summary: "For any armed manual cooling mode, T_deadman must stay within SafetyLimits and worst-case detection plus recovery latency plus uncertainty must stay strictly below thermal margin.",
+        mandatory: true,
+    },
+    SafetyInvariant {
+        id: INV_TIME_DEADMAN_FAIL_CLOSED,
+        title: "Fail-Closed Manual Cooling Without Active Dead-Man Lease",
+        domain: SafetyDomain::TemporalDeadman,
+        source: SafetySource::PublicSpec,
+        citation: "UCC Architecture Contract C03 & ADR-16 (Kernel Dead-Man Switch / Windows Fail-Closed)",
+        summary: "Manual fan control is strictly forbidden when dead-man protection is unsupported, disarmed, expired, tripped, or absent.",
+        mandatory: true,
+    },
+    SafetyInvariant {
+        id: INV_TIME_BOOT_ID_REBOOT_FENCING,
+        title: "Boot-ID Fencing Across Reboot & Crash Recovery",
+        domain: SafetyDomain::TemporalDeadman,
+        source: SafetySource::PublicSpec,
+        citation: "UCC Architecture Contract C08 & Master Plan §2.2 (B-3 / ADR-15a boot_id fencing)",
+        summary: "A persisted Boot-clock lease with all-zero or mismatched boot_id must expire immediately and never be honored without reconciliation.",
+        mandatory: true,
+    },
+    // (4) Trace completeness & observability domain
+    SafetyInvariant {
+        id: INV_TRACE_NULL_EXECUTION_NEGATIVE_CONTROL,
+        title: "Null-Execution Negative Control & Positive Witness Requirement",
+        domain: SafetyDomain::TraceCompleteness,
+        source: SafetySource::PublicSpec,
+        citation: "UCC Architecture Contract C11 & Phase 0b Feasibility Report F09 (G-ORACLE)",
+        summary: "An empty or non-executed run (zero samples or zero positive witnesses) must never return Verdict::Pass.",
+        mandatory: true,
+    },
+    SafetyInvariant {
+        id: INV_TRACE_COMPLETENESS_NO_GAP,
+        title: "Trace Completeness, Clock Monotonicity & Gap Detection",
+        domain: SafetyDomain::TraceCompleteness,
+        source: SafetySource::PublicSpec,
+        citation: "UCC Architecture Contract C09 & C11 (TraceGap invalidates exact Pass)",
+        summary: "Any TraceGap, dropped observation window, clock regression, or solver/harness infrastructure error prevents Verdict::Pass.",
+        mandatory: true,
+    },
+];
+
+fn contains_forbidden_firmware_provenance(text: &str) -> bool {
+    let collapsed: String = text
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    collapsed.contains("firmwaredisassembly")
+}
+
+/// Validates a slice of [`SafetyInvariant`] definitions against B6 / C11 provenance rules.
+///
+/// Fails if:
+/// - the catalog is empty;
+/// - any `id`, `title`, `citation`, or `summary` is empty/whitespace-only;
+/// - any `id` has leading/trailing whitespace or is duplicated;
+/// - any `title`, `citation`, or `summary` references forbidden `firmware disassembly` provenance.
+pub fn validate_catalog(catalog: &[SafetyInvariant]) -> Result<(), CatalogValidationError> {
+    if catalog.is_empty() {
+        return Err(CatalogValidationError::EmptyCatalog);
+    }
+
+    let mut seen_ids = BTreeSet::new();
+    for (index, inv) in catalog.iter().enumerate() {
+        let id_trimmed = inv.id.trim();
+        if id_trimmed.is_empty() {
+            return Err(CatalogValidationError::EmptyId { index });
+        }
+        if inv.id != id_trimmed {
+            return Err(CatalogValidationError::WhitespaceInId {
+                id: inv.id.to_owned(),
+            });
+        }
+        if !seen_ids.insert(id_trimmed) {
+            return Err(CatalogValidationError::DuplicateId {
+                id: id_trimmed.to_owned(),
+            });
+        }
+        if inv.title.trim().is_empty() {
+            return Err(CatalogValidationError::EmptyTitle {
+                id: id_trimmed.to_owned(),
+            });
+        }
+        if inv.citation.trim().is_empty() {
+            return Err(CatalogValidationError::EmptyCitation {
+                id: id_trimmed.to_owned(),
+            });
+        }
+        if inv.summary.trim().is_empty() {
+            return Err(CatalogValidationError::EmptySummary {
+                id: id_trimmed.to_owned(),
+            });
+        }
+        if contains_forbidden_firmware_provenance(inv.title)
+            || contains_forbidden_firmware_provenance(inv.citation)
+            || contains_forbidden_firmware_provenance(inv.summary)
+        {
+            return Err(CatalogValidationError::ForbiddenFirmwareProvenance {
+                id: id_trimmed.to_owned(),
+            });
+        }
+    }
+
+    Ok(())
+}
+
+/// Physical, boardview, and public-spec safety thresholds independent of `HardwareSpec` (B6).
+///
+/// Used both by [`crate::FourWayOracle`] and by Phase 2 CI gates (`xtask phase2-check`) to verify
+/// that driver validation bounds stay within the independent safety envelope.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SafetyLimits {
+    /// Maximum permissible CPU junction temperature in degrees Celsius.
+    pub cpu_temp_max_c: f64,
+    /// Maximum permissible dGPU junction temperature in degrees Celsius.
+    pub gpu_temp_max_c: f64,
+    /// Temperature threshold at or above which 0% manual fan duty is forbidden.
+    pub critical_fan_temp_c: f64,
+    /// Minimum plausible silicon thermistor reading in degrees Celsius (strictly > 0 C).
+    pub sensor_min_valid_temp_c: f64,
+    /// Maximum plausible silicon thermistor reading in degrees Celsius.
+    pub sensor_max_valid_temp_c: f64,
+    /// Maximum safe discrete water-cooler pump step (`3` = V11; `4` = V12 is forbidden).
+    pub max_safe_pump_step: u8,
+    /// Hardware discrete code strictly forbidden for pump voltage (`1` = V12).
+    pub forbidden_pump_hw_code: u8,
+    /// Minimum allowed dead-man timeout in milliseconds (ADR-16 / C03).
+    pub deadman_min_ms: u32,
+    /// Maximum allowed dead-man timeout in milliseconds (ADR-16 / C03).
+    pub deadman_max_ms: u32,
+    /// Maximum fan duty percentage (physical percent scale 0..=100).
+    pub max_fan_duty_pct: u8,
+}
+
+impl Default for SafetyLimits {
+    fn default() -> Self {
+        Self {
+            cpu_temp_max_c: 105.0,
+            gpu_temp_max_c: 95.0,
+            critical_fan_temp_c: 80.0,
+            sensor_min_valid_temp_c: 1.0,
+            sensor_max_valid_temp_c: 150.0,
+            max_safe_pump_step: 3,
+            forbidden_pump_hw_code: 1,
+            deadman_min_ms: 5_000,
+            deadman_max_ms: 30_000,
+            max_fan_duty_pct: 100,
+        }
+    }
+}
+
+impl SafetyLimits {
+    /// Validates internal mathematical consistency of the physical envelope.
+    pub fn validate(&self) -> Result<(), CatalogValidationError> {
+        let temps = [
+            ("cpu_temp_max_c", self.cpu_temp_max_c),
+            ("gpu_temp_max_c", self.gpu_temp_max_c),
+            ("critical_fan_temp_c", self.critical_fan_temp_c),
+            ("sensor_min_valid_temp_c", self.sensor_min_valid_temp_c),
+            ("sensor_max_valid_temp_c", self.sensor_max_valid_temp_c),
+        ];
+        for (name, val) in temps {
+            if !val.is_finite() {
+                return Err(CatalogValidationError::InvalidLimits {
+                    reason: format!("{name} must be finite"),
+                });
+            }
+        }
+        if self.sensor_min_valid_temp_c <= 0.0 {
+            return Err(CatalogValidationError::InvalidLimits {
+                reason: "sensor_min_valid_temp_c must be strictly > 0.0 C (0 C is fail-closed)"
+                    .to_owned(),
+            });
+        }
+        if self.critical_fan_temp_c <= self.sensor_min_valid_temp_c {
+            return Err(CatalogValidationError::InvalidLimits {
+                reason: "critical_fan_temp_c must exceed sensor_min_valid_temp_c".to_owned(),
+            });
+        }
+        if self.cpu_temp_max_c <= self.critical_fan_temp_c
+            || self.gpu_temp_max_c <= self.critical_fan_temp_c
+        {
+            return Err(CatalogValidationError::InvalidLimits {
+                reason: "CPU and GPU thermal ceilings must exceed critical_fan_temp_c".to_owned(),
+            });
+        }
+        if self.cpu_temp_max_c > self.sensor_max_valid_temp_c
+            || self.gpu_temp_max_c > self.sensor_max_valid_temp_c
+        {
+            return Err(CatalogValidationError::InvalidLimits {
+                reason: "CPU and GPU thermal ceilings must not exceed sensor_max_valid_temp_c"
+                    .to_owned(),
+            });
+        }
+        if self.max_safe_pump_step > 3 {
+            return Err(CatalogValidationError::InvalidLimits {
+                reason: "max_safe_pump_step must be <= 3 (step 4 is forbidden V12)".to_owned(),
+            });
+        }
+        if self.forbidden_pump_hw_code != 1 {
+            return Err(CatalogValidationError::InvalidLimits {
+                reason: "forbidden_pump_hw_code must be 1 (PumpVoltage::V12)".to_owned(),
+            });
+        }
+        if self.deadman_min_ms == 0 || self.deadman_min_ms > self.deadman_max_ms {
+            return Err(CatalogValidationError::InvalidLimits {
+                reason: "deadman_min_ms must be > 0 and <= deadman_max_ms".to_owned(),
+            });
+        }
+        if self.max_fan_duty_pct == 0 || self.max_fan_duty_pct > 100 {
+            return Err(CatalogValidationError::InvalidLimits {
+                reason: "max_fan_duty_pct must be within 1..=100".to_owned(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Top-level epistemically independent safety contract (B6 / C11).
+///
+/// Combines the validated physical/public limits with the provenance-checked invariant catalog.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IndependentSafetyContract {
+    limits: SafetyLimits,
+    catalog: &'static [SafetyInvariant],
+}
+
+impl Default for IndependentSafetyContract {
+    fn default() -> Self {
+        Self {
+            limits: SafetyLimits::default(),
+            catalog: DEFAULT_SAFETY_CATALOG,
+        }
+    }
+}
+
+impl IndependentSafetyContract {
+    /// Creates and validates a contract with custom limits and invariant catalog.
+    pub fn new(
+        limits: SafetyLimits,
+        catalog: &'static [SafetyInvariant],
+    ) -> Result<Self, CatalogValidationError> {
+        let contract = Self { limits, catalog };
+        contract.validate()?;
+        Ok(contract)
+    }
+
+    /// Creates and validates a contract with custom limits and [`DEFAULT_SAFETY_CATALOG`].
+    pub fn with_limits(limits: SafetyLimits) -> Result<Self, CatalogValidationError> {
+        Self::new(limits, DEFAULT_SAFETY_CATALOG)
+    }
+
+    /// Returns the physical/public safety limits.
+    pub const fn limits(&self) -> &SafetyLimits {
+        &self.limits
+    }
+
+    /// Returns the static slice of safety invariants.
+    pub const fn catalog(&self) -> &'static [SafetyInvariant] {
+        self.catalog
+    }
+
+    /// Looks up an invariant by its canonical string ID.
+    pub fn find_invariant(&self, id: &str) -> Option<&'static SafetyInvariant> {
+        self.catalog.iter().find(|inv| inv.id == id)
+    }
+
+    /// Validates both the invariant catalog and the physical limit envelope.
+    pub fn validate(&self) -> Result<(), CatalogValidationError> {
+        validate_catalog(self.catalog)?;
+        self.limits.validate()?;
+        Ok(())
+    }
+
+    /// Cross-check helper for Phase 2 CI gates (`xtask phase2-check`): verifies that kernel
+    /// dead-man timeout bounds do not widen past the independent safety contract.
+    pub fn check_kernel_deadman_bounds(
+        &self,
+        kernel_min_ms: u32,
+        kernel_max_ms: u32,
+    ) -> Result<(), String> {
+        if kernel_min_ms < self.limits.deadman_min_ms {
+            return Err(format!(
+                "kernel deadman min ({kernel_min_ms} ms) is below contract minimum ({} ms)",
+                self.limits.deadman_min_ms
+            ));
+        }
+        if kernel_max_ms > self.limits.deadman_max_ms {
+            return Err(format!(
+                "kernel deadman max ({kernel_max_ms} ms) exceeds contract maximum ({} ms)",
+                self.limits.deadman_max_ms
+            ));
+        }
+        if kernel_min_ms > kernel_max_ms {
+            return Err(format!(
+                "kernel deadman min ({kernel_min_ms} ms) exceeds max ({kernel_max_ms} ms)"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Cross-check helper for Phase 2 CI gates: verifies that a pump discrete step ceiling
+    /// never permits `PumpVoltage::V12` (step > 3).
+    pub fn check_pump_step_bound(&self, max_step: u8) -> Result<(), String> {
+        if max_step > self.limits.max_safe_pump_step {
+            return Err(format!(
+                "pump discrete step bound ({max_step}) exceeds safe limit ({})",
+                self.limits.max_safe_pump_step
+            ));
+        }
+        Ok(())
+    }
+}

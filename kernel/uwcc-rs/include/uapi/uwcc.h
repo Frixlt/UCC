@@ -28,6 +28,12 @@
 #define UWCC_PWBT_MAX_WATTS     2400U
 #define UWCC_PWDB_MAX_WATTS     800U
 
+/* Kernel dead-man switch heartbeat parameters */
+#define UWCC_DEADMAN_MIN_MS     5000U
+#define UWCC_DEADMAN_MAX_MS     30000U
+#define UWCC_DEADMAN_DEFAULT_MS 15000U
+#define UWCC_HB_CLAIM           (1U << 0)
+
 /* Capability flags reported in struct uwcc_info.flags */
 #define UWCC_FLAG_HAS_EC         (1U << 0)
 #define UWCC_FLAG_HAS_SMRW       (1U << 1)
@@ -38,6 +44,7 @@
 #define UWCC_FLAG_HAS_PWDB       (1U << 6)
 #define UWCC_FLAG_HAS_MUX        (1U << 7)
 #define UWCC_FLAG_GPU_POWER_EIGHTH_WATTS (1U << 8)
+#define UWCC_FLAG_HAS_DEADMAN    (1U << 9)
 
 /* Operations for UWCC_IOC_GPU_POWER (NVIDIA NPCF PWBT / PWDB) */
 #define UWCC_GPU_POWER_OP_BASE_TGP      1U
@@ -139,9 +146,24 @@ struct uwcc_mux_state {
 	__u32 boot_mode;
 };
 
+/**
+ * struct uwcc_heartbeat - Kernel dead-man switch claim/heartbeat payload.
+ * @seq:              Strictly increasing per-owner heartbeat sequence number.
+ * @owner_generation: Strictly monotonic daemon ownership generation (>= 1).
+ * @timeout_ms:       Watchdog timeout in ms (0 = default 15000, else 5000..=30000).
+ * @flags:            Bitmask of UWCC_HB_* flags (UWCC_HB_CLAIM to claim/reset trip).
+ */
+struct uwcc_heartbeat {
+	__u64 seq;
+	__u64 owner_generation;
+	__u32 timeout_ms;
+	__u32 flags;
+};
+
 #define UWCC_IOC_PWUP      _IOW(UWCC_IOCTL_MAGIC, 0x05, struct uwcc_pwup)
 #define UWCC_IOC_GPU_POWER _IOW(UWCC_IOCTL_MAGIC, 0x06, struct uwcc_gpu_power)
 #define UWCC_IOC_MUX_GET   _IOR(UWCC_IOCTL_MAGIC, 0x07, struct uwcc_mux_state)
 #define UWCC_IOC_MUX_SET   _IOW(UWCC_IOCTL_MAGIC, 0x08, struct uwcc_mux_state)
+#define UWCC_IOC_HEARTBEAT _IOW(UWCC_IOCTL_MAGIC, 0x09, struct uwcc_heartbeat)
 
 #endif /* _UAPI_UWCC_H */

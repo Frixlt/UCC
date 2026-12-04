@@ -65,6 +65,8 @@ pub struct RefreshPlan {
     pub y: Option<i32>,
     pub scale: Option<f64>,
     pub transform: Option<u8>,
+    pub vrr: Option<bool>,
+    pub bitdepth: Option<u8>,
 }
 
 /// Validates a compositor display output connector name (`1..=128` chars, no leading `-`,
@@ -241,6 +243,14 @@ pub fn hyprland_configuration(raw_json: &[u8]) -> Option<Value> {
         }
         if let Some(tv) = transform {
             out_obj.insert("transform".to_string(), json!(tv));
+        }
+        if let Some(vrr) = m.get("vrr").and_then(|v| v.as_bool()) {
+            out_obj.insert("vrr".to_string(), json!(vrr));
+        }
+        if let Some(fmt) = m.get("currentFormat").and_then(|v| v.as_str()) {
+            if fmt.contains("2101010") {
+                out_obj.insert("bitdepth".to_string(), json!(10u8));
+            }
         }
         outputs.push(Value::Object(out_obj));
     }
@@ -423,6 +433,12 @@ impl RefreshAdvisor {
                 .and_then(|v| v.as_u64())
                 .and_then(|v| u8::try_from(v).ok())
                 .filter(|&t| t <= 7);
+            let vrr = output.get("vrr").and_then(|v| v.as_bool());
+            let bitdepth = output
+                .get("bitdepth")
+                .and_then(|v| v.as_u64())
+                .and_then(|v| u8::try_from(v).ok())
+                .filter(|&b| b == 10);
 
             return Some(RefreshPlan {
                 output: name.to_string(),
@@ -436,6 +452,8 @@ impl RefreshAdvisor {
                 y,
                 scale,
                 transform,
+                vrr,
+                bitdepth,
             });
         }
         None
@@ -462,7 +480,6 @@ impl RefreshAdvisor {
                     .get("enabled")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false)
-                || output.get("currentModeId").and_then(|v| v.as_str()) != Some(&plan.target_mode)
             {
                 continue;
             }
@@ -495,7 +512,7 @@ impl RefreshAdvisor {
             else {
                 continue;
             };
-            if mode.get("id").and_then(|v| v.as_str()) == Some(&plan.target_mode)
+            if plan.target_hz.is_finite()
                 && w == plan.width
                 && h == plan.height
                 && (hz - plan.target_hz).abs() < 2.0
@@ -550,10 +567,136 @@ impl RefreshAdvisor {
                         let _ = write!(spec, ",transform,{t}");
                     }
                 }
+                if let Some(bitdepth) = plan.bitdepth {
+                    if bitdepth == 10 {
+                        spec.push_str(",bitdepth,10");
+                    }
+                }
+                if plan.vrr == Some(true) {
+                    spec.push_str(",vrr,1");
+                }
                 vec!["keyword".to_string(), "monitor".to_string(), spec]
             }
             RefreshBackend::Unsupported => Vec::new(),
         }
+    }
+
+    /// Detects whether the current user has a Hyprland Lua configuration (`hyprland.lua`),
+    /// where `hyprctl keyword` is rejected in favor of `hyprctl eval 'hl.monitor(...)'`.
+    pub fn hyprland_lua_config_present() -> bool {
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+            let trimmed = xdg.trim();
+            let path = Path::new(trimmed);
+            if !trimmed.is_empty() && path.is_absolute() {
+                return path.join("hypr/hyprland.lua").is_file();
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty()
+                && Path::new(trimmed)
+                    .join(".config/hypr/hyprland.lua")
+                    .is_file()
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Builds `hyprctl eval 'hl.monitor({...})'` arguments for Hyprland 0.55+ Lua configs.
+    pub fn hyprland_lua_eval_args(plan: &RefreshPlan) -> Vec<String> {
+        if !valid_output_name(&plan.output)
+            || plan.width <= 0
+            || plan.height <= 0
+            || !plan.target_hz.is_finite()
+            || plan.target_hz <= 0.0
+        {
+            return Vec::new();
+        }
+        use std::fmt::Write;
+        let mut expr = String::with_capacity(plan.output.len() + 128);
+        let _ = write!(
+            expr,
+            "hl.monitor({{ output = \"{}\", mode = \"{}x{}@{:.2}\", position = ",
+            plan.output, plan.width, plan.height, plan.target_hz
+        );
+        match (plan.x, plan.y) {
+            (Some(x), Some(y)) => {
+                let _ = write!(expr, "\"{x}x{y}\", scale = ");
+            }
+            _ => expr.push_str("\"auto\", scale = "),
+        }
+        match plan.scale {
+            Some(s) if s.is_finite() && s > 0.0 => {
+                let _ = write!(expr, "{s}");
+            }
+            _ => expr.push_str("\"auto\""),
+        }
+        if let Some(t) = plan.transform {
+            if t != 0 && t <= 7 {
+                let _ = write!(expr, ", transform = {t}");
+            }
+        }
+        if let Some(bitdepth) = plan.bitdepth {
+            if bitdepth == 10 {
+                expr.push_str(", bitdepth = 10");
+            }
+        }
+        if plan.vrr == Some(true) {
+            expr.push_str(", vrr = true");
+        }
+        expr.push_str(" })");
+        vec!["eval".to_string(), expr]
+    }
+
+    /// Returns ordered command-argument candidates for applying `plan`, allowing Hyprland
+    /// to support both Lua (`hyprctl eval 'hl.monitor(...)'`) and legacy `hyprlang`
+    /// (`hyprctl keyword monitor ...`) with readback verification.
+    pub fn apply_command_candidates_for_config(
+        backend: RefreshBackend,
+        plan: &RefreshPlan,
+        prefer_hyprland_lua: bool,
+    ) -> Vec<Vec<String>> {
+        match backend {
+            RefreshBackend::Hyprland => {
+                let lua = Self::hyprland_lua_eval_args(plan);
+                let legacy = Self::apply_command_args(backend, plan);
+                let mut out = Vec::with_capacity(2);
+                let pair = if prefer_hyprland_lua {
+                    [lua, legacy]
+                } else {
+                    [legacy, lua]
+                };
+                for args in pair {
+                    if !args.is_empty() {
+                        out.push(args);
+                    }
+                }
+                out
+            }
+            RefreshBackend::Kde => {
+                let args = Self::apply_command_args(backend, plan);
+                if args.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![args]
+                }
+            }
+            RefreshBackend::Unsupported => Vec::new(),
+        }
+    }
+
+    /// Returns ordered command-argument candidates using auto-detected Hyprland config type.
+    pub fn apply_command_candidates(
+        backend: RefreshBackend,
+        plan: &RefreshPlan,
+    ) -> Vec<Vec<String>> {
+        Self::apply_command_candidates_for_config(
+            backend,
+            plan,
+            backend == RefreshBackend::Hyprland && Self::hyprland_lua_config_present(),
+        )
     }
 }
 
@@ -777,6 +920,8 @@ mod tests {
             y: None,
             scale: None,
             transform: None,
+            vrr: None,
+            bitdepth: None,
         };
         assert!(RefreshAdvisor::apply_command_args(RefreshBackend::Kde, &bad_kde_plan).is_empty());
 
@@ -792,6 +937,8 @@ mod tests {
             y: None,
             scale: None,
             transform: None,
+            vrr: None,
+            bitdepth: None,
         };
         assert!(RefreshAdvisor::apply_command_args(RefreshBackend::Kde, &bad_out_plan).is_empty());
         assert!(
@@ -858,6 +1005,8 @@ mod tests {
             y: None,
             scale: None,
             transform: None,
+            vrr: None,
+            bitdepth: None,
         };
         let cfg_with_mode = |mode: Value| {
             json!({
@@ -958,5 +1107,56 @@ mod tests {
         let mut inf_plan_hz = base_plan;
         inf_plan_hz.target_hz = f64::INFINITY;
         assert!(!RefreshAdvisor::applied(&valid_cfg, &inf_plan_hz));
+    }
+
+    #[test]
+    fn hyprland_lua_eval_args_and_candidate_order() {
+        let plan = RefreshPlan {
+            output: "eDP-2".to_string(),
+            target_mode: "2560x1600@60.00".to_string(),
+            width: 2560,
+            height: 1600,
+            target_hz: 60.0,
+            x: Some(0),
+            y: Some(0),
+            scale: Some(1.6),
+            transform: Some(1),
+            current_mode: "2560x1600@240.00".to_string(),
+            current_hz: 240.0,
+            vrr: None,
+            bitdepth: None,
+        };
+
+        let lua = RefreshAdvisor::hyprland_lua_eval_args(&plan);
+        assert_eq!(
+            lua,
+            vec![
+                "eval",
+                r#"hl.monitor({ output = "eDP-2", mode = "2560x1600@60.00", position = "0x0", scale = 1.6, transform = 1 })"#
+            ]
+        );
+
+        let lua_first = RefreshAdvisor::apply_command_candidates_for_config(
+            RefreshBackend::Hyprland,
+            &plan,
+            true,
+        );
+        assert_eq!(lua_first.len(), 2);
+        assert_eq!(lua_first[0][0], "eval");
+        assert_eq!(lua_first[1][0], "keyword");
+
+        let legacy_first = RefreshAdvisor::apply_command_candidates_for_config(
+            RefreshBackend::Hyprland,
+            &plan,
+            false,
+        );
+        assert_eq!(legacy_first.len(), 2);
+        assert_eq!(legacy_first[0][0], "keyword");
+        assert_eq!(legacy_first[1][0], "eval");
+
+        // Rejects unsafe output names to prevent Lua injection.
+        let mut bad_plan = plan;
+        bad_plan.output = r#"eDP-2"); os.execute("id"#.to_string();
+        assert!(RefreshAdvisor::hyprland_lua_eval_args(&bad_plan).is_empty());
     }
 }

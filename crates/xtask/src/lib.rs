@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod arch_check;
 pub mod maintenance;
 pub mod release;
 

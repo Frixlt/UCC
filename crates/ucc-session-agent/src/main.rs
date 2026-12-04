@@ -609,21 +609,37 @@ impl SessionState {
                 return;
             }
             if let Some(cmd) = backend.command_name() {
-                let cmd_args = RefreshAdvisor::apply_command_args(backend, &fresh_plan);
-                if cmd_args.is_empty() {
+                let candidates = RefreshAdvisor::apply_command_candidates(backend, &fresh_plan);
+                if candidates.is_empty() {
                     warn!(
                         "Skipping refresh apply for {}@{}: command arguments rejected by validator",
                         fresh_plan.output, fresh_plan.target_mode
                     );
                     return;
                 }
-                run_commands(vec![(cmd, cmd_args)]).await;
-                match query_compositor_config(backend).await {
-                    Some(post_cfg) if RefreshAdvisor::applied(&post_cfg, &fresh_plan) => {}
-                    _ => warn!(
+                let mut verified = false;
+                for cmd_args in candidates {
+                    run_commands(vec![(cmd, cmd_args)]).await;
+                    for attempt in 0..4u8 {
+                        if attempt > 0 {
+                            tokio::time::sleep(Duration::from_millis(75)).await;
+                        }
+                        if let Some(post_cfg) = query_compositor_config(backend).await {
+                            if RefreshAdvisor::applied(&post_cfg, &fresh_plan) {
+                                verified = true;
+                                break;
+                            }
+                        }
+                    }
+                    if verified {
+                        break;
+                    }
+                }
+                if !verified {
+                    warn!(
                         "Refresh command for {}@{} did not verify on compositor readback",
                         fresh_plan.output, fresh_plan.target_mode
-                    ),
+                    );
                 }
             }
         });

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! WMI event translation (`/dev/uwcc` [`UwccWmiEvent`] -> [`UwccHotkeyEvent`]) and
-//! virtual keyboard emission over Linux `/dev/uinput` (`O_NOFOLLOW`) or [`MockUinputEmitter`].
+//! virtual keyboard emission over Linux `/dev/uinput` (`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`) or [`MockUinputEmitter`].
 
 use crate::platform::PlatformError;
 use crate::uwcc::uapi::UwccWmiEvent;
@@ -220,7 +220,7 @@ impl UinputEmitter for MockUinputEmitter {
     }
 }
 
-/// Linux `/dev/uinput` virtual keyboard emitter opened with `O_NOFOLLOW | O_NONBLOCK`.
+/// Linux `/dev/uinput` virtual keyboard emitter opened with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`.
 #[cfg(unix)]
 pub struct LinuxUinputEmitter {
     file: Mutex<File>,
@@ -283,17 +283,17 @@ mod linux_uinput_abi {
 
 #[cfg(unix)]
 impl LinuxUinputEmitter {
-    /// Opens `/dev/uinput` with `O_NOFOLLOW | O_NONBLOCK` and registers supported hotkey codes.
+    /// Opens `/dev/uinput` with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` and registers supported hotkey codes.
     pub fn open_default() -> Result<Self, PlatformError> {
         Self::open(UINPUT_DEVICE_PATH)
     }
 
-    /// Opens a uinput character device at `path` with `O_NOFOLLOW | O_NONBLOCK`.
+    /// Opens a uinput character device at `path` with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, PlatformError> {
         let path_buf = path.as_ref().to_path_buf();
         let file = OpenOptions::new()
             .write(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&path_buf)
             .map_err(|source| {
                 PlatformError::Ioctl(crate::ioctl::IoctlError::OpenDevice {

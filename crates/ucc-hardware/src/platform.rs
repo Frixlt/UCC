@@ -319,6 +319,14 @@ pub trait PlatformBackend: Send + Sync {
     fn set_mux_boot_mode(&self, _mode: crate::uwcc::MuxBootMode) -> Result<(), PlatformError> {
         Err(PlatformError::Unsupported("Display MUX unsupported"))
     }
+
+    /// Sends a periodic kernel dead-man watchdog heartbeat when fan ownership is claimed.
+    fn heartbeat_deadman(&self) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    /// Invalidates cached dead-man watchdog ownership (e.g. after system resume).
+    fn reset_deadman_lease(&self) {}
 }
 
 /// Validates vendor-specific ODM performance profile wire codes (`W1-12`):

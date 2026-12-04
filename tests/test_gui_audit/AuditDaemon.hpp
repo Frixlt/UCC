@@ -142,6 +142,8 @@ public:
         bus.send(fail ? msg.createErrorReply(QDBusError::Failed,"Test read failure") : msg.createReply(result));
       });
       return true;
+    } else if (method=="GetDisplayModesJSON") {
+      result=QString(R"({"activeMode":{"refreshRates":[60,240]},"displayModes":[{"refreshRates":[60,240]}]})");
     } else if (method.endsWith("JSON") || (method.endsWith("Available") || method.endsWith("Thresholds")) || method=="GetFanProfileNames") {
       result=QString(method=="GetSettingsJSON" || method=="GetActiveProfileJSON" ? "{}" : "[]");
     } else if (method.startsWith("GetCurrent") || method=="GetPowerState") result=QString();

@@ -1,0 +1,9 @@
+# Deterministic regression seeds for ucc-sim-verify property tests.
+# Format: <property_name> <hex_or_dec_seed>
+ec_07a6_mask_preservation 0xA107_A601_0000_0001
+ec_07b9_charge_limit_bounds 0xB907_B902_0000_0002
+ec_07c5_thermal_disable_guard 0xC507_C503_0000_0003
+ec_0743_ctgp_db_control 0x4307_4304_0000_0004
+gpu_pwbt_pwdb_pwup_bounds 0x9B70_DB05_0000_0005
+write_state_11_closure_and_no_false_rollback 0x57A7_E006_0000_0006
+write_state_stateful_sequences_10_to_50 0x5E00_1050_0000_0007

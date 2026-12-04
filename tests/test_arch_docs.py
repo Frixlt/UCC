@@ -7,6 +7,7 @@ from __future__ import annotations
 import copy
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 import tomllib
@@ -180,6 +181,139 @@ BLOCKED
             f"Expected removed requirement error, got: {errors}",
         )
 
+
+    def _init_git_fixture(self, root: Path, files: dict[str, bytes]) -> None:
+        subprocess.run(["git", "init", "-q", str(root)], check=True)
+        for rel, content in files.items():
+            dst = root / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(content)
+        subprocess.run(["git", "-C", str(root), "add", "."], check=True)
+
+    def test_leak_guard_live_repo_passes(self) -> None:
+        errors = check_arch_docs.check_firmware_leak_guard(REPO_ROOT)
+        self.assertEqual(errors, [], f"Unexpected Leak-Guard (B5) errors in live repo: {errors}")
+
+    def test_leak_guard_positive_clean_repo_and_cleanroom_stubs(self) -> None:
+        asl_stub = b"Scope (\\_SB) { Device (INOU) { Name (_HID, \"INOU0000\") } }\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "clean_repo"
+            self._init_git_fixture(
+                repo,
+                {
+                    "src/main.rs": b"fn main() {}\n",
+                    "screenshots/ui.png": b"\x89PNG\r\n\x1a\n" + b"\x00" * (70 * 1024),
+                    "docs/large_notes.md": b"a" * (70 * 1024),
+                    "tools/cleanroom-stubs/inou0000.asl": asl_stub,
+                },
+            )
+            errors = check_arch_docs.check_firmware_leak_guard(repo)
+            self.assertEqual(errors, [], f"Expected clean Leak-Guard pass, got: {errors}")
+
+    def test_leak_guard_negative_blocks_rom_aml_and_definition_block(self) -> None:
+        leaked_asl = ("Definition" + 'Block ("dsdt.aml", "DSDT", 2, "OEM", "LEAK", 1) {}\n').encode("utf-8")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "leaked_repo"
+            self._init_git_fixture(
+                repo,
+                {
+                    "dumps/ec.rom": b"\x00\x01\x02\x03",
+                    "dumps/dsdt.aml": b"DSDT" + b"\x00" * 64,
+                    "dumps/ec_dump.raw": b"\x00" + b"\xab" * (70 * 1024),
+                    "docs/leaked_asl.txt": leaked_asl,
+                },
+            )
+            errors = check_arch_docs.check_firmware_leak_guard(repo)
+            self.assertTrue(any(".rom" in e and "dumps/ec.rom" in e for e in errors), errors)
+            self.assertTrue(any(".aml" in e and "dumps/dsdt.aml" in e for e in errors), errors)
+            self.assertTrue(any("binary blob > 64 KiB" in e and "dumps/ec_dump.raw" in e for e in errors), errors)
+            self.assertTrue(any("DefinitionBlock" in e and "docs/leaked_asl.txt" in e for e in errors), errors)
+
+    def test_leak_guard_negative_blocks_acpi_sig_and_cleanroom_stub_violations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "leaked_repo_2"
+            self._init_git_fixture(
+                repo,
+                {
+                    "dumps/table_without_aml_ext.raw": b"DSDT" + b"\x00" * 64,
+                    "tools/cleanroom-stubs/bad_binary.asl": b"\x00\x01\x02\x03binary",
+                    "tools/cleanroom-stubs/oversized_stub.asl": b"// clean text\n" * 2000,
+                },
+            )
+            errors = check_arch_docs.check_firmware_leak_guard(repo)
+            self.assertTrue(
+                any("table_without_aml_ext.raw" in e and "ACPI `DSDT` binary table header" in e for e in errors),
+                f"Expected binary ACPI DSDT header rejection, got: {errors}",
+            )
+            self.assertTrue(
+                any("bad_binary.asl" in e and "binary file forbidden" in e for e in errors),
+                f"Expected binary cleanroom-stub rejection, got: {errors}",
+            )
+            self.assertTrue(
+                any("oversized_stub.asl" in e and "exceeds 16 KiB limit" in e for e in errors),
+                f"Expected >16 KiB cleanroom-stub rejection, got: {errors}",
+            )
+
+
+    def test_leak_guard_negative_blocks_definition_block_and_dsdt_ssdt_in_cleanroom_stubs(self) -> None:
+        def_block = ("Definition" + 'Block ("", "CLEAN", 2, "UCC", "STUB", 1) {}\n').encode("utf-8")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "cleanroom_leaks"
+            self._init_git_fixture(
+                repo,
+                {
+                    "tools/cleanroom-stubs/with_defblock.asl": def_block,
+                    "tools/cleanroom-stubs/with_dsdt.asl": b"Scope (\\_SB) { // DSDT copy\n}\n",
+                    "tools/cleanroom-stubs/with_ssdt.asl": b"Scope (\\_SB) { // ssdt table\n}\n",
+                    "tools/cleanroom-stubs/exact_16kib.asl": b"a" * (16 * 1024),
+                },
+            )
+            errors = check_arch_docs.check_firmware_leak_guard(repo)
+            self.assertTrue(
+                any("with_defblock.asl" in e and "DefinitionBlock" in e for e in errors),
+                f"Expected DefinitionBlock rejection in cleanroom-stubs, got: {errors}",
+            )
+            self.assertTrue(
+                any("with_dsdt.asl" in e and "DSDT" in e for e in errors),
+                f"Expected DSDT rejection in cleanroom-stubs, got: {errors}",
+            )
+            self.assertTrue(
+                any("with_ssdt.asl" in e and "SSDT" in e for e in errors),
+                f"Expected SSDT rejection in cleanroom-stubs, got: {errors}",
+            )
+            self.assertTrue(
+                any("exact_16kib.asl" in e and "16 KiB" in e for e in errors),
+                f"Expected exact 16 KiB cleanroom-stub rejection, got: {errors}",
+            )
+
+    def test_leak_guard_negative_blocks_disguised_asset_binary_and_untracked_stub(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "bypass_repo"
+            self._init_git_fixture(
+                repo,
+                {
+                    "assets/fake_spi_dump.png": b"\x00\x01\x02\x03" + b"\xde\xad\xbe\xef" * (20 * 1024),
+                    "assets/raw_blob.raw": b"\x00" * (70 * 1024),
+                },
+            )
+            # Untracked file inside tools/cleanroom-stubs/ must also be scanned.
+            untracked = repo / "tools/cleanroom-stubs/untracked_dsdt.asl"
+            untracked.parent.mkdir(parents=True, exist_ok=True)
+            untracked.write_bytes(b"Scope (\\_SB) { // DSDT leak\n}\n")
+
+            errors = check_arch_docs.check_firmware_leak_guard(repo)
+            self.assertTrue(
+                any("fake_spi_dump.png" in e and "magic bytes" in e for e in errors),
+                f"Expected disguised PNG magic-byte rejection, got: {errors}",
+            )
+            self.assertTrue(
+                any("raw_blob.raw" in e and "allowlisted image" in e for e in errors),
+                f"Expected non-image binary rejection in assets/, got: {errors}",
+            )
+            self.assertTrue(
+                any("untracked_dsdt.asl" in e and "DSDT" in e for e in errors),
+                f"Expected untracked cleanroom-stub rejection, got: {errors}",
+            )
 
 if __name__ == "__main__":
     unittest.main()
