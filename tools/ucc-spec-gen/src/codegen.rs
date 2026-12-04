@@ -52,11 +52,29 @@ fn sanitize_md_cell(s: &str) -> String {
                 '\\' => out.push_str("\\\\"),
                 '|' => out.push_str("\\|"),
                 '`' => out.push_str("\\`"),
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
                 other => out.push(other),
             }
         }
     }
     out
+}
+
+fn covers_all_u16(sorted_ranges: &[&crate::spec::EcWriteRange]) -> bool {
+    let mut next_uncovered: u32 = 0;
+    for r in sorted_ranges {
+        let start = u32::from(r.start);
+        let end = u32::from(r.end);
+        if start > next_uncovered {
+            return false;
+        }
+        if end >= next_uncovered {
+            next_uncovered = end + 1;
+        }
+    }
+    next_uncovered > u32::from(u16::MAX)
 }
 
 /// Deterministically generates `kernel/uwcc-rs/src/validation_gen.rs` (`no_std`).
@@ -198,14 +216,22 @@ pub fn generate_validation_gen_rs(spec: &HardwareSpec) -> String {
 
     // is_valid_ec_read_addr_gen
     let _ = writeln!(out, "#[inline]");
-    let _ = writeln!(
-        out,
-        "pub(crate) const fn is_valid_ec_read_addr_gen(addr: u16) -> bool {{"
-    );
-    let _ = writeln!(
-        out,
-        "    addr >= EC_READ_ADDR_MIN && addr <= EC_READ_ADDR_MAX"
-    );
+    let _ = writeln!(out, "pub(crate) const fn is_valid_ec_read_addr_gen(addr: u16) -> bool {{");
+    match (l.ec_read_addr_min == 0, l.ec_read_addr_max == u16::MAX) {
+        (true, true) => {
+            let _ = writeln!(out, "    let _ = addr;");
+            let _ = writeln!(out, "    true");
+        }
+        (true, false) => {
+            let _ = writeln!(out, "    addr <= EC_READ_ADDR_MAX");
+        }
+        (false, true) => {
+            let _ = writeln!(out, "    addr >= EC_READ_ADDR_MIN");
+        }
+        (false, false) => {
+            let _ = writeln!(out, "    addr >= EC_READ_ADDR_MIN && addr <= EC_READ_ADDR_MAX");
+        }
+    }
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
 
@@ -219,29 +245,34 @@ pub fn generate_validation_gen_rs(spec: &HardwareSpec) -> String {
 
     // is_valid_ec_write_addr_gen
     let _ = writeln!(out, "#[inline]");
-    let _ = writeln!(
-        out,
-        "pub(crate) const fn is_valid_ec_write_addr_gen(addr: u16) -> bool {{"
-    );
-    let _ = writeln!(out, "    match addr {{");
-    for r in &write_ranges {
-        let desc = sanitize_line_comment(&r.description);
-        if r.start == r.end {
-            let _ = writeln!(
-                out,
-                "        0x{:04X} => true, // [{}] {}",
-                r.start, r.evidence, desc
-            );
-        } else {
-            let _ = writeln!(
-                out,
-                "        0x{:04X}..=0x{:04X} => true, // [{}] {}",
-                r.start, r.end, r.evidence, desc
-            );
+    let _ = writeln!(out, "pub(crate) const fn is_valid_ec_write_addr_gen(addr: u16) -> bool {{");
+    if write_ranges.is_empty() {
+        let _ = writeln!(out, "    let _ = addr;");
+        let _ = writeln!(out, "    false");
+    } else if covers_all_u16(&write_ranges) {
+        let _ = writeln!(out, "    let _ = addr;");
+        let _ = writeln!(out, "    true");
+    } else {
+        let _ = writeln!(out, "    match addr {{");
+        for r in &write_ranges {
+            let desc = sanitize_line_comment(&r.description);
+            if r.start == r.end {
+                let _ = writeln!(
+                    out,
+                    "        0x{:04X} => true, // [{}] {}",
+                    r.start, r.evidence, desc
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "        0x{:04X}..=0x{:04X} => true, // [{}] {}",
+                    r.start, r.end, r.evidence, desc
+                );
+            }
         }
+        let _ = writeln!(out, "        _ => false,");
+        let _ = writeln!(out, "    }}");
     }
-    let _ = writeln!(out, "        _ => false,");
-    let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
 
@@ -272,14 +303,19 @@ pub fn generate_validation_gen_rs(spec: &HardwareSpec) -> String {
     let _ = writeln!(out);
 
     // ec_write_clear_mask_gen
+    let clear_rules: Vec<_> = rmw_rules
+        .iter()
+        .copied()
+        .filter(|r| r.force_clear_mask != 0)
+        .collect();
     let _ = writeln!(out, "#[inline]");
-    let _ = writeln!(
-        out,
-        "pub(crate) const fn ec_write_clear_mask_gen(addr: u16) -> u8 {{"
-    );
-    let _ = writeln!(out, "    match addr {{");
-    for r in &rmw_rules {
-        if r.force_clear_mask != 0 {
+    let _ = writeln!(out, "pub(crate) const fn ec_write_clear_mask_gen(addr: u16) -> u8 {{");
+    if clear_rules.is_empty() {
+        let _ = writeln!(out, "    let _ = addr;");
+        let _ = writeln!(out, "    0x00");
+    } else {
+        let _ = writeln!(out, "    match addr {{");
+        for r in &clear_rules {
             let _ = writeln!(
                 out,
                 "        0x{:04X} => 0x{:02X}, // [{}] {}",
@@ -289,9 +325,9 @@ pub fn generate_validation_gen_rs(spec: &HardwareSpec) -> String {
                 sanitize_line_comment(&r.notes)
             );
         }
+        let _ = writeln!(out, "        _ => 0x00,");
+        let _ = writeln!(out, "    }}");
     }
-    let _ = writeln!(out, "        _ => 0x00,");
-    let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
 
@@ -359,15 +395,16 @@ pub fn generate_hardware_doc_md(spec: &HardwareSpec) -> String {
     let _ = writeln!(
         out,
         "# Generated Hardware Register & Limits Reference: {} {} ({})",
-        sanitize_line_comment(&spec.meta.vendor.to_uppercase()),
-        sanitize_line_comment(&spec.meta.chassis.to_uppercase()),
-        sanitize_line_comment(&spec.meta.ec_chip)
+        sanitize_md_cell(&spec.meta.vendor.to_uppercase()),
+        sanitize_md_cell(&spec.meta.chassis.to_uppercase()),
+        sanitize_md_cell(&spec.meta.ec_chip)
     );
     let _ = writeln!(out);
     let _ = writeln!(
         out,
         "> **Auto-generated** by `tools/ucc-spec-gen` from `{DEFAULT_SPEC_REL}` (schema `{}` | evidence floor `{}`). Do not edit manually.",
-        spec.meta.schema_version, spec.meta.evidence_floor
+        sanitize_md_cell(&spec.meta.schema_version),
+        spec.meta.evidence_floor
     );
     let _ = writeln!(out);
     let _ = writeln!(out, "## 1. Protocol & Hardware Limits");
@@ -529,10 +566,32 @@ pub fn write_generated_files(repo_root: &Path) -> Result<(), SpecError> {
         fs::create_dir_all(parent)
             .map_err(|e| SpecError::Io(format!("failed to create {}: {e}", parent.display())))?;
     }
-    fs::write(&val_path, val_rs)
-        .map_err(|e| SpecError::Io(format!("failed to write {}: {e}", val_path.display())))?;
-    fs::write(&doc_path, doc_md)
-        .map_err(|e| SpecError::Io(format!("failed to write {}: {e}", doc_path.display())))?;
+    write_atomic(&val_path, val_rs.as_bytes())?;
+    write_atomic(&doc_path, doc_md.as_bytes())?;
+    Ok(())
+}
+
+fn write_atomic(target: &Path, data: &[u8]) -> Result<(), SpecError> {
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("generated");
+    let tmp_path = target.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
+    if let Err(e) = fs::write(&tmp_path, data) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(SpecError::Io(format!(
+            "failed to write temporary file {}: {e}",
+            tmp_path.display()
+        )));
+    }
+    if let Err(e) = fs::rename(&tmp_path, target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(SpecError::Io(format!(
+            "failed to rename {} to {}: {e}",
+            tmp_path.display(),
+            target.display()
+        )));
+    }
     Ok(())
 }
 
@@ -562,12 +621,29 @@ pub fn check_zero_diff(repo_root: &Path) -> Result<(), Vec<SpecDiff>> {
     let mut diffs = Vec::new();
     for (rel, expected) in expected_files {
         let full = repo_root.join(rel);
-        match fs::read_to_string(&full) {
-            Ok(actual) if actual == expected => {}
-            Ok(_) => diffs.push(SpecDiff {
-                path: rel.to_string(),
-                reason: "generated file content drifted from SSOT HardwareSpec".to_string(),
-            }),
+        match fs::read(&full) {
+            Ok(actual) if actual == expected.as_bytes() => {}
+            Ok(actual) => {
+                let exp_bytes = expected.as_bytes();
+                let first_diff = exp_bytes
+                    .iter()
+                    .zip(actual.iter())
+                    .position(|(a, b)| a != b)
+                    .unwrap_or_else(|| exp_bytes.len().min(actual.len()));
+                let line_no = exp_bytes[..first_diff.min(exp_bytes.len())]
+                    .iter()
+                    .filter(|&&b| b == b'\n')
+                    .count()
+                    + 1;
+                diffs.push(SpecDiff {
+                    path: rel.to_string(),
+                    reason: format!(
+                        "generated file content drifted from SSOT HardwareSpec at line {line_no}, byte {first_diff} (expected {} bytes, actual {} bytes; run `ucc-spec-gen --write`)",
+                        exp_bytes.len(),
+                        actual.len()
+                    ),
+                });
+            }
             Err(e) => diffs.push(SpecDiff {
                 path: rel.to_string(),
                 reason: format!("missing or unreadable generated file: {e}"),

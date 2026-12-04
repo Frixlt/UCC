@@ -83,10 +83,13 @@
 | :--- | :---: | :--- |
 | `0x043E` | `E6` | Read-only CPU temperature sensor |
 | `0x044F` | `E6` | Read-only GPU temperature sensor |
+| `0x0454` | `E6` | Read-only EC firmware version high byte (UWCC_EC_REG_EC_VER_HI) |
 | `0x0464..=0x0465` | `E6` | Read-only CPU fan tachometer RPM registers |
 | `0x046C..=0x046D` | `E6` | Read-only GPU fan tachometer RPM registers |
+| `0x047D` | `E6` | Read-only EC firmware version low byte (UWCC_EC_REG_EC_VER_LO) |
 | `0x0740` | `E6` | Read-only EC_ADDR_PROJECT_ID chassis identity |
 | `0x0753` | `E6` | Dangerous VRM limit register |
+| `0x0759..=0x075A` | `E6` | Dangerous direct fan PWM override bypassing thermal curve |
 | `0x075B..=0x075C` | `E6` | Read-only PWM readback registers |
 | `0x0762` | `E5` | Dangerous OEM/BIOS control register |
 | `0x0765..=0x0766` | `E6` | Read-only capability masks SUPPORT_1/2 |
@@ -94,7 +97,12 @@
 | `0x0770..=0x077D` | `E6` | Read-only EC ROMID string |
 | `0x077E..=0x077F` | `E6` | Dangerous N133MRO62 EC flash/reset hazard zone |
 | `0x0780` | `E6` | Dangerous N133MRO62 EC reset/control register |
+| `0x0781` | `E6` | Dangerous N133MRO62 ecBypassLimits power and fan override register |
 | `0x07A4..=0x07A5` | `E6` | Dangerous RO BIOS (0x07A4) and OEM_3 (0x07A5) registers |
+| `0x07C3` | `E6` | Read-only OEM and platform brand identifier |
+| `0x07F4..=0x07F6` | `E6` | Dangerous N133MRO62 storage drain and charge hold timer/target registers |
+| `0x07F8` | `E6` | Dangerous N133MRO62 direct PWM5 override register |
 | `0x07FD..=0x07FF` | `E6` | Dangerous N133MRO62 EC flash/reset magic registers |
-| `0x0800..=0x0AFF` | `E6` | Dangerous N133MRO62 Keil overlay and I2C TX/RX buffer region |
-| `0x0F60..=0x0FA0` | `E6` | Dangerous N133MRO62 direct PWM/calibration region outside RamFan table |
+| `0x0800..=0x0AFF` | `E6` | Dangerous N133MRO62 internal EC XRAM (PL1/PL2 rails, SMBus/WMI FIFO, Keil C51 overlay) |
+| `0x0DFF` | `E6` | Dangerous N133MRO62 OEM configuration flash-commit trigger |
+| `0x0F60..=0x0FA0` | `E6` | Dangerous N133MRO62 EC I2C Master TX/RX buffer and slave address region |

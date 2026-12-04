@@ -6,7 +6,28 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
+use std::io::Read;
 use std::path::Path;
+
+/// Hard upper bound on `HardwareSpec` TOML input size (1 MiB) to prevent OOM.
+const MAX_SPEC_BYTES: u64 = 1024 * 1024;
+
+fn is_disallowed_spec_control_char(c: char) -> bool {
+    c != '\t' && c != '\n' && c != '\r' && c.is_control()
+}
+
+fn validate_non_empty_clean_text(field: &str, value: &str) -> Result<(), SpecError> {
+    if value.trim().is_empty() {
+        return Err(SpecError::Validation(format!("{field} must be non-empty")));
+    }
+    if let Some(ctrl) = value.chars().find(|&c| is_disallowed_spec_control_char(c)) {
+        return Err(SpecError::Validation(format!(
+            "{field} contains disallowed control character U+{:04X}",
+            ctrl as u32
+        )));
+    }
+    Ok(())
+}
 
 /// Only supported `HardwareSpec` schema version.
 pub const SUPPORTED_SCHEMA_VERSION: &str = "1.0.0";
@@ -197,9 +218,47 @@ impl SectionKind {
 }
 
 /// Loads and validates a `HardwareSpec` TOML file from disk.
+///
+/// Rejects symlinks, non-regular files (FIFOs/devices/directories), and inputs exceeding
+/// `MAX_SPEC_BYTES` (1 MiB).
 pub fn load_hardware_spec(path: &Path) -> Result<HardwareSpec, SpecError> {
-    let raw = fs::read_to_string(path)
+    let sym_meta = fs::symlink_metadata(path)
+        .map_err(|e| SpecError::Io(format!("failed to stat {}: {e}", path.display())))?;
+    if sym_meta.file_type().is_symlink() {
+        return Err(SpecError::Io(format!(
+            "refusing to read symlink spec path {}",
+            path.display()
+        )));
+    }
+    if !sym_meta.file_type().is_file() {
+        return Err(SpecError::Io(format!(
+            "refusing to read non-regular spec path {}",
+            path.display()
+        )));
+    }
+    let file = fs::File::open(path)
+        .map_err(|e| SpecError::Io(format!("failed to open {}: {e}", path.display())))?;
+    let fd_meta = file
+        .metadata()
+        .map_err(|e| SpecError::Io(format!("failed to fstat {}: {e}", path.display())))?;
+    if !fd_meta.file_type().is_file() {
+        return Err(SpecError::Io(format!(
+            "refusing to read non-regular opened spec {}",
+            path.display()
+        )));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_SPEC_BYTES + 1)
+        .read_to_end(&mut bytes)
         .map_err(|e| SpecError::Io(format!("failed to read {}: {e}", path.display())))?;
+    if bytes.len() as u64 > MAX_SPEC_BYTES {
+        return Err(SpecError::Io(format!(
+            "spec file {} exceeds maximum allowed size ({MAX_SPEC_BYTES} bytes)",
+            path.display()
+        )));
+    }
+    let raw = String::from_utf8(bytes)
+        .map_err(|e| SpecError::Io(format!("spec file {} is not valid UTF-8: {e}", path.display())))?;
     parse_hardware_spec(&raw)
 }
 
@@ -222,7 +281,7 @@ pub fn parse_hardware_spec(input: &str) -> Result<HardwareSpec, SpecError> {
         let line_no = idx + 1;
         if let Some(ctrl) = raw_line
             .chars()
-            .find(|&c| c != '\t' && c.is_ascii_control())
+            .find(|&c| c != '\t' && c.is_control())
         {
             return Err(SpecError::Parse {
                 line: line_no,
@@ -232,13 +291,13 @@ pub fn parse_hardware_spec(input: &str) -> Result<HardwareSpec, SpecError> {
                 ),
             });
         }
-        let line = strip_comment_outside_quotes(raw_line).trim();
+        let line = strip_comment_outside_quotes(raw_line).trim_matches([' ', '\t']);
         if line.is_empty() {
             continue;
         }
 
         if line.starts_with("[[") && line.ends_with("]]") {
-            let name = line[2..line.len() - 2].trim();
+            let name = line[2..line.len() - 2].trim_matches([' ', '\t']);
             match name {
                 "ec_write_range" => {
                     write_maps.push(BTreeMap::new());
@@ -268,7 +327,7 @@ pub fn parse_hardware_spec(input: &str) -> Result<HardwareSpec, SpecError> {
         }
 
         if line.starts_with('[') && line.ends_with(']') {
-            let name = line[1..line.len() - 1].trim();
+            let name = line[1..line.len() - 1].trim_matches([' ', '\t']);
             match name {
                 "meta" => {
                     if meta_map.is_some() {
@@ -309,8 +368,8 @@ pub fn parse_hardware_spec(input: &str) -> Result<HardwareSpec, SpecError> {
                 message: format!("expected `key = value` or section header, got `{line}`"),
             });
         };
-        let key = raw_key.trim().to_string();
-        let val = raw_val.trim().to_string();
+        let key = raw_key.trim_matches([' ', '\t']).to_string();
+        let val = raw_val.trim_matches([' ', '\t']).to_string();
         if key.is_empty() || val.is_empty() {
             return Err(SpecError::Parse {
                 line: line_no,
@@ -468,14 +527,9 @@ impl HardwareSpec {
                 self.meta.schema_version
             )));
         }
-        if self.meta.vendor.trim().is_empty()
-            || self.meta.chassis.trim().is_empty()
-            || self.meta.ec_chip.trim().is_empty()
-        {
-            return Err(SpecError::Validation(
-                "meta.vendor, meta.chassis, and meta.ec_chip must be non-empty".to_string(),
-            ));
-        }
+        validate_non_empty_clean_text("meta.vendor", &self.meta.vendor)?;
+        validate_non_empty_clean_text("meta.chassis", &self.meta.chassis)?;
+        validate_non_empty_clean_text("meta.ec_chip", &self.meta.ec_chip)?;
 
         let lim = &self.limits;
         if lim.ec_read_addr_min > lim.ec_read_addr_max {
@@ -486,6 +540,25 @@ impl HardwareSpec {
         if lim.smrw_max_len == 0 || lim.smrw_max_len > lim.smrw_table_limit {
             return Err(SpecError::Validation(
                 "limits.smrw_max_len must be in 1..=smrw_table_limit".to_string(),
+            ));
+        }
+        if lim.pwup_max_level == 0 {
+            return Err(SpecError::Validation(
+                "limits.pwup_max_level must be > 0".to_string(),
+            ));
+        }
+        if lim.gpu_power_op_base_tgp == 0
+            || lim.gpu_power_op_dynamic_boost == 0
+            || lim.gpu_power_op_base_tgp == lim.gpu_power_op_dynamic_boost
+        {
+            return Err(SpecError::Validation(
+                "limits.gpu_power_op_base_tgp and gpu_power_op_dynamic_boost must be distinct non-zero opcodes"
+                    .to_string(),
+            ));
+        }
+        if lim.pwbt_max_eighth_watts == 0 || lim.pwdb_max_eighth_watts == 0 {
+            return Err(SpecError::Validation(
+                "limits.pwbt_max_eighth_watts and pwdb_max_eighth_watts must be > 0".to_string(),
             ));
         }
         if lim.fan_duty_max_raw == 0 {
@@ -506,9 +579,14 @@ impl HardwareSpec {
                 "deadman timeouts must satisfy 0 < min <= default <= max".to_string(),
             ));
         }
-        if lim.deadman_claim_flag == 0 || lim.deadman_max_gen_jump == 0 {
+        if !lim.deadman_claim_flag.is_power_of_two() {
             return Err(SpecError::Validation(
-                "deadman_claim_flag and deadman_max_gen_jump must be non-zero".to_string(),
+                "limits.deadman_claim_flag must be a single bit (power of two)".to_string(),
+            ));
+        }
+        if lim.deadman_max_gen_jump == 0 {
+            return Err(SpecError::Validation(
+                "limits.deadman_max_gen_jump must be non-zero".to_string(),
             ));
         }
         if self.ec_write_ranges.is_empty() {
@@ -526,12 +604,10 @@ impl HardwareSpec {
                     f.start, f.end
                 )));
             }
-            if f.reason.trim().is_empty() {
-                return Err(SpecError::Validation(format!(
-                    "forbidden_register 0x{:04X}..=0x{:04X} has empty reason",
-                    f.start, f.end
-                )));
-            }
+            validate_non_empty_clean_text(
+                &format!("forbidden_register 0x{:04X}..=0x{:04X} reason", f.start, f.end),
+                &f.reason,
+            )?;
             for addr in f.start..=f.end {
                 if !forbidden_addrs.insert(addr) {
                     return Err(SpecError::Validation(format!(
@@ -563,12 +639,10 @@ impl HardwareSpec {
                     r.start, r.end, r.evidence, self.meta.evidence_floor
                 )));
             }
-            if r.description.trim().is_empty() {
-                return Err(SpecError::Validation(format!(
-                    "ec_write_range 0x{:04X}..=0x{:04X} has empty description",
-                    r.start, r.end
-                )));
-            }
+            validate_non_empty_clean_text(
+                &format!("ec_write_range 0x{:04X}..=0x{:04X} description", r.start, r.end),
+                &r.description,
+            )?;
             for addr in r.start..=r.end {
                 if forbidden_addrs.contains(&addr) {
                     return Err(SpecError::Validation(format!(
@@ -625,12 +699,10 @@ impl HardwareSpec {
                     rule.addr, rule.evidence, self.meta.evidence_floor
                 )));
             }
-            if rule.notes.trim().is_empty() {
-                return Err(SpecError::Validation(format!(
-                    "ec_rmw_rule for 0x{:04X} has empty notes",
-                    rule.addr
-                )));
-            }
+            validate_non_empty_clean_text(
+                &format!("ec_rmw_rule for 0x{:04X} notes", rule.addr),
+                &rule.notes,
+            )?;
         }
 
         // Validate safe auto-fan reset rules.
@@ -668,12 +740,10 @@ impl HardwareSpec {
                     rule.addr, rule.evidence, self.meta.evidence_floor
                 )));
             }
-            if rule.notes.trim().is_empty() {
-                return Err(SpecError::Validation(format!(
-                    "safe_fan_auto_rule for 0x{:04X} has empty notes",
-                    rule.addr
-                )));
-            }
+            validate_non_empty_clean_text(
+                &format!("safe_fan_auto_rule for 0x{:04X} notes", rule.addr),
+                &rule.notes,
+            )?;
         }
 
         Ok(())
@@ -716,7 +786,16 @@ impl HardwareSpec {
         let _ = writeln!(out, "deadman_claim_flag = {}", l.deadman_claim_flag);
         let _ = writeln!(out, "deadman_max_gen_jump = {}", l.deadman_max_gen_jump);
 
-        for r in &self.ec_write_ranges {
+        let mut write_ranges: Vec<_> = self.ec_write_ranges.iter().collect();
+        write_ranges.sort_by_key(|r| (r.start, r.end));
+        let mut rmw_rules: Vec<_> = self.ec_rmw_rules.iter().collect();
+        rmw_rules.sort_by_key(|r| r.addr);
+        let mut safe_auto_rules: Vec<_> = self.safe_fan_auto_rules.iter().collect();
+        safe_auto_rules.sort_by_key(|r| r.addr);
+        let mut forbidden_regs: Vec<_> = self.forbidden_registers.iter().collect();
+        forbidden_regs.sort_by_key(|f| (f.start, f.end));
+
+        for r in write_ranges {
             let _ = writeln!(out);
             let _ = writeln!(out, "[[ec_write_range]]");
             let _ = writeln!(out, "start = 0x{:04X}", r.start);
@@ -726,7 +805,7 @@ impl HardwareSpec {
             let _ = writeln!(out, "description = {}", quote_toml(&r.description));
         }
 
-        for r in &self.ec_rmw_rules {
+        for r in rmw_rules {
             let _ = writeln!(out);
             let _ = writeln!(out, "[[ec_rmw_rule]]");
             let _ = writeln!(out, "addr = 0x{:04X}", r.addr);
@@ -737,7 +816,7 @@ impl HardwareSpec {
             let _ = writeln!(out, "notes = {}", quote_toml(&r.notes));
         }
 
-        for r in &self.safe_fan_auto_rules {
+        for r in safe_auto_rules {
             let _ = writeln!(out);
             let _ = writeln!(out, "[[safe_fan_auto_rule]]");
             let _ = writeln!(out, "addr = 0x{:04X}", r.addr);
@@ -746,7 +825,7 @@ impl HardwareSpec {
             let _ = writeln!(out, "notes = {}", quote_toml(&r.notes));
         }
 
-        for f in &self.forbidden_registers {
+        for f in forbidden_regs {
             let _ = writeln!(out);
             let _ = writeln!(out, "[[forbidden_register]]");
             let _ = writeln!(out, "start = 0x{:04X}", f.start);
@@ -769,6 +848,7 @@ fn quote_toml(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push(' '),
             c => out.push(c),
         }
     }
@@ -855,7 +935,7 @@ fn parse_quoted_str(raw: &str, line: usize) -> Result<String, SpecError> {
                 line,
                 message: "unescaped `\"` inside string".to_string(),
             });
-        } else if ch != '\t' && ch.is_ascii_control() {
+        } else if ch != '\t' && ch.is_control() {
             return Err(SpecError::Parse {
                 line,
                 message: format!(

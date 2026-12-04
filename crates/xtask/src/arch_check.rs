@@ -1726,6 +1726,9 @@ fn preprocess_rust_source(content: &str, strip_cfg_test: bool, mask_strings: boo
 
         if b == b'}' {
             let was_in_cfg = strip_cfg_test && in_cfg_test;
+            if strip_cfg_test && pending_cfg_test && !in_cfg_test && brace_depth == pending_depth {
+                pending_cfg_test = false;
+            }
             brace_depth = brace_depth.saturating_sub(1);
             if strip_cfg_test && in_cfg_test && brace_depth <= cfg_test_depth {
                 in_cfg_test = false;
@@ -1747,7 +1750,7 @@ fn preprocess_rust_source(content: &str, strip_cfg_test: bool, mask_strings: boo
             _ => {}
         }
 
-        if b == b';'
+        if (b == b';' || b == b',')
             && strip_cfg_test
             && pending_cfg_test
             && !in_cfg_test
@@ -1841,6 +1844,19 @@ pub fn check_safety_contract_isolation(repo_root: &Path) -> Phase2GateReport {
             Ok(src) => {
                 let code_only = preprocess_rust_source(&src, false, true);
                 let with_strings = preprocess_rust_source(&src, false, false);
+                let unescaped_all = unescape_rust_string_body(&with_strings);
+                for forbidden_path in [
+                    "specs/hardware",
+                    "crates/ucc-hardware",
+                    "kernel/uwcc-rs",
+                    "tools/ucc-spec-gen",
+                ] {
+                    if unescaped_all.contains(forbidden_path) {
+                        violations.push(format!(
+                            "{rel}: forbidden epistemic path reference `{forbidden_path}` (detected in unescaped source)"
+                        ));
+                    }
+                }
                 for (idx, (code, raw_code)) in
                     code_only.lines().zip(with_strings.lines()).enumerate()
                 {
@@ -1854,20 +1870,17 @@ pub fn check_safety_contract_isolation(repo_root: &Path) -> Phase2GateReport {
                             ));
                         }
                     }
-                    for forbidden_path in [
-                        "specs/hardware",
-                        "crates/ucc-hardware",
-                        "kernel/uwcc-rs",
-                        "tools/ucc-spec-gen",
-                    ] {
-                        if raw_code.contains(forbidden_path) {
-                            violations.push(format!(
-                                "{}:{}: forbidden epistemic path reference `{}`",
-                                rel,
-                                idx + 1,
-                                forbidden_path
-                            ));
-                        }
+                    if (code_contains_ident(code, "include")
+                        || code_contains_ident(code, "include_str")
+                        || code_contains_ident(code, "include_bytes")
+                        || code.contains("#[path"))
+                        && (code_contains_ident(code, "concat") || raw_code.contains("../.."))
+                    {
+                        violations.push(format!(
+                            "{}:{}: forbidden dynamic or parent-traversal path inclusion",
+                            rel,
+                            idx + 1
+                        ));
                     }
                 }
             }
@@ -1974,9 +1987,30 @@ pub fn check_safety_contract_manifest_content(content: &str) -> Vec<String> {
             }
             continue;
         }
-        let lhs_is_dep = split_once_outside_quotes(&line, '=')
-            .map(|(lhs, _)| key_segments_reference_deps(&split_toml_key_segments(lhs)))
-            .unwrap_or(false);
+        let split = split_once_outside_quotes(&line, '=');
+        let lhs_segs = split
+            .map(|(lhs, _)| split_toml_key_segments(lhs))
+            .unwrap_or_default();
+        let lhs_is_dep = key_segments_reference_deps(&lhs_segs);
+        let lhs_is_target_path_or_build = lhs_segs
+            .last()
+            .is_some_and(|k| k == "path" || k == "build");
+        if lhs_is_target_path_or_build {
+            if let Some((_, rhs)) = split {
+                let rhs_clean = rhs.trim();
+                if rhs_clean.contains("..")
+                    || rhs_clean.contains("specs/hardware")
+                    || rhs_clean.contains("crates/ucc-hardware")
+                    || rhs_clean.contains("kernel/uwcc-rs")
+                    || rhs_clean.contains("tools/ucc-spec-gen")
+                {
+                    violations.push(format!(
+                        "{}:{}: forbidden external `path`/`build` target `{}`",
+                        SAFETY_CONTRACT_MANIFEST_REL_PATH, line_no, line
+                    ));
+                }
+            }
+        }
         if !in_deps_section && !lhs_is_dep {
             continue;
         }
@@ -2383,20 +2417,48 @@ fn scan_safety_contract_source(
             continue;
         }
 
-        let mut colon_pos = after_ident;
-        while colon_pos < mbytes.len() && mbytes[colon_pos].is_ascii_whitespace() {
-            colon_pos += 1;
+        let mut next_pos = after_ident;
+        while next_pos < mbytes.len() && mbytes[next_pos].is_ascii_whitespace() {
+            next_pos += 1;
         }
-        if colon_pos >= mbytes.len() || mbytes[colon_pos] != b':' {
+        if next_pos >= mbytes.len() {
             continue;
         }
-        if colon_pos + 1 < mbytes.len() && mbytes[colon_pos + 1] == b':' {
+        let line_no = prod_masked[..abs].bytes().filter(|&b| b == b'\n').count() + 1;
+        // Catch struct-literal field-init shorthand (`SafetyInvariant { ..., citation, }` or `citation }`).
+        if mbytes[next_pos] == b',' || mbytes[next_pos] == b'}' {
+            let prefix = prod_masked[..abs].trim_end();
+            let preceded_by_field_sep = prefix.ends_with(',') || prefix.ends_with('{');
+            let in_invariant_lit = prefix
+                .rfind("SafetyInvariant")
+                .is_some_and(|pos| {
+                    let between = &prefix[pos..];
+                    between.contains('{') && !between.contains('}')
+                });
+            if preceded_by_field_sep && in_invariant_lit {
+                citation_count += 1;
+                violations.push(format!(
+                    "{rel_path}:{line_no}: non-literal field-init shorthand for `citation`"
+                ));
+            }
+            continue;
+        }
+        if mbytes[next_pos] != b':' {
+            continue;
+        }
+        if next_pos + 1 < mbytes.len() && mbytes[next_pos + 1] == b':' {
             continue;
         }
 
-        let line_no = prod_masked[..abs].bytes().filter(|&b| b == b'\n').count() + 1;
-        let rhs = prod[colon_pos + 1..].trim_start();
-        if is_citation_type_annotation(rhs) {
+        let rhs = prod[next_pos + 1..].trim_start();
+        let prefix = prod_masked[..abs].trim_end();
+        let in_invariant_lit = prefix
+            .rfind("SafetyInvariant")
+            .is_some_and(|pos| {
+                let between = &prefix[pos..];
+                between.contains('{') && !between.contains('}') && !prefix[..pos].trim_end().ends_with("struct")
+            });
+        if !in_invariant_lit && is_citation_type_annotation(rhs) {
             continue;
         }
 
@@ -2417,12 +2479,6 @@ fn scan_safety_contract_source(
     }
 
     (has_safety_source, has_safety_invariant, citation_count)
-}
-
-fn extract_field_rhs<'a>(trimmed: &'a str, field: &str) -> Option<&'a str> {
-    let rest = trimmed.strip_prefix(field)?;
-    let rest = rest.trim_start().strip_prefix(':')?;
-    Some(rest.trim())
 }
 
 /// Compares expected generated `validation_gen.rs` bytes against actual file bytes (zero-diff).
@@ -2761,13 +2817,34 @@ fn tighten_bounds_from_safety_contract(
 
 fn parse_all_rust_field_u64(prod_content: &str, field_name: &str) -> Vec<u64> {
     let mut vals = Vec::new();
-    for raw in prod_content.lines() {
-        let code = raw.trim();
-        if let Some(rhs) = extract_field_rhs(code, field_name) {
-            let lit = rhs.trim_end_matches(',').trim();
-            if let Some(v) = parse_rust_u64_literal(lit) {
-                vals.push(v);
-            }
+    let bytes = prod_content.as_bytes();
+    let mut search_pos = 0usize;
+    while let Some(rel) = prod_content[search_pos..].find(field_name) {
+        let abs = search_pos + rel;
+        let after = abs + field_name.len();
+        search_pos = after;
+        let left_ok = abs == 0 || !is_ident_continue(bytes[abs - 1]);
+        let right_ok = after == bytes.len() || !is_ident_continue(bytes[after]);
+        if !left_ok || !right_ok {
+            continue;
+        }
+        let mut colon = after;
+        while colon < bytes.len() && bytes[colon].is_ascii_whitespace() {
+            colon += 1;
+        }
+        if colon >= bytes.len() || bytes[colon] != b':' {
+            continue;
+        }
+        if colon + 1 < bytes.len() && bytes[colon + 1] == b':' {
+            continue;
+        }
+        let rest = prod_content[colon + 1..].trim_start();
+        let tok_end = rest
+            .find(|c: char| c == ',' || c == '}' || c == ';' || c == ')' || c.is_whitespace())
+            .unwrap_or(rest.len());
+        let lit = rest[..tok_end].trim();
+        if let Some(v) = parse_rust_u64_literal(lit) {
+            vals.push(v);
         }
     }
     vals
@@ -2780,23 +2857,10 @@ fn extract_top_level_fn_bodies<'a>(
     let bytes = prod_content.as_bytes();
     let len = bytes.len();
     let mut bodies = Vec::new();
-    let mut brace_depth = 0usize;
     let mut i = 0usize;
 
     while i < len {
-        if bytes[i] == b'{' {
-            brace_depth += 1;
-            i += 1;
-            continue;
-        }
-        if bytes[i] == b'}' {
-            brace_depth = brace_depth.saturating_sub(1);
-            i += 1;
-            continue;
-        }
-
-        if brace_depth == 0
-            && i + 2 < len
+        if i + 2 < len
             && bytes[i] == b'f'
             && bytes[i + 1] == b'n'
             && bytes[i + 2].is_ascii_whitespace()
@@ -3002,6 +3066,15 @@ pub fn validate_kernel_validation_source(
     let mut violations = Vec::new();
     let prod = preprocess_rust_source(content, true, true);
 
+    // Reject non-test `#[cfg(...)]` attributes in safety validation modules to block dead-code decoys
+    // such as `#[cfg(any())] const UWCC_PWBT_MAX_WATTS: u32 = 2400;`.
+    let prod_compact: String = prod.chars().filter(|c| !c.is_whitespace()).collect();
+    if prod_compact.contains("#[cfg(") || prod_compact.contains("#![cfg(") {
+        violations.push(format!(
+            "{rel_path}: non-test `#[cfg(...)]` attribute is forbidden in kernel safety validation module"
+        ));
+    }
+
     let mut extracted_vals = std::collections::BTreeMap::<&str, u64>::new();
 
     let upper_checks = [
@@ -3124,23 +3197,11 @@ fn parse_unique_rust_const_u64(
 ) -> Result<Option<u64>, String> {
     let bytes = prod_content.as_bytes();
     let len = bytes.len();
-    let mut brace_depth = 0usize;
     let mut found: Option<u64> = None;
     let mut i = 0usize;
 
     while i < len {
-        if bytes[i] == b'{' {
-            brace_depth += 1;
-            i += 1;
-            continue;
-        }
-        if bytes[i] == b'}' {
-            brace_depth = brace_depth.saturating_sub(1);
-            i += 1;
-            continue;
-        }
-        if brace_depth == 0
-            && i + 5 < len
+        if i + 5 < len
             && &bytes[i..i + 5] == b"const"
             && bytes[i + 5].is_ascii_whitespace()
             && (i == 0 || !is_ident_continue(bytes[i - 1]))
@@ -4009,5 +4070,64 @@ pub fn f() {
             bad_gen.iter().any(|m| m.contains(VALIDATION_GEN_REL_PATH) && m.contains("UWCC_FAN_DUTY_MAX_RAW")),
             "relaxed validation_gen.rs must fail Gate 4: {bad_gen:?}"
         );
+
+        // Round-2 P0-1 regression: #[cfg(test)] on comma-delimited enum variant must not mask subsequent prod code.
+        let mut p0_1_v = Vec::new();
+        scan_safety_contract_source(
+            "lib.rs",
+            r#"pub enum SafetySource { PhysicalLimit, #[cfg(test)] Dummy, FirmwareDisassembly }
+pub const BAD: SafetyInvariant = SafetyInvariant { source: SafetySource::FirmwareDisassembly, citation: "" };
+"#,
+            &mut p0_1_v,
+        );
+        assert!(
+            p0_1_v.iter().any(|m| m.contains("FirmwareDisassembly"))
+                && p0_1_v.iter().any(|m| m.contains("empty `citation`")),
+            "enum #[cfg(test)] variant must not leak into prod code: {p0_1_v:?}"
+        );
+
+        // Round-2 P0-2 regression: #[cfg(any())] decoy + nested mod re-export must fail Gate 4.
+        let decoy = format!(
+            "#[cfg(any())]\n{}\nmod inner {{ pub(crate) const UWCC_PWBT_MAX_WATTS: u32 = 99_999; }}\n",
+            live_gen
+        );
+        let bad_decoy = validate_kernel_validation_source(
+            VALIDATION_GEN_REL_PATH,
+            "ec_write_clear_mask_gen",
+            &decoy,
+            KernelSafetyBounds::default(),
+        );
+        assert!(
+            bad_decoy.iter().any(|m| m.contains("#[cfg(...)]")),
+            "#[cfg(any())] decoy must fail Gate 4: {bad_decoy:?}"
+        );
+
+        // Round-2 P1-7 regression: [lib] path / [package] build outside deps must fail Gate 1.
+        let v_lib = check_safety_contract_manifest_content(
+            r#"[package]
+name = "ucc-safety-contract"
+build = "../../crates/ucc-hardware/build.rs"
+[lib]
+path = "../../crates/ucc-hardware/src/lib.rs"
+"#,
+        );
+        assert!(v_lib.len() >= 2, "external build/lib path must fail Gate 1: {v_lib:?}");
+
+        // Round-2 P1-8 regression: field-init shorthand and local named `str` must fail Gate 2.
+        let mut p1_8_v = Vec::new();
+        scan_safety_contract_source(
+            "lib.rs",
+            r#"pub fn f() { let citation = ""; let str = ""; let _ = SafetyInvariant { source: SafetySource::PhysicalLimit, citation }; let _ = SafetyInvariant { source: SafetySource::PhysicalLimit, citation: str, }; }
+"#,
+            &mut p1_8_v,
+        );
+        assert_eq!(p1_8_v.len(), 2, "shorthand and local `str` must fail Gate 2: {p1_8_v:?}");
+
+        // Round-2 P2-18 regression: single-line struct literal for deadman bounds must be parsed.
+        let vals = parse_all_rust_field_u64(
+            "const L: SafetyLimits = SafetyLimits { deadman_min_ms: 8_000, deadman_max_ms: 20_000 };",
+            "deadman_min_ms",
+        );
+        assert_eq!(vals, vec![8_000]);
     }
 }

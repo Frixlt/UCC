@@ -221,21 +221,38 @@ fn exhaustive_parity_between_validation_gen_and_kernel_validation() {
             kernel_validation::is_manual_fan_ec_addr(addr),
             "manual_fan_ec_addr mismatch at 0x{addr:04X}"
         );
-        let gen_zero = kernel_validation_gen::is_safe_fan_auto_write_gen(addr, 0);
-        let hand_zero = kernel_validation::is_safe_fan_auto_write(addr, 0);
-        assert_eq!(
-            gen_zero, hand_zero,
-            "safe_fan_auto_write(0) mismatch at 0x{addr:04X}"
-        );
-        if gen_zero || hand_zero {
-            for val in 0u8..=u8::MAX {
-                assert_eq!(
-                    kernel_validation_gen::is_safe_fan_auto_write_gen(addr, val),
-                    kernel_validation::is_safe_fan_auto_write(addr, val),
-                    "safe_fan_auto_write mismatch at addr=0x{addr:04X}, val=0x{val:02X}"
-                );
-            }
+        for val in 0u8..=u8::MAX {
+            assert_eq!(
+                kernel_validation_gen::is_safe_fan_auto_write_gen(addr, val),
+                kernel_validation::is_safe_fan_auto_write(addr, val),
+                "safe_fan_auto_write mismatch at addr=0x{addr:04X}, val=0x{val:02X}"
+            );
         }
+    }
+}
+
+struct TempDirGuard(std::path::PathBuf);
+impl TempDirGuard {
+    fn new(tag: &str) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "ucc_spec_gen_{tag}_{}_{}",
+            std::process::id(),
+            id
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -245,35 +262,50 @@ fn zero_diff_check_fails_closed_on_drift_missing_and_corrupt_spec() {
         write_generated_files, DEFAULT_DOC_OUT_REL, DEFAULT_VALIDATION_GEN_REL,
     };
 
-    let tmp_root = std::env::temp_dir().join(format!(
-        "ucc_spec_gen_test_{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&tmp_root);
+    let tmp_guard = TempDirGuard::new("zero_diff");
+    let tmp_root = tmp_guard.path();
     let spec_dst = tmp_root.join(DEFAULT_SPEC_REL);
     std::fs::create_dir_all(spec_dst.parent().expect("parent")).expect("create spec dir");
     let live_spec = std::fs::read_to_string(repo_root().join(DEFAULT_SPEC_REL)).expect("read live spec");
     std::fs::write(&spec_dst, &live_spec).expect("write temp spec");
 
-    // 1. Fresh temp repo root succeeds (verifies val_path parent creation + zero-diff OK).
-    write_generated_files(&tmp_root).expect("write_generated_files into fresh temp root");
-    check_zero_diff(&tmp_root).expect("freshly generated files must pass zero-diff");
+    // 1. Fresh temp repo root succeeds (verifies atomic write + zero-diff OK).
+    write_generated_files(tmp_root).expect("write_generated_files into fresh temp root");
+    check_zero_diff(tmp_root).expect("freshly generated files must pass zero-diff");
 
-    // 2. 1-byte drift in validation_gen.rs is caught.
+    // 2. 1-byte drift in validation_gen.rs and N133MRO62_GEN.md is caught with line/byte info.
     let val_path = tmp_root.join(DEFAULT_VALIDATION_GEN_REL);
     let orig_val = std::fs::read_to_string(&val_path).expect("read val_gen");
     std::fs::write(&val_path, format!("{orig_val} ")).expect("drift val_gen");
-    let diffs = check_zero_diff(&tmp_root).expect_err("drift in validation_gen.rs must fail");
+    let diffs = check_zero_diff(tmp_root).expect_err("drift in validation_gen.rs must fail");
+    assert!(diffs
+        .iter()
+        .any(|d| d.path == DEFAULT_VALIDATION_GEN_REL && d.reason.contains("byte")));
+    std::fs::remove_file(&val_path).expect("remove val_gen");
+    let diffs = check_zero_diff(tmp_root).expect_err("missing validation_gen.rs must fail");
     assert!(diffs.iter().any(|d| d.path == DEFAULT_VALIDATION_GEN_REL));
     std::fs::write(&val_path, &orig_val).expect("restore val_gen");
 
-    // 3. Missing doc file is caught.
+    // 3. Drifted and missing doc file are caught.
     let doc_path = tmp_root.join(DEFAULT_DOC_OUT_REL);
-    std::fs::remove_file(&doc_path).expect("remove doc");
-    let diffs = check_zero_diff(&tmp_root).expect_err("missing doc must fail");
+    let orig_doc = std::fs::read_to_string(&doc_path).expect("read doc");
+    std::fs::write(&doc_path, format!("{orig_doc} ")).expect("drift doc");
+    let diffs = check_zero_diff(tmp_root).expect_err("drifted doc must fail");
     assert!(diffs.iter().any(|d| d.path == DEFAULT_DOC_OUT_REL));
+    std::fs::remove_file(&doc_path).expect("remove doc");
+    let diffs = check_zero_diff(tmp_root).expect_err("missing doc must fail");
+    assert!(diffs.iter().any(|d| d.path == DEFAULT_DOC_OUT_REL));
+    std::fs::write(&doc_path, &orig_doc).expect("restore doc");
 
-    // 4. Malformed integer literals fail closed (incl. leading zeros, 0X, UTF-8).
+    // 4. Corrupt and missing spec file fail closed via check_zero_diff.
+    std::fs::write(&spec_dst, "not valid toml\n").expect("corrupt spec");
+    let diffs = check_zero_diff(tmp_root).expect_err("corrupt spec must fail");
+    assert!(diffs.iter().any(|d| d.path == DEFAULT_SPEC_REL));
+    std::fs::remove_file(&spec_dst).expect("remove spec");
+    let diffs = check_zero_diff(tmp_root).expect_err("missing spec must fail");
+    assert!(diffs.iter().any(|d| d.path == DEFAULT_SPEC_REL));
+
+    // 5. Malformed integer literals fail closed (incl. leading zeros, 0X, UTF-8).
     for bad_int in [
         "0x+10", "0_x_10", "_100_", "1__0", "+200", "010", "00", "0_1", "0X10", "10\u{20AC}",
     ] {
@@ -284,13 +316,30 @@ fn zero_diff_check_fails_closed_on_drift_missing_and_corrupt_spec() {
         );
     }
 
-    // 5. Bare CR and raw TOML-forbidden control characters fail closed.
+    // 6. Bare CR, raw ASCII/C1 control chars, Unicode syntax whitespace, and invalid [limits] fail closed.
     let bare_cr = live_spec.replace("schema_version = \"1.0.0\"", "schema_version = \"1.0.0\"\r# bare cr");
     assert!(parse_hardware_spec(&bare_cr).is_err(), "bare CR must be rejected");
     let raw_ctrl = live_spec.replace("IT5571", "IT55\u{0007}71");
     assert!(parse_hardware_spec(&raw_ctrl).is_err(), "raw control char must be rejected");
-
-    let _ = std::fs::remove_dir_all(&tmp_root);
+    let c1_ctrl = live_spec.replace("IT5571", "IT55\u{0085}71");
+    assert!(parse_hardware_spec(&c1_ctrl).is_err(), "C1 control char must be rejected");
+    let nbsp_ws = live_spec.replace("vendor = ", "vendor\u{00A0}= ");
+    assert!(parse_hardware_spec(&nbsp_ws).is_err(), "Unicode whitespace must be rejected");
+    for (needle, replacement) in [
+        ("deadman_max_gen_jump = 1000000", "deadman_max_gen_jump = 0"),
+        ("deadman_claim_flag = 1", "deadman_claim_flag = 0"),
+        ("deadman_claim_flag = 1", "deadman_claim_flag = 3"),
+        ("gpu_power_op_dynamic_boost = 2", "gpu_power_op_dynamic_boost = 1"),
+        ("pwup_max_level = 7", "pwup_max_level = 0"),
+        ("pwbt_max_eighth_watts = 2400", "pwbt_max_eighth_watts = 0"),
+        ("pwdb_max_eighth_watts = 800", "pwdb_max_eighth_watts = 0"),
+    ] {
+        let bad = live_spec.replace(needle, replacement);
+        assert!(
+            parse_hardware_spec(&bad).is_err(),
+            "invalid limit `{replacement}` must be rejected"
+        );
+    }
 }
 
 #[test]
@@ -328,13 +377,35 @@ fn codegen_sanitizes_bidi_markdown_and_sorts_unsorted_spec() {
 #[test]
 fn cli_rejects_duplicate_conflicting_and_malformed_flags() {
     let bin = env!("CARGO_BIN_EXE_ucc-spec-gen");
+    // --help and -h succeed with usage output.
+    for help_flag in ["--help", "-h"] {
+        let out = std::process::Command::new(bin)
+            .arg(help_flag)
+            .output()
+            .expect("spawn ucc-spec-gen --help");
+        assert!(out.status.success(), "{help_flag} must exit 0");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("Usage: ucc-spec-gen"));
+    }
+
+    // --repo-root=<PATH> succeeds on live repo.
+    let eq_arg = format!("--repo-root={}", repo_root().display());
+    let out = std::process::Command::new(bin)
+        .args(["--check", &eq_arg])
+        .output()
+        .expect("spawn ucc-spec-gen --repo-root=...");
+    assert!(out.status.success(), "--repo-root=<PATH> must succeed");
+
     for bad_args in [
         &["--check", "--write"][..],
+        &["--write", "--check"][..],
         &["--check", "--check"][..],
         &["--write", "--write"][..],
         &["--repo-root", ".", "--repo-root", "."][..],
+        &["--repo-root"][..],
         &["--repo-root", ""][..],
+        &["--repo-root="][..],
         &["--repo-root", "--write"][..],
+        &["--unknown"][..],
     ] {
         let out = std::process::Command::new(bin)
             .args(bad_args)

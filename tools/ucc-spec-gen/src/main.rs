@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 use std::env;
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -24,28 +25,72 @@ fn default_repo_root() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+fn print_usage() {
+    println!(
+        "Usage: ucc-spec-gen [--check | --write] [--repo-root <PATH> | --repo-root=<PATH>]"
+    );
+    println!("  --check              Verify generated files match SSOT HardwareSpec (default)");
+    println!("  --write              Regenerate validation_gen.rs and N133MRO62_GEN.md");
+    println!("  --repo-root <PATH>   Repository root directory (supports --repo-root=<PATH>)");
+    println!("  -h, --help           Show this help message");
+}
+
+fn strip_repo_root_eq(arg: &OsString) -> Option<OsString> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let bytes = arg.as_bytes();
+        bytes
+            .strip_prefix(b"--repo-root=")
+            .map(|rest| OsString::from_vec(rest.to_vec()))
+    }
+    #[cfg(not(unix))]
+    {
+        arg.to_str()
+            .and_then(|s| s.strip_prefix("--repo-root="))
+            .map(OsString::from)
+    }
+}
+
 fn main() -> ExitCode {
-    let mut args = env::args().skip(1);
+    let mut args = env::args_os().skip(1);
     let mut repo_root: Option<PathBuf> = None;
     let mut mode: Option<Mode> = None;
 
     while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--check" => {
+        if let Some(val) = strip_repo_root_eq(&arg) {
+            if repo_root.is_some() {
+                eprintln!("ucc-spec-gen: duplicate `--repo-root` flag");
+                return ExitCode::FAILURE;
+            }
+            if val.is_empty() {
+                eprintln!("ucc-spec-gen: --repo-root= requires a non-empty path");
+                return ExitCode::FAILURE;
+            }
+            repo_root = Some(PathBuf::from(val));
+            continue;
+        }
+
+        match arg.to_str() {
+            Some("-h" | "--help") => {
+                print_usage();
+                return ExitCode::SUCCESS;
+            }
+            Some("--check") => {
                 if mode.is_some() {
                     eprintln!("ucc-spec-gen: duplicate or conflicting mode flag `--check`");
                     return ExitCode::FAILURE;
                 }
                 mode = Some(Mode::Check);
             }
-            "--write" => {
+            Some("--write") => {
                 if mode.is_some() {
                     eprintln!("ucc-spec-gen: duplicate or conflicting mode flag `--write`");
                     return ExitCode::FAILURE;
                 }
                 mode = Some(Mode::Write);
             }
-            "--repo-root" => {
+            Some("--repo-root") => {
                 if repo_root.is_some() {
                     eprintln!("ucc-spec-gen: duplicate `--repo-root` flag");
                     return ExitCode::FAILURE;
@@ -54,15 +99,19 @@ fn main() -> ExitCode {
                     eprintln!("ucc-spec-gen: --repo-root requires a path argument");
                     return ExitCode::FAILURE;
                 };
-                if path.is_empty() || path.starts_with('-') {
-                    eprintln!("ucc-spec-gen: invalid --repo-root path `{path}`");
+                if path.is_empty() || path.to_str().is_some_and(|s| s.starts_with('-')) {
+                    eprintln!(
+                        "ucc-spec-gen: invalid --repo-root path `{}` (use --repo-root=<PATH> for leading `-`)",
+                        path.to_string_lossy()
+                    );
                     return ExitCode::FAILURE;
                 }
                 repo_root = Some(PathBuf::from(path));
             }
-            other => {
+            _ => {
                 eprintln!(
-                    "ucc-spec-gen: unknown argument `{other}` (expected --check | --write | --repo-root <PATH>)"
+                    "ucc-spec-gen: unknown argument `{}` (expected --check | --write | --repo-root <PATH> | --help)",
+                    arg.to_string_lossy()
                 );
                 return ExitCode::FAILURE;
             }

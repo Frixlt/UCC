@@ -371,6 +371,12 @@ evidence = "E6"
 reason = "Read-only GPU temperature sensor"
 
 [[forbidden_register]]
+start = 0x0454
+end = 0x0454
+evidence = "E6"
+reason = "Read-only EC firmware version high byte (UWCC_EC_REG_EC_VER_HI)"
+
+[[forbidden_register]]
 start = 0x0464
 end = 0x0465
 evidence = "E6"
@@ -383,6 +389,12 @@ evidence = "E6"
 reason = "Read-only GPU fan tachometer RPM registers"
 
 [[forbidden_register]]
+start = 0x047D
+end = 0x047D
+evidence = "E6"
+reason = "Read-only EC firmware version low byte (UWCC_EC_REG_EC_VER_LO)"
+
+[[forbidden_register]]
 start = 0x0740
 end = 0x0740
 evidence = "E6"
@@ -393,6 +405,12 @@ start = 0x0753
 end = 0x0753
 evidence = "E6"
 reason = "Dangerous VRM limit register"
+
+[[forbidden_register]]
+start = 0x0759
+end = 0x075A
+evidence = "E6"
+reason = "Dangerous direct fan PWM override bypassing thermal curve"
 
 [[forbidden_register]]
 start = 0x075B
@@ -437,10 +455,34 @@ evidence = "E6"
 reason = "Dangerous N133MRO62 EC reset/control register"
 
 [[forbidden_register]]
+start = 0x0781
+end = 0x0781
+evidence = "E6"
+reason = "Dangerous N133MRO62 ecBypassLimits power and fan override register"
+
+[[forbidden_register]]
 start = 0x07A4
 end = 0x07A5
 evidence = "E6"
 reason = "Dangerous RO BIOS (0x07A4) and OEM_3 (0x07A5) registers"
+
+[[forbidden_register]]
+start = 0x07C3
+end = 0x07C3
+evidence = "E6"
+reason = "Read-only OEM and platform brand identifier"
+
+[[forbidden_register]]
+start = 0x07F4
+end = 0x07F6
+evidence = "E6"
+reason = "Dangerous N133MRO62 storage drain and charge hold timer/target registers"
+
+[[forbidden_register]]
+start = 0x07F8
+end = 0x07F8
+evidence = "E6"
+reason = "Dangerous N133MRO62 direct PWM5 override register"
 
 [[forbidden_register]]
 start = 0x07FD
@@ -452,10 +494,16 @@ reason = "Dangerous N133MRO62 EC flash/reset magic registers"
 start = 0x0800
 end = 0x0AFF
 evidence = "E6"
-reason = "Dangerous N133MRO62 Keil overlay and I2C TX/RX buffer region"
+reason = "Dangerous N133MRO62 internal EC XRAM (PL1/PL2 rails, SMBus/WMI FIFO, Keil C51 overlay)"
+
+[[forbidden_register]]
+start = 0x0DFF
+end = 0x0DFF
+evidence = "E6"
+reason = "Dangerous N133MRO62 OEM configuration flash-commit trigger"
 
 [[forbidden_register]]
 start = 0x0F60
 end = 0x0FA0
 evidence = "E6"
-reason = "Dangerous N133MRO62 direct PWM/calibration region outside RamFan table"
+reason = "Dangerous N133MRO62 EC I2C Master TX/RX buffer and slave address region"

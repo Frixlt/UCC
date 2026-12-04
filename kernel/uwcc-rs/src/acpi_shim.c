@@ -88,6 +88,7 @@
 #define UWCC_EC_REG_PWM1         0x075BU
 #define UWCC_EC_REG_PWM2         0x075CU
 #define UWCC_EC_PWM_MAX_RAW      200U
+#define UWCC_DEADMAN_MAX_GEN_JUMP	1000000ULL
 
 #define UWCC_EC_MAX_RETRIES     3U
 #define UWCC_HWMON_CACHE_TTL_MS 350U
@@ -433,7 +434,7 @@ static int uwcc_ec_rmw_locked(u16 addr, u8 write_mask, u8 force_clear_mask, u8 v
 
 	if (write_mask == 0U && force_clear_mask == 0U)
 		return -EACCES;
-	if ((addr == 0x1804U || addr == 0x1809U) && val > 200U)
+	if ((addr == 0x1804U || addr == 0x1809U) && val > UWCC_EC_PWM_MAX_RAW)
 		return -EINVAL;
 
 	if ((u8)(write_mask | force_clear_mask) == 0xFFU) {
@@ -1005,7 +1006,7 @@ static int uwcc_deadman_ioctl_heartbeat(struct uwcc_file_ctx *ctx,
 			}
 		} else if (hb->owner_generation <= uwcc_deadman.owner_generation) {
 			ret = -ESTALE;
-		} else if ((hb->owner_generation - uwcc_deadman.owner_generation) > 1000000ULL) {
+		} else if ((hb->owner_generation - uwcc_deadman.owner_generation) > UWCC_DEADMAN_MAX_GEN_JUMP) {
 			/* Prevent single-call generation exhaustion DoS (U64_MAX - 1). */
 			ret = -EINVAL;
 		} else {
