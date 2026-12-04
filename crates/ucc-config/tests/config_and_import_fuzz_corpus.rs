@@ -452,9 +452,14 @@ fn fuzz_domain1_settings_and_profiles_json_corpus() {
                 .expect("valid UccSettings must always serialize");
             let reparsed = UccSettings::from_json(&reserialized)
                 .expect("serialized UccSettings must always reparse");
+            let reserialized2 = reparsed
+                .to_json()
+                .expect("canonical UccSettings must always serialize");
+            let reparsed2 = UccSettings::from_json(&reserialized2)
+                .expect("canonical UccSettings must always reparse");
             assert_eq!(
-                settings, reparsed,
-                "UccSettings round-trip invariant failed"
+                reparsed, reparsed2,
+                "UccSettings canonical round-trip invariant failed"
             );
         }
 

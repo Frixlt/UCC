@@ -424,11 +424,26 @@ impl UccdFacade {
     }
 }
 
+/// Extracts the stable principal quota key from a transport caller string.
+///
+/// Windows Named Pipe principals carry per-connection suffixes
+/// (`{role}:sid:{sid}:pid:{pid}:conn:{id}` or `{role}:pid:{pid}:conn:{id}`) so
+/// `SessionBound` EOF revocation remains scoped to a single connection. Stripping
+/// the ephemeral `:pid:`/`:conn:` suffix for `quota_key` ensures per-principal
+/// lease quotas and `ExplicitOrProfileBound` lease ownership persist across
+/// reconnects from the same user SID.
+fn stable_quota_key(caller: &str) -> &str {
+    let base = caller
+        .split_once(":pid:")
+        .map_or(caller, |(prefix, _)| prefix);
+    base.split_once(":conn:").map_or(base, |(prefix, _)| prefix)
+}
+
 fn build_caller_principal(caller: &str, uid: Option<u32>) -> CallerPrincipal {
     match uid {
         Some(u) => CallerPrincipal::unix_uid(u, Some(caller.to_string())),
         None => CallerPrincipal {
-            quota_key: caller.to_string(),
+            quota_key: stable_quota_key(caller).to_string(),
             uid: None,
             pid: None,
             transport_id: Some(caller.to_string()),

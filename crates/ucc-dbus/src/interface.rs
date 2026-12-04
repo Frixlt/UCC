@@ -4021,11 +4021,11 @@ macro_rules! impl_uccd_methods {
                 };
                 if acquires_session_bound && !sender_is_alive(conn, sender_str).await {
                     let cleanup_sender = sender_str.to_owned();
-                    let _ = self
-                        .offload_try(OffloadLane::Misc, None, move |b| {
-                            b.on_client_disconnected(&cleanup_sender);
-                        })
-                        .await;
+                    let backend = Arc::clone(&self.backend);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        backend.on_client_disconnected(&cleanup_sender);
+                    })
+                    .await;
                     return reject_json(ucc_contracts::ActionError::non_retryable(
                         ucc_contracts::ActionErrorCode::ValidationError,
                         "D-Bus caller disconnected during SessionBound lease acquisition",

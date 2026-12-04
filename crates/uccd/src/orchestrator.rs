@@ -2151,8 +2151,6 @@ async fn run_logind_monitor_session(
                             run_detached_blocking("uccd-resume-hw", move || {
                                 if let Some(_g) = b.enter_worker_hw_op() {
                                     b.on_system_resume_epoch(epoch);
-                                    b.refresh_nvml_power_telemetry_if_cleared();
-                                    b.reconcile_power_state(true);
                                 }
                             }),
                         );

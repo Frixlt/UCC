@@ -426,3 +426,96 @@ fn m16_facade_suspend_resume_shutdown_and_peer_temp_profile_restore() {
         serde_json::from_str(&backend.get_diagnostics_json()).unwrap();
     assert_eq!(diag_stop.lifecycle, LifecycleState::Stopped);
 }
+
+#[test]
+fn windows_named_pipe_quota_and_explicit_lease_ownership_survive_reconnect() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let backend = build_backend(tmp.path());
+    backend.activate_hardware();
+
+    let conn1 = "IU:sid:S-1-5-21-1000:pid:4001:conn:1";
+    let conn2 = "IU:sid:S-1-5-21-1000:pid:4002:conn:2";
+
+    // Acquire an ExplicitOrProfileBound lease on conn1.
+    let explicit_req = serde_json::to_string(&ActionRequest {
+        id: ActionId::new("core.profile.set_temp"),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: Some("win-explicit-1".to_string()),
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ActionPayload::Core(CoreCommand::SetTempProfile {
+            profile_id: "performance".to_string(),
+        }),
+        lease: Some(LeaseSpec {
+            scope: LeaseScope::ExplicitOrProfileBound,
+            ttl_ms: Some(30_000),
+        }),
+    })
+    .unwrap();
+    let out1 =
+        backend.execute_action_json(&explicit_req, conn1, None, PrivilegeLevel::Control, true);
+    let dto1: ExecuteActionResponseDto = serde_json::from_str(&out1).unwrap();
+    assert!(
+        matches!(dto1.outcome, ActionOutcome::Applied { .. }),
+        "expected Applied for explicit lease, got {dto1:?}"
+    );
+
+    // Acquire a SessionBound lease on conn1 as well.
+    let session_req = serde_json::to_string(&ActionRequest {
+        id: ActionId::new("core.profile.set_temp"),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: Some("win-session-1".to_string()),
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ActionPayload::Core(CoreCommand::SetTempProfile {
+            profile_id: "quiet".to_string(),
+        }),
+        lease: Some(LeaseSpec {
+            scope: LeaseScope::SessionBound,
+            ttl_ms: Some(30_000),
+        }),
+    })
+    .unwrap();
+    let out_s =
+        backend.execute_action_json(&session_req, conn1, None, PrivilegeLevel::Control, true);
+    let dto_s: ExecuteActionResponseDto = serde_json::from_str(&out_s).unwrap();
+    assert!(
+        matches!(dto_s.outcome, ActionOutcome::Applied { .. }),
+        "expected Applied for session lease, got {dto_s:?}"
+    );
+
+    // Disconnecting conn1 revokes its SessionBound lease but preserves the ExplicitOrProfileBound lease.
+    backend.on_client_disconnected(conn1);
+
+    // Reconnecting on conn2 with the same SID sees the unredacted ExplicitOrProfileBound lease
+    // and can release it.
+    let leases_json = backend.get_active_leases_json(conn2, None);
+    let leases_dto: GetActiveLeasesResponseDto = serde_json::from_str(&leases_json).unwrap();
+    assert_eq!(leases_dto.leases.len(), 1);
+    assert_eq!(
+        leases_dto.leases[0].scope,
+        LeaseScope::ExplicitOrProfileBound
+    );
+    assert_eq!(
+        leases_dto.leases[0].principal, "IU:sid:S-1-5-21-1000",
+        "reconnected same-SID pipe client must see its own ExplicitOrProfileBound lease unredacted"
+    );
+    let lease_id = leases_dto.leases[0].lease_id;
+
+    let rel_req = serde_json::to_string(&ActionRequest {
+        id: ActionId::new("core.lease.release"),
+        schema_version: CONTRACT_VERSION,
+        idempotency_key: None,
+        expected_revision: None,
+        deadline_ms: None,
+        payload: ActionPayload::Core(CoreCommand::ReleaseLease { lease_id }),
+        lease: None,
+    })
+    .unwrap();
+    let rel_out = backend.execute_action_json(&rel_req, conn2, None, PrivilegeLevel::Control, true);
+    let rel_dto: ExecuteActionResponseDto = serde_json::from_str(&rel_out).unwrap();
+    assert!(
+        matches!(rel_dto.outcome, ActionOutcome::Applied { .. }),
+        "reconnected Windows SID must own and release its ExplicitOrProfileBound lease: {rel_dto:?}"
+    );
+}

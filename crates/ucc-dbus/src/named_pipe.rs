@@ -775,6 +775,7 @@ mod win32 {
     const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
     const SECURITY_IDENTIFICATION_FLAG: u32 = 0x0001_0000;
     const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_USER_CLASS: u32 = 1;
     const TOKEN_IMPERSONATION_LEVEL_CLASS: u32 = 9;
     const SECURITY_IDENTIFICATION: u32 = 1;
     const WIN_INTERACTIVE_SID: u32 = 11;
@@ -966,6 +967,7 @@ mod win32 {
             security_descriptor: *mut *mut c_void,
             security_descriptor_size: *mut u32,
         ) -> i32;
+        fn ConvertSidToStringSidW(sid: *const c_void, string_sid: *mut *mut u16) -> i32;
         fn ImpersonateNamedPipeClient(h_named_pipe: *mut c_void) -> i32;
         fn RevertToSelf() -> i32;
         fn CreateWellKnownSid(
@@ -1105,14 +1107,82 @@ mod win32 {
         NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed)
     }
 
-    fn pipe_client_principal(handle: *mut c_void, role: &str) -> String {
+    #[repr(C)]
+    struct SidAndAttributes {
+        sid: *mut c_void,
+        attributes: u32,
+    }
+
+    struct LocalAllocWstr(*mut u16);
+
+    impl Drop for LocalAllocWstr {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was allocated by `ConvertSidToStringSidW` and must be freed via `LocalFree`.
+                unsafe {
+                    LocalFree(self.0.cast::<c_void>());
+                }
+            }
+        }
+    }
+
+    fn query_token_user_sid(token: *mut c_void) -> Option<String> {
+        let mut needed: u32 = 0;
+        // SAFETY: First call queries required buffer size for `TokenUser`.
+        unsafe {
+            GetTokenInformation(token, TOKEN_USER_CLASS, ptr::null_mut(), 0, &mut needed);
+        }
+        if needed == 0 || needed > 4096 {
+            return None;
+        }
+        let words = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+        let mut buf = vec![0usize; words];
+        let mut ret_len: u32 = 0;
+        // SAFETY: `buf` is pointer-aligned and at least `needed` bytes long.
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TOKEN_USER_CLASS,
+                buf.as_mut_ptr().cast::<c_void>(),
+                needed,
+                &mut ret_len,
+            )
+        };
+        if ok == 0 || (ret_len as usize) < std::mem::size_of::<SidAndAttributes>() {
+            return None;
+        }
+        // SAFETY: `TokenUser` starts with `SID_AND_ATTRIBUTES`.
+        let user = unsafe { &*(buf.as_ptr().cast::<SidAndAttributes>()) };
+        if user.sid.is_null() {
+            return None;
+        }
+        let mut raw_wstr: *mut u16 = ptr::null_mut();
+        // SAFETY: `user.sid` points into `buf` which stays alive for this call.
+        if unsafe { ConvertSidToStringSidW(user.sid, &mut raw_wstr) } == 0 || raw_wstr.is_null() {
+            return None;
+        }
+        let guard = LocalAllocWstr(raw_wstr);
+        let mut len = 0usize;
+        // SAFETY: `ConvertSidToStringSidW` returns a NUL-terminated UTF-16 string.
+        unsafe {
+            while len < 256 && *guard.0.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(guard.0, len);
+            String::from_utf16(slice).ok()
+        }
+    }
+
+    fn pipe_client_principal(handle: *mut c_void, role: &str, user_sid: Option<&str>) -> String {
         let mut pid: u32 = 0;
         // SAFETY: `handle` is an active connected named pipe handle and `pid` is valid.
         let conn_id = next_fallback_conn_id();
-        if unsafe { GetNamedPipeClientProcessId(handle, &mut pid) } != 0 && pid != 0 {
-            format!("{role}:pid:{pid}:conn:{conn_id}")
-        } else {
-            format!("{role}:conn:{conn_id}")
+        let has_pid = unsafe { GetNamedPipeClientProcessId(handle, &mut pid) } != 0 && pid != 0;
+        match (user_sid, has_pid) {
+            (Some(sid), true) => format!("{role}:sid:{sid}:pid:{pid}:conn:{conn_id}"),
+            (Some(sid), false) => format!("{role}:sid:{sid}:conn:{conn_id}"),
+            (None, true) => format!("{role}:pid:{pid}:conn:{conn_id}"),
+            (None, false) => format!("{role}:conn:{conn_id}"),
         }
     }
 
@@ -1182,21 +1252,28 @@ mod win32 {
         let is_interactive = !is_system
             && !is_admin
             && is_impersonated_member_of(token.as_raw(), WIN_INTERACTIVE_SID);
+        let user_sid = query_token_user_sid(token.as_raw());
 
         drop(token);
         drop(_revert_guard);
 
         if is_system {
             Ok(CallerIdentity::privileged(pipe_client_principal(
-                handle, "SY",
+                handle,
+                "SY",
+                user_sid.as_deref(),
             )))
         } else if is_admin {
             Ok(CallerIdentity::privileged(pipe_client_principal(
-                handle, "BA",
+                handle,
+                "BA",
+                user_sid.as_deref(),
             )))
         } else if is_interactive {
             Ok(CallerIdentity::interactive(pipe_client_principal(
-                handle, "IU",
+                handle,
+                "IU",
+                user_sid.as_deref(),
             )))
         } else {
             Err(NamedPipeError::Io(

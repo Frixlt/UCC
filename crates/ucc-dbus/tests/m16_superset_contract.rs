@@ -165,8 +165,10 @@ async fn dbus_superset_contract_preserves_130_legacy_plus_4_m16_methods_and_7_si
     .unwrap();
     // Syntactically valid ActionRequest reflecting >256-byte multi-byte UTF-8 into pre-auth error
     // message so `err.message.len() > 256` char-boundary truncation is genuinely exercised.
+    // Prefix with 1 ASCII byte so byte 256 falls mid-codepoint of a 2-byte 'я',
+    // forcing `while !is_char_boundary(cut)` to step back to 255.
     let bad_utf8_inner = ActionPayload::Core(CoreCommand::SetModeButtonAction {
-        action: "я".repeat(180),
+        action: format!("x{}", "я".repeat(180)),
     });
     let bad_utf8_payload = serde_json::to_string(&ActionRequest {
         id: bad_utf8_inner.action_id(),
@@ -201,7 +203,7 @@ async fn dbus_superset_contract_preserves_130_legacy_plus_4_m16_methods_and_7_si
             matches!(
                 bad_dto.outcome,
                 ucc_contracts::ActionOutcome::Rejected(ref err)
-                    if err.message.len() <= 256 && err.message.contains('я')
+                    if err.message.len() == 255 && err.message.contains('я')
             ),
             "expected truncated multi-byte UTF-8 rejection DTO, got {:?}",
             bad_dto.outcome

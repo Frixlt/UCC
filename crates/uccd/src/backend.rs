@@ -2251,11 +2251,15 @@ impl LiveUccdBackend {
     /// without repeating welcome animation (`ISSUE-04`).
     pub fn on_system_resume(&self) {
         let epoch = self.begin_sleep_epoch();
-        self.on_system_resume_epoch(epoch);
+        self.on_system_resume_epoch_inner(epoch, false);
     }
 
-    /// Epoch-guarded serialized resume handler (`R6`).
+    /// Epoch-guarded serialized resume handler (`R6`) including NVML refresh and power reconcile.
     pub fn on_system_resume_epoch(&self, epoch: u64) {
+        self.on_system_resume_epoch_inner(epoch, true);
+    }
+
+    fn on_system_resume_epoch_inner(&self, epoch: u64, reconcile_power: bool) {
         let _sleep_guard = self.lock_mutex(&self.sleep_op_lock);
         if self.sleep_epoch.load(Ordering::SeqCst) != epoch {
             return;
@@ -2302,6 +2306,18 @@ impl LiveUccdBackend {
         self.restore_usb_sleep_charging_from_settings();
         self.restore_fn_lock_from_settings();
         self.sync_mode_button_ec_enable(false);
+        if reconcile_power {
+            if self.write_aborted_by_shutdown() || self.sleep_epoch.load(Ordering::SeqCst) != epoch
+            {
+                return;
+            }
+            self.refresh_nvml_power_telemetry_if_cleared();
+            if self.write_aborted_by_shutdown() || self.sleep_epoch.load(Ordering::SeqCst) != epoch
+            {
+                return;
+            }
+            self.reconcile_power_state(true);
+        }
         if !self.write_aborted_by_shutdown() && self.sleep_epoch.load(Ordering::SeqCst) == epoch {
             self.facade.mark_running(self.is_vendor_unsupported());
         }
@@ -2350,17 +2366,16 @@ impl LiveUccdBackend {
     /// Minimal non-blocking EC handoff fallback when the shutdown worker thread cannot be spawned.
     pub fn emergency_ec_handoff(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
-        self.facade.mark_shutdown();
         self.fan_control_enabled.store(false, Ordering::SeqCst);
-        if ucc_config::is_read_only_preview() || self.is_vendor_unsupported() {
-            return;
+        if !ucc_config::is_read_only_preview() && !self.is_vendor_unsupported() {
+            if let Err(err) = self.platform.set_mode_enable(false) {
+                tracing::warn!("Fallback EC set_mode_enable(false) failed: {err}");
+            }
+            if let Err(err) = self.platform.set_fans_auto() {
+                tracing::warn!("Fallback EC set_fans_auto() failed: {err}");
+            }
         }
-        if let Err(err) = self.platform.set_mode_enable(false) {
-            tracing::warn!("Fallback EC set_mode_enable(false) failed: {err}");
-        }
-        if let Err(err) = self.platform.set_fans_auto() {
-            tracing::warn!("Fallback EC set_fans_auto() failed: {err}");
-        }
+        self.facade.mark_shutdown();
     }
 
     /// Bounded hardware cleanup on shutdown (`M8.3`).

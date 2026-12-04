@@ -3,7 +3,7 @@
 //! Session background agent relaying notifications to lightbar, monitoring driver health,
 //! alerting on power transitions, and handling lid/refresh events.
 
-mod notifications;
+use ucc_session_agent::notifications;
 
 use notifications::{
     close_notify, drm_root_from_env, format_refresh_prompt, internal_monitors_from_config,
@@ -583,6 +583,12 @@ impl SessionState {
                 warn!("Aborting refresh apply: power policy re-query failed or timed out");
                 return;
             };
+            if parse_non_empty_json_object(&prof_raw).is_none()
+                || parse_non_empty_json_object(&policy_raw).is_none()
+            {
+                warn!("Aborting refresh apply: uccd returned empty/unreadable profile or power policy JSON");
+                return;
+            }
             let requested_hz = parse_requested_hz(&prof_raw);
             let policy_source = parse_policy_source(&policy_raw);
 
@@ -806,6 +812,13 @@ async fn resolve_bus_name_owner(
     }
 }
 
+fn parse_non_empty_json_object(raw: &str) -> Option<Value> {
+    match serde_json::from_str::<Value>(raw) {
+        Ok(Value::Object(map)) if !map.is_empty() => Some(Value::Object(map)),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct HydrateResult {
     any_ok: bool,
@@ -835,7 +848,7 @@ async fn hydrate_uccd_state(
         None => return None,
         Some(Ok(policy_raw)) => {
             result.any_ok = true;
-            if let Ok(policy_val) = serde_json::from_str::<Value>(&policy_raw) {
+            if let Some(policy_val) = parse_non_empty_json_object(&policy_raw) {
                 result.policy_ok = true;
                 state.policy_mode = Some(parse_policy_mode_value(&policy_val));
                 if power_alert.on_policy_value(&policy_val) {
@@ -848,13 +861,6 @@ async fn hydrate_uccd_state(
                     state.policy_source.push_str(new_source);
                     result.refresh_invalidated = true;
                 }
-            } else {
-                state.policy_mode = None;
-                if state.policy_source != "ac" {
-                    state.policy_source.clear();
-                    state.policy_source.push_str("ac");
-                    result.refresh_invalidated = true;
-                }
             }
         }
         Some(Err(_)) => {}
@@ -863,8 +869,10 @@ async fn hydrate_uccd_state(
         None => return None,
         Some(Ok(dev_settings_raw)) => {
             result.any_ok = true;
-            result.dev_settings_ok = true;
-            lid_handler.device_settings_changed(&dev_settings_raw);
+            if parse_non_empty_json_object(&dev_settings_raw).is_some() {
+                result.dev_settings_ok = true;
+                lid_handler.device_settings_changed(&dev_settings_raw);
+            }
         }
         Some(Err(_)) => {}
     }
@@ -872,11 +880,13 @@ async fn hydrate_uccd_state(
         None => return None,
         Some(Ok(prof_raw)) => {
             result.any_ok = true;
-            result.profile_ok = true;
-            let new_hz = parse_requested_hz(&prof_raw);
-            if new_hz != state.requested_hz {
-                state.requested_hz = new_hz;
-                result.refresh_invalidated = true;
+            if parse_non_empty_json_object(&prof_raw).is_some() {
+                result.profile_ok = true;
+                let new_hz = parse_requested_hz(&prof_raw);
+                if new_hz != state.requested_hz {
+                    state.requested_hz = new_hz;
+                    result.refresh_invalidated = true;
+                }
             }
         }
         Some(Err(_)) => {}
@@ -885,11 +895,11 @@ async fn hydrate_uccd_state(
         None => return None,
         Some(Ok(lightbar_raw)) => {
             result.any_ok = true;
-            if let Some(cfg) = LightbarNotifyConfig::from_json(&lightbar_raw) {
-                result.lightbar_ok = true;
-                state.lightbar_notify = Some(cfg);
-            } else {
-                state.lightbar_notify = None;
+            if parse_non_empty_json_object(&lightbar_raw).is_some() {
+                if let Some(cfg) = LightbarNotifyConfig::from_json(&lightbar_raw) {
+                    result.lightbar_ok = true;
+                    state.lightbar_notify = Some(cfg);
+                }
             }
         }
         Some(Err(_)) => {}
@@ -2193,7 +2203,7 @@ async fn main() {
                     match res {
                         Ok(policy_raw) => {
                             any_ok = true;
-                            if let Ok(policy_val) = serde_json::from_str::<Value>(&policy_raw) {
+                            if let Some(policy_val) = parse_non_empty_json_object(&policy_raw) {
                                 policy_dirty = false;
                                 state.policy_mode = Some(parse_policy_mode_value(&policy_val));
                                 if power_alert.on_policy_value(&policy_val) {
@@ -2215,20 +2225,6 @@ async fn main() {
                                     state.policy_source.push_str(new_source);
                                     state.schedule_refresh_check(&comp_tx);
                                 }
-                            } else {
-                                state.policy_mode = None;
-                                if state.policy_source != "ac" {
-                                    state
-                                        .invalidate_pending_refresh(
-                                            notif_proxy.as_ref(),
-                                            Some(&shutdown_rx),
-                                            true,
-                                        )
-                                        .await;
-                                    state.policy_source.clear();
-                                    state.policy_source.push_str("ac");
-                                    state.schedule_refresh_check(&comp_tx);
-                                }
                             }
                         }
                         Err(err) => { if !err.is_access_denied() { any_err = true; } }
@@ -2238,19 +2234,21 @@ async fn main() {
                     match res {
                         Ok(prof_raw) => {
                             any_ok = true;
-                            profile_dirty = false;
-                            let new_hz = parse_requested_hz(&prof_raw);
-                            if new_hz != state.requested_hz {
-                                state.requested_hz = new_hz;
-                                state
-                                    .invalidate_pending_refresh(
-                                        notif_proxy.as_ref(),
-                                        Some(&shutdown_rx),
-                                        true,
-                                    )
-                                    .await;
+                            if parse_non_empty_json_object(&prof_raw).is_some() {
+                                profile_dirty = false;
+                                let new_hz = parse_requested_hz(&prof_raw);
+                                if new_hz != state.requested_hz {
+                                    state.requested_hz = new_hz;
+                                    state
+                                        .invalidate_pending_refresh(
+                                            notif_proxy.as_ref(),
+                                            Some(&shutdown_rx),
+                                            true,
+                                        )
+                                        .await;
+                                }
+                                state.schedule_refresh_check(&comp_tx);
                             }
-                            state.schedule_refresh_check(&comp_tx);
                         }
                         Err(err) => { if !err.is_access_denied() { any_err = true; } }
                     }
@@ -2259,8 +2257,10 @@ async fn main() {
                     match res {
                         Ok(settings_raw) => {
                             any_ok = true;
-                            dev_settings_dirty = false;
-                            lid_handler.device_settings_changed(&settings_raw);
+                            if parse_non_empty_json_object(&settings_raw).is_some() {
+                                dev_settings_dirty = false;
+                                lid_handler.device_settings_changed(&settings_raw);
+                            }
                         }
                         Err(err) => { if !err.is_access_denied() { any_err = true; } }
                     }
@@ -2269,11 +2269,11 @@ async fn main() {
                     match res {
                         Ok(lb_raw) => {
                             any_ok = true;
-                            if let Some(cfg) = LightbarNotifyConfig::from_json(&lb_raw) {
-                                lightbar_dirty = false;
-                                state.lightbar_notify = Some(cfg);
-                            } else {
-                                state.lightbar_notify = None;
+                            if parse_non_empty_json_object(&lb_raw).is_some() {
+                                if let Some(cfg) = LightbarNotifyConfig::from_json(&lb_raw) {
+                                    lightbar_dirty = false;
+                                    state.lightbar_notify = Some(cfg);
+                                }
                             }
                         }
                         Err(err) => { if !err.is_access_denied() { any_err = true; } }
@@ -2327,12 +2327,12 @@ async fn main() {
                 };
                 match run_rpc_or_shutdown(&shutdown_rx, proxy.get_active_profile_json()).await {
                     None => break,
-                    Some(Ok(prof_raw)) => {
+                    Some(Ok(prof_raw)) if parse_non_empty_json_object(&prof_raw).is_some() => {
                         profile_dirty = false;
                         state.requested_hz = parse_requested_hz(&prof_raw);
                         state.schedule_refresh_check(&comp_tx);
                     }
-                    Some(Err(_)) => {
+                    Some(Ok(_)) | Some(Err(_)) => {
                         profile_dirty = true;
                         state_tick.reset();
                     }
@@ -2348,11 +2348,11 @@ async fn main() {
                 };
                 match run_rpc_or_shutdown(&shutdown_rx, proxy.get_power_device_settings_json()).await {
                     None => break,
-                    Some(Ok(settings_raw)) => {
+                    Some(Ok(settings_raw)) if parse_non_empty_json_object(&settings_raw).is_some() => {
                         dev_settings_dirty = false;
                         lid_handler.device_settings_changed(&settings_raw);
                     }
-                    Some(Err(_)) => {
+                    Some(Ok(_)) | Some(Err(_)) => {
                         dev_settings_dirty = true;
                         state_tick.reset();
                     }

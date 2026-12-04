@@ -3,6 +3,8 @@
 //! D-Bus proxies and helper functions for desktop notifications, compositor
 //! refresh-rate planning, and login1/UPower lid display management.
 
+use crate::refresh_advisor::{hyprland_configuration, is_internal_panel, valid_output_name};
+use crate::{RefreshBackend, RefreshPlan};
 use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -14,10 +16,6 @@ use std::time::Duration;
 use tokio::process::Command;
 use tokio::sync::watch;
 use tracing::warn;
-use ucc_session_agent::refresh_advisor::{
-    hyprland_configuration, is_internal_panel, valid_output_name,
-};
-use ucc_session_agent::{RefreshBackend, RefreshPlan};
 use zbus::export::futures_core::Stream;
 use zbus::zvariant::Value as ZValue;
 
