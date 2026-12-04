@@ -1762,12 +1762,7 @@ macro_rules! impl_uccd_methods {
                     )
                     .await;
                 if ok && !sender_is_alive(conn, &sender_owned).await {
-                    let sender_cleanup = sender_owned;
-                    let name_cleanup = name_owned;
-                    self.offload_or(OffloadLane::PowerGpu, || false, move |b| {
-                        b.unregister_power_request_with_sender(&sender_cleanup, &name_cleanup)
-                    })
-                    .await;
+                    self.backend.revoke_disconnected_client_fast(&sender_owned);
                     return false;
                 }
                 ok
@@ -4020,12 +4015,7 @@ macro_rules! impl_uccd_methods {
                     }
                 };
                 if acquires_session_bound && !sender_is_alive(conn, sender_str).await {
-                    let cleanup_sender = sender_str.to_owned();
-                    let backend = Arc::clone(&self.backend);
-                    let _ = tokio::task::spawn_blocking(move || {
-                        backend.on_client_disconnected(&cleanup_sender);
-                    })
-                    .await;
+                    self.backend.revoke_disconnected_client_fast(sender_str);
                     return reject_json(ucc_contracts::ActionError::non_retryable(
                         ucc_contracts::ActionErrorCode::ValidationError,
                         "D-Bus caller disconnected during SessionBound lease acquisition",

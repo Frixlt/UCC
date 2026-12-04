@@ -482,6 +482,17 @@ impl DaemonRuntime {
                             + Duration::from_secs(2))
                         .min(deadline);
                     let _ = tokio::time::timeout_at(cap, conn.release_name(name.as_str())).await;
+                    if name == ucc_dbus::DBUS_SERVICE {
+                        let cap_alt =
+                            (tokio::time::Instant::from_std(ucc_hardware::traits::RealClock.now())
+                                + Duration::from_secs(1))
+                            .min(deadline);
+                        let _ = tokio::time::timeout_at(
+                            cap_alt,
+                            conn.release_name(ucc_dbus::DBUS_SERVICE_ALT),
+                        )
+                        .await;
+                    }
                 }
                 return;
             }
@@ -495,6 +506,17 @@ impl DaemonRuntime {
                     + Duration::from_secs(2))
                 .min(deadline);
                 let _ = tokio::time::timeout_at(cap, conn.release_name(name.as_str())).await;
+                if name == ucc_dbus::DBUS_SERVICE {
+                    let cap_alt =
+                        (tokio::time::Instant::from_std(ucc_hardware::traits::RealClock.now())
+                            + Duration::from_secs(1))
+                        .min(deadline);
+                    let _ = tokio::time::timeout_at(
+                        cap_alt,
+                        conn.release_name(ucc_dbus::DBUS_SERVICE_ALT),
+                    )
+                    .await;
+                }
             }
             let (done_tx, done_rx) = tokio::sync::oneshot::channel();
             let backend_timeout = Arc::clone(&backend);
@@ -643,6 +665,33 @@ impl DaemonRuntime {
                         unregister_uccd_paths(&connection).await;
                         backend.set_activation_pending(false);
                         return Err(err);
+                    }
+                }
+            }
+        }
+
+        if bus_name == ucc_dbus::DBUS_SERVICE {
+            tokio::select! {
+                biased;
+                _ = &mut shutdown_fut => {
+                    abort_startup(connection, bus_name, backend, true, false).await;
+                    return Ok(None);
+                }
+                alias_res = connection.request_name_with_flags(ucc_dbus::DBUS_SERVICE_ALT, flags) => {
+                    match alias_res {
+                        Ok(zbus::fdo::RequestNameReply::PrimaryOwner) => {}
+                        Ok(reply) => {
+                            warn!(
+                                "Legacy alias D-Bus name '{}' not acquired as primary owner: {reply:?}",
+                                ucc_dbus::DBUS_SERVICE_ALT
+                            );
+                        }
+                        Err(err) => {
+                            warn!(
+                                "Failed to acquire legacy alias D-Bus name '{}': {err}",
+                                ucc_dbus::DBUS_SERVICE_ALT
+                            );
+                        }
                     }
                 }
             }
@@ -920,13 +969,15 @@ impl DaemonRuntime {
                             {
                                 break;
                             }
+                            let mut timed_out = false;
                             {
                                 let (lock, cvar) = &*pow_backend.power_wake;
                                 let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                                 if *guard == last_seq {
-                                    let (guard, _) = cvar
+                                    let (guard, wait_res) = cvar
                                         .wait_timeout(guard, fallback_interval)
                                         .unwrap_or_else(|e| e.into_inner());
+                                    timed_out = wait_res.timed_out();
                                     last_seq = *guard;
                                 } else {
                                     last_seq = *guard;
@@ -942,6 +993,9 @@ impl DaemonRuntime {
                             };
                             if let Err(payload) =
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    if timed_out {
+                                        pow_backend.invalidate_power_supply_cache();
+                                    }
                                     pow_backend.reconcile_power_state(false);
                                 }))
                             {
@@ -1677,6 +1731,17 @@ impl DaemonRuntime {
                 self.connection.release_name(self.bus_name.as_str()),
             )
             .await;
+            if self.bus_name == ucc_dbus::DBUS_SERVICE {
+                let alt_deadline =
+                    (tokio::time::Instant::from_std(ucc_hardware::traits::RealClock.now())
+                        + Duration::from_secs(1))
+                    .min(deadline);
+                let _ = tokio::time::timeout_at(
+                    alt_deadline,
+                    self.connection.release_name(ucc_dbus::DBUS_SERVICE_ALT),
+                )
+                .await;
+            }
         }
 
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();

@@ -41,6 +41,7 @@ pub use named_pipe::{Win32NamedPipeClient, Win32NamedPipeConnection, Win32NamedP
 pub use proxy::{UccdLegacyProxy, UccdProxy};
 
 pub const DBUS_SERVICE: &str = "com.uniwill.uccd";
+pub const DBUS_SERVICE_ALT: &str = "de.uniwill.uccd";
 pub const DBUS_PATH: &str = "/com/uniwill/uccd";
 pub const DBUS_PATH_ALT: &str = "/de/uniwill/uccd";
 pub const DBUS_INTERFACE: &str = "com.uniwill.uccd";

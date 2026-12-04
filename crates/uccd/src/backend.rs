@@ -2269,7 +2269,9 @@ impl LiveUccdBackend {
         self.invalidate_nvml_power_caches();
         self.lock_mutex(&self.telemetry).reset_energy_baselines();
         self.cooler_suspending.store(false, Ordering::SeqCst);
-        self.notify_power_event();
+        if !reconcile_power {
+            self.notify_power_event();
+        }
         self.lock_mutex(&self.cooler_controller)
             .on_prepare_for_sleep(false);
         if self.water_cooler_enabled.load(Ordering::SeqCst) {
@@ -2316,6 +2318,7 @@ impl LiveUccdBackend {
             {
                 return;
             }
+            self.invalidate_power_supply_cache();
             self.reconcile_power_state(true);
         }
         if !self.write_aborted_by_shutdown() && self.sleep_epoch.load(Ordering::SeqCst) == epoch {

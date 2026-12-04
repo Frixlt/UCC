@@ -242,11 +242,35 @@ pub async fn run_profile(
         }
         ProfileAction::Set { id, duration } => {
             if let Some(dur) = duration {
-                let prev_id = client
-                    .get_active_profile_json()
-                    .await
-                    .and_then(|v| v.get("id").and_then(Value::as_str).map(ToOwned::to_owned))
-                    .filter(|s| !s.is_empty());
+                let prev_val = match client.try_get_active_profile_json().await {
+                    Ok(Some(val)) => val,
+                    Ok(None) => {
+                        return Err(err_json(
+                            "Cannot determine current active profile to restore after temporary duration expires",
+                            json_mode,
+                            1,
+                        ));
+                    }
+                    Err(err) => {
+                        let (code, msg) = crate::client::classify_rpc_error(
+                            &err,
+                            "Failed to read current active profile before activating temporary profile",
+                        );
+                        return Err(err_json(&msg, json_mode, code));
+                    }
+                };
+                let Some(prev_id) = prev_val
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                else {
+                    return Err(err_json(
+                        "Current active profile response is missing a non-empty 'id'; refusing to activate temporary profile without a restore target",
+                        json_mode,
+                        1,
+                    ));
+                };
 
                 client
                     .run_write_rpc_quiet(client.proxy().set_active_profile(id), json_mode)
@@ -257,6 +281,8 @@ pub async fn run_profile(
                     let mut sigterm =
                         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
                             .ok();
+                    let mut sighup =
+                        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
                     tokio::select! {
                         _ = tokio::time::sleep(*dur) => None,
                         _ = tokio::signal::ctrl_c() => Some(130),
@@ -267,6 +293,13 @@ pub async fn run_profile(
                                 std::future::pending::<()>().await;
                             }
                         } => Some(143),
+                        _ = async {
+                            if let Some(ref mut s) = sighup {
+                                s.recv().await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        } => Some(129),
                     }
                 };
                 #[cfg(not(unix))]
@@ -275,7 +308,8 @@ pub async fn run_profile(
                     _ = tokio::signal::ctrl_c() => Some(130),
                 };
 
-                if let Some(prev) = prev_id.as_deref() {
+                {
+                    let prev = prev_id.as_str();
                     match crate::client::with_write_rpc_timeout(
                         client.proxy().set_active_profile(prev),
                     )

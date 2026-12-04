@@ -1908,6 +1908,12 @@ impl UccdBackend for LiveUccdBackend {
         self.on_dbus_client_disconnected(sender);
     }
 
+    fn revoke_disconnected_client_fast(&self, sender: &str) {
+        if self.record_dbus_client_disconnected(sender) {
+            self.notify_power_event();
+        }
+    }
+
     fn get_capabilities_json(&self) -> String {
         self.facade.get_capabilities_json()
     }

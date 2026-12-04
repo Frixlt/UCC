@@ -43,6 +43,15 @@ fn resolve_config_manager(custom_path: Option<&PathBuf>) -> ConfigManager {
 
 /// Executes `ucc-cli export` without requiring a live D-Bus connection.
 pub fn run_export(args: &ExportArgs, json_mode: bool) -> Result<(), i32> {
+    if let Some(custom_path) = args.config.as_ref() {
+        if !custom_path.exists() {
+            return Err(err_json(
+                &format!("Configuration file not found: {}", custom_path.display()),
+                json_mode,
+                1,
+            ));
+        }
+    }
     let mgr = resolve_config_manager(args.config.as_ref());
     let settings = match mgr.load() {
         Ok(s) => s,
@@ -448,13 +457,35 @@ pub async fn run_wrapped_command(args: &RunArgs, json_mode: bool) -> i32 {
             Ok(c) => c,
             Err(code) => return code,
         };
-        if let Some(val) = client.get_active_profile_json().await {
-            if let Some(id) = val.get("id").and_then(Value::as_str) {
-                if !id.is_empty() {
-                    previous_profile_id = Some(id.to_string());
-                }
+        let prev_val = match client.try_get_active_profile_json().await {
+            Ok(Some(val)) => val,
+            Ok(None) => {
+                return err_json(
+                    "Cannot determine current active profile to restore after wrapped command exits",
+                    json_mode,
+                    1,
+                );
             }
-        }
+            Err(err) => {
+                let (code, msg) = crate::client::classify_rpc_error(
+                    &err,
+                    "Failed to read current active profile before activating temporary profile",
+                );
+                return err_json(&msg, json_mode, code);
+            }
+        };
+        let Some(prev_id) = prev_val
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        else {
+            return err_json(
+                "Current active profile response is missing a non-empty 'id'; refusing to activate temporary profile without a restore target",
+                json_mode,
+                1,
+            );
+        };
+        previous_profile_id = Some(prev_id.to_string());
         if let Err(code) = client
             .run_write_rpc_quiet(client.proxy().set_active_profile(target_profile), json_mode)
             .await
@@ -480,14 +511,14 @@ pub async fn run_wrapped_command(args: &RunArgs, json_mode: bool) -> i32 {
                 {
                     Ok(true) => {}
                     Ok(false) => {
-                        eprintln!(
+                        crate::format::write_stderr_line(&format!(
                             "Warning: daemon rejected restoring previous profile '{prev_id}'"
-                        );
+                        ));
                     }
                     Err(restore_err) => {
-                        eprintln!(
+                        crate::format::write_stderr_line(&format!(
                             "Warning: failed to restore previous profile '{prev_id}': {restore_err}"
-                        );
+                        ));
                     }
                 }
             }
@@ -500,14 +531,38 @@ pub async fn run_wrapped_command(args: &RunArgs, json_mode: bool) -> i32 {
     };
 
     #[cfg(unix)]
+    async fn forward_signal_and_wait(
+        child: &mut tokio::process::Child,
+        sig_name: &str,
+    ) -> std::io::Result<std::process::ExitStatus> {
+        if let Some(pid) = child.id() {
+            let _ = tokio::process::Command::new("kill")
+                .args(["-s", sig_name, &pid.to_string()])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .await;
+        }
+        match tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await {
+            Ok(res) => res,
+            Err(_) => {
+                let _ = child.start_kill();
+                child.wait().await
+            }
+        }
+    }
+
+    #[cfg(unix)]
     let (status, interrupted_code) = {
         let mut sigterm =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        let mut sighup =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
         tokio::select! {
             res = child.wait() => (res, None),
             _ = tokio::signal::ctrl_c() => {
-                let _ = child.start_kill();
-                (child.wait().await, Some(130))
+                (forward_signal_and_wait(&mut child, "INT").await, Some(130))
             }
             _ = async {
                 if let Some(ref mut s) = sigterm {
@@ -516,8 +571,16 @@ pub async fn run_wrapped_command(args: &RunArgs, json_mode: bool) -> i32 {
                     std::future::pending::<()>().await;
                 }
             } => {
-                let _ = child.start_kill();
-                (child.wait().await, Some(143))
+                (forward_signal_and_wait(&mut child, "TERM").await, Some(143))
+            }
+            _ = async {
+                if let Some(ref mut s) = sighup {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                (forward_signal_and_wait(&mut child, "HUP").await, Some(129))
             }
         }
     };
@@ -554,7 +617,7 @@ pub async fn run_wrapped_command(args: &RunArgs, json_mode: bool) -> i32 {
 
     if let Some(sig_code) = interrupted_code {
         if let Some((_, msg)) = restore_failure {
-            eprintln!("Warning: {msg}");
+            crate::format::write_stderr_line(&format!("Warning: {msg}"));
         }
         return sig_code;
     }
@@ -585,7 +648,7 @@ pub async fn run_wrapped_command(args: &RunArgs, json_mode: bool) -> i32 {
         if child_code == 0 {
             return err_json(&msg, json_mode, restore_code);
         }
-        eprintln!("Warning: {msg}");
+        crate::format::write_stderr_line(&format!("Warning: {msg}"));
     }
     child_code
 }

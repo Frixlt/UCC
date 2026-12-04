@@ -420,6 +420,13 @@ pub trait UccdBackend: Send + Sync + 'static {
     }
     fn on_client_disconnected(&self, _sender: &str) {}
 
+    /// Lock-only fast eviction of in-memory session leases and power requests for a departed
+    /// caller, without synchronous hardware reconciliation (safe to call directly from D-Bus
+    /// async handlers without saturating offload lanes or Tokio's blocking pool).
+    fn revoke_disconnected_client_fast(&self, sender: &str) {
+        self.on_client_disconnected(sender);
+    }
+
     /// Additive M16 method (`GetCapabilitiesJSON`): lock-free capability snapshot DTO.
     fn get_capabilities_json(&self) -> String {
         let dto = ucc_contracts::GetCapabilitiesResponseDto::from_snapshot(
