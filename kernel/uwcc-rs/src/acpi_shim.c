@@ -621,7 +621,7 @@ static void uwcc_deadman_trigger_restore_nonblocking(bool only_if_idle)
 }
 
 static DECLARE_WAIT_QUEUE_HEAD(uwcc_bounded_restore_wq);
-static u64 uwcc_bounded_restore_seq;
+static atomic64_t uwcc_bounded_restore_seq = ATOMIC64_INIT(0);
 static bool uwcc_bounded_restore_active;
 static u64 uwcc_bounded_restore_epoch;
 static unsigned int uwcc_bounded_restore_retries;
@@ -669,7 +669,7 @@ static void uwcc_bounded_restore_work_fn(struct work_struct *work)
 				uwcc_deadman.restore_only_if_idle = false;
 				uwcc_deadman.backoff_step = 0;
 				uwcc_bounded_restore_active = false;
-				uwcc_bounded_restore_seq++;
+				atomic64_inc(&uwcc_bounded_restore_seq);
 				wake_up_all(&uwcc_bounded_restore_wq);
 				spin_unlock(&uwcc_deadman_lock);
 				return;
@@ -683,7 +683,7 @@ static void uwcc_bounded_restore_work_fn(struct work_struct *work)
 				continue;
 			}
 			uwcc_bounded_restore_active = false;
-			uwcc_bounded_restore_seq++;
+			atomic64_inc(&uwcc_bounded_restore_seq);
 				wake_up_all(&uwcc_bounded_restore_wq);
 			spin_unlock(&uwcc_deadman_lock);
 			return;
@@ -703,7 +703,7 @@ static void uwcc_bounded_restore_work_fn(struct work_struct *work)
 
 	spin_lock(&uwcc_deadman_lock);
 	uwcc_bounded_restore_active = false;
-	uwcc_bounded_restore_seq++;
+	atomic64_inc(&uwcc_bounded_restore_seq);
 				wake_up_all(&uwcc_bounded_restore_wq);
 	spin_unlock(&uwcc_deadman_lock);
 }
@@ -725,7 +725,7 @@ static void uwcc_deadman_trigger_restore_bounded(unsigned int max_retries)
 
 	for (;;) {
 		unsigned long now, budget;
-		u64 start_seq;
+		s64 start_seq;
 
 		queued = false;
 		spin_lock(&uwcc_deadman_lock);
@@ -735,7 +735,7 @@ static void uwcc_deadman_trigger_restore_bounded(unsigned int max_retries)
 			uwcc_deadman.restore_epoch++;
 			uwcc_deadman.backoff_step = 0;
 		}
-		start_seq = uwcc_bounded_restore_seq;
+		start_seq = atomic64_read(&uwcc_bounded_restore_seq);
 		if (!uwcc_bounded_restore_active) {
 			uwcc_bounded_restore_active = true;
 			uwcc_bounded_restore_epoch = uwcc_deadman.restore_epoch;
@@ -754,7 +754,7 @@ static void uwcc_deadman_trigger_restore_bounded(unsigned int max_retries)
 		}
 		budget = deadline - now;
 		rem = wait_event_timeout(uwcc_bounded_restore_wq,
-					 READ_ONCE(uwcc_bounded_restore_seq) != start_seq,
+					 atomic64_read(&uwcc_bounded_restore_seq) != start_seq,
 					 budget);
 		if (rem == 0 || queued)
 			break;

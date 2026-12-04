@@ -1314,7 +1314,7 @@ fn decode_toml_statements(content: &str) -> Vec<(usize, String)> {
                 if i + 2 < len && bytes[i] == b'"' && bytes[i + 1] == b'"' && bytes[i + 2] == b'"' {
                     i += 3;
                     while i < len && bytes[i] == b'"' {
-                        cur.push('"');
+                        cur.push_str("\\\"");
                         i += 1;
                     }
                     break;
@@ -1341,6 +1341,10 @@ fn decode_toml_statements(content: &str) -> Vec<(usize, String)> {
                     if ch == '\n' {
                         line_no += 1;
                         cur.push(' ');
+                    } else if ch == '"' {
+                        cur.push_str("\\\"");
+                    } else if ch == '\\' {
+                        cur.push_str("\\\\");
                     } else {
                         cur.push(ch);
                     }
@@ -1360,7 +1364,7 @@ fn decode_toml_statements(content: &str) -> Vec<(usize, String)> {
                 i += 1;
                 line_no += 1;
             }
-            cur.push('\'');
+            cur.push('"');
             while i < len {
                 if i + 2 < len
                     && bytes[i] == b'\''
@@ -1378,12 +1382,16 @@ fn decode_toml_statements(content: &str) -> Vec<(usize, String)> {
                 if ch == '\n' {
                     line_no += 1;
                     cur.push(' ');
+                } else if ch == '"' {
+                    cur.push_str("\\\"");
+                } else if ch == '\\' {
+                    cur.push_str("\\\\");
                 } else {
                     cur.push(ch);
                 }
                 i += ch.len_utf8();
             }
-            cur.push('\'');
+            cur.push('"');
             continue;
         }
 
@@ -1485,6 +1493,7 @@ fn preprocess_rust_source(content: &str, strip_cfg_test: bool, mask_strings: boo
     let mut pending_depth = 0usize;
     let mut pending_paren = 0usize;
     let mut pending_bracket = 0usize;
+    let mut scope_stack: Vec<(usize, bool)> = Vec::new();
     let mut angle_depth = 0usize;
     let mut pending_angle = 0usize;
     let mut in_pipe_params = false;
@@ -1718,7 +1727,7 @@ fn preprocess_rust_source(content: &str, strip_cfg_test: bool, mask_strings: boo
             };
             let attr_raw = &content[start + 2..attr_end];
             let attr_clean = preprocess_rust_source(attr_raw, false, true);
-            if is_cfg_test_attribute(attr_clean.trim()) {
+            if !pending_cfg_test && is_cfg_test_attribute(attr_clean.trim()) {
                 pending_cfg_test = true;
                 pending_depth = brace_depth;
                 pending_paren = paren_depth;
@@ -1743,6 +1752,7 @@ fn preprocess_rust_source(content: &str, strip_cfg_test: bool, mask_strings: boo
                 cfg_test_depth = brace_depth;
                 pending_cfg_test = false;
             }
+            scope_stack.push((angle_depth, in_pipe_params));
             angle_depth = 0;
             in_pipe_params = false;
             brace_depth = brace_depth.saturating_add(1);
@@ -1760,8 +1770,13 @@ fn preprocess_rust_source(content: &str, strip_cfg_test: bool, mask_strings: boo
             if strip_cfg_test && pending_cfg_test && !in_cfg_test && brace_depth == pending_depth {
                 pending_cfg_test = false;
             }
-            angle_depth = 0;
-            in_pipe_params = false;
+            if let Some((prev_angle, prev_pipe)) = scope_stack.pop() {
+                angle_depth = prev_angle;
+                in_pipe_params = prev_pipe;
+            } else {
+                angle_depth = 0;
+                in_pipe_params = false;
+            }
             brace_depth = brace_depth.saturating_sub(1);
             if strip_cfg_test && in_cfg_test && brace_depth <= cfg_test_depth {
                 in_cfg_test = false;
@@ -1784,6 +1799,10 @@ fn preprocess_rust_source(content: &str, strip_cfg_test: bool, mask_strings: boo
             && bracket_depth_code == pending_bracket
         {
             pending_cfg_test = false;
+            if let Some((prev_angle, prev_pipe)) = scope_stack.pop() {
+                angle_depth = prev_angle;
+                in_pipe_params = prev_pipe;
+            }
             paren_depth = paren_depth.saturating_sub(1);
             out.push(b);
             i += 1;
@@ -1798,6 +1817,10 @@ fn preprocess_rust_source(content: &str, strip_cfg_test: bool, mask_strings: boo
             && bracket_depth_code == pending_bracket
         {
             pending_cfg_test = false;
+            if let Some((prev_angle, prev_pipe)) = scope_stack.pop() {
+                angle_depth = prev_angle;
+                in_pipe_params = prev_pipe;
+            }
             bracket_depth_code = bracket_depth_code.saturating_sub(1);
             out.push(b);
             i += 1;
@@ -1807,29 +1830,38 @@ fn preprocess_rust_source(content: &str, strip_cfg_test: bool, mask_strings: boo
         let is_cmp_or_shift_lt = b == b'<'
             && ((i + 1 < len && (bytes[i + 1] == b'=' || bytes[i + 1] == b'<'))
                 || (i > 0 && bytes[i - 1] == b'<'));
+        let is_fat_arrow_gt = b == b'>' && i > 0 && bytes[i - 1] == b'=';
         let is_non_generic_gt = b == b'>'
             && ((i > 0 && (bytes[i - 1] == b'-' || bytes[i - 1] == b'='))
-                || (i + 1 < len && bytes[i + 1] == b'=')
                 || (angle_depth == 0
-                    && ((i > 0 && bytes[i - 1] == b'>')
-                        || (i + 1 < len && bytes[i + 1] == b'>'))));
+                    && ((i + 1 < len && (bytes[i + 1] == b'=' || bytes[i + 1] == b'>'))
+                        || (i > 0 && bytes[i - 1] == b'>'))));
         let is_single_pipe = b == b'|'
             && !(i > 0 && bytes[i - 1] == b'|')
             && !(i + 1 < len && (bytes[i + 1] == b'|' || bytes[i + 1] == b'='));
         let pipe_starts_closure = is_single_pipe
             && !in_pipe_params
             && {
-                let mut p = i;
-                while p > 0 && bytes[p - 1].is_ascii_whitespace() {
+                let mut p = out.len();
+                while p > 0 && out[p - 1].is_ascii_whitespace() {
                     p -= 1;
                 }
                 if p == 0 {
                     true
                 } else {
-                    let prev = bytes[p - 1];
-                    matches!(prev, b'=' | b'(' | b'[' | b'{' | b',' | b';' | b'>' | b':')
-                        || content[..p].ends_with("move")
-                        || content[..p].ends_with("return")
+                    let prev = out[p - 1];
+                    matches!(
+                        prev,
+                        b'=' | b'(' | b'[' | b'{' | b',' | b';' | b'>' | b':' | b'&'
+                    ) || std::str::from_utf8(&out[..p]).ok().is_some_and(|s| {
+                        ["move", "return", "break", "async", "static"]
+                            .iter()
+                            .any(|kw| {
+                                s.strip_suffix(kw).is_some_and(|before| {
+                                    !prev_char_is_ident_continue(before, before.len())
+                                })
+                            })
+                    })
                 }
             };
 
@@ -1868,31 +1900,63 @@ fn preprocess_rust_source(content: &str, strip_cfg_test: bool, mask_strings: boo
         }
 
         match b {
-            b'(' => paren_depth = paren_depth.saturating_add(1),
-            b')' => paren_depth = paren_depth.saturating_sub(1),
-            b'[' => bracket_depth_code = bracket_depth_code.saturating_add(1),
-            b']' => bracket_depth_code = bracket_depth_code.saturating_sub(1),
-            b'<' if !is_cmp_or_shift_lt && paren_depth == 0 && bracket_depth_code == 0 => {
+            b'(' => {
+                scope_stack.push((angle_depth, in_pipe_params));
+                angle_depth = 0;
+                in_pipe_params = false;
+                paren_depth = paren_depth.saturating_add(1);
+            }
+            b')' => {
+                if let Some((prev_angle, prev_pipe)) = scope_stack.pop() {
+                    angle_depth = prev_angle;
+                    in_pipe_params = prev_pipe;
+                }
+                paren_depth = paren_depth.saturating_sub(1);
+            }
+            b'[' => {
+                scope_stack.push((angle_depth, in_pipe_params));
+                angle_depth = 0;
+                in_pipe_params = false;
+                bracket_depth_code = bracket_depth_code.saturating_add(1);
+            }
+            b']' => {
+                if let Some((prev_angle, prev_pipe)) = scope_stack.pop() {
+                    angle_depth = prev_angle;
+                    in_pipe_params = prev_pipe;
+                }
+                bracket_depth_code = bracket_depth_code.saturating_sub(1);
+            }
+            b'<' if !is_cmp_or_shift_lt
+                && (!pending_cfg_test
+                    || pending_depth == 0
+                    || (i > 0 && !bytes[i - 1].is_ascii_whitespace())) =>
+            {
                 angle_depth = angle_depth.saturating_add(1);
             }
-            b'>' if !is_non_generic_gt && paren_depth == 0 && bracket_depth_code == 0 => {
+            b'>' if is_fat_arrow_gt => {
+                angle_depth = 0;
+            }
+            b'>' if !is_non_generic_gt => {
                 angle_depth = angle_depth.saturating_sub(1);
             }
-            b'|' if is_single_pipe && paren_depth == 0 && bracket_depth_code == 0 => {
+            b'|' if is_single_pipe => {
                 if in_pipe_params {
                     in_pipe_params = false;
                 } else if pipe_starts_closure {
                     in_pipe_params = true;
                 }
             }
-            b';' if paren_depth == 0 && bracket_depth_code == 0 => {
+            b';' => {
                 angle_depth = 0;
                 in_pipe_params = false;
             }
             _ => {}
         }
 
-        if ((b == b';') || (b == b',' && angle_depth == pending_angle))
+        let comma_can_terminate = b == b','
+            && angle_depth == pending_angle
+            && (pending_depth > 0 || pending_paren > 0 || pending_bracket > 0);
+        if (b == b';' || comma_can_terminate)
             && strip_cfg_test
             && pending_cfg_test
             && !in_cfg_test
@@ -2265,8 +2329,17 @@ fn collapse_dotdot_in_text(input: &str) -> String {
         let pos = search_from + rel_pos;
         let before = &s[..pos];
         let seg_start = before
-            .rfind(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-' && c != '.')
-            .map_or(0, |idx| idx + 1);
+            .char_indices()
+            .rev()
+            .find(|&(_, c)| {
+                c == '/'
+                    || c == '\\'
+                    || c == '"'
+                    || c == '\''
+                    || c.is_whitespace()
+                    || matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';')
+            })
+            .map_or(0, |(idx, c)| idx + c.len_utf8());
         let seg = &before[seg_start..];
         if seg.is_empty() || seg == "." || seg == ".." {
             search_from = pos + 3;
@@ -2431,6 +2504,18 @@ fn check_tools_workspace_manifest_for_safety_contract(content: &str) -> Vec<Stri
             ));
             continue;
         }
+        if (full_segs.len() == 2
+            && full_segs[0] == "workspace"
+            && full_segs[1] == "dependencies")
+            || (full_segs.len() == 1
+                && full_segs[0] == "workspace"
+                && toml_inline_has_key(&line, "dependencies"))
+        {
+            violations.push(format!(
+                "tools/Cargo.toml:{line_no}: inline `workspace.dependencies` table is forbidden in `{line}`"
+            ));
+            continue;
+        }
         if full_segs.len() >= 3
             && full_segs[0] == "workspace"
             && full_segs[1] == "dependencies"
@@ -2518,6 +2603,16 @@ pub fn check_safety_contract_manifest_content(content: &str) -> Vec<String> {
             ));
         }
 
+        if toml_inline_has_key(&line, "dependencies")
+            || toml_inline_has_key(&line, "dev-dependencies")
+            || toml_inline_has_key(&line, "build-dependencies")
+        {
+            violations.push(format!(
+                "{}:{}: inline dependency table `{}` is forbidden (use explicit `[dependencies]` entries)",
+                SAFETY_CONTRACT_MANIFEST_REL_PATH, line_no, line
+            ));
+            continue;
+        }
         if !in_deps_section && !lhs_is_dep {
             continue;
         }
@@ -2898,7 +2993,9 @@ fn extract_citation_literal_value(rhs: &str) -> Option<String> {
             let after = after.trim_start();
             if let Some(inside) = after.strip_prefix('(') {
                 if let Some((lit, tail)) = extract_leading_rust_string_literal(inside) {
-                    if let Some(after_paren) = tail.trim_start().strip_prefix(')') {
+                    let tail = tail.trim_start();
+                    let tail = tail.strip_prefix(',').unwrap_or(tail).trim_start();
+                    if let Some(after_paren) = tail.strip_prefix(')') {
                         if is_valid_citation_terminator(after_paren) {
                             return Some(lit);
                         }
@@ -2908,6 +3005,83 @@ fn extract_citation_literal_value(rhs: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn has_mut_borrow_on_citation_receiver(prod_masked: &str, citation_abs: usize) -> bool {
+    let bytes = prod_masked.as_bytes();
+    let mut pos = citation_abs;
+    while pos > 0 && bytes[pos - 1].is_ascii_whitespace() {
+        pos -= 1;
+    }
+    if pos == 0 || bytes[pos - 1] != b'.' {
+        return false;
+    }
+    pos -= 1;
+
+    loop {
+        while pos > 0 && bytes[pos - 1].is_ascii_whitespace() {
+            pos -= 1;
+        }
+        if pos == 0 {
+            break;
+        }
+        let prev = bytes[pos - 1];
+        if matches!(prev, b')' | b']' | b'}') {
+            let (open, close) = match prev {
+                b')' => (b'(', b')'),
+                b']' => (b'[', b']'),
+                _ => (b'{', b'}'),
+            };
+            let mut depth = 1usize;
+            pos -= 1;
+            while pos > 0 && depth > 0 {
+                pos -= 1;
+                if bytes[pos] == close {
+                    depth += 1;
+                } else if bytes[pos] == open {
+                    depth -= 1;
+                }
+            }
+        } else if prev == b'.' || prev == b'*' {
+            pos -= 1;
+        } else if is_ident_continue(prev) {
+            let word_end = pos;
+            let mut ws = pos;
+            while ws > 0 && is_ident_continue(bytes[ws - 1]) {
+                ws -= 1;
+            }
+            let word = &prod_masked[ws..word_end];
+            if word == "mut" || word == "raw" {
+                break;
+            }
+            pos = ws;
+        } else {
+            break;
+        }
+    }
+
+    let mut prefix_start = pos;
+    let mut scan = pos;
+    while scan > 0 {
+        let b = bytes[scan - 1];
+        if matches!(b, b';' | b',' | b'=' | b'{' | b'}') {
+            break;
+        }
+        if b == b'(' {
+            let before_paren = prod_masked[..scan - 1].trim_end();
+            if before_paren.ends_with("addr_of_mut!") {
+                return true;
+            }
+            break;
+        }
+        scan -= 1;
+        prefix_start = scan;
+    }
+    let prefix_compact: String = prod_masked[prefix_start..pos]
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    prefix_compact.ends_with("&mut") || prefix_compact.ends_with("&rawmut")
 }
 
 fn scan_safety_contract_source(
@@ -3025,13 +3199,45 @@ fn scan_safety_contract_source(
             }
         }
         if prefix.ends_with('.') {
-            // Detect parenthesized or tuple/array destructuring assignments:
-            // `(inv.citation) = ...`, `(inv.citation,) = ...`, `[inv.citation] = ...`.
-            if matches!(mbytes[next_pos], b')' | b']' | b',') {
+            // Reject mutating String/Cow methods called on `.citation` (e.g. `inv.citation.clear()`).
+            if mbytes[next_pos] == b'.' {
+                let after_dot = prod_masked[next_pos + 1..].trim_start();
+                let method_end = after_dot
+                    .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .unwrap_or(after_dot.len());
+                let method = &after_dot[..method_end];
+                if matches!(
+                    method,
+                    "clear"
+                        | "truncate"
+                        | "drain"
+                        | "replace_range"
+                        | "retain"
+                        | "pop"
+                        | "remove"
+                        | "split_off"
+                        | "to_mut"
+                        | "as_mut_str"
+                        | "as_mut_vec"
+                        | "as_bytes_mut"
+                ) {
+                    citation_count += 1;
+                    violations.push(format!(
+                        "{rel_path}:{line_no}: mutating method `.{method}()` on `.citation` is forbidden"
+                    ));
+                    continue;
+                }
+            }
+            // Detect parenthesized or tuple/array/struct destructuring assignments:
+            // `(inv.citation) = ...`, `(inv.citation, (x,)) = ...`, `[inv.citation] = ...`, `W { x: inv.citation } = ...`.
+            if matches!(mbytes[next_pos], b')' | b']' | b'}' | b',') {
                 let mut p_after = next_pos;
                 while p_after < mbytes.len()
                     && (mbytes[p_after].is_ascii_whitespace()
-                        || matches!(mbytes[p_after], b')' | b']' | b'}' | b',' | b'.' | b'_')
+                        || matches!(
+                            mbytes[p_after],
+                            b'(' | b')' | b'[' | b']' | b'{' | b'}' | b',' | b'.' | b':' | b'*' | b'_'
+                        )
                         || is_ident_continue(mbytes[p_after]))
                 {
                     p_after += 1;
@@ -3048,17 +3254,7 @@ fn scan_safety_contract_source(
                     continue;
                 }
             }
-            let stmt_start = prod_masked[..abs]
-                .rfind([';', '{'])
-                .map_or(0, |p| p + 1);
-            let stmt_compact: String = prod_masked[stmt_start..abs]
-                .chars()
-                .filter(|c| !c.is_whitespace())
-                .collect();
-            if stmt_compact.contains("&mut")
-                || stmt_compact.contains("&rawmut")
-                || stmt_compact.contains("addr_of_mut!")
-            {
+            if has_mut_borrow_on_citation_receiver(&prod_masked, abs) {
                 citation_count += 1;
                 violations.push(format!(
                     "{rel_path}:{line_no}: `&mut` or raw-mut borrow of `.citation` is forbidden"
@@ -3095,7 +3291,15 @@ fn scan_safety_contract_source(
                 || prefix.ends_with(")")
                 || prefix.ends_with("(")
                 || prefix.ends_with("let"));
-        if is_decl_site && is_citation_type_annotation(rhs) {
+        let is_explicit_type_rhs = is_colon
+            && (prefix.ends_with(',') || prefix.ends_with('{'))
+            && (rhs.starts_with('&')
+                || rhs.starts_with("String")
+                || rhs.starts_with("std::string::String")
+                || rhs.starts_with("Cow<")
+                || rhs.starts_with("std::borrow::Cow<"))
+            && is_citation_type_annotation(rhs);
+        if (is_decl_site && is_citation_type_annotation(rhs)) || is_explicit_type_rhs {
             continue;
         }
 
@@ -3223,6 +3427,7 @@ pub struct KernelSafetyBounds {
     pub max_fan_duty_raw: u64,
     pub min_deadman_ms: u64,
     pub max_deadman_ms: u64,
+    pub max_deadman_gen_jump: u64,
     pub min_ec_read_addr: u64,
     pub max_ec_read_addr: u64,
 }
@@ -3238,6 +3443,7 @@ impl Default for KernelSafetyBounds {
             max_fan_duty_raw: 200,       // IT5571 CTR = 200
             min_deadman_ms: 5_000,
             max_deadman_ms: 30_000,
+            max_deadman_gen_jump: 1_000_000,
             min_ec_read_addr: 0x0400,
             max_ec_read_addr: 0x18FF,
         }
@@ -3533,8 +3739,7 @@ fn extract_top_level_fn_bodies<'a>(
             }
             _ => {}
         }
-        if paren_depth_outer == 0
-            && bracket_depth_outer == 0
+        if (brace_depth > 0 || (paren_depth_outer == 0 && bracket_depth_outer == 0))
             && i + 2 < len
             && bytes[i] == b'f'
             && bytes[i + 1] == b'n'
@@ -3855,6 +4060,10 @@ fn validate_kernel_validation_source(
         || prod_compact.contains("stringify!(")
         || prod_compact.contains("stringify![")
         || prod_compact.contains("stringify!{")
+        || code_contains_ident(&prod, "include")
+        || code_contains_ident(&prod, "include_bytes")
+        || code_contains_ident(&prod, "include_str")
+        || code_contains_ident(&prod, "stringify")
         || prod_compact.contains("#[path=")
         || prod_compact.contains("#![path=")
     {
@@ -3901,6 +4110,7 @@ fn validate_kernel_validation_source(
         ("UWCC_PWDB_MAX_WATTS", bounds.max_pwdb_eighth_watts),
         ("UWCC_FAN_DUTY_MAX_RAW", bounds.max_fan_duty_raw),
         ("UWCC_DEADMAN_MAX_MS", bounds.max_deadman_ms),
+        ("UWCC_DEADMAN_MAX_GEN_JUMP", bounds.max_deadman_gen_jump),
         ("EC_READ_ADDR_MAX", bounds.max_ec_read_addr),
         ("UWCC_MUX_MODE_MAX", 4),
     ];
@@ -3923,6 +4133,7 @@ fn validate_kernel_validation_source(
 
     let lower_checks = [
         ("UWCC_DEADMAN_MIN_MS", bounds.min_deadman_ms),
+        ("UWCC_DEADMAN_MAX_GEN_JUMP", 1),
         ("EC_READ_ADDR_MIN", bounds.min_ec_read_addr),
         ("UWCC_MUX_MODE_MIN", 1),
     ];
@@ -4056,8 +4267,7 @@ fn parse_unique_rust_const_u64(
             }
             _ => {}
         }
-        if paren_depth == 0
-            && bracket_depth == 0
+        if (brace_depth > 0 || (paren_depth == 0 && bracket_depth == 0))
             && i + 5 < len
             && &bytes[i..i + 5] == b"const"
             && bytes[i + 5].is_ascii_whitespace()
@@ -5212,6 +5422,64 @@ pub fn mk() { let citation = ""; let str = ""; let _ = SafetyInvariant { source:
                 && bad_r6_g4.iter().any(|m| m.contains("UWCC_MUX_MODE_MIN"))
                 && !bad_r6_g4.iter().any(|m| m.contains("ec_write_clear_mask_gen` aliasing")),
             "Round-6 Gate 4 Unicode mod & MUX_MODE_MIN alias must fail without helper false positive: {bad_r6_g4:?}"
+        );
+
+        // Round-7 P0/P1/P2 regressions across Preprocessor, Gate 1, Gate 2, and Gate 4.
+        let mut r7_g2 = Vec::new();
+        scan_safety_contract_source(
+            "lib.rs",
+            concat!(
+                "pub fn r7_paren_clo() -> SafetyInvariant { (|#[cfg(test)] _x: u8| SafetyInvariant { source: SafetySource::FirmwareDisassembly, citation: \"\" })() }\n",
+                "pub fn r7_cmt_clo() -> SafetyInvariant { let f = /* c */ |#[cfg(test)] _x: u8| SafetyInvariant { source: SafetySource::FirmwareDisassembly, citation: \"\" }; f() }\n",
+                "pub fn r7_match_lt(x: u8) -> SafetyInvariant { match x { #[cfg(test)] n if n < 10 => unreachable!(), _ => SafetyInvariant { source: SafetySource::FirmwareDisassembly, citation: \"\" } } }\n",
+                "pub type R7Alias<#[cfg(test)] T>= [u8; { let _ = SafetyInvariant { source: SafetySource::FirmwareDisassembly, citation: \"\" }; 1 }];\n",
+                "pub fn r7_wipe(inv: &mut SafetyInvariant, mut x: u8) { W { x: inv.citation } = W { x: \"\" }; (inv.citation, (x,)) = (\"\", (0,)); let p = &mut { inv }.citation; *p = \"\"; inv.citation.clear(); }\n",
+                "pub fn r7_ok(inv: &SafetyInvariant, _s: SafetySource, citation: &'static str) -> SafetyInvariant { let mut buf = Vec::new(); record(&mut buf, inv.citation); SafetyInvariant { source: SafetySource::PhysicalLimit, citation: String::from(\"IEC 62368-1\",) } }\n",
+                "#[cfg(test)]\nfn r7_where_ok<A, B>(#[cfg(test)] _a: A, _b: B) -> SafetyInvariant where A: Clone, B: Clone { SafetyInvariant { source: SafetySource::FirmwareDisassembly, citation: \"\" } }\n",
+            ),
+            &mut r7_g2,
+        );
+        assert_eq!(
+            r7_g2.iter().filter(|m| m.contains("FirmwareDisassembly")).count(),
+            4,
+            "Round-7 preprocessor bypasses must be caught without false positives on where/nested cfg(test): {r7_g2:?}"
+        );
+        assert!(
+            r7_g2.iter().filter(|m| m.contains("destructuring")).count() == 2
+                && r7_g2.iter().filter(|m| m.contains("raw-mut")).count() == 1
+                && r7_g2.iter().any(|m| m.contains(".clear()"))
+                && !r7_g2.iter().any(|m| m.contains("IEC 62368-1")),
+            "Round-7 Gate 2 bypasses must fail without false positives on benign reads/params/trailing-comma String::from: {r7_g2:?}"
+        );
+
+        let v_r7_m = check_safety_contract_manifest_content(
+            "target.'cfg(all())' = { dependencies = { ucc-spec-gen = { workspace = true } } }\npackage = { name = \"ucc-safety-contract\", description = '''don't''', build = \"../evil.rs\" }\n",
+        );
+        assert!(v_r7_m.len() >= 2, "Round-7 Gate 1 inline target deps & '''don't''' build must fail: {v_r7_m:?}");
+        let v_r7_ws = check_tools_workspace_manifest_for_safety_contract(
+            "[workspace]\ndependencies = { serde = { path = \"ucc-spec-gen\" } }\n",
+        );
+        assert!(!v_r7_ws.is_empty(), "inline workspace.dependencies must fail Gate 1");
+        assert_eq!(
+            collapse_dotdot_in_text("specs/\u{00E9}/../hardware/spec.toml"),
+            "specs/hardware/spec.toml"
+        );
+
+        let r7_g4_src = format!(
+            "use core::include as load_file;\npub fn sh() -> u32 {{ ({{ const UWCC_PWUP_MAX_LEVEL: u32 = 999; UWCC_PWUP_MAX_LEVEL }}) }}\n{}",
+            live_gen.replace("UWCC_DEADMAN_MAX_GEN_JUMP: u64 = 1000000", "UWCC_DEADMAN_MAX_GEN_JUMP: u64 = 9_999_999")
+        );
+        let bad_r7_g4 = validate_kernel_validation_source(
+            VALIDATION_GEN_REL_PATH,
+            "ec_write_clear_mask_gen",
+            &r7_g4_src,
+            KernelSafetyBounds::default(),
+        );
+        assert!(
+            bad_r7_g4.iter().any(|m| m.contains("include!"))
+                && bad_r7_g4.iter().any(|m| m.contains("duplicate"))
+                && bad_r7_g4.iter().any(|m| m.contains("UWCC_DEADMAN_MAX_GEN_JUMP")),
+            "Round-7 Gate 4 bypasses must fail: {bad_r7_g4:?}"
         );
     }
 }
